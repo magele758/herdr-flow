@@ -2059,13 +2059,22 @@ class ModelStack:
                 executors.setdefault(rule.cli, _custom_executor_defaults(rule.cli))
         return executors
 
+    def disabled_slots(self) -> set[str]:
+        raw = self._ms_config().get("disabled_slots")
+        if not isinstance(raw, (list, tuple)):
+            return set()
+        return {canonical_slot(str(item)) for item in raw if str(item).strip()}
+
     def runner_executor(self, runner: str) -> tuple[str, dict[str, Any], SlotRule | None] | None:
         """Resolve a runner or slot to its executor identity, independent of the executable name."""
         prefix, explicit, _ = runner.partition(":")
+        canon = canonical_slot(prefix)
+        if not explicit and canon in self.disabled_slots():
+            return None
         rules = self.rules()
         executors = self._executors(rules)
         cli = _normalize_cli_name(prefix)
-        rule = rules.get(canonical_slot(prefix))
+        rule = rules.get(canon)
         if rule is not None and not (explicit and cli in executors):
             cli = rule.cli
         if cli in executors:
@@ -2127,7 +2136,7 @@ class ModelStack:
             )
         return replace(base, clis=entries)
 
-    def rules(self) -> dict[str, SlotRule]:
+    def rules(self, *, include_disabled: bool = False) -> dict[str, SlotRule]:
         merged: dict[str, SlotRule] = dict(DEFAULT_SLOT_RULES)
         raw_slots = self._ms_config().get("slots")
         if isinstance(raw_slots, Mapping):
@@ -2143,16 +2152,24 @@ class ModelStack:
                 if isinstance(payload.get("cli"), str):
                     payload["cli"] = _normalize_cli_name(payload["cli"])
                 merged[name] = SlotRule.from_dict(payload, base=base)
+        if not include_disabled:
+            for disabled in self.disabled_slots():
+                merged.pop(disabled, None)
         return merged
 
     def tiers(self) -> dict[str, tuple[str, ...]]:
-        merged = dict(INTENT_TIERS)
+        disabled = self.disabled_slots()
+        merged = {
+            tier_name: tuple(s for s in slots if s not in disabled)
+            for tier_name, slots in INTENT_TIERS.items()
+        }
         raw_tiers = self._ms_config().get("tiers")
         if isinstance(raw_tiers, Mapping):
             for tier_name, slots in raw_tiers.items():
                 if isinstance(slots, (list, tuple)):
                     merged[str(tier_name).strip().lower()] = tuple(
-                        canonical_slot(str(s)) for s in slots if str(s).strip()
+                        canon for s in slots
+                        if str(s).strip() and (canon := canonical_slot(str(s))) not in disabled
                     )
         return merged
 

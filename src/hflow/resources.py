@@ -251,11 +251,16 @@ class ResourceManager:
 
     def _runner_ids(self) -> list[str]:
         stack = self._stack()
-        return list(dict.fromkeys([
+        disabled = stack.disabled_slots()
+        candidates = list(dict.fromkeys([
             *_BUILTINS,
             *map(_runner_id, stack.rules()),
             *map(_runner_id, stack.executors()),
         ]))
+        return [
+            rid for rid in candidates
+            if rid == "mock" or ":" in rid or model_stack.canonical_slot(rid) not in disabled
+        ]
 
     def builtin_profiles(self) -> dict[str, RunnerProfile]:
         return {runner_id: profile for runner_id in self._runner_ids()
@@ -274,6 +279,10 @@ class ResourceManager:
     def probe_runner_health(self, runner_id: str, *, force: bool = False) -> RunnerHealth:
         runner_id = _runner_id(runner_id)
         stack = self._stack()
+        if ":" not in runner_id and runner_id != "mock" and model_stack.canonical_slot(runner_id) in stack.disabled_slots():
+            return self._store_failure(
+                runner_id, f"Slot {runner_id} disabled in config", "local", "config", "blocked", 0,
+            )
         executor = stack.runner_executor(runner_id)
         if executor is not None and not executor[1]["enabled"]:
             return self._store_failure(

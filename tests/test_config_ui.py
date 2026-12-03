@@ -108,6 +108,40 @@ class ConfigUiTests(unittest.TestCase):
         self.assertEqual(state["tiers"]["audit"], ["codex"])
         self.assertNotIn("review", self.indexed(state, "slots", "slot"))
 
+    def test_deleting_builtin_slot_removes_it_and_supports_restore_and_reset(self):
+        from hflow.ledger import Ledger
+        from hflow.resources import ResourceManager
+
+        state = self.mutate("upsert_slot", slot="cursor-glm", mode="pin", model_id="glm-custom")
+        self.assertTrue(self.indexed(state, "slots", "slot")["cursor-glm"]["customized"])
+        state = self.mutate("reset_slot", slot="cursor-glm")
+        self.assertFalse(self.indexed(state, "slots", "slot")["cursor-glm"]["customized"])
+
+        state = self.mutate("delete_slot", slot="cursor-glm")
+        self.assertNotIn("cursor-glm", self.indexed(state, "slots", "slot"))
+        self.assertNotIn("cursor-glm", state["tiers"]["low"])
+        self.assertIn("cursor-glm", state["deleted_builtin_slots"])
+
+        state = self.mutate("delete_slot", slot="codex")
+        self.assertNotIn("codex", self.indexed(state, "slots", "slot"))
+        self.assertNotIn("codex", state["tiers"]["high"])
+        self.assertIn("codex", state["deleted_builtin_slots"])
+
+        cfg = json.loads(self.config_path.read_text(encoding="utf-8"))
+        stack = model_stack.ModelStack(config=cfg)
+        ledger = Ledger(self.home / "ledger.db")
+        rm = ResourceManager(ledger, model_stack_instance=stack)
+        self.assertEqual(rm.probe_runner_health("codex").status, "blocked")
+        self.assertNotIn("codex", rm.builtin_profiles())
+
+        state = self.mutate("restore_slot", slot="codex")
+        self.assertIn("codex", self.indexed(state, "slots", "slot"))
+        self.assertIn("codex", state["tiers"]["high"])
+        self.assertNotIn("codex", state["deleted_builtin_slots"])
+
+        html = config_ui.render_config_html(initial_state=state, api_token="tok")
+        self.assertNotIn("confirm(", html)
+
     def test_refresh_catalog_publishes_discovery_without_writing_config(self):
         with patch.object(model_stack, "discover_all_clis", return_value=self.catalog()) as discover:
             config_ui.get_config_state(**self.options)

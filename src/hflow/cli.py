@@ -301,7 +301,11 @@ def _rules_and_config_subparsers(sub) -> None:
     c_slot.add_argument("--mode", choices=("pin", "native", "adaptive"))
     c_slot.add_argument("--model")
     c_slot.add_argument("--fallback")
-    for parser in (c_show, c_exec, c_add, c_remove, c_slot):
+    c_del_slot = csub.add_parser("delete-slot", help="删除逻辑槽位（含内置槽位禁用移除）", allow_abbrev=False)
+    c_del_slot.add_argument("slot")
+    c_res_slot = csub.add_parser("restore-slot", help="恢复已删除的内置逻辑槽位", allow_abbrev=False)
+    c_res_slot.add_argument("slot")
+    for parser in (c_show, c_exec, c_add, c_remove, c_slot, c_del_slot, c_res_slot):
         _json_option(parser)
     c_ui.set_defaults(json=False)
 
@@ -1337,6 +1341,10 @@ def cmd_config(args: argparse.Namespace) -> int:
         options = {"cli": args.cli, "tier": args.tier, "mode": args.mode,
                    "model_id": args.model, "fallback_model": args.fallback}
         payload = {"slot": args.slot}
+    elif action == "delete-slot":
+        mutation, options, payload = "delete_slot", {}, {"slot": args.slot}
+    elif action == "restore-slot":
+        mutation, options, payload = "restore_slot", {}, {"slot": args.slot}
     else:
         raise ValueError(f"未知 config 子命令: {action}")
     payload.update((key, value) for key, value in options.items() if value is not None)

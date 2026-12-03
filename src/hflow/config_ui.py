@@ -89,17 +89,22 @@ def _state(cfg_file: Path, cfg: dict[str, Any], rules_home: Path | None, *, refr
                           "default_model": entry.default_model if entry else ""})
     ms = _object(cfg, "model_stack")
     pins = _object(ms, "pins")
+    raw_slots = _object(ms, "slots")
+    customized_slots = {model_stack.canonical_slot(str(k)) for k in raw_slots}
     active_stack = model_stack.ModelStack(config=cfg, catalog=raw_catalog)
     slots = []
     for name, rule in stack.rules().items():
         pin = pins.get(name) or ""
         candidates = active_catalog.models_for(rule.cli) if active_catalog and metadata.get(rule.cli, {}).get("enabled") else []
         slots.append({**rule.to_dict(), "slot": name, "builtin": name in model_stack.DEFAULT_SLOT_RULES,
+                      "customized": bool(name in customized_slots or pin),
                       "mode": "pin" if pin else "native" if rule.prefer_native else "adaptive",
                       "model_id": pin, "resolved": active_stack.resolve_slot(name).to_dict(),
                       "candidates": [m.to_dict() for m in candidates]})
+    deleted_builtins = [s for s in model_stack.DEFAULT_SLOT_RULES if s in stack.disabled_slots()]
     return {
         "config_path": str(cfg_file), "executors": executors, "slots": slots,
+        "deleted_builtin_slots": deleted_builtins,
         "tiers": {tier: list(names) for tier, names in stack.tiers().items()},
         "repo_rules": [p.to_dict() for p in repo_rules.load_rule_packs(rules_home, include_disabled=True)],
     }
@@ -241,6 +246,10 @@ def _edit_slots(action: str, payload: Mapping[str, Any], cfg: dict[str, Any]) ->
         return
     name = _id(payload, "slot")
     slots, pins = _section(ms, "slots"), _section(ms, "pins")
+    raw_disabled = ms.get("disabled_slots", [])
+    if not isinstance(raw_disabled, list):
+        raise ValueError("disabled_slots must be a list")
+    disabled = [model_stack.canonical_slot(str(s)) for s in raw_disabled if isinstance(s, str) and s.strip()]
     prior_keys = [key for key in slots if model_stack.canonical_slot(key) == name]
     pin_keys = [key for key in pins if model_stack.canonical_slot(key) == name]
     if action == "delete_slot":
@@ -251,13 +260,38 @@ def _edit_slots(action: str, payload: Mapping[str, Any], cfg: dict[str, Any]) ->
             del slots[key]
         for key in pin_keys:
             del pins[key]
+        raw_tiers = ms.get("tiers")
+        if isinstance(raw_tiers, dict):
+            for tier, pool in list(raw_tiers.items()):
+                if isinstance(pool, list):
+                    raw_tiers[tier] = [s for s in pool if model_stack.canonical_slot(str(s)) != name]
+        if name in model_stack.DEFAULT_SLOT_RULES and name not in disabled:
+            disabled.append(name)
+            ms["disabled_slots"] = disabled
+        return
+    if action == "restore_slot":
+        _check_fields(payload, {"slot"})
         if name not in model_stack.DEFAULT_SLOT_RULES:
-            for tier, pool in tiers.items():
-                if name in pool:
-                    _section(ms, "tiers")[tier] = [s for s in pool if s != name]
+            raise ValueError(f"Not a built-in slot: {name}")
+        ms["disabled_slots"] = [s for s in disabled if s != name]
+        if not ms["disabled_slots"]:
+            ms.pop("disabled_slots", None)
+        return
+    if action == "reset_slot":
+        _check_fields(payload, {"slot"})
+        if name not in model_stack.DEFAULT_SLOT_RULES or name not in rules:
+            raise ValueError(f"Unknown built-in slot: {name}")
+        for key in prior_keys:
+            del slots[key]
+        for key in pin_keys:
+            del pins[key]
         return
     _check_fields(payload, {"slot", "cli", "tier", "mode", "model_id", "fallback_model"})
-    prior = rules.get(name)
+    if name in disabled:
+        ms["disabled_slots"] = [s for s in disabled if s != name]
+        if not ms["disabled_slots"]:
+            ms.pop("disabled_slots", None)
+    prior = rules.get(name) or model_stack.DEFAULT_SLOT_RULES.get(name)
     cli = _id(payload, "cli") if "cli" in payload else (prior.cli if prior else "")
     meta = model_stack.executor_metadata(cfg).get(cli)
     if meta is None:
@@ -313,7 +347,7 @@ def apply_config_mutation(
         else:
             if action in {"upsert_executor", "delete_executor", "add_model", "remove_model", "toggle_model"}:
                 _edit_executor(action, payload, cfg, cfg_file.with_name("model-catalog.json"))
-            elif action in {"upsert_slot", "delete_slot", "set_tiers"}:
+            elif action in {"upsert_slot", "delete_slot", "restore_slot", "reset_slot", "set_tiers"}:
                 _edit_slots(action, payload, cfg)
             else:
                 raise ValueError(f"Unknown config action: {action}")
@@ -369,6 +403,7 @@ const el=(tag,text,cls)=>{const n=document.createElement(tag);if(text!=null)n.te
 const append=(node,...children)=>{node.append(...children.filter(Boolean));return node};
 const badge=(text,ready=false)=>el('span',text,ready?'badge ready':'badge');
 const button=(text,fn,cls)=>{const b=el('button',text,cls);b.type='button';b.onclick=fn;return b};
+const confirmAction=(label,confirmLabel,fn)=>{const wrap=el('span',null,'bar');const reset=()=>{wrap.replaceChildren(button(label,()=>{wrap.replaceChildren(button(confirmLabel,fn,'danger'),button('取消',reset))},'danger'))};reset();return wrap};
 const box=(...children)=>append(el('div',null,'bar'),...children);
 const field=(text,input)=>append(el('label',text,'field'),input);
 const input=(value='',opts={})=>Object.assign(el('input'),{value,...opts});
@@ -425,8 +460,7 @@ function executor(ex){
   }
   return append(card,box(el('h3',ex.label||id),badge(ex.builtin?'内置':'自定义'),badge(ex.installed?'已安装':'未找到命令',ex.installed)),
     el('code',ex.bin||id,'muted'),box(append(el('label'),enabled,' 启用执行器')),
-    detail('执行器设置',executorForm(ex),!ex.builtin?box(button('删除执行器',()=>{
-      if(confirm('删除执行器 '+id+'？'))mutate('delete_executor',{cli:id});},'danger')):null),
+    detail('执行器设置',executorForm(ex),!ex.builtin?confirmAction('删除执行器','确认删除 '+id,()=>mutate('delete_executor',{cli:id})):null),
     detail(`可用模型 · ${(ex.models||[]).length}`,rows.childElementCount?rows:el('p','暂无模型。可刷新目录或手动添加。','muted'),
       form([field('模型 ID',model),field('显示名称',name),field('模型族',family)],'添加模型',()=>{
         const payload={cli:id,model_id:model.value.trim()};if(name.value.trim())payload.display_name=name.value.trim();
@@ -450,7 +484,13 @@ function slotForm(s={},index=0){
     form([field('槽位 ID',id),field('执行器',cli),field('档位',tier),field('选模模式',mode),field('固定模型 ID',model),
       field('兜底模型',fallback)],s.slot?'保存槽位':'添加槽位',()=>mutate('upsert_slot',{slot:id.value.trim(),cli:cli.value,tier:tier.value,
       mode:mode.value,model_id:mode.value==='pin'?model.value.trim():'',fallback_model:fallback.value.trim()})),
-    s.slot?box(button('删除自定义槽位 / 重置内置槽位',()=>{if(confirm('删除或重置 '+s.slot+'？'))mutate('delete_slot',{slot:s.slot});},'danger')):null);
+    s.slot?box(confirmAction('删除槽位','确认删除 '+s.slot,()=>mutate('delete_slot',{slot:s.slot})),
+      s.builtin&&s.customized?button('恢复默认设置',()=>mutate('reset_slot',{slot:s.slot})):null):null);
+}
+function deletedBuiltins(){
+  const items=state.deleted_builtin_slots||[];if(!items.length)return null;
+  return append(el('article'),el('h3','已删除的内置槽位'),el('small','点击即可重新加回默认槽位与档位池。'),
+    box(...items.map(name=>button('恢复 '+name,()=>mutate('restore_slot',{slot:name})))));
 }
 function tiers(){
   const inputs=tierNames.map(t=>input((state.tiers?.[t]||[]).join(', ')));
@@ -476,8 +516,9 @@ function render(){
     content.replaceChildren(...[controls,creating?append(el('article'),executorForm()):null,grid].filter(Boolean));
   }else if(tab===1){
     append(grid,...(state.slots||[]).map(slotForm),creating?slotForm({},(state.slots||[]).length):null);
-    content.replaceChildren(box(el('h2','逻辑槽位'),button(creating?'取消新增':'新增槽位',()=>{creating=!creating;render()},'primary')),grid,
-      box(el('h2','档位池顺序')),tiers());
+    const restored=deletedBuiltins();
+    content.replaceChildren(...[box(el('h2','逻辑槽位'),button(creating?'取消新增':'新增槽位',()=>{creating=!creating;render()},'primary')),grid,
+      restored,box(el('h2','档位池顺序')),tiers()].filter(Boolean));
   }else{
     append(grid,...(state.repo_rules||[]).map(rule));
     content.replaceChildren(box(el('h2','本地规则包')),grid.childElementCount?grid:el('p','未加载规则包。规则包保存在 $HFLOW_HOME/rules/。','muted'));
