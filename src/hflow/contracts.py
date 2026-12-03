@@ -54,7 +54,7 @@ FORMATION_MODES: tuple[str, ...] = (
     "audit",
 )
 SHORTCUT_MODES: tuple[str, ...] = ("race", "relay", "pair", "decompose", "audit")
-RISK_TIERS: tuple[str, ...] = ("trivial", "low", "medium", "high")
+RISK_TIERS: tuple[str, ...] = ("trivial", "low", "medium", "high", "critical")
 CLOSEOUT_MODES: tuple[str, ...] = ("manual", "auto_merge", "open_pr")
 
 VERIFY_STATUSES: tuple[str, ...] = ("pass", "fail", "not_run", "timeout", "error")
@@ -157,6 +157,8 @@ CONTROL_PLANE_COMMANDS: frozenset[str] = frozenset({
     "watch",
     "ui",
     "models",
+    "rules",
+    "config",
     "selftest",
     "evolve",
 })

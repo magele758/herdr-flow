@@ -7,7 +7,7 @@
 只做已分配的 Feature；可按简报使用宿主原生 subagent，但不得递归派发 Herdr Flow。只在简报要求时使用下列数据面；简报另有禁令时从严。自动绑定自身 `HFLOW_RUN_ID` / `HFLOW_TASK_ID` / `HFLOW_ATTEMPT_ID`，严禁伪造身份或跨 run 操作；绑定缺失就停下并报告主控。
 
 - **受控数据面**：`hflow mention`、`hflow note add`、`hflow note next`、`hflow wait --for ...`、`hflow artifact add`、`hflow artifact list`、`hflow verdict submit`、`hflow verdict show`、`hflow board show`、`hflow status`。
-- **禁用控制面**：`spawn`、`run`、`race`、`relay`、`pair`、`decompose`、`audit`、`retry`、`fix`、`merge`、`close`、`closeout`、`sync-nodes`、`nodes`、`doctor`、`cursor-models`、`tail`、`verify`、`switch`、`resume`、`graph`、`watch`、`ui`、`models`、`selftest`、`evolve`。
+- **禁用控制面**：`spawn`、`run`、`race`、`relay`、`pair`、`decompose`、`audit`、`retry`、`fix`、`merge`、`close`、`closeout`、`sync-nodes`、`nodes`、`doctor`、`cursor-models`、`tail`、`verify`、`switch`、`resume`、`graph`、`watch`、`ui`、`models`、`rules`、`config`、`selftest`、`evolve`。
 - **禁用数据面子操作**：`board apply`、`verdict compare`；不得用 v1 的批次 `wait` / `status` 访问其它任务。上列数据面是完整许可名单，未列的命令或变体不得调用。v3 的权限拒绝退出码为 `3`；不要把旧版解析失败当成权限保护。
 
 ## 主控（`HFLOW_WORKER != 1`）：3 秒队形分流
@@ -24,8 +24,8 @@
 | `solo` | 局部小改或纯问答，原地直做 |
 
 1. 多 Agent 队形先读 `~/.agents/skills/herdr-flow/SKILL.md`。发一行简报：「队形 + 理由｜Runner｜隔离/只读｜验收命令」，随后用 `~/.local/bin/hflow` 派发已支持的命令。多 Wave 复杂任务由主控按 Skill 灵活串联 5 套原子队形（波间只通过冻结 `SHA` / `Next` / `Verdict` 衔接，随时可按进展变阵），不依赖刚性流水线命令。缺验收口径、要放松异构要求而降成同族，或有高风险合入时先确认。用户明确指定 `/swarm` 就用原生 Swarm；跨异构 CLI 或需要 Herdr 分屏监督时用 Herdr Flow。
-2. 派发前做 Runner 健康准入（`hflow doctor` / `hflow selftest` / `hflow models show`），按高/中/轻三档语义槽位选池（不硬编码模型版本号）；`mid` 在健康的 `grok` 与 `cursor-mid` 间尽量 1:1。分片先过契约桩基线检查，写范围不重叠才用 `shared`，写范围重叠或赛马用 `worktree`，审计冻结 SHA 并只读。
+2. 派发前做 Runner 健康准入（`hflow doctor` / `hflow selftest` / `hflow models show`）及仓库专属插件规则检查（`hflow rules match --repo <path>`，从本机不入库的 `~/.herdr/hflow/rules/` 加载特殊仓的额外约束与评估不降级门禁；无匹配仓零开销跳过），按高/中/轻三档语义槽位选池（不硬编码模型版本号，需要调整执行器与可用模型时用 `hflow config` 图形化配置）；`mid` 在健康的 `grok` 与 `cursor-mid` 间尽量 1:1。分片先过契约桩基线检查，写范围不重叠才用 `shared`，写范围重叠或赛马用 `worktree`，审计冻结 SHA 并只读。
 3. 后台派发/重跑后 **45–60 秒首检**，不盲等 600 秒。发现故障即处置：掉登录及时通知，恢复后用 `same` 重跑单个失败任务；缺 Key、持续重试或启动失败则避开故障域，换健康 Runner。健康任务继续，不重跑已完成任务。
-4. 收尾先 Review 差异和写边界，再跑硬验收；失败只返修受影响任务。默认只出收尾计划，检查目标、权限、冲突与清理范围；获准后才显式 `--apply`。v1 的合并/关闭也不得绕过审批。最后核对测试结果和本次运行资源是否清理干净。
+4. 收尾先 Review 差异和写边界，再跑硬验收及匹配的仓库专属门禁（`hflow rules check --repo <path> --stage closeout`；涉及发布时须通过 `--stage release`）；失败只返修受影响任务。默认只出收尾计划，检查目标、权限、冲突与清理范围；获准后才显式 `--apply`。v1 的合并/关闭也不得绕过审批。最后核对测试结果和本次运行资源是否清理干净。
 
-主控可用 Herdr Flow 面板或 `hflow graph`、`hflow watch`、`hflow ui` 查看只读进度。
+主控可用 Herdr Flow 面板或 `hflow graph`、`hflow watch`、`hflow ui` 查看只读进度，用 `hflow config` 打开执行器与模型可视化配置中心。

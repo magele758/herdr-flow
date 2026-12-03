@@ -11,6 +11,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 import math
 from pathlib import Path
+import re
 import secrets
 import signal
 import socket
@@ -22,7 +23,7 @@ from typing import Any, Callable
 from urllib.parse import parse_qs, urlsplit
 import webbrowser
 
-from . import graph, v1_driver
+from . import config_ui, graph, v1_driver
 from .contracts import GRAPH_SCHEMA_VERSION, GraphNode, GraphSnapshot, default_ledger_path
 
 
@@ -72,6 +73,7 @@ class VizWebServer(ThreadingHTTPServer):
         self, port: int = 0, *, db_path: Path | None = None, run_id: str | None = None,
         batch_id: str | None = None, repo_path: str | None = None, poll_interval: float = .3,
         focus_callback: FocusCallback | None = None, focus_enabled: bool = True,
+        config_enabled: bool = False,
     ):
         self.default_scope = _Scope(run_id, batch_id)
         if not math.isfinite(poll_interval) or poll_interval <= 0:
@@ -82,6 +84,7 @@ class VizWebServer(ThreadingHTTPServer):
         self.poll_interval = poll_interval
         self.focus_callback = focus_callback
         self.focus_enabled = focus_enabled
+        self.config_enabled = config_enabled
         self.token = secrets.token_urlsafe(32)
         self.stop_event = threading.Event()
         self._stream_lock = threading.Lock()
@@ -190,6 +193,7 @@ def create_viz_server(
     *, db_path: Path | None = None, run_id: str | None = None, batch_id: str | None = None,
     repo_path: str | None = None, host: str = "127.0.0.1", port: int = 0,
     poll_interval: float = .3, focus_callback: FocusCallback | None = None, focus_enabled: bool = True,
+    config_enabled: bool = False,
 ) -> VizWebServer:
     """Bind a loopback HTTP server. Call serve_forever to start receiving requests."""
     if host != "127.0.0.1":
@@ -197,6 +201,7 @@ def create_viz_server(
     return VizWebServer(
         port, db_path=db_path, run_id=run_id, batch_id=batch_id, repo_path=repo_path,
         poll_interval=poll_interval, focus_callback=focus_callback, focus_enabled=focus_enabled,
+        config_enabled=config_enabled,
     )
 
 
@@ -243,13 +248,15 @@ class _Handler(BaseHTTPRequestHandler):
         self.send_header("Referrer-Policy", "no-referrer")
         super().end_headers()
 
-    def _send(self, body: Record | str, status: int = 200, content_type: str = "application/json") -> None:
+    def _send(
+        self, body: Record | str, status: int = 200, content_type: str = "application/json", csp: str = "",
+    ) -> None:
         payload = (_json(body) if isinstance(body, dict) else body).encode()
         self.send_response(status)
         self.send_header("Content-Type", content_type + "; charset=utf-8")
         self.send_header("Content-Length", str(len(payload)))
         if content_type == "text/html":
-            self.send_header("Content-Security-Policy", _HTML_CSP)
+            self.send_header("Content-Security-Policy", csp or _HTML_CSP)
         self.end_headers()
         self.wfile.write(payload)
 
@@ -294,7 +301,10 @@ class _Handler(BaseHTTPRequestHandler):
                     snapshot = self.server._snapshot(scope, live=enabled, events=True)
                     self._send(render_standalone_html(
                         snapshot, live_sse=True, focus_enabled=enabled, api_token=self.server.token,
+                        config_enabled=self.server.config_enabled,
                     ), content_type="text/html")
+            elif self.server.config_enabled and path in ("/config", "/api/config"):
+                self._config_get(path)
             else:
                 self._send({"error": "Not found"}, 404)
         except (ValueError, FileNotFoundError) as exc:
@@ -367,6 +377,45 @@ class _Handler(BaseHTTPRequestHandler):
         self.wfile.write(f"event: snapshot\ndata: {_json(snapshot)}\n\n".encode())
         self.wfile.flush()
 
+    def _config_get(self, path: str) -> None:
+        try:
+            state = config_ui.get_config_state()
+        except ValueError as exc:
+            self._send({"ok": False, "error": str(exc)}, 400)
+            return
+        if path == "/api/config":
+            self._send({"ok": True, "state": state})
+        else:
+            page = config_ui.render_config_html(initial_state=state, api_token=self.server.token, embedded=True)
+            self._send(page, content_type="text/html", csp=_CONFIG_CSP)
+
+    def _config_post(self, authority: str) -> None:
+        origins = self.headers.get_all("Origin")
+        tokens = self.headers.get_all("X-Hflow-Token") or []
+        if (origins not in (None, [f"http://{authority}"])
+                or len(tokens) != 1 or not secrets.compare_digest(tokens[0].encode(), self.server.token.encode())):
+            self._send({"ok": False, "error": "Origin or token rejected"}, 403)
+            return
+        if len(self.headers.get_all("Content-Type") or []) != 1 or self.headers.get_content_type() != "application/json":
+            self._send({"ok": False, "error": "Expected application/json"}, 415)
+            return
+        try:
+            lengths = self.headers.get_all("Content-Length") or []
+            if (len(lengths) != 1 or not lengths[0].isascii() or not lengths[0].isdecimal()
+                    or self.headers.get("Transfer-Encoding") or not 0 < int(lengths[0]) <= 65536):
+                raise ValueError("Invalid Content-Length")
+            body = json.loads(self.rfile.read(int(lengths[0])))
+            if not isinstance(body, dict) or body.keys() != {"action", "payload"}:
+                raise ValueError("Expected an action and payload")
+            reply = config_ui.apply_config_mutation(body["action"], body["payload"])
+        except (ValueError, RecursionError) as exc:
+            self._send({"ok": False, "error": str(exc)}, 400)
+            return
+        except OSError as exc:
+            self._send({"ok": False, "error": str(exc)}, 500)
+            return
+        self._send(reply)
+
     def _focus_reply(self, status: int, detail: str, method: str | None = None) -> None:
         self._send({"ok": status == 200, "method": method, "detail": detail}, status)
 
@@ -383,6 +432,9 @@ class _Handler(BaseHTTPRequestHandler):
             return
         server = self.server
         server.track_request()
+        if self.path == "/api/config" and server.config_enabled:
+            self._config_post(authority)
+            return
         if self.path != "/api/focus" or not server.focus_enabled:
             self._focus_reply(404, "Not found")
             return
@@ -446,10 +498,11 @@ class _Handler(BaseHTTPRequestHandler):
 def serve_viz_ui(
     *, db_path: Path | None = None, run_id: str | None = None, batch_id: str | None = None,
     repo_path: str | None = None, host: str = "127.0.0.1", port: int = 0, open_browser: bool = True,
-    idle_timeout_secs: int = 0,
+    idle_timeout_secs: int = 0, config_enabled: bool = True,
 ) -> int:
     with create_viz_server(
         db_path=db_path, run_id=run_id, batch_id=batch_id, repo_path=repo_path, host=host, port=port,
+        config_enabled=config_enabled,
     ) as server:
         main_thread = threading.current_thread() is threading.main_thread()
         previous = signal.signal(signal.SIGTERM, lambda *_: server.stop_event.set()) if main_thread else None
@@ -519,10 +572,11 @@ header { min-height:58px; flex-wrap:wrap; }
 .brand svg { color:var(--accent); }
 .scope { flex:1; min-width:130px; max-width:360px; }
 header .exports { margin-left:auto; display:flex; gap:7px; }
-button,input,select { font:inherit; color:var(--ink); background:var(--raised); border:1px solid var(--line);
+button,input,select,.config-link { font:inherit; color:var(--ink); background:var(--raised); border:1px solid var(--line);
   border-radius:6px; padding:6px 10px; min-height:33px; }
 button { cursor:pointer; white-space:nowrap; }
-button:hover { border-color:#6b879a; }
+.config-link { display:inline-flex; align-items:center; text-decoration:none; white-space:nowrap; }
+button:hover,.config-link:hover { border-color:#6b879a; }
 :focus-visible { outline:2px solid var(--accent); outline-offset:2px; }
 button:disabled { opacity:.55; cursor:default; }
 .connection,.mono { font:600 11px ui-monospace,monospace; letter-spacing:.45px; }
@@ -1011,6 +1065,7 @@ $("export-html").onclick = () => {
   page.querySelector("#snapshot-data").textContent = safeJSON({...exportSnapshot(), active_wave_id:rootId});
   page.querySelector("#live-config")?.remove();
   page.querySelector("#live-script")?.remove();
+  page.querySelector("#open-config")?.remove();
   const badge = page.querySelector("#connection");
   badge.textContent = badge.dataset.state = "OFFLINE";
   download("hflow-snapshot.html", "text/html;charset=utf-8", "<!doctype html>\n" + page.outerHTML);
@@ -1189,19 +1244,24 @@ loadIndex();
 """
 
 
-_HTML_CSP = (
-    "default-src 'none'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'; "
-    "style-src 'unsafe-inline'; connect-src 'self'; script-src "
-    + " ".join(
-        "'sha256-" + base64.b64encode(hashlib.sha256(script.encode()).digest()).decode("ascii") + "'"
-        for script in (_VIEW_JS, _LIVE_JS)
+def _csp(scripts: list[str] | tuple[str, ...]) -> str:
+    return (
+        "default-src 'none'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'; "
+        "style-src 'unsafe-inline'; connect-src 'self'; script-src "
+        + (" ".join(
+            "'sha256-" + base64.b64encode(hashlib.sha256(script.encode()).digest()).decode("ascii") + "'"
+            for script in scripts
+        ) or "'none'")
     )
-)
+
+
+_HTML_CSP = _csp((_VIEW_JS, _LIVE_JS))
+_CONFIG_CSP = _csp(re.findall(r"<script>(.*?)</script>", config_ui._CONFIG_PAGE, re.S))
 
 
 def render_standalone_html(
     snapshot: Record | GraphSnapshot, *, live_sse: bool = False, focus_enabled: bool = False,
-    api_token: str = "", title: str | None = None,
+    api_token: str = "", title: str | None = None, config_enabled: bool = False,
 ) -> str:
     """Embed a v1 snapshot as inert JSON in a standalone SVG viewer."""
     if isinstance(snapshot, GraphSnapshot):
@@ -1213,11 +1273,15 @@ def render_standalone_html(
     config = _json({"focus_enabled": enabled, "api_token": api_token}) if enabled else "{}"
     live = (f'<script id="live-config" type="application/json">{config}</script>'
             f'<script id="live-script">{_LIVE_JS}</script>') if live_sse else ""
+    ui = _UI
+    if live_sse and config_enabled:
+        ui = ui.replace('<div class="exports">', '<div class="exports"><a id="open-config" class="config-link" '
+                        'href="/config" target="_blank" rel="noopener">配置中心</a>', 1)
     return (
         '<!doctype html><html lang="zh-CN"><head><meta charset="utf-8">'
         '<meta name="viewport" content="width=device-width,initial-scale=1">'
         f'<title>{title}</title><style>{_CSS}</style><style id="graph-style">{_GRAPH_CSS}</style>'
-        f'</head><body>{_UI}<script id="snapshot-data" type="application/json">{_json(_offline_data(snapshot))}</script>'
+        f'</head><body>{ui}<script id="snapshot-data" type="application/json">{_json(_offline_data(snapshot))}</script>'
         f'<script>{_VIEW_JS}</script>{live}</body></html>'
     )
 

@@ -14,7 +14,7 @@ from threading import Lock, Thread
 import time
 from typing import Any, Protocol
 
-from . import memory as memory_module, v1_driver, viz_auto
+from . import memory as memory_module, repo_rules, v1_driver, viz_auto
 from .comms import EventComms
 from .contracts import (
     AuditVerdict, BoardTask, Briefing, DEFAULT_MAX_CONCURRENT_JOBS, EventEmitter,
@@ -203,7 +203,7 @@ class FormationOrchestrator:
         resources: ResourceManager | None = None,
         no_viz: bool = False,
     ):
-        self.spec = spec
+        self.spec, self._repo_rules = repo_rules.enrich_execution_spec(spec)
         self.executor = executor
         self.comms = comms or getattr(memory, "comms", None) or getattr(executor, "comms", None)
         self.ledger = ledger or next(
@@ -454,6 +454,7 @@ class FormationOrchestrator:
             "verify_commands": list(dict.fromkeys(checks)),
             "closeout_mode": self.spec.closeout_policy.mode,
             "blockers": blockers,
+            "matched_rules": [pack.pack_id for pack in self._repo_rules],
         }
 
     def _snapshot(self, work_dir: str, *, fallback: str = "", include_dirty: bool = True) -> str:
@@ -631,10 +632,23 @@ class FormationOrchestrator:
             if node is None:
                 raise RuntimeError(f"No eligible fleet node for {runner} ({hosts})")
         verify_commands = _strings(self.spec.verify_command) if checks is None else checks
+        objective = objective or f"{self.spec.title}\n\n{self.spec.description}"
+        criteria = list(self.spec.criteria)
+        if self._repo_rules:
+            rules = repo_rules.evaluate_repo_rules(
+                self.repo, stage="briefing", work_dir=work_dir, base_sha=base_sha,
+                run_id=self.run_id, repo_hint=self.repo,
+            )
+            if rules.blocked:
+                raise RuntimeError(rules.summary or "Blocked by repository rules")
+            constraints = list(dict.fromkeys([*constraints, *rules.merged_constraints]))
+            criteria = list(dict.fromkeys([*criteria, *rules.merged_criteria]))
+            verify_commands = list(dict.fromkeys([*verify_commands, *rules.extra_verify_commands]))
+            if rules.briefing_blocks:
+                objective = "\n\n".join([objective, *rules.briefing_blocks])
         briefing = Briefing(
             self.run_id, task_id, attempt_id, role, mode, base_sha, branch or self.spec.target_branch or "HEAD",
-            objective or f"{self.spec.title}\n\n{self.spec.description}",
-            allowed_paths=paths, verify_commands=verify_commands, acceptance_criteria=list(self.spec.criteria),
+            objective, allowed_paths=paths, verify_commands=verify_commands, acceptance_criteria=criteria,
             dependency_refs=refs, next_checkpoint_ref=checkpoint.checkpoint_id if checkpoint else "",
             replay_after=self.ledger.latest_seq(self.run_id), constraints=constraints,
         )
@@ -825,6 +839,19 @@ class FormationOrchestrator:
                 result.status, result.output_tail = "error", "Verification returned a different subject SHA"
         else:
             result = VerifyResult(check_id, command, sha, status, output_tail=output[-4000:])
+        if result.passed and self._repo_rules:
+            try:
+                rules = repo_rules.evaluate_repo_rules(
+                    self.repo, stage="qa" if check_id == "qa" else "verify", work_dir=task.work_dir,
+                    target_sha=sha, base_sha=self.base_sha, run_id=self.run_id, repo_hint=self.repo,
+                )
+                failure = "" if rules.passed else "\n".join(dict.fromkeys(
+                    [rules.summary, *(defect for item in rules.results for defect in item.defects)]))
+            except (OSError, ValueError) as exc:
+                failure = f"Repository rules: {exc}"
+            if failure:
+                result.status = "fail"
+                result.output_tail = "\n".join(filter(None, [result.output_tail, failure]))[-4000:]
         self.ledger.save_verify_result(self.run_id, task.task_id, task.attempt_id, result)
         if result.status != "not_run":
             attempt.verify_passed = result.passed

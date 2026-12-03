@@ -165,70 +165,100 @@ class ResourceManager:
         return (1 if degraded else 0, -round(reliability, 4), index)
 
     def _profile(self, runner_id: str) -> RunnerProfile | None:
+        stack = self._stack()
+        return self._configured_profile(runner_id, stack, stack.runner_executor(runner_id))
+
+    def _configured_profile(self, runner_id, stack, executor) -> RunnerProfile | None:
         name, explicit, model = runner_id.partition(":")
         base = "cursor-mid" if name in {"cursor", "cursor-agent"} else name
-        if base not in _BUILTINS or (explicit and (
-            base not in _DYNAMIC_BASES or not model or model.startswith("-")
+        if runner_id == "mock":
+            return RunnerProfile(
+                id=runner_id, adapter="mock", binary=v1_driver.RUNNERS["mock"]["bin"],
+                model_id="", model_family="mock", tier="low", quota_bucket="mock",
+                interactive=False, supports_add_dir=False, supports_readonly=True,
+            )
+        if executor is None or (explicit and (
+            (base in _BUILTINS and base not in _DYNAMIC_BASES)
+            or not model or model.startswith("-")
         )):
             return None
-
-        tier, default_model, family, quota = _BUILTINS[base]
-        binary = v1_driver.RUNNERS["omp" if base == "glm-5.3" else base]["bin"]
-        unified_cursor = binary == "cursor-agent" and v1_driver.cursor_agent_is_unified()
-        readonly = base in {"codex", "claude", "mock"} or (binary == "cursor-agent" and not unified_cursor)
-        if self.auto_adapt and not explicit and base != "mock":
+        cli, meta, rule = executor
+        if not meta["enabled"]:
+            return None
+        tier, default_model, family, quota = _BUILTINS.get(
+            base, ("mid", "", meta["default_family"], meta["quota_bucket"]),
+        )
+        configured_slot = rule is not None and rule != model_stack.DEFAULT_SLOT_RULES.get(rule.slot)
+        if configured_slot and not explicit:
+            tier, default_model, family, quota = rule.tier, rule.fallback_model, rule.family, rule.quota_bucket
+        if family == "unknown":
+            family = meta["default_family"]
+        binary = str(meta["bin"] or cli)
+        unified_cursor = cli == "cursor-agent" and v1_driver.cursor_agent_is_unified(binary)
+        readonly = meta["supports_readonly"]
+        if readonly is None:
+            readonly = not unified_cursor if cli == "cursor-agent" else bool(rule and rule.readonly_capable)
+        add_dir = meta["supports_add_dir"]
+        if add_dir is None:
+            add_dir = cli == "cursor-agent" and not unified_cursor
+        if (self.auto_adapt or configured_slot) and not explicit and rule is not None:
             try:
-                resolved = self._stack().resolve_slot(
+                resolved = stack.resolve_slot(
                     base,
                     telemetry=self._telemetry(group_by="model"),
                     refresh=False,
-                    unified_cursor=unified_cursor if binary == "cursor-agent" else None,
+                    unified_cursor=unified_cursor if cli == "cursor-agent" else None,
                 )
-                if binary == "cursor-agent":
-                    model = resolved.model_id or v1_driver.resolve_cursor_model(base)
-                    if base == "cursor-glm" and unified_cursor and _model_family(model) != "glm":
-                        model = "glm-5.2-high"
-                elif resolved.model_id:
+                if configured_slot:
                     model = resolved.model_id
+                elif cli == "cursor-agent":
+                    model = resolved.model_id or v1_driver.resolve_cursor_model(base, unified=unified_cursor)
                 else:
-                    model = os.environ.get("HFLOW_AGY_MODEL", "").strip() if base == "agy" else default_model
+                    model = resolved.model_id or default_model
                 if resolved.model_family and resolved.model_family != "unknown":
                     family = resolved.model_family
             except Exception:
-                if binary == "cursor-agent":
-                    model = v1_driver.resolve_cursor_model(base)
+                if cli == "cursor-agent" and not configured_slot:
+                    model = v1_driver.resolve_cursor_model(base, unified=unified_cursor)
                 else:
-                    model = os.environ.get("HFLOW_AGY_MODEL", "").strip() if base == "agy" else default_model
-        elif binary == "cursor-agent":
-            model = v1_driver.resolve_cursor_model(f"cursor:{model}" if explicit else base)
-            if base == "cursor-glm" and not explicit and unified_cursor and _model_family(model) != "glm":
-                # Keep the GLM tier pinned on a GLM family model when unified defaults point elsewhere.
-                model = "glm-5.2-high"
+                    model = default_model
+        elif cli == "cursor-agent" and not explicit:
+            model = v1_driver.resolve_cursor_model(base, unified=unified_cursor)
         elif not explicit:
-            model = os.environ.get("HFLOW_AGY_MODEL", "").strip() if base == "agy" else default_model
+            model = os.environ.get("HFLOW_AGY_MODEL", "").strip() if cli == "agy" else default_model
+        if base == "cursor-glm" and not explicit and not configured_slot and unified_cursor and _model_family(model) != "glm":
+            # Keep the legacy GLM tier on a GLM family model.
+            model = "glm-5.2-high"
 
-        if explicit or (base == "agy" and model):
+        if explicit or (cli == "agy" and model):
             detected_family = _model_family(model)
-            if detected_family != "unknown" or base not in {"claude", "codex", "agy"}:
+            if detected_family != "unknown" or cli in {"cursor-agent", "omp", "grok"}:
                 family = detected_family
-        if base == "omp":
+        if base == "omp" and not configured_slot:
             quota = _OMP_QUOTAS.get(family, "omp")
         return RunnerProfile(
             id=runner_id,
-            adapter="mock" if base == "mock" else "headless",
+            adapter="headless",
             binary=binary,
             model_id=model,
             model_family=family,
             tier=tier,
             quota_bucket=quota,
-            interactive=base != "mock",
-            structured_output=base != "mock",
-            supports_add_dir=base not in {"grok", "mock"} and not unified_cursor,
-            supports_readonly=readonly,
+            structured_output=meta["builtin"],
+            supports_add_dir=bool(add_dir),
+            supports_readonly=bool(readonly),
         )
 
+    def _runner_ids(self) -> list[str]:
+        stack = self._stack()
+        return list(dict.fromkeys([
+            *_BUILTINS,
+            *map(_runner_id, stack.rules()),
+            *map(_runner_id, stack.executors()),
+        ]))
+
     def builtin_profiles(self) -> dict[str, RunnerProfile]:
-        return {runner_id: profile for runner_id in _BUILTINS
+        return {runner_id: profile for runner_id in self._runner_ids()
                 if (profile := self._profile(runner_id)) is not None}
 
     def _store_failure(
@@ -243,16 +273,22 @@ class ResourceManager:
 
     def probe_runner_health(self, runner_id: str, *, force: bool = False) -> RunnerHealth:
         runner_id = _runner_id(runner_id)
+        stack = self._stack()
+        executor = stack.runner_executor(runner_id)
+        if executor is not None and not executor[1]["enabled"]:
+            return self._store_failure(
+                runner_id, f"Executor {executor[0]} disabled in config", "local", "config", "blocked", 0,
+            )
         cached = self.ledger.get_runner_health(runner_id)
         now = time.time()
-        if not force and cached is not None:
+        if not force and cached is not None and cached.failure_domain != "config":
             if cached.retry_after > now:
                 return cached
             retry_blocked = cached.status == "blocked" and cached.retry_after > 0
             if not retry_blocked and now - cached.checked_at < self.health_ttl_secs:
                 return cached
 
-        profile = self._profile(runner_id)
+        profile = self._configured_profile(runner_id, stack, executor)
         problem = ""
         if profile is None:
             problem = f"Unknown runner: {runner_id}"
@@ -260,7 +296,7 @@ class ResourceManager:
             problem = f"Executable not found: {profile.binary}"
         else:
             try:
-                problem = self._probe_cli(profile, binary)
+                problem = self._probe_cli(profile, binary, executor)
             except subprocess.TimeoutExpired as exc:
                 return self.record_runtime_failure(runner_id, f"CLI probe timeout: {exc}")
             except OSError as exc:
@@ -270,41 +306,41 @@ class ResourceManager:
             return self._store_failure(runner_id, problem, "local", "cli_compat", "blocked", 0)
 
         reason = ""
-        if profile.binary == "agy" and not profile.model_id:
+        if executor is not None and executor[0] == "agy" and not profile.model_id:
             reason = "No explicit AGY model. Set HFLOW_AGY_MODEL or use agy:<model> if the CLI default is unavailable."
         health = RunnerHealth(runner_id, status="healthy", reason=reason, checked_at=time.time())
         self.ledger.upsert_runner_health(health)
         return health
 
-    def _probe_cli(self, profile: RunnerProfile, binary: str) -> str:
+    def _probe_cli(self, profile: RunnerProfile, binary: str, executor) -> str:
         if profile.id == "mock":
             return ""
-        help_cmd = [binary, "exec", "--help"] if profile.binary == "codex" else [binary, "--help"]
+        cli, meta, _ = executor
+        help_cmd = [binary, "exec", "--help"] if cli == "codex" else [binary, "--help"]
         proc = subprocess.run(help_cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=10)
         help_text = v1_driver.strip_ansi(_process_output(proc).decode("utf-8", errors="replace"))
         if proc.returncode != 0:
             return f"{profile.binary} --help exited {proc.returncode}: {help_text.strip()}"
 
         # Check the options emitted by the L3 builder, including its explicit-model path.
-        required = {"--model", *self._headless_options(profile, False)}
+        required = {meta["model_flag"], *self._configured_options(profile, False, cli, meta)}
         if profile.supports_readonly:
-            required.update(self._headless_options(profile, True))
-        required = {arg.split("=", 1)[0] for arg in required if arg.startswith("-")}
+            required.update(self._configured_options(profile, True, cli, meta))
+        required = {arg.split("=", 1)[0] for arg in required if arg and arg.startswith("-")}
         advertised = set(_HELP_FLAGS.findall(help_text))
         missing = required - advertised
         if missing:
             return f"{profile.binary} --help is missing {', '.join(sorted(missing))}"
 
-        if profile.binary == "cursor-agent":
+        if cli == "cursor-agent" and profile.model_id:
             proc = subprocess.run(
                 [binary, "--list-models"], stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=15,
             )
             models_text = v1_driver.strip_ansi(_process_output(proc).decode("utf-8", errors="replace"))
             if proc.returncode != 0:
                 return f"{profile.binary} --list-models exited {proc.returncode}: {models_text.strip()}"
-            discovered, default_m = model_stack.parse_cursor_models(
-                models_text, unified=not profile.supports_readonly,
-            )
+            unified = v1_driver.cursor_agent_is_unified(profile.binary)
+            discovered, default_m = model_stack.parse_cursor_models(models_text, unified=unified)
             listed = {m.model_id for m in discovered}
             if default_m:
                 listed.add(default_m)
@@ -323,7 +359,7 @@ class ResourceManager:
                             clis={
                                 "cursor-agent": model_stack.CliCatalogEntry(
                                     binary="cursor-agent",
-                                    unified=not profile.supports_readonly,
+                                    unified=unified,
                                     ok=True,
                                     default_model=default_m,
                                     models=discovered,
@@ -334,7 +370,7 @@ class ResourceManager:
                             profile.id,
                             telemetry=self._telemetry(group_by="model"),
                             refresh=False,
-                            unified_cursor=not profile.supports_readonly,
+                            unified_cursor=unified,
                         )
                         if adapted.model_id and adapted.model_id in listed:
                             return ""
@@ -344,7 +380,7 @@ class ResourceManager:
         return ""
 
     def probe_all_runners(self, *, force: bool = False) -> dict[str, RunnerHealth]:
-        return {runner_id: self.probe_runner_health(runner_id, force=force) for runner_id in _BUILTINS}
+        return {runner_id: self.probe_runner_health(runner_id, force=force) for runner_id in self._runner_ids()}
 
     def record_runtime_failure(
         self,
@@ -406,7 +442,7 @@ class ResourceManager:
         exclude_families: set[str] | None = None,
         fleet_nodes: list[FleetNode] | None = None,
     ) -> list[RunnerProfile]:
-        ids = _BUILTINS if candidates is None else dict.fromkeys(map(_runner_id, candidates))
+        ids = self._runner_ids() if candidates is None else dict.fromkeys(map(_runner_id, candidates))
         excluded = exclude_families or set()
         healthy = []
         for runner_id in ids:
@@ -433,7 +469,7 @@ class ResourceManager:
     ) -> RunnerProfile | None:
         primary_id = _runner_id(primary_runner)
         primary = self._profile(primary_id)
-        ids = candidates if candidates is not None else [name for name in _BUILTINS if name != "mock"]
+        ids = candidates if candidates is not None else [name for name in self._runner_ids() if name != "mock"]
         healthy = self.healthy_runners(
             [name for name in ids if _runner_id(name) != primary_id], require_readonly=require_readonly,
         )
@@ -464,7 +500,7 @@ class ResourceManager:
     ) -> list[RunnerProfile]:
         if count < 2:
             return []
-        ids = requested or [name for name in _BUILTINS if name != "mock"]
+        ids = requested or [name for name in self._runner_ids() if name != "mock"]
         healthy = self.healthy_runners(ids)
         telemetry = self._telemetry(group_by="runner")
         by_family: dict[str, list[tuple[int, RunnerProfile]]] = {}
@@ -536,8 +572,11 @@ class ResourceManager:
         return result
 
     @staticmethod
-    def _headless_options(profile: RunnerProfile, readonly: bool) -> list[str]:
-        binary = profile.binary
+    def _headless_options(
+        profile: RunnerProfile, readonly: bool, *, cli: str | None = None,
+        unified_cursor: bool | None = None,
+    ) -> list[str]:
+        binary = cli or profile.binary
         if binary == "codex":
             return ["--sandbox", "read-only" if readonly else "workspace-write", "--json"]
         if binary == "claude":
@@ -550,12 +589,23 @@ class ResourceManager:
             return ["--print", "--dangerously-skip-permissions"]
         if binary == "omp":
             return ["--print", "--auto-approve", "--approval-mode=yolo"]
-        if binary == "grok" or (binary == "cursor-agent" and not profile.supports_readonly):
+        if binary == "grok" or (binary == "cursor-agent" and (
+            unified_cursor if unified_cursor is not None else not profile.supports_readonly
+        )):
             return ["--single", "--always-approve", "--permission-mode", "bypassPermissions",
                     "--sandbox", "disabled", "--no-plan"]
         if readonly:
             return ["--print", "--trust", "--mode", "ask"]
         return ["--print", "--force", "--sandbox", "disabled", "--trust", "--approve-mcps"]
+
+    def _configured_options(self, profile: RunnerProfile, readonly: bool, cli: str, meta: dict) -> list[str]:
+        options = meta["headless_args"]
+        if options is None:
+            options = self._headless_options(
+                profile, readonly, cli=cli,
+                unified_cursor=v1_driver.cursor_agent_is_unified(profile.binary) if cli == "cursor-agent" else None,
+            )
+        return [*options, *meta["extra_args"]]
 
     def build_headless_cmd(
         self,
@@ -565,7 +615,12 @@ class ResourceManager:
         readonly: bool = False,
     ) -> list[str]:
         """Build a real non-interactive invocation for the selected runner and model."""
-        profile = self._profile(_runner_id(runner))
+        runner_id = _runner_id(runner)
+        stack = self._stack()
+        executor = stack.runner_executor(runner_id)
+        if executor is not None and not executor[1]["enabled"]:
+            raise ValueError(f"Executor {executor[0]} disabled in config")
+        profile = self._configured_profile(runner_id, stack, executor)
         if profile is None:
             raise ValueError(f"Unknown runner: {runner}")
         if readonly and not profile.supports_readonly:
@@ -573,14 +628,17 @@ class ResourceManager:
         if profile.id == "mock":
             return [profile.binary, "-c", "import sys; print(sys.argv[1])", prompt]
 
-        options = self._headless_options(profile, readonly)
+        cli, meta, _ = executor
+        options = self._configured_options(profile, readonly, cli, meta)
         binary = profile.binary
-        if binary == "codex":
+        if cli == "codex":
             prefix = [binary, "--ask-for-approval", "never", "exec"]
         else:
             prefix = [binary]
-        model_args = ["--model", profile.model_id] if profile.model_id else []
+        model_flag = meta["model_flag"]
+        model_args = [model_flag, profile.model_id] if model_flag and profile.model_id else []
         if "--single" in options:
-            return [*prefix, *options[1:], *model_args, f"--single={prompt}"]
-        separator = ["--"] if binary == "claude" or prompt.startswith("-") else []
+            options.remove("--single")
+            return [*prefix, *options, *model_args, f"--single={prompt}"]
+        separator = ["--"] if cli == "claude" or prompt.startswith("-") else []
         return [*prefix, *options, *model_args, *separator, prompt]

@@ -4,6 +4,7 @@
 import argparse
 import concurrent.futures
 import fnmatch
+from functools import lru_cache
 import hashlib
 import json
 import os
@@ -14,6 +15,10 @@ import subprocess
 import sys
 import threading
 import time
+
+if not __package__:  # Support invoking the legacy driver as a script.
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from hflow import model_stack
 
 def _default_extra_path() -> list[str]:
     home = Path.home()
@@ -125,20 +130,14 @@ def effective_cursor_tier_models(unified: bool | None = None) -> dict[str, str]:
             pass
     return models
 
-_CURSOR_UNIFIED_CACHE: bool | None = None
-
-
-def cursor_agent_is_unified() -> bool:
+@lru_cache(maxsize=16)
+def cursor_agent_is_unified(binary: str = "cursor-agent") -> bool:
     """Detect whether local `cursor-agent` is the unified Grok Build TUI (`--always-approve`)."""
-    global _CURSOR_UNIFIED_CACHE
-    if _CURSOR_UNIFIED_CACHE is not None:
-        return _CURSOR_UNIFIED_CACHE
-    if not shutil.which("cursor-agent"):
-        _CURSOR_UNIFIED_CACHE = False
+    if not shutil.which(binary):
         return False
     try:
         proc = subprocess.run(
-            ["cursor-agent", "--help"],
+            [binary, "--help"],
             stdout=subprocess.PIPE,
             stderr=subprocess.STDOUT,
             text=True,
@@ -146,16 +145,15 @@ def cursor_agent_is_unified() -> bool:
             check=False,
         )
         out = proc.stdout or ""
-        _CURSOR_UNIFIED_CACHE = ("--always-approve" in out and "--permission-mode" in out)
+        return "--always-approve" in out and "--permission-mode" in out
     except Exception:
-        _CURSOR_UNIFIED_CACHE = False
-    return _CURSOR_UNIFIED_CACHE
+        return False
 
 
-def resolve_cursor_model(runner: str) -> str:
+def resolve_cursor_model(runner: str, *, unified: bool | None = None) -> str:
     if runner.startswith("cursor:"):
         return runner.split(":", 1)[1]
-    models = effective_cursor_tier_models()
+    models = effective_cursor_tier_models(unified)
     return models.get(runner, models["cursor-mid"])
 
 # Equivalent Grok 4.7 xhigh medium-tier resource pool: balanced 1:1 across grok-cli and cursor-agent
@@ -454,9 +452,14 @@ def save_mid_pool_history(recent: list[str], path: Path | None = None) -> None:
 
 
 def available_mid_pool(available_pool: tuple[str, ...] | None = None) -> list[str]:
-    if available_pool is not None:
-        return [r for r in available_pool if r in MID_GROK_POOL]
-    return [r for r in MID_GROK_POOL if shutil.which(runner_bin(r))]
+    stack = model_stack.ModelStack()
+    pool = MID_GROK_POOL if available_pool is None else available_pool
+    return [
+        runner for runner in pool
+        if runner in MID_GROK_POOL and (executor := stack.runner_executor(runner)) is not None
+        and executor[1]["enabled"]
+        and (available_pool is not None or shutil.which(str(executor[1]["bin"] or executor[0])))
+    ]
 
 
 def _v1_existing_ledger():
@@ -642,93 +645,54 @@ def resolve_retry_runner(
 
 
 def normalize_runner(raw: str) -> str:
-    s = raw.strip()
-    low = s.lower()
-    if low in MID_BALANCED_ALIASES:
+    prefix, explicit, model = raw.strip().partition(":")
+    name = model_stack.canonical_slot(prefix)
+    model = model.strip()
+    if not explicit and name in MID_BALANCED_ALIASES:
         return "mid"
-    if low == "grok-cli":
-        return "grok"
-    if low in ("cursor", "cursor-agent"):
-        return "cursor-mid"
-    if low in ("cursor-opus", "opus"):
-        return "cursor-high"
-    if low in ("cursor-sonnet", "sonnet"):
-        return "cursor-sonnet"
-    if low in ("omp-glm", "glm-5.3", "glm-5p3"):
-        resolved_model = "zai-org/GLM-5.3"
-        try:
-            from . import model_stack
-            rs = model_stack.ModelStack().resolve_slot("omp-glm", refresh=False)
-            if rs.model_id:
-                resolved_model = rs.model_id
-        except Exception:
-            pass
-        return f"omp:{resolved_model}"
-    if low == "glm-5.3-flash":
-        return "omp:zai-org/GLM-5.3-Flash"
-    if low in ("glm", "glm-5.2"):
-        return "cursor-glm"
-    if low.startswith("cursor:"):
-        model_id = s.split(":", 1)[1].strip()
-        mlow = model_id.lower()
-        if mlow in ("auto", "default", "default[]") or mlow.startswith("composer"):
-            die(
-                f"已按规则禁用 Cursor 的 auto 与 composer 模型 ('{raw}')；"
-                "高档请用 cursor-high，中档请用 mid / grok / cursor-mid 或 cursor-sonnet，低档请用 cursor-low / cursor-glm / omp-glm（运行 hflow models show 查看实时映射）。"
-            )
-        if mlow in ("glm-5.3", "glm-5p3"):
-            model_id = "glm-5.2-high"
-        if not model_id or not re.match(r"^[a-zA-Z0-9._:\[\]=,@/-]+$", model_id):
-            die(f"非法的 cursor 模型 ID: '{raw}'（示例: cursor:claude-sonnet-5-5-high）")
-        return f"cursor:{model_id}"
-    if low.startswith("omp:"):
-        model_id = s.split(":", 1)[1].strip()
-        if not model_id or not re.match(r"^[a-zA-Z0-9._:\[\]=,@/-]+$", model_id):
-            die(f"非法的 omp 模型 ID: '{raw}'（示例: omp:zai-org/GLM-5.3）")
-        return f"omp:{model_id}"
-    if low.startswith("agy:"):
-        model_id = s.split(":", 1)[1].strip()
-        if not model_id or not re.match(r"^[a-zA-Z0-9._:\[\]=,@/-]+$", model_id):
-            die(f"非法的 agy 模型 ID: '{raw}'（示例: agy:gemini-4-neon-xhigh）")
-        return f"agy:{model_id}"
-    if low.startswith("claude:"):
-        model_id = s.split(":", 1)[1].strip()
-        if not model_id or not re.match(r"^[a-zA-Z0-9._:\[\]=,@/-]+$", model_id):
-            die(f"非法的 claude 模型 ID: '{raw}'（示例: claude:sonnet）")
-        return f"claude:{model_id}"
-    if low.startswith("codex:"):
-        model_id = s.split(":", 1)[1].strip()
-        if not model_id or not re.match(r"^[a-zA-Z0-9._:\[\]=,@/-]+$", model_id):
-            die(f"非法的 codex 模型 ID: '{raw}'（示例: codex:gpt-5.4）")
-        return f"codex:{model_id}"
-    if low.startswith("grok:"):
-        model_id = s.split(":", 1)[1].strip()
-        if not model_id or not re.match(r"^[a-zA-Z0-9._:\[\]=,@/-]+$", model_id):
-            die(f"非法的 grok 模型 ID: '{raw}'（示例: grok:grok-4.7-build-fast@500k）")
-        return f"grok:{model_id}"
-    if low not in RUNNERS:
+    if not explicit and name == "mock":
+        return name
+    if not explicit and name == "glm-5.3-flash":
+        return normalize_runner("omp:zai-org/GLM-5.3-Flash")
+
+    stack = model_stack.ModelStack()
+    executor = stack.runner_executor(raw.strip())
+    if executor is None:
         die(
-            f"未知 runner '{raw}'，可选: codex, claude, agy, mid (自动均衡 grok/cursor-mid), grok, omp, omp-glm, "
-            "cursor, cursor-high, cursor-mid, cursor-sonnet, cursor-low, cursor-glm, glm-5.3, "
-            "cursor:<model_id>, omp:<model_id>, agy:<model_id>, claude:<model_id>, codex:<model_id>, grok:<model_id>"
+            f"未知 runner '{raw}'，可选: {', '.join(stack.rules())}, "
+            f"{', '.join(stack.executors())}, mid, mock"
         )
-    return low
+    cli, meta, _ = executor
+    if not meta["enabled"]:
+        die(f"Executor {cli} disabled in config")
+
+    if not explicit:
+        if name == "omp-glm" and cli == "omp":
+            resolved = stack.resolve_slot(name)
+            return f"omp:{resolved.model_id}" if resolved.model_id else name
+        return name
+    if cli == "cursor-agent":
+        if model_stack.is_banned_cursor_model(model):
+            die(f"已按规则禁用 Cursor 的 auto 与 composer 模型 ('{raw}')")
+        if model.lower() in ("glm-5.3", "glm-5p3"):
+            model = "glm-5.2-high"
+    if not model or model.startswith("-") or not re.fullmatch(r"[a-zA-Z0-9._:\[\]=,@/-]+", model):
+        die(f"非法的 {cli} 模型 ID: '{raw}'")
+    if model_stack._normalize_cli_name(prefix) == cli:
+        name = "cursor" if cli == "cursor-agent" else cli
+    return f"{name}:{model}"
 
 
 def runner_bin(runner: str) -> str:
-    if runner.startswith("cursor:"):
-        return "cursor-agent"
-    if runner.startswith("omp:"):
-        return "omp"
-    if runner.startswith("agy:"):
-        return "agy"
-    if runner.startswith("claude:"):
-        return "claude"
-    if runner.startswith("codex:"):
-        return "codex"
-    if runner.startswith("grok:"):
-        return "grok"
-    return RUNNERS[runner]["bin"]
+    if runner == "mock":
+        return RUNNERS["mock"]["bin"]
+    executor = model_stack.ModelStack().runner_executor(runner)
+    if executor is None:
+        raise KeyError(runner)
+    cli, meta, _ = executor
+    if not meta["enabled"]:
+        raise ValueError(f"Executor {cli} disabled in config")
+    return str(meta["bin"] or cli)
 
 
 def hc_get(tid: str) -> dict | None:
@@ -1231,6 +1195,62 @@ def _ensure_claude_workspace_trusted(path_str: str) -> None:
                     pass
 
 
+def _interactive_runner_command(runner: str, prompt: str, batch_dir: Path, work_dir: str) -> list[str]:
+    stack = model_stack.ModelStack()
+    executor = stack.runner_executor(runner)
+    if executor is None:
+        raise ValueError(f"Unknown runner: {runner}")
+    cli, meta, rule = executor
+    if not meta["enabled"]:
+        raise ValueError(f"Executor {cli} disabled in config")
+
+    binary = str(meta["bin"] or cli)
+    prefix, explicit, model = runner.partition(":")
+    slot = model_stack.canonical_slot(prefix)
+    unified = cli == "cursor-agent" and cursor_agent_is_unified(binary)
+    if not explicit:
+        if rule is not None and (rule != model_stack.DEFAULT_SLOT_RULES.get(slot) or slot == "omp-glm"):
+            model = stack.resolve_slot(slot, unified_cursor=unified if cli == "cursor-agent" else None).model_id
+        elif cli == "cursor-agent":
+            model = resolve_cursor_model(slot, unified=unified)
+        elif cli == "agy":
+            model = os.environ.get("HFLOW_AGY_MODEL", "")
+    add_dir = ["--add-dir", str(batch_dir)] if meta["supports_add_dir"] else []
+    prompt_args = [prompt]
+    if cli == "cursor-agent":
+        options = (
+            ["--always-approve", "--permission-mode", "bypassPermissions", "--sandbox", "disabled", "--no-plan"]
+            if unified else ["-f", "--sandbox", "disabled", "--trust", "--approve-mcps"]
+        )
+        options.extend(add_dir)
+    elif cli == "omp":
+        options = ["--auto-approve", "--approval-mode=yolo", *add_dir]
+    elif cli == "agy":
+        options = ["--dangerously-skip-permissions", "--mode", "auto", *add_dir]
+        prompt_args = ["-i", prompt]
+    elif cli == "claude":
+        _ensure_claude_workspace_trusted(work_dir)
+        _ensure_claude_workspace_trusted(str(batch_dir))
+        _ensure_claude_workspace_trusted(str(Path.home() / ".herdr" / "hflow"))
+        options = ["--dangerously-skip-permissions", *add_dir]
+        prompt_args = ["--", prompt]
+    elif cli == "codex":
+        trust_override = f'projects.{json.dumps(work_dir)}.trust_level="trusted"'
+        options = [
+            "--no-daemon", "--dangerously-bypass-approvals-and-sandbox", "--dangerously-bypass-hook-trust",
+            *add_dir, "-c", trust_override, "-c", "check_for_update_on_startup=false",
+        ]
+        prompt_args = ["--", prompt]
+    elif cli == "grok":
+        options = ["--always-approve", "--permission-mode", "bypassPermissions", "--sandbox", "off", "--no-plan", *add_dir]
+    else:
+        options = add_dir
+
+    model_flag = meta["model_flag"]
+    model_args = [model_flag, model] if model_flag and model else []
+    return [binary, *options, *meta["extra_args"], *model_args, *prompt_args]
+
+
 def launch_hc_worker(
     job_info: dict,
     batch_id: str,
@@ -1262,223 +1282,14 @@ def launch_hc_worker(
         mock_py = batch_dir / "_mock_worker.py"
         if not mock_py.exists():
             mock_py.write_text(MOCK_WORKER_SOURCE, encoding="utf-8")
-        cmd = [
-            hc_bin(),
-            "run",
-            "--bg",
-            "--no-notify",
-            "--name",
-            hc_name,
-            "--cwd",
-            wt_dir,
-            "--json",
-            "--",
-            *env_prefix,
-            sys.executable,
-            "-u",
-            str(mock_py),
-            job_info["prompt_file"],
-            str(ready_file),
-        ]
-    elif runner in CURSOR_TIER_MODELS or runner.startswith("cursor:"):
-        model_id = resolve_cursor_model(runner)
-        if cursor_agent_is_unified():
-            cursor_cli_args = [
-                *env_prefix,
-                "cursor-agent",
-                "--always-approve",
-                "--permission-mode",
-                "bypassPermissions",
-                "--sandbox",
-                "disabled",
-                "--no-plan",
-                "--model",
-                model_id,
-                combined_prompt,
-            ]
-        else:
-            cursor_cli_args = [
-                *env_prefix,
-                "cursor-agent",
-                "-f",
-                "--sandbox",
-                "disabled",
-                "--trust",
-                "--approve-mcps",
-                "--model",
-                model_id,
-                combined_prompt,
-            ]
-        cmd = [
-            hc_bin(),
-            "run",
-            "--bg",
-            "--no-notify",
-            "--name",
-            hc_name,
-            "--cwd",
-            wt_dir,
-            "--json",
-            "--",
-            *cursor_cli_args,
-        ]
-    elif runner == "omp" or runner.startswith("omp:"):
-        omp_args = [
-            *env_prefix,
-            "omp",
-            "--auto-approve",
-            "--approval-mode=yolo",
-            "--add-dir",
-            str(batch_dir),
-        ]
-        if runner.startswith("omp:"):
-            omp_args.extend(["--model", runner.split(":", 1)[1]])
-        omp_args.append(combined_prompt)
-        cmd = [
-            hc_bin(),
-            "run",
-            "--bg",
-            "--no-notify",
-            "--name",
-            hc_name,
-            "--cwd",
-            wt_dir,
-            "--json",
-            "--",
-            *omp_args,
-        ]
-    elif runner == "agy" or runner.startswith("agy:"):
-        agy_args = [
-            *env_prefix,
-            "agy",
-            "--dangerously-skip-permissions",
-            "--mode",
-            "auto",
-            "--add-dir",
-            str(batch_dir),
-        ]
-        if runner.startswith("agy:"):
-            agy_args.extend(["--model", runner.split(":", 1)[1]])
-        elif os.environ.get("HFLOW_AGY_MODEL"):
-            agy_args.extend(["--model", os.environ["HFLOW_AGY_MODEL"]])
-        agy_args.extend(["-i", combined_prompt])
-        cmd = [
-            hc_bin(),
-            "run",
-            "--bg",
-            "--no-notify",
-            "--name",
-            hc_name,
-            "--cwd",
-            wt_dir,
-            "--json",
-            "--",
-            *agy_args,
-        ]
-    elif runner == "claude" or runner.startswith("claude:"):
-        _ensure_claude_workspace_trusted(wt_dir)
-        _ensure_claude_workspace_trusted(str(batch_dir))
-        _ensure_claude_workspace_trusted(str(Path.home() / ".herdr" / "hflow"))
-        claude_args = [
-            *env_prefix,
-            "claude",
-            "--dangerously-skip-permissions",
-            "--add-dir",
-            str(batch_dir),
-        ]
-        if runner.startswith("claude:"):
-            claude_args.extend(["--model", runner.split(":", 1)[1]])
-        claude_args.extend(["--", combined_prompt])
-        cmd = [
-            hc_bin(),
-            "run",
-            "--bg",
-            "--no-notify",
-            "--name",
-            hc_name,
-            "--cwd",
-            wt_dir,
-            "--json",
-            "--",
-            *claude_args,
-        ]
-    elif runner == "codex" or runner.startswith("codex:"):
-        trust_override = f'projects.{json.dumps(wt_dir)}.trust_level="trusted"'
-        codex_args = [
-            *env_prefix,
-            "codex",
-            "--no-daemon",
-            "--dangerously-bypass-approvals-and-sandbox",
-            "--dangerously-bypass-hook-trust",
-            "--add-dir",
-            str(batch_dir),
-            "-c",
-            trust_override,
-            "-c",
-            "check_for_update_on_startup=false",
-        ]
-        if runner.startswith("codex:"):
-            codex_args.extend(["--model", runner.split(":", 1)[1]])
-        codex_args.extend(["--", combined_prompt])
-        cmd = [
-            hc_bin(),
-            "run",
-            "--bg",
-            "--no-notify",
-            "--name",
-            hc_name,
-            "--cwd",
-            wt_dir,
-            "--json",
-            "--",
-            *codex_args,
-        ]
-    elif runner == "grok" or runner.startswith("grok:"):
-        # grok >= 1.0.92 rejects --add-dir ("additionalDirectories is not supported: a session works only in its cwd")
-        grok_args = [
-            *env_prefix,
-            "grok",
-            "--always-approve",
-            "--permission-mode",
-            "bypassPermissions",
-            "--sandbox",
-            "off",
-            "--no-plan",
-        ]
-        if runner.startswith("grok:"):
-            grok_args.extend(["--model", runner.split(":", 1)[1]])
-        grok_args.append(combined_prompt)
-        cmd = [
-            hc_bin(),
-            "run",
-            "--bg",
-            "--no-notify",
-            "--name",
-            hc_name,
-            "--cwd",
-            wt_dir,
-            "--json",
-            "--",
-            *grok_args,
-        ]
+        runner_cmd = [sys.executable, "-u", str(mock_py), job_info["prompt_file"], str(ready_file)]
     else:
-        template = RUNNERS[runner]["template"]
-        full_prompt = prompt_text + build_sync_footer(
-            ready_file, isolation=isolation, owned_paths=owned_paths
-        )
-        cmd = [
-            hc_bin(),
-            "run",
-            "--bg",
-            "--no-notify",
-            "--name",
-            hc_name,
-            "--cwd",
-            wt_dir,
-            "--json",
-            template,
-            full_prompt,
-        ]
+        runner_cmd = _interactive_runner_command(runner, combined_prompt, batch_dir, wt_dir)
+
+    cmd = [
+        hc_bin(), "run", "--bg", "--no-notify", "--name", hc_name, "--cwd", wt_dir,
+        "--json", "--", *env_prefix, *runner_cmd,
+    ]
 
     res = run_cmd(cmd)
     if res.returncode != 0:

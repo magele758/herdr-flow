@@ -14,7 +14,7 @@ from unittest.mock import Mock, patch
 from hflow import cli, model_stack, selftest
 from hflow.contracts import (
     AuditVerdict, CloseoutResult, CONTROL_PLANE_COMMANDS, ExecutionSpec, EXIT_COMPAT_ERROR,
-    EXIT_CONFLICT, EXIT_FORBIDDEN, EXIT_INVALID_INPUT, EXIT_OK, EXIT_TIMEOUT, FleetNode,
+    EXIT_CONFLICT, EXIT_FAILED, EXIT_FORBIDDEN, EXIT_INVALID_INPUT, EXIT_OK, EXIT_TIMEOUT, FleetNode,
     HFLOW_VERSION, SHORTCUT_MODES, WorkerIdentity,
 )
 from hflow.executor import HerdrFleetWorkerExecutor
@@ -231,6 +231,94 @@ class CliTests(unittest.TestCase):
         formation.return_value.execute.assert_not_called()
         ledger.assert_not_called()
         probe.assert_not_called()
+
+    def rules_home(self, **rule):
+        home = self.root / "hflow-rules-home"
+        if rule:
+            pack = home / "rules" / "demo"
+            pack.mkdir(parents=True, exist_ok=True)
+            config = {"pack_id": "demo", "title": "Demo", "match": {"repo_names": ["repo"]}, **rule}
+            (pack / "rule.json").write_text(json.dumps(config), encoding="utf-8")
+        env = patch.dict(os.environ, {"HFLOW_HOME": str(home)})
+        env.start()
+        self.addCleanup(env.stop)
+        return home
+
+    def test_run_spec_applies_matching_repo_rules(self):
+        self.rules_home(min_risk_tier="critical", default_verify_command="make check",
+                        constraints=["Keep the public API"], acceptance_criteria=["Docs updated"])
+        with patch.object(cli, "FormationOrchestrator") as formation:
+            formation.return_value.execute.return_value = {"ok": True}
+            self.invoke("run", "--prompt", "实现功能", "--repo", str(self.workspace), "--criteria", "stable")
+        spec = formation.call_args.args[0]
+        self.assertEqual(spec.verify_command, "make check")
+        self.assertEqual(spec.qa_policy.risk_tier, "critical")
+        self.assertEqual(spec.criteria, ["stable", "Keep the public API", "Docs updated"])
+        restored = ExecutionSpec.from_dict(json.loads(json.dumps(spec.to_dict())))
+        self.assertEqual((restored.risk_tier, restored.qa_policy.risk_tier), ("critical", "critical"))
+
+    def test_rules_cli_list_match_show_check_and_init(self):
+        home = self.rules_home()
+        self.assertEqual(self.invoke("rules", "list")["packs"], [])
+        created = self.invoke("rules", "init", "demo", "--repo", str(self.workspace), "--title", "Demo")
+        self.assertEqual(Path(created["path"]), (home / "rules" / "demo").resolve())
+        self.invoke("rules", "init", "demo", status=EXIT_FAILED)
+        self.assertEqual(self.invoke("rules", "init", "demo", "--force")["pack_id"], "demo")
+        self.invoke("rules", "init", "demo", "--repo", str(self.workspace), "--force")
+        self.assertEqual([pack["pack_id"] for pack in self.invoke("rules", "list")["packs"]], ["demo"])
+        self.assertEqual(self.invoke("rules", "show", "demo")["match"], {"repo_names": ["repo"]})
+        self.invoke("rules", "show", "missing", status=EXIT_INVALID_INPUT)
+        matched = self.invoke("rules", "match", "--repo", str(self.workspace))
+        self.assertEqual(matched["matched_packs"], ["demo"])
+        self.assertEqual(self.invoke("rules", "match", "--repo", str(self.root))["matched_packs"], [])
+
+        passed = self.invoke("rules", "check", "--repo", str(self.workspace), "--stage", "verify")
+        self.assertEqual((passed["status"], passed["passed"]), ("pass", True))
+        config_path = home / "rules" / "demo" / "rule.json"
+        config = json.loads(config_path.read_text(encoding="utf-8"))
+        config["stages"] = {"verify": {"commands": ["echo rule-broken >&2; exit 4"]},
+                            "closeout": {"commands": ["exit 5"], "skip_script": True}}
+        config_path.write_text(json.dumps(config), encoding="utf-8")
+        blocked = self.invoke("rules", "check", "--repo", str(self.workspace), "--work-dir", str(self.workspace),
+                              status=EXIT_FAILED)
+        self.assertTrue(blocked["blocked"])
+        self.assertIn("rule-broken", blocked["summary"])
+        pending = self.invoke("rules", "check", "--repo", str(self.workspace), "--stage", "closeout", "--plan-only")
+        self.assertEqual((pending["status"], pending["passed"]), ("pending_gate", True))
+        self.invoke("rules", "check", "--repo", str(self.workspace), "--stage", "closeout", status=EXIT_FAILED)
+        code, _, err = self.call("rules", "check", "--stage", "deploy")
+        self.assertEqual(code, 2, err)
+
+    def test_config_cli_edits_local_settings_and_starts_ui(self):
+        home = self.rules_home()
+        state = self.invoke("config", "set-executor", "mycli", "--bin", "mycli-bin", "--label", "My CLI",
+                            "--family", "openai", "--model-flag=-m", "--enable")["state"]
+        executor = next(item for item in state["executors"] if item["id"] == "mycli")
+        self.assertEqual((executor["bin"], executor["label"], executor["model_flag"], executor["enabled"]),
+                         ("mycli-bin", "My CLI", "-m", True))
+        self.invoke("config", "add-model", "mycli", "my-model", "--name", "My Model", "--effort", "High")
+        saved = json.loads((home / "config.json").read_text(encoding="utf-8"))
+        self.assertEqual(saved["executors"]["mycli"]["custom_models"],
+                         [{"model_id": "my-model", "display_name": "My Model", "effort": "high"}])
+        slots = self.invoke("config", "set-slot", "my-slot", "--cli", "mycli", "--tier", "mid",
+                            "--mode", "pin", "--model", "my-model")["state"]["slots"]
+        self.assertEqual(next(s for s in slots if s["slot"] == "my-slot")["model_id"], "my-model")
+        self.invoke("config", "add-model", "missing-cli", "x", status=EXIT_INVALID_INPUT)
+        self.invoke("config", "set-executor", "mycli", "--disable")
+        self.assertEqual(self.invoke("config", "show")["config_path"], str((home / "config.json").resolve()))
+        self.invoke("config", "remove-model", "mycli", "my-model")
+        self.assertEqual(json.loads((home / "config.json").read_text())["executors"]["mycli"]["custom_models"], [])
+        with patch.object(cli.config_ui, "serve_config_ui", return_value=0) as serve:
+            self.assertEqual(self.call("config")[0], EXIT_OK)
+            self.assertEqual(self.call("config", "ui", "--port", "8123", "--no-open", "--idle-timeout", "9")[0], EXIT_OK)
+            self.assertEqual(self.call("config", "--port", "70000")[0], EXIT_INVALID_INPUT)
+        self.assertEqual(serve.call_args_list, [
+            unittest.mock.call(port=0, open_browser=True, idle_timeout_secs=0),
+            unittest.mock.call(port=8123, open_browser=False, idle_timeout_secs=9),
+        ])
+        for args in (("rules", "list"), ("rules", "check"), ("config",), ("config", "show")):
+            with self.subTest(args=args):
+                self.assertEqual(self.call(*args, worker=True)[0], EXIT_FORBIDDEN)
 
     def test_v1_commands_dispatch_with_compatible_arguments(self):
         cases = [

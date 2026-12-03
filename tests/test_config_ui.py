@@ -1,0 +1,197 @@
+import http.client
+import json
+import tempfile
+import threading
+import unittest
+from pathlib import Path
+from unittest.mock import patch
+
+from hflow import config_ui, model_stack, repo_rules
+
+
+class ConfigUiTests(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.home = Path(tmp.name)
+        self.config_path = self.home / "config.json"
+        self.catalog_path = self.home / "model-catalog.json"
+        self.options = {"config_path": self.config_path, "rules_home": self.home}
+
+    def mutate(self, action, **payload):
+        reply = config_ui.apply_config_mutation(action, payload, **self.options)
+        self.assertTrue(reply["ok"])
+        self.assertEqual(reply["action"], action)
+        return reply["state"]
+
+    def catalog(self):
+        return model_stack.CatalogSnapshot(clis={
+            "codex": model_stack.CliCatalogEntry(
+                binary="codex", version="1.0", ok=True, default_model="gpt-test",
+                models=[model_stack.DiscoveredModel(cli="codex", model_id="gpt-test")],
+            ),
+        })
+
+    def indexed(self, state, section, key):
+        return {row[key]: row for row in state[section]}
+
+    def test_state_merges_persisted_configuration_catalog_and_rules(self):
+        state = config_ui.get_config_state(**self.options)
+        self.assertEqual(state["config_path"], str(self.config_path.resolve()))
+        self.assertEqual(set(self.indexed(state, "executors", "id")), set(model_stack.SUPPORTED_CLIS))
+        self.assertFalse(self.config_path.exists())
+
+        model_stack.save_catalog(self.catalog(), path=self.catalog_path)
+        repo_rules.init_rule_pack("project", title="Project rules", home=self.home)
+        self.config_path.write_text(json.dumps({
+            "executors": {"codex": {"bin": "codex-wrapper", "disabled_models": ["GPT-TEST"],
+                                    "custom_models": ["gpt-local"]}},
+            "model_stack": {"pins": {"codex": "gpt-local"}},
+        }), encoding="utf-8")
+        with patch.object(config_ui.shutil, "which", side_effect=lambda name: name if name == "codex-wrapper" else None):
+            state = config_ui.get_config_state(**self.options)
+        codex = self.indexed(state, "executors", "id")["codex"]
+        self.assertTrue(codex["installed"])
+        self.assertEqual(codex["version"], "1.0")
+        self.assertEqual({m["model_id"]: (m["custom"], m["disabled"]) for m in codex["models"]},
+                         {"gpt-test": (False, True), "gpt-local": (True, False)})
+        slot = self.indexed(state, "slots", "slot")["codex"]
+        self.assertEqual((slot["mode"], slot["resolved"]["model_id"]), ("pin", "gpt-local"))
+        self.assertEqual([m["model_id"] for m in slot["candidates"]], ["gpt-local"])
+        self.assertEqual(state["tiers"]["high"], list(model_stack.INTENT_TIERS["high"]))
+        self.assertEqual([pack["pack_id"] for pack in state["repo_rules"]], ["project"])
+
+    def test_executor_and_model_mutations_persist(self):
+        state = self.mutate(
+            "upsert_executor", cli="sample", bin="sample-cli", enabled=False,
+            label="Sample", default_family="openai", quota_bucket="sample-quota",
+            model_flag="-m", extra_args=["--interactive"], headless_args=["--batch"],
+            supports_add_dir=True, supports_readonly=True,
+        )
+        executor = self.indexed(state, "executors", "id")["sample"]
+        self.assertFalse(executor["enabled"])
+        self.assertEqual((executor["extra_args"], executor["headless_args"]), (["--interactive"], ["--batch"]))
+        self.assertTrue(executor["supports_add_dir"] and executor["supports_readonly"])
+        self.mutate("upsert_executor", cli="sample", enabled=True)
+        self.mutate("add_model", cli="sample", model_id="gpt-lab", display_name="Lab")
+        self.mutate("add_model", cli="sample", model_id="GPT-lab", family="openai")
+        state = self.mutate("toggle_model", cli="sample", model_id="gpt-lab", enabled=False)
+        model, = self.indexed(state, "executors", "id")["sample"]["models"]
+        self.assertEqual((model["display_name"], model["family"]), ("Lab", "openai"))
+        self.assertTrue(model["disabled"])
+        state = self.mutate("toggle_model", cli="sample", model_id="gpt-lab", enabled=True)
+        self.assertFalse(self.indexed(state, "executors", "id")["sample"]["models"][0]["disabled"])
+        self.mutate("toggle_model", cli="sample", model_id="gpt-lab", enabled=False)
+        state = self.mutate("remove_model", cli="sample", model_id="gpt-lab")
+        executor = self.indexed(state, "executors", "id")["sample"]
+        self.assertEqual((executor["models"], executor["disabled_models"]), ([], []))
+        self.mutate("delete_executor", cli="sample")
+        self.assertNotIn("sample", self.indexed(config_ui.get_config_state(**self.options), "executors", "id"))
+
+    def test_slot_mutations_cover_all_modes_and_tier_removal(self):
+        self.mutate("upsert_executor", cli="sample", default_family="qwen")
+        self.mutate("add_model", cli="sample", model_id="qwen-test")
+        state = self.mutate("upsert_slot", slot="review", cli="sample", tier="mid",
+                            mode="adaptive", fallback_model="qwen-fallback")
+        slot = self.indexed(state, "slots", "slot")["review"]
+        self.assertEqual((slot["mode"], slot["resolved"]["model_id"]), ("adaptive", "qwen-test"))
+        state = self.mutate("upsert_slot", slot="review", mode="pin", model_id="qwen-test")
+        self.assertEqual(self.indexed(state, "slots", "slot")["review"]["mode"], "pin")
+        state = self.mutate("upsert_slot", slot="review", mode="native")
+        slot = self.indexed(state, "slots", "slot")["review"]
+        self.assertEqual((slot["mode"], slot["model_id"], slot["resolved"]["model_id"]), ("native", "", ""))
+        state = self.mutate("set_tiers", tiers={"audit": ["review", "codex"]})
+        self.assertEqual(state["tiers"]["audit"], ["review", "codex"])
+        with self.assertRaisesRegex(ValueError, "still assigned"):
+            self.mutate("delete_executor", cli="sample")
+        state = self.mutate("delete_slot", slot="review")
+        self.assertEqual(state["tiers"]["audit"], ["codex"])
+        self.assertNotIn("review", self.indexed(state, "slots", "slot"))
+
+    def test_refresh_catalog_publishes_discovery_without_writing_config(self):
+        with patch.object(model_stack, "discover_all_clis", return_value=self.catalog()) as discover:
+            config_ui.get_config_state(**self.options)
+            discover.assert_not_called()
+            state = self.mutate("refresh_catalog")
+        discover.assert_called_once()
+        self.assertTrue(self.catalog_path.is_file())
+        self.assertFalse(self.config_path.exists())
+        self.assertEqual(self.indexed(state, "executors", "id")["codex"]["default_model"], "gpt-test")
+        state = self.mutate("toggle_model", cli="codex", model_id="gpt-test", enabled=False)
+        self.assertTrue(self.indexed(state, "executors", "id")["codex"]["models"][0]["disabled"])
+
+    def test_rejected_mutations_preserve_previous_config(self):
+        self.mutate("upsert_executor", cli="sample")
+        before = self.config_path.read_bytes()
+        for action, payload, error in [
+            ("unknown", {}, "Unknown config action"),
+            ("upsert_executor", {"cli": "sample", "enabled": "false"}, "must be true or false"),
+            ("delete_executor", {"cli": "codex"}, "Built-in"),
+            ("remove_model", {"cli": "sample", "model_id": "unknown"}, "Not a custom model"),
+            ("upsert_slot", {"slot": "cursor-high", "mode": "pin", "model_id": "auto"}, "blocked by policy"),
+            ("set_tiers", {"tiers": {"high": ["codex", "codex"]}}, "unknown or duplicate"),
+        ]:
+            with self.subTest(action=action), self.assertRaisesRegex(ValueError, error):
+                self.mutate(action, **payload)
+            self.assertEqual(self.config_path.read_bytes(), before)
+
+    def test_http_enforces_loopback_host_origin_and_csrf_token(self):
+        with self.assertRaisesRegex(ValueError, "bind to 127.0.0.1"):
+            config_ui.create_config_server(host="0.0.0.0", **self.options)
+        with config_ui.create_config_server(**self.options) as server:
+            thread = threading.Thread(target=server.serve_forever, kwargs={"poll_interval": 0.01}, daemon=True)
+            thread.start()
+
+            def request(method="GET", path="/api/config", headers=(), body=None):
+                conn = http.client.HTTPConnection("127.0.0.1", server.server_port, timeout=3)
+                try:
+                    conn.putrequest(method, path, skip_host=True)
+                    for key, value in headers:
+                        conn.putheader(key, value)
+                    if body is not None:
+                        conn.putheader("Content-Type", "application/json")
+                        conn.putheader("Content-Length", str(len(body)))
+                    conn.endheaders(body)
+                    reply = conn.getresponse()
+                    return reply.status, reply.read().decode("utf-8")
+                finally:
+                    conn.close()
+
+            try:
+                loopback = ("Host", f"127.0.0.1:{server.server_port}")
+                localhost = ("Host", f"localhost:{server.server_port}")
+                origin = ("Origin", server.origin)
+                token = ("X-Hflow-Token", server.token)
+                data = json.dumps({"action": "upsert_executor", "payload": {"cli": "sample"}}).encode()
+                status, page = request(path="/config", headers=[loopback, origin])
+                self.assertEqual(status, 200)
+                self.assertIn(server.token, page)
+                status, reply = request(headers=[localhost])
+                self.assertEqual(status, 200)
+                self.assertTrue(json.loads(reply)["ok"])
+                self.assertNotIn(server.token, reply)
+                for headers, reason in [
+                    ([("Host", "example.invalid"), origin, token], "Host"),
+                    ([loopback, localhost, origin, token], "Host"),
+                    ([loopback, ("Origin", "https://example.invalid"), token], "Origin"),
+                    ([localhost, origin, token], "Origin"),
+                    ([loopback, origin], "Token"),
+                    ([loopback, origin, ("X-Hflow-Token", "invalid")], "Token"),
+                    ([loopback, origin, token, token], "Token"),
+                ]:
+                    with self.subTest(reason=reason):
+                        status, reply = request("POST", headers=headers, body=data)
+                        self.assertEqual(status, 403)
+                        self.assertIn(reason, json.loads(reply)["error"])
+                        self.assertFalse(self.config_path.exists())
+                status, reply = request("POST", headers=[loopback, origin, token], body=data)
+                self.assertEqual(status, 200)
+                self.assertIn("sample", self.indexed(json.loads(reply)["state"], "executors", "id"))
+                self.assertIn("sample", json.loads(self.config_path.read_text(encoding="utf-8"))["executors"])
+            finally:
+                server.shutdown()
+                thread.join(3)
+
+
+if __name__ == "__main__":
+    unittest.main()

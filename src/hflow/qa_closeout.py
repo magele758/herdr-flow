@@ -11,12 +11,14 @@ import time
 from typing import Any
 
 try:
+    from . import repo_rules
     from .contracts import (
         VERIFY_STATUSES, VERDICT_DECISIONS, AuditVerdict, CloseoutResult, EventEmitter,
         ExecutionSpec, VerifyResult,
     )
     from .model_stack import detect_model_family
 except ImportError:
+    import repo_rules
     from contracts import (
         VERIFY_STATUSES, VERDICT_DECISIONS, AuditVerdict, CloseoutResult, EventEmitter,
         ExecutionSpec, VerifyResult,
@@ -246,7 +248,7 @@ def run_qa_loop(
 
     def check_budget(result=None):
         nonlocal reported_cost
-        if tier != "high":
+        if tier not in ("high", "critical"):
             return None
         if isinstance(result, dict) and result.get("cost_usd") is not None:
             reported_cost += float(result["cost_usd"])
@@ -312,7 +314,7 @@ def run_qa_loop(
         if verification_ok and not skip_audit:
             available = getattr(run_audit_fn, "available_runners", None)
             auditor = select_audit_runner(primary_runner, available)
-            depth = "strict" if tier == "high" else "lightweight"
+            depth = "strict" if tier in ("high", "critical") else "lightweight"
             audited = run_audit_fn(work_dir, auditor, depth=depth)
             verdict = _audit_verdict(audited, auditor, verify_passed, tail)
             if not verdict.passed and not verdict.defects:
@@ -528,7 +530,8 @@ def run_closeout(
             "--untracked-files=all", "--ignore-submodules=none", cwd=work, strip=False,
         )
         # NUL separates literal paths, and disabling rename detection exposes both endpoints.
-        dirty = {entry[3:]: entry[:2] for entry in status.split("\0") if entry}
+        dirty = {entry[3:]: entry[:2] for entry in status.split("\0") if entry
+                 if not entry[3:].startswith(".hflow/")}
         if allowed_paths is not None:
             scope_paths = []
             for declared in allowed_paths:
@@ -541,9 +544,21 @@ def run_closeout(
             outside = [path for path in dirty if not any(Path(path).is_relative_to(root) for root in scope_paths)]
             if outside:
                 raise RuntimeError("Uncommitted changes outside allowed_paths: " + ", ".join(map(repr, outside)))
-        dirty.pop(".hflow/checkpoint.json", None)
+
+        try:
+            rule_report = repo_rules.evaluate_repo_rules(
+                repo, stage="closeout", work_dir=work, target_sha=head, base_sha=target_sha,
+                apply=apply, run_id=announcement_run_id, repo_hint=repo,
+            )
+        except ValueError as exc:
+            raise RuntimeError(f"Repository rules: {exc}") from exc
+        if apply and (rule_report.blocked or not rule_report.passed):
+            raise RuntimeError(rule_report.summary or "Blocked by repository rules")
 
         if not apply:
+            if rule_report.matched_packs:
+                notes.append(f"Repository rules: {rule_report.summary}")
+                notes.extend(warning for item in rule_report.results for warning in item.warnings)
             notes.append(f"Verified HEAD {head} on {result.work_branch}")
             notes.append(f"Target {result.target_branch} at {target_sha}")
             notes.append("Stage and commit " + ", ".join(map(repr, dirty)) if dirty else "Use existing commit")

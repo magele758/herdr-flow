@@ -1,10 +1,11 @@
 import io
 import json
+import os
 from pathlib import Path
 import subprocess
 from tempfile import TemporaryDirectory
 import unittest
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
 
 from hflow.contracts import AuditVerdict, CloseoutPolicy, EventEmitter, ExecutionSpec, QaPolicy, VerifyResult
 from hflow.qa_closeout import HETEROGENEOUS_AUDIT_PAIRS, run_closeout, run_qa_loop, runner_family, select_audit_runner
@@ -224,6 +225,31 @@ class CloseoutTests(unittest.TestCase):
         self.assertEqual(completed["event"], "closeout_completed")
         for field, expected in result.to_dict().items():
             self.assertEqual(completed[field], expected)
+
+    def test_closeout_ignores_hflow_state_and_enforces_repo_rules(self):
+        pack = self.root / "home" / "rules" / "demo"
+        pack.mkdir(parents=True)
+        (pack / "rule.json").write_text(json.dumps({
+            "pack_id": "demo", "title": "Demo", "match": {"repo_names": ["repo"]},
+            "stages": {"closeout": {"commands": ["echo needs-signoff; exit 1"]}},
+        }), encoding="utf-8")
+        self.write("owned/base.txt", "changed")
+        self.write(".hflow/checkpoint.json", "{}")
+        self.write(".hflow/notes/handoff.md", "local state")
+        with patch.dict(os.environ, {"HFLOW_HOME": str(self.root / "home")}):
+            plan = self.closeout(apply=False, allowed_paths=["owned"])
+            self.assertTrue(plan.ok, plan.summary)
+            self.assertEqual(plan.status, "plan_ready")
+            self.assertIn("Pending gate", plan.summary)
+            self.assertIn("needs-signoff", plan.summary)
+            self.assertNotIn(".hflow", plan.summary)
+            applied = self.closeout(apply=True, allowed_paths=["owned"])
+        self.assertFalse(applied.ok)
+        self.assertEqual(applied.status, "failed")
+        self.assertIn("Gate blocked", applied.summary)
+        self.assertIsNone(applied.commit_sha)
+        self.assertEqual(self.git("rev-parse", "main"), self.base)
+        self.assertEqual(self.git("rev-parse", "HEAD"), self.base)
 
     def test_manual_plan_has_no_git_writes_and_keeps_cleanup_pending(self):
         self.spec.closeout_policy = CloseoutPolicy(mode="manual", auto_push=True)

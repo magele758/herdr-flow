@@ -273,6 +273,57 @@ class WebTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             viz_web.create_viz_server(poll_interval=float("inf"))
 
+    def test_config_center_is_opt_in_and_guarded(self):
+        default = self.serve(run_id="current")
+        self.assertNotIn('id="open-config"', self.request(default, "/")[2])
+        for path in ("/config", "/api/config"):
+            self.assertEqual(self.request(default, path)[0], 404)
+        body = {"action": "upsert_executor", "payload": {"cli": "mycli", "bin": "mycli-bin"}}
+        self.assertEqual(self.post(default, "/api/config", body=body, **{"X-Hflow-Token": default.token})[0], 404)
+
+        with patch.dict("os.environ", {"HFLOW_HOME": str(self.home / "hflow")}):
+            server = self.serve(run_id="current", config_enabled=True)
+            page = self.request(server, "/")[2]
+            self.assertIn('id="open-config" class="config-link" href="/config"', page)
+            self.assertEqual(embedded_json(page, "live-config"), {"focus_enabled": True, "api_token": server.token})
+            connection = http.client.HTTPConnection("127.0.0.1", server.server_port, timeout=3)
+            self.addCleanup(connection.close)
+            connection.request("GET", "/config")
+            with connection.getresponse() as response:
+                self.assertEqual(response.status, 200)
+                csp = response.getheader("Content-Security-Policy")
+                config_page = response.read().decode()
+            self.assertIn("script-src 'sha256-", csp)
+            self.assertNotIn("script-src 'unsafe-inline'", csp)
+            self.assertIn(server.token, config_page)
+            self.assertIn('<body class="embedded">', config_page)
+            state = self.get_json(server, "/api/config")
+            self.assertTrue(state["ok"])
+            self.assertEqual(Path(state["state"]["config_path"]), (self.home / "hflow" / "config.json").resolve())
+
+            token = {"X-Hflow-Token": server.token}
+            self.assertEqual(self.post(server, "/api/config", body=body)[0], 403)
+            self.assertEqual(self.post(server, "/api/config", body=body, Origin="https://outside.test", **token)[0], 403)
+            self.assertEqual(self.post(server, "/api/config", body=body, Host="outside.test", **token)[0], 403)
+            self.assertEqual(self.request(server, "/api/config", method="POST", body=json.dumps(body),
+                                          headers={"Content-Type": "text/plain", **token})[0], 415)
+            invalid = {"action": "unknown", "payload": {}}
+            self.assertEqual(self.post(server, "/api/config", body=invalid, **token)[0], 400)
+            self.assertFalse((self.home / "hflow" / "config.json").exists())
+            status, _, reply = self.post(server, "/api/config", body=body, Origin=server.origin, **token)
+            self.assertEqual(status, 200, reply)
+            self.assertTrue(json.loads(reply)["ok"])
+        saved = json.loads((self.home / "hflow" / "config.json").read_text(encoding="utf-8"))
+        self.assertEqual(saved["executors"]["mycli"]["bin"], "mycli-bin")
+        offline = viz_web.render_standalone_html({"nodes": []}, config_enabled=True)
+        self.assertNotIn('id="open-config"', offline)
+
+    def test_serve_viz_ui_enables_the_config_center(self):
+        with patch.object(viz_web, "create_viz_server", side_effect=RuntimeError("stop")) as create:
+            with self.assertRaises(RuntimeError):
+                viz_web.serve_viz_ui(db_path=self.db_path, open_browser=False)
+        self.assertTrue(create.call_args.kwargs["config_enabled"])
+
     def test_read_requests_do_not_create_missing_database(self):
         missing = self.home / "unused" / "missing.db"
         with patch.object(viz_web, "default_ledger_path", return_value=missing):

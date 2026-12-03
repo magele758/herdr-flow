@@ -562,6 +562,50 @@ class TestParsersAndDiscovery(ModelStackBaseTestCase):
 
 
 class TestCatalogPersistenceAndTTL(ModelStackBaseTestCase):
+    def test_missing_catalog_ignores_empty_and_disabled_executor_models(self) -> None:
+        for config in (
+            {},
+            {"executors": {"sample": {"custom_models": []}}},
+            {"executors": {"sample": {"enabled": False, "custom_models": ["sample-local"]}}},
+        ):
+            with self.subTest(config=config):
+                stack = ms.ModelStack(config=config, catalog_file=self.tmp_path / "missing.json")
+                self.assertIsNone(stack.catalog())
+
+    def test_custom_models_supply_a_catalog_for_resolution_and_pin_validation(self) -> None:
+        cfg_file = self.tmp_path / "config.json"
+        cfg = {
+            "executors": {
+                "sample": {"bin": "sample-wrapper", "default_family": "openai", "custom_models": [
+                    "gpt-lab", {"model_id": "gpt-secondary", "display_name": "Secondary"},
+                ], "disabled_models": ["GPT-SECONDARY"]},
+                "offline": {"enabled": False, "custom_models": ["gpt-offline"]},
+            },
+            "model_stack": {"slots": {"sample-slot": {"cli": "sample", "family": "openai"}}},
+        }
+        cfg_file.write_text(json.dumps(cfg), encoding="utf-8")
+        catalog_file = cfg_file.with_name("model-catalog.json")
+        stack = ms.ModelStack(config=cfg, catalog_file=catalog_file)
+        catalog = stack.catalog()
+        self.assertTrue(catalog.cli_entry("sample").ok)
+        self.assertEqual(catalog.cli_entry("sample").binary, "sample-wrapper")
+        self.assertIsNone(catalog.cli_entry("offline"))
+        resolved = stack.resolve_slot("sample-slot")
+        self.assertEqual((resolved.model_id, resolved.source), ("gpt-lab", "catalog"))
+        self.assertFalse(catalog_file.exists())
+        with self.assertRaisesRegex(ValueError, "not found"):
+            ms.pin_slot("sample-slot", "gpt-secondary", config_path=cfg_file)
+        self.assertEqual(ms.pin_slot("sample-slot", "gpt-lab", config_path=cfg_file)["warning"], "")
+
+        discovered = ms.CatalogSnapshot(clis={"sample": ms.CliCatalogEntry(
+            binary="sample-wrapper", ok=False, error="discovery unavailable",
+            models=[ms.DiscoveredModel(cli="sample", model_id="GPT-LAB")],
+        )})
+        merged = ms.ModelStack(config=cfg, catalog=discovered).catalog().cli_entry("sample")
+        self.assertTrue(merged.ok)
+        self.assertEqual(len(merged.models), 1)
+        self.assertFalse(discovered.cli_entry("sample").ok)
+
     def test_atomic_save_load_ttl_and_partial_refresh(self) -> None:
         snap = self._build_full_catalog()
         saved = ms.save_catalog(snap)

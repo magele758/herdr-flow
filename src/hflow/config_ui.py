@@ -1,0 +1,652 @@
+"""Loopback configuration center UI and API for Herdr Flow executors, models, slots, and repo rules.
+
+Pure Python 3.10+ standard library only. Persists executor and model configurations
+into `$HFLOW_HOME/config.json` without editing source code.
+"""
+
+from __future__ import annotations
+
+import json
+import re
+import secrets
+import shutil
+import signal
+import threading
+import time
+import webbrowser
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+from typing import Any, Mapping
+from urllib.parse import urlsplit
+
+from . import model_stack, repo_rules
+from .contracts import hflow_home
+
+
+_ID = re.compile(r"[a-z0-9][a-z0-9_.-]{0,63}\Z", re.ASCII)
+_MODEL_ID = re.compile(r"[\w./:@=,\[\]-]{1,512}\Z")
+_BOOL_FIELDS = {"enabled", "supports_add_dir", "supports_readonly"}
+_ARG_FIELDS = {"extra_args", "headless_args"}
+_TEXT_FIELDS = {"bin", "label", "model_flag", "default_family", "quota_bucket"}
+# ponytail: one process-wide edit lock; use a shared file lock if other writers need coordination.
+_EDIT_LOCK = threading.Lock()
+
+
+def _config_file(config_path: Path | None) -> Path:
+    return Path(config_path if config_path is not None else hflow_home() / "config.json").expanduser().resolve()
+
+
+def _read_config(path: Path) -> dict[str, Any]:
+    try:
+        raw = json.loads(path.read_text(encoding="utf-8"))
+    except FileNotFoundError:
+        return {}
+    except ValueError as exc:
+        raise ValueError(f"Cannot parse {path}: {exc}") from exc
+    if not isinstance(raw, dict):
+        raise ValueError(f"Expected an object in {path}")
+    return raw
+
+
+def _object(mapping: Mapping[str, Any], key: str) -> Mapping[str, Any]:
+    value = mapping.get(key, {})
+    if not isinstance(value, dict):
+        raise ValueError(f"{key} must be an object")
+    return value
+
+
+def _section(mapping: dict[str, Any], key: str) -> dict[str, Any]:
+    _object(mapping, key)
+    return mapping.setdefault(key, {})
+
+
+def _model_key(value: Any) -> str:
+    if isinstance(value, Mapping):
+        value = value.get("model_id")
+    return value.strip().lower() if isinstance(value, str) else ""
+
+
+def _state(cfg_file: Path, cfg: dict[str, Any], rules_home: Path | None, *, refresh: bool = False) -> dict[str, Any]:
+    catalog_file = cfg_file.with_name("model-catalog.json")
+    metadata = model_stack.executor_metadata(cfg)
+    stack = model_stack.ModelStack(config=cfg, catalog_file=catalog_file)
+    active_catalog = stack.catalog(refresh=refresh)
+    raw_catalog = model_stack.load_catalog(path=catalog_file) or model_stack.CatalogSnapshot()
+    # Merge custom models the same way as the resolver, without hiding disabled rows from the editor.
+    visible_cfg = {"executors": {cli: {**meta, "enabled": True, "disabled_models": []}
+                                 for cli, meta in metadata.items()}}
+    visible_catalog = model_stack.ModelStack(config=visible_cfg, catalog=raw_catalog).catalog()
+    executors = []
+    for cli, meta in metadata.items():
+        entry = visible_catalog.cli_entry(cli) if visible_catalog is not None else None
+        disabled = {_model_key(x) for x in meta.get("disabled_models", [])}
+        custom = {_model_key(x) for x in meta.get("custom_models", [])}
+        models = [{**model.to_dict(), "disabled": _model_key(model.model_id) in disabled,
+                   "custom": _model_key(model.model_id) in custom} for model in (entry.models if entry else [])]
+        executors.append({"id": cli, **meta, "installed": bool(shutil.which(str(meta["bin"]))),
+                          "models": models, "version": entry.version if entry else "",
+                          "discovery_error": entry.error if entry else "",
+                          "default_model": entry.default_model if entry else ""})
+    ms = _object(cfg, "model_stack")
+    pins = _object(ms, "pins")
+    active_stack = model_stack.ModelStack(config=cfg, catalog=raw_catalog)
+    slots = []
+    for name, rule in stack.rules().items():
+        pin = pins.get(name) or ""
+        candidates = active_catalog.models_for(rule.cli) if active_catalog and metadata.get(rule.cli, {}).get("enabled") else []
+        slots.append({**rule.to_dict(), "slot": name, "builtin": name in model_stack.DEFAULT_SLOT_RULES,
+                      "mode": "pin" if pin else "native" if rule.prefer_native else "adaptive",
+                      "model_id": pin, "resolved": active_stack.resolve_slot(name).to_dict(),
+                      "candidates": [m.to_dict() for m in candidates]})
+    return {
+        "config_path": str(cfg_file), "executors": executors, "slots": slots,
+        "tiers": {tier: list(names) for tier, names in stack.tiers().items()},
+        "repo_rules": [p.to_dict() for p in repo_rules.load_rule_packs(rules_home, include_disabled=True)],
+    }
+
+
+def get_config_state(
+    *,
+    config_path: Path | None = None,
+    rules_home: Path | None = None,
+    refresh_catalog: bool = False,
+) -> dict[str, Any]:
+    """Read effective local settings without invoking discovery unless requested."""
+    cfg_file = _config_file(config_path)
+    return _state(cfg_file, _read_config(cfg_file), rules_home, refresh=refresh_catalog)
+
+
+def _text(payload: Mapping[str, Any], key: str, *, empty: bool = False) -> str:
+    raw = payload.get(key)
+    if not isinstance(raw, str) or not raw.isprintable() and raw != "":
+        raise ValueError(f"{key} must be a printable string")
+    try:
+        raw.encode("utf-8")
+    except UnicodeError as exc:
+        raise ValueError(f"{key} must be valid UTF-8") from exc
+    value = raw.strip()
+    if not (value or empty):
+        raise ValueError(f"{key} cannot be empty")
+    return value
+
+
+def _id(payload: Mapping[str, Any], key: str) -> str:
+    value = _text(payload, key).lower()
+    if not _ID.fullmatch(value):
+        raise ValueError(f"Invalid {key}: {value!r}")
+    return model_stack.canonical_slot(value) if key == "slot" else model_stack._normalize_cli_name(value)
+
+
+def _model_id(payload: Mapping[str, Any], key: str = "model_id", *, empty: bool = False) -> str:
+    value = _text(payload, key, empty=empty)
+    if value and (value.startswith("-") or not _MODEL_ID.fullmatch(value)):
+        raise ValueError(f"Invalid {key}: {value!r}")
+    return value
+
+
+def _boolean(payload: Mapping[str, Any], key: str) -> bool:
+    value = payload.get(key)
+    if not isinstance(value, bool):
+        raise ValueError(f"{key} must be true or false")
+    return value
+
+
+def _string_list(value: Any, key: str) -> list[str]:
+    if not isinstance(value, list) or any(not isinstance(x, str) or not x.isprintable() for x in value):
+        raise ValueError(f"{key} must be a list of printable strings")
+    return list(value)
+
+
+def _check_fields(payload: Mapping[str, Any], allowed: set[str]) -> None:
+    if payload.keys() - allowed:
+        raise ValueError("Unexpected mutation fields")
+
+
+def _edit_executor(action: str, payload: Mapping[str, Any], cfg: dict[str, Any], catalog_file: Path) -> None:
+    cli = _id(payload, "cli")
+    executors = _section(cfg, "executors")
+    metadata = model_stack.executor_metadata(cfg)
+    meta = metadata.get(cli)
+    if action == "upsert_executor":
+        _check_fields(payload, {"cli"} | _BOOL_FIELDS | _ARG_FIELDS | _TEXT_FIELDS)
+        entry = _section(executors, cli)
+        for key in payload.keys() - {"cli"}:
+            if key in _BOOL_FIELDS:
+                entry[key] = _boolean(payload, key)
+            elif key in _ARG_FIELDS:
+                value = payload[key]
+                entry[key] = None if key == "headless_args" and value is None else _string_list(value, key)
+            else:
+                entry[key] = _text(payload, key, empty=key == "model_flag")
+        return
+    if meta is None:
+        raise ValueError(f"Unknown executor: {cli}")
+    if action == "delete_executor":
+        _check_fields(payload, {"cli"})
+        if meta["builtin"]:
+            raise ValueError("Built-in executors can be disabled but not deleted")
+        slots = [name for name, rule in model_stack.ModelStack(config=cfg).rules().items() if rule.cli == cli]
+        if slots:
+            raise ValueError(f"Executor is still assigned to slots: {', '.join(slots)}")
+        for key in list(executors):
+            if model_stack._normalize_cli_name(key) == cli:
+                del executors[key]
+        return
+    fields = {"cli", "model_id"}
+    _check_fields(payload, fields | {"display_name", "family"} if action == "add_model"
+                  else fields | {"enabled"} if action == "toggle_model" else fields)
+    model_id = _model_id(payload)
+    model_key = _model_key(model_id)
+    entry = _section(executors, cli)
+    custom = meta["custom_models"]
+    disabled = meta["disabled_models"]
+    if action == "add_model":
+        item = {"model_id": model_id}
+        for key in {"display_name", "family"} & payload.keys():
+            item[key] = _text(payload, key, empty=True)
+        previous = next((x for x in custom if _model_key(x) == model_key), None)
+        if isinstance(previous, Mapping):
+            item = {**previous, **item}
+        entry["custom_models"] = [x for x in custom if _model_key(x) != model_key] + [item]
+    elif action == "remove_model":
+        if not any(_model_key(x) == model_key for x in custom):
+            raise ValueError(f"Not a custom model: {model_id}")
+        entry["custom_models"] = [x for x in custom if _model_key(x) != model_key]
+        entry["disabled_models"] = [x for x in disabled if _model_key(x) != model_key]
+    else:
+        enabled = _boolean(payload, "enabled")
+        if not any(_model_key(x) == model_key for x in custom + disabled):
+            catalog = model_stack.load_catalog(path=catalog_file)
+            if not catalog or not any(_model_key(m.model_id) == model_key for m in catalog.models_for(cli)):
+                raise ValueError(f"Unknown model for {cli}: {model_id}")
+        entry["disabled_models"] = [x for x in disabled if _model_key(x) != model_key] + ([] if enabled else [model_id])
+
+
+def _edit_slots(action: str, payload: Mapping[str, Any], cfg: dict[str, Any]) -> None:
+    stack = model_stack.ModelStack(config=cfg)
+    rules, tiers = stack.rules(), stack.tiers()
+    ms = _section(cfg, "model_stack")
+    if action == "set_tiers":
+        _check_fields(payload, {"tiers"})
+        choices = payload.get("tiers")
+        if not isinstance(choices, Mapping) or not choices:
+            raise ValueError("tiers must be a non-empty object")
+        _check_fields(choices, set(model_stack.INTENT_TIERS))
+        target = _section(ms, "tiers")
+        for tier, names in choices.items():
+            slots = [_id({"slot": s}, "slot") for s in _string_list(names, tier)]
+            if any(s not in rules for s in slots) or len(set(slots)) != len(slots):
+                raise ValueError(f"{tier} contains unknown or duplicate slots")
+            target[tier] = slots
+        return
+    name = _id(payload, "slot")
+    slots, pins = _section(ms, "slots"), _section(ms, "pins")
+    prior_keys = [key for key in slots if model_stack.canonical_slot(key) == name]
+    pin_keys = [key for key in pins if model_stack.canonical_slot(key) == name]
+    if action == "delete_slot":
+        _check_fields(payload, {"slot"})
+        if name not in rules:
+            raise ValueError(f"Unknown slot: {name}")
+        for key in prior_keys:
+            del slots[key]
+        for key in pin_keys:
+            del pins[key]
+        if name not in model_stack.DEFAULT_SLOT_RULES:
+            for tier, pool in tiers.items():
+                if name in pool:
+                    _section(ms, "tiers")[tier] = [s for s in pool if s != name]
+        return
+    _check_fields(payload, {"slot", "cli", "tier", "mode", "model_id", "fallback_model"})
+    prior = rules.get(name)
+    cli = _id(payload, "cli") if "cli" in payload else (prior.cli if prior else "")
+    meta = model_stack.executor_metadata(cfg).get(cli)
+    if meta is None:
+        raise ValueError(f"Unknown executor: {cli}")
+    tier = _text(payload, "tier") if "tier" in payload else (prior.tier if prior else "mid")
+    if tier not in model_stack.INTENT_TIERS:
+        raise ValueError(f"Unknown tier: {tier}")
+    entry: dict[str, Any] = {}
+    for key in prior_keys:
+        entry.update(_object(slots, key))
+        del slots[key]
+    entry.update(cli=cli, tier=tier)
+    if prior is None or cli != prior.cli:
+        entry.update(family=meta["default_family"], quota_bucket=meta["quota_bucket"],
+                     readonly_capable=meta["supports_readonly"])
+    if "fallback_model" in payload:
+        entry["fallback_model"] = _model_id(payload, "fallback_model", empty=True)
+    if "mode" in payload or "model_id" in payload:
+        mode = _text(payload, "mode") if "mode" in payload else "pin"
+        if mode not in {"adaptive", "native", "pin"}:
+            raise ValueError(f"Unknown slot mode: {mode}")
+        entry["prefer_native"] = mode == "native"
+        for key in pin_keys:
+            del pins[key]
+        if mode == "pin":
+            pin = _model_id(payload)
+            if cli == "cursor-agent" and model_stack.is_banned_cursor_model(pin):
+                raise ValueError(f"Cursor model is blocked by policy: {pin}")
+            if _model_key(pin) in {_model_key(x) for x in meta["disabled_models"]}:
+                raise ValueError(f"Cannot pin a disabled model: {pin}")
+            pins[name] = pin
+        elif "model_id" in payload and _model_id(payload, empty=True):
+            raise ValueError("model_id is only accepted in pin mode")
+    slots[name] = entry
+
+
+def apply_config_mutation(
+    action: str,
+    payload: Mapping[str, Any],
+    *,
+    config_path: Path | None = None,
+    rules_home: Path | None = None,
+) -> dict[str, Any]:
+    """Apply a validated edit atomically and return the updated editor state."""
+    if not isinstance(payload, Mapping) or not isinstance(action, str):
+        raise ValueError("Expected an action string and a payload object")
+    cfg_file = _config_file(config_path)
+    with _EDIT_LOCK:
+        cfg = _read_config(cfg_file)
+        if action == "refresh_catalog":
+            _check_fields(payload, set())
+            state = _state(cfg_file, cfg, rules_home, refresh=True)
+        else:
+            if action in {"upsert_executor", "delete_executor", "add_model", "remove_model", "toggle_model"}:
+                _edit_executor(action, payload, cfg, cfg_file.with_name("model-catalog.json"))
+            elif action in {"upsert_slot", "delete_slot", "set_tiers"}:
+                _edit_slots(action, payload, cfg)
+            else:
+                raise ValueError(f"Unknown config action: {action}")
+            state = _state(cfg_file, cfg, rules_home)
+            model_stack._atomic_write_json(cfg_file, cfg)
+    return {"ok": True, "action": action, "state": state}
+
+
+def render_config_html(
+    *,
+    initial_state: Mapping[str, Any],
+    api_token: str = "",
+    embedded: bool = False,
+) -> str:
+    import json
+
+    bootstrap = json.dumps({"state": dict(initial_state), "token": api_token}, ensure_ascii=True)
+    # Application/json script blocks are still parsed as raw HTML script text.
+    bootstrap = bootstrap.replace("<", "\\u003c")
+    return (_CONFIG_PAGE.replace("<!--mode-->", ' class="embedded"' if embedded else "")
+            .replace("<!--bootstrap-->", bootstrap))
+
+
+_CONFIG_PAGE = r'''<!doctype html>
+<html lang="zh-CN"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Herdr Flow 配置中心</title>
+<style>
+:root{color-scheme:dark;--bg:#101319;--panel:#191f29;--line:#353f4e;--text:#eef2f9;--dim:#a8b4c6;--accent:#8ee3c8}
+*{box-sizing:border-box}body{margin:0;background:var(--bg);color:var(--text);font:15px/1.55 system-ui,sans-serif}
+main{max-width:1180px;margin:auto;padding:clamp(16px,4vw,48px)}.embedded main{padding:20px}
+h1,h2,h3,p{margin:0}h1{font-size:clamp(26px,5vw,44px);letter-spacing:-.035em}h2{font-size:20px}h3{font-size:16px}
+.kicker{color:var(--accent);font:600 12px monospace;letter-spacing:.15em}small,.muted{color:var(--dim)}code,pre{font-family:monospace;overflow-wrap:anywhere}pre{white-space:pre-wrap;margin:5px 0 12px}
+nav,.bar{display:flex;align-items:center;flex-wrap:wrap;gap:8px}nav{border-bottom:1px solid var(--line);margin-top:24px;padding-bottom:10px}.bar{margin:10px 0}.bar h2{margin-right:auto}
+button,input,select{font:inherit;color:inherit;border:1px solid var(--line);border-radius:6px;background:#111720;padding:6px 10px;min-width:0}button{cursor:pointer}button:hover{border-color:var(--accent)}:focus-visible{outline:2px solid var(--accent);outline-offset:3px}
+[aria-pressed=true],.primary{color:#0d211a;background:var(--accent);border-color:var(--accent)}.danger{color:#f8a8ad}
+.grid,.fields{display:grid;gap:12px;grid-template-columns:repeat(auto-fit,minmax(min(100%,290px),1fr))}.fields{gap:8px;grid-template-columns:repeat(auto-fit,minmax(min(100%,160px),1fr));margin:10px 0}
+article{min-width:0;padding:16px;background:var(--panel);border:1px solid var(--line);border-radius:10px;overflow-wrap:anywhere}article>details{border-top:1px solid var(--line);padding-top:8px;margin-top:8px}summary{cursor:pointer}label.field{display:grid;gap:4px;color:var(--dim);font-size:13px}label.field input:not([type=checkbox]),label.field select{width:100%}
+.badge{font:12px monospace;color:var(--dim);border:1px solid var(--line);border-radius:20px;padding:4px 8px}.ready{color:var(--accent)}.models{max-height:300px;overflow:auto}.row{display:flex;align-items:center;justify-content:space-between;gap:8px;padding:6px 0;border-bottom:1px solid var(--line)}.row:last-child{border:0}
+#notice{min-height:24px;margin-top:8px;color:var(--accent)}#notice.error{color:#f8a8ad}form{margin:10px 0 0}button:disabled{opacity:.5;cursor:default}
+</style></head>
+<body<!--mode-->><main><header><div class="kicker">HERDR FLOW / LOCAL SETTINGS</div>
+<h1>配置中心</h1><p class="muted">管理本机的编码代理、选模策略与仓库规则。</p><code id="path" class="muted"></code></header>
+<nav aria-label="配置分类" id="nav"></nav><p id="notice" role="status"></p><section id="content" aria-label="当前配置"></section>
+<noscript>请启用 JavaScript 以编辑配置。</noscript></main>
+<script id="bootstrap" type="application/json"><!--bootstrap--></script>
+<script>
+'use strict';
+const boot=JSON.parse(document.getElementById('bootstrap').textContent);
+const tabs=['执行器与可用模型','逻辑槽位与档位池','仓库 Rules 插件'];
+const $=id=>document.getElementById(id);
+const el=(tag,text,cls)=>{const n=document.createElement(tag);if(text!=null)n.textContent=text;if(cls)n.className=cls;return n};
+const append=(node,...children)=>{node.append(...children.filter(Boolean));return node};
+const badge=(text,ready=false)=>el('span',text,ready?'badge ready':'badge');
+const button=(text,fn,cls)=>{const b=el('button',text,cls);b.type='button';b.onclick=fn;return b};
+const box=(...children)=>append(el('div',null,'bar'),...children);
+const field=(text,input)=>append(el('label',text,'field'),input);
+const input=(value='',opts={})=>Object.assign(el('input'),{value,...opts});
+const checkbox=checked=>input('',{type:'checkbox',checked:Boolean(checked)});
+const select=(value,options)=>{const n=el('select');for(const [v,text] of options)n.add(new Option(text,v));n.value=value;return n};
+const form=(fields,caption,fn)=>{const f=el('form');const submit=el('button',caption,'primary');submit.type='submit';
+  f.onsubmit=e=>{e.preventDefault();try{fn()}catch(err){notice(err.message,true)}};return append(f,append(el('div',null,'fields'),...fields),submit)};
+const detail=(title,...children)=>append(el('details'),el('summary',title),...children);
+const tierNames=['high','mid','low','audit'];
+let state=boot.state,tab=0,busy=false,creating=false;
+function notice(message,error=false){$('notice').textContent=message;$('notice').classList.toggle('error',error)}
+async function mutate(action,payload={}){
+  if(busy)return;busy=true;$('content').inert=true;notice('正在保存…');
+  try{
+    const res=await fetch('/api/config',{method:'POST',headers:{'Content-Type':'application/json','X-Hflow-Token':boot.token},body:JSON.stringify({action,payload})});
+    const reply=await res.json();if(!res.ok||!reply.ok)throw Error(reply.error||'无法保存配置');
+    state=reply.state;creating=false;notice(action==='refresh_catalog'?'模型目录已刷新':'已保存到本机');render();
+  }catch(err){notice(err.message,true)}finally{busy=false;$('content').inert=false}
+}
+function args(input,label){
+  if(!input.value.trim())return [];
+  const list=JSON.parse(input.value);if(!Array.isArray(list)||list.some(x=>typeof x!=='string'))throw Error(label+'须为 JSON 字符串数组');return list;
+}
+function executorForm(ex={}){
+  const id=input(ex.id||'',{required:true,readOnly:Boolean(ex.id)}),label=input(ex.label||''),bin=input(ex.bin||''),
+    flag=input(ex.model_flag??'--model'),family=input(ex.default_family||''),quota=input(ex.quota_bucket||''),
+    extra=input(JSON.stringify(ex.extra_args||[])),
+    headless=input(ex.headless_args===null?'':JSON.stringify(ex.headless_args||['-p']),{placeholder:'使用默认参数'}),
+    addDir=checkbox(ex.supports_add_dir),readonly=checkbox(ex.supports_readonly);
+  return form([field('执行器 ID',id),field('显示名称',label),field('二进制命令或路径',bin),field('选模参数',flag),
+    field('默认模型族',family),field('配额分组',quota),field('交互参数（JSON 数组）',extra),field('无头参数（JSON 数组）',headless),
+    field('支持 --add-dir',addDir),field('支持只读',readonly)],ex.id?'保存执行器':'添加执行器',()=>{
+      const changes={cli:id.value.trim()};
+      for(const [k,v] of Object.entries({label:label.value.trim(),bin:bin.value.trim(),model_flag:flag.value.trim(),
+        default_family:family.value.trim(),quota_bucket:quota.value.trim(),extra_args:args(extra,'交互参数'),
+        headless_args:headless.value.trim()?args(headless,'无头参数'):null,
+        supports_add_dir:addDir.checked,supports_readonly:readonly.checked})){
+        const previous=k.startsWith('supports_')?Boolean(ex[k]):ex[k];
+        if(ex.id?JSON.stringify(v)!==JSON.stringify(previous):v!=='')changes[k]=v;
+      }
+      mutate('upsert_executor',changes);
+    });
+}
+function executor(ex){
+  const id=ex.id,enabled=checkbox(ex.enabled),model=input('',{required:true}),name=input(),family=input();
+  enabled.onchange=()=>{const next=enabled.checked;enabled.checked=ex.enabled;mutate('upsert_executor',{cli:id,enabled:next})};
+  const card=el('article'),rows=el('div',null,'models');
+  for(const m of ex.models||[]){
+    const toggle=checkbox(!m.disabled);toggle.onchange=()=>{const next=toggle.checked;toggle.checked=!m.disabled;mutate('toggle_model',{cli:id,model_id:m.model_id,enabled:next})};
+    const control=append(el('label'),toggle,' '+(m.display_name||m.model_id));
+    const meta=el('small',`${m.model_id} · ${m.family||'unknown'} · ${m.source==='config'?'自定义':m.source||'发现'}`);
+    rows.append(append(el('div',null,'row'),append(el('div'),control,el('br'),meta),
+      m.source==='config'?button('移除',()=>mutate('remove_model',{cli:id,model_id:m.model_id}),'danger'):null));
+  }
+  return append(card,box(el('h3',ex.label||id),badge(ex.builtin?'内置':'自定义'),badge(ex.installed?'已安装':'未找到命令',ex.installed)),
+    el('code',ex.bin||id,'muted'),box(append(el('label'),enabled,' 启用执行器')),
+    detail('执行器设置',executorForm(ex),!ex.builtin?box(button('删除执行器',()=>{
+      if(confirm('删除执行器 '+id+'？'))mutate('delete_executor',{cli:id});},'danger')):null),
+    detail(`可用模型 · ${(ex.models||[]).length}`,rows.childElementCount?rows:el('p','暂无模型。可刷新目录或手动添加。','muted'),
+      form([field('模型 ID',model),field('显示名称',name),field('模型族',family)],'添加模型',()=>{
+        const payload={cli:id,model_id:model.value.trim()};if(name.value.trim())payload.display_name=name.value.trim();
+        if(family.value.trim())payload.family=family.value.trim();mutate('add_model',payload);
+      })));
+}
+function slotForm(s={},index=0){
+  const id=input(s.slot||'',{required:true,readOnly:Boolean(s.slot)}),execs=state.executors||[];
+  const cliOptions=execs.map(x=>[x.id,x.label||x.id]);if(s.cli&&!cliOptions.some(x=>x[0]===s.cli))cliOptions.push([s.cli,s.cli]);
+  const cli=select(s.cli||execs[0]?.id,cliOptions),tier=select(s.tier||'mid',tierNames.map(t=>[t,t])),
+    mode=select(s.mode||'adaptive',[['adaptive','自动优选'],['native','原生默认'],['pin','固定模型']]),
+    model=input(s.model_id||''),fallback=input(s.fallback_model||''),list=el('datalist');
+  list.id='candidates-'+index;model.setAttribute('list',list.id);fallback.setAttribute('list',list.id);
+  const update=()=>{const models=cli.value===s.cli&&s.candidates?.length?s.candidates:execs.find(x=>x.id===cli.value)?.models||[];
+    list.replaceChildren(...models.filter(m=>!m.disabled).map(m=>new Option(m.display_name||m.model_id,m.model_id)));
+    model.disabled=mode.value!=='pin';model.required=!model.disabled};
+  cli.onchange=update;mode.onchange=update;update();
+  const resolved=s.resolved||{};
+  return append(el('article'),box(el('h3',s.slot||'新增逻辑槽位'),s.slot?badge(resolved.model_id||'原生默认'):null),
+    s.slot?el('small',resolved.reason||resolved.source||''):null,list,
+    form([field('槽位 ID',id),field('执行器',cli),field('档位',tier),field('选模模式',mode),field('固定模型 ID',model),
+      field('兜底模型',fallback)],s.slot?'保存槽位':'添加槽位',()=>mutate('upsert_slot',{slot:id.value.trim(),cli:cli.value,tier:tier.value,
+      mode:mode.value,model_id:mode.value==='pin'?model.value.trim():'',fallback_model:fallback.value.trim()})),
+    s.slot?box(button('删除自定义槽位 / 重置内置槽位',()=>{if(confirm('删除或重置 '+s.slot+'？'))mutate('delete_slot',{slot:s.slot});},'danger')):null);
+}
+function tiers(){
+  const inputs=tierNames.map(t=>input((state.tiers?.[t]||[]).join(', ')));
+  return append(el('article'),el('h3','四档候选池'),el('small','填写槽位 ID，以逗号分隔。靠前的槽位优先。'),
+    form(tierNames.map((t,i)=>field(t,inputs[i])),'保存档位池',()=>mutate('set_tiers',{tiers:Object.fromEntries(tierNames.map((t,i)=>[t,inputs[i].value.split(',').map(s=>s.trim()).filter(Boolean)]))})));
+}
+function rule(pack){
+  const pretty=value=>JSON.stringify(value,null,2);
+  return append(el('article'),box(el('h3',pack.title||pack.pack_id),badge(pack.enabled?'已启用':'已禁用',pack.enabled)),
+    el('code',pack.pack_id,'muted'),detail('匹配条件',el('pre',pretty(pack.match||{}))),
+    detail('阶段门禁',el('pre',pretty(pack.stages||{})),pack.min_risk_tier?el('p','最低风险档位：'+pack.min_risk_tier):null,
+      pack.check_script?el('p','已配置本地检查脚本'):null));
+}
+function render(){
+  $('path').textContent=state.config_path||'';
+  $('nav').replaceChildren(...tabs.map((name,i)=>{const b=button(name,()=>{tab=i;creating=false;render();$('nav').children[i].focus()});
+    b.setAttribute('aria-pressed',String(tab===i));return b}));
+  const content=$('content'),grid=el('div',null,'grid');
+  if(tab===0){
+    const controls=box(el('h2','编码代理'),button('刷新模型目录',()=>mutate('refresh_catalog')),
+      button(creating?'取消新增':'新增执行器',()=>{creating=!creating;render()},'primary'));
+    append(grid,...(state.executors||[]).map(executor));
+    content.replaceChildren(...[controls,creating?append(el('article'),executorForm()):null,grid].filter(Boolean));
+  }else if(tab===1){
+    append(grid,...(state.slots||[]).map(slotForm),creating?slotForm({},(state.slots||[]).length):null);
+    content.replaceChildren(box(el('h2','逻辑槽位'),button(creating?'取消新增':'新增槽位',()=>{creating=!creating;render()},'primary')),grid,
+      box(el('h2','档位池顺序')),tiers());
+  }else{
+    append(grid,...(state.repo_rules||[]).map(rule));
+    content.replaceChildren(box(el('h2','本地规则包')),grid.childElementCount?grid:el('p','未加载规则包。规则包保存在 $HFLOW_HOME/rules/。','muted'));
+  }
+}
+render();
+</script></body></html>'''
+
+
+
+class _ConfigServer(ThreadingHTTPServer):
+    daemon_threads = True
+
+    def __init__(self, host: str, port: int, config_path: Path | None, rules_home: Path | None):
+        self.token = secrets.token_urlsafe(32)
+        self.options = {"config_path": _config_file(config_path), "rules_home": rules_home}
+        self.last_request = time.monotonic()
+        super().__init__((host, port), _ConfigHandler)
+        self.origin = f"http://{host}:{self.server_port}"
+
+
+class _ConfigHandler(BaseHTTPRequestHandler):
+    server: _ConfigServer
+    timeout = 5
+
+    def log_message(self, *_: Any) -> None:
+        pass
+
+    def _send(self, body: Mapping[str, Any] | str, status: int = 200) -> None:
+        html = isinstance(body, str)
+        data = (body if html else json.dumps(body)).encode("utf-8")
+        self.send_response(status)
+        self.send_header("Content-Type", ("text/html" if html else "application/json") + "; charset=utf-8")
+        self.send_header("Content-Length", str(len(data)))
+        self.send_header("Cache-Control", "no-store")
+        self.send_header("X-Content-Type-Options", "nosniff")
+        self.send_header("X-Frame-Options", "DENY")
+        self.send_header("Referrer-Policy", "no-referrer")
+        if html:
+            self.send_header("Content-Security-Policy", "default-src 'none'; connect-src 'self'; "
+                             "script-src 'unsafe-inline'; style-src 'unsafe-inline'; "
+                             "base-uri 'none'; frame-ancestors 'none'; form-action 'none'")
+        self.end_headers()
+        self.wfile.write(data)
+
+    def _error(self, status: int, message: str) -> None:
+        self._send({"ok": False, "error": message}, status)
+
+    def _handle(self, *, mutation: bool) -> None:
+        hosts = self.headers.get_all("Host") or []
+        port = self.server.server_port
+        allowed = {f"127.0.0.1:{port}", f"localhost:{port}"}
+        if port == 80:
+            allowed |= {"127.0.0.1", "localhost"}
+        authority = hosts[0].lower() if len(hosts) == 1 else ""
+        if authority not in allowed:
+            self._error(403, "Loopback Host required")
+            return
+        origins = self.headers.get_all("Origin")
+        if origins not in (None, [f"http://{authority}"]):
+            self._error(403, "Origin rejected")
+            return
+        self.server.last_request = time.monotonic()
+        url = urlsplit(self.path)
+        if url.scheme or url.netloc:
+            raise ValueError("Expected a local request path")
+        if mutation:
+            if url.path != "/api/config":
+                self._error(404, "Not found")
+                return
+            tokens = self.headers.get_all("X-Hflow-Token") or []
+            if len(tokens) != 1 or not secrets.compare_digest(tokens[0].encode(), self.server.token.encode()):
+                self._error(403, "Token rejected")
+                return
+            self._mutate()
+        elif url.path in {"/", "/config", "/api/config"}:
+            state = get_config_state(**self.server.options)
+            if url.path == "/api/config":
+                self._send({"ok": True, "state": state})
+            else:
+                self._send(render_config_html(initial_state=state, api_token=self.server.token))
+        else:
+            self._error(404, "Not found")
+
+    def _mutate(self) -> None:
+        media_types = self.headers.get_all("Content-Type") or []
+        if len(media_types) != 1 or self.headers.get_content_type() != "application/json":
+            self._error(415, "Expected application/json")
+            return
+        lengths = self.headers.get_all("Content-Length") or []
+        if (len(lengths) != 1 or not re.fullmatch(r"[0-9]{1,10}", lengths[0])
+                or self.headers.get_all("Transfer-Encoding")):
+            raise ValueError("Invalid Content-Length")
+        length = int(lengths[0])
+        if length > 65536:
+            self._error(413, "Config request is too large")
+            return
+        raw = self.rfile.read(length)
+        if len(raw) != length:
+            raise ValueError("Incomplete config request")
+        body = json.loads(raw.decode("utf-8"))
+        if not isinstance(body, dict) or body.keys() != {"action", "payload"}:
+            raise ValueError("Expected an action and payload")
+        reply = apply_config_mutation(body["action"], body["payload"], **self.server.options)
+        self._send(reply)
+
+    def _dispatch(self, *, mutation: bool) -> None:
+        try:
+            try:
+                self._handle(mutation=mutation)
+            except (ValueError, RecursionError) as exc:
+                self._error(400, str(exc))
+            except (BrokenPipeError, ConnectionResetError, TimeoutError):
+                return
+            except OSError as exc:
+                self._error(500, str(exc))
+        except (BrokenPipeError, ConnectionResetError, TimeoutError):
+            pass
+
+    def do_GET(self) -> None:
+        self._dispatch(mutation=False)
+
+    def do_POST(self) -> None:
+        self._dispatch(mutation=True)
+
+
+def create_config_server(
+    *,
+    host: str = "127.0.0.1",
+    port: int = 0,
+    config_path: Path | None = None,
+    rules_home: Path | None = None,
+) -> _ConfigServer:
+    """Bind the settings editor to IPv4 loopback."""
+    if host != "127.0.0.1":
+        raise ValueError("Config server must bind to 127.0.0.1")
+    return _ConfigServer(host, port, config_path, rules_home)
+
+
+def serve_config_ui(
+    *,
+    host: str = "127.0.0.1",
+    port: int = 0,
+    open_browser: bool = True,
+    idle_timeout_secs: int = 0,
+    config_path: Path | None = None,
+    rules_home: Path | None = None,
+) -> int:
+    if idle_timeout_secs < 0:
+        raise ValueError("Idle timeout cannot be negative")
+    with create_config_server(host=host, port=port, config_path=config_path, rules_home=rules_home) as server:
+        stop = threading.Event()
+        main_thread = threading.current_thread() is threading.main_thread()
+        previous = signal.signal(signal.SIGTERM, lambda *_: stop.set()) if main_thread else None
+        thread = threading.Thread(target=server.serve_forever, kwargs={"poll_interval": .1}, daemon=True)
+        thread.start()
+        try:
+            url = server.origin + "/"
+            print(url, flush=True)
+            if open_browser:
+                webbrowser.open(url)
+            while not stop.wait(.25 if idle_timeout_secs else None):
+                if time.monotonic() - server.last_request >= idle_timeout_secs:
+                    break
+        except KeyboardInterrupt:
+            pass
+        finally:
+            server.shutdown()
+            thread.join()
+            if main_thread:
+                signal.signal(signal.SIGTERM, previous)
+    return 0

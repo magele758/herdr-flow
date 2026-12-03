@@ -8,13 +8,14 @@ import math
 import os
 from dataclasses import fields, replace
 from pathlib import Path
+import re
 import shutil
 import sqlite3
 import subprocess
 import sys
 from typing import Any
 
-from . import graph, model_stack, selftest, v1_driver, viz_tui, viz_web
+from . import config_ui, graph, model_stack, repo_rules, selftest, v1_driver, viz_tui, viz_web
 from .comms import EventComms
 from .contracts import (
     AuditVerdict, BoardTask, CONTROL_PLANE_COMMANDS, EventEmitter, ExecutionSpec,
@@ -240,6 +241,71 @@ def _models_subparsers(sub) -> None:
     m_doctor.set_defaults(func=cmd_models)
 
 
+def _rules_and_config_subparsers(sub) -> None:
+    rules = sub.add_parser("rules", help="管理本机仓库 Rules 插件（$HFLOW_HOME/rules）", allow_abbrev=False)
+    rsub = rules.add_subparsers(dest="rules_action", required=True)
+    r_list = rsub.add_parser("list", help="列出全部规则包（含已禁用）", allow_abbrev=False)
+    r_match = rsub.add_parser("match", help="解析仓库身份并列出命中的规则包", allow_abbrev=False)
+    r_match.add_argument("--repo", metavar="PATH")
+    r_show = rsub.add_parser("show", help="查看单个规则包", allow_abbrev=False)
+    r_show.add_argument("pack_id")
+    r_check = rsub.add_parser("check", help="在指定阶段执行命中规则包的门禁", allow_abbrev=False)
+    r_check.add_argument("--repo", metavar="PATH")
+    r_check.add_argument("--stage", choices=repo_rules.VALID_RULE_STAGES, default="verify")
+    r_check.add_argument("--work-dir", metavar="DIR")
+    r_check.add_argument("--target-sha", default="", metavar="SHA")
+    r_check.add_argument("--base-sha", default="", metavar="SHA")
+    r_check.add_argument("--plan-only", action="store_true", help="只计划不执行有副作用的门禁（apply=False）")
+    r_check.add_argument("--produce", action="store_true", help="允许检查脚本生成证据")
+    r_init = rsub.add_parser("init", help="生成规则包模板", allow_abbrev=False)
+    r_init.add_argument("pack_id")
+    r_init.add_argument("--repo", metavar="PATH")
+    r_init.add_argument("--title", default="")
+    r_init.add_argument("--force", action="store_true")
+    for parser in (r_list, r_match, r_show, r_check, r_init):
+        _json_option(parser)
+        parser.set_defaults(func=cmd_rules)
+
+    config = sub.add_parser("config", help="本机配置中心：执行器、模型、槽位与仓库规则", allow_abbrev=False)
+    config.add_argument("--port", type=int, default=0)
+    config.add_argument("--no-open", action="store_true")
+    config.add_argument("--idle-timeout", type=int, default=0, metavar="SECONDS")
+    config.set_defaults(func=cmd_config, json=False)
+    csub = config.add_subparsers(dest="config_action")
+    c_ui = csub.add_parser("ui", help="启动本机配置中心网页", allow_abbrev=False)
+    c_ui.add_argument("--port", type=int, default=argparse.SUPPRESS)
+    c_ui.add_argument("--no-open", action="store_true", default=argparse.SUPPRESS)
+    c_ui.add_argument("--idle-timeout", type=int, default=argparse.SUPPRESS, metavar="SECONDS")
+    c_show = csub.add_parser("show", help="查看当前生效配置", allow_abbrev=False)
+    c_show.add_argument("--refresh", action="store_true", help="先刷新本地模型目录")
+    c_exec = csub.add_parser("set-executor", help="新增或修改执行器", allow_abbrev=False)
+    c_exec.add_argument("cli")
+    for option in ("bin", "label", "family", "model-flag"):
+        c_exec.add_argument(f"--{option}")
+    toggle = c_exec.add_mutually_exclusive_group()
+    toggle.add_argument("--enable", dest="enabled", action="store_const", const=True)
+    toggle.add_argument("--disable", dest="enabled", action="store_const", const=False)
+    c_add = csub.add_parser("add-model", help="为执行器添加自定义模型", allow_abbrev=False)
+    c_add.add_argument("cli")
+    c_add.add_argument("model_id")
+    c_add.add_argument("--name")
+    c_add.add_argument("--family")
+    c_add.add_argument("--effort")
+    c_remove = csub.add_parser("remove-model", help="移除执行器的自定义模型", allow_abbrev=False)
+    c_remove.add_argument("cli")
+    c_remove.add_argument("model_id")
+    c_slot = csub.add_parser("set-slot", help="新增或修改逻辑槽位", allow_abbrev=False)
+    c_slot.add_argument("slot")
+    c_slot.add_argument("--cli")
+    c_slot.add_argument("--tier", choices=tuple(model_stack.INTENT_TIERS))
+    c_slot.add_argument("--mode", choices=("pin", "native", "adaptive"))
+    c_slot.add_argument("--model")
+    c_slot.add_argument("--fallback")
+    for parser in (c_show, c_exec, c_add, c_remove, c_slot):
+        _json_option(parser)
+    c_ui.set_defaults(json=False)
+
+
 def _selftest_and_evolve_subparsers(sub) -> None:
     st = sub.add_parser("selftest", help="运行阶梯自检（L0/L1/L2/L3/all-offline/all）", allow_abbrev=False)
     st.add_argument("--tier", choices=selftest.VALID_TIERS, default="l0", help="自检层级（默认 l0）")
@@ -332,6 +398,7 @@ def build_parser() -> argparse.ArgumentParser:
     _data_subparsers(sub)
     _viz_subparsers(sub)
     _models_subparsers(sub)
+    _rules_and_config_subparsers(sub)
     _selftest_and_evolve_subparsers(sub)
 
     closeout = sub.add_parser("closeout", help="计划或执行收尾")
@@ -443,7 +510,9 @@ def _run_spec(args: argparse.Namespace) -> ExecutionSpec:
         raw.setdefault("project", repo.name)
         raw.setdefault("taskId", new_id("cli"))
         raw.setdefault("title", (supplied_prompt or "").splitlines()[0] if supplied_prompt else "CLI Execution Task")
-    return ExecutionSpec.from_dict(raw, strict_formation=not args.spec_file)
+    spec = ExecutionSpec.from_dict(raw, strict_formation=not args.spec_file)
+    spec, _ = repo_rules.enrich_execution_spec(spec)
+    return spec
 
 
 def cmd_run(args: argparse.Namespace) -> int:
@@ -1164,6 +1233,124 @@ def cmd_models(args: argparse.Namespace) -> int:
         return EXIT_OK
 
     raise ValueError(f"未知 models 子命令: {action}")
+
+
+def _format_rule_report(report: repo_rules.RuleEvaluationReport) -> str:
+    lines = [f"RULES [{report.status}] {report.stage} {report.summary}".rstrip()]
+    for item in report.results:
+        lines.append(f"  [{item.status}] {item.pack_id}: {item.summary}".rstrip())
+        lines.extend(f"    - {text}" for text in (*item.defects, *item.warnings))
+    return "\n".join(lines)
+
+
+def cmd_rules(args: argparse.Namespace) -> int:
+    action = args.rules_action
+    if action == "list":
+        packs = repo_rules.load_rule_packs(include_disabled=True)
+        _output(args, {"rules_dir": str(repo_rules.rules_dir()), "packs": [p.to_dict() for p in packs]},
+                "\n".join(f"{p.pack_id} [{'enabled' if p.enabled else 'disabled'}] {p.title}" for p in packs)
+                or f"(no rule packs in {repo_rules.rules_dir()})")
+        return EXIT_OK
+    if action == "match":
+        identity, packs = repo_rules.match_rule_packs(_viz_repo(args.repo))
+        _output(args, {"repo": identity.to_dict(), "matched_packs": [p.pack_id for p in packs]},
+                f"{identity.canonical_root}: " + (", ".join(p.pack_id for p in packs) or "(no matching rule packs)"))
+        return EXIT_OK
+    if action == "show":
+        pack = next((p for p in repo_rules.load_rule_packs(include_disabled=True) if p.pack_id == args.pack_id), None)
+        if pack is None:
+            raise ValueError(f"找不到规则包 {args.pack_id!r}")
+        _output(args, pack.to_dict(), json.dumps(pack.to_dict(), ensure_ascii=False, indent=2))
+        return EXIT_OK
+    if action == "check":
+        report = repo_rules.evaluate_repo_rules(
+            _viz_repo(args.repo), stage=args.stage, work_dir=args.work_dir, target_sha=args.target_sha,
+            base_sha=args.base_sha, apply=not args.plan_only, produce=args.produce,
+        )
+        _output(args, report.to_dict(), _format_rule_report(report))
+        return EXIT_FAILED if report.blocked or not report.passed else EXIT_OK
+    if action == "init":
+        repo = str(Path(args.repo).expanduser().resolve()) if args.repo else None
+        result = repo_rules.init_rule_pack(args.pack_id, repo_path=repo, title=args.title, force=args.force)
+        _output(args, result, f"Created rule pack {result['pack_id']} at {result['path']}")
+        return EXIT_OK
+    raise ValueError(f"未知 rules 子命令: {action}")
+
+
+def _set_model_effort(cli: str, model_id: str, effort: str) -> dict[str, Any]:
+    with config_ui._EDIT_LOCK:
+        path = config_ui._config_file(None)
+        cfg = config_ui._read_config(path)
+        key = model_id.strip().lower()
+        for name, entry in cfg.get("executors", {}).items():
+            if model_stack._normalize_cli_name(name) != cli or not isinstance(entry, dict):
+                continue
+            models = entry.get("custom_models", [])
+            for index, item in enumerate(models):
+                if config_ui._model_key(item) == key:
+                    models[index] = {**(item if isinstance(item, dict) else {"model_id": item}), "effort": effort}
+        model_stack._atomic_write_json(path, cfg)
+    return config_ui.get_config_state()
+
+
+def _format_config_state(state: dict[str, Any]) -> str:
+    lines = [f"Config: {state['config_path']}", "[Executors]"]
+    for ex in state["executors"]:
+        flags = ("enabled" if ex.get("enabled") else "disabled") + ("" if ex.get("installed") else ", not installed")
+        lines.append(f"  {ex['id']:<14} {ex.get('bin', '')} ({flags}) models={len(ex.get('models') or [])}")
+    lines.append("[Slots]")
+    for slot in state["slots"]:
+        resolved = (slot.get("resolved") or {}).get("model_id") or "(native)"
+        lines.append(f"  {slot['slot']:<14} {slot.get('cli', '')} tier={slot.get('tier', '')} "
+                     f"mode={slot['mode']} -> {resolved}")
+    lines.append(f"[Repo rules] {', '.join(p['pack_id'] for p in state['repo_rules']) or '(none)'}")
+    return "\n".join(lines)
+
+
+def cmd_config(args: argparse.Namespace) -> int:
+    action = args.config_action or "ui"
+    if action == "ui":
+        if not 0 <= args.port <= 65535 or args.idle_timeout < 0:
+            raise ValueError("--port 必须在 0–65535 之间，--idle-timeout 必须为非负整数")
+        return config_ui.serve_config_ui(
+            port=args.port, open_browser=not args.no_open, idle_timeout_secs=args.idle_timeout,
+        )
+    if action == "show":
+        state = config_ui.get_config_state(refresh_catalog=args.refresh)
+        _output(args, state, _format_config_state(state))
+        return EXIT_OK
+    options: dict[str, Any]
+    if action == "set-executor":
+        mutation = "upsert_executor"
+        options = {"bin": args.bin, "label": args.label, "default_family": args.family,
+                   "model_flag": args.model_flag, "enabled": args.enabled}
+        payload = {"cli": args.cli}
+    elif action == "add-model":
+        mutation = "add_model"
+        options = {"display_name": args.name, "family": args.family}
+        payload = {"cli": args.cli, "model_id": args.model_id}
+    elif action == "remove-model":
+        mutation, options = "remove_model", {}
+        payload = {"cli": args.cli, "model_id": args.model_id}
+    elif action == "set-slot":
+        mutation = "upsert_slot"
+        options = {"cli": args.cli, "tier": args.tier, "mode": args.mode,
+                   "model_id": args.model, "fallback_model": args.fallback}
+        payload = {"slot": args.slot}
+    else:
+        raise ValueError(f"未知 config 子命令: {action}")
+    payload.update((key, value) for key, value in options.items() if value is not None)
+    reply = config_ui.apply_config_mutation(mutation, payload)
+    if action == "add-model" and args.effort:
+        effort = args.effort.strip().lower()
+        if not re.fullmatch(r"[a-z0-9_-]{1,32}", effort):
+            raise ValueError(f"无效的 --effort: {args.effort!r}")
+        reply["state"] = _set_model_effort(
+            model_stack._normalize_cli_name(args.cli.strip().lower()), args.model_id, effort,
+        )
+    target = " ".join(str(payload[key]) for key in ("slot", "cli", "model_id") if key in payload)
+    _output(args, reply, f"Saved {mutation}: {target}")
+    return EXIT_OK
 
 
 def cmd_selftest(args: argparse.Namespace) -> int:

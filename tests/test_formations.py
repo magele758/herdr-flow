@@ -110,9 +110,35 @@ class FakeExecutor:
         self.cleanup_calls += 1
 
 
+def install_rule_pack(test, home, **rule):
+    pack = home / "rules" / "demo"
+    pack.mkdir(parents=True, exist_ok=True)
+    config = {"pack_id": "demo", "title": "Demo rules", "match": {"repo_names": ["repo"]}, **rule}
+    (pack / "rule.json").write_text(json.dumps(config), encoding="utf-8")
+    env = patch.dict(os.environ, {"HFLOW_HOME": str(home)})
+    env.start()
+    test.addCleanup(env.stop)
+
+
 class RoutingTests(unittest.TestCase):
     def spec(self, text="", **kwargs):
         return replace(ExecutionSpec("task", "test", ".", text, ""), **kwargs)
+
+    def test_preview_reports_matched_repo_rules_and_enriched_spec(self):
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        root = Path(directory.name)
+        (root / "repo").mkdir()
+        install_rule_pack(self, root / "home", min_risk_tier="critical", default_verify_command="make check",
+                          acceptance_criteria=["Docs updated"])
+        orchestrator = FormationOrchestrator(self.spec("Edit docs", repo_path=str(root / "repo"), dry_run=True), None)
+        plan = orchestrator.plan_preview()
+        self.assertEqual(plan["matched_rules"], ["demo"])
+        self.assertEqual(plan["verify_commands"], ["make check"])
+        self.assertEqual(orchestrator.spec.qa_policy.risk_tier, "critical")
+        self.assertEqual(orchestrator.spec.criteria, ["Docs updated"])
+        other = FormationOrchestrator(self.spec("Edit docs", repo_path=str(root), dry_run=True), None)
+        self.assertEqual(other.plan_preview()["matched_rules"], [])
 
     def test_seven_modes_in_chinese_and_english(self):
         signals = {
@@ -260,6 +286,31 @@ class FormationTests(unittest.TestCase):
         self.assertEqual(git(self.repo, "rev-parse", "HEAD"), result["subject_sha"])
         self.assertTrue((self.repo / "feature.txt").exists())
         self.assertFalse((self.repo / "verification-scratch").exists())
+
+    def test_repo_rules_extend_briefing_and_gate_verification(self):
+        gate = 'test -f "$HFLOW_RULE_WORK_DIR/approved" || { echo rule-broken; exit 3; }'
+        install_rule_pack(
+            self, self.root / "home", briefing_markdown="Use the house style.", constraints=["Keep API stable"],
+            acceptance_criteria=["Docs updated"], extra_verify_commands=["make lint"],
+            stages={"verify": {"commands": [gate]}, "qa": {"commands": [gate]}},
+        )
+        spec = self.spec(qa_policy=QaPolicy(skip_audit=True, max_fix_rounds=1))
+        result = self.orchestrator(spec).execute()
+        self.assertFalse(result["ok"], result)
+        briefing = self.executor.spawns[0].description
+        for text in ("Use the house style.", "Keep API stable", "Docs updated", "make lint"):
+            self.assertIn(text, briefing)
+        verify = self.events(result, "verify.finished")[-1].payload["verify"]
+        self.assertEqual(verify["status"], "fail")
+        self.assertIn("rule-broken", verify["output_tail"])
+
+        def approve(task, _round):
+            (Path(task.work_dir) / "approved").write_text("yes", encoding="utf-8")
+
+        self.executor.on_wait = approve
+        result = self.orchestrator(spec).execute()
+        self.assertTrue(result["ok"], result)
+        self.assertEqual(self.events(result, "verify.finished")[-1].payload["verify"]["status"], "pass")
 
     def test_repeated_request_returns_persisted_result(self):
         spec = self.spec(request_id="once")

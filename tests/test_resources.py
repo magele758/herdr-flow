@@ -1,3 +1,4 @@
+import json
 import os
 from pathlib import Path
 import subprocess
@@ -402,6 +403,128 @@ class VerificationTests(ResourceTestCase):
         self.assertEqual(result.exit_code, 0)
         self.assertEqual(result.log_ref, "")
         self.assertIn("Could not save verification log", result.output_tail)
+
+
+class ConfiguredExecutorTests(ResourceTestCase):
+    def configure(self, executors=None, slots=None):
+        path = Path(os.environ["HFLOW_HOME"]) / "config.json"
+        path.write_text(json.dumps({"executors": executors or {}, "model_stack": {"slots": slots or {}}}),
+                        encoding="utf-8")
+
+    def test_custom_executor_and_slot_enter_scheduling_and_use_configured_flags(self):
+        self.configure(
+            executors={"sample": {
+                "bin": "sample-cli", "model_flag": "-m", "headless_args": ["--batch"],
+                "extra_args": ["--quiet"], "supports_add_dir": True, "supports_readonly": True,
+                "custom_models": ["qwen-example"],
+            }},
+            slots={"sample-review": {"cli": "sample", "tier": "high", "family": "qwen", "quota_bucket": "lab"}},
+        )
+        profile = self.resources.builtin_profiles()["sample-review"]
+        self.assertEqual((profile.binary, profile.model_id, profile.tier, profile.model_family, profile.quota_bucket),
+                         ("sample-cli", "qwen-example", "high", "qwen", "lab"))
+        self.assertTrue(profile.supports_add_dir and profile.supports_readonly)
+        self.assertEqual(self.resources.build_headless_cmd("sample-review", "Inspect", readonly=True),
+                         ["sample-cli", "--batch", "--quiet", "-m", "qwen-example", "Inspect"])
+        self.assertEqual(self.resources.build_headless_cmd("sample:Vendor/Qwen", "Inspect"),
+                         ["sample-cli", "--batch", "--quiet", "-m", "Vendor/Qwen", "Inspect"])
+        with patch("hflow.resources.shutil.which", return_value="sample-cli"), patch(
+            "hflow.resources.subprocess.run",
+            return_value=subprocess.CompletedProcess([], 0, b"--batch --quiet -m"),
+        ) as run:
+            profile, = self.resources.healthy_runners(["sample-review"], require_readonly=True)
+        self.assertEqual(profile.id, "sample-review")
+        run.assert_called_once()
+        self.assertEqual(run.call_args.args[0], ["sample-cli", "--help"])
+
+    def test_rule_only_executor_and_slot_get_default_command(self):
+        self.configure(slots={"lab": {"cli": "rule-cli", "fallback_model": "qwen-fallback"}})
+        self.assertEqual(self.resources.build_headless_cmd("lab", "Inspect"),
+                         ["rule-cli", "-p", "--model", "qwen-fallback", "Inspect"])
+        self.assertEqual(self.resources.build_headless_cmd("rule-cli:Vendor/Qwen", "Inspect"),
+                         ["rule-cli", "-p", "--model", "Vendor/Qwen", "Inspect"])
+        self.assertEqual(v1_driver.normalize_runner("Lab"), "lab")
+        self.assertEqual(v1_driver.runner_bin("lab"), "rule-cli")
+
+    def test_disabled_config_takes_precedence_over_cached_health_and_fleet(self):
+        slots = {"sample-review": {"cli": "sample"}}
+        self.configure(executors={"codex": {"enabled": False}, "sample": {"enabled": False}}, slots=slots)
+        self.seed_healthy("codex", "sample", "sample-review")
+        remote = FleetNode(id="remote", host_alias="remote", online=True, available_clis=["codex", "sample"])
+        for runner in ("codex", "sample", "sample-review"):
+            with self.subTest(runner=runner):
+                with patch("hflow.resources.shutil.which") as which:
+                    blocked = self.resources.probe_runner_health(runner)
+                self.assertEqual(blocked.status, "blocked")
+                self.assertIn("disabled in config", blocked.reason)
+                which.assert_not_called()
+                self.assertNotIn(runner, self.resources.builtin_profiles())
+                self.assertEqual(self.resources.healthy_runners([runner], fleet_nodes=[remote]), [])
+                with self.assertRaisesRegex(ValueError, "disabled in config"):
+                    self.resources.build_headless_cmd(runner, "Inspect")
+                with self.assertRaisesRegex(ValueError, "disabled in config"):
+                    v1_driver.runner_bin(runner)
+        self.configure(executors={"sample": {"enabled": True}}, slots=slots)
+        with patch("hflow.resources.shutil.which", return_value="sample"), patch(
+            "hflow.resources.subprocess.run", return_value=subprocess.CompletedProcess([], 0, b"-p --model"),
+        ):
+            self.assertTrue(self.resources.probe_runner_health("sample-review").is_usable())
+
+    def test_builtin_binary_and_options_are_independent_of_executor_identity(self):
+        self.configure(executors={
+            "codex": {"bin": "codex-wrapper", "model_flag": "-m", "extra_args": ["--quiet"],
+                      "headless_args": ["--batch"], "supports_add_dir": False, "supports_readonly": False},
+            "cursor": {"bin": "cursor-wrapper", "supports_readonly": False},
+            "grok": {"headless_args": [], "model_flag": ""},
+        })
+        cmd = self.resources.build_headless_cmd("codex:gpt-test", "Inspect")
+        self.assertEqual(cmd, ["codex-wrapper", "--ask-for-approval", "never", "exec",
+                               "--batch", "--quiet", "-m", "gpt-test", "Inspect"])
+        self.assertFalse(self.resources.builtin_profiles()["codex"].supports_add_dir)
+        with self.assertRaisesRegex(ValueError, "read-only"):
+            self.resources.build_headless_cmd("codex", "Inspect", readonly=True)
+        with patch("hflow.resources.shutil.which", return_value="codex-wrapper"), patch(
+            "hflow.resources.subprocess.run", return_value=subprocess.CompletedProcess([], 0, b"--batch --quiet -m"),
+        ) as run:
+            self.assertTrue(self.resources.probe_runner_health("codex", force=True).is_usable())
+        self.assertEqual(run.call_args.args[0], ["codex-wrapper", "exec", "--help"])
+        cmd = self.resources.build_headless_cmd("cursor-mid", "Inspect")
+        self.assertEqual(cmd[0], "cursor-wrapper")
+        self.assertIn("--trust", cmd)
+        self.assertEqual(self.resources.build_headless_cmd("grok:grok-test", "Inspect"), ["grok", "Inspect"])
+
+    def test_v1_launch_uses_executor_and_slot_configuration(self):
+        self.configure(executors={
+            "sample": {"bin": "sample-wrapper", "model_flag": "-m", "extra_args": ["--quiet"],
+                       "headless_args": ["--batch"]},
+            "codex": {"bin": "codex-wrapper", "model_flag": "-m", "extra_args": ["--verbose"],
+                      "supports_add_dir": False},
+        }, slots={"lab": {"cli": "sample", "fallback_model": "qwen-local"}})
+        batch_dir = Path(os.environ["HFLOW_HOME"])
+        for raw, expected in [
+            ("LAB", ["sample-wrapper", "--quiet", "-m", "qwen-local"]),
+            ("sample:Vendor/Qwen", ["sample-wrapper", "--quiet", "-m", "Vendor/Qwen"]),
+            ("codex:gpt-test", ["codex-wrapper", "--verbose", "-m", "gpt-test"]),
+        ]:
+            with self.subTest(runner=raw):
+                runner = v1_driver.normalize_runner(raw)
+                with patch.object(v1_driver, "run_cmd",
+                                  return_value=subprocess.CompletedProcess([], 0, '{"address":"terminal"}')) as run, \
+                     patch.object(v1_driver, "hc_get", return_value={}), \
+                     patch.object(v1_driver, "settle_startup_trust_and_prompt"):
+                    v1_driver.launch_hc_worker(
+                        {"name": "sample", "runner": runner, "worktree": str(batch_dir)}, "batch",
+                        batch_dir, "Inspect", batch_dir / "ready", "shared",
+                    )
+                command = run.call_args.args[0]
+                self.assertEqual(v1_driver.runner_bin(runner), expected[0])
+                start = command.index(expected[0])
+                self.assertEqual([arg for arg in command[start:] if arg in expected], expected)
+                self.assertNotIn("--batch", command)
+                self.assertNotIn("--add-dir", command)
+                self.assertIn("Inspect", command[-1])
+                if runner.startswith("codex:"):
+                    self.assertIn("--no-daemon", command)
 
 
 class AdaptiveStackAndTelemetryWiringTests(ResourceTestCase):

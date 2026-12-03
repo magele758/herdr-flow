@@ -7,7 +7,7 @@ Pure Python 3.10+ standard library + `.contracts` only (zero circular imports wi
 from __future__ import annotations
 
 from concurrent.futures import ThreadPoolExecutor, as_completed
-from dataclasses import asdict, dataclass, field
+from dataclasses import asdict, dataclass, field, replace
 from datetime import datetime, timezone
 import fnmatch
 import json
@@ -119,6 +119,53 @@ _CLI_DEFAULT_QUOTAS: dict[str, str] = {
     "omp": "omp",
     "cursor-agent": "cursor",
 }
+
+_EXECUTOR_DEFAULTS: dict[str, dict[str, Any]] = {
+    "cursor-agent": {"bin": "cursor-agent", "label": "Cursor Agent", "default_family": "grok", "quota_bucket": "cursor", "model_flag": "--model", "supports_add_dir": None, "supports_readonly": None},
+    "grok": {"bin": "grok", "label": "Grok CLI", "default_family": "grok", "quota_bucket": "xai-grok", "model_flag": "--model", "supports_add_dir": False, "supports_readonly": False},
+    "omp": {"bin": "omp", "label": "Open Model Proxy", "default_family": "grok", "quota_bucket": "omp", "model_flag": "--model", "supports_add_dir": True, "supports_readonly": False},
+    "agy": {"bin": "agy", "label": "AGY", "default_family": "gemini", "quota_bucket": "google-agy", "model_flag": "--model", "supports_add_dir": True, "supports_readonly": False},
+    "codex": {"bin": "codex", "label": "Codex", "default_family": "openai", "quota_bucket": "openai", "model_flag": "--model", "supports_add_dir": True, "supports_readonly": True},
+    "claude": {"bin": "claude", "label": "Claude Code", "default_family": "claude", "quota_bucket": "anthropic", "model_flag": "--model", "supports_add_dir": True, "supports_readonly": True},
+}
+
+
+def _custom_executor_defaults(cli: str) -> dict[str, Any]:
+    return {
+        "enabled": True, "builtin": False, "bin": cli, "label": cli,
+        "default_family": "unknown", "quota_bucket": cli, "model_flag": "--model",
+        "extra_args": [], "headless_args": ["-p"], "supports_add_dir": False,
+        "supports_readonly": None, "custom_models": [], "disabled_models": [],
+    }
+
+
+def executor_metadata(config: Mapping[str, Any] | None = None) -> dict[str, dict[str, Any]]:
+    """Return normalized built-in and user-configured executor metadata."""
+    raw = config or {}
+    configured = raw.get("executors", {}) if isinstance(raw, Mapping) else {}
+    out = {
+        cli: {**_custom_executor_defaults(cli), **defaults, "builtin": True, "headless_args": None}
+        for cli, defaults in _EXECUTOR_DEFAULTS.items()
+    }
+    if isinstance(configured, Mapping):
+        # Apply aliases before canonical names so an editor write supersedes older aliases.
+        for cli in sorted(configured, key=lambda key: str(key) == _normalize_cli_name(str(key))):
+            name = _normalize_cli_name(str(cli))
+            value = configured[cli]
+            if not name or not isinstance(value, Mapping):
+                continue
+            item = out.setdefault(name, _custom_executor_defaults(name))
+            for key in (item.keys() & value.keys()) - {"builtin"}:
+                supplied = value[key]
+                if key in {"extra_args", "headless_args", "custom_models", "disabled_models"}:
+                    if isinstance(supplied, list):
+                        item[key] = list(supplied)
+                    elif key == "headless_args" and supplied is None:
+                        item[key] = None if item["builtin"] else ["-p"]
+                else:
+                    item[key] = supplied
+    return out
+
 
 _OMP_FAMILY_QUOTAS: dict[str, str] = {
     "grok": "xai-grok",
@@ -1778,9 +1825,10 @@ def refresh_catalog(
     claude_settings_path: Path | str | None = None,
     agy_settings_path: Path | str | None = None,
     ttl_secs: int | None = None,
+    config: Mapping[str, Any] | None = None,
 ) -> CatalogSnapshot:
     """Run live CLI discovery, merge with existing catalog on partial refresh, and save atomically."""
-    cfg = load_user_config()
+    cfg = dict(config) if isinstance(config, Mapping) else load_user_config()
     ms_cfg = cfg.get("model_stack") if isinstance(cfg.get("model_stack"), Mapping) else {}
     effective_ttl = (
         int(ttl_secs)
@@ -2001,6 +2049,29 @@ class ModelStack:
         raw = source.get("model_stack")
         return raw if isinstance(raw, Mapping) else {}
 
+    def executors(self) -> dict[str, dict[str, Any]]:
+        return self._executors(self.rules())
+
+    def _executors(self, rules: Mapping[str, SlotRule]) -> dict[str, dict[str, Any]]:
+        executors = executor_metadata(self._config())
+        for rule in rules.values():
+            if rule.cli:
+                executors.setdefault(rule.cli, _custom_executor_defaults(rule.cli))
+        return executors
+
+    def runner_executor(self, runner: str) -> tuple[str, dict[str, Any], SlotRule | None] | None:
+        """Resolve a runner or slot to its executor identity, independent of the executable name."""
+        prefix, explicit, _ = runner.partition(":")
+        rules = self.rules()
+        executors = self._executors(rules)
+        cli = _normalize_cli_name(prefix)
+        rule = rules.get(canonical_slot(prefix))
+        if rule is not None and not (explicit and cli in executors):
+            cli = rule.cli
+        if cli in executors:
+            return cli, executors[cli], rule
+        return None
+
     def catalog(self, *, refresh: bool = False) -> CatalogSnapshot | None:
         if refresh:
             self._explicit_catalog = refresh_catalog(
@@ -2008,11 +2079,53 @@ class ModelStack:
                 run_cmd=self._run_cmd,
                 which=self._which,
                 env=self._env,
+                config=self._config(),
             )
-            return self._explicit_catalog
-        if self._explicit_catalog is not None:
-            return self._explicit_catalog
-        return load_catalog(path=self._catalog_file)
+        base = self._explicit_catalog if self._explicit_catalog is not None else load_catalog(path=self._catalog_file)
+        executors_meta = self.executors()
+        if base is None:
+            if not any(meta["enabled"] and meta["custom_models"] for meta in executors_meta.values()):
+                return None
+            base = CatalogSnapshot()
+        entries = dict(base.clis)
+        for cli, meta in executors_meta.items():
+            if not meta["enabled"]:
+                entries.pop(cli, None)
+                continue
+            disabled = {str(item).strip().lower() for item in meta["disabled_models"]}
+            custom = meta["custom_models"]
+            if not custom and not disabled:
+                continue
+            entry = entries.get(cli)
+            if entry is None:
+                entry = CliCatalogEntry(binary=str(meta.get("bin") or cli), ok=False)
+            models = list(entry.models)
+            seen = {model.model_id.lower() for model in models}
+            has_custom_model = False
+            for raw in custom:
+                if isinstance(raw, str):
+                    raw = {"model_id": raw}
+                model_id = raw.get("model_id") if isinstance(raw, Mapping) else None
+                if not isinstance(model_id, str) or not (model_id := model_id.strip()):
+                    continue
+                model = DiscoveredModel.from_dict({**raw, "model_id": model_id, "cli": cli, "source": "config"})
+                key = model.model_id.lower()
+                if key in disabled:
+                    continue
+                has_custom_model = True
+                if model.family == "unknown":
+                    inferred = detect_model_family(model.model_id)
+                    model.family = inferred if inferred != "unknown" else str(meta["default_family"] or "unknown")
+                if key not in seen:
+                    models.append(model)
+                    seen.add(key)
+            entries[cli] = replace(
+                entry,
+                ok=entry.ok or has_custom_model,
+                default_model="" if entry.default_model.lower() in disabled else entry.default_model,
+                models=[model for model in models if model.model_id.lower() not in disabled],
+            )
+        return replace(base, clis=entries)
 
     def rules(self) -> dict[str, SlotRule]:
         merged: dict[str, SlotRule] = dict(DEFAULT_SLOT_RULES)
@@ -2027,6 +2140,8 @@ class ModelStack:
                 base = merged.get(name)
                 payload = dict(override)
                 payload.setdefault("slot", name)
+                if isinstance(payload.get("cli"), str):
+                    payload["cli"] = _normalize_cli_name(payload["cli"])
                 merged[name] = SlotRule.from_dict(payload, base=base)
         return merged
 
@@ -2402,7 +2517,7 @@ def pin_slot(
 
     cfg_path = user_config_path() if config_path is None else Path(config_path)
     cfg = _load_config_dict(cfg_path)
-    stack = ModelStack(catalog=catalog, config=cfg)
+    stack = ModelStack(catalog=catalog, config=cfg, catalog_file=cfg_path.with_name("model-catalog.json"))
     rules = stack.rules()
     if canon not in rules:
         raise ValueError(f"Unknown model slot: {slot!r}. Known slots: {', '.join(rules)}")
@@ -2413,7 +2528,7 @@ def pin_slot(
             f"Cursor model '{mid}' is blocked by policy (auto/composer); pass force=True to override"
         )
 
-    cat = catalog if catalog is not None else load_catalog()
+    cat = stack.catalog()
     warning = ""
     if cat is not None:
         cli_entry = cat.cli_entry(rule.cli)
