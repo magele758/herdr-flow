@@ -1,0 +1,1585 @@
+"""Execution formations and their shared verification and closeout gates."""
+
+from __future__ import annotations
+
+from concurrent.futures import Future, ThreadPoolExecutor
+from dataclasses import dataclass, field, replace
+import json
+from pathlib import Path
+import re
+import shutil
+import subprocess
+from tempfile import TemporaryDirectory
+from threading import Lock, Thread
+import time
+from typing import Any, Protocol
+
+from . import memory as memory_module, v1_driver, viz_auto
+from .comms import EventComms
+from .contracts import (
+    AuditVerdict, BoardTask, Briefing, DEFAULT_MAX_CONCURRENT_JOBS, EventEmitter,
+    ExecutionSpec, FleetNode, NextCheckpoint, RunnerProfile, VerifyResult, WriteClaim,
+    new_id, resolve_machine_concurrency_limit,
+)
+from .fleet import select_node
+from .ledger import Ledger, LedgerConflictError
+from .memory import SharedMemory, compare_verdicts, parse_strict_verdict_json, validate_board_dag
+from .qa_closeout import (
+    _verify_result, compute_error_fingerprint, run_closeout, run_qa_loop, runner_family,
+)
+from .resources import ResourceManager, _BUILTINS, _runner_id
+
+
+_INTENT = {
+    "audit": (
+        "审计|盲审|独立核实|复核|核查|争议|比对判决",
+        r"audit|verify\s+claim|independent\s+review|dispute",
+    ),
+    "relay": (
+        "接力|跨会话|续跑|交棒|交接|分阶段推进",
+        r"relay|handoff|multi[-\s]session|long[-\s]horizon|migration",
+    ),
+    "race": (
+        "赛马|多路试探|多方案|对比方案|破题|择优|比选",
+        r"race|benchmark|explore|prototype|multiple\s+approaches",
+    ),
+    "pair": (
+        "结对|高频往返|双人攻坚|死锁|疑难|瓶颈|互评|挑刺",
+        r"pair|deadlock|flaky|hard\s+bug|bottleneck|ping[-\s]pong",
+    ),
+    "decompose": ("拆解|分片|多模块|并行开发", r"decompose|shard|multi[-\s]module"),
+}
+_ROLES = {
+    "solo": ["worker"],
+    "race": ["candidate", "auditor"],
+    "relay": ["relay"],
+    "pair": ["driver", "navigator"],
+    "decompose": ["shard", "integrator"],
+    "audit": ["auditor"],
+}
+_HYPOTHESES = (
+    "针对最小可行改动，验证关键假设并控制变更范围。",
+    "从根因和替代架构切入，验证长期正确性和维护成本。",
+    "从边界条件与真实约束切入，寻找可量化验证的方案。",
+)
+
+
+def resolve_formation(spec: ExecutionSpec) -> tuple[str, str]:
+    """Resolve an explicit mode or apply the ordered intent signals."""
+    if spec.formation != "auto":
+        return spec.formation, "explicit_mode"
+    if spec.from_next:
+        return "relay", "从指定 Next 检查点续跑"
+
+    text = f"{spec.title}\n{spec.description}"
+
+    def matches(mode: str) -> bool:
+        chinese, english = _INTENT[mode]
+        return bool(re.search(rf"{chinese}|(?<![A-Za-z0-9_])(?:{english})(?![A-Za-z0-9_])", text, re.I))
+
+    if spec.mainline_verdict_ref or matches("audit"):
+        return "audit", "需要独立核实或比对主线判决"
+    if matches("relay"):
+        return "relay", "需要跨阶段交接与续跑"
+    if len(spec.hypotheses) >= 2 or matches("race"):
+        return "race", "需要并行探索并比较不同方案"
+    if matches("pair"):
+        return "pair", "需要双角色高频往返解决瓶颈"
+    if len(spec.subtasks) >= 2 or len(spec.paths) >= 2 or matches("decompose"):
+        return "decompose", "存在需要拆分的任务或路径"
+    if spec.complexity == "simple":
+        return "solo", "任务简单，交由单个执行者"
+    if spec.complexity == "complex":
+        return "decompose", "任务较复杂，按分片组织执行"
+    return "solo", "没有匹配多角色协作信号"
+
+
+@dataclass
+class WorkerTask:
+    name: str
+    runner: str
+    work_dir: str
+    description: str = ""
+    branch: str | None = None
+    node: FleetNode | None = None
+    role: str = "worker"
+    paths: list[str] = field(default_factory=list)
+    checkpoint: dict | None = None
+    round_idx: int = 0
+    defects: list[str] = field(default_factory=list)
+    feedback_text: str = ""
+    run_id: str = ""
+    task_id: str = ""
+    attempt_id: str = ""
+    base_sha: str = ""
+    readonly: bool = False
+    hypothesis: str = ""
+
+
+class WorkerExecutor(Protocol):
+    def spawn_worker(self, task: WorkerTask) -> Any: ...
+    def wait_worker(self, handle: Any) -> dict: ...
+    def send_fix(self, handle: Any, round_idx: int, defects: list[str], feedback_text: str) -> Any: ...
+    def send_message(self, handle: Any, text: str) -> bool: ...
+    def run_verify(self, command: str, work_dir: str, *, subject_sha: str = "") -> Any: ...
+    def run_audit(self, work_dir: str, runner: str, *, depth: str, subject_sha: str = "", criteria: list[str] | None = None, readonly: bool = True) -> AuditVerdict | dict | str: ...
+    def cleanup(self) -> Any: ...
+    def merge_branch(self, branch: str, work_dir: str) -> Any: ...
+    def create_worktree(self, repo_path: str, branch: str, *, source_dir: str, base_sha: str = "") -> str: ...
+    def read_checkpoint(self, path: str) -> dict | None: ...
+    def write_checkpoint(self, path: str, checkpoint: dict) -> Any: ...
+
+
+@dataclass
+class _Attempt:
+    task: WorkerTask
+    handle: Any = None
+    result: dict[str, Any] = field(default_factory=dict)
+    sha: str = ""
+    error: str = ""
+    event_cursor: int = 0
+    started_at: float = 0.0
+    verify_passed: bool | None = None
+
+
+class _RunEvents:
+    """Bridge QA and closeout's emitter interface to both run event stores."""
+
+    def __init__(self, orchestrator: FormationOrchestrator):
+        self.orchestrator = orchestrator
+
+    def emit(self, event_type: str, **payload: Any) -> None:
+        self.orchestrator._event(event_type, **payload)
+
+
+def _git(work_dir: str, *args: str) -> subprocess.CompletedProcess[str]:
+    return subprocess.run(
+        ["git", "--no-optional-locks", "-C", work_dir, *args],
+        text=True, capture_output=True, check=False,
+    )
+
+
+def _is_repository(work_dir: str) -> bool:
+    path = Path(work_dir).resolve()
+    if not path.is_dir():
+        return False
+    try:
+        result = _git(work_dir, "rev-parse", "--show-toplevel")
+    except FileNotFoundError:
+        return False
+    return result.returncode == 0 and Path(result.stdout.strip()).resolve() == path
+
+
+def _strings(value: Any) -> list[str]:
+    if isinstance(value, str):
+        return [value] if value.strip() else []
+    return [item for item in value if isinstance(item, str) and item.strip()] if isinstance(value, list) else []
+
+
+def _worker_error(result: dict[str, Any]) -> str:
+    code = result.get("returncode", result.get("exit_code"))
+    if (
+        result.get("ok") is False or result.get("passed") is False
+        or result.get("status") in ("failed", "error", "timeout", "blocked", "cancelled")
+        or (type(code) is int and code != 0)
+    ):
+        return str(result.get("error") or result.get("summary") or f"Worker failed ({code or result.get('status', 'error')})")
+    return ""
+
+
+class FormationOrchestrator:
+    """Run the formations against the same ledger, comms, memory and compute resources."""
+
+    def __init__(
+        self,
+        spec: ExecutionSpec,
+        executor: WorkerExecutor,
+        emitter: EventEmitter | None = None,
+        fleet_nodes: list[FleetNode] | None = None,
+        *,
+        ledger: Ledger | None = None,
+        comms: EventComms | None = None,
+        memory: SharedMemory | None = None,
+        resources: ResourceManager | None = None,
+        no_viz: bool = False,
+    ):
+        self.spec = spec
+        self.executor = executor
+        self.comms = comms or getattr(memory, "comms", None) or getattr(executor, "comms", None)
+        self.ledger = ledger or next(
+            (component.ledger for component in (self.comms, memory, resources)
+             if component is not None), None
+        ) or getattr(executor, "ledger", None)
+        self.memory = memory
+        self.resources = resources
+        self.no_viz = no_viz
+        self.emitter = emitter or getattr(self.comms, "emitter", None) or EventEmitter()
+        self.fleet_nodes = fleet_nodes if fleet_nodes is not None else getattr(executor, "fleet_nodes", [])
+        self.repo = str(Path(spec.repo_path).expanduser().resolve())
+        self.run_id = ""
+        self.base_sha = ""
+        self.mode = ""
+        self._event_lock = Lock()
+        self._run_events = _RunEvents(self)
+        self._profiles: dict[str, RunnerProfile] = {}
+
+    def _bind_services(self) -> None:
+        self.ledger = self.ledger or Ledger()
+        if self.comms is None or self.comms.ledger is not self.ledger:
+            self.comms = EventComms(self.ledger, self.emitter)
+        else:
+            self.comms.emitter = self.emitter
+        self.memory = self.memory or SharedMemory(self.ledger, self.comms)
+        self.memory.comms = self.comms
+        self.resources = self.resources or ResourceManager(self.ledger)
+
+    def _event(self, event_type: str, *, actor: str = "coordinator", **payload: Any) -> None:
+        fields = {key: payload[key] for key in ("task_id", "attempt_id", "subject_sha", "payload_ref") if key in payload}
+        fields.setdefault("task_id", self.spec.task_id)
+        payload.setdefault("task_id", fields["task_id"])
+        payload.setdefault("taskId", self.spec.task_id)
+        payload["run_id"] = self.run_id
+        with self._event_lock:
+            event = self.ledger.append_event(self.run_id, event_type, actor, payload=payload, **fields)
+            self.emitter.emit(event.type, seq=event.seq, event_id=event.event_id, actor=actor, **payload)
+
+    def _publish_viz(self, *, open_tab: bool = False) -> None:
+        if self.no_viz or self.ledger is None:
+            return
+        try:
+            if viz_auto.viz_enabled():
+                v1_driver._publish_viz_with_background_tab(
+                    viz_auto.publish_and_open_viz,
+                    db_path=self.ledger.db_path, run_id=self.run_id, repo_path=self.repo,
+                    no_viz=self.no_viz, open_tab=open_tab,
+                    interactive_hint=bool(open_tab and not self.emitter.json_mode),
+                )
+        except Exception:
+            pass  # A missing or busy visualization cache must not affect the run.
+
+    def _mock_runners(self) -> list[str] | None:
+        available = getattr(self.executor, "available_runners", None)
+        if available is None:
+            return None
+        available = available() if callable(available) else available
+        if isinstance(available, dict):
+            available = list(available.values()) if all(isinstance(p, RunnerProfile) for p in available.values()) else list(available)
+        for profile in available:
+            if isinstance(profile, RunnerProfile):
+                self._profiles[profile.id] = profile
+        return list(dict.fromkeys(p.id if isinstance(p, RunnerProfile) else p for p in available))
+
+    def _family(self, runner: str) -> str:
+        profile = self._profiles.get(runner)
+        return profile.model_family if profile is not None else runner_family(runner)
+
+    def _candidate_ids(self, *, readonly: bool = False) -> list[str]:
+        mock = self._mock_runners()
+        requested = [self.spec.fleet.pinned_runner, *self.spec.runners]
+        if mock is not None:
+            return list(dict.fromkeys([*(runner for runner in requested if runner in mock), *mock]))
+
+        explicit_mock = any(_runner_id(r) == "mock" for r in requested if r)
+        ids = list(dict.fromkeys([*(_runner_id(runner) for runner in requested if runner), *_BUILTINS]))
+        candidates = []
+        for runner in ids:
+            base = runner.split(":", 1)[0]
+            if base == "mock":
+                if explicit_mock and not readonly:
+                    candidates.append("mock")
+                continue
+            if base not in _BUILTINS:
+                continue
+            binary = v1_driver.RUNNERS["omp" if base == "glm-5.3" else base]["bin"]
+            if readonly and base not in {"codex", "claude"} and binary != "cursor-agent":
+                continue
+            if self.fleet_nodes and any(
+                node.online and binary in node.available_clis and (
+                    self.spec.fleet.target_host == "auto"
+                    or self.spec.fleet.target_host == "local" and node.is_local
+                    or self.spec.fleet.target_host in (node.id, node.host_alias)
+                ) for node in self.fleet_nodes
+            ):
+                candidates.append(runner)
+            elif (not self.fleet_nodes or readonly) and shutil.which(binary):
+                candidates.append(runner)
+        return candidates
+
+    def _runners(self, *, preview: bool = False, readonly: bool = False) -> list[str]:
+        candidates = self._candidate_ids(readonly=readonly)
+        if preview or getattr(self.executor, "available_runners", None) is not None:
+            return candidates
+        profiles = self.resources.healthy_runners(
+            candidates, require_readonly=readonly,
+            fleet_nodes=None if readonly else self.fleet_nodes or None,
+        )
+        self._profiles.update((profile.id, profile) for profile in profiles)
+        return [profile.id for profile in profiles]
+
+    def _race_runners(self, pool: list[str], *, preview: bool = False) -> list[str]:
+        requested = self.spec.runners
+        if requested:
+            requested_ids = {*requested, *map(_runner_id, requested)}
+            pool = [runner for runner in pool if runner in requested_ids]
+        count = max(2, min(3, len(self.spec.hypotheses) or 3))
+        allow_same = self.spec.allow_same_family_race
+        if not preview and not self.fleet_nodes and getattr(self.executor, "available_runners", None) is None:
+            if len(pool) < 2:
+                return []
+            profiles = self.resources.select_race_runners(pool, count=count, allow_same_family=allow_same)
+            self._profiles.update((profile.id, profile) for profile in profiles)
+            return [profile.id for profile in profiles]
+        selected, fallback = [], []
+        families = {"", "unknown", "mock"}
+        for runner in pool:
+            family = self._family(runner)
+            if family in families:
+                fallback.append(runner)
+            else:
+                selected.append(runner)
+                families.add(family)
+        selected = (selected + fallback if allow_same else selected)[:count]
+        return selected if len(selected) >= 2 else []
+
+    def _different_runner(
+        self, primary: str, pool: list[str], *, family: str = "", avoid: str = "",
+    ) -> str:
+        family = family or self._family(primary)
+        if family in ("", "unknown", "mock"):
+            return ""
+        eligible = [
+            runner for runner in pool if runner != primary
+            and self._family(runner) not in (family, "", "unknown", "mock")
+        ]
+        return next((runner for runner in eligible if self._family(runner) != avoid), next(iter(eligible), ""))
+
+    def _isolation(self, mode: str) -> str:
+        if mode in ("race", "relay", "pair", "audit"):
+            return "worktree"
+        return "shared" if self.spec.isolation == "shared" else "worktree"
+
+    def _board_tasks(self) -> list[BoardTask]:
+        if self.spec.subtasks:
+            tasks = []
+            for raw in self.spec.subtasks:
+                raw = dict(raw)
+                checks = raw.get("required_checks", raw.get("requiredChecks", []))
+                raw["required_checks"] = _strings(checks)
+                tasks.append(replace(BoardTask.from_dict(raw), status="queued", active_attempt_id="", accepted_sha=""))
+            return tasks
+        return [
+            BoardTask(f"shard-{index}", f"实现 {path}", self.spec.description, allowed_paths=[path])
+            for index, path in enumerate(self.spec.paths, 1)
+        ] or [BoardTask(self.spec.task_id, self.spec.title, self.spec.description)]
+
+    def _mainline(self) -> AuditVerdict | None:
+        ref = self.spec.mainline_verdict_ref
+        if not ref:
+            return None
+        verdict = self.ledger.get_verdict(ref) if self.ledger is not None else None
+        if verdict is not None:
+            return verdict
+        path = Path(ref).expanduser()
+        if not path.is_absolute():
+            path = Path(self.repo) / path
+        try:
+            data = json.loads(path.read_text(encoding="utf-8"))
+            return AuditVerdict(**data)
+        except (OSError, ValueError, TypeError) as exc:
+            raise ValueError(f"Cannot load mainline verdict {ref!r}: {exc}") from exc
+
+    def _blockers(self, mode: str, pool: list[str], reviewers: list[str], *, preview: bool) -> list[str]:
+        blockers = []
+        if mode == "race":
+            candidates = self._race_runners(pool, preview=preview)
+            if not candidates:
+                requirement = "two available runners" if self.spec.allow_same_family_race else "two available runners from different model families"
+                blockers.append(f"Race requires at least {requirement}.")
+            elif any(not self._different_runner(runner, reviewers) for runner in candidates):
+                blockers.append("Race requires an available read-only auditor from a different model family for each candidate.")
+        elif mode in ("audit", "pair"):
+            try:
+                mainline = self._mainline() if mode == "audit" else None
+            except ValueError as exc:
+                mainline = None
+                if not preview or self.ledger is not None:
+                    blockers.append(str(exc))
+            primary = self._primary(pool)
+            if mode == "audit":
+                primary = self._audit_primary(primary)
+            if mainline is not None:
+                primary = mainline.auditor_runner
+            if not primary or not self._different_runner(primary, reviewers, family=mainline.model_family if mainline else ""):
+                blockers.append(f"{mode.title()} requires an available read-only runner from a different model family.")
+        elif not pool:
+            blockers.append("No worker runner is available.")
+        if mode == "decompose" or (mode == "race" and self.spec.subtasks):
+            try:
+                validate_board_dag(self._board_tasks(), check_parallel_path_overlap=self._isolation("decompose") == "shared")
+            except ValueError as exc:
+                blockers.append(str(exc))
+        return blockers
+
+    def _primary(self, pool: list[str]) -> str:
+        requested = self.spec.fleet.pinned_runner or next(iter(self.spec.runners), "")
+        return next((runner for runner in (requested, _runner_id(requested)) if runner in pool), next(iter(pool), ""))
+
+    def _audit_primary(self, default: str) -> str:
+        requested = self.spec.fleet.pinned_runner or next(iter(self.spec.runners), "")
+        return _runner_id(requested) if requested else default
+
+    def plan_preview(self) -> dict[str, Any]:
+        """Describe the plan using local inventory without probing, spawning or writing."""
+        mode, reason = resolve_formation(self.spec)
+        pool = self._runners(preview=True)
+        reviewers = self._runners(preview=True, readonly=True)
+        base_sha = self.spec.target_sha or ""
+        blockers = self._blockers(mode, pool, reviewers, preview=True)
+        if self.spec.from_next and self.ledger is not None:
+            checkpoint = self.ledger.get_next_checkpoint(self.spec.from_next)
+            if checkpoint is not None:
+                base_sha = checkpoint.snapshot_sha
+            else:
+                blockers.append(f"Unknown Next checkpoint: {self.spec.from_next}")
+        checks = _strings(self.spec.verify_command)
+        if mode == "decompose" or (mode == "race" and self.spec.subtasks):
+            for raw in self.spec.subtasks:
+                checks.extend(_strings(raw.get("required_checks", raw.get("requiredChecks"))))
+        return {
+            "ok": True, "status": "planned", "dry_run": True, "mode": mode,
+            "formation": mode, "resolved_mode": mode,
+            "reason": reason, "base_sha": base_sha, "runners": pool, "candidate_runners": pool,
+            "audit_runners": reviewers, "roles": list(_ROLES.get(mode, [])),
+            "isolation": self._isolation(mode), "verify_command": self.spec.verify_command,
+            "verify_commands": list(dict.fromkeys(checks)),
+            "closeout_mode": self.spec.closeout_policy.mode,
+            "blockers": blockers,
+        }
+
+    def _snapshot(self, work_dir: str, *, fallback: str = "", include_dirty: bool = True) -> str:
+        if not _is_repository(work_dir):
+            return fallback
+        return memory_module.freeze_git_snapshot(self.repo, work_dir, include_dirty=include_dirty)
+
+    def _fixed_base(self) -> str:
+        if self.spec.from_next and self.mode == "relay":
+            next_checkpoint = self.ledger.get_next_checkpoint(self.spec.from_next)
+            if next_checkpoint is None:
+                raise ValueError(f"Unknown Next checkpoint: {self.spec.from_next}")
+            return next_checkpoint.snapshot_sha
+        if self.spec.target_sha:
+            if not _is_repository(self.repo):
+                return self.spec.target_sha
+            resolved = _git(self.repo, "rev-parse", "--verify", "--end-of-options", f"{self.spec.target_sha}^{{commit}}")
+            if resolved.returncode:
+                raise ValueError(f"Cannot resolve target SHA {self.spec.target_sha!r}")
+            return resolved.stdout.strip()
+        return self._snapshot(self.repo, include_dirty=self.mode != "audit")
+
+    def execute(self) -> dict[str, Any]:
+        if self.spec.dry_run:
+            return self.plan_preview()
+        self._bind_services()
+        self.mode, reason = resolve_formation(self.spec)
+        self.base_sha = self._fixed_base()
+        record = self.ledger.create_run(
+            self.spec, base_sha=self.base_sha, target_ref=self.spec.target_branch or "HEAD", resolved_mode=self.mode,
+        )
+        self.run_id, self.base_sha = record["run_id"], record["base_sha"]
+        try:
+            event = self.ledger.append_event(
+                self.run_id, "run.created", "coordinator", task_id=self.spec.task_id,
+                event_id=f"run-created-{self.run_id}", payload={"execution_id": new_id("exec")},
+            )
+        except LedgerConflictError:
+            existing = self.ledger.get_run(self.run_id)
+            return existing["summary"] or {"ok": False, "run_id": self.run_id, "status": existing["status"]}
+        self.comms._emit(event)
+        self._event("formation_resolved", mode=self.mode, formation=self.mode, resolved_mode=self.mode,
+                    reason=reason, base_sha=self.base_sha)
+        self.ledger.update_run_status(self.run_id, "running")
+        self._publish_viz(open_tab=True)
+        try:
+            pool = self._runners()
+            reviewers = self._runners(readonly=True)
+            blockers = self._blockers(self.mode, pool, reviewers, preview=False)
+            if blockers:
+                raise ValueError(" ".join(blockers))
+            if self.mode == "audit":
+                result = self._run_audit_only(reviewers, self._audit_primary(self._primary(pool)))
+            elif self.mode == "race":
+                result = self._run_race(pool, reviewers)
+            elif self.mode == "relay":
+                result = self._run_relay(self._primary(pool), reviewers)
+            elif self.mode == "pair":
+                result = self._run_pair(self._primary(pool), reviewers)
+            elif self.mode == "decompose":
+                result = self._run_decompose(pool, reviewers)
+            elif self.mode == "solo":
+                result = self._run_solo(self._primary(pool), reviewers)
+            else:
+                raise ValueError(f"Unknown formation: {self.mode}")
+        except Exception as exc:
+            self._finish({"ok": False, "passed": False, "status": "failed", "reason": str(exc)})
+            raise
+        finally:
+            self._cleanup_all_workers()
+        return self._finish(result)
+
+    def _cleanup_attempt_worker(self, attempt: _Attempt, *, prune_empty_worktree: bool = False) -> None:
+        if attempt.handle is None:
+            return
+        handle = attempt.handle
+        attempt.handle = None
+        cleanup_one = getattr(self.executor, "cleanup_worker", None)
+        if not callable(cleanup_one):
+            return
+        try:
+            cleanup_one(handle, prune_empty_worktree=prune_empty_worktree)
+        except TypeError:
+            try:
+                cleanup_one(handle)
+            except Exception:
+                pass
+        except Exception:
+            pass
+
+    def _cleanup_all_workers(self) -> None:
+        cleanup_all = getattr(self.executor, "cleanup_workers", None)
+        if not callable(cleanup_all):
+            return
+        try:
+            cleanup_all(prune_empty_worktrees=True)
+        except TypeError:
+            try:
+                cleanup_all()
+            except Exception:
+                pass
+        except Exception:
+            pass
+
+    def _finish(self, result: dict[str, Any]) -> dict[str, Any]:
+        result = {
+            "run_id": self.run_id, "mode": self.mode, "formation": self.mode,
+            "base_sha": self.base_sha, "status": "completed" if result["ok"] else "failed", **result,
+        }
+        self.ledger.update_run_status(self.run_id, result["status"], summary=result)
+        if result["status"] == "paused":
+            self._event("run.paused", **result)
+        self._event("run.finished", **result)
+        self._event("execution_finished", **result)
+        self._publish_viz()
+        return result
+
+    def _branch(self, name: str) -> str:
+        label = re.sub(r"[^a-zA-Z0-9_-]", "-", name)[:36].strip("-") or "work"
+        return f"hf-{label}-{new_id()}"
+
+    def _worktree(self, name: str, base_sha: str, source_dir: str) -> tuple[str, str]:
+        branch = self._branch(name)
+        work_dir = self.executor.create_worktree(
+            self.repo, branch, source_dir=source_dir, base_sha=base_sha,
+        )
+        return str(work_dir), branch
+
+    def _prepare(
+        self, name: str, runner: str, *, mode: str, base_sha: str, work_dir: str,
+        branch: str | None = None, role: str = "worker", task_id: str | None = None,
+        attempt_id: str | None = None, paths: list[str] | None = None, objective: str = "",
+        checks: list[str] | None = None, readonly: bool = False,
+        checkpoint: NextCheckpoint | None = None, hypothesis: str = "",
+        dependencies: list[dict[str, Any]] | None = None,
+        planned_jobs: dict[str, int] | None = None,
+    ) -> _Attempt:
+        task_id = task_id or self.spec.task_id
+        attempt_id = attempt_id or new_id("att")
+        paths = list(self.spec.paths if paths is None else paths)
+        constraints = ["只读评审。基于指定提交与验收标准独立判断。"] if readonly else []
+        refs = list(dependencies or [])
+        if checkpoint:
+            refs.append(checkpoint.to_dict())
+            constraints.append("交付结构化 Next，明确提供布尔 done、剩余工作与下一棒指令。")
+        elif mode == "relay":
+            constraints.append("交付结构化 Next，明确提供布尔 done、剩余工作与下一棒指令。")
+        if hypothesis:
+            constraints.append(f"探索假设：{hypothesis}")
+        node = None
+        if self.fleet_nodes and not readonly and runner in self._profiles:
+            # Shared-isolation workers (no task worktree branch) cannot run over remote SSH/tmux.
+            hosts = "local" if (branch is None and self._isolation(mode) == "shared") else self.spec.fleet.target_host
+            limit_kwargs = {
+                "machine_limits": self.spec.fleet.machine_concurrency,
+                "default_limit": self.spec.fleet.default_max_concurrent,
+                "planned_jobs": planned_jobs,
+            }
+            if hosts == "auto":
+                hosts = next((
+                    preferred for preferred in self.spec.fleet.preferred_nodes
+                    if select_node(
+                        self.fleet_nodes,
+                        preferred_host=preferred,
+                        required_cli=self._profiles[runner].binary,
+                        **limit_kwargs,
+                    )
+                ), hosts)
+            node = select_node(
+                self.fleet_nodes,
+                preferred_host=hosts,
+                required_cli=self._profiles[runner].binary,
+                **limit_kwargs,
+            )
+            if node is None:
+                raise RuntimeError(f"No eligible fleet node for {runner} ({hosts})")
+        verify_commands = _strings(self.spec.verify_command) if checks is None else checks
+        briefing = Briefing(
+            self.run_id, task_id, attempt_id, role, mode, base_sha, branch or self.spec.target_branch or "HEAD",
+            objective or f"{self.spec.title}\n\n{self.spec.description}",
+            allowed_paths=paths, verify_commands=verify_commands, acceptance_criteria=list(self.spec.criteria),
+            dependency_refs=refs, next_checkpoint_ref=checkpoint.checkpoint_id if checkpoint else "",
+            replay_after=self.ledger.latest_seq(self.run_id), constraints=constraints,
+        )
+        path, event = self.comms.publish_briefing(briefing)
+        self.ledger.register_attempt(
+            self.run_id, task_id, attempt_id, runner=runner, role=role,
+            host=node.id if node else "local", work_dir=work_dir, branch=branch or "",
+        )
+        task = WorkerTask(
+            name, runner, work_dir, description=f"{briefing.to_markdown()}\nBriefing: {path}",
+            branch=branch, node=node, role=role, paths=paths,
+            checkpoint=checkpoint.to_dict() if checkpoint else None, run_id=self.run_id,
+            task_id=task_id, attempt_id=attempt_id, base_sha=base_sha, readonly=readonly, hypothesis=hypothesis,
+        )
+        return _Attempt(task, event_cursor=event.seq)
+
+    def _worker_event(self, event_type: str, attempt: _Attempt, **payload: Any) -> None:
+        task = attempt.task
+        self._event(
+            event_type, actor=task.role, task_id=task.task_id, attempt_id=task.attempt_id,
+            name=task.name, runner=task.runner, role=task.role, branch=task.branch,
+            host=task.node.host_alias if task.node else "local",
+            work_dir=task.work_dir, subject_sha=attempt.sha, base_sha=task.base_sha, **payload,
+        )
+        self._publish_viz()
+
+    def _spawn(self, attempt: _Attempt) -> None:
+        attempt.started_at = time.monotonic()
+        attempt.handle = self.executor.spawn_worker(attempt.task)
+        self._record_spawn(attempt)
+
+    def _record_spawn(self, attempt: _Attempt) -> None:
+        if not attempt.started_at:
+            attempt.started_at = time.monotonic()
+        handle = attempt.handle
+        tid = handle.get("terminal_id") or handle.get("tid") if isinstance(handle, dict) else getattr(handle, "terminal_id", "")
+        if tid:
+            self.ledger.update_attempt(attempt.task.attempt_id, terminal_id=str(tid))
+        self._worker_event("job.started", attempt)
+        self._worker_event("worker_spawned", attempt, terminal_id=str(tid or ""))
+
+    def _claim(self, attempt: _Attempt, lease_secs: float = 3600.0):
+        task = attempt.task
+        if task.role == "integrator":
+            return self.ledger.acquire_claim(WriteClaim(
+                new_id("claim"), self.run_id, task.task_id, task.attempt_id, task.work_dir,
+                task.paths, time.time() + lease_secs,
+            ))
+        return self.memory.claim_write_scope(
+            self.run_id, task.task_id, task.attempt_id, task.work_dir, task.paths, lease_secs=lease_secs,
+        )
+
+    def _worker_result(self, attempt: _Attempt, raw: Any) -> None:
+        attempt.result = raw if isinstance(raw, dict) else (
+            {"returncode": raw} if type(raw) is int else {"ok": raw}
+        )
+        attempt.error = _worker_error(attempt.result)
+        if raw is None:
+            attempt.error = "Worker returned no completion result"
+
+    def _capture(self, attempt: _Attempt, *, shared: bool = False) -> str:
+        task = attempt.task
+        snapshot = (
+            attempt.result.get("subject_sha") or attempt.result.get("snapshot_sha")
+            or attempt.result.get("commit_sha") or task.base_sha
+        )
+        # Parallel shared shards can only pin their per-wave base until their peers finish.
+        return snapshot if shared else self._snapshot(task.work_dir, fallback=snapshot)
+
+    def _record_attempt_telemetry(
+        self,
+        attempt: _Attempt,
+        *,
+        ok: bool,
+        verify_passed: bool | None = None,
+        failure_domain: str = "",
+    ) -> None:
+        record_fn = getattr(self.ledger, "record_runner_telemetry", None)
+        if not callable(record_fn):
+            return
+        try:
+            task = attempt.task
+            runner = task.runner
+            profile = self._profiles.get(runner)
+            if profile is None and self.resources is not None:
+                profile = self.resources._profile(_runner_id(runner))
+            cli_name = profile.binary if profile is not None else runner.split(":", 1)[0]
+            effective_model = profile.model_id if profile is not None else ""
+            if not effective_model:
+                try:
+                    from . import model_stack
+                    canon = runner if ":" in runner else _runner_id(runner)
+                    resolved = model_stack.ModelStack().resolve_slot(canon, refresh=False)
+                    effective_model = resolved.effective_model or resolved.model_id
+                except Exception:
+                    pass
+            family = self._family(runner)
+            duration_secs = (
+                max(0.0, time.monotonic() - attempt.started_at)
+                if attempt.started_at > 0
+                else 0.0
+            )
+            dom = failure_domain
+            if not ok and not dom and attempt.error:
+                try:
+                    from . import selftest
+                    cat, _, _ = selftest.classify_incident(attempt.error)
+                    dom = cat if cat != "unknown" else "worker_error"
+                except Exception:
+                    dom = "worker_error"
+            record_fn(
+                runner_id=runner,
+                ok=ok,
+                cli=cli_name,
+                model_id=effective_model,
+                model_family=family,
+                formation=self.mode or self.spec.formation,
+                role=task.role,
+                host_id=task.node.host_alias if task.node else "local",
+                verify_passed=verify_passed,
+                failure_domain=dom,
+                duration_secs=duration_secs,
+            )
+        except Exception:
+            pass
+
+    def _complete(self, attempt: _Attempt, *, status: str | None = None) -> None:
+        status = status or ("failed" if attempt.error else "completed")
+        ok = status == "completed"
+        self.ledger.update_attempt(
+            attempt.task.attempt_id, status=status, subject_sha=attempt.sha, error=attempt.error,
+        )
+        self._record_attempt_telemetry(attempt, ok=ok, verify_passed=attempt.verify_passed)
+        payload = {"ok": ok, "passed": ok, "status": status, "error": attempt.error}
+        self._worker_event("job.finished", attempt, **payload)
+        self._worker_event("worker_completed", attempt, **payload)
+        if ok:
+            self._worker_event("delivery.ready", attempt)
+
+    def _run_worker(self, attempt: _Attempt, *, shared: bool = False, relay: bool = False) -> _Attempt:
+        claim = None
+        try:
+            if not attempt.task.readonly:
+                claim = self._claim(attempt)
+            self._spawn(attempt)
+            self._worker_result(attempt, self.executor.wait_worker(attempt.handle))
+            if not attempt.error:
+                if relay:
+                    attempt.result["handoff"] = self._read_handoff(attempt)
+                attempt.sha = self._capture(attempt, shared=shared)
+        except Exception as exc:
+            attempt.error = str(exc) or type(exc).__name__
+        finally:
+            if claim is not None:
+                self.ledger.release_claim(claim.claim_id)
+            self._complete(attempt)
+            if attempt.error:
+                self._cleanup_attempt_worker(attempt, prune_empty_worktree=True)
+        return attempt
+
+    def _verify(
+        self, attempt: _Attempt, command: str, *, check_id: str = "default", deadline: float | None = None,
+    ) -> VerifyResult:
+        task = attempt.task
+        sha = attempt.sha
+        if command.strip():
+            try:
+                if deadline is None:
+                    raw = self.executor.run_verify(command, task.work_dir, subject_sha=sha)
+                else:
+                    raw = self._before_deadline(
+                        deadline, self.executor.run_verify, command, task.work_dir, subject_sha=sha,
+                    )
+                status, output = _verify_result(raw)
+            except subprocess.TimeoutExpired as exc:
+                raw, status, output = None, "timeout", str(exc)
+            except TimeoutError as exc:
+                if deadline is not None:
+                    raise
+                raw, status, output = None, "timeout", str(exc)
+            except Exception as exc:
+                raw, status, output = None, "error", str(exc)
+        else:
+            raw, status, output = None, "not_run", ""
+        if isinstance(raw, VerifyResult):
+            result = replace(raw, check_id=check_id, command=command, subject_sha=sha, status=status)
+            if raw.subject_sha and raw.subject_sha != sha:
+                result.status, result.output_tail = "error", "Verification returned a different subject SHA"
+        else:
+            result = VerifyResult(check_id, command, sha, status, output_tail=output[-4000:])
+        self.ledger.save_verify_result(self.run_id, task.task_id, task.attempt_id, result)
+        if result.status != "not_run":
+            attempt.verify_passed = result.passed
+            self._record_attempt_telemetry(
+                attempt,
+                ok=not attempt.error,
+                verify_passed=result.passed,
+                failure_domain="" if result.passed else f"verify_{result.status}",
+            )
+        self._worker_event("verify.finished", attempt, verify=result.to_dict(), passed=result.passed)
+        return result
+
+    def _verdict(self, raw: Any, attempt: _Attempt, verification: VerifyResult, kind: str) -> AuditVerdict:
+        task = attempt.task
+        context = dict(
+            auditor_runner=task.runner, model_family=self._family(task.runner),
+            verify_passed=verification.passed, subject_sha=attempt.sha, run_id=self.run_id,
+            task_id=task.task_id, attempt_id=task.attempt_id, verify_output_tail=verification.output_tail,
+        )
+        if isinstance(raw, AuditVerdict):
+            raw = raw.to_dict()
+        reported_sha = raw.get("subject_sha") if isinstance(raw, dict) else None
+        if reported_sha and reported_sha != attempt.sha:
+            return AuditVerdict(False, summary="Auditor returned a different subject SHA", decision="inconclusive", kind=kind, **context)
+        if isinstance(raw, dict) and raw.get("decision") == "inconclusive" and raw.get("passed") is False:
+            return AuditVerdict(
+                False, summary=str(raw.get("summary") or "Audit was inconclusive"),
+                decision="inconclusive", defects=_strings(raw.get("defects")), kind=kind, **context,
+            )
+        if isinstance(raw, dict):
+            raw = dict(raw)
+            if raw.get("decision") in ("pass", "fail"):
+                raw["decision"] = raw["decision"] == "pass"
+            try:
+                raw = json.dumps(raw, ensure_ascii=False, allow_nan=False)
+            except (ValueError, TypeError):
+                raw = ""
+        # Preserve the model decision when no hard check ran. Selection still requires a hard pass.
+        parse_context = {**context, "verify_passed": verification.passed or verification.status == "not_run"}
+        parsed = parse_strict_verdict_json(raw if isinstance(raw, str) else "", **parse_context)
+        return replace(parsed, verify_passed=verification.passed, kind=kind)
+
+    def _submit_audit(self, attempt: _Attempt, verification: VerifyResult, raw: Any, kind: str) -> tuple[AuditVerdict, Path]:
+        verdict = self._verdict(raw, attempt, verification, kind)
+        path, verdict = self.memory.submit_verdict(verdict)
+        if kind != "qa":
+            self._worker_event(
+                "audit_result", attempt, audit=verdict.to_dict(), verdict_path=str(path),
+                kind=kind, decision=verdict.decision, passed=verdict.passed, verify_passed=verdict.verify_passed,
+                summary=verdict.summary, defects=verdict.defects, auditor_runner=verdict.auditor_runner,
+            )
+        return verdict, path
+
+    def _review_workspace(self, work_dir: str, sha: str, root: str) -> str:
+        if not _is_repository(work_dir):
+            return work_dir
+        path = str(Path(root) / "subject")
+        cloned = _git(root, "clone", "--quiet", "--shared", "--no-checkout", "--", self.repo, path)
+        if cloned.returncode:
+            raise RuntimeError(cloned.stderr.strip() or "Could not create read-only review workspace")
+        pinned = _git(path, "switch", "--detach", "--quiet", sha)
+        if pinned.returncode:
+            raise RuntimeError(pinned.stderr.strip() or f"Could not pin audit subject {sha}")
+        return path
+
+    def _headless_audit(self, attempt: _Attempt, *, depth: str) -> Any:
+        try:
+            return self.executor.run_audit(
+                attempt.task.work_dir, attempt.task.runner, depth=depth, subject_sha=attempt.sha,
+                criteria=list(self.spec.criteria), readonly=True,
+            )
+        except (OSError, RuntimeError, ValueError, subprocess.TimeoutExpired) as exc:
+            return {"passed": False, "decision": "inconclusive", "summary": str(exc)}
+
+    def _run_audit(
+        self, source: _Attempt, runner: str, *, kind: str, mode: str,
+        verification: VerifyResult | None = None, depth: str = "strict",
+    ) -> tuple[AuditVerdict, Path]:
+        with TemporaryDirectory(prefix="hflow-audit-") as root:
+            work_dir = self._review_workspace(source.task.work_dir, source.sha, root)
+            attempt = self._prepare(
+                f"{source.task.name}-{kind}", runner, mode=mode, base_sha=source.sha, work_dir=work_dir,
+                task_id=source.task.task_id, role="auditor", readonly=True, objective="独立核实指定快照是否满足验收标准。",
+            )
+            attempt.sha = source.sha
+            try:
+                if verification is None:
+                    verification = self._verify(attempt, self.spec.verify_command)
+                raw = self._headless_audit(attempt, depth=depth)
+                return self._submit_audit(attempt, verification, raw, kind)
+            finally:
+                self.ledger.update_attempt(attempt.task.attempt_id, status="completed", subject_sha=attempt.sha)
+
+    def _run_audit_only(self, reviewers: list[str], primary: str) -> dict[str, Any]:
+        mainline = self._mainline()
+        audit_runner = self._different_runner(
+            mainline.auditor_runner if mainline else primary, reviewers, family=mainline.model_family if mainline else "",
+        )
+        source = _Attempt(WorkerTask("audit", primary, self.repo, task_id=self.spec.task_id), sha=self.base_sha)
+        verdict, path = self._run_audit(source, audit_runner, kind="independent_audit", mode="audit")
+        comparison = None
+        if mainline is not None:
+            comparison = compare_verdicts(mainline, verdict).to_dict()
+            self._event("verdict.compared", **comparison)
+        passed = verdict.passed and verdict.verify_passed
+        return {
+            "ok": passed, "passed": passed, "audit": verdict.to_dict(), "comparison": comparison,
+            "verdict_path": str(path), "subject_sha": source.sha,
+        }
+
+    def _closeout_workspace(self, attempt: _Attempt) -> _Attempt:
+        task = attempt.task
+        if not _is_repository(task.work_dir):
+            return attempt
+        head = _git(task.work_dir, "rev-parse", "HEAD").stdout.strip()
+        status = _git(task.work_dir, "status", "--porcelain=v1", "--untracked-files=all")
+        if status.returncode:
+            raise RuntimeError(status.stderr.strip() or "Cannot check verified workspace")
+        if head == attempt.sha and not status.stdout.strip():
+            return attempt
+        # QA can generate files. Close out a clean worktree at the exact verified snapshot.
+        directory, branch = self._worktree("verified", attempt.sha, task.work_dir)
+        return replace(attempt, task=replace(task, work_dir=directory, branch=branch))
+
+    def _qa_closeout(
+        self, attempt: _Attempt, reviewers: list[str], *, included_tasks: list[str] | None = None,
+        context: dict[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        context = dict(context or {})
+        active = attempt
+        verification = VerifyResult("qa", "", active.sha, "not_run")
+        qa_spec = replace(self.spec, formation=self.mode)
+
+        def verify(command: str, _work_dir: str) -> VerifyResult:
+            nonlocal verification
+            verification = self._verify(active, command, check_id="qa")
+            return verification
+
+        def audit(_work_dir: str, _runner: str, *, depth: str) -> AuditVerdict:
+            runner = self._different_runner(active.task.runner, reviewers)
+            if not runner:
+                return AuditVerdict(
+                    False, verification.passed, "", "QA requires an available auditor from a different model family",
+                    decision="inconclusive", subject_sha=active.sha,
+                )
+            return self._run_audit(
+                active, runner, kind="qa", mode=self.mode, verification=verification, depth=depth,
+            )[0]
+
+        def fix(round_idx: int, defects: list[str], feedback: str, runner: str) -> dict[str, Any]:
+            nonlocal active, verification
+            if active.handle is None or runner != active.task.runner:
+                task = active.task
+                active = self._prepare(
+                    f"{task.name}-fix-{round_idx}", runner, mode=self.mode, base_sha=active.sha,
+                    work_dir=task.work_dir, branch=task.branch, paths=task.paths, task_id=task.task_id,
+                    role=task.role, objective=f"{self.spec.title}\n\n修复 QA 发现的问题：\n{feedback}",
+                )
+                active.task.round_idx, active.task.defects, active.task.feedback_text = round_idx, defects, feedback
+                self._run_worker(active)
+            else:
+                claim = self._claim(active)
+                try:
+                    handle = self.executor.send_fix(active.handle, round_idx, defects, feedback)
+                    if handle is False:
+                        active.error = "Could not dispatch a QA fix"
+                        return {"ok": False}
+                    if handle is not None and handle is not True:
+                        active.handle = handle
+                    self._worker_result(active, self.executor.wait_worker(active.handle))
+                    if not active.error:
+                        active.sha = self._capture(active)
+                    self._complete(active)
+                except (OSError, RuntimeError) as exc:
+                    active.error = str(exc)
+                    self._complete(active)
+                finally:
+                    self.ledger.release_claim(claim.claim_id)
+            verification = VerifyResult("qa", "", active.sha, "not_run")
+            return active.result
+
+        def escalate(action: dict[str, Any]) -> dict[str, Any]:
+            self._event("escalation.triggered", **action)
+            # Formation escalation is an explicit continuation. The QA loop can switch a runner in place.
+            return {"applied": bool(action.get("next_runner") in self._runners())}
+
+        qa = run_qa_loop(
+            qa_spec, work_dir=attempt.task.work_dir, primary_runner=attempt.task.runner,
+            run_verify_fn=verify, run_audit_fn=audit, run_fix_fn=fix, escalate_fn=escalate,
+            emitter=self._run_events, ledger=self.ledger,
+        )
+        context.update(qa=qa, subject_sha=active.sha, passed=qa["passed"])
+        if not qa["passed"] or active.error:
+            return {**context, "ok": False, "passed": False, "reason": active.error or "qa_failed"}
+        active = self._closeout_workspace(active)
+        apply = self.spec.closeout_policy.mode in ("auto_merge", "open_pr")
+        closeout = run_closeout(
+            qa_spec, repo_path=self.repo, work_dir=active.task.work_dir, work_branch=active.task.branch,
+            apply=apply, emitter=self._run_events, expected_verified_sha=active.sha or None,
+            cleanup_terminals_fn=getattr(self.executor, "cleanup", None), comms=self.comms, run_id=self.run_id,
+            included_tasks=included_tasks,
+        )
+        context.update(ok=closeout.ok, closeout=closeout.to_dict(), work_dir=active.task.work_dir, branch=active.task.branch)
+        if not closeout.ok:
+            context.update(status="failed", reason=closeout.summary)
+        elif not apply:
+            context["status"] = "awaiting_closeout"
+        return context
+
+    def _run_solo(self, runner: str, reviewers: list[str]) -> dict[str, Any]:
+        work_dir, branch = self.repo, None
+        if self._isolation("solo") == "worktree":
+            work_dir, branch = self._worktree(self.spec.task_id, self.base_sha, self.repo)
+        attempt = self._prepare(
+            self.spec.task_id, runner, mode="solo", base_sha=self.base_sha, work_dir=work_dir, branch=branch,
+        )
+        self._run_worker(attempt)
+        if attempt.error:
+            return {"ok": False, "passed": False, "reason": attempt.error}
+        return self._qa_closeout(attempt, reviewers)
+
+    def _run_race(self, pool: list[str], reviewers: list[str]) -> dict[str, Any]:
+        runners = self._race_runners(pool)
+        if len(runners) < 2:
+            raise RuntimeError("Fewer than two eligible race runners remain available")
+        attempts = []
+        for index, runner in enumerate(runners, 1):
+            name = f"candidate-{index}"
+            hypothesis = self.spec.hypotheses[index - 1] if index <= len(self.spec.hypotheses) else ""
+            if isinstance(hypothesis, dict):
+                hypothesis = (
+                    hypothesis.get("hypothesis") or hypothesis.get("description") or hypothesis.get("title")
+                    or hypothesis.get("name") or json.dumps(hypothesis, ensure_ascii=False)
+                )
+            work_dir, branch = self._worktree(name, self.base_sha, self.repo)
+            attempts.append(self._prepare(
+                name, runner, mode="race", base_sha=self.base_sha, work_dir=work_dir, branch=branch,
+                role="candidate", hypothesis=str(hypothesis or _HYPOTHESES[index - 1]),
+            ))
+        with ThreadPoolExecutor(max_workers=len(attempts)) as workers:
+            deliveries = list(workers.map(self._run_worker, attempts))
+
+        candidates = []
+        qualified = []
+        for attempt in deliveries:
+            task = attempt.task
+            candidate = {
+                "name": task.name, "runner": task.runner, "attempt_id": task.attempt_id,
+                "hypothesis": task.hypothesis, "branch": task.branch, "subject_sha": attempt.sha,
+                "verified": False, "audit": None, "error": attempt.error,
+            }
+            candidates.append(candidate)
+            if attempt.error:
+                continue
+            verification = self._verify(attempt, self.spec.verify_command, check_id="candidate")
+            candidate.update(verified=verification.passed, verification=verification.to_dict())
+            if verification.status not in ("pass", "not_run"):
+                continue
+            audit_runner = self._different_runner(task.runner, reviewers)
+            verdict, path = self._run_audit(
+                attempt, audit_runner, kind="candidate", mode="race", verification=verification,
+            )
+            candidate.update(audit=verdict.to_dict(), verdict_path=str(path))
+            if verification.passed and verdict.passed:
+                qualified.append((attempt, verdict))
+
+        context = {"candidates": candidates, "winner": None}
+        if not qualified:
+            for delivery in deliveries:
+                self._cleanup_attempt_worker(delivery, prune_empty_worktree=bool(delivery.error))
+            self._event("selection.decided", outcome="no_best", candidates=candidates)
+            return {**context, "ok": False, "passed": False, "outcome": "no_best", "reason": "No race candidate passed both verification and audit."}
+
+        qualified.sort(key=lambda item: (-(item[1].score or 0.0), item[0].task.name))
+        winner, verdict = qualified[0]
+        for delivery in deliveries:
+            if delivery is not winner:
+                self._cleanup_attempt_worker(delivery, prune_empty_worktree=bool(delivery.error))
+        rank = "Best" if len(qualified) > 1 else "unique_pass"
+        selected = next(candidate for candidate in candidates if candidate["attempt_id"] == winner.task.attempt_id)
+        selection = {**selected, "rank": rank, "outcome": rank, "verified_candidates": len(qualified)}
+        if rank == "unique_pass":
+            selection["reason"] = "Only one candidate passed both gates. No horizontal comparison was possible."
+        else:
+            alternative, alternative_verdict = qualified[1]
+            content = (
+                f"Runner-up {alternative.task.runner}\n\n"
+                f"Hypothesis: {alternative.task.hypothesis}\n\n"
+                f"{alternative.result.get('summary') or alternative_verdict.summary}\n\n"
+                f"Diff: git diff {self.base_sha} {alternative.sha}\nBranch: {alternative.task.branch}\n"
+            )
+            note = self.ledger.save_note(self.run_id, alternative.task.task_id, alternative.task.attempt_id, "coordinator", content)
+            selection["runner_up_note"] = note["path"]
+            self._event("note.added", task_id=alternative.task.task_id, attempt_id=alternative.task.attempt_id,
+                        subject_sha=alternative.sha, payload_ref=note["path"], note_id=note["note_id"])
+        self._event("selection.decided", **selection)
+        self._event("race_winner_selected", **selection)
+        context.update(winner=selection, rank=rank, outcome=rank)
+
+        if "audit" in self.spec.post_formations:
+            runner = self._different_runner(winner.task.runner, reviewers, avoid=verdict.model_family)
+            independent, path = self._run_audit(winner, runner, kind="independent_audit", mode="audit")
+            context.update(post_audit=independent.to_dict(), verdict_path=str(path))
+            if not independent.passed or not independent.verify_passed:
+                return {**context, "ok": False, "passed": False, "reason": "post_audit_failed"}
+        if self.spec.subtasks:
+            return self._run_decompose(pool, reviewers, source=winner, context=context)
+        return self._qa_closeout(winner, reviewers, context=context)
+
+    def _read_handoff(self, attempt: _Attempt) -> dict[str, Any]:
+        task = attempt.task
+        cursor = attempt.event_cursor
+        published = None
+        while True:
+            events = self.ledger.list_events(
+                self.run_id, after_seq=cursor, event_types=["next.published"], task_id=task.task_id,
+            )
+            if not events:
+                break
+            cursor = events[-1].seq
+            for event in events:
+                if event.attempt_id == task.attempt_id:
+                    published = event.payload
+        path = Path(task.work_dir) / ".hflow" / "next.json"
+        data = None
+        if path.is_file() and not path.is_symlink() and not path.parent.is_symlink():
+            try:
+                data = self.executor.read_checkpoint(str(path))
+            except (OSError, ValueError):
+                pass
+            finally:
+                # An untracked transport file belongs to the handoff, outside its Git snapshot.
+                if _is_repository(task.work_dir):
+                    tracked = _git(task.work_dir, "ls-files", "--error-unmatch", "--", ".hflow/next.json")
+                    if tracked.returncode == 1:
+                        path.unlink(missing_ok=True)
+        if published is not None:
+            return published
+        if isinstance(data, dict) and data:
+            return data
+        raw = attempt.result
+        if (
+            raw.get("status") == "READY" and {"ok", "branch", "work_dir"} <= raw.keys()
+            and not {"next_instructions", "verified_delta", "completed", "remaining"} & raw.keys()
+        ):
+            # Legacy transports mirror process readiness into done. Only their handoff
+            # sources can distinguish a completed task from a completed process.
+            return {key: value for key, value in raw.items() if key != "done"}
+        return dict(raw)
+
+    def _checkpoint(
+        self, attempt: _Attempt, raw: dict[str, Any], verification: VerifyResult, *,
+        previous: NextCheckpoint | None = None, round_idx: int, default_instructions: str,
+    ) -> NextCheckpoint:
+        task = attempt.task
+        done = raw.get("done") is True
+        remaining = _strings(raw.get("remaining") or raw.get("next_steps"))
+        instructions = raw.get("next_instructions")
+        instructions = instructions if isinstance(instructions, str) else ""
+        failures = _strings(raw.get("failed_dead_ends") or raw.get("dead_ends"))
+        if not verification.passed:
+            done = False
+            failures.append(verification.output_tail or f"Verification: {verification.status}")
+        if not done and not remaining and not instructions.strip():
+            instructions = default_instructions
+        passing_tests = _strings(raw.get("passing_tests"))
+        if verification.passed and verification.command not in passing_tests:
+            passing_tests.append(verification.command)
+        checkpoint = NextCheckpoint(
+            new_id("next"), self.run_id, task.task_id, task.attempt_id, self.base_sha,
+            attempt.sha, task.branch or "", task.runner,
+            previous_checkpoint_id=previous.checkpoint_id if previous else "", round=round_idx,
+            completed=_strings(raw.get("completed")), verified_delta=str(raw.get("verified_delta") or ""),
+            passing_tests=passing_tests, failed_dead_ends=failures, remaining=remaining,
+            next_instructions=instructions, evidence_refs=_strings(raw.get("evidence_refs")),
+            verify_passed=verification.passed, done=done,
+        )
+        path, checkpoint = self.memory.publish_next(checkpoint, actor="coordinator")
+        self._worker_event(
+            "relay_checkpoint", attempt, checkpoint=checkpoint.to_dict(),
+            checkpoint_id=checkpoint.checkpoint_id, next_checkpoint_id=checkpoint.checkpoint_id,
+            payload_ref=str(path), round=round_idx, done=checkpoint.done, verified=checkpoint.verify_passed,
+        )
+        return checkpoint
+
+    def _run_relay(self, runner: str, reviewers: list[str]) -> dict[str, Any]:
+        previous = None
+        next_id = self.spec.from_next
+        source_dir = self.repo
+        for turn in range(1, self.spec.max_relays + 1):
+            attempt_id = new_id("att")
+            if next_id:
+                previous = self.memory.resume_from_next(next_id, attempt_id)
+            base_sha = previous.snapshot_sha if previous else self.base_sha
+            round_idx = (previous.round + 1) if previous else 1
+            name = f"relay-{round_idx}"
+            work_dir, branch = self._worktree(name, base_sha, source_dir)
+            attempt = self._prepare(
+                name, runner, mode="relay", base_sha=base_sha, work_dir=work_dir, branch=branch,
+                role="relay", attempt_id=attempt_id, checkpoint=previous,
+            )
+            self._run_worker(attempt, relay=True)
+            if attempt.error:
+                return {"ok": False, "passed": False, "reason": attempt.error, "previous_checkpoint_id": next_id}
+            raw = attempt.result["handoff"]
+            verification = self._verify(attempt, self.spec.verify_command, check_id="relay")
+            previous = self._checkpoint(
+                attempt, raw, verification, previous=previous, round_idx=round_idx,
+                default_instructions="继续处理剩余任务，并在确认完成后提交结构化交接。",
+            )
+            if previous.done:
+                return self._qa_closeout(attempt, reviewers, context={"next_checkpoint_id": previous.checkpoint_id})
+            self._cleanup_attempt_worker(attempt)
+            next_id, source_dir = previous.checkpoint_id, work_dir
+
+        return {
+            "ok": True, "passed": False, "status": "paused", "subject_sha": previous.snapshot_sha,
+            "next_checkpoint_id": previous.checkpoint_id, "reason": "relay_limit_reached",
+        }
+
+    @staticmethod
+    def _before_deadline(deadline: float, action, *args: Any, **kwargs: Any) -> Any:
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise TimeoutError("Pair deadline reached")
+        result = Future()
+
+        def invoke() -> None:
+            try:
+                result.set_result(action(*args, **kwargs))
+            except BaseException as exc:
+                result.set_exception(exc)
+
+        Thread(target=invoke, daemon=True).start()
+        return result.result(timeout=remaining)
+
+    def _navigator_response(
+        self, navigator: _Attempt, driver: _Attempt, deadline: float, round_idx: int,
+    ) -> Any:
+        if navigator.handle is None:
+            return None
+        cursor = self.ledger.latest_seq(self.run_id)
+        text = (
+            f"Review subject {driver.sha} for pair turn {round_idx}. "
+            "Read this commit with git show. Publish a navigator verdict for this subject SHA "
+            "with explicit passed and decision, defects, and supporting evidence."
+        )
+        try:
+            if not self._before_deadline(deadline, self.executor.send_message, navigator.handle, text):
+                return None
+            response = self._before_deadline(deadline, self.executor.wait_worker, navigator.handle)
+        except (OSError, RuntimeError):
+            return None
+        events = self.ledger.list_events(
+            self.run_id, after_seq=cursor, event_types=["verdict.submitted"], subject_sha=driver.sha,
+        )
+        for event in reversed(events):
+            if event.attempt_id == navigator.task.attempt_id:
+                return event.payload
+        if isinstance(response, AuditVerdict):
+            return response if response.subject_sha == driver.sha else None
+        if isinstance(response, dict):
+            raw = response.get("verdict") or response.get("audit") or response
+            if isinstance(raw, dict) and "decision" in raw and (
+                raw.get("subject_sha") or response.get("subject_sha")
+            ) == driver.sha:
+                return raw
+        return None
+
+    def _run_pair(self, runner: str, reviewers: list[str]) -> dict[str, Any]:
+        navigator_runner = self._different_runner(runner, reviewers)
+        work_dir, branch = self._worktree("pair-driver", self.base_sha, self.repo)
+        driver = self._prepare(
+            "driver", runner, mode="pair", base_sha=self.base_sha, work_dir=work_dir,
+            branch=branch, role="driver",
+        )
+        driver.sha = self.base_sha
+        deadline = time.monotonic() + self.spec.pair_timeout_secs
+        verification = VerifyResult("pair", self.spec.verify_command, driver.sha, "not_run")
+        previous_error, feedback, reason = "", "", "cycle_limit"
+        defects = []
+        turns = 0
+        consensual = False
+        claim = self._claim(driver, max(3600, self.spec.pair_timeout_secs))
+        try:
+            with TemporaryDirectory(prefix="hflow-navigator-") as root:
+                review_dir = self._review_workspace(work_dir, self.base_sha, root)
+                navigator = self._prepare(
+                    "navigator", navigator_runner, mode="pair", base_sha=self.base_sha,
+                    work_dir=review_dir, role="navigator", readonly=True,
+                    objective="等待 Driver 提供快照 SHA，逐轮核对验收标准并给出独立评审。",
+                )
+                try:
+                    driver.handle = self._before_deadline(deadline, self.executor.spawn_worker, driver.task)
+                    self._record_spawn(driver)
+                    persistent = getattr(self.executor, "supports_persistent_navigator", True)
+                    if persistent and callable(getattr(self.executor, "send_message", None)):
+                        try:
+                            navigator.handle = self._before_deadline(deadline, self.executor.spawn_worker, navigator.task)
+                            self._record_spawn(navigator)
+                        except TimeoutError:
+                            raise
+                        except (OSError, RuntimeError) as exc:
+                            navigator.error = str(exc)
+                    for turns in range(1, self.spec.max_pair_cycles + 1):
+                        if turns > 1:
+                            handle = self._before_deadline(
+                                deadline, self.executor.send_fix, driver.handle, turns, defects, feedback,
+                            )
+                            if handle is False:
+                                reason = "driver_dispatch_failed"
+                                break
+                            if handle is not None and handle is not True:
+                                driver.handle = handle
+                        raw = self._before_deadline(deadline, self.executor.wait_worker, driver.handle)
+                        self._worker_result(driver, raw)
+                        if driver.error:
+                            reason = "driver_failed"
+                            feedback = driver.error
+                            break
+                        driver.sha = self._capture(driver)
+                        navigator.sha = driver.sha
+                        outward = self.comms.send_mention(
+                            self.run_id, actor="driver", to="navigator", text=f"请复核当前快照 {driver.sha}。",
+                            task_id=driver.task.task_id, attempt_id=driver.task.attempt_id,
+                            subject_sha=driver.sha, wakeup=False,
+                        )
+                        with TemporaryDirectory(prefix="hflow-pair-review-") as turn_root:
+                            turn_dir = self._review_workspace(work_dir, driver.sha, turn_root)
+                            reviewer = replace(navigator, task=replace(navigator.task, work_dir=turn_dir))
+                            verification = self._verify(
+                                reviewer, self.spec.verify_command, check_id=f"pair-{turns}", deadline=deadline,
+                            )
+                            raw = self._navigator_response(navigator, driver, deadline, turns)
+                            if raw is None:
+                                raw = self._before_deadline(deadline, self._headless_audit, reviewer, depth="strict")
+                            verdict, path = self._submit_audit(reviewer, verification, raw, "navigator")
+                        defects = verdict.defects or ([] if verdict.passed else [verdict.summary])
+                        feedback = "\n".join(dict.fromkeys([
+                            verdict.summary, *defects, *([verification.output_tail] if not verification.passed else []),
+                        ]))
+                        self.comms.send_mention(
+                            self.run_id, actor="navigator", to="driver", text=feedback,
+                            task_id=driver.task.task_id, attempt_id=navigator.task.attempt_id,
+                            subject_sha=driver.sha, in_reply_to=outward.event_id,
+                            artifact_refs=[str(path)], wakeup=False,
+                        )
+                        consensual = verification.passed and verdict.decision == "pass" and verdict.passed
+                        signature = (
+                            verdict.error_fingerprint or "\n".join(defects) or verdict.summary
+                            if verification.passed else verification.output_tail or verification.status
+                        )
+                        fingerprint = compute_error_fingerprint(signature) if not consensual else ""
+                        self._worker_event(
+                            "pair_turn", driver, round=turns, passed=consensual, decision=verdict.decision,
+                            verify_passed=verification.passed, error_fingerprint=fingerprint, verdict_path=str(path),
+                        )
+                        if consensual:
+                            break
+                        if fingerprint == previous_error:
+                            reason = "same_error_twice"
+                            break
+                        previous_error = fingerprint
+                except TimeoutError:
+                    reason = "pair_timeout"
+                finally:
+                    self._complete(navigator, status="completed" if navigator.sha else "blocked")
+                    self._cleanup_attempt_worker(navigator)
+        finally:
+            # Keep the claim on timeout while the executor may still be observing an active Driver.
+            if reason != "pair_timeout":
+                self.ledger.release_claim(claim.claim_id)
+            self._complete(driver, status="completed" if consensual else "blocked")
+            if not consensual:
+                self._cleanup_attempt_worker(driver)
+
+        if consensual:
+            return self._qa_closeout(driver, reviewers, context={"pair_turns": turns})
+        checkpoint = self._checkpoint(
+            driver, {
+                "done": False, "completed": [f"Driver snapshot {driver.sha}"],
+                "failed_dead_ends": defects, "remaining": [feedback or reason],
+                "next_instructions": "复核双方分歧与当前快照，决定继续结对或升级为赛马。",
+            }, verification, round_idx=max(1, turns), default_instructions="复核当前快照并继续处理。",
+        )
+        return {
+            "ok": False, "passed": False, "status": "blocked", "reason": "pair_deadlock",
+            "detail": reason, "pair_turns": turns, "subject_sha": driver.sha,
+            "next_checkpoint_id": checkpoint.checkpoint_id,
+        }
+
+    def _board_status(self, task_id: str, status: str, **fields: Any) -> None:
+        self.ledger.update_board_task(self.run_id, task_id, status=status, **fields)
+        self._event("board.updated", task_id=task_id, status=status, **fields)
+        self._publish_viz()
+
+    def _merge_shard(self, attempt: _Attempt, integration_dir: str) -> None:
+        pinned = self._closeout_workspace(attempt)
+        response = self.executor.merge_branch(pinned.task.branch, integration_dir)
+        if isinstance(response, dict):
+            error = _worker_error(response)
+            if error:
+                raise RuntimeError(str(response.get("stderr") or error))
+        elif response is False or type(response) is int and response != 0:
+            raise RuntimeError(f"Could not integrate {pinned.task.branch}")
+        if _is_repository(integration_dir):
+            result = _git(integration_dir, "merge-base", "--is-ancestor", attempt.sha, "HEAD")
+            if result.returncode != 0:
+                raise RuntimeError(f"Integrated HEAD does not contain verified shard {attempt.sha}")
+
+    def _run_decompose(
+        self, pool: list[str], reviewers: list[str], *, source: _Attempt | None = None,
+        context: dict[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        context = dict(context or {})
+        shared = self._isolation("decompose") == "shared"
+        board = self.memory.create_board(self.run_id, self._board_tasks(), check_overlap=shared)
+        integration_dir, branch, sha = self.repo, None, self.base_sha
+        if source is not None:
+            integration_dir, branch, sha = source.task.work_dir, source.task.branch, source.sha
+            if self._isolation("decompose") != "shared":
+                integration_dir, branch = self._worktree("integration", sha, integration_dir)
+        elif not shared:
+            integration_dir, branch = self._worktree("integration", sha, self.repo)
+
+        def start(
+            task: BoardTask,
+            index: int,
+            wave_sha: str,
+            planned_jobs: dict[str, int] | None = None,
+        ) -> _Attempt:
+            runner = task.runner_hint or pool[index % len(pool)]
+            runner = runner if runner in pool else _runner_id(runner)
+            if runner not in pool:
+                raise ValueError(f"Runner {task.runner_hint!r} is unavailable for shard {task.id}")
+            work_dir, shard_branch = (integration_dir, branch) if shared else self._worktree(task.id, wave_sha, integration_dir)
+            dependencies = [
+                {"task_id": dependency, "subject_sha": records[dependency].accepted_sha}
+                for dependency in task.depends_on
+            ]
+            attempt = self._prepare(
+                task.id, runner, mode="decompose", base_sha=wave_sha, work_dir=work_dir, branch=shard_branch,
+                role=task.role, task_id=task.id, paths=task.allowed_paths,
+                objective=f"{task.title}\n\n{task.description}", checks=task.required_checks, dependencies=dependencies,
+                planned_jobs=planned_jobs,
+            )
+            self._board_status(task.id, "running", active_attempt_id=attempt.task.attempt_id)
+            return attempt
+
+        def check_shard(task: BoardTask, attempt: _Attempt, shared_sha: str) -> None:
+            if attempt.error or not task.required_checks:
+                return
+            with TemporaryDirectory(prefix="hflow-shard-check-") as root:
+                checked = attempt
+                if shared:
+                    work_dir = self._review_workspace(attempt.task.work_dir, shared_sha, root)
+                    checked = replace(attempt, task=replace(attempt.task, work_dir=work_dir))
+                for index, command in enumerate(task.required_checks, 1):
+                    check = self._verify(checked, command, check_id=f"shard-{index}")
+                    if not check.passed:
+                        attempt.error = check.output_tail or f"Shard check failed: {command} ({check.status})"
+                        self.ledger.update_attempt(attempt.task.attempt_id, status="failed", error=attempt.error)
+                        break
+
+        def _wave_budget() -> int:
+            limits = self.spec.fleet.machine_concurrency
+            default_lim = self.spec.fleet.default_max_concurrent
+            if self.fleet_nodes:
+                if shared:
+                    return max(1, resolve_machine_concurrency_limit("local", limits, default_lim))
+                target = (self.spec.fleet.target_host or "auto").strip()
+                if target.lower() not in ("auto",):
+                    return max(1, resolve_machine_concurrency_limit(target, limits, default_lim))
+                online_nodes = [n for n in self.fleet_nodes if n.online]
+                if online_nodes:
+                    total = sum(
+                        max(0, resolve_machine_concurrency_limit(n.host_alias, limits, default_lim) - n.active_jobs)
+                        for n in online_nodes
+                    )
+                    if total > 0:
+                        return total
+            return max(1, resolve_machine_concurrency_limit("local", limits, default_lim))
+
+        records = {task.id: task for task in board.tasks}
+        errors: dict[str, str] = {}
+        accepted = []
+        while all_ready := self.memory.runnable_tasks(self.run_id):
+            wave_cap = _wave_budget()
+            ready = all_ready[:wave_cap]
+            planned_jobs: dict[str, int] = {}
+            jobs = []
+            for index, task in enumerate(ready):
+                try:
+                    attempt = start(task, index, sha, planned_jobs=planned_jobs)
+                    host_key = attempt.task.node.host_alias if attempt.task.node is not None else "local"
+                    planned_jobs[host_key] = planned_jobs.get(host_key, 0) + 1
+                    jobs.append((task, attempt))
+                except (OSError, RuntimeError, ValueError) as exc:
+                    if jobs and "No eligible fleet node" in str(exc):
+                        # Remaining tasks wait for the next wave once slots free up.
+                        continue
+                    errors[task.id] = str(exc)
+                    self._board_status(task.id, "failed")
+            if not jobs:
+                break
+            with ThreadPoolExecutor(max_workers=max(1, len(jobs))) as workers:
+                futures = [(task, workers.submit(self._run_worker, attempt, shared=shared)) for task, attempt in jobs]
+            shared_sha = self._snapshot(integration_dir, fallback=sha) if shared else ""
+            if shared:
+                for _, attempt in jobs:
+                    if not attempt.error:
+                        attempt.sha = shared_sha
+                        self.ledger.update_attempt(attempt.task.attempt_id, subject_sha=shared_sha)
+            wave_modified = not shared
+            for task, future in futures:
+                try:
+                    attempt = future.result()
+                    check_shard(task, attempt, shared_sha)
+                    self._cleanup_attempt_worker(attempt, prune_empty_worktree=bool(attempt.error))
+                    if attempt.error and self.spec.qa_policy.enable_auto_escalation:
+                        first_error = attempt.error
+                        wave_modified = True
+                        retry = start(replace(task, runner_hint=attempt.task.runner), 0, shared_sha or sha)
+                        retry.task.feedback_text = first_error
+                        self._run_worker(retry)
+                        check_shard(task, retry, retry.sha)
+                        self._cleanup_attempt_worker(retry, prune_empty_worktree=bool(retry.error))
+                        attempt = retry
+                        if attempt.error and compute_error_fingerprint(attempt.error) == compute_error_fingerprint(first_error):
+                            self._worker_event(
+                                "escalation.triggered", attempt, next_mode="pair", reason="same_shard_failure_after_retry",
+                                error_fingerprint=compute_error_fingerprint(attempt.error),
+                            )
+                    if attempt.error:
+                        raise RuntimeError(attempt.error)
+                    if not shared:
+                        self._merge_shard(attempt, integration_dir)
+                    records[task.id].accepted_sha = attempt.sha
+                    self._board_status(task.id, "accepted", accepted_sha=attempt.sha)
+                    accepted.append(task.id)
+                except (OSError, RuntimeError, ValueError) as exc:
+                    errors[task.id] = str(exc)
+                    self._board_status(task.id, "failed")
+            sha = self._snapshot(integration_dir, fallback=sha) if wave_modified else (shared_sha or sha)
+
+        board = self.ledger.get_board(self.run_id)
+        blocked = [task.id for task in board.tasks if task.status in ("queued", "runnable")]
+        for task_id in blocked:
+            self._board_status(task_id, "blocked")
+        context.update(tasks=self.ledger.get_board(self.run_id).to_dict()["tasks"], failed_tasks=errors, blocked_tasks=blocked)
+        if errors or blocked:
+            return {**context, "ok": False, "passed": False, "reason": "shards_failed", "subject_sha": sha}
+
+        integration = _Attempt(WorkerTask(
+            "integration", self._primary(pool), integration_dir, branch=branch, paths=list(self.spec.paths),
+            role="integrator", run_id=self.run_id, task_id=self.spec.task_id, base_sha=self.base_sha,
+        ), sha=sha)
+        return self._qa_closeout(integration, reviewers, included_tasks=accepted, context=context)

@@ -1,0 +1,2819 @@
+"""Declarative adaptive model discovery, ranking, pinning, and catalog persistence.
+
+Pure Python 3.10+ standard library + `.contracts` only (zero circular imports with
+`v1_driver`, `resources`, or `ledger`; zero hardcoded personal paths or private gateways).
+"""
+
+from __future__ import annotations
+
+from concurrent.futures import ThreadPoolExecutor, as_completed
+from dataclasses import asdict, dataclass, field
+from datetime import datetime, timezone
+import fnmatch
+import json
+import os
+from pathlib import Path
+import re
+import shutil
+import subprocess
+import tempfile
+import time
+from typing import Any, Callable, Iterable, Mapping, Sequence
+
+try:
+    import tomllib  # type: ignore[import-not-found]
+except ModuleNotFoundError:  # Python 3.10 fallback
+    tomllib = None  # type: ignore[assignment]
+
+from .contracts import RunnerTelemetryStats, hflow_home, load_user_config, utc_now_iso
+
+CATALOG_SCHEMA_VERSION = 1
+DEFAULT_CATALOG_TTL_SECS = 21600  # 6 hours
+DEFAULT_RELIABILITY_PRIOR = 0.75
+
+SUPPORTED_CLIS: tuple[str, ...] = (
+    "cursor-agent",
+    "grok",
+    "omp",
+    "agy",
+    "codex",
+    "claude",
+)
+
+CLI_DEFAULT_TIMEOUTS: dict[str, float] = {
+    "cursor-agent": 10.0,
+    "grok": 10.0,
+    "omp": 10.0,
+    "agy": 15.0,  # agy models cold-starts ~5s; require >= 12s
+    "codex": 5.0,
+    "claude": 5.0,
+}
+
+CLAUDE_ROLLING_ALIASES: tuple[str, ...] = ("opus", "sonnet", "haiku", "fable")
+
+DEFAULT_EXCLUDE_PATTERNS: tuple[str, ...] = (
+    "auto",
+    "default",
+    "default[]",
+    "*composer*",
+    "*orchestrator*",
+    "*-mini*",
+    "*-nano*",
+)
+
+CURSOR_BANNED_PATTERNS: tuple[str, ...] = (
+    "auto",
+    "default",
+    "default[]",
+    "composer*",
+)
+
+INTENT_TIERS: dict[str, tuple[str, ...]] = {
+    "high": ("codex", "claude", "agy", "cursor-high"),
+    "mid": ("grok", "cursor-mid", "cursor-sonnet"),
+    "low": ("omp", "omp-glm", "cursor-low", "cursor-glm"),
+    "audit": ("codex", "claude", "cursor-high", "cursor-sonnet", "cursor-mid"),
+}
+
+SLOT_ALIASES: dict[str, str] = {
+    "glm-5.3": "omp-glm",
+    "glm-5p3": "omp-glm",
+    "cursor": "cursor-mid",
+    "cursor-agent": "cursor-mid",
+    "cursor-opus": "cursor-high",
+    "opus": "cursor-high",
+    "sonnet": "cursor-sonnet",
+    "grok-cli": "grok",
+    "glm": "cursor-glm",
+    "glm-5.2": "cursor-glm",
+}
+
+FALLBACK_SLOT_MODELS: dict[str, str] = {
+    "codex": "",
+    "claude": "",
+    "agy": "",
+    "cursor-high": "claude-opus-5-5-high",
+    "grok": "",
+    "cursor-mid": "grok-4.7-xhigh-fast",
+    "cursor-sonnet": "claude-sonnet-5-5-high",
+    "omp": "grok-4.7",
+    "omp-glm": "zai-org/GLM-5.3",
+    "cursor-low": "grok-4.7-medium-fast",
+    "cursor-glm": "glm-5.2-high",
+}
+
+_CLI_DEFAULT_FAMILIES: dict[str, str] = {
+    "codex": "openai",
+    "claude": "claude",
+    "agy": "gemini",
+    "grok": "grok",
+    "omp": "grok",
+    "cursor-agent": "grok",
+}
+
+_CLI_DEFAULT_QUOTAS: dict[str, str] = {
+    "codex": "openai",
+    "claude": "anthropic",
+    "agy": "google-agy",
+    "grok": "xai-grok",
+    "omp": "omp",
+    "cursor-agent": "cursor",
+}
+
+_OMP_FAMILY_QUOTAS: dict[str, str] = {
+    "grok": "xai-grok",
+    "glm": "zai-glm",
+    "claude": "anthropic",
+    "openai": "openai",
+}
+
+# Regex helpers
+_ANSI_RE = re.compile(r"\x1b\[[0-9;?]*[ -/]*[@-~]|\x1b\][^\x07]*(?:\x07|\x1b\\)")
+_INVISIBLE_RE = re.compile(r"[\u200b-\u200d\ufeff\u2060]")
+_BRACKET_RE = re.compile(r"\[([^\]]*)\]")
+_AT_CTX_RE = re.compile(r"@(\d+(?:\.\d+)?)([kKmM])(?=$|[\s\[])")
+_INLINE_CTX_RE = re.compile(r"(?<![a-z0-9.])(\d+(?:\.\d+)?)\s*([kKmM])(?![a-z0-9])")
+_VALID_ID_RE = re.compile(r"^[\w./:@=,\[\]-]+$")
+
+_FAMILY_PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = (
+    (re.compile(r"(?:^|[._-])(?:claude|opus|sonnet|haiku|fable)(?=$|[\d._@-])"), "claude"),
+    (re.compile(r"(?:^|[._-])grok(?=$|[\d._@-])"), "grok"),
+    (re.compile(r"(?:^|[._-])gemini(?=$|[\d._@-])"), "gemini"),
+    (re.compile(r"(?:^|[._-])glm(?=$|[\d._@-])"), "glm"),
+    (
+        re.compile(
+            r"(?:^|[._-])(?:(?:gpt|codex)(?=$|[\d._@-])|o[134](?:-(?:mini|pro|high|preview))?(?=$|[._@-]))"
+        ),
+        "openai",
+    ),
+    (re.compile(r"(?:^|[._-])deepseek(?=$|[\d._@-])"), "deepseek"),
+    (re.compile(r"(?:^|[._-])(?:qwen|qwq)(?=$|[\d._@-])"), "qwen"),
+    (re.compile(r"(?:^|[._-])kimi(?=$|[\d._@-])"), "kimi"),
+    (re.compile(r"(?:^|[._-])llama(?=$|[\d._@-])"), "llama"),
+    (re.compile(r"(?:^|[._-])(?:mistral|codestral|devstral|magistral)(?=$|[\d._@-])"), "mistral"),
+    (re.compile(r"(?:^|[._-])minimax(?=$|[\d._@-])"), "minimax"),
+    (re.compile(r"(?:^|[._-])muse(?=$|[\d._@-])"), "muse"),
+    (re.compile(r"(?:^|[._-])composer(?=$|[\d._@-])"), "composer"),
+)
+
+_SUBFAMILY_TOKENS_BY_FAMILY: dict[str, tuple[str, ...]] = {
+    "claude": ("opus", "sonnet", "haiku", "fable"),
+    "gemini": ("neon", "hydrogen", "carbon", "argon", "ultra", "pro", "flash", "lite"),
+    "openai": ("codex", "sol", "astra", "terra", "luna", "pro", "mini", "nano"),
+    "glm": ("flash", "air", "turbo"),
+    "deepseek": ("chat", "reasoner", "coder", "flash"),
+    "mistral": ("codestral", "devstral", "magistral", "large", "medium", "small"),
+}
+
+_VERSION_NOISE_PATTERNS: tuple[re.Pattern[str], ...] = (
+    # Full ISO dates: 2026-05-28 or 2026_05_28
+    re.compile(r"(?<![a-z0-9])20\d{2}[-_](?:0[1-9]|1[0-2])[-_](?:0[1-9]|[12]\d|3[01])(?![a-z0-9])"),
+    # Compact YYYYMMDD: 20260528
+    re.compile(r"(?<![a-z0-9])20\d{2}(?:0[1-9]|1[0-2])(?:0[1-9]|[12]\d|3[01])(?![a-z0-9])"),
+    # MM-YYYY: 05-2026
+    re.compile(r"(?<![a-z0-9])(?:0[1-9]|1[0-2])[-_]20\d{2}(?![a-z0-9])"),
+    # Bare year: 2026
+    re.compile(r"(?<![a-z0-9])20\d{2}(?![a-z0-9])"),
+    # MMDD date suffixes like -0324, -0528, -0813, -1017
+    re.compile(r"(?<![a-z0-9])(?:0[1-9]|1[0-2])(?:0[1-9]|[12]\d|3[01])(?![a-z0-9])"),
+    # Context sizes like 1m, 500k, 256k, 128k
+    re.compile(r"(?<![a-z0-9.])\d+(?:\.\d+)?[km](?![a-z0-9])"),
+    # Parameter counts like 72b, 120b, 7b, a22b, a2b
+    re.compile(r"(?<![a-z0-9.])a?\d+(?:\.\d+)?b(?![a-z0-9])"),
+    # Quantization / precision suffixes
+    re.compile(r"(?<![a-z0-9])(?:bf16|fp16|fp8|fp4|int8|int4|nvfp4|awq|gptq)(?![a-z0-9])"),
+    # Modifier tokens
+    re.compile(
+        r"(?<![a-z0-9])(?:none|minimal|low|medium|med|high|xhigh|max|fast|thinking|think|"
+        r"build|preview|exp|experimental|beta|alpha|latest|instruct|chat|base|free|nitro|"
+        r"turbo|flash|air|lite)(?![a-z0-9])"
+    ),
+)
+
+_VER_DOTTED_RE = re.compile(r"(?:^|[-_a-z])v?(\d{1,2}(?:\.\d{1,2})+)(?=$|[-_a-z])")
+_VER_HYPHEN_RE = re.compile(
+    r"(?:^|[-_])(?:opus|sonnet|haiku|fable|grok|gpt|gemini|glm|claude)[-_](\d{1,2})[-_](\d{1,2})(?=$|[-_])"
+)
+_VER_COMPACT_VXY_RE = re.compile(r"(?:^|[-_])v(\d)(\d)(?=$|[-_])")
+_VER_SINGLE_RE = re.compile(r"(?:^|[-_])(?:v|k|o|r|m)?(\d{1,2})(?=$|[-_vo])")
+_VER_GLUED_FAMILY_RE = re.compile(
+    r"(?:^|[-_])(?:qwen|llama|glm|gpt|claude|grok|gemini|kimi|deepseek|minimax|mistral)(\d{1,2})(?=$|[-_])"
+)
+
+_EFFORT_LEAF_PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = (
+    (re.compile(r"(?:^|[._-])(?:xhigh|extra[-_]?high)(?=$|[._-])"), "xhigh"),
+    (re.compile(r"(?:^|[._-])high(?=$|[._-])"), "high"),
+    (re.compile(r"(?:^|[._-])max(?=$|[._-])"), "max"),
+    (re.compile(r"(?:^|[._-])(?:medium|med)(?=$|[._-])"), "medium"),
+    (re.compile(r"(?:^|[._-])low(?=$|[._-])"), "low"),
+    (re.compile(r"(?:^|[._-])minimal(?=$|[._-])"), "minimal"),
+    (re.compile(r"(?:^|[._-])none(?=$|[._-])"), "none"),
+)
+
+_EFFORT_DISPLAY_PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = (
+    (re.compile(r"\b(?:xhigh|extra\s+high)\b", re.I), "xhigh"),
+    (re.compile(r"\bhigh\b", re.I), "high"),
+    (re.compile(r"\bmax\b", re.I), "max"),
+    (re.compile(r"\bmedium\b", re.I), "medium"),
+    (re.compile(r"\blow\b", re.I), "low"),
+    (re.compile(r"\bminimal\b", re.I), "minimal"),
+)
+
+
+# ---------------------------------------------------------------------------
+# Dataclasses
+# ---------------------------------------------------------------------------
+
+
+@dataclass
+class DiscoveredModel:
+    """Normalized metadata for a single model reported by a CLI or local config."""
+
+    cli: str
+    model_id: str
+    display_name: str = ""
+    family: str = "unknown"
+    subfamily: str = ""
+    version: tuple[int, ...] = ()
+    effort: str = ""
+    thinking: bool = False
+    fast: bool = False
+    context_tokens: int | None = None
+    provider: str = ""
+    is_default: bool = False
+    no_zdr: bool = False
+    source: str = "cli"
+
+    def to_dict(self) -> dict[str, Any]:
+        d = asdict(self)
+        d["version"] = list(self.version)
+        return d
+
+    @classmethod
+    def from_dict(cls, raw: Mapping[str, Any]) -> "DiscoveredModel":
+        raw_ver = raw.get("version")
+        if isinstance(raw_ver, (list, tuple)):
+            version = tuple(int(x) for x in raw_ver)
+        else:
+            version = ()
+        raw_ctx = raw.get("context_tokens")
+        ctx = int(raw_ctx) if raw_ctx is not None and not isinstance(raw_ctx, bool) else None
+        return cls(
+            cli=str(raw.get("cli", "")),
+            model_id=str(raw.get("model_id", "")),
+            display_name=str(raw.get("display_name", "")),
+            family=str(raw.get("family", "unknown") or "unknown"),
+            subfamily=str(raw.get("subfamily", "")),
+            version=version,
+            effort=str(raw.get("effort", "")),
+            thinking=bool(raw.get("thinking", False)),
+            fast=bool(raw.get("fast", False)),
+            context_tokens=ctx,
+            provider=str(raw.get("provider", "")),
+            is_default=bool(raw.get("is_default", False)),
+            no_zdr=bool(raw.get("no_zdr", False)),
+            source=str(raw.get("source", "cli") or "cli"),
+        )
+
+
+@dataclass(frozen=True)
+class SlotRule:
+    """Declarative selection rule for a logical runner slot."""
+
+    slot: str
+    cli: str
+    tier: str
+    family: str
+    quota_bucket: str
+    include_patterns: tuple[str, ...] = ()
+    exclude_patterns: tuple[str, ...] = DEFAULT_EXCLUDE_PATTERNS
+    subfamilies: tuple[str, ...] = ()
+    effort_preference: tuple[str, ...] = ("high", "xhigh", "medium", "max", "low")
+    thinking_preference: str = "neutral"  # prefer | avoid | neutral
+    fast_preference: str = "neutral"  # prefer | avoid | neutral
+    prefer_native: bool = False
+    exclude_no_zdr: bool = True
+    fallback_model: str = ""
+    prefer_unprefixed: bool = True
+    provider_priority: tuple[str, ...] = ()
+    readonly_capable: bool = False
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "slot": self.slot,
+            "cli": self.cli,
+            "tier": self.tier,
+            "family": self.family,
+            "quota_bucket": self.quota_bucket,
+            "include_patterns": list(self.include_patterns),
+            "exclude_patterns": list(self.exclude_patterns),
+            "subfamilies": list(self.subfamilies),
+            "effort_preference": list(self.effort_preference),
+            "thinking_preference": self.thinking_preference,
+            "fast_preference": self.fast_preference,
+            "prefer_native": self.prefer_native,
+            "exclude_no_zdr": self.exclude_no_zdr,
+            "fallback_model": self.fallback_model,
+            "prefer_unprefixed": self.prefer_unprefixed,
+            "provider_priority": list(self.provider_priority),
+            "readonly_capable": self.readonly_capable,
+        }
+
+    @classmethod
+    def from_dict(cls, raw: Mapping[str, Any], *, base: "SlotRule | None" = None) -> "SlotRule":
+        def _tuple_field(key: str, default: tuple[str, ...]) -> tuple[str, ...]:
+            if key not in raw or raw[key] is None:
+                return default
+            val = raw[key]
+            if isinstance(val, str):
+                return (val,) if val.strip() else ()
+            return tuple(str(x).strip() for x in val if str(x).strip())
+
+        def _str_field(key: str, default: str) -> str:
+            if key not in raw or raw[key] is None:
+                return default
+            return str(raw[key]).strip()
+
+        def _bool_field(key: str, default: bool) -> bool:
+            if key not in raw or raw[key] is None:
+                return default
+            return bool(raw[key])
+
+        if base is not None:
+            return cls(
+                slot=_str_field("slot", base.slot),
+                cli=_str_field("cli", base.cli),
+                tier=_str_field("tier", base.tier),
+                family=_str_field("family", base.family),
+                quota_bucket=_str_field("quota_bucket", base.quota_bucket),
+                include_patterns=_tuple_field("include_patterns", base.include_patterns),
+                exclude_patterns=_tuple_field("exclude_patterns", base.exclude_patterns),
+                subfamilies=_tuple_field("subfamilies", base.subfamilies),
+                effort_preference=_tuple_field("effort_preference", base.effort_preference),
+                thinking_preference=_str_field("thinking_preference", base.thinking_preference),
+                fast_preference=_str_field("fast_preference", base.fast_preference),
+                prefer_native=_bool_field("prefer_native", base.prefer_native),
+                exclude_no_zdr=_bool_field("exclude_no_zdr", base.exclude_no_zdr),
+                fallback_model=_str_field("fallback_model", base.fallback_model),
+                prefer_unprefixed=_bool_field("prefer_unprefixed", base.prefer_unprefixed),
+                provider_priority=_tuple_field("provider_priority", base.provider_priority),
+                readonly_capable=_bool_field("readonly_capable", base.readonly_capable),
+            )
+        cli = _str_field("cli", "")
+        family = _str_field("family", _CLI_DEFAULT_FAMILIES.get(cli, "unknown"))
+        return cls(
+            slot=_str_field("slot", ""),
+            cli=cli,
+            tier=_str_field("tier", "mid"),
+            family=family,
+            quota_bucket=_str_field("quota_bucket", _CLI_DEFAULT_QUOTAS.get(cli, cli or "default")),
+            include_patterns=_tuple_field("include_patterns", ()),
+            exclude_patterns=_tuple_field("exclude_patterns", DEFAULT_EXCLUDE_PATTERNS),
+            subfamilies=_tuple_field("subfamilies", ()),
+            effort_preference=_tuple_field("effort_preference", ("high", "xhigh", "medium", "max", "low")),
+            thinking_preference=_str_field("thinking_preference", "neutral"),
+            fast_preference=_str_field("fast_preference", "neutral"),
+            prefer_native=_bool_field("prefer_native", False),
+            exclude_no_zdr=_bool_field("exclude_no_zdr", True),
+            fallback_model=_str_field("fallback_model", ""),
+            prefer_unprefixed=_bool_field("prefer_unprefixed", True),
+            provider_priority=_tuple_field("provider_priority", ()),
+            readonly_capable=_bool_field("readonly_capable", False),
+        )
+
+
+@dataclass
+class ResolvedSlot:
+    """Concrete resolution output for one logical slot or explicit `cli:model`."""
+
+    slot: str
+    cli: str
+    tier: str
+    model_id: str
+    effective_model: str
+    model_family: str
+    quota_bucket: str
+    source: str
+    score: float = 0.0
+    pinned: bool = False
+    warning: str = ""
+    candidates_considered: int = 0
+    runners_up: tuple[str, ...] = ()
+
+    def to_dict(self) -> dict[str, Any]:
+        d = asdict(self)
+        d["runners_up"] = list(self.runners_up)
+        return d
+
+    @classmethod
+    def from_dict(cls, raw: Mapping[str, Any]) -> "ResolvedSlot":
+        raw_ru = raw.get("runners_up") or ()
+        return cls(
+            slot=str(raw.get("slot", "")),
+            cli=str(raw.get("cli", "")),
+            tier=str(raw.get("tier", "mid")),
+            model_id=str(raw.get("model_id", "")),
+            effective_model=str(raw.get("effective_model", "")),
+            model_family=str(raw.get("model_family", "unknown") or "unknown"),
+            quota_bucket=str(raw.get("quota_bucket", "")),
+            source=str(raw.get("source", "fallback")),
+            score=float(raw.get("score", 0.0)),
+            pinned=bool(raw.get("pinned", False)),
+            warning=str(raw.get("warning", "")),
+            candidates_considered=int(raw.get("candidates_considered", 0)),
+            runners_up=tuple(str(x) for x in raw_ru),
+        )
+
+
+@dataclass
+class CliCatalogEntry:
+    """Discovery result for one CLI binary inside a CatalogSnapshot."""
+
+    binary: str
+    version: str = ""
+    unified: bool = False
+    discovered_at: str = field(default_factory=utc_now_iso)
+    ok: bool = False
+    error: str = ""
+    default_model: str = ""
+    models: list[DiscoveredModel] = field(default_factory=list)
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "binary": self.binary,
+            "version": self.version,
+            "unified": self.unified,
+            "discovered_at": self.discovered_at,
+            "ok": self.ok,
+            "error": self.error,
+            "default_model": self.default_model,
+            "models": [m.to_dict() for m in self.models],
+        }
+
+    @classmethod
+    def from_dict(cls, raw: Mapping[str, Any], *, cli_name: str = "") -> "CliCatalogEntry":
+        raw_models = raw.get("models") or []
+        models: list[DiscoveredModel] = []
+        if isinstance(raw_models, list):
+            for item in raw_models:
+                if isinstance(item, Mapping):
+                    m = DiscoveredModel.from_dict(item)
+                    if not m.cli and cli_name:
+                        m.cli = cli_name
+                    models.append(m)
+        return cls(
+            binary=str(raw.get("binary", cli_name)),
+            version=str(raw.get("version", "")),
+            unified=bool(raw.get("unified", False)),
+            discovered_at=str(raw.get("discovered_at", "")),
+            ok=bool(raw.get("ok", False)),
+            error=str(raw.get("error", "")),
+            default_model=str(raw.get("default_model", "")),
+            models=models,
+        )
+
+
+@dataclass
+class CatalogSnapshot:
+    """Persisted snapshot of locally discovered CLI models (`$HFLOW_HOME/model-catalog.json`)."""
+
+    schema_version: int = CATALOG_SCHEMA_VERSION
+    updated_at: str = field(default_factory=utc_now_iso)
+    ttl_secs: int = DEFAULT_CATALOG_TTL_SECS
+    clis: dict[str, CliCatalogEntry] = field(default_factory=dict)
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "schema_version": self.schema_version,
+            "updated_at": self.updated_at,
+            "ttl_secs": self.ttl_secs,
+            "clis": {k: v.to_dict() for k, v in self.clis.items()},
+        }
+
+    @classmethod
+    def from_dict(cls, raw: Mapping[str, Any]) -> "CatalogSnapshot":
+        raw_clis = raw.get("clis") or {}
+        clis: dict[str, CliCatalogEntry] = {}
+        if isinstance(raw_clis, Mapping):
+            for cli_name, entry in raw_clis.items():
+                if isinstance(entry, Mapping):
+                    clis[str(cli_name)] = CliCatalogEntry.from_dict(entry, cli_name=str(cli_name))
+        return cls(
+            schema_version=int(raw.get("schema_version", CATALOG_SCHEMA_VERSION)),
+            updated_at=str(raw.get("updated_at", "")),
+            ttl_secs=int(raw.get("ttl_secs", DEFAULT_CATALOG_TTL_SECS)),
+            clis=clis,
+        )
+
+    def updated_at_epoch(self) -> float | None:
+        return _parse_iso_utc(self.updated_at)
+
+    def age_secs(self, *, now: float | None = None) -> float:
+        ts = self.updated_at_epoch()
+        if ts is None:
+            return float("inf")
+        current = time.time() if now is None else float(now)
+        return max(0.0, current - ts)
+
+    def is_expired(self, *, max_age_secs: float | None = None, now: float | None = None) -> bool:
+        limit = float(self.ttl_secs) if max_age_secs is None else float(max_age_secs)
+        if limit <= 0:
+            return True
+        return self.age_secs(now=now) > limit
+
+    def cli_entry(self, cli: str) -> CliCatalogEntry | None:
+        return self.clis.get(_normalize_cli_name(cli))
+
+    def models_for(self, cli: str) -> list[DiscoveredModel]:
+        entry = self.cli_entry(cli)
+        return list(entry.models) if entry is not None else []
+
+    def default_model_for(self, cli: str) -> str:
+        entry = self.cli_entry(cli)
+        if entry is None:
+            return ""
+        if entry.default_model:
+            return entry.default_model
+        for m in entry.models:
+            if m.is_default:
+                return m.model_id
+        return ""
+
+    def all_models(self) -> list[DiscoveredModel]:
+        out: list[DiscoveredModel] = []
+        for entry in self.clis.values():
+            out.extend(entry.models)
+        return out
+
+
+# ---------------------------------------------------------------------------
+# Built-in Declarative Slot Rules
+# ---------------------------------------------------------------------------
+
+
+DEFAULT_SLOT_RULES: dict[str, SlotRule] = {
+    "codex": SlotRule(
+        slot="codex",
+        cli="codex",
+        tier="high",
+        family="openai",
+        quota_bucket="openai",
+        prefer_native=True,
+        fallback_model=FALLBACK_SLOT_MODELS["codex"],
+        readonly_capable=True,
+    ),
+    "claude": SlotRule(
+        slot="claude",
+        cli="claude",
+        tier="high",
+        family="claude",
+        quota_bucket="anthropic",
+        prefer_native=True,
+        fallback_model=FALLBACK_SLOT_MODELS["claude"],
+        readonly_capable=True,
+    ),
+    "agy": SlotRule(
+        slot="agy",
+        cli="agy",
+        tier="high",
+        family="gemini",
+        quota_bucket="google-agy",
+        include_patterns=("*gemini*",),
+        subfamilies=("neon", "hydrogen", "carbon"),
+        effort_preference=("xhigh", "high", "medium", "low"),
+        prefer_native=True,
+        fallback_model=FALLBACK_SLOT_MODELS["agy"],
+        readonly_capable=False,
+    ),
+    "cursor-high": SlotRule(
+        slot="cursor-high",
+        cli="cursor-agent",
+        tier="high",
+        family="claude",
+        quota_bucket="cursor",
+        include_patterns=("claude-*opus*",),
+        subfamilies=("opus",),
+        effort_preference=("high", "xhigh", "max", "medium"),
+        thinking_preference="prefer",
+        fast_preference="avoid",
+        prefer_native=False,
+        fallback_model=FALLBACK_SLOT_MODELS["cursor-high"],
+        readonly_capable=True,
+    ),
+    "grok": SlotRule(
+        slot="grok",
+        cli="grok",
+        tier="mid",
+        family="grok",
+        quota_bucket="xai-grok",
+        include_patterns=("*grok*",),
+        prefer_native=True,
+        fallback_model=FALLBACK_SLOT_MODELS["grok"],
+        readonly_capable=False,
+    ),
+    "cursor-mid": SlotRule(
+        slot="cursor-mid",
+        cli="cursor-agent",
+        tier="mid",
+        family="grok",
+        quota_bucket="cursor",
+        include_patterns=("*grok*",),
+        effort_preference=("xhigh", "high", "max", "medium"),
+        thinking_preference="neutral",
+        fast_preference="prefer",
+        prefer_native=False,
+        fallback_model=FALLBACK_SLOT_MODELS["cursor-mid"],
+        readonly_capable=True,
+    ),
+    "cursor-sonnet": SlotRule(
+        slot="cursor-sonnet",
+        cli="cursor-agent",
+        tier="mid",
+        family="claude",
+        quota_bucket="cursor",
+        include_patterns=("claude-*sonnet*",),
+        subfamilies=("sonnet",),
+        effort_preference=("high", "xhigh", "medium", "max"),
+        thinking_preference="prefer",
+        fast_preference="avoid",
+        prefer_native=False,
+        fallback_model=FALLBACK_SLOT_MODELS["cursor-sonnet"],
+        readonly_capable=True,
+    ),
+    "omp": SlotRule(
+        slot="omp",
+        cli="omp",
+        tier="low",
+        family="grok",
+        quota_bucket="xai-grok",
+        include_patterns=("*grok*",),
+        effort_preference=("high", "xhigh", "medium"),
+        thinking_preference="neutral",
+        fast_preference="prefer",
+        prefer_native=False,
+        fallback_model=FALLBACK_SLOT_MODELS["omp"],
+        readonly_capable=False,
+    ),
+    "omp-glm": SlotRule(
+        slot="omp-glm",
+        cli="omp",
+        tier="low",
+        family="glm",
+        quota_bucket="zai-glm",
+        include_patterns=("*glm*",),
+        exclude_patterns=(*DEFAULT_EXCLUDE_PATTERNS, "*flash*", "*air*", "*turbo*", "*glm-*v*"),
+        effort_preference=("high", "max", "medium"),
+        thinking_preference="neutral",
+        fast_preference="neutral",
+        prefer_native=False,
+        fallback_model=FALLBACK_SLOT_MODELS["omp-glm"],
+        readonly_capable=False,
+    ),
+    "cursor-low": SlotRule(
+        slot="cursor-low",
+        cli="cursor-agent",
+        tier="low",
+        family="grok",
+        quota_bucket="cursor",
+        include_patterns=("*grok*",),
+        effort_preference=("medium", "low", "high"),
+        thinking_preference="neutral",
+        fast_preference="prefer",
+        prefer_native=False,
+        fallback_model=FALLBACK_SLOT_MODELS["cursor-low"],
+        readonly_capable=True,
+    ),
+    "cursor-glm": SlotRule(
+        slot="cursor-glm",
+        cli="cursor-agent",
+        tier="low",
+        family="glm",
+        quota_bucket="cursor",
+        include_patterns=("*glm*",),
+        effort_preference=("high", "max", "medium", "xhigh"),
+        thinking_preference="neutral",
+        fast_preference="neutral",
+        prefer_native=False,
+        fallback_model=FALLBACK_SLOT_MODELS["cursor-glm"],
+        readonly_capable=True,
+    ),
+}
+
+
+# ---------------------------------------------------------------------------
+# Normalization, Family Detection, Version Extraction & Attribute Parsing
+# ---------------------------------------------------------------------------
+
+
+def _parse_iso_utc(value: str) -> float | None:
+    text = (value or "").strip()
+    if not text:
+        return None
+    try:
+        if text.endswith("Z"):
+            dt = datetime.fromisoformat(text[:-1] + "+00:00")
+        else:
+            dt = datetime.fromisoformat(text)
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=timezone.utc)
+        return dt.timestamp()
+    except ValueError:
+        return None
+
+
+def _normalize_cli_name(cli: str) -> str:
+    low = (cli or "").strip().lower()
+    if low in ("cursor", "cursor-agent"):
+        return "cursor-agent"
+    if low == "grok-cli":
+        return "grok"
+    return low
+
+
+def canonical_slot(slot: str) -> str:
+    """Resolve legacy or shorthand slot aliases (e.g. `glm-5.3` -> `omp-glm`)."""
+    low = (slot or "").strip().lower()
+    return SLOT_ALIASES.get(low, low)
+
+
+def strip_ansi_and_invisibles(text: str) -> str:
+    """Strip ANSI escape sequences and zero-width invisible characters."""
+    cleaned = _ANSI_RE.sub("", text or "")
+    return _INVISIBLE_RE.sub("", cleaned)
+
+
+def _parse_context_unit(amount_str: str, unit: str) -> int | None:
+    try:
+        val = float(amount_str)
+    except ValueError:
+        return None
+    if val <= 0:
+        return None
+    u = unit.lower()
+    if u == "m":
+        return int(round(val * 1_000_000))
+    if u == "k":
+        return int(round(val * 1_000))
+    return int(round(val))
+
+
+def _parse_bracket_overrides(model_id: str) -> tuple[str, dict[str, str]]:
+    """Strip optional `[k=v,...]` overrides from model_id and return parsed key-values."""
+    overrides: dict[str, str] = {}
+    match = _BRACKET_RE.search(model_id)
+    if match:
+        inner = match.group(1).strip()
+        if inner:
+            for item in inner.split(","):
+                k, sep, v = item.partition("=")
+                if sep and k.strip():
+                    overrides[k.strip().lower()] = v.strip().lower()
+        stripped = _BRACKET_RE.sub("", model_id).strip()
+        return stripped, overrides
+    return model_id, overrides
+
+
+def _split_model_parts(model_id: str) -> tuple[str, str, int | None, dict[str, str]]:
+    """Normalize a raw model_id into (provider, leaf, context_tokens, bracket_overrides)."""
+    cleaned = strip_ansi_and_invisibles(model_id).strip()
+    base, overrides = _parse_bracket_overrides(cleaned)
+    ctx_tokens: int | None = None
+    at_match = _AT_CTX_RE.search(base)
+    if at_match:
+        ctx_tokens = _parse_context_unit(at_match.group(1), at_match.group(2))
+        base = base[: at_match.start()] + base[at_match.end() :]
+        base = base.strip()
+    if "/" in base:
+        provider, leaf = base.rsplit("/", 1)
+    else:
+        provider, leaf = "", base
+    return provider.strip(), leaf.strip(), ctx_tokens, overrides
+
+
+def is_banned_cursor_model(model_id: str) -> bool:
+    """Return True if a Cursor model ID matches policy-blocked `auto`/`composer*` patterns."""
+    cleaned = strip_ansi_and_invisibles(model_id).strip().lower()
+    _, leaf, _, _ = _split_model_parts(cleaned)
+    leaf_low = leaf.lower()
+    for pat in CURSOR_BANNED_PATTERNS:
+        if fnmatch.fnmatch(cleaned, pat) or fnmatch.fnmatch(leaf_low, pat):
+            return True
+    return False
+
+
+def detect_model_family(model_id: str) -> str:
+    """Single-source-of-truth model family classifier (evaluates leaf before provider)."""
+    if not model_id:
+        return "unknown"
+    _, leaf, _, _ = _split_model_parts(model_id)
+    target = leaf.lower().split(":", 1)[0]
+    if not target:
+        return "unknown"
+    for pattern, family in _FAMILY_PATTERNS:
+        if pattern.search(target):
+            return family
+    return "unknown"
+
+
+def extract_version(model_id: str) -> tuple[int, int, int]:
+    """Extract normalized `(major, minor, patch)` semver tuple from a model ID."""
+    if not model_id:
+        return (0, 0, 0)
+    _, leaf, _, _ = _split_model_parts(model_id)
+    cleaned = leaf.lower().split(":", 1)[0]
+    if not cleaned:
+        return (0, 0, 0)
+
+    # Iteratively strip non-version noise tokens (dates, context sizes, param counts, modifiers).
+    for _ in range(3):
+        prev = cleaned
+        for pat in _VERSION_NOISE_PATTERNS:
+            cleaned = pat.sub("-", cleaned)
+        cleaned = re.sub(r"[-_]{2,}", "-", cleaned).strip("-_")
+        if cleaned == prev:
+            break
+
+    # 1. Dotted version: 5.6, 6.2, 4.7, 5.3.1
+    m = _VER_DOTTED_RE.search(cleaned)
+    if m:
+        parts = [int(p) for p in m.group(1).split(".")]
+        return (
+            parts[0],
+            parts[1] if len(parts) > 1 else 0,
+            parts[2] if len(parts) > 2 else 0,
+        )
+
+    # 2. Hyphenated major-minor: claude-opus-5-5, claude-opus-4-8, grok-4-7
+    m = _VER_HYPHEN_RE.search(cleaned)
+    if m:
+        return (int(m.group(1)), int(m.group(2)), 0)
+
+    # 3. Compact vXY: deepseek-v41
+    m = _VER_COMPACT_VXY_RE.search(cleaned)
+    if m:
+        return (int(m.group(1)), int(m.group(2)), 0)
+
+    # 4. Single major: claude-opus-5, kimi-k3, o3, gemini-4, glm-5
+    m = _VER_SINGLE_RE.search(cleaned)
+    if m:
+        return (int(m.group(1)), 0, 0)
+
+    # 5. Glued family + major: qwen3, llama4
+    m = _VER_GLUED_FAMILY_RE.search(cleaned)
+    if m:
+        return (int(m.group(1)), 0, 0)
+
+    return (0, 0, 0)
+
+
+def _extract_subfamily(leaf_lower: str, display_lower: str, family: str) -> str:
+    if family == "glm" and re.search(r"glm[-_]?\d+(?:\.\d+)?v(?=$|[-_])", leaf_lower):
+        return "vision"
+    candidates = _SUBFAMILY_TOKENS_BY_FAMILY.get(family, ())
+    for tok in candidates:
+        if re.search(rf"(?:^|[._-]){re.escape(tok)}(?=$|[\d._-])", leaf_lower):
+            return tok
+    for tok in candidates:
+        if re.search(rf"\b{re.escape(tok)}\b", display_lower):
+            return tok
+    return ""
+
+
+def _extract_effort(leaf_lower: str, display_lower: str, overrides: Mapping[str, str]) -> str:
+    if "effort" in overrides and overrides["effort"]:
+        raw = overrides["effort"].replace("-", "").replace("_", "")
+        return "xhigh" if raw in ("xhigh", "extrahigh") else overrides["effort"]
+    for pat, level in _EFFORT_LEAF_PATTERNS:
+        if pat.search(leaf_lower):
+            return level
+    for pat, level in _EFFORT_DISPLAY_PATTERNS:
+        if pat.search(display_lower):
+            return level
+    return ""
+
+
+def _parse_bool_hint(val: Any) -> bool | None:
+    if isinstance(val, bool):
+        return val
+    if isinstance(val, (list, tuple, set)):
+        return bool(val)
+    if isinstance(val, str):
+        low = val.strip().lower()
+        if low in ("1", "true", "yes", "on"):
+            return True
+        if low in ("0", "false", "no", "off", "none", "-"):
+            return False
+    return None
+
+
+def parse_model_attributes(
+    cli: str,
+    model_id: str,
+    display_name: str = "",
+    **extra: Any,
+) -> DiscoveredModel:
+    """Parse a CLI model ID and optional display name into a structured DiscoveredModel."""
+    clean_cli = _normalize_cli_name(cli)
+    clean_id = strip_ansi_and_invisibles(model_id).strip()
+    clean_display = re.sub(r"\s+", " ", strip_ansi_and_invisibles(display_name)).strip()
+    provider_from_id, leaf, ctx_from_at, overrides = _split_model_parts(clean_id)
+    leaf_low = leaf.lower()
+    display_low = clean_display.lower()
+
+    family = str(extra.get("family") or "").strip().lower() or detect_model_family(clean_id)
+    subfamily = str(extra.get("subfamily") or "").strip().lower() or _extract_subfamily(
+        leaf_low, display_low, family
+    )
+
+    if "version" in extra and extra["version"] is not None:
+        raw_v = extra["version"]
+        version = tuple(int(x) for x in raw_v)
+    else:
+        version = extract_version(clean_id)
+
+    effort = str(extra.get("effort") or "").strip().lower() or _extract_effort(
+        leaf_low, display_low, overrides
+    )
+
+    # Thinking detection
+    thinking_override = _parse_bool_hint(extra.get("thinking"))
+    if thinking_override is None and "reasoning" in extra:
+        thinking_override = _parse_bool_hint(extra.get("reasoning"))
+    if thinking_override is None and "thinking" in overrides:
+        thinking_override = _parse_bool_hint(overrides.get("thinking"))
+    if thinking_override is not None:
+        thinking = thinking_override
+    else:
+        thinking = bool(
+            re.search(r"(?:^|[._-])(?:thinking|think)(?=$|[._-])", leaf_low)
+            or re.search(r"\bthinking\b", display_low)
+        )
+
+    # Fast detection
+    fast_override = _parse_bool_hint(extra.get("fast"))
+    if fast_override is None and "fast" in overrides:
+        fast_override = _parse_bool_hint(overrides.get("fast"))
+    if fast_override is not None:
+        fast = fast_override
+    else:
+        fast = bool(
+            re.search(r"(?:^|[._-])fast(?=$|[._-])", leaf_low)
+            or re.search(r"\bfast\b", display_low)
+        )
+
+    # Context window detection
+    context_tokens: int | None = None
+    if extra.get("context_tokens") is not None and not isinstance(extra.get("context_tokens"), bool):
+        try:
+            parsed_ctx = int(extra["context_tokens"])
+            if parsed_ctx > 0:
+                context_tokens = parsed_ctx
+        except (TypeError, ValueError):
+            pass
+    if context_tokens is None and "context" in overrides:
+        cm = _INLINE_CTX_RE.search(overrides["context"])
+        if cm:
+            context_tokens = _parse_context_unit(cm.group(1), cm.group(2))
+    if context_tokens is None and ctx_from_at is not None:
+        context_tokens = ctx_from_at
+    if context_tokens is None:
+        cm = _INLINE_CTX_RE.search(leaf_low)
+        if cm:
+            context_tokens = _parse_context_unit(cm.group(1), cm.group(2))
+    if context_tokens is None and display_low:
+        cm = _INLINE_CTX_RE.search(display_low)
+        if cm:
+            context_tokens = _parse_context_unit(cm.group(1), cm.group(2))
+
+    # NO ZDR detection
+    if "no_zdr" in extra and extra["no_zdr"] is not None:
+        no_zdr = bool(extra["no_zdr"])
+    else:
+        no_zdr = bool(re.search(r"\bno[\s_-]?zdr\b", f"{clean_id} {clean_display}", re.I))
+
+    # Default flag detection
+    if "is_default" in extra and extra["is_default"] is not None:
+        is_default = bool(extra["is_default"])
+    else:
+        is_default = bool(re.search(r"\((?:[^)]*\bdefault\b[^)]*)\)", clean_display, re.I))
+
+    provider = str(extra.get("provider") or "").strip() or provider_from_id
+    source = str(extra.get("source") or "cli").strip() or "cli"
+
+    return DiscoveredModel(
+        cli=clean_cli,
+        model_id=clean_id,
+        display_name=clean_display,
+        family=family,
+        subfamily=subfamily,
+        version=version,
+        effort=effort,
+        thinking=thinking,
+        fast=fast,
+        context_tokens=context_tokens,
+        provider=provider,
+        is_default=is_default,
+        no_zdr=no_zdr,
+        source=source,
+    )
+
+
+# ---------------------------------------------------------------------------
+# Verified CLI Discovery Parsers
+# ---------------------------------------------------------------------------
+
+
+def _dedupe_models(models: list[DiscoveredModel], default_model: str) -> tuple[list[DiscoveredModel], str]:
+    """Deduplicate models by model_id while preserving order and propagating is_default."""
+    by_id: dict[str, DiscoveredModel] = {}
+    ordered: list[DiscoveredModel] = []
+    for m in models:
+        if not m.model_id:
+            continue
+        existing = by_id.get(m.model_id)
+        if existing is None:
+            by_id[m.model_id] = m
+            ordered.append(m)
+        else:
+            if m.is_default:
+                existing.is_default = True
+            if not existing.display_name and m.display_name:
+                existing.display_name = m.display_name
+    if default_model:
+        if default_model in by_id:
+            by_id[default_model].is_default = True
+        else:
+            # Also allow case-insensitive match
+            low = default_model.lower()
+            matched = next((m for m in ordered if m.model_id.lower() == low), None)
+            if matched is not None:
+                matched.is_default = True
+                default_model = matched.model_id
+    elif ordered:
+        for m in ordered:
+            if m.is_default:
+                default_model = m.model_id
+                break
+    return ordered, default_model
+
+
+def _parse_bullet_line(line: str) -> tuple[str, bool] | None:
+    """Parse `- <id>`, `* <id> (default)`, or `• <id>` bullet rows."""
+    m = re.match(r"^\s*([-*•])\s+(\S+)(?:\s+(.*))?$", line)
+    if not m:
+        return None
+    marker, token, tail = m.group(1), m.group(2).strip(), (m.group(3) or "").strip()
+    if not _VALID_ID_RE.match(token):
+        return None
+    is_def = marker == "*" or bool(re.search(r"\bdefault\b", tail, re.I))
+    return token, is_def
+
+
+def parse_cursor_models(output: str, *, unified: bool = False) -> tuple[list[DiscoveredModel], str]:
+    """Parse `cursor-agent --list-models` output for BOTH legacy and unified formats."""
+    del unified  # Auto-accepts both legacy (`id - display`) and unified (`Default model:` + bullets).
+    models: list[DiscoveredModel] = []
+    default_model = ""
+
+    for raw_line in (output or "").splitlines():
+        line = strip_ansi_and_invisibles(raw_line).strip()
+        if not line:
+            continue
+        low = line.lower()
+        if low.startswith(("available models", "tip:", "loading ", "fetching ", "you are logged in")):
+            continue
+        if low.startswith("default model:"):
+            dm_rest = line.split(":", 1)[1].strip()
+            dm = dm_rest.split()[0] if dm_rest else ""
+            if dm and _VALID_ID_RE.match(dm):
+                default_model = dm
+            continue
+
+        bullet = _parse_bullet_line(line)
+        if bullet is not None:
+            mid, is_def = bullet
+            if is_def and not default_model:
+                default_model = mid
+            models.append(parse_model_attributes("cursor-agent", mid, is_default=is_def))
+            continue
+
+        if " - " in line:
+            mid, display = line.split(" - ", 1)
+            mid = mid.strip()
+            display = display.strip()
+            if mid and _VALID_ID_RE.match(mid):
+                m = parse_model_attributes("cursor-agent", mid, display_name=display)
+                if m.is_default and not default_model:
+                    default_model = m.model_id
+                models.append(m)
+
+    if default_model and not any(m.model_id == default_model for m in models):
+        models.insert(0, parse_model_attributes("cursor-agent", default_model, is_default=True))
+    return _dedupe_models(models, default_model)
+
+
+def parse_grok_models(output: str) -> tuple[list[DiscoveredModel], str]:
+    """Parse `grok --list-models` output (`Default model:` + `- id` / `* id (default)`)."""
+    models: list[DiscoveredModel] = []
+    default_model = ""
+
+    for raw_line in (output or "").splitlines():
+        line = strip_ansi_and_invisibles(raw_line).strip()
+        if not line:
+            continue
+        low = line.lower()
+        if low.startswith(("available models", "you are logged in", "tip:", "fetching ", "loading ")):
+            continue
+        if low.startswith("default model:"):
+            dm_rest = line.split(":", 1)[1].strip()
+            dm = dm_rest.split()[0] if dm_rest else ""
+            if dm and _VALID_ID_RE.match(dm):
+                default_model = dm
+            continue
+
+        bullet = _parse_bullet_line(line)
+        if bullet is not None:
+            mid, is_def = bullet
+            if is_def and not default_model:
+                default_model = mid
+            models.append(parse_model_attributes("grok", mid, is_default=is_def))
+            continue
+
+        if " - " in line:
+            mid, display = line.split(" - ", 1)
+            mid = mid.strip()
+            if mid and _VALID_ID_RE.match(mid):
+                m = parse_model_attributes("grok", mid, display_name=display.strip())
+                if m.is_default and not default_model:
+                    default_model = m.model_id
+                models.append(m)
+
+    if default_model and not any(m.model_id == default_model for m in models):
+        models.insert(0, parse_model_attributes("grok", default_model, is_default=True))
+    return _dedupe_models(models, default_model)
+
+
+def parse_omp_models(output: str) -> tuple[list[DiscoveredModel], str]:
+    """Parse `omp models --json` JSON output with text table (`omp models`) fallback."""
+    cleaned = strip_ansi_and_invisibles(output or "").strip()
+    if not cleaned:
+        return [], ""
+
+    # 1. Primary path: JSON output from `omp models --json`
+    if cleaned.startswith(("{", "[")):
+        try:
+            payload = json.loads(cleaned)
+        except ValueError:
+            payload = None
+        if isinstance(payload, (dict, list)):
+            raw_list = payload.get("models") if isinstance(payload, dict) else payload
+            default_model = ""
+            if isinstance(payload, dict):
+                default_model = str(
+                    payload.get("defaultModel")
+                    or payload.get("default_model")
+                    or payload.get("default")
+                    or ""
+                ).strip()
+            models: list[DiscoveredModel] = []
+            if isinstance(raw_list, list):
+                for item in raw_list:
+                    if not isinstance(item, Mapping):
+                        continue
+                    provider = str(item.get("provider") or "").strip()
+                    raw_id = str(item.get("id") or "").strip()
+                    selector = str(item.get("selector") or "").strip()
+                    if selector:
+                        mid = selector
+                    elif provider and raw_id and not raw_id.startswith(provider + "/"):
+                        mid = f"{provider}/{raw_id}"
+                    else:
+                        mid = raw_id
+                    if not mid:
+                        continue
+                    name = str(item.get("name") or "").strip()
+                    ctx_raw = item.get("contextWindow", item.get("context_window"))
+                    ctx_tokens = (
+                        int(ctx_raw)
+                        if isinstance(ctx_raw, (int, float)) and not isinstance(ctx_raw, bool) and ctx_raw > 0
+                        else None
+                    )
+                    thinking_field = item.get("thinking")
+                    reasoning_field = item.get("reasoning")
+                    has_thinking = bool(reasoning_field) or bool(
+                        _parse_bool_hint(thinking_field)
+                        if _parse_bool_hint(thinking_field) is not None
+                        else thinking_field
+                    )
+                    is_def = bool(item.get("default") or item.get("isDefault"))
+                    if is_def and not default_model:
+                        default_model = mid
+                    models.append(
+                        parse_model_attributes(
+                            "omp",
+                            mid,
+                            display_name=name,
+                            provider=provider,
+                            context_tokens=ctx_tokens,
+                            thinking=has_thinking,
+                            is_default=is_def,
+                        )
+                    )
+            return _dedupe_models(models, default_model)
+
+    # 2. Fallback path: box-drawn table from `omp models`
+    models = []
+    current_provider = ""
+    for raw_line in cleaned.splitlines():
+        line = raw_line.strip()
+        if not line:
+            continue
+        sec = re.match(r"^([A-Za-z0-9._-]+)\s*\(\d+\)\s*$", line)
+        if sec:
+            current_provider = sec.group(1)
+            continue
+        if line[0] in ("┌", "├", "└", "─", "+"):
+            continue
+        if "│" in line or "|" in line:
+            sep = "│" if "│" in line else "|"
+            cols = [c.strip() for c in line.strip(sep).split(sep)]
+            if not cols:
+                continue
+            first = cols[0]
+            if not first or first.lower() in ("model", "id", "selector") or set(first) <= {"-", "─"}:
+                continue
+            if not _VALID_ID_RE.match(first):
+                continue
+            if current_provider and not first.startswith(current_provider + "/"):
+                mid = f"{current_provider}/{first}"
+            else:
+                mid = first
+            ctx_tokens: int | None = None
+            if len(cols) >= 2 and cols[1] and cols[1] != "-":
+                cm = _INLINE_CTX_RE.search(cols[1])
+                if cm:
+                    ctx_tokens = _parse_context_unit(cm.group(1), cm.group(2))
+            thinking = False
+            if len(cols) >= 4:
+                tcol = cols[3].strip().lower()
+                thinking = tcol not in ("", "-", "no", "none", "false")
+            models.append(
+                parse_model_attributes(
+                    "omp",
+                    mid,
+                    provider=current_provider,
+                    context_tokens=ctx_tokens,
+                    thinking=thinking,
+                )
+            )
+    return _dedupe_models(models, "")
+
+
+def parse_agy_models(output: str, *, default_model: str = "") -> tuple[list[DiscoveredModel], str]:
+    """Parse `agy models` TSV stdout (`<id>\\t<Display Name>`) and reconcile settings default."""
+    models: list[DiscoveredModel] = []
+    for raw_line in (output or "").splitlines():
+        line = strip_ansi_and_invisibles(raw_line).strip()
+        if not line:
+            continue
+        low = line.lower()
+        if low.startswith(("fetching ", "loading ", "available models")):
+            continue
+        if "\t" in line:
+            mid, display = line.split("\t", 1)
+        elif "  " in line:
+            mid, display = re.split(r"\s{2,}", line, maxsplit=1)
+        else:
+            continue
+        mid = mid.strip()
+        display = display.strip()
+        if mid and _VALID_ID_RE.match(mid):
+            models.append(parse_model_attributes("agy", mid, display_name=display))
+
+    resolved_default = strip_ansi_and_invisibles(default_model).strip()
+    if resolved_default:
+        low_def = resolved_default.lower()
+        for m in models:
+            if m.model_id.lower() == low_def or (m.display_name and m.display_name.lower() == low_def):
+                m.is_default = True
+                resolved_default = m.model_id
+                break
+    return _dedupe_models(models, resolved_default)
+
+
+def _parse_codex_toml(text: str, *, force_regex: bool = False) -> tuple[str, str]:
+    """Extract top-level `(model, model_reasoning_effort)` from Codex config.toml."""
+    if tomllib is not None and not force_regex:
+        try:
+            data = tomllib.loads(text)
+            if isinstance(data, dict):
+                model = str(data.get("model") or "").strip()
+                effort = str(data.get("model_reasoning_effort") or "").strip().lower()
+                return model, effort
+        except ValueError:
+            pass
+
+    model = ""
+    effort = ""
+    for raw_line in text.splitlines():
+        line = raw_line.split("#", 1)[0].strip()
+        if not line:
+            continue
+        if line.startswith("["):
+            break  # Only inspect top-level keys before the first TOML section header
+        m_mod = re.match(r'^model\s*=\s*["\']([^"\']+)["\']\s*$', line)
+        if m_mod:
+            model = m_mod.group(1).strip()
+            continue
+        m_eff = re.match(r'^model_reasoning_effort\s*=\s*["\']([^"\']+)["\']\s*$', line)
+        if m_eff:
+            effort = m_eff.group(1).strip().lower()
+    return model, effort
+
+
+def discover_codex_config(
+    *,
+    codex_home: Path | str | None = None,
+    config_path: Path | str | None = None,
+    env: Mapping[str, str] | None = None,
+) -> tuple[list[DiscoveredModel], str]:
+    """Read `${CODEX_HOME:-~/.codex}/config.toml` and return discovered Codex default model."""
+    src_env = os.environ if env is None else env
+    if config_path is not None:
+        path = Path(config_path).expanduser()
+    elif codex_home is not None:
+        path = Path(codex_home).expanduser() / "config.toml"
+    else:
+        raw_home = src_env.get("CODEX_HOME", "").strip()
+        base = Path(raw_home).expanduser() if raw_home else (Path.home() / ".codex")
+        path = base / "config.toml"
+
+    try:
+        text = path.read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return [], ""
+
+    model, effort = _parse_codex_toml(text)
+    if not model:
+        return [], ""
+    discovered = parse_model_attributes(
+        "codex",
+        model,
+        effort=effort,
+        is_default=True,
+        source="config",
+    )
+    return [discovered], model
+
+
+def discover_claude_config(
+    *,
+    claude_home: Path | str | None = None,
+    settings_path: Path | str | None = None,
+) -> tuple[list[DiscoveredModel], str]:
+    """Read `~/.claude/settings.json` plus rolling Claude Code aliases."""
+    if settings_path is not None:
+        path = Path(settings_path).expanduser()
+    elif claude_home is not None:
+        path = Path(claude_home).expanduser() / "settings.json"
+    else:
+        path = Path.home() / ".claude" / "settings.json"
+
+    default_model = ""
+    try:
+        raw = json.loads(path.read_text(encoding="utf-8"))
+        if isinstance(raw, dict):
+            top_model = raw.get("model")
+            if isinstance(top_model, str) and top_model.strip():
+                default_model = top_model.strip()
+            else:
+                env_block = raw.get("env")
+                if isinstance(env_block, dict):
+                    env_model = env_block.get("ANTHROPIC_MODEL")
+                    if isinstance(env_model, str) and env_model.strip():
+                        default_model = env_model.strip()
+    except (OSError, ValueError):
+        pass
+
+    models: list[DiscoveredModel] = []
+    if default_model:
+        models.append(
+            parse_model_attributes("claude", default_model, is_default=True, source="config")
+        )
+    for alias in CLAUDE_ROLLING_ALIASES:
+        is_def = bool(default_model and default_model.lower() == alias)
+        models.append(
+            parse_model_attributes(
+                "claude",
+                alias,
+                display_name=f"Claude {alias.title()} (alias)",
+                is_default=is_def,
+                source="alias",
+            )
+        )
+    return _dedupe_models(models, default_model)
+
+
+def _read_agy_default_model(settings_path: Path | str | None = None) -> str:
+    path = (
+        Path(settings_path).expanduser()
+        if settings_path is not None
+        else (Path.home() / ".gemini" / "antigravity-cli" / "settings.json")
+    )
+    try:
+        raw = json.loads(path.read_text(encoding="utf-8"))
+        if isinstance(raw, dict):
+            val = raw.get("model")
+            if isinstance(val, str) and val.strip():
+                return val.strip()
+    except (OSError, ValueError):
+        pass
+    return ""
+
+
+def _decode_stream(data: Any) -> str:
+    if data is None:
+        return ""
+    if isinstance(data, bytes):
+        return data.decode("utf-8", errors="replace")
+    return str(data)
+
+
+def _exec_cli(
+    run_cmd: Callable[..., Any],
+    args: list[str],
+    *,
+    timeout: float,
+) -> tuple[int, str, str]:
+    proc = run_cmd(
+        args,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        timeout=timeout,
+        check=False,
+    )
+    return int(getattr(proc, "returncode", 1)), _decode_stream(getattr(proc, "stdout", "")), _decode_stream(
+        getattr(proc, "stderr", "")
+    )
+
+
+def _probe_version(run_cmd: Callable[..., Any], binary: str) -> str:
+    try:
+        rc, out, err = _exec_cli(run_cmd, [binary, "--version"], timeout=5.0)
+        text = strip_ansi_and_invisibles(out or err).strip()
+        if rc == 0 and text:
+            return text.splitlines()[0].strip()[:80]
+    except Exception:
+        pass
+    return ""
+
+
+def discover_cli(
+    cli: str,
+    *,
+    run_cmd: Callable[..., Any] | None = None,
+    which: Callable[[str], str | None] | None = None,
+    env: Mapping[str, str] | None = None,
+    codex_config_path: Path | str | None = None,
+    claude_settings_path: Path | str | None = None,
+    agy_settings_path: Path | str | None = None,
+    timeout_secs: float | None = None,
+) -> CliCatalogEntry:
+    """Discover installed models and native default for a single CLI."""
+    norm_cli = _normalize_cli_name(cli)
+    runner = subprocess.run if run_cmd is None else run_cmd
+    resolver = shutil.which if which is None else which
+    binary_path = resolver(norm_cli)
+    now_iso = utc_now_iso()
+
+    if not binary_path:
+        return CliCatalogEntry(
+            binary=norm_cli,
+            discovered_at=now_iso,
+            ok=False,
+            error=f"Executable not found: {norm_cli}",
+        )
+
+    timeout = CLI_DEFAULT_TIMEOUTS.get(norm_cli, 10.0) if timeout_secs is None else float(timeout_secs)
+    version = _probe_version(runner, binary_path)
+
+    if norm_cli == "codex":
+        models, default_model = discover_codex_config(config_path=codex_config_path, env=env)
+        return CliCatalogEntry(
+            binary=norm_cli,
+            version=version,
+            discovered_at=now_iso,
+            ok=True,
+            default_model=default_model,
+            models=models,
+        )
+
+    if norm_cli == "claude":
+        models, default_model = discover_claude_config(settings_path=claude_settings_path)
+        return CliCatalogEntry(
+            binary=norm_cli,
+            version=version,
+            discovered_at=now_iso,
+            ok=True,
+            default_model=default_model,
+            models=models,
+        )
+
+    try:
+        if norm_cli == "cursor-agent":
+            unified = False
+            try:
+                _, help_out, help_err = _exec_cli(runner, [binary_path, "--help"], timeout=5.0)
+                combined_help = f"{help_out}\n{help_err}"
+                unified = "--always-approve" in combined_help and "--permission-mode" in combined_help
+            except Exception:
+                unified = False
+            rc, out, err = _exec_cli(runner, [binary_path, "--list-models"], timeout=timeout)
+            if rc != 0:
+                return CliCatalogEntry(
+                    binary=norm_cli,
+                    version=version,
+                    unified=unified,
+                    discovered_at=now_iso,
+                    ok=False,
+                    error=f"cursor-agent --list-models exited {rc}: {(err or out).strip()[:240]}",
+                )
+            models, default_model = parse_cursor_models(out or err, unified=unified)
+            return CliCatalogEntry(
+                binary=norm_cli,
+                version=version,
+                unified=unified,
+                discovered_at=now_iso,
+                ok=True,
+                default_model=default_model,
+                models=models,
+            )
+
+        if norm_cli == "grok":
+            rc, out, err = _exec_cli(runner, [binary_path, "--list-models"], timeout=timeout)
+            if rc != 0:
+                return CliCatalogEntry(
+                    binary=norm_cli,
+                    version=version,
+                    discovered_at=now_iso,
+                    ok=False,
+                    error=f"grok --list-models exited {rc}: {(err or out).strip()[:240]}",
+                )
+            models, default_model = parse_grok_models(out or err)
+            return CliCatalogEntry(
+                binary=norm_cli,
+                version=version,
+                discovered_at=now_iso,
+                ok=True,
+                default_model=default_model,
+                models=models,
+            )
+
+        if norm_cli == "omp":
+            # Critical: NEVER invoke `omp --list-models` (RC=2) or `omp list-models` (hangs).
+            rc, out, err = _exec_cli(runner, [binary_path, "models", "--json"], timeout=timeout)
+            models: list[DiscoveredModel] = []
+            default_model = ""
+            if rc == 0 and out.strip():
+                models, default_model = parse_omp_models(out)
+            if not models:
+                rc2, out2, err2 = _exec_cli(runner, [binary_path, "models"], timeout=timeout)
+                if rc2 == 0 and out2.strip():
+                    models, default_model = parse_omp_models(out2)
+                elif rc != 0:
+                    return CliCatalogEntry(
+                        binary=norm_cli,
+                        version=version,
+                        discovered_at=now_iso,
+                        ok=False,
+                        error=f"omp models --json exited {rc}: {(err or err2 or out).strip()[:240]}",
+                    )
+            return CliCatalogEntry(
+                binary=norm_cli,
+                version=version,
+                discovered_at=now_iso,
+                ok=True,
+                default_model=default_model,
+                models=models,
+            )
+
+        if norm_cli == "agy":
+            agy_timeout = max(12.0, timeout) if timeout_secs is None else timeout
+            rc, out, err = _exec_cli(runner, [binary_path, "models"], timeout=agy_timeout)
+            if rc != 0:
+                return CliCatalogEntry(
+                    binary=norm_cli,
+                    version=version,
+                    discovered_at=now_iso,
+                    ok=False,
+                    error=f"agy models exited {rc}: {(err or out).strip()[:240]}",
+                )
+            settings_default = _read_agy_default_model(agy_settings_path)
+            models, default_model = parse_agy_models(out, default_model=settings_default)
+            return CliCatalogEntry(
+                binary=norm_cli,
+                version=version,
+                discovered_at=now_iso,
+                ok=True,
+                default_model=default_model,
+                models=models,
+            )
+
+        return CliCatalogEntry(
+            binary=norm_cli,
+            version=version,
+            discovered_at=now_iso,
+            ok=False,
+            error=f"Unsupported CLI for model discovery: {norm_cli}",
+        )
+    except subprocess.TimeoutExpired as exc:
+        return CliCatalogEntry(
+            binary=norm_cli,
+            version=version,
+            discovered_at=now_iso,
+            ok=False,
+            error=f"{norm_cli} model discovery timed out after {exc.timeout}s",
+        )
+    except OSError as exc:
+        return CliCatalogEntry(
+            binary=norm_cli,
+            version=version,
+            discovered_at=now_iso,
+            ok=False,
+            error=f"{norm_cli} discovery failed: {exc}",
+        )
+
+
+def discover_all_clis(
+    clis: Iterable[str] | None = None,
+    *,
+    run_cmd: Callable[..., Any] | None = None,
+    which: Callable[[str], str | None] | None = None,
+    env: Mapping[str, str] | None = None,
+    codex_config_path: Path | str | None = None,
+    claude_settings_path: Path | str | None = None,
+    agy_settings_path: Path | str | None = None,
+    ttl_secs: int = DEFAULT_CATALOG_TTL_SECS,
+    max_workers: int = 6,
+) -> CatalogSnapshot:
+    """Concurrently discover models across installed CLIs and return a CatalogSnapshot."""
+    targets = (
+        list(dict.fromkeys(_normalize_cli_name(c) for c in clis if str(c).strip()))
+        if clis is not None
+        else list(SUPPORTED_CLIS)
+    )
+    results: dict[str, CliCatalogEntry] = {}
+    if targets:
+        worker_count = max(1, min(int(max_workers), len(targets)))
+        with ThreadPoolExecutor(max_workers=worker_count) as pool:
+            future_map = {
+                pool.submit(
+                    discover_cli,
+                    cli_name,
+                    run_cmd=run_cmd,
+                    which=which,
+                    env=env,
+                    codex_config_path=codex_config_path,
+                    claude_settings_path=claude_settings_path,
+                    agy_settings_path=agy_settings_path,
+                ): cli_name
+                for cli_name in targets
+            }
+            for fut in as_completed(future_map):
+                cli_name = future_map[fut]
+                try:
+                    results[cli_name] = fut.result()
+                except Exception as exc:
+                    results[cli_name] = CliCatalogEntry(
+                        binary=cli_name,
+                        discovered_at=utc_now_iso(),
+                        ok=False,
+                        error=f"{type(exc).__name__}: {exc}",
+                    )
+    ordered_clis = {cli_name: results[cli_name] for cli_name in targets if cli_name in results}
+    return CatalogSnapshot(
+        schema_version=CATALOG_SCHEMA_VERSION,
+        updated_at=utc_now_iso(),
+        ttl_secs=int(ttl_secs),
+        clis=ordered_clis,
+    )
+
+
+# ---------------------------------------------------------------------------
+# Atomic Catalog & Config Persistence
+# ---------------------------------------------------------------------------
+
+
+def _atomic_write_json(path: Path, payload: Mapping[str, Any]) -> Path:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    content = json.dumps(payload, ensure_ascii=False, indent=2) + "\n"
+    with tempfile.NamedTemporaryFile(
+        mode="w",
+        encoding="utf-8",
+        newline="\n",
+        dir=path.parent,
+        prefix=f".{path.name}.",
+        suffix=".tmp",
+        delete=False,
+    ) as fh:
+        tmp = Path(fh.name)
+        try:
+            fh.write(content)
+            fh.flush()
+            os.fsync(fh.fileno())
+            fh.close()
+            os.replace(tmp, path)
+        except BaseException:
+            tmp.unlink(missing_ok=True)
+            raise
+    return path
+
+
+def catalog_path() -> Path:
+    """Return path to machine-local discovered model catalog (`$HFLOW_HOME/model-catalog.json`)."""
+    return hflow_home() / "model-catalog.json"
+
+
+def user_config_path() -> Path:
+    """Return path to machine-local hflow user config (`$HFLOW_HOME/config.json`)."""
+    return hflow_home() / "config.json"
+
+
+def load_catalog(
+    max_age_secs: float | None = None,
+    *,
+    path: Path | None = None,
+    now: float | None = None,
+) -> CatalogSnapshot | None:
+    """Load persisted catalog from disk; return None if missing, corrupt, or older than max_age_secs."""
+    target = catalog_path() if path is None else Path(path)
+    try:
+        raw = json.loads(target.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    if not isinstance(raw, Mapping):
+        return None
+    snapshot = CatalogSnapshot.from_dict(raw)
+    if max_age_secs is not None and snapshot.is_expired(max_age_secs=max_age_secs, now=now):
+        return None
+    return snapshot
+
+
+def save_catalog(catalog: CatalogSnapshot, *, path: Path | None = None) -> Path:
+    """Atomically persist a CatalogSnapshot to `$HFLOW_HOME/model-catalog.json`."""
+    target = catalog_path() if path is None else Path(path)
+    return _atomic_write_json(target, catalog.to_dict())
+
+
+def refresh_catalog(
+    clis: Iterable[str] | None = None,
+    *,
+    save: bool = True,
+    path: Path | None = None,
+    run_cmd: Callable[..., Any] | None = None,
+    which: Callable[[str], str | None] | None = None,
+    env: Mapping[str, str] | None = None,
+    codex_config_path: Path | str | None = None,
+    claude_settings_path: Path | str | None = None,
+    agy_settings_path: Path | str | None = None,
+    ttl_secs: int | None = None,
+) -> CatalogSnapshot:
+    """Run live CLI discovery, merge with existing catalog on partial refresh, and save atomically."""
+    cfg = load_user_config()
+    ms_cfg = cfg.get("model_stack") if isinstance(cfg.get("model_stack"), Mapping) else {}
+    effective_ttl = (
+        int(ttl_secs)
+        if ttl_secs is not None
+        else int(ms_cfg.get("catalog_ttl_secs", DEFAULT_CATALOG_TTL_SECS))
+    )
+    fresh = discover_all_clis(
+        clis=clis,
+        run_cmd=run_cmd,
+        which=which,
+        env=env,
+        codex_config_path=codex_config_path,
+        claude_settings_path=claude_settings_path,
+        agy_settings_path=agy_settings_path,
+        ttl_secs=effective_ttl,
+    )
+    if clis is not None:
+        existing = load_catalog(path=path)
+        if existing is not None:
+            merged = dict(existing.clis)
+            merged.update(fresh.clis)
+            fresh = CatalogSnapshot(
+                schema_version=CATALOG_SCHEMA_VERSION,
+                updated_at=fresh.updated_at,
+                ttl_secs=effective_ttl,
+                clis=merged,
+            )
+    if save:
+        save_catalog(fresh, path=path)
+    return fresh
+
+
+# ---------------------------------------------------------------------------
+# Candidate Ranking & Declarative ModelStack Resolver
+# ---------------------------------------------------------------------------
+
+
+def _matches_pattern(model_id: str, pattern: str) -> bool:
+    pat = (pattern or "").strip().lower()
+    if not pat:
+        return False
+    clean_full = strip_ansi_and_invisibles(model_id).strip().lower()
+    base_full, _ = _parse_bracket_overrides(clean_full)
+    base_full = _AT_CTX_RE.sub("", base_full).strip()
+    if "/" in pat:
+        return fnmatch.fnmatch(clean_full, pat) or fnmatch.fnmatch(base_full, pat)
+    raw_leaf = clean_full.rsplit("/", 1)[-1]
+    norm_leaf = base_full.rsplit("/", 1)[-1]
+    return fnmatch.fnmatch(raw_leaf, pat) or fnmatch.fnmatch(norm_leaf, pat)
+
+
+def _normalize_version_tuple(version: tuple[int, ...]) -> tuple[int, int, int]:
+    return (
+        int(version[0]) if len(version) > 0 else 0,
+        int(version[1]) if len(version) > 1 else 0,
+        int(version[2]) if len(version) > 2 else 0,
+    )
+
+
+def _lookup_model_telemetry(
+    telemetry: Mapping[str, RunnerTelemetryStats] | None,
+    cli: str,
+    model_id: str,
+) -> RunnerTelemetryStats | None:
+    if not telemetry or not model_id:
+        return None
+    cli_key = f"{_normalize_cli_name(cli)}:{model_id}"
+    return telemetry.get(cli_key) or telemetry.get(model_id)
+
+
+def _is_stat_degraded(stat: RunnerTelemetryStats | None) -> bool:
+    if stat is None:
+        return False
+    return bool(stat.degraded or (stat.total >= 5 and stat.reliability < 0.45 and stat.recent_failures >= 3))
+
+
+def _provider_rank(
+    model: DiscoveredModel,
+    rule: SlotRule,
+    provider_priority: Sequence[str],
+) -> int:
+    effective = tuple(p.strip().lower() for p in (provider_priority or rule.provider_priority) if str(p).strip())
+    if effective:
+        mid_low = model.model_id.lower()
+        prov_low = model.provider.lower()
+        total = len(effective)
+        for idx, prefix in enumerate(effective):
+            bare_prefix = prefix.rstrip("/")
+            if mid_low.startswith(prefix) or prov_low == bare_prefix or prov_low.startswith(bare_prefix + "/"):
+                return total - idx + 1
+    return 1 if (not model.provider and rule.prefer_unprefixed) else 0
+
+
+def rank_candidates(
+    rule: SlotRule,
+    models: Iterable[DiscoveredModel],
+    *,
+    telemetry: Mapping[str, RunnerTelemetryStats] | None = None,
+    provider_priority: Sequence[str] = (),
+    global_exclude_patterns: Sequence[str] = (),
+) -> list[tuple[tuple[Any, ...], DiscoveredModel]]:
+    """Filter and lexicographically rank candidate models for a SlotRule (best first)."""
+    excludes = (*rule.exclude_patterns, *global_exclude_patterns)
+    subfamilies_low = [s.lower() for s in rule.subfamilies]
+    efforts_low = [e.lower() for e in rule.effort_preference]
+    rule_cli = _normalize_cli_name(rule.cli)
+    rule_family = (rule.family or "").strip().lower()
+
+    ranked: list[tuple[tuple[Any, ...], DiscoveredModel]] = []
+    for m in models:
+        if rule_cli and m.cli and _normalize_cli_name(m.cli) != rule_cli:
+            continue
+        if any(_matches_pattern(m.model_id, pat) for pat in excludes):
+            continue
+        if rule.exclude_no_zdr and m.no_zdr:
+            continue
+        if rule_family and rule_family != "any" and m.family.lower() != rule_family:
+            continue
+        if rule.include_patterns and not any(_matches_pattern(m.model_id, pat) for pat in rule.include_patterns):
+            continue
+        if subfamilies_low:
+            if m.subfamily.lower() not in subfamilies_low:
+                continue
+            subfamily_rank = len(subfamilies_low) - subfamilies_low.index(m.subfamily.lower())
+        else:
+            subfamily_rank = 0
+
+        stat = _lookup_model_telemetry(telemetry, m.cli or rule_cli, m.model_id)
+        health_tier = 0 if _is_stat_degraded(stat) else 1
+        reliability = (
+            float(stat.reliability)
+            if (stat is not None and stat.total >= 3)
+            else DEFAULT_RELIABILITY_PRIOR
+        )
+
+        ver_tuple = _normalize_version_tuple(m.version or extract_version(m.model_id))
+        effort_low = m.effort.lower()
+        if efforts_low and effort_low in efforts_low:
+            effort_rank = len(efforts_low) - efforts_low.index(effort_low)
+        else:
+            effort_rank = 0
+
+        if rule.thinking_preference == "prefer":
+            thinking_rank = 1 if m.thinking else -1
+        elif rule.thinking_preference == "avoid":
+            thinking_rank = -1 if m.thinking else 1
+        else:
+            thinking_rank = 0
+
+        if rule.fast_preference == "prefer":
+            fast_rank = 1 if m.fast else -1
+        elif rule.fast_preference == "avoid":
+            fast_rank = -1 if m.fast else 1
+        else:
+            fast_rank = 0
+
+        key: tuple[Any, ...] = (
+            _provider_rank(m, rule, provider_priority),
+            health_tier,
+            subfamily_rank,
+            ver_tuple,
+            effort_rank,
+            thinking_rank,
+            fast_rank,
+            round(reliability, 2),
+            int(m.context_tokens or 0),
+            1 if m.is_default else 0,
+            m.model_id,
+        )
+        ranked.append((key, m))
+
+    ranked.sort(key=lambda item: item[0], reverse=True)
+    return ranked
+
+
+def _catalog_contains_model(entry: CliCatalogEntry, model_id: str) -> bool:
+    target = model_id.strip()
+    if not target:
+        return False
+    low = target.lower()
+    if entry.default_model and entry.default_model.lower() == low:
+        return True
+    for m in entry.models:
+        if m.model_id.lower() == low:
+            return True
+        if entry.binary == "omp" and "/" in target and m.model_id.lower().endswith("/" + low):
+            return True
+    return False
+
+
+class ModelStack:
+    """Declarative slot-to-model resolver backed by cached discovery, user config, and telemetry."""
+
+    def __init__(
+        self,
+        *,
+        catalog: CatalogSnapshot | None = None,
+        config: Mapping[str, Any] | None = None,
+        env: Mapping[str, str] | None = None,
+        run_cmd: Callable[..., Any] | None = None,
+        which: Callable[[str], str | None] | None = None,
+        catalog_file: Path | None = None,
+    ):
+        self._explicit_catalog = catalog
+        self._explicit_config = dict(config) if config is not None else None
+        self._env = os.environ if env is None else env
+        self._run_cmd = run_cmd
+        self._which = which
+        self._catalog_file = catalog_file
+
+    def _config(self) -> dict[str, Any]:
+        if self._explicit_config is not None:
+            return dict(self._explicit_config)
+        return load_user_config()
+
+    def _ms_config(self, cfg: Mapping[str, Any] | None = None) -> Mapping[str, Any]:
+        source = self._config() if cfg is None else cfg
+        raw = source.get("model_stack")
+        return raw if isinstance(raw, Mapping) else {}
+
+    def catalog(self, *, refresh: bool = False) -> CatalogSnapshot | None:
+        if refresh:
+            self._explicit_catalog = refresh_catalog(
+                path=self._catalog_file,
+                run_cmd=self._run_cmd,
+                which=self._which,
+                env=self._env,
+            )
+            return self._explicit_catalog
+        if self._explicit_catalog is not None:
+            return self._explicit_catalog
+        return load_catalog(path=self._catalog_file)
+
+    def rules(self) -> dict[str, SlotRule]:
+        merged: dict[str, SlotRule] = dict(DEFAULT_SLOT_RULES)
+        raw_slots = self._ms_config().get("slots")
+        if isinstance(raw_slots, Mapping):
+            for raw_name, override in raw_slots.items():
+                if not isinstance(override, Mapping):
+                    continue
+                name = canonical_slot(str(raw_name))
+                if not name:
+                    continue
+                base = merged.get(name)
+                payload = dict(override)
+                payload.setdefault("slot", name)
+                merged[name] = SlotRule.from_dict(payload, base=base)
+        return merged
+
+    def tiers(self) -> dict[str, tuple[str, ...]]:
+        merged = dict(INTENT_TIERS)
+        raw_tiers = self._ms_config().get("tiers")
+        if isinstance(raw_tiers, Mapping):
+            for tier_name, slots in raw_tiers.items():
+                if isinstance(slots, (list, tuple)):
+                    merged[str(tier_name).strip().lower()] = tuple(
+                        canonical_slot(str(s)) for s in slots if str(s).strip()
+                    )
+        return merged
+
+    def _resolve_explicit(self, raw_spec: str) -> ResolvedSlot:
+        prefix, _, model = raw_spec.strip().partition(":")
+        model = model.strip()
+        cli = _normalize_cli_name(prefix)
+        if cli in DEFAULT_SLOT_RULES:
+            rule = DEFAULT_SLOT_RULES[cli]
+            cli = rule.cli
+            tier = rule.tier
+            quota = rule.quota_bucket
+            default_fam = rule.family
+        else:
+            tier = "mid"
+            quota = _CLI_DEFAULT_QUOTAS.get(cli, cli)
+            default_fam = _CLI_DEFAULT_FAMILIES.get(cli, "unknown")
+
+        fam = detect_model_family(model)
+        if fam == "unknown" and cli in ("codex", "claude", "agy"):
+            fam = default_fam
+        if cli == "omp":
+            quota = _OMP_FAMILY_QUOTAS.get(fam, "omp")
+        warning = ""
+        if cli == "cursor-agent" and is_banned_cursor_model(model):
+            warning = f"Cursor model '{model}' matches blocked auto/composer policy"
+        return ResolvedSlot(
+            slot=raw_spec.strip(),
+            cli=cli,
+            tier=tier,
+            model_id=model,
+            effective_model=model,
+            model_family=fam,
+            quota_bucket=quota,
+            source="explicit",
+            score=1.0,
+            pinned=False,
+            warning=warning,
+            candidates_considered=1,
+        )
+
+    def resolve_slot(
+        self,
+        slot: str,
+        *,
+        telemetry: Mapping[str, RunnerTelemetryStats] | None = None,
+        refresh: bool = False,
+        unified_cursor: bool | None = None,
+    ) -> ResolvedSlot:
+        """Resolve a logical slot (or explicit `cli:model`) following full precedence rules."""
+        raw = (slot or "").strip()
+        if not raw:
+            raise ValueError("Slot name cannot be empty")
+        if ":" in raw:
+            return self._resolve_explicit(raw)
+
+        canon = canonical_slot(raw)
+        all_rules = self.rules()
+        if canon not in all_rules:
+            raise KeyError(f"Unknown model slot: {slot!r}")
+        rule = all_rules[canon]
+
+        cfg = self._config()
+        ms_cfg = self._ms_config(cfg)
+        cat = self.catalog(refresh=refresh)
+
+        if unified_cursor is not None:
+            use_unified = bool(unified_cursor)
+        elif cat is not None and (c_entry := cat.cli_entry("cursor-agent")) is not None:
+            use_unified = bool(c_entry.unified)
+        else:
+            use_unified = False
+
+        # Precedence 2: Legacy env vars (`HFLOW_CURSOR_*_JSON`, `HFLOW_AGY_MODEL`)
+        if rule.cli == "cursor-agent":
+            env_key = "HFLOW_CURSOR_UNIFIED_MODELS_JSON" if use_unified else "HFLOW_CURSOR_MODELS_JSON"
+            raw_env = str(self._env.get(env_key, "")).strip()
+            if raw_env:
+                try:
+                    parsed = json.loads(raw_env)
+                    if isinstance(parsed, Mapping):
+                        env_val = parsed.get(canon) or parsed.get(raw.lower())
+                        if isinstance(env_val, str) and env_val.strip():
+                            mid = env_val.strip()
+                            fam = detect_model_family(mid)
+                            return ResolvedSlot(
+                                slot=canon,
+                                cli=rule.cli,
+                                tier=rule.tier,
+                                model_id=mid,
+                                effective_model=mid,
+                                model_family=fam if fam != "unknown" else rule.family,
+                                quota_bucket=rule.quota_bucket,
+                                source="env",
+                                score=1.0,
+                                pinned=True,
+                            )
+                except ValueError:
+                    pass
+        elif rule.cli == "agy":
+            agy_env = str(self._env.get("HFLOW_AGY_MODEL", "")).strip()
+            if agy_env:
+                fam = detect_model_family(agy_env)
+                return ResolvedSlot(
+                    slot=canon,
+                    cli=rule.cli,
+                    tier=rule.tier,
+                    model_id=agy_env,
+                    effective_model=agy_env,
+                    model_family=fam if fam != "unknown" else rule.family,
+                    quota_bucket=rule.quota_bucket,
+                    source="env",
+                    score=1.0,
+                    pinned=True,
+                )
+
+        # Precedence 3: `model_stack.pins` (validated against catalog; stale pin warns & falls back unless strict_pin)
+        pin_warning = ""
+        pins = ms_cfg.get("pins")
+        if isinstance(pins, Mapping):
+            raw_pin = pins.get(canon) or pins.get(raw.lower())
+            if isinstance(raw_pin, str) and raw_pin.strip():
+                pin_id = raw_pin.strip()
+                cli_entry = cat.cli_entry(rule.cli) if cat is not None else None
+                can_validate = cli_entry is not None and cli_entry.ok and bool(cli_entry.models)
+                if not can_validate or _catalog_contains_model(cli_entry, pin_id):
+                    fam = detect_model_family(pin_id)
+                    return ResolvedSlot(
+                        slot=canon,
+                        cli=rule.cli,
+                        tier=rule.tier,
+                        model_id=pin_id,
+                        effective_model=pin_id,
+                        model_family=fam if fam != "unknown" else rule.family,
+                        quota_bucket=rule.quota_bucket,
+                        source="pin",
+                        score=1.0,
+                        pinned=True,
+                    )
+                strict_pin = bool(ms_cfg.get("strict_pin", False))
+                if strict_pin:
+                    fam = detect_model_family(pin_id)
+                    return ResolvedSlot(
+                        slot=canon,
+                        cli=rule.cli,
+                        tier=rule.tier,
+                        model_id=pin_id,
+                        effective_model=pin_id,
+                        model_family=fam if fam != "unknown" else rule.family,
+                        quota_bucket=rule.quota_bucket,
+                        source="pin",
+                        score=0.0,
+                        pinned=True,
+                        warning=(
+                            f"Pinned model '{pin_id}' for '{canon}' is absent from {rule.cli} catalog "
+                            "(kept because strict_pin=true)"
+                        ),
+                    )
+                pin_warning = (
+                    f"Pinned model '{pin_id}' for '{canon}' is absent from {rule.cli} catalog; "
+                    "falling back to adaptive selection"
+                )
+
+        # Precedence 4: Legacy `config.json` `cursor_models` / `cursor_unified_models`
+        if rule.cli == "cursor-agent":
+            legacy_key = "cursor_unified_models" if use_unified else "cursor_models"
+            legacy_map = cfg.get(legacy_key)
+            if isinstance(legacy_map, Mapping):
+                legacy_val = legacy_map.get(canon) or legacy_map.get(raw.lower())
+                if isinstance(legacy_val, str) and legacy_val.strip():
+                    mid = legacy_val.strip()
+                    fam = detect_model_family(mid)
+                    warn = pin_warning
+                    cli_entry = cat.cli_entry(rule.cli) if cat is not None else None
+                    if cli_entry is not None and cli_entry.ok and cli_entry.models and not _catalog_contains_model(cli_entry, mid):
+                        miss_msg = f"Legacy config model '{mid}' for '{canon}' is absent from {rule.cli} catalog"
+                        warn = f"{warn}; {miss_msg}" if warn else miss_msg
+                    return ResolvedSlot(
+                        slot=canon,
+                        cli=rule.cli,
+                        tier=rule.tier,
+                        model_id=mid,
+                        effective_model=mid,
+                        model_family=fam if fam != "unknown" else rule.family,
+                        quota_bucket=rule.quota_bucket,
+                        source="legacy_config",
+                        score=1.0,
+                        pinned=True,
+                        warning=warn,
+                    )
+
+        # Precedence 5: `prefer_native` slots omit `--model` and track discovered native default
+        if rule.prefer_native:
+            cli_models = cat.models_for(rule.cli) if cat is not None else []
+            native_default = cat.default_model_for(rule.cli) if cat is not None else ""
+            fam = detect_model_family(native_default) if native_default else rule.family
+            if fam == "unknown":
+                fam = rule.family
+            stat = _lookup_model_telemetry(telemetry, rule.cli, native_default) if native_default else None
+            score = round(stat.reliability, 2) if (stat is not None and stat.total >= 3) else DEFAULT_RELIABILITY_PRIOR
+            warn = pin_warning
+            if _is_stat_degraded(stat):
+                deg_msg = f"Native default '{native_default}' for '{canon}' is empirically degraded"
+                warn = f"{warn}; {deg_msg}" if warn else deg_msg
+            return ResolvedSlot(
+                slot=canon,
+                cli=rule.cli,
+                tier=rule.tier,
+                model_id="",
+                effective_model=native_default,
+                model_family=fam,
+                quota_bucket=rule.quota_bucket,
+                source="native",
+                score=score,
+                pinned=False,
+                warning=warn,
+                candidates_considered=len(cli_models),
+            )
+
+        # Precedence 6: Live/cached catalog rule engine
+        if cat is not None:
+            cli_models = cat.models_for(rule.cli)
+            if cli_models:
+                raw_prio = ms_cfg.get("provider_priority")
+                cli_prio: tuple[str, ...] = ()
+                if isinstance(raw_prio, Mapping):
+                    p_val = raw_prio.get(rule.cli)
+                    if isinstance(p_val, (list, tuple)):
+                        cli_prio = tuple(str(x) for x in p_val if str(x).strip())
+                raw_gex = ms_cfg.get("global_exclude_patterns")
+                global_excludes = (
+                    tuple(str(x) for x in raw_gex if str(x).strip())
+                    if isinstance(raw_gex, (list, tuple))
+                    else ()
+                )
+                ranked = rank_candidates(
+                    rule,
+                    cli_models,
+                    telemetry=telemetry,
+                    provider_priority=cli_prio,
+                    global_exclude_patterns=global_excludes,
+                )
+                if ranked:
+                    best_key, best = ranked[0]
+                    warn = pin_warning
+                    if best_key[1] == 0:
+                        deg_msg = f"All matching candidates for '{canon}' are empirically degraded"
+                        warn = f"{warn}; {deg_msg}" if warn else deg_msg
+                    fam = best.family if best.family != "unknown" else rule.family
+                    return ResolvedSlot(
+                        slot=canon,
+                        cli=rule.cli,
+                        tier=rule.tier,
+                        model_id=best.model_id,
+                        effective_model=best.model_id,
+                        model_family=fam,
+                        quota_bucket=rule.quota_bucket,
+                        source="catalog",
+                        score=float(best_key[7]),
+                        pinned=False,
+                        warning=warn,
+                        candidates_considered=len(ranked),
+                        runners_up=tuple(m.model_id for _, m in ranked[1:4]),
+                    )
+
+        # Precedence 7: Static fallback model
+        fb = rule.fallback_model or FALLBACK_SLOT_MODELS.get(canon, "")
+        fam = detect_model_family(fb) if fb else rule.family
+        if fam == "unknown":
+            fam = rule.family
+        return ResolvedSlot(
+            slot=canon,
+            cli=rule.cli,
+            tier=rule.tier,
+            model_id=fb,
+            effective_model=fb,
+            model_family=fam,
+            quota_bucket=rule.quota_bucket,
+            source="fallback",
+            score=0.0,
+            pinned=False,
+            warning=pin_warning,
+            candidates_considered=0,
+        )
+
+    def resolve_all(
+        self,
+        *,
+        cli: str | None = None,
+        tier: str | None = None,
+        telemetry: Mapping[str, RunnerTelemetryStats] | None = None,
+        refresh: bool = False,
+        unified_cursor: bool | None = None,
+    ) -> list[ResolvedSlot]:
+        """Resolve all configured slots, optionally filtered by CLI or intent tier."""
+        if refresh:
+            self.catalog(refresh=True)
+        all_rules = self.rules()
+        if tier is not None:
+            tier_low = tier.strip().lower()
+            tier_map = self.tiers()
+            if tier_low in tier_map:
+                slot_names = [s for s in tier_map[tier_low] if s in all_rules]
+            else:
+                slot_names = [name for name, rule in all_rules.items() if rule.tier.lower() == tier_low]
+            if tier_low == "audit":
+                cat = self.catalog(refresh=False)
+                is_unified = (
+                    bool(unified_cursor)
+                    if unified_cursor is not None
+                    else bool(cat and (ce := cat.cli_entry("cursor-agent")) and ce.unified)
+                )
+                slot_names = [
+                    s
+                    for s in slot_names
+                    if all_rules[s].readonly_capable and not (is_unified and all_rules[s].cli == "cursor-agent")
+                ]
+        else:
+            slot_names = list(all_rules.keys())
+
+        if cli is not None:
+            norm_cli = _normalize_cli_name(cli)
+            slot_names = [s for s in slot_names if _normalize_cli_name(all_rules[s].cli) == norm_cli]
+
+        return [
+            self.resolve_slot(
+                name,
+                telemetry=telemetry,
+                refresh=False,
+                unified_cursor=unified_cursor,
+            )
+            for name in slot_names
+        ]
+
+
+# ---------------------------------------------------------------------------
+# Atomic Pin / Unpin Config Helpers
+# ---------------------------------------------------------------------------
+
+
+def _load_config_dict(path: Path) -> dict[str, Any]:
+    try:
+        raw = json.loads(path.read_text(encoding="utf-8"))
+        return raw if isinstance(raw, dict) else {}
+    except (OSError, ValueError):
+        return {}
+
+
+def pin_slot(
+    slot: str,
+    model_id: str,
+    *,
+    force: bool = False,
+    catalog: CatalogSnapshot | None = None,
+    config_path: Path | None = None,
+) -> dict[str, Any]:
+    """Atomically pin a logical slot to a specific model_id in `$HFLOW_HOME/config.json`."""
+    canon = canonical_slot(slot)
+    mid = strip_ansi_and_invisibles(model_id).strip()
+    if not mid:
+        raise ValueError("model_id must be non-empty")
+
+    cfg_path = user_config_path() if config_path is None else Path(config_path)
+    cfg = _load_config_dict(cfg_path)
+    stack = ModelStack(catalog=catalog, config=cfg)
+    rules = stack.rules()
+    if canon not in rules:
+        raise ValueError(f"Unknown model slot: {slot!r}. Known slots: {', '.join(rules)}")
+    rule = rules[canon]
+
+    if rule.cli == "cursor-agent" and is_banned_cursor_model(mid) and not force:
+        raise ValueError(
+            f"Cursor model '{mid}' is blocked by policy (auto/composer); pass force=True to override"
+        )
+
+    cat = catalog if catalog is not None else load_catalog()
+    warning = ""
+    if cat is not None:
+        cli_entry = cat.cli_entry(rule.cli)
+        if cli_entry is not None and cli_entry.ok and cli_entry.models:
+            if not _catalog_contains_model(cli_entry, mid):
+                msg = f"Model '{mid}' not found in {rule.cli} catalog"
+                if not force:
+                    raise ValueError(f"{msg} (pass force=True to pin anyway)")
+                warning = f"{msg} (pinned due to force=True)"
+
+    ms_section = cfg.get("model_stack")
+    if not isinstance(ms_section, dict):
+        ms_section = {}
+        cfg["model_stack"] = ms_section
+    pins = ms_section.get("pins")
+    if not isinstance(pins, dict):
+        pins = {}
+        ms_section["pins"] = pins
+
+    previous = pins.get(canon)
+    pins[canon] = mid
+    _atomic_write_json(cfg_path, cfg)
+    return {
+        "slot": canon,
+        "cli": rule.cli,
+        "model_id": mid,
+        "previous": previous,
+        "config_path": str(cfg_path),
+        "warning": warning,
+    }
+
+
+def unpin_slot(slot: str, *, config_path: Path | None = None) -> dict[str, Any]:
+    """Atomically remove a slot pin from `$HFLOW_HOME/config.json`."""
+    canon = canonical_slot(slot)
+    raw_low = (slot or "").strip().lower()
+    cfg_path = user_config_path() if config_path is None else Path(config_path)
+    cfg = _load_config_dict(cfg_path)
+
+    removed: str | None = None
+    ms_section = cfg.get("model_stack")
+    if isinstance(ms_section, dict) and isinstance(ms_section.get("pins"), dict):
+        pins = ms_section["pins"]
+        if canon in pins:
+            removed = str(pins.pop(canon))
+        if raw_low != canon and raw_low in pins:
+            alt = str(pins.pop(raw_low))
+            if removed is None:
+                removed = alt
+        if removed is not None:
+            _atomic_write_json(cfg_path, cfg)
+
+    return {
+        "slot": canon,
+        "removed": removed,
+        "was_pinned": removed is not None,
+        "config_path": str(cfg_path),
+    }
+
+
+# ---------------------------------------------------------------------------
+# Catalog Querying, Resolution Diffs, Diagnostics & Table Formatting
+# ---------------------------------------------------------------------------
+
+
+def list_catalog_models(
+    catalog: CatalogSnapshot | None,
+    *,
+    cli: str | None = None,
+    family: str | None = None,
+    filter_kw: str | None = None,
+) -> list[DiscoveredModel]:
+    """Filter discovered models across CLIs by cli, family, and substring keyword."""
+    if catalog is None:
+        return []
+    models = catalog.models_for(cli) if cli else catalog.all_models()
+    fam_low = (family or "").strip().lower()
+    kw_low = (filter_kw or "").strip().lower()
+    out: list[DiscoveredModel] = []
+    for m in models:
+        if fam_low and m.family.lower() != fam_low:
+            continue
+        if kw_low and kw_low not in m.model_id.lower() and kw_low not in m.display_name.lower():
+            continue
+        out.append(m)
+    return out
+
+
+def diff_resolutions(
+    before: Sequence[ResolvedSlot] | Mapping[str, ResolvedSlot],
+    after: Sequence[ResolvedSlot] | Mapping[str, ResolvedSlot],
+    *,
+    include_source_changes: bool = False,
+) -> list[dict[str, Any]]:
+    """Compute slot-level model diffs between two resolution snapshots (for `hflow models refresh`)."""
+    before_map = dict(before) if isinstance(before, Mapping) else {s.slot: s for s in before}
+    after_map = dict(after) if isinstance(after, Mapping) else {s.slot: s for s in after}
+
+    ordered_keys = list(dict.fromkeys([*before_map.keys(), *after_map.keys()]))
+    diffs: list[dict[str, Any]] = []
+    for key in ordered_keys:
+        b = before_map.get(key)
+        a = after_map.get(key)
+        old_model = (b.effective_model or b.model_id) if b is not None else ""
+        new_model = (a.effective_model or a.model_id) if a is not None else ""
+        old_src = b.source if b is not None else ""
+        new_src = a.source if a is not None else ""
+        model_changed = old_model != new_model
+        source_changed = old_src != new_src
+        if model_changed or (include_source_changes and source_changed):
+            diffs.append(
+                {
+                    "slot": key,
+                    "cli": a.cli if a is not None else (b.cli if b is not None else ""),
+                    "old_model": old_model,
+                    "new_model": new_model,
+                    "old_source": old_src,
+                    "new_source": new_src,
+                    "model_changed": model_changed,
+                }
+            )
+    return diffs
+
+
+def diagnose_stack(
+    stack: ModelStack,
+    *,
+    telemetry: Mapping[str, RunnerTelemetryStats] | None = None,
+    refresh: bool = False,
+) -> dict[str, Any]:
+    """Inspect CLI discovery health, slot resolutions, pin warnings, and cross-family coverage."""
+    cat = stack.catalog(refresh=refresh)
+    baseline = {r.slot: r for r in stack.resolve_all(telemetry=None, refresh=False)}
+    resolved = stack.resolve_all(telemetry=telemetry, refresh=False)
+    cli_status = {
+        name: {
+            "ok": entry.ok,
+            "version": entry.version,
+            "unified": entry.unified,
+            "model_count": len(entry.models),
+            "default_model": entry.default_model,
+            "error": entry.error,
+        }
+        for name, entry in (cat.clis.items() if cat is not None else ())
+    }
+    degraded_slots: list[str] = []
+    adapted_slots: list[dict[str, str]] = []
+    pin_warnings: list[dict[str, str]] = []
+    for r in resolved:
+        if r.warning:
+            pin_warnings.append({"slot": r.slot, "warning": r.warning})
+        base_r = baseline.get(r.slot)
+        if base_r is not None:
+            old_m = base_r.effective_model or base_r.model_id
+            new_m = r.effective_model or r.model_id
+            if old_m != new_m:
+                adapted_slots.append(
+                    {
+                        "slot": r.slot,
+                        "from": old_m,
+                        "to": new_m,
+                        "reason": "empirical_degradation",
+                    }
+                )
+        target_id = r.effective_model or r.model_id
+        stat = _lookup_model_telemetry(telemetry, r.cli, target_id) if target_id else None
+        if _is_stat_degraded(stat) or (telemetry and _is_stat_degraded(telemetry.get(r.slot))):
+            degraded_slots.append(r.slot)
+
+    degraded_models = sorted(
+        key for key, stat in (telemetry.items() if telemetry else ()) if _is_stat_degraded(stat)
+    )
+
+    usable_clis = {name for name, st in cli_status.items() if st["ok"]}
+    race_families = sorted(
+        {
+            r.model_family
+            for r in resolved
+            if r.model_family != "unknown" and (not cli_status or r.cli in usable_clis)
+        }
+    )
+    audit_resolved = stack.resolve_all(tier="audit", telemetry=telemetry, refresh=False)
+    audit_families = sorted(
+        {
+            r.model_family
+            for r in audit_resolved
+            if r.model_family != "unknown" and (not cli_status or r.cli in usable_clis)
+        }
+    )
+    return {
+        "catalog_present": cat is not None,
+        "catalog_updated_at": cat.updated_at if cat is not None else "",
+        "catalog_expired": cat.is_expired() if cat is not None else True,
+        "clis": cli_status,
+        "slots": [r.to_dict() for r in resolved],
+        "adapted_slots": adapted_slots,
+        "pin_warnings": pin_warnings,
+        "degraded_slots": degraded_slots,
+        "degraded_models": degraded_models,
+        "race_families": race_families,
+        "audit_families": audit_families,
+        "heterogeneous_race_ready": len(race_families) >= 2,
+        "heterogeneous_audit_ready": len(audit_families) >= 2,
+    }
+
+
+def _render_table(headers: Sequence[str], rows: Sequence[Sequence[str]]) -> str:
+    widths = [len(h) for h in headers]
+    for row in rows:
+        for idx, cell in enumerate(row):
+            if idx < len(widths):
+                widths[idx] = max(widths[idx], len(cell))
+    sep = "  "
+    lines = [
+        sep.join(h.ljust(widths[i]) for i, h in enumerate(headers)).rstrip(),
+        sep.join("-" * widths[i] for i in range(len(headers))).rstrip(),
+    ]
+    for row in rows:
+        lines.append(sep.join(row[i].ljust(widths[i]) for i in range(len(headers))).rstrip())
+    return "\n".join(lines)
+
+
+def format_slots_table(
+    slots: Sequence[ResolvedSlot],
+    *,
+    telemetry: Mapping[str, RunnerTelemetryStats] | None = None,
+    verbose: bool = False,
+    catalog: CatalogSnapshot | None = None,
+) -> str:
+    """Format resolved slots into an aligned table matching `hflow models show`."""
+    headers = ("SLOT", "TIER", "CLI", "RESOLVED MODEL", "FAMILY", "SOURCE", "RELIABILITY")
+    rows: list[list[str]] = []
+    for s in slots:
+        display_model = s.effective_model or s.model_id or "(native)"
+        stat = _lookup_model_telemetry(telemetry, s.cli, s.effective_model or s.model_id)
+        if stat is None and telemetry:
+            stat = telemetry.get(s.slot)
+        if stat is not None and stat.total > 0:
+            rel_txt = f"{stat.reliability:.2f} (n={stat.total})"
+            if _is_stat_degraded(stat):
+                rel_txt += " [DEGRADED]"
+        else:
+            rel_txt = "-"
+        rows.append([s.slot, s.tier, s.cli, display_model, s.model_family, s.source, rel_txt])
+
+    out = [_render_table(headers, rows)]
+    if verbose:
+        if catalog is not None:
+            age = int(catalog.age_secs()) if catalog.updated_at_epoch() is not None else -1
+            status = "expired" if catalog.is_expired() else "fresh"
+            out.append(
+                f"\nCatalog: updated_at={catalog.updated_at or 'unknown'} "
+                f"age={age}s ttl={catalog.ttl_secs}s ({status})"
+            )
+        else:
+            out.append("\nCatalog: none (using static fallbacks / native defaults)")
+        for s in slots:
+            details: list[str] = [f"candidates={s.candidates_considered}"]
+            if s.runners_up:
+                details.append("runners_up=" + ", ".join(s.runners_up[:3]))
+            if s.warning:
+                details.append(f"warning={s.warning}")
+            out.append(f"  - {s.slot}: " + " | ".join(details))
+    return "\n".join(out)
+
+
+def format_stats_table(
+    stats: Mapping[str, RunnerTelemetryStats] | Sequence[RunnerTelemetryStats],
+    *,
+    group_by: str = "runner",
+) -> str:
+    """Format empirical runner/model/family telemetry into an aligned table."""
+    items = list(stats.values()) if isinstance(stats, Mapping) else list(stats)
+    if not items:
+        return "(no telemetry samples recorded)"
+
+    items.sort(key=lambda s: (_is_stat_degraded(s), -s.reliability, -s.total, s.key))
+    key_header = group_by.upper() if group_by else "KEY"
+    headers = (
+        key_header,
+        "FAMILY",
+        "SAMPLES",
+        "OK%",
+        "VERIFY%",
+        "AVG(s)",
+        "RELIABILITY",
+        "STATUS",
+        "TOP FAILURE",
+    )
+    rows: list[list[str]] = []
+    for s in items:
+        ok_pct = f"{(100.0 * s.ok_count / s.total):.0f}%" if s.total else "-"
+        ver_pct = f"{(100.0 * s.verify_pass_count / s.verify_total):.0f}%" if s.verify_total else "-"
+        if _is_stat_degraded(s):
+            status = "DEGRADED"
+        elif s.total < 3:
+            status = "NEW"
+        else:
+            status = "OK"
+        rows.append(
+            [
+                s.key,
+                s.model_family,
+                str(s.total),
+                ok_pct,
+                ver_pct,
+                f"{s.avg_duration_secs:.1f}",
+                f"{s.reliability:.2f}",
+                status,
+                s.top_failure_domain or "-",
+            ]
+        )
+    return _render_table(headers, rows)
+
+
+def format_catalog_table(models: Sequence[DiscoveredModel]) -> str:
+    """Format a flat list of discovered models for `hflow models list`."""
+    if not models:
+        return "(no models matched)"
+    headers = ("CLI", "MODEL ID", "FAMILY", "VERSION", "EFFORT", "FLAGS", "CONTEXT")
+    rows: list[list[str]] = []
+    for m in models:
+        ver_str = ".".join(str(x) for x in m.version) if any(m.version) else "-"
+        flags: list[str] = []
+        if m.is_default:
+            flags.append("default")
+        if m.thinking:
+            flags.append("thinking")
+        if m.fast:
+            flags.append("fast")
+        if m.no_zdr:
+            flags.append("no-zdr")
+        if m.context_tokens:
+            if m.context_tokens >= 1_000_000:
+                ctx_str = f"{m.context_tokens / 1_000_000:.1f}M".replace(".0M", "M")
+            elif m.context_tokens >= 1_000:
+                ctx_str = f"{m.context_tokens // 1_000}K"
+            else:
+                ctx_str = str(m.context_tokens)
+        else:
+            ctx_str = "-"
+        rows.append(
+            [
+                m.cli,
+                m.model_id,
+                m.family,
+                ver_str,
+                m.effort or "-",
+                ",".join(flags) or "-",
+                ctx_str,
+            ]
+        )
+    return _render_table(headers, rows)
+
+
+__all__ = [
+    "CATALOG_SCHEMA_VERSION",
+    "CLAUDE_ROLLING_ALIASES",
+    "CLI_DEFAULT_TIMEOUTS",
+    "CURSOR_BANNED_PATTERNS",
+    "DEFAULT_CATALOG_TTL_SECS",
+    "DEFAULT_EXCLUDE_PATTERNS",
+    "DEFAULT_RELIABILITY_PRIOR",
+    "DEFAULT_SLOT_RULES",
+    "FALLBACK_SLOT_MODELS",
+    "INTENT_TIERS",
+    "SLOT_ALIASES",
+    "SUPPORTED_CLIS",
+    "CatalogSnapshot",
+    "CliCatalogEntry",
+    "DiscoveredModel",
+    "ModelStack",
+    "ResolvedSlot",
+    "SlotRule",
+    "canonical_slot",
+    "catalog_path",
+    "detect_model_family",
+    "diagnose_stack",
+    "diff_resolutions",
+    "discover_all_clis",
+    "discover_claude_config",
+    "discover_cli",
+    "discover_codex_config",
+    "extract_version",
+    "format_catalog_table",
+    "format_slots_table",
+    "format_stats_table",
+    "is_banned_cursor_model",
+    "list_catalog_models",
+    "load_catalog",
+    "parse_agy_models",
+    "parse_cursor_models",
+    "parse_grok_models",
+    "parse_model_attributes",
+    "parse_omp_models",
+    "pin_slot",
+    "rank_candidates",
+    "refresh_catalog",
+    "save_catalog",
+    "strip_ansi_and_invisibles",
+    "unpin_slot",
+    "user_config_path",
+]

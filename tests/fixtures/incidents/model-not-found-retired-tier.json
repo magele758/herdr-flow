@@ -1,0 +1,13 @@
+{
+  "binary": "cursor-agent",
+  "category": "model_not_found",
+  "cli_version": "2026.12.01",
+  "excerpt_redacted": "Error: Model 'claude-opus-4-0-high' is not available or does not exist; run --list-models to inspect available models.",
+  "expected_category": "model_not_found",
+  "expected_detector": "detect_fatal_startup_error",
+  "expected_domain": "model_not_found",
+  "fingerprint": "cursor-retired-tier-model",
+  "incident_id": "inc-seed-retired-tier",
+  "runner_id": "cursor-high",
+  "schema_version": 1
+}

@@ -1,0 +1,12 @@
+{
+  "place": "none",
+  "title": "Herdr Flow",
+  "palette": [
+    {
+      "title": "Herdr Flow",
+      "command": "tab.new",
+      "args": { "mod": "hflow-graph", "name": "Herdr Flow" },
+      "words": "hflow graph pipe dag run batch"
+    }
+  ]
+}

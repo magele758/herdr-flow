@@ -1,0 +1,305 @@
+"""Regression tests for automatic sub coding-agent cleanup across all exit paths and cross-process closeout."""
+
+from __future__ import annotations
+
+from dataclasses import replace
+import io
+import json
+from pathlib import Path
+import subprocess
+import tempfile
+import unittest
+from unittest.mock import patch
+
+from hflow import cli, v1_driver
+from hflow.comms import EventComms
+from hflow.contracts import (
+    CloseoutPolicy, CloseoutResult, EventEmitter, ExecutionSpec, QaPolicy, VerifyResult, WorkerIdentity,
+)
+from hflow.executor import HerdrFleetWorkerExecutor
+from hflow.formations import FormationOrchestrator, WorkerTask
+from hflow.ledger import Ledger
+from hflow.memory import SharedMemory, materialize_worktree
+from hflow.resources import ResourceManager
+
+
+def _git(repo: Path, *args: str) -> str:
+    return subprocess.run(
+        ["git", "-C", str(repo), *args], check=True, capture_output=True, text=True,
+    ).stdout.strip()
+
+
+def _init_repo(root: Path, name: str = "repo") -> tuple[Path, str]:
+    repo = root / name
+    repo.mkdir(parents=True, exist_ok=True)
+    _git(repo, "init", "-qb", "main")
+    _git(repo, "config", "user.name", "Cleanup Test")
+    _git(repo, "config", "user.email", "cleanup@localhost")
+    (repo / "README.md").write_text("base\n", encoding="utf-8")
+    _git(repo, "add", "README.md")
+    _git(repo, "commit", "-qm", "base")
+    return repo, _git(repo, "rev-parse", "HEAD")
+
+
+class TrackingExecutor:
+    available_runners = ["codex", "claude", "agy"]
+
+    def __init__(self, root: Path):
+        self.root = root
+        self.spawns: list[WorkerTask] = []
+        self.cleaned_handles: list[tuple[str, bool]] = []
+        self.cleanup_workers_calls: list[bool] = []
+        self.cleanup_calls = 0
+        self.on_wait = None
+        self.on_audit = None
+
+    def spawn_worker(self, task: WorkerTask):
+        self.spawns.append(task)
+        return {"task": task, "name": task.name, "work_dir": task.work_dir, "tid": f"t-{len(self.spawns)}"}
+
+    def wait_worker(self, handle):
+        task = handle["task"]
+        if self.on_wait is not None:
+            result = self.on_wait(task)
+            if result is not None:
+                return result
+        target = Path(task.work_dir) / f"{task.name}.txt"
+        target.write_text(f"{task.name}\n", encoding="utf-8")
+        _git(Path(task.work_dir), "add", "--", target.name)
+        _git(Path(task.work_dir), "commit", "-qm", f"add {task.name}")
+        return {"returncode": 0, "summary": f"{task.name} done"}
+
+    def send_fix(self, handle, round_idx, defects, feedback_text):
+        return handle
+
+    def send_message(self, handle, text):
+        return False
+
+    def run_verify(self, command, work_dir, *, subject_sha=""):
+        return VerifyResult("test", command, subject_sha, "pass", exit_code=0)
+
+    def run_audit(self, work_dir, runner, *, depth, subject_sha="", criteria=None, readonly=True):
+        if self.on_audit is not None:
+            return self.on_audit(work_dir, runner, subject_sha)
+        return {"passed": True, "decision": "pass", "summary": "ok"}
+
+    def create_worktree(self, repo_path, branch, *, source_dir, base_sha=""):
+        path = materialize_worktree(repo_path, branch, base_sha, self.root / branch)
+        return str(path)
+
+    def merge_branch(self, branch, work_dir):
+        _git(Path(work_dir), "merge", "--no-ff", "--no-edit", branch)
+        return {"ok": True}
+
+    def read_checkpoint(self, path):
+        return json.loads(Path(path).read_text(encoding="utf-8"))
+
+    def cleanup_worker(self, handle, *, prune_empty_worktree=False):
+        self.cleaned_handles.append((handle["name"], prune_empty_worktree))
+        return {"ok": True, "errors": []}
+
+    def cleanup_workers(self, *, prune_empty_worktrees=False):
+        self.cleanup_workers_calls.append(prune_empty_worktrees)
+        return {"ok": True, "errors": []}
+
+    def cleanup(self):
+        self.cleanup_calls += 1
+        return {"ok": True, "errors": []}
+
+
+class WorkerCleanupLifecycleTests(unittest.TestCase):
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory(prefix="test-hflow-cleanup-")
+        self.addCleanup(self._tmp.cleanup)
+        self.root = Path(self._tmp.name).resolve()
+        self.repo, self.base = _init_repo(self.root)
+        self.ledger = Ledger(self.root / "ledger.db", runs_root=self.root / "runs")
+        self.executor = TrackingExecutor(self.root)
+
+    def _orchestrator(self, spec: ExecutionSpec) -> FormationOrchestrator:
+        emitter = EventEmitter(json_mode=True, stream=io.StringIO())
+        comms = EventComms(self.ledger, emitter)
+        memory = SharedMemory(self.ledger, comms)
+        resources = ResourceManager(self.ledger)
+        return FormationOrchestrator(
+            spec, self.executor, emitter=emitter,
+            ledger=self.ledger, comms=comms, memory=memory, resources=resources,
+        )
+
+    def test_manual_closeout_closes_worker_terminals_without_deleting_worktrees(self):
+        spec = ExecutionSpec(
+            "solo-manual", "demo", str(self.repo), "Manual solo", "desc",
+            formation="solo", verify_command="check", isolation="worktree",
+            qa_policy=QaPolicy(skip_audit=True),
+            closeout_policy=CloseoutPolicy(mode="manual"),
+            target_branch="main",
+        )
+        result = self._orchestrator(spec).execute()
+        self.assertEqual(result["status"], "awaiting_closeout")
+        self.assertEqual(self.executor.cleanup_calls, 0)
+        self.assertEqual(self.executor.cleanup_workers_calls, [True])
+
+    def test_race_no_best_and_failed_candidate_clean_up_all_worker_terminals(self):
+        def on_wait(task: WorkerTask):
+            if task.name == "candidate-3":
+                return {"ok": False, "status": "BLOCKED", "error": "Worker failed (BLOCKED)"}
+            return None
+
+        self.executor.on_wait = on_wait
+        self.executor.on_audit = lambda *_args: {"passed": False, "decision": "fail", "summary": "needs work"}
+        spec = ExecutionSpec(
+            "race-nobest", "demo", str(self.repo), "Race", "desc",
+            formation="race", verify_command="check", isolation="worktree",
+            runners=["codex", "claude", "agy"],
+            hypotheses=[{"hypothesis": "A"}, {"hypothesis": "B"}, {"hypothesis": "C"}],
+            closeout_policy=CloseoutPolicy(mode="manual"),
+            target_branch="main",
+        )
+        result = self._orchestrator(spec).execute()
+        self.assertEqual(result["outcome"], "no_best")
+        self.assertEqual(self.executor.cleanup_calls, 0)
+        self.assertEqual(self.executor.cleanup_workers_calls, [True])
+        cleaned_map = dict(self.executor.cleaned_handles)
+        self.assertEqual(cleaned_map.get("candidate-3"), True)
+        self.assertEqual(cleaned_map.get("candidate-1"), False)
+        self.assertEqual(cleaned_map.get("candidate-2"), False)
+
+    def test_unhandled_exception_still_runs_cleanup_workers(self):
+        def boom(_task: WorkerTask):
+            raise RuntimeError("unexpected crash")
+
+        self.executor.spawn_worker = boom
+        spec = ExecutionSpec(
+            "boom", "demo", str(self.repo), "Crash", "desc",
+            formation="solo", verify_command="check",
+            qa_policy=QaPolicy(skip_audit=True), target_branch="main",
+        )
+        # _run_worker catches RuntimeError into attempt.error, so execute returns failed and cleans up.
+        result = self._orchestrator(spec).execute()
+        self.assertFalse(result["ok"])
+        self.assertEqual(self.executor.cleanup_workers_calls, [True])
+
+    def test_executor_cleanup_workers_closes_panes_and_prunes_only_empty_worktrees(self):
+        spec = ExecutionSpec("exec-test", "demo", str(self.repo), "Exec", "desc", formation="race")
+        executor = HerdrFleetWorkerExecutor(spec, ledger=self.ledger)
+
+        empty_wt = executor.create_worktree(str(self.repo), "hf-empty-1", source_dir=str(self.repo), base_sha=self.base)
+        dirty_wt = executor.create_worktree(str(self.repo), "hf-kept-1", source_dir=str(self.repo), base_sha=self.base)
+        (Path(dirty_wt) / "DESIGN.md").write_text("design content\n", encoding="utf-8")
+        _git(Path(dirty_wt), "add", "DESIGN.md")
+        _git(Path(dirty_wt), "commit", "-qm", "design")
+
+        batch_empty = executor._temp_dir()
+        batch_kept = executor._temp_dir()
+        id1 = WorkerIdentity(True, "run-1", "task-1", "att-1", "candidate-1", "candidate")
+        id2 = WorkerIdentity(True, "run-1", "task-1", "att-2", "candidate-2", "candidate")
+        h1 = {
+            "task": WorkerTask("candidate-1", "grok", empty_wt, branch="hf-empty-1", role="candidate"),
+            "identity": id1, "tid": "t1k1", "work_dir": empty_wt, "batch_dir": batch_empty,
+        }
+        h2 = {
+            "task": WorkerTask("candidate-2", "codex", dirty_wt, branch="hf-kept-1", role="candidate"),
+            "identity": id2, "tid": "t1k2", "work_dir": dirty_wt, "batch_dir": batch_kept,
+        }
+        executor._workers.extend([h1, h2])
+
+        closed_tids: list[str] = []
+        with patch.object(v1_driver, "close_worker_window_and_terminal", side_effect=lambda _g, w: closed_tids.append(w["tid"])):
+            res = executor.cleanup_workers(prune_empty_worktrees=True)
+
+        self.assertTrue(res["ok"], res)
+        self.assertEqual(set(closed_tids), {"t1k1", "t1k2"})
+        self.assertEqual(executor._workers, [])
+        self.assertFalse(Path(empty_wt).exists())
+        self.assertFalse(batch_empty.exists())
+        self.assertFalse(batch_kept.exists())
+        self.assertTrue(Path(dirty_wt).exists())
+        branches = _git(self.repo, "branch", "--list").splitlines()
+        self.assertFalse(any("hf-empty-1" in b for b in branches))
+        self.assertTrue(any("hf-kept-1" in b for b in branches))
+        # Final cleanup removes preserved worktree cleanly.
+        self.assertTrue(executor.cleanup()["ok"])
+        self.assertFalse(Path(dirty_wt).exists())
+
+    def test_close_terminal_by_id_protects_caller_and_closes_worker_pane_or_tab(self):
+        ls_split = {
+            "spaces": [{
+                "id": "sp1",
+                "tabs": [{
+                    "id": "tb1",
+                    "terminals": [
+                        {"pane": "p-caller", "terminal": "t-caller"},
+                        {"pane": "p-worker", "terminal": "t-worker"},
+                    ],
+                }, {
+                    "id": "tb-solo",
+                    "terminals": [
+                        {"pane": "p-tab-worker", "terminal": "t-tab-worker"},
+                    ],
+                }],
+            }],
+        }
+        app_calls: list[tuple[str, dict]] = []
+        cmd_calls: list[list[str]] = []
+        with patch.object(v1_driver, "herdr_app_ls", return_value=ls_split), \
+                patch.object(v1_driver, "herdr_app_do", side_effect=lambda op, payload: app_calls.append((op, payload))), \
+                patch.object(v1_driver, "run_cmd", side_effect=lambda cmd, **_kw: cmd_calls.append(cmd)), \
+                patch.object(v1_driver, "hc_bin", return_value="hc"):
+            # Refuses to close caller itself.
+            self.assertFalse(v1_driver.close_terminal_by_id("t-caller", caller_tid="t-caller"))
+            self.assertEqual(app_calls, [])
+            self.assertEqual(cmd_calls, [])
+
+            # Closes split pane in caller's tab without closing the tab.
+            self.assertTrue(v1_driver.close_terminal_by_id("t-worker", caller_tid="t-caller"))
+            self.assertEqual(app_calls[-1], ("pane.close", {"pane": "p-worker"}))
+            self.assertEqual(cmd_calls[-2:], [["hc", "kill", "t-worker"], ["hc", "rm", "t-worker"]])
+
+            # Closes dedicated worker tab when term_cnt <= 1.
+            self.assertTrue(v1_driver.close_terminal_by_id("t-tab-worker", caller_tid="t-caller"))
+            self.assertEqual(app_calls[-1], ("tab.close", {"id": "tb-solo", "confirmed": True}))
+            self.assertEqual(cmd_calls[-2:], [["hc", "kill", "t-tab-worker"], ["hc", "rm", "t-tab-worker"]])
+
+    def test_cmd_closeout_passes_ledger_terminal_and_extra_worktree_cleanup(self):
+        wt_main = materialize_worktree(self.repo, "hf-main-1", self.base, self.root / "hflow-main" / "worktree")
+        wt_extra = materialize_worktree(self.repo, "hf-extra-1", self.base, self.root / "hflow-extra" / "worktree")
+        spec = ExecutionSpec("race-close", "demo", str(self.repo), "Race", "desc", formation="race")
+        run = self.ledger.create_run(spec, base_sha=self.base, target_ref="main", resolved_mode="race")
+        run_id = run["run_id"]
+        self.ledger.register_attempt(
+            run_id, "race-close", "att-1", runner="codex", host="local", role="candidate",
+            work_dir=str(wt_main), branch="hf-main-1", terminal_id="t1k2", status="completed",
+        )
+        self.ledger.register_attempt(
+            run_id, "race-close", "att-2", runner="claude", host="local", role="candidate",
+            work_dir=str(wt_extra), branch="hf-extra-1", terminal_id="t1k3", status="completed",
+        )
+        self.ledger.update_run_status(run_id, "awaiting_closeout", summary={
+            "work_dir": str(wt_main), "branch": "hf-main-1", "subject_sha": self.base,
+        })
+
+        captured: dict = {}
+
+        def fake_run_closeout(*args, **kwargs):
+            captured.update(kwargs)
+            if kwargs.get("apply") and kwargs.get("cleanup_terminals_fn"):
+                captured["cleanup_result"] = kwargs["cleanup_terminals_fn"]()
+            return CloseoutResult(True, "manual", "merged" if kwargs.get("apply") else "plan_ready")
+
+        closed_tids: list[str] = []
+        with patch.dict("os.environ", {"HFLOW_LEDGER_DB": str(self.root / "ledger.db"), "HFLOW_HOME": str(self.root)}), \
+                patch.object(cli, "run_closeout", side_effect=fake_run_closeout), \
+                patch.object(v1_driver, "close_terminal_by_id", side_effect=lambda tid: closed_tids.append(tid) or True), \
+                patch("sys.stdout", new=io.StringIO()):
+            rc = cli.main(["closeout", "--run", run_id, "--apply"])
+
+        self.assertEqual(rc, 0)
+        self.assertIsNotNone(captured.get("cleanup_terminals_fn"))
+        self.assertEqual(captured["cleanup_result"]["ok"], True)
+        self.assertEqual(closed_tids, ["t1k2", "t1k3"])
+        self.assertFalse(wt_extra.exists())
+        self.assertTrue(wt_main.exists())
+
+
+if __name__ == "__main__":
+    unittest.main()

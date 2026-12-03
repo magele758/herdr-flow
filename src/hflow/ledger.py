@@ -1,0 +1,949 @@
+"""L1/L2 authoritative SQLite store with run artifacts and an NDJSON export."""
+
+from __future__ import annotations
+
+from contextlib import closing, contextmanager
+from dataclasses import replace
+import json
+import os
+from pathlib import Path, PurePosixPath
+import posixpath
+import sqlite3
+import tempfile
+import time
+from typing import Any, Iterator
+
+from .contracts import (
+    ArtifactEntry,
+    ArtifactManifest,
+    AuditVerdict,
+    BoardTask,
+    Briefing,
+    EventEnvelope,
+    ExecutionSpec,
+    NextCheckpoint,
+    QuotaBucket,
+    RunnerHealth,
+    RunnerTelemetryStats,
+    TaskBoard,
+    VerifyResult,
+    WriteClaim,
+    default_ledger_path,
+    new_id,
+    sha256_bytes,
+    utc_now_iso,
+)
+
+
+_SCHEMA = """
+BEGIN IMMEDIATE;
+CREATE TABLE IF NOT EXISTS runs (
+    run_id TEXT PRIMARY KEY, request_id TEXT UNIQUE, spec_hash TEXT NOT NULL,
+    spec TEXT NOT NULL, repo_path TEXT NOT NULL, base_sha TEXT NOT NULL,
+    target_ref TEXT NOT NULL, resolved_mode TEXT NOT NULL, status TEXT NOT NULL,
+    summary TEXT NOT NULL, created_at TEXT NOT NULL, updated_at TEXT NOT NULL,
+    projected_seq INTEGER NOT NULL DEFAULT 0, projection_offset INTEGER NOT NULL DEFAULT 0
+);
+CREATE INDEX IF NOT EXISTS runs_by_repo ON runs(repo_path);
+CREATE TABLE IF NOT EXISTS events (
+    run_id TEXT NOT NULL REFERENCES runs(run_id), seq INTEGER NOT NULL, event_id TEXT NOT NULL,
+    type TEXT NOT NULL, task_id TEXT NOT NULL, recipient TEXT NOT NULL, subject_sha TEXT NOT NULL,
+    envelope TEXT NOT NULL, PRIMARY KEY (run_id, seq), UNIQUE (run_id, event_id)
+);
+CREATE TABLE IF NOT EXISTS boards (
+    run_id TEXT PRIMARY KEY REFERENCES runs(run_id),
+    revision INTEGER NOT NULL, schema_version INTEGER NOT NULL
+);
+CREATE TABLE IF NOT EXISTS board_tasks (
+    run_id TEXT NOT NULL REFERENCES boards(run_id), task_id TEXT NOT NULL,
+    position INTEGER NOT NULL, data TEXT NOT NULL, PRIMARY KEY (run_id, task_id)
+);
+CREATE TABLE IF NOT EXISTS attempts (
+    attempt_id TEXT PRIMARY KEY, run_id TEXT NOT NULL REFERENCES runs(run_id), task_id TEXT NOT NULL,
+    runner TEXT NOT NULL, role TEXT NOT NULL, host TEXT NOT NULL, work_dir TEXT NOT NULL,
+    branch TEXT NOT NULL, terminal_id TEXT NOT NULL, status TEXT NOT NULL,
+    subject_sha TEXT NOT NULL DEFAULT '', error TEXT NOT NULL DEFAULT '',
+    created_at TEXT NOT NULL, updated_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS attempts_by_run ON attempts(run_id, task_id);
+CREATE TABLE IF NOT EXISTS write_claims (
+    claim_id TEXT PRIMARY KEY, run_id TEXT NOT NULL REFERENCES runs(run_id), task_id TEXT NOT NULL,
+    attempt_id TEXT NOT NULL, workspace TEXT NOT NULL, paths TEXT NOT NULL,
+    lease_expires_at REAL NOT NULL, active INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS claims_by_workspace ON write_claims(workspace, active, lease_expires_at);
+CREATE TABLE IF NOT EXISTS briefings (
+    run_id TEXT NOT NULL REFERENCES runs(run_id), attempt_id TEXT NOT NULL,
+    path TEXT NOT NULL, data TEXT NOT NULL, PRIMARY KEY (run_id, attempt_id)
+);
+CREATE TABLE IF NOT EXISTS notes (
+    note_id TEXT PRIMARY KEY, run_id TEXT NOT NULL REFERENCES runs(run_id), task_id TEXT NOT NULL,
+    attempt_id TEXT NOT NULL, author TEXT NOT NULL, content TEXT NOT NULL,
+    path TEXT NOT NULL, created_at TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS next_checkpoints (
+    checkpoint_id TEXT PRIMARY KEY, run_id TEXT NOT NULL REFERENCES runs(run_id),
+    path TEXT NOT NULL, data TEXT NOT NULL, consumer_attempt_id TEXT, consumed_at TEXT
+);
+CREATE TABLE IF NOT EXISTS manifests (
+    manifest_id TEXT PRIMARY KEY, run_id TEXT NOT NULL REFERENCES runs(run_id), task_id TEXT NOT NULL,
+    path TEXT NOT NULL, data TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS manifests_by_run ON manifests(run_id, task_id);
+CREATE TABLE IF NOT EXISTS verify_results (
+    run_id TEXT NOT NULL REFERENCES runs(run_id), task_id TEXT NOT NULL, attempt_id TEXT NOT NULL,
+    subject_sha TEXT NOT NULL, data TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS verify_results_by_run ON verify_results(run_id, subject_sha);
+CREATE TABLE IF NOT EXISTS verdicts (
+    verdict_id TEXT PRIMARY KEY, run_id TEXT NOT NULL REFERENCES runs(run_id),
+    subject_sha TEXT NOT NULL, kind TEXT NOT NULL, path TEXT NOT NULL, data TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS verdicts_by_run ON verdicts(run_id, subject_sha, kind);
+CREATE TABLE IF NOT EXISTS runner_health (
+    runner_id TEXT NOT NULL, host_id TEXT NOT NULL, data TEXT NOT NULL,
+    PRIMARY KEY (runner_id, host_id)
+);
+CREATE TABLE IF NOT EXISTS quota_buckets (
+    bucket_id TEXT PRIMARY KEY, max_concurrent INTEGER NOT NULL
+);
+CREATE TABLE IF NOT EXISTS quota_leases (
+    bucket_id TEXT NOT NULL REFERENCES quota_buckets(bucket_id), attempt_id TEXT NOT NULL,
+    PRIMARY KEY (bucket_id, attempt_id)
+);
+CREATE TABLE IF NOT EXISTS event_acks (
+    run_id TEXT NOT NULL, event_id TEXT NOT NULL, actor TEXT NOT NULL, acked_at TEXT NOT NULL,
+    PRIMARY KEY (run_id, event_id, actor), FOREIGN KEY (run_id, event_id) REFERENCES events(run_id, event_id)
+);
+CREATE TABLE IF NOT EXISTS runner_telemetry (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    runner_id TEXT NOT NULL,
+    cli TEXT NOT NULL DEFAULT '',
+    model_id TEXT NOT NULL DEFAULT '',
+    model_family TEXT NOT NULL DEFAULT 'unknown',
+    formation TEXT NOT NULL DEFAULT '',
+    role TEXT NOT NULL DEFAULT 'worker',
+    host_id TEXT NOT NULL DEFAULT 'local',
+    ok INTEGER NOT NULL,
+    verify_passed INTEGER,
+    failure_domain TEXT NOT NULL DEFAULT '',
+    duration_secs REAL NOT NULL DEFAULT 0.0,
+    recorded_at REAL NOT NULL
+);
+CREATE INDEX IF NOT EXISTS telemetry_by_runner_time ON runner_telemetry(runner_id, recorded_at DESC);
+CREATE INDEX IF NOT EXISTS telemetry_by_model_time ON runner_telemetry(cli, model_id, recorded_at DESC);
+CREATE TABLE IF NOT EXISTS incidents (
+    incident_id TEXT PRIMARY KEY,
+    fingerprint TEXT NOT NULL,
+    category TEXT NOT NULL,
+    runner_id TEXT NOT NULL DEFAULT '',
+    binary TEXT NOT NULL DEFAULT '',
+    model_id TEXT NOT NULL DEFAULT '',
+    host_id TEXT NOT NULL DEFAULT 'local',
+    cli_version TEXT NOT NULL DEFAULT '',
+    run_id TEXT NOT NULL DEFAULT '',
+    formation TEXT NOT NULL DEFAULT '',
+    excerpt_redacted TEXT NOT NULL,
+    count INTEGER NOT NULL DEFAULT 1,
+    first_seen_at TEXT NOT NULL,
+    last_seen_at TEXT NOT NULL,
+    status TEXT NOT NULL DEFAULT 'open',
+    resolution_hint TEXT NOT NULL DEFAULT ''
+);
+CREATE UNIQUE INDEX IF NOT EXISTS incidents_by_fp_runner ON incidents(fingerprint, runner_id, host_id);
+CREATE INDEX IF NOT EXISTS incidents_by_status ON incidents(status, last_seen_at);
+COMMIT;
+"""
+
+
+class LedgerError(RuntimeError):
+    """Base error for ledger operations."""
+
+
+class LedgerConflictError(LedgerError):
+    """Raised on CAS mismatch, duplicate request with divergent payload, or claim conflict."""
+
+
+def _json(data: Any) -> str:
+    return json.dumps(data, ensure_ascii=False, sort_keys=True, separators=(",", ":"), allow_nan=False)
+
+
+def _path_component(value: str) -> str:
+    if not value or value in (".", "..") or any(ch in value for ch in ("/", "\\", "\x00")):
+        raise LedgerError(f"Invalid artifact or run identifier: {value!r}")
+    return value
+
+
+@contextmanager
+def _stage_file(path: Path, content: str) -> Iterator[Path]:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", newline="\n",
+                                     dir=path.parent, prefix=".ledger-", delete=False) as out:
+        temporary = Path(out.name)
+        try:
+            out.write(content)
+            out.flush()
+            os.fsync(out.fileno())
+            out.close()
+            yield temporary
+        finally:
+            temporary.unlink(missing_ok=True)
+
+
+def _atomic_write(path: Path, content: str) -> None:
+    with _stage_file(path, content) as temporary:
+        os.replace(temporary, path)
+
+
+def _claim_paths_overlap(left: list[str], right: list[str]) -> bool:
+    if not left or not right:
+        return True
+    left_paths = [PurePosixPath(posixpath.normpath(path)).parts for path in left]
+    right_paths = [PurePosixPath(posixpath.normpath(path)).parts for path in right]
+    return any(a[:len(b)] == b or b[:len(a)] == a for a in left_paths for b in right_paths)
+
+
+class Ledger:
+    """Single-file SQLite (WAL) authoritative store with atomic file artifacts under run_dir."""
+
+    def __init__(self, db_path: Path | None = None, runs_root: Path | None = None):
+        self.db_path = Path(db_path) if db_path else default_ledger_path()
+        self.runs_root = Path(runs_root) if runs_root else (self.db_path.parent / "runs")
+        self.db_path.parent.mkdir(parents=True, exist_ok=True)
+        self.runs_root.mkdir(parents=True, exist_ok=True)
+        with closing(self._connect()) as db:
+            # Switching a fresh DB to WAL can fail immediately during concurrent initialization.
+            deadline = time.monotonic() + 10
+            while True:
+                try:
+                    mode = db.execute("PRAGMA journal_mode=WAL").fetchone()[0]
+                    break
+                except sqlite3.OperationalError as exc:
+                    if "locked" not in str(exc).lower() or time.monotonic() >= deadline:
+                        raise
+                    time.sleep(0.02)
+            if mode != "wal":
+                raise LedgerError(f"Database could not enter WAL mode: {self.db_path}")
+            db.executescript(_SCHEMA)
+
+    def _connect(self) -> sqlite3.Connection:
+        db = sqlite3.connect(self.db_path, timeout=10, isolation_level=None)
+        try:
+            db.row_factory = sqlite3.Row
+            db.execute("PRAGMA busy_timeout=10000")
+            db.execute("PRAGMA synchronous=NORMAL")
+            db.execute("PRAGMA foreign_keys=ON")
+        except BaseException:
+            db.close()
+            raise
+        return db
+
+    @contextmanager
+    def _write(self) -> Iterator[sqlite3.Connection]:
+        with closing(self._connect()) as db, db:
+            db.execute("BEGIN IMMEDIATE")
+            yield db
+
+    def _one(self, sql: str, params: tuple[Any, ...]) -> sqlite3.Row | None:
+        with closing(self._connect()) as db:
+            return db.execute(sql, params).fetchone()
+
+    def _all(self, sql: str, params: tuple[Any, ...]) -> list[sqlite3.Row]:
+        with closing(self._connect()) as db:
+            return db.execute(sql, params).fetchall()
+
+    @staticmethod
+    def _require_run(db: sqlite3.Connection, run_id: str) -> None:
+        if db.execute("SELECT 1 FROM runs WHERE run_id = ?", (run_id,)).fetchone() is None:
+            raise LedgerError(f"Unknown run: {run_id}")
+
+    def run_dir(self, run_id: str) -> Path:
+        return self.runs_root / _path_component(run_id)
+
+    @staticmethod
+    def _run_record(row: sqlite3.Row) -> dict[str, Any]:
+        record = dict(row)
+        del record["projected_seq"], record["projection_offset"]
+        record["spec"] = json.loads(record["spec"])
+        record["summary"] = json.loads(record["summary"])
+        return record
+
+    def create_run(
+        self,
+        spec: ExecutionSpec,
+        *,
+        run_id: str | None = None,
+        base_sha: str = "",
+        target_ref: str = "HEAD",
+        resolved_mode: str = "",
+    ) -> dict[str, Any]:
+        spec_json = _json(spec.to_dict())
+        spec_hash = sha256_bytes(spec_json.encode("utf-8"))
+        request_id = spec.request_id or None
+        with self._write() as db:
+            if request_id is not None:
+                existing = db.execute("SELECT * FROM runs WHERE request_id = ?", (request_id,)).fetchone()
+                if existing is not None:
+                    if existing["spec_hash"] != spec_hash:
+                        raise LedgerConflictError(f"Request has a different spec: {request_id}")
+                    return self._run_record(existing)
+            run_id = run_id or spec.run_id or new_id("run")
+            path = self.run_dir(run_id) / "run.json"
+            if path.exists() or db.execute("SELECT 1 FROM runs WHERE run_id = ?", (run_id,)).fetchone():
+                raise LedgerConflictError(f"Run already exists: {run_id}")
+            now = utc_now_iso()
+            db.execute(
+                """INSERT INTO runs (run_id, request_id, spec_hash, spec, repo_path, base_sha,
+                                      target_ref, resolved_mode, status, summary, created_at, updated_at)
+                   VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'planned', '{}', ?, ?)""",
+                (run_id, request_id, spec_hash, spec_json, spec.repo_path, base_sha, target_ref,
+                 resolved_mode or spec.formation, now, now),
+            )
+            record = self._run_record(db.execute("SELECT * FROM runs WHERE run_id = ?", (run_id,)).fetchone())
+            _atomic_write(path, _json(record) + "\n")
+            return record
+
+    def get_run(self, run_id: str) -> dict[str, Any] | None:
+        row = self._one("SELECT * FROM runs WHERE run_id = ?", (run_id,))
+        return self._run_record(row) if row is not None else None
+
+    def list_runs(self, *, repo_path: str | None = None, limit: int = 20) -> list[dict[str, Any]]:
+        rows = self._all(
+            "SELECT * FROM runs WHERE (? IS NULL OR repo_path = ?) ORDER BY rowid DESC LIMIT ?",
+            (repo_path, repo_path, limit),
+        )
+        return [self._run_record(row) for row in rows]
+
+    def update_run_status(self, run_id: str, status: str, *, summary: dict[str, Any] | None = None) -> None:
+        with self._write() as db:
+            changed = db.execute(
+                "UPDATE runs SET status = ?, summary = coalesce(?, summary), updated_at = ? WHERE run_id = ?",
+                (status, None if summary is None else _json(summary), utc_now_iso(), run_id),
+            )
+            if not changed.rowcount:
+                raise LedgerError(f"Unknown run: {run_id}")
+
+    def append_event(
+        self,
+        run_id: str,
+        event_type: str,
+        actor: str,
+        *,
+        task_id: str = "",
+        attempt_id: str = "",
+        to: str = "",
+        subject_sha: str = "",
+        in_reply_to: str = "",
+        payload_ref: str = "",
+        payload: dict[str, Any] | None = None,
+        event_id: str | None = None,
+    ) -> EventEnvelope:
+        event = EventEnvelope(run_id, 0, event_id or new_id("evt"), event_type, utc_now_iso(), actor,
+                              task_id, attempt_id, to, subject_sha, in_reply_to, payload_ref,
+                              {} if payload is None else payload)
+        with self._write() as db:
+            self._require_run(db, run_id)
+            existing = db.execute("SELECT envelope FROM events WHERE run_id = ? AND event_id = ?",
+                                  (run_id, event.event_id)).fetchone()
+            if existing is not None:
+                previous = EventEnvelope(**json.loads(existing["envelope"]))
+                if _json(replace(event, seq=previous.seq, ts=previous.ts).to_dict()) != existing["envelope"]:
+                    raise LedgerConflictError(f"Event has a different payload: {event.event_id}")
+                event = previous
+            else:
+                event.seq = self._latest_seq(db, run_id) + 1
+                envelope = _json(event.to_dict())
+                db.execute("INSERT INTO events VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+                           (run_id, event.seq, event.event_id, event_type, task_id, to, subject_sha, envelope))
+                event = EventEnvelope(**json.loads(envelope))
+        self._project_events(run_id)
+        return event
+
+    def _project_events(self, run_id: str) -> None:
+        path = self.run_dir(run_id) / "events.jsonl"
+        with self._write() as db:
+            seq, offset = db.execute("SELECT projected_seq, projection_offset FROM runs WHERE run_id = ?",
+                                     (run_id,)).fetchone()
+            path.parent.mkdir(parents=True, exist_ok=True)
+            with path.open("a+b") as out:
+                # A short file needs a rebuild. Any extra tail was written before its cursor committed.
+                if out.tell() < offset:
+                    seq, offset = 0, 0
+                out.truncate(offset)
+                out.seek(offset)
+                rows = db.execute("SELECT seq, envelope FROM events WHERE run_id = ? AND seq > ? ORDER BY seq",
+                                  (run_id, seq))
+                for seq, envelope in rows:
+                    out.write((envelope + "\n").encode("utf-8"))
+                out.flush()
+                offset = out.tell()
+            db.execute("UPDATE runs SET projected_seq = ?, projection_offset = ? WHERE run_id = ?",
+                       (seq, offset, run_id))
+
+    def list_events(
+        self,
+        run_id: str,
+        *,
+        after_seq: int = 0,
+        event_types: list[str] | None = None,
+        task_id: str | None = None,
+        to: str | None = None,
+        subject_sha: str | None = None,
+        limit: int = 500,
+    ) -> list[EventEnvelope]:
+        sql = "SELECT envelope FROM events WHERE run_id = ? AND seq > ?"
+        params: list[Any] = [run_id, after_seq]
+        for column, value in (("task_id", task_id), ("recipient", to), ("subject_sha", subject_sha)):
+            if value is not None:
+                sql += f" AND {column} = ?"
+                params.append(value)
+        if event_types is not None:
+            if not event_types:
+                return []
+            placeholders = ", ".join("?" for _ in event_types)
+            sql += f" AND type IN ({placeholders})"
+            params.extend(event_types)
+        rows = self._all(sql + " ORDER BY seq LIMIT ?", (*params, limit))
+        return [EventEnvelope(**json.loads(row["envelope"])) for row in rows]
+
+    @staticmethod
+    def _latest_seq(db: sqlite3.Connection, run_id: str) -> int:
+        return db.execute("SELECT coalesce(max(seq), 0) FROM events WHERE run_id = ?", (run_id,)).fetchone()[0]
+
+    def latest_seq(self, run_id: str) -> int:
+        with closing(self._connect()) as db:
+            return self._latest_seq(db, run_id)
+
+    @contextmanager
+    def _artifact_write(self, run_id: str, path: Path, content: str) -> Iterator[tuple[sqlite3.Connection, Path]]:
+        with closing(self._connect()) as db:
+            self._require_run(db, run_id)
+        with _stage_file(path, content) as temporary, self._write() as db:
+            yield db, temporary
+
+    def save_briefing(self, briefing: Briefing) -> Path:
+        path = self.run_dir(briefing.run_id) / "briefings" / f"{_path_component(briefing.attempt_id)}.md"
+        data = _json(briefing.to_dict())
+        with self._artifact_write(briefing.run_id, path, briefing.to_markdown()) as (db, temporary):
+            db.execute("""INSERT INTO briefings VALUES (?, ?, ?, ?)
+                          ON CONFLICT (run_id, attempt_id) DO UPDATE SET path = excluded.path, data = excluded.data""",
+                       (briefing.run_id, briefing.attempt_id, str(path), data))
+            os.replace(temporary, path)
+        return path
+
+    def save_board(self, board: TaskBoard, *, expected_revision: int | None = None) -> TaskBoard:
+        if len({task.id for task in board.tasks}) != len(board.tasks):
+            raise LedgerConflictError(f"Duplicate task ID in board: {board.run_id}")
+        with self._write() as db:
+            self._require_run(db, board.run_id)
+            row = db.execute("SELECT revision FROM boards WHERE run_id = ?", (board.run_id,)).fetchone()
+            revision = row["revision"] if row is not None else 0
+            if expected_revision is not None and expected_revision != revision:
+                raise LedgerConflictError(f"Expected board revision {expected_revision}, found {revision}")
+            updated = replace(board, revision=revision + 1)
+            db.execute("""INSERT INTO boards VALUES (?, ?, ?) ON CONFLICT (run_id) DO UPDATE SET
+                          revision = excluded.revision, schema_version = excluded.schema_version""",
+                       (updated.run_id, updated.revision, updated.schema_version))
+            db.execute("DELETE FROM board_tasks WHERE run_id = ?", (updated.run_id,))
+            db.executemany("INSERT INTO board_tasks VALUES (?, ?, ?, ?)",
+                           ((updated.run_id, task.id, pos, _json(task.to_dict()))
+                            for pos, task in enumerate(updated.tasks)))
+            self._project_board(updated)
+            return updated
+
+    @staticmethod
+    def _load_board(db: sqlite3.Connection, run_id: str) -> TaskBoard | None:
+        rows = db.execute("""SELECT revision, schema_version, data FROM boards
+                             LEFT JOIN board_tasks USING (run_id) WHERE run_id = ? ORDER BY position""",
+                          (run_id,)).fetchall()
+        if not rows:
+            return None
+        return TaskBoard(run_id, rows[0]["revision"], [BoardTask(**json.loads(row["data"])) for row in rows
+                                                      if row["data"] is not None], rows[0]["schema_version"])
+
+    def _project_board(self, board: TaskBoard) -> None:
+        _atomic_write(self.run_dir(board.run_id) / "board.json", _json(board.to_dict()) + "\n")
+
+    def get_board(self, run_id: str) -> TaskBoard | None:
+        with closing(self._connect()) as db:
+            return self._load_board(db, run_id)
+
+    def update_board_task(
+        self,
+        run_id: str,
+        task_id: str,
+        *,
+        status: str | None = None,
+        active_attempt_id: str | None = None,
+        accepted_sha: str | None = None,
+    ) -> None:
+        fields = {name: value for name, value in (("status", status), ("active_attempt_id", active_attempt_id),
+                                                  ("accepted_sha", accepted_sha)) if value is not None}
+        with self._write() as db:
+            row = db.execute("SELECT data FROM board_tasks WHERE run_id = ? AND task_id = ?",
+                             (run_id, task_id)).fetchone()
+            if row is None:
+                raise LedgerError(f"Unknown board task: {run_id}/{task_id}")
+            if fields:
+                data = json.loads(row["data"])
+                data.update(fields)
+                db.execute("UPDATE board_tasks SET data = ? WHERE run_id = ? AND task_id = ?",
+                           (_json(data), run_id, task_id))
+                db.execute("UPDATE boards SET revision = revision + 1 WHERE run_id = ?", (run_id,))
+                board = self._load_board(db, run_id)
+                self._project_board(board)
+
+    def register_attempt(
+        self,
+        run_id: str,
+        task_id: str,
+        attempt_id: str,
+        *,
+        runner: str,
+        role: str = "worker",
+        host: str = "local",
+        work_dir: str = "",
+        branch: str = "",
+        terminal_id: str = "",
+        status: str = "running",
+    ) -> dict[str, Any]:
+        identity = dict(run_id=run_id, task_id=task_id, runner=runner, role=role, host=host,
+                        work_dir=work_dir, branch=branch)
+        with self._write() as db:
+            self._require_run(db, run_id)
+            row = db.execute("SELECT * FROM attempts WHERE attempt_id = ?", (attempt_id,)).fetchone()
+            if row is not None:
+                if any(row[key] != value for key, value in identity.items()):
+                    raise LedgerConflictError(f"Attempt already registered with different details: {attempt_id}")
+                return dict(row)
+            now = utc_now_iso()
+            record = dict(attempt_id=attempt_id, **identity, terminal_id=terminal_id, status=status,
+                          subject_sha="", error="", created_at=now, updated_at=now)
+            db.execute("""INSERT INTO attempts VALUES (:attempt_id, :run_id, :task_id, :runner, :role, :host,
+                          :work_dir, :branch, :terminal_id, :status, :subject_sha, :error, :created_at, :updated_at)""",
+                       record)
+            return record
+
+    def update_attempt(
+        self,
+        attempt_id: str,
+        *,
+        status: str | None = None,
+        terminal_id: str | None = None,
+        subject_sha: str | None = None,
+        error: str | None = None,
+    ) -> None:
+        with self._write() as db:
+            changed = db.execute("""UPDATE attempts SET status = coalesce(?, status),
+                                    terminal_id = coalesce(?, terminal_id), subject_sha = coalesce(?, subject_sha),
+                                    error = coalesce(?, error), updated_at = ? WHERE attempt_id = ?""",
+                                 (status, terminal_id, subject_sha, error, utc_now_iso(), attempt_id))
+            if not changed.rowcount:
+                raise LedgerError(f"Unknown attempt: {attempt_id}")
+
+    def get_attempt(self, attempt_id: str) -> dict[str, Any] | None:
+        row = self._one("SELECT * FROM attempts WHERE attempt_id = ?", (attempt_id,))
+        return dict(row) if row is not None else None
+
+    def list_attempts(self, run_id: str, *, task_id: str | None = None) -> list[dict[str, Any]]:
+        rows = self._all("SELECT * FROM attempts WHERE run_id = ? AND (? IS NULL OR task_id = ?) ORDER BY rowid",
+                         (run_id, task_id, task_id))
+        return [dict(row) for row in rows]
+
+    @staticmethod
+    def _claim_record(row: sqlite3.Row) -> WriteClaim:
+        data = dict(row)
+        data["active"] = bool(data["active"])
+        data["paths"] = json.loads(data["paths"])
+        return WriteClaim(**data)
+
+    def acquire_claim(self, claim: WriteClaim) -> WriteClaim:
+        with self._write() as db:
+            self._require_run(db, claim.run_id)
+            existing = db.execute("SELECT * FROM write_claims WHERE claim_id = ?", (claim.claim_id,)).fetchone()
+            if existing is not None:
+                if self._claim_record(existing) == claim:
+                    return claim
+                raise LedgerConflictError(f"Claim ID already exists: {claim.claim_id}")
+            now = time.time()
+            if claim.active and (claim.lease_expires_at == 0 or claim.lease_expires_at > now):
+                rows = db.execute("""SELECT claim_id, paths FROM write_claims WHERE workspace = ? AND active = 1
+                                     AND (lease_expires_at = 0 OR lease_expires_at > ?)""", (claim.workspace, now))
+                for row in rows:
+                    if _claim_paths_overlap(claim.paths, json.loads(row["paths"])):
+                        raise LedgerConflictError(f"Write scope in {claim.workspace} conflicts with {row['claim_id']}")
+            db.execute("INSERT INTO write_claims VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+                       (claim.claim_id, claim.run_id, claim.task_id, claim.attempt_id, claim.workspace,
+                        _json(claim.paths), claim.lease_expires_at, claim.active))
+            return claim
+
+    def release_claim(self, claim_id: str) -> None:
+        with self._write() as db:
+            db.execute("UPDATE write_claims SET active = 0 WHERE claim_id = ?", (claim_id,))
+
+    def list_active_claims(self, run_id: str | None = None, *, workspace: str | None = None) -> list[WriteClaim]:
+        rows = self._all("""SELECT * FROM write_claims WHERE active = 1
+                            AND (lease_expires_at = 0 OR lease_expires_at > ?)
+                            AND (? IS NULL OR run_id = ?) AND (? IS NULL OR workspace = ?) ORDER BY rowid""",
+                         (time.time(), run_id, run_id, workspace, workspace))
+        return [self._claim_record(row) for row in rows]
+
+    def save_note(self, run_id: str, task_id: str, attempt_id: str, author: str, content: str) -> dict[str, Any]:
+        note_id = new_id("note")
+        path = self.run_dir(run_id) / "notes" / f"{note_id}.md"
+        note = dict(note_id=note_id, run_id=run_id, task_id=task_id, attempt_id=attempt_id,
+                    author=author, content=content, path=str(path), created_at=utc_now_iso())
+        with self._artifact_write(run_id, path, content) as (db, temporary):
+            db.execute("""INSERT INTO notes VALUES (:note_id, :run_id, :task_id, :attempt_id,
+                          :author, :content, :path, :created_at)""", note)
+            os.replace(temporary, path)
+        return note
+
+    def save_next_checkpoint(self, checkpoint: NextCheckpoint) -> Path:
+        path = self.run_dir(checkpoint.run_id) / "next" / f"{_path_component(checkpoint.checkpoint_id)}.json"
+        data = _json(checkpoint.to_dict())
+        with self._artifact_write(checkpoint.run_id, path, data + "\n") as (db, temporary):
+            db.execute("INSERT INTO next_checkpoints (checkpoint_id, run_id, path, data) VALUES (?, ?, ?, ?) "
+                       "ON CONFLICT (checkpoint_id) DO NOTHING",
+                       (checkpoint.checkpoint_id, checkpoint.run_id, str(path), data))
+            row = db.execute("SELECT data FROM next_checkpoints WHERE checkpoint_id = ?",
+                             (checkpoint.checkpoint_id,)).fetchone()
+            if row["data"] != data:
+                raise LedgerConflictError(f"Checkpoint has a different payload: {checkpoint.checkpoint_id}")
+            os.replace(temporary, path)
+        return path
+
+    def get_next_checkpoint(self, checkpoint_id: str) -> NextCheckpoint | None:
+        row = self._one("SELECT data FROM next_checkpoints WHERE checkpoint_id = ?", (checkpoint_id,))
+        return NextCheckpoint(**json.loads(row["data"])) if row is not None else None
+
+    def consume_next_checkpoint(self, checkpoint_id: str, consumer_attempt_id: str) -> NextCheckpoint:
+        if not consumer_attempt_id:
+            raise LedgerError("A consumer attempt ID is required")
+        with self._write() as db:
+            db.execute("""UPDATE next_checkpoints SET consumer_attempt_id = ?, consumed_at = ?
+                          WHERE checkpoint_id = ? AND consumer_attempt_id IS NULL""",
+                       (consumer_attempt_id, utc_now_iso(), checkpoint_id))
+            row = db.execute("SELECT data, consumer_attempt_id FROM next_checkpoints WHERE checkpoint_id = ?",
+                             (checkpoint_id,)).fetchone()
+            if row is None:
+                raise LedgerError(f"Unknown checkpoint: {checkpoint_id}")
+            if row["consumer_attempt_id"] != consumer_attempt_id:
+                raise LedgerConflictError(f"Checkpoint already consumed by {row['consumer_attempt_id']}: {checkpoint_id}")
+            return NextCheckpoint(**json.loads(row["data"]))
+
+    def save_manifest(self, manifest: ArtifactManifest) -> Path:
+        path = self.run_dir(manifest.run_id) / "artifacts" / f"{_path_component(manifest.manifest_id)}.json"
+        data = _json(manifest.to_dict())
+        with self._artifact_write(manifest.run_id, path, data + "\n") as (db, temporary):
+            changed = db.execute("""INSERT INTO manifests VALUES (?, ?, ?, ?, ?)
+                                    ON CONFLICT (manifest_id) DO UPDATE SET task_id = excluded.task_id,
+                                        path = excluded.path, data = excluded.data WHERE run_id = excluded.run_id""",
+                                 (manifest.manifest_id, manifest.run_id, manifest.task_id, str(path), data))
+            if not changed.rowcount:
+                raise LedgerConflictError(f"Manifest ID already belongs to another run: {manifest.manifest_id}")
+            os.replace(temporary, path)
+        return path
+
+    def list_manifests(self, run_id: str, *, task_id: str | None = None) -> list[ArtifactManifest]:
+        rows = self._all("SELECT data FROM manifests WHERE run_id = ? AND (? IS NULL OR task_id = ?) ORDER BY rowid",
+                         (run_id, task_id, task_id))
+        manifests = []
+        for row in rows:
+            data = json.loads(row["data"])
+            entries = [ArtifactEntry(**entry) for entry in data.pop("entries")]
+            manifests.append(ArtifactManifest(**data, entries=entries))
+        return manifests
+
+    def save_verify_result(self, run_id: str, task_id: str, attempt_id: str, result: VerifyResult) -> None:
+        data = result.to_dict()
+        del data["passed"]
+        with self._write() as db:
+            self._require_run(db, run_id)
+            db.execute("INSERT INTO verify_results VALUES (?, ?, ?, ?, ?)",
+                       (run_id, task_id, attempt_id, result.subject_sha, _json(data)))
+
+    def list_verify_results(self, run_id: str, *, subject_sha: str | None = None) -> list[VerifyResult]:
+        rows = self._all("""SELECT data FROM verify_results WHERE run_id = ?
+                            AND (? IS NULL OR subject_sha = ?) ORDER BY rowid""", (run_id, subject_sha, subject_sha))
+        return [VerifyResult(**json.loads(row["data"])) for row in rows]
+
+    def save_verdict(self, verdict: AuditVerdict) -> Path:
+        path = self.run_dir(verdict.run_id) / "verdicts" / f"{_path_component(verdict.verdict_id)}.json"
+        data = _json(verdict.to_dict())
+        with self._artifact_write(verdict.run_id, path, data + "\n") as (db, temporary):
+            changed = db.execute("""INSERT INTO verdicts VALUES (?, ?, ?, ?, ?, ?)
+                                    ON CONFLICT (verdict_id) DO UPDATE SET subject_sha = excluded.subject_sha,
+                                        kind = excluded.kind, path = excluded.path, data = excluded.data
+                                    WHERE run_id = excluded.run_id""",
+                                 (verdict.verdict_id, verdict.run_id, verdict.subject_sha, verdict.kind,
+                                  str(path), data))
+            if not changed.rowcount:
+                raise LedgerConflictError(f"Verdict ID already belongs to another run: {verdict.verdict_id}")
+            os.replace(temporary, path)
+        return path
+
+    def get_verdict(self, verdict_id: str) -> AuditVerdict | None:
+        row = self._one("SELECT data FROM verdicts WHERE verdict_id = ?", (verdict_id,))
+        return AuditVerdict(**json.loads(row["data"])) if row is not None else None
+
+    def list_verdicts(
+        self,
+        run_id: str,
+        *,
+        subject_sha: str | None = None,
+        kind: str | None = None,
+    ) -> list[AuditVerdict]:
+        rows = self._all("""SELECT data FROM verdicts WHERE run_id = ? AND (? IS NULL OR subject_sha = ?)
+                            AND (? IS NULL OR kind = ?) ORDER BY rowid""", (run_id, subject_sha, subject_sha, kind, kind))
+        return [AuditVerdict(**json.loads(row["data"])) for row in rows]
+
+    def upsert_runner_health(self, health: RunnerHealth) -> None:
+        with self._write() as db:
+            db.execute("""INSERT INTO runner_health VALUES (?, ?, ?)
+                          ON CONFLICT (runner_id, host_id) DO UPDATE SET data = excluded.data""",
+                       (health.runner_id, health.host_id, _json(health.to_dict())))
+
+    def get_runner_health(self, runner_id: str, host_id: str = "local") -> RunnerHealth | None:
+        row = self._one("SELECT data FROM runner_health WHERE runner_id = ? AND host_id = ?", (runner_id, host_id))
+        return RunnerHealth(**json.loads(row["data"])) if row is not None else None
+
+    def list_runner_health(self, host_id: str | None = None) -> list[RunnerHealth]:
+        rows = self._all("SELECT data FROM runner_health WHERE (? IS NULL OR host_id = ?) ORDER BY runner_id, host_id",
+                         (host_id, host_id))
+        return [RunnerHealth(**json.loads(row["data"])) for row in rows]
+
+    def reserve_quota(self, bucket_id: str, attempt_id: str, *, max_concurrent: int = 4) -> bool:
+        with self._write() as db:
+            existing = db.execute("SELECT 1 FROM quota_leases WHERE bucket_id = ? AND attempt_id = ?",
+                                  (bucket_id, attempt_id)).fetchone()
+            if existing is not None:
+                return True
+            db.execute("""INSERT INTO quota_buckets VALUES (?, ?)
+                          ON CONFLICT (bucket_id) DO UPDATE SET max_concurrent = excluded.max_concurrent""",
+                       (bucket_id, max_concurrent))
+            count = db.execute("SELECT count(*) FROM quota_leases WHERE bucket_id = ?", (bucket_id,)).fetchone()[0]
+            if count >= max_concurrent:
+                return False
+            db.execute("INSERT INTO quota_leases VALUES (?, ?)", (bucket_id, attempt_id))
+            return True
+
+    def release_quota(self, bucket_id: str, attempt_id: str) -> None:
+        with self._write() as db:
+            db.execute("DELETE FROM quota_leases WHERE bucket_id = ? AND attempt_id = ?", (bucket_id, attempt_id))
+
+    def get_quota_bucket(self, bucket_id: str) -> QuotaBucket:
+        row = self._one("""SELECT max_concurrent, (SELECT count(*) FROM quota_leases WHERE bucket_id = ?) AS in_flight
+                           FROM quota_buckets WHERE bucket_id = ?""", (bucket_id, bucket_id))
+        return QuotaBucket(bucket_id, **dict(row)) if row is not None else QuotaBucket(bucket_id)
+
+    def ack_event(self, run_id: str, event_id: str, actor: str) -> None:
+        with self._write() as db:
+            existing = db.execute("SELECT 1 FROM events WHERE run_id = ? AND event_id = ?", (run_id, event_id)).fetchone()
+            if existing is None:
+                raise LedgerError(f"Unknown event: {run_id}/{event_id}")
+            db.execute("INSERT INTO event_acks VALUES (?, ?, ?, ?) ON CONFLICT (run_id, event_id, actor) DO NOTHING",
+                       (run_id, event_id, actor, utc_now_iso()))
+
+    def is_event_acked(self, run_id: str, event_id: str, actor: str) -> bool:
+        return self._one("SELECT 1 FROM event_acks WHERE run_id = ? AND event_id = ? AND actor = ?",
+                         (run_id, event_id, actor)) is not None
+
+    def record_runner_telemetry(
+        self,
+        *,
+        runner_id: str,
+        ok: bool,
+        cli: str = "",
+        model_id: str = "",
+        model_family: str = "unknown",
+        formation: str = "",
+        role: str = "worker",
+        host_id: str = "local",
+        verify_passed: bool | None = None,
+        failure_domain: str = "",
+        duration_secs: float = 0.0,
+        recorded_at: float | None = None,
+    ) -> int:
+        ts = time.time() if recorded_at is None else float(recorded_at)
+        vp = None if verify_passed is None else (1 if verify_passed else 0)
+        with self._write() as db:
+            cur = db.execute(
+                """INSERT INTO runner_telemetry
+                   (runner_id, cli, model_id, model_family, formation, role, host_id,
+                    ok, verify_passed, failure_domain, duration_secs, recorded_at)
+                   VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                (
+                    str(runner_id), str(cli), str(model_id), str(model_family or "unknown"),
+                    str(formation), str(role), str(host_id or "local"),
+                    1 if ok else 0, vp, str(failure_domain), max(0.0, float(duration_secs)), ts,
+                ),
+            )
+            return int(cur.lastrowid or 0)
+
+    def summarize_runner_telemetry(
+        self,
+        *,
+        window_secs: float = 604800.0,
+        group_by: str = "runner",
+        now: float | None = None,
+        max_samples_per_key: int = 50,
+    ) -> dict[str, RunnerTelemetryStats]:
+        """Compute exponentially decayed reliability stats grouped by runner, model, or family."""
+        current = time.time() if now is None else float(now)
+        cutoff = current - max(0.0, float(window_secs))
+        rows = self._all(
+            """SELECT runner_id, cli, model_id, model_family, ok, verify_passed,
+                      failure_domain, duration_secs, recorded_at
+               FROM runner_telemetry
+               WHERE recorded_at >= ?
+               ORDER BY recorded_at DESC, id DESC""",
+            (cutoff,),
+        )
+        grouped: dict[str, list[sqlite3.Row]] = {}
+        for row in rows:
+            if group_by == "model":
+                if not row["model_id"]:
+                    continue
+                key = f"{row['cli']}:{row['model_id']}" if row["cli"] else str(row["model_id"])
+            elif group_by == "family":
+                key = str(row["model_family"] or "unknown")
+            else:
+                key = str(row["runner_id"])
+            bucket = grouped.setdefault(key, [])
+            if len(bucket) < max_samples_per_key:
+                bucket.append(row)
+
+        stats: dict[str, RunnerTelemetryStats] = {}
+        prior_alpha = 2.0
+        prior_mean = 0.75
+        half_life_days = 3.5
+        for key, items in grouped.items():
+            total = len(items)
+            ok_count = 0
+            verify_total = 0
+            verify_pass_count = 0
+            dur_sum = 0.0
+            w_sum = 0.0
+            wy_sum = 0.0
+            domain_counts: dict[str, int] = {}
+            recent_failures = 0
+            for idx, row in enumerate(items):
+                ok = bool(row["ok"])
+                vp = row["verify_passed"]
+                if ok:
+                    ok_count += 1
+                if vp is not None:
+                    verify_total += 1
+                    if vp:
+                        verify_pass_count += 1
+                dur_sum += float(row["duration_secs"] or 0.0)
+                age_days = max(0.0, (current - float(row["recorded_at"])) / 86400.0)
+                weight = 0.5 ** (age_days / half_life_days)
+                outcome = 1.0 if (ok and vp != 0) else (0.5 if ok else 0.0)
+                w_sum += weight
+                wy_sum += weight * outcome
+                if idx < 5 and not ok:
+                    recent_failures += 1
+                dom = str(row["failure_domain"] or "").strip()
+                if dom:
+                    domain_counts[dom] = domain_counts.get(dom, 0) + 1
+            reliability = (prior_alpha * prior_mean + wy_sum) / (prior_alpha + w_sum)
+            degraded = total >= 5 and reliability < 0.45 and recent_failures >= 3
+            top_domain = max(domain_counts.items(), key=lambda kv: (kv[1], kv[0]))[0] if domain_counts else ""
+            latest = items[0]
+            stats[key] = RunnerTelemetryStats(
+                key=key,
+                cli=str(latest["cli"] or ""),
+                model_id=str(latest["model_id"] or ""),
+                model_family=str(latest["model_family"] or "unknown"),
+                total=total,
+                ok_count=ok_count,
+                verify_total=verify_total,
+                verify_pass_count=verify_pass_count,
+                recent_failures=recent_failures,
+                avg_duration_secs=round(dur_sum / total, 2) if total else 0.0,
+                reliability=round(reliability, 4),
+                degraded=degraded,
+                top_failure_domain=top_domain,
+                last_recorded_at=float(latest["recorded_at"]),
+            )
+        return stats
+
+    def upsert_incident(self, record: dict[str, Any]) -> dict[str, Any]:
+        """Insert or increment a deduplicated (fingerprint, runner_id, host_id) incident."""
+        now = utc_now_iso()
+        fingerprint = str(record["fingerprint"])
+        category = str(record["category"])
+        runner_id = str(record.get("runner_id", ""))
+        binary = str(record.get("binary", ""))
+        model_id = str(record.get("model_id", ""))
+        host_id = str(record.get("host_id", "local") or "local")
+        cli_version = str(record.get("cli_version", ""))
+        run_id = str(record.get("run_id", ""))
+        formation = str(record.get("formation", ""))
+        excerpt = str(record.get("excerpt_redacted", ""))[:500]
+        hint = str(record.get("resolution_hint", ""))
+        incident_id = str(record.get("incident_id") or new_id("inc"))
+        with self._write() as db:
+            db.execute(
+                """INSERT INTO incidents
+                   (incident_id, fingerprint, category, runner_id, binary, model_id, host_id,
+                    cli_version, run_id, formation, excerpt_redacted, count,
+                    first_seen_at, last_seen_at, status, resolution_hint)
+                   VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?, 'open', ?)
+                   ON CONFLICT (fingerprint, runner_id, host_id) DO UPDATE SET
+                       category = excluded.category,
+                       binary = CASE WHEN excluded.binary != '' THEN excluded.binary ELSE incidents.binary END,
+                       model_id = CASE WHEN excluded.model_id != '' THEN excluded.model_id ELSE incidents.model_id END,
+                       cli_version = CASE WHEN excluded.cli_version != '' THEN excluded.cli_version ELSE incidents.cli_version END,
+                       run_id = CASE WHEN excluded.run_id != '' THEN excluded.run_id ELSE incidents.run_id END,
+                       formation = CASE WHEN excluded.formation != '' THEN excluded.formation ELSE incidents.formation END,
+                       excerpt_redacted = excluded.excerpt_redacted,
+                       count = incidents.count + 1,
+                       last_seen_at = excluded.last_seen_at,
+                       status = CASE WHEN incidents.status = 'ignored' THEN 'ignored' ELSE 'open' END,
+                       resolution_hint = CASE WHEN excluded.resolution_hint != '' THEN excluded.resolution_hint ELSE incidents.resolution_hint END""",
+                (
+                    incident_id, fingerprint, category, runner_id, binary, model_id, host_id,
+                    cli_version, run_id, formation, excerpt, now, now, hint,
+                ),
+            )
+            row = db.execute(
+                "SELECT * FROM incidents WHERE fingerprint = ? AND runner_id = ? AND host_id = ?",
+                (fingerprint, runner_id, host_id),
+            ).fetchone()
+            return dict(row)
+
+    def list_incidents(self, *, status: str | None = "open", limit: int = 100) -> list[dict[str, Any]]:
+        if status is None:
+            rows = self._all(
+                "SELECT * FROM incidents ORDER BY last_seen_at DESC, count DESC LIMIT ?",
+                (max(1, int(limit)),),
+            )
+        else:
+            rows = self._all(
+                "SELECT * FROM incidents WHERE status = ? ORDER BY last_seen_at DESC, count DESC LIMIT ?",
+                (status, max(1, int(limit))),
+            )
+        return [dict(row) for row in rows]
+
+    def get_incident(self, incident_id: str) -> dict[str, Any] | None:
+        row = self._one("SELECT * FROM incidents WHERE incident_id = ?", (incident_id,))
+        return dict(row) if row is not None else None
+
+    def update_incident_status(self, incident_id: str, status: str) -> bool:
+        with self._write() as db:
+            cur = db.execute("UPDATE incidents SET status = ? WHERE incident_id = ?", (status, incident_id))
+            return bool(cur.rowcount)
+
+    def resolve_incidents_for_binary(self, binary: str, categories: list[str] | tuple[str, ...]) -> int:
+        if not binary or not categories:
+            return 0
+        placeholders = ", ".join("?" for _ in categories)
+        with self._write() as db:
+            cur = db.execute(
+                f"UPDATE incidents SET status = 'resolved' WHERE status = 'open' AND binary = ? AND category IN ({placeholders})",
+                (binary, *categories),
+            )
+            return int(cur.rowcount or 0)

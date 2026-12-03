@@ -1,0 +1,1195 @@
+"""Frozen shared contracts for hflow v3 (3-layer substrate + 5 formations + OPC OS v2.0 compat).
+
+Stdlib-only Python 3.10+ so it bundles cleanly into single-file ~/.local/bin/hflow.
+"""
+
+from __future__ import annotations
+
+from dataclasses import asdict, dataclass, field
+import hashlib
+import json
+import os
+from pathlib import Path
+import sys
+import time
+from typing import Any, Callable
+import uuid
+
+HFLOW_VERSION = "3.0.0"
+SCHEMA_VERSION = 1
+GRAPH_SCHEMA_VERSION = 1
+
+GRAPH_SCOPE_KINDS: tuple[str, ...] = ("run", "batch", "repo")
+GRAPH_NODE_KINDS: tuple[str, ...] = (
+    "run",
+    "batch",
+    "task",
+    "attempt",
+    "snapshot",
+    "selection",
+    "checkpoint",
+    "verdict",
+    "comparison",
+)
+GRAPH_EDGE_KINDS: tuple[str, ...] = (
+    "continues",
+    "depends_on",
+    "from_base",
+    "candidate_result",
+    "produces",
+    "consumes",
+    "audits",
+    "compares",
+    "mention",
+)
+GRAPH_PROVENANCE_KINDS: tuple[str, ...] = ("next", "verdict", "sha_handoff")
+
+FORMATION_MODES: tuple[str, ...] = (
+    "auto",
+    "solo",
+    "decompose",
+    "race",
+    "relay",
+    "pair",
+    "audit",
+)
+SHORTCUT_MODES: tuple[str, ...] = ("race", "relay", "pair", "decompose", "audit")
+RISK_TIERS: tuple[str, ...] = ("trivial", "low", "medium", "high")
+CLOSEOUT_MODES: tuple[str, ...] = ("manual", "auto_merge", "open_pr")
+
+VERIFY_STATUSES: tuple[str, ...] = ("pass", "fail", "not_run", "timeout", "error")
+VERDICT_DECISIONS: tuple[str, ...] = ("pass", "fail", "inconclusive")
+VERDICT_KINDS: tuple[str, ...] = ("candidate", "navigator", "independent_audit", "mainline", "qa", "summary")
+COMPARE_OUTCOMES: tuple[str, ...] = ("match_pass", "match_fail", "mismatch", "stale", "inconclusive")
+
+RUN_STATUSES: tuple[str, ...] = (
+    "planned",
+    "preflight",
+    "running",
+    "paused",
+    "awaiting_closeout",
+    "completed",
+    "failed",
+    "blocked",
+    "cancelled",
+)
+TASK_STATUSES: tuple[str, ...] = (
+    "queued",
+    "runnable",
+    "claimed",
+    "running",
+    "delivered",
+    "verified",
+    "accepted",
+    "integrated",
+    "blocked",
+    "failed",
+    "cancelled",
+    "superseded",
+)
+
+# Canonical Event Types (L1 Event Comms)
+EVENT_TYPES: tuple[str, ...] = (
+    "run.created",
+    "briefing.ready",
+    "board.updated",
+    "job.started",
+    "job.finished",
+    "delivery.ready",
+    "mention.sent",
+    "mention.acked",
+    "note.added",
+    "next.published",
+    "next.consumed",
+    "artifact.published",
+    "verify.finished",
+    "verdict.submitted",
+    "verdict.compared",
+    "selection.decided",
+    "integration.intent",
+    "merge.announced",
+    "pr.opened",
+    "escalation.triggered",
+    "run.paused",
+    "run.finished",
+    # OPC OS v2.0 compatible aliases (emitted in NDJSON projection)
+    "formation_resolved",
+    "worker_spawned",
+    "worker_completed",
+    "qa_round_start",
+    "verify_result",
+    "audit_result",
+    "qa_escalation",
+    "qa_fix_dispatched",
+    "qa_passed",
+    "qa_exhausted",
+    "race_winner_selected",
+    "relay_checkpoint",
+    "pair_turn",
+    "closeout_started",
+    "closeout_completed",
+    "execution_finished",
+)
+
+# Worker boundary enforcement (global main() entrypoint guard)
+CONTROL_PLANE_COMMANDS: frozenset[str] = frozenset({
+    "spawn",
+    "run",
+    "race",
+    "relay",
+    "pair",
+    "decompose",
+    "audit",
+    "retry",
+    "fix",
+    "merge",
+    "close",
+    "closeout",
+    "sync-nodes",
+    "nodes",
+    "doctor",
+    "cursor-models",
+    "tail",
+    "verify",
+    "switch",
+    "resume",
+    "graph",
+    "watch",
+    "ui",
+    "models",
+    "selftest",
+    "evolve",
+})
+
+WORKER_DATA_PLANE_COMMANDS: frozenset[str] = frozenset({
+    "mention",
+    "note",
+    "wait",
+    "artifact",
+    "verdict",
+    "board",
+    "status",
+})
+
+# Standard exit codes
+EXIT_OK = 0
+EXIT_FAILED = 1
+EXIT_INVALID_INPUT = 2
+EXIT_FORBIDDEN = 3
+EXIT_TIMEOUT = 4
+EXIT_COMPAT_ERROR = 5
+EXIT_CONFLICT = 6
+
+DEFAULT_MAX_FIX_ROUNDS = 10
+DEFAULT_MAX_CONCURRENT_JOBS = 6
+MIN_CONCURRENT_JOBS = 1
+MAX_CONCURRENT_JOBS = 32
+DEFAULT_GIT_HUB_HOST = ""
+DEFAULT_GIT_HUB_BASE = "~/hflow-git-hub"
+
+# User-local config override env vars (optional, keeps personal hosts/models out of git)
+ENV_HFLOW_GIT_HUB_HOST = "HFLOW_GIT_HUB_HOST"
+ENV_HFLOW_GIT_HUB_BASE = "HFLOW_GIT_HUB_BASE"
+ENV_HFLOW_MAX_CONCURRENT = "HFLOW_MAX_CONCURRENT_JOBS"
+
+# Bound Worker session environment variable names
+ENV_HFLOW_HOME = "HFLOW_HOME"
+ENV_HFLOW_WORKER = "HFLOW_WORKER"
+ENV_HFLOW_RUN_ID = "HFLOW_RUN_ID"
+ENV_HFLOW_TASK_ID = "HFLOW_TASK_ID"
+ENV_HFLOW_ATTEMPT_ID = "HFLOW_ATTEMPT_ID"
+ENV_HFLOW_ACTOR = "HFLOW_ACTOR"
+ENV_HFLOW_ROLE = "HFLOW_ROLE"
+ENV_HFLOW_LEDGER_DB = "HFLOW_LEDGER_DB"
+
+
+def utc_now_iso() -> str:
+    return time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+
+
+def new_id(prefix: str = "") -> str:
+    tok = uuid.uuid4().hex[:12]
+    return f"{prefix}-{tok}" if prefix else tok
+
+
+def hflow_home() -> Path:
+    raw = os.environ.get(ENV_HFLOW_HOME)
+    if raw:
+        return Path(raw).expanduser().resolve()
+    return (Path.home() / ".herdr" / "hflow").resolve()
+
+
+def default_ledger_path() -> Path:
+    raw = os.environ.get(ENV_HFLOW_LEDGER_DB)
+    if raw:
+        return Path(raw).expanduser().resolve()
+    return hflow_home() / "ledger.db"
+
+
+def load_user_config() -> dict[str, Any]:
+    """Read optional machine-local JSON overrides from `$HFLOW_HOME/config.json`."""
+    path = hflow_home() / "config.json"
+    try:
+        raw = json.loads(path.read_text(encoding="utf-8"))
+        return raw if isinstance(raw, dict) else {}
+    except (OSError, ValueError):
+        return {}
+
+
+def default_git_hub_host() -> str:
+    env = os.environ.get(ENV_HFLOW_GIT_HUB_HOST)
+    if env is not None:
+        return env.strip()
+    cfg = load_user_config().get("git_hub_host")
+    return str(cfg).strip() if isinstance(cfg, str) else DEFAULT_GIT_HUB_HOST
+
+
+def default_git_hub_base() -> str:
+    env = os.environ.get(ENV_HFLOW_GIT_HUB_BASE)
+    if env is not None and env.strip():
+        return env.strip()
+    cfg = load_user_config().get("git_hub_base")
+    if isinstance(cfg, str) and cfg.strip():
+        return cfg.strip()
+    return DEFAULT_GIT_HUB_BASE
+
+
+def _clamp_concurrency(value: Any, fallback: int = DEFAULT_MAX_CONCURRENT_JOBS) -> int:
+    if isinstance(value, bool):
+        return fallback
+    try:
+        parsed = int(value)
+    except (TypeError, ValueError):
+        return fallback
+    if parsed < MIN_CONCURRENT_JOBS:
+        return MIN_CONCURRENT_JOBS
+    if parsed > MAX_CONCURRENT_JOBS:
+        return MAX_CONCURRENT_JOBS
+    return parsed
+
+
+def default_max_concurrent_jobs() -> int:
+    env = os.environ.get(ENV_HFLOW_MAX_CONCURRENT)
+    if env is not None and env.strip():
+        return _clamp_concurrency(env.strip(), DEFAULT_MAX_CONCURRENT_JOBS)
+    cfg = load_user_config().get("default_max_concurrent")
+    if cfg is not None:
+        return _clamp_concurrency(cfg, DEFAULT_MAX_CONCURRENT_JOBS)
+    return DEFAULT_MAX_CONCURRENT_JOBS
+
+
+def normalize_machine_concurrency(raw: Any) -> dict[str, int]:
+    if not isinstance(raw, dict):
+        return {}
+    out: dict[str, int] = {}
+    for key, value in raw.items():
+        host = str(key or "").strip()
+        if not host or value is None or isinstance(value, bool):
+            continue
+        try:
+            parsed = int(value)
+        except (TypeError, ValueError):
+            continue
+        if parsed <= 0:
+            continue
+        norm = "local" if host.lower() in ("local", "auto") else host
+        out[norm] = _clamp_concurrency(parsed, DEFAULT_MAX_CONCURRENT_JOBS)
+    return out
+
+
+def default_machine_concurrency() -> dict[str, int]:
+    return normalize_machine_concurrency(load_user_config().get("machine_concurrency"))
+
+
+def resolve_machine_concurrency_limit(
+    host_alias: str,
+    machine_limits: dict[str, int] | None = None,
+    default_limit: int | None = None,
+) -> int:
+    fallback = _clamp_concurrency(
+        default_max_concurrent_jobs() if default_limit is None else default_limit,
+        DEFAULT_MAX_CONCURRENT_JOBS,
+    )
+    limits = default_machine_concurrency() if machine_limits is None else machine_limits
+    key = (host_alias or "local").strip() or "local"
+    norm_key = "local" if key.lower() in ("local", "auto") else key
+    if norm_key in limits:
+        return _clamp_concurrency(limits[norm_key], fallback)
+    lowered = norm_key.lower()
+    for alias, limit in limits.items():
+        if alias.lower() == lowered:
+            return _clamp_concurrency(limit, fallback)
+    return fallback
+
+
+def sha256_bytes(data: bytes) -> str:
+    return hashlib.sha256(data).hexdigest()
+
+
+def sha256_file(path: Path) -> str:
+    h = hashlib.sha256()
+    with path.open("rb") as fh:
+        for chunk in iter(lambda: fh.read(65536), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def parse_strict_bool(value: Any, *, field_name: str = "value") -> bool:
+    if isinstance(value, bool):
+        return value
+    raise ValueError(f"Expected boolean for {field_name}, got {type(value).__name__}: {value!r}")
+
+
+@dataclass
+class WorkerIdentity:
+    """Bound identity for a Worker executing controlled data-plane commands."""
+
+    is_worker: bool = False
+    run_id: str = ""
+    task_id: str = ""
+    attempt_id: str = ""
+    actor: str = ""
+    role: str = ""
+
+    @classmethod
+    def from_env(cls, env: dict[str, str] | None = None) -> "WorkerIdentity":
+        src = env if env is not None else os.environ
+        flag = str(src.get(ENV_HFLOW_WORKER, "")).strip().lower()
+        is_w = flag in ("1", "true", "yes", "on")
+        return cls(
+            is_worker=is_w,
+            run_id=str(src.get(ENV_HFLOW_RUN_ID, "")).strip(),
+            task_id=str(src.get(ENV_HFLOW_TASK_ID, "")).strip(),
+            attempt_id=str(src.get(ENV_HFLOW_ATTEMPT_ID, "")).strip(),
+            actor=str(src.get(ENV_HFLOW_ACTOR, "")).strip() or str(src.get(ENV_HFLOW_TASK_ID, "")).strip(),
+            role=str(src.get(ENV_HFLOW_ROLE, "")).strip(),
+        )
+
+    def to_env_dict(self) -> dict[str, str]:
+        return {
+            ENV_HFLOW_WORKER: "1",
+            ENV_HFLOW_RUN_ID: self.run_id,
+            ENV_HFLOW_TASK_ID: self.task_id,
+            ENV_HFLOW_ATTEMPT_ID: self.attempt_id,
+            ENV_HFLOW_ACTOR: self.actor or self.task_id,
+            ENV_HFLOW_ROLE: self.role,
+        }
+
+
+@dataclass
+class QaPolicy:
+    risk_tier: str = "medium"
+    skip_audit: bool = False
+    max_fix_rounds: int = DEFAULT_MAX_FIX_ROUNDS
+    enable_auto_escalation: bool = True
+    max_duration_secs: int = 3600
+    max_cost_usd: float = 25.0
+
+    @classmethod
+    def from_dict(cls, raw: dict[str, Any] | None, risk_tier: str = "medium") -> "QaPolicy":
+        data = raw or {}
+        tier = str(data.get("riskTier") or data.get("risk_tier") or risk_tier or "medium").lower()
+        if tier not in RISK_TIERS:
+            tier = "medium"
+        skip_audit = bool(data.get("skipAudit", data.get("skip_audit", tier == "trivial")))
+        max_rounds = int(
+            data.get(
+                "maxFixRounds",
+                data.get("max_fix_rounds", 3 if tier == "trivial" else DEFAULT_MAX_FIX_ROUNDS),
+            )
+        )
+        max_rounds = max(1, min(20, max_rounds))
+        return cls(
+            risk_tier=tier,
+            skip_audit=skip_audit,
+            max_fix_rounds=max_rounds,
+            enable_auto_escalation=bool(data.get("enableAutoEscalation", data.get("enable_auto_escalation", True))),
+            max_duration_secs=int(data.get("maxDurationSecs", data.get("max_duration_secs", 3600))),
+            max_cost_usd=float(data.get("maxCostUsd", data.get("max_cost_usd", 25.0))),
+        )
+
+    def to_dict(self) -> dict[str, Any]:
+        return asdict(self)
+
+
+@dataclass
+class CloseoutPolicy:
+    mode: str = "manual"  # manual | auto_merge | open_pr
+    auto_push: bool = False
+    protected_repo: bool = False
+    cleanup_all: bool = True
+
+    @classmethod
+    def from_dict(cls, raw: dict[str, Any] | None, *, default_mode: str = "manual") -> "CloseoutPolicy":
+        data = raw or {}
+        protected = bool(data.get("protectedRepo", data.get("protected_repo", False)))
+        raw_mode = data.get("mode")
+        if raw_mode is None:
+            mode = "open_pr" if protected else default_mode
+        else:
+            mode = str(raw_mode).lower()
+        if protected and mode == "auto_merge":
+            mode = "open_pr"
+        if mode not in CLOSEOUT_MODES:
+            mode = default_mode
+        return cls(
+            mode=mode,
+            auto_push=bool(data.get("autoPush", data.get("auto_push", False))),
+            protected_repo=protected,
+            cleanup_all=bool(data.get("cleanupAll", data.get("cleanup_all", True))),
+        )
+
+    def to_dict(self) -> dict[str, Any]:
+        return asdict(self)
+
+
+@dataclass
+class FleetConfig:
+    target_host: str = "auto"
+    preferred_nodes: list[str] = field(default_factory=list)
+    git_hub_host: str = field(default_factory=default_git_hub_host)
+    git_hub_base: str = field(default_factory=default_git_hub_base)
+    load_balance_strategy: str = "balanced"
+    pinned_runner: str | None = None
+    default_max_concurrent: int = field(default_factory=default_max_concurrent_jobs)
+    machine_concurrency: dict[str, int] = field(default_factory=default_machine_concurrency)
+
+    @classmethod
+    def from_dict(cls, raw: dict[str, Any] | None) -> "FleetConfig":
+        data = raw or {}
+        nodes = data.get("preferredNodes", data.get("preferred_nodes", []))
+        host_default = default_git_hub_host()
+        base_default = default_git_hub_base()
+        max_default = default_max_concurrent_jobs()
+        raw_max = data.get("defaultMaxConcurrent", data.get("default_max_concurrent", max_default))
+        raw_machine_limits = data.get("machineConcurrency", data.get("machine_concurrency"))
+        merged_limits = default_machine_concurrency()
+        if isinstance(raw_machine_limits, dict):
+            merged_limits.update(normalize_machine_concurrency(raw_machine_limits))
+        return cls(
+            target_host=str(data.get("targetHost", data.get("target_host", "auto")) or "auto"),
+            preferred_nodes=[str(n) for n in nodes] if isinstance(nodes, list) else [],
+            git_hub_host=str(data.get("gitHubHost", data.get("git_hub_host", host_default)) or host_default),
+            git_hub_base=str(data.get("gitHubBase", data.get("git_hub_base", base_default)) or base_default),
+            load_balance_strategy=str(data.get("loadBalanceStrategy", data.get("load_balance_strategy", "balanced"))),
+            pinned_runner=data.get("pinnedRunner", data.get("pinned_runner")),
+            default_max_concurrent=_clamp_concurrency(raw_max, max_default),
+            machine_concurrency=merged_limits,
+        )
+
+    def to_dict(self) -> dict[str, Any]:
+        return asdict(self)
+
+
+@dataclass
+class ExecutionSpec:
+    task_id: str
+    project: str
+    repo_path: str
+    title: str
+    description: str
+    formation: str = "auto"
+    complexity: str = "medium"
+    risk_tier: str = "medium"
+    verify_command: str = ""
+    design_doc_path: str | None = None
+    reference_repos: list[dict[str, Any]] = field(default_factory=list)
+    qa_policy: QaPolicy = field(default_factory=QaPolicy)
+    closeout_policy: CloseoutPolicy = field(default_factory=CloseoutPolicy)
+    fleet: FleetConfig = field(default_factory=FleetConfig)
+    runners: list[str] = field(default_factory=list)
+    subtasks: list[dict[str, Any]] = field(default_factory=list)
+    dry_run: bool = False
+    # v3 extensions (all optional for full OPC OS v2.0 compatibility)
+    version: str = "3.0"
+    run_id: str | None = None
+    request_id: str | None = None
+    from_next: str | None = None
+    isolation: str = "auto"  # auto | shared | worktree
+    paths: list[str] = field(default_factory=list)
+    hypotheses: list[dict[str, Any]] = field(default_factory=list)
+    criteria: list[str] = field(default_factory=list)
+    max_relays: int = 4
+    max_pair_cycles: int = 4
+    pair_timeout_secs: int = 1200
+    target_sha: str | None = None
+    target_branch: str | None = None
+    mainline_verdict_ref: str | None = None
+    post_formations: list[str] = field(default_factory=list)
+    allow_same_family_race: bool = False
+    verify_digest: str = ""
+
+    @classmethod
+    def from_dict(cls, raw: dict[str, Any], *, strict_formation: bool = False) -> "ExecutionSpec":
+        raw_formation = str(raw.get("formation") or "auto").lower()
+        if raw_formation not in FORMATION_MODES:
+            if strict_formation:
+                raise ValueError(f"Unknown formation mode: {raw_formation!r}. Valid: {', '.join(FORMATION_MODES)}")
+            raw_formation = "auto"
+        complexity = str(raw.get("complexity") or "medium").lower()
+        if complexity not in ("simple", "medium", "complex"):
+            complexity = "medium"
+        risk_tier = str(
+            raw.get("riskTier", raw.get("risk_tier")) or ("high" if complexity == "complex" else "medium")
+        ).lower()
+        qa = QaPolicy.from_dict(raw.get("qaPolicy") or raw.get("qa_policy"), risk_tier=risk_tier)
+        # Preserve OPC OS v2.0 spec default (auto_merge unless protected) when version == "2.0" or closeoutPolicy present
+        spec_ver = str(raw.get("version") or "3.0")
+        has_cp = bool(raw.get("closeoutPolicy") or raw.get("closeout_policy"))
+        default_cm = "auto_merge" if (spec_ver.startswith("2.") or has_cp) else "manual"
+        closeout = CloseoutPolicy.from_dict(
+            raw.get("closeoutPolicy") or raw.get("closeout_policy"),
+            default_mode=default_cm,
+        )
+        fleet = FleetConfig.from_dict(raw.get("fleet"))
+        raw_paths = raw.get("paths") or raw.get("ownedPaths") or raw.get("owned_paths") or []
+        if isinstance(raw_paths, str):
+            raw_paths = [p.strip() for p in raw_paths.split(",") if p.strip()]
+        return cls(
+            task_id=str(raw.get("taskId", raw.get("task_id", f"task-{int(time.time())}"))),
+            project=str(raw.get("project", "default")),
+            repo_path=str(raw.get("repoPath", raw.get("repo_path", "."))),
+            title=str(raw.get("title", "Untitled Task")),
+            description=str(raw.get("description", "")),
+            formation=raw_formation,
+            complexity=complexity,
+            risk_tier=qa.risk_tier,
+            verify_command=str(raw.get("verifyCommand", raw.get("verify_command", ""))),
+            design_doc_path=raw.get("designDocPath", raw.get("design_doc_path")),
+            reference_repos=list(raw.get("referenceRepos", raw.get("reference_repos", [])) or []),
+            qa_policy=qa,
+            closeout_policy=closeout,
+            fleet=fleet,
+            runners=list(raw.get("runners") or []),
+            subtasks=list(raw.get("subtasks") or []),
+            dry_run=bool(raw.get("dryRun", raw.get("dry_run", False))),
+            version=spec_ver,
+            run_id=raw.get("runId", raw.get("run_id")),
+            request_id=raw.get("requestId", raw.get("request_id")),
+            from_next=raw.get("fromNext", raw.get("from_next")),
+            isolation=str(raw.get("isolation", "auto") or "auto"),
+            paths=list(raw_paths),
+            hypotheses=list(raw.get("hypotheses") or []),
+            criteria=list(raw.get("criteria") or []),
+            max_relays=max(1, int(raw.get("maxRelays", raw.get("max_relays", 4)))),
+            max_pair_cycles=max(1, int(raw.get("maxPairCycles", raw.get("max_pair_cycles", 4)))),
+            pair_timeout_secs=max(30, int(raw.get("pairTimeoutSecs", raw.get("pair_timeout_secs", 1200)))),
+            target_sha=raw.get("targetSha", raw.get("target_sha")),
+            target_branch=raw.get("targetBranch", raw.get("target_branch")),
+            mainline_verdict_ref=raw.get("mainlineVerdictRef", raw.get("mainline_verdict_ref")),
+            post_formations=list(raw.get("postFormations", raw.get("post_formations", [])) or []),
+            allow_same_family_race=bool(raw.get("allowSameFamilyRace", raw.get("allow_same_family_race", False))),
+        )
+
+    def to_dict(self) -> dict[str, Any]:
+        return asdict(self)
+
+
+@dataclass
+class EventEnvelope:
+    run_id: str
+    seq: int
+    event_id: str
+    type: str
+    ts: str
+    actor: str
+    task_id: str = ""
+    attempt_id: str = ""
+    to: str = ""
+    subject_sha: str = ""
+    in_reply_to: str = ""
+    payload_ref: str = ""
+    payload: dict[str, Any] = field(default_factory=dict)
+    schema_version: int = SCHEMA_VERSION
+
+    def to_dict(self) -> dict[str, Any]:
+        return asdict(self)
+
+
+@dataclass
+class Briefing:
+    run_id: str
+    task_id: str
+    attempt_id: str
+    role: str
+    mode: str
+    base_sha: str
+    target_ref: str
+    objective: str
+    non_goals: list[str] = field(default_factory=list)
+    allowed_paths: list[str] = field(default_factory=list)
+    verify_commands: list[str] = field(default_factory=list)
+    acceptance_criteria: list[str] = field(default_factory=list)
+    dependency_refs: list[dict[str, Any]] = field(default_factory=list)
+    next_checkpoint_ref: str = ""
+    replay_after: int = 0
+    constraints: list[str] = field(default_factory=list)
+    schema_version: int = SCHEMA_VERSION
+
+    def to_dict(self) -> dict[str, Any]:
+        return asdict(self)
+
+    def to_markdown(self) -> str:
+        lines = [
+            f"# Briefing: {self.task_id} ({self.role} · {self.mode})",
+            "",
+            f"- **run_id**: `{self.run_id}`",
+            f"- **attempt_id**: `{self.attempt_id}`",
+            f"- **base_sha**: `{self.base_sha}`",
+            f"- **target_ref**: `{self.target_ref}`",
+            "",
+            "## 目标",
+            self.objective or "(未指定)",
+            "",
+            "## 非目标",
+            *([f"- {x}" for x in self.non_goals] if self.non_goals else ["- 禁止修改未声明范围与外部仓"]),
+            "",
+            "## 允许路径",
+            *([f"- `{p}`" for p in self.allowed_paths] if self.allowed_paths else ["- (整仓范围，遵循隔离模式约束)"]),
+            "",
+            "## 验收标准与硬检命令",
+            *([f"- 命令: `{c}`" for c in self.verify_commands] if self.verify_commands else ["- (无显式验证命令)"]),
+            *([f"- 标准: {c}" for c in self.acceptance_criteria]),
+        ]
+        if self.dependency_refs:
+            lines.extend(["", "## 上游依赖产物", *[f"- {json.dumps(d, ensure_ascii=False)}" for d in self.dependency_refs]])
+        if self.next_checkpoint_ref:
+            lines.extend(["", f"## 接力检查点\n- `{self.next_checkpoint_ref}`"])
+        if self.constraints:
+            lines.extend(["", "## 约束", *[f"- {c}" for c in self.constraints]])
+        return "\n".join(lines) + "\n"
+
+
+@dataclass
+class NextCheckpoint:
+    checkpoint_id: str
+    run_id: str
+    task_id: str
+    attempt_id: str
+    base_sha: str
+    snapshot_sha: str
+    branch: str
+    runner: str
+    previous_checkpoint_id: str = ""
+    round: int = 1
+    completed: list[str] = field(default_factory=list)
+    verified_delta: str = ""
+    passing_tests: list[str] = field(default_factory=list)
+    failed_dead_ends: list[str] = field(default_factory=list)
+    remaining: list[str] = field(default_factory=list)
+    next_instructions: str = ""
+    evidence_refs: list[str] = field(default_factory=list)
+    verify_passed: bool = False
+    done: bool = False
+    created_at: str = field(default_factory=utc_now_iso)
+    schema_version: int = SCHEMA_VERSION
+
+    def to_dict(self) -> dict[str, Any]:
+        return asdict(self)
+
+    @classmethod
+    def from_dict(cls, raw: dict[str, Any]) -> "NextCheckpoint":
+        return cls(
+            checkpoint_id=str(raw.get("checkpoint_id") or raw.get("id") or new_id("next")),
+            run_id=str(raw.get("run_id") or ""),
+            task_id=str(raw.get("task_id") or ""),
+            attempt_id=str(raw.get("attempt_id") or ""),
+            base_sha=str(raw.get("base_sha") or ""),
+            snapshot_sha=str(raw.get("snapshot_sha") or ""),
+            branch=str(raw.get("branch") or ""),
+            runner=str(raw.get("runner") or ""),
+            previous_checkpoint_id=str(raw.get("previous_checkpoint_id") or raw.get("previous_next") or ""),
+            round=int(raw.get("round", 1)),
+            completed=list(raw.get("completed") or []),
+            verified_delta=str(raw.get("verified_delta") or ""),
+            passing_tests=list(raw.get("passing_tests") or []),
+            failed_dead_ends=list(raw.get("failed_dead_ends") or raw.get("dead_ends") or []),
+            remaining=list(raw.get("remaining") or raw.get("next_steps") or []),
+            next_instructions=str(raw.get("next_instructions") or ""),
+            evidence_refs=list(raw.get("evidence_refs") or []),
+            verify_passed=bool(raw.get("verify_passed", False)),
+            done=bool(raw.get("done", False)),
+            created_at=str(raw.get("created_at") or utc_now_iso()),
+        )
+
+
+@dataclass
+class BoardTask:
+    id: str
+    title: str
+    description: str = ""
+    role: str = "shard"
+    depends_on: list[str] = field(default_factory=list)
+    allowed_paths: list[str] = field(default_factory=list)
+    runner_hint: str | None = None
+    required_checks: list[str] = field(default_factory=list)
+    priority: int = 0
+    status: str = "queued"
+    active_attempt_id: str = ""
+    accepted_sha: str = ""
+
+    def to_dict(self) -> dict[str, Any]:
+        return asdict(self)
+
+    @classmethod
+    def from_dict(cls, raw: dict[str, Any]) -> "BoardTask":
+        raw_paths = raw.get("allowed_paths") or raw.get("paths") or raw.get("owned_paths") or raw.get("ownedPaths") or []
+        if isinstance(raw_paths, str):
+            raw_paths = [p.strip() for p in raw_paths.split(",") if p.strip()]
+        raw_deps = raw.get("depends_on") or raw.get("dependsOn") or raw.get("deps") or []
+        if isinstance(raw_deps, str):
+            raw_deps = [d.strip() for d in raw_deps.split(",") if d.strip()]
+        return cls(
+            id=str(raw.get("id") or raw.get("name") or "").strip(),
+            title=str(raw.get("title") or raw.get("name") or raw.get("id") or "").strip(),
+            description=str(raw.get("description") or ""),
+            role=str(raw.get("role") or "shard"),
+            depends_on=list(raw_deps),
+            allowed_paths=list(raw_paths),
+            runner_hint=raw.get("runner_hint") or raw.get("runner"),
+            required_checks=list(raw.get("required_checks") or []),
+            priority=int(raw.get("priority", 0)),
+            status=str(raw.get("status") or "queued"),
+            active_attempt_id=str(raw.get("active_attempt_id") or ""),
+            accepted_sha=str(raw.get("accepted_sha") or ""),
+        )
+
+
+@dataclass
+class TaskBoard:
+    run_id: str
+    revision: int = 1
+    tasks: list[BoardTask] = field(default_factory=list)
+    schema_version: int = SCHEMA_VERSION
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "schema_version": self.schema_version,
+            "run_id": self.run_id,
+            "revision": self.revision,
+            "tasks": [t.to_dict() for t in self.tasks],
+        }
+
+
+@dataclass
+class WriteClaim:
+    claim_id: str
+    run_id: str
+    task_id: str
+    attempt_id: str
+    workspace: str
+    paths: list[str] = field(default_factory=list)
+    lease_expires_at: float = 0.0
+    active: bool = True
+
+    def to_dict(self) -> dict[str, Any]:
+        return asdict(self)
+
+
+@dataclass
+class ArtifactEntry:
+    kind: str
+    uri: str
+    sha256: str
+    size_bytes: int
+    media_type: str = "application/octet-stream"
+
+    def to_dict(self) -> dict[str, Any]:
+        return asdict(self)
+
+
+@dataclass
+class ArtifactManifest:
+    manifest_id: str
+    run_id: str
+    task_id: str
+    attempt_id: str
+    base_sha: str
+    subject_sha: str
+    entries: list[ArtifactEntry] = field(default_factory=list)
+    created_at: str = field(default_factory=utc_now_iso)
+    schema_version: int = SCHEMA_VERSION
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "schema_version": self.schema_version,
+            "manifest_id": self.manifest_id,
+            "run_id": self.run_id,
+            "task_id": self.task_id,
+            "attempt_id": self.attempt_id,
+            "base_sha": self.base_sha,
+            "subject_sha": self.subject_sha,
+            "entries": [e.to_dict() for e in self.entries],
+            "created_at": self.created_at,
+        }
+
+
+@dataclass
+class VerifyResult:
+    check_id: str
+    command: str
+    subject_sha: str
+    status: str  # pass | fail | not_run | timeout | error
+    exit_code: int | None = None
+    duration_ms: int = 0
+    output_tail: str = ""
+    log_ref: str = ""
+    env_fingerprint: str = ""
+    started_at: str = field(default_factory=utc_now_iso)
+
+    @property
+    def passed(self) -> bool:
+        return self.status == "pass"
+
+    def to_dict(self) -> dict[str, Any]:
+        d = asdict(self)
+        d["passed"] = self.passed
+        return d
+
+
+@dataclass
+class AuditVerdict:
+    passed: bool
+    verify_passed: bool
+    auditor_runner: str
+    summary: str
+    defects: list[str] = field(default_factory=list)
+    error_fingerprint: str = ""
+    verify_output_tail: str = ""
+    skipped_audit: bool = False
+    # v3 structured fields
+    verdict_id: str = field(default_factory=lambda: new_id("vrd"))
+    run_id: str = ""
+    task_id: str = ""
+    attempt_id: str = ""
+    subject_sha: str = ""
+    criteria_rev: str = "v1"
+    kind: str = "independent_audit"
+    decision: str = ""  # pass | fail | inconclusive
+    model_family: str = ""
+    evidence_refs: list[str] = field(default_factory=list)
+    findings: list[dict[str, Any]] = field(default_factory=list)
+    score: float | None = None
+    created_at: str = field(default_factory=utc_now_iso)
+    schema_version: int = SCHEMA_VERSION
+
+    def __post_init__(self) -> None:
+        if not self.decision:
+            self.decision = "pass" if self.passed else "fail"
+        if self.decision not in VERDICT_DECISIONS:
+            self.decision = "inconclusive"
+            self.passed = False
+        if self.decision != "pass":
+            self.passed = False
+
+    def to_dict(self) -> dict[str, Any]:
+        return asdict(self)
+
+
+@dataclass
+class VerdictComparison:
+    subject_sha: str
+    criteria_rev: str
+    mainline_verdict_id: str
+    audit_verdict_id: str
+    outcome: str  # match_pass | match_fail | mismatch | stale | inconclusive
+    details: str = ""
+    discrepancies: list[str] = field(default_factory=list)
+
+    def to_dict(self) -> dict[str, Any]:
+        return asdict(self)
+
+
+@dataclass
+class RunnerProfile:
+    id: str
+    adapter: str  # herdr | headless | ssh_tmux | mock
+    binary: str
+    model_id: str
+    model_family: str
+    tier: str = "mid"  # high | mid | low
+    quota_bucket: str = ""
+    interactive: bool = True
+    structured_output: bool = False
+    supports_add_dir: bool = True
+    supports_readonly: bool = False
+    allowed_hosts: list[str] = field(default_factory=lambda: ["local"])
+
+    def to_dict(self) -> dict[str, Any]:
+        return asdict(self)
+
+
+@dataclass
+class RunnerHealth:
+    runner_id: str
+    host_id: str = "local"
+    status: str = "unknown"  # healthy | degraded | blocked | unknown
+    failure_domain: str = ""  # none | cli_compat | auth | rate_limit | network | missing_key
+    reason: str = ""
+    checked_at: float = field(default_factory=time.time)
+    retry_after: float = 0.0
+    binary_version: str = ""
+
+    def is_usable(self, now: float | None = None) -> bool:
+        t = time.time() if now is None else now
+        if self.status == "healthy":
+            return True
+        if self.status == "degraded" and self.retry_after > 0 and t >= self.retry_after:
+            return True
+        return False
+
+    def to_dict(self) -> dict[str, Any]:
+        return asdict(self)
+
+
+@dataclass
+class QuotaBucket:
+    bucket_id: str
+    max_concurrent: int = 4
+    in_flight: int = 0
+    retry_after: float = 0.0
+    status: str = "healthy"  # healthy | rate_limited | blocked
+
+    def to_dict(self) -> dict[str, Any]:
+        return asdict(self)
+
+
+@dataclass
+class CloseoutResult:
+    ok: bool
+    policy: str
+    status: str  # plan_ready | committed | merged | pr_open | cleaned | failed
+    commit_sha: str | None = None
+    target_branch: str | None = None
+    work_branch: str | None = None
+    pr_url: str | None = None
+    cleaned_worktrees: bool = False
+    cleaned_branches: bool = False
+    cleaned_temp_dirs: bool = False
+    cleaned_terminals: bool = False
+    summary: str = ""
+    plan_only: bool = False
+    verified_sha: str | None = None
+
+    def to_dict(self) -> dict[str, Any]:
+        return asdict(self)
+
+
+@dataclass
+class FleetNode:
+    id: str
+    host_alias: str
+    hostname: str | None = None
+    os: str = "linux"
+    is_local: bool = False
+    online: bool = False
+    executor_kind: str = "ssh_tmux"  # herdr | ssh_tmux
+    load1: float | None = None
+    ncpu: int | None = None
+    mem_free_mb: int | None = None
+    gpus: list[dict[str, Any]] = field(default_factory=list)
+    available_clis: list[str] = field(default_factory=list)
+    active_jobs: int = 0
+    git_hub_ready: bool = False
+    max_concurrent: int | None = None
+
+    def to_dict(self) -> dict[str, Any]:
+        return asdict(self)
+
+
+class EventEmitter:
+    """Emits NDJSON events (`--json-events`) for OPC OS & CLI observability, with optional ledger sink."""
+
+    def __init__(
+        self,
+        json_mode: bool = False,
+        stream: Any = None,
+        callback: Callable[[dict[str, Any]], None] | None = None,
+        run_id: str = "",
+    ):
+        self.json_mode = json_mode
+        self.stream = stream or sys.stdout
+        self.callback = callback
+        self.run_id = run_id
+        self.history: list[dict[str, Any]] = []
+
+    def emit(self, event_type: str, **payload: Any) -> dict[str, Any]:
+        evt: dict[str, Any] = {
+            "ts": utc_now_iso(),
+            "event": event_type,
+            **payload,
+        }
+        if self.run_id and "run_id" not in evt:
+            evt["run_id"] = self.run_id
+        self.history.append(evt)
+        if self.callback:
+            self.callback(evt)
+        if self.json_mode:
+            self.stream.write(json.dumps(evt, ensure_ascii=False) + "\n")
+            self.stream.flush()
+        return evt
+
+
+@dataclass(frozen=True)
+class GraphNode:
+    id: str
+    kind: str  # GRAPH_NODE_KINDS
+    owner: str | None
+    label: str
+    status: str
+    data: dict[str, Any] = field(default_factory=dict)
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "id": self.id,
+            "kind": self.kind,
+            "owner": self.owner,
+            "label": self.label,
+            "status": self.status,
+            "data": dict(self.data),
+        }
+
+    @classmethod
+    def from_dict(cls, raw: dict[str, Any]) -> "GraphNode":
+        return cls(
+            id=str(raw["id"]),
+            kind=str(raw["kind"]),
+            owner=raw.get("owner"),
+            label=str(raw.get("label", "")),
+            status=str(raw.get("status", "unknown")),
+            data=dict(raw.get("data") or {}),
+        )
+
+
+@dataclass(frozen=True)
+class GraphEdge:
+    id: str
+    kind: str  # GRAPH_EDGE_KINDS
+    source: str
+    target: str
+    data: dict[str, Any] | None = None
+
+    def to_dict(self) -> dict[str, Any]:
+        out: dict[str, Any] = {
+            "id": self.id,
+            "kind": self.kind,
+            "from": self.source,
+            "to": self.target,
+        }
+        if self.data is not None:
+            out["data"] = dict(self.data)
+        return out
+
+    @classmethod
+    def from_dict(cls, raw: dict[str, Any]) -> "GraphEdge":
+        data = raw.get("data")
+        return cls(
+            id=str(raw["id"]),
+            kind=str(raw["kind"]),
+            source=str(raw["from"]),
+            target=str(raw["to"]),
+            data=dict(data) if isinstance(data, dict) else None,
+        )
+
+
+@dataclass(frozen=True)
+class GraphLiveTerminal:
+    address: str
+    status: str
+    pane_id: str | None = None
+    tab_id: str | None = None
+
+    def to_dict(self) -> dict[str, Any]:
+        out: dict[str, Any] = {"address": self.address, "status": self.status}
+        if self.pane_id:
+            out["pane_id"] = self.pane_id
+        if self.tab_id:
+            out["tab_id"] = self.tab_id
+        return out
+
+
+@dataclass(frozen=True)
+class GraphLiveState:
+    status: str  # ok | unavailable
+    observed_at: str
+    terminals: dict[str, GraphLiveTerminal] = field(default_factory=dict)
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "status": self.status,
+            "observed_at": self.observed_at,
+            "terminals": {k: v.to_dict() for k, v in sorted(self.terminals.items())},
+        }
+
+
+@dataclass(frozen=True)
+class GraphSnapshot:
+    scope_kind: str  # run | batch | repo
+    scope_id: str
+    revision: str
+    event_cursors: dict[str, int]
+    nodes: tuple[GraphNode, ...] = ()
+    edges: tuple[GraphEdge, ...] = ()
+    live: GraphLiveState | None = None
+    schema_version: int = GRAPH_SCHEMA_VERSION
+
+    def to_dict(self) -> dict[str, Any]:
+        out: dict[str, Any] = {
+            "schema_version": self.schema_version,
+            "scope": {"kind": self.scope_kind, "id": self.scope_id},
+            "revision": self.revision,
+            "event_cursors": dict(sorted(self.event_cursors.items())),
+            "nodes": [n.to_dict() for n in self.nodes],
+            "edges": [e.to_dict() for e in self.edges],
+        }
+        if self.live is not None:
+            out["live"] = self.live.to_dict()
+        return out
+
+
+def default_viz_dir(ledger_db_path: Path | None = None) -> Path:
+    """Return atomic viz snapshot cache directory alongside ledger.db (~/.herdr/hflow/viz)."""
+    base = ledger_db_path.parent if ledger_db_path is not None else default_hflow_home()
+    return base / "viz"
+
+
+@dataclass(frozen=True)
+class RunnerTelemetryStats:
+    """Rolling reliability and latency metrics for one runner, model, or family."""
+
+    key: str
+    cli: str = ""
+    model_id: str = ""
+    model_family: str = "unknown"
+    total: int = 0
+    ok_count: int = 0
+    verify_total: int = 0
+    verify_pass_count: int = 0
+    recent_failures: int = 0
+    avg_duration_secs: float = 0.0
+    reliability: float = 0.75
+    degraded: bool = False
+    top_failure_domain: str = ""
+    last_recorded_at: float = 0.0
+
+    def to_dict(self) -> dict[str, Any]:
+        return asdict(self)
+
+    @classmethod
+    def from_dict(cls, raw: dict[str, Any]) -> "RunnerTelemetryStats":
+        return cls(
+            key=str(raw.get("key", "")),
+            cli=str(raw.get("cli", "")),
+            model_id=str(raw.get("model_id", "")),
+            model_family=str(raw.get("model_family", "unknown")),
+            total=int(raw.get("total", 0)),
+            ok_count=int(raw.get("ok_count", 0)),
+            verify_total=int(raw.get("verify_total", 0)),
+            verify_pass_count=int(raw.get("verify_pass_count", 0)),
+            recent_failures=int(raw.get("recent_failures", 0)),
+            avg_duration_secs=float(raw.get("avg_duration_secs", 0.0)),
+            reliability=float(raw.get("reliability", 0.75)),
+            degraded=bool(raw.get("degraded", False)),
+            top_failure_domain=str(raw.get("top_failure_domain", "")),
+            last_recorded_at=float(raw.get("last_recorded_at", 0.0)),
+        )

@@ -1,0 +1,3418 @@
+#!/usr/bin/env python3
+"""Stateful 2-level multi-agent orchestrator for Herdr (hc + herdr-app)."""
+
+import argparse
+import concurrent.futures
+import fnmatch
+import hashlib
+import json
+import os
+from pathlib import Path
+import re
+import shutil
+import subprocess
+import sys
+import threading
+import time
+
+def _default_extra_path() -> list[str]:
+    home = Path.home()
+    paths = [
+        str(home / ".local" / "bin"),
+        str(home / ".opencode" / "bin"),
+    ]
+    nvm_root = home / ".nvm" / "versions" / "node"
+    if nvm_root.is_dir():
+        versions = sorted(
+            (p / "bin" for p in nvm_root.iterdir() if (p / "bin").is_dir()),
+            reverse=True,
+        )
+        if versions:
+            paths.append(str(versions[0]))
+    paths.extend(["/opt/homebrew/bin", "/usr/local/bin"])
+    return paths
+
+
+EXTRA_PATH = _default_extra_path()
+
+RUNNERS = {
+    "codex": {"bin": "codex", "template": "worker-codex", "tier": "第一组·高难攻坚"},
+    "claude": {"bin": "claude", "template": "worker-claude", "tier": "第一组·高难/复杂工程 (Claude Code)"},
+    "agy": {"bin": "agy", "template": "worker-agy", "tier": "第一组·高难/跨模块"},
+    "cursor-high": {
+        "bin": "cursor-agent",
+        "template": "worker-cursor-high",
+        "tier": "第一组·机动高配 (claude-opus-5-5-high)",
+    },
+    "grok": {"bin": "grok", "template": "worker-grok", "tier": "第二组·中坚业务"},
+    "cursor-mid": {
+        "bin": "cursor-agent",
+        "template": "worker-cursor-mid",
+        "tier": "第二组·默认/机动中配 (grok-4.7-xhigh-fast)",
+    },
+    "cursor-sonnet": {
+        "bin": "cursor-agent",
+        "template": "worker-cursor-sonnet",
+        "tier": "第二组·机动中配 (claude-sonnet-5-5-high)",
+    },
+    "omp": {"bin": "omp", "template": "worker-omp", "tier": "第三组·轻量/单测"},
+    "cursor-low": {
+        "bin": "cursor-agent",
+        "template": "worker-cursor-low",
+        "tier": "第三组·机动低配 (grok-4.7-medium-fast)",
+    },
+    "cursor-glm": {
+        "bin": "cursor-agent",
+        "template": "worker-cursor-glm",
+        "tier": "第三组·机动低配 (GLM 5.2 / glm-5.2-high)",
+    },
+    "mock": {"bin": sys.executable, "template": None, "tier": "零开销自测"},
+}
+
+CURSOR_TIER_MODELS = {
+    "cursor-high": "claude-opus-5-5-high",
+    "cursor-mid": "grok-4.7-xhigh-fast",
+    "cursor-sonnet": "claude-sonnet-5-5-high",
+    "cursor-low": "grok-4.7-medium-fast",
+    "cursor-glm": "glm-5.2-high",
+}
+
+CURSOR_UNIFIED_TIER_MODELS = {
+    "cursor-high": "claude-opus-5-5-high",
+    "cursor-mid": "grok-4.7-xhigh-fast",
+    "cursor-sonnet": "claude-sonnet-5-5-high",
+    "cursor-low": "grok-4.7-medium-fast",
+    "cursor-glm": "glm-5.2-high",
+}
+
+
+def effective_cursor_tier_models(unified: bool | None = None) -> dict[str, str]:
+    """Merge default Cursor tier models with ModelStack catalog/pins and legacy config/env overrides."""
+    use_unified = cursor_agent_is_unified() if unified is None else unified
+    models = dict(CURSOR_UNIFIED_TIER_MODELS if use_unified else CURSOR_TIER_MODELS)
+    try:
+        from . import model_stack
+        stack = model_stack.ModelStack()
+        for tier in tuple(models.keys()):
+            resolved = stack.resolve_slot(tier, refresh=False, unified_cursor=use_unified)
+            if resolved.source != "fallback" and resolved.model_id:
+                models[tier] = resolved.model_id
+        return models
+    except Exception:
+        pass
+    cfg_path = Path(os.environ.get("HFLOW_HOME") or (Path.home() / ".herdr" / "hflow")).expanduser() / "config.json"
+    try:
+        cfg = json.loads(cfg_path.read_text(encoding="utf-8"))
+        if isinstance(cfg, dict):
+            key = "cursor_unified_models" if use_unified else "cursor_models"
+            overrides = cfg.get(key)
+            if isinstance(overrides, dict):
+                for tier, val in overrides.items():
+                    if isinstance(tier, str) and isinstance(val, str) and val.strip():
+                        models[tier] = val.strip()
+    except (OSError, ValueError):
+        pass
+    env_key = "HFLOW_CURSOR_UNIFIED_MODELS_JSON" if use_unified else "HFLOW_CURSOR_MODELS_JSON"
+    raw_env = os.environ.get(env_key, "").strip()
+    if raw_env:
+        try:
+            parsed = json.loads(raw_env)
+            if isinstance(parsed, dict):
+                for tier, val in parsed.items():
+                    if isinstance(tier, str) and isinstance(val, str) and val.strip():
+                        models[tier] = val.strip()
+        except ValueError:
+            pass
+    return models
+
+_CURSOR_UNIFIED_CACHE: bool | None = None
+
+
+def cursor_agent_is_unified() -> bool:
+    """Detect whether local `cursor-agent` is the unified Grok Build TUI (`--always-approve`)."""
+    global _CURSOR_UNIFIED_CACHE
+    if _CURSOR_UNIFIED_CACHE is not None:
+        return _CURSOR_UNIFIED_CACHE
+    if not shutil.which("cursor-agent"):
+        _CURSOR_UNIFIED_CACHE = False
+        return False
+    try:
+        proc = subprocess.run(
+            ["cursor-agent", "--help"],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            text=True,
+            timeout=5,
+            check=False,
+        )
+        out = proc.stdout or ""
+        _CURSOR_UNIFIED_CACHE = ("--always-approve" in out and "--permission-mode" in out)
+    except Exception:
+        _CURSOR_UNIFIED_CACHE = False
+    return _CURSOR_UNIFIED_CACHE
+
+
+def resolve_cursor_model(runner: str) -> str:
+    if runner.startswith("cursor:"):
+        return runner.split(":", 1)[1]
+    models = effective_cursor_tier_models()
+    return models.get(runner, models["cursor-mid"])
+
+# Equivalent Grok 4.7 xhigh medium-tier resource pool: balanced 1:1 across grok-cli and cursor-agent
+MID_GROK_POOL: tuple[str, ...] = ("grok", "cursor-mid")
+MID_BALANCED_ALIASES: frozenset[str] = frozenset(
+    {"mid", "mid-auto", "grok-auto", "grok-balance", "grok-mid"}
+)
+POOL_HISTORY_WINDOW = 20
+
+# Required CLI flags passed by hflow; probed via `<bin> --help` in `hflow doctor`.
+# Note: grok >= 1.0.92 rejects --add-dir at runtime even though --help lists it, so hflow intentionally omits it.
+CLI_FLAG_PROBES: dict[str, tuple[str, ...]] = {
+    "codex": (
+        "--no-daemon",
+        "--dangerously-bypass-approvals-and-sandbox",
+        "--dangerously-bypass-hook-trust",
+        "--add-dir",
+    ),
+    "claude": ("--dangerously-skip-permissions", "--add-dir", "--model"),
+    "agy": ("--dangerously-skip-permissions", "--mode", "--add-dir", "--model", "-i"),
+    "grok": ("--always-approve", "--permission-mode", "--sandbox", "--no-plan"),
+    "omp": ("--auto-approve", "--approval-mode", "--add-dir", "--model"),
+    "cursor-agent": ("--sandbox", "--trust", "--approve-mcps", "--add-dir", "--model"),
+}
+
+# One hflow spawn batch. The herdr-flow skill uses the same ceiling.
+MAX_CONCURRENT_JOBS = 16
+# Cap simultaneous hc run startup calls to prevent CPU/socket stampede on large batches.
+MAX_PARALLEL_LAUNCHES = 8
+
+ANSI_STRIP_RE = re.compile(r"\x1b\[[0-9;?]*[a-zA-Z~]|\x1b\][^\x07]*\x07")
+
+PROXY_ENV_KEYS = (
+    "HTTP_PROXY",
+    "HTTPS_PROXY",
+    "ALL_PROXY",
+    "NO_PROXY",
+    "http_proxy",
+    "https_proxy",
+    "all_proxy",
+    "no_proxy",
+    "RPC_PROXY_DEST_OVERRIDE",
+    "RPC_PROXY_HEADER_AS_EXTENSION",
+)
+
+TRUST_PROMPT_PATTERNS = (
+    re.compile(r"do you trust (?:the files in )?this (?:folder|directory|workspace|project)", re.I),
+    re.compile(r"trust (?:this )?(?:folder|directory|workspace|project|repository|repo)", re.I),
+    re.compile(r"yes,?\s*(?:i\s*)?(?:trust|proceed|allow|continue)", re.I),
+    re.compile(r"allow (?:access to|working in|reading|writing).*(?:folder|directory|workspace)", re.I),
+    re.compile(r"folder trust|workspace trust|directory trust|directory permission|adding a new directory|try the new fullscreen renderer", re.I),
+    re.compile(r"信任(?:此|该|当前)?(?:目录|文件夹|工作区|项目|仓库)"),
+    re.compile(r"(?:目录|文件夹|工作区)(?:信任|权限|授权)"),
+    re.compile(r"是否允许.*访问.*(?:目录|文件夹|工作区)"),
+)
+
+DANGEROUS_PROMPT_PATTERNS = (
+    re.compile(r"rm\s+-rf|force\s+push|reset\s+--hard|drop\s+(?:table|database)|delete\s+all", re.I),
+    re.compile(r"确认删除|永久删除|强制推送"),
+)
+
+DYNAMIC_FEATURE_PREAMBLE = (
+    "你是外层主控指派的 Feature Lead Worker（已设置 HFLOW_WORKER=1），独立负责一个边界清晰的子模块/Feature。\n"
+    "请严格遵守：\n"
+    "1. 允许并在 Feature 内使用自带并行工具完成调研、实现与测试自检；严禁调用外部 hflow 控制面命令（spawn/run/race/relay/pair/decompose/audit/retry/fix/merge/close/closeout）；仅当简报要求时，允许使用受控数据面（hflow mention / note / wait --for / artifact / verdict submit / board show / status）。\n"
+    "2. 仅修改任务单指定的目录/文件范围，不要越界修改其它任务或无关配置。\n"
+    "3. 严格遵守任务末尾 [同步与隔离规则]，完成后输出修改清单与自检结果，执行 touch 通知命令并保持会话待命。\n\n"
+)
+
+MOCK_WORKER_SOURCE = '''import os
+import re
+import subprocess
+import sys
+from pathlib import Path
+
+ANSI_RE = re.compile(r"\\x1b\\[[0-9;?]*[a-zA-Z~]")
+
+
+def clean_line(raw: str) -> str:
+    txt = raw.replace("\\x1b[200~", "").replace("\\x1b[201~", "")
+    txt = ANSI_RE.sub("", txt)
+    return txt.strip()
+
+
+def run_step(script_path: str, ready_path: str, label: str) -> None:
+    text = Path(script_path).read_text(encoding="utf-8", errors="replace")
+    if text.lstrip().startswith(("Task:", "# Briefing:")):
+        cmds = [ln.split("MOCK_SH:", 1)[1].strip() for ln in text.splitlines() if "MOCK_SH:" in ln]
+        for cmd in cmds:
+            res = subprocess.run(["/bin/bash", "-c", cmd], cwd=os.getcwd())
+            if res.returncode != 0:
+                print(f"[mock] {label} failed rc={res.returncode}", flush=True)
+                sys.exit(res.returncode)
+    else:
+        res = subprocess.run(["/bin/bash", script_path], cwd=os.getcwd())
+        if res.returncode != 0:
+            print(f"[mock] {label} failed rc={res.returncode}", flush=True)
+            sys.exit(res.returncode)
+    Path(ready_path).touch()
+    print(f"[mock] {label} ready", flush=True)
+
+
+def main() -> None:
+    run_step(sys.argv[1], sys.argv[2], "round-1")
+    while True:
+        line = sys.stdin.readline()
+        if not line:
+            break
+        msg = clean_line(line)
+        if not msg:
+            continue
+        if msg.startswith("MOCK_EXEC:"):
+            payload = msg[len("MOCK_EXEC:"):]
+            if ":::" in payload:
+                fb_path, next_ready = payload.split(":::", 1)
+                run_step(fb_path, next_ready, "fix-round")
+        else:
+            print(f"[mock] recv: {msg}", flush=True)
+
+
+if __name__ == "__main__":
+    main()
+'''
+
+
+def setup_env() -> None:
+    cur = os.environ.get("PATH", "")
+    parts = [p for p in EXTRA_PATH if p not in cur.split(":")]
+    if parts:
+        os.environ["PATH"] = ":".join(([cur] if cur else []) + parts)
+
+
+def hc_bin() -> str:
+    return shutil.which("hc") or str(Path.home() / ".local" / "bin" / "hc")
+
+
+def herdr_app_bin() -> str:
+    return shutil.which("herdr-app") or "/Applications/Herdr.app/Contents/MacOS/Herdr"
+
+
+def die(msg: str, code: int = 1) -> None:
+    print(f"[hflow] 错误: {msg}", file=sys.stderr)
+    sys.exit(code)
+
+
+def run_cmd(args, cwd=None, input_data=None, binary=False):
+    try:
+        return subprocess.run(
+            args,
+            cwd=str(cwd) if cwd else None,
+            input=input_data,
+            capture_output=True,
+            text=not binary,
+        )
+    except PermissionError as exc:
+        die(
+            f"权限受限，无法执行 {args[0]}（{exc}）。"
+            "若当前运行在沙箱内（如 agy 默认沙箱），请放开沙箱（BypassSandbox）后重试 hflow。"
+        )
+
+
+def git_root(start_dir=None) -> str:
+    res = run_cmd(["git", "rev-parse", "--show-toplevel"], cwd=start_dir or os.getcwd())
+    if res.returncode != 0:
+        die("当前目录不在 Git 仓库内，hflow 需要 Git 状态追踪来完成验收与合并。")
+    return str(Path(res.stdout.strip()).resolve())
+
+
+def git_head_sha(repo_root: str) -> str:
+    res = run_cmd(["git", "rev-parse", "--verify", "HEAD"], cwd=repo_root)
+    if res.returncode != 0:
+        die("当前 Git 仓库还没有任何 commit，请先做一次初始提交。")
+    return res.stdout.strip()
+
+
+def state_root_for_repo(repo_root: str) -> Path:
+    digest = hashlib.sha1(repo_root.encode("utf-8")).hexdigest()[:8]
+    slug = f"{Path(repo_root).name}-{digest}"
+    return Path.home() / ".herdr" / "hflow" / slug
+
+
+def state_file_for_batch(repo_root: str, batch_id: str) -> Path:
+    return state_root_for_repo(repo_root) / batch_id / "state.json"
+
+
+def resolve_batch_id(repo_root: str, batch_id: str | None) -> str:
+    root = state_root_for_repo(repo_root)
+    if batch_id:
+        if not state_file_for_batch(repo_root, batch_id).is_file():
+            die(f"找不到批次 '{batch_id}'（目录: {root / batch_id}）")
+        return batch_id
+    latest = root / "latest"
+    if not latest.is_file():
+        die(f"当前仓库没有活动批次记录（{root}）。请先运行 hflow spawn。")
+    bid = latest.read_text(encoding="utf-8").strip()
+    if not bid or not state_file_for_batch(repo_root, bid).is_file():
+        die(f"找不到最新批次 '{bid}' 的 state.json。")
+    return bid
+
+
+def load_state(repo_root: str, batch_id: str | None) -> tuple[str, dict]:
+    bid = resolve_batch_id(repo_root, batch_id)
+    path = state_file_for_batch(repo_root, bid)
+    return bid, json.loads(path.read_text(encoding="utf-8"))
+
+
+def save_state(repo_root: str, batch_id: str, state: dict) -> None:
+    root = state_root_for_repo(repo_root)
+    bdir = root / batch_id
+    bdir.mkdir(parents=True, exist_ok=True)
+    (bdir / "state.json").write_text(
+        json.dumps(state, ensure_ascii=False, indent=2), encoding="utf-8"
+    )
+    (root / "latest").write_text(batch_id + "\n", encoding="utf-8")
+
+
+def _publish_viz_with_background_tab(publish, *, open_tab, **options) -> None:
+    effective_open = bool(open_tab)
+    db_path = options.get("db_path")
+    if effective_open and db_path is not None:
+        try:
+            from .contracts import default_ledger_path
+
+            if Path(db_path).expanduser().resolve() != default_ledger_path().expanduser().resolve():
+                effective_open = False
+        except Exception:
+            pass
+    in_herdr = bool(effective_open and os.environ.get("HC_TERMINAL_ID", "").strip() and shutil.which(herdr_app_bin()))
+    result = publish(open_tab=effective_open and not in_herdr, **options)
+    if not in_herdr or not result.get("published"):
+        return
+
+    # Keep the saved snapshot visible even if the caller exits before the Herdr RPC completes.
+    # Bundle modules report a synthetic __file__; runpy installs their import loader in the child.
+    bundle, marker, _ = __file__.rpartition(":hflow.v1_driver")
+    if marker:
+        path = str(Path(bundle).resolve())
+        bootstrap = "import runpy, sys; runpy.run_path(sys.argv[1]); "
+    else:
+        path = str(Path(__file__).resolve().parent.parent)
+        bootstrap = "import sys; sys.path.insert(0, sys.argv[1]); "
+    opener = "from hflow.viz_auto import ensure_herdr_viz_tab; ensure_herdr_viz_tab()"
+    child = subprocess.Popen(
+        [sys.executable, "-c", bootstrap + opener, path],
+        stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+        start_new_session=True,
+    )
+    threading.Thread(target=child.wait, daemon=True).start()
+
+
+def _publish_batch_viz(repo_root, batch_id, *, open_tab=False, no_viz=False) -> None:
+    if no_viz:
+        return
+    try:
+        from . import viz_auto
+
+        if viz_auto.viz_enabled():
+            _publish_viz_with_background_tab(
+                viz_auto.publish_and_open_viz,
+                batch_id=batch_id, repo_path=repo_root, no_viz=no_viz,
+                open_tab=open_tab, interactive_hint=open_tab,
+            )
+    except Exception:
+        pass  # Keep standalone v1 execution and the batch lifecycle independent of visualization.
+
+
+def pool_balance_file() -> Path:
+    return Path.home() / ".herdr" / "hflow" / ".pool-balance.json"
+
+
+def load_mid_pool_history(path: Path | None = None) -> list[str]:
+    p = path or pool_balance_file()
+    try:
+        if not p.is_file():
+            return []
+        data = json.loads(p.read_text(encoding="utf-8"))
+        recent = data.get("mid_recent") if isinstance(data, dict) else []
+        if not isinstance(recent, list):
+            return []
+        return [r for r in recent if r in MID_GROK_POOL][-POOL_HISTORY_WINDOW:]
+    except (OSError, json.JSONDecodeError):
+        return []
+
+
+def save_mid_pool_history(recent: list[str], path: Path | None = None) -> None:
+    p = path or pool_balance_file()
+    trimmed = [r for r in recent if r in MID_GROK_POOL][-POOL_HISTORY_WINDOW:]
+    try:
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_text(
+            json.dumps({"mid_recent": trimmed}, ensure_ascii=False, indent=2),
+            encoding="utf-8",
+        )
+    except OSError:
+        pass
+
+
+def available_mid_pool(available_pool: tuple[str, ...] | None = None) -> list[str]:
+    if available_pool is not None:
+        return [r for r in available_pool if r in MID_GROK_POOL]
+    return [r for r in MID_GROK_POOL if shutil.which(runner_bin(r))]
+
+
+def _v1_existing_ledger():
+    """Open default Ledger ONLY if ledger.db already exists and not under unisolated mock hc_get."""
+    try:
+        from .contracts import ENV_HFLOW_HOME, ENV_HFLOW_LEDGER_DB, default_ledger_path
+        from .ledger import Ledger
+
+        if getattr(hc_get, "__module__", "") != __name__ and not (
+            os.environ.get(ENV_HFLOW_LEDGER_DB) or os.environ.get(ENV_HFLOW_HOME)
+        ):
+            return None
+        db_path = default_ledger_path()
+        if not db_path.is_file():
+            return None
+        return Ledger(db_path=db_path)
+    except Exception:
+        return None
+
+
+def _v1_runner_model_info(runner: str) -> tuple[str, str, str]:
+    """Return `(binary, model_id, model_family)` for a v1 runner without spawning subprocesses."""
+    try:
+        binary = runner_bin(runner)
+    except Exception:
+        binary = runner.split(":", 1)[0]
+    model_id = ""
+    family = "unknown"
+    try:
+        from . import model_stack
+        if ":" in runner:
+            model_id = runner.split(":", 1)[1].strip()
+            family = model_stack.detect_model_family(model_id)
+        elif runner in CURSOR_TIER_MODELS:
+            model_id = resolve_cursor_model(runner)
+            family = model_stack.detect_model_family(model_id)
+        else:
+            resolved = model_stack.ModelStack().resolve_slot(runner, refresh=False)
+            model_id = resolved.effective_model or resolved.model_id
+            family = resolved.model_family
+    except Exception:
+        if ":" in runner:
+            model_id = runner.split(":", 1)[1].strip()
+    return binary, model_id, family
+
+
+def _record_v1_incident(runner: str, text: str, *, source: str, failure_domain: str = "") -> None:
+    ledger = _v1_existing_ledger()
+    if ledger is None:
+        return
+    try:
+        from . import selftest
+        binary, model_id, _ = _v1_runner_model_info(runner)
+        selftest.record_incident(
+            ledger,
+            text=text,
+            runner_id=runner,
+            binary=binary,
+            model_id=model_id,
+            host_id="local",
+            formation="v1_batch",
+            source=source,
+            failure_domain=failure_domain,
+        )
+    except Exception:
+        pass
+
+
+def _record_v1_telemetry(runner: str, *, ok: bool, outcome: str, duration_secs: float) -> None:
+    ledger = _v1_existing_ledger()
+    if ledger is None:
+        return
+    try:
+        record_fn = getattr(ledger, "record_runner_telemetry", None)
+        if not callable(record_fn):
+            return
+        binary, model_id, family = _v1_runner_model_info(runner)
+        record_fn(
+            runner_id=runner,
+            ok=ok,
+            cli=binary,
+            model_id=model_id,
+            model_family=family,
+            formation="v1_batch",
+            role="worker",
+            host_id="local",
+            verify_passed=None,
+            failure_domain="" if ok else outcome.lower(),
+            duration_secs=max(0.0, duration_secs),
+        )
+    except Exception:
+        pass
+
+
+def resolve_mid_balanced_batch(
+    norm_runners: list[str],
+    recent_history: list[str] | None = None,
+    available_pool: tuple[str, ...] | None = None,
+    telemetry: dict | None = None,
+) -> tuple[list[str], list[str]]:
+    """Resolve 'mid' balanced placeholders across MID_GROK_POOL (grok <-> cursor-mid).
+
+    Prefers the non-degraded side when empirical telemetry flags one side degraded,
+    and otherwise prioritizes strict 1:1 balance inside the current batch, tie-breaking
+    by lower usage in the sliding cross-batch history window and alternating away from
+    the last dispatch.
+    """
+    pool = available_mid_pool(available_pool)
+    if "mid" in norm_runners and not pool:
+        die("均衡池 'mid' 需要至少安装 grok 或 cursor-agent 之一。")
+
+    stats: dict = {}
+    if telemetry is not None:
+        stats = dict(telemetry)
+    elif "mid" in norm_runners:
+        ledger = _v1_existing_ledger()
+        if ledger is not None:
+            try:
+                summarize = getattr(ledger, "summarize_runner_telemetry", None)
+                if callable(summarize):
+                    stats = summarize(group_by="runner") or {}
+            except Exception:
+                stats = {}
+
+    degraded_map = {
+        cand: bool(getattr(stats.get(cand), "degraded", False))
+        for cand in pool
+    }
+
+    in_batch = {r: 0 for r in MID_GROK_POOL}
+    for r in norm_runners:
+        if r in in_batch:
+            in_batch[r] += 1
+
+    hist = [r for r in (recent_history or []) if r in MID_GROK_POOL][-POOL_HISTORY_WINDOW:]
+    resolved: list[str] = []
+    for r in norm_runners:
+        if r == "mid":
+            best = min(
+                pool,
+                key=lambda cand: (
+                    1 if degraded_map.get(cand, False) else 0,
+                    in_batch[cand],
+                    hist.count(cand),
+                    1 if (hist and hist[-1] == cand) else 0,
+                    pool.index(cand),
+                ),
+            )
+            in_batch[best] += 1
+            hist.append(best)
+            hist = hist[-POOL_HISTORY_WINDOW:]
+            resolved.append(best)
+        else:
+            if r in MID_GROK_POOL:
+                hist.append(r)
+                hist = hist[-POOL_HISTORY_WINDOW:]
+            resolved.append(r)
+    return resolved, hist[-POOL_HISTORY_WINDOW:]
+
+
+def resolve_retry_runner(
+    old_runner: str,
+    raw_runner: str,
+    recent_history: list[str] | None = None,
+    available_pool: tuple[str, ...] | None = None,
+) -> str:
+    low = raw_runner.strip().lower()
+    if low == "same":
+        return old_runner
+    if low in ("alt", "swap") or low in MID_BALANCED_ALIASES:
+        pool = available_mid_pool(available_pool)
+        if not pool:
+            die("无法切换均衡池 runner：未检测到已安装的 grok 或 cursor-agent。")
+        if old_runner in pool and len(pool) >= 2:
+            for cand in pool:
+                if cand != old_runner:
+                    return cand
+        resolved, _ = resolve_mid_balanced_batch(
+            ["mid"], recent_history=recent_history, available_pool=tuple(pool)
+        )
+        return resolved[0]
+    return normalize_runner(raw_runner)
+
+
+def normalize_runner(raw: str) -> str:
+    s = raw.strip()
+    low = s.lower()
+    if low in MID_BALANCED_ALIASES:
+        return "mid"
+    if low == "grok-cli":
+        return "grok"
+    if low in ("cursor", "cursor-agent"):
+        return "cursor-mid"
+    if low in ("cursor-opus", "opus"):
+        return "cursor-high"
+    if low in ("cursor-sonnet", "sonnet"):
+        return "cursor-sonnet"
+    if low in ("omp-glm", "glm-5.3", "glm-5p3"):
+        resolved_model = "zai-org/GLM-5.3"
+        try:
+            from . import model_stack
+            rs = model_stack.ModelStack().resolve_slot("omp-glm", refresh=False)
+            if rs.model_id:
+                resolved_model = rs.model_id
+        except Exception:
+            pass
+        return f"omp:{resolved_model}"
+    if low == "glm-5.3-flash":
+        return "omp:zai-org/GLM-5.3-Flash"
+    if low in ("glm", "glm-5.2"):
+        return "cursor-glm"
+    if low.startswith("cursor:"):
+        model_id = s.split(":", 1)[1].strip()
+        mlow = model_id.lower()
+        if mlow in ("auto", "default", "default[]") or mlow.startswith("composer"):
+            die(
+                f"已按规则禁用 Cursor 的 auto 与 composer 模型 ('{raw}')；"
+                "高档请用 cursor-high，中档请用 mid / grok / cursor-mid 或 cursor-sonnet，低档请用 cursor-low / cursor-glm / omp-glm（运行 hflow models show 查看实时映射）。"
+            )
+        if mlow in ("glm-5.3", "glm-5p3"):
+            model_id = "glm-5.2-high"
+        if not model_id or not re.match(r"^[a-zA-Z0-9._:\[\]=,@/-]+$", model_id):
+            die(f"非法的 cursor 模型 ID: '{raw}'（示例: cursor:claude-sonnet-5-5-high）")
+        return f"cursor:{model_id}"
+    if low.startswith("omp:"):
+        model_id = s.split(":", 1)[1].strip()
+        if not model_id or not re.match(r"^[a-zA-Z0-9._:\[\]=,@/-]+$", model_id):
+            die(f"非法的 omp 模型 ID: '{raw}'（示例: omp:zai-org/GLM-5.3）")
+        return f"omp:{model_id}"
+    if low.startswith("agy:"):
+        model_id = s.split(":", 1)[1].strip()
+        if not model_id or not re.match(r"^[a-zA-Z0-9._:\[\]=,@/-]+$", model_id):
+            die(f"非法的 agy 模型 ID: '{raw}'（示例: agy:gemini-4-neon-xhigh）")
+        return f"agy:{model_id}"
+    if low.startswith("claude:"):
+        model_id = s.split(":", 1)[1].strip()
+        if not model_id or not re.match(r"^[a-zA-Z0-9._:\[\]=,@/-]+$", model_id):
+            die(f"非法的 claude 模型 ID: '{raw}'（示例: claude:sonnet）")
+        return f"claude:{model_id}"
+    if low.startswith("codex:"):
+        model_id = s.split(":", 1)[1].strip()
+        if not model_id or not re.match(r"^[a-zA-Z0-9._:\[\]=,@/-]+$", model_id):
+            die(f"非法的 codex 模型 ID: '{raw}'（示例: codex:gpt-5.4）")
+        return f"codex:{model_id}"
+    if low.startswith("grok:"):
+        model_id = s.split(":", 1)[1].strip()
+        if not model_id or not re.match(r"^[a-zA-Z0-9._:\[\]=,@/-]+$", model_id):
+            die(f"非法的 grok 模型 ID: '{raw}'（示例: grok:grok-4.7-build-fast@500k）")
+        return f"grok:{model_id}"
+    if low not in RUNNERS:
+        die(
+            f"未知 runner '{raw}'，可选: codex, claude, agy, mid (自动均衡 grok/cursor-mid), grok, omp, omp-glm, "
+            "cursor, cursor-high, cursor-mid, cursor-sonnet, cursor-low, cursor-glm, glm-5.3, "
+            "cursor:<model_id>, omp:<model_id>, agy:<model_id>, claude:<model_id>, codex:<model_id>, grok:<model_id>"
+        )
+    return low
+
+
+def runner_bin(runner: str) -> str:
+    if runner.startswith("cursor:"):
+        return "cursor-agent"
+    if runner.startswith("omp:"):
+        return "omp"
+    if runner.startswith("agy:"):
+        return "agy"
+    if runner.startswith("claude:"):
+        return "claude"
+    if runner.startswith("codex:"):
+        return "codex"
+    if runner.startswith("grok:"):
+        return "grok"
+    return RUNNERS[runner]["bin"]
+
+
+def hc_get(tid: str) -> dict | None:
+    res = run_cmd([hc_bin(), "get", tid, "--json"])
+    if res.returncode != 0 or not res.stdout.strip():
+        return None
+    try:
+        return json.loads(res.stdout)
+    except json.JSONDecodeError:
+        return None
+
+
+def hc_read(tid: str, lines: int = 60) -> str:
+    res = run_cmd([hc_bin(), "read", "--lines", str(lines), tid])
+    return res.stdout if res.returncode == 0 else ""
+
+
+DEFAULT_HEARTBEAT_SEC = 30
+DEFAULT_IDLE_NUDGE_SEC = 30
+DEFAULT_IDLE_SETTLE_SEC = 45
+
+WORKING_FOOTER_PATTERNS = (
+    re.compile(r"ctrl\+c\s+to\s+(?:stop|cancel|interrupt)", re.I),
+    re.compile(r"esc\s+to\s+(?:stop|cancel|interrupt)", re.I),
+    re.compile(r"press\s+esc\s+to\s+(?:stop|cancel|interrupt)", re.I),
+)
+
+BRAILLE_ACTIVITY_RE = re.compile(
+    r"[\u2801-\u28ff]{1,3}\s*(Thinking|Editing|Reading|Grepping|Running|Searching|Working|"
+    r"Generating|Planning|Writing|Listing|Globbing|Applying|Fetching|Waiting|Calling|"
+    r"Compacting|Exploring|Checking|Building|Testing|Analyzing|Deleting|Updating)\b",
+    re.I,
+)
+
+CURSOR_TOKEN_RE = re.compile(r"\b(\d+(?:\.\d+)?[kKmM]?\s+tokens)\b", re.I)
+
+IDLE_PROMPT_PATTERNS = (
+    re.compile(r"^\s*→\s*(?:Add a follow-up|Plan,\s*search,\s*build anything)", re.I),
+    re.compile(r"^\s*[❯›>]\s*(?:Type your message|Ask anything|Send a message|Add a follow-up)?\s*$", re.I),
+)
+
+ERROR_PROMPT_PATTERNS = (
+    re.compile(r"(?:rate\s*limit\s*exceeded|quota\s*exceeded|too\s+many\s+requests|429\s+too\s+many)", re.I),
+    re.compile(r"(?:authentication\s+failed|not\s+logged\s+in|unauthorized|invalid\s+api\s+key|credit\s+balance\s+is\s+too\s+low)", re.I),
+    re.compile(r"(?:fatal\s+error|unhandled\s+exception|session\s+terminated|context\s+length\s+exceeded)", re.I),
+)
+
+FATAL_STARTUP_PATTERNS = (
+    re.compile(r"session\s+creation\s+failed\b", re.I),
+    re.compile(r"additionalDirectories\s+is\s+not\s+supported", re.I),
+    re.compile(r"(?:^|\s)(?:error:\s*)?(?:unknown|unrecognized|invalid)\s+(?:option|flag|argument)s?\b", re.I),
+    re.compile(
+        r"(?:invalid|unknown|unsupported)\s+model\b|"
+        r"model\s+['\"`]?[\w./:@-]+['\"`]?\s+(?:not\s+found|is\s+not\s+available|does\s+not\s+exist)|"
+        r"plan\s+model\s+not\s+specified",
+        re.I,
+    ),
+    re.compile(r"command\s+not\s+found", re.I),
+    re.compile(
+        r"(?:authentication|auth|login)\s+failed|authentication\s+required|"
+        r"your\s+session\s+has\s+expired|sign_in_unrenewed|"
+        r"invalid\s+api\s+key|no\s+api\s+key\s+found|credit\s+balance\s+is\s+too\s+low|"
+        r"choose\s+a\s+sign-?in\s+method|sign\s+in\s+with\s+(?:grok|google|cursor|anthropic|openai)",
+        re.I,
+    ),
+    re.compile(r"connection\s+failed\s*\|\s*retrying", re.I),
+    re.compile(r"EACCES:\s*permission\s+denied|operation\s+not\s+permitted", re.I),
+)
+
+_CODE_LINE_SKIP_RE = re.compile(r"^(?:[|+\-`\"'#>]|//|def\s|class\s|import\s|from\s)")
+
+
+def strip_ansi(text: str) -> str:
+    return ANSI_STRIP_RE.sub("", text or "")
+
+
+def non_empty_tail_lines(screen_text: str, limit: int = 25) -> list[str]:
+    clean = strip_ansi(screen_text)
+    return [ln.rstrip() for ln in clean.splitlines() if ln.strip()][-limit:]
+
+
+def detect_fatal_startup_error(screen_text: str) -> str | None:
+    """Detect unmistakable CLI/session startup fatal errors on screen (Fail-Fast).
+
+    Ignores screens where an agent is actively working or lines that look like quoted code/diffs.
+    """
+    tail = non_empty_tail_lines(screen_text, limit=30)
+    if not tail:
+        return None
+    bottom = "\n".join(tail[-10:])
+    for pat in WORKING_FOOTER_PATTERNS:
+        if pat.search(bottom):
+            return None
+    if BRAILLE_ACTIVITY_RE.search(bottom):
+        return None
+
+    for raw_ln in reversed(tail):
+        ln = raw_ln.strip()
+        if not ln or _CODE_LINE_SKIP_RE.match(ln):
+            continue
+        if "re.compile(" in ln or "FATAL_STARTUP_PATTERNS" in ln:
+            continue
+        for pat in FATAL_STARTUP_PATTERNS:
+            if pat.search(ln):
+                return ln[:180]
+    return None
+
+
+def screen_digest(screen_text: str) -> str:
+    tail = "\n".join(non_empty_tail_lines(screen_text, limit=25))
+    return hashlib.sha1(tail.encode("utf-8", errors="replace")).hexdigest()[:12]
+
+
+def infer_screen_activity(runner: str, screen_text: str) -> tuple[str, str]:
+    """Infer live worker activity from terminal screen when hc status is unavailable.
+
+    Returns (activity, detail) where activity is one of:
+    'working', 'idle_prompt', 'error_prompt', 'unknown'.
+    """
+    if runner == "mock":
+        return "unknown", "mock"
+
+    tail = non_empty_tail_lines(screen_text, limit=25)
+    if not tail:
+        return "unknown", "empty"
+
+    bottom_footer = "\n".join(tail[-10:])
+    bottom_mid = "\n".join(tail[-16:])
+
+    # 1. Active working checks ALWAYS take precedence over prompt chrome (e.g. cursor-agent
+    # keeps "→ Add a follow-up" visible with "ctrl+c to stop" while working).
+    for pat in WORKING_FOOTER_PATTERNS:
+        if pat.search(bottom_footer):
+            m = BRAILLE_ACTIVITY_RE.search(bottom_mid)
+            verb = m.group(1).capitalize() if m else "active"
+            tm = CURSOR_TOKEN_RE.search(bottom_mid)
+            if tm:
+                return "working", f"{verb} {tm.group(1)}"
+            return "working", verb
+
+    m = BRAILLE_ACTIVITY_RE.search(bottom_footer)
+    if m:
+        verb = m.group(1).capitalize()
+        tm = CURSOR_TOKEN_RE.search(bottom_footer)
+        return "working", f"{verb} {tm.group(1)}" if tm else verb
+
+    # 2. Idle interactive prompt checks (only reached when no working marker is active).
+    is_idle_prompt = False
+    prompt_kind = "prompt"
+    for ln in tail[-8:]:
+        for pat in IDLE_PROMPT_PATTERNS:
+            if pat.search(ln):
+                is_idle_prompt = True
+                prompt_kind = "cursor-prompt" if "→" in ln else "prompt"
+                break
+        if is_idle_prompt:
+            break
+
+    if is_idle_prompt:
+        for ep in ERROR_PROMPT_PATTERNS:
+            if ep.search(bottom_mid):
+                return "error_prompt", "error_at_prompt"
+        return "idle_prompt", prompt_kind
+
+    return "unknown", "live"
+
+
+def _is_ephemeral_mitm_proxy_env() -> bool:
+    for ca_key in ("NODE_EXTRA_CA_CERTS", "SSL_CERT_FILE", "CURL_CA_BUNDLE", "REQUESTS_CA_BUNDLE"):
+        val = os.environ.get(ca_key, "")
+        if "proxy_cert_" in val:
+            return True
+    return False
+
+
+def inherited_proxy_env_args() -> list[str]:
+    if _is_ephemeral_mitm_proxy_env():
+        return []
+    args: list[str] = []
+    for key in PROXY_ENV_KEYS:
+        val = os.environ.get(key)
+        if val:
+            args.append(f"{key}={val}")
+    return args
+
+
+def detect_trust_prompt(screen_text: str) -> str | None:
+    """Detect directory/workspace trust prompts on terminal screen.
+
+    Returns 'y_enter', 'enter', or None. Only inspects bottom modal area and
+    ignores screens where an agent is already working or at its normal chat prompt.
+    """
+    tail = non_empty_tail_lines(screen_text, limit=20)
+    if not tail:
+        return None
+    clean = "\n".join(tail)
+    for pat in WORKING_FOOTER_PATTERNS:
+        if pat.search(clean):
+            return None
+    if BRAILLE_ACTIVITY_RE.search(clean):
+        return None
+    if re.search(r"^\s*→\s*Add a follow-up", clean, re.M | re.I):
+        return None
+    for danger in DANGEROUS_PROMPT_PATTERNS:
+        if danger.search(clean):
+            return None
+    matched = any(p.search(clean) for p in TRUST_PROMPT_PATTERNS)
+    if not matched:
+        return None
+    if re.search(r"[❯>]\s*(?:No,\s*exit|1\.\s*Yes,\s*try\s*it)", clean, re.I):
+        return "down_enter"
+    if re.search(r"\[[yY]/[nN]\]|\([yY]/[nN]\)|\by/n\b", clean):
+        return "y_enter"
+    return "enter"
+
+
+def maybe_auto_confirm_trust(
+    tid: str, worker_name: str, auto_trust: bool = True
+) -> bool:
+    """Auto-confirm directory trust / folder permission dialogs via hc keys."""
+    if not auto_trust:
+        return False
+    screen = hc_read(tid, lines=45)
+    action = detect_trust_prompt(screen)
+    if not action:
+        return False
+    keys = (
+        ["down", "enter"]
+        if action == "down_enter"
+        else (["y", "enter"] if action == "y_enter" else ["enter"])
+    )
+    res = run_cmd([hc_bin(), "keys", tid, *keys])
+    if res.returncode == 0:
+        print(
+            f"[hflow] 已自动授权 worker '{worker_name}' ({tid}) 的目录信任/权限确认弹窗（keys={' '.join(keys)}）。",
+            file=sys.stderr,
+        )
+        time.sleep(1.0)
+        return True
+    return False
+
+
+def settle_startup_trust_and_prompt(
+    tid: str,
+    worker_name: str,
+    combined_prompt: str,
+    first_msg_sent: bool | None,
+    auto_trust: bool = True,
+    argv_prompt_passed: bool = True,
+) -> None:
+    """Handle startup folder-trust dialogs and ensure initial prompt is delivered without duplicates."""
+    confirmed_any = False
+    deadline = time.time() + 10.0
+    while time.time() < deadline:
+        info = hc_get(tid) or {}
+        if info.get("state") == "finished":
+            return
+        status_obj = info.get("status") if isinstance(info.get("status"), dict) else {}
+        st = status_obj.get("state")
+        if st == "working":
+            return
+        if auto_trust and maybe_auto_confirm_trust(tid, worker_name, auto_trust=True):
+            confirmed_any = True
+            # Give argv-launched CLIs time to pick up their initial prompt after trust confirmation
+            time.sleep(2.2)
+            continue
+        if st == "idle" and (info.get("turn") or 0) > 0:
+            return
+        if st == "idle" and not confirmed_any and first_msg_sent is not False:
+            time.sleep(0.8)
+            if auto_trust and maybe_auto_confirm_trust(tid, worker_name, auto_trust=True):
+                confirmed_any = True
+                time.sleep(2.2)
+                continue
+            return
+        time.sleep(0.6)
+
+    # Only resend via hc send if template launch explicitly failed (first_msg_sent is False)
+    # OR trust dialog interrupted startup AND worker is still idle at turn 0 after grace wait
+    if first_msg_sent is False or (confirmed_any and not argv_prompt_passed):
+        info = hc_get(tid) or {}
+        status_obj = info.get("status") if isinstance(info.get("status"), dict) else {}
+        if info.get("state") != "finished" and status_obj.get("state") == "idle" and (info.get("turn") or 0) == 0:
+            send_res = run_cmd([hc_bin(), "send", tid, combined_prompt])
+            if send_res.returncode == 0:
+                print(
+                    f"[hflow] 目录信任授权完成后已自动补发初始任务至 worker '{worker_name}' ({tid})。",
+                    file=sys.stderr,
+                )
+            else:
+                print(
+                    f"[hflow] 警告: worker '{worker_name}' ({tid}) 首次消息补发失败: {send_res.stderr.strip()}",
+                    file=sys.stderr,
+                )
+
+
+def herdr_app_ls() -> dict | None:
+    res = run_cmd([herdr_app_bin(), "ls"])
+    if res.returncode != 0 or not res.stdout.strip():
+        return None
+    try:
+        return json.loads(res.stdout)
+    except json.JSONDecodeError:
+        return None
+
+
+def herdr_app_do(cmd: str, payload: dict) -> tuple[bool, dict | str]:
+    res = run_cmd([herdr_app_bin(), "do", cmd, json.dumps(payload)])
+    out = res.stdout.strip() or res.stderr.strip()
+    if res.returncode != 0:
+        return False, out
+    try:
+        return True, json.loads(out) if out else {}
+    except json.JSONDecodeError:
+        return True, out
+
+
+def find_terminal_in_ls(ls_data: dict | None, tid: str | None) -> dict | None:
+    if not ls_data or not tid:
+        return None
+    for sp in ls_data.get("spaces", []):
+        for tb in sp.get("tabs", []):
+            terms = tb.get("terminals", [])
+            for term in terms:
+                if term.get("terminal") == tid:
+                    return {
+                        "space_id": sp.get("id"),
+                        "space_name": sp.get("name"),
+                        "tab_id": tb.get("id"),
+                        "tab_name": tb.get("name"),
+                        "pane_id": term.get("pane"),
+                        "tab_terminal_count": len(terms),
+                    }
+    return None
+
+
+def tab_exists_in_ls(ls_data: dict | None, tab_id: str | None) -> tuple[bool, int]:
+    if not ls_data or not tab_id:
+        return False, 0
+    for sp in ls_data.get("spaces", []):
+        for tb in sp.get("tabs", []):
+            if tb.get("id") == tab_id:
+                return True, len(tb.get("terminals", []))
+    return False, 0
+
+
+def pane_exists_in_ls(ls_data: dict | None, pane_id: str | None) -> bool:
+    if not ls_data or not pane_id:
+        return False
+    for sp in ls_data.get("spaces", []):
+        for tb in sp.get("tabs", []):
+            for term in tb.get("terminals", []):
+                if term.get("pane") == pane_id:
+                    return True
+    return False
+
+
+def wait_terminal_in_ls(tid: str, retries: int = 15, delay: float = 0.08) -> dict | None:
+    for i in range(retries):
+        loc = find_terminal_in_ls(herdr_app_ls(), tid)
+        if loc:
+            return loc
+        if i + 1 < retries:
+            time.sleep(delay)
+    return None
+
+
+def keep_terminal_with_retry(
+    tid: str, place: str, retries: int = 15, delay: float = 0.12
+) -> tuple[bool, dict | str]:
+    ok, res = False, ""
+    for i in range(retries):
+        ok, res = herdr_app_do("terminal.keep", {"terminal": tid, "place": place})
+        if ok:
+            return True, res
+        if "no running terminal" not in str(res).lower():
+            return False, res
+        if i + 1 < retries:
+            time.sleep(delay)
+    return ok, res
+
+
+def build_sync_footer(
+    ready_file: Path,
+    isolation: str = "shared",
+    owned_paths: list[str] | None = None,
+) -> str:
+    scope = (
+        f"仅允许修改以下路径范围内的文件: {', '.join(owned_paths)}。"
+        if owned_paths
+        else "仅允许修改分配给你的 Feature 文件，禁止越界修改其它任务文件或公共配置。"
+    )
+    if isolation == "shared":
+        return (
+            "\n\n[同步与隔离规则 - shared]\n"
+            f"1. {scope}\n"
+            "2. 你与其他并行 Worker 共享同一工作区，严禁执行 git add / git commit / git checkout / git stash 等改变 Git 索引或分支的操作。\n"
+            "3. 可在当前 Feature 内部自由使用自带 subagent 并行完成调研、实现与测试自检。\n"
+            "4. 完成编码与本地自检后，请务必执行以下命令通知外层主控（随后保持会话待命）：\n"
+            f'touch "{ready_file}"\n'
+        )
+    return (
+        "\n\n[同步与隔离规则 - worktree]\n"
+        f"1. {scope}\n"
+        "2. 可在当前 Feature 内部自由使用自带 subagent 并行完成调研、实现与测试自检。\n"
+        "3. 完成编码与自检后，请在当前独立 worktree 分支执行 git add 与 git commit（不要切换分支或 git push）。\n"
+        "4. 提交完成后务必执行以下命令通知外层主控（随后保持会话待命）：\n"
+        f'touch "{ready_file}"\n'
+    )
+
+
+def sync_dirty_into_worktree(repo_root: str, wt_dir: Path) -> None:
+    diff_res = run_cmd(["git", "diff", "--binary", "HEAD"], cwd=repo_root, binary=True)
+    if diff_res.returncode == 0 and diff_res.stdout:
+        apply_res = run_cmd(
+            ["git", "apply", "--whitespace=nowarn", "-"],
+            cwd=wt_dir,
+            input_data=diff_res.stdout,
+            binary=True,
+        )
+        if apply_res.returncode != 0:
+            err = apply_res.stderr.decode("utf-8", errors="replace")
+            die(f"无法将主工作区未提交修改同步到 {wt_dir}: {err}")
+
+    untracked_res = run_cmd(
+        ["git", "ls-files", "--others", "--exclude-standard", "-z"],
+        cwd=repo_root,
+        binary=True,
+    )
+    if untracked_res.returncode == 0 and untracked_res.stdout:
+        for raw_rel in untracked_res.stdout.split(b"\x00"):
+            if not raw_rel:
+                continue
+            rel = raw_rel.decode("utf-8")
+            src = Path(repo_root) / rel
+            dst = wt_dir / rel
+            if src.is_file():
+                dst.parent.mkdir(parents=True, exist_ok=True)
+                shutil.copy2(src, dst)
+
+
+def symlink_node_modules_if_ignored(repo_root: str, wt_dir: Path) -> None:
+    src = Path(repo_root) / "node_modules"
+    dst = wt_dir / "node_modules"
+    if not src.is_dir() or dst.exists():
+        return
+    chk = run_cmd(["git", "check-ignore", "-q", "node_modules"], cwd=repo_root)
+    if chk.returncode == 0:
+        dst.symlink_to(src)
+
+
+_CLAUDE_TRUST_LOCK = threading.Lock()
+
+
+def _ensure_claude_workspace_trusted(path_str: str) -> None:
+    """Pre-mark a directory as trusted in ~/.claude.json atomically and thread-safely."""
+    cfg_path = Path.home() / ".claude.json"
+    lock_path = Path.home() / ".herdr" / "hflow" / ".claude-json.lock"
+    with _CLAUDE_TRUST_LOCK:
+        lock_fh = None
+        try:
+            lock_path.parent.mkdir(parents=True, exist_ok=True)
+            lock_fh = lock_path.open("a+")
+            try:
+                import fcntl
+                fcntl.flock(lock_fh.fileno(), fcntl.LOCK_EX)
+            except Exception:
+                pass
+            if cfg_path.is_file():
+                try:
+                    data = json.loads(cfg_path.read_text(encoding="utf-8"))
+                except Exception:
+                    return
+                if not isinstance(data, dict):
+                    return
+            else:
+                data = {}
+            data["hasCompletedOnboarding"] = True
+            projects = data.get("projects")
+            if not isinstance(projects, dict):
+                projects = {}
+                data["projects"] = projects
+            resolved = str(Path(path_str).resolve())
+            for k in {path_str, resolved}:
+                entry = projects.get(k)
+                if not isinstance(entry, dict):
+                    entry = {}
+                    projects[k] = entry
+                entry["hasTrustDialogAccepted"] = True
+            tmp_path = cfg_path.with_name(f".claude.json.tmp.{os.getpid()}.{threading.get_ident()}")
+            tmp_path.write_text(json.dumps(data, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+            os.replace(tmp_path, cfg_path)
+        except OSError:
+            pass
+        finally:
+            if lock_fh is not None:
+                try:
+                    lock_fh.close()
+                except Exception:
+                    pass
+
+
+def launch_hc_worker(
+    job_info: dict,
+    batch_id: str,
+    batch_dir: Path,
+    prompt_text: str,
+    ready_file: Path,
+    isolation: str,
+    auto_trust: bool = True,
+    extra_env: dict[str, str] | None = None,
+) -> dict:
+    name = job_info["name"]
+    runner = job_info["runner"]
+    wt_dir = job_info["worktree"]
+    owned_paths = job_info.get("owned_paths") or []
+    short_batch = batch_id[-6:]
+    raw_hc_name = f"hf-{short_batch}-{name}".lower()
+    hc_name = re.sub(r"[^a-z0-9_-]", "-", raw_hc_name)[:32]
+    extra_env_args = [
+        f"{k}={v}" for k, v in (extra_env or {}).items() if v is not None and k != "HFLOW_WORKER"
+    ]
+    env_prefix = ["env", "HFLOW_WORKER=1", *extra_env_args, *inherited_proxy_env_args()]
+    combined_prompt = (
+        DYNAMIC_FEATURE_PREAMBLE
+        + prompt_text
+        + build_sync_footer(ready_file, isolation=isolation, owned_paths=owned_paths)
+    )
+
+    if runner == "mock":
+        mock_py = batch_dir / "_mock_worker.py"
+        if not mock_py.exists():
+            mock_py.write_text(MOCK_WORKER_SOURCE, encoding="utf-8")
+        cmd = [
+            hc_bin(),
+            "run",
+            "--bg",
+            "--no-notify",
+            "--name",
+            hc_name,
+            "--cwd",
+            wt_dir,
+            "--json",
+            "--",
+            *env_prefix,
+            sys.executable,
+            "-u",
+            str(mock_py),
+            job_info["prompt_file"],
+            str(ready_file),
+        ]
+    elif runner in CURSOR_TIER_MODELS or runner.startswith("cursor:"):
+        model_id = resolve_cursor_model(runner)
+        if cursor_agent_is_unified():
+            cursor_cli_args = [
+                *env_prefix,
+                "cursor-agent",
+                "--always-approve",
+                "--permission-mode",
+                "bypassPermissions",
+                "--sandbox",
+                "disabled",
+                "--no-plan",
+                "--model",
+                model_id,
+                combined_prompt,
+            ]
+        else:
+            cursor_cli_args = [
+                *env_prefix,
+                "cursor-agent",
+                "-f",
+                "--sandbox",
+                "disabled",
+                "--trust",
+                "--approve-mcps",
+                "--model",
+                model_id,
+                combined_prompt,
+            ]
+        cmd = [
+            hc_bin(),
+            "run",
+            "--bg",
+            "--no-notify",
+            "--name",
+            hc_name,
+            "--cwd",
+            wt_dir,
+            "--json",
+            "--",
+            *cursor_cli_args,
+        ]
+    elif runner == "omp" or runner.startswith("omp:"):
+        omp_args = [
+            *env_prefix,
+            "omp",
+            "--auto-approve",
+            "--approval-mode=yolo",
+            "--add-dir",
+            str(batch_dir),
+        ]
+        if runner.startswith("omp:"):
+            omp_args.extend(["--model", runner.split(":", 1)[1]])
+        omp_args.append(combined_prompt)
+        cmd = [
+            hc_bin(),
+            "run",
+            "--bg",
+            "--no-notify",
+            "--name",
+            hc_name,
+            "--cwd",
+            wt_dir,
+            "--json",
+            "--",
+            *omp_args,
+        ]
+    elif runner == "agy" or runner.startswith("agy:"):
+        agy_args = [
+            *env_prefix,
+            "agy",
+            "--dangerously-skip-permissions",
+            "--mode",
+            "auto",
+            "--add-dir",
+            str(batch_dir),
+        ]
+        if runner.startswith("agy:"):
+            agy_args.extend(["--model", runner.split(":", 1)[1]])
+        elif os.environ.get("HFLOW_AGY_MODEL"):
+            agy_args.extend(["--model", os.environ["HFLOW_AGY_MODEL"]])
+        agy_args.extend(["-i", combined_prompt])
+        cmd = [
+            hc_bin(),
+            "run",
+            "--bg",
+            "--no-notify",
+            "--name",
+            hc_name,
+            "--cwd",
+            wt_dir,
+            "--json",
+            "--",
+            *agy_args,
+        ]
+    elif runner == "claude" or runner.startswith("claude:"):
+        _ensure_claude_workspace_trusted(wt_dir)
+        _ensure_claude_workspace_trusted(str(batch_dir))
+        _ensure_claude_workspace_trusted(str(Path.home() / ".herdr" / "hflow"))
+        claude_args = [
+            *env_prefix,
+            "claude",
+            "--dangerously-skip-permissions",
+            "--add-dir",
+            str(batch_dir),
+        ]
+        if runner.startswith("claude:"):
+            claude_args.extend(["--model", runner.split(":", 1)[1]])
+        claude_args.extend(["--", combined_prompt])
+        cmd = [
+            hc_bin(),
+            "run",
+            "--bg",
+            "--no-notify",
+            "--name",
+            hc_name,
+            "--cwd",
+            wt_dir,
+            "--json",
+            "--",
+            *claude_args,
+        ]
+    elif runner == "codex" or runner.startswith("codex:"):
+        trust_override = f'projects.{json.dumps(wt_dir)}.trust_level="trusted"'
+        codex_args = [
+            *env_prefix,
+            "codex",
+            "--no-daemon",
+            "--dangerously-bypass-approvals-and-sandbox",
+            "--dangerously-bypass-hook-trust",
+            "--add-dir",
+            str(batch_dir),
+            "-c",
+            trust_override,
+            "-c",
+            "check_for_update_on_startup=false",
+        ]
+        if runner.startswith("codex:"):
+            codex_args.extend(["--model", runner.split(":", 1)[1]])
+        codex_args.extend(["--", combined_prompt])
+        cmd = [
+            hc_bin(),
+            "run",
+            "--bg",
+            "--no-notify",
+            "--name",
+            hc_name,
+            "--cwd",
+            wt_dir,
+            "--json",
+            "--",
+            *codex_args,
+        ]
+    elif runner == "grok" or runner.startswith("grok:"):
+        # grok >= 1.0.92 rejects --add-dir ("additionalDirectories is not supported: a session works only in its cwd")
+        grok_args = [
+            *env_prefix,
+            "grok",
+            "--always-approve",
+            "--permission-mode",
+            "bypassPermissions",
+            "--sandbox",
+            "off",
+            "--no-plan",
+        ]
+        if runner.startswith("grok:"):
+            grok_args.extend(["--model", runner.split(":", 1)[1]])
+        grok_args.append(combined_prompt)
+        cmd = [
+            hc_bin(),
+            "run",
+            "--bg",
+            "--no-notify",
+            "--name",
+            hc_name,
+            "--cwd",
+            wt_dir,
+            "--json",
+            "--",
+            *grok_args,
+        ]
+    else:
+        template = RUNNERS[runner]["template"]
+        full_prompt = prompt_text + build_sync_footer(
+            ready_file, isolation=isolation, owned_paths=owned_paths
+        )
+        cmd = [
+            hc_bin(),
+            "run",
+            "--bg",
+            "--no-notify",
+            "--name",
+            hc_name,
+            "--cwd",
+            wt_dir,
+            "--json",
+            template,
+            full_prompt,
+        ]
+
+    res = run_cmd(cmd)
+    if res.returncode != 0:
+        raise RuntimeError(
+            f"启动 worker '{name}' ({runner}) 失败: {res.stderr.strip() or res.stdout.strip()}"
+        )
+    data = json.loads(res.stdout)
+    tid = data["address"]
+    # Capture initial pre_turn BEFORE settle wait so fast workers finishing turn 1 are not missed
+    init_info = hc_get(tid) or {}
+    initial_pre_turn = init_info.get("turn", 0) or 0
+
+    if runner != "mock":
+        fm = data.get("first_message") or {}
+        settle_startup_trust_and_prompt(
+            tid=tid,
+            worker_name=name,
+            combined_prompt=combined_prompt,
+            first_msg_sent=fm.get("sent") if isinstance(fm, dict) else None,
+            auto_trust=auto_trust,
+            argv_prompt_passed=(runner != "mock"),
+        )
+
+    return {
+        "tid": tid,
+        "hc_name": hc_name,
+        "pre_turn": initial_pre_turn,
+    }
+
+
+def close_terminal_by_id(
+    tid: str,
+    *,
+    caller_tid: str | None = None,
+    ls_data: dict | None = None,
+) -> bool:
+    """Close a single Herdr pane/tab by terminal ID (never touching caller's) and kill/rm it."""
+    tid = (tid or "").strip()
+    caller = (caller_tid if caller_tid is not None else os.environ.get("HC_TERMINAL_ID", "")).strip() or None
+    if not tid or (caller and tid == caller):
+        return False
+
+    if ls_data is None:
+        ls_data = herdr_app_ls()
+    if ls_data is not None:
+        caller_loc = find_terminal_in_ls(ls_data, caller) if caller else None
+        caller_tab = caller_loc["tab_id"] if caller_loc else None
+        caller_pane = caller_loc["pane_id"] if caller_loc else None
+        loc = find_terminal_in_ls(ls_data, tid)
+        if loc:
+            tab_id = loc.get("tab_id")
+            pane_id = loc.get("pane_id")
+            if tab_id and caller_tab and tab_id != caller_tab:
+                exists, term_cnt = tab_exists_in_ls(ls_data, tab_id)
+                if exists:
+                    if term_cnt <= 1:
+                        herdr_app_do("tab.close", {"id": tab_id, "confirmed": True})
+                    elif pane_id and pane_id != caller_pane and pane_exists_in_ls(ls_data, pane_id):
+                        herdr_app_do("pane.close", {"pane": pane_id})
+            elif pane_id and pane_id != caller_pane and pane_exists_in_ls(ls_data, pane_id):
+                herdr_app_do("pane.close", {"pane": pane_id})
+
+    run_cmd([hc_bin(), "kill", tid])
+    run_cmd([hc_bin(), "rm", tid])
+    return True
+
+
+def close_worker_window_and_terminal(
+    state: dict, w: dict, ls_data: dict | None = None
+) -> None:
+    """Close a single worker's Herdr pane/tab (never touching caller's) and kill/rm its hc terminal."""
+    if ls_data is None:
+        ls_data = herdr_app_ls()
+    caller_tab = state.get("caller_tab")
+    caller_pane = state.get("caller_pane")
+    caller_tid = state.get("caller_terminal") or os.environ.get("HC_TERMINAL_ID", "").strip() or None
+    tid = w.get("tid")
+
+    if ls_data is not None and tid:
+        if caller_tid and (not caller_tab or not caller_pane):
+            caller_loc = find_terminal_in_ls(ls_data, caller_tid)
+            if caller_loc:
+                caller_tab = caller_tab or caller_loc.get("tab_id")
+                caller_pane = caller_pane or caller_loc.get("pane_id")
+        loc = find_terminal_in_ls(ls_data, tid)
+        tab_id = w.get("tab_id") or (loc["tab_id"] if loc else None)
+        pane_id = w.get("pane_id") or (loc["pane_id"] if loc else None)
+        view = state.get("view")
+        if view == "tabs":
+            if tab_id and tab_id != caller_tab:
+                exists, term_cnt = tab_exists_in_ls(ls_data, tab_id)
+                if exists:
+                    if term_cnt <= 1:
+                        herdr_app_do("tab.close", {"id": tab_id, "confirmed": True})
+                    elif pane_id and pane_id != caller_pane and pane_exists_in_ls(ls_data, pane_id):
+                        herdr_app_do("pane.close", {"pane": pane_id})
+        elif view == "split":
+            if pane_id and pane_id != caller_pane and pane_exists_in_ls(ls_data, pane_id):
+                herdr_app_do("pane.close", {"pane": pane_id})
+        elif loc:
+            if tab_id and caller_tab and tab_id != caller_tab:
+                exists, term_cnt = tab_exists_in_ls(ls_data, tab_id)
+                if exists and term_cnt <= 1:
+                    herdr_app_do("tab.close", {"id": tab_id, "confirmed": True})
+                elif pane_id and pane_id != caller_pane and pane_exists_in_ls(ls_data, pane_id):
+                    herdr_app_do("pane.close", {"pane": pane_id})
+            elif pane_id and pane_id != caller_pane and pane_exists_in_ls(ls_data, pane_id):
+                herdr_app_do("pane.close", {"pane": pane_id})
+
+    if tid and (not caller_tid or tid != caller_tid):
+        run_cmd([hc_bin(), "kill", tid])
+        run_cmd([hc_bin(), "rm", tid])
+
+
+def place_worker_windows(
+    state: dict, target_workers: list[dict], is_retry: bool = False
+) -> None:
+    view = state["view"]
+    if view == "hidden" or not target_workers:
+        return
+
+    ls_data = herdr_app_ls()
+    if ls_data is None:
+        if not is_retry:
+            print(
+                "[hflow] 提示: Herdr.app 窗口未响应，已退化为后台运行（可用 hc ls / hc attach 查看）。",
+                file=sys.stderr,
+            )
+            state["view"] = "hidden"
+        return
+
+    caller_tid = state.get("caller_terminal")
+    caller_loc = find_terminal_in_ls(ls_data, caller_tid)
+    if not caller_loc:
+        if not is_retry:
+            print("[hflow] 提示: 未在 Herdr.app 窗口中找到主控终端，保留后台运行。", file=sys.stderr)
+            state["view"] = "hidden"
+        return
+
+    state["caller_space"] = caller_loc["space_id"]
+    state["caller_tab"] = caller_loc["tab_id"]
+    state["caller_pane"] = caller_loc["pane_id"]
+
+    if view == "split":
+        prev_pane = caller_loc["pane_id"]
+        if is_retry:
+            # Anchor below the last remaining live worker pane if one exists in caller tab
+            live_panes = [
+                ow["pane_id"]
+                for ow in state["workers"]
+                if ow not in target_workers
+                and ow.get("pane_id")
+                and pane_exists_in_ls(ls_data, ow["pane_id"])
+            ]
+            if live_panes:
+                prev_pane = live_panes[-1]
+        for idx, w in enumerate(target_workers):
+            place = "right" if (idx == 0 and prev_pane == caller_loc["pane_id"]) else "down"
+            herdr_app_do("pane.focus", {"pane": prev_pane})
+            ok, res = keep_terminal_with_retry(w["tid"], place)
+            if not ok:
+                print(f"[hflow] 警告: 分屏放置 {w['name']} 失败: {res}", file=sys.stderr)
+                continue
+            pane_id = res.get("pane") if isinstance(res, dict) else None
+            if not pane_id:
+                loc = wait_terminal_in_ls(w["tid"])
+                pane_id = loc["pane_id"] if loc else None
+            w["pane_id"] = pane_id
+            w["tab_id"] = caller_loc["tab_id"]
+            if pane_id:
+                herdr_app_do(
+                    "pane.rename", {"pane": pane_id, "name": f"[{w['runner']}] {w['name']}"}
+                )
+                prev_pane = pane_id
+        herdr_app_do("pane.focus", {"pane": caller_loc["pane_id"]})
+
+    elif view == "tabs":
+        herdr_app_do("tab.select", {"id": caller_loc["tab_id"]})
+        for w in target_workers:
+            ok, res = keep_terminal_with_retry(w["tid"], "tab")
+            if not ok:
+                print(f"[hflow] 警告: Tab 放置 {w['name']} 失败: {res}", file=sys.stderr)
+                continue
+            loc = wait_terminal_in_ls(w["tid"])
+            if loc:
+                w["tab_id"] = loc["tab_id"]
+                w["pane_id"] = loc["pane_id"]
+                herdr_app_do(
+                    "tab.rename", {"id": loc["tab_id"], "name": f"[{w['runner']}] {w['name']}"}
+                )
+        time.sleep(0.1)
+        for w in target_workers:
+            if w.get("tab_id"):
+                herdr_app_do(
+                    "tab.rename", {"id": w["tab_id"], "name": f"[{w['runner']}] {w['name']}"}
+                )
+        herdr_app_do("tab.select", {"id": caller_loc["tab_id"]})
+
+
+def place_windows(state: dict) -> None:
+    place_worker_windows(state, state["workers"], is_retry=False)
+
+
+def scoped_git_args(base_args: list[str], owned_paths: list[str]) -> list[str]:
+    if not owned_paths:
+        return base_args
+    return [*base_args, "--", *owned_paths]
+
+
+def scoped_dirty_count(w: dict, isolation: str, repo_root: str) -> int:
+    if isolation == "shared":
+        owned = w.get("owned_paths") or []
+        res = run_cmd(scoped_git_args(["git", "status", "-s"], owned), cwd=repo_root)
+        return len([ln for ln in res.stdout.splitlines() if ln.strip()]) if res.returncode == 0 else 0
+    wt = w.get("worktree")
+    if not wt or not Path(wt).is_dir():
+        return 0
+    res = run_cmd(["git", "status", "-s"], cwd=wt)
+    return len([ln for ln in res.stdout.splitlines() if ln.strip()]) if res.returncode == 0 else 0
+
+
+def normalize_rel_path(path: str) -> str:
+    p = path.strip().replace("\\", "/")
+    while p.startswith("./"):
+        p = p[2:]
+    return p.rstrip("/")
+
+
+def git_changed_files(repo_root: str) -> list[str]:
+    """Return sorted relative POSIX paths of all modified/staged/untracked files in repo_root."""
+    res = run_cmd(["git", "status", "--porcelain", "-z", "-uall"], cwd=repo_root, binary=True)
+    if res.returncode != 0 or not res.stdout:
+        return []
+    entries = res.stdout.split(b"\x00")
+    files: set[str] = set()
+    idx = 0
+    while idx < len(entries):
+        raw = entries[idx]
+        idx += 1
+        if len(raw) < 4:
+            continue
+        status_xy = raw[:2].decode("ascii", errors="replace")
+        rel = raw[3:].decode("utf-8", errors="replace")
+        if rel:
+            files.add(normalize_rel_path(rel))
+        # Renames/copies emit an extra NUL-terminated original path entry
+        if "R" in status_xy or "C" in status_xy:
+            if idx < len(entries) and entries[idx]:
+                orig = entries[idx].decode("utf-8", errors="replace")
+                if orig:
+                    files.add(normalize_rel_path(orig))
+            idx += 1
+    return sorted(f for f in files if f)
+
+
+def snapshot_dirty_hashes(repo_root: str) -> dict[str, str]:
+    """Capture content hashes of currently dirty/untracked files to exclude pre-spawn edits."""
+    hashes: dict[str, str] = {}
+    root_path = Path(repo_root)
+    for rel in git_changed_files(repo_root):
+        fp = root_path / rel
+        if fp.is_file():
+            try:
+                hashes[rel] = hashlib.sha1(fp.read_bytes()).hexdigest()[:16]
+            except OSError:
+                hashes[rel] = "unreadable"
+        else:
+            hashes[rel] = ""
+    return hashes
+
+
+def find_out_of_scope_files(changed_files: list[str], declared_paths: list[str]) -> list[str]:
+    """Return sorted changed files that fall outside every declared path prefix or glob."""
+    norm_declared = [normalize_rel_path(p) for p in declared_paths if normalize_rel_path(p)]
+    if not norm_declared:
+        return []
+    out: list[str] = []
+    for raw_f in changed_files:
+        nf = normalize_rel_path(raw_f)
+        if not nf:
+            continue
+        if nf.startswith(".claude/worktrees/"):
+            continue
+        in_scope = False
+        for dp in norm_declared:
+            if nf == dp or nf.startswith(dp + "/"):
+                in_scope = True
+                break
+            if any(ch in dp for ch in "*?[") and fnmatch.fnmatch(nf, dp):
+                in_scope = True
+                break
+        if not in_scope:
+            out.append(nf)
+    return sorted(set(out))
+
+
+def detect_shared_out_of_scope(state: dict) -> list[str]:
+    """Audit shared-mode working tree changes against the union of all workers' --paths."""
+    if state.get("isolation") != "shared":
+        return []
+    workers = state.get("workers") or []
+    if not workers:
+        return []
+    # Only audit when every worker declared explicit owned_paths (no wildcard '(all)' worker)
+    if any(not (w.get("owned_paths") or []) for w in workers):
+        return []
+    union_paths = [p for w in workers for p in (w.get("owned_paths") or [])]
+    current_hashes = snapshot_dirty_hashes(state["repo_root"])
+    baseline = state.get("baseline_dirty_hashes") or {}
+    batch_touched = [f for f, h in current_hashes.items() if baseline.get(f) != h]
+    return find_out_of_scope_files(batch_touched, union_paths)
+
+
+def derive_worker_live_status(
+    w: dict,
+    batch_dir: Path,
+    info: dict | None = None,
+    screen_text: str | None = None,
+) -> tuple[str, str, bool]:
+    """Return (derived_state, detail, ready_exists) consistently for status & wait."""
+    ready_file = batch_dir / f"ready-{w['name']}-r{w['round']}"
+    ready_exists = ready_file.is_file()
+    if info is None:
+        info = hc_get(w["tid"])
+    if info is None:
+        return ("READY" if ready_exists else "MISSING"), ("ready_file" if ready_exists else "gone"), ready_exists
+
+    state_str = info.get("state")
+    status_obj = info.get("status") or {}
+    status_state = status_obj.get("state") if isinstance(status_obj, dict) else None
+    cur_turn = info.get("turn") or 0
+    pre_turn = w.get("pre_turn") or 0
+
+    if state_str == "finished":
+        ec = info.get("exit_code")
+        return ("READY" if (ready_exists and ec == 0) else f"EXITED({ec})"), f"exit={ec}", ready_exists
+
+    if status_state in ("blocked", "error"):
+        return status_state.upper(), f"hc:{status_state}", ready_exists
+
+    if ready_exists:
+        if status_state != "working":
+            return "READY", "ready_file", True
+        age = time.time() - ready_file.stat().st_mtime
+        if age >= 5.0:
+            return "READY", "ready_file", True
+        return "WORKING", "ready_settling", True
+
+    if status_state in ("done", "idle") and cur_turn > pre_turn:
+        return "IDLE_NO_READY", f"hc:{status_state}/turn={cur_turn}", False
+
+    if cur_turn == pre_turn and status_state != "working":
+        if screen_text is None:
+            screen_text = hc_read(w["tid"], lines=40)
+        fatal_err = detect_fatal_startup_error(screen_text)
+        if fatal_err:
+            return "FAILED_STARTUP", fatal_err[:60], False
+
+    if status_state is not None:
+        return status_state.upper(), f"hc:{status_state}", False
+
+    if screen_text is None:
+        screen_text = hc_read(w["tid"], lines=40)
+    act, det = infer_screen_activity(w["runner"], screen_text)
+    if act == "working":
+        return "WORKING", det, False
+    if act == "idle_prompt":
+        return "IDLE_NO_READY", det, False
+    if act == "error_prompt":
+        return "ERROR_PROMPT", det, False
+    return "LIVE", det, False
+
+
+def check_settled(w: dict, batch_dir: Path) -> tuple[str | None, dict | None]:
+    tid = w["tid"]
+    info = hc_get(tid)
+    ready_file = batch_dir / f"ready-{w['name']}-r{w['round']}"
+    ready_exists = ready_file.is_file()
+
+    if info is None:
+        return ("READY" if ready_exists else "EXITED"), None
+
+    state_str = info.get("state")
+    status_obj = info.get("status") or {}
+    status_state = status_obj.get("state") if isinstance(status_obj, dict) else None
+    cur_turn = info.get("turn") or 0
+    pre_turn = w.get("pre_turn") or 0
+
+    if state_str == "finished":
+        ec = info.get("exit_code")
+        return ("READY" if (ready_exists and ec == 0) else f"EXITED({ec})"), info
+
+    if status_state in ("blocked", "error"):
+        return status_state.upper(), info
+
+    if ready_exists:
+        if status_state != "working":
+            return "READY", info
+        age = time.time() - ready_file.stat().st_mtime
+        if age >= 5.0:
+            return "READY", info
+
+    # Note: Do NOT blindly promote hc `done`/`idle` to READY without ready_file.
+    # Claude compaction/handoff turns set status_state=done with 0 deliverables;
+    # let wait_single_worker's idle nudge + IDLE_NO_READY handle forgotten touches safely.
+
+    return None, info
+
+
+def wait_single_worker(
+    w: dict,
+    batch_dir: Path,
+    deadline: float,
+    auto_trust: bool = True,
+    auto_nudge: bool = True,
+    idle_nudge_sec: int = DEFAULT_IDLE_NUDGE_SEC,
+    idle_settle_sec: int = DEFAULT_IDLE_SETTLE_SEC,
+    progress: dict | None = None,
+    progress_lock: threading.Lock | None = None,
+    stop_event: threading.Event | None = None,
+) -> tuple[str, dict | None]:
+    tid = w["tid"]
+    wname = w["name"]
+    runner = w["runner"]
+    ready_file = batch_dir / f"ready-{wname}-r{w['round']}"
+
+    start_ts = time.time()
+    blocked_since: float | None = None
+    trust_attempts = 0
+    last_screen_poll = 0.0
+    last_fatal_poll = 0.0
+    fatal_hits = 0
+    last_digest: str | None = None
+    last_change_ts = start_ts
+    idle_since: float | None = None
+    nudge_sent = False
+    nudge_ts = 0.0
+    positive_idles = [v for v in (idle_nudge_sec, idle_settle_sec) if v > 0]
+    min_positive_idle = min(positive_idles) if positive_idles else 20
+    screen_poll_interval = min(4.0, max(0.2, float(min_positive_idle) / 2.0))
+
+    def record_progress(state_label: str, detail: str, idle_secs: float = 0.0) -> None:
+        if progress is None or progress_lock is None:
+            return
+        with progress_lock:
+            progress[wname] = {
+                "state": state_label,
+                "detail": detail,
+                "idle_secs": int(idle_secs),
+                "nudged": nudge_sent,
+            }
+
+    while True:
+        if stop_event is not None and stop_event.is_set():
+            return "CANCELLED", None
+        outcome, info = check_settled(w, batch_dir)
+        cur_turn = (info or {}).get("turn") or 0
+        pre_turn = w.get("pre_turn") or 0
+        if outcome == "BLOCKED":
+            record_progress("BLOCKED", "awaiting_confirm")
+            if auto_trust and trust_attempts < 5:
+                if maybe_auto_confirm_trust(tid, wname, auto_trust=True):
+                    trust_attempts += 1
+                    blocked_since = None
+                    continue
+            now = time.time()
+            if blocked_since is None:
+                blocked_since = now
+                print(
+                    f"[hflow] 提示: worker '{wname}' ({tid}) 处于非目录信任类的交互阻塞状态，请在 Herdr 中确认（最多等待 45s）。",
+                    file=sys.stderr,
+                    flush=True,
+                )
+            if now - blocked_since >= 45.0 or now >= deadline:
+                return "BLOCKED", info
+        elif outcome is not None:
+            record_progress(outcome, "settled")
+            return outcome, info
+        else:
+            blocked_since = None
+            now = time.time()
+            status_obj = (info or {}).get("status") or {}
+            status_state = status_obj.get("state") if isinstance(status_obj, dict) else None
+            cached_screen: str | None = None
+
+            # Screen-based activity tracking + deadlock breaker for:
+            # (a) CLIs without hc status hooks (cursor-*, omp, grok: status_state is None)
+            # (b) hc-hooked CLIs sitting in idle/done without ready_file (including post-turn
+            #     forgotten `touch` or Claude compaction/handoff pauses)
+            needs_screen_guard = (
+                runner != "mock"
+                and (
+                    status_state is None
+                    or status_state in ("idle", "done")
+                )
+            )
+
+            if status_state == "working":
+                idle_since = None
+                last_change_ts = now
+                record_progress("WORKING", f"hc:{status_state}")
+            elif status_state is not None and not (
+                needs_screen_guard and (idle_since is not None or nudge_sent)
+            ):
+                record_progress(status_state.upper(), f"hc:{status_state}")
+
+            # Only check startup trust dialogs during the initial 45s grace period while not working
+            if (
+                auto_trust
+                and trust_attempts < 5
+                and runner != "mock"
+                and (now - start_ts) <= 45.0
+                and cur_turn == pre_turn
+                and status_state != "working"
+            ):
+                if maybe_auto_confirm_trust(tid, wname, auto_trust=True):
+                    trust_attempts += 1
+                    last_change_ts = time.time()
+                    continue
+
+            # Fail-Fast startup fatal error detection (applies to ALL runners while still at pre_turn)
+            if (
+                cur_turn == pre_turn
+                and status_state != "working"
+                and not ready_file.is_file()
+                and (now - last_fatal_poll) >= 1.5
+            ):
+                last_fatal_poll = now
+                cached_screen = hc_read(tid, lines=40)
+                fatal_err = detect_fatal_startup_error(cached_screen)
+                if fatal_err:
+                    fatal_hits += 1
+                    record_progress("FAILED_STARTUP", fatal_err[:80], 0.0)
+                    if fatal_hits >= 2:
+                        if ready_file.is_file():
+                            return "READY", info
+                        ts_label = time.strftime("%H:%M:%S")
+                        print(
+                            f"[hflow] [{ts_label}] FAIL-FAST worker '{wname}' ({tid}, {runner}) "
+                            f"启动致命错误: {fatal_err}",
+                            file=sys.stderr,
+                            flush=True,
+                        )
+                        _record_v1_incident(runner, fatal_err, source="failed_startup")
+                        return "FAILED_STARTUP", info
+                else:
+                    fatal_hits = 0
+
+            if needs_screen_guard and (now - last_screen_poll) >= screen_poll_interval:
+                last_screen_poll = now
+                screen = cached_screen if cached_screen is not None else hc_read(tid, lines=40)
+                act, det = infer_screen_activity(runner, screen)
+                if status_state == "done" and act != "error_prompt":
+                    act, det = "idle_prompt", f"hc:{status_state}/turn={cur_turn}"
+                elif status_state == "idle" and act == "unknown":
+                    act, det = "idle_prompt", f"hc:{status_state}/turn={cur_turn}"
+                dig = screen_digest(screen)
+                if last_digest is None or dig != last_digest:
+                    last_digest = dig
+                    last_change_ts = now
+                    if act == "working":
+                        idle_since = None
+
+                if act == "working":
+                    idle_since = None
+                    last_change_ts = now
+                    record_progress("WORKING", det, 0.0)
+                elif act in ("idle_prompt", "error_prompt"):
+                    if idle_since is None:
+                        idle_since = now
+                    idle_secs = now - idle_since
+                    static_secs = now - last_change_ts
+                    record_progress(
+                        "ERROR_PROMPT" if act == "error_prompt" else "IDLE_NO_READY",
+                        det,
+                        idle_secs,
+                    )
+
+                    startup_grace = 0.0 if cur_turn > pre_turn else min(20.0, float(min_positive_idle))
+                    if (now - start_ts) >= startup_grace:
+                        if (
+                            act == "error_prompt"
+                            and idle_secs >= min(20.0, float(min_positive_idle))
+                            and static_secs >= min(15.0, float(min_positive_idle))
+                        ):
+                            if ready_file.is_file():
+                                return "READY", info
+                            _record_v1_incident(runner, screen or "ERROR", source="error_prompt")
+                            return "ERROR", info
+
+                        if (
+                            act == "idle_prompt"
+                            and auto_nudge
+                            and not nudge_sent
+                            and idle_nudge_sec > 0
+                            and idle_secs >= idle_nudge_sec
+                            and static_secs >= idle_nudge_sec
+                        ):
+                            if ready_file.is_file():
+                                return "READY", info
+                            nudge_msg = (
+                                "你当前已停在空闲提示符，但尚未生成完成标记文件。"
+                                "如果你刚经历上下文压缩/交接摘要或尚未写出交付文件，请先立即完成全部交付文件写入与本地自检；"
+                                f'全部完成后立即执行: touch "{ready_file}" 。'
+                            )
+                            sres = run_cmd([hc_bin(), "send", tid, nudge_msg])
+                            nudge_sent = True
+                            nudge_ts = now
+                            idle_since = None
+                            last_change_ts = now
+                            ts_label = time.strftime("%H:%M:%S")
+                            if sres.returncode == 0:
+                                print(
+                                    f"[hflow] [{ts_label}] 自动催办 worker '{wname}' ({tid}): "
+                                    f"已在提示符静默 {int(idle_secs)}s 且未见 ready 文件，已发送 1 次 touch 提醒。",
+                                    file=sys.stderr,
+                                    flush=True,
+                                )
+                            else:
+                                print(
+                                    f"[hflow] [{ts_label}] 警告: 向空闲 worker '{wname}' ({tid}) 发送催办失败: {sres.stderr.strip()}",
+                                    file=sys.stderr,
+                                    flush=True,
+                                )
+                            record_progress("NUDGED", "awaiting_ready", 0.0)
+                        elif idle_settle_sec > 0:
+                            can_settle_after_nudge = (
+                                nudge_sent
+                                and (now - nudge_ts) >= min(15.0, float(idle_settle_sec))
+                                and idle_secs >= idle_settle_sec
+                                and static_secs >= idle_settle_sec
+                            )
+                            can_settle_no_nudge = (
+                                (not auto_nudge or idle_nudge_sec <= 0)
+                                and idle_secs >= idle_settle_sec
+                                and static_secs >= idle_settle_sec
+                            )
+                            if can_settle_after_nudge or can_settle_no_nudge:
+                                if ready_file.is_file():
+                                    return "READY", info
+                                _record_v1_incident(
+                                    runner,
+                                    screen or "IDLE_NO_READY",
+                                    source="idle_no_ready",
+                                    failure_domain="compaction_stall",
+                                )
+                                return "IDLE_NO_READY", info
+                else:
+                    # Unknown/mid-output (e.g. silent shell build running): never false-trigger idle
+                    idle_since = None
+                    record_progress("LIVE", det, 0.0)
+
+        remaining = deadline - time.time()
+        if remaining <= 0:
+            return "TIMEOUT", info
+        if stop_event is not None and stop_event.is_set():
+            return "CANCELLED", None
+        if runner == "mock":
+            wait_dur = min(0.4, remaining)
+            if stop_event is not None:
+                stop_event.wait(wait_dur)
+            else:
+                time.sleep(wait_dur)
+        else:
+            status_obj = (info or {}).get("status") or {}
+            status_state = status_obj.get("state") if isinstance(status_obj, dict) else None
+            if status_state is not None and status_state not in ("idle", "done"):
+                slice_cap = 2 if (stop_event is not None or cur_turn == pre_turn) else 3
+                slice_sec = max(1, min(slice_cap, int(remaining)))
+                run_cmd([hc_bin(), "wait", tid, "--timeout", str(slice_sec), "--json"])
+            else:
+                base_sleep = 1.5 if cur_turn == pre_turn else 2.0
+                wait_dur = min(base_sleep, screen_poll_interval, remaining)
+                if stop_event is not None:
+                    stop_event.wait(wait_dur)
+                else:
+                    time.sleep(wait_dur)
+
+
+def run_batch_verify(repo_root: str, verify_cmd: str) -> int:
+    """Execute batch-level verification command in repo_root and print structured summary."""
+    t0 = time.time()
+    res = run_cmd(["/bin/sh", "-c", verify_cmd], cwd=repo_root)
+    dur = time.time() - t0
+    combined = ((res.stdout or "") + ("\n" + res.stderr if res.stderr else "")).strip()
+    tail_lines = combined.splitlines()[-40:] if combined else []
+    status_label = "PASS" if res.returncode == 0 else "FAIL"
+    print("=== BATCH VERIFY ===")
+    print(f"CMD:  {verify_cmd}")
+    print(f"EXIT: {res.returncode} ({status_label}, {dur:.1f}s)")
+    if tail_lines:
+        print("Output tail:")
+        for ln in tail_lines:
+            print(f"  | {ln}")
+    print("====================")
+    return res.returncode
+
+
+def print_review_report(
+    state: dict,
+    target_names: set[str] | None = None,
+    outcomes: dict | None = None,
+    last_progress: dict | None = None,
+    still_running_names: set[str] | None = None,
+) -> int:
+    repo_root = state["repo_root"]
+    base_sha = state["base_sha"]
+    batch_id = state["batch_id"]
+    isolation = state.get("isolation", "worktree")
+    batch_dir = state_root_for_repo(repo_root) / batch_id
+    has_issue = False
+    still_running = still_running_names or set()
+
+    print(f"=== HFLOW REVIEW REPORT (batch={batch_id}, isolation={isolation}) ===")
+    for w in state["workers"]:
+        if target_names is not None and w["name"] not in target_names:
+            continue
+        if w["name"] in still_running:
+            continue
+        outcome = (outcomes or {}).get(w["name"])
+        if not outcome:
+            st, _ = check_settled(w, batch_dir)
+            outcome = st or "WORKING"
+        if outcome not in ("READY", "OK"):
+            has_issue = True
+
+        wt = w["worktree"]
+        owned_paths = w.get("owned_paths") or []
+        screen = hc_read(w["tid"], lines=60)
+        tail_lines = [ln for ln in screen.splitlines() if ln.strip()][-35:]
+        lp = (last_progress or {}).get(w["name"]) or {}
+        extra_note = ""
+        if outcome in ("TIMEOUT", "IDLE_NO_READY", "ERROR", "FAILED_STARTUP") and lp:
+            extra_note = f"  LAST={lp.get('state')}:{lp.get('detail')}"
+
+        print("------------------------------------------------------------")
+        print(
+            f"WORKER={w['name']}  RUNNER={w['runner']}  ROUND={w['round']}  "
+            f"STATUS={outcome}{extra_note}  ISOLATION={isolation}"
+        )
+        if outcome == "FAILED_STARTUP":
+            print(
+                f"  [提示] 该 worker 启动阶段出现致命错误，已触发 Fail-Fast 提前收口；"
+                f"可执行 hflow retry --wait -j {w['name']} <runner> 快速更换 runner 重跑。"
+            )
+        elif outcome == "IDLE_NO_READY":
+            print(
+                "  [提示] 该 worker 已回到空闲提示符且经自动催办仍未生成 ready 文件；"
+                "请检查下方终端输出与变更文件（若已实质完成可直接验收，否则执行 hflow fix）。"
+            )
+        if isolation == "shared":
+            paths_label = ",".join(owned_paths) if owned_paths else "(all)"
+            print(f"TERMINAL={w['tid']}  PATHS={paths_label}")
+            print(f"WORKDIR={wt}")
+            st_res = run_cmd(scoped_git_args(["git", "status", "-s"], owned_paths), cwd=wt)
+            dirty = st_res.stdout.strip() or "(无改动)"
+            diff_res = run_cmd(
+                scoped_git_args(["git", "diff", "--stat", "HEAD"], owned_paths), cwd=wt
+            )
+            diff_stat = diff_res.stdout.strip() or "(已跟踪文件无 diff)"
+            print("Working tree status (scoped):")
+            for ln in dirty.splitlines():
+                print(f"  {ln}")
+            print("Diff stat vs HEAD (scoped):")
+            for ln in diff_stat.splitlines():
+                print(f"  {ln}")
+        else:
+            print(f"TERMINAL={w['tid']}  BRANCH={w['branch']}")
+            print(f"WORKTREE={wt}")
+            commits_res = run_cmd(["git", "log", "--oneline", f"{base_sha}..HEAD"], cwd=wt)
+            commits = commits_res.stdout.strip() or "(无新 commit)"
+            st_res = run_cmd(["git", "status", "-s"], cwd=wt)
+            dirty = st_res.stdout.strip() or "(干净)"
+            diff_res = run_cmd(["git", "diff", "--stat", base_sha], cwd=wt)
+            diff_stat = diff_res.stdout.strip() or "(与基准无差异)"
+            print("Commits:")
+            for ln in commits.splitlines():
+                print(f"  {ln}")
+            print("Working tree status:")
+            for ln in dirty.splitlines():
+                print(f"  {ln}")
+            print("Diff stat vs base:")
+            for ln in diff_stat.splitlines():
+                print(f"  {ln}")
+
+        print("Terminal tail:")
+        for ln in tail_lines:
+            print(f"  | {ln}")
+
+    if still_running:
+        print("------------------------------------------------------------")
+        print(f"STILL RUNNING (--any mode): {', '.join(sorted(still_running))}")
+
+    out_of_scope = detect_shared_out_of_scope(state)
+    if out_of_scope:
+        print("------------------------------------------------------------")
+        print("=== OUT-OF-SCOPE / UNOWNED CHANGES (shared) ===")
+        for fp in out_of_scope:
+            print(f"  [WARN] {fp}  (不在本批任何 worker 的 --paths 声明范围内)")
+
+    print("============================================================")
+    return 1 if has_issue else 0
+
+
+def wait_batch(
+    repo_root: str,
+    batch_id: str,
+    timeout: int,
+    target_names: set[str] | None = None,
+    auto_trust: bool | None = None,
+    heartbeat_sec: int = DEFAULT_HEARTBEAT_SEC,
+    auto_nudge: bool = True,
+    idle_nudge_sec: int = DEFAULT_IDLE_NUDGE_SEC,
+    idle_settle_sec: int = DEFAULT_IDLE_SETTLE_SEC,
+    wait_any: bool = False,
+    verify_cmd: str | None = None,
+    skip_verify: bool = False,
+) -> int:
+    _, state = load_state(repo_root, batch_id)
+    batch_dir = state_root_for_repo(repo_root) / batch_id
+    isolation = state.get("isolation", "worktree")
+    start_ts = time.time()
+    deadline = start_ts + timeout
+    targets = [w for w in state["workers"] if target_names is None or w["name"] in target_names]
+    if not targets:
+        die(f"批次 '{batch_id}' 中未匹配到要等待的 worker: {sorted(target_names or [])}")
+    target_by_name = {w["name"]: w for w in targets}
+    effective_auto_trust = state.get("auto_trust", True) if auto_trust is None else auto_trust
+    outcomes: dict[str, str] = {}
+    progress: dict[str, dict] = {}
+    progress_lock = threading.Lock()
+    stop_event = threading.Event()
+    last_heartbeat = start_ts
+
+    pool = concurrent.futures.ThreadPoolExecutor(max_workers=max(1, len(targets)))
+    try:
+        futs = {
+            pool.submit(
+                wait_single_worker,
+                w,
+                batch_dir,
+                deadline,
+                effective_auto_trust,
+                auto_nudge,
+                idle_nudge_sec,
+                idle_settle_sec,
+                progress,
+                progress_lock,
+                stop_event,
+            ): w["name"]
+            for w in targets
+        }
+        pending = set(futs.keys())
+        while pending:
+            done_set, pending = concurrent.futures.wait(
+                pending, timeout=1.0, return_when=concurrent.futures.FIRST_COMPLETED
+            )
+            now = time.time()
+            for fut in done_set:
+                wname = futs[fut]
+                outcome, _ = fut.result()
+                outcomes[wname] = outcome
+                _publish_batch_viz(repo_root, batch_id, no_viz=state.get("no_viz", False))
+                w = target_by_name[wname]
+                chg = scoped_dirty_count(w, isolation, repo_root)
+                ts_label = time.strftime("%H:%M:%S")
+                elapsed = int(now - start_ts)
+                print(
+                    f"[hflow] [{ts_label}] SETTLED {wname} [{w['runner']}:{w['tid']}] -> "
+                    f"{outcome} (changed={chg}, {len(outcomes)}/{len(targets)} done, {elapsed}s)",
+                    file=sys.stderr,
+                    flush=True,
+                )
+                _record_v1_telemetry(
+                    w["runner"],
+                    ok=outcome in ("READY", "OK"),
+                    outcome=outcome,
+                    duration_secs=max(0.0, now - start_ts),
+                )
+
+            if wait_any and outcomes:
+                stop_event.set()
+                break
+
+            if pending and heartbeat_sec > 0 and (now - last_heartbeat) >= heartbeat_sec:
+                last_heartbeat = now
+                ts_label = time.strftime("%H:%M:%S")
+                elapsed = int(now - start_ts)
+                rem = max(0, int(deadline - now))
+                parts = []
+                with progress_lock:
+                    snap = dict(progress)
+                for fut in pending:
+                    wname = futs[fut]
+                    w = target_by_name[wname]
+                    pinfo = snap.get(wname) or {"state": "LIVE", "detail": "starting", "idle_secs": 0}
+                    chg = scoped_dirty_count(w, isolation, repo_root)
+                    idle_tag = f", idle={pinfo['idle_secs']}s" if pinfo.get("idle_secs") else ""
+                    parts.append(
+                        f"{wname}[{w['runner']}:{w['tid']}]={pinfo['state']}({pinfo['detail']}, changed={chg}{idle_tag})"
+                    )
+                print(
+                    f"[hflow] [{ts_label}] 等待中 ({len(outcomes)}/{len(targets)} done, "
+                    f"已等待 {elapsed}s, 剩余 {rem}s): {'; '.join(parts)}",
+                    file=sys.stderr,
+                    flush=True,
+                )
+    finally:
+        stop_event.set()
+        pool.shutdown(wait=not wait_any, cancel_futures=True)
+        _publish_batch_viz(repo_root, batch_id, no_viz=state.get("no_viz", False))
+
+    with progress_lock:
+        last_progress = dict(progress)
+    still_running = (
+        {w["name"] for w in targets if w["name"] not in outcomes} if wait_any else set()
+    )
+    report_rc = print_review_report(
+        state,
+        target_names=target_names,
+        outcomes=outcomes,
+        last_progress=last_progress,
+        still_running_names=still_running,
+    )
+
+    eff_verify = None if skip_verify else (verify_cmd if verify_cmd is not None else state.get("verify_cmd"))
+    if eff_verify and not wait_any:
+        if report_rc == 0:
+            vrc = run_batch_verify(repo_root, eff_verify)
+            return 0 if vrc == 0 else 1
+        print(
+            "[hflow] 提示: 存在未正常就绪的 worker，已跳过 --verify 自动验证。",
+            file=sys.stderr,
+        )
+    return report_rc
+
+
+def cmd_cursor_models(args) -> int:
+    cbin = shutil.which("cursor-agent") or str(Path.home() / ".local" / "bin" / "cursor-agent")
+    try:
+        exists = Path(cbin).exists()
+    except PermissionError as exc:
+        die(f"权限受限，无法访问 {cbin}（{exc}）。请放开沙箱后重试 hflow。")
+    if not exists:
+        die(f"未找到 cursor-agent: {cbin}")
+    res = run_cmd([cbin, "--list-models"])
+    if res.returncode != 0:
+        die(f"执行 cursor-agent --list-models 失败: {res.stderr.strip() or res.stdout.strip()}")
+    lines = res.stdout.splitlines()
+    if args.filter:
+        kw = args.filter.lower()
+        matched = [ln for ln in lines if kw in ln.lower()]
+        if not matched:
+            print(f"(未找到包含 '{args.filter}' 的 Cursor 模型)")
+            return 0
+        print("\n".join(matched))
+    else:
+        print(res.stdout, end="")
+    return 0
+
+
+def _probe_cli_flags(binary: str, req_flags: tuple[str, ...]) -> tuple[str, bool, list[str], str]:
+    path = shutil.which(binary)
+    if not path:
+        return binary, False, list(req_flags), "未安装"
+    r = run_cmd([path, "--help"])
+    help_text = (r.stdout or "") + "\n" + (r.stderr or "")
+    missing = [fl for fl in req_flags if fl not in help_text]
+    return binary, (len(missing) == 0), missing, path
+
+
+def cmd_doctor(args) -> int:
+    from . import selftest
+    from .contracts import default_ledger_path
+    from .ledger import Ledger
+
+    ledger = Ledger() if default_ledger_path().is_file() else None
+    checks = selftest.run_l2_probes(ledger=ledger, record_incidents=ledger is not None)
+    counts = {"PASS": 0, "WARN": 0, "FAIL": 0, "SKIP": 0}
+    live_hf = 0
+    for chk in checks:
+        counts[chk.status] = counts.get(chk.status, 0) + 1
+        if chk.id == "l2.core.hc" and "live_hf_terminals=" in chk.detail:
+            try:
+                live_hf = int(chk.detail.split("live_hf_terminals=", 1)[1].split()[0])
+            except ValueError:
+                pass
+    ok = counts["FAIL"] == 0
+    if getattr(args, "json", False):
+        print(
+            json.dumps(
+                {
+                    "ok": ok,
+                    "counts": counts,
+                    "live_hf_terminals": live_hf,
+                    "checks": [c.to_dict() for c in checks],
+                },
+                ensure_ascii=False,
+                indent=2,
+            )
+        )
+    else:
+        print(selftest.format_doctor_report(checks))
+    return 0 if ok else 1
+
+
+def cmd_status(args) -> int:
+    caller_tid = os.environ.get("HC_TERMINAL_ID")
+    print(f"HC_TERMINAL_ID={caller_tid or '(unset)'}")
+    print(f"HFLOW_WORKER={os.environ.get('HFLOW_WORKER') or '0'}")
+    if caller_tid:
+        info = hc_get(caller_tid)
+        if info:
+            print(f"Caller cwd={info.get('cwd')} state={info.get('state')}")
+
+    ls_data = herdr_app_ls()
+    if ls_data is None:
+        print("Herdr.app: 未连接（窗口未打开或无权限）")
+    else:
+        loc = find_terminal_in_ls(ls_data, caller_tid)
+        if loc:
+            print(
+                f"Herdr.app: 已连接 space={loc['space_name']}({loc['space_id']}) "
+                f"tab={loc['tab_name']}({loc['tab_id']}) pane={loc['pane_id']}"
+            )
+            caller_sp = next(
+                (sp for sp in ls_data.get("spaces", []) if sp.get("id") == loc["space_id"]),
+                None,
+            )
+            if caller_sp:
+                tabs_summary = ", ".join(
+                    f"{tb.get('name')}({tb.get('id')}) -> [{', '.join(tm.get('terminal') or '?' for tm in tb.get('terminals', []))}]"
+                    for tb in caller_sp.get("tabs", [])
+                )
+                print(f"Tabs in caller space: {tabs_summary or '(none)'}")
+        else:
+            print(f"Herdr.app: 已连接（{len(ls_data.get('spaces', []))} spaces）")
+
+    hf_terms = []
+    hcls_res = run_cmd([hc_bin(), "ls", "--json"])
+    if hcls_res.returncode == 0 and hcls_res.stdout.strip():
+        try:
+            raw_hc = json.loads(hcls_res.stdout)
+            tlist = raw_hc.get("terminals", []) if isinstance(raw_hc, dict) else (raw_hc if isinstance(raw_hc, list) else [])
+            for tm in tlist:
+                tname = tm.get("name") or ""
+                if tname.startswith("hf-"):
+                    s_obj = tm.get("status") or {}
+                    st_val = s_obj.get("state") if isinstance(s_obj, dict) else s_obj
+                    hf_terms.append(f"{tm.get('address') or tm.get('id')}({tname}:{tm.get('state')}/{st_val})")
+        except json.JSONDecodeError:
+            pass
+    print(f"Live hflow terminals: {', '.join(hf_terms) if hf_terms else '(none)'}")
+
+    tmpl_res = run_cmd([hc_bin(), "templates", "--json"])
+    if tmpl_res.returncode == 0:
+        try:
+            tmpls = json.loads(tmpl_res.stdout).get("templates", [])
+            print("Templates:")
+            for t in tmpls:
+                err = t.get("error")
+                mark = "ERR" if err else "OK"
+                print(f"  [{mark}] {t['name']} -> {t.get('command')} {err or ''}")
+        except json.JSONDecodeError:
+            pass
+
+    print("Runners:")
+    for name, meta in RUNNERS.items():
+        if name == "mock":
+            continue
+        p = shutil.which(meta["bin"])
+        mark = "OK" if p else "MISS"
+        print(f"  [{mark}] {name:<12} ({meta['tier']}) -> {p or '未安装'}")
+    print("  [TIP] 中坚均衡池: mid / grok-auto (自动 1:1 均衡分配 grok [grok-4.7-build-fast@500k] 与 cursor-mid [grok-4.7-xhigh-fast])")
+    mid_hist = load_mid_pool_history()
+    if mid_hist:
+        g_cnt = mid_hist.count("grok")
+        c_cnt = mid_hist.count("cursor-mid")
+        print(f"  [BAL] 近 {len(mid_hist)} 次中坚 Grok 派发统计: grok={g_cnt}, cursor-mid={c_cnt} (最近: {mid_hist[-1]})")
+    print("  [TIP] 动态模型: cursor:<model_id> (禁用 auto/composer) 或 omp:<model_id> (如 omp:zai-org/GLM-5.3)")
+
+    res = run_cmd(["git", "rev-parse", "--show-toplevel"], cwd=os.getcwd())
+    if res.returncode == 0:
+        root = str(Path(res.stdout.strip()).resolve())
+        sroot = state_root_for_repo(root)
+        latest = sroot / "latest"
+        if args.batch or latest.is_file():
+            bid, st = load_state(root, args.batch)
+            isolation = st.get("isolation", "worktree")
+            batch_dir = sroot / bid
+            print("")
+            print(
+                f"Active batch: {bid} (isolation={isolation}, view={st['view']}, closed={st.get('closed', False)})"
+            )
+            for w in st["workers"]:
+                hc_info = hc_get(w["tid"])
+                live_st = "missing"
+                if hc_info:
+                    s_obj = hc_info.get("status") or {}
+                    live_st = f"{hc_info.get('state')}/{s_obj.get('state') if isinstance(s_obj, dict) else None}"
+                derived_st, detail, ready_exists = derive_worker_live_status(w, batch_dir, info=hc_info)
+                state_badge = f"{derived_st}({detail})"
+                ready_str = "yes" if ready_exists else "no"
+                if isolation == "shared":
+                    owned = w.get("owned_paths") or []
+                    st_res = run_cmd(scoped_git_args(["git", "status", "-s"], owned), cwd=root)
+                    dirty_cnt = len([ln for ln in st_res.stdout.splitlines() if ln.strip()])
+                    paths_str = ",".join(owned) if owned else "(all)"
+                    print(
+                        f"  - {w['name']} [{w['runner']}] tid={w['tid']} round={w['round']} "
+                        f"state={state_badge} ready={ready_str} hc={live_st} changed={dirty_cnt} paths={paths_str}"
+                    )
+                else:
+                    cnt_res = run_cmd(
+                        ["git", "rev-list", "--count", f"{st['base_sha']}..HEAD"],
+                        cwd=w["worktree"],
+                    )
+                    cnt = cnt_res.stdout.strip() if cnt_res.returncode == 0 else "?"
+                    print(
+                        f"  - {w['name']} [{w['runner']}] tid={w['tid']} round={w['round']} "
+                        f"state={state_badge} ready={ready_str} hc={live_st} commits={cnt} branch={w['branch']}"
+                    )
+    return 0
+
+
+def cmd_spawn(args) -> int:
+    if os.environ.get("HFLOW_WORKER") == "1":
+        die(
+            "检测到 HFLOW_WORKER=1（当前处于子 Feature Worker 内），"
+            "禁止嵌套调用 hflow spawn；请使用当前 CLI 内置的 subagent/task 工具。"
+        )
+
+    if not args.job:
+        die("至少需要一个 -j / --job <name> <runner> <prompt_file>")
+    if len(args.job) > MAX_CONCURRENT_JOBS:
+        die(
+            f"同一批最多 {MAX_CONCURRENT_JOBS} 个并发任务，"
+            f"当前 {len(args.job)} 个。请拆成下一批再 spawn。"
+        )
+
+    repo_root = git_root()
+    base_sha = git_head_sha(repo_root)
+    br_res = run_cmd(["git", "branch", "--show-current"], cwd=repo_root)
+    orig_branch = br_res.stdout.strip() or base_sha
+
+    batch_id = args.batch or time.strftime("%Y%m%d-%H%M%S")
+    batch_dir = state_root_for_repo(repo_root) / batch_id
+    if batch_dir.exists():
+        die(f"批次目录已存在: {batch_dir}，请换一个 --batch 名称。")
+    try:
+        batch_dir.mkdir(parents=True, exist_ok=True)
+    except PermissionError as exc:
+        die(f"权限受限，无法创建批次目录 {batch_dir}（{exc}）。请放开沙箱（BypassSandbox）后重试 hflow。")
+
+    isolation = args.isolation
+    seen = set()
+    parsed_entries = []
+    for name, raw_runner, prompt_path in args.job:
+        if not re.match(r"^[a-zA-Z0-9_-]+$", name):
+            die(f"任务名 '{name}' 不合法，仅支持字母/数字/_/-")
+        if name in seen:
+            die(f"重复的任务名: {name}")
+        seen.add(name)
+        norm_runner = normalize_runner(raw_runner)
+        pfile = Path(prompt_path).resolve()
+        if not pfile.is_file():
+            die(f"找不到 prompt 文件: {prompt_path}")
+        parsed_entries.append((name, norm_runner, pfile))
+
+    norm_list = [e[1] for e in parsed_entries]
+    had_mid_placeholder = "mid" in norm_list
+    prev_hist = load_mid_pool_history()
+    resolved_list, next_hist = resolve_mid_balanced_batch(norm_list, recent_history=prev_hist)
+    if any(r in MID_GROK_POOL for r in resolved_list):
+        save_mid_pool_history(next_hist)
+
+    if had_mid_placeholder:
+        routed = [
+            f"{name}->{res}"
+            for (name, nr, _), res in zip(parsed_entries, resolved_list)
+            if nr == "mid"
+        ]
+        print(f"[hflow] 均衡路由 (mid -> grok / cursor-mid): {', '.join(routed)}", file=sys.stderr)
+    else:
+        g_cnt = resolved_list.count("grok")
+        c_cnt = resolved_list.count("cursor-mid")
+        if len(available_mid_pool()) == 2 and (
+            (g_cnt >= 2 and c_cnt == 0) or (c_cnt >= 2 and g_cnt == 0)
+        ):
+            dominant = "grok" if g_cnt >= 2 else "cursor-mid"
+            peer = "cursor-mid" if dominant == "grok" else "grok"
+            print(
+                f"[hflow] 提示: 本批有 {max(g_cnt, c_cnt)} 个任务全部指定为 {dominant}（{peer}=0）；"
+                f"同级任务建议用 runner 'mid' 或 1:1 混派 grok 与 cursor-mid 以均衡利用双边 Grok 4.7 xhigh 资源。",
+                file=sys.stderr,
+            )
+
+    jobs = []
+    for (name, _, pfile), runner in zip(parsed_entries, resolved_list):
+        if runner != "mock":
+            b = runner_bin(runner)
+            if not shutil.which(b):
+                die(f"runner '{runner}' 对应的 CLI '{b}' 未安装")
+        jobs.append(
+            {
+                "name": name,
+                "runner": runner,
+                "prompt_file": str(pfile),
+                "prompt_text": pfile.read_text(encoding="utf-8"),
+                "owned_paths": [],
+                "branch": f"hflow/{batch_id}/{name}" if isolation == "worktree" else None,
+                "worktree": str(batch_dir / f"wt-{name}") if isolation == "worktree" else repo_root,
+            }
+        )
+
+    if args.paths:
+        job_by_name = {j["name"]: j for j in jobs}
+        for pname, pcsv in args.paths:
+            if pname not in job_by_name:
+                die(f"--paths 指定了未知任务名: {pname}")
+            parsed = [p.strip() for p in pcsv.split(",") if p.strip()]
+            job_by_name[pname]["owned_paths"].extend(parsed)
+
+    view = args.view
+    if view == "auto":
+        view = "split" if len(jobs) <= 3 else "tabs"
+
+    if isolation == "worktree":
+        for j in jobs:
+            wt_dir = Path(j["worktree"])
+            wt_res = run_cmd(
+                ["git", "worktree", "add", "-b", j["branch"], str(wt_dir), base_sha],
+                cwd=repo_root,
+            )
+            if wt_res.returncode != 0:
+                die(f"创建 worktree 失败 ({j['name']}): {wt_res.stderr.strip()}")
+            symlink_node_modules_if_ignored(repo_root, wt_dir)
+            if args.copy_dirty:
+                sync_dirty_into_worktree(repo_root, wt_dir)
+
+    baseline_dirty_hashes = snapshot_dirty_hashes(repo_root) if isolation == "shared" else {}
+
+    ready_files = {}
+    for j in jobs:
+        rf = batch_dir / f"ready-{j['name']}-r1"
+        if rf.exists():
+            rf.unlink()
+        ready_files[j["name"]] = rf
+        # Save prompt snapshot in batch_dir so `hflow retry` still works even if /tmp prompt is removed
+        (batch_dir / f"prompt-{j['name']}.md").write_text(j["prompt_text"], encoding="utf-8")
+
+    auto_trust = not getattr(args, "no_auto_trust", False)
+    launched = {}
+    with concurrent.futures.ThreadPoolExecutor(
+        max_workers=min(len(jobs), MAX_PARALLEL_LAUNCHES)
+    ) as pool:
+        futs = {
+            pool.submit(
+                launch_hc_worker,
+                j,
+                batch_id,
+                batch_dir,
+                j["prompt_text"],
+                ready_files[j["name"]],
+                isolation,
+                auto_trust,
+            ): j["name"]
+            for j in jobs
+        }
+        for fut in concurrent.futures.as_completed(futs):
+            wname = futs[fut]
+            launched[wname] = fut.result()
+
+    workers = []
+    for j in jobs:
+        meta = launched[j["name"]]
+        workers.append(
+            {
+                "name": j["name"],
+                "runner": j["runner"],
+                "tid": meta["tid"],
+                "hc_name": meta["hc_name"],
+                "prompt_file": j["prompt_file"],
+                "owned_paths": j["owned_paths"],
+                "branch": j["branch"],
+                "worktree": j["worktree"],
+                "round": 1,
+                "pre_turn": meta["pre_turn"],
+                "pane_id": None,
+                "tab_id": None,
+            }
+        )
+
+    state = {
+        "batch_id": batch_id,
+        "repo_root": repo_root,
+        "base_sha": base_sha,
+        "orig_branch": orig_branch,
+        "isolation": isolation,
+        "auto_trust": auto_trust,
+        "verify_cmd": getattr(args, "verify", None),
+        "baseline_dirty_hashes": baseline_dirty_hashes,
+        "dirty_synced": bool(args.copy_dirty) if isolation == "worktree" else True,
+        "view": view,
+        "caller_terminal": os.environ.get("HC_TERMINAL_ID"),
+        "caller_space": None,
+        "caller_tab": None,
+        "caller_pane": None,
+        "closed": False,
+        "workers": workers,
+    }
+
+    no_viz = getattr(args, "no_viz", False)
+    if no_viz:
+        state["no_viz"] = True
+    place_windows(state)
+    save_state(repo_root, batch_id, state)
+    _publish_batch_viz(repo_root, batch_id, open_tab=True, no_viz=no_viz)
+
+    print(f"BATCH_ID={batch_id}  ISOLATION={isolation}  VIEW={state['view']}  BASE={base_sha[:8]}")
+    for w in state["workers"]:
+        extra = (
+            f"paths={','.join(w['owned_paths']) or '(all)'}"
+            if isolation == "shared"
+            else f"branch={w['branch']} worktree={w['worktree']}"
+        )
+        print(f"  SPAWNED {w['name']} [{w['runner']}] tid={w['tid']} {extra}")
+
+    if args.wait:
+        return wait_batch(
+            repo_root,
+            batch_id,
+            timeout=args.timeout,
+            auto_trust=auto_trust,
+            heartbeat_sec=args.heartbeat,
+            auto_nudge=not args.no_auto_nudge,
+            idle_nudge_sec=args.idle_nudge,
+            idle_settle_sec=args.idle_settle,
+            verify_cmd=getattr(args, "verify", None),
+            skip_verify=getattr(args, "no_verify", False),
+        )
+    return 0
+
+
+def cmd_wait(args) -> int:
+    repo_root = git_root()
+    bid, _ = load_state(repo_root, args.batch)
+    auto_trust = False if getattr(args, "no_auto_trust", False) else None
+    target_names = set(args.job) if getattr(args, "job", None) else None
+    return wait_batch(
+        repo_root,
+        bid,
+        timeout=args.timeout,
+        target_names=target_names,
+        auto_trust=auto_trust,
+        heartbeat_sec=args.heartbeat,
+        auto_nudge=not args.no_auto_nudge,
+        idle_nudge_sec=args.idle_nudge,
+        idle_settle_sec=args.idle_settle,
+        wait_any=getattr(args, "wait_any", False),
+        verify_cmd=getattr(args, "verify", None),
+        skip_verify=getattr(args, "no_verify", False),
+    )
+
+
+def cmd_retry(args) -> int:
+    if not args.job:
+        die("至少需要一个 -j / --job <name> <runner>（传 same 保持原 runner）")
+
+    repo_root = git_root()
+    bid, state = load_state(repo_root, args.batch)
+    if state.get("closed"):
+        die(f"批次 '{bid}' 已关闭。")
+    isolation = state.get("isolation", "worktree")
+    batch_dir = state_root_for_repo(repo_root) / bid
+    worker_map = {w["name"]: w for w in state["workers"]}
+
+    prompt_overrides: dict[str, Path] = {}
+    if getattr(args, "prompt", None):
+        for pname, ppath in args.prompt:
+            if pname not in worker_map:
+                die(f"--prompt 指定了未知任务名: {pname}")
+            pf = Path(ppath).resolve()
+            if not pf.is_file():
+                die(f"找不到指定的 prompt 文件: {ppath}")
+            prompt_overrides[pname] = pf
+
+    retry_specs = []
+    seen = set()
+    retry_hist = load_mid_pool_history()
+    hist_dirty = False
+    for name, raw_runner in args.job:
+        if name not in worker_map:
+            die(f"批次 '{bid}' 中不存在 worker '{name}'")
+        if name in seen:
+            die(f"重复指定重试任务: {name}")
+        seen.add(name)
+        w = worker_map[name]
+        new_runner = resolve_retry_runner(w["runner"], raw_runner, recent_history=retry_hist)
+        if new_runner in MID_GROK_POOL:
+            retry_hist = [*retry_hist, new_runner][-POOL_HISTORY_WINDOW:]
+            hist_dirty = True
+        if new_runner != "mock":
+            b = runner_bin(new_runner)
+            if not shutil.which(b):
+                die(f"runner '{new_runner}' 对应的 CLI '{b}' 未安装")
+
+        # Resolve prompt file: explicit -P > saved prompt_file > batch_dir snapshot
+        snap_file = batch_dir / f"prompt-{name}.md"
+        if name in prompt_overrides:
+            pfile = prompt_overrides[name]
+        elif w.get("prompt_file") and Path(w["prompt_file"]).is_file():
+            pfile = Path(w["prompt_file"])
+        elif snap_file.is_file():
+            pfile = snap_file
+        else:
+            die(f"找不到 worker '{name}' 的原 prompt 文件，请通过 -P {name} <prompt_file> 显式提供。")
+        prompt_text = pfile.read_text(encoding="utf-8")
+        snap_file.write_text(prompt_text, encoding="utf-8")
+        retry_specs.append((w, w["runner"], new_runner, str(pfile), prompt_text))
+
+    if hist_dirty:
+        save_mid_pool_history(retry_hist)
+
+    ls_data = herdr_app_ls()
+    for w, _, _, _, _ in retry_specs:
+        close_worker_window_and_terminal(state, w, ls_data=ls_data)
+
+    auto_trust = False if getattr(args, "no_auto_trust", False) else state.get("auto_trust", True)
+    launch_jobs = []
+    ready_files: dict[str, Path] = {}
+    for w, _, new_runner, pfile_str, prompt_text in retry_specs:
+        next_round = (w.get("round") or 1) + 1
+        rf = batch_dir / f"ready-{w['name']}-r{next_round}"
+        if rf.exists():
+            rf.unlink()
+        ready_files[w["name"]] = rf
+        launch_jobs.append(
+            {
+                "name": w["name"],
+                "runner": new_runner,
+                "prompt_file": pfile_str,
+                "prompt_text": prompt_text,
+                "owned_paths": w.get("owned_paths") or [],
+                "branch": w.get("branch"),
+                "worktree": w["worktree"],
+                "next_round": next_round,
+            }
+        )
+
+    launched = {}
+    with concurrent.futures.ThreadPoolExecutor(max_workers=len(launch_jobs)) as pool:
+        futs = {
+            pool.submit(
+                launch_hc_worker,
+                lj,
+                bid,
+                batch_dir,
+                lj["prompt_text"],
+                ready_files[lj["name"]],
+                isolation,
+                auto_trust,
+            ): lj["name"]
+            for lj in launch_jobs
+        }
+        for fut in concurrent.futures.as_completed(futs):
+            wname = futs[fut]
+            launched[wname] = fut.result()
+
+    retried_workers = []
+    targeted = set()
+    for (w, old_runner, new_runner, pfile_str, _), lj in zip(retry_specs, launch_jobs):
+        meta = launched[w["name"]]
+        w["runner"] = new_runner
+        w["tid"] = meta["tid"]
+        w["hc_name"] = meta["hc_name"]
+        w["prompt_file"] = pfile_str
+        w["round"] = lj["next_round"]
+        w["pre_turn"] = meta["pre_turn"]
+        w["pane_id"] = None
+        w["tab_id"] = None
+        retried_workers.append(w)
+        targeted.add(w["name"])
+        print(
+            f"RETRIED {w['name']} [{old_runner} -> {new_runner}] tid={w['tid']} round={w['round']}"
+        )
+
+    place_worker_windows(state, retried_workers, is_retry=True)
+    save_state(repo_root, bid, state)
+    _publish_batch_viz(repo_root, bid, no_viz=state.get("no_viz", False))
+
+    if args.wait:
+        return wait_batch(
+            repo_root,
+            bid,
+            timeout=args.timeout,
+            target_names=targeted,
+            auto_trust=auto_trust,
+            heartbeat_sec=args.heartbeat,
+            auto_nudge=not args.no_auto_nudge,
+            idle_nudge_sec=args.idle_nudge,
+            idle_settle_sec=args.idle_settle,
+            verify_cmd=getattr(args, "verify", None),
+            skip_verify=getattr(args, "no_verify", False),
+        )
+    return 0
+
+
+def cmd_tail(args) -> int:
+    repo_root = git_root()
+    bid, state = load_state(repo_root, args.batch)
+    batch_dir = state_root_for_repo(repo_root) / bid
+    worker_map = {w["name"]: w for w in state["workers"]}
+    names = args.job if args.job else [w["name"] for w in state["workers"]]
+    for name in names:
+        if name not in worker_map:
+            die(f"批次 '{bid}' 中不存在 worker '{name}'")
+        w = worker_map[name]
+        screen = hc_read(w["tid"], lines=args.lines)
+        derived_st, detail, ready_exists = derive_worker_live_status(w, batch_dir, screen_text=screen)
+        print(
+            f"=== TAIL {w['name']} [{w['runner']}:{w['tid']}] round={w['round']} "
+            f"state={derived_st}({detail}) ready={'yes' if ready_exists else 'no'} ==="
+        )
+        tail_lines = [ln for ln in strip_ansi(screen).splitlines() if ln.strip()][-args.lines :]
+        for ln in tail_lines:
+            print(ln)
+    return 0
+
+
+def cmd_fix(args) -> int:
+    if not args.job:
+        die("至少需要一个 -j / --job <name> <feedback_file>")
+
+    repo_root = git_root()
+    bid, state = load_state(repo_root, args.batch)
+    if state.get("closed"):
+        die(f"批次 '{bid}' 已关闭。")
+    isolation = state.get("isolation", "worktree")
+    batch_dir = state_root_for_repo(repo_root) / bid
+    worker_map = {w["name"]: w for w in state["workers"]}
+    targeted = set()
+
+    for name, fb_path in args.job:
+        if name not in worker_map:
+            die(f"批次 '{bid}' 中不存在 worker '{name}'")
+        pfile = Path(fb_path).resolve()
+        if not pfile.is_file():
+            die(f"找不到反馈文件: {fb_path}")
+        w = worker_map[name]
+        tid = w["tid"]
+        info = hc_get(tid)
+        if not info or info.get("state") == "finished":
+            die(f"worker '{name}' ({tid}) 已退出，无法向原会话发送返修指令。")
+        status_obj = info.get("status") or {}
+        if isinstance(status_obj, dict) and status_obj.get("state") == "blocked":
+            if state.get("auto_trust", True) and maybe_auto_confirm_trust(tid, name, auto_trust=True):
+                info = hc_get(tid) or {}
+                status_obj = info.get("status") or {}
+        if isinstance(status_obj, dict) and status_obj.get("state") == "blocked":
+            print(f"[hflow] 警告: worker '{name}' ({tid}) 处于 blocked 状态，屏幕如下:", file=sys.stderr)
+            print(hc_read(tid, lines=30), file=sys.stderr)
+            die("请先处理该 worker 的交互确认框后再发送返修指令。")
+
+        w["round"] += 1
+        w["pre_turn"] = info.get("turn") or 0
+        rf = batch_dir / f"ready-{name}-r{w['round']}"
+        if rf.exists():
+            rf.unlink()
+
+        if w["runner"] == "mock":
+            msg = f"MOCK_EXEC:{pfile}:::{rf}"
+        else:
+            msg = pfile.read_text(encoding="utf-8") + build_sync_footer(
+                rf, isolation=isolation, owned_paths=w.get("owned_paths")
+            )
+
+        send_res = run_cmd([hc_bin(), "send", tid, msg])
+        if send_res.returncode != 0:
+            die(f"向 worker '{name}' ({tid}) 发送返修指令失败: {send_res.stderr.strip()}")
+        targeted.add(name)
+        print(f"SENT_FIX {name} ({tid}) -> round={w['round']}")
+
+    save_state(repo_root, bid, state)
+    _publish_batch_viz(repo_root, bid, no_viz=state.get("no_viz", False))
+    if args.wait:
+        return wait_batch(
+            repo_root,
+            bid,
+            timeout=args.timeout,
+            target_names=targeted,
+            heartbeat_sec=args.heartbeat,
+            auto_nudge=not args.no_auto_nudge,
+            idle_nudge_sec=args.idle_nudge,
+            idle_settle_sec=args.idle_settle,
+            verify_cmd=getattr(args, "verify", None),
+            skip_verify=getattr(args, "no_verify", False),
+        )
+    return 0
+
+
+def close_batch(repo_root: str, bid: str, state: dict) -> None:
+    ls_data = herdr_app_ls()
+    caller_tab = state.get("caller_tab")
+    caller_pane = state.get("caller_pane")
+
+    if ls_data is not None:
+        if state["view"] == "tabs":
+            for w in state["workers"]:
+                loc = find_terminal_in_ls(ls_data, w["tid"])
+                tab_id = w.get("tab_id") or (loc["tab_id"] if loc else None)
+                pane_id = w.get("pane_id") or (loc["pane_id"] if loc else None)
+                if tab_id and tab_id != caller_tab:
+                    exists, term_cnt = tab_exists_in_ls(ls_data, tab_id)
+                    if exists:
+                        if term_cnt <= 1:
+                            herdr_app_do("tab.close", {"id": tab_id, "confirmed": True})
+                        elif pane_id and pane_id != caller_pane and pane_exists_in_ls(ls_data, pane_id):
+                            herdr_app_do("pane.close", {"pane": pane_id})
+        elif state["view"] == "split":
+            for w in state["workers"]:
+                loc = find_terminal_in_ls(ls_data, w["tid"])
+                pane_id = w.get("pane_id") or (loc["pane_id"] if loc else None)
+                if pane_id and pane_id != caller_pane and pane_exists_in_ls(ls_data, pane_id):
+                    herdr_app_do("pane.close", {"pane": pane_id})
+
+        if caller_tab:
+            herdr_app_do("tab.select", {"id": caller_tab})
+        if caller_pane:
+            herdr_app_do("pane.focus", {"pane": caller_pane})
+
+    repo_resolved = Path(repo_root).resolve()
+    had_worktrees = False
+
+    for w in state["workers"]:
+        tid = w["tid"]
+        run_cmd([hc_bin(), "kill", tid])
+        run_cmd([hc_bin(), "rm", tid])
+        wt_str = w.get("worktree")
+        if wt_str:
+            wt = Path(wt_str)
+            if wt.resolve() != repo_resolved:
+                had_worktrees = True
+                if wt.exists():
+                    rm_res = run_cmd(["git", "worktree", "remove", "--force", str(wt)], cwd=repo_root)
+                    if rm_res.returncode != 0 and wt.exists():
+                        shutil.rmtree(wt, ignore_errors=True)
+        if w.get("branch"):
+            run_cmd(["git", "branch", "-D", w["branch"]], cwd=repo_root)
+
+    if had_worktrees or state.get("isolation", "worktree") == "worktree":
+        run_cmd(["git", "worktree", "prune"], cwd=repo_root)
+    state["closed"] = True
+    save_state(repo_root, bid, state)
+    _publish_batch_viz(repo_root, bid, no_viz=state.get("no_viz", False))
+    print(f"CLOSED batch={bid} (所有子终端与视图已关闭清理)")
+
+
+def cmd_merge(args) -> int:
+    repo_root = git_root()
+    bid, state = load_state(repo_root, args.batch)
+    if state.get("isolation", "worktree") == "shared":
+        print(f"SHARED batch={bid}: 改动已直接在主工作区生效，无需分支合并。")
+        if args.cleanup:
+            close_batch(repo_root, bid, state)
+        return 0
+
+    base_sha = state["base_sha"]
+
+    # 1. Auto-commit any cleanable uncommitted edits left in worker worktrees
+    for w in state["workers"]:
+        wt = w["worktree"]
+        if not wt or not Path(wt).is_dir():
+            continue
+        st = run_cmd(["git", "status", "--porcelain"], cwd=wt)
+        if st.stdout.strip():
+            run_cmd(["git", "add", "-A"], cwd=wt)
+            run_cmd(["git", "reset", "-q", "HEAD", "--", "node_modules"], cwd=wt)
+            diff_cached = run_cmd(["git", "diff", "--cached", "--quiet"], cwd=wt)
+            if diff_cached.returncode != 0:
+                cm = run_cmd(
+                    ["git", "commit", "-m", f"chore({w['name']}): auto-commit worker changes before merge"],
+                    cwd=wt,
+                )
+                if cm.returncode != 0:
+                    die(f"worktree '{w['name']}' 自动提交失败: {cm.stderr.strip()}")
+
+    # 2. Identify worker branches with commits ahead of base_sha
+    to_merge = []
+    touched_files = set()
+    for w in state["workers"]:
+        if not w.get("branch"):
+            continue
+        cnt_res = run_cmd(["git", "rev-list", "--count", f"{base_sha}..{w['branch']}"], cwd=repo_root)
+        cnt = int(cnt_res.stdout.strip() or "0") if cnt_res.returncode == 0 else 0
+        if cnt > 0:
+            to_merge.append(w)
+            df = run_cmd(["git", "diff", "--name-only", f"{base_sha}...{w['branch']}"], cwd=repo_root)
+            for ln in df.stdout.splitlines():
+                if ln.strip():
+                    touched_files.add(ln.strip())
+
+    # 3. Pre-flight check on main repo_root dirty files
+    dirty_main = set()
+    for cmd_args in (
+        ["git", "diff", "--name-only", "HEAD"],
+        ["git", "diff", "--cached", "--name-only"],
+        ["git", "ls-files", "--others", "--exclude-standard"],
+    ):
+        r = run_cmd(cmd_args, cwd=repo_root)
+        for ln in r.stdout.splitlines():
+            if ln.strip():
+                dirty_main.add(ln.strip())
+
+    collisions = sorted(dirty_main & touched_files)
+    if collisions:
+        die(
+            "主工作区存在未提交改动且与子分支修改文件重叠，为防覆盖已中止合并；"
+            f"请先 commit 或 stash 以下文件: {', '.join(collisions)}"
+        )
+
+    # 4. Merge each worker branch cleanly
+    merged = []
+    for w in to_merge:
+        mres = run_cmd(["git", "merge", "--no-edit", w["branch"]], cwd=repo_root)
+        if mres.returncode != 0:
+            cres = run_cmd(["git", "diff", "--name-only", "--diff-filter=U"], cwd=repo_root)
+            cfiles = [ln.strip() for ln in cres.stdout.splitlines() if ln.strip()]
+            run_cmd(["git", "merge", "--abort"], cwd=repo_root)
+            done_msg = f"已合入: {', '.join(merged)}；" if merged else ""
+            die(
+                f"{done_msg}合并 {w['branch']} 时发生冲突（已自动 merge --abort 回滚该分支），"
+                f"冲突文件: {', '.join(cfiles) or mres.stderr.strip()}。"
+                "可用 hflow fix 让对应 worker rebase/适配后重合并。"
+            )
+        merged.append(w["branch"])
+
+    print(f"MERGED batch={bid}: {', '.join(merged) if merged else '(无新提交需要合并)'}")
+    if args.cleanup:
+        close_batch(repo_root, bid, state)
+    return 0
+
+
+def cmd_close(args) -> int:
+    repo_root = git_root()
+    bid, state = load_state(repo_root, args.batch)
+    close_batch(repo_root, bid, state)
+    return 0
+
+
+def register_v1_subcommands(sub, *, include_status: bool = True, include_wait: bool = True) -> None:
+    if include_status:
+        sp_status = sub.add_parser("status", help="查看当前 Herdr 环境、模板、CLI 与批次/运行状态")
+        sp_status.add_argument("--batch", help="查看指定批次 ID（默认最新）")
+        sp_status.set_defaults(func=cmd_status)
+
+    sp_doctor = sub.add_parser("doctor", help="体检 hc/herdr-app、所有 Runner 与模型栈在线状态")
+    sp_doctor.add_argument("--json", action="store_true", help="输出 JSON")
+    sp_doctor.set_defaults(func=cmd_doctor)
+
+    sp_cmodels = sub.add_parser("cursor-models", help="查询 cursor-agent 本机可用的全部模型 ID")
+    sp_cmodels.add_argument("--filter", help="按关键字过滤模型（不区分大小写）")
+    sp_cmodels.set_defaults(func=cmd_cursor_models)
+
+    def add_wait_tuning_args(sp: argparse.ArgumentParser) -> None:
+        sp.add_argument(
+            "--heartbeat",
+            type=int,
+            default=DEFAULT_HEARTBEAT_SEC,
+            help=f"等待期间每 N 秒输出 1 行实时心跳（默认 {DEFAULT_HEARTBEAT_SEC}，0 禁用）",
+        )
+        sp.add_argument(
+            "--no-auto-nudge",
+            action="store_true",
+            help="禁用空闲未 touch ready 时的 1 次自动催办提醒",
+        )
+        sp.add_argument(
+            "--idle-nudge",
+            type=int,
+            default=DEFAULT_IDLE_NUDGE_SEC,
+            help=f"未生成 ready 文件且在提示符/空闲态静默 N 秒后自动催办（默认 {DEFAULT_IDLE_NUDGE_SEC}）",
+        )
+        sp.add_argument(
+            "--idle-settle",
+            type=int,
+            default=DEFAULT_IDLE_SETTLE_SEC,
+            help=f"催办后仍静默 N 秒则以 IDLE_NO_READY 提前破死锁收口（默认 {DEFAULT_IDLE_SETTLE_SEC}）",
+        )
+
+    sp_spawn = sub.add_parser("spawn", help="按难度批量拉起 Feature Worker（支持 shared / worktree 双模式）")
+    sp_spawn.add_argument("--batch", help="指定批次 ID（默认时间戳）")
+    sp_spawn.add_argument(
+        "--isolation",
+        choices=["shared", "worktree"],
+        default="shared",
+        help="隔离模式：shared(默认，目录不重叠时直接同目录开发) | worktree(改重叠文件/赛马时用独立分支)",
+    )
+    sp_spawn.add_argument(
+        "--view",
+        choices=["auto", "split", "tabs", "hidden"],
+        default="auto",
+        help="视图模式：auto(<=3分屏, >=4多Tab), split, tabs, hidden",
+    )
+    sp_spawn.add_argument("--copy-dirty", action="store_true", help="worktree 模式下把主工作区草稿改动带入各 worktree")
+    sp_spawn.add_argument("--no-auto-trust", action="store_true", help="禁用自动确认目录信任/权限确认弹窗（默认自动授权）")
+    sp_spawn.add_argument("--wait", action="store_true", help="派发后阻塞等待首轮全部完成并输出 Review 报告")
+    sp_spawn.add_argument("--timeout", type=int, default=600, help="等待超时秒数（默认 600）")
+    sp_spawn.add_argument("--verify", help="可选：全员就绪后在主工作区自动执行的验收命令（如 'npx tsc --noEmit && npm test'）")
+    sp_spawn.add_argument("--no-verify", action="store_true", help="本次跳过 --verify 自动验证")
+    sp_spawn.add_argument("--no-viz", action="store_true", help="关闭自动发布图快照与后台打开 Herdr Flow 面板")
+    add_wait_tuning_args(sp_spawn)
+    sp_spawn.add_argument(
+        "-j",
+        "--job",
+        action="append",
+        nargs=3,
+        metavar=("NAME", "RUNNER", "PROMPT_FILE"),
+        help=f"子任务（可重复，同一批最多 {MAX_CONCURRENT_JOBS} 个），RUNNER: codex|claude|agy|mid (自动1:1均衡grok与cursor-mid)|grok|omp|glm-5.3|cursor|cursor-high|cursor-mid|cursor-sonnet|cursor-low|cursor-glm|cursor:<model>|omp:<model>|agy:<model>|claude:<model>",
+    )
+    sp_spawn.add_argument(
+        "-p",
+        "--paths",
+        action="append",
+        nargs=2,
+        metavar=("NAME", "PATHS_CSV"),
+        help="可选：为某任务声明专属路径范围（逗号分隔，用于边界提示、scoped diff 与越界修改审计）",
+    )
+    sp_spawn.set_defaults(func=cmd_spawn)
+
+    if include_wait:
+        sp_wait = sub.add_parser("wait", help="等待当前批次（或指定批次/子任务）完成并打印 Review 报告")
+        sp_wait.add_argument("--batch", help="指定批次 ID（默认最新）")
+        sp_wait.add_argument("--no-auto-trust", action="store_true", help="禁用自动确认目录信任/权限确认弹窗")
+        sp_wait.add_argument("--timeout", type=int, default=600, help="等待超时秒数（默认 600）")
+        sp_wait.add_argument("--any", dest="wait_any", action="store_true", help="首完即返：任意一个目标 worker 就绪即刻返回其 Review 报告")
+        sp_wait.add_argument("--verify", help="可选：覆盖或指定全员就绪后执行的验收命令")
+        sp_wait.add_argument("--no-verify", action="store_true", help="跳过批次记录的 --verify 自动验证")
+        sp_wait.add_argument(
+            "-j",
+            "--job",
+            action="append",
+            metavar="NAME",
+            help="可选：仅等待指定的 worker 名称（可重复）",
+        )
+        add_wait_tuning_args(sp_wait)
+        sp_wait.set_defaults(func=cmd_wait)
+
+    sp_retry = sub.add_parser("retry", help="原地关闭故障 worker 并切换（或保持）runner 重跑同一任务")
+    sp_retry.add_argument("--batch", help="指定批次 ID（默认最新）")
+    sp_retry.add_argument("--no-auto-trust", action="store_true", help="禁用自动确认目录信任/权限确认弹窗")
+    sp_retry.add_argument("--wait", action="store_true", help="重试后等待目标 worker 完成并输出报告")
+    sp_retry.add_argument("--timeout", type=int, default=600, help="等待超时秒数（默认 600）")
+    sp_retry.add_argument("--verify", help="可选：覆盖或指定就绪后执行的验收命令")
+    sp_retry.add_argument("--no-verify", action="store_true", help="跳过批次记录的 --verify 自动验证")
+    add_wait_tuning_args(sp_retry)
+    sp_retry.add_argument(
+        "-j",
+        "--job",
+        action="append",
+        nargs=2,
+        metavar=("NAME", "RUNNER"),
+        help="指定要重试的 worker 及新 runner（传 same 保持原 runner，传 alt/mid 自动在 grok 与 cursor-mid 间互切，可重复）",
+    )
+    sp_retry.add_argument(
+        "-P",
+        "--prompt",
+        action="append",
+        nargs=2,
+        metavar=("NAME", "PROMPT_FILE"),
+        help="可选：为重试的 worker 替换新的 prompt 文件（默认复用原任务单）",
+    )
+    sp_retry.set_defaults(func=cmd_retry)
+
+    sp_tail = sub.add_parser("tail", help="查看当前批次一个或多个 worker 的实时状态与终端尾部输出")
+    sp_tail.add_argument("--batch", help="指定批次 ID（默认最新）")
+    sp_tail.add_argument("-j", "--job", action="append", metavar="NAME", help="指定 worker 名称（默认全部）")
+    sp_tail.add_argument("-n", "--lines", type=int, default=40, help="读取尾部行数（默认 40）")
+    sp_tail.set_defaults(func=cmd_tail)
+
+    sp_fix = sub.add_parser("fix", help="把 Review 问题发回对应 Feature Worker 原会话原地返修")
+    sp_fix.add_argument("--batch", help="指定批次 ID（默认最新）")
+    sp_fix.add_argument("--wait", action="store_true", help="发送后等待返修完成并打印报告")
+    sp_fix.add_argument("--timeout", type=int, default=600, help="等待超时秒数（默认 600）")
+    sp_fix.add_argument("--verify", help="可选：覆盖或指定返修就绪后执行的验收命令")
+    sp_fix.add_argument("--no-verify", action="store_true", help="跳过批次记录的 --verify 自动验证")
+    add_wait_tuning_args(sp_fix)
+    sp_fix.add_argument(
+        "-j",
+        "--job",
+        action="append",
+        nargs=2,
+        metavar=("NAME", "FEEDBACK_FILE"),
+        help="指定要返修的子任务及反馈文件（可重复）",
+    )
+    sp_fix.set_defaults(func=cmd_fix)
+
+    sp_merge = sub.add_parser("merge", help="收口合并（worktree 模式合入各分支；shared 模式跳过合并直接可清理）")
+    sp_merge.add_argument("--batch", help="指定批次 ID（默认最新）")
+    sp_merge.add_argument("--cleanup", action="store_true", help="完成后自动关闭分屏/Tab 并清理终端/worktree")
+    sp_merge.set_defaults(func=cmd_merge)
+
+    sp_close = sub.add_parser("close", help="关闭并清理指定批次的终端、分屏/Tab 与 worktree")
+    sp_close.add_argument("--batch", help="指定批次 ID（默认最新）")
+    sp_close.set_defaults(func=cmd_close)
+
+
+def build_parser() -> argparse.ArgumentParser:
+    p = argparse.ArgumentParser(
+        prog="hflow",
+        description="Herdr 两层多 Agent 协同控制器（3组难度分级 + cursor-agent 跨组机动 + Review返修 + 合并关窗）",
+    )
+    p.add_argument("-C", "--cwd", help="切换目标 Git 仓库目录（类似 git -C <dir>）")
+    sub = p.add_subparsers(dest="cmd", required=True)
+    register_v1_subcommands(sub)
+    return p
+
+
+def main() -> int:
+    setup_env()
+    parser = build_parser()
+    args = parser.parse_args()
+    try:
+        if args.cwd:
+            target_dir = Path(args.cwd).expanduser().resolve()
+            if not target_dir.is_dir():
+                die(f"目录不存在: {args.cwd}")
+            os.chdir(target_dir)
+        return args.func(args)
+    except PermissionError as exc:
+        die(
+            f"权限受限，无法访问所需文件或可执行程序（{exc}）。"
+            "若当前运行在沙箱内（如 agy 默认沙箱），请放开沙箱（BypassSandbox）后重试 hflow。"
+        )
+
+
+if __name__ == "__main__":
+    sys.exit(main())

@@ -1,0 +1,15 @@
+{
+  "binary": "cursor-agent",
+  "category": "compaction_stall",
+  "cli_version": "2026.12.01",
+  "excerpt_redacted": "Compacting conversation context complete.\nSummary restored for <PATH>.\n\n→ Add a follow-up",
+  "expected_activity": "idle_prompt",
+  "expected_category": "compaction_stall",
+  "expected_detector": "infer_screen_activity",
+  "expected_domain": "compaction_stall",
+  "fingerprint": "cursor-compaction-idle-stall",
+  "incident_id": "inc-seed-compaction-stall",
+  "runner_id": "cursor-mid",
+  "schema_version": 1,
+  "source": "idle_no_ready"
+}

@@ -1,0 +1,579 @@
+"""CLI contract and production executor tests using temporary local state."""
+
+from contextlib import redirect_stderr, redirect_stdout
+from io import StringIO
+import json
+import os
+from pathlib import Path
+import subprocess
+import sys
+import tempfile
+import unittest
+from unittest.mock import Mock, patch
+
+from hflow import cli, model_stack, selftest
+from hflow.contracts import (
+    AuditVerdict, CloseoutResult, CONTROL_PLANE_COMMANDS, ExecutionSpec, EXIT_COMPAT_ERROR,
+    EXIT_CONFLICT, EXIT_FORBIDDEN, EXIT_INVALID_INPUT, EXIT_OK, EXIT_TIMEOUT, FleetNode,
+    HFLOW_VERSION, SHORTCUT_MODES, WorkerIdentity,
+)
+from hflow.executor import HerdrFleetWorkerExecutor
+from hflow.formations import WorkerTask
+from hflow.ledger import Ledger
+
+
+class CliTests(unittest.TestCase):
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.root = Path(temp.name)
+        self.workspace = self.root / "repo"
+        self.workspace.mkdir()
+        env = patch.dict(os.environ, {"HFLOW_LEDGER_DB": str(self.root / "ledger.db")})
+        env.start()
+        self.addCleanup(env.stop)
+        for key in tuple(os.environ):
+            if key.startswith("HFLOW_") and key != "HFLOW_LEDGER_DB":
+                del os.environ[key]
+        self.identity = WorkerIdentity(True, "run-1", "task-1", "attempt-1", "alice", "worker")
+        self.spec = ExecutionSpec("task-1", "project", str(self.workspace), "测试", "具体描述")
+        self.ledger = Ledger()
+        self.ledger.create_run(self.spec, run_id="run-1", base_sha="abc123")
+        self.ledger.create_run(self.spec, run_id="run-2", base_sha="abc456")
+        self.ledger.register_attempt(
+            "run-1", "task-1", "attempt-1", runner="codex", work_dir=str(self.workspace), branch="topic",
+        )
+        self.ledger.register_attempt("run-2", "task-2", "attempt-2", runner="claude")
+
+    def call(self, *args, worker=False):
+        stdout, stderr = StringIO(), StringIO()
+        env = self.identity.to_env_dict() if worker else {}
+        with patch.dict(os.environ, env), redirect_stdout(stdout), redirect_stderr(stderr):
+            code = cli.main(list(args))
+        return code, stdout.getvalue(), stderr.getvalue()
+
+    def invoke(self, *args, worker=False, status=EXIT_OK):
+        code, out, err = self.call(*args, "--json", worker=worker)
+        self.assertEqual(code, status, err or out)
+        return json.loads(out) if out else None
+
+    def json_file(self, label, data):
+        path = self.root / label
+        path.write_text(json.dumps(data), encoding="utf-8")
+        return str(path)
+
+    def test_worker_blocks_all_control_commands_before_parsing_or_side_effects(self):
+        extra = [
+            ("wait", "--batch", "legacy"), ("wait",), ("wait", "--run", "run-1"),
+            ("wait", "--for", "mention", "--batch", "legacy"),
+            ("board", "apply"), ("verdict", "compare"),
+        ]
+        for args in [(command,) for command in sorted(CONTROL_PLANE_COMMANDS)] + extra:
+            with self.subTest(args=args), patch.object(cli.v1_driver, "setup_env") as setup, \
+                    patch.object(cli.os, "chdir") as chdir, patch.object(cli, "Ledger") as ledger:
+                code, out, err = self.call("-C", "missing-directory", *args, worker=True)
+                self.assertEqual(code, EXIT_FORBIDDEN)
+                self.assertEqual(out, "")
+                self.assertIn("HFLOW_WORKER=1", err)
+                setup.assert_not_called()
+                chdir.assert_not_called()
+                ledger.assert_not_called()
+
+    def test_worker_data_plane_round_trip(self):
+        with patch.object(cli.v1_driver, "cmd_wait") as old_wait, patch.object(cli.v1_driver, "cmd_status") as old_status:
+            mention = self.invoke("mention", "@alice", "--text", "验收", "--no-wakeup", worker=True)
+            self.assertEqual((mention["actor"], mention["to"]), ("alice", "alice"))
+            self.assertEqual((mention["task_id"], mention["attempt_id"]), ("task-1", "attempt-1"))
+            wait = self.invoke("wait", "--for=mention", "--to", "@alice", "--timeout", "0", worker=True)
+            self.assertEqual(wait["events"], [mention])
+            note = self.invoke("note", "add", "--text", "实现细节", worker=True)
+            self.assertEqual(note["author"], "alice")
+            self.assertEqual(Path(note["path"]).read_text(), "实现细节")
+            next_data = self.invoke(
+                "note", "next", "--snapshot-sha", "def123", "--next", "复测", "--done", worker=True,
+            )
+            self.assertTrue(next_data["done"])
+            self.assertEqual(next_data["base_sha"], "abc123")
+            self.assertEqual(next_data["branch"], "topic")
+            file = self.workspace / "report.txt"
+            file.write_text("evidence", encoding="utf-8")
+            manifest = self.invoke(
+                "artifact", "add", "--file", str(file), "--kind", "test-report",
+                "--subject-sha", "def123", worker=True,
+            )
+            self.assertEqual(Path(manifest["entries"][0]["uri"]).read_text(), "evidence")
+            self.assertEqual(self.invoke("artifact", "list", worker=True), [manifest])
+
+            verdict_file = self.json_file("verdict.json", {
+                "passed": True, "verify_passed": True, "decision": True, "summary": "通过",
+                "run_id": "run-2", "task_id": "task-2", "attempt_id": "attempt-2",
+                "actor": "coordinator", "auditor_runner": "claude", "model_family": "claude",
+            })
+            submitted = self.invoke("verdict", "submit", "--file", verdict_file, worker=True)
+            verdict = self.invoke("verdict", "show", "--id", submitted["verdict_id"], worker=True)
+            self.assertEqual((verdict["run_id"], verdict["task_id"], verdict["attempt_id"]), ("run-1", "task-1", "attempt-1"))
+            self.assertEqual(verdict["auditor_runner"], "codex")
+            self.assertEqual(verdict["model_family"], "openai")
+            self.assertEqual(self.invoke("verdict", "show", worker=True), [verdict])
+
+            board_file = self.json_file("board.json", {"tasks": [{"id": "task-1", "title": "实现"}]})
+            board = self.invoke("board", "apply", "--run", "run-1", "--file", board_file, "--expected-revision", "0")
+            self.assertEqual(self.invoke("board", "show", worker=True), board)
+            status = self.invoke("status", "--runs", worker=True)
+            self.assertEqual(status["run"]["run_id"], "run-1")
+            self.assertEqual(status["board"], board)
+            self.assertEqual([item["attempt_id"] for item in status["attempts"]], ["attempt-1"])
+            self.assertEqual(status["cursor"], self.ledger.latest_seq("run-1"))
+            old_wait.assert_not_called()
+            old_status.assert_not_called()
+
+        written = self.ledger.list_events("run-1")
+        self.assertEqual([e.type for e in written], [
+            "mention.sent", "note.added", "next.published", "artifact.published", "verdict.submitted", "board.updated",
+        ])
+        self.assertTrue(all((e.actor, e.task_id, e.attempt_id) == ("alice", "task-1", "attempt-1") for e in written[:-1]))
+        self.assertEqual(self.ledger.latest_seq("run-2"), 0)
+
+    def test_worker_cannot_override_run_or_forge_checkpoint_owner(self):
+        blob = self.json_file("next.json", {
+            "run_id": "run-2", "task_id": "task-2", "attempt_id": "attempt-2",
+            "runner": "claude", "branch": "other", "snapshot_sha": "def123", "next_instructions": "继续",
+        })
+        for args in [
+            ("mention", "coordinator", "--text", "x"), ("wait", "--for", "mention"),
+            ("note", "add", "--text", "x"), ("note", "next", "--file", blob),
+            ("artifact", "add", "--kind", "test", "--file", blob), ("artifact", "list"),
+            ("verdict", "submit", "--file", blob), ("verdict", "show"),
+            ("board", "show"), ("status",),
+        ]:
+            with self.subTest(args=args):
+                self.invoke(*args, "--run", "run-2", worker=True, status=EXIT_FORBIDDEN)
+        code, _, _ = self.call("mention", "coordinator", "--text", "x", "--actor", "nobody", worker=True)
+        self.assertEqual(code, EXIT_INVALID_INPUT)
+        checkpoint = self.invoke("note", "next", "--file", blob, worker=True)
+        self.assertEqual(
+            (checkpoint["run_id"], checkpoint["task_id"], checkpoint["attempt_id"], checkpoint["branch"]),
+            ("run-1", "task-1", "attempt-1", "topic"),
+        )
+        self.assertEqual(self.ledger.latest_seq("run-2"), 0)
+
+    def test_worker_requires_bound_context(self):
+        with patch.dict(os.environ, {"HFLOW_WORKER": "1"}), patch.object(cli, "Ledger") as ledger:
+            code, _, _ = self.call("status", "--run", "run-1")
+        self.assertEqual(code, EXIT_FORBIDDEN)
+        ledger.assert_not_called()
+
+    def test_wait_timeout_and_match(self):
+        timed_out = self.invoke("wait", "--run", "run-1", "--for", "mention", "--timeout", "0", status=EXIT_TIMEOUT)
+        self.assertEqual(timed_out["status"], "timeout")
+        self.ledger.append_event("run-1", "note.added", "coordinator")
+        event = self.ledger.append_event("run-1", "mention.sent", "reviewer", task_id="peer", to="alice")
+        matched = self.invoke(
+            "wait", "--run", "run-1", "--for", "mention", "--after", "1", "--task", "peer", "--to", "alice",
+            "--timeout", "0",
+        )
+        self.assertEqual(matched["events"][0]["event_id"], event.event_id)
+        self.assertEqual(matched["cursor"], event.seq)
+        self.assertEqual(self.invoke("wait", "--run", "run-1", "--any", "--timeout", "0")["status"], "matched")
+
+    def test_shortcuts_pass_positionals_and_set_mode(self):
+        for mode in SHORTCUT_MODES:
+            with self.subTest(mode=mode), patch.object(cli, "FormationOrchestrator") as formation:
+                formation.return_value.execute.return_value = {"ok": True}
+                self.invoke(mode, "优化查询性能", "--verify", "pytest", "--host", "local")
+                spec, executor = formation.call_args.args
+                self.assertEqual((spec.formation, spec.description, spec.verify_command), (mode, "优化查询性能", "pytest"))
+                self.assertIs(executor.ledger, formation.call_args.kwargs["ledger"])
+                formation.return_value.execute.assert_called_once_with()
+
+    def test_run_combines_v2_spec_and_v3_options(self):
+        spec_file = self.json_file("spec.json", {
+            "version": "2.0", "repoPath": str(self.workspace), "taskId": "opc", "project": "p",
+            "formation": "solo", "description": "existing", "verifyCommand": "old-check",
+            "qaPolicy": {"maxDurationSecs": 89}, "fleet": {"targetHost": "other", "pinnedRunner": "claude"},
+            "closeoutPolicy": {"protectedRepo": True},
+        })
+        subtasks = self.json_file("subtasks.json", [{"id": "one", "title": "One"}])
+        with patch.object(cli, "FormationOrchestrator") as formation:
+            formation.return_value.execute.return_value = {"ok": True}
+            self.invoke(
+                "run", "--spec-file", spec_file, "--mode", "race", "--verify", "new-check", "--host", "local",
+                "--runner", "codex", "--git-hub-host", "hub", "--skip-audit", "--risk-tier", "low",
+                "--max-fix-rounds", "7", "--from-next", "n-1", "--isolation", "worktree", "--paths", "a,b",
+                "--subtasks-file", subtasks, "--hypothesis", "A", "--hypothesis", "B", "--criteria", "stable",
+                "--target-sha", "abc", "--mainline-verdict", "v-1", "--post-mode", "audit",
+                "--allow-same-family", "--max-relays", "2", "--max-pair-cycles", "3", "--auto-closeout",
+                "--auto-push",
+            )
+        spec = formation.call_args.args[0]
+        self.assertEqual((spec.version, spec.task_id, spec.formation, spec.description), ("2.0", "opc", "race", "existing"))
+        self.assertEqual((spec.risk_tier, spec.qa_policy.max_fix_rounds, spec.qa_policy.max_duration_secs), ("low", 7, 89))
+        self.assertTrue(spec.qa_policy.skip_audit)
+        self.assertEqual((spec.fleet.target_host, spec.fleet.pinned_runner, spec.fleet.git_hub_host), ("local", "codex", "hub"))
+        self.assertEqual((spec.from_next, spec.isolation, spec.paths), ("n-1", "worktree", ["a", "b"]))
+        self.assertEqual([item["description"] for item in spec.hypotheses], ["A", "B"])
+        self.assertEqual((spec.subtasks[0]["id"], spec.criteria, spec.post_formations), ("one", ["stable"], ["audit"]))
+        self.assertEqual((spec.target_sha, spec.mainline_verdict_ref, spec.max_relays, spec.max_pair_cycles), ("abc", "v-1", 2, 3))
+        self.assertTrue(spec.allow_same_family_race)
+        self.assertEqual(spec.closeout_policy.mode, "open_pr")
+        self.assertTrue(spec.closeout_policy.auto_push)
+
+    def test_dry_run_uses_preview_without_writing_a_ledger_or_probing(self):
+        with patch.object(cli, "FormationOrchestrator") as formation, patch.object(cli, "Ledger") as ledger, \
+                patch.object(cli, "probe_fleet") as probe:
+            formation.return_value.plan_preview.return_value = {"ok": True, "mode": "pair"}
+            code, out, err = self.call("pair", "协作", "--dry-run", "--json-events")
+            self.assertEqual(code, EXIT_OK, err)
+        events = [json.loads(line) for line in out.splitlines() if line.strip()]
+        self.assertEqual([evt["event"] for evt in events], ["formation_resolved", "execution_finished"])
+        self.assertEqual(events[1]["status"], "dry_run")
+        formation.return_value.plan_preview.assert_called_once_with()
+        formation.return_value.execute.assert_not_called()
+        ledger.assert_not_called()
+        probe.assert_not_called()
+
+    def test_v1_commands_dispatch_with_compatible_arguments(self):
+        cases = [
+            ("spawn", ("--batch", "b", "-j", "worker", "codex", "prompt.md"), "job", [["worker", "codex", "prompt.md"]]),
+            ("wait", ("--batch", "b", "--any", "--timeout", "42"), "timeout", 42),
+            ("fix", ("--batch", "b", "-j", "worker", "feedback.md"), "job", [["worker", "feedback.md"]]),
+            ("retry", ("--batch", "b", "-j", "worker", "same"), "job", [["worker", "same"]]),
+            ("merge", ("--batch", "b", "--cleanup"), "cleanup", True),
+            ("close", ("--batch", "b"), "batch", "b"),
+            ("doctor", (), "cmd", "doctor"),
+            ("status", ("--batch", "b"), "batch", "b"),
+        ]
+        for command, args, field, value in cases:
+            with self.subTest(command=command), patch.object(cli.v1_driver, f"cmd_{command}", return_value=0) as handler:
+                code, _, err = self.call("-C", str(self.workspace), command, *args)
+                self.assertEqual(code, EXIT_OK, err)
+                self.assertEqual(getattr(handler.call_args.args[0], field), value)
+
+    def test_board_revision_conflict_verdict_compare_and_recent_runs(self):
+        board = self.json_file("board.json", [{"id": "task-1", "title": "Implement"}])
+        self.invoke("board", "apply", "--run", "run-1", "--file", board, "--expected-revision", "0")
+        self.invoke("board", "apply", "--run", "run-1", "--file", board, "--expected-revision", "0", status=EXIT_CONFLICT)
+        for label, kind, runner in (("main", "mainline", "codex"), ("audit", "independent_audit", "claude")):
+            verdict = AuditVerdict(True, True, runner, label, verdict_id=label, run_id="run-1", subject_sha="abc", kind=kind)
+            self.ledger.save_verdict(verdict)
+        result = self.invoke("verdict", "compare", "--run", "run-1", "--audit", "audit", "--against", "main")
+        self.assertEqual(result["outcome"], "match_pass")
+        self.assertEqual({r["run_id"] for r in self.invoke("status", "--runs")["runs"]}, {"run-1", "run-2"})
+        self.assertEqual(self.invoke("version")["version"], HFLOW_VERSION)
+
+    def test_closeout_run_plan_apply_and_legacy_apply(self):
+        self.ledger.update_run_status("run-1", "awaiting_closeout", summary={
+            "work_dir": str(self.workspace), "branch": "topic", "subject_sha": "abc123",
+        })
+        with patch.object(cli, "run_closeout", return_value=CloseoutResult(True, "manual", "plan_ready")) as closeout:
+            self.invoke("closeout", "--run", "run-1")
+            options = closeout.call_args.kwargs
+            self.assertFalse(options["apply"])
+            self.assertEqual((options["work_branch"], options["expected_verified_sha"]), ("topic", "abc123"))
+            self.invoke("closeout", "--run", "run-1", "--apply")
+            self.assertTrue(closeout.call_args.kwargs["apply"])
+            self.invoke(
+                "closeout", "--repo", str(self.workspace), "--work-dir", str(self.workspace), "--branch",
+                "topic", "--target", "main", "--protected", "--auto-push",
+            )
+            spec, = closeout.call_args.args
+            options = closeout.call_args.kwargs
+            self.assertTrue(options.get("apply", True))
+            self.assertEqual(options["target_branch"], "main")
+            self.assertTrue(spec.closeout_policy.auto_push)
+            self.assertEqual(spec.closeout_policy.mode, "open_pr")
+
+    def test_nodes_and_sync_select_hosts_without_executing_an_external_cli(self):
+        local = FleetNode("local", "local", is_local=True, online=True)
+        nodes = [FleetNode("a", "a", online=True), FleetNode("b", "b", online=True)]
+        bundle = self.root / "bundle"
+        bundle.write_text("#!/usr/bin/env python3\nHFLOW_BUILD_MANIFEST = {}\n", encoding="utf-8")
+        with patch.object(cli, "probe_fleet", side_effect=[[local, *nodes], nodes]) as probe, \
+                patch.object(sys, "argv", [str(bundle)]), \
+                patch.object(cli, "sync_hflow_to_nodes", return_value={"b": {"ok": True}}) as sync:
+            self.assertEqual([node["id"] for node in self.invoke("nodes")["nodes"]], ["local", "a", "b"])
+            self.invoke("sync-nodes", "--hosts", "b")
+        self.assertEqual(probe.call_args.kwargs, {"include_local": False})
+        sync.assert_called_once_with(str(bundle.resolve()), [nodes[1]])
+
+    def test_cmd_run_enables_auto_adapt_resource_manager(self):
+        with patch.object(cli, "FormationOrchestrator") as formation, \
+                patch.object(cli, "ResourceManager") as rm_cls:
+            formation.return_value.execute.return_value = {"ok": True}
+            self.invoke("solo" if "solo" in SHORTCUT_MODES else "race", "测试自适应", "--host", "local")
+        self.assertTrue(rm_cls.call_args.kwargs.get("auto_adapt"))
+
+    def test_models_cli_show_refresh_list_pin_unpin_stats_and_doctor(self):
+        hflow_home = self.root / "hflow-home"
+        fake_cat = model_stack.CatalogSnapshot(
+            clis={
+                "cursor-agent": model_stack.CliCatalogEntry(
+                    binary="cursor-agent",
+                    version="2026.12.03",
+                    ok=True,
+                    models=[
+                        model_stack.parse_model_attributes("cursor-agent", "claude-opus-5-6-high", "Claude Opus 5.6 High"),
+                        model_stack.parse_model_attributes("cursor-agent", "claude-sonnet-5-6-high", "Claude Sonnet 5.6 High"),
+                        model_stack.parse_model_attributes("cursor-agent", "grok-4.8-xhigh-fast", "Grok 4.8 XHigh Fast"),
+                        model_stack.parse_model_attributes("cursor-agent", "grok-4.8-medium-fast", "Grok 4.8 Medium Fast"),
+                        model_stack.parse_model_attributes("cursor-agent", "glm-5.3-high", "GLM 5.3 High"),
+                    ],
+                ),
+                "omp": model_stack.CliCatalogEntry(
+                    binary="omp",
+                    version="18.13.2",
+                    ok=True,
+                    models=[
+                        model_stack.parse_model_attributes("omp", "huggingface/zai-org/GLM-5.3", "GLM 5.3", provider="huggingface"),
+                        model_stack.parse_model_attributes("omp", "xai/grok-4.8", "Grok 4.8", provider="xai"),
+                    ],
+                ),
+            }
+        )
+        with patch.dict(os.environ, {"HFLOW_HOME": str(hflow_home)}):
+            # Default `hflow models --json` behaves like `show`
+            shown_default = self.invoke("models")
+            self.assertFalse(shown_default["catalog_present"])
+            self.assertTrue(any(s["slot"] == "cursor-high" for s in shown_default["slots"]))
+
+            # Refresh writes catalog and reports diffs
+            with patch.object(model_stack, "discover_all_clis", return_value=fake_cat):
+                refreshed = self.invoke("models", "refresh")
+            self.assertTrue(refreshed["ok"])
+            self.assertTrue(any(d["slot"] == "cursor-high" and d["new_model"] == "claude-opus-5-6-high" for d in refreshed["diffs"]))
+
+            # `models list` filters cached catalog
+            listed = self.invoke("models", "list", "--cli", "cursor-agent", "--family", "claude", "--filter", "5-6")
+            self.assertEqual(listed["count"], 2)
+
+            # `models pin` & `models unpin`
+            pinned = self.invoke("models", "pin", "cursor-high", "claude-opus-5-6-high")
+            self.assertEqual((pinned["slot"], pinned["model_id"]), ("cursor-high", "claude-opus-5-6-high"))
+            high_slots = self.invoke("models", "show", "--tier", "high", "--verbose")
+            ch = next(s for s in high_slots["slots"] if s["slot"] == "cursor-high")
+            self.assertEqual((ch["source"], ch["pinned"]), ("pin", True))
+
+            # Policy-banned cursor model rejected without --force
+            code, _, err = self.call("models", "pin", "cursor-high", "auto")
+            self.assertEqual(code, EXIT_INVALID_INPUT, err)
+
+            unpinned = self.invoke("models", "unpin", "cursor-high")
+            self.assertTrue(unpinned["was_pinned"])
+
+            # `models stats` reads ledger telemetry
+            self.ledger.record_runner_telemetry(
+                runner_id="cursor-high", cli="cursor-agent", model_id="claude-opus-5-6-high",
+                model_family="claude", ok=True, verify_passed=True, duration_secs=4.2,
+            )
+            stats = self.invoke("models", "stats", "--days", "7", "--by", "runner")
+            self.assertIn("cursor-high", stats["stats"])
+            self.assertEqual(stats["stats"]["cursor-high"]["total"], 1)
+
+            # `models doctor --no-refresh`
+            diag = self.invoke("models", "doctor", "--no-refresh")
+            self.assertTrue(diag["catalog_present"])
+            self.assertTrue(diag["heterogeneous_race_ready"])
+
+    def test_selftest_evolve_and_doctor_cli_wiring(self):
+        hflow_home = self.root / "hflow-home-st"
+        with patch.dict(os.environ, {"HFLOW_HOME": str(hflow_home)}):
+            # selftest L0 & all-offline
+            l0 = self.invoke("selftest", "--tier", "l0")
+            self.assertTrue(l0["ok"])
+            self.assertEqual(l0["tier"], "l0")
+
+            # selftest L2 returns EXIT_COMPAT_ERROR (5) on CLI flag drift
+            drift_checks = [
+                selftest.CheckResult("l2.cli.grok", "l2", "FAIL", 5, "grok flag drift", failure_domain="cli_compat"),
+            ]
+            with patch.object(selftest, "run_l2_probes", return_value=drift_checks):
+                l2_fail = self.invoke("selftest", "--tier", "l2", "--no-record", status=EXIT_COMPAT_ERROR)
+            self.assertFalse(l2_fail["ok"])
+
+            # doctor --json delegates to selftest.run_l2_probes + reports live hf-* count
+            ok_checks = [
+                selftest.CheckResult("l2.core.hc", "l2", "PASS", 2, "hc ok", detail="live_hf_terminals=3"),
+            ]
+            with patch.object(selftest, "run_l2_probes", return_value=ok_checks):
+                doc = self.invoke("doctor")
+            self.assertTrue(doc["ok"])
+            self.assertEqual(doc["live_hf_terminals"], 3)
+
+            # evolve status / recommend / export-fixture / dismiss / apply
+            inc = selftest.record_incident(
+                self.ledger,
+                text="Error: unknown option '--add-dir'",
+                runner_id="grok",
+                binary="grok",
+            )
+            assert inc is not None
+            ev_status = self.invoke("evolve", "status")
+            self.assertEqual(ev_status["open_count"], 1)
+            ev_rec = self.invoke("evolve", "recommend")
+            self.assertEqual(len(ev_rec["recommendations"]), 1)
+
+            export_dir = self.root / "exported-fixtures"
+            exported = self.invoke("evolve", "export-fixture", "--id", inc["incident_id"], "--out", str(export_dir))
+            self.assertTrue(Path(exported["fixture_path"]).is_file())
+
+            dismissed = self.invoke("evolve", "dismiss", "--id", inc["incident_id"])
+            self.assertEqual(dismissed["status"], "ignored")
+
+            # Unknown incident ID exits 2
+            code, _, _ = self.call("evolve", "dismiss", "--id", "inc-missing")
+            self.assertEqual(code, EXIT_INVALID_INPUT)
+
+            with patch.object(selftest, "apply_local_evolution", return_value={
+                "ok": True, "catalog_refreshed": True, "catalog_error": "",
+                "resolved_incidents": 0, "remaining_open_incidents": 0,
+                "cleared_runners": [], "l2_counts": {"PASS": 1, "WARN": 0, "FAIL": 0, "SKIP": 0},
+            }):
+                applied = self.invoke("evolve", "apply")
+            self.assertTrue(applied["ok"])
+
+            # Worker guard blocks models / selftest / evolve with exit 3
+            for blocked_args in (
+                ("models",), ("models", "show"), ("models", "refresh"),
+                ("selftest", "--tier", "l0"), ("evolve", "status"), ("evolve", "apply"),
+            ):
+                with self.subTest(blocked_args=blocked_args):
+                    code, out, err = self.call(*blocked_args, worker=True)
+                    self.assertEqual(code, EXIT_FORBIDDEN)
+                    self.assertEqual(out, "")
+                    self.assertIn("HFLOW_WORKER=1", err)
+
+
+class ExecutorTests(unittest.TestCase):
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.root = Path(temp.name)
+        self.repo = self.root / "repo"
+        self.git_env = {
+            **os.environ, "GIT_AUTHOR_NAME": "Test", "GIT_AUTHOR_EMAIL": "test@example.com",
+            "GIT_COMMITTER_NAME": "Test", "GIT_COMMITTER_EMAIL": "test@example.com",
+        }
+        self.git(self.root, "init", "-q", str(self.repo))
+        tree = self.git(self.repo, "mktree", input_data="")
+        self.base = self.git(self.repo, "commit-tree", tree, "-m", "baseline")
+        self.git(self.repo, "update-ref", "HEAD", self.base)
+        self.spec = ExecutionSpec("t", "p", str(self.repo), "Title", "Prompt", run_id="r")
+        self.ledger = Ledger(self.root / "ledger.db")
+        self.executor = HerdrFleetWorkerExecutor(self.spec, ledger=self.ledger)
+        self.addCleanup(self.executor.cleanup)
+
+    def git(self, work, *args, input_data=None):
+        proc = subprocess.run(
+            ["git", "-C", str(work), *args], env=self.git_env, input=input_data,
+            capture_output=True, text=True, check=True,
+        )
+        return proc.stdout.strip()
+
+    def task(self, work_dir, **changes):
+        fields = dict(name="job", runner="mock", work_dir=str(work_dir), run_id="r", task_id="t", attempt_id="a")
+        return WorkerTask(**(fields | changes))
+
+    def test_headless_injects_identity_and_verification_has_strict_status(self):
+        command = [sys.executable, "-c", "import os; print(os.environ['HFLOW_RUN_ID'], os.environ['HFLOW_ACTOR'])"]
+        with patch.dict(os.environ), patch.object(self.executor.resources, "build_headless_cmd", return_value=command) as build:
+            os.environ.pop("HC_TERMINAL_ID", None)
+            handle = self.executor.spawn_worker(self.task(self.repo, readonly=True))
+            result = self.executor.wait_worker(handle)
+        self.assertTrue(result["ok"])
+        self.assertEqual(result["output_tail"].strip(), "r job")
+        self.assertEqual(result["subject_sha"], self.base)
+        self.assertTrue(build.call_args.kwargs["readonly"])
+        self.assertEqual(self.executor.run_verify("", str(self.repo)).status, "not_run")
+        self.assertEqual(self.executor.run_verify("exit 5", str(self.repo), subject_sha=self.base).status, "fail")
+
+    def test_herdr_launch_group_send_wait_and_cleanup(self):
+        with patch.dict(os.environ, {"HC_TERMINAL_ID": "caller"}), \
+                patch.object(cli.v1_driver, "launch_hc_worker", side_effect=[{"tid": "tid1"}, {"tid": "tid2"}]) as launch, \
+                patch.object(cli.v1_driver, "place_worker_windows") as place, \
+                patch.object(cli.v1_driver, "wait_single_worker", return_value=("READY", {})), \
+                patch.object(cli.v1_driver, "close_worker_window_and_terminal") as close:
+            first = self.executor.spawn_worker(self.task(self.repo))
+            second = self.executor.spawn_worker(self.task(self.repo, name="job-2", attempt_id="a-2"))
+            self.assertEqual(launch.call_args.kwargs["extra_env"], {
+                "HFLOW_WORKER": "1", "HFLOW_RUN_ID": "r", "HFLOW_TASK_ID": "t", "HFLOW_ATTEMPT_ID": "a-2",
+                "HFLOW_ACTOR": "job-2", "HFLOW_ROLE": "worker", "HFLOW_LEDGER_DB": str(self.ledger.db_path.resolve()),
+            })
+            self.assertIs(place.call_args_list[0].args[0], place.call_args_list[1].args[0])
+            self.assertTrue(place.call_args.kwargs["is_retry"])
+            with patch("hflow.executor.subprocess.run", return_value=Mock(returncode=0)) as send:
+                self.assertTrue(self.executor.send_message(first, "hello"))
+                self.assertEqual(send.call_args.args[0][1:], ["send", "--if", "idle", "tid1", "hello"])
+                self.assertEqual(send.call_args.kwargs["timeout"], 5)
+                self.assertIs(self.executor.send_fix(first, 2, ["regression"], "fix"), first)
+                self.assertEqual(first["ready_file"].name, "ready-job-r2")
+            self.assertTrue(self.executor.wait_worker(second)["ok"])
+            directories = list(self.executor.temp_dirs)
+            self.assertTrue(self.executor.cleanup()["ok"])
+            self.assertEqual({call.args[1]["tid"] for call in close.call_args_list}, {"tid1", "tid2"})
+            self.assertTrue(all(not Path(directory).exists() for directory in directories))
+
+    def test_remote_wait_imports_real_git_ref_into_local_worktree(self):
+        work = self.executor.create_worktree(str(self.repo), "topic", source_dir=str(self.repo), base_sha=self.base)
+        bare = self.root / "hub.git"
+        self.git(self.root, "init", "--bare", "-q", str(bare))
+        tree = self.git(self.repo, "mktree", input_data="")
+        delivered = self.git(self.repo, "commit-tree", tree, "-p", self.base, "-m", "remote change")
+        self.git(self.repo, "push", "-q", str(bare), f"{delivered}:refs/heads/remote-delivery")
+        hub = self.executor.git_hub
+        remote = self.executor.remote_tmux
+        node = FleetNode("remote", "remote", online=True)
+        with patch.object(hub, "push_base_branch", return_value={"ok": True, "endpoint": str(bare), "branch": "base"}) as push, \
+                patch.object(hub, "prepare_remote_worktree", return_value={"ok": True, "work_dir": "/remote/task", "branch": "remote-delivery"}) as prepare, \
+                patch.object(remote, "spawn", return_value={"ok": True, "ready_file": "/remote/task/done.json"}) as spawn, \
+                patch.object(remote, "poll", return_value={"ok": True, "status": "completed"}) as poll, \
+                patch.object(remote, "send", return_value=True) as send, patch.object(remote, "kill", return_value=True), \
+                patch.object(hub, "cleanup_task_branches", return_value={"ok": True}):
+            handle = self.executor.spawn_worker(self.task(work, branch="topic", node=node, base_sha=self.base))
+            self.assertEqual(push.call_args.kwargs["base_sha"], self.base)
+            self.assertEqual(prepare.call_args.kwargs["base_sha"], self.base)
+            self.assertEqual(spawn.call_args.args[2], "/remote/task")
+            self.assertEqual(spawn.call_args.kwargs["attempt_id"], "a")
+            self.assertIn("HEAD:refs/heads/remote-delivery", spawn.call_args.kwargs["push_command"])
+            self.assertTrue(self.executor.send_message(handle, "reply"))
+            send.assert_called_once_with("remote", handle["session_name"], "reply")
+            result = self.executor.wait_worker(handle)
+            self.assertTrue(result["ok"], result)
+            self.assertEqual(poll.call_args.kwargs["attempt_id"], "a")
+            self.assertEqual(result["subject_sha"], delivered)
+            self.assertEqual(self.git(work, "rev-parse", "HEAD"), delivered)
+            self.assertEqual(self.git(self.repo, "rev-parse", "HEAD"), self.base)
+            self.assertTrue(self.executor.cleanup()["ok"])
+        self.assertFalse(Path(work).exists())
+
+    def test_audit_runs_in_frozen_worktree_parses_envelope_and_leaves_target_clean(self):
+        raw = json.dumps({"passed": True, "decision": True, "summary": "observed"})
+        event = json.dumps({"type": "item.completed", "item": {"type": "agent_message", "text": raw}})
+        command = [sys.executable, "-c", f"print({event!r})"]
+        with patch.object(self.executor.resources, "build_headless_cmd", return_value=command) as build:
+            verdict = self.executor.run_audit(str(self.repo), "mock", depth="normal", subject_sha=self.base)
+        self.assertTrue(verdict.passed, verdict.summary)
+        self.assertEqual(verdict.subject_sha, self.base)
+        self.assertTrue(build.call_args.kwargs["readonly"])
+        self.assertFalse((self.repo / "verdict.json").exists())
+        self.assertNotIn("hf-audit-", self.git(self.repo, "branch", "--list"))
+        self.assertEqual(self.git(self.repo, "worktree", "list").count("\n"), 0)
+
+    def test_audit_rejects_string_booleans_even_if_runner_exits_zero(self):
+        command = [sys.executable, "-c", "print('{\"passed\":\"true\",\"decision\":true}')"]
+        with patch.object(self.executor.resources, "build_headless_cmd", return_value=command):
+            verdict = self.executor.run_audit(str(self.repo), "mock", depth="strict", subject_sha=self.base)
+        self.assertFalse(verdict.passed)
+        self.assertEqual(verdict.decision, "inconclusive")
+
+    def test_invalid_worktree_fails_and_checkpoint_write_round_trips(self):
+        with self.assertRaises(RuntimeError):
+            self.executor.create_worktree(str(self.repo), "invalid", source_dir=str(self.repo), base_sha="a" * 40)
+        self.assertNotIn("invalid", self.git(self.repo, "branch", "--list"))
+        path = self.root / "checkpoint" / "next.json"
+        self.assertIsNone(self.executor.read_checkpoint(str(path)))
+        self.executor.write_checkpoint(str(path), {"next": "继续"})
+        self.assertEqual(self.executor.read_checkpoint(str(path)), {"next": "继续"})
+
+
+if __name__ == "__main__":
+    unittest.main()

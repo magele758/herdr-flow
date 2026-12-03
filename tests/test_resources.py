@@ -1,0 +1,468 @@
+import os
+from pathlib import Path
+import subprocess
+import sys
+import tempfile
+import unittest
+from unittest.mock import patch
+
+from hflow.contracts import FleetNode, RunnerHealth
+from hflow.resources import ResourceManager
+from hflow import v1_driver
+
+
+class FakeLedger:
+    def __init__(self):
+        self.health = {}
+        self.saved_checks = []
+
+    def get_runner_health(self, runner_id, host_id="local"):
+        return self.health.get((runner_id, host_id))
+
+    def upsert_runner_health(self, health):
+        self.health[health.runner_id, health.host_id] = health
+
+    def save_verify_result(self, run_id, task_id, attempt_id, result):
+        self.saved_checks.append((run_id, task_id, attempt_id, result))
+
+
+class ResourceTestCase(unittest.TestCase):
+    def setUp(self):
+        self.ledger = FakeLedger()
+        self.resources = ResourceManager(self.ledger)
+        # Reset detection independently of local CLI installs, inheriting the
+        # true resolver and tier mappings for both compatibility modes.
+        unified_patch = patch.object(v1_driver, "cursor_agent_is_unified", return_value=False)
+        self.unified = unified_patch.start()
+        self.addCleanup(unified_patch.stop)
+        temp_home = tempfile.TemporaryDirectory()
+        self.addCleanup(temp_home.cleanup)
+        env_patch = patch.dict(os.environ, {"HFLOW_HOME": temp_home.name})
+        env_patch.start()
+        self.addCleanup(env_patch.stop)
+        os.environ.pop("HFLOW_AGY_MODEL", None)
+        os.environ.pop("HFLOW_CURSOR_MODELS_JSON", None)
+        os.environ.pop("HFLOW_CURSOR_UNIFIED_MODELS_JSON", None)
+
+    def seed_healthy(self, *runner_ids):
+        for runner_id in runner_ids:
+            self.ledger.upsert_runner_health(RunnerHealth(runner_id, status="healthy"))
+
+
+class RunnerProfilesAndCommandsTests(ResourceTestCase):
+    def test_builtin_families_and_quotas(self):
+        expected_families = {
+            "codex": "openai", "claude": "claude", "agy": "gemini", "grok": "grok",
+            "cursor-high": "claude", "cursor-mid": "grok", "cursor-sonnet": "claude",
+            "cursor-low": "grok", "cursor-glm": "glm", "omp": "grok", "glm-5.3": "glm",
+            "mock": "mock",
+        }
+        for unified in (False, True):
+            with self.subTest(unified=unified):
+                self.unified.return_value = unified
+                profiles = self.resources.builtin_profiles()
+                self.assertEqual({name: p.model_family for name, p in profiles.items()}, expected_families)
+                self.assertEqual(profiles["omp"].quota_bucket, "xai-grok")
+                self.assertEqual(profiles["grok"].quota_bucket, "xai-grok")
+                self.assertEqual(profiles["codex"].quota_bucket, "openai")
+                self.assertEqual(profiles["claude"].quota_bucket, "anthropic")
+                self.assertEqual(profiles["agy"].quota_bucket, "google-agy")
+                for name in expected_families:
+                    if name.startswith("cursor-"):
+                        self.assertEqual(profiles[name].quota_bucket, "cursor")
+                        self.assertEqual(profiles[name].binary, "cursor-agent")
+
+    def test_dynamic_model_families_follow_models_not_runners(self):
+        cases = {
+            "cursor:gateway/vendor/claude-sonnet-4": "claude",
+            "cursor:gateway/vendor/grok-4.7-fast": "grok",
+            "cursor:gateway/vendor/GLM-5.2": "glm",
+            "cursor:gateway/vendor/gpt-5": "openai",
+            "omp:xai-oauth/grok-4.7": "grok",
+            "omp:zai-org/GLM-5.3": "glm",
+            "omp:openrouter/deepseek/deepseek-v4": "deepseek",
+            "agy:gemini-4-neon-xhigh": "gemini",
+            "claude:sonnet": "claude",
+            "grok:gateway/vendor/claude-sonnet-4": "claude",
+        }
+        self.seed_healthy(*cases)
+        profiles = self.resources.healthy_runners(list(cases))
+        self.assertEqual({p.id: p.model_family for p in profiles}, cases)
+
+    def test_agy_uses_own_cli_and_model_override(self):
+        prompt = "Summarize this source"
+        base = ["agy", "--print", "--dangerously-skip-permissions"]
+        self.assertEqual(self.resources.build_headless_cmd("agy", prompt), [*base, prompt])
+        os.environ["HFLOW_AGY_MODEL"] = "gemini-default"
+        self.assertEqual(self.resources.build_headless_cmd("agy", prompt),
+                         [*base, "--model", "gemini-default", prompt])
+        self.assertEqual(self.resources.build_headless_cmd("agy:gemini-explicit", prompt),
+                         [*base, "--model", "gemini-explicit", prompt])
+
+    def test_codex_readonly_and_claude_readonly(self):
+        cmd = self.resources.build_headless_cmd("codex", "Inspect", readonly=True)
+        self.assertEqual(cmd[0], "codex")
+        self.assertIn("exec", cmd)
+        self.assertEqual(cmd[cmd.index("--sandbox") + 1], "read-only")
+        self.assertFalse(any("bypass" in arg for arg in cmd))
+        cmd = self.resources.build_headless_cmd("claude:sonnet", "Inspect", readonly=True)
+        self.assertEqual(cmd[cmd.index("--permission-mode") + 1], "plan")
+        self.assertEqual(cmd[cmd.index("--model") + 1], "sonnet")
+        self.assertNotIn("--dangerously-skip-permissions", cmd)
+        with self.assertRaises(ValueError):
+            self.resources.build_headless_cmd("agy", "Inspect", readonly=True)
+
+    def test_cursor_legacy_and_unified_commands(self):
+        legacy = self.resources.build_headless_cmd("cursor-mid", "Inspect")
+        self.assertEqual(legacy[0], "cursor-agent")
+        self.assertIn("--print", legacy)
+        self.assertIn("--trust", legacy)
+        self.assertEqual(legacy[legacy.index("--model") + 1], v1_driver.CURSOR_TIER_MODELS["cursor-mid"])
+        legacy_readonly = self.resources.build_headless_cmd("cursor-mid", "Inspect", readonly=True)
+        self.assertEqual(legacy_readonly[legacy_readonly.index("--mode") + 1], "ask")
+        self.assertNotIn("--force", legacy_readonly)
+        self.unified.return_value = True
+        unified = self.resources.build_headless_cmd("cursor-mid", "Inspect")
+        self.assertIn("--single=Inspect", unified)
+        self.assertIn("--no-plan", unified)
+        self.assertNotIn("--trust", unified)
+        self.assertEqual(unified[unified.index("--model") + 1], v1_driver.CURSOR_UNIFIED_TIER_MODELS["cursor-mid"])
+        glm = self.resources.build_headless_cmd("cursor-glm", "Inspect")
+        glm_profile = self.resources.builtin_profiles()["cursor-glm"]
+        self.assertEqual(glm[glm.index("--model") + 1], glm_profile.model_id)
+        self.assertIn("glm", glm_profile.model_id.lower())
+
+    def test_grok_omp_glm_mock_and_invalid_commands(self):
+        grok = self.resources.build_headless_cmd("grok", "--literal prompt")
+        self.assertEqual(grok[0], "grok")
+        self.assertIn("--single=--literal prompt", grok)
+        omp = self.resources.build_headless_cmd("omp", "Inspect")
+        self.assertEqual(omp[0], "omp")
+        self.assertIn("--print", omp)
+        self.assertIn("grok", omp[omp.index("--model") + 1])
+        glm = self.resources.build_headless_cmd("glm-5.3", "Inspect")
+        self.assertEqual(glm[0], "omp")
+        self.assertEqual(glm[glm.index("--model") + 1], "zai-org/GLM-5.3")
+        self.assertEqual(self.resources.build_headless_cmd("mock", "hello")[0], sys.executable)
+        for name in ("absent", "agy:", "codex:--bad"):
+            with self.subTest(name=name), self.assertRaises(ValueError):
+                self.resources.build_headless_cmd(name, "Inspect")
+
+
+class RunnerHealthTests(ResourceTestCase):
+    def test_runtime_failure_domains_status_and_backoff(self):
+        cases = [
+            ("Unknown option --force", "cli_compat", "blocked", 1800),
+            ("plan model not specified", "cli_compat", "blocked", 1800),
+            ("Authentication required", "auth", "blocked", 900),
+            ("Your session has expired", "auth", "blocked", 900),
+            ("Choose a sign-in method", "auth", "blocked", 900),
+            ("HTTP 401 Unauthorized", "auth", "blocked", 900),
+            ("sign_in_unrenewed", "auth", "blocked", 900),
+            ("No API key found", "missing_key", "blocked", 1800),
+            ("HTTP 401 invalid API key", "missing_key", "blocked", 1800),
+            ("HTTP 429 Too Many Requests", "rate_limit", "degraded", 180),
+            ("rate limit hit", "rate_limit", "degraded", 180),
+            ("quota exceeded", "rate_limit", "degraded", 180),
+            ("Connection failed", "network", "degraded", 30),
+            ("connection timed out", "network", "degraded", 30),
+            ("connection reset", "network", "degraded", 30),
+        ]
+        with patch("hflow.resources.time.time", return_value=10_000):
+            for reason, domain, status, seconds in cases:
+                with self.subTest(reason=reason):
+                    health = self.resources.record_runtime_failure("codex", reason, host_id="ubuntu")
+                    self.assertEqual((health.failure_domain, health.status, health.retry_after),
+                                     (domain, status, 10_000 + seconds))
+                    self.assertEqual(health.reason, reason)
+                    self.assertFalse(health.is_usable())
+                    self.assertIs(self.ledger.get_runner_health("codex", "ubuntu"), health)
+                    self.assertIsNone(self.ledger.get_runner_health("codex"))
+
+    def test_cached_health_expiry_and_forced_probe(self):
+        resources = ResourceManager(self.ledger, health_ttl_secs=60)
+        cached = RunnerHealth("codex", status="healthy", checked_at=100)
+        self.ledger.upsert_runner_health(cached)
+        help_text = b"  --sandbox <MODE>\n  --json\n  -m, --model <MODEL>\n"
+        with patch("hflow.resources.time.time", return_value=120) as now, \
+                patch("hflow.resources.shutil.which", return_value="/bin/codex") as which, \
+                patch("hflow.resources.subprocess.run", return_value=subprocess.CompletedProcess([], 0, help_text)) as run:
+            self.assertIs(resources.probe_runner_health("codex"), cached)
+            which.assert_not_called()
+            run.assert_not_called()
+            self.assertIsNot(resources.probe_runner_health("codex", force=True), cached)
+            self.assertEqual(run.call_args.args[0], ["/bin/codex", "exec", "--help"])
+            now.return_value = 180
+            self.assertTrue(resources.probe_runner_health("codex").is_usable())
+            self.assertEqual(run.call_count, 2)
+
+    def test_backoff_survives_ttl_and_probes_after_blocked_expiry(self):
+        resources = ResourceManager(self.ledger, health_ttl_secs=10)
+        with patch("hflow.resources.time.time", return_value=100) as now, \
+                patch("hflow.resources.shutil.which", return_value=sys.executable) as which:
+            blocked = resources.record_runtime_failure("mock", "Authentication required")
+            now.return_value = 111
+            self.assertEqual(resources.healthy_runners(["mock"]), [])
+            self.assertIs(resources.probe_runner_health("mock"), blocked)
+            which.assert_not_called()
+            now.return_value = 1000
+            self.assertEqual([p.id for p in resources.healthy_runners(["mock"])], ["mock"])
+            which.assert_called_once_with(sys.executable)
+
+    def test_degraded_runner_returns_after_retry(self):
+        with patch("hflow.resources.time.time", return_value=100) as now, \
+                patch("hflow.resources.shutil.which") as which:
+            self.resources.record_runtime_failure("grok", "rate limit")
+            self.assertEqual(self.resources.healthy_runners(["grok"]), [])
+            now.return_value = 280
+            self.assertEqual([p.id for p in self.resources.healthy_runners(["grok"])], ["grok"])
+            which.assert_not_called()
+
+    def test_missing_binary_and_precise_help_flag_detection(self):
+        with patch("hflow.resources.shutil.which", return_value=None):
+            result = self.resources.probe_runner_health("agy")
+        self.assertEqual(result.status, "blocked")
+        self.assertIn("Executable not found: agy", result.reason)
+        with patch("hflow.resources.shutil.which", return_value="/bin/agy"), \
+                patch("hflow.resources.subprocess.run", return_value=subprocess.CompletedProcess(
+                    [], 0, b"--print-timeout --dangerously-skip-permissions --model",
+                )):
+            result = self.resources.probe_runner_health("agy", force=True)
+        self.assertEqual(result.failure_domain, "cli_compat")
+        self.assertIn("missing --print", result.reason)
+
+    def test_healthy_agy_warns_only_without_explicit_model(self):
+        text = b"--print --dangerously-skip-permissions --model"
+        with patch("hflow.resources.shutil.which", return_value="/bin/agy"), \
+                patch("hflow.resources.subprocess.run", return_value=subprocess.CompletedProcess([], 0, text)):
+            result = self.resources.probe_runner_health("agy")
+            self.assertTrue(result.is_usable())
+            self.assertIn("HFLOW_AGY_MODEL", result.reason)
+            self.assertEqual(self.resources.probe_runner_health("agy:gemini-pro").reason, "")
+            os.environ["HFLOW_AGY_MODEL"] = "gemini-pro"
+            self.assertEqual(self.resources.probe_runner_health("agy", force=True).reason, "")
+
+    def test_cursor_flags_and_model_listing_for_both_modes(self):
+        for unified, flags in [
+            (False, b"--print --trust --approve-mcps --mode --force --sandbox --model"),
+            (True, b"--single --always-approve --permission-mode --sandbox --no-plan --model"),
+        ]:
+            with self.subTest(unified=unified):
+                self.unified.return_value = unified
+                model_id = v1_driver.resolve_cursor_model("cursor-mid")
+                help_result = subprocess.CompletedProcess([], 0, flags)
+                model_result = subprocess.CompletedProcess([], 0, f"Available models:\n  * {model_id} (default)".encode())
+                mismatch = subprocess.CompletedProcess([], 0, f"- {model_id}-other".encode())
+                with patch("hflow.resources.shutil.which", return_value="/bin/cursor-agent"), \
+                        patch("hflow.resources.subprocess.run",
+                              side_effect=[help_result, model_result, help_result, mismatch]) as run:
+                    self.assertTrue(self.resources.probe_runner_health("cursor-mid", force=True).is_usable())
+                    result = self.resources.probe_runner_health("cursor-mid", force=True)
+                    self.assertEqual(result.status, "blocked")
+                    self.assertIn(model_id, result.reason)
+                    self.assertEqual(run.call_args.args[0], ["/bin/cursor-agent", "--list-models"])
+
+    def test_probe_all_runners_propagates_force(self):
+        profile_ids = self.resources.builtin_profiles().keys()
+        with patch.object(
+            self.resources, "probe_runner_health",
+            side_effect=lambda runner_id, **_: RunnerHealth(runner_id, status="healthy"),
+        ) as probe:
+            self.assertEqual(self.resources.probe_all_runners(force=True).keys(), profile_ids)
+            self.assertTrue(all(call.kwargs == {"force": True} for call in probe.call_args_list))
+
+
+class RunnerSelectionTests(ResourceTestCase):
+    def test_strict_heterogeneous_uses_real_families(self):
+        self.seed_healthy("grok", "omp", "cursor-mid", "omp:zai-org/GLM-5.3")
+        same = ["grok", "omp", "cursor-mid"]
+        self.assertIsNone(self.resources.select_heterogeneous_runner("grok", candidates=same))
+        self.assertEqual(self.resources.select_heterogeneous_runner(
+            "grok", candidates=same, strict_heterogeneous=False,
+        ).id, "omp")
+        self.assertEqual(self.resources.select_heterogeneous_runner(
+            "grok", candidates=[*same, "omp:zai-org/GLM-5.3"],
+        ).id, "omp:zai-org/GLM-5.3")
+        self.assertIsNone(self.resources.select_heterogeneous_runner("omp", candidates=["grok"]))
+
+    def test_race_requires_two_families_unless_explicitly_relaxed(self):
+        self.seed_healthy("grok", "omp", "cursor-mid", "claude", "cursor-sonnet")
+        same = ["grok", "omp", "cursor-mid"]
+        mixed = [*same, "claude", "cursor-sonnet"]
+        self.assertEqual(self.resources.select_race_runners(same), [])
+        self.assertEqual([p.id for p in self.resources.select_race_runners(same, allow_same_family=True)], same)
+        self.assertEqual([p.id for p in self.resources.select_race_runners(mixed)], ["grok", "claude"])
+        self.assertEqual([p.id for p in self.resources.select_race_runners(mixed, allow_same_family=True)],
+                         ["grok", "claude", "omp"])
+        self.assertEqual(self.resources.select_race_runners(["grok", "grok"], allow_same_family=True), [])
+        self.assertEqual(self.resources.select_race_runners(mixed, count=1), [])
+
+    def test_unknown_models_are_not_evidence_of_heterogeneity(self):
+        self.seed_healthy("grok", "cursor:proxy/unnamed", "omp:proxy/untagged")
+        self.assertEqual(self.resources.select_race_runners(
+            ["grok", "cursor:proxy/unnamed", "omp:proxy/untagged"],
+        ), [])
+        self.assertIsNone(self.resources.select_heterogeneous_runner(
+            "cursor:proxy/unnamed", candidates=["grok"],
+        ))
+
+    def test_filters_readonly_family_and_empty_candidates(self):
+        self.seed_healthy("codex", "agy", "claude")
+        result = self.resources.healthy_runners(
+            ["codex", "agy", "claude"], require_readonly=True, exclude_families={"claude"},
+        )
+        self.assertEqual([p.id for p in result], ["codex"])
+        self.assertEqual(self.resources.healthy_runners([]), [])
+
+    def test_remote_cli_admission_without_local_binary_and_by_host(self):
+        nodes = [
+            FleetNode("local", "local", online=True, is_local=True, available_clis=["codex"]),
+            FleetNode("remote", "remote", online=True, available_clis=["agy"]),
+            FleetNode("offline", "offline", online=False, available_clis=["grok"]),
+        ]
+        resources = self.resources
+        with patch("hflow.resources.shutil.which", return_value=None) as which:
+            result = resources.healthy_runners(["codex", "agy", "grok"], fleet_nodes=nodes)
+            self.assertEqual([p.id for p in result], ["agy"])
+            which.assert_called_once_with("codex")
+            resources.record_runtime_failure("agy", "401", host_id="remote")
+            self.assertEqual(resources.healthy_runners(["agy"], fleet_nodes=nodes), [])
+            nodes.append(FleetNode("another", "another", online=True, available_clis=["agy"]))
+            self.assertEqual([p.id for p in resources.healthy_runners(["agy"], fleet_nodes=nodes)], ["agy"])
+            self.assertEqual(resources.healthy_runners(["agy"], fleet_nodes=[]), [])
+
+
+class VerificationTests(ResourceTestCase):
+    def test_blank_verification_does_not_execute_and_is_persisted(self):
+        with patch("hflow.resources.subprocess.run") as run:
+            result = self.resources.run_verification(" \n\t ", ".", subject_sha="abc", run_id="run")
+            run.assert_not_called()
+        self.assertEqual(result.status, "not_run")
+        self.assertIs(result.passed, False)
+        self.assertIsNone(result.exit_code)
+        self.assertEqual(result.duration_ms, 0)
+        self.assertEqual(self.ledger.saved_checks, [("run", "", "", result)])
+
+    def test_pass_captures_persisted_result_and_atomic_full_log(self):
+        output = b"prefix " + ("中" * 4000).encode()
+        with tempfile.TemporaryDirectory() as root, \
+                patch("hflow.resources.subprocess.run",
+                      return_value=subprocess.CompletedProcess([], 0, output)) as run, \
+                patch("hflow.resources.time.monotonic", side_effect=[3.0, 3.125]):
+            log_dir = Path(root) / "checks"
+            result = self.resources.run_verification(
+                "make check", "/work", subject_sha="abc", run_id="run", task_id="task",
+                attempt_id="attempt", check_id="test", timeout_secs=42, log_dir=log_dir,
+            )
+            log = Path(result.log_ref)
+            self.assertEqual(log.read_bytes(), output)
+            self.assertEqual(list(log_dir.iterdir()), [log])
+        run.assert_called_once_with(["/bin/sh", "-c", "make check"], cwd="/work", timeout=42,
+                                    stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+        self.assertTrue(result.passed)
+        self.assertEqual((result.status, result.exit_code, result.duration_ms), ("pass", 0, 125))
+        self.assertEqual((result.check_id, result.subject_sha, result.output_tail), ("test", "abc", "中" * 4000))
+        self.assertIn("Python", result.env_fingerprint)
+        self.assertEqual(self.ledger.saved_checks, [("run", "task", "attempt", result)])
+
+    def test_nonzero_and_real_combined_output(self):
+        result = self.resources.run_verification(
+            "printf 'stdout\n'; printf 'stderr\n' >&2; exit 7", ".", subject_sha="abc",
+        )
+        self.assertEqual((result.status, result.exit_code), ("fail", 7))
+        self.assertFalse(result.passed)
+        self.assertEqual(result.output_tail, "stdout\nstderr\n")
+        self.assertFalse(self.ledger.saved_checks)
+
+    def test_timeout_logs_partial_bytes(self):
+        timeout = subprocess.TimeoutExpired(["/bin/sh"], 5, output=b"partial\xff stdout", stderr=b"\nstderr")
+        with tempfile.TemporaryDirectory() as root, patch("hflow.resources.subprocess.run", side_effect=timeout):
+            result = self.resources.run_verification("check", ".", subject_sha="abc", log_dir=Path(root))
+            self.assertEqual(Path(result.log_ref).read_bytes(), b"partial\xff stdout\nstderr")
+        self.assertEqual(result.status, "timeout")
+        self.assertIsNone(result.exit_code)
+        self.assertFalse(result.passed)
+        self.assertEqual(result.output_tail, "partial� stdout\nstderr")
+
+    def test_process_exception_is_error(self):
+        with patch("hflow.resources.subprocess.run", side_effect=OSError("no working directory")):
+            result = self.resources.run_verification("check", ".", subject_sha="abc", run_id="run")
+        self.assertEqual(result.status, "error")
+        self.assertIsNone(result.exit_code)
+        self.assertFalse(result.passed)
+        self.assertIn("no working directory", result.output_tail)
+        self.assertEqual(self.ledger.saved_checks, [("run", "", "", result)])
+
+    def test_log_publication_failure_leaves_no_partial_log(self):
+        with tempfile.TemporaryDirectory() as root, \
+                patch("hflow.resources.os.replace", side_effect=OSError("rename failed")):
+            result = self.resources.run_verification("printf hi", ".", subject_sha="abc", log_dir=Path(root))
+            self.assertEqual(list(Path(root).iterdir()), [])
+        self.assertEqual(result.status, "error")
+        self.assertEqual(result.exit_code, 0)
+        self.assertEqual(result.log_ref, "")
+        self.assertIn("Could not save verification log", result.output_tail)
+
+
+class AdaptiveStackAndTelemetryWiringTests(ResourceTestCase):
+    def test_omp_glm_alias_and_auto_adapt_catalog_resolution(self):
+        from hflow import model_stack
+        from hflow.resources import _runner_id
+
+        self.assertEqual(_runner_id("omp-glm"), "glm-5.3")
+        self.assertEqual(len(self.resources.builtin_profiles()), 12)
+
+        cat = model_stack.CatalogSnapshot(
+            clis={
+                "cursor-agent": model_stack.CliCatalogEntry(
+                    binary="cursor-agent",
+                    ok=True,
+                    models=[
+                        model_stack.parse_model_attributes("cursor-agent", "claude-opus-6-0-high", "Claude Opus 6.0 High"),
+                    ],
+                )
+            }
+        )
+        adaptive = ResourceManager(
+            self.ledger,
+            auto_adapt=True,
+            model_stack_instance=model_stack.ModelStack(catalog=cat, config={}),
+        )
+        self.assertEqual(adaptive._profile("cursor-high").model_id, "claude-opus-6-0-high")
+        self.assertEqual(self.resources._profile("cursor-high").model_id, v1_driver.CURSOR_TIER_MODELS["cursor-high"])
+
+    def test_telemetry_tie_breaks_after_strict_heterogeneity_and_records_incidents(self):
+        from hflow.ledger import Ledger
+
+        with tempfile.TemporaryDirectory() as tmp:
+            ledger = Ledger(db_path=Path(tmp) / "ledger.db")
+            rm = ResourceManager(ledger)
+            for rid in ("grok", "cursor-mid", "claude"):
+                ledger.upsert_runner_health(RunnerHealth(rid, status="healthy"))
+
+            # Mark grok empirically degraded (5 recent failures) while cursor-mid is healthy
+            for _ in range(5):
+                ledger.record_runner_telemetry(
+                    runner_id="grok", cli="grok", model_id="grok-4.7", model_family="grok",
+                    ok=False, verify_passed=False, failure_domain="network", duration_secs=5.0,
+                )
+                ledger.record_runner_telemetry(
+                    runner_id="cursor-mid", cli="cursor-agent", model_id="grok-4.7-xhigh-fast", model_family="grok",
+                    ok=True, verify_passed=True, duration_secs=3.0,
+                )
+
+            # Heterogeneous selection still enforces distinct family, breaking same-family tie via telemetry
+            picked = rm.select_heterogeneous_runner("claude", candidates=["grok", "cursor-mid"])
+            self.assertIsNotNone(picked)
+            self.assertEqual(picked.id, "cursor-mid")
+
+            race_picks = rm.select_race_runners(["grok", "cursor-mid", "claude"])
+            self.assertEqual({p.model_family for p in race_picks}, {"grok", "claude"})
+            self.assertIn("cursor-mid", [p.id for p in race_picks])
+            self.assertNotIn("grok", [p.id for p in race_picks])
+
+            # Runtime failure records a redacted incident into SQLite ledger
+            rm.record_runtime_failure("grok", "Unknown option --add-dir")
+            open_incidents = ledger.list_incidents(status="open")
+            self.assertEqual(len(open_incidents), 1)
+            self.assertEqual(open_incidents[0]["category"], "cli_flag_drift")

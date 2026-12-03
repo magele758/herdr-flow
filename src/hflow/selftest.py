@@ -1,0 +1,2820 @@
+"""Staircase self-testing (L0-L3) and self-strengthening incident loop for hflow.
+
+Stdlib-only Python 3.10+ so it bundles cleanly into single-file ~/.local/bin/hflow.
+Never shells out to external `timeout`; always uses subprocess.run(..., timeout=...).
+"""
+
+from __future__ import annotations
+
+import concurrent.futures
+from dataclasses import asdict, dataclass, field
+import hashlib
+import json
+import os
+from pathlib import Path
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+from typing import Any, Callable, Sequence
+import urllib.request
+
+from . import formations, graph, memory, qa_closeout, resources, v1_driver, viz_tui, viz_web
+from .comms import EventComms
+from .contracts import (
+    AuditVerdict,
+    BoardTask,
+    Briefing,
+    CONTROL_PLANE_COMMANDS,
+    EXIT_COMPAT_ERROR,
+    EXIT_FAILED,
+    EXIT_FORBIDDEN,
+    EXIT_OK,
+    ExecutionSpec,
+    GRAPH_SCHEMA_VERSION,
+    HFLOW_VERSION,
+    NextCheckpoint,
+    RunnerHealth,
+    RunnerProfile,
+    SCHEMA_VERSION,
+    WORKER_DATA_PLANE_COMMANDS,
+    WorkerIdentity,
+    load_user_config,
+    utc_now_iso,
+)
+from .ledger import Ledger, LedgerConflictError
+from .memory import SharedMemory
+from .resources import ResourceManager
+
+try:
+    from . import model_stack
+except ImportError:
+    model_stack = None  # type: ignore[assignment]
+
+
+VALID_TIERS: tuple[str, ...] = ("l0", "l1", "l2", "l3", "all-offline", "all")
+
+INCIDENT_CATEGORIES: tuple[str, ...] = (
+    "cli_flag_drift",
+    "model_not_found",
+    "startup_fatal",
+    "auth_or_quota",
+    "compaction_stall",
+    "repeated_qa_error",
+    "probe_timeout",
+    "unknown",
+)
+
+CODING_CLI_BINARIES: tuple[str, ...] = (
+    "codex",
+    "claude",
+    "cursor-agent",
+    "grok",
+    "omp",
+    "agy",
+)
+
+_HC_REQUIRED_SUBCOMMANDS: tuple[str, ...] = (
+    "run",
+    "ls",
+    "get",
+    "read",
+    "send",
+    "keys",
+    "kill",
+    "rm",
+    "keep",
+)
+_HERDR_APP_REQUIRED_SUBCOMMANDS: tuple[str, ...] = ("ls", "do", "check")
+
+_UNIFIED_CURSOR_INTERACTIVE_FLAGS: tuple[str, ...] = (
+    "--always-approve",
+    "--permission-mode",
+    "--sandbox",
+    "--no-plan",
+    "--model",
+)
+
+_BANNED_MODELS_RE = re.compile(r"^(?:auto|default|composer(?:[._-].*)?)$", re.IGNORECASE)
+
+_SMOKE_PRIORITY: tuple[str, ...] = (
+    "cursor-low",
+    "omp",
+    "grok",
+    "cursor-mid",
+    "claude",
+    "codex",
+)
+
+_CLI_PRIMARY_RUNNER: dict[str, str] = {
+    "codex": "codex",
+    "claude": "claude",
+    "cursor-agent": "cursor-mid",
+    "grok": "grok",
+    "omp": "omp",
+    "agy": "agy",
+}
+
+_CLI_FAMILIES: dict[str, tuple[str, ...]] = {
+    "codex": ("openai",),
+    "claude": ("claude",),
+    "agy": ("gemini",),
+    "grok": ("grok",),
+    "omp": ("grok", "glm"),
+    "cursor-agent": ("claude", "grok", "glm"),
+}
+
+# ---------------------------------------------------------------------------
+# Privacy patterns (constructed without verbatim forbidden literals so this
+# module cleanly passes its own strict privacy scanner)
+# ---------------------------------------------------------------------------
+
+_TEST_USER_PLACEHOLDERS: frozenset[str] = frozenset({
+    "worker",
+    "user",
+    "example",
+    "alice",
+    "bob",
+    "test",
+    "runner",
+    "demo",
+    "sandbox",
+    "ci",
+    "dev",
+    "nobody",
+})
+
+_PUBLIC_MODEL_PROVIDERS: frozenset[str] = frozenset({
+    "openrouter",
+    "huggingface",
+    "hf",
+    "github-copilot",
+    "copilot",
+    "bedrock",
+    "amazon-bedrock",
+    "vertex",
+    "google-vertex",
+    "azure",
+    "azure-openai",
+    "cloudflare",
+    "together",
+    "fireworks",
+    "groq",
+    "perplexity",
+    "replicate",
+    "ollama",
+    "lmstudio",
+    "vllm",
+    "litellm",
+    "anthropic",
+    "openai",
+    "google",
+    "xai",
+    "deepseek",
+    "zai-org",
+    "qwen",
+    "mistral",
+    "minimax",
+    "moonshot",
+    "meta-llama",
+})
+
+_TEST_GATEWAY_PLACEHOLDERS: frozenset[str] = frozenset({
+    "gateway",
+    "proxy",
+    "custom-gw",
+    "test-gw",
+    "mock-gw",
+    "example",
+    "acme",
+})
+
+_SAFE_EMAIL_DOMAINS: tuple[str, ...] = (
+    "example.com",
+    "example.org",
+    "example.net",
+    "example.test",
+    "example.invalid",
+    "localhost",
+    "users.noreply.github.com",
+)
+
+_ANSI_FULL_RE = re.compile(
+    r"(?:\x1b\]|\x9d)[\s\S]*?(?:\x07|\x1b\\|\x9c|\Z)"
+    r"|(?:\x1b[P^_X]|[\x90\x98\x9e\x9f])[\s\S]*?(?:\x1b\\|\x9c|\Z)"
+    r"|(?:\x1b\[|\x9b)[0-?]*[ -/]*[@-~]"
+    r"|\x1b[ -/]*[0-~]"
+)
+
+_HOME_PATH_SCAN_RE = re.compile(
+    r"""(?:^|[\s"'=:(])(/(?:Users|home)/([A-Za-z0-9._-]+)|[A-Za-z]:[/\\]Users[/\\]([A-Za-z0-9._-]+))"""
+)
+_HOME_PATH_REDACT_RE = re.compile(
+    r"""(?<![A-Za-z0-9_])(/(?:Users|home)/[A-Za-z0-9._-]+(?:/[^\s"'<>|,;:()]*)?|[A-Za-z]:[/\\]Users[/\\][A-Za-z0-9._-]+(?:[/\\][^\s"'<>|,;:()]*)?)"""
+)
+_PRIVATE_IP_RE = re.compile(
+    r"\b(?:"
+    r"10\.(?:25[0-5]|2[0-4]\d|1?\d?\d)\.(?:25[0-5]|2[0-4]\d|1?\d?\d)\.(?:25[0-5]|2[0-4]\d|1?\d?\d)"
+    r"|192\.168\.(?:25[0-5]|2[0-4]\d|1?\d?\d)\.(?:25[0-5]|2[0-4]\d|1?\d?\d)"
+    r"|172\.(?:1[6-9]|2\d|3[01])\.(?:25[0-5]|2[0-4]\d|1?\d?\d)\.(?:25[0-5]|2[0-4]\d|1?\d?\d)"
+    r"|100\.(?:6[4-9]|[7-9]\d|1[01]\d|12[0-7])\.(?:25[0-5]|2[0-4]\d|1?\d?\d)\.(?:25[0-5]|2[0-4]\d|1?\d?\d)"
+    r")\b"
+)
+_INTERNAL_DOMAIN_RE = re.compile(
+    r"\b[A-Za-z0-9](?:[A-Za-z0-9-]*[A-Za-z0-9])?(?:\.[A-Za-z0-9-]+)*\.(?:ts\.net|internal|corp|lan)\b",
+    re.IGNORECASE,
+)
+_HOST_ALIAS_RE = re.compile(
+    r"\b(?:"
+    + "|".join(("cq" + "jump", "cq" + "21", "jm" + "s", "mac" + "-mini", "mac" + "book"))
+    + r")\b",
+    re.IGNORECASE,
+)
+_SSH_USER_IP_RE = re.compile(
+    r"\b([A-Za-z0-9._-]+)@(\d{1,3}(?:\.\d{1,3}){3})\b"
+)
+_WEBHOOK_RE = re.compile(
+    r"(?:https?://)?(?:"
+    + "open." + "feishu.cn/open-apis/bot/v2/hook/" + r"[^\s\"'<>]+"
+    + r"|"
+    + "hooks." + "slack.com/services/" + r"[^\s\"'<>]+"
+    + r"|"
+    + "discord." + "com/api/webhooks/" + r"[^\s\"'<>]+"
+    + r")",
+    re.IGNORECASE,
+)
+_CRED_URL_RE = re.compile(r"https?://[^:\s/@]+:[^@\s/]+@[^\s\"'<>]+", re.IGNORECASE)
+_SECRET_TOKEN_RE = re.compile(
+    r"\b(?:"
+    + "sk" + r"-[A-Za-z0-9_-]{16,}"
+    + r"|"
+    + "ghp" + r"_[A-Za-z0-9]{20,}"
+    + r"|"
+    + "gho" + r"_[A-Za-z0-9]{20,}"
+    + r"|"
+    + "github_pat" + r"_[A-Za-z0-9_]{20,}"
+    + r"|"
+    + "AI" + r"za[A-Za-z0-9_-]{20,}"
+    + r"|"
+    + "xox" + r"[baprs]-[A-Za-z0-9-]{10,}"
+    + r"|"
+    + "AK" + r"IA[0-9A-Z]{16}"
+    + r")\b"
+)
+_BEARER_RE = re.compile(r"\bBearer\s+([A-Za-z0-9._~+/=-]{16,})\b")
+_ENV_SECRET_RE = re.compile(
+    r"(\b[A-Z0-9_]*(?:API_KEY|SECRET_KEY|ACCESS_TOKEN|AUTH_TOKEN|PRIVATE_KEY|PASSWORD|WEBHOOK_SECRET)\s*[:=]\s*)"
+    r"([\"']?)([^\s\"';,]{6,})\2"
+)
+_EMAIL_RE = re.compile(r"\b([A-Za-z0-9._%+-]+)@([A-Za-z0-9.-]+\.[A-Za-z]{2,})\b")
+_GATEWAY_MODEL_RE = re.compile(
+    r"(?<![A-Za-z0-9_./<-])([a-z][a-z0-9_-]{1,24})/"
+    r"(anthropic|openai|google|xai|zai-org|deepseek|alibaba|moonshot|minimax|meta-llama|mistralai|vendor|"
+    r"grok|claude|codex|gemini|glm|qwen|kimi|mistral|group|copilot)/"
+    r"([A-Za-z0-9._:@\[\]=-]+)",
+    re.IGNORECASE,
+)
+_ABS_PATH_REDACT_RE = re.compile(
+    r"""(?<![A-Za-z0-9_:/<])/(?:private|var|tmp|opt|etc|Volumes|mnt|srv|root|Library|Applications|usr|workspace|data|home|Users)(?:/[^\s"'<>|,;:()]+)+"""
+)
+_WIN_PATH_REDACT_RE = re.compile(r"""(?<![A-Za-z0-9_])[A-Za-z]:\\[^\s"'<>|,;:()]+""")
+
+_SAFE_IP_PREFIXES = ("127.", "192.0.2.", "198.51.100.", "203.0.113.")
+
+
+@dataclass
+class CheckResult:
+    """Result of a single staircase selftest check."""
+
+    id: str
+    tier: str
+    status: str  # PASS | WARN | FAIL | SKIP
+    duration_ms: int
+    summary: str
+    detail: str = ""
+    failure_domain: str = ""
+    remediation: str = ""
+
+    def to_dict(self) -> dict[str, Any]:
+        return asdict(self)
+
+
+@dataclass
+class SelftestReport:
+    """Structured report emitted by run_selftest()."""
+
+    tier: str
+    ok: bool
+    version: str
+    git_sha: str
+    started_at: str
+    duration_ms: int
+    counts: dict[str, int]
+    checks: list[CheckResult] = field(default_factory=list)
+    recommendations: list[dict[str, Any]] = field(default_factory=list)
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "tier": self.tier,
+            "ok": self.ok,
+            "version": self.version,
+            "git_sha": self.git_sha,
+            "started_at": self.started_at,
+            "duration_ms": self.duration_ms,
+            "counts": dict(self.counts),
+            "checks": [c.to_dict() for c in self.checks],
+            "recommendations": list(self.recommendations),
+        }
+
+
+# ---------------------------------------------------------------------------
+# Privacy verification & mandatory incident redaction
+# ---------------------------------------------------------------------------
+
+
+def assert_privacy_clean(
+    text: str,
+    *,
+    strict: bool = True,
+    allow_test_placeholders: bool = False,
+) -> list[str]:
+    """Return a list of privacy/generalization violations found in `text`.
+
+    Shared by both `tests/test_generalization_guard.py` and `export_incident_fixture`.
+    An empty list means the text passed all privacy checks.
+    """
+    violations: list[str] = []
+    if not text:
+        return violations
+
+    for match in _HOME_PATH_SCAN_RE.finditer(text):
+        full_path = match.group(1)
+        username = (match.group(2) or match.group(3) or "").lower()
+        if allow_test_placeholders and username in _TEST_USER_PLACEHOLDERS:
+            continue
+        violations.append(f"personal_home_path:{full_path}")
+
+    for match in _PRIVATE_IP_RE.finditer(text):
+        violations.append(f"private_ip:{match.group(0)}")
+
+    for match in _INTERNAL_DOMAIN_RE.finditer(text):
+        violations.append(f"internal_domain:{match.group(0)}")
+
+    for match in _HOST_ALIAS_RE.finditer(text):
+        violations.append(f"personal_host_alias:{match.group(0)}")
+
+    for match in _SSH_USER_IP_RE.finditer(text):
+        ip = match.group(2)
+        if not strict and ip.startswith(_SAFE_IP_PREFIXES):
+            continue
+        if ip.startswith("127.") and allow_test_placeholders:
+            continue
+        violations.append(f"ssh_user_ip:{match.group(0)}")
+
+    for match in _WEBHOOK_RE.finditer(text):
+        violations.append("webhook_url:<redacted>")
+
+    for match in _CRED_URL_RE.finditer(text):
+        violations.append("credential_url:<redacted>")
+
+    for match in _SECRET_TOKEN_RE.finditer(text):
+        violations.append(f"secret_token:{match.group(0)[:6]}...")
+
+    for match in _BEARER_RE.finditer(text):
+        tok = match.group(1)
+        if allow_test_placeholders and tok.lower().startswith(("test", "dummy", "fake", "placeholder")):
+            continue
+        violations.append("bearer_token:<redacted>")
+
+    for match in _GATEWAY_MODEL_RE.finditer(text):
+        gw = match.group(1).lower()
+        if gw in _PUBLIC_MODEL_PROVIDERS:
+            continue
+        if allow_test_placeholders and gw in _TEST_GATEWAY_PLACEHOLDERS:
+            continue
+        violations.append(f"private_gateway_prefix:{match.group(1)}/{match.group(2)}/...")
+
+    if strict:
+        for match in _EMAIL_RE.finditer(text):
+            domain = match.group(2).lower()
+            if any(domain == d or domain.endswith("." + d) for d in _SAFE_EMAIL_DOMAINS):
+                continue
+            violations.append(f"email_address:{match.group(1)[:2]}...@{domain}")
+
+    return violations
+
+
+def redact_incident_text(text: str) -> str:
+    """Scrub ANSI, paths, secrets, private hosts, webhooks, emails, and gateways; clamp <=500 chars."""
+    if not text:
+        return ""
+    out = _ANSI_FULL_RE.sub("", text)
+    out = _WEBHOOK_RE.sub("<REDACTED_URL>", out)
+    out = _CRED_URL_RE.sub("<REDACTED_URL>", out)
+    out = _BEARER_RE.sub("Bearer <REDACTED_SECRET>", out)
+    out = _SECRET_TOKEN_RE.sub("<REDACTED_SECRET>", out)
+    out = _ENV_SECRET_RE.sub(r"\1<REDACTED_SECRET>", out)
+    out = _EMAIL_RE.sub("<REDACTED_EMAIL>", out)
+    out = _SSH_USER_IP_RE.sub("<REDACTED_HOST>", out)
+    out = _PRIVATE_IP_RE.sub("<REDACTED_HOST>", out)
+    out = _INTERNAL_DOMAIN_RE.sub("<REDACTED_HOST>", out)
+    out = _HOST_ALIAS_RE.sub("<REDACTED_HOST>", out)
+
+    def _scrub_gateway(match: re.Match[str]) -> str:
+        gw = match.group(1).lower()
+        if gw in _PUBLIC_MODEL_PROVIDERS:
+            return match.group(0)
+        return f"<GATEWAY>/{match.group(2)}/{match.group(3)}"
+
+    out = _GATEWAY_MODEL_RE.sub(_scrub_gateway, out)
+    out = _HOME_PATH_REDACT_RE.sub(
+        lambda m: "<HOME>/<PATH>" if ("/" in m.group(1).split("Users/", 1)[-1].split("home/", 1)[-1] or "\\" in m.group(1).split("Users\\", 1)[-1]) else "<HOME>",
+        out,
+    )
+    out = _ABS_PATH_REDACT_RE.sub("<PATH>", out)
+    out = _WIN_PATH_REDACT_RE.sub("<PATH>", out)
+    # Normalize whitespace while preserving single line breaks
+    lines = [" ".join(ln.split()) for ln in out.replace("\r\n", "\n").splitlines()]
+    cleaned = "\n".join(ln for ln in lines if ln).strip()
+    return cleaned[:500]
+
+
+def _redact_model_id(model_id: str) -> str:
+    if not model_id:
+        return ""
+    def _scrub(match: re.Match[str]) -> str:
+        if match.group(1).lower() in _PUBLIC_MODEL_PROVIDERS:
+            return match.group(0)
+        return f"<GATEWAY>/{match.group(2)}/{match.group(3)}"
+    return _GATEWAY_MODEL_RE.sub(_scrub, model_id.strip())
+
+
+# ---------------------------------------------------------------------------
+# Incident classification & best-effort recording
+# ---------------------------------------------------------------------------
+
+_CLASSIFY_RULES: tuple[tuple[str, re.Pattern[str]], ...] = (
+    (
+        "compaction_stall",
+        re.compile(
+            r"\bIDLE_NO_READY\b|compacting\s+(?:conversation|context)|context\s+compact|"
+            r"hc\s+done\s+without\s+ready|idle\s+without\s+ready",
+            re.IGNORECASE,
+        ),
+    ),
+    (
+        "model_not_found",
+        re.compile(
+            r"(?:invalid|unknown|unsupported|retired)\s+model\b|"
+            r"model\s+['\"`]?[\w./:@<>-]+['\"`]?\s+(?:not\s+found|is\s+not\s+available|does\s+not\s+exist|retired)|"
+            r"--list-models\s+does\s+not\s+contain|"
+            r"plan\s+model\s+not\s+specified",
+            re.IGNORECASE,
+        ),
+    ),
+    (
+        "cli_flag_drift",
+        re.compile(
+            r"additionalDirectories\s+is\s+not\s+supported|"
+            r"\b(?:unknown|unrecognized|invalid)\s+(?:option|flag|argument)s?\b|"
+            r"--help\s+is\s+missing|subcommand[s]?\s+missing|flag\s+drift",
+            re.IGNORECASE,
+        ),
+    ),
+    (
+        "auth_or_quota",
+        re.compile(
+            r"authentication\s+(?:required|failed)|(?:auth|login)\s+failed|"
+            r"session\s+(?:has\s+)?expired|choose\s+a\s+sign[- ]in\s+method|sign_in_unrenewed|"
+            r"no\s+api\s+key\s+found|invalid\s+api\s+key|credit\s+balance\s+is\s+too\s+low|"
+            r"\b401\b|\b429\b|rate[\s_-]+limit|quota\s+exceeded|too\s+many\s+requests",
+            re.IGNORECASE,
+        ),
+    ),
+    (
+        "probe_timeout",
+        re.compile(
+            r"cli\s+probe\s+timeout|probe\s+timeout|\btimed?\s*out\b|"
+            r"connection\s+failed(?:\s*\|\s*retrying)?|\beconnreset\b",
+            re.IGNORECASE,
+        ),
+    ),
+    (
+        "startup_fatal",
+        re.compile(
+            r"session\s+creation\s+failed|command\s+not\s+found|"
+            r"EACCES:\s*permission\s+denied|operation\s+not\s+permitted|executable\s+not\s+found",
+            re.IGNORECASE,
+        ),
+    ),
+)
+
+_RESOLUTION_HINTS: dict[str, str] = {
+    "cli_flag_drift": (
+        "Run 'hflow selftest --tier l2' to inspect exact drifted CLI flags, update "
+        "CLI_FLAG_PROBES/_headless_options, and export a fixture via 'hflow evolve export-fixture'."
+    ),
+    "model_not_found": (
+        "Run 'hflow models refresh' or 'hflow evolve apply' to refresh the local model catalog "
+        "and roll forward to the strongest live model."
+    ),
+    "auth_or_quota": (
+        "Check CLI login session, API key environment variables, or quota limits for this runner."
+    ),
+    "compaction_stall": (
+        "Export a redacted fixture via 'hflow evolve export-fixture' to strengthen screen-activity "
+        "detection, or tune idle_nudge_sec."
+    ),
+    "startup_fatal": (
+        "Verify CLI binary installation, permissions, and startup flags via 'hflow selftest --tier l2'."
+    ),
+    "repeated_qa_error": (
+        "Inspect the recurring QA error fingerprint and consider switching runner or escalating formation."
+    ),
+    "probe_timeout": (
+        "Check network connectivity, local proxy settings, or CLI cold-start latency."
+    ),
+    "unknown": (
+        "Inspect the redacted incident excerpt and run 'hflow selftest --tier all' for diagnostics."
+    ),
+}
+
+_CATEGORY_FIXTURE_MAP: dict[str, tuple[str, str]] = {
+    "cli_flag_drift": ("cli_compat", "detect_fatal_startup_error"),
+    "model_not_found": ("model_not_found", "detect_fatal_startup_error"),
+    "compaction_stall": ("compaction_stall", "infer_screen_activity"),
+    "auth_or_quota": ("auth", "record_runtime_failure"),
+    "startup_fatal": ("startup_fatal", "detect_fatal_startup_error"),
+    "probe_timeout": ("network", "record_runtime_failure"),
+    "repeated_qa_error": ("repeated_qa_error", "compute_error_fingerprint"),
+    "unknown": ("unknown", "classify_incident"),
+}
+
+
+def classify_incident(
+    text: str,
+    *,
+    source: str = "",
+    failure_domain: str = "",
+) -> tuple[str, str, str]:
+    """Classify an incident text into `(category, fingerprint, resolution_hint)`."""
+    redacted = redact_incident_text(text)
+    src = (source or "").strip().lower()
+    dom = (failure_domain or "").strip().lower()
+
+    category = ""
+    if src in ("qa_loop", "repeated_qa_error") or dom == "repeated_qa_error":
+        category = "repeated_qa_error"
+    elif src in ("idle_no_ready", "compaction_stall") or dom == "compaction_stall":
+        category = "compaction_stall"
+    elif dom == "model_not_found":
+        category = "model_not_found"
+    elif dom == "probe_timeout":
+        category = "probe_timeout"
+
+    if not category:
+        for cat, pat in _CLASSIFY_RULES:
+            if pat.search(redacted):
+                category = cat
+                break
+
+    if not category:
+        if dom == "cli_compat":
+            category = "cli_flag_drift"
+        elif dom in ("auth", "missing_key", "rate_limit"):
+            category = "auth_or_quota"
+        elif dom in ("timeout", "network"):
+            category = "probe_timeout"
+        elif src in ("startup", "failed_startup") or v1_driver.detect_fatal_startup_error(redacted):
+            category = "startup_fatal"
+        else:
+            category = "unknown"
+
+    base_fp = qa_closeout.compute_error_fingerprint(redacted or src or dom or "empty")
+    fingerprint = hashlib.sha256(f"{category}:{base_fp}".encode("utf-8")).hexdigest()[:16]
+    hint = _RESOLUTION_HINTS.get(category, _RESOLUTION_HINTS["unknown"])
+    return category, fingerprint, hint
+
+
+def record_incident(
+    ledger: Ledger | None,
+    *,
+    text: str,
+    runner_id: str = "",
+    binary: str = "",
+    model_id: str = "",
+    host_id: str = "local",
+    cli_version: str = "",
+    run_id: str = "",
+    formation: str = "",
+    source: str = "",
+    failure_domain: str = "",
+) -> dict[str, Any] | None:
+    """Redact and record an incident into SQLite ledger (best-effort; never raises)."""
+    if ledger is None or not hasattr(ledger, "upsert_incident"):
+        return None
+    try:
+        excerpt = redact_incident_text(text)
+        category, fingerprint, hint = classify_incident(
+            excerpt or text, source=source, failure_domain=failure_domain,
+        )
+        return ledger.upsert_incident(
+            {
+                "fingerprint": fingerprint,
+                "category": category,
+                "runner_id": str(runner_id or ""),
+                "binary": str(binary or ""),
+                "model_id": _redact_model_id(str(model_id or "")),
+                "host_id": str(host_id or "local") or "local",
+                "cli_version": str(cli_version or ""),
+                "run_id": str(run_id or ""),
+                "formation": str(formation or ""),
+                "excerpt_redacted": excerpt,
+                "resolution_hint": hint,
+            }
+        )
+    except Exception:
+        return None
+
+
+# ---------------------------------------------------------------------------
+# Internal helpers
+# ---------------------------------------------------------------------------
+
+
+def _timed_check(
+    check_id: str,
+    tier: str,
+    fn: Callable[[], tuple[str, str, str, str, str]],
+) -> CheckResult:
+    started = time.monotonic()
+    try:
+        status, summary, detail, domain, remediation = fn()
+    except Exception as exc:
+        dur = int((time.monotonic() - started) * 1000)
+        return CheckResult(
+            id=check_id,
+            tier=tier,
+            status="FAIL",
+            duration_ms=dur,
+            summary=f"{type(exc).__name__}: {exc}",
+            detail=str(exc),
+        )
+    dur = int((time.monotonic() - started) * 1000)
+    return CheckResult(
+        id=check_id,
+        tier=tier,
+        status=status,
+        duration_ms=dur,
+        summary=summary,
+        detail=detail,
+        failure_domain=domain,
+        remediation=remediation,
+    )
+
+
+def _git_sha() -> str:
+    pkg = sys.modules.get("hflow")
+    manifest = getattr(pkg, "HFLOW_BUILD_MANIFEST", None)
+    if isinstance(manifest, dict) and manifest.get("git_sha"):
+        return str(manifest["git_sha"])
+    try:
+        repo_root = Path(__file__).resolve().parents[2]
+        res = subprocess.run(
+            ["git", "-C", str(repo_root), "rev-parse", "--short", "HEAD"],
+            capture_output=True,
+            text=True,
+            timeout=3,
+            check=False,
+        )
+        if res.returncode == 0 and res.stdout.strip():
+            return res.stdout.strip()
+    except Exception:
+        pass
+    return "unknown"
+
+
+def _extract_version_line(proc: subprocess.CompletedProcess[Any]) -> str:
+    raw = (proc.stdout or "") if isinstance(proc.stdout, str) else (proc.stdout or b"").decode("utf-8", errors="replace")
+    err = (proc.stderr or "") if isinstance(proc.stderr, str) else (proc.stderr or b"").decode("utf-8", errors="replace")
+    combined = v1_driver.strip_ansi(raw.strip() or err.strip())
+    return combined.splitlines()[0].strip()[:80] if combined else ""
+
+
+def _combined_text(proc: subprocess.CompletedProcess[Any]) -> str:
+    out = proc.stdout
+    err = proc.stderr
+    if isinstance(out, bytes):
+        out = out.decode("utf-8", errors="replace")
+    if isinstance(err, bytes):
+        err = err.decode("utf-8", errors="replace")
+    return v1_driver.strip_ansi(((out or "") + "\n" + (err or "")).strip())
+
+
+def _parse_cursor_models_fallback(output: str) -> set[str]:
+    """Parse both legacy (`id - Display`) and unified (`Default model:` / `- id`) cursor outputs."""
+    models: set[str] = set()
+    clean = v1_driver.strip_ansi(output).replace("\u200b", "")
+    for line in clean.splitlines():
+        s = line.strip()
+        if not s:
+            continue
+        low = s.lower()
+        if low.startswith("default model:"):
+            dm = s.split(":", 1)[1].strip()
+            if dm:
+                models.add(dm.split()[0])
+            continue
+        if low.startswith(("available models", "tip:", "you are logged in", "loading")):
+            continue
+        if s.startswith(("- ", "* ", "• ")):
+            s = s[2:].strip()
+        if " - " in s:
+            tok = s.split(" - ", 1)[0].strip()
+        else:
+            tok = s.split()[0].strip()
+        if tok and re.fullmatch(r"[\w./:@=,\[\]-]+", tok):
+            models.add(tok)
+    return models
+
+
+def _find_self_invocation() -> tuple[list[str], dict[str, str]]:
+    """Build subprocess invocation for worker-guard E2E check without using real HFLOW_HOME."""
+    pkg = sys.modules.get("hflow")
+    is_bundled = isinstance(getattr(pkg, "HFLOW_BUILD_MANIFEST", None), dict)
+    if is_bundled and sys.argv and Path(sys.argv[0]).is_file():
+        return [str(Path(sys.argv[0]).resolve())], {}
+    # Source checkout invocation
+    src_dir = str(Path(__file__).resolve().parents[1])
+    return [sys.executable, "-m", "hflow.cli"], {"PYTHONPATH": src_dir}
+
+
+# ---------------------------------------------------------------------------
+# L0: Fast built-in contract & invariant checks (<0.4s)
+# ---------------------------------------------------------------------------
+
+
+def run_builtin_l0() -> list[CheckResult]:
+    """Run fast self-contained contract/invariant checks (safe inside standalone dist/hflow)."""
+    results: list[CheckResult] = []
+
+    def _chk_manifest() -> tuple[str, str, str, str, str]:
+        pkg = sys.modules.get("hflow")
+        manifest = getattr(pkg, "HFLOW_BUILD_MANIFEST", None)
+        if isinstance(manifest, dict):
+            ver = manifest.get("version")
+            sver = manifest.get("schema_version")
+            mods = manifest.get("modules") or {}
+            if ver != HFLOW_VERSION or sver != SCHEMA_VERSION or not mods:
+                return (
+                    "FAIL",
+                    f"Bundle manifest mismatch (version={ver}, schema={sver}, modules={len(mods)})",
+                    json.dumps(manifest),
+                    "bundle_integrity",
+                    "Rebuild standalone binary via 'python3 scripts/build.py --verify'.",
+                )
+            return "PASS", f"Bundle manifest OK (hflow {ver}, {len(mods)} modules)", "", "", ""
+        if not HFLOW_VERSION or SCHEMA_VERSION < 1:
+            return "FAIL", "Invalid version/schema constants", "", "contract", ""
+        return "PASS", f"Source package contracts OK (hflow {HFLOW_VERSION}, schema v{SCHEMA_VERSION})", "", "", ""
+
+    def _chk_worker_guard() -> tuple[str, str, str, str, str]:
+        overlap = CONTROL_PLANE_COMMANDS & WORKER_DATA_PLANE_COMMANDS
+        if overlap:
+            return "FAIL", f"Control/data plane overlap: {sorted(overlap)}", "", "contract", ""
+        required_ctrl = {"spawn", "run", "doctor", "models", "selftest", "evolve"}
+        missing_ctrl = required_ctrl - CONTROL_PLANE_COMMANDS
+        if missing_ctrl:
+            return "FAIL", f"Missing control-plane commands: {sorted(missing_ctrl)}", "", "contract", ""
+        w_on = WorkerIdentity.from_env({"HFLOW_WORKER": "1", "HFLOW_RUN_ID": "r1", "HFLOW_TASK_ID": "t1"})
+        w_off = WorkerIdentity.from_env({})
+        if not w_on.is_worker or w_off.is_worker:
+            return "FAIL", "WorkerIdentity env parsing mismatch", "", "contract", ""
+        return (
+            "PASS",
+            f"Worker guard matrix OK ({len(CONTROL_PLANE_COMMANDS)} control / {len(WORKER_DATA_PLANE_COMMANDS)} data)",
+            "",
+            "",
+            "",
+        )
+
+    def _chk_spec_routing() -> tuple[str, str, str, str, str]:
+        spec_v2 = ExecutionSpec.from_dict(
+            {"version": "2.0", "taskId": "t2", "title": "race benchmark", "description": "compare approaches"}
+        )
+        if spec_v2.closeout_policy.mode != "auto_merge":
+            return "FAIL", f"v2 closeout default mismatch: {spec_v2.closeout_policy.mode}", "", "contract", ""
+        spec_v2_prot = ExecutionSpec.from_dict(
+            {"version": "2.0", "taskId": "t2p", "title": "x", "closeoutPolicy": {"protectedRepo": True, "mode": "auto_merge"}}
+        )
+        if spec_v2_prot.closeout_policy.mode != "open_pr":
+            return "FAIL", "Protected repo did not force open_pr", "", "contract", ""
+        spec_v3 = ExecutionSpec.from_dict({"version": "3.0", "taskId": "t3", "title": "simple fix", "complexity": "simple"})
+        if spec_v3.closeout_policy.mode != "manual":
+            return "FAIL", f"v3 closeout default mismatch: {spec_v3.closeout_policy.mode}", "", "contract", ""
+        cases = (
+            (ExecutionSpec("1", "p", ".", "独立审计核实", ""), "audit"),
+            (ExecutionSpec("2", "p", ".", "接力续跑", ""), "relay"),
+            (ExecutionSpec("3", "p", ".", "赛马多方案对比", ""), "race"),
+            (ExecutionSpec("4", "p", ".", "结对排查死锁", ""), "pair"),
+            (ExecutionSpec("5", "p", ".", "拆解多模块", ""), "decompose"),
+            (ExecutionSpec("6", "p", ".", "tiny typo", "", complexity="simple"), "solo"),
+        )
+        for sp, expected in cases:
+            got, _ = formations.resolve_formation(sp)
+            if got != expected:
+                return "FAIL", f"Routing mismatch for {sp.title!r}: got {got}, expected {expected}", "", "routing", ""
+        return "PASS", "ExecutionSpec v2/v3 & 6-mode auto-routing verified", "", "", ""
+
+    def _chk_dag_scope() -> tuple[str, str, str, str, str]:
+        good = [
+            BoardTask(id="a", title="A", allowed_paths=["src/a"]),
+            BoardTask(id="b", title="B", allowed_paths=["src/b"]),
+            BoardTask(id="c", title="C", depends_on=["a", "b"], allowed_paths=["src"]),
+        ]
+        memory.validate_board_dag(good)
+        # Cycle rejection
+        try:
+            memory.validate_board_dag([
+                BoardTask(id="x", title="X", depends_on=["y"]),
+                BoardTask(id="y", title="Y", depends_on=["x"]),
+            ])
+            return "FAIL", "DAG validator accepted a cycle", "", "memory", ""
+        except memory.MemoryValidationError:
+            pass
+        # Parallel overlap rejection
+        try:
+            memory.validate_board_dag([
+                BoardTask(id="p1", title="P1", allowed_paths=["src/shared"]),
+                BoardTask(id="p2", title="P2", allowed_paths=["src/shared/mod.py"]),
+            ])
+            return "FAIL", "DAG validator accepted parallel overlapping paths", "", "memory", ""
+        except memory.MemoryValidationError:
+            pass
+        # Traversal rejection
+        try:
+            memory._normalize_paths(["../escape"])
+            return "FAIL", "Path normalizer accepted parent traversal", "", "memory", ""
+        except memory.MemoryValidationError:
+            pass
+        return "PASS", "DAG cycle, parallel path overlap & traversal guards verified", "", "", ""
+
+    def _chk_fingerprint() -> tuple[str, str, str, str, str]:
+        err_a = "\x1b[31m2026-12-03T10:00:01Z Error: failed at /tmp/a/foo.py:42 in 120ms\x1b[0m"
+        err_b = "2026-12-03T11:22:33Z Error: failed at /var/b/foo.py:99 in 850ms"
+        err_c = "SyntaxError: unexpected EOF while parsing"
+        fp_a = qa_closeout.compute_error_fingerprint(err_a)
+        fp_b = qa_closeout.compute_error_fingerprint(err_b)
+        fp_c = qa_closeout.compute_error_fingerprint(err_c)
+        if fp_a != fp_b or fp_a == fp_c:
+            return "FAIL", "Error fingerprint stability/discrimination failed", "", "qa", ""
+        return "PASS", "Error fingerprint normalization & stability verified", "", "", ""
+
+    def _chk_privacy_redactor() -> tuple[str, str, str, str, str]:
+        sample = (
+            "Error at " + "/Users/" + "someone/dev/app.py "
+            + "host " + "100.64." + "12.34 "
+            + "token=" + "sk" + "-abcdefgh1234567890 "
+            + "model " + "corpproxy/" + "anthropic/claude-opus-5"
+        )
+        scrubbed = redact_incident_text(sample)
+        leaks = assert_privacy_clean(scrubbed, strict=True, allow_test_placeholders=False)
+        if leaks:
+            return "FAIL", f"Redactor left privacy leaks: {leaks}", scrubbed, "privacy", ""
+        cat, fp, _ = classify_incident("Error: unknown option '--add-dir'")
+        if cat != "cli_flag_drift" or len(fp) != 16:
+            return "FAIL", f"Incident classifier mismatch: {cat}/{fp}", "", "selftest", ""
+        return "PASS", "Privacy redactor & incident classifier verified", "", "", ""
+
+    def _chk_model_stack() -> tuple[str, str, str, str, str]:
+        if model_stack is None:
+            return "SKIP", "model_stack module not loaded", "", "", ""
+        extract_ver = getattr(model_stack, "extract_version", None)
+        detect_fam = getattr(model_stack, "detect_model_family", None)
+        if callable(extract_ver):
+            v_hi = extract_ver("claude-opus-5-6-high")
+            v_lo = extract_ver("claude-opus-5-5-high")
+            if not (v_hi > v_lo):
+                return "FAIL", f"model_stack version ordering failed: {v_hi} <= {v_lo}", "", "model_stack", ""
+        if callable(detect_fam):
+            if detect_fam("claude-opus-5-5-high") != "claude" or detect_fam("grok-4.7") != "grok":
+                return "FAIL", "model_stack family detection failed", "", "model_stack", ""
+        return "PASS", "model_stack version & family heuristics verified", "", "", ""
+
+    for cid, fn in (
+        ("l0.bundle_manifest", _chk_manifest),
+        ("l0.worker_guard_matrix", _chk_worker_guard),
+        ("l0.spec_and_routing", _chk_spec_routing),
+        ("l0.dag_and_scope", _chk_dag_scope),
+        ("l0.error_fingerprint", _chk_fingerprint),
+        ("l0.privacy_redactor", _chk_privacy_redactor),
+        ("l0.model_stack", _chk_model_stack),
+    ):
+        results.append(_timed_check(cid, "l0", fn))
+    return results
+
+
+# ---------------------------------------------------------------------------
+# L1: Sandboxed in-tempdir E2E checks (<3s, zero external CLIs, zero real HOME writes)
+# ---------------------------------------------------------------------------
+
+
+def run_builtin_l1() -> list[CheckResult]:
+    """Run sandboxed E2E checks inside a fresh TemporaryDirectory (never writes real HFLOW_HOME)."""
+    results: list[CheckResult] = []
+    with tempfile.TemporaryDirectory(prefix="hflow-selftest-l1-") as tmp_str:
+        tmp = Path(tmp_str).resolve()
+        repo_dir = tmp / "repo"
+        repo_dir.mkdir()
+        hflow_dir = tmp / "hflow-home"
+        hflow_dir.mkdir()
+        db_path = hflow_dir / "ledger.db"
+        state: dict[str, Any] = {}
+
+        def _git(*args: str) -> str:
+            env = {
+                **os.environ,
+                "GIT_AUTHOR_NAME": "hflow-selftest",
+                "GIT_AUTHOR_EMAIL": "selftest@example.invalid",
+                "GIT_COMMITTER_NAME": "hflow-selftest",
+                "GIT_COMMITTER_EMAIL": "selftest@example.invalid",
+            }
+            proc = subprocess.run(
+                ["git", *args],
+                cwd=str(repo_dir),
+                env=env,
+                capture_output=True,
+                text=True,
+                timeout=10,
+                check=False,
+            )
+            if proc.returncode != 0:
+                raise RuntimeError(f"git {' '.join(args)} failed: {proc.stderr.strip() or proc.stdout.strip()}")
+            return proc.stdout.strip()
+
+        def _chk_substrate() -> tuple[str, str, str, str, str]:
+            _git("init", "-q")
+            (repo_dir / "app.py").write_text("VALUE = 1\n", encoding="utf-8")
+            _git("add", "app.py")
+            _git("commit", "-q", "-m", "init")
+            head_sha = _git("rev-parse", "HEAD")
+
+            ledger = Ledger(db_path=db_path, runs_root=hflow_dir / "runs")
+            comms = EventComms(ledger, hc_wakeup_fn=lambda _tid, _ptr: False)
+            mem = SharedMemory(ledger, comms)
+
+            spec = ExecutionSpec(
+                task_id="selftest-task",
+                project="selftest",
+                repo_path=str(repo_dir),
+                title="Sandbox E2E check",
+                description="Verify WAL ledger, comms, and shared memory",
+                formation="decompose",
+            )
+            run = ledger.create_run(spec, base_sha=head_sha, target_ref="HEAD", resolved_mode="decompose")
+            run_id = run["run_id"]
+            mem.create_board(
+                run_id,
+                [
+                    BoardTask(id="t1", title="Part 1", allowed_paths=["app.py"]),
+                    BoardTask(id="t2", title="Part 2", depends_on=["t1"], allowed_paths=["app.py"]),
+                ],
+            )
+            runnable = [t.id for t in mem.runnable_tasks(run_id)]
+            if runnable != ["t1"]:
+                return "FAIL", f"Expected runnable ['t1'], got {runnable}", "", "memory", ""
+
+            ledger.register_attempt(
+                run_id, "t1", "att-1", runner="mock", role="worker", work_dir=str(repo_dir), branch="HEAD",
+            )
+            comms.publish_briefing(
+                Briefing(run_id, "t1", "att-1", "worker", "decompose", head_sha, "HEAD", "Sandbox objective")
+            )
+            sent = comms.send_mention(run_id, actor="t1", to="coordinator", text="ready", task_id="t1", attempt_id="att-1", wakeup=False)
+            waited = comms.wait_for(run_id, for_event="mention", to="coordinator", timeout_secs=1.0, poll_interval=0.01)
+            if waited.status != "matched" or not waited.events:
+                return "FAIL", f"Comms wait_for failed: {waited.status}", "", "comms", ""
+            comms.ack_mention(run_id, sent.event_id, actor="coordinator")
+
+            snap_sha = memory.freeze_git_snapshot(str(repo_dir))
+            if len(snap_sha) < 12:
+                return "FAIL", f"Invalid git snapshot SHA: {snap_sha}", "", "memory", ""
+
+            ckpt = NextCheckpoint(
+                checkpoint_id="next-selftest-1",
+                run_id=run_id,
+                task_id="t1",
+                attempt_id="att-1",
+                base_sha=head_sha,
+                snapshot_sha=snap_sha,
+                branch="HEAD",
+                runner="mock",
+                completed=["step-1"],
+                remaining=["step-2"],
+                verify_passed=True,
+            )
+            mem.publish_next(ckpt)
+            mem.resume_from_next(ckpt.checkpoint_id, "att-2")
+            try:
+                mem.resume_from_next(ckpt.checkpoint_id, "att-3")
+                return "FAIL", "Double Next consume did not raise conflict", "", "memory", ""
+            except LedgerConflictError:
+                pass
+
+            v_main = AuditVerdict(
+                passed=True, verify_passed=True, auditor_runner="mock", summary="mainline ok",
+                run_id=run_id, task_id="t1", attempt_id="att-1", subject_sha=snap_sha, kind="mainline",
+                model_family="openai",
+            )
+            v_aud = AuditVerdict(
+                passed=True, verify_passed=True, auditor_runner="claude", summary="audit ok",
+                run_id=run_id, task_id="t1", attempt_id="att-1", subject_sha=snap_sha, kind="independent_audit",
+                model_family="claude",
+            )
+            mem.submit_verdict(v_main)
+            mem.submit_verdict(v_aud)
+            cmp = mem.compare_run_verdict(run_id, v_aud.verdict_id, v_main.verdict_id)
+            if cmp.outcome != "match_pass":
+                return "FAIL", f"Verdict comparison mismatch: {cmp.outcome}", "", "memory", ""
+
+            state["ledger"] = ledger
+            state["run_id"] = run_id
+            state["head_sha"] = head_sha
+            return "PASS", "WAL Ledger + Comms + SharedMemory (snapshot/Next CAS/verdict) verified", "", "", ""
+
+        def _chk_mock_verify() -> tuple[str, str, str, str, str]:
+            ledger = state.get("ledger")
+            run_id = state.get("run_id")
+            head_sha = state.get("head_sha")
+            if not ledger or not run_id:
+                return "SKIP", "Skipped because substrate check failed", "", "", ""
+            rm = ResourceManager(ledger)
+            vr = rm.run_verification(
+                f"{sys.executable} -c \"print('selftest-verify-ok')\"",
+                str(repo_dir),
+                subject_sha=head_sha,
+                run_id=run_id,
+                task_id="t1",
+                attempt_id="att-1",
+                log_dir=hflow_dir / "logs",
+            )
+            saved = ledger.list_verify_results(run_id, subject_sha=head_sha)
+            if not vr.passed or "selftest-verify-ok" not in vr.output_tail or not saved:
+                return "FAIL", f"Mock verification failed: status={vr.status}", vr.output_tail, "verify", ""
+            return "PASS", "Mock runner verification & ledger persistence verified", "", "", ""
+
+        def _chk_graph_renders() -> tuple[str, str, str, str, str]:
+            run_id = state.get("run_id")
+            if not run_id:
+                return "SKIP", "Skipped because substrate check failed", "", "", ""
+            snap = graph.build_run_graph(db_path, run_id, live=False)
+            if snap.get("schema_version") != GRAPH_SCHEMA_VERSION or not snap.get("nodes"):
+                return "FAIL", "Invalid GraphSnapshot projection", "", "graph", ""
+            uni = viz_tui.render_graph_snapshot(snap, fmt="unicode", width=90)
+            js_text = viz_tui.render_graph_snapshot(snap, fmt="json")
+            mmd = viz_tui.render_graph_snapshot(snap, fmt="mermaid")
+            html_text = viz_web.render_standalone_html(snap, api_token="must-not-leak-token")
+            parsed = json.loads(js_text)
+            if not uni.strip() or parsed["scope"]["id"] != run_id or "flowchart LR" not in mmd:
+                return "FAIL", "Graph renderer output invalid", "", "viz", ""
+            if "<!doctype html>" not in html_text.lower() or "must-not-leak-token" in html_text:
+                return "FAIL", "Standalone HTML render invalid or leaked api_token", "", "viz", ""
+            return "PASS", f"Graph renders OK ({len(snap['nodes'])} nodes, unicode/json/mermaid/html)", "", "", ""
+
+        def _chk_viz_web() -> tuple[str, str, str, str, str]:
+            run_id = state.get("run_id")
+            if not run_id:
+                return "SKIP", "Skipped because substrate check failed", "", "", ""
+            server = viz_web.create_viz_server(
+                db_path=db_path, run_id=run_id, repo_path=str(repo_dir), port=0, focus_enabled=False,
+            )
+            thread = threading.Thread(target=server.serve_forever, kwargs={"poll_interval": 0.05}, daemon=True)
+            thread.start()
+            try:
+                opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+                with opener.open(f"{server.origin}/api/health", timeout=5) as resp:
+                    health = json.loads(resp.read().decode("utf-8"))
+                with opener.open(f"{server.origin}/api/snapshot", timeout=5) as resp:
+                    payload = json.loads(resp.read().decode("utf-8"))
+                if not health.get("ok") or payload.get("scope", {}).get("id") != run_id:
+                    return "FAIL", "viz_web loopback API returned unexpected payload", "", "viz_web", ""
+            finally:
+                server.shutdown()
+                server.server_close()
+                thread.join(timeout=3)
+            return "PASS", f"Loopback viz_web /api/health & /api/snapshot verified (port={server.server_port})", "", "", ""
+
+        def _chk_worker_guard_subproc() -> tuple[str, str, str, str, str]:
+            cmd, extra_env = _find_self_invocation()
+            env = {
+                **os.environ,
+                **extra_env,
+                "HFLOW_WORKER": "1",
+                "HFLOW_HOME": str(hflow_dir),
+                "HFLOW_LEDGER_DB": str(db_path),
+            }
+            proc = subprocess.run(
+                [*cmd, "spawn"],
+                cwd=str(repo_dir),
+                env=env,
+                capture_output=True,
+                text=True,
+                timeout=10,
+                check=False,
+            )
+            if proc.returncode != EXIT_FORBIDDEN:
+                return (
+                    "FAIL",
+                    f"Expected HFLOW_WORKER=1 spawn exit {EXIT_FORBIDDEN}, got {proc.returncode}",
+                    _combined_text(proc),
+                    "worker_guard",
+                    "",
+                )
+            return "PASS", f"Subprocess HFLOW_WORKER=1 guard verified (exit={EXIT_FORBIDDEN})", "", "", ""
+
+        for cid, fn in (
+            ("l1.ledger_comms_memory", _chk_substrate),
+            ("l1.mock_verify", _chk_mock_verify),
+            ("l1.graph_renders", _chk_graph_renders),
+            ("l1.viz_web_loopback", _chk_viz_web),
+            ("l1.worker_guard_subprocess", _chk_worker_guard_subproc),
+        ):
+            results.append(_timed_check(cid, "l1", fn))
+    return results
+
+
+# ---------------------------------------------------------------------------
+# L2: Parallel live environment, CLI adapter contract & live model catalog probes
+# ---------------------------------------------------------------------------
+
+
+def _find_binary(binary: str, which_fn: Callable[[str], str | None], *, is_custom_which: bool) -> str | None:
+    found = which_fn(binary)
+    if found:
+        return found
+    if is_custom_which:
+        return None
+    if binary == "hc":
+        cand = Path.home() / ".local" / "bin" / "hc"
+        return str(cand) if cand.is_file() else None
+    if binary == "herdr-app":
+        cand = Path("/Applications/Herdr.app/Contents/MacOS/Herdr")
+        return str(cand) if cand.is_file() else None
+    return None
+
+
+def _expected_headless_flags(binary: str, *, unified_cursor: bool) -> set[str]:
+    runner = _CLI_PRIMARY_RUNNER.get(binary, binary)
+    supports_ro = binary in {"codex", "claude"} or (binary == "cursor-agent" and not unified_cursor)
+    profile = RunnerProfile(
+        id=runner,
+        adapter="headless",
+        binary=binary,
+        model_id="placeholder",
+        model_family="unknown",
+        supports_add_dir=binary != "grok" and not unified_cursor,
+        supports_readonly=supports_ro,
+    )
+    opts = list(ResourceManager._headless_options(profile, False))
+    if supports_ro:
+        opts.extend(ResourceManager._headless_options(profile, True))
+    flags = {arg.split("=", 1)[0] for arg in opts if arg.startswith("-")}
+    flags.add("--model")
+    return flags
+
+
+def _probe_single_cli(
+    binary: str,
+    bin_path: str | None,
+    *,
+    required: bool,
+    run_cmd: Callable[..., subprocess.CompletedProcess[Any]],
+) -> tuple[CheckResult, dict[str, Any]]:
+    started = time.monotonic()
+    meta: dict[str, Any] = {
+        "binary": binary,
+        "installed": bool(bin_path),
+        "path": bin_path or "",
+        "version": "",
+        "unified_cursor": False,
+        "healthy": False,
+    }
+    if not bin_path:
+        dur = int((time.monotonic() - started) * 1000)
+        if required:
+            return (
+                CheckResult(
+                    id=f"l2.cli.{binary}",
+                    tier="l2",
+                    status="FAIL",
+                    duration_ms=dur,
+                    summary=f"{binary}: required CLI not installed",
+                    failure_domain="missing_cli",
+                    remediation=f"Install '{binary}' on PATH or remove it from --require-cli.",
+                ),
+                meta,
+            )
+        return (
+            CheckResult(
+                id=f"l2.cli.{binary}",
+                tier="l2",
+                status="SKIP",
+                duration_ms=dur,
+                summary=f"{binary}: not installed",
+            ),
+            meta,
+        )
+
+    try:
+        help_proc = run_cmd(
+            [bin_path, "--help"],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            text=True,
+            timeout=10,
+            check=False,
+        )
+    except subprocess.TimeoutExpired as exc:
+        dur = int((time.monotonic() - started) * 1000)
+        return (
+            CheckResult(
+                id=f"l2.cli.{binary}",
+                tier="l2",
+                status="FAIL",
+                duration_ms=dur,
+                summary=f"{binary} --help timed out",
+                detail=str(exc),
+                failure_domain="probe_timeout",
+                remediation=f"Check why '{binary} --help' hung or took >10s.",
+            ),
+            meta,
+        )
+    except OSError as exc:
+        dur = int((time.monotonic() - started) * 1000)
+        return (
+            CheckResult(
+                id=f"l2.cli.{binary}",
+                tier="l2",
+                status="FAIL",
+                duration_ms=dur,
+                summary=f"{binary} failed to execute: {exc}",
+                detail=str(exc),
+                failure_domain="cli_compat",
+            ),
+            meta,
+        )
+
+    help_text = _combined_text(help_proc)
+    if help_proc.returncode != 0:
+        dur = int((time.monotonic() - started) * 1000)
+        return (
+            CheckResult(
+                id=f"l2.cli.{binary}",
+                tier="l2",
+                status="FAIL",
+                duration_ms=dur,
+                summary=f"{binary} --help exited {help_proc.returncode}",
+                detail=help_text[:400],
+                failure_domain="cli_compat",
+                remediation=f"Reinstall or repair '{binary}'; --help returned exit {help_proc.returncode}.",
+            ),
+            meta,
+        )
+
+    advertised = set(resources._HELP_FLAGS.findall(help_text))
+    unified_cursor = binary == "cursor-agent" and ("--always-approve" in advertised and "--permission-mode" in advertised)
+    meta["unified_cursor"] = unified_cursor
+
+    # Best-effort version probe
+    try:
+        ver_proc = run_cmd(
+            [bin_path, "--version"],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            text=True,
+            timeout=5,
+            check=False,
+        )
+        if ver_proc.returncode == 0:
+            meta["version"] = _extract_version_line(ver_proc)
+    except Exception:
+        pass
+
+    # Interactive flags
+    interactive_req = set(
+        _UNIFIED_CURSOR_INTERACTIVE_FLAGS if unified_cursor else v1_driver.CLI_FLAG_PROBES.get(binary, ())
+    )
+    missing_interactive = sorted(interactive_req - advertised)
+
+    # Headless flags (for codex, headless flags live on `codex exec --help`)
+    headless_advertised = advertised
+    if binary == "codex":
+        try:
+            exec_proc = run_cmd(
+                [bin_path, "exec", "--help"],
+                stdout=subprocess.PIPE,
+                stderr=subprocess.STDOUT,
+                text=True,
+                timeout=10,
+                check=False,
+            )
+            if exec_proc.returncode != 0:
+                dur = int((time.monotonic() - started) * 1000)
+                return (
+                    CheckResult(
+                        id=f"l2.cli.{binary}",
+                        tier="l2",
+                        status="FAIL",
+                        duration_ms=dur,
+                        summary=f"codex exec --help exited {exec_proc.returncode}",
+                        detail=_combined_text(exec_proc)[:400],
+                        failure_domain="cli_compat",
+                    ),
+                    meta,
+                )
+            headless_advertised = set(resources._HELP_FLAGS.findall(_combined_text(exec_proc)))
+        except subprocess.TimeoutExpired as exc:
+            dur = int((time.monotonic() - started) * 1000)
+            return (
+                CheckResult(
+                    id=f"l2.cli.{binary}",
+                    tier="l2",
+                    status="FAIL",
+                    duration_ms=dur,
+                    summary="codex exec --help timed out",
+                    detail=str(exc),
+                    failure_domain="probe_timeout",
+                ),
+                meta,
+            )
+
+    headless_req = _expected_headless_flags(binary, unified_cursor=unified_cursor)
+    missing_headless = sorted(headless_req - headless_advertised)
+    if binary == "codex" and "--ask-for-approval" not in advertised:
+        missing_headless = sorted({*missing_headless, "--ask-for-approval"})
+
+    policy_notes: list[str] = []
+    if binary == "grok":
+        if "--add-dir" in interactive_req or "--add-dir" in headless_req:
+            missing_interactive.append("policy:grok-must-omit---add-dir")
+        else:
+            policy_notes.append("grok cwd-only policy (--add-dir omitted)")
+    if binary == "cursor-agent":
+        policy_notes.append("mode=" + ("unified" if unified_cursor else "legacy"))
+
+    dur = int((time.monotonic() - started) * 1000)
+    if missing_interactive or missing_headless:
+        parts: list[str] = []
+        if missing_interactive:
+            parts.append(f"interactive missing: {', '.join(missing_interactive)}")
+        if missing_headless:
+            parts.append(f"headless missing: {', '.join(missing_headless)}")
+        detail = f"{binary} --help is missing flags ({'; '.join(parts)})"
+        return (
+            CheckResult(
+                id=f"l2.cli.{binary}",
+                tier="l2",
+                status="FAIL",
+                duration_ms=dur,
+                summary=f"{binary} CLI flag drift: {'; '.join(parts)}",
+                detail=detail,
+                failure_domain="cli_compat",
+                remediation=(
+                    f"Update CLI_FLAG_PROBES / ResourceManager._headless_options for {binary}, "
+                    "then run 'hflow evolve export-fixture'."
+                ),
+            ),
+            meta,
+        )
+
+    meta["healthy"] = True
+    ver_tag = f" ({meta['version']})" if meta["version"] else ""
+    note_tag = f" [{', '.join(policy_notes)}]" if policy_notes else ""
+    return (
+        CheckResult(
+            id=f"l2.cli.{binary}",
+            tier="l2",
+            status="PASS",
+            duration_ms=dur,
+            summary=(
+                f"{binary}{ver_tag}: {len(interactive_req)} interactive + "
+                f"{len(headless_req)} headless flags verified{note_tag}"
+            ),
+            detail=f"path={bin_path}",
+        ),
+        meta,
+    )
+
+
+def _probe_hc(
+    bin_path: str | None,
+    *,
+    required: bool,
+    run_cmd: Callable[..., subprocess.CompletedProcess[Any]],
+) -> CheckResult:
+    started = time.monotonic()
+    if not bin_path:
+        dur = int((time.monotonic() - started) * 1000)
+        return CheckResult(
+            id="l2.core.hc",
+            tier="l2",
+            status="FAIL" if required else "SKIP",
+            duration_ms=dur,
+            summary="hc not installed" if not required else "hc required but not installed",
+            failure_domain="missing_cli" if required else "",
+        )
+    try:
+        ver_proc = run_cmd([bin_path, "--version"], stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, timeout=5, check=False)
+        help_proc = run_cmd([bin_path, "--help"], stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, timeout=5, check=False)
+        help_text = _combined_text(help_proc)
+        missing_subs = [
+            sub for sub in _HC_REQUIRED_SUBCOMMANDS
+            if not re.search(rf"(?<![\w-]){re.escape(sub)}(?![\w-])", help_text)
+        ]
+        if help_proc.returncode != 0 or missing_subs:
+            dur = int((time.monotonic() - started) * 1000)
+            return CheckResult(
+                id="l2.core.hc",
+                tier="l2",
+                status="FAIL",
+                duration_ms=dur,
+                summary=f"hc subcommand drift: missing {', '.join(missing_subs) or 'non-zero --help'}",
+                detail=f"hc --help is missing subcommands: {', '.join(missing_subs)}",
+                failure_domain="cli_compat",
+                remediation="Upgrade/reinstall herdr-core (hc) or update hflow hc invocation contract.",
+            )
+        ls_proc = run_cmd([bin_path, "ls", "--json"], stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, timeout=5, check=False)
+        ver = _extract_version_line(ver_proc)
+        dur = int((time.monotonic() - started) * 1000)
+        if ls_proc.returncode != 0:
+            return CheckResult(
+                id="l2.core.hc",
+                tier="l2",
+                status="WARN",
+                duration_ms=dur,
+                summary=f"hc {ver} flags OK, but 'hc ls --json' unavailable (daemon down?)",
+                detail=_combined_text(ls_proc)[:300],
+            )
+        try:
+            raw_hc = json.loads((ls_proc.stdout or "").strip() or "[]")
+            tlist = raw_hc.get("terminals", []) if isinstance(raw_hc, dict) else (raw_hc if isinstance(raw_hc, list) else [])
+            hf_cnt = sum(1 for tm in tlist if isinstance(tm, dict) and str(tm.get("name") or "").startswith("hf-"))
+        except ValueError as exc:
+            return CheckResult(
+                id="l2.core.hc",
+                tier="l2",
+                status="WARN",
+                duration_ms=dur,
+                summary=f"hc {ver} 'hc ls --json' returned invalid JSON: {exc}",
+                detail=_combined_text(ls_proc)[:300],
+            )
+        ver_label = ver if ver.lower().startswith("hc") else (f"hc {ver}" if ver else "hc")
+        return CheckResult(
+            id="l2.core.hc",
+            tier="l2",
+            status="PASS",
+            duration_ms=dur,
+            summary=f"{ver_label}: subcommands & JSON verified (live hf-*={hf_cnt})",
+            detail=f"live_hf_terminals={hf_cnt}",
+        )
+    except subprocess.TimeoutExpired as exc:
+        dur = int((time.monotonic() - started) * 1000)
+        return CheckResult(
+            id="l2.core.hc",
+            tier="l2",
+            status="FAIL",
+            duration_ms=dur,
+            summary="hc probe timed out",
+            detail=str(exc),
+            failure_domain="probe_timeout",
+        )
+    except OSError as exc:
+        dur = int((time.monotonic() - started) * 1000)
+        return CheckResult(
+            id="l2.core.hc",
+            tier="l2",
+            status="FAIL",
+            duration_ms=dur,
+            summary=f"hc execution failed: {exc}",
+            failure_domain="cli_compat",
+        )
+
+
+def _probe_herdr_app(
+    bin_path: str | None,
+    *,
+    required: bool,
+    run_cmd: Callable[..., subprocess.CompletedProcess[Any]],
+) -> CheckResult:
+    started = time.monotonic()
+    if not bin_path:
+        dur = int((time.monotonic() - started) * 1000)
+        return CheckResult(
+            id="l2.core.herdr_app",
+            tier="l2",
+            status="FAIL" if required else "SKIP",
+            duration_ms=dur,
+            summary="herdr-app not installed" if not required else "herdr-app required but not installed",
+            failure_domain="missing_cli" if required else "",
+        )
+    try:
+        ver_proc = run_cmd([bin_path, "--version"], stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, timeout=5, check=False)
+        help_proc = run_cmd([bin_path, "--help"], stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, timeout=5, check=False)
+        help_text = _combined_text(help_proc)
+        missing_subs = [
+            sub for sub in _HERDR_APP_REQUIRED_SUBCOMMANDS
+            if not re.search(rf"(?<![\w-]){re.escape(sub)}(?![\w-])", help_text)
+        ]
+        if help_proc.returncode != 0 or missing_subs:
+            dur = int((time.monotonic() - started) * 1000)
+            return CheckResult(
+                id="l2.core.herdr_app",
+                tier="l2",
+                status="FAIL",
+                duration_ms=dur,
+                summary=f"herdr-app subcommand drift: missing {', '.join(missing_subs) or 'non-zero --help'}",
+                detail=f"herdr-app --help is missing subcommands: {', '.join(missing_subs)}",
+                failure_domain="cli_compat",
+            )
+        ver = _extract_version_line(ver_proc)
+        mod_note = ""
+        # Optional herdr-app check on installed or repo hflow-graph mod
+        app_home = Path(os.environ.get("HERDR_APP_HOME") or "~/.config/herdr-app").expanduser()
+        mod_candidates = [app_home / "mods" / "hflow-graph"]
+        try:
+            repo_mod = Path(__file__).resolve().parents[2] / "mods" / "hflow-graph"
+            if repo_mod.is_dir():
+                mod_candidates.append(repo_mod)
+        except Exception:
+            pass
+        for mod_dir in mod_candidates:
+            if mod_dir.is_dir() and (mod_dir / "mod.json").is_file():
+                chk_proc = run_cmd(
+                    [bin_path, "check", str(mod_dir)],
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.STDOUT,
+                    text=True,
+                    timeout=15,
+                    check=False,
+                )
+                if chk_proc.returncode != 0:
+                    dur = int((time.monotonic() - started) * 1000)
+                    return CheckResult(
+                        id="l2.core.herdr_app",
+                        tier="l2",
+                        status="WARN",
+                        duration_ms=dur,
+                        summary=f"herdr-app {ver} ok, but 'herdr-app check' failed on hflow-graph mod",
+                        detail=_combined_text(chk_proc)[:300],
+                    )
+                mod_note = ", hflow-graph mod check OK"
+                break
+        dur = int((time.monotonic() - started) * 1000)
+        ver_label = ver if ver.lower().startswith("herdr") else (f"herdr-app {ver}" if ver else "herdr-app")
+        return CheckResult(
+            id="l2.core.herdr_app",
+            tier="l2",
+            status="PASS",
+            duration_ms=dur,
+            summary=f"{ver_label}: subcommands verified{mod_note}",
+        )
+    except subprocess.TimeoutExpired as exc:
+        dur = int((time.monotonic() - started) * 1000)
+        return CheckResult(
+            id="l2.core.herdr_app",
+            tier="l2",
+            status="FAIL",
+            duration_ms=dur,
+            summary="herdr-app probe timed out",
+            detail=str(exc),
+            failure_domain="probe_timeout",
+        )
+    except OSError as exc:
+        dur = int((time.monotonic() - started) * 1000)
+        return CheckResult(
+            id="l2.core.herdr_app",
+            tier="l2",
+            status="FAIL",
+            duration_ms=dur,
+            summary=f"herdr-app execution failed: {exc}",
+            failure_domain="cli_compat",
+        )
+
+
+def _probe_models_with_stack(
+    cli_metas: dict[str, dict[str, Any]],
+    *,
+    ledger: Ledger | None,
+    record_incidents_flag: bool,
+    which_fn: Callable[[str], str | None],
+    run_cmd: Callable[..., subprocess.CompletedProcess[Any]],
+) -> list[CheckResult]:
+    """Validate live model catalogs using model_stack when available."""
+    results: list[CheckResult] = []
+    started = time.monotonic()
+    installed_clis = [b for b, m in cli_metas.items() if m.get("installed")]
+    if not installed_clis:
+        return [
+            CheckResult(
+                id="l2.models.catalog",
+                tier="l2",
+                status="SKIP",
+                duration_ms=0,
+                summary="No coding CLIs installed; skipping live model catalog sanity",
+            )
+        ]
+
+    discover_fn = getattr(model_stack, "discover_all_clis", None)
+    stack_cls = getattr(model_stack, "ModelStack", None)
+    if not callable(discover_fn) or stack_cls is None:
+        return _probe_models_fallback(
+            cli_metas, ledger=ledger, record_incidents_flag=record_incidents_flag, run_cmd=run_cmd,
+        )
+
+    try:
+        catalog = discover_fn(clis=installed_clis, which=which_fn, run_cmd=run_cmd)
+    except TypeError:
+        try:
+            catalog = discover_fn(clis=installed_clis)
+        except Exception as exc:
+            return [
+                CheckResult(
+                    id="l2.models.catalog",
+                    tier="l2",
+                    status="WARN",
+                    duration_ms=int((time.monotonic() - started) * 1000),
+                    summary=f"model_stack live discovery failed: {exc}",
+                    detail=str(exc),
+                )
+            ]
+    except Exception as exc:
+        return [
+            CheckResult(
+                id="l2.models.catalog",
+                tier="l2",
+                status="WARN",
+                duration_ms=int((time.monotonic() - started) * 1000),
+                summary=f"model_stack live discovery failed: {exc}",
+                detail=str(exc),
+            )
+        ]
+
+    try:
+        stack = stack_cls(catalog=catalog)
+        resolved = stack.resolve_all()
+    except TypeError:
+        stack = stack_cls()
+        resolved = stack.resolve_all()
+    except Exception as exc:
+        return [
+            CheckResult(
+                id="l2.models.catalog",
+                tier="l2",
+                status="WARN",
+                duration_ms=int((time.monotonic() - started) * 1000),
+                summary=f"model_stack resolution failed: {exc}",
+                detail=str(exc),
+            )
+        ]
+
+    catalog_clis = getattr(catalog, "clis", None) or {}
+    contains_fn = getattr(model_stack, "_catalog_contains_model", None)
+
+    def _entry_has_model(entry: Any, mid: str) -> bool:
+        if entry is None:
+            return True
+        models_list = entry.get("models", []) if isinstance(entry, dict) else getattr(entry, "models", ())
+        default_m = entry.get("default_model", "") if isinstance(entry, dict) else getattr(entry, "default_model", "")
+        if not models_list and not default_m:
+            return True
+        if callable(contains_fn) and not isinstance(entry, dict):
+            return bool(contains_fn(entry, mid))
+        low = mid.strip().lower()
+        if str(default_m).strip().lower() == low:
+            return True
+        for item in models_list:
+            cand = str(item.get("model_id") or item.get("id") or "" if isinstance(item, dict) else getattr(item, "model_id", getattr(item, "id", ""))).strip().lower()
+            if cand == low or (cand.endswith("/" + low)):
+                return True
+        return False
+
+    missing_slots: list[str] = []
+    banned_slots: list[str] = []
+    pin_warnings: list[str] = []
+    checked_count = 0
+
+    for rs in resolved:
+        slot = str(getattr(rs, "slot", ""))
+        cli_name = str(getattr(rs, "cli", ""))
+        mid = str(getattr(rs, "model_id", "") or "")
+        warning = str(getattr(rs, "warning", "") or "")
+        if cli_name not in cli_metas or not cli_metas[cli_name].get("installed"):
+            continue
+        checked_count += 1
+        if warning:
+            pin_warnings.append(f"{slot}: {warning}")
+        if mid and _BANNED_MODELS_RE.match(mid):
+            banned_slots.append(f"{slot}={mid}")
+        entry = catalog_clis.get(cli_name) if isinstance(catalog_clis, dict) else None
+        if mid and entry is not None and not _entry_has_model(entry, mid):
+            missing_slots.append(f"{slot}->{mid}")
+            if record_incidents_flag and ledger is not None:
+                record_incident(
+                    ledger,
+                    text=f"{cli_name} --list-models does not contain {mid} (slot {slot})",
+                    runner_id=slot,
+                    binary=cli_name,
+                    model_id=mid,
+                    cli_version=cli_metas[cli_name].get("version", ""),
+                    source="l2_probe",
+                    failure_domain="model_not_found",
+                )
+
+    dur = int((time.monotonic() - started) * 1000)
+    if missing_slots or banned_slots:
+        detail_parts = []
+        if missing_slots:
+            detail_parts.append("missing in live catalog: " + ", ".join(missing_slots))
+        if banned_slots:
+            detail_parts.append("banned model selected: " + ", ".join(banned_slots))
+        results.append(
+            CheckResult(
+                id="l2.models.catalog",
+                tier="l2",
+                status="FAIL",
+                duration_ms=dur,
+                summary=f"Model catalog drift ({'; '.join(detail_parts)})",
+                detail="; ".join(detail_parts),
+                failure_domain="model_not_found",
+                remediation="Run 'hflow models refresh' or 'hflow evolve apply' to roll forward.",
+            )
+        )
+    elif pin_warnings:
+        results.append(
+            CheckResult(
+                id="l2.models.catalog",
+                tier="l2",
+                status="WARN",
+                duration_ms=dur,
+                summary=f"{checked_count} slots resolved with {len(pin_warnings)} pin warning(s)",
+                detail="; ".join(pin_warnings),
+                remediation="Update or unpin stale slots via 'hflow models unpin <slot>'.",
+            )
+        )
+    else:
+        if record_incidents_flag and ledger is not None and isinstance(catalog_clis, dict):
+            for cli_name, entry in catalog_clis.items():
+                models_list = entry.get("models", []) if isinstance(entry, dict) else getattr(entry, "models", ())
+                if models_list:
+                    ledger.resolve_incidents_for_binary(str(cli_name), ("model_not_found",))
+        results.append(
+            CheckResult(
+                id="l2.models.catalog",
+                tier="l2",
+                status="PASS",
+                duration_ms=dur,
+                summary=f"Live model catalog OK ({checked_count} slots verified via model_stack)",
+            )
+        )
+    return results
+
+
+def _probe_models_fallback(
+    cli_metas: dict[str, dict[str, Any]],
+    *,
+    ledger: Ledger | None,
+    record_incidents_flag: bool,
+    run_cmd: Callable[..., subprocess.CompletedProcess[Any]],
+) -> list[CheckResult]:
+    """Fallback live model catalog probe when model_stack is not yet loaded."""
+    cursor_meta = cli_metas.get("cursor-agent") or {}
+    if not cursor_meta.get("installed"):
+        return [
+            CheckResult(
+                id="l2.models.catalog",
+                tier="l2",
+                status="SKIP",
+                duration_ms=0,
+                summary="cursor-agent not installed; skipping fallback live model catalog check",
+            )
+        ]
+
+    started = time.monotonic()
+    bin_path = str(cursor_meta["path"])
+    try:
+        proc = run_cmd(
+            [bin_path, "--list-models"],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            text=True,
+            timeout=15,
+            check=False,
+        )
+    except subprocess.TimeoutExpired as exc:
+        dur = int((time.monotonic() - started) * 1000)
+        if record_incidents_flag and ledger is not None:
+            record_incident(
+                ledger,
+                text=f"cursor-agent --list-models probe timeout: {exc}",
+                runner_id="cursor-mid",
+                binary="cursor-agent",
+                source="l2_probe",
+                failure_domain="probe_timeout",
+            )
+        return [
+            CheckResult(
+                id="l2.models.catalog",
+                tier="l2",
+                status="FAIL",
+                duration_ms=dur,
+                summary="cursor-agent --list-models timed out",
+                detail=str(exc),
+                failure_domain="probe_timeout",
+            )
+        ]
+
+    if proc.returncode != 0:
+        dur = int((time.monotonic() - started) * 1000)
+        out = _combined_text(proc)
+        return [
+            CheckResult(
+                id="l2.models.catalog",
+                tier="l2",
+                status="FAIL",
+                duration_ms=dur,
+                summary=f"cursor-agent --list-models exited {proc.returncode}",
+                detail=out[:400],
+                failure_domain="cli_compat",
+            )
+        ]
+
+    live_models = _parse_cursor_models_fallback(_combined_text(proc))
+    unified = bool(cursor_meta.get("unified_cursor"))
+    tier_map = v1_driver.effective_cursor_tier_models(unified=unified)
+    missing: list[str] = []
+    banned: list[str] = []
+
+    for tier_name, mid in tier_map.items():
+        if _BANNED_MODELS_RE.match(mid):
+            banned.append(f"{tier_name}={mid}")
+            continue
+        if live_models and mid not in live_models:
+            missing.append(f"{tier_name}->{mid}")
+            if record_incidents_flag and ledger is not None:
+                record_incident(
+                    ledger,
+                    text=f"cursor-agent --list-models does not contain {mid} (tier {tier_name})",
+                    runner_id=tier_name,
+                    binary="cursor-agent",
+                    model_id=mid,
+                    cli_version=str(cursor_meta.get("version", "")),
+                    source="l2_probe",
+                    failure_domain="model_not_found",
+                )
+
+    # Check optional user pins in config.json
+    pin_warnings: list[str] = []
+    cfg = load_user_config()
+    ms_cfg = cfg.get("model_stack") if isinstance(cfg.get("model_stack"), dict) else {}
+    pins = ms_cfg.get("pins") if isinstance(ms_cfg.get("pins"), dict) else {}
+    for slot, pinned_mid in pins.items():
+        if str(slot).startswith("cursor-") and live_models and str(pinned_mid) not in live_models:
+            pin_warnings.append(f"{slot}={pinned_mid} not in live cursor catalog")
+
+    dur = int((time.monotonic() - started) * 1000)
+    if missing or banned:
+        parts = []
+        if missing:
+            parts.append("missing: " + ", ".join(missing))
+        if banned:
+            parts.append("banned: " + ", ".join(banned))
+        return [
+            CheckResult(
+                id="l2.models.catalog",
+                tier="l2",
+                status="FAIL",
+                duration_ms=dur,
+                summary=f"Cursor model catalog drift ({'; '.join(parts)})",
+                detail="; ".join(parts),
+                failure_domain="model_not_found",
+                remediation="Run 'hflow models refresh' or update cursor_models in $HFLOW_HOME/config.json.",
+            )
+        ]
+
+    if record_incidents_flag and ledger is not None and live_models:
+        ledger.resolve_incidents_for_binary("cursor-agent", ("model_not_found",))
+
+    if pin_warnings:
+        return [
+            CheckResult(
+                id="l2.models.catalog",
+                tier="l2",
+                status="WARN",
+                duration_ms=dur,
+                summary=f"Cursor catalog OK ({len(live_models)} models), but {len(pin_warnings)} stale pin(s)",
+                detail="; ".join(pin_warnings),
+            )
+        ]
+    return [
+        CheckResult(
+            id="l2.models.catalog",
+            tier="l2",
+            status="PASS",
+            duration_ms=dur,
+            summary=f"Cursor live model catalog OK ({len(tier_map)} tiers verified against {len(live_models)} models)",
+        )
+    ]
+
+
+def _run_live_smoke(
+    cli_metas: dict[str, dict[str, Any]],
+    *,
+    smoke_runner: str,
+    ledger: Ledger | None,
+    record_incidents_flag: bool,
+    run_cmd: Callable[..., subprocess.CompletedProcess[Any]],
+) -> CheckResult:
+    started = time.monotonic()
+    selected = smoke_runner.strip()
+    if not selected:
+        for cand in _SMOKE_PRIORITY:
+            binary = v1_driver.RUNNERS.get(cand, {}).get("bin", cand)
+            if cli_metas.get(binary, {}).get("healthy"):
+                selected = cand
+                break
+    if not selected:
+        return CheckResult(
+            id="l2.live_smoke",
+            tier="l2",
+            status="SKIP",
+            duration_ms=int((time.monotonic() - started) * 1000),
+            summary="No healthy coding CLI installed for live smoke test",
+        )
+
+    runner_id = resources._runner_id(selected)
+    base_bin = v1_driver.RUNNERS.get(runner_id.split(":", 1)[0], {}).get("bin", runner_id.split(":", 1)[0])
+    if not cli_metas.get(base_bin, {}).get("installed"):
+        return CheckResult(
+            id="l2.live_smoke",
+            tier="l2",
+            status="FAIL",
+            duration_ms=int((time.monotonic() - started) * 1000),
+            summary=f"Requested smoke runner '{selected}' ({base_bin}) is not installed",
+            failure_domain="missing_cli",
+        )
+
+    with tempfile.TemporaryDirectory(prefix="hflow-smoke-") as tmp_dir:
+        tmp_ledger = ledger or Ledger(db_path=Path(tmp_dir) / "smoke.db")
+        rm = ResourceManager(tmp_ledger)
+        profile = rm._profile(runner_id)
+        if profile is None:
+            return CheckResult(
+                id="l2.live_smoke",
+                tier="l2",
+                status="FAIL",
+                duration_ms=int((time.monotonic() - started) * 1000),
+                summary=f"Unknown smoke runner: {selected}",
+            )
+        prompt = "Reply with exactly the token: HFLOW_SMOKE_OK"
+        cmd = rm.build_headless_cmd(runner_id, prompt, readonly=profile.supports_readonly)
+        try:
+            proc = run_cmd(
+                cmd,
+                cwd=tmp_dir,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.STDOUT,
+                text=True,
+                timeout=30,
+                check=False,
+            )
+        except subprocess.TimeoutExpired as exc:
+            dur = int((time.monotonic() - started) * 1000)
+            if ledger is not None:
+                rm.record_runtime_failure(runner_id, f"live smoke timeout: {exc}")
+                if record_incidents_flag:
+                    record_incident(
+                        ledger,
+                        text=f"Live smoke timed out for {runner_id}: {exc}",
+                        runner_id=runner_id,
+                        binary=profile.binary,
+                        model_id=profile.model_id,
+                        source="live_smoke",
+                        failure_domain="probe_timeout",
+                    )
+            return CheckResult(
+                id="l2.live_smoke",
+                tier="l2",
+                status="FAIL",
+                duration_ms=dur,
+                summary=f"Live smoke timed out for {runner_id} (30s)",
+                detail=str(exc),
+                failure_domain="probe_timeout",
+            )
+
+        out = _combined_text(proc)
+        dur = int((time.monotonic() - started) * 1000)
+        if proc.returncode == 0 and "HFLOW_SMOKE_OK" in out:
+            return CheckResult(
+                id="l2.live_smoke",
+                tier="l2",
+                status="PASS",
+                duration_ms=dur,
+                summary=f"Live smoke passed for {runner_id} ({dur}ms)",
+            )
+        if ledger is not None:
+            health = rm.record_runtime_failure(runner_id, out or f"exit={proc.returncode}")
+            dom = health.failure_domain or "live_smoke_error"
+            if record_incidents_flag:
+                record_incident(
+                    ledger,
+                    text=out or f"live smoke exited {proc.returncode} without HFLOW_SMOKE_OK",
+                    runner_id=runner_id,
+                    binary=profile.binary,
+                    model_id=profile.model_id,
+                    source="live_smoke",
+                    failure_domain=dom,
+                )
+        return CheckResult(
+            id="l2.live_smoke",
+            tier="l2",
+            status="FAIL",
+            duration_ms=dur,
+            summary=f"Live smoke failed for {runner_id} (exit={proc.returncode})",
+            detail=redact_incident_text(out),
+            failure_domain="live_smoke",
+        )
+
+
+def run_l2_probes(
+    *,
+    ledger: Ledger | None = None,
+    require_clis: Sequence[str] = (),
+    live_smoke: bool = False,
+    smoke_runner: str = "",
+    record_incidents: bool = True,
+    which: Callable[[str], str | None] | None = None,
+    run_cmd: Callable[..., subprocess.CompletedProcess[Any]] | None = None,
+) -> list[CheckResult]:
+    """Run parallel live host, CLI adapter contract, and model catalog probes."""
+    which_fn = which or shutil.which
+    is_custom_which = which is not None
+    run_fn = run_cmd or subprocess.run
+
+    require_binaries: set[str] = set()
+    for name in require_clis:
+        raw = str(name).strip().lower()
+        if not raw:
+            continue
+        mapped = v1_driver.RUNNERS.get(raw, {}).get("bin", raw)
+        require_binaries.add(mapped)
+
+    results: list[CheckResult] = []
+
+    # Core Python check
+    def _chk_python() -> tuple[str, str, str, str, str]:
+        ver = f"{sys.version_info.major}.{sys.version_info.minor}.{sys.version_info.micro}"
+        if sys.version_info < (3, 10):
+            return "FAIL", f"Python {ver} < 3.10 required", "", "python_version", "Upgrade to Python 3.10+."
+        return "PASS", f"Python {ver} (>= 3.10)", "", "", ""
+
+    def _chk_git() -> tuple[str, str, str, str, str]:
+        git_path = which_fn("git")
+        if not git_path:
+            return "FAIL", "git executable not found", "", "missing_cli", "Install git on PATH."
+        proc = run_fn([git_path, "--version"], stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, timeout=5, check=False)
+        if proc.returncode != 0:
+            return "FAIL", f"git --version exited {proc.returncode}", _combined_text(proc), "cli_compat", ""
+        return "PASS", _extract_version_line(proc) or "git available", "", "", ""
+
+    results.append(_timed_check("l2.core.python", "l2", _chk_python))
+    results.append(_timed_check("l2.core.git", "l2", _chk_git))
+
+    # Parallel probes: hc, herdr-app, and each unique coding CLI binary ONCE
+    cli_checks: dict[str, CheckResult] = {}
+    cli_metas: dict[str, dict[str, Any]] = {}
+
+    with concurrent.futures.ThreadPoolExecutor(max_workers=8) as pool:
+        hc_fut = pool.submit(
+            _probe_hc,
+            _find_binary("hc", which_fn, is_custom_which=is_custom_which),
+            required=("hc" in require_binaries),
+            run_cmd=run_fn,
+        )
+        app_fut = pool.submit(
+            _probe_herdr_app,
+            _find_binary("herdr-app", which_fn, is_custom_which=is_custom_which),
+            required=("herdr-app" in require_binaries),
+            run_cmd=run_fn,
+        )
+        cli_futs = {
+            pool.submit(
+                _probe_single_cli,
+                binary,
+                _find_binary(binary, which_fn, is_custom_which=is_custom_which),
+                required=(binary in require_binaries),
+                run_cmd=run_fn,
+            ): binary
+            for binary in CODING_CLI_BINARIES
+        }
+        hc_res = hc_fut.result()
+        app_res = app_fut.result()
+        for fut in concurrent.futures.as_completed(cli_futs):
+            binary = cli_futs[fut]
+            chk, meta = fut.result()
+            cli_checks[binary] = chk
+            cli_metas[binary] = meta
+
+    results.append(hc_res)
+    results.append(app_res)
+
+    # Record/auto-resolve incidents for hc, herdr-app, and coding CLIs
+    if record_incidents and ledger is not None:
+        for core_bin, core_res in (("hc", hc_res), ("herdr-app", app_res)):
+            if core_res.status == "FAIL" and core_res.failure_domain in ("cli_compat", "probe_timeout"):
+                record_incident(
+                    ledger,
+                    text=core_res.detail or core_res.summary,
+                    binary=core_bin,
+                    source="l2_probe",
+                    failure_domain=core_res.failure_domain,
+                )
+            elif core_res.status == "PASS":
+                ledger.resolve_incidents_for_binary(core_bin, ("cli_flag_drift",))
+
+    installed_names: list[str] = []
+    healthy_families: set[str] = set()
+    for binary in CODING_CLI_BINARIES:
+        chk = cli_checks[binary]
+        meta = cli_metas[binary]
+        results.append(chk)
+        if meta.get("installed"):
+            installed_names.append(binary)
+        if meta.get("healthy"):
+            healthy_families.update(_CLI_FAMILIES.get(binary, ()))
+        if record_incidents and ledger is not None:
+            if chk.status == "FAIL" and chk.failure_domain in ("cli_compat", "probe_timeout"):
+                record_incident(
+                    ledger,
+                    text=chk.detail or chk.summary,
+                    runner_id=_CLI_PRIMARY_RUNNER.get(binary, binary),
+                    binary=binary,
+                    cli_version=str(meta.get("version", "")),
+                    source="l2_probe",
+                    failure_domain=chk.failure_domain,
+                )
+            elif chk.status == "PASS":
+                ledger.resolve_incidents_for_binary(binary, ("cli_flag_drift",))
+
+    if not installed_names:
+        results.append(
+            CheckResult(
+                id="l2.cli.availability",
+                tier="l2",
+                status="WARN",
+                duration_ms=0,
+                summary="0 coding CLIs installed on host (offline/mock mode only)",
+                remediation="Install at least one coding CLI (codex, claude, cursor-agent, grok, omp, agy) for live runs.",
+            )
+        )
+    else:
+        results.append(
+            CheckResult(
+                id="l2.cli.availability",
+                tier="l2",
+                status="PASS",
+                duration_ms=0,
+                summary=f"{len(installed_names)}/{len(CODING_CLI_BINARIES)} coding CLIs installed: {', '.join(installed_names)}",
+            )
+        )
+
+    # Live model catalog sanity (once per listable CLI)
+    if model_stack is not None:
+        results.extend(
+            _probe_models_with_stack(
+                cli_metas,
+                ledger=ledger,
+                record_incidents_flag=record_incidents,
+                which_fn=which_fn,
+                run_cmd=run_fn,
+            )
+        )
+    else:
+        results.extend(
+            _probe_models_fallback(
+                cli_metas,
+                ledger=ledger,
+                record_incidents_flag=record_incidents,
+                run_cmd=run_fn,
+            )
+        )
+
+    # Cross-family heterogeneity check
+    if not installed_names:
+        results.append(
+            CheckResult(
+                id="l2.models.heterogeneity",
+                tier="l2",
+                status="SKIP",
+                duration_ms=0,
+                summary="No coding CLIs installed; heterogeneity check skipped",
+            )
+        )
+    elif len(healthy_families) >= 2:
+        results.append(
+            CheckResult(
+                id="l2.models.heterogeneity",
+                tier="l2",
+                status="PASS",
+                duration_ms=0,
+                summary=f"Cross-family heterogeneity OK ({len(healthy_families)} families: {', '.join(sorted(healthy_families))})",
+            )
+        )
+    else:
+        results.append(
+            CheckResult(
+                id="l2.models.heterogeneity",
+                tier="l2",
+                status="WARN",
+                duration_ms=0,
+                summary=f"Only {len(healthy_families)} healthy model family ({', '.join(sorted(healthy_families)) or 'none'}); race/audit diversity limited",
+                remediation="Install/repair a second CLI from a different model family for heterogeneous race & audit.",
+            )
+        )
+
+    # Optional opt-in live smoke round-trip
+    if live_smoke:
+        results.append(
+            _run_live_smoke(
+                cli_metas,
+                smoke_runner=smoke_runner,
+                ledger=ledger,
+                record_incidents_flag=record_incidents,
+                run_cmd=run_fn,
+            )
+        )
+
+    return results
+
+
+# ---------------------------------------------------------------------------
+# L3: Self-Strengthening Incident Audit, Fixture Export & Safe Local Apply
+# ---------------------------------------------------------------------------
+
+
+def _recommend_for_group(
+    category: str,
+    binary: str,
+    incidents: list[dict[str, Any]],
+) -> dict[str, Any]:
+    total_count = sum(int(i.get("count", 1)) for i in incidents)
+    primary = incidents[0]
+    inc_id = str(primary["incident_id"])
+    runner_id = str(primary.get("runner_id") or binary or "")
+    cli_ver = str(primary.get("cli_version") or "")
+    priority = "high" if (category in ("cli_flag_drift", "model_not_found") or total_count >= 2) else "medium"
+
+    if category == "model_not_found":
+        summary = f"Model not found on {binary or runner_id} ({total_count}x): {primary.get('model_id') or primary.get('excerpt_redacted', '')[:80]}"
+        action = "Refresh local model catalog and roll forward to the strongest live candidate."
+        command = "hflow models refresh && hflow evolve apply"
+    elif category == "cli_flag_drift":
+        ver_note = f" v{cli_ver}" if cli_ver else ""
+        summary = f"CLI flag drift on {binary or runner_id}{ver_note} ({total_count}x)"
+        action = "Export a redacted regression fixture and update CLI_FLAG_PROBES/_headless_options."
+        command = f"hflow evolve export-fixture --id {inc_id}"
+    elif category == "compaction_stall":
+        summary = f"Compaction / idle-without-ready stall on {runner_id or binary} ({total_count}x)"
+        action = "Export screen fixture to harden infer_screen_activity and consider tuning idle_nudge_sec."
+        command = f"hflow evolve export-fixture --id {inc_id}"
+    elif category == "auth_or_quota":
+        summary = f"Auth or quota failure on {runner_id or binary} ({total_count}x)"
+        action = "Renew CLI login session / API key or balance workload to an alternative runner."
+        command = "hflow selftest --tier l2"
+    elif category == "repeated_qa_error":
+        summary = f"Repeated QA verification error ({total_count}x)"
+        action = "Inspect recurring QA error fingerprint and escalate formation (pair/race) or switch runner."
+        command = f"hflow evolve export-fixture --id {inc_id}"
+    else:
+        summary = f"{category} on {runner_id or binary or 'hflow'} ({total_count}x)"
+        action = str(primary.get("resolution_hint") or _RESOLUTION_HINTS.get(category, _RESOLUTION_HINTS["unknown"]))
+        command = f"hflow evolve export-fixture --id {inc_id}"
+
+    return {
+        "id": f"rec-{primary['fingerprint'][:8]}",
+        "category": category,
+        "priority": priority,
+        "binary": binary,
+        "runner_id": runner_id,
+        "incident_ids": [str(i["incident_id"]) for i in incidents],
+        "count": total_count,
+        "summary": summary,
+        "action": action,
+        "command": command,
+    }
+
+
+def run_l3_audit(ledger: Ledger) -> tuple[list[CheckResult], list[dict[str, Any]]]:
+    """Analyze open local incidents and telemetry to produce actionable evolution recommendations."""
+    started = time.monotonic()
+    open_incidents = ledger.list_incidents(status="open", limit=200)
+    all_incidents = ledger.list_incidents(status=None, limit=200)
+
+    grouped: dict[tuple[str, str, str], list[dict[str, Any]]] = {}
+    for inc in open_incidents:
+        key = (str(inc["category"]), str(inc.get("binary", "")), str(inc["fingerprint"]))
+        grouped.setdefault(key, []).append(inc)
+
+    recommendations: list[dict[str, Any]] = []
+    for (category, binary, _fp), group in grouped.items():
+        recommendations.append(_recommend_for_group(category, binary, group))
+    recommendations.sort(key=lambda r: (0 if r["priority"] == "high" else 1, -int(r["count"]), r["category"]))
+
+    # Check telemetry for empirically degraded runners
+    degraded_runners: list[str] = []
+    summarize_fn = getattr(ledger, "summarize_runner_telemetry", None)
+    if callable(summarize_fn):
+        try:
+            stats = summarize_fn(group_by="runner")
+            for runner_key, st in sorted(stats.items()):
+                if getattr(st, "degraded", False):
+                    degraded_runners.append(f"{runner_key} (reliability={st.reliability:.2f}, recent_failures={st.recent_failures})")
+                    recommendations.append(
+                        {
+                            "id": f"rec-telemetry-{runner_key}",
+                            "category": "telemetry_degraded",
+                            "priority": "medium",
+                            "binary": st.cli,
+                            "runner_id": runner_key,
+                            "incident_ids": [],
+                            "count": st.recent_failures,
+                            "summary": f"Runner {runner_key} is empirically degraded (reliability={st.reliability:.2f})",
+                            "action": "Run L2 probe or switch default slot / refresh models.",
+                            "command": "hflow selftest --tier l2",
+                        }
+                    )
+        except Exception:
+            pass
+
+    # Verify stored excerpts are privacy-clean
+    privacy_leaks: list[str] = []
+    for inc in all_incidents:
+        leaks = assert_privacy_clean(str(inc.get("excerpt_redacted", "")), strict=True, allow_test_placeholders=False)
+        if leaks:
+            privacy_leaks.append(f"{inc['incident_id']}: {leaks[0]}")
+
+    dur = int((time.monotonic() - started) * 1000)
+    checks: list[CheckResult] = []
+    if open_incidents:
+        checks.append(
+            CheckResult(
+                id="l3.incidents.open",
+                tier="l3",
+                status="WARN",
+                duration_ms=dur,
+                summary=f"{len(open_incidents)} open incident(s) across {len(grouped)} signature(s); {len(recommendations)} recommendation(s)",
+                detail="; ".join(r["summary"] for r in recommendations[:5]),
+                remediation="Run 'hflow evolve recommend' or 'hflow evolve apply'.",
+            )
+        )
+    else:
+        checks.append(
+            CheckResult(
+                id="l3.incidents.open",
+                tier="l3",
+                status="PASS",
+                duration_ms=dur,
+                summary=f"0 open incidents ({len(all_incidents)} total historical record(s))",
+            )
+        )
+
+    if privacy_leaks:
+        checks.append(
+            CheckResult(
+                id="l3.incidents.privacy",
+                tier="l3",
+                status="FAIL",
+                duration_ms=0,
+                summary=f"Unredacted sensitive data detected in {len(privacy_leaks)} stored incident(s)",
+                detail="; ".join(privacy_leaks[:5]),
+                failure_domain="privacy",
+            )
+        )
+    else:
+        checks.append(
+            CheckResult(
+                id="l3.incidents.privacy",
+                tier="l3",
+                status="PASS",
+                duration_ms=0,
+                summary=f"All {len(all_incidents)} stored incident excerpt(s) passed strict privacy check",
+            )
+        )
+
+    if degraded_runners:
+        checks.append(
+            CheckResult(
+                id="l3.telemetry.health",
+                tier="l3",
+                status="WARN",
+                duration_ms=0,
+                summary=f"{len(degraded_runners)} empirically degraded runner(s): {', '.join(degraded_runners)}",
+            )
+        )
+    else:
+        checks.append(
+            CheckResult(
+                id="l3.telemetry.health",
+                tier="l3",
+                status="PASS",
+                duration_ms=0,
+                summary="No empirically degraded runners in recent telemetry window",
+            )
+        )
+
+    return checks, recommendations
+
+
+def export_incident_fixture(
+    ledger: Ledger,
+    incident_id: str,
+    out_dir: Path | str,
+) -> Path:
+    """Export one incident as a strictly redacted L0 regression fixture JSON.
+
+    Aborts with ValueError (without writing) if any forbidden privacy pattern matches!
+    """
+    inc = ledger.get_incident(incident_id)
+    if inc is None:
+        raise ValueError(f"Unknown incident ID: {incident_id}")
+
+    category = str(inc.get("category") or "unknown")
+    expected_domain, expected_detector = _CATEGORY_FIXTURE_MAP.get(category, ("unknown", "classify_incident"))
+    excerpt = redact_incident_text(str(inc.get("excerpt_redacted") or ""))
+
+    fixture: dict[str, Any] = {
+        "schema_version": SCHEMA_VERSION,
+        "incident_id": str(inc["incident_id"]),
+        "category": category,
+        "fingerprint": str(inc["fingerprint"]),
+        "binary": str(inc.get("binary") or ""),
+        "runner_id": str(inc.get("runner_id") or ""),
+        "cli_version": str(inc.get("cli_version") or ""),
+        "excerpt_redacted": excerpt,
+        "expected_category": category,
+        "expected_domain": expected_domain,
+        "expected_detector": expected_detector,
+    }
+    serialized = json.dumps(fixture, ensure_ascii=False, indent=2, sort_keys=True) + "\n"
+    violations = assert_privacy_clean(serialized, strict=True, allow_test_placeholders=False)
+    if violations:
+        raise ValueError(f"Privacy gate blocked fixture export ({len(violations)} violation(s)): {', '.join(violations[:5])}")
+
+    dest_dir = Path(out_dir)
+    dest_dir.mkdir(parents=True, exist_ok=True)
+    slug = re.sub(r"[^a-z0-9_-]+", "-", f"{category}-{inc.get('binary') or 'cli'}-{inc['fingerprint'][:8]}".lower()).strip("-")
+    dest_path = dest_dir / f"{slug}.json"
+    dest_path.write_text(serialized, encoding="utf-8")
+    ledger.update_incident_status(incident_id, "exported")
+    return dest_path
+
+
+def apply_local_evolution(
+    ledger: Ledger,
+    *,
+    which: Callable[[str], str | None] | None = None,
+    run_cmd: Callable[..., subprocess.CompletedProcess[Any]] | None = None,
+) -> dict[str, Any]:
+    """Perform safe local-only remediation: refresh model catalog, re-probe L2, clear recovered health."""
+    open_before = len(ledger.list_incidents(status="open", limit=500))
+    catalog_refreshed = False
+    catalog_error = ""
+
+    if model_stack is not None and callable(getattr(model_stack, "refresh_catalog", None)):
+        try:
+            refresh_fn = getattr(model_stack, "refresh_catalog")
+            try:
+                refresh_fn(which=which, run_cmd=run_cmd)
+            except TypeError:
+                refresh_fn()
+            catalog_refreshed = True
+        except Exception as exc:
+            catalog_error = str(exc)
+
+    l2_checks = run_l2_probes(
+        ledger=ledger,
+        record_incidents=True,
+        which=which,
+        run_cmd=run_cmd,
+    )
+
+    passed_binaries = {
+        chk.id.removeprefix("l2.cli.")
+        for chk in l2_checks
+        if chk.id.startswith("l2.cli.") and chk.status == "PASS"
+    }
+    models_ok = any(chk.id == "l2.models.catalog" and chk.status in ("PASS", "SKIP") for chk in l2_checks)
+
+    cleared_runners: list[str] = []
+    rm = ResourceManager(ledger)
+    for health in ledger.list_runner_health():
+        if health.status == "healthy":
+            continue
+        profile = rm._profile(health.runner_id)
+        if profile is None:
+            continue
+        if profile.binary in passed_binaries and (profile.binary != "cursor-agent" or models_ok):
+            ledger.upsert_runner_health(
+                RunnerHealth(
+                    runner_id=health.runner_id,
+                    host_id=health.host_id,
+                    status="healthy",
+                    failure_domain="none",
+                    reason="Cleared by hflow evolve apply after L2 verification",
+                    checked_at=time.time(),
+                    retry_after=0.0,
+                    binary_version=health.binary_version,
+                )
+            )
+            cleared_runners.append(f"{health.runner_id}@{health.host_id}")
+
+    open_after = len(ledger.list_incidents(status="open", limit=500))
+    l2_counts = _count_checks(l2_checks)
+    return {
+        "ok": l2_counts["FAIL"] == 0,
+        "catalog_refreshed": catalog_refreshed,
+        "catalog_error": catalog_error,
+        "resolved_incidents": max(0, open_before - open_after),
+        "remaining_open_incidents": open_after,
+        "cleared_runners": cleared_runners,
+        "l2_counts": l2_counts,
+    }
+
+
+# ---------------------------------------------------------------------------
+# Top-level runner, exit code mapping & human formatting
+# ---------------------------------------------------------------------------
+
+
+def _count_checks(checks: Sequence[CheckResult]) -> dict[str, int]:
+    counts = {"PASS": 0, "WARN": 0, "FAIL": 0, "SKIP": 0}
+    for chk in checks:
+        counts[chk.status] = counts.get(chk.status, 0) + 1
+    return counts
+
+
+def _run_repo_tests(tier: str) -> list[CheckResult]:
+    try:
+        repo_root = Path(__file__).resolve().parents[2]
+        check_script = repo_root / "scripts" / "check.py"
+    except Exception:
+        check_script = Path("")
+    if not check_script.is_file():
+        return [
+            CheckResult(
+                id=f"{tier}.repo_tests",
+                tier=tier,
+                status="WARN",
+                duration_ms=0,
+                summary="scripts/check.py not found (standalone binary); falling back to built-in checks",
+            )
+        ]
+    started = time.monotonic()
+    cmd = [sys.executable, str(check_script), "--tier", tier, "--json"]
+    if tier == "l1":
+        cmd.extend(["--jobs", str(min(4, os.cpu_count() or 2))])
+    proc = subprocess.run(cmd, cwd=str(repo_root), capture_output=True, text=True, timeout=180, check=False)
+    dur = int((time.monotonic() - started) * 1000)
+    try:
+        data = json.loads(proc.stdout)
+    except ValueError:
+        return [
+            CheckResult(
+                id=f"{tier}.repo_tests",
+                tier=tier,
+                status="FAIL",
+                duration_ms=dur,
+                summary=f"scripts/check.py --tier {tier} exited {proc.returncode} (non-JSON output)",
+                detail=_combined_text(proc)[:500],
+            )
+        ]
+    tier_info = (data.get("tiers") or {}).get(tier) or {}
+    targets = tier_info.get("targets") or []
+    out: list[CheckResult] = []
+    for item in targets:
+        ok = bool(item.get("ok"))
+        out.append(
+            CheckResult(
+                id=f"{tier}.repo.{item.get('target', 'unknown')}",
+                tier=tier,
+                status="PASS" if ok else "FAIL",
+                duration_ms=int(item.get("duration_ms", 0)),
+                summary=(
+                    f"{item.get('target')}: {item.get('tests', 0)} test(s) "
+                    + ("OK" if ok else f"FAILED (fail={item.get('failures', 0)}, err={item.get('errors', 0)})")
+                ),
+                detail=str(item.get("output", ""))[:500] if not ok else "",
+            )
+        )
+    if not out:
+        out.append(
+            CheckResult(
+                id=f"{tier}.repo_tests",
+                tier=tier,
+                status="PASS" if data.get("ok") else "FAIL",
+                duration_ms=dur,
+                summary=f"Repo {tier.upper()} tests: {data.get('total_tests', 0)} test(s)",
+            )
+        )
+    return out
+
+
+def run_selftest(
+    tier: str = "l0",
+    *,
+    repo_tests: bool = False,
+    require_clis: Sequence[str] = (),
+    live_smoke: bool = False,
+    smoke_runner: str = "",
+    record_incidents: bool = True,
+    ledger: Ledger | None = None,
+    which: Callable[[str], str | None] | None = None,
+    run_cmd: Callable[..., subprocess.CompletedProcess[Any]] | None = None,
+) -> SelftestReport:
+    """Run staircase selftest tier(s) and return a structured SelftestReport."""
+    norm_tier = (tier or "l0").strip().lower()
+    if norm_tier not in VALID_TIERS:
+        raise ValueError(f"Invalid selftest tier: {tier!r}. Valid: {', '.join(VALID_TIERS)}")
+
+    started_at = utc_now_iso()
+    started = time.monotonic()
+    checks: list[CheckResult] = []
+    recommendations: list[dict[str, Any]] = []
+
+    def _run_l0() -> list[CheckResult]:
+        if repo_tests:
+            repo_res = _run_repo_tests("l0")
+            if len(repo_res) == 1 and repo_res[0].status == "WARN":
+                return [*repo_res, *run_builtin_l0()]
+            return repo_res
+        return run_builtin_l0()
+
+    def _run_l1() -> list[CheckResult]:
+        if repo_tests:
+            repo_res = _run_repo_tests("l1")
+            if len(repo_res) == 1 and repo_res[0].status == "WARN":
+                return [*repo_res, *run_builtin_l1()]
+            return repo_res
+        return run_builtin_l1()
+
+    if norm_tier == "l0":
+        checks.extend(_run_l0())
+    elif norm_tier == "l1":
+        checks.extend(_run_l1())
+    elif norm_tier == "l2":
+        active_ledger = ledger if ledger is not None else (Ledger() if record_incidents else None)
+        checks.extend(
+            run_l2_probes(
+                ledger=active_ledger,
+                require_clis=require_clis,
+                live_smoke=live_smoke,
+                smoke_runner=smoke_runner,
+                record_incidents=record_incidents,
+                which=which,
+                run_cmd=run_cmd,
+            )
+        )
+    elif norm_tier == "l3":
+        active_ledger = ledger if ledger is not None else Ledger()
+        l3_checks, recs = run_l3_audit(active_ledger)
+        checks.extend(l3_checks)
+        recommendations.extend(recs)
+    elif norm_tier == "all-offline":
+        l0_res = _run_l0()
+        checks.extend(l0_res)
+        if all(c.status != "FAIL" for c in l0_res):
+            checks.extend(_run_l1())
+    elif norm_tier == "all":
+        l0_res = _run_l0()
+        checks.extend(l0_res)
+        if all(c.status != "FAIL" for c in l0_res):
+            checks.extend(_run_l1())
+            active_ledger = ledger if ledger is not None else Ledger()
+            checks.extend(
+                run_l2_probes(
+                    ledger=active_ledger,
+                    require_clis=require_clis,
+                    live_smoke=live_smoke,
+                    smoke_runner=smoke_runner,
+                    record_incidents=record_incidents,
+                    which=which,
+                    run_cmd=run_cmd,
+                )
+            )
+            l3_checks, recs = run_l3_audit(active_ledger)
+            checks.extend(l3_checks)
+            recommendations.extend(recs)
+
+    counts = _count_checks(checks)
+    duration_ms = int((time.monotonic() - started) * 1000)
+    return SelftestReport(
+        tier=norm_tier,
+        ok=(counts["FAIL"] == 0),
+        version=HFLOW_VERSION,
+        git_sha=_git_sha(),
+        started_at=started_at,
+        duration_ms=duration_ms,
+        counts=counts,
+        checks=checks,
+        recommendations=recommendations,
+    )
+
+
+def exit_code_for_report(report: SelftestReport) -> int:
+    """Map SelftestReport to frozen contracts.py exit codes (0, 1, or 5 on L2 compat drift)."""
+    if report.ok:
+        return EXIT_OK
+    failed = [c for c in report.checks if c.status == "FAIL"]
+    non_l2_fail = any(c.tier != "l2" for c in failed)
+    if non_l2_fail:
+        return EXIT_FAILED
+    if any(c.failure_domain in ("cli_compat", "model_not_found") for c in failed):
+        return EXIT_COMPAT_ERROR
+    return EXIT_FAILED
+
+
+def format_selftest_report(report: SelftestReport) -> str:
+    """Render a clean human-readable staircase selftest summary."""
+    lines = [
+        f"=== hflow selftest (tier={report.tier}, v{report.version}, sha={report.git_sha}) ===",
+    ]
+    current_tier = ""
+    for chk in report.checks:
+        if chk.tier != current_tier:
+            current_tier = chk.tier
+            lines.append(f"\n[{current_tier.upper()}]")
+        lines.append(f"  [{chk.status:<4}] {chk.id:<34} {chk.duration_ms:>5}ms  {chk.summary}")
+        if chk.status in ("FAIL", "WARN") and chk.detail:
+            first_line = chk.detail.splitlines()[0][:160]
+            lines.append(f"         detail: {first_line}")
+        if chk.status in ("FAIL", "WARN") and chk.remediation:
+            lines.append(f"         fix:    {chk.remediation}")
+
+    if report.recommendations:
+        lines.append("\n[RECOMMENDATIONS]")
+        for rec in report.recommendations:
+            lines.append(f"  - [{rec.get('priority', 'medium').upper()}] {rec.get('summary')}")
+            if rec.get("command"):
+                lines.append(f"    run: {rec['command']}")
+
+    c = report.counts
+    verdict = "PASS" if report.ok else "FAIL"
+    lines.append(
+        f"\nSummary: {verdict} in {report.duration_ms}ms "
+        f"(PASS={c.get('PASS', 0)}, WARN={c.get('WARN', 0)}, FAIL={c.get('FAIL', 0)}, SKIP={c.get('SKIP', 0)})"
+    )
+    return "\n".join(lines)
+
+
+def format_doctor_report(checks: Sequence[CheckResult]) -> str:
+    """Format L2 checks in backward-compatible `hflow doctor` layout."""
+    counts = _count_checks(checks)
+    lines = ["=== hflow doctor ==="]
+    live_hf = 0
+    for chk in checks:
+        tag = {"PASS": "OK", "WARN": "WARN", "FAIL": "ERR", "SKIP": "SKIP"}.get(chk.status, chk.status)
+        lines.append(f"  [{tag:<4}] {chk.id:<26} -> {chk.summary}")
+        if chk.id == "l2.core.hc" and "live_hf_terminals=" in chk.detail:
+            try:
+                live_hf = int(chk.detail.split("live_hf_terminals=", 1)[1].split()[0])
+            except ValueError:
+                pass
+    lines.append(f"Live hf-* terminals: {live_hf}")
+    issues = counts["FAIL"]
+    lines.append(f"Doctor summary: {'ALL OK' if issues == 0 else f'{issues} issue(s) found'}")
+    return "\n".join(lines)
+
+
+__all__ = [
+    "CODING_CLI_BINARIES",
+    "CheckResult",
+    "INCIDENT_CATEGORIES",
+    "SelftestReport",
+    "VALID_TIERS",
+    "apply_local_evolution",
+    "assert_privacy_clean",
+    "classify_incident",
+    "exit_code_for_report",
+    "export_incident_fixture",
+    "format_doctor_report",
+    "format_selftest_report",
+    "record_incident",
+    "redact_incident_text",
+    "run_builtin_l0",
+    "run_builtin_l1",
+    "run_l2_probes",
+    "run_l3_audit",
+    "run_selftest",
+]

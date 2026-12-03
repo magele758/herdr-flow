@@ -1,0 +1,61 @@
+name: Staircase CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  l0-gate:
+    name: L0 Unit & Contract Gate (Python ${{ matrix.python-version }})
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: true
+      matrix:
+        python-version: ["3.10", "3.12", "3.13"]
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python ${{ matrix.python-version }}
+        uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python-version }}
+
+      - name: Run L0 fast unit & generalization gate
+        run: python3 scripts/check.py --tier l0 --json
+
+  l1-integration:
+    name: L1 Integration & Bundle E2E (${{ matrix.os }})
+    needs: l0-gate
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest]
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Set up Node 20 (for Herdr Mod VM tests)
+        uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+
+      - name: Run L1 integration suite and verify standalone bundle
+        run: python3 scripts/check.py --tier l1 --jobs 4 --build-verify
+
+      - name: Verify standalone dist/hflow offline selftest (L0 + L1)
+        run: env -u PYTHONPATH -u HFLOW_WORKER ./dist/hflow selftest --tier all-offline --json
+
+      - name: Verify standalone dist/hflow L2 graceful SKIP on clean runner
+        run: env -u PYTHONPATH -u HFLOW_WORKER ./dist/hflow selftest --tier l2 --json

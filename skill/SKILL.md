@@ -1,0 +1,166 @@
+---
+name: herdr-flow
+description: >-
+  在 Herdr 中编排赛马、接力、结对、拆解和审计五种队形，统一使用事件通信、共享记忆、运行资源三层底座，并为 Worker 提供受控数据面。适用于多方案择优、跨会话续做、异构协作、独立模块并行和冻结版本核实。
+---
+
+# Herdr Flow v3 操作手册
+
+主控负责选模、写简报、派发、验收与收尾；Worker 只负责简报中的任务。用户指定 `/swarm` 时走原生 Swarm；跨异构 CLI 或需要 Herdr 分屏监督时用 Herdr Flow。下文 `hflow` 指主控安装的 `~/.local/bin/hflow`。
+
+## 1. 五种队形与选模
+
+先服从用户指定的队形及顺序。未指定或选择 `auto` 时按主要交付目标分流。只有表中五种有专用快捷命令。
+
+| 队形 | 任务信号与触发词 | 快捷命令 | 核心机制 | 完成证据 |
+| --- | --- | --- | --- | --- |
+| `audit` | 已有结论或 commit；「核实」「盲审」 | `hflow audit` | 冻结 SHA，多路独立只读判决 | 同一 SHA 的硬验证和结构化判决，分歧已处理 |
+| `relay` | 「接着做」「跨天续跑」 | `hflow relay` | 上游写 `Next`，下游从检查点续接 | 检查点消费记录及续作验收 |
+| `race` | 「赛马」「试几种方案」 | `hflow race` | 同基线、独立 worktree、异构候选、同题评分 | 各候选验收与择优理由，保留 `Best` |
+| `pair` | 「结对」「一起攻克瓶颈」 | `hflow pair` | Driver 写、Navigator 评；双会话提及与反馈 | 反馈已关闭，Driver 交付通过硬验收 |
+| `decompose` | 「拆解」「多模块并行」「分头调研」 | `hflow decompose` | 契约桩先行、DAG 调度、写范围互斥 | 任务板收齐产物，集成验收通过 |
+| `solo` | 「直接改」、局部小修或纯问答 | — | 主控原地直做 | 答复或局部改动及验证 |
+| `auto` | 「自动选」或未指定 | — | 根据主要目标选择上表的一种执行队形 | 记录实选队形，按该队形验收 |
+
+### 多 Wave 编排剧本（策略留给主控与 Skill，不在 CLI 造 Wave 指令）
+
+`hflow` CLI 只提供 5 套原子队形与三层底座，**不设刚性的 `wave` / `pipeline` 命令或 DSL**。复杂工程的波次划分、动态变阵与收口由外层主控按本 Skill 灵活编排；相邻两波之间只通过底座的不可变产物衔接（**冻结 `SHA`、`Next` 检查点或 `Verdict` ID**），Worker 绝不自行启动下一波。
+
+| 实战场景 | 推荐多 Wave 编排顺序 | 波间衔接产物 |
+| --- | --- | --- |
+| **大需求：从破题到落地** | `Wave 0` 主控落契约桩跑绿基线 → `Wave 1` `race` 异构多路破题选 `Best` → `Wave 2` `decompose` 按 DAG 多路并行施工 → `Wave 3` `audit` 冻结集成 SHA 盲审 → `closeout --apply` | `Best` 胜出 SHA → 集成 SHA → 审计 `Verdict` |
+| **并行遇阻：局部变阵破局** | `Wave 1` `decompose` 多模块并行 → 某分片连续同错发出 `escalation.triggered` → 保留健康分片成果，仅对该分片起 `Wave 2` `pair`（或 `race`）攻坚 → `Wave 3` 回流集成全量验测 | 失败分片基线 SHA + 错误指纹 → 破局后新 SHA |
+| **模糊大题：先调研再重构** | `Wave 1` `decompose`（`shared` 只读多维调研，各独占报告路径） → 主控汇总拍板并写契约桩 → `Wave 2` `decompose` 并行实施与单测 → `Wave 3` `audit` 独立核实 | 调研报告清单 → 契约桩基线 SHA → 集成 SHA |
+| **跨会话 / 跨天长工程** | 任意 Wave 收口或上下文/配额接近阈值 → 冻结已验收 SHA 并落 `relay` `Next` 检查点 → 次日新会话通过 `hflow run --from-next "$N"` 无缝续跑下一 Wave | 不可变 `Next` ID + 冻结 `snapshot_sha` |
+
+**主控波间衔接 4 步检查单（每波结束必做）：**
+1. **读实产、不盲猜**：核对本波实际产出的冻结 `SHA`、导出符号、文件路径与硬验证日志，绝不凭印象写下一波简报。
+2. **动态定下波队形**：正常推进用 `decompose` 吃满横向并发；路线分歧切 `race`；单点卡壳局部切 `pair`；高风险合入前挂 `audit`；需要暂停交接落 `relay`。
+3. **一行同步用户**：波次切换时向用户输出一行「本波结论 → 下波队形 + 理由｜Runner｜隔离/只读｜验收命令」（缺验收口径、异族降级或高风险合入时先确认）。
+4. **终波计划优先收尾**：最后一步全量验测与必要盲审通过后，先 `hflow closeout --run "$R"` 出计划，获准后再 `--apply` 落地。
+
+写范围不重叠才用 `shared`，重叠写入或同题赛马用 `worktree`；审计用冻结快照只读。简报必须给出输入、允许路径、验收命令和完成证据。
+
+## 2. 统一三层底座与 Worker 权限
+
+| 层 | 五种队形共用的机制 |
+| --- | --- |
+| L1 事件通信 | `Briefing` 给出任务与边界；事件先持久化，再按条件唤醒。用游标等待 `mention` 等事件，支持按条件聚合；终端屏幕不是事件账本。 |
+| L2 共享记忆 | DAG 任务板管理依赖，写范围 Claim 防冲突；`Next` 保存接力状态；带 SHA-256 的 Manifest 描述产物；Verdict 绑定冻结的 `subject_sha`，用于可追溯验收。 |
+| L3 运行资源 | Runner/主机探针、配额与故障域退避；本机 Herdr 与远端 SSH/tmux 共用调度约束。验收以测试和评审证据为准，启动或就绪信号只用来追踪进度。 |
+
+`HFLOW_WORKER=1` 时，仅在简报要求时使用下列数据面。自动绑定自身 `HFLOW_RUN_ID` / `HFLOW_TASK_ID` / `HFLOW_ATTEMPT_ID`，严禁伪造身份或跨 run 操作；缺绑定就停下报告。可按简报用宿主原生 subagent，但不能递归派发 Herdr Flow；简报另有禁令时从严。
+
+- **受控数据面**：`hflow mention`、`hflow note add`、`hflow note next`、`hflow wait --for ...`、`hflow artifact add`、`hflow artifact list`、`hflow verdict submit`、`hflow verdict show`、`hflow board show`、`hflow status`。
+- **禁用控制面**：`spawn`、`run`、`race`、`relay`、`pair`、`decompose`、`audit`、`retry`、`fix`、`merge`、`close`、`closeout`、`sync-nodes`、`nodes`、`doctor`、`cursor-models`、`tail`、`verify`、`switch`、`resume`、`graph`、`watch`、`ui`、`models`、`selftest`、`evolve`。
+- **禁用数据面子操作**：`board apply`、`verdict compare`；不得用 v1 的批次 `wait` / `status` 访问其它任务。上列数据面是完整许可名单，未列的命令或变体不得调用。v3 的权限拒绝退出码为 `3`。
+
+用 `mention` 向同 run 的任务发定向消息，用 `wait --for mention` 等待事件。用 `note add` 记录普通进展，用 `note next` 交接已完成项、未完成项及下一条验证命令。用 `artifact add/list` 登记及查看交付证据，用 `verdict submit/show` 提交及查看判决。用 `board show` 读依赖和所有权，用 `status` 查当前运行；任务板写入及判决比对由主控完成。
+
+## 3. 五种队形端到端剧本
+
+以下为 `hflow v3` 已落地的标准命令（如远端旧节点仍停留在 v1，主控应先用 `hflow --help` 核对版本并按第 5 节执行，不得用 v1 同名命令替代 v3 数据面）。`*.json` 为主控编制的 `ExecutionSpec`；至少写明 `repoPath`、`title`、`description` 和适合该任务的 `verifyCommand`。`$N`、`$R` 是实际检查点 ID 和 run ID。
+
+### Race：赛马择优
+
+```bash
+hflow race --spec-file race.json
+```
+
+在 spec 写 `hypotheses`、`criteria` 和候选 `runners`。从同一基线启动异构候选，各写各自的 worktree。全部候选跑同一硬验收，先剔除失败项，再按共同标准核对差异、风险和代价；留下 `Best` 和淘汰理由，按需冻结获胜 SHA 再审计。
+
+### Relay：跨会话接力
+
+```bash
+hflow relay --spec-file relay.json
+hflow run --from-next "$N"
+```
+
+上一棒按简报用 `hflow note next` 发布检查点及验收证据；主控记录 `N`、核对基线与允许路径，再从新会话续跑。下一棒先验证检查点能重现，再执行未完成项。检查点冲突或已被消费时先查账本，避免重复派发。
+
+### Pair：两会话互评
+
+```bash
+hflow pair --spec-file pair.json
+```
+
+主控指定两个健康的异构 Runner；Driver 独占写范围，Navigator 只读。Driver 用 `hflow mention` 提醒 Navigator 检查具体变更和验收点；Navigator 在自己的会话用 `hflow wait --for mention` 接收并用 `hflow mention` 回传问题，Driver 用同一等待原语接收反馈。用 spec 的 `maxPairCycles` 和 `pairTimeoutSecs` 限制循环，超限或持续同错交主控决定。最后保留反馈及验证结果。
+
+### Decompose：契约桩与 DAG 分片
+
+```bash
+hflow decompose --spec-file decompose.json
+```
+
+主控先落盘可编译契约桩，跑通基线检查，再把独立任务、依赖和允许写路径落实到 `subtasks` 和 DAG 任务板。按依赖放行就绪任务，最多 **16 路** 并发，写范围冲突则串行或隔离。Worker 查看 `hflow board show` 并登记产物。主控核验路径和接口、整合产物并跑全量验收。
+
+### Audit：冻结 SHA 独立盲审
+
+```bash
+hflow audit --spec-file audit.json
+```
+
+在 spec 的 `targetSha` 写完整提交 SHA。每路异构审计员读同一冻结快照，提交之前不看其它审计员结论，不修改被审工作树。用 `hflow verdict submit` 交判决、定位证据与验证结果；主控用 `hflow verdict compare` 比对同一 SHA 的判决。存在阻断项或分歧就保留证据并返查；修复后按新 SHA 重验。
+
+### QA 与收尾
+
+主控先看 diff、允许路径和失败日志，再跑硬验收。按风险使用独立审计和有界返修，默认最多 10 轮；持续同错则重新评估 Runner 或队形，仍有阻断项就保留现场。验收通过后先生成收尾计划，核对目标分支、写范围、冲突、审批和待清理资源。
+
+```bash
+hflow closeout --run "$R"
+# 核对计划并获得执行授权后
+hflow closeout --run "$R" --apply
+```
+
+仅在显式 `--apply` 时落地；受保护分支按 PR 流程审批，未经授权不得提交、推送、合入或删除资源。基线变动、越界、冲突或验收失效时重新计划。保留 run 证据，只清理本次 run 拥有的资源，最终核对状态及验收结果。
+
+## 4. 三组 Runner、自适应模型栈与健康准入
+
+| 档位 | Runner | 适用 |
+| --- | --- | --- |
+| 高难攻坚 | `codex`、`claude`、`agy`、`cursor-high` | 核心状态机、架构设计、疑难故障及高风险审计 |
+| 中坚主力 | `mid`（`grok` / `cursor-mid`）、`cursor-sonnet` | 独立 Feature、集成接线、一般 Review |
+| 轻量快跑 | `omp`、`omp-glm`、`cursor-low`、`cursor-glm` | 单测、文档、样板与胶水层 |
+
+逻辑槽位到具体模型 ID 的实时映射以本机自适应模型栈为准，不在文档中硬编码模型版本号：
+
+- **模型栈查询与维护**：用 `hflow models show` 查看全部槽位实时解析与可靠度，用 `hflow models refresh` 并行刷新各 CLI 发现目录，用 `hflow models pin <slot> <model_id>` / `unpin <slot>` 固定或释放槽位，用 `hflow models stats` 查看滚动成功/验收统计，用 `hflow models doctor` 检查异构覆盖与降级状态。
+- **健康准入与异构**：派发前用 `hflow doctor`（或 `hflow doctor --json`）检查 CLI、参数兼容性、登录和模型可用性。按主机过滤探针失败或退避中的 Runner，再按配额和负载选池。缺 Key、限流或持续网络错误要避开同一故障域；赛马及盲审应保留异构性，不能用别名冒充不同族。两个中坚池都健康时，`mid` 尽量 1:1；单侧经验降级或不可用时自动偏向健康侧，恢复后再均衡。
+- **阶梯自检与自进化（L0–L3）**：用 `hflow selftest --tier l0|l1|l2|l3|all-offline|all` 运行契约单测、离线沙箱闭环、实时 CLI 探针与故障审计；遇参数漂移、模型退役或卡死事件时，用 `hflow evolve status` / `recommend` 审查脱敏事件，用 `hflow evolve apply` 做本机安全自愈（刷新目录、复测 L2、清理恢复的健康状态），或用 `hflow evolve export-fixture --id <id>` 导出通过严格隐私门禁的 L0 回归 fixture。
+
+使用显式 Cursor 模型档位，避免 `auto`、`default` 与 `composer*`。统一版 Grok Build 的 `cursor-agent` 由兼容探针自动识别，匹配其启动参数；不要手工照搬旧 Cursor 参数（如 `--add-dir`）。
+
+## 5. 手工 `spawn`：v1 兼容闭环
+
+以下是主控的 legacy 批次操作。先写好 `api.md`（目标、契约、允许路径与验收），以实际测试命令替换示例。工作树改动重叠时用 `--isolation worktree`；只有经核对后需带入未提交基线时才加 `--copy-dirty`。批次上限 16 路，用重复的 `-j` 和 `-p` 分配任务与路径。
+
+```bash
+hflow doctor
+hflow spawn --isolation shared --view auto --wait --verify 'python3 -m unittest discover -s tests' \
+  -j api mid ./api.md -p api src/api
+hflow status
+hflow tail --batch "$B" -j api -n 40
+hflow wait --batch "$B" -j api
+```
+
+`$B` 为派发得到的批次 ID。后台等待的首轮 `NotificationTimeoutSeconds` 设为 **45–60 秒**，不要盲等 600 秒。启动 Fail-Fast 早返即处理；登录阻塞时提醒用户恢复登录后单路 `retry ... same`，缺 Key、持续连接失败或限流时换健康 Runner（中坚池健康对端可用 `alt`）。保留健康及已完成任务，仅重跑受影响任务。
+
+```bash
+hflow retry --batch "$B" --wait -j api alt
+hflow fix --batch "$B" --wait -j api ./fix-api.md
+```
+
+先核对 `OUT-OF-SCOPE`、实际 diff 和验收结果，失败才返修。v1 没有 v3 的收尾计划保护；先人工列出合入与清理范围，经确认后 `worktree` 批次用 `hflow merge --batch "$B" --cleanup`；`shared` 批次用 `hflow close --batch "$B"`。最后用 `hflow status` 核对是否还有本批次残留的终端、Tab 或工作树，并在目标工作区重跑验收。
+
+## 6. 只读进度图
+
+`hflow` 启动 run 或 v1 批次时自动发布只读快照。在 Herdr 内运行会在后台准备原生 `Herdr Flow` Mod Tab，保留当前焦点。启动时加 `--no-viz` 或设置 `HFLOW_VIZ=0` 可关闭自动发布和开窗。
+
+主控可用 `hflow graph` 导出快照、`hflow watch` 在终端观察，或用 `hflow ui` 打开本机网页。用 `--run`、`--batch` 或 `--repo` 选择范围。多 Wave 由主控按 Skill 编排，传递冻结的 `--target-sha`、`--from-next`、`--mainline-verdict`，图谱会按 SHA、Next、Verdict 自动串起 Pipe，无需 `--pipe` 参数。
+
+## 7. Fleet、独立仓发布与 OPC OS
+
+- **探测与放置**：主控用 `hflow nodes` 查看本机及纳管 SSH 节点的在线状态、负载和 Runner，用 `hflow run --spec-file job.json --host auto` 选健康节点；也可显式传 `--host local` 或已纳管的 SSH 别名。本机用 Herdr，远端用 SSH + tmux。只向用户授权的主机派发。
+- **分支交换**：可通过 `HFLOW_GIT_HUB_HOST` / `HFLOW_GIT_HUB_BASE`（或 `~/.herdr/hflow/config.json`）配置集中式裸仓 Git Hub。未配置或 Hub 不可达时，仅在该操作支持且用户允许的情况下回退 `origin`，核对要同步的分支与 SHA。任何向远端推送都使用已获授权的目标。
+- **独立发布**：本仓库是代码与文档的发布源。用仓库当前的构建入口运行测试、打包并原子安装单文件 `~/.local/bin/hflow`，同步 Skill、规则与 Herdr Mod；确认目标列表和二进制版本后由主控执行 `hflow sync-nodes`，逐台核对结果，保留未更新节点清单。
+- **OPC OS**：与终端共享 `ExecutionSpec` 及事件协议。支持该接口的构建用 `hflow run --spec-file job.json --json-events`，消费者按 NDJSON 逐行解析并记录终态及退出码。v3 扩展可选，保留 v2 字段读取兼容（如 `repoPath`、`verifyCommand`、`qaPolicy`、`closeoutPolicy`）。迁移旧 spec 前审查其自动合并策略，主控仍遵守计划优先与显式落地规则。

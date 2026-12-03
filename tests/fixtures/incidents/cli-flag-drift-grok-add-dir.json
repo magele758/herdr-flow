@@ -1,0 +1,14 @@
+{
+  "binary": "grok",
+  "category": "cli_flag_drift",
+  "cli_version": "1.0.92",
+  "excerpt_redacted": "Error: additionalDirectories is not supported in cwd-only mode (unknown option '--add-dir')",
+  "expected_category": "cli_flag_drift",
+  "expected_detector": "detect_fatal_startup_error",
+  "expected_domain": "cli_compat",
+  "expected_runtime_domain": "cli_compat",
+  "fingerprint": "grok-add-dir-drift",
+  "incident_id": "inc-seed-grok-add-dir",
+  "runner_id": "grok",
+  "schema_version": 1
+}

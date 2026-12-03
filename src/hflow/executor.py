@@ -1,0 +1,686 @@
+"""Production worker execution through Herdr, headless runners and SSH/tmux."""
+
+from __future__ import annotations
+
+import json
+import os
+from pathlib import Path
+import re
+import shlex
+import shutil
+import signal
+import subprocess
+import tempfile
+import threading
+import time
+from dataclasses import replace
+from typing import Any
+
+from . import memory as memory_ops, v1_driver
+from .comms import EventComms
+from .contracts import (
+    AuditVerdict, ENV_HFLOW_LEDGER_DB, ExecutionSpec, FleetNode, VerifyResult,
+    WorkerIdentity, new_id,
+)
+from .fleet import GitBranchHub, RemoteTmuxExecutor, select_node
+from .formations import WorkerTask
+from .ledger import Ledger
+from .memory import SharedMemory
+from .qa_closeout import runner_family
+from .resources import ResourceManager
+
+
+def _git(work_dir: str, *args: str) -> subprocess.CompletedProcess[str]:
+    return subprocess.run(
+        ["git", "-C", work_dir, *args], capture_output=True, text=True, timeout=120,
+    )
+
+
+def _git_output(work_dir: str, *args: str) -> str:
+    result = _git(work_dir, *args)
+    if result.returncode:
+        raise RuntimeError(result.stderr.strip() or f"git {args[0]} failed")
+    return result.stdout.strip()
+
+
+def _require_ok(result: dict, operation: str) -> None:
+    if result.get("ok") is not True:
+        raise RuntimeError(f"{operation}: {result.get('error') or 'failed'}")
+
+
+class HerdrFleetWorkerExecutor:
+    """Execute worker attempts and keep ownership of their ephemeral resources."""
+
+    def __init__(
+        self,
+        spec: ExecutionSpec,
+        *,
+        ledger: Ledger | None = None,
+        comms: EventComms | None = None,
+        memory: SharedMemory | None = None,
+        resources: ResourceManager | None = None,
+        fleet_nodes: list[FleetNode] | None = None,
+        isolation: str | None = None,
+        view: str = "auto",
+    ):
+        self.spec = spec
+        self.ledger = ledger or Ledger()
+        self.comms = comms or EventComms(self.ledger)
+        self.memory = memory or SharedMemory(self.ledger, self.comms)
+        self.resources = resources or ResourceManager(self.ledger)
+        self.fleet_nodes = fleet_nodes or []
+        self.isolation = isolation or spec.isolation
+        self.view = view
+        self.temp_dirs: list[str] = []
+        self.git_hub = GitBranchHub(spec.fleet.git_hub_host, spec.fleet.git_hub_base)
+        self.remote_tmux = RemoteTmuxExecutor()
+        self._workers: list[dict] = []
+        self._worktrees: dict[str, str] = {}
+        self._worktree_meta: dict[str, tuple[str, str, str]] = {}
+        self._groups: dict[tuple[str, str], dict] = {}
+        self._lock = threading.RLock()
+        self._ui_lock = threading.RLock()
+
+    def _temp_dir(self) -> Path:
+        path = Path(tempfile.mkdtemp(prefix="hflow-")).resolve()
+        with self._lock:
+            self.temp_dirs.append(str(path))
+        return path
+
+    @property
+    def supports_persistent_navigator(self) -> bool:
+        return bool(os.environ.get("HC_TERMINAL_ID"))
+
+    def _identity(self, task: WorkerTask) -> WorkerIdentity:
+        return WorkerIdentity(
+            is_worker=True, run_id=task.run_id or self.spec.run_id or "",
+            task_id=task.task_id or self.spec.task_id,
+            attempt_id=task.attempt_id or new_id("attempt"),
+            actor=task.name, role=task.role,
+        )
+
+    def _worker_env(self, identity: WorkerIdentity) -> dict[str, str]:
+        return {
+            **identity.to_env_dict(),
+            ENV_HFLOW_LEDGER_DB: str(self.ledger.db_path.resolve()),
+        }
+
+    def _prompt(self, task: WorkerTask) -> str:
+        lines = [
+            f"Task: {self.spec.title} / {task.name}",
+            f"Role: {task.role}",
+            task.description or self.spec.description,
+        ]
+        if task.paths:
+            lines.append("Allowed paths: " + ", ".join(task.paths))
+        if task.hypothesis:
+            lines.append(f"Hypothesis: {task.hypothesis}")
+        if task.checkpoint:
+            lines.append("Continuation checkpoint:\n" + json.dumps(task.checkpoint, ensure_ascii=False))
+        if task.readonly:
+            lines.append("Inspect and report only. Keep all repository files unchanged.")
+        if task.feedback_text or task.defects:
+            lines.extend([task.feedback_text, *task.defects])
+        return "\n\n".join(lines)
+
+    def spawn_worker(self, task: WorkerTask) -> dict[str, Any]:
+        node = task.node
+        preferred = self.spec.fleet.target_host
+        if node is None and not task.readonly and preferred not in ("auto", "local"):
+            node = select_node(self.fleet_nodes, preferred_host=preferred)
+            if node is None:
+                raise RuntimeError(f"Execution node unavailable: {preferred}")
+        identity = self._identity(task)
+        extra_env = self._worker_env(identity)
+        remote = node is not None and not node.is_local
+        handle = {
+            "task": task, "identity": identity, "branch": task.branch,
+            "work_dir": str(Path(task.work_dir).resolve()), "round": max(1, task.round_idx),
+            "host": node.host_alias if node is not None else "local", "remote": remote,
+            "ok": True,
+        }
+        with self._lock:
+            self._workers.append(handle)
+        prompt = self._prompt(task)
+        if remote:
+            self._spawn_remote(handle, prompt, extra_env)
+        elif caller := os.environ.get("HC_TERMINAL_ID"):
+            self._spawn_herdr(handle, prompt, extra_env, caller)
+        else:
+            if not task.readonly and task.branch:
+                prompt += "\n\nFinish by committing your changes to the current task branch."
+            command = self.resources.build_headless_cmd(task.runner, prompt, readonly=task.readonly)
+            handle["proc"] = subprocess.Popen(
+                command, cwd=handle["work_dir"], env={**os.environ, **extra_env},
+                stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                text=True, errors="replace", start_new_session=True,
+            )
+        return handle
+
+    def _spawn_herdr(self, handle: dict, prompt: str, extra_env: dict[str, str], caller: str) -> None:
+        task = handle["task"]
+        identity = handle["identity"]
+        batch_dir = self._temp_dir()
+        safe_name = re.sub(r"[^a-zA-Z0-9_-]", "-", task.name).strip("-") or "worker"
+        ready = batch_dir / f"ready-{safe_name}-r{handle['round']}"
+        prompt_file = batch_dir / "prompt.md"
+        prompt_file.write_text(prompt, encoding="utf-8")
+        isolation = self.isolation
+        if isolation == "auto":
+            isolation = "worktree" if task.branch else "shared"
+        if task.readonly:
+            isolation = "shared"
+        handle.update(
+            name=safe_name, runner=task.runner, worktree=handle["work_dir"],
+            owned_paths=task.paths, prompt_file=str(prompt_file), batch_dir=batch_dir,
+            ready_file=ready,
+        )
+        handle.update(v1_driver.launch_hc_worker(
+            handle, new_id("batch"), batch_dir, prompt, ready, isolation, extra_env=extra_env,
+        ))
+        with self._lock:
+            group = self._groups.setdefault((identity.run_id, task.role), {
+                "view": "split" if self.view == "auto" else self.view,
+                "caller_terminal": caller, "workers": [],
+            })
+            workers = group["workers"]
+            workers.append(handle)
+            # Keep the group out of the worker record to avoid a recursive handle.
+            v1_driver.place_worker_windows(group, [handle], is_retry=len(workers) > 1)
+
+    def _spawn_remote(self, handle: dict, prompt: str, extra_env: dict[str, str]) -> None:
+        task, identity = handle["task"], handle["identity"]
+        work = handle["work_dir"]
+        if work not in self._worktrees and not task.readonly:
+            raise RuntimeError("Remote workers require a local task worktree created by this executor")
+        repo = str(Path(self.spec.repo_path).resolve())
+        base_sha = task.base_sha or memory_ops.freeze_git_snapshot(repo, work)
+        base_sha = _git_output(repo, "rev-parse", "--verify", "--end-of-options", f"{base_sha}^{{commit}}")
+        slug = self.git_hub.repo_slug(repo)
+        # Each launch owns a unique Git namespace and remote worktree.
+        namespace = new_id("run-attempt")
+        name = "worker"
+        base = self.git_hub.push_base_branch(repo, slug, namespace, base_sha=base_sha)
+        _require_ok(base, "Push remote baseline")
+        endpoint = base["endpoint"]
+        handle.update(remote_namespace=namespace, remote_slug=slug, base_branch=base["branch"], remote_url=endpoint)
+        clone_url = _git_output(repo, "remote", "get-url", "origin") if endpoint == "origin" else endpoint
+        remote_work = self.git_hub.prepare_remote_worktree(
+            handle["host"], clone_url, slug, namespace, name, base["branch"], base_sha=base_sha,
+        )
+        _require_ok(remote_work, "Prepare remote worktree")
+        remote_dir = remote_work["work_dir"]
+        remote_branch = remote_work["branch"]
+        session = f"hf-{namespace}"
+        if not task.readonly:
+            prompt += "\n\nFinish by committing your changes on the current branch. The coordinator handles the push."
+        argv = self.resources.build_headless_cmd(task.runner, prompt, readonly=task.readonly)
+        command = shlex.join(["env", *(f"{key}={value}" for key, value in extra_env.items()), *argv])
+        push = ""
+        if not task.readonly:
+            push = (
+                'test -z "$(git status --porcelain)" && '
+                + shlex.join(["git", "push", "--", clone_url, f"HEAD:refs/heads/{remote_branch}"])
+            )
+        handle.update(session_name=session, remote_branch=remote_branch)
+        launch = self.remote_tmux.spawn(
+            handle["host"], session, remote_dir, command, f"{remote_dir}/ready",
+            attempt_id=identity.attempt_id, push_command=push,
+        )
+        _require_ok(launch, "Launch remote worker")
+        handle["ready_file"] = launch["ready_file"]
+
+    def _record_headless_incident(
+        self,
+        handle: dict,
+        text: str,
+        *,
+        source: str = "headless_exit",
+        failure_domain: str = "",
+    ) -> None:
+        try:
+            from . import selftest
+            task = handle["task"]
+            profile = self.resources._profile(task.runner) if self.resources is not None else None
+            selftest.record_incident(
+                self.ledger,
+                text=text,
+                runner_id=task.runner,
+                binary=profile.binary if profile is not None else "",
+                model_id=profile.model_id if profile is not None else "",
+                host_id=str(handle.get("host") or "local"),
+                run_id=task.run_id or self.spec.run_id or "",
+                formation=self.spec.formation,
+                source=source,
+                failure_domain=failure_domain,
+            )
+        except Exception:
+            pass
+
+    def wait_worker(self, handle: dict) -> dict:
+        if "result" in handle:
+            return handle["result"]
+        timeout = max(1, self.spec.qa_policy.max_duration_secs)
+        try:
+            if handle["remote"]:
+                details = self._wait_remote(handle, timeout)
+            elif handle.get("tid"):
+                status, _ = v1_driver.wait_single_worker(
+                    handle, handle["batch_dir"], time.time() + timeout,
+                    auto_trust=True, auto_nudge=True,
+                )
+                details = {"ok": status == "READY", "status": status}
+            else:
+                proc = handle["proc"]
+                try:
+                    stdout, stderr = proc.communicate(timeout=timeout)
+                except subprocess.TimeoutExpired:
+                    self._stop_process(proc)
+                    self._record_headless_incident(
+                        handle,
+                        f"Headless worker timed out after {timeout}s",
+                        source="headless_timeout",
+                        failure_domain="probe_timeout",
+                    )
+                    raise
+                ok = proc.returncode == 0
+                if not ok:
+                    self._record_headless_incident(
+                        handle,
+                        (stderr or stdout or f"Headless worker exited {proc.returncode}")[-2000:],
+                        source="headless_exit",
+                    )
+                details = {
+                    "ok": ok, "status": "READY" if ok else f"EXITED({proc.returncode})",
+                    "output_tail": (stdout or stderr)[-4000:],
+                }
+            if details["ok"] and not details.get("subject_sha"):
+                head = _git(handle["work_dir"], "rev-parse", "--verify", "HEAD")
+                if head.returncode == 0:
+                    details["subject_sha"] = head.stdout.strip()
+        except subprocess.TimeoutExpired:
+            details = {"ok": False, "status": "TIMEOUT"}
+        except (RuntimeError, OSError) as exc:
+            details = {"ok": False, "status": "FAILED", "error": str(exc)}
+        result = {
+            "done": details["ok"], "branch": handle["branch"],
+            "work_dir": handle["work_dir"], **details,
+        }
+        handle["result"] = result
+        return result
+
+    def _wait_remote(self, handle: dict, timeout: int) -> dict:
+        deadline = time.monotonic() + timeout
+        attempt_id = handle["identity"].attempt_id
+        while True:
+            outcome = self.remote_tmux.poll(
+                handle["host"], handle["session_name"], handle["ready_file"], attempt_id=attempt_id,
+            )
+            if outcome.get("ok") is True:
+                break
+            if outcome["status"] not in ("running", "ssh_unreachable"):
+                return {"ok": False, "status": "FAILED", "error": outcome.get("error", "")}
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                return {"ok": False, "status": "TIMEOUT", "error": outcome.get("error", "")}
+            time.sleep(min(1, remaining))
+
+        if handle["task"].readonly:
+            return {"ok": True, "status": "READY"}
+        repo = str(Path(self.spec.repo_path).resolve())
+        fetched = self.git_hub.fetch_worker_branch(
+            repo, handle["remote_url"], handle["remote_branch"], attempt_id=attempt_id,
+        )
+        _require_ok(fetched, "Fetch remote delivery")
+        handle["fetched_ref"] = fetched["ref"]
+        before = _git_output(handle["work_dir"], "rev-parse", "--verify", "HEAD")
+        if _git(repo, "merge-base", "--is-ancestor", before, fetched["ref"]).returncode:
+            raise RuntimeError("Remote delivery does not descend from the local task HEAD")
+        imported = self.git_hub.import_fetched_ref(
+            handle["work_dir"], fetched["ref"], target_branch=handle["branch"],
+        )
+        _require_ok(imported, "Import remote delivery")
+        return {"ok": True, "status": "READY", "subject_sha": imported["sha"]}
+
+    def send_message(self, handle: dict, text: str) -> bool:
+        if handle["remote"]:
+            return self.remote_tmux.send(handle["host"], handle["session_name"], text)
+        if tid := handle.get("tid"):
+            is_review = handle["task"].role == "navigator"
+            if is_review:
+                round_idx = handle["round"] + 1
+                ready = handle["batch_dir"] / f"ready-{handle['name']}-r{round_idx}"
+                verdict = handle["batch_dir"] / f"verdict-r{round_idx}.json"
+                text += (
+                    f"\nWrite the verdict JSON to {shlex.quote(str(verdict))} outside the repository, "
+                    f"publish it with hflow verdict submit --file {shlex.quote(str(verdict))}, "
+                    f"then run touch {shlex.quote(str(ready))}."
+                )
+            try:
+                proc = subprocess.run(
+                    [v1_driver.hc_bin(), "send", "--if", "idle", tid, text],
+                    capture_output=True, timeout=5,
+                )
+                if proc.returncode != 0:
+                    return False
+                if is_review:
+                    handle.update(round=round_idx, ready_file=ready)
+                    handle.pop("result", None)
+                return True
+            except (OSError, subprocess.TimeoutExpired):
+                return False
+        return False
+
+    def send_fix(self, handle: dict, round_idx: int, defects: list[str], feedback_text: str) -> dict:
+        if handle.get("tid"):
+            ready = handle["batch_dir"] / f"ready-{handle['name']}-r{round_idx}"
+            ready.unlink(missing_ok=True)
+            text = "\n".join([feedback_text, *defects, f"Finish with: touch {shlex.quote(str(ready))}"])
+            if not self.send_message(handle, text):
+                raise RuntimeError("Could not send fix instructions to the idle Herdr worker")
+            handle.update(round=round_idx, ready_file=ready)
+            handle.pop("result", None)
+            return handle
+        if handle.get("proc") is not None:
+            self._stop_process(handle["proc"])
+        elif handle.get("session_name"):
+            self.remote_tmux.kill(handle["host"], handle["session_name"])
+        task = replace(
+            handle["task"], round_idx=round_idx, defects=defects, feedback_text=feedback_text,
+            attempt_id=handle["identity"].attempt_id, base_sha="",
+        )
+        return self.spawn_worker(task)
+
+    def create_worktree(self, repo_path: str, branch: str, *, source_dir: str, base_sha: str = "") -> str:
+        repo = str(Path(repo_path).resolve())
+        base = base_sha or memory_ops.freeze_git_snapshot(repo, source_dir)
+        return self._materialize(repo, branch, base)
+
+    def _materialize(self, repo: str, branch: str, base: str, *, audit: bool = False) -> str:
+        path = self._temp_dir() / "worktree"
+        with self._lock:
+            # materialize_worktree uses -B. Reserve the name without replacing anyone's ref.
+            _git_output(repo, "branch", "--", branch, base)
+            self._worktrees[str(path)] = repo
+            self._worktree_meta[str(path)] = (repo, branch, base)
+        try:
+            if audit:
+                return str(memory_ops.materialize_worktree(repo, branch, base, path, symlink_node_modules=False))
+            return str(memory_ops.materialize_worktree(repo, branch, base, path))
+        except Exception:
+            self._remove_worktree(str(path), repo)
+            _git(repo, "branch", "-D", "--", branch)
+            raise
+
+    def merge_branch(self, branch: str, work_dir: str) -> dict:
+        status = _git_output(work_dir, "status", "--porcelain")
+        if status:
+            return {"ok": False, "stderr": "Target worktree has uncommitted changes"}
+        ref = f"refs/heads/{branch.removeprefix('refs/heads/')}"
+        oid = _git_output(work_dir, "rev-parse", "--verify", "--end-of-options", f"{ref}^{{commit}}")
+        result = _git(work_dir, "merge", "--no-ff", "--no-edit", oid)
+        if result.returncode and _git(work_dir, "rev-parse", "--verify", "--quiet", "MERGE_HEAD").returncode == 0:
+            _git_output(work_dir, "merge", "--abort")
+        return {"ok": result.returncode == 0, "stderr": result.stderr.strip()}
+
+    def run_verify(self, command: str, work_dir: str, *, subject_sha: str = "") -> VerifyResult:
+        return self.resources.run_verification(command, work_dir, subject_sha=subject_sha)
+
+    def run_audit(
+        self, work_dir: str, runner: str, *, depth: str, subject_sha: str = "",
+        criteria: list[str] | None = None, readonly: bool = True,
+    ) -> AuditVerdict:
+        repo = str(Path(self.spec.repo_path).resolve())
+        branch = f"hf-audit-{new_id()}"
+        audit_dir = ""
+        context = {
+            "auditor_runner": runner, "model_family": runner_family(runner),
+            "verify_passed": True, "subject_sha": subject_sha,
+            "run_id": self.spec.run_id or "", "task_id": self.spec.task_id,
+        }
+        try:
+            base = subject_sha or memory_ops.freeze_git_snapshot(repo, work_dir)
+            audit_dir = self._materialize(repo, branch, base, audit=True)
+            context["subject_sha"] = _git_output(audit_dir, "rev-parse", "--verify", "HEAD")
+            prompt = (
+                f"Audit the frozen repository at {context['subject_sha']} ({depth}).\n"
+                f"Task: {self.spec.title}\n{self.spec.description}\n"
+                "Inspect the subject commit and compare it with its baseline using Git history.\n"
+                f"Criteria: {json.dumps(criteria or self.spec.criteria, ensure_ascii=False)}\n"
+                "Inspect the repository without making changes. Return only a JSON object with "
+                "boolean fields passed and decision (both equal), summary, defects and evidence_refs."
+            )
+            identity = WorkerIdentity(
+                True, self.spec.run_id or "", self.spec.task_id, new_id("audit"), runner, "auditor",
+            )
+            command = self.resources.build_headless_cmd(runner, prompt, readonly=True)
+            proc = subprocess.run(
+                command, cwd=audit_dir, capture_output=True, text=True, errors="replace",
+                env={**os.environ, **self._worker_env(identity)},
+                timeout=max(1, min(600, self.spec.qa_policy.max_duration_secs)),
+            )
+            if proc.returncode:
+                err_msg = (proc.stderr or proc.stdout)[-1200:] or f"Auditor exited {proc.returncode}"
+                try:
+                    from . import selftest
+                    profile = self.resources._profile(runner) if self.resources is not None else None
+                    selftest.record_incident(
+                        self.ledger,
+                        text=err_msg,
+                        runner_id=runner,
+                        binary=profile.binary if profile is not None else "",
+                        model_id=profile.model_id if profile is not None else "",
+                        run_id=self.spec.run_id or "",
+                        formation=self.spec.formation,
+                        source="headless_audit",
+                    )
+                except Exception:
+                    pass
+                raise RuntimeError(err_msg)
+            return memory_ops.parse_strict_verdict_json(self._audit_text(proc.stdout), **context)
+        except subprocess.TimeoutExpired as exc:
+            try:
+                from . import selftest
+                profile = self.resources._profile(runner) if self.resources is not None else None
+                selftest.record_incident(
+                    self.ledger,
+                    text=f"Headless auditor timed out: {exc}",
+                    runner_id=runner,
+                    binary=profile.binary if profile is not None else "",
+                    model_id=profile.model_id if profile is not None else "",
+                    run_id=self.spec.run_id or "",
+                    formation=self.spec.formation,
+                    source="headless_audit",
+                    failure_domain="probe_timeout",
+                )
+            except Exception:
+                pass
+            return AuditVerdict(passed=False, decision="inconclusive", summary=str(exc), **context)
+        except (OSError, RuntimeError, ValueError) as exc:
+            return AuditVerdict(passed=False, decision="inconclusive", summary=str(exc), **context)
+        finally:
+            if audit_dir:
+                self._remove_worktree(audit_dir, repo)
+                _git_output(repo, "branch", "-D", "--", branch)
+
+    @staticmethod
+    def _audit_text(stdout: str) -> str:
+        # Codex --json emits JSON Lines, with the final assistant text in an agent_message item.
+        messages = []
+        for line in stdout.splitlines():
+            try:
+                event = json.loads(line)
+            except ValueError:
+                continue
+            if not isinstance(event, dict) or event.get("type") != "item.completed":
+                continue
+            item = event.get("item")
+            if isinstance(item, dict) and item.get("type") == "agent_message" and isinstance(item.get("text"), str):
+                messages.append(item["text"])
+        return messages[-1] if messages else stdout
+
+    def read_checkpoint(self, path: str) -> dict | None:
+        try:
+            data = json.loads(Path(path).read_text(encoding="utf-8"))
+        except (FileNotFoundError, ValueError):
+            return None
+        return data if isinstance(data, dict) else None
+
+    def write_checkpoint(self, path: str, checkpoint: dict) -> None:
+        target = Path(path)
+        target.parent.mkdir(parents=True, exist_ok=True)
+        with tempfile.NamedTemporaryFile(
+            mode="w", dir=target.parent, encoding="utf-8", prefix=".hflow-", delete=False,
+        ) as file:
+            staged = Path(file.name)
+            try:
+                json.dump(checkpoint, file, ensure_ascii=False, indent=2)
+                file.write("\n")
+                file.close()
+                staged.replace(target)
+            finally:
+                staged.unlink(missing_ok=True)
+
+    @staticmethod
+    def _stop_process(proc: subprocess.Popen) -> None:
+        if proc.poll() is None:
+            try:
+                os.killpg(proc.pid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+        proc.communicate()
+
+    def _remove_worktree(self, path: str, repo: str) -> None:
+        if path in self._worktrees:
+            registered = _git_output(repo, "worktree", "list", "--porcelain", "-z").split("\0")
+            if f"worktree {path}" in registered:
+                _git_output(repo, "worktree", "remove", "--force", "--", path)
+            self._worktrees.pop(path, None)
+            self._worktree_meta.pop(path, None)
+
+    def _is_unmodified_worktree(self, path: str, base_sha: str) -> bool:
+        if not base_sha or not Path(path).is_dir():
+            return False
+        head = _git(path, "rev-parse", "--verify", "HEAD")
+        if head.returncode != 0 or head.stdout.strip() != base_sha:
+            return False
+        status = _git(path, "status", "--porcelain")
+        return status.returncode == 0 and not status.stdout.strip()
+
+    def _prune_empty_worktree(self, path: str) -> None:
+        with self._lock:
+            meta = self._worktree_meta.get(path)
+        if meta is None:
+            return
+        repo, branch, base_sha = meta
+        if not self._is_unmodified_worktree(path, base_sha):
+            return
+        self._remove_worktree(path, repo)
+        if branch and branch.startswith(("hf-", "opc/")):
+            _git(repo, "branch", "-D", "--", branch)
+
+    def _cleanup_temp_dirs(self) -> list[str]:
+        errors = []
+        with self._lock:
+            candidates = list(self.temp_dirs)
+        for directory in candidates:
+            with self._lock:
+                still_worktree = any(Path(path).is_relative_to(directory) for path in self._worktrees)
+                still_worker = any(
+                    handle.get("batch_dir") is not None and Path(handle["batch_dir"]).resolve() == Path(directory).resolve()
+                    for handle in self._workers
+                )
+            if still_worktree or still_worker:
+                continue
+            try:
+                if Path(directory).exists():
+                    shutil.rmtree(directory)
+                with self._lock:
+                    if directory in self.temp_dirs:
+                        self.temp_dirs.remove(directory)
+            except OSError as exc:
+                errors.append(str(exc))
+        return errors
+
+    def _cleanup_worker(self, handle: dict) -> None:
+        if handle.get("tid"):
+            identity, task = handle["identity"], handle["task"]
+            group = self._groups.get((identity.run_id, task.role), {})
+            with self._ui_lock:
+                v1_driver.close_worker_window_and_terminal(group, handle)
+            with self._lock:
+                workers = group.get("workers")
+                if isinstance(workers, list) and handle in workers:
+                    workers.remove(handle)
+        if handle.get("proc") is not None:
+            self._stop_process(handle["proc"])
+        if namespace := handle.get("remote_namespace"):
+            if session := handle.get("session_name"):
+                self.remote_tmux.kill(handle["host"], session)
+            if ref := handle.get("fetched_ref"):
+                _git_output(self.spec.repo_path, "update-ref", "-d", ref)
+            repo = self.spec.repo_path
+            if handle["remote_url"] == "origin":
+                for branch in (handle["base_branch"], handle.get("remote_branch")):
+                    if branch and _git_output(repo, "ls-remote", "--heads", "origin", f"refs/heads/{branch}"):
+                        _git_output(repo, "push", "origin", f":refs/heads/{branch}")
+            cleaned = self.git_hub.cleanup_task_branches(
+                handle["remote_slug"], namespace, [(handle["host"], "worker")],
+            )
+            if not cleaned["ok"]:
+                raise RuntimeError("; ".join(cleaned["errors"]))
+
+    def cleanup_worker(self, handle: dict, *, prune_empty_worktree: bool = False) -> dict:
+        """Close a single spawned worker's terminal/pane/process without touching preserved worktrees."""
+        errors = []
+        with self._lock:
+            tracked = handle in self._workers
+            if tracked:
+                self._workers.remove(handle)
+        if tracked:
+            try:
+                self._cleanup_worker(handle)
+            except (OSError, RuntimeError, subprocess.SubprocessError) as exc:
+                errors.append(str(exc))
+        if prune_empty_worktree and handle.get("work_dir"):
+            try:
+                self._prune_empty_worktree(str(handle["work_dir"]))
+            except (OSError, RuntimeError, subprocess.SubprocessError) as exc:
+                errors.append(str(exc))
+        errors.extend(self._cleanup_temp_dirs())
+        return {"ok": not errors, "errors": errors}
+
+    def cleanup_workers(self, *, prune_empty_worktrees: bool = False) -> dict:
+        """Close all live worker terminals/panes/processes while preserving worktrees with commits/edits."""
+        errors = []
+        with self._lock:
+            handles = list(reversed(self._workers))
+            self._workers.clear()
+        for handle in handles:
+            try:
+                self._cleanup_worker(handle)
+            except (OSError, RuntimeError, subprocess.SubprocessError) as exc:
+                errors.append(str(exc))
+        if prune_empty_worktrees:
+            with self._lock:
+                paths = list(self._worktrees.keys())
+            for path in paths:
+                try:
+                    self._prune_empty_worktree(path)
+                except (OSError, RuntimeError, subprocess.SubprocessError) as exc:
+                    errors.append(str(exc))
+        errors.extend(self._cleanup_temp_dirs())
+        return {"ok": not errors, "errors": errors}
+
+    def cleanup(self) -> dict:
+        worker_cleanup = self.cleanup_workers(prune_empty_worktrees=False)
+        errors = list(worker_cleanup.get("errors") or [])
+        with self._lock:
+            worktrees = list(self._worktrees.items())
+        for path, repo in worktrees:
+            try:
+                self._remove_worktree(path, repo)
+            except (OSError, RuntimeError, subprocess.SubprocessError) as exc:
+                errors.append(str(exc))
+        errors.extend(self._cleanup_temp_dirs())
+        return {"ok": not errors, "errors": errors}

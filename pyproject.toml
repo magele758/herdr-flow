@@ -1,0 +1,16 @@
+[project]
+name = "herdr-flow"
+version = "3.0.0"
+description = "Zero-dependency multi-agent orchestration substrate with 5 execution formations (race, relay, pair, decompose, audit) and real-time Pipe/DAG visualization"
+readme = "README.md"
+license = { file = "LICENSE" }
+requires-python = ">=3.10"
+keywords = ["ai-agents", "multi-agent", "orchestration", "herdr", "dag", "cli", "tui"]
+
+[project.urls]
+Homepage = "https://github.com/magele758/herdr-flow"
+Repository = "https://github.com/magele758/herdr-flow"
+
+[tool.pytest.ini_options]
+pythonpath = ["src"]
+testpaths = ["tests"]

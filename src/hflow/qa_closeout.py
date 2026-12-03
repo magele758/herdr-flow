@@ -1,0 +1,667 @@
+"""Risk-based QA and Git closeout for hflow v2."""
+
+from __future__ import annotations
+
+import hashlib
+from pathlib import Path
+import re
+import shutil
+import subprocess
+import time
+from typing import Any
+
+try:
+    from .contracts import (
+        VERIFY_STATUSES, VERDICT_DECISIONS, AuditVerdict, CloseoutResult, EventEmitter,
+        ExecutionSpec, VerifyResult,
+    )
+    from .model_stack import detect_model_family
+except ImportError:
+    from contracts import (
+        VERIFY_STATUSES, VERDICT_DECISIONS, AuditVerdict, CloseoutResult, EventEmitter,
+        ExecutionSpec, VerifyResult,
+    )
+    from model_stack import detect_model_family
+
+
+HETEROGENEOUS_AUDIT_PAIRS = {
+    "codex": "claude",
+    "claude": "codex",
+    "grok": "agy",
+    "cursor-mid": "claude",
+    "cursor-low": "claude",
+    "cursor-high": "codex",
+    "cursor-sonnet": "codex",
+    "cursor-glm": "grok",
+    "agy": "codex",
+    "omp": "codex",
+    "omp-glm": "grok",
+    "glm-5.3": "grok",
+}
+
+_FIX_ALTERNATIVES = {"grok": "cursor-mid", "cursor-mid": "grok",
+                     "codex": "claude", "claude": "codex"}
+
+
+def runner_family(runner: str) -> str:
+    raw = (runner or "").strip()
+    name, _, model = raw.lower().partition(":")
+    if model:
+        family = detect_model_family(raw.partition(":")[2])
+        if family != "unknown":
+            return family
+        return model.split("/")[-1]
+    if name in {"omp", "cursor-mid", "cursor-low", "cursor", "cursor-agent", "grok-cli",
+                "mid", "mid-auto", "grok-auto", "grok-balance", "grok-mid"}:
+        return "grok"
+    if name in {"cursor-high", "cursor-sonnet", "cursor-opus", "opus", "sonnet"}:
+        return "claude"
+    if name in {"cursor-glm", "omp-glm"} or name.startswith("glm"):
+        return "glm"
+    if name in {"codex", "agy"}:
+        return {"codex": "openai", "agy": "gemini"}[name]
+    detected = detect_model_family(raw)
+    return detected if detected != "unknown" else name
+
+
+def select_audit_runner(primary_runner: str, available: list[str] | None = None) -> str:
+    primary = primary_runner.lower()
+    family = runner_family(primary)
+    preferred = HETEROGENEOUS_AUDIT_PAIRS.get(primary)
+    if preferred is None:
+        preferred = {"openai": "claude", "claude": "codex", "gemini": "codex",
+                     "glm": "grok", "grok": "agy"}.get(family, "codex")
+    pool = available if available is not None else [preferred, *HETEROGENEOUS_AUDIT_PAIRS]
+    if preferred in pool and runner_family(preferred) != family:
+        return preferred
+    return next(
+        (runner for runner in pool if runner_family(runner) != family),
+        next((runner for runner in pool if runner.lower() != primary), primary_runner),
+    )
+
+
+_ANSI = re.compile(r"\x1b\[[0-?]*[ -/]*[@-~]")
+_TIMESTAMP = re.compile(
+    r"\b\d{4}-\d{2}-\d{2}(?:[T ]\d{2}:\d{2}:\d{2}(?:[.,]\d+)?(?:Z|[+-]\d{2}:?\d{2})?)?"
+    r"|\b\d{2}:\d{2}:\d{2}(?:[.,]\d+)?\b"
+)
+_PATH = re.compile(r"""(?<![\w:])(?:[A-Za-z]:[\\/]|[~.]?[\\/]|\.\.[\\/]|[\w.-]+[\\/])(?:[^\s"'<>|,;:()]+)""")
+_LOCATION = re.compile(r"(?i)\b(line|column)\s+\d+|:\d+(?::\d+)?\b|\(\d+,\s*\d+\)")
+_DURATION = re.compile(r"\b\d+(?:\.\d+)?\s*(?:ms|s|sec|seconds?)\b")
+_ERROR_LINE = re.compile(r"(?i)\b(?:\w*error|\w*exception|fail\w*|fatal|panic|defect)\b")
+
+
+def compute_error_fingerprint(text: str) -> str:
+    cleaned = _ANSI.sub("", text)
+    cleaned = _TIMESTAMP.sub("<time>", cleaned)
+    cleaned = _PATH.sub("<path>", cleaned)
+    cleaned = _LOCATION.sub(lambda match: (match[1] or "") + " <line>", cleaned)
+    cleaned = _DURATION.sub("<duration>", cleaned)
+    lines = [line.strip() for line in cleaned.splitlines() if line.strip()]
+    signature = " ".join(" ".join(line.lower().split())
+                         for line in (list(filter(_ERROR_LINE.search, lines)) or lines))
+    return hashlib.sha256(signature.encode("utf-8")).hexdigest()
+
+
+def next_escalation_action(
+    current_mode: str, primary_runner: str, consecutive_same_error: int, total_round: int,
+) -> dict | None:
+    if consecutive_same_error >= 4 or total_round in (4, 7):
+        next_mode = "pair" if current_mode in ("solo", "decompose", "relay") else "race"
+        reason = (f"Same error in {consecutive_same_error} consecutive rounds"
+                  if consecutive_same_error >= 4 else f"QA reached round {total_round}")
+        return {"action": "escalate_formation", "next_mode": next_mode, "reason": reason}
+    if consecutive_same_error == 2:
+        return {
+            "action": "switch_runner",
+            "next_runner": _FIX_ALTERNATIVES.get(primary_runner) or select_audit_runner(primary_runner),
+            "reason": "Same error in two consecutive rounds",
+        }
+    return None
+
+
+def _qa_risk(spec: ExecutionSpec) -> str:
+    # ExecutionSpec.from_dict synchronizes these fields. Direct construction can set either.
+    return spec.risk_tier if spec.qa_policy.risk_tier == "medium" else spec.qa_policy.risk_tier
+
+
+def _output_text(value: Any) -> str:
+    if isinstance(value, bytes):
+        return value.decode(errors="replace")
+    return "" if value is None else str(value)
+
+
+def _verify_result(result: Any) -> tuple[str, str]:
+    if isinstance(result, VerifyResult):
+        result = result.to_dict()
+    if isinstance(result, dict):
+        output = result.get("output_tail") or result.get("output") or "\n".join(
+            _output_text(result.get(key)) for key in ("stdout", "stderr") if result.get(key)
+        )
+        if "status" in result:
+            status = result["status"]
+            return (status if status in VERIFY_STATUSES else "error"), _output_text(output)
+        if "passed" in result or "ok" in result:
+            outcome = result.get("passed", result.get("ok"))
+            result = (outcome if isinstance(outcome, bool) else None, output)
+        else:
+            result = (result.get("returncode"), output)
+    elif hasattr(result, "returncode"):
+        output = "\n".join(
+            _output_text(part) for part in (getattr(result, "stdout", None), getattr(result, "stderr", None))
+            if part
+        )
+        result = (result.returncode, output)
+    if not isinstance(result, tuple):
+        result = (result, "")
+    if len(result) != 2:
+        return "error", "Invalid verification result"
+    outcome, output = result
+    if isinstance(outcome, bool):
+        return ("pass" if outcome else "fail"), _output_text(output)
+    if isinstance(outcome, int):
+        return ("pass" if outcome == 0 else "fail"), _output_text(output)
+    return "error", _output_text(output) or "Invalid verification result"
+
+
+def _audit_verdict(result: Any, runner: str, verify_passed: bool, verify_output: str = "") -> AuditVerdict:
+    if isinstance(result, AuditVerdict):
+        result = result.to_dict()
+    if isinstance(result, bool):
+        result = {"passed": result}
+    valid = isinstance(result, dict)
+    result = result if valid else {}
+    decision = result.get("decision")
+    flags = [result[key] for key in ("passed", "ok") if key in result]
+    if "decision" in result:
+        valid = decision in VERDICT_DECISIONS
+    elif flags and isinstance(flags[0], bool):
+        decision = "pass" if flags[0] else "fail"
+    else:
+        valid = False
+    valid = valid and all(isinstance(flag, bool) for flag in flags)
+    if decision == "pass" and not all(flags):
+        valid = False
+    defects = result.get("defects")
+    if defects is None:
+        defects = []
+    if isinstance(defects, str):
+        defects = [defects]
+    if not valid or not isinstance(defects, (list, tuple)):
+        decision, defects = "inconclusive", ["Invalid audit result"]
+        summary = defects[0]
+    else:
+        default_summary = {"pass": "Audit passed", "fail": "Audit failed",
+                           "inconclusive": "Audit was inconclusive"}
+        summary = str(result.get("summary") or default_summary[decision])
+    verdict = {
+        key: result[key] for key in (
+            "verdict_id", "run_id", "task_id", "attempt_id", "subject_sha", "criteria_rev",
+            "kind", "model_family", "evidence_refs", "findings", "score", "created_at",
+            "schema_version",
+        ) if key in result
+    }
+    return AuditVerdict(
+        passed=decision == "pass",
+        verify_passed=verify_passed,
+        auditor_runner=runner,
+        summary=summary,
+        defects=[str(defect) for defect in defects],
+        error_fingerprint=str(result.get("error_fingerprint") or ""),
+        verify_output_tail=verify_output[-4000:],
+        decision=decision,
+        **verdict,
+    )
+
+
+def run_qa_loop(
+    spec: ExecutionSpec, *, work_dir: str, primary_runner: str,
+    run_verify_fn, run_audit_fn, run_fix_fn, escalate_fn=None,
+    emitter: EventEmitter | None = None, now_fn=time.monotonic, cost_fn=None,
+    require_verify: bool = False, ledger: Any = None,
+) -> dict:
+    """Gate and repair a workspace.
+
+    Callbacks receive verify(command, work_dir), audit(work_dir, runner, *, depth),
+    fix(round, defects, feedback, runner), and escalate(action_dict).
+    Escalation may return new work_dir, mode and primary_runner. cost_fn may
+    supply cumulative cost for this QA run. Otherwise callback cost_usd fields
+    are counted as incremental charges. Budgets are checked around callbacks.
+    """
+    emitter = emitter if emitter is not None else EventEmitter()
+    policy = spec.qa_policy
+    tier = _qa_risk(spec)
+    has_verify_command = bool(spec.verify_command.strip())
+    skip_audit = tier == "trivial" or policy.skip_audit
+    max_rounds = min(policy.max_fix_rounds, 3) if tier == "trivial" else policy.max_fix_rounds
+    current_mode = spec.formation
+    escalation_notes = []
+    round_idx = 0
+    consecutive = 0
+    previous_error = ""
+    start = now_fn()
+    reported_cost = 0.0
+    breaker = None
+    verdict = AuditVerdict(False, False, "", "QA did not run", skipped_audit=skip_audit)
+
+    def check_budget(result=None):
+        nonlocal reported_cost
+        if tier != "high":
+            return None
+        if isinstance(result, dict) and result.get("cost_usd") is not None:
+            reported_cost += float(result["cost_usd"])
+        if now_fn() - start >= policy.max_duration_secs:
+            return "max_duration_secs"
+        if (cost_fn() if cost_fn is not None else reported_cost) >= policy.max_cost_usd:
+            return "max_cost_usd"
+        return None
+
+    def finish(passed):
+        emitter.emit("qa_passed" if passed else "qa_exhausted", round=round_idx,
+                     max_rounds=max_rounds, circuit_breaker=breaker, **verdict.to_dict())
+        return {"passed": passed, "round": round_idx, "max_rounds": max_rounds,
+                "escalations": escalation_notes, "last_verdict": verdict.to_dict(),
+                "circuit_breaker": breaker}
+
+    while round_idx < max_rounds:
+        breaker = check_budget()
+        if breaker:
+            break
+        round_idx += 1
+        emitter.emit("qa_round_start", round=round_idx, max_rounds=max_rounds,
+                     runner=primary_runner, mode=current_mode, risk_tier=tier)
+        verify_raw = None
+        status, output = "not_run", ""
+        if has_verify_command:
+            try:
+                verify_raw = run_verify_fn(spec.verify_command, work_dir)
+                status, output = _verify_result(verify_raw)
+            except subprocess.TimeoutExpired as exc:
+                status = "timeout"
+                output = "\n".join(_output_text(part) for part in (exc.stdout, exc.stderr) if part) or str(exc)
+            except subprocess.CalledProcessError as exc:
+                status, output = "fail", _verify_result(exc)[1] or str(exc)
+            except Exception as exc:
+                status, output = "error", str(exc)
+        verify_passed = status == "pass"
+        verification_ok = verify_passed or (not has_verify_command and not require_verify)
+        tail = output[-4000:]
+        emitter.emit("verify_result", round=round_idx, passed=verify_passed,
+                     verify_passed=verify_passed, status=status, skipped=not has_verify_command,
+                     output_tail=tail)
+        summary = {
+            "pass": "Verification passed",
+            "fail": "Verification command failed",
+            "not_run": "Verification did not run",
+            "timeout": "Verification command timed out",
+            "error": "Verification command could not complete",
+        }[status]
+        if require_verify and not has_verify_command:
+            summary = "A verification command is required"
+        verdict = AuditVerdict(
+            verification_ok, verify_passed, "", summary,
+            [] if verification_ok else [summary], verify_output_tail=tail,
+            skipped_audit=skip_audit or not verification_ok,
+        )
+        if require_verify and not has_verify_command:
+            return finish(False)
+        breaker = check_budget(verify_raw)
+        if breaker:
+            break
+
+        if verification_ok and not skip_audit:
+            available = getattr(run_audit_fn, "available_runners", None)
+            auditor = select_audit_runner(primary_runner, available)
+            depth = "strict" if tier == "high" else "lightweight"
+            audited = run_audit_fn(work_dir, auditor, depth=depth)
+            verdict = _audit_verdict(audited, auditor, verify_passed, tail)
+            if not verdict.passed and not verdict.defects:
+                verdict.defects = [verdict.summary]
+            emitter.emit("audit_result", round=round_idx, depth=depth, **verdict.to_dict())
+            breaker = check_budget(audited)
+            if breaker:
+                break
+
+        if verdict.passed:
+            return finish(True)
+
+        defects = verdict.defects
+        feedback_parts = [verdict.summary, *defects]
+        if not verification_ok and tail:
+            feedback_parts.append(tail)
+        feedback = "\n".join(dict.fromkeys(feedback_parts))
+        signature = (verdict.error_fingerprint or "\n".join(defects)
+                     if verification_ok else output or verdict.summary)
+        fingerprint = compute_error_fingerprint(signature)
+        verdict.error_fingerprint = fingerprint
+        consecutive = consecutive + 1 if fingerprint == previous_error else 1
+        previous_error = fingerprint
+        if consecutive >= 2:
+            active_ledger = ledger or getattr(getattr(emitter, "orchestrator", None), "ledger", None)
+            if active_ledger is not None:
+                try:
+                    from . import selftest
+                    selftest.record_incident(
+                        active_ledger,
+                        text=signature or feedback,
+                        runner_id=primary_runner,
+                        run_id=spec.run_id or getattr(emitter, "run_id", ""),
+                        formation=current_mode,
+                        source="qa_loop",
+                        failure_domain="repeated_qa_error",
+                    )
+                except Exception:
+                    pass
+        if round_idx == max_rounds:
+            break
+
+        action = (next_escalation_action(current_mode, primary_runner, consecutive, round_idx)
+                  if policy.enable_auto_escalation else None)
+        if action is not None:
+            action.update(round=round_idx, work_dir=work_dir, primary_runner=primary_runner,
+                          current_mode=current_mode, defects=defects, feedback_text=feedback,
+                          error_fingerprint=fingerprint)
+            emitter.emit("qa_escalation", **action)
+            destination = action.get("next_runner") or action["next_mode"]
+            escalation_notes.append(f"Round {round_idx}: {action['reason']} → {destination}")
+            update = (escalate_fn(action) if escalate_fn is not None else None) or {}
+            if not update.get("applied", True):
+                update = {"primary_runner": primary_runner, "mode": current_mode}
+            current_mode = update.get("mode", action.get("next_mode", current_mode))
+            primary_runner = update.get("primary_runner", action.get("next_runner", primary_runner))
+            work_dir = update.get("work_dir", work_dir)
+            breaker = check_budget(update)
+            if breaker:
+                break
+
+        emitter.emit("qa_fix_dispatched", round=round_idx, runner=primary_runner,
+                     defects=defects, error_fingerprint=fingerprint)
+        repaired = run_fix_fn(round_idx, defects, feedback, primary_runner)
+        breaker = check_budget(repaired)
+        if breaker:
+            break
+
+    verdict.passed = False
+    if breaker:
+        verdict.summary = f"QA circuit breaker reached {breaker}"
+        verdict.decision = "fail"
+    return finish(False)
+
+
+def _default_closeout_cmd(argv, *, cwd):
+    return subprocess.run(argv, cwd=cwd, capture_output=True, text=True, errors="surrogateescape")
+
+
+def _safe_temp_dir(path: Path, repo: Path, work: Path) -> bool:
+    if path == repo or path == work or path in repo.parents or path in work.parents:
+        return False
+    if Path("/tmp").resolve() in path.parents:
+        return True
+    return any(
+        (base / name) in path.parents
+        for base in (repo, work)
+        for name in (".hflow", "factory-worktrees")
+    )
+
+
+def run_closeout(
+    spec: ExecutionSpec, *, repo_path: str, work_dir: str | None = None,
+    work_branch: str | None = None, target_branch: str | None = None,
+    temp_dirs: list[str] | None = None, cleanup_terminals_fn=None, cleanup_remote_fn=None,
+    run_cmd=None, emitter: EventEmitter | None = None,
+    apply: bool = True, allowed_paths: list[str] | None = None,
+    expected_verified_sha: str | None = None, comms: Any = None, run_id: str = "",
+    included_tasks: list[str] | None = None,
+) -> CloseoutResult:
+    """Plan or apply closeout, optionally restricting changes to declared paths."""
+    emitter = emitter if emitter is not None else EventEmitter()
+    run_cmd = run_cmd or _default_closeout_cmd
+    repo = Path(repo_path).expanduser().resolve()
+    work = Path(work_dir).expanduser().resolve() if work_dir else repo
+    policy = spec.closeout_policy
+    open_pr = policy.protected_repo or policy.mode == "open_pr"
+    effective_policy = "open_pr" if open_pr else "auto_merge"
+    result = CloseoutResult(
+        False, effective_policy if apply else policy.mode, "failed",
+        target_branch=target_branch or spec.target_branch, work_branch=work_branch,
+        plan_only=not apply,
+    )
+    announcement_run_id = run_id or spec.run_id or getattr(emitter, "run_id", "")
+    notes = []
+    emitter.emit("closeout_started", task_id=spec.task_id, policy=result.policy)
+
+    def command(*args, cwd=repo):
+        return run_cmd(list(args), cwd=str(cwd))
+
+    def require(*args, cwd=repo, strip=True):
+        response = command(*args, cwd=cwd)
+        if response.returncode:
+            raise RuntimeError(f"{' '.join(args)}: {(response.stderr or response.stdout).strip()}")
+        return response.stdout.strip() if strip else response.stdout
+
+    def announce(callback_name, **payload):
+        if comms is None:
+            return
+        identity = (announcement_run_id, callback_name, *payload.values())
+        operation_id = hashlib.sha256(repr(identity).encode("utf-8")).hexdigest()
+        try:
+            getattr(comms, callback_name)(announcement_run_id, operation_id=operation_id, **payload)
+        except Exception as exc:
+            notes.append(f"{callback_name}: {exc}")
+
+    def cleanup_callback(label, callback):
+        if callback is None:
+            return False
+        try:
+            outcome = callback()
+            if outcome is False or (isinstance(outcome, dict) and outcome.get("ok") is False):
+                raise RuntimeError("callback reported failure")
+            return True
+        except Exception as exc:
+            notes.append(f"{label}: {exc}")
+            return False
+
+    def cleanup_git():
+        if work != repo:
+            if not work.exists():
+                result.cleaned_worktrees = True
+            else:
+                force = ["--force"] if allowed_paths is None else []
+                require("git", "worktree", "remove", *force, str(work))
+                result.cleaned_worktrees = True
+            require("git", "worktree", "prune")
+        branch = result.work_branch
+        if (branch and branch != result.target_branch and branch.startswith(("hf-", "opc/"))
+                and result.status == "merged"):
+            exists = command("git", "show-ref", "--verify", "--quiet", f"refs/heads/{branch}")
+            if exists.returncode == 1:
+                result.cleaned_branches = True
+            elif exists.returncode == 0:
+                ancestor = command("git", "merge-base", "--is-ancestor", branch, result.target_branch)
+                if ancestor.returncode == 0:
+                    require("git", "branch", "-D", branch)
+                    result.cleaned_branches = True
+                else:
+                    notes.append(f"Temporary branch {branch} is no longer known to be merged")
+            else:
+                raise RuntimeError(f"Cannot check temporary branch {branch}: {exists.stderr.strip()}")
+
+    try:
+        if spec.dry_run and apply:
+            result.ok = True
+            result.status = "cleaned"
+            notes.append("Dry run")
+            return result
+
+        current = require("git", "branch", "--show-current", cwd=work)
+        if work_branch and work_branch != current:
+            raise RuntimeError(f"Expected work branch {work_branch}, found {current or 'detached HEAD'}")
+        result.work_branch = work_branch or current or None
+        if not result.target_branch:
+            origin_head = command("git", "symbolic-ref", "--quiet", "--short", "refs/remotes/origin/HEAD")
+            candidates = []
+            if origin_head.returncode == 0:
+                candidates.append(origin_head.stdout.strip().removeprefix("origin/"))
+            candidates.extend(("main", "master"))
+            for candidate in dict.fromkeys(candidates):
+                if command("git", "show-ref", "--verify", "--quiet", f"refs/heads/{candidate}").returncode == 0:
+                    result.target_branch = candidate
+                    break
+            if not result.target_branch:
+                result.target_branch = require("git", "branch", "--show-current") or None
+        if not result.target_branch or not result.work_branch:
+            raise RuntimeError("A named work branch and target branch are required")
+        if result.target_branch.startswith("-"):
+            raise RuntimeError("Invalid target branch")
+        if open_pr and result.work_branch == result.target_branch:
+            raise RuntimeError("PR closeout requires a separate work branch")
+
+        head = require("git", "rev-parse", "--verify", "HEAD", cwd=work)
+        if expected_verified_sha is not None and head != expected_verified_sha:
+            raise RuntimeError(f"Expected verified SHA {expected_verified_sha}, found HEAD {head}")
+        result.verified_sha = head
+        target_ref = f"refs/heads/{result.target_branch}"
+        target_sha = require("git", "rev-parse", "--verify", f"{target_ref}^{{commit}}")
+
+        status = require(
+            "git", "--no-optional-locks", "status", "--porcelain=v1", "-z", "--no-renames",
+            "--untracked-files=all", "--ignore-submodules=none", cwd=work, strip=False,
+        )
+        # NUL separates literal paths, and disabling rename detection exposes both endpoints.
+        dirty = {entry[3:]: entry[:2] for entry in status.split("\0") if entry}
+        if allowed_paths is not None:
+            scope_paths = []
+            for declared in allowed_paths:
+                path = Path(declared)
+                if path.is_absolute() and path.is_relative_to(work):
+                    path = path.relative_to(work)
+                if not declared or path.is_absolute() or ".." in path.parts:
+                    raise RuntimeError(f"Invalid allowed path {declared!r}")
+                scope_paths.append(path)
+            outside = [path for path in dirty if not any(Path(path).is_relative_to(root) for root in scope_paths)]
+            if outside:
+                raise RuntimeError("Uncommitted changes outside allowed_paths: " + ", ".join(map(repr, outside)))
+        dirty.pop(".hflow/checkpoint.json", None)
+
+        if not apply:
+            notes.append(f"Verified HEAD {head} on {result.work_branch}")
+            notes.append(f"Target {result.target_branch} at {target_sha}")
+            notes.append("Stage and commit " + ", ".join(map(repr, dirty)) if dirty else "Use existing commit")
+            if open_pr:
+                notes.append(f"Push {result.work_branch} to origin and open a PR targeting {result.target_branch}")
+            elif result.work_branch != result.target_branch:
+                notes.append(f"Merge {result.work_branch} into {result.target_branch}")
+            if policy.auto_push and not open_pr:
+                notes.append(f"Push {result.target_branch} to origin")
+            if policy.cleanup_all:
+                if work != repo:
+                    notes.append(f"Remove worktree {str(work)!r} and prune worktree metadata")
+                if (not open_pr and result.work_branch != result.target_branch
+                        and result.work_branch.startswith(("hf-", "opc/"))):
+                    notes.append(f"Remove merged temporary branch {result.work_branch}")
+                if temp_dirs:
+                    notes.append("Clean temporary directories " + ", ".join(map(repr, temp_dirs)))
+                if cleanup_terminals_fn is not None:
+                    notes.append("Clean terminals")
+                if cleanup_remote_fn is not None:
+                    notes.append("Clean remote resources")
+            result.ok = True
+            result.status = "plan_ready"
+            return result
+
+        if dirty:
+            pathspecs = {path: f":(top,literal){path}" for path in dirty}
+            changes = ("--", *pathspecs.values())
+            to_stage = [pathspecs[path] for path, xy in dirty.items() if xy[1] != " "]
+            if to_stage:
+                require("git", "add", "-A", "--", *to_stage, cwd=work)
+            staged = command("git", "diff", "--cached", "--quiet", *changes, cwd=work)
+            if staged.returncode == 1:
+                title = " ".join(spec.title.split())
+                conventional = re.match(r"^(fix|feat)(?:\([^)]+\))?!?:\s*(.*)$", title, re.I)
+                kind = conventional[1].lower() if conventional else (
+                    "fix" if re.match(r"^(fix|repair|bugfix)\b", title, re.I) else "feat"
+                )
+                subject = conventional[2] if conventional else title
+                scope = re.sub(r"[^\w./-]+", "-", spec.project).strip("-") or "project"
+                digest = getattr(spec, "verify_digest", None) or hashlib.sha256(
+                    spec.verify_command.encode("utf-8")
+                ).hexdigest()
+                trailers = (f"Task-ID: {' '.join(spec.task_id.split())}\n"
+                            f"Formation: {spec.formation}\nVerify-Digest: {digest}")
+                require("git", "commit", "--only", "-m", f"{kind}({scope}): {subject}",
+                        "-m", trailers, *changes, cwd=work)
+            elif staged.returncode != 0:
+                raise RuntimeError(staged.stderr.strip() or "Unable to inspect staged changes")
+        result.commit_sha = require("git", "rev-parse", "HEAD", cwd=work)
+        result.status = "committed"
+
+        if open_pr:
+            require("git", "push", "-u", "origin", result.work_branch, cwd=work)
+            pr = require("gh", "pr", "create", "--fill", "--base", result.target_branch,
+                         "--head", result.work_branch, cwd=work)
+            match = re.search(r"https?://[^\s/<>]+(?:/[^\s/<>]+)*/pull/\d+(?=$|[\s<>),.])", pr)
+            if not match:
+                raise RuntimeError("gh pr create returned no PR URL")
+            result.pr_url = match[0]
+            result.status = "pr_open"
+            announce("announce_pr", target_ref=result.target_branch, work_branch=result.work_branch,
+                     pr_url=result.pr_url, verified_sha=result.commit_sha)
+        else:
+            original = require("git", "branch", "--show-current")
+            if original != result.target_branch:
+                require("git", "checkout", result.target_branch)
+            if result.work_branch != result.target_branch:
+                before_sha = require("git", "rev-parse", "--verify", target_ref)
+                merge = command("git", "merge", "--ff", "--no-edit", result.commit_sha)
+                if merge.returncode:
+                    if command("git", "rev-parse", "--verify", "--quiet", "MERGE_HEAD").returncode == 0:
+                        require("git", "merge", "--abort")
+                    if original and original != result.target_branch:
+                        require("git", "checkout", original)
+                    raise RuntimeError(f"Merge {result.work_branch}: {merge.stderr.strip() or merge.stdout.strip()}")
+                if comms is not None:
+                    after_sha = require("git", "rev-parse", "--verify", target_ref)
+                    if before_sha != after_sha:
+                        announce("announce_merge", target_ref=result.target_branch, before_sha=before_sha,
+                                 after_sha=after_sha,
+                                 included_tasks=included_tasks if included_tasks is not None else [spec.task_id])
+            result.status = "merged"
+            if policy.auto_push:
+                try:
+                    require("git", "push", "origin", result.target_branch)
+                except (OSError, RuntimeError) as exc:
+                    result.status = "failed"
+                    raise RuntimeError(f"Merged locally into {result.target_branch}. Push failed: {exc}") from exc
+        result.ok = True
+
+        if policy.cleanup_all:
+            result.cleaned_terminals = cleanup_callback("Terminal cleanup", cleanup_terminals_fn)
+            try:
+                cleanup_git()
+            except (OSError, RuntimeError) as exc:
+                notes.append(f"Git cleanup: {exc}")
+            result.cleaned_temp_dirs = True
+            for path_str in temp_dirs or []:
+                try:
+                    path = Path(path_str).expanduser()
+                    path = path if path.is_absolute() else repo / path
+                    resolved = path.resolve()
+                    if not _safe_temp_dir(resolved, repo, work):
+                        raise ValueError(f"Refused to remove {path}")
+                    if path.is_symlink():
+                        path.unlink()
+                    elif path.exists():
+                        shutil.rmtree(path)
+                except (OSError, RuntimeError, ValueError) as exc:
+                    result.cleaned_temp_dirs = False
+                    notes.append(f"Temporary directory cleanup: {exc}")
+            cleanup_callback("Remote cleanup", cleanup_remote_fn)
+    except (OSError, RuntimeError) as exc:
+        result.status = "failed"
+        notes.append(str(exc))
+    finally:
+        result.summary = " | ".join(notes) or result.status
+        emitter.emit("closeout_completed", task_id=spec.task_id, **result.to_dict())
+
+    return result

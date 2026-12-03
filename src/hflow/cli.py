@@ -1,0 +1,1320 @@
+"""Unified hflow CLI with a guarded worker data plane and v1 compatibility."""
+
+from __future__ import annotations
+
+import argparse
+import json
+import math
+import os
+from dataclasses import fields, replace
+from pathlib import Path
+import shutil
+import sqlite3
+import subprocess
+import sys
+from typing import Any
+
+from . import graph, model_stack, selftest, v1_driver, viz_tui, viz_web
+from .comms import EventComms
+from .contracts import (
+    AuditVerdict, BoardTask, CONTROL_PLANE_COMMANDS, EventEmitter, ExecutionSpec,
+    EXIT_CONFLICT, EXIT_FAILED, EXIT_FORBIDDEN, EXIT_INVALID_INPUT, EXIT_OK, EXIT_TIMEOUT,
+    FORMATION_MODES, HFLOW_VERSION, NextCheckpoint, RISK_TIERS, SHORTCUT_MODES, TaskBoard,
+    VERDICT_DECISIONS, VERDICT_KINDS, WORKER_DATA_PLANE_COMMANDS, WorkerIdentity,
+    default_ledger_path, new_id, parse_strict_bool,
+)
+from .executor import HerdrFleetWorkerExecutor
+from .fleet import probe_fleet, sync_hflow_to_nodes
+from .formations import FormationOrchestrator
+from .ledger import Ledger, LedgerConflictError, LedgerError
+from .memory import SharedMemory, validate_board_dag
+from .qa_closeout import run_closeout, runner_family
+from .resources import ResourceManager
+
+
+class WorkerForbidden(Exception):
+    pass
+
+
+def check_worker_guard(
+    command: str, args: argparse.Namespace, identity: WorkerIdentity | None = None,
+) -> tuple[bool, str]:
+    ident = identity or WorkerIdentity.from_env()
+    if not ident.is_worker:
+        return True, ""
+    action = getattr(args, "action", None)
+    if command in CONTROL_PLANE_COMMANDS or (command, action) in {("board", "apply"), ("verdict", "compare")}:
+        name = f"{command} {action}" if action else command
+        return False, f"HFLOW_WORKER=1 严禁执行控制面命令 `{name}`（仅外层主控允许调度和收尾）。"
+    if command == "wait" and (getattr(args, "batch", None) is not None or not getattr(args, "for_event", None)):
+        return False, "HFLOW_WORKER=1 必须使用 `wait --for <type>`，且禁止 `--batch`。"
+    if command not in WORKER_DATA_PLANE_COMMANDS:
+        return False, f"HFLOW_WORKER=1 未授权执行命令 `{command}`。"
+    return True, ""
+
+
+def _command_tokens(argv: list[str]) -> list[str]:
+    index = 0
+    while index < len(argv):
+        token = argv[index]
+        if token in ("-C", "--cwd"):
+            index += 2
+        elif token.startswith(("-C", "--cwd=")):
+            index += 1
+        else:
+            break
+    return argv[index:]
+
+
+def _json_option(parser: argparse.ArgumentParser, *, events: bool = False) -> None:
+    parser.add_argument("--json", action="store_true", help="输出 JSON")
+    if events:
+        parser.add_argument("--json-events", action="store_true", help="实时输出 NDJSON 事件")
+
+
+def _run_options(parser: argparse.ArgumentParser, mode: str | None) -> None:
+    if mode:
+        parser.add_argument("positional_prompt", nargs="?", metavar="PROMPT")
+    parser.add_argument("--mode", choices=(mode,) if mode else FORMATION_MODES)
+    for option in (
+        "spec-file", "repo", "project", "task-id", "title", "prompt", "verify", "host",
+        "git-hub-host", "runner", "from-next", "subtasks-file", "target-sha", "mainline-verdict",
+    ):
+        parser.add_argument(f"--{option}")
+    parser.add_argument("--complexity", choices=("simple", "medium", "complex"))
+    parser.add_argument("--risk-tier", choices=RISK_TIERS)
+    parser.add_argument("--isolation", choices=("auto", "shared", "worktree"))
+    parser.add_argument("--paths", action="append", metavar="PATHS")
+    parser.add_argument("--hypothesis", action="append")
+    parser.add_argument("--criteria", action="append")
+    parser.add_argument("--post-mode", action="append", choices=FORMATION_MODES)
+    for option in ("max-fix-rounds", "max-relays", "max-pair-cycles"):
+        parser.add_argument(f"--{option}", type=int)
+    for option in ("skip-audit", "protected", "auto-push", "dry-run", "auto-closeout", "allow-same-family"):
+        parser.add_argument(f"--{option}", action="store_true")
+    parser.add_argument("--no-viz", action="store_true", help="关闭自动发布图快照与后台打开 Herdr Flow 面板")
+    _json_option(parser, events=True)
+    parser.set_defaults(func=cmd_run, mode=mode)
+
+
+def _data_options(parser: argparse.ArgumentParser, *, required_run: bool = False) -> None:
+    # Run validation happens after the worker guard and can use the bound environment.
+    parser.add_argument("--run", metavar="ID")
+    parser.set_defaults(required_run=required_run)
+    _json_option(parser)
+
+
+def _data_subparsers(sub) -> None:
+    mention = sub.add_parser("mention", help="向同一 run 的参与者发送消息")
+    mention.add_argument("target")
+    mention.add_argument("--text", required=True)
+    mention.add_argument("--in-reply-to", default="")
+    mention.add_argument("--subject-sha", default="")
+    mention.add_argument("--no-wakeup", action="store_true")
+    _data_options(mention)
+    mention.set_defaults(func=cmd_data)
+
+    group_help = {
+        "note": "记录进展笔记或发布接力 Next 检查点",
+        "artifact": "发布或查看带 SHA-256 的作业产物 Manifest",
+        "verdict": "提交、查看或比对结构化判决 Verdict",
+        "board": "查看或更新 DAG 任务板（apply 仅主控）",
+    }
+    for group, actions in (
+        ("note", ("add", "next")), ("artifact", ("add", "list")),
+        ("verdict", ("submit", "show", "compare")), ("board", ("show", "apply")),
+    ):
+        action_parsers = sub.add_parser(group, help=group_help[group]).add_subparsers(dest="action", required=True)
+        for action in actions:
+            parser = action_parsers.add_parser(action)
+            _data_options(parser, required_run=group == "board" or action == "compare")
+            parser.set_defaults(func=cmd_data)
+            if (group, action) == ("note", "add"):
+                source = parser.add_mutually_exclusive_group(required=True)
+                source.add_argument("--text")
+                source.add_argument("--file")
+            elif (group, action) == ("note", "next"):
+                source = parser.add_mutually_exclusive_group(required=True)
+                source.add_argument("--file")
+                source.add_argument("--snapshot-sha")
+                parser.add_argument("--next", dest="next_instructions")
+                parser.add_argument("--done", action="store_true")
+            elif (group, action) == ("artifact", "add"):
+                parser.add_argument("--file", required=True)
+                parser.add_argument("--kind", required=True)
+                parser.add_argument("--subject-sha", default="")
+            elif action in ("submit", "apply"):
+                parser.add_argument("--file", required=True)
+                if action == "apply":
+                    parser.add_argument("--expected-revision", type=int)
+            elif action == "compare":
+                parser.add_argument("--audit", required=True)
+                parser.add_argument("--against", required=True)
+            elif (group, action) == ("verdict", "show"):
+                parser.add_argument("--id")
+
+
+def _viz_subparsers(sub) -> None:
+    diagram = sub.add_parser("graph", help="导出只读图快照", allow_abbrev=False)
+    diagram.add_argument("--format", choices=("unicode", "ascii", "mermaid", "json", "html"), default="unicode")
+    diagram.add_argument("--json", dest="format", action="store_const", const="json", help="等同 --format json")
+    diagram.add_argument("--live", action="store_true")
+    diagram.add_argument("--width", type=int, default=100)
+    diagram.add_argument("--no-lineage", action="store_true")
+    diagram.add_argument("--if-revision")
+    diagram.add_argument("--after-seq", type=int)
+    diagram.add_argument("--through-seq", type=int)
+    diagram.add_argument("--limit", type=int)
+    diagram.add_argument("--index", action="store_true", help="以 JSON 列出仓库近期 run 和批次")
+
+    watch = sub.add_parser("watch", help="在终端观察图快照", allow_abbrev=False)
+    watch.add_argument("--interval", type=float, default=0.75)
+    watch.add_argument("--live", action="store_true")
+
+    ui = sub.add_parser("ui", help="启动本机只读图谱网页", allow_abbrev=False)
+    ui.add_argument("--port", type=int, default=0)
+    ui.add_argument("--no-open", action="store_true")
+    ui.add_argument("--idle-timeout", type=int, default=0, metavar="SECONDS")
+
+    for parser, handler in ((diagram, cmd_graph), (watch, cmd_watch), (ui, cmd_ui)):
+        scope = parser.add_mutually_exclusive_group()
+        scope.add_argument("--run", metavar="ID")
+        scope.add_argument("--batch", metavar="ID")
+        parser.add_argument("--repo", metavar="PATH")
+        parser.set_defaults(func=handler)
+
+
+def _models_subparsers(sub) -> None:
+    models = sub.add_parser("models", help="查看、刷新、固定或诊断自适应模型栈", allow_abbrev=False)
+    models.add_argument("--cli", dest="show_cli", help="按 CLI 过滤")
+    models.add_argument("--tier", dest="show_tier", choices=("high", "mid", "low", "audit"), help="按档位过滤")
+    models.add_argument("--refresh", dest="show_refresh", action="store_true", help="先刷新本地模型目录")
+    models.add_argument("--verbose", dest="show_verbose", action="store_true", help="显示候选数、候补模型与目录元数据")
+    models.add_argument("--json", dest="show_json", action="store_true", help="输出 JSON")
+    models.set_defaults(func=cmd_models)
+
+    msub = models.add_subparsers(dest="models_action")
+
+    m_show = msub.add_parser("show", help="展示全部逻辑槽位的实时解析结果", allow_abbrev=False)
+    m_show.add_argument("--cli", help="按 CLI 过滤")
+    m_show.add_argument("--tier", choices=("high", "mid", "low", "audit"), help="按档位过滤")
+    m_show.add_argument("--refresh", action="store_true", help="先刷新本地模型目录")
+    m_show.add_argument("--verbose", action="store_true", help="显示候选数、候补模型与告警")
+    _json_option(m_show)
+    m_show.set_defaults(func=cmd_models)
+
+    m_refresh = msub.add_parser("refresh", help="并行探测已安装 CLI 并更新本地模型目录", allow_abbrev=False)
+    m_refresh.add_argument("--cli", nargs="+", action="extend", help="仅刷新指定 CLI")
+    _json_option(m_refresh)
+    m_refresh.set_defaults(func=cmd_models)
+
+    m_list = msub.add_parser("list", help="跨 CLI 检索已发现的模型目录", allow_abbrev=False)
+    m_list.add_argument("--cli", help="按 CLI 过滤")
+    m_list.add_argument("--family", help="按模型族过滤")
+    m_list.add_argument("--filter", help="按关键字过滤（不区分大小写）")
+    m_list.add_argument("--refresh", action="store_true", help="查询前先刷新目录")
+    _json_option(m_list)
+    m_list.set_defaults(func=cmd_models)
+
+    m_pin = msub.add_parser("pin", help="将逻辑槽位固定到指定模型 ID", allow_abbrev=False)
+    m_pin.add_argument("slot", help="逻辑槽位（如 cursor-high / omp-glm）")
+    m_pin.add_argument("model_id", help="目标模型 ID")
+    m_pin.add_argument("--force", action="store_true", help="忽略目录缺失或策略拦截强制固定")
+    _json_option(m_pin)
+    m_pin.set_defaults(func=cmd_models)
+
+    m_unpin = msub.add_parser("unpin", help="解除逻辑槽位的手动固定，恢复自适应选型", allow_abbrev=False)
+    m_unpin.add_argument("slot", help="逻辑槽位")
+    _json_option(m_unpin)
+    m_unpin.set_defaults(func=cmd_models)
+
+    m_stats = msub.add_parser("stats", help="查看经验可靠度与失败域统计", allow_abbrev=False)
+    m_stats.add_argument("--days", type=float, default=7.0, help="滚动统计天数（默认 7）")
+    m_stats.add_argument("--by", choices=("runner", "model", "family"), default="runner", help="分组维度")
+    _json_option(m_stats)
+    m_stats.set_defaults(func=cmd_models)
+
+    m_doctor = msub.add_parser("doctor", help="诊断 CLI 发现、槽位解析、异构覆盖与降级状态", allow_abbrev=False)
+    m_doctor.add_argument("--no-refresh", action="store_true", help="使用缓存目录而不重新探测")
+    _json_option(m_doctor)
+    m_doctor.set_defaults(func=cmd_models)
+
+
+def _selftest_and_evolve_subparsers(sub) -> None:
+    st = sub.add_parser("selftest", help="运行阶梯自检（L0/L1/L2/L3/all-offline/all）", allow_abbrev=False)
+    st.add_argument("--tier", choices=selftest.VALID_TIERS, default="l0", help="自检层级（默认 l0）")
+    st.add_argument("--repo-tests", action="store_true", help="在源码仓内运行完整仓库 unittest 集")
+    st.add_argument(
+        "--require-cli", nargs="+", action="extend", default=[], metavar="NAME",
+        help="将指定 CLI 缺失视为 FAIL",
+    )
+    st.add_argument("--live-smoke", action="store_true", help="L2 中执行 1 次真实最小 CLI 冒烟请求")
+    st.add_argument("--smoke-runner", default="", metavar="RUNNER", help="指定 --live-smoke 使用的 Runner")
+    st.add_argument("--no-record", action="store_true", help="不向本地故障账本写入新事件")
+    _json_option(st)
+    st.set_defaults(func=cmd_selftest)
+
+    ev = sub.add_parser("evolve", help="自进化故障账本审查、本地修复与脱敏回归夹具导出", allow_abbrev=False)
+    ev_sub = ev.add_subparsers(dest="evolve_action", required=True)
+
+    ev_status = ev_sub.add_parser("status", help="查看本地去敏故障账本", allow_abbrev=False)
+    ev_status.add_argument("--all", action="store_true", help="包含已解决/已导出/已忽略的历史事件")
+    _json_option(ev_status)
+    ev_status.set_defaults(func=cmd_evolve)
+
+    ev_rec = ev_sub.add_parser("recommend", help="生成可执行的自进化建议", allow_abbrev=False)
+    _json_option(ev_rec)
+    ev_rec.set_defaults(func=cmd_evolve)
+
+    ev_exp = ev_sub.add_parser("export-fixture", help="导出通过严格隐私门禁的 L0 回归 fixture JSON", allow_abbrev=False)
+    ev_exp.add_argument("--id", required=True, dest="incident_id", help="故障事件 ID")
+    ev_exp.add_argument("--out", default="", metavar="DIR", help="输出目录（默认 tests/fixtures/incidents）")
+    _json_option(ev_exp)
+    ev_exp.set_defaults(func=cmd_evolve)
+
+    ev_apply = ev_sub.add_parser("apply", help="本机安全自愈：刷新模型目录、复测 L2 并清理已恢复健康状态", allow_abbrev=False)
+    _json_option(ev_apply)
+    ev_apply.set_defaults(func=cmd_evolve)
+
+    ev_dis = ev_sub.add_parser("dismiss", help="将指定故障事件标记为 ignored", allow_abbrev=False)
+    ev_dis.add_argument("--id", required=True, dest="incident_id", help="故障事件 ID")
+    _json_option(ev_dis)
+    ev_dis.set_defaults(func=cmd_evolve)
+
+
+def build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        prog="hflow", description=f"Herdr Flow v{HFLOW_VERSION}", allow_abbrev=False,
+    )
+    parser.add_argument("-C", "--cwd", help="切换目标仓库目录")
+    parser.add_argument("--version", action="version", version=f"hflow {HFLOW_VERSION}")
+    sub = parser.add_subparsers(dest="cmd", required=True)
+    v1_driver.register_v1_subcommands(sub, include_status=False, include_wait=False)
+    _run_options(sub.add_parser("run", help="执行一个多 Agent run"), None)
+    shortcut_help = {
+        "race": "赛马队形：同基线异构多路试探择优 Best",
+        "relay": "接力队形：跨会话 Next 检查点无缝续跑",
+        "pair": "结对队形：双会话高频 @提及 互评攻坚",
+        "decompose": "拆解队形：契约桩先行 + DAG 依赖分片汇总",
+        "audit": "审计队形：冻结 SHA 只读盲审与判决比对",
+    }
+    for mode in SHORTCUT_MODES:
+        _run_options(sub.add_parser(mode, help=shortcut_help[mode]), mode)
+
+    wait = sub.add_parser("wait", help="等待 run 事件或 v1 批次")
+    _data_options(wait)
+    wait.add_argument("--for", dest="for_event")
+    wait.add_argument("--after", type=int, default=0, metavar="SEQ")
+    wait.add_argument("--task")
+    wait.add_argument("--to")
+    wait.add_argument("--subject-sha")
+    wait.add_argument("--quorum", type=int, default=1)
+    wait.add_argument("--any", dest="wait_any", action="store_true")
+    wait.add_argument("--timeout", type=float)
+    wait.add_argument("--heterogeneous", action="store_true")
+    wait.add_argument("--decision", choices=VERDICT_DECISIONS)
+    wait.add_argument("--batch")
+    wait.add_argument("--no-auto-trust", action="store_true")
+    wait.add_argument("--verify")
+    wait.add_argument("--no-verify", action="store_true")
+    wait.add_argument("-j", "--job", action="append")
+    wait.add_argument("--heartbeat", type=int, default=v1_driver.DEFAULT_HEARTBEAT_SEC)
+    wait.add_argument("--no-auto-nudge", action="store_true")
+    wait.add_argument("--idle-nudge", type=int, default=v1_driver.DEFAULT_IDLE_NUDGE_SEC)
+    wait.add_argument("--idle-settle", type=int, default=v1_driver.DEFAULT_IDLE_SETTLE_SEC)
+    wait.set_defaults(func=cmd_wait)
+
+    status = sub.add_parser("status", help="查看 run 状态或 v1 批次")
+    _data_options(status)
+    status.add_argument("--runs", action="store_true", help="列出最近的 run")
+    status.add_argument("--batch")
+    status.set_defaults(func=cmd_status)
+    _data_subparsers(sub)
+    _viz_subparsers(sub)
+    _models_subparsers(sub)
+    _selftest_and_evolve_subparsers(sub)
+
+    closeout = sub.add_parser("closeout", help="计划或执行收尾")
+    for option in ("run", "repo", "work-dir", "branch", "target", "task-id", "project", "title"):
+        closeout.add_argument(f"--{option}")
+    for option in ("apply", "protected", "auto-push", "no-cleanup"):
+        closeout.add_argument(f"--{option}", action="store_true")
+    _json_option(closeout, events=True)
+    closeout.set_defaults(func=cmd_closeout)
+
+    nodes = sub.add_parser("nodes", help="探测纳管主机")
+    nodes.add_argument("--probe", action="store_true", default=True)
+    _json_option(nodes)
+    nodes.set_defaults(func=cmd_nodes)
+    sync = sub.add_parser("sync-nodes", help="同步 hflow 到远端主机")
+    sync.add_argument("--hosts", nargs="+")
+    _json_option(sync)
+    sync.set_defaults(func=cmd_sync_nodes)
+    version = sub.add_parser("version", help="显示 hflow 版本")
+    _json_option(version)
+    version.set_defaults(func=cmd_version)
+    return parser
+
+
+def _read_text(path: str) -> str:
+    return Path(path).expanduser().read_text(encoding="utf-8")
+
+
+def _json_file(path: str) -> Any:
+    return json.loads(_read_text(path))
+
+
+def _object(data: Any) -> dict:
+    if not isinstance(data, dict):
+        raise ValueError("需要 JSON 对象")
+    return data
+
+
+def _csv(values: list[str] | None) -> list[str]:
+    return [value.strip() for raw in values or [] for value in raw.split(",") if value.strip()]
+
+
+def _output(args: argparse.Namespace, data: Any, human: str | None = None) -> None:
+    if args.json or human is None:
+        print(json.dumps(data, ensure_ascii=False, indent=2))
+    else:
+        print(human)
+
+
+def _run_spec(args: argparse.Namespace) -> ExecutionSpec:
+    raw = _object(_json_file(args.spec_file)) if args.spec_file else {}
+    supplied_prompt = args.prompt if args.prompt is not None else getattr(args, "positional_prompt", None)
+    for field, value in {
+        "formation": args.mode, "repoPath": args.repo, "project": args.project, "taskId": args.task_id,
+        "title": args.title, "description": supplied_prompt, "complexity": args.complexity,
+        "riskTier": args.risk_tier, "verifyCommand": args.verify, "fromNext": args.from_next,
+        "isolation": args.isolation, "paths": _csv(args.paths) if args.paths else None,
+        "criteria": args.criteria, "targetSha": args.target_sha, "mainlineVerdictRef": args.mainline_verdict,
+        "postFormations": args.post_mode, "maxRelays": args.max_relays, "maxPairCycles": args.max_pair_cycles,
+    }.items():
+        if value is not None:
+            raw[field] = value
+    if args.hypothesis is not None:
+        raw["hypotheses"] = [{"description": text} for text in args.hypothesis]
+    if args.subtasks_file:
+        subtasks = _json_file(args.subtasks_file)
+        raw["subtasks"] = subtasks.get("tasks", subtasks.get("subtasks")) if isinstance(subtasks, dict) else subtasks
+        if not isinstance(raw["subtasks"], list) or any(not isinstance(task, dict) for task in raw["subtasks"]):
+            raise ValueError("--subtasks-file 必须包含任务对象列表")
+    if args.dry_run:
+        raw["dryRun"] = True
+    if args.allow_same_family:
+        raw["allowSameFamilyRace"] = True
+
+    qa = dict(raw.get("qaPolicy") or raw.get("qa_policy") or {})
+    if args.risk_tier is not None:
+        qa["riskTier"] = args.risk_tier
+    elif not args.spec_file:
+        qa["riskTier"] = "medium"
+    if args.skip_audit:
+        qa["skipAudit"] = True
+    if args.max_fix_rounds is not None:
+        qa["maxFixRounds"] = args.max_fix_rounds
+    if qa:
+        raw["qaPolicy"] = qa
+
+    fleet = dict(raw.get("fleet") or {})
+    for field, value in {"targetHost": args.host, "gitHubHost": args.git_hub_host, "pinnedRunner": args.runner}.items():
+        if value is not None:
+            fleet[field] = value
+    raw["fleet"] = fleet
+
+    closeout = dict(raw.get("closeoutPolicy") or raw.get("closeout_policy") or {})
+    if args.auto_closeout and closeout.get("mode") in (None, "manual"):
+        closeout["mode"] = "auto_merge"
+    if args.protected:
+        closeout["protectedRepo"] = True
+        closeout["mode"] = "open_pr"
+    if args.auto_push:
+        closeout["autoPush"] = True
+    if closeout:
+        if not args.spec_file:
+            closeout.setdefault("mode", "manual")
+        raw["closeoutPolicy"] = closeout
+
+    repo = Path(raw.get("repoPath", raw.get("repo_path", "."))).expanduser().resolve()
+    raw["repoPath"] = str(repo)
+    if not args.spec_file:
+        raw.setdefault("project", repo.name)
+        raw.setdefault("taskId", new_id("cli"))
+        raw.setdefault("title", (supplied_prompt or "").splitlines()[0] if supplied_prompt else "CLI Execution Task")
+    return ExecutionSpec.from_dict(raw, strict_formation=not args.spec_file)
+
+
+def cmd_run(args: argparse.Namespace) -> int:
+    spec = _run_spec(args)
+    emitter = EventEmitter(json_mode=args.json_events)
+    if spec.dry_run:
+        ledger = Ledger() if (spec.from_next or spec.mainline_verdict_ref) and default_ledger_path().is_file() else None
+        summary = FormationOrchestrator(spec, None, emitter=emitter, ledger=ledger).plan_preview()
+        if args.json_events:
+            emitter.emit("formation_resolved", task_id=spec.task_id, **summary)
+            emitter.emit(
+                "execution_finished",
+                task_id=spec.task_id,
+                ok=bool(summary.get("ok")),
+                passed=bool(summary.get("ok")),
+                mode=summary.get("mode"),
+                status="dry_run" if summary.get("ok") else "blocked",
+                dry_run=True,
+                error=("; ".join(summary.get("blockers") or []) or None) if not summary.get("ok") else None,
+            )
+    else:
+        ledger = Ledger()
+        comms = EventComms(ledger, emitter)
+        memory = SharedMemory(ledger, comms)
+        resources = ResourceManager(ledger, auto_adapt=True)
+        nodes = probe_fleet(include_local=True) if spec.fleet.target_host != "local" else []
+        services = dict(ledger=ledger, comms=comms, memory=memory, resources=resources, fleet_nodes=nodes)
+        executor = HerdrFleetWorkerExecutor(spec, **services)
+        orchestrator = FormationOrchestrator(
+            spec, executor, emitter=emitter, no_viz=bool(getattr(args, "no_viz", False)), **services,
+        )
+        summary = orchestrator.execute()
+    if args.json_events and args.json:
+        emitter.emit("result", **summary)
+    elif not args.json_events:
+        # v2 run emitted a JSON summary by default.
+        _output(args, summary)
+    return EXIT_OK if summary.get("ok") else EXIT_FAILED
+
+
+def _viz_repo(path: str | None) -> str:
+    if path is not None:
+        return str(Path(path).expanduser().resolve())
+    try:
+        result = subprocess.run(
+            ["git", "rev-parse", "--show-toplevel"], capture_output=True, text=True, timeout=2,
+        )
+        if result.returncode == 0 and result.stdout.strip():
+            return str(Path(result.stdout.strip()).resolve())
+    except (OSError, subprocess.SubprocessError):
+        pass
+    return str(Path.cwd())
+
+
+def _viz_scope(args: argparse.Namespace, repo: str) -> tuple[str | None, str | None]:
+    if args.run is not None or args.batch is not None or args.repo is not None:
+        return args.run, args.batch
+    index = graph.list_viz_index(default_ledger_path(), repo_path=repo, limit=1)
+    run_id = index["active_run_id"]
+    return run_id, None if run_id else index["active_batch_id"]
+
+
+def _viz_snapshot(
+    db_path: Path, repo: str, run_id: str | None, batch_id: str | None, *,
+    live: bool, include_lineage: bool = True, if_revision: str | None = None,
+) -> dict:
+    options = dict(live=live, if_revision=if_revision)
+    if run_id is not None:
+        return graph.build_run_graph(db_path, run_id, include_lineage=include_lineage, **options)
+    if batch_id is not None:
+        return graph.build_batch_graph(repo, batch_id, **options)
+    return graph.build_repo_graph(db_path, repo, **options)
+
+
+def cmd_graph(args: argparse.Namespace) -> int:
+    db_path = default_ledger_path()
+    if args.after_seq is not None:
+        if args.run is None or args.index:
+            raise ValueError("--after-seq 需要显式指定 --run，且不能与 --index 同用")
+        page = graph.read_run_events_page(
+            db_path, args.run, after_seq=args.after_seq, through_seq=args.through_seq,
+            limit=100 if args.limit is None else args.limit,
+        )
+        print(json.dumps(page, ensure_ascii=False))
+        return EXIT_OK
+    if args.through_seq is not None or args.limit is not None:
+        raise ValueError("--through-seq 和 --limit 需要 --after-seq")
+    if args.index and (args.run is not None or args.batch is not None):
+        raise ValueError("--index 需要仓库范围")
+    repo = _viz_repo(args.repo)
+    if args.index:
+        print(json.dumps(graph.list_viz_index(db_path, repo_path=repo), ensure_ascii=False))
+        return EXIT_OK
+    if args.width < 1:
+        raise ValueError("--width 必须为正整数")
+    run_id, batch_id = _viz_scope(args, repo)
+    snapshot = _viz_snapshot(
+        db_path, repo, run_id, batch_id, live=args.live,
+        include_lineage=not args.no_lineage, if_revision=args.if_revision,
+    )
+    if args.format == "json":
+        output = json.dumps(snapshot, ensure_ascii=False)
+    elif args.format == "html":
+        output = viz_web.render_standalone_html(snapshot, live_sse=False, focus_enabled=False)
+    else:
+        output = viz_tui.render_graph_snapshot(snapshot, fmt=args.format, width=args.width)
+    print(output)
+    return EXIT_OK
+
+
+def _watch_peek(binary: str, terminal: str) -> str:
+    result = subprocess.run(
+        [binary, "read", "--lines", "40", "--", terminal], capture_output=True, text=True, timeout=3,
+    )
+    if result.returncode != 0:
+        raise RuntimeError(result.stderr.strip() or "无法读取 Herdr 终端")
+    return result.stdout
+
+
+def _watch_focus(binary: str, terminal: str) -> tuple[bool, str]:
+    if not terminal or "/" in terminal or terminal.startswith("-"):
+        return False, "当前节点没有可跳转的本机 Herdr 终端"
+    try:
+        pane = next((location["pane_id"] for address, _, location
+                     in graph._terminal_locations(graph._herdr_listing(binary))
+                     if address == terminal and location["pane_id"]), None)
+    except (OSError, ValueError, subprocess.SubprocessError):
+        pane = None
+    actions = [("pane.focus", {"pane": pane})] if pane else []
+    actions.extend((method, {"terminal": terminal}) for method in ("terminal.peek", "agent.focus"))
+    for method, payload in actions:
+        result = subprocess.run(
+            [binary, "do", method, json.dumps(payload)], capture_output=True, text=True, timeout=3,
+        )
+        if result.returncode == 0:
+            return True, terminal
+    return False, result.stderr.strip() or "无法跳转到 Herdr 终端"
+
+
+def cmd_watch(args: argparse.Namespace) -> int:
+    if not math.isfinite(args.interval) or args.interval <= 0:
+        raise ValueError("--interval 必须为有限正数")
+    repo, db_path = _viz_repo(args.repo), default_ledger_path()
+    run_id, batch_id = _viz_scope(args, repo)
+    hc = shutil.which(v1_driver.hc_bin())
+    herdr = shutil.which(v1_driver.herdr_app_bin())
+    return viz_tui.run_watch_tui(
+        lambda _: _viz_snapshot(db_path, repo, run_id, batch_id, live=args.live),
+        run_id=run_id, batch_id=batch_id, poll_interval=args.interval,
+        peek_callback=(lambda terminal: _watch_peek(hc, terminal)) if hc else None,
+        focus_callback=(lambda terminal: _watch_focus(herdr, terminal)) if herdr else None,
+    )
+
+
+def cmd_ui(args: argparse.Namespace) -> int:
+    if not 0 <= args.port <= 65535 or args.idle_timeout < 0:
+        raise ValueError("--port 必须在 0–65535 之间，--idle-timeout 必须为非负整数")
+    repo = _viz_repo(args.repo)
+    run_id, batch_id = _viz_scope(args, repo)
+    repo_path = None if args.run is not None and args.repo is None else repo
+    return viz_web.serve_viz_ui(
+        db_path=default_ledger_path(), run_id=run_id, batch_id=batch_id, repo_path=repo_path,
+        host="127.0.0.1", port=args.port, open_browser=not args.no_open, idle_timeout_secs=args.idle_timeout,
+    )
+
+
+def _run_context(args: argparse.Namespace) -> tuple[Ledger, dict, WorkerIdentity]:
+    identity = args.identity
+    ledger = Ledger()
+    run_id = identity.run_id if identity.is_worker else args.run or identity.run_id
+    if not run_id and not args.required_run:
+        runs = ledger.list_runs(repo_path=str(Path.cwd()), limit=1)
+        if runs:
+            run_id = runs[0]["run_id"]
+    if not run_id:
+        raise ValueError("请用 --run 指定 run ID")
+    run = ledger.get_run(run_id)
+    if run is None:
+        raise ValueError(f"找不到 run {run_id!r}")
+    if identity.is_worker:
+        attempt = ledger.get_attempt(identity.attempt_id)
+        if attempt is not None and (attempt["run_id"], attempt["task_id"]) != (run_id, identity.task_id):
+            raise WorkerForbidden("Worker 的 attempt 不属于当前 run 和任务")
+    return ledger, run, identity
+
+
+def cmd_wait(args: argparse.Namespace) -> int:
+    if args.for_event is None and not args.run and not args.identity.is_worker:
+        args.timeout = int(args.timeout) if args.timeout is not None else 600
+        return v1_driver.cmd_wait(args)
+    if args.batch is not None:
+        raise ValueError("事件等待不能与 --batch 一起使用")
+    if args.after < 0 or args.quorum < 1 or (args.timeout is not None and not math.isfinite(args.timeout)):
+        raise ValueError("请使用有效的游标、quorum 和超时")
+    ledger, run, _ = _run_context(args)
+    result = EventComms(ledger).wait_for(
+        run["run_id"], for_event=args.for_event or "any", after_seq=args.after,
+        task_id=args.task, to=args.to.lstrip("@") if args.to else None, subject_sha=args.subject_sha,
+        quorum=args.quorum, wait_any=args.wait_any, timeout_secs=60 if args.timeout is None else args.timeout,
+        require_heterogeneous=args.heterogeneous, only_decision=args.decision,
+    )
+    if args.json:
+        _output(args, result.to_dict())
+    else:
+        print(f"{result.status} (cursor={result.cursor})")
+        for event in result.events:
+            print(f"[{event.seq}] {event.type} {event.actor} {event.payload.get('text', '')}".rstrip())
+        if result.diagnostics:
+            print(result.diagnostics)
+    return {"matched": EXIT_OK, "timeout": EXIT_TIMEOUT}.get(result.status, EXIT_FAILED)
+
+
+def cmd_status(args: argparse.Namespace) -> int:
+    if not (args.run or args.runs or args.identity.is_worker):
+        return v1_driver.cmd_status(args)
+    if args.runs and not args.identity.is_worker:
+        if args.run:
+            raise ValueError("--run 与 --runs 不能同时使用")
+        records = Ledger().list_runs()
+        _output(args, {"runs": records}, "\n".join(f"{r['run_id']} {r['status']} {r['repo_path']}" for r in records))
+        return EXIT_OK
+    ledger, run, _ = _run_context(args)
+    run_id = run["run_id"]
+    board = ledger.get_board(run_id)
+    attempts = ledger.list_attempts(run_id)
+    cursor = ledger.latest_seq(run_id)
+    result = {"run": run, "board": board.to_dict() if board else None, "attempts": attempts, "cursor": cursor}
+    lines = [f"{run_id} {run['status']} (cursor={cursor})"]
+    if board:
+        lines.extend(f"  {task.id} {task.status} {task.title}" for task in board.tasks)
+    lines.extend(f"  {attempt['attempt_id']} {attempt['task_id']} {attempt['status']}" for attempt in attempts)
+    _output(args, result, "\n".join(lines))
+    return EXIT_OK
+
+
+def _submit_verdict(args: argparse.Namespace, run: dict, identity: WorkerIdentity, ledger: Ledger) -> AuditVerdict:
+    data = _object(_json_file(args.file)).copy()
+    if identity.is_worker:
+        # The ledger's verdict upsert accepts existing IDs within a run. Allocate a new ID for each worker submission.
+        data.pop("verdict_id", None)
+        data["task_id"] = identity.task_id
+        data["attempt_id"] = identity.attempt_id
+        attempt = ledger.get_attempt(identity.attempt_id)
+        runner = attempt["runner"] if attempt else identity.actor
+        data.update(auditor_runner=runner, model_family=runner_family(runner))
+    data["run_id"] = run["run_id"]
+    data.setdefault("task_id", identity.task_id or ExecutionSpec.from_dict(run["spec"]).task_id)
+    data.setdefault("attempt_id", identity.attempt_id)
+    data.setdefault("auditor_runner", identity.actor or "coordinator")
+    data.setdefault("model_family", runner_family(data["auditor_runner"]))
+    data.setdefault("summary", "")
+    data["passed"] = parse_strict_bool(data.get("passed"), field_name="passed")
+    data["verify_passed"] = parse_strict_bool(data.get("verify_passed", False), field_name="verify_passed")
+    decision = data.get("decision", "pass" if data["passed"] else "fail")
+    if type(decision) is bool:
+        decision = "pass" if decision else "fail"
+    if decision not in VERDICT_DECISIONS or data["passed"] != (decision == "pass"):
+        raise ValueError("verdict 的 passed 与 decision 不一致")
+    data["decision"] = decision
+    if data.get("kind", "independent_audit") not in VERDICT_KINDS:
+        raise ValueError("无效的 verdict kind")
+    return AuditVerdict(**{f.name: data[f.name] for f in fields(AuditVerdict) if f.name in data})
+
+
+def cmd_data(args: argparse.Namespace) -> int:
+    ledger, run, identity = _run_context(args)
+    run_id = run["run_id"]
+    spec = ExecutionSpec.from_dict(run["spec"])
+    task_id, attempt_id = identity.task_id or spec.task_id, identity.attempt_id
+    actor = identity.actor or "coordinator"
+    comms = EventComms(ledger)
+    memory = SharedMemory(ledger, comms)
+    action = getattr(args, "action", None)
+    match args.cmd, action:
+        case "mention", _:
+            result = comms.send_mention(
+                run_id, actor=actor, to=args.target.lstrip("@"), text=args.text, task_id=task_id,
+                attempt_id=attempt_id, in_reply_to=args.in_reply_to, subject_sha=args.subject_sha,
+                wakeup=not args.no_wakeup,
+            ).to_dict()
+        case "note", "add":
+            content = _read_text(args.file) if args.file else args.text
+            if not content.strip():
+                raise ValueError("note 内容不能为空")
+            result = ledger.save_note(run_id, task_id, attempt_id, actor, content)
+            ledger.append_event(
+                run_id, "note.added", actor, task_id=task_id, attempt_id=attempt_id,
+                payload_ref=result["path"], payload={"note_id": result["note_id"]},
+            )
+        case "note", "next":
+            if args.file and args.next_instructions is not None:
+                raise ValueError("--file 与 --next 不能同时使用")
+            if not args.file and not args.next_instructions:
+                raise ValueError("--snapshot-sha 需要配合 --next 使用")
+            data = _object(_json_file(args.file)) if args.file else {
+                "snapshot_sha": args.snapshot_sha, "next_instructions": args.next_instructions,
+            }
+            attempt = ledger.get_attempt(attempt_id) if attempt_id else None
+            if identity.is_worker:
+                data.pop("id", None)
+                data.pop("checkpoint_id", None)
+                data.update(task_id=task_id, attempt_id=attempt_id)
+                if attempt:
+                    data.update(branch=attempt["branch"], runner=attempt["runner"])
+            data["run_id"] = run_id
+            data.setdefault("task_id", task_id)
+            data.setdefault("attempt_id", attempt_id)
+            data.setdefault("base_sha", run["base_sha"])
+            if args.done:
+                data["done"] = True
+            path, checkpoint = memory.publish_next(NextCheckpoint.from_dict(data), actor=actor)
+            result = {**checkpoint.to_dict(), "path": str(path)}
+        case "artifact", "add":
+            file = Path(args.file).expanduser()
+            if not attempt_id:
+                candidates = ledger.list_attempts(run_id)
+                match_attempt = next(
+                    (attempt for attempt in reversed(candidates) if attempt["work_dir"] and
+                     file.absolute().is_relative_to(Path(attempt["work_dir"]).resolve())), None,
+                )
+                if match_attempt:
+                    task_id, attempt_id = match_attempt["task_id"], match_attempt["attempt_id"]
+            manifest = memory.publish_artifact(
+                run_id, task_id, attempt_id, base_sha=run["base_sha"], subject_sha=args.subject_sha,
+                files=[(args.kind, file)], actor=actor,
+            )
+            result = manifest.to_dict()
+        case "artifact", "list":
+            result = [manifest.to_dict() for manifest in ledger.list_manifests(run_id)]
+        case "verdict", "submit":
+            path, verdict = memory.submit_verdict(_submit_verdict(args, run, identity, ledger), actor=actor)
+            result = {**verdict.to_dict(), "path": str(path)}
+        case "verdict", "show":
+            if args.id:
+                verdict = ledger.get_verdict(args.id)
+                if verdict is None or verdict.run_id != run_id:
+                    raise ValueError(f"在当前 run 中找不到 verdict {args.id!r}")
+                result = verdict.to_dict()
+            else:
+                result = [verdict.to_dict() for verdict in ledger.list_verdicts(run_id)]
+        case "verdict", "compare":
+            result = memory.compare_run_verdict(run_id, args.audit, args.against).to_dict()
+        case "board", "show":
+            board = ledger.get_board(run_id)
+            result = board.to_dict() if board else None
+        case "board", "apply":
+            data = _json_file(args.file)
+            if isinstance(data, dict):
+                if data.get("run_id") not in (None, run_id):
+                    raise ValueError("任务板文件的 run_id 与 --run 不一致")
+                data = data.get("tasks")
+            if not isinstance(data, list):
+                raise ValueError("任务板必须包含 tasks 列表")
+            tasks = [BoardTask.from_dict(_object(task)) for task in data]
+            validate_board_dag(tasks, check_parallel_path_overlap=spec.isolation != "worktree")
+            board = ledger.save_board(TaskBoard(run_id=run_id, tasks=tasks), expected_revision=args.expected_revision)
+            result = board.to_dict()
+            ledger.append_event(run_id, "board.updated", actor, payload=result)
+        case _:
+            raise ValueError("未知数据面命令")
+    _output(args, result)
+    return EXIT_OK
+
+
+def _build_run_cleanup_fn(
+    attempts: list[dict[str, Any]],
+    *,
+    repo_path: str,
+    main_work_dir: str | None,
+):
+    repo = Path(repo_path).expanduser().resolve()
+    main_work = Path(main_work_dir).expanduser().resolve() if main_work_dir else repo
+    terminal_ids: list[str] = []
+    extra_worktrees: list[Path] = []
+    for attempt in attempts:
+        tid = str(attempt.get("terminal_id") or "").strip()
+        if tid and tid not in terminal_ids:
+            terminal_ids.append(tid)
+        raw_dir = str(attempt.get("work_dir") or "").strip()
+        if raw_dir:
+            candidate = Path(raw_dir).expanduser().resolve()
+            if candidate != repo and candidate != main_work and candidate not in extra_worktrees:
+                extra_worktrees.append(candidate)
+
+    if not terminal_ids and not extra_worktrees:
+        return None
+
+    def cleanup() -> dict[str, Any]:
+        errors: list[str] = []
+        for tid in terminal_ids:
+            try:
+                v1_driver.close_terminal_by_id(tid)
+            except (OSError, RuntimeError, subprocess.SubprocessError) as exc:
+                errors.append(f"terminal {tid}: {exc}")
+        if extra_worktrees:
+            listed = subprocess.run(
+                ["git", "-C", str(repo), "worktree", "list", "--porcelain", "-z"],
+                capture_output=True, text=True, check=False,
+            )
+            registered = set(listed.stdout.split("\0")) if listed.returncode == 0 else set()
+            removed_any = False
+            for worktree in extra_worktrees:
+                if f"worktree {worktree}" in registered:
+                    res = subprocess.run(
+                        ["git", "-C", str(repo), "worktree", "remove", "--force", "--", str(worktree)],
+                        capture_output=True, text=True, check=False,
+                    )
+                    if res.returncode != 0:
+                        errors.append(f"worktree {worktree}: {(res.stderr or res.stdout).strip()}")
+                    else:
+                        removed_any = True
+                        parent = worktree.parent
+                        if parent.name.startswith("hflow-") and parent.is_dir():
+                            try:
+                                shutil.rmtree(parent)
+                            except OSError:
+                                pass
+            if removed_any:
+                subprocess.run(["git", "-C", str(repo), "worktree", "prune"], capture_output=True, text=True, check=False)
+        return {"ok": not errors, "errors": errors}
+
+    return cleanup
+
+
+def cmd_closeout(args: argparse.Namespace) -> int:
+    emitter = EventEmitter(json_mode=args.json_events, run_id=args.run or "")
+    work_dir, branch, target = args.work_dir, args.branch, args.target
+    options: dict[str, Any] = {}
+    if args.run:
+        ledger, run, _ = _run_context(args)
+        spec = ExecutionSpec.from_dict(run["spec"])
+        summary = run["summary"]
+        attempts = ledger.list_attempts(args.run)
+        work_dir = work_dir or summary.get("work_dir")
+        branch = branch or summary.get("work_branch") or summary.get("branch")
+        target = target or spec.target_branch or (run["target_ref"] if run["target_ref"] != "HEAD" else None)
+        if target:
+            target = target.removeprefix("refs/heads/")
+        expected_sha = summary.get("verified_sha") or summary.get("subject_sha")
+        if branch and not work_dir:
+            work_dir = next((attempt["work_dir"] for attempt in reversed(attempts)
+                             if attempt["branch"] == branch and attempt["work_dir"]), None)
+        cleanup_fn = _build_run_cleanup_fn(
+            attempts, repo_path=args.repo or spec.repo_path, main_work_dir=work_dir,
+        )
+        options.update(
+            apply=args.apply, run_id=args.run, comms=EventComms(ledger, emitter),
+            allowed_paths=spec.paths or None, expected_verified_sha=expected_sha,
+        )
+        if cleanup_fn is not None:
+            options["cleanup_terminals_fn"] = cleanup_fn
+    else:
+        spec = ExecutionSpec.from_dict({
+            "version": "2.0", "repoPath": args.repo or ".",
+            "taskId": args.task_id or new_id("closeout"), "title": args.title or "Automated closeout",
+            "project": args.project or Path(args.repo or ".").resolve().name,
+        })
+    policy = spec.closeout_policy
+    spec.closeout_policy = replace(
+        policy, mode="open_pr" if args.protected else policy.mode,
+        protected_repo=args.protected or policy.protected_repo,
+        auto_push=args.auto_push or policy.auto_push, cleanup_all=policy.cleanup_all and not args.no_cleanup,
+    )
+    result = run_closeout(
+        spec, repo_path=args.repo or spec.repo_path, work_dir=work_dir, work_branch=branch,
+        target_branch=target, emitter=emitter, **options,
+    )
+    if not args.json_events:
+        _output(args, result.to_dict(), f"CLOSEOUT [{result.status}] {result.summary}")
+    elif args.json:
+        emitter.emit("result", **result.to_dict())
+    return EXIT_OK if result.ok else EXIT_FAILED
+
+
+def cmd_nodes(args: argparse.Namespace) -> int:
+    nodes = probe_fleet(include_local=True)
+    _output(args, {"nodes": [node.to_dict() for node in nodes]}, "\n".join(
+        f"{node.host_alias} {'在线' if node.online else '离线'} {node.executor_kind} "
+        f"active={node.active_jobs}/{node.max_concurrent or '?'} {', '.join(node.available_clis)}".rstrip()
+        for node in nodes
+    ))
+    return EXIT_OK
+
+
+def cmd_sync_nodes(args: argparse.Namespace) -> int:
+    nodes = probe_fleet(include_local=False)
+    hosts = set(_csv(args.hosts))
+    if hosts:
+        unknown = hosts - {name for node in nodes for name in (node.host_alias, node.id)}
+        if unknown:
+            raise ValueError("未知主机 " + ", ".join(sorted(unknown)))
+        nodes = [node for node in nodes if node.host_alias in hosts or node.id in hosts]
+    result = sync_hflow_to_nodes(str(_bundle_path()), nodes) if nodes else {}
+    _output(args, result, "\n".join(
+        f"[{'OK' if record.get('ok') else 'FAIL'}] {host} {record.get('error') or ''}".rstrip()
+        for host, record in result.items()
+    ))
+    return EXIT_OK if all(record.get("ok") for record in result.values()) else EXIT_FAILED
+
+
+def _bundle_path() -> Path:
+    installed = shutil.which("hflow")
+    candidates = [Path(sys.argv[0]), Path(__file__).resolve().parents[2] / "dist" / "hflow"]
+    if installed:
+        candidates.append(Path(installed))
+    for path in candidates:
+        if path.is_file():
+            with path.open("rb") as source:
+                source.readline(128)
+                if source.readline(128).startswith(b"HFLOW_BUILD_MANIFEST = "):
+                    return path.resolve()
+    raise ValueError("需要可同步的单文件 hflow，请先生成 dist/hflow")
+
+
+def _load_optional_telemetry(*, days: float = 7.0, group_by: str = "runner") -> dict[str, Any]:
+    if not default_ledger_path().is_file():
+        return {}
+    try:
+        return Ledger().summarize_runner_telemetry(
+            window_secs=max(0.0, float(days)) * 86400.0,
+            group_by=group_by,
+        )
+    except Exception:
+        return {}
+
+
+def _format_models_doctor(diag: dict[str, Any]) -> str:
+    lines = ["=== hflow models doctor ==="]
+    updated = diag.get("catalog_updated_at") or "none"
+    exp = "expired" if diag.get("catalog_expired") else "fresh"
+    lines.append(f"Catalog: present={diag.get('catalog_present')} updated_at={updated} ({exp})")
+
+    clis = diag.get("clis") or {}
+    if clis:
+        lines.append("\n[CLIs]")
+        for cli_name, info in clis.items():
+            tag = "OK" if info.get("ok") else "MISS"
+            ver = f" ({info['version']})" if info.get("version") else ""
+            detail = (
+                f"{info.get('model_count', 0)} models"
+                + (f", default={info['default_model']}" if info.get("default_model") else "")
+                if info.get("ok")
+                else (info.get("error") or "unavailable")
+            )
+            lines.append(f"  [{tag:<8}] {cli_name:<14}{ver} -> {detail}")
+
+    adapted_map = {item["slot"]: item for item in (diag.get("adapted_slots") or [])}
+    degraded_set = set(diag.get("degraded_slots") or ())
+    lines.append("\n[Slots]")
+    for slot in diag.get("slots") or []:
+        name = slot["slot"]
+        model_display = slot.get("effective_model") or slot.get("model_id") or "(native)"
+        if slot.get("warning"):
+            tag = "PIN-WARN"
+        elif name in adapted_map:
+            tag = "ADAPTED"
+        elif clis and slot.get("cli") in clis and not clis[slot["cli"]].get("ok"):
+            tag = "MISS"
+        else:
+            tag = "OK"
+        extra = f" [{slot.get('source', '')}]"
+        if name in degraded_set:
+            extra += " [DEGRADED]"
+        if name in adapted_map:
+            extra += f" ({adapted_map[name]['from']} -> {adapted_map[name]['to']})"
+        if slot.get("warning"):
+            extra += f" — {slot['warning']}"
+        lines.append(f"  [{tag:<8}] {name:<14} ({slot.get('model_family', 'unknown')}) -> {model_display}{extra}")
+
+    race_fams = diag.get("race_families") or []
+    audit_fams = diag.get("audit_families") or []
+    lines.append(
+        f"\nHeterogeneity: race={'READY' if diag.get('heterogeneous_race_ready') else 'LIMITED'} "
+        f"({', '.join(race_fams) or 'none'}) | "
+        f"audit={'READY' if diag.get('heterogeneous_audit_ready') else 'LIMITED'} "
+        f"({', '.join(audit_fams) or 'none'})"
+    )
+    return "\n".join(lines)
+
+
+def cmd_models(args: argparse.Namespace) -> int:
+    action = getattr(args, "models_action", None) or "show"
+    args.json = bool(getattr(args, "json", False) or getattr(args, "show_json", False))
+
+    if action == "show":
+        cli_filter = getattr(args, "cli", None) or getattr(args, "show_cli", None)
+        tier_filter = getattr(args, "tier", None) or getattr(args, "show_tier", None)
+        do_refresh = bool(getattr(args, "refresh", False) or getattr(args, "show_refresh", False))
+        verbose = bool(getattr(args, "verbose", False) or getattr(args, "show_verbose", False))
+        stack = model_stack.ModelStack()
+        telemetry = {
+            **_load_optional_telemetry(group_by="runner"),
+            **_load_optional_telemetry(group_by="model"),
+        }
+        slots = stack.resolve_all(
+            cli=cli_filter,
+            tier=tier_filter,
+            telemetry=telemetry,
+            refresh=do_refresh,
+        )
+        cat = stack.catalog(refresh=False)
+        payload = {
+            "catalog_present": cat is not None,
+            "catalog_updated_at": cat.updated_at if cat is not None else "",
+            "slots": [s.to_dict() for s in slots],
+        }
+        human = model_stack.format_slots_table(slots, telemetry=telemetry, verbose=verbose, catalog=cat)
+        _output(args, payload, human)
+        return EXIT_OK
+
+    if action == "refresh":
+        stack_before = model_stack.ModelStack()
+        before = stack_before.resolve_all(refresh=False)
+        clis = getattr(args, "cli", None) or None
+        cat = model_stack.refresh_catalog(clis=clis)
+        stack_after = model_stack.ModelStack(catalog=cat)
+        after = stack_after.resolve_all(refresh=False)
+        diffs = model_stack.diff_resolutions(before, after, include_source_changes=False)
+        payload = {
+            "ok": True,
+            "updated_at": cat.updated_at,
+            "catalog_path": str(model_stack.catalog_path()),
+            "clis": {
+                k: {
+                    "ok": v.ok,
+                    "version": v.version,
+                    "unified": v.unified,
+                    "model_count": len(v.models),
+                    "default_model": v.default_model,
+                    "error": v.error,
+                }
+                for k, v in cat.clis.items()
+            },
+            "diffs": diffs,
+            "slots": [s.to_dict() for s in after],
+        }
+        lines = [f"Refreshed model catalog at {model_stack.catalog_path()} ({cat.updated_at})"]
+        for k, v in cat.clis.items():
+            tag = "OK" if v.ok else "SKIP"
+            info = f"{len(v.models)} models" if v.ok else (v.error or "unavailable")
+            lines.append(f"  [{tag:<4}] {k:<14} {info}")
+        if diffs:
+            lines.append("Slot changes:")
+            for d in diffs:
+                lines.append(f"  - {d['slot']}: {d['old_model'] or '(native)'} -> {d['new_model'] or '(native)'}")
+        else:
+            lines.append("Slot changes: (none)")
+        _output(args, payload, "\n".join(lines))
+        return EXIT_OK
+
+    if action == "list":
+        cli_filter = getattr(args, "cli", None)
+        if getattr(args, "refresh", False):
+            cat = model_stack.refresh_catalog(clis=[cli_filter] if cli_filter else None)
+        else:
+            cat = model_stack.load_catalog()
+        models = model_stack.list_catalog_models(
+            cat,
+            cli=cli_filter,
+            family=getattr(args, "family", None),
+            filter_kw=getattr(args, "filter", None),
+        )
+        payload = {
+            "catalog_present": cat is not None,
+            "count": len(models),
+            "models": [m.to_dict() for m in models],
+        }
+        human = (
+            "(no cached catalog; run 'hflow models refresh' or pass --refresh)"
+            if cat is None
+            else model_stack.format_catalog_table(models)
+        )
+        _output(args, payload, human)
+        return EXIT_OK
+
+    if action == "pin":
+        res = model_stack.pin_slot(args.slot, args.model_id, force=bool(args.force))
+        human = f"Pinned {res['slot']} ({res['cli']}) -> {res['model_id']}"
+        if res.get("warning"):
+            human += f"\nWarning: {res['warning']}"
+        _output(args, res, human)
+        return EXIT_OK
+
+    if action == "unpin":
+        res = model_stack.unpin_slot(args.slot)
+        human = (
+            f"Unpinned {res['slot']} (was {res['removed']})"
+            if res.get("was_pinned")
+            else f"Slot {res['slot']} was not pinned"
+        )
+        _output(args, res, human)
+        return EXIT_OK
+
+    if action == "stats":
+        if not math.isfinite(args.days) or args.days < 0:
+            raise ValueError("--days 必须为非负有限数")
+        stats = _load_optional_telemetry(days=args.days, group_by=args.by)
+        payload = {
+            "days": args.days,
+            "group_by": args.by,
+            "stats": {k: v.to_dict() for k, v in stats.items()},
+        }
+        _output(args, payload, model_stack.format_stats_table(stats, group_by=args.by))
+        return EXIT_OK
+
+    if action == "doctor":
+        stack = model_stack.ModelStack()
+        telemetry = {
+            **_load_optional_telemetry(group_by="runner"),
+            **_load_optional_telemetry(group_by="model"),
+        }
+        diag = model_stack.diagnose_stack(
+            stack,
+            telemetry=telemetry,
+            refresh=not bool(args.no_refresh),
+        )
+        _output(args, diag, _format_models_doctor(diag))
+        return EXIT_OK
+
+    raise ValueError(f"未知 models 子命令: {action}")
+
+
+def cmd_selftest(args: argparse.Namespace) -> int:
+    report = selftest.run_selftest(
+        tier=args.tier,
+        repo_tests=bool(args.repo_tests),
+        require_clis=tuple(args.require_cli or ()),
+        live_smoke=bool(args.live_smoke),
+        smoke_runner=str(args.smoke_runner or ""),
+        record_incidents=not bool(args.no_record),
+    )
+    _output(args, report.to_dict(), selftest.format_selftest_report(report))
+    return selftest.exit_code_for_report(report)
+
+
+def cmd_evolve(args: argparse.Namespace) -> int:
+    action = args.evolve_action
+    ledger = Ledger()
+
+    if action == "status":
+        incidents = ledger.list_incidents(status=None if args.all else "open", limit=200)
+        checks, recs = selftest.run_l3_audit(ledger)
+        payload = {
+            "open_count": sum(1 for i in incidents if i.get("status") == "open"),
+            "total_listed": len(incidents),
+            "incidents": incidents,
+            "checks": [c.to_dict() for c in checks],
+            "recommendations": recs,
+        }
+        if not incidents:
+            human = "(no incidents recorded)" if args.all else "(no open incidents)"
+        else:
+            lines = [f"Incidents ({len(incidents)} listed):"]
+            for inc in incidents:
+                excerpt = str(inc.get("excerpt_redacted") or "").replace("\n", " ")[:90]
+                target = inc.get("runner_id") or inc.get("binary") or "-"
+                lines.append(
+                    f"  {inc['incident_id']} [{inc['status']}] x{inc['count']} "
+                    f"{inc['category']} ({target}) — {excerpt}"
+                )
+            human = "\n".join(lines)
+        _output(args, payload, human)
+        return EXIT_OK
+
+    if action == "recommend":
+        checks, recs = selftest.run_l3_audit(ledger)
+        payload = {
+            "recommendations": recs,
+            "checks": [c.to_dict() for c in checks],
+        }
+        if not recs:
+            human = "(no evolution recommendations)"
+        else:
+            lines = [f"Evolution recommendations ({len(recs)}):"]
+            for idx, rec in enumerate(recs, 1):
+                lines.append(f"  {idx}. [{rec.get('priority', 'medium').upper()}] {rec.get('summary')}")
+                if rec.get("action"):
+                    lines.append(f"     action: {rec['action']}")
+                if rec.get("command"):
+                    lines.append(f"     run:    {rec['command']}")
+            human = "\n".join(lines)
+        _output(args, payload, human)
+        return EXIT_OK
+
+    if action == "export-fixture":
+        out_dir = Path(args.out).expanduser() if args.out else Path("tests/fixtures/incidents")
+        dest = selftest.export_incident_fixture(ledger, args.incident_id, out_dir)
+        payload = {
+            "ok": True,
+            "incident_id": args.incident_id,
+            "fixture_path": str(dest),
+        }
+        _output(args, payload, f"Exported redacted incident fixture: {dest}")
+        return EXIT_OK
+
+    if action == "apply":
+        res = selftest.apply_local_evolution(ledger)
+        human = (
+            f"evolve apply: ok={res['ok']} catalog_refreshed={res['catalog_refreshed']} "
+            f"resolved_incidents={res['resolved_incidents']} "
+            f"cleared_runners={len(res['cleared_runners'])}"
+        )
+        _output(args, res, human)
+        return EXIT_OK if res.get("ok") else EXIT_FAILED
+
+    if action == "dismiss":
+        inc = ledger.get_incident(args.incident_id)
+        if inc is None:
+            raise ValueError(f"Unknown incident ID: {args.incident_id}")
+        ledger.update_incident_status(args.incident_id, "ignored")
+        payload = {"ok": True, "incident_id": args.incident_id, "status": "ignored"}
+        _output(args, payload, f"Dismissed incident {args.incident_id} (status=ignored)")
+        return EXIT_OK
+
+    raise ValueError(f"未知 evolve 子命令: {action}")
+
+
+def cmd_version(args: argparse.Namespace) -> int:
+    _output(args, {"version": HFLOW_VERSION}, f"hflow {HFLOW_VERSION}")
+    return EXIT_OK
+
+
+def main(argv: list[str] | None = None) -> int:
+    argv = list(sys.argv[1:] if argv is None else argv)
+    identity = WorkerIdentity.from_env()
+    # Recognize forbidden commands even when their arguments are missing or invalid.
+    if identity.is_worker:
+        command = _command_tokens(argv)
+        if command:
+            name, *tail = command
+            action = tail[0] if tail else None
+            if name in CONTROL_PLANE_COMMANDS or (name, action) in {("board", "apply"), ("verdict", "compare")}:
+                _, message = check_worker_guard(name, argparse.Namespace(action=action if name in ("board", "verdict") else None), identity)
+                print(f"错误：{message}", file=sys.stderr)
+                return EXIT_FORBIDDEN
+    try:
+        args = build_parser().parse_args(argv)
+    except SystemExit as exc:
+        return int(exc.code)
+    allowed, message = check_worker_guard(args.cmd, args, identity)
+    if not allowed:
+        print(f"错误：{message}", file=sys.stderr)
+        return EXIT_FORBIDDEN
+
+    original_cwd = None
+    try:
+        if identity.is_worker:
+            if not all((identity.run_id, identity.task_id, identity.attempt_id, identity.actor)):
+                raise WorkerForbidden("缺少 Worker 所属的 run、task、attempt 或 actor")
+            if getattr(args, "run", None) not in (None, identity.run_id):
+                raise WorkerForbidden("Worker 只能访问环境绑定的 run")
+            args.run = identity.run_id
+        args.identity = identity
+        v1_driver.setup_env()
+        if args.cwd:
+            work_dir = Path(args.cwd).expanduser().resolve()
+            original_cwd = Path.cwd()
+            os.chdir(work_dir)
+        return args.func(args)
+    except (WorkerForbidden, LedgerConflictError, ValueError, TypeError, OSError,
+            LedgerError, sqlite3.Error, RuntimeError, subprocess.SubprocessError) as exc:
+        print(f"错误：{exc}", file=sys.stderr)
+        if isinstance(exc, WorkerForbidden):
+            return EXIT_FORBIDDEN
+        if isinstance(exc, LedgerConflictError):
+            return EXIT_CONFLICT
+        return EXIT_INVALID_INPUT if isinstance(exc, (ValueError, TypeError, FileNotFoundError)) else EXIT_FAILED
+    finally:
+        if original_cwd is not None:
+            os.chdir(original_cwd)
+
+
+if __name__ == "__main__":
+    sys.exit(main())
