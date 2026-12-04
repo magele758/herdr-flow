@@ -685,6 +685,59 @@ class FormationTests(unittest.TestCase):
         self.assertEqual(result["audit"]["auditor_runner"], "custom-c")
         self.assertEqual(result["audit"]["model_family"], "family-two")
 
+    def test_custom_slots_tiers_and_disabled_models_drive_real_candidate_discovery(self):
+        home = self.root / "home"
+        home.mkdir()
+        (home / "config.json").write_text(json.dumps({
+            "executors": {
+                "grok": {"disabled_models": ["dead-vendor/broken-1"]},
+            },
+            "model_stack": {
+                "global_exclude_patterns": ["dead-prefix/*"],
+                "disabled_slots": ["cursor-glm", "omp-glm"],
+                "slots": {
+                    "grok-deepseek": {
+                        "cli": "grok", "tier": "high", "family": "deepseek",
+                        "quota_bucket": "magpie", "readonly_capable": False,
+                        "fallback_model": "deepseek-v4-pro",
+                    },
+                    "cursor-gemini": {
+                        "cli": "cursor-agent", "tier": "audit", "family": "gemini",
+                        "quota_bucket": "cursor", "readonly_capable": True,
+                        "fallback_model": "gemini-4-carbon-high",
+                    },
+                },
+                "pins": {
+                    "grok-deepseek": "deepseek-v4-pro",
+                    "cursor-gemini": "gemini-4-carbon-high",
+                },
+                "tiers": {
+                    "high": ["grok-deepseek", "codex", "agy"],
+                    "mid": ["grok", "cursor-mid"],
+                    "low": ["omp"],
+                    "audit": ["cursor-gemini", "codex"],
+                },
+            },
+        }), encoding="utf-8")
+        present = {"codex", "grok", "agy", "cursor-agent", "omp"}
+        with patch.dict(os.environ, {"HFLOW_HOME": str(home)}), \
+                patch("hflow.formations.shutil.which", side_effect=lambda b: f"/bin/{b}" if b in present else None), \
+                patch("hflow.v1_driver.cursor_agent_is_unified", return_value=False):
+            race_spec = self.spec(
+                "race", dry_run=True,
+                runners=["grok-deepseek", "codex", "agy", "grok:dead-vendor/broken-1", "omp:dead-prefix/m1"],
+            )
+            plan = FormationOrchestrator(race_spec, None).plan_preview()
+            self.assertEqual(plan["runners"][:3], ["grok-deepseek", "codex", "agy"])
+            self.assertNotIn("grok:dead-vendor/broken-1", plan["runners"])
+            self.assertNotIn("omp:dead-prefix/m1", plan["runners"])
+            self.assertNotIn("cursor-glm", plan["runners"])
+            self.assertEqual(plan["audit_runners"][:2], ["cursor-gemini", "codex"])
+            self.assertEqual(plan["blockers"], [])
+
+            decomp_plan = FormationOrchestrator(self.spec("decompose", dry_run=True), None).plan_preview()
+            self.assertEqual(decomp_plan["runners"][:2], ["grok", "cursor-mid"])
+
 
 if __name__ == "__main__":
     unittest.main()

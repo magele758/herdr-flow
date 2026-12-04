@@ -14,7 +14,7 @@ from threading import Lock, Thread
 import time
 from typing import Any, Protocol
 
-from . import memory as memory_module, repo_rules, v1_driver, viz_auto
+from . import memory as memory_module, model_stack, repo_rules, v1_driver, viz_auto
 from .comms import EventComms
 from .contracts import (
     AuditVerdict, BoardTask, Briefing, DEFAULT_MAX_CONCURRENT_JOBS, EventEmitter,
@@ -271,7 +271,22 @@ class FormationOrchestrator:
 
     def _family(self, runner: str) -> str:
         profile = self._profiles.get(runner)
-        return profile.model_family if profile is not None else runner_family(runner)
+        if profile is not None:
+            return profile.model_family
+        if getattr(self.executor, "available_runners", None) is None and runner != "mock" and ":" not in runner:
+            stack = model_stack.ModelStack()
+            canon = model_stack.canonical_slot(runner)
+            rule = stack.rules().get(canon)
+            if rule is not None and rule != model_stack.DEFAULT_SLOT_RULES.get(canon):
+                try:
+                    resolved = stack.resolve_slot(canon, refresh=False)
+                    if resolved.model_family and resolved.model_family != "unknown":
+                        return resolved.model_family
+                except Exception:
+                    pass
+                if rule.family and rule.family != "unknown":
+                    return rule.family
+        return runner_family(runner)
 
     def _candidate_ids(self, *, readonly: bool = False) -> list[str]:
         mock = self._mock_runners()
@@ -280,19 +295,49 @@ class FormationOrchestrator:
             return list(dict.fromkeys([*(runner for runner in requested if runner in mock), *mock]))
 
         explicit_mock = any(_runner_id(r) == "mock" for r in requested if r)
-        ids = list(dict.fromkeys([*(_runner_id(runner) for runner in requested if runner), *_BUILTINS]))
+        stack = model_stack.ModelStack()
+        tiers = stack.tiers()
+        rules = stack.rules()
+        mode = self.mode or resolve_formation(self.spec)[0]
+        if readonly:
+            default_slots = [
+                *tiers.get("audit", ()),
+                *(slot for slot, rule in rules.items() if rule.readonly_capable),
+            ]
+        elif self.spec.complexity == "simple":
+            default_slots = [*tiers.get("low", ()), *tiers.get("mid", ()), *tiers.get("high", ()), *rules]
+        elif mode == "decompose" and self.spec.complexity != "complex":
+            default_slots = [*tiers.get("mid", ()), *tiers.get("high", ()), *tiers.get("low", ()), *rules]
+        else:
+            default_slots = [*tiers.get("high", ()), *tiers.get("mid", ()), *tiers.get("low", ()), *rules]
+        disabled = stack.disabled_slots()
+        req_ids = [_runner_id(runner) for runner in requested if runner]
+        def_ids = [_runner_id(slot) for slot in default_slots if slot]
+        builtin_ids = [rid for rid in _BUILTINS if rid != "mock" and model_stack.canonical_slot(rid) not in disabled]
+        ordered = [*def_ids, *req_ids, *builtin_ids] if (readonly and mode != "audit") else [*req_ids, *def_ids, *builtin_ids]
+        ids = list(dict.fromkeys(ordered))
         candidates = []
         for runner in ids:
-            base = runner.split(":", 1)[0]
+            base, explicit, model = runner.partition(":")
             if base == "mock":
                 if explicit_mock and not readonly:
                     candidates.append("mock")
                 continue
-            if base not in _BUILTINS:
+            executor = stack.runner_executor(runner)
+            if executor is None:
                 continue
-            binary = v1_driver.RUNNERS["omp" if base == "glm-5.3" else base]["bin"]
-            if readonly and base not in {"codex", "claude"} and binary != "cursor-agent":
+            cli, meta, rule = executor
+            if not meta["enabled"]:
                 continue
+            if explicit and stack.disabled_model_reason(cli, model):
+                continue
+            binary = str(meta["bin"] or cli)
+            if readonly:
+                ro = meta["supports_readonly"]
+                if ro is None:
+                    ro = (not v1_driver.cursor_agent_is_unified(binary)) if cli == "cursor-agent" else bool(rule and rule.readonly_capable)
+                if not ro:
+                    continue
             if self.fleet_nodes and any(
                 node.online and binary in node.available_clis and (
                     self.spec.fleet.target_host == "auto"

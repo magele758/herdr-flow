@@ -185,6 +185,8 @@ class ResourceManager:
         cli, meta, rule = executor
         if not meta["enabled"]:
             return None
+        if explicit and stack.disabled_model_reason(cli, model):
+            return None
         tier, default_model, family, quota = _BUILTINS.get(
             base, ("mid", "", meta["default_family"], meta["quota_bucket"]),
         )
@@ -288,6 +290,10 @@ class ResourceManager:
             return self._store_failure(
                 runner_id, f"Executor {executor[0]} disabled in config", "local", "config", "blocked", 0,
             )
+        if ":" in runner_id and executor is not None:
+            disabled_reason = stack.disabled_model_reason(executor[0], runner_id.split(":", 1)[1])
+            if disabled_reason:
+                return self._store_failure(runner_id, disabled_reason, "local", "config", "blocked", 0)
         cached = self.ledger.get_runner_health(runner_id)
         now = time.time()
         if not force and cached is not None and cached.failure_domain != "config":
@@ -629,6 +635,10 @@ class ResourceManager:
         executor = stack.runner_executor(runner_id)
         if executor is not None and not executor[1]["enabled"]:
             raise ValueError(f"Executor {executor[0]} disabled in config")
+        if ":" in runner_id and executor is not None:
+            disabled_reason = stack.disabled_model_reason(executor[0], runner_id.split(":", 1)[1])
+            if disabled_reason:
+                raise ValueError(disabled_reason)
         profile = self._configured_profile(runner_id, stack, executor)
         if profile is None:
             raise ValueError(f"Unknown runner: {runner}")

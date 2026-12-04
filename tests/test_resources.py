@@ -589,3 +589,22 @@ class AdaptiveStackAndTelemetryWiringTests(ResourceTestCase):
             open_incidents = ledger.list_incidents(status="open")
             self.assertEqual(len(open_incidents), 1)
             self.assertEqual(open_incidents[0]["category"], "cli_flag_drift")
+
+    def test_disabled_models_and_global_excludes_block_explicit_selection(self):
+        path = Path(os.environ["HFLOW_HOME"]) / "config.json"
+        path.write_text(json.dumps({
+            "executors": {
+                "omp": {"disabled_models": ["dead-vendor/model-a"]},
+            },
+            "model_stack": {
+                "global_exclude_patterns": ["broken-channel/*"],
+            },
+        }), encoding="utf-8")
+        for blocked in ("omp:dead-vendor/model-a", "grok:broken-channel/glm-x"):
+            health = self.resources.probe_runner_health(blocked, force=True)
+            self.assertEqual(health.status, "blocked")
+            self.assertEqual(health.failure_domain, "config")
+            with self.assertRaises(ValueError):
+                self.resources.build_headless_cmd(blocked, "ping")
+            with self.assertRaises(SystemExit):
+                v1_driver.normalize_runner(blocked)

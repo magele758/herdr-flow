@@ -2065,6 +2065,27 @@ class ModelStack:
             return set()
         return {canonical_slot(str(item)) for item in raw if str(item).strip()}
 
+    def _global_exclude_patterns(self) -> tuple[str, ...]:
+        raw = self._ms_config().get("global_exclude_patterns")
+        if not isinstance(raw, (list, tuple)):
+            return ()
+        return tuple(str(item).strip() for item in raw if str(item).strip())
+
+    def disabled_model_reason(self, cli: str, model_id: str) -> str:
+        target = (model_id or "").strip()
+        if not target:
+            return ""
+        norm_cli = _normalize_cli_name(cli)
+        meta = self.executors().get(norm_cli) or {}
+        disabled = {str(item).strip().lower() for item in meta.get("disabled_models", ()) if str(item).strip()}
+        low = target.lower()
+        if low in disabled:
+            return f"Model '{target}' is disabled for executor '{norm_cli}' in config"
+        for pat in self._global_exclude_patterns():
+            if fnmatch.fnmatchcase(low, pat.lower()):
+                return f"Model '{target}' matches excluded pattern '{pat}' in config"
+        return ""
+
     def runner_executor(self, runner: str) -> tuple[str, dict[str, Any], SlotRule | None] | None:
         """Resolve a runner or slot to its executor identity, independent of the executable name."""
         prefix, explicit, _ = runner.partition(":")
@@ -2097,15 +2118,22 @@ class ModelStack:
                 return None
             base = CatalogSnapshot()
         entries = dict(base.clis)
+        global_excludes = self._global_exclude_patterns()
         for cli, meta in executors_meta.items():
             if not meta["enabled"]:
                 entries.pop(cli, None)
                 continue
             disabled = {str(item).strip().lower() for item in meta["disabled_models"]}
             custom = meta["custom_models"]
-            if not custom and not disabled:
-                continue
             entry = entries.get(cli)
+            default_excluded = bool(
+                entry is not None
+                and entry.default_model
+                and global_excludes
+                and _matches_any_pattern(entry.default_model, global_excludes)
+            )
+            if not custom and not disabled and not default_excluded:
+                continue
             if entry is None:
                 entry = CliCatalogEntry(binary=str(meta.get("bin") or cli), ok=False)
             models = list(entry.models)
@@ -2128,10 +2156,11 @@ class ModelStack:
                 if key not in seen:
                     models.append(model)
                     seen.add(key)
+            clear_default = entry.default_model.lower() in disabled or default_excluded
             entries[cli] = replace(
                 entry,
                 ok=entry.ok or has_custom_model,
-                default_model="" if entry.default_model.lower() in disabled else entry.default_model,
+                default_model="" if clear_default else entry.default_model,
                 models=[model for model in models if model.model_id.lower() not in disabled],
             )
         return replace(base, clis=entries)
@@ -2194,8 +2223,13 @@ class ModelStack:
         if cli == "omp":
             quota = _OMP_FAMILY_QUOTAS.get(fam, "omp")
         warning = ""
+        score = 1.0
         if cli == "cursor-agent" and is_banned_cursor_model(model):
             warning = f"Cursor model '{model}' matches blocked auto/composer policy"
+            score = 0.0
+        elif disabled_reason := self.disabled_model_reason(cli, model):
+            warning = disabled_reason
+            score = 0.0
         return ResolvedSlot(
             slot=raw_spec.strip(),
             cli=cli,
@@ -2205,7 +2239,7 @@ class ModelStack:
             model_family=fam,
             quota_bucket=quota,
             source="explicit",
-            score=1.0,
+            score=score,
             pinned=False,
             warning=warning,
             candidates_considered=1,

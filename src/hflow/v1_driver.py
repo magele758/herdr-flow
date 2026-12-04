@@ -676,6 +676,8 @@ def normalize_runner(raw: str) -> str:
             die(f"已按规则禁用 Cursor 的 auto 与 composer 模型 ('{raw}')")
         if model.lower() in ("glm-5.3", "glm-5p3"):
             model = "glm-5.2-high"
+    if disabled_reason := stack.disabled_model_reason(cli, model):
+        die(disabled_reason)
     if not model or model.startswith("-") or not re.fullmatch(r"[a-zA-Z0-9._:\[\]=,@/-]+", model):
         die(f"非法的 {cli} 模型 ID: '{raw}'")
     if model_stack._normalize_cli_name(prefix) == cli:
