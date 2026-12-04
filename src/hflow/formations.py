@@ -8,9 +8,10 @@ import json
 from pathlib import Path
 import re
 import shutil
+import signal
 import subprocess
 from tempfile import TemporaryDirectory
-from threading import Lock, Thread
+from threading import Lock, Thread, current_thread, main_thread
 import time
 from typing import Any, Protocol
 
@@ -545,6 +546,13 @@ class FormationOrchestrator:
                     reason=reason, base_sha=self.base_sha)
         self.ledger.update_run_status(self.run_id, "running")
         self._publish_viz(open_tab=True)
+        prev_sigterm = None
+        if current_thread() is main_thread():
+            def _on_sigterm(signum: int, _frame: Any) -> None:
+                raise KeyboardInterrupt(f"Interrupted by signal {signum}")
+
+            prev_sigterm = signal.signal(signal.SIGTERM, _on_sigterm)
+        aborted = False
         try:
             pool = self._runners()
             reviewers = self._runners(readonly=True)
@@ -565,11 +573,20 @@ class FormationOrchestrator:
                 result = self._run_solo(self._primary(pool), reviewers)
             else:
                 raise ValueError(f"Unknown formation: {self.mode}")
+        except KeyboardInterrupt:
+            aborted = True
+            self._finish({"ok": False, "passed": False, "status": "cancelled", "reason": "interrupted"})
+            raise
         except Exception as exc:
             self._finish({"ok": False, "passed": False, "status": "failed", "reason": str(exc)})
             raise
         finally:
-            self._cleanup_all_workers()
+            if prev_sigterm is not None:
+                signal.signal(signal.SIGTERM, prev_sigterm)
+            if aborted:
+                self._cleanup_aborted_run()
+            else:
+                self._cleanup_all_workers()
         return self._finish(result)
 
     def _cleanup_attempt_worker(self, attempt: _Attempt, *, prune_empty_worktree: bool = False) -> None:
@@ -603,6 +620,16 @@ class FormationOrchestrator:
                 pass
         except Exception:
             pass
+
+    def _cleanup_aborted_run(self) -> None:
+        cleanup_full = getattr(self.executor, "cleanup", None)
+        if callable(cleanup_full):
+            try:
+                cleanup_full()
+                return
+            except Exception:
+                pass
+        self._cleanup_all_workers()
 
     def _finish(self, result: dict[str, Any]) -> dict[str, Any]:
         result = {

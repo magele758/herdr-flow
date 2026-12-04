@@ -300,6 +300,28 @@ class WorkerCleanupLifecycleTests(unittest.TestCase):
         self.assertFalse(wt_extra.exists())
         self.assertTrue(wt_main.exists())
 
+    def test_sigterm_interrupt_marks_run_cancelled_and_runs_full_cleanup(self):
+        import os as _os
+        import signal as _signal
+
+        def interrupt_in_audit(_work_dir, _runner, _sha):
+            _os.kill(_os.getpid(), _signal.SIGTERM)
+
+        self.executor.on_audit = interrupt_in_audit
+        spec = ExecutionSpec(
+            "race-sigterm", "demo", str(self.repo), "Race", "desc",
+            formation="race", verify_command="check", isolation="worktree",
+            runners=["codex", "claude"],
+            hypotheses=[{"hypothesis": "A"}, {"hypothesis": "B"}],
+            target_branch="main",
+        )
+        with self.assertRaises(KeyboardInterrupt):
+            self._orchestrator(spec).execute()
+        self.assertEqual(self.executor.cleanup_calls, 1)
+        runs = self.ledger.list_runs()
+        self.assertEqual(len(runs), 1)
+        self.assertEqual(runs[0]["status"], "cancelled")
+
 
 if __name__ == "__main__":
     unittest.main()
