@@ -1069,6 +1069,26 @@ class TestPinUnpinAndFormatting(ModelStackBaseTestCase):
         diag2 = ms.diagnose_stack(stack, telemetry=slot_degraded_stats)
         self.assertIn("cursor-low", diag2["degraded_slots"])
 
+    def test_global_exclude_patterns_clear_matching_catalog_default_model(self) -> None:
+        snap = ms.CatalogSnapshot(clis={
+            "grok": ms.CliCatalogEntry(
+                binary="grok",
+                ok=True,
+                default_model="broken-vendor/glm-5.9",
+                models=[
+                    ms.parse_model_attributes("grok", "broken-vendor/glm-5.9", "GLM 5.9", is_default=True),
+                    ms.parse_model_attributes("grok", "healthy-vendor/grok-4.7", "Grok 4.7"),
+                ],
+            )
+        })
+        stack = ms.ModelStack(
+            catalog=snap,
+            config={"model_stack": {"global_exclude_patterns": ["broken-vendor/*"]}},
+        )
+        cat = stack.catalog()
+        self.assertIsNotNone(cat)
+        self.assertEqual(cat.cli_entry("grok").default_model, "")
+
 
 if __name__ == "__main__":
     unittest.main()

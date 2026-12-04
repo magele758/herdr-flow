@@ -2130,7 +2130,7 @@ class ModelStack:
                 entry is not None
                 and entry.default_model
                 and global_excludes
-                and _matches_any_pattern(entry.default_model, global_excludes)
+                and any(_matches_pattern(entry.default_model, pat) for pat in global_excludes)
             )
             if not custom and not disabled and not default_excluded:
                 continue
