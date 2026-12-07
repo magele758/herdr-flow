@@ -53,7 +53,7 @@ RUNNERS = {
     "cursor-mid": {
         "bin": "cursor-agent",
         "template": "worker-cursor-mid",
-        "tier": "第二组·默认/机动中配 (grok-4.7-xhigh-fast)",
+        "tier": "第二组·默认/机动中配 (grok-4.7-xhigh / @500k)",
     },
     "cursor-sonnet": {
         "bin": "cursor-agent",
@@ -76,7 +76,7 @@ RUNNERS = {
 
 CURSOR_TIER_MODELS = {
     "cursor-high": "claude-opus-5-5-high",
-    "cursor-mid": "grok-4.7-xhigh-fast",
+    "cursor-mid": "grok-4.7-xhigh",
     "cursor-sonnet": "claude-sonnet-5-5-high",
     "cursor-low": "grok-4.7-medium-fast",
     "cursor-glm": "glm-5.2-high",
@@ -84,7 +84,7 @@ CURSOR_TIER_MODELS = {
 
 CURSOR_UNIFIED_TIER_MODELS = {
     "cursor-high": "claude-opus-5-5-high",
-    "cursor-mid": "grok-4.7-xhigh-fast",
+    "cursor-mid": model_stack.CURSOR_MID_UNIFIED_MODEL,
     "cursor-sonnet": "claude-sonnet-5-5-high",
     "cursor-low": "grok-4.7-medium-fast",
     "cursor-glm": "glm-5.2-high",
@@ -150,6 +150,37 @@ def cursor_agent_is_unified(binary: str = "cursor-agent") -> bool:
         return False
 
 
+@lru_cache(maxsize=16)
+def cursor_agent_supports_reasoning_effort(binary: str = "cursor-agent") -> bool:
+    """Detect whether local `cursor-agent --help` advertises `--reasoning-effort`."""
+    if not shutil.which(binary):
+        return False
+    try:
+        proc = subprocess.run(
+            [binary, "--help"], stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+            text=True, timeout=5, check=False,
+        )
+        return proc.returncode == 0 and bool(
+            re.search(r"(?<![\w-])--reasoning-effort(?![\w-])", strip_ansi(proc.stdout))
+        )
+    except Exception:
+        return False
+
+
+def cursor_agent_reasoning_effort_args(
+    binary: str, model: str, configured_args: list[str], *, supported: bool | None = None,
+) -> list[str]:
+    """Return the default effort arguments for a unified Cursor 500k Grok model."""
+    leaf = model.rsplit("/", 1)[-1].lower()
+    if not re.search(r"@500k(?:\[|$)", leaf) or model_stack.detect_model_family(model) != "grok":
+        return []
+    if any(arg.split("=", 1)[0] in {"--reasoning-effort", "--effort"} for arg in configured_args):
+        return []
+    if supported is None:
+        supported = cursor_agent_supports_reasoning_effort(binary)
+    return ["--reasoning-effort", "xhigh"] if supported else []
+
+
 def resolve_cursor_model(runner: str, *, unified: bool | None = None) -> str:
     if runner.startswith("cursor:"):
         return runner.split(":", 1)[1]
@@ -157,7 +188,7 @@ def resolve_cursor_model(runner: str, *, unified: bool | None = None) -> str:
     return models.get(runner, models["cursor-mid"])
 
 # Equivalent Grok 4.7 xhigh medium-tier resource pool: balanced 1:1 across grok-cli and cursor-agent
-MID_GROK_POOL: tuple[str, ...] = ("grok", "cursor-mid")
+MID_GROK_POOL: tuple[str, ...] = ("cursor-mid", "grok")
 MID_BALANCED_ALIASES: frozenset[str] = frozenset(
     {"mid", "mid-auto", "grok-auto", "grok-balance", "grok-mid"}
 )
@@ -1268,6 +1299,8 @@ def _interactive_runner_command(runner: str, prompt: str, batch_dir: Path, work_
             if unified else ["-f", "--sandbox", "disabled", "--trust", "--approve-mcps"]
         )
         options.extend(add_dir)
+        if unified:
+            options.extend(cursor_agent_reasoning_effort_args(binary, model, meta["extra_args"]))
     elif cli == "omp":
         options = ["--auto-approve", "--approval-mode=yolo", *add_dir]
     elif cli == "agy":
@@ -2413,7 +2446,7 @@ def cmd_status(args) -> int:
         p = shutil.which(meta["bin"])
         mark = "OK" if p else "MISS"
         print(f"  [{mark}] {name:<12} ({meta['tier']}) -> {p or '未安装'}")
-    print("  [TIP] 中坚均衡池: mid / grok-auto (自动 1:1 均衡分配 grok [grok-4.7-build-fast@500k] 与 cursor-mid [grok-4.7-xhigh-fast])")
+    print("  [TIP] 中坚均衡池: mid / grok-auto (自动 1:1 均衡分配 grok [grok-4.7-build-fast@500k] 与 cursor-mid [grok-4.7-xhigh / @500k])")
     mid_hist = load_mid_pool_history()
     if mid_hist:
         g_cnt = mid_hist.count("grok")

@@ -196,7 +196,7 @@ hflow ui --run <run-id>
   "git_hub_base": "~/hflow-git-hub",
   "cursor_models": {
     "cursor-high": "claude-opus-5-5-high",
-    "cursor-mid": "grok-4.7-xhigh-fast"
+    "cursor-mid": "grok-4.7-xhigh"
   }
 }
 ```

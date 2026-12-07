@@ -664,7 +664,10 @@ class TestModelStackResolutionAndTelemetry(ModelStackBaseTestCase):
         stack = ms.ModelStack(config={}, env={})
         self.assertEqual(stack.resolve_slot("cursor-high").model_id, "claude-opus-5-5-high")
         self.assertEqual(stack.resolve_slot("cursor-high").source, "fallback")
-        self.assertEqual(stack.resolve_slot("cursor-mid").model_id, "grok-4.7-xhigh-fast")
+        cursor_mid = stack.resolve_slot("cursor-mid")
+        self.assertEqual((cursor_mid.model_id, cursor_mid.source), ("grok-4.7-xhigh", "fallback"))
+        unified_mid = stack.resolve_slot("cursor-mid", unified_cursor=True)
+        self.assertEqual((unified_mid.model_id, unified_mid.source), ("grok-4.7@500k", "fallback"))
         self.assertEqual(stack.resolve_slot("cursor-sonnet").model_id, "claude-sonnet-5-5-high")
         self.assertEqual(stack.resolve_slot("cursor-low").model_id, "grok-4.7-medium-fast")
         self.assertEqual(stack.resolve_slot("cursor-glm").model_id, "glm-5.2-high")
@@ -689,7 +692,8 @@ class TestModelStackResolutionAndTelemetry(ModelStackBaseTestCase):
         stack = ms.ModelStack(catalog=snap, config={}, env={})
 
         self.assertEqual(stack.resolve_slot("cursor-high").model_id, "claude-opus-5-5-high")
-        self.assertEqual(stack.resolve_slot("cursor-mid").model_id, "grok-4.7-xhigh-fast")
+        cursor_mid = stack.resolve_slot("cursor-mid")
+        self.assertEqual((cursor_mid.model_id, cursor_mid.source), ("grok-4.7-xhigh", "catalog"))
         self.assertEqual(stack.resolve_slot("cursor-sonnet").model_id, "claude-sonnet-5-5-high")
         self.assertEqual(stack.resolve_slot("cursor-low").model_id, "grok-4.7-medium-fast")
         self.assertEqual(stack.resolve_slot("cursor-glm").model_id, "glm-5.2-high")
@@ -713,8 +717,36 @@ class TestModelStackResolutionAndTelemetry(ModelStackBaseTestCase):
         # Audit tier drops cursor slots in unified mode (cursor loses readonly mode)
         audit_legacy = [r.slot for r in stack.resolve_all(tier="audit", unified_cursor=False)]
         audit_unified = [r.slot for r in stack.resolve_all(tier="audit", unified_cursor=True)]
-        self.assertIn("cursor-high", audit_legacy)
+        self.assertEqual(audit_legacy, ["cursor-mid", "codex", "claude", "cursor-high", "cursor-sonnet"])
         self.assertEqual(audit_unified, ["codex", "claude"])
+
+    def test_unified_cursor_mid_prioritizes_base_quota_grok(self) -> None:
+        for model_id in ("grok-4.7@500k", "gateway/vendor/grok-4.7@500k"):
+            with self.subTest(model_id=model_id):
+                cursor_text = SYNTHETIC_CURSOR_UNIFIED + f"  - {model_id}\n"
+                snap = self._build_full_catalog(cursor_text=cursor_text, unified=True)
+                stack = ms.ModelStack(catalog=snap, config={}, env={})
+
+                mid = stack.resolve_all(tier="mid")
+                self.assertEqual([r.slot for r in mid], ["cursor-mid", "grok", "cursor-sonnet"])
+                self.assertEqual((mid[0].model_id, mid[0].source), (model_id, "catalog"))
+                self.assertNotIn(model_id, mid[0].runners_up)
+                self.assertEqual(stack.tiers()["audit"][0], "cursor-mid")
+                self.assertEqual([r.slot for r in stack.resolve_all(tier="audit")], ["codex", "claude"])
+
+    def test_unified_cursor_mid_keeps_health_and_provider_priority(self) -> None:
+        model_id = "grok-4.7@500k"
+        snap = self._build_full_catalog(
+            cursor_text=SYNTHETIC_CURSOR_UNIFIED + f"  - {model_id}\n",
+            unified=True,
+        )
+        stack = ms.ModelStack(catalog=snap, config={}, env={})
+        degraded = ms.RunnerTelemetryStats(key=model_id, degraded=True)
+        self.assertNotEqual(stack.resolve_slot("cursor-mid", telemetry={model_id: degraded}).model_id, model_id)
+
+        config = {"model_stack": {"provider_priority": {"cursor-agent": ["gateway/vendor/"]}}}
+        stack = ms.ModelStack(catalog=snap, config=config, env={})
+        self.assertEqual(stack.resolve_slot("cursor-mid").model_id, "gateway/vendor/grok-4.7-build-fast@500k")
 
     def test_grok_catalog_filters_disallowed_models_and_defaults(self) -> None:
         allowed = "gateway/vendor/grok-4.7@500k"

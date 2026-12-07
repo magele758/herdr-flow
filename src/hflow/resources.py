@@ -359,11 +359,14 @@ class ResourceManager:
             return f"{profile.binary} --help exited {proc.returncode}: {help_text.strip()}"
 
         # Check the options emitted by the L3 builder, including its explicit-model path.
-        required = {meta["model_flag"], *self._configured_options(profile, False, cli, meta)}
-        if profile.supports_readonly:
-            required.update(self._configured_options(profile, True, cli, meta))
-        required = {arg.split("=", 1)[0] for arg in required if arg and arg.startswith("-")}
         advertised = set(_HELP_FLAGS.findall(help_text))
+        supports_effort = "--reasoning-effort" in advertised
+        required = {meta["model_flag"], *self._configured_options(
+            profile, False, cli, meta, supports_effort=supports_effort,
+        )}
+        if profile.supports_readonly:
+            required.update(self._configured_options(profile, True, cli, meta, supports_effort=supports_effort))
+        required = {arg.split("=", 1)[0] for arg in required if arg and arg.startswith("-")}
         missing = required - advertised
         if missing:
             return f"{profile.binary} --help is missing {', '.join(sorted(missing))}"
@@ -637,13 +640,13 @@ class ResourceManager:
             return ["--print", "--trust", "--mode", "ask"]
         return ["--print", "--force", "--sandbox", "disabled", "--trust", "--approve-mcps"]
 
-    def _configured_options(self, profile: RunnerProfile, readonly: bool, cli: str, meta: dict) -> list[str]:
+    def _configured_options(
+        self, profile: RunnerProfile, readonly: bool, cli: str, meta: dict, *, supports_effort: bool | None = None,
+    ) -> list[str]:
+        unified_cursor = cli == "cursor-agent" and v1_driver.cursor_agent_is_unified(profile.binary)
         options = meta["headless_args"]
         if options is None:
-            options = self._headless_options(
-                profile, readonly, cli=cli,
-                unified_cursor=v1_driver.cursor_agent_is_unified(profile.binary) if cli == "cursor-agent" else None,
-            )
+            options = self._headless_options(profile, readonly, cli=cli, unified_cursor=unified_cursor)
             if cli == "grok" and any(
                 a in ("--reasoning-effort", "--effort") or str(a).startswith(("--reasoning-effort=", "--effort="))
                 for a in meta["extra_args"]
@@ -652,7 +655,12 @@ class ResourceManager:
                     a for i, a in enumerate(options)
                     if a != "--reasoning-effort" and not (i and options[i - 1] == "--reasoning-effort")
                 ]
-        return [*options, *meta["extra_args"]]
+        options = [*options, *meta["extra_args"]]
+        if unified_cursor:
+            options.extend(v1_driver.cursor_agent_reasoning_effort_args(
+                profile.binary, profile.model_id, options, supported=supports_effort,
+            ))
+        return options
 
     def build_headless_cmd(
         self,

@@ -135,6 +135,37 @@ class RunnerProfilesAndCommandsTests(ResourceTestCase):
         self.assertEqual(glm[glm.index("--model") + 1], glm_profile.model_id)
         self.assertIn("glm", glm_profile.model_id.lower())
 
+    def test_cursor_headless_reasoning_effort_requires_unified_support(self):
+        cases = (
+            ("cursor-mid", True, True, "xhigh"),
+            ("cursor:gateway/vendor/grok-4.7@500k", True, True, "xhigh"),
+            ("cursor-mid", True, False, None),
+            ("cursor:gateway/vendor/grok-4.7@500k", False, True, None),
+            ("cursor:gateway/grok/claude-sonnet-5-5@500k", True, True, None),
+        )
+        for runner, unified, supported, expected in cases:
+            with self.subTest(runner=runner, unified=unified, supported=supported), patch.object(
+                v1_driver, "cursor_agent_supports_reasoning_effort", return_value=supported,
+            ):
+                self.unified.return_value = unified
+                cmd = self.resources.build_headless_cmd(runner, "Inspect")
+                if expected is None:
+                    self.assertNotIn("--reasoning-effort", cmd)
+                else:
+                    self.assertEqual(cmd.count("--reasoning-effort"), 1)
+                    self.assertEqual(cmd[cmd.index("--reasoning-effort") + 1], expected)
+
+    def test_cursor_headless_preserves_configured_effort(self):
+        from hflow.model_stack import ModelStack
+
+        stack = ModelStack(config={"executors": {"cursor-agent": {"extra_args": ["--effort=high"]}}})
+        resources = ResourceManager(self.ledger, model_stack_instance=stack)
+        self.unified.return_value = True
+        with patch.object(v1_driver, "cursor_agent_supports_reasoning_effort", return_value=True):
+            cmd = resources.build_headless_cmd("cursor-mid", "Inspect")
+        self.assertIn("--effort=high", cmd)
+        self.assertNotIn("--reasoning-effort", cmd)
+
     def test_grok_omp_glm_mock_and_invalid_commands(self):
         grok = self.resources.build_headless_cmd("grok", "--literal prompt")
         self.assertEqual(grok[0], "grok")
@@ -251,8 +282,9 @@ class RunnerHealthTests(ResourceTestCase):
         for unified, flags in [
             (False, b"--print --trust --approve-mcps --mode --force --sandbox --model"),
             (True, b"--single --always-approve --permission-mode --sandbox --no-plan --model"),
+            (True, b"--single --always-approve --permission-mode --sandbox --no-plan --model --reasoning-effort"),
         ]:
-            with self.subTest(unified=unified):
+            with self.subTest(unified=unified, flags=flags):
                 self.unified.return_value = unified
                 model_id = v1_driver.resolve_cursor_model("cursor-mid")
                 help_result = subprocess.CompletedProcess([], 0, flags)
@@ -574,7 +606,7 @@ class AdaptiveStackAndTelemetryWiringTests(ResourceTestCase):
                     ok=False, verify_passed=False, failure_domain="network", duration_secs=5.0,
                 )
                 ledger.record_runner_telemetry(
-                    runner_id="cursor-mid", cli="cursor-agent", model_id="grok-4.7-xhigh-fast", model_family="grok",
+                    runner_id="cursor-mid", cli="cursor-agent", model_id="grok-4.7-xhigh", model_family="grok",
                     ok=True, verify_passed=True, duration_secs=3.0,
                 )
 

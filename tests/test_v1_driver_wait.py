@@ -271,9 +271,18 @@ class V1DriverWaitTests(unittest.TestCase):
             "cursor-mid": RunnerTelemetryStats(key="cursor-mid", total=6, ok_count=6, recent_failures=0, reliability=0.94, degraded=False),
         }
         routed_ok, _ = v1_driver.resolve_mid_balanced_batch(
-            ["mid", "mid"], available_pool=("grok", "cursor-mid"), telemetry=healthy_both,
+            ["mid", "mid"], available_pool=v1_driver.MID_GROK_POOL, telemetry=healthy_both,
         )
-        self.assertEqual(routed_ok, ["grok", "cursor-mid"])
+        self.assertEqual(routed_ok, ["cursor-mid", "grok"])
+
+    def test_mid_pool_and_cursor_mid_models_prefer_base_quota_grok_xhigh(self) -> None:
+        self.assertEqual(v1_driver.MID_GROK_POOL, ("cursor-mid", "grok"))
+        self.assertEqual(v1_driver.CURSOR_TIER_MODELS["cursor-mid"], "grok-4.7-xhigh")
+        self.assertEqual(v1_driver.CURSOR_UNIFIED_TIER_MODELS["cursor-mid"], "grok-4.7@500k")
+        with tempfile.TemporaryDirectory() as td, patch.dict("os.environ", {"HFLOW_HOME": td}):
+            with patch.object(v1_driver, "effective_cursor_tier_models", wraps=v1_driver.effective_cursor_tier_models):
+                self.assertEqual(v1_driver.resolve_cursor_model("cursor-mid", unified=False), "grok-4.7-xhigh")
+                self.assertEqual(v1_driver.resolve_cursor_model("cursor-mid", unified=True), "grok-4.7@500k")
 
     def test_normalize_runner_supports_omp_glm_codex_and_grok_explicit_models(self) -> None:
         with tempfile.TemporaryDirectory() as td, patch.dict("os.environ", {"HFLOW_HOME": td}):
@@ -295,6 +304,37 @@ class V1DriverWaitTests(unittest.TestCase):
                     self.assertEqual(cmd[cmd.index("--reasoning-effort") + 1], "xhigh")
             with self.assertRaises(ValueError):
                 v1_driver._interactive_runner_command("grok:grok-4.7-build-fast@500k", "go", Path(td), td)
+
+    def test_unified_cursor_interactive_reasoning_effort_follows_binary_help(self) -> None:
+        cases = (
+            ("--reasoning-effort <effort>", True),
+            ("--reasoning-effort-extra <effort>", False),
+            ("", False),
+        )
+        self.addCleanup(v1_driver.cursor_agent_is_unified.cache_clear)
+        self.addCleanup(v1_driver.cursor_agent_supports_reasoning_effort.cache_clear)
+        with tempfile.TemporaryDirectory() as td, patch.dict("os.environ", {"HFLOW_HOME": td}):
+            config = Path(td) / "config.json"
+            config.write_text('{"executors": {"cursor-agent": {"bin": "cursor-wrapper"}}}', encoding="utf-8")
+            for help_option, supported in cases:
+                v1_driver.cursor_agent_is_unified.cache_clear()
+                v1_driver.cursor_agent_supports_reasoning_effort.cache_clear()
+                help_text = f"--always-approve --permission-mode\n{help_option}\n"
+                with self.subTest(help_option=help_option), \
+                        patch.object(v1_driver.shutil, "which", return_value="/local/cursor-wrapper"), \
+                        patch.object(v1_driver.subprocess, "run", return_value=subprocess.CompletedProcess(
+                            [], 0, help_text,
+                        )) as run:
+                    cmd = v1_driver._interactive_runner_command("cursor-mid", "go", Path(td), td)
+                    self.assertEqual(cmd[0], "cursor-wrapper")
+                    self.assertIn("--always-approve", cmd)
+                    self.assertEqual(cmd[cmd.index("--model") + 1], "grok-4.7@500k")
+                    self.assertTrue(all(call.args[0] == ["cursor-wrapper", "--help"] for call in run.call_args_list))
+                    if supported:
+                        self.assertEqual(cmd.count("--reasoning-effort"), 1)
+                        self.assertEqual(cmd[cmd.index("--reasoning-effort") + 1], "xhigh")
+                    else:
+                        self.assertNotIn("--reasoning-effort", cmd)
 
 
 if __name__ == "__main__":

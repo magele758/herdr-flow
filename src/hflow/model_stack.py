@@ -70,12 +70,13 @@ CURSOR_BANNED_PATTERNS: tuple[str, ...] = (
 
 GROK_CLI_DEFAULT_EFFORT = "xhigh"
 GROK_CLI_FALLBACK_MODEL = "grok-4.7@500k"
+CURSOR_MID_UNIFIED_MODEL = "grok-4.7@500k"
 
 INTENT_TIERS: dict[str, tuple[str, ...]] = {
     "high": ("codex", "claude", "agy", "cursor-high"),
-    "mid": ("grok", "cursor-mid", "cursor-sonnet"),
+    "mid": ("cursor-mid", "grok", "cursor-sonnet"),
     "low": ("omp", "omp-glm", "cursor-low", "cursor-glm"),
-    "audit": ("codex", "claude", "cursor-high", "cursor-sonnet", "cursor-mid"),
+    "audit": ("cursor-mid", "codex", "claude", "cursor-high", "cursor-sonnet"),
 }
 
 SLOT_ALIASES: dict[str, str] = {
@@ -97,7 +98,7 @@ FALLBACK_SLOT_MODELS: dict[str, str] = {
     "agy": "",
     "cursor-high": "claude-opus-5-5-high",
     "grok": GROK_CLI_FALLBACK_MODEL,
-    "cursor-mid": "grok-4.7-xhigh-fast",
+    "cursor-mid": "grok-4.7-xhigh",
     "cursor-sonnet": "claude-sonnet-5-5-high",
     "omp": "grok-4.7",
     "omp-glm": "zai-org/GLM-5.3",
@@ -670,10 +671,10 @@ DEFAULT_SLOT_RULES: dict[str, SlotRule] = {
         tier="mid",
         family="grok",
         quota_bucket="cursor",
-        include_patterns=("*grok*",),
+        include_patterns=("*grok-4.7@500k*", "*grok*"),
         effort_preference=("xhigh", "high", "max", "medium"),
         thinking_preference="neutral",
-        fast_preference="prefer",
+        fast_preference="avoid",
         prefer_native=False,
         fallback_model=FALLBACK_SLOT_MODELS["cursor-mid"],
         readonly_capable=True,
@@ -2458,6 +2459,8 @@ class ModelStack:
                 candidates_considered=len(cli_models),
             )
 
+        unified_cursor_mid = use_unified and rule == DEFAULT_SLOT_RULES["cursor-mid"]
+
         # Precedence 6: Live/cached catalog rule engine
         if cat is not None:
             cli_models = cat.models_for(rule.cli)
@@ -2482,7 +2485,16 @@ class ModelStack:
                     global_exclude_patterns=global_excludes,
                 )
                 if ranked:
-                    best_key, best = ranked[0]
+                    best_index = 0
+                    if unified_cursor_mid:
+                        # Unified Cursor sets xHigh at launch, so the base ID carries no effort suffix.
+                        best_provider_rank = ranked[0][0][0]
+                        best_index = next((
+                            i for i, (key, model) in enumerate(ranked)
+                            if key[1] and (not cli_prio or key[0] == best_provider_rank) and not model.fast
+                            and model.model_id.rsplit("/", 1)[-1].lower() == CURSOR_MID_UNIFIED_MODEL
+                        ), 0)
+                    best_key, best = ranked.pop(best_index)
                     warn = pin_warning
                     if best_key[1] == 0:
                         deg_msg = f"All matching candidates for '{canon}' are empirically degraded"
@@ -2500,12 +2512,14 @@ class ModelStack:
                         score=float(best_key[7]),
                         pinned=False,
                         warning=warn,
-                        candidates_considered=len(ranked),
-                        runners_up=tuple(m.model_id for _, m in ranked[1:4]),
+                        candidates_considered=len(ranked) + 1,
+                        runners_up=tuple(m.model_id for _, m in ranked[:3]),
                     )
 
         # Precedence 7: Static fallback model
         fb = rule.fallback_model or FALLBACK_SLOT_MODELS.get(canon, "")
+        if unified_cursor_mid:
+            fb = CURSOR_MID_UNIFIED_MODEL
         if rule.cli == "grok" and is_disallowed_grok_model(fb):
             fb = GROK_CLI_FALLBACK_MODEL
         fam = detect_model_family(fb) if fb else rule.family
