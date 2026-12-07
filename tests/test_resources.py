@@ -84,11 +84,13 @@ class RunnerProfilesAndCommandsTests(ResourceTestCase):
             "omp:openrouter/deepseek/deepseek-v4": "deepseek",
             "agy:gemini-4-neon-xhigh": "gemini",
             "claude:sonnet": "claude",
-            "grok:gateway/vendor/claude-sonnet-4": "claude",
+            "grok:gateway/vendor/grok-4.7@500k": "grok",
         }
-        self.seed_healthy(*cases)
-        profiles = self.resources.healthy_runners(list(cases))
+        blocked = "grok:gateway/vendor/claude-sonnet-4"
+        self.seed_healthy(*cases, blocked)
+        profiles = self.resources.healthy_runners([*cases, blocked])
         self.assertEqual({p.id: p.model_family for p in profiles}, cases)
+        self.assertNotIn(blocked, {p.id for p in profiles})
 
     def test_agy_uses_own_cli_and_model_override(self):
         prompt = "Summarize this source"
@@ -137,6 +139,8 @@ class RunnerProfilesAndCommandsTests(ResourceTestCase):
         grok = self.resources.build_headless_cmd("grok", "--literal prompt")
         self.assertEqual(grok[0], "grok")
         self.assertIn("--single=--literal prompt", grok)
+        self.assertEqual(grok[grok.index("--model") + 1], "grok-4.7@500k")
+        self.assertEqual(grok[grok.index("--reasoning-effort") + 1], "xhigh")
         omp = self.resources.build_headless_cmd("omp", "Inspect")
         self.assertEqual(omp[0], "omp")
         self.assertIn("--print", omp)
@@ -491,7 +495,7 @@ class ConfiguredExecutorTests(ResourceTestCase):
         cmd = self.resources.build_headless_cmd("cursor-mid", "Inspect")
         self.assertEqual(cmd[0], "cursor-wrapper")
         self.assertIn("--trust", cmd)
-        self.assertEqual(self.resources.build_headless_cmd("grok:grok-test", "Inspect"), ["grok", "Inspect"])
+        self.assertEqual(self.resources.build_headless_cmd("grok:grok-4.7@500k", "Inspect"), ["grok", "Inspect"])
 
     def test_v1_launch_uses_executor_and_slot_configuration(self):
         self.configure(executors={

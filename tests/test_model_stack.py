@@ -72,11 +72,25 @@ Available models:
   - grok-4.7
   - grok-4.7-build-fast
   - grok-4.6
+  - gateway/vendor/grok-4.7@500k
   - gateway/vendor/auto-grok-4-7-500k
   - gateway/vendor/gpt-6.2-sol
   - gateway/vendor/claude-opus-5-5@1m
   - gateway/vendor/claude-fable-5.1@256k
 """
+
+BLOCKED_GROK_MODELS = (
+    "gateway/vendor/grok-4.7-build-fast@500k",
+    "gateway/vendor/kimi-k2.5",
+    "gateway/vendor/deepseek-v4",
+    "gateway/vendor/claude-opus-5-5",
+    "gateway/vendor/gpt-6.2-sol",
+    "gateway/vendor/glm-5.3",
+    "auto",
+    "cursor/grok-4.7@500k",
+    "gateway/group/grok-4.7@500k",
+    "grok-4.7@256k",
+)
 
 SYNTHETIC_OMP_JSON = json.dumps(
     {
@@ -659,8 +673,13 @@ class TestModelStackResolutionAndTelemetry(ModelStackBaseTestCase):
         self.assertEqual(stack.resolve_slot("glm-5.3").slot, "omp-glm")
         self.assertEqual(stack.resolve_slot("glm-5.3").model_id, "zai-org/GLM-5.3")
 
+        grok = stack.resolve_slot("grok")
+        self.assertEqual(grok.model_id, "grok-4.7@500k")
+        self.assertEqual(grok.effective_model, grok.model_id)
+        self.assertEqual(grok.source, "fallback")
+
         # prefer_native slots omit --model (model_id == "")
-        for native_slot in ("codex", "claude", "agy", "grok"):
+        for native_slot in ("codex", "claude", "agy"):
             res = stack.resolve_slot(native_slot)
             self.assertEqual(res.model_id, "")
             self.assertEqual(res.source, "native")
@@ -677,6 +696,11 @@ class TestModelStackResolutionAndTelemetry(ModelStackBaseTestCase):
         self.assertEqual(stack.resolve_slot("omp-glm").model_id, "huggingface/zai-org/GLM-5.3")
         self.assertEqual(stack.resolve_slot("omp").model_id, "gateway/vendor/grok-4.7-build-fast@500k")
 
+        grok = stack.resolve_slot("grok")
+        self.assertEqual(grok.model_id, "gateway/vendor/grok-4.7@500k")
+        self.assertEqual(grok.effective_model, grok.model_id)
+        self.assertEqual(grok.source, "catalog")
+
         codex = stack.resolve_slot("codex")
         self.assertEqual(codex.model_id, "")
         self.assertEqual(codex.effective_model, "gpt-6.2-sol")
@@ -691,6 +715,74 @@ class TestModelStackResolutionAndTelemetry(ModelStackBaseTestCase):
         audit_unified = [r.slot for r in stack.resolve_all(tier="audit", unified_cursor=True)]
         self.assertIn("cursor-high", audit_legacy)
         self.assertEqual(audit_unified, ["codex", "claude"])
+
+    def test_grok_catalog_filters_disallowed_models_and_defaults(self) -> None:
+        allowed = "gateway/vendor/grok-4.7@500k"
+        models = [ms.parse_model_attributes("grok", mid) for mid in (*BLOCKED_GROK_MODELS, allowed)]
+        for default in (*BLOCKED_GROK_MODELS, allowed):
+            with self.subTest(default=default):
+                entry = ms.CliCatalogEntry(binary="grok", ok=True, default_model=default, models=models)
+                snap = ms.CatalogSnapshot(clis={"grok": entry})
+                stack = ms.ModelStack(catalog=snap, config={}, env={})
+                filtered = stack.catalog().cli_entry("grok")
+                self.assertEqual([model.model_id for model in filtered.models], [allowed])
+                self.assertEqual(filtered.default_model, allowed if default == allowed else "")
+                self.assertEqual(entry.default_model, default)
+                self.assertEqual(len(entry.models), len(BLOCKED_GROK_MODELS) + 1)
+
+    def test_grok_catalog_rejects_disallowed_custom_models(self) -> None:
+        config = {"executors": {"grok": {"custom_models": list(BLOCKED_GROK_MODELS)}}}
+        stack = ms.ModelStack(config=config, env={})
+        entry = stack.catalog().cli_entry("grok")
+        self.assertEqual(entry.models, [])
+        self.assertFalse(entry.ok)
+
+        config["executors"]["grok"]["custom_models"].append("grok-4.7@500k")
+        grok = ms.ModelStack(config=config, env={}).resolve_slot("grok")
+        self.assertEqual(grok.model_id, "grok-4.7@500k")
+        self.assertEqual(grok.source, "catalog")
+
+    def test_grok_rejects_disallowed_models_and_pins_even_in_strict_mode(self) -> None:
+        snap = self._build_full_catalog()
+        for model_id in BLOCKED_GROK_MODELS:
+            for catalog in (snap, None):
+                with self.subTest(model_id=model_id, catalog_available=catalog is not None):
+                    cfg = {"model_stack": {"pins": {"grok": model_id}, "strict_pin": True}}
+                    stack = ms.ModelStack(catalog=catalog, config=cfg, env={})
+                    self.assertEqual(
+                        stack.disabled_model_reason("grok-cli", model_id),
+                        f"Grok CLI is restricted to grok-4.7@500k (xhigh); model '{model_id}' is not allowed",
+                    )
+                    self.assertEqual(stack.disabled_model_reason("omp", model_id), "")
+                    grok = stack.resolve_slot("grok")
+                    if catalog is None:
+                        self.assertEqual(grok.model_id, "grok-4.7@500k")
+                        self.assertEqual(grok.source, "fallback")
+                    else:
+                        self.assertEqual(grok.model_id, "gateway/vendor/grok-4.7@500k")
+                        self.assertEqual(grok.source, "catalog")
+                    self.assertFalse(grok.pinned)
+                    self.assertIn("disallowed on Grok CLI", grok.warning)
+
+        allowed = "gateway/vendor/grok-4.7@500k"
+        cfg = {"model_stack": {"pins": {"grok": allowed}, "strict_pin": True}}
+        stack = ms.ModelStack(catalog=snap, config=cfg, env={})
+        self.assertEqual(stack.disabled_model_reason("grok", allowed), "")
+        grok = stack.resolve_slot("grok")
+        self.assertEqual(grok.model_id, allowed)
+        self.assertEqual(grok.source, "pin")
+        self.assertTrue(grok.pinned)
+
+    def test_grok_custom_slots_cannot_use_native_default_or_disallowed_fallbacks(self) -> None:
+        for fallback in ("", "gateway/vendor/deepseek-v4"):
+            with self.subTest(fallback=fallback):
+                cfg = {"model_stack": {"slots": {"custom-grok": {
+                    "cli": "grok-cli", "family": "deepseek", "prefer_native": True, "fallback_model": fallback,
+                }}}}
+                grok = ms.ModelStack(config=cfg, env={}).resolve_slot("custom-grok")
+                self.assertEqual(grok.model_id, "grok-4.7@500k")
+                self.assertEqual(grok.model_family, "grok")
+                self.assertEqual(grok.source, "fallback")
 
     def test_auto_upgrade_when_newer_flagship_arrives(self) -> None:
         before_snap = self._build_full_catalog()
@@ -1070,24 +1162,26 @@ class TestPinUnpinAndFormatting(ModelStackBaseTestCase):
         self.assertIn("cursor-low", diag2["degraded_slots"])
 
     def test_global_exclude_patterns_clear_matching_catalog_default_model(self) -> None:
+        default_model = "gateway/vendor/grok-4.7@500k"
         snap = ms.CatalogSnapshot(clis={
             "grok": ms.CliCatalogEntry(
                 binary="grok",
                 ok=True,
-                default_model="broken-vendor/glm-5.9",
+                default_model=default_model,
                 models=[
-                    ms.parse_model_attributes("grok", "broken-vendor/glm-5.9", "GLM 5.9", is_default=True),
-                    ms.parse_model_attributes("grok", "healthy-vendor/grok-4.7", "Grok 4.7"),
+                    ms.parse_model_attributes("grok", default_model, is_default=True),
+                    ms.parse_model_attributes("grok", "grok-4.7@500k"),
                 ],
             )
         })
         stack = ms.ModelStack(
             catalog=snap,
-            config={"model_stack": {"global_exclude_patterns": ["broken-vendor/*"]}},
+            config={"model_stack": {"global_exclude_patterns": ["gateway/vendor/*"]}},
         )
         cat = stack.catalog()
         self.assertIsNotNone(cat)
         self.assertEqual(cat.cli_entry("grok").default_model, "")
+        self.assertEqual(stack.resolve_slot("grok").model_id, "grok-4.7@500k")
 
 
 if __name__ == "__main__":

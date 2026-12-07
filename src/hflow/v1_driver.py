@@ -174,7 +174,7 @@ CLI_FLAG_PROBES: dict[str, tuple[str, ...]] = {
     ),
     "claude": ("--dangerously-skip-permissions", "--add-dir", "--model"),
     "agy": ("--dangerously-skip-permissions", "--mode", "--add-dir", "--model", "-i"),
-    "grok": ("--always-approve", "--permission-mode", "--sandbox", "--no-plan"),
+    "grok": ("--always-approve", "--permission-mode", "--sandbox", "--no-plan", "--model", "--reasoning-effort"),
     "omp": ("--auto-approve", "--approval-mode", "--add-dir", "--model"),
     "cursor-agent": ("--sandbox", "--trust", "--approve-mcps", "--add-dir", "--model"),
 }
@@ -644,6 +644,32 @@ def resolve_retry_runner(
     return normalize_runner(raw_runner)
 
 
+def _grok_lock_message(model: str) -> str:
+    return (
+        f"Grok CLI is restricted to {model_stack.GROK_CLI_FALLBACK_MODEL} "
+        f"({model_stack.GROK_CLI_DEFAULT_EFFORT}); model '{model}' is not allowed"
+    )
+
+
+def _grok_slot_block_reason(stack: "model_stack.ModelStack", slot: str, cli: str, rule=None) -> str:
+    """Return a non-empty reason when a non-explicit slot on the Grok CLI would leave the locked model."""
+    if rule is None:
+        rule = stack.rules().get(slot)
+    if rule is not None and rule.slot != "grok":
+        if rule.family not in ("", "unknown", "grok"):
+            return f"Grok CLI is restricted to {model_stack.GROK_CLI_FALLBACK_MODEL}; slot '{slot}' targets family '{rule.family}'"
+        if rule.fallback_model and model_stack.is_disallowed_grok_model(rule.fallback_model):
+            return _grok_lock_message(rule.fallback_model)
+    try:
+        resolved = stack.resolve_slot(slot).model_id
+    except Exception:
+        resolved = ""
+    resolved = resolved or model_stack.GROK_CLI_FALLBACK_MODEL
+    return stack.disabled_model_reason(cli, resolved) or (
+        _grok_lock_message(resolved) if model_stack.is_disallowed_grok_model(resolved) else ""
+    )
+
+
 def normalize_runner(raw: str) -> str:
     prefix, explicit, model = raw.strip().partition(":")
     name = model_stack.canonical_slot(prefix)
@@ -667,6 +693,8 @@ def normalize_runner(raw: str) -> str:
         die(f"Executor {cli} disabled in config")
 
     if not explicit:
+        if cli == "grok" and (grok_reason := _grok_slot_block_reason(stack, name, cli)):
+            die(grok_reason)
         if name == "omp-glm" and cli == "omp":
             resolved = stack.resolve_slot(name)
             return f"omp:{resolved.model_id}" if resolved.model_id else name
@@ -678,6 +706,8 @@ def normalize_runner(raw: str) -> str:
             model = "glm-5.2-high"
     if disabled_reason := stack.disabled_model_reason(cli, model):
         die(disabled_reason)
+    if cli == "grok" and model_stack.is_disallowed_grok_model(model):
+        die(_grok_lock_message(model))
     if not model or model.startswith("-") or not re.fullmatch(r"[a-zA-Z0-9._:\[\]=,@/-]+", model):
         die(f"非法的 {cli} 模型 ID: '{raw}'")
     if model_stack._normalize_cli_name(prefix) == cli:
@@ -1217,6 +1247,19 @@ def _interactive_runner_command(runner: str, prompt: str, batch_dir: Path, work_
             model = resolve_cursor_model(slot, unified=unified)
         elif cli == "agy":
             model = os.environ.get("HFLOW_AGY_MODEL", "")
+    if cli == "grok":
+        if not explicit:
+            try:
+                model = stack.resolve_slot(slot).model_id
+            except Exception:
+                model = ""
+            model = model or model_stack.GROK_CLI_FALLBACK_MODEL
+            if rule is not None and rule.slot != "grok" and (reason := _grok_slot_block_reason(stack, slot, cli, rule)):
+                raise ValueError(reason)
+        if reason := stack.disabled_model_reason(cli, model):
+            raise ValueError(reason)
+        if model_stack.is_disallowed_grok_model(model):
+            raise ValueError(_grok_lock_message(model))
     add_dir = ["--add-dir", str(batch_dir)] if meta["supports_add_dir"] else []
     prompt_args = [prompt]
     if cli == "cursor-agent":
@@ -1245,6 +1288,11 @@ def _interactive_runner_command(runner: str, prompt: str, batch_dir: Path, work_
         prompt_args = ["--", prompt]
     elif cli == "grok":
         options = ["--always-approve", "--permission-mode", "bypassPermissions", "--sandbox", "off", "--no-plan", *add_dir]
+        if not any(
+            a in ("--reasoning-effort", "--effort") or str(a).startswith(("--reasoning-effort=", "--effort="))
+            for a in meta["extra_args"]
+        ):
+            options.extend(["--reasoning-effort", model_stack.GROK_CLI_DEFAULT_EFFORT])
     else:
         options = add_dir
 

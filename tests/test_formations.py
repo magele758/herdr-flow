@@ -696,8 +696,8 @@ class FormationTests(unittest.TestCase):
                 "global_exclude_patterns": ["dead-prefix/*"],
                 "disabled_slots": ["cursor-glm", "omp-glm"],
                 "slots": {
-                    "grok-deepseek": {
-                        "cli": "grok", "tier": "high", "family": "deepseek",
+                    "omp-deepseek": {
+                        "cli": "omp", "tier": "high", "family": "deepseek",
                         "quota_bucket": "magpie", "readonly_capable": False,
                         "fallback_model": "deepseek-v4-pro",
                     },
@@ -708,11 +708,11 @@ class FormationTests(unittest.TestCase):
                     },
                 },
                 "pins": {
-                    "grok-deepseek": "deepseek-v4-pro",
+                    "omp-deepseek": "deepseek-v4-pro",
                     "cursor-gemini": "gemini-4-carbon-high",
                 },
                 "tiers": {
-                    "high": ["grok-deepseek", "codex", "agy"],
+                    "high": ["omp-deepseek", "codex", "agy"],
                     "mid": ["grok", "cursor-mid"],
                     "low": ["omp"],
                     "audit": ["cursor-gemini", "codex"],
@@ -725,12 +725,13 @@ class FormationTests(unittest.TestCase):
                 patch("hflow.v1_driver.cursor_agent_is_unified", return_value=False):
             race_spec = self.spec(
                 "race", dry_run=True,
-                runners=["grok-deepseek", "codex", "agy", "grok:dead-vendor/broken-1", "omp:dead-prefix/m1"],
+                runners=["omp-deepseek", "codex", "agy", "grok:dead-vendor/broken-1", "omp:dead-prefix/m1", "grok:deepseek-v4-pro"],
             )
             plan = FormationOrchestrator(race_spec, None).plan_preview()
-            self.assertEqual(plan["runners"][:3], ["grok-deepseek", "codex", "agy"])
+            self.assertEqual(plan["runners"][:3], ["omp-deepseek", "codex", "agy"])
             self.assertNotIn("grok:dead-vendor/broken-1", plan["runners"])
             self.assertNotIn("omp:dead-prefix/m1", plan["runners"])
+            self.assertNotIn("grok:deepseek-v4-pro", plan["runners"])
             self.assertNotIn("cursor-glm", plan["runners"])
             self.assertEqual(plan["audit_runners"][:2], ["cursor-gemini", "codex"])
             self.assertEqual(plan["blockers"], [])

@@ -288,7 +288,7 @@ class L2ProbesAndL3EvolutionTests(unittest.TestCase):
 
         grok_help = (
             "Usage: grok\n"
-            "  --single  --always-approve  --permission-mode <m>  --sandbox <m>  --no-plan  --model <id>\n"
+            "  --single  --always-approve  --permission-mode <m>  --sandbox <m>  --no-plan  --model <id>  --reasoning-effort <e>\n"
         )
         state = {"smoke_out": "HFLOW_SMOKE_OK\n", "smoke_rc": 0}
 
@@ -369,7 +369,7 @@ class L2ProbesAndL3EvolutionTests(unittest.TestCase):
         def fake_which(name: str) -> str | None:
             return f"/fake/bin/{name}" if name in ("git", "grok") else None
 
-        grok_help = "Usage: grok\n  --single  --always-approve  --permission-mode <m>  --sandbox <m>  --no-plan  --model <id>\n"
+        grok_help = "Usage: grok\n  --single  --always-approve  --permission-mode <m>  --sandbox <m>  --no-plan  --model <id>  --reasoning-effort <e>\n"
 
         def fake_run(cmd, **_kw):
             if cmd[0].endswith("/git"):

@@ -68,6 +68,9 @@ CURSOR_BANNED_PATTERNS: tuple[str, ...] = (
     "composer*",
 )
 
+GROK_CLI_DEFAULT_EFFORT = "xhigh"
+GROK_CLI_FALLBACK_MODEL = "grok-4.7@500k"
+
 INTENT_TIERS: dict[str, tuple[str, ...]] = {
     "high": ("codex", "claude", "agy", "cursor-high"),
     "mid": ("grok", "cursor-mid", "cursor-sonnet"),
@@ -93,7 +96,7 @@ FALLBACK_SLOT_MODELS: dict[str, str] = {
     "claude": "",
     "agy": "",
     "cursor-high": "claude-opus-5-5-high",
-    "grok": "",
+    "grok": GROK_CLI_FALLBACK_MODEL,
     "cursor-mid": "grok-4.7-xhigh-fast",
     "cursor-sonnet": "claude-sonnet-5-5-high",
     "omp": "grok-4.7",
@@ -653,9 +656,12 @@ DEFAULT_SLOT_RULES: dict[str, SlotRule] = {
         tier="mid",
         family="grok",
         quota_bucket="xai-grok",
-        include_patterns=("*grok*",),
-        prefer_native=True,
-        fallback_model=FALLBACK_SLOT_MODELS["grok"],
+        include_patterns=(GROK_CLI_FALLBACK_MODEL,),
+        exclude_patterns=("*fast*", "*auto*", "*composer*", "*/cursor/*", "cursor/*", "*/group/*", "group/*"),
+        effort_preference=(GROK_CLI_DEFAULT_EFFORT, "high", "medium", "low"),
+        fast_preference="avoid",
+        prefer_native=False,
+        fallback_model=GROK_CLI_FALLBACK_MODEL,
         readonly_capable=False,
     ),
     "cursor-mid": SlotRule(
@@ -845,6 +851,22 @@ def is_banned_cursor_model(model_id: str) -> bool:
     for pat in CURSOR_BANNED_PATTERNS:
         if fnmatch.fnmatch(cleaned, pat) or fnmatch.fnmatch(leaf_low, pat):
             return True
+    return False
+
+
+def is_disallowed_grok_model(model_id: str) -> bool:
+    """Return True unless `model_id` is a non-fast, non-cursor `grok-4.7@500k` model for Grok CLI."""
+    cleaned = strip_ansi_and_invisibles(model_id or "").strip().lower()
+    if not cleaned:
+        return True
+    raw_base, _ = _parse_bracket_overrides(cleaned)
+    raw_base = raw_base.strip()
+    provider, raw_leaf = raw_base.rsplit("/", 1) if "/" in raw_base else ("", raw_base)
+    if raw_leaf != GROK_CLI_FALLBACK_MODEL:
+        return True
+    provider_parts = {seg for seg in provider.split("/") if seg}
+    if provider_parts & {"cursor", "group"}:
+        return True
     return False
 
 
@@ -2073,9 +2095,14 @@ class ModelStack:
 
     def disabled_model_reason(self, cli: str, model_id: str) -> str:
         target = (model_id or "").strip()
+        norm_cli = _normalize_cli_name(cli)
+        if norm_cli == "grok" and is_disallowed_grok_model(target):
+            return (
+                f"Grok CLI is restricted to {GROK_CLI_FALLBACK_MODEL} ({GROK_CLI_DEFAULT_EFFORT}); "
+                f"model '{target}' is not allowed"
+            )
         if not target:
             return ""
-        norm_cli = _normalize_cli_name(cli)
         meta = self.executors().get(norm_cli) or {}
         disabled = {str(item).strip().lower() for item in meta.get("disabled_models", ()) if str(item).strip()}
         low = target.lower()
@@ -2132,11 +2159,13 @@ class ModelStack:
                 and global_excludes
                 and any(_matches_pattern(entry.default_model, pat) for pat in global_excludes)
             )
-            if not custom and not disabled and not default_excluded:
+            if not custom and not disabled and not default_excluded and (cli != "grok" or entry is None):
                 continue
             if entry is None:
                 entry = CliCatalogEntry(binary=str(meta.get("bin") or cli), ok=False)
             models = list(entry.models)
+            if cli == "grok":
+                models = [model for model in models if not is_disallowed_grok_model(model.model_id)]
             seen = {model.model_id.lower() for model in models}
             has_custom_model = False
             for raw in custom:
@@ -2144,6 +2173,8 @@ class ModelStack:
                     raw = {"model_id": raw}
                 model_id = raw.get("model_id") if isinstance(raw, Mapping) else None
                 if not isinstance(model_id, str) or not (model_id := model_id.strip()):
+                    continue
+                if cli == "grok" and is_disallowed_grok_model(model_id):
                     continue
                 model = DiscoveredModel.from_dict({**raw, "model_id": model_id, "cli": cli, "source": "config"})
                 key = model.model_id.lower()
@@ -2157,6 +2188,8 @@ class ModelStack:
                     models.append(model)
                     seen.add(key)
             clear_default = entry.default_model.lower() in disabled or default_excluded
+            if cli == "grok":
+                clear_default = clear_default or is_disallowed_grok_model(entry.default_model)
             entries[cli] = replace(
                 entry,
                 ok=entry.ok or has_custom_model,
@@ -2323,10 +2356,12 @@ class ModelStack:
         # Precedence 3: `model_stack.pins` (validated against catalog; stale pin warns & falls back unless strict_pin)
         pin_warning = ""
         pins = ms_cfg.get("pins")
-        if isinstance(pins, Mapping):
-            raw_pin = pins.get(canon) or pins.get(raw.lower())
-            if isinstance(raw_pin, str) and raw_pin.strip():
-                pin_id = raw_pin.strip()
+        raw_pin = (pins.get(canon) or pins.get(raw.lower())) if isinstance(pins, Mapping) else None
+        pin_id = raw_pin.strip() if isinstance(raw_pin, str) else ""
+        if pin_id:
+            if rule.cli == "grok" and is_disallowed_grok_model(pin_id):
+                pin_warning = f"Pinned model '{pin_id}' for '{canon}' is disallowed on Grok CLI"
+            else:
                 cli_entry = cat.cli_entry(rule.cli) if cat is not None else None
                 can_validate = cli_entry is not None and cli_entry.ok and bool(cli_entry.models)
                 if not can_validate or _catalog_contains_model(cli_entry, pin_id):
@@ -2396,7 +2431,7 @@ class ModelStack:
                     )
 
         # Precedence 5: `prefer_native` slots omit `--model` and track discovered native default
-        if rule.prefer_native:
+        if rule.prefer_native and rule.cli != "grok":
             cli_models = cat.models_for(rule.cli) if cat is not None else []
             native_default = cat.default_model_for(rule.cli) if cat is not None else ""
             fam = detect_model_family(native_default) if native_default else rule.family
@@ -2471,6 +2506,8 @@ class ModelStack:
 
         # Precedence 7: Static fallback model
         fb = rule.fallback_model or FALLBACK_SLOT_MODELS.get(canon, "")
+        if rule.cli == "grok" and is_disallowed_grok_model(fb):
+            fb = GROK_CLI_FALLBACK_MODEL
         fam = detect_model_family(fb) if fb else rule.family
         if fam == "unknown":
             fam = rule.family
@@ -2945,6 +2982,8 @@ __all__ = [
     "DEFAULT_RELIABILITY_PRIOR",
     "DEFAULT_SLOT_RULES",
     "FALLBACK_SLOT_MODELS",
+    "GROK_CLI_DEFAULT_EFFORT",
+    "GROK_CLI_FALLBACK_MODEL",
     "INTENT_TIERS",
     "SLOT_ALIASES",
     "SUPPORTED_CLIS",
@@ -2968,6 +3007,7 @@ __all__ = [
     "format_slots_table",
     "format_stats_table",
     "is_banned_cursor_model",
+    "is_disallowed_grok_model",
     "list_catalog_models",
     "load_catalog",
     "parse_agy_models",

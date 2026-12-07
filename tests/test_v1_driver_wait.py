@@ -279,9 +279,22 @@ class V1DriverWaitTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as td, patch.dict("os.environ", {"HFLOW_HOME": td}):
             self.assertEqual(v1_driver.normalize_runner("omp-glm"), "omp:zai-org/GLM-5.3")
             self.assertEqual(v1_driver.normalize_runner("codex:gpt-5.4"), "codex:gpt-5.4")
-            self.assertEqual(v1_driver.normalize_runner("grok:grok-4.7-build-fast@500k"), "grok:grok-4.7-build-fast@500k")
+            self.assertEqual(v1_driver.normalize_runner("grok:grok-4.7@500k"), "grok:grok-4.7@500k")
+            for blocked in ("grok:grok-4.7-build-fast@500k", "grok:kimi-k3-1"):
+                with self.subTest(blocked=blocked), self.assertRaises(SystemExit):
+                    v1_driver.normalize_runner(blocked)
             self.assertEqual(v1_driver.runner_bin("codex:gpt-5.4"), "codex")
-            self.assertEqual(v1_driver.runner_bin("grok:grok-4.7-build-fast@500k"), "grok")
+            self.assertEqual(v1_driver.runner_bin("grok:grok-4.7@500k"), "grok")
+
+    def test_interactive_grok_command_is_locked_to_model_and_effort(self) -> None:
+        with tempfile.TemporaryDirectory() as td, patch.dict("os.environ", {"HFLOW_HOME": td}):
+            for runner in ("grok", "grok:grok-4.7@500k"):
+                with self.subTest(runner=runner):
+                    cmd = v1_driver._interactive_runner_command(runner, "go", Path(td), td)
+                    self.assertEqual(cmd[cmd.index("--model") + 1], "grok-4.7@500k")
+                    self.assertEqual(cmd[cmd.index("--reasoning-effort") + 1], "xhigh")
+            with self.assertRaises(ValueError):
+                v1_driver._interactive_runner_command("grok:grok-4.7-build-fast@500k", "go", Path(td), td)
 
 
 if __name__ == "__main__":

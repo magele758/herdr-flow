@@ -45,7 +45,7 @@ _BUILTINS = {
     "claude": ("high", "", "claude", "anthropic"),
     "agy": ("high", "", "gemini", "google-agy"),
     "cursor-high": ("high", "", "claude", "cursor"),
-    "grok": ("mid", "", "grok", "xai-grok"),
+    "grok": ("mid", "grok-4.7@500k", "grok", "xai-grok"),
     "cursor-mid": ("mid", "", "grok", "cursor"),
     "cursor-sonnet": ("mid", "", "claude", "cursor"),
     "omp": ("low", "grok-4.7", "grok", "xai-grok"),
@@ -190,6 +190,11 @@ class ResourceManager:
         tier, default_model, family, quota = _BUILTINS.get(
             base, ("mid", "", meta["default_family"], meta["quota_bucket"]),
         )
+        if cli == "grok" and rule is not None and not explicit and rule.slot != "grok" and (
+            (rule.family and rule.family not in ("grok", "unknown"))
+            or (rule.fallback_model and model_stack.is_disallowed_grok_model(rule.fallback_model))
+        ):
+            return None
         configured_slot = rule is not None and rule != model_stack.DEFAULT_SLOT_RULES.get(rule.slot)
         if configured_slot and not explicit:
             tier, default_model, family, quota = rule.tier, rule.fallback_model, rule.family, rule.quota_bucket
@@ -228,6 +233,16 @@ class ResourceManager:
             model = v1_driver.resolve_cursor_model(base, unified=unified_cursor)
         elif not explicit:
             model = os.environ.get("HFLOW_AGY_MODEL", "").strip() if cli == "agy" else default_model
+        if cli == "grok" and not explicit:
+            try:
+                resolved_model = stack.resolve_slot(
+                    base, telemetry=self._telemetry(group_by="model"), refresh=False,
+                ).model_id
+            except Exception:
+                resolved_model = ""
+            model = resolved_model or default_model or model_stack.GROK_CLI_FALLBACK_MODEL
+        if cli == "grok" and model_stack.is_disallowed_grok_model(model):
+            return None
         if base == "cursor-glm" and not explicit and not configured_slot and unified_cursor and _model_family(model) != "glm":
             # Keep the legacy GLM tier on a GLM family model.
             model = "glm-5.2-high"
@@ -304,6 +319,12 @@ class ResourceManager:
                 return cached
 
         profile = self._configured_profile(runner_id, stack, executor)
+        if profile is None and executor is not None and executor[0] == "grok":
+            return self._store_failure(
+                runner_id,
+                f"Grok CLI is restricted to {model_stack.GROK_CLI_FALLBACK_MODEL} ({model_stack.GROK_CLI_DEFAULT_EFFORT})",
+                "local", "config", "blocked", 0,
+            )
         problem = ""
         if profile is None:
             problem = f"Unknown runner: {runner_id}"
@@ -604,9 +625,12 @@ class ResourceManager:
             return ["--print", "--dangerously-skip-permissions"]
         if binary == "omp":
             return ["--print", "--auto-approve", "--approval-mode=yolo"]
-        if binary == "grok" or (binary == "cursor-agent" and (
+        if binary == "grok":
+            return ["--single", "--always-approve", "--permission-mode", "bypassPermissions",
+                    "--sandbox", "disabled", "--no-plan", "--reasoning-effort", model_stack.GROK_CLI_DEFAULT_EFFORT]
+        if binary == "cursor-agent" and (
             unified_cursor if unified_cursor is not None else not profile.supports_readonly
-        )):
+        ):
             return ["--single", "--always-approve", "--permission-mode", "bypassPermissions",
                     "--sandbox", "disabled", "--no-plan"]
         if readonly:
@@ -620,6 +644,14 @@ class ResourceManager:
                 profile, readonly, cli=cli,
                 unified_cursor=v1_driver.cursor_agent_is_unified(profile.binary) if cli == "cursor-agent" else None,
             )
+            if cli == "grok" and any(
+                a in ("--reasoning-effort", "--effort") or str(a).startswith(("--reasoning-effort=", "--effort="))
+                for a in meta["extra_args"]
+            ):
+                options = [
+                    a for i, a in enumerate(options)
+                    if a != "--reasoning-effort" and not (i and options[i - 1] == "--reasoning-effort")
+                ]
         return [*options, *meta["extra_args"]]
 
     def build_headless_cmd(
