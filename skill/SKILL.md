@@ -119,7 +119,7 @@ hflow closeout --run "$R" --apply
 | 档位 | Runner | 适用 |
 | --- | --- | --- |
 | 高难攻坚 | `codex`、`claude`、`agy`、`cursor-high` | 核心状态机、架构设计、疑难故障及高风险审计 |
-| 中坚主力 | `mid`（`grok` / `cursor-mid`）、`cursor-sonnet` | 独立 Feature、集成接线、一般 Review |
+| 中坚主力 | `mid`（`cursor-mid` / `grok`）、`cursor-sonnet` | 独立 Feature、集成接线、一般 Review |
 | 轻量快跑 | `omp`、`omp-glm`、`cursor-low`、`cursor-glm` | 单测、文档、样板与胶水层 |
 
 逻辑槽位到具体模型 ID 的实时映射以本机自适应模型栈为准，不在文档中硬编码模型版本号：
@@ -129,7 +129,7 @@ hflow closeout --run "$R" --apply
 - **健康准入与异构**：派发前用 `hflow doctor`（或 `hflow doctor --json`）检查 CLI、参数兼容性、登录和模型可用性。按主机过滤探针失败或退避中的 Runner，再按配额和负载选池。缺 Key、限流或持续网络错误要避开同一故障域；赛马及盲审应保留异构性，不能用别名冒充不同族。两个中坚池都健康时，`mid` 尽量 1:1；单侧经验降级或不可用时自动偏向健康侧，恢复后再均衡。
 - **阶梯自检与自进化（L0–L3）**：用 `hflow selftest --tier l0|l1|l2|l3|all-offline|all` 运行契约单测、离线沙箱闭环、实时 CLI 探针与故障审计；遇参数漂移、模型退役或卡死事件时，用 `hflow evolve status` / `recommend` 审查脱敏事件，用 `hflow evolve apply` 做本机安全自愈（刷新目录、复测 L2、清理恢复的健康状态），或用 `hflow evolve export-fixture --id <id>` 导出通过严格隐私门禁的 L0 回归 fixture。
 
-使用显式 Cursor 模型档位，避免 `auto`、`default` 与 `composer*`。统一版 Grok Build 的 `cursor-agent` 由兼容探针自动识别，匹配其启动参数；不要手工照搬旧 Cursor 参数（如 `--add-dir`）。
+使用显式 Cursor 模型档位，避免 `auto`、`default` 与 `composer*`，并优先使用非加速基础额度槽位（`cursor-mid` 排在首位以优先消耗 Cursor 基础用量）；`grok` CLI 固定锁死其默认长上下文主力模型与 `xhigh` 推理档，严禁让 `grok` 跨模调用其它模型。统一版 Grok Build 的 `cursor-agent` 由兼容探针自动识别，匹配其启动参数；不要手工照搬旧 Cursor 参数（如 `--add-dir`）。
 
 ## 5. 手工 `spawn`：v1 兼容闭环
 
