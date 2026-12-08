@@ -699,5 +699,10 @@ class ResourceManager:
         if "--single" in options:
             options.remove("--single")
             return [*prefix, *options, *model_args, f"--single={prompt}"]
+        # AGY treats the next argv after bare --print as the prompt, so a
+        # following --dangerously-skip-permissions would be swallowed.
+        if cli == "agy" and "--print" in options:
+            options.remove("--print")
+            return [*prefix, *options, *model_args, f"--print={prompt}"]
         separator = ["--"] if cli == "claude" or prompt.startswith("-") else []
         return [*prefix, *options, *model_args, *separator, prompt]

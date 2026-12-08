@@ -74,7 +74,7 @@ CURSOR_MID_UNIFIED_MODEL = "grok-4.7@500k"
 
 INTENT_TIERS: dict[str, tuple[str, ...]] = {
     "high": ("codex", "claude", "agy", "cursor-high"),
-    "mid": ("cursor-mid", "grok", "cursor-sonnet"),
+    "mid": ("cursor-mid", "grok", "agy", "cursor-sonnet"),
     "low": ("omp", "omp-glm", "cursor-low", "cursor-glm"),
     "audit": ("cursor-mid", "codex", "claude", "cursor-high", "cursor-sonnet"),
 }

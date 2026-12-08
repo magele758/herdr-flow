@@ -94,13 +94,24 @@ class RunnerProfilesAndCommandsTests(ResourceTestCase):
 
     def test_agy_uses_own_cli_and_model_override(self):
         prompt = "Summarize this source"
-        base = ["agy", "--print", "--dangerously-skip-permissions"]
-        self.assertEqual(self.resources.build_headless_cmd("agy", prompt), [*base, prompt])
+        self.assertEqual(
+            self.resources.build_headless_cmd("agy", prompt),
+            ["agy", "--dangerously-skip-permissions", f"--print={prompt}"],
+        )
+        dashed = "--dangerously-skip-permissions-not-a-flag"
+        self.assertEqual(
+            self.resources.build_headless_cmd("agy", dashed),
+            ["agy", "--dangerously-skip-permissions", f"--print={dashed}"],
+        )
         os.environ["HFLOW_AGY_MODEL"] = "gemini-default"
-        self.assertEqual(self.resources.build_headless_cmd("agy", prompt),
-                         [*base, "--model", "gemini-default", prompt])
-        self.assertEqual(self.resources.build_headless_cmd("agy:gemini-explicit", prompt),
-                         [*base, "--model", "gemini-explicit", prompt])
+        self.assertEqual(
+            self.resources.build_headless_cmd("agy", prompt),
+            ["agy", "--dangerously-skip-permissions", "--model", "gemini-default", f"--print={prompt}"],
+        )
+        self.assertEqual(
+            self.resources.build_headless_cmd("agy:gemini-explicit", prompt),
+            ["agy", "--dangerously-skip-permissions", "--model", "gemini-explicit", f"--print={prompt}"],
+        )
 
     def test_codex_readonly_and_claude_readonly(self):
         cmd = self.resources.build_headless_cmd("codex", "Inspect", readonly=True)

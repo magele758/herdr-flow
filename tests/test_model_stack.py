@@ -728,11 +728,26 @@ class TestModelStackResolutionAndTelemetry(ModelStackBaseTestCase):
                 stack = ms.ModelStack(catalog=snap, config={}, env={})
 
                 mid = stack.resolve_all(tier="mid")
-                self.assertEqual([r.slot for r in mid], ["cursor-mid", "grok", "cursor-sonnet"])
+                self.assertEqual([r.slot for r in mid], ["cursor-mid", "grok", "agy", "cursor-sonnet"])
                 self.assertEqual((mid[0].model_id, mid[0].source), (model_id, "catalog"))
                 self.assertNotIn(model_id, mid[0].runners_up)
                 self.assertEqual(stack.tiers()["audit"][0], "cursor-mid")
                 self.assertEqual([r.slot for r in stack.resolve_all(tier="audit")], ["codex", "claude"])
+
+    def test_agy_promoted_into_mid_and_high_intent_tiers(self) -> None:
+        self.assertEqual(ms.INTENT_TIERS["mid"], ("cursor-mid", "grok", "agy", "cursor-sonnet"))
+        self.assertIn("agy", ms.INTENT_TIERS["high"])
+        self.assertIn("agy", ms.INTENT_TIERS["mid"])
+
+        snap = self._build_full_catalog()
+        stack = ms.ModelStack(catalog=snap, config={}, env={})
+        self.assertEqual(stack.tiers()["mid"], ("cursor-mid", "grok", "agy", "cursor-sonnet"))
+        mid_resolved = stack.resolve_all(tier="mid")
+        self.assertEqual([r.slot for r in mid_resolved], ["cursor-mid", "grok", "agy", "cursor-sonnet"])
+        agy_mid = next(r for r in mid_resolved if r.slot == "agy")
+        self.assertEqual(agy_mid.cli, "agy")
+        self.assertEqual(agy_mid.model_id, "")
+        self.assertEqual(agy_mid.effective_model, "gemini-4-carbon-high")
 
     def test_unified_cursor_mid_keeps_health_and_provider_priority(self) -> None:
         model_id = "grok-4.7@500k"

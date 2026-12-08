@@ -295,6 +295,13 @@ class V1DriverWaitTests(unittest.TestCase):
             self.assertEqual(v1_driver.runner_bin("codex:gpt-5.4"), "codex")
             self.assertEqual(v1_driver.runner_bin("grok:grok-4.7@500k"), "grok")
 
+    def test_interactive_agy_prompt_is_attached_to_i_flag(self) -> None:
+        with tempfile.TemporaryDirectory() as td, patch.dict("os.environ", {"HFLOW_HOME": td}):
+            cmd = v1_driver._interactive_runner_command("agy", "--leading-dash-task", Path(td), td)
+            self.assertEqual(cmd[-1], "-i=--leading-dash-task")
+            self.assertNotIn("-i", cmd)
+            self.assertNotIn("--leading-dash-task", cmd)
+
     def test_interactive_grok_command_is_locked_to_model_and_effort(self) -> None:
         with tempfile.TemporaryDirectory() as td, patch.dict("os.environ", {"HFLOW_HOME": td}):
             for runner in ("grok", "grok:grok-4.7@500k"):

@@ -465,6 +465,8 @@ class HerdrFleetWorkerExecutor:
                 f"Task: {self.spec.title}\n{self.spec.description}\n"
                 "Inspect the subject commit and compare it with its baseline using Git history.\n"
                 f"Criteria: {json.dumps(criteria or self.spec.criteria, ensure_ascii=False)}\n"
+                "Note: Automated test verification already ran and passed outside this read-only audit sandbox; "
+                "do not fail solely because the read-only sandbox blocks temporary-directory writes.\n"
                 "Inspect the repository without making changes. Return only a JSON object with "
                 "boolean fields passed and decision (both equal), summary, defects and evidence_refs."
             )

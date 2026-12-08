@@ -1309,7 +1309,7 @@ def _interactive_runner_command(runner: str, prompt: str, batch_dir: Path, work_
         options = ["--auto-approve", "--approval-mode=yolo", *add_dir]
     elif cli == "agy":
         options = ["--dangerously-skip-permissions", "--mode", "auto", *add_dir]
-        prompt_args = ["-i", prompt]
+        prompt_args = [f"-i={prompt}"]
     elif cli == "claude":
         _ensure_claude_workspace_trusted(work_dir)
         _ensure_claude_workspace_trusted(str(batch_dir))

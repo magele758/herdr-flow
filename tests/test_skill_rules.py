@@ -108,6 +108,25 @@ class SkillRulesTests(unittest.TestCase):
         self.assertRegex(rules, r"最多 16 路分片")
         self.assertRegex(rules, r"`cursor-mid`、`grok` 等.*复用")
 
+    def test_docs_include_agy_in_mid_and_high_subagent_pools(self):
+        skill = self.docs["skill/SKILL.md"]
+        rules = self.docs["rules/AGENTS.md"]
+
+        mid_rows = re.findall(r"^\| 中坚主力 \|([^|]+)\|", skill, re.MULTILINE)
+        self.assertEqual(len(mid_rows), 1, "Expected exactly one 中坚主力 row in skill/SKILL.md")
+        for token in ("`cursor-mid`", "`grok`", "`agy`", "`cursor-sonnet`"):
+            self.assertIn(token, mid_rows[0])
+
+        high_rows = re.findall(r"^\| 高难攻坚 \|([^|]+)\|", skill, re.MULTILINE)
+        self.assertEqual(len(high_rows), 1, "Expected exactly one 高难攻坚 row in skill/SKILL.md")
+        self.assertIn("`agy`", high_rows[0])
+
+        item2_match = re.search(r"^2\.\s+(.+)$", rules, re.MULTILINE)
+        self.assertIsNotNone(item2_match, "Expected item 2 under ## 主控 in rules/AGENTS.md")
+        item2 = item2_match.group(1)
+        for token in ("`agy`", "`high`", "`mid`", "`cursor-mid`", "`grok`", "`cursor-sonnet`"):
+            self.assertIn(token, item2)
+
 
 if __name__ == "__main__":
     unittest.main()

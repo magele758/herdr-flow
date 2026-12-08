@@ -119,7 +119,7 @@ hflow closeout --run "$R" --apply
 | 档位 | Runner | 适用 |
 | --- | --- | --- |
 | 高难攻坚 | `codex`、`claude`、`agy`、`cursor-high` | 核心状态机、架构设计、疑难故障及高风险审计 |
-| 中坚主力 | `mid`（`cursor-mid` / `grok`）、`cursor-sonnet` | 独立 Feature、集成接线、一般 Review |
+| 中坚主力 | `mid`（`cursor-mid` / `grok`）、`agy`、`cursor-sonnet` | 独立 Feature、集成接线、一般 Review |
 | 轻量快跑 | `omp`、`omp-glm`、`cursor-low`、`cursor-glm` | 单测、文档、样板与胶水层 |
 
 档位列出的槽位名只是候选池，不是并发上限：`decompose` 单 Wave 可拆 **4–16** 个并行分片，同一高吞吐槽位（`cursor-mid`、`grok`、`cursor-sonnet`、`codex`、`agy`、`omp`）可被多个分片并发复用，不要人为封顶 3 片。
