@@ -15,7 +15,7 @@ import subprocess
 import sys
 from typing import Any
 
-from . import config_ui, graph, model_stack, repo_rules, selftest, v1_driver, viz_tui, viz_web
+from . import config_ui, graph, model_stack, repo_rules, retro, selftest, v1_driver, viz_tui, viz_web
 from .comms import EventComms
 from .contracts import (
     AuditVerdict, BoardTask, CONTROL_PLANE_COMMANDS, EventEmitter, ExecutionSpec,
@@ -310,6 +310,25 @@ def _rules_and_config_subparsers(sub) -> None:
     c_ui.set_defaults(json=False)
 
 
+def _retro_subparser(sub) -> None:
+    p = sub.add_parser("retro", help="一键复盘近期运行日志与执行模式，可选自动调 agy 审查/修复", allow_abbrev=False)
+    p.add_argument("--days", type=int, default=retro.DEFAULT_RETRO_DAYS, help="统计最近 N 天（<=0 表示不限天数，默认 7）")
+    p.add_argument("--limit", type=int, default=retro.DEFAULT_RETRO_LIMIT, help="最多分析最近 N 次 run（默认 200）")
+    p.add_argument("--run", default="", help="只复盘指定 run_id")
+    p.add_argument("--repo", default="", help="按目标仓库路径过滤")
+    p.add_argument("--formation", default="", choices=("", *FORMATION_MODES), help="按队形过滤")
+    p.add_argument("--review", action="store_true", help="自动调用 agy 对复盘问题进行只读根因审查并输出修复方案")
+    p.add_argument("--fix", action="store_true", help="自动在隔离 worktree 中调用 agy 审查并修复，再跑 L0+打包硬验收")
+    p.add_argument("--apply", action="store_true", help="配合 --fix：验收通过后自动合入 main 并重新安装 ~/.local/bin/hflow")
+    p.add_argument("--runner", default=retro.DEFAULT_RETRO_RUNNER, help="审查/修复使用的 Runner（默认 agy）")
+    p.add_argument("--hflow-repo", default="", help="herdr-flow 源码仓路径（默认自动识别）")
+    p.add_argument("--out", default="", help="额外导出 Markdown 报告路径")
+    p.add_argument("--no-live", action="store_true", help="跳过实时 hc 终端扫描")
+    p.add_argument("--dry-run", action="store_true", help="仅生成复盘包与 agy 提示词，不执行审查/修复")
+    _json_option(p)
+    p.set_defaults(func=cmd_retro)
+
+
 def _selftest_and_evolve_subparsers(sub) -> None:
     st = sub.add_parser("selftest", help="运行阶梯自检（L0/L1/L2/L3/all-offline/all）", allow_abbrev=False)
     st.add_argument("--tier", choices=selftest.VALID_TIERS, default="l0", help="自检层级（默认 l0）")
@@ -404,6 +423,7 @@ def build_parser() -> argparse.ArgumentParser:
     _models_subparsers(sub)
     _rules_and_config_subparsers(sub)
     _selftest_and_evolve_subparsers(sub)
+    _retro_subparser(sub)
 
     closeout = sub.add_parser("closeout", help="计划或执行收尾")
     for option in ("run", "repo", "work-dir", "branch", "target", "task-id", "project", "title"):
@@ -1372,6 +1392,33 @@ def cmd_selftest(args: argparse.Namespace) -> int:
     )
     _output(args, report.to_dict(), selftest.format_selftest_report(report))
     return selftest.exit_code_for_report(report)
+
+
+def cmd_retro(args: argparse.Namespace) -> int:
+    if args.review and args.fix:
+        raise ValueError("不可同时指定 --review 与 --fix")
+    if args.apply and not args.fix:
+        raise ValueError("--apply 必须配合 --fix 使用")
+    ledger = Ledger()
+    report = retro.collect_retro_report(
+        ledger, days=args.days, limit=args.limit, run_id=args.run, repo_path=args.repo,
+        formation=args.formation, include_live=not args.no_live,
+    )
+    bundle = retro.save_retro_bundle(ledger, report, out_path=args.out)
+    if not (args.review or args.fix):
+        saved = bundle.get("dir") or bundle.get("report_md") or bundle.get("markdown") or next(iter(bundle.values()), "")
+        human = None if args.json else f"{retro.render_retro_terminal(report)}\n\n复盘包已保存：{saved}"
+        _output(args, {"ok": True, "report": report, "bundle": bundle}, human)
+        return EXIT_OK
+    source_repo = retro.resolve_hflow_source_repo(args.hflow_repo)
+    if args.hflow_repo and source_repo is None:
+        raise ValueError(f"指定的 --hflow-repo 无效（未找到 src/hflow/cli.py 与 scripts/check.py）：{args.hflow_repo}")
+    result = retro.run_retro_agent(
+        ledger, report, bundle, mode="fix" if args.fix else "review", runner=args.runner,
+        source_repo=source_repo, apply_fix=args.apply, dry_run=args.dry_run,
+    )
+    _output(args, result, json.dumps(result, ensure_ascii=False, indent=2, default=str))
+    return EXIT_OK if result.get("ok") else EXIT_FAILED
 
 
 def cmd_evolve(args: argparse.Namespace) -> int:

@@ -287,7 +287,12 @@ class WorkerCleanupLifecycleTests(unittest.TestCase):
             return CloseoutResult(True, "manual", "merged" if kwargs.get("apply") else "plan_ready")
 
         closed_tids: list[str] = []
-        with patch.dict("os.environ", {"HFLOW_LEDGER_DB": str(self.root / "ledger.db"), "HFLOW_HOME": str(self.root)}), \
+        with patch.dict("os.environ", {
+            "HFLOW_LEDGER_DB": str(self.root / "ledger.db"),
+            "HFLOW_HOME": str(self.root),
+            # This test drives controller closeout. A worker shell must not leak in.
+            "HFLOW_WORKER": "",
+        }), \
                 patch.object(cli, "run_closeout", side_effect=fake_run_closeout), \
                 patch.object(v1_driver, "close_terminal_by_id", side_effect=lambda tid: closed_tids.append(tid) or True), \
                 patch("sys.stdout", new=io.StringIO()):
@@ -321,6 +326,190 @@ class WorkerCleanupLifecycleTests(unittest.TestCase):
         runs = self.ledger.list_runs()
         self.assertEqual(len(runs), 1)
         self.assertEqual(runs[0]["status"], "cancelled")
+
+
+class WorkerLogArchiveTests(unittest.TestCase):
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory(prefix="test-hflow-log-archive-")
+        self.addCleanup(self._tmp.cleanup)
+        self.root = Path(self._tmp.name).resolve()
+        self.ledger = Ledger(self.root / "ledger.db", runs_root=self.root / "runs")
+        spec = ExecutionSpec("exec-log", "demo", str(self.root), "Exec", "desc", formation="solo")
+        self.executor = HerdrFleetWorkerExecutor(spec, ledger=self.ledger)
+        self.run_id = "run-archive-1"
+        self.attempt_id = "att-archive-1"
+        self.worker_name = "candidate-1"
+
+    def _log_file(self, *, attempt_id: str | None = None, name: str | None = None, round_idx: int = 1) -> Path:
+        attempt = attempt_id or self.attempt_id
+        worker = name or self.worker_name
+        return self.root / "runs" / self.run_id / "logs" / f"{attempt}-{worker}-r{round_idx}.log"
+
+    def _handle(self, *, tid: str = "t-log-1") -> dict:
+        identity = WorkerIdentity(True, self.run_id, "task-1", self.attempt_id, self.worker_name, "candidate")
+        task = WorkerTask(
+            self.worker_name, "grok", str(self.root), branch="hf-log-1", role="candidate", run_id=self.run_id,
+        )
+        return {
+            "task": task,
+            "identity": identity,
+            "tid": tid,
+            "name": self.worker_name,
+            "round": 1,
+            "remote": False,
+            "branch": "hf-log-1",
+            "work_dir": str(self.root),
+            "batch_dir": self.root,
+        }
+
+    def test_cleanup_archives_terminal_before_close(self):
+        handle = self._handle()
+        self.executor._workers.append(handle)
+        events: list[str] = []
+
+        def fake_run(cmd, *args, **kwargs):
+            events.append("read")
+            self.assertEqual(cmd[:4], ["hc", "read", "--lines", "400"])
+            self.assertEqual(cmd[-1], handle["tid"])
+            self.assertTrue(kwargs.get("capture_output"))
+            self.assertTrue(kwargs.get("text"))
+            self.assertEqual(kwargs.get("errors"), "replace")
+            self.assertEqual(kwargs.get("timeout"), 3)
+            return subprocess.CompletedProcess(cmd, 0, stdout="worker said hello\n", stderr="")
+
+        def fake_close(_group, worker):
+            events.append("close")
+            self.assertEqual(worker["tid"], handle["tid"])
+            self.assertEqual(self._log_file().read_text(encoding="utf-8"), "worker said hello\n")
+
+        with patch.object(v1_driver, "hc_bin", return_value="hc"), \
+                patch("hflow.executor.subprocess.run", side_effect=fake_run), \
+                patch.object(v1_driver, "close_worker_window_and_terminal", side_effect=fake_close):
+            result = self.executor.cleanup()
+
+        self.assertTrue(result["ok"], result)
+        self.assertEqual(events, ["read", "close"])
+        self.assertEqual(handle["log_path"], str(self._log_file()))
+        self.assertIn((handle["tid"], 1), handle["_archived_log_keys"])
+
+    def test_repeated_cleanup_does_not_overwrite_archived_log(self):
+        handle = self._handle()
+        self.executor._workers.append(handle)
+        reads = {"n": 0}
+
+        def fake_run(cmd, *args, **kwargs):
+            reads["n"] += 1
+            text = "first transcript\n" if reads["n"] == 1 else "REPLACED TRANSCRIPT\n"
+            return subprocess.CompletedProcess(cmd, 0, stdout=text, stderr="")
+
+        closed: list[str] = []
+        with patch.object(v1_driver, "hc_bin", return_value="hc"), \
+                patch("hflow.executor.subprocess.run", side_effect=fake_run), \
+                patch.object(v1_driver, "close_worker_window_and_terminal", side_effect=lambda _g, w: closed.append(w["tid"])):
+            first = self.executor.cleanup()
+            self.executor._workers.append(handle)
+            second = self.executor.cleanup()
+
+        self.assertTrue(first["ok"], first)
+        self.assertTrue(second["ok"], second)
+        self.assertEqual(closed, [handle["tid"], handle["tid"]])
+        self.assertEqual(self._log_file().read_text(encoding="utf-8"), "first transcript\n")
+        self.assertEqual(reads["n"], 1)
+
+    def test_failing_hc_read_does_not_block_terminal_cleanup(self):
+        cases = (
+            subprocess.TimeoutExpired(["hc", "read"], 3),
+            OSError("hc read failed"),
+        )
+        for exc in cases:
+            with self.subTest(exc=type(exc).__name__):
+                handle = self._handle(tid=f"t-{type(exc).__name__}")
+                self.executor._workers.append(handle)
+                closed: list[str] = []
+
+                def fake_run(_cmd, *args, **kwargs):
+                    raise exc
+
+                def fake_close(_group, worker):
+                    closed.append(worker["tid"])
+
+                with patch.object(v1_driver, "hc_bin", return_value="hc"), \
+                        patch("hflow.executor.subprocess.run", side_effect=fake_run), \
+                        patch.object(v1_driver, "close_worker_window_and_terminal", side_effect=fake_close):
+                    result = self.executor.cleanup()
+
+                self.assertTrue(result["ok"], result)
+                self.assertEqual(closed, [handle["tid"]])
+                self.assertFalse(self._log_file().exists())
+                self.assertNotIn("log_path", handle)
+
+    def test_wait_worker_attaches_archived_log_path(self):
+        handle = self._handle()
+
+        def fake_run(cmd, *args, **kwargs):
+            return subprocess.CompletedProcess(cmd, 0, stdout="wait transcript\n", stderr="")
+
+        with patch.object(v1_driver, "wait_single_worker", return_value=("FAILED", {})), \
+                patch.object(v1_driver, "hc_bin", return_value="hc"), \
+                patch("hflow.executor.subprocess.run", side_effect=fake_run):
+            result = self.executor.wait_worker(handle)
+
+        self.assertEqual(result["log_path"], str(self._log_file()))
+        self.assertEqual(self._log_file().read_text(encoding="utf-8"), "wait transcript\n")
+        self.assertFalse(result["done"])
+        self.assertEqual(handle["result"]["log_path"], str(self._log_file()))
+
+    def test_send_fix_archives_before_closing_dead_terminal(self):
+        handle = self._handle()
+        events: list[str] = []
+
+        def fake_run(cmd, *args, **kwargs):
+            if len(cmd) > 1 and cmd[1] == "read":
+                events.append("read")
+                return subprocess.CompletedProcess(cmd, 0, stdout="before replace\n", stderr="")
+            events.append("send")
+            return subprocess.CompletedProcess(cmd, 1, stdout="", stderr="")
+
+        def fake_close(_group, _handle):
+            events.append("close")
+            self.assertEqual(self._log_file().read_text(encoding="utf-8"), "before replace\n")
+
+        with patch.object(self.executor, "send_message", return_value=False), \
+                patch.object(self.executor, "spawn_worker", return_value={"spawned": True}) as spawned, \
+                patch.object(v1_driver, "hc_bin", return_value="hc"), \
+                patch("hflow.executor.subprocess.run", side_effect=fake_run), \
+                patch.object(v1_driver, "close_worker_window_and_terminal", side_effect=fake_close):
+            result = self.executor.send_fix(handle, 2, ["defect"], "please fix")
+
+        self.assertEqual(events, ["send", "read", "close"])
+        self.assertEqual(result, {"spawned": True})
+        self.assertNotIn("tid", handle)
+        spawned.assert_called_once()
+
+    def test_archive_skips_without_tid_and_falls_back_without_run_dir(self):
+        missing = self._handle()
+        missing["tid"] = ""
+        with patch("hflow.executor.subprocess.run") as run:
+            self.assertEqual(self.executor._archive_worker_log(missing), "")
+        run.assert_not_called()
+
+        class BareLedger:
+            def __init__(self, db_path: Path):
+                self.db_path = db_path
+
+        self.executor.ledger = BareLedger(self.root / "ledger.db")
+        handle = self._handle()
+
+        def fake_run(cmd, *args, **kwargs):
+            return subprocess.CompletedProcess(cmd, 0, stdout="fallback transcript\n", stderr="")
+
+        with patch.object(v1_driver, "hc_bin", return_value="hc"), \
+                patch("hflow.executor.subprocess.run", side_effect=fake_run):
+            archived = self.executor._archive_worker_log(handle)
+
+        expected = self.root / "runs" / self.run_id / "logs" / f"{self.attempt_id}-{self.worker_name}-r1.log"
+        self.assertEqual(archived, str(expected))
+        self.assertEqual(expected.read_text(encoding="utf-8"), "fallback transcript\n")
 
 
 if __name__ == "__main__":

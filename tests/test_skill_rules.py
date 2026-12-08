@@ -127,6 +127,19 @@ class SkillRulesTests(unittest.TestCase):
         for token in ("`agy`", "`high`", "`mid`", "`cursor-mid`", "`grok`", "`cursor-sonnet`"):
             self.assertIn(token, item2)
 
+    def test_hflow_retro_is_documented(self):
+        skill = self.docs["skill/SKILL.md"]
+        rules = self.docs["rules/AGENTS.md"]
+        for path, doc in self.docs.items():
+            with self.subTest(path=path):
+                self.assertIn("`hflow retro`", doc)
+        self.assertIn("`hflow retro --review`", skill)
+        self.assertIn("`hflow retro --fix [--apply]`", skill)
+        self.assertRegex(
+            rules,
+            r"用 `hflow retro` 一键复盘（`--review` / `--fix` 自动调 `agy` 审查与隔离修复）",
+        )
+
 
 if __name__ == "__main__":
     unittest.main()

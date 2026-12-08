@@ -48,6 +48,20 @@ def _require_ok(result: dict, operation: str) -> None:
         raise RuntimeError(f"{operation}: {result.get('error') or 'failed'}")
 
 
+def _round_index(value: object) -> int:
+    if isinstance(value, bool) or not isinstance(value, (int, str)):
+        return 1
+    try:
+        return int(value)
+    except ValueError:
+        return 1
+
+
+def _safe_log_component(value: object, fallback: str) -> str:
+    cleaned = re.sub(r"[^a-zA-Z0-9_-]", "-", str(value or "")).strip("-")
+    return cleaned or fallback
+
+
 class HerdrFleetWorkerExecutor:
     """Execute worker attempts and keep ownership of their ephemeral resources."""
 
@@ -257,6 +271,70 @@ class HerdrFleetWorkerExecutor:
         except Exception:
             pass
 
+    def _worker_log_file(self, handle: dict, round_idx: int) -> Path:
+        identity = handle.get("identity")
+        task = handle.get("task")
+        run_id = (
+            getattr(identity, "run_id", "")
+            or getattr(task, "run_id", "")
+            or (self.spec.run_id or "")
+        )
+        attempt_id = getattr(identity, "attempt_id", "") or getattr(task, "attempt_id", "")
+        raw_name = handle.get("name") or getattr(task, "name", "") or "worker"
+        safe_attempt = _safe_log_component(attempt_id, "attempt")
+        safe_name = _safe_log_component(raw_name, "worker")
+        run_dir_fn = getattr(self.ledger, "run_dir", None)
+        run_dir = None
+        if callable(run_dir_fn) and run_id:
+            try:
+                run_dir = Path(run_dir_fn(run_id))
+            except Exception:
+                run_dir = None
+        if run_dir is None:
+            safe_run = _safe_log_component(run_id, "run")
+            if callable(run_dir_fn):
+                try:
+                    run_dir = Path(run_dir_fn(safe_run))
+                except Exception:
+                    run_dir = Path(self.ledger.db_path).parent / "runs" / safe_run
+            else:
+                run_dir = Path(self.ledger.db_path).parent / "runs" / safe_run
+        return run_dir / "logs" / f"{safe_attempt}-{safe_name}-r{round_idx}.log"
+
+    def _archive_worker_log(self, handle: dict, *, lines: int = 400) -> str:
+        """Save hc terminal output under the run logs directory.
+
+        (tid, round) is recorded on the handle so a transcript taken in
+        wait_worker is not replaced by empty output after cleanup kills hc.
+        """
+        tid = str(handle.get("tid") or "").strip()
+        if not tid:
+            return ""
+        round_idx = _round_index(handle.get("round", 1))
+        keys = handle.get("_archived_log_keys")
+        if not isinstance(keys, set):
+            keys = set()
+            handle["_archived_log_keys"] = keys
+        key = (tid, round_idx)
+        if key in keys:
+            return str(handle.get("log_path") or "")
+        try:
+            proc = subprocess.run(
+                [v1_driver.hc_bin(), "read", "--lines", str(lines), tid],
+                capture_output=True, text=True, errors="replace", timeout=3,
+            )
+            output = proc.stdout or ""
+            if not output:
+                return ""
+            log_path = self._worker_log_file(handle, round_idx)
+            log_path.parent.mkdir(parents=True, exist_ok=True)
+            log_path.write_text(output, encoding="utf-8")
+        except (OSError, subprocess.SubprocessError):
+            return ""
+        keys.add(key)
+        handle["log_path"] = str(log_path)
+        return handle["log_path"]
+
     def wait_worker(self, handle: dict) -> dict:
         if "result" in handle:
             return handle["result"]
@@ -270,6 +348,8 @@ class HerdrFleetWorkerExecutor:
                     auto_trust=True, auto_nudge=True,
                 )
                 details = {"ok": status == "READY", "status": status}
+                if log_path := self._archive_worker_log(handle):
+                    details["log_path"] = log_path
             else:
                 proc = handle["proc"]
                 try:
@@ -393,7 +473,8 @@ class HerdrFleetWorkerExecutor:
                 handle.update(round=round_idx, ready_file=ready)
                 handle.pop("result", None)
                 return handle
-            # Terminal exited or cannot accept input; close it and spawn a fresh fix worker.
+            # Terminal exited or cannot accept input; archive it, then close and spawn a fresh fix worker.
+            self._archive_worker_log(handle)
             try:
                 v1_driver.close_worker_window_and_terminal({}, handle)
             except Exception:
@@ -626,6 +707,7 @@ class HerdrFleetWorkerExecutor:
         if handle.get("tid"):
             identity, task = handle["identity"], handle["task"]
             group = self._groups.get((identity.run_id, task.role), {})
+            self._archive_worker_log(handle)
             with self._ui_lock:
                 v1_driver.close_worker_window_and_terminal(group, handle)
             with self._lock:

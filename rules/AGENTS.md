@@ -7,7 +7,7 @@
 只做已分配的 Feature；可按简报使用宿主原生 subagent，但不得递归派发 Herdr Flow。只在简报要求时使用下列数据面；简报另有禁令时从严。自动绑定自身 `HFLOW_RUN_ID` / `HFLOW_TASK_ID` / `HFLOW_ATTEMPT_ID`，严禁伪造身份或跨 run 操作；绑定缺失就停下并报告主控。
 
 - **受控数据面**：`hflow mention`、`hflow note add`、`hflow note next`、`hflow wait --for ...`、`hflow artifact add`、`hflow artifact list`、`hflow verdict submit`、`hflow verdict show`、`hflow board show`、`hflow status`。
-- **禁用控制面**：`spawn`、`run`、`race`、`relay`、`pair`、`decompose`、`audit`、`retry`、`fix`、`merge`、`close`、`closeout`、`sync-nodes`、`nodes`、`doctor`、`cursor-models`、`tail`、`verify`、`switch`、`resume`、`graph`、`watch`、`ui`、`models`、`rules`、`config`、`selftest`、`evolve`。
+- **禁用控制面**：`spawn`、`run`、`race`、`relay`、`pair`、`decompose`、`audit`、`retry`、`fix`、`merge`、`close`、`closeout`、`sync-nodes`、`nodes`、`doctor`、`cursor-models`、`tail`、`verify`、`switch`、`resume`、`graph`、`watch`、`ui`、`models`、`rules`、`config`、`selftest`、`evolve`、`retro`。
 - **禁用数据面子操作**：`board apply`、`verdict compare`；不得用 v1 的批次 `wait` / `status` 访问其它任务。上列数据面是完整许可名单，未列的命令或变体不得调用。v3 的权限拒绝退出码为 `3`；不要把旧版解析失败当成权限保护。
 
 ## 主控（`HFLOW_WORKER != 1`）：3 秒队形分流
@@ -28,4 +28,4 @@
 3. 后台派发/重跑后 **45–60 秒首检**，不盲等 600 秒。发现故障即处置：掉登录及时通知，恢复后用 `same` 重跑单个失败任务；缺 Key、持续重试或启动失败则避开故障域，换健康 Runner。健康任务继续，不重跑已完成任务。
 4. 收尾先 Review 差异和写边界，再跑硬验收及匹配的仓库专属门禁（`hflow rules check --repo <path> --stage closeout`；涉及发布时须通过 `--stage release`）；失败只返修受影响任务。默认只出收尾计划，检查目标、权限、冲突与清理范围；获准后才显式 `--apply`。v1 的合并/关闭也不得绕过审批。最后核对测试结果和本次运行资源是否清理干净。
 
-主控可用 Herdr Flow 面板或 `hflow graph`、`hflow watch`、`hflow ui` 查看只读进度，用 `hflow config` 打开执行器与模型可视化配置中心。
+主控可用 Herdr Flow 面板或 `hflow graph`、`hflow watch`、`hflow ui` 查看只读进度，用 `hflow config` 打开执行器与模型可视化配置中心，用 `hflow retro` 一键复盘（`--review` / `--fix` 自动调 `agy` 审查与隔离修复）。

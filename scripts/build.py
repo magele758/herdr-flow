@@ -38,6 +38,7 @@ MODULES = (
     "formations",
     "executor",
     "selftest",
+    "retro",
     "cli",
 )
 SHEBANG = "#!/usr/bin/env python3\n"
@@ -211,6 +212,37 @@ def install_mod(staged: Path, path: Path) -> None:
         os.close(directory_fd)
 
 
+def record_source_repo(root: Path) -> None:
+    """Best-effort: remember the local source repo in the user's hflow config."""
+    try:
+        home = Path(os.environ.get("HFLOW_HOME") or "~/.herdr/hflow").expanduser()
+        config = home / "config.json"
+        data = json.loads(config.read_text(encoding="utf-8")) if config.is_file() else {}
+        if not isinstance(data, dict):
+            data = {}
+        data["source_repo"] = str(root.resolve())
+        home.mkdir(parents=True, exist_ok=True)
+        with tempfile.NamedTemporaryFile(
+            "w", encoding="utf-8", dir=home, prefix=".config.json.", delete=False,
+        ) as stream:
+            staged = Path(stream.name)
+            try:
+                json.dump(data, stream, ensure_ascii=False, indent=2)
+                stream.write("\n")
+                stream.flush()
+                os.fsync(stream.fileno())
+            except BaseException:
+                staged.unlink(missing_ok=True)
+                raise
+        try:
+            os.replace(staged, config)
+        except OSError:
+            staged.unlink(missing_ok=True)
+            raise
+    except (OSError, ValueError):
+        pass
+
+
 def verify_bundle(path: Path, version: str, forbidden_exit: int) -> None:
     env = os.environ.copy()
     env.pop("PYTHONPATH", None)
@@ -286,6 +318,8 @@ def main() -> int:
             if install_bin and out != install_bin:
                 with stage_file(install_bin, bundle, 0o755) as staged:
                     install_binary(staged, install_bin, backup)
+            if install_bin:
+                record_source_repo(ROOT)
             for path, contents in documents:
                 with stage_file(path, contents, 0o644) as staged:
                     os.replace(staged, path)

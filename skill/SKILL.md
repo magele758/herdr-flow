@@ -52,7 +52,7 @@ description: >-
 `HFLOW_WORKER=1` 时，仅在简报要求时使用下列数据面。自动绑定自身 `HFLOW_RUN_ID` / `HFLOW_TASK_ID` / `HFLOW_ATTEMPT_ID`，严禁伪造身份或跨 run 操作；缺绑定就停下报告。可按简报用宿主原生 subagent，但不能递归派发 Herdr Flow；简报另有禁令时从严。
 
 - **受控数据面**：`hflow mention`、`hflow note add`、`hflow note next`、`hflow wait --for ...`、`hflow artifact add`、`hflow artifact list`、`hflow verdict submit`、`hflow verdict show`、`hflow board show`、`hflow status`。
-- **禁用控制面**：`spawn`、`run`、`race`、`relay`、`pair`、`decompose`、`audit`、`retry`、`fix`、`merge`、`close`、`closeout`、`sync-nodes`、`nodes`、`doctor`、`cursor-models`、`tail`、`verify`、`switch`、`resume`、`graph`、`watch`、`ui`、`models`、`rules`、`config`、`selftest`、`evolve`。
+- **禁用控制面**：`spawn`、`run`、`race`、`relay`、`pair`、`decompose`、`audit`、`retry`、`fix`、`merge`、`close`、`closeout`、`sync-nodes`、`nodes`、`doctor`、`cursor-models`、`tail`、`verify`、`switch`、`resume`、`graph`、`watch`、`ui`、`models`、`rules`、`config`、`selftest`、`evolve`、`retro`。
 - **禁用数据面子操作**：`board apply`、`verdict compare`；不得用 v1 的批次 `wait` / `status` 访问其它任务。上列数据面是完整许可名单，未列的命令或变体不得调用。v3 的权限拒绝退出码为 `3`。
 
 用 `mention` 向同 run 的任务发定向消息，用 `wait --for mention` 等待事件。用 `note add` 记录普通进展，用 `note next` 交接已完成项、未完成项及下一条验证命令。用 `artifact add/list` 登记及查看交付证据，用 `verdict submit/show` 提交及查看判决。用 `board show` 读依赖和所有权，用 `status` 查当前运行；任务板写入及判决比对由主控完成。
@@ -130,6 +130,7 @@ hflow closeout --run "$R" --apply
 - **仓库专属插件式 Rules（不入库扩展）**：对有额外门禁（如能力评估不降级才允许收尾/发布）的特殊仓库，在本机 `~/.herdr/hflow/rules/<pack>/` 定义 `rule.json`、`RULES.md` 与可选钩子脚本 `check.py`，无需向目标仓或本仓提交私有规则。主控用 `hflow rules list`、`hflow rules match --repo <path>`、`hflow rules check --repo <path> --stage verify|qa|closeout|release` 查看与核验；编排器在简报注入、QA 验测及 `closeout --apply` 收尾时自动加载匹配的仓库规则并拦截违例，无匹配规则的普通仓库零开销跳过。
 - **健康准入与异构**：派发前用 `hflow doctor`（或 `hflow doctor --json`）检查 CLI、参数兼容性、登录和模型可用性。按主机过滤探针失败或退避中的 Runner，再按配额和负载选池。缺 Key、限流或持续网络错误要避开同一故障域；赛马及盲审应保留异构性，不能用别名冒充不同族。两个中坚池都健康时，`mid` 尽量 1:1；单侧经验降级或不可用时自动偏向健康侧，恢复后再均衡。
 - **阶梯自检与自进化（L0–L3）**：用 `hflow selftest --tier l0|l1|l2|l3|all-offline|all` 运行契约单测、离线沙箱闭环、实时 CLI 探针与故障审计；遇参数漂移、模型退役或卡死事件时，用 `hflow evolve status` / `recommend` 审查脱敏事件，用 `hflow evolve apply` 做本机安全自愈（刷新目录、复测 L2、清理恢复的健康状态），或用 `hflow evolve export-fixture --id <id>` 导出通过严格隐私门禁的 L0 回归 fixture。
+- **一键复盘与自动修复**：用 `hflow retro`（一键复盘执行模式与失败聚类）、`hflow retro --review`（自动调 `agy` 只读审查根因）与 `hflow retro --fix [--apply]`（隔离 worktree 内自动用 `agy` 修复并过 L0+打包硬验收，显式 `--apply` 才合入并安装）。
 
 使用显式 Cursor 模型档位，避免 `auto`、`default` 与 `composer*`，并优先使用非加速基础额度槽位（`cursor-mid` 排在首位以优先消耗 Cursor 基础用量）；`grok` CLI 固定锁死其默认长上下文主力模型与 `xhigh` 推理档，严禁让 `grok` 跨模调用其它模型。统一版 Grok Build 的 `cursor-agent` 由兼容探针自动识别，匹配其启动参数；不要手工照搬旧 Cursor 参数（如 `--add-dir`）。
 

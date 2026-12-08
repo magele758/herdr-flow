@@ -79,6 +79,30 @@ class CliTests(unittest.TestCase):
                 chdir.assert_not_called()
                 ledger.assert_not_called()
 
+    def test_retro_command_wiring(self):
+        self.assertIn("retro", CONTROL_PLANE_COMMANDS)
+        self.assertEqual(self.call("retro", worker=True)[0], EXIT_FORBIDDEN)
+        report = {"runs": []}
+        bundle = {"dir": str(self.root / "retros" / "r1")}
+        with patch.object(cli.retro, "collect_retro_report", return_value=report) as collect, \
+                patch.object(cli.retro, "save_retro_bundle", return_value=bundle) as save, \
+                patch.object(cli.retro, "run_retro_agent") as agent:
+            data = self.invoke("retro", "--days", "3", "--no-live")
+            self.assertEqual(data, {"ok": True, "report": report, "bundle": bundle})
+            agent.assert_not_called()
+            self.assertEqual(collect.call_args.kwargs["days"], 3)
+            self.assertFalse(collect.call_args.kwargs["include_live"])
+            save.assert_called_once()
+        self.assertEqual(self.call("retro", "--review", "--fix")[0], EXIT_INVALID_INPUT)
+        self.assertEqual(self.call("retro", "--apply")[0], EXIT_INVALID_INPUT)
+        with patch.object(cli.retro, "collect_retro_report", return_value=report), \
+                patch.object(cli.retro, "save_retro_bundle", return_value=bundle), \
+                patch.object(cli.retro, "resolve_hflow_source_repo", return_value=None), \
+                patch.object(cli.retro, "run_retro_agent", return_value={"ok": False}) as agent:
+            self.assertEqual(self.call("retro", "--fix", "--apply", "--dry-run")[0], EXIT_FAILED)
+            kwargs = agent.call_args.kwargs
+            self.assertEqual((kwargs["mode"], kwargs["apply_fix"], kwargs["dry_run"]), ("fix", True, True))
+
     def test_worker_data_plane_round_trip(self):
         with patch.object(cli.v1_driver, "cmd_wait") as old_wait, patch.object(cli.v1_driver, "cmd_status") as old_status:
             mention = self.invoke("mention", "@alice", "--text", "验收", "--no-wakeup", worker=True)

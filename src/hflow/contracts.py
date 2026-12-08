@@ -161,6 +161,7 @@ CONTROL_PLANE_COMMANDS: frozenset[str] = frozenset({
     "config",
     "selftest",
     "evolve",
+    "retro",
 })
 
 WORKER_DATA_PLANE_COMMANDS: frozenset[str] = frozenset({
