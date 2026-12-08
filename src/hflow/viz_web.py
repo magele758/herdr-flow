@@ -10,7 +10,8 @@ import html
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 import math
-from pathlib import Path
+import os
+from pathlib import Path, PurePosixPath
 import re
 import secrets
 import signal
@@ -23,7 +24,7 @@ from typing import Any, Callable
 from urllib.parse import parse_qs, urlsplit
 import webbrowser
 
-from . import config_ui, graph, v1_driver
+from . import config_ui, graph, memory, v1_driver
 from .contracts import GRAPH_SCHEMA_VERSION, GraphNode, GraphSnapshot, default_ledger_path
 
 
@@ -33,6 +34,15 @@ _LIVE_STATES = frozenset(("live", "running", "idle", "working", "done", "ready",
 _KEEPALIVE = 15.0
 _LIVE_POLL = 2.0
 _BATCH_POLL = 0.75
+_MEDIA_CHUNK = 64 * 1024
+_MEDIA_TYPES = {
+    ".mp4": "video/mp4", ".webm": "video/webm", ".png": "image/png",
+    ".json": "application/json; charset=utf-8", ".md": "text/markdown; charset=utf-8",
+}
+_MEDIA_FETCH_SITES = frozenset(("same-origin", "none"))
+_RANGE = re.compile(r"bytes=([0-9]{0,18})-([0-9]{0,18})")
+_SHA256 = re.compile(r"[0-9a-f]{64}")
+_ENTRY_INDEX = re.compile(r"[0-9]{1,4}")
 
 Record = dict[str, Any]
 FocusCallback = Callable[[str, str | None], Any]
@@ -48,7 +58,7 @@ def _json(value: Any) -> str:
 def _offline_data(value: Any) -> Any:
     if isinstance(value, dict):
         return {key: _offline_data(item) for key, item in value.items()
-                if key not in ("api_token", "focus_enabled")}
+                if key not in ("api_token", "focus_enabled", "media_token")}
     if isinstance(value, (tuple, list)):
         return [_offline_data(item) for item in value]
     return value
@@ -73,7 +83,7 @@ class VizWebServer(ThreadingHTTPServer):
         self, port: int = 0, *, db_path: Path | None = None, run_id: str | None = None,
         batch_id: str | None = None, repo_path: str | None = None, poll_interval: float = .3,
         focus_callback: FocusCallback | None = None, focus_enabled: bool = True,
-        config_enabled: bool = False,
+        config_enabled: bool = False, media_enabled: bool = False,
     ):
         self.default_scope = _Scope(run_id, batch_id)
         if not math.isfinite(poll_interval) or poll_interval <= 0:
@@ -85,7 +95,11 @@ class VizWebServer(ThreadingHTTPServer):
         self.focus_callback = focus_callback
         self.focus_enabled = focus_enabled
         self.config_enabled = config_enabled
+        self.media_enabled = media_enabled
         self.token = secrets.token_urlsafe(32)
+        self.media_token = secrets.token_urlsafe(32)
+        self._digest_lock = threading.Lock()
+        self._digests: dict[tuple[str, int, int], str] = {}
         self.stop_event = threading.Event()
         self._stream_lock = threading.Lock()
         self._streams: set[socket.socket] = set()
@@ -103,6 +117,23 @@ class VizWebServer(ThreadingHTTPServer):
                 if row:
                     return str(Path(row[0]).expanduser().resolve())
         return None
+
+    def verified_digest(self, path: Path, fd: int, info: os.stat_result) -> str:
+        """SHA-256 of an open artifact, cached by file identity so media seeks stay cheap."""
+        key = (info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns)
+        with self._digest_lock:
+            cached = self._digests.get(key)
+        if cached:
+            return cached
+        digest, offset = hashlib.sha256(), 0
+        while chunk := os.pread(fd, _MEDIA_CHUNK, offset):
+            digest.update(chunk)
+            offset += len(chunk)
+        with self._digest_lock:
+            if len(self._digests) >= 256:
+                self._digests.clear()
+            self._digests[key] = digest.hexdigest()
+        return digest.hexdigest()
 
     def track_request(self) -> None:
         with self._stream_lock:
@@ -193,7 +224,7 @@ def create_viz_server(
     *, db_path: Path | None = None, run_id: str | None = None, batch_id: str | None = None,
     repo_path: str | None = None, host: str = "127.0.0.1", port: int = 0,
     poll_interval: float = .3, focus_callback: FocusCallback | None = None, focus_enabled: bool = True,
-    config_enabled: bool = False,
+    config_enabled: bool = False, media_enabled: bool = False,
 ) -> VizWebServer:
     """Bind a loopback HTTP server. Call serve_forever to start receiving requests."""
     if host != "127.0.0.1":
@@ -201,8 +232,32 @@ def create_viz_server(
     return VizWebServer(
         port, db_path=db_path, run_id=run_id, batch_id=batch_id, repo_path=repo_path,
         poll_interval=poll_interval, focus_callback=focus_callback, focus_enabled=focus_enabled,
-        config_enabled=config_enabled,
+        config_enabled=config_enabled, media_enabled=media_enabled,
     )
+
+
+def _safe_component(value: str | None) -> bool:
+    return bool(value) and value not in (".", "..") and not any(char in value for char in "/\\\0")
+
+
+def _parse_range(header: str | None, size: int) -> tuple[int, int] | None:
+    """Parse one RFC 9110 byte range. None means serve the full body; ValueError means 416."""
+    match = _RANGE.fullmatch(header.strip()) if header else None
+    if not match:
+        return None
+    first, last = match.groups()
+    if not first and not last:
+        return None
+    if not first:
+        length = int(last)
+        if length == 0 or size == 0:
+            raise ValueError("unsatisfiable range")
+        return max(0, size - length), size - 1
+    start = int(first)
+    end = min(int(last), size - 1) if last else size - 1
+    if start >= size or start > end:
+        raise ValueError("unsatisfiable range")
+    return start, end
 
 
 def _local_terminal(node: Record, terminal: Record) -> tuple[str, str | None] | None:
@@ -302,7 +357,10 @@ class _Handler(BaseHTTPRequestHandler):
                     self._send(render_standalone_html(
                         snapshot, live_sse=True, focus_enabled=enabled, api_token=self.server.token,
                         config_enabled=self.server.config_enabled,
+                        media_token=self.server.media_token if self.server.media_enabled else "",
                     ), content_type="text/html")
+            elif path == "/api/artifact" and self.server.media_enabled:
+                self._artifact()
             elif self.server.config_enabled and path in ("/config", "/api/config"):
                 self._config_get(path)
             else:
@@ -313,6 +371,131 @@ class _Handler(BaseHTTPRequestHandler):
             pass
         except (OSError, sqlite3.Error):
             self._send({"error": "Snapshot unavailable"}, 503)
+
+    def _artifact(self) -> None:
+        """Serve one ledger-registered UI artifact; clients name (run, manifest, entry), never a path."""
+        server = self.server
+        authority = self._authority()
+        sites = self.headers.get_all("Sec-Fetch-Site") or []
+        origins = self.headers.get_all("Origin")
+        if (len(sites) > 1 or (sites and sites[0].strip().lower() not in _MEDIA_FETCH_SITES)
+                or origins not in (None, [f"http://{authority}"])):
+            self._send({"error": "Forbidden"}, 403)
+            return
+        params = parse_qs(urlsplit(self.path).query, max_num_fields=20)
+        single = {key: values[0] for key, values in params.items() if len(values) == 1}
+        token = single.get("t", "")
+        if not token.isascii() or not secrets.compare_digest(token.encode(), server.media_token.encode()):
+            self._send({"error": "Forbidden"}, 403)
+            return
+        run_id, manifest_id, entry_text = single.get("run_id"), single.get("manifest"), single.get("entry", "")
+        if not (_safe_component(run_id) and _safe_component(manifest_id) and _ENTRY_INDEX.fullmatch(entry_text)):
+            self._send({"error": "Not found"}, 404)
+            return
+        found = self._artifact_file(run_id, manifest_id, int(entry_text))
+        if found is None:
+            self._send({"error": "Not found"}, 404)
+            return
+        if isinstance(found, str):
+            self._send({"error": found}, 409)
+            return
+        fd, info, entry, suffix = found
+        try:
+            self._stream_artifact(fd, info.st_size, entry["sha256"], _MEDIA_TYPES[suffix])
+        finally:
+            os.close(fd)
+
+    def _artifact_file(self, run_id: str, manifest_id: str, index: int):
+        """Resolve and verify an artifact: None for not found, a message for integrity failure."""
+        server = self.server
+        if not server.db_path.is_file():
+            return None
+        try:
+            with closing(sqlite3.connect(server.db_uri, uri=True, timeout=2)) as db:
+                row = db.execute(
+                    "SELECT m.data, r.repo_path FROM manifests m JOIN runs r ON r.run_id = m.run_id"
+                    " WHERE m.manifest_id = ? AND m.run_id = ?", (manifest_id, run_id),
+                ).fetchone()
+        except sqlite3.OperationalError:
+            return None
+        if row is None or str(Path(row[1]).expanduser().resolve()) != server.repo_path:
+            return None
+        try:
+            entries = json.loads(row[0])["entries"]
+            entry = entries[index]
+            name = PurePosixPath(str(entry["uri"]).replace("\\", "/")).name
+            kind, digest, size = entry["kind"], entry["sha256"], entry["size_bytes"]
+        except (ValueError, KeyError, IndexError, TypeError):
+            return None
+        suffix = PurePosixPath(name).suffix.lower()
+        if (not str(kind).startswith("ui_") or suffix not in _MEDIA_TYPES or not _safe_component(name)
+                or not isinstance(digest, str) or not _SHA256.fullmatch(digest.lower())
+                or isinstance(size, bool) or not isinstance(size, int)):
+            return None
+        entry = {**entry, "sha256": digest.lower()}
+        root = server.db_path.parent
+        try:
+            fd, info = memory.open_regular_nofollow(root, ("runs", run_id, "artifacts", manifest_id, name))
+        except memory.MemoryValidationError:
+            return None
+        try:
+            if info.st_size != size:
+                os.close(fd)
+                return "artifact size mismatch"
+            path = root / "runs" / run_id / "artifacts" / manifest_id / name
+            if server.verified_digest(path, fd, info) != entry["sha256"]:
+                os.close(fd)
+                return "artifact digest mismatch"
+        except BaseException:
+            os.close(fd)
+            raise
+        return fd, info, entry, suffix
+
+    def _stream_artifact(self, fd: int, size: int, sha256: str, content_type: str) -> None:
+        server = self.server
+        etag = f'"sha256-{sha256}"'
+        selected: tuple[int, int] | None = None
+        ranges = self.headers.get_all("Range") or []
+        if len(ranges) == 1 and self.headers.get("If-Range", etag).strip() == etag:
+            try:
+                selected = _parse_range(ranges[0], size)
+            except ValueError:
+                self.send_response(416)
+                self.send_header("Content-Range", f"bytes */{size}")
+                self.send_header("Content-Length", "0")
+                self.send_header("ETag", etag)
+                self.end_headers()
+                return
+        start, end = selected or (0, size - 1)
+        length = end - start + 1 if size else 0
+        self.send_response(206 if selected else 200)
+        self.send_header("Content-Type", content_type)
+        self.send_header("Content-Length", str(length))
+        self.send_header("Accept-Ranges", "bytes")
+        if selected:
+            self.send_header("Content-Range", f"bytes {start}-{end}/{size}")
+        self.send_header("ETag", etag)
+        self.send_header("Content-Disposition", "inline")
+        self.send_header("Cross-Origin-Resource-Policy", "same-origin")
+        self.send_header("Content-Security-Policy", "sandbox")
+        self.end_headers()
+        self.connection.settimeout(60)
+        server.track_stream(self.connection, True)
+        try:
+            offset, remaining = start, length
+            while remaining > 0:
+                chunk = os.pread(fd, min(_MEDIA_CHUNK, remaining), offset)
+                if not chunk:
+                    break
+                self.wfile.write(chunk)
+                offset += len(chunk)
+                remaining -= len(chunk)
+            self.wfile.flush()
+        except (BrokenPipeError, ConnectionResetError, TimeoutError):
+            # Browsers abandon the old connection whenever the user seeks.
+            self.close_connection = True
+        finally:
+            server.track_stream(self.connection, False)
 
     def _events(self, scope: _Scope) -> None:
         server = self.server
@@ -502,7 +685,7 @@ def serve_viz_ui(
 ) -> int:
     with create_viz_server(
         db_path=db_path, run_id=run_id, batch_id=batch_id, repo_path=repo_path, host=host, port=port,
-        config_enabled=config_enabled,
+        config_enabled=config_enabled, media_enabled=True,
     ) as server:
         main_thread = threading.current_thread() is threading.main_thread()
         previous = signal.signal(signal.SIGTERM, lambda *_: server.stop_event.set()) if main_thread else None
@@ -621,6 +804,22 @@ footer { display:flex; gap:12px; flex-wrap:wrap; min-height:32px; align-items:ce
 #inspector dt { color:var(--muted); font-size:11px; margin:9px 0 2px; }
 #inspector dd { margin:0; overflow-wrap:anywhere; white-space:pre-wrap; font-size:13px; }
 #inspector dd pre { margin:0; white-space:pre-wrap; font:11px/1.6 ui-monospace,monospace; }
+#inspector.has-media { width:clamp(320px,36vw,560px); }
+#ui-media { border-top:1px solid var(--line); margin-top:14px; padding-top:12px; display:grid; gap:10px; }
+.ui-badges { display:flex; flex-wrap:wrap; gap:6px; align-items:center; }
+.ui-badge { font:700 11px ui-monospace,monospace; padding:2px 8px; border-radius:10px; border:1px solid var(--line); color:var(--muted); }
+.ui-badge.bad { color:#ed9391; border-color:#ed9391; } .ui-badge.wait { color:#e6bc79; border-color:#e6bc79; }
+.ui-badge.good { color:#6fd0a7; border-color:#6fd0a7; } .ui-badge.stale { color:#0e161e; background:#e6bc79; border-color:#e6bc79; }
+#ui-media video { width:100%; aspect-ratio:16/9; background:#000; border-radius:6px; }
+.ui-note { color:var(--muted); font-size:12px; margin:0; overflow-wrap:anywhere; }
+.ui-frames { display:flex; gap:6px; overflow-x:auto; padding-bottom:4px; scrollbar-width:thin; }
+.ui-frames button { flex:none; padding:2px; min-height:0; line-height:0; }
+.ui-frames img { width:96px; height:auto; min-height:40px; background:#0e161e; display:block; }
+.ui-frames .name { line-height:1.4; font:11px ui-monospace,monospace; padding:3px 6px; }
+.ui-findings { display:grid; gap:5px; }
+.ui-finding { text-align:left; white-space:normal; font-size:12px; display:flex; gap:6px; align-items:baseline; overflow-wrap:anywhere; }
+.ui-finding b { font:700 10px ui-monospace,monospace; flex:none; }
+.ui-finding.P0 b { color:#ed9391; } .ui-finding.P1 b { color:#e6bc79; }
 #inspector .focus { color:#0d2630; background:var(--accent); border-color:var(--accent); font-weight:650; }
 .event-list { list-style:none; padding:0; margin:0; }
 .event-list li { border-top:1px solid var(--line); padding:7px 0; overflow-wrap:anywhere; }
@@ -664,7 +863,7 @@ _UI = """
     <svg id="graph" xmlns="http://www.w3.org/2000/svg" aria-label="运行拓扑图" role="group">@ARROWS@<g id="scene" class="scene"></g></svg>
     <p id="empty" hidden></p>
   </section>
-  <aside id="inspector" aria-label="节点检查器" hidden></aside>
+  <aside id="inspector" aria-label="节点检查器" hidden><div id="inspector-body"></div><section id="ui-media" hidden></section></aside>
   <p id="feedback" role="status" hidden></p>
 </main>
 <footer>
@@ -689,6 +888,8 @@ const short = (value, limit=30) => {
 const hex = value => short(value, 12);
 const cardW = 224, cardH = 88, columnW = 300, rowH = 110, pad = 40;
 const graphView = $("graph"), scene = $("scene"), inspector = $("inspector");
+const inspectorBody = $("inspector-body"), uiMedia = $("ui-media");
+let mediaUrl = null, mediaKey = "";
 const pageTemplate = document.documentElement.cloneNode(true);
 const statusGroups = {
   running: "running claimed active working live",
@@ -993,7 +1194,10 @@ function inspect(id) {
   selectedId = node?.id;
   inspector.hidden = !node;
   for (const card of scene.querySelectorAll(".node")) card.classList.toggle("selected", card.dataset.id === selectedId);
-  if (!node) return;
+  if (!node) {
+    renderUiMedia(null);
+    return;
+  }
   const scroll = previous === selectedId ? inspector.scrollTop : 0;
   const attempt = relatedAttempt(node);
   const root = nodeMap.get(ownerRoot(node));
@@ -1006,7 +1210,7 @@ function inspect(id) {
     data.allowed_paths = nodeMap.get(node.owner).data.allowed_paths;
   const canFocus = terminalAction?.available(attempt);
   const fields = [...new Set([...Object.keys(details), ...Object.keys(data)])].filter(key =>
-    key !== "recent_events" && data[key] != null && data[key] !== "");
+    key !== "recent_events" && key !== "ui_verify" && data[key] != null && data[key] !== "");
   const task = data.task_id, attemptId = data.attempt_id;
   const timeline = root?.data.recent_events || [];
   const eventKinds = {selection:["selection.decided","race_winner_selected"], comparison:["verdict.compared"]};
@@ -1015,7 +1219,7 @@ function inspect(id) {
     || eventKinds[node.kind]?.includes(event.type));
   const events = (related.length ? related : timeline).slice(-12).reverse();
   const eventHeading = !related.length && events.length ? "当前 Wave 最新事件" : "最新事件";
-  inspector.innerHTML = `<div class="inspector-head"><h2>${esc(node.label || node.id)}</h2>
+  inspectorBody.innerHTML = `<div class="inspector-head"><h2>${esc(node.label || node.id)}</h2>
       <div class="inspector-meta">${esc(node.kind)} · ${esc(node.status)}</div><button id="close-inspector" aria-label="关闭检查器">×</button></div>
     <p>${canFocus ? '<button class="focus" id="focus">跳到 Herdr 终端 ↗</button>'
       : '<span class="muted">当前节点无可用本机 Herdr 终端</span>'}</p>
@@ -1024,9 +1228,119 @@ function inspect(id) {
     <h3>${eventHeading}</h3>${events.length ? `<ol class="event-list">${events.map(event => `<li>
       <span class="mono">#${esc(event.seq)} ${esc(event.type)}</span><time>${esc(event.ts)} · ${esc(event.actor)}</time>
       </li>`).join("")}</ol>` : '<p class="muted">暂无关联事件</p>'}`;
+  renderUiMedia(node);
   inspector.scrollTop = scroll;
   $("close-inspector").onclick = () => inspect(null);
   if (canFocus) $("focus").onclick = () => terminalAction.focus(attempt);
+}
+
+function mk(tag, className, text, attrs) {
+  const node = document.createElement(tag);
+  if (className) node.className = className;
+  if (text != null) node.textContent = text;
+  for (const [name, value] of Object.entries(attrs || {})) node.setAttribute(name, value);
+  return node;
+}
+
+function fileSize(bytes) {
+  if (!Number.isFinite(bytes)) return "";
+  return bytes >= 1048576 ? (bytes / 1048576).toFixed(1) + " MB" : Math.max(1, Math.round(bytes / 1024)) + " KB";
+}
+
+function renderUiMedia(node) {
+  const uv = node?.data?.ui_verify;
+  const key = uv ? [node.id, uv.manifest_id, uv.decision, uv.stale, !!mediaUrl].join("|") : "";
+  inspector.classList.toggle("has-media", !!uv);
+  if (key === mediaKey) return;
+  mediaKey = key;
+  uiMedia.replaceChildren();
+  uiMedia.hidden = !uv;
+  if (!uv) return;
+
+  const badges = mk("div", "ui-badges");
+  if (uv.p0) badges.append(mk("span", "ui-badge bad", "P0 ×" + uv.p0));
+  if (uv.p1) badges.append(mk("span", "ui-badge wait", "P1 ×" + uv.p1));
+  const verdict = {pass:["PASS","good"], fail:["FAIL","bad"]}[uv.decision] || ["INCONCLUSIVE","wait"];
+  badges.append(mk("span", "ui-badge " + verdict[1], verdict[0]));
+  if (uv.stale) badges.append(mk("span", "ui-badge stale", "STALE"));
+  if (uv.reviewer) badges.append(mk("span", "ui-badge", uv.reviewer));
+  uiMedia.append(mk("h3", "", "UI 视觉验证"), badges);
+
+  const playable = mediaUrl && uv.manifest_id;
+  const videos = [uv.video, ...(uv.videos_alt || [])].filter(Boolean)
+    .sort((a, b) => (b.media_type === "video/mp4") - (a.media_type === "video/mp4"));
+  let video = null;
+  if (playable && videos.length) {
+    video = mk("video", "", null, {controls:"", preload:"metadata", playsinline:""});
+    const poster = uv.keyframes?.[0];
+    if (poster) video.setAttribute("poster", mediaUrl(uv, poster.entry));
+    for (const item of videos) video.append(mk("source", "", null, {src:mediaUrl(uv, item.entry), type:item.media_type}));
+    uiMedia.append(video);
+  } else if (videos.length) {
+    uiMedia.append(mk("p", "ui-note", "视频仅在本机 hflow ui 会话中可播放（runs/" + uv.run_id + "/artifacts/"
+      + uv.manifest_id + "/" + (uv.video || videos[0]).name + "）"));
+  } else {
+    uiMedia.append(mk("p", "ui-note", "无视频（仅关键帧 / 遥测）"));
+  }
+
+  const seek = seconds => {
+    if (!video || !Number.isFinite(seconds)) return;
+    video.currentTime = Math.max(0, seconds);
+    video.play()?.catch(() => {});
+  };
+  const frames = uv.keyframes || [];
+  const stem = name => String(name || "").replace(/\.[^.]+$/, "");
+  const frameTime = (name, index) => {
+    const hit = (uv.findings || []).find(f => f.t_ms != null && f.frame && (f.frame === name || f.frame === stem(name)));
+    if (hit) return hit.t_ms / 1000;
+    const total = Number.isFinite(video?.duration) ? video.duration : (videos[0]?.duration_ms || 0) / 1000;
+    return frames.length ? total * index / frames.length : 0;
+  };
+  if (frames.length) {
+    const strip = mk("div", "ui-frames");
+    frames.forEach((frame, index) => {
+      if (!playable) {
+        strip.append(mk("span", "name", frame.name));
+        return;
+      }
+      const button = mk("button", "", null, {type:"button", title:frame.name, "aria-label":frame.name});
+      button.append(mk("img", "", null, {src:mediaUrl(uv, frame.entry), alt:frame.name, loading:"lazy",
+        decoding:"async", width:"96"}));
+      button.onclick = () => seek(frameTime(frame.name, index));
+      strip.append(button);
+    });
+    uiMedia.append(strip);
+  }
+
+  const telemetry = uv.telemetry || {};
+  const summary = [["console.error","console_errors"], ["pageerror","page_errors"], ["req✗","failed_requests"],
+    ["5xx","http_5xx"], ["CLS","cls"], ["a11y","a11y_violations"], ["overflow","overflow_elements"]]
+    .filter(([, field]) => telemetry[field] != null).map(([label, field]) => label + " " + telemetry[field]);
+  if (summary.length) uiMedia.append(mk("p", "ui-note mono", summary.join(" · ")));
+
+  const rank = {P0:0, P1:1, P2:2};
+  const findings = [...(uv.findings || [])].sort((a, b) => (rank[a.severity] ?? 3) - (rank[b.severity] ?? 3))
+    .filter(f => f.severity !== "P2");
+  if (findings.length) {
+    const list = mk("div", "ui-findings");
+    for (const finding of findings) {
+      const when = [finding.frame, finding.t_ms != null ? "@" + (finding.t_ms / 1000).toFixed(1) + "s" : ""]
+        .filter(Boolean).join(" ");
+      const row = mk("button", "ui-finding " + finding.severity, null, {type:"button"});
+      row.append(mk("b", "", finding.severity), mk("span", "", [when, finding.summary].filter(Boolean).join("  ")));
+      row.onclick = () => {
+        const index = frames.findIndex(frame => frame.name === finding.frame || stem(frame.name) === finding.frame);
+        seek(finding.t_ms != null ? finding.t_ms / 1000 : index >= 0 ? frameTime(frames[index].name, index) : NaN);
+      };
+      list.append(row);
+    }
+    uiMedia.append(list);
+  }
+
+  for (const item of videos) {
+    uiMedia.append(mk("p", "ui-note mono", [item.name, fileSize(item.size_bytes),
+      item.sha256 ? "sha256 " + hex(item.sha256) : ""].filter(Boolean).join(" · ")));
+  }
 }
 
 function transform() {
@@ -1155,6 +1469,12 @@ window.addEventListener("keydown", event => { if (event.key === "Escape") inspec
 window.addEventListener("resize", () => { if (!moved) fit(); });
 const initialSnapshot = JSON.parse($("snapshot-data").textContent);
 apply(initialSnapshot, initialSnapshot.active_wave_id);
+const focusParam = new URLSearchParams(location.search).get("focus");
+if (focusParam && nodeMap.has(focusParam)) {
+  const focusRoot = ownerRoot(nodeMap.get(focusParam));
+  if (focusRoot && focusRoot !== rootId) apply(state, focusRoot);
+  inspect(focusParam);
+}
 """
 
 _LIVE_JS = r"""
@@ -1166,7 +1486,14 @@ function setConnection(status) {
 }
 setConnection("RECONNECTING");
 exportSnapshot = () => JSON.parse(JSON.stringify({...state, live:undefined}, (key, item) =>
-  key === "api_token" || key === "focus_enabled" ? undefined : item));
+  key === "api_token" || key === "focus_enabled" || key === "media_token" ? undefined : item));
+
+if (config.media_token) {
+  mediaUrl = (uv, entry) => "/api/artifact?" + new URLSearchParams({
+    run_id:uv.run_id, manifest:uv.manifest_id, entry:String(entry), t:config.media_token,
+  });
+  renderUiMedia(nodeMap.get(selectedId));
+}
 
 if (config.focus_enabled) {
   const liveStates = new Set(["live","running","idle","working","done","ready","blocked","error","active"]);
@@ -1247,7 +1574,7 @@ loadIndex();
 def _csp(scripts: list[str] | tuple[str, ...]) -> str:
     return (
         "default-src 'none'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'; "
-        "style-src 'unsafe-inline'; connect-src 'self'; script-src "
+        "style-src 'unsafe-inline'; img-src 'self'; media-src 'self'; connect-src 'self'; script-src "
         + (" ".join(
             "'sha256-" + base64.b64encode(hashlib.sha256(script.encode()).digest()).decode("ascii") + "'"
             for script in scripts
@@ -1261,7 +1588,7 @@ _CONFIG_CSP = _csp(re.findall(r"<script>(.*?)</script>", config_ui._CONFIG_PAGE,
 
 def render_standalone_html(
     snapshot: Record | GraphSnapshot, *, live_sse: bool = False, focus_enabled: bool = False,
-    api_token: str = "", title: str | None = None, config_enabled: bool = False,
+    api_token: str = "", title: str | None = None, config_enabled: bool = False, media_token: str = "",
 ) -> str:
     """Embed a v1 snapshot as inert JSON in a standalone SVG viewer."""
     if isinstance(snapshot, GraphSnapshot):
@@ -1270,7 +1597,10 @@ def render_standalone_html(
     if not live_sse:
         snapshot = {key: item for key, item in snapshot.items() if key != "live"}
     enabled = bool(live_sse and focus_enabled)
-    config = _json({"focus_enabled": enabled, "api_token": api_token}) if enabled else "{}"
+    live_config = {"focus_enabled": True, "api_token": api_token} if enabled else {}
+    if live_sse and media_token:
+        live_config["media_token"] = media_token
+    config = _json(live_config)
     live = (f'<script id="live-config" type="application/json">{config}</script>'
             f'<script id="live-script">{_LIVE_JS}</script>') if live_sse else ""
     ui = _UI

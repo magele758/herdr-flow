@@ -40,6 +40,7 @@ _EVIDENCE = (
     "hypothesis", "verify_status", "verify_passed", "decision", "score", "verdict_id",
     "blocked_by", "allowed_paths", "owned_paths", "isolation", "branch", "ready_exists",
     "active_attempt_id", "accepted_sha", "next_checkpoint_id",
+    "ui_verify_status", "ui_p0", "ui_p1", "ui_video",
 )
 
 

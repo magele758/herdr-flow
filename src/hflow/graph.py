@@ -4,12 +4,13 @@ from __future__ import annotations
 
 from collections import defaultdict, deque
 from contextlib import closing, contextmanager
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 import fcntl
 import hashlib
 import json
+import math
 import os
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 import sqlite3
 import subprocess
 from typing import Any, Iterable, Iterator
@@ -17,7 +18,7 @@ from urllib.parse import quote
 
 from . import v1_driver
 from .contracts import (
-    GRAPH_SCHEMA_VERSION, BoardTask, GraphEdge, GraphLiveState, GraphLiveTerminal,
+    GRAPH_SCHEMA_VERSION, UI_TELEMETRY_SUMMARY_TYPE, BoardTask, GraphEdge, GraphLiveState, GraphLiveTerminal,
     GraphNode, GraphSnapshot, default_ledger_path, hflow_home, utc_now_iso,
 )
 from .ledger import _atomic_write
@@ -217,6 +218,7 @@ class _RunDetails:
     checks: list[Record]
     events: list[Record]
     cursor: int
+    manifests: list[Record] = field(default_factory=list)
 
 
 def _read_details(db: sqlite3.Connection, run: Record) -> _RunDetails:
@@ -243,7 +245,27 @@ def _read_details(db: sqlite3.Connection, run: Record) -> _RunDetails:
         sql += " AND type IN (" + ",".join("?" for _ in types) + ")"
         params += types
     events = [json.loads(row["envelope"]) for row in db.execute(sql + " ORDER BY seq", params)]
-    return _RunDetails(tasks, attempts, checks, events, cursor)
+    return _RunDetails(tasks, attempts, checks, events, cursor, _read_ui_manifests(db, run["run_id"]))
+
+
+def _read_ui_manifests(db: sqlite3.Connection, run_id: str) -> list[Record]:
+    """Read artifact manifests that carry UI verification entries; tolerate ledgers without the table."""
+    try:
+        rows = db.execute("SELECT data FROM manifests WHERE run_id = ? ORDER BY rowid", (run_id,)).fetchall()
+    except sqlite3.OperationalError:
+        return []
+    manifests = []
+    for row in rows:
+        try:
+            manifest = json.loads(row["data"])
+            entries = manifest["entries"]
+            if isinstance(manifest["manifest_id"], str) and any(
+                isinstance(entry, dict) and str(entry.get("kind", "")).startswith("ui_") for entry in entries
+            ):
+                manifests.append(manifest)
+        except (ValueError, KeyError, TypeError):
+            continue
+    return manifests
 
 
 def _latest_event(events: list[Record], *types: str) -> Record:
@@ -351,6 +373,91 @@ def _verdict_node(graph: _Projection, verdict_id: str, record: Record, owner: st
         data.update(subject_sha=record["subject_sha"], kind=record["kind"], path=record["path"])
     graph.node(node_id, owner, verdict_id, data.get("decision") or "pending", data)
     return node_id
+
+
+_UI_VISUAL = "ui_visual"
+_UI_SEVERITIES = ("P0", "P1", "P2")
+_UI_TELEMETRY_KEYS = (
+    "duration_ms", "console_errors", "page_errors", "failed_requests", "http_5xx", "cls",
+    "a11y_violations", "overflow_elements", "frames",
+)
+_UI_FINDING_KEYS = ("id", "severity", "source", "category", "summary", "frame", "selector")
+_UI_MAX_FINDINGS = 50
+
+
+def _number(value: Any) -> int | float | None:
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return None
+    return value if math.isfinite(value) else None
+
+
+def _ui_finding(finding: Record) -> Record:
+    clean: Record = {key: str(finding[key])[:500] for key in _UI_FINDING_KEYS if finding.get(key) not in (None, "")}
+    clean["severity"] = str(finding.get("severity", "")).upper()
+    t_ms = _number(finding.get("t_ms"))
+    if t_ms is not None:
+        clean["t_ms"] = int(t_ms)
+    return clean
+
+
+def _ui_entry(index: int, entry: Record) -> Record:
+    """Describe one manifest entry without revealing its stored URI beyond the basename."""
+    return {"entry": index, "name": PurePosixPath(str(entry.get("uri", "")).replace("\\", "/")).name}
+
+
+def _ui_verify(verdict: Record, manifests: dict[str, Record], current_sha: str,
+               inherited: dict[str, str]) -> Record:
+    """Build metadata-only UI verification evidence; never include paths, tokens or URLs."""
+    data = verdict["data"]
+    refs = [ref for ref in data.get("evidence_refs") or [] if isinstance(ref, str)]
+    manifest_id = next((ref[len("artifact:"):] for ref in refs if ref.startswith("artifact:")), "")
+    if not manifest_id:
+        manifest_id = next((inherited[ref.split(":", 1)[-1]] for ref in refs if ref.split(":", 1)[-1] in inherited), "")
+    manifest = manifests.get(manifest_id, {})
+    entries = manifest.get("entries") or []
+
+    findings = [item for item in data.get("findings") or [] if isinstance(item, dict)]
+    summary = next((item for item in findings if item.get("type") == UI_TELEMETRY_SUMMARY_TYPE), {})
+    reported = [_ui_finding(item) for item in findings
+                if item is not summary and str(item.get("severity", "")).upper() in _UI_SEVERITIES]
+    counts = {name: sum(1 for item in reported if item["severity"] == name) for name in _UI_SEVERITIES}
+
+    videos, keyframes, telemetry, review = [], [], None, None
+    for index, entry in enumerate(entries):
+        if not isinstance(entry, dict):
+            continue
+        kind = entry.get("kind")
+        digest, size = str(entry.get("sha256", "")), entry.get("size_bytes")
+        base = _ui_entry(index, entry)
+        if kind == "ui_video":
+            videos.append({**base, "media_type": str(entry.get("media_type", "")), "sha256": digest,
+                           "size_bytes": size, "duration_ms": _number(summary.get("duration_ms"))})
+        elif kind == "ui_keyframe":
+            keyframes.append({**base, "sha256": digest})
+        elif kind == "ui_telemetry" and telemetry is None:
+            telemetry = {"entry": index}
+        elif kind == "ui_review" and review is None and base["name"].endswith(".json"):
+            review = {"entry": index}
+    if telemetry is not None or any(key in summary for key in _UI_TELEMETRY_KEYS):
+        telemetry = {**(telemetry or {}), **{
+            key: value for key in _UI_TELEMETRY_KEYS if (value := _number(summary.get(key))) is not None
+        }}
+    subject = data.get("subject_sha") or verdict["subject_sha"]
+    stale = bool((current_sha and subject != current_sha) or (manifest and manifest.get("subject_sha") != subject))
+    return {
+        "manifest_id": manifest_id, "verdict_id": verdict["verdict_id"], "run_id": verdict["run_id"],
+        "subject_sha": subject, "stale": stale, "decision": data.get("decision") or "inconclusive",
+        "reviewer": data.get("auditor_runner") or "", "p0": counts["P0"], "p1": counts["P1"],
+        "video": videos[0] if videos else None, "videos_alt": videos[1:], "keyframes": keyframes,
+        "telemetry": telemetry, "review": review, "findings": reported[:_UI_MAX_FINDINGS],
+        "created_at": data.get("created_at") or "",
+    }
+
+
+def _ui_flat(ui: Record) -> Record:
+    video = (ui["video"] or {}).get("name") or ""
+    return {"ui_verify": ui, "ui_verify_status": ui["decision"], "ui_p0": ui["p0"], "ui_p1": ui["p1"],
+            "ui_video": video}
 
 
 def _project_race(graph: _Projection, run: Record, details: _RunDetails, attempts: list[Record],
@@ -515,11 +622,25 @@ def _project_runs(catalog: _Catalog, details: dict[str, _RunDetails]) -> _Projec
                            "verify_results": verification,
                        })
         verdicts = verdicts_by_run[run_id]
+        manifests = {item["manifest_id"]: item for item in detail.manifests}
+        current_sha = summary.get("verified_sha") or summary.get("subject_sha") or ""
+        manifest_of: dict[str, str] = {}
+        latest_ui: Record | None = None
         for verdict in verdicts:
             verdict_node = _verdict_node(graph, verdict["verdict_id"], verdict, owner)
             attempt_id = verdict["data"].get("attempt_id")
             if attempt_id:
                 graph.connect("produces", _id("attempt", run_id, attempt_id), verdict_node)
+            if verdict["kind"] == _UI_VISUAL:
+                ui = _ui_verify(verdict, manifests, current_sha, manifest_of)
+                manifest_of[verdict["verdict_id"]] = ui["manifest_id"]
+                latest_ui = ui
+                graph.nodes[verdict_node].data.update(_ui_flat(ui))
+                attempt_node = graph.nodes.get(_id("attempt", run_id, attempt_id)) if attempt_id else None
+                if attempt_node is not None:
+                    attempt_node.data.update(_ui_flat(ui))
+        if latest_ui is not None:
+            graph.nodes[owner].data.update(_ui_flat(latest_ui))
         if mode == "race":
             _project_race(graph, run, detail, detail.attempts, verdicts)
         elif mode == "pair":

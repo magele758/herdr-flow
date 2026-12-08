@@ -446,37 +446,63 @@ def _artifact_source(path: Path, workspace: Path, run_dir: Path) -> tuple[Path, 
     raise MemoryValidationError(f"Artifact path is outside the attempt workspace and run directory: {path}")
 
 
-def _copy_artifact(root: Path, path: Path, destination: Path) -> tuple[str, int]:
-    digest = hashlib.sha256()
-    size = 0
+def open_regular_nofollow(root: Path, parts: tuple[str, ...] | list[str]) -> tuple[int, os.stat_result]:
+    """Open a regular file below ``root`` without following links and return ``(fd, fstat)``.
+
+    Every component is opened relative to its parent with ``O_NOFOLLOW``. Symlinks, ``..``, NUL bytes,
+    path separators inside a component and non-regular files raise ``MemoryValidationError``.
+    The caller owns the returned descriptor.
+    """
+    parts = tuple(parts)
+    if not parts or any(
+        not isinstance(part, str) or not part or part in (".", "..") or "\0" in part or "/" in part or "\\" in part
+        for part in parts
+    ):
+        raise MemoryValidationError(f"Invalid artifact path components: {parts!r}")
     directory_flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
     try:
         directory = os.open(root, directory_flags)
         try:
-            for part in path.parts[:-1]:
+            for part in parts[:-1]:
                 child = os.open(part, directory_flags, dir_fd=directory)
                 os.close(directory)
                 directory = child
-            fd = os.open(path.name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=directory)
+            fd = os.open(parts[-1], os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=directory)
         finally:
             os.close(directory)
         try:
             info = os.fstat(fd)
             if not stat.S_ISREG(info.st_mode):
-                raise MemoryValidationError(f"Artifact is not a regular file: {path}")
-            if info.st_size > _MAX_ARTIFACT_BYTES:
-                raise MemoryValidationError(f"Artifact exceeds {_MAX_ARTIFACT_BYTES} bytes: {path}")
-            with os.fdopen(fd, "rb", closefd=False) as source, destination.open("xb") as target:
-                for chunk in iter(lambda: source.read(65536), b""):
-                    size += len(chunk)
-                    if size > _MAX_ARTIFACT_BYTES:
-                        raise MemoryValidationError(f"Artifact exceeds {_MAX_ARTIFACT_BYTES} bytes: {path}")
-                    digest.update(chunk)
-                    target.write(chunk)
-        finally:
+                raise MemoryValidationError(f"Artifact is not a regular file: {'/'.join(parts)}")
+        except BaseException:
             os.close(fd)
+            raise
+    except OSError as exc:
+        raise MemoryValidationError(f"Cannot open artifact {'/'.join(parts)}: {exc}") from exc
+    return fd, info
+
+
+def _copy_artifact(root: Path, path: Path, destination: Path) -> tuple[str, int]:
+    digest = hashlib.sha256()
+    size = 0
+    try:
+        fd, info = open_regular_nofollow(root, path.parts)
+    except MemoryValidationError as exc:
+        raise MemoryValidationError(f"Cannot copy artifact {path}: {exc}") from exc
+    try:
+        if info.st_size > _MAX_ARTIFACT_BYTES:
+            raise MemoryValidationError(f"Artifact exceeds {_MAX_ARTIFACT_BYTES} bytes: {path}")
+        with os.fdopen(fd, "rb", closefd=False) as source, destination.open("xb") as target:
+            for chunk in iter(lambda: source.read(65536), b""):
+                size += len(chunk)
+                if size > _MAX_ARTIFACT_BYTES:
+                    raise MemoryValidationError(f"Artifact exceeds {_MAX_ARTIFACT_BYTES} bytes: {path}")
+                digest.update(chunk)
+                target.write(chunk)
     except OSError as exc:
         raise MemoryValidationError(f"Cannot copy artifact {path}: {exc}") from exc
+    finally:
+        os.close(fd)
     return digest.hexdigest(), size
 
 

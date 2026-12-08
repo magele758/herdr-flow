@@ -19,7 +19,7 @@ from pathlib import Path
 from typing import Any, Mapping
 from urllib.parse import urlsplit
 
-from . import model_stack, repo_rules
+from . import contracts, model_stack, repo_rules
 from .contracts import hflow_home
 
 
@@ -93,7 +93,8 @@ def _state(cfg_file: Path, cfg: dict[str, Any], rules_home: Path | None, *, refr
     customized_slots = {model_stack.canonical_slot(str(k)) for k in raw_slots}
     active_stack = model_stack.ModelStack(config=cfg, catalog=raw_catalog)
     slots = []
-    for name, rule in stack.rules().items():
+    rules = stack.rules()
+    for name, rule in rules.items():
         pin = pins.get(name) or ""
         candidates = active_catalog.models_for(rule.cli) if active_catalog and metadata.get(rule.cli, {}).get("enabled") else []
         slots.append({**rule.to_dict(), "slot": name, "builtin": name in model_stack.DEFAULT_SLOT_RULES,
@@ -102,11 +103,20 @@ def _state(cfg_file: Path, cfg: dict[str, Any], rules_home: Path | None, *, refr
                       "model_id": pin, "resolved": active_stack.resolve_slot(name).to_dict(),
                       "candidates": [m.to_dict() for m in candidates]})
     deleted_builtins = [s for s in model_stack.DEFAULT_SLOT_RULES if s in stack.disabled_slots()]
+    reviewer_options = ["", *rules]
+    reviewer_options.extend(cli for cli, meta in metadata.items() if meta["enabled"] and cli not in rules)
     return {
         "config_path": str(cfg_file), "executors": executors, "slots": slots,
         "deleted_builtin_slots": deleted_builtins,
         "tiers": {tier: list(names) for tier, names in stack.tiers().items()},
         "repo_rules": [p.to_dict() for p in repo_rules.load_rule_packs(rules_home, include_disabled=True)],
+        "ui_verify": {
+            **contracts.ui_verify_config(cfg),
+            "reviewer_options": reviewer_options,
+            "modes": list(contracts.UI_VERIFY_MODES),
+            "review_modes": list(contracts.UI_VERIFY_REVIEW_MODES),
+            "block_on_options": list(contracts.UI_VERIFY_BLOCK_ON),
+        },
     }
 
 
@@ -328,6 +338,45 @@ def _edit_slots(action: str, payload: Mapping[str, Any], cfg: dict[str, Any]) ->
     slots[name] = entry
 
 
+def _edit_ui_verify(action: str, payload: Mapping[str, Any], cfg: dict[str, Any]) -> None:
+    if action == "reset_ui_verify":
+        _check_fields(payload, set())
+        cfg.pop("ui_verify", None)
+        return
+
+    _check_fields(payload, {"mode", "reviewer", "review_mode", "max_duration_secs", "block_on"})
+    changes: dict[str, Any] = {}
+    for key, options in (
+        ("mode", contracts.UI_VERIFY_MODES),
+        ("review_mode", contracts.UI_VERIFY_REVIEW_MODES),
+        ("block_on", contracts.UI_VERIFY_BLOCK_ON),
+    ):
+        if key in payload:
+            value = _text(payload, key)
+            if value not in options:
+                raise ValueError(f"Invalid {key}: {value!r}")
+            changes[key] = value
+    if "max_duration_secs" in payload:
+        duration = payload["max_duration_secs"]
+        if not isinstance(duration, int) or isinstance(duration, bool) or not 5 <= duration <= 300:
+            raise ValueError("max_duration_secs must be an integer between 5 and 300")
+        changes["max_duration_secs"] = duration
+    if "reviewer" in payload:
+        reviewer = _text(payload, "reviewer", empty=True)
+        if reviewer:
+            rules = model_stack.ModelStack(config=cfg).rules()
+            enabled = {cli for cli, meta in model_stack.executor_metadata(cfg).items() if meta["enabled"]}
+            if reviewer not in rules and reviewer not in enabled:
+                cli, separator, model = reviewer.partition(":")
+                if not separator or cli not in enabled:
+                    raise ValueError(f"Unknown reviewer: {reviewer}")
+                model = _model_id({"reviewer": model}, "reviewer")
+                reviewer = f"{cli}:{model}"
+        changes["reviewer"] = reviewer
+    existing = cfg.get("ui_verify")
+    cfg["ui_verify"] = {**(existing if isinstance(existing, dict) else {}), **changes}
+
+
 def apply_config_mutation(
     action: str,
     payload: Mapping[str, Any],
@@ -349,6 +398,8 @@ def apply_config_mutation(
                 _edit_executor(action, payload, cfg, cfg_file.with_name("model-catalog.json"))
             elif action in {"upsert_slot", "delete_slot", "restore_slot", "reset_slot", "set_tiers"}:
                 _edit_slots(action, payload, cfg)
+            elif action in {"set_ui_verify", "reset_ui_verify"}:
+                _edit_ui_verify(action, payload, cfg)
             else:
                 raise ValueError(f"Unknown config action: {action}")
             state = _state(cfg_file, cfg, rules_home)
@@ -397,7 +448,7 @@ article{min-width:0;padding:16px;background:var(--panel);border:1px solid var(--
 <script>
 'use strict';
 const boot=JSON.parse(document.getElementById('bootstrap').textContent);
-const tabs=['执行器与可用模型','逻辑槽位与档位池','仓库 Rules 插件'];
+const tabs=['执行器与可用模型','逻辑槽位与档位池','仓库 Rules 插件','视觉验证'];
 const $=id=>document.getElementById(id);
 const el=(tag,text,cls)=>{const n=document.createElement(tag);if(text!=null)n.textContent=text;if(cls)n.className=cls;return n};
 const append=(node,...children)=>{node.append(...children.filter(Boolean));return node};
@@ -504,6 +555,30 @@ function rule(pack){
     detail('阶段门禁',el('pre',pretty(pack.stages||{})),pack.min_risk_tier?el('p','最低风险档位：'+pack.min_risk_tier):null,
       pack.check_script?el('p','已配置本地检查脚本'):null));
 }
+function uiVerify(){
+  const settings=state.ui_verify;
+  const labels={off:'关闭（off）',auto:'自动识别 UI（auto）',always:'始终验证（always）',
+    hybrid:'视频 + 关键帧（hybrid）',video:'视频理解（video）',keyframes:'关键帧截图（keyframes）',
+    p0:'仅 P0 阻断（p0）',p1:'P0 与 P1 均阻断（p1）',never:'仅提示不阻断（never）'};
+  const choices=values=>values.map(v=>[v,labels[v]||v]);
+  const reviewerOptions=settings.reviewer_options.map(v=>[v,v||'自动（优先 agy Gemini）']);
+  if(!settings.reviewer_options.includes(settings.reviewer))reviewerOptions.push([settings.reviewer,settings.reviewer]);
+  const mode=select(settings.mode,choices(settings.modes)),reviewer=select(settings.reviewer,reviewerOptions),
+    reviewMode=select(settings.review_mode,choices(settings.review_modes)),
+    duration=input(settings.max_duration_secs,{type:'number',min:5,max:300,step:1,required:true}),
+    blockOn=select(settings.block_on,choices(settings.block_on_options));
+  const f=el('form'),submit=el('button','保存','primary');submit.type='submit';
+  f.onsubmit=e=>{e.preventDefault();try{
+    const values={mode:mode.value,reviewer:reviewer.value,review_mode:reviewMode.value,
+      max_duration_secs:duration.valueAsNumber,block_on:blockOn.value};
+    const changes=Object.fromEntries(Object.entries(values).filter(([key,value])=>value!==settings[key]));
+    if(Object.keys(changes).length)mutate('set_ui_verify',changes);
+  }catch(err){notice(err.message,true)}};
+  return append(el('article'),append(f,append(el('div',null,'fields'),
+    field('验证模式',mode),field('审查者',reviewer),field('审查模式',reviewMode),
+    field('最长录制时间（秒）',duration),field('阻断阈值',blockOn)),
+    box(submit,button('恢复默认',()=>mutate('reset_ui_verify')))));
+}
 function render(){
   $('path').textContent=state.config_path||'';
   $('nav').replaceChildren(...tabs.map((name,i)=>{const b=button(name,()=>{tab=i;creating=false;render();$('nav').children[i].focus()});
@@ -519,9 +594,11 @@ function render(){
     const restored=deletedBuiltins();
     content.replaceChildren(...[box(el('h2','逻辑槽位'),button(creating?'取消新增':'新增槽位',()=>{creating=!creating;render()},'primary')),grid,
       restored,box(el('h2','档位池顺序')),tiers()].filter(Boolean));
-  }else{
+  }else if(tab===2){
     append(grid,...(state.repo_rules||[]).map(rule));
     content.replaceChildren(box(el('h2','本地规则包')),grid.childElementCount?grid:el('p','未加载规则包。规则包保存在 $HFLOW_HOME/rules/。','muted'));
+  }else if(tab===3){
+    content.replaceChildren(box(el('h2','视觉验证')),uiVerify());
   }
 }
 render();

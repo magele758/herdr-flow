@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import inspect
 import json
 import math
 import os
@@ -15,12 +16,13 @@ import subprocess
 import sys
 from typing import Any
 
-from . import config_ui, graph, model_stack, repo_rules, retro, selftest, v1_driver, viz_tui, viz_web
+from . import config_ui, graph, model_stack, repo_rules, retro, selftest, ui_verify, v1_driver, viz_tui, viz_web
 from .comms import EventComms
 from .contracts import (
     AuditVerdict, BoardTask, CONTROL_PLANE_COMMANDS, EventEmitter, ExecutionSpec,
     EXIT_CONFLICT, EXIT_FAILED, EXIT_FORBIDDEN, EXIT_INVALID_INPUT, EXIT_OK, EXIT_TIMEOUT,
     FORMATION_MODES, HFLOW_VERSION, NextCheckpoint, RISK_TIERS, SHORTCUT_MODES, TaskBoard,
+    UI_VERIFY_BLOCK_ON, UI_VERIFY_MODES, UI_VERIFY_REVIEW_MODES, UiVerifyPolicy,
     VERDICT_DECISIONS, VERDICT_KINDS, WORKER_DATA_PLANE_COMMANDS, WorkerIdentity,
     default_ledger_path, new_id, parse_strict_bool,
 )
@@ -94,6 +96,10 @@ def _run_options(parser: argparse.ArgumentParser, mode: str | None) -> None:
     for option in ("skip-audit", "protected", "auto-push", "dry-run", "auto-closeout", "allow-same-family"):
         parser.add_argument(f"--{option}", action="store_true")
     parser.add_argument("--no-viz", action="store_true", help="关闭自动发布图快照与后台打开 Herdr Flow 面板")
+    parser.add_argument("--ui-verify", dest="ui_verify_command", help="单测后界面录像命令；off/auto/always 视作模式")
+    parser.add_argument("--ui-verify-mode", choices=UI_VERIFY_MODES, help="覆盖 uiVerify.mode，不传则保留 spec")
+    parser.add_argument("--ui-url", help="覆盖 uiVerify 页面地址，不传则保留 spec")
+    parser.add_argument("--ui-reviewer", help="覆盖 uiVerify 审查槽位，不传则保留 spec")
     _json_option(parser, events=True)
     parser.set_defaults(func=cmd_run, mode=mode)
 
@@ -305,7 +311,14 @@ def _rules_and_config_subparsers(sub) -> None:
     c_del_slot.add_argument("slot")
     c_res_slot = csub.add_parser("restore-slot", help="恢复已删除的内置逻辑槽位", allow_abbrev=False)
     c_res_slot.add_argument("slot")
-    for parser in (c_show, c_exec, c_add, c_remove, c_slot, c_del_slot, c_res_slot):
+    c_ui_verify = csub.add_parser("set-ui-verify", help="设置本机界面录像验证默认策略", allow_abbrev=False)
+    c_ui_verify.add_argument("--mode", choices=UI_VERIFY_MODES)
+    c_ui_verify.add_argument("--reviewer", help="审查槽位或执行器；空字符串表示清除")
+    c_ui_verify.add_argument("--review-mode", choices=UI_VERIFY_REVIEW_MODES)
+    c_ui_verify.add_argument("--max-duration", type=int, help="录像上限秒数，5–300")
+    c_ui_verify.add_argument("--block-on", choices=UI_VERIFY_BLOCK_ON)
+    c_ui_verify.add_argument("--reset", action="store_true", help="删除本机 ui_verify 覆盖，恢复内置默认")
+    for parser in (c_show, c_exec, c_add, c_remove, c_slot, c_del_slot, c_res_slot, c_ui_verify):
         _json_option(parser)
     c_ui.set_defaults(json=False)
 
@@ -371,6 +384,42 @@ def _selftest_and_evolve_subparsers(sub) -> None:
     ev_dis.set_defaults(func=cmd_evolve)
 
 
+def _ui_verify_subparser(sub) -> None:
+    ui = sub.add_parser("ui-verify", help="单测后的界面录像验证", allow_abbrev=False)
+    ui.add_argument("--run", metavar="ID")
+    ui.add_argument("--repo", metavar="PATH")
+    ui.add_argument("--url", help="页面地址；给出后按 always 执行")
+    ui.add_argument("--dev-server", help="本地 dev server 命令")
+    ui.add_argument("--command", help="自定义录制命令")
+    ui.add_argument("--reviewer")
+    ui.add_argument("--review-mode", choices=UI_VERIFY_REVIEW_MODES)
+    ui.add_argument("--max-duration", type=int, metavar="SECONDS")
+    ui.add_argument("--scenario-file", metavar="FILE")
+    ui.add_argument("--allow-remote", action="store_true")
+    ui.add_argument("--skip-review", action="store_true")
+    ui.add_argument("--required", action="store_true")
+    _json_option(ui)
+    ui.set_defaults(func=cmd_ui_verify, ui_verify_action="run", required_run=False)
+    actions = ui.add_subparsers(dest="ui_verify_action", required=False)
+
+    show = actions.add_parser("show", help="查看最近一条 ui_visual 门禁", allow_abbrev=False)
+    show.add_argument("--run", metavar="ID")
+    show.add_argument("--repo", metavar="PATH")
+    opened = show.add_mutually_exclusive_group()
+    opened.add_argument("--open", action="store_true", help="打开带录像的只读面板")
+    opened.add_argument("--no-open", action="store_true")
+    show.add_argument("--idle-timeout", type=int, default=0, metavar="SECONDS")
+    _json_option(show)
+    show.set_defaults(func=cmd_ui_verify, required_run=False)
+
+    waive = actions.add_parser("waive", help="记录人工放行的 ui_visual 判决", allow_abbrev=False)
+    waive.add_argument("--run", required=True, metavar="ID")
+    waive.add_argument("--reason", required=True)
+    waive.add_argument("--sha", default="", help="放行所绑定的 subject SHA，默认沿用最近一条")
+    _json_option(waive)
+    waive.set_defaults(func=cmd_ui_verify, required_run=True)
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="hflow", description=f"Herdr Flow v{HFLOW_VERSION}", allow_abbrev=False,
@@ -432,6 +481,7 @@ def build_parser() -> argparse.ArgumentParser:
         closeout.add_argument(f"--{option}", action="store_true")
     _json_option(closeout, events=True)
     closeout.set_defaults(func=cmd_closeout)
+    _ui_verify_subparser(sub)
 
     nodes = sub.add_parser("nodes", help="探测纳管主机")
     nodes.add_argument("--probe", action="store_true", default=True)
@@ -470,6 +520,47 @@ def _output(args: argparse.Namespace, data: Any, human: str | None = None) -> No
         print(json.dumps(data, ensure_ascii=False, indent=2))
     else:
         print(human)
+
+
+def _apply_run_ui_flags(raw: dict, args: argparse.Namespace) -> None:
+    """Overlay run-level UI flags. Missing flags leave spec-file uiVerify untouched."""
+    command = getattr(args, "ui_verify_command", None)
+    mode = getattr(args, "ui_verify_mode", None)
+    url = getattr(args, "ui_url", None)
+    reviewer = getattr(args, "ui_reviewer", None)
+    if command is None and mode is None and url is None and reviewer is None:
+        return
+    existing = raw.get("uiVerify", raw.get("ui_verify"))
+    if isinstance(existing, dict):
+        merged: dict[str, Any] = dict(existing)
+    elif isinstance(existing, str):
+        merged = {"recordCommand": existing}
+    elif isinstance(existing, bool):
+        merged = {"enabled": existing}
+    else:
+        merged = {}
+    capture = False
+    if command is not None:
+        text = command.strip()
+        lowered = text.lower()
+        if lowered in UI_VERIFY_MODES and mode is None and url is None:
+            mode = lowered
+        elif text:
+            merged["recordCommand"] = text
+            capture = True
+    if url is not None:
+        merged["baseUrl"] = url
+        capture = True
+    if reviewer is not None:
+        merged["reviewer"] = reviewer
+    if mode is not None:
+        merged["mode"] = mode
+        merged["enabled"] = False if mode == "off" else True if mode == "always" else None
+    elif capture:
+        merged["mode"] = "always"
+        merged["enabled"] = True
+    raw["uiVerify"] = merged
+    raw.pop("ui_verify", None)
 
 
 def _run_spec(args: argparse.Namespace) -> ExecutionSpec:
@@ -527,6 +618,7 @@ def _run_spec(args: argparse.Namespace) -> ExecutionSpec:
         if not args.spec_file:
             closeout.setdefault("mode", "manual")
         raw["closeoutPolicy"] = closeout
+    _apply_run_ui_flags(raw, args)
 
     repo = Path(raw.get("repoPath", raw.get("repo_path", "."))).expanduser().resolve()
     raw["repoPath"] = str(repo)
@@ -703,6 +795,112 @@ def cmd_ui(args: argparse.Namespace) -> int:
     )
 
 
+def _ui_repo(args: argparse.Namespace, spec: ExecutionSpec | None = None) -> str:
+    if getattr(args, "repo", None):
+        return str(Path(args.repo).expanduser().resolve())
+    if spec is not None and spec.repo_path:
+        return str(Path(spec.repo_path).expanduser().resolve())
+    return _viz_repo(None)
+
+
+def _cmd_ui_verify_run(args: argparse.Namespace) -> int:
+    if args.run:
+        ledger: Ledger | None = Ledger()
+        run = ledger.get_run(args.run)
+        if run is None:
+            raise ValueError(f"找不到 run {args.run!r}")
+        spec = ExecutionSpec.from_dict(run["spec"])
+        repo = _ui_repo(args, spec)
+        spec = replace(spec, ui_verify=_ui_cli_policy(spec.ui_verify, args), repo_path=repo)
+    else:
+        repo = _ui_repo(args)
+        policy = _ui_cli_policy(UiVerifyPolicy(), args)
+        spec = ExecutionSpec(
+            new_id("ui"), Path(repo).name or "ui", repo, "UI verify", "", ui_verify=policy,
+        )
+        if policy.mode == "always" or policy.required or policy.has_capture_target():
+            ledger = Ledger()
+            run = ledger.create_run(spec, base_sha=_git_head(repo))
+        else:
+            ledger = None
+            run = None
+    run_id = run["run_id"] if run else ""
+    task_id = spec.task_id
+    attempt_id = ""
+    if ledger is not None and run is not None:
+        attempts = ledger.list_attempts(run_id)
+        if attempts:
+            task_id = attempts[-1]["task_id"] or task_id
+            attempt_id = attempts[-1]["attempt_id"]
+    memory = SharedMemory(ledger, EventComms(ledger)) if ledger is not None and run_id else None
+    resources = ResourceManager(ledger, auto_adapt=True) if ledger is not None else None
+    result = ui_verify.run_ui_verification(
+        spec,
+        work_dir=repo,
+        run_dir=ledger.run_dir(run_id) if ledger is not None and run_id else None,
+        base_sha=str(run.get("base_sha") or "") if run else "",
+        subject_sha=_git_head(repo),
+        memory=memory,
+        ledger=ledger,
+        run_id=run_id,
+        task_id=task_id,
+        attempt_id=attempt_id,
+        resources=resources,
+        skip_review=bool(getattr(args, "skip_review", False)),
+    )
+    payload = result.to_dict()
+    payload["run_id"] = run_id
+    _output(args, payload, _ui_result_text(result, run_id))
+    return _ui_verify_exit(result, required=bool(getattr(args, "required", False)))
+
+
+def _cmd_ui_verify_show(args: argparse.Namespace) -> int:
+    if args.idle_timeout < 0:
+        raise ValueError("--idle-timeout 必须为非负整数")
+    ledger, run, _ = _run_context(args)
+    spec = ExecutionSpec.from_dict(run["spec"])
+    repo = args.repo or spec.repo_path or run.get("repo_path") or "."
+    work = (run.get("summary") or {}).get("work_dir") or repo
+    gate = ui_verify.closeout_gate(
+        ledger, run["run_id"], head_sha=_git_head(str(work)), policy=spec.ui_verify, work_dir=str(work),
+    )
+    block = ui_verify.format_ui_verify_block(gate, run_id=run["run_id"], color=_stdout_color())
+    human = block or f"UI VERIFY  · {str(gate.state or 'off').upper()}  {gate.reason}".rstrip()
+    if not args.open:
+        _output(args, gate.to_dict(), human)
+        return EXIT_OK
+    if args.json:
+        _output(args, gate.to_dict())
+    else:
+        print(human)
+    repo_path = None if args.run is not None and not args.repo else _viz_repo(args.repo)
+    return _open_ui_verify(
+        run["run_id"], repo_path=repo_path, idle_timeout=args.idle_timeout, focus=_ui_focus(gate.verdict_id),
+    )
+
+
+def _cmd_ui_verify_waive(args: argparse.Namespace) -> int:
+    reason = str(args.reason or "").strip()
+    if not reason:
+        raise ValueError("--reason 不能为空")
+    ledger, run, _ = _run_context(args)
+    verdict = ui_verify.waive_ui_verify(
+        SharedMemory(ledger, EventComms(ledger)), ledger,
+        run_id=run["run_id"], reason=reason, subject_sha=str(args.sha or ""),
+    )
+    _output(args, verdict.to_dict(), f"waived {verdict.verdict_id} {verdict.summary}")
+    return EXIT_OK
+
+
+def cmd_ui_verify(args: argparse.Namespace) -> int:
+    action = getattr(args, "ui_verify_action", None) or "run"
+    if action == "show":
+        return _cmd_ui_verify_show(args)
+    if action == "waive":
+        return _cmd_ui_verify_waive(args)
+    return _cmd_ui_verify_run(args)
+
+
 def _run_context(args: argparse.Namespace) -> tuple[Ledger, dict, WorkerIdentity]:
     identity = args.identity
     ledger = Ledger()
@@ -749,6 +947,169 @@ def cmd_wait(args: argparse.Namespace) -> int:
     return {"matched": EXIT_OK, "timeout": EXIT_TIMEOUT}.get(result.status, EXIT_FAILED)
 
 
+def _stdout_color() -> bool:
+    if os.environ.get("NO_COLOR"):
+        return False
+    isatty = getattr(sys.stdout, "isatty", None)
+    return bool(callable(isatty) and isatty())
+
+
+def _git_lines(repo: str, *git_args: str) -> list[str] | None:
+    if not repo:
+        return None
+    try:
+        result = subprocess.run(
+            ["git", "-C", repo, *git_args], capture_output=True, text=True, timeout=2,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return None
+    if result.returncode != 0:
+        return None
+    return [line.strip() for line in result.stdout.splitlines() if line.strip()]
+
+
+def _git_head(repo: str) -> str:
+    lines = _git_lines(repo, "rev-parse", "--verify", "HEAD")
+    return lines[0] if lines else ""
+
+
+def _load_ui_scenario(path: str) -> dict[str, Any]:
+    data = json.loads(Path(path).expanduser().read_text(encoding="utf-8"))
+    if isinstance(data, list):
+        return {"actions": data}
+    if isinstance(data, dict):
+        nested = data.get("scenario")
+        return dict(nested) if isinstance(nested, dict) else dict(data)
+    raise ValueError("--scenario-file 必须是 JSON 对象或动作列表")
+
+
+def _ui_cli_policy(base: UiVerifyPolicy, args: argparse.Namespace) -> UiVerifyPolicy:
+    updates: dict[str, Any] = {}
+    if getattr(args, "command", None):
+        updates["record_command"] = args.command
+    if getattr(args, "url", None):
+        updates["base_url"] = args.url
+    if getattr(args, "dev_server", None):
+        updates["dev_server_command"] = args.dev_server
+    if getattr(args, "reviewer", None) is not None:
+        updates["reviewer"] = args.reviewer
+    if getattr(args, "review_mode", None):
+        updates["review_mode"] = args.review_mode
+    if getattr(args, "max_duration", None) is not None:
+        if not 5 <= args.max_duration <= 300:
+            raise ValueError("--max-duration 必须在 5–300 秒之间")
+        updates["max_duration_secs"] = args.max_duration
+    if getattr(args, "allow_remote", False):
+        updates["allow_remote"] = True
+    if getattr(args, "required", False):
+        updates["required"] = True
+    if getattr(args, "scenario_file", None):
+        updates["scenario"] = _load_ui_scenario(args.scenario_file)
+    if any(key in updates for key in ("record_command", "base_url", "dev_server_command", "scenario")) or updates.get("required"):
+        updates["mode"] = "always"
+        updates["enabled"] = True
+    if not updates:
+        return base
+    return replace(base, **updates)
+
+
+def _ui_verify_exit(result: Any, *, required: bool) -> int:
+    if getattr(result, "blocked", False):
+        return EXIT_FAILED
+    if required and getattr(result, "status", "") in ("not_run", "skipped_unavailable"):
+        return EXIT_FAILED
+    return EXIT_OK
+
+
+def _ui_result_text(result: Any, run_id: str) -> str:
+    status = str(getattr(result, "status", "") or "")
+    reason = str(getattr(result, "reason", "") or getattr(result, "summary", "") or "")
+    if status == "not_run":
+        return f"UI VERIFY  · NOT_RUN  {reason}".rstrip()
+    state = "blocked" if getattr(result, "blocked", False) else {
+        "pass": "pass",
+        "fail": "inconclusive",
+        "skipped_unavailable": "inconclusive",
+        "capture_error": "inconclusive",
+        "inconclusive": "inconclusive",
+    }.get(status, "inconclusive")
+    capture = result.capture if isinstance(getattr(result, "capture", None), dict) else {}
+    video = str(capture.get("video_path") or "")
+    telemetry = capture.get("telemetry") if isinstance(capture.get("telemetry"), dict) else {}
+    data = {
+        "state": state,
+        "run_id": run_id,
+        "p0_count": int(getattr(result, "p0_count", 0) or 0),
+        "p1_count": int(getattr(result, "p1_count", 0) or 0),
+        "subject_sha": str(getattr(result, "subject_sha", "") or ""),
+        "decision": str(getattr(result, "decision", "") or ""),
+        "video_path": video,
+        "duration_ms": int(capture.get("duration_ms") or 0),
+        "telemetry": telemetry,
+        "findings": [*(getattr(result, "blocking_p0", None) or []), *(getattr(result, "advisory_p1", None) or [])],
+    }
+    block = ui_verify.format_ui_verify_block(data, run_id=run_id, color=_stdout_color())
+    return block or f"UI VERIFY  · {status}  {reason}".rstrip()
+
+
+def _ui_focus(verdict_id: str) -> str:
+    if not verdict_id:
+        return ""
+    return "verdict/" + graph.encode_id_segment(verdict_id)
+
+
+def _open_ui_verify(run_id: str, *, repo_path: str | None, idle_timeout: int, focus: str) -> int:
+    kwargs: dict[str, Any] = {
+        "db_path": default_ledger_path(),
+        "run_id": run_id,
+        "repo_path": repo_path,
+        "host": "127.0.0.1",
+        "open_browser": True,
+        "idle_timeout_secs": idle_timeout,
+        "media_enabled": True,
+    }
+    if focus:
+        kwargs["focus"] = focus
+    params = inspect.signature(viz_web.serve_viz_ui).parameters
+    var_kw = any(item.kind is inspect.Parameter.VAR_KEYWORD for item in params.values())
+    accepted = kwargs if var_kw else {key: value for key, value in kwargs.items() if key in params}
+    return viz_web.serve_viz_ui(**accepted)
+
+
+def _closeout_ui_gate(args: argparse.Namespace, spec: ExecutionSpec, ledger: Ledger | None, run: dict | None):
+    repo = args.repo or spec.repo_path or "."
+    summary = (run or {}).get("summary") or {}
+    work = args.work_dir or summary.get("work_dir") or repo
+    base = str((run or {}).get("base_sha") or "")
+    changed = _git_lines(str(work), "diff", "--name-only", base, "HEAD") if base else (list(spec.paths) or None)
+    return ui_verify.closeout_gate(
+        ledger,
+        str((run or {}).get("run_id") or args.run or ""),
+        head_sha=_git_head(str(work)),
+        changed_paths=changed,
+        work_dir=str(work),
+        policy=spec.ui_verify,
+    )
+
+
+def _status_ui_verify(ledger: Ledger, run: dict) -> tuple[str, dict[str, Any] | None]:
+    run_id = run["run_id"]
+    try:
+        verdicts = ledger.list_verdicts(run_id, kind="ui_visual")
+    except TypeError:
+        verdicts = ledger.list_verdicts(run_id)
+    verdicts = [item for item in verdicts if getattr(item, "kind", "") == "ui_visual"]
+    if not verdicts:
+        return "", None
+    spec = ExecutionSpec.from_dict(run["spec"])
+    repo = spec.repo_path or run.get("repo_path") or "."
+    work = (run.get("summary") or {}).get("work_dir") or repo
+    gate = ui_verify.closeout_gate(
+        ledger, run_id, head_sha=_git_head(str(work)), policy=spec.ui_verify, work_dir=str(work),
+    )
+    return f"  ui-verify {gate.state} P0×{gate.p0_count} P1×{gate.p1_count}", gate.to_dict()
+
+
 def cmd_status(args: argparse.Namespace) -> int:
     if not (args.run or args.runs or args.identity.is_worker):
         return v1_driver.cmd_status(args)
@@ -768,6 +1129,10 @@ def cmd_status(args: argparse.Namespace) -> int:
     if board:
         lines.extend(f"  {task.id} {task.status} {task.title}" for task in board.tasks)
     lines.extend(f"  {attempt['attempt_id']} {attempt['task_id']} {attempt['status']}" for attempt in attempts)
+    ui_line, ui_payload = _status_ui_verify(ledger, run)
+    if ui_payload is not None:
+        result["ui_verify"] = ui_payload
+        lines.append(ui_line)
     _output(args, result, "\n".join(lines))
     return EXIT_OK
 
@@ -775,6 +1140,8 @@ def cmd_status(args: argparse.Namespace) -> int:
 def _submit_verdict(args: argparse.Namespace, run: dict, identity: WorkerIdentity, ledger: Ledger) -> AuditVerdict:
     data = _object(_json_file(args.file)).copy()
     if identity.is_worker:
+        if data.get("kind") == "ui_visual":
+            raise WorkerForbidden("Worker 不可提交 ui_visual 视觉验收判决")
         # The ledger's verdict upsert accepts existing IDs within a run. Allocate a new ID for each worker submission.
         data.pop("verdict_id", None)
         data["task_id"] = identity.task_id
@@ -965,6 +1332,8 @@ def cmd_closeout(args: argparse.Namespace) -> int:
     emitter = EventEmitter(json_mode=args.json_events, run_id=args.run or "")
     work_dir, branch, target = args.work_dir, args.branch, args.target
     options: dict[str, Any] = {}
+    ledger: Ledger | None = None
+    run: dict | None = None
     if args.run:
         ledger, run, _ = _run_context(args)
         spec = ExecutionSpec.from_dict(run["spec"])
@@ -1000,11 +1369,16 @@ def cmd_closeout(args: argparse.Namespace) -> int:
         protected_repo=args.protected or policy.protected_repo,
         auto_push=args.auto_push or policy.auto_push, cleanup_all=policy.cleanup_all and not args.no_cleanup,
     )
+    ui_gate = _closeout_ui_gate(args, spec, ledger, run)
     result = run_closeout(
         spec, repo_path=args.repo or spec.repo_path, work_dir=work_dir, work_branch=branch,
-        target_branch=target, emitter=emitter, **options,
+        target_branch=target, emitter=emitter, ui_gate=ui_gate, **options,
     )
     if not args.json_events:
+        if not args.json and ui_gate.state != "off":
+            block = ui_verify.format_ui_verify_block(ui_gate, run_id=args.run or "", color=_stdout_color())
+            if block:
+                print(block)
         _output(args, result.to_dict(), f"CLOSEOUT [{result.status}] {result.summary}")
     elif args.json:
         emitter.emit("result", **result.to_dict())
@@ -1328,6 +1702,13 @@ def _format_config_state(state: dict[str, Any]) -> str:
         lines.append(f"  {slot['slot']:<14} {slot.get('cli', '')} tier={slot.get('tier', '')} "
                      f"mode={slot['mode']} -> {resolved}")
     lines.append(f"[Repo rules] {', '.join(p['pack_id'] for p in state['repo_rules']) or '(none)'}")
+    ui = state.get("ui_verify") or {}
+    reviewer = ui.get("reviewer") or "-"
+    lines.append(
+        f"[UI verify] mode={ui.get('mode', 'auto')} reviewer={reviewer} "
+        f"review={ui.get('review_mode', 'auto')} max={ui.get('max_duration_secs', 20)}s "
+        f"block_on={ui.get('block_on', 'p0')}"
+    )
     return "\n".join(lines)
 
 
@@ -1365,6 +1746,27 @@ def cmd_config(args: argparse.Namespace) -> int:
         mutation, options, payload = "delete_slot", {}, {"slot": args.slot}
     elif action == "restore-slot":
         mutation, options, payload = "restore_slot", {}, {"slot": args.slot}
+    elif action == "set-ui-verify":
+        provided = {
+            key: value for key, value in {
+                "mode": args.mode,
+                "reviewer": args.reviewer,
+                "review_mode": args.review_mode,
+                "max_duration_secs": args.max_duration,
+                "block_on": args.block_on,
+            }.items() if value is not None
+        }
+        if args.reset and provided:
+            raise ValueError("--reset 不能与其它 ui-verify 选项同时使用")
+        if args.reset:
+            reply = config_ui.apply_config_mutation("reset_ui_verify", {})
+            _output(args, reply, "Saved reset_ui_verify")
+            return EXIT_OK
+        if not provided:
+            raise ValueError("请指定 --mode、--reviewer、--review-mode、--max-duration、--block-on 或 --reset")
+        reply = config_ui.apply_config_mutation("set_ui_verify", provided)
+        _output(args, reply, "Saved set_ui_verify")
+        return EXIT_OK
     else:
         raise ValueError(f"未知 config 子命令: {action}")
     payload.update((key, value) for key, value in options.items() if value is not None)

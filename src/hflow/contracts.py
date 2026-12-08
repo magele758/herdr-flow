@@ -59,8 +59,19 @@ CLOSEOUT_MODES: tuple[str, ...] = ("manual", "auto_merge", "open_pr")
 
 VERIFY_STATUSES: tuple[str, ...] = ("pass", "fail", "not_run", "timeout", "error")
 VERDICT_DECISIONS: tuple[str, ...] = ("pass", "fail", "inconclusive")
-VERDICT_KINDS: tuple[str, ...] = ("candidate", "navigator", "independent_audit", "mainline", "qa", "summary")
+VERDICT_KINDS: tuple[str, ...] = (
+    "candidate", "navigator", "independent_audit", "mainline", "qa", "summary", "ui_visual",
+)
 COMPARE_OUTCOMES: tuple[str, ...] = ("match_pass", "match_fail", "mismatch", "stale", "inconclusive")
+
+UI_VERIFY_MODES: tuple[str, ...] = ("off", "auto", "always")
+UI_VERIFY_REVIEW_MODES: tuple[str, ...] = ("auto", "hybrid", "video", "keyframes")
+UI_VERIFY_ON_FAIL: tuple[str, ...] = ("block", "once", "warn")
+UI_VERIFY_BLOCK_ON: tuple[str, ...] = ("p0", "p1", "never")
+UI_VERIFY_ON_INCONCLUSIVE: tuple[str, ...] = ("warn", "block")
+UI_VERIFY_STATUSES: tuple[str, ...] = ("not_run", "skipped_unavailable", "captured", "capture_error")
+UI_VERIFY_RUNNERS: tuple[str, ...] = ("auto", "node", "python")
+UI_TELEMETRY_SUMMARY_TYPE = "ui_telemetry_summary"
 
 RUN_STATUSES: tuple[str, ...] = (
     "planned",
@@ -103,6 +114,7 @@ EVENT_TYPES: tuple[str, ...] = (
     "next.consumed",
     "artifact.published",
     "verify.finished",
+    "ui_verify.finished",
     "verdict.submitted",
     "verdict.compared",
     "selection.decided",
@@ -118,6 +130,7 @@ EVENT_TYPES: tuple[str, ...] = (
     "worker_completed",
     "qa_round_start",
     "verify_result",
+    "ui_verify_result",
     "audit_result",
     "qa_escalation",
     "qa_fix_dispatched",
@@ -162,6 +175,7 @@ CONTROL_PLANE_COMMANDS: frozenset[str] = frozenset({
     "selftest",
     "evolve",
     "retro",
+    "ui-verify",
 })
 
 WORKER_DATA_PLANE_COMMANDS: frozenset[str] = frozenset({
@@ -194,6 +208,10 @@ DEFAULT_GIT_HUB_BASE = "~/hflow-git-hub"
 ENV_HFLOW_GIT_HUB_HOST = "HFLOW_GIT_HUB_HOST"
 ENV_HFLOW_GIT_HUB_BASE = "HFLOW_GIT_HUB_BASE"
 ENV_HFLOW_MAX_CONCURRENT = "HFLOW_MAX_CONCURRENT_JOBS"
+ENV_HFLOW_UI_VERIFY = "HFLOW_UI_VERIFY"
+ENV_HFLOW_UI_VERIFY_REVIEWER = "HFLOW_UI_VERIFY_REVIEWER"
+ENV_HFLOW_UI_VERIFY_MODEL = "HFLOW_UI_VERIFY_MODEL"
+ENV_HFLOW_UI_VERIFY_EFFORT = "HFLOW_UI_VERIFY_EFFORT"
 
 # Bound Worker session environment variable names
 ENV_HFLOW_HOME = "HFLOW_HOME"
@@ -302,6 +320,79 @@ def normalize_machine_concurrency(raw: Any) -> dict[str, int]:
 
 def default_machine_concurrency() -> dict[str, int]:
     return normalize_machine_concurrency(load_user_config().get("machine_concurrency"))
+
+
+def _clamp_int(value: Any, *, low: int, high: int, fallback: int) -> int:
+    if isinstance(value, bool):
+        return fallback
+    try:
+        parsed = int(value)
+    except (TypeError, ValueError):
+        return fallback
+    return max(low, min(high, parsed))
+
+
+def _clamp_float(value: Any, *, low: float, high: float, fallback: float) -> float:
+    if isinstance(value, bool):
+        return fallback
+    try:
+        parsed = float(value)
+    except (TypeError, ValueError):
+        return fallback
+    if parsed != parsed:  # NaN
+        return fallback
+    return max(low, min(high, parsed))
+
+
+def ui_verify_config(config: dict[str, Any] | None = None) -> dict[str, Any]:
+    """Read validated machine-local UI video verification settings with env overrides."""
+    cfg = config if isinstance(config, dict) else load_user_config()
+    raw = cfg.get("ui_verify")
+    data = raw if isinstance(raw, dict) else {}
+
+    raw_mode = str(data.get("mode", "auto") or "auto").strip().lower()
+    if raw_mode not in UI_VERIFY_MODES:
+        raw_mode = "auto"
+
+    env_mode = os.environ.get(ENV_HFLOW_UI_VERIFY)
+    if env_mode is not None and env_mode.strip():
+        norm = env_mode.strip().lower()
+        if norm in ("0", "false", "no", "off"):
+            raw_mode = "off"
+        elif norm in ("1", "true", "yes", "always"):
+            raw_mode = "always"
+        elif norm == "auto":
+            raw_mode = "auto"
+
+    reviewer = str(data.get("reviewer", "") or "").strip()
+    env_reviewer = os.environ.get(ENV_HFLOW_UI_VERIFY_REVIEWER)
+    if env_reviewer is not None and env_reviewer.strip():
+        reviewer = env_reviewer.strip()
+
+    review_mode = str(
+        data.get("review_mode", data.get("reviewMode", "auto")) or "auto"
+    ).strip().lower()
+    if review_mode not in UI_VERIFY_REVIEW_MODES:
+        review_mode = "auto"
+
+    max_duration = _clamp_int(
+        data.get("max_duration_secs", data.get("maxDurationSecs", 20)),
+        low=5,
+        high=300,
+        fallback=20,
+    )
+
+    block_on = str(data.get("block_on", data.get("blockOn", "p0")) or "p0").strip().lower()
+    if block_on not in UI_VERIFY_BLOCK_ON:
+        block_on = "p0"
+
+    return {
+        "mode": raw_mode,
+        "reviewer": reviewer,
+        "review_mode": review_mode,
+        "max_duration_secs": max_duration,
+        "block_on": block_on,
+    }
 
 
 def resolve_machine_concurrency_limit(
@@ -485,6 +576,219 @@ class FleetConfig:
 
 
 @dataclass
+class UiVerifyPolicy:
+    """Declarative post-unit-test UI / video verification policy on ExecutionSpec."""
+
+    mode: str = "auto"  # off | auto | always
+    enabled: bool | None = None
+    required: bool = False
+    record_command: str = ""
+    dev_server_command: str = ""
+    base_url: str = ""
+    allow_remote: bool = False
+    scenario: dict[str, Any] = field(default_factory=dict)
+    reviewer: str = ""
+    review_mode: str = "auto"  # auto | hybrid | video | keyframes
+    max_duration_secs: int = 20
+    ready_timeout_secs: int = 30
+    scenario_timeout_secs: int = 90
+    record_timeout_secs: int = 180
+    vlm_timeout_secs: int = 120
+    on_fail: str = "block"  # block | once | warn
+    block_on: str = "p0"  # p0 | p1 | never
+    on_inconclusive: str = "warn"  # warn | block
+    min_p0_confidence: float = 0.80
+    fail_fast_on_telemetry: bool = True
+    ignore_console_patterns: list[str] = field(default_factory=list)
+    runner: str = "auto"  # auto | node | python
+
+    @classmethod
+    def from_dict(cls, raw: dict[str, Any] | bool | str | None) -> "UiVerifyPolicy":
+        if raw is None:
+            return cls()
+        if isinstance(raw, bool):
+            return cls(mode="always" if raw else "off", enabled=raw)
+        if isinstance(raw, str):
+            text = raw.strip()
+            if not text:
+                return cls()
+            low = text.lower()
+            if low in UI_VERIFY_MODES:
+                return cls(mode=low, enabled=(low != "off"))
+            return cls(mode="always", enabled=True, record_command=text)
+        data = raw if isinstance(raw, dict) else {}
+        if not data:
+            return cls()
+
+        raw_enabled = data.get("enabled")
+        enabled = bool(raw_enabled) if isinstance(raw_enabled, bool) else None
+        raw_mode = data.get("mode")
+        if raw_mode is not None and str(raw_mode).strip():
+            mode = str(raw_mode).strip().lower()
+            if mode not in UI_VERIFY_MODES:
+                mode = "auto"
+        elif enabled is False:
+            mode = "off"
+        elif enabled is True:
+            mode = "always"
+        else:
+            mode = "auto"
+
+        record_command = str(
+            data.get("recordCommand", data.get("record_command", data.get("command", ""))) or ""
+        ).strip()
+        dev_server_command = str(
+            data.get("devServerCommand", data.get("dev_server_command", "")) or ""
+        ).strip()
+        base_url = str(data.get("baseUrl", data.get("base_url", data.get("url", ""))) or "").strip()
+        raw_scenario = data.get("scenario")
+        scenario = dict(raw_scenario) if isinstance(raw_scenario, dict) else {}
+        if not scenario and isinstance(data.get("actions"), list):
+            scenario = {"actions": list(data["actions"])}
+
+        review_mode = str(
+            data.get("reviewMode", data.get("review_mode", data.get("review", "auto"))) or "auto"
+        ).strip().lower()
+        if review_mode == "both":
+            review_mode = "hybrid"
+        if review_mode not in UI_VERIFY_REVIEW_MODES:
+            review_mode = "auto"
+
+        on_fail = str(data.get("onFail", data.get("on_fail", "block")) or "block").strip().lower()
+        if on_fail not in UI_VERIFY_ON_FAIL:
+            on_fail = "block"
+
+        block_on = str(
+            data.get("blockOn", data.get("block_on", data.get("severity", "p0"))) or "p0"
+        ).strip().lower()
+        if block_on not in UI_VERIFY_BLOCK_ON:
+            block_on = "p0"
+
+        on_inconclusive = str(
+            data.get("onInconclusive", data.get("on_inconclusive", "warn")) or "warn"
+        ).strip().lower()
+        if on_inconclusive not in UI_VERIFY_ON_INCONCLUSIVE:
+            on_inconclusive = "warn"
+
+        runner = str(data.get("runner", "auto") or "auto").strip().lower()
+        if runner not in UI_VERIFY_RUNNERS:
+            runner = "auto"
+
+        raw_ignore = data.get("ignoreConsolePatterns", data.get("ignore_console_patterns", []))
+        ignore_patterns = [str(p) for p in raw_ignore if isinstance(p, str) and p.strip()] if isinstance(raw_ignore, list) else []
+
+        return cls(
+            mode=mode,
+            enabled=enabled,
+            required=bool(data.get("required", False)),
+            record_command=record_command,
+            dev_server_command=dev_server_command,
+            base_url=base_url,
+            allow_remote=bool(data.get("allowRemote", data.get("allow_remote", False))),
+            scenario=scenario,
+            reviewer=str(data.get("reviewer", "") or "").strip(),
+            review_mode=review_mode,
+            max_duration_secs=_clamp_int(
+                data.get("maxDurationSecs", data.get("max_duration_secs", 20)),
+                low=5, high=300, fallback=20,
+            ),
+            ready_timeout_secs=_clamp_int(
+                data.get("readyTimeoutSecs", data.get("ready_timeout_secs", 30)),
+                low=1, high=300, fallback=30,
+            ),
+            scenario_timeout_secs=_clamp_int(
+                data.get("scenarioTimeoutSecs", data.get("scenario_timeout_secs", 90)),
+                low=5, high=600, fallback=90,
+            ),
+            record_timeout_secs=_clamp_int(
+                data.get("recordTimeoutSecs", data.get("record_timeout_secs", data.get("timeoutSecs", data.get("timeout_secs", 180)))),
+                low=5, high=1800, fallback=180,
+            ),
+            vlm_timeout_secs=_clamp_int(
+                data.get("vlmTimeoutSecs", data.get("vlm_timeout_secs", 120)),
+                low=10, high=600, fallback=120,
+            ),
+            on_fail=on_fail,
+            block_on=block_on,
+            on_inconclusive=on_inconclusive,
+            min_p0_confidence=_clamp_float(
+                data.get("minP0Confidence", data.get("min_p0_confidence", 0.80)),
+                low=0.0, high=1.0, fallback=0.80,
+            ),
+            fail_fast_on_telemetry=bool(
+                data.get("failFastOnTelemetry", data.get("fail_fast_on_telemetry", True))
+            ),
+            ignore_console_patterns=ignore_patterns,
+            runner=runner,
+        )
+
+    def is_default(self) -> bool:
+        return self == UiVerifyPolicy()
+
+    def has_capture_target(self) -> bool:
+        actions = self.scenario.get("actions") if isinstance(self.scenario, dict) else None
+        return bool(
+            self.record_command.strip()
+            or self.base_url.strip()
+            or self.dev_server_command.strip()
+            or (isinstance(actions, list) and len(actions) > 0)
+        )
+
+    def effective_mode(self, user_cfg: dict[str, Any] | None = None) -> str:
+        env_raw = os.environ.get(ENV_HFLOW_UI_VERIFY)
+        if env_raw is not None and env_raw.strip():
+            norm = env_raw.strip().lower()
+            if norm in ("0", "false", "no", "off"):
+                return "off"
+            if norm in ("1", "true", "yes", "always"):
+                return "always"
+            if norm == "auto":
+                return "auto"
+        if self.enabled is False or self.mode == "off":
+            return "off"
+        if self.enabled is True or self.mode == "always":
+            return "always"
+        cfg = user_cfg if isinstance(user_cfg, dict) else ui_verify_config()
+        cfg_mode = str(cfg.get("mode", "auto") or "auto").strip().lower()
+        if cfg_mode in UI_VERIFY_MODES:
+            return cfg_mode
+        return "auto"
+
+    def to_dict(self) -> dict[str, Any]:
+        return asdict(self)
+
+
+@dataclass
+class UiVerifyGateResult:
+    """Read-only closeout gate evaluation for UI visual verification."""
+
+    state: str = "off"  # off | missing | stale | blocked | inconclusive | pass
+    blocked: bool = False
+    reason: str = ""
+    one_line: str = ""
+    run_id: str = ""
+    subject_sha: str = ""
+    head_sha: str = ""
+    verdict_id: str = ""
+    manifest_id: str = ""
+    decision: str = ""
+    reviewer: str = ""
+    review_mode: str = ""
+    p0_count: int = 0
+    p1_count: int = 0
+    video_path: str = ""
+    video_name: str = ""
+    video_size_bytes: int = 0
+    video_sha256: str = ""
+    duration_ms: int = 0
+    telemetry: dict[str, Any] = field(default_factory=dict)
+    findings: list[dict[str, Any]] = field(default_factory=list)
+
+    def to_dict(self) -> dict[str, Any]:
+        return asdict(self)
+
+
+@dataclass
 class ExecutionSpec:
     task_id: str
     project: str
@@ -495,6 +799,7 @@ class ExecutionSpec:
     complexity: str = "medium"
     risk_tier: str = "medium"
     verify_command: str = ""
+    ui_verify: UiVerifyPolicy = field(default_factory=UiVerifyPolicy)
     design_doc_path: str | None = None
     reference_repos: list[dict[str, Any]] = field(default_factory=list)
     qa_policy: QaPolicy = field(default_factory=QaPolicy)
@@ -558,6 +863,7 @@ class ExecutionSpec:
             complexity=complexity,
             risk_tier=qa.risk_tier,
             verify_command=str(raw.get("verifyCommand", raw.get("verify_command", ""))),
+            ui_verify=UiVerifyPolicy.from_dict(raw.get("uiVerify", raw.get("ui_verify"))),
             design_doc_path=raw.get("designDocPath", raw.get("design_doc_path")),
             reference_repos=list(raw.get("referenceRepos", raw.get("reference_repos", [])) or []),
             qa_policy=qa,
@@ -585,7 +891,10 @@ class ExecutionSpec:
         )
 
     def to_dict(self) -> dict[str, Any]:
-        return asdict(self)
+        data = asdict(self)
+        if self.ui_verify.is_default():
+            data.pop("ui_verify", None)
+        return data
 
 
 @dataclass
@@ -973,9 +1282,13 @@ class CloseoutResult:
     summary: str = ""
     plan_only: bool = False
     verified_sha: str | None = None
+    ui_verify: dict[str, Any] | None = None
 
     def to_dict(self) -> dict[str, Any]:
-        return asdict(self)
+        data = asdict(self)
+        if self.ui_verify is None:
+            data.pop("ui_verify", None)
+        return data
 
 
 @dataclass

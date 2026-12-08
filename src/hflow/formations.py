@@ -15,7 +15,7 @@ from threading import Lock, Thread, current_thread, main_thread
 import time
 from typing import Any, Protocol
 
-from . import memory as memory_module, model_stack, repo_rules, v1_driver, viz_auto
+from . import memory as memory_module, model_stack, repo_rules, ui_verify, v1_driver, viz_auto
 from .comms import EventComms
 from .contracts import (
     AuditVerdict, BoardTask, Briefing, DEFAULT_MAX_CONCURRENT_JOBS, EventEmitter,
@@ -178,6 +178,67 @@ def _strings(value: Any) -> list[str]:
     if isinstance(value, str):
         return [value] if value.strip() else []
     return [item for item in value if isinstance(item, str) and item.strip()] if isinstance(value, list) else []
+
+
+def _blocking_p0_feedback(result: Any) -> tuple[list[str], str]:
+    """Feedback for a single UI fix. Only blocking P0 findings are included."""
+    lines: list[str] = []
+    for item in list(getattr(result, "blocking_p0", None) or []):
+        text = ""
+        if isinstance(item, str):
+            text = item.strip()
+        elif isinstance(item, dict):
+            for key in ("summary", "message", "detail", "reason", "title"):
+                value = item.get(key)
+                if isinstance(value, str) and value.strip():
+                    text = value.strip()
+                    break
+            if not text:
+                text = json.dumps(item, ensure_ascii=False, sort_keys=True)
+        elif item is not None:
+            text = str(item).strip()
+        if text:
+            lines.append(text)
+    lines = list(dict.fromkeys(lines))
+    feedback = "\n".join(lines)
+    if not feedback:
+        feedback = str(getattr(result, "reason", "") or "").strip() or "UI verification reported a blocking P0"
+        lines = [feedback]
+    return lines, feedback
+
+
+def _ui_verify_gate(payload: dict[str, Any], *, blocked: bool | None = None) -> dict[str, Any]:
+    status = str(payload.get("status") or "")
+    decision = str(payload.get("decision") or "")
+    is_blocked = bool(payload.get("blocked")) if blocked is None else blocked
+    if is_blocked:
+        state = "blocked"
+    elif decision == "inconclusive" or status == "inconclusive":
+        state = "inconclusive"
+    elif decision == "pass" or status == "pass":
+        state = "pass"
+    elif status in ("not_run", "off"):
+        state = "off"
+    else:
+        state = status or "pass"
+    reason = str(payload.get("reason") or "")
+    summary = str(payload.get("summary") or "")
+    one_line = summary or reason
+    if not one_line and state != "off":
+        one_line = f"UI VERIFY {state.upper()} P0×{payload.get('p0_count', 0)} P1×{payload.get('p1_count', 0)}"
+    return {
+        "state": state,
+        "blocked": is_blocked,
+        "reason": reason,
+        "one_line": one_line,
+        "decision": decision,
+        "status": status,
+        "p0_count": payload.get("p0_count", 0),
+        "p1_count": payload.get("p1_count", 0),
+        "subject_sha": payload.get("subject_sha") or "",
+        "verdict_id": payload.get("verdict_id") or "",
+        "manifest_id": payload.get("manifest_id") or "",
+    }
 
 
 def _worker_error(result: dict[str, Any]) -> str:
@@ -495,7 +556,7 @@ class FormationOrchestrator:
         if mode == "decompose" or (mode == "race" and self.spec.subtasks):
             for raw in self.spec.subtasks:
                 checks.extend(_strings(raw.get("required_checks", raw.get("requiredChecks"))))
-        return {
+        preview = {
             "ok": True, "status": "planned", "dry_run": True, "mode": mode,
             "formation": mode, "resolved_mode": mode,
             "reason": reason, "base_sha": base_sha, "runners": pool, "candidate_runners": pool,
@@ -506,6 +567,9 @@ class FormationOrchestrator:
             "blockers": blockers,
             "matched_rules": [pack.pack_id for pack in self._repo_rules],
         }
+        if not self.spec.ui_verify.is_default():
+            preview["ui_verify"] = self.spec.ui_verify.to_dict()
+        return preview
 
     def _snapshot(self, work_dir: str, *, fallback: str = "", include_dirty: bool = True) -> str:
         if not _is_repository(work_dir):
@@ -1033,10 +1097,19 @@ class FormationOrchestrator:
             comparison = compare_verdicts(mainline, verdict).to_dict()
             self._event("verdict.compared", **comparison)
         passed = verdict.passed and verdict.verify_passed
-        return {
+        result = {
             "ok": passed, "passed": passed, "audit": verdict.to_dict(), "comparison": comparison,
             "verdict_path": str(path), "subject_sha": source.sha,
         }
+        policy = self.spec.ui_verify
+        if passed and (policy.has_capture_target() or policy.effective_mode() == "always"):
+            ui_payload = self._ui_verify_once(source)
+            if ui_payload is not None:
+                result["ui_verify"] = ui_payload
+                result["subject_sha"] = source.sha
+                if ui_payload.get("blocked") and policy.on_fail != "warn":
+                    result.update(ok=False, passed=False, reason="ui_verify_failed")
+        return result
 
     def _closeout_workspace(self, attempt: _Attempt) -> _Attempt:
         task = attempt.task
@@ -1051,6 +1124,139 @@ class FormationOrchestrator:
         # QA can generate files. Close out a clean worktree at the exact verified snapshot.
         directory, branch = self._worktree("verified", attempt.sha, task.work_dir)
         return replace(attempt, task=replace(task, work_dir=directory, branch=branch))
+
+    def _emit_ui_verify(self, attempt: _Attempt, result: Any) -> None:
+        subject = str(getattr(result, "subject_sha", "") or attempt.sha or "")
+        payload = {
+            "status": getattr(result, "status", ""),
+            "decision": getattr(result, "decision", ""),
+            "blocked": bool(getattr(result, "blocked", False)),
+            "reason": str(getattr(result, "reason", "") or ""),
+            "p0_count": int(getattr(result, "p0_count", 0) or 0),
+            "p1_count": int(getattr(result, "p1_count", 0) or 0),
+            "manifest_id": str(getattr(result, "manifest_id", "") or ""),
+            "verdict_id": str(getattr(result, "verdict_id", "") or ""),
+            "subject_sha": subject,
+        }
+        self._event(
+            "ui_verify.finished",
+            task_id=attempt.task.task_id or self.spec.task_id,
+            attempt_id=attempt.task.attempt_id,
+            **payload,
+        )
+        self._event(
+            "ui_verify_result",
+            task_id=attempt.task.task_id or self.spec.task_id,
+            attempt_id=attempt.task.attempt_id,
+            **payload,
+        )
+
+    def _invoke_ui_verify(self, attempt: _Attempt, spec: ExecutionSpec | None = None) -> Any:
+        run_dir = None
+        if self.ledger is not None and self.run_id:
+            run_dir = self.ledger.run_dir(self.run_id)
+        return ui_verify.run_ui_verification(
+            spec or self.spec,
+            work_dir=attempt.task.work_dir,
+            run_dir=run_dir,
+            base_sha=self.base_sha,
+            subject_sha=attempt.sha,
+            role=attempt.task.role,
+            memory=self.memory,
+            ledger=self.ledger,
+            run_id=self.run_id,
+            task_id=attempt.task.task_id or self.spec.task_id,
+            attempt_id=attempt.task.attempt_id,
+            resources=self.resources,
+        )
+
+    def _dispatch_ui_fix_once(self, attempt: _Attempt, defects: list[str], feedback: str) -> bool:
+        """One targeted worker fix. Does not escalate and does not loop."""
+        current = int(attempt.task.round_idx or 0)
+        if isinstance(attempt.handle, dict):
+            try:
+                current = max(current, int(attempt.handle.get("round") or 0))
+            except (TypeError, ValueError):
+                pass
+        round_idx = current + 1
+        attempt.task.round_idx = round_idx
+        attempt.task.defects = list(defects)
+        attempt.task.feedback_text = feedback
+        send_fix = getattr(self.executor, "send_fix", None)
+        if attempt.handle is not None and callable(send_fix):
+            claim = self._claim(attempt)
+            try:
+                handle = send_fix(attempt.handle, round_idx, list(defects), feedback)
+                if handle is False:
+                    attempt.error = "Could not dispatch a UI fix"
+                    return False
+                if handle is not None and handle is not True:
+                    attempt.handle = handle
+                self._worker_result(attempt, self.executor.wait_worker(attempt.handle))
+                if not attempt.error:
+                    attempt.sha = self._capture(attempt)
+                self._complete(attempt)
+                return not attempt.error
+            except (OSError, RuntimeError) as exc:
+                attempt.error = str(exc)
+                self._complete(attempt)
+                return False
+            finally:
+                self.ledger.release_claim(claim.claim_id)
+        if not callable(getattr(self.executor, "spawn_worker", None)):
+            return False
+        task = attempt.task
+        spawned = self._prepare(
+            f"{task.name}-ui-fix", task.runner, mode=self.mode or self.spec.formation or "solo",
+            base_sha=attempt.sha or task.base_sha or self.base_sha,
+            work_dir=task.work_dir, branch=task.branch, paths=task.paths,
+            task_id=task.task_id or self.spec.task_id, role=task.role or "worker",
+            objective=f"{self.spec.title}\n\n修复 UI 验证 P0：\n{feedback}",
+        )
+        spawned.task.round_idx = round_idx
+        spawned.task.defects = list(defects)
+        spawned.task.feedback_text = feedback
+        self._run_worker(spawned)
+        attempt.handle = spawned.handle
+        attempt.result = spawned.result
+        attempt.sha = spawned.sha or attempt.sha
+        attempt.error = spawned.error
+        attempt.task = spawned.task
+        return not attempt.error
+
+    def _ui_verify_once(self, attempt: _Attempt) -> dict[str, Any] | None:
+        """Post-QA UI verification. `not_run` is silent. `on_fail=once` repairs at most once."""
+        result = self._invoke_ui_verify(attempt)
+        if getattr(result, "status", "not_run") == "not_run":
+            return None
+        self._emit_ui_verify(attempt, result)
+        policy = self.spec.ui_verify
+        unit_failed = False
+        has_p0_failure = (
+            getattr(result, "decision", "") == "fail"
+            and bool(getattr(result, "blocking_p0", None))
+        )
+        if bool(getattr(result, "blocked", False)) and policy.on_fail == "once" and has_p0_failure:
+            defects, feedback = _blocking_p0_feedback(result)
+            fixed = self._dispatch_ui_fix_once(attempt, defects, feedback)
+            if fixed and str(self.spec.verify_command or "").strip():
+                verified = self._verify(attempt, self.spec.verify_command, check_id="ui_recheck")
+                unit_failed = verified.status not in ("pass", "not_run")
+            if fixed and not unit_failed:
+                recheck_spec = replace(self.spec, ui_verify=replace(policy, on_fail="block"))
+                recheck = self._invoke_ui_verify(attempt, recheck_spec)
+                if getattr(recheck, "status", "not_run") != "not_run":
+                    self._emit_ui_verify(attempt, recheck)
+                    result = recheck
+        if getattr(result, "status", "not_run") == "not_run":
+            return None
+        data = result.to_dict()
+        if unit_failed:
+            data["blocked"] = True
+            data["status"] = "fail"
+            data["decision"] = "fail"
+            data["reason"] = data.get("reason") or "unit_verify_failed"
+        return data
 
     def _qa_closeout(
         self, attempt: _Attempt, reviewers: list[str], *, included_tasks: list[str] | None = None,
@@ -1122,13 +1328,25 @@ class FormationOrchestrator:
         context.update(qa=qa, subject_sha=active.sha, passed=qa["passed"])
         if not qa["passed"] or active.error:
             return {**context, "ok": False, "passed": False, "reason": active.error or "qa_failed"}
+        ui_payload = self._ui_verify_once(active)
+        context["subject_sha"] = active.sha
+        ui_gate = None
+        if ui_payload is not None:
+            context["ui_verify"] = ui_payload
+            if ui_payload.get("blocked") and self.spec.ui_verify.on_fail != "warn":
+                return {
+                    **context, "ok": False, "passed": False, "reason": "ui_verify_failed",
+                    "ui_verify": ui_payload, "qa": qa, "subject_sha": active.sha,
+                }
+            warn = self.spec.ui_verify.on_fail == "warn"
+            ui_gate = _ui_verify_gate(ui_payload, blocked=False if warn else None)
         active = self._closeout_workspace(active)
         apply = self.spec.closeout_policy.mode in ("auto_merge", "open_pr")
         closeout = run_closeout(
             qa_spec, repo_path=self.repo, work_dir=active.task.work_dir, work_branch=active.task.branch,
             apply=apply, emitter=self._run_events, expected_verified_sha=active.sha or None,
             cleanup_terminals_fn=getattr(self.executor, "cleanup", None), comms=self.comms, run_id=self.run_id,
-            included_tasks=included_tasks,
+            included_tasks=included_tasks, ui_gate=ui_gate,
         )
         context.update(ok=closeout.ok, closeout=closeout.to_dict(), work_dir=active.task.work_dir, branch=active.task.branch)
         if not closeout.ok:

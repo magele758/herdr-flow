@@ -25,7 +25,9 @@ try:
 except ImportError:  # Python 3.10
     tomllib = None
 
-from .contracts import ExecutionSpec, hflow_home
+from .contracts import (
+    UI_VERIFY_BLOCK_ON, UI_VERIFY_MODES, UI_VERIFY_ON_FAIL, ExecutionSpec, UiVerifyPolicy, hflow_home,
+)
 
 VALID_RULE_STAGES: tuple[str, ...] = ("briefing", "verify", "qa", "closeout", "release")
 _RISK_ORDER = {tier: index for index, tier in enumerate(("", "trivial", "low", "medium", "high", "critical"))}
@@ -73,6 +75,7 @@ class RulePack:
     min_risk_tier: str = ""
     stages: dict[str, Any] = field(default_factory=dict)
     check_script: str = ""
+    ui_verify: dict[str, Any] = field(default_factory=dict)
 
     def to_dict(self) -> dict[str, Any]:
         d = asdict(self)
@@ -342,6 +345,39 @@ def _check_script(path: Path) -> Path:
     return path
 
 
+def _reject_ui_choice(data: dict[str, Any], keys: tuple[str, ...], allowed: tuple[str, ...], label: str) -> None:
+    allowed_set = set(allowed)
+    for key in keys:
+        if key not in data or data[key] is None:
+            continue
+        text = str(data[key]).strip().lower()
+        if text and text not in allowed_set:
+            raise ValueError(f"Unknown ui_verify {label}: {data[key]}")
+
+
+def _parse_pack_ui_verify(raw: dict[str, Any]) -> dict[str, Any]:
+    if "uiVerify" in raw:
+        data = raw.get("uiVerify")
+    elif "ui_verify" in raw:
+        data = raw.get("ui_verify")
+    else:
+        return {}
+    if data is None:
+        return {}
+    if isinstance(data, (bool, str)):
+        policy = UiVerifyPolicy.from_dict(data)
+        return {} if policy.is_default() else policy.to_dict()
+    if not isinstance(data, dict):
+        raise ValueError("ui_verify must be an object")
+    if not data:
+        return {}
+    _reject_ui_choice(data, ("mode",), UI_VERIFY_MODES, "mode")
+    _reject_ui_choice(data, ("on_fail", "onFail"), UI_VERIFY_ON_FAIL, "on_fail")
+    _reject_ui_choice(data, ("block_on", "blockOn", "severity"), UI_VERIFY_BLOCK_ON, "block_on")
+    policy = UiVerifyPolicy.from_dict(data)
+    return {} if policy.is_default() else policy.to_dict()
+
+
 def _load_rule_pack(root: Path, config: Path, pack_id: str, *, directory_pack: bool) -> RulePack:
     raw = json.loads(config.read_text(encoding="utf-8"))
     if not isinstance(raw, dict):
@@ -397,6 +433,7 @@ def _load_rule_pack(root: Path, config: Path, pack_id: str, *, directory_pack: b
         default_verify_command=_typed(raw, "default_verify_command", ""),
         extra_verify_commands=_strings(raw, "extra_verify_commands"), min_risk_tier=min_risk_tier,
         stages=stages, check_script=str(scripts[0]) if scripts else "",
+        ui_verify=_parse_pack_ui_verify(raw),
     )
 
 
@@ -478,9 +515,16 @@ def enrich_execution_spec(
     if minimum and _RISK_ORDER[minimum] > _RISK_ORDER.get(policy.risk_tier, _RISK_ORDER["medium"]):
         policy = replace(policy, risk_tier=minimum)
     additions = [item for pack in matched for item in (*pack.constraints, *pack.acceptance_criteria)]
+    ui_verify = spec.ui_verify
+    if ui_verify.is_default():
+        for pack in matched:
+            if pack.ui_verify:
+                ui_verify = UiVerifyPolicy.from_dict(pack.ui_verify)
+                break
     return replace(
         spec, verify_command=spec.verify_command if spec.verify_command.strip() else _default_verify(matched),
         criteria=list(dict.fromkeys([*spec.criteria, *additions])), qa_policy=policy,
+        ui_verify=ui_verify,
     ), matched
 
 
@@ -701,6 +745,7 @@ def init_rule_pack(
     config = {
         "pack_id": pack_id, "title": name, "enabled": True, "priority": 100,
         "match": {"repo_names": list(names)}, "constraints": [], "acceptance_criteria": [], "stages": {},
+        "ui_verify": {"mode": "auto"},
     }
     files = (
         ("RULES.md", f"# {name}\n\nDescribe repository-specific instructions here.\n", 0o600),

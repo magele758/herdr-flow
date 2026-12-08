@@ -1,0 +1,1083 @@
+"""Offline tests for UI task classification, capture, publish, and closeout gate."""
+
+from __future__ import annotations
+
+import io
+import json
+import os
+from pathlib import Path
+import signal
+import stat
+import subprocess
+import tempfile
+import unittest
+from types import SimpleNamespace
+from unittest.mock import MagicMock, patch
+
+from hflow.contracts import (
+    UI_TELEMETRY_SUMMARY_TYPE,
+    AuditVerdict,
+    ExecutionSpec,
+    UiVerifyPolicy,
+)
+from hflow import ui_review, ui_verify
+from hflow.ui_verify import (
+    UiCaptureResult,
+    UiVerifyGateResult,
+    capture_ui,
+    classify_ui_task,
+    closeout_gate,
+    format_ui_verify_block,
+    publish_ui_verify_bundle,
+    run_ui_verification,
+    waive_ui_verify,
+)
+
+
+def _proc(code: int | None = 0, output: bytes = b"", *, pid: int = 424242, timeout: bool = False) -> MagicMock:
+    proc = MagicMock()
+    proc.pid = pid
+    proc.returncode = code
+    proc.poll.return_value = None if timeout else 0
+    proc.wait.return_value = 0
+    if timeout:
+        proc.communicate.side_effect = subprocess.TimeoutExpired(cmd="ui", timeout=1)
+        proc.wait.side_effect = subprocess.TimeoutExpired(cmd="ui", timeout=2)
+    else:
+        proc.communicate.return_value = (output, b"")
+    proc.stdout = io.BytesIO(b"")
+    return proc
+
+
+class _Memory:
+    def __init__(self, *, fail_first_video: bool = False) -> None:
+        self.files: list[list[tuple[str, Path]]] = []
+        self.verdicts: list[AuditVerdict] = []
+        self.fail_first_video = fail_first_video
+
+    def publish_artifact(self, run_id, task_id, attempt_id, *, base_sha, subject_sha, files, actor=""):
+        del run_id, task_id, attempt_id, base_sha, subject_sha, actor
+        if self.fail_first_video and any(kind == "ui_video" for kind, _path in files):
+            self.fail_first_video = False
+            raise RuntimeError("Artifact exceeds 104857600 bytes")
+        self.files.append(list(files))
+        return SimpleNamespace(manifest_id="artifact-1")
+
+    def submit_verdict(self, verdict, *, actor=""):
+        del actor
+        self.verdicts.append(verdict)
+        return Path("verdict.json"), verdict
+
+
+class _Ledger:
+    def __init__(self, verdicts: list[AuditVerdict] | None = None, manifests: list[ArtifactManifest] | None = None) -> None:
+        self.verdicts = list(verdicts or [])
+        self.manifests = list(manifests or [])
+        self.verify_results: list[object] = []
+
+    def list_verdicts(self, run_id, *, subject_sha=None, kind=None):
+        rows = []
+        for verdict in self.verdicts:
+            if verdict.run_id != run_id:
+                continue
+            if kind is not None and verdict.kind != kind:
+                continue
+            if subject_sha is not None and verdict.subject_sha != subject_sha:
+                continue
+            rows.append(verdict)
+        return rows
+
+    def list_manifests(self, run_id, *, task_id=None):
+        del task_id
+        return [manifest for manifest in self.manifests if manifest.run_id == run_id]
+
+    def save_verify_result(self, run_id, task_id, attempt_id, result):
+        del run_id, task_id, attempt_id
+        self.verify_results.append(result)
+
+
+class ClassifyTests(unittest.TestCase):
+    def setUp(self) -> None:
+        ui_verify._PROBE_CACHE.clear()
+        ui_verify._FP_CACHE.clear()
+        self.tmp = tempfile.TemporaryDirectory(prefix="hflow-ui-cls-")
+        self.work = self.tmp.name
+
+    def tearDown(self) -> None:
+        self.tmp.cleanup()
+
+    def test_explicit_non_ui_paths_do_not_spawn(self) -> None:
+        spec = {
+            "title": "Add ledger helper",
+            "description": "persist rows in the store",
+            "paths": ["src/hflow/ledger.py"],
+        }
+        with patch("hflow.ui_verify.subprocess.run") as run, patch("hflow.ui_verify.subprocess.Popen") as popen:
+            decision = classify_ui_task(spec, work_dir=self.work)
+        self.assertFalse(decision.should_run)
+        self.assertEqual(decision.status, "not_run")
+        self.assertEqual(decision.reason, "paths_non_ui")
+        self.assertFalse(decision.is_ui_task)
+        run.assert_not_called()
+        popen.assert_not_called()
+
+    def test_build_guide_required_are_not_ui_words(self) -> None:
+        spec = {
+            "title": "build the required guide",
+            "description": "guide required for the build",
+            "paths": [],
+        }
+        decision = classify_ui_task(spec, work_dir=self.work, changed_files=["README.md"])
+        self.assertEqual(decision.reason, "non_ui")
+        self.assertFalse(decision.should_run)
+
+    def test_strong_file_paths_skip_git(self) -> None:
+        def boom(work_dir: str, base_sha: str) -> list[str]:
+            del work_dir, base_sha
+            raise AssertionError("git should not run")
+
+        cases = [
+            "src/hflow/viz_web.py",
+            "src/hflow/config_ui.py",
+            "web/index.html",
+            "src/Button.tsx",
+            "src/button.stories.ts",
+            "mods/hflow-graph/main.js",
+        ]
+        for path in cases:
+            with self.subTest(path=path):
+                decision = classify_ui_task(
+                    {"title": "touch files", "paths": [path]},
+                    work_dir=self.work,
+                    git_name_only=boom,
+                )
+                self.assertTrue(decision.should_run, path)
+                self.assertEqual(decision.reason, "path_strong")
+                self.assertIn(path, decision.matched_files)
+
+    def test_mods_docs_are_not_strong(self) -> None:
+        decision = classify_ui_task(
+            {"title": "notes", "paths": ["mods/hflow-graph/README.md"]},
+            work_dir=self.work,
+            changed_files=["src/App.tsx"],
+        )
+        self.assertEqual(decision.reason, "paths_non_ui")
+
+    def test_strong_text_runs_without_git(self) -> None:
+        def boom(work_dir: str, base_sha: str) -> list[str]:
+            del work_dir, base_sha
+            raise AssertionError("git should not run")
+
+        decision = classify_ui_task(
+            {"title": "Polish the React page", "description": "界面间距", "paths": ["src/hflow/ledger.py"]},
+            work_dir=self.work,
+            git_name_only=boom,
+        )
+        self.assertEqual(decision.reason, "text_strong")
+        self.assertTrue(decision.should_run)
+
+    def test_weak_path_confirmed_by_weak_text_without_subprocess(self) -> None:
+        with patch("hflow.ui_verify.subprocess.run") as run:
+            decision = classify_ui_task(
+                {"title": "调整按钮", "description": "", "paths": ["src/components/view.py"]},
+                work_dir=self.work,
+            )
+        self.assertEqual(decision.reason, "path_weak_confirmed")
+        self.assertTrue(decision.should_run)
+        run.assert_not_called()
+
+    def test_unconfirmed_weak_concrete_path_is_non_ui(self) -> None:
+        with patch("hflow.ui_verify.subprocess.run") as run:
+            decision = classify_ui_task(
+                {"title": "adjust parser", "paths": ["src/components/view.py"]},
+                work_dir=self.work,
+            )
+        self.assertEqual(decision.reason, "paths_non_ui")
+        run.assert_not_called()
+
+    def test_weak_diff_confirmed_by_package_fingerprint(self) -> None:
+        pkg = Path(self.work) / "package.json"
+        pkg.write_text(json.dumps({"dependencies": {"react": "18.0.0"}}), encoding="utf-8")
+        decision = classify_ui_task(
+            {"title": "update parser", "description": "no visual copy", "paths": []},
+            work_dir=self.work,
+            changed_files=["src/util.ts"],
+        )
+        self.assertEqual(decision.reason, "diff_weak_confirmed")
+        self.assertIn("fingerprint", decision.matched_signals)
+
+    def test_weak_diff_confirmed_by_weak_text(self) -> None:
+        decision = classify_ui_task(
+            {"title": "Tighten the dashboard layout", "paths": []},
+            work_dir=self.work,
+            changed_files=["src/util.ts"],
+        )
+        self.assertEqual(decision.reason, "diff_weak_confirmed")
+
+    def test_negative_text_vetoes_weak_but_not_strong_files(self) -> None:
+        pkg = Path(self.work) / "package.json"
+        pkg.write_text(json.dumps({"devDependencies": {"vite": "5.0.0"}}), encoding="utf-8")
+        weak = classify_ui_task(
+            {"title": "docs: button tweak", "description": "readme typo", "paths": []},
+            work_dir=self.work,
+            changed_files=["src/components/a.ts"],
+        )
+        strong = classify_ui_task(
+            {"title": "docs: typo", "paths": []},
+            work_dir=self.work,
+            changed_files=["src/App.tsx"],
+        )
+        self.assertEqual(weak.reason, "non_ui")
+        self.assertEqual(strong.reason, "diff_strong")
+
+    def test_git_callback_and_diff_unavailable(self) -> None:
+        seen: list[tuple[str, str]] = []
+
+        def names(work_dir: str, base_sha: str) -> list[str]:
+            seen.append((work_dir, base_sha))
+            return ["src/App.vue"]
+
+        decision = classify_ui_task(
+            {"title": "update", "paths": []},
+            work_dir=self.work,
+            base_sha="abc123",
+            git_name_only=names,
+        )
+        self.assertEqual(decision.reason, "diff_strong")
+        self.assertEqual(seen, [(self.work, "abc123")])
+        missing = classify_ui_task(
+            {"title": "update", "paths": []},
+            work_dir=self.work,
+            git_name_only=lambda _work, _sha: None,
+        )
+        self.assertEqual(missing.reason, "diff_unavailable")
+
+        def explode(work_dir: str, base_sha: str) -> list[str]:
+            del work_dir, base_sha
+            raise RuntimeError("git down")
+
+        exploded = classify_ui_task(
+            {"title": "update", "paths": []},
+            work_dir=self.work,
+            git_name_only=explode,
+        )
+        self.assertEqual(exploded.reason, "diff_unavailable")
+
+    def test_default_git_invokes_name_only_and_untracked(self) -> None:
+        completed = subprocess.CompletedProcess(args=[], returncode=0, stdout=b"src/app.py\0", stderr=b"")
+        with patch("hflow.ui_verify.subprocess.run", return_value=completed) as run:
+            decision = classify_ui_task(
+                {"title": "touch parser", "paths": []},
+                work_dir=self.work,
+                base_sha="",
+            )
+        self.assertEqual(decision.reason, "non_ui")
+        self.assertGreaterEqual(run.call_count, 2)
+        diff_argv = run.call_args_list[0].args[0]
+        other_argv = run.call_args_list[1].args[0]
+        self.assertEqual(diff_argv[:3], ["git", "-C", self.work])
+        self.assertIn("--name-only", diff_argv)
+        self.assertIn("-z", diff_argv)
+        self.assertIn("--diff-filter=ACMRTUXB", diff_argv)
+        self.assertIn("HEAD", diff_argv)
+        self.assertIn("ls-files", other_argv)
+        self.assertIn("--others", other_argv)
+
+    def test_changed_files_override_git_callback(self) -> None:
+        def boom(work_dir: str, base_sha: str) -> list[str]:
+            del work_dir, base_sha
+            raise AssertionError("callback should not run")
+
+        decision = classify_ui_task(
+            {"title": "update", "paths": []},
+            work_dir=self.work,
+            git_name_only=boom,
+            changed_files=["web/app.css"],
+        )
+        self.assertEqual(decision.reason, "diff_strong")
+
+    def test_directory_paths_fall_through_to_changed_files(self) -> None:
+        decision = classify_ui_task(
+            {"title": "update", "paths": ["src"]},
+            work_dir=self.work,
+            changed_files=["src/hflow/ledger.py"],
+        )
+        self.assertEqual(decision.reason, "non_ui")
+
+    def test_short_circuits(self) -> None:
+        def boom(work_dir: str, base_sha: str) -> list[str]:
+            del work_dir, base_sha
+            raise AssertionError("git should not run")
+
+        off = classify_ui_task(
+            {"title": "React page", "paths": ["a.tsx"], "ui_verify": {"mode": "off"}},
+            git_name_only=boom,
+        )
+        self.assertEqual(off.reason, "disabled")
+        explicit = classify_ui_task(
+            {"title": "backend", "paths": ["src/hflow/ledger.py"], "ui_verify": {"recordCommand": "echo hi"}},
+            git_name_only=boom,
+        )
+        self.assertEqual(explicit.reason, "explicit")
+        always = classify_ui_task(
+            {"title": "backend", "paths": ["src/hflow/ledger.py"], "ui_verify": {"mode": "always"}},
+            git_name_only=boom,
+        )
+        self.assertEqual(always.reason, "mode_always")
+        readonly = classify_ui_task(
+            {"title": "React page", "paths": ["a.tsx"], "dry_run": True},
+            role="implementer",
+            git_name_only=boom,
+        )
+        self.assertEqual(readonly.reason, "readonly")
+        auditor = classify_ui_task(
+            ExecutionSpec.from_dict({"title": "React page", "paths": ["a.tsx"]}),
+            role="Auditor",
+            git_name_only=boom,
+        )
+        self.assertEqual(auditor.reason, "readonly")
+        enabled = classify_ui_task(
+            {"title": "React page", "ui_verify": {"enabled": False, "mode": "auto"}},
+            git_name_only=boom,
+        )
+        self.assertEqual(enabled.reason, "explicit_off")
+        with patch.dict(os.environ, {"HFLOW_UI_VERIFY": "0"}):
+            env_off = classify_ui_task({"title": "React page", "paths": ["a.tsx"]}, git_name_only=boom)
+        self.assertEqual(env_off.reason, "disabled")
+        configured = classify_ui_task(
+            {"title": "React page", "paths": ["a.tsx"]},
+            user_cfg={"mode": "off"},
+            git_name_only=boom,
+        )
+        self.assertEqual(configured.reason, "disabled")
+        with patch.dict(os.environ, {"HFLOW_UI_VERIFY": "always"}):
+            forced = classify_ui_task(
+                {"title": "backend", "ui_verify": {"enabled": False}},
+                git_name_only=boom,
+            )
+        self.assertEqual(forced.reason, "mode_always")
+
+
+class CaptureTests(unittest.TestCase):
+    def setUp(self) -> None:
+        ui_verify._PROBE_CACHE.clear()
+        ui_verify._FP_CACHE.clear()
+        self.tmp = tempfile.TemporaryDirectory(prefix="hflow-ui-cap-")
+        self.out = Path(self.tmp.name)
+
+    def tearDown(self) -> None:
+        self.tmp.cleanup()
+
+    def test_mode_a_collects_media_and_redacts_output(self) -> None:
+        def popen(argv, **kwargs):
+            self.assertEqual(argv[:2], ["/bin/sh", "-c"])
+            self.assertTrue(kwargs["start_new_session"])
+            out = Path(kwargs["env"]["HFLOW_UI_VERIFY_DIR"])
+            self.assertEqual(stat.S_IMODE(out.stat().st_mode), 0o700)
+            (out / "recording.webm").write_bytes(b"webm")
+            (out / "keyframes").mkdir()
+            (out / "keyframes" / "01-initial.png").write_bytes(b"png")
+            (out / "telemetry.json").write_text(
+                json.dumps({"console_errors": [{"text": "Bearer abcdef token=supersecret"}]}),
+                encoding="utf-8",
+            )
+            synthetic_home = "/" + "Users/" + "someone"
+            return _proc(0, f"saw Bearer abcdef and {synthetic_home}/secret token=supersecret".encode("utf-8"))
+
+        policy = UiVerifyPolicy(record_command="record-ui", record_timeout_secs=30)
+        with patch("hflow.ui_verify.subprocess.Popen", side_effect=popen), \
+                patch("hflow.ui_verify.os.killpg") as killpg, \
+                patch("hflow.ui_verify.shutil.which", return_value=None):
+            result = capture_ui(policy, work_dir=self.out, output_dir=self.out / "run")
+        self.assertEqual(result.status, "captured")
+        self.assertEqual(result.mode_used, "mode_a")
+        self.assertEqual(result.runner_used, "custom")
+        self.assertTrue(result.video_path.endswith("recording.webm"))
+        self.assertEqual(len(result.keyframe_paths), 1)
+        self.assertNotIn("abcdef", result.output_tail)
+        self.assertNotIn("supersecret", result.output_tail)
+        self.assertNotIn("/" + "Users/" + "someone", result.output_tail)
+        self.assertNotIn("supersecret", json.dumps(result.telemetry))
+        self.assertEqual(result.postprocess_status, "skipped_unavailable")
+        self.assertEqual(result.postprocess_reason, "ffmpeg_missing")
+        killpg.assert_called()
+
+    def test_mode_a_exit_127_zero_media_and_failure(self) -> None:
+        def make(code: int, write: bool):
+            def popen(argv, **kwargs):
+                del argv
+                if write:
+                    Path(kwargs["env"]["HFLOW_UI_VERIFY_DIR"]).mkdir(exist_ok=True)
+                return _proc(code, b"missing")
+            return popen
+
+        policy = UiVerifyPolicy(record_command="missing-tool")
+        with patch("hflow.ui_verify.subprocess.Popen", side_effect=make(127, False)), \
+                patch("hflow.ui_verify.os.killpg"), \
+                patch("hflow.ui_verify.shutil.which", return_value=None):
+            missing = capture_ui(policy, output_dir=self.out / "m127")
+        self.assertEqual(missing.status, "skipped_unavailable")
+        self.assertEqual(missing.reason, "record_command_missing")
+
+        with patch("hflow.ui_verify.subprocess.Popen", side_effect=make(0, False)), \
+                patch("hflow.ui_verify.os.killpg"), \
+                patch("hflow.ui_verify.shutil.which", return_value=None):
+            empty = capture_ui(policy, output_dir=self.out / "empty")
+        self.assertEqual(empty.status, "capture_error")
+        self.assertEqual(empty.reason, "no_media")
+
+        with patch("hflow.ui_verify.subprocess.Popen", side_effect=make(1, False)), \
+                patch("hflow.ui_verify.os.killpg"), \
+                patch("hflow.ui_verify.shutil.which", return_value=None):
+            failed = capture_ui(policy, output_dir=self.out / "fail")
+        self.assertEqual(failed.status, "capture_error")
+        self.assertEqual(failed.reason, "command_failed")
+
+    def test_mode_a_timeout_kills_process_group_and_keeps_partial_media(self) -> None:
+        def popen(argv, **kwargs):
+            del argv
+            out = Path(kwargs["env"]["HFLOW_UI_VERIFY_DIR"])
+            (out / "recording.webm").write_bytes(b"partial")
+            return _proc(None, timeout=True, pid=515151)
+
+        policy = UiVerifyPolicy(record_command="slow-record")
+        with patch("hflow.ui_verify.subprocess.Popen", side_effect=popen), \
+                patch("hflow.ui_verify.os.killpg") as killpg, \
+                patch("hflow.ui_verify.shutil.which", return_value=None):
+            result = capture_ui(policy, output_dir=self.out / "slow")
+        self.assertEqual(result.status, "capture_error")
+        self.assertEqual(result.reason, "timeout")
+        self.assertTrue(result.partial)
+        self.assertTrue(result.video_path.endswith("recording.webm"))
+        signals = [call.args[1] for call in killpg.call_args_list if call.args and call.args[0] == 515151]
+        self.assertIn(signal.SIGTERM, signals)
+        self.assertIn(signal.SIGKILL, signals)
+
+    def test_symlink_and_oversize_media_are_rejected(self) -> None:
+        def popen(argv, **kwargs):
+            del argv
+            out = Path(kwargs["env"]["HFLOW_UI_VERIFY_DIR"])
+            outside = self.out / "outside.webm"
+            outside.write_bytes(b"x")
+            (out / "recording.webm").symlink_to(outside)
+            return _proc(0)
+
+        policy = UiVerifyPolicy(record_command="link")
+        with patch("hflow.ui_verify.subprocess.Popen", side_effect=popen), \
+                patch("hflow.ui_verify.os.killpg"), \
+                patch("hflow.ui_verify.shutil.which", return_value=None):
+            linked = capture_ui(policy, output_dir=self.out / "link")
+        self.assertEqual(linked.status, "capture_error")
+        self.assertEqual(linked.reason, "unsafe_output")
+
+        def write_big(argv, **kwargs):
+            del argv
+            Path(kwargs["env"]["HFLOW_UI_VERIFY_DIR"], "recording.mp4").write_bytes(b"12345")
+            return _proc(0)
+
+        with patch("hflow.ui_verify.subprocess.Popen", side_effect=write_big), \
+                patch("hflow.ui_verify.os.killpg"), \
+                patch("hflow.ui_verify.shutil.which", return_value=None), \
+                patch("hflow.ui_verify._MAX_MEDIA_BYTES", 4):
+            huge = capture_ui(policy, output_dir=self.out / "huge")
+        self.assertEqual(huge.status, "capture_error")
+        self.assertEqual(huge.reason, "unsafe_output")
+
+    def test_remote_and_forbidden_urls_do_not_spawn(self) -> None:
+        urls = [
+            "http://example.com",
+            "http://0.0.0.0:8080",
+            "javascript:alert(1)",
+            "file:///tmp/page.html",
+            "data:text/html,hi",
+        ]
+        for url in urls:
+            with self.subTest(url=url):
+                policy = UiVerifyPolicy(mode="always", base_url=url)
+                with patch("hflow.ui_verify.subprocess.Popen") as popen:
+                    result = capture_ui(policy, output_dir=self.out / "bad")
+                self.assertEqual(result.status, "capture_error")
+                self.assertEqual(result.reason, "bad_scenario")
+                popen.assert_not_called()
+
+    def test_localhost_is_not_rejected_as_remote(self) -> None:
+        policy = UiVerifyPolicy(base_url="http://localhost:9")
+        with patch("hflow.ui_verify.subprocess.Popen", return_value=_proc(1, b"Executable doesn't exist")), \
+                patch("hflow.ui_verify.os.killpg"):
+            result = capture_ui(policy, output_dir=self.out / "local")
+        self.assertNotEqual(result.reason, "bad_scenario")
+        self.assertEqual(result.status, "skipped_unavailable")
+        self.assertEqual(result.reason, "browser_unavailable")
+
+    def test_unknown_action_rejected_before_browser(self) -> None:
+        policy = UiVerifyPolicy(
+            base_url="http://127.0.0.1:9",
+            scenario={"actions": [{"op": "explode", "selector": "button"}]},
+        )
+        with patch("hflow.ui_verify.subprocess.Popen") as popen:
+            result = capture_ui(policy, output_dir=self.out / "bad-action")
+        self.assertEqual(result.reason, "bad_scenario")
+        popen.assert_not_called()
+
+    def test_browser_unavailable_does_not_start_dev_server(self) -> None:
+        argv_log: list[list[str]] = []
+
+        def popen(argv, **kwargs):
+            del kwargs
+            argv_log.append(list(argv))
+            return _proc(1, b"please run playwright install\nExecutable doesn't exist")
+
+        policy = UiVerifyPolicy(
+            base_url="http://127.0.0.1:9",
+            dev_server_command="npm run dev",
+        )
+        with patch("hflow.ui_verify.subprocess.Popen", side_effect=popen), \
+                patch("hflow.ui_verify.os.killpg"):
+            result = capture_ui(policy, output_dir=self.out / "nopw", work_dir=self.out)
+        self.assertEqual(result.status, "skipped_unavailable")
+        self.assertEqual(result.reason, "browser_unavailable")
+        self.assertTrue(argv_log)
+        self.assertFalse(any(argv[:2] == ["/bin/sh", "-c"] for argv in argv_log))
+
+    def test_mode_b_passes_actions_in_private_json_not_shell(self) -> None:
+        selector = "button'; rm -rf /"
+        seen: list[list[str]] = []
+
+        def popen(argv, **kwargs):
+            del kwargs
+            seen.append(list(argv))
+            proc = _proc(0, b"ok")
+            if argv and str(argv[-1]).endswith(".json"):
+                payload = json.loads(Path(argv[-1]).read_text(encoding="utf-8"))
+                self.assertEqual(payload["actions"][0]["selector"], selector)
+                script = Path(argv[-2]).read_text(encoding="utf-8")
+                self.assertNotIn(selector, script)
+                self.assertEqual(stat.S_IMODE(Path(argv[-1]).stat().st_mode), 0o600)
+                out = Path(payload["outputDir"])
+                (out / "recording.webm").write_bytes(b"webm")
+                (out / "telemetry.json").write_text(
+                    json.dumps({"console_errors": [], "pageerrors": [], "http_errors": []}),
+                    encoding="utf-8",
+                )
+            return proc
+
+        policy = UiVerifyPolicy(
+            base_url="http://127.0.0.1:9",
+            scenario={"actions": [{"op": "click", "selector": selector}]},
+        )
+        with patch("hflow.ui_verify.subprocess.Popen", side_effect=popen), \
+                patch("hflow.ui_verify.os.killpg"), \
+                patch("hflow.ui_verify._http_ready", return_value=True), \
+                patch("hflow.ui_verify.shutil.which", side_effect=lambda name: "/usr/bin/node" if name == "node" else None):
+            result = capture_ui(policy, output_dir=self.out / "b", work_dir=self.out)
+        self.assertEqual(result.status, "captured")
+        self.assertEqual(result.mode_used, "mode_b")
+        self.assertFalse(any(argv[:2] == ["/bin/sh", "-c"] and selector in " ".join(argv) for argv in seen))
+        self.assertTrue(any(str(arg).endswith("scenario.json") for argv in seen for arg in argv))
+
+    def test_dev_server_is_killed_and_ready_line_is_honored(self) -> None:
+        def popen(argv, **kwargs):
+            del kwargs
+            if argv[:2] == ["/bin/sh", "-c"]:
+                proc = _proc(None, pid=616161)
+                proc.poll.return_value = None
+                proc.stdout = io.BytesIO(b"HFLOW_UI_READY http://127.0.0.1:43123/ready\n")
+                proc.wait.return_value = 0
+                return proc
+            proc = _proc(0, b"ok")
+            if argv and str(argv[-1]).endswith(".json"):
+                payload = json.loads(Path(argv[-1]).read_text(encoding="utf-8"))
+                self.assertTrue(payload["baseUrl"].startswith("http://127.0.0.1:43123"))
+                out = Path(payload["outputDir"])
+                (out / "recording.mp4").write_bytes(b"mp4")
+            return proc
+
+        policy = UiVerifyPolicy(dev_server_command="npm run dev", ready_timeout_secs=2)
+        with patch("hflow.ui_verify.subprocess.Popen", side_effect=popen), \
+                patch("hflow.ui_verify.os.killpg") as killpg, \
+                patch("hflow.ui_verify.shutil.which", side_effect=lambda name: "/usr/bin/node" if name == "node" else None):
+            result = capture_ui(policy, output_dir=self.out / "dev", work_dir=self.out)
+        self.assertEqual(result.status, "captured")
+        self.assertTrue(any(call.args[:2] == (616161, signal.SIGTERM) for call in killpg.call_args_list))
+
+    def test_ffmpeg_transcode_keyframes_and_missing_tool(self) -> None:
+        commands: list[list[str]] = []
+
+        def which(name: str) -> str | None:
+            if name in ("ffmpeg", "ffprobe"):
+                return f"/usr/bin/{name}"
+            return None
+
+        def popen(argv, **kwargs):
+            commands.append(list(argv))
+            if argv[0] == "/bin/sh":
+                Path(kwargs["env"]["HFLOW_UI_VERIFY_DIR"], "recording.webm").write_bytes(b"webm")
+                return _proc(0, b"")
+            if str(argv[0]).endswith("ffprobe"):
+                payload = {"format": {"duration": "3.0"}, "streams": [{"codec_type": "video"}]}
+                return _proc(0, json.dumps(payload).encode())
+            dest = Path(argv[-1])
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            if "kf-%02d.png" in dest.name:
+                (dest.parent / "kf-01.png").write_bytes(b"a")
+                (dest.parent / "kf-02.png").write_bytes(b"b")
+            else:
+                dest.write_bytes(b"out")
+            return _proc(0, b"")
+
+        policy = UiVerifyPolicy(record_command="record", max_duration_secs=12)
+        with patch("hflow.ui_verify.shutil.which", side_effect=which), \
+                patch("hflow.ui_verify.subprocess.Popen", side_effect=popen), \
+                patch("hflow.ui_verify.os.killpg"):
+            result = capture_ui(policy, output_dir=self.out / "ff")
+        self.assertEqual(result.status, "captured")
+        self.assertEqual(result.postprocess_status, "captured")
+        self.assertTrue(result.video_path.endswith("review.mp4"))
+        self.assertGreaterEqual(len(result.keyframe_paths), 2)
+        self.assertTrue(result.contact_sheet_path.endswith("contact-sheet.png"))
+        self.assertEqual(result.duration_ms, 3000)
+        transcode = next(argv for argv in commands if "libx264" in argv)
+        self.assertIn("veryfast", transcode)
+        self.assertIn("28", transcode)
+        self.assertIn("yuv420p", transcode)
+        self.assertIn("+faststart", transcode)
+        self.assertIn("scale=-2:720:force_original_aspect_ratio=decrease", transcode)
+        self.assertIn("12", transcode)
+        self.assertTrue(any(argv[0].endswith("ffprobe") for argv in commands))
+
+    def test_ffmpeg_failure_keeps_original_capture(self) -> None:
+        def which(name: str) -> str | None:
+            if name in ("ffmpeg", "ffprobe"):
+                return f"/usr/bin/{name}"
+            return None
+
+        def popen(argv, **kwargs):
+            if argv[0] == "/bin/sh":
+                Path(kwargs["env"]["HFLOW_UI_VERIFY_DIR"], "recording.webm").write_bytes(b"webm")
+                return _proc(0, b"")
+            if str(argv[0]).endswith("ffprobe"):
+                return _proc(0, b'{"format":{"duration":"1.0"}}')
+            return _proc(1, b"ffmpeg failed")
+
+        policy = UiVerifyPolicy(record_command="record")
+        with patch("hflow.ui_verify.shutil.which", side_effect=which), \
+                patch("hflow.ui_verify.subprocess.Popen", side_effect=popen), \
+                patch("hflow.ui_verify.os.killpg"):
+            result = capture_ui(policy, output_dir=self.out / "ff-fail")
+        self.assertEqual(result.status, "captured")
+        self.assertTrue(result.video_path.endswith("recording.webm"))
+        self.assertEqual(result.postprocess_status, "capture_error")
+        self.assertEqual(result.postprocess_reason, "transcode_failed")
+
+    def test_decision_skip_and_internal_errors_do_not_raise(self) -> None:
+        skipped = capture_ui(
+            UiVerifyPolicy(record_command="echo"),
+            ui_verify.UiTaskDecision(should_run=False, reason="paths_non_ui"),
+        )
+        self.assertEqual(skipped.status, "not_run")
+        self.assertEqual(skipped.reason, "paths_non_ui")
+        synthetic_home = "/" + "Users/" + "someone"
+        with patch("hflow.ui_verify._prepare_output_dir", side_effect=RuntimeError(f"token=sekret {synthetic_home}/x")):
+            broken = capture_ui(UiVerifyPolicy(record_command="echo"), output_dir=self.out / "x")
+        self.assertEqual(broken.status, "capture_error")
+        self.assertEqual(broken.reason, "internal_error")
+        self.assertNotIn("sekret", broken.output_tail)
+        self.assertNotIn(synthetic_home, broken.output_tail)
+
+    def test_module_stays_stdlib_only(self) -> None:
+        source = Path("src/hflow/ui_verify.py").read_text(encoding="utf-8")
+        self.assertNotIn("import playwright", source)
+        self.assertNotIn("selftest", source)
+        self.assertNotIn('["timeout"', source)
+        self.assertNotIn("gtimeout", source)
+        self.assertNotIn("/usr/bin/timeout", source)
+
+
+class PublishAndRunTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self.tmp = tempfile.TemporaryDirectory(prefix="hflow-ui-pub-")
+        self.out = Path(self.tmp.name)
+
+    def tearDown(self) -> None:
+        self.tmp.cleanup()
+
+    def _capture(self) -> UiCaptureResult:
+        video = self.out / "recording.webm"
+        frame = self.out / "kf-01.png"
+        telemetry = self.out / "telemetry.json"
+        video.write_bytes(b"webm")
+        frame.write_bytes(b"png")
+        telemetry.write_text(json.dumps({"console_errors": [], "pageerrors": [], "http_errors": []}), encoding="utf-8")
+        return UiCaptureResult(
+            status="captured",
+            mode_used="mode_b",
+            runner_used="node",
+            video_path=str(video),
+            keyframe_paths=[str(frame)],
+            telemetry_path=str(telemetry),
+            telemetry={"console_errors": [], "pageerrors": [], "http_errors": []},
+            duration_ms=1500,
+        )
+
+    def test_publish_one_manifest_and_ui_visual_verdict(self) -> None:
+        review = ui_review.VlmReviewResult(
+            decision="fail",
+            summary="button clipped",
+            blocking_p0=[{"category": "clipped_or_unusable_control", "summary": "cut off", "severity": "P0"}],
+            advisory_p1=[{"category": "alignment_or_spacing_polish", "summary": "gap", "severity": "P1"}],
+            error_fingerprint="abc",
+        )
+        memory = _Memory()
+        published = publish_ui_verify_bundle(
+            memory,
+            run_id="run-1",
+            task_id="task-1",
+            attempt_id="att-1",
+            base_sha="base",
+            subject_sha="subject",
+            capture=self._capture(),
+            review=review,
+            scratch_dir=self.out,
+            reviewer_label="codex",
+        )
+        self.assertEqual(len(memory.files), 1)
+        kinds = [kind for kind, _path in memory.files[0]]
+        self.assertEqual(kinds.count("ui_video"), 1)
+        self.assertIn("ui_keyframe", kinds)
+        self.assertIn("ui_telemetry", kinds)
+        self.assertIn("ui_review", kinds)
+        self.assertIn("ui_result", kinds)
+        verdict = published["verdict"]
+        self.assertIsInstance(verdict, AuditVerdict)
+        self.assertEqual(verdict.kind, "ui_visual")
+        self.assertEqual(verdict.decision, "fail")
+        self.assertEqual(verdict.evidence_refs, ["artifact:artifact-1"])
+        self.assertEqual(verdict.findings[0]["type"], UI_TELEMETRY_SUMMARY_TYPE)
+        self.assertEqual(verdict.findings[0]["severity"], "info")
+        self.assertEqual(verdict.findings[1]["severity"], "P0")
+        self.assertEqual(verdict.findings[2]["severity"], "P1")
+        self.assertEqual(published["manifest_id"], "artifact-1")
+        self.assertEqual(published["verdict_id"], verdict.verdict_id)
+
+    def test_oversized_video_downgrades_to_keyframes(self) -> None:
+        review = ui_review.VlmReviewResult(decision="pass", summary="looks fine")
+        memory = _Memory()
+        capture = self._capture()
+        Path(capture.video_path).write_bytes(b"0123456789abcdef")
+        with patch("hflow.ui_verify._MAX_PUBLISH_BYTES", 8):
+            published = publish_ui_verify_bundle(
+                memory,
+                run_id="run-1",
+                task_id="task-1",
+                attempt_id="att-1",
+                base_sha="base",
+                subject_sha="subject",
+                capture=capture,
+                review=review,
+                scratch_dir=self.out,
+            )
+        kinds = [kind for kind, _path in memory.files[0]]
+        self.assertNotIn("ui_video", kinds)
+        self.assertIn("ui_keyframe", kinds)
+        self.assertEqual(published["verdict"].decision, "inconclusive")
+        self.assertEqual(published["verdict"].findings[0]["video_dropped"], "size")
+
+    def test_publish_retries_without_video_when_memory_rejects_size(self) -> None:
+        review = ui_review.VlmReviewResult(decision="fail", summary="broken")
+        memory = _Memory(fail_first_video=True)
+        published = publish_ui_verify_bundle(
+            memory,
+            run_id="run-1",
+            task_id="task-1",
+            attempt_id="att-1",
+            base_sha="base",
+            subject_sha="subject",
+            capture=self._capture(),
+            review=review,
+            scratch_dir=self.out,
+        )
+        self.assertEqual(len(memory.files), 1)
+        self.assertNotIn("ui_video", [kind for kind, _path in memory.files[0]])
+        self.assertEqual(published["verdict"].decision, "fail")
+
+    def test_run_blocks_from_policy_and_never_raises(self) -> None:
+        idle = run_ui_verification(
+            {"title": "Add ledger helper", "paths": ["src/hflow/ledger.py"], "ui_verify": {"mode": "auto"}},
+            changed_files=[],
+        )
+        self.assertEqual(idle.status, "not_run")
+        self.assertFalse(idle.blocked)
+
+        policy = UiVerifyPolicy(mode="always", required=True, base_url="http://127.0.0.1:9", block_on="p0")
+        capture = UiCaptureResult(status="captured", video_path=str(self.out / "v.webm"), telemetry={})
+        review = ui_review.VlmReviewResult(
+            decision="fail",
+            summary="blank",
+            blocking_p0=[{"severity": "P0", "category": "blank_screen", "summary": "blank"}],
+        )
+        with patch("hflow.ui_verify.capture_ui", return_value=capture), \
+                patch("hflow.ui_verify.ui_review.run_vlm_review", return_value=review):
+            blocked = run_ui_verification(policy, run_id="run-1")
+        self.assertEqual(blocked.decision, "fail")
+        self.assertTrue(blocked.blocked)
+        self.assertEqual(blocked.p0_count, 1)
+
+        warned = UiVerifyPolicy(mode="always", required=True, block_on="p0", on_fail="warn", base_url="http://127.0.0.1:9")
+        with patch("hflow.ui_verify.capture_ui", return_value=capture), \
+                patch("hflow.ui_verify.ui_review.run_vlm_review", return_value=review):
+            soft = run_ui_verification(warned)
+        self.assertFalse(soft.blocked)
+
+        never = UiVerifyPolicy(mode="always", required=True, block_on="never", base_url="http://127.0.0.1:9")
+        with patch("hflow.ui_verify.capture_ui", return_value=capture), \
+                patch("hflow.ui_verify.ui_review.run_vlm_review", return_value=review):
+            open_gate = run_ui_verification(never)
+        self.assertFalse(open_gate.blocked)
+
+        p1_only = ui_review.VlmReviewResult(
+            decision="fail",
+            summary="spacing",
+            advisory_p1=[{"severity": "P1", "category": "alignment_or_spacing_polish", "summary": "gap"}],
+        )
+        with patch("hflow.ui_verify.capture_ui", return_value=capture), \
+                patch("hflow.ui_verify.ui_review.run_vlm_review", return_value=p1_only):
+            p1 = run_ui_verification(policy)
+        self.assertFalse(p1.blocked)
+        p1_policy = UiVerifyPolicy(mode="always", required=True, block_on="p1", base_url="http://127.0.0.1:9")
+        with patch("hflow.ui_verify.capture_ui", return_value=capture), \
+                patch("hflow.ui_verify.ui_review.run_vlm_review", return_value=p1_only):
+            p1_block = run_ui_verification(p1_policy)
+        self.assertTrue(p1_block.blocked)
+
+        with patch("hflow.ui_verify.capture_ui", side_effect=RuntimeError("token=sekret")), \
+                patch("hflow.ui_verify.ui_review.run_vlm_review") as review_mock:
+            exploded = run_ui_verification(policy)
+        self.assertEqual(exploded.status, "capture_error")
+        self.assertNotIn("sekret", exploded.capture["output_tail"])
+        review_mock.assert_not_called()
+
+        with patch("hflow.ui_verify.capture_ui", return_value=capture), \
+                patch("hflow.ui_verify.ui_review.run_vlm_review", side_effect=RuntimeError("vlm down")):
+            review_down = run_ui_verification(policy)
+        self.assertEqual(review_down.decision, "inconclusive")
+        self.assertIn("vlm down", review_down.summary)
+
+        memory = _Memory()
+        with patch("hflow.ui_verify.capture_ui", return_value=self._capture()), \
+                patch("hflow.ui_verify.ui_review.run_vlm_review") as skipped:
+            recorded = run_ui_verification(
+                UiVerifyPolicy(mode="always", base_url="http://127.0.0.1:9"),
+                memory=memory,
+                run_id="run-9",
+                task_id="task-9",
+                attempt_id="att-9",
+                subject_sha="sha",
+                skip_review=True,
+                run_dir=self.out,
+            )
+        skipped.assert_not_called()
+        self.assertEqual(recorded.decision, "pass")
+        self.assertFalse(recorded.blocked)
+        self.assertEqual(recorded.manifest_id, "artifact-1")
+        self.assertEqual(memory.verdicts[0].kind, "ui_visual")
+
+
+class GateTests(unittest.TestCase):
+    def _verdict(self, **overrides: object) -> AuditVerdict:
+        data: dict[str, object] = {
+            "passed": True,
+            "verify_passed": True,
+            "auditor_runner": "codex",
+            "summary": "UI visual",
+            "kind": "ui_visual",
+            "decision": "pass",
+            "run_id": "run-1",
+            "subject_sha": "abc123456789",
+            "findings": [{"type": UI_TELEMETRY_SUMMARY_TYPE, "severity": "info", "duration_ms": 38000, "console_errors": 0, "page_errors": 0, "failed_requests": 0, "http_5xx": 0}],
+        }
+        data.update(overrides)
+        return AuditVerdict(**data)  # type: ignore[arg-type]
+
+    def test_closeout_states(self) -> None:
+        ledger = _Ledger()
+        off = closeout_gate(ledger, "run-1", cfg={"mode": "off"}, changed_paths=["src/App.tsx"])
+        self.assertEqual(off.state, "off")
+        self.assertFalse(off.blocked)
+
+        auto_idle = closeout_gate(ledger, "run-1", cfg={"mode": "auto"}, changed_paths=["src/hflow/ledger.py"])
+        self.assertEqual(auto_idle.state, "off")
+        self.assertFalse(auto_idle.blocked)
+
+        advisory = closeout_gate(
+            ledger,
+            "run-1",
+            cfg={"mode": "auto"},
+            changed_paths=["src/App.tsx"],
+            policy=UiVerifyPolicy(mode="auto", required=False),
+        )
+        self.assertEqual(advisory.state, "off")
+        self.assertFalse(advisory.blocked)
+
+        missing = closeout_gate(
+            ledger,
+            "run-1",
+            head_sha="abc123456789",
+            cfg={"mode": "auto", "block_on": "p0"},
+            changed_paths=["src/App.tsx"],
+            policy=UiVerifyPolicy(mode="auto", required=True, block_on="p0"),
+        )
+        self.assertEqual(missing.state, "missing")
+        self.assertTrue(missing.blocked)
+
+        always_missing = closeout_gate(ledger, "run-1", cfg={"mode": "always"})
+        self.assertEqual(always_missing.state, "missing")
+        self.assertTrue(always_missing.blocked)
+
+        fresh = self._verdict()
+        passed = closeout_gate(_Ledger([fresh]), "run-1", head_sha="abc123456789", cfg={"mode": "auto"})
+        self.assertEqual(passed.state, "pass")
+        self.assertFalse(passed.blocked)
+        self.assertEqual(passed.subject_sha, "abc123456789")
+
+        stale = closeout_gate(_Ledger([fresh]), "run-1", head_sha="fff999", cfg={"mode": "auto"})
+        self.assertEqual(stale.state, "stale")
+        self.assertTrue(stale.blocked)
+
+        blocked_verdict = self._verdict(
+            passed=False,
+            decision="fail",
+            findings=[
+                {"type": UI_TELEMETRY_SUMMARY_TYPE, "severity": "info"},
+                {"severity": "P0", "summary": "clipped", "frame": "kf-003", "t_ms": 12400},
+                {"severity": "P1", "summary": "contrast"},
+            ],
+        )
+        blocked = closeout_gate(_Ledger([blocked_verdict]), "run-1", head_sha="abc123456789", cfg={"mode": "always", "block_on": "p0"})
+        self.assertEqual(blocked.state, "blocked")
+        self.assertTrue(blocked.blocked)
+        self.assertEqual(blocked.p0_count, 1)
+        self.assertEqual(blocked.p1_count, 1)
+
+        p1_only = self._verdict(
+            passed=False,
+            decision="fail",
+            findings=[
+                {"type": UI_TELEMETRY_SUMMARY_TYPE, "severity": "info"},
+                {"severity": "P1", "summary": "spacing"},
+            ],
+        )
+        shown = closeout_gate(_Ledger([p1_only]), "run-1", head_sha="abc123456789", cfg={"block_on": "p0", "mode": "always"})
+        self.assertEqual(shown.state, "pass")
+        self.assertFalse(shown.blocked)
+        strict = closeout_gate(
+            _Ledger([p1_only]),
+            "run-1",
+            head_sha="abc123456789",
+            cfg={"mode": "always"},
+            policy=UiVerifyPolicy(mode="always", block_on="p1"),
+        )
+        self.assertEqual(strict.state, "blocked")
+        self.assertTrue(strict.blocked)
+
+        inconclusive = self._verdict(passed=False, decision="inconclusive")
+        hard = closeout_gate(_Ledger([inconclusive]), "run-1", head_sha="abc123456789", cfg={"mode": "always", "block_on": "p0"})
+        self.assertEqual(hard.state, "inconclusive")
+        self.assertTrue(hard.blocked)
+        soft = closeout_gate(
+            _Ledger([inconclusive]),
+            "run-1",
+            head_sha="abc123456789",
+            policy=UiVerifyPolicy(mode="always", block_on="never"),
+            cfg={"mode": "always"},
+        )
+        self.assertEqual(soft.state, "inconclusive")
+        self.assertFalse(soft.blocked)
+
+    def test_waive_submits_human_pass_and_gate_accepts_it(self) -> None:
+        prior = self._verdict(
+            passed=False,
+            decision="fail",
+            evidence_refs=["artifact:artifact-9"],
+            findings=[
+                {"type": UI_TELEMETRY_SUMMARY_TYPE, "severity": "info"},
+                {"severity": "P0", "summary": "clipped"},
+            ],
+        )
+        ledger = _Ledger([prior])
+        memory = _Memory()
+        waived = waive_ui_verify(memory, ledger, run_id="run-1", reason="accepted for launch", subject_sha="abc123456789")
+        self.assertEqual(waived.auditor_runner, "human")
+        self.assertEqual(waived.kind, "ui_visual")
+        self.assertEqual(waived.decision, "pass")
+        self.assertTrue(waived.summary.startswith("waived:"))
+        self.assertEqual(waived.findings[0]["type"], UI_TELEMETRY_SUMMARY_TYPE)
+        self.assertTrue(any(ref.startswith("verdict:") for ref in waived.evidence_refs))
+        self.assertIn("artifact:artifact-9", waived.evidence_refs)
+        ledger.verdicts.append(waived)
+        gate = closeout_gate(ledger, "run-1", head_sha="abc123456789", cfg={"mode": "always", "block_on": "p0"})
+        self.assertEqual(gate.state, "pass")
+        self.assertFalse(gate.blocked)
+        self.assertEqual(gate.reason, "waived")
+
+    def test_format_block(self) -> None:
+        self.assertEqual(format_ui_verify_block(UiVerifyGateResult(state="off")), "")
+        quiet = format_ui_verify_block({"state": "off", "run_id": "run-1"}, color=True)
+        self.assertEqual(quiet, "")
+        passed = closeout_gate(
+            _Ledger([self._verdict()]),
+            "run-1",
+            head_sha="abc123456789",
+            cfg={"mode": "always"},
+        )
+        passed.video_name = "capture.webm"
+        text = format_ui_verify_block(passed, run_id="run-1")
+        self.assertIn("PASS", text)
+        self.assertIn("P0×0", text)
+        self.assertIn("capture.webm", text)
+        self.assertIn("hflow ui-verify show --run run-1", text)
+        with patch.dict(os.environ, {"NO_COLOR": ""}, clear=False):
+            os.environ.pop("NO_COLOR", None)
+            colored = format_ui_verify_block(passed, run_id="run-1", color=True)
+        self.assertIn("\033[32m", colored)
+        with patch.dict(os.environ, {"NO_COLOR": "1"}):
+            plain = format_ui_verify_block(passed, run_id="run-1", color=True)
+        self.assertNotIn("\033[", plain)
+
+        blocked = UiVerifyGateResult(
+            state="blocked",
+            blocked=True,
+            run_id="run-1",
+            subject_sha="abc123456789",
+            head_sha="abc123456789",
+            p0_count=1,
+            p1_count=1,
+            reviewer="codex",
+            review_mode="hybrid",
+            video_path=str(Path.home() / "runs" / "capture.webm"),
+            video_name="capture.webm",
+            video_size_bytes=4_200_000,
+            video_sha256="9be1c0abcdef",
+            duration_ms=38000,
+            telemetry={"console_errors": 0, "page_errors": 0, "failed_requests": 1, "http_5xx": 0},
+            findings=[
+                {"type": UI_TELEMETRY_SUMMARY_TYPE, "severity": "info"},
+                {"severity": "P0", "summary": "button clipped", "frame": "kf-003", "t_ms": 12400},
+            ],
+        )
+        block = format_ui_verify_block(blocked, run_id="run-1")
+        self.assertIn("BLOCKED", block)
+        self.assertIn("P0×1", block)
+        self.assertIn("button clipped", block)
+        self.assertIn("kf-003", block)
+        self.assertNotIn(str(Path.home()), block)
+        self.assertIn("~", block)
+        missing = format_ui_verify_block(UiVerifyGateResult(state="missing", blocked=True, run_id="run-1"), run_id="run-1")
+        self.assertIn("MISSING", missing)
+        stale = format_ui_verify_block(UiVerifyGateResult(state="stale", blocked=True, run_id="run-1"))
+        self.assertIn("STALE", stale)
+        inconclusive = format_ui_verify_block(UiVerifyGateResult(state="inconclusive", blocked=True, run_id="run-1"), run_id="run-1")
+        self.assertIn("INCONCLUSIVE", inconclusive)
+
+
+if __name__ == "__main__":
+    unittest.main()

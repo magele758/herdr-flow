@@ -30,6 +30,8 @@ MODULES = (
     "resources",
     "fleet",
     "qa_closeout",
+    "ui_review",
+    "ui_verify",
     "graph",
     "viz_auto",
     "viz_tui",

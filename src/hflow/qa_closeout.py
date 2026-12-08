@@ -406,6 +406,47 @@ def _safe_temp_dir(path: Path, repo: Path, work: Path) -> bool:
     )
 
 
+def _coerce_ui_gate(ui_gate: Any) -> dict[str, Any] | None:
+    if ui_gate is None:
+        return None
+    if isinstance(ui_gate, dict):
+        return dict(ui_gate)
+    to_dict = getattr(ui_gate, "to_dict", None)
+    if not callable(to_dict):
+        return None
+    data = to_dict()
+    return dict(data) if isinstance(data, dict) else None
+
+
+def _ui_gate_open(gate: dict[str, Any] | None) -> bool:
+    if not gate:
+        return False
+    return str(gate.get("state", "")).strip().lower() != "off"
+
+
+def _closeout_digest_material(spec: ExecutionSpec) -> str:
+    """Hash input for Verify-Digest. Default specs stay `verify_command` only."""
+    command = spec.verify_command
+    policy = getattr(spec, "ui_verify", None)
+    if policy is None:
+        return command
+    record = str(getattr(policy, "record_command", "") or "").strip()
+    base_url = str(getattr(policy, "base_url", "") or "").strip()
+    if not record and not base_url:
+        return command
+    mode = str(getattr(policy, "mode", "auto") or "auto")
+    effective = getattr(policy, "effective_mode", None)
+    if callable(effective):
+        try:
+            mode = str(effective() or mode)
+        except Exception:
+            pass
+    if mode.strip().lower() == "off":
+        return command
+    ui_target = "\0".join(part for part in (record, base_url) if part)
+    return f"{command}\0{ui_target}"
+
+
 def run_closeout(
     spec: ExecutionSpec, *, repo_path: str, work_dir: str | None = None,
     work_branch: str | None = None, target_branch: str | None = None,
@@ -413,7 +454,7 @@ def run_closeout(
     run_cmd=None, emitter: EventEmitter | None = None,
     apply: bool = True, allowed_paths: list[str] | None = None,
     expected_verified_sha: str | None = None, comms: Any = None, run_id: str = "",
-    included_tasks: list[str] | None = None,
+    included_tasks: list[str] | None = None, ui_gate: Any = None,
 ) -> CloseoutResult:
     """Plan or apply closeout, optionally restricting changes to declared paths."""
     emitter = emitter if emitter is not None else EventEmitter()
@@ -552,13 +593,22 @@ def run_closeout(
             )
         except ValueError as exc:
             raise RuntimeError(f"Repository rules: {exc}") from exc
+        gate = _coerce_ui_gate(ui_gate)
+        if _ui_gate_open(gate):
+            result.ui_verify = gate
         if apply and (rule_report.blocked or not rule_report.passed):
             raise RuntimeError(rule_report.summary or "Blocked by repository rules")
+        if apply and _ui_gate_open(gate) and gate.get("blocked") is True:
+            raise RuntimeError(str(gate.get("reason") or "").strip() or "UI verification blocked closeout")
 
         if not apply:
             if rule_report.matched_packs:
                 notes.append(f"Repository rules: {rule_report.summary}")
                 notes.extend(warning for item in rule_report.results for warning in item.warnings)
+            if _ui_gate_open(gate):
+                one_line = str(gate.get("one_line") or "").strip()
+                if one_line:
+                    notes.append(one_line)
             notes.append(f"Verified HEAD {head} on {result.work_branch}")
             notes.append(f"Target {result.target_branch} at {target_sha}")
             notes.append("Stage and commit " + ", ".join(map(repr, dirty)) if dirty else "Use existing commit")
@@ -600,7 +650,7 @@ def run_closeout(
                 subject = conventional[2] if conventional else title
                 scope = re.sub(r"[^\w./-]+", "-", spec.project).strip("-") or "project"
                 digest = getattr(spec, "verify_digest", None) or hashlib.sha256(
-                    spec.verify_command.encode("utf-8")
+                    _closeout_digest_material(spec).encode("utf-8")
                 ).hexdigest()
                 trailers = (f"Task-ID: {' '.join(spec.task_id.split())}\n"
                             f"Formation: {spec.formation}\nVerify-Digest: {digest}")
