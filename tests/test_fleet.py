@@ -432,6 +432,17 @@ class PerMachineConcurrencyTests(unittest.TestCase):
         self.assertEqual(cfg.machine_concurrency.get("local"), 6)
         self.assertEqual(cfg.machine_concurrency.get("GPU-NODE"), 4)
 
+    def test_default_max_concurrent_jobs_is_sixteen(self):
+        from hflow.contracts import DEFAULT_MAX_CONCURRENT_JOBS, FleetConfig
+
+        self.assertEqual(DEFAULT_MAX_CONCURRENT_JOBS, 16)
+        env = {key: value for key, value in os.environ.items() if key != "HFLOW_MAX_CONCURRENT_JOBS"}
+        with tempfile.TemporaryDirectory() as home:
+            env["HFLOW_HOME"] = home
+            with patch.dict(os.environ, env, clear=True):
+                cfg = FleetConfig.from_dict({})
+        self.assertEqual(cfg.default_max_concurrent, 16)
+
 
 if __name__ == "__main__":
     unittest.main()

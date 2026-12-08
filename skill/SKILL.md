@@ -67,7 +67,7 @@ description: >-
 hflow race --spec-file race.json
 ```
 
-在 spec 写 `hypotheses`、`criteria` 和候选 `runners`。从同一基线启动异构候选，各写各自的 worktree。全部候选跑同一硬验收，先剔除失败项，再按共同标准核对差异、风险和代价；留下 `Best` 和淘汰理由，按需冻结获胜 SHA 再审计。
+在 spec 写 `hypotheses`、`criteria` 和候选 `runners`。从同一基线启动异构候选，各写各自的 worktree。未指定时默认 3 路异构候选；显式给出 `hypotheses` 或 `runners` 时按其数量扩展到 **2–16** 路候选。全部候选跑同一硬验收，先剔除失败项，再按共同标准核对差异、风险和代价；留下 `Best` 和淘汰理由，按需冻结获胜 SHA 再审计。
 
 ### Relay：跨会话接力
 
@@ -92,7 +92,7 @@ hflow pair --spec-file pair.json
 hflow decompose --spec-file decompose.json
 ```
 
-主控先落盘可编译契约桩，跑通基线检查，再把独立任务、依赖和允许写路径落实到 `subtasks` 和 DAG 任务板。按依赖放行就绪任务，最多 **16 路** 并发，写范围冲突则串行或隔离。Worker 查看 `hflow board show` 并登记产物。主控核验路径和接口、整合产物并跑全量验收。
+主控先落盘可编译契约桩，跑通基线检查，再把独立任务、依赖和允许写路径落实到 `subtasks` 和 DAG 任务板。按依赖放行就绪任务，最多 **16 路** 并发，写范围冲突则串行或隔离。主控应按真实模块/子问题粒度拆分：互相独立时每个 Wave 拆 **4–16** 个并行分片，不要因为某档位只列了 3 个槽位名就人为停在 3 片；高吞吐槽位（`cursor-mid`、`grok`、`cursor-sonnet`、`codex`、`agy`、`omp`）可在同一 Wave 内被多个分片并发复用。Worker 查看 `hflow board show` 并登记产物。主控核验路径和接口、整合产物并跑全量验收。
 
 ### Audit：冻结 SHA 独立盲审
 
@@ -121,6 +121,8 @@ hflow closeout --run "$R" --apply
 | 高难攻坚 | `codex`、`claude`、`agy`、`cursor-high` | 核心状态机、架构设计、疑难故障及高风险审计 |
 | 中坚主力 | `mid`（`cursor-mid` / `grok`）、`cursor-sonnet` | 独立 Feature、集成接线、一般 Review |
 | 轻量快跑 | `omp`、`omp-glm`、`cursor-low`、`cursor-glm` | 单测、文档、样板与胶水层 |
+
+档位列出的槽位名只是候选池，不是并发上限：`decompose` 单 Wave 可拆 **4–16** 个并行分片，同一高吞吐槽位（`cursor-mid`、`grok`、`cursor-sonnet`、`codex`、`agy`、`omp`）可被多个分片并发复用，不要人为封顶 3 片。
 
 逻辑槽位到具体模型 ID 的实时映射以本机自适应模型栈为准，不在文档中硬编码模型版本号：
 

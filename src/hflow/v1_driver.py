@@ -213,7 +213,11 @@ CLI_FLAG_PROBES: dict[str, tuple[str, ...]] = {
 # One hflow spawn batch. The herdr-flow skill uses the same ceiling.
 MAX_CONCURRENT_JOBS = 16
 # Cap simultaneous hc run startup calls to prevent CPU/socket stampede on large batches.
-MAX_PARALLEL_LAUNCHES = 8
+MAX_PARALLEL_LAUNCHES = 16
+# auto view stays in split panes through this many workers, then switches to tabs.
+MAX_AUTO_SPLIT_WORKERS = 8
+# Split panes stack this many rows before opening the next column to the right.
+SPLIT_COLUMN_ROWS = 4
 
 ANSI_STRIP_RE = re.compile(r"\x1b\[[0-9;?]*[a-zA-Z~]|\x1b\][^\x07]*\x07")
 
@@ -1517,21 +1521,36 @@ def place_worker_windows(
     state["caller_pane"] = caller_loc["pane_id"]
 
     if view == "split":
-        prev_pane = caller_loc["pane_id"]
-        if is_retry:
-            # Anchor below the last remaining live worker pane if one exists in caller tab
-            live_panes = [
-                ow["pane_id"]
-                for ow in state["workers"]
-                if ow not in target_workers
+        # Track live panes per column (each column holds at most SPLIT_COLUMN_ROWS panes)
+        # so retrying a worker from column 0 of a 4+4 grid refills column 0 (4+4)
+        # rather than overflowing column 1 into a 5th row (3+5).
+        columns: dict[int, list[str]] = {}
+        fallback_idx = 0
+        for ow in state["workers"]:
+            if (
+                ow not in target_workers
                 and ow.get("pane_id")
                 and pane_exists_in_ls(ls_data, ow["pane_id"])
-            ]
-            if live_panes:
-                prev_pane = live_panes[-1]
-        for idx, w in enumerate(target_workers):
-            place = "right" if (idx == 0 and prev_pane == caller_loc["pane_id"]) else "down"
-            herdr_app_do("pane.focus", {"pane": prev_pane})
+            ):
+                col = ow.get("split_col")
+                if not isinstance(col, int) or col < 0:
+                    col = fallback_idx // SPLIT_COLUMN_ROWS
+                fallback_idx += 1
+                columns.setdefault(col, []).append(ow["pane_id"])
+        for w in target_workers:
+            open_col = next(
+                (c for c in sorted(columns) if 0 < len(columns[c]) < SPLIT_COLUMN_ROWS),
+                None,
+            )
+            if open_col is None:
+                col_idx = (max(columns) + 1) if columns else 0
+                anchor = caller_loc["pane_id"]
+                place = "right"
+            else:
+                col_idx = open_col
+                anchor = columns[col_idx][-1]
+                place = "down"
+            herdr_app_do("pane.focus", {"pane": anchor})
             ok, res = keep_terminal_with_retry(w["tid"], place)
             if not ok:
                 print(f"[hflow] 警告: 分屏放置 {w['name']} 失败: {res}", file=sys.stderr)
@@ -1543,10 +1562,11 @@ def place_worker_windows(
             w["pane_id"] = pane_id
             w["tab_id"] = caller_loc["tab_id"]
             if pane_id:
+                w["split_col"] = col_idx
                 herdr_app_do(
                     "pane.rename", {"pane": pane_id, "name": f"[{w['runner']}] {w['name']}"}
                 )
-                prev_pane = pane_id
+                columns.setdefault(col_idx, []).append(pane_id)
         herdr_app_do("pane.focus", {"pane": caller_loc["pane_id"]})
 
     elif view == "tabs":
@@ -2598,7 +2618,7 @@ def cmd_spawn(args) -> int:
 
     view = args.view
     if view == "auto":
-        view = "split" if len(jobs) <= 3 else "tabs"
+        view = "split" if len(jobs) <= MAX_AUTO_SPLIT_WORKERS else "tabs"
 
     if isolation == "worktree":
         for j in jobs:
@@ -3174,7 +3194,7 @@ def register_v1_subcommands(sub, *, include_status: bool = True, include_wait: b
         "--view",
         choices=["auto", "split", "tabs", "hidden"],
         default="auto",
-        help="视图模式：auto(<=3分屏, >=4多Tab), split, tabs, hidden",
+        help="视图模式：auto(<=8分屏, >=9多Tab), split, tabs, hidden",
     )
     sp_spawn.add_argument("--copy-dirty", action="store_true", help="worktree 模式下把主工作区草稿改动带入各 worktree")
     sp_spawn.add_argument("--no-auto-trust", action="store_true", help="禁用自动确认目录信任/权限确认弹窗（默认自动授权）")

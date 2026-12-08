@@ -372,15 +372,33 @@ class HerdrFleetWorkerExecutor:
         return False
 
     def send_fix(self, handle: dict, round_idx: int, defects: list[str], feedback_text: str) -> dict:
-        if handle.get("tid"):
+        if tid := handle.get("tid"):
             ready = handle["batch_dir"] / f"ready-{handle['name']}-r{round_idx}"
             ready.unlink(missing_ok=True)
             text = "\n".join([feedback_text, *defects, f"Finish with: touch {shlex.quote(str(ready))}"])
-            if not self.send_message(handle, text):
-                raise RuntimeError("Could not send fix instructions to the idle Herdr worker")
-            handle.update(round=round_idx, ready_file=ready)
-            handle.pop("result", None)
-            return handle
+            sent = self.send_message(handle, text)
+            if not sent:
+                # `hc send --if idle` rejects agents whose post-turn status is `done`
+                # (e.g. grok) or `None` (e.g. `--agent env` cursor-agent/omp). Since
+                # wait_worker already verified the previous round finished, send directly.
+                try:
+                    proc = subprocess.run(
+                        [v1_driver.hc_bin(), "send", tid, text],
+                        capture_output=True, timeout=5,
+                    )
+                    sent = proc.returncode == 0
+                except (OSError, subprocess.TimeoutExpired):
+                    sent = False
+            if sent:
+                handle.update(round=round_idx, ready_file=ready)
+                handle.pop("result", None)
+                return handle
+            # Terminal exited or cannot accept input; close it and spawn a fresh fix worker.
+            try:
+                v1_driver.close_worker_window_and_terminal({}, handle)
+            except Exception:
+                pass
+            handle.pop("tid", None)
         if handle.get("proc") is not None:
             self._stop_process(handle["proc"])
         elif handle.get("session_name"):

@@ -14,7 +14,7 @@ from unittest.mock import patch
 
 from hflow.comms import EventComms
 from hflow.contracts import AuditVerdict, EventEmitter, ExecutionSpec, QaPolicy, RunnerProfile, VerifyResult
-from hflow.formations import FormationOrchestrator, resolve_formation
+from hflow.formations import FormationOrchestrator, _HYPOTHESES, resolve_formation
 from hflow.ledger import Ledger, LedgerConflictError
 from hflow.memory import SharedMemory, materialize_worktree
 from hflow.resources import ResourceManager
@@ -388,6 +388,45 @@ class FormationTests(unittest.TestCase):
         shard = next(task for task in self.executor.spawns if task.name == "shard")
         self.assertEqual(shard.base_sha, result["winner"]["subject_sha"])
         self.assertEqual(git(result["work_dir"], "show", "HEAD:shard.txt"), "shard:1")
+
+    def test_race_launches_five_explicit_candidates_and_defaults_to_three(self):
+        five = [
+            RunnerProfile(f"runner-{index}", "mock", "", "", f"family-{index}")
+            for index in range(5)
+        ]
+        self.executor.available_runners = five
+        hypotheses = [{"description": f"hypothesis-{index}"} for index in range(5)]
+        runners = [profile.id for profile in five]
+        result = self.orchestrator(self.spec("race", runners=runners, hypotheses=hypotheses)).execute()
+        self.assertTrue(result["ok"], result)
+        spawned = [task for task in self.executor.spawns if task.role == "candidate"]
+        self.assertEqual(len(spawned), 5)
+        self.assertEqual({task.runner for task in spawned}, set(runners))
+        self.assertEqual({task.hypothesis for task in spawned}, {f"hypothesis-{index}" for index in range(5)})
+
+        self.executor.spawns.clear()
+        self.executor.available_runners = [
+            RunnerProfile(f"runner-{index}", "mock", "", "", f"family-{index}")
+            for index in range(6)
+        ]
+        fallback = self.orchestrator(self.spec("race", runners=runners, hypotheses=[])).execute()
+        self.assertTrue(fallback["ok"], fallback)
+        by_runners = [task for task in self.executor.spawns if task.role == "candidate"]
+        self.assertEqual(len(by_runners), 5)
+        self.assertEqual(
+            [task.hypothesis for task in sorted(by_runners, key=lambda task: task.name)],
+            list(_HYPOTHESES[:5]),
+        )
+
+        self.executor.spawns.clear()
+        defaulted = self.orchestrator(self.spec("race", runners=[], hypotheses=[])).execute()
+        self.assertTrue(defaulted["ok"], defaulted)
+        defaults = [task for task in self.executor.spawns if task.role == "candidate"]
+        self.assertEqual(len(defaults), 3)
+        self.assertEqual(
+            [task.hypothesis for task in sorted(defaults, key=lambda task: task.name)],
+            list(_HYPOTHESES[:3]),
+        )
 
     def test_race_requires_real_model_family_diversity(self):
         self.executor.available_runners = ["codex", "codex:gpt-5", "claude"]

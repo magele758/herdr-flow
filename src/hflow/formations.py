@@ -62,6 +62,9 @@ _HYPOTHESES = (
     "针对最小可行改动，验证关键假设并控制变更范围。",
     "从根因和替代架构切入，验证长期正确性和维护成本。",
     "从边界条件与真实约束切入，寻找可量化验证的方案。",
+    "从性能与资源上限切入，验证吞吐、延迟和并发边界。",
+    "从失败模式与回滚路径切入，验证可观测性与恢复成本。",
+    "从接口契约与兼容性切入，验证调用方不受破坏。",
 )
 
 
@@ -367,7 +370,8 @@ class FormationOrchestrator:
         if requested:
             requested_ids = {*requested, *map(_runner_id, requested)}
             pool = [runner for runner in pool if runner in requested_ids]
-        count = max(2, min(3, len(self.spec.hypotheses) or 3))
+        desired = len(self.spec.hypotheses) or (len(self.spec.runners) if self.spec.runners else 3)
+        count = max(2, min(DEFAULT_MAX_CONCURRENT_JOBS, desired))
         allow_same = self.spec.allow_same_family_race
         if not preview and not self.fleet_nodes and getattr(self.executor, "available_runners", None) is None:
             if len(pool) < 2:
@@ -1161,7 +1165,7 @@ class FormationOrchestrator:
             work_dir, branch = self._worktree(name, self.base_sha, self.repo)
             attempts.append(self._prepare(
                 name, runner, mode="race", base_sha=self.base_sha, work_dir=work_dir, branch=branch,
-                role="candidate", hypothesis=str(hypothesis or _HYPOTHESES[index - 1]),
+                role="candidate", hypothesis=str(hypothesis or _HYPOTHESES[(index - 1) % len(_HYPOTHESES)]),
             ))
         with ThreadPoolExecutor(max_workers=len(attempts)) as workers:
             deliveries = list(workers.map(self._run_worker, attempts))
@@ -1401,7 +1405,6 @@ class FormationOrchestrator:
             branch=branch, role="driver",
         )
         driver.sha = self.base_sha
-        deadline = time.monotonic() + self.spec.pair_timeout_secs
         verification = VerifyResult("pair", self.spec.verify_command, driver.sha, "not_run")
         previous_error, feedback, reason = "", "", "cycle_limit"
         defects = []
@@ -1416,6 +1419,9 @@ class FormationOrchestrator:
                     work_dir=review_dir, role="navigator", readonly=True,
                     objective="等待 Driver 提供快照 SHA，逐轮核对验收标准并给出独立评审。",
                 )
+                # Git worktree and review-clone prep stay outside this budget. A short
+                # pair_timeout must still enter executor waits and return without joining them.
+                deadline = time.monotonic() + float(self.spec.pair_timeout_secs)
                 try:
                     driver.handle = self._before_deadline(deadline, self.executor.spawn_worker, driver.task)
                     self._record_spawn(driver)

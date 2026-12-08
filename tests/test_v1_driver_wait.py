@@ -336,6 +336,143 @@ class V1DriverWaitTests(unittest.TestCase):
                     else:
                         self.assertNotIn("--reasoning-effort", cmd)
 
+    def test_split_caps_raise_parallel_and_auto_split(self) -> None:
+        self.assertEqual(v1_driver.MAX_AUTO_SPLIT_WORKERS, 8)
+        self.assertEqual(v1_driver.MAX_PARALLEL_LAUNCHES, 16)
+        self.assertEqual(v1_driver.SPLIT_COLUMN_ROWS, 4)
+
+    def _six_split_workers(self) -> list[dict]:
+        return [
+            {"name": f"w{i}", "runner": "claude", "tid": f"t{i}", "pane_id": None, "tab_id": None}
+            for i in range(6)
+        ]
+
+    def _record_split_placements(self, state: dict, target_workers: list[dict], is_retry: bool) -> list[tuple]:
+        """Drive place_worker_windows and return (name, place, anchor_pane) per worker."""
+        caller_pane = "pane-caller"
+        placements: list[tuple] = []
+        focused = {"pane": None}
+
+        def ls_data() -> dict:
+            terminals = [{"terminal": "caller-tid", "pane": caller_pane}]
+            for w in state["workers"]:
+                if w.get("pane_id"):
+                    terminals.append({"terminal": w["tid"], "pane": w["pane_id"]})
+            return {
+                "spaces": [
+                    {
+                        "id": "space-1",
+                        "name": "main",
+                        "tabs": [{"id": "tab-1", "name": "coord", "terminals": terminals}],
+                    }
+                ]
+            }
+
+        def fake_do(cmd: str, payload: dict):
+            if cmd == "pane.focus":
+                focused["pane"] = payload["pane"]
+            return True, {}
+
+        def fake_keep(tid: str, place: str, retries: int = 15, delay: float = 0.12):
+            worker = next(w for w in target_workers if w["tid"] == tid)
+            placements.append((worker["name"], place, focused["pane"]))
+            return True, {"pane": f"pane-{worker['name']}"}
+
+        with (
+            patch.object(v1_driver, "herdr_app_ls", side_effect=ls_data),
+            patch.object(v1_driver, "herdr_app_do", side_effect=fake_do),
+            patch.object(v1_driver, "keep_terminal_with_retry", side_effect=fake_keep),
+        ):
+            v1_driver.place_worker_windows(state, target_workers, is_retry=is_retry)
+        return placements
+
+    def _column_heights(self, placements: list[tuple]) -> list[float]:
+        """Binary-split model: right copies the anchor height; down halves it.
+
+        A new column split from the full-height caller stays height 1. A new
+        column split from an already-stacked top cell is shorter than 1.
+        """
+        heights = {"pane-caller": 1.0}
+        columns: list[list[str]] = []
+        current: list[str] = []
+        for name, place, anchor in placements:
+            pane = f"pane-{name}"
+            if place == "right":
+                heights[pane] = heights[anchor]
+                if current:
+                    columns.append(current)
+                current = [pane]
+            else:
+                heights[pane] = heights[anchor] / 2
+                heights[anchor] /= 2
+                current.append(pane)
+        if current:
+            columns.append(current)
+        return [sum(heights[pane] for pane in column) for column in columns]
+
+    def test_place_six_workers_batch_is_two_column_grid(self) -> None:
+        workers = self._six_split_workers()
+        state = {"view": "split", "caller_terminal": "caller-tid", "workers": workers}
+        placements = self._record_split_placements(state, workers, is_retry=False)
+        self.assertEqual(
+            placements,
+            [
+                ("w0", "right", "pane-caller"),
+                ("w1", "down", "pane-w0"),
+                ("w2", "down", "pane-w1"),
+                ("w3", "down", "pane-w2"),
+                ("w4", "right", "pane-caller"),
+                ("w5", "down", "pane-w4"),
+            ],
+        )
+        column1 = [name for name, place, _anchor in placements[:4]]
+        column2 = [name for name, place, _anchor in placements[4:]]
+        self.assertEqual(column1, ["w0", "w1", "w2", "w3"])
+        self.assertEqual(column2, ["w4", "w5"])
+        self.assertEqual([p[1] for p in placements], ["right", "down", "down", "down", "right", "down"])
+        self.assertEqual(self._column_heights(placements), [1.0, 1.0])
+
+    def test_place_six_workers_one_by_one_matches_batch_grid(self) -> None:
+        workers = self._six_split_workers()
+        state = {"view": "split", "caller_terminal": "caller-tid", "workers": workers}
+        placements: list[tuple] = []
+        for worker in workers:
+            placements.extend(self._record_split_placements(state, [worker], is_retry=True))
+        self.assertEqual(
+            placements,
+            [
+                ("w0", "right", "pane-caller"),
+                ("w1", "down", "pane-w0"),
+                ("w2", "down", "pane-w1"),
+                ("w3", "down", "pane-w2"),
+                ("w4", "right", "pane-caller"),
+                ("w5", "down", "pane-w4"),
+            ],
+        )
+        self.assertEqual([w["pane_id"] for w in workers], [f"pane-w{i}" for i in range(6)])
+        self.assertEqual(self._column_heights(placements), [1.0, 1.0])
+
+    def test_retry_first_column_worker_in_eight_worker_grid_keeps_four_plus_four(self) -> None:
+        workers = [
+            {"name": f"w{i}", "tid": f"t-w{i}", "runner": "grok", "pane_id": None}
+            for i in range(8)
+        ]
+        state = {"view": "split", "caller_terminal": "caller-tid", "workers": workers}
+        self._record_split_placements(state, workers, is_retry=False)
+        self.assertEqual([w["split_col"] for w in workers], [0, 0, 0, 0, 1, 1, 1, 1])
+
+        # Simulate retrying w1 from column 0 (its old pane closed; 7 live panes remain: 3 in col 0, 4 in col 1).
+        workers[1]["pane_id"] = None
+        workers[1]["tid"] = "t-w1-retry"
+        retry_placements = self._record_split_placements(state, [workers[1]], is_retry=True)
+        self.assertEqual(retry_placements, [("w1", "down", "pane-w3")])
+        self.assertEqual(workers[1]["split_col"], 0)
+        col_counts = {
+            c: sum(1 for w in workers if w.get("split_col") == c and w.get("pane_id"))
+            for c in (0, 1)
+        }
+        self.assertEqual(col_counts, {0: 4, 1: 4})
+
 
 if __name__ == "__main__":
     unittest.main()

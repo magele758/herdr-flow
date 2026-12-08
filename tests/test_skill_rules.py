@@ -99,6 +99,15 @@ class SkillRulesTests(unittest.TestCase):
             self.assertIn(anchor, skill)
             self.assertIn(anchor, rules)
 
+    def test_docs_guide_up_to_16_shards_and_slot_reuse(self):
+        skill = self.docs["skill/SKILL.md"]
+        rules = self.docs["rules/AGENTS.md"]
+        self.assertIn("**4–16**", skill)
+        self.assertIn("**2–16**", skill)
+        self.assertRegex(skill, r"并发复用")
+        self.assertRegex(rules, r"最多 16 路分片")
+        self.assertRegex(rules, r"`cursor-mid`、`grok` 等.*复用")
+
 
 if __name__ == "__main__":
     unittest.main()
