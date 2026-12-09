@@ -1760,5 +1760,53 @@ class GateTests(unittest.TestCase):
         self.assertIn("INCONCLUSIVE", inconclusive)
 
 
+class ExistingVideoReviewTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self._tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self._tmp.cleanup)
+        self.root = Path(self._tmp.name)
+
+    def test_existing_video_copies_redacts_telemetry_and_forwards_context(self) -> None:
+        vid = self.root / "trial.mp4"
+        vid.write_bytes(b"\x00" * 4096)
+        tel = self.root / "tel.json"
+        tel.write_text(json.dumps({"console_errors": [{"text": "Bearer secret123"}]}), encoding="utf-8")
+
+        policy = UiVerifyPolicy.from_dict({
+            "videoPath": str(vid),
+            "telemetryPath": str(tel),
+            "context": "Verify modal does not block submit",
+        })
+        self.assertTrue(policy.has_capture_target())
+        decision = classify_ui_task(policy, work_dir=str(self.root))
+        self.assertTrue(decision.should_run)
+        self.assertEqual(decision.reason, "explicit")
+
+        with patch("hflow.ui_verify.shutil.which", return_value=None):
+            cap = capture_ui(policy, decision, work_dir=str(self.root), output_dir=self.root / "out")
+        self.assertEqual(cap.status, "captured")
+        self.assertEqual(cap.mode_used, "existing_video")
+        self.assertEqual(cap.runner_used, "existing")
+        self.assertTrue(cap.video_path.endswith("recording.mp4"))
+        self.assertNotIn("secret123", json.dumps(cap.telemetry))
+        self.assertIn("Verify modal does not block submit", ui_verify._task_context(policy)[0])
+
+    def test_existing_video_rejects_missing_bad_ext_and_symlink(self) -> None:
+        missing = capture_ui(UiVerifyPolicy(video_path="nope.mp4"), work_dir=str(self.root), output_dir=self.root / "o1")
+        self.assertEqual((missing.status, missing.reason), ("capture_error", "missing_video"))
+
+        txt = self.root / "notes.txt"
+        txt.write_text("hi", encoding="utf-8")
+        bad = capture_ui(UiVerifyPolicy(video_path=str(txt)), work_dir=str(self.root), output_dir=self.root / "o2")
+        self.assertEqual((bad.status, bad.reason), ("capture_error", "unsupported_video"))
+
+        real = self.root / "real.mp4"
+        real.write_bytes(b"\x00" * 4096)
+        link = self.root / "link.mp4"
+        link.symlink_to(real)
+        sym = capture_ui(UiVerifyPolicy(video_path=str(link)), work_dir=str(self.root), output_dir=self.root / "o3")
+        self.assertEqual((sym.status, sym.reason), ("capture_error", "unsafe_output"))
+
+
 if __name__ == "__main__":
     unittest.main()

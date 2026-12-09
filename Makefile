@@ -1,6 +1,6 @@
 PYTHON ?= python3
 
-.PHONY: test-l0 test-l1 test test-l2 build install ci
+.PHONY: test-l0 test-l1 test test-l2 build install release ci
 
 test-l0:
 	$(PYTHON) scripts/check.py --tier l0
@@ -19,6 +19,10 @@ build:
 
 install:
 	$(PYTHON) scripts/build.py --install --verify
+
+release:
+	$(PYTHON) scripts/check.py --tier all --jobs 4 --build-verify
+	$(PYTHON) scripts/build.py --install --verify --sync-nodes
 
 ci:
 	$(PYTHON) scripts/check.py --tier all --jobs 4 --build-verify

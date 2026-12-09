@@ -215,6 +215,58 @@ def install_mod(staged: Path, path: Path) -> None:
         os.close(directory_fd)
 
 
+def load_hflow_user_config() -> dict:
+    """Best-effort read of `$HFLOW_HOME/config.json`."""
+    try:
+        home = Path(os.environ.get("HFLOW_HOME") or "~/.herdr/hflow").expanduser()
+        config = home / "config.json"
+        if not config.is_file():
+            return {}
+        data = json.loads(config.read_text(encoding="utf-8"))
+        return data if isinstance(data, dict) else {}
+    except (OSError, ValueError):
+        return {}
+
+
+def sync_remote_nodes(install_bin: Path, *, hosts: list[str] | None = None, timeout_secs: int = 60) -> dict:
+    """Run installed `hflow sync-nodes --json` after local verification passes."""
+    env = os.environ.copy()
+    env.pop("PYTHONPATH", None)
+    env.pop("HFLOW_WORKER", None)
+    cmd = [str(install_bin), "sync-nodes", "--json"]
+    clean_hosts = [str(h).strip() for h in (hosts or []) if isinstance(h, str) and str(h).strip()]
+    if clean_hosts:
+        cmd.extend(["--hosts", *clean_hosts])
+    try:
+        proc = subprocess.run(cmd, cwd=install_bin.parent, env=env, capture_output=True, text=True, timeout=timeout_secs)
+    except (OSError, subprocess.SubprocessError) as exc:
+        return {"ran": True, "ok": False, "synced": [], "offline": [], "failed": {"_sync": str(exc)}}
+    try:
+        payload = json.loads(proc.stdout or "{}")
+    except ValueError:
+        err = (proc.stderr or proc.stdout or f"exit {proc.returncode}").strip()
+        return {"ran": True, "ok": False, "synced": [], "offline": [], "failed": {"_sync": err}}
+    if not isinstance(payload, dict):
+        return {"ran": True, "ok": proc.returncode == 0, "synced": [], "offline": [], "failed": {}}
+    synced, offline, failed = [], [], {}
+    for host, rec in payload.items():
+        if not isinstance(rec, dict):
+            continue
+        if rec.get("ok"):
+            synced.append(host)
+        elif str(rec.get("status") or "").lower() == "offline":
+            offline.append(host)
+        else:
+            failed[host] = str(rec.get("error") or rec.get("status") or "failed")
+    return {
+        "ran": True,
+        "ok": len(failed) == 0,
+        "synced": synced,
+        "offline": offline,
+        "failed": failed,
+    }
+
+
 def record_source_repo(root: Path) -> None:
     """Best-effort: remember the local source repo in the user's hflow config."""
     try:
@@ -270,7 +322,7 @@ def main() -> int:
     parser.add_argument("--out", type=Path, default=ROOT / "dist" / "hflow")
     parser.add_argument("--install", action="store_true")
     parser.add_argument("--install-bin", type=Path, default=Path("~/.local/bin/hflow"))
-    parser.add_argument("--skill-dest", type=Path, default=Path("~/.agents/skills/herdr-flow/SKILL.md"))
+    parser.add_argument("--skill-dest", type=Path, default=None)
     parser.add_argument(
         "--rule-dest", type=Path, default=Path("~/.gemini/config/plugins/herdr-flow/rules/AGENTS.md"),
     )
@@ -278,19 +330,33 @@ def main() -> int:
     parser.add_argument("--mod-dest", type=Path, help="Herdr Flow Mod 安装目录")
     parser.add_argument("--no-install-mod", action="store_true")
     parser.add_argument("--verify", action="store_true")
+    sync_group = parser.add_mutually_exclusive_group()
+    sync_group.add_argument("--sync-nodes", action="store_true", help="本地验证安装通过后自动同步到在线远端节点")
+    sync_group.add_argument("--no-sync-nodes", action="store_true", help="跳过安装后的远端节点自动同步")
+    parser.add_argument("--sync-hosts", nargs="+", default=None, help="指定自动同步的远端节点列表")
     parser.add_argument("--json", action="store_true")
     args = parser.parse_args()
 
     try:
         out = destination(args.out)
+        default_install_bin = destination(Path("~/.local/bin/hflow"))
         install_bin = destination(args.install_bin) if args.install else None
+        is_default_install = install_bin is not None and install_bin == default_install_bin
         backup = install_bin.with_name(f"{install_bin.name}.prev") if install_bin else None
         documents = []
         if install_bin and not args.no_sync_rules:
+            skill_bytes = (ROOT / "skill" / "SKILL.md").read_bytes()
+            primary_skill = destination(args.skill_dest or Path("~/.agents/skills/herdr-flow/SKILL.md"))
             documents = [
-                (destination(args.skill_dest), (ROOT / "skill" / "SKILL.md").read_bytes()),
+                (primary_skill, skill_bytes),
                 (destination(args.rule_dest), (ROOT / "rules" / "AGENTS.md").read_bytes()),
             ]
+            if args.skill_dest is None:
+                gemini_skills_dir = Path("~/.gemini/skills").expanduser()
+                if gemini_skills_dir.is_dir():
+                    gemini_skill = destination(gemini_skills_dir / "herdr-flow" / "SKILL.md")
+                    if gemini_skill != primary_skill:
+                        documents.append((gemini_skill, skill_bytes))
         destinations = {out, install_bin} - {None}
         for path in ([backup] if backup else []) + [path for path, _ in documents]:
             if path in destinations:
@@ -328,6 +394,20 @@ def main() -> int:
                     os.replace(staged, path)
             if mod_path is not None:
                 install_mod(staged_mod, mod_path)
+
+        user_cfg = load_hflow_user_config() if (install_bin and args.verify) else {}
+        should_sync = bool(
+            install_bin
+            and args.verify
+            and not args.no_sync_nodes
+            and (args.sync_nodes or (is_default_install and bool(user_cfg.get("auto_sync_nodes", False))))
+        )
+        sync_summary = None
+        if should_sync:
+            sync_hosts = args.sync_hosts
+            if sync_hosts is None and isinstance(user_cfg.get("auto_sync_hosts"), list):
+                sync_hosts = [str(h) for h in user_cfg["auto_sync_hosts"] if isinstance(h, str) and h.strip()]
+            sync_summary = sync_remote_nodes(install_bin, hosts=sync_hosts)
     except (OSError, SyntaxError, ValueError, subprocess.SubprocessError) as exc:
         parser.exit(1, f"build.py: {exc}\n")
 
@@ -344,6 +424,7 @@ def main() -> int:
             "mod_installed": mod_path is not None,
             "mod_path": str(mod_path) if mod_path else None,
             "mod_checked": mod_checked,
+            "sync_nodes": sync_summary,
         }))
     else:
         print(f"Built hflow {manifest['version']} at {out}")
@@ -351,6 +432,12 @@ def main() -> int:
             print(f"Installed hflow {manifest['version']} at {install_bin}")
         if mod_path:
             print(f"Installed Herdr Flow Mod at {mod_path}")
+        if sync_summary is not None:
+            synced = ", ".join(sync_summary["synced"]) or "(none)"
+            offline = ", ".join(sync_summary["offline"]) or "(none)"
+            print(f"Synced remote nodes: ok=[{synced}] offline=[{offline}]")
+            if sync_summary["failed"]:
+                print(f"Sync failures: {json.dumps(sync_summary['failed'], ensure_ascii=False)}")
     return 0
 
 

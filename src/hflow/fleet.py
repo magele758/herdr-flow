@@ -132,6 +132,7 @@ def _default_run_cmd(argv: Sequence[str], timeout: int | None = None) -> subproc
         list(argv),
         capture_output=True,
         text=True,
+        errors="replace",
         timeout=timeout,
         stdin=subprocess.DEVNULL,
     )

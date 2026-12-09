@@ -30,4 +30,4 @@
 
 主控可用 Herdr Flow 面板或 `hflow graph`、`hflow watch`、`hflow ui` 查看只读进度，用 `hflow config` 打开执行器与模型可视化配置中心，用 `hflow retro` 一键复盘（`--review` / `--fix` 自动调 `agy` 审查与隔离修复）。
 
-界面录像验收用 `hflow ui-verify`（单测之后）。`hflow ui-verify show --open` 回看录像，`hflow ui-verify waive --run <id> --reason "..."` 人工放行。`closeout` 仅在 UI 门禁不是 off 时额外打印；`status` 仅在已有 `ui_visual` 判决时多一行。过期 run 媒体、临时目录和 UI scratch 用 `hflow prune [--apply]` 清理：默认只出计划，显式 `--apply` 才删除。
+界面与自动化工作流的录像调试/终验用 `hflow ui-verify`（支持 `--url`、`--command` 与已有录像直审 `--video` + `--context` + `--ui-criteria`，终验放在单测之后）。`hflow ui-verify show --open` 回看录像，`hflow ui-verify waive --run <id> --reason "..."` 人工放行。`closeout` 仅在 UI 门禁不是 off 时额外打印；`status` 仅在已有 `ui_visual` 判决时多一行。过期 run 媒体、临时目录和 UI scratch 用 `hflow prune [--apply]` 清理：默认只出计划，显式 `--apply` 才删除。

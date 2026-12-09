@@ -25,10 +25,10 @@ from .contracts import (
     FORMATION_MODES, HFLOW_VERSION, NextCheckpoint, RISK_TIERS, SHORTCUT_MODES, TaskBoard,
     UI_VERIFY_BLOCK_ON, UI_VERIFY_MODES, UI_VERIFY_REVIEW_MODES, UiVerifyPolicy,
     VERDICT_DECISIONS, VERDICT_KINDS, WORKER_DATA_PLANE_COMMANDS, WorkerIdentity,
-    default_ledger_path, new_id, parse_strict_bool,
+    default_ledger_path, load_user_config, new_id, parse_strict_bool,
 )
 from .executor import HerdrFleetWorkerExecutor
-from .fleet import probe_fleet, sync_hflow_to_nodes
+from .fleet import _skip_alias, probe_fleet, sync_hflow_to_nodes
 from .formations import FormationOrchestrator
 from .ledger import Ledger, LedgerConflictError, LedgerError
 from .memory import SharedMemory, validate_board_dag
@@ -401,6 +401,9 @@ def _ui_verify_subparser(sub) -> None:
     ui.add_argument("--url", help="页面地址；给出后按 always 执行")
     ui.add_argument("--dev-server", help="本地 dev server 命令")
     ui.add_argument("--command", help="自定义录制命令")
+    ui.add_argument("--video", metavar="PATH", help="直接审查已有 .mp4/.webm 录像（跳过录制，适合工作流辅助调试）")
+    ui.add_argument("--telemetry", metavar="PATH", help="配合 --video 提供的可选 telemetry.json 路径")
+    ui.add_argument("--context", default="", help="补充排查目标或工作流预期行为，供视觉审查模型聚焦")
     ui.add_argument("--reviewer")
     ui.add_argument("--review-mode", choices=UI_VERIFY_REVIEW_MODES)
     ui.add_argument("--ui-criteria", action="append", default=None, help="追加一条界面验收标准，可重复")
@@ -1037,6 +1040,12 @@ def _ui_cli_policy(base: UiVerifyPolicy, args: argparse.Namespace) -> UiVerifyPo
         updates["base_url"] = args.url
     if getattr(args, "dev_server", None):
         updates["dev_server_command"] = args.dev_server
+    if getattr(args, "video", None):
+        updates["video_path"] = args.video
+    if getattr(args, "telemetry", None):
+        updates["telemetry_path"] = args.telemetry
+    if getattr(args, "context", None):
+        updates["context"] = args.context
     if getattr(args, "reviewer", None) is not None:
         updates["reviewer"] = args.reviewer
     if getattr(args, "review_mode", None):
@@ -1056,7 +1065,7 @@ def _ui_cli_policy(base: UiVerifyPolicy, args: argparse.Namespace) -> UiVerifyPo
         updates["acceptance_criteria"] = criteria
     if getattr(args, "ui_dual_review", False):
         updates["dual_review"] = True
-    if any(key in updates for key in ("record_command", "base_url", "dev_server_command", "scenario")) or updates.get("required"):
+    if any(key in updates for key in ("record_command", "base_url", "dev_server_command", "video_path", "scenario")) or updates.get("required"):
         updates["mode"] = "always"
         updates["enabled"] = True
     if not updates:
@@ -1499,6 +1508,16 @@ def cmd_sync_nodes(args: argparse.Namespace) -> int:
         if unknown:
             raise ValueError("未知主机 " + ", ".join(sorted(unknown)))
         nodes = [node for node in nodes if node.host_alias in hosts or node.id in hosts]
+    else:
+        raw_skip = load_user_config().get("sync_skip_patterns")
+        skip_patterns = tuple(
+            str(p).strip() for p in raw_skip if isinstance(p, str) and p.strip()
+        ) if isinstance(raw_skip, list) else ()
+        if skip_patterns:
+            nodes = [
+                node for node in nodes
+                if not _skip_alias(node.host_alias, skip_patterns) and not _skip_alias(node.id, skip_patterns)
+            ]
     result = sync_hflow_to_nodes(str(_bundle_path()), nodes) if nodes else {}
     _output(args, result, "\n".join(
         f"[{'OK' if record.get('ok') else 'FAIL'}] {host} {record.get('error') or ''}".rstrip()
