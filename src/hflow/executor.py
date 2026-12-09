@@ -32,7 +32,8 @@ from .resources import ResourceManager
 
 def _git(work_dir: str, *args: str) -> subprocess.CompletedProcess[str]:
     return subprocess.run(
-        ["git", "-C", work_dir, *args], capture_output=True, text=True, timeout=120,
+        ["git", "-C", work_dir, *args],
+        stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=120,
     )
 
 
@@ -371,7 +372,7 @@ class HerdrFleetWorkerExecutor:
         try:
             proc = subprocess.run(
                 [v1_driver.hc_bin(), "read", "--lines", str(lines), tid],
-                capture_output=True, text=True, errors="replace", timeout=3,
+                stdin=subprocess.DEVNULL, capture_output=True, text=True, errors="replace", timeout=3,
             )
             output = proc.stdout or ""
             if not output:
@@ -842,7 +843,7 @@ class HerdrFleetWorkerExecutor:
             try:
                 proc = subprocess.run(
                     [v1_driver.hc_bin(), "send", "--if", "idle", tid, text],
-                    capture_output=True, timeout=5,
+                    stdin=subprocess.DEVNULL, capture_output=True, timeout=5,
                 )
                 if proc.returncode != 0:
                     return False
@@ -867,7 +868,7 @@ class HerdrFleetWorkerExecutor:
                 try:
                     proc = subprocess.run(
                         [v1_driver.hc_bin(), "send", tid, text],
-                        capture_output=True, timeout=5,
+                        stdin=subprocess.DEVNULL, capture_output=True, timeout=5,
                     )
                     sent = proc.returncode == 0
                 except (OSError, subprocess.TimeoutExpired):
@@ -1004,7 +1005,8 @@ class HerdrFleetWorkerExecutor:
             )
             command = self.resources.build_headless_cmd(runner, prompt, readonly=True)
             proc = subprocess.run(
-                command, cwd=audit_dir, capture_output=True, text=True, errors="replace",
+                command, cwd=audit_dir, stdin=subprocess.DEVNULL,
+                capture_output=True, text=True, errors="replace",
                 env={**os.environ, **self._worker_env(identity)},
                 timeout=max(1, min(900, self.spec.qa_policy.max_duration_secs)),
             )

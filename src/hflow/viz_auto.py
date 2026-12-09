@@ -70,7 +70,7 @@ def ensure_herdr_viz_tab(
             payload = {"space": space_id, "mod": "hflow-graph", "name": "Herdr Flow", "focus": False, "props": {}}
             result = subprocess.run(
                 [binary, "do", "tab.new", json.dumps(payload)], timeout=3.0,
-                capture_output=True, text=True, check=True,
+                stdin=subprocess.DEVNULL, capture_output=True, text=True, check=True,
             )
             try:
                 reply = json.loads(result.stdout)

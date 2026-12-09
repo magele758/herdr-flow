@@ -1342,6 +1342,22 @@ class V1DriverWaitTests(unittest.TestCase):
             self.assertFalse(captured[1]["kwargs"].get("inject_multi_agent", True))
             self.assertNotIn(v1_driver.NATIVE_MULTI_AGENT_HEADER, captured[1]["prompt_text"])
 
+    def test_run_cmd_binds_devnull_when_input_is_none_and_pipes_when_provided(self) -> None:
+        import sys
+
+        eof_res = v1_driver.run_cmd(
+            [sys.executable, "-c", "import sys; print('EOF' if sys.stdin.read() == '' else 'DATA')"],
+        )
+        self.assertEqual(eof_res.returncode, 0, eof_res.stderr)
+        self.assertEqual(eof_res.stdout.strip(), "EOF")
+
+        data_res = v1_driver.run_cmd(
+            [sys.executable, "-c", "import sys; print(sys.stdin.read().strip())"],
+            input_data="payload",
+        )
+        self.assertEqual(data_res.returncode, 0, data_res.stderr)
+        self.assertEqual(data_res.stdout.strip(), "payload")
+
 
 if __name__ == "__main__":
     unittest.main()

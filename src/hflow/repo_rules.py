@@ -161,7 +161,7 @@ def _path_identity(repo_path: str | Path, repo_hint: str | Path | None) -> RepoI
 def _git(path: Path, *args: str) -> str:
     try:
         result = subprocess.run(
-            ["git", "-C", str(path), *args], capture_output=True, encoding="utf-8",
+            ["git", "-C", str(path), *args], stdin=subprocess.DEVNULL, capture_output=True, encoding="utf-8",
             errors="replace", timeout=_GIT_TIMEOUT, check=False,
         )
     except (OSError, subprocess.TimeoutExpired):

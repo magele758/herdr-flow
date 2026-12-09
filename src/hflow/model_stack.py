@@ -1517,6 +1517,7 @@ def _exec_cli(
 ) -> tuple[int, str, str]:
     proc = run_cmd(
         args,
+        stdin=subprocess.DEVNULL,
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
         text=True,

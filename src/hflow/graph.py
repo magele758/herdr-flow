@@ -818,7 +818,7 @@ def read_run_events_page(
 
 
 def _command_json(command: list[str], *, timeout: float = 2.0) -> Any:
-    result = subprocess.run(command, timeout=timeout, capture_output=True, text=True, check=True)
+    result = subprocess.run(command, timeout=timeout, stdin=subprocess.DEVNULL, capture_output=True, text=True, check=True)
     return json.loads(result.stdout)
 
 

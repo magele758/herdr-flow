@@ -142,6 +142,7 @@ def cursor_agent_is_unified(binary: str = "cursor-agent") -> bool:
     try:
         proc = subprocess.run(
             [binary, "--help"],
+            stdin=subprocess.DEVNULL,
             stdout=subprocess.PIPE,
             stderr=subprocess.STDOUT,
             text=True,
@@ -161,7 +162,7 @@ def cursor_agent_supports_reasoning_effort(binary: str = "cursor-agent") -> bool
         return False
     try:
         proc = subprocess.run(
-            [binary, "--help"], stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+            [binary, "--help"], stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
             text=True, timeout=5, check=False,
         )
         return proc.returncode == 0 and bool(
@@ -426,12 +427,13 @@ def die(msg: str, code: int = 1) -> None:
 
 def run_cmd(args, cwd=None, input_data=None, binary=False):
     try:
+        io_kwargs = {"input": input_data} if input_data is not None else {"stdin": subprocess.DEVNULL}
         return subprocess.run(
             args,
             cwd=str(cwd) if cwd else None,
-            input=input_data,
             capture_output=True,
             text=not binary,
+            **io_kwargs,
         )
     except PermissionError as exc:
         die(

@@ -407,12 +407,14 @@ def _default_git_name_only(work_dir: str, base_sha: str) -> list[str] | None:
     try:
         diff = subprocess.run(
             ["git", "-C", work_dir, "diff", "--name-only", "-z", "--diff-filter=ACMRTUXB", ref],
+            stdin=subprocess.DEVNULL,
             check=False,
             capture_output=True,
             timeout=20,
         )
         others = subprocess.run(
             ["git", "-C", work_dir, "ls-files", "--others", "--exclude-standard", "-z"],
+            stdin=subprocess.DEVNULL,
             check=False,
             capture_output=True,
             timeout=20,

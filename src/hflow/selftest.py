@@ -702,6 +702,7 @@ def _git_sha() -> str:
         repo_root = Path(__file__).resolve().parents[2]
         res = subprocess.run(
             ["git", "-C", str(repo_root), "rev-parse", "--short", "HEAD"],
+            stdin=subprocess.DEVNULL,
             capture_output=True,
             text=True,
             timeout=3,
@@ -963,6 +964,7 @@ def run_builtin_l1() -> list[CheckResult]:
                 ["git", *args],
                 cwd=str(repo_dir),
                 env=env,
+                stdin=subprocess.DEVNULL,
                 capture_output=True,
                 text=True,
                 timeout=10,
@@ -1137,6 +1139,7 @@ def run_builtin_l1() -> list[CheckResult]:
                 [*cmd, "spawn"],
                 cwd=str(repo_dir),
                 env=env,
+                stdin=subprocess.DEVNULL,
                 capture_output=True,
                 text=True,
                 timeout=10,
@@ -1248,6 +1251,7 @@ def _probe_single_cli(
     try:
         help_proc = run_cmd(
             [bin_path, "--help"],
+            stdin=subprocess.DEVNULL,
             stdout=subprocess.PIPE,
             stderr=subprocess.STDOUT,
             text=True,
@@ -1309,6 +1313,7 @@ def _probe_single_cli(
     try:
         ver_proc = run_cmd(
             [bin_path, "--version"],
+            stdin=subprocess.DEVNULL,
             stdout=subprocess.PIPE,
             stderr=subprocess.STDOUT,
             text=True,
@@ -1332,6 +1337,7 @@ def _probe_single_cli(
         try:
             exec_proc = run_cmd(
                 [bin_path, "exec", "--help"],
+                stdin=subprocess.DEVNULL,
                 stdout=subprocess.PIPE,
                 stderr=subprocess.STDOUT,
                 text=True,
@@ -1444,8 +1450,8 @@ def _probe_hc(
             failure_domain="missing_cli" if required else "",
         )
     try:
-        ver_proc = run_cmd([bin_path, "--version"], stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, timeout=5, check=False)
-        help_proc = run_cmd([bin_path, "--help"], stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, timeout=5, check=False)
+        ver_proc = run_cmd([bin_path, "--version"], stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, timeout=5, check=False)
+        help_proc = run_cmd([bin_path, "--help"], stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, timeout=5, check=False)
         help_text = _combined_text(help_proc)
         missing_subs = [
             sub for sub in _HC_REQUIRED_SUBCOMMANDS
@@ -1463,7 +1469,7 @@ def _probe_hc(
                 failure_domain="cli_compat",
                 remediation="Upgrade/reinstall herdr-core (hc) or update hflow hc invocation contract.",
             )
-        ls_proc = run_cmd([bin_path, "ls", "--json"], stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, timeout=5, check=False)
+        ls_proc = run_cmd([bin_path, "ls", "--json"], stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, timeout=5, check=False)
         ver = _extract_version_line(ver_proc)
         dur = int((time.monotonic() - started) * 1000)
         if ls_proc.returncode != 0:
@@ -1541,8 +1547,8 @@ def _probe_herdr_app(
             failure_domain="missing_cli" if required else "",
         )
     try:
-        ver_proc = run_cmd([bin_path, "--version"], stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, timeout=5, check=False)
-        help_proc = run_cmd([bin_path, "--help"], stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, timeout=5, check=False)
+        ver_proc = run_cmd([bin_path, "--version"], stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, timeout=5, check=False)
+        help_proc = run_cmd([bin_path, "--help"], stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, timeout=5, check=False)
         help_text = _combined_text(help_proc)
         missing_subs = [
             sub for sub in _HERDR_APP_REQUIRED_SUBCOMMANDS
@@ -1577,6 +1583,7 @@ def _probe_herdr_app(
                     continue
                 chk_proc = run_cmd(
                     [bin_path, "check", str(mod_dir)],
+                    stdin=subprocess.DEVNULL,
                     stdout=subprocess.PIPE,
                     stderr=subprocess.STDOUT,
                     text=True,
@@ -1832,6 +1839,7 @@ def _probe_models_fallback(
     try:
         proc = run_cmd(
             [bin_path, "--list-models"],
+            stdin=subprocess.DEVNULL,
             stdout=subprocess.PIPE,
             stderr=subprocess.STDOUT,
             text=True,
@@ -2009,6 +2017,7 @@ def _run_live_smoke(
             proc = run_cmd(
                 cmd,
                 cwd=tmp_dir,
+                stdin=subprocess.DEVNULL,
                 stdout=subprocess.PIPE,
                 stderr=subprocess.STDOUT,
                 text=True,
@@ -2610,7 +2619,9 @@ def _run_repo_tests(tier: str) -> list[CheckResult]:
     cmd = [sys.executable, str(check_script), "--tier", tier, "--json"]
     if tier == "l1":
         cmd.extend(["--jobs", str(min(4, os.cpu_count() or 2))])
-    proc = subprocess.run(cmd, cwd=str(repo_root), capture_output=True, text=True, timeout=180, check=False)
+    proc = subprocess.run(
+        cmd, cwd=str(repo_root), stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=180, check=False,
+    )
     dur = int((time.monotonic() - started) * 1000)
     try:
         data = json.loads(proc.stdout)

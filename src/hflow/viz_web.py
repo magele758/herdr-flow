@@ -278,13 +278,13 @@ def _invoke_focus(method: str, args: Record) -> tuple[str, subprocess.CompletedP
     binary = v1_driver.herdr_app_bin()
     deadline = time.monotonic() + 3
     result = subprocess.run(
-        [binary, "do", method, _json(args)], capture_output=True, text=True, timeout=3, check=False,
+        [binary, "do", method, _json(args)], stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=3, check=False,
     )
     remaining = deadline - time.monotonic()
     if result.returncode and method == "agent.focus" and remaining > 0:
         method = "terminal.peek"
         result = subprocess.run(
-            [binary, "do", method, _json(args)], capture_output=True, text=True, timeout=remaining, check=False,
+            [binary, "do", method, _json(args)], stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=remaining, check=False,
         )
     return method, result
 

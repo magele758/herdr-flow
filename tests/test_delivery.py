@@ -1282,6 +1282,26 @@ class DeliveryEngineTests(unittest.TestCase):
             self.assertEqual(res.status, "delivered")
             self.assertEqual(events_order, ["push", "pr_create", "pr_auto", "pr_view:1", "pr_view:2", "ship_step"])
 
+    def test_run_cmd_closes_stdin_when_no_input_and_pipes_when_provided(self):
+        import sys
+
+        no_in = delivery._call_run_cmd(
+            None,
+            [sys.executable, "-c", "import sys; print('EOF' if sys.stdin.read() == '' else 'DATA')"],
+            timeout=5,
+        )
+        self.assertEqual(no_in.returncode, 0, no_in.stderr)
+        self.assertEqual(no_in.stdout.strip(), "EOF")
+
+        with_in = delivery._call_run_cmd(
+            None,
+            [sys.executable, "-c", "import sys; print(sys.stdin.read().strip())"],
+            input_text="hello-stdin",
+            timeout=5,
+        )
+        self.assertEqual(with_in.returncode, 0, with_in.stderr)
+        self.assertEqual(with_in.stdout.strip(), "hello-stdin")
+
 
 if __name__ == "__main__":
     unittest.main()

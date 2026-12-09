@@ -149,16 +149,19 @@ def _call_run_cmd(
     """Invoke either a custom `run_cmd` test double or stdlib `subprocess.run`."""
     if run_cmd is None:
         try:
+            io_kwargs: dict[str, Any] = (
+                {"input": input_text} if input_text is not None else {"stdin": subprocess.DEVNULL}
+            )
             proc = subprocess.run(
                 argv,
                 cwd=cwd,
-                input=input_text,
                 capture_output=True,
                 text=True,
                 errors="replace",
                 timeout=timeout,
                 env=env,
                 check=False,
+                **io_kwargs,
             )
             return _normalize_proc(proc)
         except subprocess.TimeoutExpired as exc:
