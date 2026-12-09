@@ -1538,21 +1538,34 @@ def _wait_for_server(proc: subprocess.Popen[bytes], base_url: str, policy: UiVer
         time.sleep(min(1.0, max(0.05, remaining)))
 
 
+def _capture_internal_error(exc: Exception, out: Path, *, mode_used: str, runner_used: str) -> UiCaptureResult:
+    return _with_output_dir(UiCaptureResult(
+        status="capture_error",
+        reason="internal_error",
+        mode_used=mode_used,
+        runner_used=runner_used,
+        output_tail=redact_text(f"{type(exc).__name__}: {exc}"),
+    ), out)
+
+
 def _capture_mode_a(policy: UiVerifyPolicy, *, work_dir: str, output_dir: str | Path, env: dict[str, str] | None) -> UiCaptureResult:
     out = _prepare_output_dir(output_dir)
-    child_env = _child_env(env, HFLOW_UI_VERIFY_DIR=str(out))
-    result = _with_output_dir(UiCaptureResult(mode_used="mode_a", runner_used="custom"), out)
-    timeout = max(5, min(1800, int(policy.record_timeout_secs or 180)))
-    code, output, timed_out = _run_group(
-        ["/bin/sh", "-c", policy.record_command],
-        cwd=work_dir,
-        env=child_env,
-        timeout=timeout,
-    )
-    _apply_collection(result, out, exit_code=code, timed_out=timed_out, output=output)
-    if result.video_path:
-        _postprocess(result, out, policy, cwd=work_dir, env=child_env)
-    return result
+    try:
+        child_env = _child_env(env, HFLOW_UI_VERIFY_DIR=str(out))
+        result = _with_output_dir(UiCaptureResult(mode_used="mode_a", runner_used="custom"), out)
+        timeout = max(5, min(1800, int(policy.record_timeout_secs or 180)))
+        code, output, timed_out = _run_group(
+            ["/bin/sh", "-c", policy.record_command],
+            cwd=work_dir,
+            env=child_env,
+            timeout=timeout,
+        )
+        _apply_collection(result, out, exit_code=code, timed_out=timed_out, output=output)
+        if result.video_path:
+            _postprocess(result, out, policy, cwd=work_dir, env=child_env)
+        return result
+    except Exception as exc:
+        return _capture_internal_error(exc, out, mode_used="mode_a", runner_used="custom")
 
 
 def _capture_mode_b(
@@ -1672,6 +1685,8 @@ def _capture_mode_b(
         if result.video_path:
             _postprocess(result, out, policy, cwd=work_dir, env=child_env)
         return result
+    except Exception as exc:
+        return _capture_internal_error(exc, out, mode_used="mode_b", runner_used=runner)
     finally:
         _shutdown_group(server, force=False)
 
@@ -1785,6 +1800,61 @@ def _promote_telemetry(capture: UiCaptureResult, policy: UiVerifyPolicy) -> tupl
     return blocking, []
 
 
+def _configured_criteria(policy: UiVerifyPolicy) -> list[str]:
+    labels: list[str] = []
+    seen: set[str] = set()
+    for item in policy.acceptance_criteria or []:
+        if not isinstance(item, str):
+            continue
+        text = item.strip()
+        key = text.casefold()
+        if text and key not in seen:
+            seen.add(key)
+            labels.append(text)
+    return labels
+
+
+def _skip_review_result(capture: UiCaptureResult, policy: UiVerifyPolicy) -> ui_review.VlmReviewResult:
+    """Telemetry-only review. Required criteria stay unmet until a reviewer checks them."""
+    blocking, advisory = _promote_telemetry(capture, policy)
+    criteria = _configured_criteria(policy)
+    if criteria:
+        rows: list[dict[str, Any]] = []
+        for label in criteria:
+            rows.append({
+                "criterion": label,
+                "status": "unverified",
+                "evidence": "",
+                "timestamp_sec": 0,
+            })
+            blocking.append({
+                "severity": "P0",
+                "timestamp_sec": 0,
+                "category": "requirement_not_met",
+                "summary": f"Acceptance criterion was not checked: {label}",
+                "evidence": (
+                    f"Review was skipped, so configured acceptance criterion was not evaluated: {label}."
+                ),
+                "suggested_fix": "Run visual review so each configured acceptance criterion is checked.",
+                "confidence": 1.0,
+            })
+        return ui_review.VlmReviewResult(
+            decision="fail",
+            summary="acceptance criteria were not reviewed",
+            blocking_p0=blocking,
+            advisory_p1=advisory,
+            criteria_results=rows,
+        )
+    if blocking:
+        return ui_review.VlmReviewResult(
+            decision="fail",
+            summary="telemetry fail-fast",
+            blocking_p0=blocking,
+            advisory_p1=advisory,
+        )
+    return ui_review.VlmReviewResult(decision="pass", summary="capture completed")
+
+
 def publish_ui_verify_bundle(
     memory: Any,
     *,
@@ -1891,6 +1961,13 @@ def _publish_ui_verify_into(
         item.setdefault("severity", "P1")
         item.setdefault("id", f"p1-{index}")
     summary_finding = _telemetry_summary(capture, video_dropped=video_dropped)
+    criteria_finding = None
+    if review.criteria_results:
+        criteria_finding = {
+            "type": "ui_criteria",
+            "severity": "info",
+            "criteria_results": [dict(item) for item in review.criteria_results],
+        }
     review_path = scratch / "review.json"
     review_body = review.to_dict()
     review_body["verdict"]["decision"] = decision
@@ -1951,7 +2028,7 @@ def _publish_ui_verify_into(
         attempt_id=attempt_id,
         subject_sha=subject_sha,
         evidence_refs=[f"artifact:{manifest_id}"] if manifest_id else [],
-        findings=[summary_finding, *p0, *p1],
+        findings=[summary_finding, *p0, *p1, *([criteria_finding] if criteria_finding else [])],
         error_fingerprint=review.error_fingerprint or "",
     )
     submitted = memory.submit_verdict(verdict)
@@ -2190,16 +2267,7 @@ def run_ui_verification(
                 summary=redact_text(str(exc), limit=300),
             )
     elif capture.status == "captured" and skip_review:
-        blocking, advisory = _promote_telemetry(capture, policy)
-        if blocking:
-            review = ui_review.VlmReviewResult(
-                decision="fail",
-                summary="telemetry fail-fast",
-                blocking_p0=blocking,
-                advisory_p1=advisory,
-            )
-        else:
-            review = ui_review.VlmReviewResult(decision="pass", summary="capture completed")
+        review = _skip_review_result(capture, policy)
     elif capture.status == "capture_error":
         review = ui_review.VlmReviewResult(decision="inconclusive", summary=capture.reason or "capture_error")
     elif capture.status == "skipped_unavailable":
@@ -2386,7 +2454,24 @@ def _telemetry_from_verdict(verdict: AuditVerdict) -> dict[str, Any]:
     return {}
 
 
-def _evaluate_existing(verdict: AuditVerdict, *, block_on: str, head_sha: str) -> tuple[str, bool, str]:
+def _verdict_criteria(verdict: AuditVerdict) -> list[dict[str, Any]]:
+    rows: list[dict[str, Any]] = []
+    for finding in verdict.findings or []:
+        if not isinstance(finding, dict) or finding.get("type") != "ui_criteria":
+            continue
+        raw = finding.get("criteria_results")
+        if isinstance(raw, list):
+            rows.extend(item for item in raw if isinstance(item, dict))
+    return rows
+
+
+def _evaluate_existing(
+    verdict: AuditVerdict,
+    *,
+    block_on: str,
+    head_sha: str,
+    acceptance_criteria: list[str] | None = None,
+) -> tuple[str, bool, str]:
     if verdict.auditor_runner == "human" and verdict.decision == "pass":
         if head_sha and verdict.subject_sha != head_sha:
             return "stale", True, "waived verdict does not match HEAD"
@@ -2395,6 +2480,10 @@ def _evaluate_existing(verdict: AuditVerdict, *, block_on: str, head_sha: str) -
         return "stale", True, "subject_sha does not match HEAD"
     p0, p1 = _finding_counts(verdict)
     decision = verdict.decision or ("pass" if verdict.passed else "fail")
+    if acceptance_criteria and not ui_review.configured_criteria_satisfied(
+        _verdict_criteria(verdict), acceptance_criteria,
+    ):
+        return "blocked", True, "acceptance criteria were not satisfied"
     if decision == "inconclusive":
         if block_on == "never":
             return "inconclusive", False, "inconclusive review is not blocking"
@@ -2445,7 +2534,12 @@ def closeout_gate(
             return result
         return UiVerifyGateResult(state="off", blocked=False, run_id=run_id, head_sha=head_sha, reason="")
 
-    state, blocked, reason = _evaluate_existing(latest, block_on=block_on, head_sha=head_sha)
+    state, blocked, reason = _evaluate_existing(
+        latest,
+        block_on=block_on,
+        head_sha=head_sha,
+        acceptance_criteria=_configured_criteria(pol),
+    )
     p0, p1 = _finding_counts(latest)
     manifest_id, video = _manifest_video(ledger, run_id, latest)
     video_path = str(getattr(video, "uri", "") or "")

@@ -2159,7 +2159,7 @@ def _build_vlm_prompt(
     if criteria:
         lines.extend(["", "Functional & Feature Acceptance Criteria:"])
         for index, criterion in enumerate(criteria, 1):
-            lines.append(f"{index}. {_redact_text(criterion, max_chars=400)}")
+            lines.append(f"{index}. {_criterion_prompt_label(criterion)}")
 
     lines.extend(["", f"Staged read-only media directory: {staged_media_dir}"])
     lines.append("Visual artifacts to inspect:")
@@ -2752,6 +2752,15 @@ def _criterion_already_represented(
     return False
 
 
+def _criterion_prompt_label(text: str) -> str:
+    """Label actually shown to the reviewer: redacted, truncated, whitespace collapsed."""
+    return " ".join(_redact_text(text, max_chars=400).split())
+
+
+def _criterion_key(text: str) -> str:
+    return _criterion_prompt_label(text).casefold()
+
+
 def _configured_acceptance_criteria(policy: UiVerifyPolicy | None) -> list[str]:
     raw = getattr(policy, "acceptance_criteria", None) if policy is not None else None
     if not isinstance(raw, (list, tuple)):
@@ -2844,17 +2853,17 @@ def _configured_criterion_gaps(
     """
     by_key: dict[str, dict[str, Any]] = {}
     for item in criteria_results:
-        key = str(item.get("criterion") or "").strip().casefold()
+        key = _criterion_key(str(item.get("criterion") or ""))
         if key and key not in by_key:
             by_key[key] = item
     gaps: list[dict[str, Any]] = []
     for label in configured:
-        row = by_key.get(label.casefold())
+        row = by_key.get(_criterion_key(label))
         status = str(row.get("status") or "") if row else ""
-        if status == "pass":
-            continue
         evidence = str(row.get("evidence") or "").strip() if row else ""
         timestamp = row.get("timestamp_sec") if row else 0
+        if status == "pass" and evidence:
+            continue
         if status == "fail":
             gaps.append({
                 "criterion": label,
@@ -2862,7 +2871,7 @@ def _configured_criterion_gaps(
                 "summary": f"Acceptance criterion not met: {label}",
                 "timestamp_sec": timestamp,
             })
-        elif status == "unverified":
+        elif status in ("unverified", "pass"):
             gaps.append({
                 "criterion": label,
                 "evidence": evidence or f"The reviewer left configured acceptance criterion unverified: {label}.",
@@ -2877,6 +2886,26 @@ def _configured_criterion_gaps(
                 "timestamp_sec": 0,
             })
     return gaps
+
+
+def configured_criteria_satisfied(
+    criteria_results: list[dict[str, Any]] | None,
+    configured: list[str] | tuple[str, ...] | None,
+) -> bool:
+    """True when every configured criterion has a pass row with evidence."""
+    labels: list[str] = []
+    seen: set[str] = set()
+    for item in configured or []:
+        if not isinstance(item, str):
+            continue
+        text = item.strip()
+        key = text.casefold()
+        if text and key not in seen:
+            seen.add(key)
+            labels.append(text)
+    if not labels:
+        return True
+    return not _configured_criterion_gaps(list(criteria_results or []), labels)
 
 
 def _finding_dedupe_key(finding: Mapping[str, Any]) -> tuple[str, int, str]:
@@ -3484,20 +3513,32 @@ def _select_heterogeneous_image_reviewer(
     primary: ReviewerSelection,
     resources: Any,
     stack: Any,
+    *,
+    avoid: ReviewerSelection | None = None,
 ) -> ReviewerSelection | None:
-    """Pick a healthy image-only reviewer from a different model family."""
-    primary_family = (primary.model_family or "").strip().lower()
+    """Pick a healthy image-only reviewer from a different model family.
+
+    ``primary`` supplies the fallback chain. ``avoid`` is the reviewer that
+    already returned the first valid verdict, including after failover, so the
+    second pass does not call that same reviewer again.
+    """
+    answered = avoid or primary
+    answered_family = (answered.model_family or "").strip().lower()
+    answered_cli = (answered.cli or "").strip()
+    answered_model = (answered.model_id or "").strip()
     for cand in primary.fallback_chain:
         if not isinstance(cand, Mapping):
             continue
         if str(cand.get("capability") or "") != "image_only":
             continue
         family = str(cand.get("model_family") or "").strip().lower()
-        if not family or family == primary_family:
-            continue
         cli = str(cand.get("cli") or "").strip()
         model_id = str(cand.get("model_id") or "").strip()
         if not cli:
+            continue
+        if cli == answered_cli and (not answered_model or model_id == answered_model):
+            continue
+        if not family or family == answered_family:
             continue
         if cli == primary.cli and model_id == primary.model_id:
             continue
@@ -3903,7 +3944,9 @@ def run_vlm_review(
         and wants_second_pass
         and stage0.valid_keyframes
     ):
-        dual_selection = _select_heterogeneous_image_reviewer(selection, resources, stack)
+        dual_selection = _select_heterogeneous_image_reviewer(
+            selection, resources, stack, avoid=active_selection,
+        )
         if dual_selection is not None:
             dual_outcome = _execute_vlm_attempt(
                 active_selection=dual_selection,

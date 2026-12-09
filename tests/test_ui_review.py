@@ -1463,6 +1463,41 @@ class FunctionalCriteriaAndRoutingTests(unittest.TestCase):
         self.assertEqual(passed["decision"], "pass")
         self.assertEqual(passed["blocking_p0"], [])
 
+    def test_criterion_match_uses_prompted_label_and_requires_evidence(self) -> None:
+        raw_label = "Save   button\nis visible " + ("x" * 420)
+        prompted = ui_review._criterion_prompt_label(raw_label)
+        self.assertNotEqual(prompted, raw_label.strip())
+        self.assertLessEqual(len(prompted), 400)
+        echoed = _pass_verdict("recording.mp4", "Reviewer echoed the prompted label.")
+        echoed["criteria_results"] = [{
+            "criterion": prompted,
+            "status": "pass",
+            "evidence": "Save is on screen.",
+            "timestamp_sec": 1,
+        }]
+        matched = ui_review.evaluate_gate_policy(
+            echoed,
+            policy=UiVerifyPolicy(acceptance_criteria=[raw_label]),
+            expected_artifacts=["recording.mp4"],
+        )
+        self.assertEqual(matched["decision"], "pass", matched["blocking_p0"])
+        self.assertEqual(matched["blocking_p0"], [])
+
+        empty = _pass_verdict("recording.mp4")
+        empty["criteria_results"] = [{
+            "criterion": "Save button is visible",
+            "status": "pass",
+            "evidence": "   ",
+            "timestamp_sec": 1,
+        }]
+        rejected = ui_review.evaluate_gate_policy(
+            empty,
+            policy=UiVerifyPolicy(acceptance_criteria=["Save button is visible"]),
+            expected_artifacts=["recording.mp4"],
+        )
+        self.assertEqual(rejected["decision"], "fail")
+        self.assertTrue(any("Save button is visible" in item["summary"] for item in rejected["blocking_p0"]))
+
     def test_to_dict_includes_new_fields_only_when_present(self) -> None:
         empty = ui_review.VlmReviewResult(decision="pass", summary="ok")
         payload = empty.to_dict()
@@ -1882,6 +1917,41 @@ class FunctionalCriteriaAndRoutingTests(unittest.TestCase):
         self.assertEqual(result.review_meta["effective_tier"], "keyframes")
         self.assertEqual(result.secondary_review["cli"], "codex")
         self.assertEqual(result.secondary_review["effective_tier"], "keyframes")
+        self.assertEqual(result.decision, "pass")
+
+    def test_dual_review_after_failover_does_not_repeat_the_winner(self) -> None:
+        kf = self.tmp / "kf_01.png"
+        kf.write_bytes(_make_png_bytes(32, 32, solid_rgb=None))
+        resources = _FakeResources({"grok", "codex", "claude"}, stack=self.stack)
+        calls: list[str] = []
+        agreed = _pass_verdict("kf_01.png", "Second reviewer agrees.")
+
+        def fake_popen(cmd, **kwargs):
+            del kwargs
+            calls.append(cmd[0])
+            if cmd[0] == "grok":
+                return _FakePopen(stdout="", stderr="429 rate limit", returncode=1)
+            if cmd[0] == "codex":
+                verdict_json = json.dumps(_pass_verdict("kf_01.png", "Codex recovered the review."))
+                jsonl = "\n".join([
+                    json.dumps({"type": "item.completed", "item": {"type": "agent_message", "text": verdict_json}}),
+                    json.dumps({"type": "turn.completed", "usage": {"input_tokens": 10, "output_tokens": 2}}),
+                ])
+                return _FakePopen(stdout=jsonl)
+            return _FakePopen(stdout=json.dumps(agreed))
+
+        with mock.patch("hflow.ui_review.shutil.which", return_value=None), \
+             mock.patch("hflow.ui_review.subprocess.Popen", side_effect=fake_popen):
+            result = ui_review.run_vlm_review(
+                keyframe_paths=[kf],
+                policy=UiVerifyPolicy(reviewer="grok", review_mode="keyframes", dual_review=True),
+                resources=resources,
+                model_stack_obj=self.stack,
+            )
+        self.assertEqual(calls, ["grok", "codex", "claude"])
+        self.assertEqual(result.review_meta["cli"], "codex")
+        self.assertEqual(result.review_meta["fallback_attempts"][0]["cli"], "grok")
+        self.assertEqual(result.secondary_review["cli"], "claude")
         self.assertEqual(result.decision, "pass")
 
 

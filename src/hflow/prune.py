@@ -650,10 +650,14 @@ def _read_only_ledger(db_path: Path) -> tuple[Any, list[str], bool]:
         uri = f"{target.resolve().as_uri()}?mode=ro"
         connection = sqlite3.connect(uri, uri=True, timeout=5)
         connection.row_factory = sqlite3.Row
-        run_rows = connection.execute("SELECT run_id, status FROM runs").fetchall()
+        run_rows = connection.execute("SELECT run_id, status, summary FROM runs").fetchall()
         attempt_rows = connection.execute("SELECT run_id, work_dir FROM attempts").fetchall()
         runs = [
-            {"run_id": str(row["run_id"] or ""), "status": str(row["status"] or "")}
+            {
+                "run_id": str(row["run_id"] or ""),
+                "status": str(row["status"] or ""),
+                "summary": str(row["summary"] or ""),
+            }
             for row in run_rows
         ]
         attempts: dict[str, list[dict[str, Any]]] = {}
@@ -674,6 +678,26 @@ def _open_ledger(db_path: Path, ledger: Any) -> tuple[Any, list[str], bool]:
     if ledger is not None:
         return ledger, [], False
     return _read_only_ledger(db_path)
+
+
+def _summary_dict(summary: Any) -> dict[str, Any]:
+    if isinstance(summary, dict):
+        return summary
+    if isinstance(summary, str) and summary.strip():
+        try:
+            parsed = json.loads(summary)
+        except ValueError:
+            return {}
+        return parsed if isinstance(parsed, dict) else {}
+    return {}
+
+
+def _summary_work_dirs(summary: Any) -> list[Path]:
+    """Workspaces recorded on the run, including a DAG integration checkout."""
+    work = _summary_dict(summary).get("work_dir")
+    if not isinstance(work, str) or not work.strip():
+        return []
+    return [Path(work.strip()).expanduser()]
 
 
 def _active_runs(ledger: Any) -> tuple[list[str], list[Path], list[str], bool]:
@@ -697,6 +721,7 @@ def _active_runs(ledger: Any) -> tuple[list[str], list[Path], list[str], bool]:
         if status not in ACTIVE_RUN_STATUSES or not run_id:
             continue
         active_ids.append(run_id)
+        worktrees.extend(_summary_work_dirs(run.get("summary")))
         if not hasattr(ledger, "list_attempts"):
             continue
         try:

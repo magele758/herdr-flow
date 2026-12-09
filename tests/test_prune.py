@@ -589,6 +589,42 @@ class PruneEngineTests(unittest.TestCase):
         self.assertTrue(scratch.is_file())
         self.assertTrue(media.is_file())
 
+    def test_awaiting_closeout_summary_workspace_is_kept(self) -> None:
+        runs = self.root / "runs"
+        runs.mkdir()
+        ledger = Ledger(self.root / "ledger.db", runs)
+        spec = ExecutionSpec(
+            "task", "project", "/repo", "title", "Cleanup fixture", request_id="req-integration",
+        )
+        ledger.create_run(spec, run_id="run-wait", base_sha="abc", resolved_mode="decompose")
+        scan = self.root / "scan"
+        shard = scan / "hflow-shard-work"
+        integration = scan / "hflow-integration-work"
+        orphan = scan / "hflow-orphan-work"
+        for path in (shard, integration, orphan):
+            _write(path / "main.txt", b"keep")
+            (path / ".git").write_text("gitdir: ../repo.git\n", encoding="utf-8")
+            _backdate(path, hours=72)
+        ledger.register_attempt(
+            "run-wait", "task", "att-shard", runner="mock", work_dir=str(shard), status="running",
+        )
+        ledger.update_run_status("run-wait", "awaiting_closeout", summary={
+            "status": "awaiting_closeout",
+            "work_dir": str(integration),
+        })
+        report = run_prune(PrunePolicy(
+            runs_dir=runs,
+            tmp_dirs=[scan],
+            max_age_days=1,
+            tmp_max_age_hours=1,
+            max_total_mb=1 / (1024 * 1024),
+        ), apply=True)
+        self.assertTrue(report.ok, report.errors)
+        self.assertIn("run-wait", report.skipped_active_runs)
+        self.assertTrue((shard / "main.txt").is_file())
+        self.assertTrue((integration / "main.txt").is_file())
+        self.assertFalse(orphan.exists())
+
     def test_ledger_override_is_read_without_writing_and_protects_its_runs(self) -> None:
         home = self.root / "home"
         db = self.root / "custom" / "ledger.db"

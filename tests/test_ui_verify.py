@@ -882,6 +882,36 @@ class CaptureTests(unittest.TestCase):
         self.assertEqual(result.output_dir, str(created))
         self.assertTrue(created.is_dir())
 
+    def test_spawn_error_keeps_auto_output_dir_for_cleanup(self) -> None:
+        created: dict[str, Path] = {}
+        real_prepare = ui_verify._prepare_output_dir
+
+        def prepare(output_dir: str | Path) -> Path:
+            path = real_prepare(output_dir)
+            created["out"] = path
+            return path
+
+        with patch("hflow.ui_verify._prepare_output_dir", side_effect=prepare), \
+                patch("hflow.ui_verify._run_group", side_effect=RuntimeError("spawn failed")):
+            result = capture_ui(UiVerifyPolicy(record_command="record"))
+        leaked = created["out"]
+        self.addCleanup(lambda: shutil.rmtree(leaked, ignore_errors=True))
+        self.assertEqual(result.status, "capture_error")
+        self.assertEqual(result.reason, "internal_error")
+        self.assertEqual(result.output_dir, str(leaked))
+        self.assertTrue(leaked.is_dir())
+
+        with patch("hflow.ui_verify.ui_verify_config", return_value=_ui_cfg(cleanup_raw_capture=True)), \
+                patch("hflow.ui_verify._prepare_output_dir", side_effect=prepare), \
+                patch("hflow.ui_verify._run_group", side_effect=RuntimeError("spawn failed")):
+            cleaned = run_ui_verification(
+                UiVerifyPolicy(mode="always", record_command="record"),
+                skip_review=True,
+            )
+        self.assertEqual(cleaned.status, "capture_error")
+        self.assertFalse(created["out"].exists())
+        self.assertTrue(leaked.is_dir())
+
 
 class PublishAndRunTests(unittest.TestCase):
     def setUp(self) -> None:
@@ -1070,6 +1100,44 @@ class PublishAndRunTests(unittest.TestCase):
         self.assertFalse(recorded.blocked)
         self.assertEqual(recorded.manifest_id, "artifact-1")
         self.assertEqual(memory.verdicts[0].kind, "ui_visual")
+
+    def test_skip_review_does_not_pass_required_criteria(self) -> None:
+        policy = UiVerifyPolicy(
+            mode="always",
+            base_url="http://127.0.0.1:9",
+            acceptance_criteria=["Save button is visible", "URL shows /dashboard"],
+            required=True,
+        )
+        memory = _Memory()
+        with patch("hflow.ui_verify.capture_ui", return_value=self._capture()), \
+                patch("hflow.ui_verify.ui_review.run_vlm_review") as skipped:
+            recorded = run_ui_verification(
+                policy,
+                memory=memory,
+                run_id="run-1",
+                task_id="task-1",
+                attempt_id="att-1",
+                subject_sha="abc123456789",
+                skip_review=True,
+                run_dir=self.out,
+            )
+        skipped.assert_not_called()
+        self.assertEqual(recorded.decision, "fail")
+        self.assertTrue(recorded.blocked)
+        verdict = memory.verdicts[0]
+        self.assertEqual(verdict.decision, "fail")
+        self.assertGreaterEqual(sum(
+            1 for item in verdict.findings if isinstance(item, dict) and item.get("severity") == "P0"
+        ), 2)
+        gate = closeout_gate(
+            _Ledger([verdict]),
+            "run-1",
+            head_sha="abc123456789",
+            policy=policy,
+        )
+        self.assertEqual(gate.state, "blocked")
+        self.assertTrue(gate.blocked)
+        self.assertEqual(gate.reason, "acceptance criteria were not satisfied")
 
     def test_review_mp4_does_not_republish_raw_webm(self) -> None:
         review_mp4 = self.out / "review.mp4"
@@ -1485,6 +1553,41 @@ class GateTests(unittest.TestCase):
         )
         self.assertEqual(soft.state, "inconclusive")
         self.assertFalse(soft.blocked)
+
+        bare_pass = self._verdict()
+        criteria_policy = UiVerifyPolicy(
+            mode="always",
+            acceptance_criteria=["Save button is visible"],
+        )
+        skipped = closeout_gate(
+            _Ledger([bare_pass]),
+            "run-1",
+            head_sha="abc123456789",
+            policy=criteria_policy,
+        )
+        self.assertEqual(skipped.state, "blocked")
+        self.assertTrue(skipped.blocked)
+        covered = self._verdict(findings=[
+            {"type": UI_TELEMETRY_SUMMARY_TYPE, "severity": "info"},
+            {
+                "type": "ui_criteria",
+                "severity": "info",
+                "criteria_results": [{
+                    "criterion": "Save button is visible",
+                    "status": "pass",
+                    "evidence": "Save is on screen.",
+                    "timestamp_sec": 1,
+                }],
+            },
+        ])
+        accepted = closeout_gate(
+            _Ledger([covered]),
+            "run-1",
+            head_sha="abc123456789",
+            policy=criteria_policy,
+        )
+        self.assertEqual(accepted.state, "pass")
+        self.assertFalse(accepted.blocked)
 
     def test_waive_submits_human_pass_and_gate_accepts_it(self) -> None:
         prior = self._verdict(
