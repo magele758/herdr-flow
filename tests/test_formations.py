@@ -13,7 +13,10 @@ import unittest
 from unittest.mock import patch
 
 from hflow.comms import EventComms
-from hflow.contracts import AuditVerdict, EventEmitter, ExecutionSpec, QaPolicy, RunnerProfile, VerifyResult
+from hflow.contracts import (
+    AuditVerdict, CloseoutPolicy, DeliveryPolicy, DeliveryResult, EventEmitter, ExecutionSpec,
+    QaPolicy, RunnerProfile, VerifyResult,
+)
 from hflow.formations import FormationOrchestrator, _HYPOTHESES, resolve_formation
 from hflow.ledger import Ledger, LedgerConflictError
 from hflow.memory import SharedMemory, materialize_worktree
@@ -110,6 +113,18 @@ class FakeExecutor:
         self.cleanup_calls += 1
 
 
+class ScriptedDelivery:
+    def __init__(self, *results):
+        self.results = list(results)
+        self.calls = []
+
+    def deliver(self, spec, **kwargs):
+        self.calls.append({"spec": spec, **kwargs})
+        if not self.results:
+            raise AssertionError("deliver called with no scripted result")
+        return self.results.pop(0)
+
+
 def install_rule_pack(test, home, **rule):
     pack = home / "rules" / "demo"
     pack.mkdir(parents=True, exist_ok=True)
@@ -204,13 +219,14 @@ class FormationTests(unittest.TestCase):
             qa_policy=QaPolicy(skip_audit=True), target_branch="main",
         ), **kwargs)
 
-    def orchestrator(self, spec, *, executor=None, ledger=None):
+    def orchestrator(self, spec, *, executor=None, ledger=None, delivery_engine=None):
         ledger = ledger or self.ledger
         emitter = EventEmitter(json_mode=True, stream=self.stream)
         comms = EventComms(ledger, emitter, hc_wakeup_fn=lambda *_: True)
         return FormationOrchestrator(
             spec, executor or self.executor, emitter, ledger=ledger, comms=comms,
             memory=SharedMemory(ledger, comms), resources=ResourceManager(ledger),
+            delivery_engine=delivery_engine,
         )
 
     def events(self, result, kind=None):
@@ -777,6 +793,143 @@ class FormationTests(unittest.TestCase):
 
             decomp_plan = FormationOrchestrator(self.spec("decompose", dry_run=True), None).plan_preview()
             self.assertEqual(decomp_plan["runners"][:2], ["grok", "cursor-mid"])
+
+    def test_preview_includes_delivery_only_when_policy_is_set(self):
+        plain = self.orchestrator(self.spec(dry_run=True)).plan_preview()
+        self.assertNotIn("delivery", plain)
+        judged = self.orchestrator(self.spec(
+            dry_run=True, delivery=DeliveryPolicy(autonomy="judge"),
+        )).plan_preview()
+        self.assertEqual(judged["delivery"]["autonomy"], "judge")
+        for key in ("mode", "closeout_mode", "verify_command", "dry_run", "status", "runners"):
+            self.assertEqual(judged[key], plain[key])
+
+    def test_manual_mode_stays_awaiting_closeout_with_delivery_engine(self):
+        engine = ScriptedDelivery(DeliveryResult(
+            delivery_id="dlv-unused", status="delivered", ok=True, summary="should not run",
+        ))
+        result = self.orchestrator(self.spec(), delivery_engine=engine).execute()
+        self.assertEqual(result["status"], "awaiting_closeout")
+        self.assertTrue(result["ok"])
+        self.assertNotIn("delivery", result)
+        self.assertEqual(engine.calls, [])
+        self.assertEqual(self.ledger.get_run(result["run_id"])["status"], "awaiting_closeout")
+
+    def test_auto_merge_skips_judge_delivery(self):
+        engine = ScriptedDelivery(DeliveryResult(
+            delivery_id="dlv-unused", status="delivered", ok=True, summary="should not run",
+        ))
+        spec = replace(
+            self.spec(delivery=DeliveryPolicy(autonomy="judge")),
+            closeout_policy=CloseoutPolicy(mode="auto_merge"),
+        )
+        result = self.orchestrator(spec, delivery_engine=engine).execute()
+        self.assertEqual(result["status"], "completed")
+        self.assertEqual(result["closeout"]["status"], "merged")
+        self.assertNotIn("delivery", result)
+        self.assertEqual(engine.calls, [])
+
+    def test_judge_delivery_completed(self):
+        delivered = DeliveryResult(
+            delivery_id="dlv-done", status="delivered", ok=True, summary="shipped",
+            closeout={"ok": True, "status": "merged"},
+        )
+        engine = ScriptedDelivery(delivered)
+        result = self.orchestrator(
+            self.spec(delivery=DeliveryPolicy(autonomy="judge")), delivery_engine=engine,
+        ).execute()
+        self.assertEqual(result["status"], "completed")
+        self.assertTrue(result["ok"])
+        self.assertEqual(result["delivery"]["status"], "delivered")
+        self.assertEqual(result["delivery"]["delivery_id"], "dlv-done")
+        self.assertEqual(result["closeout"], {"ok": True, "status": "merged"})
+        self.assertEqual(len(engine.calls), 1)
+        call = engine.calls[0]
+        self.assertEqual(call["repo_path"], str(self.repo))
+        self.assertEqual(call["target_branch"], "main")
+        self.assertEqual(call["subject_sha"], result["subject_sha"])
+        self.assertEqual(call["gates"]["qa"]["passed"], True)
+        self.assertEqual(call["gates"]["ui_verify"], {"state": "off", "passed": True, "blocked": False})
+        self.assertEqual(self.events(result, "closeout_started"), [])
+        self.assertEqual(self.ledger.get_run(result["run_id"])["status"], "completed")
+
+    def test_judge_delivery_needs_fix_then_redelivers(self):
+        needs_fix = DeliveryResult(
+            delivery_id="dlv-fix", status="needs_fix", ok=False, summary="repair the helper",
+            verdict={"fix_instructions": ["rename the helper", "add a test"]},
+        )
+        delivered = DeliveryResult(
+            delivery_id="dlv-done", status="delivered", ok=True, summary="shipped",
+        )
+        engine = ScriptedDelivery(needs_fix, delivered)
+        writes = {"n": 0}
+
+        def wait(task, round_idx):
+            writes["n"] += 1
+            target = Path(task.work_dir) / f"{task.name}.txt"
+            target.write_text(f"{task.name}:{round_idx}:{writes['n']}\n", encoding="utf-8")
+            git(task.work_dir, "add", "--", target.name)
+            git(task.work_dir, "commit", "-qm", f"{task.name} step {writes['n']}")
+            return {"returncode": 0, "summary": f"{task.name} step {writes['n']}"}
+
+        self.executor.on_wait = wait
+        result = self.orchestrator(
+            self.spec(delivery=DeliveryPolicy(autonomy="judge", max_fix_rounds=1)),
+            delivery_engine=engine,
+        ).execute()
+        self.assertEqual(result["status"], "completed")
+        self.assertTrue(result["ok"])
+        self.assertEqual(result["delivery"]["delivery_id"], "dlv-done")
+        self.assertEqual(len(engine.calls), 2)
+        self.assertEqual(
+            [item[0] for item in self.executor.verifications],
+            ["check", "check"],
+        )
+        self.assertIn(("driver", 1, "rename the helper\nadd a test"), self.executor.messages)
+        self.assertNotEqual(engine.calls[0]["subject_sha"], engine.calls[1]["subject_sha"])
+        self.assertEqual(engine.calls[1]["subject_sha"], result["subject_sha"])
+        self.assertEqual(engine.calls[1]["subject_sha"], self.executor.verifications[1][2])
+        self.assertEqual(self.events(result, "closeout_started"), [])
+
+    def test_judge_delivery_needs_human_blocks_with_escalation_report(self):
+        waiting = DeliveryResult(
+            delivery_id="dlv-human", status="needs_human", ok=False, summary="need a product decision",
+        )
+        engine = ScriptedDelivery(waiting)
+        result = self.orchestrator(
+            self.spec(delivery=DeliveryPolicy(autonomy="strict")), delivery_engine=engine,
+        ).execute()
+        self.assertEqual(result["status"], "blocked")
+        self.assertFalse(result["ok"])
+        self.assertEqual(result["reason"], "need a product decision")
+        self.assertIn("needs_human", result["escalation_report"])
+        self.assertIn("need a product decision", result["escalation_report"])
+        self.assertEqual(result["delivery"]["status"], "needs_human")
+        self.assertEqual(len(engine.calls), 1)
+        self.assertEqual(self.executor.messages, [])
+        self.assertEqual(self.ledger.get_run(result["run_id"])["status"], "blocked")
+
+    def test_unresolved_auto_delivery_uses_matched_repo_rule(self):
+        class _Pack:
+            delivery = {"autonomy": "judge", "target_branch": "pack-branch"}
+
+        delivered = DeliveryResult(delivery_id="dlv-rule", status="delivered", ok=True, summary="shipped")
+        engine = ScriptedDelivery(delivered)
+        spec = self.spec(delivery=DeliveryPolicy.from_dict({"target_branch": "spec-branch"}))
+        orchestrator = self.orchestrator(spec, delivery_engine=engine)
+        orchestrator._repo_rules = [_Pack()]
+        result = orchestrator.execute()
+        self.assertEqual(result["status"], "completed")
+        self.assertTrue(result["ok"])
+        self.assertEqual(engine.calls[0]["target_branch"], "spec-branch")
+
+        manual = ScriptedDelivery(delivered)
+        pinned = self.spec(delivery=DeliveryPolicy.from_dict({"autonomy": "manual"}))
+        pinned_orchestrator = self.orchestrator(pinned, delivery_engine=manual)
+        pinned_orchestrator._repo_rules = [_Pack()]
+        pinned_result = pinned_orchestrator.execute()
+        self.assertEqual(pinned_result["status"], "awaiting_closeout")
+        self.assertEqual(manual.calls, [])
 
 
 if __name__ == "__main__":

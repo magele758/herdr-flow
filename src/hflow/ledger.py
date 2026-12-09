@@ -19,6 +19,7 @@ from .contracts import (
     AuditVerdict,
     BoardTask,
     Briefing,
+    DeliveryResult,
     EventEnvelope,
     ExecutionSpec,
     NextCheckpoint,
@@ -152,6 +153,19 @@ CREATE TABLE IF NOT EXISTS incidents (
 );
 CREATE UNIQUE INDEX IF NOT EXISTS incidents_by_fp_runner ON incidents(fingerprint, runner_id, host_id);
 CREATE INDEX IF NOT EXISTS incidents_by_status ON incidents(status, last_seen_at);
+CREATE TABLE IF NOT EXISTS deliveries (
+    delivery_id TEXT PRIMARY KEY,
+    run_id TEXT NOT NULL DEFAULT '',
+    repo_path TEXT NOT NULL DEFAULT '',
+    subject_sha TEXT NOT NULL DEFAULT '',
+    status TEXT NOT NULL,
+    target TEXT NOT NULL DEFAULT '',
+    pr_url TEXT NOT NULL DEFAULT '',
+    data TEXT NOT NULL,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS deliveries_by_run ON deliveries(run_id, updated_at DESC);
 COMMIT;
 """
 
@@ -947,3 +961,60 @@ class Ledger:
                 (binary, *categories),
             )
             return int(cur.rowcount or 0)
+
+    def upsert_delivery(self, record: DeliveryResult | dict[str, Any]) -> dict[str, Any]:
+        """Persist or update an idempotent delivery state-machine record."""
+        data = record.to_dict() if isinstance(record, DeliveryResult) else dict(record)
+        now = utc_now_iso()
+        delivery_id = str(data.get("delivery_id") or new_id("dlv"))
+        data["delivery_id"] = delivery_id
+        data.setdefault("created_at", now)
+        data["updated_at"] = now
+        run_id = str(data.get("run_id") or "")
+        repo_path = str(data.get("repo_path") or "")
+        subject_sha = str(data.get("subject_sha") or "")
+        status = str(data.get("status") or "pending")
+        target = str(data.get("target") or "")
+        pr_url = str(data.get("pr_url") or "")
+        encoded = json.dumps(data, ensure_ascii=False, sort_keys=True)
+        with self._write() as db:
+            db.execute(
+                """INSERT INTO deliveries
+                   (delivery_id, run_id, repo_path, subject_sha, status, target, pr_url, data, created_at, updated_at)
+                   VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                   ON CONFLICT (delivery_id) DO UPDATE SET
+                       run_id = excluded.run_id,
+                       repo_path = excluded.repo_path,
+                       subject_sha = excluded.subject_sha,
+                       status = excluded.status,
+                       target = excluded.target,
+                       pr_url = excluded.pr_url,
+                       data = excluded.data,
+                       updated_at = excluded.updated_at""",
+                (delivery_id, run_id, repo_path, subject_sha, status, target, pr_url, encoded, data["created_at"], now),
+            )
+        return data
+
+    def get_delivery(self, delivery_id: str) -> dict[str, Any] | None:
+        row = self._one("SELECT data FROM deliveries WHERE delivery_id = ?", (delivery_id,))
+        return json.loads(row["data"]) if row is not None else None
+
+    def latest_delivery_for_run(self, run_id: str) -> dict[str, Any] | None:
+        row = self._one(
+            "SELECT data FROM deliveries WHERE run_id = ? ORDER BY updated_at DESC, rowid DESC LIMIT 1",
+            (run_id,),
+        )
+        return json.loads(row["data"]) if row is not None else None
+
+    def list_deliveries(self, *, run_id: str = "", limit: int = 50) -> list[dict[str, Any]]:
+        if run_id:
+            rows = self._all(
+                "SELECT data FROM deliveries WHERE run_id = ? ORDER BY updated_at DESC, rowid DESC LIMIT ?",
+                (run_id, max(1, int(limit))),
+            )
+        else:
+            rows = self._all(
+                "SELECT data FROM deliveries ORDER BY updated_at DESC, rowid DESC LIMIT ?",
+                (max(1, int(limit))),
+            )
+        return [json.loads(row["data"]) for row in rows]

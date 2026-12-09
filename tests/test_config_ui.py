@@ -222,6 +222,81 @@ class ConfigUiTests(unittest.TestCase):
         bootstrap = json.loads(html.split('<script id="bootstrap" type="application/json">', 1)[1].split("</script>", 1)[0])
         self.assertEqual(bootstrap["state"]["worker_view"]["default_view"], "split")
 
+    def test_delivery_mutation_state_validation_and_html(self):
+        for key in ("HFLOW_DELIVERY", "HFLOW_DELIVERY_TARGET", "HFLOW_DELIVERY_INBOX"):
+            previous = os.environ.pop(key, None)
+            if previous is not None:
+                self.addCleanup(os.environ.__setitem__, key, previous)
+        fresh = config_ui.get_config_state(**self.options)["delivery"]
+        self.assertEqual(fresh["autonomy"], "manual")
+        self.assertEqual(fresh["default_target"], "pr_auto_merge")
+        self.assertEqual(fresh["autonomy_modes"], ["manual", "judge", "strict"])
+        self.assertIn("custom_ship", fresh["targets"])
+        self.assertEqual(fresh["judge_slot_options"][0], "high")
+        self.assertIn("cursor-high", fresh["judge_slot_options"])
+        state = self.mutate(
+            "set_delivery", autonomy="strict", default_target="push_branch", judge_slot="cursor-high",
+            min_confidence=0.5, max_fix_rounds=1, ci_timeout_secs=60, dual_for_high_risk=False,
+            notify_inbox=False, notify_on_delivered=True,
+        )
+        delivery = state["delivery"]
+        self.assertEqual(delivery["autonomy"], "strict")
+        self.assertEqual(delivery["default_target"], "push_branch")
+        self.assertEqual(delivery["judge_slot"], "cursor-high")
+        self.assertEqual(delivery["min_confidence"], 0.5)
+        self.assertEqual((delivery["max_fix_rounds"], delivery["ci_timeout_secs"]), (1, 60))
+        self.assertFalse(delivery["dual_for_high_risk"])
+        self.assertFalse(delivery["notify_inbox"])
+        self.assertTrue(delivery["notify_on_delivered"])
+        stored = json.loads(self.config_path.read_text(encoding="utf-8"))["delivery"]
+        self.assertEqual(stored["autonomy"], "strict")
+        self.assertEqual(stored["judge_slot"], "cursor-high")
+        partial = self.mutate("set_delivery", max_fix_rounds=4)
+        self.assertEqual((partial["delivery"]["autonomy"], partial["delivery"]["max_fix_rounds"]), ("strict", 4))
+        before = self.config_path.read_bytes()
+        rejected = (
+            {"autonomy": "auto"},
+            {"autonomy": "yolo"},
+            {"default_target": "prod"},
+            {"judge_slot": "not-a-real-slot"},
+            {"min_confidence": 1.2},
+            {"min_confidence": -0.1},
+            {"min_confidence": True},
+            {"max_fix_rounds": 11},
+            {"max_fix_rounds": -1},
+            {"max_fix_rounds": True},
+            {"ci_timeout_secs": 29},
+            {"ci_timeout_secs": 7201},
+            {"dual_for_high_risk": "yes"},
+            {"notify_inbox": 1},
+            {"notify_on_delivered": "on"},
+            {"extra": True},
+        )
+        for payload in rejected:
+            with self.subTest(payload=payload):
+                with self.assertRaises(ValueError):
+                    self.mutate("set_delivery", **payload)
+                self.assertEqual(self.config_path.read_bytes(), before)
+        with self.assertRaisesRegex(ValueError, "at least one field"):
+            self.mutate("set_delivery")
+        with self.assertRaisesRegex(ValueError, "Unexpected mutation fields"):
+            self.mutate("reset_delivery", autonomy="judge")
+        self.assertEqual(self.config_path.read_bytes(), before)
+        state = self.mutate("reset_delivery")
+        self.assertEqual(state["delivery"]["autonomy"], "manual")
+        self.assertEqual(state["delivery"]["notify_inbox"], True)
+        self.assertNotIn("delivery", json.loads(self.config_path.read_text(encoding="utf-8")))
+        self.mutate("set_delivery", autonomy="judge", min_confidence=1, max_fix_rounds=0, ci_timeout_secs=7200)
+        html = config_ui.render_config_html(initial_state=config_ui.get_config_state(**self.options), api_token="tok")
+        self.assertIn("自主交付与高阶裁判（Autonomous Delivery）", html)
+        self.assertIn("mutate('set_delivery',changes)", html)
+        self.assertIn("mutate('reset_delivery')", html)
+        self.assertIn("deliverySettings()", html)
+        self.assertIn("workerView(),deliverySettings()", html)
+        bootstrap = json.loads(html.split('<script id="bootstrap" type="application/json">', 1)[1].split("</script>", 1)[0])
+        self.assertEqual(bootstrap["state"]["delivery"]["autonomy"], "judge")
+        self.assertEqual(bootstrap["state"]["delivery"]["judge_slot_options"][0], "high")
+
     def test_refresh_catalog_publishes_discovery_without_writing_config(self):
         with patch.object(model_stack, "discover_all_clis", return_value=self.catalog()) as discover:
             config_ui.get_config_state(**self.options)

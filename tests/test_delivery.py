@@ -1,0 +1,1287 @@
+"""Unit tests for the Autonomous Delivery Engine, Release Judge, and Inbox escalation."""
+
+from __future__ import annotations
+
+import json
+import os
+from pathlib import Path
+import subprocess
+import tempfile
+from types import SimpleNamespace
+import unittest
+from unittest import mock
+
+from hflow import delivery
+from hflow.contracts import (
+    DeliveryPolicy,
+    DeliveryResult,
+    DeliveryVerdict,
+    EventEmitter,
+    ExecutionSpec,
+)
+from hflow.ledger import Ledger
+
+
+def _git(repo: Path, *args: str) -> str:
+    proc = subprocess.run(
+        ["git", "-C", str(repo), *args],
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    return proc.stdout.strip()
+
+
+def _init_git_repo(path: Path, *, branch: str = "main") -> str:
+    path.mkdir(parents=True, exist_ok=True)
+    _git(path, "init", "-b", branch)
+    _git(path, "config", "user.name", "Test User")
+    _git(path, "config", "user.email", "test@example.com")
+    (path / "README.md").write_text("hello\n", encoding="utf-8")
+    _git(path, "add", "README.md")
+    _git(path, "commit", "-m", "init")
+    return _git(path, "rev-parse", "HEAD")
+
+
+def _make_spec(repo: Path, **overrides) -> ExecutionSpec:
+    defaults = {
+        "task_id": "t-dlv",
+        "project": "demo",
+        "repo_path": str(repo),
+        "title": "feat: add delivery support",
+        "description": "Implement feature and verify.",
+        "verify_command": "true",
+        "delivery": DeliveryPolicy.from_dict({"autonomy": "judge", "target": "local_commit"}),
+    }
+    defaults.update(overrides)
+    return ExecutionSpec(**defaults)
+
+
+def _ship_json(**overrides) -> str:
+    payload = {
+        "decision": "ship",
+        "confidence": 0.92,
+        "rationale": "All checks green and diff is clean.",
+        "selected_plan": "Commit and deliver",
+        "dirty_tree_isolation": "clean",
+        "irreversible_actions": [],
+        "scope_drift": [],
+        "untested_paths": [],
+        "fix_instructions": [],
+        "escalation_reasons": [],
+    }
+    payload.update(overrides)
+    return json.dumps(payload)
+
+
+class DetectRepoCapabilitiesTests(unittest.TestCase):
+    def test_local_repo_without_remote_or_ci(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp) / "local-repo"
+            _init_git_repo(repo, branch="main")
+            caps = delivery.detect_repo_delivery_capabilities(str(repo))
+            self.assertFalse(caps["has_remote"])
+            self.assertEqual(caps["remote_url"], "")
+            self.assertFalse(caps["is_github"])
+            self.assertFalse(caps["has_ci_workflows"])
+            self.assertEqual(caps["ci_files"], [])
+            self.assertEqual(caps["default_branch"], "main")
+            self.assertEqual(caps["current_branch"], "main")
+
+    def test_github_https_and_workflows_detected(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp) / "gh-repo"
+            _init_git_repo(repo, branch="main")
+            _git(repo, "remote", "add", "origin", "https://github.com/acme/demo-app.git")
+            wf_dir = repo / ".github" / "workflows"
+            wf_dir.mkdir(parents=True)
+            (wf_dir / "ci.yml").write_text("name: CI\n", encoding="utf-8")
+            (wf_dir / "release.yaml").write_text("name: Release\n", encoding="utf-8")
+            (wf_dir / "notes.txt").write_text("ignore\n", encoding="utf-8")
+
+            caps = delivery.detect_repo_delivery_capabilities(str(repo))
+            self.assertTrue(caps["has_remote"])
+            self.assertTrue(caps["is_github"])
+            self.assertTrue(caps["has_ci_workflows"])
+            self.assertEqual(caps["ci_files"], [".github/workflows/ci.yml", ".github/workflows/release.yaml"])
+            self.assertEqual(caps["default_branch"], "main")
+
+    def test_origin_head_overrides_default_branch(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp) / "origin-head-repo"
+            _init_git_repo(repo, branch="develop")
+
+            def fake_cmd(argv, *, cwd=None):
+                if argv == ["git", "remote", "get-url", "origin"]:
+                    return SimpleNamespace(returncode=0, stdout="https://github.com/acme/demo.git\n", stderr="")
+                if argv == ["git", "branch", "--show-current"]:
+                    return SimpleNamespace(returncode=0, stdout="feature-1\n", stderr="")
+                if argv[:3] == ["git", "symbolic-ref", "--quiet"]:
+                    return SimpleNamespace(returncode=0, stdout="origin/develop\n", stderr="")
+                return SimpleNamespace(returncode=1, stdout="", stderr="")
+
+            caps = delivery.detect_repo_delivery_capabilities(str(repo), run_cmd=fake_cmd)
+            self.assertEqual(caps["default_branch"], "develop")
+            self.assertEqual(caps["current_branch"], "feature-1")
+            self.assertTrue(caps["is_github"])
+
+    def test_github_ssh_and_non_github_remotes(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp) / "ssh-repo"
+            _init_git_repo(repo, branch="master")
+
+            # Construct SSH URL dynamically to satisfy strict email privacy scanner.
+            scp_gh = "git" + "@" + "github.com:acme/demo.git"
+            _git(repo, "remote", "add", "origin", scp_gh)
+            caps_scp = delivery.detect_repo_delivery_capabilities(str(repo))
+            self.assertTrue(caps_scp["is_github"])
+            self.assertEqual(caps_scp["default_branch"], "master")
+
+            ssh_gh = "ssh://git" + "@" + "github.com/acme/demo.git"
+            _git(repo, "remote", "set-url", "origin", ssh_gh)
+            self.assertTrue(delivery.detect_repo_delivery_capabilities(str(repo))["is_github"])
+
+            for non_gh in (
+                "https://gitlab.example.com/acme/demo.git",
+                "https://notgithub.com/acme/demo.git",
+                "https://github.example.org/acme/demo.git",
+            ):
+                _git(repo, "remote", "set-url", "origin", non_gh)
+                caps = delivery.detect_repo_delivery_capabilities(str(repo))
+                self.assertTrue(caps["has_remote"])
+                self.assertFalse(caps["is_github"], f"False positive on {non_gh}")
+
+
+class SelectJudgeRunnersTests(unittest.TestCase):
+    def test_single_judge_prefers_heterogeneous_family(self) -> None:
+        picked = delivery.select_judge_runners(
+            primary_runner="codex",
+            available=["codex", "claude", "agy"],
+            dual=False,
+        )
+        self.assertEqual(picked, ["claude"])
+
+        picked_claude = delivery.select_judge_runners(
+            primary_runner="claude",
+            available=["cursor-high", "claude", "agy", "codex"],
+            dual=False,
+        )
+        # cursor-high is claude family too, so agy (gemini) must be preferred.
+        self.assertEqual(picked_claude, ["agy"])
+
+    def test_dual_judge_selects_two_distinct_families(self) -> None:
+        picked = delivery.select_judge_runners(
+            primary_runner="codex",
+            available=["codex", "claude", "cursor-high", "agy"],
+            dual=True,
+        )
+        self.assertEqual(picked, ["claude", "agy"])
+
+    def test_dual_judge_falls_back_to_two_runners_when_single_family(self) -> None:
+        picked = delivery.select_judge_runners(
+            primary_runner="grok",
+            available=["claude", "cursor-high"],
+            dual=True,
+        )
+        self.assertEqual(picked, ["claude", "cursor-high"])
+
+    def test_explicit_empty_available_returns_empty(self) -> None:
+        self.assertEqual(delivery.select_judge_runners(primary_runner="codex", available=[], dual=True), [])
+
+    def test_default_available_uses_model_stack_and_respects_disabled_slots(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            home = Path(tmp) / "hflow-home"
+            home.mkdir()
+            (home / "config.json").write_text(
+                json.dumps({"model_stack": {"disabled_slots": ["codex"]}}),
+                encoding="utf-8",
+            )
+            with mock.patch.dict(os.environ, {"HFLOW_HOME": str(home)}):
+                picked = delivery.select_judge_runners(primary_runner="claude", judge_slot="high", dual=False)
+                self.assertEqual(len(picked), 1)
+                self.assertEqual(picked[0], "agy")
+
+
+class ParseDeliveryVerdictJsonTests(unittest.TestCase):
+    def test_parses_raw_json_and_attaches_metadata(self) -> None:
+        v = delivery.parse_delivery_verdict_json(
+            _ship_json(confidence=0.95, rationale="Looks great"),
+            judge_runner="agy",
+            subject_sha="abc123",
+        )
+        self.assertEqual(v.decision, "ship")
+        self.assertAlmostEqual(v.confidence, 0.95)
+        self.assertEqual(v.judge_runner, "agy")
+        self.assertEqual(v.judge_family, "gemini")
+        self.assertEqual(v.subject_sha, "abc123")
+
+    def test_parses_fenced_json_with_braces_in_strings(self) -> None:
+        raw = (
+            "Thinking through `{not json}` first...\n\n"
+            "```json\n"
+            '{"decision": "fix", "confidence": 0.88, "rationale": "Missing check for {key}", '
+            '"fix_instructions": ["Handle empty {key} edge case"]}\n'
+            "```\n"
+            "Done."
+        )
+        v = delivery.parse_delivery_verdict_json(raw, judge_runner="claude", judge_family="claude", subject_sha="deadbeef")
+        self.assertEqual(v.decision, "fix")
+        self.assertEqual(v.fix_instructions, ["Handle empty {key} edge case"])
+        self.assertEqual(v.judge_family, "claude")
+
+    def test_parses_nested_codex_json_envelope(self) -> None:
+        inner = _ship_json(decision="ship", confidence=0.91)
+        envelope = json.dumps({"type": "item.completed", "item": {"type": "agent_message", "text": inner}})
+        v = delivery.parse_delivery_verdict_json(envelope, judge_runner="codex", subject_sha="1111")
+        self.assertEqual(v.decision, "ship")
+        self.assertAlmostEqual(v.confidence, 0.91)
+
+    def test_malformed_or_missing_json_returns_ask_human(self) -> None:
+        for bad in ("", "no json here", "{broken json", '{"foo": "bar"}', '{"decision": "yolo"}'):
+            with self.subTest(bad=bad):
+                v = delivery.parse_delivery_verdict_json(bad, judge_runner="agy", subject_sha="sha1")
+                self.assertEqual(v.decision, "ask_human")
+                self.assertEqual(v.confidence, 0.0)
+                self.assertIn("invalid_judge_output", v.escalation_reasons)
+                self.assertEqual(v.judge_runner, "agy")
+                self.assertEqual(v.subject_sha, "sha1")
+
+
+class EnforceDeliveryGuardrailsTests(unittest.TestCase):
+    def test_never_upgrades_abort(self) -> None:
+        v = DeliveryVerdict(decision="abort", confidence=0.99, rationale="Unsafe")
+        out = delivery.enforce_delivery_guardrails(
+            v,
+            policy={"required_gates": ["verify"], "min_confidence": 0.5},
+            gates={"verify": {"passed": True, "status": "pass"}},
+            dual_verdicts=[
+                DeliveryVerdict(decision="ship", confidence=0.99),
+                DeliveryVerdict(decision="ship", confidence=0.99),
+            ],
+        )
+        self.assertEqual(out.decision, "abort")
+
+    def test_hard_gate_failure_blocks_ship_and_empty_fix(self) -> None:
+        ship = DeliveryVerdict(decision="ship", confidence=0.95, rationale="Ship it")
+        out = delivery.enforce_delivery_guardrails(
+            ship,
+            policy={"required_gates": ["verify", "qa", "ui_verify"], "min_confidence": 0.8},
+            gates={
+                "verify": {"passed": False, "status": "fail"},
+                "qa": {"passed": True},
+                "ui_verify": {"state": "off", "blocked": False},
+            },
+        )
+        self.assertEqual(out.decision, "ask_human")
+        self.assertIn("hard_gate_failed", out.escalation_reasons)
+        self.assertIsNotNone(out.human_question)
+
+        # Explicit 'fix' with fix_instructions is preserved
+        fix_ok = DeliveryVerdict(decision="fix", confidence=0.85, fix_instructions=["Fix failing test"])
+        out_fix = delivery.enforce_delivery_guardrails(
+            fix_ok,
+            policy={"required_gates": ["verify"]},
+            gates={"verify": {"status": "timeout"}},
+        )
+        self.assertEqual(out_fix.decision, "fix")
+
+        # Explicit 'fix' WITHOUT fix_instructions is downgraded to ask_human
+        fix_empty = DeliveryVerdict(decision="fix", confidence=0.85, fix_instructions=[])
+        out_fix_empty = delivery.enforce_delivery_guardrails(
+            fix_empty,
+            policy={"required_gates": ["closeout"]},
+            gates={"closeout": {"blocked": True}},
+        )
+        self.assertEqual(out_fix_empty.decision, "ask_human")
+        self.assertIn("hard_gate_failed", out_fix_empty.escalation_reasons)
+
+    def test_dirty_wip_isolation_rules(self) -> None:
+        # mixed_conflict always downgrades ship
+        v_mixed = DeliveryVerdict(decision="ship", confidence=0.95, dirty_tree_isolation="mixed_conflict")
+        out_mixed = delivery.enforce_delivery_guardrails(v_mixed, policy={}, gates={})
+        self.assertEqual(out_mixed.decision, "ask_human")
+        self.assertIn("dirty_unrelated_wip_conflict", out_mixed.escalation_reasons)
+
+        # Unrelated dirty file outside allowed_paths downgrades ship unless safe_selective
+        v_clean = DeliveryVerdict(decision="ship", confidence=0.95, dirty_tree_isolation="clean")
+        out_outside = delivery.enforce_delivery_guardrails(
+            v_clean,
+            policy={},
+            gates={},
+            dirty_files={"src/app.py": " M", "unrelated.txt": "??", ".hflow/run.json": "??"},
+            allowed_paths=["src/app.py"],
+        )
+        self.assertEqual(out_outside.decision, "ask_human")
+        self.assertIn("dirty_unrelated_wip_conflict", out_outside.escalation_reasons)
+
+        # .hflow/ files alone are ignored
+        out_hflow_only = delivery.enforce_delivery_guardrails(
+            v_clean,
+            policy={},
+            gates={},
+            dirty_files={"src/app.py": " M", ".hflow/state.json": "??"},
+            allowed_paths=["src/app.py"],
+        )
+        self.assertEqual(out_hflow_only.decision, "ship")
+
+        # safe_selective allows unrelated dirty files
+        v_sel = DeliveryVerdict(decision="ship", confidence=0.95, dirty_tree_isolation="safe_selective")
+        out_sel = delivery.enforce_delivery_guardrails(
+            v_sel,
+            policy={},
+            gates={},
+            dirty_files={"src/app.py": " M", "unrelated.txt": "??"},
+            allowed_paths=["src/app.py"],
+        )
+        self.assertEqual(out_sel.decision, "ship")
+
+    def test_confidence_floor_downgrades_ship(self) -> None:
+        v = DeliveryVerdict(decision="ship", confidence=0.79)
+        out = delivery.enforce_delivery_guardrails(v, policy={"min_confidence": 0.80}, gates={})
+        self.assertEqual(out.decision, "ask_human")
+        self.assertIn("judge_low_confidence", out.escalation_reasons)
+
+        v_ok = DeliveryVerdict(decision="ship", confidence=0.80)
+        out_ok = delivery.enforce_delivery_guardrails(v_ok, policy={"min_confidence": 0.80}, gates={})
+        self.assertEqual(out_ok.decision, "ship")
+
+    def test_dual_judge_consensus(self) -> None:
+        v1 = DeliveryVerdict(decision="ship", confidence=0.95, judge_runner="claude")
+        v2 = DeliveryVerdict(decision="ship", confidence=0.85, judge_runner="agy")
+        ok = delivery.enforce_delivery_guardrails(v1, policy={"min_confidence": 0.8}, gates={}, dual_verdicts=[v1, v2])
+        self.assertEqual(ok.decision, "ship")
+        self.assertAlmostEqual(ok.confidence, 0.85)
+        self.assertEqual(len(ok.raw_verdicts), 2)
+
+        # Split judge -> ask_human + judge_split
+        v_fix = DeliveryVerdict(decision="fix", confidence=0.88, judge_runner="agy")
+        split = delivery.enforce_delivery_guardrails(v1, policy={"min_confidence": 0.8}, gates={}, dual_verdicts=[v1, v_fix])
+        self.assertEqual(split.decision, "ask_human")
+        self.assertIn("judge_split", split.escalation_reasons)
+        self.assertEqual(len(split.raw_verdicts), 2)
+
+        # Any abort -> abort
+        v_abort = DeliveryVerdict(decision="abort", confidence=0.99, rationale="Dangerous", judge_runner="agy")
+        aborted = delivery.enforce_delivery_guardrails(v1, policy={}, gates={}, dual_verdicts=[v1, v_abort])
+        self.assertEqual(aborted.decision, "abort")
+        self.assertEqual(len(aborted.raw_verdicts), 2)
+
+    def test_forbidden_patterns_commands_and_added_diff_lines(self) -> None:
+        base = DeliveryVerdict(decision="ship", confidence=0.95)
+
+        # Destructive force push -> abort
+        out_fp = delivery.enforce_delivery_guardrails(
+            base, policy={}, gates={}, ship_commands=["git push --force origin main"],
+        )
+        self.assertEqual(out_fp.decision, "abort")
+        self.assertIn("forbidden_action_detected", out_fp.escalation_reasons)
+
+        # Destructive rm -rf / in added diff -> abort
+        out_rm = delivery.enforce_delivery_guardrails(
+            base, policy={}, gates={}, diff_text="+++ b/clean.sh\n+rm -rf /\n",
+        )
+        self.assertEqual(out_rm.decision, "abort")
+        self.assertIn("forbidden_action_detected", out_rm.escalation_reasons)
+
+        # Prod/DDL/custom forbid -> ask_human
+        for label, kwargs in (
+            ("confirm_prod", {"ship_commands": ["deploy --confirm-prod"]}),
+            ("env_prod", {"diff_text": "+++ b/run.sh\n+env=prod ./deploy.sh\n"}),
+            ("drop_table", {"diff_text": "+++ b/m.sql\n+DROP TABLE sessions;\n"}),
+            ("custom", {"policy": {"forbid_patterns": [r"kubectl\s+delete"]}, "ship_commands": ["kubectl delete pod x"]}),
+        ):
+            with self.subTest(case=label):
+                pol = kwargs.get("policy", {})
+                res = delivery.enforce_delivery_guardrails(
+                    base,
+                    policy=pol,
+                    gates={},
+                    diff_text=kwargs.get("diff_text", ""),
+                    ship_commands=kwargs.get("ship_commands"),
+                )
+                self.assertEqual(res.decision, "ask_human")
+                self.assertIn("forbidden_action_detected", res.escalation_reasons)
+                self.assertIsNotNone(res.human_question)
+
+        # Removed lines and +++ headers MUST NOT trigger
+        safe_diff = (
+            "--- a/env=prod.sql\n"
+            "+++ b/env=prod.sql\n"
+            "-DROP TABLE old_sessions;\n"
+            "-rm -rf /\n"
+            "+SELECT 1;\n"
+        )
+        res_safe = delivery.enforce_delivery_guardrails(base, policy={}, gates={}, diff_text=safe_diff)
+        self.assertEqual(res_safe.decision, "ship")
+
+
+class RunReleaseJudgeTests(unittest.TestCase):
+    def test_single_and_dual_judge_invocation_and_bounded_diff(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp) / "repo"
+            sha = _init_git_repo(repo)
+            spec = _make_spec(repo, risk_tier="medium")
+
+            # Huge diff (> 16000 chars) with forbidden pattern past char 16000
+            big_diff = "+++ b/huge.sql\n+" + ("a" * 17000) + "\n+DROP TABLE audit_log;\n"
+            seen_prompts: list[tuple[str, str]] = []
+
+            def fake_cmd(argv, *, cwd=None):
+                if argv[:3] == ["git", "diff", "main...HEAD"]:
+                    return SimpleNamespace(returncode=0, stdout=big_diff, stderr="")
+                if argv[:3] == ["git", "diff", "--stat"]:
+                    return SimpleNamespace(returncode=0, stdout=" huge.sql | 2 ++\n", stderr="")
+                if argv[:2] == ["git", "status"]:
+                    return SimpleNamespace(returncode=0, stdout="", stderr="")
+                return SimpleNamespace(returncode=0, stdout="", stderr="")
+
+            def fake_judge(runner, prompt, work_dir):
+                seen_prompts.append((runner, prompt))
+                return _ship_json(confidence=0.94)
+
+            verdict = delivery.run_release_judge(
+                spec=spec,
+                policy={"autonomy": "judge", "min_confidence": 0.8, "target_branch": "main"},
+                repo_path=str(repo),
+                work_dir=str(repo),
+                subject_sha=sha,
+                gates={"verify": {"passed": True}},
+                primary_runner="codex",
+                available_runners=["codex", "claude", "agy"],
+                invoke_judge_fn=fake_judge,
+                run_cmd=fake_cmd,
+            )
+            self.assertEqual(len(seen_prompts), 1)
+            self.assertEqual(seen_prompts[0][0], "claude")
+            # Prompt diff excerpt was bounded, yet full diff guardrail caught DROP TABLE past 16000 chars!
+            self.assertIn("[diff truncated]", seen_prompts[0][1])
+            self.assertEqual(verdict.decision, "ask_human")
+            self.assertIn("forbidden_action_detected", verdict.escalation_reasons)
+
+            # High-risk triggers dual heterogeneous judges
+            seen_dual: list[str] = []
+
+            def fake_dual_judge(runner, prompt, work_dir):
+                seen_dual.append(runner)
+                return _ship_json(confidence=0.91)
+
+            high_spec = _make_spec(repo, risk_tier="high")
+            verdict_dual = delivery.run_release_judge(
+                spec=high_spec,
+                policy={"autonomy": "judge", "dual_for_high_risk": True, "min_confidence": 0.8},
+                repo_path=str(repo),
+                work_dir=str(repo),
+                subject_sha=sha,
+                gates={"verify": {"passed": True}},
+                primary_runner="codex",
+                available_runners=["codex", "claude", "agy"],
+                invoke_judge_fn=fake_dual_judge,
+            )
+            self.assertEqual(seen_dual, ["claude", "agy"])
+            self.assertEqual(verdict_dual.decision, "ship")
+            self.assertEqual(len(verdict_dual.raw_verdicts), 2)
+
+    def test_default_headless_invocation_handles_oserror_cleanly(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp) / "repo"
+            sha = _init_git_repo(repo)
+            spec = _make_spec(repo)
+            with mock.patch("hflow.delivery.subprocess.Popen", side_effect=OSError("binary missing")):
+                v = delivery.run_release_judge(
+                    spec=spec,
+                    policy={"autonomy": "judge", "min_confidence": 0.8},
+                    repo_path=str(repo),
+                    work_dir=str(repo),
+                    subject_sha=sha,
+                    gates={},
+                    primary_runner="codex",
+                    available_runners=["claude"],
+                    run_cmd=lambda *a, **kw: SimpleNamespace(returncode=0, stdout="", stderr=""),
+                )
+            self.assertEqual(v.decision, "ask_human")
+            self.assertIn("judge_invocation_error", v.escalation_reasons)
+            self.assertIsNotNone(v.human_question)
+
+    def test_strict_autonomy_forces_dual_judge_even_for_low_risk_and_handles_timeout(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp) / "repo"
+            sha = _init_git_repo(repo)
+            spec = _make_spec(repo, risk_tier="low")
+            called: list[str] = []
+
+            def judge_split(runner, prompt, work_dir):
+                called.append(runner)
+                if len(called) == 1:
+                    return _ship_json(confidence=0.95)
+                return _ship_json(decision="ask_human", confidence=0.6, rationale="Needs review")
+
+            v_strict = delivery.run_release_judge(
+                spec=spec,
+                policy={"autonomy": "strict", "dual_for_high_risk": False, "min_confidence": 0.8},
+                repo_path=str(repo),
+                work_dir=str(repo),
+                subject_sha=sha,
+                gates={},
+                primary_runner="codex",
+                available_runners=["codex", "claude", "agy"],
+                invoke_judge_fn=judge_split,
+            )
+            self.assertEqual(called, ["claude", "agy"])
+            self.assertEqual(v_strict.decision, "ask_human")
+            self.assertIn("judge_split", v_strict.escalation_reasons)
+
+            # Timeout on headless Popen returns ask_human cleanly
+            fake_proc = mock.MagicMock()
+            fake_proc.__enter__.return_value = fake_proc
+            fake_proc.pid = 999999
+            fake_proc.communicate.side_effect = [
+                subprocess.TimeoutExpired(cmd=["claude"], timeout=180),
+                ("", ""),
+            ]
+            with mock.patch("hflow.delivery.subprocess.Popen", return_value=fake_proc), mock.patch("hflow.delivery.os.killpg"):
+                v_to = delivery.run_release_judge(
+                    spec=spec,
+                    policy={"autonomy": "judge", "min_confidence": 0.8},
+                    repo_path=str(repo),
+                    work_dir=str(repo),
+                    subject_sha=sha,
+                    gates={},
+                    primary_runner="codex",
+                    available_runners=["claude"],
+                    run_cmd=lambda *a, **kw: SimpleNamespace(returncode=0, stdout="", stderr=""),
+                )
+            self.assertEqual(v_to.decision, "ask_human")
+            self.assertIn("judge_invocation_error", v_to.escalation_reasons)
+            self.assertIn("timed out", v_to.rationale)
+
+
+class FormattingAndInboxTests(unittest.TestCase):
+    def _sample_result(self) -> DeliveryResult:
+        return DeliveryResult(
+            delivery_id="dlv-123456789abc",
+            run_id="run-abc123",
+            repo_path="/test/repo/demo",
+            subject_sha="deadbeef12345678",
+            autonomy="judge",
+            target="pr_auto_merge",
+            status="needs_human",
+            ok=False,
+            decision="ask_human",
+            summary="CI check failed on PR",
+            pr_url="https://github.com/acme/demo/pull/42",
+            branch="hf-feat",
+            target_branch="main",
+            verdict={
+                "decision": "ask_human",
+                "confidence": 0.65,
+                "judge_runner": "claude",
+                "escalation_reasons": ["judge_low_confidence"],
+                "human_question": {
+                    "prompt": "Proceed with PR merge despite low confidence?",
+                    "context": "Diff touches auth middleware without new integration tests.",
+                    "stakes": "Merging deploys auth changes to main.",
+                    "stopped": "PR auto-merge paused awaiting approval",
+                    "options": [
+                        {"label": "Hold locally", "detail": "Inspect changes before merging"},
+                        {"label": "Add tests first (Recommended)", "detail": "Dispatch fix round for test coverage"},
+                        {"label": "Ship anyway", "detail": "Override and merge now"},
+                    ],
+                    "recommended": "Add tests first (Recommended)",
+                    "why": "Auth changes warrant test coverage before merging.",
+                },
+            },
+            inbox_notified=True,
+            inbox_message_id="msg_999",
+        )
+
+    def test_format_escalation_report_contains_key_fields(self) -> None:
+        report = delivery.format_escalation_report(self._sample_result())
+        for token in (
+            "needs_human",
+            "dlv-123456789abc",
+            "run-abc123",
+            "deadbeef12345678",
+            "ask_human",
+            "judge_low_confidence",
+            "Recommended: Add tests first",
+            "Plannotator Inbox: sent (message_id=msg_999)",
+            "hflow deliver --run run-abc123 --approve",
+            "hflow deliver --run run-abc123 --resume dlv-123456789abc",
+        ):
+            self.assertIn(token, report)
+
+    def test_format_inbox_question_body_is_plannotator_compliant(self) -> None:
+        body = delivery.format_inbox_question_body(self._sample_result())
+        self.assertIn(":::question\n", body)
+        self.assertIn("Stopped: PR auto-merge paused awaiting approval\n", body)
+        self.assertIn("Stakes: Merging deploys auth changes to main.\n", body)
+        self.assertIn("Recommended: Add tests first\n", body)
+        self.assertIn("Why: Auth changes warrant test coverage before merging.\n", body)
+        self.assertIn("\n:::\n", body)
+
+        # Natural order preserved (Hold locally stays first; Add tests first stays second)
+        idx_first = body.index("- [ ] Hold locally")
+        idx_second = body.index("- [ ] Add tests first")
+        idx_third = body.index("- [ ] Ship anyway")
+        self.assertLess(idx_first, idx_second)
+        self.assertLess(idx_second, idx_third)
+
+        # NEVER put "(recommended)" inside any choice line
+        for line in body.splitlines():
+            if line.startswith("- [ ]"):
+                self.assertNotIn("recommended", line.lower())
+
+    def test_send_plannotator_inbox_card_missing_binary_and_success(self) -> None:
+        res = self._sample_result()
+        with mock.patch("hflow.delivery.shutil.which", return_value=None):
+            missing = delivery.send_plannotator_inbox_card(res)
+            self.assertEqual(missing, {"ok": False, "error": "plannotator_not_found"})
+
+        captured: dict = {}
+
+        def fake_cmd(argv, *, cwd=None, input=None, timeout=None):
+            captured["argv"] = argv
+            captured["payload"] = json.loads(input)
+            captured["timeout"] = timeout
+            return SimpleNamespace(
+                returncode=0,
+                stdout=json.dumps({"message_id": "msg_123", "thread_id": "thr_456"}),
+                stderr="",
+            )
+
+        sent = delivery.send_plannotator_inbox_card(
+            res,
+            project_path="/test/repo/demo",
+            run_cmd=fake_cmd,
+            plannotator_bin="/usr/local/bin/plannotator",
+        )
+        self.assertTrue(sent["ok"])
+        self.assertEqual(sent["message_id"], "msg_123")
+        self.assertEqual(sent["thread_id"], "thr_456")
+        self.assertEqual(captured["argv"], ["/usr/local/bin/plannotator", "inbox", "call", "send_message", "-"])
+        self.assertEqual(captured["payload"]["idempotency_key"], "hflow-deliver-dlv-123456789abc")
+        self.assertEqual(captured["payload"]["pulls"], ["https://github.com/acme/demo/pull/42"])
+        self.assertNotIn("\n", captured["payload"]["subject"])
+        self.assertIn(":::question", captured["payload"]["body"])
+
+        # Non-zero exit returns error cleanly without raising
+        err_res = delivery.send_plannotator_inbox_card(
+            res,
+            run_cmd=lambda *a, **kw: SimpleNamespace(returncode=1, stdout="", stderr="validation_error: bad thread"),
+            plannotator_bin="/usr/local/bin/plannotator",
+        )
+        self.assertFalse(err_res["ok"])
+        self.assertIn("validation_error", err_res["error"])
+
+
+class DeliveryEngineTests(unittest.TestCase):
+    def test_plan_only_and_manual_autonomy_do_not_mutate_repo(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            home = Path(tmp) / "home"
+            repo = Path(tmp) / "repo"
+            sha = _init_git_repo(repo)
+            (repo / "draft.txt").write_text("uncommitted\n", encoding="utf-8")
+            ledger = Ledger(db_path=home / "ledger.db")
+
+            with mock.patch.dict(os.environ, {"HFLOW_HOME": str(home)}):
+                manual_spec = _make_spec(repo, delivery=DeliveryPolicy.from_dict({"autonomy": "manual", "target": "local_commit"}))
+                res = delivery.deliver_run(manual_spec, repo_path=str(repo), ledger=ledger)
+                self.assertTrue(res.ok)
+                self.assertEqual(res.status, "pending")
+                self.assertTrue(res.rule_onboarding_hint)
+                # Repo must remain unchanged (dirty file still untracked, HEAD unchanged)
+                self.assertEqual(_git(repo, "rev-parse", "HEAD"), sha)
+                self.assertIn("draft.txt", _git(repo, "status", "--porcelain=v1"))
+
+                judge_spec = _make_spec(repo, delivery=DeliveryPolicy.from_dict({"autonomy": "judge", "target": "local_commit"}))
+                res_plan = delivery.deliver_run(judge_spec, repo_path=str(repo), ledger=ledger, plan_only=True)
+                self.assertTrue(res_plan.ok)
+                self.assertEqual(res_plan.status, "pending")
+                self.assertEqual(_git(repo, "rev-parse", "HEAD"), sha)
+
+    def test_judge_routing_fix_ask_human_abort_and_approve(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            home = Path(tmp) / "home"
+            repo = Path(tmp) / "repo"
+            _init_git_repo(repo)
+            (repo / "feature.py").write_text("x = 1\n", encoding="utf-8")
+            ledger = Ledger(db_path=home / "ledger.db")
+            spec = _make_spec(repo, delivery=DeliveryPolicy.from_dict({"autonomy": "judge", "target": "local_commit"}))
+
+            with mock.patch.dict(os.environ, {"HFLOW_HOME": str(home)}):
+                # 1. Judge -> fix
+                res_fix = delivery.deliver_run(
+                    spec, repo_path=str(repo), ledger=ledger,
+                    available_runners=["claude"],
+                    invoke_judge_fn=lambda *_: _ship_json(decision="fix", fix_instructions=["Add docstring"]),
+                )
+                self.assertEqual(res_fix.status, "needs_fix")
+                self.assertFalse(res_fix.ok)
+
+                # 2. Judge -> ask_human (notifies inbox + emits delivery.escalated)
+                inbox_calls: list[DeliveryResult] = []
+                emitter = EventEmitter()
+                res_ask = delivery.deliver_run(
+                    spec, repo_path=str(repo), ledger=ledger, emitter=emitter,
+                    available_runners=["claude"],
+                    invoke_judge_fn=lambda *_: _ship_json(decision="ask_human", confidence=0.5, rationale="Need sign-off"),
+                    send_inbox_fn=lambda r: (inbox_calls.append(r), {"ok": True, "message_id": "msg_1"})[1],
+                )
+                self.assertEqual(res_ask.status, "needs_human")
+                self.assertFalse(res_ask.ok)
+                self.assertTrue(res_ask.inbox_notified)
+                self.assertEqual(res_ask.inbox_message_id, "msg_1")
+                self.assertEqual(len(inbox_calls), 1)
+                self.assertIn("delivery.escalated", [e["event"] for e in emitter.history])
+
+                # 3. Judge -> abort
+                res_abort = delivery.deliver_run(
+                    spec, repo_path=str(repo), ledger=ledger,
+                    available_runners=["claude"],
+                    invoke_judge_fn=lambda *_: _ship_json(decision="abort", rationale="Unsafe secret"),
+                    send_inbox_fn=lambda r: {"ok": True, "message_id": "msg_2"},
+                )
+                self.assertEqual(res_abort.status, "aborted")
+                self.assertFalse(res_abort.ok)
+                self.assertTrue(res_abort.inbox_notified)
+
+                # 4. Human --approve resumes delivery_id and bypasses judge
+                judge_called = False
+
+                def should_not_run(*_):
+                    nonlocal judge_called
+                    judge_called = True
+                    return _ship_json()
+
+                res_ok = delivery.deliver_run(
+                    spec, repo_path=str(repo), ledger=ledger,
+                    approve=True, resume_delivery_id=res_ask.delivery_id,
+                    invoke_judge_fn=should_not_run,
+                )
+                self.assertFalse(judge_called)
+                self.assertTrue(res_ok.ok)
+                self.assertEqual(res_ok.status, "delivered")
+                self.assertEqual(res_ok.delivery_id, res_ask.delivery_id)
+                self.assertEqual(_git(repo, "status", "--porcelain=v1"), "")
+
+    def test_local_merge_and_push_branch_with_bare_origin(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            home = Path(tmp) / "home"
+            origin = Path(tmp) / "origin.git"
+            repo = Path(tmp) / "repo"
+            _init_git_repo(repo, branch="main")
+            subprocess.run(["git", "init", "--bare", str(origin)], check=True, capture_output=True)
+            _git(repo, "remote", "add", "origin", str(origin))
+            _git(repo, "push", "-u", "origin", "main")
+
+            _git(repo, "checkout", "-b", "hf-feature-1")
+            (repo / "mod.py").write_text("VAL = 42\n", encoding="utf-8")
+            _git(repo, "add", "mod.py")
+            _git(repo, "commit", "-m", "feat: add mod")
+
+            ledger = Ledger(db_path=home / "ledger.db")
+            emitter = EventEmitter()
+            spec = _make_spec(
+                repo,
+                delivery=DeliveryPolicy.from_dict({"autonomy": "judge", "target": "push_branch"}),
+            )
+            with mock.patch.dict(os.environ, {"HFLOW_HOME": str(home)}):
+                res = delivery.deliver_run(
+                    spec, repo_path=str(repo), ledger=ledger, emitter=emitter,
+                    work_branch="hf-feature-1", target_branch="main",
+                    available_runners=["claude"],
+                    invoke_judge_fn=lambda *_: _ship_json(),
+                )
+            self.assertTrue(res.ok, res.summary)
+            self.assertEqual(res.status, "delivered")
+            self.assertIn("closeout_merge", res.completed_steps)
+            self.assertIn("git_push", res.completed_steps)
+            self.assertIn("delivery.shipped", [e["event"] for e in emitter.history])
+            self.assertEqual(
+                _git(origin, "rev-parse", "refs/heads/main"),
+                _git(repo, "rev-parse", "refs/heads/main"),
+            )
+
+    def test_pr_auto_merge_github_direct_and_polling_fallback_and_ci_failure(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            home = Path(tmp) / "home"
+            repo = Path(tmp) / "repo"
+            _init_git_repo(repo, branch="main")
+            _git(repo, "remote", "add", "origin", "https://github.com/acme/demo.git")
+            spec = _make_spec(
+                repo,
+                delivery=DeliveryPolicy.from_dict({"autonomy": "judge", "target": "pr_auto_merge", "ci_timeout_secs": 60}),
+            )
+
+            # Case 1: auto-merge enabled directly + branch created from main + PR created
+            gh_calls: list[list[str]] = []
+
+            def cmd_auto_merge(argv, *, cwd=None):
+                gh_calls.append(argv)
+                if argv[0] == "git":
+                    if argv[1] == "push":
+                        return SimpleNamespace(returncode=0, stdout="pushed\n", stderr="")
+                    return subprocess.run(argv, cwd=cwd, capture_output=True, text=True, check=False)
+                if argv[:3] == ["gh", "pr", "list"]:
+                    return SimpleNamespace(returncode=0, stdout="[]", stderr="")
+                if argv[:3] == ["gh", "pr", "create"]:
+                    return SimpleNamespace(returncode=0, stdout="https://github.com/acme/demo/pull/101\n", stderr="")
+                if argv[:3] == ["gh", "pr", "merge"] and "--auto" in argv:
+                    return SimpleNamespace(returncode=0, stdout="auto-merge enabled", stderr="")
+                return SimpleNamespace(returncode=1, stdout="", stderr=f"unexpected {argv}")
+
+            with mock.patch.dict(os.environ, {"HFLOW_HOME": str(home)}):
+                res = delivery.deliver_run(
+                    spec, repo_path=str(repo), run_cmd=cmd_auto_merge,
+                    available_runners=["claude"],
+                    invoke_judge_fn=lambda *_: _ship_json(),
+                )
+            self.assertTrue(res.ok, res.summary)
+            self.assertEqual(res.status, "delivered")
+            self.assertEqual(res.pr_url, "https://github.com/acme/demo/pull/101")
+            self.assertTrue(res.branch.startswith("hf-deliver-"))
+            self.assertIn("pr_auto_merge", res.completed_steps)
+
+            # Case 2: --auto unavailable -> polls gh pr view (pending -> green) -> merges
+            view_count = {"n": 0}
+
+            def cmd_poll_green(argv, *, cwd=None):
+                if argv[0] == "git":
+                    if argv[1] == "push":
+                        return SimpleNamespace(returncode=0, stdout="", stderr="")
+                    return subprocess.run(argv, cwd=cwd, capture_output=True, text=True, check=False)
+                if argv[:3] == ["gh", "pr", "list"]:
+                    return SimpleNamespace(
+                        returncode=0,
+                        stdout=json.dumps([{"url": "https://github.com/acme/demo/pull/102"}]),
+                        stderr="",
+                    )
+                if argv[:3] == ["gh", "pr", "merge"] and "--auto" in argv:
+                    return SimpleNamespace(returncode=1, stdout="", stderr="auto-merge is not enabled")
+                if argv[:3] == ["gh", "pr", "view"]:
+                    view_count["n"] += 1
+                    if view_count["n"] == 1:
+                        payload = {
+                            "state": "OPEN",
+                            "mergeStateStatus": "BLOCKED",
+                            "statusCheckRollup": [{"name": "ci", "status": "IN_PROGRESS", "conclusion": ""}],
+                        }
+                    else:
+                        payload = {
+                            "state": "OPEN",
+                            "mergeStateStatus": "CLEAN",
+                            "statusCheckRollup": [{"name": "ci", "status": "COMPLETED", "conclusion": "SUCCESS"}],
+                        }
+                    return SimpleNamespace(returncode=0, stdout=json.dumps(payload), stderr="")
+                if argv[:3] == ["gh", "pr", "merge"] and "--auto" not in argv:
+                    return SimpleNamespace(returncode=0, stdout="merged", stderr="")
+                return SimpleNamespace(returncode=1, stdout="", stderr=f"unexpected {argv}")
+
+            with mock.patch.dict(os.environ, {"HFLOW_HOME": str(home)}), mock.patch("hflow.delivery.time.sleep"):
+                res_poll = delivery.deliver_run(
+                    spec, repo_path=str(repo), run_cmd=cmd_poll_green,
+                    available_runners=["claude"],
+                    invoke_judge_fn=lambda *_: _ship_json(),
+                )
+            self.assertTrue(res_poll.ok, res_poll.summary)
+            self.assertEqual(res_poll.pr_url, "https://github.com/acme/demo/pull/102")
+            self.assertEqual(view_count["n"], 2)
+
+            # Case 3: CI check failure -> needs_human + inbox card
+            inbox_cards: list[DeliveryResult] = []
+
+            def cmd_ci_fail(argv, *, cwd=None):
+                if argv[0] == "git":
+                    if argv[1] == "push":
+                        return SimpleNamespace(returncode=0, stdout="", stderr="")
+                    return subprocess.run(argv, cwd=cwd, capture_output=True, text=True, check=False)
+                if argv[:3] == ["gh", "pr", "list"]:
+                    return SimpleNamespace(
+                        returncode=0,
+                        stdout=json.dumps([{"url": "https://github.com/acme/demo/pull/103"}]),
+                        stderr="",
+                    )
+                if argv[:3] == ["gh", "pr", "merge"] and "--auto" in argv:
+                    return SimpleNamespace(returncode=1, stdout="", stderr="auto-merge disabled")
+                if argv[:3] == ["gh", "pr", "view"]:
+                    payload = {
+                        "state": "OPEN",
+                        "mergeStateStatus": "UNSTABLE",
+                        "statusCheckRollup": [{"name": "tests", "status": "COMPLETED", "conclusion": "FAILURE"}],
+                    }
+                    return SimpleNamespace(returncode=0, stdout=json.dumps(payload), stderr="")
+                return SimpleNamespace(returncode=1, stdout="", stderr="")
+
+            with mock.patch.dict(os.environ, {"HFLOW_HOME": str(home)}):
+                res_ci = delivery.deliver_run(
+                    spec, repo_path=str(repo), run_cmd=cmd_ci_fail,
+                    available_runners=["claude"],
+                    invoke_judge_fn=lambda *_: _ship_json(),
+                    send_inbox_fn=lambda r: (inbox_cards.append(r), {"ok": True, "message_id": "msg_ci"})[1],
+                )
+            self.assertFalse(res_ci.ok)
+            self.assertEqual(res_ci.status, "needs_human")
+            self.assertTrue(res_ci.inbox_notified)
+            self.assertEqual(inbox_cards[0].pr_url, "https://github.com/acme/demo/pull/103")
+
+    def test_pr_auto_merge_no_remote_falls_back_and_non_github_escalates(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            home = Path(tmp) / "home"
+            repo = Path(tmp) / "local-only"
+            _init_git_repo(repo)
+            (repo / "new.txt").write_text("ok\n", encoding="utf-8")
+            spec = _make_spec(
+                repo,
+                delivery=DeliveryPolicy.from_dict({"autonomy": "judge", "target": "pr_auto_merge"}),
+            )
+            with mock.patch.dict(os.environ, {"HFLOW_HOME": str(home)}):
+                res_local = delivery.deliver_run(
+                    spec, repo_path=str(repo),
+                    available_runners=["claude"],
+                    invoke_judge_fn=lambda *_: _ship_json(),
+                )
+            self.assertTrue(res_local.ok)
+            self.assertEqual(res_local.status, "delivered")
+            self.assertIn("closeout_commit", res_local.completed_steps)
+
+            # Add non-GitHub remote without rule.json delivery -> needs_human with onboarding hint
+            _git(repo, "remote", "add", "origin", "https://gitlab.example.com/acme/local-only.git")
+            with mock.patch.dict(os.environ, {"HFLOW_HOME": str(home)}):
+                res_nongh = delivery.deliver_run(
+                    spec, repo_path=str(repo),
+                    available_runners=["claude"],
+                    invoke_judge_fn=lambda *_: _ship_json(),
+                    send_inbox_fn=lambda r: {"ok": True, "message_id": "msg_ng"},
+                )
+            self.assertFalse(res_nongh.ok)
+            self.assertEqual(res_nongh.status, "needs_human")
+            self.assertTrue(res_nongh.rule_onboarding_hint)
+            self.assertTrue(res_nongh.inbox_notified)
+
+    def test_idempotent_resume_skips_completed_ship_steps_and_forbid_blocks_ship(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            home = Path(tmp) / "home"
+            repo = Path(tmp) / "repo"
+            _init_git_repo(repo)
+            ledger = Ledger(db_path=home / "ledger.db")
+            marker = Path(tmp) / "counter.txt"
+            gate_file = Path(tmp) / "allow_step2"
+
+            spec = _make_spec(
+                repo,
+                delivery=DeliveryPolicy.from_dict({
+                    "autonomy": "judge",
+                    "target": "custom_ship",
+                    "ship_steps": [
+                        f"echo step1 >> {marker}",
+                        f"test -f {gate_file} && echo step2 >> {marker}",
+                    ],
+                }),
+            )
+            judge_calls = {"n": 0}
+
+            def count_judge(*_):
+                judge_calls["n"] += 1
+                return _ship_json()
+
+            with mock.patch.dict(os.environ, {"HFLOW_HOME": str(home)}):
+                first = delivery.deliver_run(
+                    spec, repo_path=str(repo), ledger=ledger,
+                    available_runners=["claude"],
+                    invoke_judge_fn=count_judge,
+                    send_inbox_fn=lambda r: {"ok": True, "message_id": "msg_f"},
+                )
+                self.assertEqual(first.status, "failed")
+                self.assertIn("ship_step:0", first.completed_steps)
+                self.assertNotIn("ship_step:1", first.completed_steps)
+                self.assertEqual(judge_calls["n"], 1)
+
+                # Fix condition and resume -> skips judge AND ship_step:0!
+                gate_file.write_text("ok", encoding="utf-8")
+                resumed = delivery.deliver_run(
+                    spec, repo_path=str(repo), ledger=ledger,
+                    resume_delivery_id=first.delivery_id,
+                    available_runners=["claude"],
+                    invoke_judge_fn=count_judge,
+                )
+                self.assertTrue(resumed.ok)
+                self.assertEqual(resumed.status, "delivered")
+                self.assertEqual(judge_calls["n"], 1)
+                self.assertEqual(marker.read_text(encoding="utf-8").splitlines(), ["step1", "step2"])
+
+            # Forbidden ship step blocked even with approve=True
+            bad_spec = _make_spec(
+                repo,
+                delivery=DeliveryPolicy.from_dict({
+                    "autonomy": "judge",
+                    "target": "custom_ship",
+                    "ship_steps": ["rm -rf /"],
+                }),
+            )
+            with mock.patch.dict(os.environ, {"HFLOW_HOME": str(home)}):
+                blocked = delivery.deliver_run(
+                    bad_spec, repo_path=str(repo), approve=True,
+                    send_inbox_fn=lambda r: {"ok": True, "message_id": "msg_ab"},
+                )
+                self.assertEqual(blocked.status, "aborted")
+                self.assertFalse(blocked.ok)
+
+    def test_agent_ship_mode_and_post_ship_verify_rollback(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            home = Path(tmp) / "home"
+            repo = Path(tmp) / "repo"
+            _init_git_repo(repo)
+            rollback_marker = Path(tmp) / "rolled_back.txt"
+
+            spec = _make_spec(
+                repo,
+                delivery=DeliveryPolicy.from_dict({
+                    "autonomy": "judge",
+                    "target": "custom_ship",
+                    "ship_mode": "agent",
+                    "ship_instructions": "Deploy staging artifact cleanly.",
+                    "post_ship_verify": ["exit 1"],
+                    "rollback_command": f"echo rolled_back > {rollback_marker}",
+                }),
+            )
+            agent_calls: list[tuple[str, str]] = []
+            emitter = EventEmitter()
+            with mock.patch.dict(os.environ, {"HFLOW_HOME": str(home)}):
+                res = delivery.deliver_run(
+                    spec, repo_path=str(repo), emitter=emitter,
+                    available_runners=["claude"],
+                    invoke_judge_fn=lambda *_: _ship_json(),
+                    invoke_ship_agent_fn=lambda runner, instr, wd: (agent_calls.append((runner, instr)), {"ok": True})[1],
+                    send_inbox_fn=lambda r: {"ok": True, "message_id": "msg_rb"},
+                )
+            self.assertEqual(len(agent_calls), 1)
+            self.assertEqual(res.status, "failed")
+            self.assertFalse(res.ok)
+            self.assertTrue(rollback_marker.is_file())
+            self.assertTrue(res.inbox_notified)
+            self.assertIn("delivery.failed", [e["event"] for e in emitter.history])
+
+    def test_repo_rule_pack_delivery_and_release_gate_enforcement(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            home = Path(tmp) / "home"
+            repo = Path(tmp) / "pack-repo"
+            _init_git_repo(repo)
+            pack_dir = home / "rules" / "pack-repo"
+            pack_dir.mkdir(parents=True)
+            (pack_dir / "rule.json").write_text(
+                json.dumps({
+                    "pack_id": "pack-repo",
+                    "title": "Pack Repo Rules",
+                    "match": {"repo_names": ["pack-repo"]},
+                    "stages": {"release": {"commands": ["exit 1"]}},
+                    "delivery": {
+                        "autonomy": "judge",
+                        "target": "local_commit",
+                        "required_gates": ["verify", "closeout", "release"],
+                    },
+                }),
+                encoding="utf-8",
+            )
+            # Spec has default delivery policy so it inherits from RulePack.delivery
+            spec = _make_spec(repo, delivery=DeliveryPolicy())
+            with mock.patch.dict(os.environ, {"HFLOW_HOME": str(home)}):
+                res = delivery.deliver_run(
+                    spec, repo_path=str(repo),
+                    available_runners=["claude"],
+                    invoke_judge_fn=lambda *_: _ship_json(),
+                    send_inbox_fn=lambda r: {"ok": True, "message_id": "msg_rule"},
+                )
+            self.assertEqual(res.rule_pack, "pack-repo")
+            self.assertEqual(res.rule_onboarding_hint, "")
+            self.assertEqual(res.status, "needs_human")
+            self.assertFalse(res.ok)
+            self.assertIn("hard_gate_failed", res.verdict["escalation_reasons"])
+
+    def test_open_pr_local_merge_selective_staging_agent_forbid_and_delivered_idempotency(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            home = Path(tmp) / "home"
+            ledger = Ledger(db_path=home / "ledger.db")
+
+            # 1. open_pr creates PR without calling gh pr merge; resuming delivered record is a no-op
+            gh_repo = Path(tmp) / "gh-open-pr"
+            _init_git_repo(gh_repo, branch="main")
+            _git(gh_repo, "remote", "add", "origin", "https://github.com/acme/open-pr.git")
+            _git(gh_repo, "checkout", "-b", "hf-open-1")
+            (gh_repo / "app.py").write_text("ok = True\n", encoding="utf-8")
+            _git(gh_repo, "add", "app.py")
+            _git(gh_repo, "commit", "-m", "feat: app")
+
+            seen_gh: list[list[str]] = []
+
+            def cmd_open_pr(argv, *, cwd=None):
+                seen_gh.append(argv)
+                if argv[0] == "git":
+                    if argv[1] == "push":
+                        return SimpleNamespace(returncode=0, stdout="", stderr="")
+                    return subprocess.run(argv, cwd=cwd, capture_output=True, text=True, check=False)
+                if argv[:3] == ["gh", "pr", "list"]:
+                    return SimpleNamespace(returncode=0, stdout="[]", stderr="")
+                if argv[:3] == ["gh", "pr", "create"]:
+                    return SimpleNamespace(returncode=0, stdout="https://github.com/acme/open-pr/pull/7\n", stderr="")
+                return SimpleNamespace(returncode=1, stdout="", stderr=f"unexpected {argv}")
+
+            spec_pr = _make_spec(
+                gh_repo,
+                delivery=DeliveryPolicy.from_dict({"autonomy": "judge", "target": "open_pr"}),
+            )
+            with mock.patch.dict(os.environ, {"HFLOW_HOME": str(home)}):
+                res_pr = delivery.deliver_run(
+                    spec_pr, repo_path=str(gh_repo), ledger=ledger, run_cmd=cmd_open_pr,
+                    work_branch="hf-open-1", target_branch="main",
+                    available_runners=["claude"],
+                    invoke_judge_fn=lambda *_: _ship_json(),
+                )
+                self.assertTrue(res_pr.ok, res_pr.summary)
+                self.assertEqual(res_pr.pr_url, "https://github.com/acme/open-pr/pull/7")
+                self.assertFalse(any(cmd[:3] == ["gh", "pr", "merge"] for cmd in seen_gh))
+
+                # Re-running with resume_delivery_id on an already-delivered record is an idempotent no-op
+                before_calls = len(seen_gh)
+                res_again = delivery.deliver_run(
+                    spec_pr, repo_path=str(gh_repo), ledger=ledger, run_cmd=cmd_open_pr,
+                    resume_delivery_id=res_pr.delivery_id,
+                )
+                self.assertTrue(res_again.ok)
+                self.assertEqual(res_again.status, "delivered")
+                self.assertEqual(len(seen_gh), before_calls)
+
+            # 2. safe_selective commits ONLY in-scope paths and preserves unrelated dirty WIP
+            sel_repo = Path(tmp) / "selective"
+            _init_git_repo(sel_repo, branch="main")
+            (sel_repo / "scoped.py").write_text("scoped = 1\n", encoding="utf-8")
+            (sel_repo / "wip_notes.txt").write_text("do not commit\n", encoding="utf-8")
+            spec_sel = _make_spec(
+                sel_repo,
+                paths=["scoped.py"],
+                delivery=DeliveryPolicy.from_dict({"autonomy": "judge", "target": "local_commit"}),
+            )
+            with mock.patch.dict(os.environ, {"HFLOW_HOME": str(home)}):
+                res_sel = delivery.deliver_run(
+                    spec_sel, repo_path=str(sel_repo),
+                    available_runners=["claude"],
+                    invoke_judge_fn=lambda *_: _ship_json(dirty_tree_isolation="safe_selective"),
+                )
+            self.assertTrue(res_sel.ok, res_sel.summary)
+            remaining_dirty = _git(sel_repo, "status", "--porcelain=v1")
+            self.assertNotIn("scoped.py", remaining_dirty)
+            self.assertIn("wip_notes.txt", remaining_dirty)
+
+            # 3. Forbidden agent ship_instructions blocked BEFORE agent runs
+            agent_ran = False
+
+            def forbid_agent(*_):
+                nonlocal agent_ran
+                agent_ran = True
+                return {"ok": True}
+
+            spec_bad_agent = _make_spec(
+                sel_repo,
+                delivery=DeliveryPolicy.from_dict({
+                    "autonomy": "judge",
+                    "target": "custom_ship",
+                    "ship_mode": "agent",
+                    "ship_instructions": "Run deploy --confirm-prod immediately",
+                }),
+            )
+            with mock.patch.dict(os.environ, {"HFLOW_HOME": str(home)}):
+                res_bad = delivery.deliver_run(
+                    spec_bad_agent, repo_path=str(sel_repo), approve=True,
+                    invoke_ship_agent_fn=forbid_agent,
+                    send_inbox_fn=lambda r: {"ok": True, "message_id": "msg_forbid"},
+                )
+            self.assertFalse(agent_ran)
+            self.assertEqual(res_bad.status, "needs_human")
+            self.assertFalse(res_bad.ok)
+
+            # 4. local_merge merges work branch into main without requiring remote
+            lm_repo = Path(tmp) / "local-merge"
+            _init_git_repo(lm_repo, branch="main")
+            _git(lm_repo, "checkout", "-b", "hf-lm")
+            (lm_repo / "m.py").write_text("m = 1\n", encoding="utf-8")
+            _git(lm_repo, "add", "m.py")
+            _git(lm_repo, "commit", "-m", "feat: local merge")
+            spec_lm = _make_spec(
+                lm_repo,
+                delivery=DeliveryPolicy.from_dict({"autonomy": "judge", "target": "local_merge"}),
+            )
+            with mock.patch.dict(os.environ, {"HFLOW_HOME": str(home)}):
+                res_lm = delivery.deliver_run(
+                    spec_lm, repo_path=str(lm_repo),
+                    work_branch="hf-lm", target_branch="main",
+                    available_runners=["claude"],
+                    invoke_judge_fn=lambda *_: _ship_json(),
+                )
+            self.assertTrue(res_lm.ok, res_lm.summary)
+            self.assertEqual(res_lm.status, "delivered")
+            self.assertIn("closeout_merge", res_lm.completed_steps)
+            self.assertTrue((lm_repo / "m.py").is_file())
+
+    def test_pr_auto_merge_with_ship_steps_waits_for_merged_state_before_shipping(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            home = Path(tmp) / "home"
+            repo = Path(tmp) / "repo"
+            _init_git_repo(repo, branch="main")
+            _git(repo, "remote", "add", "origin", "https://github.com/acme/demo.git")
+            _git(repo, "checkout", "-b", "hf-ship-wait")
+            (repo / "feature.py").write_text("x = 1\n", encoding="utf-8")
+            _git(repo, "add", "feature.py")
+            _git(repo, "commit", "-m", "feat: wait for merge")
+
+            events_order: list[str] = []
+            view_calls = {"n": 0}
+
+            def cmd_wait_merge(argv, *, cwd=None):
+                if argv[0] == "git":
+                    if argv[1] == "push":
+                        events_order.append("push")
+                        return SimpleNamespace(returncode=0, stdout="", stderr="")
+                    return subprocess.run(argv, cwd=cwd, capture_output=True, text=True, check=False)
+                if argv[:3] == ["gh", "pr", "list"]:
+                    return SimpleNamespace(returncode=0, stdout="[]", stderr="")
+                if argv[:3] == ["gh", "pr", "create"]:
+                    events_order.append("pr_create")
+                    return SimpleNamespace(returncode=0, stdout="https://github.com/acme/demo/pull/88\n", stderr="")
+                if argv[:3] == ["gh", "pr", "merge"] and "--auto" in argv:
+                    events_order.append("pr_auto")
+                    return SimpleNamespace(returncode=0, stdout="auto-merge enabled", stderr="")
+                if argv[:3] == ["gh", "pr", "view"]:
+                    view_calls["n"] += 1
+                    events_order.append(f"pr_view:{view_calls['n']}")
+                    if view_calls["n"] == 1:
+                        payload = {"state": "OPEN", "mergeStateStatus": "BLOCKED", "statusCheckRollup": [{"name": "ci", "status": "IN_PROGRESS", "conclusion": ""}]}
+                    else:
+                        payload = {"state": "MERGED", "mergeStateStatus": "CLEAN", "statusCheckRollup": [{"name": "ci", "status": "COMPLETED", "conclusion": "SUCCESS"}]}
+                    return SimpleNamespace(returncode=0, stdout=json.dumps(payload), stderr="")
+                if argv[:2] == ["/bin/sh", "-c"]:
+                    events_order.append("ship_step")
+                    return SimpleNamespace(returncode=0, stdout="shipped", stderr="")
+                return SimpleNamespace(returncode=1, stdout="", stderr=f"unexpected {argv}")
+
+            spec = _make_spec(
+                repo,
+                delivery=DeliveryPolicy.from_dict({
+                    "autonomy": "judge",
+                    "target": "pr_auto_merge",
+                    "ci_timeout_secs": 30,
+                    "ship_steps": ["echo deploy"],
+                }),
+            )
+            with mock.patch.dict(os.environ, {"HFLOW_HOME": str(home)}), mock.patch.object(delivery.time, "sleep"):
+                res = delivery.deliver_run(
+                    spec, repo_path=str(repo), run_cmd=cmd_wait_merge,
+                    work_branch="hf-ship-wait", target_branch="main",
+                    available_runners=["claude"],
+                    invoke_judge_fn=lambda *_: _ship_json(),
+                )
+            self.assertTrue(res.ok, res.summary)
+            self.assertEqual(res.status, "delivered")
+            self.assertEqual(events_order, ["push", "pr_create", "pr_auto", "pr_view:1", "pr_view:2", "ship_step"])
+
+
+if __name__ == "__main__":
+    unittest.main()

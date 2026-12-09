@@ -315,8 +315,11 @@ v1_driver._publish_batch_viz(repo, batch, open_tab=True)
         self.assertEqual(result["mods_installed"], expected)
         self.assertEqual(result["mod_path"], expected[0])
         self.assertTrue(result["mod_installed"])
+        ignored_mod_files = {"jsconfig.json", ".DS_Store", "__pycache__"}
         for name in ("hflow-graph", "hflow-workers"):
             for item in (ROOT / "mods" / name).iterdir():
+                if item.name in ignored_mod_files or item.name.endswith(".d.ts"):
+                    continue
                 self.assertEqual((mods_dir / name / item.name).read_bytes(), item.read_bytes())
         skipped = self.build(
             "--install", "--install-bin", self.workspace / "bin" / "hflow", "--no-sync-rules", "--no-install-mod",

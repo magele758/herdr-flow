@@ -126,6 +126,12 @@ def _state(cfg_file: Path, cfg: dict[str, Any], rules_home: Path | None, *, refr
             "options": list(contracts.WORKER_VIEW_MODES),
             "env_override": env_view if env_view in contracts.WORKER_VIEW_MODES else "",
         },
+        "delivery": {
+            **contracts.delivery_config(cfg),
+            "autonomy_modes": list(contracts.DELIVERY_AUTONOMY_MODES),
+            "targets": list(contracts.DELIVERY_TARGETS),
+            "judge_slot_options": ["high", *reviewer_options[1:]],
+        },
     }
 
 
@@ -406,6 +412,70 @@ def _edit_worker_view(action: str, payload: Mapping[str, Any], cfg: dict[str, An
     cfg.pop("worker_view", None)
 
 
+def _judge_slot_options(cfg: dict[str, Any]) -> list[str]:
+    metadata = model_stack.executor_metadata(cfg)
+    rules = model_stack.ModelStack(config=cfg).rules()
+    reviewer_options = ["", *rules]
+    reviewer_options.extend(cli for cli, meta in metadata.items() if meta["enabled"] and cli not in rules)
+    return ["high", *reviewer_options[1:]]
+
+
+def _edit_delivery(action: str, payload: Mapping[str, Any], cfg: dict[str, Any]) -> None:
+    if action == "reset_delivery":
+        _check_fields(payload, set())
+        cfg.pop("delivery", None)
+        return
+    _check_fields(payload, {
+        "autonomy", "default_target", "judge_slot", "dual_for_high_risk",
+        "min_confidence", "max_fix_rounds", "ci_timeout_secs",
+        "notify_inbox", "notify_on_delivered",
+    })
+    if not payload:
+        raise ValueError("set_delivery requires at least one field")
+    changes: dict[str, Any] = {}
+    if "autonomy" in payload:
+        value = _text(payload, "autonomy").lower()
+        if value not in contracts.DELIVERY_AUTONOMY_MODES:
+            raise ValueError(f"Invalid autonomy: {value!r}")
+        changes["autonomy"] = value
+    if "default_target" in payload:
+        value = _text(payload, "default_target").lower()
+        if value not in contracts.DELIVERY_TARGETS:
+            raise ValueError(f"Invalid default_target: {value!r}")
+        changes["default_target"] = value
+    if "judge_slot" in payload:
+        value = _text(payload, "judge_slot")
+        options = _judge_slot_options(cfg)
+        if value not in options and value.lower() in options:
+            value = value.lower()
+        if value not in options:
+            raise ValueError(f"Invalid judge_slot: {value!r}")
+        changes["judge_slot"] = value
+    if "min_confidence" in payload:
+        raw = payload["min_confidence"]
+        if isinstance(raw, bool) or not isinstance(raw, (int, float)):
+            raise ValueError("min_confidence must be a number between 0 and 1")
+        number = float(raw)
+        if number != number or not 0.0 <= number <= 1.0:
+            raise ValueError("min_confidence must be a number between 0 and 1")
+        changes["min_confidence"] = number
+    if "max_fix_rounds" in payload:
+        raw = payload["max_fix_rounds"]
+        if isinstance(raw, bool) or not isinstance(raw, int) or not 0 <= raw <= 10:
+            raise ValueError("max_fix_rounds must be an integer between 0 and 10")
+        changes["max_fix_rounds"] = raw
+    if "ci_timeout_secs" in payload:
+        raw = payload["ci_timeout_secs"]
+        if isinstance(raw, bool) or not isinstance(raw, int) or not 30 <= raw <= 7200:
+            raise ValueError("ci_timeout_secs must be an integer between 30 and 7200")
+        changes["ci_timeout_secs"] = raw
+    for key in ("dual_for_high_risk", "notify_inbox", "notify_on_delivered"):
+        if key in payload:
+            changes[key] = contracts.parse_strict_bool(payload[key], field_name=key)
+    existing = cfg.get("delivery")
+    cfg["delivery"] = {**(existing if isinstance(existing, dict) else {}), **changes}
+
+
 def apply_config_mutation(
     action: str,
     payload: Mapping[str, Any],
@@ -431,6 +501,8 @@ def apply_config_mutation(
                 _edit_ui_verify(action, payload, cfg)
             elif action in {"set_worker_view", "reset_worker_view"}:
                 _edit_worker_view(action, payload, cfg)
+            elif action in {"set_delivery", "reset_delivery"}:
+                _edit_delivery(action, payload, cfg)
             else:
                 raise ValueError(f"Unknown config action: {action}")
             state = _state(cfg_file, cfg, rules_home)
@@ -627,6 +699,39 @@ function workerView(){
     append(f,append(el('div',null,'fields'),field('默认视图',view)),
       box(submit,button('恢复默认',()=>mutate('reset_worker_view')))));
 }
+function deliverySettings(){
+  const d=state.delivery||{};
+  const modeLabels={manual:'manual（只计划）',judge:'judge（高阶裁判）',strict:'strict（双裁判）'};
+  const choice=values=>values.map(v=>[v,modeLabels[v]||v]);
+  const modeValues=(d.autonomy_modes&&d.autonomy_modes.length)?d.autonomy_modes:['manual','judge','strict'];
+  const targetValues=(d.targets&&d.targets.length)?d.targets:['pr_auto_merge'];
+  const slotValues=(d.judge_slot_options&&d.judge_slot_options.length)?d.judge_slot_options:['high'];
+  const slotOptions=slotValues.map(v=>[v,v]);
+  if(d.judge_slot&&!slotValues.includes(d.judge_slot))slotOptions.push([d.judge_slot,d.judge_slot]);
+  const autonomy=select(modeValues.includes(d.autonomy)?d.autonomy:modeValues[0],choice(modeValues));
+  const target=select(targetValues.includes(d.default_target)?d.default_target:targetValues[0],targetValues.map(v=>[v,v]));
+  const slot=select(d.judge_slot&&slotOptions.some(x=>x[0]===d.judge_slot)?d.judge_slot:'high',slotOptions);
+  const confidence=input(d.min_confidence??0.8,{type:'number',min:'0',max:'1',step:'0.01',required:true});
+  const rounds=input(d.max_fix_rounds??2,{type:'number',min:'0',max:'10',step:'1',required:true});
+  const timeout=input(d.ci_timeout_secs??900,{type:'number',min:'30',max:'7200',step:'1',required:true});
+  const dual=checkbox(d.dual_for_high_risk!==false),inbox=checkbox(d.notify_inbox!==false),notify=checkbox(Boolean(d.notify_on_delivered));
+  const f=el('form'),submit=el('button','保存','primary');submit.type='submit';
+  f.onsubmit=e=>{e.preventDefault();try{
+    const values={autonomy:autonomy.value,default_target:target.value,judge_slot:slot.value,
+      min_confidence:confidence.valueAsNumber,max_fix_rounds:rounds.valueAsNumber,
+      ci_timeout_secs:timeout.valueAsNumber,dual_for_high_risk:dual.checked,
+      notify_inbox:inbox.checked,notify_on_delivered:notify.checked};
+    const changes=Object.fromEntries(Object.entries(values).filter(([key,value])=>value!==d[key]));
+    if(Object.keys(changes).length)mutate('set_delivery',changes);
+  }catch(err){notice(err.message,true)}};
+  return append(el('article'),el('h3','自主交付与高阶裁判（Autonomous Delivery）'),
+    el('small','manual 只出计划；judge / strict 由异构高阶 Release Judge 放行后按仓库标准落地。'),
+    append(f,append(el('div',null,'fields'),
+      field('自主级别',autonomy),field('默认落地目标',target),field('裁判槽位',slot),
+      field('最低置信度',confidence),field('最大修复轮次',rounds),field('CI 超时（秒）',timeout),
+      field('高风险双裁判',dual),field('Inbox 升级通知',inbox),field('交付成功也通知',notify)),
+      box(submit,button('恢复默认',()=>mutate('reset_delivery')))));
+}
 function render(){
   $('path').textContent=state.config_path||'';
   $('nav').replaceChildren(...tabs.map((name,i)=>{const b=button(name,()=>{tab=i;creating=false;render();$('nav').children[i].focus()});
@@ -636,7 +741,7 @@ function render(){
     const controls=box(el('h2','编码代理'),button('刷新模型目录',()=>mutate('refresh_catalog')),
       button(creating?'取消新增':'新增执行器',()=>{creating=!creating;render()},'primary'));
     append(grid,...(state.executors||[]).map(executor));
-    content.replaceChildren(...[controls,workerView(),creating?append(el('article'),executorForm()):null,grid].filter(Boolean));
+    content.replaceChildren(...[controls,workerView(),deliverySettings(),creating?append(el('article'),executorForm()):null,grid].filter(Boolean));
   }else if(tab===1){
     append(grid,...(state.slots||[]).map(slotForm),creating?slotForm({},(state.slots||[]).length):null);
     const restored=deletedBuiltins();

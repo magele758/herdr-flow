@@ -38,7 +38,7 @@ description: >-
 1. **读实产、不盲猜**：核对本波实际产出的冻结 `SHA`、导出符号、文件路径与硬验证日志，绝不凭印象写下一波简报。
 2. **动态定下波队形**：正常推进用 `decompose` 吃满横向并发；路线分歧切 `race`；单点卡壳局部切 `pair`；高风险合入前挂 `audit`；需要暂停交接落 `relay`。
 3. **一行同步用户**：波次切换时向用户输出一行「本波结论 → 下波队形 + 理由｜Runner｜隔离/只读｜验收命令」（缺验收口径、异族降级或高风险合入时先确认）。
-4. **终波计划优先收尾**：最后一步全量验测与必要盲审通过后，先 `hflow closeout --run "$R"` 出计划，获准后再 `--apply` 落地。
+4. **终波按交付档位收尾**：全量验测与必要盲审通过后，先 Review 差异和写边界，再跑硬验收及 `hflow rules check --repo <path> --stage closeout|release`。Release Judge 档位为 `judge` / `strict`（`hflow config set-delivery` 或 `--delivery`）时运行 `hflow deliver --run "$R"`，由异构高档 Release Judge 评估门禁并按仓库交付标准直接落地（PR + CI 自动合入 / 分支推送 / 仓库 ship 步骤），不要把成果只留在本地。仅 `manual` 或 `needs_human`（硬门禁失败需豁免、产品取舍含糊、破坏性或生产动作、耦合的脏 WIP、Judge 分歧或低置信）才暂停：输出终端升级报告并发送 Plannotator Inbox escalation 决策卡，然后 `hflow deliver --run "$R" --approve` 或 `--resume`；只看计划用 `hflow deliver --run "$R" --plan`。没有专属 `delivery` 规则包时按默认上限（例如 `pr_auto_merge`）执行，并请用户确认后用 `hflow rules init-delivery` 保存落地标准。
 
 写范围不重叠才用 `shared`，重叠写入或同题赛马用 `worktree`；审计用冻结快照只读。简报必须给出输入、允许路径、验收命令和完成证据。
 
@@ -53,7 +53,7 @@ description: >-
 `HFLOW_WORKER=1` 时，仅在简报要求时使用下列数据面。自动绑定自身 `HFLOW_RUN_ID` / `HFLOW_TASK_ID` / `HFLOW_ATTEMPT_ID`，严禁伪造身份或跨 run 操作；缺绑定就停下报告。可按简报用宿主原生 subagent，但不能递归派发 Herdr Flow；简报另有禁令时从严。
 
 - **受控数据面**：`hflow mention`、`hflow note add`、`hflow note next`、`hflow wait --for ...`、`hflow artifact add`、`hflow artifact list`、`hflow verdict submit`、`hflow verdict show`、`hflow board show`、`hflow status`。
-- **禁用控制面**：`spawn`、`run`、`race`、`relay`、`pair`、`decompose`、`audit`、`retry`、`fix`、`merge`、`close`、`closeout`、`sync-nodes`、`nodes`、`doctor`、`cursor-models`、`tail`、`verify`、`switch`、`resume`、`graph`、`watch`、`ui`、`models`、`rules`、`config`、`selftest`、`evolve`、`retro`、`ui-verify`、`prune`。
+- **禁用控制面**：`spawn`、`run`、`race`、`relay`、`pair`、`decompose`、`audit`、`retry`、`fix`、`merge`、`close`、`closeout`、`deliver`、`sync-nodes`、`nodes`、`doctor`、`cursor-models`、`tail`、`verify`、`switch`、`resume`、`graph`、`watch`、`ui`、`models`、`rules`、`config`、`selftest`、`evolve`、`retro`、`ui-verify`、`prune`。
 - **禁用数据面子操作**：`board apply`、`verdict compare`；不得用 v1 的批次 `wait` / `status` 访问其它任务。上列数据面是完整许可名单，未列的命令或变体不得调用。v3 的权限拒绝退出码为 `3`。
 
 用 `mention` 向同 run 的任务发定向消息，用 `wait --for mention` 等待事件。用 `note add` 记录普通进展，用 `note next` 交接已完成项、未完成项及下一条验证命令。用 `artifact add/list` 登记及查看交付证据，用 `verdict submit/show` 提交及查看判决。用 `board show` 读依赖和所有权，用 `status` 查当前运行；任务板写入及判决比对由主控完成。
@@ -105,11 +105,25 @@ hflow audit --spec-file audit.json
 
 ### QA 与收尾
 
-主控先看 diff、允许路径和失败日志，再跑硬验收。按风险使用独立审计和有界返修，默认最多 10 轮；持续同错则重新评估 Runner 或队形，仍有阻断项就保留现场。验收通过后先生成收尾计划，核对目标分支、写范围、冲突、审批和待清理资源。
+主控先看 diff、允许路径和失败日志，再跑硬验收及匹配的仓库规则（`hflow rules check --repo <path> --stage closeout|release`）。按风险使用独立审计和有界返修，默认最多 10 轮；持续同错则重新评估 Runner 或队形，仍有阻断项就保留现场。
+
+自主交付由 Release Judge 档位控制：`manual`（停在人工确认）、`judge`（异构高档 Judge 评估门禁后按仓库标准落地）、`strict`（更严：分歧或低置信即升级）。本机默认用 `hflow config set-delivery` 配置，单次可用 `--delivery` 覆盖。`judge` / `strict` 开启时，验收通过后运行 `hflow deliver --run "$R"`，由异构高档 Release Judge 评估门禁并直接落到仓库交付标准（PR + CI 自动合入 / 分支推送 / 仓库 ship 步骤），不要把成果只留在本地。只预览计划用 `hflow deliver --run "$R" --plan`。
+
+仅 `manual` 模式，或撞上无法自动化解的红线（`needs_human`：硬门禁失败需豁免、产品取舍含糊、破坏性或生产动作、耦合的脏 WIP、Judge 分歧或低置信）时暂停：输出终端升级报告，并发送 Plannotator Inbox escalation 决策卡。人工确认后用 `hflow deliver --run "$R" --approve` 或 `hflow deliver --run "$R" --resume` 继续。
+
+目标仓还没有专属 `delivery` 规则包时，按已配置的默认上限（例如 `pr_auto_merge`）执行，并请用户确认后用 `hflow rules init-delivery` 保存其落地标准。`manual` 或未启用自主交付时，仍可先出 closeout 计划，核对目标分支、写范围、冲突、审批和待清理资源，再显式 `--apply`。
 
 ```bash
+hflow rules check --repo <path> --stage closeout
+hflow deliver --run "$R" --plan
+hflow deliver --run "$R"
+# needs_human 或 manual 确认后
+hflow deliver --run "$R" --approve
+hflow deliver --run "$R" --resume
+hflow config set-delivery
+hflow rules init-delivery
+# manual / 传统收尾：核对计划并获得执行授权后
 hflow closeout --run "$R"
-# 核对计划并获得执行授权后
 hflow closeout --run "$R" --apply
 ```
 
@@ -133,7 +147,7 @@ hflow ui-verify --repo . --video ./artifacts/trial.webm --telemetry ./artifacts/
 - **单测后终验与收尾门禁**：`hflow ui-verify --run "$R"` 在单测通过后运行；P0 阻断时退出码为 1，`not_run` 与环境不可用默认不阻断（`--required` 除外）。`hflow ui-verify show --run "$R" --open` 在面板回看录像，`hflow ui-verify waive --run "$R" --reason "..."` 记录人工放行。`run` 与五个快捷命令可用 `--ui-verify`、`--ui-verify-mode`、`--ui-url`、`--ui-reviewer`、`--ui-criteria`、`--ui-dual-review` 覆盖 spec；未传这些参数时保留 spec 里的 `uiVerify`。本机默认用 `hflow config set-ui-verify` 设置 mode、reviewer、review-mode、max-duration、block-on、dual-review 与 cleanup-raw-capture。UI 门禁未关闭时，`closeout --apply` 会拦住。过期 run 媒体、临时目录和 UI scratch 用 `hflow prune [--apply]` 清理：默认只出计划，显式 `--apply` 才删除，verdict 默认保留。
 - **自动化工作流安全护栏**：试跑默认停在不可逆提交、扣费或真实发布之前；遇到登录墙、验证码或反爬校验立即暂停交人工，严禁绕过；采集默认仅回环并自动脱敏。
 
-仅在显式 `--apply` 时落地；受保护分支按 PR 流程审批，未经授权不得提交、推送、合入或删除资源。基线变动、越界、冲突或验收失效时重新计划。保留 run 证据，只清理本次 run 拥有的资源，最终核对状态及验收结果。
+`manual` 模式和资源删除仍要显式授权后才落地。`judge` / `strict` 由 `hflow deliver` 在 Release Judge 通过后落到仓库交付标准；`needs_human` 红线（含破坏性或生产动作）未经确认不得提交、强推、合入或删除资源。基线变动、越界、冲突或验收失效时重新计划。保留 run 证据，只清理本次 run 拥有的资源，最终核对状态及验收结果。
 
 ## 4. 三组 Runner、自适应模型栈与健康准入
 
@@ -148,7 +162,7 @@ hflow ui-verify --repo . --video ./artifacts/trial.webm --telemetry ./artifacts/
 逻辑槽位到具体模型 ID 的实时映射以本机自适应模型栈为准，不在文档中硬编码模型版本号：
 
 - **模型栈查询、可视化配置与维护**：用 `hflow models show` 查看全部槽位实时解析与可靠度，用 `hflow models refresh` 并行刷新各 CLI 发现目录，用 `hflow models pin <slot> <model_id>` / `unpin <slot>` 固定或释放槽位，用 `hflow models stats` 查看滚动成功/验收统计，用 `hflow models doctor` 检查异构覆盖与降级状态。用 `hflow config`（或 `hflow ui` 顶栏配置入口）打开本机图形化配置中心，可视化管理执行器（coding-agent 开关、命令与参数、自定义模型列表）及逻辑槽位/档位绑定，落盘 `~/.herdr/hflow/config.json`，无需修改源码。
-- **仓库专属插件式 Rules（不入库扩展）**：对有额外门禁（如能力评估不降级才允许收尾/发布）的特殊仓库，在本机 `~/.herdr/hflow/rules/<pack>/` 定义 `rule.json`、`RULES.md` 与可选钩子脚本 `check.py`，无需向目标仓或本仓提交私有规则。主控用 `hflow rules list`、`hflow rules match --repo <path>`、`hflow rules check --repo <path> --stage verify|qa|closeout|release` 查看与核验；编排器在简报注入、QA 验测及 `closeout --apply` 收尾时自动加载匹配的仓库规则并拦截违例，无匹配规则的普通仓库零开销跳过。
+- **仓库专属插件式 Rules（不入库扩展）**：对有额外门禁（如能力评估不降级才允许收尾/发布）的特殊仓库，在本机 `~/.herdr/hflow/rules/<pack>/` 定义 `rule.json`、`RULES.md` 与可选钩子脚本 `check.py`，无需向目标仓或本仓提交私有规则。主控用 `hflow rules list`、`hflow rules match --repo <path>`、`hflow rules check --repo <path> --stage verify|qa|closeout|release` 查看与核验；编排器在简报注入、QA 验测、`hflow deliver` 及 `closeout --apply` 收尾时自动加载匹配的仓库规则并拦截违例。能力门禁无匹配时零开销跳过；交付标准另计：没有专属 `delivery` 规则包时按已配置默认上限（例如 `pr_auto_merge`）执行，并请用户确认后用 `hflow rules init-delivery` 保存。
 - **健康准入与异构**：派发前用 `hflow doctor`（或 `hflow doctor --json`）检查 CLI、参数兼容性、登录和模型可用性。按主机过滤探针失败或退避中的 Runner，再按配额和负载选池。缺 Key、限流或持续网络错误要避开同一故障域；赛马及盲审应保留异构性，不能用别名冒充不同族。两个中坚池都健康时，`mid` 尽量 1:1；单侧经验降级或不可用时自动偏向健康侧，恢复后再均衡。
 - **阶梯自检与自进化（L0–L3）**：用 `hflow selftest --tier l0|l1|l2|l3|all-offline|all` 运行契约单测、离线沙箱闭环、实时 CLI 探针与故障审计；遇参数漂移、模型退役或卡死事件时，用 `hflow evolve status` / `recommend` 审查脱敏事件，用 `hflow evolve apply` 做本机安全自愈（刷新目录、复测 L2、清理恢复的健康状态），或用 `hflow evolve export-fixture --id <id>` 导出通过严格隐私门禁的 L0 回归 fixture。
 - **一键复盘与自动修复**：用 `hflow retro`（一键复盘执行模式与失败聚类）、`hflow retro --review`（自动调 `agy` 只读审查根因）与 `hflow retro --fix [--apply]`（隔离 worktree 内自动用 `agy` 修复并过 L0+打包硬验收，显式 `--apply` 才合入并安装）。
@@ -190,4 +204,4 @@ hflow fix --batch "$B" --wait -j api ./fix-api.md
 - **探测与放置**：主控用 `hflow nodes` 查看本机及纳管 SSH 节点的在线状态、负载和 Runner，用 `hflow run --spec-file job.json --host auto` 选健康节点；也可显式传 `--host local` 或已纳管的 SSH 别名。本机用 Herdr，远端用 SSH + tmux。只向用户授权的主机派发。
 - **分支交换**：可通过 `HFLOW_GIT_HUB_HOST` / `HFLOW_GIT_HUB_BASE`（或 `~/.herdr/hflow/config.json`）配置集中式裸仓 Git Hub。未配置或 Hub 不可达时，仅在该操作支持且用户允许的情况下回退 `origin`，核对要同步的分支与 SHA。任何向远端推送都使用已获授权的目标。
 - **独立发布**：本仓库是代码与文档的发布源。用仓库当前的构建入口运行测试、打包并原子安装单文件 `~/.local/bin/hflow`，同步 Skill（含 `~/.agents/skills/herdr-flow/SKILL.md` 及已存在的 `~/.gemini/skills/herdr-flow/SKILL.md`）、规则与 Herdr Mod；当 `~/.herdr/hflow/config.json` 配置 `"auto_sync_nodes": true`（或显式传 `--sync-nodes` / 跑 `make release`）时，`scripts/build.py --install --verify` 在本地校验通过后自动执行 `hflow sync-nodes` 同步所有在线纳管节点（离线节点仅记录清单、不阻断本机安装，可用 `--no-sync-nodes` 跳过）。
-- **OPC OS**：与终端共享 `ExecutionSpec` 及事件协议。支持该接口的构建用 `hflow run --spec-file job.json --json-events`，消费者按 NDJSON 逐行解析并记录终态及退出码。v3 扩展可选，保留 v2 字段读取兼容（如 `repoPath`、`verifyCommand`、`qaPolicy`、`closeoutPolicy`）。迁移旧 spec 前审查其自动合并策略，主控仍遵守计划优先与显式落地规则。
+- **OPC OS**：与终端共享 `ExecutionSpec` 及事件协议。支持该接口的构建用 `hflow run --spec-file job.json --json-events`，消费者按 NDJSON 逐行解析并记录终态及退出码。v3 扩展可选，保留 v2 字段读取兼容（如 `repoPath`、`verifyCommand`、`qaPolicy`、`closeoutPolicy`）。迁移旧 spec 前审查其自动合并策略；落地遵循 Release Judge 档位（`manual` 停在确认，`judge` / `strict` 由 `hflow deliver` 落到仓库标准）。

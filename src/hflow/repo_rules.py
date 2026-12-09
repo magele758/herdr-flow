@@ -26,7 +26,8 @@ except ImportError:  # Python 3.10
     tomllib = None
 
 from .contracts import (
-    UI_VERIFY_BLOCK_ON, UI_VERIFY_MODES, UI_VERIFY_ON_FAIL, ExecutionSpec, UiVerifyPolicy, hflow_home,
+    DELIVERY_AUTONOMY_MODES, DELIVERY_SHIP_MODES, DELIVERY_TARGETS, UI_VERIFY_BLOCK_ON, UI_VERIFY_MODES,
+    UI_VERIFY_ON_FAIL, DeliveryPolicy, ExecutionSpec, UiVerifyPolicy, hflow_home,
 )
 
 VALID_RULE_STAGES: tuple[str, ...] = ("briefing", "verify", "qa", "closeout", "release")
@@ -76,6 +77,7 @@ class RulePack:
     stages: dict[str, Any] = field(default_factory=dict)
     check_script: str = ""
     ui_verify: dict[str, Any] = field(default_factory=dict)
+    delivery: dict[str, Any] = field(default_factory=dict)
 
     def to_dict(self) -> dict[str, Any]:
         d = asdict(self)
@@ -378,6 +380,84 @@ def _parse_pack_ui_verify(raw: dict[str, Any]) -> dict[str, Any]:
     return {} if policy.is_default() else policy.to_dict()
 
 
+_DELIVERY_STR_FIELDS = ("judge_slot", "target_branch", "ship_instructions", "rollback_command", "source_pack")
+_DELIVERY_BOOL_FIELDS = ("dual_for_high_risk", "notify_inbox", "notify_on_delivered")
+_DELIVERY_LIST_FIELDS = (
+    "required_gates", "ship_steps", "post_ship_verify", "forbid_patterns", "human_escalation_triggers",
+)
+_DELIVERY_FIELDS = frozenset((
+    "autonomy", "target", "ship_mode", "min_confidence", "max_fix_rounds", "ci_timeout_secs", "judge",
+    "_explicit_fields", *_DELIVERY_STR_FIELDS, *_DELIVERY_BOOL_FIELDS, *_DELIVERY_LIST_FIELDS,
+))
+_DELIVERY_KEYS = ("delivery", "deliveryPolicy", "delivery_policy")
+
+
+def _snake_key(key: str) -> str:
+    return re.sub(r"(?<=[a-z0-9])([A-Z])", lambda m: "_" + m.group(1).lower(), key)
+
+
+def _delivery_number(data: dict[str, Any], key: str, low: float, high: float, *, integer: bool) -> None:
+    value = data.get(key)
+    if value is None:
+        return
+    kind = int if integer else (int, float)
+    if isinstance(value, bool) or not isinstance(value, kind) or not low <= value <= high:
+        raise ValueError(f"delivery.{key} must be {'an integer' if integer else 'a number'} in [{low:g}, {high:g}]")
+
+
+def _parse_pack_delivery(raw: dict[str, Any]) -> dict[str, Any]:
+    data = next((raw[key] for key in _DELIVERY_KEYS if raw.get(key) is not None), None)
+    if data is None:
+        return {}
+    if not isinstance(data, dict):
+        raise ValueError("delivery must be an object")
+    if not data:
+        return {}
+    data = {_snake_key(str(key)): value for key, value in data.items()}
+    unknown = data.keys() - _DELIVERY_FIELDS
+    if unknown:
+        raise ValueError(f"Unknown delivery fields: {', '.join(sorted(unknown))}")
+    data.pop("_explicit_fields", None)
+    data.pop("source_pack", None)
+
+    judge = data.pop("judge", None)
+    if judge is not None:
+        if not isinstance(judge, dict):
+            raise ValueError("delivery.judge must be an object")
+        judge = {_snake_key(str(key)): value for key, value in judge.items()}
+        extra = judge.keys() - {"slot", "dual_for_high_risk", "min_confidence"}
+        if extra:
+            raise ValueError(f"Unknown delivery.judge fields: {', '.join(sorted(extra))}")
+        for key, flat in (("slot", "judge_slot"), ("dual_for_high_risk", None), ("min_confidence", None)):
+            if key in judge:
+                data.setdefault(flat or key, judge[key])
+
+    choices = (
+        ("autonomy", (*DELIVERY_AUTONOMY_MODES, "auto")), ("target", DELIVERY_TARGETS),
+        ("ship_mode", DELIVERY_SHIP_MODES),
+    )
+    for key, allowed in choices:
+        if key in data and (not isinstance(data[key], str) or data[key].strip().lower() not in allowed):
+            raise ValueError(f"delivery.{key} must be one of: {', '.join(allowed)}")
+        if key in data:
+            data[key] = data[key].strip().lower()
+    _delivery_number(data, "min_confidence", 0.0, 1.0, integer=False)
+    _delivery_number(data, "max_fix_rounds", 0, 10, integer=True)
+    _delivery_number(data, "ci_timeout_secs", 30, 7200, integer=True)
+    for key in _DELIVERY_BOOL_FIELDS:
+        if key in data and not isinstance(data[key], bool):
+            raise ValueError(f"delivery.{key} must be a boolean")
+    for key in _DELIVERY_STR_FIELDS:
+        if key in data and not isinstance(data[key], str):
+            raise ValueError(f"delivery.{key} must be a string")
+    for key in _DELIVERY_LIST_FIELDS:
+        if key in data:
+            if not isinstance(data[key], list):
+                raise ValueError(f"delivery.{key} must be a list")
+            _strings(data, key)
+    return DeliveryPolicy.from_dict(data).to_dict()
+
+
 def _load_rule_pack(root: Path, config: Path, pack_id: str, *, directory_pack: bool) -> RulePack:
     raw = json.loads(config.read_text(encoding="utf-8"))
     if not isinstance(raw, dict):
@@ -433,7 +513,7 @@ def _load_rule_pack(root: Path, config: Path, pack_id: str, *, directory_pack: b
         default_verify_command=_typed(raw, "default_verify_command", ""),
         extra_verify_commands=_strings(raw, "extra_verify_commands"), min_risk_tier=min_risk_tier,
         stages=stages, check_script=str(scripts[0]) if scripts else "",
-        ui_verify=_parse_pack_ui_verify(raw),
+        ui_verify=_parse_pack_ui_verify(raw), delivery=_parse_pack_delivery(raw),
     )
 
 
@@ -521,11 +601,43 @@ def enrich_execution_spec(
             if pack.ui_verify:
                 ui_verify = UiVerifyPolicy.from_dict(pack.ui_verify)
                 break
+    delivery = _merge_delivery(spec.delivery, matched)
     return replace(
         spec, verify_command=spec.verify_command if spec.verify_command.strip() else _default_verify(matched),
         criteria=list(dict.fromkeys([*spec.criteria, *additions])), qa_policy=policy,
-        ui_verify=ui_verify,
+        ui_verify=ui_verify, delivery=delivery,
+        target_branch=spec.target_branch or delivery.target_branch or spec.target_branch,
     ), matched
+
+
+def _merge_delivery(current: DeliveryPolicy, matched: list[RulePack]) -> DeliveryPolicy:
+    """Use the first matched pack's delivery contract as base; explicit spec fields win on top."""
+    pack = next((item for item in matched if item.delivery), None)
+    if pack is None:
+        return current
+    base = {**pack.delivery, "source_pack": pack.pack_id}
+    merged = DeliveryPolicy.from_dict(base)
+    default = DeliveryPolicy()
+    explicit = current.explicit_fields() or {
+        name for name in default.to_dict() if name != "_explicit_fields" and getattr(current, name) != getattr(default, name)
+    }
+    explicit -= {"source_pack"}
+    for name in explicit:
+        setattr(merged, name, getattr(current, name))
+    merged.source_pack = pack.pack_id
+    merged._explicit_fields = tuple(sorted(merged.explicit_fields() | explicit))
+    return merged
+
+
+def resolve_repo_delivery(
+    repo_path: str | Path,
+    *,
+    home: Path | None = None,
+    repo_hint: str | Path | None = None,
+) -> tuple[str, dict[str, Any]]:
+    _, matched = match_rule_packs(repo_path, home=home, repo_hint=repo_hint)
+    pack = next((item for item in matched if item.delivery), None)
+    return (pack.pack_id, dict(pack.delivery)) if pack else ("", {})
 
 
 def _run_check(
@@ -757,3 +869,57 @@ def init_rule_pack(
     for filename, content, mode in files:
         _write_rule_file(target / filename, content, mode)
     return {"ok": True, "pack_id": pack_id, "path": str(target)}
+
+
+def init_delivery_rule(
+    pack_id: str,
+    *,
+    repo_path: str | Path | None = None,
+    target: str = "pr_auto_merge",
+    autonomy: str = "judge",
+    target_branch: str = "",
+    ship_mode: str = "shell",
+    ship_steps: tuple[str, ...] | list[str] = (),
+    ship_instructions: str = "",
+    post_ship_verify: tuple[str, ...] | list[str] = (),
+    rollback_command: str = "",
+    forbid_patterns: tuple[str, ...] | list[str] = (),
+    title: str = "",
+    home: Path | None = None,
+    force: bool = False,
+) -> dict[str, Any]:
+    """Create or non-destructively update the `delivery` section of a repository rule pack."""
+    updates: dict[str, Any] = {"target": target, "autonomy": autonomy, "ship_mode": ship_mode}
+    for key, value in (
+        ("target_branch", target_branch.strip()), ("ship_steps", list(ship_steps)),
+        ("ship_instructions", ship_instructions.strip()), ("post_ship_verify", list(post_ship_verify)),
+        ("rollback_command", rollback_command.strip()), ("forbid_patterns", list(forbid_patterns)),
+    ):
+        if value:
+            updates[key] = value
+    _parse_pack_delivery({"delivery": updates})
+
+    root = _rules_root(home)
+    target_dir = root / _component(pack_id, "pack ID")
+    config = target_dir / "rule.json"
+    flat = root / f"{pack_id}.rule.json"
+    existed = _rule_file(root, config) is not None or _rule_file(root, flat) is not None
+    if not existed:
+        init_rule_pack(pack_id, repo_path=repo_path, title=title, home=home, force=force)
+    path = flat if not config.exists() and flat.exists() else config
+    path = _rule_file(root, path)
+    raw = json.loads(path.read_text(encoding="utf-8"))
+    if not isinstance(raw, dict):
+        raise ValueError("rule.json must contain an object")
+    current = _parse_pack_delivery(raw)
+    merged = {key: current[key] for key in current.get("_explicit_fields", ())}
+    merged.update(updates)
+    for key in _DELIVERY_KEYS:
+        raw.pop(key, None)
+    raw["delivery"] = merged
+    delivery = _parse_pack_delivery(raw)
+    _write_rule_file(path, json.dumps(raw, ensure_ascii=False, indent=2) + "\n", 0o600)
+    return {
+        "ok": True, "pack_id": pack_id, "path": str(path.parent if path == config else path),
+        "updated": existed, "delivery": delivery,
+    }
