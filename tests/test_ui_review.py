@@ -221,6 +221,7 @@ def _sample_agy_catalog() -> model_stack.CatalogSnapshot:
     models = [
         model_stack.parse_model_attributes("agy", "gemini-4-carbon-low"),
         model_stack.parse_model_attributes("agy", "gemini-4-carbon-medium"),
+        model_stack.parse_model_attributes("agy", "gemini-4-neon-low"),
         model_stack.parse_model_attributes("agy", "gemini-4-neon-medium"),
         model_stack.parse_model_attributes("agy", "gemini-4-neon-xhigh"),
         model_stack.parse_model_attributes("agy", "gemini-4-orchestrator-medium"),
@@ -514,6 +515,8 @@ class ReviewerSelectionAndCommandTests(unittest.TestCase):
         self.assertIn("--model", cmd)
         self.assertIn("gemini-4-carbon-medium", cmd)
         self.assertIn("--print=Inspect recording.mp4", cmd)
+        # Effort is already encoded in the model id; a second --effort flag crashes agy.
+        self.assertNotIn("--effort", cmd)
         # Critical security/latency assertions: NEVER pass --mode plan or --dangerously-skip-permissions
         self.assertNotIn("--mode", cmd)
         self.assertNotIn("plan", cmd)
@@ -546,7 +549,7 @@ class ReviewerSelectionAndCommandTests(unittest.TestCase):
                 risk_tier="medium", has_video=True, video_duration_secs=8.0,
                 resources=resources, model_stack_obj=self.stack,
             )
-            self.assertEqual(sel_med.model_id, "gemini-4-carbon-medium")
+            self.assertEqual(sel_med.model_id, "gemini-4-carbon-low")
             self.assertEqual(sel_med.effective_tier, "video")
 
             # High risk -> neon + hybrid
@@ -555,7 +558,7 @@ class ReviewerSelectionAndCommandTests(unittest.TestCase):
                 risk_tier="high", has_video=True, video_duration_secs=8.0,
                 resources=resources, model_stack_obj=self.stack,
             )
-            self.assertEqual(sel_high.model_id, "gemini-4-neon-medium")
+            self.assertEqual(sel_high.model_id, "gemini-4-neon-low")
             self.assertEqual(sel_high.effective_tier, "hybrid")
 
             # Low risk -> keyframes
@@ -675,29 +678,32 @@ class ReviewerSelectionAndCommandTests(unittest.TestCase):
 
         def fake_popen(cmd, **kwargs):
             calls.append(list(cmd))
-            if len(calls) == 1:
+            if cmd[0] == "agy":
                 # Primary agy hits 429 rate limit
                 return _FakePopen(
                     stdout=json.dumps({"status": "ERROR", "error": "429 rate_limit exceeded"}),
                     stderr="rate limit exceeded",
                     returncode=1,
                 )
-            # Failover claude succeeds at keyframes tier
-            return _FakePopen(
-                stdout=json.dumps({
-                    "structured_output": {
-                        "decision": "pass",
-                        "summary": "Keyframes verified cleanly on fallback.",
-                        "inspected_artifacts": ["kf_01.png", "telemetry.json"],
-                        "blocking_p0": [],
-                        "advisory_p1": [],
-                    },
-                    "usage": {"input_tokens": 26000, "output_tokens": 200},
-                    "total_cost_usd": 0.042,
-                    "num_turns": 1,
+            verdict_json = json.dumps({
+                "decision": "pass",
+                "summary": "Keyframes verified cleanly on fallback.",
+                "inspected_artifacts": ["kf_01.png", "telemetry.json"],
+                "blocking_p0": [],
+                "advisory_p1": [],
+            })
+            jsonl = "\n".join([
+                json.dumps({"type": "thread.started", "thread_id": "thr-fallback"}),
+                json.dumps({
+                    "type": "item.completed",
+                    "item": {"id": "msg-1", "type": "agent_message", "text": verdict_json},
                 }),
-                returncode=0,
-            )
+                json.dumps({
+                    "type": "turn.completed",
+                    "usage": {"input_tokens": 26000, "output_tokens": 200},
+                }),
+            ])
+            return _FakePopen(stdout=jsonl, returncode=0)
 
         with mock.patch.dict(os.environ, {ENV_HFLOW_UI_VERIFY_REVIEWER: ""}, clear=False), \
              mock.patch("hflow.ui_review.shutil.which", return_value=None), \
@@ -712,14 +718,14 @@ class ReviewerSelectionAndCommandTests(unittest.TestCase):
 
         self.assertEqual(len(calls), 2)
         self.assertEqual(calls[0][0], "agy")
-        self.assertEqual(calls[1][0], "claude")
+        self.assertEqual(calls[1][0], "codex")
         self.assertEqual(result.decision, "pass")
-        self.assertEqual(result.review_meta["cli"], "claude")
+        self.assertEqual(result.review_meta["cli"], "codex")
         self.assertEqual(result.review_meta["effective_tier"], "keyframes")
         self.assertEqual(len(result.review_meta["fallback_attempts"]), 1)
         self.assertEqual(result.review_meta["fallback_attempts"][0]["error_kind"], "rate_limit")
-        self.assertEqual(result.review_meta["cost_usd"]["source"], "cli_reported")
-        self.assertAlmostEqual(result.review_meta["cost_usd"]["actual_usd"], 0.042)
+        self.assertEqual(result.review_meta["tokens"]["source"], "cli_reported")
+        self.assertEqual(result.review_meta["tokens"]["input_tokens"], 26000)
         self.assertEqual(len(resources.recorded_failures), 1)
         self.assertTrue(resources.recorded_failures[0][0].startswith("agy"))
 
@@ -746,8 +752,8 @@ class ReviewerSelectionAndCommandTests(unittest.TestCase):
                 model_stack_obj=self.stack,
             )
 
-        # Must attempt primary (agy) + at most ONE failover (claude), never codex/omp
-        self.assertEqual(calls, ["agy", "claude"])
+        # Must attempt primary (agy) plus one failover (codex), and stop before later reviewers.
+        self.assertEqual(calls, ["agy", "codex"])
         self.assertEqual(result.decision, "inconclusive")
         self.assertEqual(len(result.review_meta["fallback_attempts"]), 2)
         self.assertEqual(len(resources.recorded_failures), 2)
@@ -773,7 +779,9 @@ class ReviewerSelectionAndCommandTests(unittest.TestCase):
             UiVerifyPolicy(reviewer="grok", review_mode="video"),
             model_stack_obj=self.stack,
         )
-        self.assertEqual(sel_grok.capability, "unsupported_visual")
+        self.assertEqual(sel_grok.capability, "image_only")
+        self.assertEqual(sel_grok.effective_tier, "keyframes")
+        self.assertEqual(sel_grok.downgrade_reason, "runner_no_native_video")
 
 
 # ---------------------------------------------------------------------------
@@ -1311,6 +1319,485 @@ class OsIsolationAndPrivacyTests(unittest.TestCase):
         ):
             violations = selftest.assert_privacy_clean(payload, strict=True, allow_test_placeholders=False)
             self.assertEqual(violations, [], f"Privacy violation in {label}: {violations}")
+
+
+def _pass_verdict(artifact: str, summary: str = "Clean pass.") -> dict:
+    return {
+        "decision": "pass",
+        "summary": summary,
+        "inspected_artifacts": [artifact],
+        "blocking_p0": [],
+        "advisory_p1": [],
+    }
+
+
+class FunctionalCriteriaAndRoutingTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self._tmp = tempfile.TemporaryDirectory(prefix="test-ui-review-criteria-")
+        self.tmp = Path(self._tmp.name)
+        self.stack = model_stack.ModelStack(catalog=_sample_agy_catalog(), config={}, env={})
+
+    def tearDown(self) -> None:
+        self._tmp.cleanup()
+
+    def test_categories_and_optional_schema_stay_backward_compatible(self) -> None:
+        for category in ("requirement_not_met", "state_mismatch"):
+            self.assertIn(category, ui_review.P0_ELIGIBLE_CATEGORIES)
+            self.assertIn(category, ui_review.ALL_FINDING_CATEGORIES)
+        schema = ui_review.VLM_VERDICT_JSON_SCHEMA
+        self.assertNotIn("criteria_results", schema["required"])
+        self.assertNotIn("visual_evidence", schema["required"])
+        criterion = schema["$defs"]["criterion_result"]
+        self.assertEqual(criterion["properties"]["status"]["enum"], ["pass", "fail", "unverified"])
+        self.assertEqual(schema["properties"]["criteria_results"]["items"], {"$ref": "#/$defs/criterion_result"})
+        self.assertEqual(schema["properties"]["visual_evidence"]["items"]["type"], "string")
+        self.assertEqual(criterion["required"], ["criterion", "status", "evidence", "timestamp_sec"])
+
+        legacy = _pass_verdict("recording.mp4")
+        evaluated = ui_review.evaluate_gate_policy(legacy, expected_artifacts=["recording.mp4"])
+        self.assertEqual(evaluated["decision"], "pass")
+        self.assertEqual(evaluated["criteria_results"], [])
+        self.assertEqual(evaluated["visual_evidence"], [])
+
+    def test_failed_criterion_becomes_blocking_p0_without_duplicating_existing(self) -> None:
+        raw = _pass_verdict("recording.mp4", "Model called this a pass.")
+        raw["criteria_results"] = [
+            {
+                "criterion": "Export button is visible",
+                "status": "fail",
+                "evidence": "Visible header shows Dashboard but no Export button.",
+                "timestamp_sec": 3.5,
+            },
+            {
+                "criterion": "Empty evidence is ignored",
+                "status": "fail",
+                "evidence": "   ",
+                "timestamp_sec": 1,
+            },
+            {
+                "criterion": "Settings panel opens",
+                "status": "pass",
+                "evidence": "Settings label is on screen.",
+                "timestamp_sec": 2,
+            },
+        ]
+        raw["visual_evidence"] = ["Dashboard", "Settings", "Ready"]
+        evaluated = ui_review.evaluate_gate_policy(raw, expected_artifacts=["recording.mp4"])
+        self.assertEqual(evaluated["decision"], "fail")
+        self.assertTrue(evaluated["gate_policy"]["policy_adjusted"])
+        categories = [item["category"] for item in evaluated["blocking_p0"]]
+        self.assertEqual(categories, ["requirement_not_met"])
+        self.assertIn("Export button is visible", evaluated["blocking_p0"][0]["summary"])
+        self.assertEqual(evaluated["blocking_p0"][0]["timestamp_sec"], 3.5)
+        self.assertEqual(evaluated["visual_evidence"], ["Dashboard", "Settings", "Ready"])
+
+        already = _pass_verdict("recording.mp4")
+        already["decision"] = "fail"
+        already["summary"] = "Export is missing."
+        already["blocking_p0"] = [{
+            "timestamp_sec": 3.0,
+            "category": "state_mismatch",
+            "summary": "Export button is visible is not shown",
+            "evidence": "Header has Dashboard only.",
+            "suggested_fix": "Render the export control.",
+            "confidence": 0.91,
+        }]
+        already["criteria_results"] = [{
+            "criterion": "Export button is visible",
+            "status": "fail",
+            "evidence": "Header has Dashboard only.",
+            "timestamp_sec": 3.0,
+        }]
+        second = ui_review.evaluate_gate_policy(already, expected_artifacts=["recording.mp4"])
+        self.assertEqual(len(second["blocking_p0"]), 1)
+        self.assertEqual(second["blocking_p0"][0]["category"], "state_mismatch")
+
+    def test_to_dict_includes_new_fields_only_when_present(self) -> None:
+        empty = ui_review.VlmReviewResult(decision="pass", summary="ok")
+        payload = empty.to_dict()
+        self.assertNotIn("criteria_results", payload["verdict"])
+        self.assertNotIn("visual_evidence", payload["verdict"])
+        self.assertNotIn("review", payload)
+
+        filled = ui_review.VlmReviewResult(
+            decision="fail",
+            summary="criteria failed",
+            criteria_results=[{"criterion": "Save", "status": "fail", "evidence": "no Save", "timestamp_sec": 1}],
+            visual_evidence=["Save", "Cancel", "Title"],
+            secondary_review={"cli": "codex", "effective_tier": "keyframes"},
+        )
+        dumped = filled.to_dict()
+        self.assertEqual(dumped["verdict"]["criteria_results"][0]["status"], "fail")
+        self.assertEqual(dumped["verdict"]["visual_evidence"][0], "Save")
+        self.assertEqual(dumped["review"]["secondary_review"]["cli"], "codex")
+
+    def test_prompt_lists_criteria_visible_evidence_and_grok_paths(self) -> None:
+        selection = ui_review.ReviewerSelection(cli="grok", model_family="grok", capability="image_only")
+        context = "C" * 1500
+        prompt = ui_review._build_vlm_prompt(
+            selection=selection,
+            staged_media_dir=self.tmp / "media",
+            video_name="",
+            keyframe_names=["kf_01.png", "kf_02.png"],
+            telemetry_obj={},
+            soft_signals=[],
+            task_context=context,
+            acceptance_criteria=["Save button is visible", "URL shows /dashboard"],
+        )
+        self.assertIn(context, prompt)
+        self.assertIn("Functional & Feature Acceptance Criteria:", prompt)
+        self.assertIn("1. Save button is visible", prompt)
+        self.assertIn("2. URL shows /dashboard", prompt)
+        self.assertIn("ONLY cite what is directly visible on screen", prompt)
+        self.assertIn("at least 3 concrete text pieces", prompt)
+        self.assertIn("requirement_not_met", prompt)
+        self.assertIn("state_mismatch", prompt)
+        self.assertIn(str(self.tmp / "media" / "kf_01.png"), prompt)
+        self.assertIn(str(self.tmp / "media" / "kf_02.png"), prompt)
+        self.assertIn("read tool", prompt)
+
+        long_prompt = ui_review._build_vlm_prompt(
+            selection=ui_review.ReviewerSelection(cli="agy", model_family="gemini"),
+            staged_media_dir=self.tmp / "media",
+            video_name="recording.mp4",
+            keyframe_names=[],
+            telemetry_obj={},
+            soft_signals=[],
+            task_context="T" * 2500,
+            acceptance_criteria=[],
+        )
+        self.assertNotIn("Functional & Feature Acceptance Criteria:", long_prompt)
+        self.assertIn("T" * 2000, long_prompt)
+        self.assertNotIn("T" * 2001, long_prompt)
+
+    def test_preferred_effort_overrides_low_default_and_suffix_skips_effort_flag(self) -> None:
+        resources = _FakeResources({"agy"}, stack=self.stack)
+        env_clear = {
+            ENV_HFLOW_UI_VERIFY_REVIEWER: "",
+            ENV_HFLOW_UI_VERIFY_MODEL: "",
+            ENV_HFLOW_UI_VERIFY_EFFORT: "medium",
+        }
+        with mock.patch.dict(os.environ, env_clear, clear=False):
+            selected = ui_review.resolve_vlm_reviewer(
+                UiVerifyPolicy(review_mode="auto"),
+                risk_tier="medium",
+                has_video=True,
+                video_duration_secs=8.0,
+                resources=resources,
+                model_stack_obj=self.stack,
+            )
+        self.assertEqual(selected.model_id, "gemini-4-carbon-medium")
+
+        bare = ui_review.ReviewerSelection(
+            cli="agy", binary="agy", model_id="gemini-4-carbon", effort="low", capability="video_native",
+        )
+        bare_cmd = ui_review.build_vlm_review_cmd(
+            bare, staged_media_dir=self.tmp, schema_file=self.tmp / "schema.json", prompt="look",
+        )
+        self.assertEqual(bare_cmd[bare_cmd.index("--effort") + 1], "low")
+
+        encoded = ui_review.ReviewerSelection(
+            cli="agy", binary="agy", model_id="gemini-4-carbon-XHIGH", effort="xhigh", capability="video_native",
+        )
+        encoded_cmd = ui_review.build_vlm_review_cmd(
+            encoded, staged_media_dir=self.tmp, schema_file=self.tmp / "schema.json", prompt="look",
+        )
+        self.assertNotIn("--effort", encoded_cmd)
+
+    def test_agy_webm_downgrades_to_keyframes_and_is_not_staged(self) -> None:
+        resources = _FakeResources({"agy"}, stack=self.stack)
+        selected = ui_review.resolve_vlm_reviewer(
+            UiVerifyPolicy(reviewer="agy:gemini-4-carbon-low", review_mode="video"),
+            risk_tier="medium",
+            has_video=True,
+            video_duration_secs=8.0,
+            resources=resources,
+            model_stack_obj=self.stack,
+            video_path="clip.webm",
+        )
+        self.assertEqual(selected.effective_tier, "keyframes")
+        self.assertEqual(selected.downgrade_reason, "webm_requires_mp4_transcode")
+
+        mp4_sel = ui_review.resolve_vlm_reviewer(
+            UiVerifyPolicy(reviewer="agy:gemini-4-carbon-low", review_mode="video"),
+            has_video=True,
+            video_duration_secs=8.0,
+            resources=resources,
+            model_stack_obj=self.stack,
+            video_path="clip.mp4",
+        )
+        self.assertEqual(mp4_sel.effective_tier, "video")
+        self.assertEqual(mp4_sel.downgrade_reason, "")
+
+        vid = _write_dummy_video(self.tmp / "recording.webm", 4096)
+        kf = self.tmp / "kf_01.png"
+        kf.write_bytes(_make_png_bytes(32, 32, solid_rgb=None))
+        staged_names: list[str] = []
+
+        def fake_popen(cmd, **kwargs):
+            staged = Path(cmd[cmd.index("--add-dir") + 1])
+            staged_names.extend(path.name for path in staged.iterdir())
+            return _FakePopen(stdout=json.dumps({
+                "status": "SUCCESS",
+                "structured_output": _pass_verdict("kf_01.png"),
+                "usage": {"input_tokens": 100, "output_tokens": 20, "total_tokens": 120},
+            }))
+
+        with mock.patch("hflow.ui_review.shutil.which", return_value=None), \
+             mock.patch("hflow.ui_review.subprocess.Popen", side_effect=fake_popen):
+            result = ui_review.run_vlm_review(
+                video_path=vid,
+                keyframe_paths=[kf],
+                policy=UiVerifyPolicy(reviewer="agy:gemini-4-carbon-low", review_mode="hybrid"),
+                resources=resources,
+                model_stack_obj=self.stack,
+            )
+        self.assertEqual(result.decision, "pass")
+        self.assertEqual(result.review_meta["effective_tier"], "keyframes")
+        self.assertEqual(result.review_meta["downgrade_reason"], "webm_requires_mp4_transcode")
+        self.assertIn("kf_01.png", staged_names)
+        self.assertNotIn("recording.webm", staged_names)
+
+        with mock.patch("hflow.ui_review.shutil.which", return_value=None), \
+             mock.patch("hflow.ui_review.subprocess.Popen") as popen_mock:
+            bare = ui_review.run_vlm_review(
+                video_path=vid,
+                policy=UiVerifyPolicy(reviewer="agy:gemini-4-carbon-low", review_mode="video"),
+                resources=resources,
+                model_stack_obj=self.stack,
+            )
+        popen_mock.assert_not_called()
+        self.assertEqual(bare.decision, "inconclusive")
+        self.assertEqual(bare.review_meta["downgrade_reason"], "webm_requires_mp4_transcode")
+        self.assertEqual(bare.review_meta["effective_tier"], "keyframes")
+
+    def test_keyframe_caps_and_grok_command_model_lock(self) -> None:
+        self.assertEqual(ui_review.MAX_KEYFRAMES, 12)
+        self.assertEqual(ui_review.MAX_HYBRID_KEYFRAMES, 6)
+        self.assertEqual(ui_review._AUTO_REVIEWER_CHAIN, ("agy", "codex", "grok", "claude", "omp"))
+        self.assertIn("grok", ui_review._IMAGE_ONLY_CLIS)
+        names = [f"kf_{index:02d}.png" for index in range(20)]
+        self.assertEqual(len(ui_review._select_keyframes_for_tier(names, "keyframes")), 12)
+        self.assertEqual(len(ui_review._select_keyframes_for_tier(names, "hybrid")), 6)
+        self.assertEqual(ui_review._classify_capability("grok", "grok"), "image_only")
+        self.assertEqual(ui_review._classify_capability("grok", "claude"), "unsupported_visual")
+
+        schema = self.tmp / "schema.json"
+        allowed = ui_review.ReviewerSelection(
+            cli="grok", binary="grok", model_id="grok-4.7@500k", model_family="grok", capability="image_only",
+        )
+        allowed_cmd = ui_review.build_vlm_review_cmd(
+            allowed, staged_media_dir=self.tmp / "media", schema_file=schema, prompt="inspect frames",
+        )
+        self.assertEqual(allowed_cmd[0], "grok")
+        self.assertEqual(allowed_cmd[1:3], ["--model", "grok-4.7@500k"])
+        self.assertIn("--cwd", allowed_cmd)
+        self.assertEqual(allowed_cmd[allowed_cmd.index("--cwd") + 1], str(self.tmp / "media"))
+        for token in (
+            "--permission-mode", "plan", "--no-memory", "--no-plan", "--no-subagents",
+            "--disable-web-search", "--disallowed-tools", "Bash,Write,Edit,MultiEdit",
+            "--output-format", "json", "--json-schema", str(schema), "-p", "inspect frames",
+        ):
+            self.assertIn(token, allowed_cmd)
+        self.assertNotIn("--add-dir", allowed_cmd)
+
+        blocked = ui_review.ReviewerSelection(
+            cli="grok", binary="grok", model_id="claude-sonnet-5", model_family="grok", capability="image_only",
+        )
+        blocked_cmd = ui_review.build_vlm_review_cmd(
+            blocked, staged_media_dir=self.tmp / "media", schema_file=schema, prompt="inspect frames",
+        )
+        self.assertNotIn("--model", blocked_cmd)
+        self.assertNotIn("--add-dir", blocked_cmd)
+        self.assertNotIn("claude-sonnet-5", blocked_cmd)
+
+    def test_grok_envelope_parses_direct_wrapped_and_usage(self) -> None:
+        verdict = _pass_verdict("kf_01.png", "Grok saw the dashboard.")
+        direct, usage, err_kind, _err = ui_review._parse_runner_output(
+            cli="grok",
+            stdout_text=json.dumps(verdict),
+            stderr_text="",
+            returncode=0,
+            timed_out=False,
+        )
+        self.assertEqual(err_kind, "")
+        self.assertEqual(direct["decision"], "pass")
+        self.assertFalse(usage["has_usage"])
+
+        wrapped_stdout = json.dumps({
+            "result": json.dumps(verdict),
+            "usage": {"input_tokens": 1200, "output_tokens": 80, "total_tokens": 1280},
+        })
+        parsed, usage, err_kind, _err = ui_review._parse_runner_output(
+            cli="grok",
+            stdout_text=wrapped_stdout,
+            stderr_text="",
+            returncode=0,
+            timed_out=False,
+        )
+        self.assertEqual(err_kind, "")
+        self.assertEqual(parsed["summary"], "Grok saw the dashboard.")
+        self.assertTrue(usage["has_usage"])
+        self.assertEqual(usage["total_tokens"], 1280)
+
+        text_wrapped, usage, err_kind, _err = ui_review._parse_runner_output(
+            cli="grok",
+            stdout_text=json.dumps({"text": json.dumps(verdict), "response": "ignored prose"}),
+            stderr_text="",
+            returncode=0,
+            timed_out=False,
+        )
+        self.assertEqual(err_kind, "")
+        self.assertEqual(text_wrapped["decision"], "pass")
+
+        kf = self.tmp / "kf_01.png"
+        kf.write_bytes(_make_png_bytes(32, 32, solid_rgb=None))
+        with mock.patch("hflow.ui_review.subprocess.Popen", return_value=_FakePopen(stdout=wrapped_stdout)):
+            result = ui_review.run_vlm_review(
+                keyframe_paths=[kf],
+                policy=UiVerifyPolicy(reviewer="grok:grok-4.7@500k", review_mode="keyframes"),
+                model_stack_obj=self.stack,
+            )
+        self.assertEqual(result.decision, "pass")
+        self.assertEqual(result.review_meta["cli"], "grok")
+        self.assertEqual(result.review_meta["model_id"], "grok-4.7@500k")
+        self.assertEqual(result.review_meta["tokens"]["source"], "cli_reported")
+        self.assertEqual(result.review_meta["tokens"]["total_tokens"], 1280)
+
+    def test_claude_envelope_still_reports_cost(self) -> None:
+        _parsed, usage, err_kind, _err = ui_review._parse_runner_output(
+            cli="claude",
+            stdout_text=json.dumps({
+                "structured_output": _pass_verdict("kf_01.png"),
+                "total_cost_usd": 0.042,
+                "usage": {"input_tokens": 10, "output_tokens": 2, "total_tokens": 12},
+            }),
+            stderr_text="",
+            returncode=0,
+            timed_out=False,
+        )
+        self.assertEqual(err_kind, "")
+        self.assertAlmostEqual(usage["actual_cost_usd"], 0.042)
+
+    def test_dual_review_merges_fail_over_pass_and_dedupes_findings(self) -> None:
+        primary = _pass_verdict("recording.mp4", "Video looks complete.")
+        primary["criteria_results"] = [{
+            "criterion": "Save button is visible",
+            "status": "pass",
+            "evidence": "Save is shown in the video.",
+            "timestamp_sec": 1.0,
+        }]
+        primary["visual_evidence"] = ["Save", "Dashboard", "Ready"]
+        primary["advisory_p1"] = [{
+            "timestamp_sec": 1.2,
+            "category": "alignment_or_spacing_polish",
+            "summary": "Badge sits slightly high",
+            "evidence": "Badge is 2px above the title.",
+            "suggested_fix": "Align the badge.",
+            "confidence": 0.4,
+        }]
+        secondary = {
+            "decision": "fail",
+            "summary": "Keyframe misses the save control.",
+            "inspected_artifacts": ["kf_01.png"],
+            "blocking_p0": [{
+                "timestamp_sec": 2.0,
+                "category": "interaction_no_response",
+                "summary": "Save click does nothing",
+                "evidence": "Button labeled Save stays idle.",
+                "suggested_fix": "Wire the click handler.",
+                "confidence": 0.93,
+            }],
+            "advisory_p1": [{
+                "timestamp_sec": 1.4,
+                "category": "alignment_or_spacing_polish",
+                "summary": "Badge sits slightly high",
+                "evidence": "Same badge offset.",
+                "suggested_fix": "Align the badge.",
+                "confidence": 0.7,
+            }],
+            "criteria_results": [{
+                "criterion": "Save button is visible",
+                "status": "fail",
+                "evidence": "Keyframe shows no Save label.",
+                "timestamp_sec": 2.0,
+            }],
+            "visual_evidence": ["Dashboard", "Export", "Settings"],
+        }
+        merged = ui_review._merge_dual_verdicts(primary, secondary)
+        self.assertEqual(merged["decision"], "fail")
+        self.assertEqual(merged["criteria_results"][0]["status"], "fail")
+        self.assertEqual(len(merged["advisory_p1"]), 1)
+        self.assertEqual(merged["advisory_p1"][0]["confidence"], 0.7)
+        self.assertEqual(
+            merged["visual_evidence"],
+            ["Save", "Dashboard", "Ready", "Export", "Settings"],
+        )
+
+        vid = _write_dummy_video(self.tmp / "recording.mp4", 4096)
+        kf = self.tmp / "kf_01.png"
+        kf.write_bytes(_make_png_bytes(32, 32, solid_rgb=None))
+        resources = _FakeResources({"agy", "codex"}, stack=self.stack)
+        calls: list[str] = []
+
+        def fake_popen(cmd, **kwargs):
+            calls.append(cmd[0])
+            if cmd[0] == "agy":
+                return _FakePopen(stdout=json.dumps({
+                    "status": "SUCCESS",
+                    "structured_output": primary,
+                    "usage": {"input_tokens": 30000, "output_tokens": 100, "total_tokens": 30100},
+                }))
+            verdict_json = json.dumps(secondary)
+            jsonl = "\n".join([
+                json.dumps({"type": "item.completed", "item": {"type": "agent_message", "text": verdict_json}}),
+                json.dumps({"type": "turn.completed", "usage": {"input_tokens": 4000, "output_tokens": 50}}),
+            ])
+            return _FakePopen(stdout=jsonl)
+
+        with mock.patch("hflow.ui_review.shutil.which", return_value=None), \
+             mock.patch("hflow.ui_review.subprocess.Popen", side_effect=fake_popen):
+            result = ui_review.run_vlm_review(
+                video_path=vid,
+                keyframe_paths=[kf],
+                policy=UiVerifyPolicy(
+                    reviewer="agy:gemini-4-carbon-low",
+                    review_mode="video",
+                    dual_review=True,
+                    acceptance_criteria=["Save button is visible"],
+                ),
+                resources=resources,
+                model_stack_obj=self.stack,
+            )
+        self.assertEqual(calls, ["agy", "codex"])
+        self.assertEqual(result.decision, "fail")
+        self.assertEqual(result.review_meta["cli"], "agy")
+        self.assertEqual(result.review_meta["effective_tier"], "video")
+        self.assertEqual(result.review_meta["fallback_attempts"], [])
+        categories = [item["category"] for item in result.blocking_p0]
+        self.assertIn("interaction_no_response", categories)
+        self.assertIn("requirement_not_met", categories)
+        self.assertEqual(result.criteria_results[0]["status"], "fail")
+        self.assertEqual(result.secondary_review["cli"], "codex")
+        self.assertEqual(result.secondary_review["effective_tier"], "keyframes")
+        self.assertEqual(result.secondary_review["criteria_fail_count"], 1)
+        dumped = result.to_dict()
+        self.assertEqual(dumped["review"]["secondary_review"]["cli"], "codex")
+        self.assertEqual(dumped["verdict"]["criteria_results"][0]["status"], "fail")
+
+        calls.clear()
+        with mock.patch("hflow.ui_review.shutil.which", return_value=None), \
+             mock.patch("hflow.ui_review.subprocess.Popen", side_effect=fake_popen):
+            single = ui_review.run_vlm_review(
+                video_path=vid,
+                keyframe_paths=[kf],
+                policy=UiVerifyPolicy(reviewer="agy:gemini-4-carbon-low", review_mode="video", dual_review=False),
+                resources=resources,
+                model_stack_obj=self.stack,
+            )
+        self.assertEqual(calls, ["agy"])
+        self.assertEqual(single.secondary_review, {})
+        self.assertEqual(single.decision, "pass")
 
 
 if __name__ == "__main__":
