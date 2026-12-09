@@ -323,6 +323,58 @@ v1_driver._publish_batch_viz(repo, batch, open_tab=True)
             (ROOT / "rules/AGENTS.md").read_bytes(),
         )
 
+    def test_install_syncs_gemini_skill_mirror_and_auto_sync_nodes_config(self):
+        (self.home / ".gemini" / "skills").mkdir(parents=True, exist_ok=True)
+        hflow_home = Path(self.env["HFLOW_HOME"])
+        hflow_home.mkdir(parents=True, exist_ok=True)
+        (hflow_home / "config.json").write_text(json.dumps({"auto_sync_nodes": True}), encoding="utf-8")
+
+        result = self.build("--install", "--verify")
+        self.assertTrue(result["installed"])
+        self.assertEqual(
+            (self.home / ".gemini/skills/herdr-flow/SKILL.md").read_bytes(),
+            (ROOT / "skill/SKILL.md").read_bytes(),
+        )
+        # Default install + auto_sync_nodes=True ran sync-nodes cleanly against isolated empty SSH config.
+        self.assertIsNotNone(result["sync_nodes"])
+        self.assertTrue(result["sync_nodes"]["ran"])
+        self.assertTrue(result["sync_nodes"]["ok"])
+
+        skipped = self.build("--install", "--verify", "--no-sync-nodes")
+        self.assertIsNone(skipped["sync_nodes"])
+
+        # Custom --install-bin (e.g. unit tests) must not accidentally trigger auto_sync_nodes from config.
+        custom_target = self.workspace / "custom-bin" / "hflow"
+        custom = self.build("--install", "--verify", "--install-bin", custom_target, "--no-sync-rules")
+        self.assertIsNone(custom["sync_nodes"])
+
+    def test_sync_remote_nodes_treats_offline_hosts_as_non_fatal(self):
+        import importlib.util
+
+        spec = importlib.util.spec_from_file_location("hflow_build_sync_test", BUILD)
+        assert spec is not None and spec.loader is not None
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+
+        fake_bin = self.workspace / "fake-hflow"
+        fake_bin.write_text(
+            "#!/usr/bin/env python3\n"
+            "import json, sys\n"
+            "print(json.dumps({\n"
+            "  'box-a': {'ok': True, 'status': 'synced'},\n"
+            "  'box-b': {'ok': False, 'status': 'offline', 'error': 'offline'},\n"
+            "}))\n"
+            "sys.exit(1)\n",
+            encoding="utf-8",
+        )
+        fake_bin.chmod(0o755)
+        summary = mod.sync_remote_nodes(fake_bin)
+        self.assertTrue(summary["ran"])
+        self.assertTrue(summary["ok"])
+        self.assertEqual(summary["synced"], ["box-a"])
+        self.assertEqual(summary["offline"], ["box-b"])
+        self.assertEqual(summary["failed"], {})
+
 
 class OpcContractTests(unittest.TestCase):
     def test_v2_bridge_spec_parses_every_wire_field(self):

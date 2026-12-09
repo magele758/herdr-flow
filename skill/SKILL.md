@@ -187,5 +187,5 @@ hflow fix --batch "$B" --wait -j api ./fix-api.md
 
 - **探测与放置**：主控用 `hflow nodes` 查看本机及纳管 SSH 节点的在线状态、负载和 Runner，用 `hflow run --spec-file job.json --host auto` 选健康节点；也可显式传 `--host local` 或已纳管的 SSH 别名。本机用 Herdr，远端用 SSH + tmux。只向用户授权的主机派发。
 - **分支交换**：可通过 `HFLOW_GIT_HUB_HOST` / `HFLOW_GIT_HUB_BASE`（或 `~/.herdr/hflow/config.json`）配置集中式裸仓 Git Hub。未配置或 Hub 不可达时，仅在该操作支持且用户允许的情况下回退 `origin`，核对要同步的分支与 SHA。任何向远端推送都使用已获授权的目标。
-- **独立发布**：本仓库是代码与文档的发布源。用仓库当前的构建入口运行测试、打包并原子安装单文件 `~/.local/bin/hflow`，同步 Skill、规则与 Herdr Mod；确认目标列表和二进制版本后由主控执行 `hflow sync-nodes`，逐台核对结果，保留未更新节点清单。
+- **独立发布**：本仓库是代码与文档的发布源。用仓库当前的构建入口运行测试、打包并原子安装单文件 `~/.local/bin/hflow`，同步 Skill（含 `~/.agents/skills/herdr-flow/SKILL.md` 及已存在的 `~/.gemini/skills/herdr-flow/SKILL.md`）、规则与 Herdr Mod；当 `~/.herdr/hflow/config.json` 配置 `"auto_sync_nodes": true`（或显式传 `--sync-nodes` / 跑 `make release`）时，`scripts/build.py --install --verify` 在本地校验通过后自动执行 `hflow sync-nodes` 同步所有在线纳管节点（离线节点仅记录清单、不阻断本机安装，可用 `--no-sync-nodes` 跳过）。
 - **OPC OS**：与终端共享 `ExecutionSpec` 及事件协议。支持该接口的构建用 `hflow run --spec-file job.json --json-events`，消费者按 NDJSON 逐行解析并记录终态及退出码。v3 扩展可选，保留 v2 字段读取兼容（如 `repoPath`、`verifyCommand`、`qaPolicy`、`closeoutPolicy`）。迁移旧 spec 前审查其自动合并策略，主控仍遵守计划优先与显式落地规则。
