@@ -8,7 +8,11 @@ import unittest
 from unittest.mock import Mock, patch
 
 from hflow.contracts import AuditVerdict, CloseoutPolicy, EventEmitter, ExecutionSpec, QaPolicy, VerifyResult
-from hflow.qa_closeout import HETEROGENEOUS_AUDIT_PAIRS, run_closeout, run_qa_loop, runner_family, select_audit_runner
+from hflow import qa_closeout
+from hflow.qa_closeout import (
+    HETEROGENEOUS_AUDIT_PAIRS, _safe_temp_dir, run_closeout, run_qa_loop, runner_family,
+    select_audit_runner,
+)
 
 
 class QaLoopTests(unittest.TestCase):
@@ -455,6 +459,89 @@ class CloseoutTests(unittest.TestCase):
         self.assertTrue(result.ok, result.summary)
         self.assertEqual(result.status, "merged")
         comms.announce_merge.assert_not_called()
+
+    def test_plan_reports_ui_scratch_cleanup_without_running_it(self):
+        self.spec.closeout_policy.cleanup_all = True
+        cleanup = Mock(return_value=True)
+
+        result = self.closeout(apply=False, cleanup_ui_fn=cleanup)
+
+        self.assertTrue(result.ok, result.summary)
+        self.assertEqual(result.status, "plan_ready")
+        self.assertIn("Clean UI capture scratch and orphaned temp dirs", result.summary)
+        self.assertFalse(result.cleaned_ui_scratch)
+        cleanup.assert_not_called()
+        self.assert_closeout_events(result)
+
+    def test_apply_runs_ui_scratch_cleanup(self):
+        self.spec.closeout_policy.cleanup_all = True
+        cleanup = Mock(return_value=True)
+
+        result = self.closeout(apply=True, cleanup_ui_fn=cleanup)
+
+        self.assertTrue(result.ok, result.summary)
+        self.assertTrue(result.cleaned_ui_scratch)
+        cleanup.assert_called_once_with()
+        self.assert_closeout_events(result)
+
+    def test_ui_cleanup_stays_idle_when_cleanup_all_is_off(self):
+        cleanup = Mock(return_value=True)
+
+        plan = self.closeout(apply=False, cleanup_ui_fn=cleanup)
+        self.assertTrue(plan.ok, plan.summary)
+        self.assertNotIn("Clean UI capture scratch", plan.summary)
+        self.assertFalse(plan.cleaned_ui_scratch)
+
+        applied = self.closeout(apply=True, cleanup_ui_fn=cleanup)
+        self.assertTrue(applied.ok, applied.summary)
+        self.assertFalse(applied.cleaned_ui_scratch)
+        cleanup.assert_not_called()
+
+
+class SafeTempDirTests(unittest.TestCase):
+    def test_platform_temp_child_is_allowed_and_roots_repo_and_parents_are_not(self):
+        fake_root = Path("/hflow-test-temp")
+        repo = fake_root / "projects" / "repo"
+        work = fake_root / "wt" / "work"
+        scratch = fake_root / "scratch"
+        with patch("hflow.qa_closeout.tempfile.gettempdir", return_value=str(fake_root)):
+            reported = Path(qa_closeout.tempfile.gettempdir()).resolve()
+            self.assertNotEqual(reported, Path("/tmp").resolve())
+            self.assertEqual(reported, fake_root.resolve())
+            self.assertTrue(_safe_temp_dir(scratch, repo, work))
+            self.assertFalse(_safe_temp_dir(fake_root, repo, work))
+            self.assertFalse(_safe_temp_dir(repo, repo, work))
+            self.assertFalse(_safe_temp_dir(work, repo, work))
+            self.assertFalse(_safe_temp_dir(repo.parent, repo, work))
+            self.assertFalse(_safe_temp_dir(work.parent, repo, work))
+            self.assertTrue(_safe_temp_dir(Path("/tmp").resolve() / "hflow-scratch", repo, work))
+            self.assertFalse(_safe_temp_dir(Path("/tmp").resolve(), repo, work))
+
+    def test_ui_verify_scratch_is_allowed_under_hflow_home_but_not_artifacts_or_parents(self):
+        home = Path("/hflow-test-state")
+        run_id = "run-1"
+        ui_dir = home / "runs" / run_id / "ui-verify"
+        repo = Path("/hflow-test-repo")
+        work = Path("/hflow-test-work")
+        with patch.dict(os.environ, {"HFLOW_HOME": str(home)}):
+            self.assertTrue(_safe_temp_dir(ui_dir, repo, work))
+            self.assertTrue(_safe_temp_dir(ui_dir / "uiv-1", repo, work))
+            self.assertFalse(_safe_temp_dir(home / "runs" / run_id / "artifacts", repo, work))
+            self.assertFalse(_safe_temp_dir(ui_dir / "artifacts" / "clip", repo, work))
+            self.assertFalse(_safe_temp_dir(home / "runs" / run_id, repo, work))
+            self.assertFalse(_safe_temp_dir(home / "runs", repo, work))
+            self.assertFalse(_safe_temp_dir(home, repo, work))
+            self.assertFalse(_safe_temp_dir(Path("/hflow-test-other") / "runs" / run_id / "ui-verify", repo, work))
+
+        user_home = Path("/hflow-test-user")
+        default_ui = user_home / ".herdr" / "hflow" / "runs" / "run-9" / "ui-verify"
+        env = {key: value for key, value in os.environ.items() if key != "HFLOW_HOME"}
+        with patch.dict(os.environ, env, clear=True), patch("hflow.qa_closeout.Path.home", return_value=user_home):
+            self.assertTrue(_safe_temp_dir(default_ui / "capture", repo, work))
+            self.assertFalse(_safe_temp_dir(user_home / ".herdr" / "hflow" / "runs" / "run-9", repo, work))
+            self.assertFalse(_safe_temp_dir(
+                user_home / ".herdr" / "hflow" / "runs" / "run-9" / "artifacts", repo, work,
+            ))
 
 
 if __name__ == "__main__":

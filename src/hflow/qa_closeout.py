@@ -3,10 +3,12 @@
 from __future__ import annotations
 
 import hashlib
+import os
 from pathlib import Path
 import re
 import shutil
 import subprocess
+import tempfile
 import time
 from typing import Any
 
@@ -394,16 +396,82 @@ def _default_closeout_cmd(argv, *, cwd):
     return subprocess.run(argv, cwd=cwd, capture_output=True, text=True, errors="surrogateescape")
 
 
+def _temp_roots() -> tuple[Path, ...]:
+    """Resolved temp roots. macOS ``tempfile.gettempdir()`` is not always ``/tmp``."""
+    roots: list[Path] = []
+    for candidate in (Path("/tmp"), Path(tempfile.gettempdir())):
+        try:
+            resolved = candidate.expanduser().resolve()
+        except OSError:
+            continue
+        if resolved not in roots:
+            roots.append(resolved)
+    return tuple(roots)
+
+
+def _hflow_state_roots() -> tuple[Path, ...]:
+    """``~/.herdr/hflow`` plus ``$HFLOW_HOME`` when that override is set."""
+    candidates = [Path.home() / ".herdr" / "hflow"]
+    configured = os.environ.get("HFLOW_HOME")
+    if configured:
+        candidates.append(Path(configured).expanduser())
+    roots: list[Path] = []
+    for candidate in candidates:
+        try:
+            resolved = candidate.resolve()
+        except OSError:
+            continue
+        if resolved not in roots:
+            roots.append(resolved)
+    return tuple(roots)
+
+
+def _strictly_inside_temp(path: Path) -> bool:
+    roots = _temp_roots()
+    if path in roots:
+        return False
+    return any(root in path.parents for root in roots)
+
+
+def _is_hflow_ui_verify_path(path: Path) -> bool:
+    """Allow ``<hflow home>/…/runs/<run_id>/ui-verify`` and descendants.
+
+    Refuse ``artifacts/`` anywhere under that home, and refuse parents of
+    ``ui-verify`` (the run dir, ``runs/``, and the hflow home itself).
+    """
+    for root in _hflow_state_roots():
+        try:
+            parts = path.relative_to(root).parts
+        except ValueError:
+            continue
+        if "artifacts" in parts:
+            continue
+        for index in range(len(parts) - 2):
+            run_id = parts[index + 1]
+            if (parts[index] == "runs" and parts[index + 2] == "ui-verify"
+                    and run_id not in {"", ".", ".."}):
+                return True
+    return False
+
+
 def _safe_temp_dir(path: Path, repo: Path, work: Path) -> bool:
+    try:
+        path = path.expanduser().resolve()
+        repo = repo.expanduser().resolve()
+        work = work.expanduser().resolve()
+    except OSError:
+        return False
     if path == repo or path == work or path in repo.parents or path in work.parents:
         return False
-    if Path("/tmp").resolve() in path.parents:
+    if _strictly_inside_temp(path):
         return True
-    return any(
+    if any(
         (base / name) in path.parents
         for base in (repo, work)
         for name in (".hflow", "factory-worktrees")
-    )
+    ):
+        return True
+    return _is_hflow_ui_verify_path(path)
 
 
 def _coerce_ui_gate(ui_gate: Any) -> dict[str, Any] | None:
@@ -451,7 +519,7 @@ def run_closeout(
     spec: ExecutionSpec, *, repo_path: str, work_dir: str | None = None,
     work_branch: str | None = None, target_branch: str | None = None,
     temp_dirs: list[str] | None = None, cleanup_terminals_fn=None, cleanup_remote_fn=None,
-    run_cmd=None, emitter: EventEmitter | None = None,
+    cleanup_ui_fn=None, run_cmd=None, emitter: EventEmitter | None = None,
     apply: bool = True, allowed_paths: list[str] | None = None,
     expected_verified_sha: str | None = None, comms: Any = None, run_id: str = "",
     included_tasks: list[str] | None = None, ui_gate: Any = None,
@@ -630,6 +698,8 @@ def run_closeout(
                     notes.append("Clean terminals")
                 if cleanup_remote_fn is not None:
                     notes.append("Clean remote resources")
+                if cleanup_ui_fn is not None:
+                    notes.append("Clean UI capture scratch and orphaned temp dirs")
             result.ok = True
             result.status = "plan_ready"
             return result
@@ -721,6 +791,8 @@ def run_closeout(
                 except (OSError, RuntimeError, ValueError) as exc:
                     result.cleaned_temp_dirs = False
                     notes.append(f"Temporary directory cleanup: {exc}")
+            if cleanup_ui_fn is not None:
+                result.cleaned_ui_scratch = cleanup_callback("UI cleanup", cleanup_ui_fn)
             cleanup_callback("Remote cleanup", cleanup_remote_fn)
     except (OSError, RuntimeError) as exc:
         result.status = "failed"
