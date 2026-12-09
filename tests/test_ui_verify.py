@@ -826,6 +826,62 @@ class CaptureTests(unittest.TestCase):
         self.assertIn("tile=3x2:nb_frames=6", graph)
         self.assertTrue(result.contact_sheet_path.endswith("contact-sheet.png"))
 
+    def test_action_screenshots_still_sample_the_settled_frame(self) -> None:
+        out = self.out / "acts"
+        frames = out / "keyframes"
+        frames.mkdir(parents=True)
+        action_names = ("act-01-goto.png", "act-02-click.png")
+        for name in action_names:
+            (frames / name).write_bytes(b"png")
+        video = out / "recording.webm"
+        video.write_bytes(b"webm")
+        result = UiCaptureResult(
+            status="captured",
+            video_path=str(video),
+            keyframe_paths=[str(frames / name) for name in action_names],
+        )
+        commands: list[list[str]] = []
+
+        def run_group(argv, **kwargs):
+            del kwargs
+            commands.append(list(argv))
+            if str(argv[0]).endswith("ffprobe"):
+                return 0, b'{"format":{"duration":"4.0"}}', False
+            dest = Path(argv[-1])
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            if "kf-%02d.png" in dest.name:
+                for index in range(1, 13):
+                    (dest.parent / f"kf-{index:02d}.png").write_bytes(b"png")
+            else:
+                dest.write_bytes(b"out")
+            return 0, b"", False
+
+        with patch("hflow.ui_verify._tool_path", side_effect=lambda name: f"/usr/bin/{name}"), \
+                patch("hflow.ui_verify._run_group", side_effect=run_group):
+            ui_verify._postprocess(result, out, UiVerifyPolicy(), cwd=str(out), env={})
+        self.assertTrue(any("kf-%02d.png" in arg for argv in commands for arg in argv))
+        names = [Path(path).name for path in result.keyframe_paths]
+        self.assertIn("act-01-goto.png", names)
+        self.assertIn("act-02-click.png", names)
+        self.assertIn("kf-12.png", names)
+        self.assertLessEqual(len(names), 12)
+
+    def test_mode_b_readiness_failure_records_output_dir(self) -> None:
+        created = Path(tempfile.mkdtemp(prefix="hflow-ui-", dir=self.out))
+        policy = UiVerifyPolicy(dev_server_command="npm run dev", ready_timeout_secs=1)
+        with patch("hflow.ui_verify._probe_runners", return_value=("node", "repo", "")), \
+                patch("hflow.ui_verify._prepare_output_dir", return_value=created), \
+                patch("hflow.ui_verify._spawn", return_value=_proc(None, b"")), \
+                patch("hflow.ui_verify._wait_for_server", return_value=(False, "server_not_ready", b"not ready")), \
+                patch("hflow.ui_verify._shutdown_group"):
+            result = ui_verify._capture_mode_b(
+                policy, work_dir=str(self.out), output_dir="", env=None,
+            )
+        self.assertEqual(result.status, "capture_error")
+        self.assertEqual(result.reason, "server_not_ready")
+        self.assertEqual(result.output_dir, str(created))
+        self.assertTrue(created.is_dir())
+
 
 class PublishAndRunTests(unittest.TestCase):
     def setUp(self) -> None:
@@ -1248,6 +1304,75 @@ class PublishAndRunTests(unittest.TestCase):
             self.assertTrue(decoy_video.is_file())
         finally:
             shutil.rmtree(decoy, ignore_errors=True)
+
+    def test_scratch_removed_when_publish_fails_or_manifest_is_empty(self) -> None:
+        leaked = Path(tempfile.mkdtemp(prefix="hflow-ui-", dir=self.out))
+        (leaked / "raw.txt").write_text("raw", encoding="utf-8")
+        capture = UiCaptureResult(
+            status="capture_error",
+            reason="server_not_ready",
+            mode_used="mode_b",
+            output_dir=str(leaked),
+            telemetry={},
+        )
+
+        class Boom:
+            def publish_artifact(self, *args, **kwargs):
+                del args, kwargs
+                raise RuntimeError("publish failed")
+
+            def submit_verdict(self, *args, **kwargs):
+                del args, kwargs
+                raise AssertionError("verdict should not be submitted")
+
+        policy = UiVerifyPolicy(mode="always", base_url="http://127.0.0.1:9")
+        with patch("hflow.ui_verify.ui_verify_config", return_value=_ui_cfg(cleanup_raw_capture=True)), \
+                patch("hflow.ui_verify.capture_ui", return_value=capture), \
+                patch("hflow.ui_verify.ui_review.run_vlm_review"):
+            failed = run_ui_verification(policy, memory=Boom(), run_id="run-fail", skip_review=True)
+        self.assertEqual(failed.manifest_id, "")
+        self.assertFalse(leaked.exists())
+
+        run = self.out / "owned-run"
+        created: dict[str, Path] = {}
+
+        def fake_capture(policy, decision=None, **kwargs):
+            del policy, decision
+            out = Path(kwargs["output_dir"])
+            out.mkdir(parents=True, exist_ok=True)
+            (out / "raw.txt").write_text("raw", encoding="utf-8")
+            created["out"] = out
+            return UiCaptureResult(
+                status="capture_error",
+                reason="server_not_ready",
+                mode_used="mode_b",
+                output_dir=str(out),
+                telemetry={},
+            )
+
+        class EmptyManifest:
+            def publish_artifact(self, *args, **kwargs):
+                del args, kwargs
+                return SimpleNamespace(manifest_id="")
+
+            def submit_verdict(self, verdict, *, actor=""):
+                del actor
+                return Path("verdict.json"), verdict
+
+        with patch("hflow.ui_verify.ui_verify_config", return_value=_ui_cfg(cleanup_raw_capture=True)), \
+                patch("hflow.ui_verify.capture_ui", side_effect=fake_capture), \
+                patch("hflow.ui_verify.ui_review.run_vlm_review"), \
+                patch("hflow.ui_verify.publish_ui_verify_bundle", return_value={"manifest_id": "", "verdict_id": ""}):
+            empty = run_ui_verification(
+                policy,
+                memory=EmptyManifest(),
+                run_id="run-empty",
+                run_dir=run,
+                skip_review=True,
+            )
+        self.assertEqual(empty.manifest_id, "")
+        self.assertTrue(created["out"])
+        self.assertFalse(created["out"].exists())
 
 
 class GateTests(unittest.TestCase):

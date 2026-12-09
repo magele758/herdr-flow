@@ -11,11 +11,13 @@ from dataclasses import asdict, dataclass
 import json
 import os
 from pathlib import Path
+import shutil
+import sqlite3
 import tempfile
 import time
 from typing import Any, NamedTuple
 
-from .contracts import hflow_home, utc_now_iso
+from .contracts import ENV_HFLOW_LEDGER_DB, hflow_home, utc_now_iso
 
 
 # Longer prefixes first so classification matches the most specific rule.
@@ -37,7 +39,9 @@ PROTECTED_JSON_NAMES: frozenset[str] = frozenset({
     "manifest.json",
     "pruned.json",
 })
-ACTIVE_RUN_STATUSES: frozenset[str] = frozenset({"running", "paused"})
+# Manual closeout still needs the recorded worktree. Protect that status
+# alongside runs that are actively executing.
+ACTIVE_RUN_STATUSES: frozenset[str] = frozenset({"running", "paused", "awaiting_closeout"})
 
 
 @dataclass
@@ -564,27 +568,112 @@ def cleanup_orphaned_tmp(
     }
 
 
-def _open_ledger(runs_dir: Path, ledger: Any) -> tuple[Any, list[str], bool]:
-    """Return ``(ledger, errors, blocked)``.
+def _default_db_path() -> Path:
+    """Ledger location, including ``HFLOW_LEDGER_DB`` when it overrides the home default."""
+    raw = os.environ.get(ENV_HFLOW_LEDGER_DB, "").strip()
+    if raw:
+        return Path(raw).expanduser().resolve()
+    return hflow_home() / "ledger.db"
+
+
+def _path_key(path: Path) -> str:
+    try:
+        return str(path.expanduser().resolve())
+    except OSError:
+        return str(path.expanduser())
+
+
+def _resolve_layout(policy: PrunePolicy) -> tuple[list[Path], Path]:
+    """Return ``(runs_dirs, ledger_db)``.
+
+    An explicit ``runs_dir`` keeps the sibling ``ledger.db`` used by tests.
+    The default layout reads ``HFLOW_LEDGER_DB`` when set, and scans both
+    ``<hflow home>/runs`` and ``<db parent>/runs`` so an override ledger and
+    the home artifact tree are cleaned and protected together.
+    """
+    if policy.runs_dir is not None:
+        runs_dir = Path(policy.runs_dir)
+        return [runs_dir], runs_dir.parent / "ledger.db"
+    db_path = _default_db_path()
+    runs_dirs: list[Path] = []
+    seen: set[str] = set()
+    for candidate in (hflow_home() / "runs", db_path.parent / "runs"):
+        key = _path_key(candidate)
+        if key in seen:
+            continue
+        seen.add(key)
+        runs_dirs.append(candidate)
+    return runs_dirs, db_path
+
+
+class _LedgerView:
+    """In-memory run index loaded from a read-only SQLite snapshot."""
+
+    def __init__(self, runs: list[dict[str, Any]], attempts: dict[str, list[dict[str, Any]]]) -> None:
+        self._runs = runs
+        self._attempts = attempts
+
+    def list_runs(self, limit: int | None = None, **_kwargs: Any) -> list[dict[str, Any]]:
+        if limit is None:
+            return list(self._runs)
+        return list(self._runs[: max(0, int(limit))])
+
+    def list_attempts(self, run_id: str, **_kwargs: Any) -> list[dict[str, Any]]:
+        return list(self._attempts.get(run_id, []))
+
+
+def _read_only_ledger(db_path: Path) -> tuple[Any, list[str], bool]:
+    """Load run and attempt rows without creating files or changing journal mode.
 
     A missing database is not an error. A present database that cannot be
     read blocks deletion so active runs cannot be guessed.
     """
-    if ledger is not None:
-        return ledger, [], False
-    db_path = runs_dir.parent / "ledger.db"
-    if not db_path.exists() and not db_path.is_symlink():
-        return None, [], False
     if db_path.is_symlink():
         return None, [f"skip symlink: {db_path}"], True
+    if not db_path.exists():
+        return None, [], False
     if not db_path.is_file():
         return None, [f"ledger open failed: {db_path}: not a file"], True
+    # Copy db plus any WAL sidecars into a private temp dir. Opening that copy
+    # cannot create runs directories, switch journal mode, or write the original.
+    scratch = Path(tempfile.mkdtemp(prefix="hflow-prune-ledger-"))
+    connection: sqlite3.Connection | None = None
     try:
-        from .ledger import Ledger
-
-        return Ledger(db_path, runs_dir), [], False
-    except Exception as exc:
+        target = scratch / "ledger.db"
+        shutil.copyfile(db_path, target)
+        for suffix in ("-wal", "-shm"):
+            extra = Path(str(db_path) + suffix)
+            if extra.is_symlink():
+                return None, [f"skip symlink: {extra}"], True
+            if extra.is_file():
+                shutil.copyfile(extra, scratch / f"ledger.db{suffix}")
+        uri = f"{target.resolve().as_uri()}?mode=ro"
+        connection = sqlite3.connect(uri, uri=True, timeout=5)
+        connection.row_factory = sqlite3.Row
+        run_rows = connection.execute("SELECT run_id, status FROM runs").fetchall()
+        attempt_rows = connection.execute("SELECT run_id, work_dir FROM attempts").fetchall()
+        runs = [
+            {"run_id": str(row["run_id"] or ""), "status": str(row["status"] or "")}
+            for row in run_rows
+        ]
+        attempts: dict[str, list[dict[str, Any]]] = {}
+        for row in attempt_rows:
+            run_id = str(row["run_id"] or "")
+            attempts.setdefault(run_id, []).append({"work_dir": str(row["work_dir"] or "")})
+    except (OSError, sqlite3.Error) as exc:
         return None, [f"ledger open failed: {db_path}: {exc}"], True
+    finally:
+        if connection is not None:
+            connection.close()
+        shutil.rmtree(scratch, ignore_errors=True)
+    return _LedgerView(runs, attempts), [], False
+
+
+def _open_ledger(db_path: Path, ledger: Any) -> tuple[Any, list[str], bool]:
+    """Return ``(ledger, errors, blocked)`` without constructing a writable Ledger."""
+    if ledger is not None:
+        return ledger, [], False
+    return _read_only_ledger(db_path)
 
 
 def _active_runs(ledger: Any) -> tuple[list[str], list[Path], list[str], bool]:
@@ -824,9 +913,9 @@ def _empty_report(summary: str, *, dry_run: bool, errors: list[str] | None = Non
 
 
 def _collect(policy: PrunePolicy, *, ledger: Any, apply: bool) -> PruneReport:
-    runs_dir = Path(policy.runs_dir) if policy.runs_dir is not None else (hflow_home() / "runs")
+    runs_dirs, db_path = _resolve_layout(policy)
     errors: list[str] = []
-    opened, open_errors, blocked = _open_ledger(runs_dir, ledger)
+    opened, open_errors, blocked = _open_ledger(db_path, ledger)
     errors.extend(open_errors)
     if blocked:
         report = _empty_report("prune blocked", dry_run=True, errors=errors)
@@ -845,9 +934,10 @@ def _collect(policy: PrunePolicy, *, ledger: Any, apply: bool) -> PruneReport:
     items: list[PruneItem] = []
     media: list[_Media] = []
     now = time.time()
-    if runs_dir.is_symlink():
-        errors.append(f"skip symlink: {runs_dir}")
-    else:
+    for runs_dir in runs_dirs:
+        if runs_dir.is_symlink():
+            errors.append(f"skip symlink: {runs_dir}")
+            continue
         for run_dir in _iter_run_dirs(runs_dir, errors):
             run_id = run_dir.name
             if run_id in active_set:
@@ -877,16 +967,17 @@ def _collect(policy: PrunePolicy, *, ledger: Any, apply: bool) -> PruneReport:
                 media.extend(_scan_media(
                     run_dir, run_id, keep_verdicts=policy.keep_verdicts, errors=errors,
                 ))
-        if policy.include_media:
-            items.extend(_select_media(media, policy, now))
+    if policy.include_media:
+        items.extend(_select_media(media, policy, now))
 
     protected: set[str] = set()
-    if _protected_path(runs_dir):
-        protected.add(str(runs_dir))
-    for run_id in active_ids:
-        run_path = runs_dir / run_id
-        if _protected_path(run_path):
-            protected.add(str(run_path))
+    for runs_dir in runs_dirs:
+        if _protected_path(runs_dir):
+            protected.add(str(runs_dir))
+        for run_id in active_ids:
+            run_path = runs_dir / run_id
+            if _protected_path(run_path):
+                protected.add(str(run_path))
     for work in worktrees:
         if _protected_path(work):
             protected.add(str(work))

@@ -454,6 +454,14 @@ def _is_hflow_ui_verify_path(path: Path) -> bool:
     return False
 
 
+def _is_under_hflow_state(path: Path) -> bool:
+    """True when ``path`` is an hflow state root or one of its descendants."""
+    for root in _hflow_state_roots():
+        if path == root or root in path.parents:
+            return True
+    return False
+
+
 def _safe_temp_dir(path: Path, repo: Path, work: Path) -> bool:
     try:
         path = path.expanduser().resolve()
@@ -463,6 +471,10 @@ def _safe_temp_dir(path: Path, repo: Path, work: Path) -> bool:
         return False
     if path == repo or path == work or path in repo.parents or path in work.parents:
         return False
+    # HFLOW_HOME may itself live under the platform temp root. State paths still
+    # follow the ui-verify allowance and must not be treated as disposable temp.
+    if _is_under_hflow_state(path):
+        return _is_hflow_ui_verify_path(path)
     if _strictly_inside_temp(path):
         return True
     if any(

@@ -285,7 +285,8 @@ class PruneEngineTests(unittest.TestCase):
         private = self.root / "scan"
         private.mkdir()
         with patch("hflow.prune.hflow_home", return_value=home), \
-             patch("hflow.prune._default_tmp_dirs", return_value=[private]):
+             patch("hflow.prune._default_tmp_dirs", return_value=[private]), \
+             patch.dict(os.environ, {"HFLOW_LEDGER_DB": ""}):
             report = plan_prune(None)
         self.assertEqual(report.summary, "prune plan")
         self.assertTrue(report.dry_run)
@@ -552,6 +553,95 @@ class PruneEngineTests(unittest.TestCase):
         ), apply=True)
         self.assertEqual(disabled.items, [])
         self.assertTrue((real / "ui-verify").is_dir())
+
+    def test_awaiting_closeout_worktree_and_artifacts_survive(self) -> None:
+        runs = self.root / "runs"
+        runs.mkdir()
+        ledger = Ledger(self.root / "ledger.db", runs)
+        spec = ExecutionSpec(
+            "task", "project", "/repo", "title", "Cleanup fixture", request_id="req-wait",
+        )
+        ledger.create_run(spec, run_id="run-wait", base_sha="abc", resolved_mode="decompose")
+        ledger.update_run_status("run-wait", "awaiting_closeout")
+        scan = self.root / "scan"
+        work = scan / "hflow-awaiting-work"
+        _write(work / "main.txt", b"keep")
+        (work / ".git").write_text("gitdir: ../repo.git\n", encoding="utf-8")
+        ledger.register_attempt(
+            "run-wait", "task", "att-wait", runner="mock", work_dir=str(work), status="running",
+        )
+        _backdate(work, hours=72)
+        scratch = _write(runs / "run-wait" / "ui-verify" / "keep.txt", b"scratch")
+        media = _write(runs / "run-wait" / "artifacts" / "art" / "files" / "keep.mp4", b"m" * 40)
+        _backdate(media, days=30)
+        policy = PrunePolicy(
+            runs_dir=runs,
+            tmp_dirs=[scan],
+            max_age_days=1,
+            tmp_max_age_hours=1,
+            max_total_mb=1 / (1024 * 1024),
+        )
+        report = run_prune(policy, apply=True)
+        self.assertTrue(report.ok, report.errors)
+        self.assertIn("run-wait", report.skipped_active_runs)
+        self.assertTrue(work.is_dir())
+        self.assertTrue((work / "main.txt").is_file())
+        self.assertTrue(scratch.is_file())
+        self.assertTrue(media.is_file())
+
+    def test_ledger_override_is_read_without_writing_and_protects_its_runs(self) -> None:
+        home = self.root / "home"
+        db = self.root / "custom" / "ledger.db"
+        runs = db.parent / "runs"
+        ledger = Ledger(db, runs)
+        live = ExecutionSpec(
+            "task", "project", "/repo", "title", "Cleanup fixture", request_id="req-live",
+        )
+        done = ExecutionSpec(
+            "task", "project", "/repo", "title", "Cleanup fixture", request_id="req-done",
+        )
+        ledger.create_run(live, run_id="run-live", base_sha="abc", resolved_mode="decompose")
+        ledger.update_run_status("run-live", "running")
+        ledger.create_run(done, run_id="run-done", base_sha="abc", resolved_mode="decompose")
+        ledger.update_run_status("run-done", "done")
+        scan = self.root / "scan"
+        work = scan / "hflow-live-work"
+        _write(work / "main.txt", b"live")
+        (work / ".git").write_text("gitdir: ../repo.git\n", encoding="utf-8")
+        ledger.register_attempt(
+            "run-live", "task", "att-live", runner="mock", work_dir=str(work), status="running",
+        )
+        _backdate(work, hours=72)
+        kept = _write(runs / "run-live" / "artifacts" / "art" / "files" / "live.mp4", b"l" * 30)
+        expired = _write(runs / "run-done" / "artifacts" / "art" / "files" / "old.mp4", b"o" * 30)
+        _backdate(expired, days=30)
+        db_before = db.read_bytes()
+        wal = Path(str(db) + "-wal")
+        shm = Path(str(db) + "-shm")
+        wal_before = wal.read_bytes() if wal.exists() else None
+        shm_before = shm.read_bytes() if shm.exists() else None
+        policy = PrunePolicy(
+            tmp_dirs=[scan],
+            max_age_days=1,
+            tmp_max_age_hours=1,
+            max_total_mb=1 / (1024 * 1024),
+        )
+        with patch.dict(os.environ, {"HFLOW_LEDGER_DB": str(db)}), \
+                patch("hflow.prune.hflow_home", return_value=home):
+            planned = plan_prune(policy)
+            self.assertFalse(home.exists())
+            self.assertEqual(db.read_bytes(), db_before)
+            self.assertEqual(wal.read_bytes() if wal.exists() else None, wal_before)
+            self.assertEqual(shm.read_bytes() if shm.exists() else None, shm_before)
+            self.assertIn("run-live", planned.skipped_active_runs)
+            self.assertTrue(any(item.run_id == "run-done" and item.kind == "media" for item in planned.items))
+            self.assertFalse(any(item.run_id == "run-live" for item in planned.items))
+            applied = run_prune(policy, apply=True)
+        self.assertTrue(applied.ok, applied.errors)
+        self.assertTrue(work.is_dir())
+        self.assertTrue(kept.is_file())
+        self.assertFalse(expired.exists())
+        self.assertFalse(home.exists())
 
 
 if __name__ == "__main__":

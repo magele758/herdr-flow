@@ -128,6 +128,7 @@ class UiCaptureResult:
     postprocess_status: str = "not_run"
     postprocess_reason: str = ""
     output_tail: str = ""
+    output_dir: str = ""
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
@@ -1360,6 +1361,25 @@ def _tool_path(name: str) -> str:
     return found or ""
 
 
+def _cap_keyframes(paths: list[str], limit: int) -> list[str]:
+    """Keep at most ``limit`` frames, always retaining the last sampled ``kf-`` frame."""
+    if limit <= 0 or not paths:
+        return []
+    if len(paths) <= limit:
+        return list(paths)
+    sampled = [path for path in paths if Path(path).name.startswith("kf-")]
+    if not sampled:
+        return paths[:limit]
+    last = sampled[-1]
+    rest = [path for path in paths if path != last]
+    return rest[: limit - 1] + [last]
+
+
+def _with_output_dir(result: UiCaptureResult, out: Path) -> UiCaptureResult:
+    result.output_dir = str(out)
+    return result
+
+
 def _evenly_spaced(items: list[str], limit: int) -> list[str]:
     """Pick up to ``limit`` items, including both ends when the list is longer."""
     if limit <= 0 or not items:
@@ -1457,22 +1477,23 @@ def _postprocess(result: UiCaptureResult, out: Path, policy: UiVerifyPolicy, *, 
             result.video_path = str(review_mp4)
         result.postprocess_status = "captured"
         result.postprocess_reason = ""
-    if len(result.keyframe_paths) < 2:
-        frames = out / "keyframes"
-        frames.mkdir(parents=True, exist_ok=True)
-        os.chmod(frames, 0o700)
-        span = duration_s if duration_s > 0 else float(limit)
-        fps = max(_KEYFRAME_TARGET / span, 0.01)
-        pattern = str(frames / "kf-%02d.png")
-        _run_group(
-            [ffmpeg, "-y", "-i", str(source), "-vf", f"fps={fps:.4f},scale=1280:-2", "-frames:v", str(_KEYFRAME_TARGET), pattern],
-            cwd=cwd,
-            env=env,
-            timeout=_FFMPEG_TIMEOUT_SECS,
-        )
-        fresh = [str(path) for path in _iter_pngs(out) if not _file_is_unsafe(path)]
-        if fresh:
-            result.keyframe_paths = fresh
+    # Action screenshots are taken before later waits settle. Always sample the
+    # video as well, and keep the last sampled frame when the combined set is capped.
+    frames = out / "keyframes"
+    frames.mkdir(parents=True, exist_ok=True)
+    os.chmod(frames, 0o700)
+    span = duration_s if duration_s > 0 else float(limit)
+    fps = max(_KEYFRAME_TARGET / span, 0.01)
+    pattern = str(frames / "kf-%02d.png")
+    _run_group(
+        [ffmpeg, "-y", "-i", str(source), "-vf", f"fps={fps:.4f},scale=1280:-2", "-frames:v", str(_KEYFRAME_TARGET), pattern],
+        cwd=cwd,
+        env=env,
+        timeout=_FFMPEG_TIMEOUT_SECS,
+    )
+    fresh = [str(path) for path in _iter_pngs(out) if not _file_is_unsafe(path)]
+    if fresh:
+        result.keyframe_paths = _cap_keyframes(fresh, _KEYFRAME_TARGET)
     pngs = [path for path in result.keyframe_paths if Path(path).is_file() and not Path(path).is_symlink()]
     if len(pngs) >= 2:
         selected = _evenly_spaced(pngs, _CONTACT_SHEET_CAP)
@@ -1520,7 +1541,7 @@ def _wait_for_server(proc: subprocess.Popen[bytes], base_url: str, policy: UiVer
 def _capture_mode_a(policy: UiVerifyPolicy, *, work_dir: str, output_dir: str | Path, env: dict[str, str] | None) -> UiCaptureResult:
     out = _prepare_output_dir(output_dir)
     child_env = _child_env(env, HFLOW_UI_VERIFY_DIR=str(out))
-    result = UiCaptureResult(mode_used="mode_a", runner_used="custom")
+    result = _with_output_dir(UiCaptureResult(mode_used="mode_a", runner_used="custom"), out)
     timeout = max(5, min(1800, int(policy.record_timeout_secs or 180)))
     code, output, timed_out = _run_group(
         ["/bin/sh", "-c", policy.record_command],
@@ -1576,26 +1597,28 @@ def _capture_mode_b(
             )
             ready, detail, server_buf = _wait_for_server(server, base_url, policy)
             if not ready:
-                result = UiCaptureResult(
+                return _with_output_dir(UiCaptureResult(
                     status="capture_error",
                     reason=detail or "server_not_ready",
                     mode_used="mode_b",
                     runner_used=runner,
                     output_tail=redact_text(server_buf.decode("utf-8", "replace")),
-                )
-                return result
+                ), out)
             if detail.startswith("http://") or detail.startswith("https://"):
                 base_url = detail
         elif base_url:
             if not _http_ready(base_url, allow_remote=policy.allow_remote):
-                return UiCaptureResult(
+                return _with_output_dir(UiCaptureResult(
                     status="capture_error",
                     reason="server_not_ready",
                     mode_used="mode_b",
                     runner_used=runner,
-                )
+                ), out)
         else:
-            return UiCaptureResult(status="skipped_unavailable", reason="no_base_url", mode_used="mode_b", runner_used=runner)
+            return _with_output_dir(
+                UiCaptureResult(status="skipped_unavailable", reason="no_base_url", mode_used="mode_b", runner_used=runner),
+                out,
+            )
 
         if not actions:
             actions = [
@@ -1640,9 +1663,10 @@ def _capture_mode_b(
                     temp_file.unlink(missing_ok=True)
                 except OSError:
                     pass
-        result = UiCaptureResult(mode_used="mode_b", runner_used=runner)
+        result = _with_output_dir(UiCaptureResult(mode_used="mode_b", runner_used=runner), out)
         combined = server_buf + b"\n" + output
         _apply_collection(result, out, exit_code=code, timed_out=timed_out, output=combined)
+        result.output_dir = str(out)
         result.telemetry["resolved_from"] = resolved_from
         result.telemetry["remote"] = bool(policy.allow_remote)
         if result.video_path:
@@ -2034,9 +2058,12 @@ def _cleanup_raw_capture(
 ) -> None:
     """Remove a raw capture dir under ``run_dir/ui-verify/`` or an auto ``hflow-ui-*`` temp dir."""
     candidates: list[Path] = []
+    recorded = str(getattr(capture, "output_dir", "") or "")
+    if recorded:
+        candidates.append(Path(recorded))
     if output_dir:
         candidates.append(Path(output_dir))
-    else:
+    if not candidates:
         inferred = _infer_capture_temp(capture)
         if inferred is not None:
             candidates.append(inferred)
@@ -2223,7 +2250,7 @@ def run_ui_verification(
                     status = decision
         except Exception as exc:
             summary = redact_text(f"{summary} publish_failed: {exc}".strip(), limit=300)
-    if manifest_id and policy.cleanup_raw_capture:
+    if policy.cleanup_raw_capture:
         _cleanup_raw_capture(capture, output_dir, run_dir)
     if ledger is not None and policy.required and run_id and task_id and attempt_id and hasattr(ledger, "save_verify_result"):
         try:

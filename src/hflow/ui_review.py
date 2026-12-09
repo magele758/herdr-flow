@@ -2752,6 +2752,66 @@ def _criterion_already_represented(
     return False
 
 
+def _configured_acceptance_criteria(policy: UiVerifyPolicy | None) -> list[str]:
+    raw = getattr(policy, "acceptance_criteria", None) if policy is not None else None
+    if not isinstance(raw, (list, tuple)):
+        return []
+    out: list[str] = []
+    seen: set[str] = set()
+    for item in raw:
+        if not isinstance(item, str):
+            continue
+        text = item.strip()
+        key = text.casefold()
+        if text and key not in seen:
+            seen.add(key)
+            out.append(text)
+    return out
+
+
+def _label_already_represented(label: str, blocking_p0: list[dict[str, Any]]) -> bool:
+    """Match a configured criterion as a whole label, not as a shared evidence sentence."""
+    needle = label.strip().casefold()
+    if not needle:
+        return False
+    marker = f": {needle}"
+    for finding in blocking_p0:
+        category = str(finding.get("category") or "")
+        if category not in ("requirement_not_met", "state_mismatch"):
+            continue
+        summary = " ".join(str(finding.get("summary") or "").split()).casefold()
+        criterion = str(finding.get("criterion") or "").strip().casefold()
+        if criterion == needle or summary == needle or summary.endswith(marker):
+            return True
+    return False
+
+
+def _append_requirement_p0(
+    qualified_p0: list[dict[str, Any]],
+    *,
+    label: str,
+    evidence: str,
+    summary: str,
+    timestamp_sec: Any,
+    exact_label: bool = False,
+) -> None:
+    represented = (
+        _label_already_represented(label, qualified_p0)
+        if exact_label
+        else _criterion_already_represented(label, evidence, qualified_p0)
+    )
+    if represented:
+        return
+    qualified_p0.append(_normalize_finding({
+        "timestamp_sec": timestamp_sec,
+        "category": "requirement_not_met",
+        "summary": summary,
+        "evidence": evidence,
+        "suggested_fix": "Satisfy the configured acceptance criterion with visible UI behavior.",
+        "confidence": 1.0,
+    }))
+
+
 def _ensure_failed_criteria_p0(
     qualified_p0: list[dict[str, Any]],
     criteria_results: list[dict[str, Any]],
@@ -2764,16 +2824,59 @@ def _ensure_failed_criteria_p0(
         if not evidence:
             continue
         label = str(item.get("criterion") or "").strip() or "unspecified acceptance criterion"
-        if _criterion_already_represented(label, evidence, qualified_p0):
+        _append_requirement_p0(
+            qualified_p0,
+            label=label,
+            evidence=evidence,
+            summary=f"Acceptance criterion not met: {label}",
+            timestamp_sec=item.get("timestamp_sec"),
+        )
+
+
+def _configured_criterion_gaps(
+    criteria_results: list[dict[str, Any]],
+    configured: list[str],
+) -> list[dict[str, Any]]:
+    """Gaps for criteria the user actually configured.
+
+    Omitted and unverified rows do not pass. A failed row the user did not
+    request is ignored so the model cannot invent extra blocking goals.
+    """
+    by_key: dict[str, dict[str, Any]] = {}
+    for item in criteria_results:
+        key = str(item.get("criterion") or "").strip().casefold()
+        if key and key not in by_key:
+            by_key[key] = item
+    gaps: list[dict[str, Any]] = []
+    for label in configured:
+        row = by_key.get(label.casefold())
+        status = str(row.get("status") or "") if row else ""
+        if status == "pass":
             continue
-        qualified_p0.append(_normalize_finding({
-            "timestamp_sec": item.get("timestamp_sec"),
-            "category": "requirement_not_met",
-            "summary": f"Acceptance criterion not met: {label}",
-            "evidence": evidence,
-            "suggested_fix": "Satisfy the failed acceptance criterion with visible UI behavior.",
-            "confidence": 1.0,
-        }))
+        evidence = str(row.get("evidence") or "").strip() if row else ""
+        timestamp = row.get("timestamp_sec") if row else 0
+        if status == "fail":
+            gaps.append({
+                "criterion": label,
+                "evidence": evidence or f"The reviewer marked configured acceptance criterion as failed: {label}.",
+                "summary": f"Acceptance criterion not met: {label}",
+                "timestamp_sec": timestamp,
+            })
+        elif status == "unverified":
+            gaps.append({
+                "criterion": label,
+                "evidence": evidence or f"The reviewer left configured acceptance criterion unverified: {label}.",
+                "summary": f"Acceptance criterion unverified: {label}",
+                "timestamp_sec": timestamp,
+            })
+        else:
+            gaps.append({
+                "criterion": label,
+                "evidence": f"The reviewer did not report configured acceptance criterion: {label}.",
+                "summary": f"Acceptance criterion was not checked: {label}",
+                "timestamp_sec": 0,
+            })
+    return gaps
 
 
 def _finding_dedupe_key(finding: Mapping[str, Any]) -> tuple[str, int, str]:
@@ -3059,7 +3162,21 @@ def evaluate_gate_policy(
 
     criteria_results = _normalize_criteria_results(raw_verdict.get("criteria_results"))
     visual_evidence = _normalize_visual_evidence(raw_verdict.get("visual_evidence"))
-    _ensure_failed_criteria_p0(qualified_p0, criteria_results)
+    configured_criteria = _configured_acceptance_criteria(policy)
+    if configured_criteria:
+        criterion_gaps = _configured_criterion_gaps(criteria_results, configured_criteria)
+        for gap in criterion_gaps:
+            _append_requirement_p0(
+                qualified_p0,
+                label=str(gap["criterion"]),
+                evidence=str(gap["evidence"]),
+                summary=str(gap["summary"]),
+                timestamp_sec=gap.get("timestamp_sec"),
+                exact_label=True,
+            )
+    else:
+        criterion_gaps = []
+        _ensure_failed_criteria_p0(qualified_p0, criteria_results)
 
     # Guard against blind hallucinated passes: verify expected visual artifact inspection
     inspected_names = {Path(a).name for a in inspected_artifacts}
@@ -3069,10 +3186,13 @@ def evaluate_gate_policy(
     else:
         missing_inspection = len(inspected_names) == 0
 
-    forced_criteria_fail = any(
-        str(item.get("status") or "") == "fail" and str(item.get("evidence") or "").strip()
-        for item in criteria_results
-    )
+    if configured_criteria:
+        forced_criteria_fail = bool(criterion_gaps)
+    else:
+        forced_criteria_fail = any(
+            str(item.get("status") or "") == "fail" and str(item.get("evidence") or "").strip()
+            for item in criteria_results
+        )
     if has_stage0_p0 or forced_criteria_fail:
         effective_decision = "fail"
     elif raw_decision == "inconclusive" or missing_inspection:
@@ -3772,10 +3892,15 @@ def run_vlm_review(
         break
 
     secondary_review: dict[str, Any] = {}
+    # Image-only reviewers such as grok never reach video/hybrid, but
+    # --ui-dual-review still requests a second heterogeneous keyframe pass.
+    wants_second_pass = active_selection.effective_tier in ("video", "hybrid") or (
+        selection.capability == "image_only"
+    )
     if (
         raw_verdict is not None
         and eff_policy.dual_review
-        and active_selection.effective_tier in ("video", "hybrid")
+        and wants_second_pass
         and stage0.valid_keyframes
     ):
         dual_selection = _select_heterogeneous_image_reviewer(selection, resources, stack)

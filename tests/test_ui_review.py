@@ -1412,6 +1412,57 @@ class FunctionalCriteriaAndRoutingTests(unittest.TestCase):
         self.assertEqual(len(second["blocking_p0"]), 1)
         self.assertEqual(second["blocking_p0"][0]["category"], "state_mismatch")
 
+    def test_configured_criteria_reject_omitted_or_unverified_and_ignore_extras(self) -> None:
+        policy = UiVerifyPolicy(acceptance_criteria=["Save button is visible", "URL shows /dashboard"])
+        raw = _pass_verdict("recording.mp4", "Model called this a pass.")
+        raw["criteria_results"] = [
+            {
+                "criterion": "URL shows /dashboard",
+                "status": "unverified",
+                "evidence": "",
+                "timestamp_sec": 1.5,
+            },
+            {
+                "criterion": "Invented extra",
+                "status": "fail",
+                "evidence": "A control the user did not request is missing.",
+                "timestamp_sec": 4,
+            },
+        ]
+        evaluated = ui_review.evaluate_gate_policy(
+            raw, policy=policy, expected_artifacts=["recording.mp4"],
+        )
+        self.assertEqual(evaluated["decision"], "fail")
+        summaries = [item["summary"] for item in evaluated["blocking_p0"]]
+        self.assertEqual(len(summaries), 2)
+        self.assertTrue(any("Save button is visible" in item for item in summaries))
+        self.assertTrue(any("URL shows /dashboard" in item for item in summaries))
+        self.assertFalse(any("Invented extra" in item for item in summaries))
+        self.assertTrue(all(item["category"] == "requirement_not_met" for item in evaluated["blocking_p0"]))
+
+        satisfied = _pass_verdict("recording.mp4")
+        satisfied["criteria_results"] = [
+            {
+                "criterion": "Save button is visible",
+                "status": "pass",
+                "evidence": "Save is on screen.",
+                "timestamp_sec": 1,
+            },
+            {
+                "criterion": "Not requested",
+                "status": "fail",
+                "evidence": "Mystery control is absent.",
+                "timestamp_sec": 2,
+            },
+        ]
+        passed = ui_review.evaluate_gate_policy(
+            satisfied,
+            policy=UiVerifyPolicy(acceptance_criteria=["Save button is visible"]),
+            expected_artifacts=["recording.mp4"],
+        )
+        self.assertEqual(passed["decision"], "pass")
+        self.assertEqual(passed["blocking_p0"], [])
+
     def test_to_dict_includes_new_fields_only_when_present(self) -> None:
         empty = ui_review.VlmReviewResult(decision="pass", summary="ok")
         payload = empty.to_dict()
@@ -1798,6 +1849,40 @@ class FunctionalCriteriaAndRoutingTests(unittest.TestCase):
         self.assertEqual(calls, ["agy"])
         self.assertEqual(single.secondary_review, {})
         self.assertEqual(single.decision, "pass")
+
+    def test_grok_keyframes_dual_review_invokes_second_reviewer(self) -> None:
+        kf = self.tmp / "kf_01.png"
+        kf.write_bytes(_make_png_bytes(32, 32, solid_rgb=None))
+        resources = _FakeResources({"grok", "codex"}, stack=self.stack)
+        calls: list[str] = []
+        primary = _pass_verdict("kf_01.png", "Grok saw the dashboard.")
+
+        def fake_popen(cmd, **kwargs):
+            del kwargs
+            calls.append(cmd[0])
+            if cmd[0] == "grok":
+                return _FakePopen(stdout=json.dumps(primary))
+            verdict_json = json.dumps(_pass_verdict("kf_01.png", "Codex agrees."))
+            jsonl = "\n".join([
+                json.dumps({"type": "item.completed", "item": {"type": "agent_message", "text": verdict_json}}),
+                json.dumps({"type": "turn.completed", "usage": {"input_tokens": 10, "output_tokens": 2}}),
+            ])
+            return _FakePopen(stdout=jsonl)
+
+        with mock.patch("hflow.ui_review.shutil.which", return_value=None), \
+             mock.patch("hflow.ui_review.subprocess.Popen", side_effect=fake_popen):
+            result = ui_review.run_vlm_review(
+                keyframe_paths=[kf],
+                policy=UiVerifyPolicy(reviewer="grok", review_mode="keyframes", dual_review=True),
+                resources=resources,
+                model_stack_obj=self.stack,
+            )
+        self.assertEqual(calls, ["grok", "codex"])
+        self.assertEqual(result.review_meta["cli"], "grok")
+        self.assertEqual(result.review_meta["effective_tier"], "keyframes")
+        self.assertEqual(result.secondary_review["cli"], "codex")
+        self.assertEqual(result.secondary_review["effective_tier"], "keyframes")
+        self.assertEqual(result.decision, "pass")
 
 
 if __name__ == "__main__":

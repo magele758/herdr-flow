@@ -543,6 +543,22 @@ class SafeTempDirTests(unittest.TestCase):
                 user_home / ".herdr" / "hflow" / "runs" / "run-9" / "artifacts", repo, work,
             ))
 
+    def test_artifacts_under_temp_hflow_home_are_not_disposable(self):
+        temp_root = Path("/hflow-test-temp")
+        home = temp_root / "hflow-home"
+        run_id = "run-1"
+        repo = Path("/hflow-test-repo")
+        work = Path("/hflow-test-work")
+        with patch("hflow.qa_closeout.tempfile.gettempdir", return_value=str(temp_root)), \
+                patch.dict(os.environ, {"HFLOW_HOME": str(home)}):
+            self.assertTrue(_safe_temp_dir(temp_root / "scratch", repo, work))
+            self.assertTrue(_safe_temp_dir(home / "runs" / run_id / "ui-verify", repo, work))
+            self.assertTrue(_safe_temp_dir(home / "runs" / run_id / "ui-verify" / "uiv-1", repo, work))
+            self.assertFalse(_safe_temp_dir(home, repo, work))
+            self.assertFalse(_safe_temp_dir(home / "runs" / run_id, repo, work))
+            self.assertFalse(_safe_temp_dir(home / "runs" / run_id / "artifacts", repo, work))
+            self.assertFalse(_safe_temp_dir(home / "runs" / run_id / "artifacts" / "manifest-1", repo, work))
+
 
 if __name__ == "__main__":
     unittest.main()
