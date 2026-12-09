@@ -446,6 +446,9 @@ def cleanup_run_ui_scratch(run_dir: Path | str, *, dry_run: bool = False) -> dic
         "reclaimed_bytes": 0,
         "errors": [],
     }
+    if root.parent.is_symlink():
+        result["errors"].append(f"skip symlink: {root.parent}")
+        return result
     if root.is_symlink():
         result["errors"].append(f"skip symlink: {root}")
         return result
@@ -1001,7 +1004,17 @@ def _apply_run_items(items: list[PruneItem]) -> tuple[int, int, list[str]]:
             if item.kind == "ui_scratch":
                 if path.name != "ui-verify":
                     raise OSError("refused path outside ui-verify")
+                if path.parent.parent.is_symlink() or path.parent.is_symlink():
+                    errors.append(f"skip symlink: {path}")
+                    continue
                 if not path.is_dir():
+                    continue
+                link = _find_symlink(path)
+                if link is not None:
+                    errors.append(f"skip symlink: {link}")
+                    continue
+                if _has_live_pid_lock(path):
+                    errors.append(f"skip active ui-verify: {path}")
                     continue
                 _delete_tree(path)
                 if path.exists():

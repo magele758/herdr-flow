@@ -1899,7 +1899,7 @@ def _skip_review_result(capture: UiCaptureResult, policy: UiVerifyPolicy) -> ui_
     if criteria:
         rows: list[dict[str, Any]] = []
         for label in criteria:
-            safe_label = redact_text(label, limit=400)
+            safe_label = ui_review._redact_text(redact_text(label, limit=400), max_chars=400)
             rows.append({
                 "criterion": safe_label,
                 "status": "unverified",
@@ -1910,10 +1910,16 @@ def _skip_review_result(capture: UiCaptureResult, policy: UiVerifyPolicy) -> ui_
                 "severity": "P0",
                 "timestamp_sec": 0,
                 "category": "requirement_not_met",
-                "summary": redact_text(f"Acceptance criterion was not checked: {safe_label}", limit=240),
-                "evidence": redact_text(
-                    f"Review was skipped, so configured acceptance criterion was not evaluated: {safe_label}.",
-                    limit=400,
+                "summary": ui_review._redact_text(
+                    redact_text(f"Acceptance criterion was not checked: {safe_label}", limit=240),
+                    max_chars=240,
+                ),
+                "evidence": ui_review._redact_text(
+                    redact_text(
+                        f"Review was skipped, so configured acceptance criterion was not evaluated: {safe_label}.",
+                        limit=400,
+                    ),
+                    max_chars=400,
                 ),
                 "suggested_fix": "Run visual review so each configured acceptance criterion is checked.",
                 "confidence": 1.0,
@@ -2001,10 +2007,11 @@ def _publish_ui_verify_into(
     files: list[tuple[str, Path]] = []
     video = _regular_file(capture.video_path)
     primary_published = False
+    primary_oversized = False
     if video is not None and mode != "keyframes":
         size = video.stat().st_size
         if size > _MAX_PUBLISH_BYTES:
-            video_dropped = "size"
+            primary_oversized = True
         else:
             files.append(("ui_video", video))
             primary_published = True
@@ -2014,17 +2021,22 @@ def _publish_ui_verify_into(
     video_trimmed = bool((capture.telemetry or {}).get("video_trimmed"))
     publish_alts = mode != "keyframes" and (keep_raw_alt_video or not primary_published or video_trimmed)
     alt_published = False
+    alt_oversized = False
     if publish_alts:
         for alt in capture.video_alt_paths:
             alt_path = _regular_file(alt)
             if alt_path is None:
                 continue
             if alt_path.stat().st_size > _MAX_PUBLISH_BYTES:
-                video_dropped = video_dropped or "size"
+                alt_oversized = True
                 continue
             files.append(("ui_video", alt_path))
             alt_published = True
-    if not primary_published and alt_published:
+    if not primary_published and not alt_published and (primary_oversized or alt_oversized):
+        video_dropped = "size"
+    elif video_trimmed and not alt_published and alt_oversized:
+        video_dropped = "size"
+    else:
         video_dropped = ""
     for frame in capture.keyframe_paths:
         frame_path = _regular_file(frame)

@@ -896,7 +896,9 @@ def _cmd_ui_verify_run(args: argparse.Namespace) -> int:
         )
     finally:
         if restore_status and ledger is not None:
-            ledger.update_run_status(run_id, restore_status)
+            scratch = ledger.run_dir(run_id) / "ui-verify"
+            if not prune._has_live_pid_lock(scratch):
+                ledger.update_run_status(run_id, restore_status)
     payload = result.to_dict()
     payload["run_id"] = run_id
     _output(args, payload, _ui_result_text(result, run_id))

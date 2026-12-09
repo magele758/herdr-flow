@@ -2046,6 +2046,13 @@ class FunctionalCriteriaAndRoutingTests(unittest.TestCase):
         short_pass = [{"criterion": short_echo, "status": "pass", "evidence": "verified", "timestamp_sec": 1.0}]
         self.assertTrue(ui_review.configured_criteria_satisfied(short_pass, configured))
 
+        # 5) One pass row cannot satisfy two distinct configured criteria even when
+        #    one criterion's shortened prompt alias equals another criterion's full id.
+        c_short = short_echo
+        c_long = configured[0]
+        single_row = [{"criterion": c_short, "status": "pass", "evidence": "seen once", "timestamp_sec": 1.0}]
+        self.assertFalse(ui_review.configured_criteria_satisfied(single_row, [c_short, c_long]))
+
     def test_dual_review_runs_second_pass_after_native_video_failover(self) -> None:
         vid = self.tmp / "recording.mp4"
         vid.write_bytes(b"\x00\x00\x00\x18ftypmp42" + b"\x00" * 4096)

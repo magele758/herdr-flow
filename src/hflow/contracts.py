@@ -773,17 +773,20 @@ class UiVerifyPolicy:
                 data.get("keepRawAltVideo", data.get("keep_raw_alt_video", False))
             ),
         )
-        explicit: set[str] = set()
-        if any(key in data for key in ("reviewMode", "review_mode", "review")):
-            explicit.add("review_mode")
-        if any(key in data for key in ("maxDurationSecs", "max_duration_secs")):
-            explicit.add("max_duration_secs")
-        if any(key in data for key in ("blockOn", "block_on", "severity")):
-            explicit.add("block_on")
-        if any(key in data for key in ("dualReview", "dual_review")):
-            explicit.add("dual_review")
-        if any(key in data for key in ("cleanupRawCapture", "cleanup_raw_capture")):
-            explicit.add("cleanup_raw_capture")
+        if "_explicit_fields" in data and isinstance(data.get("_explicit_fields"), (list, tuple, set, frozenset)):
+            explicit = {str(item) for item in data["_explicit_fields"] if str(item)}
+        else:
+            explicit = set()
+            if any(key in data for key in ("reviewMode", "review_mode", "review")):
+                explicit.add("review_mode")
+            if any(key in data for key in ("maxDurationSecs", "max_duration_secs")):
+                explicit.add("max_duration_secs")
+            if any(key in data for key in ("blockOn", "block_on", "severity")):
+                explicit.add("block_on")
+            if any(key in data for key in ("dualReview", "dual_review")):
+                explicit.add("dual_review")
+            if any(key in data for key in ("cleanupRawCapture", "cleanup_raw_capture")):
+                explicit.add("cleanup_raw_capture")
         if explicit:
             policy._explicit_fields = frozenset(explicit)
         return policy
@@ -801,7 +804,7 @@ class UiVerifyPolicy:
         return self
 
     def is_default(self) -> bool:
-        return self == UiVerifyPolicy()
+        return self == UiVerifyPolicy() and not self.explicit_fields()
 
     def has_capture_target(self) -> bool:
         actions = self.scenario.get("actions") if isinstance(self.scenario, dict) else None
@@ -834,7 +837,9 @@ class UiVerifyPolicy:
         return "auto"
 
     def to_dict(self) -> dict[str, Any]:
-        return asdict(self)
+        data = asdict(self)
+        data["_explicit_fields"] = sorted(self.explicit_fields())
+        return data
 
 
 @dataclass
@@ -973,6 +978,8 @@ class ExecutionSpec:
         data = asdict(self)
         if self.ui_verify.is_default():
             data.pop("ui_verify", None)
+        else:
+            data["ui_verify"]["_explicit_fields"] = sorted(self.ui_verify.explicit_fields())
         return data
 
 

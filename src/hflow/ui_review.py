@@ -2875,6 +2875,8 @@ def _configured_criterion_gaps(
     """
     rows = [item for item in criteria_results if isinstance(item, dict)]
     row_ids = [_criterion_identity(str(row.get("criterion") or "")) for row in rows]
+    full_ids = [_criterion_identity(label) for label in configured]
+    full_id_set = set(full_ids)
     prompt_of = [_criterion_key(label) for label in configured]
     prompt_counts: dict[str, int] = {}
     for key in prompt_of:
@@ -2892,25 +2894,40 @@ def _configured_criterion_gaps(
         return (2, 0)
 
     assigned: list[dict[str, Any] | None] = [None] * len(configured)
+    claimed_pass_rows: set[int] = set()
     for index, label in enumerate(configured):
-        full_id = _criterion_identity(label)
+        full_id = full_ids[index]
         prompt_id = prompt_of[index]
-        allow_prompt_alias = bool(prompt_id) and prompt_counts.get(prompt_id, 0) == 1
-        matched: list[dict[str, Any]] = []
-        for row, rid in zip(rows, row_ids):
+        allow_prompt_alias = (
+            bool(prompt_id)
+            and prompt_counts.get(prompt_id, 0) == 1
+            and (prompt_id == full_id or prompt_id not in full_id_set)
+        )
+        matched: list[tuple[int, dict[str, Any]]] = []
+        for row_idx, (row, rid) in enumerate(zip(rows, row_ids)):
             if not rid:
                 continue
             if rid == full_id or (allow_prompt_alias and rid == prompt_id):
-                matched.append(row)
+                matched.append((row_idx, row))
         if matched:
-            best = matched[0]
-            best_sev = _row_severity(best)
-            for cand in matched[1:]:
-                cand_sev = _row_severity(cand)
-                if cand_sev >= best_sev:
-                    best = cand
-                    best_sev = cand_sev
-            assigned[index] = best
+            non_pass = [
+                (row_idx, row) for row_idx, row in matched
+                if _row_severity(row)[0] >= 1
+            ]
+            if non_pass:
+                best_idx, best = non_pass[0]
+                best_sev = _row_severity(best)
+                for cand_idx, cand in non_pass[1:]:
+                    cand_sev = _row_severity(cand)
+                    if cand_sev >= best_sev:
+                        best_idx, best, best_sev = cand_idx, cand, cand_sev
+                assigned[index] = best
+            else:
+                for row_idx, row in matched:
+                    if row_idx not in claimed_pass_rows:
+                        claimed_pass_rows.add(row_idx)
+                        assigned[index] = row
+                        break
     gaps: list[dict[str, Any]] = []
     for label, row in zip(configured, assigned):
         status = str(row.get("status") or "").strip().lower() if row else ""

@@ -761,6 +761,23 @@ class PruneEngineTests(unittest.TestCase):
         self.assertTrue((scratch / "recording.mp4").is_file())
         self.assertTrue(any("skip active ui-verify" in err for err in direct["errors"]))
 
+        # TOCTOU: queued ui_scratch that acquires a live lock before apply is also skipped
+        from hflow.prune import PruneItem, _apply_run_items
+        queued = [PruneItem(kind="ui_scratch", path=str(runs / "run-done" / "ui-verify"), size_bytes=64, age_secs=100.0, reason="ui_scratch", run_id="run-done")]
+        deleted, _reclaimed, apply_errors = _apply_run_items(queued)
+        self.assertEqual(deleted, 0)
+        self.assertTrue((scratch / "recording.mp4").is_file())
+        self.assertTrue(any("skip active ui-verify" in err for err in apply_errors))
+
+        # Symlinked runs/ parent directory must be refused by cleanup_run_ui_scratch
+        real_runs = self.root / "real-runs"
+        keep_file = _write(real_runs / "run-x" / "ui-verify" / "keep.mp4", b"k" * 16)
+        link_runs = self.root / "link-runs"
+        link_runs.symlink_to(real_runs)
+        sym_res = cleanup_run_ui_scratch(link_runs / "run-x", dry_run=False)
+        self.assertTrue(keep_file.is_file())
+        self.assertTrue(any("skip symlink" in err for err in sym_res["errors"]))
+
     def test_dual_ledger_same_active_run_protects_work_dirs_from_both_ledgers(self) -> None:
         home = self.root / "dual-home"
         home_runs = home / "runs"

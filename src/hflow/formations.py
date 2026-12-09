@@ -822,7 +822,7 @@ class FormationOrchestrator:
     def _remove_leftover_ui_verify(run_dir: Path | str) -> None:
         try:
             raw_root = Path(run_dir)
-            if raw_root.is_symlink() or not raw_root.is_dir():
+            if raw_root.parent.is_symlink() or raw_root.is_symlink() or not raw_root.is_dir():
                 return
             scratch = raw_root / "ui-verify"
             if scratch.is_symlink() or not scratch.is_dir():
