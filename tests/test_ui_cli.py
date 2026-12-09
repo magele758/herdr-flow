@@ -330,6 +330,25 @@ class UiCliTests(unittest.TestCase):
         self.assertEqual(code, EXIT_FORBIDDEN, err or out)
         self.assertEqual(self.ledger.list_verdicts("run-1", kind="ui_visual"), [])
 
+    def test_ui_verify_direct_video_and_context_flags(self):
+        vid = self.root / "demo.webm"
+        vid.write_bytes(b"\x00" * 4096)
+        tel = self.root / "tel.json"
+        tel.write_text(json.dumps({"console_errors": []}), encoding="utf-8")
+        passed = ui_verify.UiVerifyRunResult(status="pass", decision="pass", blocked=False, summary="clean")
+        with patch.object(cli.ui_verify, "run_ui_verification", return_value=passed) as run:
+            code, out, err = self.call(
+                "ui-verify", "--run", "run-1", "--repo", str(self.repo),
+                "--video", str(vid), "--telemetry", str(tel),
+                "--context", "check step 3 popup",
+            )
+        self.assertEqual(code, EXIT_OK, err)
+        policy = run.call_args.args[0].ui_verify
+        self.assertEqual(policy.video_path, str(vid))
+        self.assertEqual(policy.telemetry_path, str(tel))
+        self.assertEqual(policy.context, "check step 3 popup")
+        self.assertEqual(policy.mode, "always")
+
 
 if __name__ == "__main__":
     unittest.main()

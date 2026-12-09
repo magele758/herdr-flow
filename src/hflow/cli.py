@@ -391,6 +391,9 @@ def _ui_verify_subparser(sub) -> None:
     ui.add_argument("--url", help="页面地址；给出后按 always 执行")
     ui.add_argument("--dev-server", help="本地 dev server 命令")
     ui.add_argument("--command", help="自定义录制命令")
+    ui.add_argument("--video", metavar="PATH", help="直接审查已有 .mp4/.webm 录像（跳过录制，适合工作流辅助调试）")
+    ui.add_argument("--telemetry", metavar="PATH", help="配合 --video 提供的可选 telemetry.json 路径")
+    ui.add_argument("--context", default="", help="补充排查目标或工作流预期行为，供视觉审查模型聚焦")
     ui.add_argument("--reviewer")
     ui.add_argument("--review-mode", choices=UI_VERIFY_REVIEW_MODES)
     ui.add_argument("--max-duration", type=int, metavar="SECONDS")
@@ -991,6 +994,12 @@ def _ui_cli_policy(base: UiVerifyPolicy, args: argparse.Namespace) -> UiVerifyPo
         updates["base_url"] = args.url
     if getattr(args, "dev_server", None):
         updates["dev_server_command"] = args.dev_server
+    if getattr(args, "video", None):
+        updates["video_path"] = args.video
+    if getattr(args, "telemetry", None):
+        updates["telemetry_path"] = args.telemetry
+    if getattr(args, "context", None):
+        updates["context"] = args.context
     if getattr(args, "reviewer", None) is not None:
         updates["reviewer"] = args.reviewer
     if getattr(args, "review_mode", None):
@@ -1005,7 +1014,7 @@ def _ui_cli_policy(base: UiVerifyPolicy, args: argparse.Namespace) -> UiVerifyPo
         updates["required"] = True
     if getattr(args, "scenario_file", None):
         updates["scenario"] = _load_ui_scenario(args.scenario_file)
-    if any(key in updates for key in ("record_command", "base_url", "dev_server_command", "scenario")) or updates.get("required"):
+    if any(key in updates for key in ("record_command", "base_url", "dev_server_command", "video_path", "scenario")) or updates.get("required"):
         updates["mode"] = "always"
         updates["enabled"] = True
     if not updates:

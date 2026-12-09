@@ -1,7 +1,7 @@
 ---
 name: herdr-flow
 description: >-
-  在 Herdr 中编排赛马、接力、结对、拆解和审计五种队形，统一使用事件通信、共享记忆、运行资源三层底座，并为 Worker 提供受控数据面。适用于多方案择优、跨会话续做、异构协作、独立模块并行和冻结版本核实。
+  在 Herdr 中编排赛马、接力、结对、拆解和审计五种队形，统一使用事件通信、共享记忆、运行资源三层底座，并为 Worker 提供受控数据面；内置面向 UI 与自动化工作流开发的录像采集与多模态视频辅助验证（hflow ui-verify）。适用于多方案择优、跨会话续做、异构协作、独立模块并行、冻结版本核实及界面/工作流视频辅助开发与终验。
 ---
 
 # Herdr Flow v3 操作手册
@@ -32,6 +32,7 @@ description: >-
 | **并行遇阻：局部变阵破局** | `Wave 1` `decompose` 多模块并行 → 某分片连续同错发出 `escalation.triggered` → 保留健康分片成果，仅对该分片起 `Wave 2` `pair`（或 `race`）攻坚 → `Wave 3` 回流集成全量验测 | 失败分片基线 SHA + 错误指纹 → 破局后新 SHA |
 | **模糊大题：先调研再重构** | `Wave 1` `decompose`（`shared` 只读多维调研，各独占报告路径） → 主控汇总拍板并写契约桩 → `Wave 2` `decompose` 并行实施与单测 → `Wave 3` `audit` 独立核实 | 调研报告清单 → 契约桩基线 SHA → 集成 SHA |
 | **跨会话 / 跨天长工程** | 任意 Wave 收口或上下文/配额接近阈值 → 冻结已验收 SHA 并落 `relay` `Next` 检查点 → 次日新会话通过 `hflow run --from-next "$N"` 无缝续跑下一 Wave | 不可变 `Next` ID + 冻结 `snapshot_sha` |
+| **UI / 自动化工作流开发与终验** | 开发期由主控或 `pair` 做「改代码 → 安全试跑出 5–15s 短视频 → `hflow ui-verify`（`--url`/`--command`/`--video` + `--context`）定位 P0 卡点 → 定点修复」；收尾在单测通过后统一跑一次录像终验并用 `ui-verify show --open` 供人工拍板 | 录像/遥测 Manifest + `ui_visual` Verdict |
 
 **主控波间衔接 4 步检查单（每波结束必做）：**
 1. **读实产、不盲猜**：核对本波实际产出的冻结 `SHA`、导出符号、文件路径与硬验证日志，绝不凭印象写下一波简报。
@@ -112,7 +113,25 @@ hflow closeout --run "$R"
 hflow closeout --run "$R" --apply
 ```
 
-界面改动在单测通过后做录像视觉验收。`hflow ui-verify --run "$R"` 按 run 的 `uiVerify` 或 `--url` / `--dev-server` / `--command` 录制并审查；P0 阻断时退出码为 1，`not_run` 与环境不可用默认不阻断（`--required` 除外）。`hflow ui-verify show --run "$R" --open` 在面板回看录像，`hflow ui-verify waive --run "$R" --reason "..."` 记录人工放行。`run` 与五个快捷命令可用 `--ui-verify`、`--ui-verify-mode`、`--ui-url`、`--ui-reviewer` 覆盖 spec；未传这些参数时保留 spec 里的 `uiVerify`。本机默认用 `hflow config set-ui-verify` 设置 mode、reviewer、review-mode、max-duration 与 block-on。UI 门禁未关闭时，`closeout --apply` 会拦住。
+### UI 与自动化工作流：视频辅助开发与终验
+
+面向**界面/前端改动**与**自动化工作流开发**（Playwright / 浏览器扩展 / RPA / 多步交互脚本），coding-agent 可自行编排 `hflow ui-verify` 做「开发期边录边调」和「单测后录像终验」（非 UI、纯逻辑任务保持 `not_run` 零开销跳过）。
+
+三条直通入口（优先直接复用 `hflow ui-verify`，不要重复手拼 Playwright / `ffmpeg` / 无头 `agy` 命令行）：
+
+```bash
+# 1) 内置回环 Playwright 录屏 + 遥测（适合 Web 页面 / 声明式交互流）
+hflow ui-verify --repo . --url http://127.0.0.1:3000 --scenario-file flow.json --context "提交后应出现确认弹窗" --json
+# 2) 接管既有 E2E 或工作流试跑命令（命令把 .mp4/.webm 写入 $HFLOW_UI_VERIFY_DIR）
+hflow ui-verify --repo . --command "npx playwright test flow.spec.ts" --context "检查第 3 步表单回读" --json
+# 3) 直审已有录像（适合扩展/RPA/测试已产出的 .mp4/.webm，跳过重复录制）
+hflow ui-verify --repo . --video ./artifacts/trial.webm --telemetry ./artifacts/telemetry.json --context "排查按钮是否被弹窗遮挡" --json
+```
+
+**自编排与协同规则**：
+- **开发期快速闭环（单 Agent / `pair` 均适用）**：改代码 → 安全试跑录 5–15s 短视频 → 调 `hflow ui-verify ... --json` → Stage 0 零 Token 预检（白屏、`pageerror`/`console.error`、HTTP `5xx`）先短路，干净后再由隔离态 `agy` Gemini 看视频输出结构化结果 → **只把 `blocking_p0`（含秒数、证据、修法建议）喂给下一轮修改**，`advisory_p1` 仅作提示，严禁带进自动修复死循环。多 Agent 卡壳时切 `pair`：Driver 写并试跑产录像，Navigator 按 `ui-verify` 结果精准 `@mention` 指路。
+- **单测后终验与收尾门禁**：`hflow ui-verify --run "$R"` 在单测通过后运行；P0 阻断时退出码为 1，`not_run` 与环境不可用默认不阻断（`--required` 除外）。`hflow ui-verify show --run "$R" --open` 在面板回看录像，`hflow ui-verify waive --run "$R" --reason "..."` 记录人工放行。`run` 与五个快捷命令可用 `--ui-verify`、`--ui-verify-mode`、`--ui-url`、`--ui-reviewer` 覆盖 spec；未传这些参数时保留 spec 里的 `uiVerify`。本机默认用 `hflow config set-ui-verify` 设置 mode、reviewer、review-mode、max-duration 与 block-on。UI 门禁未关闭时，`closeout --apply` 会拦住。
+- **自动化工作流安全护栏**：试跑默认停在不可逆提交、扣费或真实发布之前；遇到登录墙、验证码或反爬校验立即暂停交人工，严禁绕过；采集默认仅回环并自动脱敏。
 
 仅在显式 `--apply` 时落地；受保护分支按 PR 流程审批，未经授权不得提交、推送、合入或删除资源。基线变动、越界、冲突或验收失效时重新计划。保留 run 证据，只清理本次 run 拥有的资源，最终核对状态及验收结果。
 

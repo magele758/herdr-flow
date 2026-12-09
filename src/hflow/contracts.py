@@ -585,6 +585,9 @@ class UiVerifyPolicy:
     record_command: str = ""
     dev_server_command: str = ""
     base_url: str = ""
+    video_path: str = ""
+    telemetry_path: str = ""
+    context: str = ""
     allow_remote: bool = False
     scenario: dict[str, Any] = field(default_factory=dict)
     reviewer: str = ""
@@ -641,6 +644,9 @@ class UiVerifyPolicy:
             data.get("devServerCommand", data.get("dev_server_command", "")) or ""
         ).strip()
         base_url = str(data.get("baseUrl", data.get("base_url", data.get("url", ""))) or "").strip()
+        video_path = str(data.get("videoPath", data.get("video_path", data.get("video", ""))) or "").strip()
+        telemetry_path = str(data.get("telemetryPath", data.get("telemetry_path", data.get("telemetry", ""))) or "").strip()
+        context = str(data.get("context", "") or "").strip()
         raw_scenario = data.get("scenario")
         scenario = dict(raw_scenario) if isinstance(raw_scenario, dict) else {}
         if not scenario and isinstance(data.get("actions"), list):
@@ -684,6 +690,9 @@ class UiVerifyPolicy:
             record_command=record_command,
             dev_server_command=dev_server_command,
             base_url=base_url,
+            video_path=video_path,
+            telemetry_path=telemetry_path,
+            context=context,
             allow_remote=bool(data.get("allowRemote", data.get("allow_remote", False))),
             scenario=scenario,
             reviewer=str(data.get("reviewer", "") or "").strip(),
@@ -731,6 +740,7 @@ class UiVerifyPolicy:
             self.record_command.strip()
             or self.base_url.strip()
             or self.dev_server_command.strip()
+            or self.video_path.strip()
             or (isinstance(actions, list) and len(actions) > 0)
         )
 

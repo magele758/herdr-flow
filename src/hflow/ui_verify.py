@@ -514,7 +514,7 @@ def classify_ui_task(
         return _decision(True, "mode_always", signals=["mode:always"])
 
     strong_text, weak_text, negative, text_labels = _text_signals(title, description)
-    if policy.record_command.strip() or _scenario_actions(policy):
+    if policy.record_command.strip() or policy.video_path.strip() or _scenario_actions(policy):
         return _decision(True, "explicit", signals=["explicit", *text_labels])
 
     strong_paths, weak_paths, file_labels = _partition_signals(paths)
@@ -1567,6 +1567,49 @@ def _capture_mode_b(
         _shutdown_group(server, force=False)
 
 
+def _capture_existing_video(
+    policy: UiVerifyPolicy,
+    *,
+    work_dir: str,
+    output_dir: str | Path,
+    env: dict[str, str] | None,
+) -> UiCaptureResult:
+    raw_video = Path(policy.video_path.strip()).expanduser()
+    src = raw_video if raw_video.is_absolute() else (Path(work_dir).expanduser() / raw_video)
+    if src.is_symlink():
+        return UiCaptureResult(status="capture_error", reason="unsafe_output", mode_used="existing_video", runner_used="existing")
+    if not src.exists():
+        return UiCaptureResult(status="capture_error", reason="missing_video", mode_used="existing_video", runner_used="existing")
+    suffix = src.suffix.lower()
+    if suffix not in (".mp4", ".webm"):
+        return UiCaptureResult(status="capture_error", reason="unsupported_video", mode_used="existing_video", runner_used="existing")
+    if _file_is_unsafe(src):
+        return UiCaptureResult(status="capture_error", reason="unsafe_output", mode_used="existing_video", runner_used="existing")
+
+    out = _prepare_output_dir(output_dir)
+    dest = out / f"recording{suffix}"
+    shutil.copyfile(src, dest)
+    result = UiCaptureResult(
+        status="captured",
+        mode_used="existing_video",
+        runner_used="existing",
+        video_path=str(dest),
+    )
+    if policy.telemetry_path.strip():
+        raw_tel = Path(policy.telemetry_path.strip()).expanduser()
+        tel_src = raw_tel if raw_tel.is_absolute() else (Path(work_dir).expanduser() / raw_tel)
+        if tel_src.is_symlink() or not tel_src.is_file():
+            return UiCaptureResult(status="capture_error", reason="unsafe_output", mode_used="existing_video", runner_used="existing")
+        telemetry = _load_telemetry(tel_src)
+        tel_dest = out / "telemetry.json"
+        _write_private(tel_dest, json.dumps(telemetry, ensure_ascii=False))
+        result.telemetry_path = str(tel_dest)
+        result.telemetry = telemetry
+    child_env = dict(os.environ if env is None else env)
+    _postprocess(result, out, policy, cwd=work_dir, env=child_env)
+    return result
+
+
 def capture_ui(
     policy: UiVerifyPolicy,
     decision: UiTaskDecision | None = None,
@@ -1583,7 +1626,9 @@ def capture_ui(
         if decision is None and (policy.mode == "off" or policy.enabled is False) and _env_mode() != "always":
             reason = "explicit_off" if policy.enabled is False and policy.mode != "off" else "disabled"
             return UiCaptureResult(status="not_run", reason=reason, mode_used="none")
-        if policy.record_command.strip():
+        if policy.video_path.strip():
+            result = _capture_existing_video(policy, work_dir=work_dir, output_dir=output_dir, env=env)
+        elif policy.record_command.strip():
             result = _capture_mode_a(policy, work_dir=work_dir, output_dir=output_dir, env=env)
         else:
             result = _capture_mode_b(policy, work_dir=work_dir, output_dir=output_dir, env=env)
@@ -1837,7 +1882,10 @@ def _should_block(policy: UiVerifyPolicy, decision: str, p0: int, p1: int, captu
 
 def _task_context(spec: ExecutionSpec | UiVerifyPolicy) -> tuple[str, str]:
     if isinstance(spec, ExecutionSpec):
-        return f"{spec.title}\n{spec.description}".strip(), spec.risk_tier or "medium"
+        parts = [spec.title, spec.description, spec.ui_verify.context]
+        return "\n".join(p.strip() for p in parts if isinstance(p, str) and p.strip()), spec.risk_tier or "medium"
+    if isinstance(spec, UiVerifyPolicy):
+        return (spec.context or "").strip(), "medium"
     return "", "medium"
 
 
