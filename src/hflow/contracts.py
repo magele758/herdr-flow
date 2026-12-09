@@ -176,6 +176,7 @@ CONTROL_PLANE_COMMANDS: frozenset[str] = frozenset({
     "evolve",
     "retro",
     "ui-verify",
+    "prune",
 })
 
 WORKER_DATA_PLANE_COMMANDS: frozenset[str] = frozenset({
@@ -332,6 +333,24 @@ def _clamp_int(value: Any, *, low: int, high: int, fallback: int) -> int:
     return max(low, min(high, parsed))
 
 
+def _string_list(value: Any) -> list[str]:
+    """Accept one non-empty string or a list of strings; strip and drop empties."""
+    if isinstance(value, str):
+        items = [value]
+    elif isinstance(value, list):
+        items = value
+    else:
+        return []
+    cleaned: list[str] = []
+    for item in items:
+        if not isinstance(item, str):
+            continue
+        text = item.strip()
+        if text:
+            cleaned.append(text)
+    return cleaned
+
+
 def _clamp_float(value: Any, *, low: float, high: float, fallback: float) -> float:
     if isinstance(value, bool):
         return fallback
@@ -392,6 +411,8 @@ def ui_verify_config(config: dict[str, Any] | None = None) -> dict[str, Any]:
         "review_mode": review_mode,
         "max_duration_secs": max_duration,
         "block_on": block_on,
+        "dual_review": bool(data.get("dual_review", data.get("dualReview", False))),
+        "cleanup_raw_capture": bool(data.get("cleanup_raw_capture", data.get("cleanupRawCapture", True))),
     }
 
 
@@ -601,6 +622,11 @@ class UiVerifyPolicy:
     fail_fast_on_telemetry: bool = True
     ignore_console_patterns: list[str] = field(default_factory=list)
     runner: str = "auto"  # auto | node | python
+    acceptance_criteria: list[str] = field(default_factory=list)
+    auto_action_screenshots: bool = True
+    dual_review: bool = False
+    cleanup_raw_capture: bool = True
+    keep_raw_alt_video: bool = False
 
     @classmethod
     def from_dict(cls, raw: dict[str, Any] | bool | str | None) -> "UiVerifyPolicy":
@@ -677,6 +703,12 @@ class UiVerifyPolicy:
         raw_ignore = data.get("ignoreConsolePatterns", data.get("ignore_console_patterns", []))
         ignore_patterns = [str(p) for p in raw_ignore if isinstance(p, str) and p.strip()] if isinstance(raw_ignore, list) else []
 
+        criteria_raw = None
+        for criteria_key in ("acceptanceCriteria", "acceptance_criteria", "goals", "criteria"):
+            if criteria_key in data:
+                criteria_raw = data[criteria_key]
+                break
+
         return cls(
             mode=mode,
             enabled=enabled,
@@ -720,6 +752,17 @@ class UiVerifyPolicy:
             ),
             ignore_console_patterns=ignore_patterns,
             runner=runner,
+            acceptance_criteria=_string_list(criteria_raw),
+            auto_action_screenshots=bool(
+                data.get("autoActionScreenshots", data.get("auto_action_screenshots", True))
+            ),
+            dual_review=bool(data.get("dualReview", data.get("dual_review", False))),
+            cleanup_raw_capture=bool(
+                data.get("cleanupRawCapture", data.get("cleanup_raw_capture", True))
+            ),
+            keep_raw_alt_video=bool(
+                data.get("keepRawAltVideo", data.get("keep_raw_alt_video", False))
+            ),
         )
 
     def is_default(self) -> bool:
@@ -1279,6 +1322,7 @@ class CloseoutResult:
     cleaned_branches: bool = False
     cleaned_temp_dirs: bool = False
     cleaned_terminals: bool = False
+    cleaned_ui_scratch: bool = False
     summary: str = ""
     plan_only: bool = False
     verified_sha: str | None = None
