@@ -145,6 +145,7 @@ EVENT_TYPES: tuple[str, ...] = (
     "delivery.escalated",
     "delivery.failed",
     "escalation.triggered",
+    "runner.failover",
     "run.paused",
     "run.finished",
     # OPC OS v2.0 compatible aliases (emitted in NDJSON projection)
@@ -223,6 +224,9 @@ EXIT_COMPAT_ERROR = 5
 EXIT_CONFLICT = 6
 
 DEFAULT_MAX_FIX_ROUNDS = 10
+DEFAULT_MAX_QUOTA_FAILOVERS = 2
+MAX_QUOTA_FAILOVERS = 8
+DEFAULT_QUOTA_EXHAUSTED_BACKOFF_SECS = 1800
 DEFAULT_MAX_CONCURRENT_JOBS = 16
 MIN_CONCURRENT_JOBS = 1
 MAX_CONCURRENT_JOBS = 32
@@ -616,6 +620,8 @@ class QaPolicy:
     skip_audit: bool = False
     max_fix_rounds: int = DEFAULT_MAX_FIX_ROUNDS
     enable_auto_escalation: bool = True
+    enable_quota_failover: bool = True
+    max_quota_failovers: int = DEFAULT_MAX_QUOTA_FAILOVERS
     max_duration_secs: int = 3600
     max_cost_usd: float = 25.0
 
@@ -633,11 +639,22 @@ class QaPolicy:
             )
         )
         max_rounds = max(1, min(20, max_rounds))
+        raw_max_failovers = data.get(
+            "maxQuotaFailovers",
+            data.get("max_quota_failovers", DEFAULT_MAX_QUOTA_FAILOVERS),
+        )
+        try:
+            max_failovers = int(raw_max_failovers)
+        except (TypeError, ValueError):
+            max_failovers = DEFAULT_MAX_QUOTA_FAILOVERS
+        max_failovers = max(0, min(MAX_QUOTA_FAILOVERS, max_failovers))
         return cls(
             risk_tier=tier,
             skip_audit=skip_audit,
             max_fix_rounds=max_rounds,
             enable_auto_escalation=bool(data.get("enableAutoEscalation", data.get("enable_auto_escalation", True))),
+            enable_quota_failover=bool(data.get("enableQuotaFailover", data.get("enable_quota_failover", True))),
+            max_quota_failovers=max_failovers,
             max_duration_secs=int(data.get("maxDurationSecs", data.get("max_duration_secs", 3600))),
             max_cost_usd=float(data.get("maxCostUsd", data.get("max_cost_usd", 25.0))),
         )
@@ -1198,6 +1215,8 @@ class UiVerifyPolicy:
                 explicit.add("dual_review")
             if any(key in data for key in ("cleanupRawCapture", "cleanup_raw_capture")):
                 explicit.add("cleanup_raw_capture")
+            if any(key in data for key in ("vlmTimeoutSecs", "vlm_timeout_secs")):
+                explicit.add("vlm_timeout_secs")
         if explicit:
             policy._explicit_fields = frozenset(explicit)
         return policy

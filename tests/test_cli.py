@@ -15,7 +15,7 @@ from hflow import cli, model_stack, selftest
 from hflow.contracts import (
     AuditVerdict, CloseoutResult, CONTROL_PLANE_COMMANDS, DeliveryResult, ExecutionSpec, EXIT_COMPAT_ERROR,
     EXIT_CONFLICT, EXIT_FAILED, EXIT_FORBIDDEN, EXIT_INVALID_INPUT, EXIT_OK, EXIT_TIMEOUT, FleetNode,
-    HFLOW_VERSION, SHORTCUT_MODES, WorkerIdentity,
+    HFLOW_VERSION, MAX_QUOTA_FAILOVERS, SHORTCUT_MODES, WorkerIdentity,
 )
 from hflow.executor import HerdrFleetWorkerExecutor
 from hflow.formations import WorkerTask
@@ -280,6 +280,40 @@ class CliTests(unittest.TestCase):
         self.assertEqual(spec.criteria, ["stable", "Keep the public API", "Docs updated"])
         restored = ExecutionSpec.from_dict(json.loads(json.dumps(spec.to_dict())))
         self.assertEqual((restored.risk_tier, restored.qa_policy.risk_tier), ("critical", "critical"))
+
+    def test_quota_failover_flags_apply_to_qa_policy(self):
+        with patch.object(cli, "FormationOrchestrator") as formation:
+            formation.return_value.execute.return_value = {"ok": True}
+            self.invoke(
+                "run", "--prompt", "实现功能", "--repo", str(self.workspace),
+                "--no-quota-failover", "--max-quota-failovers", "3",
+            )
+        spec = formation.call_args.args[0]
+        self.assertFalse(spec.qa_policy.enable_quota_failover)
+        self.assertEqual(spec.qa_policy.max_quota_failovers, 3)
+
+        with patch.object(cli, "FormationOrchestrator") as formation:
+            formation.return_value.execute.return_value = {"ok": True}
+            self.invoke(
+                "run", "--prompt", "实现功能", "--repo", str(self.workspace),
+                "--max-quota-failovers", str(MAX_QUOTA_FAILOVERS + 20),
+            )
+        self.assertTrue(formation.call_args.args[0].qa_policy.enable_quota_failover)
+        self.assertEqual(formation.call_args.args[0].qa_policy.max_quota_failovers, MAX_QUOTA_FAILOVERS)
+
+        with patch.object(cli, "FormationOrchestrator") as formation:
+            formation.return_value.execute.return_value = {"ok": True}
+            self.invoke(
+                "run", "--prompt", "实现功能", "--repo", str(self.workspace),
+                "--max-quota-failovers", "-4",
+            )
+        self.assertEqual(formation.call_args.args[0].qa_policy.max_quota_failovers, 0)
+
+    def test_wait_batch_accepts_no_auto_failover(self):
+        with patch.object(cli.v1_driver, "cmd_wait", return_value=0) as handler:
+            code, _, err = self.call("wait", "--batch", "b", "--no-auto-failover")
+        self.assertEqual(code, EXIT_OK, err)
+        self.assertTrue(handler.call_args.args[0].no_auto_failover)
 
     def test_rules_cli_list_match_show_check_and_init(self):
         home = self.rules_home()
@@ -970,6 +1004,428 @@ class ExecutorTests(unittest.TestCase):
             verdict = self.executor.run_audit(str(self.repo), "mock", depth="strict", subject_sha=self.base)
         self.assertFalse(verdict.passed)
         self.assertEqual(verdict.decision, "inconclusive")
+
+    def _herdr_handle(self):
+        task = self.task(self.repo)
+        return {
+            "task": task,
+            "identity": self.executor._identity(task),
+            "branch": "",
+            "work_dir": str(self.repo),
+            "remote": False,
+            "tid": "tid-quota",
+            "batch_dir": self.root,
+            "name": "job",
+            "round": 1,
+        }
+
+    def test_herdr_quota_exhausted_propagates_and_records_incident(self):
+        handle = self._herdr_handle()
+        with patch.object(cli.v1_driver, "wait_single_worker", return_value=(
+            "QUOTA_EXHAUSTED", {"quota_error": "weekly limit reached"},
+        )), patch.object(self.executor, "_archive_worker_log", return_value="") as archive:
+            result = self.executor.wait_worker(handle)
+        archive.assert_called_once()
+        self.assertFalse(result["ok"])
+        self.assertEqual(result["status"], "QUOTA_EXHAUSTED")
+        self.assertEqual(result["failure_domain"], "quota_exhausted")
+        self.assertEqual(result["error"], "QUOTA_EXHAUSTED: weekly limit reached")
+        incidents = self.ledger.list_incidents()
+        self.assertEqual(incidents[0]["category"], "auth_or_quota")
+        self.assertIn("hflow models show", incidents[0]["resolution_hint"])
+        self.assertIn("Automatic failover", incidents[0]["resolution_hint"])
+
+    def test_herdr_error_log_tail_promotes_quota_exhausted(self):
+        log_path = self.root / "worker.log"
+        log_path.write_text("working\nYou exceeded your current quota\n", encoding="utf-8")
+        handle = self._herdr_handle()
+        with patch.object(cli.v1_driver, "wait_single_worker", return_value=("ERROR", {})), \
+                patch.object(self.executor, "_archive_worker_log", return_value=str(log_path)):
+            result = self.executor.wait_worker(handle)
+        self.assertEqual(result["status"], "QUOTA_EXHAUSTED")
+        self.assertEqual(result["failure_domain"], "quota_exhausted")
+        self.assertIn("exceeded your current quota", result["error"])
+        self.assertEqual(result["log_path"], str(log_path))
+
+    def test_headless_quota_exhausted_on_failure_and_empty_stdout(self):
+        failed = [
+            sys.executable, "-c",
+            "import sys; sys.stderr.write('insufficient_quota\\n'); sys.exit(1)",
+        ]
+        empty_ok = [
+            sys.executable, "-c",
+            "import sys; sys.stderr.write('credit balance is too low\\n')",
+        ]
+        with patch.dict(os.environ), patch.object(self.executor.resources, "build_headless_cmd", return_value=failed):
+            os.environ.pop("HC_TERMINAL_ID", None)
+            failed_result = self.executor.wait_worker(self.executor.spawn_worker(self.task(self.repo, readonly=True)))
+        self.assertFalse(failed_result["ok"])
+        self.assertEqual(failed_result["status"], "QUOTA_EXHAUSTED")
+        self.assertEqual(failed_result["failure_domain"], "quota_exhausted")
+        self.assertIn("insufficient_quota", failed_result["error"])
+
+        with patch.dict(os.environ), patch.object(self.executor.resources, "build_headless_cmd", return_value=empty_ok):
+            os.environ.pop("HC_TERMINAL_ID", None)
+            empty_result = self.executor.wait_worker(
+                self.executor.spawn_worker(self.task(self.repo, readonly=True, name="job-empty", attempt_id="a-empty")),
+            )
+        self.assertFalse(empty_result["ok"])
+        self.assertEqual(empty_result["status"], "QUOTA_EXHAUSTED")
+        self.assertEqual(empty_result["failure_domain"], "quota_exhausted")
+        hints = [item["resolution_hint"] for item in self.ledger.list_incidents()]
+        self.assertTrue(any("Automatic failover" in hint for hint in hints))
+
+    def test_remote_quota_exhausted_reads_real_log_and_salvages_partial_work(self):
+        from hflow.fleet import RemoteTmuxExecutor
+
+        remote_home = self.root / "remote-home"
+        remote_home.mkdir()
+        bare = self.root / "remote-bare.git"
+        subprocess.run(["git", "init", "--bare", str(bare)], check=True, capture_output=True)
+        # Seed bare repo with base commit and create a local task worktree + remote checkout.
+        local_wt = self.executor.create_worktree(str(self.repo), "hf-remote-q", source_dir=str(self.repo), base_sha=self.base)
+        subprocess.run(["git", "-C", str(self.repo), "push", str(bare), f"{self.base}:refs/heads/opc/ns/base"], check=True, capture_output=True)
+        remote_wt = remote_home / "wt"
+        subprocess.run(["git", "clone", str(bare), str(remote_wt)], check=True, capture_output=True)
+        subprocess.run(["git", "-C", str(remote_wt), "checkout", "-b", "opc/ns/worker", self.base], check=True, capture_output=True)
+
+        fake_tmux = remote_home / "tmux"
+        fake_tmux.write_text(
+            "#!/bin/sh\n"
+            'case "$1" in\n'
+            '  new-session)\n'
+            '    cd "$6" || exit 1\n'
+            '    shift 6\n'
+            '    "$@"\n'
+            '    exit 0;;\n'
+            '  has-session) exit 1;;\n'
+            'esac\n',
+            encoding="utf-8",
+        )
+        fake_tmux.chmod(0o755)
+
+        def fake_ssh(argv, timeout):
+            return subprocess.run(
+                ["/bin/sh", "-c", argv[-1]],
+                cwd=remote_home,
+                env={**os.environ, "HOME": str(remote_home), "PATH": f"{remote_home}{os.pathsep}{os.environ['PATH']}"},
+                text=True,
+                capture_output=True,
+                timeout=timeout,
+            )
+
+        self.executor.remote_tmux = RemoteTmuxExecutor(run_cmd=fake_ssh)
+        task = self.task(Path(local_wt), branch="hf-remote-q", name="remote-job")
+        identity = self.executor._identity(task)
+        launch = self.executor.remote_tmux.spawn(
+            "remote",
+            "hf-q",
+            str(remote_wt),
+            "printf 'salvaged work\\n' > wip.txt; printf 'RESOURCE_EXHAUSTED for billing@example.com\\n' >&2; exit 1",
+            f"{remote_wt}/ready",
+            attempt_id=identity.attempt_id,
+        )
+        self.assertTrue(launch["ok"], launch)
+        handle = {
+            "host": "remote",
+            "session_name": "hf-q",
+            "ready_file": launch["ready_file"],
+            "identity": identity,
+            "task": task,
+            "work_dir": local_wt,
+            "branch": "hf-remote-q",
+            "remote_work_dir": str(remote_wt),
+            "remote_clone_url": str(bare),
+            "remote_url": str(bare),
+            "remote_branch": "opc/ns/worker",
+            "remote_base_sha": self.base,
+        }
+        details = self.executor._wait_remote(handle, 5)
+        self.assertFalse(details["ok"])
+        self.assertEqual(details["status"], "QUOTA_EXHAUSTED")
+        self.assertEqual(details["failure_domain"], "quota_exhausted")
+        self.assertIn("RESOURCE_EXHAUSTED", details["error"])
+        self.assertNotIn("billing@example.com", details["error"])
+        self.assertIn("<REDACTED_EMAIL>", details["error"])
+        # Partial remote work was salvaged into the local task worktree before cleanup.
+        self.assertTrue(details.get("salvaged_sha"))
+        self.assertEqual((Path(local_wt) / "wip.txt").read_text(encoding="utf-8"), "salvaged work\n")
+
+    def test_spawn_herdr_temp_dir_is_atomically_protected_from_concurrent_cleanup(self):
+        task = self.task(self.repo, readonly=True, name="race-dir")
+        handle = {
+            "task": task,
+            "identity": self.executor._identity(task),
+            "branch": None,
+            "work_dir": str(self.repo),
+            "round": 1,
+            "host": "local",
+            "remote": False,
+            "ok": True,
+        }
+        with self.executor._lock:
+            self.executor._workers.append(handle)
+        batch_dir = self.executor._temp_dir(handle=handle)
+        self.assertEqual(handle.get("batch_dir"), batch_dir)
+        # Immediate cleanup sweep from another worker must NOT delete the tracked batch_dir.
+        self.executor._cleanup_temp_dirs()
+        self.assertTrue(batch_dir.is_dir())
+
+        # During teardown, the handle stays tracked so a concurrent sweep cannot delete batch_dir mid-stop.
+        observed_during_teardown: list[bool] = []
+
+        def fake_close(_group, _handle):
+            self.executor._cleanup_temp_dirs()
+            observed_during_teardown.append(batch_dir.is_dir())
+            return True
+
+        handle["tid"] = "t-live"
+        with patch("hflow.v1_driver.close_worker_window_and_terminal", side_effect=fake_close), \
+                patch.object(self.executor, "_archive_worker_log", return_value=""):
+            res = self.executor.cleanup_worker(handle)
+        self.assertTrue(res["ok"], res)
+        self.assertEqual(observed_during_teardown, [True])
+        self.assertFalse(batch_dir.exists())
+
+    def test_cleanup_worker_reports_failure_when_herdr_or_remote_kill_fails(self):
+        task = self.task(self.repo, readonly=True, name="stuck-herdr")
+        handle = {
+            "task": task, "identity": self.executor._identity(task), "branch": None,
+            "work_dir": str(self.repo), "round": 1, "host": "local", "remote": False, "tid": "t-stuck",
+        }
+        batch_dir = self.executor._temp_dir(handle=handle)
+        with self.executor._lock:
+            self.executor._workers.append(handle)
+        with patch("hflow.v1_driver.close_worker_window_and_terminal", return_value=False), \
+                patch.object(self.executor, "_archive_worker_log", return_value=""):
+            res = self.executor.cleanup_worker(handle)
+        self.assertFalse(res["ok"])
+        self.assertIn(handle, self.executor._workers)
+        self.assertTrue(batch_dir.is_dir())
+
+        remote_handle = {
+            "task": task, "identity": self.executor._identity(task), "branch": None,
+            "work_dir": str(self.repo), "round": 1, "host": "worker-1", "remote": True,
+            "remote_namespace": "ns-stuck", "remote_slug": "repo", "remote_url": "ssh://hub/repo.git",
+            "base_branch": "opc/ns/base", "session_name": "hf-stuck",
+        }
+        with self.executor._lock:
+            self.executor._workers.append(remote_handle)
+        with patch.object(self.executor.remote_tmux, "kill", return_value=False):
+            rem_res = self.executor.cleanup_worker(remote_handle)
+        self.assertFalse(rem_res["ok"])
+        self.assertIn(remote_handle, self.executor._workers)
+
+    def test_herdr_failed_startup_archive_respects_16_line_activity_guard(self):
+        task = self.task(self.repo, readonly=True, name="active-screen")
+        log_file = self.root / "active.log"
+        log_file.write_text(
+            "\n".join([
+                "You've reached your monthly usage limit",
+                "⠙ Thinking through edits...",
+                *[f"status line {idx}" for idx in range(12)],
+            ]),
+            encoding="utf-8",
+        )
+        handle = {
+            "task": task, "identity": self.executor._identity(task), "branch": None,
+            "work_dir": str(self.repo), "round": 1, "host": "local", "remote": False,
+            "tid": "t-active", "batch_dir": self.root,
+        }
+        with patch("hflow.v1_driver.wait_single_worker", return_value=("FAILED_STARTUP", {})), \
+                patch.object(self.executor, "_archive_worker_log", return_value=str(log_file)):
+            res = self.executor.wait_worker(handle)
+        self.assertEqual(res["status"], "FAILED_STARTUP")
+        self.assertNotEqual(res.get("failure_domain"), "quota_exhausted")
+
+    def test_remote_live_quota_stall_and_zero_exit_and_dirty_local_salvage(self):
+        from hflow.fleet import RemoteTmuxExecutor
+        from hflow import memory as memory_ops
+
+        # 1. Live remote tmux stall on quota prompt detects QUOTA_EXHAUSTED (2 hits) instead of TIMEOUT.
+        task = self.task(self.repo, readonly=True, name="live-remote-stall")
+        handle = {
+            "host": "remote", "session_name": "hf-stall", "ready_file": "/tmp/done-x.json",
+            "identity": self.executor._identity(task), "task": task,
+        }
+        clock = {"t": 100.0}
+
+        def fake_mono():
+            return clock["t"]
+
+        def fake_sleep(dt):
+            clock["t"] += max(1.6, dt)
+
+        with patch.object(self.executor.remote_tmux, "poll", return_value={"status": "running", "ok": None}), \
+                patch.object(self.executor.remote_tmux, "tail", return_value="APIError: credit balance is too low\n"), \
+                patch.object(self.executor.remote_tmux, "kill", return_value=True) as kill_mock, \
+                patch("hflow.executor.time.monotonic", side_effect=fake_mono), \
+                patch("hflow.executor.time.sleep", side_effect=fake_sleep):
+            res_live = self.executor._wait_remote(handle, 10)
+        self.assertEqual(res_live["status"], "QUOTA_EXHAUSTED")
+        kill_mock.assert_called_once()
+
+        # 2. Zero-exit remote completion with quota error in log (readonly) promotes to QUOTA_EXHAUSTED.
+        handle_ro = {
+            "host": "remote", "session_name": "hf-ro", "ready_file": "/tmp/done-ro.json",
+            "identity": self.executor._identity(task), "task": task,
+        }
+        with patch.object(self.executor.remote_tmux, "poll", return_value={"status": "completed", "ok": True}), \
+                patch.object(self.executor.remote_tmux, "read_log", return_value="You exceeded your current quota\n"):
+            res_ro = self.executor._wait_remote(handle_ro, 5)
+        self.assertEqual(res_ro["status"], "QUOTA_EXHAUSTED")
+
+        # 3. Salvage succeeds even when local worktree has dirty edits already captured in remote_base_sha.
+        remote_home = self.root / "remote-dirty-home"
+        remote_home.mkdir()
+        bare = self.root / "remote-dirty-bare.git"
+        subprocess.run(["git", "init", "--bare", str(bare)], check=True, capture_output=True)
+        local_wt = self.executor.create_worktree(str(self.repo), "hf-dirty-salvage", source_dir=str(self.repo), base_sha=self.base)
+        (Path(local_wt) / "local-wip.txt").write_text("from local\n", encoding="utf-8")
+        snap_sha = memory_ops.freeze_git_snapshot(str(self.repo), local_wt)
+        subprocess.run(["git", "-C", str(self.repo), "push", str(bare), f"{snap_sha}:refs/heads/opc/ns2/base"], check=True, capture_output=True)
+        remote_wt = remote_home / "wt"
+        subprocess.run(["git", "clone", str(bare), str(remote_wt)], check=True, capture_output=True)
+        subprocess.run(["git", "-C", str(remote_wt), "checkout", "-b", "opc/ns2/worker", snap_sha], check=True, capture_output=True)
+
+        fake_tmux = remote_home / "tmux"
+        fake_tmux.write_text(
+            "#!/bin/sh\ncase \"$1\" in\n  new-session) cd \"$6\" || exit 1; shift 6; \"$@\"; exit 0;;\n  has-session) exit 1;;\nesac\n",
+            encoding="utf-8",
+        )
+        fake_tmux.chmod(0o755)
+        self.executor.remote_tmux = RemoteTmuxExecutor(
+            run_cmd=lambda argv, timeout: subprocess.run(
+                ["/bin/sh", "-c", argv[-1]], cwd=remote_home,
+                env={**os.environ, "HOME": str(remote_home), "PATH": f"{remote_home}{os.pathsep}{os.environ['PATH']}"},
+                text=True, capture_output=True, timeout=timeout,
+            ),
+        )
+        dirty_task = self.task(Path(local_wt), branch="hf-dirty-salvage", name="dirty-salvage")
+        ident = self.executor._identity(dirty_task)
+        launch = self.executor.remote_tmux.spawn(
+            "remote", "hf-ds", str(remote_wt),
+            "printf 'from remote\\n' > remote-wip.txt; printf 'credit balance is too low\\n' >&2; exit 1",
+            f"{remote_wt}/ready", attempt_id=ident.attempt_id,
+        )
+        self.assertTrue(launch["ok"], launch)
+        dirty_handle = {
+            "host": "remote", "session_name": "hf-ds", "ready_file": launch["ready_file"],
+            "identity": ident, "task": dirty_task, "work_dir": local_wt, "branch": "hf-dirty-salvage",
+            "remote_work_dir": str(remote_wt), "remote_clone_url": str(bare),
+            "remote_url": str(bare), "remote_branch": "opc/ns2/worker", "remote_base_sha": snap_sha,
+        }
+        res_dirty = self.executor._wait_remote(dirty_handle, 5)
+        self.assertEqual(res_dirty["status"], "QUOTA_EXHAUSTED")
+        self.assertTrue(res_dirty.get("salvaged_sha"))
+        self.assertEqual((Path(local_wt) / "local-wip.txt").read_text(encoding="utf-8"), "from local\n")
+        self.assertEqual((Path(local_wt) / "remote-wip.txt").read_text(encoding="utf-8"), "from remote\n")
+
+    def test_headless_worker_quota_stall_promotes_without_timeout_loss(self):
+        stalled_cmd = [
+            sys.executable, "-c",
+            "import sys, time; sys.stderr.write('You exceeded your current quota\\n'); sys.stderr.flush(); time.sleep(30)",
+        ]
+        with patch.dict(os.environ), patch.object(self.executor.resources, "build_headless_cmd", return_value=stalled_cmd):
+            os.environ.pop("HC_TERMINAL_ID", None)
+            handle = self.executor.spawn_worker(self.task(self.repo, readonly=True, name="stalled-headless"))
+            res = self.executor.wait_worker(handle)
+        self.assertFalse(res["ok"])
+        self.assertEqual(res["status"], "QUOTA_EXHAUSTED")
+        self.assertEqual(res["failure_domain"], "quota_exhausted")
+        self.assertIn("exceeded your current quota", res["error"])
+
+    def test_bulk_cleanup_waits_for_spawning_and_second_cleanup_waits_for_in_progress(self):
+        import threading
+        import time
+
+        # 1. Second concurrent cleanup_worker waits until the first finishes and does NOT report ok=True early.
+        task = self.task(self.repo, readonly=True, name="dup-clean")
+        handle = {
+            "task": task, "identity": self.executor._identity(task), "branch": None,
+            "work_dir": str(self.repo), "round": 1, "host": "local", "remote": False, "tid": "t-dup",
+        }
+        with self.executor._state_cv:
+            self.executor._workers.append(handle)
+        entered = threading.Event()
+        release = threading.Event()
+
+        def slow_close(_group, _handle):
+            entered.set()
+            release.wait(5)
+            return False
+
+        results: list[dict] = []
+        with patch("hflow.v1_driver.close_worker_window_and_terminal", side_effect=slow_close), \
+                patch.object(self.executor, "_archive_worker_log", return_value=""):
+            t1 = threading.Thread(target=lambda: results.append(self.executor.cleanup_worker(handle)))
+            t1.start()
+            self.assertTrue(entered.wait(3))
+            t2 = threading.Thread(target=lambda: results.append(self.executor.cleanup_worker(handle)))
+            t2.start()
+            time.sleep(0.05)
+            # Second cleanup must still be waiting while first is in progress!
+            self.assertTrue(t2.is_alive())
+            release.set()
+            t1.join(5)
+            t2.join(5)
+        self.assertEqual(len(results), 2)
+        self.assertFalse(results[0]["ok"])
+        self.assertFalse(results[1]["ok"])
+
+        # 2. Remote salvage retry occurs during cleanup_worker when initial live-stall kill failed.
+        rem_handle = {
+            "task": self.task(self.repo, branch="hf-retry-salvage", name="rem-retry"),
+            "identity": self.executor._identity(task), "branch": "hf-retry-salvage",
+            "work_dir": str(self.repo), "round": 1, "host": "worker-1", "remote": True,
+            "remote_namespace": "ns-retry", "remote_slug": "repo", "remote_url": "ssh://hub/repo.git",
+            "base_branch": "opc/ns/base", "session_name": "hf-retry", "_salvage_pending": True,
+        }
+        with self.executor._state_cv:
+            self.executor._workers.append(rem_handle)
+        order: list[str] = []
+        with patch.object(self.executor.remote_tmux, "kill", side_effect=lambda *_: (order.append("kill") or True)), \
+                patch.object(self.executor, "_salvage_remote_partial_work", side_effect=lambda *_: (order.append("salvage") or "sha123")), \
+                patch.object(self.executor.git_hub, "cleanup_task_branches", side_effect=lambda *_: (order.append("rm_remote") or {"ok": True, "errors": []})):
+            rem_res = self.executor.cleanup_worker(rem_handle)
+        self.assertTrue(rem_res["ok"], rem_res)
+        self.assertEqual(order, ["kill", "salvage", "rm_remote"])
+
+    def test_audit_quota_exhausted_returns_inconclusive_domain(self):
+        command = [
+            sys.executable, "-c",
+            "import sys; sys.stderr.write('You exceeded your current quota\\n'); sys.exit(1)",
+        ]
+        with patch.object(self.executor.resources, "build_headless_cmd", return_value=command):
+            verdict = self.executor.run_audit(str(self.repo), "mock", depth="normal", subject_sha=self.base)
+        self.assertIsInstance(verdict, dict)
+        self.assertFalse(verdict["passed"])
+        self.assertEqual(verdict["decision"], "inconclusive")
+        self.assertEqual(verdict["failure_domain"], "quota_exhausted")
+        self.assertIn("QUOTA_EXHAUSTED:", verdict["summary"])
+        self.assertEqual(self.ledger.list_incidents()[0]["category"], "auth_or_quota")
+
+    def test_audit_zero_exit_valid_verdict_quoting_quota_error_is_not_discarded(self):
+        payload = json.dumps({
+            "passed": False,
+            "decision": False,
+            "summary": "Quota detection missed insufficient_quota edge case",
+            "defects": ["You exceeded your current quota was misclassified"],
+            "evidence_refs": ["src/hflow/resources.py:144"],
+        })
+        command = [sys.executable, "-c", f"print({payload!r})"]
+        with patch.object(self.executor.resources, "build_headless_cmd", return_value=command):
+            verdict = self.executor.run_audit(str(self.repo), "mock", depth="normal", subject_sha=self.base)
+        self.assertEqual(verdict.decision, "fail")
+        self.assertFalse(verdict.passed)
+        self.assertIn("insufficient_quota", verdict.summary)
+
+        # Zero exit with unparseable quota error text STILL triggers QUOTA_EXHAUSTED.
+        bad_zero = [sys.executable, "-c", "print('You exceeded your current quota')"]
+        with patch.object(self.executor.resources, "build_headless_cmd", return_value=bad_zero):
+            quota_verdict = self.executor.run_audit(str(self.repo), "mock", depth="normal", subject_sha=self.base)
+        self.assertIsInstance(quota_verdict, dict)
+        self.assertEqual(quota_verdict["failure_domain"], "quota_exhausted")
 
     def test_invalid_worktree_fails_and_checkpoint_write_round_trips(self):
         with self.assertRaises(RuntimeError):

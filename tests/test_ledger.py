@@ -323,6 +323,56 @@ ledger.reserve_quota('shared-bucket', worker, max_concurrent=2)
         with patch("hflow.ledger.time.time", return_value=now + 61):
             self.assertEqual(self.ledger.list_active_claims(), [sibling])
 
+    def test_claim_auto_reaps_completed_and_dead_terminal_orphans(self):
+        now = time.time()
+        # 1. Cross-run claim whose owning run is cleanly completed is auto-reaped by acquire_claim.
+        completed_run = self.ledger.create_run(replace(self.spec, request_id=None))["run_id"]
+        self.ledger.register_attempt(completed_run, "t1", "att-done", runner="agy", status="completed")
+        self.ledger.update_run_status(completed_run, "completed")
+        self.ledger.acquire_claim(WriteClaim("c-done", completed_run, "t1", "att-done", "/ws", ["src/a.py"], now + 3600))
+
+        fresh_run = self.ledger.create_run(replace(self.spec, request_id=None))["run_id"]
+        fresh_claim = WriteClaim("c-fresh", fresh_run, "t2", "att-fresh", "/ws", ["src/a.py"], now + 3600)
+        self.assertEqual(self.ledger.acquire_claim(fresh_claim), fresh_claim)
+        self.assertEqual([c.claim_id for c in self.ledger.list_active_claims(workspace="/ws")], ["c-fresh"])
+        self.ledger.release_claim("c-fresh")
+
+        # 2. Crashed running run with a dead local Herdr terminal is reaped via reap_orphaned_claims,
+        #    while live terminals, remote hosts, same-run claims, and no-tid failed claims stay protected.
+        dead_run = self.ledger.create_run(replace(self.spec, request_id=None))["run_id"]
+        self.ledger.update_run_status(dead_run, "running")
+        self.ledger.register_attempt(dead_run, "t-dead", "att-dead", runner="agy", terminal_id="t9dead", status="running")
+        self.ledger.acquire_claim(WriteClaim("c-dead", dead_run, "t-dead", "att-dead", "/ws", ["src/dead.py"], now + 3600))
+
+        live_run = self.ledger.create_run(replace(self.spec, request_id=None))["run_id"]
+        self.ledger.update_run_status(live_run, "running")
+        self.ledger.register_attempt(live_run, "t-live", "att-live", runner="agy", terminal_id="t9live", status="running")
+        self.ledger.acquire_claim(WriteClaim("c-live", live_run, "t-live", "att-live", "/ws", ["src/live.py"], now + 3600))
+
+        remote_run = self.ledger.create_run(replace(self.spec, request_id=None))["run_id"]
+        self.ledger.update_run_status(remote_run, "running")
+        self.ledger.register_attempt(remote_run, "t-rem", "att-rem", runner="codex", host="node-1", terminal_id="t9rem", status="running")
+        self.ledger.acquire_claim(WriteClaim("c-rem", remote_run, "t-rem", "att-rem", "/ws", ["src/rem.py"], now + 3600))
+
+        teardown_fail_run = self.ledger.create_run(replace(self.spec, request_id=None))["run_id"]
+        self.ledger.update_run_status(teardown_fail_run, "failed")
+        self.ledger.register_attempt(teardown_fail_run, "t-td", "att-td", runner="codex", terminal_id="", status="failed")
+        self.ledger.acquire_claim(WriteClaim("c-td", teardown_fail_run, "t-td", "att-td", "/ws", ["src/td.py"], now + 3600))
+
+        gone = {"t9dead", "t9rem"}
+        # Same run is never reaped
+        self.assertEqual(
+            self.ledger.reap_orphaned_claims("/ws", ["src/dead.py"], exclude_run_id=dead_run, is_terminal_gone=gone.__contains__),
+            [],
+        )
+        # Different run reaps ONLY c-dead (c-live is live, c-rem is remote, c-td has no terminal_id)
+        reaped = self.ledger.reap_orphaned_claims(
+            "/ws", [], exclude_run_id=fresh_run, is_terminal_gone=gone.__contains__,
+        )
+        self.assertEqual(reaped, ["c-dead"])
+        remaining = {c.claim_id for c in self.ledger.list_active_claims(workspace="/ws")}
+        self.assertEqual(remaining, {"c-live", "c-rem", "c-td"})
+
     def test_briefing_and_note_persist_artifacts_and_rows(self):
         briefing = Briefing(self.run_id, "build", "attempt", "lead", "decompose", "base", "HEAD", "Ship it")
         path = self.ledger.save_briefing(briefing)

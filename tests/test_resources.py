@@ -123,8 +123,15 @@ class RunnerProfilesAndCommandsTests(ResourceTestCase):
         self.assertEqual(cmd[cmd.index("--permission-mode") + 1], "plan")
         self.assertEqual(cmd[cmd.index("--model") + 1], "sonnet")
         self.assertNotIn("--dangerously-skip-permissions", cmd)
+        cmd = self.resources.build_headless_cmd("agy:gemini-4-carbon-low", "Inspect", readonly=True)
+        self.assertEqual(cmd[0], "agy")
+        self.assertEqual(cmd[cmd.index("--mode") + 1], "plan")
+        self.assertIn("--sandbox", cmd)
+        self.assertEqual(cmd[cmd.index("--model") + 1], "gemini-4-carbon-low")
+        self.assertIn("--print=Inspect", cmd)
+        self.assertNotIn("--dangerously-skip-permissions", cmd)
         with self.assertRaises(ValueError):
-            self.resources.build_headless_cmd("agy", "Inspect", readonly=True)
+            self.resources.build_headless_cmd("grok", "Inspect", readonly=True)
 
     def test_cursor_legacy_and_unified_commands(self):
         legacy = self.resources.build_headless_cmd("cursor-mid", "Inspect")
@@ -272,14 +279,14 @@ class RunnerHealthTests(ResourceTestCase):
         self.assertIn("Executable not found: agy", result.reason)
         with patch("hflow.resources.shutil.which", return_value="/bin/agy"), \
                 patch("hflow.resources.subprocess.run", return_value=subprocess.CompletedProcess(
-                    [], 0, b"--print-timeout --dangerously-skip-permissions --model",
+                    [], 0, b"--print-timeout --dangerously-skip-permissions --mode --sandbox --model",
                 )):
             result = self.resources.probe_runner_health("agy", force=True)
         self.assertEqual(result.failure_domain, "cli_compat")
         self.assertIn("missing --print", result.reason)
 
     def test_healthy_agy_warns_only_without_explicit_model(self):
-        text = b"--print --dangerously-skip-permissions --model"
+        text = b"--print --dangerously-skip-permissions --mode --sandbox --model"
         with patch("hflow.resources.shutil.which", return_value="/bin/agy"), \
                 patch("hflow.resources.subprocess.run", return_value=subprocess.CompletedProcess([], 0, text)):
             result = self.resources.probe_runner_health("agy")
@@ -288,6 +295,14 @@ class RunnerHealthTests(ResourceTestCase):
             self.assertEqual(self.resources.probe_runner_health("agy:gemini-pro").reason, "")
             os.environ["HFLOW_AGY_MODEL"] = "gemini-pro"
             self.assertEqual(self.resources.probe_runner_health("agy", force=True).reason, "")
+        with patch("hflow.resources.shutil.which", return_value="/bin/agy"), \
+                patch("hflow.resources.subprocess.run", return_value=subprocess.CompletedProcess(
+                    [], 0, b"--print --dangerously-skip-permissions --model",
+                )):
+            missing_ro = self.resources.probe_runner_health("agy", force=True)
+            self.assertEqual(missing_ro.failure_domain, "cli_compat")
+            self.assertIn("--mode", missing_ro.reason)
+            self.assertIn("--sandbox", missing_ro.reason)
 
     def test_cursor_flags_and_model_listing_for_both_modes(self):
         for unified, flags in [
@@ -355,11 +370,11 @@ class RunnerSelectionTests(ResourceTestCase):
         ))
 
     def test_filters_readonly_family_and_empty_candidates(self):
-        self.seed_healthy("codex", "agy", "claude")
+        self.seed_healthy("codex", "agy", "grok", "claude")
         result = self.resources.healthy_runners(
-            ["codex", "agy", "claude"], require_readonly=True, exclude_families={"claude"},
+            ["codex", "agy", "grok", "claude"], require_readonly=True, exclude_families={"claude"},
         )
-        self.assertEqual([p.id for p in result], ["codex"])
+        self.assertEqual([p.id for p in result], ["codex", "agy"])
         self.assertEqual(self.resources.healthy_runners([]), [])
 
     def test_remote_cli_admission_without_local_binary_and_by_host(self):
@@ -655,3 +670,115 @@ class AdaptiveStackAndTelemetryWiringTests(ResourceTestCase):
                 self.resources.build_headless_cmd(blocked, "ping")
             with self.assertRaises(SystemExit):
                 v1_driver.normalize_runner(blocked)
+
+    def test_detect_quota_exhausted_across_clis_and_avoids_warnings(self):
+        from hflow.resources import detect_quota_exhausted, is_model_capacity_error, is_quota_exhausted
+
+        exhausted_samples = [
+            "Error: You've hit your usage limit. Try again later.",
+            "Claude usage limit reached. Resets at 18:00.",
+            "5-hour limit reached — upgrade your plan to continue",
+            "weekly limit: 0% left",
+            "Error 402 Payment Required: insufficient credits",
+            "APIError: credit balance is too low",
+            "openai.RateLimitError: insufficient_quota — You exceeded your current quota",
+            "RESOURCE_EXHAUSTED: daily quota exhausted",
+            "You have exhausted your capacity on this model.",
+            "Cursor: You've reached your monthly usage limit",
+            "Out of fast requests for this billing cycle",
+            "请求失败：当前账号额度已用完，请更换模型或升级套餐",
+            "账户余额不足，无法继续调用",
+        ]
+        for sample in exhausted_samples:
+            with self.subTest(exhausted=sample):
+                self.assertIsNotNone(detect_quota_exhausted(sample))
+                self.assertTrue(is_quota_exhausted(sample))
+
+        self.assertTrue(is_model_capacity_error("You have exhausted your capacity on this model."))
+        self.assertFalse(is_model_capacity_error("credit balance is too low"))
+
+        non_exhausted_samples = [
+            "⚠ weekly limit: only 3% left · resets at 15:38 on 10 Dec · /status",
+            "Monthly limit: 15% remaining",
+            "Warning: 3% remains — upgrade your plan to continue",
+            "3 % remains — upgrade your plan to continue",
+            "Only 3% of your quota remains. Upgrade your plan to continue.",
+            "Only 3% remains\nUpgrade your plan to continue",
+            "```text\nopenai.RateLimitError: insufficient_quota — You exceeded your current quota\n```",
+            "````md\n```\nYou exceeded your current quota\n````",
+            "You exceeded your current quota\n```\nmore text\n````",
+            "```\ninner\n```\nYou exceeded your current quota\n````",
+            "openai.RateLimitError: insufficient_quota — You exceeded your current quota\n```\nAll done.",
+            "~~~\nError 402 Payment Required: insufficient credits\n~~~",
+            "diff --git a/foo.py b/foo.py\n@@ -1,3 +1,3 @@\n You exceeded your current quota\n-old\n+new",
+            "- old line\n insufficient_quota\n+ new line",
+            "- old line\n unchanged context 1\n You exceeded your current quota\n unchanged context 2\n+ new line",
+            "-    old_call()\n    You exceeded your current quota\n    next_call()",
+            "+ credit balance is too low",
+            '    r"insufficient_quota",',
+            "All 477 tests passed.",
+            "HTTP 429 Too Many Requests",
+        ]
+        for sample in non_exhausted_samples:
+            with self.subTest(safe=sample):
+                self.assertIsNone(detect_quota_exhausted(sample))
+        self.assertIsNotNone(detect_quota_exhausted("0% remains — upgrade your plan to continue"))
+        self.assertIsNotNone(detect_quota_exhausted("HTTP 429 Too Many Requests", include_rate_limit=True))
+
+    def test_quota_exhausted_failure_domain_and_failover_ranking(self):
+        from hflow.contracts import QaPolicy
+        from hflow.resources import rank_failover_candidates
+
+        policy = QaPolicy.from_dict({"enableQuotaFailover": False, "maxQuotaFailovers": 99})
+        self.assertFalse(policy.enable_quota_failover)
+        self.assertEqual(policy.max_quota_failovers, 8)
+        default_policy = QaPolicy.from_dict({})
+        self.assertTrue(default_policy.enable_quota_failover)
+        self.assertEqual(default_policy.max_quota_failovers, 2)
+
+        with patch("hflow.resources.time.time", return_value=20_000):
+            health = self.resources.record_runtime_failure(
+                "cursor-mid", "You've reached your monthly usage limit", host_id="local",
+            )
+            self.assertEqual(health.failure_domain, "quota_exhausted")
+            self.assertEqual(health.status, "blocked")
+            self.assertEqual(health.retry_after, 21_800)
+            self.assertFalse(health.is_usable())
+
+        # cursor-mid shares 'cursor' bucket with cursor-sonnet/cursor-high/cursor-low;
+        # failover should prefer another quota bucket (grok in same 'mid' tier first, then high/low other buckets)
+        # before falling back to same-bucket cursor slots.
+        ranked = rank_failover_candidates(
+            "cursor-mid",
+            ["cursor-sonnet", "cursor-high", "grok", "codex", "omp"],
+        )
+        self.assertEqual(ranked[0], "grok")
+        self.assertEqual(ranked[:3], ["grok", "codex", "omp"])
+        self.assertEqual(ranked[3:], ["cursor-sonnet", "cursor-high"])
+
+        # Same-tier cross-bucket preference for high tier: codex -> claude / agy before mid/low
+        ranked_high = rank_failover_candidates(
+            "codex",
+            ["grok", "claude", "agy", "omp"],
+            exclude_families={"claude"},
+        )
+        self.assertEqual(ranked_high[0], "agy")
+        self.assertNotIn("claude", ranked_high)
+
+        # Disallowing same-bucket fallback drops sibling cursor slots completely
+        strict_ranked = rank_failover_candidates(
+            "cursor-mid",
+            ["cursor-sonnet", "cursor-low"],
+            allow_same_bucket_fallback=False,
+        )
+        self.assertEqual(strict_ranked, [])
+
+        # Strict cross-family failover rejects unknown/mock families
+        known_only = rank_failover_candidates(
+            "codex",
+            ["mystery-runner", "mock", "agy"],
+            exclude_families={"openai"},
+            require_known_family=True,
+        )
+        self.assertEqual(known_only, ["agy"])
+

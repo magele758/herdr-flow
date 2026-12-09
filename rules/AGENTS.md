@@ -4,7 +4,7 @@
 
 ## Worker（`HFLOW_WORKER=1`）
 
-只做已分配的 Feature；可按简报使用宿主原生 subagent，但不得递归派发 Herdr Flow。只在简报要求时使用下列数据面；简报另有禁令时从严。自动绑定自身 `HFLOW_RUN_ID` / `HFLOW_TASK_ID` / `HFLOW_ATTEMPT_ID`，严禁伪造身份或跨 run 操作；绑定缺失就停下并报告主控。
+只做已分配的 Feature；遇到跨文件调研、多模块实现或实现+测试并行时，按简报主动启用宿主原生多 Agent / subagent 并行提效，但不得递归派发 Herdr Flow。只在简报要求时使用下列数据面；简报另有禁令时从严。自动绑定自身 `HFLOW_RUN_ID` / `HFLOW_TASK_ID` / `HFLOW_ATTEMPT_ID`，严禁伪造身份或跨 run 操作；绑定缺失就停下并报告主控。
 
 - **受控数据面**：`hflow mention`、`hflow note add`、`hflow note next`、`hflow wait --for ...`、`hflow artifact add`、`hflow artifact list`、`hflow verdict submit`、`hflow verdict show`、`hflow board show`、`hflow status`。
 - **禁用控制面**：`spawn`、`run`、`race`、`relay`、`pair`、`decompose`、`audit`、`retry`、`fix`、`merge`、`close`、`closeout`、`deliver`、`sync-nodes`、`nodes`、`doctor`、`cursor-models`、`tail`、`verify`、`switch`、`resume`、`graph`、`watch`、`ui`、`models`、`rules`、`config`、`selftest`、`evolve`、`retro`、`ui-verify`、`prune`。
@@ -25,7 +25,7 @@
 
 1. 多 Agent 队形先读 `~/.agents/skills/herdr-flow/SKILL.md`。发一行简报：「队形 + 理由｜Runner｜隔离/只读｜验收命令」，随后用 `~/.local/bin/hflow` 派发已支持的命令。多 Wave 复杂任务由主控按 Skill 灵活串联 5 套原子队形（波间只通过冻结 `SHA` / `Next` / `Verdict` 衔接，随时可按进展变阵），不依赖刚性流水线命令。缺验收口径、要放松异构要求而降成同族，或有高风险合入时先确认。用户明确指定 `/swarm` 就用原生 Swarm；跨异构 CLI 或需要 Herdr 分屏监督时用 Herdr Flow。
 2. 派发前做 Runner 健康准入（`hflow doctor` / `hflow selftest` / `hflow models show`）及仓库专属插件规则检查（`hflow rules match --repo <path>`，从本机不入库的 `~/.herdr/hflow/rules/` 加载特殊仓的额外约束与评估不降级门禁；无匹配仓零开销跳过），按高/中/轻三档语义槽位选池（不硬编码模型版本号，需要调整执行器与可用模型时用 `hflow config` 图形化配置）；`cursor-mid` 优先走非加速基础额度排首顺位，`mid` 在健康的 `cursor-mid` 与 `grok` 间尽量 1:1，`agy` 同时纳入 `high` 与 `mid` 子 Agent 候选池（与 `cursor-mid`、`grok`、`cursor-sonnet` 并列中坚候选），且 `grok` CLI 固定锁死默认长上下文主力模型与 `xhigh` 推理档、严禁跨模调用其它模型。按真实模块或调研边界拆解 **4–16** 路并行分片，单 Wave 并发最多 16 路分片；高吞吐槽位（`cursor-mid`、`grok` 等）可跨多路复用，不要人为封顶 3 片。`race` 显式给定 `hypotheses`/`runners` 时可扩展至 **2–16** 路。分片先过契约桩基线检查，写范围不重叠才用 `shared`，写范围重叠或赛马用 `worktree`，审计冻结 SHA 并只读。
-3. 后台派发/重跑后 **45–60 秒首检**，不盲等 600 秒。发现故障即处置：掉登录及时通知，恢复后用 `same` 重跑单个失败任务；缺 Key、持续重试或启动失败则避开故障域，换健康 Runner。健康任务继续，不重跑已完成任务。
+3. 后台派发/重跑后 **45–60 秒首检**，不盲等 600 秒。发现故障即处置：掉登录及时通知，恢复后用 `same` 重跑单个失败任务；缺 Key、持续重试或启动失败则避开故障域，换健康 Runner。健康任务继续，不重跑已完成任务。运行期额度/Credit 耗尽（`QUOTA_EXHAUSTED` / `quota_exhausted`）会在启动期与运行中被快速识别，并自动故障转移到健康 Runner（跨配额桶候选优先于同桶，桶外先同档位再相邻档位，无跨桶候选时才回退同桶；可用 `--no-quota-failover` / `--no-auto-failover` 关闭），同时保留工作区进度与严格跨族异构。
 4. 收尾先 Review 差异和写边界，再跑硬验收及匹配的仓库专属门禁（`hflow rules check --repo <path> --stage closeout|release`）；失败只返修受影响任务。自主交付开启时（Release Judge 档位 `judge` / `strict`，可用 `hflow config set-delivery` 或 `--delivery` 配置）运行 `hflow deliver --run "$R"`，由异构高档 Release Judge 评估门禁并按该仓库的交付标准直接落地（PR + CI 自动合入 / 分支推送 / 仓库 ship 步骤），不要把成果只留在本地。仅 `manual` 模式，或撞上无法自动化解的红线（`needs_human`：硬门禁失败需豁免、产品取舍含糊、破坏性或生产动作、耦合的脏 WIP、Judge 分歧或低置信）时才暂停人工确认：输出终端升级报告并发送 Plannotator Inbox escalation 决策卡，然后用 `hflow deliver --run "$R" --approve` 或 `--resume` 继续（只看计划用 `hflow deliver --run "$R" --plan`）。目标仓没有专属 `delivery` 规则包时，按已配置的默认上限（例如 `pr_auto_merge`）执行，并请用户确认后用 `hflow rules init-delivery` 保存其落地标准。v1 的合并/关闭仍不得绕过审批。最后核对测试结果和本次运行资源是否清理干净。
 
 主控可用 Herdr Flow 面板或 `hflow graph`、`hflow watch`、`hflow ui` 查看只读进度，用 `hflow config` 打开执行器与模型可视化配置中心，用 `hflow retro` 一键复盘（`--review` / `--fix` 自动调 `agy` 审查与隔离修复）。

@@ -24,7 +24,7 @@ from .contracts import (
     DELIVERY_AUTONOMY_OPTIONS, DELIVERY_SHIP_MODES, DELIVERY_TARGETS, DeliveryPolicy,
     EventEmitter, ExecutionSpec,
     EXIT_CONFLICT, EXIT_FAILED, EXIT_FORBIDDEN, EXIT_INVALID_INPUT, EXIT_OK, EXIT_TIMEOUT,
-    FORMATION_MODES, HFLOW_VERSION, NextCheckpoint, RISK_TIERS, SHORTCUT_MODES, TaskBoard,
+    FORMATION_MODES, HFLOW_VERSION, MAX_QUOTA_FAILOVERS, NextCheckpoint, RISK_TIERS, SHORTCUT_MODES, TaskBoard,
     UI_VERIFY_BLOCK_ON, UI_VERIFY_MODES, UI_VERIFY_REVIEW_MODES, UiVerifyPolicy,
     VERDICT_DECISIONS, VERDICT_KINDS, WORKER_DATA_PLANE_COMMANDS, WORKER_VIEW_MODES,
     WORKER_VIEW_OPTIONS, WorkerIdentity,
@@ -97,6 +97,11 @@ def _run_options(parser: argparse.ArgumentParser, mode: str | None) -> None:
     parser.add_argument("--post-mode", action="append", choices=FORMATION_MODES)
     for option in ("max-fix-rounds", "max-relays", "max-pair-cycles"):
         parser.add_argument(f"--{option}", type=int)
+    parser.add_argument("--no-quota-failover", action="store_true", help="禁用额度耗尽后的自动切换")
+    parser.add_argument(
+        "--max-quota-failovers", type=int, default=None,
+        help=f"额度切换次数上限，夹紧到 0..{MAX_QUOTA_FAILOVERS}",
+    )
     for option in ("skip-audit", "protected", "auto-push", "dry-run", "auto-closeout", "allow-same-family"):
         parser.add_argument(f"--{option}", action="store_true")
     parser.add_argument("--no-viz", action="store_true", help="关闭自动发布图快照与后台打开 Herdr Flow 面板")
@@ -538,6 +543,7 @@ def build_parser() -> argparse.ArgumentParser:
     wait.add_argument("-j", "--job", action="append")
     wait.add_argument("--heartbeat", type=int, default=v1_driver.DEFAULT_HEARTBEAT_SEC)
     wait.add_argument("--no-auto-nudge", action="store_true")
+    wait.add_argument("--no-auto-failover", action="store_true", help="批次等待时不自动切换 runner")
     wait.add_argument("--idle-nudge", type=int, default=v1_driver.DEFAULT_IDLE_NUDGE_SEC)
     wait.add_argument("--idle-settle", type=int, default=v1_driver.DEFAULT_IDLE_SETTLE_SEC)
     wait.set_defaults(func=cmd_wait)
@@ -703,6 +709,11 @@ def _run_spec(args: argparse.Namespace) -> ExecutionSpec:
         qa["skipAudit"] = True
     if args.max_fix_rounds is not None:
         qa["maxFixRounds"] = args.max_fix_rounds
+    if getattr(args, "no_quota_failover", False):
+        qa["enableQuotaFailover"] = False
+    max_quota_failovers = getattr(args, "max_quota_failovers", None)
+    if max_quota_failovers is not None:
+        qa["maxQuotaFailovers"] = max(0, min(MAX_QUOTA_FAILOVERS, int(max_quota_failovers)))
     if qa:
         raw["qaPolicy"] = qa
 

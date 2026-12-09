@@ -898,24 +898,30 @@ class RemoteTmuxExecutor:
         done_file = posixpath.join(marker_dir, marker_name)
         if not done_file.startswith(("/", "~/")):
             done_file = f"~/{done_file}"
+        log_file = f"{done_file}.log"
         result = {
             "ok": False, "host": host, "session": session_name, "attempt_id": attempt_id,
-            "ready_file": done_file, "done_file": done_file, "error": "",
+            "ready_file": done_file, "done_file": done_file, "log_file": log_file, "error": "",
         }
         push = []
         if push_command:
             push = [
                 'if [ "$rc" -eq 0 ]; then',
-                f"  bash -e -o pipefail -c {shlex.quote(push_command)}",
-                "  rc=$?",
+                f'  bash -e -o pipefail -c {shlex.quote(push_command)} 2>&1 | tee -a "$tmp_log"',
+                '  rc=${PIPESTATUS[0]}',
                 "fi",
             ]
         inner = "\n".join(
             [
                 "set +e",
-                f"bash -e -o pipefail -c {shlex.quote(command)}",
-                "rc=$?",
+                'tmp_log=$(mktemp "${TMPDIR:-/tmp}/hflow-log.XXXXXX" 2>/dev/null || printf /dev/null)',
+                f'bash -e -o pipefail -c {shlex.quote(command)} 2>&1 | tee "$tmp_log"',
+                'rc=${PIPESTATUS[0]}',
                 *push,
+                f"log_file={_remote_path(log_file)}",
+                'if [ "$tmp_log" != /dev/null ]; then',
+                '  mv -f -- "$tmp_log" "$log_file" 2>/dev/null || { cp -f -- "$tmp_log" "$log_file" 2>/dev/null && rm -f -- "$tmp_log"; } || true',
+                "fi",
                 'ok=false',
                 'if [ "$rc" -eq 0 ]; then ok=true; fi',
                 f"done_file={_remote_path(done_file)}",
@@ -1027,6 +1033,75 @@ class RemoteTmuxExecutor:
         _code, stdout, _stderr = _proc_fields(proc)
         return stdout
 
+    def read_log(self, host: str, session_name: str, ready_file: str, *, lines: int = 80) -> str:
+        """Read the persisted output log file written by `spawn()` (available even after tmux exits)."""
+        done_file, _ = self._launches.get((host, session_name, ready_file), (ready_file, ""))
+        if not done_file:
+            return ""
+        name = posixpath.basename(done_file)
+        if not (name.startswith("done-") and name.endswith(".json")):
+            return ""
+        log_path = _remote_path(f"{done_file}.log")
+        count = max(1, int(lines))
+        remote = f'if [ -f {log_path} ]; then tail -n {count} -- {log_path}; fi'
+        try:
+            proc = self._run(_ssh_argv(host, remote), timeout=12)
+        except (OSError, subprocess.SubprocessError, TimeoutError, Exception):
+            return ""
+        if proc is None:
+            return ""
+        code, stdout, _stderr = _proc_fields(proc)
+        return stdout if code == 0 else ""
+
+    def salvage_git_work(
+        self,
+        host: str,
+        work_dir: str,
+        clone_url: str,
+        remote_branch: str,
+        *,
+        base_sha: str = "",
+    ) -> dict[str, Any]:
+        """Best-effort commit & push of partial remote work before quota failover tears down the checkout."""
+        if not work_dir or not clone_url or not remote_branch:
+            return {"ok": False, "salvaged": False, "error": "missing remote git metadata"}
+        work_path = work_dir if work_dir.startswith(("/", "~/")) else f"~/{work_dir}"
+        base_q = shlex.quote(base_sha or "")
+        push_cmd = shlex.join(["git", "push", "--", clone_url, f"HEAD:refs/heads/{remote_branch}"])
+        excludes = ". ':(exclude)done-*.json' ':(exclude)done-*.json.log' ':(exclude)done-*.json.*' ':(exclude)ready'"
+        script = "\n".join(
+            [
+                f"cd -- {_remote_path(work_path)} || exit 1",
+                f'dirty=$(git status --porcelain --untracked-files=all -- {excludes} 2>/dev/null || true)',
+                'if [ -n "$dirty" ]; then',
+                f"  git add -A -- {excludes} || exit 1",
+                "  if ! git diff --cached --quiet; then",
+                "    git -c user.name=hflow -c user.email=hflow@local "
+                'commit --no-verify -qm "chore(hflow): salvage partial work before quota failover" || exit 1',
+                "  fi",
+                "fi",
+                "head_sha=$(git rev-parse --verify HEAD 2>/dev/null) || exit 1",
+                f'if [ -n {base_q} ] && [ "$head_sha" = {base_q} ]; then',
+                "  echo HFLOW_NO_CHANGES",
+                "  exit 0",
+                "fi",
+                f"{push_cmd} || exit 1",
+                "echo HFLOW_SALVAGED",
+            ]
+        )
+        try:
+            proc = self._run(_ssh_argv(host, script), timeout=30)
+        except (OSError, subprocess.SubprocessError, TimeoutError, Exception) as exc:
+            return {"ok": False, "salvaged": False, "error": str(exc) or "ssh failed"}
+        if proc is None:
+            return {"ok": False, "salvaged": False, "error": "ssh failed"}
+        code, stdout, stderr = _proc_fields(proc)
+        if code != 0:
+            return {"ok": False, "salvaged": False, "error": (stderr or stdout or "salvage failed").strip()}
+        lines = stdout.strip().splitlines()
+        token = lines[-1] if lines else ""
+        return {"ok": True, "salvaged": token == "HFLOW_SALVAGED", "error": ""}
+
     def send(self, host: str, session_name: str, text: str) -> bool:
         session_q = shlex.quote(session_name)
         remote = (
@@ -1043,7 +1118,16 @@ class RemoteTmuxExecutor:
         return code == 0
 
     def kill(self, host: str, session_name: str) -> bool:
-        remote = f"tmux kill-session -t {shlex.quote(session_name)}"
+        session_q = shlex.quote(f"={session_name}")
+        remote = (
+            f"err=$(tmux kill-session -t {session_q} 2>&1); rc=$?; "
+            'if [ "$rc" -eq 0 ]; then exit 0; fi; '
+            'case "$err" in '
+            '*"can\'t find session"*|*"no server running"*|*"no such file or directory"*|*"failed to connect to server"*) '
+            "exit 0 ;; "
+            '*) printf "%s\\n" "$err" >&2; exit "$rc" ;; '
+            "esac"
+        )
         try:
             proc = self._run(_ssh_argv(host, remote), timeout=12)
         except (OSError, subprocess.SubprocessError, TimeoutError, Exception):

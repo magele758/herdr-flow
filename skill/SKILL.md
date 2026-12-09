@@ -50,7 +50,7 @@ description: >-
 | L2 共享记忆 | DAG 任务板管理依赖，写范围 Claim 防冲突；`Next` 保存接力状态；带 SHA-256 的 Manifest 描述产物；Verdict 绑定冻结的 `subject_sha`，用于可追溯验收。 |
 | L3 运行资源 | Runner/主机探针、配额与故障域退避；本机 Herdr 与远端 SSH/tmux 共用调度约束。验收以测试和评审证据为准，启动或就绪信号只用来追踪进度。 |
 
-`HFLOW_WORKER=1` 时，仅在简报要求时使用下列数据面。自动绑定自身 `HFLOW_RUN_ID` / `HFLOW_TASK_ID` / `HFLOW_ATTEMPT_ID`，严禁伪造身份或跨 run 操作；缺绑定就停下报告。可按简报用宿主原生 subagent，但不能递归派发 Herdr Flow；简报另有禁令时从严。
+`HFLOW_WORKER=1` 时，仅在简报要求时使用下列数据面。自动绑定自身 `HFLOW_RUN_ID` / `HFLOW_TASK_ID` / `HFLOW_ATTEMPT_ID`，严禁伪造身份或跨 run 操作；缺绑定就停下报告。对非 `simple` 复杂度的任务，`hflow` 会按目标 CLI（`codex` / `claude` / `agy` / `cursor-agent` / `grok` / `omp`）自动注入 `[内部多 Agent 并行协作指令]`，引导 Worker 在跨文件调研、多模块实现或只读深审时主动开启宿主原生多 Agent / subagent 并行提效（可用 `HFLOW_INTERNAL_MULTI_AGENT=0` 关闭），但严禁递归派发 Herdr Flow；简报另有禁令时从严。
 
 - **受控数据面**：`hflow mention`、`hflow note add`、`hflow note next`、`hflow wait --for ...`、`hflow artifact add`、`hflow artifact list`、`hflow verdict submit`、`hflow verdict show`、`hflow board show`、`hflow status`。
 - **禁用控制面**：`spawn`、`run`、`race`、`relay`、`pair`、`decompose`、`audit`、`retry`、`fix`、`merge`、`close`、`closeout`、`deliver`、`sync-nodes`、`nodes`、`doctor`、`cursor-models`、`tail`、`verify`、`switch`、`resume`、`graph`、`watch`、`ui`、`models`、`rules`、`config`、`selftest`、`evolve`、`retro`、`ui-verify`、`prune`。
@@ -163,7 +163,7 @@ hflow ui-verify --repo . --video ./artifacts/trial.webm --telemetry ./artifacts/
 
 - **模型栈查询、可视化配置与维护**：用 `hflow models show` 查看全部槽位实时解析与可靠度，用 `hflow models refresh` 并行刷新各 CLI 发现目录，用 `hflow models pin <slot> <model_id>` / `unpin <slot>` 固定或释放槽位，用 `hflow models stats` 查看滚动成功/验收统计，用 `hflow models doctor` 检查异构覆盖与降级状态。用 `hflow config`（或 `hflow ui` 顶栏配置入口）打开本机图形化配置中心，可视化管理执行器（coding-agent 开关、命令与参数、自定义模型列表）及逻辑槽位/档位绑定，落盘 `~/.herdr/hflow/config.json`，无需修改源码。
 - **仓库专属插件式 Rules（不入库扩展）**：对有额外门禁（如能力评估不降级才允许收尾/发布）的特殊仓库，在本机 `~/.herdr/hflow/rules/<pack>/` 定义 `rule.json`、`RULES.md` 与可选钩子脚本 `check.py`，无需向目标仓或本仓提交私有规则。主控用 `hflow rules list`、`hflow rules match --repo <path>`、`hflow rules check --repo <path> --stage verify|qa|closeout|release` 查看与核验；编排器在简报注入、QA 验测、`hflow deliver` 及 `closeout --apply` 收尾时自动加载匹配的仓库规则并拦截违例。能力门禁无匹配时零开销跳过；交付标准另计：没有专属 `delivery` 规则包时按已配置默认上限（例如 `pr_auto_merge`）执行，并请用户确认后用 `hflow rules init-delivery` 保存。
-- **健康准入与异构**：派发前用 `hflow doctor`（或 `hflow doctor --json`）检查 CLI、参数兼容性、登录和模型可用性。按主机过滤探针失败或退避中的 Runner，再按配额和负载选池。缺 Key、限流或持续网络错误要避开同一故障域；赛马及盲审应保留异构性，不能用别名冒充不同族。两个中坚池都健康时，`mid` 尽量 1:1；单侧经验降级或不可用时自动偏向健康侧，恢复后再均衡。
+- **健康准入与异构**：派发前用 `hflow doctor`（或 `hflow doctor --json`）检查 CLI、参数兼容性、登录和模型可用性。按主机过滤探针失败或退避中的 Runner，再按配额和负载选池。缺 Key、限流或持续网络错误要避开同一故障域；赛马及盲审应保留异构性，不能用别名冒充不同族。两个中坚池都健康时，`mid` 尽量 1:1；单侧经验降级或不可用时自动偏向健康侧，恢复后再均衡。运行期额度/Credit 耗尽（`QUOTA_EXHAUSTED` / `quota_exhausted`）会在启动期与运行中被快速识别，并自动故障转移到健康 Runner（跨配额桶候选优先于同桶，桶外先同档位再相邻档位，无跨桶候选时才回退同桶；可用 `--no-quota-failover` / `--no-auto-failover` 关闭），同时保留工作区进度与严格跨族异构。
 - **阶梯自检与自进化（L0–L3）**：用 `hflow selftest --tier l0|l1|l2|l3|all-offline|all` 运行契约单测、离线沙箱闭环、实时 CLI 探针与故障审计；遇参数漂移、模型退役或卡死事件时，用 `hflow evolve status` / `recommend` 审查脱敏事件，用 `hflow evolve apply` 做本机安全自愈（刷新目录、复测 L2、清理恢复的健康状态），或用 `hflow evolve export-fixture --id <id>` 导出通过严格隐私门禁的 L0 回归 fixture。
 - **一键复盘与自动修复**：用 `hflow retro`（一键复盘执行模式与失败聚类）、`hflow retro --review`（自动调 `agy` 只读审查根因）与 `hflow retro --fix [--apply]`（隔离 worktree 内自动用 `agy` 修复并过 L0+打包硬验收，显式 `--apply` 才合入并安装）。
 

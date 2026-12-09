@@ -2,12 +2,18 @@
 
 from __future__ import annotations
 
+import ast
+import concurrent.futures
+import os
 import subprocess
 import tempfile
 import threading
+import time
 import unittest
+from contextlib import redirect_stderr
+from io import StringIO
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import MagicMock, patch
 
 from hflow import v1_driver
 
@@ -479,6 +485,862 @@ class V1DriverWaitTests(unittest.TestCase):
             for c in (0, 1)
         }
         self.assertEqual(col_counts, {0: 4, 1: 4})
+
+    def test_v1_driver_imports_resources_lazily(self) -> None:
+        tree = ast.parse(Path(v1_driver.__file__).read_text(encoding="utf-8"))
+        for node in tree.body:
+            if isinstance(node, ast.ImportFrom) and (node.module or "").endswith("resources"):
+                self.fail("v1_driver must not import resources at module level")
+            if isinstance(node, ast.Import):
+                for alias in node.names:
+                    if alias.name == "resources" or alias.name.endswith(".resources"):
+                        self.fail("v1_driver must not import resources at module level")
+
+    def test_detect_quota_exhausted_screen_ignores_warning_and_active_work(self) -> None:
+        exhausted = "\x1b[31mYou've reached your monthly usage limit\x1b[0m\n"
+        found = v1_driver.detect_quota_exhausted_screen(exhausted)
+        self.assertIsNotNone(found)
+        self.assertIn("usage limit", found or "")
+
+        warning = "⚠ weekly limit: only 3% left · resets at 15:38 on 10 Dec · /status\n"
+        self.assertIsNone(v1_driver.detect_quota_exhausted_screen(warning))
+        self.assertIsNone(v1_driver.detect_quota_exhausted_screen(""))
+
+        working_footer = "You've reached your monthly usage limit\nctrl+c to stop\n"
+        working_braille = "You've reached your monthly usage limit\n\u28ff Thinking\n"
+        self.assertIsNone(v1_driver.detect_quota_exhausted_screen(working_footer))
+        self.assertIsNone(v1_driver.detect_quota_exhausted_screen(working_braille))
+
+    def _quota_info(self, turn: int, status: str | None) -> dict:
+        info: dict = {"state": "running", "turn": turn}
+        if status is not None:
+            info["status"] = {"state": status}
+        return info
+
+    def test_wait_single_worker_quota_exhausted_on_startup_and_mid_run(self) -> None:
+        screen = "Error: You've reached your monthly usage limit\n"
+        cases = (
+            ("startup", 1, 1, None),
+            ("mid-run", 1, 3, "idle"),
+        )
+        for label, pre_turn, turn, status in cases:
+            with self.subTest(label=label):
+                with tempfile.TemporaryDirectory() as td:
+                    batch_dir = Path(td)
+                    w = self._worker(runner="claude", pre_turn=pre_turn)
+                    clock = FakeClock()
+                    reads = {"n": 0}
+                    err = StringIO()
+
+                    def fake_read(_tid: str, lines: int = 60) -> str:
+                        reads["n"] += 1
+                        return screen
+
+                    def fake_run(cmd, **kwargs):
+                        clock.sleep(0.2)
+                        return subprocess.CompletedProcess(cmd, 0, "", "")
+
+                    with (
+                        patch.object(v1_driver.time, "time", side_effect=clock.time),
+                        patch.object(v1_driver.time, "sleep", side_effect=clock.sleep),
+                        patch.object(v1_driver, "hc_get", return_value=self._quota_info(turn, status)),
+                        patch.object(v1_driver, "hc_read", side_effect=fake_read),
+                        patch.object(v1_driver, "run_cmd", side_effect=fake_run),
+                        patch.object(v1_driver, "_record_v1_incident") as rec,
+                        redirect_stderr(err),
+                    ):
+                        outcome, info = v1_driver.wait_single_worker(
+                            w,
+                            batch_dir,
+                            deadline=clock.now + 30.0,
+                            auto_trust=False,
+                            auto_nudge=True,
+                            idle_nudge_sec=30,
+                            idle_settle_sec=45,
+                        )
+
+                    self.assertEqual(outcome, "QUOTA_EXHAUSTED")
+                    self.assertIsNotNone(info)
+                    self.assertEqual(info["failure_domain"], "quota_exhausted")
+                    self.assertIn("usage limit", info["quota_error"])
+                    self.assertEqual(info["turn"], turn)
+                    self.assertGreaterEqual(reads["n"], 2)
+                    self.assertLess(clock.now - 1000.0, 15.0)
+                    self.assertIn("QUOTA-EXHAUSTED worker 'w1' (t99, claude)", err.getvalue())
+                    self.assertIn("检测到额度耗尽:", err.getvalue())
+                    self.assertEqual(rec.call_args.kwargs["source"], "quota_exhausted")
+                    self.assertEqual(rec.call_args.kwargs["failure_domain"], "quota_exhausted")
+                    self.assertEqual(rec.call_args.args[0], "claude")
+
+    def test_wait_single_worker_quota_requires_two_consecutive_hits(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            batch_dir = Path(td)
+            w = self._worker(runner="claude", pre_turn=1)
+            clock = FakeClock()
+            reads = {"n": 0}
+
+            def fake_read(_tid: str, lines: int = 60) -> str:
+                reads["n"] += 1
+                if reads["n"] % 2 == 1:
+                    return "You've reached your monthly usage limit\n"
+                return "Still compiling the module.\n"
+
+            with (
+                patch.object(v1_driver.time, "time", side_effect=clock.time),
+                patch.object(v1_driver.time, "sleep", side_effect=clock.sleep),
+                patch.object(v1_driver, "hc_get", return_value=self._quota_info(3, "idle")),
+                patch.object(v1_driver, "hc_read", side_effect=fake_read),
+                patch.object(v1_driver, "run_cmd", return_value=subprocess.CompletedProcess([], 0, "", "")),
+                patch.object(v1_driver, "_record_v1_incident") as rec,
+            ):
+                outcome, _ = v1_driver.wait_single_worker(
+                    w,
+                    batch_dir,
+                    deadline=clock.now + 8.0,
+                    auto_trust=False,
+                    auto_nudge=False,
+                    idle_nudge_sec=0,
+                    idle_settle_sec=0,
+                )
+
+            self.assertEqual(outcome, "TIMEOUT")
+            self.assertGreaterEqual(reads["n"], 2)
+            rec.assert_not_called()
+
+    def test_wait_single_worker_quota_second_hit_prefers_ready_file(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            batch_dir = Path(td)
+            ready = batch_dir / "ready-w1-r1"
+            w = self._worker(runner="codex", pre_turn=1)
+            clock = FakeClock()
+            reads = {"n": 0}
+
+            def fake_read(_tid: str, lines: int = 60) -> str:
+                reads["n"] += 1
+                if reads["n"] >= 2:
+                    ready.touch()
+                return "You've reached your monthly usage limit\n"
+
+            with (
+                patch.object(v1_driver.time, "time", side_effect=clock.time),
+                patch.object(v1_driver.time, "sleep", side_effect=clock.sleep),
+                patch.object(v1_driver, "hc_get", return_value=self._quota_info(1, None)),
+                patch.object(v1_driver, "hc_read", side_effect=fake_read),
+                patch.object(v1_driver, "run_cmd", return_value=subprocess.CompletedProcess([], 0, "", "")),
+                patch.object(v1_driver, "_record_v1_incident") as rec,
+            ):
+                outcome, info = v1_driver.wait_single_worker(
+                    w,
+                    batch_dir,
+                    deadline=clock.now + 30.0,
+                    auto_trust=False,
+                )
+
+            self.assertEqual(outcome, "READY")
+            self.assertNotIn("failure_domain", info or {})
+            rec.assert_not_called()
+
+    def test_wait_single_worker_quota_ignores_warning_and_working_screen(self) -> None:
+        screens = {
+            "warning": "⚠ weekly limit: only 3% left · resets at 15:38 · /status\n❯ \n",
+            "working-screen": "You've reached your monthly usage limit\nctrl+c to stop\n",
+            "working-status": "You've reached your monthly usage limit\n",
+        }
+        cases = (
+            ("warning", "idle", 3, 1, screens["warning"]),
+            ("working-screen", "idle", 3, 1, screens["working-screen"]),
+            ("working-status", "working", 2, 1, screens["working-status"]),
+        )
+        for label, status, turn, pre_turn, screen in cases:
+            with self.subTest(label=label):
+                with tempfile.TemporaryDirectory() as td:
+                    batch_dir = Path(td)
+                    w = self._worker(runner="grok", pre_turn=pre_turn)
+                    clock = FakeClock()
+                    err = StringIO()
+
+                    def fake_run(cmd, **kwargs):
+                        if "--timeout" in cmd:
+                            clock.sleep(float(cmd[cmd.index("--timeout") + 1]))
+                        else:
+                            clock.sleep(0.5)
+                        return subprocess.CompletedProcess(cmd, 0, "", "")
+
+                    with (
+                        patch.object(v1_driver.time, "time", side_effect=clock.time),
+                        patch.object(v1_driver.time, "sleep", side_effect=clock.sleep),
+                        patch.object(v1_driver, "hc_get", return_value=self._quota_info(turn, status)),
+                        patch.object(v1_driver, "hc_read", return_value=screen),
+                        patch.object(v1_driver, "run_cmd", side_effect=fake_run),
+                        patch.object(v1_driver, "_record_v1_incident") as rec,
+                        redirect_stderr(err),
+                    ):
+                        outcome, _ = v1_driver.wait_single_worker(
+                            w,
+                            batch_dir,
+                            deadline=clock.now + 6.0,
+                            auto_trust=False,
+                            auto_nudge=False,
+                            idle_nudge_sec=0,
+                            idle_settle_sec=0,
+                        )
+
+                    self.assertEqual(outcome, "TIMEOUT")
+                    self.assertNotIn("QUOTA-EXHAUSTED", err.getvalue())
+                    rec.assert_not_called()
+
+    def test_select_v1_failover_runner_prefers_cross_bucket_same_tier(self) -> None:
+        installed = {"codex", "claude", "agy", "cursor-high", "grok", "cursor-sonnet", "omp", "cursor-low"}
+
+        def check(runner: str) -> bool:
+            return runner in installed
+
+        with patch.object(v1_driver, "_v1_existing_ledger", return_value=None):
+            self.assertEqual(v1_driver.select_v1_failover_runner("cursor-mid", available_check=check), "grok")
+            self.assertEqual(
+                v1_driver.select_v1_failover_runner(
+                    "cursor-mid",
+                    available_check=lambda runner: runner in {"cursor-sonnet", "codex", "omp"},
+                ),
+                "codex",
+            )
+            self.assertEqual(
+                v1_driver.select_v1_failover_runner(
+                    "cursor-mid",
+                    available_check=lambda runner: runner in {"cursor-sonnet", "omp"},
+                ),
+                "omp",
+            )
+            self.assertEqual(
+                v1_driver.select_v1_failover_runner(
+                    "codex",
+                    available_check=lambda runner: runner in {"grok", "claude", "agy", "cursor-high"},
+                ),
+                "claude",
+            )
+            self.assertEqual(
+                v1_driver.select_v1_failover_runner(
+                    "codex",
+                    tried_runners=("claude",),
+                    available_check=lambda runner: runner in {"claude", "agy", "grok"},
+                ),
+                "agy",
+            )
+            self.assertIsNone(v1_driver.select_v1_failover_runner("codex", available_check=lambda _runner: False))
+            self.assertEqual(
+                v1_driver.select_v1_failover_runner(
+                    "cursor-mid",
+                    available_check=lambda runner: runner in {"cursor-sonnet", "cursor-low"},
+                ),
+                "cursor-sonnet",
+            )
+
+        seen: list[str] = []
+
+        def fake_bin(runner: str) -> str:
+            seen.append(runner)
+            return v1_driver.RUNNERS[runner]["bin"]
+
+        def fake_which(binary: str) -> str | None:
+            if binary in {"cursor-agent", "grok"}:
+                return f"/bin/{binary}"
+            return None
+
+        with (
+            tempfile.TemporaryDirectory() as iso_home,
+            patch.dict(os.environ, {"HFLOW_HOME": iso_home}, clear=False),
+            patch.object(v1_driver, "runner_bin", side_effect=fake_bin),
+            patch.object(v1_driver.shutil, "which", side_effect=fake_which),
+        ):
+            picked = v1_driver.select_v1_failover_runner("cursor-mid")
+        self.assertEqual(picked, "grok")
+        self.assertNotIn("mock", seen)
+
+    def test_detect_quota_screen_respects_16_line_activity_window(self) -> None:
+        # Braille activity marker 13 lines from the bottom (outside tail[-10:], inside tail[-16:])
+        # must suppress quota detection.
+        lines = [
+            "You've reached your monthly usage limit",
+            "⠙ Thinking through edits...",
+            *[f"log line {idx}" for idx in range(12)],
+        ]
+        self.assertIsNone(v1_driver.detect_quota_exhausted_screen("\n".join(lines)))
+
+    def test_wait_single_worker_detects_quota_on_error_and_finished_states(self) -> None:
+        for label, hc_info in (
+            ("hc-error", {"state": "running", "turn": 2, "status": {"state": "error"}}),
+            ("hc-finished", {"state": "finished", "exit_code": 1, "turn": 2, "status": {"state": "done"}}),
+        ):
+            with self.subTest(label=label), tempfile.TemporaryDirectory() as td:
+                batch_dir = Path(td)
+                w = self._worker(runner="codex", pre_turn=1)
+                err = StringIO()
+                with (
+                    patch.object(v1_driver, "hc_get", return_value=hc_info),
+                    patch.object(
+                        v1_driver,
+                        "hc_read",
+                        return_value="Account billing@example.com: You exceeded your current quota\n",
+                    ),
+                    patch.object(v1_driver, "_record_v1_incident") as rec,
+                    redirect_stderr(err),
+                ):
+                    outcome, info = v1_driver.wait_single_worker(
+                        w, batch_dir, deadline=time.time() + 10.0, auto_trust=False,
+                    )
+                self.assertEqual(outcome, "QUOTA_EXHAUSTED")
+                self.assertEqual((info or {}).get("failure_domain"), "quota_exhausted")
+                self.assertNotIn("billing@example.com", (info or {}).get("quota_error", ""))
+                self.assertIn("<REDACTED_EMAIL>", (info or {}).get("quota_error", ""))
+                rec.assert_called_once()
+
+    def test_select_v1_failover_runner_skips_blocked_ledger_health(self) -> None:
+        from hflow.contracts import RunnerHealth
+        from hflow.ledger import Ledger
+
+        with tempfile.TemporaryDirectory() as td:
+            db_path = Path(td) / "ledger.db"
+            ledger = Ledger(db_path=db_path)
+            ledger.upsert_runner_health(
+                RunnerHealth(
+                    "grok",
+                    host_id="local",
+                    status="blocked",
+                    failure_domain="quota_exhausted",
+                    retry_after=time.time() + 1800,
+                )
+            )
+            with patch.dict(os.environ, {"HFLOW_LEDGER_DB": str(db_path)}, clear=False):
+                picked = v1_driver.select_v1_failover_runner(
+                    "cursor-mid",
+                    available_check=lambda r: r in {"grok", "codex", "cursor-sonnet"},
+                )
+            self.assertEqual(picked, "codex")
+
+    def test_wait_batch_persists_failover_cap_and_redacts_handoff_prompt(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            with patch.dict(os.environ, {"HOME": str(root)}):
+                repo, _branch, _worktree = self._write_quota_batch(root)
+
+                def fake_wait(w, *args, **kwargs):
+                    return "QUOTA_EXHAUSTED", {
+                        "quota_error": "Account billing@example.com hit usage limit in /Users/dev/secret",
+                        "failure_domain": "quota_exhausted",
+                    }
+
+                ledger = MagicMock()
+                with (
+                    patch.object(v1_driver, "wait_single_worker", side_effect=fake_wait),
+                    patch.object(v1_driver, "select_v1_failover_runner", side_effect=["grok", "claude"]) as select,
+                    patch.object(v1_driver, "launch_hc_worker", return_value={"tid": "t-grok", "hc_name": "hf-grok", "pre_turn": 1}) as launch,
+                    patch.object(v1_driver, "close_worker_window_and_terminal"),
+                    patch.object(v1_driver, "place_worker_windows"),
+                    patch.object(v1_driver, "scoped_dirty_count", return_value=0),
+                    patch.object(v1_driver, "print_review_report", side_effect=self._review_rc),
+                    patch.object(v1_driver, "_publish_batch_viz"),
+                    patch.object(v1_driver, "_v1_existing_ledger", return_value=ledger),
+                    patch("hflow.resources.ResourceManager"),
+                    redirect_stderr(StringIO()),
+                ):
+                    rc1 = v1_driver.wait_batch(str(repo), "q1", timeout=30, heartbeat_sec=0, max_failovers=1)
+                    # Second invocation on the same batch must honor persisted failover_count == 1!
+                    rc2 = v1_driver.wait_batch(str(repo), "q1", timeout=30, heartbeat_sec=0, max_failovers=1)
+
+                self.assertEqual((rc1, rc2), (1, 1))
+                self.assertEqual(select.call_count, 1)
+                self.assertEqual(launch.call_count, 1)
+                prompt_text = launch.call_args_list[0].args[3]
+                self.assertNotIn("billing@example.com", prompt_text)
+                self.assertNotIn("/Users/dev/secret", prompt_text)
+                self.assertIn("<REDACTED_EMAIL>", prompt_text)
+                _, state = v1_driver.load_state(str(repo), "q1")
+                self.assertEqual(state["workers"][0]["failover_count"], 1)
+                self.assertIn("cursor-mid", state["workers"][0]["tried_runners"])
+                self.assertIn("cursor", state["workers"][0]["tried_buckets"])
+
+    def test_v1_error_respects_16_line_activity_guard_and_close_checks_kill_rc(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            batch_dir = Path(td)
+            w = self._worker(runner="codex", pre_turn=1)
+            active_screen = "\n".join([
+                "You've reached your monthly usage limit",
+                "⠙ Thinking through edits...",
+                *[f"line {i}" for i in range(12)],
+            ])
+            with (
+                patch.object(v1_driver, "hc_get", return_value={"state": "running", "turn": 2, "status": {"state": "error"}}),
+                patch.object(v1_driver, "hc_read", return_value=active_screen),
+            ):
+                outcome, _ = v1_driver.wait_single_worker(
+                    w, batch_dir, deadline=time.time() + 10.0, auto_trust=False,
+                )
+            self.assertEqual(outcome, "ERROR")
+
+        # close_worker_window_and_terminal returns False if hc kill fails and terminal is still alive,
+        # OR if hc get is unparseable/unavailable (cannot confirm absence).
+        with (
+            patch.object(v1_driver, "herdr_app_ls", return_value=None),
+            patch.object(v1_driver, "run_cmd", side_effect=[
+                subprocess.CompletedProcess([], 1, "", "kill refused"),
+                subprocess.CompletedProcess([], 1, "", "rm refused"),
+                subprocess.CompletedProcess([], 0, '{"state": "running"}', ""),
+            ]),
+        ):
+            self.assertFalse(v1_driver.close_worker_window_and_terminal({}, {"tid": "t-stuck"}))
+
+        with (
+            patch.object(v1_driver, "herdr_app_ls", return_value=None),
+            patch.object(v1_driver, "run_cmd", side_effect=[
+                subprocess.CompletedProcess([], 1, "", "kill refused"),
+                subprocess.CompletedProcess([], 1, "", "rm refused"),
+                subprocess.CompletedProcess([], 1, "", "hc daemon socket unreachable"),
+            ]),
+        ):
+            self.assertFalse(v1_driver.close_worker_window_and_terminal({}, {"tid": "t-unconfirmed"}))
+
+        # Only explicit not-found / finished confirms absence after kill/rm failure.
+        with (
+            patch.object(v1_driver, "herdr_app_ls", return_value=None),
+            patch.object(v1_driver, "run_cmd", side_effect=[
+                subprocess.CompletedProcess([], 1, "", "not found"),
+                subprocess.CompletedProcess([], 1, "", "not found"),
+                subprocess.CompletedProcess([], 1, "", "terminal not found"),
+            ]),
+        ):
+            self.assertTrue(v1_driver.close_worker_window_and_terminal({}, {"tid": "t-gone"}))
+
+    def test_v1_batch_state_lock_fails_closed_on_flock_error(self) -> None:
+        import fcntl
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            with patch.dict(os.environ, {"HOME": str(root)}):
+                repo, _branch, _worktree = self._write_quota_batch(root)
+                with (
+                    patch.object(fcntl, "flock", side_effect=OSError("lock unavailable")),
+                    patch.object(v1_driver, "wait_single_worker", return_value=("QUOTA_EXHAUSTED", {"quota_error": "quota exhausted"})),
+                    patch.object(v1_driver, "select_v1_failover_runner", side_effect=AssertionError("must not fail over without lock")),
+                    patch.object(v1_driver, "launch_hc_worker", side_effect=AssertionError("must not launch without lock")),
+                    patch.object(v1_driver, "scoped_dirty_count", return_value=0),
+                    patch.object(v1_driver, "print_review_report", side_effect=self._review_rc),
+                    patch.object(v1_driver, "_publish_batch_viz"),
+                    redirect_stderr(StringIO()),
+                ):
+                    rc = v1_driver.wait_batch(str(repo), "q1", timeout=30, heartbeat_sec=0, max_failovers=1)
+                self.assertEqual(rc, 1)
+
+    def test_v1_expired_blocked_backoff_becomes_eligible_again(self) -> None:
+        from hflow.contracts import RunnerHealth
+        from hflow.ledger import Ledger
+
+        with tempfile.TemporaryDirectory() as td:
+            db_path = Path(td) / "ledger.db"
+            ledger = Ledger(db_path=db_path)
+            ledger.upsert_runner_health(
+                RunnerHealth(
+                    "grok",
+                    host_id="local",
+                    status="blocked",
+                    failure_domain="quota_exhausted",
+                    retry_after=time.time() - 60,  # backoff already expired
+                )
+            )
+            with patch.dict(os.environ, {"HFLOW_LEDGER_DB": str(db_path)}, clear=False):
+                picked = v1_driver.select_v1_failover_runner(
+                    "cursor-mid",
+                    available_check=lambda r: r in {"grok", "codex"},
+                )
+            self.assertEqual(picked, "grok")
+
+    def test_v1_overlapping_wait_batch_calls_enforce_single_failover_cap(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            with patch.dict(os.environ, {"HOME": str(root)}):
+                repo, _branch, _worktree = self._write_quota_batch(root)
+                barrier = threading.Barrier(2)
+                launches: list[str] = []
+
+                def fake_wait(w, *args, **kwargs):
+                    if w["runner"] == "cursor-mid":
+                        barrier.wait(timeout=5)
+                        return "QUOTA_EXHAUSTED", {"quota_error": "You've hit your usage limit", "failure_domain": "quota_exhausted"}
+                    return "READY", {"turn": 1}
+
+                def fake_launch(job, *_args, **_kwargs):
+                    launches.append(job["runner"])
+                    return {"tid": f"t-{job['runner']}-{len(launches)}", "hc_name": "hf-rep", "pre_turn": 1}
+
+                ledger = MagicMock()
+                with (
+                    patch.object(v1_driver, "wait_single_worker", side_effect=fake_wait),
+                    patch.object(v1_driver, "select_v1_failover_runner", return_value="grok"),
+                    patch.object(v1_driver, "launch_hc_worker", side_effect=fake_launch),
+                    patch.object(v1_driver, "close_worker_window_and_terminal", return_value=True),
+                    patch.object(v1_driver, "place_worker_windows"),
+                    patch.object(v1_driver, "scoped_dirty_count", return_value=0),
+                    patch.object(v1_driver, "print_review_report", side_effect=self._review_rc),
+                    patch.object(v1_driver, "_publish_batch_viz"),
+                    patch.object(v1_driver, "_v1_existing_ledger", return_value=ledger),
+                    patch("hflow.resources.ResourceManager"),
+                    redirect_stderr(StringIO()),
+                ):
+                    with concurrent.futures.ThreadPoolExecutor(max_workers=2) as ex:
+                        f1 = ex.submit(v1_driver.wait_batch, str(repo), "q1", 30, heartbeat_sec=0, max_failovers=1)
+                        f2 = ex.submit(v1_driver.wait_batch, str(repo), "q1", 30, heartbeat_sec=0, max_failovers=1)
+                        rc1, rc2 = f1.result(), f2.result()
+
+                self.assertEqual((rc1, rc2), (0, 0))
+                self.assertEqual(launches, ["grok"])
+                _, state = v1_driver.load_state(str(repo), "q1")
+                self.assertEqual(state["workers"][0]["failover_count"], 1)
+
+    def _write_quota_batch(self, root: Path) -> tuple[Path, str, str]:
+        repo = root / "repo"
+        repo.mkdir()
+        prompt = root / "prompt.md"
+        prompt.write_text("ORIGINAL TASK BODY\n", encoding="utf-8")
+        branch = "hflow/batch/feat"
+        worktree = str(repo / "wt-feat")
+        worker = {
+            "name": "feat",
+            "runner": "cursor-mid",
+            "tid": "t-old",
+            "hc_name": "hf-feat",
+            "prompt_file": str(prompt),
+            "owned_paths": ["src/hflow/v1_driver.py"],
+            "branch": branch,
+            "worktree": worktree,
+            "round": 1,
+            "pre_turn": 0,
+            "pane_id": "pane-old",
+            "tab_id": "tab-old",
+        }
+        state = {
+            "batch_id": "q1",
+            "repo_root": str(repo),
+            "base_sha": "abc123",
+            "isolation": "worktree",
+            "auto_trust": False,
+            "verify_cmd": None,
+            "view": "split",
+            "closed": False,
+            "no_viz": True,
+            "workers": [worker],
+        }
+        v1_driver.save_state(str(repo), "q1", state)
+        return repo, branch, worktree
+
+    def _review_rc(self, *args, **kwargs) -> int:
+        outcomes = kwargs.get("outcomes") or {}
+        if outcomes and all(value in ("READY", "OK") for value in outcomes.values()):
+            return 0
+        return 1
+
+    def test_wait_batch_replaces_quota_exhausted_worker(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            env = patch.dict(os.environ, {"HOME": str(root)}, clear=False)
+            env.start()
+            self.addCleanup(env.stop)
+            repo, branch, worktree = self._write_quota_batch(root)
+            seen: list[str] = []
+            closed: list[tuple] = []
+            placed: list[tuple] = []
+
+            def fake_wait(w, *args, **kwargs):
+                seen.append(w["runner"])
+                if w["runner"] == "claude":
+                    return "READY", {"turn": 1}
+                return "QUOTA_EXHAUSTED", {
+                    "quota_error": "You've reached your monthly usage limit",
+                    "failure_domain": "quota_exhausted",
+                }
+
+            def fake_launch(job, batch_id, batch_dir, prompt_text, ready_file, isolation, auto_trust=True, **kwargs):
+                return {"tid": f"t-{job['runner']}", "hc_name": f"hf-{job['runner']}", "pre_turn": 4}
+
+            def fake_close(state, w, ls_data=None):
+                closed.append((w["tid"], w.get("pane_id"), w["runner"], w["worktree"], w["branch"]))
+
+            def fake_place(state, workers, is_retry=False):
+                worker = workers[0]
+                placed.append((is_retry, worker["runner"], worker["tid"], worker.get("pane_id"), worker["worktree"]))
+
+            ledger = MagicMock()
+            err = StringIO()
+            with (
+                patch.object(v1_driver, "wait_single_worker", side_effect=fake_wait),
+                patch.object(v1_driver, "select_v1_failover_runner", side_effect=["grok", "claude"]),
+                patch.object(v1_driver, "launch_hc_worker", side_effect=fake_launch) as launch,
+                patch.object(v1_driver, "close_worker_window_and_terminal", side_effect=fake_close),
+                patch.object(v1_driver, "place_worker_windows", side_effect=fake_place),
+                patch.object(v1_driver, "scoped_dirty_count", return_value=0),
+                patch.object(v1_driver, "print_review_report", side_effect=self._review_rc),
+                patch.object(v1_driver, "_publish_batch_viz"),
+                patch.object(v1_driver, "_v1_existing_ledger", return_value=ledger),
+                patch("hflow.resources.ResourceManager") as rm_cls,
+                redirect_stderr(err),
+            ):
+                rc = v1_driver.wait_batch(str(repo), "q1", timeout=30, heartbeat_sec=0)
+
+            self.assertEqual(rc, 0)
+            self.assertEqual(seen, ["cursor-mid", "grok", "claude"])
+            self.assertEqual(launch.call_count, 2)
+            first_prompt = launch.call_args_list[0].args[3]
+            second_prompt = launch.call_args_list[1].args[3]
+            self.assertIn("[Quota Failover Handoff] Previous runner 'cursor-mid' exhausted quota", first_prompt)
+            self.assertIn("ORIGINAL TASK BODY", first_prompt)
+            self.assertIn("[Quota Failover Handoff] Previous runner 'grok' exhausted quota", second_prompt)
+            self.assertEqual(launch.call_args_list[0].args[0]["worktree"], worktree)
+            self.assertEqual(launch.call_args_list[0].args[0]["branch"], branch)
+            self.assertEqual(launch.call_args_list[1].args[0]["worktree"], worktree)
+            self.assertEqual(closed[0][0], "t-old")
+            self.assertEqual(closed[0][1], "pane-old")
+            self.assertTrue(all(item[0] is True for item in placed))
+            self.assertEqual([item[1] for item in placed], ["grok", "claude"])
+            text = err.getvalue()
+            self.assertIn("额度耗尽自动补位: worker 'feat' (cursor-mid) -> (grok)", text)
+            self.assertIn("额度耗尽自动补位: worker 'feat' (grok) -> (claude)", text)
+            _, state = v1_driver.load_state(str(repo), "q1")
+            worker = state["workers"][0]
+            self.assertEqual(worker["runner"], "claude")
+            self.assertEqual(worker["round"], 3)
+            self.assertEqual(worker["branch"], branch)
+            self.assertEqual(worker["worktree"], worktree)
+            self.assertEqual(worker["tid"], "t-claude")
+            handoff = v1_driver.state_root_for_repo(str(repo)) / "q1" / "prompt-feat-failover-r2.md"
+            self.assertIn("ORIGINAL TASK BODY", handoff.read_text(encoding="utf-8"))
+            failed = [call.args[0] for call in rm_cls.return_value.record_runtime_failure.call_args_list]
+            self.assertEqual(failed, ["cursor-mid", "grok"])
+            telem_ids = [call.kwargs["runner_id"] for call in ledger.record_runner_telemetry.call_args_list]
+            self.assertIn("cursor-mid", telem_ids)
+            self.assertIn("claude", telem_ids)
+
+    def test_wait_batch_stops_at_max_failovers_and_opt_out(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            with patch.dict(os.environ, {"HOME": str(root)}):
+                repo, branch, worktree = self._write_quota_batch(root)
+                seen: list[str] = []
+
+                def fake_wait(w, *args, **kwargs):
+                    seen.append(w["runner"])
+                    return "QUOTA_EXHAUSTED", {
+                        "quota_error": "You've reached your monthly usage limit",
+                        "failure_domain": "quota_exhausted",
+                    }
+
+                ledger = MagicMock()
+                err = StringIO()
+                with (
+                    patch.object(v1_driver, "wait_single_worker", side_effect=fake_wait),
+                    patch.object(v1_driver, "select_v1_failover_runner", side_effect=["grok", "claude"]) as select,
+                    patch.object(v1_driver, "launch_hc_worker", return_value={"tid": "t-grok", "hc_name": "hf-grok", "pre_turn": 1}) as launch,
+                    patch.object(v1_driver, "close_worker_window_and_terminal"),
+                    patch.object(v1_driver, "place_worker_windows"),
+                    patch.object(v1_driver, "scoped_dirty_count", return_value=0),
+                    patch.object(v1_driver, "print_review_report", side_effect=self._review_rc),
+                    patch.object(v1_driver, "_publish_batch_viz"),
+                    patch.object(v1_driver, "_v1_existing_ledger", return_value=ledger),
+                    patch("hflow.resources.ResourceManager"),
+                    redirect_stderr(err),
+                ):
+                    rc = v1_driver.wait_batch(str(repo), "q1", timeout=30, heartbeat_sec=0, max_failovers=1)
+
+                self.assertEqual(rc, 1)
+                self.assertEqual(seen, ["cursor-mid", "grok"])
+                self.assertEqual(select.call_count, 1)
+                self.assertEqual(launch.call_count, 1)
+                self.assertIn("额度耗尽自动补位: worker 'feat' (cursor-mid) -> (grok)", err.getvalue())
+                _, state = v1_driver.load_state(str(repo), "q1")
+                self.assertEqual(state["workers"][0]["runner"], "grok")
+                self.assertEqual(state["workers"][0]["worktree"], worktree)
+                self.assertEqual(state["workers"][0]["branch"], branch)
+                self.assertEqual(state["workers"][0]["round"], 2)
+
+                seen.clear()
+                err = StringIO()
+                with (
+                    patch.object(v1_driver, "wait_single_worker", side_effect=fake_wait),
+                    patch.object(v1_driver, "select_v1_failover_runner", side_effect=AssertionError("opt-out")) as select,
+                    patch.object(v1_driver, "launch_hc_worker", side_effect=AssertionError("opt-out")) as launch,
+                    patch.object(v1_driver, "scoped_dirty_count", return_value=0),
+                    patch.object(v1_driver, "print_review_report", side_effect=self._review_rc),
+                    patch.object(v1_driver, "_publish_batch_viz"),
+                    patch.object(v1_driver, "_v1_existing_ledger", return_value=ledger),
+                    patch("hflow.resources.ResourceManager") as rm_cls,
+                    redirect_stderr(err),
+                ):
+                    rc = v1_driver.wait_batch(
+                        str(repo), "q1", timeout=30, heartbeat_sec=0, auto_failover=False,
+                    )
+                self.assertEqual(rc, 1)
+                self.assertEqual(seen, ["grok"])
+                select.assert_not_called()
+                launch.assert_not_called()
+                rm_cls.assert_not_called()
+                self.assertNotIn("额度耗尽自动补位", err.getvalue())
+
+    def test_no_auto_failover_flag_reaches_wait_batch(self) -> None:
+        parser = v1_driver.build_parser()
+        commands = (
+            ("spawn", ["-j", "feat", "mock", "prompt.md"]),
+            ("wait", []),
+            ("retry", ["-j", "feat", "same"]),
+            ("fix", ["-j", "feat", "feedback.md"]),
+        )
+        for cmd, extra in commands:
+            with self.subTest(cmd=cmd):
+                self.assertFalse(parser.parse_args([cmd, *extra]).no_auto_failover)
+                self.assertTrue(parser.parse_args([cmd, *extra, "--no-auto-failover"]).no_auto_failover)
+
+        flagged = parser.parse_args(["wait", "--no-auto-failover"])
+        plain = parser.parse_args(["wait"])
+        with (
+            patch.object(v1_driver, "git_root", return_value="/repo"),
+            patch.object(v1_driver, "load_state", return_value=("b1", {"workers": []})),
+            patch.object(v1_driver, "wait_batch", return_value=0) as waited,
+        ):
+            v1_driver.cmd_wait(flagged)
+            self.assertFalse(waited.call_args.kwargs["auto_failover"])
+            v1_driver.cmd_wait(plain)
+            self.assertTrue(waited.call_args.kwargs["auto_failover"])
+
+    def test_default_wait_timeout_and_agy_tui_detection(self) -> None:
+        self.assertEqual(v1_driver.DEFAULT_WAIT_TIMEOUT_SEC, 1200)
+        parser = v1_driver.build_parser()
+        for cmd, extra in (
+            ("spawn", ["-j", "feat", "agy", "prompt.md"]),
+            ("wait", []),
+            ("retry", ["-j", "feat", "same"]),
+            ("fix", ["-j", "feat", "feedback.md"]),
+        ):
+            with self.subTest(cmd=cmd):
+                self.assertEqual(parser.parse_args([cmd, *extra]).timeout, 1200)
+
+        working_screen = (
+            "● Explored 6 files (resources.py, model_stack.py)\n"
+            "⣟  Integrating the codebase... 2m 50s\n"
+            "────────────────────────────────────\n"
+            "> Auto mode: edits & safe commands auto-approved (shift+tab to cycle)\n"
+            "────────────────────────────────────\n"
+            "esc to cancel          auto · Gemini 4 Neon · xhigh\n"
+        )
+        self.assertEqual(v1_driver.infer_screen_activity("agy", working_screen)[0], "working")
+        self.assertIsNone(v1_driver.detect_trust_prompt(working_screen))
+        self.assertIsNone(v1_driver.detect_fatal_startup_error(working_screen))
+
+        subagent_screen = (
+            "● Spawned 2 subagents\n"
+            "> Auto mode: edits & safe commands auto-approved (shift+tab to cycle)\n"
+            "· 2 subagent(s)        auto · Gemini 4 Neon · xhigh\n"
+        )
+        self.assertEqual(v1_driver.infer_screen_activity("agy", subagent_screen)[0], "working")
+
+        idle_screen = (
+            "Done implementing changes.\n"
+            "────────────────────────────────────\n"
+            "> Auto mode: edits & safe commands auto-approved (shift+tab to cycle)\n"
+            "────────────────────────────────────\n"
+            "? for shortcuts        auto · Gemini 4 Neon · xhigh\n"
+        )
+        self.assertEqual(v1_driver.infer_screen_activity("agy", idle_screen), ("idle_prompt", "agy-prompt"))
+        self.assertIsNone(v1_driver.detect_trust_prompt(idle_screen + "\nDo you trust this folder?\n"))
+
+        fatal_screen = (
+            'error: print timeout after 2m0s with the turn still in progress\n'
+            'AGY_ERROR: {"short_error":"session startup failed"}\n'
+            "> Auto mode: edits & safe commands auto-approved (shift+tab to cycle)\n"
+        )
+        self.assertIsNotNone(v1_driver.detect_fatal_startup_error(fatal_screen))
+        self.assertEqual(v1_driver.infer_screen_activity("agy", fatal_screen)[0], "error_prompt")
+
+    def test_native_multi_agent_directive_by_runner_mode_and_opt_out(self) -> None:
+        expected_tokens = {
+            "codex": "spawn_agent",
+            "claude:opus": "Claude Code",
+            "agy:gemini-4-neon-xhigh": "invoke_subagent",
+            "agy-opus": "invoke_subagent",
+            "cursor-mid": "Cursor Agent",
+            "grok": "Grok CLI",
+            "omp": "Subagent",
+        }
+        for runner, token in expected_tokens.items():
+            with self.subTest(runner=runner):
+                d_shared = v1_driver.build_native_multi_agent_directive(
+                    runner, isolation="shared", readonly=False, complexity="medium", owned_paths=["src/a.py"],
+                )
+                self.assertIn(v1_driver.NATIVE_MULTI_AGENT_HEADER, d_shared)
+                self.assertIn(token, d_shared)
+                self.assertIn("src/a.py", d_shared)
+                self.assertIn("严禁执行 git add", d_shared)
+                self.assertIn("严禁递归调用外层 hflow", d_shared)
+
+                d_wt = v1_driver.build_native_multi_agent_directive(
+                    runner, isolation="worktree", readonly=False, complexity="complex",
+                )
+                self.assertIn("git add / git commit", d_wt)
+                self.assertNotIn("严禁执行 git add", d_wt)
+
+                d_ro = v1_driver.build_native_multi_agent_directive(
+                    runner, readonly=True, complexity="medium", role="auditor",
+                )
+                self.assertIn("严格只读", d_ro)
+                self.assertIn(token, d_ro)
+
+        # Mock runner and simple complexity suppress multi-agent fan-out overhead
+        self.assertEqual(v1_driver.build_native_multi_agent_directive("mock", complexity="complex"), "")
+        self.assertEqual(v1_driver.build_native_multi_agent_directive("agy", complexity="simple"), "")
+        with patch.dict("os.environ", {"HFLOW_INTERNAL_MULTI_AGENT": "0"}):
+            self.assertEqual(v1_driver.build_native_multi_agent_directive("codex", complexity="complex"), "")
+
+    def test_executor_prompt_respects_complexity_and_avoids_duplicate_injection(self) -> None:
+        from hflow.contracts import ExecutionSpec
+        from hflow.executor import HerdrFleetWorkerExecutor
+        from hflow.formations import WorkerTask
+        from hflow.ledger import Ledger
+        from hflow.resources import ResourceManager
+
+        with tempfile.TemporaryDirectory() as td:
+            ledger = Ledger(db_path=Path(td) / "ledger.db")
+            rm = ResourceManager(ledger)
+            spec_med = ExecutionSpec(
+                task_id="t1", project="demo", repo_path=td, title="Multi",
+                description="Refactor modules", complexity="medium",
+            )
+            ex_med = HerdrFleetWorkerExecutor(spec_med, ledger=ledger, resources=rm)
+            task = WorkerTask("feat", "agy", td, paths=["src/a.py"], role="shard")
+            p_med = ex_med._prompt(task)
+            self.assertEqual(p_med.count(v1_driver.NATIVE_MULTI_AGENT_HEADER), 1)
+            self.assertIn("invoke_subagent", p_med)
+
+            spec_simple = ExecutionSpec(
+                task_id="t2", project="demo", repo_path=td, title="Tiny",
+                description="Fix typo", complexity="simple",
+            )
+            ex_simple = HerdrFleetWorkerExecutor(spec_simple, ledger=ledger, resources=rm)
+            p_simple = ex_simple._prompt(task)
+            self.assertNotIn(v1_driver.NATIVE_MULTI_AGENT_HEADER, p_simple)
+
+            # Verify _spawn_herdr passes inject_multi_agent=False so simple/medium prompts aren't duplicated
+            captured: list[dict] = []
+
+            def fake_launch(job_info, batch_id, batch_dir, prompt_text, ready_file, isolation, **kwargs):
+                captured.append({"prompt_text": prompt_text, "kwargs": kwargs})
+                return {"tid": "t1", "hc_name": "hf-x", "pre_turn": 0}
+
+            with (
+                patch.object(v1_driver, "launch_hc_worker", side_effect=fake_launch),
+                patch.object(v1_driver, "place_worker_windows"),
+                patch.dict("os.environ", {"HC_TERMINAL_ID": "caller-1"}),
+            ):
+                ex_med.spawn_worker(task)
+                ex_simple.spawn_worker(task)
+            self.assertFalse(captured[0]["kwargs"].get("inject_multi_agent", True))
+            self.assertEqual(captured[0]["prompt_text"].count(v1_driver.NATIVE_MULTI_AGENT_HEADER), 1)
+            self.assertFalse(captured[1]["kwargs"].get("inject_multi_agent", True))
+            self.assertNotIn(v1_driver.NATIVE_MULTI_AGENT_HEADER, captured[1]["prompt_text"])
 
 
 if __name__ == "__main__":

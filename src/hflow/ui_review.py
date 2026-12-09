@@ -171,6 +171,7 @@ MAX_HYBRID_KEYFRAMES = 6
 MAX_TELEMETRY_PROMPT_CHARS = 8000
 MAX_TELEMETRY_LIST_ITEMS = 50
 DEFAULT_VLM_TIMEOUT_SECS = 120
+AGY_HIGH_EFFORT_VLM_TIMEOUT_SECS = 240
 MAX_VLM_TIMEOUT_SECS = 300
 _MAX_PNG_DIM = 16384
 _MAX_PNG_DECOMPRESSED_BYTES = 128 * 1024 * 1024
@@ -178,6 +179,7 @@ _MAX_PNG_DECOMPRESSED_BYTES = 128 * 1024 * 1024
 _AUTO_REVIEWER_CHAIN: tuple[str, ...] = ("agy", "codex", "grok", "claude", "omp")
 _IMAGE_ONLY_CLIS: frozenset[str] = frozenset({"claude", "codex", "omp", "grok"})
 _AGY_EFFORT_SUFFIX_RE = re.compile(r"-(?:none|low|medium|high|xhigh|max)$", re.IGNORECASE)
+_AGY_HIGH_EFFORT_RE = re.compile(r"-(?:high|xhigh|max)$", re.IGNORECASE)
 _CRITERION_STATUSES: frozenset[str] = frozenset({"pass", "fail", "unverified"})
 
 _CLI_DEFAULT_FAMILIES: dict[str, str] = {
@@ -1869,6 +1871,21 @@ def resolve_vlm_reviewer(
 # ---------------------------------------------------------------------------
 # OS-Isolated Headless Command Builder & Execution
 # ---------------------------------------------------------------------------
+
+
+def _effective_vlm_timeout_secs(selection: ReviewerSelection, policy: UiVerifyPolicy) -> int:
+    """Resolve per-attempt VLM timeout, lifting default timeout for high-effort agy models."""
+    base = max(1, min(MAX_VLM_TIMEOUT_SECS, int(policy.vlm_timeout_secs)))
+    raw_explicit = getattr(policy, "explicit_fields", ())
+    explicit = raw_explicit() if callable(raw_explicit) else (raw_explicit or ())
+    if "vlm_timeout_secs" in explicit or base != DEFAULT_VLM_TIMEOUT_SECS:
+        return base
+    if _normalize_cli_name(selection.cli) == "agy":
+        effort = (selection.effort or "").strip().lower()
+        model_id = (selection.model_id or "").strip()
+        if effort in ("high", "xhigh", "max") or _AGY_HIGH_EFFORT_RE.search(model_id):
+            return max(base, min(MAX_VLM_TIMEOUT_SECS, AGY_HIGH_EFFORT_VLM_TIMEOUT_SECS))
+    return base
 
 
 def build_vlm_review_cmd(
@@ -3911,9 +3928,9 @@ def run_vlm_review(
     stage_media_ms = 0
     vlm_duration_ms = 0
 
-    timeout_secs = max(1, min(MAX_VLM_TIMEOUT_SECS, int(eff_policy.vlm_timeout_secs)))
     acceptance_criteria = list(eff_policy.acceptance_criteria)
     for attempt_idx in (0, 1):
+        timeout_secs = _effective_vlm_timeout_secs(active_selection, eff_policy)
         outcome = _execute_vlm_attempt(
             active_selection=active_selection,
             stage0=stage0,

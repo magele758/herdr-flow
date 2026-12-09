@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import argparse
 import concurrent.futures
+from contextlib import contextmanager
 import fnmatch
 from functools import lru_cache
 import hashlib
@@ -15,6 +16,7 @@ import re
 import shutil
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 
@@ -255,10 +257,96 @@ DANGEROUS_PROMPT_PATTERNS = (
 DYNAMIC_FEATURE_PREAMBLE = (
     "你是外层主控指派的 Feature Lead Worker（已设置 HFLOW_WORKER=1），独立负责一个边界清晰的子模块/Feature。\n"
     "请严格遵守：\n"
-    "1. 允许并在 Feature 内使用自带并行工具完成调研、实现与测试自检；严禁调用外部 hflow 控制面命令（spawn/run/race/relay/pair/decompose/audit/retry/fix/merge/close/closeout）；仅当简报要求时，允许使用受控数据面（hflow mention / note / wait --for / artifact / verdict submit / board show / status）。\n"
+    "1. 遇到多文件调研、跨模块实现或实现+测试并行时，请主动启用当前 CLI 内置的多 Agent / subagent 并行能力以最大化吞吐；严禁调用外部 hflow 控制面命令（spawn/run/race/relay/pair/decompose/audit/retry/fix/merge/close/closeout）；仅当简报要求时，允许使用受控数据面（hflow mention / note / wait --for / artifact / verdict submit / board show / status）。\n"
     "2. 仅修改任务单指定的目录/文件范围，不要越界修改其它任务或无关配置。\n"
     "3. 严格遵守任务末尾 [同步与隔离规则]，完成后输出修改清单与自检结果，执行 touch 通知命令并保持会话待命。\n\n"
 )
+
+NATIVE_MULTI_AGENT_HEADER = "[内部多 Agent 并行协作指令]"
+
+_CLI_MULTI_AGENT_HINTS: dict[str, str] = {
+    "codex": "主动使用 Codex 内置多 Agent / sub-agent 并行能力（如 spawn_agent 并行子代理与并行工具调用）",
+    "claude": "主动使用 Claude Code 内置 Subagent 并行能力（如 Agent / Task 工具并行派发 Explore、实现与验证子代理）",
+    "agy": "主动使用 AGY 内置 Subagent 并行能力（如 invoke_subagent / research / self 并行派发调研、分块实现与测试子代理）",
+    "cursor-agent": "主动使用 Cursor Agent 内置 Subagent 并行能力（如 Task / Agent 子代理并行完成多文件调研、分块改造与单测）",
+    "grok": "主动使用 Grok CLI 内置多 Agent / 并行子代理能力，拆分独立子任务并发推进",
+    "omp": "主动使用内置 Subagent / 并行子任务能力，拆分独立调研、实现与校验子任务并发推进",
+}
+
+
+def _resolve_runner_cli_for_prompt(runner: str) -> str:
+    raw = (runner or "").strip()
+    if not raw:
+        return ""
+    base = raw.partition(":")[0].strip().lower()
+    if base == "mock":
+        return "mock"
+    slot = model_stack.canonical_slot(base)
+    rule = model_stack.DEFAULT_SLOT_RULES.get(slot)
+    if rule is not None:
+        return rule.cli
+    if base.startswith("cursor") or base in ("opus", "sonnet", "glm", "glm-5.2"):
+        return "cursor-agent"
+    for prefix in ("agy", "codex", "claude", "grok", "omp"):
+        if base == prefix or base.startswith(f"{prefix}-"):
+            return prefix
+    return base
+
+
+def build_native_multi_agent_directive(
+    runner: str,
+    *,
+    isolation: str = "shared",
+    readonly: bool = False,
+    complexity: str = "medium",
+    role: str = "worker",
+    owned_paths: list[str] | tuple[str, ...] | None = None,
+) -> str:
+    """Build runner-aware instructions encouraging internal multi-agent fan-out when worthwhile."""
+    if os.environ.get("HFLOW_INTERNAL_MULTI_AGENT", "").strip().lower() in ("0", "false", "off", "no"):
+        return ""
+    cli = _resolve_runner_cli_for_prompt(runner)
+    if not cli or cli == "mock":
+        return ""
+    if (complexity or "").strip().lower() == "simple":
+        return ""
+
+    hint = _CLI_MULTI_AGENT_HINTS.get(
+        cli,
+        "若当前 Agent 运行时内置多 Agent / subagent 并行工具，请主动拆分独立子代理并发推进",
+    )
+    if readonly:
+        return (
+            f"{NATIVE_MULTI_AGENT_HEADER}\n"
+            f"- 当前任务为只读核查/调研（角色: {role}）。如涉及多文件、跨模块或复杂架构/回归排查，不要单线程串行通读：{hint}，"
+            "按模块或核查维度（架构、边界条件、安全/回归、测试覆盖）并发派发 2–4 个只读子 Agent，再由你统一交叉核验并汇总结论。\n"
+            "- 若核查范围很小（仅 1–2 个小文件），直接原地完成，不必为并行而强拆子 Agent。\n"
+            "- 所有子 Agent 必须保持严格只读（禁止修改仓库文件），且仅限使用当前 CLI 原生多 Agent 能力，严禁递归调用外层 hflow 控制面命令。"
+        )
+
+    scope_note = (
+        f"（严格限定在允许路径内：{', '.join(owned_paths)}）"
+        if owned_paths
+        else "（严格限定在任务分配的文件范围内）"
+    )
+    if isolation == "shared":
+        boundary = (
+            f"所有子 Agent 与你共享工作区，严禁越界修改允许路径外的文件{scope_note}，"
+            "也严禁执行 git add / git commit / git checkout / git stash；并行写入的子 Agent 必须划分互不重叠的文件边界。"
+        )
+    else:
+        boundary = (
+            f"为并行写入的子 Agent 划分互不重叠的文件边界{scope_note}，"
+            "全部完成后由你统一整合、跑绿验收命令后再执行 git add / git commit。"
+        )
+    return (
+        f"{NATIVE_MULTI_AGENT_HEADER}\n"
+        f"- 为充分发挥编码潜能，若本任务涉及跨多文件调研、多子模块实现、代码与测试并行推进或复杂问题定位，不要单线程串行硬扛：{hint}，"
+        "主动拆出 2–4 个职责清晰的子 Agent 并行推进，再由你作为 Lead 统一汇总、集成并跑终验。\n"
+        "- 推荐分工：1) 只读调研子 Agent 并行摸清依赖、调用链与测试基线；2) 实现/测试子 Agent 按不重叠文件并行施工；3) 核验子 Agent 复查边界条件与回归风险。\n"
+        "- 克制原则：若任务仅需修改 1–2 个小文件且上下文清晰，直接原地快速完成，不必为并行而强拆。\n"
+        f"- 边界红线：{boundary}仅限使用当前 CLI 自身内置的多 Agent / subagent 工具，严禁递归调用外层 hflow 控制面命令。"
+    )
 
 MOCK_WORKER_SOURCE = '''import os
 import re
@@ -397,14 +485,74 @@ def load_state(repo_root: str, batch_id: str | None) -> tuple[str, dict]:
     return bid, json.loads(path.read_text(encoding="utf-8"))
 
 
+_BATCH_LOCKS_GUARD = threading.Lock()
+_BATCH_THREAD_LOCKS: dict[str, threading.Lock] = {}
+
+
+def _atomic_write_text(target: Path, content: str) -> None:
+    target.parent.mkdir(parents=True, exist_ok=True)
+    with tempfile.NamedTemporaryFile(
+        mode="w", dir=target.parent, encoding="utf-8", prefix=f".{target.name}-", suffix=".tmp", delete=False,
+    ) as tmp:
+        tmp_path = Path(tmp.name)
+        try:
+            tmp.write(content)
+            tmp.flush()
+            os.fsync(tmp.fileno())
+            tmp.close()
+            os.replace(tmp_path, target)
+        finally:
+            tmp_path.unlink(missing_ok=True)
+
+
 def save_state(repo_root: str, batch_id: str, state: dict) -> None:
     root = state_root_for_repo(repo_root)
     bdir = root / batch_id
     bdir.mkdir(parents=True, exist_ok=True)
-    (bdir / "state.json").write_text(
-        json.dumps(state, ensure_ascii=False, indent=2), encoding="utf-8"
-    )
-    (root / "latest").write_text(batch_id + "\n", encoding="utf-8")
+    _atomic_write_text(bdir / "state.json", json.dumps(state, ensure_ascii=False, indent=2))
+    _atomic_write_text(root / "latest", batch_id + "\n")
+
+
+@contextmanager
+def _batch_state_lock(repo_root: str, batch_id: str):
+    """Serialize v1 failover state read-modify-write across threads and overlapping processes.
+
+    Fails closed (raises RuntimeError) if OS file locking fails when ``fcntl`` is available.
+    """
+    bdir = state_root_for_repo(repo_root) / batch_id
+    bdir.mkdir(parents=True, exist_ok=True)
+    lock_path = bdir / ".failover.lock"
+    key = str(lock_path.resolve())
+    with _BATCH_LOCKS_GUARD:
+        tlock = _BATCH_THREAD_LOCKS.setdefault(key, threading.Lock())
+    with tlock:
+        fh = None
+        locked = False
+        try:
+            fh = lock_path.open("a+", encoding="utf-8")
+            try:
+                import fcntl
+            except ImportError:
+                fcntl = None
+            if fcntl is not None:
+                try:
+                    fcntl.flock(fh.fileno(), fcntl.LOCK_EX)
+                    locked = True
+                except OSError as exc:
+                    raise RuntimeError(f"Could not acquire v1 failover lock {lock_path}: {exc}") from exc
+            yield
+        finally:
+            if fh is not None:
+                if locked:
+                    try:
+                        import fcntl
+                        fcntl.flock(fh.fileno(), fcntl.LOCK_UN)
+                    except (ImportError, OSError):
+                        pass
+                try:
+                    fh.close()
+                except OSError:
+                    pass
 
 
 def _publish_viz_with_background_tab(publish, *, open_tab, **options) -> None:
@@ -782,11 +930,13 @@ def hc_read(tid: str, lines: int = 60) -> str:
 DEFAULT_HEARTBEAT_SEC = 30
 DEFAULT_IDLE_NUDGE_SEC = 30
 DEFAULT_IDLE_SETTLE_SEC = 45
+DEFAULT_WAIT_TIMEOUT_SEC = 1200
 
 WORKING_FOOTER_PATTERNS = (
     re.compile(r"ctrl\+c\s+to\s+(?:stop|cancel|interrupt)", re.I),
     re.compile(r"esc\s+to\s+(?:stop|cancel|interrupt)", re.I),
     re.compile(r"press\s+esc\s+to\s+(?:stop|cancel|interrupt)", re.I),
+    re.compile(r"·\s*\d+\s+(?:subagent|task)\(s\)", re.I),
 )
 
 BRAILLE_ACTIVITY_RE = re.compile(
@@ -800,6 +950,7 @@ CURSOR_TOKEN_RE = re.compile(r"\b(\d+(?:\.\d+)?[kKmM]?\s+tokens)\b", re.I)
 
 IDLE_PROMPT_PATTERNS = (
     re.compile(r"^\s*→\s*(?:Add a follow-up|Plan,\s*search,\s*build anything)", re.I),
+    re.compile(r"^\s*[❯›>]\s*(?:Auto mode|Accept edits|Plan mode):", re.I),
     re.compile(r"^\s*[❯›>]\s*(?:Type your message|Ask anything|Send a message|Add a follow-up)?\s*$", re.I),
 )
 
@@ -807,6 +958,7 @@ ERROR_PROMPT_PATTERNS = (
     re.compile(r"(?:rate\s*limit\s*exceeded|quota\s*exceeded|too\s+many\s+requests|429\s+too\s+many)", re.I),
     re.compile(r"(?:authentication\s+failed|not\s+logged\s+in|unauthorized|invalid\s+api\s+key|credit\s+balance\s+is\s+too\s+low)", re.I),
     re.compile(r"(?:fatal\s+error|unhandled\s+exception|session\s+terminated|context\s+length\s+exceeded)", re.I),
+    re.compile(r"(?:^|\s)AGY_ERROR:|print\s+timeout\s+after\b", re.I),
 )
 
 FATAL_STARTUP_PATTERNS = (
@@ -829,6 +981,7 @@ FATAL_STARTUP_PATTERNS = (
     ),
     re.compile(r"connection\s+failed\s*\|\s*retrying", re.I),
     re.compile(r"EACCES:\s*permission\s+denied|operation\s+not\s+permitted", re.I),
+    re.compile(r"(?:^|\s)AGY_ERROR:", re.I),
 )
 
 _CODE_LINE_SKIP_RE = re.compile(r"^(?:[|+\-`\"'#>]|//|def\s|class\s|import\s|from\s)")
@@ -868,6 +1021,42 @@ def detect_fatal_startup_error(screen_text: str) -> str | None:
             if pat.search(ln):
                 return ln[:180]
     return None
+
+
+def detect_quota_exhausted_screen(screen_text: str) -> str | None:
+    """Return a quota-exhaustion excerpt, or None while the agent is actively working.
+
+    Inspects the bottom 30 non-empty ANSI-stripped lines. Active working markers in
+    the bottom 16 lines (matching ``infer_screen_activity``'s mid-screen window)
+    suppress detection so a live worker is never failed over.
+    """
+    tail = non_empty_tail_lines(screen_text, limit=30)
+    if not tail:
+        return None
+    bottom = "\n".join(tail[-16:])
+    for pat in WORKING_FOOTER_PATTERNS:
+        if pat.search(bottom):
+            return None
+    if BRAILLE_ACTIVITY_RE.search(bottom):
+        return None
+    from hflow import resources
+
+    return resources.detect_quota_exhausted(screen_text, tail_lines=30)
+
+
+def _redact_v1_quota_text(text: str, *, fallback: str = "quota exhausted", max_len: int = 180) -> str:
+    raw = (text or "").strip()
+    if not raw:
+        return fallback
+    try:
+        from hflow import selftest
+
+        cleaned = " ".join(selftest.redact_incident_text(raw).split())
+        if cleaned:
+            return cleaned[:max_len]
+    except Exception:
+        pass
+    return " ".join(raw.split())[:max_len]
 
 
 def screen_digest(screen_text: str) -> str:
@@ -915,7 +1104,12 @@ def infer_screen_activity(runner: str, screen_text: str) -> tuple[str, str]:
         for pat in IDLE_PROMPT_PATTERNS:
             if pat.search(ln):
                 is_idle_prompt = True
-                prompt_kind = "cursor-prompt" if "→" in ln else "prompt"
+                if "→" in ln:
+                    prompt_kind = "cursor-prompt"
+                elif re.search(r"(?:Auto mode|Accept edits|Plan mode):", ln, re.I):
+                    prompt_kind = "agy-prompt"
+                else:
+                    prompt_kind = "prompt"
                 break
         if is_idle_prompt:
             break
@@ -964,6 +1158,8 @@ def detect_trust_prompt(screen_text: str) -> str | None:
     if BRAILLE_ACTIVITY_RE.search(clean):
         return None
     if re.search(r"^\s*→\s*Add a follow-up", clean, re.M | re.I):
+        return None
+    if re.search(r"^\s*[❯›>]\s*(?:Auto mode|Accept edits|Plan mode):", clean, re.M | re.I):
         return None
     for danger in DANGEROUS_PROMPT_PATTERNS:
         if danger.search(clean):
@@ -1236,14 +1432,14 @@ def build_sync_footer(
             "\n\n[同步与隔离规则 - shared]\n"
             f"1. {scope}\n"
             "2. 你与其他并行 Worker 共享同一工作区，严禁执行 git add / git commit / git checkout / git stash 等改变 Git 索引或分支的操作。\n"
-            "3. 可在当前 Feature 内部自由使用自带 subagent 并行完成调研、实现与测试自检。\n"
+            "3. 复杂任务请主动使用当前 CLI 内置多 Agent / subagent 并行完成调研、分块实现与测试自检（并行写入需划分互不重叠的文件边界）。\n"
             "4. 完成编码与本地自检后，请务必执行以下命令通知外层主控（随后保持会话待命）：\n"
             f'touch "{ready_file}"\n'
         )
     return (
         "\n\n[同步与隔离规则 - worktree]\n"
         f"1. {scope}\n"
-        "2. 可在当前 Feature 内部自由使用自带 subagent 并行完成调研、实现与测试自检。\n"
+        "2. 复杂任务请主动使用当前 CLI 内置多 Agent / subagent 并行完成调研、分块实现与测试自检（并行写入需划分互不重叠的文件边界）。\n"
         "3. 完成编码与自检后，请在当前独立 worktree 分支执行 git add 与 git commit（不要切换分支或 git push）。\n"
         "4. 提交完成后务必执行以下命令通知外层主控（随后保持会话待命）：\n"
         f'touch "{ready_file}"\n'
@@ -1426,6 +1622,7 @@ def launch_hc_worker(
     isolation: str,
     auto_trust: bool = True,
     extra_env: dict[str, str] | None = None,
+    inject_multi_agent: bool = True,
 ) -> dict:
     name = job_info["name"]
     runner = job_info["runner"]
@@ -1438,9 +1635,17 @@ def launch_hc_worker(
         f"{k}={v}" for k, v in (extra_env or {}).items() if v is not None and k != "HFLOW_WORKER"
     ]
     env_prefix = ["env", "HFLOW_WORKER=1", *extra_env_args, *inherited_proxy_env_args()]
+    multi_agent_block = ""
+    if inject_multi_agent and runner != "mock" and NATIVE_MULTI_AGENT_HEADER not in prompt_text:
+        directive = build_native_multi_agent_directive(
+            runner, isolation=isolation, readonly=False, owned_paths=owned_paths,
+        )
+        if directive:
+            multi_agent_block = f"\n\n{directive}"
     combined_prompt = (
         DYNAMIC_FEATURE_PREAMBLE
         + prompt_text
+        + multi_agent_block
         + build_sync_footer(ready_file, isolation=isolation, owned_paths=owned_paths)
     )
 
@@ -1523,10 +1728,34 @@ def close_terminal_by_id(
     return True
 
 
+_HC_TERMINAL_ABSENT_RE = re.compile(
+    r"not\s+found|no\s+such|unknown\s+terminal|does\s+not\s+exist",
+    re.IGNORECASE,
+)
+
+
+def _hc_terminal_confirmed_gone(tid: str) -> bool:
+    """Confirm a Herdr terminal is genuinely finished or absent (never trusting unparseable/errored hc get)."""
+    res = run_cmd([hc_bin(), "get", tid, "--json"])
+    if res.returncode == 0:
+        if not (res.stdout or "").strip():
+            return False
+        try:
+            data = json.loads(res.stdout)
+        except json.JSONDecodeError:
+            return False
+        return isinstance(data, dict) and data.get("state") == "finished"
+    combined = f"{res.stderr or ''}\n{res.stdout or ''}"
+    return bool(_HC_TERMINAL_ABSENT_RE.search(combined))
+
+
 def close_worker_window_and_terminal(
     state: dict, w: dict, ls_data: dict | None = None
-) -> None:
-    """Close a single worker's Herdr pane/tab (never touching caller's) and kill/rm its hc terminal."""
+) -> bool:
+    """Close a single worker's Herdr pane/tab (never touching caller's) and kill/rm its hc terminal.
+
+    Returns False if ``hc kill`` / ``hc rm`` failed and the terminal cannot be confirmed gone/finished.
+    """
     caller_tab = state.get("caller_tab")
     caller_pane = state.get("caller_pane")
     caller_tid = state.get("caller_terminal") or os.environ.get("HC_TERMINAL_ID", "").strip() or None
@@ -1534,9 +1763,14 @@ def close_worker_window_and_terminal(
 
     if state.get("view") == "hidden" and not w.get("pane_id") and not w.get("tab_id"):
         if tid and (not caller_tid or tid != caller_tid):
-            run_cmd([hc_bin(), "kill", tid])
-            run_cmd([hc_bin(), "rm", tid])
-        return
+            kill_res = run_cmd([hc_bin(), "kill", tid])
+            rm_res = run_cmd([hc_bin(), "rm", tid])
+            if (kill_res is not None and getattr(kill_res, "returncode", 0) != 0) or (
+                rm_res is not None and getattr(rm_res, "returncode", 0) != 0
+            ):
+                if not _hc_terminal_confirmed_gone(tid):
+                    return False
+        return True
 
     if ls_data is None:
         ls_data = herdr_app_ls()
@@ -1573,8 +1807,14 @@ def close_worker_window_and_terminal(
                 herdr_app_do("pane.close", {"pane": pane_id})
 
     if tid and (not caller_tid or tid != caller_tid):
-        run_cmd([hc_bin(), "kill", tid])
-        run_cmd([hc_bin(), "rm", tid])
+        kill_res = run_cmd([hc_bin(), "kill", tid])
+        rm_res = run_cmd([hc_bin(), "rm", tid])
+        if (kill_res is not None and getattr(kill_res, "returncode", 0) != 0) or (
+            rm_res is not None and getattr(rm_res, "returncode", 0) != 0
+        ):
+            if not _hc_terminal_confirmed_gone(tid):
+                return False
+    return True
 
 
 def place_worker_windows(
@@ -1913,6 +2153,8 @@ def wait_single_worker(
     last_screen_poll = 0.0
     last_fatal_poll = 0.0
     fatal_hits = 0
+    last_quota_poll = 0.0
+    quota_hits = 0
     last_digest: str | None = None
     last_change_ts = start_ts
     idle_since: float | None = None
@@ -1957,6 +2199,43 @@ def wait_single_worker(
             if now - blocked_since >= 45.0 or now >= deadline:
                 return "BLOCKED", info
         elif outcome is not None:
+            if (
+                runner != "mock"
+                and not ready_file.is_file()
+                and (outcome == "ERROR" or outcome == "EXITED" or outcome.startswith("EXITED("))
+            ):
+                try:
+                    settled_screen = hc_read(tid, lines=40)
+                except Exception:
+                    settled_screen = ""
+                if settled_screen:
+                    if outcome == "ERROR":
+                        settled_quota = detect_quota_exhausted_screen(settled_screen)
+                    else:
+                        from hflow import resources
+
+                        settled_quota = resources.detect_quota_exhausted(settled_screen, tail_lines=30)
+                    if settled_quota:
+                        redacted = _redact_v1_quota_text(settled_quota)
+                        ts_label = time.strftime("%H:%M:%S")
+                        print(
+                            f"[hflow] [{ts_label}] QUOTA-EXHAUSTED worker '{wname}' ({tid}, {runner}) "
+                            f"检测到额度耗尽 ({outcome}): {redacted}",
+                            file=sys.stderr,
+                            flush=True,
+                        )
+                        _record_v1_incident(
+                            runner,
+                            redacted,
+                            source="quota_exhausted",
+                            failure_domain="quota_exhausted",
+                        )
+                        info_out = dict(info) if isinstance(info, dict) else {}
+                        info_out["quota_error"] = redacted
+                        info_out["failure_domain"] = "quota_exhausted"
+                        info_out["settled_outcome"] = outcome
+                        record_progress("QUOTA_EXHAUSTED", redacted[:80], 0.0)
+                        return "QUOTA_EXHAUSTED", info_out
             record_progress(outcome, "settled")
             return outcome, info
         else:
@@ -1979,6 +2258,7 @@ def wait_single_worker(
             )
 
             if status_state == "working":
+                quota_hits = 0
                 idle_since = None
                 last_change_ts = now
                 record_progress("WORKING", f"hc:{status_state}")
@@ -2001,6 +2281,46 @@ def wait_single_worker(
                     last_change_ts = time.time()
                     continue
 
+            # Fast quota exhaustion at startup (cur_turn == pre_turn) and mid-run (cur_turn > pre_turn).
+            # Two consecutive hits are required; working status or a non-match resets the streak.
+            if (
+                (cur_turn == pre_turn or cur_turn > pre_turn)
+                and runner != "mock"
+                and status_state != "working"
+                and not ready_file.is_file()
+                and (now - last_quota_poll) >= 1.5
+            ):
+                last_quota_poll = now
+                if cached_screen is None:
+                    cached_screen = hc_read(tid, lines=40)
+                quota_err = detect_quota_exhausted_screen(cached_screen)
+                if quota_err:
+                    quota_hits += 1
+                    if quota_hits >= 2:
+                        if ready_file.is_file():
+                            return "READY", info
+                        redacted = _redact_v1_quota_text(quota_err)
+                        ts_label = time.strftime("%H:%M:%S")
+                        print(
+                            f"[hflow] [{ts_label}] QUOTA-EXHAUSTED worker '{wname}' ({tid}, {runner}) "
+                            f"检测到额度耗尽: {redacted}",
+                            file=sys.stderr,
+                            flush=True,
+                        )
+                        _record_v1_incident(
+                            runner,
+                            redacted,
+                            source="quota_exhausted",
+                            failure_domain="quota_exhausted",
+                        )
+                        info_out = dict(info) if isinstance(info, dict) else {}
+                        info_out["quota_error"] = redacted
+                        info_out["failure_domain"] = "quota_exhausted"
+                        record_progress("QUOTA_EXHAUSTED", redacted[:80], 0.0)
+                        return "QUOTA_EXHAUSTED", info_out
+                else:
+                    quota_hits = 0
+
             # Fail-Fast startup fatal error detection (applies to ALL runners while still at pre_turn)
             if (
                 cur_turn == pre_turn
@@ -2009,7 +2329,8 @@ def wait_single_worker(
                 and (now - last_fatal_poll) >= 1.5
             ):
                 last_fatal_poll = now
-                cached_screen = hc_read(tid, lines=40)
+                if cached_screen is None:
+                    cached_screen = hc_read(tid, lines=40)
                 fatal_err = detect_fatal_startup_error(cached_screen)
                 if fatal_err:
                     fatal_hits += 1
@@ -2045,6 +2366,7 @@ def wait_single_worker(
                         idle_since = None
 
                 if act == "working":
+                    quota_hits = 0
                     idle_since = None
                     last_change_ts = now
                     record_progress("WORKING", det, 0.0)
@@ -2213,7 +2535,7 @@ def print_review_report(
         tail_lines = [ln for ln in screen.splitlines() if ln.strip()][-35:]
         lp = (last_progress or {}).get(w["name"]) or {}
         extra_note = ""
-        if outcome in ("TIMEOUT", "IDLE_NO_READY", "ERROR", "FAILED_STARTUP") and lp:
+        if outcome in ("TIMEOUT", "IDLE_NO_READY", "ERROR", "FAILED_STARTUP", "QUOTA_EXHAUSTED") and lp:
             extra_note = f"  LAST={lp.get('state')}:{lp.get('detail')}"
 
         print("------------------------------------------------------------")
@@ -2225,6 +2547,12 @@ def print_review_report(
             print(
                 f"  [提示] 该 worker 启动阶段出现致命错误，已触发 Fail-Fast 提前收口；"
                 f"可执行 hflow retry --wait -j {w['name']} <runner> 快速更换 runner 重跑。"
+            )
+        elif outcome == "QUOTA_EXHAUSTED":
+            print(
+                "  [提示] 该 worker 检测到额度耗尽，自动补位未完成或已达上限；"
+                "可执行 hflow retry --wait -j "
+                f"{w['name']} <runner> 换一个健康 runner 重跑。"
             )
         elif outcome == "IDLE_NO_READY":
             print(
@@ -2285,6 +2613,239 @@ def print_review_report(
     return 1 if has_issue else 0
 
 
+def select_v1_failover_runner(
+    failed_runner: str,
+    *,
+    tried_runners=(),
+    tried_buckets=(),
+    available_check=None,
+    health_check=None,
+) -> str | None:
+    """Pick an installed, healthy replacement, preferring a different quota bucket and the same tier."""
+    from hflow import resources
+
+    ledger = _v1_existing_ledger() if health_check is None else None
+    stack = None
+    if available_check is None:
+        try:
+            from hflow import model_stack
+
+            stack = model_stack.ModelStack()
+        except Exception:
+            stack = None
+    now = time.time()
+
+    candidates: list[str] = []
+    for runner in RUNNERS:
+        if runner == "mock":
+            continue
+        try:
+            if available_check is not None:
+                installed = bool(available_check(runner))
+            else:
+                installed = bool(shutil.which(runner_bin(runner)))
+        except Exception:
+            installed = False
+        if not installed:
+            continue
+        if stack is not None:
+            try:
+                rid = resources._runner_id(runner)
+                executor = stack.runner_executor(rid)
+                if executor is not None and not executor[1].get("enabled", True):
+                    continue
+            except Exception:
+                pass
+        if health_check is not None:
+            try:
+                if not health_check(runner):
+                    continue
+            except Exception:
+                continue
+        elif ledger is not None:
+            try:
+                rid = resources._runner_id(runner)
+                recorded = ledger.get_runner_health(rid, host_id="local")
+                if recorded is not None and not recorded.is_usable(now=now):
+                    if recorded.retry_after > 0 and now >= recorded.retry_after:
+                        # Backoff expired: re-probe live when available_check is not mocked.
+                        if available_check is None:
+                            reprobed = resources.ResourceManager(ledger).probe_runner_health(rid, force=True)
+                            if not reprobed.is_usable(now=now):
+                                continue
+                    else:
+                        continue
+            except Exception:
+                pass
+        candidates.append(runner)
+    if not candidates:
+        return None
+    ranked = resources.rank_failover_candidates(
+        failed_runner,
+        candidates,
+        tried_runners=tried_runners,
+        tried_buckets=tried_buckets,
+    )
+    return ranked[0] if ranked else None
+
+
+def _load_worker_prompt_text(w: dict, batch_dir: Path) -> str:
+    paths: list[Path] = []
+    raw = w.get("prompt_file")
+    if raw:
+        paths.append(Path(raw))
+    paths.append(batch_dir / f"prompt-{w.get('name', '')}.md")
+    for path in paths:
+        try:
+            if path.is_file():
+                return path.read_text(encoding="utf-8")
+        except OSError:
+            continue
+    return ""
+
+
+def _record_quota_runtime_failure(runner: str, text: str) -> None:
+    """Best-effort ResourceManager backoff for a quota-exhausted v1 runner."""
+    try:
+        from hflow import resources
+
+        ledger = _v1_existing_ledger()
+        if ledger is None:
+            return
+        resources.ResourceManager(ledger).record_runtime_failure(runner, text or "quota_exhausted")
+    except Exception:
+        pass
+
+
+def _failover_quota_exhausted_worker(
+    *,
+    repo_root: str,
+    batch_id: str,
+    batch_dir: Path,
+    state: dict,
+    w: dict,
+    info: dict | None,
+    isolation: str,
+    auto_trust: bool,
+    tried_runners: list[str],
+    tried_buckets: list[str],
+    duration_secs: float,
+) -> str | None:
+    """Close the exhausted worker and spawn a replacement on the same worktree/branch.
+
+    Returns the new runner name, or None when no healthy replacement can be launched.
+    """
+    from hflow import resources
+
+    wname = w.get("name") or ""
+    old_runner = w.get("runner") or ""
+    quota_err = ""
+    if isinstance(info, dict):
+        quota_err = str(info.get("quota_error") or "")
+    _record_quota_runtime_failure(old_runner, quota_err or "quota_exhausted")
+    if old_runner and old_runner not in tried_runners:
+        tried_runners.append(old_runner)
+    try:
+        bucket = resources.runner_quota_bucket(old_runner)
+    except Exception:
+        bucket = ""
+    if bucket and bucket not in tried_buckets:
+        tried_buckets.append(bucket)
+    w["tried_runners"] = list(dict.fromkeys(tried_runners))
+    w["tried_buckets"] = list(dict.fromkeys(tried_buckets))
+
+    new_runner = select_v1_failover_runner(
+        old_runner,
+        tried_runners=tuple(tried_runners),
+        tried_buckets=tuple(tried_buckets),
+    )
+    ts_label = time.strftime("%H:%M:%S")
+    if not new_runner or new_runner == old_runner:
+        save_state(repo_root, batch_id, state)
+        print(
+            f"[hflow] [{ts_label}] worker '{wname}' ({old_runner}) 额度耗尽，没有其它健康 runner 可补位。",
+            file=sys.stderr,
+            flush=True,
+        )
+        return None
+
+    original = _load_worker_prompt_text(w, batch_dir)
+    next_round = int(w.get("round") or 1) + 1
+    quota_note = _redact_v1_quota_text(quota_err, fallback="quota exhausted")
+    handoff = (
+        f"[Quota Failover Handoff] Previous runner '{old_runner}' exhausted quota: {quota_note}.\n"
+        "Continue the same task in the existing worktree and branch. Do not discard partial work.\n\n"
+        f"{original}"
+    )
+    handoff_path = batch_dir / f"prompt-{wname}-failover-r{next_round}.md"
+    ready_file = batch_dir / f"ready-{wname}-r{next_round}"
+    try:
+        handoff_path.write_text(handoff, encoding="utf-8")
+        if ready_file.exists():
+            ready_file.unlink()
+        if close_worker_window_and_terminal(state, w) is False:
+            save_state(repo_root, batch_id, state)
+            print(
+                f"[hflow] [{ts_label}] 警告: worker '{wname}' 旧终端未能安全停止，中止自动补位以避免并发写入。",
+                file=sys.stderr,
+                flush=True,
+            )
+            return None
+        meta = launch_hc_worker(
+            {
+                "name": wname,
+                "runner": new_runner,
+                "prompt_file": str(handoff_path),
+                "owned_paths": list(w.get("owned_paths") or []),
+                "branch": w.get("branch"),
+                "worktree": w.get("worktree"),
+            },
+            batch_id,
+            batch_dir,
+            handoff,
+            ready_file,
+            isolation,
+            auto_trust,
+        )
+    except Exception as exc:
+        save_state(repo_root, batch_id, state)
+        print(
+            f"[hflow] [{ts_label}] 警告: worker '{wname}' 额度耗尽后补位失败: {exc}",
+            file=sys.stderr,
+            flush=True,
+        )
+        return None
+
+    w["runner"] = new_runner
+    w["tid"] = meta["tid"]
+    w["hc_name"] = meta["hc_name"]
+    w["prompt_file"] = str(handoff_path)
+    w["round"] = next_round
+    w["pre_turn"] = meta["pre_turn"]
+    w["pane_id"] = None
+    w["tab_id"] = None
+    if new_runner not in tried_runners:
+        tried_runners.append(new_runner)
+    w["failover_count"] = max(0, int(w.get("failover_count") or 0)) + 1
+    w["tried_runners"] = list(dict.fromkeys(tried_runners))
+    w["tried_buckets"] = list(dict.fromkeys(tried_buckets))
+    place_worker_windows(state, [w], is_retry=True)
+    save_state(repo_root, batch_id, state)
+    _publish_batch_viz(repo_root, batch_id, no_viz=state.get("no_viz", False))
+    _record_v1_telemetry(
+        old_runner,
+        ok=False,
+        outcome="QUOTA_EXHAUSTED",
+        duration_secs=duration_secs,
+    )
+    print(
+        f"[hflow] [{ts_label}] 额度耗尽自动补位: worker '{wname}' ({old_runner}) -> ({new_runner})",
+        file=sys.stderr,
+        flush=True,
+    )
+    return new_runner
+
+
 def wait_batch(
     repo_root: str,
     batch_id: str,
@@ -2298,6 +2859,8 @@ def wait_batch(
     wait_any: bool = False,
     verify_cmd: str | None = None,
     skip_verify: bool = False,
+    auto_failover: bool = True,
+    max_failovers: int = 2,
 ) -> int:
     _, state = load_state(repo_root, batch_id)
     batch_dir = state_root_for_repo(repo_root) / batch_id
@@ -2314,6 +2877,16 @@ def wait_batch(
     progress_lock = threading.Lock()
     stop_event = threading.Event()
     last_heartbeat = start_ts
+    max_failovers = max(0, int(max_failovers))
+    failover_counts: dict[str, int] = {
+        w["name"]: max(0, int(w.get("failover_count") or 0)) for w in targets
+    }
+    tried_runners: dict[str, list[str]] = {
+        w["name"]: list(w.get("tried_runners") or []) for w in targets
+    }
+    tried_buckets: dict[str, list[str]] = {
+        w["name"]: list(w.get("tried_buckets") or []) for w in targets
+    }
 
     pool = concurrent.futures.ThreadPoolExecutor(max_workers=max(1, len(targets)))
     try:
@@ -2341,10 +2914,111 @@ def wait_batch(
             now = time.time()
             for fut in done_set:
                 wname = futs[fut]
-                outcome, _ = fut.result()
+                outcome, info = fut.result()
+                w = target_by_name[wname]
+                if outcome == "QUOTA_EXHAUSTED" and auto_failover:
+                    requeue_worker = False
+                    try:
+                        lock_ctx = _batch_state_lock(repo_root, batch_id)
+                    except (OSError, RuntimeError) as exc:
+                        print(
+                            f"[hflow] 警告: worker '{wname}' 无法获取故障转移状态锁，中止自动补位: {exc}",
+                            file=sys.stderr,
+                            flush=True,
+                        )
+                        lock_ctx = None
+                    if lock_ctx is not None:
+                        try:
+                            with lock_ctx:
+                                try:
+                                    _, fresh_state = load_state(repo_root, batch_id)
+                                except SystemExit:
+                                    fresh_state = state
+                                fresh_w = next(
+                                    (item for item in fresh_state.get("workers", []) if item.get("name") == wname),
+                                    None,
+                                )
+                                if fresh_w is not None and (
+                                    fresh_w.get("round") != w.get("round")
+                                    or fresh_w.get("tid") != w.get("tid")
+                                ):
+                                    # An overlapping wait_batch already replaced this worker; adopt it instead of duplicating.
+                                    w.update(fresh_w)
+                                    state["workers"] = [
+                                        w if item.get("name") == wname else item for item in fresh_state.get("workers", [])
+                                    ]
+                                    failover_counts[wname] = max(0, int(w.get("failover_count") or 0))
+                                    tried_runners[wname] = list(w.get("tried_runners") or [])
+                                    tried_buckets[wname] = list(w.get("tried_buckets") or [])
+                                    requeue_worker = True
+                                else:
+                                    active_state = fresh_state if fresh_w is not None else state
+                                    active_w = fresh_w if fresh_w is not None else w
+                                    persisted_count = max(
+                                        failover_counts.get(wname, 0),
+                                        int(active_w.get("failover_count") or 0),
+                                    )
+                                    failover_counts[wname] = persisted_count
+                                    merged_runners = list(
+                                        dict.fromkeys([*list(active_w.get("tried_runners") or []), *tried_runners.get(wname, [])])
+                                    )
+                                    merged_buckets = list(
+                                        dict.fromkeys([*list(active_w.get("tried_buckets") or []), *tried_buckets.get(wname, [])])
+                                    )
+                                    tried_runners[wname] = merged_runners
+                                    tried_buckets[wname] = merged_buckets
+                                    if persisted_count < max_failovers:
+                                        replaced = _failover_quota_exhausted_worker(
+                                            repo_root=repo_root,
+                                            batch_id=batch_id,
+                                            batch_dir=batch_dir,
+                                            state=active_state,
+                                            w=active_w,
+                                            info=info if isinstance(info, dict) else None,
+                                            isolation=isolation,
+                                            auto_trust=bool(effective_auto_trust),
+                                            tried_runners=tried_runners[wname],
+                                            tried_buckets=tried_buckets[wname],
+                                            duration_secs=max(0.0, now - start_ts),
+                                        )
+                                        if replaced:
+                                            w.update(active_w)
+                                            state["workers"] = [
+                                                w if item.get("name") == wname else item
+                                                for item in active_state.get("workers", [])
+                                            ]
+                                            failover_counts[wname] = max(
+                                                persisted_count + 1,
+                                                int(w.get("failover_count") or 0),
+                                            )
+                                            requeue_worker = True
+                        except (OSError, RuntimeError) as exc:
+                            print(
+                                f"[hflow] 警告: worker '{wname}' 无法获取故障转移状态锁，中止自动补位: {exc}",
+                                file=sys.stderr,
+                                flush=True,
+                            )
+                    if requeue_worker:
+                        with progress_lock:
+                            progress.pop(wname, None)
+                        new_fut = pool.submit(
+                            wait_single_worker,
+                            w,
+                            batch_dir,
+                            deadline,
+                            effective_auto_trust,
+                            auto_nudge,
+                            idle_nudge_sec,
+                            idle_settle_sec,
+                            progress,
+                            progress_lock,
+                            stop_event,
+                        )
+                        futs[new_fut] = wname
+                        pending.add(new_fut)
+                        continue
                 outcomes[wname] = outcome
                 _publish_batch_viz(repo_root, batch_id, no_viz=state.get("no_viz", False))
-                w = target_by_name[wname]
                 chg = scoped_dirty_count(w, isolation, repo_root)
                 ts_label = time.strftime("%H:%M:%S")
                 elapsed = int(now - start_ts)
@@ -2819,6 +3493,7 @@ def cmd_spawn(args) -> int:
             idle_settle_sec=args.idle_settle,
             verify_cmd=getattr(args, "verify", None),
             skip_verify=getattr(args, "no_verify", False),
+            auto_failover=not getattr(args, "no_auto_failover", False),
         )
     return 0
 
@@ -2841,6 +3516,7 @@ def cmd_wait(args) -> int:
         wait_any=getattr(args, "wait_any", False),
         verify_cmd=getattr(args, "verify", None),
         skip_verify=getattr(args, "no_verify", False),
+        auto_failover=not getattr(args, "no_auto_failover", False),
     )
 
 
@@ -2986,6 +3662,7 @@ def cmd_retry(args) -> int:
             idle_settle_sec=args.idle_settle,
             verify_cmd=getattr(args, "verify", None),
             skip_verify=getattr(args, "no_verify", False),
+            auto_failover=not getattr(args, "no_auto_failover", False),
         )
     return 0
 
@@ -3079,6 +3756,7 @@ def cmd_fix(args) -> int:
             idle_settle_sec=args.idle_settle,
             verify_cmd=getattr(args, "verify", None),
             skip_verify=getattr(args, "no_verify", False),
+            auto_failover=not getattr(args, "no_auto_failover", False),
         )
     return 0
 
@@ -3289,6 +3967,11 @@ def register_v1_subcommands(sub, *, include_status: bool = True, include_wait: b
             default=DEFAULT_IDLE_SETTLE_SEC,
             help=f"催办后仍静默 N 秒则以 IDLE_NO_READY 提前破死锁收口（默认 {DEFAULT_IDLE_SETTLE_SEC}）",
         )
+        sp.add_argument(
+            "--no-auto-failover",
+            action="store_true",
+            help="禁用额度耗尽时自动切换到其它健康 runner（默认自动补位，最多 2 次）",
+        )
 
     sp_spawn = sub.add_parser("spawn", help="按难度批量拉起 Feature Worker（支持 shared / worktree 双模式）")
     sp_spawn.add_argument("--batch", help="指定批次 ID（默认时间戳）")
@@ -3307,7 +3990,10 @@ def register_v1_subcommands(sub, *, include_status: bool = True, include_wait: b
     sp_spawn.add_argument("--copy-dirty", action="store_true", help="worktree 模式下把主工作区草稿改动带入各 worktree")
     sp_spawn.add_argument("--no-auto-trust", action="store_true", help="禁用自动确认目录信任/权限确认弹窗（默认自动授权）")
     sp_spawn.add_argument("--wait", action="store_true", help="派发后阻塞等待首轮全部完成并输出 Review 报告")
-    sp_spawn.add_argument("--timeout", type=int, default=600, help="等待超时秒数（默认 600）")
+    sp_spawn.add_argument(
+        "--timeout", type=int, default=DEFAULT_WAIT_TIMEOUT_SEC,
+        help=f"等待超时秒数（默认 {DEFAULT_WAIT_TIMEOUT_SEC}）",
+    )
     sp_spawn.add_argument("--verify", help="可选：全员就绪后在主工作区自动执行的验收命令（如 'npx tsc --noEmit && npm test'）")
     sp_spawn.add_argument("--no-verify", action="store_true", help="本次跳过 --verify 自动验证")
     sp_spawn.add_argument("--no-viz", action="store_true", help="关闭自动发布图快照与后台打开 Herdr Flow 面板")
@@ -3334,7 +4020,10 @@ def register_v1_subcommands(sub, *, include_status: bool = True, include_wait: b
         sp_wait = sub.add_parser("wait", help="等待当前批次（或指定批次/子任务）完成并打印 Review 报告")
         sp_wait.add_argument("--batch", help="指定批次 ID（默认最新）")
         sp_wait.add_argument("--no-auto-trust", action="store_true", help="禁用自动确认目录信任/权限确认弹窗")
-        sp_wait.add_argument("--timeout", type=int, default=600, help="等待超时秒数（默认 600）")
+        sp_wait.add_argument(
+            "--timeout", type=int, default=DEFAULT_WAIT_TIMEOUT_SEC,
+            help=f"等待超时秒数（默认 {DEFAULT_WAIT_TIMEOUT_SEC}）",
+        )
         sp_wait.add_argument("--any", dest="wait_any", action="store_true", help="首完即返：任意一个目标 worker 就绪即刻返回其 Review 报告")
         sp_wait.add_argument("--verify", help="可选：覆盖或指定全员就绪后执行的验收命令")
         sp_wait.add_argument("--no-verify", action="store_true", help="跳过批次记录的 --verify 自动验证")
@@ -3352,7 +4041,10 @@ def register_v1_subcommands(sub, *, include_status: bool = True, include_wait: b
     sp_retry.add_argument("--batch", help="指定批次 ID（默认最新）")
     sp_retry.add_argument("--no-auto-trust", action="store_true", help="禁用自动确认目录信任/权限确认弹窗")
     sp_retry.add_argument("--wait", action="store_true", help="重试后等待目标 worker 完成并输出报告")
-    sp_retry.add_argument("--timeout", type=int, default=600, help="等待超时秒数（默认 600）")
+    sp_retry.add_argument(
+        "--timeout", type=int, default=DEFAULT_WAIT_TIMEOUT_SEC,
+        help=f"等待超时秒数（默认 {DEFAULT_WAIT_TIMEOUT_SEC}）",
+    )
     sp_retry.add_argument("--verify", help="可选：覆盖或指定就绪后执行的验收命令")
     sp_retry.add_argument("--no-verify", action="store_true", help="跳过批次记录的 --verify 自动验证")
     add_wait_tuning_args(sp_retry)
@@ -3383,7 +4075,10 @@ def register_v1_subcommands(sub, *, include_status: bool = True, include_wait: b
     sp_fix = sub.add_parser("fix", help="把 Review 问题发回对应 Feature Worker 原会话原地返修")
     sp_fix.add_argument("--batch", help="指定批次 ID（默认最新）")
     sp_fix.add_argument("--wait", action="store_true", help="发送后等待返修完成并打印报告")
-    sp_fix.add_argument("--timeout", type=int, default=600, help="等待超时秒数（默认 600）")
+    sp_fix.add_argument(
+        "--timeout", type=int, default=DEFAULT_WAIT_TIMEOUT_SEC,
+        help=f"等待超时秒数（默认 {DEFAULT_WAIT_TIMEOUT_SEC}）",
+    )
     sp_fix.add_argument("--verify", help="可选：覆盖或指定返修就绪后执行的验收命令")
     sp_fix.add_argument("--no-verify", action="store_true", help="跳过批次记录的 --verify 自动验证")
     add_wait_tuning_args(sp_fix)

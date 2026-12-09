@@ -12,12 +12,21 @@ import re
 import shutil
 import signal
 import subprocess
+import sys
 from tempfile import TemporaryDirectory
 from threading import Lock, Thread, current_thread, main_thread
 import time
 from typing import Any, Protocol
 
-from . import memory as memory_module, model_stack, repo_rules, ui_verify, v1_driver, viz_auto
+from . import (
+    memory as memory_module,
+    model_stack,
+    repo_rules,
+    resources as resources_module,
+    ui_verify,
+    v1_driver,
+    viz_auto,
+)
 
 try:
     from . import prune
@@ -155,6 +164,13 @@ class _Attempt:
     event_cursor: int = 0
     started_at: float = 0.0
     verify_passed: bool | None = None
+    mode: str = ""
+    objective: str = ""
+    checks: list[str] | None = None
+    checkpoint_obj: NextCheckpoint | None = None
+    dependencies: list[dict[str, Any]] | None = None
+    teardown_failed: bool = False
+    failover_count: int = 0
 
 
 class _RunEvents:
@@ -359,12 +375,15 @@ def _delivery_fix_instructions(verdict: Any) -> list[str]:
 
 def _worker_error(result: dict[str, Any]) -> str:
     code = result.get("returncode", result.get("exit_code"))
+    status = result.get("status")
+    status_lower = status.lower() if isinstance(status, str) else ""
     if (
         result.get("ok") is False or result.get("passed") is False
-        or result.get("status") in ("failed", "error", "timeout", "blocked", "cancelled")
+        or status_lower in ("failed", "error", "timeout", "blocked", "cancelled", "quota_exhausted")
+        or str(result.get("failure_domain") or "").lower() == "quota_exhausted"
         or (type(code) is int and code != 0)
     ):
-        return str(result.get("error") or result.get("summary") or f"Worker failed ({code or result.get('status', 'error')})")
+        return str(result.get("error") or result.get("summary") or f"Worker failed ({code or status or 'error'})")
     return ""
 
 
@@ -403,6 +422,11 @@ class FormationOrchestrator:
         self.base_sha = ""
         self.mode = ""
         self._event_lock = Lock()
+        self._failover_lock = Lock()
+        self._exhausted_runners: set[str] = set()
+        self._exhausted_buckets: set[str] = set()
+        self._active_pool: list[str] = []
+        self._active_reviewers: list[str] = []
         self._run_events = _RunEvents(self)
         self._profiles: dict[str, RunnerProfile] = {}
 
@@ -533,13 +557,24 @@ class FormationOrchestrator:
                 candidates.append(runner)
         return candidates
 
+    def _target_fleet_nodes(self, *, shared_local_only: bool = False) -> list[FleetNode]:
+        if not self.fleet_nodes:
+            return []
+        target = "local" if shared_local_only else self.spec.fleet.target_host
+        if target in ("", "auto"):
+            return list(self.fleet_nodes)
+        if target == "local":
+            return [node for node in self.fleet_nodes if node.is_local]
+        return [node for node in self.fleet_nodes if target in (node.id, node.host_alias)]
+
     def _runners(self, *, preview: bool = False, readonly: bool = False) -> list[str]:
         candidates = self._candidate_ids(readonly=readonly)
         if preview or getattr(self.executor, "available_runners", None) is not None:
             return candidates
+        target_nodes = None if (readonly or not self.fleet_nodes) else self._target_fleet_nodes()
         profiles = self.resources.healthy_runners(
             candidates, require_readonly=readonly,
-            fleet_nodes=None if readonly else self.fleet_nodes or None,
+            fleet_nodes=target_nodes,
         )
         self._profiles.update((profile.id, profile) for profile in profiles)
         return [profile.id for profile in profiles]
@@ -576,11 +611,19 @@ class FormationOrchestrator:
         family = family or self._family(primary)
         if family in ("", "unknown", "mock"):
             return ""
+        with self._failover_lock:
+            exhausted = set(self._exhausted_runners)
+            exhausted_buckets = set(self._exhausted_buckets)
         eligible = [
             runner for runner in pool if runner != primary
+            and _runner_id(runner) not in exhausted
             and self._family(runner) not in (family, "", "unknown", "mock")
         ]
-        return next((runner for runner in eligible if self._family(runner) != avoid), next(iter(eligible), ""))
+        preferred = [
+            runner for runner in eligible
+            if resources_module.runner_quota_bucket(runner, self._profiles) not in exhausted_buckets
+        ] or eligible
+        return next((runner for runner in preferred if self._family(runner) != avoid), next(iter(preferred), ""))
 
     def _isolation(self, mode: str) -> str:
         if mode in ("race", "relay", "pair", "audit"):
@@ -772,6 +815,8 @@ class FormationOrchestrator:
         try:
             pool = self._runners()
             reviewers = self._runners(readonly=True)
+            self._active_pool = list(pool)
+            self._active_reviewers = list(reviewers)
             blockers = self._blockers(self.mode, pool, reviewers, preview=False)
             if blockers:
                 raise ValueError(" ".join(blockers))
@@ -805,23 +850,29 @@ class FormationOrchestrator:
                 self._cleanup_all_workers()
         return self._finish(result)
 
-    def _cleanup_attempt_worker(self, attempt: _Attempt, *, prune_empty_worktree: bool = False) -> None:
+    def _cleanup_attempt_worker(self, attempt: _Attempt, *, prune_empty_worktree: bool = False) -> bool:
         if attempt.handle is None:
-            return
+            return True
         handle = attempt.handle
         attempt.handle = None
         cleanup_one = getattr(self.executor, "cleanup_worker", None)
         if not callable(cleanup_one):
-            return
+            return True
         try:
-            cleanup_one(handle, prune_empty_worktree=prune_empty_worktree)
+            res = cleanup_one(handle, prune_empty_worktree=prune_empty_worktree)
         except TypeError:
             try:
-                cleanup_one(handle)
+                res = cleanup_one(handle)
             except Exception:
-                pass
+                attempt.handle = handle
+                return False
         except Exception:
-            pass
+            attempt.handle = handle
+            return False
+        if isinstance(res, dict) and res.get("ok") is False:
+            attempt.handle = handle
+            return False
+        return True
 
     def _cleanup_all_workers(self) -> None:
         cleanup_all = getattr(self.executor, "cleanup_workers", None)
@@ -931,7 +982,14 @@ class FormationOrchestrator:
         node = None
         if self.fleet_nodes and not readonly and runner in self._profiles:
             # Shared-isolation workers (no task worktree branch) cannot run over remote SSH/tmux.
-            hosts = "local" if (branch is None and self._isolation(mode) == "shared") else self.spec.fleet.target_host
+            shared_local = branch is None and self._isolation(mode) == "shared"
+            hosts = "local" if shared_local else self.spec.fleet.target_host
+            target_nodes = self._target_fleet_nodes(shared_local_only=shared_local)
+            eligible_nodes = (
+                self.resources.usable_fleet_nodes(self._profiles[runner], target_nodes)
+                if self.resources is not None and callable(getattr(self.resources, "usable_fleet_nodes", None))
+                else target_nodes
+            )
             limit_kwargs = {
                 "machine_limits": self.spec.fleet.machine_concurrency,
                 "default_limit": self.spec.fleet.default_max_concurrent,
@@ -941,14 +999,14 @@ class FormationOrchestrator:
                 hosts = next((
                     preferred for preferred in self.spec.fleet.preferred_nodes
                     if select_node(
-                        self.fleet_nodes,
+                        eligible_nodes,
                         preferred_host=preferred,
                         required_cli=self._profiles[runner].binary,
                         **limit_kwargs,
                     )
                 ), hosts)
             node = select_node(
-                self.fleet_nodes,
+                eligible_nodes,
                 preferred_host=hosts,
                 required_cli=self._profiles[runner].binary,
                 **limit_kwargs,
@@ -956,7 +1014,8 @@ class FormationOrchestrator:
             if node is None:
                 raise RuntimeError(f"No eligible fleet node for {runner} ({hosts})")
         verify_commands = _strings(self.spec.verify_command) if checks is None else checks
-        objective = objective or f"{self.spec.title}\n\n{self.spec.description}"
+        raw_objective = objective or f"{self.spec.title}\n\n{self.spec.description}"
+        objective = raw_objective
         criteria = list(self.spec.criteria)
         if self._repo_rules:
             rules = repo_rules.evaluate_repo_rules(
@@ -987,7 +1046,15 @@ class FormationOrchestrator:
             checkpoint=checkpoint.to_dict() if checkpoint else None, run_id=self.run_id,
             task_id=task_id, attempt_id=attempt_id, base_sha=base_sha, readonly=readonly, hypothesis=hypothesis,
         )
-        return _Attempt(task, event_cursor=event.seq)
+        return _Attempt(
+            task,
+            event_cursor=event.seq,
+            mode=mode,
+            objective=raw_objective,
+            checks=list(checks) if checks is not None else None,
+            checkpoint_obj=checkpoint,
+            dependencies=list(dependencies) if dependencies is not None else None,
+        )
 
     def _worker_event(self, event_type: str, attempt: _Attempt, **payload: Any) -> None:
         task = attempt.task
@@ -1014,16 +1081,51 @@ class FormationOrchestrator:
         self._worker_event("job.started", attempt)
         self._worker_event("worker_spawned", attempt, terminal_id=str(tid or ""))
 
+    def _reap_orphaned_claims(self, workspace: str, paths: list[str] | tuple[str, ...]) -> list[str]:
+        reap_fn = getattr(self.ledger, "reap_orphaned_claims", None)
+        if not callable(reap_fn):
+            return []
+
+        def _is_gone(tid: str) -> bool:
+            try:
+                return bool(v1_driver._hc_terminal_confirmed_gone(tid))
+            except Exception:
+                return False
+
+        reaped = reap_fn(
+            workspace,
+            list(paths),
+            exclude_run_id=self.run_id,
+            is_terminal_gone=_is_gone,
+        )
+        if reaped:
+            print(
+                f"[hflow] Reaped {len(reaped)} orphaned write claim(s) from dead/completed run(s): "
+                f"{', '.join(reaped)}",
+                file=sys.stderr,
+                flush=True,
+            )
+        return reaped
+
     def _claim(self, attempt: _Attempt, lease_secs: float = 3600.0):
         task = attempt.task
-        if task.role == "integrator":
-            return self.ledger.acquire_claim(WriteClaim(
-                new_id("claim"), self.run_id, task.task_id, task.attempt_id, task.work_dir,
-                task.paths, time.time() + lease_secs,
-            ))
-        return self.memory.claim_write_scope(
-            self.run_id, task.task_id, task.attempt_id, task.work_dir, task.paths, lease_secs=lease_secs,
-        )
+
+        def _acquire():
+            if task.role == "integrator":
+                return self.ledger.acquire_claim(WriteClaim(
+                    new_id("claim"), self.run_id, task.task_id, task.attempt_id, task.work_dir,
+                    task.paths, time.time() + lease_secs,
+                ))
+            return self.memory.claim_write_scope(
+                self.run_id, task.task_id, task.attempt_id, task.work_dir, task.paths, lease_secs=lease_secs,
+            )
+
+        try:
+            return _acquire()
+        except LedgerConflictError:
+            if not self._reap_orphaned_claims(task.work_dir, task.paths):
+                raise
+            return _acquire()
 
     def _worker_result(self, attempt: _Attempt, raw: Any) -> None:
         attempt.result = raw if isinstance(raw, dict) else (
@@ -1105,14 +1207,273 @@ class FormationOrchestrator:
         self.ledger.update_attempt(
             attempt.task.attempt_id, status=status, subject_sha=attempt.sha, error=attempt.error,
         )
-        self._record_attempt_telemetry(attempt, ok=ok, verify_passed=attempt.verify_passed)
+        failure_domain = "quota_exhausted" if (not ok and self._quota_failure_reason(attempt)) else ""
+        self._record_attempt_telemetry(
+            attempt, ok=ok, verify_passed=attempt.verify_passed, failure_domain=failure_domain,
+        )
         payload = {"ok": ok, "passed": ok, "status": status, "error": attempt.error}
         self._worker_event("job.finished", attempt, **payload)
         self._worker_event("worker_completed", attempt, **payload)
         if ok:
             self._worker_event("delivery.ready", attempt)
 
-    def _run_worker(self, attempt: _Attempt, *, shared: bool = False, relay: bool = False) -> _Attempt:
+    def _failover_pool(self, pool: list[str] | None = None) -> list[str]:
+        if pool:
+            return list(pool)
+        if self._active_pool:
+            return list(self._active_pool)
+        return self._runners()
+
+    def _failover_reviewers(self, reviewers: list[str] | None = None) -> list[str]:
+        if reviewers:
+            return list(reviewers)
+        if self._active_reviewers:
+            return list(self._active_reviewers)
+        return self._runners(readonly=True)
+
+    @staticmethod
+    def _redact_quota_excerpt(text: str, *, fallback: str = "quota_exhausted", max_len: int = 180) -> str:
+        raw = (text or "").strip()
+        if not raw:
+            return fallback
+        try:
+            from . import selftest
+            cleaned = " ".join(selftest.redact_incident_text(raw).split())
+            if cleaned:
+                return cleaned[:max_len]
+        except Exception:
+            pass
+        return " ".join(raw.split())[:max_len]
+
+    @staticmethod
+    def _quota_failure_reason(attempt_or_result: Any, error_text: str = "") -> str | None:
+        result: dict[str, Any] = {}
+        err = error_text
+        if isinstance(attempt_or_result, _Attempt):
+            if isinstance(attempt_or_result.result, dict):
+                result = attempt_or_result.result
+            err = err or attempt_or_result.error or _worker_error(result)
+            if (
+                not err
+                and str(result.get("status") or "").upper() != "QUOTA_EXHAUSTED"
+                and str(result.get("failure_domain") or "").lower() != "quota_exhausted"
+            ):
+                return None
+        elif isinstance(attempt_or_result, AuditVerdict):
+            if (attempt_or_result.passed or attempt_or_result.decision in ("pass", "fail")) and not err:
+                return None
+            result = attempt_or_result.to_dict()
+            err = err or attempt_or_result.summary or "\n".join(attempt_or_result.defects)
+        elif isinstance(attempt_or_result, dict):
+            result = attempt_or_result
+            if (
+                not err
+                and str(result.get("status") or "").upper() != "QUOTA_EXHAUSTED"
+                and str(result.get("failure_domain") or "").lower() != "quota_exhausted"
+                and (
+                    result.get("passed") is True
+                    or str(result.get("decision") or "").strip().lower() in ("pass", "fail")
+                    or (result.get("ok") is True and result.get("decision") != "inconclusive")
+                )
+            ):
+                return None
+            err = err or _worker_error(result)
+            if not err and result.get("decision") == "inconclusive":
+                err = str(result.get("summary") or result.get("error") or "")
+        elif isinstance(attempt_or_result, str):
+            stripped = attempt_or_result.strip()
+            if stripped.startswith("{") and stripped.endswith("}"):
+                try:
+                    parsed = json.loads(stripped)
+                except ValueError:
+                    parsed = None
+                if isinstance(parsed, dict):
+                    return FormationOrchestrator._quota_failure_reason(parsed, error_text=error_text)
+            err = err or attempt_or_result
+
+        status = str(result.get("status") or "").strip()
+        domain = str(result.get("failure_domain") or "").strip().lower()
+        decision = str(result.get("decision") or "").strip().lower()
+        if (
+            decision in ("pass", "fail")
+            and status.upper() != "QUOTA_EXHAUSTED"
+            and domain != "quota_exhausted"
+            and not error_text
+        ):
+            return None
+        candidates: list[str] = []
+        if err:
+            candidates.append(err)
+        for key in ("error", "summary", "output_tail"):
+            val = result.get(key)
+            if isinstance(val, str) and val.strip():
+                candidates.append(val)
+        defects = result.get("defects")
+        if isinstance(defects, list) and decision not in ("pass", "fail"):
+            for item in defects:
+                if isinstance(item, str) and item.strip():
+                    candidates.append(item)
+
+        if status.upper() == "QUOTA_EXHAUSTED" or domain == "quota_exhausted":
+            for text in candidates:
+                matched = resources_module.detect_quota_exhausted(text)
+                if matched:
+                    return matched
+            fallback = next((text.strip() for text in candidates if text.strip()), "")
+            return (fallback or "quota_exhausted")[:180]
+
+        code = result.get("returncode", result.get("exit_code"))
+        is_failure = bool(
+            err
+            or result.get("ok") is False
+            or result.get("passed") is False
+            or decision == "inconclusive"
+            or (type(code) is int and code != 0)
+        )
+        if not is_failure:
+            return None
+
+        for text in candidates:
+            matched = resources_module.detect_quota_exhausted(text)
+            if matched:
+                return matched
+        return None
+
+    def _record_quota_exhaustion(self, runner: str, reason: str, *, host_id: str = "local") -> None:
+        rid = _runner_id(runner)
+        bucket = resources_module.runner_quota_bucket(rid, self._profiles)
+        model_scoped = resources_module.is_model_capacity_error(reason)
+        with self._failover_lock:
+            if rid:
+                self._exhausted_runners.add(rid)
+            if bucket and not model_scoped:
+                self._exhausted_buckets.add(bucket)
+        if self.resources is not None and callable(getattr(self.resources, "record_runtime_failure", None)):
+            failure_text = reason if resources_module.is_quota_exhausted(reason) else (
+                f"quota_exhausted: {reason}" if reason else "quota_exhausted"
+            )
+            self.resources.record_runtime_failure(rid or runner, failure_text, host_id=host_id)
+
+    def _pick_failover_runner(
+        self,
+        failed_runner: str,
+        pool: list[str] | tuple[str, ...],
+        *,
+        tried_runners: set[str] | tuple[str, ...] = (),
+        tried_buckets: set[str] | tuple[str, ...] = (),
+        exclude_families: set[str] | tuple[str, ...] = (),
+        require_readonly: bool = False,
+        allow_same_bucket_fallback: bool = True,
+        require_known_family: bool = False,
+        shared_local_only: bool = False,
+    ) -> str | None:
+        with self._failover_lock:
+            exhausted_runners = set(self._exhausted_runners)
+            exhausted_buckets = set(self._exhausted_buckets)
+        all_tried_runners = {_runner_id(r) for r in tried_runners if r} | exhausted_runners
+        all_tried_buckets = {b for b in tried_buckets if b} | exhausted_buckets
+        candidates = [r for r in pool if _runner_id(r) not in all_tried_runners]
+        ranked = resources_module.rank_failover_candidates(
+            failed_runner,
+            candidates,
+            tried_runners=all_tried_runners,
+            tried_buckets=all_tried_buckets,
+            exclude_families=exclude_families,
+            profiles=self._profiles,
+            family_fn=self._family,
+            allow_same_bucket_fallback=allow_same_bucket_fallback,
+            require_known_family=require_known_family,
+        )
+        use_live_probe = (
+            self.resources is not None
+            and getattr(self.executor, "available_runners", None) is None
+        )
+        for candidate in ranked:
+            rid = _runner_id(candidate)
+            profile = self._profiles.get(candidate) or self._profiles.get(rid)
+            if profile is None and use_live_probe:
+                try:
+                    profile = self.resources._profile(rid)
+                except Exception:
+                    profile = None
+            if require_readonly and profile is not None and not profile.supports_readonly:
+                continue
+            if use_live_probe:
+                try:
+                    if self.fleet_nodes and not require_readonly and profile is not None:
+                        target_nodes = self._target_fleet_nodes(shared_local_only=shared_local_only)
+                        eligible_nodes = self.resources.usable_fleet_nodes(profile, target_nodes)
+                        hosts = "local" if shared_local_only else self.spec.fleet.target_host
+                        usable = select_node(
+                            eligible_nodes,
+                            preferred_host=hosts,
+                            required_cli=profile.binary,
+                            machine_limits=self.spec.fleet.machine_concurrency,
+                            default_limit=self.spec.fleet.default_max_concurrent,
+                        ) is not None
+                    else:
+                        usable = self.resources.probe_runner_health(rid).is_usable()
+                except Exception:
+                    usable = False
+                if not usable:
+                    continue
+            return candidate
+        return None
+
+    @classmethod
+    def _failover_handoff_note(cls, from_runner: str, error_excerpt: str, failover_round: int) -> str:
+        excerpt = cls._redact_quota_excerpt(error_excerpt, fallback="quota exhausted", max_len=160)
+        return (
+            f"[Failover Handoff #{failover_round}] Previous runner `{from_runner}` stopped due to quota "
+            f"exhaustion ({excerpt}). You are taking over the SAME workspace and branch. "
+            "First inspect `git status`, `git diff`, and any existing commits or edits in this workspace, "
+            "preserve valid progress, and finish the remaining task."
+        )
+
+    def _emit_failover(
+        self,
+        *,
+        task_id: str,
+        task_name: str,
+        from_runner: str,
+        to_runner: str,
+        from_attempt_id: str,
+        to_attempt_id: str,
+        error_excerpt: str,
+        failover_round: int,
+        max_failovers: int,
+    ) -> None:
+        from_bucket = resources_module.runner_quota_bucket(from_runner, self._profiles)
+        to_bucket = resources_module.runner_quota_bucket(to_runner, self._profiles)
+        excerpt = self._redact_quota_excerpt(error_excerpt, fallback="quota_exhausted", max_len=180)
+        self._event(
+            "runner.failover",
+            task_id=task_id or self.spec.task_id,
+            attempt_id=to_attempt_id,
+            from_runner=from_runner,
+            to_runner=to_runner,
+            from_bucket=from_bucket,
+            to_bucket=to_bucket,
+            from_attempt_id=from_attempt_id,
+            to_attempt_id=to_attempt_id,
+            reason="quota_exhausted",
+            error_excerpt=excerpt,
+            failover_round=failover_round,
+        )
+        print(
+            f"[hflow] 额度耗尽自动补位: task '{task_name}' ({from_runner}) -> ({to_runner}) "
+            f"(failover {failover_round}/{max_failovers})",
+            file=sys.stderr,
+        )
+
+    def _run_worker(
+        self,
+        attempt: _Attempt,
+        *,
+        shared: bool = False,
+        relay: bool = False,
+        preserve_worktree_on_quota: bool = False,
+    ) -> _Attempt:
         claim = None
         try:
             if not attempt.task.readonly:
@@ -1126,11 +1487,136 @@ class FormationOrchestrator:
         except Exception as exc:
             attempt.error = str(exc) or type(exc).__name__
         finally:
-            if claim is not None:
+            teardown_ok = True
+            if attempt.error:
+                is_quota = preserve_worktree_on_quota and self._quota_failure_reason(attempt) is not None
+                teardown_ok = self._cleanup_attempt_worker(attempt, prune_empty_worktree=not is_quota)
+                attempt.teardown_failed = not teardown_ok
+            # Tear down the failed worker BEFORE releasing its write claim; if teardown fails,
+            # keep the claim active to prevent concurrent writes by a replacement runner.
+            if claim is not None and teardown_ok:
                 self.ledger.release_claim(claim.claim_id)
             self._complete(attempt)
-            if attempt.error:
-                self._cleanup_attempt_worker(attempt, prune_empty_worktree=True)
+        return attempt
+
+    def _run_worker_with_failover(
+        self,
+        attempt: _Attempt,
+        *,
+        pool: list[str],
+        shared: bool = False,
+        relay: bool = False,
+        mode: str | None = None,
+        exclude_families: set[str] | tuple[str, ...] = (),
+        on_replace: Any = None,
+        pick_runner_fn: Any = None,
+        initial_failover_round: int = 0,
+        tried_runners: set[str] | tuple[str, ...] = (),
+        tried_buckets: set[str] | tuple[str, ...] = (),
+        require_known_family: bool = False,
+    ) -> _Attempt:
+        failover_round = max(0, int(initial_failover_round))
+        max_failovers = max(0, int(self.spec.qa_policy.max_quota_failovers))
+        seen_runners = {_runner_id(r) for r in tried_runners if r} | {_runner_id(attempt.task.runner)}
+        seen_buckets = {b for b in tried_buckets if b}
+        base_objective = attempt.objective or f"{self.spec.title}\n\n{self.spec.description}"
+        self._run_worker(attempt, shared=shared, relay=relay, preserve_worktree_on_quota=True)
+
+        while True:
+            quota_reason = self._quota_failure_reason(attempt) if attempt.error else None
+            if not quota_reason:
+                break
+            host_id = (attempt.task.node.id or attempt.task.node.host_alias) if attempt.task.node else "local"
+            self._record_quota_exhaustion(attempt.task.runner, quota_reason, host_id=host_id)
+            redacted_reason = self._redact_quota_excerpt(quota_reason)
+            if attempt.teardown_failed:
+                attempt.error = (
+                    f"Runner '{attempt.task.runner}' exhausted quota ({redacted_reason}), "
+                    "and old worker teardown failed; aborting replacement to prevent concurrent writes"
+                )
+                break
+            if not self.spec.qa_policy.enable_quota_failover or failover_round >= max_failovers:
+                break
+            from_runner = attempt.task.runner
+            from_bucket = resources_module.runner_quota_bucket(from_runner, self._profiles)
+            if from_bucket and not resources_module.is_model_capacity_error(quota_reason):
+                seen_buckets.add(from_bucket)
+            seen_runners.add(_runner_id(from_runner))
+            if callable(pick_runner_fn):
+                replacement_runner = pick_runner_fn(from_runner, seen_runners, seen_buckets)
+            else:
+                replacement_runner = self._pick_failover_runner(
+                    from_runner,
+                    pool,
+                    tried_runners=seen_runners,
+                    tried_buckets=seen_buckets,
+                    exclude_families=exclude_families,
+                    require_readonly=attempt.task.readonly,
+                    allow_same_bucket_fallback=True,
+                    require_known_family=require_known_family,
+                    shared_local_only=bool(shared and attempt.task.branch is None),
+                )
+            if not replacement_runner:
+                attempt.error = (
+                    f"Runner '{from_runner}' exhausted quota ({redacted_reason}) "
+                    "and no healthy replacement runner is available"
+                )
+                break
+            failover_round += 1
+            seen_runners.add(_runner_id(replacement_runner))
+            task = attempt.task
+            handoff = self._failover_handoff_note(from_runner, quota_reason, failover_round)
+            checkpoint_obj = attempt.checkpoint_obj
+            if checkpoint_obj is None and isinstance(task.checkpoint, dict):
+                try:
+                    checkpoint_obj = NextCheckpoint(**task.checkpoint)
+                except TypeError:
+                    checkpoint_obj = None
+            try:
+                replacement = self._prepare(
+                    task.name,
+                    replacement_runner,
+                    mode=mode or attempt.mode or self.mode or self.spec.formation or "solo",
+                    base_sha=task.base_sha,
+                    work_dir=task.work_dir,
+                    branch=task.branch,
+                    role=task.role,
+                    task_id=task.task_id,
+                    paths=list(task.paths),
+                    objective=f"{handoff}\n\n{base_objective}",
+                    checks=attempt.checks,
+                    readonly=task.readonly,
+                    checkpoint=checkpoint_obj,
+                    hypothesis=task.hypothesis,
+                    dependencies=attempt.dependencies,
+                )
+            except Exception as exc:
+                attempt.error = (
+                    f"Runner '{from_runner}' exhausted quota ({redacted_reason}); "
+                    f"failed to prepare replacement '{replacement_runner}': {exc}"
+                )
+                break
+            replacement.objective = base_objective
+            replacement.failover_count = failover_round
+            replacement.task.round_idx = task.round_idx
+            replacement.task.defects = list(task.defects)
+            replacement.task.feedback_text = task.feedback_text
+            self._emit_failover(
+                task_id=task.task_id,
+                task_name=task.name,
+                from_runner=from_runner,
+                to_runner=replacement_runner,
+                from_attempt_id=task.attempt_id,
+                to_attempt_id=replacement.task.attempt_id,
+                error_excerpt=quota_reason,
+                failover_round=failover_round,
+                max_failovers=max_failovers,
+            )
+            if callable(on_replace):
+                on_replace(replacement)
+            attempt = replacement
+            self._run_worker(attempt, shared=shared, relay=relay, preserve_worktree_on_quota=True)
+        attempt.failover_count = max(attempt.failover_count, failover_round)
         return attempt
 
     def _verify(
@@ -1248,11 +1734,16 @@ class FormationOrchestrator:
                 criteria=list(self.spec.criteria), readonly=True,
             )
         except (OSError, RuntimeError, ValueError, subprocess.TimeoutExpired) as exc:
-            return {"passed": False, "decision": "inconclusive", "summary": str(exc)}
+            summary = str(exc)
+            payload: dict[str, Any] = {"passed": False, "decision": "inconclusive", "summary": summary}
+            if resources_module.detect_quota_exhausted(summary):
+                payload["failure_domain"] = "quota_exhausted"
+            return payload
 
     def _run_audit(
         self, source: _Attempt, runner: str, *, kind: str, mode: str,
         verification: VerifyResult | None = None, depth: str = "strict",
+        exclude_families: set[str] | tuple[str, ...] = (),
     ) -> tuple[AuditVerdict, Path]:
         with TemporaryDirectory(prefix="hflow-audit-") as root:
             work_dir = self._review_workspace(source.task.work_dir, source.sha, root)
@@ -1261,13 +1752,85 @@ class FormationOrchestrator:
                 task_id=source.task.task_id, role="auditor", readonly=True, objective="独立核实指定快照是否满足验收标准。",
             )
             attempt.sha = source.sha
+            attempt_status = "completed"
+            attempt_error = ""
             try:
                 if verification is None:
                     verification = self._verify(attempt, self.spec.verify_command)
                 raw = self._headless_audit(attempt, depth=depth)
+                failover_round = 0
+                max_failovers = max(0, int(self.spec.qa_policy.max_quota_failovers))
+                tried_runners: set[str] = {_runner_id(runner)}
+                tried_buckets: set[str] = set()
+                reviewers_pool = self._failover_reviewers()
+                if exclude_families:
+                    excluded = {f for f in exclude_families if f and f not in ("unknown", "mock")}
+                else:
+                    src_family = self._family(source.task.runner)
+                    excluded = {src_family} if src_family and src_family not in ("", "unknown", "mock") else set()
+                while True:
+                    quota_reason = self._quota_failure_reason(raw)
+                    if not quota_reason:
+                        break
+                    self._record_quota_exhaustion(attempt.task.runner, quota_reason, host_id="local")
+                    if not self.spec.qa_policy.enable_quota_failover or failover_round >= max_failovers:
+                        attempt_status = "failed"
+                        attempt_error = quota_reason
+                        break
+                    from_runner = attempt.task.runner
+                    from_bucket = resources_module.runner_quota_bucket(from_runner, self._profiles)
+                    if from_bucket and not resources_module.is_model_capacity_error(quota_reason):
+                        tried_buckets.add(from_bucket)
+                    tried_runners.add(_runner_id(from_runner))
+                    replacement_runner = self._pick_failover_runner(
+                        from_runner,
+                        reviewers_pool,
+                        tried_runners=tried_runners,
+                        tried_buckets=tried_buckets,
+                        exclude_families=excluded,
+                        require_readonly=True,
+                        allow_same_bucket_fallback=True,
+                        require_known_family=True,
+                    )
+                    if not replacement_runner:
+                        attempt_status = "failed"
+                        attempt_error = quota_reason
+                        break
+                    self.ledger.update_attempt(
+                        attempt.task.attempt_id, status="failed", subject_sha=attempt.sha, error=quota_reason,
+                    )
+                    failover_round += 1
+                    tried_runners.add(_runner_id(replacement_runner))
+                    old_attempt = attempt
+                    attempt = self._prepare(
+                        f"{source.task.name}-{kind}",
+                        replacement_runner,
+                        mode=mode,
+                        base_sha=source.sha,
+                        work_dir=work_dir,
+                        task_id=source.task.task_id,
+                        role="auditor",
+                        readonly=True,
+                        objective="独立核实指定快照是否满足验收标准。",
+                    )
+                    attempt.sha = source.sha
+                    self._emit_failover(
+                        task_id=source.task.task_id,
+                        task_name=old_attempt.task.name,
+                        from_runner=from_runner,
+                        to_runner=replacement_runner,
+                        from_attempt_id=old_attempt.task.attempt_id,
+                        to_attempt_id=attempt.task.attempt_id,
+                        error_excerpt=quota_reason,
+                        failover_round=failover_round,
+                        max_failovers=max_failovers,
+                    )
+                    raw = self._headless_audit(attempt, depth=depth)
                 return self._submit_audit(attempt, verification, raw, kind)
             finally:
-                self.ledger.update_attempt(attempt.task.attempt_id, status="completed", subject_sha=attempt.sha)
+                self.ledger.update_attempt(
+                    attempt.task.attempt_id, status=attempt_status, subject_sha=attempt.sha, error=attempt_error,
+                )
 
     def _run_audit_only(self, reviewers: list[str], primary: str) -> dict[str, Any]:
         mainline = self._mainline()
@@ -1275,7 +1838,14 @@ class FormationOrchestrator:
             mainline.auditor_runner if mainline else primary, reviewers, family=mainline.model_family if mainline else "",
         )
         source = _Attempt(WorkerTask("audit", primary, self.repo, task_id=self.spec.task_id), sha=self.base_sha)
-        verdict, path = self._run_audit(source, audit_runner, kind="independent_audit", mode="audit")
+        exclude_families = (
+            {mainline.model_family or self._family(mainline.auditor_runner)}
+            if mainline is not None
+            else {self._family(primary)}
+        )
+        verdict, path = self._run_audit(
+            source, audit_runner, kind="independent_audit", mode="audit", exclude_families=exclude_families,
+        )
         comparison = None
         if mainline is not None:
             comparison = compare_verdicts(mainline, verdict).to_dict()
@@ -1408,7 +1978,9 @@ class FormationOrchestrator:
         spawned.task.round_idx = round_idx
         spawned.task.defects = list(defects)
         spawned.task.feedback_text = feedback
-        self._run_worker(spawned)
+        spawned = self._run_worker_with_failover(
+            spawned, pool=self._failover_pool(), mode=self.mode or self.spec.formation or "solo",
+        )
         attempt.handle = spawned.handle
         attempt.result = spawned.result
         attempt.sha = spawned.sha or attempt.sha
@@ -1452,13 +2024,23 @@ class FormationOrchestrator:
         return data
 
     def _qa_closeout(
-        self, attempt: _Attempt, reviewers: list[str], *, included_tasks: list[str] | None = None,
+        self,
+        attempt: _Attempt,
+        reviewers: list[str],
+        *,
+        included_tasks: list[str] | None = None,
         context: dict[str, Any] | None = None,
+        exclude_families: set[str] | tuple[str, ...] = (),
+        require_known_family: bool = False,
     ) -> dict[str, Any]:
         context = dict(context or {})
         active = attempt
         verification = VerifyResult("qa", "", active.sha, "not_run")
         qa_spec = replace(self.spec, formation=self.mode)
+        max_failovers = max(0, int(self.spec.qa_policy.max_quota_failovers))
+        qa_failovers = max(0, int(attempt.failover_count))
+        qa_exclude = {f for f in exclude_families if f and f not in ("", "unknown", "mock")}
+        qa_require_known = bool(require_known_family) or (not self.spec.qa_policy.skip_audit)
 
         def verify(command: str, _work_dir: str) -> VerifyResult:
             nonlocal verification
@@ -1477,41 +2059,217 @@ class FormationOrchestrator:
             )[0]
 
         def fix(round_idx: int, defects: list[str], feedback: str, runner: str) -> dict[str, Any]:
-            nonlocal active, verification
+            nonlocal active, verification, qa_failovers
+            pool = self._failover_pool()
+            with self._failover_lock:
+                exhausted = set(self._exhausted_runners)
+            swapped_from = ""
+            if _runner_id(runner) in exhausted:
+                if active.handle is not None and _runner_id(active.task.runner) not in exhausted:
+                    runner = active.task.runner
+                elif self.spec.qa_policy.enable_quota_failover and qa_failovers < max_failovers:
+                    replacement = self._pick_failover_runner(
+                        runner,
+                        pool,
+                        tried_runners={_runner_id(runner)},
+                        tried_buckets=set(),
+                        exclude_families=qa_exclude,
+                        require_known_family=qa_require_known,
+                    )
+                    if replacement:
+                        swapped_from = runner
+                        runner = replacement
+                    else:
+                        verification = VerifyResult("qa", "", active.sha, "not_run")
+                        return {
+                            "ok": False,
+                            "status": "QUOTA_EXHAUSTED",
+                            "failure_domain": "quota_exhausted",
+                            "error": active.error or f"Runner '{runner}' exhausted quota and no replacement is available",
+                        }
+                else:
+                    verification = VerifyResult("qa", "", active.sha, "not_run")
+                    return {
+                        "ok": False,
+                        "status": "QUOTA_EXHAUSTED",
+                        "failure_domain": "quota_exhausted",
+                        "error": active.error or f"Runner '{runner}' exhausted quota and failover limit reached",
+                    }
             if active.handle is None or runner != active.task.runner:
                 task = active.task
+                old_attempt_id = task.attempt_id
+                old_name = task.name
                 active = self._prepare(
                     f"{task.name}-fix-{round_idx}", runner, mode=self.mode, base_sha=active.sha,
                     work_dir=task.work_dir, branch=task.branch, paths=task.paths, task_id=task.task_id,
                     role=task.role, objective=f"{self.spec.title}\n\n修复 QA 发现的问题：\n{feedback}",
                 )
+                if swapped_from:
+                    qa_failovers += 1
+                    self._emit_failover(
+                        task_id=task.task_id,
+                        task_name=old_name,
+                        from_runner=swapped_from,
+                        to_runner=runner,
+                        from_attempt_id=old_attempt_id,
+                        to_attempt_id=active.task.attempt_id,
+                        error_excerpt="quota_exhausted",
+                        failover_round=qa_failovers,
+                        max_failovers=max_failovers,
+                    )
                 active.task.round_idx, active.task.defects, active.task.feedback_text = round_idx, defects, feedback
-                self._run_worker(active)
+                active = self._run_worker_with_failover(
+                    active,
+                    pool=pool,
+                    mode=self.mode,
+                    initial_failover_round=qa_failovers,
+                    exclude_families=qa_exclude,
+                    require_known_family=qa_require_known,
+                )
+                qa_failovers = max(qa_failovers, active.failover_count)
             else:
                 claim = self._claim(active)
+                dispatched_failed = False
+                quota_reason = None
                 try:
                     handle = self.executor.send_fix(active.handle, round_idx, defects, feedback)
                     if handle is False:
                         active.error = "Could not dispatch a QA fix"
-                        return {"ok": False}
-                    if handle is not None and handle is not True:
-                        active.handle = handle
-                    self._worker_result(active, self.executor.wait_worker(active.handle))
-                    if not active.error:
-                        active.sha = self._capture(active)
-                    self._complete(active)
+                        dispatched_failed = True
+                    else:
+                        if handle is not None and handle is not True:
+                            active.handle = handle
+                        self._worker_result(active, self.executor.wait_worker(active.handle))
+                        if not active.error:
+                            active.sha = self._capture(active)
+                        self._complete(active)
                 except (OSError, RuntimeError) as exc:
                     active.error = str(exc)
                     self._complete(active)
                 finally:
-                    self.ledger.release_claim(claim.claim_id)
+                    teardown_ok = True
+                    if active.error:
+                        quota_reason = self._quota_failure_reason(active)
+                        if quota_reason:
+                            teardown_ok = self._cleanup_attempt_worker(active, prune_empty_worktree=False)
+                            active.teardown_failed = not teardown_ok
+                    if teardown_ok:
+                        self.ledger.release_claim(claim.claim_id)
+                if dispatched_failed:
+                    return {"ok": False}
+                if quota_reason:
+                    host_id = (active.task.node.id or active.task.node.host_alias) if active.task.node else "local"
+                    self._record_quota_exhaustion(active.task.runner, quota_reason, host_id=host_id)
+                    redacted_reason = self._redact_quota_excerpt(quota_reason)
+                    if active.teardown_failed:
+                        active.error = (
+                            f"Runner '{active.task.runner}' exhausted quota ({redacted_reason}), "
+                            "and old worker teardown failed; aborting replacement to prevent concurrent writes"
+                        )
+                    elif self.spec.qa_policy.enable_quota_failover and qa_failovers < max_failovers:
+                        from_runner = active.task.runner
+                        from_bucket = resources_module.runner_quota_bucket(from_runner, self._profiles)
+                        tried_buckets = (
+                            {from_bucket}
+                            if (from_bucket and not resources_module.is_model_capacity_error(quota_reason))
+                            else set()
+                        )
+                        replacement_runner = self._pick_failover_runner(
+                            from_runner,
+                            pool,
+                            tried_runners={_runner_id(from_runner)},
+                            tried_buckets=tried_buckets,
+                            exclude_families=qa_exclude,
+                            allow_same_bucket_fallback=True,
+                            require_known_family=qa_require_known,
+                        )
+                        if replacement_runner:
+                            qa_failovers += 1
+                            task = active.task
+                            base_obj = f"{self.spec.title}\n\n修复 QA 发现的问题：\n{feedback}"
+                            handoff = self._failover_handoff_note(from_runner, quota_reason, qa_failovers)
+                            replacement = self._prepare(
+                                f"{task.name}-fix-{round_idx}",
+                                replacement_runner,
+                                mode=self.mode,
+                                base_sha=active.sha,
+                                work_dir=task.work_dir,
+                                branch=task.branch,
+                                paths=list(task.paths),
+                                task_id=task.task_id,
+                                role=task.role,
+                                objective=f"{handoff}\n\n{base_obj}",
+                            )
+                            replacement.objective = base_obj
+                            replacement.failover_count = qa_failovers
+                            replacement.task.round_idx = round_idx
+                            replacement.task.defects = list(defects)
+                            replacement.task.feedback_text = feedback
+                            self._emit_failover(
+                                task_id=task.task_id,
+                                task_name=task.name,
+                                from_runner=from_runner,
+                                to_runner=replacement_runner,
+                                from_attempt_id=task.attempt_id,
+                                to_attempt_id=replacement.task.attempt_id,
+                                error_excerpt=quota_reason,
+                                failover_round=qa_failovers,
+                                max_failovers=max_failovers,
+                            )
+                            active = self._run_worker_with_failover(
+                                replacement,
+                                pool=pool,
+                                mode=self.mode,
+                                initial_failover_round=qa_failovers,
+                                tried_runners={_runner_id(from_runner), _runner_id(replacement_runner)},
+                                tried_buckets=tried_buckets,
+                                exclude_families=qa_exclude,
+                                require_known_family=qa_require_known,
+                            )
+                            qa_failovers = max(qa_failovers, active.failover_count)
+                        else:
+                            active.error = (
+                                f"Runner '{from_runner}' exhausted quota ({redacted_reason}) "
+                                "and no healthy replacement runner is available"
+                            )
             verification = VerifyResult("qa", "", active.sha, "not_run")
             return active.result
 
         def escalate(action: dict[str, Any]) -> dict[str, Any]:
+            nonlocal qa_failovers
             self._event("escalation.triggered", **action)
+            next_runner = action.get("next_runner")
+            if not next_runner:
+                return {"applied": False}
+            with self._failover_lock:
+                exhausted = set(self._exhausted_runners)
+            primary_used = str(action.get("primary_runner") or "")
+            if (
+                primary_used
+                and _runner_id(primary_used) in exhausted
+                and (not self.spec.qa_policy.enable_quota_failover or qa_failovers >= max_failovers)
+            ):
+                return {"applied": False}
+            if _runner_id(next_runner) in exhausted:
+                if self.spec.qa_policy.enable_quota_failover and qa_failovers < max_failovers:
+                    alt = self._pick_failover_runner(
+                        next_runner,
+                        self._failover_pool(),
+                        tried_runners={_runner_id(next_runner)},
+                        tried_buckets=set(),
+                        exclude_families=qa_exclude,
+                        require_known_family=qa_require_known,
+                    )
+                    if alt:
+                        qa_failovers += 1
+                        return {"applied": True, "primary_runner": alt}
+                return {"applied": False}
+            if qa_require_known:
+                next_fam = self._family(next_runner)
+                if next_fam in ("", "unknown", "mock") or next_fam in qa_exclude:
+                    return {"applied": False}
             # Formation escalation is an explicit continuation. The QA loop can switch a runner in place.
-            return {"applied": bool(action.get("next_runner") in self._runners())}
+            return {"applied": bool(next_runner in self._runners())}
 
         qa = run_qa_loop(
             qa_spec, work_dir=attempt.task.work_dir, primary_runner=attempt.task.runner,
@@ -1638,7 +2396,7 @@ class FormationOrchestrator:
         attempt = self._prepare(
             self.spec.task_id, runner, mode="solo", base_sha=self.base_sha, work_dir=work_dir, branch=branch,
         )
-        self._run_worker(attempt)
+        attempt = self._run_worker_with_failover(attempt, pool=self._failover_pool(), mode="solo")
         if attempt.error:
             return {"ok": False, "passed": False, "reason": attempt.error}
         return self._qa_closeout(attempt, reviewers)
@@ -1661,8 +2419,51 @@ class FormationOrchestrator:
                 name, runner, mode="race", base_sha=self.base_sha, work_dir=work_dir, branch=branch,
                 role="candidate", hypothesis=str(hypothesis or _HYPOTHESES[(index - 1) % len(_HYPOTHESES)]),
             ))
+        race_pick_lock = Lock()
+        slot_runners: dict[str, str] = {attempt.task.name: attempt.task.runner for attempt in attempts}
+
+        def run_candidate(attempt: _Attempt) -> _Attempt:
+            slot_name = attempt.task.name
+
+            def pick_race_replacement(
+                failed_runner: str, tried_runners: set[str], tried_buckets: set[str],
+            ) -> str | None:
+                with race_pick_lock:
+                    with self._failover_lock:
+                        other_runners = {
+                            r for name, r in slot_runners.items() if name != slot_name and r
+                        }
+                    excluded: set[str] = set()
+                    if not self.spec.allow_same_family_race:
+                        for other in other_runners:
+                            fam = self._family(other)
+                            if fam and fam not in ("", "unknown", "mock"):
+                                excluded.add(fam)
+                    combined_tried = set(tried_runners) | {_runner_id(r) for r in other_runners}
+                    chosen = self._pick_failover_runner(
+                        failed_runner,
+                        pool,
+                        tried_runners=combined_tried,
+                        tried_buckets=tried_buckets,
+                        exclude_families=excluded,
+                        require_readonly=False,
+                        allow_same_bucket_fallback=True,
+                        require_known_family=not self.spec.allow_same_family_race,
+                    )
+                    if chosen is not None:
+                        with self._failover_lock:
+                            slot_runners[slot_name] = chosen
+                    return chosen
+
+            return self._run_worker_with_failover(
+                attempt,
+                pool=pool,
+                mode="race",
+                pick_runner_fn=pick_race_replacement,
+            )
+
         with ThreadPoolExecutor(max_workers=len(attempts)) as workers:
-            deliveries = list(workers.map(self._run_worker, attempts))
+            deliveries = list(workers.map(run_candidate, attempts))
 
         candidates = []
         qualified = []
@@ -1681,6 +2482,9 @@ class FormationOrchestrator:
             if verification.status not in ("pass", "not_run"):
                 continue
             audit_runner = self._different_runner(task.runner, reviewers)
+            if not audit_runner:
+                candidate["error"] = "No available read-only auditor from a different model family"
+                continue
             verdict, path = self._run_audit(
                 attempt, audit_runner, kind="candidate", mode="race", verification=verification,
             )
@@ -1723,13 +2527,36 @@ class FormationOrchestrator:
 
         if "audit" in self.spec.post_formations:
             runner = self._different_runner(winner.task.runner, reviewers, avoid=verdict.model_family)
+            if not runner:
+                return {**context, "ok": False, "passed": False, "reason": "post_audit_unavailable"}
             independent, path = self._run_audit(winner, runner, kind="independent_audit", mode="audit")
             context.update(post_audit=independent.to_dict(), verdict_path=str(path))
             if not independent.passed or not independent.verify_passed:
                 return {**context, "ok": False, "passed": False, "reason": "post_audit_failed"}
+        race_exclude: set[str] = set()
+        strict_race = not self.spec.allow_same_family_race
+        if strict_race:
+            for delivery in deliveries:
+                if delivery is not winner:
+                    fam = self._family(delivery.task.runner)
+                    if fam and fam not in ("", "unknown", "mock"):
+                        race_exclude.add(fam)
         if self.spec.subtasks:
-            return self._run_decompose(pool, reviewers, source=winner, context=context)
-        return self._qa_closeout(winner, reviewers, context=context)
+            return self._run_decompose(
+                pool,
+                reviewers,
+                source=winner,
+                context=context,
+                exclude_families=race_exclude,
+                require_known_family=strict_race,
+            )
+        return self._qa_closeout(
+            winner,
+            reviewers,
+            context=context,
+            exclude_families=race_exclude,
+            require_known_family=strict_race,
+        )
 
     def _read_handoff(self, attempt: _Attempt) -> dict[str, Any]:
         task = attempt.task
@@ -1811,6 +2638,8 @@ class FormationOrchestrator:
         previous = None
         next_id = self.spec.from_next
         source_dir = self.repo
+        pool = self._failover_pool()
+        active_runner = runner
         for turn in range(1, self.spec.max_relays + 1):
             attempt_id = new_id("att")
             if next_id:
@@ -1820,12 +2649,13 @@ class FormationOrchestrator:
             name = f"relay-{round_idx}"
             work_dir, branch = self._worktree(name, base_sha, source_dir)
             attempt = self._prepare(
-                name, runner, mode="relay", base_sha=base_sha, work_dir=work_dir, branch=branch,
+                name, active_runner, mode="relay", base_sha=base_sha, work_dir=work_dir, branch=branch,
                 role="relay", attempt_id=attempt_id, checkpoint=previous,
             )
-            self._run_worker(attempt, relay=True)
+            attempt = self._run_worker_with_failover(attempt, pool=pool, relay=True, mode="relay")
             if attempt.error:
                 return {"ok": False, "passed": False, "reason": attempt.error, "previous_checkpoint_id": next_id}
+            active_runner = attempt.task.runner
             raw = attempt.result["handoff"]
             verification = self._verify(attempt, self.spec.verify_command, check_id="relay")
             previous = self._checkpoint(
@@ -1843,10 +2673,12 @@ class FormationOrchestrator:
         }
 
     @staticmethod
-    def _before_deadline(deadline: float, action, *args: Any, **kwargs: Any) -> Any:
+    def _before_deadline(deadline: float, action, *args: Any, on_start: Any = None, **kwargs: Any) -> Any:
         remaining = deadline - time.monotonic()
         if remaining <= 0:
             raise TimeoutError("Pair deadline reached")
+        if callable(on_start):
+            on_start()
         result = Future()
 
         def invoke() -> None:
@@ -1884,6 +2716,14 @@ class FormationOrchestrator:
         if isinstance(response, AuditVerdict):
             return response if response.subject_sha == driver.sha else None
         if isinstance(response, dict):
+            quota_reason = self._quota_failure_reason(response)
+            if quota_reason:
+                return {
+                    "passed": False,
+                    "decision": "inconclusive",
+                    "failure_domain": "quota_exhausted",
+                    "summary": quota_reason,
+                }
             raw = response.get("verdict") or response.get("audit") or response
             if isinstance(raw, dict) and "decision" in raw and (
                 raw.get("subject_sha") or response.get("subject_sha")
@@ -1892,7 +2732,9 @@ class FormationOrchestrator:
         return None
 
     def _run_pair(self, runner: str, reviewers: list[str]) -> dict[str, Any]:
-        navigator_runner = self._different_runner(runner, reviewers)
+        pool = self._failover_pool()
+        reviewers_pool = self._failover_reviewers(reviewers)
+        navigator_runner = self._different_runner(runner, reviewers_pool)
         work_dir, branch = self._worktree("pair-driver", self.base_sha, self.repo)
         driver = self._prepare(
             "driver", runner, mode="pair", base_sha=self.base_sha, work_dir=work_dir,
@@ -1901,10 +2743,19 @@ class FormationOrchestrator:
         driver.sha = self.base_sha
         verification = VerifyResult("pair", self.spec.verify_command, driver.sha, "not_run")
         previous_error, feedback, reason = "", "", "cycle_limit"
-        defects = []
+        defects: list[str] = []
         turns = 0
         consensual = False
         claim = self._claim(driver, max(3600, self.spec.pair_timeout_secs))
+        driver_failover_round = 0
+        nav_failovers = 0
+        max_failovers = max(0, int(self.spec.qa_policy.max_quota_failovers))
+        tried_drivers: set[str] = {_runner_id(driver.task.runner)}
+        tried_driver_buckets: set[str] = set()
+        tried_navs: set[str] = {_runner_id(navigator_runner)}
+        tried_nav_buckets: set[str] = set()
+        driver_may_be_active = False
+        base_driver_objective = driver.objective or f"{self.spec.title}\n\n{self.spec.description}"
         try:
             with TemporaryDirectory(prefix="hflow-navigator-") as root:
                 review_dir = self._review_workspace(work_dir, self.base_sha, root)
@@ -1913,14 +2764,133 @@ class FormationOrchestrator:
                     work_dir=review_dir, role="navigator", readonly=True,
                     objective="等待 Driver 提供快照 SHA，逐轮核对验收标准并给出独立评审。",
                 )
+
+                def _failover_driver(
+                    quota_reason: str, *, turn_idx: int, turn_defects: list[str], turn_feedback: str,
+                ) -> bool:
+                    nonlocal driver, claim, driver_failover_round, driver_may_be_active
+                    host_id = (driver.task.node.id or driver.task.node.host_alias) if driver.task.node else "local"
+                    self._record_quota_exhaustion(driver.task.runner, quota_reason, host_id=host_id)
+                    if not self.spec.qa_policy.enable_quota_failover or driver_failover_round >= max_failovers:
+                        return False
+                    from_runner = driver.task.runner
+                    redacted_reason = self._redact_quota_excerpt(quota_reason)
+                    from_bucket = resources_module.runner_quota_bucket(from_runner, self._profiles)
+                    if from_bucket and not resources_module.is_model_capacity_error(quota_reason):
+                        tried_driver_buckets.add(from_bucket)
+                    tried_drivers.add(_runner_id(from_runner))
+                    nav_family = self._family(navigator.task.runner)
+                    exclude_fams = (
+                        {nav_family}
+                        if nav_family and nav_family not in ("", "unknown", "mock")
+                        else set()
+                    )
+                    replacement_runner = self._pick_failover_runner(
+                        from_runner,
+                        pool,
+                        tried_runners=tried_drivers,
+                        tried_buckets=tried_driver_buckets,
+                        exclude_families=exclude_fams,
+                        require_readonly=False,
+                        allow_same_bucket_fallback=True,
+                        require_known_family=True,
+                    )
+                    if not replacement_runner:
+                        driver.error = (
+                            f"Runner '{from_runner}' exhausted quota ({redacted_reason}) "
+                            "and no healthy replacement runner is available"
+                        )
+                        return False
+                    # Tear down old Driver BEFORE releasing its write claim; abort replacement if teardown fails.
+                    teardown_ok = self._cleanup_attempt_worker(driver, prune_empty_worktree=False)
+                    if not teardown_ok:
+                        driver.teardown_failed = True
+                        driver.error = (
+                            f"Runner '{from_runner}' exhausted quota ({redacted_reason}), "
+                            "and old driver teardown failed; aborting replacement to prevent concurrent writes"
+                        )
+                        self._complete(driver, status="failed")
+                        return False
+                    driver_may_be_active = False
+                    if claim is not None:
+                        self.ledger.release_claim(claim.claim_id)
+                        claim = None
+                    self._complete(driver, status="failed")
+                    if deadline - time.monotonic() <= 0:
+                        raise TimeoutError("Pair deadline reached")
+                    driver_failover_round += 1
+                    tried_drivers.add(_runner_id(replacement_runner))
+                    handoff = self._failover_handoff_note(from_runner, quota_reason, driver_failover_round)
+                    extra_feedback = (
+                        f"\n\nCurrent pair turn {turn_idx} navigator feedback:\n{turn_feedback}"
+                        if turn_feedback else ""
+                    )
+                    old_driver = driver
+                    replacement = self._prepare(
+                        "driver",
+                        replacement_runner,
+                        mode="pair",
+                        base_sha=old_driver.task.base_sha or self.base_sha,
+                        work_dir=work_dir,
+                        branch=branch,
+                        role="driver",
+                        task_id=old_driver.task.task_id,
+                        paths=list(old_driver.task.paths),
+                        objective=f"{handoff}{extra_feedback}\n\n{base_driver_objective}",
+                    )
+                    replacement.objective = base_driver_objective
+                    replacement.failover_count = driver_failover_round
+                    replacement.sha = old_driver.sha or self.base_sha
+                    replacement.task.round_idx = max(1, turn_idx)
+                    replacement.task.defects = list(turn_defects)
+                    replacement.task.feedback_text = turn_feedback
+                    self._emit_failover(
+                        task_id=old_driver.task.task_id,
+                        task_name=old_driver.task.name,
+                        from_runner=from_runner,
+                        to_runner=replacement_runner,
+                        from_attempt_id=old_driver.task.attempt_id,
+                        to_attempt_id=replacement.task.attempt_id,
+                        error_excerpt=quota_reason,
+                        failover_round=driver_failover_round,
+                        max_failovers=max_failovers,
+                    )
+                    driver = replacement
+                    claim = self._claim(driver, max(3600, self.spec.pair_timeout_secs))
+                    return True
+
                 # Git worktree and review-clone prep stay outside this budget. A short
                 # pair_timeout must still enter executor waits and return without joining them.
                 deadline = time.monotonic() + float(self.spec.pair_timeout_secs)
+
+                def _mark_driver_active() -> None:
+                    nonlocal driver_may_be_active
+                    driver_may_be_active = True
+
                 try:
-                    driver.handle = self._before_deadline(deadline, self.executor.spawn_worker, driver.task)
-                    self._record_spawn(driver)
+                    driver_spawned = False
+                    while not driver_spawned:
+                        try:
+                            driver.handle = self._before_deadline(
+                                deadline, self.executor.spawn_worker, driver.task, on_start=_mark_driver_active,
+                            )
+                            self._record_spawn(driver)
+                            driver_spawned = True
+                        except TimeoutError:
+                            raise
+                        except Exception as exc:
+                            driver_may_be_active = False
+                            quota_reason = self._quota_failure_reason(driver, str(exc))
+                            if quota_reason:
+                                driver.error = str(exc) or type(exc).__name__
+                                if _failover_driver(quota_reason, turn_idx=1, turn_defects=[], turn_feedback=""):
+                                    continue
+                                reason = "driver_failed"
+                                feedback = driver.error
+                                break
+                            raise
                     persistent = getattr(self.executor, "supports_persistent_navigator", True)
-                    if persistent and callable(getattr(self.executor, "send_message", None)):
+                    if driver_spawned and persistent and callable(getattr(self.executor, "send_message", None)):
                         try:
                             navigator.handle = self._before_deadline(deadline, self.executor.spawn_worker, navigator.task)
                             self._record_spawn(navigator)
@@ -1928,21 +2898,87 @@ class FormationOrchestrator:
                             raise
                         except (OSError, RuntimeError) as exc:
                             navigator.error = str(exc)
-                    for turns in range(1, self.spec.max_pair_cycles + 1):
-                        if turns > 1:
-                            handle = self._before_deadline(
-                                deadline, self.executor.send_fix, driver.handle, turns, defects, feedback,
-                            )
-                            if handle is False:
-                                reason = "driver_dispatch_failed"
+                    for turns in range(1, self.spec.max_pair_cycles + 1) if driver_spawned else ():
+                        need_spawn = False
+                        need_send_fix = turns > 1
+                        turn_ok = False
+                        while True:
+                            if need_spawn:
+                                try:
+                                    driver.handle = self._before_deadline(
+                                        deadline, self.executor.spawn_worker, driver.task, on_start=_mark_driver_active,
+                                    )
+                                    self._record_spawn(driver)
+                                    need_spawn = False
+                                except TimeoutError:
+                                    raise
+                                except Exception as exc:
+                                    driver_may_be_active = False
+                                    quota_reason = self._quota_failure_reason(driver, str(exc))
+                                    if quota_reason:
+                                        driver.error = str(exc) or type(exc).__name__
+                                        if _failover_driver(
+                                            quota_reason, turn_idx=turns, turn_defects=defects, turn_feedback=feedback,
+                                        ):
+                                            need_spawn = True
+                                            need_send_fix = False
+                                            continue
+                                        reason = "driver_failed"
+                                        feedback = driver.error
+                                        break
+                                    raise
+                            elif need_send_fix:
+                                try:
+                                    handle = self._before_deadline(
+                                        deadline, self.executor.send_fix, driver.handle, turns, defects, feedback,
+                                    )
+                                except TimeoutError:
+                                    raise
+                                except Exception as exc:
+                                    quota_reason = self._quota_failure_reason(driver, str(exc))
+                                    if quota_reason:
+                                        driver.error = str(exc) or type(exc).__name__
+                                        if _failover_driver(
+                                            quota_reason, turn_idx=turns, turn_defects=defects, turn_feedback=feedback,
+                                        ):
+                                            need_spawn = True
+                                            need_send_fix = False
+                                            continue
+                                        reason = "driver_failed"
+                                        feedback = driver.error
+                                        break
+                                    raise
+                                if handle is False:
+                                    reason = "driver_dispatch_failed"
+                                    break
+                                if handle is not None and handle is not True:
+                                    driver.handle = handle
+                                need_send_fix = False
+                            try:
+                                raw = self._before_deadline(deadline, self.executor.wait_worker, driver.handle)
+                                self._worker_result(driver, raw)
+                            except TimeoutError:
+                                raise
+                            except Exception as exc:
+                                quota_reason = self._quota_failure_reason(driver, str(exc))
+                                if quota_reason:
+                                    driver.error = str(exc) or type(exc).__name__
+                                else:
+                                    raise
+                            if driver.error:
+                                quota_reason = self._quota_failure_reason(driver)
+                                if quota_reason and _failover_driver(
+                                    quota_reason, turn_idx=turns, turn_defects=defects, turn_feedback=feedback,
+                                ):
+                                    need_spawn = True
+                                    need_send_fix = False
+                                    continue
+                                reason = "driver_failed"
+                                feedback = driver.error
                                 break
-                            if handle is not None and handle is not True:
-                                driver.handle = handle
-                        raw = self._before_deadline(deadline, self.executor.wait_worker, driver.handle)
-                        self._worker_result(driver, raw)
-                        if driver.error:
-                            reason = "driver_failed"
-                            feedback = driver.error
+                            turn_ok = True
+                            break
+                        if not turn_ok:
                             break
                         driver.sha = self._capture(driver)
                         navigator.sha = driver.sha
@@ -1960,6 +2996,74 @@ class FormationOrchestrator:
                             raw = self._navigator_response(navigator, driver, deadline, turns)
                             if raw is None:
                                 raw = self._before_deadline(deadline, self._headless_audit, reviewer, depth="strict")
+                            nav_quota_reason = self._quota_failure_reason(raw)
+                            if nav_quota_reason:
+                                self._record_quota_exhaustion(reviewer.task.runner, nav_quota_reason, host_id="local")
+                                tried_navs.add(_runner_id(reviewer.task.runner))
+                                nav_bucket = resources_module.runner_quota_bucket(reviewer.task.runner, self._profiles)
+                                if nav_bucket and not resources_module.is_model_capacity_error(nav_quota_reason):
+                                    tried_nav_buckets.add(nav_bucket)
+                                driver_fam = self._family(driver.task.runner)
+                                nav_exclude = (
+                                    {driver_fam}
+                                    if driver_fam and driver_fam not in ("", "unknown", "mock")
+                                    else set()
+                                )
+                                while (
+                                    nav_quota_reason
+                                    and self.spec.qa_policy.enable_quota_failover
+                                    and nav_failovers < max_failovers
+                                ):
+                                    alt_nav = self._pick_failover_runner(
+                                        reviewer.task.runner,
+                                        reviewers_pool,
+                                        tried_runners=tried_navs,
+                                        tried_buckets=tried_nav_buckets,
+                                        exclude_families=nav_exclude,
+                                        require_readonly=True,
+                                        allow_same_bucket_fallback=True,
+                                        require_known_family=True,
+                                    )
+                                    if not alt_nav:
+                                        break
+                                    old_nav = navigator
+                                    if not self._cleanup_attempt_worker(old_nav):
+                                        old_nav.teardown_failed = True
+                                        self._complete(old_nav, status="failed")
+                                        break
+                                    self._complete(old_nav, status="failed")
+                                    nav_failovers += 1
+                                    tried_navs.add(_runner_id(alt_nav))
+                                    navigator = self._prepare(
+                                        "navigator",
+                                        alt_nav,
+                                        mode="pair",
+                                        base_sha=self.base_sha,
+                                        work_dir=review_dir,
+                                        role="navigator",
+                                        readonly=True,
+                                        objective="等待 Driver 提供快照 SHA，逐轮核对验收标准并给出独立评审。",
+                                    )
+                                    navigator.sha = driver.sha
+                                    self._emit_failover(
+                                        task_id=driver.task.task_id,
+                                        task_name=old_nav.task.name,
+                                        from_runner=old_nav.task.runner,
+                                        to_runner=alt_nav,
+                                        from_attempt_id=old_nav.task.attempt_id,
+                                        to_attempt_id=navigator.task.attempt_id,
+                                        error_excerpt=nav_quota_reason,
+                                        failover_round=nav_failovers,
+                                        max_failovers=max_failovers,
+                                    )
+                                    reviewer = replace(navigator, task=replace(navigator.task, work_dir=turn_dir))
+                                    raw = self._before_deadline(deadline, self._headless_audit, reviewer, depth="strict")
+                                    nav_quota_reason = self._quota_failure_reason(raw)
+                                    if nav_quota_reason:
+                                        self._record_quota_exhaustion(alt_nav, nav_quota_reason, host_id="local")
+                                        alt_bucket = resources_module.runner_quota_bucket(alt_nav, self._profiles)
+                                        if alt_bucket and not resources_module.is_model_capacity_error(nav_quota_reason):
+                                            tried_nav_buckets.add(alt_bucket)
                             verdict, path = self._submit_audit(reviewer, verification, raw, "navigator")
                         defects = verdict.defects or ([] if verdict.passed else [verdict.summary])
                         feedback = "\n".join(dict.fromkeys([
@@ -1993,15 +3097,29 @@ class FormationOrchestrator:
                     self._complete(navigator, status="completed" if navigator.sha else "blocked")
                     self._cleanup_attempt_worker(navigator)
         finally:
-            # Keep the claim on timeout while the executor may still be observing an active Driver.
-            if reason != "pair_timeout":
+            # Keep the claim on timeout only while a spawned Driver may still be active in work_dir,
+            # or if teardown of a non-consensual Driver failed.
+            keep_claim_for_timeout = reason == "pair_timeout" and driver_may_be_active
+            if not consensual and not keep_claim_for_timeout and driver.handle is not None:
+                if not self._cleanup_attempt_worker(driver):
+                    driver.teardown_failed = True
+            if claim is not None and not keep_claim_for_timeout and not driver.teardown_failed:
                 self.ledger.release_claim(claim.claim_id)
+            driver.failover_count = max(driver.failover_count, driver_failover_round)
             self._complete(driver, status="completed" if consensual else "blocked")
-            if not consensual:
+            if not consensual and driver.handle is not None:
                 self._cleanup_attempt_worker(driver)
 
         if consensual:
-            return self._qa_closeout(driver, reviewers, context={"pair_turns": turns})
+            nav_fam = self._family(navigator.task.runner)
+            pair_exclude = {nav_fam} if nav_fam and nav_fam not in ("", "unknown", "mock") else set()
+            return self._qa_closeout(
+                driver,
+                reviewers,
+                context={"pair_turns": turns},
+                exclude_families=pair_exclude,
+                require_known_family=True,
+            )
         checkpoint = self._checkpoint(
             driver, {
                 "done": False, "completed": [f"Driver snapshot {driver.sha}"],
@@ -2035,8 +3153,14 @@ class FormationOrchestrator:
                 raise RuntimeError(f"Integrated HEAD does not contain verified shard {attempt.sha}")
 
     def _run_decompose(
-        self, pool: list[str], reviewers: list[str], *, source: _Attempt | None = None,
+        self,
+        pool: list[str],
+        reviewers: list[str],
+        *,
+        source: _Attempt | None = None,
         context: dict[str, Any] | None = None,
+        exclude_families: set[str] | tuple[str, ...] = (),
+        require_known_family: bool = False,
     ) -> dict[str, Any]:
         context = dict(context or {})
         shared = self._isolation("decompose") == "shared"
@@ -2055,10 +3179,38 @@ class FormationOrchestrator:
             wave_sha: str,
             planned_jobs: dict[str, int] | None = None,
         ) -> _Attempt:
-            runner = task.runner_hint or pool[index % len(pool)]
-            runner = runner if runner in pool else _runner_id(runner)
-            if runner not in pool:
-                raise ValueError(f"Runner {task.runner_hint!r} is unavailable for shard {task.id}")
+            with self._failover_lock:
+                exhausted_runners = set(self._exhausted_runners)
+                exhausted_buckets = set(self._exhausted_buckets)
+            if task.runner_hint:
+                runner = task.runner_hint
+                runner = runner if runner in pool else _runner_id(runner)
+                if runner not in pool:
+                    raise ValueError(f"Runner {task.runner_hint!r} is unavailable for shard {task.id}")
+                if self.spec.qa_policy.enable_quota_failover and _runner_id(runner) in exhausted_runners:
+                    replacement = self._pick_failover_runner(
+                        runner, pool, tried_runners={_runner_id(runner)}, tried_buckets=set(),
+                        allow_same_bucket_fallback=True,
+                    )
+                    if not replacement:
+                        raise RuntimeError(
+                            f"Runner {runner!r} exhausted quota and no healthy replacement is available for shard {task.id}"
+                        )
+                    runner = replacement
+            else:
+                if self.spec.qa_policy.enable_quota_failover and exhausted_runners:
+                    healthy_pool = [r for r in pool if _runner_id(r) not in exhausted_runners]
+                    if not healthy_pool:
+                        raise RuntimeError(
+                            f"All candidate runners exhausted quota; no healthy runner available for shard {task.id}"
+                        )
+                    fresh_pool = [
+                        r for r in healthy_pool
+                        if resources_module.runner_quota_bucket(r, self._profiles) not in exhausted_buckets
+                    ] or healthy_pool
+                    runner = fresh_pool[index % len(fresh_pool)]
+                else:
+                    runner = pool[index % len(pool)]
             work_dir, shard_branch = (integration_dir, branch) if shared else self._worktree(task.id, wave_sha, integration_dir)
             dependencies = [
                 {"task_id": dependency, "subject_sha": records[dependency].accepted_sha}
@@ -2129,26 +3281,57 @@ class FormationOrchestrator:
                     self._board_status(task.id, "failed")
             if not jobs:
                 break
+            def run_shard(shard_task: BoardTask, shard_attempt: _Attempt) -> _Attempt:
+                return self._run_worker_with_failover(
+                    shard_attempt,
+                    pool=pool,
+                    shared=shared,
+                    mode="decompose",
+                    on_replace=lambda rep, tid=shard_task.id: self._board_status(
+                        tid, "running", active_attempt_id=rep.task.attempt_id,
+                    ),
+                )
+
             with ThreadPoolExecutor(max_workers=max(1, len(jobs))) as workers:
-                futures = [(task, workers.submit(self._run_worker, attempt, shared=shared)) for task, attempt in jobs]
+                futures = [(task, workers.submit(run_shard, task, attempt)) for task, attempt in jobs]
+            completed_jobs: list[tuple[BoardTask, _Attempt | None, Exception | None]] = []
+            for task, future in futures:
+                try:
+                    completed_jobs.append((task, future.result(), None))
+                except Exception as exc:
+                    completed_jobs.append((task, None, exc))
             shared_sha = self._snapshot(integration_dir, fallback=sha) if shared else ""
             if shared:
-                for _, attempt in jobs:
-                    if not attempt.error:
+                for _, attempt, exc in completed_jobs:
+                    if exc is None and attempt is not None and not attempt.error:
                         attempt.sha = shared_sha
                         self.ledger.update_attempt(attempt.task.attempt_id, subject_sha=shared_sha)
             wave_modified = not shared
-            for task, future in futures:
+            for task, attempt, exc in completed_jobs:
                 try:
-                    attempt = future.result()
+                    if exc is not None:
+                        raise exc
+                    assert attempt is not None
                     check_shard(task, attempt, shared_sha)
                     self._cleanup_attempt_worker(attempt, prune_empty_worktree=bool(attempt.error))
-                    if attempt.error and self.spec.qa_policy.enable_auto_escalation:
+                    if (
+                        attempt.error
+                        and self.spec.qa_policy.enable_auto_escalation
+                        and not self._quota_failure_reason(attempt)
+                    ):
                         first_error = attempt.error
                         wave_modified = True
                         retry = start(replace(task, runner_hint=attempt.task.runner), 0, shared_sha or sha)
                         retry.task.feedback_text = first_error
-                        self._run_worker(retry)
+                        retry = self._run_worker_with_failover(
+                            retry,
+                            pool=pool,
+                            shared=False,
+                            mode="decompose",
+                            on_replace=lambda rep, tid=task.id: self._board_status(
+                                tid, "running", active_attempt_id=rep.task.attempt_id,
+                            ),
+                        )
                         check_shard(task, retry, retry.sha)
                         self._cleanup_attempt_worker(retry, prune_empty_worktree=bool(retry.error))
                         attempt = retry
@@ -2177,8 +3360,48 @@ class FormationOrchestrator:
         if errors or blocked:
             return {**context, "ok": False, "passed": False, "reason": "shards_failed", "subject_sha": sha}
 
+        integration_runner = (
+            source.task.runner
+            if source is not None and (exclude_families or require_known_family)
+            else self._primary(pool)
+        )
+        if (
+            (require_known_family and self._family(integration_runner) in ("", "unknown", "mock"))
+            or (exclude_families and self._family(integration_runner) in exclude_families)
+        ):
+            alt_strict = self._pick_failover_runner(
+                integration_runner,
+                pool,
+                tried_runners=set(),
+                tried_buckets=set(),
+                exclude_families=exclude_families,
+                require_known_family=require_known_family,
+            )
+            if alt_strict:
+                integration_runner = alt_strict
+        if self.spec.qa_policy.enable_quota_failover:
+            with self._failover_lock:
+                primary_exhausted = _runner_id(integration_runner) in self._exhausted_runners
+            if primary_exhausted:
+                alt = self._pick_failover_runner(
+                    integration_runner,
+                    pool,
+                    tried_runners={_runner_id(integration_runner)},
+                    tried_buckets=set(),
+                    exclude_families=exclude_families,
+                    require_known_family=require_known_family,
+                )
+                if alt:
+                    integration_runner = alt
         integration = _Attempt(WorkerTask(
-            "integration", self._primary(pool), integration_dir, branch=branch, paths=list(self.spec.paths),
+            "integration", integration_runner, integration_dir, branch=branch, paths=list(self.spec.paths),
             role="integrator", run_id=self.run_id, task_id=self.spec.task_id, base_sha=self.base_sha,
         ), sha=sha)
-        return self._qa_closeout(integration, reviewers, included_tasks=accepted, context=context)
+        return self._qa_closeout(
+            integration,
+            reviewers,
+            included_tasks=accepted,
+            context=context,
+            exclude_families=exclude_families,
+            require_known_family=require_known_family,
+        )

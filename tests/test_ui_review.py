@@ -522,6 +522,34 @@ class ReviewerSelectionAndCommandTests(unittest.TestCase):
         self.assertNotIn("plan", cmd)
         self.assertNotIn("--dangerously-skip-permissions", cmd)
 
+    def test_agy_high_effort_default_vlm_timeout_lifted_and_explicit_preserved(self) -> None:
+        xhigh_sel = ui_review.ReviewerSelection(
+            cli="agy", binary="agy", model_id="gemini-4-neon-xhigh", effort="xhigh", capability="video_native",
+        )
+        high_suffix_sel = ui_review.ReviewerSelection(
+            cli="agy", binary="agy", model_id="claude-opus-5-5-high", effort="", capability="image_only",
+        )
+        med_sel = ui_review.ReviewerSelection(
+            cli="agy", binary="agy", model_id="gemini-4-carbon-medium", effort="medium", capability="video_native",
+        )
+        default_policy = UiVerifyPolicy()
+        self.assertEqual(
+            ui_review._effective_vlm_timeout_secs(xhigh_sel, default_policy),
+            ui_review.AGY_HIGH_EFFORT_VLM_TIMEOUT_SECS,
+        )
+        self.assertEqual(
+            ui_review._effective_vlm_timeout_secs(high_suffix_sel, default_policy),
+            ui_review.AGY_HIGH_EFFORT_VLM_TIMEOUT_SECS,
+        )
+        self.assertEqual(
+            ui_review._effective_vlm_timeout_secs(med_sel, default_policy),
+            ui_review.DEFAULT_VLM_TIMEOUT_SECS,
+        )
+        explicit_policy = UiVerifyPolicy(vlm_timeout_secs=90)
+        self.assertEqual(ui_review._effective_vlm_timeout_secs(xhigh_sel, explicit_policy), 90)
+        explicit_default = UiVerifyPolicy.from_dict({"vlm_timeout_secs": 120})
+        self.assertEqual(ui_review._effective_vlm_timeout_secs(xhigh_sel, explicit_default), 120)
+
     def test_agy_claude_model_auto_downgrades_to_keyframes(self) -> None:
         resources = _FakeResources({"agy", "claude"}, stack=self.stack)
         policy = UiVerifyPolicy(reviewer="agy:claude-sonnet-5-5-medium", review_mode="video")

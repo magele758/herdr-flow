@@ -5,6 +5,7 @@ from __future__ import annotations
 from dataclasses import replace
 import io
 import json
+import os
 from pathlib import Path
 import subprocess
 import tempfile
@@ -112,6 +113,11 @@ class WorkerCleanupLifecycleTests(unittest.TestCase):
         self._tmp = tempfile.TemporaryDirectory(prefix="test-hflow-cleanup-")
         self.addCleanup(self._tmp.cleanup)
         self.root = Path(self._tmp.name).resolve()
+        hflow_home = self.root / "hflow-home"
+        hflow_home.mkdir()
+        env_patch = patch.dict(os.environ, {"HFLOW_HOME": str(hflow_home)})
+        env_patch.start()
+        self.addCleanup(env_patch.stop)
         self.repo, self.base = _init_repo(self.root)
         self.ledger = Ledger(self.root / "ledger.db", runs_root=self.root / "runs")
         self.executor = TrackingExecutor(self.root)

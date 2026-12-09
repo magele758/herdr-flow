@@ -16,7 +16,7 @@ import time
 from dataclasses import replace
 from typing import Any
 
-from . import contracts, memory as memory_ops, v1_driver
+from . import contracts, memory as memory_ops, resources, v1_driver
 from .comms import EventComms
 from .contracts import (
     AuditVerdict, ENV_HFLOW_LEDGER_DB, ExecutionSpec, FleetNode, VerifyResult,
@@ -93,11 +93,29 @@ class HerdrFleetWorkerExecutor:
         self._worktree_meta: dict[str, tuple[str, str, str]] = {}
         self._groups: dict[tuple[str, str], dict] = {}
         self._lock = threading.RLock()
+        self._state_cv = threading.Condition(self._lock)
         self._ui_lock = threading.RLock()
 
-    def _temp_dir(self) -> Path:
+    @staticmethod
+    def _redact_quota_text(text: str) -> str:
+        raw = (text or "").strip()
+        if not raw:
+            return "quota exhausted"
+        try:
+            from . import selftest
+            cleaned = selftest.redact_incident_text(raw)
+            cleaned = " ".join(cleaned.split())
+            if cleaned:
+                return cleaned[:180]
+        except Exception:
+            pass
+        return " ".join(raw.split())[:180]
+
+    def _temp_dir(self, *, handle: dict | None = None) -> Path:
         path = Path(tempfile.mkdtemp(prefix="hflow-")).resolve()
         with self._lock:
+            if handle is not None:
+                handle["batch_dir"] = path
             self.temp_dirs.append(str(path))
         return path
 
@@ -135,6 +153,21 @@ class HerdrFleetWorkerExecutor:
             lines.append("Inspect and report only. Keep all repository files unchanged.")
         if task.feedback_text or task.defects:
             lines.extend([task.feedback_text, *task.defects])
+        isolation = self.isolation
+        if isolation == "auto":
+            isolation = "worktree" if task.branch else "shared"
+        if task.readonly:
+            isolation = "shared"
+        directive = v1_driver.build_native_multi_agent_directive(
+            task.runner,
+            isolation=isolation,
+            readonly=task.readonly,
+            complexity=self.spec.complexity,
+            role=task.role,
+            owned_paths=task.paths,
+        )
+        if directive:
+            lines.append(directive)
         return "\n\n".join(lines)
 
     def spawn_worker(self, task: WorkerTask) -> dict[str, Any]:
@@ -153,28 +186,34 @@ class HerdrFleetWorkerExecutor:
             "host": node.host_alias if node is not None else "local", "remote": remote,
             "ok": True,
         }
-        with self._lock:
+        with self._state_cv:
+            handle["_spawning"] = True
             self._workers.append(handle)
-        prompt = self._prompt(task)
-        if remote:
-            self._spawn_remote(handle, prompt, extra_env)
-        elif caller := os.environ.get("HC_TERMINAL_ID"):
-            self._spawn_herdr(handle, prompt, extra_env, caller)
-        else:
-            if not task.readonly and task.branch:
-                prompt += "\n\nFinish by committing your changes to the current task branch."
-            command = self.resources.build_headless_cmd(task.runner, prompt, readonly=task.readonly)
-            handle["proc"] = subprocess.Popen(
-                command, cwd=handle["work_dir"], env={**os.environ, **extra_env},
-                stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-                text=True, errors="replace", start_new_session=True,
-            )
+        try:
+            prompt = self._prompt(task)
+            if remote:
+                self._spawn_remote(handle, prompt, extra_env)
+            elif caller := os.environ.get("HC_TERMINAL_ID"):
+                self._spawn_herdr(handle, prompt, extra_env, caller)
+            else:
+                if not task.readonly and task.branch:
+                    prompt += "\n\nFinish by committing your changes to the current task branch."
+                command = self.resources.build_headless_cmd(task.runner, prompt, readonly=task.readonly)
+                handle["proc"] = subprocess.Popen(
+                    command, cwd=handle["work_dir"], env={**os.environ, **extra_env},
+                    stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                    text=True, errors="replace", start_new_session=True,
+                )
+        finally:
+            with self._state_cv:
+                handle.pop("_spawning", None)
+                self._state_cv.notify_all()
         return handle
 
     def _spawn_herdr(self, handle: dict, prompt: str, extra_env: dict[str, str], caller: str) -> None:
         task = handle["task"]
         identity = handle["identity"]
-        batch_dir = self._temp_dir()
+        batch_dir = self._temp_dir(handle=handle)
         safe_name = re.sub(r"[^a-zA-Z0-9_-]", "-", task.name).strip("-") or "worker"
         ready = batch_dir / f"ready-{safe_name}-r{handle['round']}"
         prompt_file = batch_dir / "prompt.md"
@@ -190,7 +229,8 @@ class HerdrFleetWorkerExecutor:
             ready_file=ready,
         )
         handle.update(v1_driver.launch_hc_worker(
-            handle, new_id("batch"), batch_dir, prompt, ready, isolation, extra_env=extra_env,
+            handle, new_id("batch"), batch_dir, prompt, ready, isolation,
+            extra_env=extra_env, inject_multi_agent=False,
         ))
         resolved_view = contracts.resolve_worker_view(self.view)
         with self._lock:
@@ -209,7 +249,10 @@ class HerdrFleetWorkerExecutor:
         if work not in self._worktrees and not task.readonly:
             raise RuntimeError("Remote workers require a local task worktree created by this executor")
         repo = str(Path(self.spec.repo_path).resolve())
-        base_sha = task.base_sha or memory_ops.freeze_git_snapshot(repo, work)
+        if not task.readonly and work in self._worktrees:
+            base_sha = memory_ops.freeze_git_snapshot(repo, work) or task.base_sha
+        else:
+            base_sha = task.base_sha or memory_ops.freeze_git_snapshot(repo, work)
         base_sha = _git_output(repo, "rev-parse", "--verify", "--end-of-options", f"{base_sha}^{{commit}}")
         slug = self.git_hub.repo_slug(repo)
         # Each launch owns a unique Git namespace and remote worktree.
@@ -237,7 +280,13 @@ class HerdrFleetWorkerExecutor:
                 'test -z "$(git status --porcelain)" && '
                 + shlex.join(["git", "push", "--", clone_url, f"HEAD:refs/heads/{remote_branch}"])
             )
-        handle.update(session_name=session, remote_branch=remote_branch)
+        handle.update(
+            session_name=session,
+            remote_branch=remote_branch,
+            remote_work_dir=remote_dir,
+            remote_clone_url=clone_url,
+            remote_base_sha=base_sha,
+        )
         launch = self.remote_tmux.spawn(
             handle["host"], session, remote_dir, command, f"{remote_dir}/ready",
             attempt_id=identity.attempt_id, push_command=push,
@@ -344,37 +393,110 @@ class HerdrFleetWorkerExecutor:
             if handle["remote"]:
                 details = self._wait_remote(handle, timeout)
             elif handle.get("tid"):
-                status, _ = v1_driver.wait_single_worker(
+                status, info = v1_driver.wait_single_worker(
                     handle, handle["batch_dir"], time.time() + timeout,
                     auto_trust=True, auto_nudge=True,
                 )
-                details = {"ok": status == "READY", "status": status}
-                if log_path := self._archive_worker_log(handle):
-                    details["log_path"] = log_path
+                if status == "QUOTA_EXHAUSTED":
+                    quota_err = self._redact_quota_text(str((info or {}).get("quota_error") or "quota exhausted"))
+                    details = {
+                        "ok": False,
+                        "status": "QUOTA_EXHAUSTED",
+                        "failure_domain": "quota_exhausted",
+                        "error": f"QUOTA_EXHAUSTED: {quota_err}",
+                    }
+                    if log_path := self._archive_worker_log(handle):
+                        details["log_path"] = log_path
+                    self._record_headless_incident(
+                        handle,
+                        details["error"],
+                        source="herdr_quota",
+                        failure_domain="quota_exhausted",
+                    )
+                else:
+                    details = {"ok": status == "READY", "status": status}
+                    log_path = self._archive_worker_log(handle)
+                    if log_path:
+                        details["log_path"] = log_path
+                    if (
+                        status in ("ERROR", "FAILED_STARTUP", "EXITED")
+                        or status.startswith("EXITED(")
+                    ) and log_path:
+                        try:
+                            archived = Path(log_path).read_text(encoding="utf-8", errors="replace")
+                        except OSError:
+                            archived = ""
+                        tail = "\n".join(archived.splitlines()[-80:])
+                        if status in ("ERROR", "FAILED_STARTUP"):
+                            matched = v1_driver.detect_quota_exhausted_screen(tail)
+                        else:
+                            matched = resources.detect_quota_exhausted(tail)
+                        if matched:
+                            redacted = self._redact_quota_text(matched)
+                            details.update(
+                                ok=False,
+                                status="QUOTA_EXHAUSTED",
+                                failure_domain="quota_exhausted",
+                                error=f"QUOTA_EXHAUSTED: {redacted}",
+                            )
+                            self._record_headless_incident(
+                                handle,
+                                details["error"],
+                                source="herdr_quota",
+                                failure_domain="quota_exhausted",
+                            )
             else:
                 proc = handle["proc"]
-                try:
-                    stdout, stderr = proc.communicate(timeout=timeout)
-                except subprocess.TimeoutExpired:
-                    self._stop_process(proc)
+                stdout, stderr, timed_out, stalled_match = self._communicate_headless(proc, timeout)
+                if stalled_match:
+                    matched = stalled_match
+                elif timed_out:
+                    matched = resources.detect_quota_exhausted(stderr + "\n" + stdout)
+                    if not matched:
+                        self._record_headless_incident(
+                            handle,
+                            f"Headless worker timed out after {timeout}s",
+                            source="headless_timeout",
+                            failure_domain="probe_timeout",
+                        )
+                        raise subprocess.TimeoutExpired(getattr(proc, "args", "headless"), timeout)
+                else:
+                    ok = proc.returncode == 0
+                    # A zero exit with no stdout can still be a quota error printed on stderr.
+                    if not ok:
+                        matched = resources.detect_quota_exhausted(stderr + "\n" + stdout)
+                    elif not stdout.strip():
+                        matched = resources.detect_quota_exhausted(stderr)
+                    else:
+                        matched = None
+                if matched:
+                    ok = False
+                    error = f"QUOTA_EXHAUSTED: {self._redact_quota_text(matched)}"
                     self._record_headless_incident(
                         handle,
-                        f"Headless worker timed out after {timeout}s",
-                        source="headless_timeout",
-                        failure_domain="probe_timeout",
+                        error,
+                        source="headless_quota",
+                        failure_domain="quota_exhausted",
                     )
-                    raise
-                ok = proc.returncode == 0
-                if not ok:
-                    self._record_headless_incident(
-                        handle,
-                        (stderr or stdout or f"Headless worker exited {proc.returncode}")[-2000:],
-                        source="headless_exit",
-                    )
-                details = {
-                    "ok": ok, "status": "READY" if ok else f"EXITED({proc.returncode})",
-                    "output_tail": (stdout or stderr)[-4000:],
-                }
+                    details = {
+                        "ok": False,
+                        "status": "QUOTA_EXHAUSTED",
+                        "failure_domain": "quota_exhausted",
+                        "error": error,
+                        "output_tail": (stdout or stderr)[-4000:],
+                    }
+                else:
+                    ok = proc.returncode == 0
+                    if not ok:
+                        self._record_headless_incident(
+                            handle,
+                            (stderr or stdout or f"Headless worker exited {proc.returncode}")[-2000:],
+                            source="headless_exit",
+                        )
+                    details = {
+                        "ok": ok, "status": "READY" if ok else f"EXITED({proc.returncode})",
+                        "output_tail": (stdout or stderr)[-4000:],
+                    }
             if details["ok"] and not details.get("subject_sha"):
                 head = _git(handle["work_dir"], "rev-parse", "--verify", "HEAD")
                 if head.returncode == 0:
@@ -390,23 +512,296 @@ class HerdrFleetWorkerExecutor:
         handle["result"] = result
         return result
 
+    def _import_remote_ref_safely(
+        self,
+        repo: str,
+        work_dir: str,
+        branch: str,
+        fetched_ref: str,
+        *,
+        remote_base_sha: str = "",
+    ) -> dict[str, Any]:
+        before = _git_output(work_dir, "rev-parse", "--verify", "HEAD")
+        if _git(repo, "merge-base", "--is-ancestor", before, fetched_ref).returncode != 0:
+            return {"ok": False, "error": "Remote delivery does not descend from the local task HEAD"}
+        dirty = _git_output(work_dir, "status", "--porcelain", "--untracked-files=normal")
+        if dirty and remote_base_sha:
+            if _git(repo, "merge-base", "--is-ancestor", remote_base_sha, fetched_ref).returncode == 0:
+                cur_snap = memory_ops.freeze_git_snapshot(repo, work_dir)
+                cur_tree = _git_output(repo, "rev-parse", "--verify", f"{cur_snap}^{{tree}}")
+                base_tree = _git_output(repo, "rev-parse", "--verify", f"{remote_base_sha}^{{tree}}")
+                if cur_tree and cur_tree == base_tree:
+                    # Every local edit in work_dir is already preserved inside remote_base_sha
+                    # (an ancestor of fetched_ref); reset clean so import_fetched_ref succeeds.
+                    _git(work_dir, "reset", "--hard", "HEAD")
+                    _git(work_dir, "clean", "-fd")
+        return self.git_hub.import_fetched_ref(work_dir, fetched_ref, target_branch=branch)
+
+    def _read_remote_output(self, handle: dict) -> str:
+        remote_output = ""
+        read_log = getattr(self.remote_tmux, "read_log", None)
+        if callable(read_log):
+            try:
+                remote_output = read_log(
+                    handle["host"], handle["session_name"], handle["ready_file"], lines=80,
+                ) or ""
+            except Exception:
+                remote_output = ""
+        if not remote_output.strip():
+            tail_fn = getattr(self.remote_tmux, "tail", None)
+            if callable(tail_fn):
+                try:
+                    remote_output = tail_fn(handle["host"], handle["session_name"], lines=60) or ""
+                except Exception:
+                    remote_output = ""
+        return remote_output
+
+    def _salvage_remote_partial_work(self, handle: dict) -> str:
+        """Best-effort salvage of partial remote commits/edits into the local task worktree before cleanup."""
+        task = handle.get("task")
+        if task is None or getattr(task, "readonly", False):
+            return ""
+        remote_dir = handle.get("remote_work_dir") or ""
+        clone_url = handle.get("remote_clone_url") or ""
+        remote_branch = handle.get("remote_branch") or ""
+        remote_url = handle.get("remote_url") or ""
+        work_dir = handle.get("work_dir") or ""
+        branch = handle.get("branch") or ""
+        if not (remote_dir and clone_url and remote_branch and remote_url and work_dir and branch):
+            return ""
+        salvage_fn = getattr(self.remote_tmux, "salvage_git_work", None)
+        if not callable(salvage_fn):
+            return ""
+        try:
+            salvaged = salvage_fn(
+                handle["host"],
+                remote_dir,
+                clone_url,
+                remote_branch,
+                base_sha=str(handle.get("remote_base_sha") or ""),
+            )
+            if not (isinstance(salvaged, dict) and salvaged.get("ok") and salvaged.get("salvaged")):
+                return ""
+            repo = str(Path(self.spec.repo_path).resolve())
+            attempt_id = handle["identity"].attempt_id
+            fetched = self.git_hub.fetch_worker_branch(
+                repo, remote_url, remote_branch, attempt_id=attempt_id,
+            )
+            if not fetched.get("ok"):
+                return ""
+            handle["fetched_ref"] = fetched["ref"]
+            imported = self._import_remote_ref_safely(
+                repo,
+                work_dir,
+                branch,
+                fetched["ref"],
+                remote_base_sha=str(handle.get("remote_base_sha") or ""),
+            )
+            if imported.get("ok"):
+                return str(imported.get("sha") or "")
+        except Exception:
+            return ""
+        return ""
+
+    @staticmethod
+    def _communicate_headless(
+        proc: subprocess.Popen, timeout: int,
+    ) -> tuple[str, str, bool, str | None]:
+        """Stream headless stdout/stderr to detect quota-stalled workers fast and preserve output on timeout."""
+        import codecs
+
+        out_chunks: list[str] = []
+        err_chunks: list[str] = []
+        buf_lock = threading.Lock()
+        last_activity = [time.monotonic()]
+
+        def _drain(pipe: Any, target: list[str]) -> None:
+            if pipe is None:
+                return
+            fd = None
+            try:
+                fd = pipe.fileno()
+            except (AttributeError, OSError, ValueError):
+                fd = None
+            try:
+                if fd is not None:
+                    decoder = codecs.getincrementaldecoder("utf-8")(errors="replace")
+                    while True:
+                        raw = os.read(fd, 4096)
+                        if not raw:
+                            tail = decoder.decode(b"", final=True)
+                            if tail:
+                                with buf_lock:
+                                    target.append(tail)
+                                    last_activity[0] = time.monotonic()
+                            break
+                        text = decoder.decode(raw, final=False)
+                        if text:
+                            with buf_lock:
+                                target.append(text)
+                                last_activity[0] = time.monotonic()
+                else:
+                    while True:
+                        chunk = pipe.readline()
+                        if not chunk:
+                            break
+                        with buf_lock:
+                            target.append(chunk)
+                            last_activity[0] = time.monotonic()
+            except (OSError, ValueError):
+                pass
+            finally:
+                try:
+                    pipe.close()
+                except OSError:
+                    pass
+
+        t_out = threading.Thread(target=_drain, args=(proc.stdout, out_chunks), daemon=True)
+        t_err = threading.Thread(target=_drain, args=(proc.stderr, err_chunks), daemon=True)
+        t_out.start()
+        t_err.start()
+
+        deadline = time.monotonic() + max(1, int(timeout))
+        quota_hits = 0
+        last_quota_check = 0.0
+        stalled_match: str | None = None
+        timed_out = False
+
+        while True:
+            if proc.poll() is not None:
+                break
+            now = time.monotonic()
+            if now >= deadline:
+                timed_out = True
+                break
+            if (now - last_quota_check) >= 0.5:
+                last_quota_check = now
+                with buf_lock:
+                    quiet_for = now - last_activity[0]
+                    tail_text = "".join(err_chunks[-60:]) + "\n" + "".join(out_chunks[-60:])
+                if quiet_for >= 0.4 and tail_text.strip():
+                    matched = v1_driver.detect_quota_exhausted_screen(tail_text)
+                    if matched:
+                        quota_hits += 1
+                        if quota_hits >= 2:
+                            stalled_match = matched
+                            break
+                    else:
+                        quota_hits = 0
+                else:
+                    quota_hits = 0
+            time.sleep(min(0.1, max(0.0, deadline - time.monotonic())))
+
+        if timed_out or stalled_match is not None:
+            if proc.poll() is None:
+                try:
+                    os.killpg(proc.pid, signal.SIGKILL)
+                except ProcessLookupError:
+                    pass
+            try:
+                proc.wait(timeout=3)
+            except subprocess.TimeoutExpired:
+                pass
+        t_out.join(timeout=2)
+        t_err.join(timeout=2)
+        with buf_lock:
+            stdout = "".join(out_chunks)
+            stderr = "".join(err_chunks)
+        return stdout, stderr, timed_out, stalled_match
+
+    def _remote_quota_failure(
+        self, handle: dict, matched: str, diag: str, *, kill_session: bool = False,
+    ) -> dict[str, Any]:
+        redacted = self._redact_quota_text(matched)
+        salvaged_sha = ""
+        can_salvage = True
+        if kill_session and handle.get("session_name") and not handle.get("remote_session_killed"):
+            if self.remote_tmux.kill(handle["host"], handle["session_name"]):
+                handle["remote_session_killed"] = True
+            else:
+                can_salvage = False
+                handle["_salvage_pending"] = True
+        if can_salvage:
+            salvaged_sha = self._salvage_remote_partial_work(handle)
+            handle.pop("_salvage_pending", None)
+        failed: dict[str, Any] = {
+            "ok": False,
+            "status": "QUOTA_EXHAUSTED",
+            "failure_domain": "quota_exhausted",
+            "error": f"QUOTA_EXHAUSTED: {redacted}",
+        }
+        if diag:
+            failed["output_tail"] = diag[-4000:]
+        if salvaged_sha:
+            failed["salvaged_sha"] = salvaged_sha
+        self._record_headless_incident(
+            handle,
+            failed["error"],
+            source="remote_quota",
+            failure_domain="quota_exhausted",
+        )
+        return failed
+
     def _wait_remote(self, handle: dict, timeout: int) -> dict:
         deadline = time.monotonic() + timeout
         attempt_id = handle["identity"].attempt_id
+        live_quota_hits = 0
+        last_tail_check = 0.0
         while True:
             outcome = self.remote_tmux.poll(
                 handle["host"], handle["session_name"], handle["ready_file"], attempt_id=attempt_id,
             )
             if outcome.get("ok") is True:
                 break
-            if outcome["status"] not in ("running", "ssh_unreachable"):
-                return {"ok": False, "status": "FAILED", "error": outcome.get("error", "")}
+            if outcome["status"] not in ("running", "ssh_unreachable") and not outcome.get("ok"):
+                error = str(outcome.get("error", "") or "")
+                remote_output = self._read_remote_output(handle)
+                diag = "\n".join(part for part in (error, remote_output) if part)
+                failed = {"ok": False, "status": "FAILED", "error": error}
+                if remote_output:
+                    failed["output_tail"] = remote_output[-4000:]
+                matched = resources.detect_quota_exhausted(diag)
+                if matched:
+                    return self._remote_quota_failure(handle, matched, diag, kill_session=False)
+                return failed
+            now = time.monotonic()
+            if outcome["status"] == "running" and (now - last_tail_check) >= 1.5:
+                last_tail_check = now
+                tail_fn = getattr(self.remote_tmux, "tail", None)
+                live_tail = ""
+                if callable(tail_fn):
+                    try:
+                        live_tail = tail_fn(handle["host"], handle["session_name"], lines=40) or ""
+                    except Exception:
+                        live_tail = ""
+                live_matched = v1_driver.detect_quota_exhausted_screen(live_tail) if live_tail else None
+                if live_matched:
+                    live_quota_hits += 1
+                    if live_quota_hits >= 2:
+                        return self._remote_quota_failure(handle, live_matched, live_tail, kill_session=True)
+                else:
+                    live_quota_hits = 0
             remaining = deadline - time.monotonic()
             if remaining <= 0:
+                if outcome["status"] == "running":
+                    tail_fn = getattr(self.remote_tmux, "tail", None)
+                    live_tail = ""
+                    if callable(tail_fn):
+                        try:
+                            live_tail = tail_fn(handle["host"], handle["session_name"], lines=40) or ""
+                        except Exception:
+                            live_tail = ""
+                    live_matched = v1_driver.detect_quota_exhausted_screen(live_tail) if live_tail else None
+                    if live_matched:
+                        return self._remote_quota_failure(handle, live_matched, live_tail, kill_session=True)
                 return {"ok": False, "status": "TIMEOUT", "error": outcome.get("error", "")}
             time.sleep(min(1, remaining))
 
         if handle["task"].readonly:
+            remote_output = self._read_remote_output(handle)
+            matched = resources.detect_quota_exhausted(remote_output) if remote_output else None
+            if matched:
+                return self._remote_quota_failure(handle, matched, remote_output, kill_session=False)
             return {"ok": True, "status": "READY"}
         repo = str(Path(self.spec.repo_path).resolve())
         fetched = self.git_hub.fetch_worker_branch(
@@ -414,11 +809,18 @@ class HerdrFleetWorkerExecutor:
         )
         _require_ok(fetched, "Fetch remote delivery")
         handle["fetched_ref"] = fetched["ref"]
-        before = _git_output(handle["work_dir"], "rev-parse", "--verify", "HEAD")
-        if _git(repo, "merge-base", "--is-ancestor", before, fetched["ref"]).returncode:
-            raise RuntimeError("Remote delivery does not descend from the local task HEAD")
-        imported = self.git_hub.import_fetched_ref(
-            handle["work_dir"], fetched["ref"], target_branch=handle["branch"],
+        remote_base_sha = str(handle.get("remote_base_sha") or "")
+        if remote_base_sha and fetched.get("sha") == remote_base_sha:
+            remote_output = self._read_remote_output(handle)
+            matched = resources.detect_quota_exhausted(remote_output) if remote_output else None
+            if matched:
+                return self._remote_quota_failure(handle, matched, remote_output, kill_session=False)
+        imported = self._import_remote_ref_safely(
+            repo,
+            handle["work_dir"],
+            handle["branch"],
+            fetched["ref"],
+            remote_base_sha=remote_base_sha,
         )
         _require_ok(imported, "Import remote delivery")
         return {"ok": True, "status": "READY", "subject_sha": imported["sha"]}
@@ -503,12 +905,18 @@ class HerdrFleetWorkerExecutor:
         return self._materialize(repo, branch, base)
 
     def _materialize(self, repo: str, branch: str, base: str, *, audit: bool = False) -> str:
-        path = self._temp_dir() / "worktree"
-        with self._lock:
-            # materialize_worktree uses -B. Reserve the name without replacing anyone's ref.
-            _git_output(repo, "branch", "--", branch, base)
-            self._worktrees[str(path)] = repo
-            self._worktree_meta[str(path)] = (repo, branch, base)
+        root = Path(tempfile.mkdtemp(prefix="hflow-")).resolve()
+        path = root / "worktree"
+        try:
+            with self._lock:
+                # materialize_worktree uses -B. Reserve the name without replacing anyone's ref.
+                _git_output(repo, "branch", "--", branch, base)
+                self._worktrees[str(path)] = repo
+                self._worktree_meta[str(path)] = (repo, branch, base)
+                self.temp_dirs.append(str(root))
+        except Exception:
+            shutil.rmtree(root, ignore_errors=True)
+            raise
         try:
             if audit:
                 return str(memory_ops.materialize_worktree(repo, branch, base, path, symlink_node_modules=False))
@@ -532,10 +940,35 @@ class HerdrFleetWorkerExecutor:
     def run_verify(self, command: str, work_dir: str, *, subject_sha: str = "") -> VerifyResult:
         return self.resources.run_verification(command, work_dir, subject_sha=subject_sha)
 
+    def _quota_audit_verdict(self, runner: str, matched: str) -> dict[str, Any]:
+        summary = f"QUOTA_EXHAUSTED: {self._redact_quota_text(matched)}"
+        try:
+            from . import selftest
+            profile = self.resources._profile(runner) if self.resources is not None else None
+            selftest.record_incident(
+                self.ledger,
+                text=summary,
+                runner_id=runner,
+                binary=profile.binary if profile is not None else "",
+                model_id=profile.model_id if profile is not None else "",
+                run_id=self.spec.run_id or "",
+                formation=self.spec.formation,
+                source="headless_audit",
+                failure_domain="quota_exhausted",
+            )
+        except Exception:
+            pass
+        return {
+            "passed": False,
+            "decision": "inconclusive",
+            "failure_domain": "quota_exhausted",
+            "summary": summary,
+        }
+
     def run_audit(
         self, work_dir: str, runner: str, *, depth: str, subject_sha: str = "",
         criteria: list[str] | None = None, readonly: bool = True,
-    ) -> AuditVerdict:
+    ) -> AuditVerdict | dict:
         repo = str(Path(self.spec.repo_path).resolve())
         branch = f"hf-audit-{new_id()}"
         audit_dir = ""
@@ -548,6 +981,13 @@ class HerdrFleetWorkerExecutor:
             base = subject_sha or memory_ops.freeze_git_snapshot(repo, work_dir)
             audit_dir = self._materialize(repo, branch, base, audit=True)
             context["subject_sha"] = _git_output(audit_dir, "rev-parse", "--verify", "HEAD")
+            audit_multi_agent = ""
+            if depth == "deep":
+                directive = v1_driver.build_native_multi_agent_directive(
+                    runner, readonly=True, complexity="complex", role="auditor",
+                )
+                if directive:
+                    audit_multi_agent = f"\n{directive}\n"
             prompt = (
                 f"Audit the frozen repository at {context['subject_sha']} ({depth}).\n"
                 f"Task: {self.spec.title}\n{self.spec.description}\n"
@@ -555,6 +995,7 @@ class HerdrFleetWorkerExecutor:
                 f"Criteria: {json.dumps(criteria or self.spec.criteria, ensure_ascii=False)}\n"
                 "Note: Automated test verification already ran and passed outside this read-only audit sandbox; "
                 "do not fail solely because the read-only sandbox blocks temporary-directory writes.\n"
+                f"{audit_multi_agent}"
                 "Inspect the repository without making changes. Return only a JSON object with "
                 "boolean fields passed and decision (both equal), summary, defects and evidence_refs."
             )
@@ -565,27 +1006,39 @@ class HerdrFleetWorkerExecutor:
             proc = subprocess.run(
                 command, cwd=audit_dir, capture_output=True, text=True, errors="replace",
                 env={**os.environ, **self._worker_env(identity)},
-                timeout=max(1, min(600, self.spec.qa_policy.max_duration_secs)),
+                timeout=max(1, min(900, self.spec.qa_policy.max_duration_secs)),
             )
-            if proc.returncode:
-                err_msg = (proc.stderr or proc.stdout)[-1200:] or f"Auditor exited {proc.returncode}"
-                try:
-                    from . import selftest
-                    profile = self.resources._profile(runner) if self.resources is not None else None
-                    selftest.record_incident(
-                        self.ledger,
-                        text=err_msg,
-                        runner_id=runner,
-                        binary=profile.binary if profile is not None else "",
-                        model_id=profile.model_id if profile is not None else "",
-                        run_id=self.spec.run_id or "",
-                        formation=self.spec.formation,
-                        source="headless_audit",
-                    )
-                except Exception:
-                    pass
-                raise RuntimeError(err_msg)
-            return memory_ops.parse_strict_verdict_json(self._audit_text(proc.stdout), **context)
+            stdout = proc.stdout or ""
+            stderr = proc.stderr or ""
+            if proc.returncode == 0:
+                verdict = memory_ops.parse_strict_verdict_json(self._audit_text(stdout), **context)
+                if verdict.decision in ("pass", "fail"):
+                    return verdict
+                # Zero exit with unparseable verdict (e.g. CLI printed a quota error and exited 0).
+                matched = resources.detect_quota_exhausted(stderr + "\n" + stdout)
+                if matched:
+                    return self._quota_audit_verdict(runner, matched)
+                return verdict
+            matched = resources.detect_quota_exhausted(stderr + "\n" + stdout)
+            if matched:
+                return self._quota_audit_verdict(runner, matched)
+            err_msg = (stderr or stdout)[-1200:] or f"Auditor exited {proc.returncode}"
+            try:
+                from . import selftest
+                profile = self.resources._profile(runner) if self.resources is not None else None
+                selftest.record_incident(
+                    self.ledger,
+                    text=err_msg,
+                    runner_id=runner,
+                    binary=profile.binary if profile is not None else "",
+                    model_id=profile.model_id if profile is not None else "",
+                    run_id=self.spec.run_id or "",
+                    formation=self.spec.formation,
+                    source="headless_audit",
+                )
+            except Exception:
+                pass
+            raise RuntimeError(err_msg)
         except subprocess.TimeoutExpired as exc:
             try:
                 from . import selftest
@@ -716,7 +1169,9 @@ class HerdrFleetWorkerExecutor:
             group = self._groups.get((identity.run_id, task.role), {})
             self._archive_worker_log(handle)
             with self._ui_lock:
-                v1_driver.close_worker_window_and_terminal(group, handle)
+                closed = v1_driver.close_worker_window_and_terminal(group, handle)
+            if closed is False:
+                raise RuntimeError(f"Failed to stop Herdr worker terminal {handle['tid']}")
             with self._lock:
                 workers = group.get("workers")
                 if isinstance(workers, list) and handle in workers:
@@ -724,8 +1179,12 @@ class HerdrFleetWorkerExecutor:
         if handle.get("proc") is not None:
             self._stop_process(handle["proc"])
         if namespace := handle.get("remote_namespace"):
-            if session := handle.get("session_name"):
-                self.remote_tmux.kill(handle["host"], session)
+            if (session := handle.get("session_name")) and not handle.get("remote_session_killed"):
+                if self.remote_tmux.kill(handle["host"], session) is False:
+                    raise RuntimeError(f"Failed to stop remote tmux session {session} on {handle['host']}")
+                handle["remote_session_killed"] = True
+            if handle.pop("_salvage_pending", False):
+                self._salvage_remote_partial_work(handle)
             if ref := handle.get("fetched_ref"):
                 _git_output(self.spec.repo_path, "update-ref", "-d", ref)
             repo = self.spec.repo_path
@@ -742,16 +1201,26 @@ class HerdrFleetWorkerExecutor:
     def cleanup_worker(self, handle: dict, *, prune_empty_worktree: bool = False) -> dict:
         """Close a single spawned worker's terminal/pane/process without touching preserved worktrees."""
         errors = []
-        with self._lock:
+        with self._state_cv:
+            while handle in self._workers and (handle.get("_spawning") or handle.get("_cleaning")):
+                self._state_cv.wait()
             tracked = handle in self._workers
             if tracked:
-                self._workers.remove(handle)
+                handle["_cleaning"] = True
         if tracked:
             try:
                 self._cleanup_worker(handle)
             except (OSError, RuntimeError, subprocess.SubprocessError) as exc:
                 errors.append(str(exc))
-        if prune_empty_worktree and handle.get("work_dir"):
+            finally:
+                with self._state_cv:
+                    handle.pop("_cleaning", None)
+                    # Keep handle tracked while stopping (and if stopping failed) so concurrent
+                    # temp-dir sweeps never delete its scratch directory out from under it.
+                    if not errors and handle in self._workers:
+                        self._workers.remove(handle)
+                    self._state_cv.notify_all()
+        if not errors and prune_empty_worktree and handle.get("work_dir"):
             try:
                 self._prune_empty_worktree(str(handle["work_dir"]))
             except (OSError, RuntimeError, subprocess.SubprocessError) as exc:
@@ -762,14 +1231,25 @@ class HerdrFleetWorkerExecutor:
     def cleanup_workers(self, *, prune_empty_worktrees: bool = False) -> dict:
         """Close all live worker terminals/panes/processes while preserving worktrees with commits/edits."""
         errors = []
-        with self._lock:
+        with self._state_cv:
+            while any(h.get("_spawning") or h.get("_cleaning") for h in self._workers):
+                self._state_cv.wait()
             handles = list(reversed(self._workers))
-            self._workers.clear()
+            for h in handles:
+                h["_cleaning"] = True
         for handle in handles:
+            handle_failed = False
             try:
                 self._cleanup_worker(handle)
             except (OSError, RuntimeError, subprocess.SubprocessError) as exc:
+                handle_failed = True
                 errors.append(str(exc))
+            finally:
+                with self._state_cv:
+                    handle.pop("_cleaning", None)
+                    if not handle_failed and handle in self._workers:
+                        self._workers.remove(handle)
+                    self._state_cv.notify_all()
         if prune_empty_worktrees:
             with self._lock:
                 paths = list(self._worktrees.keys())

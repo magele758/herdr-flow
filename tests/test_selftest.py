@@ -63,6 +63,20 @@ class RedactionAndClassificationTests(unittest.TestCase):
         long_text = "Error: " + ("x" * 800)
         self.assertEqual(len(selftest.redact_incident_text(long_text)), 500)
 
+        # Quoted JSON secrets (lowercase / camelCase, spaces/commas, or clipped closing quote) must be scrubbed.
+        json_secret = '{"api_key": "demo_key, with space 987654", "accessToken": "demo_tok_123456789", "error": "insufficient_quota"}'
+        redacted_json = selftest.redact_incident_text(json_secret)
+        self.assertNotIn("demo_key", redacted_json)
+        self.assertNotIn("987654", redacted_json)
+        self.assertNotIn("demo_tok_123456789", redacted_json)
+        self.assertIn("<REDACTED_SECRET>", redacted_json)
+        self.assertIn("insufficient_quota", redacted_json)
+
+        clipped_secret = '{"error": "insufficient_quota", "api_key": "very_long_clipped_secret_value_without_closing_quote'
+        redacted_clipped = selftest.redact_incident_text(clipped_secret)
+        self.assertNotIn("very_long_clipped_secret", redacted_clipped)
+        self.assertIn("<REDACTED_SECRET>", redacted_clipped)
+
     def test_classify_incident_categories_and_fingerprint_stability(self) -> None:
         cases = (
             ("Error: additionalDirectories is not supported", {}, "cli_flag_drift"),
@@ -84,6 +98,22 @@ class RedactionAndClassificationTests(unittest.TestCase):
         _, fp1, _ = selftest.classify_incident("2026-12-03T01:02:03Z Error: unknown option '--foo' at /var/a/x.py:12")
         _, fp2, _ = selftest.classify_incident("\x1b[31m2026-12-04T09:10:11Z Error: unknown option '--foo' at /tmp/b/y.py:99\x1b[0m")
         self.assertEqual(fp1, fp2)
+
+    def test_classify_incident_quota_exhausted_hints_failover(self) -> None:
+        cat, fp, hint = selftest.classify_incident("worker stopped", failure_domain="quota_exhausted")
+        self.assertEqual(cat, "auth_or_quota")
+        self.assertEqual(len(fp), 16)
+        self.assertIn("Automatic failover", hint)
+        self.assertIn("account quota", hint)
+        self.assertIn("hflow models show", hint)
+
+        text_cat, _, text_hint = selftest.classify_incident("APIError: credit balance is too low")
+        self.assertEqual(text_cat, "auth_or_quota")
+        self.assertIn("hflow models show", text_hint)
+
+        plain_cat, _, plain_hint = selftest.classify_incident("authentication required")
+        self.assertEqual(plain_cat, "auth_or_quota")
+        self.assertNotIn("Automatic failover", plain_hint)
 
     def test_record_incident_redacts_dedups_and_never_raises(self) -> None:
         self.assertIsNone(selftest.record_incident(None, text="boom"))
