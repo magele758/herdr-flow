@@ -60,7 +60,7 @@ CLOSEOUT_MODES: tuple[str, ...] = ("manual", "auto_merge", "open_pr")
 VERIFY_STATUSES: tuple[str, ...] = ("pass", "fail", "not_run", "timeout", "error")
 VERDICT_DECISIONS: tuple[str, ...] = ("pass", "fail", "inconclusive")
 VERDICT_KINDS: tuple[str, ...] = (
-    "candidate", "navigator", "independent_audit", "mainline", "qa", "summary", "ui_visual",
+    "candidate", "navigator", "independent_audit", "mainline", "qa", "summary", "ui_visual", "delivery_judge",
 )
 COMPARE_OUTCOMES: tuple[str, ...] = ("match_pass", "match_fail", "mismatch", "stale", "inconclusive")
 
@@ -72,6 +72,24 @@ UI_VERIFY_ON_INCONCLUSIVE: tuple[str, ...] = ("warn", "block")
 UI_VERIFY_STATUSES: tuple[str, ...] = ("not_run", "skipped_unavailable", "captured", "capture_error")
 UI_VERIFY_RUNNERS: tuple[str, ...] = ("auto", "node", "python")
 UI_TELEMETRY_SUMMARY_TYPE = "ui_telemetry_summary"
+
+DELIVERY_AUTONOMY_MODES: tuple[str, ...] = ("manual", "judge", "strict")
+DELIVERY_AUTONOMY_OPTIONS: tuple[str, ...] = ("auto", "manual", "judge", "strict")
+DELIVERY_TARGETS: tuple[str, ...] = (
+    "local_commit", "local_merge", "push_branch", "open_pr", "pr_auto_merge", "custom_ship",
+)
+DELIVERY_SHIP_MODES: tuple[str, ...] = ("shell", "agent")
+DELIVERY_DECISIONS: tuple[str, ...] = ("ship", "fix", "ask_human", "abort")
+DELIVERY_STATUSES: tuple[str, ...] = (
+    "pending", "judging", "closing_out", "pr_waiting", "shipping", "post_verifying",
+    "delivered", "needs_fix", "needs_human", "aborted", "failed",
+)
+DEFAULT_DELIVERY_AUTONOMY = "manual"
+DEFAULT_DELIVERY_TARGET = "pr_auto_merge"
+DEFAULT_DELIVERY_JUDGE_SLOT = "high"
+DEFAULT_DELIVERY_MIN_CONFIDENCE = 0.80
+DEFAULT_DELIVERY_MAX_FIX_ROUNDS = 2
+DEFAULT_DELIVERY_CI_TIMEOUT_SECS = 900
 
 RUN_STATUSES: tuple[str, ...] = (
     "planned",
@@ -121,6 +139,11 @@ EVENT_TYPES: tuple[str, ...] = (
     "integration.intent",
     "merge.announced",
     "pr.opened",
+    "delivery.started",
+    "delivery.judged",
+    "delivery.shipped",
+    "delivery.escalated",
+    "delivery.failed",
     "escalation.triggered",
     "run.paused",
     "run.finished",
@@ -158,6 +181,7 @@ CONTROL_PLANE_COMMANDS: frozenset[str] = frozenset({
     "merge",
     "close",
     "closeout",
+    "deliver",
     "sync-nodes",
     "nodes",
     "doctor",
@@ -205,10 +229,18 @@ MAX_CONCURRENT_JOBS = 32
 DEFAULT_GIT_HUB_HOST = ""
 DEFAULT_GIT_HUB_BASE = "~/hflow-git-hub"
 
+WORKER_VIEW_MODES: tuple[str, ...] = ("hidden", "split", "tabs")
+WORKER_VIEW_OPTIONS: tuple[str, ...] = ("auto", "hidden", "split", "tabs")
+DEFAULT_WORKER_VIEW = "hidden"
+
 # User-local config override env vars (optional, keeps personal hosts/models out of git)
 ENV_HFLOW_GIT_HUB_HOST = "HFLOW_GIT_HUB_HOST"
 ENV_HFLOW_GIT_HUB_BASE = "HFLOW_GIT_HUB_BASE"
 ENV_HFLOW_MAX_CONCURRENT = "HFLOW_MAX_CONCURRENT_JOBS"
+ENV_HFLOW_VIEW = "HFLOW_VIEW"
+ENV_HFLOW_DELIVERY = "HFLOW_DELIVERY"
+ENV_HFLOW_DELIVERY_TARGET = "HFLOW_DELIVERY_TARGET"
+ENV_HFLOW_DELIVERY_INBOX = "HFLOW_DELIVERY_INBOX"
 ENV_HFLOW_UI_VERIFY = "HFLOW_UI_VERIFY"
 ENV_HFLOW_UI_VERIFY_REVIEWER = "HFLOW_UI_VERIFY_REVIEWER"
 ENV_HFLOW_UI_VERIFY_MODEL = "HFLOW_UI_VERIFY_MODEL"
@@ -321,6 +353,93 @@ def normalize_machine_concurrency(raw: Any) -> dict[str, int]:
 
 def default_machine_concurrency() -> dict[str, int]:
     return normalize_machine_concurrency(load_user_config().get("machine_concurrency"))
+
+
+def default_worker_view(config: dict[str, Any] | None = None) -> str:
+    """Resolve effective default worker view (`hidden` | `split` | `tabs`)."""
+    env = os.environ.get(ENV_HFLOW_VIEW)
+    if env is not None and env.strip():
+        norm = env.strip().lower()
+        if norm in WORKER_VIEW_MODES:
+            return norm
+    cfg = config if isinstance(config, dict) else load_user_config()
+    raw = cfg.get("default_view", cfg.get("worker_view"))
+    if isinstance(raw, str):
+        norm = raw.strip().lower()
+        if norm in WORKER_VIEW_MODES:
+            return norm
+    return DEFAULT_WORKER_VIEW
+
+
+def resolve_worker_view(requested: str | None = None, *, config: dict[str, Any] | None = None) -> str:
+    """Resolve a requested view (`auto` | `hidden` | `split` | `tabs`) to a concrete placement mode."""
+    if isinstance(requested, str):
+        norm = requested.strip().lower()
+        if norm in WORKER_VIEW_MODES:
+            return norm
+    return default_worker_view(config=config)
+
+
+def delivery_config(config: dict[str, Any] | None = None) -> dict[str, Any]:
+    """Read validated machine-local autonomous delivery & Release Judge settings."""
+    cfg = config if isinstance(config, dict) else load_user_config()
+    raw = cfg.get("delivery")
+    data = raw if isinstance(raw, dict) else {}
+
+    autonomy = str(data.get("autonomy", DEFAULT_DELIVERY_AUTONOMY) or DEFAULT_DELIVERY_AUTONOMY).strip().lower()
+    if autonomy not in DELIVERY_AUTONOMY_MODES:
+        autonomy = DEFAULT_DELIVERY_AUTONOMY
+    env_autonomy = os.environ.get(ENV_HFLOW_DELIVERY)
+    if env_autonomy is not None and env_autonomy.strip():
+        norm = env_autonomy.strip().lower()
+        if norm in DELIVERY_AUTONOMY_MODES:
+            autonomy = norm
+
+    default_target = str(
+        data.get("default_target", data.get("defaultTarget", DEFAULT_DELIVERY_TARGET)) or DEFAULT_DELIVERY_TARGET
+    ).strip().lower()
+    if default_target not in DELIVERY_TARGETS:
+        default_target = DEFAULT_DELIVERY_TARGET
+    env_target = os.environ.get(ENV_HFLOW_DELIVERY_TARGET)
+    if env_target is not None and env_target.strip():
+        norm_t = env_target.strip().lower()
+        if norm_t in DELIVERY_TARGETS:
+            default_target = norm_t
+
+    judge_slot = str(data.get("judge_slot", data.get("judgeSlot", DEFAULT_DELIVERY_JUDGE_SLOT)) or DEFAULT_DELIVERY_JUDGE_SLOT).strip()
+    dual_for_high_risk = bool(data.get("dual_for_high_risk", data.get("dualForHighRisk", True)))
+    min_confidence = _clamp_float(
+        data.get("min_confidence", data.get("minConfidence", DEFAULT_DELIVERY_MIN_CONFIDENCE)),
+        low=0.0, high=1.0, fallback=DEFAULT_DELIVERY_MIN_CONFIDENCE,
+    )
+    max_fix_rounds = _clamp_int(
+        data.get("max_fix_rounds", data.get("maxFixRounds", DEFAULT_DELIVERY_MAX_FIX_ROUNDS)),
+        low=0, high=10, fallback=DEFAULT_DELIVERY_MAX_FIX_ROUNDS,
+    )
+    ci_timeout_secs = _clamp_int(
+        data.get("ci_timeout_secs", data.get("ciTimeoutSecs", DEFAULT_DELIVERY_CI_TIMEOUT_SECS)),
+        low=30, high=7200, fallback=DEFAULT_DELIVERY_CI_TIMEOUT_SECS,
+    )
+    notify_inbox = bool(data.get("notify_inbox", data.get("notifyInbox", True)))
+    env_inbox = os.environ.get(ENV_HFLOW_DELIVERY_INBOX)
+    if env_inbox is not None and env_inbox.strip():
+        norm_i = env_inbox.strip().lower()
+        if norm_i in ("0", "false", "no", "off"):
+            notify_inbox = False
+        elif norm_i in ("1", "true", "yes", "on"):
+            notify_inbox = True
+    notify_on_delivered = bool(data.get("notify_on_delivered", data.get("notifyOnDelivered", False)))
+    return {
+        "autonomy": autonomy,
+        "default_target": default_target,
+        "judge_slot": judge_slot,
+        "dual_for_high_risk": dual_for_high_risk,
+        "min_confidence": min_confidence,
+        "max_fix_rounds": max_fix_rounds,
+        "ci_timeout_secs": ci_timeout_secs,
+        "notify_inbox": notify_inbox,
+        "notify_on_delivered": notify_on_delivered,
+    }
 
 
 def _clamp_int(value: Any, *, low: int, high: int, fallback: int) -> int:
@@ -553,6 +672,298 @@ class CloseoutPolicy:
             protected_repo=protected,
             cleanup_all=bool(data.get("cleanupAll", data.get("cleanup_all", True))),
         )
+
+    def to_dict(self) -> dict[str, Any]:
+        return asdict(self)
+
+
+@dataclass
+class DeliveryPolicy:
+    """Autonomous delivery & Release Judge contract (machine, repo-rule, or spec level)."""
+
+    autonomy: str = "auto"  # auto | manual | judge | strict
+    target: str = ""  # "" -> inherit from repo rule or machine default_target
+    target_branch: str = ""
+    required_gates: list[str] = field(default_factory=lambda: ["verify", "qa", "closeout", "ui_verify"])
+    judge_slot: str = ""
+    dual_for_high_risk: bool | None = None
+    min_confidence: float | None = None
+    max_fix_rounds: int | None = None
+    ci_timeout_secs: int | None = None
+    ship_mode: str = "shell"  # shell | agent
+    ship_steps: list[str] = field(default_factory=list)
+    ship_instructions: str = ""
+    post_ship_verify: list[str] = field(default_factory=list)
+    rollback_command: str = ""
+    forbid_patterns: list[str] = field(default_factory=list)
+    human_escalation_triggers: list[str] = field(default_factory=list)
+    notify_inbox: bool | None = None
+    notify_on_delivered: bool | None = None
+    source_pack: str = ""
+    _explicit_fields: tuple[str, ...] = field(default=(), repr=False, compare=False)
+
+    @classmethod
+    def from_dict(cls, raw: Any) -> "DeliveryPolicy":
+        if isinstance(raw, cls):
+            return raw
+        if isinstance(raw, str):
+            norm = raw.strip().lower()
+            if norm in DELIVERY_AUTONOMY_OPTIONS:
+                return cls(autonomy=norm, _explicit_fields=("autonomy",))
+            if norm in DELIVERY_TARGETS:
+                return cls(autonomy="judge", target=norm, _explicit_fields=("autonomy", "target"))
+            return cls()
+        if not isinstance(raw, dict) or not raw:
+            return cls()
+        data = dict(raw)
+        judge_obj = data.get("judge") if isinstance(data.get("judge"), dict) else {}
+        explicit: set[str] = set()
+        if isinstance(data.get("_explicit_fields"), (list, tuple, set, frozenset)):
+            explicit.update(str(item) for item in data["_explicit_fields"] if str(item))
+
+        raw_autonomy = data.get("autonomy")
+        if raw_autonomy is not None and str(raw_autonomy).strip():
+            autonomy = str(raw_autonomy).strip().lower()
+            if autonomy not in DELIVERY_AUTONOMY_OPTIONS:
+                autonomy = "auto"
+            explicit.add("autonomy")
+        else:
+            autonomy = "auto"
+
+        raw_target = data.get("target", data.get("defaultTarget", data.get("default_target", "")))
+        target = str(raw_target or "").strip().lower()
+        if target and target in DELIVERY_TARGETS:
+            explicit.add("target")
+        else:
+            target = ""
+
+        target_branch = str(data.get("targetBranch", data.get("target_branch", "")) or "").strip()
+        if target_branch:
+            explicit.add("target_branch")
+
+        req_gates_raw = data.get("requiredGates", data.get("required_gates"))
+        if req_gates_raw is not None:
+            required_gates = _string_list(req_gates_raw)
+            explicit.add("required_gates")
+        else:
+            required_gates = ["verify", "qa", "closeout", "ui_verify"]
+
+        judge_slot = str(
+            data.get("judgeSlot", data.get("judge_slot", judge_obj.get("slot", ""))) or ""
+        ).strip()
+        if judge_slot:
+            explicit.add("judge_slot")
+
+        raw_dual = data.get("dualForHighRisk", data.get("dual_for_high_risk", judge_obj.get("dual_for_high_risk", judge_obj.get("dualForHighRisk"))))
+        dual_for_high_risk: bool | None = None
+        if isinstance(raw_dual, bool):
+            dual_for_high_risk = raw_dual
+            explicit.add("dual_for_high_risk")
+
+        raw_conf = data.get("minConfidence", data.get("min_confidence", judge_obj.get("min_confidence", judge_obj.get("minConfidence"))))
+        min_confidence: float | None = None
+        if raw_conf is not None and not isinstance(raw_conf, bool):
+            min_confidence = _clamp_float(raw_conf, low=0.0, high=1.0, fallback=DEFAULT_DELIVERY_MIN_CONFIDENCE)
+            explicit.add("min_confidence")
+
+        raw_fix = data.get("maxFixRounds", data.get("max_fix_rounds"))
+        max_fix_rounds: int | None = None
+        if raw_fix is not None and not isinstance(raw_fix, bool):
+            max_fix_rounds = _clamp_int(raw_fix, low=0, high=10, fallback=DEFAULT_DELIVERY_MAX_FIX_ROUNDS)
+            explicit.add("max_fix_rounds")
+
+        raw_ci = data.get("ciTimeoutSecs", data.get("ci_timeout_secs"))
+        ci_timeout_secs: int | None = None
+        if raw_ci is not None and not isinstance(raw_ci, bool):
+            ci_timeout_secs = _clamp_int(raw_ci, low=30, high=7200, fallback=DEFAULT_DELIVERY_CI_TIMEOUT_SECS)
+            explicit.add("ci_timeout_secs")
+
+        ship_mode = str(data.get("shipMode", data.get("ship_mode", "shell")) or "shell").strip().lower()
+        if ship_mode not in DELIVERY_SHIP_MODES:
+            ship_mode = "shell"
+        if any(k in data for k in ("shipMode", "ship_mode")):
+            explicit.add("ship_mode")
+
+        ship_steps = _string_list(data.get("shipSteps", data.get("ship_steps")))
+        if ship_steps:
+            explicit.add("ship_steps")
+        ship_instructions = str(data.get("shipInstructions", data.get("ship_instructions", "")) or "").strip()
+        if ship_instructions:
+            explicit.add("ship_instructions")
+        post_ship_verify = _string_list(data.get("postShipVerify", data.get("post_ship_verify")))
+        if post_ship_verify:
+            explicit.add("post_ship_verify")
+        rollback_command = str(data.get("rollbackCommand", data.get("rollback_command", "")) or "").strip()
+        if rollback_command:
+            explicit.add("rollback_command")
+        forbid_patterns = _string_list(data.get("forbidPatterns", data.get("forbid_patterns")))
+        if forbid_patterns:
+            explicit.add("forbid_patterns")
+        human_triggers = _string_list(
+            data.get("humanEscalationTriggers", data.get("human_escalation_triggers"))
+        )
+        if human_triggers:
+            explicit.add("human_escalation_triggers")
+
+        raw_inbox = data.get("notifyInbox", data.get("notify_inbox"))
+        notify_inbox: bool | None = None
+        if isinstance(raw_inbox, bool):
+            notify_inbox = raw_inbox
+            explicit.add("notify_inbox")
+        raw_delivered = data.get("notifyOnDelivered", data.get("notify_on_delivered"))
+        notify_on_delivered: bool | None = None
+        if isinstance(raw_delivered, bool):
+            notify_on_delivered = raw_delivered
+            explicit.add("notify_on_delivered")
+
+        source_pack = str(data.get("sourcePack", data.get("source_pack", "")) or "").strip()
+        return cls(
+            autonomy=autonomy,
+            target=target,
+            target_branch=target_branch,
+            required_gates=required_gates,
+            judge_slot=judge_slot,
+            dual_for_high_risk=dual_for_high_risk,
+            min_confidence=min_confidence,
+            max_fix_rounds=max_fix_rounds,
+            ci_timeout_secs=ci_timeout_secs,
+            ship_mode=ship_mode,
+            ship_steps=ship_steps,
+            ship_instructions=ship_instructions,
+            post_ship_verify=post_ship_verify,
+            rollback_command=rollback_command,
+            forbid_patterns=forbid_patterns,
+            human_escalation_triggers=human_triggers,
+            notify_inbox=notify_inbox,
+            notify_on_delivered=notify_on_delivered,
+            source_pack=source_pack,
+            _explicit_fields=tuple(sorted(explicit)),
+        )
+
+    def explicit_fields(self) -> frozenset[str]:
+        raw = getattr(self, "_explicit_fields", ())
+        return frozenset(str(item) for item in raw if str(item)) if isinstance(raw, (set, frozenset, list, tuple)) else frozenset()
+
+    def is_default(self) -> bool:
+        return self == DeliveryPolicy() and not self.explicit_fields()
+
+    def resolve(self, config: dict[str, Any] | None = None) -> dict[str, Any]:
+        """Resolve effective autonomous delivery policy merging policy fields with machine config."""
+        cfg = delivery_config(config)
+        autonomy = self.autonomy if self.autonomy in DELIVERY_AUTONOMY_MODES else cfg["autonomy"]
+        target = self.target if self.target in DELIVERY_TARGETS else cfg["default_target"]
+        return {
+            "autonomy": autonomy,
+            "target": target,
+            "target_branch": self.target_branch,
+            "required_gates": list(self.required_gates),
+            "judge_slot": self.judge_slot or cfg["judge_slot"],
+            "dual_for_high_risk": cfg["dual_for_high_risk"] if self.dual_for_high_risk is None else self.dual_for_high_risk,
+            "min_confidence": cfg["min_confidence"] if self.min_confidence is None else self.min_confidence,
+            "max_fix_rounds": cfg["max_fix_rounds"] if self.max_fix_rounds is None else self.max_fix_rounds,
+            "ci_timeout_secs": cfg["ci_timeout_secs"] if self.ci_timeout_secs is None else self.ci_timeout_secs,
+            "ship_mode": self.ship_mode if self.ship_mode in DELIVERY_SHIP_MODES else "shell",
+            "ship_steps": list(self.ship_steps),
+            "ship_instructions": self.ship_instructions,
+            "post_ship_verify": list(self.post_ship_verify),
+            "rollback_command": self.rollback_command,
+            "forbid_patterns": list(self.forbid_patterns),
+            "human_escalation_triggers": list(self.human_escalation_triggers),
+            "notify_inbox": cfg["notify_inbox"] if self.notify_inbox is None else self.notify_inbox,
+            "notify_on_delivered": cfg["notify_on_delivered"] if self.notify_on_delivered is None else self.notify_on_delivered,
+            "source_pack": self.source_pack,
+        }
+
+    def to_dict(self) -> dict[str, Any]:
+        data = asdict(self)
+        data["_explicit_fields"] = sorted(self.explicit_fields())
+        return data
+
+
+@dataclass
+class DeliveryVerdict:
+    """Structured Release Judge verdict bound to a frozen commit SHA."""
+
+    decision: str  # ship | fix | ask_human | abort
+    confidence: float = 0.0
+    rationale: str = ""
+    selected_plan: str = ""
+    dirty_tree_isolation: str = "clean"  # clean | safe_selective | mixed_conflict
+    irreversible_actions: list[str] = field(default_factory=list)
+    scope_drift: list[str] = field(default_factory=list)
+    untested_paths: list[str] = field(default_factory=list)
+    fix_instructions: list[str] = field(default_factory=list)
+    escalation_reasons: list[str] = field(default_factory=list)
+    human_question: dict[str, Any] | None = None
+    judge_runner: str = ""
+    judge_family: str = ""
+    subject_sha: str = ""
+    raw_verdicts: list[dict[str, Any]] = field(default_factory=list)
+    schema_version: int = SCHEMA_VERSION
+
+    @classmethod
+    def from_dict(cls, raw: dict[str, Any]) -> "DeliveryVerdict":
+        decision = str(raw.get("decision") or "ask_human").strip().lower()
+        if decision not in DELIVERY_DECISIONS:
+            decision = "ask_human"
+        dirty_iso = str(raw.get("dirty_tree_isolation", raw.get("dirtyTreeIsolation", "clean")) or "clean").strip().lower()
+        if dirty_iso not in ("clean", "safe_selective", "mixed_conflict"):
+            dirty_iso = "clean"
+        hq = raw.get("human_question", raw.get("humanQuestion"))
+        return cls(
+            decision=decision,
+            confidence=_clamp_float(raw.get("confidence", 0.0), low=0.0, high=1.0, fallback=0.0),
+            rationale=str(raw.get("rationale") or "").strip(),
+            selected_plan=str(raw.get("selected_plan", raw.get("selectedPlan", "")) or "").strip(),
+            dirty_tree_isolation=dirty_iso,
+            irreversible_actions=_string_list(raw.get("irreversible_actions", raw.get("irreversibleActions"))),
+            scope_drift=_string_list(raw.get("scope_drift", raw.get("scopeDrift"))),
+            untested_paths=_string_list(raw.get("untested_paths", raw.get("untestedPaths"))),
+            fix_instructions=_string_list(raw.get("fix_instructions", raw.get("fixInstructions"))),
+            escalation_reasons=_string_list(raw.get("escalation_reasons", raw.get("escalationReasons"))),
+            human_question=dict(hq) if isinstance(hq, dict) else None,
+            judge_runner=str(raw.get("judge_runner", raw.get("judgeRunner", "")) or "").strip(),
+            judge_family=str(raw.get("judge_family", raw.get("judgeFamily", "")) or "").strip(),
+            subject_sha=str(raw.get("subject_sha", raw.get("subjectSha", "")) or "").strip(),
+            raw_verdicts=list(raw.get("raw_verdicts") or []) if isinstance(raw.get("raw_verdicts"), list) else [],
+            schema_version=int(raw.get("schema_version", SCHEMA_VERSION)),
+        )
+
+    def to_dict(self) -> dict[str, Any]:
+        return asdict(self)
+
+
+@dataclass
+class DeliveryResult:
+    """Idempotent delivery state machine record persisted to ledger."""
+
+    delivery_id: str
+    run_id: str = ""
+    repo_path: str = ""
+    subject_sha: str = ""
+    autonomy: str = DEFAULT_DELIVERY_AUTONOMY
+    target: str = ""
+    status: str = "pending"
+    ok: bool = False
+    decision: str = ""
+    summary: str = ""
+    pr_url: str = ""
+    commit_sha: str = ""
+    branch: str = ""
+    target_branch: str = ""
+    verdict: dict[str, Any] | None = None
+    closeout: dict[str, Any] | None = None
+    completed_steps: list[str] = field(default_factory=list)
+    step_logs: list[dict[str, Any]] = field(default_factory=list)
+    escalation: dict[str, Any] | None = None
+    inbox_notified: bool = False
+    inbox_message_id: str = ""
+    inbox_error: str = ""
+    rule_pack: str = ""
+    rule_onboarding_hint: str = ""
+    created_at: str = field(default_factory=utc_now_iso)
+    updated_at: str = field(default_factory=utc_now_iso)
+    schema_version: int = SCHEMA_VERSION
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
@@ -888,6 +1299,7 @@ class ExecutionSpec:
     reference_repos: list[dict[str, Any]] = field(default_factory=list)
     qa_policy: QaPolicy = field(default_factory=QaPolicy)
     closeout_policy: CloseoutPolicy = field(default_factory=CloseoutPolicy)
+    delivery: DeliveryPolicy = field(default_factory=DeliveryPolicy)
     fleet: FleetConfig = field(default_factory=FleetConfig)
     runners: list[str] = field(default_factory=list)
     subtasks: list[dict[str, Any]] = field(default_factory=list)
@@ -898,6 +1310,7 @@ class ExecutionSpec:
     request_id: str | None = None
     from_next: str | None = None
     isolation: str = "auto"  # auto | shared | worktree
+    view: str = "auto"  # auto | hidden | split | tabs
     paths: list[str] = field(default_factory=list)
     hypotheses: list[dict[str, Any]] = field(default_factory=list)
     criteria: list[str] = field(default_factory=list)
@@ -937,6 +1350,9 @@ class ExecutionSpec:
         raw_paths = raw.get("paths") or raw.get("ownedPaths") or raw.get("owned_paths") or []
         if isinstance(raw_paths, str):
             raw_paths = [p.strip() for p in raw_paths.split(",") if p.strip()]
+        raw_view = str(raw.get("view", raw.get("workerView", raw.get("worker_view", "auto"))) or "auto").strip().lower()
+        if raw_view not in WORKER_VIEW_OPTIONS:
+            raw_view = "auto"
         return cls(
             task_id=str(raw.get("taskId", raw.get("task_id", f"task-{int(time.time())}"))),
             project=str(raw.get("project", "default")),
@@ -952,6 +1368,7 @@ class ExecutionSpec:
             reference_repos=list(raw.get("referenceRepos", raw.get("reference_repos", [])) or []),
             qa_policy=qa,
             closeout_policy=closeout,
+            delivery=DeliveryPolicy.from_dict(raw.get("delivery", raw.get("deliveryPolicy", raw.get("delivery_policy")))),
             fleet=fleet,
             runners=list(raw.get("runners") or []),
             subtasks=list(raw.get("subtasks") or []),
@@ -961,6 +1378,7 @@ class ExecutionSpec:
             request_id=raw.get("requestId", raw.get("request_id")),
             from_next=raw.get("fromNext", raw.get("from_next")),
             isolation=str(raw.get("isolation", "auto") or "auto"),
+            view=raw_view,
             paths=list(raw_paths),
             hypotheses=list(raw.get("hypotheses") or []),
             criteria=list(raw.get("criteria") or []),
@@ -980,6 +1398,10 @@ class ExecutionSpec:
             data.pop("ui_verify", None)
         else:
             data["ui_verify"]["_explicit_fields"] = sorted(self.ui_verify.explicit_fields())
+        if self.delivery.is_default():
+            data.pop("delivery", None)
+        else:
+            data["delivery"]["_explicit_fields"] = sorted(self.delivery.explicit_fields())
         return data
 
 

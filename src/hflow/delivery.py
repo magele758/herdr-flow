@@ -1,0 +1,2656 @@
+"""Autonomous delivery engine, high-tier Release Judge, and Plannotator Inbox escalation.
+
+Implements:
+- Repository delivery capability detection (GitHub/non-GitHub/local-only, CI workflows, branches).
+- Heterogeneous high-tier Release Judge selection and headless read-only invocation.
+- Brace-balanced strict JSON verdict parsing with safe escalation on malformed output.
+- Deterministic Python safety guardrails that LLM judges cannot bypass (hard gates, dirty WIP
+  isolation, confidence floor, dual-judge consensus, forbidden-pattern scanning, abort lock).
+- Compliant Plannotator Inbox `:::question` formatting and idempotent CLI card dispatch.
+- Ledger-backed idempotent `DeliveryEngine` supporting `local_commit`, `local_merge`,
+  `push_branch`, `open_pr`, `pr_auto_merge`, `custom_ship`, `ship_steps`, agent shipping,
+  `post_ship_verify`, and `rollback_command`.
+
+Pure Python 3.10+ standard library only.
+"""
+
+from __future__ import annotations
+
+from dataclasses import replace
+from fnmatch import fnmatchcase
+import hashlib
+import inspect
+import json
+import os
+from pathlib import Path, PurePosixPath
+import re
+import shutil
+import signal
+import subprocess
+import time
+from types import SimpleNamespace
+from typing import Any
+from urllib.parse import urlsplit
+
+from . import model_stack, qa_closeout, repo_rules, resources
+from .contracts import (
+    DEFAULT_DELIVERY_AUTONOMY,
+    DEFAULT_DELIVERY_CI_TIMEOUT_SECS,
+    DEFAULT_DELIVERY_JUDGE_SLOT,
+    DEFAULT_DELIVERY_MIN_CONFIDENCE,
+    DELIVERY_AUTONOMY_MODES,
+    DELIVERY_DECISIONS,
+    DELIVERY_SHIP_MODES,
+    DELIVERY_TARGETS,
+    CloseoutPolicy,
+    DeliveryPolicy,
+    DeliveryResult,
+    DeliveryVerdict,
+    ENV_HFLOW_ACTOR,
+    ENV_HFLOW_ATTEMPT_ID,
+    ENV_HFLOW_ROLE,
+    ENV_HFLOW_RUN_ID,
+    ENV_HFLOW_TASK_ID,
+    ENV_HFLOW_WORKER,
+    EventEmitter,
+    ExecutionSpec,
+    delivery_config,
+    new_id,
+    utc_now_iso,
+)
+
+DEFAULT_FORBID_PATTERNS: tuple[str, ...] = (
+    r"confirm_prod\s*[:=]\s*true",
+    r"--confirm-prod\b",
+    r"\benv\s*=\s*prod\b",
+    r"git\s+push\b.*(?:--force(?:-with-lease)?|\s-f)(?=\s|$)",
+    r"\bDROP\s+(?:DATABASE|TABLE|SCHEMA)\b",
+    r"\brm\s+(?:-rf|-fr|-r\s+-f|-f\s+-r)\s+/(?:\s|$|\*|;|&&|\|\|)",
+)
+
+DEFAULT_ESCALATION_TRIGGERS: tuple[str, ...] = (
+    "hard_gate_failed",
+    "dirty_unrelated_wip_conflict",
+    "ambiguous_product_tradeoff",
+    "breaking_api_or_schema_migration",
+    "secret_or_permission_or_billing",
+    "gate_waiver_required",
+    "judge_split_or_low_confidence",
+    "forbidden_action_detected",
+)
+
+_HIGH_TIER_FALLBACK: tuple[str, ...] = ("agy", "cursor-high", "codex", "claude")
+_FAILED_GATE_STATUSES: frozenset[str] = frozenset({"fail", "error", "timeout", "blocked"})
+_CI_FAIL_CONCLUSIONS: frozenset[str] = frozenset({
+    "FAILURE", "TIMED_OUT", "CANCELLED", "ACTION_REQUIRED", "STARTUP_FAILURE", "ERROR", "STALE",
+})
+_CI_PENDING_STATES: frozenset[str] = frozenset({
+    "QUEUED", "IN_PROGRESS", "PENDING", "WAITING", "REQUESTED", "EXPECTED",
+})
+_DESTRUCTIVE_FORBID_RES: tuple[re.Pattern[str], ...] = (
+    re.compile(r"git\s+push\b.*(?:--force(?:-with-lease)?|\s-f)(?=\s|$)", re.IGNORECASE),
+    re.compile(r"\brm\s+(?:-rf|-fr|-r\s+-f|-f\s+-r)\s+/(?:\s|$|\*|;|&&|\|\|)", re.IGNORECASE),
+)
+_ANSI_RE = re.compile(r"\x1b\[[0-9;?]*[ -/]*[@-~]|\x1b\][^\x07]*(?:\x07|\x1b\\)")
+_FENCED_BLOCK_RE = re.compile(r"```(?:json)?\s*([\s\S]*?)```", re.IGNORECASE)
+_GITHUB_SCP_RE = re.compile(r"^(?:[^/@]+@)?github\.com:[^/].+", re.IGNORECASE)
+_PR_URL_RE = re.compile(r"https?://[^\s/<>]+(?:/[^\s/<>]+)*/pull/\d+(?=$|[\s<>),.])")
+_RECOMMENDED_TAG_RE = re.compile(r"\s*\(\s*recommended\s*\)\s*", re.IGNORECASE)
+_NEGATIVE_STOP_WORDS: frozenset[str] = frozenset({"", "no", "none", "n/a", "na", "-", "--"})
+
+_MAX_DIFF_EXCERPT_CHARS = 16000
+_JUDGE_TIMEOUT_SECS = 180
+_SHIP_AGENT_TIMEOUT_SECS = 300
+_SHELL_STEP_TIMEOUT_SECS = 600
+_INBOX_TIMEOUT_SECS = 20
+_CI_POLL_INTERVAL_SECS = 15.0
+
+_SANITIZED_ENV_KEYS: tuple[str, ...] = (
+    "PYTHONPATH",
+    ENV_HFLOW_WORKER,
+    ENV_HFLOW_RUN_ID,
+    ENV_HFLOW_TASK_ID,
+    ENV_HFLOW_ATTEMPT_ID,
+    ENV_HFLOW_ACTOR,
+    ENV_HFLOW_ROLE,
+)
+
+
+# ---------------------------------------------------------------------------
+# Internal Process, Git, and Data Normalization Helpers
+# ---------------------------------------------------------------------------
+
+
+def _normalize_proc(raw: Any) -> SimpleNamespace:
+    if isinstance(raw, SimpleNamespace):
+        return raw
+    if isinstance(raw, dict):
+        return SimpleNamespace(
+            returncode=int(raw.get("returncode", 0 if raw.get("ok") else 1)),
+            stdout=str(raw.get("stdout") or ""),
+            stderr=str(raw.get("stderr") or ""),
+        )
+    return SimpleNamespace(
+        returncode=int(getattr(raw, "returncode", 0)),
+        stdout=str(getattr(raw, "stdout", "") or ""),
+        stderr=str(getattr(raw, "stderr", "") or ""),
+    )
+
+
+def _call_run_cmd(
+    run_cmd: Any,
+    argv: list[str],
+    *,
+    cwd: str | None = None,
+    input_text: str | None = None,
+    timeout: int | float | None = 30,
+    env: dict[str, str] | None = None,
+) -> SimpleNamespace:
+    """Invoke either a custom `run_cmd` test double or stdlib `subprocess.run`."""
+    if run_cmd is None:
+        try:
+            proc = subprocess.run(
+                argv,
+                cwd=cwd,
+                input=input_text,
+                capture_output=True,
+                text=True,
+                errors="replace",
+                timeout=timeout,
+                env=env,
+                check=False,
+            )
+            return _normalize_proc(proc)
+        except subprocess.TimeoutExpired as exc:
+            return SimpleNamespace(
+                returncode=124,
+                stdout=str(exc.stdout or ""),
+                stderr=str(exc.stderr or f"Command timed out after {timeout}s"),
+            )
+        except OSError as exc:
+            return SimpleNamespace(returncode=127, stdout="", stderr=str(exc))
+
+    kwargs: dict[str, Any] = {}
+    try:
+        sig = inspect.signature(run_cmd)
+        params = sig.parameters
+        has_varkw = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values())
+        if cwd is not None and (has_varkw or "cwd" in params):
+            kwargs["cwd"] = cwd
+        if input_text is not None:
+            if has_varkw or "input" in params:
+                kwargs["input"] = input_text
+            elif "input_data" in params:
+                kwargs["input_data"] = input_text
+        if timeout is not None and (has_varkw or "timeout" in params):
+            kwargs["timeout"] = timeout
+        if env is not None and (has_varkw or "env" in params):
+            kwargs["env"] = env
+    except (TypeError, ValueError):
+        if cwd is not None:
+            kwargs["cwd"] = cwd
+    try:
+        return _normalize_proc(run_cmd(argv, **kwargs))
+    except subprocess.TimeoutExpired as exc:
+        return SimpleNamespace(
+            returncode=124,
+            stdout=str(exc.stdout or ""),
+            stderr=str(exc.stderr or f"Command timed out after {timeout}s"),
+        )
+    except OSError as exc:
+        return SimpleNamespace(returncode=127, stdout="", stderr=str(exc))
+
+
+def _sanitized_headless_env() -> dict[str, str]:
+    env = dict(os.environ)
+    for key in _SANITIZED_ENV_KEYS:
+        env.pop(key, None)
+    return env
+
+
+def _dedupe_strs(items: list[str]) -> list[str]:
+    out: list[str] = []
+    seen: set[str] = set()
+    for item in items:
+        text = str(item or "").strip()
+        if text and text not in seen:
+            seen.add(text)
+            out.append(text)
+    return out
+
+
+def _is_github_remote_url(remote_url: str) -> bool:
+    url = (remote_url or "").strip()
+    if not url:
+        return False
+    if "://" in url:
+        try:
+            parsed = urlsplit(url)
+        except ValueError:
+            return False
+        host = (parsed.hostname or "").strip().lower()
+        return host == "github.com"
+    return bool(_GITHUB_SCP_RE.match(url))
+
+
+def _parse_porcelain_v1(output: str) -> dict[str, str]:
+    """Parse `git status --porcelain=v1` lines into `{path: xy}` excluding `.hflow/`."""
+    dirty: dict[str, str] = {}
+    for line in (output or "").splitlines():
+        if len(line) < 4:
+            continue
+        xy = line[:2]
+        raw_path = line[3:].strip()
+        if " -> " in raw_path:
+            raw_path = raw_path.split(" -> ", 1)[1].strip()
+        if len(raw_path) >= 2 and raw_path[0] == '"' and raw_path[-1] == '"':
+            raw_path = raw_path[1:-1]
+        norm = raw_path.replace("\\", "/").lstrip("./")
+        if not norm or norm == ".hflow" or norm.startswith(".hflow/"):
+            continue
+        dirty[norm] = xy
+    return dirty
+
+
+def _normalize_rel_posix(path_str: str) -> str:
+    cleaned = str(path_str or "").strip().replace("\\", "/")
+    while cleaned.startswith("./"):
+        cleaned = cleaned[2:]
+    return cleaned.rstrip("/")
+
+
+def _path_in_allowed(rel_path: str, allowed_paths: list[str]) -> bool:
+    norm_path = _normalize_rel_posix(rel_path)
+    if not norm_path:
+        return True
+    p_obj = PurePosixPath(norm_path)
+    for raw_allowed in allowed_paths:
+        allowed = _normalize_rel_posix(raw_allowed)
+        if not allowed:
+            continue
+        if any(ch in allowed for ch in ("*", "?", "[")):
+            if fnmatchcase(norm_path, allowed):
+                return True
+            continue
+        a_obj = PurePosixPath(allowed)
+        if p_obj == a_obj or p_obj.is_relative_to(a_obj):
+            return True
+    return False
+
+
+def _added_diff_lines(diff_text: str) -> list[str]:
+    added: list[str] = []
+    for line in (diff_text or "").splitlines():
+        if line.startswith("+") and not line.startswith("+++"):
+            added.append(line[1:])
+    return added
+
+
+def _compile_forbid_patterns(extra_patterns: list[str] | tuple[str, ...] | None = None) -> list[re.Pattern[str]]:
+    compiled: list[re.Pattern[str]] = []
+    seen: set[str] = set()
+    for pat in (*DEFAULT_FORBID_PATTERNS, *(extra_patterns or ())):
+        text = str(pat or "").strip()
+        if not text or text in seen:
+            continue
+        seen.add(text)
+        try:
+            compiled.append(re.compile(text, re.IGNORECASE))
+        except re.error:
+            continue
+    return compiled
+
+
+def _scan_forbidden(
+    texts: list[str],
+    *,
+    extra_patterns: list[str] | tuple[str, ...] | None = None,
+) -> tuple[bool, list[str]]:
+    """Return `(is_destructive, matched_descriptions)` across candidate command/diff texts."""
+    compiled = _compile_forbid_patterns(extra_patterns)
+    destructive = False
+    matches: list[str] = []
+    for text in texts:
+        if not text:
+            continue
+        for pat in _DESTRUCTIVE_FORBID_RES:
+            if pat.search(text):
+                destructive = True
+                matches.append(f"destructive:{pat.pattern}")
+        for pat in compiled:
+            if pat.search(text):
+                matches.append(pat.pattern)
+    return destructive, _dedupe_strs(matches)
+
+
+def _gate_failed(gate_entry: Any) -> bool:
+    if gate_entry is None:
+        return False
+    if isinstance(gate_entry, bool):
+        return gate_entry is False
+    if not isinstance(gate_entry, dict):
+        to_dict = getattr(gate_entry, "to_dict", None)
+        if callable(to_dict):
+            try:
+                gate_entry = to_dict()
+            except Exception:
+                return False
+        else:
+            passed = getattr(gate_entry, "passed", None)
+            blocked = getattr(gate_entry, "blocked", None)
+            status = str(getattr(gate_entry, "status", "") or "").strip().lower()
+            return (passed is False) or (blocked is True) or (status in _FAILED_GATE_STATUSES)
+    if not isinstance(gate_entry, dict):
+        return False
+    if gate_entry.get("passed") is False:
+        return True
+    if gate_entry.get("blocked") is True:
+        return True
+    status = str(gate_entry.get("status") or "").strip().lower()
+    if status in _FAILED_GATE_STATUSES:
+        return True
+    state = str(gate_entry.get("state") or "").strip().lower()
+    if state == "blocked":
+        return True
+    return False
+
+
+def _sanitize_choice_label(label: str) -> str:
+    cleaned = _RECOMMENDED_TAG_RE.sub(" ", str(label or "")).strip()
+    return " ".join(cleaned.split())
+
+
+def _normalize_human_question(
+    hq: dict[str, Any] | None,
+    *,
+    reasons: list[str],
+    rationale: str,
+    decision: str = "ask_human",
+) -> dict[str, Any]:
+    """Ensure a valid, Plannotator-compliant `human_question` dict."""
+    base = dict(hq) if isinstance(hq, dict) else {}
+    reason_label = ", ".join(reasons) if reasons else "manual review requested"
+
+    prompt = " ".join(str(base.get("prompt") or "").split())
+    if not prompt:
+        if "hard_gate_failed" in reasons:
+            prompt = "A required delivery gate failed. How should we proceed?"
+        elif "dirty_unrelated_wip_conflict" in reasons:
+            prompt = "Unrelated uncommitted changes exist in the workspace. How should we handle delivery?"
+        elif "forbidden_action_detected" in reasons:
+            prompt = "A restricted or sensitive action was detected in the delivery plan. How should we proceed?"
+        elif "judge_split" in reasons:
+            prompt = "Dual Release Judges did not reach unanimous approval. How should we proceed?"
+        elif "judge_low_confidence" in reasons:
+            prompt = "Release Judge confidence is below the autonomous threshold. How should we proceed?"
+        else:
+            prompt = "Autonomous delivery paused for human review. How should we proceed?"
+
+    context = str(base.get("context") or "").strip()
+    if not context:
+        context = rationale.strip() or f"Escalated ({decision}) due to: {reason_label}."
+
+    stakes = " ".join(str(base.get("stakes") or "").split())
+    if not stakes:
+        stakes = (
+            "Approving delivers the current commit to the configured target; "
+            "holding keeps the repository unchanged for manual inspection."
+        )
+
+    stopped = " ".join(str(base.get("stopped") or "").split())
+    if stopped.lower() in _NEGATIVE_STOP_WORDS:
+        stopped = f"Autonomous delivery paused pending your decision ({reason_label})"
+
+    raw_options = base.get("options")
+    options: list[dict[str, str]] = []
+    if isinstance(raw_options, list):
+        for item in raw_options:
+            if isinstance(item, dict):
+                lbl = _sanitize_choice_label(str(item.get("label") or item.get("title") or ""))
+                detail = " ".join(str(item.get("detail") or item.get("description") or "").split())
+                if lbl:
+                    options.append({"label": lbl, "detail": detail})
+            elif isinstance(item, str) and item.strip():
+                lbl_part, _, detail_part = item.partition("—")
+                if not detail_part and " - " in item:
+                    lbl_part, _, detail_part = item.partition(" - ")
+                lbl = _sanitize_choice_label(lbl_part)
+                if lbl:
+                    options.append({"label": lbl, "detail": " ".join(detail_part.split())})
+
+    if len(options) < 2:
+        options = [
+            {
+                "label": "Hold and inspect locally",
+                "detail": "Keep workspace untouched so you can inspect the diff, gates, and state",
+            },
+            {
+                "label": "Return to fix round",
+                "detail": "Run a targeted fix round to resolve the flagged issues and re-judge",
+            },
+            {
+                "label": "Approve and deliver now",
+                "detail": "Override this escalation and proceed with delivery",
+            },
+        ]
+
+    option_labels = [opt["label"] for opt in options]
+    recommended = _sanitize_choice_label(str(base.get("recommended") or ""))
+    if recommended not in option_labels:
+        if "hard_gate_failed" in reasons and "Return to fix round" in option_labels:
+            recommended = "Return to fix round"
+        else:
+            recommended = option_labels[0]
+
+    why = " ".join(str(base.get("why") or "").split())
+    if not why:
+        if recommended == "Return to fix round":
+            why = "Fixing the failing verification gate before shipping preserves release safety."
+        else:
+            why = "Reviewing the flagged risk before shipping avoids unintended repository or release changes."
+
+    return {
+        "prompt": prompt,
+        "context": context,
+        "stakes": stakes,
+        "stopped": stopped,
+        "options": options,
+        "recommended": recommended,
+        "why": why,
+    }
+
+
+def _delivery_result_from_dict(data: dict[str, Any]) -> DeliveryResult:
+    return DeliveryResult(
+        delivery_id=str(data.get("delivery_id") or new_id("dlv")),
+        run_id=str(data.get("run_id") or ""),
+        repo_path=str(data.get("repo_path") or ""),
+        subject_sha=str(data.get("subject_sha") or ""),
+        autonomy=str(data.get("autonomy") or DEFAULT_DELIVERY_AUTONOMY),
+        target=str(data.get("target") or ""),
+        status=str(data.get("status") or "pending"),
+        ok=bool(data.get("ok", False)),
+        decision=str(data.get("decision") or ""),
+        summary=str(data.get("summary") or ""),
+        pr_url=str(data.get("pr_url") or ""),
+        commit_sha=str(data.get("commit_sha") or ""),
+        branch=str(data.get("branch") or ""),
+        target_branch=str(data.get("target_branch") or ""),
+        verdict=dict(data["verdict"]) if isinstance(data.get("verdict"), dict) else None,
+        closeout=dict(data["closeout"]) if isinstance(data.get("closeout"), dict) else None,
+        completed_steps=[str(s) for s in (data.get("completed_steps") or []) if str(s)],
+        step_logs=[dict(s) for s in (data.get("step_logs") or []) if isinstance(s, dict)],
+        escalation=dict(data["escalation"]) if isinstance(data.get("escalation"), dict) else None,
+        inbox_notified=bool(data.get("inbox_notified", False)),
+        inbox_message_id=str(data.get("inbox_message_id") or ""),
+        inbox_error=str(data.get("inbox_error") or ""),
+        rule_pack=str(data.get("rule_pack") or ""),
+        rule_onboarding_hint=str(data.get("rule_onboarding_hint") or ""),
+        created_at=str(data.get("created_at") or utc_now_iso()),
+        updated_at=str(data.get("updated_at") or utc_now_iso()),
+        schema_version=int(data.get("schema_version", 1)),
+    )
+
+
+# ---------------------------------------------------------------------------
+# 1. Repository Delivery Capability Detection
+# ---------------------------------------------------------------------------
+
+
+def detect_repo_delivery_capabilities(repo_path: str, *, run_cmd: Any = None) -> dict[str, Any]:
+    """Detect remote host type (github/other/none), CI workflows presence, and default branch."""
+    repo = Path(repo_path).expanduser().resolve()
+    cwd = str(repo)
+
+    remote_proc = _call_run_cmd(run_cmd, ["git", "remote", "get-url", "origin"], cwd=cwd, timeout=10)
+    remote_url = remote_proc.stdout.strip() if remote_proc.returncode == 0 else ""
+    has_remote = bool(remote_url)
+    is_github = _is_github_remote_url(remote_url) if has_remote else False
+
+    ci_files: list[str] = []
+    workflows_dir = repo / ".github" / "workflows"
+    if workflows_dir.is_dir():
+        try:
+            for entry in sorted(workflows_dir.iterdir()):
+                if entry.is_file() and entry.suffix.lower() in (".yml", ".yaml"):
+                    ci_files.append(f".github/workflows/{entry.name}")
+        except OSError:
+            pass
+    has_ci_workflows = bool(ci_files)
+
+    cur_proc = _call_run_cmd(run_cmd, ["git", "branch", "--show-current"], cwd=cwd, timeout=10)
+    current_branch = cur_proc.stdout.strip() if cur_proc.returncode == 0 else ""
+
+    default_branch = ""
+    head_proc = _call_run_cmd(
+        run_cmd,
+        ["git", "symbolic-ref", "--quiet", "--short", "refs/remotes/origin/HEAD"],
+        cwd=cwd,
+        timeout=10,
+    )
+    if head_proc.returncode == 0 and head_proc.stdout.strip():
+        default_branch = head_proc.stdout.strip().removeprefix("origin/")
+    if not default_branch:
+        for candidate in ("main", "master"):
+            chk = _call_run_cmd(
+                run_cmd,
+                ["git", "show-ref", "--verify", "--quiet", f"refs/heads/{candidate}"],
+                cwd=cwd,
+                timeout=10,
+            )
+            if chk.returncode == 0:
+                default_branch = candidate
+                break
+    if not default_branch:
+        for candidate in ("main", "master"):
+            chk = _call_run_cmd(
+                run_cmd,
+                ["git", "show-ref", "--verify", "--quiet", f"refs/remotes/origin/{candidate}"],
+                cwd=cwd,
+                timeout=10,
+            )
+            if chk.returncode == 0:
+                default_branch = candidate
+                break
+    if not default_branch:
+        default_branch = current_branch or "main"
+
+    return {
+        "has_remote": has_remote,
+        "remote_url": remote_url,
+        "is_github": is_github,
+        "has_ci_workflows": has_ci_workflows,
+        "ci_files": ci_files,
+        "default_branch": default_branch,
+        "current_branch": current_branch,
+    }
+
+
+# ---------------------------------------------------------------------------
+# 2. Heterogeneous High-Tier Release Judge Selection
+# ---------------------------------------------------------------------------
+
+
+def _resolve_model_stack_judge_pool(judge_slot: str) -> list[str]:
+    slot_raw = (judge_slot or DEFAULT_DELIVERY_JUDGE_SLOT).strip()
+    slot_low = slot_raw.lower()
+    try:
+        stack = model_stack.ModelStack()
+        rules = stack.rules()
+        executors = stack.executors()
+        tiers = stack.tiers()
+
+        def _is_enabled(slot_name: str) -> bool:
+            if ":" in slot_name:
+                ex = stack.runner_executor(slot_name)
+                return ex is None or bool(ex[1].get("enabled", True))
+            canon = model_stack.canonical_slot(slot_name)
+            rule = rules.get(canon)
+            if rule is None:
+                return False
+            ex_meta = executors.get(rule.cli)
+            return ex_meta is None or bool(ex_meta.get("enabled", True))
+
+        high_slots = [s for s in tiers.get("high", ()) if _is_enabled(s)]
+        if slot_low in tiers:
+            pool = [s for s in tiers[slot_low] if _is_enabled(s)]
+            if pool:
+                return list(dict.fromkeys(pool))
+        elif ":" in slot_raw:
+            pool = ([slot_raw] if _is_enabled(slot_raw) else []) + high_slots
+            if pool:
+                return list(dict.fromkeys(pool))
+        else:
+            canon = model_stack.canonical_slot(slot_low)
+            pool: list[str] = []
+            if canon in rules and _is_enabled(canon):
+                pool.append(canon)
+            for s in high_slots:
+                if s not in pool:
+                    pool.append(s)
+            if pool:
+                return pool
+        if high_slots:
+            return list(dict.fromkeys(high_slots))
+    except Exception:
+        pass
+    return list(_HIGH_TIER_FALLBACK)
+
+
+def select_judge_runners(
+    *,
+    primary_runner: str = "",
+    judge_slot: str = "high",
+    available: list[str] | None = None,
+    dual: bool = False,
+) -> list[str]:
+    """Select one or two heterogeneous high-tier Release Judge runners."""
+    if available is not None:
+        pool = list(dict.fromkeys(str(r).strip() for r in available if str(r).strip()))
+    else:
+        pool = _resolve_model_stack_judge_pool(judge_slot)
+
+    if not pool:
+        return []
+
+    # If a specific non-tier judge_slot is present in an explicit pool, give it priority within order.
+    slot_low = (judge_slot or "").strip().lower()
+    if available is not None and slot_low and slot_low not in ("high", "mid", "low", "audit"):
+        canon = model_stack.canonical_slot(slot_low)
+        for idx, candidate in enumerate(pool):
+            if candidate.lower() in (slot_low, canon):
+                if idx > 0:
+                    pool = [candidate, *pool[:idx], *pool[idx + 1:]]
+                break
+
+    primary_norm = (primary_runner or "").strip().lower()
+    primary_fam = qa_closeout.runner_family(primary_runner) if primary_norm else ""
+
+    def _fam(runner: str) -> str:
+        fam = qa_closeout.runner_family(runner)
+        return fam or runner.strip().lower()
+
+    hetero: list[str] = []
+    same_family_diff_runner: list[str] = []
+    same_runner: list[str] = []
+    for candidate in pool:
+        cand_low = candidate.lower()
+        cand_fam = _fam(candidate)
+        if not primary_norm:
+            hetero.append(candidate)
+        elif primary_fam and primary_fam != "unknown":
+            if cand_fam != primary_fam and cand_low != primary_norm:
+                hetero.append(candidate)
+            elif cand_low != primary_norm:
+                same_family_diff_runner.append(candidate)
+            else:
+                same_runner.append(candidate)
+        else:
+            if cand_low != primary_norm:
+                hetero.append(candidate)
+            else:
+                same_runner.append(candidate)
+
+    ordered_groups = (hetero, same_family_diff_runner, same_runner)
+
+    if not dual:
+        for group in ordered_groups:
+            if group:
+                return [group[0]]
+        return []
+
+    selected: list[str] = []
+    selected_families: set[str] = set()
+
+    # Pass 1: select up to 2 runners from 2 distinct families (preferring families != primary).
+    for group in ordered_groups:
+        for candidate in group:
+            fam = _fam(candidate)
+            if candidate in selected:
+                continue
+            if fam not in selected_families:
+                selected.append(candidate)
+                selected_families.add(fam)
+                if len(selected) == 2:
+                    return selected
+
+    # Pass 2: if only 1 family exists across all candidates, fall back to 2 distinct runners.
+    for group in ordered_groups:
+        for candidate in group:
+            if candidate not in selected:
+                selected.append(candidate)
+                if len(selected) == 2:
+                    return selected
+
+    return selected
+
+
+# ---------------------------------------------------------------------------
+# 3. Strict Brace-Balanced Release Judge JSON Parser
+# ---------------------------------------------------------------------------
+
+
+def _extract_balanced_json_objects(text: str) -> list[dict[str, Any]]:
+    """Extract all valid top-level JSON objects from `text` via string-aware brace balancing."""
+    objects: list[dict[str, Any]] = []
+    n = len(text)
+    idx = 0
+    while idx < n:
+        start = text.find("{", idx)
+        if start == -1:
+            break
+        depth = 0
+        in_string = False
+        escape = False
+        end = -1
+        for pos in range(start, n):
+            ch = text[pos]
+            if in_string:
+                if escape:
+                    escape = False
+                elif ch == "\\":
+                    escape = True
+                elif ch == '"':
+                    in_string = False
+                continue
+            if ch == '"':
+                in_string = True
+            elif ch == "{":
+                depth += 1
+            elif ch == "}":
+                depth -= 1
+                if depth == 0:
+                    end = pos
+                    break
+        if end == -1:
+            idx = start + 1
+            continue
+        snippet = text[start:end + 1]
+        try:
+            parsed = json.loads(snippet)
+        except ValueError:
+            idx = start + 1
+            continue
+        if isinstance(parsed, dict):
+            objects.append(parsed)
+        idx = end + 1
+    return objects
+
+
+def _is_verdict_dict(obj: dict[str, Any]) -> bool:
+    if not isinstance(obj, dict) or "decision" not in obj:
+        return False
+    raw_dec = obj.get("decision")
+    return isinstance(raw_dec, str) and raw_dec.strip().lower() in DELIVERY_DECISIONS
+
+
+def _collect_nested_verdict_dicts(obj: Any, *, depth: int = 0) -> list[dict[str, Any]]:
+    """Inspect CLI JSON event envelopes (e.g. codex `--json`) for embedded verdict JSON text."""
+    if depth > 4:
+        return []
+    found: list[dict[str, Any]] = []
+    if isinstance(obj, dict):
+        if _is_verdict_dict(obj):
+            found.append(obj)
+        for val in obj.values():
+            found.extend(_collect_nested_verdict_dicts(val, depth=depth + 1))
+    elif isinstance(obj, list):
+        for item in obj:
+            found.extend(_collect_nested_verdict_dicts(item, depth=depth + 1))
+    elif isinstance(obj, str) and "{" in obj and "decision" in obj:
+        for nested in _extract_balanced_json_objects(obj):
+            if _is_verdict_dict(nested):
+                found.append(nested)
+    return found
+
+
+def parse_delivery_verdict_json(
+    text: str,
+    *,
+    judge_runner: str = "",
+    judge_family: str = "",
+    subject_sha: str = "",
+) -> DeliveryVerdict:
+    """Parse strict JSON Release Judge output into a DeliveryVerdict."""
+    effective_family = judge_family or (qa_closeout.runner_family(judge_runner) if judge_runner else "")
+    cleaned = _ANSI_RE.sub("", text or "").strip()
+
+    def _invalid() -> DeliveryVerdict:
+        return DeliveryVerdict(
+            decision="ask_human",
+            confidence=0.0,
+            rationale="Invalid judge JSON output",
+            escalation_reasons=["invalid_judge_output"],
+            judge_runner=judge_runner,
+            judge_family=effective_family,
+            subject_sha=subject_sha,
+        )
+
+    if not cleaned:
+        return _invalid()
+
+    candidates: list[dict[str, Any]] = []
+
+    # 1. Prefer JSON inside fenced ```json ... ``` blocks first.
+    for match in _FENCED_BLOCK_RE.finditer(cleaned):
+        block = match.group(1).strip()
+        for obj in _extract_balanced_json_objects(block):
+            if _is_verdict_dict(obj):
+                candidates.append(obj)
+
+    # 2. Scan full text with brace-balanced extraction.
+    top_objects: list[dict[str, Any]] = []
+    if not candidates:
+        top_objects = _extract_balanced_json_objects(cleaned)
+        for obj in top_objects:
+            if _is_verdict_dict(obj):
+                candidates.append(obj)
+
+    # 3. Unwrap nested CLI JSON envelopes (e.g. codex `--json` JSONL events).
+    if not candidates and top_objects:
+        for obj in top_objects:
+            candidates.extend(_collect_nested_verdict_dicts(obj))
+
+    if not candidates:
+        return _invalid()
+
+    chosen = candidates[-1]
+    verdict = DeliveryVerdict.from_dict(chosen)
+    if judge_runner:
+        verdict.judge_runner = judge_runner
+    if effective_family:
+        verdict.judge_family = effective_family
+    elif verdict.judge_runner and not verdict.judge_family:
+        verdict.judge_family = qa_closeout.runner_family(verdict.judge_runner)
+    if subject_sha:
+        verdict.subject_sha = subject_sha
+    return verdict
+
+
+# ---------------------------------------------------------------------------
+# 4. Deterministic Python Safety Guardrails
+# ---------------------------------------------------------------------------
+
+
+def enforce_delivery_guardrails(
+    verdict: DeliveryVerdict,
+    *,
+    policy: dict[str, Any],
+    gates: dict[str, Any],
+    dirty_files: dict[str, str] | None = None,
+    allowed_paths: list[str] | None = None,
+    diff_text: str = "",
+    ship_commands: list[str] | None = None,
+    dual_verdicts: list[DeliveryVerdict] | None = None,
+) -> DeliveryVerdict:
+    """Enforce deterministic Python safety guardrails that the LLM Judge cannot bypass."""
+    out = DeliveryVerdict.from_dict(verdict.to_dict())
+    reasons = list(out.escalation_reasons)
+
+    def _add_reason(code: str) -> None:
+        if code and code not in reasons:
+            reasons.append(code)
+
+    # (a) Never upgrade 'abort' into 'ship', 'fix', or 'ask_human'.
+    forced_abort = out.decision == "abort"
+
+    # (e) Dual-judge consensus
+    if dual_verdicts and len(dual_verdicts) >= 2:
+        out.raw_verdicts = [
+            v.to_dict() if isinstance(v, DeliveryVerdict) else dict(v)
+            for v in dual_verdicts
+        ]
+        decisions = [v.decision for v in dual_verdicts]
+        for sub in dual_verdicts:
+            if sub.dirty_tree_isolation == "mixed_conflict":
+                out.dirty_tree_isolation = "mixed_conflict"
+            for r in sub.escalation_reasons:
+                _add_reason(r)
+            if not out.human_question and sub.human_question:
+                out.human_question = dict(sub.human_question)
+
+        if any(d == "abort" for d in decisions):
+            out.decision = "abort"
+            forced_abort = True
+            abort_v = next((v for v in dual_verdicts if v.decision == "abort"), None)
+            if abort_v is not None and abort_v.rationale and out.rationale != abort_v.rationale:
+                out.rationale = abort_v.rationale
+        elif all(d == "ship" for d in decisions):
+            out.confidence = min(v.confidence for v in dual_verdicts)
+        else:
+            if not forced_abort:
+                out.decision = "ask_human"
+            _add_reason("judge_split")
+
+    # (b) Hard gates
+    required_gates = list(policy.get("required_gates") or [])
+    failed_gates: list[str] = []
+    gates_map = gates if isinstance(gates, dict) else {}
+    for gate_name in required_gates:
+        if gate_name in gates_map and _gate_failed(gates_map[gate_name]):
+            failed_gates.append(str(gate_name))
+
+    if failed_gates:
+        if out.decision == "ship":
+            out.decision = "ask_human"
+            _add_reason("hard_gate_failed")
+        elif out.decision == "fix":
+            if not out.fix_instructions:
+                out.decision = "ask_human"
+                _add_reason("hard_gate_failed")
+        elif out.decision == "ask_human":
+            _add_reason("hard_gate_failed")
+
+    # (c) Dirty WIP isolation
+    dirty_conflict = out.dirty_tree_isolation == "mixed_conflict"
+    if not dirty_conflict and dirty_files and allowed_paths:
+        if out.dirty_tree_isolation != "safe_selective":
+            dirty_paths = list(dirty_files.keys()) if isinstance(dirty_files, dict) else list(dirty_files)
+            for path in dirty_paths:
+                norm = _normalize_rel_posix(str(path))
+                if not norm or norm == ".hflow" or norm.startswith(".hflow/"):
+                    continue
+                if not _path_in_allowed(norm, allowed_paths):
+                    dirty_conflict = True
+                    break
+    if dirty_conflict:
+        if out.decision == "ship":
+            out.decision = "ask_human"
+            _add_reason("dirty_unrelated_wip_conflict")
+        elif out.decision == "ask_human":
+            _add_reason("dirty_unrelated_wip_conflict")
+
+    # (d) Confidence floor
+    raw_min_conf = policy.get("min_confidence", DEFAULT_DELIVERY_MIN_CONFIDENCE)
+    try:
+        min_conf = float(DEFAULT_DELIVERY_MIN_CONFIDENCE if raw_min_conf is None else raw_min_conf)
+    except (TypeError, ValueError):
+        min_conf = DEFAULT_DELIVERY_MIN_CONFIDENCE
+    if out.decision == "ship" and out.confidence < min_conf:
+        out.decision = "ask_human"
+        _add_reason("judge_low_confidence")
+
+    # (f) Forbidden patterns in ship commands AND added diff lines
+    scan_texts: list[str] = []
+    cmd_texts = [str(c) for c in (ship_commands or []) if str(c).strip()]
+    added_lines = _added_diff_lines(diff_text)
+    scan_texts.extend(cmd_texts)
+    scan_texts.extend(added_lines)
+
+    extra_forbid = list(policy.get("forbid_patterns") or [])
+    if scan_texts:
+        is_destructive, matched = _scan_forbidden(scan_texts, extra_patterns=extra_forbid)
+        if matched:
+            _add_reason("forbidden_action_detected")
+            if is_destructive:
+                out.decision = "abort"
+                forced_abort = True
+            else:
+                cmd_destructive, cmd_matched = _scan_forbidden(cmd_texts, extra_patterns=extra_forbid)
+                if cmd_destructive:
+                    out.decision = "abort"
+                    forced_abort = True
+                elif out.decision == "ship" or (cmd_matched and out.decision != "abort"):
+                    out.decision = "ask_human"
+
+    # Re-assert abort immutability (a).
+    if forced_abort:
+        out.decision = "abort"
+
+    out.escalation_reasons = _dedupe_strs(reasons)
+
+    # (g) Ensure compliant default human_question whenever decision is 'ask_human'.
+    if out.decision == "ask_human":
+        out.human_question = _normalize_human_question(
+            out.human_question,
+            reasons=out.escalation_reasons,
+            rationale=out.rationale,
+            decision=out.decision,
+        )
+
+    return out
+
+
+# ---------------------------------------------------------------------------
+# 5. Release Judge Prompt Builder & Headless Runner Invocation
+# ---------------------------------------------------------------------------
+
+
+def _build_release_judge_prompt(
+    *,
+    spec: ExecutionSpec,
+    policy: dict[str, Any],
+    capabilities: dict[str, Any],
+    subject_sha: str,
+    gates: dict[str, Any],
+    dirty_files: dict[str, str],
+    diff_stat: str,
+    diff_excerpt: str,
+) -> str:
+    gate_snapshot = {
+        k: (v.to_dict() if hasattr(v, "to_dict") and callable(v.to_dict) else v)
+        for k, v in (gates or {}).items()
+    }
+    schema_hint = {
+        "decision": "ship | fix | ask_human | abort",
+        "confidence": 0.90,
+        "rationale": "Concise evidence-backed explanation",
+        "selected_plan": "Short description of delivery steps",
+        "dirty_tree_isolation": "clean | safe_selective | mixed_conflict",
+        "irreversible_actions": [],
+        "scope_drift": [],
+        "untested_paths": [],
+        "fix_instructions": [],
+        "escalation_reasons": [],
+        "human_question": {
+            "prompt": "Required only when decision is ask_human",
+            "context": "1-3 plain sentences",
+            "stakes": "One sentence on what the choice affects",
+            "stopped": "What is paused waiting on the answer",
+            "options": [
+                {"label": "Choice A", "detail": "Consequence"},
+                {"label": "Choice B", "detail": "Consequence"},
+            ],
+            "recommended": "Choice A",
+            "why": "One sentence why recommended",
+        },
+    }
+    sections = [
+        "You are an independent, READ-ONLY Release Judge for autonomous software delivery.",
+        "STRICT RULES: Do NOT edit, create, or delete any repository files. Do NOT run git commit, merge, or push.",
+        "Evaluate whether this change is safe and ready to ship. Return ONLY a single strict JSON object matching the schema below.",
+        f"## Task\n- Title: {spec.title}\n- Description: {spec.description}\n- Risk Tier: {spec.risk_tier}\n- Subject SHA: {subject_sha}",
+        f"- Allowed Paths: {json.dumps(spec.paths, ensure_ascii=False)}",
+        f"- Acceptance Criteria: {json.dumps(spec.criteria, ensure_ascii=False)}",
+        f"## Delivery Policy\n{json.dumps({k: policy.get(k) for k in ('autonomy', 'target', 'target_branch', 'required_gates', 'min_confidence', 'ship_mode', 'ship_steps', 'ship_instructions', 'forbid_patterns')}, ensure_ascii=False, indent=2)}",
+        f"## Repo Capabilities\n{json.dumps(capabilities, ensure_ascii=False)}",
+        f"## Gate Results\n{json.dumps(gate_snapshot, ensure_ascii=False, indent=2)}",
+        f"## Dirty Working Tree\n{json.dumps(dirty_files, ensure_ascii=False)}",
+        f"## Diff Stat\n{diff_stat or '(empty)'}",
+        f"## Diff Excerpt\n{diff_excerpt or '(empty)'}",
+        f"## Required JSON Output Schema\n```json\n{json.dumps(schema_hint, ensure_ascii=False, indent=2)}\n```",
+    ]
+    return "\n\n".join(sections)
+
+
+def _invoke_headless_cli(
+    runner: str,
+    prompt: str,
+    work_dir: str,
+    *,
+    readonly: bool = True,
+    timeout_secs: int = _JUDGE_TIMEOUT_SECS,
+) -> tuple[bool, str]:
+    """Run a coding-agent CLI headlessly with sanitized env and process-group timeout."""
+    rm = resources.ResourceManager(None)
+    cmd: list[str]
+    try:
+        cmd = rm.build_headless_cmd(runner, prompt, readonly=readonly)
+    except ValueError as exc:
+        if readonly and "read-only" in str(exc).lower():
+            try:
+                cmd = rm.build_headless_cmd(runner, prompt, readonly=False)
+            except Exception as exc2:
+                return False, f"Unable to build headless command for {runner}: {exc2}"
+        else:
+            return False, f"Unable to build headless command for {runner}: {exc}"
+    except Exception as exc:
+        return False, f"Unable to build headless command for {runner}: {exc}"
+
+    env = _sanitized_headless_env()
+    try:
+        with subprocess.Popen(
+            cmd,
+            cwd=work_dir,
+            env=env,
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            errors="replace",
+            start_new_session=True,
+        ) as proc:
+            try:
+                stdout, stderr = proc.communicate(timeout=timeout_secs)
+            except subprocess.TimeoutExpired:
+                try:
+                    os.killpg(proc.pid, signal.SIGKILL)
+                except ProcessLookupError:
+                    pass
+                except OSError:
+                    proc.kill()
+                try:
+                    proc.communicate(timeout=5)
+                except Exception:
+                    pass
+                return False, f"Headless runner {runner} timed out after {timeout_secs}s"
+            combined = (stdout or "").strip()
+            if proc.returncode != 0:
+                err_txt = (stderr or stdout or f"exited {proc.returncode}").strip()
+                if combined and "{" in combined and "decision" in combined:
+                    return True, combined
+                return False, f"Headless runner {runner} exited {proc.returncode}: {err_txt[-1000:]}"
+            return True, combined or (stderr or "").strip()
+    except OSError as exc:
+        return False, f"Failed to start headless runner {runner}: {exc}"
+
+
+def _collect_diff_context(
+    work_dir: str,
+    target_branch: str,
+    *,
+    run_cmd: Any = None,
+) -> tuple[str, str, str, dict[str, str]]:
+    """Collect `(diff_stat, bounded_diff_excerpt, full_diff_text, dirty_files)` read-only."""
+    status_proc = _call_run_cmd(
+        run_cmd,
+        ["git", "status", "--porcelain=v1"],
+        cwd=work_dir,
+        timeout=15,
+    )
+    dirty_files = _parse_porcelain_v1(status_proc.stdout) if status_proc.returncode == 0 else {}
+
+    diff_stat = ""
+    diff_text = ""
+    if target_branch:
+        stat_proc = _call_run_cmd(
+            run_cmd,
+            ["git", "diff", "--stat", f"{target_branch}...HEAD"],
+            cwd=work_dir,
+            timeout=20,
+        )
+        if stat_proc.returncode == 0 and stat_proc.stdout.strip():
+            diff_stat = stat_proc.stdout.strip()
+        diff_proc = _call_run_cmd(
+            run_cmd,
+            ["git", "diff", f"{target_branch}...HEAD"],
+            cwd=work_dir,
+            timeout=25,
+        )
+        if diff_proc.returncode == 0 and diff_proc.stdout.strip():
+            diff_text = diff_proc.stdout
+
+    if not diff_text:
+        head_diff = _call_run_cmd(run_cmd, ["git", "diff", "HEAD"], cwd=work_dir, timeout=20)
+        if head_diff.returncode == 0 and head_diff.stdout.strip():
+            diff_text = head_diff.stdout
+            if not diff_stat:
+                head_stat = _call_run_cmd(run_cmd, ["git", "diff", "--stat", "HEAD"], cwd=work_dir, timeout=15)
+                if head_stat.returncode == 0:
+                    diff_stat = head_stat.stdout.strip()
+        else:
+            show_proc = _call_run_cmd(
+                run_cmd,
+                ["git", "show", "--format=", "--patch", "HEAD"],
+                cwd=work_dir,
+                timeout=20,
+            )
+            if show_proc.returncode == 0 and show_proc.stdout.strip():
+                diff_text = show_proc.stdout
+            if not diff_stat:
+                show_stat = _call_run_cmd(
+                    run_cmd,
+                    ["git", "show", "--stat", "--oneline", "-n", "1", "HEAD"],
+                    cwd=work_dir,
+                    timeout=15,
+                )
+                if show_stat.returncode == 0:
+                    diff_stat = show_stat.stdout.strip()
+    elif dirty_files:
+        # Also append uncommitted working-tree diff so guardrails see staged/unstaged additions.
+        wt_diff = _call_run_cmd(run_cmd, ["git", "diff", "HEAD"], cwd=work_dir, timeout=20)
+        if wt_diff.returncode == 0 and wt_diff.stdout.strip():
+            diff_text = diff_text.rstrip("\n") + "\n" + wt_diff.stdout
+
+    if len(diff_text) > _MAX_DIFF_EXCERPT_CHARS:
+        marker = "\n... [diff truncated]"
+        diff_excerpt = diff_text[: _MAX_DIFF_EXCERPT_CHARS - len(marker)] + marker
+    else:
+        diff_excerpt = diff_text
+
+    return diff_stat, diff_excerpt, diff_text, dirty_files
+
+
+def run_release_judge(
+    *,
+    spec: ExecutionSpec,
+    policy: dict[str, Any],
+    repo_path: str,
+    work_dir: str,
+    subject_sha: str,
+    gates: dict[str, Any],
+    primary_runner: str = "",
+    available_runners: list[str] | None = None,
+    invoke_judge_fn: Any = None,
+    run_cmd: Any = None,
+) -> DeliveryVerdict:
+    """Invoke one or two heterogeneous high-tier read-only coding-agents as Release Judge."""
+    caps = detect_repo_delivery_capabilities(repo_path, run_cmd=run_cmd)
+    target_branch = (
+        str(policy.get("target_branch") or "").strip()
+        or str(spec.target_branch or "").strip()
+        or str(caps.get("default_branch") or "main")
+    )
+    diff_stat, diff_excerpt, full_diff_text, dirty_files = _collect_diff_context(
+        work_dir, target_branch, run_cmd=run_cmd,
+    )
+
+    risk_tier = str(getattr(spec, "risk_tier", "medium") or "medium").strip().lower()
+    dual = (
+        str(policy.get("autonomy") or "").strip().lower() == "strict"
+        or (bool(policy.get("dual_for_high_risk", True)) and risk_tier in ("high", "critical"))
+    )
+
+    judge_slot = str(policy.get("judge_slot") or DEFAULT_DELIVERY_JUDGE_SLOT)
+    runners = select_judge_runners(
+        primary_runner=primary_runner,
+        judge_slot=judge_slot,
+        available=available_runners,
+        dual=dual,
+    )
+
+    ship_cmds = list(policy.get("ship_steps") or [])
+    if policy.get("ship_instructions"):
+        ship_cmds.append(str(policy["ship_instructions"]))
+
+    if not runners:
+        fallback = DeliveryVerdict(
+            decision="ask_human",
+            confidence=0.0,
+            rationale="No eligible Release Judge runner available",
+            escalation_reasons=["no_judge_runner_available"],
+            subject_sha=subject_sha,
+        )
+        return enforce_delivery_guardrails(
+            fallback,
+            policy=policy,
+            gates=gates,
+            dirty_files=dirty_files,
+            allowed_paths=spec.paths or None,
+            diff_text=full_diff_text,
+            ship_commands=ship_cmds,
+        )
+
+    prompt = _build_release_judge_prompt(
+        spec=spec,
+        policy=policy,
+        capabilities=caps,
+        subject_sha=subject_sha,
+        gates=gates,
+        dirty_files=dirty_files,
+        diff_stat=diff_stat,
+        diff_excerpt=diff_excerpt,
+    )
+
+    verdicts: list[DeliveryVerdict] = []
+    for runner in runners:
+        fam = qa_closeout.runner_family(runner)
+        if invoke_judge_fn is not None:
+            try:
+                raw = invoke_judge_fn(runner, prompt, work_dir)
+            except Exception as exc:
+                verdicts.append(
+                    DeliveryVerdict(
+                        decision="ask_human",
+                        confidence=0.0,
+                        rationale=f"Release Judge error ({runner}): {exc}",
+                        escalation_reasons=["judge_invocation_error"],
+                        judge_runner=runner,
+                        judge_family=fam,
+                        subject_sha=subject_sha,
+                    )
+                )
+                continue
+            if isinstance(raw, DeliveryVerdict):
+                parsed = DeliveryVerdict.from_dict(raw.to_dict())
+                if not parsed.judge_runner:
+                    parsed.judge_runner = runner
+                if not parsed.judge_family:
+                    parsed.judge_family = fam
+                if not parsed.subject_sha:
+                    parsed.subject_sha = subject_sha
+            elif isinstance(raw, dict):
+                parsed = parse_delivery_verdict_json(
+                    json.dumps(raw, ensure_ascii=False),
+                    judge_runner=runner,
+                    judge_family=fam,
+                    subject_sha=subject_sha,
+                )
+            else:
+                parsed = parse_delivery_verdict_json(
+                    str(raw or ""),
+                    judge_runner=runner,
+                    judge_family=fam,
+                    subject_sha=subject_sha,
+                )
+            verdicts.append(parsed)
+        else:
+            ok, output = _invoke_headless_cli(
+                runner,
+                prompt,
+                work_dir,
+                readonly=True,
+                timeout_secs=_JUDGE_TIMEOUT_SECS,
+            )
+            if not ok:
+                verdicts.append(
+                    DeliveryVerdict(
+                        decision="ask_human",
+                        confidence=0.0,
+                        rationale=output,
+                        escalation_reasons=["judge_invocation_error"],
+                        judge_runner=runner,
+                        judge_family=fam,
+                        subject_sha=subject_sha,
+                    )
+                )
+            else:
+                verdicts.append(
+                    parse_delivery_verdict_json(
+                        output,
+                        judge_runner=runner,
+                        judge_family=fam,
+                        subject_sha=subject_sha,
+                    )
+                )
+
+    primary_verdict = verdicts[0]
+    dual_list = verdicts if len(verdicts) >= 2 else None
+    return enforce_delivery_guardrails(
+        primary_verdict,
+        policy=policy,
+        gates=gates,
+        dirty_files=dirty_files,
+        allowed_paths=spec.paths or None,
+        diff_text=full_diff_text,
+        ship_commands=ship_cmds,
+        dual_verdicts=dual_list,
+    )
+
+
+# ---------------------------------------------------------------------------
+# 6. Escalation Terminal Report & Plannotator Inbox Formatting / Dispatch
+# ---------------------------------------------------------------------------
+
+
+def _extract_escalation_question(result: DeliveryResult) -> tuple[dict[str, Any], list[str]]:
+    reasons: list[str] = []
+    hq: dict[str, Any] | None = None
+    rationale = result.summary or ""
+
+    if isinstance(result.verdict, dict):
+        reasons.extend(str(r) for r in (result.verdict.get("escalation_reasons") or []) if str(r).strip())
+        if isinstance(result.verdict.get("human_question"), dict):
+            hq = dict(result.verdict["human_question"])
+        if not rationale and result.verdict.get("rationale"):
+            rationale = str(result.verdict["rationale"])
+
+    if isinstance(result.escalation, dict):
+        reasons.extend(str(r) for r in (result.escalation.get("reasons") or []) if str(r).strip())
+        if isinstance(result.escalation.get("human_question"), dict):
+            hq = dict(result.escalation["human_question"])
+        elif result.escalation.get("prompt") or result.escalation.get("options"):
+            hq = dict(result.escalation)
+
+    deduped = _dedupe_strs(reasons)
+    normalized = _normalize_human_question(
+        hq,
+        reasons=deduped,
+        rationale=rationale,
+        decision=result.decision or result.status or "ask_human",
+    )
+    return normalized, deduped
+
+
+def _resume_commands(result: DeliveryResult) -> tuple[str, str]:
+    if result.run_id:
+        approve_cmd = f"hflow deliver --run {result.run_id} --approve"
+        resume_cmd = f"hflow deliver --run {result.run_id} --resume {result.delivery_id}"
+    else:
+        approve_cmd = f"hflow deliver --resume {result.delivery_id} --approve"
+        resume_cmd = f"hflow deliver --resume {result.delivery_id}"
+    return approve_cmd, resume_cmd
+
+
+def format_escalation_report(result: DeliveryResult) -> str:
+    """Format a structured terminal escalation report when human decision is required."""
+    hq, reasons = _extract_escalation_question(result)
+    approve_cmd, resume_cmd = _resume_commands(result)
+    branch_desc = result.branch or "(detached)"
+    if result.target_branch and result.target_branch != result.branch:
+        branch_desc = f"{branch_desc} -> {result.target_branch}"
+
+    lines = [
+        f"DELIVERY [{result.status}] {result.delivery_id}",
+        f"Run:      {result.run_id or '(none)'}",
+        f"Repo:     {result.repo_path or '(unknown)'}",
+        f"Branch:   {branch_desc}",
+        f"SHA:      {result.subject_sha or result.commit_sha or '(unknown)'}",
+        f"Decision: {result.decision or result.status}",
+    ]
+    if isinstance(result.verdict, dict) and result.verdict.get("judge_runner"):
+        conf = result.verdict.get("confidence")
+        conf_str = f" (confidence={float(conf):.2f})" if isinstance(conf, (int, float)) else ""
+        lines.append(f"Judge:    {result.verdict['judge_runner']}{conf_str}")
+    if result.pr_url:
+        lines.append(f"PR:       {result.pr_url}")
+    if reasons:
+        lines.append(f"Reasons:  {', '.join(reasons)}")
+    if result.summary:
+        lines.append(f"Summary:  {result.summary}")
+
+    lines.append("")
+    lines.append(f"Question: {hq['prompt']}")
+    if hq.get("stopped"):
+        lines.append(f"Stopped:  {hq['stopped']}")
+    if hq.get("stakes"):
+        lines.append(f"Stakes:   {hq['stakes']}")
+    lines.append("Options:")
+    for idx, opt in enumerate(hq["options"], 1):
+        detail = f" — {opt['detail']}" if opt.get("detail") else ""
+        lines.append(f"  {idx}. {opt['label']}{detail}")
+    lines.append(f"Recommended: {hq['recommended']}")
+    if hq.get("why"):
+        lines.append(f"Why:         {hq['why']}")
+
+    lines.append("")
+    if result.inbox_notified:
+        inbox_status = f"sent (message_id={result.inbox_message_id or 'ok'})"
+    elif result.inbox_error:
+        inbox_status = f"not sent ({result.inbox_error})"
+    else:
+        inbox_status = "not sent"
+    lines.append(f"Plannotator Inbox: {inbox_status}")
+    if result.rule_onboarding_hint:
+        lines.append(f"Rule Hint: {result.rule_onboarding_hint}")
+    lines.append(f"Approve:   {approve_cmd}")
+    lines.append(f"Resume:    {resume_cmd}")
+    return "\n".join(lines)
+
+
+def format_inbox_question_body(result: DeliveryResult) -> str:
+    """Render a Plannotator Inbox markdown body with a compliant :::question block."""
+    hq, reasons = _extract_escalation_question(result)
+    approve_cmd, resume_cmd = _resume_commands(result)
+    branch_desc = result.branch or "(detached)"
+    if result.target_branch and result.target_branch != result.branch:
+        branch_desc = f"{branch_desc} -> {result.target_branch}"
+
+    header_lines = [
+        f"## Delivery Escalation (`{result.delivery_id}`)",
+        "",
+        f"- **Run**: `{result.run_id or 'none'}`",
+        f"- **Repository**: `{result.repo_path or 'unknown'}`",
+        f"- **Branch**: `{branch_desc}`",
+        f"- **SHA**: `{result.subject_sha or result.commit_sha or 'unknown'}`",
+        f"- **Target**: `{result.target or 'default'}`",
+        f"- **Status / Decision**: `{result.status}` / `{result.decision or result.status}`",
+    ]
+    if reasons:
+        header_lines.append(f"- **Reasons**: {', '.join(f'`{r}`' for r in reasons)}")
+    if result.pr_url:
+        header_lines.append(f"- **PR**: {result.pr_url}")
+    if result.rule_onboarding_hint:
+        header_lines.append(f"- **Rule Onboarding**: {result.rule_onboarding_hint}")
+
+    choice_lines: list[str] = []
+    for opt in hq["options"]:
+        label = _sanitize_choice_label(opt["label"])
+        detail = str(opt.get("detail") or "").strip()
+        if detail:
+            choice_lines.append(f"- [ ] {label} — {detail}")
+        else:
+            choice_lines.append(f"- [ ] {label}")
+
+    question_lines = [
+        ":::question",
+        hq["prompt"],
+        f"Stopped: {hq['stopped']}",
+        f"Stakes: {hq['stakes']}",
+        "",
+    ]
+    if hq.get("context"):
+        question_lines.extend([hq["context"], ""])
+    question_lines.extend(choice_lines)
+    question_lines.extend([
+        "",
+        f"Recommended: {_sanitize_choice_label(hq['recommended'])}",
+        f"Why: {hq['why']}",
+        ":::",
+    ])
+
+    footer_lines = [
+        "### Resume Commands",
+        f"- Approve & deliver: `{approve_cmd}`",
+        f"- Resume delivery: `{resume_cmd}`",
+    ]
+
+    return "\n".join([*header_lines, "", *question_lines, "", *footer_lines]) + "\n"
+
+
+def send_plannotator_inbox_card(
+    result: DeliveryResult,
+    *,
+    project_path: str = "",
+    run_cmd: Any = None,
+    plannotator_bin: str = "",
+) -> dict[str, Any]:
+    """Send an idempotent Plannotator Inbox escalation card via `plannotator inbox call send_message -`."""
+    binary = (plannotator_bin or "").strip() or (shutil.which("plannotator") or "")
+    if not binary:
+        return {"ok": False, "error": "plannotator_not_found"}
+
+    repo_name = Path(project_path or result.repo_path).name if (project_path or result.repo_path) else "repo"
+    subject = " ".join(f"hflow delivery [{result.status}] {repo_name} ({result.delivery_id})".split())[:120]
+    thread_suffix = result.run_id or result.delivery_id
+    thread_name = re.sub(r"[^A-Za-z0-9_.-]+", "-", f"hflow-deliver-{thread_suffix}").strip("-")
+
+    payload: dict[str, Any] = {
+        "subject": subject,
+        "thread": thread_name,
+        "body": format_inbox_question_body(result),
+        "idempotency_key": f"hflow-deliver-{result.delivery_id}",
+    }
+    resolved_project = (project_path or result.repo_path or "").strip()
+    if resolved_project:
+        payload["project_path"] = resolved_project
+    if result.pr_url:
+        payload["pulls"] = [result.pr_url]
+
+    try:
+        encoded = json.dumps(payload, ensure_ascii=False)
+        proc = _call_run_cmd(
+            run_cmd,
+            [binary, "inbox", "call", "send_message", "-"],
+            cwd=resolved_project or None,
+            input_text=encoded,
+            timeout=_INBOX_TIMEOUT_SECS,
+        )
+    except Exception as exc:
+        return {"ok": False, "error": str(exc)}
+
+    if proc.returncode != 0:
+        err = (proc.stderr or proc.stdout or f"plannotator exited {proc.returncode}").strip()
+        return {"ok": False, "error": err[:500]}
+
+    raw_out = (proc.stdout or "").strip()
+    parsed: Any = raw_out
+    message_id = ""
+    thread_id = ""
+    if raw_out:
+        try:
+            obj = json.loads(raw_out)
+            parsed = obj
+            if isinstance(obj, dict):
+                message_id = str(obj.get("message_id") or obj.get("id") or "")
+                thread_id = str(obj.get("thread_id") or "")
+        except ValueError:
+            pass
+    return {
+        "ok": True,
+        "message_id": message_id,
+        "thread_id": thread_id,
+        "raw": parsed,
+    }
+
+
+# ---------------------------------------------------------------------------
+# 7. Idempotent Autonomous Delivery Engine
+# ---------------------------------------------------------------------------
+
+
+def _merge_delivery_policies(
+    spec_policy: DeliveryPolicy,
+    pack_id: str,
+    pack_delivery: dict[str, Any],
+    config: dict[str, Any] | None,
+) -> dict[str, Any]:
+    """Merge matched RulePack.delivery < spec.delivery (explicit) < resolved defaults."""
+    if not pack_delivery:
+        return spec_policy.resolve(config)
+
+    base_dict = {**pack_delivery, "source_pack": pack_id}
+    merged = DeliveryPolicy.from_dict(base_dict)
+    default = DeliveryPolicy()
+    explicit = set(spec_policy.explicit_fields())
+    if not explicit:
+        explicit = {
+            name
+            for name in default.to_dict()
+            if name != "_explicit_fields" and getattr(spec_policy, name) != getattr(default, name)
+        }
+    explicit.discard("source_pack")
+
+    for name in explicit:
+        val = getattr(spec_policy, name)
+        if name == "autonomy" and val not in DELIVERY_AUTONOMY_MODES:
+            continue
+        if name == "target" and val not in DELIVERY_TARGETS:
+            continue
+        if name in ("forbid_patterns", "human_escalation_triggers"):
+            combined = _dedupe_strs([*getattr(merged, name), *val])
+            setattr(merged, name, combined)
+        else:
+            setattr(merged, name, val)
+
+    merged.source_pack = pack_id
+    return merged.resolve(config)
+
+
+class DeliveryEngine:
+    """Idempotent autonomous delivery orchestrator backed by Ledger and Release Judge."""
+
+    def __init__(
+        self,
+        *,
+        ledger: Any = None,
+        emitter: EventEmitter | None = None,
+        run_cmd: Any = None,
+        invoke_judge_fn: Any = None,
+        invoke_ship_agent_fn: Any = None,
+        send_inbox_fn: Any = None,
+        config: dict[str, Any] | None = None,
+    ) -> None:
+        self.ledger = ledger
+        self.emitter = emitter if emitter is not None else EventEmitter()
+        self.run_cmd = run_cmd
+        self.invoke_judge_fn = invoke_judge_fn
+        self.invoke_ship_agent_fn = invoke_ship_agent_fn
+        self.send_inbox_fn = send_inbox_fn
+        self.config = config
+
+    def _cmd(self, argv: list[str], *, cwd: str, timeout: int | float = 60) -> SimpleNamespace:
+        return _call_run_cmd(self.run_cmd, argv, cwd=cwd, timeout=timeout)
+
+    def _git_stdout(self, cwd: str, *args: str) -> str:
+        proc = self._cmd(["git", *args], cwd=cwd, timeout=15)
+        return proc.stdout.strip() if proc.returncode == 0 else ""
+
+    def _persist(self, result: DeliveryResult) -> None:
+        result.updated_at = utc_now_iso()
+        upsert = getattr(self.ledger, "upsert_delivery", None)
+        if callable(upsert):
+            upsert(result)
+
+    def _emit(self, event_type: str, result: DeliveryResult, **payload: Any) -> None:
+        self.emitter.emit(
+            event_type,
+            delivery_id=result.delivery_id,
+            run_id=result.run_id,
+            repo_path=result.repo_path,
+            subject_sha=result.subject_sha,
+            **payload,
+        )
+
+    def _mark_step(self, result: DeliveryResult, step: str, detail: dict[str, Any] | None = None) -> None:
+        if step not in result.completed_steps:
+            result.completed_steps.append(step)
+        entry: dict[str, Any] = {"step": step, "ts": utc_now_iso()}
+        if detail:
+            entry.update(detail)
+        result.step_logs.append(entry)
+        self._persist(result)
+
+    def _notify_inbox(self, result: DeliveryResult, policy: dict[str, Any], *, project_path: str) -> None:
+        if not policy.get("notify_inbox", True):
+            return
+        if self.send_inbox_fn is not None:
+            try:
+                sig = inspect.signature(self.send_inbox_fn)
+                params = sig.parameters
+                has_varkw = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values())
+                if has_varkw or "project_path" in params:
+                    resp = self.send_inbox_fn(result, project_path=project_path)
+                else:
+                    resp = self.send_inbox_fn(result)
+            except Exception as exc:
+                resp = {"ok": False, "error": str(exc)}
+        else:
+            resp = send_plannotator_inbox_card(result, project_path=project_path, run_cmd=self.run_cmd)
+        if not isinstance(resp, dict):
+            resp = {"ok": bool(resp), "message_id": ""}
+        result.inbox_notified = bool(resp.get("ok"))
+        result.inbox_message_id = str(resp.get("message_id") or "")
+        result.inbox_error = "" if result.inbox_notified else str(resp.get("error") or "inbox_send_failed")
+
+    def _escalate(
+        self,
+        result: DeliveryResult,
+        policy: dict[str, Any],
+        *,
+        status: str,
+        decision: str | None,
+        summary: str,
+        reasons: list[str],
+        human_question: dict[str, Any] | None = None,
+        project_path: str,
+    ) -> DeliveryResult:
+        result.status = status
+        result.ok = False
+        if decision is not None:
+            result.decision = decision
+        result.summary = summary
+        deduped = _dedupe_strs(reasons)
+        hq = _normalize_human_question(
+            human_question,
+            reasons=deduped,
+            rationale=summary,
+            decision=result.decision or status,
+        )
+        result.escalation = {**hq, "reasons": deduped}
+        self._notify_inbox(result, policy, project_path=project_path)
+        event_type = "delivery.failed" if status == "failed" else "delivery.escalated"
+        self._emit(
+            event_type,
+            result,
+            status=result.status,
+            decision=result.decision,
+            reasons=deduped,
+            summary=summary,
+            inbox_notified=result.inbox_notified,
+            inbox_message_id=result.inbox_message_id,
+        )
+        self._persist(result)
+        return result
+
+    def _commit_worktree(
+        self,
+        spec: ExecutionSpec,
+        work: str,
+        result: DeliveryResult,
+        *,
+        selective: bool = False,
+    ) -> tuple[bool, str]:
+        """Commit dirty files (excluding `.hflow/`) on the current work branch without merging."""
+        status_proc = self._cmd(["git", "status", "--porcelain=v1"], cwd=work, timeout=15)
+        if status_proc.returncode != 0:
+            return False, (status_proc.stderr or status_proc.stdout or "git status failed").strip()
+        dirty = _parse_porcelain_v1(status_proc.stdout)
+        if selective and spec.paths:
+            dirty = {p: xy for p, xy in dirty.items() if _path_in_allowed(p, spec.paths)}
+        if dirty:
+            paths = sorted(dirty.keys())
+            add_proc = self._cmd(["git", "add", "-A", "--", *paths], cwd=work, timeout=30)
+            if add_proc.returncode != 0:
+                return False, (add_proc.stderr or add_proc.stdout or "git add failed").strip()
+            cached = self._cmd(["git", "diff", "--cached", "--quiet", "--", *paths], cwd=work, timeout=15)
+            if cached.returncode == 1:
+                title = " ".join((spec.title or "deliver changes").split())
+                conv = re.match(r"^(fix|feat)(?:\([^)]+\))?!?:\s*(.*)$", title, re.I)
+                kind = conv[1].lower() if conv else (
+                    "fix" if re.match(r"^(fix|repair|bugfix)\b", title, re.I) else "feat"
+                )
+                subject = conv[2] if conv else title
+                scope = re.sub(r"[^\w./-]+", "-", spec.project or "project").strip("-") or "project"
+                digest = getattr(spec, "verify_digest", None) or hashlib.sha256(
+                    (spec.verify_command or "").encode("utf-8")
+                ).hexdigest()
+                trailers = (
+                    f"Task-ID: {' '.join((spec.task_id or 'delivery').split())}\n"
+                    f"Formation: {spec.formation}\n"
+                    f"Verify-Digest: {digest}"
+                )
+                commit_proc = self._cmd(
+                    [
+                        "git", "commit", "--only",
+                        "-m", f"{kind}({scope}): {subject}",
+                        "-m", trailers,
+                        "--", *paths,
+                    ],
+                    cwd=work,
+                    timeout=30,
+                )
+                if commit_proc.returncode != 0:
+                    return False, (commit_proc.stderr or commit_proc.stdout or "git commit failed").strip()
+            elif cached.returncode != 0:
+                return False, (cached.stderr or "Unable to inspect staged diff").strip()
+
+        head = self._git_stdout(work, "rev-parse", "--verify", "HEAD")
+        if head:
+            result.commit_sha = head
+            if not result.subject_sha:
+                result.subject_sha = head
+        return True, ""
+
+    def _run_pr_auto_merge_wait(
+        self,
+        work: str,
+        pr_url: str,
+        ci_timeout_secs: int,
+        *,
+        wait_until_merged: bool = False,
+    ) -> tuple[str, str]:
+        """Enable auto-merge or poll CI checks and merge once green.
+
+        When `wait_until_merged=True` (e.g. post-merge `ship_steps` or `post_ship_verify`
+        must run against the merged target branch), keep polling after `--auto` until the
+        PR actually reaches `state == "MERGED"` (or CI fails / times out).
+
+        Returns `(outcome, detail)` where outcome is one of:
+        `"merged"`, `"auto_merge_enabled"`, `"ci_failed"`, `"ci_timeout"`, `"merge_failed"`.
+        """
+        auto_proc = self._cmd(
+            ["gh", "pr", "merge", pr_url, "--auto", "--merge", "--delete-branch"],
+            cwd=work,
+            timeout=30,
+        )
+        auto_enabled = auto_proc.returncode == 0
+        if auto_enabled and not wait_until_merged:
+            return "auto_merge_enabled", auto_proc.stdout.strip()
+
+        deadline = time.monotonic() + max(1, int(ci_timeout_secs))
+        while True:
+            view_proc = self._cmd(
+                ["gh", "pr", "view", pr_url, "--json", "state,mergeStateStatus,statusCheckRollup"],
+                cwd=work,
+                timeout=30,
+            )
+            if view_proc.returncode != 0:
+                err = (view_proc.stderr or view_proc.stdout or "gh pr view failed").strip()
+                return "merge_failed", err
+            try:
+                info = json.loads(view_proc.stdout or "{}")
+            except ValueError as exc:
+                return "merge_failed", f"Invalid gh pr view JSON: {exc}"
+            if not isinstance(info, dict):
+                return "merge_failed", "Unexpected gh pr view payload"
+
+            state = str(info.get("state") or "").upper()
+            merge_state = str(info.get("mergeStateStatus") or "").upper()
+            rollup = info.get("statusCheckRollup")
+            checks = rollup if isinstance(rollup, list) else []
+
+            if state == "MERGED":
+                return "merged", "PR merged"
+            if state == "CLOSED":
+                return "merge_failed", "PR was closed without merging"
+
+            failed_names: list[str] = []
+            pending = False
+            for chk in checks:
+                if not isinstance(chk, dict):
+                    continue
+                c_name = str(chk.get("name") or chk.get("context") or "check")
+                c_status = str(chk.get("status") or "").upper()
+                c_state = str(chk.get("state") or "").upper()
+                c_concl = str(chk.get("conclusion") or "").upper()
+                if c_concl in _CI_FAIL_CONCLUSIONS or c_state in _CI_FAIL_CONCLUSIONS:
+                    failed_names.append(f"{c_name}({c_concl or c_state})")
+                elif c_status in _CI_PENDING_STATES or c_state in _CI_PENDING_STATES:
+                    pending = True
+                elif c_status and c_status != "COMPLETED" and not c_concl:
+                    pending = True
+
+            if failed_names:
+                return "ci_failed", "CI checks failed: " + ", ".join(failed_names)
+
+            if not pending:
+                if merge_state in ("DIRTY", "CONFLICTING"):
+                    return "merge_failed", f"PR has merge conflicts ({merge_state})"
+                if not auto_enabled:
+                    merge_proc = self._cmd(
+                        ["gh", "pr", "merge", pr_url, "--merge", "--delete-branch"],
+                        cwd=work,
+                        timeout=30,
+                    )
+                    if merge_proc.returncode == 0:
+                        return "merged", merge_proc.stdout.strip()
+                    err = (merge_proc.stderr or merge_proc.stdout or "gh pr merge failed").strip()
+                    return "merge_failed", err
+
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                return "ci_timeout", f"Timed out waiting for CI checks after {ci_timeout_secs}s"
+            time.sleep(min(_CI_POLL_INTERVAL_SECS, remaining))
+
+    def _run_rollback(self, result: DeliveryResult, policy: dict[str, Any], work: str) -> str:
+        rollback_cmd = str(policy.get("rollback_command") or "").strip()
+        if not rollback_cmd:
+            return ""
+        proc = self._cmd(["/bin/sh", "-c", rollback_cmd], cwd=work, timeout=_SHELL_STEP_TIMEOUT_SECS)
+        detail = {
+            "command": rollback_cmd,
+            "returncode": proc.returncode,
+            "output_tail": (proc.stderr or proc.stdout or "")[-500:],
+        }
+        result.step_logs.append({"step": "rollback", "ts": utc_now_iso(), **detail})
+        return f"rollback rc={proc.returncode}"
+
+    def deliver(
+        self,
+        spec: ExecutionSpec,
+        *,
+        repo_path: str,
+        work_dir: str | None = None,
+        work_branch: str | None = None,
+        target_branch: str | None = None,
+        subject_sha: str = "",
+        gates: dict[str, Any] | None = None,
+        primary_runner: str = "",
+        available_runners: list[str] | None = None,
+        run_id: str = "",
+        plan_only: bool = False,
+        approve: bool = False,
+        resume_delivery_id: str = "",
+        cleanup_terminals_fn: Any = None,
+        cleanup_ui_fn: Any = None,
+        comms: Any = None,
+        included_tasks: list[str] | None = None,
+        ui_gate: Any = None,
+    ) -> DeliveryResult:
+        repo = str(Path(repo_path).expanduser().resolve())
+        work = str(Path(work_dir).expanduser().resolve()) if work_dir else repo
+        resolved_run_id = run_id or spec.run_id or getattr(self.emitter, "run_id", "") or ""
+
+        # 1. Load existing delivery record on resume, or initialize a fresh record.
+        resumed = False
+        result: DeliveryResult | None = None
+        if resume_delivery_id and self.ledger is not None:
+            get_fn = getattr(self.ledger, "get_delivery", None)
+            if callable(get_fn):
+                existing = get_fn(resume_delivery_id)
+                if isinstance(existing, dict):
+                    result = _delivery_result_from_dict(existing)
+                    resumed = True
+        if result is None:
+            result = DeliveryResult(
+                delivery_id=resume_delivery_id or new_id("dlv"),
+                run_id=resolved_run_id,
+                repo_path=repo,
+                subject_sha=subject_sha,
+            )
+        else:
+            if resolved_run_id and not result.run_id:
+                result.run_id = resolved_run_id
+            if not result.repo_path:
+                result.repo_path = repo
+            if subject_sha and not result.subject_sha:
+                result.subject_sha = subject_sha
+
+        # Idempotent short-circuit: already delivered on a previous attempt.
+        if resumed and result.status == "delivered" and result.ok and not plan_only:
+            return result
+
+        # 2. Detect repo capabilities and resolve policy (RulePack.delivery + spec.delivery + config).
+        caps = detect_repo_delivery_capabilities(repo, run_cmd=self.run_cmd)
+        pack_id = ""
+        pack_delivery: dict[str, Any] = {}
+        try:
+            _, matched_packs = repo_rules.match_rule_packs(repo)
+            for pack in matched_packs:
+                raw_deliv = getattr(pack, "delivery", None)
+                if isinstance(raw_deliv, dict) and raw_deliv:
+                    pack_id = pack.pack_id
+                    pack_delivery = dict(raw_deliv)
+                    break
+        except Exception:
+            matched_packs = []
+
+        policy = _merge_delivery_policies(spec.delivery, pack_id, pack_delivery, self.config)
+        if pack_id:
+            result.rule_pack = pack_id
+            result.rule_onboarding_hint = ""
+        else:
+            result.rule_pack = ""
+            repo_name = Path(repo).name or "repo"
+            result.rule_onboarding_hint = (
+                f"No repo-specific delivery rule pack found for '{repo_name}'. "
+                f"Create `$HFLOW_HOME/rules/{repo_name}/rule.json` with a `delivery` section "
+                f"(or run `hflow rules init-delivery {repo_name} --repo {repo}`) to customize delivery."
+            )
+
+        effective_target_branch = (
+            target_branch
+            or result.target_branch
+            or policy.get("target_branch")
+            or spec.target_branch
+            or caps.get("default_branch")
+            or "main"
+        )
+        policy["target_branch"] = effective_target_branch
+
+        result.autonomy = policy["autonomy"]
+        result.target = policy["target"]
+        result.target_branch = effective_target_branch
+        if not result.branch:
+            result.branch = (
+                work_branch
+                or self._git_stdout(work, "branch", "--show-current")
+                or str(caps.get("current_branch") or "")
+            )
+        if not result.subject_sha:
+            result.subject_sha = subject_sha or self._git_stdout(work, "rev-parse", "--verify", "HEAD")
+
+        self._emit(
+            "delivery.started",
+            result,
+            autonomy=result.autonomy,
+            target=result.target,
+            branch=result.branch,
+            target_branch=result.target_branch,
+            plan_only=plan_only,
+            approve=approve,
+            resumed=resumed,
+        )
+        self._persist(result)
+
+        # 3. Plan-only or manual autonomy (without explicit --approve): evaluate plan without mutating.
+        if plan_only or (policy["autonomy"] == "manual" and not approve):
+            plan_closeout_mode = "open_pr" if result.target in ("open_pr", "pr_auto_merge") else "auto_merge"
+            plan_spec = replace(
+                spec,
+                closeout_policy=CloseoutPolicy(
+                    mode=plan_closeout_mode,
+                    auto_push=(result.target == "push_branch"),
+                    protected_repo=False,
+                    cleanup_all=spec.closeout_policy.cleanup_all,
+                ),
+            )
+            try:
+                plan_res = qa_closeout.run_closeout(
+                    plan_spec,
+                    repo_path=repo,
+                    work_dir=work,
+                    work_branch=work_branch,
+                    target_branch=effective_target_branch,
+                    run_cmd=self.run_cmd,
+                    emitter=self.emitter,
+                    apply=False,
+                    allowed_paths=spec.paths or None,
+                    expected_verified_sha=None,
+                    cleanup_terminals_fn=cleanup_terminals_fn,
+                    cleanup_ui_fn=cleanup_ui_fn,
+                    comms=comms,
+                    run_id=result.run_id,
+                    included_tasks=included_tasks,
+                    ui_gate=ui_gate,
+                )
+                result.closeout = plan_res.to_dict()
+                plan_summary = plan_res.summary
+            except Exception as exc:
+                result.closeout = {"ok": False, "status": "plan_error", "summary": str(exc)}
+                plan_summary = str(exc)
+
+            result.status = "pending"
+            result.ok = True
+            mode_label = "plan-only" if plan_only else "manual autonomy"
+            result.summary = (
+                f"Delivery plan ready ({mode_label}, target={result.target}, branch={result.branch or 'HEAD'} "
+                f"-> {result.target_branch}). {plan_summary}"
+            ).strip()
+            self._persist(result)
+            return result
+
+        # 4. Evaluate repo rules ('closeout', plus 'release' if required) and merge into gates.
+        merged_gates: dict[str, Any] = dict(gates or {})
+        if ui_gate is not None and "ui_verify" not in merged_gates:
+            merged_gates["ui_verify"] = ui_gate.to_dict() if hasattr(ui_gate, "to_dict") else ui_gate
+
+        base_sha = self._git_stdout(repo, "rev-parse", "--verify", f"refs/heads/{effective_target_branch}^{{commit}}")
+        stages_to_eval = ["closeout"]
+        if "release" in (policy.get("required_gates") or []):
+            stages_to_eval.append("release")
+        for stage_name in stages_to_eval:
+            try:
+                rule_report = repo_rules.evaluate_repo_rules(
+                    repo,
+                    stage=stage_name,
+                    work_dir=work,
+                    target_sha=result.subject_sha,
+                    base_sha=base_sha,
+                    apply=True,
+                    run_id=result.run_id,
+                    repo_hint=repo,
+                )
+                report_dict = rule_report.to_dict()
+            except ValueError as exc:
+                report_dict = {
+                    "passed": False,
+                    "blocked": True,
+                    "status": "error",
+                    "summary": str(exc),
+                }
+            if stage_name not in merged_gates or (not _gate_failed(merged_gates[stage_name]) and _gate_failed(report_dict)):
+                merged_gates[stage_name] = report_dict
+
+        # 5. Release Judge phase (skipped if approve=True or already approved on resume for the same SHA).
+        verdict_obj: DeliveryVerdict | None = None
+        same_judged_sha = (
+            "judged" in result.completed_steps
+            and (not subject_sha or not result.subject_sha or subject_sha == result.subject_sha)
+        )
+        if approve:
+            result.decision = "ship"
+            if "judged" not in result.completed_steps:
+                self._mark_step(result, "judged", {"decision": "ship", "approved_by_human": True})
+            self._emit("delivery.judged", result, decision="ship", approved_by_human=True)
+        elif same_judged_sha and result.decision == "ship":
+            if isinstance(result.verdict, dict):
+                verdict_obj = DeliveryVerdict.from_dict(result.verdict)
+        else:
+            result.status = "judging"
+            self._persist(result)
+            verdict_obj = run_release_judge(
+                spec=spec,
+                policy=policy,
+                repo_path=repo,
+                work_dir=work,
+                subject_sha=result.subject_sha,
+                gates=merged_gates,
+                primary_runner=primary_runner,
+                available_runners=available_runners,
+                invoke_judge_fn=self.invoke_judge_fn,
+                run_cmd=self.run_cmd,
+            )
+            result.verdict = verdict_obj.to_dict()
+            result.decision = verdict_obj.decision
+            self._emit(
+                "delivery.judged",
+                result,
+                decision=verdict_obj.decision,
+                confidence=verdict_obj.confidence,
+                judge_runner=verdict_obj.judge_runner,
+                judge_family=verdict_obj.judge_family,
+                escalation_reasons=verdict_obj.escalation_reasons,
+            )
+
+            if verdict_obj.decision == "fix":
+                result.status = "needs_fix"
+                result.ok = False
+                result.summary = verdict_obj.rationale or "Release Judge requested targeted fixes."
+                self._persist(result)
+                return result
+
+            if verdict_obj.decision == "ask_human":
+                return self._escalate(
+                    result,
+                    policy,
+                    status="needs_human",
+                    decision="ask_human",
+                    summary=verdict_obj.rationale or "Release Judge escalated for human decision.",
+                    reasons=verdict_obj.escalation_reasons or ["judge_escalation"],
+                    human_question=verdict_obj.human_question,
+                    project_path=repo,
+                )
+
+            if verdict_obj.decision == "abort":
+                return self._escalate(
+                    result,
+                    policy,
+                    status="aborted",
+                    decision="abort",
+                    summary=verdict_obj.rationale or "Release Judge aborted delivery due to safety policy.",
+                    reasons=verdict_obj.escalation_reasons or ["judge_aborted"],
+                    human_question=verdict_obj.human_question,
+                    project_path=repo,
+                )
+
+            self._mark_step(
+                result,
+                "judged",
+                {
+                    "decision": "ship",
+                    "confidence": verdict_obj.confidence,
+                    "judge_runner": verdict_obj.judge_runner,
+                },
+            )
+
+        selective_staging = bool(
+            verdict_obj is not None and verdict_obj.dirty_tree_isolation == "safe_selective"
+        )
+
+        # 6. Execute configured delivery target idempotently.
+        target = result.target
+        extra_forbid = list(policy.get("forbid_patterns") or [])
+
+        if target == "local_commit":
+            result.status = "closing_out"
+            self._persist(result)
+            if "closeout_commit" not in result.completed_steps:
+                ok, err = self._commit_worktree(spec, work, result, selective=selective_staging)
+                if not ok:
+                    return self._escalate(
+                        result, policy, status="failed", decision=None,
+                        summary=f"Local commit failed: {err}", reasons=["commit_failed"], project_path=repo,
+                    )
+                self._mark_step(result, "closeout_commit", {"commit_sha": result.commit_sha})
+
+        elif target == "local_merge":
+            result.status = "closing_out"
+            self._persist(result)
+            if "closeout_merge" not in result.completed_steps:
+                merge_spec = replace(
+                    spec,
+                    closeout_policy=CloseoutPolicy(
+                        mode="auto_merge",
+                        auto_push=False,
+                        protected_repo=False,
+                        cleanup_all=spec.closeout_policy.cleanup_all,
+                    ),
+                )
+                c_res = qa_closeout.run_closeout(
+                    merge_spec,
+                    repo_path=repo,
+                    work_dir=work,
+                    work_branch=result.branch or work_branch,
+                    target_branch=effective_target_branch,
+                    run_cmd=self.run_cmd,
+                    emitter=self.emitter,
+                    apply=True,
+                    allowed_paths=(spec.paths or None) if not selective_staging else None,
+                    cleanup_terminals_fn=cleanup_terminals_fn,
+                    cleanup_ui_fn=cleanup_ui_fn,
+                    comms=comms,
+                    run_id=result.run_id,
+                    included_tasks=included_tasks,
+                    ui_gate=ui_gate,
+                )
+                result.closeout = c_res.to_dict()
+                if not c_res.ok:
+                    return self._escalate(
+                        result, policy, status="failed", decision=None,
+                        summary=f"Local merge closeout failed: {c_res.summary}",
+                        reasons=["closeout_failed"], project_path=repo,
+                    )
+                result.commit_sha = c_res.commit_sha or result.commit_sha
+                result.target_branch = c_res.target_branch or result.target_branch
+                self._mark_step(result, "closeout_merge", {"commit_sha": result.commit_sha})
+
+        elif target == "push_branch":
+            result.status = "closing_out"
+            self._persist(result)
+            if "closeout_merge" not in result.completed_steps:
+                merge_spec = replace(
+                    spec,
+                    closeout_policy=CloseoutPolicy(
+                        mode="auto_merge",
+                        auto_push=False,
+                        protected_repo=False,
+                        cleanup_all=False,
+                    ),
+                )
+                c_res = qa_closeout.run_closeout(
+                    merge_spec,
+                    repo_path=repo,
+                    work_dir=work,
+                    work_branch=result.branch or work_branch,
+                    target_branch=effective_target_branch,
+                    run_cmd=self.run_cmd,
+                    emitter=self.emitter,
+                    apply=True,
+                    allowed_paths=(spec.paths or None) if not selective_staging else None,
+                    cleanup_terminals_fn=cleanup_terminals_fn,
+                    cleanup_ui_fn=cleanup_ui_fn,
+                    comms=comms,
+                    run_id=result.run_id,
+                    included_tasks=included_tasks,
+                    ui_gate=ui_gate,
+                )
+                result.closeout = c_res.to_dict()
+                if not c_res.ok:
+                    return self._escalate(
+                        result, policy, status="failed", decision=None,
+                        summary=f"Closeout before push failed: {c_res.summary}",
+                        reasons=["closeout_failed"], project_path=repo,
+                    )
+                result.commit_sha = c_res.commit_sha or result.commit_sha
+                result.target_branch = c_res.target_branch or result.target_branch
+                self._mark_step(result, "closeout_merge", {"commit_sha": result.commit_sha})
+
+            if "git_push" not in result.completed_steps:
+                push_proc = self._cmd(["git", "push", "origin", result.target_branch], cwd=repo, timeout=60)
+                if push_proc.returncode != 0:
+                    err = (push_proc.stderr or push_proc.stdout or "git push failed").strip()
+                    return self._escalate(
+                        result, policy, status="failed", decision=None,
+                        summary=f"Push to origin/{result.target_branch} failed: {err}",
+                        reasons=["push_failed"], project_path=repo,
+                    )
+                self._mark_step(result, "git_push", {"branch": result.target_branch})
+
+        elif target in ("open_pr", "pr_auto_merge"):
+            if not caps["has_remote"]:
+                # Safe fallback when repository has no remote: local commit only.
+                result.status = "closing_out"
+                self._persist(result)
+                if "closeout_commit" not in result.completed_steps:
+                    ok, err = self._commit_worktree(spec, work, result, selective=selective_staging)
+                    if not ok:
+                        return self._escalate(
+                            result, policy, status="failed", decision=None,
+                            summary=f"Fallback local commit failed: {err}",
+                            reasons=["commit_failed"], project_path=repo,
+                        )
+                    self._mark_step(
+                        result,
+                        "closeout_commit",
+                        {"commit_sha": result.commit_sha, "fallback_reason": "no_remote"},
+                    )
+            elif not caps["is_github"]:
+                has_custom_ship = bool(
+                    result.rule_pack or policy.get("ship_steps") or policy.get("ship_instructions")
+                )
+                if not has_custom_ship:
+                    return self._escalate(
+                        result,
+                        policy,
+                        status="needs_human",
+                        decision="ask_human",
+                        summary=(
+                            f"Remote '{caps['remote_url']}' is not GitHub and no repo-specific "
+                            f"delivery rule pack is configured. {result.rule_onboarding_hint}"
+                        ),
+                        reasons=["non_github_remote_requires_rule_pack"],
+                        project_path=repo,
+                    )
+                result.status = "closing_out"
+                self._persist(result)
+                if "closeout_commit" not in result.completed_steps:
+                    ok, err = self._commit_worktree(spec, work, result, selective=selective_staging)
+                    if not ok:
+                        return self._escalate(
+                            result, policy, status="failed", decision=None,
+                            summary=f"Commit before custom ship failed: {err}",
+                            reasons=["commit_failed"], project_path=repo,
+                        )
+                    self._mark_step(result, "closeout_commit", {"commit_sha": result.commit_sha})
+            else:
+                result.status = "closing_out"
+                self._persist(result)
+
+                # Ensure work branch is separate from target branch before opening a PR.
+                if (
+                    "pr_branch" not in result.completed_steps
+                    and (not result.branch or result.branch == result.target_branch)
+                ):
+                    short_id = result.delivery_id.removeprefix("dlv-")[:8] or "ship"
+                    new_branch = f"hf-deliver-{short_id}"
+                    br_proc = self._cmd(["git", "checkout", "-b", new_branch], cwd=work, timeout=20)
+                    if br_proc.returncode != 0:
+                        err = (br_proc.stderr or br_proc.stdout or "git checkout -b failed").strip()
+                        return self._escalate(
+                            result, policy, status="failed", decision=None,
+                            summary=f"Failed to create delivery branch {new_branch}: {err}",
+                            reasons=["branch_create_failed"], project_path=repo,
+                        )
+                    result.branch = new_branch
+                    self._mark_step(result, "pr_branch", {"branch": new_branch})
+
+                if "closeout_commit" not in result.completed_steps:
+                    ok, err = self._commit_worktree(spec, work, result, selective=selective_staging)
+                    if not ok:
+                        return self._escalate(
+                            result, policy, status="failed", decision=None,
+                            summary=f"Commit before PR push failed: {err}",
+                            reasons=["commit_failed"], project_path=repo,
+                        )
+                    self._mark_step(result, "closeout_commit", {"commit_sha": result.commit_sha})
+
+                if "git_push" not in result.completed_steps:
+                    push_proc = self._cmd(["git", "push", "-u", "origin", result.branch], cwd=work, timeout=60)
+                    if push_proc.returncode != 0:
+                        err = (push_proc.stderr or push_proc.stdout or "git push failed").strip()
+                        return self._escalate(
+                            result, policy, status="failed", decision=None,
+                            summary=f"Push branch {result.branch} failed: {err}",
+                            reasons=["push_failed"], project_path=repo,
+                        )
+                    self._mark_step(result, "git_push", {"branch": result.branch})
+
+                if "pr_open" not in result.completed_steps:
+                    pr_url = result.pr_url
+                    if not pr_url:
+                        list_proc = self._cmd(
+                            ["gh", "pr", "list", "--head", result.branch, "--state", "open", "--json", "url"],
+                            cwd=work,
+                            timeout=30,
+                        )
+                        if list_proc.returncode == 0 and list_proc.stdout.strip():
+                            try:
+                                listed = json.loads(list_proc.stdout)
+                                if isinstance(listed, list) and listed and isinstance(listed[0], dict):
+                                    pr_url = str(listed[0].get("url") or "").strip()
+                            except ValueError:
+                                pass
+                    if not pr_url:
+                        create_proc = self._cmd(
+                            [
+                                "gh", "pr", "create", "--fill",
+                                "--base", result.target_branch,
+                                "--head", result.branch,
+                            ],
+                            cwd=work,
+                            timeout=45,
+                        )
+                        if create_proc.returncode != 0:
+                            err = (create_proc.stderr or create_proc.stdout or "gh pr create failed").strip()
+                            return self._escalate(
+                                result, policy, status="needs_human", decision="ask_human",
+                                summary=f"Failed to open GitHub PR: {err}",
+                                reasons=["pr_create_failed"], project_path=repo,
+                            )
+                        match = _PR_URL_RE.search(create_proc.stdout or "")
+                        if not match:
+                            return self._escalate(
+                                result, policy, status="needs_human", decision="ask_human",
+                                summary="gh pr create succeeded without returning a PR URL.",
+                                reasons=["pr_create_failed"], project_path=repo,
+                            )
+                        pr_url = match.group(0)
+                    result.pr_url = pr_url
+                    self._emit("pr.opened", result, pr_url=pr_url, branch=result.branch, target_branch=result.target_branch)
+                    self._mark_step(result, "pr_open", {"pr_url": pr_url})
+
+                if target == "pr_auto_merge" and "pr_auto_merge" not in result.completed_steps:
+                    result.status = "pr_waiting"
+                    self._persist(result)
+                    ci_timeout = int(policy.get("ci_timeout_secs") or DEFAULT_DELIVERY_CI_TIMEOUT_SECS)
+                    needs_merged_before_ship = bool(
+                        policy.get("ship_steps")
+                        or policy.get("post_ship_verify")
+                        or (policy.get("ship_mode") == "agent" and policy.get("ship_instructions"))
+                    )
+                    outcome, detail = self._run_pr_auto_merge_wait(
+                        work, result.pr_url, ci_timeout, wait_until_merged=needs_merged_before_ship,
+                    )
+                    if outcome in ("auto_merge_enabled", "merged"):
+                        self._mark_step(result, "pr_auto_merge", {"mode": outcome, "detail": detail})
+                    elif outcome == "ci_failed":
+                        return self._escalate(
+                            result, policy, status="needs_human", decision="ask_human",
+                            summary=f"PR auto-merge halted because CI failed: {detail}",
+                            reasons=["ci_failed"], project_path=repo,
+                        )
+                    elif outcome == "ci_timeout":
+                        return self._escalate(
+                            result, policy, status="needs_human", decision="ask_human",
+                            summary=f"PR auto-merge timed out waiting for CI: {detail}",
+                            reasons=["ci_timeout"], project_path=repo,
+                        )
+                    else:
+                        return self._escalate(
+                            result, policy, status="needs_human", decision="ask_human",
+                            summary=f"PR merge requires manual intervention: {detail}",
+                            reasons=["pr_merge_failed"], project_path=repo,
+                        )
+
+        elif target == "custom_ship":
+            has_custom = bool(
+                policy.get("ship_steps")
+                or (policy.get("ship_mode") == "agent" and policy.get("ship_instructions"))
+            )
+            if not has_custom:
+                return self._escalate(
+                    result,
+                    policy,
+                    status="needs_human",
+                    decision="ask_human",
+                    summary=f"Target 'custom_ship' requires ship_steps or agent ship_instructions. {result.rule_onboarding_hint}",
+                    reasons=["missing_custom_ship_config"],
+                    project_path=repo,
+                )
+
+        # 7. Execute ship_steps (shell mode) OR ship_mode == 'agent'.
+        ship_mode = str(policy.get("ship_mode") or "shell").strip().lower()
+        if ship_mode not in DELIVERY_SHIP_MODES:
+            ship_mode = "shell"
+        ship_steps = list(policy.get("ship_steps") or [])
+        ship_instructions = str(policy.get("ship_instructions") or "").strip()
+
+        if ship_mode == "agent" and ship_instructions:
+            result.status = "shipping"
+            self._persist(result)
+            is_destructive, matched = _scan_forbidden([ship_instructions], extra_patterns=extra_forbid)
+            if matched:
+                return self._escalate(
+                    result,
+                    policy,
+                    status="aborted" if is_destructive else "needs_human",
+                    decision="abort" if is_destructive else "ask_human",
+                    summary="Forbidden action detected in agent ship_instructions.",
+                    reasons=["forbidden_action_detected"],
+                    project_path=repo,
+                )
+            if "ship_agent" not in result.completed_steps:
+                ship_runners = select_judge_runners(
+                    primary_runner="",
+                    judge_slot=str(policy.get("judge_slot") or DEFAULT_DELIVERY_JUDGE_SLOT),
+                    available=available_runners,
+                    dual=False,
+                )
+                ship_runner = ship_runners[0] if ship_runners else "agy"
+                if self.invoke_ship_agent_fn is not None:
+                    try:
+                        agent_raw = self.invoke_ship_agent_fn(ship_runner, ship_instructions, work)
+                        if isinstance(agent_raw, dict):
+                            agent_ok = bool(agent_raw.get("ok", agent_raw.get("returncode", 1) == 0))
+                            agent_out = str(agent_raw.get("output") or agent_raw.get("stdout") or agent_raw.get("error") or "")
+                        elif hasattr(agent_raw, "returncode"):
+                            agent_ok = int(getattr(agent_raw, "returncode", 1)) == 0
+                            agent_out = str(getattr(agent_raw, "stdout", "") or getattr(agent_raw, "stderr", "") or "")
+                        elif isinstance(agent_raw, bool):
+                            agent_ok = agent_raw
+                            agent_out = ""
+                        else:
+                            agent_ok = True
+                            agent_out = str(agent_raw or "")
+                    except Exception as exc:
+                        agent_ok = False
+                        agent_out = str(exc)
+                else:
+                    agent_ok, agent_out = _invoke_headless_cli(
+                        ship_runner,
+                        ship_instructions,
+                        work,
+                        readonly=False,
+                        timeout_secs=_SHIP_AGENT_TIMEOUT_SECS,
+                    )
+                if not agent_ok:
+                    rb = self._run_rollback(result, policy, work)
+                    suffix = f" ({rb})" if rb else ""
+                    return self._escalate(
+                        result,
+                        policy,
+                        status="failed",
+                        decision=None,
+                        summary=f"Ship agent ({ship_runner}) failed: {agent_out[-500:]}{suffix}",
+                        reasons=["ship_agent_failed"],
+                        project_path=repo,
+                    )
+                self._mark_step(result, "ship_agent", {"runner": ship_runner, "output_tail": agent_out[-500:]})
+
+        elif ship_steps:
+            result.status = "shipping"
+            self._persist(result)
+            for idx, cmd in enumerate(ship_steps):
+                step_key = f"ship_step:{idx}"
+                if step_key in result.completed_steps:
+                    continue
+                is_destructive, matched = _scan_forbidden([cmd], extra_patterns=extra_forbid)
+                if matched:
+                    return self._escalate(
+                        result,
+                        policy,
+                        status="aborted" if is_destructive else "needs_human",
+                        decision="abort" if is_destructive else "ask_human",
+                        summary=f"Forbidden action detected in ship step #{idx}: {cmd}",
+                        reasons=["forbidden_action_detected"],
+                        project_path=repo,
+                    )
+                proc = self._cmd(["/bin/sh", "-c", cmd], cwd=work, timeout=_SHELL_STEP_TIMEOUT_SECS)
+                if proc.returncode != 0:
+                    err = (proc.stderr or proc.stdout or f"exited {proc.returncode}").strip()
+                    rb = self._run_rollback(result, policy, work)
+                    suffix = f" ({rb})" if rb else ""
+                    return self._escalate(
+                        result,
+                        policy,
+                        status="failed",
+                        decision=None,
+                        summary=f"Ship step #{idx} failed ({cmd}): {err[-500:]}{suffix}",
+                        reasons=["ship_step_failed"],
+                        project_path=repo,
+                    )
+                self._mark_step(
+                    result,
+                    step_key,
+                    {"command": cmd, "returncode": proc.returncode, "output_tail": (proc.stdout or "")[-300:]},
+                )
+
+        # 8. Post-ship verification (with automatic rollback on failure).
+        post_verify = list(policy.get("post_ship_verify") or [])
+        if post_verify:
+            result.status = "post_verifying"
+            self._persist(result)
+            for idx, cmd in enumerate(post_verify):
+                step_key = f"post_ship_verify:{idx}"
+                if step_key in result.completed_steps:
+                    continue
+                proc = self._cmd(["/bin/sh", "-c", cmd], cwd=work, timeout=_SHELL_STEP_TIMEOUT_SECS)
+                if proc.returncode != 0:
+                    err = (proc.stderr or proc.stdout or f"exited {proc.returncode}").strip()
+                    rb = self._run_rollback(result, policy, work)
+                    suffix = f" ({rb})" if rb else ""
+                    return self._escalate(
+                        result,
+                        policy,
+                        status="failed",
+                        decision=None,
+                        summary=f"Post-ship verification #{idx} failed ({cmd}): {err[-500:]}{suffix}",
+                        reasons=["post_ship_verify_failed"],
+                        project_path=repo,
+                    )
+                self._mark_step(
+                    result,
+                    step_key,
+                    {"command": cmd, "returncode": proc.returncode, "output_tail": (proc.stdout or "")[-300:]},
+                )
+
+        # 9. Finalize delivered state.
+        result.status = "delivered"
+        result.ok = True
+        if not result.decision:
+            result.decision = "ship"
+        parts = [f"Delivered ({result.target})"]
+        if result.branch:
+            parts.append(f"branch={result.branch}")
+        if result.commit_sha:
+            parts.append(f"sha={result.commit_sha[:12]}")
+        if result.pr_url:
+            parts.append(f"pr={result.pr_url}")
+        result.summary = " ".join(parts)
+
+        if policy.get("notify_on_delivered", False):
+            self._notify_inbox(result, policy, project_path=repo)
+
+        self._emit(
+            "delivery.shipped",
+            result,
+            target=result.target,
+            branch=result.branch,
+            target_branch=result.target_branch,
+            commit_sha=result.commit_sha,
+            pr_url=result.pr_url,
+            completed_steps=list(result.completed_steps),
+        )
+        self._persist(result)
+        return result
+
+
+def deliver_run(
+    spec: ExecutionSpec,
+    *,
+    repo_path: str,
+    **kwargs: Any,
+) -> DeliveryResult:
+    """Convenience entrypoint for one-shot or resumed run delivery."""
+    engine = DeliveryEngine(
+        ledger=kwargs.pop("ledger", None),
+        emitter=kwargs.pop("emitter", None),
+        run_cmd=kwargs.pop("run_cmd", None),
+        invoke_judge_fn=kwargs.pop("invoke_judge_fn", None),
+        invoke_ship_agent_fn=kwargs.pop("invoke_ship_agent_fn", None),
+        send_inbox_fn=kwargs.pop("send_inbox_fn", None),
+        config=kwargs.pop("config", None),
+    )
+    return engine.deliver(spec, repo_path=repo_path, **kwargs)

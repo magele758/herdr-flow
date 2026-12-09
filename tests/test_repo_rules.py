@@ -9,7 +9,7 @@ from pathlib import Path
 from unittest.mock import patch
 
 from hflow import repo_rules
-from hflow.contracts import ExecutionSpec, QaPolicy
+from hflow.contracts import DeliveryPolicy, ExecutionSpec, QaPolicy
 
 
 class RepoRulesTests(unittest.TestCase):
@@ -482,6 +482,130 @@ raise SystemExit(9)
         self.assertIn("Updated", (pack / "RULES.md").read_text(encoding="utf-8"))
         with self.assertRaisesRegex(ValueError, "Invalid pack ID"):
             repo_rules.init_rule_pack("../external", home=self.home)
+
+    def spec(self, **kwargs):
+        return ExecutionSpec(
+            task_id="t1", project="demo", repo_path=str(self.repo), title="T", description="D", **kwargs,
+        )
+
+    def test_delivery_parse_valid_and_roundtrip(self):
+        self.make_pack("ship", delivery={
+            "autonomy": "strict", "target": "open_pr", "ship_mode": "agent", "min_confidence": 0.9,
+            "max_fix_rounds": 3, "ci_timeout_secs": 60, "dual_for_high_risk": True, "notify_inbox": False,
+            "required_gates": ["verify"], "ship_steps": ["make ship"], "forbid_patterns": ["secret"],
+            "judge": {"slot": "high", "min_confidence": 0.5}, "target_branch": "main",
+        })
+        pack = repo_rules.load_rule_packs(self.home)[0]
+        self.assertEqual(pack.delivery["autonomy"], "strict")
+        self.assertEqual(pack.delivery["judge_slot"], "high")
+        self.assertEqual(pack.delivery["min_confidence"], 0.9)
+        self.assertEqual(DeliveryPolicy.from_dict(pack.delivery).to_dict(), pack.delivery)
+        self.assertEqual(pack.to_dict()["delivery"], pack.delivery)
+
+    def test_delivery_parse_empty_and_aliases(self):
+        for value in (None, {}):
+            with self.subTest(value=value):
+                self.make_pack("empty", delivery=value)
+                self.assertEqual(repo_rules.load_rule_packs(self.home)[0].delivery, {})
+        self.make_pack("empty", deliveryPolicy={"shipMode": "agent", "target": "local_commit"})
+        pack = repo_rules.load_rule_packs(self.home)[0]
+        self.assertEqual((pack.delivery["ship_mode"], pack.delivery["target"]), ("agent", "local_commit"))
+
+    def test_delivery_parse_rejects_invalid(self):
+        invalid = (
+            "judge", {"autonomy": "yolo"}, {"autonomy": 1}, {"target": "nowhere"}, {"ship_mode": "ssh"},
+            {"min_confidence": 1.5}, {"min_confidence": True}, {"min_confidence": "0.5"},
+            {"max_fix_rounds": 11}, {"max_fix_rounds": 1.5}, {"max_fix_rounds": True},
+            {"ci_timeout_secs": 29}, {"ci_timeout_secs": 7201}, {"ci_timeout_secs": False},
+            {"notify_inbox": "yes"}, {"dual_for_high_risk": 1}, {"notify_on_delivered": "x"},
+            {"ship_steps": "make"}, {"ship_steps": [""]}, {"forbid_patterns": [1]},
+            {"human_escalation_triggers": ["ok", " "]}, {"judge": []}, {"judge": {"slot": 1}},
+            {"judge": {"bogus": 1}}, {"target_branch": 3},
+        )
+        for delivery in invalid:
+            with self.subTest(delivery=delivery):
+                self.make_pack("bad", delivery=delivery)
+                with self.assertRaises(ValueError):
+                    repo_rules.load_rule_packs(self.home)
+
+    def test_enrich_delivery_from_pack_and_target_branch(self):
+        self.make_pack("ship", delivery={"autonomy": "judge", "target": "open_pr", "target_branch": "release"})
+        spec, matched = repo_rules.enrich_execution_spec(self.spec(), home=self.home)
+        self.assertEqual([pack.pack_id for pack in matched], ["ship"])
+        self.assertEqual((spec.delivery.autonomy, spec.delivery.target), ("judge", "open_pr"))
+        self.assertEqual(spec.delivery.source_pack, "ship")
+        self.assertEqual(spec.target_branch, "release")
+        kept, _ = repo_rules.enrich_execution_spec(self.spec(target_branch="dev"), home=self.home)
+        self.assertEqual(kept.target_branch, "dev")
+
+    def test_enrich_delivery_preserves_explicit_spec_fields(self):
+        self.make_pack("ship", delivery={
+            "autonomy": "strict", "target": "open_pr", "ship_steps": ["make ship"], "max_fix_rounds": 4,
+        })
+        cli = DeliveryPolicy.from_dict("judge")
+        spec, _ = repo_rules.enrich_execution_spec(self.spec(delivery=cli), home=self.home)
+        self.assertEqual(spec.delivery.autonomy, "judge")
+        self.assertEqual(spec.delivery.target, "open_pr")
+        self.assertEqual(spec.delivery.ship_steps, ["make ship"])
+        self.assertEqual(spec.delivery.max_fix_rounds, 4)
+        self.assertEqual(spec.delivery.source_pack, "ship")
+        self.assertIn("ship_steps", spec.delivery.explicit_fields())
+        spec, _ = repo_rules.enrich_execution_spec(
+            self.spec(delivery=DeliveryPolicy.from_dict({"target": "local_commit", "ship_steps": ["x"]})),
+            home=self.home,
+        )
+        self.assertEqual((spec.delivery.target, spec.delivery.ship_steps), ("local_commit", ["x"]))
+        self.assertEqual(spec.delivery.autonomy, "strict")
+
+    def test_enrich_without_pack_delivery_keeps_spec(self):
+        self.make_pack("plain")
+        spec, _ = repo_rules.enrich_execution_spec(self.spec(), home=self.home)
+        self.assertTrue(spec.delivery.is_default())
+        self.assertIsNone(spec.target_branch)
+
+    def test_resolve_repo_delivery_uses_highest_priority_pack(self):
+        self.assertEqual(repo_rules.resolve_repo_delivery(self.repo, home=self.home), ("", {}))
+        self.make_pack("plain", priority=1)
+        self.make_pack("low", priority=50, delivery={"target": "local_merge"})
+        self.make_pack("high", priority=10, delivery={"target": "push_branch"})
+        pack_id, delivery = repo_rules.resolve_repo_delivery(self.repo, home=self.home)
+        self.assertEqual((pack_id, delivery["target"]), ("high", "push_branch"))
+
+    def test_init_delivery_rule_creates_and_updates_non_destructively(self):
+        info = repo_rules.init_delivery_rule(
+            "ship", repo_path=self.repo, target="open_pr", ship_steps=["make ship"], home=self.home,
+        )
+        pack = self.rules / "ship"
+        self.assertEqual((info["ok"], info["updated"], info["path"]), (True, False, str(pack)))
+        self.assertEqual(stat.S_IMODE((pack / "rule.json").stat().st_mode), 0o600)
+        self.assertEqual(info["delivery"]["autonomy"], "judge")
+        self.assertEqual(repo_rules.resolve_repo_delivery(self.repo, home=self.home)[0], "ship")
+
+        path = pack / "rule.json"
+        raw = json.loads(path.read_text(encoding="utf-8"))
+        raw.update(constraints=["keep"], acceptance_criteria=["ok"], default_verify_command="true")
+        raw["delivery"]["min_confidence"] = 0.7
+        path.write_text(json.dumps(raw), encoding="utf-8")
+        info = repo_rules.init_delivery_rule(
+            "ship", target="local_merge", autonomy="strict", target_branch="main", forbid_patterns=["token"],
+            home=self.home,
+        )
+        self.assertTrue(info["updated"])
+        after = json.loads(path.read_text(encoding="utf-8"))
+        for key in ("match", "constraints", "acceptance_criteria", "default_verify_command", "ui_verify", "stages"):
+            self.assertEqual(after[key], raw[key])
+        self.assertEqual(after["delivery"], {
+            "autonomy": "strict", "target": "local_merge", "ship_mode": "shell", "min_confidence": 0.7,
+            "ship_steps": ["make ship"], "target_branch": "main", "forbid_patterns": ["token"],
+        })
+        self.assertEqual(stat.S_IMODE(path.stat().st_mode), 0o600)
+        self.assertEqual(repo_rules.load_rule_packs(self.home)[0].delivery, info["delivery"])
+
+    def test_init_delivery_rule_validates_inputs(self):
+        for kwargs in ({"target": "x"}, {"autonomy": "x"}, {"ship_mode": "x"}):
+            with self.subTest(kwargs=kwargs), self.assertRaises(ValueError):
+                repo_rules.init_delivery_rule("ship", home=self.home, **kwargs)
+        self.assertFalse((self.rules / "ship").exists())
 
 
 if __name__ == "__main__":

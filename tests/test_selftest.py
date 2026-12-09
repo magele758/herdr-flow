@@ -537,5 +537,44 @@ class IncidentFixtureReplayTests(unittest.TestCase):
                         self.assertFalse(profile.supports_add_dir, "grok must keep supports_add_dir=False")
 
 
+class HerdrAppModProbeTests(unittest.TestCase):
+    HELP = "Usage: herdr-app\n  ls  do  check\n"
+
+    def _probe(self, fail_on: str = "", repo_only: bool = False):
+        checked: list[str] = []
+
+        def run_cmd(cmd, **_kw):
+            if cmd[1] == "check":
+                checked.append(cmd[2])
+                return _proc("bad" if fail_on and cmd[2].endswith(fail_on) else "ok", returncode=7 if fail_on and cmd[2].endswith(fail_on) else 0)
+            return _proc(self.HELP if cmd[1] == "--help" else "herdr-app 1.0")
+
+        with TemporaryDirectory() as home:
+            if not repo_only:
+                for name in ("hflow-graph", "hflow-workers"):
+                    (Path(home) / "mods" / name).mkdir(parents=True)
+                    (Path(home) / "mods" / name / "mod.json").write_text("{}", encoding="utf-8")
+            with mock.patch.dict(os.environ, {"HERDR_APP_HOME": home}):
+                res = selftest._probe_herdr_app("/bin/herdr-app", required=False, run_cmd=run_cmd)
+            return res, checked, home
+
+    def test_checks_both_bundled_mods_preferring_installed(self) -> None:
+        res, checked, home = self._probe()
+        self.assertEqual(res.status, "PASS")
+        self.assertIn("hflow-graph & hflow-workers mod check OK", res.summary)
+        self.assertEqual(checked, [f"{home}/mods/hflow-graph", f"{home}/mods/hflow-workers"])
+
+    def test_falls_back_to_repo_mods(self) -> None:
+        res, checked, _ = self._probe(repo_only=True)
+        self.assertEqual(res.status, "PASS")
+        self.assertIn("hflow-graph & hflow-workers mod check OK", res.summary)
+        self.assertTrue(all("/mods/hflow-" in c for c in checked))
+
+    def test_failed_mod_check_warns_with_mod_name(self) -> None:
+        res, _, _ = self._probe(fail_on="hflow-workers")
+        self.assertEqual(res.status, "WARN")
+        self.assertIn("hflow-workers", res.summary)
+
+
 if __name__ == "__main__":
     unittest.main()

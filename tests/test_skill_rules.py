@@ -140,6 +140,28 @@ class SkillRulesTests(unittest.TestCase):
             r"用 `hflow retro` 一键复盘（`--review` / `--fix` 自动调 `agy` 审查与隔离修复）",
         )
 
+    def test_autonomous_delivery_and_judge_documented(self):
+        required = (
+            "hflow deliver",
+            "hflow config set-delivery",
+            "hflow rules init-delivery",
+            "Plannotator Inbox escalation",
+            "needs_human",
+            "`judge`",
+            "`strict`",
+            "`manual`",
+            "--approve",
+            "--resume",
+            "--plan",
+            "pr_auto_merge",
+        )
+        for path, doc in self.docs.items():
+            with self.subTest(path=path):
+                for token in required:
+                    self.assertIn(token, doc, f"{path} missing {token}")
+                self.assertIn("Release Judge", doc)
+                self.assertRegex(doc, r"hflow deliver --run \"\$R\"")
+
 
 if __name__ == "__main__":
     unittest.main()

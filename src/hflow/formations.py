@@ -28,10 +28,11 @@ except ImportError:  # flat import / single-file embed
         prune = None
 from .comms import EventComms
 from .contracts import (
-    AuditVerdict, BoardTask, Briefing, DEFAULT_MAX_CONCURRENT_JOBS, EventEmitter,
+    AuditVerdict, BoardTask, Briefing, DEFAULT_MAX_CONCURRENT_JOBS, DeliveryPolicy, EventEmitter,
     ExecutionSpec, FleetNode, NextCheckpoint, RunnerProfile, VerifyResult, WriteClaim,
     new_id, resolve_machine_concurrency_limit,
 )
+from .delivery import DeliveryEngine, format_escalation_report
 from .fleet import select_node
 from .ledger import Ledger, LedgerConflictError
 from .memory import SharedMemory, compare_verdicts, parse_strict_verdict_json, validate_board_dag
@@ -341,6 +342,21 @@ def _ui_verify_gate(payload: dict[str, Any], *, blocked: bool | None = None) -> 
     }
 
 
+def _delivery_fix_instructions(verdict: Any) -> list[str]:
+    if verdict is None:
+        return []
+    if isinstance(verdict, dict):
+        raw = verdict.get("fix_instructions", verdict.get("fixInstructions"))
+    else:
+        raw = getattr(verdict, "fix_instructions", None)
+    if isinstance(raw, str):
+        text = raw.strip()
+        return [text] if text else []
+    if isinstance(raw, (list, tuple)):
+        return [str(item).strip() for item in raw if str(item).strip()]
+    return []
+
+
 def _worker_error(result: dict[str, Any]) -> str:
     code = result.get("returncode", result.get("exit_code"))
     if (
@@ -367,6 +383,7 @@ class FormationOrchestrator:
         memory: SharedMemory | None = None,
         resources: ResourceManager | None = None,
         no_viz: bool = False,
+        delivery_engine: Any = None,
     ):
         self.spec, self._repo_rules = repo_rules.enrich_execution_spec(spec)
         self.executor = executor
@@ -378,6 +395,7 @@ class FormationOrchestrator:
         self.memory = memory
         self.resources = resources
         self.no_viz = no_viz
+        self.delivery_engine = delivery_engine
         self.emitter = emitter or getattr(self.comms, "emitter", None) or EventEmitter()
         self.fleet_nodes = fleet_nodes if fleet_nodes is not None else getattr(executor, "fleet_nodes", [])
         self.repo = str(Path(spec.repo_path).expanduser().resolve())
@@ -669,7 +687,37 @@ class FormationOrchestrator:
         }
         if not self.spec.ui_verify.is_default():
             preview["ui_verify"] = self.spec.ui_verify.to_dict()
+        return self._preview(preview)
+
+    def _preview(self, preview: dict[str, Any]) -> dict[str, Any]:
+        if not self.spec.delivery.is_default():
+            preview["delivery"] = self.spec.delivery.resolve()
         return preview
+
+    def _delivery_policy(self) -> DeliveryPolicy:
+        policy = self.spec.delivery
+        if policy.autonomy != "auto" or "autonomy" in policy.explicit_fields():
+            return policy
+        for pack in self._repo_rules:
+            raw = getattr(pack, "delivery", None)
+            if not raw:
+                continue
+            packed = raw if isinstance(raw, DeliveryPolicy) else DeliveryPolicy.from_dict(raw)
+            if packed.is_default():
+                continue
+            explicit = policy.explicit_fields() - {"autonomy"}
+            if not explicit:
+                return packed
+            merged = packed.to_dict()
+            current = policy.to_dict()
+            for name in explicit:
+                if name in current:
+                    merged[name] = current[name]
+            return DeliveryPolicy.from_dict(merged)
+        return policy
+
+    def _resolved_delivery(self) -> dict[str, Any]:
+        return self._delivery_policy().resolve()
 
     def _snapshot(self, work_dir: str, *, fallback: str = "", include_dirty: bool = True) -> str:
         if not _is_repository(work_dir):
@@ -1492,31 +1540,95 @@ class FormationOrchestrator:
             if self.ledger is not None and self.run_id:
                 self._cleanup_ui_scratch()
 
-        closeout_kwargs: dict[str, Any] = {
-            "repo_path": self.repo,
-            "work_dir": active.task.work_dir,
-            "work_branch": active.task.branch,
-            "apply": apply,
-            "emitter": self._run_events,
-            "expected_verified_sha": active.sha or None,
-            "cleanup_terminals_fn": getattr(self.executor, "cleanup", None),
-            "comms": self.comms,
-            "run_id": self.run_id,
-            "included_tasks": included_tasks,
-            "ui_gate": ui_gate,
-            "cleanup_ui_fn": cleanup_ui,
-        }
-        accepted = inspect.signature(run_closeout).parameters
-        if "cleanup_ui_fn" not in accepted and not any(
-            param.kind is inspect.Parameter.VAR_KEYWORD for param in accepted.values()
-        ):
-            closeout_kwargs.pop("cleanup_ui_fn")
-        closeout = run_closeout(qa_spec, **closeout_kwargs)
-        context.update(ok=closeout.ok, closeout=closeout.to_dict(), work_dir=active.task.work_dir, branch=active.task.branch)
-        if not closeout.ok:
-            context.update(status="failed", reason=closeout.summary)
-        elif not apply:
-            context["status"] = "awaiting_closeout"
+        resolved_delivery = self._resolved_delivery()
+        use_delivery = (
+            (not self.spec.dry_run)
+            and self.spec.closeout_policy.mode == "manual"
+            and resolved_delivery.get("autonomy") in ("judge", "strict")
+        )
+        if not use_delivery:
+            closeout_kwargs: dict[str, Any] = {
+                "repo_path": self.repo,
+                "work_dir": active.task.work_dir,
+                "work_branch": active.task.branch,
+                "apply": apply,
+                "emitter": self._run_events,
+                "expected_verified_sha": active.sha or None,
+                "cleanup_terminals_fn": getattr(self.executor, "cleanup", None),
+                "comms": self.comms,
+                "run_id": self.run_id,
+                "included_tasks": included_tasks,
+                "ui_gate": ui_gate,
+                "cleanup_ui_fn": cleanup_ui,
+            }
+            accepted = inspect.signature(run_closeout).parameters
+            if "cleanup_ui_fn" not in accepted and not any(
+                param.kind is inspect.Parameter.VAR_KEYWORD for param in accepted.values()
+            ):
+                closeout_kwargs.pop("cleanup_ui_fn")
+            closeout = run_closeout(qa_spec, **closeout_kwargs)
+            context.update(ok=closeout.ok, closeout=closeout.to_dict(), work_dir=active.task.work_dir, branch=active.task.branch)
+            if not closeout.ok:
+                context.update(status="failed", reason=closeout.summary)
+            elif not apply:
+                context["status"] = "awaiting_closeout"
+            return context
+
+        engine = self.delivery_engine or DeliveryEngine(ledger=self.ledger, emitter=self._run_events)
+        max_fix = int(resolved_delivery.get("max_fix_rounds", 2))
+        fix_round = 0
+        while True:
+            gates = {
+                "verify": verification.to_dict(),
+                "qa": qa,
+                "ui_verify": ui_gate or {"state": "off", "passed": True, "blocked": False},
+            }
+            dres = engine.deliver(
+                qa_spec,
+                repo_path=self.repo,
+                work_dir=active.task.work_dir,
+                work_branch=active.task.branch,
+                target_branch=resolved_delivery.get("target_branch") or self.spec.target_branch,
+                subject_sha=active.sha,
+                gates=gates,
+                primary_runner=active.task.runner,
+                available_runners=self._runners(),
+                run_id=self.run_id,
+                cleanup_terminals_fn=getattr(self.executor, "cleanup", None),
+                cleanup_ui_fn=cleanup_ui,
+                comms=self.comms,
+                included_tasks=included_tasks,
+                ui_gate=ui_gate,
+            )
+            instructions = _delivery_fix_instructions(getattr(dres, "verdict", None))
+            if dres.status == "needs_fix" and fix_round < max_fix and instructions:
+                fix(fix_round + 1, instructions, "\n".join(instructions), active.task.runner)
+                if self.spec.verify_command.strip():
+                    verify(self.spec.verify_command, active.task.work_dir)
+                active = self._closeout_workspace(active)
+                fix_round += 1
+                continue
+            break
+
+        context.update(
+            delivery=dres.to_dict(),
+            work_dir=active.task.work_dir,
+            branch=active.task.branch,
+            subject_sha=active.sha,
+        )
+        if getattr(dres, "closeout", None) is not None:
+            context["closeout"] = dres.closeout
+        if dres.status == "delivered" and dres.ok:
+            context.update(ok=True, status="completed")
+        elif dres.status == "needs_human":
+            context.update(
+                ok=False,
+                status="blocked",
+                reason=dres.summary or "delivery_needs_human",
+                escalation_report=format_escalation_report(dres),
+            )
+        else:
+            context.update(ok=False, status="failed", reason=dres.summary or dres.status)
         return context
 
     def _run_solo(self, runner: str, reviewers: list[str]) -> dict[str, Any]:

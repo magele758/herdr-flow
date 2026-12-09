@@ -20,7 +20,7 @@ import time
 
 if not __package__:  # Support invoking the legacy driver as a script.
     sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from hflow import model_stack
+from hflow import contracts, model_stack
 
 def _default_extra_path() -> list[str]:
     home = Path.home()
@@ -1068,6 +1068,69 @@ def herdr_app_ls() -> dict | None:
         return None
 
 
+def herdr_app_status() -> dict | None:
+    try:
+        res = run_cmd([herdr_app_bin(), "status"])
+    except OSError:
+        return None
+    if res.returncode != 0 or not res.stdout.strip():
+        return None
+    try:
+        data = json.loads(res.stdout)
+        return data if isinstance(data, dict) else None
+    except json.JSONDecodeError:
+        return None
+
+
+def _extract_status_id(value: object) -> str:
+    if isinstance(value, str):
+        return value.strip()
+    if isinstance(value, dict):
+        for key in ("id", "pane", "pane_id", "tab_id", "space_id"):
+            raw = value.get(key)
+            if isinstance(raw, str) and raw.strip():
+                return raw.strip()
+    return ""
+
+
+def _restore_user_focus(
+    prev_status: dict | None,
+    caller_loc: dict | None,
+    *,
+    fallback_tab: str | None = None,
+    fallback_pane: str | None = None,
+) -> None:
+    if isinstance(prev_status, dict):
+        focused_pane = _extract_status_id(prev_status.get("focused_pane"))
+        if focused_pane:
+            herdr_app_do("pane.focus", {"pane": focused_pane})
+            return
+        prev_tab = _extract_status_id(prev_status.get("tab"))
+        if prev_tab:
+            herdr_app_do("tab.select", {"id": prev_tab})
+            return
+        prev_space = _extract_status_id(prev_status.get("space"))
+        if prev_space:
+            herdr_app_do("space.select", {"id": prev_space})
+            return
+
+    pane_id = _extract_status_id(fallback_pane) or (
+        _extract_status_id(caller_loc.get("pane_id")) if isinstance(caller_loc, dict) else ""
+    )
+    if pane_id:
+        herdr_app_do("pane.focus", {"pane": pane_id})
+        return
+    tab_id = _extract_status_id(fallback_tab) or (
+        _extract_status_id(caller_loc.get("tab_id")) if isinstance(caller_loc, dict) else ""
+    )
+    if tab_id:
+        herdr_app_do("tab.select", {"id": tab_id})
+        return
+    space_id = _extract_status_id(caller_loc.get("space_id")) if isinstance(caller_loc, dict) else ""
+    if space_id:
+        herdr_app_do("space.select", {"id": space_id})
+
+
 def herdr_app_do(cmd: str, payload: dict) -> tuple[bool, dict | str]:
     res = run_cmd([herdr_app_bin(), "do", cmd, json.dumps(payload)])
     out = res.stdout.strip() or res.stderr.strip()
@@ -1117,6 +1180,20 @@ def pane_exists_in_ls(ls_data: dict | None, pane_id: str | None) -> bool:
                 if term.get("pane") == pane_id:
                     return True
     return False
+
+
+def _tab_pane_ids_in_ls(ls_data: dict | None, tab_id: str | None) -> set[str]:
+    panes: set[str] = set()
+    if not ls_data or not tab_id:
+        return panes
+    for sp in ls_data.get("spaces", []):
+        for tb in sp.get("tabs", []):
+            if tb.get("id") == tab_id:
+                for term in tb.get("terminals", []):
+                    pid = term.get("pane")
+                    if isinstance(pid, str) and pid:
+                        panes.add(pid)
+    return panes
 
 
 def wait_terminal_in_ls(tid: str, retries: int = 15, delay: float = 0.08) -> dict | None:
@@ -1450,12 +1527,19 @@ def close_worker_window_and_terminal(
     state: dict, w: dict, ls_data: dict | None = None
 ) -> None:
     """Close a single worker's Herdr pane/tab (never touching caller's) and kill/rm its hc terminal."""
-    if ls_data is None:
-        ls_data = herdr_app_ls()
     caller_tab = state.get("caller_tab")
     caller_pane = state.get("caller_pane")
     caller_tid = state.get("caller_terminal") or os.environ.get("HC_TERMINAL_ID", "").strip() or None
     tid = w.get("tid")
+
+    if state.get("view") == "hidden" and not w.get("pane_id") and not w.get("tab_id"):
+        if tid and (not caller_tid or tid != caller_tid):
+            run_cmd([hc_bin(), "kill", tid])
+            run_cmd([hc_bin(), "rm", tid])
+        return
+
+    if ls_data is None:
+        ls_data = herdr_app_ls()
 
     if ls_data is not None and tid:
         if caller_tid and (not caller_tab or not caller_pane):
@@ -1496,8 +1580,8 @@ def close_worker_window_and_terminal(
 def place_worker_windows(
     state: dict, target_workers: list[dict], is_retry: bool = False
 ) -> None:
-    view = state["view"]
-    if view == "hidden" or not target_workers:
+    view = state.get("view", "hidden")
+    if view == "hidden" or view not in ("split", "tabs") or not target_workers:
         return
 
     ls_data = herdr_app_ls()
@@ -1522,76 +1606,78 @@ def place_worker_windows(
     state["caller_tab"] = caller_loc["tab_id"]
     state["caller_pane"] = caller_loc["pane_id"]
 
-    if view == "split":
-        # Track live panes per column (each column holds at most SPLIT_COLUMN_ROWS panes)
-        # so retrying a worker from column 0 of a 4+4 grid refills column 0 (4+4)
-        # rather than overflowing column 1 into a 5th row (3+5).
-        columns: dict[int, list[str]] = {}
-        fallback_idx = 0
-        for ow in state["workers"]:
-            if (
-                ow not in target_workers
-                and ow.get("pane_id")
-                and pane_exists_in_ls(ls_data, ow["pane_id"])
-            ):
-                col = ow.get("split_col")
-                if not isinstance(col, int) or col < 0:
-                    col = fallback_idx // SPLIT_COLUMN_ROWS
-                fallback_idx += 1
-                columns.setdefault(col, []).append(ow["pane_id"])
-        for w in target_workers:
-            open_col = next(
-                (c for c in sorted(columns) if 0 < len(columns[c]) < SPLIT_COLUMN_ROWS),
-                None,
-            )
-            if open_col is None:
-                col_idx = (max(columns) + 1) if columns else 0
-                anchor = caller_loc["pane_id"]
-                place = "right"
-            else:
-                col_idx = open_col
-                anchor = columns[col_idx][-1]
-                place = "down"
-            herdr_app_do("pane.focus", {"pane": anchor})
-            ok, res = keep_terminal_with_retry(w["tid"], place)
-            if not ok:
-                print(f"[hflow] 警告: 分屏放置 {w['name']} 失败: {res}", file=sys.stderr)
-                continue
-            pane_id = res.get("pane") if isinstance(res, dict) else None
-            if not pane_id:
-                loc = wait_terminal_in_ls(w["tid"])
-                pane_id = loc["pane_id"] if loc else None
-            w["pane_id"] = pane_id
-            w["tab_id"] = caller_loc["tab_id"]
-            if pane_id:
-                w["split_col"] = col_idx
-                herdr_app_do(
-                    "pane.rename", {"pane": pane_id, "name": f"[{w['runner']}] {w['name']}"}
+    prev_status = herdr_app_status()
+    try:
+        if view == "split":
+            # Track live panes per column (each column holds at most SPLIT_COLUMN_ROWS panes)
+            # so retrying a worker from column 0 of a 4+4 grid refills column 0 (4+4)
+            # rather than overflowing column 1 into a 5th row (3+5).
+            columns: dict[int, list[str]] = {}
+            fallback_idx = 0
+            for ow in state["workers"]:
+                if (
+                    ow not in target_workers
+                    and ow.get("pane_id")
+                    and pane_exists_in_ls(ls_data, ow["pane_id"])
+                ):
+                    col = ow.get("split_col")
+                    if not isinstance(col, int) or col < 0:
+                        col = fallback_idx // SPLIT_COLUMN_ROWS
+                    fallback_idx += 1
+                    columns.setdefault(col, []).append(ow["pane_id"])
+            for w in target_workers:
+                open_col = next(
+                    (c for c in sorted(columns) if 0 < len(columns[c]) < SPLIT_COLUMN_ROWS),
+                    None,
                 )
-                columns.setdefault(col_idx, []).append(pane_id)
-        herdr_app_do("pane.focus", {"pane": caller_loc["pane_id"]})
+                if open_col is None:
+                    col_idx = (max(columns) + 1) if columns else 0
+                    anchor = caller_loc["pane_id"]
+                    place = "right"
+                else:
+                    col_idx = open_col
+                    anchor = columns[col_idx][-1]
+                    place = "down"
+                herdr_app_do("pane.focus", {"pane": anchor})
+                ok, res = keep_terminal_with_retry(w["tid"], place)
+                if not ok:
+                    print(f"[hflow] 警告: 分屏放置 {w['name']} 失败: {res}", file=sys.stderr)
+                    continue
+                pane_id = res.get("pane") if isinstance(res, dict) else None
+                if not pane_id:
+                    loc = wait_terminal_in_ls(w["tid"])
+                    pane_id = loc["pane_id"] if loc else None
+                w["pane_id"] = pane_id
+                w["tab_id"] = caller_loc["tab_id"]
+                if pane_id:
+                    w["split_col"] = col_idx
+                    herdr_app_do(
+                        "pane.rename", {"pane": pane_id, "name": f"[{w['runner']}] {w['name']}"}
+                    )
+                    columns.setdefault(col_idx, []).append(pane_id)
 
-    elif view == "tabs":
-        herdr_app_do("tab.select", {"id": caller_loc["tab_id"]})
-        for w in target_workers:
-            ok, res = keep_terminal_with_retry(w["tid"], "tab")
-            if not ok:
-                print(f"[hflow] 警告: Tab 放置 {w['name']} 失败: {res}", file=sys.stderr)
-                continue
-            loc = wait_terminal_in_ls(w["tid"])
-            if loc:
-                w["tab_id"] = loc["tab_id"]
-                w["pane_id"] = loc["pane_id"]
-                herdr_app_do(
-                    "tab.rename", {"id": loc["tab_id"], "name": f"[{w['runner']}] {w['name']}"}
-                )
-        time.sleep(0.1)
-        for w in target_workers:
-            if w.get("tab_id"):
-                herdr_app_do(
-                    "tab.rename", {"id": w["tab_id"], "name": f"[{w['runner']}] {w['name']}"}
-                )
-        herdr_app_do("tab.select", {"id": caller_loc["tab_id"]})
+        elif view == "tabs":
+            herdr_app_do("tab.select", {"id": caller_loc["tab_id"]})
+            for w in target_workers:
+                ok, res = keep_terminal_with_retry(w["tid"], "tab")
+                if not ok:
+                    print(f"[hflow] 警告: Tab 放置 {w['name']} 失败: {res}", file=sys.stderr)
+                    continue
+                loc = wait_terminal_in_ls(w["tid"])
+                if loc:
+                    w["tab_id"] = loc["tab_id"]
+                    w["pane_id"] = loc["pane_id"]
+                    herdr_app_do(
+                        "tab.rename", {"id": loc["tab_id"], "name": f"[{w['runner']}] {w['name']}"}
+                    )
+            time.sleep(0.1)
+            for w in target_workers:
+                if w.get("tab_id"):
+                    herdr_app_do(
+                        "tab.rename", {"id": w["tab_id"], "name": f"[{w['runner']}] {w['name']}"}
+                    )
+    finally:
+        _restore_user_focus(prev_status, caller_loc)
 
 
 def place_windows(state: dict) -> None:
@@ -2618,9 +2704,7 @@ def cmd_spawn(args) -> int:
             parsed = [p.strip() for p in pcsv.split(",") if p.strip()]
             job_by_name[pname]["owned_paths"].extend(parsed)
 
-    view = args.view
-    if view == "auto":
-        view = "split" if len(jobs) <= MAX_AUTO_SPLIT_WORKERS else "tabs"
+    view = contracts.resolve_worker_view(args.view)
 
     if isolation == "worktree":
         for j in jobs:
@@ -2819,7 +2903,10 @@ def cmd_retry(args) -> int:
     if hist_dirty:
         save_mid_pool_history(retry_hist)
 
-    ls_data = herdr_app_ls()
+    needs_ls = state.get("view") != "hidden" or any(
+        w.get("pane_id") or w.get("tab_id") for w, _, _, _, _ in retry_specs
+    )
+    ls_data = herdr_app_ls() if needs_ls else None
     for w, _, _, _, _ in retry_specs:
         close_worker_window_and_terminal(state, w, ls_data=ls_data)
 
@@ -2997,34 +3084,53 @@ def cmd_fix(args) -> int:
 
 
 def close_batch(repo_root: str, bid: str, state: dict) -> None:
-    ls_data = herdr_app_ls()
-    caller_tab = state.get("caller_tab")
-    caller_pane = state.get("caller_pane")
+    view = state.get("view")
+    if view != "hidden":
+        ls_data = herdr_app_ls()
+        caller_tab = state.get("caller_tab")
+        caller_pane = state.get("caller_pane")
 
-    if ls_data is not None:
-        if state["view"] == "tabs":
-            for w in state["workers"]:
-                loc = find_terminal_in_ls(ls_data, w["tid"])
-                tab_id = w.get("tab_id") or (loc["tab_id"] if loc else None)
-                pane_id = w.get("pane_id") or (loc["pane_id"] if loc else None)
-                if tab_id and tab_id != caller_tab:
-                    exists, term_cnt = tab_exists_in_ls(ls_data, tab_id)
-                    if exists:
-                        if term_cnt <= 1:
-                            herdr_app_do("tab.close", {"id": tab_id, "confirmed": True})
-                        elif pane_id and pane_id != caller_pane and pane_exists_in_ls(ls_data, pane_id):
-                            herdr_app_do("pane.close", {"pane": pane_id})
-        elif state["view"] == "split":
-            for w in state["workers"]:
-                loc = find_terminal_in_ls(ls_data, w["tid"])
-                pane_id = w.get("pane_id") or (loc["pane_id"] if loc else None)
-                if pane_id and pane_id != caller_pane and pane_exists_in_ls(ls_data, pane_id):
-                    herdr_app_do("pane.close", {"pane": pane_id})
+        if ls_data is not None:
+            prev_status = herdr_app_status()
+            closed_panes: set[str] = set()
+            closed_tabs: set[str] = set()
+            if view == "tabs":
+                for w in state["workers"]:
+                    loc = find_terminal_in_ls(ls_data, w["tid"])
+                    tab_id = w.get("tab_id") or (loc["tab_id"] if loc else None)
+                    pane_id = w.get("pane_id") or (loc["pane_id"] if loc else None)
+                    if tab_id and tab_id != caller_tab:
+                        exists, term_cnt = tab_exists_in_ls(ls_data, tab_id)
+                        if exists:
+                            if term_cnt <= 1:
+                                herdr_app_do("tab.close", {"id": tab_id, "confirmed": True})
+                                closed_tabs.add(tab_id)
+                                if pane_id:
+                                    closed_panes.add(pane_id)
+                                closed_panes.update(_tab_pane_ids_in_ls(ls_data, tab_id))
+                            elif pane_id and pane_id != caller_pane and pane_exists_in_ls(ls_data, pane_id):
+                                herdr_app_do("pane.close", {"pane": pane_id})
+                                closed_panes.add(pane_id)
+            elif view == "split":
+                for w in state["workers"]:
+                    loc = find_terminal_in_ls(ls_data, w["tid"])
+                    pane_id = w.get("pane_id") or (loc["pane_id"] if loc else None)
+                    if pane_id and pane_id != caller_pane and pane_exists_in_ls(ls_data, pane_id):
+                        herdr_app_do("pane.close", {"pane": pane_id})
+                        closed_panes.add(pane_id)
 
-        if caller_tab:
-            herdr_app_do("tab.select", {"id": caller_tab})
-        if caller_pane:
-            herdr_app_do("pane.focus", {"pane": caller_pane})
+            prev_pane = _extract_status_id(prev_status.get("focused_pane")) if isinstance(prev_status, dict) else ""
+            prev_tab = _extract_status_id(prev_status.get("tab")) if isinstance(prev_status, dict) else ""
+            should_refocus = (
+                prev_status is None
+                or (bool(prev_pane) and prev_pane in closed_panes)
+                or (bool(prev_tab) and prev_tab in closed_tabs)
+            )
+            if should_refocus:
+                if caller_tab:
+                    herdr_app_do("tab.select", {"id": caller_tab})
+                if caller_pane:
+                    herdr_app_do("pane.focus", {"pane": caller_pane})
 
     repo_resolved = Path(repo_root).resolve()
     had_worktrees = False
@@ -3194,9 +3300,9 @@ def register_v1_subcommands(sub, *, include_status: bool = True, include_wait: b
     )
     sp_spawn.add_argument(
         "--view",
-        choices=["auto", "split", "tabs", "hidden"],
+        choices=list(contracts.WORKER_VIEW_OPTIONS),
         default="auto",
-        help="视图模式：auto(<=8分屏, >=9多Tab), split, tabs, hidden",
+        help="视图模式：auto(按本机默认，出厂 hidden 不抢焦点), hidden, split, tabs",
     )
     sp_spawn.add_argument("--copy-dirty", action="store_true", help="worktree 模式下把主工作区草稿改动带入各 worktree")
     sp_spawn.add_argument("--no-auto-trust", action="store_true", help="禁用自动确认目录信任/权限确认弹窗（默认自动授权）")

@@ -16,15 +16,18 @@ import subprocess
 import sys
 from typing import Any
 
-from . import config_ui, graph, model_stack, repo_rules, retro, selftest, ui_verify, v1_driver, viz_tui, viz_web
+from . import config_ui, delivery, graph, model_stack, repo_rules, retro, selftest, ui_verify, v1_driver, viz_tui, viz_web
 from . import prune
 from .comms import EventComms
 from .contracts import (
-    AuditVerdict, BoardTask, CONTROL_PLANE_COMMANDS, EventEmitter, ExecutionSpec,
+    AuditVerdict, BoardTask, CONTROL_PLANE_COMMANDS, DELIVERY_AUTONOMY_MODES,
+    DELIVERY_AUTONOMY_OPTIONS, DELIVERY_SHIP_MODES, DELIVERY_TARGETS, DeliveryPolicy,
+    EventEmitter, ExecutionSpec,
     EXIT_CONFLICT, EXIT_FAILED, EXIT_FORBIDDEN, EXIT_INVALID_INPUT, EXIT_OK, EXIT_TIMEOUT,
     FORMATION_MODES, HFLOW_VERSION, NextCheckpoint, RISK_TIERS, SHORTCUT_MODES, TaskBoard,
     UI_VERIFY_BLOCK_ON, UI_VERIFY_MODES, UI_VERIFY_REVIEW_MODES, UiVerifyPolicy,
-    VERDICT_DECISIONS, VERDICT_KINDS, WORKER_DATA_PLANE_COMMANDS, WorkerIdentity,
+    VERDICT_DECISIONS, VERDICT_KINDS, WORKER_DATA_PLANE_COMMANDS, WORKER_VIEW_MODES,
+    WORKER_VIEW_OPTIONS, WorkerIdentity,
     default_ledger_path, load_user_config, new_id, parse_strict_bool,
 )
 from .executor import HerdrFleetWorkerExecutor
@@ -97,6 +100,18 @@ def _run_options(parser: argparse.ArgumentParser, mode: str | None) -> None:
     for option in ("skip-audit", "protected", "auto-push", "dry-run", "auto-closeout", "allow-same-family"):
         parser.add_argument(f"--{option}", action="store_true")
     parser.add_argument("--no-viz", action="store_true", help="关闭自动发布图快照与后台打开 Herdr Flow 面板")
+    parser.add_argument(
+        "--view", choices=WORKER_VIEW_OPTIONS, default=None,
+        help="子 coding-agent 视图模式：auto(读取本机默认，出厂 hidden 不抢焦点) | hidden | split | tabs",
+    )
+    parser.add_argument(
+        "--delivery", choices=DELIVERY_AUTONOMY_OPTIONS, default=None,
+        help="本次 run 的自主交付级别：auto | manual | judge | strict",
+    )
+    parser.add_argument(
+        "--delivery-target", choices=DELIVERY_TARGETS, default=None,
+        help="本次 run 的落地目标（local_commit … custom_ship）",
+    )
     parser.add_argument("--ui-verify", dest="ui_verify_command", help="单测后界面录像命令；off/auto/always 视作模式")
     parser.add_argument("--ui-verify-mode", choices=UI_VERIFY_MODES, help="覆盖 uiVerify.mode，不传则保留 spec")
     parser.add_argument("--ui-url", help="覆盖 uiVerify 页面地址，不传则保留 spec")
@@ -271,7 +286,20 @@ def _rules_and_config_subparsers(sub) -> None:
     r_init.add_argument("--repo", metavar="PATH")
     r_init.add_argument("--title", default="")
     r_init.add_argument("--force", action="store_true")
-    for parser in (r_list, r_match, r_show, r_check, r_init):
+    r_deliver = rsub.add_parser("init-delivery", help="为仓库写入或更新自主交付规则", allow_abbrev=False)
+    r_deliver.add_argument("pack_id", nargs="?", default="")
+    r_deliver.add_argument("--repo", metavar="PATH")
+    r_deliver.add_argument("--target", choices=DELIVERY_TARGETS, default="pr_auto_merge")
+    r_deliver.add_argument("--autonomy", choices=DELIVERY_AUTONOMY_MODES, default="judge")
+    r_deliver.add_argument("--branch", default="")
+    r_deliver.add_argument("--ship-mode", choices=DELIVERY_SHIP_MODES, default="shell")
+    r_deliver.add_argument("--ship-cmd", action="append", default=[])
+    r_deliver.add_argument("--ship-instructions", default="")
+    r_deliver.add_argument("--post-verify", action="append", default=[])
+    r_deliver.add_argument("--rollback-cmd", default="")
+    r_deliver.add_argument("--title", default="")
+    r_deliver.add_argument("--force", action="store_true")
+    for parser in (r_list, r_match, r_show, r_check, r_init, r_deliver):
         _json_option(parser)
         parser.set_defaults(func=cmd_rules)
 
@@ -328,7 +356,31 @@ def _rules_and_config_subparsers(sub) -> None:
     raw_capture = c_ui_verify.add_mutually_exclusive_group()
     raw_capture.add_argument("--cleanup-raw-capture", dest="cleanup_raw_capture", action="store_const", const=True)
     raw_capture.add_argument("--no-cleanup-raw-capture", dest="cleanup_raw_capture", action="store_const", const=False)
-    for parser in (c_show, c_exec, c_add, c_remove, c_slot, c_del_slot, c_res_slot, c_ui_verify):
+    c_view = csub.add_parser(
+        "set-view", help="设置本机子 coding-agent 默认视图模式（hidden/split/tabs）", allow_abbrev=False,
+    )
+    c_view.add_argument("view", nargs="?", choices=WORKER_VIEW_MODES)
+    c_view.add_argument("--reset", action="store_true")
+    _json_option(c_view)
+    c_delivery = csub.add_parser("set-delivery", help="设置本机自主交付与 Release Judge 默认策略", allow_abbrev=False)
+    c_delivery.add_argument("--autonomy", choices=DELIVERY_AUTONOMY_MODES)
+    c_delivery.add_argument("--default-target", choices=DELIVERY_TARGETS)
+    c_delivery.add_argument("--judge-slot")
+    c_delivery.add_argument("--min-confidence", type=float)
+    c_delivery.add_argument("--max-fix-rounds", type=int)
+    c_delivery.add_argument("--ci-timeout", type=int)
+    c_delivery.add_argument("--reset", action="store_true", help="删除本机 delivery 覆盖，恢复内置默认")
+    c_delivery.set_defaults(dual_for_high_risk=None, notify_inbox=None, notify_on_delivered=None)
+    dual_risk = c_delivery.add_mutually_exclusive_group()
+    dual_risk.add_argument("--dual-high-risk", dest="dual_for_high_risk", action="store_const", const=True)
+    dual_risk.add_argument("--no-dual-high-risk", dest="dual_for_high_risk", action="store_const", const=False)
+    inbox = c_delivery.add_mutually_exclusive_group()
+    inbox.add_argument("--inbox", dest="notify_inbox", action="store_const", const=True)
+    inbox.add_argument("--no-inbox", dest="notify_inbox", action="store_const", const=False)
+    delivered_note = c_delivery.add_mutually_exclusive_group()
+    delivered_note.add_argument("--notify-delivered", dest="notify_on_delivered", action="store_const", const=True)
+    delivered_note.add_argument("--no-notify-delivered", dest="notify_on_delivered", action="store_const", const=False)
+    for parser in (c_show, c_exec, c_add, c_remove, c_slot, c_del_slot, c_res_slot, c_ui_verify, c_delivery):
         _json_option(parser)
     c_ui.set_defaults(json=False)
 
@@ -509,6 +561,21 @@ def build_parser() -> argparse.ArgumentParser:
         closeout.add_argument(f"--{option}", action="store_true")
     _json_option(closeout, events=True)
     closeout.set_defaults(func=cmd_closeout)
+
+    deliver_cmd = sub.add_parser("deliver", help="按 Release Judge 与仓库落地标准自主交付", allow_abbrev=False)
+    for option in ("run", "repo", "work-dir", "branch", "target", "delivery-id"):
+        deliver_cmd.add_argument(f"--{option}")
+    deliver_cmd.add_argument("--autonomy", choices=DELIVERY_AUTONOMY_OPTIONS)
+    deliver_cmd.add_argument("--delivery-target", choices=DELIVERY_TARGETS)
+    deliver_cmd.add_argument("--plan", action="store_true", help="只计划，不改 git 或远端")
+    deliver_cmd.add_argument(
+        "--resume", nargs="?", const="__latest__", default="", metavar="DELIVERY_ID",
+        help="从已有 delivery 记录续跑（可省略 ID 以续跑最新记录）",
+    )
+    deliver_cmd.add_argument("--approve", action="store_true", help="人工已批准，跳过裁判阻断")
+    deliver_cmd.add_argument("--no-inbox", action="store_true", help="本次不发送 Inbox 升级卡片")
+    _json_option(deliver_cmd, events=True)
+    deliver_cmd.set_defaults(func=cmd_deliver, required_run=False)
     _prune_subparser(sub)
     _ui_verify_subparser(sub)
 
@@ -658,6 +725,8 @@ def _run_spec(args: argparse.Namespace) -> ExecutionSpec:
             closeout.setdefault("mode", "manual")
         raw["closeoutPolicy"] = closeout
     _apply_run_ui_flags(raw, args)
+    if getattr(args, "view", None) is not None:
+        raw["view"] = args.view
 
     repo = Path(raw.get("repoPath", raw.get("repo_path", "."))).expanduser().resolve()
     raw["repoPath"] = str(repo)
@@ -666,8 +735,33 @@ def _run_spec(args: argparse.Namespace) -> ExecutionSpec:
         raw.setdefault("taskId", new_id("cli"))
         raw.setdefault("title", (supplied_prompt or "").splitlines()[0] if supplied_prompt else "CLI Execution Task")
     spec = ExecutionSpec.from_dict(raw, strict_formation=not args.spec_file)
+    spec = replace(spec, delivery=_overlay_delivery(
+        spec.delivery,
+        autonomy=getattr(args, "delivery", None),
+        target=getattr(args, "delivery_target", None),
+    ))
     spec, _ = repo_rules.enrich_execution_spec(spec)
     return spec
+
+
+def _spec_from_args(args: argparse.Namespace) -> ExecutionSpec:
+    return _run_spec(args)
+
+
+def _overlay_delivery(policy: DeliveryPolicy, **updates: Any) -> DeliveryPolicy:
+    """Merge explicit CLI delivery fields onto a policy without dropping other explicit fields."""
+    present = {key: value for key, value in updates.items() if value is not None}
+    if not present:
+        return policy
+    data: dict[str, Any] = {}
+    raw = policy.to_dict()
+    for key in policy.explicit_fields():
+        if key in raw:
+            data[key] = raw[key]
+    if policy.source_pack and "source_pack" not in data:
+        data["source_pack"] = policy.source_pack
+    data.update(present)
+    return DeliveryPolicy.from_dict(data)
 
 
 def cmd_run(args: argparse.Namespace) -> int:
@@ -695,7 +789,7 @@ def cmd_run(args: argparse.Namespace) -> int:
         resources = ResourceManager(ledger, auto_adapt=True)
         nodes = probe_fleet(include_local=True) if spec.fleet.target_host != "local" else []
         services = dict(ledger=ledger, comms=comms, memory=memory, resources=resources, fleet_nodes=nodes)
-        executor = HerdrFleetWorkerExecutor(spec, **services)
+        executor = HerdrFleetWorkerExecutor(spec, view=spec.view, **services)
         orchestrator = FormationOrchestrator(
             spec, executor, emitter=emitter, no_viz=bool(getattr(args, "no_viz", False)), **services,
         )
@@ -1498,6 +1592,88 @@ def cmd_closeout(args: argparse.Namespace) -> int:
     return EXIT_OK if result.ok else EXIT_FAILED
 
 
+def _format_delivery_result(result: Any) -> str:
+    if result.status in ("needs_human", "aborted", "failed"):
+        return delivery.format_escalation_report(result)
+    lines = [f"DELIVERY [{result.status}] {result.summary}"]
+    if result.pr_url:
+        lines.append(result.pr_url)
+    if result.rule_onboarding_hint:
+        lines.append(result.rule_onboarding_hint)
+    return "\n".join(lines)
+
+
+def cmd_deliver(args: argparse.Namespace) -> int:
+    emitter = EventEmitter(json_mode=args.json_events, run_id=args.run or "")
+    work_dir, branch, target_branch = args.work_dir, args.branch, args.target
+    ledger: Ledger | None = None
+    run: dict | None = None
+    options: dict[str, Any] = {}
+    resume_arg = str(args.resume or "").strip()
+    resume_id = str(args.delivery_id or "").strip()
+    if not resume_id and resume_arg and resume_arg != "__latest__":
+        resume_id = resume_arg
+    if args.run:
+        ledger, run, _ = _run_context(args)
+        spec = ExecutionSpec.from_dict(run["spec"])
+        summary = run.get("summary") or {}
+        attempts = ledger.list_attempts(args.run)
+        work_dir = work_dir or summary.get("work_dir")
+        branch = branch or summary.get("work_branch") or summary.get("branch")
+        if not target_branch:
+            target_branch = spec.target_branch or (run["target_ref"] if run.get("target_ref") != "HEAD" else None)
+        if isinstance(target_branch, str):
+            target_branch = target_branch.removeprefix("refs/heads/")
+        if branch and not work_dir:
+            work_dir = next((attempt["work_dir"] for attempt in reversed(attempts)
+                             if attempt["branch"] == branch and attempt["work_dir"]), None)
+        cleanup_fn = _build_run_cleanup_fn(
+            attempts, repo_path=args.repo or spec.repo_path, main_work_dir=work_dir,
+        )
+        if cleanup_fn is not None:
+            options["cleanup_terminals_fn"] = cleanup_fn
+        options["cleanup_ui_fn"] = _run_ui_cleanup(ledger, args.run)
+        options.update(
+            ledger=ledger, comms=EventComms(ledger, emitter), run_id=args.run,
+            subject_sha=str(summary.get("verified_sha") or summary.get("subject_sha") or ""),
+        )
+        if resume_arg and not resume_id:
+            latest = ledger.latest_delivery_for_run(str(args.run))
+            if latest and latest.get("delivery_id"):
+                resume_id = str(latest["delivery_id"])
+    else:
+        ledger = Ledger()
+        options["ledger"] = ledger
+        spec = ExecutionSpec.from_dict({
+            "version": "3.0", "repoPath": args.repo or ".",
+            "taskId": new_id("deliver"), "title": "Autonomous delivery",
+            "project": Path(args.repo or ".").resolve().name,
+        })
+    spec = replace(spec, delivery=_overlay_delivery(
+        spec.delivery,
+        autonomy=args.autonomy,
+        target=args.delivery_target,
+        target_branch=args.target or None,
+        notify_inbox=False if args.no_inbox else None,
+    ))
+    ui_gate = _closeout_ui_gate(args, spec, ledger, run)
+    result = delivery.deliver_run(
+        spec, repo_path=args.repo or spec.repo_path, work_dir=work_dir, work_branch=branch,
+        target_branch=target_branch, plan_only=bool(args.plan), approve=bool(args.approve),
+        resume_delivery_id=resume_id, emitter=emitter, ui_gate=ui_gate, **options,
+    )
+    if ledger is not None and args.run:
+        if result.status == "delivered" and result.ok:
+            ledger.update_run_status(str(args.run), "completed")
+        elif result.status == "needs_human":
+            ledger.update_run_status(str(args.run), "blocked")
+    if not args.json_events:
+        _output(args, result.to_dict(), _format_delivery_result(result))
+    elif args.json:
+        emitter.emit("result", **result.to_dict())
+    return EXIT_OK if result.ok else EXIT_FAILED
+
+
 def cmd_nodes(args: argparse.Namespace) -> int:
     nodes = probe_fleet(include_local=True)
     _output(args, {"nodes": [node.to_dict() for node in nodes]}, "\n".join(
@@ -1795,6 +1971,25 @@ def cmd_rules(args: argparse.Namespace) -> int:
         result = repo_rules.init_rule_pack(args.pack_id, repo_path=repo, title=args.title, force=args.force)
         _output(args, result, f"Created rule pack {result['pack_id']} at {result['path']}")
         return EXIT_OK
+    if action == "init-delivery":
+        pack_id = str(args.pack_id or "").strip()
+        repo = str(Path(args.repo).expanduser().resolve()) if args.repo else None
+        if not pack_id:
+            if repo is None:
+                raise ValueError("请指定 pack_id 或 --repo")
+            names = repo_rules.resolve_repo_identity(repo).repo_names
+            pack_id = str(names[0]).strip() if names else ""
+            if not pack_id:
+                raise ValueError("无法从 --repo 推断 pack_id，请显式指定")
+        result = repo_rules.init_delivery_rule(
+            pack_id, repo_path=repo, target=args.target, autonomy=args.autonomy,
+            target_branch=str(args.branch or ""), ship_mode=args.ship_mode,
+            ship_steps=list(args.ship_cmd or []), ship_instructions=str(args.ship_instructions or ""),
+            post_ship_verify=list(args.post_verify or []), rollback_command=str(args.rollback_cmd or ""),
+            title=str(args.title or ""), force=bool(args.force),
+        )
+        _output(args, result, f"Delivery rule {result['pack_id']} at {result['path']}")
+        return EXIT_OK
     raise ValueError(f"未知 rules 子命令: {action}")
 
 
@@ -1831,6 +2026,20 @@ def _format_config_state(state: dict[str, Any]) -> str:
         f"[UI verify] mode={ui.get('mode', 'auto')} reviewer={reviewer} "
         f"review={ui.get('review_mode', 'auto')} max={ui.get('max_duration_secs', 20)}s "
         f"block_on={ui.get('block_on', 'p0')}"
+    )
+    wv = state.get("worker_view") or {}
+    view_line = f"[Worker view] default_view={wv.get('default_view', 'hidden')}"
+    if wv.get("env_override"):
+        view_line += f" (env override: {wv['env_override']})"
+    lines.append(view_line)
+    delivery_state = state.get("delivery") or {}
+    lines.append(
+        f"[Delivery] autonomy={delivery_state.get('autonomy', 'manual')} "
+        f"default_target={delivery_state.get('default_target', 'pr_auto_merge')} "
+        f"judge_slot={delivery_state.get('judge_slot', 'high')} "
+        f"dual_high_risk={delivery_state.get('dual_for_high_risk', True)} "
+        f"min_confidence={delivery_state.get('min_confidence', 0.8)} "
+        f"inbox={delivery_state.get('notify_inbox', True)}"
     )
     return "\n".join(lines)
 
@@ -1894,6 +2103,46 @@ def cmd_config(args: argparse.Namespace) -> int:
             )
         reply = config_ui.apply_config_mutation("set_ui_verify", provided)
         _output(args, reply, "Saved set_ui_verify")
+        return EXIT_OK
+    elif action == "set-view":
+        if args.reset and args.view:
+            raise ValueError("--reset 不能与视图模式同时使用")
+        if args.reset:
+            reply = config_ui.apply_config_mutation("reset_worker_view", {})
+            _output(args, reply, "Saved reset_worker_view")
+            return EXIT_OK
+        if not args.view:
+            raise ValueError("请指定视图模式 hidden、split、tabs，或使用 --reset")
+        reply = config_ui.apply_config_mutation("set_worker_view", {"default_view": args.view})
+        _output(args, reply, "Saved set_worker_view")
+        return EXIT_OK
+    elif action == "set-delivery":
+        provided = {
+            key: value for key, value in {
+                "autonomy": args.autonomy,
+                "default_target": args.default_target,
+                "judge_slot": args.judge_slot,
+                "min_confidence": args.min_confidence,
+                "max_fix_rounds": args.max_fix_rounds,
+                "ci_timeout_secs": args.ci_timeout,
+                "dual_for_high_risk": args.dual_for_high_risk,
+                "notify_inbox": args.notify_inbox,
+                "notify_on_delivered": args.notify_on_delivered,
+            }.items() if value is not None
+        }
+        if args.reset and provided:
+            raise ValueError("--reset 不能与其它 delivery 选项同时使用")
+        if args.reset:
+            reply = config_ui.apply_config_mutation("reset_delivery", {})
+            _output(args, reply, "Saved reset_delivery")
+            return EXIT_OK
+        if not provided:
+            raise ValueError(
+                "请指定 --autonomy、--default-target、--judge-slot、--min-confidence、"
+                "--max-fix-rounds、--ci-timeout、--dual-high-risk、--inbox、--notify-delivered 或 --reset"
+            )
+        reply = config_ui.apply_config_mutation("set_delivery", provided)
+        _output(args, reply, "Saved set_delivery")
         return EXIT_OK
     else:
         raise ValueError(f"未知 config 子命令: {action}")

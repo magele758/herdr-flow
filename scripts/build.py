@@ -32,6 +32,7 @@ MODULES = (
     "qa_closeout",
     "ui_review",
     "ui_verify",
+    "delivery",
     "prune",
     "graph",
     "viz_auto",
@@ -135,6 +136,18 @@ def make_bundle() -> tuple[bytes, dict, int]:
     }
     bundle = f"{SHEBANG}HFLOW_BUILD_MANIFEST = {manifest!r}\n{body}"
     return bundle.encode("utf-8"), manifest, constants["EXIT_FORBIDDEN"]
+
+
+PRIMARY_MOD = "hflow-graph"
+
+
+def bundled_mods() -> list[Path]:
+    """Bundled Herdr Mods (dirs with mod.json); hflow-graph first, rest sorted."""
+    root = ROOT / "mods"
+    if not root.is_dir():
+        return []
+    found = sorted(p for p in root.iterdir() if (p / "mod.json").is_file())
+    return sorted(found, key=lambda p: (p.name != PRIMARY_MOD, p.name))
 
 
 def destination(value: Path) -> Path:
@@ -365,18 +378,37 @@ def main() -> int:
 
         mod_path = None
         mod_checked = False
-        mod_source = ROOT / "mods" / "hflow-graph"
-        if args.install and not args.no_install_mod and mod_source.is_dir():
-            app_home = Path(os.environ.get("HERDR_APP_HOME") or "~/.config/herdr-app")
-            mod_path = destination(args.mod_dest or app_home / "mods" / "hflow-graph")
-            for path in {*destinations, mod_source.resolve()}:
-                if path.is_relative_to(mod_path) or mod_path.is_relative_to(path):
-                    raise ValueError(f"overlapping output and Mod install paths: {mod_path} and {path}")
+        mod_plan: list[tuple[Path, Path]] = []
+        if args.install and not args.no_install_mod:
+            if args.mod_dest:
+                # Backward compatible: an explicit --mod-dest receives only the primary hflow-graph Mod.
+                primary = ROOT / "mods" / PRIMARY_MOD
+                if primary.is_dir():
+                    mod_plan = [(primary, destination(args.mod_dest))]
+            else:
+                app_home = Path(os.environ.get("HERDR_APP_HOME") or "~/.config/herdr-app")
+                mod_plan = [
+                    (source, destination(app_home / "mods" / source.name)) for source in bundled_mods()
+                ]
+            for source, target in mod_plan:
+                for path in {*destinations, source.resolve()}:
+                    if path.is_relative_to(target) or target.is_relative_to(path):
+                        raise ValueError(f"overlapping output and Mod install paths: {target} and {path}")
+            for index, (_, target) in enumerate(mod_plan):
+                for _, other in mod_plan[index + 1:]:
+                    if target == other:
+                        raise ValueError(f"overlapping Mod install paths: {target}")
+            if mod_plan:
+                mod_path = mod_plan[0][1]
 
         bundle, manifest, forbidden_exit = make_bundle()
         with ExitStack() as stack:
-            if mod_path is not None:
-                staged_mod, mod_checked = stack.enter_context(stage_mod(mod_source, mod_path))
+            staged_mods = []
+            for source, target in mod_plan:
+                staged_mod, checked = stack.enter_context(stage_mod(source, target))
+                staged_mods.append((staged_mod, target))
+                if target == mod_path:
+                    mod_checked = checked
             with stage_file(out, bundle, 0o755) as staged:
                 if args.verify:
                     verify_bundle(staged, manifest["version"], forbidden_exit)
@@ -392,8 +424,8 @@ def main() -> int:
             for path, contents in documents:
                 with stage_file(path, contents, 0o644) as staged:
                     os.replace(staged, path)
-            if mod_path is not None:
-                install_mod(staged_mod, mod_path)
+            for staged_mod, target in staged_mods:
+                install_mod(staged_mod, target)
 
         user_cfg = load_hflow_user_config() if (install_bin and args.verify) else {}
         should_sync = bool(
@@ -424,14 +456,15 @@ def main() -> int:
             "mod_installed": mod_path is not None,
             "mod_path": str(mod_path) if mod_path else None,
             "mod_checked": mod_checked,
+            "mods_installed": [str(target) for _, target in mod_plan],
             "sync_nodes": sync_summary,
         }))
     else:
         print(f"Built hflow {manifest['version']} at {out}")
         if install_bin:
             print(f"Installed hflow {manifest['version']} at {install_bin}")
-        if mod_path:
-            print(f"Installed Herdr Flow Mod at {mod_path}")
+        for _, target in mod_plan:
+            print(f"Installed Herdr Flow Mod at {target}")
         if sync_summary is not None:
             synced = ", ".join(sync_summary["synced"]) or "(none)"
             offline = ", ".join(sync_summary["offline"]) or "(none)"

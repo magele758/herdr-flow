@@ -277,6 +277,10 @@ function terminalAddress(data) {
   return address;
 }
 
+function isLiveTerminal(terminal) {
+  return terminal?.state === "live" || terminal?.state === "running";
+}
+
 function localCwd() {
   const space = spaces().find(candidate => candidate.active);
   const target = focused();
@@ -455,7 +459,7 @@ export default class HflowGraph extends View {
   jump(data, cx) {
     if (checking()) return;
     const address = terminalAddress(data);
-    const terminal = address && terminals().find(candidate => candidate.address === address && candidate.state === "running");
+    const terminal = address && terminals().find(candidate => candidate.address === address && isLiveTerminal(candidate));
     if (terminal) {
       const pane = panes().find(candidate => candidate.terminal === terminal.address && candidate.pane);
       if (pane) run("pane.focus", { pane: pane.pane });
@@ -475,7 +479,10 @@ export default class HflowGraph extends View {
         .child(text(t, `● ${this.sync}`, 11, t[this.sync === "LIVE" ? "done" : this.sync === "STALE" ? "blocked" : "accent"]))
         .child(div().flex_1())
         .child(button(t, "refresh", "刷新", (_event, cx) => this.reload(cx, { manual: true })))
-        .child(button(t, "follow", this.follow ? "✓ 跟随最新" : "跟随最新", (_event, cx) => this.toggleFollow(cx), this.follow)));
+        .child(button(t, "follow", this.follow ? "✓ 跟随最新" : "跟随最新", (_event, cx) => this.toggleFollow(cx), this.follow))
+        .child(button(t, "workers-panel", "隐藏面板", () => {
+          if (!checking()) run("mod.open", { name: "hflow-workers" });
+        })));
     if (graph.waves.length > 1) {
       const strip = h_flex().id("waves").w_full().overflow_x_scroll().gap(5).items_center();
       const waveNumbers = new Map(graph.waves.map((wave, index) => [wave.id, index + 1]));
@@ -648,7 +655,7 @@ export default class HflowGraph extends View {
     const selected = graph.nodes.find(node => node.id === this.selected) ?? graph.nodes[0];
     const mode = modeOf(graph.root);
     const layout = this.geometry(mode, graph);
-    const liveTerminals = new Set(checking() ? [] : terminals().filter(terminal => terminal.state === "running").map(terminal => terminal.address));
+    const liveTerminals = new Set(checking() ? [] : terminals().filter(isLiveTerminal).map(terminal => terminal.address));
     const card = node => this.card(t, node, this.nodeData(node, graph), selected.id, liveTerminals);
     const data = this.nodeData(selected, graph);
     if (this.narrow) return root.child(this.timeline(t, mode, graph, layout, card, selected, data));

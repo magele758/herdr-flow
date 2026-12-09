@@ -1503,6 +1503,9 @@ def _probe_hc(
         )
 
 
+_HERDR_BUNDLED_MODS = ("hflow-graph", "hflow-workers")
+
+
 def _probe_herdr_app(
     bin_path: str | None,
     *,
@@ -1541,17 +1544,20 @@ def _probe_herdr_app(
             )
         ver = _extract_version_line(ver_proc)
         mod_note = ""
-        # Optional herdr-app check on installed or repo hflow-graph mod
+        # Optional herdr-app check on each bundled Mod (installed copy preferred, else repo copy)
         app_home = Path(os.environ.get("HERDR_APP_HOME") or "~/.config/herdr-app").expanduser()
-        mod_candidates = [app_home / "mods" / "hflow-graph"]
         try:
-            repo_mod = Path(__file__).resolve().parents[2] / "mods" / "hflow-graph"
-            if repo_mod.is_dir():
-                mod_candidates.append(repo_mod)
+            repo_mods = Path(__file__).resolve().parents[2] / "mods"
         except Exception:
-            pass
-        for mod_dir in mod_candidates:
-            if mod_dir.is_dir() and (mod_dir / "mod.json").is_file():
+            repo_mods = None
+        checked_mods: list[str] = []
+        for mod_name in _HERDR_BUNDLED_MODS:
+            candidates = [app_home / "mods" / mod_name]
+            if repo_mods is not None:
+                candidates.append(repo_mods / mod_name)
+            for mod_dir in candidates:
+                if not (mod_dir.is_dir() and (mod_dir / "mod.json").is_file()):
+                    continue
                 chk_proc = run_cmd(
                     [bin_path, "check", str(mod_dir)],
                     stdout=subprocess.PIPE,
@@ -1567,11 +1573,13 @@ def _probe_herdr_app(
                         tier="l2",
                         status="WARN",
                         duration_ms=dur,
-                        summary=f"herdr-app {ver} ok, but 'herdr-app check' failed on hflow-graph mod",
+                        summary=f"herdr-app {ver} ok, but 'herdr-app check' failed on {mod_name} mod",
                         detail=_combined_text(chk_proc)[:300],
                     )
-                mod_note = ", hflow-graph mod check OK"
+                checked_mods.append(mod_name)
                 break
+        if checked_mods:
+            mod_note = f", {' & '.join(checked_mods)} mod check OK"
         dur = int((time.monotonic() - started) * 1000)
         ver_label = ver if ver.lower().startswith("herdr") else (f"herdr-app {ver}" if ver else "herdr-app")
         return CheckResult(

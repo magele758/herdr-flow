@@ -13,7 +13,7 @@ from unittest.mock import Mock, patch
 
 from hflow import cli, model_stack, selftest
 from hflow.contracts import (
-    AuditVerdict, CloseoutResult, CONTROL_PLANE_COMMANDS, ExecutionSpec, EXIT_COMPAT_ERROR,
+    AuditVerdict, CloseoutResult, CONTROL_PLANE_COMMANDS, DeliveryResult, ExecutionSpec, EXIT_COMPAT_ERROR,
     EXIT_CONFLICT, EXIT_FAILED, EXIT_FORBIDDEN, EXIT_INVALID_INPUT, EXIT_OK, EXIT_TIMEOUT, FleetNode,
     HFLOW_VERSION, SHORTCUT_MODES, WorkerIdentity,
 )
@@ -344,6 +344,60 @@ class CliTests(unittest.TestCase):
             with self.subTest(args=args):
                 self.assertEqual(self.call(*args, worker=True)[0], EXIT_FORBIDDEN)
 
+    def test_view_flag_on_run_decompose_and_race(self):
+        cases = (("run", "hidden"), ("decompose", "split"), ("race", "tabs"), ("run", "auto"))
+        for mode, view in cases:
+            with self.subTest(mode=mode, view=view), patch.object(cli, "FormationOrchestrator") as formation, \
+                    patch.object(cli, "probe_fleet", return_value=[]):
+                formation.return_value.execute.return_value = {"ok": True}
+                prompt = ("--prompt", "做功能") if mode == "run" else ("做功能",)
+                self.invoke(mode, *prompt, "--repo", str(self.workspace), "--view", view, "--host", "local")
+                spec, executor = formation.call_args.args
+                self.assertEqual(spec.formation, "auto" if mode == "run" else mode)
+                self.assertEqual(spec.view, view)
+                self.assertEqual(executor.view, view)
+        with patch.object(cli, "FormationOrchestrator") as formation, patch.object(cli, "probe_fleet", return_value=[]):
+            formation.return_value.execute.return_value = {"ok": True}
+            self.invoke("run", "--prompt", "做功能", "--repo", str(self.workspace), "--host", "local")
+            spec, executor = formation.call_args.args
+            self.assertEqual((spec.view, executor.view), ("auto", "auto"))
+        self.assertEqual(self.call("run", "--prompt", "做功能", "--view", "focus")[0], 2)
+        self.assertEqual(self.call("decompose", "--view", "grid")[0], 2)
+
+    def test_config_set_view_show_and_reset(self):
+        home = self.rules_home()
+        code, out, err = self.call("config", "show")
+        self.assertEqual(code, EXIT_OK, err)
+        self.assertIn("[Worker view] default_view=hidden", out)
+        self.assertNotIn("env override", out)
+        for view in ("hidden", "split", "tabs"):
+            state = self.invoke("config", "set-view", view)["state"]["worker_view"]
+            self.assertEqual((state["default_view"], state["configured"], state["options"]),
+                             (view, view, ["hidden", "split", "tabs"]))
+            saved = json.loads((home / "config.json").read_text(encoding="utf-8"))
+            self.assertEqual(saved["default_view"], view)
+            self.assertNotIn("worker_view", saved)
+        self.assertEqual(self.call("config", "set-view", "split", "--reset")[0], EXIT_INVALID_INPUT)
+        self.assertEqual(self.call("config", "set-view")[0], EXIT_INVALID_INPUT)
+        self.assertEqual(self.call("config", "set-view", "auto")[0], 2)
+        self.assertEqual(self.call("config", "set-view", "focus")[0], 2)
+        code, out, err = self.call("config", "show")
+        self.assertIn("[Worker view] default_view=tabs", out)
+        self.invoke("config", "set-view", "--reset")
+        saved = json.loads((home / "config.json").read_text(encoding="utf-8"))
+        self.assertNotIn("default_view", saved)
+        self.assertNotIn("worker_view", saved)
+        shown = self.invoke("config", "show")["worker_view"]
+        self.assertEqual((shown["default_view"], shown["configured"], shown["env_override"]), ("hidden", "", ""))
+        with patch.dict(os.environ, {"HFLOW_VIEW": "split"}):
+            code, out, err = self.call("config", "show")
+            self.assertEqual(code, EXIT_OK, err)
+            self.assertIn("[Worker view] default_view=split (env override: split)", out)
+            self.assertEqual(self.invoke("config", "show")["worker_view"]["env_override"], "split")
+        with patch.dict(os.environ, {"HFLOW_VIEW": "nope"}):
+            noisy = self.invoke("config", "show")["worker_view"]
+            self.assertEqual((noisy["default_view"], noisy["env_override"]), ("hidden", ""))
+
     def test_v1_commands_dispatch_with_compatible_arguments(self):
         cases = [
             ("spawn", ("--batch", "b", "-j", "worker", "codex", "prompt.md"), "job", [["worker", "codex", "prompt.md"]]),
@@ -627,6 +681,172 @@ class CliTests(unittest.TestCase):
                     self.assertEqual(code, EXIT_FORBIDDEN)
                     self.assertEqual(out, "")
                     self.assertIn("HFLOW_WORKER=1", err)
+
+    def test_delivery_flags_merge_into_run_spec(self):
+        spec_file = self.json_file("delivery-spec.json", {
+            "version": "3.0", "repoPath": str(self.workspace), "taskId": "opc", "project": "p",
+            "description": "existing",
+            "delivery": {"autonomy": "manual", "ship_steps": ["echo ship"], "min_confidence": 0.5},
+        })
+        with patch.object(cli, "FormationOrchestrator") as formation:
+            formation.return_value.execute.return_value = {"ok": True}
+            self.invoke("run", "--spec-file", spec_file, "--host", "local")
+            untouched = formation.call_args.args[0]
+            self.assertEqual(untouched.delivery.autonomy, "manual")
+            self.assertEqual(untouched.delivery.target, "")
+            self.assertEqual(untouched.delivery.ship_steps, ["echo ship"])
+            self.assertEqual(untouched.delivery.min_confidence, 0.5)
+            self.invoke(
+                "race", "--spec-file", spec_file, "--delivery", "judge", "--delivery-target", "local_merge",
+                "--host", "local",
+            )
+            spec = formation.call_args.args[0]
+        self.assertEqual(spec.formation, "race")
+        self.assertEqual(spec.delivery.autonomy, "judge")
+        self.assertEqual(spec.delivery.target, "local_merge")
+        self.assertEqual(spec.delivery.ship_steps, ["echo ship"])
+        self.assertEqual(spec.delivery.min_confidence, 0.5)
+        self.assertTrue({"autonomy", "target", "ship_steps", "min_confidence"} <= spec.delivery.explicit_fields())
+        self.assertEqual(self.call("audit", "--delivery", "sometimes")[0], 2)
+        self.assertEqual(self.call("pair", "协作", "--delivery-target", "prod")[0], 2)
+
+    def test_deliver_run_status_output_and_worker_block(self):
+        delivered = DeliveryResult(
+            delivery_id="dlv-1", run_id="run-1", status="delivered", ok=True, summary="landed",
+            pr_url="https://example.com/pull/1", rule_onboarding_hint="save with hflow rules init-delivery",
+        )
+        with patch.object(cli.delivery, "deliver_run", return_value=delivered) as run:
+            data = self.invoke(
+                "deliver", "--run", "run-1", "--repo", str(self.workspace), "--work-dir", str(self.workspace),
+                "--branch", "topic", "--target", "main", "--autonomy", "judge", "--delivery-target", "open_pr",
+                "--plan", "--approve", "--resume", "--delivery-id", "dlv-9", "--no-inbox",
+            )
+            spec = run.call_args.args[0]
+            kwargs = run.call_args.kwargs
+            code, out, err = self.call("deliver", "--run", "run-1")
+        self.assertEqual(code, EXIT_OK, err)
+        self.assertIn("DELIVERY [delivered] landed", out)
+        self.assertIn("https://example.com/pull/1", out)
+        self.assertIn("hflow rules init-delivery", out)
+        self.assertEqual((data["status"], data["ok"], data["pr_url"]), ("delivered", True, "https://example.com/pull/1"))
+        self.assertEqual(self.ledger.get_run("run-1")["status"], "completed")
+        self.assertEqual(spec.delivery.autonomy, "judge")
+        self.assertEqual(spec.delivery.target, "open_pr")
+        self.assertEqual(spec.delivery.target_branch, "main")
+        self.assertIs(spec.delivery.notify_inbox, False)
+        self.assertEqual(kwargs["repo_path"], str(self.workspace))
+        self.assertEqual(kwargs["work_dir"], str(self.workspace))
+        self.assertEqual(kwargs["work_branch"], "topic")
+        self.assertEqual(kwargs["target_branch"], "main")
+        self.assertTrue(kwargs["plan_only"])
+        self.assertTrue(kwargs["approve"])
+        self.assertEqual(kwargs["resume_delivery_id"], "dlv-9")
+
+        needs = DeliveryResult(delivery_id="dlv-2", run_id="run-1", status="needs_human", ok=False, summary="ask")
+        with patch.object(cli.delivery, "deliver_run", return_value=needs), \
+                patch.object(cli.delivery, "format_escalation_report", return_value="ESCALATION REPORT") as report:
+            code, out, err = self.call("deliver", "--run", "run-1")
+        self.assertEqual(code, EXIT_FAILED, err)
+        self.assertIn("ESCALATION REPORT", out)
+        report.assert_called_once()
+        self.assertEqual(self.ledger.get_run("run-1")["status"], "blocked")
+
+        self.ledger.upsert_delivery(DeliveryResult(delivery_id="dlv-old", run_id="run-1", status="needs_human"))
+        with patch.object(cli.delivery, "deliver_run", return_value=delivered) as resumed:
+            self.invoke("deliver", "--run", "run-1", "--resume")
+        self.assertEqual(resumed.call_args.kwargs["resume_delivery_id"], "dlv-old")
+
+        with patch.object(cli.delivery, "deliver_run", return_value=delivered) as resumed_id:
+            self.invoke("deliver", "--repo", str(self.workspace), "--resume", "dlv-explicit", "--approve")
+        self.assertEqual(resumed_id.call_args.kwargs["resume_delivery_id"], "dlv-explicit")
+        self.assertTrue(resumed_id.call_args.kwargs["approve"])
+        self.assertIsNotNone(resumed_id.call_args.kwargs["ledger"])
+
+        with patch.object(cli.delivery, "deliver_run") as blocked:
+            code, out, err = self.call("deliver", "--run", "run-1", worker=True)
+        self.assertEqual(code, EXIT_FORBIDDEN)
+        self.assertEqual(out, "")
+        self.assertIn("HFLOW_WORKER=1", err)
+        blocked.assert_not_called()
+
+    def test_config_set_delivery_show_and_reset(self):
+        home = self.rules_home()
+        state = self.invoke(
+            "config", "set-delivery", "--autonomy", "judge", "--default-target", "open_pr",
+            "--judge-slot", "high", "--min-confidence", "0.5", "--max-fix-rounds", "3",
+            "--ci-timeout", "120", "--no-dual-high-risk", "--no-inbox", "--notify-delivered",
+        )["state"]["delivery"]
+        self.assertEqual(state["autonomy"], "judge")
+        self.assertEqual(state["default_target"], "open_pr")
+        self.assertEqual(state["judge_slot"], "high")
+        self.assertEqual(state["min_confidence"], 0.5)
+        self.assertEqual((state["max_fix_rounds"], state["ci_timeout_secs"]), (3, 120))
+        self.assertFalse(state["dual_for_high_risk"])
+        self.assertFalse(state["notify_inbox"])
+        self.assertTrue(state["notify_on_delivered"])
+        saved = json.loads((home / "config.json").read_text(encoding="utf-8"))
+        self.assertEqual(saved["delivery"]["autonomy"], "judge")
+        code, out, err = self.call("config", "show")
+        self.assertEqual(code, EXIT_OK, err)
+        self.assertIn(
+            "[Delivery] autonomy=judge default_target=open_pr judge_slot=high "
+            "dual_high_risk=False min_confidence=0.5 inbox=False",
+            out,
+        )
+        self.invoke("config", "set-delivery", "--max-fix-rounds", "4")
+        shown = self.invoke("config", "show")["delivery"]
+        self.assertEqual((shown["autonomy"], shown["max_fix_rounds"]), ("judge", 4))
+        self.assertEqual(self.call("config", "set-delivery", "--reset", "--autonomy", "manual")[0], EXIT_INVALID_INPUT)
+        self.assertEqual(self.call("config", "set-delivery")[0], EXIT_INVALID_INPUT)
+        self.assertEqual(self.call("config", "set-delivery", "--autonomy", "auto")[0], 2)
+        self.assertEqual(self.call("config", "set-delivery", "--min-confidence", "2")[0], EXIT_INVALID_INPUT)
+        self.assertEqual(self.call("config", "set-delivery", "--ci-timeout", "10")[0], EXIT_INVALID_INPUT)
+        self.assertEqual(self.call("config", "set-delivery", "--max-fix-rounds", "11")[0], EXIT_INVALID_INPUT)
+        self.assertEqual(self.call("config", "set-delivery", "--judge-slot", "not-a-slot")[0], EXIT_INVALID_INPUT)
+        self.invoke("config", "set-delivery", "--reset")
+        saved = json.loads((home / "config.json").read_text(encoding="utf-8"))
+        self.assertNotIn("delivery", saved)
+        code, out, err = self.call("config", "show")
+        self.assertIn(
+            "[Delivery] autonomy=manual default_target=pr_auto_merge judge_slot=high "
+            "dual_high_risk=True min_confidence=0.8 inbox=True",
+            out,
+        )
+
+    def test_rules_init_delivery(self):
+        home = self.rules_home()
+        created = self.invoke(
+            "rules", "init-delivery", "--repo", str(self.workspace), "--target", "push_branch",
+            "--autonomy", "strict", "--branch", "release", "--ship-mode", "shell",
+            "--ship-cmd", "echo ship", "--ship-instructions", "land it",
+            "--post-verify", "echo ok", "--rollback-cmd", "echo back", "--title", "Repo delivery",
+        )
+        self.assertEqual(created["pack_id"], "repo")
+        self.assertFalse(created["updated"])
+        self.assertEqual(created["delivery"]["target"], "push_branch")
+        self.assertEqual(created["delivery"]["autonomy"], "strict")
+        self.assertEqual(created["delivery"]["target_branch"], "release")
+        self.assertEqual(created["delivery"]["ship_steps"], ["echo ship"])
+        rule_path = home / "rules" / "repo" / "rule.json"
+        saved = json.loads(rule_path.read_text(encoding="utf-8"))
+        saved["constraints"] = ["keep api"]
+        rule_path.write_text(json.dumps(saved), encoding="utf-8")
+        updated = self.invoke(
+            "rules", "init-delivery", "repo", "--target", "open_pr", "--autonomy", "strict",
+            "--ship-cmd", "echo again",
+        )
+        self.assertTrue(updated["updated"])
+        self.assertEqual(updated["delivery"]["target"], "open_pr")
+        again = json.loads(rule_path.read_text(encoding="utf-8"))
+        self.assertEqual(again["constraints"], ["keep api"])
+        self.assertEqual(again["delivery"]["ship_steps"], ["echo again"])
+        named = self.invoke("rules", "init-delivery", "sample-pack", "--target", "local_commit")
+        self.assertEqual((named["pack_id"], named["delivery"]["autonomy"], named["delivery"]["target"]),
+                         ("sample-pack", "judge", "local_commit"))
+        code, _, err = self.call("rules", "init-delivery")
+        self.assertEqual(code, EXIT_INVALID_INPUT, err)
+        self.assertIn("pack_id", err)
+        self.assertEqual(self.call("rules", "init-delivery", "sample-pack", "--target", "nope")[0], 2)
 
 
 class ExecutorTests(unittest.TestCase):
