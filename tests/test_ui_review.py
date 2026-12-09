@@ -1498,6 +1498,71 @@ class FunctionalCriteriaAndRoutingTests(unittest.TestCase):
         self.assertEqual(rejected["decision"], "fail")
         self.assertTrue(any("Save button is visible" in item["summary"] for item in rejected["blocking_p0"]))
 
+    def test_shared_prompt_prefix_and_whitespace_do_not_pass(self) -> None:
+        stem = "S" * 400
+        first = stem + " alpha criterion"
+        second = stem + " beta criterion"
+        self.assertEqual(ui_review._criterion_key(first), ui_review._criterion_key(second))
+        self.assertNotEqual(ui_review._criterion_identity(first), ui_review._criterion_identity(second))
+        echoed = _pass_verdict("recording.mp4", "One truncated label was echoed.")
+        echoed["criteria_results"] = [{
+            "criterion": ui_review._criterion_prompt_label(first),
+            "status": "pass",
+            "evidence": "The shared prefix is on screen.",
+            "timestamp_sec": 1,
+        }]
+        collided = ui_review.evaluate_gate_policy(
+            echoed,
+            policy=UiVerifyPolicy(acceptance_criteria=[first, second]),
+            expected_artifacts=["recording.mp4"],
+        )
+        self.assertEqual(collided["decision"], "fail")
+        self.assertEqual(len(collided["blocking_p0"]), 2)
+        self.assertFalse(ui_review.configured_criteria_satisfied(echoed["criteria_results"], [first, second]))
+        covered = _pass_verdict("recording.mp4")
+        covered["criteria_results"] = [
+            {"criterion": first, "status": "pass", "evidence": "Alpha is shown.", "timestamp_sec": 1},
+            {"criterion": second, "status": "pass", "evidence": "Beta is shown.", "timestamp_sec": 2},
+        ]
+        self.assertTrue(ui_review.configured_criteria_satisfied(covered["criteria_results"], [first, second]))
+        one = _pass_verdict("recording.mp4")
+        one["criteria_results"] = [
+            {"criterion": first, "status": "pass", "evidence": "Alpha is shown.", "timestamp_sec": 1},
+        ]
+        partial = ui_review.evaluate_gate_policy(
+            one,
+            policy=UiVerifyPolicy(acceptance_criteria=[first, second]),
+            expected_artifacts=["recording.mp4"],
+        )
+        self.assertEqual(partial["decision"], "fail")
+        self.assertEqual(len(partial["blocking_p0"]), 1)
+
+        merged = ui_review._merge_criteria_results(
+            [{
+                "criterion": "Save button",
+                "status": "pass",
+                "evidence": "Save is shown.",
+                "timestamp_sec": 1,
+            }],
+            [{
+                "criterion": "Save  button",
+                "status": "fail",
+                "evidence": "Save is missing.",
+                "timestamp_sec": 2,
+            }],
+        )
+        self.assertEqual(len(merged), 1)
+        self.assertEqual(merged[0]["status"], "fail")
+        whitespace = _pass_verdict("recording.mp4")
+        whitespace["criteria_results"] = merged
+        gated = ui_review.evaluate_gate_policy(
+            whitespace,
+            policy=UiVerifyPolicy(acceptance_criteria=["Save button"]),
+            expected_artifacts=["recording.mp4"],
+        )
+        self.assertEqual(gated["decision"], "fail")
+        self.assertTrue(any("Save button" in item["summary"] for item in gated["blocking_p0"]))
+
     def test_to_dict_includes_new_fields_only_when_present(self) -> None:
         empty = ui_review.VlmReviewResult(decision="pass", summary="ok")
         payload = empty.to_dict()

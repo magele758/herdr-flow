@@ -383,8 +383,15 @@ class CliTests(unittest.TestCase):
             self.assertFalse(options["apply"])
             self.assertEqual((options["work_branch"], options["expected_verified_sha"]), ("topic", "abc123"))
             self.assertTrue(callable(options["cleanup_ui_fn"]))
+            self.assertEqual(self.ledger.get_run("run-1")["status"], "awaiting_closeout")
             self.invoke("closeout", "--run", "run-1", "--apply")
             self.assertTrue(closeout.call_args.kwargs["apply"])
+            self.assertEqual(self.ledger.get_run("run-1")["status"], "completed")
+            self.ledger.update_run_status("run-1", "awaiting_closeout")
+            closeout.return_value = CloseoutResult(False, "manual", "failed")
+            self.invoke("closeout", "--run", "run-1", "--apply", status=EXIT_FAILED)
+            self.assertEqual(self.ledger.get_run("run-1")["status"], "awaiting_closeout")
+            closeout.return_value = CloseoutResult(True, "manual", "plan_ready")
             self.assertTrue(callable(closeout.call_args.kwargs["cleanup_ui_fn"]))
             self.invoke(
                 "closeout", "--repo", str(self.workspace), "--work-dir", str(self.workspace), "--branch",

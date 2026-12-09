@@ -1361,18 +1361,42 @@ def _tool_path(name: str) -> str:
     return found or ""
 
 
+def _spread_frames(items: list[str], limit: int) -> list[str]:
+    """Keep a spread of ``items``, including the last frame when the list is cut."""
+    if limit <= 0 or not items:
+        return []
+    if len(items) <= limit:
+        return list(items)
+    if limit == 1:
+        return [items[-1]]
+    return _evenly_spaced(items, limit)
+
+
 def _cap_keyframes(paths: list[str], limit: int) -> list[str]:
-    """Keep at most ``limit`` frames, always retaining the last sampled ``kf-`` frame."""
+    """Keep at most ``limit`` frames.
+
+    Action shots and sampled ``kf-`` frames share the budget. Each series keeps
+    its first and last frame plus an even spread, so a long action list cannot
+    drop every earlier video sample or the final action shot.
+    """
     if limit <= 0 or not paths:
         return []
     if len(paths) <= limit:
         return list(paths)
+    actions = [path for path in paths if not Path(path).name.startswith("kf-")]
     sampled = [path for path in paths if Path(path).name.startswith("kf-")]
-    if not sampled:
-        return paths[:limit]
-    last = sampled[-1]
-    rest = [path for path in paths if path != last]
-    return rest[: limit - 1] + [last]
+    if not actions or not sampled:
+        return _spread_frames(sampled or actions, limit)
+    action_budget = max(1, int(round(limit * len(actions) / (len(actions) + len(sampled)))))
+    action_budget = min(len(actions), action_budget, limit - 1)
+    sample_budget = min(len(sampled), limit - action_budget)
+    if sample_budget < 1:
+        sample_budget = 1
+        action_budget = min(len(actions), limit - 1)
+    picked = _spread_frames(actions, action_budget) + _spread_frames(sampled, sample_budget)
+    order = {path: index for index, path in enumerate(paths)}
+    picked.sort(key=lambda path: order.get(path, 0))
+    return picked
 
 
 def _with_output_dir(result: UiCaptureResult, out: Path) -> UiCaptureResult:
@@ -1478,7 +1502,8 @@ def _postprocess(result: UiCaptureResult, out: Path, policy: UiVerifyPolicy, *, 
         result.postprocess_status = "captured"
         result.postprocess_reason = ""
     # Action screenshots are taken before later waits settle. Always sample the
-    # video as well, and keep the last sampled frame when the combined set is capped.
+    # video as well. When the combined set is capped, keep a spread of both
+    # series, including the last action shot and the last sampled frame.
     frames = out / "keyframes"
     frames.mkdir(parents=True, exist_ok=True)
     os.chmod(frames, 0o700)
@@ -2189,27 +2214,46 @@ def run_ui_verification(
     cfg = ui_verify_config()
     policy = _coerce_spec(spec_or_policy)[0]
     defaults = UiVerifyPolicy()
+    explicit = policy.explicit_fields()
     updates: dict[str, Any] = {}
     if not policy.reviewer and cfg.get("reviewer"):
         updates["reviewer"] = str(cfg["reviewer"])
-    if policy.review_mode == defaults.review_mode and cfg.get("review_mode") and cfg["review_mode"] != defaults.review_mode:
+    if (
+        "review_mode" not in explicit
+        and policy.review_mode == defaults.review_mode
+        and cfg.get("review_mode")
+        and cfg["review_mode"] != defaults.review_mode
+    ):
         updates["review_mode"] = str(cfg["review_mode"])
-    if policy.max_duration_secs == defaults.max_duration_secs and cfg.get("max_duration_secs") != defaults.max_duration_secs:
+    if (
+        "max_duration_secs" not in explicit
+        and policy.max_duration_secs == defaults.max_duration_secs
+        and cfg.get("max_duration_secs") != defaults.max_duration_secs
+    ):
         updates["max_duration_secs"] = int(cfg["max_duration_secs"])
-    if policy.block_on == defaults.block_on and cfg.get("block_on") and cfg["block_on"] != defaults.block_on:
+    if (
+        "block_on" not in explicit
+        and policy.block_on == defaults.block_on
+        and cfg.get("block_on")
+        and cfg["block_on"] != defaults.block_on
+    ):
         updates["block_on"] = str(cfg["block_on"])
-    if policy.dual_review == defaults.dual_review and "dual_review" in cfg:
+    if "dual_review" not in explicit and policy.dual_review == defaults.dual_review and "dual_review" in cfg:
         cfg_dual = bool(cfg.get("dual_review"))
         if cfg_dual != defaults.dual_review:
             updates["dual_review"] = cfg_dual
-    if policy.cleanup_raw_capture == defaults.cleanup_raw_capture and "cleanup_raw_capture" in cfg:
+    if (
+        "cleanup_raw_capture" not in explicit
+        and policy.cleanup_raw_capture == defaults.cleanup_raw_capture
+        and "cleanup_raw_capture" in cfg
+    ):
         cfg_cleanup = bool(cfg.get("cleanup_raw_capture"))
         if cfg_cleanup != defaults.cleanup_raw_capture:
             updates["cleanup_raw_capture"] = cfg_cleanup
     if isinstance(spec_or_policy, ExecutionSpec) and not policy.acceptance_criteria and spec_or_policy.criteria:
         policy.acceptance_criteria = list(spec_or_policy.criteria)
     if updates:
-        policy = replace(policy, **updates)
+        policy = replace(policy, **updates).carry_explicit_fields(explicit)
         if isinstance(spec_or_policy, ExecutionSpec):
             spec_or_policy = replace(spec_or_policy, ui_verify=policy)
         elif isinstance(spec_or_policy, UiVerifyPolicy):
@@ -2471,6 +2515,7 @@ def _evaluate_existing(
     block_on: str,
     head_sha: str,
     acceptance_criteria: list[str] | None = None,
+    on_fail: str = "block",
 ) -> tuple[str, bool, str]:
     if verdict.auditor_runner == "human" and verdict.decision == "pass":
         if head_sha and verdict.subject_sha != head_sha:
@@ -2480,9 +2525,16 @@ def _evaluate_existing(
         return "stale", True, "subject_sha does not match HEAD"
     p0, p1 = _finding_counts(verdict)
     decision = verdict.decision or ("pass" if verdict.passed else "fail")
-    if acceptance_criteria and not ui_review.configured_criteria_satisfied(
+    criteria_unmet = bool(acceptance_criteria) and not ui_review.configured_criteria_satisfied(
         _verdict_criteria(verdict), acceptance_criteria,
-    ):
+    )
+    # on_fail=warn never blocks, including unmet criteria. block_on=never does
+    # not block them either. Both match automatic _should_block.
+    if on_fail == "warn":
+        if decision == "inconclusive":
+            return "inconclusive", False, "inconclusive review is not blocking"
+        return "pass", False, ""
+    if criteria_unmet and block_on != "never":
         return "blocked", True, "acceptance criteria were not satisfied"
     if decision == "inconclusive":
         if block_on == "never":
@@ -2513,6 +2565,7 @@ def closeout_gate(
     del work_dir  # classification of changed_paths is path-based and does not need a checkout
     mode, flat, pol = _gate_mode(policy, cfg)
     block_on = pol.block_on if pol.block_on in ("p0", "p1", "never") else str(flat.get("block_on") or "p0")
+    on_fail = pol.on_fail if pol.on_fail in ("block", "once", "warn") else str(flat.get("on_fail") or "block")
     verdicts = _list_ui_verdicts(ledger, run_id)
     latest = verdicts[-1] if verdicts else None
     ui_changed = _paths_hit_ui(changed_paths)
@@ -2539,6 +2592,7 @@ def closeout_gate(
         block_on=block_on,
         head_sha=head_sha,
         acceptance_criteria=_configured_criteria(pol),
+        on_fail=on_fail,
     )
     p0, p1 = _finding_counts(latest)
     manifest_id, video = _manifest_video(ledger, run_id, latest)

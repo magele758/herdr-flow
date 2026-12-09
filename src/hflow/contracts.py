@@ -709,7 +709,7 @@ class UiVerifyPolicy:
                 criteria_raw = data[criteria_key]
                 break
 
-        return cls(
+        policy = cls(
             mode=mode,
             enabled=enabled,
             required=bool(data.get("required", False)),
@@ -764,6 +764,32 @@ class UiVerifyPolicy:
                 data.get("keepRawAltVideo", data.get("keep_raw_alt_video", False))
             ),
         )
+        explicit: set[str] = set()
+        if any(key in data for key in ("reviewMode", "review_mode", "review")):
+            explicit.add("review_mode")
+        if any(key in data for key in ("maxDurationSecs", "max_duration_secs")):
+            explicit.add("max_duration_secs")
+        if any(key in data for key in ("blockOn", "block_on", "severity")):
+            explicit.add("block_on")
+        if any(key in data for key in ("dualReview", "dual_review")):
+            explicit.add("dual_review")
+        if any(key in data for key in ("cleanupRawCapture", "cleanup_raw_capture")):
+            explicit.add("cleanup_raw_capture")
+        if explicit:
+            policy._explicit_fields = frozenset(explicit)
+        return policy
+
+    def explicit_fields(self) -> frozenset[str]:
+        """Fields set by a spec dict. Machine defaults must not replace them."""
+        raw = getattr(self, "_explicit_fields", ())
+        if isinstance(raw, (set, frozenset, list, tuple)):
+            return frozenset(str(item) for item in raw if str(item))
+        return frozenset()
+
+    def carry_explicit_fields(self, fields: frozenset[str] | set[str] | tuple[str, ...] | list[str]) -> "UiVerifyPolicy":
+        if fields:
+            self._explicit_fields = frozenset(str(item) for item in fields if str(item))
+        return self
 
     def is_default(self) -> bool:
         return self == UiVerifyPolicy()

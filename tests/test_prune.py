@@ -679,6 +679,67 @@ class PruneEngineTests(unittest.TestCase):
         self.assertFalse(expired.exists())
         self.assertFalse(home.exists())
 
+    def test_home_and_override_ledgers_and_db_file_are_kept(self) -> None:
+        home = self.root / "home"
+        home_db = home / "ledger.db"
+        home_runs = home / "runs"
+        home_ledger = Ledger(home_db, home_runs)
+        spec = ExecutionSpec(
+            "task", "project", "/repo", "title", "Cleanup fixture", request_id="req-home",
+        )
+        home_ledger.create_run(spec, run_id="run-home", base_sha="abc", resolved_mode="decompose")
+        home_ledger.update_run_status("run-home", "running")
+        scan = self.root / "scan"
+        work = scan / "hflow-home-work"
+        _write(work / "main.txt", b"live")
+        (work / ".git").write_text("gitdir: ../repo.git\n", encoding="utf-8")
+        home_ledger.register_attempt(
+            "run-home", "task", "att-home", runner="mock", work_dir=str(work), status="running",
+        )
+        _backdate(work, hours=72)
+        kept = _write(home_runs / "run-home" / "artifacts" / "art" / "files" / "live.mp4", b"l" * 30)
+        _backdate(kept, days=30)
+
+        override_db = scan / "hflow-custom.db"
+        override_runs = scan / "runs"
+        override = Ledger(override_db, override_runs)
+        override.create_run(spec, run_id="run-home", base_sha="abc", resolved_mode="decompose")
+        override.update_run_status("run-home", "completed")
+        old = ExecutionSpec(
+            "task", "project", "/repo", "title", "Cleanup fixture", request_id="req-old",
+        )
+        override.create_run(old, run_id="run-old", base_sha="abc", resolved_mode="decompose")
+        override.update_run_status("run-old", "completed")
+        expired = _write(override_runs / "run-old" / "artifacts" / "art" / "files" / "old.mp4", b"o" * 30)
+        _backdate(expired, days=30)
+        orphan = scan / "hflow-orphan-tmp"
+        _write(orphan / "note.txt", b"drop")
+        _backdate(orphan, hours=72)
+        for path in (override_db, Path(str(override_db) + "-wal"), Path(str(override_db) + "-shm")):
+            if path.exists():
+                _backdate(path, hours=72)
+        home_before = home_db.read_bytes()
+        override_before = override_db.read_bytes()
+
+        policy = PrunePolicy(
+            tmp_dirs=[scan],
+            max_age_days=1,
+            tmp_max_age_hours=1,
+            max_total_mb=1 / (1024 * 1024),
+        )
+        with patch.dict(os.environ, {"HFLOW_LEDGER_DB": str(override_db)}), \
+                patch("hflow.prune.hflow_home", return_value=home):
+            report = run_prune(policy, apply=True)
+        self.assertTrue(report.ok, report.errors)
+        self.assertIn("run-home", report.skipped_active_runs)
+        self.assertTrue(kept.is_file())
+        self.assertTrue((work / "main.txt").is_file())
+        self.assertTrue(override_db.is_file())
+        self.assertFalse(orphan.exists())
+        self.assertFalse(expired.exists())
+        self.assertEqual(home_db.read_bytes(), home_before)
+        self.assertEqual(override_db.read_bytes(), override_before)
+
 
 if __name__ == "__main__":
     unittest.main()

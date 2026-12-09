@@ -2699,7 +2699,7 @@ def _normalize_criteria_results(raw_items: Any) -> list[dict[str, Any]]:
     for item in raw_items:
         if not isinstance(item, Mapping):
             continue
-        criterion = _redact_text(str(item.get("criterion") or ""), max_chars=400).strip()
+        criterion = _redact_text(str(item.get("criterion") or ""), max_chars=0).strip()
         status = str(item.get("status") or "").strip().lower()
         if status not in _CRITERION_STATUSES:
             status = "unverified"
@@ -2761,21 +2761,35 @@ def _criterion_key(text: str) -> str:
     return _criterion_prompt_label(text).casefold()
 
 
+def _criterion_identity(text: str) -> str:
+    """Stable criterion id: redacted and whitespace-collapsed, but not truncated.
+
+    The 400-character prompt label is only an echo alias. Using it as the id lets
+    one row satisfy two different criteria that share a prefix, and lets a pass
+    and a fail of the same label stay split when their spacing differs.
+    """
+    return " ".join(_redact_text(text, max_chars=0).split()).casefold()
+
+
+def _dedupe_criteria(configured: list[str] | tuple[str, ...] | None) -> list[str]:
+    out: list[str] = []
+    seen: set[str] = set()
+    for item in configured or []:
+        if not isinstance(item, str):
+            continue
+        text = item.strip()
+        key = _criterion_identity(text)
+        if key and key not in seen:
+            seen.add(key)
+            out.append(text)
+    return out
+
+
 def _configured_acceptance_criteria(policy: UiVerifyPolicy | None) -> list[str]:
     raw = getattr(policy, "acceptance_criteria", None) if policy is not None else None
     if not isinstance(raw, (list, tuple)):
         return []
-    out: list[str] = []
-    seen: set[str] = set()
-    for item in raw:
-        if not isinstance(item, str):
-            continue
-        text = item.strip()
-        key = text.casefold()
-        if text and key not in seen:
-            seen.add(key)
-            out.append(text)
-    return out
+    return _dedupe_criteria(raw)
 
 
 def _label_already_represented(label: str, blocking_p0: list[dict[str, Any]]) -> bool:
@@ -2842,6 +2856,9 @@ def _ensure_failed_criteria_p0(
         )
 
 
+_CRITERION_STATUS_RANK = {"pass": 0, "unverified": 1, "fail": 2}
+
+
 def _configured_criterion_gaps(
     criteria_results: list[dict[str, Any]],
     configured: list[str],
@@ -2850,16 +2867,53 @@ def _configured_criterion_gaps(
 
     Omitted and unverified rows do not pass. A failed row the user did not
     request is ignored so the model cannot invent extra blocking goals.
+    One result row can satisfy only one configured criterion. A truncated
+    prompt echo counts only when that prompt label belongs to exactly one
+    criterion. Fail outranks pass when two rows collapse to the same id.
     """
-    by_key: dict[str, dict[str, Any]] = {}
-    for item in criteria_results:
-        key = _criterion_key(str(item.get("criterion") or ""))
-        if key and key not in by_key:
-            by_key[key] = item
+    rows = [item for item in criteria_results if isinstance(item, dict)]
+    best_by_identity: dict[str, int] = {}
+    for index, row in enumerate(rows):
+        key = _criterion_identity(str(row.get("criterion") or ""))
+        if not key:
+            continue
+        previous = best_by_identity.get(key)
+        rank = _CRITERION_STATUS_RANK.get(str(row.get("status") or "").strip().lower(), 1)
+        if previous is None:
+            best_by_identity[key] = index
+            continue
+        prev_rank = _CRITERION_STATUS_RANK.get(str(rows[previous].get("status") or "").strip().lower(), 1)
+        if rank >= prev_rank:
+            best_by_identity[key] = index
+    prompt_of = [_criterion_key(label) for label in configured]
+    prompt_counts: dict[str, int] = {}
+    for key in prompt_of:
+        prompt_counts[key] = prompt_counts.get(key, 0) + 1
+    used: set[int] = set()
+    assigned: list[dict[str, Any] | None] = [None] * len(configured)
+    for index, label in enumerate(configured):
+        row_index = best_by_identity.get(_criterion_identity(label))
+        if row_index is None or row_index in used:
+            continue
+        used.add(row_index)
+        assigned[index] = rows[row_index]
+    for index, _label in enumerate(configured):
+        if assigned[index] is not None:
+            continue
+        prompt = prompt_of[index]
+        if prompt_counts.get(prompt, 0) != 1:
+            continue
+        for row_index, row in enumerate(rows):
+            if row_index in used:
+                continue
+            if _criterion_key(str(row.get("criterion") or "")) != prompt:
+                continue
+            used.add(row_index)
+            assigned[index] = row
+            break
     gaps: list[dict[str, Any]] = []
-    for label in configured:
-        row = by_key.get(_criterion_key(label))
-        status = str(row.get("status") or "") if row else ""
+    for label, row in zip(configured, assigned):
+        status = str(row.get("status") or "").strip().lower() if row else ""
         evidence = str(row.get("evidence") or "").strip() if row else ""
         timestamp = row.get("timestamp_sec") if row else 0
         if status == "pass" and evidence:
@@ -2893,16 +2947,7 @@ def configured_criteria_satisfied(
     configured: list[str] | tuple[str, ...] | None,
 ) -> bool:
     """True when every configured criterion has a pass row with evidence."""
-    labels: list[str] = []
-    seen: set[str] = set()
-    for item in configured or []:
-        if not isinstance(item, str):
-            continue
-        text = item.strip()
-        key = text.casefold()
-        if text and key not in seen:
-            seen.add(key)
-            labels.append(text)
+    labels = _dedupe_criteria(configured)
     if not labels:
         return True
     return not _configured_criterion_gaps(list(criteria_results or []), labels)
@@ -2945,7 +2990,7 @@ def _merge_criteria_results(primary: Any, secondary: Any) -> list[dict[str, Any]
             if not isinstance(item, Mapping):
                 continue
             criterion = str(item.get("criterion") or "").strip()
-            key = criterion.casefold()
+            key = _criterion_identity(criterion)
             if not key:
                 continue
             status = str(item.get("status") or "").strip().lower()

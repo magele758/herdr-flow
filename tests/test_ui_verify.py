@@ -866,6 +866,21 @@ class CaptureTests(unittest.TestCase):
         self.assertIn("kf-12.png", names)
         self.assertLessEqual(len(names), 12)
 
+    def test_keyframe_cap_keeps_action_and_sample_spread(self) -> None:
+        actions = [f"/tmp/act-{index:02d}.png" for index in range(1, 13)]
+        samples = [f"/tmp/kf-{index:02d}.png" for index in range(1, 13)]
+        names = [Path(path).name for path in ui_verify._cap_keyframes(actions + samples, 12)]
+        self.assertLessEqual(len(names), 12)
+        self.assertIn("act-01.png", names)
+        self.assertIn("act-12.png", names)
+        self.assertIn("kf-01.png", names)
+        self.assertIn("kf-12.png", names)
+        self.assertTrue(any(
+            name.startswith("kf-") and name not in {"kf-01.png", "kf-12.png"} for name in names
+        ))
+        self.assertGreaterEqual(sum(name.startswith("act-") for name in names), 2)
+        self.assertGreaterEqual(sum(name.startswith("kf-") for name in names), 2)
+
     def test_mode_b_readiness_failure_records_output_dir(self) -> None:
         created = Path(tempfile.mkdtemp(prefix="hflow-ui-", dir=self.out))
         policy = UiVerifyPolicy(dev_server_command="npm run dev", ready_timeout_secs=1)
@@ -1289,6 +1304,27 @@ class PublishAndRunTests(unittest.TestCase):
         self.assertTrue(seen["policy"].dual_review)
         self.assertFalse(seen["policy"].cleanup_raw_capture)
 
+        from_spec = ExecutionSpec.from_dict({
+            "taskId": "task-3",
+            "project": "demo",
+            "repoPath": ".",
+            "title": "Add button",
+            "description": "frontend button",
+            "uiVerify": {
+                "mode": "always",
+                "baseUrl": "http://127.0.0.1:9",
+                "dualReview": False,
+                "cleanupRawCapture": True,
+            },
+        })
+        seen.clear()
+        with patch("hflow.ui_verify.ui_verify_config", return_value=_ui_cfg(dual_review=True, cleanup_raw_capture=False)), \
+                patch("hflow.ui_verify.capture_ui", return_value=capture), \
+                patch("hflow.ui_verify.ui_review.run_vlm_review", side_effect=review):
+            run_ui_verification(from_spec)
+        self.assertFalse(seen["policy"].dual_review)
+        self.assertTrue(seen["policy"].cleanup_raw_capture)
+
     def test_raw_capture_removed_only_inside_allowed_roots(self) -> None:
         run = self.out / "run"
         notes = run / "notes"
@@ -1588,6 +1624,55 @@ class GateTests(unittest.TestCase):
         )
         self.assertEqual(accepted.state, "pass")
         self.assertFalse(accepted.blocked)
+
+        failed = self._verdict(
+            passed=False,
+            decision="fail",
+            findings=[
+                {"type": UI_TELEMETRY_SUMMARY_TYPE, "severity": "info"},
+                {"severity": "P0", "summary": "Save is missing"},
+                {
+                    "type": "ui_criteria",
+                    "severity": "info",
+                    "criteria_results": [{
+                        "criterion": "Save button is visible",
+                        "status": "fail",
+                        "evidence": "Save is not shown.",
+                        "timestamp_sec": 1,
+                    }],
+                },
+            ],
+        )
+        warn_policy = UiVerifyPolicy(
+            mode="always",
+            required=True,
+            block_on="p0",
+            on_fail="warn",
+            acceptance_criteria=["Save button is visible"],
+        )
+        warned = closeout_gate(
+            _Ledger([failed]),
+            "run-1",
+            head_sha="abc123456789",
+            policy=warn_policy,
+        )
+        self.assertFalse(warned.blocked)
+        self.assertFalse(ui_verify._should_block(warn_policy, "fail", 1, 0, "captured"))
+        never_policy = UiVerifyPolicy(
+            mode="always",
+            required=True,
+            block_on="never",
+            on_fail="block",
+            acceptance_criteria=["Save button is visible"],
+        )
+        never = closeout_gate(
+            _Ledger([failed]),
+            "run-1",
+            head_sha="abc123456789",
+            policy=never_policy,
+        )
+        self.assertFalse(never.blocked)
+        self.assertFalse(ui_verify._should_block(never_policy, "fail", 1, 0, "captured"))
 
     def test_waive_submits_human_pass_and_gate_accepts_it(self) -> None:
         prior = self._verdict(

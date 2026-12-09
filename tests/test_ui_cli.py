@@ -164,6 +164,7 @@ class UiCliTests(unittest.TestCase):
         self.assertNotEqual(created["run_id"], "run-1")
         self.assertIsNotNone(Ledger().get_run(created["run_id"]))
         self.assertEqual(run.call_args.kwargs["run_id"], created["run_id"])
+        self.assertEqual(Ledger().get_run(created["run_id"])["status"], "planned")
 
         self.save_p0()
         shown = self.invoke("ui-verify", "show", "--run", "run-1")
@@ -191,6 +192,19 @@ class UiCliTests(unittest.TestCase):
         waived = self.invoke("ui-verify", "waive", "--run", "run-1", "--reason", "known flake", "--sha", self.head)
         self.assertEqual((waived["auditor_runner"], waived["kind"], waived["decision"]), ("human", "ui_visual", "pass"))
         self.assertEqual(self.invoke("ui-verify", "show", "--run", "run-1")["state"], "pass")
+
+    def test_standalone_ui_verify_is_running_only_while_capture_is_live(self):
+        seen: dict[str, str] = {}
+
+        def observe(spec, **kwargs):
+            del spec
+            seen["during"] = Ledger().get_run(kwargs["run_id"])["status"]
+            return ui_verify.UiVerifyRunResult(status="pass", decision="pass", blocked=False, summary="ok")
+
+        with patch.object(cli.ui_verify, "run_ui_verification", side_effect=observe):
+            created = self.invoke("ui-verify", "--repo", str(self.repo), "--url", "http://127.0.0.1:9")
+        self.assertEqual(seen["during"], "running")
+        self.assertEqual(Ledger().get_run(created["run_id"])["status"], "planned")
 
     def test_run_flags_do_not_clobber_spec_file(self):
         raw = {

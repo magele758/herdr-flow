@@ -870,20 +870,30 @@ def _cmd_ui_verify_run(args: argparse.Namespace) -> int:
             attempt_id = attempts[-1]["attempt_id"]
     memory = SharedMemory(ledger, EventComms(ledger)) if ledger is not None and run_id else None
     resources = ResourceManager(ledger, auto_adapt=True) if ledger is not None else None
-    result = ui_verify.run_ui_verification(
-        spec,
-        work_dir=repo,
-        run_dir=ledger.run_dir(run_id) if ledger is not None and run_id else None,
-        base_sha=str(run.get("base_sha") or "") if run else "",
-        subject_sha=_git_head(repo),
-        memory=memory,
-        ledger=ledger,
-        run_id=run_id,
-        task_id=task_id,
-        attempt_id=attempt_id,
-        resources=resources,
-        skip_review=bool(getattr(args, "skip_review", False)),
-    )
+    restore_status = ""
+    if ledger is not None and run is not None and run_id:
+        current_status = str(run.get("status") or "")
+        if current_status in {"planned", "preflight"}:
+            ledger.update_run_status(run_id, "running")
+            restore_status = current_status
+    try:
+        result = ui_verify.run_ui_verification(
+            spec,
+            work_dir=repo,
+            run_dir=ledger.run_dir(run_id) if ledger is not None and run_id else None,
+            base_sha=str(run.get("base_sha") or "") if run else "",
+            subject_sha=_git_head(repo),
+            memory=memory,
+            ledger=ledger,
+            run_id=run_id,
+            task_id=task_id,
+            attempt_id=attempt_id,
+            resources=resources,
+            skip_review=bool(getattr(args, "skip_review", False)),
+        )
+    finally:
+        if restore_status and ledger is not None:
+            ledger.update_run_status(run_id, restore_status)
     payload = result.to_dict()
     payload["run_id"] = run_id
     _output(args, payload, _ui_result_text(result, run_id))
@@ -1051,7 +1061,7 @@ def _ui_cli_policy(base: UiVerifyPolicy, args: argparse.Namespace) -> UiVerifyPo
         updates["enabled"] = True
     if not updates:
         return base
-    return replace(base, **updates)
+    return replace(base, **updates).carry_explicit_fields(base.explicit_fields())
 
 
 def _ui_verify_exit(result: Any, *, required: bool) -> int:
@@ -1452,6 +1462,14 @@ def cmd_closeout(args: argparse.Namespace) -> int:
         spec, repo_path=args.repo or spec.repo_path, work_dir=work_dir, work_branch=branch,
         target_branch=target, emitter=emitter, ui_gate=ui_gate, **options,
     )
+    if (
+        args.apply
+        and result.ok
+        and ledger is not None
+        and run is not None
+        and str(run.get("status") or "") == "awaiting_closeout"
+    ):
+        ledger.update_run_status(str(args.run), "completed")
     if not args.json_events:
         if not args.json and ui_gate.state != "off":
             block = ui_verify.format_ui_verify_block(ui_gate, run_id=args.run or "", color=_stdout_color())

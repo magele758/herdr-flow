@@ -583,27 +583,35 @@ def _path_key(path: Path) -> str:
         return str(path.expanduser())
 
 
-def _resolve_layout(policy: PrunePolicy) -> tuple[list[Path], Path]:
-    """Return ``(runs_dirs, ledger_db)``.
+def _resolve_layout(policy: PrunePolicy) -> tuple[list[Path], list[Path]]:
+    """Return ``(runs_dirs, ledger_dbs)``.
 
     An explicit ``runs_dir`` keeps the sibling ``ledger.db`` used by tests.
-    The default layout reads ``HFLOW_LEDGER_DB`` when set, and scans both
-    ``<hflow home>/runs`` and ``<db parent>/runs`` so an override ledger and
-    the home artifact tree are cleaned and protected together.
+    The default layout reads both the home ledger and ``HFLOW_LEDGER_DB`` when
+    they differ, and scans ``<each db parent>/runs``. Active runs in either
+    ledger stay protected, and each ledger file is itself protected from temp GC.
     """
     if policy.runs_dir is not None:
         runs_dir = Path(policy.runs_dir)
-        return [runs_dir], runs_dir.parent / "ledger.db"
-    db_path = _default_db_path()
+        return [runs_dir], [runs_dir.parent / "ledger.db"]
+    db_paths: list[Path] = []
+    seen_db: set[str] = set()
+    for candidate in (hflow_home() / "ledger.db", _default_db_path()):
+        key = _path_key(candidate)
+        if key in seen_db:
+            continue
+        seen_db.add(key)
+        db_paths.append(candidate)
     runs_dirs: list[Path] = []
     seen: set[str] = set()
-    for candidate in (hflow_home() / "runs", db_path.parent / "runs"):
+    for db_path in db_paths:
+        candidate = db_path.parent / "runs"
         key = _path_key(candidate)
         if key in seen:
             continue
         seen.add(key)
         runs_dirs.append(candidate)
-    return runs_dirs, db_path
+    return runs_dirs, db_paths
 
 
 class _LedgerView:
@@ -678,6 +686,58 @@ def _open_ledger(db_path: Path, ledger: Any) -> tuple[Any, list[str], bool]:
     if ledger is not None:
         return ledger, [], False
     return _read_only_ledger(db_path)
+
+
+def _combine_ledger_views(views: list[_LedgerView]) -> _LedgerView:
+    """Merge ledgers. An active status wins when the same run id appears twice."""
+    runs: list[dict[str, Any]] = []
+    index_by_id: dict[str, int] = {}
+    attempts: dict[str, list[dict[str, Any]]] = {}
+    for view in views:
+        for run in view.list_runs():
+            run_id = str(run.get("run_id") or "").strip()
+            if not run_id:
+                continue
+            status = str(run.get("status") or "").strip().lower()
+            current = index_by_id.get(run_id)
+            if current is None:
+                index_by_id[run_id] = len(runs)
+                runs.append(dict(run))
+            else:
+                old = str(runs[current].get("status") or "").strip().lower()
+                if old not in ACTIVE_RUN_STATUSES and status in ACTIVE_RUN_STATUSES:
+                    runs[current] = dict(run)
+            for attempt in view.list_attempts(run_id):
+                if not isinstance(attempt, dict):
+                    continue
+                bucket = attempts.setdefault(run_id, [])
+                if attempt not in bucket:
+                    bucket.append(dict(attempt))
+    return _LedgerView(runs, attempts)
+
+
+def _open_ledgers(db_paths: list[Path], ledger: Any) -> tuple[Any, list[str], bool]:
+    """Open every ledger. A missing file is fine; one unreadable file blocks prune."""
+    if ledger is not None:
+        return ledger, [], False
+    views: list[_LedgerView] = []
+    errors: list[str] = []
+    for db_path in db_paths:
+        view, open_errors, blocked = _read_only_ledger(db_path)
+        errors.extend(open_errors)
+        if blocked:
+            return None, errors, True
+        if isinstance(view, _LedgerView):
+            views.append(view)
+    if not views:
+        return None, errors, False
+    if len(views) == 1:
+        return views[0], errors, False
+    return _combine_ledger_views(views), errors, False
+
+
+def _ledger_files(db_path: Path) -> list[Path]:
+    return [db_path, Path(str(db_path) + "-wal"), Path(str(db_path) + "-shm")]
 
 
 def _summary_dict(summary: Any) -> dict[str, Any]:
@@ -938,9 +998,9 @@ def _empty_report(summary: str, *, dry_run: bool, errors: list[str] | None = Non
 
 
 def _collect(policy: PrunePolicy, *, ledger: Any, apply: bool) -> PruneReport:
-    runs_dirs, db_path = _resolve_layout(policy)
+    runs_dirs, db_paths = _resolve_layout(policy)
     errors: list[str] = []
-    opened, open_errors, blocked = _open_ledger(db_path, ledger)
+    opened, open_errors, blocked = _open_ledgers(db_paths, ledger)
     errors.extend(open_errors)
     if blocked:
         report = _empty_report("prune blocked", dry_run=True, errors=errors)
@@ -996,6 +1056,10 @@ def _collect(policy: PrunePolicy, *, ledger: Any, apply: bool) -> PruneReport:
         items.extend(_select_media(media, policy, now))
 
     protected: set[str] = set()
+    for db_path in db_paths:
+        for extra in _ledger_files(db_path):
+            if _protected_path(extra):
+                protected.add(str(extra))
     for runs_dir in runs_dirs:
         if _protected_path(runs_dir):
             protected.add(str(runs_dir))
