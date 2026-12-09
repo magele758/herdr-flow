@@ -17,6 +17,7 @@ import sys
 from typing import Any
 
 from . import config_ui, graph, model_stack, repo_rules, retro, selftest, ui_verify, v1_driver, viz_tui, viz_web
+from . import prune
 from .comms import EventComms
 from .contracts import (
     AuditVerdict, BoardTask, CONTROL_PLANE_COMMANDS, EventEmitter, ExecutionSpec,
@@ -100,6 +101,8 @@ def _run_options(parser: argparse.ArgumentParser, mode: str | None) -> None:
     parser.add_argument("--ui-verify-mode", choices=UI_VERIFY_MODES, help="覆盖 uiVerify.mode，不传则保留 spec")
     parser.add_argument("--ui-url", help="覆盖 uiVerify 页面地址，不传则保留 spec")
     parser.add_argument("--ui-reviewer", help="覆盖 uiVerify 审查槽位，不传则保留 spec")
+    parser.add_argument("--ui-criteria", action="append", default=None, help="追加一条界面验收标准，可重复")
+    parser.add_argument("--ui-dual-review", action="store_true", help="启用第二审查员复核关键帧")
     _json_option(parser, events=True)
     parser.set_defaults(func=cmd_run, mode=mode)
 
@@ -318,6 +321,13 @@ def _rules_and_config_subparsers(sub) -> None:
     c_ui_verify.add_argument("--max-duration", type=int, help="录像上限秒数，5–300")
     c_ui_verify.add_argument("--block-on", choices=UI_VERIFY_BLOCK_ON)
     c_ui_verify.add_argument("--reset", action="store_true", help="删除本机 ui_verify 覆盖，恢复内置默认")
+    c_ui_verify.set_defaults(dual_review=None, cleanup_raw_capture=None)
+    dual = c_ui_verify.add_mutually_exclusive_group()
+    dual.add_argument("--dual-review", dest="dual_review", action="store_const", const=True)
+    dual.add_argument("--no-dual-review", dest="dual_review", action="store_const", const=False)
+    raw_capture = c_ui_verify.add_mutually_exclusive_group()
+    raw_capture.add_argument("--cleanup-raw-capture", dest="cleanup_raw_capture", action="store_const", const=True)
+    raw_capture.add_argument("--no-cleanup-raw-capture", dest="cleanup_raw_capture", action="store_const", const=False)
     for parser in (c_show, c_exec, c_add, c_remove, c_slot, c_del_slot, c_res_slot, c_ui_verify):
         _json_option(parser)
     c_ui.set_defaults(json=False)
@@ -393,6 +403,8 @@ def _ui_verify_subparser(sub) -> None:
     ui.add_argument("--command", help="自定义录制命令")
     ui.add_argument("--reviewer")
     ui.add_argument("--review-mode", choices=UI_VERIFY_REVIEW_MODES)
+    ui.add_argument("--ui-criteria", action="append", default=None, help="追加一条界面验收标准，可重复")
+    ui.add_argument("--ui-dual-review", action="store_true", help="启用第二审查员复核关键帧")
     ui.add_argument("--max-duration", type=int, metavar="SECONDS")
     ui.add_argument("--scenario-file", metavar="FILE")
     ui.add_argument("--allow-remote", action="store_true")
@@ -418,6 +430,19 @@ def _ui_verify_subparser(sub) -> None:
     waive.add_argument("--sha", default="", help="放行所绑定的 subject SHA，默认沿用最近一条")
     _json_option(waive)
     waive.set_defaults(func=cmd_ui_verify, required_run=True)
+
+
+def _prune_subparser(sub) -> None:
+    prune_cmd = sub.add_parser("prune", help="计划或清理过期 UI 草稿、录像媒体和临时目录", allow_abbrev=False)
+    prune_cmd.add_argument("--days", type=float, default=7.0, help="媒体保留天数，默认 7")
+    prune_cmd.add_argument("--max-mb", type=float, default=500.0, help="媒体总量上限（MB），默认 500")
+    prune_cmd.add_argument("--tmp-hours", type=float, default=24.0, help="临时目录最大年龄（小时），默认 24")
+    prune_cmd.add_argument("--apply", action="store_true", help="执行删除；省略时只打印 dry-run 计划")
+    prune_cmd.add_argument("--no-tmp", action="store_true", help="不扫描临时目录")
+    prune_cmd.add_argument("--no-media", action="store_true", help="不回收录像媒体")
+    prune_cmd.add_argument("--no-scratch", action="store_true", help="不回收 run 的 ui-verify 草稿")
+    _json_option(prune_cmd)
+    prune_cmd.set_defaults(func=cmd_prune)
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -481,6 +506,7 @@ def build_parser() -> argparse.ArgumentParser:
         closeout.add_argument(f"--{option}", action="store_true")
     _json_option(closeout, events=True)
     closeout.set_defaults(func=cmd_closeout)
+    _prune_subparser(sub)
     _ui_verify_subparser(sub)
 
     nodes = sub.add_parser("nodes", help="探测纳管主机")
@@ -522,13 +548,19 @@ def _output(args: argparse.Namespace, data: Any, human: str | None = None) -> No
         print(human)
 
 
+def _ui_criteria(args: argparse.Namespace) -> list[str]:
+    return [item.strip() for item in (getattr(args, "ui_criteria", None) or []) if str(item).strip()]
+
+
 def _apply_run_ui_flags(raw: dict, args: argparse.Namespace) -> None:
     """Overlay run-level UI flags. Missing flags leave spec-file uiVerify untouched."""
     command = getattr(args, "ui_verify_command", None)
     mode = getattr(args, "ui_verify_mode", None)
     url = getattr(args, "ui_url", None)
     reviewer = getattr(args, "ui_reviewer", None)
-    if command is None and mode is None and url is None and reviewer is None:
+    criteria = _ui_criteria(args)
+    dual = bool(getattr(args, "ui_dual_review", False))
+    if command is None and mode is None and url is None and reviewer is None and not criteria and not dual:
         return
     existing = raw.get("uiVerify", raw.get("ui_verify"))
     if isinstance(existing, dict):
@@ -553,6 +585,10 @@ def _apply_run_ui_flags(raw: dict, args: argparse.Namespace) -> None:
         capture = True
     if reviewer is not None:
         merged["reviewer"] = reviewer
+    if criteria:
+        merged["acceptanceCriteria"] = criteria
+    if dual:
+        merged["dualReview"] = True
     if mode is not None:
         merged["mode"] = mode
         merged["enabled"] = False if mode == "off" else True if mode == "always" else None
@@ -1005,6 +1041,11 @@ def _ui_cli_policy(base: UiVerifyPolicy, args: argparse.Namespace) -> UiVerifyPo
         updates["required"] = True
     if getattr(args, "scenario_file", None):
         updates["scenario"] = _load_ui_scenario(args.scenario_file)
+    criteria = _ui_criteria(args)
+    if criteria:
+        updates["acceptance_criteria"] = criteria
+    if getattr(args, "ui_dual_review", False):
+        updates["dual_review"] = True
     if any(key in updates for key in ("record_command", "base_url", "dev_server_command", "scenario")) or updates.get("required"):
         updates["mode"] = "always"
         updates["enabled"] = True
@@ -1328,6 +1369,42 @@ def _build_run_cleanup_fn(
     return cleanup
 
 
+def _run_ui_cleanup(ledger: Ledger, run_id: str):
+    """Delete only this run's ui-verify scratch. Other runs and temp dirs stay."""
+
+    def cleanup_ui() -> dict[str, Any]:
+        return prune.cleanup_run_ui_scratch(ledger.run_dir(run_id), dry_run=False)
+
+    return cleanup_ui
+
+
+def cmd_prune(args: argparse.Namespace) -> int:
+    for name, value in (("--days", args.days), ("--max-mb", args.max_mb), ("--tmp-hours", args.tmp_hours)):
+        if not math.isfinite(value) or value < 0:
+            raise ValueError(f"{name} 必须为非负有限数")
+    policy = prune.PrunePolicy(
+        max_age_days=args.days,
+        max_total_mb=args.max_mb,
+        tmp_max_age_hours=args.tmp_hours,
+        include_tmp=not args.no_tmp,
+        include_media=not args.no_media,
+        include_scratch=not args.no_scratch,
+        dry_run=not args.apply,
+    )
+    report = prune.run_prune(policy, apply=bool(args.apply))
+    total_mb = report.reclaimed_bytes / (1024 * 1024)
+    mode = "dry-run" if report.dry_run else "apply"
+    lines = [f"PRUNE [{mode}] {len(report.items)} item(s) to reclaim, {total_mb:.2f} MB"]
+    for item in report.items:
+        lines.append(f"  {item.kind:<12} {item.size_bytes / (1024 * 1024):8.2f} MB  {item.path}")
+    if report.skipped_active_runs:
+        lines.append("skipped active runs: " + ", ".join(report.skipped_active_runs))
+    if report.errors:
+        lines.extend(f"  error: {err}" for err in report.errors)
+    _output(args, report.to_dict(), "\n".join(lines))
+    return EXIT_OK if report.ok else EXIT_FAILED
+
+
 def cmd_closeout(args: argparse.Namespace) -> int:
     emitter = EventEmitter(json_mode=args.json_events, run_id=args.run or "")
     work_dir, branch, target = args.work_dir, args.branch, args.target
@@ -1357,6 +1434,7 @@ def cmd_closeout(args: argparse.Namespace) -> int:
         )
         if cleanup_fn is not None:
             options["cleanup_terminals_fn"] = cleanup_fn
+        options["cleanup_ui_fn"] = _run_ui_cleanup(ledger, args.run)
     else:
         spec = ExecutionSpec.from_dict({
             "version": "2.0", "repoPath": args.repo or ".",
@@ -1754,6 +1832,8 @@ def cmd_config(args: argparse.Namespace) -> int:
                 "review_mode": args.review_mode,
                 "max_duration_secs": args.max_duration,
                 "block_on": args.block_on,
+                "dual_review": args.dual_review,
+                "cleanup_raw_capture": args.cleanup_raw_capture,
             }.items() if value is not None
         }
         if args.reset and provided:
@@ -1763,7 +1843,10 @@ def cmd_config(args: argparse.Namespace) -> int:
             _output(args, reply, "Saved reset_ui_verify")
             return EXIT_OK
         if not provided:
-            raise ValueError("请指定 --mode、--reviewer、--review-mode、--max-duration、--block-on 或 --reset")
+            raise ValueError(
+                "请指定 --mode、--reviewer、--review-mode、--max-duration、--block-on、"
+                "--dual-review、--cleanup-raw-capture 或 --reset"
+            )
         reply = config_ui.apply_config_mutation("set_ui_verify", provided)
         _output(args, reply, "Saved set_ui_verify")
         return EXIT_OK

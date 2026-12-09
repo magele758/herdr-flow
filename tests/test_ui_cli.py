@@ -11,8 +11,9 @@ import unittest
 from unittest.mock import patch
 
 from hflow import cli, ui_verify
+from hflow.ui_verify import UiVerifyRunResult
 from hflow.contracts import (
-    AuditVerdict, ExecutionSpec, EXIT_FAILED, EXIT_FORBIDDEN, EXIT_INVALID_INPUT, EXIT_OK,
+    AuditVerdict, CloseoutResult, ExecutionSpec, EXIT_FAILED, EXIT_FORBIDDEN, EXIT_INVALID_INPUT, EXIT_OK,
     SHORTCUT_MODES, UI_TELEMETRY_SUMMARY_TYPE, WorkerIdentity,
 )
 from hflow.ledger import Ledger
@@ -246,6 +247,50 @@ class UiCliTests(unittest.TestCase):
             self.assertEqual(formation.call_args.args[0].ui_verify.mode, "off")
             self.assertEqual(formation.call_args.args[0].ui_verify.record_command, "")
 
+    def test_ui_criteria_and_dual_review_parse_into_policy(self):
+        raw = {
+            "version": "3.0", "repoPath": str(self.repo), "taskId": "opc", "project": "p",
+            "formation": "solo", "title": "UI", "description": "keep",
+            "uiVerify": {
+                "mode": "always", "baseUrl": "http://127.0.0.1:9", "reviewer": "codex",
+                "acceptanceCriteria": ["kept from spec"], "dualReview": True,
+            },
+        }
+        path = self.spec_file(raw)
+        with patch.object(cli, "probe_fleet", return_value=[]), \
+                patch.object(cli, "FormationOrchestrator") as formation:
+            formation.return_value.execute.return_value = {"ok": True}
+            self.invoke("run", "--spec-file", path)
+            kept = formation.call_args.args[0].ui_verify
+            self.assertEqual(kept.acceptance_criteria, ["kept from spec"])
+            self.assertTrue(kept.dual_review)
+            self.invoke(
+                "decompose", "--spec-file", path,
+                "--ui-criteria", " button visible ", "--ui-criteria", "",
+                "--ui-criteria", "no overflow", "--ui-dual-review",
+            )
+            overlaid = formation.call_args.args[0].ui_verify
+            self.assertEqual(overlaid.acceptance_criteria, ["button visible", "no overflow"])
+            self.assertTrue(overlaid.dual_review)
+            self.assertEqual(overlaid.base_url, "http://127.0.0.1:9")
+            self.assertEqual(overlaid.mode, "always")
+            for mode in ("race", "pair", "relay", "audit"):
+                with self.subTest(mode=mode):
+                    self.invoke(mode, "ship", "--repo", str(self.repo), "--ui-criteria", "readable type", "--ui-dual-review")
+                    spec = formation.call_args.args[0]
+                    self.assertEqual(spec.formation, mode)
+                    self.assertEqual(spec.ui_verify.acceptance_criteria, ["readable type"])
+                    self.assertTrue(spec.ui_verify.dual_review)
+                    self.assertEqual(spec.ui_verify.mode, "auto")
+        with patch.object(ui_verify, "run_ui_verification", return_value=UiVerifyRunResult(status="not_run", reason="non_ui")) as run:
+            self.invoke(
+                "ui-verify", "--run", "run-1", "--repo", str(self.repo),
+                "--ui-criteria", "contrast", "--ui-dual-review",
+            )
+        policy = run.call_args.args[0].ui_verify
+        self.assertEqual(policy.acceptance_criteria, ["contrast"])
+        self.assertTrue(policy.dual_review)
+
     def test_config_set_ui_verify_round_trip(self):
         code, out, err = self.call(
             "config", "set-ui-verify", "--mode", "always", "--reviewer", "codex",
@@ -267,8 +312,68 @@ class UiCliTests(unittest.TestCase):
         self.assertEqual(self.call("config", "set-ui-verify", "--reset")[0], EXIT_OK)
         saved = json.loads((self.home / "config.json").read_text(encoding="utf-8"))
         self.assertNotIn("ui_verify", saved)
+        data = self.invoke("config", "set-ui-verify", "--dual-review", "--no-cleanup-raw-capture")
+        self.assertEqual(data["state"]["ui_verify"]["dual_review"], True)
+        self.assertEqual(data["state"]["ui_verify"]["cleanup_raw_capture"], False)
+        saved = json.loads((self.home / "config.json").read_text(encoding="utf-8"))
+        self.assertEqual(saved["ui_verify"]["dual_review"], True)
+        self.assertEqual(saved["ui_verify"]["cleanup_raw_capture"], False)
+        data = self.invoke("config", "set-ui-verify", "--no-dual-review", "--cleanup-raw-capture")
+        self.assertEqual(data["state"]["ui_verify"]["dual_review"], False)
+        self.assertEqual(data["state"]["ui_verify"]["cleanup_raw_capture"], True)
+        self.assertEqual(data["state"]["ui_verify"]["mode"], "auto")
+        self.assertEqual(self.call("config", "set-ui-verify", "--dual-review", "--no-dual-review")[0], 2)
         code, out, err = self.call("config", "show")
         self.assertIn("[UI verify] mode=auto reviewer=- review=auto max=20s block_on=p0", out)
+
+    def test_closeout_passes_run_scoped_cleanup_ui_fn(self):
+        scratch = self.ledger.run_dir("run-1") / "ui-verify"
+        scratch.mkdir(parents=True)
+        (scratch / "raw.bin").write_bytes(b"raw-capture")
+        artifact = self.ledger.run_dir("run-1") / "artifact.json"
+        artifact.write_text("{}\n", encoding="utf-8")
+        other = self.ledger.run_dir("run-other") / "ui-verify"
+        other.mkdir(parents=True)
+        (other / "keep.bin").write_bytes(b"other-run")
+        probe = self.root / "hflow-ui-probe-orphan"
+        probe.mkdir()
+        (probe / "frame.png").write_bytes(b"png")
+        pub = self.root / "hflow-ui-pub-orphan"
+        pub.mkdir()
+        self.ledger.update_run_status("run-1", "awaiting_closeout", summary={
+            "work_dir": str(self.repo), "branch": "hf-feature", "subject_sha": self.head,
+        })
+        with patch.object(cli, "run_closeout", return_value=CloseoutResult(True, "manual", "plan_ready")) as closeout, \
+                patch.object(cli.prune, "cleanup_orphaned_tmp") as orphan:
+            self.invoke("closeout", "--run", "run-1", "--repo", str(self.repo))
+            cleanup_ui = closeout.call_args.kwargs["cleanup_ui_fn"]
+            self.assertTrue(scratch.is_dir())
+            outcome = cleanup_ui()
+            orphan.assert_not_called()
+        self.assertTrue(outcome["ok"])
+        self.assertEqual([Path(path).resolve() for path in outcome["removed"]], [scratch.resolve()])
+        self.assertFalse(scratch.exists())
+        self.assertTrue(artifact.is_file())
+        self.assertTrue((other / "keep.bin").is_file())
+        self.assertTrue((probe / "frame.png").is_file())
+        self.assertTrue(pub.is_dir())
+
+    def test_prune_json_dry_run_and_worker_exit_3(self):
+        home = self.home
+        scratch = home / "runs" / "stale" / "ui-verify"
+        scratch.mkdir(parents=True)
+        (scratch / "frame.bin").write_bytes(b"y" * 2048)
+        with patch.dict(os.environ, {"HFLOW_HOME": str(home)}):
+            planned = self.invoke("prune", "--no-tmp", "--no-media")
+            self.assertTrue(planned["dry_run"])
+            self.assertEqual(planned["deleted_count"], 0)
+            self.assertGreater(planned["reclaimed_bytes"], 0)
+            self.assertTrue((scratch / "frame.bin").is_file())
+            code, out, err = self.call("prune", "--json", worker=True)
+        self.assertEqual((code, out), (3, ""))
+        self.assertEqual(code, EXIT_FORBIDDEN)
+        self.assertIn("prune", err)
+        self.assertTrue((scratch / "frame.bin").is_file())
 
     def test_closeout_and_status_follow_ui_visual(self):
         self.ledger.update_run_status("run-1", "awaiting_closeout", summary={

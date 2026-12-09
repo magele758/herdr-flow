@@ -60,7 +60,7 @@ flowchart TB
 
 3. **Strict Worker Boundary / 受控 Worker 数据面**
    - Worker processes run with `HFLOW_WORKER=1` and bound identity (`HFLOW_RUN_ID`, `HFLOW_TASK_ID`, `HFLOW_ATTEMPT_ID`).
-   - All control-plane commands (`run`, `race`, `relay`, `pair`, `decompose`, `audit`, `spawn`, `closeout`, `graph`, `watch`, `ui`, etc.) are rejected before argument parsing with exit code `3`.
+   - All control-plane commands (`run`, `race`, `relay`, `pair`, `decompose`, `audit`, `spawn`, `closeout`, `prune`, `graph`, `watch`, `ui`, etc.) are rejected before argument parsing with exit code `3`.
    - Workers may only call the explicit data-plane allowlist when instructed by their briefing: `mention`, `note add/next`, `wait --for`, `artifact add/list`, `verdict submit/show`, `board show`, `status`.
 
 4. **Multi-Surface Real-Time Pipe & DAG Visualization (Read-Only + Jump to Terminal)**
@@ -166,6 +166,17 @@ hflow run --from-next <checkpoint-id>
 # Plan-first closeout (preview first, apply only with explicit --apply)
 hflow closeout --run <run-id>
 hflow closeout --run <run-id> --apply
+
+# UI video gate: repeatable acceptance criteria and a second keyframe reviewer.
+# The same flags work on run, decompose, race, pair, relay, audit, and ui-verify.
+# Keyframe review accepts the grok slot (alongside agy and codex).
+hflow run --ui-criteria "primary button is visible" --ui-criteria "no overflow" --ui-dual-review
+hflow ui-verify --run <run-id> --reviewer grok --review-mode keyframes --ui-dual-review
+
+# Disk GC is a dry-run plan until --apply. The summary lists reclaimable items and total MB.
+hflow prune
+hflow prune --days 7 --max-mb 500 --json
+hflow prune --apply
 ```
 
 ### 4. Inspect Pipe & DAG Graphs
@@ -223,6 +234,7 @@ src/hflow/
   resources.py     # L3 Compute Resources (runner probes, failure-domain backoff, verify)
   fleet.py         # SSH/tmux multi-machine fleet & optional Git branch hub
   qa_closeout.py   # Verification-first QA loop & plan-first Git closeout
+  prune.py         # Disk GC for UI scratch, expired media, and orphaned temp dirs
   formations.py    # 5 formations orchestrator (race, relay, pair, decompose, audit, solo)
   executor.py      # Herdr / headless / remote SSH-tmux worker execution
   v1_driver.py     # Interactive Herdr terminal launcher, wait guard & v1 batch compat
