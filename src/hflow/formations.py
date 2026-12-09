@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from concurrent.futures import Future, ThreadPoolExecutor
 from dataclasses import dataclass, field, replace
+import inspect
 import json
 from pathlib import Path
 import re
@@ -16,6 +17,14 @@ import time
 from typing import Any, Protocol
 
 from . import memory as memory_module, model_stack, repo_rules, ui_verify, v1_driver, viz_auto
+
+try:
+    from . import prune
+except ImportError:  # flat import / single-file embed
+    try:
+        import prune
+    except ImportError:
+        prune = None
 from .comms import EventComms
 from .contracts import (
     AuditVerdict, BoardTask, Briefing, DEFAULT_MAX_CONCURRENT_JOBS, EventEmitter,
@@ -205,6 +214,96 @@ def _blocking_p0_feedback(result: Any) -> tuple[list[str], str]:
         feedback = str(getattr(result, "reason", "") or "").strip() or "UI verification reported a blocking P0"
         lines = [feedback]
     return lines, feedback
+
+
+def _display_value(value: Any) -> str | None:
+    if isinstance(value, bool) or value is None:
+        return None
+    if isinstance(value, float):
+        if value != value or value in (float("inf"), float("-inf")):
+            return None
+        return f"{value:.3f}".rstrip("0").rstrip(".") or "0"
+    if isinstance(value, int):
+        return str(value)
+    if isinstance(value, str):
+        text = " ".join(value.split())
+        return text or None
+    return None
+
+
+def _is_failed_criterion(entry: dict[str, Any]) -> bool:
+    for key in ("passed", "ok", "met"):
+        value = entry.get(key)
+        if isinstance(value, bool):
+            return not value
+    for key in ("status", "decision", "result"):
+        value = entry.get(key)
+        if isinstance(value, str) and value.strip():
+            state = value.strip().lower()
+            if state in {"pass", "passed", "ok", "met", "success"}:
+                return False
+            if state in {"fail", "failed", "block", "blocked", "error"}:
+                return True
+    return True
+
+
+def _review_criteria_results(result: Any) -> list[Any]:
+    review = getattr(result, "review", None)
+    if not isinstance(review, dict):
+        return []
+    found = review.get("criteria_results")
+    if found is None:
+        verdict = review.get("verdict")
+        if isinstance(verdict, dict):
+            found = verdict.get("criteria_results")
+    return list(found) if isinstance(found, list) else []
+
+
+def _failed_criteria_lines(result: Any) -> list[str]:
+    lines: list[str] = []
+    for entry in _review_criteria_results(result):
+        if isinstance(entry, str):
+            text = " ".join(entry.split())
+            if text:
+                lines.append(f"Failed criterion: criterion={text}")
+            continue
+        if not isinstance(entry, dict) or not _is_failed_criterion(entry):
+            continue
+        parts: list[str] = []
+        for key in ("criterion", "evidence", "timestamp_sec"):
+            shown = _display_value(entry.get(key))
+            if shown is not None:
+                parts.append(f"{key}={shown}")
+        if parts:
+            lines.append("Failed criterion: " + "; ".join(parts))
+    return lines
+
+
+def _blocking_p0_detail_lines(result: Any) -> list[str]:
+    """Structured P0 context beyond the one-line summary already sent to the worker."""
+    lines: list[str] = []
+    detail_keys = ("timestamp_sec", "category", "evidence", "suggested_fix")
+    for item in list(getattr(result, "blocking_p0", None) or []):
+        if not isinstance(item, dict):
+            continue
+        if not any(_display_value(item.get(key)) is not None for key in detail_keys):
+            continue
+        parts: list[str] = []
+        for key in ("timestamp_sec", "category", "summary", "evidence", "suggested_fix"):
+            shown = _display_value(item.get(key))
+            if shown is not None:
+                parts.append(f"{key}={shown}")
+        if parts:
+            lines.append("P0 " + "; ".join(parts))
+    return lines
+
+
+def _enrich_ui_fix_feedback(result: Any, feedback: str) -> str:
+    extra = [*_failed_criteria_lines(result), *_blocking_p0_detail_lines(result)]
+    if not extra:
+        return feedback
+    parts = [feedback, *extra] if feedback else extra
+    return "\n".join(parts)
 
 
 def _ui_verify_gate(payload: dict[str, Any], *, blocked: bool | None = None) -> dict[str, Any]:
@@ -690,14 +789,44 @@ class FormationOrchestrator:
             pass
 
     def _cleanup_aborted_run(self) -> None:
-        cleanup_full = getattr(self.executor, "cleanup", None)
-        if callable(cleanup_full):
-            try:
-                cleanup_full()
+        try:
+            cleanup_full = getattr(self.executor, "cleanup", None)
+            if callable(cleanup_full):
+                try:
+                    cleanup_full()
+                    return
+                except Exception:
+                    pass
+            self._cleanup_all_workers()
+        finally:
+            self._cleanup_ui_scratch()
+
+    def _cleanup_ui_scratch(self) -> None:
+        """Drop this run's ui-verify scratch. Artifacts stay on disk."""
+        if self.ledger is None or not self.run_id:
+            return
+        run_dir = None
+        try:
+            run_dir = self.ledger.run_dir(self.run_id)
+            if prune is not None:
+                prune.cleanup_run_ui_scratch(run_dir)
+        except Exception:
+            pass
+        if run_dir is not None:
+            self._remove_leftover_ui_verify(run_dir)
+
+    @staticmethod
+    def _remove_leftover_ui_verify(run_dir: Path | str) -> None:
+        try:
+            root = Path(run_dir).resolve()
+            scratch = root / "ui-verify"
+            if scratch.is_symlink() or not scratch.is_dir():
                 return
-            except Exception:
-                pass
-        self._cleanup_all_workers()
+            if scratch.resolve().parent != root:
+                return
+            shutil.rmtree(scratch)
+        except Exception:
+            pass
 
     def _finish(self, result: dict[str, Any]) -> dict[str, Any]:
         result = {
@@ -1152,11 +1281,19 @@ class FormationOrchestrator:
         )
 
     def _invoke_ui_verify(self, attempt: _Attempt, spec: ExecutionSpec | None = None) -> Any:
+        active_spec = spec or self.spec
+        ui_criteria = list(getattr(active_spec.ui_verify, "acceptance_criteria", None) or [])
+        spec_criteria = list(getattr(active_spec, "criteria", None) or [])
+        if not ui_criteria and spec_criteria:
+            active_spec = replace(
+                active_spec,
+                ui_verify=replace(active_spec.ui_verify, acceptance_criteria=list(spec_criteria)),
+            )
         run_dir = None
         if self.ledger is not None and self.run_id:
             run_dir = self.ledger.run_dir(self.run_id)
         return ui_verify.run_ui_verification(
-            spec or self.spec,
+            active_spec,
             work_dir=attempt.task.work_dir,
             run_dir=run_dir,
             base_sha=self.base_sha,
@@ -1238,6 +1375,7 @@ class FormationOrchestrator:
         )
         if bool(getattr(result, "blocked", False)) and policy.on_fail == "once" and has_p0_failure:
             defects, feedback = _blocking_p0_feedback(result)
+            feedback = _enrich_ui_fix_feedback(result, feedback)
             fixed = self._dispatch_ui_fix_once(attempt, defects, feedback)
             if fixed and str(self.spec.verify_command or "").strip():
                 verified = self._verify(attempt, self.spec.verify_command, check_id="ui_recheck")
@@ -1342,12 +1480,31 @@ class FormationOrchestrator:
             ui_gate = _ui_verify_gate(ui_payload, blocked=False if warn else None)
         active = self._closeout_workspace(active)
         apply = self.spec.closeout_policy.mode in ("auto_merge", "open_pr")
-        closeout = run_closeout(
-            qa_spec, repo_path=self.repo, work_dir=active.task.work_dir, work_branch=active.task.branch,
-            apply=apply, emitter=self._run_events, expected_verified_sha=active.sha or None,
-            cleanup_terminals_fn=getattr(self.executor, "cleanup", None), comms=self.comms, run_id=self.run_id,
-            included_tasks=included_tasks, ui_gate=ui_gate,
-        )
+
+        def cleanup_ui() -> None:
+            if self.ledger is not None and self.run_id:
+                self._cleanup_ui_scratch()
+
+        closeout_kwargs: dict[str, Any] = {
+            "repo_path": self.repo,
+            "work_dir": active.task.work_dir,
+            "work_branch": active.task.branch,
+            "apply": apply,
+            "emitter": self._run_events,
+            "expected_verified_sha": active.sha or None,
+            "cleanup_terminals_fn": getattr(self.executor, "cleanup", None),
+            "comms": self.comms,
+            "run_id": self.run_id,
+            "included_tasks": included_tasks,
+            "ui_gate": ui_gate,
+            "cleanup_ui_fn": cleanup_ui,
+        }
+        accepted = inspect.signature(run_closeout).parameters
+        if "cleanup_ui_fn" not in accepted and not any(
+            param.kind is inspect.Parameter.VAR_KEYWORD for param in accepted.values()
+        ):
+            closeout_kwargs.pop("cleanup_ui_fn")
+        closeout = run_closeout(qa_spec, **closeout_kwargs)
         context.update(ok=closeout.ok, closeout=closeout.to_dict(), work_dir=active.task.work_dir, branch=active.task.branch)
         if not closeout.ok:
             context.update(status="failed", reason=closeout.summary)
