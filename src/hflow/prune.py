@@ -1,10 +1,43 @@
-"""Stdlib-only prune contract stub. Downstream shards fill in deletion."""
+"""Stdlib-only disk GC and orphaned temporary cleanup.
+
+Deletion is limited to UI scratch, expired or over-budget media, and direct
+children of the scan roots whose names use an hflow temp prefix. Symbolic
+links are never followed and never treated as something to remove.
+"""
 
 from __future__ import annotations
 
 from dataclasses import asdict, dataclass
+import json
+import os
 from pathlib import Path
-from typing import Any
+import tempfile
+import time
+from typing import Any, NamedTuple
+
+from .contracts import hflow_home, utc_now_iso
+
+
+# Longer prefixes first so classification matches the most specific rule.
+SAFE_TMP_PREFIXES: tuple[str, ...] = (
+    "hflow-ui-probe-",
+    "hflow-ui-pub-",
+    "hflow-ui-",
+    "hflow-audit-",
+    "hflow-vlm-",
+    "hflow-shard-check-",
+    "hflow-",
+)
+PROBE_PUB_PREFIXES: tuple[str, ...] = ("hflow-ui-probe-", "hflow-ui-pub-")
+MEDIA_SUFFIXES: frozenset[str] = frozenset({".mp4", ".webm"})
+PROTECTED_JSON_NAMES: frozenset[str] = frozenset({
+    "review.json",
+    "result.json",
+    "telemetry.json",
+    "manifest.json",
+    "pruned.json",
+})
+ACTIVE_RUN_STATUSES: frozenset[str] = frozenset({"running", "paused"})
 
 
 @dataclass
@@ -58,16 +91,363 @@ class PruneReport:
         return asdict(self)
 
 
+class _Media(NamedTuple):
+    path: Path
+    size: int
+    mtime: float
+    run_id: str
+    artifact_dir: Path
+
+
+def _nonnegative(value: float) -> float:
+    try:
+        number = float(value)
+    except (TypeError, ValueError):
+        return 0.0
+    if number != number or number in (float("inf"), float("-inf")) or number < 0:
+        return 0.0
+    return number
+
+
+def _failure(errors: list[str]) -> bool:
+    return any(not line.startswith("skip symlink:") for line in errors)
+
+
+def _dedupe_dirs(paths: list[Path]) -> list[Path]:
+    seen: list[Path] = []
+    for raw in paths:
+        try:
+            resolved = Path(raw).expanduser().resolve(strict=False)
+        except OSError:
+            continue
+        if resolved not in seen:
+            seen.append(resolved)
+    return seen
+
+
+def _default_tmp_dirs() -> list[Path]:
+    """Resolved, de-duplicated default scan roots."""
+    return _dedupe_dirs([Path(tempfile.gettempdir()), Path("/tmp")])
+
+
+def _broad_temp_root(path: Path) -> bool:
+    """Temp roots are scan boundaries, not active worktrees."""
+    try:
+        resolved = path.expanduser().resolve(strict=False)
+    except OSError:
+        return False
+    broad = {
+        Path("/tmp").resolve(),
+        Path("/var/tmp").resolve(),
+        Path("/private/tmp").resolve(),
+        Path(tempfile.gettempdir()).resolve(),
+    }
+    return resolved in broad
+
+
+def _protected_path(path: Path) -> bool:
+    """Reject filesystem roots and temp roots so one broad path cannot shield every child."""
+    if _broad_temp_root(path):
+        return False
+    try:
+        resolved = path.expanduser().resolve(strict=False)
+    except OSError:
+        resolved = path.expanduser()
+    return resolved.is_absolute() and len(resolved.parts) > 2
+
+
+def _identity(path: Path) -> Path:
+    try:
+        if path.is_symlink():
+            return path.expanduser().absolute()
+        return path.expanduser().resolve(strict=False)
+    except OSError:
+        return path.expanduser().absolute()
+
+
+def _overlap_keys(path: Path) -> list[Path]:
+    """Absolute path plus its resolved path, so a symlink active root still protects the target."""
+    keys: list[Path] = []
+    try:
+        absolute = path.expanduser().absolute()
+    except OSError:
+        absolute = path
+    keys.append(absolute)
+    try:
+        resolved = path.expanduser().resolve(strict=False)
+    except OSError:
+        resolved = absolute
+    if resolved not in keys:
+        keys.append(resolved)
+    return keys
+
+
+def _overlaps(path: Path, protected: list[Path]) -> bool:
+    if path.is_symlink():
+        return False
+    current_keys = _overlap_keys(path)
+    for item in protected:
+        if not _protected_path(item):
+            continue
+        for current in current_keys:
+            for other in _overlap_keys(item):
+                if current == other:
+                    return True
+                try:
+                    current.relative_to(other)
+                    return True
+                except ValueError:
+                    pass
+                try:
+                    other.relative_to(current)
+                    return True
+                except ValueError:
+                    pass
+    return False
+
+
+def _matches_tmp_prefix(name: str) -> bool:
+    return any(name.startswith(prefix) for prefix in SAFE_TMP_PREFIXES)
+
+
+def _is_probe_or_pub(name: str) -> bool:
+    return name.startswith(PROBE_PUB_PREFIXES)
+
+
+def _find_symlink(path: Path) -> Path | None:
+    if path.is_symlink():
+        return path
+    if not path.is_dir():
+        return None
+    for dirpath, dirnames, filenames in os.walk(path, followlinks=False):
+        base = Path(dirpath)
+        for name in dirnames:
+            child = base / name
+            if child.is_symlink():
+                return child
+        dirnames[:] = [name for name in dirnames if not (base / name).is_symlink()]
+        for name in filenames:
+            child = base / name
+            if child.is_symlink():
+                return child
+    return None
+
+
+def _contains_git_worktree(path: Path) -> bool:
+    """True when ``path`` is or contains a checkout without following links."""
+    if path.is_symlink() or not path.is_dir():
+        return False
+    if _has_git_marker(path):
+        return True
+    for dirpath, dirnames, _filenames in os.walk(path, followlinks=False):
+        base = Path(dirpath)
+        kept: list[str] = []
+        for name in dirnames:
+            child = base / name
+            if child.is_symlink():
+                continue
+            if _has_git_marker(child):
+                return True
+            kept.append(name)
+        dirnames[:] = kept
+    return False
+
+
+def _has_git_marker(path: Path) -> bool:
+    git = path / ".git"
+    try:
+        git.lstat()
+    except OSError:
+        return False
+    return True
+
+
+def _newest_mtime(path: Path) -> float:
+    newest = path.lstat().st_mtime
+    if not path.is_dir():
+        return newest
+    for dirpath, dirnames, filenames in os.walk(path, followlinks=False):
+        base = Path(dirpath)
+        kept: list[str] = []
+        for name in dirnames:
+            child = base / name
+            if child.is_symlink():
+                continue
+            kept.append(name)
+            try:
+                newest = max(newest, child.lstat().st_mtime)
+            except OSError:
+                pass
+        dirnames[:] = kept
+        for name in filenames:
+            child = base / name
+            if child.is_symlink():
+                continue
+            try:
+                newest = max(newest, child.lstat().st_mtime)
+            except OSError:
+                pass
+    return newest
+
+
+def _tree_size(path: Path) -> int:
+    if path.is_symlink():
+        return 0
+    if path.is_file():
+        return path.lstat().st_size
+    if not path.is_dir():
+        return 0
+    total = 0
+    for dirpath, dirnames, filenames in os.walk(path, followlinks=False):
+        base = Path(dirpath)
+        dirnames[:] = [name for name in dirnames if not (base / name).is_symlink()]
+        for name in filenames:
+            child = base / name
+            if child.is_symlink():
+                continue
+            try:
+                total += child.lstat().st_size
+            except OSError:
+                pass
+    return total
+
+
+def _delete_tree(path: Path) -> None:
+    """Remove a real file or directory tree. Caller must have rejected symlinks."""
+    if path.is_symlink():
+        raise OSError(f"skip symlink: {path}")
+    if path.is_file():
+        path.unlink()
+        return
+    if not path.is_dir():
+        return
+    for child in sorted(path.iterdir(), key=lambda item: item.name):
+        if child.is_symlink():
+            raise OSError(f"skip symlink: {child}")
+        _delete_tree(child)
+    path.rmdir()
+
+
+def _is_blocked_payload(path: Path, *, keep_verdicts: bool) -> bool:
+    name = path.name.lower()
+    if name in PROTECTED_JSON_NAMES:
+        return True
+    if not name.endswith(".json"):
+        return False
+    if keep_verdicts:
+        return True
+    return "verdict" in name or path.parent.name == "verdicts"
+
+
+def _atomic_write_text(path: Path, text: str) -> None:
+    if path.is_symlink() or path.parent.is_symlink():
+        raise OSError(f"skip symlink: {path}")
+    fd, temporary = tempfile.mkstemp(prefix=".prune-", dir=path.parent)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as handle:
+            handle.write(text)
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.replace(temporary, path)
+    except Exception:
+        try:
+            os.unlink(temporary)
+        except OSError:
+            pass
+        raise
+
+
+def _write_pruned_note(artifact_dir: Path, names: list[str]) -> None:
+    if artifact_dir.is_symlink() or not artifact_dir.is_dir():
+        raise OSError(f"skip symlink: {artifact_dir}")
+    if artifact_dir.parent.name != "artifacts":
+        raise OSError(f"refused pruned note outside an artifact directory: {artifact_dir}")
+    note = artifact_dir / "pruned.json"
+    if note.is_symlink():
+        raise OSError(f"skip symlink: {note}")
+    previous: list[str] = []
+    if note.is_file():
+        try:
+            payload = json.loads(note.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            payload = {}
+        raw = payload.get("pruned") if isinstance(payload, dict) else None
+        if isinstance(raw, list):
+            previous = [str(item) for item in raw if isinstance(item, str) and item not in {"", "."}]
+    merged = list(previous)
+    for name in names:
+        if name and name not in merged and name.lower() not in PROTECTED_JSON_NAMES:
+            merged.append(name)
+    body = {
+        "schema_version": 1,
+        "pruned": merged,
+        "timestamp": _now_iso(),
+    }
+    _atomic_write_text(note, json.dumps(body, ensure_ascii=False, indent=2) + "\n")
+
+
+def _now_iso() -> str:
+    return utc_now_iso()
+
+
+def _note_dir(media: Path) -> Path:
+    parent = media.parent
+    if parent.name == "files":
+        return parent.parent
+    return parent
+
+
 def cleanup_run_ui_scratch(run_dir: Path | str, *, dry_run: bool = False) -> dict[str, Any]:
-    """Report UI scratch under one run. The stub does not delete."""
-    return {
+    """Remove ``<run_dir>/ui-verify`` only.
+
+    Artifacts, the ledger database, and any symlink are left untouched.
+    ``dry_run`` reports the same bytes and paths without deleting them.
+    """
+    root = Path(run_dir)
+    result: dict[str, Any] = {
         "ok": True,
         "dry_run": bool(dry_run),
-        "run_dir": str(Path(run_dir)),
+        "run_dir": str(root),
         "removed": [],
         "reclaimed_bytes": 0,
         "errors": [],
     }
+    if root.is_symlink():
+        result["errors"].append(f"skip symlink: {root}")
+        return result
+    if not root.exists():
+        return result
+    if not root.is_dir():
+        result["ok"] = False
+        result["errors"].append(f"delete failed: {root}: not a directory")
+        return result
+    scratch = root / "ui-verify"
+    if scratch.is_symlink():
+        result["errors"].append(f"skip symlink: {scratch}")
+        return result
+    if not scratch.exists():
+        return result
+    if not scratch.is_dir():
+        result["ok"] = False
+        result["errors"].append(f"delete failed: {scratch}: not a directory")
+        return result
+    link = _find_symlink(scratch)
+    if link is not None:
+        result["errors"].append(f"skip symlink: {link}")
+        return result
+    try:
+        result["reclaimed_bytes"] = _tree_size(scratch)
+        result["removed"] = [str(scratch)]
+        if not dry_run:
+            _delete_tree(scratch)
+            if scratch.exists():
+                raise OSError("directory still exists")
+    except OSError as exc:
+        result["ok"] = False
+        result["removed"] = []
+        result["reclaimed_bytes"] = 0
+        result["errors"].append(f"delete failed: {scratch}: {exc}")
+    return result
 
 
 def cleanup_orphaned_tmp(
@@ -77,37 +457,491 @@ def cleanup_orphaned_tmp(
     dry_run: bool = True,
     active_paths: set[str] | None = None,
 ) -> dict[str, Any]:
-    """Report orphaned temp dirs. The stub does not delete."""
+    """Delete aged direct children of the temp roots that use an hflow prefix.
+
+    Default roots are the resolved, de-duplicated pair of
+    ``tempfile.gettempdir()`` and ``/tmp``. Only one path component under each
+    root is eligible. Active paths, live worktrees they reference, symlinks,
+    and entries newer than ``max_age_hours`` stay. ``hflow-ui-probe-*`` and
+    ``hflow-ui-pub-*`` follow the same age rule, including ``max_age_hours == 0``,
+    and are not given extra retention. A non-probe directory that contains a
+    git worktree referenced by ``active_paths`` is skipped even when it is old.
+    """
+    age_limit = _nonnegative(max_age_hours)
+    scan_dirs = _default_tmp_dirs() if tmp_dirs is None else _dedupe_dirs(list(tmp_dirs))
+    protected = [Path(path) for path in (active_paths or ()) if str(path).strip()]
+    removed: list[str] = []
+    skipped: list[dict[str, str]] = []
+    errors: list[str] = []
+    items: list[dict[str, Any]] = []
+    reclaimed = 0
+    now = time.time()
+    seen: set[Path] = set()
+
+    for root in scan_dirs:
+        if root.is_symlink():
+            errors.append(f"skip symlink: {root}")
+            continue
+        if not root.is_dir():
+            continue
+        try:
+            children = sorted(root.iterdir(), key=lambda item: item.name)
+        except OSError as exc:
+            errors.append(f"scan failed: {root}: {exc}")
+            continue
+        for child in children:
+            if not _matches_tmp_prefix(child.name):
+                continue
+            identity = _identity(child) if not child.is_symlink() else child
+            if identity in seen:
+                continue
+            seen.add(identity)
+            if child.is_symlink():
+                message = f"skip symlink: {child}"
+                errors.append(message)
+                skipped.append({"path": str(child), "reason": "symlink"})
+                continue
+            if not child.is_dir() and not child.is_file():
+                skipped.append({"path": str(child), "reason": "unsupported"})
+                continue
+            if _overlaps(child, protected):
+                reason = "active"
+                if not _is_probe_or_pub(child.name) and child.is_dir() and _contains_git_worktree(child):
+                    reason = "active_worktree"
+                skipped.append({"path": str(child), "reason": reason})
+                continue
+            link = _find_symlink(child)
+            if link is not None:
+                errors.append(f"skip symlink: {link}")
+                skipped.append({"path": str(child), "reason": "symlink"})
+                continue
+            try:
+                newest = _newest_mtime(child)
+                size = _tree_size(child)
+            except OSError as exc:
+                errors.append(f"stat failed: {child}: {exc}")
+                skipped.append({"path": str(child), "reason": "stat"})
+                continue
+            age_secs = max(0.0, now - newest)
+            # max_age_hours == 0 cleans every eligible entry, including probe/pub.
+            if age_limit > 0 and (age_secs / 3600.0) < age_limit:
+                skipped.append({"path": str(child), "reason": "fresh"})
+                continue
+            item = PruneItem(
+                kind="tmp",
+                path=str(child),
+                size_bytes=size,
+                age_secs=age_secs,
+                reason="orphaned_tmp",
+            )
+            if not dry_run:
+                try:
+                    if child.is_file():
+                        child.unlink()
+                    else:
+                        _delete_tree(child)
+                    if child.exists():
+                        raise OSError("path still exists")
+                except OSError as exc:
+                    errors.append(f"delete failed: {child}: {exc}")
+                    skipped.append({"path": str(child), "reason": "delete"})
+                    continue
+            removed.append(str(child))
+            reclaimed += size
+            items.append(item.to_dict())
+
     return {
-        "ok": True,
+        "ok": not _failure(errors),
         "dry_run": bool(dry_run),
         "max_age_hours": float(max_age_hours),
-        "tmp_dirs": [str(Path(path)) for path in (tmp_dirs or [])],
-        "active_paths": sorted(active_paths or ()),
-        "removed": [],
-        "skipped": [],
-        "reclaimed_bytes": 0,
-        "errors": [],
+        "tmp_dirs": [str(path) for path in scan_dirs],
+        "active_paths": sorted(str(path) for path in (active_paths or ())),
+        "removed": removed,
+        "skipped": skipped,
+        "reclaimed_bytes": reclaimed,
+        "errors": errors,
+        "items": items,
     }
 
 
-def _empty_report(summary: str, *, dry_run: bool) -> PruneReport:
+def _open_ledger(runs_dir: Path, ledger: Any) -> tuple[Any, list[str], bool]:
+    """Return ``(ledger, errors, blocked)``.
+
+    A missing database is not an error. A present database that cannot be
+    read blocks deletion so active runs cannot be guessed.
+    """
+    if ledger is not None:
+        return ledger, [], False
+    db_path = runs_dir.parent / "ledger.db"
+    if not db_path.exists() and not db_path.is_symlink():
+        return None, [], False
+    if db_path.is_symlink():
+        return None, [f"skip symlink: {db_path}"], True
+    if not db_path.is_file():
+        return None, [f"ledger open failed: {db_path}: not a file"], True
+    try:
+        from .ledger import Ledger
+
+        return Ledger(db_path, runs_dir), [], False
+    except Exception as exc:
+        return None, [f"ledger open failed: {db_path}: {exc}"], True
+
+
+def _active_runs(ledger: Any) -> tuple[list[str], list[Path], list[str], bool]:
+    if ledger is None or not hasattr(ledger, "list_runs"):
+        return [], [], [], False
+    try:
+        try:
+            runs = ledger.list_runs(limit=1_000_000)
+        except TypeError:
+            runs = ledger.list_runs()
+    except Exception as exc:
+        return [], [], [f"ledger list_runs failed: {exc}"], True
+    active_ids: list[str] = []
+    worktrees: list[Path] = []
+    errors: list[str] = []
+    for run in runs or []:
+        if not isinstance(run, dict):
+            continue
+        status = str(run.get("status") or "").strip().lower()
+        run_id = str(run.get("run_id") or "").strip()
+        if status not in ACTIVE_RUN_STATUSES or not run_id:
+            continue
+        active_ids.append(run_id)
+        if not hasattr(ledger, "list_attempts"):
+            continue
+        try:
+            attempts = ledger.list_attempts(run_id)
+        except Exception as exc:
+            errors.append(f"ledger list_attempts failed: {run_id}: {exc}")
+            continue
+        for attempt in attempts or []:
+            if not isinstance(attempt, dict):
+                continue
+            work = str(attempt.get("work_dir") or "").strip()
+            if work:
+                worktrees.append(Path(work).expanduser())
+    return sorted(set(active_ids)), worktrees, errors, False
+
+
+def _safe_run_dir(runs_dir: Path, name: str) -> Path | None:
+    if not name or name in {".", ".."} or any(char in name for char in ("/", "\\", "\x00")):
+        return None
+    child = runs_dir / name
+    if child.is_symlink():
+        return None
+    try:
+        child.resolve().relative_to(runs_dir.resolve())
+    except (OSError, ValueError):
+        return None
+    return child
+
+
+def _iter_run_dirs(runs_dir: Path, errors: list[str]) -> list[Path]:
+    if runs_dir.is_symlink():
+        errors.append(f"skip symlink: {runs_dir}")
+        return []
+    if not runs_dir.exists():
+        return []
+    if not runs_dir.is_dir():
+        errors.append(f"scan failed: {runs_dir}: not a directory")
+        return []
+    found: list[Path] = []
+    try:
+        children = sorted(runs_dir.iterdir(), key=lambda item: item.name)
+    except OSError as exc:
+        errors.append(f"scan failed: {runs_dir}: {exc}")
+        return []
+    for child in children:
+        if child.is_symlink():
+            errors.append(f"skip symlink: {child}")
+            continue
+        if not child.is_dir():
+            continue
+        safe = _safe_run_dir(runs_dir, child.name)
+        if safe is None:
+            errors.append(f"skip symlink: {child}")
+            continue
+        found.append(safe)
+    return found
+
+
+def _scan_media(run_dir: Path, run_id: str, *, keep_verdicts: bool, errors: list[str]) -> list[_Media]:
+    artifacts = run_dir / "artifacts"
+    if artifacts.is_symlink():
+        errors.append(f"skip symlink: {artifacts}")
+        return []
+    if not artifacts.is_dir():
+        return []
+    found: list[_Media] = []
+    try:
+        artifact_dirs = sorted(artifacts.iterdir(), key=lambda item: item.name)
+    except OSError as exc:
+        errors.append(f"scan failed: {artifacts}: {exc}")
+        return []
+    for artifact in artifact_dirs:
+        if artifact.is_symlink():
+            errors.append(f"skip symlink: {artifact}")
+            continue
+        if not artifact.is_dir():
+            continue
+        # Published bundles store media directly in the artifact directory.
+        # The prune contract also names artifacts/<id>/files/.
+        found.extend(_media_in(artifact, run_id, artifact, keep_verdicts=keep_verdicts, errors=errors))
+        files_dir = artifact / "files"
+        if files_dir.is_symlink():
+            errors.append(f"skip symlink: {files_dir}")
+            continue
+        if files_dir.is_dir():
+            found.extend(_media_in(files_dir, run_id, artifact, keep_verdicts=keep_verdicts, errors=errors))
+    return found
+
+
+def _media_in(
+    directory: Path,
+    run_id: str,
+    artifact_dir: Path,
+    *,
+    keep_verdicts: bool,
+    errors: list[str],
+) -> list[_Media]:
+    found: list[_Media] = []
+    try:
+        children = sorted(directory.iterdir(), key=lambda item: item.name)
+    except OSError as exc:
+        errors.append(f"scan failed: {directory}: {exc}")
+        return found
+    for child in children:
+        if child.is_symlink():
+            if child.suffix.lower() in MEDIA_SUFFIXES:
+                errors.append(f"skip symlink: {child}")
+            continue
+        if not child.is_file():
+            continue
+        if _is_blocked_payload(child, keep_verdicts=keep_verdicts):
+            continue
+        if child.suffix.lower() not in MEDIA_SUFFIXES:
+            continue
+        try:
+            stat = child.lstat()
+        except OSError as exc:
+            errors.append(f"stat failed: {child}: {exc}")
+            continue
+        found.append(_Media(child, stat.st_size, stat.st_mtime, run_id, artifact_dir))
+    return found
+
+
+def _select_media(found: list[_Media], policy: PrunePolicy, now: float) -> list[PruneItem]:
+    max_age_days = _nonnegative(policy.max_age_days)
+    budget = _nonnegative(policy.max_total_mb) * 1024 * 1024
+    expired: list[_Media] = []
+    fresh: list[_Media] = []
+    for item in found:
+        age_secs = max(0.0, now - item.mtime)
+        if (age_secs / 86400.0) > max_age_days:
+            expired.append(item)
+        else:
+            fresh.append(item)
+    expired.sort(key=lambda item: (item.mtime, str(item.path)))
+    fresh.sort(key=lambda item: (item.mtime, str(item.path)))
+    chosen = [_media_item(item, now, "age_expired") for item in expired]
+    total = sum(item.size for item in fresh)
+    for item in fresh:
+        if total <= budget:
+            break
+        chosen.append(_media_item(item, now, "size_budget"))
+        total -= item.size
+    return chosen
+
+
+def _media_item(item: _Media, now: float, reason: str) -> PruneItem:
+    return PruneItem(
+        kind="media",
+        path=str(item.path),
+        size_bytes=item.size,
+        age_secs=max(0.0, now - item.mtime),
+        reason=reason,
+        run_id=item.run_id,
+    )
+
+
+def _apply_run_items(items: list[PruneItem]) -> tuple[int, int, list[str]]:
+    deleted = 0
+    reclaimed = 0
+    errors: list[str] = []
+    notes: dict[Path, list[str]] = {}
+    for item in items:
+        if item.kind == "tmp":
+            continue
+        path = Path(item.path)
+        if path.is_symlink():
+            errors.append(f"skip symlink: {path}")
+            continue
+        try:
+            if item.kind == "ui_scratch":
+                if path.name != "ui-verify":
+                    raise OSError("refused path outside ui-verify")
+                if not path.is_dir():
+                    continue
+                _delete_tree(path)
+                if path.exists():
+                    raise OSError("directory still exists")
+            elif item.kind == "media":
+                if path.suffix.lower() not in MEDIA_SUFFIXES or path.name.lower() in PROTECTED_JSON_NAMES:
+                    raise OSError("refused non-media path")
+                if not path.is_file():
+                    raise OSError("media file missing")
+                path.unlink()
+                note_dir = _note_dir(path)
+                notes.setdefault(note_dir, []).append(path.name)
+            else:
+                continue
+        except OSError as exc:
+            errors.append(f"delete failed: {path}: {exc}")
+            continue
+        deleted += 1
+        reclaimed += max(0, int(item.size_bytes))
+    for directory, names in notes.items():
+        try:
+            _write_pruned_note(directory, names)
+        except OSError as exc:
+            errors.append(f"pruned.json update failed: {directory}: {exc}")
+    return deleted, reclaimed, errors
+
+
+def _empty_report(summary: str, *, dry_run: bool, errors: list[str] | None = None) -> PruneReport:
+    report_errors = list(errors or [])
     return PruneReport(
         dry_run=dry_run,
-        ok=True,
+        ok=not _failure(report_errors),
         items=[],
         reclaimed_bytes=0,
         deleted_count=0,
         skipped_active_runs=[],
-        errors=[],
+        errors=report_errors,
         summary=summary,
     )
 
 
+def _collect(policy: PrunePolicy, *, ledger: Any, apply: bool) -> PruneReport:
+    runs_dir = Path(policy.runs_dir) if policy.runs_dir is not None else (hflow_home() / "runs")
+    errors: list[str] = []
+    opened, open_errors, blocked = _open_ledger(runs_dir, ledger)
+    errors.extend(open_errors)
+    if blocked:
+        report = _empty_report("prune blocked", dry_run=True, errors=errors)
+        report.ok = False
+        return report
+
+    active_ids, worktrees, active_errors, active_blocked = _active_runs(opened)
+    errors.extend(active_errors)
+    if active_blocked:
+        report = _empty_report("prune blocked", dry_run=True, errors=errors)
+        report.ok = False
+        report.skipped_active_runs = active_ids
+        return report
+
+    active_set = set(active_ids)
+    items: list[PruneItem] = []
+    media: list[_Media] = []
+    now = time.time()
+    if runs_dir.is_symlink():
+        errors.append(f"skip symlink: {runs_dir}")
+    else:
+        for run_dir in _iter_run_dirs(runs_dir, errors):
+            run_id = run_dir.name
+            if run_id in active_set:
+                continue
+            if policy.include_scratch:
+                scratch = run_dir / "ui-verify"
+                if scratch.is_symlink():
+                    errors.append(f"skip symlink: {scratch}")
+                elif scratch.is_dir():
+                    link = _find_symlink(scratch)
+                    if link is not None:
+                        errors.append(f"skip symlink: {link}")
+                    else:
+                        try:
+                            newest = _newest_mtime(scratch)
+                            items.append(PruneItem(
+                                kind="ui_scratch",
+                                path=str(scratch),
+                                size_bytes=_tree_size(scratch),
+                                age_secs=max(0.0, now - newest),
+                                reason="ui_scratch",
+                                run_id=run_id,
+                            ))
+                        except OSError as exc:
+                            errors.append(f"stat failed: {scratch}: {exc}")
+            if policy.include_media:
+                media.extend(_scan_media(
+                    run_dir, run_id, keep_verdicts=policy.keep_verdicts, errors=errors,
+                ))
+        if policy.include_media:
+            items.extend(_select_media(media, policy, now))
+
+    protected: set[str] = set()
+    if _protected_path(runs_dir):
+        protected.add(str(runs_dir))
+    for run_id in active_ids:
+        run_path = runs_dir / run_id
+        if _protected_path(run_path):
+            protected.add(str(run_path))
+    for work in worktrees:
+        if _protected_path(work):
+            protected.add(str(work))
+
+    if policy.include_tmp:
+        tmp_result = cleanup_orphaned_tmp(
+            tmp_dirs=policy.tmp_dirs,
+            max_age_hours=policy.tmp_max_age_hours,
+            dry_run=not apply,
+            active_paths=protected,
+        )
+        errors.extend(str(item) for item in tmp_result.get("errors") or [])
+        for raw in tmp_result.get("items") or []:
+            if isinstance(raw, dict):
+                items.append(PruneItem(
+                    kind=str(raw.get("kind") or "tmp"),
+                    path=str(raw.get("path") or ""),
+                    size_bytes=int(raw.get("size_bytes") or 0),
+                    age_secs=float(raw.get("age_secs") or 0.0),
+                    reason=str(raw.get("reason") or "orphaned_tmp"),
+                    run_id=str(raw.get("run_id") or ""),
+                ))
+
+    deleted = 0
+    if apply:
+        deleted, reclaimed, apply_errors = _apply_run_items(items)
+        errors.extend(apply_errors)
+        tmp_items = [item for item in items if item.kind == "tmp"]
+        deleted += len(tmp_items)
+        reclaimed += sum(max(0, item.size_bytes) for item in tmp_items)
+    else:
+        reclaimed = sum(max(0, item.size_bytes) for item in items)
+
+    return PruneReport(
+        dry_run=not apply,
+        ok=not _failure(errors),
+        items=items,
+        reclaimed_bytes=reclaimed,
+        deleted_count=deleted if apply else 0,
+        skipped_active_runs=active_ids,
+        errors=errors,
+        summary="prune apply" if apply else "prune dry-run",
+    )
+
+
 def plan_prune(policy: PrunePolicy | None = None, *, ledger: Any = None) -> PruneReport:
-    """Return an empty prune plan. The stub does not scan the ledger or filesystem."""
-    del policy, ledger
-    return _empty_report("prune plan", dry_run=True)
+    """Plan scratch, media, and temp cleanup without deleting anything."""
+    chosen = policy if isinstance(policy, PrunePolicy) else PrunePolicy()
+    report = _collect(chosen, ledger=ledger, apply=False)
+    report.dry_run = True
+    report.deleted_count = 0
+    report.reclaimed_bytes = sum(max(0, item.size_bytes) for item in report.items)
+    if report.summary != "prune blocked":
+        report.summary = "prune plan"
+    return report
 
 
 def run_prune(
@@ -116,10 +950,22 @@ def run_prune(
     ledger: Any = None,
     apply: bool = False,
 ) -> PruneReport:
-    """Return the plan. ``apply`` only flips ``dry_run``; the stub never deletes."""
+    """Execute ``plan_prune``. Only ``apply=True`` deletes files.
+
+    ``PrunePolicy.dry_run`` is retained for callers, but a false value does not
+    delete on its own. The default ``apply=False`` is always a dry run.
+    """
     chosen = policy if isinstance(policy, PrunePolicy) else PrunePolicy()
-    dry_run = False if apply else chosen.dry_run
-    report = plan_prune(chosen, ledger=ledger)
-    report.dry_run = dry_run
-    report.summary = "prune apply" if not dry_run else "prune dry-run"
+    deleting = bool(apply)
+    report = _collect(chosen, ledger=ledger, apply=deleting)
+    if report.summary == "prune blocked":
+        report.dry_run = True
+        report.deleted_count = 0
+        report.reclaimed_bytes = 0
+        return report
+    report.dry_run = not deleting
+    report.summary = "prune apply" if deleting else "prune dry-run"
+    if not deleting:
+        report.deleted_count = 0
+        report.reclaimed_bytes = sum(max(0, item.size_bytes) for item in report.items)
     return report
