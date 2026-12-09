@@ -16,7 +16,7 @@ import time
 from dataclasses import replace
 from typing import Any
 
-from . import memory as memory_ops, v1_driver
+from . import contracts, memory as memory_ops, v1_driver
 from .comms import EventComms
 from .contracts import (
     AuditVerdict, ENV_HFLOW_LEDGER_DB, ExecutionSpec, FleetNode, VerifyResult,
@@ -75,7 +75,7 @@ class HerdrFleetWorkerExecutor:
         resources: ResourceManager | None = None,
         fleet_nodes: list[FleetNode] | None = None,
         isolation: str | None = None,
-        view: str = "auto",
+        view: str | None = None,
     ):
         self.spec = spec
         self.ledger = ledger or Ledger()
@@ -84,7 +84,7 @@ class HerdrFleetWorkerExecutor:
         self.resources = resources or ResourceManager(self.ledger)
         self.fleet_nodes = fleet_nodes or []
         self.isolation = isolation or spec.isolation
-        self.view = view
+        self.view = view if view is not None else getattr(spec, "view", "auto")
         self.temp_dirs: list[str] = []
         self.git_hub = GitBranchHub(spec.fleet.git_hub_host, spec.fleet.git_hub_base)
         self.remote_tmux = RemoteTmuxExecutor()
@@ -192,9 +192,10 @@ class HerdrFleetWorkerExecutor:
         handle.update(v1_driver.launch_hc_worker(
             handle, new_id("batch"), batch_dir, prompt, ready, isolation, extra_env=extra_env,
         ))
+        resolved_view = contracts.resolve_worker_view(self.view)
         with self._lock:
             group = self._groups.setdefault((identity.run_id, task.role), {
-                "view": "split" if self.view == "auto" else self.view,
+                "view": resolved_view,
                 "caller_terminal": caller, "workers": [],
             })
             workers = group["workers"]
@@ -475,8 +476,14 @@ class HerdrFleetWorkerExecutor:
                 return handle
             # Terminal exited or cannot accept input; archive it, then close and spawn a fresh fix worker.
             self._archive_worker_log(handle)
+            identity, task = handle.get("identity"), handle.get("task")
+            group = (
+                self._groups.get((identity.run_id, task.role), {})
+                if identity is not None and task is not None
+                else {}
+            )
             try:
-                v1_driver.close_worker_window_and_terminal({}, handle)
+                v1_driver.close_worker_window_and_terminal(group, handle)
             except Exception:
                 pass
             handle.pop("tid", None)

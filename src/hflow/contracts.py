@@ -205,10 +205,15 @@ MAX_CONCURRENT_JOBS = 32
 DEFAULT_GIT_HUB_HOST = ""
 DEFAULT_GIT_HUB_BASE = "~/hflow-git-hub"
 
+WORKER_VIEW_MODES: tuple[str, ...] = ("hidden", "split", "tabs")
+WORKER_VIEW_OPTIONS: tuple[str, ...] = ("auto", "hidden", "split", "tabs")
+DEFAULT_WORKER_VIEW = "hidden"
+
 # User-local config override env vars (optional, keeps personal hosts/models out of git)
 ENV_HFLOW_GIT_HUB_HOST = "HFLOW_GIT_HUB_HOST"
 ENV_HFLOW_GIT_HUB_BASE = "HFLOW_GIT_HUB_BASE"
 ENV_HFLOW_MAX_CONCURRENT = "HFLOW_MAX_CONCURRENT_JOBS"
+ENV_HFLOW_VIEW = "HFLOW_VIEW"
 ENV_HFLOW_UI_VERIFY = "HFLOW_UI_VERIFY"
 ENV_HFLOW_UI_VERIFY_REVIEWER = "HFLOW_UI_VERIFY_REVIEWER"
 ENV_HFLOW_UI_VERIFY_MODEL = "HFLOW_UI_VERIFY_MODEL"
@@ -321,6 +326,31 @@ def normalize_machine_concurrency(raw: Any) -> dict[str, int]:
 
 def default_machine_concurrency() -> dict[str, int]:
     return normalize_machine_concurrency(load_user_config().get("machine_concurrency"))
+
+
+def default_worker_view(config: dict[str, Any] | None = None) -> str:
+    """Resolve effective default worker view (`hidden` | `split` | `tabs`)."""
+    env = os.environ.get(ENV_HFLOW_VIEW)
+    if env is not None and env.strip():
+        norm = env.strip().lower()
+        if norm in WORKER_VIEW_MODES:
+            return norm
+    cfg = config if isinstance(config, dict) else load_user_config()
+    raw = cfg.get("default_view", cfg.get("worker_view"))
+    if isinstance(raw, str):
+        norm = raw.strip().lower()
+        if norm in WORKER_VIEW_MODES:
+            return norm
+    return DEFAULT_WORKER_VIEW
+
+
+def resolve_worker_view(requested: str | None = None, *, config: dict[str, Any] | None = None) -> str:
+    """Resolve a requested view (`auto` | `hidden` | `split` | `tabs`) to a concrete placement mode."""
+    if isinstance(requested, str):
+        norm = requested.strip().lower()
+        if norm in WORKER_VIEW_MODES:
+            return norm
+    return default_worker_view(config=config)
 
 
 def _clamp_int(value: Any, *, low: int, high: int, fallback: int) -> int:
@@ -898,6 +928,7 @@ class ExecutionSpec:
     request_id: str | None = None
     from_next: str | None = None
     isolation: str = "auto"  # auto | shared | worktree
+    view: str = "auto"  # auto | hidden | split | tabs
     paths: list[str] = field(default_factory=list)
     hypotheses: list[dict[str, Any]] = field(default_factory=list)
     criteria: list[str] = field(default_factory=list)
@@ -937,6 +968,9 @@ class ExecutionSpec:
         raw_paths = raw.get("paths") or raw.get("ownedPaths") or raw.get("owned_paths") or []
         if isinstance(raw_paths, str):
             raw_paths = [p.strip() for p in raw_paths.split(",") if p.strip()]
+        raw_view = str(raw.get("view", raw.get("workerView", raw.get("worker_view", "auto"))) or "auto").strip().lower()
+        if raw_view not in WORKER_VIEW_OPTIONS:
+            raw_view = "auto"
         return cls(
             task_id=str(raw.get("taskId", raw.get("task_id", f"task-{int(time.time())}"))),
             project=str(raw.get("project", "default")),
@@ -961,6 +995,7 @@ class ExecutionSpec:
             request_id=raw.get("requestId", raw.get("request_id")),
             from_next=raw.get("fromNext", raw.get("from_next")),
             isolation=str(raw.get("isolation", "auto") or "auto"),
+            view=raw_view,
             paths=list(raw_paths),
             hypotheses=list(raw.get("hypotheses") or []),
             criteria=list(raw.get("criteria") or []),

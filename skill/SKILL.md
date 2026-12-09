@@ -181,6 +181,8 @@ hflow fix --batch "$B" --wait -j api ./fix-api.md
 
 `hflow` 启动 run 或 v1 批次时自动发布只读快照。在 Herdr 内运行会在后台准备原生 `Herdr Flow` Mod Tab，保留当前焦点。启动时加 `--no-viz` 或设置 `HFLOW_VIZ=0` 可关闭自动发布和开窗。
 
+**Worker 视图**：默认 `hidden`，子 Worker 在后台终端运行、不抢用户焦点（Herdr 原生可折叠 `Helpers` 中可见）；`--view hidden|split|tabs`（或 `HFLOW_VIEW`、`hflow config set-view`）显式选 split/tabs 时才开窗，并在前后恢复用户原焦点。浮层面板 `HFlow Workers`（`Cmd+Shift+P` → `HFlow Workers`，或 `herdr-app do mod.open --name hflow-workers`）可查看实时 Worker 列表、切换终端或 2x2 网格，不改变当前焦点；`hflow-graph` 面板内亦有入口按钮。
+
 主控可用 `hflow graph` 导出快照、`hflow watch` 在终端观察，或用 `hflow ui` 打开本机网页。用 `--run`、`--batch` 或 `--repo` 选择范围。多 Wave 由主控按 Skill 编排，传递冻结的 `--target-sha`、`--from-next`、`--mainline-verdict`，图谱会按 SHA、Next、Verdict 自动串起 Pipe，无需 `--pipe` 参数。
 
 ## 7. Fleet、独立仓发布与 OPC OS

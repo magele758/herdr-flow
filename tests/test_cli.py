@@ -344,6 +344,60 @@ class CliTests(unittest.TestCase):
             with self.subTest(args=args):
                 self.assertEqual(self.call(*args, worker=True)[0], EXIT_FORBIDDEN)
 
+    def test_view_flag_on_run_decompose_and_race(self):
+        cases = (("run", "hidden"), ("decompose", "split"), ("race", "tabs"), ("run", "auto"))
+        for mode, view in cases:
+            with self.subTest(mode=mode, view=view), patch.object(cli, "FormationOrchestrator") as formation, \
+                    patch.object(cli, "probe_fleet", return_value=[]):
+                formation.return_value.execute.return_value = {"ok": True}
+                prompt = ("--prompt", "做功能") if mode == "run" else ("做功能",)
+                self.invoke(mode, *prompt, "--repo", str(self.workspace), "--view", view, "--host", "local")
+                spec, executor = formation.call_args.args
+                self.assertEqual(spec.formation, "auto" if mode == "run" else mode)
+                self.assertEqual(spec.view, view)
+                self.assertEqual(executor.view, view)
+        with patch.object(cli, "FormationOrchestrator") as formation, patch.object(cli, "probe_fleet", return_value=[]):
+            formation.return_value.execute.return_value = {"ok": True}
+            self.invoke("run", "--prompt", "做功能", "--repo", str(self.workspace), "--host", "local")
+            spec, executor = formation.call_args.args
+            self.assertEqual((spec.view, executor.view), ("auto", "auto"))
+        self.assertEqual(self.call("run", "--prompt", "做功能", "--view", "focus")[0], 2)
+        self.assertEqual(self.call("decompose", "--view", "grid")[0], 2)
+
+    def test_config_set_view_show_and_reset(self):
+        home = self.rules_home()
+        code, out, err = self.call("config", "show")
+        self.assertEqual(code, EXIT_OK, err)
+        self.assertIn("[Worker view] default_view=hidden", out)
+        self.assertNotIn("env override", out)
+        for view in ("hidden", "split", "tabs"):
+            state = self.invoke("config", "set-view", view)["state"]["worker_view"]
+            self.assertEqual((state["default_view"], state["configured"], state["options"]),
+                             (view, view, ["hidden", "split", "tabs"]))
+            saved = json.loads((home / "config.json").read_text(encoding="utf-8"))
+            self.assertEqual(saved["default_view"], view)
+            self.assertNotIn("worker_view", saved)
+        self.assertEqual(self.call("config", "set-view", "split", "--reset")[0], EXIT_INVALID_INPUT)
+        self.assertEqual(self.call("config", "set-view")[0], EXIT_INVALID_INPUT)
+        self.assertEqual(self.call("config", "set-view", "auto")[0], 2)
+        self.assertEqual(self.call("config", "set-view", "focus")[0], 2)
+        code, out, err = self.call("config", "show")
+        self.assertIn("[Worker view] default_view=tabs", out)
+        self.invoke("config", "set-view", "--reset")
+        saved = json.loads((home / "config.json").read_text(encoding="utf-8"))
+        self.assertNotIn("default_view", saved)
+        self.assertNotIn("worker_view", saved)
+        shown = self.invoke("config", "show")["worker_view"]
+        self.assertEqual((shown["default_view"], shown["configured"], shown["env_override"]), ("hidden", "", ""))
+        with patch.dict(os.environ, {"HFLOW_VIEW": "split"}):
+            code, out, err = self.call("config", "show")
+            self.assertEqual(code, EXIT_OK, err)
+            self.assertIn("[Worker view] default_view=split (env override: split)", out)
+            self.assertEqual(self.invoke("config", "show")["worker_view"]["env_override"], "split")
+        with patch.dict(os.environ, {"HFLOW_VIEW": "nope"}):
+            noisy = self.invoke("config", "show")["worker_view"]
+            self.assertEqual((noisy["default_view"], noisy["env_override"]), ("hidden", ""))
+
     def test_v1_commands_dispatch_with_compatible_arguments(self):
         cases = [
             ("spawn", ("--batch", "b", "-j", "worker", "codex", "prompt.md"), "job", [["worker", "codex", "prompt.md"]]),

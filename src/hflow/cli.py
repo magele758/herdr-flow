@@ -24,7 +24,8 @@ from .contracts import (
     EXIT_CONFLICT, EXIT_FAILED, EXIT_FORBIDDEN, EXIT_INVALID_INPUT, EXIT_OK, EXIT_TIMEOUT,
     FORMATION_MODES, HFLOW_VERSION, NextCheckpoint, RISK_TIERS, SHORTCUT_MODES, TaskBoard,
     UI_VERIFY_BLOCK_ON, UI_VERIFY_MODES, UI_VERIFY_REVIEW_MODES, UiVerifyPolicy,
-    VERDICT_DECISIONS, VERDICT_KINDS, WORKER_DATA_PLANE_COMMANDS, WorkerIdentity,
+    VERDICT_DECISIONS, VERDICT_KINDS, WORKER_DATA_PLANE_COMMANDS, WORKER_VIEW_MODES,
+    WORKER_VIEW_OPTIONS, WorkerIdentity,
     default_ledger_path, load_user_config, new_id, parse_strict_bool,
 )
 from .executor import HerdrFleetWorkerExecutor
@@ -97,6 +98,10 @@ def _run_options(parser: argparse.ArgumentParser, mode: str | None) -> None:
     for option in ("skip-audit", "protected", "auto-push", "dry-run", "auto-closeout", "allow-same-family"):
         parser.add_argument(f"--{option}", action="store_true")
     parser.add_argument("--no-viz", action="store_true", help="关闭自动发布图快照与后台打开 Herdr Flow 面板")
+    parser.add_argument(
+        "--view", choices=WORKER_VIEW_OPTIONS, default=None,
+        help="子 coding-agent 视图模式：auto(读取本机默认，出厂 hidden 不抢焦点) | hidden | split | tabs",
+    )
     parser.add_argument("--ui-verify", dest="ui_verify_command", help="单测后界面录像命令；off/auto/always 视作模式")
     parser.add_argument("--ui-verify-mode", choices=UI_VERIFY_MODES, help="覆盖 uiVerify.mode，不传则保留 spec")
     parser.add_argument("--ui-url", help="覆盖 uiVerify 页面地址，不传则保留 spec")
@@ -328,6 +333,12 @@ def _rules_and_config_subparsers(sub) -> None:
     raw_capture = c_ui_verify.add_mutually_exclusive_group()
     raw_capture.add_argument("--cleanup-raw-capture", dest="cleanup_raw_capture", action="store_const", const=True)
     raw_capture.add_argument("--no-cleanup-raw-capture", dest="cleanup_raw_capture", action="store_const", const=False)
+    c_view = csub.add_parser(
+        "set-view", help="设置本机子 coding-agent 默认视图模式（hidden/split/tabs）", allow_abbrev=False,
+    )
+    c_view.add_argument("view", nargs="?", choices=WORKER_VIEW_MODES)
+    c_view.add_argument("--reset", action="store_true")
+    _json_option(c_view)
     for parser in (c_show, c_exec, c_add, c_remove, c_slot, c_del_slot, c_res_slot, c_ui_verify):
         _json_option(parser)
     c_ui.set_defaults(json=False)
@@ -658,6 +669,8 @@ def _run_spec(args: argparse.Namespace) -> ExecutionSpec:
             closeout.setdefault("mode", "manual")
         raw["closeoutPolicy"] = closeout
     _apply_run_ui_flags(raw, args)
+    if getattr(args, "view", None) is not None:
+        raw["view"] = args.view
 
     repo = Path(raw.get("repoPath", raw.get("repo_path", "."))).expanduser().resolve()
     raw["repoPath"] = str(repo)
@@ -695,7 +708,7 @@ def cmd_run(args: argparse.Namespace) -> int:
         resources = ResourceManager(ledger, auto_adapt=True)
         nodes = probe_fleet(include_local=True) if spec.fleet.target_host != "local" else []
         services = dict(ledger=ledger, comms=comms, memory=memory, resources=resources, fleet_nodes=nodes)
-        executor = HerdrFleetWorkerExecutor(spec, **services)
+        executor = HerdrFleetWorkerExecutor(spec, view=spec.view, **services)
         orchestrator = FormationOrchestrator(
             spec, executor, emitter=emitter, no_viz=bool(getattr(args, "no_viz", False)), **services,
         )
@@ -1832,6 +1845,11 @@ def _format_config_state(state: dict[str, Any]) -> str:
         f"review={ui.get('review_mode', 'auto')} max={ui.get('max_duration_secs', 20)}s "
         f"block_on={ui.get('block_on', 'p0')}"
     )
+    wv = state.get("worker_view") or {}
+    view_line = f"[Worker view] default_view={wv.get('default_view', 'hidden')}"
+    if wv.get("env_override"):
+        view_line += f" (env override: {wv['env_override']})"
+    lines.append(view_line)
     return "\n".join(lines)
 
 
@@ -1894,6 +1912,18 @@ def cmd_config(args: argparse.Namespace) -> int:
             )
         reply = config_ui.apply_config_mutation("set_ui_verify", provided)
         _output(args, reply, "Saved set_ui_verify")
+        return EXIT_OK
+    elif action == "set-view":
+        if args.reset and args.view:
+            raise ValueError("--reset 不能与视图模式同时使用")
+        if args.reset:
+            reply = config_ui.apply_config_mutation("reset_worker_view", {})
+            _output(args, reply, "Saved reset_worker_view")
+            return EXIT_OK
+        if not args.view:
+            raise ValueError("请指定视图模式 hidden、split、tabs，或使用 --reset")
+        reply = config_ui.apply_config_mutation("set_worker_view", {"default_view": args.view})
+        _output(args, reply, "Saved set_worker_view")
         return EXIT_OK
     else:
         raise ValueError(f"未知 config 子命令: {action}")

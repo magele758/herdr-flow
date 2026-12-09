@@ -7,6 +7,7 @@ into `$HFLOW_HOME/config.json` without editing source code.
 from __future__ import annotations
 
 import json
+import os
 import re
 import secrets
 import shutil
@@ -105,6 +106,8 @@ def _state(cfg_file: Path, cfg: dict[str, Any], rules_home: Path | None, *, refr
     deleted_builtins = [s for s in model_stack.DEFAULT_SLOT_RULES if s in stack.disabled_slots()]
     reviewer_options = ["", *rules]
     reviewer_options.extend(cli for cli, meta in metadata.items() if meta["enabled"] and cli not in rules)
+    env_view = (os.environ.get(contracts.ENV_HFLOW_VIEW) or "").strip().lower()
+    configured_view = cfg.get("default_view")
     return {
         "config_path": str(cfg_file), "executors": executors, "slots": slots,
         "deleted_builtin_slots": deleted_builtins,
@@ -116,6 +119,12 @@ def _state(cfg_file: Path, cfg: dict[str, Any], rules_home: Path | None, *, refr
             "modes": list(contracts.UI_VERIFY_MODES),
             "review_modes": list(contracts.UI_VERIFY_REVIEW_MODES),
             "block_on_options": list(contracts.UI_VERIFY_BLOCK_ON),
+        },
+        "worker_view": {
+            "default_view": contracts.default_worker_view(cfg),
+            "configured": configured_view if isinstance(configured_view, str) else "",
+            "options": list(contracts.WORKER_VIEW_MODES),
+            "env_override": env_view if env_view in contracts.WORKER_VIEW_MODES else "",
         },
     }
 
@@ -383,6 +392,20 @@ def _edit_ui_verify(action: str, payload: Mapping[str, Any], cfg: dict[str, Any]
     cfg["ui_verify"] = {**(existing if isinstance(existing, dict) else {}), **changes}
 
 
+def _edit_worker_view(action: str, payload: Mapping[str, Any], cfg: dict[str, Any]) -> None:
+    if action == "reset_worker_view":
+        _check_fields(payload, set())
+        cfg.pop("default_view", None)
+        cfg.pop("worker_view", None)
+        return
+    _check_fields(payload, {"default_view"})
+    value = _text(payload, "default_view").lower()
+    if value not in contracts.WORKER_VIEW_MODES:
+        raise ValueError(f"Invalid default_view: {value!r}")
+    cfg["default_view"] = value
+    cfg.pop("worker_view", None)
+
+
 def apply_config_mutation(
     action: str,
     payload: Mapping[str, Any],
@@ -406,6 +429,8 @@ def apply_config_mutation(
                 _edit_slots(action, payload, cfg)
             elif action in {"set_ui_verify", "reset_ui_verify"}:
                 _edit_ui_verify(action, payload, cfg)
+            elif action in {"set_worker_view", "reset_worker_view"}:
+                _edit_worker_view(action, payload, cfg)
             else:
                 raise ValueError(f"Unknown config action: {action}")
             state = _state(cfg_file, cfg, rules_home)
@@ -588,6 +613,20 @@ function uiVerify(){
     field('双轨复核（视频+关键帧）',dualReview),field('发布后清理原始抓拍',cleanupRaw)),
     box(submit,button('恢复默认',()=>mutate('reset_ui_verify')))));
 }
+function workerView(){
+  const wv=state.worker_view||{default_view:'hidden',options:['hidden','split','tabs'],env_override:''};
+  const labels={hidden:'hidden (默认 · 不抢焦点)',split:'split (原位分屏)',tabs:'tabs (多标签页)'};
+  const values=(wv.options&&wv.options.length?wv.options:['hidden','split','tabs']);
+  const choices=values.map(v=>[v,labels[v]||v]);
+  const current=choices.some(x=>x[0]===wv.default_view)?wv.default_view:'hidden';
+  const view=select(current,choices);
+  const f=el('form'),submit=el('button','保存','primary');submit.type='submit';
+  f.onsubmit=e=>{e.preventDefault();mutate('set_worker_view',{default_view:view.value})};
+  const hint=wv.env_override?('环境变量覆盖：'+wv.env_override):('当前默认 '+(wv.default_view||'hidden')+' · 出厂 hidden 不抢焦点');
+  return append(el('article'),el('h3','子 coding-agent 视图'),el('small',hint),
+    append(f,append(el('div',null,'fields'),field('默认视图',view)),
+      box(submit,button('恢复默认',()=>mutate('reset_worker_view')))));
+}
 function render(){
   $('path').textContent=state.config_path||'';
   $('nav').replaceChildren(...tabs.map((name,i)=>{const b=button(name,()=>{tab=i;creating=false;render();$('nav').children[i].focus()});
@@ -597,7 +636,7 @@ function render(){
     const controls=box(el('h2','编码代理'),button('刷新模型目录',()=>mutate('refresh_catalog')),
       button(creating?'取消新增':'新增执行器',()=>{creating=!creating;render()},'primary'));
     append(grid,...(state.executors||[]).map(executor));
-    content.replaceChildren(...[controls,creating?append(el('article'),executorForm()):null,grid].filter(Boolean));
+    content.replaceChildren(...[controls,workerView(),creating?append(el('article'),executorForm()):null,grid].filter(Boolean));
   }else if(tab===1){
     append(grid,...(state.slots||[]).map(slotForm),creating?slotForm({},(state.slots||[]).length):null);
     const restored=deletedBuiltins();

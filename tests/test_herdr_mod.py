@@ -156,7 +156,7 @@ class HerdrModTest(unittest.TestCase):
         source = (MOD / "main.js").read_text(encoding="utf-8")
         for api in ("checking()", "PathBuilder", "window.paint_path", "window as herdrWindow"):
             self.assertIn(api, source)
-        self.assertEqual(set(re.findall(r'\brun\("([^"]+)"', source)), {"pane.focus", "terminal.peek"})
+        self.assertEqual(set(re.findall(r'\brun\("([^"]+)"', source)), {"mod.open", "pane.focus", "terminal.peek"})
         self.assertEqual(re.findall(r'\bexec\("([^"]+)"', source), ["hflow"])
         self.assertIn('exec("hflow", ["graph", "--repo", cwd, "--json"]', source)
         self.assertNotRegex(source, r"\b(?:writeTextFile|hc\s*\(|hflow (?:retry|closeout)|hc kill)\b")
@@ -293,6 +293,42 @@ for (const data of [{}, { terminal_id: "t" }, { terminal_id: "t2" }, { terminal_
   assert.equal(calls.length, 0);
   assert.equal(view.warning, "当前节点无可用本机 Herdr 终端（仅只读查看）");
 }
+
+const live = new Graph();
+live.items = [];
+live.snapshot = snapshot("run", "r", "live", [
+  node("run/r", "run", null, { formation: "decompose" }),
+  node("task/a", "task", "run/r", { layer: 0, terminal_id: "t1", host: "local", adapter: "herdr" }),
+  node("task/done", "task", "run/r", { layer: 1, terminal_id: "t2", host: "local", adapter: "herdr" }),
+], []);
+terminals = [
+  { address: "t1", state: "live" },
+  { address: "t2", state: "finished" },
+];
+panes = [{ terminal: "t1", pane: "live-pane" }];
+const rendered = live.render();
+assert.ok(flatten(rendered).includes("▸ t1"));
+assert.ok(flatten(rendered).some(value => typeof value === "string" && value.includes("○ 终端")));
+assert.ok(!flatten(rendered).some(value => typeof value === "string" && value.includes("▸ t2")));
+live.jump({ terminal_id: "t1", host: "local", adapter: "herdr" }, cx);
+assert.deepEqual(calls.pop(), ["pane.focus", { pane: "live-pane" }]);
+panes = [];
+live.jump({ terminal_id: "t1" }, cx);
+assert.deepEqual(calls.pop(), ["terminal.peek", { terminal: "t1" }]);
+live.jump({ terminal_id: "t2", host: "local", adapter: "herdr" }, cx);
+assert.equal(calls.length, 0);
+assert.equal(live.warning, "当前节点无可用本机 Herdr 终端（仅只读查看）");
+
+isChecking = true;
+const checked = live.render();
+assert.ok(!flatten(checked).some(value => typeof value === "string" && value.includes("▸ t1")));
+const before = calls.length;
+find(checked, "workers-panel").on_clickValue({}, cx);
+assert.equal(calls.length, before);
+isChecking = false;
+find(live.render(), "workers-panel").on_clickValue({}, cx);
+assert.deepEqual(calls.pop(), ["mod.open", { name: "hflow-workers" }]);
+assert.ok(flatten(live.render()).includes("▸ t1"));
 """)
 
     def test_refresh_watcher_follow_and_stale_reads(self):

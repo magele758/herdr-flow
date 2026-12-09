@@ -1,5 +1,6 @@
 import http.client
 import json
+import os
 import tempfile
 import threading
 import unittest
@@ -163,6 +164,63 @@ class ConfigUiTests(unittest.TestCase):
         self.assertIn("dual_review:dualReview.checked", html)
         self.assertIn("cleanup_raw_capture:cleanupRaw.checked", html)
         self.assertIn("mutate('set_ui_verify',changes)", html)
+
+    def test_worker_view_mutation_state_and_html(self):
+        had_view = "HFLOW_VIEW" in os.environ
+        previous_view = os.environ.pop("HFLOW_VIEW", None)
+        if had_view:
+            self.addCleanup(os.environ.__setitem__, "HFLOW_VIEW", previous_view)
+        fresh = config_ui.get_config_state(**self.options)["worker_view"]
+        self.assertEqual(fresh["default_view"], "hidden")
+        self.assertEqual(fresh["configured"], "")
+        self.assertEqual(fresh["options"], ["hidden", "split", "tabs"])
+        self.assertEqual(fresh["env_override"], "")
+        self.config_path.write_text(json.dumps({"worker_view": "tabs", "keep": True}), encoding="utf-8")
+        legacy = config_ui.get_config_state(**self.options)["worker_view"]
+        self.assertEqual((legacy["default_view"], legacy["configured"]), ("tabs", ""))
+        state = self.mutate("set_worker_view", default_view="split")
+        view = state["worker_view"]
+        self.assertEqual((view["default_view"], view["configured"]), ("split", "split"))
+        stored = json.loads(self.config_path.read_text(encoding="utf-8"))
+        self.assertEqual(stored["default_view"], "split")
+        self.assertNotIn("worker_view", stored)
+        self.assertIs(stored["keep"], True)
+        for value in ("auto", "focus", "", "  "):
+            with self.subTest(value=value):
+                with self.assertRaisesRegex(ValueError, "Invalid default_view|cannot be empty|printable"):
+                    self.mutate("set_worker_view", default_view=value)
+        with self.assertRaisesRegex(ValueError, "Unexpected mutation fields"):
+            self.mutate("set_worker_view", default_view="hidden", extra=True)
+        with self.assertRaisesRegex(ValueError, "Unexpected mutation fields"):
+            self.mutate("reset_worker_view", default_view="hidden")
+        self.assertEqual(json.loads(self.config_path.read_text(encoding="utf-8"))["default_view"], "split")
+        state = self.mutate("set_worker_view", default_view="Hidden")
+        self.assertEqual(state["worker_view"]["default_view"], "hidden")
+        state = self.mutate("reset_worker_view")
+        self.assertEqual(state["worker_view"]["default_view"], "hidden")
+        self.assertEqual(state["worker_view"]["configured"], "")
+        stored = json.loads(self.config_path.read_text(encoding="utf-8"))
+        self.assertNotIn("default_view", stored)
+        self.assertNotIn("worker_view", stored)
+        with patch.dict(os.environ, {"HFLOW_VIEW": "Tabs"}):
+            overridden = config_ui.get_config_state(**self.options)["worker_view"]
+            self.assertEqual((overridden["default_view"], overridden["env_override"]), ("tabs", "tabs"))
+        with patch.dict(os.environ, {"HFLOW_VIEW": "auto"}):
+            ignored = config_ui.get_config_state(**self.options)["worker_view"]
+            self.assertEqual((ignored["default_view"], ignored["env_override"]), ("hidden", ""))
+        self.mutate("set_worker_view", default_view="split")
+        html = config_ui.render_config_html(initial_state=config_ui.get_config_state(**self.options))
+        self.assertIn("const tabs=['执行器与可用模型','逻辑槽位与档位池','仓库 Rules 插件','视觉验证'];", html)
+        self.assertIn("if(tab===0)", html)
+        self.assertIn("if(tab===3)", html)
+        self.assertIn("hidden (默认 · 不抢焦点)", html)
+        self.assertIn("split (原位分屏)", html)
+        self.assertIn("tabs (多标签页)", html)
+        self.assertIn("mutate('set_worker_view',{default_view:view.value})", html)
+        self.assertIn("mutate('reset_worker_view')", html)
+        self.assertIn("workerView()", html)
+        bootstrap = json.loads(html.split('<script id="bootstrap" type="application/json">', 1)[1].split("</script>", 1)[0])
+        self.assertEqual(bootstrap["state"]["worker_view"]["default_view"], "split")
 
     def test_refresh_catalog_publishes_discovery_without_writing_config(self):
         with patch.object(model_stack, "discover_all_clis", return_value=self.catalog()) as discover:

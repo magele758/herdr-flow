@@ -308,6 +308,52 @@ v1_driver._publish_batch_viz(repo, batch, open_tab=True)
         self.assertEqual((mod / "main.js").read_text(encoding="utf-8"), "old mod")
         self.assertFalse(self.out.exists())
 
+    def test_default_install_installs_all_bundled_mods(self):
+        result = self.build("--install", "--install-bin", self.workspace / "bin" / "hflow", "--no-sync-rules")
+        mods_dir = self.home / ".config/herdr-app/mods"
+        expected = [str(mods_dir / "hflow-graph"), str(mods_dir / "hflow-workers")]
+        self.assertEqual(result["mods_installed"], expected)
+        self.assertEqual(result["mod_path"], expected[0])
+        self.assertTrue(result["mod_installed"])
+        for name in ("hflow-graph", "hflow-workers"):
+            for item in (ROOT / "mods" / name).iterdir():
+                self.assertEqual((mods_dir / name / item.name).read_bytes(), item.read_bytes())
+        skipped = self.build(
+            "--install", "--install-bin", self.workspace / "bin" / "hflow", "--no-sync-rules", "--no-install-mod",
+        )
+        self.assertEqual(skipped["mods_installed"], [])
+
+    def test_mod_dest_installs_only_primary_mod(self):
+        mod = self.workspace / "custom-mod"
+        result = self.build("--install", "--install-bin", self.workspace / "bin" / "hflow",
+                            "--mod-dest", mod, "--no-sync-rules")
+        self.assertEqual(result["mods_installed"], [str(mod)])
+        self.assertFalse((self.home / ".config/herdr-app/mods").exists())
+
+    def test_any_mod_validation_failure_aborts_before_any_install(self):
+        mods_dir = self.home / ".config/herdr-app/mods"
+        old = mods_dir / "hflow-graph"
+        old.mkdir(parents=True)
+        (old / "main.js").write_text("old mod", encoding="utf-8")
+        target = self.workspace / "bin" / "hflow"
+        target.parent.mkdir()
+        target.write_bytes(b"old executable\n")
+        checker = self.workspace / "herdr-app"
+        checker.write_text(
+            '#!/bin/sh\ncase "$2" in *hflow-workers) echo \'bad workers\' >&2; exit 7;; esac\nexit 0\n',
+            encoding="utf-8",
+        )
+        checker.chmod(0o755)
+        result = self.run_process(
+            sys.executable, BUILD, "--out", self.out, "--install", "--install-bin", target, "--no-sync-rules",
+            env={**self.env, "PATH": f"{self.workspace}{os.pathsep}{self.env['PATH']}"}, expected_exit=1,
+        )
+        self.assertIn("Herdr Mod check failed (exit 7): bad workers", result.stderr)
+        self.assertEqual((old / "main.js").read_text(encoding="utf-8"), "old mod")
+        self.assertFalse((mods_dir / "hflow-workers").exists())
+        self.assertEqual(target.read_bytes(), b"old executable\n")
+        self.assertFalse(self.out.exists())
+
     def test_install_script_prints_version_and_uses_default_install_destinations(self):
         result = self.run_process(INSTALL, "--out", self.out)
         target = self.home / ".local" / "bin" / "hflow"
