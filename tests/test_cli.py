@@ -408,6 +408,19 @@ class CliTests(unittest.TestCase):
         self.assertEqual(probe.call_args.kwargs, {"include_local": False})
         sync.assert_called_once_with(str(bundle.resolve()), [nodes[1]])
 
+        # sync_skip_patterns filters default sync-nodes targets without affecting explicit --hosts.
+        gpu_nodes = [
+            FleetNode("worker-1", "worker-1", online=True),
+            FleetNode("gpu-a", "gpu-a", online=True),
+            FleetNode("gpu-b", "gpu-b", online=True),
+        ]
+        with patch.object(cli, "probe_fleet", return_value=gpu_nodes), \
+                patch.object(sys, "argv", [str(bundle)]), \
+                patch.object(cli, "load_user_config", return_value={"sync_skip_patterns": ["gpu-*"]}), \
+                patch.object(cli, "sync_hflow_to_nodes", return_value={"worker-1": {"ok": True}}) as filtered_sync:
+            self.invoke("sync-nodes")
+        filtered_sync.assert_called_once_with(str(bundle.resolve()), [gpu_nodes[0]])
+
     def test_cmd_run_enables_auto_adapt_resource_manager(self):
         with patch.object(cli, "FormationOrchestrator") as formation, \
                 patch.object(cli, "ResourceManager") as rm_cls:

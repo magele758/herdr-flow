@@ -24,10 +24,10 @@ from .contracts import (
     FORMATION_MODES, HFLOW_VERSION, NextCheckpoint, RISK_TIERS, SHORTCUT_MODES, TaskBoard,
     UI_VERIFY_BLOCK_ON, UI_VERIFY_MODES, UI_VERIFY_REVIEW_MODES, UiVerifyPolicy,
     VERDICT_DECISIONS, VERDICT_KINDS, WORKER_DATA_PLANE_COMMANDS, WorkerIdentity,
-    default_ledger_path, new_id, parse_strict_bool,
+    default_ledger_path, load_user_config, new_id, parse_strict_bool,
 )
 from .executor import HerdrFleetWorkerExecutor
-from .fleet import probe_fleet, sync_hflow_to_nodes
+from .fleet import _skip_alias, probe_fleet, sync_hflow_to_nodes
 from .formations import FormationOrchestrator
 from .ledger import Ledger, LedgerConflictError, LedgerError
 from .memory import SharedMemory, validate_board_dag
@@ -1412,6 +1412,16 @@ def cmd_sync_nodes(args: argparse.Namespace) -> int:
         if unknown:
             raise ValueError("未知主机 " + ", ".join(sorted(unknown)))
         nodes = [node for node in nodes if node.host_alias in hosts or node.id in hosts]
+    else:
+        raw_skip = load_user_config().get("sync_skip_patterns")
+        skip_patterns = tuple(
+            str(p).strip() for p in raw_skip if isinstance(p, str) and p.strip()
+        ) if isinstance(raw_skip, list) else ()
+        if skip_patterns:
+            nodes = [
+                node for node in nodes
+                if not _skip_alias(node.host_alias, skip_patterns) and not _skip_alias(node.id, skip_patterns)
+            ]
     result = sync_hflow_to_nodes(str(_bundle_path()), nodes) if nodes else {}
     _output(args, result, "\n".join(
         f"[{'OK' if record.get('ok') else 'FAIL'}] {host} {record.get('error') or ''}".rstrip()
