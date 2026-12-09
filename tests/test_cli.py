@@ -382,8 +382,17 @@ class CliTests(unittest.TestCase):
             options = closeout.call_args.kwargs
             self.assertFalse(options["apply"])
             self.assertEqual((options["work_branch"], options["expected_verified_sha"]), ("topic", "abc123"))
+            self.assertTrue(callable(options["cleanup_ui_fn"]))
+            self.assertEqual(self.ledger.get_run("run-1")["status"], "awaiting_closeout")
             self.invoke("closeout", "--run", "run-1", "--apply")
             self.assertTrue(closeout.call_args.kwargs["apply"])
+            self.assertEqual(self.ledger.get_run("run-1")["status"], "completed")
+            self.ledger.update_run_status("run-1", "awaiting_closeout")
+            closeout.return_value = CloseoutResult(False, "manual", "failed")
+            self.invoke("closeout", "--run", "run-1", "--apply", status=EXIT_FAILED)
+            self.assertEqual(self.ledger.get_run("run-1")["status"], "awaiting_closeout")
+            closeout.return_value = CloseoutResult(True, "manual", "plan_ready")
+            self.assertTrue(callable(closeout.call_args.kwargs["cleanup_ui_fn"]))
             self.invoke(
                 "closeout", "--repo", str(self.workspace), "--work-dir", str(self.workspace), "--branch",
                 "topic", "--target", "main", "--protected", "--auto-push",
@@ -391,9 +400,61 @@ class CliTests(unittest.TestCase):
             spec, = closeout.call_args.args
             options = closeout.call_args.kwargs
             self.assertTrue(options.get("apply", True))
+            self.assertNotIn("cleanup_ui_fn", options)
             self.assertEqual(options["target_branch"], "main")
             self.assertTrue(spec.closeout_policy.auto_push)
             self.assertEqual(spec.closeout_policy.mode, "open_pr")
+
+    def test_prune_dry_run_apply_json_and_worker_forbidden(self):
+        home = self.root / "prune-home"
+        scratch = home / "runs" / "old-run" / "ui-verify"
+        scratch.mkdir(parents=True)
+        junk = scratch / "scratch.txt"
+        junk.write_bytes(b"x" * 4096)
+        probe = self.root / "hflow-ui-probe-keep"
+        probe.mkdir()
+        (probe / "keep.txt").write_text("keep", encoding="utf-8")
+        with patch.dict(os.environ, {"HFLOW_HOME": str(home)}):
+            code, out, err = self.call("prune", "--no-tmp")
+            self.assertEqual(code, EXIT_OK, err)
+            self.assertIn("dry-run", out)
+            self.assertIn("MB", out)
+            self.assertIn(str(scratch.resolve()), out)
+            self.assertTrue(junk.is_file())
+            planned = self.invoke("prune", "--no-tmp")
+            self.assertTrue(planned["dry_run"])
+            self.assertEqual(planned["deleted_count"], 0)
+            self.assertGreater(planned["reclaimed_bytes"], 0)
+            self.assertTrue(any(
+                item["kind"] == "ui_scratch" and Path(item["path"]) == scratch.resolve()
+                for item in planned["items"]
+            ))
+            applied = self.invoke("prune", "--no-tmp", "--apply")
+            self.assertFalse(applied["dry_run"])
+            self.assertEqual(applied["summary"], "prune apply")
+            self.assertGreaterEqual(applied["deleted_count"], 1)
+            self.assertFalse(scratch.exists())
+            self.assertTrue((probe / "keep.txt").is_file())
+            report = cli.prune.PruneReport(
+                True, True, [], 0, 0, [], [], "prune dry-run",
+            )
+            with patch.object(cli.prune, "run_prune", return_value=report) as run:
+                self.invoke("prune", "--days", "3", "--max-mb", "12.5", "--tmp-hours", "6",
+                            "--no-tmp", "--no-media", "--no-scratch")
+            policy = run.call_args.args[0]
+            self.assertEqual((policy.max_age_days, policy.max_total_mb, policy.tmp_max_age_hours), (3.0, 12.5, 6.0))
+            self.assertFalse(policy.include_tmp or policy.include_media or policy.include_scratch)
+            self.assertTrue(policy.dry_run)
+            self.assertFalse(run.call_args.kwargs["apply"])
+        self.assertEqual(self.call("prune", "--days", "-1")[0], EXIT_INVALID_INPUT)
+        with patch.object(cli.prune, "run_prune") as run:
+            code, out, err = self.call("prune", "--apply", worker=True)
+        self.assertEqual(code, EXIT_FORBIDDEN)
+        self.assertEqual(code, 3)
+        self.assertEqual(out, "")
+        self.assertIn("HFLOW_WORKER=1", err)
+        run.assert_not_called()
+        self.assertTrue((probe / "keep.txt").is_file())
 
     def test_nodes_and_sync_select_hosts_without_executing_an_external_cli(self):
         local = FleetNode("local", "local", is_local=True, online=True)

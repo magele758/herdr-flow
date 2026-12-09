@@ -1,0 +1,813 @@
+"""Disk GC and orphaned-temp cleanup. All fixtures stay inside TemporaryDirectory."""
+
+from __future__ import annotations
+
+import json
+import os
+from pathlib import Path
+import tempfile
+import time
+import unittest
+from unittest.mock import patch
+
+from hflow.contracts import ExecutionSpec
+from hflow.ledger import Ledger
+from hflow.prune import (
+    PrunePolicy,
+    _default_tmp_dirs,
+    cleanup_orphaned_tmp,
+    cleanup_run_ui_scratch,
+    plan_prune,
+    run_prune,
+)
+
+
+def _backdate(path: Path, *, days: float = 0.0, hours: float = 0.0) -> None:
+    stamp = time.time() - (days * 86400.0) - (hours * 3600.0)
+    directories: list[Path] = []
+
+    def touch(target: Path) -> None:
+        if not target.is_symlink():
+            os.utime(target, (stamp, stamp))
+
+    if path.is_dir() and not path.is_symlink():
+        for dirpath, dirnames, filenames in os.walk(path, followlinks=False):
+            base = Path(dirpath)
+            dirnames[:] = [name for name in dirnames if not (base / name).is_symlink()]
+            directories.append(base)
+            for name in filenames:
+                touch(base / name)
+        for directory in reversed(directories):
+            touch(directory)
+    else:
+        touch(path)
+
+
+def _write(path: Path, payload: bytes) -> Path:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_bytes(payload)
+    return path
+
+
+class PruneEngineTests(unittest.TestCase):
+    def setUp(self) -> None:
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        self.root = Path(directory.name)
+
+    def test_policy_and_report_contracts_round_trip(self) -> None:
+        policy = PrunePolicy(runs_dir=self.root / "runs", tmp_dirs=[self.root / "tmp"])
+        data = policy.to_dict()
+        self.assertEqual(data["max_age_days"], 7.0)
+        self.assertEqual(data["max_total_mb"], 500.0)
+        self.assertEqual(data["keep_verdicts"], True)
+        self.assertEqual(data["dry_run"], True)
+        self.assertEqual(data["runs_dir"], str(self.root / "runs"))
+        self.assertEqual(data["tmp_dirs"], [str(self.root / "tmp")])
+
+    def test_default_tmp_dirs_are_resolved_and_deduped(self) -> None:
+        roots = _default_tmp_dirs()
+        self.assertEqual(len(roots), len(set(roots)))
+        self.assertIn(Path(tempfile.gettempdir()).resolve(), roots)
+        self.assertIn(Path("/tmp").resolve(), roots)
+
+    def test_cleanup_ui_scratch_dry_run_and_apply_leave_artifacts(self) -> None:
+        run = self.root / "run-done"
+        scratch = run / "ui-verify"
+        nested = _write(scratch / "nested" / "pad.txt", b"scratch-bytes")
+        top = _write(scratch / "top.txt", b"xyz")
+        artifact = _write(run / "artifacts" / "art" / "files" / "keep.mp4", b"video")
+        ledger = _write(run / "ledger.db", b"db")
+        expected = len(b"scratch-bytes") + len(b"xyz")
+
+        preview = cleanup_run_ui_scratch(run, dry_run=True)
+        self.assertTrue(preview["ok"])
+        self.assertTrue(preview["dry_run"])
+        self.assertEqual(preview["reclaimed_bytes"], expected)
+        self.assertIn(str(scratch), preview["removed"])
+        self.assertTrue(nested.is_file())
+        self.assertTrue(top.is_file())
+
+        applied = cleanup_run_ui_scratch(str(run), dry_run=False)
+        self.assertTrue(applied["ok"])
+        self.assertFalse(applied["dry_run"])
+        self.assertEqual(applied["reclaimed_bytes"], expected)
+        self.assertFalse(scratch.exists())
+        self.assertTrue(artifact.is_file())
+        self.assertEqual(ledger.read_bytes(), b"db")
+        self.assertTrue(run.is_dir())
+
+    def test_cleanup_ui_scratch_refuses_symlink_and_missing_dirs(self) -> None:
+        missing = cleanup_run_ui_scratch(self.root / "missing")
+        self.assertTrue(missing["ok"])
+        self.assertEqual(missing["removed"], [])
+        self.assertEqual(missing["reclaimed_bytes"], 0)
+
+        run = self.root / "run"
+        run.mkdir()
+        empty = cleanup_run_ui_scratch(run)
+        self.assertTrue(empty["ok"])
+        self.assertEqual(empty["removed"], [])
+        self.assertTrue(run.is_dir())
+
+        outside = self.root / "outside"
+        secret = _write(outside / "secret.txt", b"secret")
+        link = run / "ui-verify"
+        link.symlink_to(outside, target_is_directory=True)
+        refused = cleanup_run_ui_scratch(run, dry_run=False)
+        self.assertTrue(any("symlink" in err for err in refused["errors"]))
+        self.assertTrue(link.is_symlink())
+        self.assertEqual(secret.read_bytes(), b"secret")
+        self.assertEqual(refused["removed"], [])
+
+        nested = self.root / "nested-link"
+        nested.mkdir()
+        real = _write(nested / "ui-verify" / "plain.txt", b"plain")
+        pointed = _write(self.root / "pointed.txt", b"pointed")
+        (nested / "ui-verify" / "alias.txt").symlink_to(pointed)
+        held = cleanup_run_ui_scratch(nested, dry_run=False)
+        self.assertTrue(any("symlink" in err for err in held["errors"]))
+        self.assertTrue(real.is_file())
+        self.assertEqual(pointed.read_bytes(), b"pointed")
+
+    def test_orphaned_tmp_prefixes_symlinks_age_and_active_worktrees(self) -> None:
+        scan = self.root / "scan"
+        scan.mkdir()
+        other = scan / "scan-link"
+        other.symlink_to(scan, target_is_directory=True)
+        probe = scan / "hflow-ui-probe-old"
+        _write(probe / "probe.txt", b"probe")
+        _backdate(probe, hours=48)
+        pub = scan / "hflow-ui-pub-old"
+        _write(pub / "pub.txt", b"pub")
+        _backdate(pub, hours=48)
+        ui_old = scan / "hflow-ui-old"
+        _write(ui_old / "ui.txt", b"ui")
+        _backdate(ui_old, hours=48)
+        ui_fresh = scan / "hflow-ui-fresh"
+        _write(ui_fresh / "fresh.txt", b"fresh")
+        probe_fresh = scan / "hflow-ui-probe-fresh"
+        _write(probe_fresh / "fresh.txt", b"fresh-probe")
+        unrelated = scan / "pytest-cache"
+        _write(unrelated / "data.txt", b"keep")
+        _backdate(unrelated, hours=100)
+        outside = self.root / "outside"
+        secret = _write(outside / "secret.txt", b"secret")
+        link = scan / "hflow-link"
+        link.symlink_to(outside, target_is_directory=True)
+        live = scan / "hflow-live-work"
+        _write(live / "main.txt", b"live")
+        (live / ".git").write_text("gitdir: ../repo.git\n", encoding="utf-8")
+        _backdate(live, hours=72)
+        orphan = scan / "hflow-orphan-work"
+        _write(orphan / "main.txt", b"orphan")
+        (orphan / ".git").write_text("gitdir: ../repo.git\n", encoding="utf-8")
+        _backdate(orphan, hours=72)
+        active_probe = scan / "hflow-ui-probe-active"
+        _write(active_probe / "busy.txt", b"busy")
+        _backdate(active_probe, hours=72)
+
+        preview = cleanup_orphaned_tmp(
+            tmp_dirs=[scan, other],
+            max_age_hours=24,
+            dry_run=True,
+            active_paths={str(live), str(active_probe)},
+        )
+        self.assertTrue(preview["ok"])
+        self.assertTrue(preview["dry_run"])
+        self.assertEqual(preview["tmp_dirs"], [str(scan.resolve())])
+        removed = {Path(path).name for path in preview["removed"]}
+        self.assertEqual(removed, {
+            "hflow-ui-probe-old",
+            "hflow-ui-pub-old",
+            "hflow-ui-old",
+            "hflow-orphan-work",
+        })
+        skipped = {Path(item["path"]).name: item["reason"] for item in preview["skipped"]}
+        self.assertEqual(skipped["hflow-ui-fresh"], "fresh")
+        self.assertEqual(skipped["hflow-ui-probe-fresh"], "fresh")
+        self.assertEqual(skipped["hflow-link"], "symlink")
+        self.assertEqual(skipped["hflow-live-work"], "active_worktree")
+        self.assertEqual(skipped["hflow-ui-probe-active"], "active")
+        self.assertTrue(probe.is_dir())
+        self.assertTrue(secret.is_file())
+
+        applied = cleanup_orphaned_tmp(
+            tmp_dirs=[scan],
+            max_age_hours=24,
+            dry_run=False,
+            active_paths={str(live), str(active_probe)},
+        )
+        self.assertFalse(applied["dry_run"])
+        self.assertTrue(applied["ok"])
+        self.assertFalse(probe.exists())
+        self.assertFalse(pub.exists())
+        self.assertFalse(ui_old.exists())
+        self.assertFalse(orphan.exists())
+        self.assertTrue(ui_fresh.is_dir())
+        self.assertTrue(probe_fresh.is_dir())
+        self.assertTrue(unrelated.is_dir())
+        self.assertTrue(link.is_symlink())
+        self.assertEqual(secret.read_bytes(), b"secret")
+        self.assertTrue(live.is_dir())
+        self.assertTrue((live / "main.txt").is_file())
+        self.assertTrue(active_probe.is_dir())
+        self.assertGreater(applied["reclaimed_bytes"], 0)
+
+    def test_zero_max_age_clears_probe_and_ui_prefixes_but_not_active_paths(self) -> None:
+        scan = self.root / "scan"
+        scan.mkdir()
+        probe = scan / "hflow-ui-probe-now"
+        _write(probe / "now.txt", b"now")
+        ui = scan / "hflow-ui-now"
+        _write(ui / "now.txt", b"now")
+        active = scan / "hflow-ui-pub-active"
+        _write(active / "now.txt", b"keep")
+        result = cleanup_orphaned_tmp(
+            tmp_dirs=[scan],
+            max_age_hours=0,
+            dry_run=False,
+            active_paths={str(active)},
+        )
+        self.assertTrue(result["ok"])
+        self.assertFalse(probe.exists())
+        self.assertFalse(ui.exists())
+        self.assertTrue(active.is_dir())
+        self.assertEqual(result["skipped"][0]["reason"], "active")
+
+    def test_missing_and_empty_locations_apply_without_creating_them(self) -> None:
+        missing_runs = self.root / "missing-runs"
+        missing_tmp = self.root / "missing-tmp"
+        policy = PrunePolicy(
+            runs_dir=missing_runs,
+            tmp_dirs=[missing_tmp],
+            include_media=True,
+            include_scratch=True,
+            include_tmp=True,
+        )
+        report = run_prune(policy, apply=True)
+        self.assertTrue(report.ok)
+        self.assertFalse(report.dry_run)
+        self.assertEqual(report.summary, "prune apply")
+        self.assertEqual(report.items, [])
+        self.assertEqual(report.deleted_count, 0)
+        self.assertFalse(missing_runs.exists())
+        self.assertFalse(missing_tmp.exists())
+
+    def test_policy_dry_run_false_without_apply_does_not_delete(self) -> None:
+        scan = self.root / "scan"
+        target = scan / "hflow-ui-old"
+        _write(target / "old.txt", b"old")
+        _backdate(target, hours=48)
+        policy = PrunePolicy(
+            runs_dir=self.root / "runs",
+            tmp_dirs=[scan],
+            tmp_max_age_hours=1,
+            dry_run=False,
+            include_media=False,
+            include_scratch=False,
+        )
+        report = run_prune(policy, apply=False)
+        self.assertTrue(report.dry_run)
+        self.assertEqual(report.summary, "prune dry-run")
+        self.assertEqual(report.deleted_count, 0)
+        self.assertTrue(target.is_dir())
+        self.assertTrue(report.ok)
+
+        applied = run_prune(policy, apply=True)
+        self.assertFalse(applied.dry_run)
+        self.assertEqual(applied.summary, "prune apply")
+        self.assertFalse(target.exists())
+
+    def test_default_policy_stays_inside_patched_roots(self) -> None:
+        home = self.root / "home"
+        home.mkdir()
+        private = self.root / "scan"
+        private.mkdir()
+        with patch("hflow.prune.hflow_home", return_value=home), \
+             patch("hflow.prune._default_tmp_dirs", return_value=[private]), \
+             patch.dict(os.environ, {"HFLOW_LEDGER_DB": ""}):
+            report = plan_prune(None)
+        self.assertEqual(report.summary, "prune plan")
+        self.assertTrue(report.dry_run)
+        self.assertEqual(report.deleted_count, 0)
+        self.assertEqual(report.items, [])
+
+    def test_active_and_paused_runs_survive_while_inactive_media_is_pruned(self) -> None:
+        runs = self.root / "runs"
+        runs.mkdir()
+        db = self.root / "ledger.db"
+        ledger = Ledger(db, runs)
+        specs = {
+            "run-paused": "paused",
+            "run-running": "running",
+            "run-done": "done",
+        }
+        for run_id, status in specs.items():
+            spec = ExecutionSpec(
+                "task",
+                "project",
+                "/repo",
+                "title",
+                "Cleanup fixture",
+                request_id=f"req-{run_id}",
+            )
+            ledger.create_run(spec, run_id=run_id, base_sha="abc", resolved_mode="decompose")
+            ledger.update_run_status(run_id, status)
+
+        scan = self.root / "scan"
+        scan.mkdir()
+        live = scan / "hflow-live-work"
+        _write(live / "main.txt", b"live")
+        (live / ".git").write_text("gitdir: ../repo.git\n", encoding="utf-8")
+        paused_work = scan / "hflow-paused-work"
+        _write(paused_work / "main.txt", b"paused")
+        (paused_work / ".git").write_text("gitdir: ../repo.git\n", encoding="utf-8")
+        ledger.register_attempt(
+            "run-running", "task", "att-running", runner="mock", work_dir=str(live), status="running",
+        )
+        ledger.register_attempt(
+            "run-paused", "task", "att-paused", runner="mock", work_dir=str(paused_work), status="paused",
+        )
+        _backdate(live, hours=72)
+        _backdate(paused_work, hours=72)
+
+        done = runs / "run-done"
+        art = done / "artifacts" / "art"
+        files = art / "files"
+        ancient = _write(files / "ancient.mp4", b"a" * 50)
+        mid = _write(files / "mid.mp4", b"m" * 100)
+        young = _write(files / "young.mp4", b"y" * 100)
+        newest = _write(files / "newest.mp4", b"n" * 40)
+        review = _write(files / "review.json", b'{"review":true}\n')
+        result = _write(files / "result.json", b'{"result":true}\n')
+        telemetry = _write(files / "telemetry.json", b'{"telemetry":true}\n')
+        verdict_beside = _write(files / "verdict.json", b'{"verdict":true}\n')
+        manifest = _write(art / "manifest.json", b'{"manifest":true}\n')
+        note_seed = _write(art / "pruned.json", b'{"schema_version":1,"pruned":["earlier.mp4"],"timestamp":"2000-01-01T00:00:00Z"}\n')
+        nested = _write(art / "nested" / "secret.mp4", b"z" * 20)
+        loose = _write(done / "artifacts" / "loose.mp4", b"l" * 20)
+        flat = _write(done / "artifacts" / "flat" / "movie.webm", b"w" * 10)
+        verdict = _write(done / "verdicts" / "verdict-1.json", b'{"kind":"ui_visual"}\n')
+        scratch = _write(done / "ui-verify" / "nested" / "pad.txt", b"scratch-bytes")
+        _write(done / "ui-verify" / "top.txt", b"xyz")
+        run_json = (done / "run.json").read_bytes()
+
+        running = runs / "run-running"
+        running_scratch = _write(running / "ui-verify" / "keep.txt", b"running")
+        running_media = _write(running / "artifacts" / "art" / "files" / "huge.mp4", b"h" * 5000)
+        paused = runs / "run-paused"
+        paused_scratch = _write(paused / "ui-verify" / "keep.txt", b"paused")
+        paused_media = _write(paused / "artifacts" / "art" / "files" / "old.mp4", b"p" * 5000)
+
+        outside = self.root / "outside"
+        secret = _write(outside / "secret.txt", b"secret")
+        link = scan / "hflow-link"
+        link.symlink_to(outside, target_is_directory=True)
+        probe = scan / "hflow-ui-probe-old"
+        _write(probe / "probe.txt", b"probe")
+        ui_old = scan / "hflow-ui-old"
+        _write(ui_old / "ui.txt", b"ui")
+        ui_fresh = scan / "hflow-ui-fresh"
+        _write(ui_fresh / "fresh.txt", b"fresh")
+        unrelated = _write(scan / "pytest-cache" / "data.txt", b"keep")
+
+        protected_bytes = {
+            review: review.read_bytes(),
+            result: result.read_bytes(),
+            telemetry: telemetry.read_bytes(),
+            verdict_beside: verdict_beside.read_bytes(),
+            manifest: manifest.read_bytes(),
+            verdict: verdict.read_bytes(),
+        }
+        _backdate(ancient, days=10)
+        _backdate(mid, days=3)
+        _backdate(young, days=2)
+        _backdate(newest, days=1)
+        _backdate(flat, days=30)
+        _backdate(nested, days=30)
+        _backdate(loose, days=30)
+        _backdate(review, days=30)
+        _backdate(result, days=30)
+        _backdate(telemetry, days=30)
+        _backdate(verdict_beside, days=30)
+        _backdate(verdict, days=30)
+        _backdate(paused_media, days=30)
+        _backdate(probe, hours=48)
+        _backdate(ui_old, hours=48)
+        _backdate(done / "ui-verify", hours=5)
+
+        policy = PrunePolicy(
+            runs_dir=runs,
+            tmp_dirs=[scan],
+            max_age_days=7,
+            max_total_mb=80 / (1024 * 1024),
+            tmp_max_age_hours=24,
+            keep_verdicts=True,
+            dry_run=True,
+        )
+        planned = plan_prune(policy)
+        self.assertTrue(planned.ok, planned.errors)
+        self.assertEqual(planned.summary, "prune plan")
+        self.assertTrue(planned.dry_run)
+        self.assertEqual(planned.deleted_count, 0)
+        self.assertEqual(planned.skipped_active_runs, ["run-paused", "run-running"])
+        self.assertTrue(ancient.is_file())
+        self.assertFalse((art / "pruned.json").read_text(encoding="utf-8").startswith('{\n  "schema_version"'))
+        self.assertEqual((art / "pruned.json").read_bytes(), note_seed.read_bytes())
+
+        preview = run_prune(policy, apply=False)
+        self.assertEqual(preview.summary, "prune dry-run")
+        self.assertTrue(preview.dry_run)
+        self.assertEqual(preview.deleted_count, 0)
+        self.assertTrue(ancient.is_file())
+        self.assertTrue(probe.is_dir())
+
+        applied = run_prune(policy, apply=True)
+        self.assertTrue(applied.ok, applied.errors)
+        self.assertFalse(applied.dry_run)
+        self.assertEqual(applied.summary, "prune apply")
+        self.assertEqual(applied.skipped_active_runs, ["run-paused", "run-running"])
+        media = [(Path(item.path).name, item.reason) for item in applied.items if item.kind == "media"]
+        self.assertEqual(media, [
+            ("movie.webm", "age_expired"),
+            ("ancient.mp4", "age_expired"),
+            ("mid.mp4", "size_budget"),
+            ("young.mp4", "size_budget"),
+        ])
+        scratch_items = [item for item in applied.items if item.kind == "ui_scratch"]
+        self.assertEqual([item.run_id for item in scratch_items], ["run-done"])
+        self.assertEqual(scratch_items[0].reason, "ui_scratch")
+        self.assertEqual(scratch_items[0].size_bytes, len(b"scratch-bytes") + len(b"xyz"))
+        self.assertGreater(applied.deleted_count, 0)
+        self.assertGreater(applied.reclaimed_bytes, 0)
+
+        self.assertFalse(scratch.exists())
+        self.assertFalse((done / "ui-verify").exists())
+        self.assertFalse(ancient.exists())
+        self.assertFalse(mid.exists())
+        self.assertFalse(young.exists())
+        self.assertFalse(flat.exists())
+        self.assertTrue(newest.is_file())
+        self.assertTrue(nested.is_file())
+        self.assertTrue(loose.is_file())
+        self.assertEqual((done / "run.json").read_bytes(), run_json)
+        for path, payload in protected_bytes.items():
+            self.assertEqual(path.read_bytes(), payload, path.name)
+        note = json.loads((art / "pruned.json").read_text(encoding="utf-8"))
+        self.assertEqual(note["pruned"][:4], ["earlier.mp4", "ancient.mp4", "mid.mp4", "young.mp4"])
+        self.assertNotEqual(note["timestamp"], "2000-01-01T00:00:00Z")
+        flat_note = json.loads((done / "artifacts" / "flat" / "pruned.json").read_text(encoding="utf-8"))
+        self.assertEqual(flat_note["pruned"], ["movie.webm"])
+        self.assertTrue(manifest.is_file())
+
+        self.assertTrue(running_scratch.is_file())
+        self.assertTrue(running_media.is_file())
+        self.assertTrue(paused_scratch.is_file())
+        self.assertTrue(paused_media.is_file())
+        self.assertTrue(live.is_dir())
+        self.assertTrue(paused_work.is_dir())
+        self.assertFalse(probe.exists())
+        self.assertFalse(ui_old.exists())
+        self.assertTrue(ui_fresh.is_dir())
+        self.assertTrue(unrelated.is_file())
+        self.assertTrue(link.is_symlink())
+        self.assertEqual(secret.read_bytes(), b"secret")
+        self.assertTrue(any("symlink" in err and "hflow-link" in err for err in applied.errors))
+
+    def test_size_budget_is_global_and_keeps_an_exact_fit(self) -> None:
+        runs = self.root / "runs"
+        older = _write(runs / "run-older" / "artifacts" / "art" / "files" / "older.mp4", b"m" * 40)
+        newer = _write(runs / "run-newer" / "artifacts" / "art" / "clip.mp4", b"n" * 40)
+        _backdate(older, days=3)
+        _backdate(newer, days=1)
+        over = PrunePolicy(
+            runs_dir=runs,
+            tmp_dirs=[self.root / "unused"],
+            include_tmp=False,
+            max_age_days=7,
+            max_total_mb=50 / (1024 * 1024),
+        )
+        report = run_prune(over, apply=True)
+        self.assertEqual(
+            [(Path(item.path).name, item.reason, item.run_id) for item in report.items],
+            [("older.mp4", "size_budget", "run-older")],
+        )
+        self.assertFalse(older.exists())
+        self.assertTrue(newer.is_file())
+        self.assertTrue((runs / "run-older" / "artifacts" / "art" / "pruned.json").is_file())
+
+        fit_root = self.root / "fit"
+        fit = _write(fit_root / "run-fit" / "artifacts" / "art" / "files" / "fit.mp4", b"f" * 40)
+        _backdate(fit, days=1)
+        kept = run_prune(PrunePolicy(
+            runs_dir=fit_root,
+            tmp_dirs=[self.root / "unused"],
+            include_tmp=False,
+            max_age_days=7,
+            max_total_mb=40 / (1024 * 1024),
+        ), apply=True)
+        self.assertEqual(kept.items, [])
+        self.assertTrue(fit.is_file())
+
+    def test_symlink_media_run_dir_and_disabled_phases(self) -> None:
+        runs = self.root / "runs"
+        real = self.root / "real-run"
+        target = _write(real / "artifacts" / "art" / "files" / "old.mp4", b"o" * 80)
+        _write(real / "ui-verify" / "pad.txt", b"pad")
+        _backdate(target, days=30)
+        link = runs / "run-link"
+        link.parent.mkdir(parents=True)
+        link.symlink_to(real, target_is_directory=True)
+        files = runs / "run-done" / "artifacts" / "art" / "files"
+        files.mkdir(parents=True)
+        pointed = _write(self.root / "pointed.mp4", b"pointed")
+        media_link = files / "alias.mp4"
+        media_link.symlink_to(pointed)
+        _backdate(media_link, days=30)
+        kept = _write(files / "review.json", b"{}\n")
+
+        report = run_prune(PrunePolicy(
+            runs_dir=runs,
+            tmp_dirs=[self.root / "unused"],
+            include_tmp=False,
+            max_age_days=1,
+            max_total_mb=1,
+        ), apply=True)
+        self.assertTrue(target.is_file())
+        self.assertTrue((real / "ui-verify" / "pad.txt").is_file())
+        self.assertTrue(link.is_symlink())
+        self.assertTrue(media_link.is_symlink())
+        self.assertEqual(pointed.read_bytes(), b"pointed")
+        self.assertEqual(kept.read_bytes(), b"{}\n")
+        self.assertTrue(any("symlink" in err for err in report.errors))
+        self.assertTrue(report.ok)
+
+        disabled = run_prune(PrunePolicy(
+            runs_dir=runs,
+            tmp_dirs=[self.root / "unused"],
+            include_media=False,
+            include_scratch=False,
+            include_tmp=False,
+            max_age_days=0,
+        ), apply=True)
+        self.assertEqual(disabled.items, [])
+        self.assertTrue((real / "ui-verify").is_dir())
+
+    def test_awaiting_closeout_worktree_and_artifacts_survive(self) -> None:
+        runs = self.root / "runs"
+        runs.mkdir()
+        ledger = Ledger(self.root / "ledger.db", runs)
+        spec = ExecutionSpec(
+            "task", "project", "/repo", "title", "Cleanup fixture", request_id="req-wait",
+        )
+        ledger.create_run(spec, run_id="run-wait", base_sha="abc", resolved_mode="decompose")
+        ledger.update_run_status("run-wait", "awaiting_closeout")
+        scan = self.root / "scan"
+        work = scan / "hflow-awaiting-work"
+        _write(work / "main.txt", b"keep")
+        (work / ".git").write_text("gitdir: ../repo.git\n", encoding="utf-8")
+        ledger.register_attempt(
+            "run-wait", "task", "att-wait", runner="mock", work_dir=str(work), status="running",
+        )
+        _backdate(work, hours=72)
+        scratch = _write(runs / "run-wait" / "ui-verify" / "keep.txt", b"scratch")
+        media = _write(runs / "run-wait" / "artifacts" / "art" / "files" / "keep.mp4", b"m" * 40)
+        _backdate(media, days=30)
+        policy = PrunePolicy(
+            runs_dir=runs,
+            tmp_dirs=[scan],
+            max_age_days=1,
+            tmp_max_age_hours=1,
+            max_total_mb=1 / (1024 * 1024),
+        )
+        report = run_prune(policy, apply=True)
+        self.assertTrue(report.ok, report.errors)
+        self.assertIn("run-wait", report.skipped_active_runs)
+        self.assertTrue(work.is_dir())
+        self.assertTrue((work / "main.txt").is_file())
+        self.assertTrue(scratch.is_file())
+        self.assertTrue(media.is_file())
+
+    def test_awaiting_closeout_summary_workspace_is_kept(self) -> None:
+        runs = self.root / "runs"
+        runs.mkdir()
+        ledger = Ledger(self.root / "ledger.db", runs)
+        spec = ExecutionSpec(
+            "task", "project", "/repo", "title", "Cleanup fixture", request_id="req-integration",
+        )
+        ledger.create_run(spec, run_id="run-wait", base_sha="abc", resolved_mode="decompose")
+        scan = self.root / "scan"
+        shard = scan / "hflow-shard-work"
+        integration = scan / "hflow-integration-work"
+        orphan = scan / "hflow-orphan-work"
+        for path in (shard, integration, orphan):
+            _write(path / "main.txt", b"keep")
+            (path / ".git").write_text("gitdir: ../repo.git\n", encoding="utf-8")
+            _backdate(path, hours=72)
+        ledger.register_attempt(
+            "run-wait", "task", "att-shard", runner="mock", work_dir=str(shard), status="running",
+        )
+        ledger.update_run_status("run-wait", "awaiting_closeout", summary={
+            "status": "awaiting_closeout",
+            "work_dir": str(integration),
+        })
+        report = run_prune(PrunePolicy(
+            runs_dir=runs,
+            tmp_dirs=[scan],
+            max_age_days=1,
+            tmp_max_age_hours=1,
+            max_total_mb=1 / (1024 * 1024),
+        ), apply=True)
+        self.assertTrue(report.ok, report.errors)
+        self.assertIn("run-wait", report.skipped_active_runs)
+        self.assertTrue((shard / "main.txt").is_file())
+        self.assertTrue((integration / "main.txt").is_file())
+        self.assertFalse(orphan.exists())
+
+    def test_ledger_override_is_read_without_writing_and_protects_its_runs(self) -> None:
+        home = self.root / "home"
+        db = self.root / "custom" / "ledger.db"
+        runs = db.parent / "runs"
+        ledger = Ledger(db, runs)
+        live = ExecutionSpec(
+            "task", "project", "/repo", "title", "Cleanup fixture", request_id="req-live",
+        )
+        done = ExecutionSpec(
+            "task", "project", "/repo", "title", "Cleanup fixture", request_id="req-done",
+        )
+        ledger.create_run(live, run_id="run-live", base_sha="abc", resolved_mode="decompose")
+        ledger.update_run_status("run-live", "running")
+        ledger.create_run(done, run_id="run-done", base_sha="abc", resolved_mode="decompose")
+        ledger.update_run_status("run-done", "done")
+        scan = self.root / "scan"
+        work = scan / "hflow-live-work"
+        _write(work / "main.txt", b"live")
+        (work / ".git").write_text("gitdir: ../repo.git\n", encoding="utf-8")
+        ledger.register_attempt(
+            "run-live", "task", "att-live", runner="mock", work_dir=str(work), status="running",
+        )
+        _backdate(work, hours=72)
+        kept = _write(runs / "run-live" / "artifacts" / "art" / "files" / "live.mp4", b"l" * 30)
+        expired = _write(runs / "run-done" / "artifacts" / "art" / "files" / "old.mp4", b"o" * 30)
+        _backdate(expired, days=30)
+        db_before = db.read_bytes()
+        wal = Path(str(db) + "-wal")
+        shm = Path(str(db) + "-shm")
+        wal_before = wal.read_bytes() if wal.exists() else None
+        shm_before = shm.read_bytes() if shm.exists() else None
+        policy = PrunePolicy(
+            tmp_dirs=[scan],
+            max_age_days=1,
+            tmp_max_age_hours=1,
+            max_total_mb=1 / (1024 * 1024),
+        )
+        with patch.dict(os.environ, {"HFLOW_LEDGER_DB": str(db)}), \
+                patch("hflow.prune.hflow_home", return_value=home):
+            planned = plan_prune(policy)
+            self.assertFalse(home.exists())
+            self.assertEqual(db.read_bytes(), db_before)
+            self.assertEqual(wal.read_bytes() if wal.exists() else None, wal_before)
+            self.assertEqual(shm.read_bytes() if shm.exists() else None, shm_before)
+            self.assertIn("run-live", planned.skipped_active_runs)
+            self.assertTrue(any(item.run_id == "run-done" and item.kind == "media" for item in planned.items))
+            self.assertFalse(any(item.run_id == "run-live" for item in planned.items))
+            applied = run_prune(policy, apply=True)
+        self.assertTrue(applied.ok, applied.errors)
+        self.assertTrue(work.is_dir())
+        self.assertTrue(kept.is_file())
+        self.assertFalse(expired.exists())
+        self.assertFalse(home.exists())
+
+    def test_home_and_override_ledgers_and_db_file_are_kept(self) -> None:
+        home = self.root / "home"
+        home_db = home / "ledger.db"
+        home_runs = home / "runs"
+        home_ledger = Ledger(home_db, home_runs)
+        spec = ExecutionSpec(
+            "task", "project", "/repo", "title", "Cleanup fixture", request_id="req-home",
+        )
+        home_ledger.create_run(spec, run_id="run-home", base_sha="abc", resolved_mode="decompose")
+        home_ledger.update_run_status("run-home", "running")
+        scan = self.root / "scan"
+        work = scan / "hflow-home-work"
+        _write(work / "main.txt", b"live")
+        (work / ".git").write_text("gitdir: ../repo.git\n", encoding="utf-8")
+        home_ledger.register_attempt(
+            "run-home", "task", "att-home", runner="mock", work_dir=str(work), status="running",
+        )
+        _backdate(work, hours=72)
+        kept = _write(home_runs / "run-home" / "artifacts" / "art" / "files" / "live.mp4", b"l" * 30)
+        _backdate(kept, days=30)
+
+        override_db = scan / "hflow-custom.db"
+        override_runs = scan / "runs"
+        override = Ledger(override_db, override_runs)
+        override.create_run(spec, run_id="run-home", base_sha="abc", resolved_mode="decompose")
+        override.update_run_status("run-home", "completed")
+        old = ExecutionSpec(
+            "task", "project", "/repo", "title", "Cleanup fixture", request_id="req-old",
+        )
+        override.create_run(old, run_id="run-old", base_sha="abc", resolved_mode="decompose")
+        override.update_run_status("run-old", "completed")
+        expired = _write(override_runs / "run-old" / "artifacts" / "art" / "files" / "old.mp4", b"o" * 30)
+        _backdate(expired, days=30)
+        orphan = scan / "hflow-orphan-tmp"
+        _write(orphan / "note.txt", b"drop")
+        _backdate(orphan, hours=72)
+        for path in (override_db, Path(str(override_db) + "-wal"), Path(str(override_db) + "-shm")):
+            if path.exists():
+                _backdate(path, hours=72)
+        home_before = home_db.read_bytes()
+        override_before = override_db.read_bytes()
+
+        policy = PrunePolicy(
+            tmp_dirs=[scan],
+            max_age_days=1,
+            tmp_max_age_hours=1,
+            max_total_mb=1 / (1024 * 1024),
+        )
+        with patch.dict(os.environ, {"HFLOW_LEDGER_DB": str(override_db)}), \
+                patch("hflow.prune.hflow_home", return_value=home):
+            report = run_prune(policy, apply=True)
+        self.assertTrue(report.ok, report.errors)
+        self.assertIn("run-home", report.skipped_active_runs)
+        self.assertTrue(kept.is_file())
+        self.assertTrue((work / "main.txt").is_file())
+        self.assertTrue(override_db.is_file())
+        self.assertFalse(orphan.exists())
+        self.assertFalse(expired.exists())
+        self.assertEqual(home_db.read_bytes(), home_before)
+        self.assertEqual(override_db.read_bytes(), override_before)
+
+    def test_live_pid_lock_protects_completed_run_ui_verify_scratch(self) -> None:
+        runs = self.root / "runs"
+        db = self.root / "ledger.db"
+        ledger = Ledger(db, runs)
+        spec = ExecutionSpec("task", "project", "/repo", "title", "desc", request_id="req-live-lock")
+        ledger.create_run(spec, run_id="run-done", base_sha="abc", resolved_mode="solo")
+        ledger.update_run_status("run-done", "completed")
+        scratch = runs / "run-done" / "ui-verify" / "uiv-live"
+        _write(scratch / "recording.mp4", b"m" * 64)
+        _write(scratch / ".active.pid", f"{os.getpid()}\n".encode("utf-8"))
+
+        policy = PrunePolicy(runs_dir=runs, include_tmp=False, include_media=False, include_scratch=True)
+        report = run_prune(policy, ledger=ledger, apply=True)
+        self.assertTrue(report.ok, report.errors)
+        self.assertTrue((scratch / "recording.mp4").is_file())
+        self.assertEqual(report.deleted_count, 0)
+
+        direct = cleanup_run_ui_scratch(runs / "run-done", dry_run=False)
+        self.assertTrue((scratch / "recording.mp4").is_file())
+        self.assertTrue(any("skip active ui-verify" in err for err in direct["errors"]))
+
+        # TOCTOU: queued ui_scratch that acquires a live lock before apply is also skipped
+        from hflow.prune import PruneItem, _apply_run_items
+        queued = [PruneItem(kind="ui_scratch", path=str(runs / "run-done" / "ui-verify"), size_bytes=64, age_secs=100.0, reason="ui_scratch", run_id="run-done")]
+        deleted, _reclaimed, apply_errors = _apply_run_items(queued)
+        self.assertEqual(deleted, 0)
+        self.assertTrue((scratch / "recording.mp4").is_file())
+        self.assertTrue(any("skip active ui-verify" in err for err in apply_errors))
+
+        # Symlinked runs/ parent directory must be refused by cleanup_run_ui_scratch
+        real_runs = self.root / "real-runs"
+        keep_file = _write(real_runs / "run-x" / "ui-verify" / "keep.mp4", b"k" * 16)
+        link_runs = self.root / "link-runs"
+        link_runs.symlink_to(real_runs)
+        sym_res = cleanup_run_ui_scratch(link_runs / "run-x", dry_run=False)
+        self.assertTrue(keep_file.is_file())
+        self.assertTrue(any("skip symlink" in err for err in sym_res["errors"]))
+
+    def test_dual_ledger_same_active_run_protects_work_dirs_from_both_ledgers(self) -> None:
+        home = self.root / "dual-home"
+        home_runs = home / "runs"
+        home_db = home / "ledger.db"
+        scan = self.root / "dual-scan"
+        work_a = scan / "hflow-work-a"
+        work_b = scan / "hflow-work-b"
+        for wd in (work_a, work_b):
+            _write(wd / "f.txt", b"ok")
+            (wd / ".git").write_text("gitdir: ../repo.git\n", encoding="utf-8")
+            _backdate(wd, hours=72)
+
+        spec = ExecutionSpec("task", "project", "/repo", "title", "desc", request_id="req-dual-wd")
+        l1 = Ledger(home_db, home_runs)
+        l1.create_run(spec, run_id="run-shared", base_sha="abc", resolved_mode="decompose")
+        l1.update_run_status("run-shared", "awaiting_closeout", summary={"work_dir": str(work_a)})
+
+        override_db = scan / "override.db"
+        l2 = Ledger(override_db, scan / "runs")
+        l2.create_run(spec, run_id="run-shared", base_sha="abc", resolved_mode="decompose")
+        l2.update_run_status("run-shared", "awaiting_closeout", summary={"work_dir": str(work_b)})
+
+        policy = PrunePolicy(tmp_dirs=[scan], tmp_max_age_hours=1, include_media=False, include_scratch=False)
+        with patch.dict(os.environ, {"HFLOW_LEDGER_DB": str(override_db)}), \
+                patch("hflow.prune.hflow_home", return_value=home):
+            report = run_prune(policy, apply=True)
+        self.assertTrue(report.ok, report.errors)
+        self.assertTrue((work_a / "f.txt").is_file())
+        self.assertTrue((work_b / "f.txt").is_file())
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -820,6 +820,10 @@ footer { display:flex; gap:12px; flex-wrap:wrap; min-height:32px; align-items:ce
 .ui-finding { text-align:left; white-space:normal; font-size:12px; display:flex; gap:6px; align-items:baseline; overflow-wrap:anywhere; }
 .ui-finding b { font:700 10px ui-monospace,monospace; flex:none; }
 .ui-finding.P0 b { color:#ed9391; } .ui-finding.P1 b { color:#e6bc79; }
+.ui-criteria { display:grid; gap:6px; }
+.ui-criterion { display:grid; gap:3px; justify-items:start; padding:6px 0; border-top:1px solid var(--line); }
+.ui-criterion-text { margin:0; font-size:13px; }
+.ui-quote { margin:0; color:var(--muted); font-size:12px; }
 #inspector .focus { color:#0d2630; background:var(--accent); border-color:var(--accent); font-weight:650; }
 .event-list { list-style:none; padding:0; margin:0; }
 .event-list li { border-top:1px solid var(--line); padding:7px 0; overflow-wrap:anywhere; }
@@ -1249,7 +1253,8 @@ function fileSize(bytes) {
 
 function renderUiMedia(node) {
   const uv = node?.data?.ui_verify;
-  const key = uv ? [node.id, uv.manifest_id, uv.decision, uv.stale, !!mediaUrl].join("|") : "";
+  const key = uv ? [node.id, uv.manifest_id, uv.decision, uv.stale, !!mediaUrl,
+    JSON.stringify(uv.criteria_results ?? null), JSON.stringify(uv.secondary_review ?? null)].join("|") : "";
   inspector.classList.toggle("has-media", !!uv);
   if (key === mediaKey) return;
   mediaKey = key;
@@ -1265,6 +1270,45 @@ function renderUiMedia(node) {
   if (uv.stale) badges.append(mk("span", "ui-badge stale", "STALE"));
   if (uv.reviewer) badges.append(mk("span", "ui-badge", uv.reviewer));
   uiMedia.append(mk("h3", "", "UI 视觉验证"), badges);
+  const criteriaHost = mk("div", "ui-criteria-host");
+
+  function paintReview(payload, nested) {
+    if (!payload || typeof payload !== "object" || Array.isArray(payload)) return;
+    let criteria = Array.isArray(payload.criteria_results) ? payload.criteria_results : null;
+    let secondary = payload.secondary_review;
+    if (nested) {
+      if (!criteria && Array.isArray(payload.verdict?.criteria_results)) criteria = payload.verdict.criteria_results;
+      if (!criteria && Array.isArray(payload.review?.criteria_results)) criteria = payload.review.criteria_results;
+      if (!secondary) secondary = payload.verdict?.secondary_review || payload.review?.secondary_review;
+    }
+    if (secondary && typeof secondary === "object" && !Array.isArray(secondary) && Object.keys(secondary).length) {
+      const who = [secondary.reviewer, secondary.runner_id, secondary.runner, secondary.cli,
+        secondary.model_family, secondary.model_id].find(part => typeof part === "string" && part.trim());
+      const decision = typeof secondary.decision === "string" ? secondary.decision
+        : (typeof secondary.status === "string" ? secondary.status : "");
+      const tone = decision === "pass" ? " good" : decision === "fail" ? " bad" : "";
+      badges.append(mk("span", "ui-badge" + tone, ["双轨复核", who, decision].filter(Boolean).join(" · ")));
+    }
+    if (!criteria?.length) return;
+    const list = mk("div", "ui-criteria");
+    list.append(mk("p", "ui-note", "功能标准"));
+    for (const item of criteria) {
+      if (!item || typeof item !== "object") continue;
+      const status = String(item.status || "unverified").toLowerCase();
+      const mark = status === "pass" ? ["PASS", "good"] : status === "fail" ? ["FAIL", "bad"] : ["UNVERIFIED", "wait"];
+      const row = mk("article", "ui-criterion");
+      row.append(mk("span", "ui-badge " + mark[1], mark[0]));
+      if (item.criterion != null && String(item.criterion)) row.append(mk("p", "ui-criterion-text", String(item.criterion)));
+      const rawTs = item.timestamp_sec != null ? item.timestamp_sec : item.timestamp;
+      const seconds = Number(rawTs);
+      if (rawTs != null && rawTs !== "" && Number.isFinite(seconds))
+        row.append(mk("time", "ui-note", "@" + seconds.toFixed(1) + "s"));
+      if (item.evidence != null && String(item.evidence)) row.append(mk("q", "ui-quote", String(item.evidence)));
+      list.append(row);
+    }
+    if (list.childElementCount > 1) criteriaHost.replaceChildren(list);
+  }
+  paintReview(uv, false);
 
   const playable = mediaUrl && uv.manifest_id;
   const videos = [uv.video, ...(uv.videos_alt || [])].filter(Boolean)
@@ -1335,6 +1379,17 @@ function renderUiMedia(node) {
       list.append(row);
     }
     uiMedia.append(list);
+  }
+
+  if (criteriaHost.childElementCount) uiMedia.append(criteriaHost);
+  const reviewEntry = uv.review && uv.review.entry;
+  if (!("criteria_results" in uv) && !("secondary_review" in uv) && mediaUrl && reviewEntry != null) {
+    const stamp = key;
+    fetch(mediaUrl(uv, reviewEntry)).then(res => res.ok ? res.json() : null).then(body => {
+      if (mediaKey !== stamp) return;
+      paintReview(body, true);
+      if (criteriaHost.childElementCount && !criteriaHost.isConnected) uiMedia.append(criteriaHost);
+    }).catch(() => {});
   }
 
   for (const item of videos) {

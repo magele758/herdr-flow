@@ -268,7 +268,7 @@ The airlock enforces **hflow CLI access control** via environment-bound identity
 
 | Control-plane blocklist (rejected **pre-argparse**, exit `3`) | Exhaustive 7-command Worker data-plane allowlist |
 | :--- | :--- |
-| `run`, `race`, `relay`, `pair`, `decompose`, `audit`, `spawn`, `retry`, `fix`, `merge`, `close`, `closeout`, `tail`, `doctor`, `cursor-models`, `graph`, `watch`, `ui`, `models`, `rules`, `config`, `selftest`, `evolve`, `retro`, `ui-verify`, `nodes`, `sync-nodes`, reserved names `verify`/`switch`/`resume`, plus **`board apply`** and **`verdict compare`** | • `hflow mention <target> --text ...` — message a participant in the bound run<br/>• `hflow note add` / `hflow note next` — record progress or publish a `Next` checkpoint<br/>• `hflow wait --for <type>` — wait for bound-run events (`--batch` rejected, exit `3`)<br/>• `hflow artifact add` / `hflow artifact list` — register or list SHA-256 manifests<br/>• `hflow verdict submit` / `hflow verdict show` — submit/view verdicts (`ui_visual` blocked, exit `3`)<br/>• `hflow board show` — inspect the bound run's DAG task board<br/>• `hflow status` — inspect the bound run only (`--batch` ignored; foreign `--run` rejected, exit `3`) |
+| `run`, `race`, `relay`, `pair`, `decompose`, `audit`, `spawn`, `retry`, `fix`, `merge`, `close`, `closeout`, `prune`, `tail`, `doctor`, `cursor-models`, `graph`, `watch`, `ui`, `models`, `rules`, `config`, `selftest`, `evolve`, `retro`, `ui-verify`, `nodes`, `sync-nodes`, reserved names `verify`/`switch`/`resume`, plus **`board apply`** and **`verdict compare`** | • `hflow mention <target> --text ...` — message a participant in the bound run<br/>• `hflow note add` / `hflow note next` — record progress or publish a `Next` checkpoint<br/>• `hflow wait --for <type>` — wait for bound-run events (`--batch` rejected, exit `3`)<br/>• `hflow artifact add` / `hflow artifact list` — register or list SHA-256 manifests<br/>• `hflow verdict submit` / `hflow verdict show` — submit/view verdicts (`ui_visual` blocked, exit `3`)<br/>• `hflow board show` — inspect the bound run's DAG task board<br/>• `hflow status` — inspect the bound run only (`--batch` ignored; foreign `--run` rejected, exit `3`) |
 
 Post-parse runtime identity validation (missing `HFLOW_RUN_ID`/`HFLOW_TASK_ID`/`HFLOW_ATTEMPT_ID`, cross-run `--run`, `wait --batch`, or `verdict submit` with `kind="ui_visual"`) also exits `3` (`EXIT_FORBIDDEN`).
 
@@ -485,6 +485,13 @@ print(d["run_id"])
 hflow closeout --run "$RUN_ID"             # Preview plan (non-empty --run required)
 hflow closeout --run "$RUN_ID" --apply     # Land only after reviewing the plan
 
+# UI video gate: functional acceptance criteria, grok keyframe reviewer, and dual-track review
+hflow ui-verify --run "$RUN_ID" --ui-criteria "primary action succeeds" --ui-dual-review
+
+# Disk GC (plan-first dry-run until --apply; preserves JSON verdicts & active runs)
+hflow prune
+hflow prune --days 7 --max-mb 500 --apply
+
 # Open the interactive loopback graph anytime (runs in foreground; Ctrl-C to exit)
 hflow ui --run "$RUN_ID"
 ```
@@ -494,7 +501,7 @@ hflow ui --run "$RUN_ID"
 ## Reference
 
 <details>
-<summary><strong>All 35 CLI commands</strong></summary>
+<summary><strong>All 36 CLI commands</strong></summary>
 
 | Group | Command | Purpose |
 | :--- | :--- | :--- |
@@ -519,7 +526,8 @@ hflow ui --run "$RUN_ID"
 | Models & rules | `hflow config` | Visual Config Center (default) + `show`, `set-executor`, `add-model`, `remove-model`, `set-slot`, `delete-slot`, `restore-slot`, `set-ui-verify` |
 | Models & rules | `hflow rules` | `list` · `match` · `show` · `check` · `init` |
 | Models & rules | `hflow cursor-models` | List model IDs available to `cursor-agent` |
-| Verify & evolve | `hflow ui-verify` | UI / workflow video verification; subcommands `show`, `waive` |
+| Verify & evolve | `hflow ui-verify` | UI / workflow video verification (`--ui-criteria`, `--ui-dual-review`, `agy`/`codex`/`grok`); subcommands `show`, `waive` |
+| Verify & evolve | `hflow prune` | Plan-first disk GC for UI capture scratch, expired media, and orphaned temp dirs (`--apply` to delete; preserves verdicts) |
 | Verify & evolve | `hflow doctor` | Live host, Herdr, CLI, and model-stack diagnostics |
 | Verify & evolve | `hflow selftest` | `--tier l0\|l1\|l2\|l3\|all-offline\|all`, `--repo-tests`, `--live-smoke`, `--smoke-runner`, `--no-record` |
 | Verify & evolve | `hflow evolve` | `status` · `recommend` · `apply` · `export-fixture` · `dismiss` |
@@ -648,7 +656,7 @@ Personal hosts, custom models, slot pins, and UI-verify defaults stay strictly i
 <summary><strong>Repository layout &amp; Makefile targets</strong></summary>
 
 ```text
-src/hflow/            # All 23 pure-stdlib modules bundled into ~/.local/bin/hflow
+src/hflow/            # All 24 pure-stdlib modules bundled into ~/.local/bin/hflow
   __init__.py         package entry & version metadata
   contracts.py        frozen v3 dataclasses, exit codes, GraphSnapshot v1, user config
   ledger.py           SQLite WAL store (18 tables), telemetry & redacted incident ledger
@@ -665,6 +673,7 @@ src/hflow/            # All 23 pure-stdlib modules bundled into ~/.local/bin/hfl
   repo_rules.py       private per-repo rules engine (5 lifecycle stages)
   ui_verify.py        UI / workflow capture, Stage 0 preflight & media gate
   ui_review.py        isolated read-only multimodal video review
+  prune.py            plan-first disk GC for UI scratch, expired media & orphaned tmp dirs
   graph.py            read-only GraphSnapshot v1 projector & automatic Pipe lineage
   viz_auto.py         atomic viz publisher & background Herdr tab opener
   viz_tui.py          Unicode / ASCII / Mermaid renderer & interactive TUI observer

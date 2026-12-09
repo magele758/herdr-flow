@@ -61,6 +61,8 @@ P0_ELIGIBLE_CATEGORIES: frozenset[str] = frozenset({
     "interaction_no_response",
     "flicker_or_render_glitch",
     "infinite_loading_or_stall",
+    "requirement_not_met",
+    "state_mismatch",
     "telemetry_console_error",
     "telemetry_pageerror",
     "telemetry_http_5xx",
@@ -75,6 +77,8 @@ ALL_FINDING_CATEGORIES: tuple[str, ...] = (
     "interaction_no_response",
     "flicker_or_render_glitch",
     "infinite_loading_or_stall",
+    "requirement_not_met",
+    "state_mismatch",
     "text_contrast_or_readability",
     "alignment_or_spacing_polish",
     "copy_or_localization",
@@ -102,8 +106,29 @@ VLM_VERDICT_JSON_SCHEMA: dict[str, Any] = {
         "inspected_artifacts": {"type": "array", "items": {"type": "string"}},
         "blocking_p0": {"type": "array", "maxItems": 20, "items": {"$ref": "#/$defs/finding"}},
         "advisory_p1": {"type": "array", "maxItems": 20, "items": {"$ref": "#/$defs/finding"}},
+        "criteria_results": {
+            "type": "array",
+            "maxItems": 40,
+            "items": {"$ref": "#/$defs/criterion_result"},
+        },
+        "visual_evidence": {
+            "type": "array",
+            "maxItems": 40,
+            "items": {"type": "string", "minLength": 1, "maxLength": 240},
+        },
     },
     "$defs": {
+        "criterion_result": {
+            "type": "object",
+            "additionalProperties": False,
+            "required": ["criterion", "status", "evidence", "timestamp_sec"],
+            "properties": {
+                "criterion": {"type": "string", "minLength": 1, "maxLength": 400},
+                "status": {"type": "string", "enum": ["pass", "fail", "unverified"]},
+                "evidence": {"type": "string", "maxLength": 400},
+                "timestamp_sec": {"type": "number", "minimum": 0},
+            },
+        },
         "finding": {
             "type": "object",
             "additionalProperties": False,
@@ -141,8 +166,8 @@ MAX_VIDEO_BYTES = 20 * 1024 * 1024
 MAX_VIDEO_DURATION_SECS = 20.0
 MIN_VIDEO_DURATION_SECS = 0.2
 BLANK_UNIFORMITY_THRESHOLD = 0.995
-MAX_KEYFRAMES = 8
-MAX_HYBRID_KEYFRAMES = 3
+MAX_KEYFRAMES = 12
+MAX_HYBRID_KEYFRAMES = 6
 MAX_TELEMETRY_PROMPT_CHARS = 8000
 MAX_TELEMETRY_LIST_ITEMS = 50
 DEFAULT_VLM_TIMEOUT_SECS = 120
@@ -150,8 +175,10 @@ MAX_VLM_TIMEOUT_SECS = 300
 _MAX_PNG_DIM = 16384
 _MAX_PNG_DECOMPRESSED_BYTES = 128 * 1024 * 1024
 
-_AUTO_REVIEWER_CHAIN: tuple[str, ...] = ("agy", "claude", "codex", "omp")
-_IMAGE_ONLY_CLIS: frozenset[str] = frozenset({"claude", "codex", "omp"})
+_AUTO_REVIEWER_CHAIN: tuple[str, ...] = ("agy", "codex", "grok", "claude", "omp")
+_IMAGE_ONLY_CLIS: frozenset[str] = frozenset({"claude", "codex", "omp", "grok"})
+_AGY_EFFORT_SUFFIX_RE = re.compile(r"-(?:none|low|medium|high|xhigh|max)$", re.IGNORECASE)
+_CRITERION_STATUSES: frozenset[str] = frozenset({"pass", "fail", "unverified"})
 
 _CLI_DEFAULT_FAMILIES: dict[str, str] = {
     "agy": "gemini",
@@ -477,25 +504,36 @@ class VlmReviewResult:
     review_meta: dict[str, Any] = field(default_factory=dict)
     error_fingerprint: str = ""
     raw_output_tail: str = ""
+    criteria_results: list[dict[str, Any]] = field(default_factory=list)
+    visual_evidence: list[str] = field(default_factory=list)
+    secondary_review: dict[str, Any] = field(default_factory=dict)
 
     @property
     def passed(self) -> bool:
         return self.decision == "pass"
 
     def to_dict(self) -> dict[str, Any]:
-        return {
+        verdict: dict[str, Any] = {
+            "decision": self.decision,
+            "summary": self.summary,
+            "inspected_artifacts": list(self.inspected_artifacts),
+            "blocking_p0": list(self.blocking_p0),
+            "advisory_p1": list(self.advisory_p1),
+        }
+        if self.criteria_results:
+            verdict["criteria_results"] = [dict(item) for item in self.criteria_results]
+        if self.visual_evidence:
+            verdict["visual_evidence"] = list(self.visual_evidence)
+        payload: dict[str, Any] = {
             "schema_version": 1,
-            "verdict": {
-                "decision": self.decision,
-                "summary": self.summary,
-                "inspected_artifacts": list(self.inspected_artifacts),
-                "blocking_p0": list(self.blocking_p0),
-                "advisory_p1": list(self.advisory_p1),
-            },
+            "verdict": verdict,
             "gate_policy": dict(self.gate_policy),
             "review_meta": dict(self.review_meta),
             "error_fingerprint": self.error_fingerprint,
         }
+        if self.secondary_review:
+            payload["review"] = {"secondary_review": dict(self.secondary_review)}
+        return payload
 
 
 # ---------------------------------------------------------------------------
@@ -1385,6 +1423,8 @@ def _classify_capability(cli: str, model_family: str, *, unified_cursor: bool = 
     fam = (model_family or "").strip().lower()
     if norm_cli == "agy":
         return "video_native" if fam == "gemini" else "image_only"
+    if norm_cli == "grok":
+        return "image_only" if fam == "grok" else "unsupported_visual"
     if norm_cli in _IMAGE_ONLY_CLIS:
         return "image_only"
     if norm_cli == "cursor-agent":
@@ -1509,7 +1549,7 @@ def _select_agy_gemini_model(
         if risk in ("high", "critical")
         else ("carbon", "neon", "hydrogen", "flash", "pro")
     )
-    base_efforts = ("medium", "low", "high", "xhigh")
+    base_efforts = ("low", "medium", "high", "xhigh")
     effort_order = (
         (preferred_effort.lower(), *[e for e in base_efforts if e != preferred_effort.lower()])
         if preferred_effort
@@ -1648,8 +1688,33 @@ def _resolve_tier(
     risk_tier: str,
     has_video: bool,
     video_duration_secs: float,
+    cli: str = "",
+    video_suffix: str = "",
 ) -> tuple[str, str]:
     """Return ``(effective_tier, downgrade_reason)``."""
+    tier, reason = _resolve_tier_uncapped(
+        requested_tier,
+        capability=capability,
+        risk_tier=risk_tier,
+        has_video=has_video,
+        video_duration_secs=video_duration_secs,
+    )
+    suffix = (video_suffix or "").strip().lower()
+    if suffix and not suffix.startswith("."):
+        suffix = f".{suffix}"
+    if _normalize_cli_name(cli) == "agy" and suffix == ".webm" and tier in ("video", "hybrid"):
+        return "keyframes", "webm_requires_mp4_transcode"
+    return tier, reason
+
+
+def _resolve_tier_uncapped(
+    requested_tier: str,
+    *,
+    capability: str,
+    risk_tier: str,
+    has_video: bool,
+    video_duration_secs: float,
+) -> tuple[str, str]:
     req = (requested_tier or "auto").strip().lower()
     if req == "both":
         req = "hybrid"
@@ -1689,6 +1754,7 @@ def resolve_vlm_reviewer(
     video_duration_secs: float = 0.0,
     resources: Any = None,
     model_stack_obj: Any = None,
+    video_path: str | Path | None = None,
 ) -> ReviewerSelection:
     """Resolve multimodal reviewer capability, effective tier, and fallback chain."""
     stack = _get_model_stack(resources, model_stack_obj)
@@ -1774,12 +1840,15 @@ def resolve_vlm_reviewer(
             chosen = auto_candidates[0]
             fallback_pool = []
 
+    video_suffix = Path(video_path).suffix if video_path else ""
     effective_tier, downgrade_reason = _resolve_tier(
         requested_tier,
         capability=chosen["capability"],
         risk_tier=risk_tier,
         has_video=has_video,
         video_duration_secs=_safe_nonneg_float(video_duration_secs, 0.0),
+        cli=str(chosen.get("cli") or ""),
+        video_suffix=video_suffix,
     )
 
     return ReviewerSelection(
@@ -1832,7 +1901,9 @@ def build_vlm_review_cmd(
         ]
         if selection.model_id:
             cmd.extend(["--model", selection.model_id])
-        if selection.effort:
+        # Model ids such as gemini-4-carbon-low already encode effort. Passing
+        # --effort again makes current agy builds exit with a flag conflict.
+        if selection.effort and not _AGY_EFFORT_SUFFIX_RE.search((selection.model_id or "").strip()):
             cmd.extend(["--effort", selection.effort])
         cmd.append(f"--print={prompt}")
         return cmd
@@ -1915,6 +1986,32 @@ def build_vlm_review_cmd(
         if selection.model_id:
             cmd.extend(["--model", selection.model_id])
         cmd.extend(["--", prompt])
+        return cmd
+
+    if cli == "grok":
+        # grok >= 1.0.92 rejects --add-dir at runtime. Stage media via --cwd only.
+        cmd = [binary]
+        model_id = (selection.model_id or "").strip()
+        if model_id and not model_stack.is_disallowed_grok_model(model_id):
+            cmd.extend(["--model", model_id])
+        cmd.extend([
+            "--cwd",
+            str(staged_media_dir),
+            "--permission-mode",
+            "plan",
+            "--no-memory",
+            "--no-plan",
+            "--no-subagents",
+            "--disable-web-search",
+            "--disallowed-tools",
+            "Bash,Write,Edit,MultiEdit",
+            "--output-format",
+            "json",
+            "--json-schema",
+            str(schema_file),
+            "-p",
+            prompt,
+        ])
         return cmd
 
     raise ValueError(f"Unsupported VLM reviewer CLI: {selection.cli!r}")
@@ -2042,24 +2139,45 @@ def _build_vlm_prompt(
     telemetry_obj: dict[str, Any],
     soft_signals: list[str],
     task_context: str,
+    acceptance_criteria: list[str] | tuple[str, ...] = (),
 ) -> str:
     visual_files: list[str] = []
     if video_name:
         visual_files.append(video_name)
     visual_files.extend(keyframe_names)
+    norm_cli = _normalize_cli_name(selection.cli)
 
     lines: list[str] = [
         "You are an automated visual QA reviewer inspecting captured UI artifacts.",
         "Do NOT modify any files or run shell commands.",
+        "ONLY cite what is directly visible on screen. Do not infer hidden state, network calls, or off-screen content.",
     ]
     if task_context.strip():
-        lines.extend(["", "Task Context:", _redact_text(task_context, max_chars=800)])
+        lines.extend(["", "Task Context:", _redact_text(task_context, max_chars=2000)])
+
+    criteria = [item.strip() for item in acceptance_criteria if isinstance(item, str) and item.strip()]
+    if criteria:
+        lines.extend(["", "Functional & Feature Acceptance Criteria:"])
+        for index, criterion in enumerate(criteria, 1):
+            lines.append(f"{index}. {_criterion_prompt_label(criterion)}")
 
     lines.extend(["", f"Staged read-only media directory: {staged_media_dir}"])
     lines.append("Visual artifacts to inspect:")
     for name in visual_files:
         lines.append(f"- {staged_media_dir / name} (basename: {name})")
     lines.append(f"- {staged_media_dir / 'telemetry.json'} (basename: telemetry.json)")
+
+    if norm_cli == "grok":
+        lines.extend([
+            "",
+            "Grok read-tool keyframe paths (inspect each file with the read tool; do not use Bash):",
+        ])
+        grok_names = list(keyframe_names) or ([video_name] if video_name else [])
+        if grok_names:
+            for name in grok_names:
+                lines.append(str(staged_media_dir / name))
+        else:
+            lines.append(str(staged_media_dir))
 
     if soft_signals:
         lines.extend(["", "Telemetry soft signals to pay attention to:"])
@@ -2078,15 +2196,18 @@ def _build_vlm_prompt(
         "1. Inspect EVERY listed visual file (via read_file in parallel if multiple, or attached images) and telemetry.json.",
         "2. List every inspected artifact basename in `inspected_artifacts`.",
         "3. Classify findings strictly:",
-        "   - `blocking_p0`: User cannot complete the core flow or sees a broken product (blank_screen, crash_or_error_overlay, broken_layout_overlap, clipped_or_unusable_control, broken_media_or_icon, interaction_no_response, flicker_or_render_glitch, infinite_loading_or_stall).",
+        "   - `blocking_p0`: User cannot complete the core flow or sees a broken product (blank_screen, crash_or_error_overlay, broken_layout_overlap, clipped_or_unusable_control, broken_media_or_icon, interaction_no_response, flicker_or_render_glitch, infinite_loading_or_stall, requirement_not_met, state_mismatch).",
         "   - `advisory_p1`: Functional UI with non-blocking polish suggestions (alignment_or_spacing_polish, text_contrast_or_readability, copy_or_localization, other).",
         "4. Only include P0 findings with concrete visual evidence and calibrated `confidence` (0.0 to 1.0).",
+        "5. List at least 3 concrete text pieces that are directly visible (UI labels, URLs, or button text) in `visual_evidence`.",
+        "6. For each Functional & Feature Acceptance Criterion, emit a `criteria_results` item with status pass, fail, or unverified, plus evidence and timestamp_sec.",
+        "7. For any failed criterion, emit a blocking P0 with category `requirement_not_met` or `state_mismatch`, including timestamp_sec and the visible evidence. Do not drop or demote a failed criterion.",
     ])
-    if selection.cli in ("omp", "cursor-agent"):
+    if norm_cli in ("omp", "cursor-agent", "grok"):
         lines.append(
-            "5. Required JSON keys: decision (pass|fail|inconclusive), summary, inspected_artifacts, "
+            "8. Required JSON keys: decision (pass|fail|inconclusive), summary, inspected_artifacts, "
             "blocking_p0 (array of {timestamp_sec, category, summary, evidence, suggested_fix, confidence}), "
-            "advisory_p1 (same finding shape)."
+            "advisory_p1 (same finding shape). Optional keys: criteria_results, visual_evidence."
         )
     lines.append(
         "Return ONLY the raw JSON object matching the schema with zero prose, preamble, or markdown fences."
@@ -2191,6 +2312,41 @@ def _parse_agy_error_stderr(stderr_text: str) -> dict[str, Any] | None:
             obj = _loads_strict_object(m.group(1))
             if obj is not None:
                 return obj
+    return None
+
+
+def _absorb_token_usage(usage_meta: dict[str, Any], usage: Any) -> None:
+    if not isinstance(usage, dict):
+        return
+    in_tok = _int_or_zero(usage.get("input_tokens"))
+    cr_tok = _int_or_zero(usage.get("cache_read_tokens", usage.get("cache_read_input_tokens")))
+    cw_tok = _int_or_zero(usage.get("cache_write_tokens", usage.get("cache_creation_input_tokens")))
+    out_tok = _int_or_zero(usage.get("output_tokens"))
+    th_tok = _int_or_zero(usage.get("thinking_tokens", usage.get("reasoning_output_tokens")))
+    tot_tok = _int_or_zero(usage.get("total_tokens")) or (in_tok + out_tok + th_tok)
+    usage_meta.update({
+        "has_usage": True,
+        "input_tokens": in_tok,
+        "cache_read_tokens": cr_tok,
+        "cache_write_tokens": cw_tok,
+        "output_tokens": out_tok,
+        "thinking_tokens": th_tok,
+        "total_tokens": tot_tok,
+    })
+
+
+def _verdict_from_grok_payload(payload: Mapping[str, Any]) -> dict[str, Any] | None:
+    """Accept a grok verdict object or one wrapped in result/response/text."""
+    if _looks_like_verdict_dict(payload):
+        return dict(payload)
+    for key in ("result", "response", "text", "structured_output"):
+        value = payload.get(key)
+        if isinstance(value, dict) and _looks_like_verdict_dict(value):
+            return dict(value)
+        if isinstance(value, str) and value.strip():
+            extracted = _extract_strict_json_object(value)
+            if _looks_like_verdict_dict(extracted):
+                return extracted
     return None
 
 
@@ -2397,6 +2553,33 @@ def _parse_runner_output(
             return extracted, usage_meta, "", ""
         return None, usage_meta, "parse_error", "codex returned unparseable verdict JSON"
 
+    if norm_cli == "grok":
+        envelope = _loads_strict_object((stdout_text or "").strip())
+        if envelope is not None:
+            _absorb_token_usage(usage_meta, envelope.get("usage"))
+            if returncode != 0 or envelope.get("is_error") is True:
+                err_parts: list[str] = []
+                for key in ("error", "message", "result", "response", "text"):
+                    val = envelope.get(key)
+                    if isinstance(val, str) and val.strip():
+                        err_parts.append(val.strip())
+                        break
+                if stderr_text.strip():
+                    err_parts.append(stderr_text.strip())
+                err_detail = " | ".join(err_parts) or f"grok exited {returncode}"
+                return None, usage_meta, _classify_runtime_error(err_detail), err_detail
+            extracted = _verdict_from_grok_payload(envelope)
+            if extracted is not None:
+                return extracted, usage_meta, "", ""
+            return None, usage_meta, "parse_error", "grok returned JSON without valid verdict schema"
+        if returncode != 0:
+            detail = combined or f"grok exited {returncode}"
+            return None, usage_meta, _classify_runtime_error(detail), detail
+        extracted = _extract_strict_json_object(stdout_text)
+        if _looks_like_verdict_dict(extracted):
+            return extracted, usage_meta, "", ""
+        return None, usage_meta, "parse_error", "grok returned unparseable output"
+
     # omp / legacy cursor-agent
     if returncode != 0:
         detail = combined or f"{norm_cli} exited {returncode}"
@@ -2509,6 +2692,388 @@ def _normalize_inspected_artifacts(raw_items: Any) -> list[str]:
     return out
 
 
+def _normalize_criteria_results(raw_items: Any) -> list[dict[str, Any]]:
+    if not isinstance(raw_items, (list, tuple)):
+        return []
+    out: list[dict[str, Any]] = []
+    for item in raw_items:
+        if not isinstance(item, Mapping):
+            continue
+        criterion = _redact_text(str(item.get("criterion") or ""), max_chars=0).strip()
+        status = str(item.get("status") or "").strip().lower()
+        if status not in _CRITERION_STATUSES:
+            status = "unverified"
+        evidence = _redact_text(str(item.get("evidence") or ""), max_chars=400)
+        if not criterion and not evidence.strip():
+            continue
+        out.append({
+            "criterion": criterion,
+            "status": status,
+            "evidence": evidence,
+            "timestamp_sec": _safe_nonneg_float(item.get("timestamp_sec"), 0.0),
+        })
+    return out
+
+
+def _normalize_visual_evidence(raw_items: Any) -> list[str]:
+    if not isinstance(raw_items, (list, tuple)):
+        return []
+    out: list[str] = []
+    seen: set[str] = set()
+    for item in raw_items:
+        if not isinstance(item, str):
+            continue
+        text = _redact_text(item, max_chars=240).strip()
+        if text and text not in seen:
+            seen.add(text)
+            out.append(text)
+    return out
+
+
+def _criterion_already_represented(
+    criterion: str,
+    evidence: str,
+    blocking_p0: list[dict[str, Any]],
+) -> bool:
+    needle = criterion.strip().casefold()
+    ev_needle = evidence.strip().casefold()
+    for finding in blocking_p0:
+        category = str(finding.get("category") or "")
+        if category not in ("requirement_not_met", "state_mismatch"):
+            continue
+        blob = " ".join(
+            str(finding.get(key) or "")
+            for key in ("summary", "evidence", "criterion")
+        ).casefold()
+        if needle and needle in blob:
+            return True
+        if ev_needle and ev_needle in blob:
+            return True
+    return False
+
+
+def _criterion_prompt_label(text: str) -> str:
+    """Label actually shown to the reviewer: redacted, truncated, whitespace collapsed."""
+    return " ".join(_redact_text(text, max_chars=400).split())
+
+
+def _criterion_key(text: str) -> str:
+    return _criterion_prompt_label(text).casefold()
+
+
+def _criterion_identity(text: str) -> str:
+    """Stable criterion id: redacted and whitespace-collapsed, but not truncated.
+
+    The 400-character prompt label is only an echo alias. Using it as the id lets
+    one row satisfy two different criteria that share a prefix, and lets a pass
+    and a fail of the same label stay split when their spacing differs.
+    """
+    return " ".join(_redact_text(text, max_chars=0).split()).casefold()
+
+
+def _dedupe_criteria(configured: list[str] | tuple[str, ...] | None) -> list[str]:
+    out: list[str] = []
+    seen: set[str] = set()
+    for item in configured or []:
+        if not isinstance(item, str):
+            continue
+        text = item.strip()
+        key = _criterion_identity(text)
+        if key and key not in seen:
+            seen.add(key)
+            out.append(text)
+    return out
+
+
+def _configured_acceptance_criteria(policy: UiVerifyPolicy | None) -> list[str]:
+    raw = getattr(policy, "acceptance_criteria", None) if policy is not None else None
+    if not isinstance(raw, (list, tuple)):
+        return []
+    return _dedupe_criteria(raw)
+
+
+def _label_already_represented(label: str, blocking_p0: list[dict[str, Any]]) -> bool:
+    """Match a configured criterion as a whole label, not as a shared evidence sentence."""
+    needle = label.strip().casefold()
+    if not needle:
+        return False
+    marker = f": {needle}"
+    for finding in blocking_p0:
+        category = str(finding.get("category") or "")
+        if category not in ("requirement_not_met", "state_mismatch"):
+            continue
+        summary = " ".join(str(finding.get("summary") or "").split()).casefold()
+        criterion = str(finding.get("criterion") or "").strip().casefold()
+        if criterion == needle or summary == needle or summary.endswith(marker):
+            return True
+    return False
+
+
+def _append_requirement_p0(
+    qualified_p0: list[dict[str, Any]],
+    *,
+    label: str,
+    evidence: str,
+    summary: str,
+    timestamp_sec: Any,
+    exact_label: bool = False,
+) -> None:
+    represented = (
+        _label_already_represented(label, qualified_p0)
+        if exact_label
+        else _criterion_already_represented(label, evidence, qualified_p0)
+    )
+    if represented:
+        return
+    qualified_p0.append(_normalize_finding({
+        "timestamp_sec": timestamp_sec,
+        "category": "requirement_not_met",
+        "summary": summary,
+        "evidence": evidence,
+        "suggested_fix": "Satisfy the configured acceptance criterion with visible UI behavior.",
+        "confidence": 1.0,
+    }))
+
+
+def _ensure_failed_criteria_p0(
+    qualified_p0: list[dict[str, Any]],
+    criteria_results: list[dict[str, Any]],
+) -> None:
+    """Promote failed acceptance criteria into blocking P0s when the model dropped them."""
+    for item in criteria_results:
+        if str(item.get("status") or "") != "fail":
+            continue
+        evidence = str(item.get("evidence") or "").strip()
+        if not evidence:
+            continue
+        label = str(item.get("criterion") or "").strip() or "unspecified acceptance criterion"
+        _append_requirement_p0(
+            qualified_p0,
+            label=label,
+            evidence=evidence,
+            summary=f"Acceptance criterion not met: {label}",
+            timestamp_sec=item.get("timestamp_sec"),
+        )
+
+
+_CRITERION_STATUS_RANK = {"pass": 0, "unverified": 1, "fail": 2}
+
+
+def _configured_criterion_gaps(
+    criteria_results: list[dict[str, Any]],
+    configured: list[str],
+) -> list[dict[str, Any]]:
+    """Gaps for criteria the user actually configured.
+
+    Omitted and unverified rows do not pass. A failed row the user did not
+    request is ignored so the model cannot invent extra blocking goals.
+    A shortened prompt echo matches only when the row's own full identity
+    literally equals that unique prompt label (not a different >400-char string
+    sharing a 400-char prefix). When multiple rows match the same configured
+    criterion (including full-label vs shortened-label contradictions), the
+    worst status wins (fail > unverified > pass without evidence > pass).
+    """
+    rows = [item for item in criteria_results if isinstance(item, dict)]
+    row_ids = [_criterion_identity(str(row.get("criterion") or "")) for row in rows]
+    full_ids = [_criterion_identity(label) for label in configured]
+    full_id_set = set(full_ids)
+    prompt_of = [_criterion_key(label) for label in configured]
+    prompt_counts: dict[str, int] = {}
+    for key in prompt_of:
+        prompt_counts[key] = prompt_counts.get(key, 0) + 1
+
+    def _row_severity(row: dict[str, Any]) -> tuple[int, int]:
+        st = str(row.get("status") or "").strip().lower()
+        ev = str(row.get("evidence") or "").strip()
+        if st == "fail":
+            return (3, 1 if ev else 0)
+        if st == "unverified":
+            return (2, 1 if ev else 0)
+        if st == "pass":
+            return (0, 1) if ev else (1, 0)
+        return (2, 0)
+
+    assigned: list[dict[str, Any] | None] = [None] * len(configured)
+    claimed_pass_rows: set[int] = set()
+    for index, label in enumerate(configured):
+        full_id = full_ids[index]
+        prompt_id = prompt_of[index]
+        allow_prompt_alias = (
+            bool(prompt_id)
+            and prompt_counts.get(prompt_id, 0) == 1
+            and (prompt_id == full_id or prompt_id not in full_id_set)
+        )
+        matched: list[tuple[int, dict[str, Any]]] = []
+        for row_idx, (row, rid) in enumerate(zip(rows, row_ids)):
+            if not rid:
+                continue
+            if rid == full_id or (allow_prompt_alias and rid == prompt_id):
+                matched.append((row_idx, row))
+        if matched:
+            non_pass = [
+                (row_idx, row) for row_idx, row in matched
+                if _row_severity(row)[0] >= 1
+            ]
+            if non_pass:
+                best_idx, best = non_pass[0]
+                best_sev = _row_severity(best)
+                for cand_idx, cand in non_pass[1:]:
+                    cand_sev = _row_severity(cand)
+                    if cand_sev >= best_sev:
+                        best_idx, best, best_sev = cand_idx, cand, cand_sev
+                assigned[index] = best
+            else:
+                for row_idx, row in matched:
+                    if row_idx not in claimed_pass_rows:
+                        claimed_pass_rows.add(row_idx)
+                        assigned[index] = row
+                        break
+    gaps: list[dict[str, Any]] = []
+    for label, row in zip(configured, assigned):
+        status = str(row.get("status") or "").strip().lower() if row else ""
+        evidence = str(row.get("evidence") or "").strip() if row else ""
+        timestamp = row.get("timestamp_sec") if row else 0
+        if status == "pass" and evidence:
+            continue
+        if status == "fail":
+            gaps.append({
+                "criterion": label,
+                "evidence": evidence or f"The reviewer marked configured acceptance criterion as failed: {label}.",
+                "summary": f"Acceptance criterion not met: {label}",
+                "timestamp_sec": timestamp,
+            })
+        elif status in ("unverified", "pass"):
+            gaps.append({
+                "criterion": label,
+                "evidence": evidence or f"The reviewer left configured acceptance criterion unverified: {label}.",
+                "summary": f"Acceptance criterion unverified: {label}",
+                "timestamp_sec": timestamp,
+            })
+        else:
+            gaps.append({
+                "criterion": label,
+                "evidence": f"The reviewer did not report configured acceptance criterion: {label}.",
+                "summary": f"Acceptance criterion was not checked: {label}",
+                "timestamp_sec": 0,
+            })
+    return gaps
+
+
+def configured_criteria_satisfied(
+    criteria_results: list[dict[str, Any]] | None,
+    configured: list[str] | tuple[str, ...] | None,
+) -> bool:
+    """True when every configured criterion has a pass row with evidence."""
+    labels = _dedupe_criteria(configured)
+    if not labels:
+        return True
+    return not _configured_criterion_gaps(list(criteria_results or []), labels)
+
+
+def _finding_dedupe_key(finding: Mapping[str, Any]) -> tuple[str, int, str]:
+    category = str(finding.get("category") or "").strip().lower()
+    bucket = int(_safe_nonneg_float(finding.get("timestamp_sec"), 0.0) // 2) * 2
+    summary = re.sub(r"\s+", " ", str(finding.get("summary") or "").strip().lower())
+    return category, bucket, summary
+
+
+def _dedupe_findings(items: list[Any]) -> list[dict[str, Any]]:
+    best: dict[tuple[str, int, str], dict[str, Any]] = {}
+    order: list[tuple[str, int, str]] = []
+    for item in items:
+        if not isinstance(item, Mapping):
+            continue
+        key = _finding_dedupe_key(item)
+        candidate = dict(item)
+        previous = best.get(key)
+        if previous is None:
+            best[key] = candidate
+            order.append(key)
+            continue
+        if _safe_confidence(candidate.get("confidence"), 0.0) > _safe_confidence(previous.get("confidence"), 0.0):
+            best[key] = candidate
+    return [best[key] for key in order]
+
+
+def _merge_criteria_results(primary: Any, secondary: Any) -> list[dict[str, Any]]:
+    """Merge criterion rows. A fail outranks pass and unverified for the same criterion."""
+    rank = {"pass": 0, "unverified": 1, "fail": 2}
+    merged: dict[str, dict[str, Any]] = {}
+    order: list[str] = []
+    for source in (primary, secondary):
+        if not isinstance(source, (list, tuple)):
+            continue
+        for item in source:
+            if not isinstance(item, Mapping):
+                continue
+            criterion = str(item.get("criterion") or "").strip()
+            key = _criterion_identity(criterion)
+            if not key:
+                continue
+            status = str(item.get("status") or "").strip().lower()
+            if status not in rank:
+                status = "unverified"
+            candidate = dict(item)
+            candidate["criterion"] = criterion
+            candidate["status"] = status
+            previous = merged.get(key)
+            if previous is None:
+                merged[key] = candidate
+                order.append(key)
+                continue
+            prev_rank = rank.get(str(previous.get("status") or ""), 0)
+            new_rank = rank[status]
+            if new_rank > prev_rank:
+                merged[key] = candidate
+            elif new_rank == prev_rank == 2 and not str(previous.get("evidence") or "").strip():
+                if str(candidate.get("evidence") or "").strip():
+                    merged[key] = candidate
+    return [merged[key] for key in order]
+
+
+def _merge_string_lists(*groups: Any) -> list[str]:
+    out: list[str] = []
+    seen: set[str] = set()
+    for group in groups:
+        if not isinstance(group, (list, tuple)):
+            continue
+        for item in group:
+            if not isinstance(item, str):
+                continue
+            text = item.strip()
+            if text and text not in seen:
+                seen.add(text)
+                out.append(text)
+    return out
+
+
+def _merge_dual_verdicts(primary: dict[str, Any], secondary: dict[str, Any]) -> dict[str, Any]:
+    merged = dict(primary)
+    merged["blocking_p0"] = _dedupe_findings(
+        list(primary.get("blocking_p0") or []) + list(secondary.get("blocking_p0") or [])
+    )
+    merged["advisory_p1"] = _dedupe_findings(
+        list(primary.get("advisory_p1") or []) + list(secondary.get("advisory_p1") or [])
+    )
+    merged["criteria_results"] = _merge_criteria_results(
+        primary.get("criteria_results"), secondary.get("criteria_results")
+    )
+    merged["visual_evidence"] = _merge_string_lists(
+        primary.get("visual_evidence"), secondary.get("visual_evidence")
+    )
+    inspected = _merge_string_lists(
+        primary.get("inspected_artifacts"), secondary.get("inspected_artifacts")
+    )
+    if inspected:
+        merged["inspected_artifacts"] = inspected
+    if str(secondary.get("decision") or "").strip().lower() == "fail" and str(merged.get("decision") or "").strip().lower() == "pass":
+        merged["decision"] = "fail"
+        extra = str(secondary.get("summary") or "").strip()
+        if extra:
+            merged["summary"] = f"{merged.get('summary') or ''} Secondary review: {extra}".strip()
+    return merged
+
+
 def _format_defects(qualified_p0: list[dict[str, Any]]) -> list[str]:
     return [
         f"[{f['category']}@{_safe_nonneg_float(f.get('timestamp_sec'), 0.0):.1f}s] "
@@ -2560,6 +3125,8 @@ def evaluate_gate_policy(
                     "error_fingerprint": fp,
                 },
                 "error_fingerprint": fp,
+                "criteria_results": [],
+                "visual_evidence": [],
             }
 
         reason = stage0.reason or "media_missing_or_empty"
@@ -2582,6 +3149,8 @@ def evaluate_gate_policy(
                 "error_fingerprint": "",
             },
             "error_fingerprint": "",
+            "criteria_results": [],
+            "visual_evidence": [],
         }
 
     # Collect deterministic Stage 0 findings when fail_fast_on_telemetry was disabled
@@ -2618,6 +3187,8 @@ def evaluate_gate_policy(
                     "error_fingerprint": fp,
                 },
                 "error_fingerprint": fp,
+                "criteria_results": [],
+                "visual_evidence": [],
             }
         return {
             "decision": "inconclusive",
@@ -2638,6 +3209,8 @@ def evaluate_gate_policy(
                 "error_fingerprint": "",
             },
             "error_fingerprint": "",
+            "criteria_results": [],
+            "visual_evidence": [],
         }
 
     raw_decision = str(raw_verdict.get("decision") or "").strip().lower()
@@ -2678,6 +3251,24 @@ def evaluate_gate_policy(
             continue
         advisory_p1.append(_normalize_finding(item))
 
+    criteria_results = _normalize_criteria_results(raw_verdict.get("criteria_results"))
+    visual_evidence = _normalize_visual_evidence(raw_verdict.get("visual_evidence"))
+    configured_criteria = _configured_acceptance_criteria(policy)
+    if configured_criteria:
+        criterion_gaps = _configured_criterion_gaps(criteria_results, configured_criteria)
+        for gap in criterion_gaps:
+            _append_requirement_p0(
+                qualified_p0,
+                label=str(gap["criterion"]),
+                evidence=str(gap["evidence"]),
+                summary=str(gap["summary"]),
+                timestamp_sec=gap.get("timestamp_sec"),
+                exact_label=True,
+            )
+    else:
+        criterion_gaps = []
+        _ensure_failed_criteria_p0(qualified_p0, criteria_results)
+
     # Guard against blind hallucinated passes: verify expected visual artifact inspection
     inspected_names = {Path(a).name for a in inspected_artifacts}
     expected_names = {Path(str(a)).name for a in expected_artifacts if str(a).strip()}
@@ -2686,7 +3277,14 @@ def evaluate_gate_policy(
     else:
         missing_inspection = len(inspected_names) == 0
 
-    if has_stage0_p0:
+    if configured_criteria:
+        forced_criteria_fail = bool(criterion_gaps)
+    else:
+        forced_criteria_fail = any(
+            str(item.get("status") or "") == "fail" and str(item.get("evidence") or "").strip()
+            for item in criteria_results
+        )
+    if has_stage0_p0 or forced_criteria_fail:
         effective_decision = "fail"
     elif raw_decision == "inconclusive" or missing_inspection:
         effective_decision = "inconclusive"
@@ -2723,6 +3321,8 @@ def evaluate_gate_policy(
         "defects": _format_defects(qualified_p0),
         "gate_policy": gate_policy,
         "error_fingerprint": fp,
+        "criteria_results": criteria_results,
+        "visual_evidence": visual_evidence,
     }
 
 
@@ -2778,6 +3378,280 @@ def _build_media_inputs_meta(
         "keyframe_count": int(keyframe_count),
         "keyframe_total_bytes": int(keyframe_total_bytes),
         "telemetry_bytes": int(telemetry_bytes),
+    }
+
+
+def _execute_vlm_attempt(
+    *,
+    active_selection: ReviewerSelection,
+    stage0: Stage0CheckResult,
+    video_path: str | Path | None,
+    redacted_tel: dict[str, Any],
+    task_context: str,
+    acceptance_criteria: list[str],
+    timeout_secs: int,
+) -> dict[str, Any]:
+    """Stage read-only media, invoke one reviewer, and parse its verdict."""
+    outcome: dict[str, Any] = {
+        "verdict": None,
+        "usage": {},
+        "err_kind": "",
+        "err_msg": "",
+        "raw_tail": "",
+        "expected_artifacts": [],
+        "staged_video_name": "",
+        "staged_video_bytes": 0,
+        "staged_kf_count": 0,
+        "staged_kf_bytes": 0,
+        "staged_max_kf_dim": 1280,
+        "prompt_chars": 2000,
+        "stage_media_ms": 0,
+        "vlm_duration_ms": 0,
+        "telemetry_bytes": 0,
+    }
+    cwd_dir: Path | None = None
+    staged_dir: Path | None = None
+    schema_dir: Path | None = None
+    try:
+        stage_started = time.monotonic()
+        cwd_dir = Path(tempfile.mkdtemp(prefix="hflow-vlm-cwd-"))
+        os.chmod(cwd_dir, 0o700)
+        staged_dir = Path(tempfile.mkdtemp(prefix="hflow-vlm-media-"))
+        os.chmod(staged_dir, 0o700)
+        schema_dir = Path(tempfile.mkdtemp(prefix="hflow-vlm-schema-"))
+        os.chmod(schema_dir, 0o700)
+
+        schema_file = schema_dir / "verdict-schema.json"
+        schema_file.write_text(
+            json.dumps(VLM_VERDICT_JSON_SCHEMA, ensure_ascii=False, indent=2) + "\n",
+            encoding="utf-8",
+        )
+        os.chmod(schema_file, 0o600)
+
+        expected_artifacts: list[str] = []
+        staged_keyframes: list[Path] = []
+        staged_video_name = ""
+        staged_video_bytes = 0
+        staged_kf_bytes = 0
+        staged_max_kf_dim = 0
+        used_names: set[str] = {"telemetry.json"}
+
+        if (
+            active_selection.effective_tier in ("video", "hybrid")
+            and stage0.video_valid
+            and video_path is not None
+        ):
+            vp = Path(video_path)
+            vname = _safe_basename(vp.name, f"recording{vp.suffix or '.mp4'}")
+            if vname in used_names:
+                vname = f"video_{vname}"
+            used_names.add(vname)
+            staged_video_bytes = _copy_file_nofollow(vp, staged_dir / vname)
+            staged_video_name = vname
+            expected_artifacts.append(vname)
+
+        if active_selection.effective_tier in ("keyframes", "hybrid") and stage0.valid_keyframes:
+            chosen_kfs = _select_keyframes_for_tier(
+                stage0.valid_keyframes, active_selection.effective_tier
+            )
+            for idx, kf_str in enumerate(chosen_kfs, 1):
+                kp = Path(kf_str)
+                base = _safe_basename(kp.name, f"kf_{idx:02d}.png")
+                if not base.lower().endswith(".png"):
+                    base = f"{base}.png"
+                if base in used_names:
+                    base = f"{idx:02d}_{base}"
+                used_names.add(base)
+                dst = staged_dir / base
+                staged_kf_bytes += _copy_file_nofollow(kp, dst)
+                width, height = _read_png_dimensions(dst)
+                staged_max_kf_dim = max(staged_max_kf_dim, width, height)
+                staged_keyframes.append(dst)
+                expected_artifacts.append(base)
+
+        if staged_max_kf_dim <= 0:
+            staged_max_kf_dim = 1280
+
+        tel_payload = dict(redacted_tel)
+        if stage0.soft_signals:
+            tel_payload["soft_signals"] = list(stage0.soft_signals)
+        tel_file = staged_dir / "telemetry.json"
+        tel_text = json.dumps(tel_payload, ensure_ascii=False, indent=2) + "\n"
+        tel_file.write_text(tel_text, encoding="utf-8")
+
+        _lock_dir_readonly(staged_dir)
+        prompt = _build_vlm_prompt(
+            selection=active_selection,
+            staged_media_dir=staged_dir,
+            video_name=staged_video_name,
+            keyframe_names=[path.name for path in staged_keyframes],
+            telemetry_obj=tel_payload,
+            soft_signals=stage0.soft_signals,
+            task_context=task_context,
+            acceptance_criteria=acceptance_criteria,
+        )
+        cmd = build_vlm_review_cmd(
+            active_selection,
+            staged_media_dir=staged_dir,
+            schema_file=schema_file,
+            prompt=prompt,
+            timeout_secs=timeout_secs,
+            keyframe_paths=staged_keyframes,
+        )
+
+        vlm_started = time.monotonic()
+        timed_out = False
+        stdout_text = ""
+        stderr_text = ""
+        returncode = -1
+        try:
+            proc = subprocess.Popen(
+                cmd,
+                cwd=str(cwd_dir),
+                env=_clean_vlm_env(),
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+                errors="replace",
+                start_new_session=True,
+            )
+            try:
+                stdout_text, stderr_text = proc.communicate(timeout=timeout_secs + 15)
+                returncode = int(proc.returncode if proc.returncode is not None else -1)
+            except subprocess.TimeoutExpired:
+                timed_out = True
+                _terminate_process_group(proc)
+                try:
+                    out_rem, err_rem = proc.communicate(timeout=5)
+                    stdout_text = out_rem or ""
+                    stderr_text = err_rem or ""
+                except Exception:
+                    stdout_text, stderr_text = "", ""
+        except OSError as exc:
+            stderr_text = str(exc)
+            returncode = -1
+        vlm_duration_ms = int((time.monotonic() - vlm_started) * 1000)
+
+        combined_tail = (stdout_text + ("\n" + stderr_text if stderr_text else "")).strip()
+        parsed_verdict, usage_meta, err_kind, err_msg = _parse_runner_output(
+            cli=active_selection.cli,
+            stdout_text=stdout_text,
+            stderr_text=stderr_text,
+            returncode=returncode,
+            timed_out=timed_out,
+        )
+        if usage_meta.get("duration_ms") is not None:
+            vlm_duration_ms = int(usage_meta["duration_ms"])
+        outcome.update({
+            "usage": usage_meta,
+            "raw_tail": _redact_text(combined_tail[-4000:], max_chars=4000),
+            "expected_artifacts": expected_artifacts,
+            "staged_video_name": staged_video_name,
+            "staged_video_bytes": staged_video_bytes,
+            "staged_kf_count": len(staged_keyframes),
+            "staged_kf_bytes": staged_kf_bytes,
+            "staged_max_kf_dim": staged_max_kf_dim,
+            "prompt_chars": len(prompt),
+            "stage_media_ms": int((time.monotonic() - stage_started) * 1000),
+            "vlm_duration_ms": vlm_duration_ms,
+            "telemetry_bytes": len(tel_text.encode("utf-8")),
+        })
+        if not err_kind and parsed_verdict is not None:
+            outcome["verdict"] = parsed_verdict
+        else:
+            outcome["err_kind"] = err_kind or "runtime_error"
+            outcome["err_msg"] = _redact_text(
+                err_msg or f"{active_selection.cli} failed", max_chars=400
+            )
+    finally:
+        _unlock_and_remove_dir(staged_dir)
+        _unlock_and_remove_dir(cwd_dir)
+        _unlock_and_remove_dir(schema_dir)
+    return outcome
+
+
+def _select_heterogeneous_image_reviewer(
+    primary: ReviewerSelection,
+    resources: Any,
+    stack: Any,
+    *,
+    avoid: ReviewerSelection | None = None,
+) -> ReviewerSelection | None:
+    """Pick a healthy image-only reviewer from a different model family.
+
+    ``primary`` supplies the fallback chain. ``avoid`` is the reviewer that
+    already returned the first valid verdict, including after failover, so the
+    second pass does not call that same reviewer again.
+    """
+    answered = avoid or primary
+    answered_family = (answered.model_family or "").strip().lower()
+    answered_cli = (answered.cli or "").strip()
+    answered_model = (answered.model_id or "").strip()
+    for cand in primary.fallback_chain:
+        if not isinstance(cand, Mapping):
+            continue
+        if str(cand.get("capability") or "") != "image_only":
+            continue
+        family = str(cand.get("model_family") or "").strip().lower()
+        cli = str(cand.get("cli") or "").strip()
+        model_id = str(cand.get("model_id") or "").strip()
+        if not cli:
+            continue
+        if cli == answered_cli and (not answered_model or model_id == answered_model):
+            continue
+        if not family or family == answered_family:
+            continue
+        if cli == primary.cli and model_id == primary.model_id:
+            continue
+        runner_id = str(cand.get("runner_id") or (f"{cli}:{model_id}" if model_id else cli))
+        binary = str(cand.get("binary") or cli)
+        if not _is_runner_healthy(runner_id, cli, binary, resources, stack):
+            continue
+        return ReviewerSelection(
+            runner_id=runner_id,
+            cli=cli,
+            binary=binary,
+            model_id=model_id,
+            model_family=family,
+            effort=str(cand.get("effort") or ""),
+            capability="image_only",
+            requested_tier=primary.requested_tier,
+            effective_tier="keyframes",
+            downgrade_reason="dual_review",
+            fallback_chain=[],
+        )
+    return None
+
+
+def _compact_secondary_review(selection: ReviewerSelection, outcome: Mapping[str, Any]) -> dict[str, Any]:
+    verdict = outcome.get("verdict") if isinstance(outcome.get("verdict"), Mapping) else {}
+    blocking = verdict.get("blocking_p0") if isinstance(verdict, Mapping) else []
+    advisory = verdict.get("advisory_p1") if isinstance(verdict, Mapping) else []
+    criteria = verdict.get("criteria_results") if isinstance(verdict, Mapping) else []
+    fail_count = 0
+    if isinstance(criteria, list):
+        fail_count = sum(
+            1
+            for item in criteria
+            if isinstance(item, Mapping) and str(item.get("status") or "").strip().lower() == "fail"
+        )
+    decision = ""
+    if isinstance(verdict, Mapping):
+        decision = str(verdict.get("decision") or "").strip().lower()
+    if not decision and outcome.get("err_kind"):
+        decision = "error"
+    return {
+        "runner_id": _redact_model_id(selection.runner_id),
+        "cli": selection.cli,
+        "model_id": _redact_model_id(selection.model_id),
+        "model_family": selection.model_family,
+        "effective_tier": "keyframes",
+        "decision": decision,
+        "p0_count": len(blocking) if isinstance(blocking, list) else 0,
+        "p1_count": len(advisory) if isinstance(advisory, list) else 0,
+        "criteria_fail_count": fail_count,
+        "error_kind": str(outcome.get("err_kind") or ""),
     }
 
 
@@ -2890,6 +3764,7 @@ def run_vlm_review(
         video_duration_secs=eff_duration,
         resources=resources,
         model_stack_obj=model_stack_obj,
+        video_path=video_path if stage0.video_valid else None,
     )
 
     # Enforce hard 20 MB video cap before staging
@@ -3036,165 +3911,39 @@ def run_vlm_review(
     stage_media_ms = 0
     vlm_duration_ms = 0
 
+    timeout_secs = max(1, min(MAX_VLM_TIMEOUT_SECS, int(eff_policy.vlm_timeout_secs)))
+    acceptance_criteria = list(eff_policy.acceptance_criteria)
     for attempt_idx in (0, 1):
-        cwd_dir: Path | None = None
-        staged_dir: Path | None = None
-        schema_dir: Path | None = None
-        try:
-            stage_started = time.monotonic()
-            cwd_dir = Path(tempfile.mkdtemp(prefix="hflow-vlm-cwd-"))
-            os.chmod(cwd_dir, 0o700)
-            staged_dir = Path(tempfile.mkdtemp(prefix="hflow-vlm-media-"))
-            os.chmod(staged_dir, 0o700)
-            schema_dir = Path(tempfile.mkdtemp(prefix="hflow-vlm-schema-"))
-            os.chmod(schema_dir, 0o700)
+        outcome = _execute_vlm_attempt(
+            active_selection=active_selection,
+            stage0=stage0,
+            video_path=video_path,
+            redacted_tel=redacted_tel,
+            task_context=task_context,
+            acceptance_criteria=acceptance_criteria,
+            timeout_secs=timeout_secs,
+        )
+        expected_artifacts = list(outcome["expected_artifacts"])
+        staged_video_name = str(outcome["staged_video_name"])
+        staged_video_bytes = int(outcome["staged_video_bytes"])
+        staged_kf_count = int(outcome["staged_kf_count"])
+        staged_kf_bytes = int(outcome["staged_kf_bytes"])
+        staged_max_kf_dim = int(outcome["staged_max_kf_dim"])
+        last_prompt_chars = int(outcome["prompt_chars"])
+        stage_media_ms = int(outcome["stage_media_ms"])
+        vlm_duration_ms = int(outcome["vlm_duration_ms"])
+        if int(outcome["telemetry_bytes"]) > 0:
+            tel_bytes = int(outcome["telemetry_bytes"])
+        last_usage = dict(outcome["usage"])
+        last_raw_tail = str(outcome["raw_tail"])
+        if outcome["verdict"] is not None and not outcome["err_kind"]:
+            raw_verdict = outcome["verdict"]
+            last_err_kind = ""
+            last_err_msg = ""
+            break
 
-            schema_file = schema_dir / "verdict-schema.json"
-            schema_file.write_text(
-                json.dumps(VLM_VERDICT_JSON_SCHEMA, ensure_ascii=False, indent=2) + "\n",
-                encoding="utf-8",
-            )
-            os.chmod(schema_file, 0o600)
-
-            expected_artifacts = []
-            staged_keyframes: list[Path] = []
-            staged_video_name = ""
-            staged_video_bytes = 0
-            staged_kf_bytes = 0
-            staged_max_kf_dim = 0
-            used_names: set[str] = {"telemetry.json"}
-
-            if (
-                active_selection.effective_tier in ("video", "hybrid")
-                and stage0.video_valid
-                and video_path is not None
-            ):
-                vp = Path(video_path)
-                vname = _safe_basename(vp.name, f"recording{vp.suffix or '.mp4'}")
-                if vname in used_names:
-                    vname = f"video_{vname}"
-                used_names.add(vname)
-                staged_video_bytes = _copy_file_nofollow(vp, staged_dir / vname)
-                staged_video_name = vname
-                expected_artifacts.append(vname)
-
-            if active_selection.effective_tier in ("keyframes", "hybrid") and stage0.valid_keyframes:
-                chosen_kfs = _select_keyframes_for_tier(
-                    stage0.valid_keyframes, active_selection.effective_tier
-                )
-                for idx, kf_str in enumerate(chosen_kfs, 1):
-                    kp = Path(kf_str)
-                    base = _safe_basename(kp.name, f"kf_{idx:02d}.png")
-                    if not base.lower().endswith(".png"):
-                        base = f"{base}.png"
-                    if base in used_names:
-                        base = f"{idx:02d}_{base}"
-                    used_names.add(base)
-                    dst = staged_dir / base
-                    staged_kf_bytes += _copy_file_nofollow(kp, dst)
-                    w, h = _read_png_dimensions(dst)
-                    staged_max_kf_dim = max(staged_max_kf_dim, w, h)
-                    staged_keyframes.append(dst)
-                    expected_artifacts.append(base)
-
-            staged_kf_count = len(staged_keyframes)
-            if staged_max_kf_dim <= 0:
-                staged_max_kf_dim = 1280
-
-            tel_payload = dict(redacted_tel)
-            if stage0.soft_signals:
-                tel_payload["soft_signals"] = list(stage0.soft_signals)
-            tel_file = staged_dir / "telemetry.json"
-            tel_text = json.dumps(tel_payload, ensure_ascii=False, indent=2) + "\n"
-            tel_file.write_text(tel_text, encoding="utf-8")
-            tel_bytes = len(tel_text.encode("utf-8"))
-
-            # Lock staged media directory to read-only 0444/0555 BEFORE launching CLI
-            _lock_dir_readonly(staged_dir)
-            stage_media_ms = int((time.monotonic() - stage_started) * 1000)
-
-            prompt = _build_vlm_prompt(
-                selection=active_selection,
-                staged_media_dir=staged_dir,
-                video_name=staged_video_name,
-                keyframe_names=[p.name for p in staged_keyframes],
-                telemetry_obj=tel_payload,
-                soft_signals=stage0.soft_signals,
-                task_context=task_context,
-            )
-            last_prompt_chars = len(prompt)
-
-            timeout_secs = max(1, min(MAX_VLM_TIMEOUT_SECS, int(eff_policy.vlm_timeout_secs)))
-            cmd = build_vlm_review_cmd(
-                active_selection,
-                staged_media_dir=staged_dir,
-                schema_file=schema_file,
-                prompt=prompt,
-                timeout_secs=timeout_secs,
-                keyframe_paths=staged_keyframes,
-            )
-
-            vlm_started = time.monotonic()
-            timed_out = False
-            stdout_text = ""
-            stderr_text = ""
-            returncode = -1
-            try:
-                proc = subprocess.Popen(
-                    cmd,
-                    cwd=str(cwd_dir),
-                    env=_clean_vlm_env(),
-                    stdin=subprocess.DEVNULL,
-                    stdout=subprocess.PIPE,
-                    stderr=subprocess.PIPE,
-                    text=True,
-                    errors="replace",
-                    start_new_session=True,
-                )
-                try:
-                    stdout_text, stderr_text = proc.communicate(timeout=timeout_secs + 15)
-                    returncode = int(proc.returncode if proc.returncode is not None else -1)
-                except subprocess.TimeoutExpired:
-                    timed_out = True
-                    _terminate_process_group(proc)
-                    try:
-                        out_rem, err_rem = proc.communicate(timeout=5)
-                        stdout_text = out_rem or ""
-                        stderr_text = err_rem or ""
-                    except Exception:
-                        stdout_text, stderr_text = "", ""
-            except OSError as exc:
-                stderr_text = str(exc)
-                returncode = -1
-            vlm_duration_ms = int((time.monotonic() - vlm_started) * 1000)
-
-            combined_tail = (stdout_text + ("\n" + stderr_text if stderr_text else "")).strip()
-            last_raw_tail = _redact_text(combined_tail[-4000:], max_chars=4000)
-
-            parsed_verdict, usage_meta, err_kind, err_msg = _parse_runner_output(
-                cli=active_selection.cli,
-                stdout_text=stdout_text,
-                stderr_text=stderr_text,
-                returncode=returncode,
-                timed_out=timed_out,
-            )
-            last_usage = usage_meta
-            if usage_meta.get("duration_ms") is not None:
-                vlm_duration_ms = int(usage_meta["duration_ms"])
-
-            if not err_kind and parsed_verdict is not None:
-                raw_verdict = parsed_verdict
-                last_err_kind = ""
-                last_err_msg = ""
-                break
-
-            last_err_kind = err_kind or "runtime_error"
-            last_err_msg = _redact_text(err_msg or f"{active_selection.cli} failed", max_chars=400)
-        finally:
-            _unlock_and_remove_dir(staged_dir)
-            _unlock_and_remove_dir(cwd_dir)
-            _unlock_and_remove_dir(schema_dir)
-
+        last_err_kind = str(outcome["err_kind"] or "runtime_error")
+        last_err_msg = str(outcome["err_msg"])
         # Record runtime failure and attempt at most ONE failover to fallback_chain at keyframes tier
         if last_err_kind in (
             "print_timeout",
@@ -3244,6 +3993,43 @@ def run_vlm_review(
                 active_selection = next_selection
                 continue
         break
+
+    secondary_review: dict[str, Any] = {}
+    # Whenever --ui-dual-review is enabled and keyframes exist, always attempt a
+    # second heterogeneous keyframe pass (including after native-video failover).
+    if (
+        raw_verdict is not None
+        and eff_policy.dual_review
+        and stage0.valid_keyframes
+    ):
+        dual_selection = _select_heterogeneous_image_reviewer(
+            selection, resources, stack, avoid=active_selection,
+        )
+        if dual_selection is not None:
+            dual_outcome = _execute_vlm_attempt(
+                active_selection=dual_selection,
+                stage0=stage0,
+                video_path=video_path,
+                redacted_tel=redacted_tel,
+                task_context=task_context,
+                acceptance_criteria=acceptance_criteria,
+                timeout_secs=timeout_secs,
+            )
+            secondary_review = _compact_secondary_review(dual_selection, dual_outcome)
+            if dual_outcome["err_kind"] in (
+                "print_timeout",
+                "rate_limit",
+                "auth",
+                "missing_key",
+                "cli_compat",
+                "network",
+                "unsupported_media",
+                "runtime_error",
+            ):
+                _record_runtime_failure_safe(resources, dual_selection.runner_id, str(dual_outcome["err_msg"]))
+            dual_verdict = dual_outcome.get("verdict")
+            if isinstance(dual_verdict, dict):
+                raw_verdict = _merge_dual_verdicts(raw_verdict, dual_verdict)
 
     # Stage 3: Deterministic anti-flake gate evaluation & metadata assembly
     evaluated = evaluate_gate_policy(
@@ -3360,4 +4146,7 @@ def run_vlm_review(
         review_meta=review_meta,
         error_fingerprint=evaluated["error_fingerprint"],
         raw_output_tail=last_raw_tail,
+        criteria_results=list(evaluated.get("criteria_results") or []),
+        visual_evidence=list(evaluated.get("visual_evidence") or []),
+        secondary_review=secondary_review,
     )

@@ -344,7 +344,10 @@ def _edit_ui_verify(action: str, payload: Mapping[str, Any], cfg: dict[str, Any]
         cfg.pop("ui_verify", None)
         return
 
-    _check_fields(payload, {"mode", "reviewer", "review_mode", "max_duration_secs", "block_on"})
+    _check_fields(payload, {
+        "mode", "reviewer", "review_mode", "max_duration_secs", "block_on",
+        "dual_review", "cleanup_raw_capture",
+    })
     changes: dict[str, Any] = {}
     for key, options in (
         ("mode", contracts.UI_VERIFY_MODES),
@@ -373,6 +376,9 @@ def _edit_ui_verify(action: str, payload: Mapping[str, Any], cfg: dict[str, Any]
                 model = _model_id({"reviewer": model}, "reviewer")
                 reviewer = f"{cli}:{model}"
         changes["reviewer"] = reviewer
+    for key in ("dual_review", "cleanup_raw_capture"):
+        if key in payload:
+            changes[key] = contracts.parse_strict_bool(payload[key], field_name=key)
     existing = cfg.get("ui_verify")
     cfg["ui_verify"] = {**(existing if isinstance(existing, dict) else {}), **changes}
 
@@ -566,17 +572,20 @@ function uiVerify(){
   const mode=select(settings.mode,choices(settings.modes)),reviewer=select(settings.reviewer,reviewerOptions),
     reviewMode=select(settings.review_mode,choices(settings.review_modes)),
     duration=input(settings.max_duration_secs,{type:'number',min:5,max:300,step:1,required:true}),
-    blockOn=select(settings.block_on,choices(settings.block_on_options));
+    blockOn=select(settings.block_on,choices(settings.block_on_options)),
+    dualReview=checkbox(settings.dual_review),cleanupRaw=checkbox(settings.cleanup_raw_capture);
   const f=el('form'),submit=el('button','保存','primary');submit.type='submit';
   f.onsubmit=e=>{e.preventDefault();try{
     const values={mode:mode.value,reviewer:reviewer.value,review_mode:reviewMode.value,
-      max_duration_secs:duration.valueAsNumber,block_on:blockOn.value};
+      max_duration_secs:duration.valueAsNumber,block_on:blockOn.value,
+      dual_review:dualReview.checked,cleanup_raw_capture:cleanupRaw.checked};
     const changes=Object.fromEntries(Object.entries(values).filter(([key,value])=>value!==settings[key]));
     if(Object.keys(changes).length)mutate('set_ui_verify',changes);
   }catch(err){notice(err.message,true)}};
   return append(el('article'),append(f,append(el('div',null,'fields'),
     field('验证模式',mode),field('审查者',reviewer),field('审查模式',reviewMode),
-    field('最长录制时间（秒）',duration),field('阻断阈值',blockOn)),
+    field('最长录制时间（秒）',duration),field('阻断阈值',blockOn),
+    field('双轨复核（视频+关键帧）',dualReview),field('发布后清理原始抓拍',cleanupRaw)),
     box(submit,button('恢复默认',()=>mutate('reset_ui_verify')))));
 }
 function render(){

@@ -6,6 +6,7 @@ import io
 import json
 import os
 from pathlib import Path
+import shutil
 import signal
 import stat
 import subprocess
@@ -32,6 +33,20 @@ from hflow.ui_verify import (
     run_ui_verification,
     waive_ui_verify,
 )
+
+
+def _ui_cfg(**overrides: object) -> dict[str, object]:
+    cfg: dict[str, object] = {
+        "mode": "auto",
+        "reviewer": "",
+        "review_mode": "auto",
+        "max_duration_secs": 20,
+        "block_on": "p0",
+        "dual_review": False,
+        "cleanup_raw_capture": True,
+    }
+    cfg.update(overrides)
+    return cfg
 
 
 def _proc(code: int | None = 0, output: bytes = b"", *, pid: int = 424242, timeout: bool = False) -> MagicMock:
@@ -692,6 +707,226 @@ class CaptureTests(unittest.TestCase):
         self.assertNotIn("gtimeout", source)
         self.assertNotIn("/usr/bin/timeout", source)
 
+    def test_probe_temp_dirs_are_removed(self) -> None:
+        created: list[str] = []
+        real_mkdtemp = tempfile.mkdtemp
+
+        def track(*args: object, **kwargs: object) -> str:
+            path = real_mkdtemp(*args, **kwargs)  # type: ignore[arg-type]
+            created.append(path)
+            return path
+
+        modules = str(self.out / "node_modules")
+        ui_verify._PROBE_CACHE.clear()
+        with patch("hflow.ui_verify.tempfile.mkdtemp", side_effect=track), \
+                patch("hflow.ui_verify._run_group", return_value=(1, b"Executable doesn't exist", False)), \
+                patch("hflow.ui_verify.shutil.which", return_value="/usr/bin/node"), \
+                patch("hflow.ui_verify._node_candidates", return_value=[("repo", modules)]):
+            runner, _label, _tail = ui_verify._probe_runners(str(self.out), UiVerifyPolicy(runner="node"))
+        self.assertEqual(runner, "")
+        self.assertTrue(created)
+        self.assertTrue(all("hflow-ui-probe-" in path for path in created))
+        self.assertTrue(all(not Path(path).exists() for path in created))
+
+        created.clear()
+        ui_verify._PROBE_CACHE.clear()
+        with patch("hflow.ui_verify.tempfile.mkdtemp", side_effect=track), \
+                patch("hflow.ui_verify._run_group", side_effect=RuntimeError("probe boom")):
+            with self.assertRaises(RuntimeError):
+                ui_verify._probe_runners(str(self.out), UiVerifyPolicy(runner="python"))
+        self.assertTrue(created)
+        self.assertTrue(all("hflow-ui-probe-" in path for path in created))
+        self.assertTrue(all(not Path(path).exists() for path in created))
+
+    def test_harness_auto_shots_and_finally_closes_browser(self) -> None:
+        compile(ui_verify._PY_HARNESS, "scenario.py", "exec")
+        for source in (ui_verify._NODE_HARNESS, ui_verify._PY_HARNESS):
+            self.assertIn("autoActionScreenshots", source)
+            self.assertIn("finally", source)
+            tail = source.split("finally", 1)[1]
+            self.assertIn("context.close", tail)
+            self.assertIn("browser.close", tail)
+        self.assertIn("autoShots >= 12", ui_verify._NODE_HARNESS)
+        self.assertIn('padStart(2, "0")', ui_verify._NODE_HARNESS)
+        self.assertIn("act-", ui_verify._NODE_HARNESS)
+        self.assertIn('auto_shots["n"] >= 12', ui_verify._PY_HARNESS)
+        self.assertIn("act-{auto_shots['n']:02d}-{op}.png", ui_verify._PY_HARNESS)
+        self.assertIn('snapAuto("goto")', ui_verify._NODE_HARNESS)
+        self.assertIn('snap_auto("click")', ui_verify._PY_HARNESS)
+        self.assertIn('snap_auto("fill")', ui_verify._PY_HARNESS)
+
+    def test_mode_b_scenario_passes_auto_action_screenshots(self) -> None:
+        seen: dict[str, object] = {}
+
+        def popen(argv, **kwargs):
+            del kwargs
+            if argv and str(argv[-1]).endswith(".json"):
+                payload = json.loads(Path(argv[-1]).read_text(encoding="utf-8"))
+                seen["payload"] = payload
+                out = Path(payload["outputDir"])
+                (out / "recording.webm").write_bytes(b"webm")
+                (out / "telemetry.json").write_text("{}", encoding="utf-8")
+            return _proc(0, b"ok")
+
+        def capture(policy: UiVerifyPolicy) -> None:
+            seen.clear()
+            with patch("hflow.ui_verify.subprocess.Popen", side_effect=popen), \
+                    patch("hflow.ui_verify.os.killpg"), \
+                    patch("hflow.ui_verify._http_ready", return_value=True), \
+                    patch("hflow.ui_verify.shutil.which", side_effect=lambda name: "/usr/bin/node" if name == "node" else None):
+                result = capture_ui(policy, output_dir=self.out / "auto-shot", work_dir=self.out)
+            self.assertEqual(result.status, "captured")
+
+        capture(UiVerifyPolicy(
+            base_url="http://127.0.0.1:9",
+            scenario={"actions": [{"op": "goto", "url": "/"}]},
+        ))
+        self.assertIs(seen["payload"]["autoActionScreenshots"], True)  # type: ignore[index]
+        capture(UiVerifyPolicy(
+            base_url="http://127.0.0.1:9",
+            auto_action_screenshots=False,
+            scenario={"actions": [{"op": "click", "selector": "#go"}]},
+        ))
+        self.assertIs(seen["payload"]["autoActionScreenshots"], False)  # type: ignore[index]
+
+    def test_twelve_frames_keep_paths_and_cap_contact_sheet(self) -> None:
+        out = self.out / "sheet"
+        out.mkdir()
+        video = out / "recording.webm"
+        video.write_bytes(b"webm")
+        result = UiCaptureResult(status="captured", video_path=str(video), keyframe_paths=[])
+        commands: list[list[str]] = []
+
+        def run_group(argv, **kwargs):
+            del kwargs
+            commands.append(list(argv))
+            if str(argv[0]).endswith("ffprobe"):
+                return 0, b'{"format":{"duration":"8.0"}}', False
+            dest = Path(argv[-1])
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            if "kf-%02d.png" in dest.name:
+                for index in range(1, 13):
+                    (dest.parent / f"kf-{index:02d}.png").write_bytes(b"png")
+            else:
+                dest.write_bytes(b"out")
+            return 0, b"", False
+
+        with patch("hflow.ui_verify._tool_path", side_effect=lambda name: f"/usr/bin/{name}"), \
+                patch("hflow.ui_verify._run_group", side_effect=run_group):
+            ui_verify._postprocess(result, out, UiVerifyPolicy(), cwd=str(out), env={})
+        self.assertEqual(len(result.keyframe_paths), 12)
+        extract = next(argv for argv in commands if any("kf-%02d.png" in arg for arg in argv))
+        self.assertEqual(extract[extract.index("-frames:v") + 1], "12")
+        sheet = next(argv for argv in commands if str(argv[-1]).endswith("contact-sheet.png"))
+        inputs = [sheet[index + 1] for index, token in enumerate(sheet) if token == "-i"]
+        self.assertEqual(len(inputs), 6)
+        self.assertTrue(inputs[0].endswith("kf-01.png"))
+        self.assertTrue(inputs[-1].endswith("kf-12.png"))
+        graph = sheet[sheet.index("-filter_complex") + 1]
+        self.assertIn("tile=3x2:nb_frames=6", graph)
+        self.assertTrue(result.contact_sheet_path.endswith("contact-sheet.png"))
+
+    def test_action_screenshots_still_sample_the_settled_frame(self) -> None:
+        out = self.out / "acts"
+        frames = out / "keyframes"
+        frames.mkdir(parents=True)
+        action_names = ("act-01-goto.png", "act-02-click.png")
+        for name in action_names:
+            (frames / name).write_bytes(b"png")
+        video = out / "recording.webm"
+        video.write_bytes(b"webm")
+        result = UiCaptureResult(
+            status="captured",
+            video_path=str(video),
+            keyframe_paths=[str(frames / name) for name in action_names],
+        )
+        commands: list[list[str]] = []
+
+        def run_group(argv, **kwargs):
+            del kwargs
+            commands.append(list(argv))
+            if str(argv[0]).endswith("ffprobe"):
+                return 0, b'{"format":{"duration":"4.0"}}', False
+            dest = Path(argv[-1])
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            if "kf-%02d.png" in dest.name:
+                for index in range(1, 13):
+                    (dest.parent / f"kf-{index:02d}.png").write_bytes(b"png")
+            else:
+                dest.write_bytes(b"out")
+            return 0, b"", False
+
+        with patch("hflow.ui_verify._tool_path", side_effect=lambda name: f"/usr/bin/{name}"), \
+                patch("hflow.ui_verify._run_group", side_effect=run_group):
+            ui_verify._postprocess(result, out, UiVerifyPolicy(), cwd=str(out), env={})
+        self.assertTrue(any("kf-%02d.png" in arg for argv in commands for arg in argv))
+        names = [Path(path).name for path in result.keyframe_paths]
+        self.assertIn("act-01-goto.png", names)
+        self.assertIn("act-02-click.png", names)
+        self.assertIn("kf-12.png", names)
+        self.assertLessEqual(len(names), 12)
+
+    def test_keyframe_cap_keeps_action_and_sample_spread(self) -> None:
+        actions = [f"/tmp/act-{index:02d}.png" for index in range(1, 13)]
+        samples = [f"/tmp/kf-{index:02d}.png" for index in range(1, 13)]
+        names = [Path(path).name for path in ui_verify._cap_keyframes(actions + samples, 12)]
+        self.assertLessEqual(len(names), 12)
+        self.assertIn("act-01.png", names)
+        self.assertIn("act-12.png", names)
+        self.assertIn("kf-01.png", names)
+        self.assertIn("kf-12.png", names)
+        self.assertTrue(any(
+            name.startswith("kf-") and name not in {"kf-01.png", "kf-12.png"} for name in names
+        ))
+        self.assertGreaterEqual(sum(name.startswith("act-") for name in names), 2)
+        self.assertGreaterEqual(sum(name.startswith("kf-") for name in names), 2)
+
+    def test_mode_b_readiness_failure_records_output_dir(self) -> None:
+        created = Path(tempfile.mkdtemp(prefix="hflow-ui-", dir=self.out))
+        policy = UiVerifyPolicy(dev_server_command="npm run dev", ready_timeout_secs=1)
+        with patch("hflow.ui_verify._probe_runners", return_value=("node", "repo", "")), \
+                patch("hflow.ui_verify._prepare_output_dir", return_value=created), \
+                patch("hflow.ui_verify._spawn", return_value=_proc(None, b"")), \
+                patch("hflow.ui_verify._wait_for_server", return_value=(False, "server_not_ready", b"not ready")), \
+                patch("hflow.ui_verify._shutdown_group"):
+            result = ui_verify._capture_mode_b(
+                policy, work_dir=str(self.out), output_dir="", env=None,
+            )
+        self.assertEqual(result.status, "capture_error")
+        self.assertEqual(result.reason, "server_not_ready")
+        self.assertEqual(result.output_dir, str(created))
+        self.assertTrue(created.is_dir())
+
+    def test_spawn_error_keeps_auto_output_dir_for_cleanup(self) -> None:
+        created: dict[str, Path] = {}
+        real_prepare = ui_verify._prepare_output_dir
+
+        def prepare(output_dir: str | Path) -> Path:
+            path = real_prepare(output_dir)
+            created["out"] = path
+            return path
+
+        with patch("hflow.ui_verify._prepare_output_dir", side_effect=prepare), \
+                patch("hflow.ui_verify._run_group", side_effect=RuntimeError("spawn failed")):
+            result = capture_ui(UiVerifyPolicy(record_command="record"))
+        leaked = created["out"]
+        self.addCleanup(lambda: shutil.rmtree(leaked, ignore_errors=True))
+        self.assertEqual(result.status, "capture_error")
+        self.assertEqual(result.reason, "internal_error")
+        self.assertEqual(result.output_dir, str(leaked))
+        self.assertTrue(leaked.is_dir())
+
+        with patch("hflow.ui_verify.ui_verify_config", return_value=_ui_cfg(cleanup_raw_capture=True)), \
+                patch("hflow.ui_verify._prepare_output_dir", side_effect=prepare), \
+                patch("hflow.ui_verify._run_group", side_effect=RuntimeError("spawn failed")):
+            cleaned = run_ui_verification(
+                UiVerifyPolicy(mode="always", record_command="record"),
+                skip_review=True,
+            )
+        self.assertEqual(cleaned.status, "capture_error")
+        self.assertFalse(created["out"].exists())
+        self.assertTrue(leaked.is_dir())
+
 
 class PublishAndRunTests(unittest.TestCase):
     def setUp(self) -> None:
@@ -881,6 +1116,368 @@ class PublishAndRunTests(unittest.TestCase):
         self.assertEqual(recorded.manifest_id, "artifact-1")
         self.assertEqual(memory.verdicts[0].kind, "ui_visual")
 
+    def test_skip_review_does_not_pass_required_criteria(self) -> None:
+        policy = UiVerifyPolicy(
+            mode="always",
+            base_url="http://127.0.0.1:9",
+            acceptance_criteria=["Save button is visible", "URL shows /dashboard"],
+            required=True,
+        )
+        memory = _Memory()
+        with patch("hflow.ui_verify.capture_ui", return_value=self._capture()), \
+                patch("hflow.ui_verify.ui_review.run_vlm_review") as skipped:
+            recorded = run_ui_verification(
+                policy,
+                memory=memory,
+                run_id="run-1",
+                task_id="task-1",
+                attempt_id="att-1",
+                subject_sha="abc123456789",
+                skip_review=True,
+                run_dir=self.out,
+            )
+        skipped.assert_not_called()
+        self.assertEqual(recorded.decision, "fail")
+        self.assertTrue(recorded.blocked)
+        verdict = memory.verdicts[0]
+        self.assertEqual(verdict.decision, "fail")
+        self.assertGreaterEqual(sum(
+            1 for item in verdict.findings if isinstance(item, dict) and item.get("severity") == "P0"
+        ), 2)
+        gate = closeout_gate(
+            _Ledger([verdict]),
+            "run-1",
+            head_sha="abc123456789",
+            policy=policy,
+        )
+        self.assertEqual(gate.state, "blocked")
+        self.assertTrue(gate.blocked)
+        self.assertEqual(gate.reason, "acceptance criteria were not satisfied")
+
+    def test_review_mp4_does_not_republish_raw_webm(self) -> None:
+        review_mp4 = self.out / "review.mp4"
+        raw = self.out / "recording.webm"
+        frame = self.out / "kf-01.png"
+        review_mp4.write_bytes(b"mp4")
+        raw.write_bytes(b"webm")
+        frame.write_bytes(b"png")
+        capture = UiCaptureResult(
+            status="captured",
+            video_path=str(review_mp4),
+            video_alt_paths=[str(raw)],
+            keyframe_paths=[str(frame)],
+            telemetry={"console_errors": [], "pageerrors": [], "http_errors": []},
+        )
+        review = ui_review.VlmReviewResult(decision="pass", summary="ok")
+        memory = _Memory()
+        publish_ui_verify_bundle(
+            memory,
+            run_id="run-1",
+            task_id="task-1",
+            attempt_id="att-1",
+            base_sha="base",
+            subject_sha="subject",
+            capture=capture,
+            review=review,
+            scratch_dir=self.out,
+            keep_raw_alt_video=False,
+        )
+        videos = [path.name for kind, path in memory.files[0] if kind == "ui_video"]
+        self.assertEqual(videos, ["review.mp4"])
+        self.assertFalse(any(path.suffix == ".webm" for _kind, path in memory.files[0]))
+
+        kept = _Memory()
+        publish_ui_verify_bundle(
+            kept,
+            run_id="run-1",
+            task_id="task-1",
+            attempt_id="att-1",
+            base_sha="base",
+            subject_sha="subject",
+            capture=capture,
+            review=review,
+            scratch_dir=self.out,
+            keep_raw_alt_video=True,
+        )
+        suffixes = [path.suffix for kind, path in kept.files[0] if kind == "ui_video"]
+        self.assertEqual(suffixes, [".mp4", ".webm"])
+
+    def test_fallback_publish_dir_is_removed(self) -> None:
+        created: list[Path] = []
+        real_mkdtemp = tempfile.mkdtemp
+
+        def track(*args: object, **kwargs: object) -> str:
+            path = real_mkdtemp(*args, **kwargs)  # type: ignore[arg-type]
+            created.append(Path(path))
+            return path
+
+        capture = UiCaptureResult(status="captured", telemetry={"ok": True})
+        review = ui_review.VlmReviewResult(decision="pass", summary="ok")
+        with patch("hflow.ui_verify.tempfile.mkdtemp", side_effect=track):
+            published = publish_ui_verify_bundle(
+                _Memory(),
+                run_id="run-1",
+                task_id="task-1",
+                attempt_id="att-1",
+                base_sha="base",
+                subject_sha="subject",
+                capture=capture,
+                review=review,
+            )
+        self.assertEqual(published["manifest_id"], "artifact-1")
+        pub_dirs = [path for path in created if path.name.startswith("hflow-ui-pub-")]
+        self.assertTrue(pub_dirs)
+        self.assertTrue(all(not path.exists() for path in pub_dirs))
+
+        created.clear()
+
+        class _Boom(_Memory):
+            def publish_artifact(self, run_id, task_id, attempt_id, *, base_sha, subject_sha, files, actor=""):
+                del run_id, task_id, attempt_id, base_sha, subject_sha, files, actor
+                raise RuntimeError("disk full")
+
+        with patch("hflow.ui_verify.tempfile.mkdtemp", side_effect=track):
+            with self.assertRaises(RuntimeError):
+                publish_ui_verify_bundle(
+                    _Boom(),
+                    run_id="run-1",
+                    task_id="task-1",
+                    attempt_id="att-1",
+                    base_sha="base",
+                    subject_sha="subject",
+                    capture=capture,
+                    review=review,
+                )
+        pub_dirs = [path for path in created if path.name.startswith("hflow-ui-pub-")]
+        self.assertTrue(pub_dirs)
+        self.assertTrue(all(not path.exists() for path in pub_dirs))
+
+    def test_criteria_and_cfg_defaults_reach_review_policy(self) -> None:
+        spec = ExecutionSpec(
+            task_id="task-1",
+            project="demo",
+            repo_path=".",
+            title="Add button",
+            description="frontend button",
+            criteria=["primary button is visible", "no overlap"],
+            ui_verify=UiVerifyPolicy(mode="always", base_url="http://127.0.0.1:9"),
+        )
+        seen: dict[str, UiVerifyPolicy] = {}
+
+        def review(**kwargs):
+            seen["policy"] = kwargs["policy"]
+            return ui_review.VlmReviewResult(decision="pass", summary="ok")
+
+        capture = UiCaptureResult(status="captured", video_path=str(self.out / "v.webm"), telemetry={})
+        (self.out / "v.webm").write_bytes(b"webm")
+        with patch("hflow.ui_verify.ui_verify_config", return_value=_ui_cfg(dual_review=True, cleanup_raw_capture=False)), \
+                patch("hflow.ui_verify.capture_ui", return_value=capture), \
+                patch("hflow.ui_verify.ui_review.run_vlm_review", side_effect=review):
+            result = run_ui_verification(spec)
+        self.assertEqual(result.decision, "pass")
+        self.assertEqual(seen["policy"].acceptance_criteria, ["primary button is visible", "no overlap"])
+        self.assertTrue(seen["policy"].dual_review)
+        self.assertFalse(seen["policy"].cleanup_raw_capture)
+        self.assertEqual(spec.ui_verify.acceptance_criteria, ["primary button is visible", "no overlap"])
+
+        explicit = ExecutionSpec(
+            task_id="task-2",
+            project="demo",
+            repo_path=".",
+            title="Add button",
+            description="frontend button",
+            criteria=["from cli"],
+            ui_verify=UiVerifyPolicy(
+                mode="always",
+                base_url="http://127.0.0.1:9",
+                acceptance_criteria=["already set"],
+                dual_review=True,
+                cleanup_raw_capture=False,
+            ),
+        )
+        seen.clear()
+        with patch("hflow.ui_verify.ui_verify_config", return_value=_ui_cfg(dual_review=False, cleanup_raw_capture=True)), \
+                patch("hflow.ui_verify.capture_ui", return_value=capture), \
+                patch("hflow.ui_verify.ui_review.run_vlm_review", side_effect=review):
+            run_ui_verification(explicit)
+        self.assertEqual(seen["policy"].acceptance_criteria, ["already set"])
+        self.assertTrue(seen["policy"].dual_review)
+        self.assertFalse(seen["policy"].cleanup_raw_capture)
+
+        from_spec = ExecutionSpec.from_dict({
+            "taskId": "task-3",
+            "project": "demo",
+            "repoPath": ".",
+            "title": "Add button",
+            "description": "frontend button",
+            "uiVerify": {
+                "mode": "always",
+                "baseUrl": "http://127.0.0.1:9",
+                "dualReview": False,
+                "cleanupRawCapture": True,
+            },
+        })
+        seen.clear()
+        with patch("hflow.ui_verify.ui_verify_config", return_value=_ui_cfg(dual_review=True, cleanup_raw_capture=False)), \
+                patch("hflow.ui_verify.capture_ui", return_value=capture), \
+                patch("hflow.ui_verify.ui_review.run_vlm_review", side_effect=review):
+            run_ui_verification(from_spec)
+        self.assertFalse(seen["policy"].dual_review)
+        self.assertTrue(seen["policy"].cleanup_raw_capture)
+
+    def test_raw_capture_removed_only_inside_allowed_roots(self) -> None:
+        run = self.out / "run"
+        notes = run / "notes"
+        notes.mkdir(parents=True)
+        (notes / "keep.txt").write_text("stay", encoding="utf-8")
+        outside = self.out / "outside-capture"
+        outside.mkdir()
+        (outside / "recording.webm").write_bytes(b"webm")
+        capture = UiCaptureResult(
+            status="captured",
+            video_path=str(outside / "recording.webm"),
+            telemetry={"console_errors": [], "pageerrors": [], "http_errors": []},
+        )
+        memory = _Memory()
+        policy = UiVerifyPolicy(mode="always", base_url="http://127.0.0.1:9")
+        with patch("hflow.ui_verify.ui_verify_config", return_value=_ui_cfg(cleanup_raw_capture=True)), \
+                patch("hflow.ui_verify.capture_ui", return_value=capture), \
+                patch("hflow.ui_verify.ui_review.run_vlm_review") as skipped:
+            recorded = run_ui_verification(
+                policy,
+                memory=memory,
+                run_id="run-raw",
+                task_id="task-raw",
+                attempt_id="att-raw",
+                run_dir=run,
+                skip_review=True,
+            )
+        skipped.assert_not_called()
+        self.assertEqual(recorded.manifest_id, "artifact-1")
+        self.assertEqual(list((run / "ui-verify").glob("uiv-*")), [])
+        self.assertTrue((notes / "keep.txt").is_file())
+        self.assertTrue((outside / "recording.webm").is_file())
+
+        kept_policy = UiVerifyPolicy(
+            mode="always",
+            base_url="http://127.0.0.1:9",
+            cleanup_raw_capture=False,
+        )
+        with patch("hflow.ui_verify.ui_verify_config", return_value=_ui_cfg(cleanup_raw_capture=True)), \
+                patch("hflow.ui_verify.capture_ui", return_value=capture), \
+                patch("hflow.ui_verify.ui_review.run_vlm_review"):
+            kept = run_ui_verification(
+                kept_policy,
+                memory=_Memory(),
+                run_id="run-keep",
+                run_dir=run,
+                skip_review=True,
+            )
+        self.assertEqual(kept.manifest_id, "artifact-1")
+        self.assertTrue(list((run / "ui-verify").glob("uiv-*")))
+
+        temp_capture = Path(tempfile.mkdtemp(prefix="hflow-ui-"))
+        try:
+            (temp_capture / "recording.webm").write_bytes(b"webm")
+            temp_result = UiCaptureResult(
+                status="captured",
+                video_path=str(temp_capture / "recording.webm"),
+                telemetry={"console_errors": [], "pageerrors": [], "http_errors": []},
+            )
+            with patch("hflow.ui_verify.ui_verify_config", return_value=_ui_cfg()), \
+                    patch("hflow.ui_verify.capture_ui", return_value=temp_result), \
+                    patch("hflow.ui_verify.ui_review.run_vlm_review"):
+                cleaned = run_ui_verification(
+                    policy,
+                    memory=_Memory(),
+                    run_id="run-temp",
+                    skip_review=True,
+                )
+            self.assertEqual(cleaned.manifest_id, "artifact-1")
+            self.assertFalse(temp_capture.exists(), "auto hflow-ui temp capture should be removed")
+        finally:
+            shutil.rmtree(temp_capture, ignore_errors=True)
+
+        decoy = Path(tempfile.mkdtemp(prefix="hflow-ui-pub-"))
+        try:
+            decoy_video = decoy / "nested" / "recording.webm"
+            decoy_video.parent.mkdir()
+            decoy_video.write_bytes(b"webm")
+            decoy_capture = UiCaptureResult(status="captured", video_path=str(decoy_video), telemetry={})
+            ui_verify._cleanup_raw_capture(decoy_capture, "", None)
+            self.assertTrue(decoy_video.is_file())
+        finally:
+            shutil.rmtree(decoy, ignore_errors=True)
+
+    def test_scratch_removed_when_publish_fails_or_manifest_is_empty(self) -> None:
+        leaked = Path(tempfile.mkdtemp(prefix="hflow-ui-", dir=self.out))
+        (leaked / "raw.txt").write_text("raw", encoding="utf-8")
+        capture = UiCaptureResult(
+            status="capture_error",
+            reason="server_not_ready",
+            mode_used="mode_b",
+            output_dir=str(leaked),
+            telemetry={},
+        )
+
+        class Boom:
+            def publish_artifact(self, *args, **kwargs):
+                del args, kwargs
+                raise RuntimeError("publish failed")
+
+            def submit_verdict(self, *args, **kwargs):
+                del args, kwargs
+                raise AssertionError("verdict should not be submitted")
+
+        policy = UiVerifyPolicy(mode="always", base_url="http://127.0.0.1:9")
+        with patch("hflow.ui_verify.ui_verify_config", return_value=_ui_cfg(cleanup_raw_capture=True)), \
+                patch("hflow.ui_verify.capture_ui", return_value=capture), \
+                patch("hflow.ui_verify.ui_review.run_vlm_review"):
+            failed = run_ui_verification(policy, memory=Boom(), run_id="run-fail", skip_review=True)
+        self.assertEqual(failed.manifest_id, "")
+        self.assertFalse(leaked.exists())
+
+        run = self.out / "owned-run"
+        created: dict[str, Path] = {}
+
+        def fake_capture(policy, decision=None, **kwargs):
+            del policy, decision
+            out = Path(kwargs["output_dir"])
+            out.mkdir(parents=True, exist_ok=True)
+            (out / "raw.txt").write_text("raw", encoding="utf-8")
+            created["out"] = out
+            return UiCaptureResult(
+                status="capture_error",
+                reason="server_not_ready",
+                mode_used="mode_b",
+                output_dir=str(out),
+                telemetry={},
+            )
+
+        class EmptyManifest:
+            def publish_artifact(self, *args, **kwargs):
+                del args, kwargs
+                return SimpleNamespace(manifest_id="")
+
+            def submit_verdict(self, verdict, *, actor=""):
+                del actor
+                return Path("verdict.json"), verdict
+
+        with patch("hflow.ui_verify.ui_verify_config", return_value=_ui_cfg(cleanup_raw_capture=True)), \
+                patch("hflow.ui_verify.capture_ui", side_effect=fake_capture), \
+                patch("hflow.ui_verify.ui_review.run_vlm_review"), \
+                patch("hflow.ui_verify.publish_ui_verify_bundle", return_value={"manifest_id": "", "verdict_id": ""}):
+            empty = run_ui_verification(
+                policy,
+                memory=EmptyManifest(),
+                run_id="run-empty",
+                run_dir=run,
+                skip_review=True,
+            )
+        self.assertEqual(empty.manifest_id, "")
+        self.assertTrue(created["out"])
+        self.assertFalse(created["out"].exists())
+
 
 class GateTests(unittest.TestCase):
     def _verdict(self, **overrides: object) -> AuditVerdict:
@@ -992,6 +1589,90 @@ class GateTests(unittest.TestCase):
         )
         self.assertEqual(soft.state, "inconclusive")
         self.assertFalse(soft.blocked)
+
+        bare_pass = self._verdict()
+        criteria_policy = UiVerifyPolicy(
+            mode="always",
+            acceptance_criteria=["Save button is visible"],
+        )
+        skipped = closeout_gate(
+            _Ledger([bare_pass]),
+            "run-1",
+            head_sha="abc123456789",
+            policy=criteria_policy,
+        )
+        self.assertEqual(skipped.state, "blocked")
+        self.assertTrue(skipped.blocked)
+        covered = self._verdict(findings=[
+            {"type": UI_TELEMETRY_SUMMARY_TYPE, "severity": "info"},
+            {
+                "type": "ui_criteria",
+                "severity": "info",
+                "criteria_results": [{
+                    "criterion": "Save button is visible",
+                    "status": "pass",
+                    "evidence": "Save is on screen.",
+                    "timestamp_sec": 1,
+                }],
+            },
+        ])
+        accepted = closeout_gate(
+            _Ledger([covered]),
+            "run-1",
+            head_sha="abc123456789",
+            policy=criteria_policy,
+        )
+        self.assertEqual(accepted.state, "pass")
+        self.assertFalse(accepted.blocked)
+
+        failed = self._verdict(
+            passed=False,
+            decision="fail",
+            findings=[
+                {"type": UI_TELEMETRY_SUMMARY_TYPE, "severity": "info"},
+                {"severity": "P0", "summary": "Save is missing"},
+                {
+                    "type": "ui_criteria",
+                    "severity": "info",
+                    "criteria_results": [{
+                        "criterion": "Save button is visible",
+                        "status": "fail",
+                        "evidence": "Save is not shown.",
+                        "timestamp_sec": 1,
+                    }],
+                },
+            ],
+        )
+        warn_policy = UiVerifyPolicy(
+            mode="always",
+            required=True,
+            block_on="p0",
+            on_fail="warn",
+            acceptance_criteria=["Save button is visible"],
+        )
+        warned = closeout_gate(
+            _Ledger([failed]),
+            "run-1",
+            head_sha="abc123456789",
+            policy=warn_policy,
+        )
+        self.assertFalse(warned.blocked)
+        self.assertFalse(ui_verify._should_block(warn_policy, "fail", 1, 0, "captured"))
+        never_policy = UiVerifyPolicy(
+            mode="always",
+            required=True,
+            block_on="never",
+            on_fail="block",
+            acceptance_criteria=["Save button is visible"],
+        )
+        never = closeout_gate(
+            _Ledger([failed]),
+            "run-1",
+            head_sha="abc123456789",
+            policy=never_policy,
+        )
+        self.assertFalse(never.blocked)
+        self.assertFalse(ui_verify._should_block(never_policy, "fail", 1, 0, "captured"))
 
     def test_waive_submits_human_pass_and_gate_accepts_it(self) -> None:
         prior = self._verdict(
@@ -1125,6 +1806,166 @@ class ExistingVideoReviewTests(unittest.TestCase):
         link.symlink_to(real)
         sym = capture_ui(UiVerifyPolicy(video_path=str(link)), work_dir=str(self.root), output_dir=self.root / "o3")
         self.assertEqual((sym.status, sym.reason), ("capture_error", "unsafe_output"))
+
+    def test_closeout_gate_inherits_spec_criteria_and_config_block_on_p1(self) -> None:
+        v_no_criteria = AuditVerdict(
+            passed=True,
+            verify_passed=True,
+            auditor_runner="agy",
+            summary="UI visual: P0×0 P1×1 ok",
+            kind="ui_visual",
+            decision="pass",
+            run_id="run-g",
+            task_id="t1",
+            attempt_id="a1",
+            subject_sha="sha123",
+            findings=[
+                {"type": UI_TELEMETRY_SUMMARY_TYPE, "severity": "info"},
+                {"severity": "P1", "summary": "minor contrast"},
+            ],
+        )
+        # 1) Inherited spec_criteria blocks when verdict did not check it
+        gate_crit = closeout_gate(
+            _Ledger([v_no_criteria]),
+            "run-g",
+            head_sha="sha123",
+            policy=UiVerifyPolicy(mode="always"),
+            spec_criteria=["Model switches immediately after save"],
+        )
+        self.assertTrue(gate_crit.blocked)
+        self.assertEqual(gate_crit.state, "blocked")
+
+        # 2) Config-level block_on=p1 blocks when policy did not explicitly set block_on,
+        #    including after round-tripping ExecutionSpec through to_dict/from_dict.
+        spec_implicit = ExecutionSpec.from_dict({
+            "taskId": "t1", "project": "p", "repoPath": "/repo", "title": "t", "description": "d",
+            "uiVerify": {"mode": "always"},
+        })
+        reloaded_implicit = ExecutionSpec.from_dict(spec_implicit.to_dict())
+        gate_p1 = closeout_gate(
+            _Ledger([v_no_criteria]),
+            "run-g",
+            head_sha="sha123",
+            cfg={"mode": "always", "block_on": "p1"},
+            policy=reloaded_implicit.ui_verify,
+        )
+        self.assertTrue(gate_p1.blocked)
+        self.assertEqual(gate_p1.state, "blocked")
+
+        # 3) Sole explicit block_on=p0 survives serialization and overrides machine p1
+        spec_explicit_p0 = ExecutionSpec.from_dict({
+            "taskId": "t1", "project": "p", "repoPath": "/repo", "title": "t", "description": "d",
+            "uiVerify": {"blockOn": "p0"},
+        })
+        reloaded_p0 = ExecutionSpec.from_dict(spec_explicit_p0.to_dict())
+        self.assertIn("block_on", reloaded_p0.ui_verify.explicit_fields())
+        gate_override = closeout_gate(
+            _Ledger([v_no_criteria]),
+            "run-g",
+            head_sha="sha123",
+            cfg={"mode": "always", "block_on": "p1"},
+            policy=reloaded_p0.ui_verify,
+        )
+        self.assertFalse(gate_override.blocked)
+        self.assertEqual(gate_override.state, "pass")
+
+    def test_skip_review_redacts_criterion_secrets(self) -> None:
+        secret = "sk-" + "1234567890abcdefghij"
+        bare = "ghp_" + "abcdefghij1234567890abcd"
+        policy = UiVerifyPolicy(mode="always", acceptance_criteria=[f"Use key={secret} and {bare} safely"])
+        cap = UiCaptureResult(status="captured", telemetry={"console_errors": [], "pageerrors": [], "http_errors": []})
+        res = ui_verify._skip_review_result(cap, policy)
+        serialized = json.dumps(res.to_dict(), ensure_ascii=False)
+        self.assertEqual(res.decision, "fail")
+        self.assertNotIn(secret, serialized)
+        self.assertNotIn(bare, serialized)
+
+    def test_publish_falls_back_to_alt_when_primary_oversized_or_trimmed(self) -> None:
+        big_primary = self.root / "review.mp4"
+        big_primary.write_bytes(b"x" * 2048)
+        small_raw = self.root / "recording.webm"
+        small_raw.write_bytes(b"y" * 256)
+        frame = self.root / "kf.png"
+        frame.write_bytes(b"z" * 64)
+        cap = UiCaptureResult(
+            status="captured",
+            video_path=str(big_primary),
+            video_alt_paths=[str(small_raw)],
+            keyframe_paths=[str(frame)],
+            telemetry={"console_errors": [], "pageerrors": [], "http_errors": []},
+        )
+        review = ui_review.VlmReviewResult(decision="pass", summary="ok")
+        mem = _Memory()
+        with patch.object(ui_verify, "_MAX_PUBLISH_BYTES", 1024):
+            pub = publish_ui_verify_bundle(
+                mem,
+                run_id="run-v",
+                task_id="t1",
+                attempt_id="a1",
+                base_sha="b",
+                subject_sha="s",
+                capture=cap,
+                review=review,
+                scratch_dir=self.root,
+                keep_raw_alt_video=False,
+            )
+        published_videos = [p.name for kind, p in mem.files[0] if kind == "ui_video"]
+        self.assertEqual(published_videos, ["recording.webm"])
+        self.assertEqual(pub["verdict"].decision, "pass")
+
+        # When primary was trimmed shorter than source, keep full recording alt too
+        trimmed_cap = UiCaptureResult(
+            status="captured",
+            video_path=str(small_raw),
+            video_alt_paths=[str(big_primary)],
+            keyframe_paths=[str(frame)],
+            telemetry={"console_errors": [], "pageerrors": [], "http_errors": [], "video_trimmed": True},
+        )
+        mem2 = _Memory()
+        publish_ui_verify_bundle(
+            mem2,
+            run_id="run-v2",
+            task_id="t1",
+            attempt_id="a1",
+            base_sha="b",
+            subject_sha="s",
+            capture=trimmed_cap,
+            review=review,
+            scratch_dir=self.root,
+            keep_raw_alt_video=False,
+        )
+        published_videos2 = [p.name for kind, p in mem2.files[0] if kind == "ui_video"]
+        self.assertEqual(published_videos2, ["recording.webm", "review.mp4"])
+
+        # Trimmed primary + one oversized alt + one usable alt -> stays pass
+        huge_alt = self.root / "huge.webm"
+        huge_alt.write_bytes(b"h" * 2048)
+        usable_alt = self.root / "full.webm"
+        usable_alt.write_bytes(b"u" * 300)
+        trimmed_mixed = UiCaptureResult(
+            status="captured",
+            video_path=str(small_raw),
+            video_alt_paths=[str(huge_alt), str(usable_alt)],
+            keyframe_paths=[str(frame)],
+            telemetry={"console_errors": [], "pageerrors": [], "http_errors": [], "video_trimmed": True},
+        )
+        mem3 = _Memory()
+        with patch.object(ui_verify, "_MAX_PUBLISH_BYTES", 1024):
+            pub3 = publish_ui_verify_bundle(
+                mem3,
+                run_id="run-v3",
+                task_id="t1",
+                attempt_id="a1",
+                base_sha="b",
+                subject_sha="s",
+                capture=trimmed_mixed,
+                review=review,
+                scratch_dir=self.root,
+                keep_raw_alt_video=False,
+            )
+        self.assertEqual([p.name for kind, p in mem3.files[0] if kind == "ui_video"], ["recording.webm", "full.webm"])
+        self.assertEqual(pub3["verdict"].decision, "pass")
+        self.assertEqual(pub3["verdict"].findings[0]["video_dropped"], "")
 
 
 if __name__ == "__main__":

@@ -32,6 +32,7 @@ MODULES = (
     "qa_closeout",
     "ui_review",
     "ui_verify",
+    "prune",
     "graph",
     "viz_auto",
     "viz_tui",
