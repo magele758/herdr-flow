@@ -178,6 +178,32 @@ class GeneralizationGuardTests(unittest.TestCase):
         self.assertEqual(selftest.assert_privacy_clean(placeholder_gw, allow_test_placeholders=True), [])
         self.assertTrue(selftest.assert_privacy_clean(placeholder_gw, allow_test_placeholders=False))
 
+    def test_all_headless_subprocess_calls_bind_stdin_or_input(self) -> None:
+        """Prevent headless subprocesses from hanging indefinitely on inherited stdin."""
+        unguarded: list[str] = []
+        for path in sorted(SRC_HFLOW.glob("*.py")):
+            tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
+            for node in ast.walk(tree):
+                if not isinstance(node, ast.Call):
+                    continue
+                fn = node.func
+                is_subproc = (
+                    isinstance(fn, ast.Attribute)
+                    and fn.attr in ("run", "Popen")
+                    and isinstance(fn.value, ast.Name)
+                    and fn.value.id == "subprocess"
+                )
+                if not is_subproc:
+                    continue
+                kw_names = {kw.arg for kw in node.keywords}
+                if not (kw_names & {"stdin", "input"}) and None not in kw_names:
+                    unguarded.append(f"{path.name}:{node.lineno}: subprocess.{fn.attr}")
+        self.assertEqual(
+            unguarded,
+            [],
+            f"Headless subprocess calls must set stdin=subprocess.DEVNULL or input=...: {unguarded}",
+        )
+
 
 if __name__ == "__main__":
     unittest.main()

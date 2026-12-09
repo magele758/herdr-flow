@@ -818,7 +818,7 @@ def _viz_repo(path: str | None) -> str:
         return str(Path(path).expanduser().resolve())
     try:
         result = subprocess.run(
-            ["git", "rev-parse", "--show-toplevel"], capture_output=True, text=True, timeout=2,
+            ["git", "rev-parse", "--show-toplevel"], stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=2,
         )
         if result.returncode == 0 and result.stdout.strip():
             return str(Path(result.stdout.strip()).resolve())
@@ -885,7 +885,7 @@ def cmd_graph(args: argparse.Namespace) -> int:
 
 def _watch_peek(binary: str, terminal: str) -> str:
     result = subprocess.run(
-        [binary, "read", "--lines", "40", "--", terminal], capture_output=True, text=True, timeout=3,
+        [binary, "read", "--lines", "40", "--", terminal], stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=3,
     )
     if result.returncode != 0:
         raise RuntimeError(result.stderr.strip() or "无法读取 Herdr 终端")
@@ -905,7 +905,7 @@ def _watch_focus(binary: str, terminal: str) -> tuple[bool, str]:
     actions.extend((method, {"terminal": terminal}) for method in ("terminal.peek", "agent.focus"))
     for method, payload in actions:
         result = subprocess.run(
-            [binary, "do", method, json.dumps(payload)], capture_output=True, text=True, timeout=3,
+            [binary, "do", method, json.dumps(payload)], stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=3,
         )
         if result.returncode == 0:
             return True, terminal
@@ -1115,7 +1115,7 @@ def _git_lines(repo: str, *git_args: str) -> list[str] | None:
         return None
     try:
         result = subprocess.run(
-            ["git", "-C", repo, *git_args], capture_output=True, text=True, timeout=2,
+            ["git", "-C", repo, *git_args], stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=2,
         )
     except (OSError, subprocess.SubprocessError):
         return None
@@ -1474,7 +1474,7 @@ def _build_run_cleanup_fn(
         if extra_worktrees:
             listed = subprocess.run(
                 ["git", "-C", str(repo), "worktree", "list", "--porcelain", "-z"],
-                capture_output=True, text=True, check=False,
+                stdin=subprocess.DEVNULL, capture_output=True, text=True, check=False,
             )
             registered = set(listed.stdout.split("\0")) if listed.returncode == 0 else set()
             removed_any = False
@@ -1482,7 +1482,7 @@ def _build_run_cleanup_fn(
                 if f"worktree {worktree}" in registered:
                     res = subprocess.run(
                         ["git", "-C", str(repo), "worktree", "remove", "--force", "--", str(worktree)],
-                        capture_output=True, text=True, check=False,
+                        stdin=subprocess.DEVNULL, capture_output=True, text=True, check=False,
                     )
                     if res.returncode != 0:
                         errors.append(f"worktree {worktree}: {(res.stderr or res.stdout).strip()}")
@@ -1495,7 +1495,10 @@ def _build_run_cleanup_fn(
                             except OSError:
                                 pass
             if removed_any:
-                subprocess.run(["git", "-C", str(repo), "worktree", "prune"], capture_output=True, text=True, check=False)
+                subprocess.run(
+                    ["git", "-C", str(repo), "worktree", "prune"],
+                    stdin=subprocess.DEVNULL, capture_output=True, text=True, check=False,
+                )
         return {"ok": not errors, "errors": errors}
 
     return cleanup

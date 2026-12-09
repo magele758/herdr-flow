@@ -238,7 +238,7 @@ class WebTests(unittest.TestCase):
             self.assertEqual(status, 200)
             self.assertEqual(json.loads(reply)["method"], "agent.focus")
             run.assert_called_once_with(["herdr-app", "do", "agent.focus", '{"terminal":"t-known"}'],
-                                       capture_output=True, text=True, timeout=3, check=False)
+                                       stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=3, check=False)
 
     def test_focus_can_peek_at_a_registered_terminal_when_agent_focus_fails(self):
         state = {"status": "ok", "terminals": {"attempt/current/a": {"address": "t-known", "status": "live"}}}

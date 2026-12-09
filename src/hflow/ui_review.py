@@ -716,6 +716,7 @@ def _probe_video_file(video_path: str | Path | None) -> dict[str, Any]:
                     "json",
                     str(path),
                 ],
+                stdin=subprocess.DEVNULL,
                 stdout=subprocess.PIPE,
                 stderr=subprocess.PIPE,
                 text=True,

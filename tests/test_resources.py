@@ -421,7 +421,7 @@ class VerificationTests(ResourceTestCase):
             self.assertEqual(log.read_bytes(), output)
             self.assertEqual(list(log_dir.iterdir()), [log])
         run.assert_called_once_with(["/bin/sh", "-c", "make check"], cwd="/work", timeout=42,
-                                    stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+                                    stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
         self.assertTrue(result.passed)
         self.assertEqual((result.status, result.exit_code, result.duration_ms), ("pass", 0, 125))
         self.assertEqual((result.check_id, result.subject_sha, result.output_tail), ("test", "abc", "中" * 4000))
@@ -465,6 +465,14 @@ class VerificationTests(ResourceTestCase):
         self.assertEqual(result.exit_code, 0)
         self.assertEqual(result.log_ref, "")
         self.assertIn("Could not save verification log", result.output_tail)
+
+    def test_verification_closes_stdin_so_interactive_prompt_returns_eof(self):
+        import shlex
+
+        cmd = f"{shlex.quote(sys.executable)} -c 'import sys; data = sys.stdin.read(); print(\"EOF\" if data == \"\" else data)'"
+        result = self.resources.run_verification(cmd, ".", subject_sha="abc", timeout_secs=5)
+        self.assertTrue(result.passed, result.output_tail)
+        self.assertEqual(result.output_tail.strip(), "EOF")
 
 
 class ConfiguredExecutorTests(ResourceTestCase):

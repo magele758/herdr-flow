@@ -712,7 +712,9 @@ class ResourceManager:
             return ""
         cli, meta, _ = executor
         help_cmd = [binary, "exec", "--help"] if cli == "codex" else [binary, "--help"]
-        proc = subprocess.run(help_cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=10)
+        proc = subprocess.run(
+            help_cmd, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=10,
+        )
         help_text = v1_driver.strip_ansi(_process_output(proc).decode("utf-8", errors="replace"))
         if proc.returncode != 0:
             return f"{profile.binary} --help exited {proc.returncode}: {help_text.strip()}"
@@ -732,7 +734,7 @@ class ResourceManager:
 
         if cli == "cursor-agent" and profile.model_id:
             proc = subprocess.run(
-                [binary, "--list-models"], stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=15,
+                [binary, "--list-models"], stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=15,
             )
             models_text = v1_driver.strip_ansi(_process_output(proc).decode("utf-8", errors="replace"))
             if proc.returncode != 0:
@@ -993,7 +995,7 @@ class ResourceManager:
             try:
                 proc = subprocess.run(
                     ["/bin/sh", "-c", command], cwd=work_dir, timeout=timeout_secs,
-                    stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                    stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
                 )
                 result.exit_code = proc.returncode
                 result.status = "pass" if proc.returncode == 0 else "fail"

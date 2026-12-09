@@ -417,6 +417,7 @@ def _query_live_hf_terminals() -> list[dict[str, Any]]:
     try:
         proc = subprocess.run(
             [v1_driver.hc_bin(), "ls", "--json"],
+            stdin=subprocess.DEVNULL,
             capture_output=True,
             text=True,
             timeout=3,
@@ -1561,6 +1562,7 @@ def resolve_hflow_source_repo(explicit: str = "") -> Path | None:
 def _git_run(repo: Path, *args: str, timeout: int = 60) -> subprocess.CompletedProcess[str]:
     return subprocess.run(
         ["git", "-C", str(repo), *args],
+        stdin=subprocess.DEVNULL,
         capture_output=True,
         text=True,
         errors="replace",
@@ -1804,6 +1806,7 @@ def run_retro_agent(
                 cmd,
                 cwd=str(review_cwd),
                 env=agent_env,
+                stdin=subprocess.DEVNULL,
                 stdout=subprocess.PIPE,
                 stderr=subprocess.PIPE,
                 text=True,
@@ -1939,6 +1942,7 @@ def run_retro_agent(
             cmd,
             cwd=str(worktree_dir),
             env=agent_env,
+            stdin=subprocess.DEVNULL,
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
             text=True,
@@ -2035,6 +2039,7 @@ def run_retro_agent(
             verify_cmd,
             cwd=str(worktree_dir),
             env=verify_env,
+            stdin=subprocess.DEVNULL,
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
             text=True,
@@ -2256,6 +2261,7 @@ def run_retro_agent(
             verify_cmd,
             cwd=str(resolved_repo),
             env=verify_env,
+            stdin=subprocess.DEVNULL,
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
             text=True,
@@ -2298,6 +2304,7 @@ def run_retro_agent(
             install_cmd,
             cwd=str(resolved_repo),
             env=install_env,
+            stdin=subprocess.DEVNULL,
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
             text=True,

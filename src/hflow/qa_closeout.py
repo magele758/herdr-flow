@@ -400,7 +400,9 @@ def run_qa_loop(
 
 
 def _default_closeout_cmd(argv, *, cwd):
-    return subprocess.run(argv, cwd=cwd, capture_output=True, text=True, errors="surrogateescape")
+    return subprocess.run(
+        argv, cwd=cwd, stdin=subprocess.DEVNULL, capture_output=True, text=True, errors="surrogateescape",
+    )
 
 
 def _temp_roots() -> tuple[Path, ...]:

@@ -186,7 +186,7 @@ class _RunEvents:
 def _git(work_dir: str, *args: str) -> subprocess.CompletedProcess[str]:
     return subprocess.run(
         ["git", "--no-optional-locks", "-C", work_dir, *args],
-        text=True, capture_output=True, check=False,
+        stdin=subprocess.DEVNULL, text=True, capture_output=True, check=False,
     )
 
 

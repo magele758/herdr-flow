@@ -23,7 +23,7 @@ WAIT_EVENT_ALIASES: dict[str, list[str]] = {
 def _hc_wakeup(terminal_id: str, pointer: str) -> bool:
     try:
         return subprocess.run(["hc", "send", "--if", "idle", terminal_id, pointer], timeout=5,
-                              check=False, capture_output=True).returncode == 0
+                              stdin=subprocess.DEVNULL, check=False, capture_output=True).returncode == 0
     except (OSError, subprocess.TimeoutExpired):
         return False
 
