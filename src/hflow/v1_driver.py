@@ -1,6 +1,8 @@
 #!/usr/bin/env python3
 """Stateful 2-level multi-agent orchestrator for Herdr (hc + herdr-app)."""
 
+from __future__ import annotations
+
 import argparse
 import concurrent.futures
 import fnmatch
