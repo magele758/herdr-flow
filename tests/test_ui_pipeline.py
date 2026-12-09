@@ -7,6 +7,7 @@ import json
 import os
 from pathlib import Path
 import shutil
+import signal
 import subprocess
 import tempfile
 import unittest
@@ -211,6 +212,128 @@ class FormationPipelineTests(unittest.TestCase):
         self.assertEqual(result["status"], "awaiting_closeout")
         self.assertEqual(result["ui_verify"]["status"], "pass")
         self.assertEqual(self.orchestrator(spec).spec.ui_verify.on_fail, "once")
+
+    def test_spec_criteria_propagate_into_ui_verify_call(self):
+        seen = []
+
+        def ui_fn(spec, **kwargs):
+            seen.append(list(spec.ui_verify.acceptance_criteria))
+            return _ui("pass", blocked=False, summary="UI VERIFY PASS")
+
+        derived = UiVerifyPolicy(mode="always", base_url="http://127.0.0.1:9")
+        spec = self.spec(
+            criteria=["Button stays visible", "Form submits"],
+            ui_verify=derived,
+        )
+        with patch("hflow.ui_verify.run_ui_verification", side_effect=ui_fn):
+            result = self.orchestrator(spec).execute()
+        self.assertTrue(result["ok"], result)
+        self.assertEqual(seen, [["Button stays visible", "Form submits"]])
+        self.assertEqual(derived.acceptance_criteria, [])
+
+        seen.clear()
+        explicit = UiVerifyPolicy(
+            mode="always", base_url="http://127.0.0.1:9",
+            acceptance_criteria=["Explicit goal"],
+        )
+        kept = self.spec(criteria=["Spec goal"], ui_verify=explicit)
+        with patch("hflow.ui_verify.run_ui_verification", side_effect=ui_fn):
+            kept_result = self.orchestrator(kept).execute()
+        self.assertTrue(kept_result["ok"], kept_result)
+        self.assertEqual(seen, [["Explicit goal"]])
+        self.assertEqual(explicit.acceptance_criteria, ["Explicit goal"])
+
+    def test_on_fail_once_feedback_includes_failed_criteria_and_p0_evidence(self):
+        fixes = []
+        original = self.executor.send_fix
+
+        def send_fix(handle, round_idx, defects, feedback):
+            fixes.append((list(defects), feedback))
+            return original(handle, round_idx, defects, feedback)
+
+        self.executor.send_fix = send_fix
+        review = {
+            "criteria_results": [
+                {
+                    "criterion": "Submit stays enabled",
+                    "evidence": "button stays disabled",
+                    "timestamp_sec": 3.25,
+                    "passed": False,
+                },
+                {
+                    "criterion": "Header stays visible",
+                    "evidence": "header is on screen",
+                    "timestamp_sec": 1.0,
+                    "passed": True,
+                },
+            ],
+        }
+        blocking = [{
+            "timestamp_sec": 4.5,
+            "category": "clipped_or_unusable_control",
+            "summary": "submit clipped",
+            "evidence": "footer covers the button",
+            "suggested_fix": "Drop overflow-hidden on the footer",
+        }]
+
+        def ui_fn(spec, **kwargs):
+            if ui_fn.calls == 0:
+                ui_fn.calls += 1
+                return _ui(
+                    "fail", blocked=True, reason="clipped", p0_count=1,
+                    blocking_p0=blocking, review=review,
+                    advisory_p1=[{"summary": "low contrast", "evidence": "grey on grey"}],
+                )
+            return _ui("pass", blocked=False, summary="UI VERIFY PASS")
+
+        ui_fn.calls = 0
+        spec = self.spec(ui_verify=UiVerifyPolicy(
+            mode="always", base_url="http://127.0.0.1:9", on_fail="once",
+        ))
+        with patch("hflow.ui_verify.run_ui_verification", side_effect=ui_fn):
+            result = self.orchestrator(spec).execute()
+        self.assertTrue(result["ok"], result)
+        self.assertEqual(len(fixes), 1)
+        defects, feedback = fixes[0]
+        self.assertEqual(defects, ["submit clipped"])
+        self.assertIn("Submit stays enabled", feedback)
+        self.assertIn("button stays disabled", feedback)
+        self.assertIn("timestamp_sec=3.25", feedback)
+        self.assertIn("timestamp_sec=4.5", feedback)
+        self.assertIn("clipped_or_unusable_control", feedback)
+        self.assertIn("submit clipped", feedback)
+        self.assertIn("footer covers the button", feedback)
+        self.assertIn("Drop overflow-hidden on the footer", feedback)
+        self.assertNotIn("Header stays visible", feedback)
+        self.assertNotIn("low contrast", feedback)
+        self.assertNotIn("grey on grey", feedback)
+
+    def test_aborted_run_cleans_ui_verify_scratch_and_keeps_artifacts(self):
+        planted: dict[str, Path] = {}
+
+        def on_verify(_command, _work_dir, _sha):
+            run_id = self.ledger.list_runs()[-1]["run_id"]
+            run_dir = self.ledger.run_dir(run_id)
+            planted["run_dir"] = run_dir
+            scratch = run_dir / "ui-verify" / "uiv-abort"
+            scratch.mkdir(parents=True)
+            (scratch / "clip.mp4").write_text("scratch", encoding="utf-8")
+            artifacts = run_dir / "artifacts"
+            artifacts.mkdir(parents=True)
+            (artifacts / "keep.json").write_text("{}\n", encoding="utf-8")
+            os.kill(os.getpid(), signal.SIGTERM)
+            return None
+
+        self.executor.on_verify = on_verify
+        spec = self.spec(ui_verify=UiVerifyPolicy(mode="off"))
+        with self.assertRaises(KeyboardInterrupt):
+            self.orchestrator(spec).execute()
+        run_dir = planted["run_dir"]
+        self.assertFalse((run_dir / "ui-verify").exists())
+        kept = run_dir / "artifacts" / "keep.json"
+        self.assertTrue(kept.is_file())
+        self.assertEqual(kept.read_text(encoding="utf-8"), "{}\n")
+        self.assertEqual(self.executor.cleanup_calls, 1)
 
     def test_on_fail_once_does_not_loop_when_recheck_stays_blocked(self):
         def ui_fn(spec, **kwargs):
