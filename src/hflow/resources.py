@@ -13,7 +13,13 @@ import time
 from typing import TYPE_CHECKING, Any
 
 from . import model_stack, v1_driver
-from .contracts import FleetNode, RunnerHealth, RunnerProfile, VerifyResult
+from .contracts import (
+    DEFAULT_QUOTA_EXHAUSTED_BACKOFF_SECS,
+    FleetNode,
+    RunnerHealth,
+    RunnerProfile,
+    VerifyResult,
+)
 
 if TYPE_CHECKING:
     from .ledger import Ledger
@@ -69,6 +75,51 @@ _MODEL_FAMILIES = (
     (r"mistral|codestral|devstral|magistral", "mistral"),
     (r"minimax", "minimax"),
 )
+_QUOTA_EXHAUSTED_PATTERN_TEXTS = (
+    r"\bquota_exhausted\b",
+    r"\binsufficient_quota\b",
+    r"\bRESOURCE_EXHAUSTED\b",
+    r"\b402\s+payment\s+required\b|\bpayment\s+required\b",
+    r"credit\s+balance\s+is\s+too\s+low|insufficient\s+(?:credits?|balance|funds)\b",
+    r"account\s+balance\s+is\s+insufficient|out\s+of\s+(?:credits?|quota|extra\s+usage|fast\s+requests)\b",
+    r"exceeded\s+your\s+(?:current\s+)?(?:quota|usage\s+limit|monthly\s+limit|billing\s+limit)",
+    r"(?:hit|reached)\s+(?:your\s+)?(?:[\w-]+\s+){0,3}(?:usage|weekly|monthly|daily|5-hour|spending|billing|credit)\s+limit\b",
+    r"(?:usage|weekly|monthly|daily|5-hour|spending|billing)\s+(?:hard\s+)?limit\s+(?:reached|exceeded|exhausted)\b",
+    r"(?:weekly|monthly|daily|5-hour|usage)\s+limit\s*:\s*(?:only\s+)?0(?:\.0+)?%\s*(?:left|remaining)\b",
+    r"quota\s+(?:exhausted|depleted)\b|no\s+remaining\s+quota\b",
+    r"(?:exhausted\s+your\s+capacity\s+on\s+this\s+model|model\s+capacity\s+exhausted)",
+    r"upgrade\s+your\s+plan\s+to\s+continue",
+    r"(?:额度不足|额度已用完|额度用尽|额度耗尽|配额已用尽|配额耗尽|配额不足|余额不足|套餐额度已用完)",
+)
+QUOTA_EXHAUSTED_PATTERNS: tuple[re.Pattern[str], ...] = tuple(
+    re.compile(pat, re.IGNORECASE) for pat in _QUOTA_EXHAUSTED_PATTERN_TEXTS
+)
+_QUOTA_EXHAUSTED_FAILURE_RE = "|".join(f"(?:{pat})" for pat in _QUOTA_EXHAUSTED_PATTERN_TEXTS)
+
+_RATE_LIMIT_EXHAUSTION_RE = re.compile(
+    r"\b429\b|rate[\s_-]+limit(?:\s+(?:exceeded|reached|hit))?|quota\s+exceeded|too\s+many\s+requests",
+    re.IGNORECASE,
+)
+_QUOTA_WARNING_NONZERO_LEFT_RE = re.compile(
+    r"(?:(?<!\d)(?:[1-9]\d*(?:\.\d+)?|0\.\d*[1-9]\d*)\s*%\s*"
+    r"(?:of\s+(?:your\s+)?(?:[\w-]+\s+){0,3})?"
+    r"(?:left|remaining|remains)\b"
+    r"|(?:remaining|left)\s*:\s*(?:[1-9]\d*(?:\.\d+)?|0\.\d*[1-9]\d*)\s*%)",
+    re.IGNORECASE,
+)
+_QUOTA_UPGRADE_ONLY_RE = re.compile(r"upgrade\s+your\s+plan\s+to\s+continue", re.IGNORECASE)
+_QUOTA_FENCE_OPEN_RE = re.compile(r"^\s*(`{3,}|~{3,})(.*)$")
+_QUOTA_DIFF_START_RE = re.compile(r"^(?:diff --git |@@ -\d+|--- (?:/dev/null|a/)|\+\+\+ (?:/dev/null|b/))")
+_QUOTA_DIFF_LINE_RE = re.compile(r"^(?: |\+|-|\\ No newline|diff --git |index |--- |\+\+\+ |@@ )")
+_QUOTA_DIFF_CHANGE_RE = re.compile(r"^(?:\+|-)(?!--|\+\+)")
+_MODEL_CAPACITY_RE = re.compile(
+    r"exhausted\s+your\s+capacity\s+on\s+this\s+model|model\s+capacity\s+exhausted",
+    re.IGNORECASE,
+)
+_QUOTA_CODE_LINE_SKIP_RE = re.compile(
+    r"^(?:[|+\-`\"'#>]|//|[rRbBuUfF]{1,2}[\"']|def\s|class\s|import\s|from\s)"
+)
+
 _FAILURE_RULES = (
     ("cli_compat", "blocked", 1800,
      r"\b(?:unknown|unrecognized|invalid)\s+(?:option|flag|argument)s?\b|plan\s+model\s+not\s+specified"),
@@ -76,6 +127,7 @@ _FAILURE_RULES = (
     ("auth", "blocked", 900,
      r"authentication\s+(?:required|failed)|session\s+(?:has\s+)?expired|"
      r"choose\s+a\s+sign[- ]in\s+method|\b401\b|\bsign_in_unrenewed\b"),
+    ("quota_exhausted", "blocked", DEFAULT_QUOTA_EXHAUSTED_BACKOFF_SECS, _QUOTA_EXHAUSTED_FAILURE_RE),
     ("rate_limit", "degraded", 180,
      r"\b429\b|rate[\s_-]+limit|quota\s+exceeded|too\s+many\s+requests"),
     ("network", "degraded", 30, r"connection\s+failed|\b(?:timeout|timed\s+out|reset|econnreset)\b"),
@@ -95,6 +147,313 @@ def _runner_id(value: str) -> str:
 def _model_family(model: str) -> str:
     # Unified family detector in model_stack (evaluates leaf before provider prefix).
     return model_stack.detect_model_family(model)
+
+
+def detect_quota_exhausted(
+    text: str, *, include_rate_limit: bool = False, tail_lines: int = 40,
+) -> str | None:
+    """Detect quota, credit, billing, or usage-limit exhaustion in CLI output.
+
+    Ignores Markdown fenced code blocks (including fences whose opening scrolled off
+    the top of the captured screen), unified diff hunks and headerless diff context
+    runs, quoted code lines, and non-zero remaining-quota warnings (such as
+    ``weekly limit: only 3% left`` or ``3 % remains — upgrade your plan to continue``)
+    so active workers are never prematurely replaced. Returns the matched excerpt
+    (up to 180 chars) or ``None``.
+    """
+    clean = v1_driver.strip_ansi(text or "")
+    raw_lines = clean.splitlines()
+    if not raw_lines:
+        return None
+
+    total = len(raw_lines)
+    # Parse Markdown fenced code blocks using CommonMark fence-length matching
+    # (e.g. a 4-backtick fence can contain literal 3-backtick lines), and also detect
+    # top-clipped fences (either an unclosed bare fence with content above, or a strictly
+    # longer bare closer closing a shorter bare fence with content above).
+    skip_idx = [False] * total
+    fences: list[tuple[int, str, int, bool]] = []
+    for idx, raw_ln in enumerate(raw_lines):
+        m = _QUOTA_FENCE_OPEN_RE.match(raw_ln)
+        if m:
+            marker, rest = m.group(1), m.group(2)
+            fences.append((idx, marker[0], len(marker), not rest.strip()))
+
+    def _scan_fences(start_line: int) -> tuple[list[tuple[int, int]], tuple[int, str, int, bool] | None, int | None]:
+        spans: list[tuple[int, int]] = []
+        open_fence: tuple[int, str, int, bool] | None = None
+        longer_close: int | None = None
+        for f_idx, ch, flen, is_bare in fences:
+            if f_idx < start_line:
+                continue
+            if open_fence is None:
+                open_fence = (f_idx, ch, flen, is_bare)
+                continue
+            o_idx, o_ch, o_len, o_bare = open_fence
+            if ch == o_ch and flen >= o_len and is_bare:
+                if flen > o_len and longer_close is None and any(
+                    raw_lines[i].strip() for i in range(start_line, o_idx)
+                ):
+                    longer_close = f_idx
+                spans.append((o_idx, f_idx))
+                open_fence = None
+        return spans, open_fence, longer_close
+
+    scan_from = 0
+    while scan_from < total:
+        spans, open_fence, longer_close = _scan_fences(scan_from)
+        if longer_close is not None:
+            for i in range(scan_from, longer_close + 1):
+                skip_idx[i] = True
+            scan_from = longer_close + 1
+            continue
+        if (
+            open_fence is not None
+            and open_fence[3]
+            and any(raw_lines[i].strip() for i in range(scan_from, open_fence[0]))
+        ):
+            # Bare fence left unclosed at EOF with content above -> clipped top closing fence.
+            for i in range(scan_from, open_fence[0] + 1):
+                skip_idx[i] = True
+            scan_from = open_fence[0] + 1
+            continue
+        for s_start, s_end in spans:
+            for i in range(s_start, s_end + 1):
+                skip_idx[i] = True
+        if open_fence is not None:
+            for i in range(open_fence[0], total):
+                skip_idx[i] = True
+        break
+
+    # Mark unified diff hunks (with headers) AND contiguous headerless diff runs
+    # (contiguous lines starting with ' ', '+', '-', or '\ No newline' containing diff changes).
+    in_diff_hunk = False
+    for idx, raw_ln in enumerate(raw_lines):
+        if skip_idx[idx]:
+            in_diff_hunk = False
+            continue
+        if _QUOTA_DIFF_START_RE.match(raw_ln):
+            in_diff_hunk = True
+            skip_idx[idx] = True
+            continue
+        if in_diff_hunk:
+            if not raw_ln or _QUOTA_DIFF_LINE_RE.match(raw_ln):
+                skip_idx[idx] = True
+                continue
+            in_diff_hunk = False
+
+    _diff_real_minus_re = re.compile(r"^-(?:\S| {2,}|\t)")
+    idx = 0
+    while idx < total:
+        if skip_idx[idx] or not (
+            raw_lines[idx].startswith((" ", "+", "-", "\\ No newline"))
+        ):
+            idx += 1
+            continue
+        run_start = idx
+        has_plus = False
+        has_minus = False
+        has_real_minus = False
+        change_positions: list[int] = []
+        while idx < total and not skip_idx[idx] and (
+            not raw_lines[idx] or raw_lines[idx].startswith((" ", "+", "-", "\\ No newline"))
+        ):
+            ln = raw_lines[idx]
+            if _QUOTA_DIFF_CHANGE_RE.match(ln):
+                change_positions.append(idx)
+                if ln.startswith("+"):
+                    has_plus = True
+                elif ln.startswith("-"):
+                    has_minus = True
+                    if _diff_real_minus_re.match(ln):
+                        has_real_minus = True
+            idx += 1
+        if not change_positions:
+            continue
+        first_chg, last_chg = change_positions[0], change_positions[-1]
+        is_deletion_hunk = has_real_minus or len(change_positions) >= 2
+        for pos in range(run_start, idx):
+            ln = raw_lines[pos]
+            if not ln:
+                continue
+            if ln.startswith(("+", "-", "\\ No newline")):
+                skip_idx[pos] = True
+            elif has_plus or is_deletion_hunk or (has_minus and first_chg <= pos <= last_chg) or (
+                ln.startswith(" ") and not ln.startswith("  ")
+            ):
+                skip_idx[pos] = True
+
+    # Build annotated list of non-empty lines, then inspect only the last `tail_lines`
+    # so stale earlier errors cannot resurface while block/diff context stays exact.
+    annotated: list[tuple[str, bool, bool]] = []
+    for idx, raw_ln in enumerate(raw_lines):
+        stripped = raw_ln.strip()
+        if not stripped:
+            continue
+        is_block_skip = skip_idx[idx]
+        is_nonzero_warn = False if is_block_skip else bool(_QUOTA_WARNING_NONZERO_LEFT_RE.search(stripped))
+        annotated.append((stripped, is_block_skip, is_nonzero_warn))
+
+    window = annotated[-max(1, int(tail_lines)):]
+    if not window:
+        return None
+    patterns = (
+        (*QUOTA_EXHAUSTED_PATTERNS, _RATE_LIMIT_EXHAUSTION_RE)
+        if include_rate_limit
+        else QUOTA_EXHAUSTED_PATTERNS
+    )
+    hard_patterns = tuple(p for p in patterns if p.pattern != _QUOTA_UPGRADE_ONLY_RE.pattern)
+    for pos in range(len(window) - 1, -1, -1):
+        ln, skip_block, is_nonzero_warn = window[pos]
+        if skip_block or is_nonzero_warn:
+            continue
+        if _QUOTA_CODE_LINE_SKIP_RE.match(ln):
+            continue
+        if (
+            "re.compile(" in ln
+            or "QUOTA_EXHAUSTED_PATTERNS" in ln
+            or "_QUOTA_EXHAUSTED_PATTERN_TEXTS" in ln
+        ):
+            continue
+        prev_was_warn = pos > 0 and window[pos - 1][2]
+        active_patterns = hard_patterns if prev_was_warn else patterns
+        for pat in active_patterns:
+            if pat.search(ln):
+                return ln[:180]
+    return None
+
+
+def is_quota_exhausted(text: str, *, include_rate_limit: bool = False) -> bool:
+    """Return True when ``text`` indicates runner quota/credit exhaustion."""
+    return detect_quota_exhausted(text, include_rate_limit=include_rate_limit) is not None
+
+
+def is_model_capacity_error(text: str) -> bool:
+    """Return True when exhaustion is scoped to a single model rather than an account."""
+    clean = v1_driver.strip_ansi(text or "")
+    return bool(_MODEL_CAPACITY_RE.search(clean))
+
+
+_TIER_INDEX = {"high": 0, "mid": 1, "low": 2}
+
+
+def runner_tier(runner_id: str, profiles: dict[str, RunnerProfile] | None = None) -> str:
+    """Return the logical tier (``high``/``mid``/``low``) for a runner slot."""
+    rid = _runner_id(runner_id)
+    if profiles and rid in profiles and profiles[rid].tier:
+        return profiles[rid].tier
+    base, sep, _ = rid.partition(":")
+    if base in _BUILTINS:
+        return _BUILTINS[base][0]
+    try:
+        rule = model_stack.ModelStack().rules().get(model_stack.canonical_slot(base))
+        if rule is not None and rule.tier:
+            return rule.tier
+    except Exception:
+        pass
+    return "mid"
+
+
+def runner_quota_bucket(runner_id: str, profiles: dict[str, RunnerProfile] | None = None) -> str:
+    """Return the quota bucket identifier for a runner slot or explicit ``cli:model``."""
+    rid = _runner_id(runner_id)
+    if profiles and rid in profiles and profiles[rid].quota_bucket:
+        return profiles[rid].quota_bucket
+    base, sep, explicit_model = rid.partition(":")
+    if sep:
+        family = _model_family(explicit_model)
+        if base == "omp":
+            return _OMP_QUOTAS.get(family, "omp")
+        if base in _BUILTINS:
+            return _BUILTINS[base][3]
+        return base
+    if base in _BUILTINS:
+        return _BUILTINS[base][3]
+    try:
+        stack = model_stack.ModelStack()
+        canon = model_stack.canonical_slot(base)
+        rule = stack.rules().get(canon)
+        if rule is not None and rule.quota_bucket:
+            return rule.quota_bucket
+        executor = stack.runner_executor(rid)
+        if executor is not None:
+            cli, meta, _ = executor
+            return str(meta.get("quota_bucket") or cli)
+    except Exception:
+        pass
+    return base
+
+
+def rank_failover_candidates(
+    failed_runner: str,
+    candidates: list[str],
+    *,
+    tried_runners: set[str] | tuple[str, ...] = (),
+    tried_buckets: set[str] | tuple[str, ...] = (),
+    exclude_families: set[str] | tuple[str, ...] = (),
+    profiles: dict[str, RunnerProfile] | None = None,
+    family_fn: Any = None,
+    tier_fn: Any = None,
+    bucket_fn: Any = None,
+    allow_same_bucket_fallback: bool = True,
+    require_known_family: bool = False,
+) -> list[str]:
+    """Rank healthy replacement runners after quota exhaustion.
+
+    Priority:
+      1. Exclude ``failed_runner``, ``tried_runners``, and ``exclude_families`` (plus
+         unknown/mock families when ``require_known_family=True``).
+      2. Prefer runners in a **different quota bucket** than ``failed_runner`` and
+         ``tried_buckets`` (avoiding sibling slots that share the exhausted account).
+      3. Prefer the same tier (``high``/``mid``/``low``), then adjacent tiers.
+      4. Preserve the input candidate order (pool / empirical reliability order).
+    """
+    failed_id = _runner_id(failed_runner)
+    tried_set = {_runner_id(r) for r in tried_runners if r} | {failed_id}
+    get_bucket = bucket_fn or (lambda r: runner_quota_bucket(r, profiles))
+    get_tier = tier_fn or (lambda r: runner_tier(r, profiles))
+
+    def _default_family(r: str) -> str:
+        rid = _runner_id(r)
+        if profiles and rid in profiles:
+            return profiles[rid].model_family
+        base, sep, model = rid.partition(":")
+        if sep:
+            return _model_family(model)
+        if base in _BUILTINS:
+            return _BUILTINS[base][2]
+        return "unknown"
+
+    get_family = family_fn or _default_family
+    failed_bucket = get_bucket(failed_id)
+    exhausted_buckets = {b for b in tried_buckets if b}
+    if failed_bucket:
+        exhausted_buckets.add(failed_bucket)
+    excluded_fams = {f for f in exclude_families if f}
+    failed_tier_idx = _TIER_INDEX.get(get_tier(failed_id), 1)
+
+    scored: list[tuple[tuple[int, int, int], str]] = []
+    seen: set[str] = set()
+    for idx, raw in enumerate(candidates):
+        rid = _runner_id(raw)
+        if not rid or rid in tried_set or rid in seen:
+            continue
+        if rid == "mock" and failed_id != "mock":
+            continue
+        seen.add(rid)
+        fam = get_family(rid)
+        if require_known_family and fam in ("", "unknown", "mock"):
+            continue
+        if excluded_fams and fam in excluded_fams:
+            continue
+        bucket = get_bucket(rid)
+        same_bucket = 1 if (bucket and bucket in exhausted_buckets) else 0
+        if same_bucket and not allow_same_bucket_fallback:
+            continue
+        tier_dist = abs(_TIER_INDEX.get(get_tier(rid), 1) - failed_tier_idx)
+        scored.append(((same_bucket, tier_dist, idx), raw))
+    scored.sort(key=lambda item: item[0])
+    return [raw for _, raw in scored]
 
 
 def _output_bytes(value: bytes | str | None) -> bytes:
@@ -455,23 +814,32 @@ class ResourceManager:
             pass
         return health
 
-    def _fleet_usable(self, profile: RunnerProfile, fleet_nodes: list[FleetNode]) -> bool:
+    def usable_fleet_nodes(self, profile: RunnerProfile, fleet_nodes: list[FleetNode]) -> list[FleetNode]:
         if profile.id == "mock":
-            return any(node.online and node.is_local for node in fleet_nodes)
+            return [node for node in fleet_nodes if node.online and node.is_local]
+        usable: list[FleetNode] = []
+        now = time.time()
         for node in fleet_nodes:
             if not node.online or profile.binary not in node.available_clis:
                 continue
             if node.is_local:
-                if self.probe_runner_health(profile.id).is_usable():
-                    return True
-            else:
-                health = self.ledger.get_runner_health(profile.id, node.id)
-                if health is None or health.is_usable():
-                    return True
-                if health.retry_after > 0 and time.time() >= health.retry_after:
-                    # The next attempt can recheck this runner on the remote host.
-                    return True
-        return False
+                if self.probe_runner_health(profile.id).is_usable(now=now):
+                    usable.append(node)
+                continue
+            host_keys = list(dict.fromkeys([k for k in (node.id, node.host_alias) if k]))
+            node_ok = True
+            for host_key in host_keys:
+                health = self.ledger.get_runner_health(profile.id, host_key)
+                if health is not None and not health.is_usable(now=now):
+                    if not (health.retry_after > 0 and now >= health.retry_after):
+                        node_ok = False
+                        break
+            if node_ok:
+                usable.append(node)
+        return usable
+
+    def _fleet_usable(self, profile: RunnerProfile, fleet_nodes: list[FleetNode]) -> bool:
+        return bool(self.usable_fleet_nodes(profile, fleet_nodes))
 
     def healthy_runners(
         self,
@@ -497,6 +865,46 @@ class ResourceManager:
             if usable:
                 healthy.append(profile)
         return healthy
+
+    def select_failover_runner(
+        self,
+        failed_runner: str,
+        candidates: list[str] | None = None,
+        *,
+        tried_runners: set[str] | tuple[str, ...] = (),
+        tried_buckets: set[str] | tuple[str, ...] = (),
+        exclude_families: set[str] | tuple[str, ...] = (),
+        require_readonly: bool = False,
+        fleet_nodes: list[FleetNode] | None = None,
+        allow_same_bucket_fallback: bool = True,
+        require_known_family: bool = False,
+    ) -> RunnerProfile | None:
+        """Select the best healthy replacement runner after quota exhaustion."""
+        ids = (
+            [name for name in self._runner_ids() if name != "mock"]
+            if candidates is None
+            else list(candidates)
+        )
+        healthy = self.healthy_runners(
+            ids,
+            require_readonly=require_readonly,
+            exclude_families=set(exclude_families) if exclude_families else None,
+            fleet_nodes=fleet_nodes,
+        )
+        if not healthy:
+            return None
+        by_id = {p.id: p for p in healthy}
+        ranked = rank_failover_candidates(
+            failed_runner,
+            [p.id for p in healthy],
+            tried_runners=tried_runners,
+            tried_buckets=tried_buckets,
+            exclude_families=exclude_families,
+            profiles=by_id,
+            allow_same_bucket_fallback=allow_same_bucket_fallback,
+            require_known_family=require_known_family,
+        )
+        return by_id.get(ranked[0]) if ranked else None
 
     def select_heterogeneous_runner(
         self,

@@ -474,6 +474,22 @@ class WorkerViewFocusTests(unittest.TestCase):
         app_do.assert_not_called()
         self.assertEqual(cmds, [["hc", "kill", "t-w1"], ["hc", "rm", "t-w1"]])
 
+    def test_close_worker_window_hidden_returns_false_if_kill_fails_and_live(self) -> None:
+        state = {"view": "hidden", "caller_terminal": "t-caller"}
+        worker = {"tid": "t-w1", "pane_id": None, "tab_id": None}
+
+        def fake_run(cmd, **_kw):
+            return subprocess.CompletedProcess(cmd, 1, "", "kill refused")
+
+        with patch.object(v1_driver, "herdr_app_ls") as app_ls, \
+                patch.object(v1_driver, "hc_bin", return_value="hc"), \
+                patch.object(v1_driver, "run_cmd", side_effect=fake_run), \
+                patch.object(v1_driver, "_hc_terminal_confirmed_gone", return_value=False):
+            ok = v1_driver.close_worker_window_and_terminal(state, worker)
+
+        self.assertFalse(ok)
+        app_ls.assert_not_called()
+
     def test_close_worker_window_still_closes_pane_if_hidden_worker_has_pane_id(self) -> None:
         ls_data = _sample_ls(extra_caller_terminals=[{"terminal": "t-w1", "pane": "p-w1"}])
         app_calls: list[tuple[str, dict]] = []

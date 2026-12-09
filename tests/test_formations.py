@@ -42,7 +42,10 @@ class FakeExecutor:
         self.merges = []
         self.messages = []
         self.cleanup_calls = 0
+        self.cleaned_workers = []
+        self.on_spawn = None
         self.on_wait = None
+        self.on_send_fix = None
         self.on_verify = None
         self.on_audit = None
         self.navigator_reply = None
@@ -50,6 +53,10 @@ class FakeExecutor:
 
     def spawn_worker(self, task):
         self.spawns.append(task)
+        if self.on_spawn is not None:
+            result = self.on_spawn(task)
+            if result is not None:
+                return result
         return {"task": task, "round": 1, "subject_sha": ""}
 
     def wait_worker(self, handle):
@@ -70,6 +77,10 @@ class FakeExecutor:
 
     def send_fix(self, handle, round_idx, defects, feedback_text):
         self.messages.append(("driver", round_idx, feedback_text))
+        if self.on_send_fix is not None:
+            result = self.on_send_fix(handle, round_idx, defects, feedback_text)
+            if result is not None:
+                return result
         handle["round"] = round_idx
         return handle
 
@@ -108,6 +119,9 @@ class FakeExecutor:
 
     def read_checkpoint(self, path):
         return json.loads(Path(path).read_text(encoding="utf-8"))
+
+    def cleanup_worker(self, handle, *, prune_empty_worktree=False):
+        self.cleaned_workers.append((handle["task"].name, handle["task"].runner, prune_empty_worktree))
 
     def cleanup(self):
         self.cleanup_calls += 1
@@ -198,6 +212,11 @@ class FormationTests(unittest.TestCase):
         directory = tempfile.TemporaryDirectory(prefix="test-hflow-formations-")
         self.addCleanup(directory.cleanup)
         self.root = Path(directory.name).resolve()
+        hflow_home = self.root / "hflow-home"
+        hflow_home.mkdir()
+        env_patch = patch.dict(os.environ, {"HFLOW_HOME": str(hflow_home)})
+        env_patch.start()
+        self.addCleanup(env_patch.stop)
         self.repo = self.root / "repo"
         self.repo.mkdir()
         git(self.repo, "init", "-qb", "main")
@@ -793,6 +812,870 @@ class FormationTests(unittest.TestCase):
 
             decomp_plan = FormationOrchestrator(self.spec("decompose", dry_run=True), None).plan_preview()
             self.assertEqual(decomp_plan["runners"][:2], ["grok", "cursor-mid"])
+
+    def test_solo_quota_failover_preserves_workspace_and_emits_event(self):
+        self.executor.available_runners = ["cursor-mid", "cursor-sonnet", "grok", "codex"]
+
+        def on_wait(task, _round):
+            if task.runner == "cursor-mid":
+                (Path(task.work_dir) / "partial.txt").write_text("saved progress\n", encoding="utf-8")
+                return {
+                    "ok": False,
+                    "status": "QUOTA_EXHAUSTED",
+                    "error": "Cursor: You've reached your monthly usage limit",
+                }
+            self.assertEqual((Path(task.work_dir) / "partial.txt").read_text(encoding="utf-8"), "saved progress\n")
+            self.assertIn("Failover Handoff #1", task.description)
+            self.assertIn("cursor-mid", task.description)
+            return None
+
+        self.executor.on_wait = on_wait
+        err_buf = io.StringIO()
+        spec = self.spec("solo", runners=["cursor-mid"], qa_policy=QaPolicy(skip_audit=True))
+        with patch("sys.stderr", err_buf):
+            result = self.orchestrator(spec).execute()
+        self.assertTrue(result["ok"], result)
+        self.assertEqual(result["status"], "awaiting_closeout")
+        # Prefers different quota bucket (grok in same mid tier) over same-bucket cursor-sonnet.
+        self.assertEqual([task.runner for task in self.executor.spawns], ["cursor-mid", "grok"])
+        self.assertEqual(self.executor.spawns[0].work_dir, self.executor.spawns[1].work_dir)
+        self.assertEqual(self.executor.spawns[0].branch, self.executor.spawns[1].branch)
+        self.assertEqual(self.executor.cleaned_workers[0], ("feature", "cursor-mid", False))
+        # Both partial file from cursor-mid and final file from grok are present in snapshot.
+        self.assertEqual(git(self.repo, "show", f"{result['subject_sha']}:partial.txt"), "saved progress")
+        self.assertEqual(git(self.repo, "show", f"{result['subject_sha']}:feature.txt"), "feature:1")
+        failovers = self.events(result, "runner.failover")
+        self.assertEqual(len(failovers), 1)
+        payload = failovers[0].payload
+        self.assertEqual(payload["task_id"], "feature")
+        self.assertEqual(payload["from_runner"], "cursor-mid")
+        self.assertEqual(payload["to_runner"], "grok")
+        self.assertEqual(payload["from_bucket"], "cursor")
+        self.assertEqual(payload["to_bucket"], "xai-grok")
+        self.assertEqual(payload["from_attempt_id"], self.executor.spawns[0].attempt_id)
+        self.assertEqual(payload["to_attempt_id"], self.executor.spawns[1].attempt_id)
+        self.assertEqual(payload["reason"], "quota_exhausted")
+        self.assertEqual(payload["failover_round"], 1)
+        self.assertIn("monthly usage limit", payload["error_excerpt"])
+        self.assertIn("[hflow] 额度耗尽自动补位: task 'feature' (cursor-mid) -> (grok) (failover 1/2)", err_buf.getvalue())
+        health = self.ledger.get_runner_health("cursor-mid")
+        self.assertIsNotNone(health)
+        self.assertEqual(health.failure_domain, "quota_exhausted")
+        self.assertEqual(health.status, "blocked")
+
+    def test_model_capacity_error_does_not_exhaust_account_bucket(self):
+        orch = self.orchestrator(self.spec("solo"))
+        orch._record_quota_exhaustion("cursor-mid", "You have exhausted your capacity on this model.")
+        self.assertIn("cursor-mid", orch._exhausted_runners)
+        self.assertNotIn("cursor", orch._exhausted_buckets)
+
+        orch._record_quota_exhaustion("cursor-high", "You've reached your monthly usage limit")
+        self.assertIn("cursor-high", orch._exhausted_runners)
+        self.assertIn("cursor", orch._exhausted_buckets)
+
+    def test_decompose_shard_quota_failover_preserves_siblings_and_updates_board(self):
+        self.executor.available_runners = ["codex", "claude", "agy"]
+        subtasks = [
+            {"id": "a", "paths": ["a.txt"], "runner_hint": "codex", "required_checks": ["check a"]},
+            {"id": "b", "paths": ["b.txt"], "runner_hint": "claude", "required_checks": ["check b"]},
+            {"id": "c", "depends_on": ["a", "b"], "paths": ["c.txt"], "runner_hint": "codex"},
+        ]
+
+        def on_wait(task, _round):
+            if task.name == "a" and task.runner == "codex":
+                (Path(task.work_dir) / "a-partial.txt").write_text("from codex\n", encoding="utf-8")
+                return {
+                    "ok": False,
+                    "failure_domain": "quota_exhausted",
+                    "error": "openai.RateLimitError: insufficient_quota — You exceeded your current quota",
+                }
+            return None
+
+        self.executor.on_wait = on_wait
+        err_buf = io.StringIO()
+        with patch("sys.stderr", err_buf):
+            result = self.orchestrator(self.spec("decompose", subtasks=subtasks)).execute()
+        self.assertTrue(result["ok"], result)
+        self.assertEqual({t["id"]: t["status"] for t in result["tasks"]}, {
+            "a": "accepted", "b": "accepted", "c": "accepted",
+        })
+        # Sibling 'b' was untouched and spawned only once.
+        b_spawns = [t for t in self.executor.spawns if t.name == "b"]
+        self.assertEqual(len(b_spawns), 1)
+        self.assertEqual(b_spawns[0].runner, "claude")
+        # Shard 'a' failed over from codex to a healthy replacement on the exact same work_dir/branch.
+        a_spawns = [t for t in self.executor.spawns if t.name == "a"]
+        self.assertEqual(len(a_spawns), 2)
+        self.assertEqual(a_spawns[0].runner, "codex")
+        self.assertIn(a_spawns[1].runner, ("claude", "agy"))
+        self.assertEqual(a_spawns[0].work_dir, a_spawns[1].work_dir)
+        self.assertEqual(a_spawns[0].branch, a_spawns[1].branch)
+        # Wave 2 shard 'c' hinted 'codex', which was already exhausted, so start() substituted immediately.
+        c_spawns = [t for t in self.executor.spawns if t.name == "c"]
+        self.assertEqual(len(c_spawns), 1)
+        self.assertNotEqual(c_spawns[0].runner, "codex")
+        # Board task 'a' updated active_attempt_id to the replacement attempt before acceptance.
+        a_running = [
+            e.payload.get("active_attempt_id")
+            for e in self.events(result, "board.updated")
+            if e.task_id == "a" and e.payload.get("status") == "running"
+        ]
+        self.assertEqual(a_running, [a_spawns[0].attempt_id, a_spawns[1].attempt_id])
+        failovers = self.events(result, "runner.failover")
+        self.assertEqual(len(failovers), 1)
+        self.assertEqual(failovers[0].payload["task_id"], "a")
+        self.assertEqual(failovers[0].payload["from_runner"], "codex")
+        self.assertEqual(failovers[0].payload["to_runner"], a_spawns[1].runner)
+        self.assertEqual(git(result["work_dir"], "show", "HEAD:a-partial.txt"), "from codex")
+        self.assertEqual(git(result["work_dir"], "show", "HEAD:c.txt"), "c:1")
+
+    def test_race_candidate_cross_family_quota_failover(self):
+        self.executor.available_runners = ["codex", "claude", "agy"]
+
+        def on_wait(task, _round):
+            if task.name == "candidate-1" and task.runner == "codex":
+                return {"returncode": 1, "error": "APIError: credit balance is too low"}
+            return None
+
+        self.executor.on_wait = on_wait
+        spec = self.spec(
+            "race",
+            runners=["codex", "claude"],
+            hypotheses=[{"description": "hyp-1"}, {"description": "hyp-2"}],
+        )
+        err_buf = io.StringIO()
+        with patch("sys.stderr", err_buf):
+            result = self.orchestrator(spec).execute()
+        self.assertTrue(result["ok"], result)
+        self.assertEqual(result["rank"], "Best")
+        c1_spawns = [t for t in self.executor.spawns if t.name == "candidate-1"]
+        self.assertEqual([t.runner for t in c1_spawns], ["codex", "agy"])
+        self.assertEqual(c1_spawns[0].work_dir, c1_spawns[1].work_dir)
+        self.assertEqual(c1_spawns[0].branch, c1_spawns[1].branch)
+        self.assertEqual(c1_spawns[0].hypothesis, c1_spawns[1].hypothesis)
+        by_name = {c["name"]: c for c in result["candidates"]}
+        self.assertEqual(by_name["candidate-1"]["runner"], "agy")
+        self.assertEqual(by_name["candidate-1"]["attempt_id"], c1_spawns[1].attempt_id)
+        self.assertEqual(by_name["candidate-2"]["runner"], "claude")
+        failovers = self.events(result, "runner.failover")
+        self.assertEqual(len(failovers), 1)
+        self.assertEqual((failovers[0].payload["from_runner"], failovers[0].payload["to_runner"]), ("codex", "agy"))
+        # Cross-family audits should skip exhausted codex and audit agy with claude, claude with agy.
+        self.assertEqual([review[1] for review in self.executor.audits], ["claude", "agy"])
+
+    def test_relay_quota_failover_reuses_workspace_and_carries_runner_to_next_turn(self):
+        self.executor.available_runners = ["codex", "claude", "agy"]
+        seen_turns = []
+
+        def on_wait(task, _round):
+            seen_turns.append((task.name, task.runner))
+            if task.runner == "codex":
+                return {"ok": False, "status": "QUOTA_EXHAUSTED", "error": "You've hit your usage limit"}
+            if task.name == "relay-1":
+                return {"returncode": 0, "done": False, "remaining": ["finish-turn-2"]}
+            return {"returncode": 0, "done": True, "completed": ["finish-turn-2"]}
+
+        self.executor.on_wait = on_wait
+        err_buf = io.StringIO()
+        with patch("sys.stderr", err_buf):
+            result = self.orchestrator(self.spec("relay", runners=["codex"], max_relays=2)).execute()
+        self.assertTrue(result["ok"], result)
+        self.assertEqual(result["status"], "awaiting_closeout")
+        self.assertEqual(seen_turns, [("relay-1", "codex"), ("relay-1", "claude"), ("relay-2", "claude")])
+        relay1_spawns = [t for t in self.executor.spawns if t.name == "relay-1"]
+        self.assertEqual(relay1_spawns[0].work_dir, relay1_spawns[1].work_dir)
+        self.assertEqual(relay1_spawns[0].branch, relay1_spawns[1].branch)
+        self.assertEqual(len(self.events(result, "runner.failover")), 1)
+
+    def test_pair_driver_quota_failover_on_turn_and_spawn(self):
+        self.executor.available_runners = ["codex", "claude", "agy"]
+        observed_claims = []
+
+        def on_wait(task, _round):
+            claims = self.ledger.list_active_claims(task.run_id)
+            observed_claims.append((task.runner, [c.attempt_id for c in claims], task.attempt_id))
+            if task.runner == "codex":
+                (Path(task.work_dir) / "driver-wip.txt").write_text("wip\n", encoding="utf-8")
+                return {"ok": False, "status": "QUOTA_EXHAUSTED", "error": "You've hit your usage limit"}
+            return None
+
+        self.executor.on_wait = on_wait
+        self.executor.navigator_reply = lambda handle: {
+            "decision": "pass", "passed": True, "subject_sha": handle["subject_sha"], "defects": [],
+        }
+        err_buf = io.StringIO()
+        with patch("sys.stderr", err_buf):
+            result = self.orchestrator(self.spec("pair", runners=["codex"], max_pair_cycles=3)).execute()
+        self.assertTrue(result["ok"], result)
+        self.assertEqual(result["status"], "awaiting_closeout")
+        self.assertEqual(result["pair_turns"], 1)
+        driver_spawns = [t for t in self.executor.spawns if t.role == "driver"]
+        nav_spawns = [t for t in self.executor.spawns if t.role == "navigator"]
+        # Navigator is claude (claude family); replacement Driver must be agy (gemini), NOT claude.
+        self.assertEqual([t.runner for t in nav_spawns], ["claude"])
+        self.assertEqual([t.runner for t in driver_spawns], ["codex", "agy"])
+        self.assertEqual(driver_spawns[0].work_dir, driver_spawns[1].work_dir)
+        self.assertEqual(driver_spawns[0].branch, driver_spawns[1].branch)
+        # Active write claim was cleanly released and re-acquired by replacement Driver attempt.
+        for runner, claim_ids, att_id in observed_claims:
+            self.assertEqual(claim_ids, [att_id], f"wrong claim for {runner}")
+        self.assertEqual(self.ledger.list_active_claims(result["run_id"]), [])
+        self.assertEqual(git(self.repo, "show", f"{result['subject_sha']}:driver-wip.txt"), "wip")
+        failovers = self.events(result, "runner.failover")
+        self.assertEqual(len(failovers), 1)
+        self.assertEqual((failovers[0].payload["from_runner"], failovers[0].payload["to_runner"]), ("codex", "agy"))
+
+        # Also verify failover when Driver exhausts quota during initial spawn_worker.
+        self.executor.spawns.clear()
+        self.executor.on_wait = None
+        self.executor.on_spawn = lambda task: (
+            (_ for _ in ()).throw(RuntimeError("5-hour limit reached — upgrade your plan to continue"))
+            if task.role == "driver" and task.runner == "codex"
+            else None
+        )
+        with patch("sys.stderr", io.StringIO()):
+            result2 = self.orchestrator(self.spec("pair", runners=["codex"], max_pair_cycles=2)).execute()
+        self.assertTrue(result2["ok"], result2)
+        self.assertEqual([t.runner for t in self.executor.spawns if t.role == "driver"], ["codex", "agy"])
+        self.assertEqual(len(self.events(result2, "runner.failover")), 1)
+
+    def test_audit_readonly_auditor_quota_failover(self):
+        self.executor.available_runners = ["codex", "claude", "agy"]
+
+        def on_audit(_work_dir, runner, _sha):
+            if runner == "claude":
+                return {
+                    "passed": False,
+                    "decision": "inconclusive",
+                    "failure_domain": "quota_exhausted",
+                    "summary": "Claude usage limit reached. Resets at 18:00.",
+                }
+            return {"passed": True, "decision": "pass", "summary": "Verified by agy"}
+
+        self.executor.on_audit = on_audit
+        err_buf = io.StringIO()
+        with patch("sys.stderr", err_buf):
+            result = self.orchestrator(self.spec("audit", runners=["codex"])).execute()
+        self.assertTrue(result["ok"], result)
+        self.assertTrue(result["passed"])
+        self.assertEqual(result["audit"]["auditor_runner"], "agy")
+        self.assertEqual(result["audit"]["model_family"], "gemini")
+        self.assertEqual([a[1] for a in self.executor.audits], ["claude", "agy"])
+        failovers = self.events(result, "runner.failover")
+        self.assertEqual(len(failovers), 1)
+        self.assertEqual(failovers[0].payload["from_runner"], "claude")
+        self.assertEqual(failovers[0].payload["to_runner"], "agy")
+        self.assertEqual(failovers[0].payload["reason"], "quota_exhausted")
+
+    def test_qa_fix_round_quota_failover(self):
+        self.executor.available_runners = ["codex", "claude", "agy"]
+        verify_calls = {"count": 0}
+        codex_waits = {"count": 0}
+
+        def on_verify(_cmd, work_dir, _sha):
+            verify_calls["count"] += 1
+            if (Path(work_dir) / "fixed.txt").is_file():
+                return VerifyResult("fake", "check", "", "pass", exit_code=0)
+            return VerifyResult("fake", "check", "", "fail", exit_code=1, output_tail="AssertionError: missing fixed.txt")
+
+        def on_wait(task, _round_idx):
+            if task.runner == "codex":
+                codex_waits["count"] += 1
+                if codex_waits["count"] >= 2:
+                    return {
+                        "ok": False,
+                        "status": "QUOTA_EXHAUSTED",
+                        "error": "You exceeded your current quota",
+                    }
+                return None
+            if task.runner == "claude":
+                (Path(task.work_dir) / "fixed.txt").write_text("fixed by claude\n", encoding="utf-8")
+                git(task.work_dir, "add", "--", "fixed.txt")
+                git(task.work_dir, "commit", "-qm", "fix by claude")
+                return {"returncode": 0, "summary": "fixed"}
+            return None
+
+        self.executor.on_verify = on_verify
+        self.executor.on_wait = on_wait
+        err_buf = io.StringIO()
+        spec = self.spec(
+            "solo",
+            runners=["codex"],
+            qa_policy=QaPolicy(skip_audit=False, max_fix_rounds=3),
+        )
+        with patch("sys.stderr", err_buf):
+            result = self.orchestrator(spec).execute()
+        self.assertTrue(result["ok"], result)
+        self.assertEqual(result["status"], "awaiting_closeout")
+        self.assertGreaterEqual(verify_calls["count"], 2)
+        self.assertEqual([t.runner for t in self.executor.spawns], ["codex", "claude"])
+        self.assertEqual(self.executor.spawns[0].work_dir, self.executor.spawns[1].work_dir)
+        self.assertEqual(self.executor.spawns[0].branch, self.executor.spawns[1].branch)
+        self.assertEqual(git(self.repo, "show", f"{result['subject_sha']}:fixed.txt"), "fixed by claude")
+        # Post-fix QA audit must skip exhausted codex and pick cross-family agy.
+        self.assertEqual([a[1] for a in self.executor.audits], ["agy"])
+        failovers = self.events(result, "runner.failover")
+        self.assertEqual(len(failovers), 1)
+        self.assertEqual((failovers[0].payload["from_runner"], failovers[0].payload["to_runner"]), ("codex", "claude"))
+
+        # Also verify QA fix failover when send_fix itself raises a quota exhaustion RuntimeError.
+        self.executor.spawns.clear()
+        self.executor.audits.clear()
+        codex_waits["count"] = 0
+
+        def failing_send_fix(handle, _round_idx, _defects, _feedback):
+            if handle["task"].runner == "codex":
+                raise RuntimeError("Error 402 Payment Required: insufficient credits")
+            return None
+
+        self.executor.on_send_fix = failing_send_fix
+        with patch("sys.stderr", io.StringIO()):
+            result2 = self.orchestrator(spec).execute()
+        self.assertTrue(result2["ok"], result2)
+        self.assertEqual([t.runner for t in self.executor.spawns], ["codex", "claude"])
+        self.assertEqual(len(self.events(result2, "runner.failover")), 1)
+
+    def test_race_concurrent_dual_failover_and_family_diversity_guard(self):
+        self.executor.available_runners = ["codex", "claude", "agy", "grok"]
+        barrier = threading.Barrier(2)
+
+        def on_wait(task, _round):
+            if task.runner in ("codex", "claude"):
+                barrier.wait(3)
+                return {"ok": False, "status": "QUOTA_EXHAUSTED", "error": "You've hit your usage limit"}
+            return None
+
+        self.executor.on_wait = on_wait
+        spec = self.spec("race", runners=["codex", "claude"])
+        with patch("sys.stderr", io.StringIO()):
+            result = self.orchestrator(spec).execute()
+        self.assertTrue(result["ok"], result)
+        final_runners = {c["runner"] for c in result["candidates"]}
+        self.assertEqual(final_runners, {"agy", "grok"})
+        self.assertEqual(len(self.events(result, "runner.failover")), 2)
+
+        # Without allow_same_family_race, codex cannot steal claude's family from claude:sonnet.
+        self.executor.spawns.clear()
+        self.executor.audits.clear()
+        self.executor.available_runners = ["codex", "claude", "claude:sonnet"]
+        self.executor.on_wait = lambda task, _round: (
+            {"ok": False, "status": "QUOTA_EXHAUSTED", "error": "credit balance is too low"}
+            if task.runner == "codex"
+            else None
+        )
+        with patch("sys.stderr", io.StringIO()):
+            strict_res = self.orchestrator(self.spec("race", runners=["codex", "claude"])).execute()
+        c1_strict = [t.runner for t in self.executor.spawns if t.name == "candidate-1"]
+        self.assertEqual(c1_strict, ["codex"])
+        self.assertEqual(self.events(strict_res, "runner.failover"), [])
+
+        # With allow_same_family_race=True, codex can fail over to claude:sonnet.
+        self.executor.spawns.clear()
+        self.executor.audits.clear()
+        with patch("sys.stderr", io.StringIO()):
+            relaxed_res = self.orchestrator(
+                self.spec("race", runners=["codex", "claude"], allow_same_family_race=True)
+            ).execute()
+        c1_relaxed = [t.runner for t in self.executor.spawns if t.name == "candidate-1"]
+        self.assertEqual(c1_relaxed, ["codex", "claude:sonnet"])
+        self.assertEqual(len(self.events(relaxed_res, "runner.failover")), 1)
+
+    def test_shared_decompose_quota_failover_updates_replacement_sha(self):
+        self.executor.available_runners = ["codex", "claude", "agy"]
+        self.executor.commit_results = False
+
+        def on_wait(task, _round):
+            if task.name == "a" and task.runner == "codex":
+                return {"ok": False, "status": "QUOTA_EXHAUSTED", "error": "credit balance is too low"}
+            return None
+
+        self.executor.on_wait = on_wait
+        subtasks = [
+            {"id": "a", "paths": ["a.txt"], "runner_hint": "codex", "required_checks": ["check a"]},
+            {"id": "b", "paths": ["b.txt"], "runner_hint": "claude", "required_checks": ["check b"]},
+        ]
+        with patch("sys.stderr", io.StringIO()):
+            result = self.orchestrator(self.spec("decompose", isolation="shared", subtasks=subtasks)).execute()
+        self.assertTrue(result["ok"], result)
+        self.assertEqual({t["accepted_sha"] for t in result["tasks"]}, {result["subject_sha"]})
+        self.assertEqual(len(self.events(result, "runner.failover")), 1)
+
+    def test_max_quota_failovers_cap_stops_further_replacements(self):
+        self.executor.available_runners = ["codex", "claude", "agy", "grok"]
+        self.executor.on_wait = lambda task, _round: {
+            "ok": False,
+            "status": "QUOTA_EXHAUSTED",
+            "error": f"{task.runner}: You've hit your usage limit",
+        }
+        spec = self.spec(
+            "solo",
+            runners=["codex"],
+            qa_policy=QaPolicy(skip_audit=True, enable_quota_failover=True, max_quota_failovers=1),
+        )
+        with patch("sys.stderr", io.StringIO()):
+            result = self.orchestrator(spec).execute()
+        self.assertFalse(result["ok"])
+        self.assertEqual([t.runner for t in self.executor.spawns], ["codex", "claude"])
+        failovers = self.events(result, "runner.failover")
+        self.assertEqual(len(failovers), 1)
+        self.assertEqual(failovers[0].payload["failover_round"], 1)
+
+    def test_enable_quota_failover_false_opts_out(self):
+        self.executor.available_runners = ["codex", "claude", "agy"]
+        self.executor.on_wait = lambda task, _round: {
+            "ok": False,
+            "status": "QUOTA_EXHAUSTED",
+            "error": "APIError: credit balance is too low",
+        }
+        spec = self.spec(
+            "solo",
+            runners=["codex"],
+            qa_policy=QaPolicy(skip_audit=True, enable_quota_failover=False, max_quota_failovers=3),
+        )
+        err_buf = io.StringIO()
+        with patch("sys.stderr", err_buf):
+            result = self.orchestrator(spec).execute()
+        self.assertFalse(result["ok"])
+        self.assertEqual([t.runner for t in self.executor.spawns], ["codex"])
+        self.assertEqual(self.events(result, "runner.failover"), [])
+        self.assertEqual(err_buf.getvalue(), "")
+
+        # Audit also respects enable_quota_failover=False.
+        self.executor.audits.clear()
+        self.executor.on_audit = lambda _dir, _runner, _sha: {
+            "passed": False,
+            "decision": "inconclusive",
+            "failure_domain": "quota_exhausted",
+            "summary": "RESOURCE_EXHAUSTED: daily quota exhausted",
+        }
+        audit_spec = self.spec(
+            "audit",
+            runners=["codex"],
+            qa_policy=QaPolicy(enable_quota_failover=False, max_quota_failovers=3),
+        )
+        with patch("sys.stderr", io.StringIO()):
+            audit_result = self.orchestrator(audit_spec).execute()
+        self.assertFalse(audit_result["ok"])
+        self.assertEqual([a[1] for a in self.executor.audits], ["claude"])
+        self.assertEqual(self.events(audit_result, "runner.failover"), [])
+
+    def test_pick_failover_runner_probes_real_resource_health_when_not_mocked(self):
+        class LiveExecutor:
+            pass
+
+        orch = self.orchestrator(self.spec("solo"), executor=LiveExecutor())
+        probed = []
+
+        def fake_probe(runner_id, *, force=False):
+            probed.append(runner_id)
+            from hflow.contracts import RunnerHealth
+            if runner_id == "claude":
+                return RunnerHealth("claude", status="blocked", failure_domain="auth")
+            return RunnerHealth(runner_id, status="healthy")
+
+        with patch.object(orch.resources, "probe_runner_health", side_effect=fake_probe):
+            picked = orch._pick_failover_runner(
+                "codex",
+                ["codex", "claude", "agy"],
+                tried_runners={"codex"},
+                tried_buckets={"openai"},
+            )
+        self.assertEqual(picked, "agy")
+        self.assertEqual(probed, ["claude", "agy"])
+
+    def test_failover_redacts_sensitive_quota_excerpt_in_event_and_handoff(self):
+        self.executor.available_runners = ["codex", "claude"]
+        raw_error = "Account billing@example.com exceeded your current quota at /Users/dev/private/repo"
+        self.executor.on_wait = lambda task, _round: (
+            {"ok": False, "status": "QUOTA_EXHAUSTED", "error": raw_error}
+            if task.runner == "codex"
+            else None
+        )
+        spec = self.spec("solo", runners=["codex"], qa_policy=QaPolicy(skip_audit=True))
+        with patch("sys.stderr", io.StringIO()):
+            result = self.orchestrator(spec).execute()
+        self.assertTrue(result["ok"], result)
+        failovers = self.events(result, "runner.failover")
+        self.assertEqual(len(failovers), 1)
+        excerpt = failovers[0].payload["error_excerpt"]
+        self.assertNotIn("billing@example.com", excerpt)
+        self.assertNotIn("/Users/dev/private", excerpt)
+        self.assertIn("<REDACTED_EMAIL>", excerpt)
+        replacement_desc = self.executor.spawns[1].description
+        self.assertNotIn("billing@example.com", replacement_desc)
+        self.assertNotIn("/Users/dev/private", replacement_desc)
+        self.assertIn("<REDACTED_EMAIL>", replacement_desc)
+
+    def test_worker_teardown_runs_before_claim_release_and_aborts_failover_on_failure(self):
+        self.executor.available_runners = ["codex", "claude"]
+        order: list[str] = []
+
+        self.executor.on_wait = lambda task, _round: (
+            {"ok": False, "status": "QUOTA_EXHAUSTED", "error": "You've hit your usage limit"}
+            if task.runner == "codex"
+            else None
+        )
+
+        # 1. Verify teardown succeeds strictly BEFORE claim release on healthy failover.
+        orig_release = self.ledger.release_claim
+
+        def tracked_release(claim_id):
+            order.append("release")
+            return orig_release(claim_id)
+
+        def ok_cleanup(_handle, prune_empty_worktree=False):
+            order.append("cleanup")
+            return {"ok": True, "errors": []}
+
+        self.executor.cleanup_worker = ok_cleanup
+        with patch.object(self.ledger, "release_claim", side_effect=tracked_release), patch("sys.stderr", io.StringIO()):
+            res_ok = self.orchestrator(self.spec("solo", runners=["codex"], qa_policy=QaPolicy(skip_audit=True))).execute()
+        self.assertTrue(res_ok["ok"], res_ok)
+        self.assertEqual(order[:2], ["cleanup", "release"])
+
+        # 2. When cleanup_worker fails, claim stays held and replacement MUST NOT spawn.
+        self.executor.spawns.clear()
+        self.executor.cleanup_worker = lambda _handle, prune_empty_worktree=False: {"ok": False, "errors": ["kill failed"]}
+        with patch("sys.stderr", io.StringIO()):
+            res_fail = self.orchestrator(self.spec("solo", runners=["codex"], qa_policy=QaPolicy(skip_audit=True))).execute()
+        self.assertFalse(res_fail["ok"])
+        self.assertEqual([t.runner for t in self.executor.spawns], ["codex"])
+        self.assertEqual(self.events(res_fail, "runner.failover"), [])
+        self.assertEqual(len(self.ledger.list_active_claims(res_fail["run_id"])), 1)
+
+    def test_strict_cross_family_failover_rejects_unknown_family_runners(self):
+        unknown_profile = RunnerProfile("mystery-cli", "mock", "", "", "unknown", supports_readonly=True)
+        # Strict race: codex exhausts, only unknown-family runner remains -> MUST NOT replace.
+        self.executor.available_runners = [
+            RunnerProfile("codex", "codex", "", "", "openai", supports_readonly=True),
+            RunnerProfile("claude", "claude", "", "", "claude", supports_readonly=True),
+            unknown_profile,
+        ]
+        self.executor.on_wait = lambda task, _round: (
+            {"ok": False, "status": "QUOTA_EXHAUSTED", "error": "credit balance is too low"}
+            if task.runner == "codex"
+            else None
+        )
+        with patch("sys.stderr", io.StringIO()):
+            race_res = self.orchestrator(self.spec("race", runners=["codex", "claude"])).execute()
+        self.assertEqual([t.runner for t in self.executor.spawns if t.name == "candidate-1"], ["codex"])
+        self.assertEqual(self.events(race_res, "runner.failover"), [])
+
+        # Strict audit: claude auditor exhausts, only unknown-family reviewer remains -> MUST NOT replace.
+        self.executor.audits.clear()
+        self.executor.on_audit = lambda _dir, runner, _sha: (
+            {"passed": False, "decision": "inconclusive", "failure_domain": "quota_exhausted", "summary": "quota exhausted"}
+            if runner == "claude"
+            else {"passed": True, "decision": "pass"}
+        )
+        with patch("sys.stderr", io.StringIO()):
+            audit_res = self.orchestrator(self.spec("audit", runners=["codex"])).execute()
+        self.assertFalse(audit_res["passed"])
+        self.assertEqual([a[1] for a in self.executor.audits], ["claude"])
+        self.assertEqual(self.events(audit_res, "runner.failover"), [])
+
+    def test_qa_fix_respects_zero_max_quota_failovers_cap(self):
+        self.executor.available_runners = ["codex", "claude", "agy"]
+        codex_waits = {"count": 0}
+        self.executor.on_verify = lambda *_a: VerifyResult("fake", "check", "", "fail", exit_code=1, output_tail="err")
+
+        def on_wait(task, _round):
+            if task.runner == "codex":
+                codex_waits["count"] += 1
+                if codex_waits["count"] >= 2:
+                    return {"ok": False, "status": "QUOTA_EXHAUSTED", "error": "You exceeded your current quota"}
+            return None
+
+        self.executor.on_wait = on_wait
+        spec = self.spec(
+            "solo",
+            runners=["codex"],
+            qa_policy=QaPolicy(skip_audit=True, max_fix_rounds=3, enable_quota_failover=True, max_quota_failovers=0),
+        )
+        with patch("sys.stderr", io.StringIO()):
+            result = self.orchestrator(spec).execute()
+        self.assertFalse(result["ok"])
+        self.assertEqual([t.runner for t in self.executor.spawns], ["codex"])
+        self.assertEqual(self.events(result, "runner.failover"), [])
+
+    def test_pair_navigator_failover_cap_persists_across_turns_and_unspawned_timeout_releases_claim(self):
+        # 1. Navigator exhausts on turn 1 (claude -> agy, cap=1), then agy exhausts on turn 2 -> NO 2nd failover.
+        self.executor.available_runners = ["codex", "claude", "agy", "grok"]
+        self.executor.supports_persistent_navigator = False
+        turn_idx = {"n": 0}
+
+        def on_audit(_dir, runner, _sha):
+            if runner == "claude":
+                return {
+                    "passed": False,
+                    "decision": "inconclusive",
+                    "failure_domain": "quota_exhausted",
+                    "summary": "Claude usage limit reached",
+                }
+            if runner == "agy":
+                turn_idx["n"] += 1
+                if turn_idx["n"] == 1:
+                    return {"passed": False, "decision": "fail", "summary": "Fix defect 1", "defects": ["d1"]}
+                return {
+                    "passed": False,
+                    "decision": "inconclusive",
+                    "failure_domain": "quota_exhausted",
+                    "summary": "RESOURCE_EXHAUSTED: daily quota exhausted",
+                }
+            return {"passed": True, "decision": "pass"}
+
+        self.executor.on_audit = on_audit
+        spec = self.spec(
+            "pair",
+            runners=["codex"],
+            max_pair_cycles=3,
+            qa_policy=QaPolicy(enable_quota_failover=True, max_quota_failovers=1),
+        )
+        with patch("sys.stderr", io.StringIO()):
+            res = self.orchestrator(spec).execute()
+        self.assertFalse(res["ok"])
+        # Turn 1 failed over claude -> agy (1/1); turns 2+ must NOT perform a 2nd failover to grok.
+        self.assertEqual(self.executor.audits[0][1], "claude")
+        self.assertTrue(all(a[1] == "agy" for a in self.executor.audits[1:]))
+        self.assertNotIn("grok", [a[1] for a in self.executor.audits])
+        self.assertEqual(len(self.events(res, "runner.failover")), 1)
+        self.assertEqual(self.ledger.list_active_claims(res["run_id"]), [])
+
+        # 2. Pair Driver teardown failure keeps old claim active and aborts replacement.
+        self.executor.spawns.clear()
+        self.executor.audits.clear()
+        self.executor.on_audit = None
+        self.executor.on_wait = lambda task, _round: (
+            {"ok": False, "status": "QUOTA_EXHAUSTED", "error": "You've hit your usage limit"}
+            if task.role == "driver" and task.runner == "codex"
+            else None
+        )
+        self.executor.cleanup_worker = lambda _handle, prune_empty_worktree=False: {"ok": False, "errors": ["busy"]}
+        with patch("sys.stderr", io.StringIO()):
+            res_td = self.orchestrator(self.spec("pair", runners=["codex"], max_pair_cycles=2)).execute()
+        self.assertFalse(res_td["ok"])
+        self.assertEqual([t.runner for t in self.executor.spawns if t.role == "driver"], ["codex"])
+        self.assertEqual(self.events(res_td, "runner.failover"), [])
+        self.assertEqual(len(self.ledger.list_active_claims(res_td["run_id"])), 1)
+        self.executor.cleanup_worker = None
+
+        # 3. Pair timeout arriving right after replacement claim acquisition (before replacement spawn)
+        #    MUST release the newly acquired replacement claim instead of leaking it until lease expiry.
+        self.executor.spawns.clear()
+        self.executor.audits.clear()
+        orig_acquire = self.ledger.acquire_claim
+        claim_calls = {"n": 0}
+
+        def acquire_then_expire(claim_obj):
+            claim_calls["n"] += 1
+            acquired = orig_acquire(claim_obj)
+            if claim_calls["n"] == 2:
+                time.sleep(0.25)
+            return acquired
+
+        timeout_spec = self.spec("pair", runners=["codex"], pair_timeout_secs=0.15, max_pair_cycles=2)
+        with patch.object(self.ledger, "acquire_claim", side_effect=acquire_then_expire), patch("sys.stderr", io.StringIO()):
+            res_to = self.orchestrator(timeout_spec).execute()
+        self.assertEqual(claim_calls["n"], 2)
+        self.assertEqual(res_to["detail"], "pair_timeout")
+        self.assertEqual([t.runner for t in self.executor.spawns if t.role == "driver"], ["codex"])
+        self.assertEqual(self.ledger.list_active_claims(res_to["run_id"]), [])
+
+    def test_substantive_failing_audit_quoting_quota_text_is_not_treated_as_quota_exhaustion(self):
+        self.executor.available_runners = ["codex", "claude", "agy"]
+        self.executor.on_audit = lambda _dir, _runner, _sha: {
+            "passed": False,
+            "decision": "fail",
+            "summary": "Audit failed: quota detector missed insufficient_quota",
+            "defects": ["You exceeded your current quota was mishandled"],
+        }
+        with patch("sys.stderr", io.StringIO()):
+            result = self.orchestrator(self.spec("audit", runners=["codex"])).execute()
+        self.assertFalse(result["passed"])
+        self.assertEqual(result["audit"]["decision"], "fail")
+        self.assertEqual([a[1] for a in self.executor.audits], ["claude"])
+        self.assertEqual(self.events(result, "runner.failover"), [])
+
+    def test_failover_redacts_quoted_json_api_key_in_event_and_handoff(self):
+        self.executor.available_runners = ["codex", "claude"]
+        raw_error = '{"api_key": "demo_secret_887766", "error": "insufficient_quota"}'
+        self.executor.on_wait = lambda task, _round: (
+            {"ok": False, "status": "QUOTA_EXHAUSTED", "error": raw_error}
+            if task.runner == "codex"
+            else None
+        )
+        spec = self.spec("solo", runners=["codex"], qa_policy=QaPolicy(skip_audit=True))
+        with patch("sys.stderr", io.StringIO()):
+            result = self.orchestrator(spec).execute()
+        self.assertTrue(result["ok"], result)
+        excerpt = self.events(result, "runner.failover")[0].payload["error_excerpt"]
+        self.assertNotIn("demo_secret_887766", excerpt)
+        self.assertIn("<REDACTED_SECRET>", excerpt)
+        self.assertNotIn("demo_secret_887766", self.executor.spawns[1].description)
+
+    def test_pair_qa_repair_rejects_mock_and_navigator_family(self):
+        self.executor.available_runners = ["codex", "claude", "mock"]
+        verify_calls = {"n": 0}
+        codex_waits = {"n": 0}
+
+        def on_verify(*_args):
+            verify_calls["n"] += 1
+            if verify_calls["n"] == 1:
+                return VerifyResult("fake", "check", "", "pass", exit_code=0)
+            return VerifyResult("fake", "check", "", "fail", exit_code=1, output_tail="post-consensus QA failure")
+
+        def on_wait(task, _round):
+            if task.role == "driver" and task.runner == "codex":
+                codex_waits["n"] += 1
+                if codex_waits["n"] >= 2:
+                    return {"ok": False, "status": "QUOTA_EXHAUSTED", "error": "You exceeded your current quota"}
+            return None
+
+        self.executor.on_verify = on_verify
+        self.executor.on_wait = on_wait
+        self.executor.navigator_reply = lambda handle: {
+            "decision": "pass", "passed": True, "subject_sha": handle["subject_sha"], "defects": [],
+        }
+        spec = self.spec(
+            "pair",
+            runners=["codex"],
+            max_pair_cycles=2,
+            qa_policy=QaPolicy(skip_audit=True, max_fix_rounds=2),
+        )
+        with patch("sys.stderr", io.StringIO()):
+            res = self.orchestrator(spec).execute()
+        self.assertFalse(res["ok"])
+        spawned_drivers = [t.runner for t in self.executor.spawns if t.role == "driver"]
+        self.assertNotIn("mock", spawned_drivers)
+        self.assertNotIn("claude", spawned_drivers)
+
+    def test_pair_navigator_teardown_failure_aborts_navigator_replacement(self):
+        self.executor.available_runners = ["codex", "claude", "agy"]
+        self.executor.supports_persistent_navigator = True
+        self.executor.navigator_reply = lambda _handle: {
+            "passed": False, "decision": "inconclusive",
+            "failure_domain": "quota_exhausted", "summary": "Claude usage limit reached",
+        }
+        self.executor.cleanup_worker = lambda handle, prune_empty_worktree=False: (
+            {"ok": False, "errors": ["nav still running"]}
+            if handle["task"].role == "navigator"
+            else {"ok": True, "errors": []}
+        )
+        with patch("sys.stderr", io.StringIO()):
+            res = self.orchestrator(self.spec("pair", runners=["codex"], max_pair_cycles=1)).execute()
+        self.assertFalse(res["ok"])
+        self.assertEqual([t.runner for t in self.executor.spawns if t.role == "navigator"], ["claude"])
+        self.assertEqual(self.events(res, "runner.failover"), [])
+
+    def test_fleet_placement_skips_node_where_runner_is_backed_off(self):
+        from hflow.contracts import FleetConfig, FleetNode, RunnerHealth
+
+        node_backed_off = FleetNode(
+            "node-bad", "node-bad", online=True, is_local=False,
+            available_clis=["claude"], active_jobs=0, load1=0.1, ncpu=8,
+        )
+        node_healthy = FleetNode(
+            "node-good", "node-good", online=True, is_local=False,
+            available_clis=["claude"], active_jobs=1, load1=0.5, ncpu=8,
+        )
+        self.ledger.upsert_runner_health(
+            RunnerHealth(
+                "claude",
+                host_id="node-bad",
+                status="blocked",
+                failure_domain="quota_exhausted",
+                retry_after=time.time() + 1800,
+            )
+        )
+        spec = self.spec(
+            "solo",
+            runners=["claude"],
+            fleet=FleetConfig(target_host="auto", preferred_nodes=["node-bad", "node-good"]),
+            qa_policy=QaPolicy(skip_audit=True),
+        )
+        orch = self.orchestrator(spec)
+        orch.fleet_nodes = [node_backed_off, node_healthy]
+        orch._profiles["claude"] = RunnerProfile(
+            id="claude",
+            adapter="ssh_tmux",
+            binary="claude",
+            model_id="",
+            model_family="claude",
+            tier="high",
+            quota_bucket="anthropic",
+            supports_readonly=True,
+        )
+        orch.run_id = self.ledger.create_run(spec, base_sha=self.base, target_ref="HEAD", resolved_mode="solo")["run_id"]
+        attempt = orch._prepare("job", "claude", mode="solo", base_sha=self.base, work_dir=str(self.repo), branch="b1")
+        self.assertIsNotNone(attempt.task.node)
+        self.assertEqual(attempt.task.node.id, "node-good")
+
+    def test_fleet_admission_agrees_with_pinned_host_backoff(self):
+        from hflow.contracts import FleetConfig, FleetNode, RunnerHealth
+
+        class LiveExecutor:
+            pass
+
+        pinned = FleetNode(
+            "node-pin", "node-pin", online=True, is_local=False,
+            available_clis=["codex", "claude"], active_jobs=0, load1=0.1, ncpu=8,
+        )
+        other = FleetNode(
+            "node-other", "node-other", online=True, is_local=False,
+            available_clis=["codex", "claude"], active_jobs=0, load1=0.1, ncpu=8,
+        )
+        self.ledger.upsert_runner_health(
+            RunnerHealth(
+                "codex",
+                host_id="node-pin",
+                status="blocked",
+                failure_domain="quota_exhausted",
+                retry_after=time.time() + 1800,
+            )
+        )
+        spec = self.spec(
+            "solo",
+            runners=["codex", "claude"],
+            fleet=FleetConfig(target_host="node-pin"),
+            qa_policy=QaPolicy(skip_audit=True),
+        )
+        orch = self.orchestrator(spec, executor=LiveExecutor())
+        orch.fleet_nodes = [pinned, other]
+        admitted = orch._runners()
+        self.assertNotIn("codex", admitted)
+        self.assertIn("claude", admitted)
+
+    def test_race_with_subtasks_preserves_strict_peer_family_exclusions_in_qa(self):
+        self.executor.available_runners = ["codex", "claude", "mock"]
+        verify_calls = {"n": 0}
+
+        def on_verify(cmd, _dir, _sha):
+            if cmd == "check":
+                verify_calls["n"] += 1
+                # Pass both race candidates (calls 1-2), then fail integration QA (call 3+) so QA fix runs.
+                if verify_calls["n"] >= 3:
+                    return VerifyResult("fake", "check", "", "fail", exit_code=1, output_tail="integration qa fail")
+            return VerifyResult("fake", cmd, "", "pass", exit_code=0)
+
+        def on_wait(task, _round):
+            if task.name.startswith("integration"):
+                return {"ok": False, "status": "QUOTA_EXHAUSTED", "error": "You exceeded your current quota"}
+            return None
+
+        self.executor.on_verify = on_verify
+        self.executor.on_wait = on_wait
+        spec = self.spec(
+            "race",
+            runners=["codex", "claude"],
+            subtasks=[{"id": "shard-1", "paths": ["s1.txt"], "runner_hint": "codex"}],
+            qa_policy=QaPolicy(skip_audit=True, max_fix_rounds=2),
+        )
+        with patch("sys.stderr", io.StringIO()):
+            res = self.orchestrator(spec).execute()
+        self.assertFalse(res["ok"])
+        integ_spawns = [t.runner for t in self.executor.spawns if t.name.startswith("integration")]
+        self.assertNotIn("mock", integ_spawns)
+        self.assertNotIn("claude", integ_spawns)
 
     def test_preview_includes_delivery_only_when_policy_is_set(self):
         plain = self.orchestrator(self.spec(dry_run=True)).plan_preview()

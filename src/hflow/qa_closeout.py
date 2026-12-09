@@ -381,6 +381,13 @@ def run_qa_loop(
         emitter.emit("qa_fix_dispatched", round=round_idx, runner=primary_runner,
                      defects=defects, error_fingerprint=fingerprint)
         repaired = run_fix_fn(round_idx, defects, feedback, primary_runner)
+        if isinstance(repaired, dict) and (
+            str(repaired.get("status") or "").upper() == "QUOTA_EXHAUSTED"
+            or str(repaired.get("failure_domain") or "").lower() == "quota_exhausted"
+        ):
+            verdict.summary = str(repaired.get("error") or "QA fix stopped: runner quota exhausted")
+            verdict.decision = "fail"
+            break
         breaker = check_budget(repaired)
         if breaker:
             break

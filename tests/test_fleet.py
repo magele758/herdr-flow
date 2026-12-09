@@ -314,6 +314,72 @@ class RemoteTmuxExecutorTests(unittest.TestCase):
                 self.assertIsNone(outcome["exit_code"])
                 self.assertEqual(executor.status("worker", "hf-test", "done-old.json"), "SSH_UNREACHABLE")
 
+    def test_failed_command_log_is_persisted_and_readable_after_exit(self):
+        launch = self.spawn(
+            "printf 'RESOURCE_EXHAUSTED: daily quota exhausted\\n' >&2; exit 1",
+            attempt_id="att-quota",
+            push_command="touch should-not-run",
+        )
+        poll = self.executor.poll("worker", "hf-test", launch["ready_file"], "att-quota")
+        self.assertEqual(poll["status"], "failed")
+        self.assertFalse(poll["ok"])
+        self.assertEqual(poll["error"], "remote command or push failed")
+        log_text = self.executor.read_log("worker", "hf-test", launch["ready_file"], lines=40)
+        self.assertIn("RESOURCE_EXHAUSTED: daily quota exhausted", log_text)
+        # Fresh executor instance can also read the persisted log from done_file path.
+        other = RemoteTmuxExecutor(run_cmd=self.run)
+        self.assertIn(
+            "RESOURCE_EXHAUSTED: daily quota exhausted",
+            other.read_log("worker", "hf-test", launch["done_file"], lines=40),
+        )
+
+    def test_salvage_git_work_pushes_partial_edits_excluding_done_markers(self):
+        def run_git(*args):
+            res = subprocess.run(["git", *map(str, args)], check=True, capture_output=True, text=True)
+            return res.stdout.strip()
+
+        bare = self.home / "bare.git"
+        run_git("init", "--bare", bare)
+        run_git("-C", self.work, "init", "-b", "main")
+        run_git("-C", self.work, "config", "user.name", "Tester")
+        run_git("-C", self.work, "config", "user.email", "tester@example.com")
+        (self.work / "app.txt").write_text("base\n", encoding="utf-8")
+        run_git("-C", self.work, "add", "app.txt")
+        run_git("-C", self.work, "commit", "-qm", "base")
+        base_sha = run_git("-C", self.work, "rev-parse", "HEAD")
+
+        # Worker writes partial progress, prints quota error, and exits non-zero (creating done-*.json + .log).
+        self.spawn(
+            "printf 'partial progress\\n' > partial.txt; printf 'credit balance is too low\\n' >&2; exit 1",
+            attempt_id="att-salvage",
+        )
+        salvaged = self.executor.salvage_git_work(
+            "worker", "~/work dir", str(bare), "opc/task/worker", base_sha=base_sha,
+        )
+        self.assertTrue(salvaged["ok"], salvaged)
+        self.assertTrue(salvaged["salvaged"], salvaged)
+        pushed_tree = run_git("--git-dir", bare, "ls-tree", "-r", "--name-only", "refs/heads/opc/task/worker")
+        self.assertIn("partial.txt", pushed_tree.splitlines())
+        self.assertFalse(any(name.startswith("done-") for name in pushed_tree.splitlines()))
+
+    def test_kill_distinguishes_absent_session_from_socket_permission_error(self):
+        # Absent session ("can't find session") -> True; socket permission error -> False.
+        fake_tmux = self.home / "tmux"
+        fake_tmux.write_text(
+            "#!/bin/sh\n"
+            'if [ -f "$HOME/perm_denied" ]; then\n'
+            '  echo "error connecting to /tmp/tmux-1000/default (Permission denied)" >&2\n'
+            '  exit 1\n'
+            'fi\n'
+            'echo "can\'t find session: hf-test" >&2\n'
+            'exit 1\n',
+            encoding="utf-8",
+        )
+        fake_tmux.chmod(0o755)
+        self.assertTrue(self.executor.kill("worker", "hf-test"))
+        (self.home / "perm_denied").touch()
+        self.assertFalse(self.executor.kill("worker", "hf-test"))
+
 
 class SyncFleetTests(unittest.TestCase):
     def setUp(self):

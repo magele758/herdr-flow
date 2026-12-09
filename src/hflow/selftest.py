@@ -265,9 +265,17 @@ _SECRET_TOKEN_RE = re.compile(
     + r")\b"
 )
 _BEARER_RE = re.compile(r"\bBearer\s+([A-Za-z0-9._~+/=-]{16,})\b")
+_QUOTED_SECRET_RE = re.compile(
+    r"([\"']?\b[A-Za-z0-9_-]*(?:api[_-]?key|secret[_-]?key|access[_-]?token|auth[_-]?token|"
+    r"private[_-]?key|password|webhook[_-]?secret|client[_-]?secret)\b[\"']?\s*[:=]\s*)"
+    r"([\"'])([^\"'\r\n]{1,})(?:\2|$)",
+    re.IGNORECASE,
+)
 _ENV_SECRET_RE = re.compile(
-    r"(\b[A-Z0-9_]*(?:API_KEY|SECRET_KEY|ACCESS_TOKEN|AUTH_TOKEN|PRIVATE_KEY|PASSWORD|WEBHOOK_SECRET)\s*[:=]\s*)"
-    r"([\"']?)([^\s\"';,]{6,})\2"
+    r"([\"']?\b[A-Za-z0-9_-]*(?:api[_-]?key|secret[_-]?key|access[_-]?token|auth[_-]?token|"
+    r"private[_-]?key|password|webhook[_-]?secret|client[_-]?secret)\b[\"']?\s*[:=]\s*)"
+    r"([^\s\"';,}\]]{6,})",
+    re.IGNORECASE,
 )
 _EMAIL_RE = re.compile(r"\b([A-Za-z0-9._%+-]+)@([A-Za-z0-9.-]+\.[A-Za-z]{2,})\b")
 _GATEWAY_MODEL_RE = re.compile(
@@ -416,6 +424,7 @@ def redact_incident_text(text: str) -> str:
     out = _CRED_URL_RE.sub("<REDACTED_URL>", out)
     out = _BEARER_RE.sub("Bearer <REDACTED_SECRET>", out)
     out = _SECRET_TOKEN_RE.sub("<REDACTED_SECRET>", out)
+    out = _QUOTED_SECRET_RE.sub(r"\1\2<REDACTED_SECRET>\2", out)
     out = _ENV_SECRET_RE.sub(r"\1<REDACTED_SECRET>", out)
     out = _EMAIL_RE.sub("<REDACTED_EMAIL>", out)
     out = _SSH_USER_IP_RE.sub("<REDACTED_HOST>", out)
@@ -553,6 +562,11 @@ _CATEGORY_FIXTURE_MAP: dict[str, tuple[str, str]] = {
     "unknown": ("unknown", "classify_incident"),
 }
 
+_QUOTA_FAILOVER_HINT = (
+    "Automatic failover switches to another healthy runner. "
+    "Check the account quota and run 'hflow models show'."
+)
+
 
 def classify_incident(
     text: str,
@@ -564,9 +578,12 @@ def classify_incident(
     redacted = redact_incident_text(text)
     src = (source or "").strip().lower()
     dom = (failure_domain or "").strip().lower()
+    quota_signal = dom == "quota_exhausted" or resources.is_quota_exhausted(redacted)
 
     category = ""
-    if src in ("qa_loop", "repeated_qa_error") or dom == "repeated_qa_error":
+    if quota_signal:
+        category = "auth_or_quota"
+    elif src in ("qa_loop", "repeated_qa_error") or dom == "repeated_qa_error":
         category = "repeated_qa_error"
     elif src in ("idle_no_ready", "compaction_stall") or dom == "compaction_stall":
         category = "compaction_stall"
@@ -595,7 +612,7 @@ def classify_incident(
 
     base_fp = qa_closeout.compute_error_fingerprint(redacted or src or dom or "empty")
     fingerprint = hashlib.sha256(f"{category}:{base_fp}".encode("utf-8")).hexdigest()[:16]
-    hint = _RESOLUTION_HINTS.get(category, _RESOLUTION_HINTS["unknown"])
+    hint = _QUOTA_FAILOVER_HINT if quota_signal else _RESOLUTION_HINTS.get(category, _RESOLUTION_HINTS["unknown"])
     return category, fingerprint, hint
 
 
