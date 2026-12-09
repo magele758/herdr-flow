@@ -52,7 +52,7 @@ description: >-
 `HFLOW_WORKER=1` 时，仅在简报要求时使用下列数据面。自动绑定自身 `HFLOW_RUN_ID` / `HFLOW_TASK_ID` / `HFLOW_ATTEMPT_ID`，严禁伪造身份或跨 run 操作；缺绑定就停下报告。可按简报用宿主原生 subagent，但不能递归派发 Herdr Flow；简报另有禁令时从严。
 
 - **受控数据面**：`hflow mention`、`hflow note add`、`hflow note next`、`hflow wait --for ...`、`hflow artifact add`、`hflow artifact list`、`hflow verdict submit`、`hflow verdict show`、`hflow board show`、`hflow status`。
-- **禁用控制面**：`spawn`、`run`、`race`、`relay`、`pair`、`decompose`、`audit`、`retry`、`fix`、`merge`、`close`、`closeout`、`sync-nodes`、`nodes`、`doctor`、`cursor-models`、`tail`、`verify`、`switch`、`resume`、`graph`、`watch`、`ui`、`models`、`rules`、`config`、`selftest`、`evolve`、`retro`、`ui-verify`。
+- **禁用控制面**：`spawn`、`run`、`race`、`relay`、`pair`、`decompose`、`audit`、`retry`、`fix`、`merge`、`close`、`closeout`、`sync-nodes`、`nodes`、`doctor`、`cursor-models`、`tail`、`verify`、`switch`、`resume`、`graph`、`watch`、`ui`、`models`、`rules`、`config`、`selftest`、`evolve`、`retro`、`ui-verify`、`prune`。
 - **禁用数据面子操作**：`board apply`、`verdict compare`；不得用 v1 的批次 `wait` / `status` 访问其它任务。上列数据面是完整许可名单，未列的命令或变体不得调用。v3 的权限拒绝退出码为 `3`。
 
 用 `mention` 向同 run 的任务发定向消息，用 `wait --for mention` 等待事件。用 `note add` 记录普通进展，用 `note next` 交接已完成项、未完成项及下一条验证命令。用 `artifact add/list` 登记及查看交付证据，用 `verdict submit/show` 提交及查看判决。用 `board show` 读依赖和所有权，用 `status` 查当前运行；任务板写入及判决比对由主控完成。
@@ -112,7 +112,7 @@ hflow closeout --run "$R"
 hflow closeout --run "$R" --apply
 ```
 
-界面改动在单测通过后做录像视觉验收。`hflow ui-verify --run "$R"` 按 run 的 `uiVerify` 或 `--url` / `--dev-server` / `--command` 录制并审查；P0 阻断时退出码为 1，`not_run` 与环境不可用默认不阻断（`--required` 除外）。`hflow ui-verify show --run "$R" --open` 在面板回看录像，`hflow ui-verify waive --run "$R" --reason "..."` 记录人工放行。`run` 与五个快捷命令可用 `--ui-verify`、`--ui-verify-mode`、`--ui-url`、`--ui-reviewer` 覆盖 spec；未传这些参数时保留 spec 里的 `uiVerify`。本机默认用 `hflow config set-ui-verify` 设置 mode、reviewer、review-mode、max-duration 与 block-on。UI 门禁未关闭时，`closeout --apply` 会拦住。
+界面改动在单测通过后做录像视觉验收。`hflow ui-verify --run "$R"` 按 run 的 `uiVerify` 或 `--url` / `--dev-server` / `--command` 录制并审查；P0 阻断时退出码为 1，`not_run` 与环境不可用默认不阻断（`--required` 除外）。`hflow ui-verify show --run "$R" --open` 在面板回看录像，`hflow ui-verify waive --run "$R" --reason "..."` 记录人工放行。`run` 与五个快捷命令可用 `--ui-verify`、`--ui-verify-mode`、`--ui-url`、`--ui-reviewer` 覆盖 spec；未传这些参数时保留 spec 里的 `uiVerify`。本机默认用 `hflow config set-ui-verify` 设置 mode、reviewer、review-mode、max-duration 与 block-on。UI 门禁未关闭时，`closeout --apply` 会拦住。过期 run 媒体、临时目录和 UI scratch 用 `hflow prune [--apply]` 清理：默认只出计划，显式 `--apply` 才删除，verdict 默认保留。
 
 仅在显式 `--apply` 时落地；受保护分支按 PR 流程审批，未经授权不得提交、推送、合入或删除资源。基线变动、越界、冲突或验收失效时重新计划。保留 run 证据，只清理本次 run 拥有的资源，最终核对状态及验收结果。
 

@@ -33,6 +33,7 @@ class UiVerifyConfigTests(unittest.TestCase):
         state = config_ui.get_config_state(**self.options)
         defaults = {
             "mode": "auto", "reviewer": "", "review_mode": "auto", "max_duration_secs": 20, "block_on": "p0",
+            "dual_review": False, "cleanup_raw_capture": True,
         }
         self.assertEqual(state["ui_verify"], {
             **defaults,
@@ -146,6 +147,69 @@ class UiVerifyConfigTests(unittest.TestCase):
         bootstrap = re.search(r'<script id="bootstrap" type="application/json">([^<]*)</script>', html)
         self.assertIsNotNone(bootstrap)
         self.assertEqual(json.loads(bootstrap[1])["state"]["ui_verify"], state["ui_verify"])
+
+    def test_ui_verify_policy_new_fields_round_trip_and_defaults(self):
+        fresh = contracts.UiVerifyPolicy()
+        self.assertTrue(fresh.is_default())
+        self.assertEqual(fresh.acceptance_criteria, [])
+        self.assertTrue(fresh.auto_action_screenshots)
+        self.assertFalse(fresh.dual_review)
+        self.assertTrue(fresh.cleanup_raw_capture)
+        self.assertFalse(fresh.keep_raw_alt_video)
+        self.assertTrue(contracts.UiVerifyPolicy.from_dict(None).is_default())
+        self.assertTrue(contracts.UiVerifyPolicy.from_dict({}).is_default())
+        self.assertTrue(contracts.UiVerifyPolicy.from_dict(fresh.to_dict()).is_default())
+
+        camel = {
+            "acceptanceCriteria": ["  keep layout  ", "", "   ", "ship video"],
+            "autoActionScreenshots": False,
+            "dualReview": True,
+            "cleanupRawCapture": False,
+            "keepRawAltVideo": True,
+            "goals": ["ignored when camelCase is present"],
+        }
+        policy = contracts.UiVerifyPolicy.from_dict(camel)
+        self.assertEqual(policy.acceptance_criteria, ["keep layout", "ship video"])
+        self.assertFalse(policy.auto_action_screenshots)
+        self.assertTrue(policy.dual_review)
+        self.assertFalse(policy.cleanup_raw_capture)
+        self.assertTrue(policy.keep_raw_alt_video)
+        self.assertFalse(policy.is_default())
+        again = contracts.UiVerifyPolicy.from_dict(policy.to_dict())
+        self.assertEqual(again, policy)
+        self.assertEqual(again.to_dict(), policy.to_dict())
+
+        snake = contracts.UiVerifyPolicy.from_dict({
+            "acceptance_criteria": "  one goal  ",
+            "auto_action_screenshots": False,
+            "dual_review": True,
+            "cleanup_raw_capture": False,
+            "keep_raw_alt_video": True,
+        })
+        self.assertEqual(snake.acceptance_criteria, ["one goal"])
+        self.assertEqual(
+            (snake.auto_action_screenshots, snake.dual_review, snake.cleanup_raw_capture, snake.keep_raw_alt_video),
+            (False, True, False, True),
+        )
+        self.assertEqual(
+            contracts.UiVerifyPolicy.from_dict({"goals": [" a ", "", "b"]}).acceptance_criteria,
+            ["a", "b"],
+        )
+        self.assertEqual(
+            contracts.UiVerifyPolicy.from_dict({"criteria": "  b  "}).acceptance_criteria,
+            ["b"],
+        )
+        self.assertEqual(contracts.UiVerifyPolicy.from_dict({"criteria": "   "}).acceptance_criteria, [])
+        self.assertTrue(contracts.UiVerifyPolicy.from_dict({"mode": "auto"}).is_default())
+
+        machine = contracts.ui_verify_config({"ui_verify": {}})
+        self.assertFalse(machine["dual_review"])
+        self.assertTrue(machine["cleanup_raw_capture"])
+        overridden = contracts.ui_verify_config({
+            "ui_verify": {"dualReview": True, "cleanup_raw_capture": False},
+        })
+        self.assertTrue(overridden["dual_review"])
+        self.assertFalse(overridden["cleanup_raw_capture"])
 
 
 if __name__ == "__main__":

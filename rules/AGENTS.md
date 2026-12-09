@@ -7,7 +7,7 @@
 只做已分配的 Feature；可按简报使用宿主原生 subagent，但不得递归派发 Herdr Flow。只在简报要求时使用下列数据面；简报另有禁令时从严。自动绑定自身 `HFLOW_RUN_ID` / `HFLOW_TASK_ID` / `HFLOW_ATTEMPT_ID`，严禁伪造身份或跨 run 操作；绑定缺失就停下并报告主控。
 
 - **受控数据面**：`hflow mention`、`hflow note add`、`hflow note next`、`hflow wait --for ...`、`hflow artifact add`、`hflow artifact list`、`hflow verdict submit`、`hflow verdict show`、`hflow board show`、`hflow status`。
-- **禁用控制面**：`spawn`、`run`、`race`、`relay`、`pair`、`decompose`、`audit`、`retry`、`fix`、`merge`、`close`、`closeout`、`sync-nodes`、`nodes`、`doctor`、`cursor-models`、`tail`、`verify`、`switch`、`resume`、`graph`、`watch`、`ui`、`models`、`rules`、`config`、`selftest`、`evolve`、`retro`、`ui-verify`。
+- **禁用控制面**：`spawn`、`run`、`race`、`relay`、`pair`、`decompose`、`audit`、`retry`、`fix`、`merge`、`close`、`closeout`、`sync-nodes`、`nodes`、`doctor`、`cursor-models`、`tail`、`verify`、`switch`、`resume`、`graph`、`watch`、`ui`、`models`、`rules`、`config`、`selftest`、`evolve`、`retro`、`ui-verify`、`prune`。
 - **禁用数据面子操作**：`board apply`、`verdict compare`；不得用 v1 的批次 `wait` / `status` 访问其它任务。上列数据面是完整许可名单，未列的命令或变体不得调用。v3 的权限拒绝退出码为 `3`；不要把旧版解析失败当成权限保护。
 
 ## 主控（`HFLOW_WORKER != 1`）：3 秒队形分流
@@ -30,4 +30,4 @@
 
 主控可用 Herdr Flow 面板或 `hflow graph`、`hflow watch`、`hflow ui` 查看只读进度，用 `hflow config` 打开执行器与模型可视化配置中心，用 `hflow retro` 一键复盘（`--review` / `--fix` 自动调 `agy` 审查与隔离修复）。
 
-界面录像验收用 `hflow ui-verify`（单测之后）。`hflow ui-verify show --open` 回看录像，`hflow ui-verify waive --run <id> --reason "..."` 人工放行。`closeout` 仅在 UI 门禁不是 off 时额外打印；`status` 仅在已有 `ui_visual` 判决时多一行。
+界面录像验收用 `hflow ui-verify`（单测之后）。`hflow ui-verify show --open` 回看录像，`hflow ui-verify waive --run <id> --reason "..."` 人工放行。`closeout` 仅在 UI 门禁不是 off 时额外打印；`status` 仅在已有 `ui_visual` 判决时多一行。过期 run 媒体、临时目录和 UI scratch 用 `hflow prune [--apply]` 清理：默认只出计划，显式 `--apply` 才删除。
