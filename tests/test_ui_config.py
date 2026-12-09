@@ -113,6 +113,8 @@ class UiVerifyConfigTests(unittest.TestCase):
             "reviewer": ("unknown", "disabled", "disabled:model", "unknown:model", "cursor-glm",
                          "codex:", "codex:bad model", False),
             "reviewer_options": ([],),
+            "dual_review": ("true", "false", 1, 0, None, "yes"),
+            "cleanup_raw_capture": ("true", "false", 1, 0, None, "no"),
         }
         for key, values in invalid_values.items():
             for value in values:
@@ -140,8 +142,11 @@ class UiVerifyConfigTests(unittest.TestCase):
         html = config_ui.render_config_html(initial_state=state)
         self.assertIn("'仓库 Rules 插件','视觉验证'", html)
         self.assertIn("if(tab===3)", html)
-        for control in ("验证模式", "审查者", "审查模式", "最长录制时间（秒）", "阻断阈值"):
+        for control in ("验证模式", "审查者", "审查模式", "最长录制时间（秒）", "阻断阈值",
+                        "双轨复核（视频+关键帧）", "发布后清理原始抓拍"):
             self.assertIn(control, html)
+        self.assertIn("dual_review:dualReview.checked", html)
+        self.assertIn("cleanup_raw_capture:cleanupRaw.checked", html)
         self.assertIn("mutate('set_ui_verify',changes)", html)
         self.assertIn("mutate('reset_ui_verify')", html)
         bootstrap = re.search(r'<script id="bootstrap" type="application/json">([^<]*)</script>', html)
@@ -210,6 +215,31 @@ class UiVerifyConfigTests(unittest.TestCase):
         })
         self.assertTrue(overridden["dual_review"])
         self.assertFalse(overridden["cleanup_raw_capture"])
+
+    def test_dual_review_and_cleanup_raw_capture_require_strict_bools(self):
+        state = self.mutate("set_ui_verify", mode="always", dual_review=True)
+        self.assertIs(state["dual_review"], True)
+        self.assertIs(state["cleanup_raw_capture"], True)
+        self.assertEqual(self.read_config()["ui_verify"], {"mode": "always", "dual_review": True})
+
+        state = self.mutate("set_ui_verify", cleanup_raw_capture=False)
+        self.assertEqual(state["mode"], "always")
+        self.assertIs(state["dual_review"], True)
+        self.assertIs(state["cleanup_raw_capture"], False)
+        self.assertEqual(
+            self.read_config()["ui_verify"],
+            {"mode": "always", "dual_review": True, "cleanup_raw_capture": False},
+        )
+        before = self.config_path.read_bytes()
+        for key, value in (("dual_review", "true"), ("dual_review", 1), ("cleanup_raw_capture", "false"),
+                           ("cleanup_raw_capture", None)):
+            with self.subTest(key=key, value=value):
+                with self.assertRaisesRegex(ValueError, f"Expected boolean for {key}"):
+                    self.mutate("set_ui_verify", **{key: value})
+                self.assertEqual(self.config_path.read_bytes(), before)
+        self.mutate("set_ui_verify", dual_review=False, cleanup_raw_capture=True)
+        self.assertIs(self.mutate("set_ui_verify", dual_review=False)["dual_review"], False)
+        self.assertIs(config_ui.get_config_state(**self.options)["ui_verify"]["cleanup_raw_capture"], True)
 
 
 if __name__ == "__main__":
