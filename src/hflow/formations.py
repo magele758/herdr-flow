@@ -6,6 +6,7 @@ from concurrent.futures import Future, ThreadPoolExecutor
 from dataclasses import dataclass, field, replace
 import inspect
 import json
+import os
 from pathlib import Path
 import re
 import shutil
@@ -802,7 +803,7 @@ class FormationOrchestrator:
             self._cleanup_ui_scratch()
 
     def _cleanup_ui_scratch(self) -> None:
-        """Drop this run's ui-verify scratch. Artifacts stay on disk."""
+        """Drop this run's ui-verify scratch. Artifacts and symlinks stay untouched."""
         if self.ledger is None or not self.run_id:
             return
         run_dir = None
@@ -810,20 +811,26 @@ class FormationOrchestrator:
             run_dir = self.ledger.run_dir(self.run_id)
             if prune is not None:
                 prune.cleanup_run_ui_scratch(run_dir)
+                return
         except Exception:
-            pass
+            if prune is not None:
+                return
         if run_dir is not None:
             self._remove_leftover_ui_verify(run_dir)
 
     @staticmethod
     def _remove_leftover_ui_verify(run_dir: Path | str) -> None:
         try:
-            root = Path(run_dir).resolve()
-            scratch = root / "ui-verify"
+            raw_root = Path(run_dir)
+            if raw_root.is_symlink() or not raw_root.is_dir():
+                return
+            scratch = raw_root / "ui-verify"
             if scratch.is_symlink() or not scratch.is_dir():
                 return
-            if scratch.resolve().parent != root:
-                return
+            for dirpath, dirnames, filenames in os.walk(scratch, followlinks=False):
+                base = Path(dirpath)
+                if any((base / name).is_symlink() for name in (*dirnames, *filenames)):
+                    return
             shutil.rmtree(scratch)
         except Exception:
             pass

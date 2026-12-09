@@ -401,11 +401,41 @@ def _note_dir(media: Path) -> Path:
     return parent
 
 
+def _has_live_pid_lock(scratch: Path) -> bool:
+    """Return True if any sub-capture holds an active ``.active.pid`` lock."""
+    try:
+        candidates = [scratch / ".active.pid"]
+        for child in scratch.iterdir():
+            if not child.is_symlink() and child.is_dir():
+                candidates.append(child / ".active.pid")
+    except OSError:
+        return False
+    for lock in candidates:
+        try:
+            if lock.is_symlink() or not lock.is_file():
+                continue
+            raw = lock.read_text(encoding="utf-8", errors="replace").strip()
+            pid = int(raw.splitlines()[0].strip()) if raw else 0
+            if pid <= 0:
+                continue
+            try:
+                os.kill(pid, 0)
+                return True
+            except PermissionError:
+                return True
+            except ProcessLookupError:
+                continue
+        except (OSError, ValueError):
+            continue
+    return False
+
+
 def cleanup_run_ui_scratch(run_dir: Path | str, *, dry_run: bool = False) -> dict[str, Any]:
     """Remove ``<run_dir>/ui-verify`` only.
 
-    Artifacts, the ledger database, and any symlink are left untouched.
-    ``dry_run`` reports the same bytes and paths without deleting them.
+    Artifacts, the ledger database, active in-use captures, and any symlink are
+    left untouched. ``dry_run`` reports the same bytes and paths without
+    deleting them.
     """
     root = Path(run_dir)
     result: dict[str, Any] = {
@@ -438,6 +468,9 @@ def cleanup_run_ui_scratch(run_dir: Path | str, *, dry_run: bool = False) -> dic
     link = _find_symlink(scratch)
     if link is not None:
         result["errors"].append(f"skip symlink: {link}")
+        return result
+    if _has_live_pid_lock(scratch):
+        result["errors"].append(f"skip active ui-verify: {scratch}")
         return result
     try:
         result["reclaimed_bytes"] = _tree_size(scratch)
@@ -689,16 +722,22 @@ def _open_ledger(db_path: Path, ledger: Any) -> tuple[Any, list[str], bool]:
 
 
 def _combine_ledger_views(views: list[_LedgerView]) -> _LedgerView:
-    """Merge ledgers. An active status wins when the same run id appears twice."""
+    """Merge ledgers. Active status wins and all summary work_dirs are preserved."""
     runs: list[dict[str, Any]] = []
     index_by_id: dict[str, int] = {}
     attempts: dict[str, list[dict[str, Any]]] = {}
+    extra_work_dirs: dict[str, list[str]] = {}
     for view in views:
         for run in view.list_runs():
             run_id = str(run.get("run_id") or "").strip()
             if not run_id:
                 continue
             status = str(run.get("status") or "").strip().lower()
+            for wd in _summary_work_dirs(run.get("summary")):
+                bucket_wd = extra_work_dirs.setdefault(run_id, [])
+                wd_str = str(wd)
+                if wd_str not in bucket_wd:
+                    bucket_wd.append(wd_str)
             current = index_by_id.get(run_id)
             if current is None:
                 index_by_id[run_id] = len(runs)
@@ -713,6 +752,10 @@ def _combine_ledger_views(views: list[_LedgerView]) -> _LedgerView:
                 bucket = attempts.setdefault(run_id, [])
                 if attempt not in bucket:
                     bucket.append(dict(attempt))
+    for run in runs:
+        run_id = str(run.get("run_id") or "").strip()
+        if run_id in extra_work_dirs:
+            run["_merged_work_dirs"] = list(extra_work_dirs[run_id])
     return _LedgerView(runs, attempts)
 
 
@@ -782,6 +825,9 @@ def _active_runs(ledger: Any) -> tuple[list[str], list[Path], list[str], bool]:
             continue
         active_ids.append(run_id)
         worktrees.extend(_summary_work_dirs(run.get("summary")))
+        for extra_wd in run.get("_merged_work_dirs") or []:
+            if isinstance(extra_wd, str) and extra_wd.strip():
+                worktrees.append(Path(extra_wd.strip()).expanduser())
         if not hasattr(ledger, "list_attempts"):
             continue
         try:
@@ -1035,6 +1081,10 @@ def _collect(policy: PrunePolicy, *, ledger: Any, apply: bool) -> PruneReport:
                     link = _find_symlink(scratch)
                     if link is not None:
                         errors.append(f"skip symlink: {link}")
+                    elif _has_live_pid_lock(scratch):
+                        if run_id not in active_set:
+                            active_set.add(run_id)
+                            active_ids.append(run_id)
                     else:
                         try:
                             newest = _newest_mtime(scratch)

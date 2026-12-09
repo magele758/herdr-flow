@@ -1499,6 +1499,8 @@ def _postprocess(result: UiCaptureResult, out: Path, policy: UiVerifyPolicy, *, 
         if result.video_path != str(review_mp4):
             result.video_alt_paths = [result.video_path, *result.video_alt_paths]
             result.video_path = str(review_mp4)
+        if duration_s > float(limit) + 0.05 and isinstance(result.telemetry, dict):
+            result.telemetry["video_trimmed"] = True
         result.postprocess_status = "captured"
         result.postprocess_reason = ""
     # Action screenshots are taken before later waits settle. Always sample the
@@ -1897,8 +1899,9 @@ def _skip_review_result(capture: UiCaptureResult, policy: UiVerifyPolicy) -> ui_
     if criteria:
         rows: list[dict[str, Any]] = []
         for label in criteria:
+            safe_label = redact_text(label, limit=400)
             rows.append({
-                "criterion": label,
+                "criterion": safe_label,
                 "status": "unverified",
                 "evidence": "",
                 "timestamp_sec": 0,
@@ -1907,9 +1910,10 @@ def _skip_review_result(capture: UiCaptureResult, policy: UiVerifyPolicy) -> ui_
                 "severity": "P0",
                 "timestamp_sec": 0,
                 "category": "requirement_not_met",
-                "summary": f"Acceptance criterion was not checked: {label}",
-                "evidence": (
-                    f"Review was skipped, so configured acceptance criterion was not evaluated: {label}."
+                "summary": redact_text(f"Acceptance criterion was not checked: {safe_label}", limit=240),
+                "evidence": redact_text(
+                    f"Review was skipped, so configured acceptance criterion was not evaluated: {safe_label}.",
+                    limit=400,
                 ),
                 "suggested_fix": "Run visual review so each configured acceptance criterion is checked.",
                 "confidence": 1.0,
@@ -1996,15 +2000,20 @@ def _publish_ui_verify_into(
     video_dropped = ""
     files: list[tuple[str, Path]] = []
     video = _regular_file(capture.video_path)
+    primary_published = False
     if video is not None and mode != "keyframes":
         size = video.stat().st_size
         if size > _MAX_PUBLISH_BYTES:
             video_dropped = "size"
         else:
             files.append(("ui_video", video))
-    # A transcoded review.mp4 already stands in for the raw .webm. Skip alt copies
-    # unless the caller explicitly keeps them, or there is no primary video at all.
-    publish_alts = mode != "keyframes" and (keep_raw_alt_video or video is None)
+            primary_published = True
+    # A full transcoded review.mp4 already stands in for the raw .webm. Still
+    # publish usable alt videos when explicitly requested, when no primary video
+    # was published (missing or oversized), or when review.mp4 was trimmed.
+    video_trimmed = bool((capture.telemetry or {}).get("video_trimmed"))
+    publish_alts = mode != "keyframes" and (keep_raw_alt_video or not primary_published or video_trimmed)
+    alt_published = False
     if publish_alts:
         for alt in capture.video_alt_paths:
             alt_path = _regular_file(alt)
@@ -2014,6 +2023,9 @@ def _publish_ui_verify_into(
                 video_dropped = video_dropped or "size"
                 continue
             files.append(("ui_video", alt_path))
+            alt_published = True
+    if not primary_published and alt_published:
+        video_dropped = ""
     for frame in capture.keyframe_paths:
         frame_path = _regular_file(frame)
         if frame_path is not None and frame_path.stat().st_size <= _MAX_PUBLISH_BYTES:
@@ -2332,90 +2344,105 @@ def run_ui_verification(
             task_decision=task.to_dict(),
         )
     output_dir: Path | str = ""
+    active_lock: Path | None = None
     if run_dir:
         output_dir = Path(run_dir) / "ui-verify" / new_id("uiv")
+        try:
+            output_dir.mkdir(parents=True, exist_ok=True)
+            os.chmod(output_dir, 0o700)
+            active_lock = output_dir / ".active.pid"
+            _write_private(active_lock, f"{os.getpid()}\n")
+        except OSError:
+            active_lock = None
     try:
-        capture = capture_ui(
-            policy,
-            task,
-            work_dir=work_dir,
-            output_dir=output_dir,
-            subject_sha=subject_sha,
-        )
-    except Exception as exc:
-        capture = UiCaptureResult(status="capture_error", reason="internal_error", output_tail=redact_text(str(exc)))
-
-    review = ui_review.VlmReviewResult(decision="inconclusive", summary="")
-    if capture.status == "captured" and not skip_review:
-        context, risk = _task_context(spec_or_policy)
         try:
-            review = ui_review.run_vlm_review(
-                video_path=capture.video_path or None,
-                keyframe_paths=list(capture.keyframe_paths),
-                telemetry=dict(capture.telemetry),
-                policy=policy,
-                task_context=context,
-                risk_tier=risk,
-                video_duration_secs=max(0.0, capture.duration_ms / 1000.0),
-                resources=resources,
-            )
-        except Exception as exc:
-            review = ui_review.VlmReviewResult(
-                decision="inconclusive",
-                summary=redact_text(str(exc), limit=300),
-            )
-    elif capture.status == "captured" and skip_review:
-        review = _skip_review_result(capture, policy)
-    elif capture.status == "capture_error":
-        review = ui_review.VlmReviewResult(decision="inconclusive", summary=capture.reason or "capture_error")
-    elif capture.status == "skipped_unavailable":
-        review = ui_review.VlmReviewResult(decision="inconclusive", summary=capture.reason or "skipped_unavailable")
-
-    decision = review.decision if review.decision in ("pass", "fail", "inconclusive") else "inconclusive"
-    if capture.status == "not_run":
-        status = "not_run"
-        decision = "not_run"
-    elif capture.status == "skipped_unavailable":
-        status = "skipped_unavailable"
-        decision = "inconclusive"
-    elif capture.status == "capture_error":
-        status = "capture_error"
-        decision = "inconclusive" if decision == "pass" else decision
-    elif capture.status == "captured":
-        status = decision if decision in ("pass", "fail", "inconclusive") else "inconclusive"
-    else:
-        status = capture.status or "capture_error"
-    p0 = len(review.blocking_p0)
-    p1 = len(review.advisory_p1)
-    blocked = _should_block(policy, decision, p0, p1, capture.status)
-    manifest_id = ""
-    verdict_id = ""
-    summary = review.summary or capture.reason or task.reason
-    if memory is not None and run_id and capture.status in ("captured", "capture_error"):
-        try:
-            published = publish_ui_verify_bundle(
-                memory,
-                run_id=run_id,
-                task_id=task_id,
-                attempt_id=attempt_id,
-                base_sha=base_sha,
+            capture = capture_ui(
+                policy,
+                task,
+                work_dir=work_dir,
+                output_dir=output_dir,
                 subject_sha=subject_sha,
-                capture=capture,
-                review=review,
-                scratch_dir=Path(output_dir) if output_dir else None,
-                reviewer_label=policy.reviewer,
-                review_mode=policy.review_mode,
-                keep_raw_alt_video=bool(policy.keep_raw_alt_video),
             )
-            manifest_id = str(published.get("manifest_id") or "")
-            verdict_id = str(published.get("verdict_id") or "")
-            verdict = published.get("verdict")
-            if isinstance(verdict, AuditVerdict) and verdict.decision in ("pass", "fail", "inconclusive"):
-                decision = verdict.decision
-                if capture.status == "captured":
-                    status = decision
         except Exception as exc:
-            summary = redact_text(f"{summary} publish_failed: {exc}".strip(), limit=300)
+            capture = UiCaptureResult(status="capture_error", reason="internal_error", output_tail=redact_text(str(exc)))
+
+        review = ui_review.VlmReviewResult(decision="inconclusive", summary="")
+        if capture.status == "captured" and not skip_review:
+            context, risk = _task_context(spec_or_policy)
+            try:
+                review = ui_review.run_vlm_review(
+                    video_path=capture.video_path or None,
+                    keyframe_paths=list(capture.keyframe_paths),
+                    telemetry=dict(capture.telemetry),
+                    policy=policy,
+                    task_context=context,
+                    risk_tier=risk,
+                    video_duration_secs=max(0.0, capture.duration_ms / 1000.0),
+                    resources=resources,
+                )
+            except Exception as exc:
+                review = ui_review.VlmReviewResult(
+                    decision="inconclusive",
+                    summary=redact_text(str(exc), limit=300),
+                )
+        elif capture.status == "captured" and skip_review:
+            review = _skip_review_result(capture, policy)
+        elif capture.status == "capture_error":
+            review = ui_review.VlmReviewResult(decision="inconclusive", summary=capture.reason or "capture_error")
+        elif capture.status == "skipped_unavailable":
+            review = ui_review.VlmReviewResult(decision="inconclusive", summary=capture.reason or "skipped_unavailable")
+
+        decision = review.decision if review.decision in ("pass", "fail", "inconclusive") else "inconclusive"
+        if capture.status == "not_run":
+            status = "not_run"
+            decision = "not_run"
+        elif capture.status == "skipped_unavailable":
+            status = "skipped_unavailable"
+            decision = "inconclusive"
+        elif capture.status == "capture_error":
+            status = "capture_error"
+            decision = "inconclusive" if decision == "pass" else decision
+        elif capture.status == "captured":
+            status = decision if decision in ("pass", "fail", "inconclusive") else "inconclusive"
+        else:
+            status = capture.status or "capture_error"
+        p0 = len(review.blocking_p0)
+        p1 = len(review.advisory_p1)
+        blocked = _should_block(policy, decision, p0, p1, capture.status)
+        manifest_id = ""
+        verdict_id = ""
+        summary = review.summary or capture.reason or task.reason
+        if memory is not None and run_id and capture.status in ("captured", "capture_error"):
+            try:
+                published = publish_ui_verify_bundle(
+                    memory,
+                    run_id=run_id,
+                    task_id=task_id,
+                    attempt_id=attempt_id,
+                    base_sha=base_sha,
+                    subject_sha=subject_sha,
+                    capture=capture,
+                    review=review,
+                    scratch_dir=Path(output_dir) if output_dir else None,
+                    reviewer_label=policy.reviewer,
+                    review_mode=policy.review_mode,
+                    keep_raw_alt_video=bool(policy.keep_raw_alt_video),
+                )
+                manifest_id = str(published.get("manifest_id") or "")
+                verdict_id = str(published.get("verdict_id") or "")
+                verdict = published.get("verdict")
+                if isinstance(verdict, AuditVerdict) and verdict.decision in ("pass", "fail", "inconclusive"):
+                    decision = verdict.decision
+                    if capture.status == "captured":
+                        status = decision
+            except Exception as exc:
+                summary = redact_text(f"{summary} publish_failed: {exc}".strip(), limit=300)
+    finally:
+        if active_lock is not None:
+            try:
+                active_lock.unlink(missing_ok=True)
+            except OSError:
+                pass
     if policy.cleanup_raw_capture:
         _cleanup_raw_capture(capture, output_dir, run_dir)
     if ledger is not None and policy.required and run_id and task_id and attempt_id and hasattr(ledger, "save_verify_result"):
@@ -2614,12 +2641,22 @@ def closeout_gate(
     changed_paths: list[str] | None = None,
     work_dir: str = "",
     policy: UiVerifyPolicy | None = None,
+    spec_criteria: list[str] | None = None,
 ) -> UiVerifyGateResult:
     """Read-only closeout gate check for UI visual verification."""
     del work_dir  # classification of changed_paths is path-based and does not need a checkout
     mode, flat, pol = _gate_mode(policy, cfg)
-    block_on = pol.block_on if pol.block_on in ("p0", "p1", "never") else str(flat.get("block_on") or "p0")
+    defaults = UiVerifyPolicy()
+    explicit = pol.explicit_fields() if hasattr(pol, "explicit_fields") else frozenset()
+    cfg_block_on = str(flat.get("block_on", flat.get("blockOn", "")) or "").strip().lower()
+    if "block_on" not in explicit and pol.block_on == defaults.block_on and cfg_block_on in ("p0", "p1", "never"):
+        block_on = cfg_block_on
+    else:
+        block_on = pol.block_on if pol.block_on in ("p0", "p1", "never") else (cfg_block_on or "p0")
     on_fail = pol.on_fail if pol.on_fail in ("block", "once", "warn") else str(flat.get("on_fail") or "block")
+    effective_criteria = _configured_criteria(pol)
+    if not effective_criteria and spec_criteria:
+        effective_criteria = _configured_criteria(UiVerifyPolicy(acceptance_criteria=list(spec_criteria)))
     verdicts = _list_ui_verdicts(ledger, run_id)
     latest = verdicts[-1] if verdicts else None
     ui_changed = _paths_hit_ui(changed_paths)
@@ -2645,7 +2682,7 @@ def closeout_gate(
         latest,
         block_on=block_on,
         head_sha=head_sha,
-        acceptance_criteria=_configured_criteria(pol),
+        acceptance_criteria=effective_criteria,
         on_fail=on_fail,
     )
     p0, p1 = _finding_counts(latest)

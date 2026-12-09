@@ -740,6 +740,57 @@ class PruneEngineTests(unittest.TestCase):
         self.assertEqual(home_db.read_bytes(), home_before)
         self.assertEqual(override_db.read_bytes(), override_before)
 
+    def test_live_pid_lock_protects_completed_run_ui_verify_scratch(self) -> None:
+        runs = self.root / "runs"
+        db = self.root / "ledger.db"
+        ledger = Ledger(db, runs)
+        spec = ExecutionSpec("task", "project", "/repo", "title", "desc", request_id="req-live-lock")
+        ledger.create_run(spec, run_id="run-done", base_sha="abc", resolved_mode="solo")
+        ledger.update_run_status("run-done", "completed")
+        scratch = runs / "run-done" / "ui-verify" / "uiv-live"
+        _write(scratch / "recording.mp4", b"m" * 64)
+        _write(scratch / ".active.pid", f"{os.getpid()}\n".encode("utf-8"))
+
+        policy = PrunePolicy(runs_dir=runs, include_tmp=False, include_media=False, include_scratch=True)
+        report = run_prune(policy, ledger=ledger, apply=True)
+        self.assertTrue(report.ok, report.errors)
+        self.assertTrue((scratch / "recording.mp4").is_file())
+        self.assertEqual(report.deleted_count, 0)
+
+        direct = cleanup_run_ui_scratch(runs / "run-done", dry_run=False)
+        self.assertTrue((scratch / "recording.mp4").is_file())
+        self.assertTrue(any("skip active ui-verify" in err for err in direct["errors"]))
+
+    def test_dual_ledger_same_active_run_protects_work_dirs_from_both_ledgers(self) -> None:
+        home = self.root / "dual-home"
+        home_runs = home / "runs"
+        home_db = home / "ledger.db"
+        scan = self.root / "dual-scan"
+        work_a = scan / "hflow-work-a"
+        work_b = scan / "hflow-work-b"
+        for wd in (work_a, work_b):
+            _write(wd / "f.txt", b"ok")
+            (wd / ".git").write_text("gitdir: ../repo.git\n", encoding="utf-8")
+            _backdate(wd, hours=72)
+
+        spec = ExecutionSpec("task", "project", "/repo", "title", "desc", request_id="req-dual-wd")
+        l1 = Ledger(home_db, home_runs)
+        l1.create_run(spec, run_id="run-shared", base_sha="abc", resolved_mode="decompose")
+        l1.update_run_status("run-shared", "awaiting_closeout", summary={"work_dir": str(work_a)})
+
+        override_db = scan / "override.db"
+        l2 = Ledger(override_db, scan / "runs")
+        l2.create_run(spec, run_id="run-shared", base_sha="abc", resolved_mode="decompose")
+        l2.update_run_status("run-shared", "awaiting_closeout", summary={"work_dir": str(work_b)})
+
+        policy = PrunePolicy(tmp_dirs=[scan], tmp_max_age_hours=1, include_media=False, include_scratch=False)
+        with patch.dict(os.environ, {"HFLOW_LEDGER_DB": str(override_db)}), \
+                patch("hflow.prune.hflow_home", return_value=home):
+            report = run_prune(policy, apply=True)
+        self.assertTrue(report.ok, report.errors)
+        self.assertTrue((work_a / "f.txt").is_file())
+        self.assertTrue((work_b / "f.txt").is_file())
+
 
 if __name__ == "__main__":
     unittest.main()

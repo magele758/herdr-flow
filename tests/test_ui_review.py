@@ -2019,6 +2019,69 @@ class FunctionalCriteriaAndRoutingTests(unittest.TestCase):
         self.assertEqual(result.secondary_review["cli"], "claude")
         self.assertEqual(result.decision, "pass")
 
+    def test_criterion_matching_rejects_prefix_collision_and_contradicting_fails(self) -> None:
+        prefix = "A" * 410
+        configured = [f"{prefix} expected-alpha"]
+        short_echo = ui_review._criterion_prompt_label(configured[0])
+
+        # 1) Different full criterion sharing the same 400-char prefix must NOT satisfy
+        wrong_long = [{"criterion": f"{prefix} different-beta", "status": "pass", "evidence": "seen", "timestamp_sec": 1.0}]
+        self.assertFalse(ui_review.configured_criteria_satisfied(wrong_long, configured))
+
+        # 2) Pass followed by fail under the same shortened prompt echo must FAIL
+        pass_then_fail = [
+            {"criterion": short_echo, "status": "pass", "evidence": "seen", "timestamp_sec": 1.0},
+            {"criterion": short_echo, "status": "fail", "evidence": "broken", "timestamp_sec": 2.0},
+        ]
+        self.assertFalse(ui_review.configured_criteria_satisfied(pass_then_fail, configured))
+
+        # 3) Full-label pass contradicted by shortened-label fail must FAIL
+        full_pass_short_fail = [
+            {"criterion": configured[0], "status": "pass", "evidence": "seen", "timestamp_sec": 1.0},
+            {"criterion": short_echo, "status": "fail", "evidence": "contradicted", "timestamp_sec": 2.0},
+        ]
+        self.assertFalse(ui_review.configured_criteria_satisfied(full_pass_short_fail, configured))
+
+        # 4) Exact unambiguous shortened echo with pass+evidence satisfies
+        short_pass = [{"criterion": short_echo, "status": "pass", "evidence": "verified", "timestamp_sec": 1.0}]
+        self.assertTrue(ui_review.configured_criteria_satisfied(short_pass, configured))
+
+    def test_dual_review_runs_second_pass_after_native_video_failover(self) -> None:
+        vid = self.tmp / "recording.mp4"
+        vid.write_bytes(b"\x00\x00\x00\x18ftypmp42" + b"\x00" * 4096)
+        kf = self.tmp / "kf_01.png"
+        kf.write_bytes(_make_png_bytes(32, 32, solid_rgb=None))
+        resources = _FakeResources({"agy", "codex", "grok"}, stack=self.stack)
+        calls: list[str] = []
+
+        def fake_popen(cmd, **kwargs):
+            del kwargs
+            calls.append(cmd[0])
+            if cmd[0] == "agy":
+                return _FakePopen(stdout="", stderr="print_timeout", returncode=3)
+            if cmd[0] == "codex":
+                verdict_json = json.dumps(_pass_verdict("kf_01.png", "Codex saw frames."))
+                jsonl = "\n".join([
+                    json.dumps({"type": "item.completed", "item": {"type": "agent_message", "text": verdict_json}}),
+                    json.dumps({"type": "turn.completed", "usage": {"input_tokens": 10, "output_tokens": 2}}),
+                ])
+                return _FakePopen(stdout=jsonl)
+            return _FakePopen(stdout=json.dumps(_pass_verdict("kf_01.png", "Grok second pass agrees.")))
+
+        with mock.patch("hflow.ui_review.shutil.which", return_value=None), \
+             mock.patch("hflow.ui_review.subprocess.Popen", side_effect=fake_popen):
+            result = ui_review.run_vlm_review(
+                video_path=vid,
+                keyframe_paths=[kf],
+                policy=UiVerifyPolicy(reviewer="agy:gemini-4-carbon-low", review_mode="video", dual_review=True),
+                resources=resources,
+                model_stack_obj=self.stack,
+            )
+        self.assertEqual(calls, ["agy", "codex", "grok"])
+        self.assertEqual(result.review_meta["cli"], "codex")
+        self.assertEqual(result.secondary_review["cli"], "grok")
+        self.assertEqual(result.decision, "pass")
+
 
 if __name__ == "__main__":
     unittest.main()

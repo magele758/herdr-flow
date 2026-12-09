@@ -703,6 +703,28 @@ class RepoRulesUiTests(unittest.TestCase):
         loaded = {item.pack_id: item for item in repo_rules.load_rule_packs(self.home)}
         self.assertEqual(loaded["sample"].ui_verify, {})
 
+    def test_formation_cleanup_refuses_symlinked_run_dir_without_fallback_bypass(self):
+        other_run = self.home / "runs" / "run-other"
+        other_scratch = other_run / "ui-verify" / "uiv-1"
+        other_scratch.mkdir(parents=True)
+        marker = other_scratch / "keep.mp4"
+        marker.write_bytes(b"keep")
+        link_run = self.home / "runs" / "run-link"
+        link_run.symlink_to(other_run)
+
+        formations.FormationOrchestrator._remove_leftover_ui_verify(link_run)
+        self.assertTrue(marker.is_file())
+
+        class _StubLedger:
+            def run_dir(self, _rid: str) -> Path:
+                return link_run
+
+        coord = formations.FormationOrchestrator.__new__(formations.FormationOrchestrator)
+        coord.ledger = _StubLedger()
+        coord.run_id = "run-link"
+        coord._cleanup_ui_scratch()
+        self.assertTrue(marker.is_file())
+
 
 if __name__ == "__main__":
     unittest.main()

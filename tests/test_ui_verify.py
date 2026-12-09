@@ -1807,6 +1807,111 @@ class ExistingVideoReviewTests(unittest.TestCase):
         sym = capture_ui(UiVerifyPolicy(video_path=str(link)), work_dir=str(self.root), output_dir=self.root / "o3")
         self.assertEqual((sym.status, sym.reason), ("capture_error", "unsafe_output"))
 
+    def test_closeout_gate_inherits_spec_criteria_and_config_block_on_p1(self) -> None:
+        v_no_criteria = AuditVerdict(
+            passed=True,
+            verify_passed=True,
+            auditor_runner="agy",
+            summary="UI visual: P0×0 P1×1 ok",
+            kind="ui_visual",
+            decision="pass",
+            run_id="run-g",
+            task_id="t1",
+            attempt_id="a1",
+            subject_sha="sha123",
+            findings=[
+                {"type": UI_TELEMETRY_SUMMARY_TYPE, "severity": "info"},
+                {"severity": "P1", "summary": "minor contrast"},
+            ],
+        )
+        # 1) Inherited spec_criteria blocks when verdict did not check it
+        gate_crit = closeout_gate(
+            _Ledger([v_no_criteria]),
+            "run-g",
+            head_sha="sha123",
+            policy=UiVerifyPolicy(mode="always"),
+            spec_criteria=["Model switches immediately after save"],
+        )
+        self.assertTrue(gate_crit.blocked)
+        self.assertEqual(gate_crit.state, "blocked")
+
+        # 2) Config-level block_on=p1 blocks when policy did not explicitly set block_on
+        gate_p1 = closeout_gate(
+            _Ledger([v_no_criteria]),
+            "run-g",
+            head_sha="sha123",
+            cfg={"mode": "always", "block_on": "p1"},
+            policy=UiVerifyPolicy(mode="always"),
+        )
+        self.assertTrue(gate_p1.blocked)
+        self.assertEqual(gate_p1.state, "blocked")
+
+    def test_skip_review_redacts_criterion_secrets(self) -> None:
+        secret = "sk-" + "1234567890abcdefghij"
+        policy = UiVerifyPolicy(mode="always", acceptance_criteria=[f"Use key={secret} safely"])
+        cap = UiCaptureResult(status="captured", telemetry={"console_errors": [], "pageerrors": [], "http_errors": []})
+        res = ui_verify._skip_review_result(cap, policy)
+        serialized = json.dumps(res.to_dict(), ensure_ascii=False)
+        self.assertEqual(res.decision, "fail")
+        self.assertNotIn(secret, serialized)
+
+    def test_publish_falls_back_to_alt_when_primary_oversized_or_trimmed(self) -> None:
+        big_primary = self.root / "review.mp4"
+        big_primary.write_bytes(b"x" * 2048)
+        small_raw = self.root / "recording.webm"
+        small_raw.write_bytes(b"y" * 256)
+        frame = self.root / "kf.png"
+        frame.write_bytes(b"z" * 64)
+        cap = UiCaptureResult(
+            status="captured",
+            video_path=str(big_primary),
+            video_alt_paths=[str(small_raw)],
+            keyframe_paths=[str(frame)],
+            telemetry={"console_errors": [], "pageerrors": [], "http_errors": []},
+        )
+        review = ui_review.VlmReviewResult(decision="pass", summary="ok")
+        mem = _Memory()
+        with patch.object(ui_verify, "_MAX_PUBLISH_BYTES", 1024):
+            pub = publish_ui_verify_bundle(
+                mem,
+                run_id="run-v",
+                task_id="t1",
+                attempt_id="a1",
+                base_sha="b",
+                subject_sha="s",
+                capture=cap,
+                review=review,
+                scratch_dir=self.root,
+                keep_raw_alt_video=False,
+            )
+        published_videos = [p.name for kind, p in mem.files[0] if kind == "ui_video"]
+        self.assertEqual(published_videos, ["recording.webm"])
+        self.assertEqual(pub["verdict"].decision, "pass")
+
+        # When primary was trimmed shorter than source, keep full recording alt too
+        trimmed_cap = UiCaptureResult(
+            status="captured",
+            video_path=str(small_raw),
+            video_alt_paths=[str(big_primary)],
+            keyframe_paths=[str(frame)],
+            telemetry={"console_errors": [], "pageerrors": [], "http_errors": [], "video_trimmed": True},
+        )
+        mem2 = _Memory()
+        publish_ui_verify_bundle(
+            mem2,
+            run_id="run-v2",
+            task_id="t1",
+            attempt_id="a1",
+            base_sha="b",
+            subject_sha="s",
+            capture=trimmed_cap,
+            review=review,
+            scratch_dir=self.root,
+            keep_raw_alt_video=False,
+        )
+        published_videos2 = [p.name for kind, p in mem2.files[0] if kind == "ui_video"]
+        self.assertEqual(published_videos2, ["recording.webm", "review.mp4"])
+
 
 if __name__ == "__main__":
     unittest.main()

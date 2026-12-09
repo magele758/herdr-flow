@@ -2867,50 +2867,50 @@ def _configured_criterion_gaps(
 
     Omitted and unverified rows do not pass. A failed row the user did not
     request is ignored so the model cannot invent extra blocking goals.
-    One result row can satisfy only one configured criterion. A truncated
-    prompt echo counts only when that prompt label belongs to exactly one
-    criterion. Fail outranks pass when two rows collapse to the same id.
+    A shortened prompt echo matches only when the row's own full identity
+    literally equals that unique prompt label (not a different >400-char string
+    sharing a 400-char prefix). When multiple rows match the same configured
+    criterion (including full-label vs shortened-label contradictions), the
+    worst status wins (fail > unverified > pass without evidence > pass).
     """
     rows = [item for item in criteria_results if isinstance(item, dict)]
-    best_by_identity: dict[str, int] = {}
-    for index, row in enumerate(rows):
-        key = _criterion_identity(str(row.get("criterion") or ""))
-        if not key:
-            continue
-        previous = best_by_identity.get(key)
-        rank = _CRITERION_STATUS_RANK.get(str(row.get("status") or "").strip().lower(), 1)
-        if previous is None:
-            best_by_identity[key] = index
-            continue
-        prev_rank = _CRITERION_STATUS_RANK.get(str(rows[previous].get("status") or "").strip().lower(), 1)
-        if rank >= prev_rank:
-            best_by_identity[key] = index
+    row_ids = [_criterion_identity(str(row.get("criterion") or "")) for row in rows]
     prompt_of = [_criterion_key(label) for label in configured]
     prompt_counts: dict[str, int] = {}
     for key in prompt_of:
         prompt_counts[key] = prompt_counts.get(key, 0) + 1
-    used: set[int] = set()
+
+    def _row_severity(row: dict[str, Any]) -> tuple[int, int]:
+        st = str(row.get("status") or "").strip().lower()
+        ev = str(row.get("evidence") or "").strip()
+        if st == "fail":
+            return (3, 1 if ev else 0)
+        if st == "unverified":
+            return (2, 1 if ev else 0)
+        if st == "pass":
+            return (0, 1) if ev else (1, 0)
+        return (2, 0)
+
     assigned: list[dict[str, Any] | None] = [None] * len(configured)
     for index, label in enumerate(configured):
-        row_index = best_by_identity.get(_criterion_identity(label))
-        if row_index is None or row_index in used:
-            continue
-        used.add(row_index)
-        assigned[index] = rows[row_index]
-    for index, _label in enumerate(configured):
-        if assigned[index] is not None:
-            continue
-        prompt = prompt_of[index]
-        if prompt_counts.get(prompt, 0) != 1:
-            continue
-        for row_index, row in enumerate(rows):
-            if row_index in used:
+        full_id = _criterion_identity(label)
+        prompt_id = prompt_of[index]
+        allow_prompt_alias = bool(prompt_id) and prompt_counts.get(prompt_id, 0) == 1
+        matched: list[dict[str, Any]] = []
+        for row, rid in zip(rows, row_ids):
+            if not rid:
                 continue
-            if _criterion_key(str(row.get("criterion") or "")) != prompt:
-                continue
-            used.add(row_index)
-            assigned[index] = row
-            break
+            if rid == full_id or (allow_prompt_alias and rid == prompt_id):
+                matched.append(row)
+        if matched:
+            best = matched[0]
+            best_sev = _row_severity(best)
+            for cand in matched[1:]:
+                cand_sev = _row_severity(cand)
+                if cand_sev >= best_sev:
+                    best = cand
+                    best_sev = cand_sev
+            assigned[index] = best
     gaps: list[dict[str, Any]] = []
     for label, row in zip(configured, assigned):
         status = str(row.get("status") or "").strip().lower() if row else ""
@@ -3978,15 +3978,11 @@ def run_vlm_review(
         break
 
     secondary_review: dict[str, Any] = {}
-    # Image-only reviewers such as grok never reach video/hybrid, but
-    # --ui-dual-review still requests a second heterogeneous keyframe pass.
-    wants_second_pass = active_selection.effective_tier in ("video", "hybrid") or (
-        selection.capability == "image_only"
-    )
+    # Whenever --ui-dual-review is enabled and keyframes exist, always attempt a
+    # second heterogeneous keyframe pass (including after native-video failover).
     if (
         raw_verdict is not None
         and eff_policy.dual_review
-        and wants_second_pass
         and stage0.valid_keyframes
     ):
         dual_selection = _select_heterogeneous_image_reviewer(

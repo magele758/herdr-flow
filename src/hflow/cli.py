@@ -876,7 +876,7 @@ def _cmd_ui_verify_run(args: argparse.Namespace) -> int:
     restore_status = ""
     if ledger is not None and run is not None and run_id:
         current_status = str(run.get("status") or "")
-        if current_status in {"planned", "preflight"}:
+        if current_status and current_status not in {"running", "paused"}:
             ledger.update_run_status(run_id, "running")
             restore_status = current_status
     try:
@@ -1149,6 +1149,7 @@ def _closeout_ui_gate(args: argparse.Namespace, spec: ExecutionSpec, ledger: Led
         changed_paths=changed,
         work_dir=str(work),
         policy=spec.ui_verify,
+        spec_criteria=list(spec.criteria or []),
     )
 
 
@@ -1165,7 +1166,12 @@ def _status_ui_verify(ledger: Ledger, run: dict) -> tuple[str, dict[str, Any] | 
     repo = spec.repo_path or run.get("repo_path") or "."
     work = (run.get("summary") or {}).get("work_dir") or repo
     gate = ui_verify.closeout_gate(
-        ledger, run_id, head_sha=_git_head(str(work)), policy=spec.ui_verify, work_dir=str(work),
+        ledger,
+        run_id,
+        head_sha=_git_head(str(work)),
+        policy=spec.ui_verify,
+        work_dir=str(work),
+        spec_criteria=list(spec.criteria or []),
     )
     return f"  ui-verify {gate.state} P0×{gate.p0_count} P1×{gate.p1_count}", gate.to_dict()
 
