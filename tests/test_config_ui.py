@@ -142,6 +142,28 @@ class ConfigUiTests(unittest.TestCase):
         html = config_ui.render_config_html(initial_state=state, api_token="tok")
         self.assertNotIn("confirm(", html)
 
+    def test_ui_verify_bool_toggles_validate_and_render(self):
+        state = self.mutate("set_ui_verify", dual_review=True, cleanup_raw_capture=False)
+        ui = state["ui_verify"]
+        self.assertIs(ui["dual_review"], True)
+        self.assertIs(ui["cleanup_raw_capture"], False)
+        stored = json.loads(self.config_path.read_text(encoding="utf-8"))["ui_verify"]
+        self.assertIs(stored["dual_review"], True)
+        self.assertIs(stored["cleanup_raw_capture"], False)
+        before = self.config_path.read_bytes()
+        for key, value in (("dual_review", "yes"), ("cleanup_raw_capture", 0), ("dual_review", None)):
+            with self.subTest(key=key, value=value):
+                with self.assertRaisesRegex(ValueError, f"Expected boolean for {key}"):
+                    self.mutate("set_ui_verify", **{key: value})
+                self.assertEqual(self.config_path.read_bytes(), before)
+        html = config_ui.render_config_html(initial_state=config_ui.get_config_state(**self.options))
+        self.assertIn("if(tab===3)", html)
+        self.assertIn("双轨复核（视频+关键帧）", html)
+        self.assertIn("发布后清理原始抓拍", html)
+        self.assertIn("dual_review:dualReview.checked", html)
+        self.assertIn("cleanup_raw_capture:cleanupRaw.checked", html)
+        self.assertIn("mutate('set_ui_verify',changes)", html)
+
     def test_refresh_catalog_publishes_discovery_without_writing_config(self):
         with patch.object(model_stack, "discover_all_clis", return_value=self.catalog()) as discover:
             config_ui.get_config_state(**self.options)

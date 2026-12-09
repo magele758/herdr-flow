@@ -504,6 +504,22 @@ class OfflineHtmlTests(UiFixture):
                                                        viz_web._VIEW_JS.index("function transform(")])
         self.assertIn("focus", viz_web._VIEW_JS[viz_web._VIEW_JS.index("const focusParam"):])
 
+    def test_render_ui_media_paints_criteria_results_and_secondary_review(self):
+        js = viz_web._VIEW_JS
+        body = js[js.index("function renderUiMedia("):js.index("function transform(")]
+        for token in (
+            "criteria_results", "secondary_review", "功能标准", "ui-criterion", "ui-quote",
+            "PASS", "FAIL", "UNVERIFIED", "timestamp_sec", "evidence", "双轨复核",
+            '!("criteria_results" in uv)', '!("secondary_review" in uv)',
+        ):
+            self.assertIn(token, body)
+        self.assertNotIn("innerHTML", body)
+        self.assertIn("[node.id, uv.manifest_id, uv.decision, uv.stale", body)
+        page = viz_web.render_standalone_html({"nodes": []})
+        self.assertIn("function paintReview(", page)
+        self.assertIn("criteria_results", page)
+        self.assertIn("secondary_review", page)
+
 
 if __name__ == "__main__":
     unittest.main()
