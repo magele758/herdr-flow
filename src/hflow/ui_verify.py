@@ -48,7 +48,8 @@ _OUTPUT_TAIL_LIMIT = 4000
 _TEXT_LIMIT = 500
 _SELECTOR_LIMIT = 500
 _FILL_LIMIT = 4000
-_KEYFRAME_TARGET = 6
+_KEYFRAME_TARGET = 12
+_CONTACT_SHEET_CAP = 6
 
 _READONLY_ROLES = frozenset({"auditor", "readonly"})
 _STRONG_SUFFIXES = frozenset({
@@ -946,46 +947,60 @@ function redact(text) {
   const push = (bucket, item) => {
     if (telemetry[bucket].length < 50) telemetry[bucket].push(item);
   };
-  const browser = await playwright.chromium.launch({ headless: true });
-  const context = await browser.newContext({
-    viewport: { width: 1280, height: 720 },
-    recordVideo: { dir: outDir, size: { width: 1280, height: 720 } },
-  });
-  const page = await context.newPage();
-  if (!spec.allowRemote) {
-    await context.route("**/*", (route) => {
-      const rawUrl = route.request().url();
-      if (/^https?:/i.test(rawUrl)) {
-        try {
-          const host = new URL(rawUrl).hostname.toLowerCase();
-          if (host !== "127.0.0.1" && host !== "localhost" && host !== "::1" && host !== "[::1]") {
+  let code = 0;
+  let autoShots = 0;
+  let browser;
+  let context;
+  try {
+    browser = await playwright.chromium.launch({ headless: true });
+    context = await browser.newContext({
+      viewport: { width: 1280, height: 720 },
+      recordVideo: { dir: outDir, size: { width: 1280, height: 720 } },
+    });
+    const page = await context.newPage();
+    if (!spec.allowRemote) {
+      await context.route("**/*", (route) => {
+        const rawUrl = route.request().url();
+        if (/^https?:/i.test(rawUrl)) {
+          try {
+            const host = new URL(rawUrl).hostname.toLowerCase();
+            if (host !== "127.0.0.1" && host !== "localhost" && host !== "::1" && host !== "[::1]") {
+              return route.abort("blockedbyclient");
+            }
+          } catch (_e) {
             return route.abort("blockedbyclient");
           }
-        } catch (_e) {
-          return route.abort("blockedbyclient");
         }
-      }
-      return route.continue();
+        return route.continue();
+      });
+    }
+    page.on("console", (msg) => {
+      if (msg.type() === "error") push("console_errors", { text: redact(msg.text()) });
     });
-  }
-  page.on("console", (msg) => {
-    if (msg.type() === "error") push("console_errors", { text: redact(msg.text()) });
-  });
-  page.on("pageerror", (err) => push("pageerrors", { text: redact(err && err.message) }));
-  page.on("response", (res) => {
-    if (res.status() >= 400) push("http_errors", { status: res.status(), url: redact(res.url()) });
-  });
-  let code = 0;
-  try {
+    page.on("pageerror", (err) => push("pageerrors", { text: redact(err && err.message) }));
+    page.on("response", (res) => {
+      if (res.status() >= 400) push("http_errors", { status: res.status(), url: redact(res.url()) });
+    });
+    const snapAuto = async (op) => {
+      if (!spec.autoActionScreenshots) return;
+      if (op !== "goto" && op !== "click" && op !== "fill") return;
+      if (autoShots >= 12) return;
+      autoShots += 1;
+      const name = "act-" + String(autoShots).padStart(2, "0") + "-" + op;
+      await page.screenshot({ path: path.join(frames, name + ".png") });
+    };
     for (const action of spec.actions || []) {
       const timeout = action.timeoutMs || 10000;
       if (action.op === "goto") {
         const target = /^https?:\/\//i.test(action.url) ? action.url : new URL(action.url, spec.baseUrl).toString();
         await page.goto(target, { waitUntil: "domcontentloaded", timeout });
+        await snapAuto("goto");
       } else if (action.op === "click") {
         await page.click(action.selector, { timeout });
+        await snapAuto("click");
       } else if (action.op === "fill") {
         await page.fill(action.selector, action.text || "", { timeout });
+        await snapAuto("fill");
       } else if (action.op === "wait") {
         if (action.until === "networkidle") await page.waitForLoadState("networkidle", { timeout });
         else if (typeof action.ms === "number") await page.waitForTimeout(Math.min(action.ms, 10000));
@@ -1001,9 +1016,14 @@ function redact(text) {
   } catch (err) {
     push("pageerrors", { text: redact(err && err.message) });
     code = code || 3;
+  } finally {
+    if (context) {
+      try { await context.close(); } catch (_closeErr) {}
+    }
+    if (browser) {
+      try { await browser.close(); } catch (_closeErr) {}
+    }
   }
-  await context.close();
-  await browser.close();
   const videos = fs.readdirSync(outDir).filter((name) => name.endsWith(".webm") || name.endsWith(".mp4"));
   if (videos.length && !fs.existsSync(path.join(outDir, "recording.webm")) && !fs.existsSync(path.join(outDir, "recording.mp4"))) {
     const first = videos[0];
@@ -1041,25 +1061,37 @@ def push(bucket, item):
 from playwright.sync_api import sync_playwright
 
 code = 0
+auto_shots = {"n": 0}
 with sync_playwright() as playwright:
-    browser = playwright.chromium.launch(headless=True)
-    context = browser.new_context(viewport={"width": 1280, "height": 720}, record_video_dir=str(out), record_video_size={"width": 1280, "height": 720})
-    page = context.new_page()
-    if not spec.get("allowRemote"):
-        from urllib.parse import urlsplit as _urlsplit
-        def _guard_route(route):
-            raw_url = route.request.url
-            if raw_url.lower().startswith(("http://", "https://")):
-                host = (_urlsplit(raw_url).hostname or "").lower()
-                if host not in ("127.0.0.1", "localhost", "::1"):
-                    route.abort("blockedbyclient")
-                    return
-            route.continue_()
-        context.route("**/*", _guard_route)
-    page.on("console", lambda msg: push("console_errors", {"text": redact(msg.text)}) if msg.type == "error" else None)
-    page.on("pageerror", lambda err: push("pageerrors", {"text": redact(getattr(err, "message", err))}))
-    page.on("response", lambda res: push("http_errors", {"status": res.status, "url": redact(res.url)}) if res.status >= 400 else None)
+    browser = None
+    context = None
     try:
+        browser = playwright.chromium.launch(headless=True)
+        context = browser.new_context(viewport={"width": 1280, "height": 720}, record_video_dir=str(out), record_video_size={"width": 1280, "height": 720})
+        page = context.new_page()
+        if not spec.get("allowRemote"):
+            from urllib.parse import urlsplit as _urlsplit
+            def _guard_route(route):
+                raw_url = route.request.url
+                if raw_url.lower().startswith(("http://", "https://")):
+                    host = (_urlsplit(raw_url).hostname or "").lower()
+                    if host not in ("127.0.0.1", "localhost", "::1"):
+                        route.abort("blockedbyclient")
+                        return
+                route.continue_()
+            context.route("**/*", _guard_route)
+        page.on("console", lambda msg: push("console_errors", {"text": redact(msg.text)}) if msg.type == "error" else None)
+        page.on("pageerror", lambda err: push("pageerrors", {"text": redact(getattr(err, "message", err))}))
+        page.on("response", lambda res: push("http_errors", {"status": res.status, "url": redact(res.url)}) if res.status >= 400 else None)
+        def snap_auto(op):
+            if not spec.get("autoActionScreenshots"):
+                return
+            if op not in ("goto", "click", "fill"):
+                return
+            if auto_shots["n"] >= 12:
+                return
+            auto_shots["n"] += 1
+            page.screenshot(path=str(frames / f"act-{auto_shots['n']:02d}-{op}.png"))
         for action in spec.get("actions") or []:
             timeout = int(action.get("timeoutMs") or 10000)
             op = action.get("op")
@@ -1069,10 +1101,13 @@ with sync_playwright() as playwright:
                     from urllib.parse import urljoin
                     target = urljoin(spec["baseUrl"], target)
                 page.goto(target, wait_until="domcontentloaded", timeout=timeout)
+                snap_auto("goto")
             elif op == "click":
                 page.click(action["selector"], timeout=timeout)
+                snap_auto("click")
             elif op == "fill":
                 page.fill(action["selector"], action.get("text") or "", timeout=timeout)
+                snap_auto("fill")
             elif op == "wait":
                 if action.get("until") == "networkidle":
                     page.wait_for_load_state("networkidle", timeout=timeout)
@@ -1091,8 +1126,17 @@ with sync_playwright() as playwright:
     except Exception as exc:
         push("pageerrors", {"text": redact(exc)})
         code = code or 3
-    context.close()
-    browser.close()
+    finally:
+        if context is not None:
+            try:
+                context.close()
+            except Exception:
+                pass
+        if browser is not None:
+            try:
+                browser.close()
+            except Exception:
+                pass
 
 videos = [p for p in out.iterdir() if p.suffix in (".webm", ".mp4")]
 if videos and not (out / "recording.webm").exists() and not (out / "recording.mp4").exists():
@@ -1122,17 +1166,21 @@ def _probe_runners(work_dir: str, policy: UiVerifyPolicy) -> tuple[str, str, str
                 key = ("node", node, modules, version)
                 cached = _cache_get(key)
                 if cached is None:
-                    script = Path(tempfile.mkdtemp(prefix="hflow-ui-probe-")) / "probe.cjs"
-                    _write_private(script, _NODE_PROBE)
-                    code, output, timed_out = _run_group(
-                        [node, str(script)],
-                        cwd=work_dir,
-                        env=_child_env(None, NODE_PATH=modules),
-                        timeout=_PROBE_TIMEOUT_SECS,
-                    )
-                    detail = redact_text(output.decode("utf-8", "replace"))
-                    ok = code == 0 and not timed_out
-                    _cache_put(key, ok, detail)
+                    probe_dir = Path(tempfile.mkdtemp(prefix="hflow-ui-probe-"))
+                    try:
+                        script = probe_dir / "probe.cjs"
+                        _write_private(script, _NODE_PROBE)
+                        code, output, timed_out = _run_group(
+                            [node, str(script)],
+                            cwd=work_dir,
+                            env=_child_env(None, NODE_PATH=modules),
+                            timeout=_PROBE_TIMEOUT_SECS,
+                        )
+                        detail = redact_text(output.decode("utf-8", "replace"))
+                        ok = code == 0 and not timed_out
+                        _cache_put(key, ok, detail)
+                    finally:
+                        shutil.rmtree(probe_dir, ignore_errors=True)
                 else:
                     ok, detail = cached
                 if ok:
@@ -1146,17 +1194,21 @@ def _probe_runners(work_dir: str, policy: UiVerifyPolicy) -> tuple[str, str, str
         key = ("python", python)
         cached = _cache_get(key)
         if cached is None:
-            script = Path(tempfile.mkdtemp(prefix="hflow-ui-probe-")) / "probe.py"
-            _write_private(script, _PY_PROBE)
-            code, output, timed_out = _run_group(
-                [python, str(script)],
-                cwd=work_dir,
-                env=_child_env(None),
-                timeout=_PROBE_TIMEOUT_SECS,
-            )
-            detail = redact_text(output.decode("utf-8", "replace"))
-            ok = code == 0 and not timed_out
-            _cache_put(key, ok, detail)
+            probe_dir = Path(tempfile.mkdtemp(prefix="hflow-ui-probe-"))
+            try:
+                script = probe_dir / "probe.py"
+                _write_private(script, _PY_PROBE)
+                code, output, timed_out = _run_group(
+                    [python, str(script)],
+                    cwd=work_dir,
+                    env=_child_env(None),
+                    timeout=_PROBE_TIMEOUT_SECS,
+                )
+                detail = redact_text(output.decode("utf-8", "replace"))
+                ok = code == 0 and not timed_out
+                _cache_put(key, ok, detail)
+            finally:
+                shutil.rmtree(probe_dir, ignore_errors=True)
         else:
             ok, detail = cached
         if ok:
@@ -1308,6 +1360,59 @@ def _tool_path(name: str) -> str:
     return found or ""
 
 
+def _evenly_spaced(items: list[str], limit: int) -> list[str]:
+    """Pick up to ``limit`` items, including both ends when the list is longer."""
+    if limit <= 0 or not items:
+        return []
+    if len(items) <= limit:
+        return list(items)
+    if limit == 1:
+        return [items[0]]
+    last = len(items) - 1
+    chosen: list[str] = []
+    seen: set[int] = set()
+    for step in range(limit):
+        index = int(round(step * last / (limit - 1)))
+        if index in seen:
+            continue
+        seen.add(index)
+        chosen.append(items[index])
+    if len(chosen) < limit:
+        for index, item in enumerate(items):
+            if index in seen:
+                continue
+            seen.add(index)
+            chosen.append(item)
+            if len(chosen) >= limit:
+                break
+    return chosen
+
+
+def _contact_sheet_graph(count: int) -> str:
+    """Build a filter that tiles ``count`` stills. Counts above 4 use ``tile`` with an exact frame count."""
+    if count == 2:
+        return "[0][1]hstack=inputs=2"
+    if count == 3:
+        return "[0][1]hstack=inputs=2[top];[top][2]vstack=inputs=2"
+    if count == 4:
+        return "[0][1]hstack=inputs=2[top];[2][3]hstack=inputs=2[bot];[top][bot]vstack=inputs=2"
+    columns = 3
+    rows = 2
+    scaled: list[str] = []
+    labels: list[str] = []
+    for index in range(count):
+        scaled.append(
+            f"[{index}:v]scale=640:360:force_original_aspect_ratio=decrease,"
+            f"pad=640:360:(ow-iw)/2:(oh-ih)/2,setsar=1[p{index}]"
+        )
+        labels.append(f"[p{index}]")
+    joined = ";".join(scaled)
+    return (
+        f"{joined};{''.join(labels)}concat=n={count}:v=1:a=0,"
+        f"tile={columns}x{rows}:nb_frames={count}"
+    )
+
+
 def _postprocess(result: UiCaptureResult, out: Path, policy: UiVerifyPolicy, *, cwd: str, env: dict[str, str]) -> None:
     if not result.video_path:
         return
@@ -1370,33 +1475,12 @@ def _postprocess(result: UiCaptureResult, out: Path, policy: UiVerifyPolicy, *, 
             result.keyframe_paths = fresh
     pngs = [path for path in result.keyframe_paths if Path(path).is_file() and not Path(path).is_symlink()]
     if len(pngs) >= 2:
-        selected = pngs[:_KEYFRAME_TARGET]
+        selected = _evenly_spaced(pngs, _CONTACT_SHEET_CAP)
         sheet = out / "contact-sheet.png"
-        columns = 2
-        rows = 2 if len(selected) <= 4 else 3
         inputs: list[str] = []
         for path in selected:
             inputs.extend(["-i", path])
-        if len(selected) == 2:
-            graph = "[0][1]hstack=inputs=2"
-        elif len(selected) == 3:
-            graph = "[0][1]hstack=inputs=2[top];[top][2]vstack=inputs=2"
-        elif len(selected) == 4:
-            graph = "[0][1]hstack=inputs=2[top];[2][3]hstack=inputs=2[bot];[top][bot]vstack=inputs=2"
-        else:
-            graph = f"tile={columns}x{rows}"
-            inputs = ["-i", selected[0]]
-            # Rebuild a tile from the frame directory when more than four frames exist.
-            graph = f"tile={columns}x{rows}"
-            code, _output, timed_out = _run_group(
-                [ffmpeg, "-y", *sum((["-i", path] for path in selected), []), "-filter_complex", f"tile={columns}x{rows}", str(sheet)],
-                cwd=cwd,
-                env=env,
-                timeout=_FFMPEG_TIMEOUT_SECS,
-            )
-            if code == 0 and not timed_out and sheet.is_file() and not sheet.is_symlink():
-                result.contact_sheet_path = str(sheet)
-            return
+        graph = _contact_sheet_graph(len(selected))
         code, _output, timed_out = _run_group(
             [ffmpeg, "-y", *inputs, "-filter_complex", graph, str(sheet)],
             cwd=cwd,
@@ -1524,6 +1608,7 @@ def _capture_mode_b(
             "outputDir": str(out),
             "baseUrl": base_url,
             "allowRemote": bool(policy.allow_remote),
+            "autoActionScreenshots": bool(policy.auto_action_screenshots),
             "actions": actions,
         }
         scenario_path = out / "scenario.json"
@@ -1689,12 +1774,53 @@ def publish_ui_verify_bundle(
     scratch_dir: Path | None = None,
     reviewer_label: str = "",
     review_mode: str = "",
+    keep_raw_alt_video: bool = False,
 ) -> dict[str, Any]:
     """Publish one artifact manifest and one ``ui_visual`` verdict."""
     scratch = Path(scratch_dir) if scratch_dir else None
+    created_scratch = False
     if scratch is None:
         anchor = _regular_file(capture.telemetry_path) or _regular_file(capture.video_path)
-        scratch = anchor.parent if anchor is not None else Path(tempfile.mkdtemp(prefix="hflow-ui-pub-"))
+        if anchor is not None:
+            scratch = anchor.parent
+        else:
+            scratch = Path(tempfile.mkdtemp(prefix="hflow-ui-pub-"))
+            created_scratch = True
+    try:
+        return _publish_ui_verify_into(
+            memory,
+            run_id=run_id,
+            task_id=task_id,
+            attempt_id=attempt_id,
+            base_sha=base_sha,
+            subject_sha=subject_sha,
+            capture=capture,
+            review=review,
+            scratch=scratch,
+            reviewer_label=reviewer_label,
+            review_mode=review_mode,
+            keep_raw_alt_video=keep_raw_alt_video,
+        )
+    finally:
+        if created_scratch:
+            shutil.rmtree(scratch, ignore_errors=True)
+
+
+def _publish_ui_verify_into(
+    memory: Any,
+    *,
+    run_id: str,
+    task_id: str,
+    attempt_id: str,
+    base_sha: str,
+    subject_sha: str,
+    capture: UiCaptureResult,
+    review: ui_review.VlmReviewResult,
+    scratch: Path,
+    reviewer_label: str = "",
+    review_mode: str = "",
+    keep_raw_alt_video: bool = False,
+) -> dict[str, Any]:
     scratch.mkdir(parents=True, exist_ok=True)
     mode = (review_mode or "").strip().lower()
     video_dropped = ""
@@ -1706,14 +1832,18 @@ def publish_ui_verify_bundle(
             video_dropped = "size"
         else:
             files.append(("ui_video", video))
-    for alt in capture.video_alt_paths:
-        alt_path = _regular_file(alt)
-        if alt_path is None or mode == "keyframes":
-            continue
-        if alt_path.stat().st_size > _MAX_PUBLISH_BYTES:
-            video_dropped = video_dropped or "size"
-            continue
-        files.append(("ui_video", alt_path))
+    # A transcoded review.mp4 already stands in for the raw .webm. Skip alt copies
+    # unless the caller explicitly keeps them, or there is no primary video at all.
+    publish_alts = mode != "keyframes" and (keep_raw_alt_video or video is None)
+    if publish_alts:
+        for alt in capture.video_alt_paths:
+            alt_path = _regular_file(alt)
+            if alt_path is None:
+                continue
+            if alt_path.stat().st_size > _MAX_PUBLISH_BYTES:
+                video_dropped = video_dropped or "size"
+                continue
+            files.append(("ui_video", alt_path))
     for frame in capture.keyframe_paths:
         frame_path = _regular_file(frame)
         if frame_path is not None and frame_path.stat().st_size <= _MAX_PUBLISH_BYTES:
@@ -1841,6 +1971,98 @@ def _task_context(spec: ExecutionSpec | UiVerifyPolicy) -> tuple[str, str]:
     return "", "medium"
 
 
+def _temp_roots() -> list[Path]:
+    roots: list[Path] = []
+    seen: set[str] = set()
+    for raw in (tempfile.gettempdir(), "/tmp"):
+        try:
+            resolved = Path(raw).resolve()
+        except OSError:
+            continue
+        key = str(resolved)
+        if key in seen or not resolved.is_dir():
+            continue
+        seen.add(key)
+        roots.append(resolved)
+    return roots
+
+
+def _is_under(path: Path, root: Path) -> bool:
+    try:
+        path.relative_to(root)
+    except ValueError:
+        return False
+    return path != root
+
+
+def _is_auto_capture_temp(path: Path) -> bool:
+    """True for mkdtemp dirs named ``hflow-ui-<token>`` and not probe/publish/test prefixes."""
+    prefix = "hflow-ui-"
+    name = path.name
+    if not name.startswith(prefix):
+        return False
+    rest = name[len(prefix):]
+    return bool(rest) and "-" not in rest
+
+
+def _infer_capture_temp(capture: UiCaptureResult) -> Path | None:
+    raw_paths = [
+        capture.video_path,
+        capture.telemetry_path,
+        capture.contact_sheet_path,
+        *list(capture.keyframe_paths or []),
+        *list(capture.video_alt_paths or []),
+    ]
+    for raw in raw_paths:
+        if not raw:
+            continue
+        current = Path(raw)
+        if current.suffix:
+            current = current.parent
+        for parent in (current, *current.parents):
+            if _is_auto_capture_temp(parent):
+                return parent
+            if parent == parent.parent:
+                break
+    return None
+
+
+def _cleanup_raw_capture(
+    capture: UiCaptureResult,
+    output_dir: str | Path,
+    run_dir: str | Path | None,
+) -> None:
+    """Remove a raw capture dir under ``run_dir/ui-verify/`` or an auto ``hflow-ui-*`` temp dir."""
+    candidates: list[Path] = []
+    if output_dir:
+        candidates.append(Path(output_dir))
+    else:
+        inferred = _infer_capture_temp(capture)
+        if inferred is not None:
+            candidates.append(inferred)
+    run_root: Path | None = None
+    if run_dir:
+        try:
+            run_root = (Path(run_dir).resolve() / "ui-verify")
+        except OSError:
+            run_root = None
+    temp_roots = _temp_roots()
+    for candidate in candidates:
+        try:
+            if candidate.is_symlink() or not candidate.exists() or not candidate.is_dir():
+                continue
+            resolved = candidate.resolve()
+        except OSError:
+            continue
+        if resolved.is_symlink():
+            continue
+        allowed = bool(run_root is not None and _is_under(resolved, run_root))
+        if not allowed and _is_auto_capture_temp(resolved):
+            allowed = any(_is_under(resolved, root) for root in temp_roots)
+        if allowed:
+            shutil.rmtree(resolved, ignore_errors=True)
+
+
 def run_ui_verification(
     spec_or_policy: ExecutionSpec | UiVerifyPolicy,
     *,
@@ -1872,6 +2094,16 @@ def run_ui_verification(
         updates["max_duration_secs"] = int(cfg["max_duration_secs"])
     if policy.block_on == defaults.block_on and cfg.get("block_on") and cfg["block_on"] != defaults.block_on:
         updates["block_on"] = str(cfg["block_on"])
+    if policy.dual_review == defaults.dual_review and "dual_review" in cfg:
+        cfg_dual = bool(cfg.get("dual_review"))
+        if cfg_dual != defaults.dual_review:
+            updates["dual_review"] = cfg_dual
+    if policy.cleanup_raw_capture == defaults.cleanup_raw_capture and "cleanup_raw_capture" in cfg:
+        cfg_cleanup = bool(cfg.get("cleanup_raw_capture"))
+        if cfg_cleanup != defaults.cleanup_raw_capture:
+            updates["cleanup_raw_capture"] = cfg_cleanup
+    if isinstance(spec_or_policy, ExecutionSpec) and not policy.acceptance_criteria and spec_or_policy.criteria:
+        policy.acceptance_criteria = list(spec_or_policy.criteria)
     if updates:
         policy = replace(policy, **updates)
         if isinstance(spec_or_policy, ExecutionSpec):
@@ -1980,6 +2212,7 @@ def run_ui_verification(
                 scratch_dir=Path(output_dir) if output_dir else None,
                 reviewer_label=policy.reviewer,
                 review_mode=policy.review_mode,
+                keep_raw_alt_video=bool(policy.keep_raw_alt_video),
             )
             manifest_id = str(published.get("manifest_id") or "")
             verdict_id = str(published.get("verdict_id") or "")
@@ -1990,6 +2223,8 @@ def run_ui_verification(
                     status = decision
         except Exception as exc:
             summary = redact_text(f"{summary} publish_failed: {exc}".strip(), limit=300)
+    if manifest_id and policy.cleanup_raw_capture:
+        _cleanup_raw_capture(capture, output_dir, run_dir)
     if ledger is not None and policy.required and run_id and task_id and attempt_id and hasattr(ledger, "save_verify_result"):
         try:
             if capture.status == "captured" and decision == "pass":
