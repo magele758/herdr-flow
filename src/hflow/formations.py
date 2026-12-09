@@ -1081,16 +1081,51 @@ class FormationOrchestrator:
         self._worker_event("job.started", attempt)
         self._worker_event("worker_spawned", attempt, terminal_id=str(tid or ""))
 
+    def _reap_orphaned_claims(self, workspace: str, paths: list[str] | tuple[str, ...]) -> list[str]:
+        reap_fn = getattr(self.ledger, "reap_orphaned_claims", None)
+        if not callable(reap_fn):
+            return []
+
+        def _is_gone(tid: str) -> bool:
+            try:
+                return bool(v1_driver._hc_terminal_confirmed_gone(tid))
+            except Exception:
+                return False
+
+        reaped = reap_fn(
+            workspace,
+            list(paths),
+            exclude_run_id=self.run_id,
+            is_terminal_gone=_is_gone,
+        )
+        if reaped:
+            print(
+                f"[hflow] Reaped {len(reaped)} orphaned write claim(s) from dead/completed run(s): "
+                f"{', '.join(reaped)}",
+                file=sys.stderr,
+                flush=True,
+            )
+        return reaped
+
     def _claim(self, attempt: _Attempt, lease_secs: float = 3600.0):
         task = attempt.task
-        if task.role == "integrator":
-            return self.ledger.acquire_claim(WriteClaim(
-                new_id("claim"), self.run_id, task.task_id, task.attempt_id, task.work_dir,
-                task.paths, time.time() + lease_secs,
-            ))
-        return self.memory.claim_write_scope(
-            self.run_id, task.task_id, task.attempt_id, task.work_dir, task.paths, lease_secs=lease_secs,
-        )
+
+        def _acquire():
+            if task.role == "integrator":
+                return self.ledger.acquire_claim(WriteClaim(
+                    new_id("claim"), self.run_id, task.task_id, task.attempt_id, task.work_dir,
+                    task.paths, time.time() + lease_secs,
+                ))
+            return self.memory.claim_write_scope(
+                self.run_id, task.task_id, task.attempt_id, task.work_dir, task.paths, lease_secs=lease_secs,
+            )
+
+        try:
+            return _acquire()
+        except LedgerConflictError:
+            if not self._reap_orphaned_claims(task.work_dir, task.paths):
+                raise
+            return _acquire()
 
     def _worker_result(self, attempt: _Attempt, raw: Any) -> None:
         attempt.result = raw if isinstance(raw, dict) else (

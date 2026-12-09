@@ -1033,6 +1033,8 @@ class ResourceManager:
             )
             return ["--print", *permissions]
         if binary == "agy":
+            if readonly:
+                return ["--print", "--mode", "plan", "--sandbox"]
             return ["--print", "--dangerously-skip-permissions"]
         if binary == "omp":
             return ["--print", "--auto-approve", "--approval-mode=yolo"]

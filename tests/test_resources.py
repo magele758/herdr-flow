@@ -123,8 +123,15 @@ class RunnerProfilesAndCommandsTests(ResourceTestCase):
         self.assertEqual(cmd[cmd.index("--permission-mode") + 1], "plan")
         self.assertEqual(cmd[cmd.index("--model") + 1], "sonnet")
         self.assertNotIn("--dangerously-skip-permissions", cmd)
+        cmd = self.resources.build_headless_cmd("agy:gemini-4-carbon-low", "Inspect", readonly=True)
+        self.assertEqual(cmd[0], "agy")
+        self.assertEqual(cmd[cmd.index("--mode") + 1], "plan")
+        self.assertIn("--sandbox", cmd)
+        self.assertEqual(cmd[cmd.index("--model") + 1], "gemini-4-carbon-low")
+        self.assertIn("--print=Inspect", cmd)
+        self.assertNotIn("--dangerously-skip-permissions", cmd)
         with self.assertRaises(ValueError):
-            self.resources.build_headless_cmd("agy", "Inspect", readonly=True)
+            self.resources.build_headless_cmd("grok", "Inspect", readonly=True)
 
     def test_cursor_legacy_and_unified_commands(self):
         legacy = self.resources.build_headless_cmd("cursor-mid", "Inspect")
@@ -272,14 +279,14 @@ class RunnerHealthTests(ResourceTestCase):
         self.assertIn("Executable not found: agy", result.reason)
         with patch("hflow.resources.shutil.which", return_value="/bin/agy"), \
                 patch("hflow.resources.subprocess.run", return_value=subprocess.CompletedProcess(
-                    [], 0, b"--print-timeout --dangerously-skip-permissions --model",
+                    [], 0, b"--print-timeout --dangerously-skip-permissions --mode --sandbox --model",
                 )):
             result = self.resources.probe_runner_health("agy", force=True)
         self.assertEqual(result.failure_domain, "cli_compat")
         self.assertIn("missing --print", result.reason)
 
     def test_healthy_agy_warns_only_without_explicit_model(self):
-        text = b"--print --dangerously-skip-permissions --model"
+        text = b"--print --dangerously-skip-permissions --mode --sandbox --model"
         with patch("hflow.resources.shutil.which", return_value="/bin/agy"), \
                 patch("hflow.resources.subprocess.run", return_value=subprocess.CompletedProcess([], 0, text)):
             result = self.resources.probe_runner_health("agy")
@@ -288,6 +295,14 @@ class RunnerHealthTests(ResourceTestCase):
             self.assertEqual(self.resources.probe_runner_health("agy:gemini-pro").reason, "")
             os.environ["HFLOW_AGY_MODEL"] = "gemini-pro"
             self.assertEqual(self.resources.probe_runner_health("agy", force=True).reason, "")
+        with patch("hflow.resources.shutil.which", return_value="/bin/agy"), \
+                patch("hflow.resources.subprocess.run", return_value=subprocess.CompletedProcess(
+                    [], 0, b"--print --dangerously-skip-permissions --model",
+                )):
+            missing_ro = self.resources.probe_runner_health("agy", force=True)
+            self.assertEqual(missing_ro.failure_domain, "cli_compat")
+            self.assertIn("--mode", missing_ro.reason)
+            self.assertIn("--sandbox", missing_ro.reason)
 
     def test_cursor_flags_and_model_listing_for_both_modes(self):
         for unified, flags in [
@@ -355,11 +370,11 @@ class RunnerSelectionTests(ResourceTestCase):
         ))
 
     def test_filters_readonly_family_and_empty_candidates(self):
-        self.seed_healthy("codex", "agy", "claude")
+        self.seed_healthy("codex", "agy", "grok", "claude")
         result = self.resources.healthy_runners(
-            ["codex", "agy", "claude"], require_readonly=True, exclude_families={"claude"},
+            ["codex", "agy", "grok", "claude"], require_readonly=True, exclude_families={"claude"},
         )
-        self.assertEqual([p.id for p in result], ["codex"])
+        self.assertEqual([p.id for p in result], ["codex", "agy"])
         self.assertEqual(self.resources.healthy_runners([]), [])
 
     def test_remote_cli_admission_without_local_binary_and_by_host(self):

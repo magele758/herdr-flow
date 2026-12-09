@@ -153,6 +153,21 @@ class HerdrFleetWorkerExecutor:
             lines.append("Inspect and report only. Keep all repository files unchanged.")
         if task.feedback_text or task.defects:
             lines.extend([task.feedback_text, *task.defects])
+        isolation = self.isolation
+        if isolation == "auto":
+            isolation = "worktree" if task.branch else "shared"
+        if task.readonly:
+            isolation = "shared"
+        directive = v1_driver.build_native_multi_agent_directive(
+            task.runner,
+            isolation=isolation,
+            readonly=task.readonly,
+            complexity=self.spec.complexity,
+            role=task.role,
+            owned_paths=task.paths,
+        )
+        if directive:
+            lines.append(directive)
         return "\n\n".join(lines)
 
     def spawn_worker(self, task: WorkerTask) -> dict[str, Any]:
@@ -214,7 +229,8 @@ class HerdrFleetWorkerExecutor:
             ready_file=ready,
         )
         handle.update(v1_driver.launch_hc_worker(
-            handle, new_id("batch"), batch_dir, prompt, ready, isolation, extra_env=extra_env,
+            handle, new_id("batch"), batch_dir, prompt, ready, isolation,
+            extra_env=extra_env, inject_multi_agent=False,
         ))
         resolved_view = contracts.resolve_worker_view(self.view)
         with self._lock:
@@ -965,6 +981,13 @@ class HerdrFleetWorkerExecutor:
             base = subject_sha or memory_ops.freeze_git_snapshot(repo, work_dir)
             audit_dir = self._materialize(repo, branch, base, audit=True)
             context["subject_sha"] = _git_output(audit_dir, "rev-parse", "--verify", "HEAD")
+            audit_multi_agent = ""
+            if depth == "deep":
+                directive = v1_driver.build_native_multi_agent_directive(
+                    runner, readonly=True, complexity="complex", role="auditor",
+                )
+                if directive:
+                    audit_multi_agent = f"\n{directive}\n"
             prompt = (
                 f"Audit the frozen repository at {context['subject_sha']} ({depth}).\n"
                 f"Task: {self.spec.title}\n{self.spec.description}\n"
@@ -972,6 +995,7 @@ class HerdrFleetWorkerExecutor:
                 f"Criteria: {json.dumps(criteria or self.spec.criteria, ensure_ascii=False)}\n"
                 "Note: Automated test verification already ran and passed outside this read-only audit sandbox; "
                 "do not fail solely because the read-only sandbox blocks temporary-directory writes.\n"
+                f"{audit_multi_agent}"
                 "Inspect the repository without making changes. Return only a JSON object with "
                 "boolean fields passed and decision (both equal), summary, defects and evidence_refs."
             )
@@ -982,7 +1006,7 @@ class HerdrFleetWorkerExecutor:
             proc = subprocess.run(
                 command, cwd=audit_dir, capture_output=True, text=True, errors="replace",
                 env={**os.environ, **self._worker_env(identity)},
-                timeout=max(1, min(600, self.spec.qa_policy.max_duration_secs)),
+                timeout=max(1, min(900, self.spec.qa_policy.max_duration_secs)),
             )
             stdout = proc.stdout or ""
             stderr = proc.stderr or ""

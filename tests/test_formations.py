@@ -1814,6 +1814,37 @@ class FormationTests(unittest.TestCase):
         self.assertEqual(pinned_result["status"], "awaiting_closeout")
         self.assertEqual(manual.calls, [])
 
+    def test_orphaned_claim_from_dead_terminal_is_auto_reaped_on_new_run(self):
+        from hflow.contracts import WriteClaim
+        now = time.time()
+        ws = str(self.repo.resolve())
+        dead_run = self.ledger.create_run(self.spec("solo", runners=["agy"]))["run_id"]
+        self.ledger.update_run_status(dead_run, "running")
+        self.ledger.register_attempt(
+            dead_run, "orphan-task", "att-orphan", runner="agy", terminal_id="t9gone", status="running",
+        )
+        self.ledger.acquire_claim(
+            WriteClaim("claim-orphan", dead_run, "orphan-task", "att-orphan", ws, [], now + 3600),
+        )
+
+        # Live terminal still blocks conflicting shared run
+        with patch("hflow.formations.v1_driver._hc_terminal_confirmed_gone", return_value=False), \
+                patch("sys.stderr", io.StringIO()):
+            blocked = self.orchestrator(
+                self.spec("solo", runners=["agy"], isolation="shared", qa_policy=QaPolicy(skip_audit=True))
+            ).execute()
+        self.assertFalse(blocked["ok"])
+        self.assertIn("claim-orphan", blocked.get("error", "") + str(blocked))
+
+        # Confirmed dead terminal is automatically reaped so the new shared run succeeds cleanly
+        with patch("hflow.formations.v1_driver._hc_terminal_confirmed_gone", side_effect=lambda tid: tid == "t9gone"), \
+                patch("sys.stderr", io.StringIO()):
+            recovered = self.orchestrator(
+                self.spec("solo", runners=["agy"], isolation="shared", qa_policy=QaPolicy(skip_audit=True))
+            ).execute()
+        self.assertTrue(recovered["ok"], recovered)
+        self.assertEqual(self.ledger.list_active_claims(workspace=ws), [])
+
 
 if __name__ == "__main__":
     unittest.main()

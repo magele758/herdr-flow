@@ -76,7 +76,7 @@ INTENT_TIERS: dict[str, tuple[str, ...]] = {
     "high": ("codex", "claude", "agy", "cursor-high"),
     "mid": ("cursor-mid", "grok", "agy", "cursor-sonnet"),
     "low": ("omp", "omp-glm", "cursor-low", "cursor-glm"),
-    "audit": ("cursor-mid", "codex", "claude", "cursor-high", "cursor-sonnet"),
+    "audit": ("cursor-mid", "codex", "claude", "agy", "cursor-high", "cursor-sonnet"),
 }
 
 SLOT_ALIASES: dict[str, str] = {
@@ -128,7 +128,7 @@ _EXECUTOR_DEFAULTS: dict[str, dict[str, Any]] = {
     "cursor-agent": {"bin": "cursor-agent", "label": "Cursor Agent", "default_family": "grok", "quota_bucket": "cursor", "model_flag": "--model", "supports_add_dir": None, "supports_readonly": None},
     "grok": {"bin": "grok", "label": "Grok CLI", "default_family": "grok", "quota_bucket": "xai-grok", "model_flag": "--model", "supports_add_dir": False, "supports_readonly": False},
     "omp": {"bin": "omp", "label": "Open Model Proxy", "default_family": "grok", "quota_bucket": "omp", "model_flag": "--model", "supports_add_dir": True, "supports_readonly": False},
-    "agy": {"bin": "agy", "label": "AGY", "default_family": "gemini", "quota_bucket": "google-agy", "model_flag": "--model", "supports_add_dir": True, "supports_readonly": False},
+    "agy": {"bin": "agy", "label": "AGY", "default_family": "gemini", "quota_bucket": "google-agy", "model_flag": "--model", "supports_add_dir": True, "supports_readonly": True},
     "codex": {"bin": "codex", "label": "Codex", "default_family": "openai", "quota_bucket": "openai", "model_flag": "--model", "supports_add_dir": True, "supports_readonly": True},
     "claude": {"bin": "claude", "label": "Claude Code", "default_family": "claude", "quota_bucket": "anthropic", "model_flag": "--model", "supports_add_dir": True, "supports_readonly": True},
 }
@@ -634,7 +634,7 @@ DEFAULT_SLOT_RULES: dict[str, SlotRule] = {
         effort_preference=("xhigh", "high", "medium", "low"),
         prefer_native=True,
         fallback_model=FALLBACK_SLOT_MODELS["agy"],
-        readonly_capable=False,
+        readonly_capable=True,
     ),
     "cursor-high": SlotRule(
         slot="cursor-high",

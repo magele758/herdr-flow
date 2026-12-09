@@ -1215,6 +1215,8 @@ class UiVerifyPolicy:
                 explicit.add("dual_review")
             if any(key in data for key in ("cleanupRawCapture", "cleanup_raw_capture")):
                 explicit.add("cleanup_raw_capture")
+            if any(key in data for key in ("vlmTimeoutSecs", "vlm_timeout_secs")):
+                explicit.add("vlm_timeout_secs")
         if explicit:
             policy._explicit_fields = frozenset(explicit)
         return policy

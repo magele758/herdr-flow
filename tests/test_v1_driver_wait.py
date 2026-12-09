@@ -695,44 +695,45 @@ class V1DriverWaitTests(unittest.TestCase):
         def check(runner: str) -> bool:
             return runner in installed
 
-        self.assertEqual(v1_driver.select_v1_failover_runner("cursor-mid", available_check=check), "grok")
-        self.assertEqual(
-            v1_driver.select_v1_failover_runner(
-                "cursor-mid",
-                available_check=lambda runner: runner in {"cursor-sonnet", "codex", "omp"},
-            ),
-            "codex",
-        )
-        self.assertEqual(
-            v1_driver.select_v1_failover_runner(
-                "cursor-mid",
-                available_check=lambda runner: runner in {"cursor-sonnet", "omp"},
-            ),
-            "omp",
-        )
-        self.assertEqual(
-            v1_driver.select_v1_failover_runner(
+        with patch.object(v1_driver, "_v1_existing_ledger", return_value=None):
+            self.assertEqual(v1_driver.select_v1_failover_runner("cursor-mid", available_check=check), "grok")
+            self.assertEqual(
+                v1_driver.select_v1_failover_runner(
+                    "cursor-mid",
+                    available_check=lambda runner: runner in {"cursor-sonnet", "codex", "omp"},
+                ),
                 "codex",
-                available_check=lambda runner: runner in {"grok", "claude", "agy", "cursor-high"},
-            ),
-            "claude",
-        )
-        self.assertEqual(
-            v1_driver.select_v1_failover_runner(
-                "codex",
-                tried_runners=("claude",),
-                available_check=lambda runner: runner in {"claude", "agy", "grok"},
-            ),
-            "agy",
-        )
-        self.assertIsNone(v1_driver.select_v1_failover_runner("codex", available_check=lambda _runner: False))
-        self.assertEqual(
-            v1_driver.select_v1_failover_runner(
-                "cursor-mid",
-                available_check=lambda runner: runner in {"cursor-sonnet", "cursor-low"},
-            ),
-            "cursor-sonnet",
-        )
+            )
+            self.assertEqual(
+                v1_driver.select_v1_failover_runner(
+                    "cursor-mid",
+                    available_check=lambda runner: runner in {"cursor-sonnet", "omp"},
+                ),
+                "omp",
+            )
+            self.assertEqual(
+                v1_driver.select_v1_failover_runner(
+                    "codex",
+                    available_check=lambda runner: runner in {"grok", "claude", "agy", "cursor-high"},
+                ),
+                "claude",
+            )
+            self.assertEqual(
+                v1_driver.select_v1_failover_runner(
+                    "codex",
+                    tried_runners=("claude",),
+                    available_check=lambda runner: runner in {"claude", "agy", "grok"},
+                ),
+                "agy",
+            )
+            self.assertIsNone(v1_driver.select_v1_failover_runner("codex", available_check=lambda _runner: False))
+            self.assertEqual(
+                v1_driver.select_v1_failover_runner(
+                    "cursor-mid",
+                    available_check=lambda runner: runner in {"cursor-sonnet", "cursor-low"},
+                ),
+                "cursor-sonnet",
+            )
 
         seen: list[str] = []
 
@@ -1205,6 +1206,141 @@ class V1DriverWaitTests(unittest.TestCase):
             self.assertFalse(waited.call_args.kwargs["auto_failover"])
             v1_driver.cmd_wait(plain)
             self.assertTrue(waited.call_args.kwargs["auto_failover"])
+
+    def test_default_wait_timeout_and_agy_tui_detection(self) -> None:
+        self.assertEqual(v1_driver.DEFAULT_WAIT_TIMEOUT_SEC, 1200)
+        parser = v1_driver.build_parser()
+        for cmd, extra in (
+            ("spawn", ["-j", "feat", "agy", "prompt.md"]),
+            ("wait", []),
+            ("retry", ["-j", "feat", "same"]),
+            ("fix", ["-j", "feat", "feedback.md"]),
+        ):
+            with self.subTest(cmd=cmd):
+                self.assertEqual(parser.parse_args([cmd, *extra]).timeout, 1200)
+
+        working_screen = (
+            "● Explored 6 files (resources.py, model_stack.py)\n"
+            "⣟  Integrating the codebase... 2m 50s\n"
+            "────────────────────────────────────\n"
+            "> Auto mode: edits & safe commands auto-approved (shift+tab to cycle)\n"
+            "────────────────────────────────────\n"
+            "esc to cancel          auto · Gemini 4 Neon · xhigh\n"
+        )
+        self.assertEqual(v1_driver.infer_screen_activity("agy", working_screen)[0], "working")
+        self.assertIsNone(v1_driver.detect_trust_prompt(working_screen))
+        self.assertIsNone(v1_driver.detect_fatal_startup_error(working_screen))
+
+        subagent_screen = (
+            "● Spawned 2 subagents\n"
+            "> Auto mode: edits & safe commands auto-approved (shift+tab to cycle)\n"
+            "· 2 subagent(s)        auto · Gemini 4 Neon · xhigh\n"
+        )
+        self.assertEqual(v1_driver.infer_screen_activity("agy", subagent_screen)[0], "working")
+
+        idle_screen = (
+            "Done implementing changes.\n"
+            "────────────────────────────────────\n"
+            "> Auto mode: edits & safe commands auto-approved (shift+tab to cycle)\n"
+            "────────────────────────────────────\n"
+            "? for shortcuts        auto · Gemini 4 Neon · xhigh\n"
+        )
+        self.assertEqual(v1_driver.infer_screen_activity("agy", idle_screen), ("idle_prompt", "agy-prompt"))
+        self.assertIsNone(v1_driver.detect_trust_prompt(idle_screen + "\nDo you trust this folder?\n"))
+
+        fatal_screen = (
+            'error: print timeout after 2m0s with the turn still in progress\n'
+            'AGY_ERROR: {"short_error":"session startup failed"}\n'
+            "> Auto mode: edits & safe commands auto-approved (shift+tab to cycle)\n"
+        )
+        self.assertIsNotNone(v1_driver.detect_fatal_startup_error(fatal_screen))
+        self.assertEqual(v1_driver.infer_screen_activity("agy", fatal_screen)[0], "error_prompt")
+
+    def test_native_multi_agent_directive_by_runner_mode_and_opt_out(self) -> None:
+        expected_tokens = {
+            "codex": "spawn_agent",
+            "claude:opus": "Claude Code",
+            "agy:gemini-4-neon-xhigh": "invoke_subagent",
+            "agy-opus": "invoke_subagent",
+            "cursor-mid": "Cursor Agent",
+            "grok": "Grok CLI",
+            "omp": "Subagent",
+        }
+        for runner, token in expected_tokens.items():
+            with self.subTest(runner=runner):
+                d_shared = v1_driver.build_native_multi_agent_directive(
+                    runner, isolation="shared", readonly=False, complexity="medium", owned_paths=["src/a.py"],
+                )
+                self.assertIn(v1_driver.NATIVE_MULTI_AGENT_HEADER, d_shared)
+                self.assertIn(token, d_shared)
+                self.assertIn("src/a.py", d_shared)
+                self.assertIn("严禁执行 git add", d_shared)
+                self.assertIn("严禁递归调用外层 hflow", d_shared)
+
+                d_wt = v1_driver.build_native_multi_agent_directive(
+                    runner, isolation="worktree", readonly=False, complexity="complex",
+                )
+                self.assertIn("git add / git commit", d_wt)
+                self.assertNotIn("严禁执行 git add", d_wt)
+
+                d_ro = v1_driver.build_native_multi_agent_directive(
+                    runner, readonly=True, complexity="medium", role="auditor",
+                )
+                self.assertIn("严格只读", d_ro)
+                self.assertIn(token, d_ro)
+
+        # Mock runner and simple complexity suppress multi-agent fan-out overhead
+        self.assertEqual(v1_driver.build_native_multi_agent_directive("mock", complexity="complex"), "")
+        self.assertEqual(v1_driver.build_native_multi_agent_directive("agy", complexity="simple"), "")
+        with patch.dict("os.environ", {"HFLOW_INTERNAL_MULTI_AGENT": "0"}):
+            self.assertEqual(v1_driver.build_native_multi_agent_directive("codex", complexity="complex"), "")
+
+    def test_executor_prompt_respects_complexity_and_avoids_duplicate_injection(self) -> None:
+        from hflow.contracts import ExecutionSpec
+        from hflow.executor import HerdrFleetWorkerExecutor
+        from hflow.formations import WorkerTask
+        from hflow.ledger import Ledger
+        from hflow.resources import ResourceManager
+
+        with tempfile.TemporaryDirectory() as td:
+            ledger = Ledger(db_path=Path(td) / "ledger.db")
+            rm = ResourceManager(ledger)
+            spec_med = ExecutionSpec(
+                task_id="t1", project="demo", repo_path=td, title="Multi",
+                description="Refactor modules", complexity="medium",
+            )
+            ex_med = HerdrFleetWorkerExecutor(spec_med, ledger=ledger, resources=rm)
+            task = WorkerTask("feat", "agy", td, paths=["src/a.py"], role="shard")
+            p_med = ex_med._prompt(task)
+            self.assertEqual(p_med.count(v1_driver.NATIVE_MULTI_AGENT_HEADER), 1)
+            self.assertIn("invoke_subagent", p_med)
+
+            spec_simple = ExecutionSpec(
+                task_id="t2", project="demo", repo_path=td, title="Tiny",
+                description="Fix typo", complexity="simple",
+            )
+            ex_simple = HerdrFleetWorkerExecutor(spec_simple, ledger=ledger, resources=rm)
+            p_simple = ex_simple._prompt(task)
+            self.assertNotIn(v1_driver.NATIVE_MULTI_AGENT_HEADER, p_simple)
+
+            # Verify _spawn_herdr passes inject_multi_agent=False so simple/medium prompts aren't duplicated
+            captured: list[dict] = []
+
+            def fake_launch(job_info, batch_id, batch_dir, prompt_text, ready_file, isolation, **kwargs):
+                captured.append({"prompt_text": prompt_text, "kwargs": kwargs})
+                return {"tid": "t1", "hc_name": "hf-x", "pre_turn": 0}
+
+            with (
+                patch.object(v1_driver, "launch_hc_worker", side_effect=fake_launch),
+                patch.object(v1_driver, "place_worker_windows"),
+                patch.dict("os.environ", {"HC_TERMINAL_ID": "caller-1"}),
+            ):
+                ex_med.spawn_worker(task)
+                ex_simple.spawn_worker(task)
+            self.assertFalse(captured[0]["kwargs"].get("inject_multi_agent", True))
+            self.assertEqual(captured[0]["prompt_text"].count(v1_driver.NATIVE_MULTI_AGENT_HEADER), 1)
+            self.assertFalse(captured[1]["kwargs"].get("inject_multi_agent", True))
+            self.assertNotIn(v1_driver.NATIVE_MULTI_AGENT_HEADER, captured[1]["prompt_text"])
 
 
 if __name__ == "__main__":

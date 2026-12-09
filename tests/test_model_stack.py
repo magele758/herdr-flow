@@ -717,8 +717,8 @@ class TestModelStackResolutionAndTelemetry(ModelStackBaseTestCase):
         # Audit tier drops cursor slots in unified mode (cursor loses readonly mode)
         audit_legacy = [r.slot for r in stack.resolve_all(tier="audit", unified_cursor=False)]
         audit_unified = [r.slot for r in stack.resolve_all(tier="audit", unified_cursor=True)]
-        self.assertEqual(audit_legacy, ["cursor-mid", "codex", "claude", "cursor-high", "cursor-sonnet"])
-        self.assertEqual(audit_unified, ["codex", "claude"])
+        self.assertEqual(audit_legacy, ["cursor-mid", "codex", "claude", "agy", "cursor-high", "cursor-sonnet"])
+        self.assertEqual(audit_unified, ["codex", "claude", "agy"])
 
     def test_unified_cursor_mid_prioritizes_base_quota_grok(self) -> None:
         for model_id in ("grok-4.7@500k", "gateway/vendor/grok-4.7@500k"):
@@ -732,7 +732,7 @@ class TestModelStackResolutionAndTelemetry(ModelStackBaseTestCase):
                 self.assertEqual((mid[0].model_id, mid[0].source), (model_id, "catalog"))
                 self.assertNotIn(model_id, mid[0].runners_up)
                 self.assertEqual(stack.tiers()["audit"][0], "cursor-mid")
-                self.assertEqual([r.slot for r in stack.resolve_all(tier="audit")], ["codex", "claude"])
+                self.assertEqual([r.slot for r in stack.resolve_all(tier="audit")], ["codex", "claude", "agy"])
 
     def test_agy_promoted_into_mid_and_high_intent_tiers(self) -> None:
         self.assertEqual(ms.INTENT_TIERS["mid"], ("cursor-mid", "grok", "agy", "cursor-sonnet"))

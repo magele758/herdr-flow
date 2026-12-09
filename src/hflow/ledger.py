@@ -11,7 +11,7 @@ import posixpath
 import sqlite3
 import tempfile
 import time
-from typing import Any, Iterator
+from typing import Any, Callable, Iterator
 
 from .contracts import (
     ArtifactEntry,
@@ -581,15 +581,83 @@ class Ledger:
                 raise LedgerConflictError(f"Claim ID already exists: {claim.claim_id}")
             now = time.time()
             if claim.active and (claim.lease_expires_at == 0 or claim.lease_expires_at > now):
-                rows = db.execute("""SELECT claim_id, paths FROM write_claims WHERE workspace = ? AND active = 1
-                                     AND (lease_expires_at = 0 OR lease_expires_at > ?)""", (claim.workspace, now))
+                rows = db.execute(
+                    """SELECT wc.claim_id, wc.run_id, wc.paths,
+                              r.status AS run_status, a.status AS attempt_status
+                       FROM write_claims wc
+                       LEFT JOIN runs r ON wc.run_id = r.run_id
+                       LEFT JOIN attempts a ON wc.attempt_id = a.attempt_id
+                       WHERE wc.workspace = ? AND wc.active = 1
+                         AND (wc.lease_expires_at = 0 OR wc.lease_expires_at > ?)""",
+                    (claim.workspace, now),
+                ).fetchall()
+                stale_ids: list[str] = []
                 for row in rows:
-                    if _claim_paths_overlap(claim.paths, json.loads(row["paths"])):
-                        raise LedgerConflictError(f"Write scope in {claim.workspace} conflicts with {row['claim_id']}")
+                    if not _claim_paths_overlap(claim.paths, json.loads(row["paths"])):
+                        continue
+                    if row["run_id"] != claim.run_id and (
+                        row["run_status"] == "completed"
+                        or row["attempt_status"] in ("completed", "delivered")
+                    ):
+                        stale_ids.append(row["claim_id"])
+                        continue
+                    raise LedgerConflictError(f"Write scope in {claim.workspace} conflicts with {row['claim_id']}")
+                for cid in stale_ids:
+                    db.execute("UPDATE write_claims SET active = 0 WHERE claim_id = ?", (cid,))
             db.execute("INSERT INTO write_claims VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
                        (claim.claim_id, claim.run_id, claim.task_id, claim.attempt_id, claim.workspace,
                         _json(claim.paths), claim.lease_expires_at, claim.active))
             return claim
+
+    def reap_orphaned_claims(
+        self,
+        workspace: str,
+        paths: list[str] | tuple[str, ...],
+        *,
+        exclude_run_id: str = "",
+        is_terminal_gone: Callable[[str], bool] | None = None,
+    ) -> list[str]:
+        """Deactivate overlapping cross-run write claims whose owner is cleanly finished or confirmed dead.
+
+        Never touches claims belonging to ``exclude_run_id``, claims without a terminal_id on
+        non-completed runs (preserving teardown-failure protection), live terminals, or remote hosts.
+        """
+        now = time.time()
+        rows = self._all(
+            """SELECT wc.claim_id, wc.run_id, wc.paths,
+                      r.status AS run_status,
+                      a.status AS attempt_status,
+                      a.host AS attempt_host,
+                      a.terminal_id AS attempt_terminal_id
+               FROM write_claims wc
+               LEFT JOIN runs r ON wc.run_id = r.run_id
+               LEFT JOIN attempts a ON wc.attempt_id = a.attempt_id
+               WHERE wc.workspace = ? AND wc.active = 1
+                 AND (wc.lease_expires_at = 0 OR wc.lease_expires_at > ?)""",
+            (workspace, now),
+        )
+        reap_ids: list[str] = []
+        for row in rows:
+            if exclude_run_id and row["run_id"] == exclude_run_id:
+                continue
+            if not _claim_paths_overlap(paths, json.loads(row["paths"])):
+                continue
+            if row["run_status"] == "completed" or row["attempt_status"] in ("completed", "delivered"):
+                reap_ids.append(row["claim_id"])
+                continue
+            tid = str(row["attempt_terminal_id"] or "").strip()
+            host = str(row["attempt_host"] or "local").strip() or "local"
+            if tid and host == "local" and is_terminal_gone is not None:
+                try:
+                    if is_terminal_gone(tid):
+                        reap_ids.append(row["claim_id"])
+                except Exception:
+                    continue
+        if reap_ids:
+            with self._write() as db:
+                for cid in reap_ids:
+                    db.execute("UPDATE write_claims SET active = 0 WHERE claim_id = ?", (cid,))
+        return reap_ids
 
     def release_claim(self, claim_id: str) -> None:
         with self._write() as db:

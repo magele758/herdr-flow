@@ -1185,7 +1185,7 @@ def _find_binary(binary: str, which_fn: Callable[[str], str | None], *, is_custo
 
 def _expected_headless_flags(binary: str, *, unified_cursor: bool) -> set[str]:
     runner = _CLI_PRIMARY_RUNNER.get(binary, binary)
-    supports_ro = binary in {"codex", "claude"} or (binary == "cursor-agent" and not unified_cursor)
+    supports_ro = binary in {"codex", "claude", "agy"} or (binary == "cursor-agent" and not unified_cursor)
     profile = RunnerProfile(
         id=runner,
         adapter="headless",

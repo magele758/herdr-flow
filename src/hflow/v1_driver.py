@@ -257,10 +257,96 @@ DANGEROUS_PROMPT_PATTERNS = (
 DYNAMIC_FEATURE_PREAMBLE = (
     "你是外层主控指派的 Feature Lead Worker（已设置 HFLOW_WORKER=1），独立负责一个边界清晰的子模块/Feature。\n"
     "请严格遵守：\n"
-    "1. 允许并在 Feature 内使用自带并行工具完成调研、实现与测试自检；严禁调用外部 hflow 控制面命令（spawn/run/race/relay/pair/decompose/audit/retry/fix/merge/close/closeout）；仅当简报要求时，允许使用受控数据面（hflow mention / note / wait --for / artifact / verdict submit / board show / status）。\n"
+    "1. 遇到多文件调研、跨模块实现或实现+测试并行时，请主动启用当前 CLI 内置的多 Agent / subagent 并行能力以最大化吞吐；严禁调用外部 hflow 控制面命令（spawn/run/race/relay/pair/decompose/audit/retry/fix/merge/close/closeout）；仅当简报要求时，允许使用受控数据面（hflow mention / note / wait --for / artifact / verdict submit / board show / status）。\n"
     "2. 仅修改任务单指定的目录/文件范围，不要越界修改其它任务或无关配置。\n"
     "3. 严格遵守任务末尾 [同步与隔离规则]，完成后输出修改清单与自检结果，执行 touch 通知命令并保持会话待命。\n\n"
 )
+
+NATIVE_MULTI_AGENT_HEADER = "[内部多 Agent 并行协作指令]"
+
+_CLI_MULTI_AGENT_HINTS: dict[str, str] = {
+    "codex": "主动使用 Codex 内置多 Agent / sub-agent 并行能力（如 spawn_agent 并行子代理与并行工具调用）",
+    "claude": "主动使用 Claude Code 内置 Subagent 并行能力（如 Agent / Task 工具并行派发 Explore、实现与验证子代理）",
+    "agy": "主动使用 AGY 内置 Subagent 并行能力（如 invoke_subagent / research / self 并行派发调研、分块实现与测试子代理）",
+    "cursor-agent": "主动使用 Cursor Agent 内置 Subagent 并行能力（如 Task / Agent 子代理并行完成多文件调研、分块改造与单测）",
+    "grok": "主动使用 Grok CLI 内置多 Agent / 并行子代理能力，拆分独立子任务并发推进",
+    "omp": "主动使用内置 Subagent / 并行子任务能力，拆分独立调研、实现与校验子任务并发推进",
+}
+
+
+def _resolve_runner_cli_for_prompt(runner: str) -> str:
+    raw = (runner or "").strip()
+    if not raw:
+        return ""
+    base = raw.partition(":")[0].strip().lower()
+    if base == "mock":
+        return "mock"
+    slot = model_stack.canonical_slot(base)
+    rule = model_stack.DEFAULT_SLOT_RULES.get(slot)
+    if rule is not None:
+        return rule.cli
+    if base.startswith("cursor") or base in ("opus", "sonnet", "glm", "glm-5.2"):
+        return "cursor-agent"
+    for prefix in ("agy", "codex", "claude", "grok", "omp"):
+        if base == prefix or base.startswith(f"{prefix}-"):
+            return prefix
+    return base
+
+
+def build_native_multi_agent_directive(
+    runner: str,
+    *,
+    isolation: str = "shared",
+    readonly: bool = False,
+    complexity: str = "medium",
+    role: str = "worker",
+    owned_paths: list[str] | tuple[str, ...] | None = None,
+) -> str:
+    """Build runner-aware instructions encouraging internal multi-agent fan-out when worthwhile."""
+    if os.environ.get("HFLOW_INTERNAL_MULTI_AGENT", "").strip().lower() in ("0", "false", "off", "no"):
+        return ""
+    cli = _resolve_runner_cli_for_prompt(runner)
+    if not cli or cli == "mock":
+        return ""
+    if (complexity or "").strip().lower() == "simple":
+        return ""
+
+    hint = _CLI_MULTI_AGENT_HINTS.get(
+        cli,
+        "若当前 Agent 运行时内置多 Agent / subagent 并行工具，请主动拆分独立子代理并发推进",
+    )
+    if readonly:
+        return (
+            f"{NATIVE_MULTI_AGENT_HEADER}\n"
+            f"- 当前任务为只读核查/调研（角色: {role}）。如涉及多文件、跨模块或复杂架构/回归排查，不要单线程串行通读：{hint}，"
+            "按模块或核查维度（架构、边界条件、安全/回归、测试覆盖）并发派发 2–4 个只读子 Agent，再由你统一交叉核验并汇总结论。\n"
+            "- 若核查范围很小（仅 1–2 个小文件），直接原地完成，不必为并行而强拆子 Agent。\n"
+            "- 所有子 Agent 必须保持严格只读（禁止修改仓库文件），且仅限使用当前 CLI 原生多 Agent 能力，严禁递归调用外层 hflow 控制面命令。"
+        )
+
+    scope_note = (
+        f"（严格限定在允许路径内：{', '.join(owned_paths)}）"
+        if owned_paths
+        else "（严格限定在任务分配的文件范围内）"
+    )
+    if isolation == "shared":
+        boundary = (
+            f"所有子 Agent 与你共享工作区，严禁越界修改允许路径外的文件{scope_note}，"
+            "也严禁执行 git add / git commit / git checkout / git stash；并行写入的子 Agent 必须划分互不重叠的文件边界。"
+        )
+    else:
+        boundary = (
+            f"为并行写入的子 Agent 划分互不重叠的文件边界{scope_note}，"
+            "全部完成后由你统一整合、跑绿验收命令后再执行 git add / git commit。"
+        )
+    return (
+        f"{NATIVE_MULTI_AGENT_HEADER}\n"
+        f"- 为充分发挥编码潜能，若本任务涉及跨多文件调研、多子模块实现、代码与测试并行推进或复杂问题定位，不要单线程串行硬扛：{hint}，"
+        "主动拆出 2–4 个职责清晰的子 Agent 并行推进，再由你作为 Lead 统一汇总、集成并跑终验。\n"
+        "- 推荐分工：1) 只读调研子 Agent 并行摸清依赖、调用链与测试基线；2) 实现/测试子 Agent 按不重叠文件并行施工；3) 核验子 Agent 复查边界条件与回归风险。\n"
+        "- 克制原则：若任务仅需修改 1–2 个小文件且上下文清晰，直接原地快速完成，不必为并行而强拆。\n"
+        f"- 边界红线：{boundary}仅限使用当前 CLI 自身内置的多 Agent / subagent 工具，严禁递归调用外层 hflow 控制面命令。"
+    )
 
 MOCK_WORKER_SOURCE = '''import os
 import re
@@ -844,11 +930,13 @@ def hc_read(tid: str, lines: int = 60) -> str:
 DEFAULT_HEARTBEAT_SEC = 30
 DEFAULT_IDLE_NUDGE_SEC = 30
 DEFAULT_IDLE_SETTLE_SEC = 45
+DEFAULT_WAIT_TIMEOUT_SEC = 1200
 
 WORKING_FOOTER_PATTERNS = (
     re.compile(r"ctrl\+c\s+to\s+(?:stop|cancel|interrupt)", re.I),
     re.compile(r"esc\s+to\s+(?:stop|cancel|interrupt)", re.I),
     re.compile(r"press\s+esc\s+to\s+(?:stop|cancel|interrupt)", re.I),
+    re.compile(r"·\s*\d+\s+(?:subagent|task)\(s\)", re.I),
 )
 
 BRAILLE_ACTIVITY_RE = re.compile(
@@ -862,6 +950,7 @@ CURSOR_TOKEN_RE = re.compile(r"\b(\d+(?:\.\d+)?[kKmM]?\s+tokens)\b", re.I)
 
 IDLE_PROMPT_PATTERNS = (
     re.compile(r"^\s*→\s*(?:Add a follow-up|Plan,\s*search,\s*build anything)", re.I),
+    re.compile(r"^\s*[❯›>]\s*(?:Auto mode|Accept edits|Plan mode):", re.I),
     re.compile(r"^\s*[❯›>]\s*(?:Type your message|Ask anything|Send a message|Add a follow-up)?\s*$", re.I),
 )
 
@@ -869,6 +958,7 @@ ERROR_PROMPT_PATTERNS = (
     re.compile(r"(?:rate\s*limit\s*exceeded|quota\s*exceeded|too\s+many\s+requests|429\s+too\s+many)", re.I),
     re.compile(r"(?:authentication\s+failed|not\s+logged\s+in|unauthorized|invalid\s+api\s+key|credit\s+balance\s+is\s+too\s+low)", re.I),
     re.compile(r"(?:fatal\s+error|unhandled\s+exception|session\s+terminated|context\s+length\s+exceeded)", re.I),
+    re.compile(r"(?:^|\s)AGY_ERROR:|print\s+timeout\s+after\b", re.I),
 )
 
 FATAL_STARTUP_PATTERNS = (
@@ -891,6 +981,7 @@ FATAL_STARTUP_PATTERNS = (
     ),
     re.compile(r"connection\s+failed\s*\|\s*retrying", re.I),
     re.compile(r"EACCES:\s*permission\s+denied|operation\s+not\s+permitted", re.I),
+    re.compile(r"(?:^|\s)AGY_ERROR:", re.I),
 )
 
 _CODE_LINE_SKIP_RE = re.compile(r"^(?:[|+\-`\"'#>]|//|def\s|class\s|import\s|from\s)")
@@ -1013,7 +1104,12 @@ def infer_screen_activity(runner: str, screen_text: str) -> tuple[str, str]:
         for pat in IDLE_PROMPT_PATTERNS:
             if pat.search(ln):
                 is_idle_prompt = True
-                prompt_kind = "cursor-prompt" if "→" in ln else "prompt"
+                if "→" in ln:
+                    prompt_kind = "cursor-prompt"
+                elif re.search(r"(?:Auto mode|Accept edits|Plan mode):", ln, re.I):
+                    prompt_kind = "agy-prompt"
+                else:
+                    prompt_kind = "prompt"
                 break
         if is_idle_prompt:
             break
@@ -1062,6 +1158,8 @@ def detect_trust_prompt(screen_text: str) -> str | None:
     if BRAILLE_ACTIVITY_RE.search(clean):
         return None
     if re.search(r"^\s*→\s*Add a follow-up", clean, re.M | re.I):
+        return None
+    if re.search(r"^\s*[❯›>]\s*(?:Auto mode|Accept edits|Plan mode):", clean, re.M | re.I):
         return None
     for danger in DANGEROUS_PROMPT_PATTERNS:
         if danger.search(clean):
@@ -1334,14 +1432,14 @@ def build_sync_footer(
             "\n\n[同步与隔离规则 - shared]\n"
             f"1. {scope}\n"
             "2. 你与其他并行 Worker 共享同一工作区，严禁执行 git add / git commit / git checkout / git stash 等改变 Git 索引或分支的操作。\n"
-            "3. 可在当前 Feature 内部自由使用自带 subagent 并行完成调研、实现与测试自检。\n"
+            "3. 复杂任务请主动使用当前 CLI 内置多 Agent / subagent 并行完成调研、分块实现与测试自检（并行写入需划分互不重叠的文件边界）。\n"
             "4. 完成编码与本地自检后，请务必执行以下命令通知外层主控（随后保持会话待命）：\n"
             f'touch "{ready_file}"\n'
         )
     return (
         "\n\n[同步与隔离规则 - worktree]\n"
         f"1. {scope}\n"
-        "2. 可在当前 Feature 内部自由使用自带 subagent 并行完成调研、实现与测试自检。\n"
+        "2. 复杂任务请主动使用当前 CLI 内置多 Agent / subagent 并行完成调研、分块实现与测试自检（并行写入需划分互不重叠的文件边界）。\n"
         "3. 完成编码与自检后，请在当前独立 worktree 分支执行 git add 与 git commit（不要切换分支或 git push）。\n"
         "4. 提交完成后务必执行以下命令通知外层主控（随后保持会话待命）：\n"
         f'touch "{ready_file}"\n'
@@ -1524,6 +1622,7 @@ def launch_hc_worker(
     isolation: str,
     auto_trust: bool = True,
     extra_env: dict[str, str] | None = None,
+    inject_multi_agent: bool = True,
 ) -> dict:
     name = job_info["name"]
     runner = job_info["runner"]
@@ -1536,9 +1635,17 @@ def launch_hc_worker(
         f"{k}={v}" for k, v in (extra_env or {}).items() if v is not None and k != "HFLOW_WORKER"
     ]
     env_prefix = ["env", "HFLOW_WORKER=1", *extra_env_args, *inherited_proxy_env_args()]
+    multi_agent_block = ""
+    if inject_multi_agent and runner != "mock" and NATIVE_MULTI_AGENT_HEADER not in prompt_text:
+        directive = build_native_multi_agent_directive(
+            runner, isolation=isolation, readonly=False, owned_paths=owned_paths,
+        )
+        if directive:
+            multi_agent_block = f"\n\n{directive}"
     combined_prompt = (
         DYNAMIC_FEATURE_PREAMBLE
         + prompt_text
+        + multi_agent_block
         + build_sync_footer(ready_file, isolation=isolation, owned_paths=owned_paths)
     )
 
@@ -3883,7 +3990,10 @@ def register_v1_subcommands(sub, *, include_status: bool = True, include_wait: b
     sp_spawn.add_argument("--copy-dirty", action="store_true", help="worktree 模式下把主工作区草稿改动带入各 worktree")
     sp_spawn.add_argument("--no-auto-trust", action="store_true", help="禁用自动确认目录信任/权限确认弹窗（默认自动授权）")
     sp_spawn.add_argument("--wait", action="store_true", help="派发后阻塞等待首轮全部完成并输出 Review 报告")
-    sp_spawn.add_argument("--timeout", type=int, default=600, help="等待超时秒数（默认 600）")
+    sp_spawn.add_argument(
+        "--timeout", type=int, default=DEFAULT_WAIT_TIMEOUT_SEC,
+        help=f"等待超时秒数（默认 {DEFAULT_WAIT_TIMEOUT_SEC}）",
+    )
     sp_spawn.add_argument("--verify", help="可选：全员就绪后在主工作区自动执行的验收命令（如 'npx tsc --noEmit && npm test'）")
     sp_spawn.add_argument("--no-verify", action="store_true", help="本次跳过 --verify 自动验证")
     sp_spawn.add_argument("--no-viz", action="store_true", help="关闭自动发布图快照与后台打开 Herdr Flow 面板")
@@ -3910,7 +4020,10 @@ def register_v1_subcommands(sub, *, include_status: bool = True, include_wait: b
         sp_wait = sub.add_parser("wait", help="等待当前批次（或指定批次/子任务）完成并打印 Review 报告")
         sp_wait.add_argument("--batch", help="指定批次 ID（默认最新）")
         sp_wait.add_argument("--no-auto-trust", action="store_true", help="禁用自动确认目录信任/权限确认弹窗")
-        sp_wait.add_argument("--timeout", type=int, default=600, help="等待超时秒数（默认 600）")
+        sp_wait.add_argument(
+            "--timeout", type=int, default=DEFAULT_WAIT_TIMEOUT_SEC,
+            help=f"等待超时秒数（默认 {DEFAULT_WAIT_TIMEOUT_SEC}）",
+        )
         sp_wait.add_argument("--any", dest="wait_any", action="store_true", help="首完即返：任意一个目标 worker 就绪即刻返回其 Review 报告")
         sp_wait.add_argument("--verify", help="可选：覆盖或指定全员就绪后执行的验收命令")
         sp_wait.add_argument("--no-verify", action="store_true", help="跳过批次记录的 --verify 自动验证")
@@ -3928,7 +4041,10 @@ def register_v1_subcommands(sub, *, include_status: bool = True, include_wait: b
     sp_retry.add_argument("--batch", help="指定批次 ID（默认最新）")
     sp_retry.add_argument("--no-auto-trust", action="store_true", help="禁用自动确认目录信任/权限确认弹窗")
     sp_retry.add_argument("--wait", action="store_true", help="重试后等待目标 worker 完成并输出报告")
-    sp_retry.add_argument("--timeout", type=int, default=600, help="等待超时秒数（默认 600）")
+    sp_retry.add_argument(
+        "--timeout", type=int, default=DEFAULT_WAIT_TIMEOUT_SEC,
+        help=f"等待超时秒数（默认 {DEFAULT_WAIT_TIMEOUT_SEC}）",
+    )
     sp_retry.add_argument("--verify", help="可选：覆盖或指定就绪后执行的验收命令")
     sp_retry.add_argument("--no-verify", action="store_true", help="跳过批次记录的 --verify 自动验证")
     add_wait_tuning_args(sp_retry)
@@ -3959,7 +4075,10 @@ def register_v1_subcommands(sub, *, include_status: bool = True, include_wait: b
     sp_fix = sub.add_parser("fix", help="把 Review 问题发回对应 Feature Worker 原会话原地返修")
     sp_fix.add_argument("--batch", help="指定批次 ID（默认最新）")
     sp_fix.add_argument("--wait", action="store_true", help="发送后等待返修完成并打印报告")
-    sp_fix.add_argument("--timeout", type=int, default=600, help="等待超时秒数（默认 600）")
+    sp_fix.add_argument(
+        "--timeout", type=int, default=DEFAULT_WAIT_TIMEOUT_SEC,
+        help=f"等待超时秒数（默认 {DEFAULT_WAIT_TIMEOUT_SEC}）",
+    )
     sp_fix.add_argument("--verify", help="可选：覆盖或指定返修就绪后执行的验收命令")
     sp_fix.add_argument("--no-verify", action="store_true", help="跳过批次记录的 --verify 自动验证")
     add_wait_tuning_args(sp_fix)
