@@ -202,6 +202,7 @@ CONTROL_PLANE_COMMANDS: frozenset[str] = frozenset({
     "retro",
     "ui-verify",
     "prune",
+    "agy-switch",
 })
 
 WORKER_DATA_PLANE_COMMANDS: frozenset[str] = frozenset({

@@ -7,7 +7,7 @@
 只做已分配的 Feature；遇到跨文件调研、多模块实现或实现+测试并行时，按简报主动启用宿主原生多 Agent / subagent 并行提效，但不得递归派发 Herdr Flow。只在简报要求时使用下列数据面；简报另有禁令时从严。自动绑定自身 `HFLOW_RUN_ID` / `HFLOW_TASK_ID` / `HFLOW_ATTEMPT_ID`，严禁伪造身份或跨 run 操作；绑定缺失就停下并报告主控。
 
 - **受控数据面**：`hflow mention`、`hflow note add`、`hflow note next`、`hflow wait --for ...`、`hflow artifact add`、`hflow artifact list`、`hflow verdict submit`、`hflow verdict show`、`hflow board show`、`hflow status`。
-- **禁用控制面**：`spawn`、`run`、`race`、`relay`、`pair`、`decompose`、`audit`、`retry`、`fix`、`merge`、`close`、`closeout`、`deliver`、`sync-nodes`、`nodes`、`doctor`、`cursor-models`、`tail`、`verify`、`switch`、`resume`、`graph`、`watch`、`ui`、`models`、`rules`、`config`、`selftest`、`evolve`、`retro`、`ui-verify`、`prune`。
+- **禁用控制面**：`spawn`、`run`、`race`、`relay`、`pair`、`decompose`、`audit`、`retry`、`fix`、`merge`、`close`、`closeout`、`deliver`、`sync-nodes`、`nodes`、`doctor`、`cursor-models`、`tail`、`verify`、`switch`、`resume`、`graph`、`watch`、`ui`、`models`、`rules`、`config`、`selftest`、`evolve`、`retro`、`ui-verify`、`prune`、`agy-switch`。
 - **禁用数据面子操作**：`board apply`、`verdict compare`；不得用 v1 的批次 `wait` / `status` 访问其它任务。上列数据面是完整许可名单，未列的命令或变体不得调用。v3 的权限拒绝退出码为 `3`；不要把旧版解析失败当成权限保护。
 
 ## 主控（`HFLOW_WORKER != 1`）：3 秒队形分流
@@ -32,4 +32,4 @@
 
 Worker 默认 `hidden` 视图（不抢焦点，见 Herdr 原生 `Helpers`）；`--view hidden|split|tabs` / `hflow config set-view` 可切换；`HFlow Workers` 浮层面板（`Cmd+Shift+P` → `HFlow Workers` 或 `herdr-app do mod.open --name hflow-workers`）可只读查看并切换实时 Worker 终端。
 
-界面与自动化工作流的录像调试/终验用 `hflow ui-verify`（支持 `--url`、`--command` 与已有录像直审 `--video` + `--context` + `--ui-criteria`，终验放在单测之后）。`hflow ui-verify show --open` 回看录像，`hflow ui-verify waive --run <id> --reason "..."` 人工放行。`closeout` 仅在 UI 门禁不是 off 时额外打印；`status` 仅在已有 `ui_visual` 判决时多一行。过期 run 媒体、临时目录和 UI scratch 用 `hflow prune [--apply]` 清理：默认只出计划，显式 `--apply` 才删除。
+界面与自动化工作流的录像调试/终验用 `hflow ui-verify`（支持 `--url`、`--command` 与已有录像直审 `--video` + `--context` + `--ui-criteria`，终验放在单测之后）。`hflow ui-verify show --open` 回看录像，`hflow ui-verify waive --run <id> --reason "..."` 人工放行。`closeout` 仅在 UI 门禁不是 off 时额外打印；`status` 仅在已有 `ui_visual` 判决时多一行。过期 run 媒体、临时目录和 UI scratch 用 `hflow prune [--apply]` 清理：默认只出计划，显式 `--apply` 才删除。本机切换 AGY 账号并原地重载符合条件的本地 Herdr `agy` 终端用 `hflow agy-switch`（官方 OAuth 切号后按 `agy -r <uuid>` / 回退 `agy -c` 优雅重载，默认跳过 `working`/`blocked`/`hf-*`/自身/远端，支持 `--dry-run` / `--reload-only` / `--include-working`）。

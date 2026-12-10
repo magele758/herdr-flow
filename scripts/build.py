@@ -34,6 +34,8 @@ MODULES = (
     "ui_verify",
     "delivery",
     "prune",
+    "agy_discovery",
+    "agy_switch",
     "graph",
     "viz_auto",
     "viz_tui",
