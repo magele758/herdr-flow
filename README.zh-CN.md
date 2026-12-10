@@ -268,7 +268,7 @@ flowchart TB
 
 | 控制面禁用名单（**参数解析前**直接拒绝，退出码 `3`） | 完整 7 条 Worker 数据面许可名单 |
 | :--- | :--- |
-| `run`、`race`、`relay`、`pair`、`decompose`、`audit`、`spawn`、`retry`、`fix`、`merge`、`close`、`closeout`、`prune`、`tail`、`doctor`、`cursor-models`、`graph`、`watch`、`ui`、`models`、`rules`、`config`、`selftest`、`evolve`、`retro`、`ui-verify`、`nodes`、`sync-nodes`、保留名 `verify`/`switch`/`resume`，以及 **`board apply`** 和 **`verdict compare`** | • `hflow mention <target> --text ...` —— 给绑定 run 的参与者发消息<br/>• `hflow note add` / `hflow note next` —— 记录进展或发布 `Next` 检查点<br/>• `hflow wait --for <type>` —— 等待绑定 run 事件（禁止 `--batch`，退出码 `3`）<br/>• `hflow artifact add` / `hflow artifact list` —— 登记或查看 SHA-256 Manifest<br/>• `hflow verdict submit` / `hflow verdict show` —— 提交或查看判决（禁止提交 `ui_visual`，退出码 `3`）<br/>• `hflow board show` —— 只读查看绑定 run 的 DAG 任务板<br/>• `hflow status` —— 仅查看绑定 run（Worker 路径忽略 `--batch`，跨 run `--run` 返回退出码 `3`） |
+| `run`、`race`、`relay`、`pair`、`decompose`、`audit`、`spawn`、`retry`、`fix`、`merge`、`close`、`closeout`、`prune`、`agy-switch`、`tail`、`doctor`、`cursor-models`、`graph`、`watch`、`ui`、`models`、`rules`、`config`、`selftest`、`evolve`、`retro`、`ui-verify`、`nodes`、`sync-nodes`、保留名 `verify`/`switch`/`resume`，以及 **`board apply`** 和 **`verdict compare`** | • `hflow mention <target> --text ...` —— 给绑定 run 的参与者发消息<br/>• `hflow note add` / `hflow note next` —— 记录进展或发布 `Next` 检查点<br/>• `hflow wait --for <type>` —— 等待绑定 run 事件（禁止 `--batch`，退出码 `3`）<br/>• `hflow artifact add` / `hflow artifact list` —— 登记或查看 SHA-256 Manifest<br/>• `hflow verdict submit` / `hflow verdict show` —— 提交或查看判决（禁止提交 `ui_visual`，退出码 `3`）<br/>• `hflow board show` —— 只读查看绑定 run 的 DAG 任务板<br/>• `hflow status` —— 仅查看绑定 run（Worker 路径忽略 `--batch`，跨 run `--run` 返回退出码 `3`） |
 
 参数解析后的运行时身份校验（缺少 `HFLOW_RUN_ID`/`HFLOW_TASK_ID`/`HFLOW_ATTEMPT_ID`、跨 run 指定 `--run`、`wait --batch` 或提交 `ui_visual` 判决）同样返回退出码 `3`（`EXIT_FORBIDDEN`）。
 
@@ -329,6 +329,7 @@ hflow ui --run "$RUN_ID"                       # 127.0.0.1 交互式 SVG + SSE
 - **实时发现 + 贝叶斯经验可靠度**：并发探测本机已安装 CLI 的模型目录（`$HFLOW_HOME/model-catalog.json`，TTL 6 小时），基于 7 天滚动窗口做指数衰减评分（半衰期 3.5 天、先验 `0.75`），自动下调退化模型顺位，同时维持跨族异构覆盖并标注配额桶。
 - **槽位固定与零改源码扩展**：支持固定槽位（`model_stack.pins`），也支持自由新增执行器、模型、槽位与档位池。
 - **本机可视化配置中心（`hflow config`，亦集成于 `hflow ui` 的 `/config`）**：提供 **4 个标签页**——「执行器与可用模型」「逻辑槽位与档位池」「仓库 Rules 插件（只读）」「视觉验证」——同时提供完整 CLI 命令（`show`、`set-executor`、`add-model`、`remove-model`、`set-slot`、`delete-slot`、`restore-slot`、`set-ui-verify`），原子写入 `$HFLOW_HOME/config.json`。
+- **无感切换 AGY 账号与本机 Herdr 批量重载（`hflow agy-switch`）**：仅调用官方 OAuth 切号流程（`agy logout` / `agy login --no-browser` / `agy usage`，绝不触碰 Keychain），登录成功后对符合条件的本机 Shell 托管 Herdr `agy` 终端执行优雅批量退出与原地重载（检测到进程会话 UUID 时以 `agy -r <uuid>` 精准恢复以防同目录多标签页串会话，否则回退 `agy -c`）。默认安全跳过 `working`、`blocked`、`hf-*`、当前终端自身与远端会话；支持 `--dry-run`、`--reload-only`、`--include-working`、`--continue-only`、`--no-reload`、`-f`、`--json`，也可在 `~/.zshrc` 添加可选薄封装 `agy-switch() { hflow agy-switch "$@"; }`。
 
 ```bash
 hflow models show --verbose                 # 查看槽位实时解析、来源与可靠度
@@ -415,7 +416,7 @@ hflow ui-verify --repo . --video ./artifacts/trial.webm --context "排查主按�
 
 - **多机 SSH + tmux Fleet**：`hflow nodes` 并发探测本机与 `~/.ssh/config` 主机（支持 `ssh_skip_patterns` 过滤）。用 `--host auto|local|<alias>` 放置任务，用 `machine_concurrency` 设每机上限，可选配置 SSH 裸仓 Git Hub（`git_hub_host` / `git_hub_base`），用 `hflow sync-nodes`（或 `make release` / `auto_sync_nodes`）同步已验证单文件至远端节点；`sync_skip_patterns` 过滤默认同步目标，而显式 `--hosts` 与配置的 `auto_sync_hosts` 会绕过 `sync_skip_patterns`。
 - **OPC OS 与 v1 兼容**：`--json-events` 输出 NDJSON 生命周期事件流；全面兼容 v2 `ExecutionSpec`（`repoPath`、`verifyCommand`、`qaPolicy`、`closeoutPolicy`）与 v1 `spawn` 批次。
-- **零依赖单文件分发**：刻意**不是** `pip install` 包。[`scripts/build.py`](scripts/build.py) 将全部 **24 个纯标准库模块** 打进单个自包含可执行文件（`dist/hflow` → `~/.local/bin/hflow`，约 1.5 MB），内嵌 SHA-256 构建清单（`hflow --build-info`），原子替换并留存 `hflow.prev` 备份，同步 Skill/规则并安装 Herdr Mod（本机检测到 `herdr-app` 时自动执行 `herdr-app check` 校验）。
+- **零依赖单文件分发**：刻意**不是** `pip install` 包。[`scripts/build.py`](scripts/build.py) 将全部 **27 个纯标准库模块** 打进单个自包含可执行文件（`dist/hflow` → `~/.local/bin/hflow`，约 1.5 MB），内嵌 SHA-256 构建清单（`hflow --build-info`），原子替换并留存 `hflow.prev` 备份，同步 Skill/规则并安装 Herdr Mod（本机检测到 `herdr-app` 时自动执行 `herdr-app check` 校验）。
 
 <a id="quick-start"></a>
 
@@ -495,6 +496,11 @@ hflow ui-verify --run "$RUN_ID" --ui-criteria "主操作可成功完成" --ui-du
 hflow prune
 hflow prune --days 7 --max-mb 500 --apply
 
+# AGY 官方 OAuth 切号 + 本机 Herdr agy 标签页优雅原地重载
+hflow agy-switch --dry-run
+hflow agy-switch                           # 官方 logout/login/usage，随后重载符合条件的标签页
+hflow agy-switch --reload-only             # 不重新登录，仅原地重载本机符合条件的 Herdr agy 标签页
+
 # 随时打开本机回环交互图谱（前台运行，Ctrl-C 退出）
 hflow ui --run "$RUN_ID"
 ```
@@ -504,7 +510,7 @@ hflow ui --run "$RUN_ID"
 ## 参考手册
 
 <details>
-<summary><strong>全部 36 个 CLI 命令</strong></summary>
+<summary><strong>全部 37 个 CLI 命令</strong></summary>
 
 | 分组 | 命令 | 用途 |
 | :--- | :--- | :--- |
@@ -529,6 +535,7 @@ hflow ui --run "$RUN_ID"
 | 模型与规则 | `hflow config` | 可视化配置中心（默认）+ `show`、`set-executor`、`add-model`、`remove-model`、`set-slot`、`delete-slot`、`restore-slot`、`set-ui-verify` |
 | 模型与规则 | `hflow rules` | `list` · `match` · `show` · `check` · `init` |
 | 模型与规则 | `hflow cursor-models` | 列出 `cursor-agent` 本机可用模型 ID |
+| 模型与规则 | `hflow agy-switch` | 官方 `agy` OAuth 切号（`logout` / `login --no-browser` / `usage`）+ 本机 Shell 托管 Herdr `agy` 终端优雅原地重载（`agy -r <uuid>` / `agy -c`；`--dry-run`、`--reload-only`、`--include-working`、`--continue-only`、`--no-reload`、`-f`、`--json`） |
 | 验证与演进 | `hflow ui-verify` | UI / 工作流录像验证（`--ui-criteria` 功能验收、`--ui-dual-review`、`--reviewer`、`--review-mode`；自动 VLM 链 `agy` → `codex` → `grok`）；子命令 `show`、`waive` |
 | 验证与演进 | `hflow prune` | 计划优先的磁盘回收：UI 草稿、过期录像与遗留临时目录（`--days`、`--max-mb`、`--tmp-hours`、`--no-tmp` / `--no-media` / `--no-scratch`；`--apply` 才删除；保留判决） |
 | 验证与演进 | `hflow doctor` | 本机主机、Herdr、CLI 与模型栈实时体检 |
@@ -659,7 +666,7 @@ hflow ui --run "$RUN_ID"
 <summary><strong>目录结构与 Makefile 目标</strong></summary>
 
 ```text
-src/hflow/            # 全部 24 个纯标准库模块，单文件打包至 ~/.local/bin/hflow
+src/hflow/            # 纯标准库模块，单文件打包至 ~/.local/bin/hflow
   __init__.py         包入口与版本元信息
   contracts.py        冻结 v3 数据类、退出码、GraphSnapshot v1 与用户配置
   ledger.py           SQLite WAL 存储（18 张表）、遥测与脱敏故障账本
@@ -677,6 +684,8 @@ src/hflow/            # 全部 24 个纯标准库模块，单文件打包至 ~/.
   ui_verify.py        UI / 工作流录屏、Stage 0 预检与媒体门禁
   ui_review.py        隔离只读多模态录像审查
   prune.py            计划优先的磁盘回收：UI 草稿、过期录像与遗留临时目录
+  agy_discovery.py    本机 Herdr agy 终端发现、会话 UUID 识别与重载规划
+  agy_switch.py       官方 agy OAuth 切号与并发优雅重载 Herdr 终端
   graph.py            只读 GraphSnapshot v1 投影与跨波 Pipe 血缘推导
   viz_auto.py         原子图谱发布与后台 Herdr 标签页打开器
   viz_tui.py          Unicode / ASCII / Mermaid 渲染器与交互式 TUI 观察器
