@@ -482,17 +482,21 @@ def _session_was_replaced(
     """True when the live agy conversation is not the one captured before OAuth.
 
     A replacement process must not be quit and then resumed with the stale UUID.
+    Live log and database identity outrank startup argv, matching discovery.
     """
     planned = _normalized_conversation_id(item.terminal.conversation_id)
     if not planned:
         return False
-    live = _normalized_conversation_id(
-        agy_discovery.extract_conversation_id_from_argv(view.fg_argv)
+    live_pid = view.fg_pid
+    detected, _source, _log = agy_discovery.detect_conversation_id(
+        view.fg_argv,
+        live_pid,
+        run_cmd=run_cmd,
     )
-    if live and live != planned:
+    detected_id = _normalized_conversation_id(detected)
+    if detected_id and detected_id != planned:
         return True
     planned_pid = item.terminal.fg_pid
-    live_pid = view.fg_pid
     pid_replaced = (
         isinstance(planned_pid, int)
         and planned_pid > 0
@@ -500,25 +504,19 @@ def _session_was_replaced(
         and live_pid > 0
         and live_pid != planned_pid
     )
-    # Startup argv and PID can stay unchanged while the process switches
-    # conversations. Re-read the live log and database before trusting the snapshot.
-    detected, _source, _log = agy_discovery.detect_conversation_id(
-        view.fg_argv,
-        live_pid,
-        run_cmd=run_cmd,
-        ignore_argv=True,
-    )
-    detected_id = _normalized_conversation_id(detected)
-    if detected_id and detected_id != planned:
-        return True
-    # A new PID with no argv UUID and no confirming log/db is not the snapshotted session.
-    # Matching argv still identifies the session when the log cannot be read.
-    if pid_replaced and not live and detected_id != planned:
+    # A new PID is the snapshotted session only when the live UUID still matches.
+    # No confirming log, database, or argv leaves the replacement unidentified.
+    if pid_replaced and detected_id != planned:
         return True
     return False
 
 
-def _fallback_key_block_reason(snapshot: _HcView | None, old_pid: int | None) -> str | None:
+def _fallback_key_block_reason(
+    snapshot: _HcView | None,
+    old_pid: int | None,
+    *,
+    include_working: bool = False,
+) -> str | None:
     """Why Ctrl+C must not be sent, or None when the original agy is still the target."""
     if snapshot is None or snapshot.state != "live" or not snapshot.is_agy:
         return "quit_timeout"
@@ -531,7 +529,9 @@ def _fallback_key_block_reason(snapshot: _HcView | None, old_pid: int | None) ->
     )
     if pid_changed:
         return "session_changed"
-    if snapshot.status_state in {"working", "blocked"}:
+    if snapshot.status_state == "blocked" or (
+        snapshot.status_state == "working" and not include_working
+    ):
         return "state_changed_during_login"
     return None
 
@@ -623,9 +623,64 @@ def reload_single_terminal(
             old_pid=current.fg_pid or item.terminal.fg_pid,
         )
 
+    def refresh_after_open_file_probe(prior: _HcView) -> TerminalReloadResult | None:
+        """Re-read hc after a live lsof/log probe, before /quit or interrupt.
+
+        The open-file check can take seconds. Status, liveness, and fg pid may
+        change during that window and must be observed again before any key is sent.
+        """
+        nonlocal view, observed_state
+        if not _normalized_conversation_id(item.terminal.conversation_id):
+            return None
+        refreshed = hc_get()
+        prior_pid = prior.fg_pid or item.terminal.fg_pid
+        if refreshed is None or refreshed.state != "live":
+            return finish(
+                status="skipped",
+                reason="not_live",
+                old_state="" if refreshed is None else refreshed.status_state,
+                old_pid=prior_pid,
+            )
+        if not refreshed.is_agy:
+            return finish(
+                status="skipped",
+                reason="exited_during_login",
+                old_state=refreshed.status_state,
+                old_pid=refreshed.fg_pid or prior_pid,
+            )
+        if _status_blocks_reload(refreshed.status_state, include_working=options.include_working):
+            return finish(
+                status="skipped",
+                reason="state_changed_during_login",
+                old_state=refreshed.status_state,
+                old_pid=refreshed.fg_pid or prior_pid,
+            )
+        refreshed_pid = refreshed.fg_pid
+        probed_pid = prior.fg_pid
+        if (
+            isinstance(probed_pid, int)
+            and probed_pid > 0
+            and isinstance(refreshed_pid, int)
+            and refreshed_pid > 0
+            and refreshed_pid != probed_pid
+        ):
+            return finish(
+                status="failed",
+                reason="session_changed",
+                error="session_changed",
+                old_state=refreshed.status_state,
+                old_pid=probed_pid,
+            )
+        view = refreshed
+        observed_state = refreshed.status_state
+        return None
+
     replaced = refuse_replaced_session(view)
     if replaced is not None:
         return replaced
+    raced = refresh_after_open_file_probe(view)
+    if raced is not None:
+        return raced
 
     old_pid = view.fg_pid or item.terminal.fg_pid
     observed_state = view.status_state
@@ -671,6 +726,9 @@ def reload_single_terminal(
         replaced = refuse_replaced_session(view)
         if replaced is not None:
             return replaced
+        raced = refresh_after_open_file_probe(view)
+        if raced is not None:
+            return raced
         observed_state = view.status_state
         old_pid = view.fg_pid or old_pid
 
@@ -721,7 +779,11 @@ def reload_single_terminal(
         quit_method = "slash_quit"
     else:
         def refuse_keys(snapshot_now: _HcView | None) -> TerminalReloadResult | None:
-            reason = _fallback_key_block_reason(snapshot_now, old_pid)
+            reason = _fallback_key_block_reason(
+                snapshot_now,
+                old_pid,
+                include_working=options.include_working,
+            )
             if reason is None:
                 return None
             return finish(
@@ -732,65 +794,89 @@ def reload_single_terminal(
                 old_pid=old_pid,
             )
 
-        refused = refuse_keys(snapshot)
-        if refused is not None:
-            return refused
-        hc(["hc", "keys", address, "ctrl+c"], timeout=_timeout_budget(quit_budget))
-        sleep(0.3)
-        refused = refuse_keys(hc_get())
-        if refused is not None:
-            return refused
-        hc(["hc", "keys", address, "ctrl+c"], timeout=_timeout_budget(quit_budget))
-        kind, snapshot = poll_until(full_deadline)
-        if kind == "dead":
-            return finish(
-                status="failed",
-                reason="terminal_exited_on_quit",
-                error="terminal_exited_on_quit",
-                old_state=observed_state,
-                old_pid=old_pid,
-            )
-        if kind == "exited":
-            quit_method = "ctrl_c_2x"
-        else:
-            verified = snapshot
-            if verified is None or not (verified.state == "live" and verified.is_agy):
-                verified = hc_get()
-            same_process = (
-                verified is not None
-                and verified.state == "live"
-                and verified.is_agy
-                and verified.fg_pid is not None
-                and old_pid is not None
-                and verified.fg_pid == old_pid
-            )
-            if options.force and same_process:
-                killer = kill_pid or os.kill
-                try:
-                    killer(int(old_pid), signal.SIGTERM)
-                except OSError:
-                    pass
-                sig_budget = min(3.0, max(0.5, options.quit_timeout * 0.5))
-                kind, snapshot = poll_until(now() + sig_budget)
-                if kind == "dead":
-                    return finish(
-                        status="failed",
-                        reason="terminal_exited_on_quit",
-                        error="terminal_exited_on_quit",
-                        old_state=observed_state,
-                        old_pid=old_pid,
-                    )
-                if kind == "exited":
-                    quit_method = "sigterm"
-            if not quit_method:
-                # Still running agy: never paste the resume command into it.
+        def note_departure(snapshot_now: _HcView | None) -> TerminalReloadResult | None:
+            """Record a clean return to the shell, or fail if the terminal died."""
+            nonlocal quit_method
+            if snapshot_now is not None and snapshot_now.state != "live":
                 return finish(
                     status="failed",
-                    reason="quit_timeout",
-                    error="quit_timeout",
+                    reason="terminal_exited_on_quit",
+                    error="terminal_exited_on_quit",
                     old_state=observed_state,
                     old_pid=old_pid,
                 )
+            if agy_has_left(snapshot_now):
+                quit_method = "ctrl_c_2x"
+            return None
+
+        departed = note_departure(snapshot)
+        if departed is not None:
+            return departed
+        if not quit_method:
+            refused = refuse_keys(snapshot)
+            if refused is not None:
+                return refused
+            hc(["hc", "keys", address, "ctrl+c"], timeout=_timeout_budget(quit_budget))
+            sleep(0.3)
+            mid = hc_get()
+            departed = note_departure(mid)
+            if departed is not None:
+                return departed
+        if not quit_method:
+            refused = refuse_keys(mid)
+            if refused is not None:
+                return refused
+            hc(["hc", "keys", address, "ctrl+c"], timeout=_timeout_budget(quit_budget))
+            kind, snapshot = poll_until(full_deadline)
+            if kind == "dead":
+                return finish(
+                    status="failed",
+                    reason="terminal_exited_on_quit",
+                    error="terminal_exited_on_quit",
+                    old_state=observed_state,
+                    old_pid=old_pid,
+                )
+            if kind == "exited":
+                quit_method = "ctrl_c_2x"
+            else:
+                verified = snapshot
+                if verified is None or not (verified.state == "live" and verified.is_agy):
+                    verified = hc_get()
+                same_process = (
+                    verified is not None
+                    and verified.state == "live"
+                    and verified.is_agy
+                    and verified.fg_pid is not None
+                    and old_pid is not None
+                    and verified.fg_pid == old_pid
+                )
+                if options.force and same_process:
+                    killer = kill_pid or os.kill
+                    try:
+                        killer(int(old_pid), signal.SIGTERM)
+                    except OSError:
+                        pass
+                    sig_budget = min(3.0, max(0.5, options.quit_timeout * 0.5))
+                    kind, snapshot = poll_until(now() + sig_budget)
+                    if kind == "dead":
+                        return finish(
+                            status="failed",
+                            reason="terminal_exited_on_quit",
+                            error="terminal_exited_on_quit",
+                            old_state=observed_state,
+                            old_pid=old_pid,
+                        )
+                    if kind == "exited":
+                        quit_method = "sigterm"
+                if not quit_method:
+                    # Still running agy: never paste the resume command into it.
+                    return finish(
+                        status="failed",
+                        reason="quit_timeout",
+                        error="quit_timeout",
+                        old_state=observed_state,
+                        old_pid=old_pid,
+                    )
 
     sleep(DEFAULT_SETTLE_SECS)
     settled = hc_get()

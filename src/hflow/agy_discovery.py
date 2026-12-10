@@ -359,17 +359,75 @@ def is_agy_terminal(ls_entry: Mapping[str, Any], detail: Mapping[str, Any] | Non
     return _record_has_agy_process(entry)
 
 
+_SHELL_VALUE_OPTIONS = frozenset({
+    "-o",
+    "+o",
+    "-O",
+    "+O",
+    "--rcfile",
+    "--init-file",
+    "--config",
+    "--env-config",
+})
+_SHELL_VALUE_PREFIXES = (
+    "--rcfile=",
+    "--init-file=",
+    "--config=",
+    "--env-config=",
+)
+
+
+def _shell_is_noninteractive(argv: Sequence[str]) -> bool:
+    """True when the shell argv will not stay at an interactive prompt.
+
+    A command flag, a script operand, or `-s`/`--stdin` without `-i` means the
+    shell exits when that command finishes. Login and interactive flags, option
+    arguments, and a bare `--` still count as an interactive host.
+    """
+    args = [str(part) for part in argv[1:]]
+    interactive = False
+    stdin_script = False
+    index = 0
+    while index < len(args):
+        token = args[index]
+        if token == "--":
+            return bool(args[index + 1:]) or (stdin_script and not interactive)
+        if token in _SHELL_VALUE_OPTIONS:
+            index += 2
+            continue
+        if token.startswith(_SHELL_VALUE_PREFIXES):
+            index += 1
+            continue
+        if token in {"-c", "--command"} or token.startswith("--command="):
+            return True
+        if token in {"-s", "--stdin"}:
+            stdin_script = True
+            index += 1
+            continue
+        if token in {"-i", "--interactive"}:
+            interactive = True
+            index += 1
+            continue
+        if token.startswith("--"):
+            index += 1
+            continue
+        if (token.startswith("-") or token.startswith("+")) and len(token) > 1:
+            body = token[1:]
+            if token.startswith("-") and "c" in body:
+                return True
+            if token.startswith("-") and "s" in body:
+                stdin_script = True
+            if token.startswith("-") and "i" in body:
+                interactive = True
+            index += 1
+            continue
+        return True
+    return stdin_script and not interactive
+
+
 def _shell_invokes_command(argv: Sequence[str]) -> bool:
-    """True for noninteractive wrappers such as `zsh -c 'agy; exit 0'`."""
-    for token in argv[1:]:
-        text = str(token)
-        if text == "--":
-            break
-        if text in {"-c", "--command"} or text.startswith("--command="):
-            return True
-        if text.startswith("-") and not text.startswith("--") and "c" in text[1:]:
-            return True
-    return False
+    """True for noninteractive wrappers such as `zsh -c` or `bash script.sh`."""
+    return _shell_is_noninteractive(argv)
 
 
 def is_shell_hosted_terminal(detail: Mapping[str, Any]) -> bool:
@@ -463,27 +521,31 @@ def detect_conversation_id(
     log_tail_bytes: int = DEFAULT_LOG_TAIL_BYTES,
     ignore_argv: bool = False,
 ) -> tuple[str | None, str, str | None]:
-    """Resolve active conversation UUID with priority argv -> cli-*.log -> unique .db.
+    """Resolve the active conversation UUID from live process state, then argv.
 
-    `ignore_argv` reads the live log and database even when startup flags still
-    name an older conversation.
+    Priority is the open `cli-*.log` tail, then one unique open
+    `conversations/<uuid>.db`, then startup argv. A user can launch
+    `agy -r <old>` and later switch conversations inside the process; the live
+    log or database is the session that must be resumed. `ignore_argv` skips
+    that startup fallback when the caller wants only the live identity.
     """
+    log_path: str | None = None
+    db_uuids: list[str] = []
+    if _positive_pid(fg_pid) is not None:
+        log_path, db_uuids = inspect_process_open_files(int(fg_pid), run_cmd=run_cmd)
+        if log_path and os.path.isfile(log_path):
+            try:
+                uuid = extract_conversation_id_from_log_text(_read_log_tail(log_path, log_tail_bytes))
+            except OSError:
+                uuid = None
+            if uuid:
+                return uuid, "log", log_path
+        if len(db_uuids) == 1:
+            return db_uuids[0], "db", log_path
     if not ignore_argv:
         argv_uuid = extract_conversation_id_from_argv(fg_argv or [])
         if argv_uuid:
-            return argv_uuid, "argv", None
-    if _positive_pid(fg_pid) is None:
-        return None, "", None
-    log_path, db_uuids = inspect_process_open_files(int(fg_pid), run_cmd=run_cmd)
-    if log_path and os.path.isfile(log_path):
-        try:
-            uuid = extract_conversation_id_from_log_text(_read_log_tail(log_path, log_tail_bytes))
-        except OSError:
-            uuid = None
-        if uuid:
-            return uuid, "log", log_path
-    if len(db_uuids) == 1:
-        return db_uuids[0], "db", log_path
+            return argv_uuid, "argv", log_path
     return None, "", log_path
 
 

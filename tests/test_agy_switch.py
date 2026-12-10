@@ -224,6 +224,8 @@ class AgtSim:
             return self._shell() if self.killed else self._agy("idle")
         if self.mode == "ctrl_c":
             return self._shell() if self.ctrl_c >= 2 else self._agy("idle")
+        if self.mode == "ctrl_c_once":
+            return self._shell() if self.ctrl_c >= 1 else self._agy("idle")
         if self.quit_sent:
             return self._shell()
         if self.mode == "interrupt":
@@ -740,6 +742,116 @@ class ReloadTests(unittest.TestCase):
         sends = [call for call in sim.calls if call[1] == "send"]
         self.assertEqual(sends[0], ["hc", "send", "t1", "/quit"])
         self.assertEqual(sends[1], ["hc", "send", "t1", f"agy -r {CONV}"])
+
+    def test_status_change_during_open_file_check_skips_without_quit(self) -> None:
+        cases = (
+            ("working", "skipped", "state_changed_during_login"),
+            ("blocked", "skipped", "state_changed_during_login"),
+            ("not_live", "skipped", "not_live"),
+            ("not_agy", "skipped", "exited_during_login"),
+        )
+        for mode, status, reason in cases:
+            with self.subTest(mode=mode):
+                sim = AgtSim("slash")
+
+                def run_cmd(
+                    argv: list[str],
+                    sim: AgtSim = sim,
+                    mode: str = mode,
+                    **kwargs: object,
+                ) -> subprocess.CompletedProcess[str]:
+                    if argv and argv[0] == "lsof":
+                        sim.mode = mode
+                        return proc(1, stderr="no files")
+                    return sim(list(argv), kwargs)
+
+                clock = FakeClock()
+                result = reload_single_terminal(
+                    plan_item(),
+                    options=options(),
+                    run_cmd=run_cmd,
+                    kill_pid=sim.kill,
+                    sleep_fn=clock.sleep,
+                    monotonic_fn=clock.monotonic,
+                )
+                self.assertEqual(result.status, status)
+                self.assertEqual(result.reason, reason)
+                self.assertFalse(sim.quit_sent)
+                self.assertFalse(sim.resume_sent)
+                self.assertFalse(any(call[1] in {"send", "keys", "interrupt"} for call in sim.calls))
+
+        sim = AgtSim("slash")
+
+        def run_cmd_pid(argv: list[str], **kwargs: object) -> subprocess.CompletedProcess[str]:
+            if argv and argv[0] == "lsof":
+                sim.foreground = {"pid": 300}
+                return proc(1, stderr="no files")
+            return sim(list(argv), kwargs)
+
+        clock = FakeClock()
+        result = reload_single_terminal(
+            plan_item(),
+            options=options(),
+            run_cmd=run_cmd_pid,
+            kill_pid=sim.kill,
+            sleep_fn=clock.sleep,
+            monotonic_fn=clock.monotonic,
+        )
+        self.assertEqual(result.status, "failed")
+        self.assertEqual(result.reason, "session_changed")
+        self.assertFalse(sim.quit_sent)
+        self.assertFalse(any(call[1] == "send" for call in sim.calls))
+
+    def test_first_ctrl_c_back_to_shell_resumes_without_second(self) -> None:
+        result, sim = reload_one("ctrl_c_once")
+        self.assertEqual(result.status, "reloaded")
+        self.assertEqual(result.quit_method, "ctrl_c_2x")
+        self.assertEqual(result.new_pid, 200)
+        keys = [call for call in sim.calls if call[1] == "keys"]
+        self.assertEqual(keys, [["hc", "keys", "t1", "ctrl+c"]])
+        sends = [call for call in sim.calls if call[1] == "send"]
+        self.assertEqual(sends[0], ["hc", "send", "t1", "/quit"])
+        self.assertEqual(sends[1], ["hc", "send", "t1", f"agy -r {CONV}"])
+        self.assertTrue(sim.resume_sent)
+
+    def test_stale_argv_live_log_resumes_active_conversation(self) -> None:
+        old = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa"
+        new = OTHER_CONV
+        with tempfile.TemporaryDirectory(prefix="hflow-agy-") as raw:
+            log = Path(raw) / "antigravity-cli" / "log" / "cli-100.log"
+            log.parent.mkdir(parents=True)
+            log.write_text(f"INFO Switching to conversation {new}\n", encoding="utf-8")
+            sim = AgtSim("slash", foreground={"argv": ["agy", "-r", old]})
+
+            def run_cmd(argv: list[str], **kwargs: object) -> subprocess.CompletedProcess[str]:
+                if argv and argv[0] == "lsof":
+                    self.assertEqual(argv[-1], "100")
+                    return proc(0, stdout=f"p100\nn{log}\n")
+                return sim(list(argv), kwargs)
+
+            clock = FakeClock()
+            item = plan_item(
+                command=f"agy -r {new}",
+                term=terminal(conversation_id=new, fg_pid=100, fg_argv=["agy", "-r", old]),
+            )
+            result = reload_single_terminal(
+                item,
+                options=options(),
+                run_cmd=run_cmd,
+                kill_pid=sim.kill,
+                sleep_fn=clock.sleep,
+                monotonic_fn=clock.monotonic,
+            )
+        self.assertEqual(result.status, "reloaded")
+        self.assertEqual(result.reason, "")
+        self.assertEqual(result.conversation_id, new)
+        self.assertEqual(result.quit_method, "slash_quit")
+        self.assertEqual(result.new_pid, 200)
+        sends = [call for call in sim.calls if call[1] == "send"]
+        self.assertEqual(sends, [
+            ["hc", "send", "t1", "/quit"],
+            ["hc", "send", "t1", f"agy -r {new}"],
+        ])
 
     def test_vim_after_quit_does_not_receive_resume(self) -> None:
         result, sim = reload_one("vim_after_quit")

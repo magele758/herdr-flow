@@ -169,10 +169,37 @@ class ClassificationTests(unittest.TestCase):
             ["zsh", "-c", "agy; exit 0"],
             ["zsh", "-lc", "agy; exit 0"],
             ["/bin/bash", "--command", "agy; exit 0"],
+            ["/bin/bash", "--command=agy"],
             ["fish", "-c", "agy"],
+            ["bash", "run-agy.sh"],
+            ["/bin/sh", "-e", "start.sh"],
+            ["/bin/sh", "-e", "/test/home/wrapper.sh"],
+            ["zsh", "--", "run.zsh"],
+            ["fish", "launch.fish"],
+            ["bash", "-s"],
+            ["zsh", "--stdin"],
+            ["dash", "-lc", "agy"],
         ):
             with self.subTest(argv=argv):
                 self.assertFalse(ad.is_shell_hosted_terminal({
+                    "argv": argv,
+                    "pid": 10,
+                    "foreground": {"name": "agy", "argv": ["agy"], "pid": 11},
+                }))
+        for argv in (
+            ["/bin/zsh", "-l"],
+            ["-zsh"],
+            ["/bin/bash", "--rcfile", "/test/home/.bashrc", "-i"],
+            ["/bin/bash", "--rcfile=/test/home/.bashrc", "-i"],
+            ["zsh", "--"],
+            ["bash", "-i", "-s"],
+            ["zsh", "-is"],
+            ["zsh", "-o", "errexit"],
+            ["bash", "+o", "histexpand", "-il"],
+            ["ksh", "--noprofile", "-f"],
+        ):
+            with self.subTest(argv=argv):
+                self.assertTrue(ad.is_shell_hosted_terminal({
                     "argv": argv,
                     "pid": 10,
                     "foreground": {"name": "agy", "argv": ["agy"], "pid": 11},
@@ -276,16 +303,41 @@ class ConversationExtractionTests(unittest.TestCase):
         self.assertEqual(log_path, "/test/home/antigravity-cli/log/cli-a.log")
         self.assertEqual(uuids, [U_DB])
 
-    def test_detect_priority_argv_then_log_tail_then_db(self) -> None:
+    def test_detect_priority_log_then_db_then_argv(self) -> None:
         calls: list[list[str]] = []
 
-        def run_cmd(argv: list[str], **_kwargs: object) -> subprocess.CompletedProcess[str]:
+        def exploding(argv: list[str], **_kwargs: object) -> subprocess.CompletedProcess[str]:
             calls.append(argv)
-            raise AssertionError("lsof should not run when argv has a uuid")
+            raise AssertionError("lsof should not run without a live pid")
 
-        found = ad.detect_conversation_id(["agy", "-r", U_UPPER, "--model", "gemini-4-neon"], 50, run_cmd=run_cmd)
+        found = ad.detect_conversation_id(
+            ["agy", "-r", U_UPPER, "--model", "gemini-4-neon"],
+            None,
+            run_cmd=exploding,
+        )
         self.assertEqual(found, (U_UPPER.lower(), "argv", None))
         self.assertEqual(calls, [])
+        self.assertEqual(
+            ad.detect_conversation_id(["agy", "-r", U_UPPER], None, ignore_argv=True),
+            (None, "", None),
+        )
+
+        def empty_lsof(argv: list[str], **_kwargs: object) -> subprocess.CompletedProcess[str]:
+            calls.append(argv)
+            return proc(0, "")
+
+        calls.clear()
+        found = ad.detect_conversation_id(
+            ["agy", "-r", U_UPPER, "--model", "gemini-4-neon"],
+            50,
+            run_cmd=empty_lsof,
+        )
+        self.assertEqual(found, (U_UPPER.lower(), "argv", None))
+        self.assertEqual(calls, [["lsof", "-nP", "-Fn", "-p", "50"]])
+        self.assertEqual(
+            ad.detect_conversation_id(["agy", "-r", U_UPPER], 50, run_cmd=empty_lsof, ignore_argv=True),
+            (None, "", None),
+        )
 
         with tempfile.TemporaryDirectory(prefix="hflow-agy-") as tmp:
             log_dir = Path(tmp) / "antigravity-cli" / "log"
@@ -307,6 +359,13 @@ class ConversationExtractionTests(unittest.TestCase):
             found = ad.detect_conversation_id(["agy"], 77, run_cmd=fake_lsof, log_tail_bytes=len(late) + 4)
             self.assertEqual(found, (U_B, "log", str(log_path)))
             self.assertEqual(calls, [["lsof", "-nP", "-Fn", "-p", "77"]])
+            stale_argv = ad.detect_conversation_id(
+                ["agy", "-r", U_A, "--model", "gemini-4-neon"],
+                77,
+                run_cmd=fake_lsof,
+                log_tail_bytes=len(late) + 4,
+            )
+            self.assertEqual(stale_argv, (U_B, "log", str(log_path)))
 
             missing = "/test/home/antigravity-cli/log/cli-missing.log"
             db_only = f"n{missing}\nn/test/home/antigravity-cli/conversations/{U_DB}.db\n"
@@ -318,6 +377,10 @@ class ConversationExtractionTests(unittest.TestCase):
                 ad.detect_conversation_id(["agy"], 78, run_cmd=fake_db),
                 (U_DB, "db", missing),
             )
+            self.assertEqual(
+                ad.detect_conversation_id(["agy", "-r", U_A], 78, run_cmd=fake_db),
+                (U_DB, "db", missing),
+            )
             ambiguous = "\n".join([
                 f"n/test/home/antigravity-cli/conversations/{U_A}.db",
                 f"n/test/home/antigravity-cli/conversations/{U_B}.db",
@@ -325,6 +388,14 @@ class ConversationExtractionTests(unittest.TestCase):
             self.assertEqual(
                 ad.detect_conversation_id(["agy"], 79, run_cmd=lambda *_a, **_k: proc(0, ambiguous)),
                 (None, "", None),
+            )
+            self.assertEqual(
+                ad.detect_conversation_id(
+                    ["agy", "-r", U_A],
+                    79,
+                    run_cmd=lambda *_a, **_k: proc(0, ambiguous),
+                ),
+                (U_A, "argv", None),
             )
             log_path.write_text("no conversation marker\n", encoding="utf-8")
             plain = f"n{log_path}\nn/test/home/antigravity-cli/conversations/{U_DB}.db\n"
@@ -335,7 +406,7 @@ class ConversationExtractionTests(unittest.TestCase):
 
         for pid in (None, 0, -3, True):
             with self.subTest(pid=pid):
-                self.assertEqual(ad.detect_conversation_id(["agy"], pid, run_cmd=run_cmd), (None, "", None))
+                self.assertEqual(ad.detect_conversation_id(["agy"], pid, run_cmd=exploding), (None, "", None))
 
 
 class ResumeArgvTests(unittest.TestCase):
@@ -606,7 +677,7 @@ class DiscoverTests(unittest.TestCase):
         self.assertNotIn(["hc", "get", "--json", "vps/t1"], gets)
         self.assertNotIn(["hc", "get", "--json", "vps/t9"], gets)
         lsof_pids = [int(argv[-1]) for argv, _kwargs in runner.calls if argv[:1] == ["lsof"]]
-        self.assertNotIn(101, lsof_pids)
+        self.assertIn(101, lsof_pids)
         self.assertNotIn(9, lsof_pids)
         for argv, kwargs in runner.calls:
             if argv[0] == "hc":
@@ -737,6 +808,31 @@ class DiscoverTests(unittest.TestCase):
             found, warnings = ad.discover_herdr_agy_terminals(run_cmd=timed_out, timeout=2)
         self.assertEqual(found, [])
         self.assertTrue(warnings[0].startswith("hc get t-ok failed"))
+
+    def test_live_log_overrides_stale_startup_argv(self) -> None:
+        old = U_A
+        new = U_B
+        with tempfile.TemporaryDirectory(prefix="hflow-agy-") as tmp:
+            log = Path(tmp) / "antigravity-cli" / "log" / "cli-live.log"
+            log.parent.mkdir(parents=True)
+            log.write_text(f"Switching to conversation {new}\n", encoding="utf-8")
+            detail = _detail("t-stale", pid=20, fg_pid=21, fg_argv=["agy", "-r", old])
+            runner = ScriptedRunner(
+                {"t-stale": detail},
+                {21: f"n{log}\n"},
+                ls_stdout=json.dumps({"terminals": [{"address": "t-stale"}]}),
+            )
+            with patch.dict(os.environ, {"HFLOW_SENTINEL": "1"}, clear=False):
+                found, warnings = ad.discover_herdr_agy_terminals(run_cmd=runner)
+        self.assertEqual(warnings, [])
+        self.assertEqual(len(found), 1)
+        self.assertEqual(found[0].conversation_id, new)
+        self.assertEqual(found[0].conversation_source, "log")
+        self.assertEqual(found[0].log_path, str(log))
+        planned = ad.plan_herdr_reloads(found)
+        self.assertEqual(planned[0].action, "reload")
+        self.assertIn(f"-r {new}", planned[0].resume_command)
+        self.assertNotIn(old, planned[0].resume_command)
 
 
 class PlanTests(unittest.TestCase):
