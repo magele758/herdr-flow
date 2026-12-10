@@ -268,7 +268,7 @@ The airlock enforces **hflow CLI access control** via environment-bound identity
 
 | Control-plane blocklist (rejected **pre-argparse**, exit `3`) | Exhaustive 7-command Worker data-plane allowlist |
 | :--- | :--- |
-| `run`, `race`, `relay`, `pair`, `decompose`, `audit`, `spawn`, `retry`, `fix`, `merge`, `close`, `closeout`, `prune`, `tail`, `doctor`, `cursor-models`, `graph`, `watch`, `ui`, `models`, `rules`, `config`, `selftest`, `evolve`, `retro`, `ui-verify`, `nodes`, `sync-nodes`, reserved names `verify`/`switch`/`resume`, plus **`board apply`** and **`verdict compare`** | • `hflow mention <target> --text ...` — message a participant in the bound run<br/>• `hflow note add` / `hflow note next` — record progress or publish a `Next` checkpoint<br/>• `hflow wait --for <type>` — wait for bound-run events (`--batch` rejected, exit `3`)<br/>• `hflow artifact add` / `hflow artifact list` — register or list SHA-256 manifests<br/>• `hflow verdict submit` / `hflow verdict show` — submit/view verdicts (`ui_visual` blocked, exit `3`)<br/>• `hflow board show` — inspect the bound run's DAG task board<br/>• `hflow status` — inspect the bound run only (`--batch` ignored; foreign `--run` rejected, exit `3`) |
+| `run`, `race`, `relay`, `pair`, `decompose`, `audit`, `spawn`, `retry`, `fix`, `merge`, `close`, `closeout`, `prune`, `agy-switch`, `tail`, `doctor`, `cursor-models`, `graph`, `watch`, `ui`, `models`, `rules`, `config`, `selftest`, `evolve`, `retro`, `ui-verify`, `nodes`, `sync-nodes`, reserved names `verify`/`switch`/`resume`, plus **`board apply`** and **`verdict compare`** | • `hflow mention <target> --text ...` — message a participant in the bound run<br/>• `hflow note add` / `hflow note next` — record progress or publish a `Next` checkpoint<br/>• `hflow wait --for <type>` — wait for bound-run events (`--batch` rejected, exit `3`)<br/>• `hflow artifact add` / `hflow artifact list` — register or list SHA-256 manifests<br/>• `hflow verdict submit` / `hflow verdict show` — submit/view verdicts (`ui_visual` blocked, exit `3`)<br/>• `hflow board show` — inspect the bound run's DAG task board<br/>• `hflow status` — inspect the bound run only (`--batch` ignored; foreign `--run` rejected, exit `3`) |
 
 Post-parse runtime identity validation (missing `HFLOW_RUN_ID`/`HFLOW_TASK_ID`/`HFLOW_ATTEMPT_ID`, cross-run `--run`, `wait --batch`, or `verdict submit` with `kind="ui_visual"`) also exits `3` (`EXIT_FORBIDDEN`).
 
@@ -329,6 +329,7 @@ Specs typically target **logical slots** (and also accept explicit `cli:model` I
 - **Live discovery + Bayesian telemetry**: Concurrently discovers models across installed CLIs (`$HFLOW_HOME/model-catalog.json`, 6 h TTL) and computes exponentially decayed empirical reliability (7-day window, 3.5-day half-life, prior `0.75`), automatically demoting degrading models while preserving cross-family heterogeneity and tracking quota buckets.
 - **Pinning & custom extensions**: Pin any slot (`model_stack.pins`), or define custom executors, models, slots, and tier pools without touching source code.
 - **Visual Local Config Center (`hflow config`, also at `/config` in `hflow ui`)**: Loopback web console with **4 tabs** — *Executors & Models*, *Logical Slots & Tier Pools*, *Repo Rules Plugins* (read-only), and *Visual Verify* — plus scriptable CLI subcommands (`show`, `set-executor`, `add-model`, `remove-model`, `set-slot`, `delete-slot`, `restore-slot`, `set-ui-verify`) persisted atomically to `$HFLOW_HOME/config.json`.
+- **Seamless AGY account switch & local Herdr reload (`hflow agy-switch`)**: Runs the official OAuth account switch (`agy logout` / `agy login --no-browser` / `agy usage`, never touching Keychain), then after successful login gracefully batch-quits and reloads eligible local shell-hosted Herdr `agy` terminals in place (`agy -r <uuid>` when the live process conversation UUID is detected to prevent same-directory multi-tab collisions, falling back to `agy -c`). Safe defaults skip `working`, `blocked`, `hf-*`, self, and remote terminals; tune with `--dry-run`, `--reload-only`, `--include-working`, `--continue-only`, `--no-reload`, `-f`, and `--json`, or add the optional `~/.zshrc` thin wrapper `agy-switch() { hflow agy-switch "$@"; }`.
 
 ```bash
 hflow models show --verbose                 # Resolved slots, sources & empirical reliability
@@ -415,7 +416,7 @@ hflow ui-verify --repo . --video ./artifacts/trial.webm --context "Check whether
 
 - **SSH + tmux Fleet**: `hflow nodes` probes local and `~/.ssh/config` hosts (respecting `ssh_skip_patterns`). Dispatch with `--host auto|local|<alias>`, tune per-host caps via `machine_concurrency`, optionally set a bare-repo SSH Git hub (`git_hub_host` / `git_hub_base`), and distribute the verified single-file binary via `hflow sync-nodes` (or `make release` / `auto_sync_nodes`). `sync_skip_patterns` filters default sync targets, while explicit `--hosts` and configured `auto_sync_hosts` bypass `sync_skip_patterns`.
 - **OPC OS & v1 compatibility**: Stream structured NDJSON lifecycle events via `--json-events`. v2 `ExecutionSpec` (`repoPath`, `verifyCommand`, `qaPolicy`, `closeoutPolicy`) and legacy v1 `spawn` batches remain supported.
-- **Zero-dependency single-file distribution**: Deliberately **not** a `pip install` package. [`scripts/build.py`](scripts/build.py) packs all **24 pure-stdlib modules** into one self-contained executable (`dist/hflow` → `~/.local/bin/hflow`, ~1.5 MB) with an embedded SHA-256 build manifest (`hflow --build-info`), atomic swap + `hflow.prev` backup, Skill/Rules sync, and Herdr Mod installation (validated with `herdr-app check` when `herdr-app` is installed).
+- **Zero-dependency single-file distribution**: Deliberately **not** a `pip install` package. [`scripts/build.py`](scripts/build.py) packs all **27 pure-stdlib modules** into one self-contained executable (`dist/hflow` → `~/.local/bin/hflow`, ~1.5 MB) with an embedded SHA-256 build manifest (`hflow --build-info`), atomic swap + `hflow.prev` backup, Skill/Rules sync, and Herdr Mod installation (validated with `herdr-app check` when `herdr-app` is installed).
 
 <a id="quick-start"></a>
 
@@ -495,6 +496,11 @@ hflow ui-verify --run "$RUN_ID" --ui-criteria "primary action succeeds" --ui-dua
 hflow prune
 hflow prune --days 7 --max-mb 500 --apply
 
+# AGY official OAuth switch + graceful in-place reload of eligible local Herdr agy tabs
+hflow agy-switch --dry-run
+hflow agy-switch                           # Official logout/login/usage, then reload eligible tabs
+hflow agy-switch --reload-only             # Reload eligible local Herdr agy tabs without re-login
+
 # Open the interactive loopback graph anytime (runs in foreground; Ctrl-C to exit)
 hflow ui --run "$RUN_ID"
 ```
@@ -504,7 +510,7 @@ hflow ui --run "$RUN_ID"
 ## Reference
 
 <details>
-<summary><strong>All 36 CLI commands</strong></summary>
+<summary><strong>All 37 CLI commands</strong></summary>
 
 | Group | Command | Purpose |
 | :--- | :--- | :--- |
@@ -529,6 +535,7 @@ hflow ui --run "$RUN_ID"
 | Models & rules | `hflow config` | Visual Config Center (default) + `show`, `set-executor`, `add-model`, `remove-model`, `set-slot`, `delete-slot`, `restore-slot`, `set-ui-verify` |
 | Models & rules | `hflow rules` | `list` · `match` · `show` · `check` · `init` |
 | Models & rules | `hflow cursor-models` | List model IDs available to `cursor-agent` |
+| Models & rules | `hflow agy-switch` | Official `agy` OAuth account switch (`logout` / `login --no-browser` / `usage`) + graceful in-place reload of eligible local shell-hosted Herdr `agy` terminals (`agy -r <uuid>` / `agy -c`; `--dry-run`, `--reload-only`, `--include-working`, `--continue-only`, `--no-reload`, `-f`, `--json`) |
 | Verify & evolve | `hflow ui-verify` | UI / workflow video verification (`--ui-criteria` functional acceptance, `--ui-dual-review`, `--reviewer`, `--review-mode`; auto VLM chain `agy` → `codex` → `grok`); subcommands `show`, `waive` |
 | Verify & evolve | `hflow prune` | Plan-first disk GC for UI capture scratch, expired media, and orphaned temp dirs (`--days`, `--max-mb`, `--tmp-hours`, `--no-tmp` / `--no-media` / `--no-scratch`; `--apply` to delete; preserves verdicts) |
 | Verify & evolve | `hflow doctor` | Live host, Herdr, CLI, and model-stack diagnostics |
@@ -659,7 +666,7 @@ Personal hosts, custom models, slot pins, and UI-verify defaults stay strictly i
 <summary><strong>Repository layout &amp; Makefile targets</strong></summary>
 
 ```text
-src/hflow/            # All 24 pure-stdlib modules bundled into ~/.local/bin/hflow
+src/hflow/            # Pure-stdlib modules bundled into ~/.local/bin/hflow
   __init__.py         package entry & version metadata
   contracts.py        frozen v3 dataclasses, exit codes, GraphSnapshot v1, user config
   ledger.py           SQLite WAL store (18 tables), telemetry & redacted incident ledger
@@ -677,6 +684,8 @@ src/hflow/            # All 24 pure-stdlib modules bundled into ~/.local/bin/hfl
   ui_verify.py        UI / workflow capture, Stage 0 preflight & media gate
   ui_review.py        isolated read-only multimodal video review
   prune.py            plan-first disk GC for UI scratch, expired media & orphaned tmp dirs
+  agy_discovery.py    local Herdr agy terminal discovery, conversation UUID detection & reload planning
+  agy_switch.py       official agy OAuth switch & concurrent graceful Herdr terminal reload
   graph.py            read-only GraphSnapshot v1 projector & automatic Pipe lineage
   viz_auto.py         atomic viz publisher & background Herdr tab opener
   viz_tui.py          Unicode / ASCII / Mermaid renderer & interactive TUI observer
