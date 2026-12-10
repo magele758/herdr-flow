@@ -29,6 +29,7 @@ from hflow.agy_switch import (
 )
 
 CONV = "00000000-0000-4000-8000-000000000001"
+OTHER_CONV = "00000000-0000-4000-8000-000000000002"
 CWD = "/test/home/proj"
 ACCOUNT_OLD = "Logged in as test@example.com (old)"
 ACCOUNT_NEW = "Logged in as test@example.com (new)"
@@ -101,11 +102,13 @@ class AgtSim:
         old_pid: int = 100,
         new_pid: int = 200,
         shell_pid: int = 50,
+        foreground: dict[str, object] | None = None,
     ) -> None:
         self.mode = mode
         self.old_pid = old_pid
         self.new_pid = new_pid
         self.shell_pid = shell_pid
+        self.foreground = foreground
         self.calls: list[list[str]] = []
         self.envs: list[dict[str, str]] = []
         self.quit_sent = False
@@ -159,6 +162,19 @@ class AgtSim:
             raise AssertionError("hc env did not strip HC_TERMINAL_ID")
 
     def view(self) -> dict[str, object]:
+        if self.mode == "paused":
+            return self._agy("paused")
+        if self.mode == "vim_after_quit" and self.quit_sent:
+            return {
+                "state": "live",
+                "status": {"state": "idle", "app": ""},
+                "foreground": {
+                    "name": "vim",
+                    "pid": self.shell_pid,
+                    "argv": ["vim", "notes.txt"],
+                    "cwd": CWD,
+                },
+            }
         if self.mode == "not_live":
             data = self._agy("idle")
             data["state"] = "finished"
@@ -207,15 +223,18 @@ class AgtSim:
         return self._agy("idle")
 
     def _agy(self, status: str) -> dict[str, object]:
+        foreground: dict[str, object] = {
+            "name": "agy",
+            "pid": self.old_pid,
+            "argv": ["agy"],
+            "cwd": CWD,
+        }
+        if self.foreground:
+            foreground.update(self.foreground)
         return {
             "state": "live",
             "status": {"state": status, "app": "antigravity"},
-            "foreground": {
-                "name": "agy",
-                "pid": self.old_pid,
-                "argv": ["agy"],
-                "cwd": CWD,
-            },
+            "foreground": foreground,
         }
 
     def _shell(self) -> dict[str, object]:
@@ -583,6 +602,7 @@ class ReloadTests(unittest.TestCase):
             ("not_agy", "exited_during_login"),
             ("blocked", "state_changed_during_login"),
             ("working", "state_changed_during_login"),
+            ("paused", "state_changed_during_login"),
         ):
             with self.subTest(mode=mode):
                 result, sim = reload_one(mode, opt=options(include_working=False))
@@ -599,6 +619,79 @@ class ReloadTests(unittest.TestCase):
         self.assertTrue(sim.interrupt_seen)
         commands = [call[1] for call in sim.calls]
         self.assertLess(commands.index("interrupt"), commands.index("send"))
+
+    def test_replacement_session_is_not_quit_or_resumed(self) -> None:
+        cases = (
+            {"pid": 300, "argv": ["agy", "-r", OTHER_CONV]},
+            {"argv": ["agy", "-r", OTHER_CONV]},
+        )
+        for foreground in cases:
+            with self.subTest(foreground=foreground):
+                sim = AgtSim("slash", foreground=foreground)
+                clock = FakeClock()
+                result = reload_single_terminal(
+                    plan_item(),
+                    options=options(),
+                    run_cmd=hc_runner(sim),
+                    kill_pid=sim.kill,
+                    sleep_fn=clock.sleep,
+                    monotonic_fn=clock.monotonic,
+                )
+                self.assertEqual(result.status, "failed")
+                self.assertEqual(result.reason, "session_changed")
+                self.assertFalse(sim.quit_sent)
+                self.assertFalse(sim.resume_sent)
+                self.assertFalse(sim.killed)
+                self.assertFalse(any(call[1] == "send" for call in sim.calls))
+
+    def test_unconfirmed_replacement_process_is_not_restored(self) -> None:
+        sim = AgtSim("slash", foreground={"pid": 300, "argv": ["agy"]})
+
+        def run_cmd(argv: list[str], **kwargs: object) -> subprocess.CompletedProcess[str]:
+            if argv and argv[0] == "lsof":
+                return proc(1, stderr="no files")
+            return sim(list(argv), kwargs)
+
+        clock = FakeClock()
+        result = reload_single_terminal(
+            plan_item(),
+            options=options(),
+            run_cmd=run_cmd,
+            kill_pid=sim.kill,
+            sleep_fn=clock.sleep,
+            monotonic_fn=clock.monotonic,
+        )
+        self.assertEqual(result.status, "failed")
+        self.assertEqual(result.reason, "session_changed")
+        self.assertFalse(sim.quit_sent)
+        self.assertFalse(sim.resume_sent)
+
+    def test_same_conversation_new_pid_still_reloads(self) -> None:
+        sim = AgtSim("slash", foreground={"pid": 300, "argv": ["agy", "-r", CONV]})
+        clock = FakeClock()
+        result = reload_single_terminal(
+            plan_item(),
+            options=options(),
+            run_cmd=hc_runner(sim),
+            kill_pid=sim.kill,
+            sleep_fn=clock.sleep,
+            monotonic_fn=clock.monotonic,
+        )
+        self.assertEqual(result.status, "reloaded")
+        self.assertEqual(result.old_pid, 300)
+        self.assertEqual(result.new_pid, 200)
+        sends = [call for call in sim.calls if call[1] == "send"]
+        self.assertEqual(sends[0], ["hc", "send", "t1", "/quit"])
+        self.assertEqual(sends[1], ["hc", "send", "t1", f"agy -r {CONV}"])
+
+    def test_vim_after_quit_does_not_receive_resume(self) -> None:
+        result, sim = reload_one("vim_after_quit")
+        self.assertEqual(result.status, "failed")
+        self.assertEqual(result.reason, "foreground_not_shell")
+        self.assertEqual(result.quit_method, "slash_quit")
+        self.assertTrue(sim.quit_sent)
+        self.assertFalse(sim.resume_sent)
+        self.assertFalse(any(call[1] == "send" and call[-1] != "/quit" for call in sim.calls))
 
     def test_blocked_stays_skipped_when_include_working(self) -> None:
         result, sim = reload_one("blocked", opt=options(include_working=True))
@@ -636,8 +729,8 @@ class ReloadTests(unittest.TestCase):
 
         plan = [
             plan_item("skip-a", action="skip", reason="self"),
-            plan_item("slow"),
-            plan_item("fast"),
+            plan_item("slow", term=terminal("slow", fg_pid=100)),
+            plan_item("fast", term=terminal("fast", fg_pid=110)),
             plan_item("skip-b", action="skip", reason="blocked"),
         ]
         results = reload_herdr_terminals(
@@ -1002,6 +1095,50 @@ class RunAgySwitchTests(unittest.TestCase):
         self.assertEqual(report.results[0].reason, "quit_timeout")
         self.assertFalse(sim.resume_sent)
         self.assertIn("失败 1", report.summary)
+
+    def test_reload_only_fails_when_hc_ls_fails(self) -> None:
+        def listing_failure(stdout: str = "", stderr: str = "", code: int = 0, error: BaseException | None = None):
+            def run_cmd(argv: list[str], **kwargs: object) -> subprocess.CompletedProcess[str]:
+                self.assertEqual(argv[:2], ["hc", "ls"])
+                self.assertIs(kwargs.get("stdin"), subprocess.DEVNULL)
+                if error is not None:
+                    raise error
+                return proc(code, stdout=stdout, stderr=stderr)
+
+            return run_cmd
+
+        cases = (
+            (listing_failure(code=2, stderr="boom"), "hc ls exited"),
+            (listing_failure(stdout="not-json"), "hc ls returned invalid JSON"),
+            (listing_failure(stdout="[]"), "hc ls returned invalid JSON"),
+            (listing_failure(error=OSError("hc missing")), "hc ls failed"),
+        )
+        for run_cmd, prefix in cases:
+            with self.subTest(prefix=prefix):
+                report = run_agy_switch(options(reload_only=True), run_cmd=run_cmd)
+                self.assertFalse(report.ok)
+                self.assertEqual(report.reloaded_count, 0)
+                self.assertEqual(report.results, [])
+                self.assertTrue(report.warnings and report.warnings[0].startswith(prefix))
+
+        def empty_listing(argv: list[str], **kwargs: object) -> subprocess.CompletedProcess[str]:
+            self.assertEqual(argv[:2], ["hc", "ls"])
+            return proc(0, stdout='{"terminals": []}')
+
+        empty = run_agy_switch(options(reload_only=True), run_cmd=empty_listing)
+        self.assertTrue(empty.ok)
+        self.assertEqual(empty.warnings, [])
+        self.assertEqual(empty.results, [])
+
+        def dry_run_listing(argv: list[str], **kwargs: object) -> subprocess.CompletedProcess[str]:
+            if argv[:2] == ["hc", "ls"]:
+                return proc(2, stderr="boom")
+            self.assertEqual(argv, ["agy", "login", "--status"])
+            return proc(0, stdout=ACCOUNT_OLD)
+
+        dry = run_agy_switch(options(dry_run=True), run_cmd=dry_run_listing)
+        self.assertFalse(dry.ok)
+        self.assertTrue(dry.warnings[0].startswith("hc ls exited"))
 
 
 if __name__ == "__main__":

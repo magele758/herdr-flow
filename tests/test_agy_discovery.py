@@ -754,11 +754,16 @@ class PlanTests(unittest.TestCase):
         self.assertEqual(included.resume_argv[-2:], ["-r", U_ARGV])
 
         reloaded: list[str] = []
-        for state in ("error", "done", "idle", "", "paused"):
+        for state in ("error", "done", "idle", ""):
             item = ad.plan_herdr_reloads([term(f"t-{state or 'empty'}", status_state=state)])[0]
             self.assertEqual(item.action, "reload", state)
             reloaded.append(state)
-        self.assertEqual(reloaded, ["error", "done", "idle", "", "paused"])
+        self.assertEqual(reloaded, ["error", "done", "idle", ""])
+        for state in ("paused", "custom"):
+            skipped = ad.plan_herdr_reloads([term(f"t-{state}", status_state=state)])[0]
+            self.assertEqual(skipped.action, "skip", state)
+            self.assertEqual(skipped.reason, "ineligible_state")
+            self.assertEqual(skipped.resume_command, "")
 
         continued = ad.plan_herdr_reloads([term("t-keep")], continue_only=True)[0]
         self.assertEqual(continued.resume_strategy, "continue")

@@ -58,6 +58,8 @@ def write(path, data):
 def hc():
     if args == ["ls"]:
         record()
+        if (root / "fail-ls").exists():
+            raise SystemExit("hc ls unavailable")
         print(json.dumps({"terminals": [
             {"address": read(path)["detail"]["address"], "agent": "antigravity"}
             for path in sorted(terminals.glob("*.json"))
@@ -83,7 +85,14 @@ def hc():
     if args[0] == "interrupt" and len(args) == 2:
         detail["status"]["state"] = "idle"
     elif args[0] == "send" and args[2:] == ["/quit"]:
-        if not terminal["ignore_quit"]:
+        if terminal.get("vim_after_quit"):
+            detail["foreground"] = {
+                "name": "vim",
+                "argv": ["vim", "notes.txt"],
+                "pid": foreground["pid"] + 1,
+                "cwd": detail["cwd"],
+            }
+        elif not terminal["ignore_quit"]:
             detail["foreground"] = shell
     elif args[0] == "keys" and args[2:] == ["ctrl+c"]:
         terminal["ctrl_c_count"] += 1
@@ -130,8 +139,21 @@ def agy():
         account.write_text("next@example.com", encoding="utf-8")
         for path in terminals.glob("*.json"):
             terminal = read(path)
+            changed = False
             if terminal["working_after_login"]:
                 terminal["detail"]["status"]["state"] = "working"
+                changed = True
+            takeover = terminal.get("takeover_uuid")
+            if takeover:
+                detail = terminal["detail"]
+                detail["foreground"] = {
+                    "name": "agy",
+                    "argv": ["agy", "-r", takeover],
+                    "pid": terminal["takeover_pid"],
+                    "cwd": detail["cwd"],
+                }
+                changed = True
+            if changed:
                 write(path, terminal)
         print("Signed in")
     elif args == ["usage"]:
@@ -173,6 +195,7 @@ class _AgySwitchHarness(unittest.TestCase):
     def add_terminal(
         self, address, pid, *, state="idle", name=None, direct=False,
         conversation=None, flags=(), ignore_quit=False, working_after_login=False,
+        takeover_uuid=None, takeover_pid=None, vim_after_quit=False,
     ):
         detail = {
             "address": address,
@@ -190,6 +213,9 @@ class _AgySwitchHarness(unittest.TestCase):
             "new_pid": pid + 1000,
             "ignore_quit": ignore_quit,
             "working_after_login": working_after_login,
+            "takeover_uuid": takeover_uuid,
+            "takeover_pid": takeover_pid,
+            "vim_after_quit": vim_after_quit,
             "ctrl_c_count": 0,
         }
         filename = address.replace("/", "_") + ".json"
@@ -398,6 +424,63 @@ class AgySwitchE2ETests(_AgySwitchHarness):
             (result["address"], result["status"], result["reason"], result["old_state"]),
             (address, "skipped", "state_changed_during_login", "working"),
         )
+        self.assertEqual(self.hc_mutations(), [])
+
+    def test_takeover_during_login_does_not_restore_the_old_conversation(self):
+        self.add_terminal(
+            "pane:first", 101, conversation=FIRST_UUID,
+            takeover_uuid=SECOND_UUID, takeover_pid=901,
+        )
+
+        report = json.loads(self.run_switch("--json", expected_exit=1).stdout)
+
+        self.assertFalse(report["ok"])
+        self.assertTrue(report["auth"]["ok"])
+        result, = report["results"]
+        self.assertEqual(
+            (result["status"], result["reason"], result["conversation_id"]),
+            ("failed", "session_changed", FIRST_UUID),
+        )
+        self.assertEqual(self.hc_mutations(), [])
+        self.assertNotIn(f"agy -r {FIRST_UUID}", json.dumps(self.hc_mutations()))
+
+    def test_resume_is_not_typed_into_vim(self):
+        self.add_terminal("pane:first", 101, conversation=FIRST_UUID, vim_after_quit=True)
+
+        report = json.loads(self.run_switch("--reload-only", "--json", expected_exit=1).stdout)
+
+        self.assertFalse(report["ok"])
+        result, = report["results"]
+        self.assertEqual(
+            (result["status"], result["reason"], result["quit_method"]),
+            ("failed", "foreground_not_shell", "slash_quit"),
+        )
+        self.assertEqual(
+            [event["args"] for event in self.hc_mutations()],
+            [["send", "pane:first", "/quit"]],
+        )
+
+    def test_paused_terminal_is_not_selected(self):
+        self.add_terminal("pane:paused", 101, state="paused", conversation=FIRST_UUID)
+
+        report = json.loads(self.run_switch("--dry-run", "--json").stdout)
+
+        self.assertTrue(report["ok"])
+        result, = report["results"]
+        self.assertEqual((result["status"], result["reason"]), ("skipped", "ineligible_state"))
+        self.assertEqual(report["planned_count"], 0)
+        self.assertEqual(self.hc_mutations(), [])
+
+    def test_reload_only_fails_when_hc_ls_fails(self):
+        (self.root / "fail-ls").write_text("1", encoding="utf-8")
+        self.add_terminal("pane:first", 101, conversation=FIRST_UUID)
+
+        report = json.loads(self.run_switch("--reload-only", "--json", expected_exit=1).stdout)
+
+        self.assertFalse(report["ok"])
+        self.assertEqual(report["reloaded_count"], 0)
+        self.assertEqual(report["results"], [])
+        self.assertTrue(report["warnings"] and report["warnings"][0].startswith("hc ls exited"))
         self.assertEqual(self.hc_mutations(), [])
 
 

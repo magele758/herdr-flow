@@ -442,6 +442,82 @@ def run_official_auth_switch(
     )
 
 
+def _normalized_conversation_id(value: str | None) -> str:
+    text = str(value or "").strip().lower()
+    if agy_discovery.UUID_RE.fullmatch(text):
+        return text
+    return ""
+
+
+def _foreground_is_shell(view: _HcView | None) -> bool:
+    """True only for an interactive shell prompt, never for vim or another program."""
+    if view is None or view.is_agy:
+        return False
+    tokens: list[str] = []
+    if view.fg_name:
+        tokens.append(view.fg_name)
+    if view.fg_argv:
+        tokens.append(view.fg_argv[0])
+    for token in tokens:
+        base = os.path.basename(token.strip()).lstrip("-").lower()
+        if base in agy_discovery.SHELL_NAMES:
+            return True
+    return False
+
+
+def _status_blocks_reload(status_state: str, *, include_working: bool) -> bool:
+    state = str(status_state or "")
+    if state in agy_discovery.ELIGIBLE_STATES:
+        return False
+    if include_working and state in agy_discovery.WORKING_STATES:
+        return False
+    return True
+
+
+def _session_was_replaced(
+    item: ReloadPlanItem,
+    view: _HcView,
+    run_cmd: Callable[..., Any] | None,
+) -> bool:
+    """True when the live agy conversation is not the one captured before OAuth.
+
+    A replacement process must not be quit and then resumed with the stale UUID.
+    """
+    planned = _normalized_conversation_id(item.terminal.conversation_id)
+    if not planned:
+        return False
+    live = _normalized_conversation_id(
+        agy_discovery.extract_conversation_id_from_argv(view.fg_argv)
+    )
+    if live and live != planned:
+        return True
+    planned_pid = item.terminal.fg_pid
+    live_pid = view.fg_pid
+    pid_replaced = (
+        isinstance(planned_pid, int)
+        and planned_pid > 0
+        and isinstance(live_pid, int)
+        and live_pid > 0
+        and live_pid != planned_pid
+    )
+    if not pid_replaced or live:
+        return False
+    detected, _source, _log = agy_discovery.detect_conversation_id(
+        view.fg_argv,
+        live_pid,
+        run_cmd=run_cmd,
+    )
+    return _normalized_conversation_id(detected) != planned
+
+
+def _listing_discovery_failed(warnings: Sequence[str]) -> bool:
+    for warning in warnings:
+        text = str(warning)
+        if text.startswith(("hc ls failed:", "hc ls exited ", "hc ls returned invalid JSON")):
+            return True
+    return False
+
+
 def reload_single_terminal(
     item: ReloadPlanItem,
     *,
@@ -502,13 +578,28 @@ def reload_single_terminal(
             old_state=view.status_state,
             old_pid=view.fg_pid or item.terminal.fg_pid,
         )
-    if view.status_state == "blocked" or (view.status_state == "working" and not options.include_working):
+    if _status_blocks_reload(view.status_state, include_working=options.include_working):
         return finish(
             status="skipped",
             reason="state_changed_during_login",
             old_state=view.status_state,
             old_pid=view.fg_pid or item.terminal.fg_pid,
         )
+
+    def refuse_replaced_session(current: _HcView) -> TerminalReloadResult | None:
+        if not _session_was_replaced(item, current, run_cmd):
+            return None
+        return finish(
+            status="failed",
+            reason="session_changed",
+            error="session_changed",
+            old_state=current.status_state,
+            old_pid=current.fg_pid or item.terminal.fg_pid,
+        )
+
+    replaced = refuse_replaced_session(view)
+    if replaced is not None:
+        return replaced
 
     old_pid = view.fg_pid or item.terminal.fg_pid
     observed_state = view.status_state
@@ -544,14 +635,18 @@ def reload_single_terminal(
                 old_state=view.status_state,
                 old_pid=old_pid,
             )
-        if view.status_state == "blocked":
+        if _status_blocks_reload(view.status_state, include_working=True):
             return finish(
                 status="skipped",
                 reason="state_changed_during_login",
                 old_state=view.status_state,
                 old_pid=old_pid,
             )
+        replaced = refuse_replaced_session(view)
+        if replaced is not None:
+            return replaced
         observed_state = view.status_state
+        old_pid = view.fg_pid or old_pid
 
     def agy_has_left(snapshot: _HcView | None) -> bool:
         if snapshot is None or snapshot.state != "live" or snapshot.is_agy:
@@ -654,6 +749,17 @@ def reload_single_terminal(
                 )
 
     sleep(DEFAULT_SETTLE_SECS)
+    settled = hc_get()
+    if not _foreground_is_shell(settled):
+        # agy left, but the pane is vim or another program — never type into it.
+        return finish(
+            status="failed",
+            reason="foreground_not_shell",
+            error="foreground_not_shell",
+            old_state=observed_state,
+            old_pid=old_pid,
+            quit_method=quit_method,
+        )
     resume = hc(
         ["hc", "send", address, item.resume_command],
         timeout=_timeout_budget(options.resume_timeout),
@@ -969,8 +1075,9 @@ def run_agy_switch(
         else:
             results = []
 
+    discovery_failed = (not options.no_reload) and _listing_discovery_failed(warnings)
     report = AgySwitchReport(
-        ok=bool(auth.ok and _count_status(results, "failed") == 0),
+        ok=bool(auth.ok and not discovery_failed and _count_status(results, "failed") == 0),
         dry_run=options.dry_run,
         reload_only=options.reload_only,
         no_reload=options.no_reload,

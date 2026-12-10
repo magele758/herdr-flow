@@ -696,8 +696,13 @@ def plan_herdr_reloads(
         if term.status_state in BLOCKED_STATES:
             plan.append(_skip(term, "blocked"))
             continue
-        if term.status_state in WORKING_STATES and not include_working:
-            plan.append(_skip(term, "working"))
+        if term.status_state in WORKING_STATES:
+            if not include_working:
+                plan.append(_skip(term, "working"))
+                continue
+        elif term.status_state not in ELIGIBLE_STATES:
+            # Allowlist: paused and any other unknown state are not safe to quit.
+            plan.append(_skip(term, "ineligible_state"))
             continue
         resume_argv, strategy = build_resume_argv(
             term.fg_argv, term.conversation_id, continue_only=continue_only,
