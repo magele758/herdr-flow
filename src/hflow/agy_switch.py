@@ -1098,7 +1098,7 @@ def format_switch_report(report: AgySwitchReport) -> str:
     )
     if report.results:
         lines.append("")
-        lines.append("终端\t位置\t状态\t原因\t退出方式\t旧PID\t新PID")
+        lines.append("终端\t位置\t状态\t原因\t退出方式\t旧PID\t新PID\t恢复命令")
         for item in report.results:
             label = _STATUS_LABELS.get(item.status, item.status)
             reason = item.reason or item.error or "-"
@@ -1106,7 +1106,8 @@ def format_switch_report(report: AgySwitchReport) -> str:
                 f"{item.address}\t{item.where or '-'}\t{label}\t{reason}\t"
                 f"{item.quit_method or '-'}\t"
                 f"{'' if item.old_pid is None else item.old_pid}\t"
-                f"{'' if item.new_pid is None else item.new_pid}"
+                f"{'' if item.new_pid is None else item.new_pid}\t"
+                f"{item.resume_command or '-'}"
             )
     if report.warnings:
         lines.append("")

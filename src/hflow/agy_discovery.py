@@ -633,11 +633,14 @@ def _snapshot_terminal(
         status_state, status_app, status_msg = status.strip(), "", ""
     else:
         status_state, status_app, status_msg = "", "", ""
+    raw_turn = source.get("turn")
+    if raw_turn is None:
+        raw_turn = entry.get("turn")
     try:
-        turn = int(source.get("turn") or 0)
+        turn = int(raw_turn or 0)
     except (TypeError, ValueError):
         turn = 0
-    where = str(source.get("where") or "")
+    where = str(source.get("where") or labels.get("where") or entry.get("where") or "")
     return AgyTerminalInfo(
         address=address,
         where=where,

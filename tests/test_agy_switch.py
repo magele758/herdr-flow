@@ -991,6 +991,8 @@ class ReportTests(unittest.TestCase):
         self.assertIn("计划中", text)
         self.assertIn("已跳过", text)
         self.assertIn("blocked", text)
+        self.assertIn(f"agy -r {CONV}", text)
+        self.assertIn("demo / 1", text)
         self.assertIn("skipped remote terminal", text)
         self.assertIn("hflow agy-switch --reload-only", text)
 

@@ -901,6 +901,38 @@ class PlanTests(unittest.TestCase):
         self.assertEqual(payload["terminal"]["address"], "t-a")
         self.assertEqual(payload["resume_strategy"], "resume")
 
+    def test_snapshot_terminal_preserves_where_and_turn_from_labels_and_ls_entry(self) -> None:
+        ls_entry = {
+            "address": "t-loc",
+            "agent": "antigravity",
+            "state": "live",
+            "turn": 17,
+            "where": "repo-a / 2",
+        }
+        detail_with_label = {
+            "address": "t-loc",
+            "state": "live",
+            "argv": ["/bin/zsh", "-l"],
+            "pid": 100,
+            "cwd": "/test/home/repo-a",
+            "labels": {"where": "repo-a / label-2"},
+            "foreground": {"name": "agy", "argv": ["agy"], "pid": 200, "cwd": "/test/home/repo-a"},
+            "status": {"app": "antigravity", "state": "idle"},
+        }
+        detail_no_label = dict(detail_with_label, labels={})
+
+        with_label = ad._snapshot_terminal(
+            ls_entry, detail_with_label, address="t-loc", self_id="", is_local=True,
+        )
+        self.assertEqual(with_label.where, "repo-a / label-2")
+        self.assertEqual(with_label.turn, 17)
+
+        from_ls = ad._snapshot_terminal(
+            ls_entry, detail_no_label, address="t-loc", self_id="", is_local=True,
+        )
+        self.assertEqual(from_ls.where, "repo-a / 2")
+        self.assertEqual(from_ls.turn, 17)
+
 
 if __name__ == "__main__":
     unittest.main()
