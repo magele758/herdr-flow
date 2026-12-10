@@ -17,7 +17,7 @@ import sys
 from typing import Any
 
 from . import config_ui, delivery, graph, model_stack, repo_rules, retro, selftest, ui_verify, v1_driver, viz_tui, viz_web
-from . import prune
+from . import agy_switch, prune
 from .comms import EventComms
 from .contracts import (
     AuditVerdict, BoardTask, CONTROL_PLANE_COMMANDS, DELIVERY_AUTONOMY_MODES,
@@ -505,6 +505,60 @@ def _prune_subparser(sub) -> None:
     prune_cmd.set_defaults(func=cmd_prune)
 
 
+def _agy_switch_subparser(sub) -> None:
+    parser = sub.add_parser(
+        "agy-switch",
+        help="官方合规切换 Antigravity CLI 账号并无缝批量重载本机 Herdr agy 会话",
+        allow_abbrev=False,
+    )
+    parser.add_argument(
+        "-f", "--force", action="store_true",
+        help="在 /quit 与 Ctrl+C 超时后允许回退 SIGTERM 退出卡住的 agy 进程",
+    )
+    parser.add_argument(
+        "--reload-only", action="store_true",
+        help="跳过登出/登录，仅批量 quit 并恢复本机 Herdr 中的 agy 会话",
+    )
+    parser.add_argument(
+        "--no-reload", action="store_true",
+        help="仅执行官方 agy 切号，不重载 Herdr 会话",
+    )
+    parser.add_argument(
+        "--dry-run", action="store_true",
+        help="仅扫描并输出切号与重载计划，不登出、不登录、不向终端发指令",
+    )
+    parser.add_argument(
+        "--include-working", action="store_true",
+        help="一并中断并重载处于 working 状态的本机 Herdr agy 终端（仍跳过 blocked/hf-*/自身）",
+    )
+    parser.add_argument(
+        "--continue-only", action="store_true",
+        help="全部统一用 agy -c 恢复，不优先按进程会话 UUID 使用 agy -r <uuid>",
+    )
+    parser.add_argument(
+        "--browser", action="store_true",
+        help="登录时使用默认浏览器流程（不传 --no-browser）",
+    )
+    parser.add_argument(
+        "--terminal", action="append", default=None, dest="terminals", metavar="ADDR",
+        help="仅重载指定 Herdr 终端地址（可重复或逗号分隔）",
+    )
+    parser.add_argument(
+        "--quit-timeout", type=float, default=agy_switch.DEFAULT_QUIT_TIMEOUT_SECS,
+        help="等待 /quit 与 Ctrl+C 退出的秒数",
+    )
+    parser.add_argument(
+        "--resume-timeout", type=float, default=agy_switch.DEFAULT_RESUME_TIMEOUT_SECS,
+        help="等待 agy 恢复就绪的秒数",
+    )
+    parser.add_argument(
+        "--concurrency", type=int, default=agy_switch.DEFAULT_CONCURRENCY,
+        help="并行重载的终端数（1 到 32）",
+    )
+    _json_option(parser)
+    parser.set_defaults(func=cmd_agy_switch)
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="hflow", description=f"Herdr Flow v{HFLOW_VERSION}", allow_abbrev=False,
@@ -583,6 +637,7 @@ def build_parser() -> argparse.ArgumentParser:
     _json_option(deliver_cmd, events=True)
     deliver_cmd.set_defaults(func=cmd_deliver, required_run=False)
     _prune_subparser(sub)
+    _agy_switch_subparser(sub)
     _ui_verify_subparser(sub)
 
     nodes = sub.add_parser("nodes", help="探测纳管主机")
@@ -1537,6 +1592,33 @@ def cmd_prune(args: argparse.Namespace) -> int:
     if report.errors:
         lines.extend(f"  error: {err}" for err in report.errors)
     _output(args, report.to_dict(), "\n".join(lines))
+    return EXIT_OK if report.ok else EXIT_FAILED
+
+
+def cmd_agy_switch(args: argparse.Namespace) -> int:
+    if args.reload_only and args.no_reload:
+        raise ValueError("--reload-only 与 --no-reload 不能同时使用")
+    for name, value in (("--quit-timeout", args.quit_timeout), ("--resume-timeout", args.resume_timeout)):
+        if not math.isfinite(value) or value <= 0:
+            raise ValueError(f"{name} 必须为大于 0 的有限数")
+    if isinstance(args.concurrency, bool) or not isinstance(args.concurrency, int) or not 1 <= args.concurrency <= 32:
+        raise ValueError("--concurrency 必须为 1 到 32 的整数")
+    options = agy_switch.AgySwitchOptions(
+        force=bool(args.force),
+        reload_only=bool(args.reload_only),
+        no_reload=bool(args.no_reload),
+        dry_run=bool(args.dry_run),
+        include_working=bool(args.include_working),
+        continue_only=bool(args.continue_only),
+        use_browser=bool(args.browser),
+        target_terminals=tuple(_csv(args.terminals)),
+        quit_timeout=args.quit_timeout,
+        resume_timeout=args.resume_timeout,
+        concurrency=args.concurrency,
+        quiet=bool(args.json),
+    )
+    report = agy_switch.run_agy_switch(options)
+    _output(args, report.to_dict(), report.summary or agy_switch.format_switch_report(report))
     return EXIT_OK if report.ok else EXIT_FAILED
 
 
