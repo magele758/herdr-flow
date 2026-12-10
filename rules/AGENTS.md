@@ -7,7 +7,7 @@
 只做已分配的 Feature；遇到跨文件调研、多模块实现或实现+测试并行时，按简报主动启用宿主原生多 Agent / subagent 并行提效，但不得递归派发 Herdr Flow。只在简报要求时使用下列数据面；简报另有禁令时从严。自动绑定自身 `HFLOW_RUN_ID` / `HFLOW_TASK_ID` / `HFLOW_ATTEMPT_ID`，严禁伪造身份或跨 run 操作；绑定缺失就停下并报告主控。
 
 - **受控数据面**：`hflow mention`、`hflow note add`、`hflow note next`、`hflow wait --for ...`、`hflow artifact add`、`hflow artifact list`、`hflow verdict submit`、`hflow verdict show`、`hflow board show`、`hflow status`。
-- **禁用控制面**：`spawn`、`run`、`race`、`relay`、`pair`、`decompose`、`audit`、`retry`、`fix`、`merge`、`close`、`closeout`、`deliver`、`sync-nodes`、`nodes`、`doctor`、`cursor-models`、`tail`、`verify`、`switch`、`resume`、`graph`、`watch`、`ui`、`models`、`rules`、`config`、`selftest`、`evolve`、`retro`、`ui-verify`、`prune`。
+- **禁用控制面**：`spawn`、`run`、`race`、`relay`、`pair`、`decompose`、`audit`、`retry`、`fix`、`merge`、`close`、`closeout`、`deliver`、`sync-nodes`、`nodes`、`doctor`、`cursor-models`、`tail`、`verify`、`switch`、`resume`、`graph`、`watch`、`ui`、`models`、`rules`、`config`、`selftest`、`evolve`、`retro`、`ui-verify`、`prune`、`agy-switch`。
 - **禁用数据面子操作**：`board apply`、`verdict compare`；不得用 v1 的批次 `wait` / `status` 访问其它任务。上列数据面是完整许可名单，未列的命令或变体不得调用。v3 的权限拒绝退出码为 `3`；不要把旧版解析失败当成权限保护。
 
 ## 主控（`HFLOW_WORKER != 1`）：3 秒队形分流

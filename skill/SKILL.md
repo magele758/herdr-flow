@@ -53,7 +53,7 @@ description: >-
 `HFLOW_WORKER=1` 时，仅在简报要求时使用下列数据面。自动绑定自身 `HFLOW_RUN_ID` / `HFLOW_TASK_ID` / `HFLOW_ATTEMPT_ID`，严禁伪造身份或跨 run 操作；缺绑定就停下报告。对非 `simple` 复杂度的任务，`hflow` 会按目标 CLI（`codex` / `claude` / `agy` / `cursor-agent` / `grok` / `omp`）自动注入 `[内部多 Agent 并行协作指令]`，引导 Worker 在跨文件调研、多模块实现或只读深审时主动开启宿主原生多 Agent / subagent 并行提效（可用 `HFLOW_INTERNAL_MULTI_AGENT=0` 关闭），但严禁递归派发 Herdr Flow；简报另有禁令时从严。
 
 - **受控数据面**：`hflow mention`、`hflow note add`、`hflow note next`、`hflow wait --for ...`、`hflow artifact add`、`hflow artifact list`、`hflow verdict submit`、`hflow verdict show`、`hflow board show`、`hflow status`。
-- **禁用控制面**：`spawn`、`run`、`race`、`relay`、`pair`、`decompose`、`audit`、`retry`、`fix`、`merge`、`close`、`closeout`、`deliver`、`sync-nodes`、`nodes`、`doctor`、`cursor-models`、`tail`、`verify`、`switch`、`resume`、`graph`、`watch`、`ui`、`models`、`rules`、`config`、`selftest`、`evolve`、`retro`、`ui-verify`、`prune`。
+- **禁用控制面**：`spawn`、`run`、`race`、`relay`、`pair`、`decompose`、`audit`、`retry`、`fix`、`merge`、`close`、`closeout`、`deliver`、`sync-nodes`、`nodes`、`doctor`、`cursor-models`、`tail`、`verify`、`switch`、`resume`、`graph`、`watch`、`ui`、`models`、`rules`、`config`、`selftest`、`evolve`、`retro`、`ui-verify`、`prune`、`agy-switch`。
 - **禁用数据面子操作**：`board apply`、`verdict compare`；不得用 v1 的批次 `wait` / `status` 访问其它任务。上列数据面是完整许可名单，未列的命令或变体不得调用。v3 的权限拒绝退出码为 `3`。
 
 用 `mention` 向同 run 的任务发定向消息，用 `wait --for mention` 等待事件。用 `note add` 记录普通进展，用 `note next` 交接已完成项、未完成项及下一条验证命令。用 `artifact add/list` 登记及查看交付证据，用 `verdict submit/show` 提交及查看判决。用 `board show` 读依赖和所有权，用 `status` 查当前运行；任务板写入及判决比对由主控完成。
