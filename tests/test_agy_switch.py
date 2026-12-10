@@ -164,6 +164,14 @@ class AgtSim:
     def view(self) -> dict[str, object]:
         if self.mode == "paused":
             return self._agy("paused")
+        if self.mode == "takeover_working" and self.quit_sent:
+            data = self._agy("working")
+            foreground = data["foreground"]
+            assert isinstance(foreground, dict)
+            foreground["pid"] = self.old_pid + 50
+            return data
+        if self.mode == "working_after_quit" and self.quit_sent:
+            return self._agy("working")
         if self.mode == "vim_after_quit" and self.quit_sent:
             return {
                 "state": "live",
@@ -252,6 +260,8 @@ class AgtSim:
 
 def hc_runner(sim: AgtSim):
     def run_cmd(argv: list[str], **kwargs: object) -> subprocess.CompletedProcess[str]:
+        if argv and argv[0] == "lsof":
+            return proc(1, stderr="no files")
         if not argv or argv[0] != "hc":
             raise AssertionError(f"unexpected command {argv}")
         return sim(list(argv), kwargs)
@@ -566,9 +576,24 @@ class ReloadTests(unittest.TestCase):
     def test_changed_pid_is_not_killed_even_with_force(self) -> None:
         result, sim = reload_one("pid_changed", opt=options(force=True, quit_timeout=1.0))
         self.assertEqual(result.status, "failed")
-        self.assertEqual(result.reason, "quit_timeout")
+        self.assertEqual(result.reason, "session_changed")
+        self.assertEqual(sim.ctrl_c, 0)
         self.assertFalse(sim.killed)
         self.assertFalse(sim.resume_sent)
+
+    def test_ctrl_c_is_not_sent_to_a_working_replacement(self) -> None:
+        for mode, reason in (
+            ("takeover_working", "session_changed"),
+            ("working_after_quit", "state_changed_during_login"),
+        ):
+            with self.subTest(mode=mode):
+                result, sim = reload_one(mode, opt=options(force=True, quit_timeout=1.0))
+                self.assertEqual(result.status, "failed")
+                self.assertEqual(result.reason, reason)
+                self.assertEqual(sim.ctrl_c, 0)
+                self.assertTrue(sim.quit_sent)
+                self.assertFalse(sim.resume_sent)
+                self.assertFalse(sim.killed)
 
     def test_terminal_death_on_quit_and_resume_are_distinct(self) -> None:
         dead, sim = reload_one("dead_quit")
@@ -666,6 +691,38 @@ class ReloadTests(unittest.TestCase):
         self.assertFalse(sim.quit_sent)
         self.assertFalse(sim.resume_sent)
 
+    def test_same_process_log_switch_is_not_restored(self) -> None:
+        with tempfile.TemporaryDirectory() as raw:
+            log = Path(raw) / "antigravity-cli" / "log" / "cli-100.log"
+            log.parent.mkdir(parents=True)
+            log.write_text(
+                f"INFO Created conversation {CONV}\n"
+                f"INFO Switching to conversation {OTHER_CONV}\n",
+                encoding="utf-8",
+            )
+            sim = AgtSim("slash", foreground={"argv": ["agy", "-r", CONV]})
+
+            def run_cmd(argv: list[str], **kwargs: object) -> subprocess.CompletedProcess[str]:
+                if argv and argv[0] == "lsof":
+                    self.assertEqual(argv[-1], "100")
+                    return proc(0, stdout=f"p100\nn{log}\n")
+                return sim(list(argv), kwargs)
+
+            clock = FakeClock()
+            result = reload_single_terminal(
+                plan_item(),
+                options=options(),
+                run_cmd=run_cmd,
+                kill_pid=sim.kill,
+                sleep_fn=clock.sleep,
+                monotonic_fn=clock.monotonic,
+            )
+        self.assertEqual(result.status, "failed")
+        self.assertEqual(result.reason, "session_changed")
+        self.assertFalse(sim.quit_sent)
+        self.assertFalse(sim.resume_sent)
+        self.assertFalse(any(call[1] == "send" for call in sim.calls))
+
     def test_same_conversation_new_pid_still_reloads(self) -> None:
         sim = AgtSim("slash", foreground={"pid": 300, "argv": ["agy", "-r", CONV]})
         clock = FakeClock()
@@ -722,6 +779,8 @@ class ReloadTests(unittest.TestCase):
         clock = FakeClock()
 
         def run_cmd(argv: list[str], **kwargs: object) -> subprocess.CompletedProcess[str]:
+            if argv and argv[0] == "lsof":
+                return proc(1, stderr="no files")
             address = argv[3] if argv[1] == "get" else argv[2]
             if argv[1] == "send" and argv[-1] == "/quit":
                 barrier.wait(timeout=2)
@@ -866,6 +925,8 @@ class RunAgySwitchTests(unittest.TestCase):
         interactive_calls: list[list[str]] = []
 
         def run_cmd(argv: list[str], **kwargs: object) -> subprocess.CompletedProcess[str]:
+            if argv and argv[0] == "lsof":
+                return proc(1, stderr="no files")
             if argv[:3] == ["agy", "login", "--status"]:
                 self.assertIs(kwargs.get("stdin"), subprocess.DEVNULL)
                 status_n["n"] += 1
@@ -1022,6 +1083,8 @@ class RunAgySwitchTests(unittest.TestCase):
         sim = AgtSim("slash")
 
         def run_cmd(argv: list[str], **kwargs: object) -> subprocess.CompletedProcess[str]:
+            if argv and argv[0] == "lsof":
+                return proc(1, stderr="no files")
             self.assertEqual(argv[0], "hc")
             return sim(list(argv), kwargs)
 
@@ -1079,6 +1142,8 @@ class RunAgySwitchTests(unittest.TestCase):
         sim = AgtSim("timeout")
 
         def run_cmd(argv: list[str], **kwargs: object) -> subprocess.CompletedProcess[str]:
+            if argv and argv[0] == "lsof":
+                return proc(1, stderr="no files")
             return sim(list(argv), kwargs)
 
         discover, planner = self._patch_discovery([plan_item("t1")])
@@ -1111,6 +1176,8 @@ class RunAgySwitchTests(unittest.TestCase):
             (listing_failure(code=2, stderr="boom"), "hc ls exited"),
             (listing_failure(stdout="not-json"), "hc ls returned invalid JSON"),
             (listing_failure(stdout="[]"), "hc ls returned invalid JSON"),
+            (listing_failure(stdout="{}"), "hc ls returned invalid JSON"),
+            (listing_failure(stdout='{"ok": true}'), "hc ls returned invalid JSON"),
             (listing_failure(error=OSError("hc missing")), "hc ls failed"),
         )
         for run_cmd, prefix in cases:

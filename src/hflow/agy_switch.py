@@ -500,14 +500,40 @@ def _session_was_replaced(
         and live_pid > 0
         and live_pid != planned_pid
     )
-    if not pid_replaced or live:
-        return False
+    # Startup argv and PID can stay unchanged while the process switches
+    # conversations. Re-read the live log and database before trusting the snapshot.
     detected, _source, _log = agy_discovery.detect_conversation_id(
         view.fg_argv,
         live_pid,
         run_cmd=run_cmd,
+        ignore_argv=True,
     )
-    return _normalized_conversation_id(detected) != planned
+    detected_id = _normalized_conversation_id(detected)
+    if detected_id and detected_id != planned:
+        return True
+    # A new PID with no argv UUID and no confirming log/db is not the snapshotted session.
+    # Matching argv still identifies the session when the log cannot be read.
+    if pid_replaced and not live and detected_id != planned:
+        return True
+    return False
+
+
+def _fallback_key_block_reason(snapshot: _HcView | None, old_pid: int | None) -> str | None:
+    """Why Ctrl+C must not be sent, or None when the original agy is still the target."""
+    if snapshot is None or snapshot.state != "live" or not snapshot.is_agy:
+        return "quit_timeout"
+    pid_changed = (
+        isinstance(old_pid, int)
+        and old_pid > 0
+        and isinstance(snapshot.fg_pid, int)
+        and snapshot.fg_pid > 0
+        and snapshot.fg_pid != old_pid
+    )
+    if pid_changed:
+        return "session_changed"
+    if snapshot.status_state in {"working", "blocked"}:
+        return "state_changed_during_login"
+    return None
 
 
 def _listing_discovery_failed(warnings: Sequence[str]) -> bool:
@@ -694,8 +720,26 @@ def reload_single_terminal(
     if kind == "exited":
         quit_method = "slash_quit"
     else:
+        def refuse_keys(snapshot_now: _HcView | None) -> TerminalReloadResult | None:
+            reason = _fallback_key_block_reason(snapshot_now, old_pid)
+            if reason is None:
+                return None
+            return finish(
+                status="failed",
+                reason=reason,
+                error=reason,
+                old_state=observed_state,
+                old_pid=old_pid,
+            )
+
+        refused = refuse_keys(snapshot)
+        if refused is not None:
+            return refused
         hc(["hc", "keys", address, "ctrl+c"], timeout=_timeout_budget(quit_budget))
         sleep(0.3)
+        refused = refuse_keys(hc_get())
+        if refused is not None:
+            return refused
         hc(["hc", "keys", address, "ctrl+c"], timeout=_timeout_budget(quit_budget))
         kind, snapshot = poll_until(full_deadline)
         if kind == "dead":

@@ -359,6 +359,19 @@ def is_agy_terminal(ls_entry: Mapping[str, Any], detail: Mapping[str, Any] | Non
     return _record_has_agy_process(entry)
 
 
+def _shell_invokes_command(argv: Sequence[str]) -> bool:
+    """True for noninteractive wrappers such as `zsh -c 'agy; exit 0'`."""
+    for token in argv[1:]:
+        text = str(token)
+        if text == "--":
+            break
+        if text in {"-c", "--command"} or text.startswith("--command="):
+            return True
+        if text.startswith("-") and not text.startswith("--") and "c" in text[1:]:
+            return True
+    return False
+
+
 def is_shell_hosted_terminal(detail: Mapping[str, Any]) -> bool:
     """Return True if agy is running as a foreground job inside a persistent interactive shell."""
     info = _mapping(detail)
@@ -367,6 +380,8 @@ def is_shell_hosted_terminal(detail: Mapping[str, Any]) -> bool:
         return False
     shell_name = _basename(root[0]).lstrip("-").lower()
     if shell_name not in SHELL_NAMES:
+        return False
+    if _shell_invokes_command(root):
         return False
     fg = _foreground(info)
     fg_argv = fg.get("argv") if isinstance(fg.get("argv"), (list, tuple)) else []
@@ -446,11 +461,17 @@ def detect_conversation_id(
     *,
     run_cmd: Callable[..., Any] | None = None,
     log_tail_bytes: int = DEFAULT_LOG_TAIL_BYTES,
+    ignore_argv: bool = False,
 ) -> tuple[str | None, str, str | None]:
-    """Resolve active conversation UUID with priority argv -> cli-*.log -> unique .db."""
-    argv_uuid = extract_conversation_id_from_argv(fg_argv or [])
-    if argv_uuid:
-        return argv_uuid, "argv", None
+    """Resolve active conversation UUID with priority argv -> cli-*.log -> unique .db.
+
+    `ignore_argv` reads the live log and database even when startup flags still
+    name an older conversation.
+    """
+    if not ignore_argv:
+        argv_uuid = extract_conversation_id_from_argv(fg_argv or [])
+        if argv_uuid:
+            return argv_uuid, "argv", None
     if _positive_pid(fg_pid) is None:
         return None, "", None
     log_path, db_uuids = inspect_process_open_files(int(fg_pid), run_cmd=run_cmd)
@@ -611,9 +632,9 @@ def discover_herdr_agy_terminals(
         detail = f": {_clip(stderr)}" if stderr.strip() else ""
         return [], [f"hc ls exited {rc}{detail}"]
     listing = _load_json_object(stdout)
-    if listing is None:
+    if listing is None or "terminals" not in listing:
         return [], ["hc ls returned invalid JSON"]
-    rows = listing.get("terminals", [])
+    rows = listing.get("terminals")
     if not isinstance(rows, list):
         return [], ["hc ls returned invalid JSON"]
 

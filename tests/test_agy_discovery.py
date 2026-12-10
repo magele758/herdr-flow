@@ -165,6 +165,23 @@ class ClassificationTests(unittest.TestCase):
             "foreground": {"name": "agy", "argv": ["agy"], "pid": "11"},
         }))
         self.assertFalse(ad.is_shell_hosted_terminal({"command": "zsh 'unterminated"}))
+        for argv in (
+            ["zsh", "-c", "agy; exit 0"],
+            ["zsh", "-lc", "agy; exit 0"],
+            ["/bin/bash", "--command", "agy; exit 0"],
+            ["fish", "-c", "agy"],
+        ):
+            with self.subTest(argv=argv):
+                self.assertFalse(ad.is_shell_hosted_terminal({
+                    "argv": argv,
+                    "pid": 10,
+                    "foreground": {"name": "agy", "argv": ["agy"], "pid": 11},
+                }))
+        self.assertFalse(ad.is_shell_hosted_terminal({
+            "command": "zsh -c 'agy; exit 0'",
+            "pid": 10,
+            "foreground": {"name": "agy", "argv": ["agy"], "pid": 11},
+        }))
 
 
 class ConversationExtractionTests(unittest.TestCase):
@@ -683,13 +700,15 @@ class DiscoverTests(unittest.TestCase):
                 (ScriptedRunner({}, ls_stdout="not-json"), "hc ls returned invalid JSON"),
                 (ScriptedRunner({}, ls_stdout="[]"), "hc ls returned invalid JSON"),
                 (ScriptedRunner({}, ls_stdout='{"terminals": null}'), "hc ls returned invalid JSON"),
+                (ScriptedRunner({}, ls_stdout="{}"), "hc ls returned invalid JSON"),
+                (ScriptedRunner({}, ls_stdout='{"ok": true}'), "hc ls returned invalid JSON"),
             ]
             for runner, prefix in cases:
                 with self.subTest(prefix=prefix):
                     found, warnings = ad.discover_herdr_agy_terminals(run_cmd=runner)
                     self.assertEqual(found, [])
                     self.assertTrue(warnings and warnings[0].startswith(prefix))
-            empty = ScriptedRunner({}, ls_stdout="{}")
+            empty = ScriptedRunner({}, ls_stdout='{"terminals": []}')
             found, warnings = ad.discover_herdr_agy_terminals(run_cmd=empty)
             self.assertEqual((found, warnings), ([], []))
 
