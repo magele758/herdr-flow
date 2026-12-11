@@ -501,6 +501,7 @@ def _prune_subparser(sub) -> None:
     prune_cmd.add_argument("--no-tmp", action="store_true", help="不扫描临时目录")
     prune_cmd.add_argument("--no-media", action="store_true", help="不回收录像媒体")
     prune_cmd.add_argument("--no-scratch", action="store_true", help="不回收 run 的 ui-verify 草稿")
+    prune_cmd.add_argument("--no-terminals", action="store_true", help="不回收已结束或失联 run 的孤儿 worker 终端")
     _json_option(prune_cmd)
     prune_cmd.set_defaults(func=cmd_prune)
 
@@ -1579,6 +1580,7 @@ def cmd_prune(args: argparse.Namespace) -> int:
         include_tmp=not args.no_tmp,
         include_media=not args.no_media,
         include_scratch=not args.no_scratch,
+        include_terminals=not args.no_terminals,
         dry_run=not args.apply,
     )
     report = prune.run_prune(policy, apply=bool(args.apply))
@@ -1586,7 +1588,10 @@ def cmd_prune(args: argparse.Namespace) -> int:
     mode = "dry-run" if report.dry_run else "apply"
     lines = [f"PRUNE [{mode}] {len(report.items)} item(s) to reclaim, {total_mb:.2f} MB"]
     for item in report.items:
-        lines.append(f"  {item.kind:<12} {item.size_bytes / (1024 * 1024):8.2f} MB  {item.path}")
+        if item.kind == "orphan_terminal":
+            lines.append(f"  {item.kind:<16} {item.path}  (run={item.run_id})")
+        else:
+            lines.append(f"  {item.kind:<16} {item.size_bytes / (1024 * 1024):8.2f} MB  {item.path}")
     if report.skipped_active_runs:
         lines.append("skipped active runs: " + ", ".join(report.skipped_active_runs))
     if report.errors:

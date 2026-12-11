@@ -29,6 +29,20 @@ from .memory import SharedMemory
 from .qa_closeout import runner_family
 from .resources import ResourceManager
 
+_REAL_TIME_SLEEP = time.sleep
+
+
+def _wait_or_sleep(stop_event: threading.Event | None, seconds: float) -> bool:
+    """Sleep up to ``seconds``, waking immediately on abort while preserving patched ``time.sleep`` tests."""
+    if stop_event is not None and stop_event.is_set():
+        return True
+    if seconds <= 0:
+        return False
+    if stop_event is None or time.sleep is not _REAL_TIME_SLEEP:
+        time.sleep(seconds)
+        return bool(stop_event is not None and stop_event.is_set())
+    return stop_event.wait(seconds)
+
 
 def _git(work_dir: str, *args: str) -> subprocess.CompletedProcess[str]:
     return subprocess.run(
@@ -96,6 +110,16 @@ class HerdrFleetWorkerExecutor:
         self._lock = threading.RLock()
         self._state_cv = threading.Condition(self._lock)
         self._ui_lock = threading.RLock()
+        self._abort_event = threading.Event()
+
+    def request_abort(self) -> None:
+        """Signal all in-flight worker waits/spawns to abort immediately."""
+        self._abort_event.set()
+        with self._state_cv:
+            self._state_cv.notify_all()
+
+    def is_aborted(self) -> bool:
+        return self._abort_event.is_set()
 
     @staticmethod
     def _redact_quota_text(text: str) -> str:
@@ -172,6 +196,8 @@ class HerdrFleetWorkerExecutor:
         return "\n\n".join(lines)
 
     def spawn_worker(self, task: WorkerTask) -> dict[str, Any]:
+        if self._abort_event.is_set():
+            raise KeyboardInterrupt("Run aborted before spawning worker")
         node = task.node
         preferred = self.spec.fleet.target_host
         if node is None and not task.readonly and preferred not in ("auto", "local"):
@@ -188,6 +214,8 @@ class HerdrFleetWorkerExecutor:
             "ok": True,
         }
         with self._state_cv:
+            if self._abort_event.is_set():
+                raise KeyboardInterrupt("Run aborted before spawning worker")
             handle["_spawning"] = True
             self._workers.append(handle)
         try:
@@ -209,6 +237,12 @@ class HerdrFleetWorkerExecutor:
             with self._state_cv:
                 handle.pop("_spawning", None)
                 self._state_cv.notify_all()
+        if self._abort_event.is_set():
+            try:
+                self.cleanup_worker(handle)
+            except Exception:
+                pass
+            raise KeyboardInterrupt("Run aborted while spawning worker")
         return handle
 
     def _spawn_herdr(self, handle: dict, prompt: str, extra_env: dict[str, str], caller: str) -> None:
@@ -370,9 +404,10 @@ class HerdrFleetWorkerExecutor:
         if key in keys:
             return str(handle.get("log_path") or "")
         try:
+            read_timeout = 1 if self._abort_event.is_set() else 3
             proc = subprocess.run(
                 [v1_driver.hc_bin(), "read", "--lines", str(lines), tid],
-                stdin=subprocess.DEVNULL, capture_output=True, text=True, errors="replace", timeout=3,
+                stdin=subprocess.DEVNULL, capture_output=True, text=True, errors="replace", timeout=read_timeout,
             )
             output = proc.stdout or ""
             if not output:
@@ -396,7 +431,7 @@ class HerdrFleetWorkerExecutor:
             elif handle.get("tid"):
                 status, info = v1_driver.wait_single_worker(
                     handle, handle["batch_dir"], time.time() + timeout,
-                    auto_trust=True, auto_nudge=True,
+                    auto_trust=True, auto_nudge=True, stop_event=self._abort_event,
                 )
                 if status == "QUOTA_EXHAUSTED":
                     quota_err = self._redact_quota_text(str((info or {}).get("quota_error") or "quota exhausted"))
@@ -448,7 +483,14 @@ class HerdrFleetWorkerExecutor:
                             )
             else:
                 proc = handle["proc"]
-                stdout, stderr, timed_out, stalled_match = self._communicate_headless(proc, timeout)
+                stdout, stderr, timed_out, stalled_match = self._communicate_headless(
+                    proc, timeout, stop_event=self._abort_event,
+                )
+                if self._abort_event.is_set():
+                    return {
+                        "done": False, "branch": handle["branch"],
+                        "work_dir": handle["work_dir"], "ok": False, "status": "CANCELLED",
+                    }
                 if stalled_match:
                     matched = stalled_match
                 elif timed_out:
@@ -606,7 +648,7 @@ class HerdrFleetWorkerExecutor:
 
     @staticmethod
     def _communicate_headless(
-        proc: subprocess.Popen, timeout: int,
+        proc: subprocess.Popen, timeout: int, *, stop_event: threading.Event | None = None,
     ) -> tuple[str, str, bool, str | None]:
         """Stream headless stdout/stderr to detect quota-stalled workers fast and preserve output on timeout."""
         import codecs
@@ -668,7 +710,11 @@ class HerdrFleetWorkerExecutor:
         stalled_match: str | None = None
         timed_out = False
 
+        aborted = False
         while True:
+            if stop_event is not None and stop_event.is_set():
+                aborted = True
+                break
             if proc.poll() is not None:
                 break
             now = time.monotonic()
@@ -691,9 +737,12 @@ class HerdrFleetWorkerExecutor:
                         quota_hits = 0
                 else:
                     quota_hits = 0
-            time.sleep(min(0.1, max(0.0, deadline - time.monotonic())))
+            sleep_for = min(0.1, max(0.0, deadline - time.monotonic()))
+            if _wait_or_sleep(stop_event, sleep_for):
+                aborted = True
+                break
 
-        if timed_out or stalled_match is not None:
+        if aborted or timed_out or stalled_match is not None:
             if proc.poll() is None:
                 try:
                     os.killpg(proc.pid, signal.SIGKILL)
@@ -749,6 +798,8 @@ class HerdrFleetWorkerExecutor:
         live_quota_hits = 0
         last_tail_check = 0.0
         while True:
+            if self._abort_event.is_set():
+                return {"ok": False, "status": "CANCELLED"}
             outcome = self.remote_tmux.poll(
                 handle["host"], handle["session_name"], handle["ready_file"], attempt_id=attempt_id,
             )
@@ -796,7 +847,8 @@ class HerdrFleetWorkerExecutor:
                     if live_matched:
                         return self._remote_quota_failure(handle, live_matched, live_tail, kill_session=True)
                 return {"ok": False, "status": "TIMEOUT", "error": outcome.get("error", "")}
-            time.sleep(min(1, remaining))
+            if _wait_or_sleep(self._abort_event, min(1, remaining)):
+                return {"ok": False, "status": "CANCELLED"}
 
         if handle["task"].readonly:
             remote_output = self._read_remote_output(handle)
@@ -1230,13 +1282,22 @@ class HerdrFleetWorkerExecutor:
         errors.extend(self._cleanup_temp_dirs())
         return {"ok": not errors, "errors": errors}
 
-    def cleanup_workers(self, *, prune_empty_worktrees: bool = False) -> dict:
+    def cleanup_workers(self, *, prune_empty_worktrees: bool = False, wait_timeout: float | None = None) -> dict:
         """Close all live worker terminals/panes/processes while preserving worktrees with commits/edits."""
         errors = []
+        if wait_timeout is None and self._abort_event.is_set():
+            wait_timeout = 2.0
+        wait_deadline = (time.monotonic() + max(0.0, float(wait_timeout))) if wait_timeout is not None else None
         with self._state_cv:
             while any(h.get("_spawning") or h.get("_cleaning") for h in self._workers):
-                self._state_cv.wait()
-            handles = list(reversed(self._workers))
+                if wait_deadline is not None:
+                    remaining = wait_deadline - time.monotonic()
+                    if remaining <= 0:
+                        break
+                    self._state_cv.wait(timeout=remaining)
+                else:
+                    self._state_cv.wait()
+            handles = [h for h in reversed(self._workers) if not h.get("_cleaning")]
             for h in handles:
                 h["_cleaning"] = True
         for handle in handles:

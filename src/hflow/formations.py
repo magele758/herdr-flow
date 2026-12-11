@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from concurrent.futures import Future, ThreadPoolExecutor
+from concurrent.futures import Future, ThreadPoolExecutor, wait as wait_futures
 from dataclasses import dataclass, field, replace
 import inspect
 import json
@@ -39,7 +39,7 @@ from .comms import EventComms
 from .contracts import (
     AuditVerdict, BoardTask, Briefing, DEFAULT_MAX_CONCURRENT_JOBS, DeliveryPolicy, EventEmitter,
     ExecutionSpec, FleetNode, NextCheckpoint, RunnerProfile, VerifyResult, WriteClaim,
-    new_id, resolve_machine_concurrency_limit,
+    new_id, resolve_machine_concurrency_limit, utc_now_iso,
 )
 from .delivery import DeliveryEngine, format_escalation_report
 from .fleet import select_node
@@ -804,14 +804,21 @@ class FormationOrchestrator:
         self._event("formation_resolved", mode=self.mode, formation=self.mode, resolved_mode=self.mode,
                     reason=reason, base_sha=self.base_sha)
         self.ledger.update_run_status(self.run_id, "running")
+        self._write_coordinator_pid()
         self._publish_viz(open_tab=True)
-        prev_sigterm = None
+        prev_signals: dict[int, Any] = {}
         if current_thread() is main_thread():
-            def _on_sigterm(signum: int, _frame: Any) -> None:
+            def _on_abort_signal(signum: int, _frame: Any) -> None:
+                self._request_executor_abort()
                 raise KeyboardInterrupt(f"Interrupted by signal {signum}")
 
-            prev_sigterm = signal.signal(signal.SIGTERM, _on_sigterm)
+            trapped = [signal.SIGTERM]
+            if hasattr(signal, "SIGHUP"):
+                trapped.append(signal.SIGHUP)
+            for sig in trapped:
+                prev_signals[sig] = signal.signal(sig, _on_abort_signal)
         aborted = False
+        aborted_cleaned = False
         try:
             pool = self._runners()
             reviewers = self._runners(readonly=True)
@@ -836,19 +843,104 @@ class FormationOrchestrator:
                 raise ValueError(f"Unknown formation: {self.mode}")
         except KeyboardInterrupt:
             aborted = True
+            self._request_executor_abort()
+            # Kill worker terminals FIRST while the SIGTERM/SIGHUP grace window is fresh,
+            # before slower ledger/viz updates run.
+            self._cleanup_aborted_run()
+            aborted_cleaned = True
+            self._mark_aborted_attempts_and_claims()
             self._finish({"ok": False, "passed": False, "status": "cancelled", "reason": "interrupted"})
             raise
         except Exception as exc:
             self._finish({"ok": False, "passed": False, "status": "failed", "reason": str(exc)})
             raise
         finally:
-            if prev_sigterm is not None:
-                signal.signal(signal.SIGTERM, prev_sigterm)
+            for sig, prev in prev_signals.items():
+                signal.signal(sig, prev)
+            self._remove_coordinator_pid()
             if aborted:
-                self._cleanup_aborted_run()
+                if not aborted_cleaned:
+                    self._cleanup_aborted_run()
             else:
                 self._cleanup_all_workers()
         return self._finish(result)
+
+    def _request_executor_abort(self) -> None:
+        abort_fn = getattr(self.executor, "request_abort", None)
+        if callable(abort_fn):
+            try:
+                abort_fn()
+            except Exception:
+                pass
+
+    def _is_executor_aborted(self) -> bool:
+        aborted_fn = getattr(self.executor, "is_aborted", None)
+        if callable(aborted_fn):
+            try:
+                return bool(aborted_fn())
+            except Exception:
+                return False
+        return False
+
+    def _abort_pool(self, workers: ThreadPoolExecutor, futures: list[Future[Any]], *, timeout: float = 0.5) -> None:
+        self._request_executor_abort()
+        workers.shutdown(wait=False, cancel_futures=True)
+        if futures:
+            try:
+                wait_futures(futures, timeout=max(0.0, float(timeout)))
+            except Exception:
+                pass
+
+    def _coordinator_pid_path(self) -> Path | None:
+        if self.ledger is None or not self.run_id:
+            return None
+        run_dir_fn = getattr(self.ledger, "run_dir", None)
+        if not callable(run_dir_fn):
+            return None
+        try:
+            return Path(run_dir_fn(self.run_id)) / "coordinator.pid"
+        except Exception:
+            return None
+
+    def _write_coordinator_pid(self) -> None:
+        path = self._coordinator_pid_path()
+        if path is None:
+            return
+        try:
+            path.parent.mkdir(parents=True, exist_ok=True)
+            payload = json.dumps(
+                {"pid": os.getpid(), "run_id": self.run_id, "started_at": utc_now_iso()},
+                ensure_ascii=False,
+            )
+            path.write_text(payload + "\n", encoding="utf-8")
+        except OSError:
+            pass
+
+    def _remove_coordinator_pid(self) -> None:
+        path = self._coordinator_pid_path()
+        if path is None:
+            return
+        try:
+            path.unlink(missing_ok=True)
+        except OSError:
+            pass
+
+    def _mark_aborted_attempts_and_claims(self) -> None:
+        if self.ledger is None or not self.run_id:
+            return
+        try:
+            for att in self.ledger.list_attempts(self.run_id):
+                if att.get("status") == "running":
+                    self.ledger.update_attempt(
+                        att["attempt_id"], status="cancelled", error="interrupted",
+                    )
+        except Exception:
+            pass
+        try:
+            for claim in self.ledger.list_active_claims(self.run_id):
+                self.ledger.release_claim(claim.claim_id)
+        except Exception:
+            pass
 
     def _cleanup_attempt_worker(self, attempt: _Attempt, *, prune_empty_worktree: bool = False) -> bool:
         if attempt.handle is None:
@@ -1523,6 +1615,8 @@ class FormationOrchestrator:
         self._run_worker(attempt, shared=shared, relay=relay, preserve_worktree_on_quota=True)
 
         while True:
+            if self._is_executor_aborted():
+                break
             quota_reason = self._quota_failure_reason(attempt) if attempt.error else None
             if not quota_reason:
                 break
@@ -1715,7 +1809,9 @@ class FormationOrchestrator:
             )
         return verdict, path
 
-    def _review_workspace(self, work_dir: str, sha: str, root: str) -> str:
+    def _review_workspace(
+        self, work_dir: str, sha: str, root: str, *, symlink_node_modules: bool = False,
+    ) -> str:
         if not _is_repository(work_dir):
             return work_dir
         path = str(Path(root) / "subject")
@@ -1725,6 +1821,8 @@ class FormationOrchestrator:
         pinned = _git(path, "switch", "--detach", "--quiet", sha)
         if pinned.returncode:
             raise RuntimeError(pinned.stderr.strip() or f"Could not pin audit subject {sha}")
+        if symlink_node_modules:
+            v1_driver.symlink_node_modules_if_ignored(self.repo, Path(path))
         return path
 
     def _headless_audit(self, attempt: _Attempt, *, depth: str) -> Any:
@@ -2462,8 +2560,16 @@ class FormationOrchestrator:
                 pick_runner_fn=pick_race_replacement,
             )
 
-        with ThreadPoolExecutor(max_workers=len(attempts)) as workers:
-            deliveries = list(workers.map(run_candidate, attempts))
+        workers = ThreadPoolExecutor(max_workers=len(attempts))
+        futures: list[Future[Any]] = []
+        try:
+            futures = [workers.submit(run_candidate, attempt) for attempt in attempts]
+            deliveries = [future.result() for future in futures]
+        except BaseException:
+            self._abort_pool(workers, futures)
+            raise
+        else:
+            workers.shutdown(wait=True)
 
         candidates = []
         qualified = []
@@ -3231,7 +3337,9 @@ class FormationOrchestrator:
             with TemporaryDirectory(prefix="hflow-shard-check-") as root:
                 checked = attempt
                 if shared:
-                    work_dir = self._review_workspace(attempt.task.work_dir, shared_sha, root)
+                    work_dir = self._review_workspace(
+                        attempt.task.work_dir, shared_sha, root, symlink_node_modules=True,
+                    )
                     checked = replace(attempt, task=replace(attempt.task, work_dir=work_dir))
                 for index, command in enumerate(task.required_checks, 1):
                     check = self._verify(checked, command, check_id=f"shard-{index}")
@@ -3292,14 +3400,21 @@ class FormationOrchestrator:
                     ),
                 )
 
-            with ThreadPoolExecutor(max_workers=max(1, len(jobs))) as workers:
-                futures = [(task, workers.submit(run_shard, task, attempt)) for task, attempt in jobs]
+            workers = ThreadPoolExecutor(max_workers=max(1, len(jobs)))
             completed_jobs: list[tuple[BoardTask, _Attempt | None, Exception | None]] = []
-            for task, future in futures:
-                try:
-                    completed_jobs.append((task, future.result(), None))
-                except Exception as exc:
-                    completed_jobs.append((task, None, exc))
+            futures: list[tuple[BoardTask, Future[Any]]] = []
+            try:
+                futures = [(task, workers.submit(run_shard, task, attempt)) for task, attempt in jobs]
+                for task, future in futures:
+                    try:
+                        completed_jobs.append((task, future.result(), None))
+                    except Exception as exc:
+                        completed_jobs.append((task, None, exc))
+            except BaseException:
+                self._abort_pool(workers, [f for _, f in futures])
+                raise
+            else:
+                workers.shutdown(wait=True)
             shared_sha = self._snapshot(integration_dir, fallback=sha) if shared else ""
             if shared:
                 for _, attempt, exc in completed_jobs:

@@ -808,6 +808,66 @@ class PruneEngineTests(unittest.TestCase):
         self.assertTrue((work_a / "f.txt").is_file())
         self.assertTrue((work_b / "f.txt").is_file())
 
+    def test_prune_reaps_orphan_terminals_and_protects_live_and_foreign_terminals(self) -> None:
+        home = self.root / "term-home"
+        runs_dir = home / "runs"
+        db_path = home / "ledger.db"
+        ledger = Ledger(db_path, runs_dir)
+        spec = ExecutionSpec("task", "project", "/repo", "title", "desc")
+
+        # 1. Truly active run (live coordinator.pid) -> protected
+        ledger.create_run(spec, run_id="run-live", base_sha="a", resolved_mode="decompose")
+        ledger.update_run_status("run-live", "running")
+        ledger.register_attempt("run-live", "t1", "att-live", runner="codex", host="local", work_dir="/repo", terminal_id="t-live", status="running")
+        _write(runs_dir / "run-live" / "coordinator.pid", json.dumps({"pid": os.getpid(), "run_id": "run-live"}).encode("utf-8"))
+
+        # 2. Crashed run (SIGKILL'd coordinator: dead PID) -> orphan terminal must be reaped
+        ledger.create_run(spec, run_id="run-crashed", base_sha="a", resolved_mode="decompose")
+        ledger.update_run_status("run-crashed", "running")
+        ledger.register_attempt("run-crashed", "t1", "att-crashed", runner="codex", host="local", work_dir="/repo", terminal_id="t-crashed", status="running")
+        _write(runs_dir / "run-crashed" / "coordinator.pid", json.dumps({"pid": 999999, "run_id": "run-crashed"}).encode("utf-8"))
+
+        # 3. Finished / awaiting_closeout run with lingering worker -> orphan terminal must be reaped
+        ledger.create_run(spec, run_id="run-done", base_sha="a", resolved_mode="decompose")
+        ledger.update_run_status("run-done", "awaiting_closeout")
+        ledger.register_attempt("run-done", "t1", "att-done", runner="codex", host="local", work_dir="/repo", terminal_id="t-done", status="completed")
+
+        live_terminals = [
+            {"address": "t-live", "name": "hf-1-live", "state": "live", "command": "env HFLOW_WORKER=1 HFLOW_RUN_ID=run-live codex"},
+            {"address": "t-crashed", "name": "hf-2-crashed", "state": "live", "command": "env HFLOW_WORKER=1 HFLOW_RUN_ID=run-crashed codex"},
+            {"address": "t-done", "name": "hf-3-done", "state": "live", "command": "env HFLOW_WORKER=1 HFLOW_RUN_ID=run-done codex"},
+            {"address": "t-foreign", "name": "hf-4-other", "state": "live", "command": "env HFLOW_WORKER=1 HFLOW_RUN_ID=run-other-space codex"},
+            {"address": "t-shell", "name": "zsh", "state": "live", "command": "zsh"},
+            {"address": "t-caller", "name": "hf-caller", "state": "live", "command": "env HFLOW_WORKER=1 HFLOW_RUN_ID=run-done codex"},
+        ]
+        closed: list[str] = []
+        policy = PrunePolicy(
+            runs_dir=runs_dir,
+            tmp_dirs=[self.root / "empty-tmp"],
+            include_tmp=False,
+            include_media=False,
+            include_scratch=False,
+            include_terminals=True,
+        )
+        with patch.dict(os.environ, {"HC_TERMINAL_ID": "t-caller", "HFLOW_LEDGER_DB": str(db_path)}), \
+                patch("hflow.prune.hflow_home", return_value=home):
+            planned = plan_prune(policy, list_terminals_fn=lambda: live_terminals)
+            planned_tids = sorted(i.path for i in planned.items if i.kind == "orphan_terminal")
+            self.assertEqual(planned_tids, ["t-crashed", "t-done"])
+            self.assertEqual(closed, [])
+            self.assertIn("run-live", planned.skipped_active_runs)
+            self.assertNotIn("run-crashed", planned.skipped_active_runs)
+
+            applied = run_prune(
+                policy,
+                apply=True,
+                list_terminals_fn=lambda: live_terminals,
+                close_terminal_fn=lambda tid: closed.append(tid) or True,
+            )
+            self.assertTrue(applied.ok, applied.errors)
+            self.assertEqual(sorted(closed), ["t-crashed", "t-done"])
+            self.assertEqual(applied.deleted_count, 2)
+
 
 if __name__ == "__main__":
     unittest.main()
