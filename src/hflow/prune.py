@@ -11,11 +11,13 @@ from dataclasses import asdict, dataclass
 import json
 import os
 from pathlib import Path
+import re
 import shutil
 import sqlite3
+import subprocess
 import tempfile
 import time
-from typing import Any, NamedTuple
+from typing import Any, Callable, NamedTuple
 
 from .contracts import ENV_HFLOW_LEDGER_DB, hflow_home, utc_now_iso
 
@@ -52,6 +54,7 @@ class PrunePolicy:
     include_tmp: bool = True
     include_media: bool = True
     include_scratch: bool = True
+    include_terminals: bool = True
     keep_verdicts: bool = True
     dry_run: bool = True
     runs_dir: Path | None = None
@@ -401,6 +404,170 @@ def _note_dir(media: Path) -> Path:
     return parent
 
 
+def _pid_is_alive(pid: int) -> bool:
+    if pid <= 0:
+        return False
+    try:
+        os.kill(pid, 0)
+        return True
+    except PermissionError:
+        return True
+    except ProcessLookupError:
+        return False
+    except OSError:
+        return False
+
+
+def _dead_coordinator_run(runs_dirs: list[Path], run_id: str) -> bool:
+    """Return True only when a non-symlink ``coordinator.pid`` exists and its local PID is dead."""
+    if not run_id:
+        return False
+    for runs_dir in runs_dirs:
+        if runs_dir.is_symlink():
+            continue
+        run_dir = _safe_run_dir(runs_dir, run_id)
+        if run_dir is None:
+            continue
+        pid_file = run_dir / "coordinator.pid"
+        if pid_file.is_symlink() or not pid_file.is_file():
+            continue
+        try:
+            raw = pid_file.read_text(encoding="utf-8", errors="replace").strip()
+            if not raw:
+                continue
+            try:
+                data = json.loads(raw)
+                pid = int(data.get("pid") or 0) if isinstance(data, dict) else int(data)
+            except (ValueError, TypeError):
+                pid = int(raw.splitlines()[0].strip())
+            if pid <= 0:
+                continue
+            return not _pid_is_alive(pid)
+        except (OSError, ValueError):
+            continue
+    return False
+
+
+_HFLOW_RUN_ID_RE = re.compile(r"\bHFLOW_RUN_ID=([^\s'\"]+)")
+
+
+def _default_list_live_terminals() -> list[dict[str, Any]]:
+    try:
+        from . import v1_driver
+        hc = v1_driver.hc_bin()
+    except Exception:
+        hc = "hc"
+    try:
+        proc = subprocess.run(
+            [hc, "ls", "--json"],
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            text=True,
+            errors="replace",
+            timeout=5,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return []
+    if proc.returncode != 0 or not (proc.stdout or "").strip():
+        return []
+    try:
+        payload = json.loads(proc.stdout)
+    except ValueError:
+        return []
+    terminals = payload.get("terminals") if isinstance(payload, dict) else payload
+    return [t for t in terminals if isinstance(t, dict)] if isinstance(terminals, list) else []
+
+
+def _default_close_terminal(tid: str) -> bool:
+    from . import v1_driver
+    return bool(v1_driver.close_terminal_by_id(tid))
+
+
+def _scan_orphan_terminals(
+    ledger: Any,
+    active_set: set[str],
+    *,
+    list_terminals_fn: Callable[[], list[dict[str, Any]]] | None = None,
+) -> tuple[list[PruneItem], list[str]]:
+    """Find live local ``hf-*`` worker terminals owned by finished/cancelled/dead-coordinator runs."""
+    if ledger is None or not hasattr(ledger, "list_runs"):
+        return [], []
+    try:
+        try:
+            runs = ledger.list_runs(limit=1_000_000)
+        except TypeError:
+            runs = ledger.list_runs()
+    except Exception as exc:
+        return [], [f"ledger list_runs failed during terminal scan: {exc}"]
+
+    known_inactive: set[str] = set()
+    tid_to_run: dict[str, str] = {}
+    for run in runs or []:
+        if not isinstance(run, dict):
+            continue
+        run_id = str(run.get("run_id") or "").strip()
+        if not run_id or run_id in active_set:
+            continue
+        known_inactive.add(run_id)
+        if not hasattr(ledger, "list_attempts"):
+            continue
+        try:
+            attempts = ledger.list_attempts(run_id)
+        except Exception:
+            continue
+        for attempt in attempts or []:
+            if not isinstance(attempt, dict):
+                continue
+            host = str(attempt.get("host") or "local").strip() or "local"
+            tid = str(attempt.get("terminal_id") or "").strip()
+            if tid and host == "local":
+                tid_to_run[tid] = run_id
+
+    if not tid_to_run and list_terminals_fn is None:
+        return [], []
+
+    caller_tid = os.environ.get("HC_TERMINAL_ID", "").strip()
+    fetcher = list_terminals_fn or _default_list_live_terminals
+    try:
+        terminals = fetcher()
+    except Exception as exc:
+        return [], [f"list terminals failed: {exc}"]
+
+    items: list[PruneItem] = []
+    seen_tids: set[str] = set()
+    for term in terminals or []:
+        if not isinstance(term, dict):
+            continue
+        if str(term.get("state") or "").strip().lower() != "live":
+            continue
+        tid = str(term.get("address") or term.get("id") or term.get("tid") or "").strip()
+        name = str(term.get("name") or "").strip()
+        if not tid or tid == caller_tid or tid in seen_tids or not name.startswith("hf-"):
+            continue
+        cmd = str(term.get("command") or "")
+        match = _HFLOW_RUN_ID_RE.search(cmd)
+        cmd_run_id = match.group(1).strip() if match else ""
+        if cmd_run_id and cmd_run_id in active_set:
+            continue
+        owner_run_id = ""
+        if cmd_run_id and cmd_run_id in known_inactive:
+            owner_run_id = cmd_run_id
+        elif tid in tid_to_run:
+            owner_run_id = tid_to_run[tid]
+        if not owner_run_id:
+            continue
+        seen_tids.add(tid)
+        items.append(PruneItem(
+            kind="orphan_terminal",
+            path=tid,
+            size_bytes=0,
+            age_secs=0.0,
+            reason="orphan_terminal",
+            run_id=owner_run_id,
+        ))
+    return items, []
+
+
 def _has_live_pid_lock(scratch: Path) -> bool:
     """Return True if any sub-capture holds an active ``.active.pid`` lock."""
     try:
@@ -695,7 +862,15 @@ def _read_only_ledger(db_path: Path) -> tuple[Any, list[str], bool]:
         connection = sqlite3.connect(uri, uri=True, timeout=5)
         connection.row_factory = sqlite3.Row
         run_rows = connection.execute("SELECT run_id, status, summary FROM runs").fetchall()
-        attempt_rows = connection.execute("SELECT run_id, work_dir FROM attempts").fetchall()
+        att_cols = {
+            str(r["name"])
+            for r in connection.execute("PRAGMA table_info(attempts)").fetchall()
+        }
+        wanted_cols = ["run_id", "work_dir"]
+        for extra_col in ("terminal_id", "host", "status"):
+            if extra_col in att_cols:
+                wanted_cols.append(extra_col)
+        attempt_rows = connection.execute(f"SELECT {', '.join(wanted_cols)} FROM attempts").fetchall()
         runs = [
             {
                 "run_id": str(row["run_id"] or ""),
@@ -707,7 +882,11 @@ def _read_only_ledger(db_path: Path) -> tuple[Any, list[str], bool]:
         attempts: dict[str, list[dict[str, Any]]] = {}
         for row in attempt_rows:
             run_id = str(row["run_id"] or "")
-            attempts.setdefault(run_id, []).append({"work_dir": str(row["work_dir"] or "")})
+            rec: dict[str, Any] = {"work_dir": str(row["work_dir"] or "")}
+            for extra_col in ("terminal_id", "host", "status"):
+                if extra_col in att_cols:
+                    rec[extra_col] = str(row[extra_col] or "")
+            attempts.setdefault(run_id, []).append(rec)
     except (OSError, sqlite3.Error) as exc:
         return None, [f"ledger open failed: {db_path}: {exc}"], True
     finally:
@@ -806,7 +985,11 @@ def _summary_work_dirs(summary: Any) -> list[Path]:
     return [Path(work.strip()).expanduser()]
 
 
-def _active_runs(ledger: Any) -> tuple[list[str], list[Path], list[str], bool]:
+def _active_runs(
+    ledger: Any,
+    *,
+    runs_dirs: list[Path] | None = None,
+) -> tuple[list[str], list[Path], list[str], bool]:
     if ledger is None or not hasattr(ledger, "list_runs"):
         return [], [], [], False
     try:
@@ -825,6 +1008,8 @@ def _active_runs(ledger: Any) -> tuple[list[str], list[Path], list[str], bool]:
         status = str(run.get("status") or "").strip().lower()
         run_id = str(run.get("run_id") or "").strip()
         if status not in ACTIVE_RUN_STATUSES or not run_id:
+            continue
+        if status == "running" and runs_dirs and _dead_coordinator_run(runs_dirs, run_id):
             continue
         active_ids.append(run_id)
         worktrees.extend(_summary_work_dirs(run.get("summary")))
@@ -1056,7 +1241,14 @@ def _empty_report(summary: str, *, dry_run: bool, errors: list[str] | None = Non
     )
 
 
-def _collect(policy: PrunePolicy, *, ledger: Any, apply: bool) -> PruneReport:
+def _collect(
+    policy: PrunePolicy,
+    *,
+    ledger: Any,
+    apply: bool,
+    list_terminals_fn: Callable[[], list[dict[str, Any]]] | None = None,
+    close_terminal_fn: Callable[[str], bool] | None = None,
+) -> PruneReport:
     runs_dirs, db_paths = _resolve_layout(policy)
     errors: list[str] = []
     opened, open_errors, blocked = _open_ledgers(db_paths, ledger)
@@ -1066,7 +1258,7 @@ def _collect(policy: PrunePolicy, *, ledger: Any, apply: bool) -> PruneReport:
         report.ok = False
         return report
 
-    active_ids, worktrees, active_errors, active_blocked = _active_runs(opened)
+    active_ids, worktrees, active_errors, active_blocked = _active_runs(opened, runs_dirs=runs_dirs)
     errors.extend(active_errors)
     if active_blocked:
         report = _empty_report("prune blocked", dry_run=True, errors=errors)
@@ -1153,6 +1345,31 @@ def _collect(policy: PrunePolicy, *, ledger: Any, apply: bool) -> PruneReport:
                     run_id=str(raw.get("run_id") or ""),
                 ))
 
+    if policy.include_terminals:
+        # awaiting_closeout runs no longer have active coding-agent workers; only live running/paused
+        # runs (with live or unknown coordinator) shield their worker terminals.
+        terminal_shield: set[str] = set()
+        if opened is not None and hasattr(opened, "list_runs"):
+            try:
+                try:
+                    all_runs = opened.list_runs(limit=1_000_000)
+                except TypeError:
+                    all_runs = opened.list_runs()
+            except Exception:
+                all_runs = []
+            for run in all_runs or []:
+                if not isinstance(run, dict):
+                    continue
+                rid = str(run.get("run_id") or "").strip()
+                st = str(run.get("status") or "").strip().lower()
+                if rid and st in ("running", "paused") and rid in active_set:
+                    terminal_shield.add(rid)
+        term_items, term_errors = _scan_orphan_terminals(
+            opened, terminal_shield, list_terminals_fn=list_terminals_fn,
+        )
+        errors.extend(term_errors)
+        items.extend(term_items)
+
     deleted = 0
     if apply:
         deleted, reclaimed, apply_errors = _apply_run_items(items)
@@ -1160,6 +1377,19 @@ def _collect(policy: PrunePolicy, *, ledger: Any, apply: bool) -> PruneReport:
         tmp_items = [item for item in items if item.kind == "tmp"]
         deleted += len(tmp_items)
         reclaimed += sum(max(0, item.size_bytes) for item in tmp_items)
+        closer = close_terminal_fn or _default_close_terminal
+        for item in items:
+            if item.kind != "orphan_terminal":
+                continue
+            try:
+                closed = closer(item.path)
+            except Exception as exc:
+                errors.append(f"close orphan terminal failed: {item.path}: {exc}")
+                continue
+            if closed is False:
+                errors.append(f"close orphan terminal failed: {item.path}")
+            else:
+                deleted += 1
     else:
         reclaimed = sum(max(0, item.size_bytes) for item in items)
 
@@ -1175,10 +1405,15 @@ def _collect(policy: PrunePolicy, *, ledger: Any, apply: bool) -> PruneReport:
     )
 
 
-def plan_prune(policy: PrunePolicy | None = None, *, ledger: Any = None) -> PruneReport:
-    """Plan scratch, media, and temp cleanup without deleting anything."""
+def plan_prune(
+    policy: PrunePolicy | None = None,
+    *,
+    ledger: Any = None,
+    list_terminals_fn: Callable[[], list[dict[str, Any]]] | None = None,
+) -> PruneReport:
+    """Plan scratch, media, temp, and orphan-terminal cleanup without deleting anything."""
     chosen = policy if isinstance(policy, PrunePolicy) else PrunePolicy()
-    report = _collect(chosen, ledger=ledger, apply=False)
+    report = _collect(chosen, ledger=ledger, apply=False, list_terminals_fn=list_terminals_fn)
     report.dry_run = True
     report.deleted_count = 0
     report.reclaimed_bytes = sum(max(0, item.size_bytes) for item in report.items)
@@ -1192,15 +1427,23 @@ def run_prune(
     *,
     ledger: Any = None,
     apply: bool = False,
+    list_terminals_fn: Callable[[], list[dict[str, Any]]] | None = None,
+    close_terminal_fn: Callable[[str], bool] | None = None,
 ) -> PruneReport:
-    """Execute ``plan_prune``. Only ``apply=True`` deletes files.
+    """Execute ``plan_prune``. Only ``apply=True`` deletes files or closes orphan terminals.
 
     ``PrunePolicy.dry_run`` is retained for callers, but a false value does not
     delete on its own. The default ``apply=False`` is always a dry run.
     """
     chosen = policy if isinstance(policy, PrunePolicy) else PrunePolicy()
     deleting = bool(apply)
-    report = _collect(chosen, ledger=ledger, apply=deleting)
+    report = _collect(
+        chosen,
+        ledger=ledger,
+        apply=deleting,
+        list_terminals_fn=list_terminals_fn,
+        close_terminal_fn=close_terminal_fn,
+    )
     if report.summary == "prune blocked":
         report.dry_run = True
         report.deleted_count = 0

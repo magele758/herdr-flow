@@ -51,8 +51,17 @@ class TrackingExecutor:
         self.cleaned_handles: list[tuple[str, bool]] = []
         self.cleanup_workers_calls: list[bool] = []
         self.cleanup_calls = 0
+        self.abort_requested = False
+        self.abort_event = None
+        self.events_order: list[str] = []
         self.on_wait = None
         self.on_audit = None
+
+    def request_abort(self):
+        self.abort_requested = True
+        self.events_order.append("abort")
+        if self.abort_event is not None:
+            self.abort_event.set()
 
     def spawn_worker(self, task: WorkerTask):
         self.spawns.append(task)
@@ -333,6 +342,112 @@ class WorkerCleanupLifecycleTests(unittest.TestCase):
         self.assertEqual(len(runs), 1)
         self.assertEqual(runs[0]["status"], "cancelled")
 
+    def test_sighup_during_parallel_decompose_unblocks_threadpool_and_cleans_workers_fast(self):
+        import signal as _signal
+        import threading as _threading
+        import time as _time
+
+        if not hasattr(_signal, "SIGHUP"):
+            self.skipTest("SIGHUP unavailable on this platform")
+
+        abort_ev = _threading.Event()
+        entered = _threading.Event()
+        self.executor.abort_event = abort_ev
+        orig_cleanup = self.executor.cleanup
+
+        def tracked_cleanup():
+            self.executor.events_order.append("cleanup")
+            return orig_cleanup()
+
+        self.executor.cleanup = tracked_cleanup
+
+        def blocking_wait(task):
+            entered.set()
+            # Would block 30s if abort_event were not signalled by SIGHUP handler.
+            abort_ev.wait(timeout=30.0)
+            return {"ok": False, "status": "CANCELLED"}
+
+        self.executor.on_wait = blocking_wait
+
+        def send_sighup():
+            entered.wait(timeout=5.0)
+            _time.sleep(0.05)
+            os.kill(os.getpid(), _signal.SIGHUP)
+
+        spec = ExecutionSpec(
+            "decompose-sighup", "demo", str(self.repo), "Decompose SIGHUP", "desc",
+            formation="decompose", isolation="shared",
+            subtasks=[
+                {"id": "s1", "title": "S1", "description": "d1", "allowed_paths": ["s1.txt"], "runner_hint": "codex"},
+                {"id": "s2", "title": "S2", "description": "d2", "allowed_paths": ["s2.txt"], "runner_hint": "claude"},
+            ],
+            target_branch="main",
+        )
+        sender = _threading.Thread(target=send_sighup, daemon=True)
+        sender.start()
+        t0 = _time.monotonic()
+        with self.assertRaises(KeyboardInterrupt):
+            self._orchestrator(spec).execute()
+        elapsed = _time.monotonic() - t0
+        sender.join(timeout=2.0)
+
+        self.assertLess(elapsed, 3.0, f"SIGHUP teardown must not hang in ThreadPoolExecutor (took {elapsed:.2f}s)")
+        self.assertTrue(self.executor.abort_requested)
+        self.assertEqual(self.executor.cleanup_calls, 1)
+        runs = self.ledger.list_runs()
+        self.assertEqual(len(runs), 1)
+        run_id = runs[0]["run_id"]
+        self.assertEqual(runs[0]["status"], "cancelled")
+        # coordinator.pid must be cleaned up on exit.
+        self.assertFalse((self.ledger.run_dir(run_id) / "coordinator.pid").exists())
+        # Active claims and attempts must not stay stuck running.
+        self.assertEqual(self.ledger.list_active_claims(run_id), [])
+        for att in self.ledger.list_attempts(run_id):
+            self.assertNotEqual(att["status"], "running")
+
+    def test_shared_decompose_shard_check_symlinks_ignored_node_modules(self):
+        (self.repo / ".gitignore").write_text("node_modules/\n", encoding="utf-8")
+        _git(self.repo, "add", ".gitignore")
+        _git(self.repo, "commit", "-qm", "ignore node_modules")
+        pkg = self.repo / "node_modules" / "demo-pkg"
+        pkg.mkdir(parents=True)
+        (pkg / "index.txt").write_text("present\n", encoding="utf-8")
+
+        seen_verify_dirs: list[tuple[str, bool]] = []
+
+        def verify_in_dir(command, work_dir, *, subject_sha=""):
+            has_nm = (Path(work_dir) / "node_modules" / "demo-pkg" / "index.txt").is_file()
+            seen_verify_dirs.append((work_dir, has_nm))
+            return VerifyResult("shard-1", command, subject_sha, "pass" if has_nm else "fail", exit_code=0 if has_nm else 1)
+
+        self.executor.run_verify = verify_in_dir
+        spec = ExecutionSpec(
+            "decompose-nm", "demo", str(self.repo), "Decompose node_modules", "desc",
+            formation="decompose", isolation="shared",
+            qa_policy=QaPolicy(skip_audit=True),
+            subtasks=[
+                {
+                    "id": "s1",
+                    "title": "S1",
+                    "description": "d1",
+                    "allowed_paths": ["s1.txt"],
+                    "required_checks": ["test -f node_modules/demo-pkg/index.txt"],
+                    "runner_hint": "codex",
+                },
+            ],
+            target_branch="main",
+        )
+        orch = self._orchestrator(spec)
+        result = orch.execute()
+        self.assertTrue(result["ok"], result)
+        self.assertTrue(any(has_nm for _, has_nm in seen_verify_dirs), seen_verify_dirs)
+        self.assertEqual(len(self.executor.spawns), 1, "shard check must pass on first attempt without spurious retry")
+
+        # Audit workspaces keep symlink_node_modules=False by default.
+        with tempfile.TemporaryDirectory() as audit_root:
+            audit_dir = orch._review_workspace(str(self.repo), _git(self.repo, "rev-parse", "HEAD"), audit_root)
+            self.assertFalse((Path(audit_dir) / "node_modules").exists())
+
 
 class WorkerLogArchiveTests(unittest.TestCase):
     def setUp(self):
@@ -516,6 +631,42 @@ class WorkerLogArchiveTests(unittest.TestCase):
         expected = self.root / "runs" / self.run_id / "logs" / f"{self.attempt_id}-{self.worker_name}-r1.log"
         self.assertEqual(archived, str(expected))
         self.assertEqual(expected.read_text(encoding="utf-8"), "fallback transcript\n")
+
+    def test_executor_passes_abort_event_to_wait_and_cleans_worker_spawned_during_abort(self):
+        handle = self._handle(tid="t-abort-wait")
+        captured_kwargs: dict = {}
+
+        def fake_wait(w, batch_dir, deadline, **kwargs):
+            captured_kwargs.update(kwargs)
+            return "CANCELLED", None
+
+        with patch.object(v1_driver, "wait_single_worker", side_effect=fake_wait), \
+                patch.object(self.executor, "_archive_worker_log", return_value=""):
+            res = self.executor.wait_worker(handle)
+        self.assertIs(captured_kwargs.get("stop_event"), self.executor._abort_event)
+        self.assertFalse(res["ok"])
+        self.assertEqual(res["status"], "CANCELLED")
+
+        # If abort fires concurrently while _spawn_herdr is launching a terminal,
+        # spawn_worker must clean up that terminal immediately instead of leaking it.
+        cleaned_tids: list[str] = []
+        task = WorkerTask("late-worker", "codex", str(self.root), role="shard", run_id=self.run_id)
+
+        def fake_spawn_herdr(h, prompt, extra_env, caller):
+            h["tid"] = "t-late-leak"
+            h["name"] = "late-worker"
+            h["batch_dir"] = self.root
+            self.executor.request_abort()
+
+        with patch.dict(os.environ, {"HC_TERMINAL_ID": "t-caller"}), \
+                patch.object(self.executor, "_spawn_herdr", side_effect=fake_spawn_herdr), \
+                patch.object(self.executor, "_archive_worker_log", return_value=""), \
+                patch.object(v1_driver, "close_worker_window_and_terminal", side_effect=lambda _g, w: cleaned_tids.append(w["tid"]) or True):
+            with self.assertRaises(KeyboardInterrupt):
+                self.executor.spawn_worker(task)
+
+        self.assertEqual(cleaned_tids, ["t-late-leak"])
+        self.assertEqual(self.executor._workers, [])
 
 
 if __name__ == "__main__":
