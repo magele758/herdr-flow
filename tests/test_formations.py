@@ -1470,10 +1470,10 @@ class FormationTests(unittest.TestCase):
             claim_calls["n"] += 1
             acquired = orig_acquire(claim_obj)
             if claim_calls["n"] == 2:
-                time.sleep(0.25)
+                time.sleep(1.1)
             return acquired
 
-        timeout_spec = self.spec("pair", runners=["codex"], pair_timeout_secs=0.15, max_pair_cycles=2)
+        timeout_spec = self.spec("pair", runners=["codex"], pair_timeout_secs=1.0, max_pair_cycles=2)
         with patch.object(self.ledger, "acquire_claim", side_effect=acquire_then_expire), patch("sys.stderr", io.StringIO()):
             res_to = self.orchestrator(timeout_spec).execute()
         self.assertEqual(claim_calls["n"], 2)
