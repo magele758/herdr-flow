@@ -1169,6 +1169,13 @@ def normalize_runner(raw: str) -> str:
         if cli == "grok" and (grok_reason := _grok_slot_block_reason(stack, name, cli)):
             die(grok_reason)
         if name == "omp-glm" and cli == "omp":
+            _, _, slot_rule = executor
+            if (
+                slot_rule is not None
+                and slot_rule.effective_policy(pinned=bool(slot_pin_model(stack, slot_rule.slot))) == "canary"
+                and bool(str(slot_rule.canary_model or "").strip())
+            ):
+                return name
             try:
                 model_id = resolve_runner_model(stack, name)
             except ValueError as exc:
@@ -1883,6 +1890,20 @@ def _open_ledger_for_backoff(ledger_db: str | Path | None = None):
         return None
 
 
+def is_health_in_active_backoff(health: Any, *, now: float | None = None) -> bool:
+    """Return True when ``health`` represents an unexpired backoff or permanent block."""
+    if health is None:
+        return False
+    status = str(getattr(health, "status", "") or "").strip().lower()
+    if status == "healthy":
+        return False
+    check_now = time.time() if now is None else float(now)
+    retry_after = float(getattr(health, "retry_after", 0.0) or 0.0)
+    if retry_after > 0:
+        return check_now < retry_after
+    return status == "blocked"
+
+
 def resolve_canary_backoff_fallback(
     stack: model_stack.ModelStack,
     slot: str,
@@ -1898,8 +1919,8 @@ def resolve_canary_backoff_fallback(
 
     Returns ``(effective_resolved, all_backed_off)``. When the sampled model on an
     active canary slot is in unexpired backoff, routes to a healthy eligible
-    alternate (``previous_stable`` <-> ``canary_model``, then ``runners_up``). If
-    no healthy alternate remains, returns ``(resolved, True)``.
+    alternate (filtering retired/hidden/excluded models via ``rank_candidates``).
+    If no healthy eligible alternate remains, returns ``(resolved, True)``.
     """
     if rule is None or ledger is None or not hasattr(ledger, "get_runner_health"):
         return resolved, False
@@ -1919,9 +1940,7 @@ def resolve_canary_backoff_fallback(
             health = ledger.get_runner_health(f"{cli}:{mid}", host_id=host_id)
         except Exception:
             return False
-        if health is None:
-            return False
-        return not health.is_usable(now=check_now)
+        return is_health_in_active_backoff(health, now=check_now)
 
     if not _is_blocked(current_model):
         return resolved, False
@@ -1932,19 +1951,45 @@ def resolve_canary_backoff_fallback(
     meta = exec_tuple[1] if exec_tuple is not None else {}
 
     primary_alt = str(rule.previous_stable or "").strip() if current_model == canary_model else canary_model
-    candidates: list[str] = []
-    for cand in (primary_alt, str(rule.fallback_model or "").strip(), *(resolved.runners_up or ())):
-        cand_id = str(cand or "").strip()
-        if cand_id and cand_id != current_model and cand_id not in candidates:
-            candidates.append(cand_id)
+    candidates: list[tuple[str, Any]] = []
+    if entry is not None and entry.models:
+        ms_cfg = stack._config().get("model_stack") if isinstance(stack._config(), dict) else None
+        raw_prio = ms_cfg.get("provider_priority") if isinstance(ms_cfg, dict) else None
+        cli_prio: tuple[str, ...] = ()
+        if isinstance(raw_prio, dict):
+            p_val = raw_prio.get(cli)
+            if isinstance(p_val, (list, tuple)):
+                cli_prio = tuple(str(x) for x in p_val if str(x).strip())
+        ranked = model_stack.rank_candidates(
+            rule,
+            entry.models,
+            provider_priority=cli_prio,
+            global_exclude_patterns=stack._global_exclude_patterns(),
+        )
+        eligible_by_id = {m.model_id.lower(): m for _, m in ranked}
+        seen_ids: set[str] = {current_model.lower()}
+        if primary_alt and primary_alt.lower() not in seen_ids and primary_alt.lower() in eligible_by_id:
+            match = eligible_by_id[primary_alt.lower()]
+            candidates.append((match.model_id, match))
+            seen_ids.add(match.model_id.lower())
+        for _, m in ranked:
+            low = m.model_id.lower()
+            if low in seen_ids:
+                continue
+            candidates.append((m.model_id, m))
+            seen_ids.add(low)
+    else:
+        seen_ids = {current_model.lower()}
+        for cand in (primary_alt, str(rule.fallback_model or "").strip(), *(resolved.runners_up or ())):
+            cand_id = str(cand or "").strip()
+            if cand_id and cand_id.lower() not in seen_ids:
+                candidates.append((cand_id, None))
+                seen_ids.add(cand_id.lower())
 
-    for cand_id in candidates:
+    for cand_id, cat_match in candidates:
         if runner_model_block_reason(stack, cli, cand_id):
             continue
         if cli == "grok" and stack.is_disallowed_grok_model(cand_id):
-            continue
-        cat_match = model_stack._find_catalog_model(entry.models, cand_id) if entry is not None else None
-        if entry is not None and entry.models and cat_match is None:
             continue
         provider = cat_match.provider if cat_match is not None else ""
         if not model_stack._provider_allowed(rule, cand_id, provider):
@@ -2081,6 +2126,15 @@ def _interactive_runner_command(
                 raise ValueError(reason)
         if reason := runner_model_block_reason(stack, cli, model):
             raise ValueError(reason)
+    if model.strip():
+        backoff_ledger = _open_ledger_for_backoff(ledger_db)
+        if backoff_ledger is not None:
+            try:
+                model_health = backoff_ledger.get_runner_health(f"{cli}:{model.strip()}", host_id="local")
+            except Exception:
+                model_health = None
+            if is_health_in_active_backoff(model_health):
+                raise ValueError(f"Model '{cli}:{model.strip()}' is currently in backoff")
     if telemetry_out is not None:
         canon_cli = executor_manifest.canonical_cli_name(cli)
         telem_model = (effective_model or model).strip()

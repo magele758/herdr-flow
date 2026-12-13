@@ -1897,7 +1897,7 @@ class ManifestDriverWiringTests(unittest.TestCase):
                     self.assertFalse(resources.ResourceManager(ledger).probe_runner_health("omp:canary-gateway/glm-5").is_usable())
                     self.assertTrue(resources.ResourceManager(ledger).probe_runner_health("omp:stable-gateway/glm-5").is_usable())
 
-                    # Once BOTH canary and stable are backed off, slot admission and launch both block.
+                    # Once BOTH canary and stable are backed off, slot admission, interactive, and headless launch all block.
                     resources.ResourceManager(ledger).record_runtime_failure(
                         "omp", "usage limit reached", binary="omp", model_id="stable-gateway/glm-5", policy="canary",
                     )
@@ -1908,6 +1908,105 @@ class ManifestDriverWiringTests(unittest.TestCase):
                             v1_driver._interactive_runner_command(
                                 "omp", "go", hflow_home, str(hflow_home), ledger_db=ledger.db_path,
                             )
+                        with self.assertRaises(ValueError):
+                            resources.ResourceManager(ledger).build_headless_cmd("omp", "go")
+
+                    # Custom-slot explicit aliases pointing at a backed-off canonical model are also rejected.
+                    self.assertFalse(
+                        resources.ResourceManager(ledger).probe_runner_health("omp-glm:canary-gateway/glm-5").is_usable()
+                    )
+                    with self.assertRaises(ValueError):
+                        v1_driver._interactive_runner_command(
+                            "omp-glm:canary-gateway/glm-5", "go", hflow_home, str(hflow_home), ledger_db=ledger.db_path,
+                        )
+                    with self.assertRaises(ValueError):
+                        resources.ResourceManager(ledger).build_headless_cmd("omp-glm:canary-gateway/glm-5", "go")
+
+                    # Once retry_after expires on blocked models, interactive and headless launches recover automatically.
+                    from hflow.contracts import RunnerHealth
+                    past = time.time() - 10.0
+                    for mid in ("omp:canary-gateway/glm-5", "omp:stable-gateway/glm-5"):
+                        ledger.upsert_runner_health(RunnerHealth(
+                            runner_id=mid, host_id="local", status="blocked",
+                            failure_domain="quota_exhausted", reason="expired",
+                            checked_at=past - 1800.0, retry_after=past,
+                        ))
+                    with patch("hflow.model_stack.random.random", return_value=0.1):
+                        recovered_cmd = v1_driver._interactive_runner_command(
+                            "omp", "go", hflow_home, str(hflow_home), ledger_db=ledger.db_path,
+                        )
+                        recovered_headless = resources.ResourceManager(ledger).build_headless_cmd("omp", "go")
+                    self.assertIn("canary-gateway/glm-5", recovered_cmd)
+                    self.assertIn("canary-gateway/glm-5", recovered_headless)
+
+                    # normalize_runner keeps canary-configured omp-glm as its slot name (does not flatten to omp:model).
+                    (hflow_home / "config.json").write_text(json.dumps({
+                        "model_stack": {
+                            "slots": {
+                                "omp-glm": {
+                                    "cli": "omp",
+                                    "family": "glm",
+                                    "include_patterns": [],
+                                    "policy": "canary",
+                                    "previous_stable": "stable-gateway/glm-5",
+                                    "canary_model": "canary-gateway/glm-5",
+                                    "canary_ratio": 0.5,
+                                }
+                            }
+                        }
+                    }), encoding="utf-8")
+                    self.assertEqual(v1_driver.normalize_runner("omp-glm"), "omp-glm")
+
+                    # Canary backoff fallback must skip retired previous_stable and pick healthy non-retired candidate.
+                    retired_cat = model_stack.CatalogSnapshot(
+                        clis={
+                            "omp": model_stack.CliCatalogEntry(
+                                binary="omp",
+                                ok=True,
+                                models=[
+                                    model_stack.DiscoveredModel(
+                                        cli="omp", model_id="retired-gateway/glm-4",
+                                        provider="retired-gateway", family="glm", source="omp",
+                                        retirement_at="2020-01-01T00:00:00Z",
+                                    ),
+                                    model_stack.DiscoveredModel(
+                                        cli="omp", model_id="healthy-gateway/glm-5",
+                                        provider="healthy-gateway", family="glm", source="omp",
+                                    ),
+                                    model_stack.DiscoveredModel(
+                                        cli="omp", model_id="canary-gateway/glm-5",
+                                        provider="canary-gateway", family="glm", source="omp",
+                                    ),
+                                ],
+                            ),
+                        }
+                    )
+                    model_stack.save_catalog(retired_cat)
+                    (hflow_home / "config.json").write_text(json.dumps({
+                        "model_stack": {
+                            "slots": {
+                                "omp": {
+                                    "family": "glm",
+                                    "include_patterns": [],
+                                    "policy": "canary",
+                                    "previous_stable": "retired-gateway/glm-4",
+                                    "canary_model": "canary-gateway/glm-5",
+                                    "canary_ratio": 0.5,
+                                }
+                            }
+                        }
+                    }), encoding="utf-8")
+                    resources.ResourceManager(ledger).record_runtime_failure(
+                        "omp", "usage limit reached", binary="omp", model_id="canary-gateway/glm-5", policy="canary",
+                    )
+                    with patch("hflow.model_stack.random.random", return_value=0.1):
+                        non_retired_cmd = v1_driver._interactive_runner_command(
+                            "omp", "go", hflow_home, str(hflow_home), ledger_db=ledger.db_path,
+                        )
+                        non_retired_profile = resources.ResourceManager(ledger)._profile("omp")
+                    self.assertIn("healthy-gateway/glm-5", non_retired_cmd)
+                    self.assertNotIn("retired-gateway/glm-4", non_retired_cmd)
+                    self.assertEqual(non_retired_profile.model_id, "healthy-gateway/glm-5")
 
 
 if __name__ == "__main__":

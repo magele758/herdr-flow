@@ -704,7 +704,7 @@ class HerdrFleetWorkerExecutor:
                 if stalled_match:
                     matched = stalled_match
                 elif timed_out:
-                    matched = resources.detect_quota_exhausted(stderr + "\n" + stdout)
+                    matched = resources.detect_quota_exhausted(stderr) or resources.detect_quota_exhausted(stdout)
                     if not matched:
                         self._record_headless_incident(
                             handle,
@@ -719,7 +719,7 @@ class HerdrFleetWorkerExecutor:
                     # Codex --json always prints JSONL on stdout, so exit 0 + nonempty stdout
                     # must still scan stderr and non-assistant error/rate_limit events.
                     if not ok:
-                        matched = resources.detect_quota_exhausted(stderr + "\n" + stdout)
+                        matched = resources.detect_quota_exhausted(stderr) or resources.detect_quota_exhausted(stdout)
                     elif not stdout.strip():
                         matched = resources.detect_quota_exhausted(stderr)
                     else:
@@ -1300,11 +1300,11 @@ class HerdrFleetWorkerExecutor:
                 if verdict.decision in ("pass", "fail"):
                     return verdict
                 # Zero exit with unparseable verdict (e.g. CLI printed a quota error and exited 0).
-                matched = resources.detect_quota_exhausted(stderr + "\n" + stdout)
+                matched = resources.detect_quota_exhausted(stderr) or resources.detect_quota_exhausted(stdout)
                 if matched:
                     return self._quota_audit_verdict(runner, matched, telemetry_meta=audit_meta)
                 return verdict
-            matched = resources.detect_quota_exhausted(stderr + "\n" + stdout)
+            matched = resources.detect_quota_exhausted(stderr) or resources.detect_quota_exhausted(stdout)
             if matched:
                 return self._quota_audit_verdict(runner, matched, telemetry_meta=audit_meta)
             err_msg = (stderr or stdout)[-1200:] or f"Auditor exited {proc.returncode}"
@@ -1333,7 +1333,7 @@ class HerdrFleetWorkerExecutor:
         except subprocess.TimeoutExpired as exc:
             out_raw = exc.stdout.decode("utf-8", errors="replace") if isinstance(exc.stdout, bytes) else str(exc.stdout or "")
             err_raw = exc.stderr.decode("utf-8", errors="replace") if isinstance(exc.stderr, bytes) else str(exc.stderr or "")
-            matched = resources.detect_quota_exhausted(f"{err_raw}\n{out_raw}")
+            matched = resources.detect_quota_exhausted(err_raw) or resources.detect_quota_exhausted(out_raw)
             if matched:
                 return self._quota_audit_verdict(runner, matched, telemetry_meta=audit_meta)
             try:

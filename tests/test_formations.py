@@ -2492,14 +2492,16 @@ class AdaptHookWiringTests(unittest.TestCase):
             audit_incidents_after = [inc for inc in audit_ledger.list_incidents() if inc["runner_id"] == "omp"]
             self.assertTrue(all(inc["model_id"] == "canary-gateway/glm-5" for inc in audit_incidents_after))
 
-            # 4) Headless audit TimeoutExpired carrying quota stderr still emits quota verdict + audit_meta.
+            # 4) Headless audit TimeoutExpired carrying quota stderr + >40 lines of normal stdout
+            #    still emits quota verdict + audit_meta (stdout cannot push stderr out of the window).
             timeout_ledger = Ledger(self.root / "audit-timeout-canary.db")
             timeout_rm = resources_mod.ResourceManager(timeout_ledger)
             timeout_exec = HerdrFleetWorkerExecutor(audit_spec, ledger=timeout_ledger, resources=timeout_rm)
+            noisy_stdout = "\n".join(f"normal progress line {i}" for i in range(60))
 
             def timeout_quota_run(cmd, *args, **kwargs):
                 if isinstance(cmd, list) and cmd and cmd[0] == "omp":
-                    raise subprocess.TimeoutExpired(cmd, 30, output="", stderr="Usage limit reached")
+                    raise subprocess.TimeoutExpired(cmd, 30, output=noisy_stdout, stderr="Usage limit reached")
                 return real_subproc_run(cmd, *args, **kwargs)
 
             with (

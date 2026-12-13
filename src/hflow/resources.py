@@ -864,6 +864,16 @@ class ResourceManager:
                     "local", "config", "blocked", 0,
                 )
         now = time.time()
+        if ":" in runner_id and executor is not None:
+            canonical_model_key = f"{executor[0]}:{runner_id.split(':', 1)[1]}"
+            if canonical_model_key != runner_id:
+                canon_cached = self.ledger.get_runner_health(canonical_model_key)
+                if not force and canon_cached is not None and canon_cached.failure_domain != "config":
+                    if canon_cached.retry_after > now:
+                        return canon_cached
+                    retry_blocked = canon_cached.status == "blocked" and canon_cached.retry_after > 0
+                    if not retry_blocked and now - canon_cached.checked_at < self.health_ttl_secs:
+                        return canon_cached
         if (is_canary or has_pin) and executor is not None and profile is not None and profile.model_id:
             scoped_key = f"{executor[0]}:{profile.model_id}"
             scoped_cached = self.ledger.get_runner_health(scoped_key)
@@ -1091,6 +1101,15 @@ class ResourceManager:
         usable: list[FleetNode] = []
         now = time.time()
         scoped_key = self._canary_scoped_health_key(profile.id, profile.model_id)
+        if not scoped_key and profile.model_id:
+            try:
+                ex = self._stack().runner_executor(profile.id)
+                if ex is not None:
+                    cand_key = f"{ex[0]}:{profile.model_id}"
+                    if cand_key != profile.id:
+                        scoped_key = cand_key
+            except Exception:
+                pass
         for node in fleet_nodes:
             if not node.online or profile.binary not in node.available_clis:
                 continue
@@ -1419,6 +1438,13 @@ class ResourceManager:
             raise ValueError(f"Unknown runner: {runner}")
         if readonly and not profile.supports_readonly:
             raise ValueError(f"Runner does not support read-only execution: {runner}")
+        if profile.id != "mock" and executor is not None and profile.model_id:
+            try:
+                model_health = self.ledger.get_runner_health(f"{executor[0]}:{profile.model_id}", host_id="local")
+            except Exception:
+                model_health = None
+            if v1_driver.is_health_in_active_backoff(model_health):
+                raise ValueError(f"Model '{executor[0]}:{profile.model_id}' is currently in backoff")
         if profile.id == "mock":
             if telemetry_out is not None:
                 telemetry_out.update({
