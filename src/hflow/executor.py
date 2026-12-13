@@ -17,7 +17,7 @@ import time
 from dataclasses import replace
 from typing import Any
 
-from . import contracts, memory as memory_ops, resources, v1_driver
+from . import contracts, memory as memory_ops, model_stack, resources, v1_driver
 from .comms import EventComms
 from .contracts import (
     AuditVerdict, ENV_HFLOW_LEDGER_DB, ExecutionSpec, FleetNode, VerifyResult,
@@ -1266,8 +1266,9 @@ class HerdrFleetWorkerExecutor:
         repo = str(Path(self.spec.repo_path).resolve())
         branch = f"hf-audit-{new_id()}"
         audit_dir = ""
+        live_stack = self.resources._stack() if self.resources is not None else model_stack.ModelStack()
         context = {
-            "auditor_runner": runner, "model_family": runner_family(runner),
+            "auditor_runner": runner, "model_family": runner_family(runner, stack=live_stack),
             "verify_passed": True, "subject_sha": subject_sha,
             "run_id": self.spec.run_id or "", "task_id": self.spec.task_id,
         }
@@ -1299,6 +1300,8 @@ class HerdrFleetWorkerExecutor:
             )
             audit_meta: dict[str, str] = {}
             command, audit_meta = self._build_headless_cmd(runner, prompt, readonly=True)
+            if audit_meta.get("model_family"):
+                context["model_family"] = str(audit_meta["model_family"])
             proc = subprocess.run(
                 command, cwd=audit_dir, stdin=subprocess.DEVNULL,
                 capture_output=True, text=True, errors="replace",

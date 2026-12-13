@@ -89,12 +89,43 @@ def _resolved_model_family(
     resolve = getattr(active, "resolve_slot", None)
     if not callable(resolve):
         return ""
+    raw = (runner or "").strip()
+    if ":" not in raw:
+        runner_exec = getattr(active, "runner_executor", None)
+        if callable(runner_exec):
+            try:
+                ex = runner_exec(raw)
+            except Exception:
+                ex = None
+            if ex is not None and not str(ex[1].get("model_flag") or "").strip():
+                raw_native_fn = getattr(active, "raw_native_default", None)
+                native_fam_fn = getattr(active, "native_model_family", None)
+                if callable(raw_native_fn) and callable(native_fam_fn):
+                    try:
+                        native_mid, _ = raw_native_fn(ex[0])
+                        fam = str(
+                            native_fam_fn(
+                                ex[0],
+                                native_mid,
+                                default_family=str(ex[1].get("default_family") or "unknown"),
+                            )
+                            or ""
+                        ).strip().lower()
+                        if fam:
+                            return fam
+                    except Exception:
+                        pass
     try:
-        resolved = resolve(runner)
+        resolved = resolve(raw)
     except Exception:
         return ""
     family = str(getattr(resolved, "model_family", "") or "").strip().lower()
-    if not family or family == "unknown":
+    if not family:
+        return ""
+    if family == "unknown":
+        # Preserve explicit "unknown" from live Claude proxy aliases instead of falling back to static "claude".
+        if str(getattr(resolved, "cli", "") or "").strip().lower() == "claude":
+            return "unknown"
         return ""
     return family
 

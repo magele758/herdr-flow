@@ -3729,16 +3729,12 @@ class ModelStack:
         known_raw = {m.model_id.lower() for m in raw_models}
         if canon_cli == "claude":
             try:
-                cfg_default, live_aliases = claude_default_and_aliases(env=self._env)
+                cfg_default, _ = claude_default_and_aliases(env=self._env)
                 if cfg_default:
                     match = _find_catalog_model(raw_models, cfg_default, cli=canon_cli, known_model_ids=known_raw)
-                    prov = match.provider if match is not None else ""
-                    alias = _claude_rolling_alias(cfg_default)
-                    live_target = str(live_aliases.get(alias) or "").strip() if alias else ""
-                    if live_target:
-                        live_prov = _provider_domain(live_target, "")
-                        if live_prov:
-                            prov = live_prov
+                    prov = self.model_effective_provider(
+                        canon_cli, cfg_default, match.provider if match is not None else "",
+                    )
                     return cfg_default, prov
             except Exception:
                 pass
@@ -3759,7 +3755,10 @@ class ModelStack:
             dmid = str(raw_entry.default_model).strip()
             if dmid:
                 match = _find_catalog_model(raw_models, dmid, cli=canon_cli, known_model_ids=known_raw)
-                return dmid, (match.provider if match is not None else "")
+                prov = self.model_effective_provider(
+                    canon_cli, dmid, match.provider if match is not None else "",
+                )
+                return dmid, prov
         return "", ""
 
     def native_model_family(self, cli: str, native_default: str, *, default_family: str = "unknown") -> str:

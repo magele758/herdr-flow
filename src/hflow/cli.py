@@ -1435,6 +1435,7 @@ def cmd_status(args: argparse.Namespace) -> int:
 
 def _submit_verdict(args: argparse.Namespace, run: dict, identity: WorkerIdentity, ledger: Ledger) -> AuditVerdict:
     data = _object(_json_file(args.file)).copy()
+    live_stack = model_stack.ModelStack()
     if identity.is_worker:
         if data.get("kind") == "ui_visual":
             raise WorkerForbidden("Worker 不可提交 ui_visual 视觉验收判决")
@@ -1444,12 +1445,12 @@ def _submit_verdict(args: argparse.Namespace, run: dict, identity: WorkerIdentit
         data["attempt_id"] = identity.attempt_id
         attempt = ledger.get_attempt(identity.attempt_id)
         runner = attempt["runner"] if attempt else identity.actor
-        data.update(auditor_runner=runner, model_family=runner_family(runner))
+        data.update(auditor_runner=runner, model_family=runner_family(runner, stack=live_stack))
     data["run_id"] = run["run_id"]
     data.setdefault("task_id", identity.task_id or ExecutionSpec.from_dict(run["spec"]).task_id)
     data.setdefault("attempt_id", identity.attempt_id)
     data.setdefault("auditor_runner", identity.actor or "coordinator")
-    data.setdefault("model_family", runner_family(data["auditor_runner"]))
+    data.setdefault("model_family", runner_family(data["auditor_runner"], stack=live_stack))
     data.setdefault("summary", "")
     data["passed"] = parse_strict_bool(data.get("passed"), field_name="passed")
     data["verify_passed"] = parse_strict_bool(data.get("verify_passed", False), field_name="verify_passed")

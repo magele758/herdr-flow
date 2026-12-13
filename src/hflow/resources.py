@@ -724,7 +724,7 @@ class ResourceManager:
                 cand_provider = cat_match.provider if cat_match is not None else ""
                 if not model_stack._provider_allowed(rule, candidate_model, cand_provider):
                     return None
-        if cli == "grok" and stack.is_disallowed_grok_model(model):
+        if cli == "grok" and model and stack.is_disallowed_grok_model(model):
             return None
         if provider_governed:
             if cli == "omp" and (not (model or effective_model) or (model and not has_model_flag)):
@@ -1137,6 +1137,9 @@ class ResourceManager:
         explicit = ":" in profile.id
         slot = profile.id.split(":", 1)[0]
         stack = self._stack()
+        executor = stack.runner_executor(profile.id)
+        if executor is not None and not str(executor[1].get("model_flag") or "").strip():
+            return ""
         pin_id = "" if explicit else v1_driver.slot_pin_model(stack, slot)
         target = profile.model_id if explicit else pin_id
         if not target:

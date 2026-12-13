@@ -4175,6 +4175,195 @@ class HerdrAppModProbeTests(unittest.TestCase):
                 self.assertIsNotNone(picked_6)
                 self.assertEqual(picked_6.id, "grok")
 
+    def test_audit_vrd_3d65_four_regressions(self) -> None:
+        import argparse
+        from hflow import cli as hflow_cli, model_stack
+        from hflow.contracts import ExecutionSpec, RunnerHealth, WorkerIdentity
+
+        with TemporaryDirectory() as tmp, _isolated_cli_home() as fake_home:
+            root = Path(tmp)
+            hflow_home = root / "hflow-home"
+            hflow_home.mkdir()
+            clean_env = {
+                "HFLOW_HOME": str(hflow_home),
+                "CODEX_HOME": str(fake_home / ".codex"),
+                "ANTHROPIC_MODEL": "",
+                "ANTHROPIC_DEFAULT_OPUS_MODEL": "",
+                "ANTHROPIC_DEFAULT_SONNET_MODEL": "",
+                "ANTHROPIC_DEFAULT_HAIKU_MODEL": "",
+                "CLAUDE_CODE_SUBAGENT_MODEL": "",
+            }
+
+            # 1a) Claude catalog default `sonnet` has stale provider `edge`, live `settings.json` ONLY binds `sonnet -> blocked/claude-sonnet-4-6`
+            #     (no top-level `model` key): flag-less launch with `deny_providers=["blocked"]` must reject in v1, v3, and probe.
+            (fake_home / ".claude" / "settings.json").write_text(
+                json.dumps({"env": {"ANTHROPIC_DEFAULT_SONNET_MODEL": "blocked/claude-sonnet-4-6"}}),
+                encoding="utf-8",
+            )
+            stale_edge_cat = model_stack.CatalogSnapshot(
+                clis={
+                    "claude": model_stack.CliCatalogEntry(
+                        binary="claude",
+                        ok=True,
+                        default_model="sonnet",
+                        models=[
+                            model_stack.DiscoveredModel(cli="claude", model_id="sonnet", family="claude", provider="edge", source="claude"),
+                        ],
+                    )
+                }
+            )
+            (hflow_home / "config.json").write_text(json.dumps({
+                "executors": {"claude": {"model_flag": ""}},
+                "model_stack": {"slots": {"claude": {"deny_providers": ["blocked"]}}},
+            }), encoding="utf-8")
+            l_1a = Ledger(db_path=root / "3d65-1a.db")
+            with mock.patch.dict(os.environ, clean_env, clear=False):
+                model_stack.save_catalog(stale_edge_cat)
+                self.assertEqual(model_stack.ModelStack().raw_native_default("claude"), ("sonnet", "blocked"))
+                with self.assertRaises(ValueError):
+                    v1_driver._interactive_runner_command("claude", "go", hflow_home, str(hflow_home), ledger_db=l_1a.db_path)
+                rm_1a = resources.ResourceManager(l_1a)
+                with self.assertRaises(ValueError):
+                    rm_1a.build_headless_cmd("claude", "go")
+                self.assertEqual(rm_1a.probe_runner_health("claude", force=True).status, "blocked")
+
+            # 1b) Reverse: catalog has stale `provider="blocked"`, live `settings.json` re-binds `sonnet` to unprefixed legal `claude-sonnet-4-6`.
+            (fake_home / ".claude" / "settings.json").write_text(
+                json.dumps({"model": "sonnet", "env": {"ANTHROPIC_DEFAULT_SONNET_MODEL": "claude-sonnet-4-6"}}),
+                encoding="utf-8",
+            )
+            stale_blocked_cat = model_stack.CatalogSnapshot(
+                clis={
+                    "claude": model_stack.CliCatalogEntry(
+                        binary="claude",
+                        ok=True,
+                        default_model="sonnet",
+                        models=[
+                            model_stack.DiscoveredModel(cli="claude", model_id="sonnet", family="claude", provider="blocked", source="claude"),
+                        ],
+                    )
+                }
+            )
+            l_1b = Ledger(db_path=root / "3d65-1b.db")
+            with mock.patch.dict(os.environ, clean_env, clear=False):
+                model_stack.save_catalog(stale_blocked_cat)
+                self.assertEqual(model_stack.ModelStack().raw_native_default("claude"), ("sonnet", ""))
+                v1_ok = v1_driver._interactive_runner_command("claude", "go", hflow_home, str(hflow_home), ledger_db=l_1b.db_path)
+                rm_1b = resources.ResourceManager(l_1b)
+                v3_ok = rm_1b.build_headless_cmd("claude", "go")
+                self.assertIn("claude", v1_ok)
+                self.assertEqual(v3_ok[0], "claude")
+                with mock.patch("hflow.resources.shutil.which", return_value="/mock/claude"), mock.patch(
+                    "hflow.resources.subprocess.run",
+                    return_value=subprocess.CompletedProcess([], 0, b"--print --dangerously-skip-permissions --permission-mode --tools --strict-mcp-config"),
+                ):
+                    self.assertEqual(rm_1b.probe_runner_health("claude", force=True).status, "healthy")
+
+            # 2) Flag-less Grok (`model_flag=""`) with legal native default `grok-4.7@500k` must succeed in v3 & probe.
+            grok_cat = model_stack.CatalogSnapshot(
+                clis={
+                    "grok": model_stack.CliCatalogEntry(
+                        binary="grok",
+                        ok=True,
+                        default_model="grok-4.7@500k",
+                        models=[
+                            model_stack.DiscoveredModel(cli="grok", model_id="grok-4.7@500k", family="grok", source="grok"),
+                        ],
+                    )
+                }
+            )
+            (hflow_home / "config.json").write_text(json.dumps({
+                "executors": {"grok": {"model_flag": ""}},
+            }), encoding="utf-8")
+            l_2 = Ledger(db_path=root / "3d65-2.db")
+            with mock.patch.dict(os.environ, clean_env, clear=False):
+                model_stack.save_catalog(grok_cat)
+                rm_2 = resources.ResourceManager(l_2)
+                prof_2 = rm_2._profile("grok")
+                self.assertIsNotNone(prof_2)
+                self.assertEqual(prof_2.model_id, "")
+                self.assertEqual(prof_2.model_family, "grok")
+                cmd_2 = rm_2.build_headless_cmd("grok", "go")
+                self.assertEqual(cmd_2[0], "grok")
+                self.assertNotIn("--model", cmd_2)
+                with mock.patch("hflow.resources.shutil.which", return_value="/mock/grok"), mock.patch(
+                    "hflow.resources.subprocess.run",
+                    return_value=subprocess.CompletedProcess([], 0, b"--single --always-approve --permission-mode --sandbox --no-plan --reasoning-effort"),
+                ):
+                    self.assertEqual(rm_2.probe_runner_health("grok", force=True).status, "healthy")
+
+            # 3) Flag-less Claude (`model_flag=""`) with legal native `sonnet -> edge/...`, stale catalog listing only `opus`,
+            #    and an unused non-strict pin `haiku`: probe must NOT degrade on unused pin `haiku`, and `healthy_runners` admits `claude`.
+            (fake_home / ".claude" / "settings.json").write_text(
+                json.dumps({"model": "sonnet", "env": {"ANTHROPIC_DEFAULT_SONNET_MODEL": "edge/claude-sonnet-4-6"}}),
+                encoding="utf-8",
+            )
+            only_opus_cat = model_stack.CatalogSnapshot(
+                clis={
+                    "claude": model_stack.CliCatalogEntry(
+                        binary="claude",
+                        ok=True,
+                        default_model="opus",
+                        models=[
+                            model_stack.DiscoveredModel(cli="claude", model_id="opus", family="claude", provider="edge", source="claude"),
+                        ],
+                    )
+                }
+            )
+            (hflow_home / "config.json").write_text(json.dumps({
+                "executors": {"claude": {"model_flag": ""}},
+                "model_stack": {
+                    "pins": {"claude": "haiku"},
+                    "slots": {"claude": {"allow_providers": ["edge"]}},
+                },
+            }), encoding="utf-8")
+            l_3 = Ledger(db_path=root / "3d65-3.db")
+            with mock.patch.dict(os.environ, clean_env, clear=False):
+                model_stack.save_catalog(only_opus_cat)
+                rm_3 = resources.ResourceManager(l_3)
+                with mock.patch("hflow.resources.shutil.which", return_value="/mock/claude"), mock.patch(
+                    "hflow.resources.subprocess.run",
+                    return_value=subprocess.CompletedProcess([], 0, b"--print --dangerously-skip-permissions --permission-mode --tools --strict-mcp-config"),
+                ):
+                    h_3 = rm_3.probe_runner_health("claude", force=True)
+                    self.assertEqual(h_3.status, "healthy", h_3.reason)
+                    admitted = [p.id for p in rm_3.healthy_runners(["claude"])]
+                    self.assertEqual(admitted, ["claude"])
+
+            # 4) Worker `verdict submit` records live resolved family (`openai`) for bare slot `claude` pinned to `sonnet -> gpt-5`.
+            (fake_home / ".claude" / "settings.json").write_text(
+                json.dumps({"model": "sonnet", "env": {"ANTHROPIC_DEFAULT_SONNET_MODEL": "gpt-5"}}),
+                encoding="utf-8",
+            )
+            (hflow_home / "config.json").write_text(json.dumps({
+                "model_stack": {"pins": {"claude": "sonnet"}},
+            }), encoding="utf-8")
+            l_4 = Ledger(db_path=root / "3d65-4.db")
+            spec_4 = ExecutionSpec(
+                task_id="task-3d65-4",
+                project="demo",
+                repo_path=str(root),
+                title="verdict-family",
+                description="test",
+                run_id="run-3d65-4",
+            )
+            l_4.create_run(spec_4)
+            l_4.register_attempt("run-3d65-4", "task-3d65-4", "att-3d65-4", runner="claude", role="worker", work_dir=str(root))
+            vfile = root / "verdict.json"
+            vfile.write_text(json.dumps({
+                "subject_sha": "deadbeef",
+                "passed": True,
+                "verify_passed": True,
+                "summary": "ok",
+            }), encoding="utf-8")
+            with mock.patch.dict(os.environ, clean_env, clear=False):
+                model_stack.save_catalog(stale_edge_cat)
+                run_row = l_4.get_run("run-3d65-4")
+                ident = WorkerIdentity(True, "run-3d65-4", "task-3d65-4", "att-3d65-4", "claude", "worker")
+                verdict = hflow_cli._submit_verdict(argparse.Namespace(file=str(vfile)), run_row, ident, l_4)
+                self.assertEqual(verdict.auditor_runner, "claude")
+                self.assertEqual(verdict.model_family, "openai")
+
 
 if __name__ == "__main__":
     unittest.main()
