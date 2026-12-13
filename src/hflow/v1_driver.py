@@ -1890,6 +1890,34 @@ def _open_ledger_for_backoff(ledger_db: str | Path | None = None):
         return None
 
 
+def effective_slot_model(
+    stack: model_stack.ModelStack,
+    cli: str,
+    runner_id: str,
+    model_id: str = "",
+) -> str:
+    """Return the effective target model ID for a runner, including native catalog/env defaults."""
+    mid = str(model_id or "").strip()
+    if mid:
+        return mid
+    if ":" in str(runner_id or ""):
+        return ""
+    if cli == "claude":
+        env_map = getattr(stack, "_env", None)
+        env_model = str((env_map if isinstance(env_map, dict) or hasattr(env_map, "get") else os.environ).get("ANTHROPIC_MODEL") or "").strip()
+        if env_model:
+            return env_model
+    try:
+        cat = stack.catalog(refresh=False)
+        if cat is not None:
+            default_mid = str(cat.default_model_for(cli) or "").strip()
+            if default_mid:
+                return default_mid
+    except Exception:
+        pass
+    return ""
+
+
 def model_backoff_keys(
     stack: model_stack.ModelStack,
     cli: str,
@@ -2226,9 +2254,11 @@ def _interactive_runner_command(
     if model.strip():
         if reason := runner_model_block_reason(stack, cli, model.strip()):
             raise ValueError(reason)
+    backoff_model = effective_slot_model(stack, cli, runner, (model or effective_model).strip())
+    if backoff_model:
         backoff_ledger = _open_ledger_for_backoff(ledger_db)
         if backoff_ledger is not None:
-            for mkey in model_backoff_keys(stack, cli, model.strip()):
+            for mkey in model_backoff_keys(stack, cli, backoff_model):
                 try:
                     model_health = backoff_ledger.get_runner_health(mkey, host_id="local")
                 except Exception:
@@ -2237,7 +2267,7 @@ def _interactive_runner_command(
                     raise ValueError(f"Model '{mkey}' is currently in backoff")
     if telemetry_out is not None:
         canon_cli = executor_manifest.canonical_cli_name(cli)
-        telem_model = (effective_model or model).strip()
+        telem_model = backoff_model or (effective_model or model).strip()
         if not telem_model and not explicit and cat_chk is not None:
             telem_model = str(cat_chk.default_model_for(cli) or "").strip()
         telem_family = resolved_family or model_stack.detect_model_family(telem_model)

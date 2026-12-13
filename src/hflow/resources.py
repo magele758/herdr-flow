@@ -928,13 +928,14 @@ class ResourceManager:
             and ":" not in runner_id
             and executor is not None
             and profile is not None
-            and profile.model_id
         ):
-            for scoped_key in v1_driver.model_backoff_keys(stack, executor[0], profile.model_id):
-                scoped_cached = self.ledger.get_runner_health(scoped_key)
-                if scoped_cached is not None and scoped_cached.failure_domain != "config":
-                    if v1_driver.is_health_in_active_backoff(scoped_cached, now=now):
-                        return scoped_cached
+            probe_model = v1_driver.effective_slot_model(stack, executor[0], runner_id, profile.model_id)
+            if probe_model:
+                for scoped_key in v1_driver.model_backoff_keys(stack, executor[0], probe_model):
+                    scoped_cached = self.ledger.get_runner_health(scoped_key)
+                    if scoped_cached is not None and scoped_cached.failure_domain != "config":
+                        if v1_driver.is_health_in_active_backoff(scoped_cached, now=now):
+                            return scoped_cached
         if profile is None and executor is not None and executor[0] == "grok":
             return self._store_failure(
                 runner_id,
@@ -1172,9 +1173,14 @@ class ResourceManager:
                     for nkey in node_keys
                 ):
                     continue
-            elif scoped_key or (executor is not None and profile.model_id):
+            elif scoped_key or executor is not None:
+                eff_node_model = (
+                    v1_driver.effective_slot_model(stack, executor[0], profile.id, profile.model_id)
+                    if executor is not None
+                    else ""
+                )
                 check_keys = list(dict.fromkeys([
-                    *(v1_driver.model_backoff_keys(stack, executor[0], profile.model_id) if executor is not None and profile.model_id else []),
+                    *(v1_driver.model_backoff_keys(stack, executor[0], eff_node_model) if executor is not None and eff_node_model else []),
                     *([scoped_key] if scoped_key else []),
                 ]))
                 for host_key in host_keys:
@@ -1500,9 +1506,14 @@ class ResourceManager:
             raise ValueError(f"Unknown runner: {runner}")
         if readonly and not profile.supports_readonly:
             raise ValueError(f"Runner does not support read-only execution: {runner}")
-        if profile.id != "mock" and executor is not None and profile.model_id:
+        effective_model = (
+            v1_driver.effective_slot_model(stack, executor[0], runner_id, profile.model_id)
+            if (profile.id != "mock" and executor is not None)
+            else (profile.model_id or "").strip()
+        )
+        if profile.id != "mock" and executor is not None and effective_model:
             for hk in check_hosts:
-                for mkey in v1_driver.model_backoff_keys(stack, executor[0], profile.model_id):
+                for mkey in v1_driver.model_backoff_keys(stack, executor[0], effective_model):
                     try:
                         model_health = self.ledger.get_runner_health(mkey, host_id=hk)
                     except Exception:
@@ -1525,14 +1536,7 @@ class ResourceManager:
         cli, meta, rule = executor
         if telemetry_out is not None:
             canon_cli = executor_manifest.canonical_cli_name(cli)
-            telem_model = (profile.model_id or "").strip()
-            if not telem_model and ":" not in runner_id:
-                try:
-                    cat = stack.catalog(refresh=False)
-                    if cat is not None:
-                        telem_model = str(cat.default_model_for(cli) or "").strip()
-                except Exception:
-                    pass
+            telem_model = effective_model
             telem_family = profile.model_family or (
                 model_stack.detect_model_family(telem_model) if telem_model else "unknown"
             )

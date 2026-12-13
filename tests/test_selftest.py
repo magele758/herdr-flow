@@ -1745,6 +1745,143 @@ class HerdrAppModProbeTests(unittest.TestCase):
                 self.assertEqual(chk_fresh.status, "PASS", chk_fresh)
                 self.assertFalse((fresh_home / "ledger.db").exists())
 
+    def test_selftest_all_and_l3_no_record_never_crash_or_create_ledger(self) -> None:
+        with TemporaryDirectory() as tmp, _isolated_cli_home():
+            root = Path(tmp)
+
+            def fake_which(name: str) -> str | None:
+                return f"/fake/bin/{name}" if name in ("git", "claude") else None
+
+            def fake_run(cmd, **_kw):
+                if "--version" in cmd:
+                    return _proc("2.0.0\n")
+                if "--help" in cmd:
+                    return _proc(
+                        "Usage: claude -p --model <id> --output-format json --permission-mode <m> "
+                        "--allowedTools <t> --add-dir <d> --dangerously-skip-permissions --strict-mcp-config --tools <t>\n"
+                    )
+                nonce = _cmd_nonce(cmd)
+                if nonce:
+                    return _proc(f"{nonce}\n", returncode=0)
+                return _proc("ok\n", returncode=0)
+
+            # 1) No persistent ledger.db yet: --tier all --no-record (with & without --live-smoke) and --tier l3 --no-record succeed cleanly without creating ledger.db.
+            fresh_home = root / "fresh-home"
+            fresh_home.mkdir()
+            with (
+                mock.patch.dict(os.environ, {"HFLOW_HOME": str(fresh_home)}, clear=False),
+                mock.patch.object(selftest, "run_builtin_l0", return_value=[selftest.CheckResult(id="l0.stub", tier="l0", status="PASS", duration_ms=1, summary="ok")]),
+                mock.patch.object(selftest, "run_builtin_l1", return_value=[selftest.CheckResult(id="l1.stub", tier="l1", status="PASS", duration_ms=1, summary="ok")]),
+            ):
+                rep_all = selftest.run_selftest(
+                    "all", record_incidents=False, which=fake_which, run_cmd=fake_run, sandbox_mode="shadow",
+                )
+                self.assertTrue(rep_all.ok, rep_all)
+                self.assertTrue(any(c.id == "l3.incidents.open" and c.status == "PASS" for c in rep_all.checks))
+                self.assertFalse((fresh_home / "ledger.db").exists())
+
+                rep_all_smoke = selftest.run_selftest(
+                    "all", live_smoke=True, smoke_runner="claude", record_incidents=False,
+                    which=fake_which, run_cmd=fake_run, sandbox_mode="shadow",
+                )
+                self.assertTrue(rep_all_smoke.ok, rep_all_smoke)
+                self.assertTrue(any(c.id == "l2.live_smoke" and c.status == "PASS" for c in rep_all_smoke.checks))
+                self.assertTrue(any(c.id == "l3.incidents.open" and c.status == "PASS" for c in rep_all_smoke.checks))
+                self.assertFalse((fresh_home / "ledger.db").exists())
+
+                rep_l3 = selftest.run_selftest("l3", record_incidents=False)
+                self.assertTrue(rep_l3.ok, rep_l3)
+                self.assertFalse((fresh_home / "ledger.db").exists())
+
+            # 2) Existing persistent ledger.db with an open incident: --tier all --no-record reads it cleanly in L3 without writing.
+            seeded_home = root / "seeded-home"
+            seeded_home.mkdir()
+            seeded_ledger = Ledger(db_path=seeded_home / "ledger.db")
+            selftest.record_incident(
+                seeded_ledger, text="usage limit reached", runner_id="claude", binary="claude",
+                model_id="claude-sonnet-4-6", source="live_smoke", failure_domain="quota_exhausted",
+            )
+            with (
+                mock.patch.dict(os.environ, {"HFLOW_HOME": str(seeded_home)}, clear=False),
+                mock.patch.object(selftest, "run_builtin_l0", return_value=[selftest.CheckResult(id="l0.stub", tier="l0", status="PASS", duration_ms=1, summary="ok")]),
+                mock.patch.object(selftest, "run_builtin_l1", return_value=[selftest.CheckResult(id="l1.stub", tier="l1", status="PASS", duration_ms=1, summary="ok")]),
+            ):
+                rep_seeded = selftest.run_selftest(
+                    "all", record_incidents=False, which=fake_which, run_cmd=fake_run, sandbox_mode="shadow",
+                )
+                self.assertTrue(rep_seeded.ok, rep_seeded)
+                l3_open = next(c for c in rep_seeded.checks if c.id == "l3.incidents.open")
+                self.assertEqual(l3_open.status, "WARN")
+                self.assertIn("1 open incident", l3_open.summary)
+
+    def test_l2_live_smoke_omitted_model_enforces_native_default_model_backoff(self) -> None:
+        with TemporaryDirectory() as tmp, _isolated_cli_home():
+            root = Path(tmp)
+            hflow_home = root / "hflow-home"
+            hflow_home.mkdir()
+            db_path = hflow_home / "ledger.db"
+            ledger = Ledger(db_path=db_path)
+            ledger.upsert_runner_health(
+                RunnerHealth(
+                    runner_id="claude:claude-sonnet-4-6",
+                    host_id="local",
+                    status="blocked",
+                    failure_domain="quota_exhausted",
+                    reason="usage limit reached",
+                    checked_at=time.time(),
+                    retry_after=time.time() + 1800.0,
+                )
+            )
+            smoke_cmds: list[list[str]] = []
+
+            def fake_which(name: str) -> str | None:
+                return f"/fake/bin/{name}" if name in ("git", "claude") else None
+
+            def fake_run(cmd, **_kw):
+                if "--version" in cmd:
+                    return _proc("2.0.0\n")
+                if "--help" in cmd:
+                    return _proc(
+                        "Usage: claude -p --model <id> --output-format json --permission-mode <m> "
+                        "--allowedTools <t> --add-dir <d> --dangerously-skip-permissions --strict-mcp-config --tools <t>\n"
+                    )
+                nonce = _cmd_nonce(cmd)
+                if nonce:
+                    smoke_cmds.append([str(x) for x in cmd])
+                    return _proc(f"{nonce}\n", returncode=0)
+                return _proc("ok\n", returncode=0)
+
+            with mock.patch.dict(
+                os.environ,
+                {"HFLOW_HOME": str(hflow_home), "ANTHROPIC_MODEL": "claude-sonnet-4-6"},
+                clear=False,
+            ):
+                rep = selftest.run_selftest(
+                    "l2",
+                    live_smoke=True,
+                    smoke_runner="claude",
+                    record_incidents=False,
+                    which=fake_which,
+                    run_cmd=fake_run,
+                    sandbox_mode="shadow",
+                )
+                chk = next(c for c in rep.checks if c.id == "l2.live_smoke")
+                self.assertEqual(chk.status, "FAIL", chk)
+                self.assertEqual(chk.failure_domain, "quota_exhausted")
+                self.assertEqual(smoke_cmds, [])
+
+                # Admission and interactive launch on native `claude` also honor backoff for ANTHROPIC_MODEL.
+                rm = resources.ResourceManager(ledger)
+                with (
+                    mock.patch.object(resources.shutil, "which", return_value="/fake/bin/claude"),
+                    mock.patch.object(resources.ResourceManager, "_probe_cli", return_value=""),
+                ):
+                    self.assertFalse(rm.probe_runner_health("claude").is_usable())
+                with self.assertRaises(ValueError):
+                    v1_driver._interactive_runner_command(
+                        "claude", "go", hflow_home, str(hflow_home), ledger_db=db_path,
+                    )
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -2924,6 +2924,19 @@ def _annotate_live_smoke_result(
     )
 
 
+def _open_readonly_ledger() -> Ledger | None:
+    """Open the persistent ledger in strict read-only mode if it already exists on disk."""
+    from .contracts import default_ledger_path
+
+    db_path = default_ledger_path()
+    if not db_path.is_file():
+        return None
+    try:
+        return Ledger(db_path=db_path, read_only=True)
+    except Exception:
+        return None
+
+
 def _run_live_smoke(
     cli_metas: dict[str, dict[str, Any]],
     *,
@@ -2986,16 +2999,7 @@ def _run_live_smoke(
         )
 
     with tempfile.TemporaryDirectory(prefix="hflow-smoke-") as tmp_dir:
-        read_ledger: Ledger | None = ledger
-        if read_ledger is None:
-            from .contracts import default_ledger_path
-
-            db_path = default_ledger_path()
-            if db_path.is_file():
-                try:
-                    read_ledger = Ledger(db_path=db_path, read_only=True)
-                except Exception:
-                    read_ledger = None
+        read_ledger: Ledger | None = ledger if ledger is not None else _open_readonly_ledger()
         tmp_ledger = read_ledger or Ledger(db_path=Path(tmp_dir) / "smoke.db")
         write_ledger = ledger if (ledger is not None and record_incidents_flag) else None
         discovered_catalog = catalog
@@ -3684,11 +3688,11 @@ def _recommend_for_group(
     }
 
 
-def run_l3_audit(ledger: Ledger) -> tuple[list[CheckResult], list[dict[str, Any]]]:
+def run_l3_audit(ledger: Ledger | None) -> tuple[list[CheckResult], list[dict[str, Any]]]:
     """Analyze open local incidents and telemetry to produce actionable evolution recommendations."""
     started = time.monotonic()
-    open_incidents = ledger.list_incidents(status="open", limit=200)
-    all_incidents = ledger.list_incidents(status=None, limit=200)
+    open_incidents = ledger.list_incidents(status="open", limit=200) if ledger is not None else []
+    all_incidents = ledger.list_incidents(status=None, limit=200) if ledger is not None else []
 
     grouped: dict[tuple[str, str, str], list[dict[str, Any]]] = {}
     for inc in open_incidents:
@@ -4076,7 +4080,7 @@ def run_selftest(
             )
         )
     elif norm_tier == "l3":
-        active_ledger = ledger if ledger is not None else Ledger()
+        active_ledger = ledger if ledger is not None else (Ledger() if record_incidents else _open_readonly_ledger())
         l3_checks, recs = run_l3_audit(active_ledger)
         checks.extend(l3_checks)
         recommendations.extend(recs)
@@ -4104,7 +4108,8 @@ def run_selftest(
                     sandbox_mode=sandbox_mode,
                 )
             )
-            l3_checks, recs = run_l3_audit(active_ledger)
+            l3_ledger = active_ledger if active_ledger is not None else _open_readonly_ledger()
+            l3_checks, recs = run_l3_audit(l3_ledger)
             checks.extend(l3_checks)
             recommendations.extend(recs)
 
