@@ -21,6 +21,7 @@ ROOT = Path(__file__).resolve().parent.parent
 MODULES = (
     "__init__",
     "contracts",
+    "workspace_hydration",
     "model_stack",
     "repo_rules",
     "v1_driver",
