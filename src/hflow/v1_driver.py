@@ -1851,11 +1851,13 @@ def resolve_runner_model(stack, runner: str, *, unified_cursor: bool | None = No
         warning = str(getattr(resolved, "warning", "") or "").strip()
         raise ValueError(warning or f"No model available for '{raw}'")
     model_id = str(resolved.model_id or "").strip()
+    effective_id = str(resolved.effective_model or "").strip()
     if not model_id and (executor := stack.runner_executor(raw)) is not None:
         cli, _, rule = executor
         if _omp_slot_requires_model(cli, rule, slot):
-            warning = str(getattr(resolved, "warning", "") or "").strip()
-            raise ValueError(warning or f"No model available for OMP slot '{slot}'")
+            if not (getattr(resolved, "source", "") == "native" and effective_id):
+                warning = str(getattr(resolved, "warning", "") or "").strip()
+                raise ValueError(warning or f"No model available for OMP slot '{slot}'")
     return explicit_model.strip() if explicit else model_id
 
 
@@ -2283,6 +2285,10 @@ def _interactive_runner_command(
     cli, meta, rule = executor
     if not meta["enabled"]:
         raise ValueError(f"Executor {cli} disabled in config")
+    if extra_block := model_stack.extra_args_model_override_reason(
+        cli, meta.get("extra_args"), model_flag=str(meta.get("model_flag") or ""),
+    ):
+        raise ValueError(extra_block)
 
     binary = str(meta["bin"] or cli)
     prefix, explicit, model = runner.partition(":")
@@ -2305,6 +2311,7 @@ def _interactive_runner_command(
     resolved_family = ""
     resolved_quota_bucket = ""
     resolved_policy = ""
+    resolved_native_omp = False
     if not explicit and (has_model_flag or requires_omp_model):
         pinned = bool(slot_pin_model(stack, slot))
         has_exec_policy = bool(meta.get("disabled_models") or stack._global_exclude_patterns())
@@ -2333,7 +2340,8 @@ def _interactive_runner_command(
             effective_model = str(resolved_slot.effective_model or resolved_model).strip()
             resolved_family = str(resolved_slot.model_family or "").strip()
             resolved_quota_bucket = str(resolved_slot.quota_bucket or "").strip()
-            if not resolved_model and requires_omp_model:
+            resolved_native_omp = cli == "omp" and resolved_slot.source == "native" and bool(effective_model)
+            if not resolved_model and requires_omp_model and not resolved_native_omp:
                 warning = str(getattr(resolved_slot, "warning", "") or "").strip()
                 raise ValueError(warning or f"No model available for OMP slot '{slot}'")
             if governed or requires_omp_model:
@@ -2380,10 +2388,10 @@ def _interactive_runner_command(
                 raise ValueError(reason)
     if requires_omp_model:
         model = model.strip()
-        if not model:
-            raise ValueError(f"No model available for OMP slot '{slot}'")
         if not has_model_flag:
             raise ValueError(f"OMP slot '{slot}' requires a model flag")
+        if not model and not resolved_native_omp:
+            raise ValueError(f"No model available for OMP slot '{slot}'")
     argv_model = model.strip() if has_model_flag else ""
     if model.strip():
         if reason := runner_model_block_reason(stack, cli, model.strip()):
@@ -2394,7 +2402,7 @@ def _interactive_runner_command(
             raise ValueError(reason)
     backoff_model = (
         effective_slot_model(stack, cli, slot if not has_model_flag else runner, argv_model)
-        or (effective_model.strip() if has_model_flag else "")
+        or (effective_model.strip() if argv_model else "")
     )
     if backoff_model:
         backoff_ledger = _open_ledger_for_backoff(ledger_db)
@@ -2408,7 +2416,7 @@ def _interactive_runner_command(
                     raise ValueError(f"Model '{mkey}' is currently in backoff")
     if telemetry_out is not None:
         canon_cli = executor_manifest.canonical_cli_name(cli)
-        telem_model = backoff_model or (effective_model.strip() if has_model_flag else "")
+        telem_model = backoff_model or (effective_model.strip() if argv_model else "")
         if not telem_model and not explicit and cat_chk is not None:
             telem_entry = cat_chk.cli_entry(cli)
             if telem_entry is None or not telem_entry.snapshot_unconfirmed:
@@ -2461,10 +2469,10 @@ def _interactive_runner_command(
     model_flag = meta["model_flag"]
     if requires_omp_model:
         model = model.strip()
-        if not model:
-            raise ValueError(f"No model available for OMP slot '{slot}'")
         if not isinstance(model_flag, str) or not model_flag.strip():
             raise ValueError(f"OMP slot '{slot}' requires a model flag")
+        if not model and not resolved_native_omp:
+            raise ValueError(f"No model available for OMP slot '{slot}'")
     add_dir = ["--add-dir", str(batch_dir)] if meta["supports_add_dir"] else []
     prompt_args = [prompt]
     if cli == "cursor-agent":

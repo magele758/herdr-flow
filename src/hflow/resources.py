@@ -610,6 +610,12 @@ class ResourceManager:
         cli, meta, rule = executor
         if not meta["enabled"]:
             return None
+        if model_stack.extra_args_model_override_reason(
+            cli,
+            [*(meta.get("extra_args") or ()), *(meta.get("headless_args") or ())],
+            model_flag=str(meta.get("model_flag") or ""),
+        ):
+            return None
         if explicit and stack.disabled_model_reason(cli, model):
             return None
         provider_governed = _provider_governed_slot(runner_id, executor)
@@ -912,6 +918,13 @@ class ResourceManager:
             return self._store_failure(
                 runner_id, f"Executor {executor[0]} disabled in config", "local", "config", "blocked", 0,
             )
+        if executor is not None:
+            if extra_block := model_stack.extra_args_model_override_reason(
+                executor[0],
+                [*(executor[1].get("extra_args") or ()), *(executor[1].get("headless_args") or ())],
+                model_flag=str(executor[1].get("model_flag") or ""),
+            ):
+                return self._store_failure(runner_id, extra_block, "local", "config", "blocked", 0)
         if ":" in runner_id and executor is not None:
             disabled_reason = v1_driver.runner_model_block_reason(
                 stack, executor[0], runner_id.split(":", 1)[1],
@@ -1635,6 +1648,13 @@ class ResourceManager:
         executor = stack.runner_executor(runner_id)
         if executor is not None and not executor[1]["enabled"]:
             raise ValueError(f"Executor {executor[0]} disabled in config")
+        if executor is not None:
+            if extra_block := model_stack.extra_args_model_override_reason(
+                executor[0],
+                [*(executor[1].get("extra_args") or ()), *(executor[1].get("headless_args") or ())],
+                model_flag=str(executor[1].get("model_flag") or ""),
+            ):
+                raise ValueError(extra_block)
         if ":" in runner_id and executor is not None:
             disabled_reason = v1_driver.runner_model_block_reason(
                 stack, executor[0], runner_id.split(":", 1)[1],

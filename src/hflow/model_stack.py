@@ -2102,6 +2102,49 @@ def _read_claude_stats_cache_models(stats_path: Path) -> list[str]:
     return found
 
 
+def extra_args_model_override_reason(
+    cli: str,
+    args: Sequence[str] | None,
+    *,
+    model_flag: str = "",
+) -> str:
+    """Return a non-empty block reason when `extra_args`/`headless_args` tries to smuggle a model override."""
+    if not args:
+        return ""
+    canon_cli = _normalize_cli_name(cli)
+    flags: set[str] = {"--model"}
+    if canon_cli in ("codex", "omp", "grok", "claude", "cursor-agent"):
+        flags.add("-m")
+    mf = str(model_flag or "").strip()
+    if mf:
+        flags.add(mf)
+    tokens = [str(tok or "").strip() for tok in args]
+    for idx, tok in enumerate(tokens):
+        if not tok:
+            continue
+        if tok in flags or any(tok.startswith(f + "=") for f in flags):
+            return (
+                f"Executor '{canon_cli or cli}' extra_args/headless_args cannot specify model flag '{tok}'; "
+                "configure model_stack pins/slots instead"
+            )
+        if canon_cli == "codex":
+            if tok in ("-c", "--config") and idx + 1 < len(tokens):
+                val = tokens[idx + 1]
+                if re.match(r"^model\s*=", val, re.IGNORECASE):
+                    return (
+                        f"Executor 'codex' extra_args/headless_args cannot override 'model' via '{tok} {val}'; "
+                        "configure model_stack pins/slots instead"
+                    )
+            elif tok.startswith(("-c=", "--config=")):
+                val = tok.split("=", 1)[1].strip()
+                if re.match(r"^model\s*=", val, re.IGNORECASE):
+                    return (
+                        f"Executor 'codex' extra_args/headless_args cannot override 'model' via '{tok}'; "
+                        "configure model_stack pins/slots instead"
+                    )
+    return ""
+
+
 def _entry_default_came_from_live_config(
     entry: CliCatalogEntry | None,
     cli: str,
@@ -4012,8 +4055,12 @@ class ModelStack:
         if default_fam.strip().lower() == "any":
             default_fam = "unknown"
 
-        blocked_reason = ""
-        if explicit_model:
+        blocked_reason = extra_args_model_override_reason(
+            cli,
+            [*(exec_meta.get("extra_args") or ()), *(exec_meta.get("headless_args") or ())],
+            model_flag=str(exec_meta.get("model_flag") or ""),
+        )
+        if not blocked_reason and explicit_model:
             if cli == "cursor-agent" and is_banned_cursor_model(explicit_model):
                 blocked_reason = f"Cursor model '{explicit_model}' matches blocked auto/composer policy"
             elif disabled_explicit := self.disabled_model_reason(cli, explicit_model):
@@ -4104,6 +4151,27 @@ class ModelStack:
 
         catalog = self.catalog(refresh=refresh)
         cli_models = catalog.models_for(cli) if catalog is not None else []
+        if executor is not None and (
+            extra_block := extra_args_model_override_reason(
+                cli,
+                [*(meta.get("extra_args") or ()), *(meta.get("headless_args") or ())],
+                model_flag=str(meta.get("model_flag") or ""),
+            )
+        ):
+            return ResolvedSlot(
+                slot=raw_spec.strip(),
+                cli=cli,
+                tier=tier,
+                model_id="",
+                effective_model="",
+                model_family="unknown" if rule_fam == "any" else str(meta.get("default_family") or "unknown"),
+                quota_bucket=self._quota_bucket(cli, "", slot_rule=rule, executor_meta=meta, catalog=catalog),
+                source="unavailable",
+                score=0.0,
+                pinned=False,
+                warning=extra_block,
+                candidates_considered=len(cli_models),
+            )
         if executor is not None and not str(meta.get("model_flag") or "").strip():
             if cli == "omp" and rule is not None and (rule.slot not in DEFAULT_SLOT_RULES or _has_provider_policy(rule)):
                 return ResolvedSlot(
@@ -4253,6 +4321,25 @@ class ModelStack:
             else rule.family.strip().lower()
         )
         exec_meta = self.executors().get(rule.cli) or {}
+        if extra_block := extra_args_model_override_reason(
+            rule.cli,
+            [*(exec_meta.get("extra_args") or ()), *(exec_meta.get("headless_args") or ())],
+            model_flag=str(exec_meta.get("model_flag") or ""),
+        ):
+            return ResolvedSlot(
+                slot=canon,
+                cli=rule.cli,
+                tier=rule.tier,
+                model_id="",
+                effective_model="",
+                model_family=rule_concrete_family,
+                quota_bucket=quota_for(""),
+                source="unavailable",
+                score=0.0,
+                pinned=False,
+                warning=extra_block,
+                candidates_considered=len(cli_models),
+            )
         has_model_flag = bool(str(exec_meta.get("model_flag") or "").strip())
         if not has_model_flag:
             if rule.cli == "omp" and (canon not in DEFAULT_SLOT_RULES or _has_provider_policy(rule)):
