@@ -23,6 +23,8 @@ import time
 if not __package__:  # Support invoking the legacy driver as a script.
     sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from hflow import contracts, model_stack
+from hflow.workspace_hydration import hydrate_workspace, resolve_hydration_policy
+
 
 def _default_extra_path() -> list[str]:
     home = Path.home()
@@ -1478,14 +1480,19 @@ def sync_dirty_into_worktree(repo_root: str, wt_dir: Path) -> None:
                 shutil.copy2(src, dst)
 
 
-def symlink_node_modules_if_ignored(repo_root: str, wt_dir: Path) -> None:
-    src = Path(repo_root) / "node_modules"
-    dst = wt_dir / "node_modules"
-    if not src.is_dir() or dst.exists():
-        return
-    chk = run_cmd(["git", "check-ignore", "-q", "node_modules"], cwd=repo_root)
-    if chk.returncode == 0:
-        dst.symlink_to(src)
+def symlink_node_modules_if_ignored(
+    repo_root: str,
+    wt_dir: Path,
+    *,
+    source_dir: str | Path | None = None,
+    hydration_mode: str | None = None,
+) -> None:
+    hydrate_workspace(
+        source_dir or repo_root,
+        wt_dir,
+        repo_root=repo_root,
+        policy=resolve_hydration_policy(repo_root, mode=hydration_mode),
+    )
 
 
 _CLAUDE_TRUST_LOCK = threading.Lock()

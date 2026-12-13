@@ -192,7 +192,7 @@ Pipe
 
 - 子任务声明 `depends_on`、`allowed_paths`、`runner_hint`、`required_checks` 与 `priority`。调度按批次推进：每波按并发配额放行就绪任务，本批结束后再重新评估下游依赖。
 - 单机默认 **16** 路并发分片，可通过 `HFLOW_MAX_CONCURRENT_JOBS`、`default_max_concurrent` 或按主机 `machine_concurrency` 调整，单机钳制在 **1–32**；配合 Fleet `--host auto` 与 `worktree` 时，自动累加所有在线主机的剩余槽位。
-- **隔离语义差异**：`worktree` 模式下各分片隔离施工，只有验收通过的分片才会并入集成工作树；`shared` 模式在校验并行写路径互斥后直接写入集成工作区（并在分片自检前对整棵脏树打快照，不会自动回滚失败分片的改动）。
+- **隔离语义差异**：`worktree` 模式下各分片隔离施工，只有验收通过的分片才会并入集成工作树；`shared` 模式在校验并行写路径互斥后直接写入集成工作区（并在分片自检前对整棵脏树打快照，不会自动回滚失败分片的改动）。隔离 worktree 与分片验收克隆会用写时复制水合被 git 忽略的依赖（含 monorepo `node_modules`）和编译产物（`dist/`、`build/`、`out/`、`.next/`、`*.tsbuildinfo`）：macOS 为 APFS clonefile，Linux 为 reflink。没有写时复制的文件系统上，依赖回退为符号链接，产物回退为有界复制。水合路径保持被忽略，因此后续写入留在工作区且 `git status` 干净。用 `HFLOW_WORKSPACE_HYDRATION=auto|cow|symlink|copy|off` 或可选的 `.hflow/hydrate.json` 控制。
 - 启用 `qaPolicy.enableAutoEscalation`（默认 `true`）时，失败分片会用同一 Runner 携带错误反馈重试一次；若重试再次命中**相同错误指纹**，则发出 `escalation.triggered`（`next_mode=pair`），由外层主控只对这一片局部变阵。
 
 </details>
@@ -415,8 +415,9 @@ hflow ui-verify --repo . --video ./artifacts/trial.webm --context "排查主按�
 ### 无守护进程 SSH + tmux 集群、OPC OS 与单文件分发
 
 - **多机 SSH + tmux Fleet**：`hflow nodes` 并发探测本机与 `~/.ssh/config` 主机（支持 `ssh_skip_patterns` 过滤）。用 `--host auto|local|<alias>` 放置任务，用 `machine_concurrency` 设每机上限，可选配置 SSH 裸仓 Git Hub（`git_hub_host` / `git_hub_base`），用 `hflow sync-nodes`（或 `make release` / `auto_sync_nodes`）同步已验证单文件至远端节点；`sync_skip_patterns` 过滤默认同步目标，而显式 `--hosts` 与配置的 `auto_sync_hosts` 会绕过 `sync_skip_patterns`。
+- **远端 CoW 缓存**：Linux SSH worktree 检出成功后，若 `~/.hflow-worktrees/<slug>/.warm-cache` 存在，会尽力用 `cp -a --reflink=always` 水合其中被 git 忽略的顶层及下一层 `node_modules`、`dist`、`build`、`out`。文件系统不支持 reflink 时，依赖回退为符号链接，构建产物做有界复制或干净跳过。水合不向 stdout 输出，也不导致 worktree 创建失败。`HFLOW_WORKSPACE_HYDRATION=off` 关闭该行为。
 - **OPC OS 与 v1 兼容**：`--json-events` 输出 NDJSON 生命周期事件流；全面兼容 v2 `ExecutionSpec`（`repoPath`、`verifyCommand`、`qaPolicy`、`closeoutPolicy`）与 v1 `spawn` 批次。
-- **零依赖单文件分发**：刻意**不是** `pip install` 包。[`scripts/build.py`](scripts/build.py) 将全部 **27 个纯标准库模块** 打进单个自包含可执行文件（`dist/hflow` → `~/.local/bin/hflow`，约 1.5 MB），内嵌 SHA-256 构建清单（`hflow --build-info`），原子替换并留存 `hflow.prev` 备份，同步 Skill/规则并安装 Herdr Mod（本机检测到 `herdr-app` 时自动执行 `herdr-app check` 校验）。
+- **零依赖单文件分发**：刻意**不是** `pip install` 包。[`scripts/build.py`](scripts/build.py) 将全部 **28 个纯标准库模块** 打进单个自包含可执行文件（`dist/hflow` → `~/.local/bin/hflow`，约 1.5 MB），内嵌 SHA-256 构建清单（`hflow --build-info`），原子替换并留存 `hflow.prev` 备份，同步 Skill/规则并安装 Herdr Mod（本机检测到 `herdr-app` 时自动执行 `herdr-app check` 校验）。
 
 <a id="quick-start"></a>
 
@@ -568,6 +569,7 @@ hflow ui --run "$RUN_ID"
 | `HFLOW_MAX_CONCURRENT_JOBS` | 默认单机并发上限（默认 `16`，钳制在 `1–32`） |
 | `HFLOW_VIZ` | 设为 `0`（`false`/`off`/`no`）关闭自动图谱发布与 Herdr 后台开页 |
 | `HFLOW_GIT_HUB_HOST` / `HFLOW_GIT_HUB_BASE` | 多机集群可选 SSH 裸仓 Git Hub（未设时按需回退 `origin`） |
+| `HFLOW_WORKSPACE_HYDRATION` | `auto`（默认）、`cow`、`symlink`、`copy` 或 `off`。`auto` 把被忽略的依赖和构建产物以写时复制水合进隔离 worktree 与验收克隆；非 CoW 文件系统上依赖用符号链接、产物做有界复制。`off` 关闭水合。可选 `.hflow/hydrate.json` 提供仓库默认（包含、排除与回退上限）；本变量覆盖文件中的模式 |
 | `HFLOW_UI_VERIFY` | 覆盖 `ui_verify.mode`（`off`、`auto` 或 `always`） |
 | `HFLOW_UI_VERIFY_REVIEWER` / `HFLOW_UI_VERIFY_MODEL` / `HFLOW_UI_VERIFY_EFFORT` | 覆盖 UI-verify 多模态审查者、模型或推理档 |
 | `HFLOW_PLAYWRIGHT_NODE_MODULES` | 内置 Playwright 录屏的额外 Node 模块搜索路径 |

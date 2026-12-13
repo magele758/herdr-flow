@@ -40,7 +40,7 @@ description: >-
 3. **一行同步用户**：波次切换时向用户输出一行「本波结论 → 下波队形 + 理由｜Runner｜隔离/只读｜验收命令」（缺验收口径、异族降级或高风险合入时先确认）。
 4. **终波按交付档位收尾**：全量验测与必要盲审通过后，先 Review 差异和写边界，再跑硬验收及 `hflow rules check --repo <path> --stage closeout|release`。Release Judge 档位为 `judge` / `strict`（`hflow config set-delivery` 或 `--delivery`）时运行 `hflow deliver --run "$R"`，由异构高档 Release Judge 评估门禁并按仓库交付标准直接落地（PR + CI 自动合入 / 分支推送 / 仓库 ship 步骤），不要把成果只留在本地。仅 `manual` 或 `needs_human`（硬门禁失败需豁免、产品取舍含糊、破坏性或生产动作、耦合的脏 WIP、Judge 分歧或低置信）才暂停：输出终端升级报告并发送 Plannotator Inbox escalation 决策卡，然后 `hflow deliver --run "$R" --approve` 或 `--resume`；只看计划用 `hflow deliver --run "$R" --plan`。没有专属 `delivery` 规则包时按默认上限（例如 `pr_auto_merge`）执行，并请用户确认后用 `hflow rules init-delivery` 保存落地标准。
 
-写范围不重叠才用 `shared`，重叠写入或同题赛马用 `worktree`；审计用冻结快照只读。简报必须给出输入、允许路径、验收命令和完成证据。
+写范围不重叠才用 `shared`，重叠写入或同题赛马用 `worktree`；审计用冻结快照只读。隔离 worktree 与分片验收克隆会自动水合被 git 忽略的依赖和编译产物（见第 7 节）；`HFLOW_WORKSPACE_HYDRATION=off` 可关闭。简报必须给出输入、允许路径、验收命令和完成证据。
 
 ## 2. 统一三层底座与 Worker 权限
 
@@ -203,5 +203,6 @@ hflow fix --batch "$B" --wait -j api ./fix-api.md
 
 - **探测与放置**：主控用 `hflow nodes` 查看本机及纳管 SSH 节点的在线状态、负载和 Runner，用 `hflow run --spec-file job.json --host auto` 选健康节点；也可显式传 `--host local` 或已纳管的 SSH 别名。本机用 Herdr，远端用 SSH + tmux。只向用户授权的主机派发。
 - **分支交换**：可通过 `HFLOW_GIT_HUB_HOST` / `HFLOW_GIT_HUB_BASE`（或 `~/.herdr/hflow/config.json`）配置集中式裸仓 Git Hub。未配置或 Hub 不可达时，仅在该操作支持且用户允许的情况下回退 `origin`，核对要同步的分支与 SHA。任何向远端推送都使用已获授权的目标。
+- **工作区 CoW 水合**：隔离 worktree 与分片验收克隆会自动水合 git 忽略的依赖（含 monorepo `node_modules`）和编译产物（`dist/`、`build/`、`out/`、`.next/`、`*.tsbuildinfo`）。macOS 用 APFS clonefile，Linux 用 reflink；没有写时复制的文件系统上，依赖回退为符号链接，产物回退为有界复制。水合结果保持被忽略，因此 `git status` 干净，后续写入留在隔离工作区。`HFLOW_WORKSPACE_HYDRATION=auto|cow|symlink|copy|off`（默认 `auto`）选择策略；仓库可选 `.hflow/hydrate.json` 调整包含范围与回退上限，环境变量覆盖文件中的模式。远端 Linux 节点若存在 `~/.hflow-worktrees/<slug>/.warm-cache`，会在检出成功后尽力 reflink 顶层及下一层的 `node_modules`、`dist`、`build`、`out`（失败则按同样规则回退），且不得影响 worktree 创建。
 - **独立发布**：本仓库是代码与文档的发布源。用仓库当前的构建入口运行测试、打包并原子安装单文件 `~/.local/bin/hflow`，同步 Skill（含 `~/.agents/skills/herdr-flow/SKILL.md` 及已存在的 `~/.gemini/skills/herdr-flow/SKILL.md`）、规则与 Herdr Mod；当 `~/.herdr/hflow/config.json` 配置 `"auto_sync_nodes": true`（或显式传 `--sync-nodes` / 跑 `make release`）时，`scripts/build.py --install --verify` 在本地校验通过后自动执行 `hflow sync-nodes` 同步所有在线纳管节点（离线节点仅记录清单、不阻断本机安装，可用 `--no-sync-nodes` 跳过）。
 - **OPC OS**：与终端共享 `ExecutionSpec` 及事件协议。支持该接口的构建用 `hflow run --spec-file job.json --json-events`，消费者按 NDJSON 逐行解析并记录终态及退出码。v3 扩展可选，保留 v2 字段读取兼容（如 `repoPath`、`verifyCommand`、`qaPolicy`、`closeoutPolicy`）。迁移旧 spec 前审查其自动合并策略；落地遵循 Release Judge 档位（`manual` 停在确认，`judge` / `strict` 由 `hflow deliver` 落到仓库标准）。
