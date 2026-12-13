@@ -1882,6 +1882,119 @@ class HerdrAppModProbeTests(unittest.TestCase):
                         "claude", "go", hflow_home, str(hflow_home), ledger_db=db_path,
                     )
 
+    def test_native_slot_cached_local_health_and_remote_fleet_backoff(self) -> None:
+        from hflow import model_stack
+        from hflow.contracts import FleetNode
+
+        with TemporaryDirectory() as tmp, _isolated_cli_home():
+            root = Path(tmp)
+            hflow_home = root / "hflow-home"
+            hflow_home.mkdir()
+            db_path = hflow_home / "ledger.db"
+            ledger = Ledger(db_path=db_path)
+            local_node = FleetNode("local", "local", is_local=True, online=True, available_clis=["claude"])
+            remote_opus = FleetNode("gpu-1", "gpu-1", is_local=False, online=True, available_clis=["claude"])
+            remote_ok = FleetNode("gpu-2", "gpu-2", is_local=False, online=True, available_clis=["claude"])
+
+            # 1) Pre-warm healthy local cache for native `claude`, then record model-scoped backoff
+            #    (tested with both ANTHROPIC_MODEL env var AND catalog default_model).
+            with (
+                mock.patch.dict(os.environ, {"HFLOW_HOME": str(hflow_home), "ANTHROPIC_MODEL": "claude-sonnet-4-6"}, clear=False),
+                mock.patch.object(resources.shutil, "which", return_value="/fake/bin/claude"),
+                mock.patch.object(resources.ResourceManager, "_probe_cli", return_value=""),
+            ):
+                rm = resources.ResourceManager(ledger)
+                self.assertTrue(rm.probe_runner_health("claude").is_usable())
+                claude_prof = rm._profile("claude")
+                assert claude_prof is not None
+                self.assertEqual([n.id for n in rm.usable_fleet_nodes(claude_prof, [local_node])], ["local"])
+
+                ledger.upsert_runner_health(
+                    RunnerHealth(
+                        runner_id="claude:claude-sonnet-4-6",
+                        host_id="local",
+                        status="blocked",
+                        failure_domain="quota_exhausted",
+                        reason="local sonnet quota exhausted",
+                        checked_at=time.time(),
+                        retry_after=time.time() + 1800.0,
+                    )
+                )
+                # Cached healthy `claude` row must NOT bypass model-scoped backoff in probe or usable_fleet_nodes.
+                self.assertFalse(rm.probe_runner_health("claude").is_usable())
+                self.assertEqual(rm.usable_fleet_nodes(claude_prof, [local_node]), [])
+
+            # Same check via catalog default_model (no ANTHROPIC_MODEL env var).
+            cat = model_stack.CatalogSnapshot(
+                clis={
+                    "claude": model_stack.CliCatalogEntry(
+                        binary="claude",
+                        ok=True,
+                        default_model="claude-sonnet-4-6",
+                        models=[
+                            model_stack.DiscoveredModel(
+                                cli="claude", model_id="claude-sonnet-4-6", family="claude", source="claude",
+                            ),
+                        ],
+                    )
+                }
+            )
+            with (
+                mock.patch.dict(os.environ, {"HFLOW_HOME": str(hflow_home), "ANTHROPIC_MODEL": ""}, clear=False),
+                mock.patch.object(resources.shutil, "which", return_value="/fake/bin/claude"),
+                mock.patch.object(resources.ResourceManager, "_probe_cli", return_value=""),
+            ):
+                model_stack.save_catalog(cat)
+                rm_cat = resources.ResourceManager(ledger)
+                claude_prof_cat = rm_cat._profile("claude")
+                assert claude_prof_cat is not None
+                self.assertFalse(rm_cat.probe_runner_health("claude").is_usable())
+                self.assertEqual(rm_cat.usable_fleet_nodes(claude_prof_cat, [local_node]), [])
+
+            # 2) SSH Fleet: coordinator defaults to Sonnet (healthy locally), remote `gpu-1` has active Opus backoff.
+            #    Native `claude` (omits --model) must reject `gpu-1` in usable_fleet_nodes AND build_headless_cmd,
+            #    while healthy `gpu-2`, `local`, and explicit `claude:claude-sonnet-4-6` on `gpu-1` remain usable.
+            fleet_ledger = Ledger(db_path=root / "fleet.db")
+            fleet_ledger.upsert_runner_health(
+                RunnerHealth(
+                    runner_id="claude:claude-opus-4-6",
+                    host_id="gpu-1",
+                    status="blocked",
+                    failure_domain="quota_exhausted",
+                    reason="remote opus quota exhausted",
+                    checked_at=time.time(),
+                    retry_after=time.time() + 1800.0,
+                )
+            )
+            with (
+                mock.patch.dict(os.environ, {"HFLOW_HOME": str(hflow_home), "ANTHROPIC_MODEL": "claude-sonnet-4-6"}, clear=False),
+                mock.patch.object(resources.shutil, "which", return_value="/fake/bin/claude"),
+                mock.patch.object(resources.ResourceManager, "_probe_cli", return_value=""),
+            ):
+                frm = resources.ResourceManager(fleet_ledger)
+                native_prof = frm._profile("claude")
+                explicit_prof = frm._profile("claude:claude-sonnet-4-6")
+                assert native_prof is not None and explicit_prof is not None
+                self.assertEqual(
+                    [n.id for n in frm.usable_fleet_nodes(native_prof, [local_node, remote_opus, remote_ok])],
+                    ["local", "gpu-2"],
+                )
+                with self.assertRaises(ValueError):
+                    frm.build_headless_cmd("claude", "go", host_ids=("gpu-1",))
+                # Healthy remote `gpu-2` builds native command without falsely stamping coordinator's local model into telemetry.
+                remote_telem: dict[str, str] = {}
+                ok_cmd = frm.build_headless_cmd("claude", "go", host_ids=("gpu-2",), telemetry_out=remote_telem)
+                self.assertNotIn("--model", ok_cmd)
+                self.assertEqual(remote_telem.get("model_id"), "")
+                # Explicit `--model claude-sonnet-4-6` on `gpu-1` is NOT blocked by `claude:claude-opus-4-6`.
+                self.assertEqual(
+                    [n.id for n in frm.usable_fleet_nodes(explicit_prof, [remote_opus])],
+                    ["gpu-1"],
+                )
+                exp_cmd = frm.build_headless_cmd("claude:claude-sonnet-4-6", "go", host_ids=("gpu-1",))
+                self.assertIn("--model", exp_cmd)
+                self.assertIn("claude-sonnet-4-6", exp_cmd)
+
 
 if __name__ == "__main__":
     unittest.main()

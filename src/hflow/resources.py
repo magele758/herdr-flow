@@ -912,6 +912,30 @@ class ResourceManager:
                 if not force and scoped_cached is not None and scoped_cached.failure_domain != "config":
                     if v1_driver.is_health_in_active_backoff(scoped_cached, now=now):
                         return scoped_cached
+        if not force and not (is_canary or has_pin) and ":" not in runner_id and executor is not None:
+            has_local_model_backoff = False
+            try:
+                prefix = f"{executor[0].lower()}:"
+                has_local_model_backoff = any(
+                    str(h.runner_id or "").strip().lower().startswith(prefix)
+                    and h.failure_domain != "config"
+                    and v1_driver.is_health_in_active_backoff(h, now=now)
+                    for h in self.ledger.list_runner_health(host_id="local")
+                )
+            except Exception:
+                has_local_model_backoff = True
+            if has_local_model_backoff:
+                if profile is None:
+                    profile = self._configured_profile(runner_id, stack, executor)
+                probe_model = v1_driver.effective_slot_model(
+                    stack, executor[0], runner_id, profile.model_id if profile is not None else "",
+                )
+                if probe_model:
+                    for scoped_key in v1_driver.model_backoff_keys(stack, executor[0], probe_model):
+                        scoped_cached = self.ledger.get_runner_health(scoped_key)
+                        if scoped_cached is not None and scoped_cached.failure_domain != "config":
+                            if v1_driver.is_health_in_active_backoff(scoped_cached, now=now):
+                                return scoped_cached
         cached = self.ledger.get_runner_health(runner_id)
         if not force and cached is not None and cached.failure_domain != "config":
             if cached.retry_after > now:
@@ -922,20 +946,6 @@ class ResourceManager:
 
         if profile is None:
             profile = self._configured_profile(runner_id, stack, executor)
-        if (
-            not force
-            and not (is_canary or has_pin)
-            and ":" not in runner_id
-            and executor is not None
-            and profile is not None
-        ):
-            probe_model = v1_driver.effective_slot_model(stack, executor[0], runner_id, profile.model_id)
-            if probe_model:
-                for scoped_key in v1_driver.model_backoff_keys(stack, executor[0], probe_model):
-                    scoped_cached = self.ledger.get_runner_health(scoped_key)
-                    if scoped_cached is not None and scoped_cached.failure_domain != "config":
-                        if v1_driver.is_health_in_active_backoff(scoped_cached, now=now):
-                            return scoped_cached
         if profile is None and executor is not None and executor[0] == "grok":
             return self._store_failure(
                 runner_id,
@@ -1127,6 +1137,37 @@ class ResourceManager:
             return self._probe_runner_health(profile.id, force=False, profile=profile)
         return self.probe_runner_health(profile.id)
 
+    def _remote_native_cli_backoff(
+        self,
+        cli: str,
+        host_ids: Sequence[str],
+        *,
+        now: float | None = None,
+    ) -> RunnerHealth | None:
+        """Return any active ``cli:*`` model backoff on remote host(s) when ``--model`` is omitted.
+
+        Because SSH launches for native slots omit ``--model`` and let the remote CLI
+        select its own default model, the coordinator must not assume the remote host
+        shares the coordinator's local default model.
+        """
+        prefix = f"{cli.lower()}:"
+        check_now = time.time() if now is None else float(now)
+        for hk in host_ids:
+            if not hk or hk == "local":
+                continue
+            try:
+                rows = self.ledger.list_runner_health(host_id=hk)
+            except Exception:
+                continue
+            for health in rows:
+                if (
+                    str(health.runner_id or "").strip().lower().startswith(prefix)
+                    and health.failure_domain != "config"
+                    and v1_driver.is_health_in_active_backoff(health, now=check_now)
+                ):
+                    return health
+        return None
+
     def usable_fleet_nodes(self, profile: RunnerProfile, fleet_nodes: list[FleetNode]) -> list[FleetNode]:
         if profile.id == "mock":
             return [node for node in fleet_nodes if node.online and node.is_local]
@@ -1173,14 +1214,9 @@ class ResourceManager:
                     for nkey in node_keys
                 ):
                     continue
-            elif scoped_key or executor is not None:
-                eff_node_model = (
-                    v1_driver.effective_slot_model(stack, executor[0], profile.id, profile.model_id)
-                    if executor is not None
-                    else ""
-                )
+            elif scoped_key or (executor is not None and profile.model_id):
                 check_keys = list(dict.fromkeys([
-                    *(v1_driver.model_backoff_keys(stack, executor[0], eff_node_model) if executor is not None and eff_node_model else []),
+                    *(v1_driver.model_backoff_keys(stack, executor[0], profile.model_id) if executor is not None and profile.model_id else []),
                     *([scoped_key] if scoped_key else []),
                 ]))
                 for host_key in host_keys:
@@ -1193,6 +1229,9 @@ class ResourceManager:
                     if not node_ok:
                         break
                 if not node_ok:
+                    continue
+            elif executor is not None and not profile.model_id:
+                if self._remote_native_cli_backoff(executor[0], host_keys, now=now) is not None:
                     continue
             usable.append(node)
         return usable
@@ -1506,20 +1545,37 @@ class ResourceManager:
             raise ValueError(f"Unknown runner: {runner}")
         if readonly and not profile.supports_readonly:
             raise ValueError(f"Runner does not support read-only execution: {runner}")
-        effective_model = (
-            v1_driver.effective_slot_model(stack, executor[0], runner_id, profile.model_id)
-            if (profile.id != "mock" and executor is not None)
-            else (profile.model_id or "").strip()
+        local_hosts = tuple(h for h in check_hosts if h == "local")
+        remote_hosts = tuple(h for h in check_hosts if h != "local")
+        explicit_profile_model = (profile.model_id or "").strip()
+        local_effective_model = (
+            v1_driver.effective_slot_model(stack, executor[0], runner_id, explicit_profile_model)
+            if (profile.id != "mock" and executor is not None and (explicit_profile_model or local_hosts))
+            else explicit_profile_model
         )
-        if profile.id != "mock" and executor is not None and effective_model:
-            for hk in check_hosts:
-                for mkey in v1_driver.model_backoff_keys(stack, executor[0], effective_model):
-                    try:
-                        model_health = self.ledger.get_runner_health(mkey, host_id=hk)
-                    except Exception:
-                        model_health = None
-                    if v1_driver.is_health_in_active_backoff(model_health):
-                        raise ValueError(f"Model '{mkey}' is currently in backoff")
+        if profile.id != "mock" and executor is not None:
+            if explicit_profile_model:
+                for hk in check_hosts:
+                    for mkey in v1_driver.model_backoff_keys(stack, executor[0], explicit_profile_model):
+                        try:
+                            model_health = self.ledger.get_runner_health(mkey, host_id=hk)
+                        except Exception:
+                            model_health = None
+                        if v1_driver.is_health_in_active_backoff(model_health):
+                            raise ValueError(f"Model '{mkey}' is currently in backoff")
+            else:
+                if local_hosts and local_effective_model:
+                    for mkey in v1_driver.model_backoff_keys(stack, executor[0], local_effective_model):
+                        try:
+                            model_health = self.ledger.get_runner_health(mkey, host_id="local")
+                        except Exception:
+                            model_health = None
+                        if v1_driver.is_health_in_active_backoff(model_health):
+                            raise ValueError(f"Model '{mkey}' is currently in backoff")
+                if remote_hosts:
+                    remote_backoff = self._remote_native_cli_backoff(executor[0], remote_hosts)
+                    if remote_backoff is not None:
+                        raise ValueError(f"Model '{remote_backoff.runner_id}' is currently in backoff")
         if profile.id == "mock":
             if telemetry_out is not None:
                 telemetry_out.update({
@@ -1536,7 +1592,7 @@ class ResourceManager:
         cli, meta, rule = executor
         if telemetry_out is not None:
             canon_cli = executor_manifest.canonical_cli_name(cli)
-            telem_model = effective_model
+            telem_model = explicit_profile_model or (local_effective_model if local_hosts else "")
             telem_family = profile.model_family or (
                 model_stack.detect_model_family(telem_model) if telem_model else "unknown"
             )
