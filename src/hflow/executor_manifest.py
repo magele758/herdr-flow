@@ -576,6 +576,73 @@ def _check_update_tokens(tokens: Sequence[str], field: str, errors: list[str]) -
             errors.append(f"Forbidden update token {token!r} in {field}")
 
 
+def argv_model_override_reason(
+    cli: str,
+    args: Sequence[str] | None,
+    *,
+    model_flag: str = "",
+    field_label: str = "extra_args/headless_args",
+) -> str:
+    """Return a non-empty block reason when argv tries to smuggle a model override."""
+    if not args:
+        return ""
+    canon_cli = canonical_cli_name(cli)
+    flags: set[str] = {"--model"}
+    if canon_cli in ("codex", "omp", "grok", "claude", "cursor-agent"):
+        flags.add("-m")
+    mf = str(model_flag or "").strip()
+    if mf:
+        flags.add(mf)
+        mf_name = mf.rstrip("=").strip()
+        if mf_name:
+            flags.add(mf_name)
+    short_flags = {
+        f for f in flags
+        if len(f) == 2 and f.startswith("-") and not f.startswith("--") and f[1].isalnum()
+    }
+    tokens = [str(tok or "").strip() for tok in args]
+    for idx, tok in enumerate(tokens):
+        if not tok:
+            continue
+        if (
+            tok in flags
+            or any(tok.startswith(f + "=") for f in flags)
+            or any(tok.startswith(sf) and len(tok) > 2 for sf in short_flags)
+        ):
+            return (
+                f"Executor '{canon_cli or cli}' {field_label} cannot specify model flag '{tok}'; "
+                "configure model_stack pins/slots instead"
+            )
+        if canon_cli == "codex":
+            if tok in ("-c", "--config"):
+                if idx + 1 >= len(tokens):
+                    return (
+                        f"Executor 'codex' {field_label} cannot end with dangling '{tok}' without a value; "
+                        "configure model_stack pins/slots instead"
+                    )
+                val = tokens[idx + 1]
+                if re.match(r"""^['"]?model['"]?\s*=""", val, re.IGNORECASE):
+                    return (
+                        f"Executor 'codex' {field_label} cannot override 'model' via '{tok} {val}'; "
+                        "configure model_stack pins/slots instead"
+                    )
+            elif tok.startswith(("-c=", "--config=")):
+                val = tok.split("=", 1)[1].strip()
+                if re.match(r"""^['"]?model['"]?\s*=""", val, re.IGNORECASE):
+                    return (
+                        f"Executor 'codex' {field_label} cannot override 'model' via '{tok}'; "
+                        "configure model_stack pins/slots instead"
+                    )
+            elif tok.startswith("-c") and len(tok) > 2:
+                val = tok[2:].lstrip("=").strip()
+                if re.match(r"""^['"]?model['"]?\s*=""", val, re.IGNORECASE):
+                    return (
+                        f"Executor 'codex' {field_label} cannot override 'model' via '{tok}'; "
+                        "configure model_stack pins/slots instead"
+                    )
+    return ""
+
+
 def _is_safe_l2_probe_token(token: str) -> bool:
     if not isinstance(token, str) or not token or token != token.strip() or "\x00" in token:
         return False
@@ -728,9 +795,17 @@ def validate_manifest_dict(data: Mapping[str, Any]) -> list[str]:
             _check_update_tokens(tokens, field, errors)
             _check_safe_probe_argv(tokens, field, errors)
     argv = _object_field(data, "argv", errors)
+    raw_model_flag = argv.get("model_flag", "")
+    model_flag_str = raw_model_flag if isinstance(raw_model_flag, str) and "\x00" not in raw_model_flag else ""
+    cli_name = cli if isinstance(cli, str) else ""
     for mode in ("interactive", "headless", "readonly"):
         field = f"argv.{mode}"
-        _check_update_tokens(_string_list(argv.get(mode, []), field, errors), field, errors)
+        tokens = _string_list(argv.get(mode, []), field, errors)
+        _check_update_tokens(tokens, field, errors)
+        if override_err := argv_model_override_reason(
+            cli_name, tokens, model_flag=model_flag_str, field_label=field,
+        ):
+            errors.append(override_err)
     for key in ("model_flag", "effort_flag"):
         flag = argv.get(key, "")
         if not isinstance(flag, str) or "\x00" in flag:

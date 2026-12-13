@@ -29,6 +29,7 @@ except ModuleNotFoundError:  # Python 3.10 fallback
     tomllib = None  # type: ignore[assignment]
 
 from .contracts import RunnerTelemetryStats, hflow_home, load_user_config, utc_now_iso
+from . import executor_manifest
 from .executor_manifest import (
     BUILTIN_EXECUTOR_MANIFESTS,
     canonical_cli_name,
@@ -2109,39 +2110,38 @@ def extra_args_model_override_reason(
     model_flag: str = "",
 ) -> str:
     """Return a non-empty block reason when `extra_args`/`headless_args` tries to smuggle a model override."""
-    if not args:
-        return ""
-    canon_cli = _normalize_cli_name(cli)
-    flags: set[str] = {"--model"}
-    if canon_cli in ("codex", "omp", "grok", "claude", "cursor-agent"):
-        flags.add("-m")
-    mf = str(model_flag or "").strip()
-    if mf:
-        flags.add(mf)
-    tokens = [str(tok or "").strip() for tok in args]
-    for idx, tok in enumerate(tokens):
-        if not tok:
-            continue
-        if tok in flags or any(tok.startswith(f + "=") for f in flags):
-            return (
-                f"Executor '{canon_cli or cli}' extra_args/headless_args cannot specify model flag '{tok}'; "
-                "configure model_stack pins/slots instead"
-            )
-        if canon_cli == "codex":
-            if tok in ("-c", "--config") and idx + 1 < len(tokens):
-                val = tokens[idx + 1]
-                if re.match(r"^model\s*=", val, re.IGNORECASE):
-                    return (
-                        f"Executor 'codex' extra_args/headless_args cannot override 'model' via '{tok} {val}'; "
-                        "configure model_stack pins/slots instead"
-                    )
-            elif tok.startswith(("-c=", "--config=")):
-                val = tok.split("=", 1)[1].strip()
-                if re.match(r"^model\s*=", val, re.IGNORECASE):
-                    return (
-                        f"Executor 'codex' extra_args/headless_args cannot override 'model' via '{tok}'; "
-                        "configure model_stack pins/slots instead"
-                    )
+    return executor_manifest.argv_model_override_reason(cli, args, model_flag=model_flag)
+
+
+def executor_args_model_override_reason(
+    cli: str,
+    executor_meta: Mapping[str, Any] | None,
+    *,
+    config: Mapping[str, Any] | None = None,
+    hflow_home: Path | None = None,
+) -> str:
+    """Validate executor `headless_args`, `extra_args`, and manifest argv in actual execution order."""
+    meta = executor_meta or {}
+    model_flag = str(meta.get("model_flag") or "")
+    extra = list(meta.get("extra_args") or ())
+    headless = list(meta.get("headless_args") or ())
+    candidates: list[tuple[list[str], str]] = [
+        ([*headless, *extra], "headless_args/extra_args"),
+        (extra, "extra_args"),
+    ]
+    manifest = executor_manifest.get_executor_manifest(cli, hflow_home=hflow_home, config=config)
+    if manifest is not None:
+        if manifest.argv.headless:
+            candidates.append(([*manifest.argv.headless, *extra], "argv.headless/extra_args"))
+        if manifest.argv.readonly:
+            candidates.append(([*manifest.argv.readonly, *extra], "argv.readonly/extra_args"))
+        if manifest.argv.interactive:
+            candidates.append(([*manifest.argv.interactive, *extra], "argv.interactive/extra_args"))
+    for arg_list, label in candidates:
+        if reason := executor_manifest.argv_model_override_reason(
+            cli, arg_list, model_flag=model_flag, field_label=label,
+        ):
+            return reason
     return ""
 
 
@@ -4003,6 +4003,10 @@ class ModelStack:
                     )
         return merged
 
+    def _hflow_home_override(self) -> Path | None:
+        configured_home = str(self._env.get("HFLOW_HOME") or "").strip()
+        return Path(configured_home).expanduser() if configured_home else None
+
     def _resolve_flagless_native(
         self,
         *,
@@ -4055,10 +4059,11 @@ class ModelStack:
         if default_fam.strip().lower() == "any":
             default_fam = "unknown"
 
-        blocked_reason = extra_args_model_override_reason(
+        blocked_reason = executor_args_model_override_reason(
             cli,
-            [*(exec_meta.get("extra_args") or ()), *(exec_meta.get("headless_args") or ())],
-            model_flag=str(exec_meta.get("model_flag") or ""),
+            exec_meta,
+            config=self._config(),
+            hflow_home=self._hflow_home_override(),
         )
         if not blocked_reason and explicit_model:
             if cli == "cursor-agent" and is_banned_cursor_model(explicit_model):
@@ -4152,10 +4157,11 @@ class ModelStack:
         catalog = self.catalog(refresh=refresh)
         cli_models = catalog.models_for(cli) if catalog is not None else []
         if executor is not None and (
-            extra_block := extra_args_model_override_reason(
+            extra_block := executor_args_model_override_reason(
                 cli,
-                [*(meta.get("extra_args") or ()), *(meta.get("headless_args") or ())],
-                model_flag=str(meta.get("model_flag") or ""),
+                meta,
+                config=self._config(),
+                hflow_home=self._hflow_home_override(),
             )
         ):
             return ResolvedSlot(
@@ -4321,10 +4327,11 @@ class ModelStack:
             else rule.family.strip().lower()
         )
         exec_meta = self.executors().get(rule.cli) or {}
-        if extra_block := extra_args_model_override_reason(
+        if extra_block := executor_args_model_override_reason(
             rule.cli,
-            [*(exec_meta.get("extra_args") or ()), *(exec_meta.get("headless_args") or ())],
-            model_flag=str(exec_meta.get("model_flag") or ""),
+            exec_meta,
+            config=cfg,
+            hflow_home=self._hflow_home_override(),
         ):
             return ResolvedSlot(
                 slot=canon,
@@ -4608,6 +4615,21 @@ class ModelStack:
                 native_blocked_reason = f"Native default '{native_default}' for '{canon}' is excluded by slot policy"
                 use_native = False
         elif use_native:
+            if rule.cli == "omp" and canon not in DEFAULT_SLOT_RULES:
+                return ResolvedSlot(
+                    slot=canon,
+                    cli=rule.cli,
+                    tier=rule.tier,
+                    model_id="",
+                    effective_model="",
+                    model_family=rule_concrete_family,
+                    quota_bucket=quota_for(""),
+                    source="unavailable",
+                    score=0.0,
+                    pinned=False,
+                    warning=f"Native default for OMP slot '{canon}' is unconfirmed",
+                    candidates_considered=len(cli_models),
+                )
             use_native = not has_selection_policy()
         if use_native:
             if native_default:

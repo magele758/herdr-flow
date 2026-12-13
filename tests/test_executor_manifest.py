@@ -196,6 +196,34 @@ class ExecutorManifestTests(unittest.TestCase):
             "cli": "custom", "argv": {"headless": ["--disable-updates", "model-update-preview"]},
         }), [])
 
+    def test_argv_rejects_smuggled_model_override_flags(self) -> None:
+        bad_cases = (
+            ("codex", "headless", ["--model", "audit-sentinel"], "--model"),
+            ("codex", "readonly", ["--model=audit-sentinel"], "--model"),
+            ("codex", "interactive", ["-maudit-sentinel"], "--model"),
+            ("codex", "headless", ["-c", "model=audit-sentinel"], "--model"),
+            ("codex", "headless", ["-cmodel=audit-sentinel"], "--model"),
+            ("codex", "readonly", ["--config=model=audit-sentinel"], "--model"),
+            ("codex", "headless", ["--sandbox", "workspace-write", "-c"], "--model"),
+            ("omp", "headless", ["-m", "xai/grok-4.7"], "--model"),
+            ("custom", "headless", ["--llm", "foo"], "--llm"),
+            ("custom", "headless", ["-Mfoo"], "-M"),
+        )
+        for cli, mode, tokens, model_flag in bad_cases:
+            with self.subTest(cli=cli, mode=mode, tokens=tokens):
+                self.assert_invalid(
+                    {"cli": cli, "argv": {mode: tokens, "model_flag": model_flag}},
+                    f"argv.{mode}",
+                )
+        # Non-model Codex `-c` overrides (e.g., reasoning effort) remain valid.
+        self.assertEqual(
+            executor_manifest.validate_manifest_dict({
+                "cli": "codex",
+                "argv": {"headless": ["--sandbox", "workspace-write", "-c", "model_reasoning_effort=high"]},
+            }),
+            [],
+        )
+
     def test_version_and_help_argv_allow_only_safe_readonly_probe_tokens(self) -> None:
         version_allowed = (
             ["--version"],

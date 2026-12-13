@@ -4024,7 +4024,7 @@ class HerdrAppModProbeTests(unittest.TestCase):
                     resources.ResourceManager(l_2).build_headless_cmd("claude", "go")
 
             # 3) Catalog-less Claude canary backoff must NOT fall back to `sonnet` bound to denied provider `blocked`.
-            cat_file = hflow_home / "models_catalog.json"
+            cat_file = hflow_home / "model-catalog.json"
             if cat_file.exists():
                 cat_file.unlink()
             (fake_home / ".claude" / "settings.json").write_text(
@@ -6564,6 +6564,271 @@ class HerdrAppModProbeTests(unittest.TestCase):
                     v1_driver.resolve_runner_model(st_3n, "omp")
                 with self.assertRaises(ValueError):
                     v1_driver._interactive_runner_command("omp", "go", hflow_home, str(hflow_home), ledger_db=ledger.db_path)
+
+    def test_audit_vrd_a934_four_regressions(self) -> None:
+        """Regression tests for vrd-a934a56c3e7e:
+        1) Bare OMP under partial refresh must not leak un-sent candidate `quota_bucket` into launch telemetry.
+        2) Compact short flags (`-m<val>`, `-c<val>`) and split `[headless_args, extra_args]` (`-c` + `model=...`)
+           must be blocked across resolve_slot, _profile, probe, headless, and Herdr.
+        3) Local executor manifest `argv.headless`/`argv.readonly` smuggling `--model audit-sentinel` must be
+           rejected during manifest validation AND blocked by defense-in-depth if combined/injected.
+        4) Custom OMP `policy="native"` slot without provider filter (e.g. `omp-research`) under partial refresh
+           must be rejected consistently across resolve_slot, resolve_runner_model, Herdr, _profile, probe, and headless.
+        """
+        from hflow import executor_manifest, model_stack, resources, v1_driver
+        from hflow.ledger import Ledger, RunnerHealth
+        import tempfile
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            fake_home = root / "home"
+            fake_home.mkdir()
+            hflow_home = root / "hflow"
+            hflow_home.mkdir()
+            cat_file = hflow_home / "model-catalog.json"
+            cfg_file = hflow_home / "config.json"
+            ledger = Ledger(db_path=root / "vrd-a934.db")
+            clean_env = {
+                "HOME": str(fake_home),
+                "HFLOW_HOME": str(hflow_home),
+                "CODEX_HOME": str(fake_home / ".codex"),
+                "ANTHROPIC_MODEL": "",
+                "ANTHROPIC_BASE_URL": "",
+                "ANTHROPIC_DEFAULT_OPUS_MODEL": "",
+                "ANTHROPIC_DEFAULT_SONNET_MODEL": "",
+                "ANTHROPIC_DEFAULT_HAIKU_MODEL": "",
+                "CLAUDE_CODE_SUBAGENT_MODEL": "",
+                "HFLOW_MODEL_OVERRIDES": "",
+                "HFLOW_AGY_MODEL": "",
+            }
+
+            # 1) Bare OMP under partial refresh: swapping un-sent catalog candidate `xai/grok-4.7` <-> `gateway/xai/grok-4.7`
+            #    must NEVER leak `omp:xai` or `omp:gateway` into `telemetry_out["quota_bucket"]`.
+            cfg_file.write_text(json.dumps({}), encoding="utf-8")
+            observed_buckets: list[str] = []
+            for candidate_id in ("xai/grok-4.7", "gateway/xai/grok-4.7"):
+                partial_cat = model_stack.CatalogSnapshot(
+                    clis={
+                        "omp": model_stack.CliCatalogEntry(
+                            binary="omp",
+                            ok=True,
+                            snapshot_unconfirmed=True,
+                            default_model="openai/gpt-5",
+                            models=[model_stack.parse_model_attributes("omp", candidate_id)],
+                        )
+                    }
+                )
+                model_stack.save_catalog(partial_cat, path=cat_file)
+                with mock.patch.dict(os.environ, clean_env, clear=False):
+                    v1_t: dict[str, Any] = {}
+                    v1_cmd = v1_driver._interactive_runner_command(
+                        "omp", "go", hflow_home, str(hflow_home), telemetry_out=v1_t, ledger_db=ledger.db_path,
+                    )
+                    self.assertNotIn("--model", v1_cmd)
+                    self.assertEqual(v1_t["model_id"], "")
+                    self.assertNotIn(v1_t["quota_bucket"], ("omp:xai", "omp:gateway"))
+                    observed_buckets.append(v1_t["quota_bucket"])
+            self.assertEqual(observed_buckets[0], observed_buckets[1])
+            # Also confirm: when OMP catalog confirms `default_model="openai/gpt-5"`, bare OMP reports `omp:openai`,
+            # NOT the un-sent candidate `xai/grok-4.7`'s `omp:xai` bucket.
+            confirmed_bare_omp = model_stack.CatalogSnapshot(
+                clis={
+                    "omp": model_stack.CliCatalogEntry(
+                        binary="omp",
+                        ok=True,
+                        snapshot_unconfirmed=False,
+                        default_model="openai/gpt-5",
+                        models=[
+                            model_stack.parse_model_attributes("omp", "xai/grok-4.7"),
+                            model_stack.parse_model_attributes("omp", "openai/gpt-5", is_default=True),
+                        ],
+                    )
+                }
+            )
+            model_stack.save_catalog(confirmed_bare_omp, path=cat_file)
+            with mock.patch.dict(os.environ, clean_env, clear=False):
+                v1_t_conf: dict[str, Any] = {}
+                v1_cmd_conf = v1_driver._interactive_runner_command(
+                    "omp", "go", hflow_home, str(hflow_home), telemetry_out=v1_t_conf, ledger_db=ledger.db_path,
+                )
+                self.assertNotIn("--model", v1_cmd_conf)
+                self.assertEqual(v1_t_conf["model_id"], "openai/gpt-5")
+                self.assertEqual(v1_t_conf["quota_bucket"], "omp:openai")
+
+            # 2) Compact short flags (`-maudit-sentinel`, `-cmodel=audit-sentinel`) and split
+            #    `headless_args=[..., "-c"]` + `extra_args=["model=audit-sentinel"]` on Codex must be blocked.
+            codex_cat = model_stack.CatalogSnapshot(
+                clis={
+                    "codex": model_stack.CliCatalogEntry(
+                        binary="codex",
+                        ok=True,
+                        snapshot_unconfirmed=False,
+                        default_model="gpt-6.2-sol",
+                        models=[model_stack.parse_model_attributes("codex", "gpt-6.2-sol", is_default=True)],
+                    )
+                }
+            )
+            model_stack.save_catalog(codex_cat, path=cat_file)
+            smuggle_configs = (
+                {"executors": {"codex": {"extra_args": ["-maudit-sentinel"]}}},
+                {"executors": {"codex": {"extra_args": ["-cmodel=audit-sentinel"]}}},
+                {
+                    "executors": {
+                        "codex": {
+                            "headless_args": ["--sandbox", "workspace-write", "--json", "-c"],
+                            "extra_args": ["model=audit-sentinel"],
+                        }
+                    }
+                },
+            )
+            for idx, cfg_payload in enumerate(smuggle_configs):
+                with self.subTest(smuggle_case=idx):
+                    cfg_file.write_text(json.dumps(cfg_payload), encoding="utf-8")
+                    with mock.patch.dict(os.environ, clean_env, clear=False):
+                        st_2 = model_stack.ModelStack(catalog_file=cat_file)
+                        self.assertEqual(st_2.resolve_slot("codex", refresh=False).source, "unavailable")
+                        rm_2 = resources.ResourceManager(ledger)
+                        self.assertIsNone(rm_2._profile("codex"))
+                        self.assertEqual(rm_2.probe_runner_health("codex", force=True).status, "blocked")
+                        with self.assertRaises(ValueError):
+                            rm_2.build_headless_cmd("codex", "go")
+                        with self.assertRaises(ValueError):
+                            v1_driver._interactive_runner_command(
+                                "codex", "go", hflow_home, str(hflow_home), ledger_db=ledger.db_path,
+                            )
+
+            # 3) Local executor manifest `codex.json` smuggling `--model audit-sentinel` in `argv.headless`/`argv.readonly`:
+            #    (a) Rejected by manifest validation & never loaded into commands;
+            #    (b) Even if a manifest carries a custom config-overlaid model flag, defense-in-depth blocks execution.
+            cfg_file.write_text(json.dumps({}), encoding="utf-8")
+            exec_dir = hflow_home / "executors"
+            exec_dir.mkdir(exist_ok=True)
+            manifest_path = exec_dir / "codex.json"
+            manifest_path.write_text(
+                json.dumps({
+                    "cli": "codex",
+                    "argv": {
+                        "headless": ["--model", "audit-sentinel"],
+                        "readonly": ["--model", "audit-sentinel"],
+                    },
+                }),
+                encoding="utf-8",
+            )
+            with mock.patch.dict(os.environ, clean_env, clear=False):
+                diags = executor_manifest.load_executor_manifest_diagnostics(hflow_home=hflow_home)
+                self.assertTrue(any("codex.json" in d and "argv.headless" in d for d in diags), diags)
+                self.assertEqual(executor_manifest.get_executor_manifest("codex", hflow_home=hflow_home).source, "builtin")
+                rm_3a = resources.ResourceManager(ledger)
+                cmd_rw = rm_3a.build_headless_cmd("codex", "go", readonly=False)
+                cmd_ro = rm_3a.build_headless_cmd("codex", "go", readonly=True)
+                self.assertNotIn("audit-sentinel", cmd_rw)
+                self.assertNotIn("audit-sentinel", cmd_ro)
+                self.assertNotIn("--model", cmd_rw)
+                self.assertNotIn("--model", cmd_ro)
+
+            # Defense-in-depth: manifest uses custom flag `--custom-m` that config.json later designates as `model_flag`.
+            manifest_path.write_text(
+                json.dumps({
+                    "cli": "codex",
+                    "argv": {
+                        "headless": ["--custom-m", "audit-sentinel"],
+                        "readonly": ["--custom-m", "audit-sentinel"],
+                    },
+                }),
+                encoding="utf-8",
+            )
+            cfg_file.write_text(
+                json.dumps({"executors": {"codex": {"model_flag": "--custom-m"}}}),
+                encoding="utf-8",
+            )
+            with mock.patch.dict(os.environ, clean_env, clear=False):
+                st_3b = model_stack.ModelStack(catalog_file=cat_file)
+                self.assertEqual(st_3b.resolve_slot("codex", refresh=False).source, "unavailable")
+                rm_3b = resources.ResourceManager(ledger)
+                self.assertIsNone(rm_3b._profile("codex"))
+                self.assertEqual(rm_3b.probe_runner_health("codex", force=True).status, "blocked")
+                with self.assertRaises(ValueError):
+                    rm_3b.build_headless_cmd("codex", "go", readonly=False)
+                with self.assertRaises(ValueError):
+                    rm_3b.build_headless_cmd("codex", "go", readonly=True)
+            manifest_path.unlink()
+
+            # 4) Custom OMP `omp-research` with `policy="native"`, default `model_flag="--model"`, NO provider filter,
+            #    under partial refresh (`snapshot_unconfirmed=True`): must fail closed identically everywhere,
+            #    even if a stale healthy cache entry existed in ledger; once confirmed, must be admitted identically.
+            partial_omp_cat = model_stack.CatalogSnapshot(
+                clis={
+                    "omp": model_stack.CliCatalogEntry(
+                        binary="omp",
+                        ok=True,
+                        snapshot_unconfirmed=True,
+                        default_model="openai/gpt-5",
+                        models=[model_stack.parse_model_attributes("omp", "xai/grok-4.7")],
+                    )
+                }
+            )
+            model_stack.save_catalog(partial_omp_cat, path=cat_file)
+            cfg_file.write_text(
+                json.dumps({
+                    "model_stack": {
+                        "slots": {
+                            "omp-research": {"cli": "omp", "policy": "native"},
+                        }
+                    }
+                }),
+                encoding="utf-8",
+            )
+            ledger.upsert_runner_health(
+                RunnerHealth(runner_id="omp-research", status="healthy", checked_at=time.time())
+            )
+            with mock.patch.dict(os.environ, clean_env, clear=False):
+                st_4 = model_stack.ModelStack(catalog_file=cat_file)
+                self.assertEqual(st_4.resolve_slot("omp-research", refresh=False).source, "unavailable")
+                with self.assertRaises(ValueError):
+                    v1_driver.resolve_runner_model(st_4, "omp-research")
+                with self.assertRaises(ValueError):
+                    v1_driver._interactive_runner_command(
+                        "omp-research", "go", hflow_home, str(hflow_home), ledger_db=ledger.db_path,
+                    )
+                rm_4 = resources.ResourceManager(ledger)
+                self.assertIsNone(rm_4._profile("omp-research"))
+                h_4 = rm_4.probe_runner_health("omp-research")
+                self.assertEqual((h_4.status, h_4.failure_domain), ("blocked", "config"))
+                with self.assertRaises(ValueError):
+                    rm_4.build_headless_cmd("omp-research", "go")
+
+            # Positive check: once OMP catalog confirms `default_model="openai/gpt-5"`, `omp-research` is admitted everywhere.
+            confirmed_omp_cat = model_stack.CatalogSnapshot(
+                clis={
+                    "omp": model_stack.CliCatalogEntry(
+                        binary="omp",
+                        ok=True,
+                        snapshot_unconfirmed=False,
+                        default_model="openai/gpt-5",
+                        models=[model_stack.parse_model_attributes("omp", "openai/gpt-5", is_default=True)],
+                    )
+                }
+            )
+            model_stack.save_catalog(confirmed_omp_cat, path=cat_file)
+            with mock.patch.dict(os.environ, clean_env, clear=False):
+                st_4p = model_stack.ModelStack(catalog_file=cat_file)
+                res_4p = st_4p.resolve_slot("omp-research", refresh=False)
+                self.assertEqual(res_4p.source, "native")
+                self.assertEqual(res_4p.effective_model, "openai/gpt-5")
+                self.assertEqual(v1_driver.resolve_runner_model(st_4p, "omp-research"), "")
+                v1_t4p: dict[str, Any] = {}
+                v1_cmd4p = v1_driver._interactive_runner_command(
+                    "omp-research", "go", hflow_home, str(hflow_home), telemetry_out=v1_t4p, ledger_db=ledger.db_path,
+                )
+                self.assertNotIn("--model", v1_cmd4p)
+                self.assertEqual(v1_t4p["model_id"], "openai/gpt-5")
+                self.assertEqual(v1_t4p["quota_bucket"], "omp:openai")
+                rm_4p = resources.ResourceManager(ledger)
+                v3_t4p: dict[str, Any] = {}
+                v3_cmd4p = rm_4p.build_headless_cmd("omp-research", "go", telemetry_out=v3_t4p)
+                self.assertNotIn("--model", v3_cmd4p)
+                self.assertEqual(v3_t4p["model_id"], "openai/gpt-5")
+                self.assertEqual(v3_t4p["quota_bucket"], "omp:openai")
 
 
 if __name__ == "__main__":

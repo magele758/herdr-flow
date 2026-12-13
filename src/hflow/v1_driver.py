@@ -2285,8 +2285,11 @@ def _interactive_runner_command(
     cli, meta, rule = executor
     if not meta["enabled"]:
         raise ValueError(f"Executor {cli} disabled in config")
-    if extra_block := model_stack.extra_args_model_override_reason(
-        cli, meta.get("extra_args"), model_flag=str(meta.get("model_flag") or ""),
+    if extra_block := model_stack.executor_args_model_override_reason(
+        cli,
+        meta,
+        config=stack._config(),
+        hflow_home=stack._hflow_home_override(),
     ):
         raise ValueError(extra_block)
 
@@ -2438,7 +2441,7 @@ def _interactive_runner_command(
             "explicit"
             if explicit
             else (
-                resolved_policy
+                (resolved_policy if (argv_model or resolved_native_omp) else "")
                 or (
                     model_stack.effective_slot_policy(
                         stack, rule, unified_cursor=unified if cli == "cursor-agent" else None,
@@ -2449,7 +2452,7 @@ def _interactive_runner_command(
             )
         )
         telem_dialect = ("unified" if unified else "legacy") if canon_cli == "cursor-agent" else (canon_cli or "unknown")
-        telem_bucket = resolved_quota_bucket
+        telem_bucket = resolved_quota_bucket if (argv_model or resolved_native_omp) else ""
         if not telem_bucket:
             try:
                 telem_bucket = str(

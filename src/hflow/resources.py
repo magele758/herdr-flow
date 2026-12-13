@@ -610,10 +610,11 @@ class ResourceManager:
         cli, meta, rule = executor
         if not meta["enabled"]:
             return None
-        if model_stack.extra_args_model_override_reason(
+        if model_stack.executor_args_model_override_reason(
             cli,
-            [*(meta.get("extra_args") or ()), *(meta.get("headless_args") or ())],
-            model_flag=str(meta.get("model_flag") or ""),
+            meta,
+            config=stack._config(),
+            hflow_home=stack._hflow_home_override(),
         ):
             return None
         if explicit and stack.disabled_model_reason(cli, model):
@@ -741,9 +742,10 @@ class ResourceManager:
                 return None
             if v1_driver.native_default_block_reason(stack, cli, base, rule, explicit=explicit):
                 return None
-        if provider_governed:
-            if cli == "omp" and (not (model or effective_model) or (model and not has_model_flag)):
+        if cli == "omp" and not explicit and v1_driver._omp_slot_requires_model(cli, rule, base):
+            if not (model or effective_model) or (model and not has_model_flag):
                 return None
+        if provider_governed:
             if cli != "omp" and has_model_flag and not (model or effective_model):
                 return None
 
@@ -761,8 +763,7 @@ class ResourceManager:
                 default_fam = str(family or meta.get("default_family") or "unknown")
             family = stack.native_model_family(cli, native_mid, default_family=default_fam)
             model = ""
-            if native_mid:
-                effective_model = native_mid
+            effective_model = native_mid
         elif explicit or (cli == "agy" and model):
             # Explicit cli:model ids such as claude:sonnet are catalog aliases. The
             # leaf name "sonnet" is Claude, but a proxy binding may be openai or glm.
@@ -919,10 +920,11 @@ class ResourceManager:
                 runner_id, f"Executor {executor[0]} disabled in config", "local", "config", "blocked", 0,
             )
         if executor is not None:
-            if extra_block := model_stack.extra_args_model_override_reason(
+            if extra_block := model_stack.executor_args_model_override_reason(
                 executor[0],
-                [*(executor[1].get("extra_args") or ()), *(executor[1].get("headless_args") or ())],
-                model_flag=str(executor[1].get("model_flag") or ""),
+                executor[1],
+                config=stack._config(),
+                hflow_home=stack._hflow_home_override(),
             ):
                 return self._store_failure(runner_id, extra_block, "local", "config", "blocked", 0)
         if ":" in runner_id and executor is not None:
@@ -950,6 +952,9 @@ class ResourceManager:
             and ":" not in runner_id
             and (
                 _provider_governed_slot(runner_id, executor)
+                or v1_driver._omp_slot_requires_model(
+                    executor[0], rule_chk, model_stack.canonical_slot(runner_id),
+                )
                 or bool(executor[1].get("disabled_models"))
                 or bool(stack._global_exclude_patterns())
                 or bool(stack.explicit_slot_exclude_patterns(rule_chk))
@@ -958,11 +963,14 @@ class ResourceManager:
         if profile is None and (has_slot_policy or is_canary or has_pin):
             profile = self._configured_profile(runner_id, stack, executor)
             if profile is None and has_slot_policy:
-                msg = (
-                    f"No OMP model meets the provider policy for '{runner_id}'"
-                    if _provider_governed_slot(runner_id, executor) and executor[0] == "omp"
-                    else f"No eligible model meets the configured policy for '{runner_id}'"
-                )
+                if _provider_governed_slot(runner_id, executor) and executor[0] == "omp":
+                    msg = f"No OMP model meets the provider policy for '{runner_id}'"
+                elif v1_driver._omp_slot_requires_model(
+                    executor[0], rule_chk, model_stack.canonical_slot(runner_id),
+                ):
+                    msg = f"No model available for OMP slot '{runner_id}'"
+                else:
+                    msg = f"No eligible model meets the configured policy for '{runner_id}'"
                 return self._store_failure(runner_id, msg, "local", "config", "blocked", 0)
         if (
             executor is not None
@@ -1613,6 +1621,10 @@ class ResourceManager:
                     if a != "--reasoning-effort" and not (i and options[i - 1] == "--reasoning-effort")
                 ]
         options = [*options, *meta["extra_args"]]
+        if extra_block := model_stack.extra_args_model_override_reason(
+            cli, options, model_flag=str(meta.get("model_flag") or ""),
+        ):
+            raise ValueError(extra_block)
         if unified_cursor:
             effective_supports_effort = (
                 supports_effort
@@ -1649,10 +1661,11 @@ class ResourceManager:
         if executor is not None and not executor[1]["enabled"]:
             raise ValueError(f"Executor {executor[0]} disabled in config")
         if executor is not None:
-            if extra_block := model_stack.extra_args_model_override_reason(
+            if extra_block := model_stack.executor_args_model_override_reason(
                 executor[0],
-                [*(executor[1].get("extra_args") or ()), *(executor[1].get("headless_args") or ())],
-                model_flag=str(executor[1].get("model_flag") or ""),
+                executor[1],
+                config=stack._config(),
+                hflow_home=stack._hflow_home_override(),
             ):
                 raise ValueError(extra_block)
         if ":" in runner_id and executor is not None:
@@ -1666,6 +1679,10 @@ class ResourceManager:
         if profile is None:
             if _provider_governed_slot(runner_id, executor):
                 raise ValueError(f"No OMP model meets the provider policy for '{runner_id}'")
+            if executor is not None and ":" not in runner_id and v1_driver._omp_slot_requires_model(
+                executor[0], executor[2], model_stack.canonical_slot(runner_id),
+            ):
+                raise ValueError(f"No model available for OMP slot '{runner_id}'")
             raise ValueError(f"Unknown runner: {runner}")
         if readonly and not profile.supports_readonly:
             raise ValueError(f"Runner does not support read-only execution: {runner}")
