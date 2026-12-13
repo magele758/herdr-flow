@@ -218,6 +218,145 @@ class GitBranchHubTests(unittest.TestCase):
             self.assertEqual(git("-C", local, "rev-parse", "HEAD"), base)
             self.assertEqual((qa_worktree / "code.py").read_text(), "worker code\n")
 
+    def test_prepare_script_includes_best_effort_reflink_hydration(self):
+        with patch("hflow.fleet.subprocess.run", return_value=proc(stdout=f"{BASE_SHA}\n/home/worker/tree\n")) as run:
+            result = GitBranchHub().prepare_remote_worktree(
+                "worker", ENDPOINT, "project", "task", "worker", "opc/task/base", BASE_SHA,
+            )
+        self.assertTrue(result["ok"], result)
+        script = run.call_args.args[0][-1]
+        self.assertIn("set -eu", script)
+        self.assertIn('case "$HFLOW_WORKSPACE_HYDRATION" in', script)
+        self.assertIn("off)", script)
+        self.assertIn(".hflow-worktrees/project/.warm-cache", script)
+        self.assertIn("cp -a --reflink=always", script)
+        self.assertIn('git -C "$dest" check-ignore -q -- "$rel"', script)
+        self.assertIn('git -C "$dest" ls-files -- "$rel"', script)
+        self.assertIn('ln -s "$src" "$dst"', script)
+        self.assertIn(">/dev/null 2>&1 || true", script)
+        self.assertLess(script.index('switch -C'), script.index("cp -a --reflink=always"))
+        self.assertLess(script.index("cp -a --reflink=always"), script.index("printf '%s\\n%s\\n'"))
+        tail = [line for line in script.splitlines() if line.strip()][-1]
+        self.assertIn("printf '%s\\n%s\\n'", tail)
+        checked = subprocess.run(["sh", "-n", "-c", script], capture_output=True, text=True, timeout=10)
+        self.assertEqual(checked.returncode, 0, checked.stderr)
+
+    def test_prepare_script_pins_workspace_hydration_off(self):
+        with patch.dict(os.environ, {"HFLOW_WORKSPACE_HYDRATION": "off"}):
+            with patch("hflow.fleet.subprocess.run", return_value=proc(stdout=f"{BASE_SHA}\n/home/worker/tree\n")) as run:
+                GitBranchHub().prepare_remote_worktree(
+                    "worker", ENDPOINT, "project", "task", "worker", "opc/task/base", BASE_SHA,
+                )
+        script = run.call_args.args[0][-1]
+        self.assertIn("HFLOW_WORKSPACE_HYDRATION=off", script)
+        self.assertIn("cp -a --reflink=always", script)
+
+    @unittest.skipUnless(shutil.which("git") and shutil.which("sh"), "Git and sh required")
+    def test_prepare_remote_warm_cache_hydration_keeps_stdout_to_two_lines(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            local, remote = root / "local", root / "hub.git"
+            env = {
+                **os.environ,
+                "GIT_AUTHOR_NAME": "Fleet Test", "GIT_COMMITTER_NAME": "Fleet Test",
+                "GIT_AUTHOR_EMAIL": "fleet@example.test", "GIT_COMMITTER_EMAIL": "fleet@example.test",
+            }
+
+            def git(*args, input=None):
+                return subprocess.run(
+                    ["git", *map(str, args)], input=input, env=env, capture_output=True,
+                    text=True, check=True, timeout=15,
+                ).stdout.strip()
+
+            git("init", "--bare", remote)
+            git("init", local)
+            (local / ".gitignore").write_text("node_modules/\ndist/\nbuild/\n", encoding="utf-8")
+            (local / "keep.txt").write_text("tracked\n", encoding="utf-8")
+            pinned = local / "vendor" / "build"
+            pinned.mkdir(parents=True)
+            (pinned / "pinned.txt").write_text("pinned\n", encoding="utf-8")
+            git("-C", local, "add", ".gitignore", "keep.txt")
+            git("-C", local, "add", "-f", "vendor/build/pinned.txt")
+            git("-C", local, "commit", "-m", "baseline")
+            base = git("-C", local, "rev-parse", "HEAD")
+            git("-C", local, "push", remote, f"{base}:refs/heads/opc/task/base")
+
+            warm = root / ".hflow-worktrees" / "project" / ".warm-cache"
+            (warm / "node_modules" / "pkg").mkdir(parents=True)
+            (warm / "node_modules" / "pkg" / "index.js").write_text("module\n", encoding="utf-8")
+            (warm / "dist").mkdir()
+            (warm / "dist" / "app.js").write_text("bundle\n", encoding="utf-8")
+            (warm / "pkg" / "build").mkdir(parents=True)
+            (warm / "pkg" / "build" / "out.txt").write_text("built\n", encoding="utf-8")
+            (warm / "pkg" / "node_modules").mkdir(parents=True)
+            (warm / "pkg" / "node_modules" / "leaf.txt").write_text("leaf\n", encoding="utf-8")
+            (warm / "pkg" / "out").mkdir(parents=True)
+            (warm / "pkg" / "out" / "nope.txt").write_text("no\n", encoding="utf-8")
+            (warm / "out").mkdir()
+            (warm / "out" / "nope.txt").write_text("no\n", encoding="utf-8")
+            (warm / "vendor" / "build").mkdir(parents=True)
+            (warm / "vendor" / "build" / "extra.txt").write_text("extra\n", encoding="utf-8")
+
+            mode = {"value": "auto"}
+            captured: list[subprocess.CompletedProcess[str]] = []
+
+            def run(argv, timeout):
+                if argv[0] == "ssh":
+                    result = shell(argv[-1], root, timeout, {"HFLOW_WORKSPACE_HYDRATION": mode["value"]})
+                    captured.append(result)
+                    return result
+                return subprocess.run(argv, env=env, capture_output=True, text=True, timeout=timeout)
+
+            hub = GitBranchHub(run_cmd=run)
+            prepared = hub.prepare_remote_worktree(
+                "worker", str(remote), "project", "task", "worker", "opc/task/base", base,
+            )
+            self.assertTrue(prepared["ok"], prepared)
+            stdout_lines = captured[-1].stdout.splitlines()
+            self.assertEqual(stdout_lines, [base, prepared["path"]])
+            self.assertNotIn("reflink", captured[-1].stdout)
+            dest = Path(prepared["path"])
+            self.assertEqual((dest / "node_modules" / "pkg" / "index.js").read_text(encoding="utf-8"), "module\n")
+            self.assertEqual((dest / "dist" / "app.js").read_text(encoding="utf-8"), "bundle\n")
+            self.assertFalse((dest / "dist").is_symlink())
+            self.assertEqual((dest / "pkg" / "build" / "out.txt").read_text(encoding="utf-8"), "built\n")
+            self.assertEqual((dest / "pkg" / "node_modules" / "leaf.txt").read_text(encoding="utf-8"), "leaf\n")
+            self.assertFalse((dest / "pkg" / "out").exists())
+            self.assertFalse((dest / "out").exists())
+            self.assertEqual((dest / "vendor" / "build" / "pinned.txt").read_text(encoding="utf-8"), "pinned\n")
+            self.assertFalse((dest / "vendor" / "build" / "extra.txt").exists())
+            status = subprocess.run(
+                ["git", "-C", str(dest), "status", "--porcelain"],
+                capture_output=True, text=True, timeout=10, check=True,
+            )
+            self.assertEqual(status.stdout, "")
+
+            modules = dest / "node_modules"
+            if modules.is_symlink():
+                modules.unlink()
+            else:
+                shutil.rmtree(modules)
+            modules.mkdir()
+            (modules / "sentinel").write_text("keep", encoding="utf-8")
+            again = hub.prepare_remote_worktree(
+                "worker", str(remote), "project", "task", "worker", "opc/task/base", base,
+            )
+            self.assertTrue(again["ok"], again)
+            self.assertEqual(captured[-1].stdout.splitlines(), [base, again["path"]])
+            self.assertEqual((modules / "sentinel").read_text(encoding="utf-8"), "keep")
+            self.assertFalse((modules / "pkg").exists())
+
+            mode["value"] = "off"
+            skipped = hub.prepare_remote_worktree(
+                "worker", str(remote), "project", "task", "off", "opc/task/base", base,
+            )
+            self.assertTrue(skipped["ok"], skipped)
+            self.assertEqual(captured[-1].stdout.splitlines(), [base, skipped["path"]])
+            quiet = Path(skipped["path"])
+            self.assertFalse((quiet / "node_modules").exists())
+            self.assertFalse((quiet / "dist").exists())
+            self.assertFalse((quiet / "pkg" / "build").exists())
+
 
 class RemoteTmuxExecutorTests(unittest.TestCase):
     def setUp(self):

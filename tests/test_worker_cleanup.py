@@ -448,6 +448,149 @@ class WorkerCleanupLifecycleTests(unittest.TestCase):
             audit_dir = orch._review_workspace(str(self.repo), _git(self.repo, "rev-parse", "HEAD"), audit_root)
             self.assertFalse((Path(audit_dir) / "node_modules").exists())
 
+    def test_shared_decompose_shard_check_hydrates_monorepo_deps_and_fresh_dist(self):
+        (self.repo / ".gitignore").write_text("node_modules/\ndist/\n", encoding="utf-8")
+        for rel in ("packages/core/package.json", "apps/daemon/package.json", "web/package.json"):
+            path = self.repo / rel
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text("{}\n", encoding="utf-8")
+        _git(
+            self.repo, "add", ".gitignore",
+            "packages/core/package.json", "apps/daemon/package.json", "web/package.json",
+        )
+        _git(self.repo, "commit", "-qm", "ignore deps and artifacts")
+
+        (self.repo / "node_modules" / "demo-pkg").mkdir(parents=True)
+        (self.repo / "node_modules" / "demo-pkg" / "index.txt").write_text("root-nm\n", encoding="utf-8")
+        (self.repo / "packages" / "core" / "node_modules" / "core-pkg").mkdir(parents=True)
+        (self.repo / "packages" / "core" / "node_modules" / "core-pkg" / "index.txt").write_text(
+            "nested-nm\n", encoding="utf-8",
+        )
+        (self.repo / "apps" / "daemon" / "dist").mkdir(parents=True)
+        (self.repo / "apps" / "daemon" / "dist" / "server.js").write_text("daemon\n", encoding="utf-8")
+        (self.repo / "web" / "dist").mkdir(parents=True)
+        (self.repo / "web" / "dist" / "app.js").write_text("web\n", encoding="utf-8")
+
+        tracked_before = _git(self.repo, "ls-files")
+        head_before = _git(self.repo, "rev-parse", "HEAD")
+        seen_verify_dirs: list[tuple[str, dict[str, bool]]] = []
+
+        def on_wait(task: WorkerTask):
+            dist = Path(task.work_dir) / "dist"
+            dist.mkdir(exist_ok=True)
+            (dist / "fresh.js").write_text("fresh-build\n", encoding="utf-8")
+            target = Path(task.work_dir) / f"{task.name}.txt"
+            target.write_text(f"{task.name}\n", encoding="utf-8")
+            _git(Path(task.work_dir), "add", "--", target.name)
+            _git(Path(task.work_dir), "commit", "-qm", f"add {task.name}")
+            return {"returncode": 0, "summary": f"{task.name} done"}
+
+        def verify_in_dir(command, work_dir, *, subject_sha=""):
+            root = Path(work_dir)
+            present = {
+                "root_nm": (root / "node_modules" / "demo-pkg" / "index.txt").is_file(),
+                "nested_nm": (root / "packages" / "core" / "node_modules" / "core-pkg" / "index.txt").is_file(),
+                "daemon_dist": (root / "apps" / "daemon" / "dist" / "server.js").is_file(),
+                "web_dist": (root / "web" / "dist" / "app.js").is_file(),
+                "fresh_dist": (root / "dist" / "fresh.js").is_file(),
+                "isolated": root.resolve() != self.repo.resolve(),
+            }
+            seen_verify_dirs.append((work_dir, present))
+            ok = all(present.values())
+            return VerifyResult(
+                "shard-1", command, subject_sha, "pass" if ok else "fail",
+                exit_code=0 if ok else 1,
+            )
+
+        self.executor.on_wait = on_wait
+        self.executor.run_verify = verify_in_dir
+        spec = ExecutionSpec(
+            "decompose-hydrate", "demo", str(self.repo), "Decompose hydration", "desc",
+            formation="decompose", isolation="shared",
+            qa_policy=QaPolicy(skip_audit=True),
+            subtasks=[
+                {
+                    "id": "s1",
+                    "title": "S1",
+                    "description": "d1",
+                    "allowed_paths": ["s1.txt"],
+                    "required_checks": [
+                        "test -f node_modules/demo-pkg/index.txt"
+                        " && test -f packages/core/node_modules/core-pkg/index.txt"
+                        " && test -f apps/daemon/dist/server.js"
+                        " && test -f web/dist/app.js"
+                        " && test -f dist/fresh.js",
+                    ],
+                    "runner_hint": "codex",
+                },
+            ],
+            target_branch="main",
+        )
+        orch = self._orchestrator(spec)
+        result = orch.execute()
+        self.assertTrue(result["ok"], result)
+        self.assertTrue(seen_verify_dirs, "shard check must run required_checks")
+        self.assertTrue(all(all(flags.values()) for _, flags in seen_verify_dirs), seen_verify_dirs)
+        self.assertEqual(len(self.executor.spawns), 1, "shard check must pass on first attempt without spurious retry")
+
+        # Hydration and isolated checks must not rewrite tracked files in the main repo.
+        self.assertEqual(
+            set(_git(self.repo, "ls-files").splitlines()),
+            set(tracked_before.splitlines()) | {"s1.txt"},
+        )
+        self.assertEqual(_git(self.repo, "diff", "--name-only"), "")
+        self.assertEqual((self.repo / "node_modules" / "demo-pkg" / "index.txt").read_text(encoding="utf-8"), "root-nm\n")
+        self.assertEqual(
+            (self.repo / "packages" / "core" / "node_modules" / "core-pkg" / "index.txt").read_text(encoding="utf-8"),
+            "nested-nm\n",
+        )
+        self.assertEqual((self.repo / "apps" / "daemon" / "dist" / "server.js").read_text(encoding="utf-8"), "daemon\n")
+        self.assertEqual((self.repo / "web" / "dist" / "app.js").read_text(encoding="utf-8"), "web\n")
+        self.assertEqual((self.repo / "dist" / "fresh.js").read_text(encoding="utf-8"), "fresh-build\n")
+        subprocess.run(
+            ["git", "-C", str(self.repo), "merge-base", "--is-ancestor", head_before, "HEAD"],
+            check=True, capture_output=True, text=True,
+        )
+
+    def test_review_workspace_hydrates_fresh_work_dir_dist_with_repo_fallback(self):
+        (self.repo / ".gitignore").write_text("node_modules/\ndist/\n", encoding="utf-8")
+        (self.repo / "packages" / "core").mkdir(parents=True)
+        (self.repo / "packages" / "core" / "package.json").write_text("{}\n", encoding="utf-8")
+        _git(self.repo, "add", ".gitignore", "packages/core/package.json")
+        _git(self.repo, "commit", "-qm", "ignore deps")
+        (self.repo / "node_modules" / "demo-pkg").mkdir(parents=True)
+        (self.repo / "node_modules" / "demo-pkg" / "index.txt").write_text("from-repo\n", encoding="utf-8")
+        (self.repo / "packages" / "core" / "node_modules" / "core-pkg").mkdir(parents=True)
+        (self.repo / "packages" / "core" / "node_modules" / "core-pkg" / "index.txt").write_text(
+            "nested\n", encoding="utf-8",
+        )
+
+        worker = self.root / "worker"
+        _git(self.repo, "clone", "--quiet", "--shared", str(self.repo), str(worker))
+        (worker / "dist").mkdir()
+        (worker / "dist" / "fresh.js").write_text("from-work-dir\n", encoding="utf-8")
+        self.assertFalse((self.repo / "dist").exists())
+
+        spec = ExecutionSpec(
+            "review-hydrate", "demo", str(self.repo), "Review hydrate", "desc",
+            formation="decompose", isolation="shared",
+            qa_policy=QaPolicy(skip_audit=True),
+            target_branch="main",
+        )
+        orch = self._orchestrator(spec)
+        head = _git(self.repo, "rev-parse", "HEAD")
+        with tempfile.TemporaryDirectory() as clean_root:
+            clean = orch._review_workspace(str(worker), head, clean_root)
+            self.assertFalse((Path(clean) / "node_modules").exists())
+            self.assertFalse((Path(clean) / "dist").exists())
+        with tempfile.TemporaryDirectory() as hydrated_root:
+            hydrated = Path(orch._review_workspace(str(worker), head, hydrated_root, hydrate=True))
+            self.assertTrue((hydrated / "node_modules" / "demo-pkg" / "index.txt").is_file())
+            self.assertTrue((hydrated / "packages" / "core" / "node_modules" / "core-pkg" / "index.txt").is_file())
+            self.assertEqual((hydrated / "dist" / "fresh.js").read_text(encoding="utf-8"), "from-work-dir\n")
+        self.assertFalse((self.repo / "dist").exists())
+        self.assertEqual((self.repo / "node_modules" / "demo-pkg" / "index.txt").read_text(encoding="utf-8"), "from-repo\n")
+
 
 class WorkerLogArchiveTests(unittest.TestCase):
     def setUp(self):

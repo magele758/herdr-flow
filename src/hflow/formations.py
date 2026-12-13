@@ -49,6 +49,7 @@ from .qa_closeout import (
     _verify_result, compute_error_fingerprint, run_closeout, run_qa_loop, runner_family,
 )
 from .resources import ResourceManager, _BUILTINS, _runner_id
+from .workspace_hydration import hydrate_workspace, resolve_hydration_policy
 
 
 _INTENT = {
@@ -1811,6 +1812,7 @@ class FormationOrchestrator:
 
     def _review_workspace(
         self, work_dir: str, sha: str, root: str, *, symlink_node_modules: bool = False,
+        hydrate: bool | None = None, hydration_mode: str | None = None,
     ) -> str:
         if not _is_repository(work_dir):
             return work_dir
@@ -1821,8 +1823,12 @@ class FormationOrchestrator:
         pinned = _git(path, "switch", "--detach", "--quiet", sha)
         if pinned.returncode:
             raise RuntimeError(pinned.stderr.strip() or f"Could not pin audit subject {sha}")
-        if symlink_node_modules:
-            v1_driver.symlink_node_modules_if_ignored(self.repo, Path(path))
+        should_hydrate = hydrate if hydrate is not None else symlink_node_modules
+        if should_hydrate:
+            hydrate_workspace(
+                work_dir, Path(path), repo_root=self.repo,
+                policy=resolve_hydration_policy(self.repo, mode=hydration_mode),
+            )
         return path
 
     def _headless_audit(self, attempt: _Attempt, *, depth: str) -> Any:
@@ -1844,7 +1850,10 @@ class FormationOrchestrator:
         exclude_families: set[str] | tuple[str, ...] = (),
     ) -> tuple[AuditVerdict, Path]:
         with TemporaryDirectory(prefix="hflow-audit-") as root:
-            work_dir = self._review_workspace(source.task.work_dir, source.sha, root)
+            work_dir = self._review_workspace(
+                source.task.work_dir, source.sha, root,
+                hydrate=bool(verification is None and self.spec.verify_command),
+            )
             attempt = self._prepare(
                 f"{source.task.name}-{kind}", runner, mode=mode, base_sha=source.sha, work_dir=work_dir,
                 task_id=source.task.task_id, role="auditor", readonly=True, objective="独立核实指定快照是否满足验收标准。",
@@ -3094,7 +3103,10 @@ class FormationOrchestrator:
                             subject_sha=driver.sha, wakeup=False,
                         )
                         with TemporaryDirectory(prefix="hflow-pair-review-") as turn_root:
-                            turn_dir = self._review_workspace(work_dir, driver.sha, turn_root)
+                            turn_dir = self._review_workspace(
+                                work_dir, driver.sha, turn_root,
+                                hydrate=bool(self.spec.verify_command),
+                            )
                             reviewer = replace(navigator, task=replace(navigator.task, work_dir=turn_dir))
                             verification = self._verify(
                                 reviewer, self.spec.verify_command, check_id=f"pair-{turns}", deadline=deadline,

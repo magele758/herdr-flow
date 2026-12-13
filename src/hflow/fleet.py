@@ -164,6 +164,114 @@ def _ssh_argv(host: str, remote_cmd: str) -> list[str]:
     return ["ssh", *SSH_BASE_OPTS, "--", host, remote_cmd]
 
 
+_HYDRATION_MODES = frozenset({"auto", "cow", "symlink", "copy", "off"})
+# Keep in step with workspace_hydration.DEFAULT_MAX_FALLBACK_COPY_*.
+_REMOTE_HYDRATION_MAX_KIB = 256 * 1024
+_REMOTE_HYDRATION_MAX_FILES = 20_000
+_REMOTE_HYDRATION_TEMPLATE = """\
+if [ -z "${HFLOW_WORKSPACE_HYDRATION+x}" ]; then
+  HFLOW_WORKSPACE_HYDRATION=__PINNED__
+fi
+case "$HFLOW_WORKSPACE_HYDRATION" in
+  off) ;;
+  *)
+    # Best-effort warm-cache hydration. Stdout stays the two-line sha/dest result.
+    (
+      set +e
+      _hflow_hydrate_one() {
+        rel="$1"
+        src="$2"
+        dst="$dest/$rel"
+        if [ -e "$dst" ] || [ -L "$dst" ]; then
+          return 0
+        fi
+        # Directory rules such as "node_modules/" do not match a missing path
+        # unless the probe itself ends with a slash.
+        if [ -d "$src" ]; then
+          git -C "$dest" check-ignore -q -- "$rel" \
+            || git -C "$dest" check-ignore -q -- "$rel/" \
+            || return 0
+        else
+          git -C "$dest" check-ignore -q -- "$rel" || return 0
+        fi
+        if [ -n "$(git -C "$dest" ls-files -- "$rel")" ]; then
+          return 0
+        fi
+        mkdir -p "$(dirname "$dst")" || return 0
+        if cp -a --reflink=always "$src" "$dst"; then
+          return 0
+        fi
+        rm -rf "$dst" || true
+        leaf=$(basename "$rel")
+        if [ "$leaf" = "node_modules" ]; then
+          ln -s "$src" "$dst" || true
+          # A directory rule like "node_modules/" does not match a symlink.
+          # Record it in this clone's exclude file so git status stays clean.
+          if [ -L "$dst" ] && ! git -C "$dest" check-ignore -q -- "$rel"; then
+            gitdir=$(git -C "$dest" rev-parse --absolute-git-dir 2>/dev/null) || true
+            if [ -n "$gitdir" ]; then
+              exclude="$gitdir/info/exclude"
+              mkdir -p "$(dirname "$exclude")" || true
+              if [ ! -f "$exclude" ] || ! grep -F -x -q "/$rel" "$exclude"; then
+                printf '%s\n' "/$rel" >> "$exclude" || true
+              fi
+            fi
+          fi
+          return 0
+        fi
+        kb=$(du -sk "$src" 2>/dev/null | awk '{print $1}')
+        nfiles=$(find "$src" -type f 2>/dev/null | head -n __MAX_FILES_PLUS__ | wc -l | tr -d '[:space:]')
+        if [ -n "$kb" ] && [ -n "$nfiles" ] && [ "$kb" -le __MAX_KIB__ ] 2>/dev/null && [ "$nfiles" -le __MAX_FILES__ ] 2>/dev/null; then
+          cp -a "$src" "$dst" || true
+        fi
+        return 0
+      }
+      warm="$HOME/__WARM_REL__"
+      [ -d "$warm" ] || exit 0
+      for name in node_modules dist build out; do
+        if [ -e "$warm/$name" ] || [ -L "$warm/$name" ]; then
+          _hflow_hydrate_one "$name" "$warm/$name" || true
+        fi
+      done
+      for child in "$warm"/*/; do
+        [ -d "$child" ] || continue
+        base=$(basename "$child")
+        case "$base" in
+          node_modules|dist|build|out|.git|.hflow|.agent-state|.*) continue ;;
+        esac
+        for name in node_modules dist build out; do
+          if [ -e "$child$name" ] || [ -L "$child$name" ]; then
+            _hflow_hydrate_one "$base/$name" "$child$name" || true
+          fi
+        done
+      done
+      exit 0
+    ) >/dev/null 2>&1 || true
+    ;;
+esac"""
+
+
+def _remote_warm_cache_hydration(safe_slug: str) -> str:
+    """Shell snippet that hydrates a Linux worktree from a sibling warm cache.
+
+    Runs only after checkout. ``HFLOW_WORKSPACE_HYDRATION=off`` (remote env, else
+    the controller's value) skips it. Failures are discarded and nothing is written
+    to stdout.
+    """
+    slug = safe_slug if _SAFE_PIECE.fullmatch(safe_slug or "") else "repo"
+    pinned = os.environ.get("HFLOW_WORKSPACE_HYDRATION", "auto").strip().lower() or "auto"
+    if pinned not in _HYDRATION_MODES:
+        pinned = "auto"
+    return (
+        _REMOTE_HYDRATION_TEMPLATE
+        .replace("__PINNED__", shlex.quote(pinned))
+        .replace("__WARM_REL__", f".hflow-worktrees/{slug}/.warm-cache")
+        .replace("__MAX_KIB__", str(_REMOTE_HYDRATION_MAX_KIB))
+        .replace("__MAX_FILES_PLUS__", str(_REMOTE_HYDRATION_MAX_FILES + 1))
+        .replace("__MAX_FILES__", str(_REMOTE_HYDRATION_MAX_FILES))
+    )
+
+
 def _scp_argv(source: str, target: str) -> list[str]:
     return ["scp", *SSH_BASE_OPTS, "--", source, target]
 
@@ -736,6 +844,7 @@ class GitBranchHub:
                 "fi",
                 f'git -C "$dest" switch -C {shlex.quote(branch)} "$sha"',
                 'test "$(git -C "$dest" rev-parse HEAD)" = "$sha"',
+                _remote_warm_cache_hydration(safe_slug),
                 'printf \'%s\\n%s\\n\' "$sha" "$dest"',
             ]
         )
