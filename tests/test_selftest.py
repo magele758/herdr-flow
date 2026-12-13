@@ -4364,6 +4364,167 @@ class HerdrAppModProbeTests(unittest.TestCase):
                 self.assertEqual(verdict.auditor_runner, "claude")
                 self.assertEqual(verdict.model_family, "openai")
 
+    def test_audit_vrd_5fbb_three_regressions(self) -> None:
+        import argparse
+        from hflow import cli as hflow_cli, formations, model_stack
+        from hflow.contracts import AuditVerdict, ExecutionSpec, RunnerHealth, VerifyResult, WorkerIdentity
+
+        with TemporaryDirectory() as tmp, _isolated_cli_home() as fake_home:
+            root = Path(tmp)
+            hflow_home = root / "hflow-home"
+            hflow_home.mkdir()
+            clean_env = {
+                "HFLOW_HOME": str(hflow_home),
+                "CODEX_HOME": str(fake_home / ".codex"),
+                "ANTHROPIC_MODEL": "",
+                "ANTHROPIC_DEFAULT_OPUS_MODEL": "",
+                "ANTHROPIC_DEFAULT_SONNET_MODEL": "",
+                "ANTHROPIC_DEFAULT_HAIKU_MODEL": "",
+                "CLAUDE_CODE_SUBAGENT_MODEL": "",
+            }
+
+            # 1a) Canary backoff fallback family (`opus` backed off -> `sonnet -> gpt-5` = `openai`) persists through `verdict submit`.
+            (fake_home / ".claude" / "settings.json").write_text(
+                json.dumps({"model": "opus", "env": {"ANTHROPIC_DEFAULT_SONNET_MODEL": "gpt-5"}}),
+                encoding="utf-8",
+            )
+            canary_cat = model_stack.CatalogSnapshot(
+                clis={
+                    "claude": model_stack.CliCatalogEntry(
+                        binary="claude",
+                        ok=True,
+                        default_model="opus",
+                        models=[
+                            model_stack.DiscoveredModel(cli="claude", model_id="opus", family="claude", source="claude"),
+                            model_stack.DiscoveredModel(cli="claude", model_id="sonnet", family="claude", source="claude"),
+                        ],
+                    )
+                }
+            )
+            (hflow_home / "config.json").write_text(json.dumps({
+                "model_stack": {
+                    "slots": {
+                        "claude": {
+                            "family": "any",
+                            "policy": "canary",
+                            "canary_model": "opus",
+                            "previous_stable": "sonnet",
+                            "canary_ratio": 1.0,
+                        }
+                    }
+                },
+            }), encoding="utf-8")
+            l_1 = Ledger(db_path=root / "5fbb-1.db")
+            spec_1 = ExecutionSpec(
+                task_id="task-5fbb-1", project="demo", repo_path=str(root),
+                title="canary-verdict", description="test", run_id="run-5fbb-1",
+            )
+            l_1.create_run(spec_1)
+            l_1.register_attempt("run-5fbb-1", "task-5fbb-1", "att-5fbb-1", runner="claude", role="worker", work_dir=str(root))
+            l_1.upsert_runner_health(
+                RunnerHealth("claude:opus", "local", "degraded", "rate_limit", "429", time.time(), time.time() + 300.0)
+            )
+            vfile_1 = root / "verdict-1.json"
+            vfile_1.write_text(json.dumps({
+                "subject_sha": "deadbeef", "passed": True, "verify_passed": True, "summary": "ok",
+            }), encoding="utf-8")
+            with mock.patch.dict(os.environ, clean_env, clear=False):
+                model_stack.save_catalog(canary_cat)
+                rm_1 = resources.ResourceManager(l_1)
+                launch_telem_1: dict[str, Any] = {}
+                rm_1.build_headless_cmd("claude", "go", telemetry_out=launch_telem_1)
+                self.assertEqual(launch_telem_1["model_id"], "sonnet")
+                self.assertEqual(launch_telem_1["model_family"], "openai")
+                ident_1 = WorkerIdentity(True, "run-5fbb-1", "task-5fbb-1", "att-5fbb-1", "claude", "worker")
+                verdict_1 = hflow_cli._submit_verdict(
+                    argparse.Namespace(file=str(vfile_1)), l_1.get_run("run-5fbb-1"), ident_1, l_1,
+                )
+                self.assertEqual(verdict_1.model_family, "openai")
+
+                # 1b) Reverse: Formation `_submit_audit` must preserve executor's `openai` family and reject non-heterogeneous pass when `openai` is excluded.
+                from hflow.comms import EventComms
+                from hflow.memory import SharedMemory
+                comms_1 = EventComms(l_1)
+                orch_1 = formations.FormationOrchestrator(
+                    spec=spec_1, executor=mock.MagicMock(), ledger=l_1,
+                    comms=comms_1, memory=SharedMemory(l_1, comms_1), resources=rm_1, no_viz=True,
+                )
+                orch_1.run_id = "run-5fbb-1"
+                audit_attempt = formations._Attempt(
+                    task=formations.WorkerTask(
+                        name="audit-claude", runner="claude", work_dir=str(root),
+                        run_id="run-5fbb-1", task_id="task-5fbb-1", attempt_id="att-audit-1", role="auditor",
+                    ),
+                    sha="deadbeef",
+                )
+                raw_auditor_verdict = AuditVerdict(
+                    passed=True, summary="looks good", decision="pass",
+                    auditor_runner="claude", model_family="openai", verify_passed=True, subject_sha="deadbeef",
+                )
+                verify_ok = VerifyResult(check_id="default", command="true", subject_sha="deadbeef", status="pass")
+                submitted_v, _ = orch_1._submit_audit(
+                    audit_attempt, verify_ok, raw_auditor_verdict, "independent_audit", exclude_families={"openai"},
+                )
+                self.assertEqual(submitted_v.model_family, "openai")
+                self.assertFalse(submitted_v.passed)
+                self.assertEqual(submitted_v.decision, "inconclusive")
+
+            # 2) Regular native Claude (`model_flag="--model"`) with live unknown proxy `sonnet -> proxy/internal-prod`
+            #    must keep `model_family="unknown"` across profile, launch telemetry (v1 & v3), `verdict submit`, and `_different_runner`.
+            (fake_home / ".claude" / "settings.json").write_text(
+                json.dumps({"model": "sonnet", "env": {"ANTHROPIC_DEFAULT_SONNET_MODEL": "proxy/internal-prod"}}),
+                encoding="utf-8",
+            )
+            (hflow_home / "config.json").write_text(json.dumps({}), encoding="utf-8")
+            l_2 = Ledger(db_path=root / "5fbb-2.db")
+            spec_2 = ExecutionSpec(
+                task_id="task-5fbb-2", project="demo", repo_path=str(root),
+                title="unknown-proxy", description="test", run_id="run-5fbb-2",
+            )
+            l_2.create_run(spec_2)
+            l_2.register_attempt("run-5fbb-2", "task-5fbb-2", "att-5fbb-2", runner="claude", role="worker", work_dir=str(root))
+            with mock.patch.dict(os.environ, clean_env, clear=False):
+                rm_2 = resources.ResourceManager(l_2)
+                self.assertEqual(rm_2._profile("claude").model_family, "unknown")
+                v1_t2: dict[str, Any] = {}
+                v1_driver._interactive_runner_command("claude", "go", hflow_home, str(hflow_home), telemetry_out=v1_t2, ledger_db=l_2.db_path)
+                self.assertEqual(v1_t2["model_family"], "unknown")
+                v3_t2: dict[str, Any] = {}
+                rm_2.build_headless_cmd("claude", "go", telemetry_out=v3_t2)
+                self.assertEqual(v3_t2["model_family"], "unknown")
+                ident_2 = WorkerIdentity(True, "run-5fbb-2", "task-5fbb-2", "att-5fbb-2", "claude", "worker")
+                verdict_2 = hflow_cli._submit_verdict(
+                    argparse.Namespace(file=str(vfile_1)), l_2.get_run("run-5fbb-2"), ident_2, l_2,
+                )
+                self.assertEqual(verdict_2.model_family, "unknown")
+                orch_2 = formations.FormationOrchestrator(
+                    spec=spec_2, executor=mock.MagicMock(), ledger=l_2, resources=rm_2, no_viz=True,
+                )
+                self.assertEqual(orch_2._different_runner("claude", ["codex", "grok"], family=verdict_2.model_family), "")
+
+            # 3) Flag-less Grok (`model_flag=""`) with empty/undiscovered catalog must fail closed in v1, v3, and forced probe.
+            cat_path = hflow_home / "models_catalog.json"
+            if cat_path.exists():
+                cat_path.unlink()
+            (hflow_home / "config.json").write_text(json.dumps({
+                "executors": {"grok": {"model_flag": ""}},
+            }), encoding="utf-8")
+            l_3 = Ledger(db_path=root / "5fbb-3.db")
+            with mock.patch.dict(os.environ, clean_env, clear=False):
+                with self.assertRaises(ValueError):
+                    v1_driver._interactive_runner_command("grok", "go", hflow_home, str(hflow_home), ledger_db=l_3.db_path)
+                rm_3 = resources.ResourceManager(l_3)
+                self.assertIsNone(rm_3._profile("grok"))
+                with self.assertRaises(ValueError):
+                    rm_3.build_headless_cmd("grok", "go")
+                with mock.patch("hflow.resources.shutil.which", return_value="/mock/grok"), mock.patch(
+                    "hflow.resources.subprocess.run",
+                    return_value=subprocess.CompletedProcess([], 0, b"--single --always-approve --permission-mode --sandbox --no-plan --reasoning-effort"),
+                ):
+                    h_3 = rm_3.probe_runner_health("grok", force=True)
+                self.assertEqual(h_3.status, "blocked")
+                self.assertEqual(h_3.failure_domain, "config")
+
 
 if __name__ == "__main__":
     unittest.main()

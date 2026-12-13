@@ -1189,7 +1189,12 @@ class FormationOrchestrator:
         if tid:
             self.ledger.update_attempt(attempt.task.attempt_id, terminal_id=str(tid))
         self._worker_event("job.started", attempt)
-        self._worker_event("worker_spawned", attempt, terminal_id=str(tid or ""))
+        spawn_extra: dict[str, Any] = {"terminal_id": str(tid or "")}
+        if attempt.telemetry_meta.get("model_family"):
+            spawn_extra["model_family"] = str(attempt.telemetry_meta["model_family"])
+        if attempt.telemetry_meta.get("model_id"):
+            spawn_extra["model_id"] = str(attempt.telemetry_meta["model_id"])
+        self._worker_event("worker_spawned", attempt, **spawn_extra)
 
     def _reap_orphaned_claims(self, workspace: str, paths: list[str] | tuple[str, ...]) -> list[str]:
         reap_fn = getattr(self.ledger, "reap_orphaned_claims", None)
@@ -2049,13 +2054,19 @@ class FormationOrchestrator:
 
     def _verdict(self, raw: Any, attempt: _Attempt, verification: VerifyResult, kind: str) -> AuditVerdict:
         task = attempt.task
+        raw_family = ""
+        if isinstance(raw, AuditVerdict):
+            raw_family = str(raw.model_family or "").strip().lower()
+            raw = raw.to_dict()
+        elif isinstance(raw, dict):
+            raw_family = str(raw.get("model_family") or "").strip().lower()
+        launched_family = self._attempt_telemetry_meta(attempt).get("model_family", "").strip().lower()
+        actual_family = launched_family or raw_family or self._family(task.runner)
         context = dict(
-            auditor_runner=task.runner, model_family=self._family(task.runner),
+            auditor_runner=task.runner, model_family=actual_family,
             verify_passed=verification.passed, subject_sha=attempt.sha, run_id=self.run_id,
             task_id=task.task_id, attempt_id=task.attempt_id, verify_output_tail=verification.output_tail,
         )
-        if isinstance(raw, AuditVerdict):
-            raw = raw.to_dict()
         reported_sha = raw.get("subject_sha") if isinstance(raw, dict) else None
         if reported_sha and reported_sha != attempt.sha:
             return AuditVerdict(False, summary="Auditor returned a different subject SHA", decision="inconclusive", kind=kind, **context)
@@ -2077,8 +2088,29 @@ class FormationOrchestrator:
         parsed = parse_strict_verdict_json(raw if isinstance(raw, str) else "", **parse_context)
         return replace(parsed, verify_passed=verification.passed, kind=kind)
 
-    def _submit_audit(self, attempt: _Attempt, verification: VerifyResult, raw: Any, kind: str) -> tuple[AuditVerdict, Path]:
+    def _submit_audit(
+        self,
+        attempt: _Attempt,
+        verification: VerifyResult,
+        raw: Any,
+        kind: str,
+        *,
+        exclude_families: set[str] | tuple[str, ...] = (),
+    ) -> tuple[AuditVerdict, Path]:
         verdict = self._verdict(raw, attempt, verification, kind)
+        excluded = {str(f).strip().lower() for f in exclude_families if str(f).strip().lower() not in ("", "unknown", "mock")}
+        if excluded and verdict.passed:
+            actual_fam = str(verdict.model_family or "").strip().lower()
+            if actual_fam in excluded or actual_fam in ("", "unknown"):
+                verdict = replace(
+                    verdict,
+                    passed=False,
+                    decision="inconclusive",
+                    summary=(
+                        f"Auditor '{verdict.auditor_runner}' resolved to non-heterogeneous family "
+                        f"'{actual_fam or 'unknown'}' (excluded: {', '.join(sorted(excluded))})"
+                    ),
+                )
         path, verdict = self.memory.submit_verdict(verdict)
         if kind != "qa":
             self._worker_event(
@@ -2222,7 +2254,7 @@ class FormationOrchestrator:
                         from_bucket=from_bucket,
                     )
                     raw = self._headless_audit(attempt, depth=depth)
-                return self._submit_audit(attempt, verification, raw, kind)
+                return self._submit_audit(attempt, verification, raw, kind, exclude_families=excluded)
             finally:
                 self.ledger.update_attempt(
                     attempt.task.attempt_id, status=attempt_status, subject_sha=attempt.sha, error=attempt_error,

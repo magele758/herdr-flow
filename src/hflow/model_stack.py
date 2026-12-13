@@ -2306,7 +2306,7 @@ def discover_claude_config(
         target = alias_targets.get(alias, "")
         if target:
             parsed_target = parse_model_attributes("claude", target)
-            target_fam = parsed_target.family if parsed_target.family != "unknown" else (default_proxy_family or "claude")
+            target_fam = parsed_target.family if parsed_target.family != "unknown" else (default_proxy_family or "unknown")
             display = (
                 f"Claude {alias.title()} -> {target} (proxy)"
                 if target_fam != "claude"
@@ -4252,45 +4252,16 @@ class ModelStack:
         elif use_native:
             use_native = not has_selection_policy()
         if use_native:
-            fam = ""
-            if rule.cli == "claude" and native_default:
-                alias = _claude_rolling_alias(native_default)
-                live_target = live_claude_aliases.get(alias, "") if alias else ""
-                if live_target:
-                    cand_fam = detect_model_family(live_target)
-                    if cand_fam not in ("", "unknown"):
-                        fam = cand_fam
-                elif not alias:
-                    cand_fam = detect_model_family(native_default)
-                    if cand_fam not in ("", "unknown"):
-                        fam = cand_fam
-                if not fam:
-                    try:
-                        live_models, _ = discover_claude_config(env=self._env, include_history=False)
-                        live_match = _find_catalog_model(live_models, alias or native_default)
-                        if live_match is not None and live_match.family not in ("", "unknown"):
-                            fam = live_match.family
-                    except Exception:
-                        pass
-            if not fam:
-                native_entry = next(
-                    (m for m in cli_models if native_default and m.model_id.lower() == native_default.lower()),
-                    None,
-                )
-                if native_entry is not None and native_entry.family and native_entry.family != "unknown":
-                    fam = native_entry.family
-                elif native_default:
-                    fam = detect_model_family(native_default)
-                elif rule.cli == "claude" and cli_models:
-                    alias_fams = {
-                        m.family
-                        for m in cli_models
-                        if m.model_id.lower() in CLAUDE_ROLLING_ALIASES and m.family not in ("", "unknown")
-                    }
-                    fam = next(iter(alias_fams)) if len(alias_fams) == 1 else rule.family
-                else:
-                    fam = rule.family
-            if not fam or fam == "unknown":
+            if native_default:
+                fam = self.native_model_family(rule.cli, native_default, default_family=rule.family)
+            elif rule.cli == "claude" and cli_models:
+                alias_fams = {
+                    m.family
+                    for m in cli_models
+                    if m.model_id.lower() in CLAUDE_ROLLING_ALIASES and m.family not in ("", "unknown")
+                }
+                fam = next(iter(alias_fams)) if len(alias_fams) == 1 else rule.family
+            else:
                 fam = rule.family
             stat = _lookup_model_telemetry(telemetry, rule.cli, native_default, slot=canon)
             score = round(stat.reliability, 2) if (stat is not None and stat.total >= 3) else DEFAULT_RELIABILITY_PRIOR

@@ -81,6 +81,8 @@ def _resolved_model_family(
     *,
     stack: Any = None,
     config: Mapping[str, Any] | None = None,
+    ledger: Any = None,
+    host_id: str = "local",
 ) -> str:
     """Family of a bare slot after ModelStack resolution. Empty when unresolved."""
     active = _family_stack(stack, config)
@@ -90,6 +92,7 @@ def _resolved_model_family(
     if not callable(resolve):
         return ""
     raw = (runner or "").strip()
+    ex = None
     if ":" not in raw:
         runner_exec = getattr(active, "runner_executor", None)
         if callable(runner_exec):
@@ -119,6 +122,16 @@ def _resolved_model_family(
         resolved = resolve(raw)
     except Exception:
         return ""
+    if ledger is not None and ":" not in raw and ex is not None and ex[2] is not None:
+        try:
+            from . import model_stack, v1_driver
+            eff_canary = model_stack.effective_canary_rule(active, ex[2], resolved=resolved)
+            if eff_canary is not None:
+                resolved, _ = v1_driver.resolve_canary_backoff_fallback(
+                    active, ex[2].slot, ex[0], eff_canary, resolved, ledger, host_id=host_id or "local",
+                )
+        except Exception:
+            pass
     family = str(getattr(resolved, "model_family", "") or "").strip().lower()
     if not family:
         return ""
@@ -161,6 +174,8 @@ def runner_family(
     *,
     stack: Any = None,
     config: Mapping[str, Any] | None = None,
+    ledger: Any = None,
+    host_id: str = "local",
 ) -> str:
     """Return the model family for a runner.
 
@@ -175,11 +190,11 @@ def runner_family(
         active = _family_stack(stack, config)
         if active is None:
             active = ModelStack()
-        resolved = _resolved_model_family(raw, stack=active)
+        resolved = _resolved_model_family(raw, stack=active, ledger=ledger, host_id=host_id)
         if resolved:
             return resolved
         return _static_runner_family(raw)
-    resolved = _resolved_model_family(raw, stack=stack, config=config)
+    resolved = _resolved_model_family(raw, stack=stack, config=config, ledger=ledger, host_id=host_id)
     if resolved:
         return resolved
     return _static_runner_family(raw)

@@ -693,7 +693,7 @@ class ResourceManager:
                 model = resolved_model or default_model or model_stack.GROK_CLI_FALLBACK_MODEL
             else:
                 native_grok, _ = stack.raw_native_default("grok")
-                if native_grok and stack.is_disallowed_grok_model(native_grok):
+                if not native_grok or stack.is_disallowed_grok_model(native_grok):
                     return None
         if not explicit and (has_model_flag or cli == "omp"):
             cat_chk = stack.catalog(refresh=False)
@@ -914,7 +914,7 @@ class ResourceManager:
         has_model_flag = bool(executor is not None and str(executor[1].get("model_flag") or "").strip())
         if executor is not None and not has_model_flag:
             if native_block := v1_driver.native_default_block_reason(
-                stack, executor[0], runner_id.split(":", 1)[0], executor[2],
+                stack, executor[0], runner_id.split(":", 1)[0], executor[2], explicit=(":" in runner_id),
             ):
                 return self._store_failure(runner_id, native_block, "local", "config", "blocked", 0)
         is_canary = self._is_canary_slot(runner_id, stack, executor)
@@ -951,7 +951,7 @@ class ResourceManager:
             and not profile.model_id
         ):
             if native_block := v1_driver.native_default_block_reason(
-                stack, executor[0], runner_id.split(":", 1)[0], rule_chk,
+                stack, executor[0], runner_id.split(":", 1)[0], rule_chk, explicit=(":" in runner_id),
             ):
                 return self._store_failure(runner_id, native_block, "local", "config", "blocked", 0)
         now = time.time()
@@ -1671,7 +1671,11 @@ class ResourceManager:
                         raise ValueError(disabled_explicit)
                 if local_hosts:
                     if native_block := v1_driver.native_default_block_reason(
-                        stack, cli_name_chk, runner_id.split(":", 1)[0] if not has_model_flag else runner_id, rule_chk,
+                        stack,
+                        cli_name_chk,
+                        runner_id.split(":", 1)[0] if not has_model_flag else runner_id,
+                        rule_chk,
+                        explicit=(":" in runner_id),
                     ):
                         raise ValueError(native_block)
                 if local_hosts and local_effective_model:
@@ -1714,18 +1718,20 @@ class ResourceManager:
             canon_cli = executor_manifest.canonical_cli_name(cli)
             cursor_unified = self._is_unified_cursor(profile.binary) if canon_cli == "cursor-agent" else None
             telem_model = effective_argv_model or (local_effective_model if local_hosts else "")
-            if has_model_flag:
-                telem_family = profile.model_family or (
-                    model_stack.detect_model_family(telem_model) if telem_model else "unknown"
+            default_fam = str(
+                (rule.family if (effective_argv_model and rule is not None and rule.family) else meta.get("default_family"))
+                or "unknown"
+            )
+            if effective_argv_model:
+                telem_family = stack.model_effective_family(
+                    canon_cli, telem_model, catalog_family=profile.model_family, default_family=default_fam,
                 )
             elif local_hosts and telem_model:
                 telem_family = stack.native_model_family(
-                    canon_cli, telem_model, default_family=str(meta.get("default_family") or "unknown"),
+                    canon_cli, telem_model, default_family=default_fam,
                 )
             else:
                 telem_family = str(meta.get("default_family") or "unknown")
-            if telem_family == "unknown" and has_model_flag and rule is not None and rule.family:
-                telem_family = rule.family
             telem_policy = (
                 "explicit"
                 if ":" in runner_id

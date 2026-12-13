@@ -1920,11 +1920,19 @@ def native_default_block_reason(
     cli: str,
     slot: str,
     rule: model_stack.SlotRule | None,
+    *,
+    explicit: bool = False,
 ) -> str:
     """Validate the actual local native default model when `--model` will be omitted."""
     native_target, native_provider = stack.raw_native_default(cli)
+    canon_cli = model_stack._normalize_cli_name(cli)
+    if canon_cli == "grok":
+        if native_target and stack.is_disallowed_grok_model(native_target):
+            return grok_mainline_lock_text(native_target)
+        if not native_target and not explicit:
+            return grok_mainline_lock_text()
     if not native_target:
-        meta = stack.executors().get(model_stack._normalize_cli_name(cli)) or {}
+        meta = stack.executors().get(canon_cli) or {}
         has_policy = bool(
             meta.get("disabled_models")
             or stack._global_exclude_patterns()
@@ -2364,7 +2372,7 @@ def _interactive_runner_command(
                 model = model or model_stack.GROK_CLI_FALLBACK_MODEL
             else:
                 native_grok, _ = stack.raw_native_default("grok")
-                if native_grok and stack.is_disallowed_grok_model(native_grok):
+                if not native_grok or stack.is_disallowed_grok_model(native_grok):
                     raise ValueError(grok_mainline_lock_text(native_grok))
             if rule is not None and rule.slot != "grok" and (reason := _grok_slot_block_reason(stack, slot, cli, rule)):
                 raise ValueError(reason)
@@ -2380,7 +2388,7 @@ def _interactive_runner_command(
             raise ValueError(reason)
     if not argv_model:
         # `--model` is omitted (native slot or empty `model_flag`): validate the actual native default.
-        if reason := native_default_block_reason(stack, cli, slot, rule):
+        if reason := native_default_block_reason(stack, cli, slot, rule, explicit=explicit):
             raise ValueError(reason)
     backoff_model = (
         effective_slot_model(stack, cli, slot if not has_model_flag else runner, argv_model)
@@ -2401,31 +2409,13 @@ def _interactive_runner_command(
         telem_model = backoff_model or (effective_model.strip() if has_model_flag else "")
         if not telem_model and not explicit and cat_chk is not None:
             telem_model = str(cat_chk.default_model_for(cli) or "").strip()
-        telem_family = resolved_family if has_model_flag else stack.native_model_family(
-            cli, telem_model, default_family=str(meta.get("default_family") or "unknown"),
-        )
-        if not telem_family and cli == "claude" and telem_model:
-            try:
-                alias = model_stack._claude_rolling_alias(telem_model)
-                if alias:
-                    live_target = str(model_stack.claude_alias_targets(env=getattr(stack, "_env", None)).get(alias) or "").strip()
-                    if live_target:
-                        cand_fam = model_stack.detect_model_family(live_target)
-                        if cand_fam not in ("", "unknown"):
-                            telem_family = cand_fam
-                if not telem_family:
-                    live_models, _ = model_stack.discover_claude_config(
-                        env=getattr(stack, "_env", None), include_history=False,
-                    )
-                    live_match = model_stack._find_catalog_model(live_models, alias or telem_model)
-                    if live_match is not None and live_match.family not in ("", "unknown"):
-                        telem_family = live_match.family
-            except Exception:
-                pass
-        if not telem_family:
-            telem_family = model_stack.detect_model_family(telem_model)
-        if telem_family == "unknown" and has_model_flag and rule is not None and rule.family:
-            telem_family = rule.family
+        default_fam = str((rule.family if (argv_model and rule is not None and rule.family) else meta.get("default_family")) or "unknown")
+        if not argv_model:
+            telem_family = stack.native_model_family(cli, telem_model, default_family=default_fam)
+        else:
+            telem_family = stack.model_effective_family(
+                cli, telem_model, catalog_family=resolved_family, default_family=default_fam,
+            )
         telem_policy = (
             "explicit"
             if explicit

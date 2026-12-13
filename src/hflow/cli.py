@@ -1436,6 +1436,21 @@ def cmd_status(args: argparse.Namespace) -> int:
 def _submit_verdict(args: argparse.Namespace, run: dict, identity: WorkerIdentity, ledger: Ledger) -> AuditVerdict:
     data = _object(_json_file(args.file)).copy()
     live_stack = model_stack.ModelStack()
+
+    def _launched_attempt_family(attempt_id: str) -> str:
+        if not attempt_id:
+            return ""
+        try:
+            events = ledger.list_events(run["run_id"], event_types=["worker_spawned"])
+            for ev in reversed(events):
+                if ev.attempt_id == attempt_id:
+                    fam = str((ev.payload or {}).get("model_family") or "").strip().lower()
+                    if fam:
+                        return fam
+        except Exception:
+            pass
+        return ""
+
     if identity.is_worker:
         if data.get("kind") == "ui_visual":
             raise WorkerForbidden("Worker 不可提交 ui_visual 视觉验收判决")
@@ -1445,12 +1460,20 @@ def _submit_verdict(args: argparse.Namespace, run: dict, identity: WorkerIdentit
         data["attempt_id"] = identity.attempt_id
         attempt = ledger.get_attempt(identity.attempt_id)
         runner = attempt["runner"] if attempt else identity.actor
-        data.update(auditor_runner=runner, model_family=runner_family(runner, stack=live_stack))
+        attempt_host = str((attempt or {}).get("host") or "local").strip() or "local"
+        fam = _launched_attempt_family(identity.attempt_id) or runner_family(
+            runner, stack=live_stack, ledger=ledger, host_id=attempt_host,
+        )
+        data.update(auditor_runner=runner, model_family=fam)
     data["run_id"] = run["run_id"]
     data.setdefault("task_id", identity.task_id or ExecutionSpec.from_dict(run["spec"]).task_id)
     data.setdefault("attempt_id", identity.attempt_id)
     data.setdefault("auditor_runner", identity.actor or "coordinator")
-    data.setdefault("model_family", runner_family(data["auditor_runner"], stack=live_stack))
+    data.setdefault(
+        "model_family",
+        _launched_attempt_family(str(data.get("attempt_id") or ""))
+        or runner_family(data["auditor_runner"], stack=live_stack, ledger=ledger),
+    )
     data.setdefault("summary", "")
     data["passed"] = parse_strict_bool(data.get("passed"), field_name="passed")
     data["verify_passed"] = parse_strict_bool(data.get("verify_passed", False), field_name="verify_passed")
