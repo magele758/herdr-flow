@@ -102,7 +102,7 @@ def effective_cursor_tier_models(unified: bool | None = None) -> dict[str, str]:
     use_unified = cursor_agent_is_unified() if unified is None else unified
     models = dict(CURSOR_UNIFIED_TIER_MODELS if use_unified else CURSOR_TIER_MODELS)
     try:
-        from . import model_stack
+        from hflow import model_stack
         stack = model_stack.ModelStack()
         for tier in tuple(models.keys()):
             resolved = stack.resolve_slot(tier, refresh=False, unified_cursor=use_unified)
@@ -789,7 +789,7 @@ def _publish_viz_with_background_tab(publish, *, open_tab, **options) -> None:
     db_path = options.get("db_path")
     if effective_open and db_path is not None:
         try:
-            from .contracts import default_ledger_path
+            from hflow.contracts import default_ledger_path
 
             if Path(db_path).expanduser().resolve() != default_ledger_path().expanduser().resolve():
                 effective_open = False
@@ -822,7 +822,7 @@ def _publish_batch_viz(repo_root, batch_id, *, open_tab=False, no_viz=False) -> 
     if no_viz:
         return
     try:
-        from . import viz_auto
+        from hflow import viz_auto
 
         if viz_auto.viz_enabled():
             _publish_viz_with_background_tab(
@@ -3484,9 +3484,9 @@ def _probe_cli_flags(binary: str, req_flags: tuple[str, ...]) -> tuple[str, bool
 
 
 def cmd_doctor(args) -> int:
-    from . import selftest
-    from .contracts import default_ledger_path
-    from .ledger import Ledger
+    from hflow import selftest
+    from hflow.contracts import default_ledger_path
+    from hflow.ledger import Ledger
 
     ledger = Ledger() if default_ledger_path().is_file() else None
     checks = selftest.run_l2_probes(ledger=ledger, record_incidents=ledger is not None)

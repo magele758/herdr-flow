@@ -2253,7 +2253,13 @@ def discover_claude_config(
             model.context_tokens = context
         return model
 
-    models = [_parse_configured_model(default_model, "config")] if default_model else []
+    default_alias = _claude_rolling_alias(default_model) if default_model else ""
+    default_source = (
+        "config_alias"
+        if default_alias and (default_alias in alias_targets or bool(default_proxy_family))
+        else "config"
+    )
+    models = [_parse_configured_model(default_model, default_source)] if default_model else []
 
     extra_config_models = [
         base_top_model,
@@ -3700,7 +3706,7 @@ class ModelStack:
 
         if (
             fb
-            and (rule.allow_providers or rule.deny_providers)
+            and has_selection_policy()
             and cli_entry is not None
             and cli_entry.ok
             and not cli_entry.snapshot_unconfirmed

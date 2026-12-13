@@ -1358,6 +1358,26 @@ class L2ProbesAndL3EvolutionTests(unittest.TestCase):
         self.assertFalse(err_ok)
         self.assertEqual(err_text, "")
 
+        # 1200-level nested content objects must not raise RecursionError in _smoke_content_to_text
+        deep_content: Any = {"text": nonce}
+        for _ in range(1200):
+            deep_content = {"content": deep_content}
+        self.assertEqual(selftest._smoke_content_to_text(deep_content), nonce)
+
+        # Wrapper binary mapping resolves non-matching basename (e.g. team-agent) to 'omp' for shadow discovery env
+        captured_env: dict[str, str] = {}
+
+        def fake_disc_run(_cmd, **kw):
+            captured_env.update(kw.get("env") or {})
+            return _proc("[]")
+
+        wrapped = selftest._wrap_shadow_discovery_run_cmd(
+            fake_disc_run, "shadow", kernel_enforced=True, bin_to_cli={"/opt/bin/team-agent": "omp", "team-agent": "omp"},
+        )
+        with mock.patch.object(selftest.shadow_sandbox, "wrap_sandbox_exec_cmd", side_effect=lambda c, *_a, **_k: (list(c), False, "")):
+            wrapped(["/opt/bin/team-agent", "models", "--json"])
+        self.assertIn("OMP_CODING_AGENT_DIR", captured_env)
+
     def test_live_smoke_uses_discovered_catalog_and_canonical_cli_and_no_raw_cursor_preprobe(self) -> None:
         from hflow import model_stack as ms, v1_driver
 

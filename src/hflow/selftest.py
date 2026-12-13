@@ -1394,6 +1394,7 @@ def _wrap_shadow_discovery_run_cmd(
     sandbox_mode: str,
     *,
     kernel_enforced: bool = False,
+    bin_to_cli: Mapping[str, str] | None = None,
 ) -> Callable[..., subprocess.CompletedProcess[Any]]:
     if _normalize_sandbox_mode(sandbox_mode) != "shadow":
         def _passthrough(cmd: Sequence[str], **kwargs: Any) -> subprocess.CompletedProcess[Any]:
@@ -1404,7 +1405,13 @@ def _wrap_shadow_discovery_run_cmd(
 
     def _wrapped(cmd: Sequence[str], **kwargs: Any) -> subprocess.CompletedProcess[Any]:
         kwargs.setdefault("stdin", subprocess.DEVNULL)
-        binary = _cli_name_from_cmd(cmd)
+        raw_exe = str(cmd[0]).strip() if cmd else ""
+        exe_name = _cli_name_from_cmd(cmd)
+        binary = (
+            (bin_to_cli.get(raw_exe) or bin_to_cli.get(exe_name) or exe_name)
+            if bin_to_cli
+            else exe_name
+        )
         with tempfile.TemporaryDirectory(prefix=f"hflow-l2-disc-{binary}-") as probe_dir:
             probe_path = Path(probe_dir)
             base_env = kwargs.get("env")
@@ -2011,6 +2018,7 @@ def _probe_models_with_stack(
     run_cmd: Callable[..., subprocess.CompletedProcess[Any]],
     sandbox_mode: str = "shadow",
     discovered_catalog_out: dict[str, Any] | None = None,
+    bin_to_cli: Mapping[str, str] | None = None,
 ) -> list[CheckResult]:
     """Validate live model catalogs using model_stack when available."""
     results: list[CheckResult] = []
@@ -2040,7 +2048,7 @@ def _probe_models_with_stack(
 
     kernel_enforced = _l2_kernel_write_guard_active(run_cmd, sandbox_mode)
     discovery_run = _wrap_shadow_discovery_run_cmd(
-        run_cmd, sandbox_mode, kernel_enforced=kernel_enforced
+        run_cmd, sandbox_mode, kernel_enforced=kernel_enforced, bin_to_cli=bin_to_cli,
     )
     before_host = {} if kernel_enforced else _snapshot_all_host_cli_homes()
     catalog = None
@@ -2145,6 +2153,18 @@ def _probe_models_with_stack(
                     source="l2_probe",
                     failure_domain="model_not_found",
                 )
+
+    for cli_name in installed_clis:
+        entry = catalog_clis.get(cli_name) if isinstance(catalog_clis, dict) else None
+        if entry is None:
+            continue
+        entry_ok = entry.get("ok", True) if isinstance(entry, dict) else getattr(entry, "ok", True)
+        entry_models = entry.get("models", ()) if isinstance(entry, dict) else getattr(entry, "models", ())
+        entry_err = str(
+            (entry.get("error", "") if isinstance(entry, dict) else getattr(entry, "error", "")) or ""
+        ).strip()
+        if not entry_ok and not entry_models and entry_err:
+            pin_warnings.append(f"{cli_name} discovery failed: {entry_err}")
 
     dur = int((time.monotonic() - started) * 1000)
     if missing_slots or banned_slots:
@@ -2386,29 +2406,30 @@ def _looks_like_json_payload(text: str) -> bool:
 
 
 def _smoke_content_to_text(content: Any) -> str:
-    if isinstance(content, str):
-        return content
-    if isinstance(content, list):
-        parts: list[str] = []
-        for item in content:
-            if isinstance(item, str):
-                parts.append(item)
-            elif isinstance(item, dict):
-                if isinstance(item.get("text"), str):
-                    parts.append(item["text"])
-                elif "content" in item:
-                    nested = _smoke_content_to_text(item.get("content"))
-                    if nested:
-                        parts.append(nested)
-        return "\n".join(parts)
-    if isinstance(content, dict):
-        if isinstance(content.get("text"), str):
-            return content["text"]
-        if "content" in content:
-            return _smoke_content_to_text(content.get("content"))
-        if "message" in content:
-            return _smoke_content_to_text(content.get("message"))
-    return ""
+    parts: list[str] = []
+    stack: list[Any] = [content]
+    while stack:
+        current = stack.pop()
+        if isinstance(current, str):
+            if current:
+                parts.append(current)
+        elif isinstance(current, list):
+            for item in reversed(current):
+                if isinstance(item, str):
+                    parts.append(item)
+                elif isinstance(item, dict):
+                    if isinstance(item.get("text"), str):
+                        parts.append(item["text"])
+                    elif "content" in item:
+                        stack.append(item.get("content"))
+        elif isinstance(current, dict):
+            if isinstance(current.get("text"), str):
+                parts.append(current["text"])
+            elif "content" in current:
+                stack.append(current.get("content"))
+            elif "message" in current:
+                stack.append(current.get("message"))
+    return "\n".join(parts)
 
 
 def _iter_json_values(text: str) -> list[Any]:
@@ -3389,6 +3410,15 @@ def run_l2_probes(
 
     # Live model catalog sanity (once per listable CLI)
     discovered_catalog_box: dict[str, Any] = {}
+    bin_to_cli: dict[str, str] = {}
+    for cli_key, cfg_bin in configured_bins.items():
+        bin_to_cli[cfg_bin] = cli_key
+        bin_to_cli[Path(cfg_bin).name] = cli_key
+    for cli_key, meta_item in cli_metas.items():
+        resolved_path = str((meta_item or {}).get("path") or "").strip()
+        if resolved_path:
+            bin_to_cli[resolved_path] = cli_key
+            bin_to_cli[Path(resolved_path).name] = cli_key
     discovery_which = (
         (lambda name: _find_cli_binary(name) if name in configured_bins else which_fn(name))
         if configured_bins
@@ -3404,6 +3434,7 @@ def run_l2_probes(
                 run_cmd=run_fn,
                 sandbox_mode=mode,
                 discovered_catalog_out=discovered_catalog_box,
+                bin_to_cli=bin_to_cli,
             )
         )
     else:

@@ -1604,6 +1604,33 @@ class ManifestDriverWiringTests(unittest.TestCase):
             self.assertEqual(proc.returncode, 0, proc.stderr)
             self.assertTrue((hflow_home / "ledger.db").is_file())
 
+    def test_v1_driver_has_zero_relative_imports_and_runs_doctor_as_script(self) -> None:
+        import sys
+
+        src = Path(v1_driver.__file__).read_text(encoding="utf-8")
+        self.assertNotRegex(src, r"(?m)^\s*from\s+\.")
+        with tempfile.TemporaryDirectory() as td:
+            hflow_home = Path(td) / "script-doc"
+            hflow_home.mkdir()
+            (hflow_home / "config.json").write_text(json.dumps({
+                "model_stack": {"pins": {"cursor-mid": "grok-audit@500k"}},
+            }), encoding="utf-8")
+            env = {**os.environ, "HFLOW_HOME": str(hflow_home), "PYTHONDONTWRITEBYTECODE": "1"}
+            code = (
+                "import importlib.util\n"
+                f"spec = importlib.util.spec_from_file_location('v1_script', {str(Path(v1_driver.__file__).resolve())!r})\n"
+                "mod = importlib.util.module_from_spec(spec)\n"
+                "spec.loader.exec_module(mod)\n"
+                "assert not mod.__package__\n"
+                "models = mod.effective_cursor_tier_models(unified=False)\n"
+                "assert models['cursor-mid'] == 'grok-audit@500k', models\n"
+            )
+            proc = subprocess.run(
+                [sys.executable, "-B", "-c", code],
+                env=env, stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=15, check=False,
+            )
+            self.assertEqual(proc.returncode, 0, proc.stderr)
+
 
 if __name__ == "__main__":
     unittest.main()

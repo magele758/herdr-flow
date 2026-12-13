@@ -2240,12 +2240,16 @@ class TestCatalogDrift(ModelStackBaseTestCase):
                 chosen = qa_closeout.select_audit_runner("codex", ["claude:sonnet", "grok"], config={})
                 self.assertEqual(chosen, "grok")
 
-            # Live explicit re-binding of sonnet back to a Claude model also overrides a stale openai catalog
+            # Live explicit re-binding of sonnet back to a Claude model (including as default) gets config_alias
             (claude_dir / "settings.json").write_text(json.dumps({
+                "model": "sonnet",
                 "env": {
                     "ANTHROPIC_DEFAULT_SONNET_MODEL": "claude-sonnet-4-6",
                 }
             }), encoding="utf-8")
+            cfg_models, _ = ms.discover_claude_config(env=env, include_history=False)
+            sonnet_cfg = next(m for m in cfg_models if m.model_id == "sonnet")
+            self.assertEqual(sonnet_cfg.source, "config_alias")
             stale_openai_cat = ms.CatalogSnapshot(
                 clis={
                     "claude": ms.CliCatalogEntry(
@@ -2258,7 +2262,7 @@ class TestCatalogDrift(ModelStackBaseTestCase):
             rebound_stack = ms.ModelStack(catalog=stale_openai_cat, config={}, env=env)
             self.assertEqual(rebound_stack.resolve_slot("claude:sonnet", refresh=False).model_family, "claude")
 
-            # F06: Confirmed OMP catalog (even when all models are filtered by disabled_models) rejects unconfirmed static fallback
+            # F06: Confirmed OMP catalog emptied by disabled_models rejects unconfirmed static fallback even without allow_providers
             omp_catalog = ms.CatalogSnapshot(
                 clis={
                     "omp": ms.CliCatalogEntry(
@@ -2281,7 +2285,12 @@ class TestCatalogDrift(ModelStackBaseTestCase):
                             "family": "glm",
                             "allow_providers": ["allowed"],
                             "fallback_model": "allowed/nonexistent-glm",
-                        }
+                        },
+                        "omp-no-provider-constraint": {
+                            "cli": "omp",
+                            "family": "glm",
+                            "fallback_model": "vendor/glm-missing",
+                        },
                     }
                 },
             }
@@ -2289,6 +2298,9 @@ class TestCatalogDrift(ModelStackBaseTestCase):
             omp_res = omp_stack.resolve_slot("omp-custom", refresh=False)
             self.assertEqual(omp_res.source, "unavailable")
             self.assertEqual(omp_res.model_id, "")
+            omp_res2 = omp_stack.resolve_slot("omp-no-provider-constraint", refresh=False)
+            self.assertEqual(omp_res2.source, "unavailable")
+            self.assertEqual(omp_res2.model_id, "")
 
             # F10: pin_slot refuses saving a pin on a disabled executor
             cfg_path = root / "config.json"
