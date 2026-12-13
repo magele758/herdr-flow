@@ -174,6 +174,7 @@ class _Attempt:
     teardown_failed: bool = False
     failover_count: int = 0
     telemetry_meta: dict[str, str] = field(default_factory=dict)
+    telemetry_override: bool = False
 
 
 class _RunEvents:
@@ -1194,6 +1195,7 @@ class FormationOrchestrator:
         if not attempt.started_at:
             attempt.started_at = time.monotonic()
         handle = attempt.handle
+        attempt.telemetry_override = False
         self._capture_handle_telemetry(attempt, handle)
         tid = handle.get("terminal_id") or handle.get("tid") if isinstance(handle, dict) else getattr(handle, "terminal_id", "")
         launch_fam = str(attempt.telemetry_meta.get("model_family") or "").strip().lower()
@@ -1397,13 +1399,15 @@ class FormationOrchestrator:
     def _capture_handle_telemetry(attempt: _Attempt | None, handle: Any = None) -> dict[str, str]:
         if attempt is None:
             return {}
+        saved = getattr(attempt, "telemetry_meta", None)
+        if getattr(attempt, "telemetry_override", False) and isinstance(saved, dict) and saved:
+            return dict(saved)
         source = handle if handle is not None else getattr(attempt, "handle", None)
         if isinstance(source, dict) and isinstance(source.get("telemetry_meta"), dict):
             captured = {str(k): str(v or "") for k, v in source["telemetry_meta"].items()}
             if captured:
                 attempt.telemetry_meta = captured
                 return captured
-        saved = getattr(attempt, "telemetry_meta", None)
         return dict(saved) if isinstance(saved, dict) and saved else {}
 
     @staticmethod
@@ -3323,7 +3327,7 @@ class FormationOrchestrator:
                     if from_bucket and not resources_module.is_model_capacity_error(quota_reason):
                         tried_driver_buckets.add(from_bucket)
                     tried_drivers.add(_runner_id(from_runner))
-                    nav_family = self._family(navigator.task.runner)
+                    nav_family = self._attempt_family(navigator)
                     exclude_fams = (
                         {nav_family}
                         if nav_family and nav_family not in ("", "unknown", "mock")
@@ -3418,7 +3422,12 @@ class FormationOrchestrator:
                     driver_fam = self._attempt_family(driver)
                     if driver_fam in ("", "unknown", "any", "mock"):
                         return
-                    nav_fam = self._attempt_family(navigator) if navigator.handle is not None else self._family(navigator.task.runner)
+                    if navigator.handle is not None:
+                        handle_meta = navigator.handle.get("telemetry_meta") if isinstance(navigator.handle, dict) else None
+                        handle_fam = str((handle_meta or {}).get("model_family") or "").strip().lower()
+                        nav_fam = ("unknown" if handle_fam == "any" else handle_fam) or self._family(navigator.task.runner)
+                    else:
+                        nav_fam = self._family(navigator.task.runner)
                     if nav_fam not in (driver_fam, "", "unknown", "any") and navigator.task.runner != driver.task.runner:
                         return
                     nav_candidates = (
@@ -3578,18 +3587,35 @@ class FormationOrchestrator:
                                 work_dir, driver.sha, turn_root,
                                 hydrate=bool(self.spec.verify_command),
                             )
-                            reviewer = replace(navigator, task=replace(navigator.task, work_dir=turn_dir))
+                            nav_handle_meta = (
+                                {str(k): str(v or "") for k, v in navigator.handle["telemetry_meta"].items()}
+                                if isinstance(navigator.handle, dict) and isinstance(navigator.handle.get("telemetry_meta"), dict)
+                                else dict(navigator.telemetry_meta)
+                            )
+                            reviewer = replace(
+                                navigator,
+                                task=replace(navigator.task, work_dir=turn_dir),
+                                telemetry_meta=nav_handle_meta,
+                                telemetry_override=False,
+                            )
                             verification = self._verify(
                                 reviewer, self.spec.verify_command, check_id=f"pair-{turns}", deadline=deadline,
                             )
                             raw = self._navigator_response(navigator, driver, deadline, turns)
                             if raw is None:
-                                reviewer = replace(reviewer, handle=None, telemetry_meta={})
+                                reviewer = replace(reviewer, handle=None, telemetry_meta={}, telemetry_override=False)
                                 raw = self._before_deadline(deadline, self._headless_audit, reviewer, depth="strict")
                                 if reviewer.telemetry_meta:
                                     navigator.telemetry_meta = dict(reviewer.telemetry_meta)
-                                    if isinstance(navigator.handle, dict):
-                                        navigator.handle = {**navigator.handle, "telemetry_meta": dict(reviewer.telemetry_meta)}
+                                    navigator.telemetry_override = True
+                            else:
+                                navigator.telemetry_override = False
+                                self._capture_handle_telemetry(navigator, navigator.handle)
+                                reviewer = replace(
+                                    reviewer,
+                                    telemetry_override=False,
+                                    telemetry_meta=dict(navigator.telemetry_meta),
+                                )
                             nav_quota_reason = self._quota_failure_reason(raw)
                             driver_fam = self._attempt_family(driver)
                             pair_exclude = (
@@ -3664,12 +3690,12 @@ class FormationOrchestrator:
                                         task=replace(navigator.task, work_dir=turn_dir),
                                         handle=None,
                                         telemetry_meta={},
+                                        telemetry_override=False,
                                     )
                                     raw = self._before_deadline(deadline, self._headless_audit, reviewer, depth="strict")
                                     if reviewer.telemetry_meta:
                                         navigator.telemetry_meta = dict(reviewer.telemetry_meta)
-                                        if isinstance(navigator.handle, dict):
-                                            navigator.handle = {**navigator.handle, "telemetry_meta": dict(reviewer.telemetry_meta)}
+                                        navigator.telemetry_override = True
                                     nav_quota_reason = self._quota_failure_reason(raw)
                                     if nav_quota_reason:
                                         alt_meta = self._attempt_telemetry_meta(reviewer)

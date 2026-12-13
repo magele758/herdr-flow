@@ -5495,6 +5495,8 @@ class HerdrAppModProbeTests(unittest.TestCase):
                         }
                     def send_fix(self, handle, round_idx, defects, feedback_text):
                         return handle
+                    def send_message(self, handle, message):
+                        return True
                     def wait_worker(self, handle, timeout=60):
                         return {"ok": True, "subject_sha": base_sha}
                     def run_audit(self, work_dir, runner, *, depth="strict", subject_sha="", criteria=None, readonly=True):
@@ -5525,6 +5527,316 @@ class HerdrAppModProbeTests(unittest.TestCase):
             self.assertEqual(nav_rows[-1][0], "claude")
             self.assertEqual(nav_rows[-1][1], "proxy/internal-prod")
             self.assertEqual(nav_rows[-1][2], "unknown")
+
+    def test_audit_vrd_466e_three_regressions(self):
+        """Regression tests for all 3 P1 findings from blind audit vrd-466e78d4aef3."""
+        from contextlib import closing
+        import sqlite3
+        from hflow import executor as hflow_executor
+        from hflow import formations, model_stack, qa_closeout, resources, v1_driver
+        from hflow.comms import EventComms
+        from hflow.contracts import ExecutionSpec, QaPolicy, RunnerProfile
+        from hflow.ledger import Ledger
+        from hflow.memory import SharedMemory
+
+        with TemporaryDirectory() as tmp, _isolated_cli_home() as fake_home:
+            root = Path(tmp)
+            hflow_home = root / "hflow-home"
+            hflow_home.mkdir()
+            clean_env = {
+                "HFLOW_HOME": str(hflow_home),
+                "CODEX_HOME": str(fake_home / ".codex"),
+                "HC_TERMINAL_ID": "",
+                "ANTHROPIC_MODEL": "",
+                "ANTHROPIC_BASE_URL": "",
+                "ANTHROPIC_DEFAULT_SONNET_MODEL": "",
+                "ANTHROPIC_DEFAULT_OPUS_MODEL": "",
+                "ANTHROPIC_DEFAULT_HAIKU_MODEL": "",
+                "CLAUDE_CODE_SUBAGENT_MODEL": "",
+            }
+
+            # 1) Stale catalog snapshot created with ANTHROPIC_MODEL=glm-5 must NOT resurrect `glm-5` / `glm`
+            #    after live Claude config/env is cleared (tested with both normal and empty model_flag, with & without settings.json).
+            env_stale = {**clean_env, "ANTHROPIC_MODEL": "glm-5"}
+            with mock.patch.dict(os.environ, env_stale, clear=False):
+                stale_models, stale_def = model_stack.discover_claude_config(env=os.environ)
+                self.assertEqual(stale_def, "glm-5")
+                stale_cat = model_stack.CatalogSnapshot(
+                    clis={
+                        "claude": model_stack.CliCatalogEntry(
+                            binary="claude",
+                            ok=True,
+                            discovered_at="2026-12-13T00:00:00Z",
+                            default_model=stale_def,
+                            models=stale_models,
+                        )
+                    }
+                )
+                model_stack.save_catalog(stale_cat)
+
+            l_1 = Ledger(db_path=root / "466e-1.db")
+            for settings_state in ("no-file", "empty-file"):
+                settings_path = fake_home / ".claude" / "settings.json"
+                if settings_state == "no-file":
+                    settings_path.unlink(missing_ok=True)
+                else:
+                    settings_path.write_text(json.dumps({}), encoding="utf-8")
+                for mode_name, cfg_payload in (
+                    ("normal-flag", {"model_stack": {"slots": {"claude": {"family": "any"}}}}),
+                    (
+                        "empty-flag",
+                        {
+                            "executors": {"claude": {"model_flag": ""}},
+                            "model_stack": {"slots": {"claude": {"family": "any"}}},
+                        },
+                    ),
+                ):
+                    label = f"{settings_state}/{mode_name}"
+                    (hflow_home / "config.json").write_text(json.dumps(cfg_payload), encoding="utf-8")
+                    with mock.patch.dict(os.environ, clean_env, clear=False):
+                        st_1 = model_stack.ModelStack()
+                        self.assertEqual(st_1.raw_native_default("claude"), ("", ""), label)
+                        self.assertEqual(st_1.catalog(refresh=False).default_model_for("claude"), "", label)
+                        res_1 = st_1.resolve_slot("claude", refresh=False)
+                        self.assertEqual(res_1.model_id, "", label)
+                        self.assertEqual(res_1.effective_model, "", label)
+                        self.assertEqual(res_1.model_family, "unknown", label)
+                        rm_1 = resources.ResourceManager(l_1)
+                        self.assertEqual(rm_1._profile("claude").model_family, "unknown", label)
+                        self.assertEqual(qa_closeout.runner_family("claude", stack=st_1), "unknown", label)
+                        v3_t1: dict[str, Any] = {}
+                        rm_1.build_headless_cmd("claude", "go", telemetry_out=v3_t1)
+                        self.assertEqual(v3_t1["model_id"], "", label)
+                        self.assertEqual(v3_t1["model_family"], "unknown", label)
+                        v1_t1: dict[str, Any] = {}
+                        v1_driver._interactive_runner_command(
+                            "claude", "go", hflow_home, str(hflow_home), telemetry_out=v1_t1, ledger_db=l_1.db_path,
+                        )
+                        self.assertEqual(v1_t1["model_id"], "", label)
+                        self.assertEqual(v1_t1["model_family"], "unknown", label)
+
+            # 2) Explicit `codex:gpt-5` under empty `model_flag=""` must resolve via native default (staying `unknown`
+            #    when native default is unconfirmed and `family="any"`), matching headless and Herdr launches.
+            (hflow_home / "config.json").write_text(
+                json.dumps({
+                    "executors": {"codex": {"model_flag": ""}},
+                    "model_stack": {"slots": {"codex": {"family": "any"}}},
+                }),
+                encoding="utf-8",
+            )
+            l_2 = Ledger(db_path=root / "466e-2.db")
+            with mock.patch.dict(os.environ, clean_env, clear=False):
+                st_2 = model_stack.ModelStack()
+                res_2 = st_2.resolve_slot("codex:gpt-5", refresh=False)
+                self.assertEqual(res_2.source, "native")
+                self.assertEqual(res_2.model_id, "")
+                self.assertEqual(res_2.effective_model, "")
+                self.assertEqual(res_2.model_family, "unknown")
+                self.assertEqual(qa_closeout.runner_family("codex:gpt-5", stack=st_2), "unknown")
+                self.assertEqual(qa_closeout.runner_family("codex:gpt-5"), "unknown")
+                rm_2 = resources.ResourceManager(l_2)
+                prof_2 = rm_2._profile("codex:gpt-5")
+                self.assertIsNotNone(prof_2)
+                self.assertEqual(prof_2.model_id, "")
+                self.assertEqual(prof_2.model_family, "unknown")
+                v3_t2: dict[str, Any] = {}
+                v3_cmd2 = rm_2.build_headless_cmd("codex:gpt-5", "go", telemetry_out=v3_t2)
+                self.assertNotIn("gpt-5", v3_cmd2)
+                self.assertEqual(v3_t2["model_id"], "")
+                self.assertEqual(v3_t2["model_family"], "unknown")
+                v1_t2: dict[str, Any] = {}
+                v1_cmd2 = v1_driver._interactive_runner_command(
+                    "codex:gpt-5", "go", hflow_home, str(hflow_home), telemetry_out=v1_t2, ledger_db=l_2.db_path,
+                )
+                self.assertNotIn("gpt-5", v1_cmd2)
+                self.assertEqual(v1_t2["model_id"], "")
+                self.assertEqual(v1_t2["model_family"], "unknown")
+
+            # 3) Pair headless fallback must NEVER replace `navigator.handle`:
+            #    (a) quota failover stops the original tracked persistent Navigator BEFORE launching replacement audit;
+            #    (b) if Turn 1 falls back to headless (`proxy/internal-prod`/`unknown`) and Turn 2 persistent Claude succeeds,
+            #        `runner_telemetry` records `sonnet`/`claude` and `_qa_closeout` receives `exclude_families={"claude"}`.
+            repo_3 = root / "repo-pair-466e"
+            repo_3.mkdir()
+            subprocess.run(["git", "init", "-q"], cwd=repo_3, check=True)
+            subprocess.run(["git", "config", "user.email", "t@example.com"], cwd=repo_3, check=True)
+            subprocess.run(["git", "config", "user.name", "Test"], cwd=repo_3, check=True)
+            (repo_3 / "a.txt").write_text("v1\n", encoding="utf-8")
+            subprocess.run(["git", "add", "a.txt"], cwd=repo_3, check=True)
+            subprocess.run(["git", "commit", "-qm", "init"], cwd=repo_3, check=True)
+            base_sha = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=repo_3, text=True).strip()
+
+            (fake_home / ".claude" / "settings.json").write_text(json.dumps({"model": "sonnet"}), encoding="utf-8")
+            (hflow_home / "config.json").write_text(json.dumps({}), encoding="utf-8")
+
+            # (3a) Quota failover after headless fallback must stop original handle BEFORE spawning replacement audit.
+            l_3a = Ledger(db_path=root / "466e-3a.db")
+            spec_3a = ExecutionSpec(
+                task_id="task-466e-3a", project="demo", repo_path=str(repo_3),
+                title="pair-quota-handle-identity", description="test", run_id="run-466e-3a",
+                formation="pair", runners=["codex", "claude", "agy"], max_pair_cycles=1,
+                qa_policy=QaPolicy(max_fix_rounds=1, max_duration_secs=60, skip_audit=True, enable_quota_failover=True),
+            )
+            comms_3a = EventComms(l_3a)
+            order_3a: list[str] = []
+            with mock.patch.dict(os.environ, clean_env, clear=False):
+                rm_3a = resources.ResourceManager(l_3a)
+                real_exec_3a = hflow_executor.HerdrFleetWorkerExecutor(spec_3a, ledger=l_3a, comms=comms_3a, resources=rm_3a)
+                tracked_nav_handles: list[dict[str, Any]] = []
+
+                class _QuotaPairExec:
+                    def available_runners(self, readonly: bool = False):
+                        return [
+                            RunnerProfile("codex", "headless", "codex", "gpt-5", "openai", supports_readonly=True),
+                            RunnerProfile("claude", "headless", "claude", "sonnet", "claude", supports_readonly=True),
+                            RunnerProfile("agy", "headless", "agy", "gemini-4-pro", "gemini", supports_readonly=True),
+                        ]
+                    def create_worktree(self, repo_path: str, branch: str, *, source_dir: str, base_sha: str = ""):
+                        return str(repo_3)
+                    def spawn_worker(self, task):
+                        h = {
+                            "tid": f"t-{task.role}",
+                            "task": task,
+                            "telemetry_meta": {
+                                "cli": task.runner,
+                                "model_id": "gpt-5" if task.runner == "codex" else "sonnet",
+                                "model_family": "openai" if task.runner == "codex" else "claude",
+                            },
+                        }
+                        if task.role == "navigator":
+                            tracked_nav_handles.append(h)
+                            real_exec_3a._workers.append(h)
+                        return h
+                    def send_fix(self, handle, round_idx, defects, feedback_text):
+                        return handle
+                    def send_message(self, handle, message):
+                        return True
+                    def wait_worker(self, handle, timeout=60):
+                        return {"ok": True, "subject_sha": base_sha}
+                    def run_audit(self, work_dir, runner, *, depth="strict", subject_sha="", criteria=None, readonly=True):
+                        order_3a.append(f"audit:{runner}")
+                        if runner == "claude":
+                            return {
+                                "passed": False, "decision": "inconclusive",
+                                "summary": "QUOTA_EXHAUSTED: usage limit reached",
+                                "failure_domain": "quota_exhausted",
+                                "telemetry_meta": {"cli": "claude", "model_id": "proxy/internal-prod", "model_family": "unknown"},
+                            }
+                        return {
+                            "passed": False, "decision": "fail", "summary": "alt fail", "defects": ["d1"],
+                            "model_family": "gemini",
+                            "telemetry_meta": {"cli": "agy", "model_id": "gemini-4-pro", "model_family": "gemini"},
+                        }
+                    def cleanup_worker(self, handle, *, remove_worktree=False):
+                        if handle in real_exec_3a._workers:
+                            order_3a.append("stop_tracked_nav")
+                            real_exec_3a._workers.remove(handle)
+                        return {"ok": True, "errors": []}
+                    def write_checkpoint(self, path, checkpoint):
+                        Path(path).parent.mkdir(parents=True, exist_ok=True)
+                        Path(path).write_text(json.dumps(checkpoint), encoding="utf-8")
+
+                orch_3a = formations.FormationOrchestrator(
+                    spec=spec_3a, executor=_QuotaPairExec(), ledger=l_3a, comms=comms_3a,
+                    memory=SharedMemory(l_3a, comms_3a), resources=rm_3a, no_viz=True,
+                )
+                with mock.patch.object(orch_3a, "_navigator_response", return_value=None):
+                    orch_3a.execute()
+
+            self.assertEqual(len(tracked_nav_handles), 1)
+            self.assertNotIn(tracked_nav_handles[0], real_exec_3a._workers)
+            self.assertEqual(order_3a, ["audit:claude", "stop_tracked_nav", "audit:agy"])
+
+            # (3b) Turn 1 headless fallback (`proxy/internal-prod`/`unknown`) -> Turn 2 persistent Claude Navigator pass
+            #      must record `sonnet`/`claude` in `runner_telemetry` and exclude `claude` in `_qa_closeout`.
+            l_3b = Ledger(db_path=root / "466e-3b.db")
+            spec_3b = ExecutionSpec(
+                task_id="task-466e-3b", project="demo", repo_path=str(repo_3),
+                title="pair-turn2-persistent-restore", description="test", run_id="run-466e-3b",
+                formation="pair", runners=["codex", "claude", "agy"], max_pair_cycles=2,
+                verify_command="true",
+                qa_policy=QaPolicy(max_fix_rounds=2, max_duration_secs=60, skip_audit=True),
+            )
+            comms_3b = EventComms(l_3b)
+            closeout_excludes: list[set[str]] = []
+            nav_handles_3b: list[dict[str, Any]] = []
+            cleaned_handles_3b: list[dict[str, Any]] = []
+
+            class _TwoTurnPairExec:
+                def available_runners(self, readonly: bool = False):
+                    return [
+                        RunnerProfile("codex", "headless", "codex", "gpt-5", "openai", supports_readonly=True),
+                        RunnerProfile("claude", "headless", "claude", "sonnet", "claude", supports_readonly=True),
+                        RunnerProfile("agy", "headless", "agy", "gemini-4-pro", "gemini", supports_readonly=True),
+                    ]
+                def create_worktree(self, repo_path: str, branch: str, *, source_dir: str, base_sha: str = ""):
+                    return str(repo_3)
+                def spawn_worker(self, task):
+                    h = {
+                        "tid": f"t-{task.role}",
+                        "telemetry_meta": {
+                            "cli": task.runner,
+                            "model_id": "gpt-5" if task.runner == "codex" else "sonnet",
+                            "model_family": "openai" if task.runner == "codex" else "claude",
+                        },
+                    }
+                    if task.role == "navigator":
+                        nav_handles_3b.append(h)
+                    return h
+                def send_fix(self, handle, round_idx, defects, feedback_text):
+                    return handle
+                def send_message(self, handle, message):
+                    return True
+                def wait_worker(self, handle, timeout=60):
+                    return {"ok": True, "subject_sha": base_sha}
+                def run_verify(self, command, work_dir, *, subject_sha=""):
+                    return {"status": "pass", "output_tail": "ok"}
+                def run_audit(self, work_dir, runner, *, depth="strict", subject_sha="", criteria=None, readonly=True):
+                    return {
+                        "passed": False, "decision": "fail", "summary": "turn1 headless fail",
+                        "defects": ["fix-1"], "model_family": "unknown",
+                        "telemetry_meta": {"cli": "claude", "model_id": "proxy/internal-prod", "model_family": "unknown"},
+                    }
+                def cleanup_worker(self, handle, *, remove_worktree=False):
+                    cleaned_handles_3b.append(handle)
+                    return {"ok": True, "errors": []}
+                def write_checkpoint(self, path, checkpoint):
+                    Path(path).parent.mkdir(parents=True, exist_ok=True)
+                    Path(path).write_text(json.dumps(checkpoint), encoding="utf-8")
+
+            with mock.patch.dict(os.environ, clean_env, clear=False):
+                rm_3b = resources.ResourceManager(l_3b)
+                orch_3b = formations.FormationOrchestrator(
+                    spec=spec_3b, executor=_TwoTurnPairExec(), ledger=l_3b, comms=comms_3b,
+                    memory=SharedMemory(l_3b, comms_3b), resources=rm_3b, no_viz=True,
+                )
+
+                def _nav_resp(_nav, _drv, _dl, turn_num):
+                    if turn_num == 1:
+                        return None
+                    return {"passed": True, "decision": "pass", "summary": "turn2 persistent pass"}
+
+                def _capture_closeout(attempt, reviewers, *, context=None, exclude_families=(), require_known_family=False):
+                    closeout_excludes.append(set(exclude_families))
+                    return {"ok": True, "passed": True, "status": "completed"}
+
+                with (
+                    mock.patch.object(orch_3b, "_navigator_response", side_effect=_nav_resp),
+                    mock.patch.object(orch_3b, "_qa_closeout", side_effect=_capture_closeout),
+                ):
+                    res_3b = orch_3b.execute()
+                self.assertTrue(res_3b.get("passed"), res_3b)
+
+            self.assertEqual(len(nav_handles_3b), 1)
+            self.assertTrue(any(h is nav_handles_3b[0] for h in cleaned_handles_3b))
+            self.assertEqual(closeout_excludes, [{"claude"}])
+            with closing(sqlite3.connect(l_3b.db_path)) as conn:
+                nav_rows_3b = conn.execute(
+                    "SELECT runner_id, model_id, model_family FROM runner_telemetry WHERE role = 'navigator' ORDER BY id ASC"
+                ).fetchall()
+            self.assertGreaterEqual(len(nav_rows_3b), 1)
+            self.assertEqual(nav_rows_3b[-1], ("claude", "sonnet", "claude"))
+            self.assertTrue(all(row == ("claude", "sonnet", "claude") for row in nav_rows_3b), nav_rows_3b)
 
 
 if __name__ == "__main__":

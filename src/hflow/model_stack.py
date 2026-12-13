@@ -2101,6 +2101,24 @@ def _read_claude_stats_cache_models(stats_path: Path) -> list[str]:
     return found
 
 
+def _entry_default_came_from_live_config(
+    entry: CliCatalogEntry | None,
+    cli: str,
+    *,
+    env: Mapping[str, str] | None = None,
+) -> bool:
+    """Return True when a cached Claude/Codex `default_model` originated from live config/env discovery."""
+    if entry is None:
+        return False
+    dmid = (entry.default_model or next((m.model_id for m in entry.models if m.is_default), "")).strip().lower()
+    if not dmid:
+        return False
+    for m in entry.models:
+        if m.model_id.strip().lower() == dmid and m.source in ("config", "config_alias"):
+            return True
+    return False
+
+
 def claude_default_and_aliases(
     *,
     env: Mapping[str, str] | None = None,
@@ -3650,9 +3668,15 @@ class ModelStack:
                 if effective_default and self._configured_model_disabled_reason("claude", effective_default):
                     effective_default = ""
                     clear_default = True
+                cl_from_live = self._explicit_catalog is None and _entry_default_came_from_live_config(
+                    entry, "claude", env=self._env,
+                )
+                if cl_from_live and not live_cl_default and (effective_default or any(m.is_default for m in filtered_models)):
+                    effective_default = ""
+                    filtered_models = [replace(m, is_default=False) if m.is_default else m for m in filtered_models]
                 if (
                     live_cl_default
-                    and (not filtered_models or clear_default or not effective_default)
+                    and (cl_from_live or not filtered_models or clear_default or not effective_default)
                     and not self._configured_model_disabled_reason("claude", live_cl_default)
                     and not (global_excludes and any(_matches_pattern(live_cl_default, pat) for pat in global_excludes))
                 ):
@@ -3670,6 +3694,12 @@ class ModelStack:
                     live_cx_models, live_cx_default = discover_codex_config(env=self._env, include_cache=False)
                 except Exception:
                     live_cx_models, live_cx_default = [], ""
+                cx_from_live = self._explicit_catalog is None and _entry_default_came_from_live_config(
+                    entry, "codex", env=self._env,
+                )
+                if cx_from_live and not live_cx_default and (effective_default or any(m.is_default for m in filtered_models)):
+                    effective_default = ""
+                    filtered_models = [replace(m, is_default=False) if m.is_default else m for m in filtered_models]
                 if live_cx_default:
                     live_cx_blocked = (
                         live_cx_default.lower() in disabled
@@ -3677,7 +3707,7 @@ class ModelStack:
                     )
                     if live_cx_blocked:
                         effective_default = ""
-                    elif not filtered_models or clear_default or not effective_default:
+                    elif cx_from_live or not filtered_models or clear_default or not effective_default:
                         effective_default = live_cx_default
                         if not filtered_models:
                             live_match = _find_catalog_model(live_cx_models, live_cx_default, cli="codex")
@@ -3737,6 +3767,10 @@ class ModelStack:
                         canon_cli, cfg_default, match.provider if match is not None else "",
                     )
                     return cfg_default, prov
+                if self._explicit_catalog is None and _entry_default_came_from_live_config(
+                    raw_entry, "claude", env=self._env,
+                ):
+                    return "", ""
             except Exception:
                 pass
         if canon_cli == "codex":
@@ -3750,6 +3784,10 @@ class ModelStack:
                         or (live_match.provider if live_match is not None else "")
                     )
                     return live_default, prov
+                if self._explicit_catalog is None and _entry_default_came_from_live_config(
+                    raw_entry, "codex", env=self._env,
+                ):
+                    return "", ""
             except Exception:
                 pass
         if raw_entry is not None and raw_entry.default_model:
@@ -3913,6 +3951,38 @@ class ModelStack:
             default_fam = str(meta.get("default_family") or "unknown")
 
         catalog = self.catalog(refresh=refresh)
+        if executor is not None and cli != "omp" and not str(meta.get("model_flag") or "").strip():
+            raw_default_mid, _ = self.raw_native_default(cli)
+            native_default = raw_default_mid or (catalog.default_model_for(cli) if catalog is not None else "")
+            if native_default:
+                fam = self.native_model_family(cli, native_default, default_family=default_fam)
+            else:
+                fam = default_fam
+            if fam.strip().lower() == "any":
+                fam = "unknown"
+            warning = ""
+            score = 1.0
+            if native_default:
+                if cli == "grok" and self._grok_model_disallowed(native_default):
+                    warning = f"Native default '{native_default}' is disallowed on Grok CLI"
+                    score = 0.0
+                elif disabled_reason := self.disabled_model_reason(cli, native_default):
+                    warning = disabled_reason
+                    score = 0.0
+            return ResolvedSlot(
+                slot=raw_spec.strip(),
+                cli=cli,
+                tier=tier,
+                model_id="",
+                effective_model=native_default,
+                model_family=fam,
+                quota_bucket=self._quota_bucket(cli, native_default, slot_rule=rule, executor_meta=meta, catalog=catalog),
+                source="native",
+                score=score,
+                pinned=False,
+                warning=warning,
+                candidates_considered=1,
+            )
         cli_models = catalog.models_for(cli) if catalog is not None else []
         match = _find_catalog_model(cli_models, model)
         if cli == "claude" and (alias := _claude_rolling_alias(model)):

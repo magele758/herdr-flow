@@ -99,7 +99,7 @@ def _resolved_model_family(
             ex = runner_exec(raw)
         except Exception:
             ex = None
-        if ":" not in raw and ex is not None and not str(ex[1].get("model_flag") or "").strip():
+        if ex is not None and ex[0] != "omp" and not str(ex[1].get("model_flag") or "").strip():
             raw_native_fn = getattr(active, "raw_native_default", None)
             native_fam_fn = getattr(active, "native_model_family", None)
             if callable(raw_native_fn) and callable(native_fam_fn):
