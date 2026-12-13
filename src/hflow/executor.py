@@ -1331,6 +1331,11 @@ class HerdrFleetWorkerExecutor:
                 pass
             raise RuntimeError(err_msg)
         except subprocess.TimeoutExpired as exc:
+            out_raw = exc.stdout.decode("utf-8", errors="replace") if isinstance(exc.stdout, bytes) else str(exc.stdout or "")
+            err_raw = exc.stderr.decode("utf-8", errors="replace") if isinstance(exc.stderr, bytes) else str(exc.stderr or "")
+            matched = resources.detect_quota_exhausted(f"{err_raw}\n{out_raw}")
+            if matched:
+                return self._quota_audit_verdict(runner, matched, telemetry_meta=audit_meta)
             try:
                 from . import selftest
                 if audit_meta.get("cli"):

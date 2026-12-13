@@ -155,7 +155,7 @@ CREATE TABLE IF NOT EXISTS incidents (
     status TEXT NOT NULL DEFAULT 'open',
     resolution_hint TEXT NOT NULL DEFAULT ''
 );
-CREATE UNIQUE INDEX IF NOT EXISTS incidents_by_fp_runner ON incidents(fingerprint, runner_id, host_id);
+CREATE UNIQUE INDEX IF NOT EXISTS incidents_by_fp_runner_model ON incidents(fingerprint, runner_id, host_id, model_id);
 CREATE INDEX IF NOT EXISTS incidents_by_status ON incidents(status, last_seen_at);
 CREATE TABLE IF NOT EXISTS deliveries (
     delivery_id TEXT PRIMARY KEY,
@@ -190,6 +190,18 @@ def _ensure_runner_telemetry_columns(db: sqlite3.Connection) -> None:
         except sqlite3.OperationalError as exc:
             if "duplicate column" not in str(exc).lower():
                 raise
+
+
+def _ensure_incidents_index(db: sqlite3.Connection) -> None:
+    """Upgrade legacy incidents unique index to include model_id so canary and stable stay separate."""
+    try:
+        db.execute("DROP INDEX IF EXISTS incidents_by_fp_runner")
+        db.execute(
+            "CREATE UNIQUE INDEX IF NOT EXISTS incidents_by_fp_runner_model "
+            "ON incidents(fingerprint, runner_id, host_id, model_id)"
+        )
+    except sqlite3.OperationalError:
+        pass
 
 
 class LedgerError(RuntimeError):
@@ -262,6 +274,7 @@ class Ledger:
                 raise LedgerError(f"Database could not enter WAL mode: {self.db_path}")
             db.executescript(_SCHEMA)
             _ensure_runner_telemetry_columns(db)
+            _ensure_incidents_index(db)
 
     def _connect(self) -> sqlite3.Connection:
         db = sqlite3.connect(self.db_path, timeout=10, isolation_level=None)
@@ -993,7 +1006,7 @@ class Ledger:
         return stats
 
     def upsert_incident(self, record: dict[str, Any]) -> dict[str, Any]:
-        """Insert or increment a deduplicated (fingerprint, runner_id, host_id) incident."""
+        """Insert or increment a deduplicated (fingerprint, runner_id, host_id, model_id) incident."""
         now = utc_now_iso()
         fingerprint = str(record["fingerprint"])
         category = str(record["category"])
@@ -1014,10 +1027,9 @@ class Ledger:
                     cli_version, run_id, formation, excerpt_redacted, count,
                     first_seen_at, last_seen_at, status, resolution_hint)
                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?, 'open', ?)
-                   ON CONFLICT (fingerprint, runner_id, host_id) DO UPDATE SET
+                   ON CONFLICT (fingerprint, runner_id, host_id, model_id) DO UPDATE SET
                        category = excluded.category,
                        binary = CASE WHEN excluded.binary != '' THEN excluded.binary ELSE incidents.binary END,
-                       model_id = CASE WHEN excluded.model_id != '' THEN excluded.model_id ELSE incidents.model_id END,
                        cli_version = CASE WHEN excluded.cli_version != '' THEN excluded.cli_version ELSE incidents.cli_version END,
                        run_id = CASE WHEN excluded.run_id != '' THEN excluded.run_id ELSE incidents.run_id END,
                        formation = CASE WHEN excluded.formation != '' THEN excluded.formation ELSE incidents.formation END,
@@ -1032,8 +1044,8 @@ class Ledger:
                 ),
             )
             row = db.execute(
-                "SELECT * FROM incidents WHERE fingerprint = ? AND runner_id = ? AND host_id = ?",
-                (fingerprint, runner_id, host_id),
+                "SELECT * FROM incidents WHERE fingerprint = ? AND runner_id = ? AND host_id = ? AND model_id = ?",
+                (fingerprint, runner_id, host_id, model_id),
             ).fetchone()
             return dict(row)
 

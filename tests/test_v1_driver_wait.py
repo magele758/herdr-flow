@@ -1873,7 +1873,8 @@ class ManifestDriverWiringTests(unittest.TestCase):
                 self.assertTrue(all(inc["model_id"] == "canary-gateway/glm-5" for inc in omp_incidents_after))
 
                 # Canary quota backoff is scoped to omp:canary-gateway/glm-5 and must NOT block
-                # the healthy stable path (omp -> stable-gateway/glm-5) for 1800s.
+                # the healthy stable path (omp -> stable-gateway/glm-5) for 1800s; both admission
+                # and interactive launch route around the backed-off canary to healthy stable.
                 with (
                     patch.object(resources.shutil, "which", return_value="/mock/omp"),
                     patch.object(resources.ResourceManager, "_probe_cli", return_value=""),
@@ -1882,11 +1883,31 @@ class ManifestDriverWiringTests(unittest.TestCase):
                         stable_health = resources.ResourceManager(ledger).probe_runner_health("omp")
                     self.assertTrue(stable_health.is_usable(), stable_health)
                     with patch("hflow.model_stack.random.random", return_value=0.1):
-                        canary_health = resources.ResourceManager(ledger).probe_runner_health("omp")
-                    self.assertFalse(canary_health.is_usable(), canary_health)
-                    self.assertEqual(canary_health.failure_domain, "quota_exhausted")
+                        routed_health = resources.ResourceManager(ledger).probe_runner_health("omp")
+                        self.assertTrue(routed_health.is_usable(), routed_health)
+                        routed_telem: dict[str, str] = {}
+                        routed_cmd = v1_driver._interactive_runner_command(
+                            "omp", "go", hflow_home, str(hflow_home),
+                            telemetry_out=routed_telem, ledger_db=ledger.db_path,
+                        )
+                    self.assertIn("stable-gateway/glm-5", routed_cmd)
+                    self.assertNotIn("canary-gateway/glm-5", routed_cmd)
+                    self.assertEqual(routed_telem["model_id"], "stable-gateway/glm-5")
+                    self.assertEqual(routed_telem["quota_bucket"], "omp:stable-gateway")
                     self.assertFalse(resources.ResourceManager(ledger).probe_runner_health("omp:canary-gateway/glm-5").is_usable())
                     self.assertTrue(resources.ResourceManager(ledger).probe_runner_health("omp:stable-gateway/glm-5").is_usable())
+
+                    # Once BOTH canary and stable are backed off, slot admission and launch both block.
+                    resources.ResourceManager(ledger).record_runtime_failure(
+                        "omp", "usage limit reached", binary="omp", model_id="stable-gateway/glm-5", policy="canary",
+                    )
+                    with patch("hflow.model_stack.random.random", return_value=0.9):
+                        both_blocked = resources.ResourceManager(ledger).probe_runner_health("omp")
+                        self.assertFalse(both_blocked.is_usable(), both_blocked)
+                        with self.assertRaises(ValueError):
+                            v1_driver._interactive_runner_command(
+                                "omp", "go", hflow_home, str(hflow_home), ledger_db=ledger.db_path,
+                            )
 
 
 if __name__ == "__main__":

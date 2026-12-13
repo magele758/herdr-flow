@@ -641,6 +641,10 @@ class ResourceManager:
                 )
                 if resolved.source == "unavailable":
                     return None
+                if rule.effective_policy(pinned=has_pin) == "canary":
+                    resolved, _ = v1_driver.resolve_canary_backoff_fallback(
+                        stack, base, cli, rule, resolved, self.ledger,
+                    )
                 if configured_slot or provider_governed:
                     model = resolved.model_id
                 elif cli == "cursor-agent":
@@ -665,9 +669,14 @@ class ResourceManager:
             model = os.environ.get("HFLOW_AGY_MODEL", "").strip() if cli == "agy" else default_model
         if cli == "grok" and not explicit:
             try:
-                resolved_model = stack.resolve_slot(
+                resolved_grok = stack.resolve_slot(
                     base, telemetry=self._model_telemetry(), refresh=False,
-                ).model_id
+                )
+                if rule is not None and rule.effective_policy(pinned=has_pin) == "canary":
+                    resolved_grok, _ = v1_driver.resolve_canary_backoff_fallback(
+                        stack, base, cli, rule, resolved_grok, self.ledger,
+                    )
+                resolved_model = resolved_grok.model_id
             except Exception:
                 resolved_model = ""
             model = resolved_model or default_model or model_stack.GROK_CLI_FALLBACK_MODEL
@@ -770,10 +779,11 @@ class ResourceManager:
         runner_id: str,
         model_id: str,
         *,
+        policy: str | None = None,
         stack: model_stack.ModelStack | None = None,
         executor: Any = None,
     ) -> str | None:
-        """Return a model-scoped health key (``cli:model``) when ``runner_id`` is an active canary slot."""
+        """Return a model-scoped health key (``cli:model``) for canary or mismatched-model failures."""
         rid = _runner_id(runner_id)
         target_model = str(model_id or "").strip()
         if not rid or ":" in rid or not target_model:
@@ -786,17 +796,21 @@ class ResourceManager:
         if ex is None:
             return None
         cli, _, rule = ex
+        if str(policy or "").strip().lower() == "canary":
+            return f"{cli}:{target_model}"
         if rule is None:
             return None
         try:
-            pinned = bool(v1_driver.slot_pin_model(st, rule.slot))
+            pinned_model = str(v1_driver.slot_pin_model(st, rule.slot) or "").strip()
         except Exception:
-            pinned = False
-        if rule.effective_policy(pinned=pinned) != "canary":
-            return None
-        if not str(rule.canary_model or "").strip():
-            return None
-        return f"{cli}:{target_model}"
+            pinned_model = ""
+        if rule.effective_policy(pinned=bool(pinned_model)) == "canary" and str(rule.canary_model or "").strip():
+            return f"{cli}:{target_model}"
+        # Late failure from an older/canary model after the slot was pinned to a different model:
+        # isolate backoff to the failing model so the newly pinned stable model stays admitted.
+        if pinned_model and pinned_model != target_model:
+            return f"{cli}:{target_model}"
+        return None
 
     def _is_canary_slot(self, runner_id: str, stack: model_stack.ModelStack, executor: Any) -> bool:
         if ":" in runner_id or executor is None or executor[2] is None:
@@ -836,7 +850,13 @@ class ResourceManager:
             if disabled_reason:
                 return self._store_failure(runner_id, disabled_reason, "local", "config", "blocked", 0)
         is_canary = self._is_canary_slot(runner_id, stack, executor)
-        if profile is None and (_provider_governed_slot(runner_id, executor) or is_canary):
+        has_pin = (
+            ":" not in runner_id
+            and executor is not None
+            and executor[2] is not None
+            and bool(v1_driver.slot_pin_model(stack, executor[2].slot))
+        )
+        if profile is None and (_provider_governed_slot(runner_id, executor) or is_canary or has_pin):
             profile = self._configured_profile(runner_id, stack, executor)
             if profile is None and _provider_governed_slot(runner_id, executor):
                 return self._store_failure(
@@ -844,7 +864,7 @@ class ResourceManager:
                     "local", "config", "blocked", 0,
                 )
         now = time.time()
-        if is_canary and executor is not None and profile is not None and profile.model_id:
+        if (is_canary or has_pin) and executor is not None and profile is not None and profile.model_id:
             scoped_key = f"{executor[0]}:{profile.model_id}"
             scoped_cached = self.ledger.get_runner_health(scoped_key)
             if not force and scoped_cached is not None and scoped_cached.failure_domain != "config":
@@ -863,6 +883,17 @@ class ResourceManager:
 
         if profile is None:
             profile = self._configured_profile(runner_id, stack, executor)
+        if (
+            not force
+            and not (is_canary or has_pin)
+            and ":" not in runner_id
+            and executor is not None
+            and profile is not None
+            and profile.model_id
+        ):
+            scoped_cached = self.ledger.get_runner_health(f"{executor[0]}:{profile.model_id}")
+            if scoped_cached is not None and scoped_cached.failure_domain != "config" and scoped_cached.retry_after > now:
+                return scoped_cached
         if profile is None and executor is not None and executor[0] == "grok":
             return self._store_failure(
                 runner_id,
@@ -878,7 +909,12 @@ class ResourceManager:
             try:
                 problem = self._probe_cli(profile, binary, executor)
             except subprocess.TimeoutExpired as exc:
-                return self.record_runtime_failure(runner_id, f"CLI probe timeout: {exc}")
+                return self.record_runtime_failure(
+                    runner_id,
+                    f"CLI probe timeout: {exc}",
+                    binary=profile.binary,
+                    model_id=profile.model_id,
+                )
             except OSError as exc:
                 problem = str(exc)
 
@@ -1005,6 +1041,7 @@ class ResourceManager:
         host_id: str = "local",
         binary: str | None = None,
         model_id: str | None = None,
+        policy: str | None = None,
     ) -> RunnerHealth:
         """Classify a runtime failure and persist its host-specific backoff."""
         runner_id = _runner_id(runner_id)
@@ -1018,7 +1055,7 @@ class ResourceManager:
                     resolved_binary = profile.binary
                 if model_id is None:
                     resolved_model = profile.model_id
-        health_key = self._canary_scoped_health_key(runner_id, resolved_model) or runner_id
+        health_key = self._canary_scoped_health_key(runner_id, resolved_model, policy=policy) or runner_id
         health: RunnerHealth | None = None
         for domain, status, seconds, pattern in _FAILURE_RULES:
             if re.search(pattern, reason, re.IGNORECASE):

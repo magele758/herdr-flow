@@ -3064,6 +3064,7 @@ def _run_live_smoke(
         )
         smoke_binary = str(smoke_meta.get("binary") or profile.binary or "")
         smoke_model = str(model_slug or smoke_meta.get("model_id") or profile.model_id or "")
+        smoke_policy = "explicit" if model_slug else str(smoke_meta.get("policy") or "")
         if model_slug:
             manifest = _load_cli_manifest(canonical_cli or profile.binary)
             model_flag = manifest.argv.model_flag if manifest is not None else "--model"
@@ -3128,6 +3129,7 @@ def _run_live_smoke(
                     f"live smoke timeout: {exc}",
                     binary=smoke_binary,
                     model_id=smoke_model,
+                    policy=smoke_policy or None,
                 )
                 if record_incidents_flag:
                     record_incident(
@@ -3217,6 +3219,7 @@ def _run_live_smoke(
                 out or f"exit={proc.returncode}",
                 binary=smoke_binary,
                 model_id=smoke_model,
+                policy=smoke_policy or None,
             )
             dom = health.failure_domain or diag
             if record_incidents_flag:

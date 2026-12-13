@@ -1856,6 +1856,130 @@ def resolve_runner_model(stack, runner: str, *, unified_cursor: bool | None = No
     return explicit_model.strip() if explicit else model_id
 
 
+def _open_ledger_for_backoff(ledger_db: str | Path | None = None):
+    if ledger_db:
+        try:
+            from hflow.ledger import Ledger
+
+            path = Path(ledger_db).expanduser().resolve()
+            if path.is_file():
+                return Ledger(db_path=path)
+        except Exception:
+            return None
+        return None
+    try:
+        from hflow.contracts import ENV_HFLOW_HOME, ENV_HFLOW_LEDGER_DB, default_ledger_path
+        from hflow.ledger import Ledger
+
+        if getattr(hc_get, "__module__", "") != __name__ and not (
+            os.environ.get(ENV_HFLOW_LEDGER_DB) or os.environ.get(ENV_HFLOW_HOME)
+        ):
+            return None
+        db_path = default_ledger_path()
+        if not db_path.is_file():
+            return None
+        return Ledger(db_path=db_path)
+    except Exception:
+        return None
+
+
+def resolve_canary_backoff_fallback(
+    stack: model_stack.ModelStack,
+    slot: str,
+    cli: str,
+    rule: model_stack.SlotRule | None,
+    resolved: model_stack.ResolvedSlot,
+    ledger: Any,
+    *,
+    host_id: str = "local",
+    now: float | None = None,
+) -> tuple[model_stack.ResolvedSlot, bool]:
+    """Avoid launching a canary-slot model currently in model-scoped ledger backoff.
+
+    Returns ``(effective_resolved, all_backed_off)``. When the sampled model on an
+    active canary slot is in unexpired backoff, routes to a healthy eligible
+    alternate (``previous_stable`` <-> ``canary_model``, then ``runners_up``). If
+    no healthy alternate remains, returns ``(resolved, True)``.
+    """
+    if rule is None or ledger is None or not hasattr(ledger, "get_runner_health"):
+        return resolved, False
+    pinned = bool(slot_pin_model(stack, rule.slot))
+    if rule.effective_policy(pinned=pinned) != "canary":
+        return resolved, False
+    canary_model = str(rule.canary_model or "").strip()
+    if not canary_model:
+        return resolved, False
+    current_model = str(resolved.model_id or resolved.effective_model or "").strip()
+    if not current_model:
+        return resolved, False
+    check_now = time.time() if now is None else float(now)
+
+    def _is_blocked(mid: str) -> bool:
+        try:
+            health = ledger.get_runner_health(f"{cli}:{mid}", host_id=host_id)
+        except Exception:
+            return False
+        if health is None:
+            return False
+        return not health.is_usable(now=check_now)
+
+    if not _is_blocked(current_model):
+        return resolved, False
+
+    cat = stack.catalog(refresh=False)
+    entry = cat.cli_entry(cli) if cat is not None else None
+    exec_tuple = stack.runner_executor(slot)
+    meta = exec_tuple[1] if exec_tuple is not None else {}
+
+    primary_alt = str(rule.previous_stable or "").strip() if current_model == canary_model else canary_model
+    candidates: list[str] = []
+    for cand in (primary_alt, str(rule.fallback_model or "").strip(), *(resolved.runners_up or ())):
+        cand_id = str(cand or "").strip()
+        if cand_id and cand_id != current_model and cand_id not in candidates:
+            candidates.append(cand_id)
+
+    for cand_id in candidates:
+        if runner_model_block_reason(stack, cli, cand_id):
+            continue
+        if cli == "grok" and stack.is_disallowed_grok_model(cand_id):
+            continue
+        cat_match = model_stack._find_catalog_model(entry.models, cand_id) if entry is not None else None
+        if entry is not None and entry.models and cat_match is None:
+            continue
+        provider = cat_match.provider if cat_match is not None else ""
+        if not model_stack._provider_allowed(rule, cand_id, provider):
+            continue
+        if _is_blocked(cand_id):
+            continue
+        fam = (
+            cat_match.family
+            if cat_match is not None and cat_match.family and cat_match.family != "unknown"
+            else model_stack.detect_model_family(cand_id)
+        )
+        if fam == "unknown" and rule.family:
+            fam = rule.family
+        bucket = stack._quota_bucket(cli, cand_id, slot_rule=rule, executor_meta=meta, catalog=cat)
+        return (
+            model_stack.ResolvedSlot(
+                slot=resolved.slot,
+                cli=resolved.cli,
+                tier=resolved.tier,
+                model_id=cand_id,
+                effective_model=cand_id,
+                model_family=fam or resolved.model_family,
+                quota_bucket=bucket or resolved.quota_bucket,
+                source="canary_backoff_fallback",
+                score=resolved.score,
+                pinned=False,
+                warning=f"Canary model '{current_model}' is in backoff; routed to healthy '{cand_id}'.",
+                candidates_considered=resolved.candidates_considered,
+                runners_up=resolved.runners_up,
+            ),
+            False,
+        )
+    return resolved, True
+
+
 def _interactive_runner_command(
     runner: str,
     prompt: str,
@@ -1863,6 +1987,7 @@ def _interactive_runner_command(
     work_dir: str,
     *,
     telemetry_out: dict[str, str] | None = None,
+    ledger_db: str | Path | None = None,
 ) -> list[str]:
     stack = model_stack.ModelStack()
     executor = stack.runner_executor(runner)
@@ -1907,6 +2032,13 @@ def _interactive_runner_command(
             if resolved_slot.source == "unavailable":
                 warning = str(getattr(resolved_slot, "warning", "") or "").strip()
                 raise ValueError(warning or f"No model available for '{slot}'")
+            if rule is not None and rule.effective_policy(pinned=pinned) == "canary":
+                backoff_ledger = _open_ledger_for_backoff(ledger_db)
+                resolved_slot, all_backed_off = resolve_canary_backoff_fallback(
+                    stack, slot, cli, rule, resolved_slot, backoff_ledger,
+                )
+                if all_backed_off:
+                    raise ValueError(f"All canary models for slot '{slot}' are currently in backoff")
             resolved_model = str(resolved_slot.model_id or "").strip()
             effective_model = str(resolved_slot.effective_model or resolved_model).strip()
             resolved_family = str(resolved_slot.model_family or "").strip()
@@ -1929,10 +2061,19 @@ def _interactive_runner_command(
         if not explicit:
             try:
                 resolved_grok = stack.resolve_slot(slot)
+                if rule is not None and rule.effective_policy(pinned=bool(slot_pin_model(stack, slot))) == "canary":
+                    backoff_ledger = _open_ledger_for_backoff(ledger_db)
+                    resolved_grok, all_backed_off = resolve_canary_backoff_fallback(
+                        stack, slot, cli, rule, resolved_grok, backoff_ledger,
+                    )
+                    if all_backed_off:
+                        raise ValueError(f"All canary models for slot '{slot}' are currently in backoff")
                 model = resolved_grok.model_id
                 effective_model = resolved_grok.effective_model or model
                 resolved_family = resolved_grok.model_family or resolved_family
                 resolved_quota_bucket = resolved_grok.quota_bucket or resolved_quota_bucket
+            except ValueError:
+                raise
             except Exception:
                 model = ""
             model = model or model_stack.GROK_CLI_FALLBACK_MODEL
@@ -2065,8 +2206,10 @@ def launch_hc_worker(
             mock_py.write_text(MOCK_WORKER_SOURCE, encoding="utf-8")
         runner_cmd = [sys.executable, "-u", str(mock_py), job_info["prompt_file"], str(ready_file)]
     else:
+        launch_ledger_db = (extra_env or {}).get("HFLOW_LEDGER_DB") or None
         runner_cmd = _interactive_runner_command(
-            runner, combined_prompt, batch_dir, wt_dir, telemetry_out=launch_telemetry,
+            runner, combined_prompt, batch_dir, wt_dir,
+            telemetry_out=launch_telemetry, ledger_db=launch_ledger_db,
         )
 
     cmd = [
@@ -3205,6 +3348,8 @@ def _record_quota_runtime_failure(
         if isinstance(telemetry_meta, dict) and telemetry_meta.get("cli"):
             kwargs["binary"] = str(telemetry_meta.get("binary") or telemetry_meta.get("cli") or "")
             kwargs["model_id"] = str(telemetry_meta.get("model_id") or "")
+            if telemetry_meta.get("policy"):
+                kwargs["policy"] = str(telemetry_meta.get("policy") or "")
         resources.ResourceManager(ledger).record_runtime_failure(
             runner, text or "quota_exhausted", **kwargs,
         )

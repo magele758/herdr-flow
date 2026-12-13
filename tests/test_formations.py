@@ -2492,6 +2492,106 @@ class AdaptHookWiringTests(unittest.TestCase):
             audit_incidents_after = [inc for inc in audit_ledger.list_incidents() if inc["runner_id"] == "omp"]
             self.assertTrue(all(inc["model_id"] == "canary-gateway/glm-5" for inc in audit_incidents_after))
 
+            # 4) Headless audit TimeoutExpired carrying quota stderr still emits quota verdict + audit_meta.
+            timeout_ledger = Ledger(self.root / "audit-timeout-canary.db")
+            timeout_rm = resources_mod.ResourceManager(timeout_ledger)
+            timeout_exec = HerdrFleetWorkerExecutor(audit_spec, ledger=timeout_ledger, resources=timeout_rm)
+
+            def timeout_quota_run(cmd, *args, **kwargs):
+                if isinstance(cmd, list) and cmd and cmd[0] == "omp":
+                    raise subprocess.TimeoutExpired(cmd, 30, output="", stderr="Usage limit reached")
+                return real_subproc_run(cmd, *args, **kwargs)
+
+            with (
+                patch("hflow.model_stack.random.random", side_effect=[0.1, AssertionError("must not resample")]),
+                patch("hflow.executor.subprocess.run", side_effect=timeout_quota_run),
+            ):
+                timeout_verdict = timeout_exec.run_audit(str(self.repo), "omp", depth="strict", subject_sha=self.base)
+            self.assertIsInstance(timeout_verdict, dict)
+            self.assertEqual(timeout_verdict.get("failure_domain"), "quota_exhausted")
+            self.assertEqual(timeout_verdict.get("telemetry_meta", {}).get("model_id"), "canary-gateway/glm-5")
+            self.assertEqual(timeout_verdict.get("telemetry_meta", {}).get("quota_bucket"), "omp:canary-gateway")
+            timeout_incs = [inc for inc in timeout_ledger.list_incidents() if inc["runner_id"] == "omp"]
+            self.assertEqual(len(timeout_incs), 1)
+            self.assertEqual(timeout_incs[0]["category"], "auth_or_quota")
+            self.assertEqual(timeout_incs[0]["model_id"], "canary-gateway/glm-5")
+
+            # 5) Incident ledger deduplicates per (fingerprint, runner_id, host_id, model_id),
+            #    keeping canary and stable errors separate instead of overwriting canary.
+            from hflow import selftest as selftest_mod
+            selftest_mod.record_incident(
+                timeout_ledger,
+                text="QUOTA_EXHAUSTED: Usage limit reached",
+                runner_id="omp", binary="omp", model_id="stable-gateway/glm-5",
+                source="headless_audit", failure_domain="quota_exhausted",
+            )
+            selftest_mod.record_incident(
+                timeout_ledger,
+                text="QUOTA_EXHAUSTED: Usage limit reached",
+                runner_id="omp", binary="omp", model_id="canary-gateway/glm-5",
+                source="headless_audit", failure_domain="quota_exhausted",
+            )
+            by_model = {inc["model_id"]: inc for inc in timeout_ledger.list_incidents() if inc["runner_id"] == "omp"}
+            self.assertEqual(set(by_model), {"canary-gateway/glm-5", "stable-gateway/glm-5"})
+            self.assertEqual(by_model["canary-gateway/glm-5"]["count"], 2)
+            self.assertEqual(by_model["stable-gateway/glm-5"]["count"], 1)
+
+            # 6) v3 Herdr interactive spawn respects model-level backoff stored in the executor's ledger DB.
+            herdr_ledger = Ledger(self.root / "herdr-backoff.db")
+            herdr_rm = resources_mod.ResourceManager(herdr_ledger)
+            herdr_rm.record_runtime_failure(
+                "omp", "usage limit reached", binary="omp", model_id="canary-gateway/glm-5", policy="canary",
+            )
+            herdr_exec = HerdrFleetWorkerExecutor(spec, ledger=herdr_ledger, resources=herdr_rm)
+            launched_cmds: list[list[str]] = []
+
+            def fake_hc_run(cmd, **_kwargs):
+                launched_cmds.append(list(cmd))
+                return subprocess.CompletedProcess(cmd, 0, json.dumps({"address": "t-herdr-1"}), "")
+
+            with (
+                patch.dict(os.environ, {"HC_TERMINAL_ID": "t-caller"}, clear=False),
+                patch("hflow.model_stack.random.random", return_value=0.1),
+                patch.object(v1_driver, "run_cmd", side_effect=fake_hc_run),
+                patch.object(v1_driver, "hc_get", return_value={"turn": 0}),
+                patch.object(v1_driver, "settle_startup_trust_and_prompt"),
+                patch.object(v1_driver, "place_worker_windows"),
+            ):
+                herdr_handle = herdr_exec.spawn_worker(
+                    WorkerTask("shard", "omp", str(self.repo), run_id="run-herdr", task_id="t1", attempt_id="a1")
+                )
+            self.assertTrue(launched_cmds)
+            self.assertIn("stable-gateway/glm-5", launched_cmds[0])
+            self.assertNotIn("canary-gateway/glm-5", launched_cmds[0])
+            self.assertEqual(herdr_handle.get("telemetry_meta", {}).get("model_id"), "stable-gateway/glm-5")
+
+            # 7) Late canary quota error arriving AFTER rollback/pin to stable must NOT block pinned slot.
+            rollback_ledger = Ledger(self.root / "rollback-canary.db")
+            (hflow_home / "config.json").write_text(json.dumps({
+                "executors": {"omp": {"supports_readonly": True}},
+                "model_stack": {
+                    "pins": {"omp": "stable-gateway/glm-5"},
+                    "slots": {
+                        "omp": {
+                            "family": "glm",
+                            "include_patterns": [],
+                            "policy": "pin",
+                            "previous_stable": "stable-gateway/glm-5",
+                        }
+                    },
+                },
+            }), encoding="utf-8")
+            rollback_orch = self.orchestrator(spec, executor=FakeExecutor(self.root, rollback_ledger), ledger=rollback_ledger)
+            rollback_orch._record_quota_exhaustion(
+                "omp", "usage limit reached", host_id="local", telemetry_meta=canary_meta,
+            )
+            with (
+                patch.object(resources_mod.shutil, "which", return_value="/mock/omp"),
+                patch.object(resources_mod.ResourceManager, "_probe_cli", return_value=""),
+            ):
+                self.assertTrue(resources_mod.ResourceManager(rollback_ledger).probe_runner_health("omp").is_usable())
+                self.assertFalse(resources_mod.ResourceManager(rollback_ledger).probe_runner_health("omp:canary-gateway/glm-5").is_usable())
+
 
 if __name__ == "__main__":
     unittest.main()

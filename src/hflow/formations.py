@@ -1646,13 +1646,13 @@ class FormationOrchestrator:
             )
             extra_kwargs: dict[str, str] = {}
             if isinstance(telemetry_meta, dict) and telemetry_meta.get("cli"):
-                extra_kwargs = self._supported_telemetry_metadata(
-                    record_fn,
-                    {
-                        "binary": str(telemetry_meta.get("binary") or telemetry_meta.get("cli") or ""),
-                        "model_id": str(telemetry_meta.get("model_id") or ""),
-                    },
-                )
+                failure_meta = {
+                    "binary": str(telemetry_meta.get("binary") or telemetry_meta.get("cli") or ""),
+                    "model_id": str(telemetry_meta.get("model_id") or ""),
+                }
+                if telemetry_meta.get("policy"):
+                    failure_meta["policy"] = str(telemetry_meta.get("policy") or "")
+                extra_kwargs = self._supported_telemetry_metadata(record_fn, failure_meta)
             record_fn(rid or runner, failure_text, host_id=host_id, **extra_kwargs)
 
     def _pick_failover_runner(
