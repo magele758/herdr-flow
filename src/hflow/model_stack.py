@@ -3018,6 +3018,16 @@ def _catalog_contains_model(entry: CliCatalogEntry, model_id: str) -> bool:
     return bool(entry.default_model and entry.default_model.lower() == low)
 
 
+def _model_id_matches_selector(model_id: str, selector: str, *, cli: str = "") -> bool:
+    mid = (model_id or "").strip().lower()
+    sel = (selector or "").strip().lower()
+    if not mid or not sel:
+        return False
+    if mid == sel:
+        return True
+    return cli == "omp" and "/" in sel and mid.endswith("/" + sel)
+
+
 def _find_catalog_models(
     models: Iterable[DiscoveredModel],
     model_id: str,
@@ -3521,60 +3531,76 @@ class ModelStack:
         if not pin_id and policy == "pin":
             pin_id = rule.previous_stable or rule.fallback_model
         if pin_id:
-            matched_pin = _find_catalog_model(cli_models, pin_id, cli=rule.cli)
-            canonical_pin = matched_pin.model_id if matched_pin is not None else pin_id
-            if rule.cli == "grok" and self._grok_model_disallowed(canonical_pin, matched_pin):
-                pin_warning = f"Pinned model '{pin_id}' for '{canon}' is disallowed on Grok CLI"
-            elif not provider_allowed(canonical_pin):
-                pin_warning = f"Pinned model '{pin_id}' for '{canon}' is disallowed by provider policy"
-            elif disabled_reason := (
-                self._configured_model_disabled_reason(rule.cli, pin_id)
-                or self._configured_model_disabled_reason(rule.cli, canonical_pin)
-            ):
-                pin_warning = f"Pinned model '{pin_id}' for '{canon}' was rejected: {disabled_reason}"
+            pin_matches = _find_catalog_models(cli_models, pin_id, cli=rule.cli)
+            pin_now = time.time()
+            live_pin_matches = [m for m in pin_matches if not _is_retired_model(m, pin_now)]
+            if pin_matches and not live_pin_matches:
+                pin_warning = f"Pinned model '{pin_id}' for '{canon}' is retired"
             else:
-                can_validate = cli_entry is not None and cli_entry.ok and bool(cli_entry.models)
-                if not can_validate or _catalog_contains_model(cli_entry, pin_id):
-                    fam = (
-                        matched_pin.family
-                        if (matched_pin is not None and matched_pin.family and matched_pin.family != "unknown")
-                        else detect_model_family(canonical_pin)
-                    )
-                    return ResolvedSlot(
-                        slot=canon,
-                        cli=rule.cli,
-                        tier=rule.tier,
-                        model_id=canonical_pin,
-                        effective_model=canonical_pin,
-                        model_family=fam if fam != "unknown" else rule.family,
-                        quota_bucket=quota_for(canonical_pin),
-                        source="pin",
-                        score=1.0,
-                        pinned=True,
-                    )
-                strict_pin = bool(ms_cfg.get("strict_pin", False))
-                if strict_pin:
-                    fam = detect_model_family(pin_id)
-                    return ResolvedSlot(
-                        slot=canon,
-                        cli=rule.cli,
-                        tier=rule.tier,
-                        model_id=pin_id,
-                        effective_model=pin_id,
-                        model_family=fam if fam != "unknown" else rule.family,
-                        quota_bucket=quota_for(pin_id),
-                        source="pin",
-                        score=0.0,
-                        pinned=True,
-                        warning=(
-                            f"Pinned model '{pin_id}' for '{canon}' is absent from {rule.cli} catalog "
-                            "(kept because strict_pin=true)"
-                        ),
-                    )
-                pin_warning = (
-                    f"Pinned model '{pin_id}' for '{canon}' is absent from {rule.cli} catalog; "
-                    "falling back to adaptive selection"
+                eligible_pin_matches = [
+                    m for m in live_pin_matches
+                    if not (rule.cli == "grok" and self._grok_model_disallowed(m.model_id, m))
+                    and _provider_allowed(rule, m.model_id, m.provider)
+                    and not self._configured_model_disabled_reason(rule.cli, m.model_id)
+                ]
+                matched_pin = (
+                    eligible_pin_matches[0]
+                    if eligible_pin_matches
+                    else (live_pin_matches[0] if live_pin_matches else None)
                 )
+                canonical_pin = matched_pin.model_id if matched_pin is not None else pin_id
+                if rule.cli == "grok" and self._grok_model_disallowed(canonical_pin, matched_pin):
+                    pin_warning = f"Pinned model '{pin_id}' for '{canon}' is disallowed on Grok CLI"
+                elif not provider_allowed(canonical_pin):
+                    pin_warning = f"Pinned model '{pin_id}' for '{canon}' is disallowed by provider policy"
+                elif disabled_reason := (
+                    self._configured_model_disabled_reason(rule.cli, pin_id)
+                    or self._configured_model_disabled_reason(rule.cli, canonical_pin)
+                ):
+                    pin_warning = f"Pinned model '{pin_id}' for '{canon}' was rejected: {disabled_reason}"
+                else:
+                    can_validate = cli_entry is not None and cli_entry.ok and bool(cli_entry.models)
+                    if not can_validate or _catalog_contains_model(cli_entry, pin_id):
+                        fam = (
+                            matched_pin.family
+                            if (matched_pin is not None and matched_pin.family and matched_pin.family != "unknown")
+                            else detect_model_family(canonical_pin)
+                        )
+                        return ResolvedSlot(
+                            slot=canon,
+                            cli=rule.cli,
+                            tier=rule.tier,
+                            model_id=canonical_pin,
+                            effective_model=canonical_pin,
+                            model_family=fam if fam != "unknown" else rule.family,
+                            quota_bucket=quota_for(canonical_pin),
+                            source="pin",
+                            score=1.0,
+                            pinned=True,
+                        )
+                    strict_pin = bool(ms_cfg.get("strict_pin", False))
+                    if strict_pin:
+                        fam = detect_model_family(pin_id)
+                        return ResolvedSlot(
+                            slot=canon,
+                            cli=rule.cli,
+                            tier=rule.tier,
+                            model_id=pin_id,
+                            effective_model=pin_id,
+                            model_family=fam if fam != "unknown" else rule.family,
+                            quota_bucket=quota_for(pin_id),
+                            source="pin",
+                            score=0.0,
+                            pinned=True,
+                            warning=(
+                                f"Pinned model '{pin_id}' for '{canon}' is absent from {rule.cli} catalog "
+                                "(kept because strict_pin=true)"
+                            ),
+                        )
+                    pin_warning = (
+                        f"Pinned model '{pin_id}' for '{canon}' is absent from {rule.cli} catalog; "
+                        "falling back to adaptive selection"
+                    )
         if pin_warning and rule.policy == "pin":
             for section in _slot_policy_sections(ms_cfg, canon):
                 if "previous_policy" in section:
@@ -3680,15 +3706,25 @@ class ModelStack:
         source = "catalog"
         best_index = 0
         if ranked and policy == "canary":
-            canary_index = next((i for i, (_, model) in enumerate(ranked) if model.model_id.lower() == canary_id), None)
+            canary_index = next(
+                (
+                    i for i, (_, model) in enumerate(ranked)
+                    if _model_id_matches_selector(model.model_id, canary_id, cli=rule.cli)
+                ),
+                None,
+            )
             if canary_index is not None and ranked[canary_index][0][1] and self._select_canary(rule):
                 best_index, source = canary_index, "canary"
             else:
-                if canary_index is not None:
-                    ranked.pop(canary_index)
+                if canary_id:
+                    ranked = [
+                        item for item in ranked
+                        if not _model_id_matches_selector(item[1].model_id, canary_id, cli=rule.cli)
+                    ]
                 stable_id = rule.previous_stable.lower()
                 best_index = next((
-                    i for i, (key, model) in enumerate(ranked) if key[1] and model.model_id.lower() == stable_id
+                    i for i, (key, model) in enumerate(ranked)
+                    if key[1] and _model_id_matches_selector(model.model_id, stable_id, cli=rule.cli)
                 ), 0)
         elif ranked and unified_cursor_mid:
             # Unified Cursor sets xHigh at launch, so the base ID carries no effort suffix.
@@ -3779,7 +3815,7 @@ class ModelStack:
             elif any(_matches_pattern(fb, pat) for pat in all_excludes):
                 unavailable_warning = f"Fallback model '{fb}' for '{canon}' is excluded by slot policy"
                 fb = ""
-        if fb and fb.lower() == canary_id:
+        if fb and canary_id and _model_id_matches_selector(fb, canary_id, cli=rule.cli):
             unavailable_warning = f"No stable model is available for '{canon}'"
             fb = ""
 
@@ -3794,7 +3830,10 @@ class ModelStack:
             ))
             relaxed = rank_candidates(
                 same_family_rule,
-                (model for model in cli_models if model.model_id.lower() != canary_id),
+                (
+                    model for model in cli_models
+                    if not (canary_id and _model_id_matches_selector(model.model_id, canary_id, cli=rule.cli))
+                ),
                 telemetry=telemetry,
                 provider_priority=cli_prio,
                 global_exclude_patterns=global_excludes,

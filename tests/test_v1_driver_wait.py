@@ -2315,6 +2315,101 @@ class ManifestDriverWiringTests(unittest.TestCase):
                         with self.assertRaises(ValueError):
                             resources.ResourceManager(split_ledger).build_headless_cmd("omp:zai/glm-4", "go")
 
+                    # 10) Symmetric short <-> full OMP backoff keys + fresh full healthy cache cannot mask short backoff.
+                    sym_cat = model_stack.CatalogSnapshot(
+                        clis={
+                            "omp": model_stack.CliCatalogEntry(
+                                binary="omp",
+                                ok=True,
+                                models=[
+                                    model_stack.DiscoveredModel(
+                                        cli="omp", model_id="old-gateway/zai/glm-4",
+                                        provider="old-gateway", family="glm", source="omp",
+                                        retirement_at="2020-01-01T00:00:00Z",
+                                    ),
+                                    model_stack.DiscoveredModel(
+                                        cli="omp", model_id="gateway/zai/glm-4",
+                                        provider="gateway", family="glm", source="omp",
+                                    ),
+                                    model_stack.DiscoveredModel(
+                                        cli="omp", model_id="gateway/zai/glm-5",
+                                        provider="gateway", family="glm", source="omp",
+                                    ),
+                                ],
+                            ),
+                        }
+                    )
+                    model_stack.save_catalog(sym_cat)
+
+                    # 10a) Short pin skips leading retired match and binds live gateway/zai/glm-4.
+                    (hflow_home / "config.json").write_text(json.dumps({
+                        "model_stack": {
+                            "pins": {"omp": "zai/glm-4"},
+                            "slots": {"omp": {"family": "glm", "include_patterns": []}},
+                        },
+                    }), encoding="utf-8")
+                    sym_ledger = Ledger(db_path=root / "sym-omp.db")
+                    sym_rm = resources.ResourceManager(sym_ledger)
+                    self.assertEqual(model_stack.ModelStack().resolve_slot("omp", refresh=False).model_id, "gateway/zai/glm-4")
+                    pin_inter = v1_driver._interactive_runner_command("omp", "go", hflow_home, str(hflow_home), ledger_db=sym_ledger.db_path)
+                    pin_head = sym_rm.build_headless_cmd("omp", "go")
+                    self.assertIn("gateway/zai/glm-4", pin_inter)
+                    self.assertIn("gateway/zai/glm-4", pin_head)
+                    self.assertNotIn("old-gateway/zai/glm-4", pin_inter)
+
+                    # 10b) Explicit omp:zai/glm-4 failure writes canonical key AND bidirectional lookup catches legacy short key;
+                    #      fresh healthy cache on full key never masks short-key backoff during local probe.
+                    future_ts = time.time() + 1800.0
+                    sym_ledger.upsert_runner_health(RunnerHealth(
+                        runner_id="omp:gateway/zai/glm-4", host_id="local", status="healthy",
+                        checked_at=time.time(),
+                    ))
+                    sym_ledger.upsert_runner_health(RunnerHealth(
+                        runner_id="omp:zai/glm-4", host_id="local", status="blocked",
+                        failure_domain="quota_exhausted", reason="short backoff",
+                        checked_at=time.time(), retry_after=future_ts,
+                    ))
+                    self.assertFalse(sym_rm.probe_runner_health("omp:zai/glm-4").is_usable())
+                    self.assertFalse(sym_rm.probe_runner_health("omp:gateway/zai/glm-4").is_usable())
+                    with self.assertRaises(ValueError):
+                        v1_driver._interactive_runner_command("omp", "go", hflow_home, str(hflow_home), ledger_db=sym_ledger.db_path)
+                    with self.assertRaises(ValueError):
+                        sym_rm.build_headless_cmd("omp", "go")
+
+                    # Recording failure via explicit short selector canonicalizes to unique live full key.
+                    sym_rm2_ledger = Ledger(db_path=root / "sym-omp-write.db")
+                    sym_rm2 = resources.ResourceManager(sym_rm2_ledger)
+                    rec_short = sym_rm2.record_runtime_failure("omp:zai/glm-4", "usage limit reached", host_id="node-1")
+                    self.assertEqual(rec_short.runner_id, "omp:gateway/zai/glm-4")
+                    sym_node = FleetNode("node-1", "node-1", is_local=False, online=True, available_clis=["omp"])
+                    self.assertEqual(sym_rm2.usable_fleet_nodes(sym_rm2._profile("omp"), [sym_node]), [])
+
+                    # 10c) Short-selector canary_model='zai/glm-5' + previous_stable='zai/glm-4' respects canary_ratio=0.
+                    (hflow_home / "config.json").write_text(json.dumps({
+                        "model_stack": {
+                            "slots": {
+                                "omp": {
+                                    "family": "glm",
+                                    "include_patterns": [],
+                                    "policy": "canary",
+                                    "previous_stable": "zai/glm-4",
+                                    "canary_model": "zai/glm-5",
+                                    "canary_ratio": 0.0,
+                                }
+                            }
+                        },
+                    }), encoding="utf-8")
+                    ratio0_ledger = Ledger(db_path=root / "ratio0.db")
+                    ratio0_rm = resources.ResourceManager(ratio0_ledger)
+                    resolved_r0 = model_stack.ModelStack().resolve_slot("omp", refresh=False)
+                    self.assertEqual(resolved_r0.model_id, "gateway/zai/glm-4")
+                    r0_inter = v1_driver._interactive_runner_command("omp", "go", hflow_home, str(hflow_home), ledger_db=ratio0_ledger.db_path)
+                    r0_head = ratio0_rm.build_headless_cmd("omp", "go")
+                    self.assertIn("gateway/zai/glm-4", r0_inter)
+                    self.assertIn("gateway/zai/glm-4", r0_head)
+                    self.assertNotIn("gateway/zai/glm-5", r0_inter)
+                    self.assertNotIn("gateway/zai/glm-5", r0_head)
+
 
 if __name__ == "__main__":
     unittest.main()

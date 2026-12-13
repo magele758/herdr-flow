@@ -807,7 +807,23 @@ class ResourceManager:
         cli, _, rule = ex
         if ":" in rid:
             explicit_model = rid.split(":", 1)[1].strip() or target_model
-            return f"{cli}:{explicit_model}" if explicit_model else None
+            if not explicit_model:
+                return None
+            if cli == "omp" and "/" in explicit_model:
+                try:
+                    cat = st.catalog(refresh=False)
+                    entry = cat.cli_entry(cli) if cat is not None else None
+                    if entry is not None and entry.models:
+                        now = time.time()
+                        live = [
+                            m for m in model_stack._find_catalog_models(entry.models, explicit_model, cli=cli)
+                            if not model_stack._is_retired_model(m, now)
+                        ]
+                        if len(live) == 1:
+                            explicit_model = live[0].model_id
+                except Exception:
+                    pass
+            return f"{cli}:{explicit_model}"
         if not target_model:
             return None
         if str(policy or "").strip().lower() == "canary":
@@ -885,20 +901,14 @@ class ResourceManager:
                     continue
                 canon_cached = self.ledger.get_runner_health(canon_key)
                 if not force and canon_cached is not None and canon_cached.failure_domain != "config":
-                    if canon_cached.retry_after > now:
-                        return canon_cached
-                    retry_blocked = canon_cached.status == "blocked" and canon_cached.retry_after > 0
-                    if not retry_blocked and now - canon_cached.checked_at < self.health_ttl_secs:
+                    if v1_driver.is_health_in_active_backoff(canon_cached, now=now):
                         return canon_cached
         if (is_canary or has_pin) and executor is not None and profile is not None and profile.model_id:
-            scoped_key = f"{executor[0]}:{profile.model_id}"
-            scoped_cached = self.ledger.get_runner_health(scoped_key)
-            if not force and scoped_cached is not None and scoped_cached.failure_domain != "config":
-                if scoped_cached.retry_after > now:
-                    return scoped_cached
-                retry_blocked = scoped_cached.status == "blocked" and scoped_cached.retry_after > 0
-                if not retry_blocked and now - scoped_cached.checked_at < self.health_ttl_secs:
-                    return scoped_cached
+            for scoped_key in v1_driver.model_backoff_keys(stack, executor[0], profile.model_id):
+                scoped_cached = self.ledger.get_runner_health(scoped_key)
+                if not force and scoped_cached is not None and scoped_cached.failure_domain != "config":
+                    if v1_driver.is_health_in_active_backoff(scoped_cached, now=now):
+                        return scoped_cached
         cached = self.ledger.get_runner_health(runner_id)
         if not force and cached is not None and cached.failure_domain != "config":
             if cached.retry_after > now:
@@ -917,9 +927,11 @@ class ResourceManager:
             and profile is not None
             and profile.model_id
         ):
-            scoped_cached = self.ledger.get_runner_health(f"{executor[0]}:{profile.model_id}")
-            if scoped_cached is not None and scoped_cached.failure_domain != "config" and scoped_cached.retry_after > now:
-                return scoped_cached
+            for scoped_key in v1_driver.model_backoff_keys(stack, executor[0], profile.model_id):
+                scoped_cached = self.ledger.get_runner_health(scoped_key)
+                if scoped_cached is not None and scoped_cached.failure_domain != "config":
+                    if v1_driver.is_health_in_active_backoff(scoped_cached, now=now):
+                        return scoped_cached
         if profile is None and executor is not None and executor[0] == "grok":
             return self._store_failure(
                 runner_id,

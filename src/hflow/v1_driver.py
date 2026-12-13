@@ -1895,17 +1895,26 @@ def model_backoff_keys(
     cli: str,
     model_id: str,
 ) -> list[str]:
-    """Return canonical ``cli:model`` health keys for ``model_id`` (expanding OMP short selectors)."""
+    """Return bidirectional canonical ``cli:model`` health keys for ``model_id`` (OMP full <-> short)."""
     mid = str(model_id or "").strip()
     if not mid:
         return []
     keys = [f"{cli}:{mid}"]
     if cli == "omp" and "/" in mid:
+        # 3-segment full ID (`gateway/org/model`) also maps to 2-segment short selector (`org/model`).
+        if mid.count("/") >= 2:
+            short_key = f"{cli}:{mid.split('/', 1)[1]}"
+            if short_key not in keys:
+                keys.append(short_key)
+        # Short selector (`org/model`) also maps to matching live catalog full IDs (`gateway/org/model`).
         try:
             cat = stack.catalog(refresh=False)
             entry = cat.cli_entry(cli) if cat is not None else None
             if entry is not None and entry.models:
+                now = time.time()
                 for match in model_stack._find_catalog_models(entry.models, mid, cli=cli):
+                    if model_stack._is_retired_model(match, now):
+                        continue
                     full_key = f"{cli}:{match.model_id}"
                     if full_key not in keys:
                         keys.append(full_key)
@@ -1982,7 +1991,11 @@ def resolve_canary_backoff_fallback(
     exec_tuple = stack.runner_executor(slot)
     meta = exec_tuple[1] if exec_tuple is not None else {}
 
-    primary_alt = str(rule.previous_stable or "").strip() if current_model == canary_model else canary_model
+    primary_alt = (
+        str(rule.previous_stable or "").strip()
+        if model_stack._model_id_matches_selector(current_model, canary_model, cli=cli)
+        else canary_model
+    )
     candidates: list[tuple[str, Any]] = []
     if entry is not None and entry.models:
         ms_cfg = stack._config().get("model_stack") if isinstance(stack._config(), dict) else None
@@ -1998,12 +2011,15 @@ def resolve_canary_backoff_fallback(
             provider_priority=cli_prio,
             global_exclude_patterns=stack._global_exclude_patterns(),
         )
-        eligible_by_id = {m.model_id.lower(): m for _, m in ranked}
         seen_ids: set[str] = {current_model.lower()}
-        if primary_alt and primary_alt.lower() not in seen_ids and primary_alt.lower() in eligible_by_id:
-            match = eligible_by_id[primary_alt.lower()]
-            candidates.append((match.model_id, match))
-            seen_ids.add(match.model_id.lower())
+        if primary_alt:
+            for _, m in ranked:
+                low = m.model_id.lower()
+                if low in seen_ids:
+                    continue
+                if model_stack._model_id_matches_selector(m.model_id, primary_alt, cli=cli):
+                    candidates.append((m.model_id, m))
+                    seen_ids.add(low)
         for _, m in ranked:
             low = m.model_id.lower()
             if low in seen_ids:
