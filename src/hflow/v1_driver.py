@@ -2298,6 +2298,9 @@ def _interactive_runner_command(
         if reason := runner_model_block_reason(stack, cli, model.strip()):
             raise ValueError(reason)
     backoff_model = effective_slot_model(stack, cli, runner, model.strip()) or effective_model.strip()
+    if backoff_model and not model.strip():
+        if reason := runner_model_block_reason(stack, cli, backoff_model):
+            raise ValueError(reason)
     if backoff_model:
         backoff_ledger = _open_ledger_for_backoff(ledger_db)
         if backoff_ledger is not None:
@@ -2341,7 +2344,13 @@ def _interactive_runner_command(
             if explicit
             else (
                 resolved_policy
-                or (model_stack.effective_slot_policy(stack, rule) if rule is not None else "native")
+                or (
+                    model_stack.effective_slot_policy(
+                        stack, rule, unified_cursor=unified if cli == "cursor-agent" else None,
+                    )
+                    if rule is not None
+                    else "native"
+                )
             )
         )
         telem_dialect = ("unified" if unified else "legacy") if canon_cli == "cursor-agent" else (canon_cli or "unknown")

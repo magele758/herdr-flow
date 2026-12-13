@@ -2849,6 +2849,156 @@ class HerdrAppModProbeTests(unittest.TestCase):
             self.assertEqual(probe_res.reason, "protected_host_cli_home")
             self.assertFalse(bad_hflow.exists())
 
+    def test_audit_vrd_a951_four_regressions(self) -> None:
+        from hflow import model_stack
+
+        with TemporaryDirectory() as tmp, _isolated_cli_home() as fake_home:
+            root = Path(tmp)
+            hflow_home = root / "hflow-home"
+            hflow_home.mkdir()
+
+            # 1a) Claude shadow smoke blocks explicit `opus` when `disabled_models=["opus"]`, even if bound target is enabled.
+            (fake_home / ".claude" / "settings.json").write_text(
+                json.dumps({"model": "opus", "env": {"ANTHROPIC_DEFAULT_OPUS_MODEL": "proxy/opus-x[1m]"}}),
+                encoding="utf-8",
+            )
+            (hflow_home / "config.json").write_text(
+                json.dumps({"executors": {"claude": {"disabled_models": ["opus"]}}}),
+                encoding="utf-8",
+            )
+            ran_blocked: list[list[str]] = []
+            with mock.patch.dict(os.environ, {"HFLOW_HOME": str(hflow_home), "ANTHROPIC_MODEL": ""}, clear=False):
+                res_dis = selftest._run_live_smoke(
+                    {"claude": {"healthy": True, "installed": True}},
+                    smoke_runner="claude",
+                    smoke_model="opus",
+                    ledger=None,
+                    record_incidents_flag=False,
+                    run_cmd=lambda cmd, **_kw: ran_blocked.append(list(cmd)) or _proc(_cmd_nonce(cmd) + "\n"),
+                    custom_run_cmd=True,
+                    sandbox_mode="shadow",
+                )
+                self.assertEqual(res_dis.status, "FAIL", res_dis)
+                self.assertEqual(res_dis.failure_domain, "policy_blocked")
+                self.assertEqual(ran_blocked, [])
+
+            # 1b) Explicit `opus[200k]` overrides bound target's `[1m]` suffix to produce `proxy/opus-x[200k]`.
+            (hflow_home / "config.json").unlink()
+            seen_200k: list[list[str]] = []
+            with mock.patch.dict(os.environ, {"HFLOW_HOME": str(hflow_home), "ANTHROPIC_MODEL": ""}, clear=False):
+                res_200k = selftest._run_live_smoke(
+                    {"claude": {"healthy": True, "installed": True}},
+                    smoke_runner="claude",
+                    smoke_model="opus[200k]",
+                    ledger=None,
+                    record_incidents_flag=False,
+                    run_cmd=lambda cmd, **_kw: seen_200k.append([str(x) for x in cmd]) or _proc(_cmd_nonce(cmd) + "\n"),
+                    custom_run_cmd=True,
+                    sandbox_mode="shadow",
+                )
+                self.assertEqual(res_200k.status, "PASS", res_200k)
+                self.assertTrue(seen_200k)
+                self.assertIn("proxy/opus-x[200k]", seen_200k[0])
+                self.assertNotIn("proxy/opus-x[1m]", seen_200k[0])
+
+            # 2) Native Claude slot refuses native launch when `opus` is bound to disabled `glm-5`.
+            (fake_home / ".claude" / "settings.json").write_text(
+                json.dumps({"model": "opus", "env": {"ANTHROPIC_DEFAULT_OPUS_MODEL": "glm-5"}}),
+                encoding="utf-8",
+            )
+            (hflow_home / "config.json").write_text(
+                json.dumps({"executors": {"claude": {"disabled_models": ["glm-5"]}}}),
+                encoding="utf-8",
+            )
+            l_dis = Ledger(db_path=root / "claude-bound-disabled.db")
+            with mock.patch.dict(os.environ, {"HFLOW_HOME": str(hflow_home), "ANTHROPIC_MODEL": ""}, clear=False):
+                model_stack.save_catalog(model_stack.CatalogSnapshot(clis={}))
+                res_slot = model_stack.ModelStack().resolve_slot("claude", refresh=False)
+                self.assertNotEqual(res_slot.source, "native")
+                with self.assertRaises(ValueError):
+                    v1_driver._interactive_runner_command("claude", "go", hflow_home, str(hflow_home), ledger_db=l_dis.db_path)
+                with self.assertRaises(ValueError):
+                    resources.ResourceManager(l_dis).build_headless_cmd("claude", "go")
+            (fake_home / ".claude" / "settings.json").write_text("{}", encoding="utf-8")
+
+            # 3) v3 Cursor `build_headless_cmd` uses probed `unified` dialect (ignoring legacy `HFLOW_CURSOR_MODELS_JSON`)
+            #    when recording `telemetry_out["policy"]`, so stale-pin-restored canary stays `"canary"`.
+            cursor_cat = model_stack.CatalogSnapshot(
+                clis={
+                    "cursor-agent": model_stack.CliCatalogEntry(
+                        binary="cursor-agent",
+                        ok=True,
+                        unified=False,
+                        models=[
+                            model_stack.DiscoveredModel(
+                                cli="cursor-agent", model_id="claude-sonnet-4-5", family="claude", subfamily="sonnet", source="cursor-agent",
+                            ),
+                            model_stack.DiscoveredModel(
+                                cli="cursor-agent", model_id="claude-sonnet-4-6", family="claude", subfamily="sonnet", source="cursor-agent",
+                            ),
+                        ],
+                    )
+                }
+            )
+            (hflow_home / "config.json").write_text(json.dumps({
+                "model_stack": {
+                    "pins": {"cursor-sonnet": "claude-sonnet-4-0"},
+                    "slots": {
+                        "cursor-sonnet": {
+                            "policy": "pin",
+                            "previous_policy": "canary",
+                            "canary_model": "claude-sonnet-4-6",
+                            "previous_stable": "claude-sonnet-4-5",
+                            "canary_ratio": 1.0,
+                        }
+                    },
+                }
+            }), encoding="utf-8")
+            l_cur = Ledger(db_path=root / "cursor-unified-pol.db")
+            with mock.patch.dict(
+                os.environ,
+                {
+                    "HFLOW_HOME": str(hflow_home),
+                    "HFLOW_CURSOR_MODELS_JSON": json.dumps({"cursor-sonnet": "claude-sonnet-4-5"}),
+                },
+                clear=False,
+            ):
+                model_stack.save_catalog(cursor_cat)
+                rm_cur = resources.ResourceManager(l_cur, unified_cursor_override=True)
+                cur_telem: dict[str, str] = {}
+                cur_cmd = rm_cur.build_headless_cmd("cursor-sonnet", "go", telemetry_out=cur_telem)
+                self.assertIn("claude-sonnet-4-6", cur_cmd)
+                self.assertEqual(cur_telem.get("policy"), "canary")
+                # Unpin to `track_family` and verify late failure scopes to model key, not whole slot.
+                (hflow_home / "config.json").write_text(json.dumps({
+                    "model_stack": {"slots": {"cursor-sonnet": {"policy": "track_family"}}}
+                }), encoding="utf-8")
+                rm_cur.record_runtime_failure(
+                    "cursor-sonnet", "usage limit reached",
+                    binary="cursor-agent", model_id=cur_telem["model_id"], policy=cur_telem["policy"],
+                )
+                self.assertIsNone(l_cur.get_runner_health("cursor-sonnet"))
+                self.assertIsNotNone(l_cur.get_runner_health("cursor-agent:claude-sonnet-4-6"))
+            (hflow_home / "config.json").unlink()
+
+            # 4) Default L2 shadow selftest (`record_incidents=True`, `ledger=None`) refuses `HFLOW_HOME`
+            #    inside external `OMP_HOME` BEFORE calling `Ledger()` / `mkdir`.
+            ext_omp = root / "ext-omp-l2"
+            ext_omp.mkdir()
+            bad_hflow = ext_omp / "hflow-inside-omp"
+            with mock.patch.dict(
+                os.environ,
+                {"OMP_HOME": str(ext_omp), "HFLOW_HOME": str(bad_hflow)},
+                clear=False,
+            ):
+                rep_guard = selftest.run_selftest("l2", record_incidents=True, sandbox_mode="shadow")
+                self.assertFalse(rep_guard.ok)
+                self.assertTrue(
+                    any(c.failure_domain == "protected_host_cli_home" and c.status == "FAIL" for c in rep_guard.checks),
+                    rep_guard,
+                )
+                self.assertFalse(bad_hflow.exists())
+
 
 if __name__ == "__main__":
     unittest.main()

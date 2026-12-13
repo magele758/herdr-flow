@@ -2822,8 +2822,9 @@ def _resolve_shadow_claude_alias(slug: str) -> str:
         if not bound:
             return raw
         suffix_match = re.search(r"(\[\d+[km]\])$", raw, flags=re.IGNORECASE)
-        if suffix_match and not re.search(r"\[\d+[km]\]$", bound, flags=re.IGNORECASE):
-            return f"{bound}{suffix_match.group(1)}"
+        if suffix_match:
+            base_bound = re.sub(r"\[\d+[km]\]$", "", bound, flags=re.IGNORECASE).strip() or bound
+            return f"{base_bound}{suffix_match.group(1)}"
         return bound
     except Exception:
         return raw
@@ -3128,58 +3129,71 @@ def _run_live_smoke(
             unified_cursor_override=unified_override,
             cursor_supports_effort_override=effort_override,
         )
-        profile = rm._profile(runner_id)
-        if profile is None:
-            return _annotate_live_smoke_result(
-                CheckResult(
-                    id="l2.live_smoke",
-                    tier="l2",
-                    status="FAIL",
-                    duration_ms=int((time.monotonic() - started) * 1000),
-                    summary=f"Unknown smoke runner: {selected}",
-                ),
-                sandbox_mode=mode,
-                host_untouched=host_untouched,
-            )
         canonical_cli = ""
+        executor = None
         try:
             executor = rm._stack().runner_executor(runner_id)
             if executor is not None:
                 canonical_cli = str(executor[0] or "").strip()
         except Exception:
             canonical_cli = ""
-        if not canonical_cli:
+        profile = rm._profile(runner_id)
+        if not canonical_cli and profile is not None:
             canonical_cli = executor_manifest.canonical_cli_name(profile.binary)
-        model_slug = _smoke_model_slug(smoke_model, cli=canonical_cli or profile.binary)
-        if mode == "shadow" and (canonical_cli or profile.binary) == "claude" and model_slug:
+        probe_cli = canonical_cli or (profile.binary if profile is not None else "")
+        raw_model_slug = _smoke_model_slug(smoke_model, cli=probe_cli)
+        model_slug = raw_model_slug
+        if mode == "shadow" and probe_cli == "claude" and model_slug:
             model_slug = _resolve_shadow_claude_alias(model_slug)
-        if model_slug:
-            policy_reason, policy_domain = _smoke_model_policy_reason(
-                canonical_cli or profile.binary,
-                model_slug,
-                catalog=discovered_catalog,
-            )
-            if policy_reason:
-                return _annotate_live_smoke_result(
-                    CheckResult(
-                        id="l2.live_smoke",
-                        tier="l2",
-                        status="FAIL",
-                        duration_ms=int((time.monotonic() - started) * 1000),
-                        summary=f"Live smoke blocked for {runner_id}: {policy_reason}",
-                        detail=policy_reason,
-                        failure_domain=policy_domain or "policy_blocked",
-                    ),
-                    sandbox_mode=mode,
-                    host_untouched=host_untouched,
+        if probe_cli:
+            for policy_target in dict.fromkeys(x for x in (raw_model_slug, model_slug) if x):
+                policy_reason, policy_domain = _smoke_model_policy_reason(
+                    probe_cli,
+                    policy_target,
+                    catalog=discovered_catalog,
                 )
-        nonce = f"HFLOW_SMOKE_{secrets.token_hex(4)}"
-        prompt = f"Reply with exactly the token: {nonce}"
+                if policy_reason:
+                    return _annotate_live_smoke_result(
+                        CheckResult(
+                            id="l2.live_smoke",
+                            tier="l2",
+                            status="FAIL",
+                            duration_ms=int((time.monotonic() - started) * 1000),
+                            summary=f"Live smoke blocked for {runner_id}: {policy_reason}",
+                            detail=policy_reason,
+                            failure_domain=policy_domain or "policy_blocked",
+                        ),
+                        sandbox_mode=mode,
+                        host_untouched=host_untouched,
+                    )
         effective_runner_id = (
-            f"{canonical_cli or profile.binary}:{model_slug}"
-            if (model_slug and runner_id != "mock")
+            f"{probe_cli}:{model_slug}"
+            if (model_slug and probe_cli and runner_id != "mock")
             else runner_id
         )
+        if profile is None and effective_runner_id != runner_id:
+            profile = rm._profile(effective_runner_id)
+        if profile is None:
+            dom_missing = "policy_blocked" if executor is not None else ""
+            msg_missing = (
+                f"Live smoke blocked for {selected}: no eligible model meets slot/executor policy"
+                if executor is not None
+                else f"Unknown smoke runner: {selected}"
+            )
+            return _annotate_live_smoke_result(
+                CheckResult(
+                    id="l2.live_smoke",
+                    tier="l2",
+                    status="FAIL",
+                    duration_ms=int((time.monotonic() - started) * 1000),
+                    summary=msg_missing,
+                    failure_domain=dom_missing,
+                ),
+                sandbox_mode=mode,
+                host_untouched=host_untouched,
+            )
+        nonce = f"HFLOW_SMOKE_{secrets.token_hex(4)}"
+        prompt = f"Reply with exactly the token: {nonce}"
         effective_profile = (
             rm._profile(effective_runner_id)
             if effective_runner_id != runner_id
@@ -4207,40 +4221,36 @@ def run_selftest(
             return repo_res
         return run_builtin_l1()
 
+    def _protected_hflow_home_failure(tier_name: str) -> CheckResult | None:
+        from .contracts import default_ledger_path
+
+        db_path = default_ledger_path()
+        resolved_home = shadow_sandbox._resolved_hflow_home(None)
+        if (
+            shadow_sandbox.path_inside_protected_cli_home(resolved_home)
+            or shadow_sandbox.path_inside_protected_cli_home(db_path.parent)
+            or shadow_sandbox.path_inside_protected_cli_home(db_path)
+        ):
+            return CheckResult(
+                id=f"{tier_name}.sandbox.hflow_home",
+                tier=tier_name,
+                status="FAIL",
+                duration_ms=0,
+                summary=f"HFLOW_HOME ({resolved_home}) lies inside a protected host CLI home directory",
+                detail="protected_host_cli_home",
+                failure_domain="protected_host_cli_home",
+            )
+        return None
+
     if norm_tier == "l0":
         checks.extend(_run_l0())
     elif norm_tier == "l1":
         checks.extend(_run_l1())
     elif norm_tier == "l2":
-        active_ledger = ledger if ledger is not None else (Ledger() if record_incidents else None)
-        checks.extend(
-            run_l2_probes(
-                ledger=active_ledger,
-                require_clis=require_clis,
-                live_smoke=live_smoke,
-                smoke_runner=smoke_runner,
-                smoke_model=smoke_model,
-                record_incidents=record_incidents,
-                which=which,
-                run_cmd=run_cmd,
-                sandbox_mode=sandbox_mode,
-            )
-        )
-    elif norm_tier == "l3":
-        active_ledger = ledger if ledger is not None else (Ledger() if record_incidents else _open_readonly_ledger())
-        l3_checks, recs = run_l3_audit(active_ledger)
-        checks.extend(l3_checks)
-        recommendations.extend(recs)
-    elif norm_tier == "all-offline":
-        l0_res = _run_l0()
-        checks.extend(l0_res)
-        if all(c.status != "FAIL" for c in l0_res):
-            checks.extend(_run_l1())
-    elif norm_tier == "all":
-        l0_res = _run_l0()
-        checks.extend(l0_res)
-        if all(c.status != "FAIL" for c in l0_res):
-            checks.extend(_run_l1())
+        guard_fail = _protected_hflow_home_failure("l2") if ledger is None else None
+        if guard_fail is not None:
+            checks.append(guard_fail)
+        else:
             active_ledger = ledger if ledger is not None else (Ledger() if record_incidents else None)
             checks.extend(
                 run_l2_probes(
@@ -4255,10 +4265,47 @@ def run_selftest(
                     sandbox_mode=sandbox_mode,
                 )
             )
-            l3_ledger = active_ledger if active_ledger is not None else _open_readonly_ledger()
-            l3_checks, recs = run_l3_audit(l3_ledger)
+    elif norm_tier == "l3":
+        guard_fail = _protected_hflow_home_failure("l3") if (ledger is None and record_incidents) else None
+        if guard_fail is not None:
+            checks.append(guard_fail)
+        else:
+            active_ledger = ledger if ledger is not None else (Ledger() if record_incidents else _open_readonly_ledger())
+            l3_checks, recs = run_l3_audit(active_ledger)
             checks.extend(l3_checks)
             recommendations.extend(recs)
+    elif norm_tier == "all-offline":
+        l0_res = _run_l0()
+        checks.extend(l0_res)
+        if all(c.status != "FAIL" for c in l0_res):
+            checks.extend(_run_l1())
+    elif norm_tier == "all":
+        l0_res = _run_l0()
+        checks.extend(l0_res)
+        if all(c.status != "FAIL" for c in l0_res):
+            checks.extend(_run_l1())
+            guard_fail = _protected_hflow_home_failure("l2") if ledger is None else None
+            if guard_fail is not None:
+                checks.append(guard_fail)
+            else:
+                active_ledger = ledger if ledger is not None else (Ledger() if record_incidents else None)
+                checks.extend(
+                    run_l2_probes(
+                        ledger=active_ledger,
+                        require_clis=require_clis,
+                        live_smoke=live_smoke,
+                        smoke_runner=smoke_runner,
+                        smoke_model=smoke_model,
+                        record_incidents=record_incidents,
+                        which=which,
+                        run_cmd=run_cmd,
+                        sandbox_mode=sandbox_mode,
+                    )
+                )
+                l3_ledger = active_ledger if active_ledger is not None else _open_readonly_ledger()
+                l3_checks, recs = run_l3_audit(l3_ledger)
+                checks.extend(l3_checks)
+                recommendations.extend(recs)
 
     counts = _count_checks(checks)
     duration_ms = int((time.monotonic() - started) * 1000)

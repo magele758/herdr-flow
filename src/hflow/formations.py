@@ -1451,7 +1451,15 @@ class FormationOrchestrator:
                 if ":" in runner:
                     policy = "explicit"
                 elif rule is not None:
-                    policy = model_stack.effective_slot_policy(stack, rule)
+                    cursor_unified = None
+                    if cli_name == "cursor-agent" and self.resources is not None:
+                        try:
+                            cursor_unified = self.resources._is_unified_cursor(
+                                launched_meta.get("binary", "") or "cursor-agent",
+                            )
+                        except Exception:
+                            cursor_unified = None
+                    policy = model_stack.effective_slot_policy(stack, rule, unified_cursor=cursor_unified)
             dialect = launched_meta.get("dialect", "").strip()
             if not dialect:
                 dialect = cli_name or "unknown"

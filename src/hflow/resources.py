@@ -841,7 +841,12 @@ class ResourceManager:
             pinned_model = str(v1_driver.slot_pin_model(st, rule.slot) or "").strip()
         except Exception:
             pinned_model = ""
-        if model_stack.effective_canary_rule(st, rule) is not None:
+        cursor_unified = (
+            self._is_unified_cursor(str(ex[1].get("bin") or cli))
+            if cli == "cursor-agent"
+            else None
+        )
+        if model_stack.effective_canary_rule(st, rule, unified_cursor=cursor_unified) is not None:
             return f"{cli}:{target_model}"
         # Late failure from an older/canary model after the slot was pinned to a different model:
         # isolate backoff to the failing model so the newly pinned stable model stays admitted.
@@ -852,7 +857,9 @@ class ResourceManager:
     def _is_canary_slot(self, runner_id: str, stack: model_stack.ModelStack, executor: Any) -> bool:
         if ":" in runner_id or executor is None or executor[2] is None:
             return False
-        return model_stack.effective_canary_rule(stack, executor[2]) is not None
+        cli, meta, rule = executor
+        cursor_unified = self._is_unified_cursor(str(meta.get("bin") or cli)) if cli == "cursor-agent" else None
+        return model_stack.effective_canary_rule(stack, rule, unified_cursor=cursor_unified) is not None
 
     def probe_runner_health(self, runner_id: str, *, force: bool = False) -> RunnerHealth:
         return self._probe_runner_health(runner_id, force=force, profile=None)
@@ -1577,6 +1584,8 @@ class ResourceManager:
                             raise ValueError(f"Model '{mkey}' is currently in backoff")
             else:
                 if local_hosts and local_effective_model:
+                    if disabled_native := v1_driver.runner_model_block_reason(stack, executor[0], local_effective_model):
+                        raise ValueError(disabled_native)
                     for mkey in v1_driver.model_backoff_keys(stack, executor[0], local_effective_model):
                         try:
                             model_health = self.ledger.get_runner_health(mkey, host_id="local")
@@ -1604,6 +1613,7 @@ class ResourceManager:
         cli, meta, rule = executor
         if telemetry_out is not None:
             canon_cli = executor_manifest.canonical_cli_name(cli)
+            cursor_unified = self._is_unified_cursor(profile.binary) if canon_cli == "cursor-agent" else None
             telem_model = explicit_profile_model or (local_effective_model if local_hosts else "")
             telem_family = profile.model_family or (
                 model_stack.detect_model_family(telem_model) if telem_model else "unknown"
@@ -1614,13 +1624,13 @@ class ResourceManager:
                 "explicit"
                 if ":" in runner_id
                 else (
-                    model_stack.effective_slot_policy(stack, rule)
+                    model_stack.effective_slot_policy(stack, rule, unified_cursor=cursor_unified)
                     if rule is not None
                     else "native"
                 )
             )
             telem_dialect = (
-                ("unified" if self._is_unified_cursor(profile.binary) else "legacy")
+                ("unified" if cursor_unified else "legacy")
                 if canon_cli == "cursor-agent"
                 else (canon_cli or "unknown")
             )

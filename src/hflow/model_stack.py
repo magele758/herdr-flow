@@ -3114,6 +3114,7 @@ def effective_canary_rule(
     rule: SlotRule | None,
     *,
     resolved: ResolvedSlot | None = None,
+    unified_cursor: bool | None = None,
 ) -> SlotRule | None:
     """Return an active canary SlotRule (accounting for stale pins that restored `previous_policy`).
 
@@ -3147,10 +3148,14 @@ def effective_canary_rule(
         return None
     # Check whether a configured pin or `policy=pin` actually fell back to `canary`.
     try:
-        probe_res = stack.resolve_slot(rule.slot, refresh=False)
+        probe_res = stack.resolve_slot(
+            rule.slot,
+            refresh=False,
+            unified_cursor=unified_cursor if rule.cli == "cursor-agent" else None,
+        )
     except Exception:
         return None
-    return effective_canary_rule(stack, rule, resolved=probe_res)
+    return effective_canary_rule(stack, rule, resolved=probe_res, unified_cursor=unified_cursor)
 
 
 def effective_slot_policy(
@@ -3158,11 +3163,12 @@ def effective_slot_policy(
     rule: SlotRule | None,
     *,
     resolved: ResolvedSlot | None = None,
+    unified_cursor: bool | None = None,
 ) -> str:
     """Return the effective binding policy for ``rule`` (accounting for stale pins restoring `previous_policy`)."""
     if rule is None:
         return "native"
-    if effective_canary_rule(stack, rule, resolved=resolved) is not None:
+    if effective_canary_rule(stack, rule, resolved=resolved, unified_cursor=unified_cursor) is not None:
         return "canary"
     ms_cfg = stack._ms_config()
     if resolved is not None:
@@ -3182,8 +3188,12 @@ def effective_slot_policy(
                 break
     if has_pin or rule.policy == "pin":
         try:
-            probe_res = stack.resolve_slot(rule.slot, refresh=False)
-            return effective_slot_policy(stack, rule, resolved=probe_res)
+            probe_res = stack.resolve_slot(
+                rule.slot,
+                refresh=False,
+                unified_cursor=unified_cursor if rule.cli == "cursor-agent" else None,
+            )
+            return effective_slot_policy(stack, rule, resolved=probe_res, unified_cursor=unified_cursor)
         except Exception:
             pass
     return rule.effective_policy(pinned=has_pin)
@@ -3344,6 +3354,17 @@ class ModelStack:
             base_low = re.sub(r"\[\d+[km]\]$", "", low)
             if base_low and base_low != low and base_low in disabled:
                 return f"Model '{target}' is disabled for executor '{cli}' in config"
+            alias = _claude_rolling_alias(target)
+            if alias:
+                bound = str(claude_alias_targets(env=self._env).get(alias) or "").strip()
+                if bound:
+                    bound_low = bound.lower()
+                    bound_base = re.sub(r"\[\d+[km]\]$", "", bound_low)
+                    if bound_low in disabled or (bound_base and bound_base in disabled):
+                        return f"Model '{target}' (bound to '{bound}') is disabled for executor '{cli}' in config"
+                    for pat in self._global_exclude_patterns():
+                        if bound_low == pat.lower() or _matches_pattern(bound, pat):
+                            return f"Model '{target}' (bound to '{bound}') matches excluded pattern '{pat}' in config"
         if cli == "omp" and "/" in low:
             suffix_disabled = any(item.endswith("/" + low) for item in disabled)
             if suffix_disabled:
