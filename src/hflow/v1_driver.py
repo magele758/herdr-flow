@@ -1896,17 +1896,19 @@ def effective_slot_model(
     runner_id: str,
     model_id: str = "",
 ) -> str:
-    """Return the effective target model ID for a runner, including native catalog/env defaults."""
+    """Return the effective target model ID for a runner, including live settings and native defaults."""
     mid = str(model_id or "").strip()
     if mid:
         return mid
     if ":" in str(runner_id or ""):
         return ""
     if cli == "claude":
-        env_map = getattr(stack, "_env", None)
-        env_model = str((env_map if isinstance(env_map, dict) or hasattr(env_map, "get") else os.environ).get("ANTHROPIC_MODEL") or "").strip()
-        if env_model:
-            return env_model
+        try:
+            cfg_default, _ = model_stack.claude_default_and_aliases(env=getattr(stack, "_env", None))
+            if cfg_default:
+                return cfg_default
+        except Exception:
+            pass
     try:
         cat = stack.catalog(refresh=False)
         if cat is not None:
@@ -1915,13 +1917,6 @@ def effective_slot_model(
                 return default_mid
     except Exception:
         pass
-    if cli == "claude":
-        try:
-            cfg_default, _ = model_stack.claude_default_and_aliases(env=getattr(stack, "_env", None))
-            if cfg_default:
-                return cfg_default
-        except Exception:
-            pass
     return ""
 
 
@@ -2047,9 +2042,10 @@ def resolve_canary_backoff_fallback(
     """
     if rule is None or ledger is None or not hasattr(ledger, "get_runner_health"):
         return resolved, False
-    pinned = bool(slot_pin_model(stack, rule.slot))
-    if rule.effective_policy(pinned=pinned) != "canary":
+    eff_rule = model_stack.effective_canary_rule(stack, rule, resolved=resolved)
+    if eff_rule is None:
         return resolved, False
+    rule = eff_rule
     canary_model = str(rule.canary_model or "").strip()
     if not canary_model:
         return resolved, False
@@ -2154,6 +2150,15 @@ def resolve_canary_backoff_fallback(
             )
             if cand_fam.lower() != rule.family.lower():
                 continue
+        lineage = str(rule.lineage or "").strip().lower()
+        if lineage or model_stack._subfamily_is_locked(rule):
+            cand_attrs = cat_match if cat_match is not None else model_stack.parse_model_attributes(cli, cand_id)
+            if lineage and not model_stack._matches_lineage(cand_attrs, lineage):
+                continue
+            if model_stack._subfamily_is_locked(rule):
+                allowed_subs = {s.lower() for s in rule.subfamilies}
+                if cand_attrs.subfamily.lower() not in allowed_subs:
+                    continue
         provider = cat_match.provider if cat_match is not None else ""
         if not model_stack._provider_allowed(rule, cand_id, provider):
             continue
@@ -2240,10 +2245,10 @@ def _interactive_runner_command(
             if resolved_slot.source == "unavailable":
                 warning = str(getattr(resolved_slot, "warning", "") or "").strip()
                 raise ValueError(warning or f"No model available for '{slot}'")
-            if rule is not None and rule.effective_policy(pinned=pinned) == "canary":
+            if rule is not None and (eff_canary_rule := model_stack.effective_canary_rule(stack, rule, resolved=resolved_slot)) is not None:
                 backoff_ledger = _open_ledger_for_backoff(ledger_db)
                 resolved_slot, all_backed_off = resolve_canary_backoff_fallback(
-                    stack, slot, cli, rule, resolved_slot, backoff_ledger,
+                    stack, slot, cli, eff_canary_rule, resolved_slot, backoff_ledger,
                 )
                 if all_backed_off:
                     raise ValueError(f"All canary models for slot '{slot}' are currently in backoff")
@@ -2272,10 +2277,10 @@ def _interactive_runner_command(
                 if resolved_grok.source == "unavailable":
                     warning = str(getattr(resolved_grok, "warning", "") or "").strip()
                     raise ValueError(warning or f"No model available for '{slot}'")
-                if rule is not None and rule.effective_policy(pinned=bool(slot_pin_model(stack, slot))) == "canary":
+                if rule is not None and (eff_grok_rule := model_stack.effective_canary_rule(stack, rule, resolved=resolved_grok)) is not None:
                     backoff_ledger = _open_ledger_for_backoff(ledger_db)
                     resolved_grok, all_backed_off = resolve_canary_backoff_fallback(
-                        stack, slot, cli, rule, resolved_grok, backoff_ledger,
+                        stack, slot, cli, eff_grok_rule, resolved_grok, backoff_ledger,
                     )
                     if all_backed_off:
                         raise ValueError(f"All canary models for slot '{slot}' are currently in backoff")

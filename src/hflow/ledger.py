@@ -8,6 +8,7 @@ import json
 import os
 from pathlib import Path, PurePosixPath
 import posixpath
+import re
 import sqlite3
 import tempfile
 import time
@@ -852,6 +853,24 @@ class Ledger:
             "SELECT data FROM runner_health WHERE lower(runner_id) = lower(?) AND host_id = ? ORDER BY rowid DESC",
             (runner_id, host_id),
         )
+        low_rid = runner_id.lower()
+        if low_rid.startswith("claude:"):
+            base_rid = re.sub(r"\[\d+[km]\]$", "", low_rid)
+            extra = self._all(
+                "SELECT data FROM runner_health WHERE lower(runner_id) LIKE ? AND host_id = ? ORDER BY rowid DESC",
+                (f"{base_rid}[%", host_id),
+            )
+            if extra:
+                seen_raw = {item["data"] for item in rows}
+                for item in extra:
+                    try:
+                        cand_id = str(json.loads(item["data"]).get("runner_id") or "").lower()
+                    except Exception:
+                        continue
+                    suffix = cand_id[len(base_rid):]
+                    if re.fullmatch(r"\[\d+[km]\]", suffix) and item["data"] not in seen_raw:
+                        rows.append(item)
+                        seen_raw.add(item["data"])
         if not rows:
             return None
         now = time.time()

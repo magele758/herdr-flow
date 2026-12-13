@@ -648,9 +648,9 @@ class ResourceManager:
                 )
                 if resolved.source == "unavailable":
                     return None
-                if rule.effective_policy(pinned=has_pin) == "canary":
+                if (eff_canary := model_stack.effective_canary_rule(stack, rule, resolved=resolved)) is not None:
                     resolved, _ = v1_driver.resolve_canary_backoff_fallback(
-                        stack, base, cli, rule, resolved, self.ledger, host_ids=host_ids,
+                        stack, base, cli, eff_canary, resolved, self.ledger, host_ids=host_ids,
                     )
                 if configured_slot or provider_governed:
                     model = resolved.model_id
@@ -681,9 +681,9 @@ class ResourceManager:
                 )
                 if resolved_grok.source == "unavailable":
                     return None
-                if rule is not None and rule.effective_policy(pinned=has_pin) == "canary":
+                if rule is not None and (eff_grok := model_stack.effective_canary_rule(stack, rule, resolved=resolved_grok)) is not None:
                     resolved_grok, _ = v1_driver.resolve_canary_backoff_fallback(
-                        stack, base, cli, rule, resolved_grok, self.ledger, host_ids=host_ids,
+                        stack, base, cli, eff_grok, resolved_grok, self.ledger, host_ids=host_ids,
                     )
                 resolved_model = resolved_grok.model_id
             except Exception:
@@ -809,6 +809,8 @@ class ResourceManager:
             explicit_model = rid.split(":", 1)[1].strip() or target_model
             if not explicit_model:
                 return None
+            if cli == "claude":
+                explicit_model = re.sub(r"\[\d+[km]\]$", "", explicit_model, flags=re.IGNORECASE).strip() or explicit_model
             if cli == "omp" and "/" in explicit_model:
                 try:
                     cat = st.catalog(refresh=False)
@@ -829,6 +831,8 @@ class ResourceManager:
             return f"{cli}:{explicit_model}"
         if not target_model:
             return None
+        if cli == "claude":
+            target_model = re.sub(r"\[\d+[km]\]$", "", target_model, flags=re.IGNORECASE).strip() or target_model
         if str(policy or "").strip().lower() == "canary":
             return f"{cli}:{target_model}"
         if rule is None:
@@ -837,7 +841,7 @@ class ResourceManager:
             pinned_model = str(v1_driver.slot_pin_model(st, rule.slot) or "").strip()
         except Exception:
             pinned_model = ""
-        if rule.effective_policy(pinned=bool(pinned_model)) == "canary" and str(rule.canary_model or "").strip():
+        if model_stack.effective_canary_rule(st, rule) is not None:
             return f"{cli}:{target_model}"
         # Late failure from an older/canary model after the slot was pinned to a different model:
         # isolate backoff to the failing model so the newly pinned stable model stays admitted.
@@ -848,12 +852,7 @@ class ResourceManager:
     def _is_canary_slot(self, runner_id: str, stack: model_stack.ModelStack, executor: Any) -> bool:
         if ":" in runner_id or executor is None or executor[2] is None:
             return False
-        rule = executor[2]
-        try:
-            pinned = bool(v1_driver.slot_pin_model(stack, rule.slot))
-        except Exception:
-            pinned = False
-        return rule.effective_policy(pinned=pinned) == "canary" and bool(str(rule.canary_model or "").strip())
+        return model_stack.effective_canary_rule(stack, executor[2]) is not None
 
     def probe_runner_health(self, runner_id: str, *, force: bool = False) -> RunnerHealth:
         return self._probe_runner_health(runner_id, force=force, profile=None)

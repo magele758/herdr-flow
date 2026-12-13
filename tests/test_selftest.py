@@ -2088,6 +2088,287 @@ class HerdrAppModProbeTests(unittest.TestCase):
                 slot_model_stats = remote_telem_ledger.summarize_runner_telemetry(group_by="slot_model")
                 self.assertNotIn("claude|claude:claude-sonnet-4-6", slot_model_stats)
 
+    def test_audit_vrd_4470_eight_regressions(self) -> None:
+        from hflow import model_stack, shadow_sandbox
+
+        with TemporaryDirectory() as tmp, _isolated_cli_home() as fake_home:
+            root = Path(tmp)
+            hflow_home = root / "hflow-home"
+            hflow_home.mkdir()
+
+            # 1) Colons in model IDs (e.g. OpenRouter `:free`) must NOT be stripped as CLI prefixes.
+            self.assertEqual(
+                selftest._smoke_model_slug("openrouter/deepseek/deepseek-r1:free", cli="omp"),
+                "openrouter/deepseek/deepseek-r1:free",
+            )
+            self.assertEqual(
+                selftest._smoke_model_slug("omp:openrouter/deepseek/deepseek-r1:free", cli="omp"),
+                "openrouter/deepseek/deepseek-r1:free",
+            )
+            omp_cat = model_stack.CatalogSnapshot(
+                clis={
+                    "omp": model_stack.CliCatalogEntry(
+                        binary="omp",
+                        ok=True,
+                        models=[
+                            model_stack.DiscoveredModel(
+                                cli="omp", model_id="openrouter/deepseek/deepseek-r1:free",
+                                provider="openrouter", family="deepseek", source="omp",
+                            ),
+                        ],
+                    )
+                }
+            )
+            seen_omp_cmds: list[list[str]] = []
+
+            def omp_fake_run(cmd, **_kw):
+                seen_omp_cmds.append([str(x) for x in cmd])
+                return _proc(_cmd_nonce(cmd) + "\n", returncode=0)
+
+            with mock.patch.dict(os.environ, {"HFLOW_HOME": str(hflow_home)}, clear=False):
+                omp_res = selftest._run_live_smoke(
+                    {"omp": {"healthy": True, "installed": True}},
+                    smoke_runner="omp",
+                    smoke_model="openrouter/deepseek/deepseek-r1:free",
+                    ledger=None,
+                    record_incidents_flag=False,
+                    run_cmd=omp_fake_run,
+                    custom_run_cmd=True,
+                    catalog=omp_cat,
+                )
+                self.assertEqual(omp_res.status, "PASS", omp_res)
+                self.assertTrue(seen_omp_cmds)
+                self.assertIn("openrouter/deepseek/deepseek-r1:free", seen_omp_cmds[0])
+                self.assertNotIn("free", seen_omp_cmds[0])
+
+            # 2) Default shadow live smoke on native `claude` with settings `model=opus` must pass `--model opus`
+            #    so isolated empty shadow CLAUDE_CONFIG_DIR genuinely probes `opus`.
+            (fake_home / ".claude" / "settings.json").write_text(
+                json.dumps({"model": "opus"}), encoding="utf-8",
+            )
+            claude_opus_cat = model_stack.CatalogSnapshot(
+                clis={
+                    "claude": model_stack.CliCatalogEntry(
+                        binary="claude",
+                        ok=True,
+                        default_model="opus",
+                        models=[
+                            model_stack.DiscoveredModel(cli="claude", model_id="opus", family="claude", source="claude"),
+                        ],
+                    )
+                }
+            )
+            seen_claude_cmds: list[list[str]] = []
+
+            def claude_stream_run(cmd, **_kw):
+                seen_claude_cmds.append([str(x) for x in cmd])
+                nonce = _cmd_nonce(cmd)
+                # 8) Also verify Claude stream-json emitting BOTH assistant + matching result succeeds.
+                stream = (
+                    json.dumps({"type": "assistant", "message": {"content": [{"type": "text", "text": nonce}]}})
+                    + "\n"
+                    + json.dumps({"type": "result", "subtype": "success", "result": nonce})
+                    + "\n"
+                )
+                return _proc(stream, returncode=0)
+
+            with mock.patch.dict(
+                os.environ, {"HFLOW_HOME": str(hflow_home), "ANTHROPIC_MODEL": ""}, clear=False,
+            ):
+                cl_res = selftest._run_live_smoke(
+                    {"claude": {"healthy": True, "installed": True}},
+                    smoke_runner="claude",
+                    ledger=None,
+                    record_incidents_flag=False,
+                    run_cmd=claude_stream_run,
+                    custom_run_cmd=True,
+                    sandbox_mode="shadow",
+                    catalog=claude_opus_cat,
+                )
+                self.assertEqual(cl_res.status, "PASS", cl_res)
+                self.assertTrue(seen_claude_cmds)
+                self.assertIn("--model", seen_claude_cmds[0])
+                self.assertIn("opus", seen_claude_cmds[0])
+
+            # Verify mismatched assistant echo + matching result still fails (no echo bypass).
+            echo_stream = (
+                json.dumps({"type": "assistant", "message": {"content": [{"type": "text", "text": "Reply with exactly the token: HFLOW_SMOKE_12345678"}]}})
+                + "\n"
+                + json.dumps({"type": "result", "subtype": "success", "result": "HFLOW_SMOKE_12345678"})
+                + "\n"
+            )
+            extracted_echo, _ = selftest.extract_assistant_smoke_text(
+                echo_stream, "", cli="claude", prompt="Reply with exactly the token: HFLOW_SMOKE_12345678",
+            )
+            self.assertFalse(selftest._assistant_matches_nonce(extracted_echo, "HFLOW_SMOKE_12345678"))
+
+            # 3) Live Claude settings.json (`model: opus`) must beat stale cached catalog (`default_model: sonnet`)
+            #    for backoff enforcement in both v1 and v3.
+            stale_sonnet_cat = model_stack.CatalogSnapshot(
+                clis={
+                    "claude": model_stack.CliCatalogEntry(
+                        binary="claude",
+                        ok=True,
+                        default_model="sonnet",
+                        models=[
+                            model_stack.DiscoveredModel(cli="claude", model_id="sonnet", family="claude", source="claude"),
+                            model_stack.DiscoveredModel(cli="claude", model_id="opus", family="claude", source="claude"),
+                        ],
+                    )
+                }
+            )
+            l3 = Ledger(db_path=root / "claude-live-settings.db")
+            l3.upsert_runner_health(
+                RunnerHealth(
+                    runner_id="claude:opus", host_id="local", status="blocked",
+                    failure_domain="quota_exhausted", reason="opus quota",
+                    checked_at=time.time(), retry_after=time.time() + 1800.0,
+                )
+            )
+            with mock.patch.dict(
+                os.environ, {"HFLOW_HOME": str(hflow_home), "ANTHROPIC_MODEL": ""}, clear=False,
+            ):
+                model_stack.save_catalog(stale_sonnet_cat)
+                rm3 = resources.ResourceManager(l3)
+                with self.assertRaises(ValueError):
+                    rm3.build_headless_cmd("claude", "go")
+                with self.assertRaises(ValueError):
+                    v1_driver._interactive_runner_command("claude", "go", hflow_home, str(hflow_home), ledger_db=l3.db_path)
+
+            # 4) Claude `[1m]` context suffix backoff must be bidirectional (both write-canonical and raw SQLite row).
+            l4 = Ledger(db_path=root / "claude-suffix.db")
+            rm4 = resources.ResourceManager(l4)
+            rm4.record_runtime_failure("claude:claude-sonnet-4-6[1m]", "usage limit reached")
+            with self.assertRaises(ValueError):
+                rm4.build_headless_cmd("claude:claude-sonnet-4-6", "go")
+            l4_raw = Ledger(db_path=root / "claude-suffix-raw.db")
+            l4_raw.upsert_runner_health(
+                RunnerHealth(
+                    runner_id="claude:claude-sonnet-4-6[1m]", host_id="local", status="blocked",
+                    failure_domain="quota_exhausted", reason="1m quota",
+                    checked_at=time.time(), retry_after=time.time() + 1800.0,
+                )
+            )
+            rm4_raw = resources.ResourceManager(l4_raw)
+            with self.assertRaises(ValueError):
+                rm4_raw.build_headless_cmd("claude:claude-sonnet-4-6", "go")
+
+            # 5) Stale pin restoring `previous_policy="canary"` must route around backed-off canary to healthy stable (v1 + v3).
+            (fake_home / ".claude" / "settings.json").write_text("{}", encoding="utf-8")
+            canary_cat = model_stack.CatalogSnapshot(
+                clis={
+                    "claude": model_stack.CliCatalogEntry(
+                        binary="claude",
+                        ok=True,
+                        models=[
+                            model_stack.DiscoveredModel(
+                                cli="claude", model_id="claude-sonnet-4-5", family="claude", subfamily="sonnet", source="claude",
+                            ),
+                            model_stack.DiscoveredModel(
+                                cli="claude", model_id="claude-sonnet-4-6", family="claude", subfamily="sonnet", source="claude",
+                            ),
+                        ],
+                    )
+                }
+            )
+            (hflow_home / "config.json").write_text(json.dumps({
+                "model_stack": {
+                    "pins": {"claude": "claude-sonnet-4-0"},
+                    "slots": {
+                        "claude": {
+                            "policy": "pin",
+                            "previous_policy": "canary",
+                            "canary_model": "claude-sonnet-4-6",
+                            "previous_stable": "claude-sonnet-4-5",
+                            "canary_ratio": 1.0,
+                        }
+                    },
+                }
+            }), encoding="utf-8")
+            l5 = Ledger(db_path=root / "stale-pin-canary.db")
+            l5.upsert_runner_health(
+                RunnerHealth(
+                    runner_id="claude:claude-sonnet-4-6", host_id="local", status="blocked",
+                    failure_domain="quota_exhausted", reason="canary quota",
+                    checked_at=time.time(), retry_after=time.time() + 1800.0,
+                )
+            )
+            with mock.patch.dict(
+                os.environ, {"HFLOW_HOME": str(hflow_home), "ANTHROPIC_MODEL": ""}, clear=False,
+            ):
+                model_stack.save_catalog(canary_cat)
+                rm5 = resources.ResourceManager(l5)
+                v3_cmd = rm5.build_headless_cmd("claude", "go")
+                self.assertIn("claude-sonnet-4-5", v3_cmd)
+                self.assertNotIn("claude-sonnet-4-6", v3_cmd)
+                v1_cmd = v1_driver._interactive_runner_command("claude", "go", hflow_home, str(hflow_home), ledger_db=l5.db_path)
+                self.assertIn("claude-sonnet-4-5", v1_cmd)
+                self.assertNotIn("claude-sonnet-4-6", v1_cmd)
+
+            # 6) Cold-start (empty catalog) canary backoff fallback must enforce slot `lineage`.
+            (hflow_home / "config.json").write_text(json.dumps({
+                "model_stack": {
+                    "slots": {
+                        "claude": {
+                            "policy": "canary",
+                            "lineage": "sonnet",
+                            "canary_ratio": 0.0,
+                            "previous_stable": "claude-sonnet-4-5",
+                            "fallback_model": "claude-sonnet-4-5",
+                            "canary_model": "claude-opus-4-6",
+                        }
+                    }
+                }
+            }), encoding="utf-8")
+            l6 = Ledger(db_path=root / "cold-lineage.db")
+            l6.upsert_runner_health(
+                RunnerHealth(
+                    runner_id="claude:claude-sonnet-4-5", host_id="local", status="blocked",
+                    failure_domain="quota_exhausted", reason="sonnet 4.5 quota",
+                    checked_at=time.time(), retry_after=time.time() + 1800.0,
+                )
+            )
+            with mock.patch.dict(
+                os.environ, {"HFLOW_HOME": str(hflow_home), "ANTHROPIC_MODEL": ""}, clear=False,
+            ):
+                model_stack.save_catalog(model_stack.CatalogSnapshot(clis={}))
+                rm6 = resources.ResourceManager(l6)
+                with self.assertRaises(ValueError):
+                    rm6.build_headless_cmd("claude", "go")
+            (hflow_home / "config.json").unlink()
+
+            # 7) Default live smoke with kernel `sandbox-exec` must skip host CLI tree snapshots
+            #    and never fail with `host_cli_home_truncated` when unrelated host dirs are deep.
+            def fake_kernel_subproc(cmd, **_kw):
+                nonce = _cmd_nonce(cmd)
+                return _proc(f"{nonce}\n", returncode=0)
+
+            with (
+                mock.patch.dict(os.environ, {"HFLOW_HOME": str(hflow_home)}, clear=False),
+                mock.patch.object(shadow_sandbox, "is_sandbox_exec_available", return_value=True),
+                mock.patch.object(
+                    shadow_sandbox, "wrap_sandbox_exec_cmd",
+                    side_effect=lambda argv, root_dir, allow_network=True: (["/usr/bin/sandbox-exec", "-p", "(version 1)", *argv], True, "(version 1)"),
+                ),
+                mock.patch.object(
+                    shadow_sandbox, "snapshot_host_cli_home_meta",
+                    side_effect=AssertionError("must not snapshot host CLI dirs when sandbox-exec kernel guard is active"),
+                ),
+                mock.patch.object(subprocess, "run", side_effect=fake_kernel_subproc),
+            ):
+                kres = selftest._run_live_smoke(
+                    {"grok": {"healthy": True, "installed": True}},
+                    smoke_runner="grok",
+                    ledger=None,
+                    record_incidents_flag=False,
+                    run_cmd=subprocess.run,
+                    custom_run_cmd=False,
+                    sandbox_mode="shadow",
+                )
+                self.assertEqual(kres.status, "PASS", kres)
+                self.assertIn("sandbox_exec_used=true", kres.detail)
+                self.assertIn("host_untouched=true", kres.detail)
+
 
 if __name__ == "__main__":
     unittest.main()

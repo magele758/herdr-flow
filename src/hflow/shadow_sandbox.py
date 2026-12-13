@@ -609,7 +609,7 @@ def run_shadow_probe(
             argv, probe_root, allow_network=allow_network
         )
 
-    kernel_enforced = bool(sandbox_exec_used and run_cmd is None)
+    kernel_enforced = bool(sandbox_exec_used and (run_cmd is None or run_cmd is subprocess.run))
     before: dict[str, Any] = (
         {"scope": "all", "verification": "sandbox_exec_kernel", "truncated": False}
         if kernel_enforced

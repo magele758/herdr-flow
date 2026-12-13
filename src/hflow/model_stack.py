@@ -2113,10 +2113,10 @@ def claude_default_and_aliases(
         raw_home = str(src_env.get("HOME") or "").strip()
         if raw_dir:
             claude_dir = Path(raw_dir).expanduser()
-        elif raw_home:
-            claude_dir = Path(raw_home).expanduser() / ".claude"
         elif env is None or env is os.environ:
             claude_dir = Path.home() / ".claude"
+        elif raw_home:
+            claude_dir = Path(raw_home).expanduser() / ".claude"
         else:
             claude_dir = None
         primary_path = (claude_dir / "settings.json") if claude_dir is not None else None
@@ -3096,6 +3096,58 @@ def _catalog_contains_model(entry: CliCatalogEntry, model_id: str, *, cli: str =
                 return True
         return False
     return bool(entry.default_model and entry.default_model.lower() == low)
+
+
+def effective_canary_rule(
+    stack: "ModelStack",
+    rule: SlotRule | None,
+    *,
+    resolved: ResolvedSlot | None = None,
+) -> SlotRule | None:
+    """Return an active canary SlotRule (accounting for stale pins that restored `previous_policy`).
+
+    Returns ``None`` when the slot is actively pinned or its effective policy is not ``canary``.
+    """
+    if rule is None or not str(rule.canary_model or "").strip():
+        return None
+    if resolved is not None:
+        if resolved.pinned:
+            return None
+        if rule.policy == "pin":
+            ms_cfg = stack._ms_config()
+            for section in _slot_policy_sections(ms_cfg, rule.slot):
+                if "previous_policy" in section:
+                    previous = str(section["previous_policy"]).strip().lower()
+                    if previous == "canary":
+                        return replace(rule, policy="canary")
+            return None
+        return rule if rule.effective_policy(pinned=False) == "canary" else None
+    ms_cfg = stack._ms_config()
+    pins = ms_cfg.get("pins")
+    has_pin = False
+    if isinstance(pins, Mapping):
+        for key, value in pins.items():
+            if canonical_slot(str(key)) == rule.slot and isinstance(value, str) and value.strip():
+                has_pin = True
+                break
+    if not has_pin and rule.policy != "pin":
+        return rule if rule.effective_policy(pinned=False) == "canary" else None
+    if rule.policy == "pin":
+        has_prev_canary = any(
+            str(section.get("previous_policy") or "").strip().lower() == "canary"
+            for section in _slot_policy_sections(ms_cfg, rule.slot)
+            if "previous_policy" in section
+        )
+        if not has_prev_canary:
+            return None
+    elif rule.effective_policy(pinned=False) != "canary":
+        return None
+    # Check whether a configured pin or `policy=pin` actually fell back to `canary`.
+    try:
+        probe_res = stack.resolve_slot(rule.slot, refresh=False)
+    except Exception:
+        return None
+    return effective_canary_rule(stack, rule, resolved=probe_res)
 
 
 def _selector_matching_ids(

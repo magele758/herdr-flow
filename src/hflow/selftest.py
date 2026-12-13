@@ -2535,34 +2535,66 @@ def _extract_codex_jsonl_assistant(stdout: str) -> tuple[str, bool]:
     return "", False if saw_json or _looks_like_json_payload(stdout) else False
 
 
+def _collapse_assistant_and_result_texts(
+    assistant_texts: list[str],
+    result_texts: list[str],
+    other_texts: list[str] = (),
+) -> str:
+    asst = [part for part in assistant_texts if part]
+    res = [part for part in result_texts if part]
+    other = [part for part in other_texts if part]
+    if asst and res:
+        asst_join = "\n".join(asst).strip()
+        asst_concat = "".join(asst).strip()
+        res_last = res[-1].strip()
+        if res_last and all(r.strip() in (asst_join, asst_concat) for r in res):
+            combined = [res_last]
+        else:
+            combined = [*asst, *res]
+    else:
+        combined = [*asst, *res]
+    if other:
+        base_set = {part.strip() for part in combined if part.strip()}
+        for part in other:
+            if part.strip() not in base_set:
+                combined.append(part)
+    return "\n".join(part for part in combined if part)
+
+
 def _extract_json_assistant_channels(stdout: str) -> tuple[str, bool]:
     if _json_stream_has_error(stdout):
         return "", False
-    texts: list[str] = []
+    assistant_texts: list[str] = []
+    result_texts: list[str] = []
+    other_texts: list[str] = []
     saw_channel = False
     for event in _iter_json_objects(stdout):
         ev_type = str(event.get("type") or "")
         if ev_type == "assistant":
             saw_channel = True
             message = event.get("message")
-            texts.append(_smoke_content_to_text(message) or _smoke_content_to_text(event.get("content")))
+            txt = _smoke_content_to_text(message) or _smoke_content_to_text(event.get("content"))
+            if txt:
+                assistant_texts.append(txt)
         if ev_type == "result":
             saw_channel = True
-            texts.append(_smoke_content_to_text(event.get("result")))
+            txt = _smoke_content_to_text(event.get("result"))
+            if txt:
+                result_texts.append(txt)
         if "structured_output" in event:
             saw_channel = True
             structured = event.get("structured_output")
-            if isinstance(structured, str):
-                texts.append(structured)
+            if isinstance(structured, str) and structured:
+                other_texts.append(structured)
             elif structured is not None:
-                texts.append(json.dumps(structured, ensure_ascii=False))
+                other_texts.append(json.dumps(structured, ensure_ascii=False))
         assistant = event.get("assistant")
         if isinstance(assistant, dict):
             saw_channel = True
-            texts.append(
-                _smoke_content_to_text(assistant.get("message") or assistant.get("content") or assistant)
-            )
-    joined = "\n".join(part for part in texts if part)
+            txt = _smoke_content_to_text(assistant.get("message") or assistant.get("content") or assistant)
+            if txt:
+                assistant_texts.append(txt)
+    joined = _collapse_assistant_and_result_texts(assistant_texts, result_texts, other_texts)
     if saw_channel:
         return joined, True
     return "", False
@@ -2571,21 +2603,30 @@ def _extract_json_assistant_channels(stdout: str) -> tuple[str, bool]:
 def _extract_omp_jsonl_assistant(stdout: str) -> tuple[str, bool]:
     if _json_stream_has_error(stdout):
         return "", False
-    texts: list[str] = []
+    assistant_texts: list[str] = []
+    result_texts: list[str] = []
+    other_texts: list[str] = []
     saw_channel = False
     for event in _iter_json_objects(stdout):
+        ev_type = str(event.get("type") or "")
         message = event.get("message")
         if isinstance(message, dict) and str(message.get("role") or "") == "assistant":
             saw_channel = True
-            texts.append(_smoke_content_to_text(message.get("content")))
-        ev_type = str(event.get("type") or "")
-        if ev_type in {"assistant", "result"} or "structured_output" in event:
+            txt = _smoke_content_to_text(message.get("content"))
+            if txt:
+                assistant_texts.append(txt)
+        elif ev_type == "result":
+            saw_channel = True
+            txt = _smoke_content_to_text(event.get("result"))
+            if txt:
+                result_texts.append(txt)
+        elif ev_type == "assistant" or "structured_output" in event:
             extra, ok = _extract_json_assistant_channels(json.dumps(event, ensure_ascii=False))
             if ok:
                 saw_channel = True
                 if extra:
-                    texts.append(extra)
-    joined = "\n".join(part for part in texts if part)
+                    other_texts.append(extra)
+    joined = _collapse_assistant_and_result_texts(assistant_texts, result_texts, other_texts)
     if saw_channel:
         return joined, True
     return "", False
@@ -2759,13 +2800,31 @@ def extract_assistant_smoke_text(
     return _extract_plain_smoke_text(out, err, prompt=prompt)
 
 
-def _smoke_model_slug(smoke_model: str | None) -> str:
+def _smoke_model_slug(smoke_model: str | None, *, cli: str = "") -> str:
     raw = str(smoke_model or "").strip()
     if not raw:
         return ""
     if ":" in raw:
-        _cli, slug = raw.split(":", 1)
-        return slug.strip() or raw
+        prefix, slug = raw.split(":", 1)
+        pref_low = prefix.strip().lower()
+        if pref_low and "/" not in pref_low:
+            known_prefixes = {
+                "codex", "claude", "cursor", "cursor-agent", "grok", "omp", "agy", "mock",
+                *(k.lower() for k in v1_driver.RUNNERS),
+            }
+            if cli:
+                known_prefixes.add(cli.strip().lower())
+                known_prefixes.add(executor_manifest.canonical_cli_name(cli).lower())
+            if model_stack is not None:
+                try:
+                    known_prefixes.update(k.lower() for k in model_stack.DEFAULT_SLOT_RULES)
+                    st = model_stack.ModelStack()
+                    known_prefixes.update(k.lower() for k in st.executors())
+                    known_prefixes.update(k.lower() for k in st.rules())
+                except Exception:
+                    pass
+            if pref_low in known_prefixes:
+                return slug.strip() or raw
     return raw
 
 
@@ -3050,7 +3109,7 @@ def _run_live_smoke(
             canonical_cli = ""
         if not canonical_cli:
             canonical_cli = executor_manifest.canonical_cli_name(profile.binary)
-        model_slug = _smoke_model_slug(smoke_model)
+        model_slug = _smoke_model_slug(smoke_model, cli=canonical_cli or profile.binary)
         if model_slug:
             policy_reason, policy_domain = _smoke_model_policy_reason(
                 canonical_cli or profile.binary,
@@ -3158,10 +3217,11 @@ def _run_live_smoke(
         smoke_binary = str(smoke_meta.get("binary") or effective_profile.binary or "")
         smoke_model = str(model_slug or smoke_meta.get("model_id") or effective_profile.model_id or "")
         smoke_policy = "explicit" if model_slug else str(smoke_meta.get("policy") or "")
-        if model_slug:
+        target_cmd_model = model_slug or (smoke_model if (mode == "shadow" and runner_id != "mock") else "")
+        if target_cmd_model:
             manifest = _load_cli_manifest(canonical_cli or effective_profile.binary)
             model_flag = manifest.argv.model_flag if manifest is not None else "--model"
-            cmd = _override_cmd_model(cmd, model_slug, model_flag=model_flag or "--model")
+            cmd = _override_cmd_model(cmd, target_cmd_model, model_flag=model_flag or "--model")
         proc: subprocess.CompletedProcess[Any]
         sandbox_exec_used = False
         probe_reason = ""
@@ -3177,7 +3237,7 @@ def _run_live_smoke(
                     timeout_secs=30.0,
                     use_sandbox_exec=use_sandbox_exec,
                     allow_network=True,
-                    run_cmd=run_cmd,
+                    run_cmd=run_cmd if custom_run_cmd else None,
                 )
                 host_untouched = bool(probe.host_untouched)
                 sandbox_exec_used = bool(probe.sandbox_exec_used)
