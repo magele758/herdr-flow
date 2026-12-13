@@ -13,7 +13,7 @@ import time
 import unittest
 from unittest.mock import patch
 
-from hflow import executor_manifest
+from hflow import adapt_hooks, executor_manifest
 from hflow import model_stack as ms
 from hflow.contracts import RunnerTelemetryStats
 
@@ -259,7 +259,7 @@ class TestModuleHygieneAndDataclasses(ModelStackBaseTestCase):
     def test_stdlib_and_contracts_only_no_circular_imports(self) -> None:
         src_path = Path(ms.__file__).resolve()
         tree = ast.parse(src_path.read_text(encoding="utf-8"))
-        allowed_internal = {"contracts", "executor_manifest"}
+        allowed_internal = {"adapt_hooks", "contracts", "executor_manifest"}
         local_modules = {path.stem for path in src_path.parent.glob("*.py")}
         for node in ast.walk(tree):
             if isinstance(node, ast.ImportFrom) and (node.level or node.module == "hflow"):
@@ -274,6 +274,9 @@ class TestModuleHygieneAndDataclasses(ModelStackBaseTestCase):
                 continue
             for module in modules:
                 self.assertIn(module, allowed_internal, f"Unexpected internal import: {module}")
+
+                if module == "adapt_hooks":
+                    self.assertNotIn(node, tree.body, "Import adapt_hooks lazily to avoid a cycle")
 
         manifest_path = Path(executor_manifest.__file__)
         for node in ast.walk(ast.parse(manifest_path.read_text(encoding="utf-8"))):
@@ -1093,8 +1096,9 @@ class TestModelStackResolutionAndTelemetry(ModelStackBaseTestCase):
             unified=True,
         )
         stack = ms.ModelStack(catalog=snap, config={}, env={})
-        degraded = ms.RunnerTelemetryStats(key=model_id, degraded=True)
-        self.assertNotEqual(stack.resolve_slot("cursor-mid", telemetry={model_id: degraded}).model_id, model_id)
+        telemetry_key = f"cursor-agent:{model_id}"
+        degraded = ms.RunnerTelemetryStats(key=telemetry_key, degraded=True)
+        self.assertNotEqual(stack.resolve_slot("cursor-mid", telemetry={telemetry_key: degraded}).model_id, model_id)
 
         config = {"model_stack": {"provider_priority": {"cursor-agent": ["gateway/vendor/"]}}}
         stack = ms.ModelStack(catalog=snap, config=config, env={})
@@ -1474,6 +1478,207 @@ class TestModelStackResolutionAndTelemetry(ModelStackBaseTestCase):
         for args in calls:
             self.assertNotIn("--list-models", args)
             self.assertNotIn("list-models", args)
+
+
+class TestSlotBindingsAndProviderAccounting(ModelStackBaseTestCase):
+    def test_binding_fields_round_trip_from_nested_and_flat_config(self) -> None:
+        binding = {
+            "policy": "canary",
+            "lineage": "openai",
+            "previous_stable": "gateway-a/gpt-6.1-sol",
+            "canary_model": "gateway-a/gpt-6.2-sol",
+            "canary_ratio": 0.25,
+            "allow_providers": ["gateway-a", "openrouter"],
+            "deny_providers": ["huggingface"],
+        }
+        for payload in (binding, {"binding": binding}):
+            with self.subTest(payload=payload):
+                rule = ms.SlotRule.from_dict(payload, base=ms.DEFAULT_SLOT_RULES["omp"])
+                self.assertEqual(rule.policy, "canary")
+                self.assertEqual(rule.lineage, "openai")
+                self.assertEqual(rule.previous_stable, "gateway-a/gpt-6.1-sol")
+                self.assertEqual(rule.canary_model, "gateway-a/gpt-6.2-sol")
+                self.assertEqual(rule.canary_ratio, 0.25)
+                self.assertEqual(rule.allow_providers, ("gateway-a", "openrouter"))
+                self.assertEqual(rule.deny_providers, ("huggingface",))
+                serialized = rule.to_dict()
+                self.assertEqual(serialized["binding"], binding)
+                self.assertEqual({key: serialized[key] for key in binding}, binding)
+                self.assertEqual(ms.SlotRule.from_dict(serialized), rule)
+
+    def test_legacy_policy_inference(self) -> None:
+        base = ms.SlotRule(slot="fixture", cli="agy", tier="high", family="gemini", quota_bucket="google-agy")
+        for fields, pinned, expected in (
+            ({}, False, "track_latest"),
+            ({"subfamilies": ["carbon"]}, False, "track_family"),
+            ({"lineage": "carbon"}, False, "track_family"),
+            ({"include_patterns": ["*gemini*"]}, False, "track_family"),
+            ({"prefer_native": True}, False, "native"),
+            ({"prefer_native": True}, True, "pin"),
+            ({"prefer_native": True, "policy": "track_latest"}, False, "track_latest"),
+        ):
+            with self.subTest(fields=fields, pinned=pinned):
+                rule = ms.SlotRule.from_dict(fields, base=base)
+                self.assertEqual(rule.effective_policy(pinned=pinned), expected)
+
+    def test_explicit_pin_native_and_canary_resolve_the_requested_binding(self) -> None:
+        stable = "gateway-a/gpt-6.1-sol"
+        canary = "gateway-a/gpt-6.2-sol"
+        entry = ms.CliCatalogEntry(
+            binary="omp", ok=True, default_model=canary,
+            models=[ms.parse_model_attributes("omp", mid) for mid in (stable, canary)],
+        )
+        catalog = ms.CatalogSnapshot(clis={"omp": entry})
+        for binding, expected in (
+            ({"policy": "pin", "previous_stable": stable}, (stable, stable, True)),
+            ({"policy": "native"}, ("", canary, False)),
+            ({"policy": "canary", "canary_model": canary, "previous_stable": stable, "canary_ratio": 0.0},
+             (stable, stable, False)),
+            ({"policy": "canary", "canary_model": canary, "previous_stable": stable, "canary_ratio": 1.0},
+             (canary, canary, False)),
+        ):
+            with self.subTest(binding=binding):
+                config = {"model_stack": {"slots": {"fixture": {
+                    "cli": "omp", "family": "openai", "binding": binding,
+                }}}}
+                stack = ms.ModelStack(catalog=catalog, config=config, env={})
+                result = stack.resolve_slot("fixture")
+                self.assertEqual((result.model_id, result.effective_model, result.pinned), expected)
+
+    def test_agy_version_precedes_subfamily_preference(self) -> None:
+        older = "gemini-4-carbon-low"
+        newer = "gemini-5-aurora"
+        entry = ms.CliCatalogEntry(
+            binary="agy", ok=True, default_model=older,
+            models=[ms.parse_model_attributes("agy", mid) for mid in (older, newer)],
+        )
+        catalog = ms.CatalogSnapshot(clis={"agy": entry})
+        for override in ({"prefer_native": False}, {"binding": {"policy": "track_latest"}}):
+            with self.subTest(override=override):
+                config = {"model_stack": {"slots": {"agy": override}}}
+                result = ms.ModelStack(catalog=catalog, config=config, env={}).resolve_slot("agy")
+                self.assertEqual(result.model_id, newer)
+                self.assertIn(older, result.runners_up)
+
+        rule = replace(ms.DEFAULT_SLOT_RULES["agy"], policy="track_latest")
+        same_generation = ms.parse_model_attributes("agy", "gemini-5-carbon-low")
+        self.assertEqual(ms.rank_candidates(rule, [*entry.models, same_generation])[0][1], same_generation)
+
+    def test_track_family_can_lock_a_lineage(self) -> None:
+        opus = "claude-opus-5-5-high"
+        sonnet = "claude-sonnet-6-high"
+        cursor_text = SYNTHETIC_CURSOR_LEGACY + f"\n{sonnet} - Claude Sonnet 6 High\n"
+        snap = self._build_full_catalog(cursor_text=cursor_text)
+        config = {"model_stack": {"slots": {"cursor-opus": {
+            "cli": "cursor-agent", "family": "claude",
+            "binding": {"policy": "track_family", "lineage": "opus"},
+        }}}}
+        stack = ms.ModelStack(catalog=snap, config=config, env={})
+        self.assertEqual(stack.resolve_slot("cursor-opus").model_id, opus)
+        self.assertEqual(stack.resolve_slot("cursor-high").model_id, opus)
+        self.assertEqual(stack.resolve_slot("cursor-sonnet").model_id, sonnet)
+
+        sonnet_only = ms.CatalogSnapshot(clis={"cursor-agent": ms.CliCatalogEntry(
+            binary="cursor-agent", ok=True, models=[ms.parse_model_attributes("cursor-agent", sonnet)],
+        )})
+        stack = ms.ModelStack(catalog=sonnet_only, config=config, env={})
+        self.assertNotEqual(stack.resolve_slot("cursor-high").model_id, sonnet)
+        self.assertNotEqual(stack.resolve_slot("cursor-opus").model_id, sonnet)
+
+    def test_grok_binding_cannot_request_cross_family_latest(self) -> None:
+        allowed = "grok-5.1@1m"
+        disallowed = "gpt-6.2-sol"
+        entry = ms.CliCatalogEntry(
+            binary="grok", ok=True, default_model=disallowed,
+            models=[ms.parse_model_attributes("grok", mid) for mid in (allowed, disallowed)],
+        )
+        config = {"model_stack": {"slots": {"grok": {
+            "family": "openai", "include_patterns": ["gpt-*"],
+            "binding": {"policy": "track_latest", "lineage": "openai"},
+        }}}}
+        stack = ms.ModelStack(catalog=ms.CatalogSnapshot(clis={"grok": entry}), config=config, env={})
+        self.assertEqual(stack.rules()["grok"].effective_policy(), "track_family")
+        self.assertEqual(stack.resolve_slot("grok").model_id, allowed)
+
+    def test_omp_provider_allow_and_deny_filter_provider_prefixes(self) -> None:
+        allowed = "gateway-a/gpt-6.2-sol"
+        denied = "huggingface/vendor/gpt-6.4-sol"
+        unlisted = "openrouter/vendor/gpt-6.5-sol"
+        models = [ms.parse_model_attributes("omp", mid) for mid in (allowed, denied, unlisted)]
+        rule = ms.SlotRule.from_dict({
+            "slot": "fixture", "cli": "omp", "family": "openai",
+            "binding": {"allow_providers": ["gateway-a", "huggingface"], "deny_providers": ["huggingface"]},
+        })
+        self.assertEqual([model.model_id for _, model in ms.rank_candidates(rule, models)], [allowed])
+        deny_only = replace(rule, allow_providers=())
+        self.assertEqual([model.model_id for _, model in ms.rank_candidates(deny_only, models)], [unlisted, allowed])
+
+    def test_omp_resolutions_share_provider_quota_buckets(self) -> None:
+        config = {"model_stack": {"slots": {"fixture": {
+            "cli": "omp", "family": "openai", "quota_bucket": "openai",
+        }}}}
+        for model in (
+            ms.parse_model_attributes("omp", "gateway-a/gpt-6.2-sol"),
+            ms.parse_model_attributes("omp", "gpt-6.2-sol", provider="gateway-a"),
+        ):
+            with self.subTest(model_id=model.model_id):
+                catalog = ms.CatalogSnapshot(clis={"omp": ms.CliCatalogEntry(binary="omp", ok=True, models=[model])})
+                stack = ms.ModelStack(catalog=catalog, config=config, env={})
+                self.assertEqual(stack.resolve_slot("fixture").quota_bucket, "omp:gateway-a")
+                self.assertEqual(stack.resolve_slot(f"omp:{model.model_id}").quota_bucket, "omp:gateway-a")
+
+        stack = ms.ModelStack(catalog=ms.CatalogSnapshot(), config={}, env={})
+        self.assertEqual(stack.resolve_slot("omp:gateway-a/GLM-5.3").quota_bucket, "omp:gateway-a")
+        self.assertEqual(stack.resolve_slot("omp:openrouter/vendor/gpt-6.2-sol").quota_bucket, "omp:openrouter")
+
+    def test_telemetry_prefers_exact_slot_and_model_then_qualified_model(self) -> None:
+        latest = "gateway-a/gpt-6.2-sol"
+        previous = "gateway-a/gpt-6.1-sol"
+        rule = {"cli": "omp", "family": "openai"}
+        config = {"model_stack": {"slots": {"fixture-a": rule, "fixture-b": rule}}}
+        catalog = ms.CatalogSnapshot(clis={"omp": ms.CliCatalogEntry(
+            binary="omp", ok=True, models=[ms.parse_model_attributes("omp", mid) for mid in (latest, previous)],
+        )})
+        stack = ms.ModelStack(catalog=catalog, config=config, env={})
+        scoped_key = f"fixture-a|omp:{latest}"
+        qualified_key = f"omp:{latest}"
+        cross_cli_key = f"agy:{previous}"
+        telemetry = {
+            scoped_key: RunnerTelemetryStats(key=scoped_key, total=6, reliability=0.15, degraded=True),
+            qualified_key: RunnerTelemetryStats(key=qualified_key, total=6, reliability=0.91),
+            cross_cli_key: RunnerTelemetryStats(key=cross_cli_key, total=6, reliability=0.11, degraded=True),
+            previous: RunnerTelemetryStats(key=previous, total=6, reliability=0.10, degraded=True),
+        }
+        scoped = stack.resolve_slot("fixture-a", telemetry=telemetry)
+        other_slot = stack.resolve_slot("fixture-b", telemetry=telemetry)
+        self.assertEqual((scoped.model_id, scoped.score), (previous, ms.DEFAULT_RELIABILITY_PRIOR))
+        self.assertEqual((other_slot.model_id, other_slot.score), (latest, 0.91))
+
+    def test_verified_cursor_caps_override_catalog_dialect_and_allow_readonly(self) -> None:
+        config = {
+            "cursor_models": {"cursor-mid": "grok-4.7-xhigh"},
+            "cursor_unified_models": {"cursor-mid": "grok-4.7-medium-fast"},
+        }
+        stack = ms.ModelStack(catalog=self._build_full_catalog(), config=config, env={})
+        caps_path = adapt_hooks.adapt_dir() / "caps.json"
+        caps_path.parent.mkdir(parents=True)
+        caps_path.write_text(json.dumps({"cursor-agent": {
+            "status": "snapshot_unconfirmed", "dialect": "unified", "supports_readonly": False,
+        }}), encoding="utf-8")
+        self.assertEqual(stack.resolve_slot("cursor-mid").model_id, "grok-4.7-xhigh")
+        for readonly in (False, True):
+            with self.subTest(readonly=readonly):
+                caps_path.write_text(json.dumps({"cursor-agent": {
+                    "status": "verified", "dialect": "unified", "supports_readonly": readonly,
+                }}), encoding="utf-8")
+                self.assertEqual(stack.resolve_slot("cursor-mid").model_id, "grok-4.7-medium-fast")
+                audit_cursor_slots = [r.slot for r in stack.resolve_all(tier="audit", cli="cursor-agent")]
+                self.assertEqual(audit_cursor_slots, ["cursor-mid", "cursor-high", "cursor-sonnet"] if readonly else [])
+
+    def test_unified_cursor_does_not_invent_missing_base_model_in_catalog(self) -> None:
+        snap = self._build_full_catalog(cursor_text="Available models:\n  - claude-opus-5-5-high\n", unified=True)
+        stack = ms.ModelStack(catalog=snap, config={}, env={})
+        self.assertNotEqual(stack.resolve_slot("cursor-mid").model_id, ms.CURSOR_MID_UNIFIED_MODEL)
 
 
 class TestPinUnpinAndFormatting(ModelStackBaseTestCase):

@@ -12,12 +12,14 @@ import time
 import unittest
 from unittest.mock import patch
 
+from hflow import adapt_hooks, adapt_observer, v1_driver
 from hflow.comms import EventComms
 from hflow.contracts import (
     AuditVerdict, CloseoutPolicy, DeliveryPolicy, DeliveryResult, EventEmitter, ExecutionSpec,
     QaPolicy, RunnerProfile, VerifyResult,
 )
-from hflow.formations import FormationOrchestrator, _HYPOTHESES, resolve_formation
+from hflow.executor import HerdrFleetWorkerExecutor
+from hflow.formations import FormationOrchestrator, WorkerTask, _Attempt, _HYPOTHESES, resolve_formation
 from hflow.ledger import Ledger, LedgerConflictError
 from hflow.memory import SharedMemory, materialize_worktree
 from hflow.resources import ResourceManager
@@ -1844,6 +1846,188 @@ class FormationTests(unittest.TestCase):
             ).execute()
         self.assertTrue(recovered["ok"], recovered)
         self.assertEqual(self.ledger.list_active_claims(workspace=ws), [])
+
+
+class AdaptHookWiringTests(FormationTests):
+    def _prepared(self, attempt_id: str = "att-adapt-hook"):
+        spec = self.spec("solo")
+        orch = self.orchestrator(spec)
+        orch.no_viz = True
+        orch.mode = "solo"
+        record = self.ledger.create_run(spec, base_sha=self.base, resolved_mode="solo")
+        orch.run_id = record["run_id"]
+        orch.base_sha = self.base
+        orch._profiles["codex"] = RunnerProfile(
+            "codex", "mock", "codex", "requested-model", "gpt",
+        )
+        task = WorkerTask(
+            "shard", "codex", str(self.repo),
+            run_id=orch.run_id, task_id=spec.task_id, attempt_id=attempt_id,
+            role="shard", base_sha=self.base,
+        )
+        self.ledger.register_attempt(
+            orch.run_id, spec.task_id, attempt_id, runner="codex", role="shard", work_dir=str(self.repo),
+        )
+        attempt = _Attempt(task)
+        attempt.started_at = time.monotonic()
+        adapt_observer.get_global_observer().drain(attempt_id=attempt_id)
+        return orch, attempt
+
+    def test_complete_and_finish_stay_fast_when_hook_runner_blocks(self) -> None:
+        orch, attempt = self._prepared()
+        attempt_id = attempt.task.attempt_id
+        emitted = adapt_observer.get_global_observer().emit(adapt_observer.ObservationEvent(
+            cli="codex",
+            slot="shard",
+            attempt_id=attempt_id,
+            run_id=orch.run_id,
+            signal_kind="model_served",
+            source="jsonl",
+            requested_model="requested-model",
+            provider_reported_model="served-model",
+            detail="served-model",
+        ))
+        self.assertTrue(emitted)
+        task_calls: list[dict] = []
+        run_calls: list[dict] = []
+        task_entered = threading.Event()
+        run_entered = threading.Event()
+
+        def slow_task_runner(*_args, **_kwargs):
+            task_entered.set()
+            time.sleep(2)
+            return {"changed": False, "events": []}
+
+        def sync_task_schedule(cli, *, runner_fn=None, observations=(), **kwargs):
+            task_calls.append({
+                "cli": cli,
+                "observations": list(observations),
+                "runner_fn": runner_fn,
+                **kwargs,
+            })
+            fn = runner_fn or slow_task_runner
+            return fn(cli, observations=observations, **kwargs)
+
+        def sync_run_schedule(run_id, *, clis=(), runner_fn=None, **kwargs):
+            run_calls.append({"run_id": run_id, "clis": list(clis), **kwargs})
+            run_entered.set()
+            if runner_fn is not None:
+                runner_fn()
+            time.sleep(2)
+            return True
+
+        with (
+            patch("hflow.adapt_hooks.run_post_task_check", slow_task_runner),
+            patch("hflow.adapt_hooks.schedule_post_task_check", sync_task_schedule),
+            patch("hflow.adapt_hooks.schedule_post_run_check", sync_run_schedule),
+        ):
+            started = time.perf_counter()
+            orch._complete(attempt)
+            complete_elapsed = time.perf_counter() - started
+            self.assertLess(complete_elapsed, 0.5, f"_complete blocked for {complete_elapsed:.3f}s")
+            self.assertTrue(task_entered.wait(1.0))
+            started = time.perf_counter()
+            finished = orch._finish({"ok": True})
+            finish_elapsed = time.perf_counter() - started
+            self.assertLess(finish_elapsed, 0.5, f"_finish blocked for {finish_elapsed:.3f}s")
+            self.assertTrue(run_entered.wait(1.0))
+        self.assertEqual(finished["status"], "completed")
+        self.assertEqual(adapt_observer.get_global_observer().drain(attempt_id=attempt_id), [])
+        self.assertEqual(task_calls[0]["cli"], "codex")
+        self.assertEqual(task_calls[0]["slot"], "shard")
+        self.assertEqual(task_calls[0]["attempt_id"], attempt_id)
+        self.assertEqual(task_calls[0]["run_id"], orch.run_id)
+        self.assertEqual(task_calls[0]["observations"][0]["provider_reported_model"], "served-model")
+        self.assertIs(task_calls[0]["runner_fn"], slow_task_runner)
+        self.assertEqual(run_calls[0]["run_id"], orch.run_id)
+        self.assertEqual(run_calls[0]["clis"], ["codex"])
+        events = self.ledger.list_events(orch.run_id, event_types=["job.finished"])
+        self.assertEqual(events[-1].payload.get("requested_model"), "requested-model")
+        self.assertEqual(events[-1].payload.get("provider_reported_model"), "served-model")
+        row = self.ledger._one(
+            "SELECT model_id FROM runner_telemetry WHERE runner_id = ? ORDER BY id DESC LIMIT 1",
+            ("codex",),
+        )
+        self.assertIsNotNone(row)
+        self.assertEqual(row["model_id"], "requested-model")
+
+    def test_disable_env_skips_drain_and_hooks(self) -> None:
+        orch, attempt = self._prepared("att-adapt-disabled")
+        attempt_id = attempt.task.attempt_id
+        self.assertTrue(adapt_observer.get_global_observer().emit(adapt_observer.ObservationEvent(
+            cli="codex", slot="shard", attempt_id=attempt_id, run_id=orch.run_id,
+            signal_kind="model_served", source="screen", detail="keep-me",
+        )))
+        called = threading.Event()
+
+        def mark(*_args, **_kwargs):
+            called.set()
+            return False
+
+        with (
+            patch.dict(os.environ, {"HFLOW_DISABLE_ADAPT_HOOKS": "1"}),
+            patch("hflow.adapt_hooks.schedule_post_task_check", mark),
+            patch("hflow.adapt_hooks.schedule_post_run_check", mark),
+        ):
+            orch._complete(attempt)
+            orch._finish({"ok": True})
+            self.assertFalse(called.wait(0.2))
+        left = adapt_observer.get_global_observer().drain(attempt_id=attempt_id)
+        self.assertEqual([event.detail for event in left], ["keep-me"])
+
+    def test_screen_and_headless_output_are_side_channeled(self) -> None:
+        seen: list[tuple] = []
+
+        class Recorder:
+            def observe_jsonl_line(self, line, **kwargs):
+                seen.append(("jsonl", line, kwargs))
+                return []
+
+            def observe_text_chunk(self, text, **kwargs):
+                seen.append(("text", text, kwargs))
+                return []
+
+        handle = {
+            "name": "shard",
+            "task": WorkerTask(
+                "shard", "codex:served-slot", ".",
+                run_id="run-side", task_id="task-side", attempt_id="att-side",
+            ),
+            "identity": type("Identity", (), {"attempt_id": "att-side", "run_id": "run-side"})(),
+        }
+        executor = object.__new__(HerdrFleetWorkerExecutor)
+        executor.resources = None
+        executor.spec = self.spec("solo")
+        with patch("hflow.adapt_observer.get_global_observer", return_value=Recorder()):
+            v1_driver._observe_screen_tail(
+                {"name": "shard", "runner": "codex:served-slot", "attempt_id": "att-side", "run_id": "run-side", "tid": "t1"},
+                "screen banner",
+            )
+            v1_driver._observe_screen_tail({"name": "shard", "runner": "codex"}, "")
+            executor._observe_captured_output(
+                handle,
+                stdout='{"type":"model"}\nplain banner',
+                stderr="stderr banner",
+            )
+            executor._observe_captured_output(handle, text='{"kind":"tail"}\nremote banner', source="screen")
+
+        self.assertEqual(seen[0][0], "text")
+        self.assertEqual(seen[0][1], "screen banner")
+        self.assertEqual(seen[0][2]["source"], "screen")
+        self.assertEqual(seen[0][2]["cli"], "codex")
+        self.assertEqual(seen[0][2]["slot"], "shard")
+        self.assertEqual(seen[0][2]["attempt_id"], "att-side")
+        self.assertEqual(seen[0][2]["requested_model"], "served-slot")
+        kinds = [(item[0], item[1]) for item in seen[1:]]
+        self.assertIn(("jsonl", '{"type":"model"}'), kinds)
+        self.assertIn(("text", "plain banner"), kinds)
+        self.assertIn(("text", "stderr banner"), kinds)
+        self.assertIn(("jsonl", '{"kind":"tail"}'), kinds)
+        self.assertIn(("text", "remote banner"), kinds)
+        stderr = next(item for item in seen if item[1] == "stderr banner")
+        self.assertEqual(stderr[2]["source"], "stderr")
+        self.assertEqual(stderr[2]["attempt_id"], "att-side")
+        self.assertEqual(stderr[2]["run_id"], "run-side")
 
 
 if __name__ == "__main__":

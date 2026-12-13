@@ -45,23 +45,22 @@ _ALIASES = {
     "omp-glm": "glm-5.3",
     "glm-5.3-flash": "omp:zai-org/GLM-5.3-Flash",
 }
-# Tier, model, model family, quota bucket.
+# Tier, model, model family.
 _BUILTINS = {
-    "codex": ("high", "", "openai", "openai"),
-    "claude": ("high", "", "claude", "anthropic"),
-    "agy": ("high", "", "gemini", "google-agy"),
-    "cursor-high": ("high", "", "claude", "cursor"),
-    "grok": ("mid", "grok-4.7@500k", "grok", "xai-grok"),
-    "cursor-mid": ("mid", "", "grok", "cursor"),
-    "cursor-sonnet": ("mid", "", "claude", "cursor"),
-    "omp": ("low", "grok-4.7", "grok", "xai-grok"),
-    "cursor-low": ("low", "", "grok", "cursor"),
-    "cursor-glm": ("low", "", "glm", "cursor"),
-    "glm-5.3": ("low", "zai-org/GLM-5.3", "glm", "zai-glm"),
-    "mock": ("low", "", "mock", "mock"),
+    "codex": ("high", "", "openai"),
+    "claude": ("high", "", "claude"),
+    "agy": ("high", "", "gemini"),
+    "cursor-high": ("high", "", "claude"),
+    "grok": ("mid", "grok-4.7@500k", "grok"),
+    "cursor-mid": ("mid", "", "grok"),
+    "cursor-sonnet": ("mid", "", "claude"),
+    "omp": ("low", "grok-4.7", "grok"),
+    "cursor-low": ("low", "", "grok"),
+    "cursor-glm": ("low", "", "glm"),
+    "glm-5.3": ("low", "zai-org/GLM-5.3", "glm"),
+    "mock": ("low", "", "mock"),
 }
 _DYNAMIC_BASES = {"codex", "claude", "agy", "grok", "omp", *_CURSOR_FAMILIES}
-_OMP_QUOTAS = {"grok": "xai-grok", "glm": "zai-glm", "claude": "anthropic", "openai": "openai"}
 _MODEL_FAMILIES = (
     (r"claude|opus|sonnet|haiku|fable", "claude"),
     (r"grok", "grok"),
@@ -170,6 +169,11 @@ def _runner_id(value: str) -> str:
 def _model_family(model: str) -> str:
     # Unified family detector in model_stack (evaluates leaf before provider prefix).
     return model_stack.detect_model_family(model)
+
+
+def _provider_governed_slot(runner_id: str, executor) -> bool:
+    rule = executor[2] if executor is not None else None
+    return rule is not None and ":" not in runner_id and model_stack._has_provider_policy(rule)
 
 
 def detect_quota_exhausted(
@@ -383,28 +387,21 @@ def runner_quota_bucket(runner_id: str, profiles: dict[str, RunnerProfile] | Non
     if profiles and rid in profiles and profiles[rid].quota_bucket:
         return profiles[rid].quota_bucket
     base, sep, explicit_model = rid.partition(":")
-    if sep:
-        family = _model_family(explicit_model)
-        if base == "omp":
-            return _OMP_QUOTAS.get(family, "omp")
-        if base in _BUILTINS:
-            return _BUILTINS[base][3]
-        return base
-    if base in _BUILTINS:
-        return _BUILTINS[base][3]
     try:
         stack = model_stack.ModelStack()
-        canon = model_stack.canonical_slot(base)
-        rule = stack.rules().get(canon)
-        if rule is not None and rule.quota_bucket:
-            return rule.quota_bucket
-        executor = stack.runner_executor(rid)
-        if executor is not None:
-            cli, meta, _ = executor
-            return str(meta.get("quota_bucket") or cli)
+        if (executor := stack.runner_executor(rid)) is not None:
+            cli, meta, rule = executor
+            if cli == "omp" and not sep and rule is not None:
+                return stack.resolve_slot(rid, refresh=False).quota_bucket
+            return stack._quota_bucket(
+                cli, explicit_model, slot_rule=None if sep else rule, executor_meta=meta,
+            )
     except Exception:
         pass
-    return base
+    rule = model_stack.DEFAULT_SLOT_RULES.get(model_stack.canonical_slot(base))
+    cli = rule.cli if rule is not None else base
+    model = explicit_model if sep or rule is None else rule.fallback_model
+    return model_stack.resolve_quota_bucket(cli, model, slot_rule=None if sep else rule)
 
 
 def rank_failover_candidates(
@@ -517,10 +514,10 @@ class ResourceManager:
         self.ledger = ledger
         self.health_ttl_secs = health_ttl_secs
         self.auto_adapt = auto_adapt
-        self._model_stack = model_stack_instance
+        self._model_stack = model_stack_instance if model_stack_instance is not None else model_stack.ModelStack()
 
     def _stack(self) -> model_stack.ModelStack:
-        return self._model_stack if self._model_stack is not None else model_stack.ModelStack()
+        return self._model_stack
 
     def _telemetry(self, *, group_by: str = "runner") -> dict[str, Any]:
         summarize = getattr(self.ledger, "summarize_runner_telemetry", None)
@@ -531,15 +528,40 @@ class ResourceManager:
         except Exception:
             return {}
 
+    def _model_telemetry(self, *, include_runners: bool = False) -> dict[str, Any]:
+        telemetry = {
+            **(self._telemetry() if include_runners else {}),
+            **{key: stat for key, stat in self._telemetry(group_by="model").items() if ":" in key},
+        }
+        # Older ledgers return runner aggregates for unrecognized grouping modes.
+        scoped = {key: stat for key, stat in self._telemetry(group_by="slot_model").items() if "|" in key}
+        telemetry.update(scoped)
+        for key, stat in scoped.items():
+            slot, _, model_key = key.partition("|")
+            if ":" not in slot:
+                telemetry.setdefault(f"{model_stack.canonical_slot(slot)}|{model_key}", stat)
+                telemetry.setdefault(f"{_runner_id(slot)}|{model_key}", stat)
+        return telemetry
+
     def _telemetry_rank_key(
         self,
         profile: RunnerProfile,
         index: int,
         telemetry: dict[str, Any],
     ) -> tuple[int, float, int]:
-        stat = telemetry.get(profile.id)
-        if stat is None and profile.model_id:
-            stat = telemetry.get(f"{profile.binary}:{profile.model_id}") or telemetry.get(profile.model_id)
+        stack = self._stack()
+        executor = stack.runner_executor(profile.id)
+        cli = executor[0] if executor is not None else profile.binary
+        model = profile.model_id
+        if not model and executor is not None and (catalog := stack.catalog(refresh=False)) is not None:
+            if (entry := catalog.cli_entry(cli)) is not None:
+                model = entry.default_model
+        if model:
+            stat = model_stack._lookup_model_telemetry(
+                telemetry, cli, model, slot=profile.id,
+            )
+        else:
+            stat = telemetry.get(profile.id)
         if stat is None:
             return (0, -model_stack.DEFAULT_RELIABILITY_PRIOR, index)
         degraded = bool(getattr(stat, "degraded", False))
@@ -569,8 +591,9 @@ class ResourceManager:
             return None
         if explicit and stack.disabled_model_reason(cli, model):
             return None
-        tier, default_model, family, quota = _BUILTINS.get(
-            base, ("mid", "", meta["default_family"], meta["quota_bucket"]),
+        provider_governed = _provider_governed_slot(runner_id, executor)
+        tier, default_model, family = _BUILTINS.get(
+            base, ("mid", "", meta["default_family"]),
         )
         if cli == "grok" and rule is not None and not explicit and rule.slot != "grok" and (
             (rule.family and rule.family not in ("grok", "unknown"))
@@ -581,7 +604,7 @@ class ResourceManager:
         has_pin = (not explicit) and bool(v1_driver.slot_pin_model(stack, pin_slot))
         configured_slot = rule is not None and rule != model_stack.DEFAULT_SLOT_RULES.get(rule.slot)
         if configured_slot and not explicit:
-            tier, default_model, family, quota = rule.tier, rule.fallback_model, rule.family, rule.quota_bucket
+            tier, default_model, family = rule.tier, rule.fallback_model, rule.family
         if family == "unknown":
             family = meta["default_family"]
         binary = str(meta["bin"] or cli)
@@ -592,23 +615,29 @@ class ResourceManager:
         add_dir = meta["supports_add_dir"]
         if add_dir is None:
             add_dir = cli == "cursor-agent" and not unified_cursor
-        if (self.auto_adapt or configured_slot or has_pin) and not explicit and rule is not None:
+        effective_model = ""
+        if (self.auto_adapt or configured_slot or has_pin or provider_governed) and not explicit and rule is not None:
             try:
                 resolved = stack.resolve_slot(
                     base,
-                    telemetry=self._telemetry(group_by="model"),
+                    telemetry=self._model_telemetry(),
                     refresh=False,
                     unified_cursor=unified_cursor if cli == "cursor-agent" else None,
                 )
-                if configured_slot:
+                if resolved.source == "unavailable":
+                    return None
+                if configured_slot or provider_governed:
                     model = resolved.model_id
                 elif cli == "cursor-agent":
                     model = resolved.model_id or v1_driver.resolve_cursor_model(base, unified=unified_cursor)
                 else:
                     model = resolved.model_id or default_model
+                effective_model = resolved.effective_model
                 if resolved.model_family and resolved.model_family != "unknown":
                     family = resolved.model_family
             except Exception:
+                if provider_governed:
+                    return None
                 if cli == "cursor-agent" and not configured_slot:
                     model = v1_driver.resolve_cursor_model(base, unified=unified_cursor)
                 else:
@@ -620,12 +649,14 @@ class ResourceManager:
         if cli == "grok" and not explicit:
             try:
                 resolved_model = stack.resolve_slot(
-                    base, telemetry=self._telemetry(group_by="model"), refresh=False,
+                    base, telemetry=self._model_telemetry(), refresh=False,
                 ).model_id
             except Exception:
                 resolved_model = ""
             model = resolved_model or default_model or model_stack.GROK_CLI_FALLBACK_MODEL
         if cli == "grok" and model_stack.is_disallowed_grok_model(model):
+            return None
+        if provider_governed and (not (model or effective_model) or (model and not meta["model_flag"])):
             return None
         if base == "cursor-glm" and not explicit and not configured_slot and unified_cursor and _model_family(model) != "glm":
             # Keep the legacy GLM tier on a GLM family model.
@@ -635,8 +666,9 @@ class ResourceManager:
             detected_family = _model_family(model)
             if detected_family != "unknown" or cli in {"cursor-agent", "omp", "grok"}:
                 family = detected_family
-        if base == "omp" and not configured_slot:
-            quota = _OMP_QUOTAS.get(family, "omp")
+        quota = stack._quota_bucket(
+            cli, model or effective_model, slot_rule=None if explicit else rule, executor_meta=meta,
+        )
         return RunnerProfile(
             id=runner_id,
             adapter="headless",
@@ -695,6 +727,14 @@ class ResourceManager:
             )
             if disabled_reason:
                 return self._store_failure(runner_id, disabled_reason, "local", "config", "blocked", 0)
+        profile = None
+        if _provider_governed_slot(runner_id, executor):
+            profile = self._configured_profile(runner_id, stack, executor)
+            if profile is None:
+                return self._store_failure(
+                    runner_id, f"No OMP model meets the provider policy for '{runner_id}'",
+                    "local", "config", "blocked", 0,
+                )
         cached = self.ledger.get_runner_health(runner_id)
         now = time.time()
         if not force and cached is not None and cached.failure_domain != "config":
@@ -704,7 +744,8 @@ class ResourceManager:
             if not retry_blocked and now - cached.checked_at < self.health_ttl_secs:
                 return cached
 
-        profile = self._configured_profile(runner_id, stack, executor)
+        if profile is None:
+            profile = self._configured_profile(runner_id, stack, executor)
         if profile is None and executor is not None and executor[0] == "grok":
             return self._store_failure(
                 runner_id,
@@ -800,7 +841,7 @@ class ResourceManager:
                         )
                         adapted = model_stack.ModelStack(catalog=live_cat).resolve_slot(
                             profile.id,
-                            telemetry=self._telemetry(group_by="model"),
+                            telemetry=self._model_telemetry(),
                             refresh=False,
                             unified_cursor=unified,
                         )
@@ -953,6 +994,9 @@ class ResourceManager:
         if not healthy:
             return None
         by_id = {p.id: p for p in healthy}
+        failed_id = _runner_id(failed_runner)
+        if failed_id not in by_id and (failed := self._profile(failed_id)) is not None:
+            by_id[failed_id] = failed
         ranked = rank_failover_candidates(
             failed_runner,
             [p.id for p in healthy],
@@ -979,7 +1023,7 @@ class ResourceManager:
         healthy = self.healthy_runners(
             [name for name in ids if _runner_id(name) != primary_id], require_readonly=require_readonly,
         )
-        telemetry = self._telemetry(group_by="runner")
+        telemetry = self._model_telemetry(include_runners=any(not profile.model_id for profile in healthy))
         eligible = [
             (idx, profile)
             for idx, profile in enumerate(healthy)
@@ -1008,7 +1052,7 @@ class ResourceManager:
             return []
         ids = requested or [name for name in self._runner_ids() if name != "mock"]
         healthy = self.healthy_runners(ids)
-        telemetry = self._telemetry(group_by="runner")
+        telemetry = self._model_telemetry(include_runners=any(not profile.model_id for profile in healthy))
         by_family: dict[str, list[tuple[int, RunnerProfile]]] = {}
         fallback_items: list[tuple[int, RunnerProfile]] = []
         for idx, profile in enumerate(healthy):
@@ -1187,6 +1231,8 @@ class ResourceManager:
                 raise ValueError(disabled_reason)
         profile = self._configured_profile(runner_id, stack, executor)
         if profile is None:
+            if _provider_governed_slot(runner_id, executor):
+                raise ValueError(f"No OMP model meets the provider policy for '{runner_id}'")
             raise ValueError(f"Unknown runner: {runner}")
         if readonly and not profile.supports_readonly:
             raise ValueError(f"Runner does not support read-only execution: {runner}")

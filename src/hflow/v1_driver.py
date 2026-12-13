@@ -2348,6 +2348,53 @@ def check_settled(w: dict, batch_dir: Path) -> tuple[str | None, dict | None]:
     return None, info
 
 
+def _screen_observe_context(w: dict) -> dict[str, str]:
+    """Identity already on the worker record. No extra I/O and no trust/nudge."""
+    task = w.get("task")
+    identity = w.get("identity")
+    runner = str(w.get("runner") or getattr(task, "runner", "") or "")
+    cli = runner.split(":", 1)[0] if runner else ""
+    requested = str(w.get("requested_model") or "")
+    if not requested and ":" in runner:
+        requested = runner.split(":", 1)[1].strip()
+    attempt_id = str(
+        w.get("attempt_id")
+        or getattr(identity, "attempt_id", "")
+        or getattr(task, "attempt_id", "")
+        or ""
+    )
+    run_id = str(
+        w.get("run_id")
+        or getattr(identity, "run_id", "")
+        or getattr(task, "run_id", "")
+        or ""
+    )
+    slot = str(w.get("name") or getattr(task, "name", "") or "")
+    scope_id = str(w.get("scope_id") or getattr(task, "task_id", "") or "")
+    return {
+        "cli": cli,
+        "slot": slot,
+        "attempt_id": attempt_id,
+        "run_id": run_id,
+        "requested_model": requested,
+        "scope_id": scope_id,
+    }
+
+
+def _observe_screen_tail(w: dict, text: str) -> None:
+    """Side-channel one already-captured screen tail. Swallows every observer error."""
+    if not isinstance(text, str) or not text:
+        return
+    try:
+        from hflow import adapt_observer
+
+        adapt_observer.get_global_observer().observe_text_chunk(
+            text, source="screen", **_screen_observe_context(w),
+        )
+    except Exception:
+        return
+
+
 def wait_single_worker(
     w: dict,
     batch_dir: Path,
@@ -2426,6 +2473,7 @@ def wait_single_worker(
                     settled_screen = hc_read(tid, lines=40)
                 except Exception:
                     settled_screen = ""
+                _observe_screen_tail(w, settled_screen)
                 if settled_screen:
                     if outcome == "ERROR":
                         settled_quota = detect_quota_exhausted_screen(settled_screen)
@@ -2511,6 +2559,7 @@ def wait_single_worker(
                 last_quota_poll = now
                 if cached_screen is None:
                     cached_screen = hc_read(tid, lines=40)
+                    _observe_screen_tail(w, cached_screen)
                 quota_err = detect_quota_exhausted_screen(cached_screen)
                 if quota_err:
                     quota_hits += 1
@@ -2549,6 +2598,7 @@ def wait_single_worker(
                 last_fatal_poll = now
                 if cached_screen is None:
                     cached_screen = hc_read(tid, lines=40)
+                    _observe_screen_tail(w, cached_screen)
                 fatal_err = detect_fatal_startup_error(cached_screen)
                 if fatal_err:
                     fatal_hits += 1
@@ -2570,7 +2620,11 @@ def wait_single_worker(
 
             if needs_screen_guard and (now - last_screen_poll) >= screen_poll_interval:
                 last_screen_poll = now
-                screen = cached_screen if cached_screen is not None else hc_read(tid, lines=40)
+                if cached_screen is not None:
+                    screen = cached_screen
+                else:
+                    screen = hc_read(tid, lines=40)
+                    _observe_screen_tail(w, screen)
                 act, det = infer_screen_activity(runner, screen)
                 if status_state == "done" and act != "error_prompt":
                     act, det = "idle_prompt", f"hc:{status_state}/turn={cur_turn}"

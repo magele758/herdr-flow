@@ -7,7 +7,7 @@ import tempfile
 import unittest
 from unittest.mock import patch
 
-from hflow.contracts import FleetNode, RunnerHealth
+from hflow.contracts import FleetNode, RunnerHealth, RunnerTelemetryStats
 from hflow.resources import ResourceManager
 from hflow import v1_driver
 
@@ -598,6 +598,177 @@ class ConfiguredExecutorTests(ResourceTestCase):
 
 
 class AdaptiveStackAndTelemetryWiringTests(ResourceTestCase):
+    def test_omp_quota_buckets_match_slot_and_explicit_runner(self):
+        from hflow.resources import runner_quota_bucket
+
+        path = Path(os.environ["HFLOW_HOME"]) / "config.json"
+        path.write_text(json.dumps({"model_stack": {"slots": {"omp-review": {
+            "cli": "omp",
+            "fallback_model": "gateway-a/gpt-6.2-sol",
+            "quota_bucket": "openai",
+        }}}}), encoding="utf-8")
+
+        cases = {
+            "omp-review": "omp:gateway-a",
+            "omp:gateway-a/gpt-6.2-sol": "omp:gateway-a",
+            "omp:gateway-a/claude-sonnet-5": "omp:gateway-a",
+            "omp:openrouter/openai/gpt-6.2-sol": "omp:openrouter",
+            "omp:huggingface/openai/gpt-6.2-sol": "omp:huggingface",
+        }
+        self.seed_healthy(*cases)
+        self.assertEqual({p.id: p.quota_bucket for p in self.resources.healthy_runners(list(cases))}, cases)
+        self.assertEqual({runner: runner_quota_bucket(runner) for runner in cases}, cases)
+
+        different_provider = "omp:openrouter/openai/gpt-6.2-sol"
+        replacement = self.resources.select_failover_runner(
+            "omp-review",
+            ["omp:gateway-a/claude-sonnet-5", different_provider],
+            allow_same_bucket_fallback=False,
+        )
+        self.assertIsNotNone(replacement)
+        self.assertEqual(replacement.id, different_provider)
+
+    def test_runner_selection_prefers_slot_model_telemetry(self):
+        model = "gateway-a/gpt-6.2-sol"
+        path = Path(os.environ["HFLOW_HOME"]) / "config.json"
+        path.write_text(json.dumps({
+            "executors": {"omp": {"bin": "omp-wrapper"}},
+            "model_stack": {"slots": {
+                slot: {"cli": "omp", "fallback_model": model}
+                for slot in ("omp-review", "omp-build")
+            }},
+        }), encoding="utf-8")
+        self.seed_healthy("omp-review", "omp-build")
+
+        model_key = f"omp:{model}"
+        slot_model_key = f"omp-build|{model_key}"
+        summaries = {
+            "model": {model_key: RunnerTelemetryStats(model_key, reliability=0.4, degraded=True)},
+            "slot_model": {slot_model_key: RunnerTelemetryStats(slot_model_key, reliability=0.9)},
+        }
+        with patch.object(self.ledger, "summarize_runner_telemetry", create=True,
+                          side_effect=lambda *, group_by: summaries.get(group_by, {})):
+            chosen = self.resources.select_heterogeneous_runner(
+                "claude", candidates=["omp-review", "omp-build"],
+            )
+            self.assertIsNotNone(chosen)
+            self.assertEqual(chosen.id, "omp-build")
+
+    def test_omp_catalog_provider_is_used_for_bare_models(self):
+        from hflow import model_stack
+
+        model = "gpt-6.2-sol"
+        stack = model_stack.ModelStack(
+            catalog=model_stack.CatalogSnapshot(clis={"omp": model_stack.CliCatalogEntry(
+                binary="omp", ok=True,
+                models=[model_stack.parse_model_attributes("omp", model, provider="openrouter")],
+            )}),
+            config={"model_stack": {"slots": {"omp-review": {"cli": "omp", "family": "openai"}}}},
+        )
+        resources = ResourceManager(self.ledger, auto_adapt=True, model_stack_instance=stack)
+        explicit = f"omp:{model}"
+        same_provider = "omp:openrouter/anthropic/claude-sonnet-5"
+        alternative = "omp:gateway-a/gpt-6.2-sol"
+        self.seed_healthy("omp-review", explicit, same_provider, alternative)
+
+        profiles = resources.healthy_runners(["omp-review", explicit])
+        self.assertEqual([(p.model_id, p.quota_bucket) for p in profiles], [(model, "omp:openrouter")] * 2)
+        chosen = resources.select_failover_runner(
+            "omp-review", [same_provider, alternative], allow_same_bucket_fallback=False,
+        )
+        self.assertIsNotNone(chosen)
+        self.assertEqual(chosen.id, alternative)
+
+    def test_provider_governed_omp_slot_requires_an_allowed_model(self):
+        from hflow import model_stack
+
+        slot = "omp-review"
+        denied = "huggingface/openai/gpt-6.2-sol"
+        allowed = "openrouter/openai/gpt-6.2-sol"
+        config = {"model_stack": {"slots": {slot: {
+            "cli": "omp", "family": "openai", "fallback_model": denied,
+            "binding": {"policy": "native", "deny_providers": ["huggingface"]},
+        }}}}
+        for default in ("", "gpt-6.2-sol", denied, allowed):
+            with self.subTest(default=default):
+                entry = model_stack.CliCatalogEntry(
+                    binary="omp", ok=True, default_model=default,
+                    models=[model_stack.parse_model_attributes("omp", default)] if default else [],
+                )
+                stack = model_stack.ModelStack(catalog=model_stack.CatalogSnapshot(clis={"omp": entry}), config=config)
+                resources = ResourceManager(self.ledger, model_stack_instance=stack)
+                self.seed_healthy(slot)
+
+                if default == allowed:
+                    self.assertNotIn("--model", resources.build_headless_cmd(slot, "Inspect"))
+                    profile, = resources.healthy_runners([slot])
+                    self.assertEqual(profile.quota_bucket, "omp:openrouter")
+                else:
+                    self.assertEqual(resources.healthy_runners([slot]), [])
+                    with self.assertRaisesRegex(ValueError, "provider policy"):
+                        resources.build_headless_cmd(slot, "Inspect")
+                    health = resources.probe_runner_health(slot)
+                    self.assertEqual((health.status, health.failure_domain), ("blocked", "config"))
+
+        with patch.object(stack, "resolve_slot", side_effect=OSError):
+            with self.assertRaisesRegex(ValueError, "provider policy"):
+                resources.build_headless_cmd(slot, "Inspect")
+
+    def test_runner_selection_ignores_unrelated_slot_and_model_telemetry(self):
+        current = "gateway-a/gpt-6.2-sol"
+        old = "gateway-a/gpt-6.1-sol"
+        runner = f"omp:{current}"
+        alternative = "omp:openrouter/openai/gpt-6.2-sol"
+        self.seed_healthy(runner, alternative)
+        unrelated = [
+            f"omp-review|omp:{current}", f"{runner}|omp:{old}",
+            f"claude:{current}", current,
+        ]
+        summaries = {
+            group: {key: RunnerTelemetryStats(key, reliability=0.3, degraded=True) for key in keys}
+            for group, keys in (
+                ("slot_model", unrelated[:2]), ("model", unrelated[2:]), ("runner", [runner]),
+            )
+        }
+        with patch.object(self.ledger, "summarize_runner_telemetry", create=True,
+                          side_effect=lambda *, group_by: summaries.get(group_by, {})):
+            chosen = self.resources.select_heterogeneous_runner(
+                "claude", candidates=[runner, alternative],
+            )
+            self.assertIsNotNone(chosen)
+            self.assertEqual(chosen.id, runner)
+
+            model_key = f"omp:{current}"
+            summaries["model"][model_key] = RunnerTelemetryStats(model_key, reliability=0.3, degraded=True)
+            chosen = self.resources.select_heterogeneous_runner(
+                "claude", candidates=[runner, alternative],
+            )
+            self.assertIsNotNone(chosen)
+            self.assertEqual(chosen.id, alternative)
+
+    def test_adaptive_profiles_use_slot_scoped_model_telemetry(self):
+        from hflow import model_stack
+
+        latest = "gateway-a/gpt-6.2-sol"
+        stable = "gateway-a/gpt-6.1-sol"
+        stack = model_stack.ModelStack(
+            catalog=model_stack.CatalogSnapshot(clis={"omp": model_stack.CliCatalogEntry(
+                binary="omp", ok=True,
+                models=[model_stack.parse_model_attributes("omp", model) for model in (latest, stable)],
+            )}),
+            config={"model_stack": {"slots": {
+                slot: {"cli": "omp", "family": "openai"} for slot in ("omp-review", "omp-build")
+            }}},
+        )
+        resources = ResourceManager(self.ledger, auto_adapt=True, model_stack_instance=stack)
+        self.seed_healthy("omp-review", "omp-build")
+        key = f"omp-review|omp:{latest}"
+        scoped = {key: RunnerTelemetryStats(key, reliability=0.3, degraded=True)}
+        with patch.object(self.ledger, "summarize_runner_telemetry", create=True,
+                          side_effect=lambda *, group_by: scoped if group_by == "slot_model" else {}):
+            profiles = resources.healthy_runners(["omp-review", "omp-build"])
+        self.assertEqual({p.id: p.model_id for p in profiles}, {"omp-review": stable, "omp-build": latest})
+
     def test_omp_glm_alias_and_auto_adapt_catalog_resolution(self):
         from hflow import model_stack
         from hflow.resources import _runner_id
@@ -623,6 +794,23 @@ class AdaptiveStackAndTelemetryWiringTests(ResourceTestCase):
         )
         self.assertEqual(adaptive._profile("cursor-high").model_id, "claude-opus-6-0-high")
         self.assertEqual(self.resources._profile("cursor-high").model_id, v1_driver.CURSOR_TIER_MODELS["cursor-high"])
+
+    def test_adaptive_cursor_does_not_launch_an_unavailable_model(self):
+        from hflow import model_stack
+
+        self.unified.return_value = True
+        stack = model_stack.ModelStack(
+            catalog=model_stack.CatalogSnapshot(clis={"cursor-agent": model_stack.CliCatalogEntry(
+                binary="cursor-agent", ok=True, unified=True,
+                models=[model_stack.parse_model_attributes("cursor-agent", "claude-sonnet-5")],
+            )}),
+            config={},
+        )
+        adaptive = ResourceManager(self.ledger, auto_adapt=True, model_stack_instance=stack)
+        self.seed_healthy("cursor-mid")
+        self.assertEqual(adaptive.healthy_runners(["cursor-mid"]), [])
+        with self.assertRaises(ValueError):
+            adaptive.build_headless_cmd("cursor-mid", "Inspect")
 
     def test_telemetry_tie_breaks_after_strict_heterogeneity_and_records_incidents(self):
         from hflow.ledger import Ledger

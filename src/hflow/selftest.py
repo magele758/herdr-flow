@@ -23,7 +23,7 @@ import time
 from typing import Any, Callable, Sequence
 import urllib.request
 
-from . import executor_manifest, formations, graph, memory, qa_closeout, resources, v1_driver, viz_tui, viz_web
+from . import executor_manifest, formations, graph, memory, qa_closeout, resources, shadow_sandbox, v1_driver, viz_tui, viz_web
 from .comms import EventComms
 from .contracts import (
     AuditVerdict,
@@ -2324,6 +2324,36 @@ def _override_cmd_model(cmd: Sequence[str], slug: str, model_flag: str = "--mode
     return [flag, slug]
 
 
+def _normalize_sandbox_mode(sandbox_mode: str | None) -> str:
+    mode = str(sandbox_mode or "shadow").strip().lower()
+    return mode if mode in {"shadow", "host"} else "shadow"
+
+
+def _sandbox_meta_text(sandbox_mode: str, host_untouched: bool) -> str:
+    return f"sandbox_mode={sandbox_mode}; host_untouched={str(bool(host_untouched)).lower()}"
+
+
+def _annotate_live_smoke_result(
+    result: CheckResult,
+    *,
+    sandbox_mode: str,
+    host_untouched: bool,
+) -> CheckResult:
+    meta = _sandbox_meta_text(sandbox_mode, host_untouched)
+    summary = result.summary if meta in result.summary else f"{result.summary}; {meta}"
+    detail = result.detail if meta in (result.detail or "") else (f"{result.detail}; {meta}" if result.detail else meta)
+    return CheckResult(
+        id=result.id,
+        tier=result.tier,
+        status=result.status,
+        duration_ms=result.duration_ms,
+        summary=summary,
+        detail=detail,
+        failure_domain=result.failure_domain,
+        remediation=result.remediation,
+    )
+
+
 def _run_live_smoke(
     cli_metas: dict[str, dict[str, Any]],
     *,
@@ -2332,6 +2362,8 @@ def _run_live_smoke(
     record_incidents_flag: bool,
     run_cmd: Callable[..., subprocess.CompletedProcess[Any]],
     smoke_model: str | None = None,
+    sandbox_mode: str = "shadow",
+    custom_run_cmd: bool = False,
 ) -> CheckResult:
     started = time.monotonic()
     selected = smoke_runner.strip()
@@ -2341,25 +2373,35 @@ def _run_live_smoke(
             if cli_metas.get(binary, {}).get("healthy"):
                 selected = cand
                 break
+    mode = _normalize_sandbox_mode(sandbox_mode)
+    host_untouched = True
     if not selected:
-        return CheckResult(
-            id="l2.live_smoke",
-            tier="l2",
-            status="SKIP",
-            duration_ms=int((time.monotonic() - started) * 1000),
-            summary="No healthy coding CLI installed for live smoke test",
+        return _annotate_live_smoke_result(
+            CheckResult(
+                id="l2.live_smoke",
+                tier="l2",
+                status="SKIP",
+                duration_ms=int((time.monotonic() - started) * 1000),
+                summary="No healthy coding CLI installed for live smoke test",
+            ),
+            sandbox_mode=mode,
+            host_untouched=host_untouched,
         )
 
     runner_id = resources._runner_id(selected)
     base_bin = v1_driver.RUNNERS.get(runner_id.split(":", 1)[0], {}).get("bin", runner_id.split(":", 1)[0])
     if not cli_metas.get(base_bin, {}).get("installed"):
-        return CheckResult(
-            id="l2.live_smoke",
-            tier="l2",
-            status="FAIL",
-            duration_ms=int((time.monotonic() - started) * 1000),
-            summary=f"Requested smoke runner '{selected}' ({base_bin}) is not installed",
-            failure_domain="missing_cli",
+        return _annotate_live_smoke_result(
+            CheckResult(
+                id="l2.live_smoke",
+                tier="l2",
+                status="FAIL",
+                duration_ms=int((time.monotonic() - started) * 1000),
+                summary=f"Requested smoke runner '{selected}' ({base_bin}) is not installed",
+                failure_domain="missing_cli",
+            ),
+            sandbox_mode=mode,
+            host_untouched=host_untouched,
         )
 
     with tempfile.TemporaryDirectory(prefix="hflow-smoke-") as tmp_dir:
@@ -2367,12 +2409,16 @@ def _run_live_smoke(
         rm = ResourceManager(tmp_ledger)
         profile = rm._profile(runner_id)
         if profile is None:
-            return CheckResult(
-                id="l2.live_smoke",
-                tier="l2",
-                status="FAIL",
-                duration_ms=int((time.monotonic() - started) * 1000),
-                summary=f"Unknown smoke runner: {selected}",
+            return _annotate_live_smoke_result(
+                CheckResult(
+                    id="l2.live_smoke",
+                    tier="l2",
+                    status="FAIL",
+                    duration_ms=int((time.monotonic() - started) * 1000),
+                    summary=f"Unknown smoke runner: {selected}",
+                ),
+                sandbox_mode=mode,
+                host_untouched=host_untouched,
             )
         nonce = f"HFLOW_SMOKE_{secrets.token_hex(4)}"
         prompt = f"Reply with exactly the token: {nonce}"
@@ -2382,17 +2428,39 @@ def _run_live_smoke(
             manifest = _load_cli_manifest(profile.binary)
             model_flag = manifest.argv.model_flag if manifest is not None else "--model"
             cmd = _override_cmd_model(cmd, model_slug, model_flag=model_flag or "--model")
+        proc: subprocess.CompletedProcess[Any]
         try:
-            proc = run_cmd(
-                cmd,
-                cwd=tmp_dir,
-                stdin=subprocess.DEVNULL,
-                stdout=subprocess.PIPE,
-                stderr=subprocess.PIPE,
-                text=True,
-                timeout=30,
-                check=False,
-            )
+            if mode == "shadow":
+                probe = shadow_sandbox.run_shadow_probe(
+                    profile.binary,
+                    cmd,
+                    model_id=str(profile.model_id or ""),
+                    nonce=nonce,
+                    timeout_secs=30.0,
+                    use_sandbox_exec=(not custom_run_cmd),
+                    allow_network=True,
+                    run_cmd=run_cmd,
+                )
+                host_untouched = bool(probe.host_untouched)
+                if probe.reason == "timeout":
+                    raise subprocess.TimeoutExpired(cmd=cmd, timeout=30)
+                proc = subprocess.CompletedProcess(
+                    args=list(probe.details.get("cmd") or cmd),
+                    returncode=int(probe.returncode) if probe.returncode is not None else 1,
+                    stdout=str(probe.details.get("stdout") or ""),
+                    stderr=str(probe.details.get("stderr") or ""),
+                )
+            else:
+                proc = run_cmd(
+                    cmd,
+                    cwd=tmp_dir,
+                    stdin=subprocess.DEVNULL,
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.PIPE,
+                    text=True,
+                    timeout=30,
+                    check=False,
+                )
         except subprocess.TimeoutExpired as exc:
             dur = int((time.monotonic() - started) * 1000)
             if ledger is not None:
@@ -2407,14 +2475,18 @@ def _run_live_smoke(
                         source="live_smoke",
                         failure_domain="probe_timeout",
                     )
-            return CheckResult(
-                id="l2.live_smoke",
-                tier="l2",
-                status="FAIL",
-                duration_ms=dur,
-                summary=f"Live smoke timed out for {runner_id} (30s)",
-                detail=str(exc),
-                failure_domain="probe_timeout",
+            return _annotate_live_smoke_result(
+                CheckResult(
+                    id="l2.live_smoke",
+                    tier="l2",
+                    status="FAIL",
+                    duration_ms=dur,
+                    summary=f"Live smoke timed out for {runner_id} (30s)",
+                    detail=str(exc),
+                    failure_domain="probe_timeout",
+                ),
+                sandbox_mode=mode,
+                host_untouched=host_untouched,
             )
 
         stdout = _proc_stream_text(proc.stdout)
@@ -2428,16 +2500,22 @@ def _run_live_smoke(
         raw_norm = _normalize_smoke_text(out)
         nonce_in_assistant = nonce in assistant_norm
         nonce_in_raw = nonce in raw_norm
-        if proc.returncode == 0 and parsed_ok and nonce_in_assistant:
-            return CheckResult(
-                id="l2.live_smoke",
-                tier="l2",
-                status="PASS",
-                duration_ms=dur,
-                summary=f"Live smoke passed for {runner_id} ({dur}ms)",
+        if proc.returncode == 0 and parsed_ok and nonce_in_assistant and host_untouched:
+            return _annotate_live_smoke_result(
+                CheckResult(
+                    id="l2.live_smoke",
+                    tier="l2",
+                    status="PASS",
+                    duration_ms=dur,
+                    summary=f"Live smoke passed for {runner_id} ({dur}ms)",
+                ),
+                sandbox_mode=mode,
+                host_untouched=host_untouched,
             )
         diag = "live_smoke"
-        if not parsed_ok:
+        if not host_untouched:
+            diag = "host_mutated"
+        elif not parsed_ok:
             diag = "smoke_parse_error"
         elif nonce_in_raw and not nonce_in_assistant:
             diag = "smoke_echo_only"
@@ -2456,14 +2534,18 @@ def _run_live_smoke(
                     source="live_smoke",
                     failure_domain=dom,
                 )
-        return CheckResult(
-            id="l2.live_smoke",
-            tier="l2",
-            status="FAIL",
-            duration_ms=dur,
-            summary=f"Live smoke failed for {runner_id} (exit={proc.returncode}, {diag})",
-            detail=f"{diag}: {redact_incident_text(out)}",
-            failure_domain=diag if diag in {"smoke_echo_only", "smoke_parse_error"} else "live_smoke",
+        return _annotate_live_smoke_result(
+            CheckResult(
+                id="l2.live_smoke",
+                tier="l2",
+                status="FAIL",
+                duration_ms=dur,
+                summary=f"Live smoke failed for {runner_id} (exit={proc.returncode}, {diag})",
+                detail=f"{diag}: {redact_incident_text(out)}",
+                failure_domain=diag if diag in {"smoke_echo_only", "smoke_parse_error"} else "live_smoke",
+            ),
+            sandbox_mode=mode,
+            host_untouched=host_untouched,
         )
 
 
@@ -2477,11 +2559,13 @@ def run_l2_probes(
     record_incidents: bool = True,
     which: Callable[[str], str | None] | None = None,
     run_cmd: Callable[..., subprocess.CompletedProcess[Any]] | None = None,
+    sandbox_mode: str = "shadow",
 ) -> list[CheckResult]:
     """Run parallel live host, CLI adapter contract, and model catalog probes."""
     which_fn = which or shutil.which
     is_custom_which = which is not None
     run_fn = run_cmd or subprocess.run
+    mode = _normalize_sandbox_mode(sandbox_mode)
 
     require_binaries: set[str] = set()
     for name in require_clis:
@@ -2692,6 +2776,8 @@ def run_l2_probes(
                 record_incidents_flag=record_incidents,
                 run_cmd=run_fn,
                 smoke_model=smoke_model,
+                sandbox_mode=mode,
+                custom_run_cmd=run_cmd is not None,
             )
         )
 
@@ -3111,6 +3197,7 @@ def run_selftest(
     ledger: Ledger | None = None,
     which: Callable[[str], str | None] | None = None,
     run_cmd: Callable[..., subprocess.CompletedProcess[Any]] | None = None,
+    sandbox_mode: str = "shadow",
 ) -> SelftestReport:
     """Run staircase selftest tier(s) and return a structured SelftestReport."""
     norm_tier = (tier or "l0").strip().lower()
@@ -3154,6 +3241,7 @@ def run_selftest(
                 record_incidents=record_incidents,
                 which=which,
                 run_cmd=run_cmd,
+                sandbox_mode=sandbox_mode,
             )
         )
     elif norm_tier == "l3":
@@ -3182,6 +3270,7 @@ def run_selftest(
                     record_incidents=record_incidents,
                     which=which,
                     run_cmd=run_cmd,
+                    sandbox_mode=sandbox_mode,
                 )
             )
             l3_checks, recs = run_l3_audit(active_ledger)

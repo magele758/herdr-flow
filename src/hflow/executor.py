@@ -505,6 +505,88 @@ class HerdrFleetWorkerExecutor:
         handle["log_path"] = str(log_path)
         return handle["log_path"]
 
+    def _observer_context(self, handle: dict) -> dict[str, str]:
+        """Fields already on the handle. No catalog refresh and no extra I/O."""
+        task = handle.get("task") if isinstance(handle, dict) else None
+        identity = handle.get("identity") if isinstance(handle, dict) else None
+        runner = str(handle.get("runner") or "") if isinstance(handle, dict) else ""
+        if not runner and task is not None:
+            runner = str(getattr(task, "runner", "") or "")
+        cli = runner.split(":", 1)[0] if runner else ""
+        requested = str(handle.get("requested_model") or "") if isinstance(handle, dict) else ""
+        if not requested and ":" in runner:
+            requested = runner.split(":", 1)[1].strip()
+        slot = str(handle.get("name") or "") if isinstance(handle, dict) else ""
+        if not slot and task is not None:
+            slot = str(getattr(task, "name", "") or "")
+        attempt_id = str(getattr(identity, "attempt_id", "") or "")
+        run_id = str(getattr(identity, "run_id", "") or "")
+        if not attempt_id and task is not None:
+            attempt_id = str(getattr(task, "attempt_id", "") or "")
+        if not run_id and task is not None:
+            run_id = str(getattr(task, "run_id", "") or "")
+        if not run_id:
+            run_id = str(getattr(getattr(self, "spec", None), "run_id", "") or "")
+        scope_id = str(getattr(task, "task_id", "") or "") if task is not None else ""
+        return {
+            "cli": cli,
+            "slot": slot,
+            "attempt_id": attempt_id,
+            "run_id": run_id,
+            "requested_model": requested,
+            "scope_id": scope_id,
+        }
+
+    def _observe_captured_output(
+        self,
+        handle: dict,
+        *,
+        stdout: str = "",
+        stderr: str = "",
+        text: str = "",
+        source: str = "screen",
+    ) -> None:
+        """Side-channel output that wait already holds. Never raises and never blocks the wait."""
+        try:
+            from . import adapt_observer
+
+            observer = adapt_observer.get_global_observer()
+            ctx = self._observer_context(handle)
+        except Exception:
+            return
+
+        def _feed_lines(blob: str, plain_source: str) -> None:
+            if not isinstance(blob, str) or not blob.strip():
+                return
+            plain: list[str] = []
+            for line in blob.splitlines():
+                stripped = line.strip()
+                if not stripped:
+                    continue
+                if stripped.startswith("{") and stripped.endswith("}"):
+                    try:
+                        observer.observe_jsonl_line(stripped, **ctx)
+                    except Exception:
+                        pass
+                else:
+                    plain.append(stripped)
+            if plain:
+                try:
+                    observer.observe_text_chunk("\n".join(plain), source=plain_source, **ctx)
+                except Exception:
+                    pass
+
+        try:
+            _feed_lines(stdout, "stdout")
+            if isinstance(stderr, str) and stderr.strip():
+                try:
+                    observer.observe_text_chunk(stderr, source="stderr", **ctx)
+                except Exception:
+                    pass
+            _feed_lines(text, source)
+        except Exception:
+            return
+
     def wait_worker(self, handle: dict) -> dict:
         if "result" in handle:
             return handle["result"]
@@ -570,6 +652,7 @@ class HerdrFleetWorkerExecutor:
                 stdout, stderr, timed_out, stalled_match = self._communicate_headless(
                     proc, timeout, stop_event=self._abort_event,
                 )
+                self._observe_captured_output(handle, stdout=stdout, stderr=stderr)
                 if self._abort_event.is_set():
                     return {
                         "done": False, "branch": handle["branch"],
@@ -683,6 +766,7 @@ class HerdrFleetWorkerExecutor:
                     remote_output = tail_fn(handle["host"], handle["session_name"], lines=60) or ""
                 except Exception:
                     remote_output = ""
+        self._observe_captured_output(handle, text=remote_output, source="screen")
         return remote_output
 
     def _salvage_remote_partial_work(self, handle: dict) -> str:
@@ -912,6 +996,7 @@ class HerdrFleetWorkerExecutor:
                         live_tail = tail_fn(handle["host"], handle["session_name"], lines=40) or ""
                     except Exception:
                         live_tail = ""
+                self._observe_captured_output(handle, text=live_tail, source="screen")
                 live_matched = v1_driver.detect_quota_exhausted_screen(live_tail) if live_tail else None
                 if live_matched:
                     live_quota_hits += 1
@@ -929,6 +1014,7 @@ class HerdrFleetWorkerExecutor:
                             live_tail = tail_fn(handle["host"], handle["session_name"], lines=40) or ""
                         except Exception:
                             live_tail = ""
+                    self._observe_captured_output(handle, text=live_tail, source="screen")
                     live_matched = v1_driver.detect_quota_exhausted_screen(live_tail) if live_tail else None
                     if live_matched:
                         return self._remote_quota_failure(handle, live_matched, live_tail, kill_session=True)

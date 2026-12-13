@@ -452,6 +452,116 @@ class ConfigUiTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "cannot be combined"):
             self.mutate("upsert_slot", slot="review", include_patterns=["qwen-*"], clear_include_patterns=True)
 
+    def test_four_policies_do_not_write_literal_include_patterns(self):
+        self.mutate("upsert_executor", cli="sample", default_family="qwen")
+        self.mutate("add_model", cli="sample", model_id="qwen-test")
+        self.mutate(
+            "upsert_slot", slot="review", cli="sample", tier="mid",
+            mode="pin", model_id="qwen-test", fallback_model="qwen-fallback",
+            include_patterns=["qwen-test"],
+        )
+        locked = self.indexed(config_ui.get_config_state(**self.options), "slots", "slot")["review"]
+        self.assertEqual(locked["include_patterns"], ["qwen-test"])
+        self.assertTrue(locked["literal_lock"])
+
+        for mode in ("track_latest", "track_family", "canary"):
+            payload = {"slot": "review", "mode": mode, "lineage": "qwen"}
+            if mode == "canary":
+                payload.update(canary_model="qwen-test", canary_ratio=0.25, previous_stable="qwen-fallback")
+            state = self.mutate("upsert_slot", **payload)
+            slot = self.indexed(state, "slots", "slot")["review"]
+            self.assertEqual(slot["policy"], mode)
+            self.assertEqual(slot["lineage"], "qwen")
+            self.assertNotEqual(slot["include_patterns"], ["qwen-test"])
+            self.assertFalse(slot["literal_lock"])
+            saved = json.loads(self.config_path.read_text(encoding="utf-8"))
+            stored = saved["model_stack"]["slots"]["review"]
+            self.assertEqual(stored.get("policy") or stored.get("binding", {}).get("policy"), mode)
+            self.assertNotEqual(stored.get("include_patterns"), ["qwen-test"])
+            self.mutate(
+                "upsert_slot", slot="review", mode="pin", model_id="qwen-test",
+                include_patterns=["qwen-test"],
+            )
+
+        adaptive = self.mutate("upsert_slot", slot="review", mode="adaptive")
+        adaptive_slot = self.indexed(adaptive, "slots", "slot")["review"]
+        self.assertEqual(adaptive_slot["mode"], "adaptive")
+        self.assertNotEqual(adaptive_slot["include_patterns"], ["qwen-test"])
+        saved = json.loads(self.config_path.read_text(encoding="utf-8"))
+        self.assertNotEqual(
+            saved.get("model_stack", {}).get("slots", {}).get("review", {}).get("policy"),
+            "pin",
+        )
+
+        native = self.mutate("upsert_slot", slot="review", mode="native")
+        native_slot = self.indexed(native, "slots", "slot")["review"]
+        self.assertEqual(native_slot["policy"], "native")
+        self.assertEqual(native_slot["mode"], "native")
+
+    def test_omp_provider_switches_and_status_fields(self):
+        model_stack.save_catalog(model_stack.CatalogSnapshot(clis={
+            "omp": model_stack.CliCatalogEntry(
+                binary="omp", version="1.0", ok=True, default_model="huggingface/zai-org/GLM-5.3",
+                models=[model_stack.parse_model_attributes(
+                    "omp", "huggingface/zai-org/GLM-5.3", "GLM 5.3", provider="huggingface",
+                )],
+            ),
+            "codex": model_stack.CliCatalogEntry(
+                binary="codex", version="1.0", ok=True, default_model="gpt-test",
+                models=[model_stack.DiscoveredModel(cli="codex", model_id="gpt-test")],
+            ),
+        }), path=self.catalog_path)
+        adapt = self.home / "adapt"
+        adapt.mkdir()
+        (adapt / "events.jsonl").write_text(
+            json.dumps({"cli": "omp", "kind": "model_drift", "message": "catalog changed"}) + "\n",
+            encoding="utf-8",
+        )
+        self.config_path.write_text(json.dumps({
+            "executors": {"codex": {"disabled_models": ["retired-codex-model"]}},
+        }), encoding="utf-8")
+
+        state = self.mutate(
+            "upsert_executor", cli="omp",
+            allow_providers=["huggingface"], deny_providers=["blockedprov"],
+        )
+        omp = self.indexed(state, "executors", "id")["omp"]
+        self.assertEqual(omp["allow_providers"], ["huggingface"])
+        self.assertEqual(omp["deny_providers"], ["blockedprov"])
+        omp_slot = self.indexed(state, "slots", "slot")["omp"]
+        self.assertEqual(omp_slot["allow_providers"], ["huggingface"])
+        self.assertEqual(omp_slot["deny_providers"], ["blockedprov"])
+        saved = json.loads(self.config_path.read_text(encoding="utf-8"))
+        self.assertEqual(saved["executors"]["omp"]["allow_providers"], ["huggingface"])
+        self.assertEqual(saved["executors"]["omp"]["deny_providers"], ["blockedprov"])
+
+        slot_state = self.mutate(
+            "upsert_slot", slot="omp-glm", mode="canary",
+            canary_model="huggingface/zai-org/GLM-5.3", canary_ratio=0.2,
+            previous_stable="huggingface/zai-org/GLM-5.2",
+            allow_providers=["huggingface"], deny_providers=["blockedprov"],
+        )
+        glm = self.indexed(slot_state, "slots", "slot")["omp-glm"]
+        self.assertEqual(glm["policy"], "canary")
+        self.assertEqual(glm["previous_stable"], "huggingface/zai-org/GLM-5.2")
+        self.assertTrue(glm["canary_status"]["enabled"])
+        self.assertEqual(glm["canary_status"]["canary_model"], "huggingface/zai-org/GLM-5.3")
+        self.assertEqual(glm["canary_status"]["previous_stable"], "huggingface/zai-org/GLM-5.2")
+        self.assertEqual(glm["allow_providers"], ["huggingface"])
+        self.assertEqual(glm["deny_providers"], ["blockedprov"])
+
+        latest = config_ui.get_config_state(**self.options)
+        self.assertIn("adapt_events", latest)
+        self.assertTrue(any(item.get("kind") == "model_drift" for item in latest["adapt_events"]))
+        zombies = latest["zombie_disabled_models"]
+        self.assertTrue(any(item.get("model_id") == "retired-codex-model" for item in zombies))
+        html = config_ui.render_config_html(initial_state=latest, api_token="tok")
+        self.assertIn("适配事件（只读）", html)
+        self.assertIn("Provider 开关", html)
+        self.assertIn("allow_providers", html)
+        self.assertIn("previous_stable", html)
+        self.assertIn("僵尸禁用模型", html)
+
 
 if __name__ == "__main__":
     unittest.main()

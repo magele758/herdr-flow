@@ -125,6 +125,9 @@ CREATE TABLE IF NOT EXISTS runner_telemetry (
     formation TEXT NOT NULL DEFAULT '',
     role TEXT NOT NULL DEFAULT 'worker',
     host_id TEXT NOT NULL DEFAULT 'local',
+    policy TEXT NOT NULL DEFAULT '',
+    dialect TEXT NOT NULL DEFAULT '',
+    scope_id TEXT NOT NULL DEFAULT '',
     ok INTEGER NOT NULL,
     verify_passed INTEGER,
     failure_domain TEXT NOT NULL DEFAULT '',
@@ -168,6 +171,24 @@ CREATE TABLE IF NOT EXISTS deliveries (
 CREATE INDEX IF NOT EXISTS deliveries_by_run ON deliveries(run_id, updated_at DESC);
 COMMIT;
 """
+
+_RUNNER_TELEMETRY_EXTRA_COLUMNS: tuple[str, ...] = ("policy", "dialect", "scope_id")
+
+
+def _ensure_runner_telemetry_columns(db: sqlite3.Connection) -> None:
+    """Add slot-accounting columns on databases created before they existed."""
+    rows = db.execute("PRAGMA table_info(runner_telemetry)").fetchall()
+    if not rows:
+        return
+    present = {str(row[1]) for row in rows}
+    for name in _RUNNER_TELEMETRY_EXTRA_COLUMNS:
+        if name in present:
+            continue
+        try:
+            db.execute(f"ALTER TABLE runner_telemetry ADD COLUMN {name} TEXT DEFAULT ''")
+        except sqlite3.OperationalError as exc:
+            if "duplicate column" not in str(exc).lower():
+                raise
 
 
 class LedgerError(RuntimeError):
@@ -239,6 +260,7 @@ class Ledger:
             if mode != "wal":
                 raise LedgerError(f"Database could not enter WAL mode: {self.db_path}")
             db.executescript(_SCHEMA)
+            _ensure_runner_telemetry_columns(db)
 
     def _connect(self) -> sqlite3.Connection:
         db = sqlite3.connect(self.db_path, timeout=10, isolation_level=None)
@@ -846,18 +868,24 @@ class Ledger:
         failure_domain: str = "",
         duration_secs: float = 0.0,
         recorded_at: float | None = None,
+        policy: str = "",
+        dialect: str = "",
+        scope_id: str = "",
     ) -> int:
         ts = time.time() if recorded_at is None else float(recorded_at)
         vp = None if verify_passed is None else (1 if verify_passed else 0)
         with self._write() as db:
+            _ensure_runner_telemetry_columns(db)
             cur = db.execute(
                 """INSERT INTO runner_telemetry
                    (runner_id, cli, model_id, model_family, formation, role, host_id,
+                    policy, dialect, scope_id,
                     ok, verify_passed, failure_domain, duration_secs, recorded_at)
-                   VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                   VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
                 (
                     str(runner_id), str(cli), str(model_id), str(model_family or "unknown"),
                     str(formation), str(role), str(host_id or "local"),
+                    str(policy or ""), str(dialect or ""), str(scope_id or ""),
                     1 if ok else 0, vp, str(failure_domain), max(0.0, float(duration_secs)), ts,
                 ),
             )
@@ -871,9 +899,10 @@ class Ledger:
         now: float | None = None,
         max_samples_per_key: int = 50,
     ) -> dict[str, RunnerTelemetryStats]:
-        """Compute exponentially decayed reliability stats grouped by runner, model, or family."""
+        """Compute exponentially decayed reliability stats grouped by runner, model, family, or slot+model."""
         current = time.time() if now is None else float(now)
         cutoff = current - max(0.0, float(window_secs))
+        group = (group_by or "runner").strip().lower().replace("-", "_")
         rows = self._all(
             """SELECT runner_id, cli, model_id, model_family, ok, verify_passed,
                       failure_domain, duration_secs, recorded_at
@@ -884,12 +913,17 @@ class Ledger:
         )
         grouped: dict[str, list[sqlite3.Row]] = {}
         for row in rows:
-            if group_by == "model":
+            if group == "model":
                 if not row["model_id"]:
                     continue
                 key = f"{row['cli']}:{row['model_id']}" if row["cli"] else str(row["model_id"])
-            elif group_by == "family":
+            elif group == "family":
                 key = str(row["model_family"] or "unknown")
+            elif group == "slot_model":
+                model_id = str(row["model_id"] or "").strip()
+                if not model_id:
+                    continue
+                key = f"{row['runner_id']}|{row['cli']}:{model_id}"
             else:
                 key = str(row["runner_id"])
             bucket = grouped.setdefault(key, [])

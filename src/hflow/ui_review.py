@@ -32,7 +32,7 @@ import time
 from typing import Any, Mapping
 import zlib
 
-from . import model_stack, qa_closeout, v1_driver
+from . import executor_manifest, model_stack, qa_closeout, v1_driver
 from .contracts import (
     ENV_HFLOW_ACTOR,
     ENV_HFLOW_ATTEMPT_ID,
@@ -178,7 +178,6 @@ _MAX_PNG_DECOMPRESSED_BYTES = 128 * 1024 * 1024
 
 _AUTO_REVIEWER_CHAIN: tuple[str, ...] = ("agy", "codex", "grok", "claude", "omp")
 _IMAGE_ONLY_CLIS: frozenset[str] = frozenset({"claude", "codex", "omp", "grok"})
-_AGY_EFFORT_SUFFIX_RE = re.compile(r"-(?:none|low|medium|high|xhigh|max)$", re.IGNORECASE)
 _AGY_HIGH_EFFORT_RE = re.compile(r"-(?:high|xhigh|max)$", re.IGNORECASE)
 _CRITERION_STATUSES: frozenset[str] = frozenset({"pass", "fail", "unverified"})
 
@@ -1414,11 +1413,110 @@ def run_stage0_precheck(
 # ---------------------------------------------------------------------------
 
 
-def _normalize_cli_name(cli: str) -> str:
+def _agy_catalog_models(stack: Any) -> list[Any]:
+    cat = None
+    cat_fn = getattr(stack, "catalog", None)
+    if callable(cat_fn):
+        try:
+            cat = cat_fn(refresh=False)
+        except TypeError:
+            try:
+                cat = cat_fn()
+            except Exception:
+                cat = None
+        except Exception:
+            cat = None
+    if cat is None:
+        return []
+    models_for = getattr(cat, "models_for", None)
+    if not callable(models_for):
+        return []
+    try:
+        return list(models_for("agy") or [])
+    except Exception:
+        return []
+
+
+def _catalog_lists_model(models: list[Any], model_id: str) -> bool:
+    target = (model_id or "").strip().lower()
+    if not target:
+        return False
+    return any(str(getattr(model, "model_id", "") or "").strip().lower() == target for model in models)
+
+
+def _agy_effort_suffix_words(stack: Any = None) -> set[str]:
+    """Effort tokens that must not be repeated as a separate ``--effort`` flag."""
+    words = {*model_stack.DEFAULT_EFFORT_PREFERENCE, "none", "minimal", "med"}
+    manifest = executor_manifest.get_executor_manifest("agy")
+    order = manifest.effort_map.get("supported_order") if manifest is not None else None
+    if isinstance(order, (list, tuple)):
+        words.update(token.strip().lower() for token in order if isinstance(token, str) and token.strip())
+    for model in _agy_catalog_models(stack):
+        effort = str(getattr(model, "effort", "") or "").strip().lower()
+        if effort:
+            words.add(effort)
+    return words
+
+
+def _model_id_has_effort_suffix(model_id: str, words: set[str]) -> bool:
+    leaf = (model_id or "").strip()
+    if not leaf or not words:
+        return False
+    leaf = leaf.split("@", 1)[0].rsplit("/", 1)[-1]
+    alternates = "|".join(re.escape(word) for word in sorted(words))
+    return bool(re.search(rf"-(?:{alternates})\Z", leaf, re.IGNORECASE))
+
+
+def _cli_for_unmapped_slot(slot: str, stack: Any = None) -> str:
+    """Resolve a logical slot such as ``codex-vision`` to its underlying CLI."""
+    try:
+        canon = model_stack.canonical_slot(slot)
+    except Exception:
+        canon = slot
+    if stack is not None:
+        rules_fn = getattr(stack, "rules", None)
+        if callable(rules_fn):
+            try:
+                rules = rules_fn()
+                rule = rules.get(canon) or rules.get(slot) if isinstance(rules, Mapping) else None
+                cli = str(getattr(rule, "cli", "") or "").strip().lower() if rule is not None else ""
+                if cli:
+                    return _SLOT_TO_CLI.get(cli, cli)
+            except Exception:
+                pass
+        resolve = getattr(stack, "resolve_slot", None)
+        if callable(resolve):
+            try:
+                resolved = resolve(slot)
+                cli = str(getattr(resolved, "cli", "") or "").strip().lower()
+                if cli:
+                    return _SLOT_TO_CLI.get(cli, cli)
+            except Exception:
+                pass
+    try:
+        rules = getattr(model_stack, "DEFAULT_SLOT_RULES", {})
+        rule = rules.get(canon) or rules.get(slot)
+        cli = str(getattr(rule, "cli", "") or "").strip().lower() if rule is not None else ""
+        if cli:
+            return _SLOT_TO_CLI.get(cli, cli)
+    except Exception:
+        pass
+    try:
+        manifest = executor_manifest.get_executor_manifest(slot, config={})
+        cli = str(getattr(manifest, "cli", "") or "").strip().lower() if manifest is not None else ""
+        if cli:
+            return _SLOT_TO_CLI.get(cli, cli)
+    except Exception:
+        pass
+    return ""
+
+
+def _normalize_cli_name(cli: str, stack: Any = None) -> str:
     low = (cli or "").strip().lower()
     if low in _SLOT_TO_CLI:
         return _SLOT_TO_CLI[low]
-    return low
+    resolved = _cli_for_unmapped_slot(low, stack)
+    return resolved or low
 
 
 def _classify_capability(cli: str, model_family: str, *, unified_cursor: bool = False) -> str:
@@ -1517,42 +1615,24 @@ def _select_agy_gemini_model(
         except Exception:
             pass
     pins = ms_cfg.get("pins")
+    models = _agy_catalog_models(stack)
     if isinstance(pins, Mapping):
         pinned = str(pins.get("agy") or "").strip()
         if pinned and model_stack.detect_model_family(pinned) == "gemini" and not _is_model_disabled(stack, "agy", pinned):
-            attrs = model_stack.parse_model_attributes("agy", pinned)
-            return pinned, preferred_effort or attrs.effort
+            # A pin that has left the live catalog must fall through. Keeping it
+            # locks review onto a model the CLI can no longer start.
+            if _catalog_lists_model(models, pinned):
+                attrs = model_stack.parse_model_attributes("agy", pinned)
+                return pinned, preferred_effort or attrs.effort
 
     # 3. Rank Gemini models from ModelStack catalog
-    cat = None
-    cat_fn = getattr(stack, "catalog", None)
-    if callable(cat_fn):
-        try:
-            cat = cat_fn(refresh=False)
-        except TypeError:
-            try:
-                cat = cat_fn()
-            except Exception:
-                cat = None
-        except Exception:
-            cat = None
-
-    models: list[Any] = []
-    if cat is not None:
-        models_for_fn = getattr(cat, "models_for", None)
-        if callable(models_for_fn):
-            try:
-                models = list(models_for_fn("agy") or [])
-            except Exception:
-                models = []
-
     risk = (risk_tier or "medium").strip().lower()
     subfamily_order = (
         ("neon", "carbon", "hydrogen", "pro", "flash")
         if risk in ("high", "critical")
         else ("carbon", "neon", "hydrogen", "flash", "pro")
     )
-    base_efforts = ("low", "medium", "high", "xhigh")
+    base_efforts = ("low", "medium", "high", "xhigh", "max", "ultra")
     effort_order = (
         (preferred_effort.lower(), *[e for e in base_efforts if e != preferred_effort.lower()])
         if preferred_effort
@@ -1583,7 +1663,7 @@ def _select_agy_gemini_model(
         sub_rank = (len(subfamily_order) - subfamily_order.index(sub)) if sub in subfamily_order else 0
         eff_rank = (len(effort_order) - effort_order.index(eff)) if eff in effort_order else 0
         is_def = 1 if getattr(m, "is_default", False) else 0
-        ranked.append(((sub_rank, ver_norm, eff_rank, is_def, mid), m))
+        ranked.append(((ver_norm, sub_rank, eff_rank, is_def, mid), m))
 
     if ranked:
         ranked.sort(key=lambda item: item[0], reverse=True)
@@ -1632,7 +1712,7 @@ def _build_candidate_dict(
 ) -> dict[str, Any]:
     raw = (raw_spec or "").strip()
     prefix, has_colon, model_part = raw.partition(":")
-    cli = _normalize_cli_name(prefix)
+    cli = _normalize_cli_name(prefix, stack)
     binary = _executor_binary(stack, cli)
     model_id = model_part.strip() if has_colon else ""
     effort = env_effort.strip().lower()
@@ -1897,9 +1977,12 @@ def build_vlm_review_cmd(
     prompt: str,
     timeout_secs: int = DEFAULT_VLM_TIMEOUT_SECS,
     keyframe_paths: list[Path] | tuple[Path, ...] = (),
+    stack: Any = None,
 ) -> list[str]:
     """Build OS-isolated headless reviewer argv for `agy` or fallback vision CLIs."""
-    cli = _normalize_cli_name(selection.cli)
+    cli = (selection.cli or "").strip().lower()
+    if cli not in _CLI_DEFAULT_FAMILIES:
+        cli = _normalize_cli_name(cli, stack)
     binary = (selection.binary or cli or "agy").strip()
     eff_timeout = max(1, min(MAX_VLM_TIMEOUT_SECS, int(timeout_secs)))
 
@@ -1921,7 +2004,7 @@ def build_vlm_review_cmd(
             cmd.extend(["--model", selection.model_id])
         # Model ids such as gemini-4-carbon-low already encode effort. Passing
         # --effort again makes current agy builds exit with a flag conflict.
-        if selection.effort and not _AGY_EFFORT_SUFFIX_RE.search((selection.model_id or "").strip()):
+        if selection.effort and not _model_id_has_effort_suffix(selection.model_id, _agy_effort_suffix_words(stack)):
             cmd.extend(["--effort", selection.effort])
         cmd.append(f"--print={prompt}")
         return cmd
@@ -3408,6 +3491,7 @@ def _execute_vlm_attempt(
     task_context: str,
     acceptance_criteria: list[str],
     timeout_secs: int,
+    stack: Any = None,
 ) -> dict[str, Any]:
     """Stage read-only media, invoke one reviewer, and parse its verdict."""
     outcome: dict[str, Any] = {
@@ -3515,6 +3599,7 @@ def _execute_vlm_attempt(
             prompt=prompt,
             timeout_secs=timeout_secs,
             keyframe_paths=staged_keyframes,
+            stack=stack,
         )
 
         vlm_started = time.monotonic()
@@ -3940,6 +4025,7 @@ def run_vlm_review(
             task_context=task_context,
             acceptance_criteria=acceptance_criteria,
             timeout_secs=timeout_secs,
+            stack=stack,
         )
         expected_artifacts = list(outcome["expected_artifacts"])
         staged_video_name = str(outcome["staged_video_name"])

@@ -1,8 +1,6 @@
 """Declarative adaptive model discovery, ranking, pinning, and catalog persistence.
 
-Pure Python 3.10+ standard library + `.contracts` / `.executor_manifest` only
-(zero circular imports with `v1_driver`, `resources`, or `ledger`; zero hardcoded
-personal paths or private gateways).
+Uses the Python 3.10+ standard library, executor manifests, and saved capabilities.
 """
 
 from __future__ import annotations
@@ -11,9 +9,12 @@ from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import asdict, dataclass, field, replace
 from datetime import datetime, timezone
 import fnmatch
+import hashlib
 import json
+import math
 import os
 from pathlib import Path
+import random
 import re
 import shutil
 import subprocess
@@ -223,6 +224,8 @@ _OMP_FAMILY_QUOTAS: dict[str, str] = {
     "claude": "anthropic",
     "openai": "openai",
 }
+
+_BINDING_POLICIES = frozenset({"track_latest", "track_family", "pin", "canary", "native"})
 
 # Regex helpers
 _ANSI_RE = re.compile(r"\x1b\[[0-9;?]*[ -/]*[@-~]|\x1b\][^\x07]*(?:\x07|\x1b\\)")
@@ -488,8 +491,39 @@ class SlotRule:
     prefer_unprefixed: bool = True
     provider_priority: tuple[str, ...] = ()
     readonly_capable: bool = False
+    policy: str = ""
+    lineage: str = ""
+    previous_stable: str = ""
+    canary_model: str = ""
+    canary_ratio: float = 0.0
+    allow_providers: tuple[str, ...] = ()
+    deny_providers: tuple[str, ...] = ()
+
+    def effective_policy(self, *, pinned: bool = False) -> str:
+        """Return the configured policy or infer it from a legacy slot rule."""
+        if canonical_slot(self.slot) == "grok" or _normalize_cli_name(self.cli) == "grok":
+            return "track_family"
+        policy = self.policy.strip().lower()
+        if policy in _BINDING_POLICIES:
+            return policy
+        if pinned:
+            return "pin"
+        if self.prefer_native:
+            return "native"
+        if self.lineage or self.subfamilies or self.include_patterns:
+            return "track_family"
+        return "track_latest"
 
     def to_dict(self) -> dict[str, Any]:
+        binding = {
+            "policy": self.policy,
+            "lineage": self.lineage,
+            "previous_stable": self.previous_stable,
+            "canary_model": self.canary_model,
+            "canary_ratio": self.canary_ratio,
+            "allow_providers": list(self.allow_providers),
+            "deny_providers": list(self.deny_providers),
+        }
         return {
             "slot": self.slot,
             "cli": self.cli,
@@ -508,10 +542,34 @@ class SlotRule:
             "prefer_unprefixed": self.prefer_unprefixed,
             "provider_priority": list(self.provider_priority),
             "readonly_capable": self.readonly_capable,
+            **binding,
+            "binding": binding,
         }
 
     @classmethod
     def from_dict(cls, raw: Mapping[str, Any], *, base: "SlotRule | None" = None) -> "SlotRule":
+        nested = raw.get("binding")
+        binding = {**raw, **nested} if isinstance(nested, Mapping) else raw
+
+        def _binding_value(key: str, default: Any) -> Any:
+            value = binding.get(key)
+            return (getattr(base, key) if base is not None else default) if value is None else value
+
+        policy = str(_binding_value("policy", "")).strip().lower()
+        try:
+            canary_ratio = float(_binding_value("canary_ratio", 0.0))
+        except (TypeError, ValueError, OverflowError):
+            canary_ratio = 0.0
+        binding_fields = {
+            "policy": policy if policy in _BINDING_POLICIES else "",
+            "lineage": str(_binding_value("lineage", "")).strip(),
+            "previous_stable": str(_binding_value("previous_stable", "")).strip(),
+            "canary_model": str(_binding_value("canary_model", "")).strip(),
+            "canary_ratio": max(0.0, min(1.0, canary_ratio)) if math.isfinite(canary_ratio) else 0.0,
+            "allow_providers": _normalize_str_tuple(_binding_value("allow_providers", ())),
+            "deny_providers": _normalize_str_tuple(_binding_value("deny_providers", ())),
+        }
+
         def _tuple_field(key: str, default: tuple[str, ...]) -> tuple[str, ...]:
             if key not in raw or raw[key] is None:
                 return default
@@ -549,6 +607,7 @@ class SlotRule:
                 prefer_unprefixed=_bool_field("prefer_unprefixed", base.prefer_unprefixed),
                 provider_priority=_tuple_field("provider_priority", base.provider_priority),
                 readonly_capable=_bool_field("readonly_capable", base.readonly_capable),
+                **binding_fields,
             )
         cli = _str_field("cli", "")
         family = _str_field("family", _CLI_DEFAULT_FAMILIES.get(cli, "unknown"))
@@ -570,6 +629,7 @@ class SlotRule:
             prefer_unprefixed=_bool_field("prefer_unprefixed", True),
             provider_priority=_tuple_field("provider_priority", ()),
             readonly_capable=_bool_field("readonly_capable", False),
+            **binding_fields,
         )
 
 
@@ -1016,6 +1076,32 @@ def _split_model_parts(model_id: str) -> tuple[str, str, int | None, dict[str, s
     else:
         provider, leaf = "", base
     return provider.strip(), leaf.strip(), ctx_tokens, overrides
+
+
+def _provider_domain(model_id: str, provider: str = "") -> str:
+    identifier_provider, _, _, _ = _split_model_parts(model_id)
+    return (identifier_provider or provider).split("/", 1)[0].strip().lower()
+
+
+def resolve_quota_bucket(
+    cli: str,
+    model_id: str = "",
+    *,
+    slot_rule: SlotRule | None = None,
+    executor_meta: Mapping[str, Any] | None = None,
+) -> str:
+    """Resolve a billing bucket for a launch, including the outer OMP provider."""
+    cli = _normalize_cli_name(cli)
+    meta = executor_meta or {}
+    if cli == "omp" and model_id:
+        provider = _provider_domain(model_id, str(meta.get("provider") or ""))
+        if provider:
+            return f"omp:{provider}"
+        # Keep legacy buckets for unqualified selectors without provider attribution.
+        return _OMP_FAMILY_QUOTAS.get(detect_model_family(model_id), "omp")
+    if slot_rule is not None and slot_rule.quota_bucket:
+        return slot_rule.quota_bucket
+    return str(meta.get("quota_bucket") or _CLI_DEFAULT_QUOTAS.get(cli) or cli or "default")
 
 
 def is_banned_cursor_model(model_id: str) -> bool:
@@ -2692,11 +2778,15 @@ def _lookup_model_telemetry(
     telemetry: Mapping[str, RunnerTelemetryStats] | None,
     cli: str,
     model_id: str,
+    *,
+    slot: str = "",
 ) -> RunnerTelemetryStats | None:
     if not telemetry or not model_id:
         return None
     cli_key = f"{_normalize_cli_name(cli)}:{model_id}"
-    return telemetry.get(cli_key) or telemetry.get(model_id)
+    if slot and (stat := telemetry.get(f"{slot}|{cli_key}")) is not None:
+        return stat
+    return telemetry.get(cli_key)
 
 
 def _is_stat_degraded(stat: RunnerTelemetryStats | None) -> bool:
@@ -2722,6 +2812,35 @@ def _provider_rank(
     return 1 if (not model.provider and rule.prefer_unprefixed) else 0
 
 
+def _has_provider_policy(rule: SlotRule) -> bool:
+    return _normalize_cli_name(rule.cli) == "omp" and bool(rule.allow_providers or rule.deny_providers)
+
+
+def _provider_allowed(rule: SlotRule, model_id: str, provider: str = "") -> bool:
+    if not _has_provider_policy(rule):
+        return True
+    domain = _provider_domain(model_id, provider)
+    allow = {value.strip().rstrip("/").lower() for value in rule.allow_providers}
+    deny = {value.strip().rstrip("/").lower() for value in rule.deny_providers}
+    return bool(domain) and domain not in deny and (not allow or domain in allow)
+
+
+def _subfamily_is_locked(rule: SlotRule) -> bool:
+    # Singleton legacy constraints identify a named subfamily slot. Multiple
+    # entries (e.g. AGY's Gemini variants) specify an order of preference.
+    return len(rule.subfamilies) == 1 and rule.effective_policy() != "track_latest"
+
+
+def _matches_lineage(model: DiscoveredModel, lineage: str) -> bool:
+    return (
+        lineage in (model.family.lower(), model.subfamily.lower())
+        or _matches_pattern(model.model_id, lineage)
+        or _matches_pattern(model.model_id, f"{lineage}-*")
+        or _matches_pattern(model.model_id, f"*-{lineage}")
+        or _matches_pattern(model.model_id, f"*-{lineage}-*")
+    )
+
+
 def rank_candidates(
     rule: SlotRule,
     models: Iterable[DiscoveredModel],
@@ -2733,7 +2852,9 @@ def rank_candidates(
 ) -> list[tuple[tuple[Any, ...], DiscoveredModel]]:
     """Filter and lexicographically rank candidate models for a SlotRule (best first)."""
     excludes = (*rule.exclude_patterns, *global_exclude_patterns)
-    subfamilies_low = [s.lower() for s in rule.subfamilies]
+    subfamily_ranks = {name.lower(): len(rule.subfamilies) - i for i, name in enumerate(rule.subfamilies)}
+    locked_subfamily = _subfamily_is_locked(rule)
+    lineage = rule.lineage.strip().lower() if rule.effective_policy() in ("track_family", "canary") else ""
     efforts_low = [e.lower() for e in rule.effort_preference]
     rule_cli = _normalize_cli_name(rule.cli)
     rule_family = (rule.family or "").strip().lower()
@@ -2757,16 +2878,17 @@ def rank_candidates(
             continue
         if rule_family and rule_family != "any" and m.family.lower() != rule_family:
             continue
+        if not _provider_allowed(rule, m.model_id, m.provider):
+            continue
         if rule.include_patterns and not any(_matches_pattern(m.model_id, pat) for pat in rule.include_patterns):
             continue
-        if subfamilies_low:
-            if m.subfamily.lower() not in subfamilies_low:
-                continue
-            subfamily_rank = len(subfamilies_low) - subfamilies_low.index(m.subfamily.lower())
-        else:
-            subfamily_rank = 0
+        if lineage and not _matches_lineage(m, lineage):
+            continue
+        subfamily_rank = subfamily_ranks.get(m.subfamily.lower(), 0)
+        if locked_subfamily and not subfamily_rank:
+            continue
 
-        stat = _lookup_model_telemetry(telemetry, m.cli or rule_cli, m.model_id)
+        stat = _lookup_model_telemetry(telemetry, m.cli or rule_cli, m.model_id, slot=rule.slot)
         health_tier = 0 if _is_stat_degraded(stat) else 1
         reliability = (
             float(stat.reliability)
@@ -2801,8 +2923,8 @@ def rank_candidates(
         key: tuple[Any, ...] = (
             _provider_rank(m, rule, provider_priority),
             health_tier,
-            subfamily_rank,
             ver_tuple,
+            subfamily_rank,
             effort_rank,
             thinking_rank,
             fast_rank,
@@ -2855,6 +2977,7 @@ class ModelStack:
         self._run_cmd = run_cmd
         self._which = which
         self._catalog_file = catalog_file
+        self._canary_draws: dict[str, float] = {}
 
     def _config(self) -> dict[str, Any]:
         if self._explicit_config is not None:
@@ -2923,6 +3046,65 @@ class ModelStack:
         if cli in executors:
             return cli, executors[cli], rule
         return None
+
+    def _quota_bucket(
+        self,
+        cli: str,
+        model_id: str = "",
+        *,
+        slot_rule: SlotRule | None = None,
+        executor_meta: Mapping[str, Any] | None = None,
+        catalog: CatalogSnapshot | None = None,
+    ) -> str:
+        meta = executor_meta
+        if _normalize_cli_name(cli) == "omp" and model_id and not _provider_domain(model_id):
+            cat = catalog if catalog is not None else self.catalog()
+            if cat is not None:
+                providers = {
+                    model.provider for model in cat.models_for("omp")
+                    if model.model_id.lower() == model_id.lower() and model.provider
+                }
+                if len(providers) == 1:
+                    meta = {**(meta or {}), "provider": next(iter(providers))}
+        return resolve_quota_bucket(cli, model_id, slot_rule=slot_rule, executor_meta=meta)
+
+    def cursor_capabilities(
+        self,
+        unified_cursor: bool | None = None,
+        *,
+        catalog: CatalogSnapshot | None = None,
+    ) -> tuple[bool, bool]:
+        """Return the Cursor dialect and readonly capability used for slot selection."""
+        from . import adapt_hooks
+
+        configured_home = self._env.get("HFLOW_HOME")
+        caps = adapt_hooks.load_executor_caps(Path(configured_home) if configured_home else None)
+        entry = caps.get("cursor-agent")
+        if isinstance(entry, Mapping) and (
+            entry.get("verified", True) is True and entry.get("status") in (None, "", "verified", "confirmed")
+        ):
+            dialect = entry.get("dialect")
+            if dialect in ("legacy", "unified"):
+                unified = dialect == "unified"
+                if unified_cursor is None or unified_cursor == unified:
+                    readonly = entry.get("supports_readonly")
+                    return unified, readonly if isinstance(readonly, bool) else not unified
+        cursor = catalog.cli_entry("cursor-agent") if catalog is not None else None
+        unified = bool(cursor and cursor.unified) if unified_cursor is None else bool(unified_cursor)
+        return unified, not unified
+
+    def _select_canary(self, rule: SlotRule) -> bool:
+        if rule.canary_ratio <= 0.0:
+            return False
+        if rule.canary_ratio >= 1.0:
+            return True
+        attempt_id = self._env.get("HFLOW_ATTEMPT_ID")
+        if attempt_id:
+            digest = hashlib.sha256(f"{attempt_id}|{rule.slot}".encode()).digest()
+            return int.from_bytes(digest[:8], "big") / 2**64 < rule.canary_ratio
+        if rule.slot not in self._canary_draws:
+            self._canary_draws[rule.slot] = random.random()
+        return self._canary_draws[rule.slot] < rule.canary_ratio
 
     def catalog(self, *, refresh: bool = False) -> CatalogSnapshot | None:
         if refresh:
@@ -3006,7 +3188,9 @@ class ModelStack:
                 base = merged.get(name)
                 payload = dict(override)
                 payload.setdefault("slot", name)
-                if isinstance(payload.get("cli"), str):
+                if name == "grok":
+                    payload["cli"] = "grok"
+                elif isinstance(payload.get("cli"), str):
                     payload["cli"] = _normalize_cli_name(payload["cli"])
                 merged[name] = SlotRule.from_dict(payload, base=base)
         if not include_disabled:
@@ -3034,22 +3218,14 @@ class ModelStack:
         prefix, _, model = raw_spec.strip().partition(":")
         model = model.strip()
         cli = _normalize_cli_name(prefix)
-        if cli in DEFAULT_SLOT_RULES:
-            rule = DEFAULT_SLOT_RULES[cli]
-            cli = rule.cli
-            tier = rule.tier
-            quota = rule.quota_bucket
-            default_fam = rule.family
-        else:
-            tier = "mid"
-            quota = _CLI_DEFAULT_QUOTAS.get(cli, cli)
-            default_fam = _CLI_DEFAULT_FAMILIES.get(cli, "unknown")
+        executor = self.runner_executor(raw_spec)
+        cli, meta, rule = executor if executor is not None else (cli, {}, None)
+        tier = rule.tier if rule is not None else "mid"
+        default_fam = rule.family if rule is not None else str(meta.get("default_family") or "unknown")
 
         fam = detect_model_family(model)
         if fam == "unknown" and cli in ("codex", "claude", "agy"):
             fam = default_fam
-        if cli == "omp":
-            quota = _OMP_FAMILY_QUOTAS.get(fam, "omp")
         warning = ""
         score = 1.0
         if cli == "cursor-agent" and is_banned_cursor_model(model):
@@ -3065,7 +3241,7 @@ class ModelStack:
             model_id=model,
             effective_model=model,
             model_family=fam,
-            quota_bucket=quota,
+            quota_bucket=self._quota_bucket(cli, model, slot_rule=rule, executor_meta=meta),
             source="explicit",
             score=score,
             pinned=False,
@@ -3093,17 +3269,29 @@ class ModelStack:
         if canon not in all_rules:
             raise KeyError(f"Unknown model slot: {slot!r}")
         rule = all_rules[canon]
+        if rule.cli == "grok":
+            include_patterns = rule.include_patterns
+            if rule.policy == "track_latest":
+                include_patterns = DEFAULT_SLOT_RULES["grok"].include_patterns
+            rule = replace(rule, family="grok", lineage="", subfamilies=(), include_patterns=include_patterns)
 
         cfg = self._config()
         ms_cfg = self._ms_config(cfg)
         cat = self.catalog(refresh=refresh)
+        cli_entry = cat.cli_entry(rule.cli) if cat is not None else None
+        cli_models = cli_entry.models if cli_entry is not None else []
+        use_unified = bool(unified_cursor)
+        if rule.cli == "cursor-agent" and unified_cursor is None:
+            use_unified, _ = self.cursor_capabilities(catalog=cat)
 
-        if unified_cursor is not None:
-            use_unified = bool(unified_cursor)
-        elif cat is not None and (c_entry := cat.cli_entry("cursor-agent")) is not None:
-            use_unified = bool(c_entry.unified)
-        else:
-            use_unified = False
+        def quota_for(model_id: str) -> str:
+            return self._quota_bucket(rule.cli, model_id, slot_rule=rule, catalog=cat)
+
+        def provider_allowed(model_id: str) -> bool:
+            if not _has_provider_policy(rule):
+                return True
+            model = next((m for m in cli_models if m.model_id.lower() == model_id.lower()), None)
+            return _provider_allowed(rule, model_id, model.provider if model is not None else "")
 
         # Precedence 2: Legacy env vars (`HFLOW_CURSOR_*_JSON`, `HFLOW_AGY_MODEL`)
         if rule.cli == "cursor-agent":
@@ -3124,7 +3312,7 @@ class ModelStack:
                                 model_id=mid,
                                 effective_model=mid,
                                 model_family=fam if fam != "unknown" else rule.family,
-                                quota_bucket=rule.quota_bucket,
+                                quota_bucket=quota_for(mid),
                                 source="env",
                                 score=1.0,
                                 pinned=True,
@@ -3142,7 +3330,7 @@ class ModelStack:
                     model_id=agy_env,
                     effective_model=agy_env,
                     model_family=fam if fam != "unknown" else rule.family,
-                    quota_bucket=rule.quota_bucket,
+                    quota_bucket=quota_for(agy_env),
                     source="env",
                     score=1.0,
                     pinned=True,
@@ -3153,15 +3341,21 @@ class ModelStack:
         pins = ms_cfg.get("pins")
         raw_pin = (pins.get(canon) or pins.get(raw.lower())) if isinstance(pins, Mapping) else None
         pin_id = raw_pin.strip() if isinstance(raw_pin, str) else ""
+        policy = rule.effective_policy(pinned=bool(pin_id))
+        if policy == "pin":
+            pin_id = pin_id or rule.previous_stable or rule.fallback_model
+        elif rule.cli != "grok":
+            pin_id = ""
         if pin_id:
             if rule.cli == "grok" and is_disallowed_grok_model(pin_id):
                 pin_warning = f"Pinned model '{pin_id}' for '{canon}' is disallowed on Grok CLI"
+            elif not provider_allowed(pin_id):
+                pin_warning = f"Pinned model '{pin_id}' for '{canon}' is disallowed by provider policy"
             else:
-                cli_entry = cat.cli_entry(rule.cli) if cat is not None else None
                 can_validate = cli_entry is not None and cli_entry.ok and bool(cli_entry.models)
                 if not can_validate or _catalog_contains_model(cli_entry, pin_id):
                     matched_pin = next(
-                        (m for m in (cli_entry.models if cli_entry is not None else ()) if m.model_id.lower() == pin_id.lower()),
+                        (m for m in cli_models if m.model_id.lower() == pin_id.lower()),
                         None,
                     )
                     fam = (
@@ -3176,7 +3370,7 @@ class ModelStack:
                         model_id=pin_id,
                         effective_model=pin_id,
                         model_family=fam if fam != "unknown" else rule.family,
-                        quota_bucket=rule.quota_bucket,
+                        quota_bucket=quota_for(pin_id),
                         source="pin",
                         score=1.0,
                         pinned=True,
@@ -3191,7 +3385,7 @@ class ModelStack:
                         model_id=pin_id,
                         effective_model=pin_id,
                         model_family=fam if fam != "unknown" else rule.family,
-                        quota_bucket=rule.quota_bucket,
+                        quota_bucket=quota_for(pin_id),
                         source="pin",
                         score=0.0,
                         pinned=True,
@@ -3204,6 +3398,7 @@ class ModelStack:
                     f"Pinned model '{pin_id}' for '{canon}' is absent from {rule.cli} catalog; "
                     "falling back to adaptive selection"
                 )
+        policy = rule.effective_policy()
 
         # Precedence 4: Legacy `config.json` `cursor_models` / `cursor_unified_models`
         if rule.cli == "cursor-agent":
@@ -3215,7 +3410,6 @@ class ModelStack:
                     mid = legacy_val.strip()
                     fam = detect_model_family(mid)
                     warn = pin_warning
-                    cli_entry = cat.cli_entry(rule.cli) if cat is not None else None
                     if cli_entry is not None and cli_entry.ok and cli_entry.models and not _catalog_contains_model(cli_entry, mid):
                         miss_msg = f"Legacy config model '{mid}' for '{canon}' is absent from {rule.cli} catalog"
                         warn = f"{warn}; {miss_msg}" if warn else miss_msg
@@ -3226,17 +3420,16 @@ class ModelStack:
                         model_id=mid,
                         effective_model=mid,
                         model_family=fam if fam != "unknown" else rule.family,
-                        quota_bucket=rule.quota_bucket,
+                        quota_bucket=quota_for(mid),
                         source="legacy_config",
                         score=1.0,
                         pinned=True,
                         warning=warn,
                     )
 
-        # Precedence 5: `prefer_native` slots omit `--model` and track discovered native default
-        if rule.prefer_native and rule.cli != "grok":
-            cli_models = cat.models_for(rule.cli) if cat is not None else []
-            native_default = cat.default_model_for(rule.cli) if cat is not None else ""
+        # Precedence 5: Native slots omit `--model` and track the discovered default.
+        native_default = cat.default_model_for(rule.cli) if cat is not None and policy == "native" else ""
+        if policy == "native" and (native_default or not _has_provider_policy(rule)) and provider_allowed(native_default):
             native_entry = next(
                 (m for m in cli_models if native_default and m.model_id.lower() == native_default.lower()),
                 None,
@@ -3256,7 +3449,7 @@ class ModelStack:
                 fam = rule.family
             if fam == "unknown":
                 fam = rule.family
-            stat = _lookup_model_telemetry(telemetry, rule.cli, native_default) if native_default else None
+            stat = _lookup_model_telemetry(telemetry, rule.cli, native_default, slot=canon)
             score = round(stat.reliability, 2) if (stat is not None and stat.total >= 3) else DEFAULT_RELIABILITY_PRIOR
             warn = pin_warning
             if _is_stat_degraded(stat):
@@ -3269,7 +3462,7 @@ class ModelStack:
                 model_id="",
                 effective_model=native_default,
                 model_family=fam,
-                quota_bucket=rule.quota_bucket,
+                quota_bucket=quota_for(native_default),
                 source="native",
                 score=score,
                 pinned=False,
@@ -3292,66 +3485,95 @@ class ModelStack:
         )
 
         # Precedence 6: Live/cached catalog rule engine
-        if cat is not None:
-            cli_models = cat.models_for(rule.cli)
-            if cli_models:
-                ranked = rank_candidates(
-                    rule,
-                    cli_models,
-                    telemetry=telemetry,
-                    provider_priority=cli_prio,
-                    global_exclude_patterns=global_excludes,
-                )
-                if ranked:
-                    best_index = 0
-                    if unified_cursor_mid:
-                        # Unified Cursor sets xHigh at launch, so the base ID carries no effort suffix.
-                        best_provider_rank = ranked[0][0][0]
-                        best_index = next((
-                            i for i, (key, model) in enumerate(ranked)
-                            if key[1] and (not cli_prio or key[0] == best_provider_rank) and not model.fast
-                            and model.model_id.rsplit("/", 1)[-1].lower() == CURSOR_MID_UNIFIED_MODEL
-                        ), 0)
-                    best_key, best = ranked.pop(best_index)
-                    warn = pin_warning
-                    if best_key[1] == 0:
-                        deg_msg = f"All matching candidates for '{canon}' are empirically degraded"
-                        warn = f"{warn}; {deg_msg}" if warn else deg_msg
-                    fam = best.family if best.family != "unknown" else rule.family
-                    return ResolvedSlot(
-                        slot=canon,
-                        cli=rule.cli,
-                        tier=rule.tier,
-                        model_id=best.model_id,
-                        effective_model=best.model_id,
-                        model_family=fam,
-                        quota_bucket=rule.quota_bucket,
-                        source="catalog",
-                        score=float(best_key[7]),
-                        pinned=False,
-                        warning=warn,
-                        candidates_considered=len(ranked) + 1,
-                        runners_up=tuple(m.model_id for _, m in ranked[:3]),
-                    )
+        ranked = rank_candidates(
+            rule,
+            cli_models,
+            telemetry=telemetry,
+            provider_priority=cli_prio,
+            global_exclude_patterns=global_excludes,
+        ) if cli_models else []
+        canary_id = rule.canary_model.lower() if policy == "canary" else ""
+        source = "catalog"
+        best_index = 0
+        if ranked and policy == "canary":
+            canary_index = next((i for i, (_, model) in enumerate(ranked) if model.model_id.lower() == canary_id), None)
+            if canary_index is not None and ranked[canary_index][0][1] and self._select_canary(rule):
+                best_index, source = canary_index, "canary"
+            else:
+                if canary_index is not None:
+                    ranked.pop(canary_index)
+                stable_id = rule.previous_stable.lower()
+                best_index = next((
+                    i for i, (key, model) in enumerate(ranked) if key[1] and model.model_id.lower() == stable_id
+                ), 0)
+        elif ranked and unified_cursor_mid:
+            # Unified Cursor sets xHigh at launch, so the base ID carries no effort suffix.
+            top_key = ranked[0][0]
+            best_index = next((
+                i for i, (key, model) in enumerate(ranked)
+                if key[1] and (not cli_prio or key[0] == top_key[0]) and key[2] == top_key[2] and not model.fast
+                and model.model_id.rsplit("/", 1)[-1].lower() == CURSOR_MID_UNIFIED_MODEL
+            ), 0)
+        if ranked:
+            best_key, best = ranked.pop(best_index)
+            warn = pin_warning
+            if best_key[1] == 0:
+                deg_msg = f"All matching candidates for '{canon}' are empirically degraded"
+                warn = f"{warn}; {deg_msg}" if warn else deg_msg
+            fam = best.family if best.family != "unknown" else rule.family
+            return ResolvedSlot(
+                slot=canon,
+                cli=rule.cli,
+                tier=rule.tier,
+                model_id=best.model_id,
+                effective_model=best.model_id,
+                model_family=fam,
+                quota_bucket=quota_for(best.model_id),
+                source=source,
+                score=float(best_key[7]),
+                pinned=False,
+                warning=warn,
+                candidates_considered=len(ranked) + 1,
+                runners_up=tuple(m.model_id for _, m in ranked[:3]),
+            )
 
         # Precedence 7: Active same-family fallback (never resurrect retired dead names) -> Static fallback
         fb = rule.fallback_model or FALLBACK_SLOT_MODELS.get(canon, "")
-        if unified_cursor_mid:
+        unavailable_warning = ""
+        if unified_cursor_mid and (cli_entry is None or not (cli_entry.ok or cli_models)):
             fb = CURSOR_MID_UNIFIED_MODEL
+        elif (unified_cursor_mid or (rule.cli == "cursor-agent" and fb.lower() == CURSOR_MID_UNIFIED_MODEL)) and (
+            cli_entry is not None and (cli_entry.ok or cli_models) and not _catalog_contains_model(cli_entry, fb)
+        ):
+            unavailable_warning = f"No catalog model matches '{canon}' on Cursor"
+            fb = ""
         if rule.cli == "grok" and is_disallowed_grok_model(fb):
             fb = GROK_CLI_FALLBACK_MODEL
+        lineage = rule.lineage.strip().lower()
+        if fb and lineage and policy in ("track_family", "canary") and not _matches_lineage(
+            parse_model_attributes(rule.cli, fb), lineage,
+        ):
+            unavailable_warning = f"Fallback model '{fb}' does not match the lineage of '{canon}'"
+            fb = ""
+        if fb and not provider_allowed(fb):
+            unavailable_warning = f"Fallback model '{fb}' for '{canon}' is disallowed by provider policy"
+            fb = ""
+        if fb and fb.lower() == canary_id:
+            unavailable_warning = f"No stable model is available for '{canon}'"
+            fb = ""
 
-        cli_entry = cat.cli_entry(rule.cli) if cat is not None else None
         if (
             cli_entry is not None
             and cli_entry.ok
             and cli_entry.models
             and (not fb or not _catalog_contains_model(cli_entry, fb))
         ):
-            same_family_rule = replace(rule, include_patterns=(), subfamilies=())
+            same_family_rule = replace(rule, include_patterns=tuple(
+                pattern for pattern in rule.include_patterns if not _is_literal_or_version_locked_pattern(pattern)
+            ))
             relaxed = rank_candidates(
                 same_family_rule,
-                cli_entry.models,
+                (model for model in cli_models if model.model_id.lower() != canary_id),
                 telemetry=telemetry,
                 provider_priority=cli_prio,
                 global_exclude_patterns=global_excludes,
@@ -3375,7 +3597,7 @@ class ModelStack:
                     model_id=best.model_id,
                     effective_model=best.model_id,
                     model_family=fam,
-                    quota_bucket=rule.quota_bucket,
+                    quota_bucket=quota_for(best.model_id),
                     source="catalog_fallback",
                     score=float(best_key[7]),
                     pinned=False,
@@ -3394,11 +3616,11 @@ class ModelStack:
             model_id=fb,
             effective_model=fb,
             model_family=fam,
-            quota_bucket=rule.quota_bucket,
-            source="fallback",
+            quota_bucket=quota_for(fb),
+            source="unavailable" if unavailable_warning else "fallback",
             score=0.0,
             pinned=False,
-            warning=pin_warning,
+            warning="; ".join(filter(None, (pin_warning, unavailable_warning))),
             candidates_considered=0,
         )
 
@@ -3424,15 +3646,11 @@ class ModelStack:
                 slot_names = [name for name, rule in all_rules.items() if rule.tier.lower() == tier_low]
             if tier_low == "audit":
                 cat = self.catalog(refresh=False)
-                is_unified = (
-                    bool(unified_cursor)
-                    if unified_cursor is not None
-                    else bool(cat and (ce := cat.cli_entry("cursor-agent")) and ce.unified)
-                )
+                unified_cursor, cursor_readonly = self.cursor_capabilities(unified_cursor, catalog=cat)
                 slot_names = [
                     s
                     for s in slot_names
-                    if all_rules[s].readonly_capable and not (is_unified and all_rules[s].cli == "cursor-agent")
+                    if all_rules[s].readonly_capable and (all_rules[s].cli != "cursor-agent" or cursor_readonly)
                 ]
         else:
             slot_names = list(all_rules.keys())
@@ -4224,8 +4442,11 @@ def diagnose_stack(
                     }
                 )
         target_id = r.effective_model or r.model_id
-        stat = _lookup_model_telemetry(telemetry, r.cli, target_id) if target_id else None
-        if _is_stat_degraded(stat) or (telemetry and _is_stat_degraded(telemetry.get(r.slot))):
+        stat = _lookup_model_telemetry(telemetry, r.cli, target_id, slot=r.slot)
+        if stat is None and telemetry and (legacy := telemetry.get(r.slot)) is not None:
+            if legacy.model_id == target_id and _normalize_cli_name(legacy.cli) == r.cli:
+                stat = legacy
+        if _is_stat_degraded(stat):
             degraded_slots.append(r.slot)
 
     degraded_models = sorted(
@@ -4295,9 +4516,7 @@ def format_slots_table(
     rows: list[list[str]] = []
     for s in slots:
         display_model = s.effective_model or s.model_id or "(native)"
-        stat = _lookup_model_telemetry(telemetry, s.cli, s.effective_model or s.model_id)
-        if stat is None and telemetry:
-            stat = telemetry.get(s.slot)
+        stat = _lookup_model_telemetry(telemetry, s.cli, s.effective_model or s.model_id, slot=s.slot)
         if stat is not None and stat.total > 0:
             rel_txt = f"{stat.reliability:.2f} (n={stat.total})"
             if _is_stat_degraded(stat):
@@ -4467,6 +4686,7 @@ __all__ = [
     "pin_slot",
     "rank_candidates",
     "refresh_catalog",
+    "resolve_quota_bucket",
     "save_catalog",
     "strip_ansi_and_invisibles",
     "supported_clis",
