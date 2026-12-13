@@ -23,7 +23,7 @@ import time
 if not __package__:  # Support invoking the legacy driver as a script.
     sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from hflow import contracts, model_stack
-from .workspace_hydration import hydrate_workspace, resolve_hydration_policy
+from hflow.workspace_hydration import hydrate_workspace, resolve_hydration_policy
 
 
 def _default_extra_path() -> list[str]:

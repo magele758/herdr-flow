@@ -268,6 +268,7 @@ def _matches_include(parts: tuple[str, ...], pattern: tuple[str, ...]) -> bool:
 def _scan_candidates(root: Path, policy: HydrationPolicy) -> dict[str, tuple[Path, str, bool]]:
     includes = tuple(Path(pattern).parts for pattern in policy.extra_includes if pattern)
     candidates: dict[str, tuple[Path, str, bool]] = {}
+    root_has_manifest = False
     pending = [(root, 0)]
     while pending:
         directory, depth = pending.pop()
@@ -280,6 +281,8 @@ def _scan_candidates(root: Path, policy: HydrationPolicy) -> dict[str, tuple[Pat
             continue
         has_package = "package.json" in entries
         has_manifest = not _PACKAGE_MANIFESTS.isdisjoint(entries)
+        if depth == 0:
+            root_has_manifest = has_manifest
         for name, entry in entries.items():
             path = Path(entry.path)
             relative = path.relative_to(root)
@@ -299,7 +302,7 @@ def _scan_candidates(root: Path, policy: HydrationPolicy) -> dict[str, tuple[Pat
                 continue
             if policy.include_deps and is_dir and name == "node_modules" and (depth == 0 or has_package):
                 category = "dep"
-            elif policy.include_build_artifacts and (depth == 0 or has_manifest) and (
+            elif policy.include_build_artifacts and (depth == 0 or has_manifest or (depth == 1 and root_has_manifest)) and (
                 (is_dir and name in _ARTIFACT_DIRS) or (is_file and name.endswith(".tsbuildinfo"))
             ):
                 category = "artifact"

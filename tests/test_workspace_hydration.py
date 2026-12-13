@@ -196,6 +196,16 @@ class WorkspaceHydrationTests(unittest.TestCase):
             self.assertEqual(len(matching), 1)
             self.assertEqual(matching[0].kwargs["env"]["GIT_OPTIONAL_LOCKS"], "0")
 
+    def test_single_package_repo_discovers_depth1_build_output_without_nested_manifest(self) -> None:
+        self.init_repo("node_modules/\nweb/dist/\n", {"package.json": "{}\n", "web/index.html": "<html/>"})
+        self.write("node_modules/pkg/index.js", "module.exports = 1;")
+        self.write("web/dist/app.js", "console.log('built');")
+        candidates = discover_hydratable_paths(self.repo, self.repo, HydrationPolicy())
+        self.assertEqual(
+            {rel_path: category for _, rel_path, category in candidates},
+            {"node_modules": "dep", "web/dist": "artifact"},
+        )
+
     def test_custom_includes_still_require_gitignore_and_respect_excludes(self) -> None:
         self.init_repo("/cache*/\nweb/dist/*\n/extras/*\n!/extras/use.bin\n", {"web/tsconfig.json": "{}"})
         self.write("cache-build/use.bin", "ignored")
