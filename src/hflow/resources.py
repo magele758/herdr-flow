@@ -511,12 +511,14 @@ class ResourceManager:
         auto_adapt: bool = False,
         model_stack_instance: model_stack.ModelStack | None = None,
         unified_cursor_override: bool | None = None,
+        cursor_supports_effort_override: bool | None = None,
     ):
         self.ledger = ledger
         self.health_ttl_secs = health_ttl_secs
         self.auto_adapt = auto_adapt
         self._model_stack = model_stack_instance if model_stack_instance is not None else model_stack.ModelStack()
         self._unified_cursor_override = unified_cursor_override
+        self._cursor_supports_effort_override = cursor_supports_effort_override
 
     def _is_unified_cursor(self, binary: str) -> bool:
         if self._unified_cursor_override is not None:
@@ -1217,8 +1219,13 @@ class ResourceManager:
                 ]
         options = [*options, *meta["extra_args"]]
         if unified_cursor:
+            effective_supports_effort = (
+                supports_effort
+                if supports_effort is not None
+                else self._cursor_supports_effort_override
+            )
             options.extend(v1_driver.cursor_agent_reasoning_effort_args(
-                profile.binary, profile.model_id, options, supported=supports_effort,
+                profile.binary, profile.model_id, options, supported=effective_supports_effort,
             ))
         if allow_effort:
             options.extend(v1_driver.manifest_effort_args(

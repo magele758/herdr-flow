@@ -251,6 +251,11 @@ class ExecutorManifestTests(unittest.TestCase):
                 self.assert_invalid({"cli": "custom", "help_argv": argv}, "help_argv")
         self.assert_invalid({"cli": "custom", "version_argv": ["--help"]}, "version_argv")
         self.assert_invalid({"cli": "custom", "help_argv": ["--version"]}, "help_argv")
+        # Exact whitespace and case matching required (no trailing spaces or wrong case)
+        for argv in (["--help "], [" --help"], ["--HELP"], ["--VERSION"], ["-H"]):
+            with self.subTest(exact_argv=argv):
+                self.assert_invalid({"cli": "custom", "version_argv": argv}, "version_argv")
+                self.assert_invalid({"cli": "custom", "help_argv": argv}, "help_argv")
 
     def test_writable_roots_reject_host_directories_absolute_paths_and_escape(self) -> None:
         host_dirs = (".codex", ".grok", ".cursor", ".claude", ".gemini", ".omp")

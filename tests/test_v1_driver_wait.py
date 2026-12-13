@@ -1582,6 +1582,28 @@ class ManifestDriverWiringTests(unittest.TestCase):
             self.assertIn("codex", stats)
             self.assertEqual(stats["codex"].total, 1)
 
+    def test_v1_driver_standalone_script_mode_initializes_ledger(self) -> None:
+        import sys
+
+        with tempfile.TemporaryDirectory() as td:
+            hflow_home = Path(td) / "script-hflow-home"
+            script_path = Path(v1_driver.__file__).resolve()
+            code = (
+                "import importlib.util, os\n"
+                f"spec = importlib.util.spec_from_file_location('v1_driver_standalone', {str(script_path)!r})\n"
+                "mod = importlib.util.module_from_spec(spec)\n"
+                "spec.loader.exec_module(mod)\n"
+                "assert not mod.__package__\n"
+                "mod._record_v1_telemetry('codex', ok=True, outcome='done', duration_secs=1.0, scope_id='b1')\n"
+            )
+            env = {**os.environ, "HFLOW_HOME": str(hflow_home), "PYTHONDONTWRITEBYTECODE": "1"}
+            proc = subprocess.run(
+                [sys.executable, "-c", code],
+                env=env, stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=15, check=False,
+            )
+            self.assertEqual(proc.returncode, 0, proc.stderr)
+            self.assertTrue((hflow_home / "ledger.db").is_file())
+
 
 if __name__ == "__main__":
     unittest.main()

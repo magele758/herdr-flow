@@ -1619,6 +1619,8 @@ def _probe_single_cli_installed_body(
     advertised = set(resources._HELP_FLAGS.findall(help_text))
     unified_cursor = binary == "cursor-agent" and ("--always-approve" in advertised and "--permission-mode" in advertised)
     meta["unified_cursor"] = unified_cursor
+    if binary == "cursor-agent":
+        meta["supports_reasoning_effort"] = "--reasoning-effort" in advertised
 
     # Best-effort version probe
     try:
@@ -2428,11 +2430,15 @@ def _iter_json_values(text: str) -> list[Any]:
 
 
 def _flatten_json_dicts(value: Any, out: list[dict[str, Any]]) -> None:
-    if isinstance(value, dict):
-        out.append(value)
-    elif isinstance(value, list):
-        for item in value:
-            _flatten_json_dicts(item, out)
+    stack: list[Any] = [value]
+    while stack:
+        current = stack.pop()
+        if isinstance(current, dict):
+            out.append(current)
+        elif isinstance(current, list):
+            for item in reversed(current):
+                if isinstance(item, (dict, list)):
+                    stack.append(item)
 
 
 def _iter_json_objects(text: str) -> list[dict[str, Any]]:
@@ -2453,21 +2459,28 @@ def _json_error_value_nonempty(value: Any) -> bool:
 
 
 def _json_value_is_error(value: Any) -> bool:
-    if isinstance(value, dict):
-        return _json_object_is_error(value)
-    if isinstance(value, (list, tuple)):
-        return any(_json_value_is_error(item) for item in value)
+    stack: list[Any] = [value]
+    while stack:
+        current = stack.pop()
+        if isinstance(current, dict):
+            if current.get("is_error") is True:
+                return True
+            if str(current.get("type") or "").strip().lower() == "error":
+                return True
+            if _json_error_value_nonempty(current.get("error")):
+                return True
+            for nested in current.values():
+                if isinstance(nested, (dict, list, tuple)):
+                    stack.append(nested)
+        elif isinstance(current, (list, tuple)):
+            for item in current:
+                if isinstance(item, (dict, list, tuple)):
+                    stack.append(item)
     return False
 
 
 def _json_object_is_error(event: dict[str, Any]) -> bool:
-    if event.get("is_error") is True:
-        return True
-    if str(event.get("type") or "").strip().lower() == "error":
-        return True
-    if _json_error_value_nonempty(event.get("error")):
-        return True
-    return any(_json_value_is_error(nested) for nested in event.values())
+    return _json_value_is_error(event)
 
 
 def _json_stream_has_error(text: str) -> bool:
@@ -2916,7 +2929,17 @@ def _run_live_smoke(
         )
 
     runner_id = resources._runner_id(selected)
-    base_bin = v1_driver.RUNNERS.get(runner_id.split(":", 1)[0], {}).get("bin", runner_id.split(":", 1)[0])
+    base_slot = runner_id.split(":", 1)[0]
+    base_bin = v1_driver.RUNNERS.get(base_slot, {}).get("bin", base_slot)
+    if model_stack is not None:
+        stack_cls_probe = getattr(model_stack, "ModelStack", None)
+        if callable(stack_cls_probe):
+            try:
+                ex = stack_cls_probe().runner_executor(runner_id)
+                if ex is not None and ex[0] in cli_metas:
+                    base_bin = ex[0]
+            except Exception:
+                pass
     if not cli_metas.get(base_bin, {}).get("installed"):
         return _annotate_live_smoke_result(
             CheckResult(
@@ -2948,10 +2971,16 @@ def _run_live_smoke(
             if cursor_meta is not None and "unified_cursor" in cursor_meta
             else None
         )
+        effort_override = (
+            bool(cursor_meta.get("supports_reasoning_effort"))
+            if cursor_meta is not None and "supports_reasoning_effort" in cursor_meta
+            else None
+        )
         rm = ResourceManager(
             tmp_ledger,
             model_stack_instance=stack_inst,
             unified_cursor_override=unified_override,
+            cursor_supports_effort_override=effort_override,
         )
         profile = rm._profile(runner_id)
         if profile is None:
@@ -3089,7 +3118,7 @@ def _run_live_smoke(
         out = _combined_text(proc)
         dur = int((time.monotonic() - started) * 1000)
         assistant_text, parsed_ok = extract_assistant_smoke_text(
-            stdout, stderr, cli=profile.binary, prompt=prompt,
+            stdout, stderr, cli=canonical_cli or profile.binary, prompt=prompt,
         )
         raw_norm = _normalize_smoke_text(out)
         nonce_in_assistant = _assistant_matches_nonce(assistant_text, nonce)
@@ -3229,6 +3258,30 @@ def run_l2_probes(
     cli_checks: dict[str, CheckResult] = {}
     cli_metas: dict[str, dict[str, Any]] = {}
 
+    configured_bins: dict[str, str] = {}
+    if model_stack is not None:
+        stack_cls_l2 = getattr(model_stack, "ModelStack", None)
+        if callable(stack_cls_l2):
+            try:
+                for cli_key, meta_cfg in (stack_cls_l2().executors() or {}).items():
+                    cfg_bin = str((meta_cfg or {}).get("bin") or "").strip()
+                    if cfg_bin and cfg_bin != cli_key:
+                        configured_bins[cli_key] = cfg_bin
+            except Exception:
+                pass
+
+    def _find_cli_binary(binary: str) -> str | None:
+        cfg_bin = configured_bins.get(binary)
+        if cfg_bin:
+            found_cfg = _find_binary(cfg_bin, which_fn, is_custom_which=is_custom_which)
+            if found_cfg:
+                return found_cfg
+            if not is_custom_which:
+                p = Path(cfg_bin).expanduser()
+                if p.is_file() and os.access(p, os.X_OK):
+                    return str(p)
+        return _find_binary(binary, which_fn, is_custom_which=is_custom_which)
+
     with concurrent.futures.ThreadPoolExecutor(max_workers=8) as pool:
         hc_fut = pool.submit(
             _probe_hc,
@@ -3246,7 +3299,7 @@ def run_l2_probes(
             pool.submit(
                 _probe_single_cli,
                 binary,
-                _find_binary(binary, which_fn, is_custom_which=is_custom_which),
+                _find_cli_binary(binary),
                 required=(binary in require_binaries),
                 run_cmd=run_fn,
                 sandbox_mode=mode,
@@ -3336,13 +3389,18 @@ def run_l2_probes(
 
     # Live model catalog sanity (once per listable CLI)
     discovered_catalog_box: dict[str, Any] = {}
+    discovery_which = (
+        (lambda name: _find_cli_binary(name) if name in configured_bins else which_fn(name))
+        if configured_bins
+        else which_fn
+    )
     if model_stack is not None:
         results.extend(
             _probe_models_with_stack(
                 cli_metas,
                 ledger=ledger,
                 record_incidents_flag=record_incidents,
-                which_fn=which_fn,
+                which_fn=discovery_which,
                 run_cmd=run_fn,
                 sandbox_mode=mode,
                 discovered_catalog_out=discovered_catalog_box,

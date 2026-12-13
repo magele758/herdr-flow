@@ -23,11 +23,11 @@ _FORBIDDEN_UPDATE_WORDS = frozenset({
 
 # L2 version/help probes must stay read-only. Local hot-overrides cannot inject write commands.
 _SAFE_L2_PROBE_TOKENS = frozenset({
-    "--version", "-v", "version",
+    "--version", "-V", "-v", "version",
     "--help", "-h", "help",
     "exec", "models",
 })
-_VERSION_PROBE_MARKERS = frozenset({"--version", "-v", "version"})
+_VERSION_PROBE_MARKERS = frozenset({"--version", "-V", "-v", "version"})
 _HELP_PROBE_MARKERS = frozenset({"--help", "-h", "help"})
 _SAFE_HELP_SUBCOMMANDS = frozenset({"exec", "models"})
 _UNSAFE_PROBE_TOKEN_CHARS = frozenset("/\\;|&$`\n\r><")
@@ -577,14 +577,13 @@ def _check_update_tokens(tokens: Sequence[str], field: str, errors: list[str]) -
 
 
 def _is_safe_l2_probe_token(token: str) -> bool:
-    raw = str(token or "").strip()
-    if not raw or "\x00" in raw:
+    if not isinstance(token, str) or not token or token != token.strip() or "\x00" in token:
         return False
-    if "=" in raw:
+    if "=" in token:
         return False
-    if any(ch in raw for ch in _UNSAFE_PROBE_TOKEN_CHARS):
+    if any(ch in token for ch in _UNSAFE_PROBE_TOKEN_CHARS):
         return False
-    return raw.lower() in _SAFE_L2_PROBE_TOKENS
+    return token in _SAFE_L2_PROBE_TOKENS
 
 
 def _check_safe_probe_argv(tokens: Sequence[str], field: str, errors: list[str]) -> None:
@@ -595,10 +594,10 @@ def _check_safe_probe_argv(tokens: Sequence[str], field: str, errors: list[str])
     for token in tokens:
         if not _is_safe_l2_probe_token(token):
             errors.append(
-                f"Unsafe probe token {token!r} in {field}; only read-only version/help tokens are allowed"
+                f"Unsafe probe token {token!r} in {field}; only exact read-only version/help tokens are allowed"
             )
             continue
-        names.append(str(token).strip().lower())
+        names.append(token)
     if len(names) != len(tokens):
         return
     if field == "version_argv":

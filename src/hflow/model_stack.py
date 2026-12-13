@@ -2265,7 +2265,8 @@ def discover_claude_config(
             models.append(_parse_configured_model(mid, "config"))
 
     for alias in CLAUDE_ROLLING_ALIASES:
-        models.append(_parse_configured_model(alias, "alias"))
+        explicitly_bound = alias in alias_targets or bool(default_proxy_family)
+        models.append(_parse_configured_model(alias, "config_alias" if explicitly_bound else "alias"))
 
     for hint_mid in session_hints:
         if hint_mid.lower() in alias_resolved_meta:
@@ -3285,8 +3286,12 @@ class ModelStack:
                 match = _find_catalog_model(cli_models, alias)
             configured_models, _ = discover_claude_config(env=self._env, include_history=False)
             live_match = _find_catalog_model(configured_models, alias)
-            if live_match is not None and live_match.family not in ("", "unknown", "claude"):
-                # Live local proxy settings always beat a stale cached alias family.
+            live_explicit = live_match is not None and (
+                live_match.source in ("config", "config_alias")
+                or live_match.family not in ("", "unknown", "claude")
+            )
+            if live_explicit:
+                # Any live explicit local alias/proxy binding always beats stale cached catalog metadata.
                 match = live_match
             elif match is None or match.family in ("", "unknown"):
                 match = live_match
@@ -3699,7 +3704,6 @@ class ModelStack:
             and cli_entry is not None
             and cli_entry.ok
             and not cli_entry.snapshot_unconfirmed
-            and cli_entry.models
             and not _catalog_contains_model(cli_entry, fb)
         ):
             unavailable_warning = f"Fallback model '{fb}' is absent from confirmed {rule.cli} catalog"

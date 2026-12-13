@@ -2240,7 +2240,25 @@ class TestCatalogDrift(ModelStackBaseTestCase):
                 chosen = qa_closeout.select_audit_runner("codex", ["claude:sonnet", "grok"], config={})
                 self.assertEqual(chosen, "grok")
 
-            # F06: Confirmed OMP catalog with only denied providers rejects static unconfirmed fallback
+            # Live explicit re-binding of sonnet back to a Claude model also overrides a stale openai catalog
+            (claude_dir / "settings.json").write_text(json.dumps({
+                "env": {
+                    "ANTHROPIC_DEFAULT_SONNET_MODEL": "claude-sonnet-4-6",
+                }
+            }), encoding="utf-8")
+            stale_openai_cat = ms.CatalogSnapshot(
+                clis={
+                    "claude": ms.CliCatalogEntry(
+                        binary="claude",
+                        ok=True,
+                        models=[ms.DiscoveredModel(cli="claude", model_id="sonnet", family="openai", source="cache")],
+                    ),
+                }
+            )
+            rebound_stack = ms.ModelStack(catalog=stale_openai_cat, config={}, env=env)
+            self.assertEqual(rebound_stack.resolve_slot("claude:sonnet", refresh=False).model_family, "claude")
+
+            # F06: Confirmed OMP catalog (even when all models are filtered by disabled_models) rejects unconfirmed static fallback
             omp_catalog = ms.CatalogSnapshot(
                 clis={
                     "omp": ms.CliCatalogEntry(
@@ -2255,6 +2273,7 @@ class TestCatalogDrift(ModelStackBaseTestCase):
                 }
             )
             omp_cfg = {
+                "executors": {"omp": {"disabled_models": ["blocked/glm-5"]}},
                 "model_stack": {
                     "slots": {
                         "omp-custom": {
@@ -2264,7 +2283,7 @@ class TestCatalogDrift(ModelStackBaseTestCase):
                             "fallback_model": "allowed/nonexistent-glm",
                         }
                     }
-                }
+                },
             }
             omp_stack = ms.ModelStack(catalog=omp_catalog, config=omp_cfg, env=env)
             omp_res = omp_stack.resolve_slot("omp-custom", refresh=False)

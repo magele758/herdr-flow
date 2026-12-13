@@ -1341,6 +1341,23 @@ class L2ProbesAndL3EvolutionTests(unittest.TestCase):
         self.assertFalse(ok)
         self.assertEqual(text, "")
 
+        # 400-level deep nested JSON must not raise RecursionError
+        deep: dict[str, Any] = {"leaf": "ok"}
+        for _ in range(400):
+            deep = {"nested": deep}
+        deep_payload = json.dumps([deep, {"type": "result", "result": nonce}])
+        deep_text, deep_ok = selftest.extract_assistant_smoke_text(deep_payload, "", cli="claude")
+        self.assertTrue(deep_ok)
+        self.assertEqual(deep_text, nonce)
+        deep_err: dict[str, Any] = {"type": "error", "error": "deep-boom"}
+        for _ in range(400):
+            deep_err = {"nested": deep_err}
+        err_text, err_ok = selftest.extract_assistant_smoke_text(
+            json.dumps([deep_err, {"type": "result", "result": nonce}]), "", cli="claude",
+        )
+        self.assertFalse(err_ok)
+        self.assertEqual(err_text, "")
+
     def test_live_smoke_uses_discovered_catalog_and_canonical_cli_and_no_raw_cursor_preprobe(self) -> None:
         from hflow import model_stack as ms, v1_driver
 
@@ -1383,11 +1400,14 @@ class L2ProbesAndL3EvolutionTests(unittest.TestCase):
                     "installed": True,
                     "path": "/fake/bin/cursor-agent",
                     "healthy": True,
-                    "unified_cursor": False,
+                    "unified_cursor": True,
+                    "supports_reasoning_effort": True,
                 }
             }
             with mock.patch.object(Path, "home", return_value=fake_home), mock.patch.object(
                 v1_driver, "cursor_agent_is_unified", side_effect=AssertionError("raw host cursor --help must not run")
+            ), mock.patch.object(
+                v1_driver, "cursor_agent_supports_reasoning_effort", side_effect=AssertionError("raw host effort --help must not run")
             ):
                 chk = selftest._run_live_smoke(
                     cli_metas,
@@ -1399,6 +1419,38 @@ class L2ProbesAndL3EvolutionTests(unittest.TestCase):
                     custom_run_cmd=True,
                 )
             self.assertEqual(chk.status, "PASS", chk.summary + " " + chk.detail)
+
+            # Configured Codex wrapper binary uses canonical 'codex-jsonl' parser (not plain-text fallback)
+            cfg_path = Path(tmp) / "hflow-wrap" / "config.json"
+            cfg_path.parent.mkdir(parents=True)
+            cfg_path.write_text(json.dumps({"executors": {"codex": {"bin": "/opt/custom/my-codex"}}}), encoding="utf-8")
+
+            def codex_wrap_run(cmd, **_kw):
+                nonce = next((p.split(":")[-1].strip() for p in cmd if "HFLOW_SMOKE_" in str(p)), "")
+                ev = {"type": "item.completed", "item": {"type": "agent_message", "text": nonce}}
+                return _proc(json.dumps(ev) + "\n")
+
+            wrap_metas = {
+                "codex": {
+                    "binary": "codex",
+                    "installed": True,
+                    "path": "/opt/custom/my-codex",
+                    "healthy": True,
+                }
+            }
+            with mock.patch.dict(os.environ, {"HFLOW_HOME": str(cfg_path.parent)}, clear=False), mock.patch.object(
+                Path, "home", return_value=fake_home
+            ):
+                chk_codex = selftest._run_live_smoke(
+                    wrap_metas,
+                    smoke_runner="codex",
+                    ledger=Ledger(db_path=Path(tmp) / "ledger2.db"),
+                    record_incidents_flag=False,
+                    run_cmd=codex_wrap_run,
+                    sandbox_mode="shadow",
+                    custom_run_cmd=True,
+                )
+            self.assertEqual(chk_codex.status, "PASS", chk_codex.summary + " " + chk_codex.detail)
 
 
 class IncidentFixtureReplayTests(unittest.TestCase):
