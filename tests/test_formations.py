@@ -2176,6 +2176,9 @@ class AdaptHookWiringTests(unittest.TestCase):
             }
         )
         (hflow_home / "config.json").write_text(json.dumps({
+            "executors": {
+                "omp": {"supports_readonly": True},
+            },
             "model_stack": {
                 "slots": {
                     "omp": {
@@ -2244,6 +2247,250 @@ class AdaptHookWiringTests(unittest.TestCase):
             incidents = [inc for inc in self.ledger.list_incidents() if inc["runner_id"] == "omp"]
             self.assertTrue(incidents)
             self.assertTrue(all(inc["model_id"] == "canary-gateway/glm-5" for inc in incidents))
+
+    def test_v3_cleanup_race_and_headless_audit_preserve_canary_telemetry_and_bucket(self) -> None:
+        from hflow import model_stack, resources as resources_mod
+
+        hflow_home = self.root / "canary-v3-home"
+        hflow_home.mkdir()
+        catalog = model_stack.CatalogSnapshot(
+            clis={
+                "omp": model_stack.CliCatalogEntry(
+                    binary="omp",
+                    ok=True,
+                    models=[
+                        model_stack.DiscoveredModel(
+                            cli="omp", model_id="stable-gateway/glm-5",
+                            provider="stable-gateway", family="glm", source="omp",
+                        ),
+                        model_stack.DiscoveredModel(
+                            cli="omp", model_id="canary-gateway/glm-5",
+                            provider="canary-gateway", family="glm", source="omp",
+                        ),
+                    ],
+                ),
+            }
+        )
+        (hflow_home / "config.json").write_text(json.dumps({
+            "executors": {
+                "omp": {"supports_readonly": True},
+            },
+            "model_stack": {
+                "slots": {
+                    "omp": {
+                        "family": "glm",
+                        "include_patterns": [],
+                        "policy": "canary",
+                        "previous_stable": "stable-gateway/glm-5",
+                        "canary_model": "canary-gateway/glm-5",
+                        "canary_ratio": 0.5,
+                    }
+                }
+            }
+        }), encoding="utf-8")
+
+        canary_meta = {
+            "cli": "omp",
+            "binary": "omp",
+            "model_id": "canary-gateway/glm-5",
+            "model_family": "glm",
+            "policy": "canary",
+            "dialect": "omp",
+            "quota_bucket": "omp:canary-gateway",
+        }
+
+        class CanaryQuotaExecutor(FakeExecutor):
+            def __init__(self, root: Path, ledger: Ledger) -> None:
+                super().__init__(root, ledger)
+                self.available_runners = ["omp", "omp:stable-gateway/glm-5", "codex", "claude"]
+                self.cleaned_handles: list[dict] = []
+
+            def spawn_worker(self, task: WorkerTask) -> dict:
+                handle = super().spawn_worker(task)
+                if task.runner == "omp":
+                    handle["telemetry_meta"] = dict(canary_meta)
+                elif task.runner == "omp:stable-gateway/glm-5":
+                    handle["telemetry_meta"] = {
+                        "cli": "omp", "binary": "omp", "model_id": "stable-gateway/glm-5",
+                        "model_family": "glm", "policy": "explicit", "dialect": "omp",
+                        "quota_bucket": "omp:stable-gateway",
+                    }
+                return handle
+
+            def wait_worker(self, handle: dict) -> dict:
+                task = handle["task"]
+                if task.runner == "omp":
+                    return {"ok": False, "status": "QUOTA_EXHAUSTED", "error": "Usage limit reached"}
+                return super().wait_worker(handle)
+
+            def cleanup_worker(self, handle: dict, *, prune_empty_worktree: bool = False) -> dict:
+                self.cleaned_handles.append(handle)
+                return {"ok": True}
+
+        with patch.dict(os.environ, {"HFLOW_HOME": str(hflow_home), "HFLOW_DISABLE_ADAPT_HOOKS": "1"}, clear=False):
+            model_stack.save_catalog(catalog)
+
+            # 1) _run_worker cleans up handle BEFORE _complete + failover; canary attribution must survive.
+            exec_cleanup = CanaryQuotaExecutor(self.root, self.ledger)
+            spec = self.spec(
+                "solo",
+                runners=["omp", "omp:stable-gateway/glm-5", "codex"],
+                qa_policy=QaPolicy(skip_audit=True, enable_quota_failover=True, max_quota_failovers=2),
+            )
+            orch = self.orchestrator(spec, executor=exec_cleanup)
+            orch.no_viz = True
+            orch.mode = "solo"
+            record = self.ledger.create_run(spec, base_sha=self.base, resolved_mode="solo")
+            orch.run_id = record["run_id"]
+            orch.base_sha = self.base
+            orch._profiles["omp"] = RunnerProfile(
+                id="omp", tier="low", adapter="omp", binary="omp",
+                model_id="stable-gateway/glm-5", model_family="glm",
+                quota_bucket="omp:stable-gateway",
+            )
+            orch._profiles["omp:stable-gateway/glm-5"] = RunnerProfile(
+                id="omp:stable-gateway/glm-5", tier="low", adapter="omp", binary="omp",
+                model_id="stable-gateway/glm-5", model_family="glm",
+                quota_bucket="omp:stable-gateway",
+            )
+            orch._profiles["codex"] = RunnerProfile(
+                id="codex", tier="high", adapter="codex", binary="codex",
+                model_id="gpt-5.4", model_family="openai", quota_bucket="openai",
+            )
+            first = orch._prepare("shard", "omp", mode="solo", base_sha=self.base, work_dir=str(self.repo))
+            with patch("hflow.model_stack.random.random", side_effect=AssertionError("must not resample canary")):
+                final = orch._run_worker_with_failover(
+                    first, pool=["omp", "omp:stable-gateway/glm-5", "codex"], mode="solo",
+                )
+            self.assertTrue(exec_cleanup.cleaned_handles)
+            self.assertEqual(final.task.runner, "omp:stable-gateway/glm-5")
+            self.assertIn("omp:canary-gateway", orch._exhausted_buckets)
+            self.assertNotIn("omp:stable-gateway", orch._exhausted_buckets)
+            finished_events = self.ledger.list_events(orch.run_id, event_types=["job.finished"])
+            omp_finished = [e for e in finished_events if e.payload.get("runner") == "omp"]
+            self.assertEqual(omp_finished[-1].payload.get("requested_model"), "canary-gateway/glm-5")
+            slot_stats = self.ledger.summarize_runner_telemetry(group_by="slot_model")
+            self.assertIn("omp|omp:canary-gateway/glm-5", slot_stats)
+            self.assertNotIn("omp|omp:stable-gateway/glm-5", slot_stats)
+            omp_incidents = [inc for inc in self.ledger.list_incidents() if inc["runner_id"] == "omp"]
+            self.assertTrue(omp_incidents)
+            self.assertTrue(all(inc["model_id"] == "canary-gateway/glm-5" for inc in omp_incidents))
+
+            # 2) Race callback forwards failed_bucket so healthy same-tier stable beats cross-tier codex.
+            race_ledger = Ledger(self.root / "race-canary.db")
+            race_exec = CanaryQuotaExecutor(self.root, race_ledger)
+            race_spec = self.spec(
+                "race",
+                runners=["omp", "claude", "omp:stable-gateway/glm-5", "codex"],
+                hypotheses=["h1", "h2"],
+                allow_same_family_race=True,
+                qa_policy=QaPolicy(skip_audit=True, enable_quota_failover=True, max_quota_failovers=2),
+            )
+            race_orch = self.orchestrator(race_spec, executor=race_exec, ledger=race_ledger)
+            race_orch.no_viz = True
+            race_orch._profiles["omp"] = RunnerProfile(
+                id="omp", tier="low", adapter="omp", binary="omp",
+                model_id="stable-gateway/glm-5", model_family="glm",
+                quota_bucket="omp:stable-gateway",
+            )
+            race_orch._profiles["omp:stable-gateway/glm-5"] = RunnerProfile(
+                id="omp:stable-gateway/glm-5", tier="low", adapter="omp", binary="omp",
+                model_id="stable-gateway/glm-5", model_family="glm",
+                quota_bucket="omp:stable-gateway",
+            )
+            race_orch._profiles["codex"] = RunnerProfile(
+                id="codex", tier="high", adapter="codex", binary="codex",
+                model_id="gpt-5.4", model_family="openai", quota_bucket="openai",
+            )
+            race_orch._profiles["claude"] = RunnerProfile(
+                id="claude", tier="high", adapter="claude", binary="claude",
+                model_id="claude-sonnet", model_family="claude", quota_bucket="anthropic",
+            )
+            with patch("hflow.model_stack.random.random", side_effect=AssertionError("must not resample canary")):
+                race_result = race_orch.execute()
+            failover_events = race_ledger.list_events(race_result["run_id"], event_types=["runner.failover"])
+            self.assertTrue(failover_events)
+            self.assertEqual(failover_events[0].payload.get("from_runner"), "omp")
+            self.assertEqual(failover_events[0].payload.get("to_runner"), "omp:stable-gateway/glm-5")
+            self.assertEqual(failover_events[0].payload.get("from_bucket"), "omp:canary-gateway")
+
+            # 3) Headless audit quota branch preserves audit_meta into incident and Formation._run_audit.
+            audit_ledger = Ledger(self.root / "audit-canary.db")
+            audit_spec = self.spec(
+                "audit",
+                runners=["codex"],
+                qa_policy=QaPolicy(skip_audit=False, enable_quota_failover=True, max_quota_failovers=1),
+            )
+            real_rm = resources_mod.ResourceManager(audit_ledger)
+            real_exec = HerdrFleetWorkerExecutor(audit_spec, ledger=audit_ledger, resources=real_rm)
+            quota_proc = subprocess.CompletedProcess(["omp"], 1, "", "Usage limit reached")
+            real_subproc_run = subprocess.run
+
+            def selective_run(cmd, *args, **kwargs):
+                if isinstance(cmd, list) and cmd and cmd[0] == "omp":
+                    return quota_proc
+                return real_subproc_run(cmd, *args, **kwargs)
+
+            with (
+                patch("hflow.model_stack.random.random", side_effect=[0.1, AssertionError("must not resample")]),
+                patch("hflow.executor.subprocess.run", side_effect=selective_run),
+            ):
+                verdict_dict = real_exec.run_audit(str(self.repo), "omp", depth="strict", subject_sha=self.base)
+            self.assertIsInstance(verdict_dict, dict)
+            self.assertEqual(verdict_dict.get("failure_domain"), "quota_exhausted")
+            self.assertEqual(verdict_dict.get("telemetry_meta", {}).get("model_id"), "canary-gateway/glm-5")
+            self.assertEqual(verdict_dict.get("telemetry_meta", {}).get("quota_bucket"), "omp:canary-gateway")
+            audit_incidents = [inc for inc in audit_ledger.list_incidents() if inc["runner_id"] == "omp"]
+            self.assertTrue(audit_incidents)
+            self.assertTrue(all(inc["model_id"] == "canary-gateway/glm-5" for inc in audit_incidents))
+
+            audit_fake_exec = FakeExecutor(self.root, audit_ledger)
+            audit_fake_exec.available_runners = ["omp", "omp:stable-gateway/glm-5", "claude"]
+            audit_orch = self.orchestrator(audit_spec, executor=audit_fake_exec, ledger=audit_ledger)
+            audit_orch.no_viz = True
+            audit_orch.mode = "audit"
+            audit_orch.run_id = audit_ledger.create_run(audit_spec, base_sha=self.base, resolved_mode="audit")["run_id"]
+            audit_orch.base_sha = self.base
+            audit_orch._active_reviewers = ["omp", "omp:stable-gateway/glm-5", "claude"]
+            audit_orch._profiles["omp"] = RunnerProfile(
+                id="omp", tier="low", adapter="omp", binary="omp",
+                model_id="stable-gateway/glm-5", model_family="glm",
+                quota_bucket="omp:stable-gateway", supports_readonly=True,
+            )
+            audit_orch._profiles["omp:stable-gateway/glm-5"] = RunnerProfile(
+                id="omp:stable-gateway/glm-5", tier="low", adapter="omp", binary="omp",
+                model_id="stable-gateway/glm-5", model_family="glm",
+                quota_bucket="omp:stable-gateway", supports_readonly=True,
+            )
+            audit_orch._profiles["claude"] = RunnerProfile(
+                id="claude", tier="high", adapter="claude", binary="claude",
+                model_id="claude-sonnet", model_family="claude",
+                quota_bucket="anthropic", supports_readonly=True,
+            )
+            audit_calls: list[str] = []
+
+            def fake_run_audit(_work_dir, runner, **_kwargs):
+                audit_calls.append(runner)
+                if runner == "omp":
+                    return dict(verdict_dict)
+                return {"passed": True, "decision": True, "summary": "ok", "defects": [], "evidence_refs": []}
+
+            audit_orch.executor.run_audit = fake_run_audit
+            source = _Attempt(
+                WorkerTask("main", "codex", str(self.repo), run_id=audit_orch.run_id, task_id=audit_spec.task_id),
+                sha=self.base,
+            )
+            with patch("hflow.model_stack.random.random", side_effect=AssertionError("must not resample canary")):
+                verdict, _ = audit_orch._run_audit(
+                    source, "omp", kind="independent_audit", mode="audit",
+                    verification=VerifyResult("v", "", self.base, status="pass"),
+                )
+            self.assertTrue(verdict.passed)
+            self.assertEqual(audit_calls, ["omp", "omp:stable-gateway/glm-5"])
+            self.assertIn("omp:canary-gateway", audit_orch._exhausted_buckets)
+            self.assertNotIn("omp:stable-gateway", audit_orch._exhausted_buckets)
+            audit_incidents_after = [inc for inc in audit_ledger.list_incidents() if inc["runner_id"] == "omp"]
+            self.assertTrue(all(inc["model_id"] == "canary-gateway/glm-5" for inc in audit_incidents_after))
 
 
 if __name__ == "__main__":

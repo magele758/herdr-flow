@@ -1872,6 +1872,22 @@ class ManifestDriverWiringTests(unittest.TestCase):
                 omp_incidents_after = [inc for inc in ledger.list_incidents() if inc["runner_id"] == "omp"]
                 self.assertTrue(all(inc["model_id"] == "canary-gateway/glm-5" for inc in omp_incidents_after))
 
+                # Canary quota backoff is scoped to omp:canary-gateway/glm-5 and must NOT block
+                # the healthy stable path (omp -> stable-gateway/glm-5) for 1800s.
+                with (
+                    patch.object(resources.shutil, "which", return_value="/mock/omp"),
+                    patch.object(resources.ResourceManager, "_probe_cli", return_value=""),
+                ):
+                    with patch("hflow.model_stack.random.random", return_value=0.9):
+                        stable_health = resources.ResourceManager(ledger).probe_runner_health("omp")
+                    self.assertTrue(stable_health.is_usable(), stable_health)
+                    with patch("hflow.model_stack.random.random", return_value=0.1):
+                        canary_health = resources.ResourceManager(ledger).probe_runner_health("omp")
+                    self.assertFalse(canary_health.is_usable(), canary_health)
+                    self.assertEqual(canary_health.failure_domain, "quota_exhausted")
+                    self.assertFalse(resources.ResourceManager(ledger).probe_runner_health("omp:canary-gateway/glm-5").is_usable())
+                    self.assertTrue(resources.ResourceManager(ledger).probe_runner_health("omp:stable-gateway/glm-5").is_usable())
+
 
 if __name__ == "__main__":
     unittest.main()

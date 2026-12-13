@@ -1208,17 +1208,29 @@ class HerdrFleetWorkerExecutor:
     def run_verify(self, command: str, work_dir: str, *, subject_sha: str = "") -> VerifyResult:
         return self.resources.run_verification(command, work_dir, subject_sha=subject_sha)
 
-    def _quota_audit_verdict(self, runner: str, matched: str) -> dict[str, Any]:
+    def _quota_audit_verdict(
+        self,
+        runner: str,
+        matched: str,
+        *,
+        telemetry_meta: dict[str, str] | None = None,
+    ) -> dict[str, Any]:
         summary = f"QUOTA_EXHAUSTED: {self._redact_quota_text(matched)}"
         try:
             from . import selftest
-            profile = self.resources._profile(runner) if self.resources is not None else None
+            if isinstance(telemetry_meta, dict) and telemetry_meta.get("cli"):
+                binary = str(telemetry_meta.get("binary") or telemetry_meta.get("cli") or "")
+                model_id = str(telemetry_meta.get("model_id") or "")
+            else:
+                profile = self.resources._profile(runner) if self.resources is not None else None
+                binary = profile.binary if profile is not None else ""
+                model_id = profile.model_id if profile is not None else ""
             selftest.record_incident(
                 self.ledger,
                 text=summary,
                 runner_id=runner,
-                binary=profile.binary if profile is not None else "",
-                model_id=profile.model_id if profile is not None else "",
+                binary=binary,
+                model_id=model_id,
                 run_id=self.spec.run_id or "",
                 formation=self.spec.formation,
                 source="headless_audit",
@@ -1226,12 +1238,15 @@ class HerdrFleetWorkerExecutor:
             )
         except Exception:
             pass
-        return {
+        result: dict[str, Any] = {
             "passed": False,
             "decision": "inconclusive",
             "failure_domain": "quota_exhausted",
             "summary": summary,
         }
+        if isinstance(telemetry_meta, dict) and telemetry_meta:
+            result["telemetry_meta"] = dict(telemetry_meta)
+        return result
 
     def run_audit(
         self, work_dir: str, runner: str, *, depth: str, subject_sha: str = "",
@@ -1287,11 +1302,11 @@ class HerdrFleetWorkerExecutor:
                 # Zero exit with unparseable verdict (e.g. CLI printed a quota error and exited 0).
                 matched = resources.detect_quota_exhausted(stderr + "\n" + stdout)
                 if matched:
-                    return self._quota_audit_verdict(runner, matched)
+                    return self._quota_audit_verdict(runner, matched, telemetry_meta=audit_meta)
                 return verdict
             matched = resources.detect_quota_exhausted(stderr + "\n" + stdout)
             if matched:
-                return self._quota_audit_verdict(runner, matched)
+                return self._quota_audit_verdict(runner, matched, telemetry_meta=audit_meta)
             err_msg = (stderr or stdout)[-1200:] or f"Auditor exited {proc.returncode}"
             try:
                 from . import selftest

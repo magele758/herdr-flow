@@ -765,7 +765,59 @@ class ResourceManager:
         self.ledger.upsert_runner_health(health)
         return health
 
+    def _canary_scoped_health_key(
+        self,
+        runner_id: str,
+        model_id: str,
+        *,
+        stack: model_stack.ModelStack | None = None,
+        executor: Any = None,
+    ) -> str | None:
+        """Return a model-scoped health key (``cli:model``) when ``runner_id`` is an active canary slot."""
+        rid = _runner_id(runner_id)
+        target_model = str(model_id or "").strip()
+        if not rid or ":" in rid or not target_model:
+            return None
+        try:
+            st = stack or self._stack()
+            ex = executor if executor is not None else st.runner_executor(rid)
+        except Exception:
+            return None
+        if ex is None:
+            return None
+        cli, _, rule = ex
+        if rule is None:
+            return None
+        try:
+            pinned = bool(v1_driver.slot_pin_model(st, rule.slot))
+        except Exception:
+            pinned = False
+        if rule.effective_policy(pinned=pinned) != "canary":
+            return None
+        if not str(rule.canary_model or "").strip():
+            return None
+        return f"{cli}:{target_model}"
+
+    def _is_canary_slot(self, runner_id: str, stack: model_stack.ModelStack, executor: Any) -> bool:
+        if ":" in runner_id or executor is None or executor[2] is None:
+            return False
+        rule = executor[2]
+        try:
+            pinned = bool(v1_driver.slot_pin_model(stack, rule.slot))
+        except Exception:
+            pinned = False
+        return rule.effective_policy(pinned=pinned) == "canary" and bool(str(rule.canary_model or "").strip())
+
     def probe_runner_health(self, runner_id: str, *, force: bool = False) -> RunnerHealth:
+        return self._probe_runner_health(runner_id, force=force, profile=None)
+
+    def _probe_runner_health(
+        self,
+        runner_id: str,
+        *,
+        force: bool = False,
+        profile: RunnerProfile | None = None,
+    ) -> RunnerHealth:
         runner_id = _runner_id(runner_id)
         stack = self._stack()
         if ":" not in runner_id and runner_id != "mock" and model_stack.canonical_slot(runner_id) in stack.disabled_slots():
@@ -783,16 +835,25 @@ class ResourceManager:
             )
             if disabled_reason:
                 return self._store_failure(runner_id, disabled_reason, "local", "config", "blocked", 0)
-        profile = None
-        if _provider_governed_slot(runner_id, executor):
+        is_canary = self._is_canary_slot(runner_id, stack, executor)
+        if profile is None and (_provider_governed_slot(runner_id, executor) or is_canary):
             profile = self._configured_profile(runner_id, stack, executor)
-            if profile is None:
+            if profile is None and _provider_governed_slot(runner_id, executor):
                 return self._store_failure(
                     runner_id, f"No OMP model meets the provider policy for '{runner_id}'",
                     "local", "config", "blocked", 0,
                 )
-        cached = self.ledger.get_runner_health(runner_id)
         now = time.time()
+        if is_canary and executor is not None and profile is not None and profile.model_id:
+            scoped_key = f"{executor[0]}:{profile.model_id}"
+            scoped_cached = self.ledger.get_runner_health(scoped_key)
+            if not force and scoped_cached is not None and scoped_cached.failure_domain != "config":
+                if scoped_cached.retry_after > now:
+                    return scoped_cached
+                retry_blocked = scoped_cached.status == "blocked" and scoped_cached.retry_after > 0
+                if not retry_blocked and now - scoped_cached.checked_at < self.health_ttl_secs:
+                    return scoped_cached
+        cached = self.ledger.get_runner_health(runner_id)
         if not force and cached is not None and cached.failure_domain != "config":
             if cached.retry_after > now:
                 return cached
@@ -948,24 +1009,25 @@ class ResourceManager:
         """Classify a runtime failure and persist its host-specific backoff."""
         runner_id = _runner_id(runner_id)
         reason = v1_driver.strip_ansi(error_text).strip()
+        resolved_binary = str(binary).strip() if binary is not None else ""
+        resolved_model = str(model_id).strip() if model_id is not None else ""
+        if binary is None or model_id is None:
+            profile = self._profile(runner_id)
+            if profile is not None:
+                if binary is None:
+                    resolved_binary = profile.binary
+                if model_id is None:
+                    resolved_model = profile.model_id
+        health_key = self._canary_scoped_health_key(runner_id, resolved_model) or runner_id
         health: RunnerHealth | None = None
         for domain, status, seconds, pattern in _FAILURE_RULES:
             if re.search(pattern, reason, re.IGNORECASE):
-                health = self._store_failure(runner_id, reason, host_id, domain, status, seconds)
+                health = self._store_failure(health_key, reason, host_id, domain, status, seconds)
                 break
         if health is None:
-            health = self._store_failure(runner_id, reason, host_id, "", "degraded", 30)
+            health = self._store_failure(health_key, reason, host_id, "", "degraded", 30)
         try:
             from . import selftest
-            resolved_binary = str(binary).strip() if binary is not None else ""
-            resolved_model = str(model_id).strip() if model_id is not None else ""
-            if binary is None or model_id is None:
-                profile = self._profile(runner_id)
-                if profile is not None:
-                    if binary is None:
-                        resolved_binary = profile.binary
-                    if model_id is None:
-                        resolved_model = profile.model_id
             selftest.record_incident(
                 self.ledger,
                 text=reason,
@@ -980,26 +1042,36 @@ class ResourceManager:
             pass
         return health
 
+    def _probe_profile_health(self, profile: RunnerProfile) -> RunnerHealth:
+        probe_fn = getattr(self, "probe_runner_health", None)
+        if getattr(probe_fn, "__func__", None) is ResourceManager.probe_runner_health:
+            return self._probe_runner_health(profile.id, force=False, profile=profile)
+        return self.probe_runner_health(profile.id)
+
     def usable_fleet_nodes(self, profile: RunnerProfile, fleet_nodes: list[FleetNode]) -> list[FleetNode]:
         if profile.id == "mock":
             return [node for node in fleet_nodes if node.online and node.is_local]
         usable: list[FleetNode] = []
         now = time.time()
+        scoped_key = self._canary_scoped_health_key(profile.id, profile.model_id)
         for node in fleet_nodes:
             if not node.online or profile.binary not in node.available_clis:
                 continue
             if node.is_local:
-                if self.probe_runner_health(profile.id).is_usable(now=now):
+                if self._probe_profile_health(profile).is_usable(now=now):
                     usable.append(node)
                 continue
             host_keys = list(dict.fromkeys([k for k in (node.id, node.host_alias) if k]))
             node_ok = True
             for host_key in host_keys:
-                health = self.ledger.get_runner_health(profile.id, host_key)
-                if health is not None and not health.is_usable(now=now):
-                    if not (health.retry_after > 0 and now >= health.retry_after):
-                        node_ok = False
-                        break
+                for health_key in ([scoped_key, profile.id] if scoped_key else [profile.id]):
+                    health = self.ledger.get_runner_health(health_key, host_key)
+                    if health is not None and not health.is_usable(now=now):
+                        if not (health.retry_after > 0 and now >= health.retry_after):
+                            node_ok = False
+                            break
+                if not node_ok:
+                    break
             if node_ok:
                 usable.append(node)
         return usable
@@ -1025,7 +1097,7 @@ class ResourceManager:
             if require_readonly and not profile.supports_readonly:
                 continue
             if fleet_nodes is None:
-                usable = self.probe_runner_health(profile.id).is_usable()
+                usable = self._probe_profile_health(profile).is_usable()
             else:
                 usable = self._fleet_usable(profile, fleet_nodes)
             if usable:

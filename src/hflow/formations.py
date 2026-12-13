@@ -173,6 +173,7 @@ class _Attempt:
     dependencies: list[dict[str, Any]] | None = None
     teardown_failed: bool = False
     failover_count: int = 0
+    telemetry_meta: dict[str, str] = field(default_factory=dict)
 
 
 class _RunEvents:
@@ -427,6 +428,7 @@ class FormationOrchestrator:
         self._failover_lock = Lock()
         self._exhausted_runners: set[str] = set()
         self._exhausted_buckets: set[str] = set()
+        self._exhausted_runner_buckets: dict[str, str] = {}
         self._active_pool: list[str] = []
         self._active_reviewers: list[str] = []
         self._run_events = _RunEvents(self)
@@ -948,6 +950,7 @@ class FormationOrchestrator:
         if attempt.handle is None:
             return True
         handle = attempt.handle
+        self._capture_handle_telemetry(attempt, handle)
         attempt.handle = None
         cleanup_one = getattr(self.executor, "cleanup_worker", None)
         if not callable(cleanup_one):
@@ -1170,6 +1173,7 @@ class FormationOrchestrator:
         if not attempt.started_at:
             attempt.started_at = time.monotonic()
         handle = attempt.handle
+        self._capture_handle_telemetry(attempt, handle)
         tid = handle.get("terminal_id") or handle.get("tid") if isinstance(handle, dict) else getattr(handle, "terminal_id", "")
         if tid:
             self.ledger.update_attempt(attempt.task.attempt_id, terminal_id=str(tid))
@@ -1356,11 +1360,21 @@ class FormationOrchestrator:
             return
 
     @staticmethod
+    def _capture_handle_telemetry(attempt: _Attempt | None, handle: Any = None) -> dict[str, str]:
+        if attempt is None:
+            return {}
+        source = handle if handle is not None else getattr(attempt, "handle", None)
+        if isinstance(source, dict) and isinstance(source.get("telemetry_meta"), dict):
+            captured = {str(k): str(v or "") for k, v in source["telemetry_meta"].items()}
+            if captured:
+                attempt.telemetry_meta = captured
+                return captured
+        saved = getattr(attempt, "telemetry_meta", None)
+        return dict(saved) if isinstance(saved, dict) and saved else {}
+
+    @staticmethod
     def _attempt_telemetry_meta(attempt: _Attempt | None) -> dict[str, str]:
-        handle = getattr(attempt, "handle", None)
-        if isinstance(handle, dict) and isinstance(handle.get("telemetry_meta"), dict):
-            return {str(k): str(v or "") for k, v in handle["telemetry_meta"].items()}
-        return {}
+        return FormationOrchestrator._capture_handle_telemetry(attempt)
 
     def _record_attempt_telemetry(
         self,
@@ -1621,6 +1635,8 @@ class FormationOrchestrator:
         with self._failover_lock:
             if rid:
                 self._exhausted_runners.add(rid)
+                if bucket:
+                    self._exhausted_runner_buckets[rid] = bucket
             if bucket and not model_scoped:
                 self._exhausted_buckets.add(bucket)
         record_fn = getattr(self.resources, "record_runtime_failure", None) if self.resources is not None else None
@@ -1656,6 +1672,12 @@ class FormationOrchestrator:
         with self._failover_lock:
             exhausted_runners = set(self._exhausted_runners)
             exhausted_buckets = set(self._exhausted_buckets)
+            known_failed_bucket = self._exhausted_runner_buckets.get(_runner_id(failed_runner))
+        effective_failed_bucket = (
+            failed_bucket
+            if failed_bucket is not None
+            else (known_failed_bucket if known_failed_bucket else None)
+        )
         all_tried_runners = {_runner_id(r) for r in tried_runners if r} | exhausted_runners
         all_tried_buckets = {b for b in tried_buckets if b} | exhausted_buckets
         candidates = [r for r in pool if _runner_id(r) not in all_tried_runners]
@@ -1664,7 +1686,7 @@ class FormationOrchestrator:
             candidates,
             tried_runners=all_tried_runners,
             tried_buckets=all_tried_buckets,
-            failed_bucket=failed_bucket,
+            failed_bucket=effective_failed_bucket,
             exclude_families=exclude_families,
             profiles=self._profiles,
             family_fn=self._family,
@@ -1731,8 +1753,11 @@ class FormationOrchestrator:
         max_failovers: int,
         from_bucket: str = "",
     ) -> None:
+        with self._failover_lock:
+            recorded_from_bucket = self._exhausted_runner_buckets.get(_runner_id(from_runner), "")
         resolved_from_bucket = (
             str(from_bucket).strip()
+            or recorded_from_bucket
             or resources_module.runner_quota_bucket(from_runner, self._profiles)
         )
         to_bucket = resources_module.runner_quota_bucket(to_runner, self._profiles)
@@ -1842,7 +1867,19 @@ class FormationOrchestrator:
                 seen_buckets.add(from_bucket)
             seen_runners.add(_runner_id(from_runner))
             if callable(pick_runner_fn):
-                replacement_runner = pick_runner_fn(from_runner, seen_runners, seen_buckets)
+                try:
+                    params = inspect.signature(pick_runner_fn).parameters
+                    accepts_failed_bucket = "failed_bucket" in params or any(
+                        item.kind is inspect.Parameter.VAR_KEYWORD for item in params.values()
+                    )
+                except (TypeError, ValueError):
+                    accepts_failed_bucket = False
+                if accepts_failed_bucket:
+                    replacement_runner = pick_runner_fn(
+                        from_runner, seen_runners, seen_buckets, failed_bucket=from_bucket,
+                    )
+                else:
+                    replacement_runner = pick_runner_fn(from_runner, seen_runners, seen_buckets)
             else:
                 replacement_runner = self._pick_failover_runner(
                     from_runner,
@@ -2039,10 +2076,13 @@ class FormationOrchestrator:
 
     def _headless_audit(self, attempt: _Attempt, *, depth: str) -> Any:
         try:
-            return self.executor.run_audit(
+            raw = self.executor.run_audit(
                 attempt.task.work_dir, attempt.task.runner, depth=depth, subject_sha=attempt.sha,
                 criteria=list(self.spec.criteria), readonly=True,
             )
+            if isinstance(raw, dict) and isinstance(raw.get("telemetry_meta"), dict):
+                attempt.telemetry_meta = {str(k): str(v or "") for k, v in raw["telemetry_meta"].items()}
+            return raw
         except (OSError, RuntimeError, ValueError, subprocess.TimeoutExpired) as exc:
             summary = str(exc)
             payload: dict[str, Any] = {"passed": False, "decision": "inconclusive", "summary": summary}
@@ -2755,7 +2795,11 @@ class FormationOrchestrator:
             slot_name = attempt.task.name
 
             def pick_race_replacement(
-                failed_runner: str, tried_runners: set[str], tried_buckets: set[str],
+                failed_runner: str,
+                tried_runners: set[str],
+                tried_buckets: set[str],
+                *,
+                failed_bucket: str | None = None,
             ) -> str | None:
                 with race_pick_lock:
                     with self._failover_lock:
@@ -2774,6 +2818,7 @@ class FormationOrchestrator:
                         pool,
                         tried_runners=combined_tried,
                         tried_buckets=tried_buckets,
+                        failed_bucket=failed_bucket,
                         exclude_families=excluded,
                         require_readonly=False,
                         allow_same_bucket_fallback=True,
