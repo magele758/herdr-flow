@@ -749,19 +749,24 @@ class ResourceManager:
             if cli != "omp" and has_model_flag and not (model or effective_model):
                 return None
 
+        local_only_hosts = tuple(h for h in host_ids if h == "local")
+        remote_only_launch = bool(host_ids) and not local_only_hosts
         if not has_model_flag or (not explicit and not model):
             # When `--model` is not passed on argv (empty `model_flag` or native slot),
             # expose the actual local native default's family and omit un-sent model_id
             # so heterogeneous routing and remote telemetry never attribute un-sent canary or stale default families.
-            native_mid, _ = stack.raw_native_default(cli)
+            native_mid, _ = ("", "") if remote_only_launch else stack.raw_native_default(cli)
             rule_is_any = rule is not None and (rule.family or "").strip().lower() == "any"
-            if rule_is_any:
-                default_fam = "unknown"
-            elif not has_model_flag:
-                default_fam = str(meta.get("default_family") or "unknown")
+            if remote_only_launch:
+                family = "unknown"
             else:
-                default_fam = str(family or meta.get("default_family") or "unknown")
-            family = stack.native_model_family(cli, native_mid, default_family=default_fam)
+                if rule_is_any:
+                    default_fam = "unknown"
+                elif not has_model_flag:
+                    default_fam = str(meta.get("default_family") or "unknown")
+                else:
+                    default_fam = str(family or meta.get("default_family") or "unknown")
+                family = stack.native_model_family(cli, native_mid, default_family=default_fam)
             model = ""
             effective_model = native_mid
         elif explicit or (cli == "agy" and model):
@@ -781,9 +786,15 @@ class ResourceManager:
                 catalog_family=resolved_family,
                 default_family=family if cli not in {"cursor-agent", "omp", "grok"} else "unknown",
             )
-        quota = stack._quota_bucket(
-            cli, model or effective_model, slot_rule=None if explicit else rule, executor_meta=meta,
-        )
+        quota_slot_rule = None if (explicit or (remote_only_launch and not model and cli == "omp")) else rule
+        if remote_only_launch and cli == "omp" and not model_stack._provider_domain(model):
+            quota = model_stack.resolve_quota_bucket(
+                cli, model, slot_rule=quota_slot_rule, executor_meta=meta,
+            )
+        else:
+            quota = stack._quota_bucket(
+                cli, model or effective_model, slot_rule=quota_slot_rule, executor_meta=meta,
+            )
         return RunnerProfile(
             id=runner_id,
             adapter="headless",
@@ -1621,10 +1632,6 @@ class ResourceManager:
                     if a != "--reasoning-effort" and not (i and options[i - 1] == "--reasoning-effort")
                 ]
         options = [*options, *meta["extra_args"]]
-        if extra_block := model_stack.extra_args_model_override_reason(
-            cli, options, model_flag=str(meta.get("model_flag") or ""),
-        ):
-            raise ValueError(extra_block)
         if unified_cursor:
             effective_supports_effort = (
                 supports_effort
@@ -1642,6 +1649,10 @@ class ResourceManager:
                 custom_models=meta.get("custom_models"),
                 config=config,
             ))
+        if extra_block := model_stack.extra_args_model_override_reason(
+            cli, options, model_flag=str(meta.get("model_flag") or ""),
+        ):
+            raise ValueError(extra_block)
         return options
 
     def build_headless_cmd(
@@ -1808,6 +1819,29 @@ class ResourceManager:
                 if canon_cli == "cursor-agent"
                 else (canon_cli or "unknown")
             )
+            if not effective_argv_model and remote_hosts and not local_hosts:
+                # Remote omitted-`--model` launches must never attribute coordinator-local provider quota buckets.
+                telem_bucket = str(
+                    model_stack.resolve_quota_bucket(
+                        canon_cli,
+                        "",
+                        slot_rule=None if (":" in runner_id or canon_cli == "omp") else rule,
+                        executor_meta=meta,
+                    )
+                    or ""
+                ).strip()
+            elif remote_hosts and not local_hosts and canon_cli == "omp" and not model_stack._provider_domain(effective_argv_model):
+                telem_bucket = str(
+                    model_stack.resolve_quota_bucket(
+                        canon_cli,
+                        effective_argv_model,
+                        slot_rule=None if ":" in runner_id else rule,
+                        executor_meta=meta,
+                    )
+                    or ""
+                ).strip()
+            else:
+                telem_bucket = str(profile.quota_bucket or "").strip()
             telemetry_out.update({
                 "cli": canon_cli,
                 "binary": profile.binary,
@@ -1815,7 +1849,7 @@ class ResourceManager:
                 "model_family": telem_family or "unknown",
                 "policy": telem_policy,
                 "dialect": telem_dialect,
-                "quota_bucket": str(profile.quota_bucket or "").strip(),
+                "quota_bucket": telem_bucket,
             })
         options = self._configured_options(profile, readonly, cli, meta)
         binary = profile.binary

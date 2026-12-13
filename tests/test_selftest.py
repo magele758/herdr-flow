@@ -6830,6 +6830,198 @@ class HerdrAppModProbeTests(unittest.TestCase):
                 self.assertEqual(v3_t4p["model_id"], "openai/gpt-5")
                 self.assertEqual(v3_t4p["quota_bucket"], "omp:openai")
 
+    def test_audit_vrd_9e76_three_regressions(self) -> None:
+        """Regression tests for vrd-9e7622a9232f:
+        1) Local executor manifest `argv.effort_flag` / `effort_map` cannot smuggle `--model` into interactive,
+           headless, or readonly commands (rejected at manifest validation AND blocked if config-overlaid).
+        2) User `custom_models` entries with `is_default=true` are never treated as CLI-confirmed native defaults
+           for custom OMP `policy="native"` slots (`omp-research`), even when ledger has stale healthy cache.
+        3) SSH remote native OMP launch (omitting `--model`) must not leak coordinator-local provider `quota_bucket`
+           (`omp:xai` vs `omp:gateway`) into launch telemetry or failover accounting.
+        """
+        from hflow import executor_manifest, model_stack, resources, v1_driver
+        from hflow.ledger import Ledger, RunnerHealth
+        import tempfile
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            fake_home = root / "home"
+            fake_home.mkdir()
+            hflow_home = root / "hflow"
+            hflow_home.mkdir()
+            cat_file = hflow_home / "model-catalog.json"
+            cfg_file = hflow_home / "config.json"
+            exec_dir = hflow_home / "executors"
+            exec_dir.mkdir(exist_ok=True)
+            ledger = Ledger(db_path=root / "vrd-9e76.db")
+            clean_env = {
+                "HOME": str(fake_home),
+                "HFLOW_HOME": str(hflow_home),
+                "CODEX_HOME": str(fake_home / ".codex"),
+                "ANTHROPIC_MODEL": "",
+                "ANTHROPIC_BASE_URL": "",
+                "ANTHROPIC_DEFAULT_OPUS_MODEL": "",
+                "ANTHROPIC_DEFAULT_SONNET_MODEL": "",
+                "ANTHROPIC_DEFAULT_HAIKU_MODEL": "",
+                "CLAUDE_CODE_SUBAGENT_MODEL": "",
+                "HFLOW_MODEL_OVERRIDES": "",
+                "HFLOW_AGY_MODEL": "",
+            }
+
+            # 1) Manifest `argv.effort_flag: "--model"` + `effort_map.default: "audit-sentinel"`:
+            #    rejected by validate_manifest_dict and never emitted in interactive, headless, or readonly.
+            codex_cat = model_stack.CatalogSnapshot(
+                clis={
+                    "codex": model_stack.CliCatalogEntry(
+                        binary="codex",
+                        ok=True,
+                        snapshot_unconfirmed=False,
+                        default_model="gpt-6.2-sol",
+                        models=[model_stack.parse_model_attributes("codex", "gpt-6.2-sol", is_default=True)],
+                    )
+                }
+            )
+            model_stack.save_catalog(codex_cat, path=cat_file)
+            cfg_file.write_text(json.dumps({}), encoding="utf-8")
+            manifest_path = exec_dir / "codex.json"
+            manifest_path.write_text(
+                json.dumps({
+                    "cli": "codex",
+                    "argv": {"effort_flag": "--model"},
+                    "effort_map": {"default": "audit-sentinel"},
+                }),
+                encoding="utf-8",
+            )
+            with mock.patch.dict(os.environ, clean_env, clear=False):
+                diags = executor_manifest.load_executor_manifest_diagnostics(hflow_home=hflow_home)
+                self.assertTrue(any("codex.json" in d and "argv.effort_flag" in d for d in diags), diags)
+                self.assertEqual(executor_manifest.get_executor_manifest("codex", hflow_home=hflow_home).source, "builtin")
+                v1_t1: dict[str, Any] = {}
+                v1_cmd1 = v1_driver._interactive_runner_command(
+                    "codex", "go", hflow_home, str(hflow_home), telemetry_out=v1_t1, ledger_db=ledger.db_path,
+                )
+                rm_1 = resources.ResourceManager(ledger)
+                rw_cmd1 = rm_1.build_headless_cmd("codex", "go", readonly=False)
+                ro_cmd1 = rm_1.build_headless_cmd("codex", "go", readonly=True)
+                for cmd in (v1_cmd1, rw_cmd1, ro_cmd1):
+                    self.assertNotIn("--model", cmd)
+                    self.assertNotIn("audit-sentinel", cmd)
+
+            # Defense-in-depth: manifest sets `effort_flag: "--custom-m"`, config.json sets `model_flag: "--custom-m"`.
+            manifest_path.write_text(
+                json.dumps({
+                    "cli": "codex",
+                    "argv": {"effort_flag": "--custom-m"},
+                    "effort_map": {"default": "audit-sentinel"},
+                }),
+                encoding="utf-8",
+            )
+            cfg_file.write_text(
+                json.dumps({"executors": {"codex": {"model_flag": "--custom-m"}}}),
+                encoding="utf-8",
+            )
+            with mock.patch.dict(os.environ, clean_env, clear=False):
+                st_1b = model_stack.ModelStack(catalog_file=cat_file)
+                self.assertEqual(st_1b.resolve_slot("codex", refresh=False).source, "unavailable")
+                rm_1b = resources.ResourceManager(ledger)
+                self.assertIsNone(rm_1b._profile("codex"))
+                self.assertEqual(rm_1b.probe_runner_health("codex", force=True).status, "blocked")
+                with self.assertRaises(ValueError):
+                    rm_1b.build_headless_cmd("codex", "go")
+                with self.assertRaises(ValueError):
+                    v1_driver._interactive_runner_command(
+                        "codex", "go", hflow_home, str(hflow_home), ledger_db=ledger.db_path,
+                    )
+            manifest_path.unlink()
+
+            # 2) OMP catalog with models but NO CLI default + user `custom_models` containing `is_default: True`:
+            #    custom OMP native slot (`omp-research`) must NOT treat custom_models as a confirmed CLI default.
+            no_default_omp_cat = model_stack.CatalogSnapshot(
+                clis={
+                    "omp": model_stack.CliCatalogEntry(
+                        binary="omp",
+                        ok=True,
+                        snapshot_unconfirmed=False,
+                        default_model="",
+                        models=[model_stack.parse_model_attributes("omp", "xai/grok-4.7")],
+                    )
+                }
+            )
+            model_stack.save_catalog(no_default_omp_cat, path=cat_file)
+            cfg_file.write_text(
+                json.dumps({
+                    "executors": {
+                        "omp": {
+                            "custom_models": [
+                                {"model_id": "openai/gpt-5", "is_default": True},
+                            ]
+                        }
+                    },
+                    "model_stack": {
+                        "slots": {
+                            "omp-research": {"cli": "omp", "policy": "native"},
+                        }
+                    },
+                }),
+                encoding="utf-8",
+            )
+            ledger.upsert_runner_health(
+                RunnerHealth(runner_id="omp-research", status="healthy", checked_at=time.time())
+            )
+            with mock.patch.dict(os.environ, clean_env, clear=False):
+                st_2 = model_stack.ModelStack(catalog_file=cat_file)
+                self.assertEqual(st_2.catalog(refresh=False).default_model_for("omp"), "")
+                self.assertEqual(st_2.resolve_slot("omp-research", refresh=False).source, "unavailable")
+                with self.assertRaises(ValueError):
+                    v1_driver.resolve_runner_model(st_2, "omp-research")
+                with self.assertRaises(ValueError):
+                    v1_driver._interactive_runner_command(
+                        "omp-research", "go", hflow_home, str(hflow_home), ledger_db=ledger.db_path,
+                    )
+                rm_2 = resources.ResourceManager(ledger)
+                self.assertIsNone(rm_2._profile("omp-research"))
+                h_2 = rm_2.probe_runner_health("omp-research")
+                self.assertEqual((h_2.status, h_2.failure_domain), ("blocked", "config"))
+                with self.assertRaises(ValueError):
+                    rm_2.build_headless_cmd("omp-research", "go")
+
+            # 3) SSH remote native OMP launch (omitting `--model`) must NOT use coordinator-local quota_bucket
+            #    (`omp:xai` vs `omp:gateway`) when swapping only coordinator's default model.
+            for slot_cfg in (
+                {"model_stack": {"slots": {"omp": {"cli": "omp", "policy": "native"}}}},
+                {"executors": {"omp": {"model_flag": ""}}},
+            ):
+                cfg_file.write_text(json.dumps(slot_cfg), encoding="utf-8")
+                remote_buckets: list[str] = []
+                remote_cmds: list[list[str]] = []
+                for coord_default in ("xai/grok-4.7", "gateway/xai/grok-4.7"):
+                    coord_cat = model_stack.CatalogSnapshot(
+                        clis={
+                            "omp": model_stack.CliCatalogEntry(
+                                binary="omp",
+                                ok=True,
+                                snapshot_unconfirmed=False,
+                                default_model=coord_default,
+                                models=[model_stack.parse_model_attributes("omp", coord_default, is_default=True)],
+                            )
+                        }
+                    )
+                    model_stack.save_catalog(coord_cat, path=cat_file)
+                    with mock.patch.dict(os.environ, clean_env, clear=False):
+                        rm_3 = resources.ResourceManager(ledger)
+                        ssh_telem: dict[str, Any] = {}
+                        ssh_cmd = rm_3.build_headless_cmd(
+                            "omp", "go", host_id="gpu-1", telemetry_out=ssh_telem,
+                        )
+                        self.assertNotIn("--model", ssh_cmd)
+                        self.assertEqual(ssh_telem["model_id"], "")
+                        self.assertEqual(ssh_telem["model_family"], "unknown")
+                        self.assertEqual(ssh_telem["quota_bucket"], "omp")
+                        remote_buckets.append(ssh_telem["quota_bucket"])
+                        remote_cmds.append(ssh_cmd)
+                self.assertEqual(remote_cmds[0], remote_cmds[1])
+                self.assertEqual(remote_buckets[0], remote_buckets[1])
+
 
 if __name__ == "__main__":
     unittest.main()

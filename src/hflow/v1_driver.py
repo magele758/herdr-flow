@@ -2516,6 +2516,10 @@ def _interactive_runner_command(
     effort_args = manifest_effort_args(
         cli, model, [*options, *extra_args], custom_models=meta.get("custom_models"), config=config,
     )
+    if extra_block := model_stack.extra_args_model_override_reason(
+        cli, [*effort_args, *extra_args], model_flag=str(meta.get("model_flag") or ""),
+    ):
+        raise ValueError(extra_block)
     model_args = [model_flag, model] if model_flag and model else []
     return [binary, *options, *effort_args, *extra_args, *model_args, *prompt_args]
 

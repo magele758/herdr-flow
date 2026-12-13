@@ -223,6 +223,32 @@ class ExecutorManifestTests(unittest.TestCase):
             }),
             [],
         )
+        # `argv.effort_flag`, `effort_map.config_flag`/`config_key`/`aliases`, and `isolation.stateless_flags`
+        # must also reject model override smuggling.
+        self.assert_invalid(
+            {"cli": "codex", "argv": {"effort_flag": "--model"}, "effort_map": {"default": "audit-sentinel"}},
+            "argv.effort_flag",
+        )
+        self.assert_invalid(
+            {"cli": "codex", "argv": {"effort_flag": "-m"}, "effort_map": {"default": "audit-sentinel"}},
+            "argv.effort_flag",
+        )
+        self.assert_invalid(
+            {"cli": "codex", "argv": {"effort_flag": "-c"}, "effort_map": {"default": "model=audit-sentinel"}},
+            "argv.effort_flag",
+        )
+        self.assert_invalid(
+            {"cli": "codex", "effort_map": {"config_flag": "-c", "config_key": "model", "default": "audit-sentinel"}},
+            "effort_map.config_key",
+        )
+        self.assert_invalid(
+            {"cli": "grok", "effort_map": {"aliases": {"--effort": "--model"}}},
+            "effort_map.aliases",
+        )
+        self.assert_invalid(
+            {"cli": "codex", "isolation": {"stateless_flags": ["--model", "audit-sentinel"]}},
+            "isolation.stateless_flags",
+        )
 
     def test_version_and_help_argv_allow_only_safe_readonly_probe_tokens(self) -> None:
         version_allowed = (

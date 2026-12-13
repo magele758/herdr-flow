@@ -726,9 +726,19 @@ def _validate_discovery(discovery: Mapping[str, Any], errors: list[str]) -> None
                 errors.append(f"Forbidden discovery token {token!r} in {field}.argv")
 
 
-def _validate_isolation(isolation: Mapping[str, Any], errors: list[str]) -> None:
+def _validate_isolation(
+    isolation: Mapping[str, Any],
+    errors: list[str],
+    *,
+    cli: str = "",
+    model_flag: str = "",
+) -> None:
     flags = _string_list(isolation.get("stateless_flags", []), "isolation.stateless_flags", errors)
     _check_update_tokens(flags, "isolation.stateless_flags", errors)
+    if override_err := argv_model_override_reason(
+        cli, flags, model_flag=model_flag, field_label="isolation.stateless_flags",
+    ):
+        errors.append(override_err)
     roots = _string_list(isolation.get("writable_roots", []), "isolation.writable_roots", errors)
     for root in roots:
         normalized = root.strip().replace("\\", "/")
@@ -812,13 +822,64 @@ def validate_manifest_dict(data: Mapping[str, Any]) -> list[str]:
             errors.append(f"argv.{key} must be a string")
         else:
             _check_update_tokens([flag], f"argv.{key}", errors)
-    config_flag = _object_field(data, "effort_map", errors).get("config_flag", "")
+    effort_map = _object_field(data, "effort_map", errors)
+    raw_effort_flag = argv.get("effort_flag", "")
+    effort_flag_str = raw_effort_flag.strip() if isinstance(raw_effort_flag, str) and "\x00" not in raw_effort_flag else ""
+    raw_effort_default = effort_map.get("default", "")
+    effort_default_str = raw_effort_default.strip() if isinstance(raw_effort_default, str) and "\x00" not in raw_effort_default else ""
+    if effort_flag_str:
+        if canonical_cli_name(cli_name) == "codex" and effort_flag_str.split("=", 1)[0] in ("-c", "--config"):
+            errors.append(
+                f"Executor 'codex' argv.effort_flag cannot use '{effort_flag_str}'; "
+                "configure effort_map.config_flag/config_key instead"
+            )
+        else:
+            probe_vals = [effort_default_str] if effort_default_str else []
+            probe_vals.append("x")
+            for sample_val in probe_vals:
+                if override_err := argv_model_override_reason(
+                    cli_name, [effort_flag_str, sample_val], model_flag=model_flag_str, field_label="argv.effort_flag",
+                ):
+                    errors.append(override_err)
+                    break
+    config_flag = effort_map.get("config_flag", "")
+    config_key = effort_map.get("config_key", "")
     if not isinstance(config_flag, str) or "\x00" in config_flag:
         errors.append("effort_map.config_flag must be a string")
     else:
         _check_update_tokens([config_flag], "effort_map.config_flag", errors)
+    if config_key is not None and (not isinstance(config_key, str) or "\x00" in config_key):
+        errors.append("effort_map.config_key must be a string")
+    elif isinstance(config_key, str) and config_key.strip():
+        if re.match(r"""^['"]?model['"]?$""", config_key.strip(), re.IGNORECASE):
+            errors.append("effort_map.config_key cannot override 'model'")
+    if isinstance(config_flag, str) and config_flag.strip() and "\x00" not in config_flag:
+        sample_key = config_key.strip() if isinstance(config_key, str) and config_key.strip() else "effort"
+        if override_err := argv_model_override_reason(
+            cli_name,
+            [config_flag.strip(), f"{sample_key}=x"],
+            model_flag=model_flag_str,
+            field_label="effort_map.config_flag",
+        ):
+            errors.append(override_err)
+    raw_aliases = effort_map.get("aliases")
+    if isinstance(raw_aliases, Mapping):
+        for alias_target in raw_aliases.values():
+            if not isinstance(alias_target, str) or "\x00" in alias_target:
+                continue
+            _check_update_tokens([alias_target], "effort_map.aliases", errors)
+            if alias_target.strip():
+                if override_err := argv_model_override_reason(
+                    cli_name, [alias_target.strip(), "x"], model_flag=model_flag_str, field_label="effort_map.aliases",
+                ):
+                    errors.append(override_err)
     _validate_discovery(_object_field(data, "discovery", errors), errors)
-    _validate_isolation(_object_field(data, "isolation", errors), errors)
+    _validate_isolation(
+        _object_field(data, "isolation", errors),
+        errors,
+        cli=cli_name,
+        model_flag=model_flag_str,
+    )
     _validate_capability_probes(_object_field(data, "capability_probes", errors), errors)
     for bucket, patterns in _object_field(data, "error_regexes", errors).items():
         field = f"error_regexes.{bucket}"
@@ -1173,13 +1234,26 @@ def resolve_effort_args(
         return ()
     deprecated = manifest.capability_probes.deprecated_flags
     flag = manifest.argv.effort_flag
+    cfg_execs = config.get("executors") if isinstance(config, Mapping) else None
+    cfg_entry = cfg_execs.get(manifest.cli) if isinstance(cfg_execs, Mapping) else None
+    eff_model_flag = (
+        str(cfg_entry.get("model_flag"))
+        if isinstance(cfg_entry, Mapping) and isinstance(cfg_entry.get("model_flag"), str)
+        else manifest.argv.model_flag
+    )
+    result: tuple[str, ...] = ()
     if flag:
-        return (flag, resolved) if allow_deprecated or flag not in deprecated else ()
-    config_flag = manifest.effort_map.get("config_flag")
-    config_key = manifest.effort_map.get("config_key")
-    if allow_deprecated and config_flag in deprecated and isinstance(config_key, str) and config_key:
-        return (config_flag, f"{config_key}={json.dumps(resolved)}")
-    return ()
+        result = (flag, resolved) if allow_deprecated or flag not in deprecated else ()
+    else:
+        config_flag = manifest.effort_map.get("config_flag")
+        config_key = manifest.effort_map.get("config_key")
+        if allow_deprecated and config_flag in deprecated and isinstance(config_key, str) and config_key:
+            result = (config_flag, f"{config_key}={json.dumps(resolved)}")
+    if result and argv_model_override_reason(
+        manifest.cli, result, model_flag=eff_model_flag, field_label="effort_args",
+    ):
+        return ()
+    return result
 
 
 def manifest_to_dict(manifest: ExecutorManifest) -> dict[str, Any]:

@@ -2137,6 +2137,25 @@ def executor_args_model_override_reason(
             candidates.append(([*manifest.argv.readonly, *extra], "argv.readonly/extra_args"))
         if manifest.argv.interactive:
             candidates.append(([*manifest.argv.interactive, *extra], "argv.interactive/extra_args"))
+        effort_flag = str(manifest.argv.effort_flag or "").strip()
+        effort_map = manifest.effort_map if isinstance(manifest.effort_map, Mapping) else {}
+        effort_default = str(effort_map.get("default") or "").strip()
+        if effort_flag:
+            candidates.append(([effort_flag, effort_default or "x"], "argv.effort_flag"))
+        cfg_flag = str(effort_map.get("config_flag") or "").strip()
+        cfg_key = str(effort_map.get("config_key") or "").strip()
+        if cfg_key and re.match(r"""^['"]?model['"]?$""", cfg_key, re.IGNORECASE):
+            return (
+                f"Executor '{executor_manifest.canonical_cli_name(cli) or cli}' effort_map.config_key "
+                "cannot override 'model'; configure model_stack pins/slots instead"
+            )
+        if cfg_flag:
+            candidates.append(([cfg_flag, f"{cfg_key or 'effort'}=x"], "effort_map.config_flag"))
+        raw_aliases = effort_map.get("aliases")
+        if isinstance(raw_aliases, Mapping):
+            for alias_target in raw_aliases.values():
+                if isinstance(alias_target, str) and alias_target.strip():
+                    candidates.append(([alias_target.strip(), "x"], "effort_map.aliases"))
     for arg_list, label in candidates:
         if reason := executor_manifest.argv_model_override_reason(
             cli, arg_list, model_flag=model_flag, field_label=label,
@@ -3670,7 +3689,10 @@ class ModelStack:
                 model_id = raw.get("model_id") if isinstance(raw, Mapping) else None
                 if not isinstance(model_id, str) or not (model_id := model_id.strip()):
                     continue
-                model = DiscoveredModel.from_dict({**raw, "model_id": model_id, "cli": cli, "source": "config"})
+                # User `custom_models` entries are catalog hints only — never CLI-confirmed native defaults.
+                model = DiscoveredModel.from_dict({
+                    **raw, "model_id": model_id, "cli": cli, "source": "config", "is_default": False,
+                })
                 key = model.model_id.lower()
                 if key in disabled:
                     continue
