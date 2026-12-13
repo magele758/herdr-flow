@@ -513,6 +513,33 @@ class WorkspaceHydrationTests(unittest.TestCase):
         )
         self.assertEqual(self.git(self.dest, "status", "--porcelain"), "")
 
+    def test_auto_symlink_fallback_keeps_trailing_slash_gitignore_clean_in_git_worktree(self) -> None:
+        self.init_repo(
+            "node_modules/\ndist/\n",
+            {"package.json": "{}\n", "packages/core/index.js": "export const ok = 1;\n"},
+        )
+        self.write("node_modules/lib/value.js", "library")
+        scope_dir = self.repo / "node_modules/@scope"
+        scope_dir.mkdir(parents=True, exist_ok=True)
+        (scope_dir / "core").symlink_to("../../packages/core")
+        self.write("dist/bundle.js", "compiled")
+
+        worktree = self.root / "ext4-worktree"
+        self.git(self.repo, "worktree", "add", "--quiet", "--detach", str(worktree), "HEAD")
+        with patch.object(workspace_hydration, "clone_entry_cow", return_value=(False, "ENOTSUP")):
+            result = hydrate_workspace(self.repo, worktree, repo_root=self.repo)
+
+        items = {item.rel_path: item for item in result.items}
+        self.assertEqual(items["dist"].strategy, "copy")
+        self.assertEqual(items["node_modules"].strategy, "symlink")
+        self.assertEqual(self.git(worktree, "status", "--porcelain"), "")
+        self.assertFalse((worktree / "node_modules").is_symlink())
+        self.assertTrue((worktree / "node_modules").is_dir())
+        self.assertEqual((worktree / "node_modules/lib/value.js").read_text(encoding="utf-8"), "library")
+        scoped_link = worktree / "node_modules/@scope/core"
+        self.assertTrue(scoped_link.is_symlink())
+        self.assertEqual(scoped_link.resolve(), (worktree / "packages/core").resolve())
+
 
 if __name__ == "__main__":
     unittest.main()
