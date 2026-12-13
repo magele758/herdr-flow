@@ -1310,6 +1310,8 @@ class ResourceManager:
                         continue
                 else:
                     cli_name_chk, meta_chk, rule_chk = executor
+                    if cli_name_chk == "grok":
+                        continue
                     if (
                         meta_chk.get("disabled_models")
                         or stack._global_exclude_patterns()
@@ -1687,6 +1689,8 @@ class ResourceManager:
                         if v1_driver.is_health_in_active_backoff(model_health):
                             raise ValueError(f"Model '{mkey}' is currently in backoff")
                 if remote_hosts:
+                    if cli_name_chk == "grok":
+                        raise ValueError(v1_driver.grok_mainline_lock_text())
                     custom_slot_excludes = stack.explicit_slot_exclude_patterns(rule_chk)
                     if (
                         meta_chk.get("disabled_models")
@@ -1730,6 +1734,9 @@ class ResourceManager:
                 telem_family = stack.native_model_family(
                     canon_cli, telem_model, default_family=default_fam,
                 )
+            elif remote_hosts:
+                # Remote omitted-`--model` launch uses the remote host's unconfirmed native default.
+                telem_family = "unknown"
             else:
                 telem_family = str(meta.get("default_family") or "unknown")
             telem_policy = (

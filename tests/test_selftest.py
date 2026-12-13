@@ -4525,6 +4525,194 @@ class HerdrAppModProbeTests(unittest.TestCase):
                 self.assertEqual(h_3.status, "blocked")
                 self.assertEqual(h_3.failure_domain, "config")
 
+    def test_audit_vrd_b3e3_six_regressions(self) -> None:
+        import argparse
+        from hflow import cli as hflow_cli, formations, model_stack
+        from hflow.comms import EventComms
+        from hflow.contracts import (
+            AuditVerdict, EventEnvelope, ExecutionSpec, FleetNode, RunnerProfile, VerifyResult, WorkerIdentity,
+        )
+        from hflow.memory import SharedMemory
+
+        with TemporaryDirectory() as tmp, _isolated_cli_home() as fake_home:
+            root = Path(tmp)
+            hflow_home = root / "hflow-home"
+            hflow_home.mkdir()
+            clean_env = {
+                "HFLOW_HOME": str(hflow_home),
+                "CODEX_HOME": str(fake_home / ".codex"),
+                "ANTHROPIC_MODEL": "",
+                "ANTHROPIC_BASE_URL": "",
+                "ANTHROPIC_DEFAULT_OPUS_MODEL": "",
+                "ANTHROPIC_DEFAULT_SONNET_MODEL": "",
+                "ANTHROPIC_DEFAULT_HAIKU_MODEL": "",
+                "CLAUDE_CODE_SUBAGENT_MODEL": "",
+            }
+
+            # 1) Race / QA use actual launched `attempt.telemetry_meta["model_family"]` (`openai`), not cached profile (`claude`),
+            #    so Codex (`openai`) is excluded and `_run_audit` rejects same-family `openai` auditor passes.
+            l_1 = Ledger(db_path=root / "b3e3-1.db")
+            spec_1 = ExecutionSpec(
+                task_id="task-b3e3-1", project="demo", repo_path=str(root),
+                title="actual-family-qa-race", description="test", run_id="run-b3e3-1",
+            )
+            l_1.create_run(spec_1)
+            comms_1 = EventComms(l_1)
+            orch_1 = formations.FormationOrchestrator(
+                spec=spec_1, executor=mock.MagicMock(), ledger=l_1,
+                comms=comms_1, memory=SharedMemory(l_1, comms_1), resources=resources.ResourceManager(l_1), no_viz=True,
+            )
+            orch_1.run_id = "run-b3e3-1"
+            orch_1._profiles["claude"] = RunnerProfile("claude", "headless", "claude", "opus", "claude")
+            orch_1._profiles["codex"] = RunnerProfile("codex", "headless", "codex", "gpt-5.4", "openai")
+            orch_1._profiles["grok"] = RunnerProfile("grok", "headless", "grok", "grok-4.7@500k", "grok")
+            cand_attempt = formations._Attempt(
+                task=formations.WorkerTask(
+                    name="cand-1", runner="claude", work_dir=str(root),
+                    run_id="run-b3e3-1", task_id="task-b3e3-1", attempt_id="att-cand-1",
+                ),
+                handle={"telemetry_meta": {"cli": "claude", "model_id": "sonnet", "model_family": "openai"}},
+                sha="deadbeef",
+            )
+            self.assertEqual(orch_1._attempt_family(cand_attempt), "openai")
+            self.assertEqual(
+                orch_1._different_runner("claude", ["codex", "grok"], family=orch_1._attempt_family(cand_attempt)),
+                "grok",
+            )
+            self.assertEqual(
+                orch_1._different_runner("claude", ["codex"], family=orch_1._attempt_family(cand_attempt)),
+                "",
+            )
+
+            # 2) Pair headless fallback: executor's returned `model_family="openai"` beats stale persistent navigator handle (`claude`),
+            #    and passing driver's actual family (`openai`) to `_submit_audit` rejects same-family consensus.
+            stale_nav = formations._Attempt(
+                task=formations.WorkerTask(
+                    name="navigator", runner="claude", work_dir=str(root),
+                    run_id="run-b3e3-1", task_id="task-b3e3-1", attempt_id="att-nav-1", role="navigator",
+                ),
+                handle={"telemetry_meta": {"cli": "claude", "model_id": "opus", "model_family": "claude"}},
+                sha="deadbeef",
+            )
+            raw_exec_v = AuditVerdict(
+                passed=True, summary="ok", decision="pass",
+                auditor_runner="claude", model_family="openai", verify_passed=True, subject_sha="deadbeef",
+            )
+            verify_ok = VerifyResult(check_id="default", command="true", subject_sha="deadbeef", status="pass")
+            pair_v, _ = orch_1._submit_audit(
+                stale_nav, verify_ok, raw_exec_v, "navigator",
+                exclude_families={"openai"}, primary_family="openai",
+            )
+            self.assertEqual(pair_v.model_family, "openai")
+            self.assertFalse(pair_v.passed)
+            self.assertEqual(pair_v.decision, "inconclusive")
+
+            # 3) `verdict submit` finds recorded `model_family` past 500 `worker_spawned` events,
+            #    and coordinator submission cannot override recorded `unknown` family via JSON `model_family="claude"`.
+            l_3 = Ledger(db_path=root / "b3e3-3.db")
+            spec_3 = ExecutionSpec(
+                task_id="task-b3e3-3", project="demo", repo_path=str(root),
+                title="verdict-501", description="test", run_id="run-b3e3-3",
+            )
+            l_3.create_run(spec_3)
+            for idx in range(505):
+                l_3.append_event(
+                    "run-b3e3-3", "worker_spawned", "worker",
+                    task_id="task-b3e3-3", attempt_id=f"att-filler-{idx}",
+                    payload={"terminal_id": f"t{idx}", "model_family": "claude"},
+                )
+            l_3.register_attempt("run-b3e3-3", "task-b3e3-3", "att-501", runner="claude", role="worker", work_dir=str(root))
+            l_3.append_event(
+                "run-b3e3-3", "worker_spawned", "worker",
+                task_id="task-b3e3-3", attempt_id="att-501",
+                payload={"terminal_id": "t501", "model_family": "openai"},
+            )
+            l_3.register_attempt("run-b3e3-3", "task-b3e3-3", "att-unk", runner="claude", role="worker", work_dir=str(root))
+            l_3.append_event(
+                "run-b3e3-3", "worker_spawned", "worker",
+                task_id="task-b3e3-3", attempt_id="att-unk",
+                payload={"terminal_id": "t502", "model_family": "unknown"},
+            )
+            vfile_worker = root / "v-501.json"
+            vfile_worker.write_text(json.dumps({
+                "subject_sha": "deadbeef", "passed": True, "verify_passed": True, "summary": "ok",
+            }), encoding="utf-8")
+            vfile_coord = root / "v-coord.json"
+            vfile_coord.write_text(json.dumps({
+                "attempt_id": "att-unk", "auditor_runner": "claude", "model_family": "claude",
+                "subject_sha": "deadbeef", "passed": True, "verify_passed": True, "summary": "ok",
+            }), encoding="utf-8")
+            (hflow_home / "config.json").write_text(json.dumps({}), encoding="utf-8")
+            with mock.patch.dict(os.environ, clean_env, clear=False):
+                run_3 = l_3.get_run("run-b3e3-3")
+                w_ident = WorkerIdentity(True, "run-b3e3-3", "task-b3e3-3", "att-501", "claude", "worker")
+                v_501 = hflow_cli._submit_verdict(argparse.Namespace(file=str(vfile_worker)), run_3, w_ident, l_3)
+                self.assertEqual(v_501.model_family, "openai")
+                c_ident = WorkerIdentity(False, "run-b3e3-3", "", "", "coordinator", "coordinator")
+                v_coord = hflow_cli._submit_verdict(argparse.Namespace(file=str(vfile_coord)), run_3, c_ident, l_3)
+                self.assertEqual(v_coord.model_family, "unknown")
+
+            # 4) `discover_claude_config` under proxy base URL must NOT label `sonnet -> proxy/internal-prod` as `openai`
+            #    just because `opus -> gpt-5`.
+            (fake_home / ".claude" / "settings.json").write_text(
+                json.dumps({
+                    "model": "sonnet",
+                    "env": {
+                        "ANTHROPIC_BASE_URL": "https://proxy.example.test/v1",
+                        "ANTHROPIC_DEFAULT_SONNET_MODEL": "proxy/internal-prod",
+                        "ANTHROPIC_DEFAULT_OPUS_MODEL": "gpt-5",
+                    },
+                }),
+                encoding="utf-8",
+            )
+            with mock.patch.dict(os.environ, clean_env, clear=False):
+                disc_m, _ = model_stack.discover_claude_config(include_history=False)
+                sonnet_m = next(m for m in disc_m if m.model_id == "sonnet")
+                opus_m = next(m for m in disc_m if m.model_id == "opus")
+                self.assertEqual(sonnet_m.family, "unknown")
+                self.assertEqual(opus_m.family, "openai")
+                self.assertEqual(model_stack.ModelStack().resolve_slot("claude", refresh=False).model_family, "unknown")
+
+            # 5) SSH remote omitted-`--model` Claude must report `model_family="unknown"` (not `"claude"`).
+            (fake_home / ".claude" / "settings.json").write_text(json.dumps({"model": "sonnet"}), encoding="utf-8")
+            (hflow_home / "config.json").write_text(json.dumps({}), encoding="utf-8")
+            l_5 = Ledger(db_path=root / "b3e3-5.db")
+            with mock.patch.dict(os.environ, clean_env, clear=False):
+                rm_5 = resources.ResourceManager(l_5)
+                ssh_telem: dict[str, Any] = {}
+                rm_5.build_headless_cmd("claude", "go", host_ids=("gpu-1",), telemetry_out=ssh_telem)
+                self.assertEqual(ssh_telem["model_id"], "")
+                self.assertEqual(ssh_telem["model_family"], "unknown")
+
+            # 6) SSH remote flag-less Grok (`model_flag=""`) must fail closed even when coordinator's local catalog has legal `grok-4.7@500k`.
+            grok_cat = model_stack.CatalogSnapshot(
+                clis={
+                    "grok": model_stack.CliCatalogEntry(
+                        binary="grok",
+                        ok=True,
+                        default_model="grok-4.7@500k",
+                        models=[
+                            model_stack.DiscoveredModel(cli="grok", model_id="grok-4.7@500k", family="grok", source="grok"),
+                        ],
+                    )
+                }
+            )
+            (hflow_home / "config.json").write_text(json.dumps({
+                "executors": {"grok": {"model_flag": ""}},
+            }), encoding="utf-8")
+            l_6 = Ledger(db_path=root / "b3e3-6.db")
+            with mock.patch.dict(os.environ, clean_env, clear=False):
+                model_stack.save_catalog(grok_cat)
+                rm_6 = resources.ResourceManager(l_6)
+                with self.assertRaises(ValueError):
+                    rm_6.build_headless_cmd("grok", "go", host_ids=("gpu-1",))
+                prof_6 = rm_6._profile("grok")
+                self.assertIsNotNone(prof_6)
+                remote_node_6 = FleetNode(
+                    id="gpu-1", host_alias="gpu-1", is_local=False, online=True, available_clis=("grok",),
+                )
+                self.assertEqual(rm_6.usable_fleet_nodes(prof_6, [remote_node_6]), [])
+
 
 if __name__ == "__main__":
     unittest.main()

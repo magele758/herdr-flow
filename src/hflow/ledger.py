@@ -479,6 +479,24 @@ class Ledger:
         rows = self._all(sql + " ORDER BY seq LIMIT ?", (*params, limit))
         return [EventEnvelope(**json.loads(row["envelope"])) for row in rows]
 
+    def latest_attempt_spawn_meta(self, run_id: str, attempt_id: str) -> dict[str, Any]:
+        """Return payload of the latest ``worker_spawned`` event for ``attempt_id`` without a 500-row cap."""
+        if not run_id or not attempt_id:
+            return {}
+        rows = self._all(
+            "SELECT envelope FROM events WHERE run_id = ? AND type = 'worker_spawned' ORDER BY seq DESC",
+            (run_id,),
+        )
+        for row in rows:
+            try:
+                env = json.loads(row["envelope"])
+            except Exception:
+                continue
+            if str(env.get("attempt_id") or "") == attempt_id:
+                payload = env.get("payload")
+                return dict(payload) if isinstance(payload, dict) else {}
+        return {}
+
     @staticmethod
     def _latest_seq(db: sqlite3.Connection, run_id: str) -> int:
         return db.execute("SELECT coalesce(max(seq), 0) FROM events WHERE run_id = ?", (run_id,)).fetchone()[0]

@@ -2052,6 +2052,13 @@ class FormationOrchestrator:
         self._worker_event("verify.finished", attempt, verify=result.to_dict(), passed=result.passed)
         return result
 
+    def _attempt_family(self, attempt: _Attempt) -> str:
+        """Return the actual launched model family for ``attempt``, falling back to configured slot family."""
+        launched = self._attempt_telemetry_meta(attempt).get("model_family", "").strip().lower()
+        if launched:
+            return launched
+        return self._family(attempt.task.runner)
+
     def _verdict(self, raw: Any, attempt: _Attempt, verification: VerifyResult, kind: str) -> AuditVerdict:
         task = attempt.task
         raw_family = ""
@@ -2061,7 +2068,7 @@ class FormationOrchestrator:
         elif isinstance(raw, dict):
             raw_family = str(raw.get("model_family") or "").strip().lower()
         launched_family = self._attempt_telemetry_meta(attempt).get("model_family", "").strip().lower()
-        actual_family = launched_family or raw_family or self._family(task.runner)
+        actual_family = raw_family or launched_family or self._family(task.runner)
         context = dict(
             auditor_runner=task.runner, model_family=actual_family,
             verify_passed=verification.passed, subject_sha=attempt.sha, run_id=self.run_id,
@@ -2096,10 +2103,19 @@ class FormationOrchestrator:
         kind: str,
         *,
         exclude_families: set[str] | tuple[str, ...] = (),
+        primary_family: str = "",
     ) -> tuple[AuditVerdict, Path]:
         verdict = self._verdict(raw, attempt, verification, kind)
         excluded = {str(f).strip().lower() for f in exclude_families if str(f).strip().lower() not in ("", "unknown", "mock")}
-        if excluded and verdict.passed:
+        prim_fam = str(primary_family or "").strip().lower()
+        if verdict.passed and prim_fam == "unknown":
+            verdict = replace(
+                verdict,
+                passed=False,
+                decision="inconclusive",
+                summary=f"Cannot verify heterogeneous audit when primary family is unknown (auditor '{verdict.auditor_runner}')",
+            )
+        elif excluded and verdict.passed:
             actual_fam = str(verdict.model_family or "").strip().lower()
             if actual_fam in excluded or actual_fam in ("", "unknown"):
                 verdict = replace(
@@ -2183,10 +2199,10 @@ class FormationOrchestrator:
                 tried_runners: set[str] = {_runner_id(runner)}
                 tried_buckets: set[str] = set()
                 reviewers_pool = self._failover_reviewers()
+                src_family = self._attempt_family(source)
                 if exclude_families:
                     excluded = {f for f in exclude_families if f and f not in ("unknown", "mock")}
                 else:
-                    src_family = self._family(source.task.runner)
                     excluded = {src_family} if src_family and src_family not in ("", "unknown", "mock") else set()
                 while True:
                     quota_reason = self._quota_failure_reason(raw)
@@ -2254,7 +2270,11 @@ class FormationOrchestrator:
                         from_bucket=from_bucket,
                     )
                     raw = self._headless_audit(attempt, depth=depth)
-                return self._submit_audit(attempt, verification, raw, kind, exclude_families=excluded)
+                return self._submit_audit(
+                    attempt, verification, raw, kind,
+                    exclude_families=excluded,
+                    primary_family="" if exclude_families else src_family,
+                )
             finally:
                 self.ledger.update_attempt(
                     attempt.task.attempt_id, status=attempt_status, subject_sha=attempt.sha, error=attempt_error,
@@ -2476,14 +2496,17 @@ class FormationOrchestrator:
             return verification
 
         def audit(_work_dir: str, _runner: str, *, depth: str) -> AuditVerdict:
-            runner = self._different_runner(active.task.runner, reviewers)
+            active_fam = self._attempt_family(active)
+            runner = self._different_runner(active.task.runner, reviewers, family=active_fam)
             if not runner:
                 return AuditVerdict(
                     False, verification.passed, "", "QA requires an available auditor from a different model family",
                     decision="inconclusive", subject_sha=active.sha,
                 )
+            qa_audit_exclude = {active_fam} if active_fam and active_fam not in ("", "unknown", "mock") else set()
             return self._run_audit(
                 active, runner, kind="qa", mode=self.mode, verification=verification, depth=depth,
+                exclude_families=qa_audit_exclude,
             )[0]
 
         def fix(round_idx: int, defects: list[str], feedback: str, runner: str) -> dict[str, Any]:
@@ -2930,12 +2953,15 @@ class FormationOrchestrator:
             candidate.update(verified=verification.passed, verification=verification.to_dict())
             if verification.status not in ("pass", "not_run"):
                 continue
-            audit_runner = self._different_runner(task.runner, reviewers)
+            cand_fam = self._attempt_family(attempt)
+            audit_runner = self._different_runner(task.runner, reviewers, family=cand_fam)
             if not audit_runner:
                 candidate["error"] = "No available read-only auditor from a different model family"
                 continue
+            cand_exclude = {cand_fam} if cand_fam and cand_fam not in ("", "unknown", "mock") else set()
             verdict, path = self._run_audit(
                 attempt, audit_runner, kind="candidate", mode="race", verification=verification,
+                exclude_families=cand_exclude,
             )
             candidate.update(audit=verdict.to_dict(), verdict_path=str(path))
             if verification.passed and verdict.passed:
@@ -2975,7 +3001,8 @@ class FormationOrchestrator:
         context.update(winner=selection, rank=rank, outcome=rank)
 
         if "audit" in self.spec.post_formations:
-            runner = self._different_runner(winner.task.runner, reviewers, avoid=verdict.model_family)
+            winner_fam = self._attempt_family(winner)
+            runner = self._different_runner(winner.task.runner, reviewers, family=winner_fam, avoid=verdict.model_family)
             if not runner:
                 return {**context, "ok": False, "passed": False, "reason": "post_audit_unavailable"}
             independent, path = self._run_audit(winner, runner, kind="independent_audit", mode="audit")
@@ -3455,8 +3482,15 @@ class FormationOrchestrator:
                             )
                             raw = self._navigator_response(navigator, driver, deadline, turns)
                             if raw is None:
+                                reviewer = replace(reviewer, handle=None, telemetry_meta={})
                                 raw = self._before_deadline(deadline, self._headless_audit, reviewer, depth="strict")
                             nav_quota_reason = self._quota_failure_reason(raw)
+                            driver_fam = self._attempt_family(driver)
+                            pair_exclude = (
+                                {driver_fam}
+                                if driver_fam and driver_fam not in ("", "unknown", "mock")
+                                else set()
+                            )
                             if nav_quota_reason:
                                 nav_meta = self._attempt_telemetry_meta(reviewer) or self._attempt_telemetry_meta(navigator)
                                 self._record_quota_exhaustion(
@@ -3469,12 +3503,7 @@ class FormationOrchestrator:
                                 )
                                 if nav_bucket and not resources_module.is_model_capacity_error(nav_quota_reason):
                                     tried_nav_buckets.add(nav_bucket)
-                                driver_fam = self._family(driver.task.runner)
-                                nav_exclude = (
-                                    {driver_fam}
-                                    if driver_fam and driver_fam not in ("", "unknown", "mock")
-                                    else set()
-                                )
+                                nav_exclude = pair_exclude
                                 while (
                                     nav_quota_reason
                                     and self.spec.qa_policy.enable_quota_failover
@@ -3524,7 +3553,12 @@ class FormationOrchestrator:
                                         max_failovers=max_failovers,
                                         from_bucket=nav_bucket,
                                     )
-                                    reviewer = replace(navigator, task=replace(navigator.task, work_dir=turn_dir))
+                                    reviewer = replace(
+                                        navigator,
+                                        task=replace(navigator.task, work_dir=turn_dir),
+                                        handle=None,
+                                        telemetry_meta={},
+                                    )
                                     raw = self._before_deadline(deadline, self._headless_audit, reviewer, depth="strict")
                                     nav_quota_reason = self._quota_failure_reason(raw)
                                     if nav_quota_reason:
@@ -3538,7 +3572,11 @@ class FormationOrchestrator:
                                         )
                                         if nav_bucket and not resources_module.is_model_capacity_error(nav_quota_reason):
                                             tried_nav_buckets.add(nav_bucket)
-                            verdict, path = self._submit_audit(reviewer, verification, raw, "navigator")
+                            verdict, path = self._submit_audit(
+                                reviewer, verification, raw, "navigator",
+                                exclude_families=pair_exclude,
+                                primary_family=driver_fam,
+                            )
                         defects = verdict.defects or ([] if verdict.passed else [verdict.summary])
                         feedback = "\n".join(dict.fromkeys([
                             verdict.summary, *defects, *([verification.output_tail] if not verification.passed else []),

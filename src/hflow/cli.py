@@ -1441,12 +1441,12 @@ def _submit_verdict(args: argparse.Namespace, run: dict, identity: WorkerIdentit
         if not attempt_id:
             return ""
         try:
-            events = ledger.list_events(run["run_id"], event_types=["worker_spawned"])
-            for ev in reversed(events):
-                if ev.attempt_id == attempt_id:
-                    fam = str((ev.payload or {}).get("model_family") or "").strip().lower()
-                    if fam:
-                        return fam
+            spawn_fn = getattr(ledger, "latest_attempt_spawn_meta", None)
+            if callable(spawn_fn):
+                meta = spawn_fn(run["run_id"], attempt_id)
+                fam = str((meta or {}).get("model_family") or "").strip().lower()
+                if fam:
+                    return fam
         except Exception:
             pass
         return ""
@@ -1469,11 +1469,14 @@ def _submit_verdict(args: argparse.Namespace, run: dict, identity: WorkerIdentit
     data.setdefault("task_id", identity.task_id or ExecutionSpec.from_dict(run["spec"]).task_id)
     data.setdefault("attempt_id", identity.attempt_id)
     data.setdefault("auditor_runner", identity.actor or "coordinator")
-    data.setdefault(
-        "model_family",
-        _launched_attempt_family(str(data.get("attempt_id") or ""))
-        or runner_family(data["auditor_runner"], stack=live_stack, ledger=ledger),
-    )
+    recorded_fam = _launched_attempt_family(str(data.get("attempt_id") or ""))
+    if recorded_fam:
+        data["model_family"] = recorded_fam
+    else:
+        data.setdefault(
+            "model_family",
+            runner_family(data["auditor_runner"], stack=live_stack, ledger=ledger),
+        )
     data.setdefault("summary", "")
     data["passed"] = parse_strict_bool(data.get("passed"), field_name="passed")
     data["verify_passed"] = parse_strict_bool(data.get("verify_passed", False), field_name="verify_passed")

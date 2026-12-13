@@ -2287,12 +2287,12 @@ def discover_claude_config(
         if cand_fam not in ("", "unknown", "claude"):
             default_proxy_family = cand_fam
     if not default_proxy_family and is_proxy_base_url:
-        mapped_families = {detect_model_family(target) for target in alias_targets.values()} - {"unknown"}
-        if len(mapped_families) == 1:
-            family = next(iter(mapped_families))
-            if family != "claude":
+        all_mapped_families = {detect_model_family(target) for target in alias_targets.values()}
+        if len(all_mapped_families) == 1:
+            family = next(iter(all_mapped_families))
+            if family not in ("", "unknown", "claude"):
                 default_proxy_family = family
-        if not mapped_families:
+        if not all_mapped_families:
             for hint_mid in (*session_hints, *stats_hints):
                 if _claude_rolling_alias(hint_mid):
                     continue
@@ -2306,7 +2306,8 @@ def discover_claude_config(
         target = alias_targets.get(alias, "")
         if target:
             parsed_target = parse_model_attributes("claude", target)
-            target_fam = parsed_target.family if parsed_target.family != "unknown" else (default_proxy_family or "unknown")
+            # Never borrow another alias's proxy family for an explicitly bound unrecognizable model.
+            target_fam = parsed_target.family if parsed_target.family else "unknown"
             display = (
                 f"Claude {alias.title()} -> {target} (proxy)"
                 if target_fam != "claude"
