@@ -25,7 +25,7 @@ from .contracts import (
 )
 from .fleet import GitBranchHub, RemoteTmuxExecutor, select_node
 from .formations import WorkerTask
-from .ledger import Ledger
+from .ledger import Ledger, LedgerError
 from .memory import SharedMemory
 from .qa_closeout import runner_family
 from .resources import ResourceManager
@@ -292,11 +292,13 @@ class HerdrFleetWorkerExecutor:
         if not fam:
             return
         extra_env["HFLOW_MODEL_FAMILY"] = fam
-        if attempt_id and self.ledger is not None:
+        update_fn = getattr(self.ledger, "update_attempt", None)
+        if attempt_id and callable(update_fn):
             try:
-                self.ledger.update_attempt(attempt_id, model_family=fam)
-            except Exception:
-                pass
+                update_fn(attempt_id, model_family=fam)
+            except LedgerError as exc:
+                if "unknown attempt" not in str(exc).lower():
+                    raise
 
     def spawn_worker(self, task: WorkerTask) -> dict[str, Any]:
         if self._abort_event.is_set():
@@ -1292,6 +1294,13 @@ class HerdrFleetWorkerExecutor:
             "verify_passed": True, "subject_sha": subject_sha,
             "run_id": self.spec.run_id or "", "task_id": self.spec.task_id,
         }
+        audit_meta: dict[str, str] = {}
+
+        def _attach_audit_meta(verdict: AuditVerdict) -> AuditVerdict:
+            if audit_meta:
+                setattr(verdict, "_telemetry_meta", dict(audit_meta))
+            return verdict
+
         try:
             base = subject_sha or memory_ops.freeze_git_snapshot(repo, work_dir)
             audit_dir = self._materialize(repo, branch, base, audit=True)
@@ -1318,7 +1327,6 @@ class HerdrFleetWorkerExecutor:
             identity = WorkerIdentity(
                 True, self.spec.run_id or "", self.spec.task_id, new_id("audit"), runner, "auditor",
             )
-            audit_meta: dict[str, str] = {}
             command, audit_meta = self._build_headless_cmd(runner, prompt, readonly=True)
             if audit_meta.get("model_family"):
                 context["model_family"] = str(audit_meta["model_family"])
@@ -1333,12 +1341,12 @@ class HerdrFleetWorkerExecutor:
             if proc.returncode == 0:
                 verdict = memory_ops.parse_strict_verdict_json(self._audit_text(stdout), **context)
                 if verdict.decision in ("pass", "fail"):
-                    return verdict
+                    return _attach_audit_meta(verdict)
                 # Zero exit with unparseable verdict (e.g. CLI printed a quota error and exited 0).
                 matched = resources.detect_quota_exhausted(stderr) or resources.detect_quota_exhausted(stdout)
                 if matched:
                     return self._quota_audit_verdict(runner, matched, telemetry_meta=audit_meta)
-                return verdict
+                return _attach_audit_meta(verdict)
             matched = resources.detect_quota_exhausted(stderr) or resources.detect_quota_exhausted(stdout)
             if matched:
                 return self._quota_audit_verdict(runner, matched, telemetry_meta=audit_meta)
@@ -1393,9 +1401,13 @@ class HerdrFleetWorkerExecutor:
                 )
             except Exception:
                 pass
-            return AuditVerdict(passed=False, decision="inconclusive", summary=str(exc), **context)
+            return _attach_audit_meta(
+                AuditVerdict(passed=False, decision="inconclusive", summary=str(exc), **context)
+            )
         except (OSError, RuntimeError, ValueError) as exc:
-            return AuditVerdict(passed=False, decision="inconclusive", summary=str(exc), **context)
+            return _attach_audit_meta(
+                AuditVerdict(passed=False, decision="inconclusive", summary=str(exc), **context)
+            )
         finally:
             if audit_dir:
                 self._remove_worktree(audit_dir, repo)

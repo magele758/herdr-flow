@@ -2563,12 +2563,13 @@ def launch_hc_worker(
             ]
             launch_attempt_id = str((extra_env or {}).get("HFLOW_ATTEMPT_ID") or "").strip()
             if launch_attempt_id and launch_ledger_db:
-                try:
-                    from hflow.ledger import Ledger
+                from hflow.ledger import Ledger, LedgerError
 
+                try:
                     Ledger(Path(launch_ledger_db)).update_attempt(launch_attempt_id, model_family=launch_fam)
-                except Exception:
-                    pass
+                except LedgerError as exc:
+                    if "unknown attempt" not in str(exc).lower():
+                        raise
 
     cmd = [
         hc_bin(), "run", "--bg", "--no-notify", "--name", hc_name, "--cwd", wt_dir,

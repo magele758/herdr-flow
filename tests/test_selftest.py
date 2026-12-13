@@ -5025,6 +5025,7 @@ class HerdrAppModProbeTests(unittest.TestCase):
     def test_audit_vrd_e537_three_regressions(self):
         """Regression tests for all 3 P1 findings from blind audit vrd-e537e4e4bd51."""
         import argparse
+        from contextlib import closing
         import sqlite3
         from hflow import cli as hflow_cli
         from hflow import executor as hflow_executor
@@ -5253,13 +5254,277 @@ class HerdrAppModProbeTests(unittest.TestCase):
                 )
                 orch_3._record_attempt_telemetry(att_local, ok=True, verify_passed=True)
 
-            with sqlite3.connect(l_3.db_path) as conn:
+            with closing(sqlite3.connect(l_3.db_path)) as conn:
                 rows_3 = conn.execute(
                     "SELECT runner_id, host_id, model_id, model_family FROM runner_telemetry ORDER BY id ASC"
                 ).fetchall()
             self.assertEqual(len(rows_3), 5)
             for row in rows_3:
                 self.assertEqual(row[3], "unknown", f"Unexpected family in runner_telemetry row: {row}")
+
+    def test_audit_vrd_1622_three_regressions(self):
+        """Regression tests for all 3 P1 findings from blind audit vrd-1622414a126b."""
+        import argparse
+        from contextlib import closing
+        import sqlite3
+        from hflow import cli as hflow_cli
+        from hflow import executor as hflow_executor
+        from hflow import formations, model_stack, qa_closeout, resources, v1_driver
+        from hflow.comms import EventComms
+        from hflow.contracts import ExecutionSpec, FleetNode, QaPolicy, RunnerProfile, WorkerIdentity
+        from hflow.ledger import Ledger
+        from hflow.memory import SharedMemory
+
+        with TemporaryDirectory() as tmp, _isolated_cli_home() as fake_home:
+            root = Path(tmp)
+            hflow_home = root / "hflow-home"
+            hflow_home.mkdir()
+            clean_env = {
+                "HFLOW_HOME": str(hflow_home),
+                "CODEX_HOME": str(fake_home / ".codex"),
+                "HC_TERMINAL_ID": "",
+                "ANTHROPIC_MODEL": "",
+                "ANTHROPIC_BASE_URL": "",
+                "ANTHROPIC_DEFAULT_SONNET_MODEL": "",
+                "ANTHROPIC_DEFAULT_OPUS_MODEL": "",
+                "ANTHROPIC_DEFAULT_HAIKU_MODEL": "",
+                "CLAUDE_CODE_SUBAGENT_MODEL": "",
+            }
+
+            # 1) Pre-spawn `attempts.model_family` DB update failure must FAIL CLOSED before spawning any child
+            #    across headless (`spawn_worker`/`send_fix`), SSH remote (`_spawn_remote`), and Herdr (`launch_hc_worker`).
+            (fake_home / ".claude" / "settings.json").write_text(
+                json.dumps({"model": "sonnet", "env": {"ANTHROPIC_DEFAULT_SONNET_MODEL": "gpt-5"}}),
+                encoding="utf-8",
+            )
+            (hflow_home / "config.json").write_text(json.dumps({}), encoding="utf-8")
+            repo_1 = root / "repo-1"
+            repo_1.mkdir()
+            subprocess.run(["git", "init", "-q"], cwd=repo_1, check=True)
+            subprocess.run(["git", "config", "user.email", "t@example.com"], cwd=repo_1, check=True)
+            subprocess.run(["git", "config", "user.name", "Test"], cwd=repo_1, check=True)
+            (repo_1 / "a.txt").write_text("v1\n", encoding="utf-8")
+            subprocess.run(["git", "add", "a.txt"], cwd=repo_1, check=True)
+            subprocess.run(["git", "commit", "-qm", "init"], cwd=repo_1, check=True)
+            base_sha = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=repo_1, text=True).strip()
+
+            l_1 = Ledger(db_path=root / "1622-1.db")
+            spec_1 = ExecutionSpec(
+                task_id="task-1622-1", project="demo", repo_path=str(repo_1),
+                title="fail-closed-lock", description="test", run_id="run-1622-1",
+            )
+            l_1.create_run(spec_1)
+            l_1.register_attempt("run-1622-1", "task-1622-1", "att-lock-1", runner="claude", role="worker", work_dir=str(repo_1))
+            l_1.update_attempt("att-lock-1", model_family="claude")
+            comms_1 = EventComms(l_1)
+            with mock.patch.dict(os.environ, clean_env, clear=False):
+                rm_1 = resources.ResourceManager(l_1)
+                exec_1 = hflow_executor.HerdrFleetWorkerExecutor(spec_1, ledger=l_1, comms=comms_1, resources=rm_1)
+                # (a) Headless spawn_worker fails closed when DB write is locked (Popen never called).
+                with (
+                    mock.patch.object(l_1, "update_attempt", side_effect=sqlite3.OperationalError("database is locked")),
+                    mock.patch("subprocess.Popen") as popen_mock,
+                ):
+                    task_lock = formations.WorkerTask(
+                        name="w", runner="claude", work_dir=str(repo_1),
+                        run_id="run-1622-1", task_id="task-1622-1", attempt_id="att-lock-1",
+                    )
+                    with self.assertRaises(sqlite3.OperationalError):
+                        exec_1.spawn_worker(task_lock)
+                    self.assertEqual(popen_mock.call_count, 0)
+
+                # (b) SSH remote `_spawn_remote` fails closed when DB write is locked (`remote_tmux.spawn` never called).
+                remote_node = FleetNode(
+                    id="gpu-1", host_alias="gpu-1", is_local=False, online=True, available_clis=("claude",),
+                )
+                task_remote = formations.WorkerTask(
+                    name="w-rem", runner="claude", work_dir=str(repo_1), readonly=True, base_sha=base_sha,
+                    run_id="run-1622-1", task_id="task-1622-1", attempt_id="att-lock-1", node=remote_node,
+                )
+                with (
+                    mock.patch.object(exec_1.git_hub, "push_base_branch", return_value={"ok": True, "endpoint": str(repo_1), "branch": "hf-base"}),
+                    mock.patch.object(exec_1.git_hub, "prepare_remote_worktree", return_value={"ok": True, "work_dir": "/tmp/rw", "branch": "hf-work"}),
+                    mock.patch.object(l_1, "update_attempt", side_effect=sqlite3.OperationalError("database is locked")),
+                    mock.patch.object(exec_1.remote_tmux, "spawn") as remote_spawn_mock,
+                ):
+                    with self.assertRaises(sqlite3.OperationalError):
+                        exec_1.spawn_worker(task_remote)
+                    self.assertEqual(remote_spawn_mock.call_count, 0)
+
+                # (c) Herdr `launch_hc_worker` fails closed when DB write is locked (`hc run` never called).
+                hc_batch = root / "hc-lock-batch"
+                hc_batch.mkdir()
+                with (
+                    mock.patch.object(Ledger, "update_attempt", side_effect=sqlite3.OperationalError("database is locked")),
+                    mock.patch.object(v1_driver, "run_cmd") as hc_run_mock,
+                ):
+                    with self.assertRaises(sqlite3.OperationalError):
+                        v1_driver.launch_hc_worker(
+                            {"name": "w", "runner": "claude", "worktree": str(repo_1), "prompt_file": str(hc_batch / "p.md")},
+                            "batch-1622",
+                            hc_batch,
+                            "go",
+                            hc_batch / "ready",
+                            "shared",
+                            extra_env={"HFLOW_ATTEMPT_ID": "att-lock-1", "HFLOW_LEDGER_DB": str(l_1.db_path)},
+                            inject_multi_agent=False,
+                        )
+                    self.assertEqual(hc_run_mock.call_count, 0)
+
+            # 2) `family="any"` with unconfirmed native default stays `unknown` on Claude (normal & empty model_flag),
+            #    and empty `model_flag=""` on Codex ignores un-sendable `pins` in `resolve_slot`.
+            (fake_home / ".claude" / "settings.json").write_text(json.dumps({}), encoding="utf-8")
+            l_2 = Ledger(db_path=root / "1622-2.db")
+            spec_2 = ExecutionSpec(
+                task_id="task-1622-2", project="demo", repo_path=str(repo_1),
+                title="any-unconfirmed", description="test", run_id="run-1622-2",
+            )
+            l_2.create_run(spec_2)
+            l_2.register_attempt("run-1622-2", "task-1622-2", "att-cl-any", runner="claude", role="worker", work_dir=str(repo_1))
+            l_2.register_attempt("run-1622-2", "task-1622-2", "att-cx-any", runner="codex", role="worker", work_dir=str(repo_1))
+            vfile_2 = root / "v-1622-2.json"
+            vfile_2.write_text(json.dumps({
+                "subject_sha": base_sha, "passed": True, "verify_passed": True, "summary": "ok",
+            }), encoding="utf-8")
+            comms_2 = EventComms(l_2)
+
+            for mode_name, cfg_payload in (
+                ("claude-normal-flag", {"model_stack": {"slots": {"claude": {"family": "any"}}}}),
+                (
+                    "claude-empty-flag",
+                    {
+                        "executors": {"claude": {"model_flag": ""}},
+                        "model_stack": {"slots": {"claude": {"family": "any"}}},
+                    },
+                ),
+            ):
+                (hflow_home / "config.json").write_text(json.dumps(cfg_payload), encoding="utf-8")
+                with mock.patch.dict(os.environ, clean_env, clear=False):
+                    st_2 = model_stack.ModelStack()
+                    res_cl = st_2.resolve_slot("claude", refresh=False)
+                    self.assertEqual(res_cl.source, "native", mode_name)
+                    self.assertEqual(res_cl.model_family, "unknown", mode_name)
+                    rm_2 = resources.ResourceManager(l_2)
+                    self.assertEqual(rm_2._profile("claude").model_family, "unknown", mode_name)
+                    self.assertEqual(qa_closeout.runner_family("claude", stack=st_2), "unknown", mode_name)
+                    orch_2 = formations.FormationOrchestrator(
+                        spec=spec_2, executor=mock.MagicMock(available_runners=None), ledger=l_2, comms=comms_2,
+                        memory=SharedMemory(l_2, comms_2), resources=rm_2, no_viz=True,
+                    )
+                    self.assertEqual(orch_2._family("claude"), "unknown", mode_name)
+                    v3_t2: dict[str, Any] = {}
+                    rm_2.build_headless_cmd("claude", "go", telemetry_out=v3_t2)
+                    self.assertEqual(v3_t2["model_family"], "unknown", mode_name)
+                    ident_cl = WorkerIdentity(True, "run-1622-2", "task-1622-2", "att-cl-any", "claude", "worker")
+                    v_cl = hflow_cli._submit_verdict(
+                        argparse.Namespace(file=str(vfile_2)), l_2.get_run("run-1622-2"), ident_cl, l_2,
+                    )
+                    self.assertEqual(v_cl.model_family, "unknown", mode_name)
+
+            # Empty `model_flag=""` on Codex with unconfirmed native default must NOT adopt un-sendable `pins.codex = "gpt-5"`.
+            (hflow_home / "config.json").write_text(
+                json.dumps({
+                    "executors": {"codex": {"model_flag": ""}},
+                    "model_stack": {
+                        "pins": {"codex": "gpt-5"},
+                        "slots": {"codex": {"family": "any"}},
+                    },
+                }),
+                encoding="utf-8",
+            )
+            with mock.patch.dict(os.environ, clean_env, clear=False):
+                st_cx = model_stack.ModelStack()
+                res_cx = st_cx.resolve_slot("codex", refresh=False)
+                self.assertEqual(res_cx.source, "native")
+                self.assertEqual(res_cx.model_id, "")
+                self.assertEqual(res_cx.model_family, "unknown")
+                self.assertFalse(res_cx.pinned)
+                self.assertEqual(qa_closeout.runner_family("codex", stack=st_cx), "unknown")
+                rm_cx = resources.ResourceManager(l_2)
+                orch_cx = formations.FormationOrchestrator(
+                    spec=spec_2, executor=mock.MagicMock(available_runners=None), ledger=l_2, comms=comms_2,
+                    memory=SharedMemory(l_2, comms_2), resources=rm_cx, no_viz=True,
+                )
+                self.assertEqual(orch_cx._family("codex"), "unknown")
+
+            # 3) Pair headless Navigator fallback propagates `run_audit` `AuditVerdict._telemetry_meta` into `navigator`
+            #    so `runner_telemetry` records `model_id="proxy/internal-prod"` and `model_family="unknown"` (not cached `"claude"`).
+            (fake_home / ".claude" / "settings.json").write_text(json.dumps({"model": "sonnet"}), encoding="utf-8")
+            (hflow_home / "config.json").write_text(json.dumps({}), encoding="utf-8")
+            l_3 = Ledger(db_path=root / "1622-3.db")
+            spec_3 = ExecutionSpec(
+                task_id="task-1622-3", project="demo", repo_path=str(repo_1),
+                title="pair-headless-nav-telemetry", description="test", run_id="run-1622-3",
+                formation="pair", runners=["codex", "claude"],
+                qa_policy=QaPolicy(max_fix_rounds=1, max_duration_secs=60, skip_audit=True),
+            )
+            comms_3 = EventComms(l_3)
+            env_3 = {**clean_env, "ANTHROPIC_MODEL": "proxy/internal-prod"}
+            with mock.patch.dict(os.environ, env_3, clear=False):
+                rm_3 = resources.ResourceManager(l_3)
+                real_exec_3 = hflow_executor.HerdrFleetWorkerExecutor(spec_3, ledger=l_3, comms=comms_3, resources=rm_3)
+                audit_payload = json.dumps({
+                    "passed": False, "decision": "fail", "summary": "needs fix",
+                    "defects": ["d1"], "evidence_refs": ["a.txt"],
+                })
+                real_subproc_run = subprocess.run
+
+                def _fake_run(cmd, *args, **kwargs):
+                    if cmd and Path(str(cmd[0])).name == "claude":
+                        return subprocess.CompletedProcess(cmd, 0, stdout=audit_payload, stderr="")
+                    return real_subproc_run(cmd, *args, **kwargs)
+
+                class _PairHeadlessExec:
+                    def __init__(self, inner):
+                        self._inner = inner
+                    def available_runners(self, readonly: bool = False):
+                        return [
+                            RunnerProfile("codex", "headless", "codex", "gpt-5", "openai", supports_readonly=True),
+                            RunnerProfile("claude", "headless", "claude", "sonnet", "claude", supports_readonly=True),
+                        ]
+                    def create_worktree(self, repo_path: str, branch: str, *, source_dir: str, base_sha: str = ""):
+                        return str(repo_1)
+                    def spawn_worker(self, task):
+                        return {
+                            "tid": f"t-{task.role}",
+                            "telemetry_meta": {
+                                "cli": task.runner,
+                                "model_id": "gpt-5" if task.runner == "codex" else "sonnet",
+                                "model_family": "openai" if task.runner == "codex" else "claude",
+                            },
+                        }
+                    def send_fix(self, handle, round_idx, defects, feedback_text):
+                        return handle
+                    def wait_worker(self, handle, timeout=60):
+                        return {"ok": True, "subject_sha": base_sha}
+                    def run_audit(self, work_dir, runner, *, depth="strict", subject_sha="", criteria=None, readonly=True):
+                        with mock.patch("subprocess.run", side_effect=_fake_run):
+                            return self._inner.run_audit(
+                                work_dir, runner, depth=depth, subject_sha=subject_sha,
+                                criteria=criteria, readonly=readonly,
+                            )
+                    def cleanup_worker(self, handle, *, remove_worktree=False):
+                        return True
+                    def write_checkpoint(self, path, checkpoint):
+                        Path(path).parent.mkdir(parents=True, exist_ok=True)
+                        Path(path).write_text(json.dumps(checkpoint), encoding="utf-8")
+
+                orch_3 = formations.FormationOrchestrator(
+                    spec=spec_3, executor=_PairHeadlessExec(real_exec_3), ledger=l_3, comms=comms_3,
+                    memory=SharedMemory(l_3, comms_3), resources=rm_3, no_viz=True,
+                )
+                # Force Pair navigator to take the headless fallback path (`_navigator_response` -> None).
+                with mock.patch.object(orch_3, "_navigator_response", return_value=None):
+                    orch_3.execute()
+
+            with closing(sqlite3.connect(l_3.db_path)) as conn:
+                nav_rows = conn.execute(
+                    "SELECT runner_id, model_id, model_family, role FROM runner_telemetry WHERE role = 'navigator' ORDER BY id ASC"
+                ).fetchall()
+            self.assertGreaterEqual(len(nav_rows), 1)
+            self.assertEqual(nav_rows[-1][0], "claude")
+            self.assertEqual(nav_rows[-1][1], "proxy/internal-prod")
+            self.assertEqual(nav_rows[-1][2], "unknown")
 
 
 if __name__ == "__main__":

@@ -1443,7 +1443,9 @@ class FormationOrchestrator:
                 (task.node is not None and not task.node.is_local)
                 or (handle_host and handle_host != "local")
             )
-            has_launched_meta = bool(launched_meta and ("model_id" in launched_meta or launched_meta.get("cli")))
+            has_launched_meta = bool(
+                launched_meta and ("model_id" in launched_meta or launched_meta.get("cli") or launched_meta.get("model_family"))
+            )
             pre_launch_failure = (not ok) and (attempt.handle is None) and (not has_launched_meta)
             exec_tuple = stack.runner_executor(runner)
             has_model_flag = bool(exec_tuple is None or str(exec_tuple[1].get("model_flag") or "").strip())
@@ -2183,8 +2185,19 @@ class FormationOrchestrator:
                 attempt.task.work_dir, attempt.task.runner, depth=depth, subject_sha=attempt.sha,
                 criteria=list(self.spec.criteria), readonly=True,
             )
+            meta = None
             if isinstance(raw, dict) and isinstance(raw.get("telemetry_meta"), dict):
-                attempt.telemetry_meta = {str(k): str(v or "") for k, v in raw["telemetry_meta"].items()}
+                meta = raw["telemetry_meta"]
+            elif isinstance(getattr(raw, "_telemetry_meta", None), dict):
+                meta = getattr(raw, "_telemetry_meta")
+            if meta:
+                attempt.telemetry_meta = {str(k): str(v or "") for k, v in meta.items()}
+            elif isinstance(raw, AuditVerdict) and str(raw.model_family or "").strip():
+                fam = str(raw.model_family).strip().lower()
+                attempt.telemetry_meta = {
+                    **attempt.telemetry_meta,
+                    "model_family": "unknown" if fam == "any" else fam,
+                }
             return raw
         except (OSError, RuntimeError, ValueError, subprocess.TimeoutExpired) as exc:
             summary = str(exc)
@@ -3573,6 +3586,10 @@ class FormationOrchestrator:
                             if raw is None:
                                 reviewer = replace(reviewer, handle=None, telemetry_meta={})
                                 raw = self._before_deadline(deadline, self._headless_audit, reviewer, depth="strict")
+                                if reviewer.telemetry_meta:
+                                    navigator.telemetry_meta = dict(reviewer.telemetry_meta)
+                                    if isinstance(navigator.handle, dict):
+                                        navigator.handle = {**navigator.handle, "telemetry_meta": dict(reviewer.telemetry_meta)}
                             nav_quota_reason = self._quota_failure_reason(raw)
                             driver_fam = self._attempt_family(driver)
                             pair_exclude = (
@@ -3649,6 +3666,10 @@ class FormationOrchestrator:
                                         telemetry_meta={},
                                     )
                                     raw = self._before_deadline(deadline, self._headless_audit, reviewer, depth="strict")
+                                    if reviewer.telemetry_meta:
+                                        navigator.telemetry_meta = dict(reviewer.telemetry_meta)
+                                        if isinstance(navigator.handle, dict):
+                                            navigator.handle = {**navigator.handle, "telemetry_meta": dict(reviewer.telemetry_meta)}
                                     nav_quota_reason = self._quota_failure_reason(raw)
                                     if nav_quota_reason:
                                         alt_meta = self._attempt_telemetry_meta(reviewer)
@@ -3712,7 +3733,7 @@ class FormationOrchestrator:
                 self._cleanup_attempt_worker(driver)
 
         if consensual:
-            nav_fam = self._family(navigator.task.runner)
+            nav_fam = self._attempt_family(navigator)
             pair_exclude = {nav_fam} if nav_fam and nav_fam not in ("", "unknown", "mock") else set()
             return self._qa_closeout(
                 driver,
