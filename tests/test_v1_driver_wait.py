@@ -1748,6 +1748,130 @@ class ManifestDriverWiringTests(unittest.TestCase):
                 )
                 self.assertFalse(entry.ok)
 
+    def test_v1_canary_failover_preserves_incident_model_and_stable_bucket_ranking(self) -> None:
+        from hflow import model_stack, resources
+        from hflow.ledger import Ledger
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            hflow_home = root / "hflow-home"
+            hflow_home.mkdir()
+            catalog = model_stack.CatalogSnapshot(
+                clis={
+                    "omp": model_stack.CliCatalogEntry(
+                        binary="omp",
+                        ok=True,
+                        models=[
+                            model_stack.DiscoveredModel(
+                                cli="omp", model_id="stable-gateway/glm-5",
+                                provider="stable-gateway", family="glm", source="omp",
+                            ),
+                            model_stack.DiscoveredModel(
+                                cli="omp", model_id="canary-gateway/glm-5",
+                                provider="canary-gateway", family="glm", source="omp",
+                            ),
+                        ],
+                    ),
+                }
+            )
+            (hflow_home / "config.json").write_text(json.dumps({
+                "model_stack": {
+                    "slots": {
+                        "omp": {
+                            "family": "glm",
+                            "include_patterns": [],
+                            "policy": "canary",
+                            "previous_stable": "stable-gateway/glm-5",
+                            "canary_model": "canary-gateway/glm-5",
+                            "canary_ratio": 0.5,
+                        }
+                    }
+                }
+            }), encoding="utf-8")
+            with patch.dict(os.environ, {"HFLOW_HOME": str(hflow_home)}, clear=False):
+                model_stack.save_catalog(catalog)
+                omp_telem: dict[str, str] = {}
+                with patch("hflow.model_stack.random.random", return_value=0.1):
+                    cmd = v1_driver._interactive_runner_command(
+                        "omp", "go", hflow_home, str(hflow_home), telemetry_out=omp_telem,
+                    )
+                self.assertIn("canary-gateway/glm-5", cmd)
+                self.assertEqual(omp_telem["model_id"], "canary-gateway/glm-5")
+                self.assertEqual(omp_telem["quota_bucket"], "omp:canary-gateway")
+
+                # Seed initial quota incident, then run failover runtime-failure + candidate ranking.
+                # Neither step may re-sample canary (which would draw stable-gateway/glm-5 on random()=0.9).
+                with patch("hflow.model_stack.random.random", side_effect=AssertionError("must not resample canary")):
+                    v1_driver._record_v1_incident(
+                        "omp", "usage limit reached", source="quota_exhausted",
+                        failure_domain="quota_exhausted", telemetry_meta=omp_telem,
+                    )
+                    v1_driver._record_quota_runtime_failure(
+                        "omp", "usage limit reached", telemetry_meta=omp_telem,
+                    )
+                    ranked = resources.rank_failover_candidates(
+                        "omp",
+                        ["omp:stable-gateway/glm-5", "codex"],
+                        tried_runners=("omp",),
+                        tried_buckets=(omp_telem["quota_bucket"],),
+                        failed_bucket=omp_telem["quota_bucket"],
+                    )
+                self.assertEqual(ranked[0], "omp:stable-gateway/glm-5")
+
+                ledger = Ledger(db_path=hflow_home / "ledger.db")
+                omp_incidents = [inc for inc in ledger.list_incidents() if inc["runner_id"] == "omp"]
+                self.assertTrue(omp_incidents)
+                self.assertTrue(all(inc["model_id"] == "canary-gateway/glm-5" for inc in omp_incidents))
+
+                # End-to-end _failover_quota_exhausted_worker path also never re-samples canary.
+                repo = root / "repo"
+                repo.mkdir()
+                batch_dir = root / "batch"
+                batch_dir.mkdir()
+                (batch_dir / "prompt-w1.md").write_text("task", encoding="utf-8")
+                worker = {
+                    "name": "w1",
+                    "runner": "omp",
+                    "tid": "t-old",
+                    "round": 1,
+                    "worktree": str(repo),
+                    "prompt_file": str(batch_dir / "prompt-w1.md"),
+                    "telemetry_meta": dict(omp_telem),
+                }
+                state = {"batch_id": "b1", "workers": [worker], "view": "hidden"}
+                tried_runners: list[str] = []
+                tried_buckets: list[str] = []
+                with (
+                    patch("hflow.model_stack.random.random", side_effect=AssertionError("must not resample canary")),
+                    patch.object(v1_driver, "close_worker_window_and_terminal", return_value=True),
+                    patch.object(v1_driver, "place_worker_windows"),
+                    patch.object(v1_driver, "save_state"),
+                    patch.object(v1_driver, "_publish_batch_viz"),
+                    patch.object(v1_driver, "launch_hc_worker", return_value={
+                        "tid": "t-new", "hc_name": "hf-new", "pre_turn": 0,
+                        "telemetry_meta": {"cli": "codex", "binary": "codex", "model_id": "gpt-5.4", "quota_bucket": "openai"},
+                    }),
+                    patch.object(v1_driver.shutil, "which", side_effect=lambda b: f"/mock/{b}" if b == "codex" else None),
+                    redirect_stderr(StringIO()),
+                ):
+                    new_runner = v1_driver._failover_quota_exhausted_worker(
+                        repo_root=str(repo),
+                        batch_id="b1",
+                        batch_dir=batch_dir,
+                        state=state,
+                        w=worker,
+                        info={"quota_error": "usage limit reached"},
+                        isolation="shared",
+                        auto_trust=True,
+                        tried_runners=tried_runners,
+                        tried_buckets=tried_buckets,
+                        duration_secs=1.0,
+                    )
+                self.assertEqual(new_runner, "codex")
+                self.assertEqual(tried_buckets, ["omp:canary-gateway"])
+                omp_incidents_after = [inc for inc in ledger.list_incidents() if inc["runner_id"] == "omp"]
+                self.assertTrue(all(inc["model_id"] == "canary-gateway/glm-5" for inc in omp_incidents_after))
+
 
 if __name__ == "__main__":
     unittest.main()

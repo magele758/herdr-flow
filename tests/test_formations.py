@@ -1966,7 +1966,11 @@ class FormationTests(unittest.TestCase):
         self.assertEqual(self.ledger.list_active_claims(workspace=ws), [])
 
 
-class AdaptHookWiringTests(FormationTests):
+class AdaptHookWiringTests(unittest.TestCase):
+    setUp = FormationTests.setUp
+    spec = FormationTests.spec
+    orchestrator = FormationTests.orchestrator
+
     def _prepared(self, attempt_id: str = "att-adapt-hook"):
         spec = self.spec("solo")
         orch = self.orchestrator(spec)
@@ -2141,12 +2145,105 @@ class AdaptHookWiringTests(FormationTests):
         self.assertIn(("jsonl", '{"type":"model"}'), kinds)
         self.assertIn(("text", "plain banner"), kinds)
         self.assertIn(("text", "stderr banner"), kinds)
-        self.assertIn(("jsonl", '{"kind":"tail"}'), kinds)
-        self.assertIn(("text", "remote banner"), kinds)
+        self.assertNotIn(("jsonl", '{"kind":"tail"}'), kinds)
+        self.assertIn(("text", '{"kind":"tail"}\nremote banner'), kinds)
         stderr = next(item for item in seen if item[1] == "stderr banner")
         self.assertEqual(stderr[2]["source"], "stderr")
         self.assertEqual(stderr[2]["attempt_id"], "att-side")
         self.assertEqual(stderr[2]["run_id"], "run-side")
+
+    def test_formation_canary_telemetry_and_failover_use_launched_handle_metadata(self) -> None:
+        from hflow import model_stack, resources as resources_mod
+
+        hflow_home = self.root / "canary-home"
+        hflow_home.mkdir()
+        catalog = model_stack.CatalogSnapshot(
+            clis={
+                "omp": model_stack.CliCatalogEntry(
+                    binary="omp",
+                    ok=True,
+                    models=[
+                        model_stack.DiscoveredModel(
+                            cli="omp", model_id="stable-gateway/glm-5",
+                            provider="stable-gateway", family="glm", source="omp",
+                        ),
+                        model_stack.DiscoveredModel(
+                            cli="omp", model_id="canary-gateway/glm-5",
+                            provider="canary-gateway", family="glm", source="omp",
+                        ),
+                    ],
+                ),
+            }
+        )
+        (hflow_home / "config.json").write_text(json.dumps({
+            "model_stack": {
+                "slots": {
+                    "omp": {
+                        "family": "glm",
+                        "include_patterns": [],
+                        "policy": "canary",
+                        "previous_stable": "stable-gateway/glm-5",
+                        "canary_model": "canary-gateway/glm-5",
+                        "canary_ratio": 0.5,
+                    }
+                }
+            }
+        }), encoding="utf-8")
+
+        with patch.dict(os.environ, {"HFLOW_HOME": str(hflow_home), "HFLOW_DISABLE_ADAPT_HOOKS": "1"}, clear=False):
+            model_stack.save_catalog(catalog)
+            rm = resources_mod.ResourceManager(self.ledger)
+
+            # Headless build captures exact launched canary telemetry_out without drifting.
+            headless_meta: dict[str, str] = {}
+            with patch("hflow.model_stack.random.random", return_value=0.1):
+                cmd = rm.build_headless_cmd("omp", "inspect", telemetry_out=headless_meta)
+            self.assertIn("canary-gateway/glm-5", cmd)
+            self.assertEqual(headless_meta["model_id"], "canary-gateway/glm-5")
+            self.assertEqual(headless_meta["quota_bucket"], "omp:canary-gateway")
+            self.assertEqual(headless_meta["policy"], "canary")
+
+            # Formation pre-selected profile had stable-gateway/glm-5, while launched handle ran canary-gateway/glm-5.
+            spec = self.spec("solo")
+            orch = self.orchestrator(spec)
+            orch.no_viz = True
+            orch.mode = "solo"
+            record = self.ledger.create_run(spec, base_sha=self.base, resolved_mode="solo")
+            orch.run_id = record["run_id"]
+            orch.base_sha = self.base
+            orch._profiles["omp"] = RunnerProfile(
+                id="omp", tier="low", adapter="omp", binary="omp",
+                model_id="stable-gateway/glm-5", model_family="glm",
+                quota_bucket="omp:stable-gateway",
+            )
+            self.ledger.register_attempt(
+                orch.run_id, spec.task_id, "att-canary", runner="omp", role="shard", work_dir=str(self.repo),
+            )
+            attempt = _Attempt(
+                WorkerTask("shard", "omp", str(self.repo), run_id=orch.run_id, task_id=spec.task_id, attempt_id="att-canary", role="shard", base_sha=self.base),
+                handle={"tid": "t-canary", "telemetry_meta": dict(headless_meta)},
+                sha=self.base,
+                started_at=time.monotonic() - 1.0,
+            )
+            with patch("hflow.model_stack.random.random", side_effect=AssertionError("must not resample canary")):
+                orch._complete(attempt, status="completed")
+
+            events = self.ledger.list_events(orch.run_id, event_types=["job.finished"])
+            self.assertEqual(events[-1].payload.get("requested_model"), "canary-gateway/glm-5")
+            slot_stats = self.ledger.summarize_runner_telemetry(group_by="slot_model")
+            self.assertIn("omp|omp:canary-gateway/glm-5", slot_stats)
+            self.assertNotIn("omp|omp:stable-gateway/glm-5", slot_stats)
+
+            # v3 quota exhaustion also records exact launched canary model and bucket without re-sampling.
+            with patch("hflow.model_stack.random.random", side_effect=AssertionError("must not resample canary")):
+                orch._record_quota_exhaustion(
+                    "omp", "usage limit reached", host_id="local", telemetry_meta=headless_meta,
+                )
+            self.assertIn("omp:canary-gateway", orch._exhausted_buckets)
+            self.assertNotIn("omp:stable-gateway", orch._exhausted_buckets)
+            incidents = [inc for inc in self.ledger.list_incidents() if inc["runner_id"] == "omp"]
+            self.assertTrue(incidents)
+            self.assertTrue(all(inc["model_id"] == "canary-gateway/glm-5" for inc in incidents))
 
 
 if __name__ == "__main__":

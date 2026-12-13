@@ -34,6 +34,7 @@ TIERS: dict[str, tuple[str, ...]] = {
         "tests.test_bundler_and_opc.OpcContractTests",
         "tests.test_cli.CliTests",
         "tests.test_formations.RoutingTests",
+        "tests.test_formations.AdaptHookWiringTests",
         "tests.test_memory.ScopeAndBoardTests",
         "tests.test_memory.VerdictTests",
         "tests.test_memory.SharedMemoryTests",

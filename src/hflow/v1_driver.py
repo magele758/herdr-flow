@@ -3100,6 +3100,7 @@ def select_v1_failover_runner(
     *,
     tried_runners=(),
     tried_buckets=(),
+    failed_bucket: str | None = None,
     available_check=None,
     health_check=None,
 ) -> str | None:
@@ -3167,6 +3168,7 @@ def select_v1_failover_runner(
         candidates,
         tried_runners=tried_runners,
         tried_buckets=tried_buckets,
+        failed_bucket=failed_bucket,
     )
     return ranked[0] if ranked else None
 
@@ -3186,7 +3188,12 @@ def _load_worker_prompt_text(w: dict, batch_dir: Path) -> str:
     return ""
 
 
-def _record_quota_runtime_failure(runner: str, text: str) -> None:
+def _record_quota_runtime_failure(
+    runner: str,
+    text: str,
+    *,
+    telemetry_meta: dict[str, str] | None = None,
+) -> None:
     """Best-effort ResourceManager backoff for a quota-exhausted v1 runner."""
     try:
         from hflow import resources
@@ -3194,7 +3201,13 @@ def _record_quota_runtime_failure(runner: str, text: str) -> None:
         ledger = _v1_existing_ledger()
         if ledger is None:
             return
-        resources.ResourceManager(ledger).record_runtime_failure(runner, text or "quota_exhausted")
+        kwargs: dict[str, Any] = {}
+        if isinstance(telemetry_meta, dict) and telemetry_meta.get("cli"):
+            kwargs["binary"] = str(telemetry_meta.get("binary") or telemetry_meta.get("cli") or "")
+            kwargs["model_id"] = str(telemetry_meta.get("model_id") or "")
+        resources.ResourceManager(ledger).record_runtime_failure(
+            runner, text or "quota_exhausted", **kwargs,
+        )
     except Exception:
         pass
 
@@ -3224,10 +3237,10 @@ def _failover_quota_exhausted_worker(
     quota_err = ""
     if isinstance(info, dict):
         quota_err = str(info.get("quota_error") or "")
-    _record_quota_runtime_failure(old_runner, quota_err or "quota_exhausted")
+    old_meta = w.get("telemetry_meta") if isinstance(w.get("telemetry_meta"), dict) else None
+    _record_quota_runtime_failure(old_runner, quota_err or "quota_exhausted", telemetry_meta=old_meta)
     if old_runner and old_runner not in tried_runners:
         tried_runners.append(old_runner)
-    old_meta = w.get("telemetry_meta") if isinstance(w.get("telemetry_meta"), dict) else None
     bucket = str((old_meta or {}).get("quota_bucket") or "").strip()
     if not bucket:
         try:
@@ -3243,6 +3256,7 @@ def _failover_quota_exhausted_worker(
         old_runner,
         tried_runners=tuple(tried_runners),
         tried_buckets=tuple(tried_buckets),
+        failed_bucket=bucket,
     )
     ts_label = time.strftime("%H:%M:%S")
     if not new_runner or new_runner == old_runner:

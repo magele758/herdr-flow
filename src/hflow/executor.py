@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import inspect
 import json
 import os
 from pathlib import Path
@@ -311,7 +312,9 @@ class HerdrFleetWorkerExecutor:
             else:
                 if not task.readonly and task.branch:
                     prompt += "\n\nFinish by committing your changes to the current task branch."
-                command = self.resources.build_headless_cmd(task.runner, prompt, readonly=task.readonly)
+                command, launch_telemetry = self._build_headless_cmd(task.runner, prompt, readonly=task.readonly)
+                if launch_telemetry:
+                    handle["telemetry_meta"] = launch_telemetry
                 handle["proc"] = subprocess.Popen(
                     command, cwd=handle["work_dir"], env={**os.environ, **extra_env},
                     stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
@@ -391,7 +394,9 @@ class HerdrFleetWorkerExecutor:
         session = f"hf-{namespace}"
         if not task.readonly:
             prompt += "\n\nFinish by committing your changes on the current branch. The coordinator handles the push."
-        argv = self.resources.build_headless_cmd(task.runner, prompt, readonly=task.readonly)
+        argv, launch_telemetry = self._build_headless_cmd(task.runner, prompt, readonly=task.readonly)
+        if launch_telemetry:
+            handle["telemetry_meta"] = launch_telemetry
         command = shlex.join(["env", *(f"{key}={value}" for key, value in extra_env.items()), *argv])
         push = ""
         if not task.readonly:
@@ -413,6 +418,29 @@ class HerdrFleetWorkerExecutor:
         _require_ok(launch, "Launch remote worker")
         handle["ready_file"] = launch["ready_file"]
 
+    def _build_headless_cmd(
+        self,
+        runner: str,
+        prompt: str,
+        *,
+        readonly: bool = False,
+    ) -> tuple[list[str], dict[str, str]]:
+        fn = self.resources.build_headless_cmd
+        meta: dict[str, str] = {}
+        accepts_telemetry = False
+        try:
+            params = inspect.signature(fn).parameters
+            accepts_telemetry = "telemetry_out" in params or any(
+                item.kind is inspect.Parameter.VAR_KEYWORD for item in params.values()
+            )
+        except (TypeError, ValueError):
+            accepts_telemetry = False
+        if accepts_telemetry:
+            cmd = fn(runner, prompt, readonly=readonly, telemetry_out=meta)
+        else:
+            cmd = fn(runner, prompt, readonly=readonly)
+        return cmd, meta
+
     def _record_headless_incident(
         self,
         handle: dict,
@@ -424,13 +452,20 @@ class HerdrFleetWorkerExecutor:
         try:
             from . import selftest
             task = handle["task"]
-            profile = self.resources._profile(task.runner) if self.resources is not None else None
+            launched_meta = handle.get("telemetry_meta") if isinstance(handle.get("telemetry_meta"), dict) else None
+            if launched_meta and launched_meta.get("cli"):
+                binary = str(launched_meta.get("binary") or launched_meta.get("cli") or "")
+                model_id = str(launched_meta.get("model_id") or "")
+            else:
+                profile = self.resources._profile(task.runner) if self.resources is not None else None
+                binary = profile.binary if profile is not None else ""
+                model_id = profile.model_id if profile is not None else ""
             selftest.record_incident(
                 self.ledger,
                 text=text,
                 runner_id=task.runner,
-                binary=profile.binary if profile is not None else "",
-                model_id=profile.model_id if profile is not None else "",
+                binary=binary,
+                model_id=model_id,
                 host_id=str(handle.get("host") or "local"),
                 run_id=task.run_id or self.spec.run_id or "",
                 formation=self.spec.formation,
@@ -512,8 +547,15 @@ class HerdrFleetWorkerExecutor:
         runner = str(handle.get("runner") or "") if isinstance(handle, dict) else ""
         if not runner and task is not None:
             runner = str(getattr(task, "runner", "") or "")
-        cli = runner.split(":", 1)[0] if runner else ""
+        launched_meta = (
+            handle.get("telemetry_meta")
+            if isinstance(handle, dict) and isinstance(handle.get("telemetry_meta"), dict)
+            else None
+        )
+        cli = str((launched_meta or {}).get("cli") or "").strip() or (runner.split(":", 1)[0] if runner else "")
         requested = str(handle.get("requested_model") or "") if isinstance(handle, dict) else ""
+        if not requested and launched_meta:
+            requested = str(launched_meta.get("model_id") or "").strip()
         if not requested and ":" in runner:
             requested = runner.split(":", 1)[1].strip()
         slot = str(handle.get("name") or "") if isinstance(handle, dict) else ""
@@ -1228,7 +1270,8 @@ class HerdrFleetWorkerExecutor:
             identity = WorkerIdentity(
                 True, self.spec.run_id or "", self.spec.task_id, new_id("audit"), runner, "auditor",
             )
-            command = self.resources.build_headless_cmd(runner, prompt, readonly=True)
+            audit_meta: dict[str, str] = {}
+            command, audit_meta = self._build_headless_cmd(runner, prompt, readonly=True)
             proc = subprocess.run(
                 command, cwd=audit_dir, stdin=subprocess.DEVNULL,
                 capture_output=True, text=True, errors="replace",
@@ -1252,13 +1295,19 @@ class HerdrFleetWorkerExecutor:
             err_msg = (stderr or stdout)[-1200:] or f"Auditor exited {proc.returncode}"
             try:
                 from . import selftest
-                profile = self.resources._profile(runner) if self.resources is not None else None
+                if audit_meta.get("cli"):
+                    audit_binary = str(audit_meta.get("binary") or audit_meta.get("cli") or "")
+                    audit_model = str(audit_meta.get("model_id") or "")
+                else:
+                    profile = self.resources._profile(runner) if self.resources is not None else None
+                    audit_binary = profile.binary if profile is not None else ""
+                    audit_model = profile.model_id if profile is not None else ""
                 selftest.record_incident(
                     self.ledger,
                     text=err_msg,
                     runner_id=runner,
-                    binary=profile.binary if profile is not None else "",
-                    model_id=profile.model_id if profile is not None else "",
+                    binary=audit_binary,
+                    model_id=audit_model,
                     run_id=self.spec.run_id or "",
                     formation=self.spec.formation,
                     source="headless_audit",
@@ -1269,13 +1318,19 @@ class HerdrFleetWorkerExecutor:
         except subprocess.TimeoutExpired as exc:
             try:
                 from . import selftest
-                profile = self.resources._profile(runner) if self.resources is not None else None
+                if audit_meta.get("cli"):
+                    audit_binary = str(audit_meta.get("binary") or audit_meta.get("cli") or "")
+                    audit_model = str(audit_meta.get("model_id") or "")
+                else:
+                    profile = self.resources._profile(runner) if self.resources is not None else None
+                    audit_binary = profile.binary if profile is not None else ""
+                    audit_model = profile.model_id if profile is not None else ""
                 selftest.record_incident(
                     self.ledger,
                     text=f"Headless auditor timed out: {exc}",
                     runner_id=runner,
-                    binary=profile.binary if profile is not None else "",
-                    model_id=profile.model_id if profile is not None else "",
+                    binary=audit_binary,
+                    model_id=audit_model,
                     run_id=self.spec.run_id or "",
                     formation=self.spec.formation,
                     source="headless_audit",

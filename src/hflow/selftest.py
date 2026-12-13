@@ -3058,7 +3058,12 @@ def _run_live_smoke(
                 )
         nonce = f"HFLOW_SMOKE_{secrets.token_hex(4)}"
         prompt = f"Reply with exactly the token: {nonce}"
-        cmd = rm.build_headless_cmd(runner_id, prompt, readonly=profile.supports_readonly)
+        smoke_meta: dict[str, Any] = {}
+        cmd = rm.build_headless_cmd(
+            runner_id, prompt, readonly=profile.supports_readonly, telemetry_out=smoke_meta,
+        )
+        smoke_binary = str(smoke_meta.get("binary") or profile.binary or "")
+        smoke_model = str(model_slug or smoke_meta.get("model_id") or profile.model_id or "")
         if model_slug:
             manifest = _load_cli_manifest(canonical_cli or profile.binary)
             model_flag = manifest.argv.model_flag if manifest is not None else "--model"
@@ -3073,7 +3078,7 @@ def _run_live_smoke(
                 probe = shadow_sandbox.run_shadow_probe(
                     canonical_cli or profile.binary,
                     cmd,
-                    model_id=str(profile.model_id or ""),
+                    model_id=smoke_model,
                     nonce=nonce,
                     timeout_secs=30.0,
                     use_sandbox_exec=use_sandbox_exec,
@@ -3118,14 +3123,19 @@ def _run_live_smoke(
         except subprocess.TimeoutExpired as exc:
             dur = int((time.monotonic() - started) * 1000)
             if ledger is not None:
-                rm.record_runtime_failure(runner_id, f"live smoke timeout: {exc}")
+                rm.record_runtime_failure(
+                    runner_id,
+                    f"live smoke timeout: {exc}",
+                    binary=smoke_binary,
+                    model_id=smoke_model,
+                )
                 if record_incidents_flag:
                     record_incident(
                         ledger,
                         text=f"Live smoke timed out for {runner_id}: {exc}",
                         runner_id=runner_id,
-                        binary=profile.binary,
-                        model_id=profile.model_id,
+                        binary=smoke_binary,
+                        model_id=smoke_model,
                         source="live_smoke",
                         failure_domain="probe_timeout",
                     )
@@ -3202,15 +3212,20 @@ def _run_live_smoke(
         elif proc.returncode == 0 and not nonce_in_assistant:
             diag = "smoke_echo_only" if nonce_in_raw else "smoke_parse_error"
         if ledger is not None:
-            health = rm.record_runtime_failure(runner_id, out or f"exit={proc.returncode}")
+            health = rm.record_runtime_failure(
+                runner_id,
+                out or f"exit={proc.returncode}",
+                binary=smoke_binary,
+                model_id=smoke_model,
+            )
             dom = health.failure_domain or diag
             if record_incidents_flag:
                 record_incident(
                     ledger,
                     text=out or f"live smoke exited {proc.returncode} without assistant nonce ({diag})",
                     runner_id=runner_id,
-                    binary=profile.binary,
-                    model_id=profile.model_id,
+                    binary=smoke_binary,
+                    model_id=smoke_model,
                     source="live_smoke",
                     failure_domain=dom,
                 )

@@ -1355,6 +1355,13 @@ class FormationOrchestrator:
         except Exception:
             return
 
+    @staticmethod
+    def _attempt_telemetry_meta(attempt: _Attempt | None) -> dict[str, str]:
+        handle = getattr(attempt, "handle", None)
+        if isinstance(handle, dict) and isinstance(handle.get("telemetry_meta"), dict):
+            return {str(k): str(v or "") for k, v in handle["telemetry_meta"].items()}
+        return {}
+
     def _record_attempt_telemetry(
         self,
         attempt: _Attempt,
@@ -1374,12 +1381,17 @@ class FormationOrchestrator:
             record_fn = getattr(self.ledger, "record_runner_telemetry", None)
             if not callable(record_fn):
                 return "", provider_model
+            launched_meta = self._attempt_telemetry_meta(attempt)
             runner = task.runner
             stack, cli_name, rule = self._runner_model_binding(runner)
-            profile = self._profiles.get(runner)
-            if profile is None and self.resources is not None:
-                profile = self.resources._profile(_runner_id(runner))
-            effective_model = profile.model_id if profile is not None else ""
+            if launched_meta.get("cli", "").strip():
+                cli_name = launched_meta["cli"].strip()
+            effective_model = launched_meta.get("model_id", "").strip()
+            if not effective_model:
+                profile = self._profiles.get(runner)
+                if profile is None and self.resources is not None:
+                    profile = self.resources._profile(_runner_id(runner))
+                effective_model = profile.model_id if profile is not None else ""
             if not effective_model:
                 try:
                     canon = runner if ":" in runner else _runner_id(runner)
@@ -1389,7 +1401,14 @@ class FormationOrchestrator:
                     pass
             # model_id stays the requested model. The served model is an annotation.
             requested_model = effective_model
-            family = self._family(runner)
+            launched_family = launched_meta.get("model_family", "").strip()
+            if launched_family and launched_family != "unknown":
+                family = launched_family
+            elif launched_meta.get("model_id", "").strip():
+                detected_family = model_stack.detect_model_family(effective_model)
+                family = detected_family if detected_family != "unknown" else self._family(runner)
+            else:
+                family = self._family(runner)
             duration_secs = (
                 max(0.0, time.monotonic() - attempt.started_at)
                 if attempt.started_at > 0
@@ -1403,18 +1422,22 @@ class FormationOrchestrator:
                     dom = cat if cat != "unknown" else "worker_error"
                 except Exception:
                     dom = "worker_error"
-            policy = "native"
-            if ":" in runner:
-                policy = "explicit"
-            elif rule is not None:
-                policy = rule.effective_policy(pinned=bool(v1_driver.slot_pin_model(stack, rule.slot)))
-            dialect = cli_name or "unknown"
-            if cli_name == "cursor-agent":
-                try:
-                    unified, _ = stack.cursor_capabilities(catalog=stack.catalog())
-                    dialect = "unified" if unified else "legacy"
-                except Exception:
-                    dialect = "unknown"
+            policy = launched_meta.get("policy", "").strip()
+            if not policy:
+                policy = "native"
+                if ":" in runner:
+                    policy = "explicit"
+                elif rule is not None:
+                    policy = rule.effective_policy(pinned=bool(v1_driver.slot_pin_model(stack, rule.slot)))
+            dialect = launched_meta.get("dialect", "").strip()
+            if not dialect:
+                dialect = cli_name or "unknown"
+                if cli_name == "cursor-agent":
+                    try:
+                        unified, _ = stack.cursor_capabilities(catalog=stack.catalog())
+                        dialect = "unified" if unified else "legacy"
+                    except Exception:
+                        dialect = "unknown"
             scope_id = next((
                 value for event in observations if (value := str(event.get("scope_id") or "").strip())
             ), task.task_id or task.run_id or self.run_id or "default")
@@ -1583,20 +1606,38 @@ class FormationOrchestrator:
                 return matched
         return None
 
-    def _record_quota_exhaustion(self, runner: str, reason: str, *, host_id: str = "local") -> None:
+    def _record_quota_exhaustion(
+        self,
+        runner: str,
+        reason: str,
+        *,
+        host_id: str = "local",
+        telemetry_meta: dict[str, str] | None = None,
+    ) -> None:
         rid = _runner_id(runner)
-        bucket = resources_module.runner_quota_bucket(rid, self._profiles)
+        launched_bucket = str((telemetry_meta or {}).get("quota_bucket") or "").strip()
+        bucket = launched_bucket or resources_module.runner_quota_bucket(rid, self._profiles)
         model_scoped = resources_module.is_model_capacity_error(reason)
         with self._failover_lock:
             if rid:
                 self._exhausted_runners.add(rid)
             if bucket and not model_scoped:
                 self._exhausted_buckets.add(bucket)
-        if self.resources is not None and callable(getattr(self.resources, "record_runtime_failure", None)):
+        record_fn = getattr(self.resources, "record_runtime_failure", None) if self.resources is not None else None
+        if callable(record_fn):
             failure_text = reason if resources_module.is_quota_exhausted(reason) else (
                 f"quota_exhausted: {reason}" if reason else "quota_exhausted"
             )
-            self.resources.record_runtime_failure(rid or runner, failure_text, host_id=host_id)
+            extra_kwargs: dict[str, str] = {}
+            if isinstance(telemetry_meta, dict) and telemetry_meta.get("cli"):
+                extra_kwargs = self._supported_telemetry_metadata(
+                    record_fn,
+                    {
+                        "binary": str(telemetry_meta.get("binary") or telemetry_meta.get("cli") or ""),
+                        "model_id": str(telemetry_meta.get("model_id") or ""),
+                    },
+                )
+            record_fn(rid or runner, failure_text, host_id=host_id, **extra_kwargs)
 
     def _pick_failover_runner(
         self,
@@ -1605,6 +1646,7 @@ class FormationOrchestrator:
         *,
         tried_runners: set[str] | tuple[str, ...] = (),
         tried_buckets: set[str] | tuple[str, ...] = (),
+        failed_bucket: str | None = None,
         exclude_families: set[str] | tuple[str, ...] = (),
         require_readonly: bool = False,
         allow_same_bucket_fallback: bool = True,
@@ -1622,6 +1664,7 @@ class FormationOrchestrator:
             candidates,
             tried_runners=all_tried_runners,
             tried_buckets=all_tried_buckets,
+            failed_bucket=failed_bucket,
             exclude_families=exclude_families,
             profiles=self._profiles,
             family_fn=self._family,
@@ -1686,8 +1729,12 @@ class FormationOrchestrator:
         error_excerpt: str,
         failover_round: int,
         max_failovers: int,
+        from_bucket: str = "",
     ) -> None:
-        from_bucket = resources_module.runner_quota_bucket(from_runner, self._profiles)
+        resolved_from_bucket = (
+            str(from_bucket).strip()
+            or resources_module.runner_quota_bucket(from_runner, self._profiles)
+        )
         to_bucket = resources_module.runner_quota_bucket(to_runner, self._profiles)
         excerpt = self._redact_quota_excerpt(error_excerpt, fallback="quota_exhausted", max_len=180)
         self._event(
@@ -1696,7 +1743,7 @@ class FormationOrchestrator:
             attempt_id=to_attempt_id,
             from_runner=from_runner,
             to_runner=to_runner,
-            from_bucket=from_bucket,
+            from_bucket=resolved_from_bucket,
             to_bucket=to_bucket,
             from_attempt_id=from_attempt_id,
             to_attempt_id=to_attempt_id,
@@ -1773,7 +1820,10 @@ class FormationOrchestrator:
             if not quota_reason:
                 break
             host_id = (attempt.task.node.id or attempt.task.node.host_alias) if attempt.task.node else "local"
-            self._record_quota_exhaustion(attempt.task.runner, quota_reason, host_id=host_id)
+            launched_meta = self._attempt_telemetry_meta(attempt)
+            self._record_quota_exhaustion(
+                attempt.task.runner, quota_reason, host_id=host_id, telemetry_meta=launched_meta,
+            )
             redacted_reason = self._redact_quota_excerpt(quota_reason)
             if attempt.teardown_failed:
                 attempt.error = (
@@ -1784,7 +1834,10 @@ class FormationOrchestrator:
             if not self.spec.qa_policy.enable_quota_failover or failover_round >= max_failovers:
                 break
             from_runner = attempt.task.runner
-            from_bucket = resources_module.runner_quota_bucket(from_runner, self._profiles)
+            from_bucket = (
+                launched_meta.get("quota_bucket", "").strip()
+                or resources_module.runner_quota_bucket(from_runner, self._profiles)
+            )
             if from_bucket and not resources_module.is_model_capacity_error(quota_reason):
                 seen_buckets.add(from_bucket)
             seen_runners.add(_runner_id(from_runner))
@@ -1796,6 +1849,7 @@ class FormationOrchestrator:
                     pool,
                     tried_runners=seen_runners,
                     tried_buckets=seen_buckets,
+                    failed_bucket=from_bucket,
                     exclude_families=exclude_families,
                     require_readonly=attempt.task.readonly,
                     allow_same_bucket_fallback=True,
@@ -1857,6 +1911,7 @@ class FormationOrchestrator:
                 error_excerpt=quota_reason,
                 failover_round=failover_round,
                 max_failovers=max_failovers,
+                from_bucket=from_bucket,
             )
             if callable(on_replace):
                 on_replace(replacement)
@@ -2030,13 +2085,19 @@ class FormationOrchestrator:
                     quota_reason = self._quota_failure_reason(raw)
                     if not quota_reason:
                         break
-                    self._record_quota_exhaustion(attempt.task.runner, quota_reason, host_id="local")
+                    launched_meta = self._attempt_telemetry_meta(attempt)
+                    self._record_quota_exhaustion(
+                        attempt.task.runner, quota_reason, host_id="local", telemetry_meta=launched_meta,
+                    )
                     if not self.spec.qa_policy.enable_quota_failover or failover_round >= max_failovers:
                         attempt_status = "failed"
                         attempt_error = quota_reason
                         break
                     from_runner = attempt.task.runner
-                    from_bucket = resources_module.runner_quota_bucket(from_runner, self._profiles)
+                    from_bucket = (
+                        launched_meta.get("quota_bucket", "").strip()
+                        or resources_module.runner_quota_bucket(from_runner, self._profiles)
+                    )
                     if from_bucket and not resources_module.is_model_capacity_error(quota_reason):
                         tried_buckets.add(from_bucket)
                     tried_runners.add(_runner_id(from_runner))
@@ -2045,6 +2106,7 @@ class FormationOrchestrator:
                         reviewers_pool,
                         tried_runners=tried_runners,
                         tried_buckets=tried_buckets,
+                        failed_bucket=from_bucket,
                         exclude_families=excluded,
                         require_readonly=True,
                         allow_same_bucket_fallback=True,
@@ -2082,6 +2144,7 @@ class FormationOrchestrator:
                         error_excerpt=quota_reason,
                         failover_round=failover_round,
                         max_failovers=max_failovers,
+                        from_bucket=from_bucket,
                     )
                     raw = self._headless_audit(attempt, depth=depth)
                 return self._submit_audit(attempt, verification, raw, kind)
@@ -2417,7 +2480,10 @@ class FormationOrchestrator:
                     return {"ok": False}
                 if quota_reason:
                     host_id = (active.task.node.id or active.task.node.host_alias) if active.task.node else "local"
-                    self._record_quota_exhaustion(active.task.runner, quota_reason, host_id=host_id)
+                    launched_meta = self._attempt_telemetry_meta(active)
+                    self._record_quota_exhaustion(
+                        active.task.runner, quota_reason, host_id=host_id, telemetry_meta=launched_meta,
+                    )
                     redacted_reason = self._redact_quota_excerpt(quota_reason)
                     if active.teardown_failed:
                         active.error = (
@@ -2426,7 +2492,10 @@ class FormationOrchestrator:
                         )
                     elif self.spec.qa_policy.enable_quota_failover and qa_failovers < max_failovers:
                         from_runner = active.task.runner
-                        from_bucket = resources_module.runner_quota_bucket(from_runner, self._profiles)
+                        from_bucket = (
+                            launched_meta.get("quota_bucket", "").strip()
+                            or resources_module.runner_quota_bucket(from_runner, self._profiles)
+                        )
                         tried_buckets = (
                             {from_bucket}
                             if (from_bucket and not resources_module.is_model_capacity_error(quota_reason))
@@ -2437,6 +2506,7 @@ class FormationOrchestrator:
                             pool,
                             tried_runners={_runner_id(from_runner)},
                             tried_buckets=tried_buckets,
+                            failed_bucket=from_bucket,
                             exclude_families=qa_exclude,
                             allow_same_bucket_fallback=True,
                             require_known_family=qa_require_known,
@@ -2473,6 +2543,7 @@ class FormationOrchestrator:
                                 error_excerpt=quota_reason,
                                 failover_round=qa_failovers,
                                 max_failovers=max_failovers,
+                                from_bucket=from_bucket,
                             )
                             active = self._run_worker_with_failover(
                                 replacement,
@@ -3036,12 +3107,18 @@ class FormationOrchestrator:
                 ) -> bool:
                     nonlocal driver, claim, driver_failover_round, driver_may_be_active
                     host_id = (driver.task.node.id or driver.task.node.host_alias) if driver.task.node else "local"
-                    self._record_quota_exhaustion(driver.task.runner, quota_reason, host_id=host_id)
+                    driver_meta = self._attempt_telemetry_meta(driver)
+                    self._record_quota_exhaustion(
+                        driver.task.runner, quota_reason, host_id=host_id, telemetry_meta=driver_meta,
+                    )
                     if not self.spec.qa_policy.enable_quota_failover or driver_failover_round >= max_failovers:
                         return False
                     from_runner = driver.task.runner
                     redacted_reason = self._redact_quota_excerpt(quota_reason)
-                    from_bucket = resources_module.runner_quota_bucket(from_runner, self._profiles)
+                    from_bucket = (
+                        driver_meta.get("quota_bucket", "").strip()
+                        or resources_module.runner_quota_bucket(from_runner, self._profiles)
+                    )
                     if from_bucket and not resources_module.is_model_capacity_error(quota_reason):
                         tried_driver_buckets.add(from_bucket)
                     tried_drivers.add(_runner_id(from_runner))
@@ -3056,6 +3133,7 @@ class FormationOrchestrator:
                         pool,
                         tried_runners=tried_drivers,
                         tried_buckets=tried_driver_buckets,
+                        failed_bucket=from_bucket,
                         exclude_families=exclude_fams,
                         require_readonly=False,
                         allow_same_bucket_fallback=True,
@@ -3120,6 +3198,7 @@ class FormationOrchestrator:
                         error_excerpt=quota_reason,
                         failover_round=driver_failover_round,
                         max_failovers=max_failovers,
+                        from_bucket=from_bucket,
                     )
                     driver = replacement
                     claim = self._claim(driver, max(3600, self.spec.pair_timeout_secs))
@@ -3267,9 +3346,15 @@ class FormationOrchestrator:
                                 raw = self._before_deadline(deadline, self._headless_audit, reviewer, depth="strict")
                             nav_quota_reason = self._quota_failure_reason(raw)
                             if nav_quota_reason:
-                                self._record_quota_exhaustion(reviewer.task.runner, nav_quota_reason, host_id="local")
+                                nav_meta = self._attempt_telemetry_meta(reviewer) or self._attempt_telemetry_meta(navigator)
+                                self._record_quota_exhaustion(
+                                    reviewer.task.runner, nav_quota_reason, host_id="local", telemetry_meta=nav_meta,
+                                )
                                 tried_navs.add(_runner_id(reviewer.task.runner))
-                                nav_bucket = resources_module.runner_quota_bucket(reviewer.task.runner, self._profiles)
+                                nav_bucket = (
+                                    nav_meta.get("quota_bucket", "").strip()
+                                    or resources_module.runner_quota_bucket(reviewer.task.runner, self._profiles)
+                                )
                                 if nav_bucket and not resources_module.is_model_capacity_error(nav_quota_reason):
                                     tried_nav_buckets.add(nav_bucket)
                                 driver_fam = self._family(driver.task.runner)
@@ -3288,6 +3373,7 @@ class FormationOrchestrator:
                                         reviewers_pool,
                                         tried_runners=tried_navs,
                                         tried_buckets=tried_nav_buckets,
+                                        failed_bucket=nav_bucket,
                                         exclude_families=nav_exclude,
                                         require_readonly=True,
                                         allow_same_bucket_fallback=True,
@@ -3324,15 +3410,22 @@ class FormationOrchestrator:
                                         error_excerpt=nav_quota_reason,
                                         failover_round=nav_failovers,
                                         max_failovers=max_failovers,
+                                        from_bucket=nav_bucket,
                                     )
                                     reviewer = replace(navigator, task=replace(navigator.task, work_dir=turn_dir))
                                     raw = self._before_deadline(deadline, self._headless_audit, reviewer, depth="strict")
                                     nav_quota_reason = self._quota_failure_reason(raw)
                                     if nav_quota_reason:
-                                        self._record_quota_exhaustion(alt_nav, nav_quota_reason, host_id="local")
-                                        alt_bucket = resources_module.runner_quota_bucket(alt_nav, self._profiles)
-                                        if alt_bucket and not resources_module.is_model_capacity_error(nav_quota_reason):
-                                            tried_nav_buckets.add(alt_bucket)
+                                        alt_meta = self._attempt_telemetry_meta(reviewer)
+                                        self._record_quota_exhaustion(
+                                            alt_nav, nav_quota_reason, host_id="local", telemetry_meta=alt_meta,
+                                        )
+                                        nav_bucket = (
+                                            alt_meta.get("quota_bucket", "").strip()
+                                            or resources_module.runner_quota_bucket(alt_nav, self._profiles)
+                                        )
+                                        if nav_bucket and not resources_module.is_model_capacity_error(nav_quota_reason):
+                                            tried_nav_buckets.add(nav_bucket)
                             verdict, path = self._submit_audit(reviewer, verification, raw, "navigator")
                         defects = verdict.defects or ([] if verdict.passed else [verdict.summary])
                         feedback = "\n".join(dict.fromkeys([

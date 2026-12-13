@@ -12,7 +12,7 @@ import tempfile
 import time
 from typing import TYPE_CHECKING, Any
 
-from . import model_stack, v1_driver
+from . import executor_manifest, model_stack, v1_driver
 from .contracts import (
     DEFAULT_QUOTA_EXHAUSTED_BACKOFF_SECS,
     FleetNode,
@@ -410,6 +410,7 @@ def rank_failover_candidates(
     *,
     tried_runners: set[str] | tuple[str, ...] = (),
     tried_buckets: set[str] | tuple[str, ...] = (),
+    failed_bucket: str | None = None,
     exclude_families: set[str] | tuple[str, ...] = (),
     profiles: dict[str, RunnerProfile] | None = None,
     family_fn: Any = None,
@@ -445,10 +446,14 @@ def rank_failover_candidates(
         return "unknown"
 
     get_family = family_fn or _default_family
-    failed_bucket = get_bucket(failed_id)
+    resolved_failed_bucket = (
+        str(failed_bucket).strip()
+        if failed_bucket is not None
+        else get_bucket(failed_id)
+    )
     exhausted_buckets = {b for b in tried_buckets if b}
-    if failed_bucket:
-        exhausted_buckets.add(failed_bucket)
+    if resolved_failed_bucket:
+        exhausted_buckets.add(resolved_failed_bucket)
     excluded_fams = {f for f in exclude_families if f}
     failed_tier_idx = _TIER_INDEX.get(get_tier(failed_id), 1)
 
@@ -937,6 +942,8 @@ class ResourceManager:
         error_text: str,
         *,
         host_id: str = "local",
+        binary: str | None = None,
+        model_id: str | None = None,
     ) -> RunnerHealth:
         """Classify a runtime failure and persist its host-specific backoff."""
         runner_id = _runner_id(runner_id)
@@ -950,13 +957,21 @@ class ResourceManager:
             health = self._store_failure(runner_id, reason, host_id, "", "degraded", 30)
         try:
             from . import selftest
-            profile = self._profile(runner_id)
+            resolved_binary = str(binary).strip() if binary is not None else ""
+            resolved_model = str(model_id).strip() if model_id is not None else ""
+            if binary is None or model_id is None:
+                profile = self._profile(runner_id)
+                if profile is not None:
+                    if binary is None:
+                        resolved_binary = profile.binary
+                    if model_id is None:
+                        resolved_model = profile.model_id
             selftest.record_incident(
                 self.ledger,
                 text=reason,
                 runner_id=runner_id,
-                binary=profile.binary if profile is not None else "",
-                model_id=profile.model_id if profile is not None else "",
+                binary=resolved_binary,
+                model_id=resolved_model,
                 host_id=host_id,
                 source="runtime_failure",
                 failure_domain=health.failure_domain,
@@ -1024,6 +1039,7 @@ class ResourceManager:
         *,
         tried_runners: set[str] | tuple[str, ...] = (),
         tried_buckets: set[str] | tuple[str, ...] = (),
+        failed_bucket: str | None = None,
         exclude_families: set[str] | tuple[str, ...] = (),
         require_readonly: bool = False,
         fleet_nodes: list[FleetNode] | None = None,
@@ -1046,13 +1062,14 @@ class ResourceManager:
             return None
         by_id = {p.id: p for p in healthy}
         failed_id = _runner_id(failed_runner)
-        if failed_id not in by_id and (failed := self._profile(failed_id)) is not None:
+        if failed_bucket is None and failed_id not in by_id and (failed := self._profile(failed_id)) is not None:
             by_id[failed_id] = failed
         ranked = rank_failover_candidates(
             failed_runner,
             [p.id for p in healthy],
             tried_runners=tried_runners,
             tried_buckets=tried_buckets,
+            failed_bucket=failed_bucket,
             exclude_families=exclude_families,
             profiles=by_id,
             allow_same_bucket_fallback=allow_same_bucket_fallback,
@@ -1272,6 +1289,7 @@ class ResourceManager:
         prompt: str,
         *,
         readonly: bool = False,
+        telemetry_out: dict[str, Any] | None = None,
     ) -> list[str]:
         """Build a real non-interactive invocation for the selected runner and model."""
         runner_id = _runner_id(runner)
@@ -1293,9 +1311,57 @@ class ResourceManager:
         if readonly and not profile.supports_readonly:
             raise ValueError(f"Runner does not support read-only execution: {runner}")
         if profile.id == "mock":
+            if telemetry_out is not None:
+                telemetry_out.update({
+                    "cli": "mock",
+                    "binary": profile.binary,
+                    "model_id": "",
+                    "model_family": "mock",
+                    "policy": "native",
+                    "dialect": "mock",
+                    "quota_bucket": "mock",
+                })
             return [profile.binary, "-c", "import sys; print(sys.argv[1])", prompt]
 
-        cli, meta, _ = executor
+        cli, meta, rule = executor
+        if telemetry_out is not None:
+            canon_cli = executor_manifest.canonical_cli_name(cli)
+            telem_model = (profile.model_id or "").strip()
+            if not telem_model and ":" not in runner_id:
+                try:
+                    cat = stack.catalog(refresh=False)
+                    if cat is not None:
+                        telem_model = str(cat.default_model_for(cli) or "").strip()
+                except Exception:
+                    pass
+            telem_family = profile.model_family or (
+                model_stack.detect_model_family(telem_model) if telem_model else "unknown"
+            )
+            if telem_family == "unknown" and rule is not None and rule.family:
+                telem_family = rule.family
+            telem_policy = (
+                "explicit"
+                if ":" in runner_id
+                else (
+                    rule.effective_policy(pinned=bool(v1_driver.slot_pin_model(stack, rule.slot)))
+                    if rule is not None
+                    else "native"
+                )
+            )
+            telem_dialect = (
+                ("unified" if self._is_unified_cursor(profile.binary) else "legacy")
+                if canon_cli == "cursor-agent"
+                else (canon_cli or "unknown")
+            )
+            telemetry_out.update({
+                "cli": canon_cli,
+                "binary": profile.binary,
+                "model_id": telem_model,
+                "model_family": telem_family or "unknown",
+                "policy": telem_policy,
+                "dialect": telem_dialect,
+                "quota_bucket": str(profile.quota_bucket or "").strip(),
+            })
         options = self._configured_options(profile, readonly, cli, meta)
         binary = profile.binary
         if cli == "codex":
