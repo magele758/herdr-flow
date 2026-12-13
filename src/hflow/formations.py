@@ -1400,7 +1400,15 @@ class FormationOrchestrator:
             stack, cli_name, rule = self._runner_model_binding(runner)
             if launched_meta.get("cli", "").strip():
                 cli_name = launched_meta["cli"].strip()
-            is_remote_host = bool(task.node is not None and not task.node.is_local)
+            handle_host = (
+                str(attempt.handle.get("host") or "").strip()
+                if isinstance(attempt.handle, dict)
+                else ""
+            )
+            is_remote_host = bool(
+                (task.node is not None and not task.node.is_local)
+                or (handle_host and handle_host != "local")
+            )
             effective_model = launched_meta.get("model_id", "").strip()
             if not effective_model:
                 profile = self._profiles.get(runner)
@@ -1464,7 +1472,7 @@ class FormationOrchestrator:
                 "model_family": family,
                 "formation": self.mode or self.spec.formation,
                 "role": task.role,
-                "host_id": task.node.host_alias if task.node else "local",
+                "host_id": task.node.host_alias if task.node else (handle_host or "local"),
                 "verify_passed": verify_passed,
                 "failure_domain": dom,
                 "duration_secs": duration_secs,

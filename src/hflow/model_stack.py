@@ -2094,13 +2094,13 @@ def _read_claude_stats_cache_models(stats_path: Path) -> list[str]:
     return found
 
 
-def claude_alias_targets(
+def claude_default_and_aliases(
     *,
     env: Mapping[str, str] | None = None,
     claude_home: Path | str | None = None,
     settings_path: Path | str | None = None,
-) -> dict[str, str]:
-    """Resolve Claude rolling alias (`sonnet`/`opus`/`haiku`) target model IDs from settings + env."""
+) -> tuple[str, dict[str, str]]:
+    """Resolve Claude's configured default model and rolling alias targets from settings + env."""
     src_env = os.environ if env is None else env
     if settings_path is not None:
         primary_path = Path(settings_path).expanduser()
@@ -2135,10 +2135,21 @@ def claude_alias_targets(
         for k, v in block.items():
             if isinstance(v, str) and v.strip():
                 merged_env[str(k)] = v.strip()
-    for key in (*_CLAUDE_ALIAS_ENV_KEYS.values(), *_CLAUDE_EXTRA_ENV_KEYS):
+    for key in ("ANTHROPIC_MODEL", *_CLAUDE_ALIAS_ENV_KEYS.values(), *_CLAUDE_EXTRA_ENV_KEYS):
         val = str(src_env.get(key) or "").strip()
         if val:
             merged_env[key] = val
+
+    def _clean_str(val: Any) -> str:
+        return val.strip() if isinstance(val, str) and val.strip() else ""
+
+    default_model = (
+        _clean_str(src_env.get("ANTHROPIC_MODEL"))
+        or _clean_str(local_settings.get("model"))
+        or _clean_str(local_env.get("ANTHROPIC_MODEL"))
+        or _clean_str(base_settings.get("model"))
+        or _clean_str(base_env.get("ANTHROPIC_MODEL"))
+    )
     alias_targets: dict[str, str] = {}
     for alias, env_key in _CLAUDE_ALIAS_ENV_KEYS.items():
         target = merged_env.get(env_key, "")
@@ -2146,6 +2157,19 @@ def claude_alias_targets(
             alias_targets[alias] = target
     if merged_env.get("ANTHROPIC_SMALL_FAST_MODEL"):
         alias_targets.setdefault("haiku", merged_env["ANTHROPIC_SMALL_FAST_MODEL"])
+    return default_model, alias_targets
+
+
+def claude_alias_targets(
+    *,
+    env: Mapping[str, str] | None = None,
+    claude_home: Path | str | None = None,
+    settings_path: Path | str | None = None,
+) -> dict[str, str]:
+    """Resolve Claude rolling alias (`sonnet`/`opus`/`haiku`) target model IDs from settings + env."""
+    _, alias_targets = claude_default_and_aliases(
+        env=env, claude_home=claude_home, settings_path=settings_path,
+    )
     return alias_targets
 
 

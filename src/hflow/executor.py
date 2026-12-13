@@ -1291,7 +1291,8 @@ class HerdrFleetWorkerExecutor:
                 "do not fail solely because the read-only sandbox blocks temporary-directory writes.\n"
                 f"{audit_multi_agent}"
                 "Inspect the repository without making changes. Return only a JSON object with "
-                "boolean fields passed and decision (both equal), summary, defects and evidence_refs."
+                "boolean fields passed and decision (both equal), summary (string), "
+                "defects (array of strings), and evidence_refs (array of strings)."
             )
             identity = WorkerIdentity(
                 True, self.spec.run_id or "", self.spec.task_id, new_id("audit"), runner, "auditor",

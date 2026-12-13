@@ -1915,6 +1915,13 @@ def effective_slot_model(
                 return default_mid
     except Exception:
         pass
+    if cli == "claude":
+        try:
+            cfg_default, _ = model_stack.claude_default_and_aliases(env=getattr(stack, "_env", None))
+            if cfg_default:
+                return cfg_default
+        except Exception:
+            pass
     return ""
 
 
@@ -1933,6 +1940,11 @@ def model_backoff_keys(
         return []
     keys = [f"{cli}:{mid}"]
     if cli == "claude":
+        base_mid = re.sub(r"\[\d+[km]\]$", "", mid, flags=re.IGNORECASE).strip()
+        if base_mid and base_mid != mid:
+            base_key = f"{cli}:{base_mid}"
+            if base_key not in keys:
+                keys.append(base_key)
         try:
             alias_targets = model_stack.claude_alias_targets(env=getattr(stack, "_env", None))
         except Exception:
@@ -1947,9 +1959,15 @@ def model_backoff_keys(
                 target_key = f"{cli}:{target}"
                 if target_key not in keys:
                     keys.append(target_key)
+                base_target = re.sub(r"\[\d+[km]\]$", "", target, flags=re.IGNORECASE).strip()
+                if base_target and base_target != target:
+                    base_target_key = f"{cli}:{base_target}"
+                    if base_target_key not in keys:
+                        keys.append(base_target_key)
         else:
             for alias_name, target in alias_targets.items():
-                if str(target or "").strip().lower() == mid.lower():
+                t_norm = re.sub(r"\[\d+[km]\]$", "", str(target or "").strip(), flags=re.IGNORECASE).strip().lower()
+                if t_norm and t_norm == base_mid.lower():
                     alias_key = f"{cli}:{alias_name}"
                     if alias_key not in keys:
                         keys.append(alias_key)
