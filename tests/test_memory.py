@@ -119,7 +119,7 @@ class GitSnapshotTests(unittest.TestCase):
         (destination / "dist" / "bundle.js").write_text("mutated-dist\n", encoding="utf-8")
         self.assertEqual((self.repo / "dist" / "bundle.js").read_text(), "repo-dist\n")
         dest_modules = destination / "node_modules"
-        if not dest_modules.is_symlink():
+        if not dest_modules.is_symlink() and not (dest_modules / "ignored").is_symlink():
             (dest_modules / "ignored").write_text("mutated-modules\n", encoding="utf-8")
             self.assertEqual((modules / "ignored").read_text(), "repo-modules\n")
         self.assertEqual(self.git("status", "--porcelain", cwd=destination), "")

@@ -454,7 +454,50 @@ def _copy_entry(src: Path, dst: Path, is_dir: bool) -> None:
         raise
 
 
-def _hydrate_entry(src: Path, dst: Path, category: str, policy: HydrationPolicy) -> tuple[str, str]:
+def _is_git_ignored_in_dest(dest_root: Path, rel: str) -> bool:
+    """Return True if dest_root is not a git worktree or rel is ignored as-is on disk."""
+    if not os.path.lexists(dest_root / ".git"):
+        return True
+    env = {key: value for key, value in os.environ.items() if not key.startswith("GIT_")}
+    env["GIT_OPTIONAL_LOCKS"] = "0"
+    try:
+        proc = subprocess.run(
+            ["git", "check-ignore", "-q", "--", rel],
+            cwd=dest_root, env=env, stdin=subprocess.DEVNULL, capture_output=True, check=False,
+        )
+    except OSError:
+        return True
+    return proc.returncode == 0
+
+
+def _mirror_directory_with_symlinks(src: Path, dst: Path, *, max_scope_depth: int = 1) -> None:
+    """Create dst as a real directory whose children link into src (keeps trailing-slash .gitignore clean)."""
+    dst.mkdir()
+    try:
+        with os.scandir(src) as scan:
+            for entry in scan:
+                child_dst = dst / entry.name
+                entry_path = Path(entry.path)
+                if entry.is_symlink():
+                    child_dst.symlink_to(os.readlink(entry_path))
+                elif max_scope_depth > 0 and entry.name.startswith("@") and entry.is_dir(follow_symlinks=False):
+                    _mirror_directory_with_symlinks(entry_path, child_dst, max_scope_depth=max_scope_depth - 1)
+                else:
+                    child_dst.symlink_to(entry_path, target_is_directory=entry.is_dir(follow_symlinks=False))
+    except OSError:
+        _remove_partial(dst)
+        raise
+
+
+def _hydrate_entry(
+    src: Path,
+    dst: Path,
+    category: str,
+    policy: HydrationPolicy,
+    *,
+    dest_root: Path | None = None,
+    rel: str = "",
+) -> tuple[str, str]:
     mode = policy.mode
     metadata = src.lstat()
     if stat.S_ISLNK(metadata.st_mode):
@@ -476,6 +519,9 @@ def _hydrate_entry(src: Path, dst: Path, category: str, policy: HydrationPolicy)
         if mode == "copy" or not (is_dir and policy.allow_symlink_fallback):
             return "skipped", "over_copy_budget"
     dst.symlink_to(src, target_is_directory=is_dir)
+    if mode == "auto" and is_dir and dest_root is not None and rel and not _is_git_ignored_in_dest(dest_root, rel):
+        dst.unlink()
+        _mirror_directory_with_symlinks(src, dst)
     return "symlink", ""
 
 
@@ -503,7 +549,9 @@ def hydrate_workspace(
                     strategy, reason = "skipped", "dest_exists"
                 else:
                     _ensure_destination_parent(destination, dst)
-                    strategy, reason = _hydrate_entry(src, dst, category, effective)
+                    strategy, reason = _hydrate_entry(
+                        src, dst, category, effective, dest_root=destination, rel=rel,
+                    )
             except FileExistsError:
                 strategy, reason = "skipped", "dest_exists"
             except OSError as exc:
