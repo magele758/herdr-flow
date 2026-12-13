@@ -2008,7 +2008,7 @@ def resolve_canary_backoff_fallback(
                 if (cat_match is not None and cat_match.family and cat_match.family != "unknown")
                 else model_stack.detect_model_family(cand_id)
             )
-            if cand_fam != "unknown" and cand_fam.lower() != rule.family.lower():
+            if cand_fam.lower() != rule.family.lower():
                 continue
         provider = cat_match.provider if cat_match is not None else ""
         if not model_stack._provider_allowed(rule, cand_id, provider):
@@ -2125,6 +2125,9 @@ def _interactive_runner_command(
         if not explicit:
             try:
                 resolved_grok = stack.resolve_slot(slot)
+                if resolved_grok.source == "unavailable":
+                    warning = str(getattr(resolved_grok, "warning", "") or "").strip()
+                    raise ValueError(warning or f"No model available for '{slot}'")
                 if rule is not None and rule.effective_policy(pinned=bool(slot_pin_model(stack, slot))) == "canary":
                     backoff_ledger = _open_ledger_for_backoff(ledger_db)
                     resolved_grok, all_backed_off = resolve_canary_backoff_fallback(

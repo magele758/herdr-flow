@@ -2594,16 +2594,20 @@ class AdaptHookWiringTests(unittest.TestCase):
                 self.assertTrue(resources_mod.ResourceManager(rollback_ledger).probe_runner_health("omp").is_usable())
                 self.assertFalse(resources_mod.ResourceManager(rollback_ledger).probe_runner_health("omp:canary-gateway/glm-5").is_usable())
 
-            # 8) Real-time headless worker quota watch inspects stderr independently of 60+ noisy stdout lines.
+            # 8) Real-time headless worker quota watch inspects stderr independently of 60+ noisy stdout lines
+            #    and continuous stdout heartbeats every 150ms.
             import sys
             script = (
                 "import sys, time\n"
                 "sys.stderr.write('Usage limit reached\\n')\n"
                 "sys.stderr.flush()\n"
-                "for i in range(60):\n"
+                "for i in range(80):\n"
                 "    sys.stdout.write(f'progress line {i}\\n')\n"
                 "sys.stdout.flush()\n"
-                "time.sleep(15)\n"
+                "for i in range(100):\n"
+                "    sys.stdout.write(f'heartbeat {i}\\n')\n"
+                "    sys.stdout.flush()\n"
+                "    time.sleep(0.15)\n"
             )
             proc = subprocess.Popen(
                 [sys.executable, "-c", script],
@@ -2624,6 +2628,51 @@ class AdaptHookWiringTests(unittest.TestCase):
             self.assertFalse(timed_out)
             self.assertTrue(stalled_match and "Usage limit reached" in stalled_match, stalled_match)
             self.assertLess(elapsed, 6.0)
+
+            # 9) Remote scheduling admits a target node where canary is backed off and stable is healthy.
+            from hflow.contracts import FleetConfig, FleetNode
+            remote_sched_ledger = Ledger(self.root / "remote-sched-canary.db")
+            (hflow_home / "config.json").write_text(json.dumps({
+                "model_stack": {
+                    "slots": {
+                        "omp": {
+                            "family": "glm",
+                            "include_patterns": [],
+                            "policy": "canary",
+                            "previous_stable": "stable-gateway/glm-5",
+                            "canary_model": "canary-gateway/glm-5",
+                            "canary_ratio": 0.5,
+                        }
+                    }
+                }
+            }), encoding="utf-8")
+            remote_sched_rm = resources_mod.ResourceManager(remote_sched_ledger)
+            remote_sched_rm.record_runtime_failure(
+                "omp", "usage limit reached", host_id="ubuntu",
+                binary="omp", model_id="canary-gateway/glm-5", policy="canary",
+            )
+            remote_node = FleetNode("ubuntu", "ubuntu", is_local=False, online=True, available_clis=["omp"])
+            remote_spec = self.spec(
+                "solo",
+                runners=["omp"],
+                fleet=FleetConfig(target_host="ubuntu"),
+                qa_policy=QaPolicy(skip_audit=True),
+            )
+            remote_exec_stub = FakeExecutor(self.root, remote_sched_ledger)
+            remote_exec_stub.available_runners = None
+            remote_orch = self.orchestrator(remote_spec, executor=remote_exec_stub, ledger=remote_sched_ledger)
+            remote_orch.fleet_nodes = [remote_node]
+            with patch("hflow.model_stack.random.random", return_value=0.1):
+                admitted = remote_orch._runners()
+            self.assertIn("omp", admitted)
+            # When BOTH canary and stable are backed off on the remote node, admission rejects omp.
+            remote_sched_rm.record_runtime_failure(
+                "omp", "usage limit reached", host_id="ubuntu",
+                binary="omp", model_id="stable-gateway/glm-5", policy="canary",
+            )
+            with patch("hflow.model_stack.random.random", return_value=0.1):
+                rejected = remote_orch._runners()
+            self.assertNotIn("omp", rejected)
 
 
 if __name__ == "__main__":

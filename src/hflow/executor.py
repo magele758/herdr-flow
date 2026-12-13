@@ -875,9 +875,11 @@ class HerdrFleetWorkerExecutor:
         out_chunks: list[str] = []
         err_chunks: list[str] = []
         buf_lock = threading.Lock()
-        last_activity = [time.monotonic()]
+        now0 = time.monotonic()
+        last_out_activity = [now0]
+        last_err_activity = [now0]
 
-        def _drain(pipe: Any, target: list[str]) -> None:
+        def _drain(pipe: Any, target: list[str], activity_ts: list[float]) -> None:
             if pipe is None:
                 return
             fd = None
@@ -895,13 +897,13 @@ class HerdrFleetWorkerExecutor:
                             if tail:
                                 with buf_lock:
                                     target.append(tail)
-                                    last_activity[0] = time.monotonic()
+                                    activity_ts[0] = time.monotonic()
                             break
                         text = decoder.decode(raw, final=False)
                         if text:
                             with buf_lock:
                                 target.append(text)
-                                last_activity[0] = time.monotonic()
+                                activity_ts[0] = time.monotonic()
                 else:
                     while True:
                         chunk = pipe.readline()
@@ -909,7 +911,7 @@ class HerdrFleetWorkerExecutor:
                             break
                         with buf_lock:
                             target.append(chunk)
-                            last_activity[0] = time.monotonic()
+                            activity_ts[0] = time.monotonic()
             except (OSError, ValueError):
                 pass
             finally:
@@ -918,8 +920,8 @@ class HerdrFleetWorkerExecutor:
                 except OSError:
                     pass
 
-        t_out = threading.Thread(target=_drain, args=(proc.stdout, out_chunks), daemon=True)
-        t_err = threading.Thread(target=_drain, args=(proc.stderr, err_chunks), daemon=True)
+        t_out = threading.Thread(target=_drain, args=(proc.stdout, out_chunks, last_out_activity), daemon=True)
+        t_err = threading.Thread(target=_drain, args=(proc.stderr, err_chunks, last_err_activity), daemon=True)
         t_out.start()
         t_err.start()
 
@@ -943,21 +945,20 @@ class HerdrFleetWorkerExecutor:
             if (now - last_quota_check) >= 0.5:
                 last_quota_check = now
                 with buf_lock:
-                    quiet_for = now - last_activity[0]
+                    err_quiet = now - last_err_activity[0]
+                    out_quiet = now - last_out_activity[0]
                     err_tail = "".join(err_chunks[-60:])
                     out_tail = "".join(out_chunks[-60:])
-                if quiet_for >= 0.4 and (err_tail.strip() or out_tail.strip()):
-                    matched = (
-                        v1_driver.detect_quota_exhausted_screen(err_tail)
-                        or v1_driver.detect_quota_exhausted_screen(out_tail)
-                    )
-                    if matched:
-                        quota_hits += 1
-                        if quota_hits >= 2:
-                            stalled_match = matched
-                            break
-                    else:
-                        quota_hits = 0
+                matched = None
+                if err_quiet >= 0.4 and err_tail.strip():
+                    matched = v1_driver.detect_quota_exhausted_screen(err_tail)
+                if not matched and out_quiet >= 0.4 and out_tail.strip():
+                    matched = v1_driver.detect_quota_exhausted_screen(out_tail)
+                if matched:
+                    quota_hits += 1
+                    if quota_hits >= 2:
+                        stalled_match = matched
+                        break
                 else:
                     quota_hits = 0
             sleep_for = min(0.1, max(0.0, deadline - time.monotonic()))

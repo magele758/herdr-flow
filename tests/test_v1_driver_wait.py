@@ -2118,6 +2118,95 @@ class ManifestDriverWiringTests(unittest.TestCase):
                         with self.assertRaises(ValueError):
                             resources.ResourceManager(nocat_ledger).build_headless_cmd("omp", "go")
 
+                    # 5) Without a catalog, fixed-family canary fallback rejects unknown-family candidates.
+                    (hflow_home / "config.json").write_text(json.dumps({
+                        "model_stack": {
+                            "slots": {
+                                "omp": {
+                                    "family": "glm",
+                                    "include_patterns": [],
+                                    "policy": "canary",
+                                    "previous_stable": "stable-gateway/glm-5",
+                                    "fallback_model": "stable-gateway/glm-5",
+                                    "canary_model": "gateway/enterprise-primary",
+                                    "canary_ratio": 0.5,
+                                }
+                            }
+                        }
+                    }), encoding="utf-8")
+                    with patch("hflow.model_stack.random.random", return_value=0.9):
+                        with self.assertRaises(ValueError):
+                            v1_driver._interactive_runner_command(
+                                "omp", "go", hflow_home, str(hflow_home), ledger_db=nocat_ledger.db_path,
+                            )
+                        with self.assertRaises(ValueError):
+                            resources.ResourceManager(nocat_ledger).build_headless_cmd("omp", "go")
+
+                    # 6) OMP short-selector fallback_model is rejected when full catalog ID is retired or excluded.
+                    for retired_flag, excl in ((True, []), (False, ["gateway/*"])):
+                        short_cat = model_stack.CatalogSnapshot(
+                            clis={
+                                "omp": model_stack.CliCatalogEntry(
+                                    binary="omp",
+                                    ok=True,
+                                    models=[
+                                        model_stack.DiscoveredModel(
+                                            cli="omp", model_id="gateway/zai/glm-4",
+                                            provider="gateway", family="glm", source="omp",
+                                            retirement_at="2020-01-01T00:00:00Z" if retired_flag else "",
+                                        ),
+                                        model_stack.DiscoveredModel(
+                                            cli="omp", model_id="canary-gateway/glm-5",
+                                            provider="canary-gateway", family="glm", source="omp",
+                                        ),
+                                    ],
+                                ),
+                            }
+                        )
+                        model_stack.save_catalog(short_cat)
+                        (hflow_home / "config.json").write_text(json.dumps({
+                            "model_stack": {
+                                "slots": {
+                                    "omp": {
+                                        "family": "glm",
+                                        "include_patterns": [],
+                                        "exclude_patterns": excl,
+                                        "policy": "canary",
+                                        "previous_stable": "zai/glm-4",
+                                        "fallback_model": "zai/glm-4",
+                                        "canary_model": "canary-gateway/glm-5",
+                                        "canary_ratio": 0.5,
+                                    }
+                                }
+                            }
+                        }), encoding="utf-8")
+                        with patch("hflow.model_stack.random.random", return_value=0.9):
+                            self.assertEqual(model_stack.ModelStack().resolve_slot("omp", refresh=False).source, "unavailable")
+
+                    # 7) Default grok with retired grok-4.7@500k must NOT resurrect it in interactive/headless launch.
+                    retired_grok_cat = model_stack.CatalogSnapshot(
+                        clis={
+                            "grok": model_stack.CliCatalogEntry(
+                                binary="grok",
+                                ok=True,
+                                models=[
+                                    model_stack.DiscoveredModel(
+                                        cli="grok", model_id=model_stack.GROK_CLI_FALLBACK_MODEL,
+                                        family="grok", source="grok",
+                                        retirement_at="2020-01-01T00:00:00Z",
+                                    ),
+                                ],
+                            ),
+                        }
+                    )
+                    model_stack.save_catalog(retired_grok_cat)
+                    (hflow_home / "config.json").write_text(json.dumps({}), encoding="utf-8")
+                    self.assertEqual(model_stack.ModelStack().resolve_slot("grok", refresh=False).source, "unavailable")
+                    with self.assertRaises(ValueError):
+                        v1_driver._interactive_runner_command("grok", "go", hflow_home, str(hflow_home))
+                    with self.assertRaises(ValueError):
+                        resources.ResourceManager(nocat_ledger).build_headless_cmd("grok", "go")
+
 
 if __name__ == "__main__":
     unittest.main()

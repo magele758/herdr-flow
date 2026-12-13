@@ -679,6 +679,8 @@ class ResourceManager:
                 resolved_grok = stack.resolve_slot(
                     base, telemetry=self._model_telemetry(), refresh=False,
                 )
+                if resolved_grok.source == "unavailable":
+                    return None
                 if rule is not None and rule.effective_policy(pinned=has_pin) == "canary":
                     resolved_grok, _ = v1_driver.resolve_canary_backoff_fallback(
                         stack, base, cli, rule, resolved_grok, self.ledger, host_ids=host_ids,
@@ -1112,16 +1114,17 @@ class ResourceManager:
             return [node for node in fleet_nodes if node.online and node.is_local]
         usable: list[FleetNode] = []
         now = time.time()
+        stack = self._stack()
+        try:
+            executor = stack.runner_executor(profile.id)
+        except Exception:
+            executor = None
+        is_canary = self._is_canary_slot(profile.id, stack, executor)
         scoped_key = self._canary_scoped_health_key(profile.id, profile.model_id)
-        if not scoped_key and profile.model_id:
-            try:
-                ex = self._stack().runner_executor(profile.id)
-                if ex is not None:
-                    cand_key = f"{ex[0]}:{profile.model_id}"
-                    if cand_key != profile.id:
-                        scoped_key = cand_key
-            except Exception:
-                pass
+        if not scoped_key and profile.model_id and executor is not None:
+            cand_key = f"{executor[0]}:{profile.model_id}"
+            if cand_key != profile.id:
+                scoped_key = cand_key
         for node in fleet_nodes:
             if not node.online or profile.binary not in node.available_clis:
                 continue
@@ -1129,19 +1132,38 @@ class ResourceManager:
                 if self._probe_profile_health(profile).is_usable(now=now):
                     usable.append(node)
                 continue
-            host_keys = list(dict.fromkeys([k for k in (node.id, node.host_alias) if k]))
+            host_keys = tuple(dict.fromkeys([k for k in (node.id, node.host_alias) if k]))
             node_ok = True
             for host_key in host_keys:
-                for health_key in ([scoped_key, profile.id] if scoped_key else [profile.id]):
-                    health = self.ledger.get_runner_health(health_key, host_key)
+                health = self.ledger.get_runner_health(profile.id, host_key)
+                if health is not None and not health.is_usable(now=now):
+                    if not (health.retry_after > 0 and now >= health.retry_after):
+                        node_ok = False
+                        break
+            if not node_ok:
+                continue
+            if is_canary and executor is not None:
+                node_profile = self._configured_profile(profile.id, stack, executor, host_ids=host_keys)
+                if node_profile is None:
+                    continue
+                node_model_key = f"{executor[0]}:{node_profile.model_id}" if node_profile.model_id else ""
+                if node_model_key and any(
+                    v1_driver.is_health_in_active_backoff(
+                        self.ledger.get_runner_health(node_model_key, host_key), now=now,
+                    )
+                    for host_key in host_keys
+                ):
+                    continue
+            elif scoped_key:
+                for host_key in host_keys:
+                    health = self.ledger.get_runner_health(scoped_key, host_key)
                     if health is not None and not health.is_usable(now=now):
                         if not (health.retry_after > 0 and now >= health.retry_after):
                             node_ok = False
                             break
                 if not node_ok:
-                    break
-            if node_ok:
-                usable.append(node)
+                    continue
+            usable.append(node)
         return usable
 
     def _fleet_usable(self, profile: RunnerProfile, fleet_nodes: list[FleetNode]) -> bool:

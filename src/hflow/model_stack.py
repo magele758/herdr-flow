@@ -3018,9 +3018,30 @@ def _catalog_contains_model(entry: CliCatalogEntry, model_id: str) -> bool:
     return bool(entry.default_model and entry.default_model.lower() == low)
 
 
-def _find_catalog_model(models: Iterable[DiscoveredModel], model_id: str) -> DiscoveredModel | None:
+def _find_catalog_models(
+    models: Iterable[DiscoveredModel],
+    model_id: str,
+    *,
+    cli: str = "",
+) -> list[DiscoveredModel]:
     target = model_id.lower()
-    return next((model for model in models if model.model_id.lower() == target), None)
+    model_list = list(models)
+    exact = [model for model in model_list if model.model_id.lower() == target]
+    if exact:
+        return exact
+    if cli == "omp" and "/" in target:
+        return [model for model in model_list if model.model_id.lower().endswith("/" + target)]
+    return []
+
+
+def _find_catalog_model(
+    models: Iterable[DiscoveredModel],
+    model_id: str,
+    *,
+    cli: str = "",
+) -> DiscoveredModel | None:
+    matches = _find_catalog_models(models, model_id, cli=cli)
+    return matches[0] if matches else None
 
 
 class ModelStack:
@@ -3396,7 +3417,7 @@ class ModelStack:
         def provider_allowed(model_id: str) -> bool:
             if not _has_provider_policy(rule):
                 return True
-            model = _find_catalog_model(cli_models, model_id)
+            model = _find_catalog_model(cli_models, model_id, cli=rule.cli)
             return _provider_allowed(rule, model_id, model.provider if model is not None else "")
 
         def has_selection_policy() -> bool:
@@ -3701,18 +3722,42 @@ class ModelStack:
         ):
             unavailable_warning = f"Fallback model '{fb}' does not match the lineage of '{canon}'"
             fb = ""
-        if fb and not provider_allowed(fb):
-            unavailable_warning = f"Fallback model '{fb}' for '{canon}' is disallowed by provider policy"
-            fb = ""
-        if fb and (disabled_reason := self.disabled_model_reason(rule.cli, fb)):
-            unavailable_warning = f"Fallback model '{fb}' for '{canon}' was rejected: {disabled_reason}"
-            fb = ""
-        if fb and (fb_match := _find_catalog_model(cli_models, fb)) is not None and _is_retired_model(fb_match, time.time()):
-            unavailable_warning = f"Fallback model '{fb}' for '{canon}' is retired"
-            fb = ""
-        if fb and any(_matches_pattern(fb, pat) for pat in (*rule.exclude_patterns, *global_excludes)):
-            unavailable_warning = f"Fallback model '{fb}' for '{canon}' is excluded by slot policy"
-            fb = ""
+        fb_matches = _find_catalog_models(cli_models, fb, cli=rule.cli) if fb else []
+        fb_now = time.time()
+        all_excludes = (*rule.exclude_patterns, *global_excludes)
+        if fb and fb_matches:
+            live_matches = [m for m in fb_matches if not _is_retired_model(m, fb_now)]
+            if not live_matches:
+                unavailable_warning = f"Fallback model '{fb}' for '{canon}' is retired"
+                fb = ""
+            else:
+                non_excluded = [
+                    m for m in live_matches
+                    if not any(_matches_pattern(name, pat) for name in (fb, m.model_id) for pat in all_excludes)
+                ]
+                if not non_excluded:
+                    unavailable_warning = f"Fallback model '{fb}' for '{canon}' is excluded by slot policy"
+                    fb = ""
+                else:
+                    allowed = [
+                        m for m in non_excluded
+                        if _provider_allowed(rule, m.model_id, m.provider)
+                        and not self.disabled_model_reason(rule.cli, fb)
+                        and not self.disabled_model_reason(rule.cli, m.model_id)
+                    ]
+                    if not allowed:
+                        unavailable_warning = f"Fallback model '{fb}' for '{canon}' is disallowed by slot policy"
+                        fb = ""
+        elif fb:
+            if not provider_allowed(fb):
+                unavailable_warning = f"Fallback model '{fb}' for '{canon}' is disallowed by provider policy"
+                fb = ""
+            elif disabled_reason := self.disabled_model_reason(rule.cli, fb):
+                unavailable_warning = f"Fallback model '{fb}' for '{canon}' was rejected: {disabled_reason}"
+                fb = ""
+            elif any(_matches_pattern(fb, pat) for pat in all_excludes):
+                unavailable_warning = f"Fallback model '{fb}' for '{canon}' is excluded by slot policy"
+                fb = ""
         if fb and fb.lower() == canary_id:
             unavailable_warning = f"No stable model is available for '{canon}'"
             fb = ""
