@@ -2810,6 +2810,25 @@ def extract_assistant_smoke_text(
     return _extract_plain_smoke_text(out, err, prompt=prompt)
 
 
+def _resolve_shadow_claude_alias(slug: str) -> str:
+    raw = str(slug or "").strip()
+    if not raw or model_stack is None:
+        return raw
+    try:
+        alias = model_stack._claude_rolling_alias(raw)
+        if not alias:
+            return raw
+        bound = str(model_stack.claude_alias_targets().get(alias) or "").strip()
+        if not bound:
+            return raw
+        suffix_match = re.search(r"(\[\d+[km]\])$", raw, flags=re.IGNORECASE)
+        if suffix_match and not re.search(r"\[\d+[km]\]$", bound, flags=re.IGNORECASE):
+            return f"{bound}{suffix_match.group(1)}"
+        return bound
+    except Exception:
+        return raw
+
+
 def _smoke_model_slug(smoke_model: str | None, *, cli: str = "") -> str:
     raw = str(smoke_model or "").strip()
     if not raw:
@@ -3132,6 +3151,8 @@ def _run_live_smoke(
         if not canonical_cli:
             canonical_cli = executor_manifest.canonical_cli_name(profile.binary)
         model_slug = _smoke_model_slug(smoke_model, cli=canonical_cli or profile.binary)
+        if mode == "shadow" and (canonical_cli or profile.binary) == "claude" and model_slug:
+            model_slug = _resolve_shadow_claude_alias(model_slug)
         if model_slug:
             policy_reason, policy_domain = _smoke_model_policy_reason(
                 canonical_cli or profile.binary,
@@ -3240,16 +3261,50 @@ def _run_live_smoke(
         smoke_model = str(model_slug or smoke_meta.get("model_id") or effective_profile.model_id or "")
         smoke_policy = "explicit" if model_slug else str(smoke_meta.get("policy") or "")
         target_cmd_model = model_slug or (smoke_model if (mode == "shadow" and runner_id != "mock") else "")
-        if mode == "shadow" and (canonical_cli or profile.binary) == "claude" and target_cmd_model and model_stack is not None:
-            try:
-                alias = model_stack._claude_rolling_alias(target_cmd_model)
-                if alias:
-                    bound = str(model_stack.claude_alias_targets().get(alias) or "").strip()
-                    if bound:
-                        target_cmd_model = bound
-                        smoke_model = bound
-            except Exception:
-                pass
+        if mode == "shadow" and (canonical_cli or profile.binary) == "claude" and target_cmd_model and not model_slug:
+            resolved_shadow_model = _resolve_shadow_claude_alias(target_cmd_model)
+            if resolved_shadow_model != target_cmd_model:
+                policy_reason, policy_domain = _smoke_model_policy_reason(
+                    canonical_cli or profile.binary,
+                    resolved_shadow_model,
+                    catalog=discovered_catalog,
+                )
+                if policy_reason:
+                    return _annotate_live_smoke_result(
+                        CheckResult(
+                            id="l2.live_smoke",
+                            tier="l2",
+                            status="FAIL",
+                            duration_ms=int((time.monotonic() - started) * 1000),
+                            summary=f"Live smoke blocked for {runner_id}: {policy_reason}",
+                            detail=policy_reason,
+                            failure_domain=policy_domain or "policy_blocked",
+                        ),
+                        sandbox_mode=mode,
+                        host_untouched=host_untouched,
+                    )
+                for mkey in v1_driver.model_backoff_keys(rm._stack(), canonical_cli or profile.binary, resolved_shadow_model):
+                    try:
+                        mhealth = tmp_ledger.get_runner_health(mkey, host_id="local")
+                    except Exception:
+                        mhealth = None
+                    if v1_driver.is_health_in_active_backoff(mhealth):
+                        msg = f"Model '{mkey}' is currently in backoff"
+                        return _annotate_live_smoke_result(
+                            CheckResult(
+                                id="l2.live_smoke",
+                                tier="l2",
+                                status="FAIL",
+                                duration_ms=int((time.monotonic() - started) * 1000),
+                                summary=f"Live smoke blocked for {effective_runner_id}: {msg}",
+                                detail=msg,
+                                failure_domain="quota_exhausted",
+                            ),
+                            sandbox_mode=mode,
+                            host_untouched=host_untouched,
+                        )
+                target_cmd_model = resolved_shadow_model
+                smoke_model = resolved_shadow_model
         if target_cmd_model:
             manifest = _load_cli_manifest(canonical_cli or effective_profile.binary)
             model_flag = manifest.argv.model_flag if manifest is not None else "--model"

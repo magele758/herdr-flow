@@ -2627,6 +2627,228 @@ class HerdrAppModProbeTests(unittest.TestCase):
             )
             self.assertFalse(selftest._assistant_matches_nonce(omp_echo_text, nonce), omp_echo_text)
 
+    def test_audit_vrd_229f_six_regressions(self) -> None:
+        from hflow import model_stack, shadow_sandbox
+
+        with TemporaryDirectory() as tmp, _isolated_cli_home() as fake_home:
+            root = Path(tmp)
+            hflow_home = root / "hflow-home"
+            hflow_home.mkdir()
+
+            # 1) Claude shadow smoke resolves rolling alias BEFORE policy checks AND preserves `[1m]` suffix.
+            (fake_home / ".claude" / "settings.json").write_text(
+                json.dumps({"model": "opus", "env": {"ANTHROPIC_DEFAULT_OPUS_MODEL": "proxy/opus-x"}}),
+                encoding="utf-8",
+            )
+            (hflow_home / "config.json").write_text(
+                json.dumps({"executors": {"claude": {"disabled_models": ["proxy/opus-x"]}}}),
+                encoding="utf-8",
+            )
+            ran_disabled: list[list[str]] = []
+            with mock.patch.dict(os.environ, {"HFLOW_HOME": str(hflow_home), "ANTHROPIC_MODEL": ""}, clear=False):
+                blocked = selftest._run_live_smoke(
+                    {"claude": {"healthy": True, "installed": True}},
+                    smoke_runner="claude",
+                    smoke_model="claude-code:opus",
+                    ledger=None,
+                    record_incidents_flag=False,
+                    run_cmd=lambda cmd, **_kw: ran_disabled.append(list(cmd)) or _proc(_cmd_nonce(cmd) + "\n"),
+                    custom_run_cmd=True,
+                    sandbox_mode="shadow",
+                )
+                self.assertEqual(blocked.status, "FAIL", blocked)
+                self.assertEqual(blocked.failure_domain, "policy_blocked")
+                self.assertEqual(ran_disabled, [])
+
+                blocked_1m = selftest._run_live_smoke(
+                    {"claude": {"healthy": True, "installed": True}},
+                    smoke_runner="claude",
+                    smoke_model="claude-code:opus[1m]",
+                    ledger=None,
+                    record_incidents_flag=False,
+                    run_cmd=lambda cmd, **_kw: ran_disabled.append(list(cmd)) or _proc(_cmd_nonce(cmd) + "\n"),
+                    custom_run_cmd=True,
+                    sandbox_mode="shadow",
+                )
+                self.assertEqual(blocked_1m.status, "FAIL", blocked_1m)
+                self.assertEqual(ran_disabled, [])
+
+            # When enabled, `opus[1m]` preserves `[1m]` after binding substitution.
+            (hflow_home / "config.json").unlink()
+            seen_1m: list[list[str]] = []
+            with mock.patch.dict(os.environ, {"HFLOW_HOME": str(hflow_home), "ANTHROPIC_MODEL": ""}, clear=False):
+                ok_1m = selftest._run_live_smoke(
+                    {"claude": {"healthy": True, "installed": True}},
+                    smoke_runner="claude",
+                    smoke_model="claude-code:opus[1m]",
+                    ledger=None,
+                    record_incidents_flag=False,
+                    run_cmd=lambda cmd, **_kw: seen_1m.append([str(x) for x in cmd]) or _proc(_cmd_nonce(cmd) + "\n"),
+                    custom_run_cmd=True,
+                    sandbox_mode="shadow",
+                )
+                self.assertEqual(ok_1m.status, "PASS", ok_1m)
+                self.assertTrue(seen_1m)
+                self.assertIn("proxy/opus-x[1m]", seen_1m[0])
+
+            # 2) Native Claude slot live alias rebinding (GPT -> GLM) overrides stale cached family in resolve_slot & v1 telemetry.
+            stale_gpt_cat = model_stack.CatalogSnapshot(
+                clis={
+                    "claude": model_stack.CliCatalogEntry(
+                        binary="claude",
+                        ok=True,
+                        default_model="opus",
+                        models=[
+                            model_stack.DiscoveredModel(cli="claude", model_id="opus", family="openai", source="claude"),
+                        ],
+                    )
+                }
+            )
+            (fake_home / ".claude" / "settings.json").write_text(
+                json.dumps({"model": "opus", "env": {"ANTHROPIC_DEFAULT_OPUS_MODEL": "glm-5"}}),
+                encoding="utf-8",
+            )
+            with mock.patch.dict(os.environ, {"HFLOW_HOME": str(hflow_home), "ANTHROPIC_MODEL": ""}, clear=False):
+                model_stack.save_catalog(stale_gpt_cat)
+                res_glm = model_stack.ModelStack().resolve_slot("claude", refresh=False)
+                self.assertEqual(res_glm.model_family, "glm")
+                v1_telem: dict[str, str] = {}
+                v1_driver._interactive_runner_command(
+                    "claude", "go", hflow_home, str(hflow_home), telemetry_out=v1_telem,
+                )
+                self.assertEqual(v1_telem.get("model_family"), "glm")
+            (fake_home / ".claude" / "settings.json").write_text("{}", encoding="utf-8")
+
+            # 3) Stale pin restoring canary stamps `policy="canary"` (NOT `"pin"`) in both v1 and v3 launch telemetry,
+            #    so late failures after unpinning to `track_family` stay scoped to the canary model key.
+            omp_cat = model_stack.CatalogSnapshot(
+                clis={
+                    "omp": model_stack.CliCatalogEntry(
+                        binary="omp",
+                        ok=True,
+                        models=[
+                            model_stack.DiscoveredModel(cli="omp", model_id="gw/zai/glm-4.5", provider="gw", family="glm", source="omp"),
+                            model_stack.DiscoveredModel(cli="omp", model_id="gw/zai/glm-4.6", provider="gw", family="glm", source="omp"),
+                        ],
+                    )
+                }
+            )
+            (hflow_home / "config.json").write_text(json.dumps({
+                "model_stack": {
+                    "pins": {"omp-glm": "gw/zai/glm-4.0"},
+                    "slots": {
+                        "omp-glm": {
+                            "family": "glm",
+                            "include_patterns": [],
+                            "policy": "pin",
+                            "previous_policy": "canary",
+                            "canary_model": "gw/zai/glm-4.6",
+                            "previous_stable": "gw/zai/glm-4.5",
+                            "canary_ratio": 1.0,
+                        }
+                    },
+                }
+            }), encoding="utf-8")
+            l_pol = Ledger(db_path=root / "stale-pin-pol.db")
+            with mock.patch.dict(os.environ, {"HFLOW_HOME": str(hflow_home)}, clear=False):
+                model_stack.save_catalog(omp_cat)
+                v1_pol_telem: dict[str, str] = {}
+                v1_driver._interactive_runner_command(
+                    "omp-glm", "go", hflow_home, str(hflow_home),
+                    telemetry_out=v1_pol_telem, ledger_db=l_pol.db_path,
+                )
+                self.assertEqual(v1_pol_telem.get("policy"), "canary")
+                v3_pol_telem: dict[str, str] = {}
+                rm_pol = resources.ResourceManager(l_pol)
+                rm_pol.build_headless_cmd("omp-glm", "go", telemetry_out=v3_pol_telem)
+                self.assertEqual(v3_pol_telem.get("policy"), "canary")
+                # Switch config to unpinned `track_family`, then deliver late failure with captured `policy="canary"`.
+                (hflow_home / "config.json").write_text(json.dumps({
+                    "model_stack": {
+                        "slots": {
+                            "omp-glm": {"family": "glm", "include_patterns": [], "policy": "track_family"}
+                        }
+                    }
+                }), encoding="utf-8")
+                rm_pol.record_runtime_failure(
+                    "omp-glm", "usage limit reached",
+                    binary="omp", model_id=v3_pol_telem["model_id"], policy=v3_pol_telem["policy"],
+                )
+                self.assertIsNone(l_pol.get_runner_health("omp-glm"))
+                self.assertIsNotNone(l_pol.get_runner_health("omp:gw/zai/glm-4.6"))
+
+            # 4) Stale pin restoring `native` admits Claude when its resolved `effective_model` is listed in catalog.
+            cl_native_cat = model_stack.CatalogSnapshot(
+                clis={
+                    "claude": model_stack.CliCatalogEntry(
+                        binary="claude",
+                        ok=True,
+                        default_model="claude-sonnet-4-6",
+                        models=[
+                            model_stack.DiscoveredModel(cli="claude", model_id="claude-sonnet-4-6", family="claude", source="claude"),
+                        ],
+                    )
+                }
+            )
+            (hflow_home / "config.json").write_text(json.dumps({
+                "model_stack": {
+                    "pins": {"claude": "claude-deleted-4-0"},
+                    "slots": {"claude": {"policy": "pin", "previous_policy": "native"}},
+                }
+            }), encoding="utf-8")
+            cl_help = "--print --dangerously-skip-permissions --permission-mode --tools --strict-mcp-config --model"
+            l_nat = Ledger(db_path=root / "stale-pin-native.db")
+            with (
+                mock.patch.dict(os.environ, {"HFLOW_HOME": str(hflow_home), "ANTHROPIC_MODEL": ""}, clear=False),
+                mock.patch.object(resources.shutil, "which", return_value="/bin/claude"),
+                mock.patch.object(resources.subprocess, "run", return_value=subprocess.CompletedProcess(args=[], returncode=0, stdout=cl_help.encode(), stderr=b"")),
+            ):
+                model_stack.save_catalog(cl_native_cat)
+                rm_nat = resources.ResourceManager(l_nat)
+                self.assertEqual([p.id for p in rm_nat.healthy_runners(["claude"])], ["claude"])
+            (hflow_home / "config.json").unlink()
+
+            # 5) Unpinned AGY slot with `HFLOW_AGY_MODEL` missing from unconfirmed catalog remains admitted in `healthy_runners`.
+            agy_cat = model_stack.CatalogSnapshot(
+                clis={
+                    "agy": model_stack.CliCatalogEntry(
+                        binary="agy",
+                        ok=True,
+                        snapshot_unconfirmed=True,
+                        models=[
+                            model_stack.DiscoveredModel(cli="agy", model_id="gemini-2.5-pro", family="gemini", source="agy"),
+                        ],
+                    )
+                }
+            )
+            agy_help = "--print --dangerously-skip-permissions --mode --sandbox --model"
+            l_agy = Ledger(db_path=root / "agy-env-admit.db")
+            with (
+                mock.patch.dict(os.environ, {"HFLOW_HOME": str(hflow_home), "HFLOW_AGY_MODEL": "gemini-3-exp"}, clear=False),
+                mock.patch.object(resources.shutil, "which", return_value="/bin/agy"),
+                mock.patch.object(resources.subprocess, "run", return_value=subprocess.CompletedProcess(args=[], returncode=0, stdout=agy_help.encode(), stderr=b"")),
+            ):
+                model_stack.save_catalog(agy_cat)
+                rm_agy = resources.ResourceManager(l_agy)
+                admitted_agy = rm_agy.healthy_runners(["agy"])
+                self.assertEqual([p.id for p in admitted_agy], ["agy"])
+                self.assertEqual(admitted_agy[0].model_id, "gemini-3-exp")
+
+            # 6) Shadow probe path guard refuses `HFLOW_HOME` located inside external `OMP_HOME` BEFORE calling `mkdir`.
+            ext_omp = root / "ext-omp"
+            ext_omp.mkdir()
+            bad_hflow = ext_omp / "hflow-inside-omp"
+            probe_res = shadow_sandbox.run_shadow_probe(
+                "omp",
+                ["omp", "--help"],
+                hflow_home=bad_hflow,
+                base_env={"OMP_HOME": str(ext_omp), "HFLOW_HOME": str(bad_hflow)},
+                run_cmd=lambda *a, **kw: (_ for _ in ()).throw(AssertionError("must not execute probe")),
+            )
+            self.assertFalse(probe_res.ok)
+            self.assertEqual(probe_res.reason, "protected_host_cli_home")
+            self.assertFalse(bad_hflow.exists())
+
 
 if __name__ == "__main__":
     unittest.main()

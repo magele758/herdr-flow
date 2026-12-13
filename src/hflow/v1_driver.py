@@ -2225,6 +2225,7 @@ def _interactive_runner_command(
     effective_model = ""
     resolved_family = ""
     resolved_quota_bucket = ""
+    resolved_policy = ""
     if not explicit:
         pinned = bool(slot_pin_model(stack, slot))
         has_exec_policy = bool(meta.get("disabled_models") or stack._global_exclude_patterns())
@@ -2248,6 +2249,7 @@ def _interactive_runner_command(
                 )
                 if all_backed_off:
                     raise ValueError(f"All canary models for slot '{slot}' are currently in backoff")
+            resolved_policy = model_stack.effective_slot_policy(stack, rule, resolved=resolved_slot)
             resolved_model = str(resolved_slot.model_id or "").strip()
             effective_model = str(resolved_slot.effective_model or resolved_model).strip()
             resolved_family = str(resolved_slot.model_family or "").strip()
@@ -2280,6 +2282,7 @@ def _interactive_runner_command(
                     )
                     if all_backed_off:
                         raise ValueError(f"All canary models for slot '{slot}' are currently in backoff")
+                resolved_policy = model_stack.effective_slot_policy(stack, rule, resolved=resolved_grok)
                 model = resolved_grok.model_id
                 effective_model = resolved_grok.effective_model or model
                 resolved_family = resolved_grok.model_family or resolved_family
@@ -2310,13 +2313,36 @@ def _interactive_runner_command(
         telem_model = backoff_model or (effective_model or model).strip()
         if not telem_model and not explicit and cat_chk is not None:
             telem_model = str(cat_chk.default_model_for(cli) or "").strip()
-        telem_family = resolved_family or model_stack.detect_model_family(telem_model)
+        telem_family = resolved_family
+        if not telem_family and cli == "claude" and telem_model:
+            try:
+                alias = model_stack._claude_rolling_alias(telem_model)
+                if alias:
+                    live_target = str(model_stack.claude_alias_targets(env=getattr(stack, "_env", None)).get(alias) or "").strip()
+                    if live_target:
+                        cand_fam = model_stack.detect_model_family(live_target)
+                        if cand_fam not in ("", "unknown"):
+                            telem_family = cand_fam
+                if not telem_family:
+                    live_models, _ = model_stack.discover_claude_config(
+                        env=getattr(stack, "_env", None), include_history=False,
+                    )
+                    live_match = model_stack._find_catalog_model(live_models, alias or telem_model)
+                    if live_match is not None and live_match.family not in ("", "unknown"):
+                        telem_family = live_match.family
+            except Exception:
+                pass
+        if not telem_family:
+            telem_family = model_stack.detect_model_family(telem_model)
         if telem_family == "unknown" and rule is not None and rule.family:
             telem_family = rule.family
         telem_policy = (
             "explicit"
             if explicit
-            else (rule.effective_policy(pinned=bool(slot_pin_model(stack, slot))) if rule is not None else "native")
+            else (
+                resolved_policy
+                or (model_stack.effective_slot_policy(stack, rule) if rule is not None else "native")
+            )
         )
         telem_dialect = ("unified" if unified else "legacy") if canon_cli == "cursor-agent" else (canon_cli or "unknown")
         telem_bucket = resolved_quota_bucket

@@ -3153,6 +3153,42 @@ def effective_canary_rule(
     return effective_canary_rule(stack, rule, resolved=probe_res)
 
 
+def effective_slot_policy(
+    stack: "ModelStack",
+    rule: SlotRule | None,
+    *,
+    resolved: ResolvedSlot | None = None,
+) -> str:
+    """Return the effective binding policy for ``rule`` (accounting for stale pins restoring `previous_policy`)."""
+    if rule is None:
+        return "native"
+    if effective_canary_rule(stack, rule, resolved=resolved) is not None:
+        return "canary"
+    ms_cfg = stack._ms_config()
+    if resolved is not None:
+        if resolved.pinned:
+            return "pin"
+        if rule.policy == "pin":
+            restored = _restored_pin_policy(ms_cfg, rule.slot, rule.policy)
+            if restored and restored != "pin":
+                return restored
+        return rule.effective_policy(pinned=False)
+    pins = ms_cfg.get("pins")
+    has_pin = False
+    if isinstance(pins, Mapping):
+        for key, value in pins.items():
+            if canonical_slot(str(key)) == rule.slot and isinstance(value, str) and value.strip():
+                has_pin = True
+                break
+    if has_pin or rule.policy == "pin":
+        try:
+            probe_res = stack.resolve_slot(rule.slot, refresh=False)
+            return effective_slot_policy(stack, rule, resolved=probe_res)
+        except Exception:
+            pass
+    return rule.effective_policy(pinned=has_pin)
+
+
 def _selector_matching_ids(
     models: Iterable[DiscoveredModel],
     selector: str,
@@ -3304,6 +3340,10 @@ class ModelStack:
         low = target.lower()
         if low in disabled:
             return f"Model '{target}' is disabled for executor '{cli}' in config"
+        if cli == "claude":
+            base_low = re.sub(r"\[\d+[km]\]$", "", low)
+            if base_low and base_low != low and base_low in disabled:
+                return f"Model '{target}' is disabled for executor '{cli}' in config"
         if cli == "omp" and "/" in low:
             suffix_disabled = any(item.endswith("/" + low) for item in disabled)
             if suffix_disabled:
@@ -3831,10 +3871,10 @@ class ModelStack:
 
         # Precedence 5: Native slots omit `--model` and track the discovered default.
         use_native = policy == "native"
-        live_claude_default = (
-            claude_default_and_aliases(env=self._env)[0]
+        live_claude_default, live_claude_aliases = (
+            claude_default_and_aliases(env=self._env)
             if (use_native and rule.cli == "claude")
-            else ""
+            else ("", {})
         )
         native_default = live_claude_default or (cat.default_model_for(rule.cli) if cat is not None and use_native else "")
         if use_native and native_default:
@@ -3844,24 +3884,45 @@ class ModelStack:
         elif use_native:
             use_native = not has_selection_policy()
         if use_native:
-            native_entry = next(
-                (m for m in cli_models if native_default and m.model_id.lower() == native_default.lower()),
-                None,
-            )
-            if native_entry is not None and native_entry.family and native_entry.family != "unknown":
-                fam = native_entry.family
-            elif native_default:
-                fam = detect_model_family(native_default)
-            elif rule.cli == "claude" and cli_models:
-                alias_fams = {
-                    m.family
-                    for m in cli_models
-                    if m.model_id.lower() in CLAUDE_ROLLING_ALIASES and m.family not in ("", "unknown")
-                }
-                fam = next(iter(alias_fams)) if len(alias_fams) == 1 else rule.family
-            else:
-                fam = rule.family
-            if fam == "unknown":
+            fam = ""
+            if rule.cli == "claude" and native_default:
+                alias = _claude_rolling_alias(native_default)
+                live_target = live_claude_aliases.get(alias, "") if alias else ""
+                if live_target:
+                    cand_fam = detect_model_family(live_target)
+                    if cand_fam not in ("", "unknown"):
+                        fam = cand_fam
+                elif not alias:
+                    cand_fam = detect_model_family(native_default)
+                    if cand_fam not in ("", "unknown"):
+                        fam = cand_fam
+                if not fam:
+                    try:
+                        live_models, _ = discover_claude_config(env=self._env, include_history=False)
+                        live_match = _find_catalog_model(live_models, alias or native_default)
+                        if live_match is not None and live_match.family not in ("", "unknown"):
+                            fam = live_match.family
+                    except Exception:
+                        pass
+            if not fam:
+                native_entry = next(
+                    (m for m in cli_models if native_default and m.model_id.lower() == native_default.lower()),
+                    None,
+                )
+                if native_entry is not None and native_entry.family and native_entry.family != "unknown":
+                    fam = native_entry.family
+                elif native_default:
+                    fam = detect_model_family(native_default)
+                elif rule.cli == "claude" and cli_models:
+                    alias_fams = {
+                        m.family
+                        for m in cli_models
+                        if m.model_id.lower() in CLAUDE_ROLLING_ALIASES and m.family not in ("", "unknown")
+                    }
+                    fam = next(iter(alias_fams)) if len(alias_fams) == 1 else rule.family
+                else:
+                    fam = rule.family
+            if not fam or fam == "unknown":
                 fam = rule.family
             stat = _lookup_model_telemetry(telemetry, rule.cli, native_default, slot=canon)
             score = round(stat.reliability, 2) if (stat is not None and stat.total >= 3) else DEFAULT_RELIABILITY_PRIOR

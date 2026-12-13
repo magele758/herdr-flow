@@ -460,12 +460,22 @@ def _resolved_path(path: Path) -> Path:
         return Path(path).expanduser()
 
 
-def path_inside_protected_cli_home(path: Path, *, real_home: Path | None = None) -> bool:
+def path_inside_protected_cli_home(
+    path: Path,
+    *,
+    real_home: Path | None = None,
+    base_env: Mapping[str, str] | None = None,
+) -> bool:
     """Return True if path is inside a protected host coding-CLI home directory."""
     target = _resolved_path(Path(path))
     home = _resolved_path(Path(real_home) if real_home is not None else Path.home())
-    for marker in _PROTECTED_CLI_HOME_MARKERS:
-        protected = _resolved_path(home / marker)
+    protected_roots: list[Path] = [_resolved_path(home / marker) for marker in _PROTECTED_CLI_HOME_MARKERS]
+    src_env = os.environ if base_env is None else base_env
+    for var in _CLI_HOME_ENV_VARS:
+        raw_val = str(src_env.get(var) or "").strip()
+        if raw_val:
+            protected_roots.append(_resolved_path(Path(raw_val)))
+    for protected in protected_roots:
         if target == protected:
             return True
         try:
@@ -476,10 +486,15 @@ def path_inside_protected_cli_home(path: Path, *, real_home: Path | None = None)
     return False
 
 
-def _resolved_hflow_home(hflow_home: Path | None) -> Path:
+def _resolved_hflow_home(
+    hflow_home: Path | None,
+    *,
+    base_env: Mapping[str, str] | None = None,
+) -> Path:
     if hflow_home is not None:
         return Path(hflow_home).expanduser()
-    env_home = os.environ.get("HFLOW_HOME", "").strip()
+    src_env = os.environ if base_env is None else base_env
+    env_home = str(src_env.get("HFLOW_HOME") or "").strip()
     if env_home:
         return Path(env_home).expanduser()
     return Path.home() / ".herdr" / "hflow"
@@ -628,12 +643,12 @@ def run_shadow_probe(
 ) -> ShadowProbeResult:
     argv = [str(part) for part in cmd]
     probe_id = secrets.token_hex(8)
-    resolved_home = _resolved_hflow_home(hflow_home)
-    probe_root = sandbox_base_dir(hflow_home) / probe_id
+    resolved_home = _resolved_hflow_home(hflow_home, base_env=base_env)
+    probe_root = sandbox_base_dir(resolved_home) / probe_id
     if (
-        path_inside_protected_cli_home(resolved_home)
-        or path_inside_protected_cli_home(sandbox_base_dir(hflow_home))
-        or path_inside_protected_cli_home(probe_root)
+        path_inside_protected_cli_home(resolved_home, base_env=base_env)
+        or path_inside_protected_cli_home(sandbox_base_dir(resolved_home), base_env=base_env)
+        or path_inside_protected_cli_home(probe_root, base_env=base_env)
     ):
         return ShadowProbeResult(
             ok=False,

@@ -1061,22 +1061,21 @@ class ResourceManager:
     def _catalog_model_gap(self, cli: str, profile: RunnerProfile) -> str:
         """Warn when an explicit or pinned model is absent from a non-empty catalog.
 
-        A stale pin can make ``resolve_slot`` fall back to a native default with an empty
-        ``model_id``. Compare the configured pin itself so that miss stays visible.
+        Unpinned slots (such as AGY with `HFLOW_AGY_MODEL`) are never rejected against
+        a cached catalog. When a non-strict stale pin adaptively fell back to a healthy
+        catalog model (explicit or native effective default), admit the slot.
         """
         if cli not in {"agy", "codex", "omp", "claude"}:
             return ""
         explicit = ":" in profile.id
         slot = profile.id.split(":", 1)[0]
-        pin_id = "" if explicit else v1_driver.slot_pin_model(self._stack(), slot)
-        # If a non-strict stale pin adaptively fell back to a concrete live catalog model
-        # (e.g. restored `canary` / `track_family` stable candidate), check that resolved model.
-        # If it fell back to native (`profile.model_id == ""`), keep checking `pin_id` so the gap stays visible.
-        target = profile.model_id if (explicit or profile.model_id) else pin_id
+        stack = self._stack()
+        pin_id = "" if explicit else v1_driver.slot_pin_model(stack, slot)
+        target = profile.model_id if explicit else pin_id
         if not target:
             return ""
         try:
-            catalog = self._stack().catalog(refresh=False)
+            catalog = stack.catalog(refresh=False)
         except Exception:
             return ""
         entry = catalog.cli_entry(cli) if catalog is not None else None
@@ -1084,6 +1083,15 @@ class ResourceManager:
             return ""
         if _catalog_lists_model(entry, target):
             return ""
+        if not explicit:
+            strict_pin = bool(stack._ms_config().get("strict_pin", False))
+            if not strict_pin:
+                if profile.model_id and _catalog_lists_model(entry, profile.model_id):
+                    return ""
+                if not profile.model_id:
+                    eff_native = v1_driver.effective_slot_model(stack, cli, slot, "")
+                    if eff_native and _catalog_lists_model(entry, eff_native):
+                        return ""
         return f"model_not_found: {cli} catalog does not list {target}"
 
     def probe_all_runners(self, *, force: bool = False) -> dict[str, RunnerHealth]:
@@ -1606,7 +1614,7 @@ class ResourceManager:
                 "explicit"
                 if ":" in runner_id
                 else (
-                    rule.effective_policy(pinned=bool(v1_driver.slot_pin_model(stack, rule.slot)))
+                    model_stack.effective_slot_policy(stack, rule)
                     if rule is not None
                     else "native"
                 )

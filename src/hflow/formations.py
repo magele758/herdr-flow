@@ -1451,7 +1451,7 @@ class FormationOrchestrator:
                 if ":" in runner:
                     policy = "explicit"
                 elif rule is not None:
-                    policy = rule.effective_policy(pinned=bool(v1_driver.slot_pin_model(stack, rule.slot)))
+                    policy = model_stack.effective_slot_policy(stack, rule)
             dialect = launched_meta.get("dialect", "").strip()
             if not dialect:
                 dialect = cli_name or "unknown"
