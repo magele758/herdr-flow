@@ -2163,6 +2163,7 @@ class PrAutoMergeCiGraceTests(unittest.TestCase):
                     [
                         {
                             "name": "lint-py",
+                            "workflowName": "Lint",
                             "status": "COMPLETED",
                             "conclusion": "SUCCESS",
                             "detailsUrl": "https://github.com/acme/demo/actions/runs/999001/job/11",
@@ -2181,6 +2182,7 @@ class PrAutoMergeCiGraceTests(unittest.TestCase):
                     [
                         {
                             "name": "lint-py",
+                            "workflowName": "Lint",
                             "status": "COMPLETED",
                             "conclusion": "SUCCESS",
                             "detailsUrl": "https://github.com/acme/demo/actions/runs/999001/job/11",
@@ -2266,7 +2268,7 @@ class PrAutoMergeCiGraceTests(unittest.TestCase):
             auto_calls = _auto_merge_calls(calls)
             self.assertEqual(len(auto_calls), 1)
             self.assertEqual(_match_head_commit(auto_calls[0]), expected_sha)
-            self.assertEqual(seen_view_timeouts, [1])
+            self.assertEqual(seen_view_timeouts, [0.5])
             direct_calls = _direct_merge_calls(calls)
             self.assertEqual(len(direct_calls), 1)
             self.assertEqual(_match_head_commit(direct_calls[0]), expected_sha)

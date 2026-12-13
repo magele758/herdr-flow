@@ -21,7 +21,6 @@ from fnmatch import fnmatchcase
 import hashlib
 import inspect
 import json
-import math
 import os
 from pathlib import Path, PurePosixPath
 import re
@@ -1858,7 +1857,7 @@ class DeliveryEngine:
             auto_proc = self._cmd(
                 auto_argv,
                 cwd=work,
-                timeout=min(30, max(1, int(math.ceil(auto_remaining)))),
+                timeout=min(30.0, auto_remaining),
             )
             if auto_proc.returncode == 124 and time.monotonic() >= deadline:
                 return "ci_timeout", f"Timed out waiting for CI checks after {ci_timeout_secs}s"
@@ -1871,7 +1870,7 @@ class DeliveryEngine:
             remaining_before_view = deadline - time.monotonic()
             if remaining_before_view <= 0:
                 return "ci_timeout", f"Timed out waiting for CI checks after {ci_timeout_secs}s"
-            view_timeout = min(30, max(1, int(math.ceil(remaining_before_view))))
+            view_timeout = min(30.0, remaining_before_view)
             view_proc = self._cmd(
                 ["gh", "pr", "view", pr_url, "--json", "state,mergeStateStatus,statusCheckRollup,headRefOid"],
                 cwd=work,
@@ -1930,16 +1929,15 @@ class DeliveryEngine:
                     pending = True
                     continue
                 c_name = str(chk.get("name") or chk.get("context") or "check")
+                details_url = str(chk.get("detailsUrl") or chk.get("targetUrl") or "").strip()
+                run_m = _GH_ACTIONS_RUN_RE.search(details_url) if details_url else None
                 wf_name = str(chk.get("workflowName") or "").strip()
-                if wf_name:
+                if run_m:
+                    c_source = f"actions-run:{run_m.group(1)}"
+                elif wf_name:
                     c_source = f"wf:{wf_name}"
                 else:
-                    details_url = str(chk.get("detailsUrl") or chk.get("targetUrl") or "").strip()
-                    run_m = _GH_ACTIONS_RUN_RE.search(details_url) if details_url else None
-                    if run_m:
-                        c_source = f"actions-run:{run_m.group(1)}"
-                    else:
-                        c_source = c_name or f"check-{idx}"
+                    c_source = c_name or f"check-{idx}"
                 seen_sources.add(c_source)
                 c_status = str(chk.get("status") or "").upper()
                 c_state = str(chk.get("state") or "").upper()
@@ -1981,7 +1979,7 @@ class DeliveryEngine:
                 cmd_remaining = deadline - time.monotonic()
                 if cmd_remaining <= 0:
                     return "ci_timeout", f"Timed out waiting for CI checks after {ci_timeout_secs}s"
-                cmd_timeout = min(30, max(1, int(math.ceil(cmd_remaining))))
+                cmd_timeout = min(30.0, cmd_remaining)
                 auto_argv = ["gh", "pr", "merge", pr_url, "--auto", "--merge", "--delete-branch"]
                 if pin_sha:
                     auto_argv.extend(["--match-head-commit", pin_sha])
@@ -2003,7 +2001,7 @@ class DeliveryEngine:
                     cmd_remaining = deadline - time.monotonic()
                     if cmd_remaining <= 0:
                         return "ci_timeout", f"Timed out waiting for CI checks after {ci_timeout_secs}s"
-                    cmd_timeout = min(30, max(1, int(math.ceil(cmd_remaining))))
+                    cmd_timeout = min(30.0, cmd_remaining)
                     merge_argv = ["gh", "pr", "merge", pr_url, "--merge", "--delete-branch"]
                     if pin_sha:
                         merge_argv.extend(["--match-head-commit", pin_sha])
