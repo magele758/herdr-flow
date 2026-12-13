@@ -666,8 +666,14 @@ class ResourceManager:
             except Exception:
                 resolved_model = ""
             model = resolved_model or default_model or model_stack.GROK_CLI_FALLBACK_MODEL
+        if base == "cursor-glm" and not explicit and not configured_slot and unified_cursor and _model_family(model) != "glm":
+            # Keep the legacy GLM tier on a GLM family model before policy checks.
+            model = "glm-5.2-high"
         if cli == "cursor-agent" and not explicit and base in v1_driver.CURSOR_TIER_MODELS:
-            if not model or stack.disabled_model_reason(cli, model):
+            candidate_model = model or effective_model
+            if not candidate_model or stack.disabled_model_reason(cli, candidate_model):
+                return None
+            if rule is not None and not model_stack._provider_allowed(rule, candidate_model):
                 return None
             cat_chk = stack.catalog(refresh=False)
             cat_entry = cat_chk.cli_entry(cli) if cat_chk is not None else None
@@ -683,9 +689,6 @@ class ResourceManager:
             return None
         if provider_governed and (not (model or effective_model) or (model and not meta["model_flag"])):
             return None
-        if base == "cursor-glm" and not explicit and not configured_slot and unified_cursor and _model_family(model) != "glm":
-            # Keep the legacy GLM tier on a GLM family model.
-            model = "glm-5.2-high"
 
         if explicit or (cli == "agy" and model):
             # Explicit cli:model ids such as claude:sonnet are catalog aliases. The

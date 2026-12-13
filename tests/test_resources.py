@@ -1322,3 +1322,75 @@ class ManifestResourceWiringTests(ResourceTestCase):
                 with self.assertRaises(ValueError):
                     v1_driver._interactive_runner_command("cursor-mid", "go", Path(os.environ["HFLOW_HOME"]), os.environ["HFLOW_HOME"])
 
+        # Confirmed empty catalog blocks even native / pinned built-in slots in both drivers
+        cfg_path.write_text(json.dumps({
+            "model_stack": {
+                "slots": {"cursor-mid": {"policy": "native"}},
+                "pins": {"cursor-high": "claude-opus-5-5-high"},
+            },
+        }), encoding="utf-8")
+        for unified_flag in (False, True):
+            with patch.object(v1_driver, "cursor_agent_is_unified", return_value=unified_flag):
+                self.assertIsNone(self.resources._profile("cursor-mid"))
+                self.assertIsNone(self.resources._profile("cursor-high"))
+                with self.assertRaises(ValueError):
+                    v1_driver._interactive_runner_command("cursor-mid", "go", Path(os.environ["HFLOW_HOME"]), os.environ["HFLOW_HOME"])
+                with self.assertRaises(ValueError):
+                    v1_driver._interactive_runner_command("cursor-high", "go", Path(os.environ["HFLOW_HOME"]), os.environ["HFLOW_HOME"])
+
+        # Native Cursor slot with valid non-empty confirmed default model MUST still launch cleanly in ResourceManager
+        nonempty_catalog = model_stack.CatalogSnapshot(
+            clis={
+                "cursor-agent": model_stack.CliCatalogEntry(
+                    binary="/usr/local/bin/cursor-agent",
+                    ok=True,
+                    default_model="grok-4.7-xhigh",
+                    models=[
+                        model_stack.DiscoveredModel(
+                            cli="cursor-agent", model_id="grok-4.7-xhigh", family="grok", source="cursor-cli",
+                        ),
+                    ],
+                ),
+            },
+        )
+        model_stack.save_catalog(nonempty_catalog)
+        cfg_path.write_text(json.dumps({
+            "model_stack": {"slots": {"cursor-mid": {"policy": "native"}}},
+        }), encoding="utf-8")
+        for unified_flag in (False, True):
+            with patch.object(v1_driver, "cursor_agent_is_unified", return_value=unified_flag):
+                prof = self.resources._profile("cursor-mid")
+                self.assertIsNotNone(prof, f"native cursor-mid failed for unified={unified_flag}")
+                self.assertEqual(prof.model_id, "")
+                cmd = self.resources.build_headless_cmd("cursor-mid", "go")
+                self.assertNotIn("--model", cmd)
+
+        # deny_providers applies to Cursor & AGY legacy overrides too
+        cfg_path.write_text(json.dumps({
+            "cursor_models": {"cursor-mid": "blocked/grok-4.7-xhigh"},
+            "model_stack": {
+                "slots": {
+                    "cursor-mid": {"deny_providers": ["blocked"]},
+                    "agy": {"deny_providers": ["blocked"]},
+                },
+            },
+        }), encoding="utf-8")
+        with patch.dict(os.environ, {"HFLOW_AGY_MODEL": "blocked/gemini-neon"}, clear=False):
+            stack_dp = model_stack.ModelStack()
+            self.assertNotEqual(stack_dp.resolve_slot("cursor-mid", refresh=False).model_id, "blocked/grok-4.7-xhigh")
+            self.assertNotEqual(stack_dp.resolve_slot("agy", refresh=False).model_id, "blocked/gemini-neon")
+
+        # Unified cursor-glm cannot rewrite to disabled glm-5.2-high
+        cfg_path.write_text(json.dumps({
+            "cursor_unified_models": {"cursor-glm": "claude-opus-5-5-high"},
+            "executors": {"cursor-agent": {"disabled_models": ["glm-5.2-high"]}},
+        }), encoding="utf-8")
+        with patch.object(v1_driver, "cursor_agent_is_unified", return_value=True):
+            self.assertIsNone(self.resources._profile("cursor-glm"))
+
+        # Disabling cursor-mid must not cause KeyError in resolve_cursor_model("cursor-high")
+        cfg_path.write_text(json.dumps({
+            "model_stack": {"disabled_slots": ["cursor-mid"]},
+        }), encoding="utf-8")
+        self.assertTrue(v1_driver.resolve_cursor_model("cursor-high", unified=False))
+

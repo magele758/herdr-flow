@@ -222,7 +222,7 @@ def resolve_cursor_model(runner: str, *, unified: bool | None = None) -> str:
     if runner.startswith("cursor:"):
         return runner.split(":", 1)[1]
     models = effective_cursor_tier_models(unified)
-    return models.get(runner, models["cursor-mid"])
+    return models[runner] if runner in models else models.get("cursor-mid", "")
 
 # Equivalent Grok 4.7 xhigh medium-tier resource pool: balanced 1:1 across grok-cli and cursor-agent
 MID_GROK_POOL: tuple[str, ...] = ("cursor-mid", "grok")

@@ -2853,7 +2853,7 @@ def _provider_rank(
 
 
 def _has_provider_policy(rule: SlotRule) -> bool:
-    return _normalize_cli_name(rule.cli) == "omp" and bool(rule.allow_providers or rule.deny_providers)
+    return bool(rule.allow_providers or rule.deny_providers)
 
 
 def _provider_allowed(rule: SlotRule, model_id: str, provider: str = "") -> bool:
@@ -2862,7 +2862,9 @@ def _provider_allowed(rule: SlotRule, model_id: str, provider: str = "") -> bool
     domain = _provider_domain(model_id, provider)
     allow = {value.strip().rstrip("/").lower() for value in rule.allow_providers}
     deny = {value.strip().rstrip("/").lower() for value in rule.deny_providers}
-    return bool(domain) and domain not in deny and (not allow or domain in allow)
+    if not domain:
+        return _normalize_cli_name(rule.cli) != "omp" and not allow
+    return domain not in deny and (not allow or domain in allow)
 
 
 def _subfamily_is_locked(rule: SlotRule) -> bool:
@@ -3385,6 +3387,28 @@ class ModelStack:
             return bool(
                 _has_provider_policy(rule) or global_excludes
                 or (self.executors().get(rule.cli) or {}).get("disabled_models")
+            )
+
+        confirmed_empty = (
+            cli_entry is not None
+            and cli_entry.ok
+            and not cli_entry.snapshot_unconfirmed
+            and not cli_entry.models
+            and not cli_entry.default_model
+        )
+        if confirmed_empty:
+            return ResolvedSlot(
+                slot=canon,
+                cli=rule.cli,
+                tier=rule.tier,
+                model_id="",
+                effective_model="",
+                model_family=rule.family,
+                quota_bucket=quota_for(""),
+                source="unavailable",
+                score=0.0,
+                pinned=False,
+                warning=f"Confirmed {rule.cli} catalog is empty for '{canon}'",
             )
 
         # Precedence 2: Legacy env vars (`HFLOW_CURSOR_*_JSON`, `HFLOW_AGY_MODEL`)
