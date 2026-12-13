@@ -906,12 +906,14 @@ class ResourceManager:
                 if not force and canon_cached is not None and canon_cached.failure_domain != "config":
                     if v1_driver.is_health_in_active_backoff(canon_cached, now=now):
                         return canon_cached
-        if (is_canary or has_pin) and executor is not None and profile is not None and profile.model_id:
-            for scoped_key in v1_driver.model_backoff_keys(stack, executor[0], profile.model_id):
-                scoped_cached = self.ledger.get_runner_health(scoped_key)
-                if not force and scoped_cached is not None and scoped_cached.failure_domain != "config":
-                    if v1_driver.is_health_in_active_backoff(scoped_cached, now=now):
-                        return scoped_cached
+        if (is_canary or has_pin) and executor is not None and profile is not None:
+            scoped_model = v1_driver.effective_slot_model(stack, executor[0], runner_id, profile.model_id)
+            if scoped_model:
+                for scoped_key in v1_driver.model_backoff_keys(stack, executor[0], scoped_model):
+                    scoped_cached = self.ledger.get_runner_health(scoped_key)
+                    if not force and scoped_cached is not None and scoped_cached.failure_domain != "config":
+                        if v1_driver.is_health_in_active_backoff(scoped_cached, now=now):
+                            return scoped_cached
         if not force and not (is_canary or has_pin) and ":" not in runner_id and executor is not None:
             has_local_model_backoff = False
             try:

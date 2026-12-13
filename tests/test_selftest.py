@@ -1995,6 +1995,99 @@ class HerdrAppModProbeTests(unittest.TestCase):
                 self.assertIn("--model", exp_cmd)
                 self.assertIn("claude-sonnet-4-6", exp_cmd)
 
+            # 3) Stale pin falling back to native default model must still enforce model-scoped backoff before local healthy cache.
+            (hflow_home / "config.json").write_text(json.dumps({
+                "model_stack": {"pins": {"claude": "claude-deleted-2024"}},
+            }), encoding="utf-8")
+            with (
+                mock.patch.dict(os.environ, {"HFLOW_HOME": str(hflow_home), "ANTHROPIC_MODEL": ""}, clear=False),
+                mock.patch.object(resources.shutil, "which", return_value="/fake/bin/claude"),
+                mock.patch.object(resources.ResourceManager, "_probe_cli", return_value=""),
+            ):
+                model_stack.save_catalog(cat)
+                rm_stale_pin = resources.ResourceManager(ledger)
+                stale_prof = rm_stale_pin._profile("claude")
+                assert stale_prof is not None
+                self.assertEqual(stale_prof.model_id, "")
+                self.assertFalse(rm_stale_pin.probe_runner_health("claude").is_usable())
+                self.assertEqual(rm_stale_pin.usable_fleet_nodes(stale_prof, [local_node]), [])
+            (hflow_home / "config.json").unlink()
+
+            # 4) Claude rolling alias (`ANTHROPIC_MODEL=sonnet` + `ANTHROPIC_DEFAULT_SONNET_MODEL=claude-sonnet-4-6`)
+            #    must honor backoff recorded against `claude:claude-sonnet-4-6` across probe, fleet, and headless launch.
+            with (
+                mock.patch.dict(
+                    os.environ,
+                    {
+                        "HFLOW_HOME": str(hflow_home),
+                        "ANTHROPIC_MODEL": "sonnet",
+                        "ANTHROPIC_DEFAULT_SONNET_MODEL": "claude-sonnet-4-6",
+                    },
+                    clear=False,
+                ),
+                mock.patch.object(resources.shutil, "which", return_value="/fake/bin/claude"),
+                mock.patch.object(resources.ResourceManager, "_probe_cli", return_value=""),
+            ):
+                rm_alias = resources.ResourceManager(ledger)
+                alias_prof = rm_alias._profile("claude")
+                assert alias_prof is not None
+                self.assertFalse(rm_alias.probe_runner_health("claude").is_usable())
+                self.assertEqual(rm_alias.usable_fleet_nodes(alias_prof, [local_node]), [])
+                with self.assertRaises(ValueError):
+                    rm_alias.build_headless_cmd("claude", "go")
+                with self.assertRaises(ValueError):
+                    rm_alias.build_headless_cmd("claude:sonnet", "go")
+
+            # 5) Remote SSH native completion telemetry must NOT backfill coordinator's default model or degrade it.
+            from hflow import formations
+            from hflow.formations import WorkerTask
+
+            remote_telem_ledger = Ledger(db_path=root / "remote-telem.db")
+            spec = ExecutionSpec(
+                task_id="t-rem", project="demo", formation="decompose",
+                repo_path=str(root), title="remote-native-telem", description="test",
+            )
+            remote_telem_ledger.create_run(spec, run_id="run-rem-telem", base_sha="deadbeef", resolved_mode="decompose")
+            events_seen: list[tuple[str, dict]] = []
+            with mock.patch.dict(
+                os.environ,
+                {"HFLOW_HOME": str(hflow_home), "ANTHROPIC_MODEL": "claude-sonnet-4-6"},
+                clear=False,
+            ):
+                model_stack.save_catalog(cat)
+                engine = formations.FormationOrchestrator(
+                    spec,
+                    SimpleNamespace(available_runners=["claude"]),
+                    ledger=remote_telem_ledger,
+                    resources=resources.ResourceManager(remote_telem_ledger),
+                )
+                engine.run_id = "run-rem-telem"
+                engine.mode = "decompose"
+                engine._worker_event = lambda kind, _att, **payload: events_seen.append((kind, dict(payload)))
+                engine._schedule_post_task_adapt = lambda _att: None
+                for idx in range(5):
+                    aid = f"att-rem-{idx}"
+                    tid = f"task-rem-{idx}"
+                    remote_telem_ledger.register_attempt(
+                        "run-rem-telem", tid, aid, runner="claude", role="worker", host="gpu-1", work_dir=str(root),
+                    )
+                    wtask = WorkerTask(
+                        name=f"w{idx}", runner="claude", role="worker", work_dir=str(root),
+                        run_id="run-rem-telem", task_id=tid, attempt_id=aid, node=remote_opus,
+                    )
+                    att = formations._Attempt(
+                        task=wtask,
+                        handle={"host": "gpu-1", "telemetry_meta": {"cli": "claude", "binary": "claude", "model_id": "", "policy": "native"}},
+                        started_at=time.monotonic() - 1.0,
+                        error="remote quota failure",
+                    )
+                    engine._complete(att, status="failed")
+                finished_payloads = [p for kind, p in events_seen if kind == "job.finished"]
+                self.assertEqual(len(finished_payloads), 5)
+                self.assertTrue(all("requested_model" not in p for p in finished_payloads), finished_payloads)
+                slot_model_stats = remote_telem_ledger.summarize_runner_telemetry(group_by="slot_model")
+                self.assertNotIn("claude|claude:claude-sonnet-4-6", slot_model_stats)
+
 
 if __name__ == "__main__":
     unittest.main()

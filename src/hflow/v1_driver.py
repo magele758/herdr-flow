@@ -1932,6 +1932,27 @@ def model_backoff_keys(
     if not mid:
         return []
     keys = [f"{cli}:{mid}"]
+    if cli == "claude":
+        try:
+            alias_targets = model_stack.claude_alias_targets(env=getattr(stack, "_env", None))
+        except Exception:
+            alias_targets = {}
+        alias = model_stack._claude_rolling_alias(mid)
+        if alias:
+            alias_key = f"{cli}:{alias}"
+            if alias_key not in keys:
+                keys.append(alias_key)
+            target = str(alias_targets.get(alias) or "").strip()
+            if target:
+                target_key = f"{cli}:{target}"
+                if target_key not in keys:
+                    keys.append(target_key)
+        else:
+            for alias_name, target in alias_targets.items():
+                if str(target or "").strip().lower() == mid.lower():
+                    alias_key = f"{cli}:{alias_name}"
+                    if alias_key not in keys:
+                        keys.append(alias_key)
     if cli == "omp" and "/" in mid:
         cat_models: list[model_stack.DiscoveredModel] = []
         try:

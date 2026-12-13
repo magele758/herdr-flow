@@ -2094,6 +2094,61 @@ def _read_claude_stats_cache_models(stats_path: Path) -> list[str]:
     return found
 
 
+def claude_alias_targets(
+    *,
+    env: Mapping[str, str] | None = None,
+    claude_home: Path | str | None = None,
+    settings_path: Path | str | None = None,
+) -> dict[str, str]:
+    """Resolve Claude rolling alias (`sonnet`/`opus`/`haiku`) target model IDs from settings + env."""
+    src_env = os.environ if env is None else env
+    if settings_path is not None:
+        primary_path = Path(settings_path).expanduser()
+        claude_dir = Path(claude_home).expanduser() if claude_home is not None else primary_path.parent
+    elif claude_home is not None:
+        claude_dir = Path(claude_home).expanduser()
+        primary_path = claude_dir / "settings.json"
+    else:
+        raw_dir = str(src_env.get("CLAUDE_CONFIG_DIR") or "").strip()
+        raw_home = str(src_env.get("HOME") or "").strip()
+        if raw_dir:
+            claude_dir = Path(raw_dir).expanduser()
+        elif raw_home:
+            claude_dir = Path(raw_home).expanduser() / ".claude"
+        elif env is None or env is os.environ:
+            claude_dir = Path.home() / ".claude"
+        else:
+            claude_dir = None
+        primary_path = (claude_dir / "settings.json") if claude_dir is not None else None
+
+    base_settings = _read_json_dict(primary_path) if primary_path is not None else {}
+    local_path = (claude_dir / "settings.local.json") if claude_dir is not None else None
+    local_settings = (
+        _read_json_dict(local_path)
+        if local_path is not None and local_path != primary_path
+        else {}
+    )
+    base_env = base_settings.get("env") if isinstance(base_settings.get("env"), Mapping) else {}
+    local_env = local_settings.get("env") if isinstance(local_settings.get("env"), Mapping) else {}
+    merged_env: dict[str, str] = {}
+    for block in (base_env, local_env):
+        for k, v in block.items():
+            if isinstance(v, str) and v.strip():
+                merged_env[str(k)] = v.strip()
+    for key in (*_CLAUDE_ALIAS_ENV_KEYS.values(), *_CLAUDE_EXTRA_ENV_KEYS):
+        val = str(src_env.get(key) or "").strip()
+        if val:
+            merged_env[key] = val
+    alias_targets: dict[str, str] = {}
+    for alias, env_key in _CLAUDE_ALIAS_ENV_KEYS.items():
+        target = merged_env.get(env_key, "")
+        if target:
+            alias_targets[alias] = target
+    if merged_env.get("ANTHROPIC_SMALL_FAST_MODEL"):
+        alias_targets.setdefault("haiku", merged_env["ANTHROPIC_SMALL_FAST_MODEL"])
+    return alias_targets
+
+
 def discover_claude_config(
     *,
     claude_home: Path | str | None = None,

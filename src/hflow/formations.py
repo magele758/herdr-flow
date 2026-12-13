@@ -1400,13 +1400,14 @@ class FormationOrchestrator:
             stack, cli_name, rule = self._runner_model_binding(runner)
             if launched_meta.get("cli", "").strip():
                 cli_name = launched_meta["cli"].strip()
+            is_remote_host = bool(task.node is not None and not task.node.is_local)
             effective_model = launched_meta.get("model_id", "").strip()
             if not effective_model:
                 profile = self._profiles.get(runner)
                 if profile is None and self.resources is not None:
                     profile = self.resources._profile(_runner_id(runner))
                 effective_model = profile.model_id if profile is not None else ""
-            if not effective_model:
+            if not effective_model and not is_remote_host:
                 try:
                     canon = runner if ":" in runner else _runner_id(runner)
                     resolved = stack.resolve_slot(canon, refresh=False)
