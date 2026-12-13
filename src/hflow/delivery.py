@@ -21,6 +21,7 @@ from fnmatch import fnmatchcase
 import hashlib
 import inspect
 import json
+import math
 import os
 from pathlib import Path, PurePosixPath
 import re
@@ -1811,6 +1812,7 @@ class DeliveryEngine:
         wait_until_merged: bool = False,
         has_ci_workflows: bool | None = None,
         ci_register_grace_secs: float | None = None,
+        expected_ci_workflows: int | None = None,
     ) -> tuple[str, str]:
         """Enable auto-merge or poll CI checks and merge once green.
 
@@ -1821,27 +1823,46 @@ class DeliveryEngine:
         Returns `(outcome, detail)` where outcome is one of:
         `"merged"`, `"auto_merge_enabled"`, `"ci_failed"`, `"ci_timeout"`, `"merge_failed"`.
         """
-        auto_proc = self._cmd(
-            ["gh", "pr", "merge", pr_url, "--auto", "--merge", "--delete-branch"],
-            cwd=work,
-            timeout=30,
+        work_workflows = _find_ci_workflows(work)
+        if expected_ci_workflows is not None:
+            expected_min_checks = max(0, int(expected_ci_workflows))
+        elif has_ci_workflows is None:
+            expected_min_checks = len(work_workflows)
+        else:
+            expected_min_checks = max(1, len(work_workflows)) if has_ci_workflows else 0
+        expect_ci_checks = expected_min_checks > 0
+        grace_secs = (
+            _CI_REGISTER_GRACE_SECS if ci_register_grace_secs is None
+            else max(0.0, float(ci_register_grace_secs))
         )
-        auto_enabled = auto_proc.returncode == 0
-        if auto_enabled and not wait_until_merged:
-            return "auto_merge_enabled", auto_proc.stdout.strip()
 
-        expect_ci_checks = bool(_find_ci_workflows(work)) if has_ci_workflows is None else bool(has_ci_workflows)
-        grace_secs = _CI_REGISTER_GRACE_SECS if ci_register_grace_secs is None else max(0.0, float(ci_register_grace_secs))
-        started_at = time.monotonic()
-        deadline = started_at + max(1, int(ci_timeout_secs))
-        register_deadline = started_at + grace_secs
-        while True:
-            view_proc = self._cmd(
-                ["gh", "pr", "view", pr_url, "--json", "state,mergeStateStatus,statusCheckRollup"],
+        auto_enabled = False
+        auto_attempted = False
+        if not expect_ci_checks:
+            auto_proc = self._cmd(
+                ["gh", "pr", "merge", pr_url, "--auto", "--merge", "--delete-branch"],
                 cwd=work,
                 timeout=30,
             )
+            auto_attempted = True
+            auto_enabled = auto_proc.returncode == 0
+            if auto_enabled and not wait_until_merged:
+                return "auto_merge_enabled", auto_proc.stdout.strip()
+
+        total_timeout = max(1, int(ci_timeout_secs))
+        started_at = time.monotonic()
+        deadline = started_at + total_timeout
+        register_deadline = started_at + grace_secs
+        view_timeout = min(30, total_timeout)
+        while True:
+            view_proc = self._cmd(
+                ["gh", "pr", "view", pr_url, "--json", "state,mergeStateStatus,statusCheckRollup,headRefOid"],
+                cwd=work,
+                timeout=view_timeout,
+            )
             if view_proc.returncode != 0:
+                if view_proc.returncode == 124 and time.monotonic() >= deadline:
+                    return "ci_timeout", f"Timed out waiting for CI checks after {ci_timeout_secs}s"
                 err = (view_proc.stderr or view_proc.stdout or "gh pr view failed").strip()
                 return "merge_failed", err
             try:
@@ -1853,6 +1874,7 @@ class DeliveryEngine:
 
             state = str(info.get("state") or "").upper()
             merge_state = str(info.get("mergeStateStatus") or "").upper()
+            head_oid = str(info.get("headRefOid") or "").strip()
             rollup = info.get("statusCheckRollup")
             checks = rollup if isinstance(rollup, list) else []
 
@@ -1881,38 +1903,62 @@ class DeliveryEngine:
 
             if failed_names:
                 return "ci_failed", "CI checks failed: " + ", ".join(failed_names)
+            if merge_state in ("DIRTY", "CONFLICTING"):
+                return "merge_failed", f"PR has merge conflicts ({merge_state})"
 
             now = time.monotonic()
-            if not pending:
-                if merge_state in ("DIRTY", "CONFLICTING"):
-                    return "merge_failed", f"PR has merge conflicts ({merge_state})"
-                in_register_grace = now < register_deadline
-                waiting_for_unknown = merge_state == "UNKNOWN"
-                waiting_for_ci_registration = in_register_grace and (
-                    (not checks and expect_ci_checks) or merge_state == "BLOCKED"
-                )
-                if not auto_enabled and not waiting_for_unknown and not waiting_for_ci_registration:
-                    merge_proc = self._cmd(
-                        ["gh", "pr", "merge", pr_url, "--merge", "--delete-branch"],
-                        cwd=work,
-                        timeout=30,
-                    )
+            remaining = deadline - now
+            seen_checks = sum(1 for chk in checks if isinstance(chk, dict))
+            missing_expected_checks = expect_ci_checks and seen_checks < expected_min_checks
+            in_register_grace = now < register_deadline
+            waiting_for_unknown = merge_state == "UNKNOWN"
+            waiting_for_ci_registration = in_register_grace and (
+                missing_expected_checks or merge_state == "BLOCKED"
+            )
+            if remaining <= 0 and (
+                pending or auto_enabled or waiting_for_unknown
+                or merge_state == "BLOCKED" or missing_expected_checks
+            ):
+                return "ci_timeout", f"Timed out waiting for CI checks after {ci_timeout_secs}s"
+
+            # On workflow repos, --auto can immediately merge a CLEAN PR before CI registers.
+            if not auto_attempted and merge_state == "BLOCKED":
+                auto_argv = ["gh", "pr", "merge", pr_url, "--auto", "--merge", "--delete-branch"]
+                if head_oid:
+                    auto_argv.extend(["--match-head-commit", head_oid])
+                auto_proc = self._cmd(auto_argv, cwd=work, timeout=view_timeout)
+                auto_attempted = True
+                auto_enabled = auto_proc.returncode == 0
+                if auto_enabled and not wait_until_merged:
+                    return "auto_merge_enabled", auto_proc.stdout.strip()
+
+            if not pending and not auto_enabled:
+                if merge_state == "BLOCKED":
+                    if not waiting_for_ci_registration:
+                        return "merge_failed", (
+                            "PR merge is blocked by branch protection or required checks (mergeStateStatus=BLOCKED)"
+                        )
+                elif not waiting_for_unknown and not waiting_for_ci_registration:
+                    merge_argv = ["gh", "pr", "merge", pr_url, "--merge", "--delete-branch"]
+                    if head_oid:
+                        merge_argv.extend(["--match-head-commit", head_oid])
+                    merge_timeout = min(30, max(1, int(math.ceil(remaining)))) if remaining > 0 else 30
+                    merge_proc = self._cmd(merge_argv, cwd=work, timeout=merge_timeout)
                     if merge_proc.returncode == 0:
                         return "merged", merge_proc.stdout.strip()
                     err = (merge_proc.stderr or merge_proc.stdout or "gh pr merge failed").strip()
                     return "merge_failed", err
 
-            remaining = deadline - now
             if remaining <= 0:
                 return "ci_timeout", f"Timed out waiting for CI checks after {ci_timeout_secs}s"
             poll_interval = _CI_POLL_INTERVAL_SECS
             if not pending and (waiting_for_unknown or waiting_for_ci_registration):
                 poll_interval = min(poll_interval, _CI_REGISTER_POLL_INTERVAL_SECS)
                 if in_register_grace and not waiting_for_unknown:
-                    grace_rem = register_deadline - now
-                    if grace_rem > 0:
-                        poll_interval = min(poll_interval, grace_rem)
-            time.sleep(min(poll_interval, remaining))
+                    poll_interval = min(poll_interval, register_deadline - now)
+            sleep_secs = min(poll_interval, remaining)
+            view_timeout = max(1, min(30, int(math.ceil(remaining - sleep_secs))))
+            time.sleep(sleep_secs)
 
     def _run_rollback(self, result: DeliveryResult, policy: dict[str, Any], work: str) -> str:
         rollback_cmd = str(policy.get("rollback_command") or "").strip()
@@ -2461,9 +2507,10 @@ class DeliveryEngine:
                         or policy.get("post_ship_verify")
                         or (policy.get("ship_mode") == "agent" and policy.get("ship_instructions"))
                     )
+                    workflow_files = sorted(set(caps.get("ci_files") or ()) | set(_find_ci_workflows(work)))
                     outcome, detail = self._run_pr_auto_merge_wait(
                         work, result.pr_url, ci_timeout, wait_until_merged=needs_merged_before_ship,
-                        has_ci_workflows=bool(caps.get("has_ci_workflows") or _find_ci_workflows(work)),
+                        has_ci_workflows=bool(workflow_files), expected_ci_workflows=len(workflow_files),
                     )
                     if outcome in ("auto_merge_enabled", "merged"):
                         self._mark_step(result, "pr_auto_merge", {"mode": outcome, "detail": detail})
