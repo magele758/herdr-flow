@@ -4713,6 +4713,315 @@ class HerdrAppModProbeTests(unittest.TestCase):
                 )
                 self.assertEqual(rm_6.usable_fleet_nodes(prof_6, [remote_node_6]), [])
 
+    def test_audit_vrd_0f7c_six_regressions(self) -> None:
+        import argparse
+        from hflow import cli as hflow_cli, formations, model_stack, qa_closeout
+        from hflow.comms import EventComms
+        from hflow.contracts import (
+            AuditVerdict, ExecutionSpec, QaPolicy, RunnerProfile, VerifyResult, WorkerIdentity,
+        )
+        from hflow.memory import SharedMemory
+
+        with TemporaryDirectory() as tmp, _isolated_cli_home() as fake_home:
+            root = Path(tmp)
+            hflow_home = root / "hflow-home"
+            hflow_home.mkdir()
+            clean_env = {
+                "HFLOW_HOME": str(hflow_home),
+                "CODEX_HOME": str(fake_home / ".codex"),
+                "ANTHROPIC_MODEL": "",
+                "ANTHROPIC_BASE_URL": "",
+                "ANTHROPIC_DEFAULT_OPUS_MODEL": "",
+                "ANTHROPIC_DEFAULT_SONNET_MODEL": "",
+                "ANTHROPIC_DEFAULT_HAIKU_MODEL": "",
+                "CLAUDE_CODE_SUBAGENT_MODEL": "",
+            }
+
+            # 1) Pair re-selects Navigator using Driver's actual launched family (`openai`) when initial Navigator (`codex`) collides.
+            repo_1 = root / "repo-pair"
+            repo_1.mkdir()
+            subprocess.run(["git", "init", "-q"], cwd=repo_1, check=True)
+            subprocess.run(["git", "config", "user.email", "test@example.com"], cwd=repo_1, check=True)
+            subprocess.run(["git", "config", "user.name", "Test"], cwd=repo_1, check=True)
+            (repo_1 / "README.md").write_text("hi\n", encoding="utf-8")
+            subprocess.run(["git", "add", "README.md"], cwd=repo_1, check=True)
+            subprocess.run(["git", "commit", "-q", "-m", "init"], cwd=repo_1, check=True)
+            base_sha = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=repo_1, text=True).strip()
+
+            class _PairExec:
+                supports_persistent_navigator = False
+                available_runners = ("omp", "codex", "agy")
+
+                def __init__(self) -> None:
+                    self.audited_by: list[str] = []
+
+                def create_worktree(self, *_a, **_kw):
+                    return str(repo_1)
+
+                def spawn_worker(self, task, **_kw):
+                    return {
+                        "tid": "t-drv",
+                        "telemetry_meta": {"cli": "omp", "model_id": "gw/gpt-5", "model_family": "openai"},
+                    }
+
+                def wait_worker(self, _handle):
+                    return {"ok": True, "summary": "done"}
+
+                def run_audit(self, _wd, runner, **_kw):
+                    self.audited_by.append(runner)
+                    fam = "gemini" if runner == "agy" else "openai"
+                    return AuditVerdict(
+                        passed=True, summary="ok", decision="pass",
+                        auditor_runner=runner, model_family=fam, verify_passed=True, subject_sha=base_sha,
+                    )
+
+                def run_verify(self, cmd, _wd, *, subject_sha=base_sha, **_kw):
+                    return VerifyResult(check_id="default", command=cmd, subject_sha=subject_sha, status="pass")
+
+                def cleanup_worker(self, *_a, **_kw):
+                    return True
+
+                def remove_worktree(self, *_a, **_kw):
+                    return True
+
+            l_1 = Ledger(db_path=root / "0f7c-1.db")
+            spec_1 = ExecutionSpec(
+                task_id="task-0f7c-1", project="demo", repo_path=str(repo_1),
+                title="pair-reselect", description="test", formation="pair",
+                verify_command="true", runners=["omp", "codex", "agy"],
+                qa_policy=QaPolicy(skip_audit=False), run_id="run-0f7c-1",
+            )
+            l_1.create_run(spec_1)
+            comms_1 = EventComms(l_1)
+            exec_1 = _PairExec()
+            orch_1 = formations.FormationOrchestrator(
+                spec=spec_1, executor=exec_1, ledger=l_1, comms=comms_1,
+                memory=SharedMemory(l_1, comms_1), resources=resources.ResourceManager(l_1), no_viz=True,
+            )
+            orch_1.run_id = "run-0f7c-1"
+            orch_1.base_sha = base_sha
+            orch_1._profiles = {
+                "omp": RunnerProfile("omp", "headless", "omp", "gw/claude-opus-4-6", "claude"),
+                "codex": RunnerProfile("codex", "headless", "codex", "gpt-5.4", "openai", supports_readonly=True),
+                "agy": RunnerProfile("agy", "headless", "agy", "gemini-4-pro", "gemini", supports_readonly=True),
+            }
+            pair_res = orch_1._run_pair("omp", ["codex", "agy"])
+            self.assertTrue(pair_res["passed"], pair_res)
+            self.assertEqual(set(exec_1.audited_by), {"agy"})
+
+            # 2) Strict Race (`allow_same_family_race=False`) deduplicates same actual launched family (`openai`) -> `unique_pass`, NOT `Best`.
+            class _RaceExec:
+                available_runners = ("omp", "codex", "agy")
+
+                def create_worktree(self, *_a, **_kw):
+                    return str(repo_1)
+
+                def spawn_worker(self, task, **_kw):
+                    # Both `omp` (profile `claude`) and `codex` (`openai`) actually launch on `openai`.
+                    return {
+                        "tid": f"t-{task.name}",
+                        "telemetry_meta": {"cli": task.runner, "model_id": "gpt-5", "model_family": "openai"},
+                    }
+
+                def wait_worker(self, _handle):
+                    return {"ok": True, "summary": "done"}
+
+                def run_audit(self, _wd, runner, **_kw):
+                    return AuditVerdict(
+                        passed=True, summary="ok", decision="pass", score=0.9,
+                        auditor_runner=runner, model_family="gemini", verify_passed=True, subject_sha=base_sha,
+                    )
+
+                def run_verify(self, cmd, _wd, *, subject_sha=base_sha, **_kw):
+                    return VerifyResult(check_id="default", command=cmd, subject_sha=subject_sha, status="pass")
+
+                def cleanup_worker(self, *_a, **_kw):
+                    return True
+
+                def remove_worktree(self, *_a, **_kw):
+                    return True
+
+            l_2 = Ledger(db_path=root / "0f7c-2.db")
+            spec_2 = ExecutionSpec(
+                task_id="task-0f7c-2", project="demo", repo_path=str(repo_1),
+                title="strict-race", description="test", formation="race",
+                verify_command="true", runners=["omp", "codex", "agy"],
+                allow_same_family_race=False, qa_policy=QaPolicy(skip_audit=True), run_id="run-0f7c-2",
+            )
+            l_2.create_run(spec_2)
+            comms_2 = EventComms(l_2)
+            orch_2 = formations.FormationOrchestrator(
+                spec=spec_2, executor=_RaceExec(), ledger=l_2, comms=comms_2,
+                memory=SharedMemory(l_2, comms_2), resources=resources.ResourceManager(l_2), no_viz=True,
+            )
+            orch_2.run_id = "run-0f7c-2"
+            orch_2.base_sha = base_sha
+            orch_2._profiles = {
+                "omp": RunnerProfile("omp", "headless", "omp", "gw/claude-opus-4-6", "claude"),
+                "codex": RunnerProfile("codex", "headless", "codex", "gpt-5.4", "openai", supports_readonly=True),
+                "agy": RunnerProfile("agy", "headless", "agy", "gemini-4-pro", "gemini", supports_readonly=True),
+            }
+            race_res = orch_2._run_race(["omp", "codex"], ["agy"])
+            self.assertTrue(race_res["passed"], race_res)
+            self.assertEqual(race_res["rank"], "unique_pass")
+            self.assertEqual(race_res["winner"]["verified_candidates"], 1)
+
+            # 3) `send_fix` spawning a new handle updates `worker_spawned` so Round 2 family (`claude`) supersedes Round 1 (`openai`).
+            class _FixExec:
+                available_runners = ("claude", "agy")
+
+                def __init__(self) -> None:
+                    self.round = 0
+
+                def send_fix(self, old_handle, round_idx, defects, feedback):
+                    self.round = round_idx
+                    return {
+                        "tid": "t-r2",
+                        "telemetry_meta": {"cli": "claude", "model_id": "opus", "model_family": "claude"},
+                    }
+
+                def wait_worker(self, _handle):
+                    return {"ok": True, "summary": "fixed"}
+
+                def run_verify(self, cmd, _wd, *, subject_sha=base_sha, **_kw):
+                    return VerifyResult(check_id="default", command=cmd, subject_sha=subject_sha, status="pass")
+
+                def run_audit(self, _wd, runner, **_kw):
+                    self.round += 1
+                    if self.round == 1:
+                        return AuditVerdict(
+                            passed=False, summary="fix", decision="fail", defects=["d1"],
+                            auditor_runner=runner, model_family="gemini", verify_passed=True, subject_sha=base_sha,
+                        )
+                    return AuditVerdict(
+                        passed=True, summary="ok", decision="pass",
+                        auditor_runner=runner, model_family="gemini", verify_passed=True, subject_sha=base_sha,
+                    )
+
+            l_3 = Ledger(db_path=root / "0f7c-3.db")
+            spec_3 = ExecutionSpec(
+                task_id="task-0f7c-3", project="demo", repo_path=str(repo_1),
+                title="qa-send-fix", description="test", formation="solo",
+                verify_command="true", runners=["claude", "agy"],
+                qa_policy=QaPolicy(skip_audit=False, max_fix_rounds=2), run_id="run-0f7c-3",
+            )
+            l_3.create_run(spec_3)
+            comms_3 = EventComms(l_3)
+            orch_3 = formations.FormationOrchestrator(
+                spec=spec_3, executor=_FixExec(), ledger=l_3, comms=comms_3,
+                memory=SharedMemory(l_3, comms_3), resources=resources.ResourceManager(l_3), no_viz=True,
+            )
+            orch_3.run_id = "run-0f7c-3"
+            orch_3.base_sha = base_sha
+            orch_3._profiles = {
+                "claude": RunnerProfile("claude", "headless", "claude", "opus", "claude"),
+                "agy": RunnerProfile("agy", "headless", "agy", "gemini-4-pro", "gemini", supports_readonly=True),
+            }
+            qa_attempt = formations._Attempt(
+                task=formations.WorkerTask(
+                    name="main", runner="claude", work_dir=str(repo_1),
+                    run_id="run-0f7c-3", task_id="task-0f7c-3", attempt_id="att-fix-1",
+                ),
+                handle={"tid": "t-r1", "telemetry_meta": {"cli": "claude", "model_id": "sonnet", "model_family": "openai"}},
+                sha=base_sha,
+            )
+            l_3.register_attempt("run-0f7c-3", "task-0f7c-3", "att-fix-1", runner="claude", role="worker", work_dir=str(repo_1))
+            orch_3._record_spawn(qa_attempt)
+            self.assertEqual(l_3.latest_attempt_spawn_meta("run-0f7c-3", "att-fix-1").get("model_family"), "openai")
+            qa_res = orch_3._qa_closeout(qa_attempt, ["agy"])
+            self.assertTrue(qa_res["passed"], qa_res)
+            self.assertEqual(l_3.latest_attempt_spawn_meta("run-0f7c-3", "att-fix-1").get("model_family"), "claude")
+            vfile_3 = root / "v3.json"
+            vfile_3.write_text(json.dumps({
+                "subject_sha": base_sha, "passed": True, "verify_passed": True, "summary": "ok",
+            }), encoding="utf-8")
+            with mock.patch.dict(os.environ, clean_env, clear=False):
+                ident_3 = WorkerIdentity(True, "run-0f7c-3", "task-0f7c-3", "att-fix-1", "claude", "worker")
+                v_3 = hflow_cli._submit_verdict(argparse.Namespace(file=str(vfile_3)), l_3.get_run("run-0f7c-3"), ident_3, l_3)
+                self.assertEqual(v_3.model_family, "claude")
+
+            # 4) Direct `ANTHROPIC_MODEL=proxy/internal-prod` stays `unknown` across resolve_slot, profile, v1/v3 telemetry, and verdict submit.
+            (fake_home / ".claude" / "settings.json").write_text(json.dumps({}), encoding="utf-8")
+            (hflow_home / "config.json").write_text(json.dumps({}), encoding="utf-8")
+            l_4 = Ledger(db_path=root / "0f7c-4.db")
+            spec_4 = ExecutionSpec(
+                task_id="task-0f7c-4", project="demo", repo_path=str(root),
+                title="direct-proxy", description="test", run_id="run-0f7c-4",
+            )
+            l_4.create_run(spec_4)
+            l_4.register_attempt("run-0f7c-4", "task-0f7c-4", "att-0f7c-4", runner="claude", role="worker", work_dir=str(root))
+            env_4 = {**clean_env, "ANTHROPIC_MODEL": "proxy/internal-prod"}
+            with mock.patch.dict(os.environ, env_4, clear=False):
+                self.assertEqual(model_stack.ModelStack().resolve_slot("claude", refresh=False).model_family, "unknown")
+                rm_4 = resources.ResourceManager(l_4)
+                self.assertEqual(rm_4._profile("claude").model_family, "unknown")
+                v1_t4: dict[str, Any] = {}
+                v1_driver._interactive_runner_command("claude", "go", hflow_home, str(hflow_home), telemetry_out=v1_t4, ledger_db=l_4.db_path)
+                self.assertEqual(v1_t4["model_family"], "unknown")
+                v3_t4: dict[str, Any] = {}
+                rm_4.build_headless_cmd("claude", "go", telemetry_out=v3_t4)
+                self.assertEqual(v3_t4["model_family"], "unknown")
+                ident_4 = WorkerIdentity(True, "run-0f7c-4", "task-0f7c-4", "att-0f7c-4", "claude", "worker")
+                v_4 = hflow_cli._submit_verdict(argparse.Namespace(file=str(vfile_3)), l_4.get_run("run-0f7c-4"), ident_4, l_4)
+                self.assertEqual(v_4.model_family, "unknown")
+
+            # 5) `family="any"` filter must NEVER leak as actual `model_family="any"` for unknown model `gateway/internal-prod`.
+            omp_unk_cat = model_stack.CatalogSnapshot(
+                clis={
+                    "omp": model_stack.CliCatalogEntry(
+                        binary="omp",
+                        ok=True,
+                        models=[
+                            model_stack.DiscoveredModel(
+                                cli="omp", model_id="gateway/internal-prod", provider="gateway", family="unknown", source="omp",
+                            )
+                        ],
+                    )
+                }
+            )
+            (hflow_home / "config.json").write_text(json.dumps({
+                "model_stack": {
+                    "slots": {
+                        "omp": {
+                            "family": "any",
+                            "include_patterns": ["gateway/*"],
+                            "allow_providers": ["gateway"],
+                        }
+                    }
+                }
+            }), encoding="utf-8")
+            l_5 = Ledger(db_path=root / "0f7c-5.db")
+            with mock.patch.dict(os.environ, clean_env, clear=False):
+                model_stack.save_catalog(omp_unk_cat)
+                st_5 = model_stack.ModelStack()
+                self.assertEqual(st_5.resolve_slot("omp", refresh=False).model_family, "unknown")
+                rm_5 = resources.ResourceManager(l_5)
+                self.assertEqual(rm_5._profile("omp").model_family, "unknown")
+                v1_t5: dict[str, Any] = {}
+                v1_driver._interactive_runner_command("omp", "go", hflow_home, str(hflow_home), telemetry_out=v1_t5, ledger_db=l_5.db_path)
+                self.assertEqual(v1_t5["model_family"], "unknown")
+                v3_t5: dict[str, Any] = {}
+                rm_5.build_headless_cmd("omp", "go", telemetry_out=v3_t5)
+                self.assertEqual(v3_t5["model_family"], "unknown")
+                self.assertEqual(qa_closeout.runner_family("omp", stack=st_5), "unknown")
+
+            # 6) SSH remote explicit Claude rolling alias `claude:sonnet` reports `model_family="unknown"` (not coordinator's local binding).
+            (fake_home / ".claude" / "settings.json").write_text(json.dumps({"model": "sonnet"}), encoding="utf-8")
+            (hflow_home / "config.json").write_text(json.dumps({}), encoding="utf-8")
+            l_6 = Ledger(db_path=root / "0f7c-6.db")
+            with mock.patch.dict(os.environ, clean_env, clear=False):
+                rm_6 = resources.ResourceManager(l_6)
+                ssh_alias_t: dict[str, Any] = {}
+                rm_6.build_headless_cmd("claude:sonnet", "go", host_ids=("gpu-1",), telemetry_out=ssh_alias_t)
+                self.assertEqual(ssh_alias_t["model_id"], "sonnet")
+                self.assertEqual(ssh_alias_t["model_family"], "unknown")
+                local_alias_t: dict[str, Any] = {}
+                rm_6.build_headless_cmd("claude:sonnet", "go", host_ids=("local",), telemetry_out=local_alias_t)
+                self.assertEqual(local_alias_t["model_family"], "claude")
+                ssh_concrete_t: dict[str, Any] = {}
+                rm_6.build_headless_cmd("claude:claude-sonnet-4-6", "go", host_ids=("gpu-1",), telemetry_out=ssh_concrete_t)
+                self.assertEqual(ssh_concrete_t["model_family"], "claude")
+
 
 if __name__ == "__main__":
     unittest.main()

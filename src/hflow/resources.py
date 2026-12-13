@@ -627,8 +627,12 @@ class ResourceManager:
         has_exec_policy = bool(meta.get("disabled_models") or stack._global_exclude_patterns())
         if configured_slot and not explicit:
             tier, default_model, family = rule.tier, rule.fallback_model, rule.family
-        if family == "unknown":
-            family = meta["default_family"]
+        if family in ("", "unknown", "any"):
+            family = (
+                "unknown"
+                if (configured_slot and rule is not None and (rule.family or "").strip().lower() == "any")
+                else meta["default_family"]
+            )
         binary = str(meta["bin"] or cli)
         unified_cursor = cli == "cursor-agent" and self._is_unified_cursor(binary)
         readonly = meta["supports_readonly"]
@@ -661,7 +665,7 @@ class ResourceManager:
                     model = resolved.model_id or default_model
                 effective_model = resolved.effective_model
                 if resolved.model_family:
-                    family = resolved.model_family
+                    family = "unknown" if resolved.model_family.strip().lower() == "any" else resolved.model_family
             except Exception:
                 if provider_governed:
                     return None
@@ -1722,14 +1726,23 @@ class ResourceManager:
             canon_cli = executor_manifest.canonical_cli_name(cli)
             cursor_unified = self._is_unified_cursor(profile.binary) if canon_cli == "cursor-agent" else None
             telem_model = effective_argv_model or (local_effective_model if local_hosts else "")
-            default_fam = str(
-                (rule.family if (effective_argv_model and rule is not None and rule.family) else meta.get("default_family"))
-                or "unknown"
-            )
-            if effective_argv_model:
-                telem_family = stack.model_effective_family(
-                    canon_cli, telem_model, catalog_family=profile.model_family, default_family=default_fam,
+            rule_fam = (rule.family or "").strip().lower() if rule is not None else ""
+            if rule_fam == "any":
+                default_fam = "unknown"
+            else:
+                default_fam = str(
+                    (rule_fam if (effective_argv_model and rule_fam) else meta.get("default_family"))
+                    or "unknown"
                 )
+            if effective_argv_model:
+                if remote_hosts and canon_cli == "claude" and model_stack._claude_rolling_alias(effective_argv_model):
+                    # Rolling Claude aliases (`sonnet`/`opus`/`haiku`/`fable`) are interpreted by the
+                    # remote host's own config/env; coordinator bindings cannot confirm remote family.
+                    telem_family = "unknown"
+                else:
+                    telem_family = stack.model_effective_family(
+                        canon_cli, telem_model, catalog_family=profile.model_family, default_family=default_fam,
+                    )
             elif local_hosts and telem_model:
                 telem_family = stack.native_model_family(
                     canon_cli, telem_model, default_family=default_fam,
@@ -1739,6 +1752,8 @@ class ResourceManager:
                 telem_family = "unknown"
             else:
                 telem_family = str(meta.get("default_family") or "unknown")
+            if telem_family.strip().lower() == "any":
+                telem_family = "unknown"
             telem_policy = (
                 "explicit"
                 if ":" in runner_id

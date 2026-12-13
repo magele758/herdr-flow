@@ -135,9 +135,12 @@ def _resolved_model_family(
     family = str(getattr(resolved, "model_family", "") or "").strip().lower()
     if not family:
         return ""
-    if family == "unknown":
-        # Preserve explicit "unknown" from live Claude proxy aliases instead of falling back to static "claude".
-        if str(getattr(resolved, "cli", "") or "").strip().lower() == "claude":
+    if family in ("unknown", "any"):
+        # Preserve explicit "unknown" from live Claude proxy aliases or `family="any"` slots instead of static CLI fallback.
+        if (
+            str(getattr(resolved, "cli", "") or "").strip().lower() == "claude"
+            or (ex is not None and ex[2] is not None and (ex[2].family or "").strip().lower() == "any")
+        ):
             return "unknown"
         return ""
     return family

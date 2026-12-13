@@ -2409,13 +2409,19 @@ def _interactive_runner_command(
         telem_model = backoff_model or (effective_model.strip() if has_model_flag else "")
         if not telem_model and not explicit and cat_chk is not None:
             telem_model = str(cat_chk.default_model_for(cli) or "").strip()
-        default_fam = str((rule.family if (argv_model and rule is not None and rule.family) else meta.get("default_family")) or "unknown")
+        rule_fam = (rule.family or "").strip().lower() if rule is not None else ""
+        if rule_fam == "any":
+            default_fam = "unknown"
+        else:
+            default_fam = str((rule_fam if (argv_model and rule_fam) else meta.get("default_family")) or "unknown")
         if not argv_model:
             telem_family = stack.native_model_family(cli, telem_model, default_family=default_fam)
         else:
             telem_family = stack.model_effective_family(
                 cli, telem_model, catalog_family=resolved_family, default_family=default_fam,
             )
+        if telem_family.strip().lower() == "any":
+            telem_family = "unknown"
         telem_policy = (
             "explicit"
             if explicit

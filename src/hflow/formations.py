@@ -624,7 +624,7 @@ class FormationOrchestrator:
         self, primary: str, pool: list[str], *, family: str = "", avoid: str = "",
     ) -> str:
         family = family or self._family(primary)
-        if family in ("", "unknown", "mock"):
+        if family in ("", "unknown", "any", "mock"):
             return ""
         with self._failover_lock:
             exhausted = set(self._exhausted_runners)
@@ -632,7 +632,7 @@ class FormationOrchestrator:
         eligible = [
             runner for runner in pool if runner != primary
             and _runner_id(runner) not in exhausted
-            and self._family(runner) not in (family, "", "unknown", "mock")
+            and self._family(runner) not in (family, "", "unknown", "any", "mock")
         ]
         preferred = [
             runner for runner in eligible
@@ -2106,9 +2106,9 @@ class FormationOrchestrator:
         primary_family: str = "",
     ) -> tuple[AuditVerdict, Path]:
         verdict = self._verdict(raw, attempt, verification, kind)
-        excluded = {str(f).strip().lower() for f in exclude_families if str(f).strip().lower() not in ("", "unknown", "mock")}
+        excluded = {str(f).strip().lower() for f in exclude_families if str(f).strip().lower() not in ("", "unknown", "any", "mock")}
         prim_fam = str(primary_family or "").strip().lower()
-        if verdict.passed and prim_fam == "unknown":
+        if verdict.passed and prim_fam in ("unknown", "any"):
             verdict = replace(
                 verdict,
                 passed=False,
@@ -2117,7 +2117,7 @@ class FormationOrchestrator:
             )
         elif excluded and verdict.passed:
             actual_fam = str(verdict.model_family or "").strip().lower()
-            if actual_fam in excluded or actual_fam in ("", "unknown"):
+            if actual_fam in excluded or actual_fam in ("", "unknown", "any"):
                 verdict = replace(
                     verdict,
                     passed=False,
@@ -2583,6 +2583,7 @@ class FormationOrchestrator:
                 dispatched_failed = False
                 quota_reason = None
                 try:
+                    old_handle = active.handle
                     handle = self.executor.send_fix(active.handle, round_idx, defects, feedback)
                     if handle is False:
                         active.error = "Could not dispatch a QA fix"
@@ -2590,6 +2591,9 @@ class FormationOrchestrator:
                     else:
                         if handle is not None and handle is not True:
                             active.handle = handle
+                            if handle is not old_handle:
+                                active.telemetry_meta = {}
+                                self._record_spawn(active)
                         self._worker_result(active, self.executor.wait_worker(active.handle))
                         if not active.error:
                             active.sha = self._capture(active)
@@ -2975,6 +2979,28 @@ class FormationOrchestrator:
             return {**context, "ok": False, "passed": False, "outcome": "no_best", "reason": "No race candidate passed both verification and audit."}
 
         qualified.sort(key=lambda item: (-(item[1].score or 0.0), item[0].task.name))
+        strict_race = not self.spec.allow_same_family_race
+        if strict_race:
+            deduped_qualified: list[tuple[_Attempt, AuditVerdict]] = []
+            seen_race_families: set[str] = set()
+            for item in qualified:
+                item_attempt = item[0]
+                item_fam = self._attempt_family(item_attempt)
+                if item_fam == "mock":
+                    deduped_qualified.append(item)
+                    continue
+                if item_fam in ("", "unknown", "any"):
+                    continue
+                if item_fam in seen_race_families:
+                    continue
+                seen_race_families.add(item_fam)
+                deduped_qualified.append(item)
+            qualified = deduped_qualified
+            if not qualified:
+                for delivery in deliveries:
+                    self._cleanup_attempt_worker(delivery, prune_empty_worktree=bool(delivery.error))
+                self._event("selection.decided", outcome="no_best", candidates=candidates)
+                return {**context, "ok": False, "passed": False, "outcome": "no_best", "reason": "No race candidate passed both verification and heterogeneous audit."}
         winner, verdict = qualified[0]
         for delivery in deliveries:
             if delivery is not winner:
@@ -3010,12 +3036,11 @@ class FormationOrchestrator:
             if not independent.passed or not independent.verify_passed:
                 return {**context, "ok": False, "passed": False, "reason": "post_audit_failed"}
         race_exclude: set[str] = set()
-        strict_race = not self.spec.allow_same_family_race
         if strict_race:
             for delivery in deliveries:
                 if delivery is not winner:
-                    fam = self._family(delivery.task.runner)
-                    if fam and fam not in ("", "unknown", "mock"):
+                    fam = self._attempt_family(delivery)
+                    if fam and fam not in ("", "unknown", "any", "mock"):
                         race_exclude.add(fam)
         if self.spec.subtasks:
             return self._run_decompose(
@@ -3351,6 +3376,39 @@ class FormationOrchestrator:
                     nonlocal driver_may_be_active
                     driver_may_be_active = True
 
+                def _reconcile_navigator_for_driver(*, spawn_persistent: bool = False) -> None:
+                    nonlocal navigator, tried_navs
+                    driver_fam = self._attempt_family(driver)
+                    if driver_fam in ("", "unknown", "any", "mock"):
+                        return
+                    nav_fam = self._attempt_family(navigator) if navigator.handle is not None else self._family(navigator.task.runner)
+                    if nav_fam not in (driver_fam, "", "unknown", "any") and navigator.task.runner != driver.task.runner:
+                        return
+                    nav_candidates = (
+                        [r for r in reviewers_pool if _runner_id(r) != _runner_id(navigator.task.runner)]
+                        if navigator.handle is not None
+                        else reviewers_pool
+                    )
+                    better_nav = self._different_runner(driver.task.runner, nav_candidates, family=driver_fam)
+                    if not better_nav or better_nav == navigator.task.runner:
+                        return
+                    if navigator.handle is not None:
+                        self._cleanup_attempt_worker(navigator)
+                    navigator = self._prepare(
+                        "navigator", better_nav, mode="pair", base_sha=self.base_sha,
+                        work_dir=review_dir, role="navigator", readonly=True,
+                        objective="等待 Driver 提供快照 SHA，逐轮核对验收标准并给出独立评审。",
+                    )
+                    tried_navs = {_runner_id(better_nav)}
+                    if spawn_persistent and persistent and callable(getattr(self.executor, "send_message", None)):
+                        try:
+                            navigator.handle = self._before_deadline(deadline, self.executor.spawn_worker, navigator.task)
+                            self._record_spawn(navigator)
+                        except TimeoutError:
+                            raise
+                        except (OSError, RuntimeError) as exc:
+                            navigator.error = str(exc)
+
                 try:
                     driver_spawned = False
                     while not driver_spawned:
@@ -3374,6 +3432,8 @@ class FormationOrchestrator:
                                 break
                             raise
                     persistent = getattr(self.executor, "supports_persistent_navigator", True)
+                    if driver_spawned:
+                        _reconcile_navigator_for_driver(spawn_persistent=False)
                     if driver_spawned and persistent and callable(getattr(self.executor, "send_message", None)):
                         try:
                             navigator.handle = self._before_deadline(deadline, self.executor.spawn_worker, navigator.task)
@@ -3412,6 +3472,7 @@ class FormationOrchestrator:
                                         break
                                     raise
                             elif need_send_fix:
+                                old_driver_handle = driver.handle
                                 try:
                                     handle = self._before_deadline(
                                         deadline, self.executor.send_fix, driver.handle, turns, defects, feedback,
@@ -3437,6 +3498,9 @@ class FormationOrchestrator:
                                     break
                                 if handle is not None and handle is not True:
                                     driver.handle = handle
+                                    if handle is not old_driver_handle:
+                                        driver.telemetry_meta = {}
+                                        self._record_spawn(driver)
                                 need_send_fix = False
                             try:
                                 raw = self._before_deadline(deadline, self.executor.wait_worker, driver.handle)
@@ -3465,6 +3529,7 @@ class FormationOrchestrator:
                         if not turn_ok:
                             break
                         driver.sha = self._capture(driver)
+                        _reconcile_navigator_for_driver(spawn_persistent=True)
                         navigator.sha = driver.sha
                         outward = self.comms.send_mention(
                             self.run_id, actor="driver", to="navigator", text=f"请复核当前快照 {driver.sha}。",

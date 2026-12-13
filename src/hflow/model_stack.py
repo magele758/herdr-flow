@@ -3789,6 +3789,10 @@ class ModelStack:
                     return live_match.family
             except Exception:
                 pass
+            if not alias and target.lower() not in ("default", "default[]", "auto"):
+                # Explicit concrete Claude model (e.g. ANTHROPIC_MODEL=proxy/internal-prod) with
+                # unrecognized family must stay "unknown", never fall back to static "claude".
+                return "unknown"
         if target:
             raw_cat = (
                 self._explicit_catalog
@@ -3798,12 +3802,13 @@ class ModelStack:
             raw_entry = raw_cat.cli_entry(canon_cli) if raw_cat is not None else None
             if raw_entry is not None and raw_entry.models:
                 raw_match = _find_catalog_model(raw_entry.models, target, cli=canon_cli)
-                if raw_match is not None and raw_match.family not in ("", "unknown"):
+                if raw_match is not None and raw_match.family not in ("", "unknown", "any"):
                     fam = raw_match.family
             if not fam:
                 fam = detect_model_family(target)
-        if not fam or fam == "unknown":
-            fam = str(default_family or "unknown").strip() or "unknown"
+        if not fam or fam in ("unknown", "any"):
+            clean_def = str(default_family or "unknown").strip().lower()
+            fam = "unknown" if clean_def in ("", "any", "unknown") else clean_def
         return fam
 
     def model_effective_provider(self, cli: str, model_id: str, catalog_provider: str = "") -> str:
@@ -3842,13 +3847,16 @@ class ModelStack:
                 if live_target:
                     cand_fam = detect_model_family(live_target)
                     return cand_fam if cand_fam not in ("", "unknown") else "unknown"
-        if catalog_family and catalog_family != "unknown":
-            return catalog_family
+        if catalog_family and catalog_family.strip().lower() not in ("unknown", "any"):
+            return catalog_family.strip().lower()
         if target:
             det = detect_model_family(target)
             if det not in ("", "unknown"):
                 return det
-        return str(default_family or "unknown").strip() or "unknown"
+            if canon_cli == "claude" and not _claude_rolling_alias(target) and target.lower() not in ("default", "default[]", "auto"):
+                return "unknown"
+        clean_def = str(default_family or "unknown").strip().lower()
+        return "unknown" if clean_def in ("", "any", "unknown") else clean_def
 
     def rules(self, *, include_disabled: bool = False) -> dict[str, SlotRule]:
         merged: dict[str, SlotRule] = dict(DEFAULT_SLOT_RULES)
@@ -3896,7 +3904,11 @@ class ModelStack:
         executor = self.runner_executor(raw_spec)
         cli, meta, rule = executor if executor is not None else (cli, {}, None)
         tier = rule.tier if rule is not None else "mid"
-        default_fam = rule.family if rule is not None else str(meta.get("default_family") or "unknown")
+        default_fam = (
+            rule.family
+            if (rule is not None and (rule.family or "").strip().lower() not in ("", "any", "unknown"))
+            else str(meta.get("default_family") or "unknown")
+        )
 
         catalog = self.catalog(refresh=refresh)
         cli_models = catalog.models_for(cli) if catalog is not None else []
@@ -4016,6 +4028,11 @@ class ModelStack:
             and not cli_entry.models
             and not cli_entry.default_model
         )
+        rule_concrete_family = (
+            "unknown"
+            if (rule.family or "").strip().lower() in ("", "any", "unknown")
+            else rule.family.strip().lower()
+        )
         if confirmed_empty:
             return ResolvedSlot(
                 slot=canon,
@@ -4023,7 +4040,7 @@ class ModelStack:
                 tier=rule.tier,
                 model_id="",
                 effective_model="",
-                model_family=rule.family,
+                model_family=rule_concrete_family,
                 quota_bucket=quota_for(""),
                 source="unavailable",
                 score=0.0,
@@ -4063,7 +4080,7 @@ class ModelStack:
                                     tier=rule.tier,
                                     model_id=mid,
                                     effective_model=mid,
-                                    model_family=fam if fam != "unknown" else rule.family,
+                                    model_family=fam if fam not in ("", "unknown", "any") else rule_concrete_family,
                                     quota_bucket=quota_for(mid),
                                     source="env",
                                     score=1.0,
@@ -4086,7 +4103,7 @@ class ModelStack:
                     tier=rule.tier,
                     model_id=agy_env,
                     effective_model=agy_env,
-                    model_family=fam if fam != "unknown" else rule.family,
+                    model_family=fam if fam not in ("", "unknown", "any") else rule_concrete_family,
                     quota_bucket=quota_for(agy_env),
                     source="env",
                     score=1.0,
@@ -4212,7 +4229,7 @@ class ModelStack:
                             tier=rule.tier,
                             model_id=mid,
                             effective_model=mid,
-                            model_family=fam if fam != "unknown" else rule.family,
+                            model_family=fam if fam not in ("", "unknown", "any") else rule_concrete_family,
                             quota_bucket=quota_for(mid),
                             source="legacy_config",
                             score=1.0,
@@ -4254,16 +4271,16 @@ class ModelStack:
             use_native = not has_selection_policy()
         if use_native:
             if native_default:
-                fam = self.native_model_family(rule.cli, native_default, default_family=rule.family)
+                fam = self.native_model_family(rule.cli, native_default, default_family=rule_concrete_family)
             elif rule.cli == "claude" and cli_models:
                 alias_fams = {
                     m.family
                     for m in cli_models
-                    if m.model_id.lower() in CLAUDE_ROLLING_ALIASES and m.family not in ("", "unknown")
+                    if m.model_id.lower() in CLAUDE_ROLLING_ALIASES and m.family not in ("", "unknown", "any")
                 }
-                fam = next(iter(alias_fams)) if len(alias_fams) == 1 else rule.family
+                fam = next(iter(alias_fams)) if len(alias_fams) == 1 else rule_concrete_family
             else:
-                fam = rule.family
+                fam = rule_concrete_family
             stat = _lookup_model_telemetry(telemetry, rule.cli, native_default, slot=canon)
             score = round(stat.reliability, 2) if (stat is not None and stat.total >= 3) else DEFAULT_RELIABILITY_PRIOR
             warn = pin_warning
@@ -4363,7 +4380,7 @@ class ModelStack:
             if best_key[1] == 0:
                 deg_msg = f"All matching candidates for '{canon}' are empirically degraded"
                 warn = f"{warn}; {deg_msg}" if warn else deg_msg
-            fam = best.family if best.family != "unknown" else rule.family
+            fam = best.family if best.family not in ("", "unknown", "any") else rule_concrete_family
             return ResolvedSlot(
                 slot=canon,
                 cli=rule.cli,
@@ -4496,7 +4513,7 @@ class ModelStack:
                     f"{fb_desc}; fell back to active {best.family or rule.family} candidate '{best.model_id}'"
                 )
                 warn = f"{pin_warning}; {revive_msg}" if pin_warning else revive_msg
-                fam = best.family if best.family != "unknown" else rule.family
+                fam = best.family if best.family not in ("", "unknown", "any") else rule_concrete_family
                 return ResolvedSlot(
                     slot=canon,
                     cli=rule.cli,
@@ -4534,7 +4551,7 @@ class ModelStack:
         unavailable = not fb and bool(unavailable_warning or has_selection_policy() or confirmed_empty)
         if unavailable and not unavailable_warning:
             unavailable_warning = f"No eligible model or fallback is available for '{canon}'"
-        fam = self.model_effective_family(rule.cli, fb, default_family=rule.family) if fb else rule.family
+        fam = self.model_effective_family(rule.cli, fb, default_family=rule_concrete_family) if fb else rule_concrete_family
         return ResolvedSlot(
             slot=canon,
             cli=rule.cli,
