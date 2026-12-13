@@ -1272,3 +1272,53 @@ class ManifestResourceWiringTests(ResourceTestCase):
         with self.assertRaises(ValueError):
             v1_driver._interactive_runner_command("cursor-mid", "go", Path(os.environ["HFLOW_HOME"]), os.environ["HFLOW_HOME"])
 
+        # F06-launch-legacy-override: legacy cursor_models & HFLOW_CURSOR_MODELS_JSON cannot bypass disabled_models / global_exclude_patterns
+        cfg_path.write_text(json.dumps({
+            "cursor_models": {"cursor-mid": "grok-4.7-xhigh-v2"},
+            "executors": {"cursor-agent": {"disabled_models": ["grok-4.7-xhigh-v2"]}},
+        }), encoding="utf-8")
+        self.assertIsNone(self.resources._profile("cursor-mid"))
+        with self.assertRaises(ValueError):
+            v1_driver._interactive_runner_command("cursor-mid", "go", Path(os.environ["HFLOW_HOME"]), os.environ["HFLOW_HOME"])
+        self.assertEqual(v1_driver.effective_cursor_tier_models(unified=False).get("cursor-mid"), "")
+
+        cfg_path.write_text(json.dumps({
+            "model_stack": {"global_exclude_patterns": ["*grok-4.7-xhigh*"]},
+        }), encoding="utf-8")
+        with patch.dict(os.environ, {"HFLOW_CURSOR_MODELS_JSON": json.dumps({"cursor-mid": "grok-4.7-xhigh-v2"})}, clear=False):
+            self.assertIsNone(self.resources._profile("cursor-mid"))
+            with self.assertRaises(ValueError):
+                v1_driver._interactive_runner_command("cursor-mid", "go", Path(os.environ["HFLOW_HOME"]), os.environ["HFLOW_HOME"])
+            self.assertEqual(v1_driver.effective_cursor_tier_models(unified=False).get("cursor-mid"), "")
+
+        # F06-launch-tier-map: disabling cursor-high must not short-circuit cursor-mid policy evaluation
+        cfg_path.write_text(json.dumps({
+            "model_stack": {
+                "disabled_slots": ["cursor-high"],
+                "global_exclude_patterns": ["*grok-4.7-xhigh*"],
+            },
+        }), encoding="utf-8")
+        tier_map = v1_driver.effective_cursor_tier_models(unified=False)
+        self.assertNotIn("cursor-high", tier_map)
+        self.assertEqual(tier_map.get("cursor-mid"), "")
+
+        # F06-launch-confirmed-empty: confirmed empty catalog blocks built-in cursor-mid for BOTH legacy and unified
+        empty_catalog = model_stack.CatalogSnapshot(
+            clis={
+                "cursor-agent": model_stack.CliCatalogEntry(
+                    binary="/usr/local/bin/cursor-agent",
+                    ok=True,
+                    snapshot_unconfirmed=False,
+                    default_model="",
+                    models=[],
+                ),
+            },
+        )
+        model_stack.save_catalog(empty_catalog)
+        cfg_path.write_text(json.dumps({}), encoding="utf-8")
+        for unified_flag in (False, True):
+            with patch.object(v1_driver, "cursor_agent_is_unified", return_value=unified_flag):
+                self.assertIsNone(self.resources._profile("cursor-mid"), f"unified={unified_flag}")
+                with self.assertRaises(ValueError):
+                    v1_driver._interactive_runner_command("cursor-mid", "go", Path(os.environ["HFLOW_HOME"]), os.environ["HFLOW_HOME"])
+

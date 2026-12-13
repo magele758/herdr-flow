@@ -654,6 +654,8 @@ class ResourceManager:
                     model = default_model
         elif cli == "cursor-agent" and not explicit:
             model = v1_driver.resolve_cursor_model(base, unified=unified_cursor)
+            if not model and base in v1_driver.CURSOR_TIER_MODELS:
+                return None
         elif not explicit:
             model = os.environ.get("HFLOW_AGY_MODEL", "").strip() if cli == "agy" else default_model
         if cli == "grok" and not explicit:
@@ -664,6 +666,19 @@ class ResourceManager:
             except Exception:
                 resolved_model = ""
             model = resolved_model or default_model or model_stack.GROK_CLI_FALLBACK_MODEL
+        if cli == "cursor-agent" and not explicit and base in v1_driver.CURSOR_TIER_MODELS:
+            if not model or stack.disabled_model_reason(cli, model):
+                return None
+            cat_chk = stack.catalog(refresh=False)
+            cat_entry = cat_chk.cli_entry(cli) if cat_chk is not None else None
+            if (
+                cat_entry is not None
+                and cat_entry.ok
+                and not cat_entry.snapshot_unconfirmed
+                and not cat_entry.models
+                and not cat_entry.default_model
+            ):
+                return None
         if cli == "grok" and stack.is_disallowed_grok_model(model):
             return None
         if provider_governed and (not (model or effective_model) or (model and not meta["model_flag"])):

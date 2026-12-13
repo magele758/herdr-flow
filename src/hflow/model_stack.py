@@ -2423,6 +2423,15 @@ def discover_cli(
                     error=f"cursor-agent --list-models exited {rc}: {(err or out).strip()[:240]}",
                 )
             models, default_model = parse_cursor_models(out or err, unified=unified)
+            if not models and not default_model:
+                return CliCatalogEntry(
+                    binary=norm_cli,
+                    version=version,
+                    unified=unified,
+                    discovered_at=now_iso,
+                    ok=False,
+                    error="cursor-agent --list-models returned no models",
+                )
             return CliCatalogEntry(
                 binary=norm_cli,
                 version=version,
@@ -3389,24 +3398,25 @@ class ModelStack:
                         env_val = parsed.get(canon) or parsed.get(raw.lower())
                         if isinstance(env_val, str) and env_val.strip():
                             mid = env_val.strip()
-                            fam = detect_model_family(mid)
-                            return ResolvedSlot(
-                                slot=canon,
-                                cli=rule.cli,
-                                tier=rule.tier,
-                                model_id=mid,
-                                effective_model=mid,
-                                model_family=fam if fam != "unknown" else rule.family,
-                                quota_bucket=quota_for(mid),
-                                source="env",
-                                score=1.0,
-                                pinned=True,
-                            )
+                            if not self.disabled_model_reason(rule.cli, mid) and provider_allowed(mid):
+                                fam = detect_model_family(mid)
+                                return ResolvedSlot(
+                                    slot=canon,
+                                    cli=rule.cli,
+                                    tier=rule.tier,
+                                    model_id=mid,
+                                    effective_model=mid,
+                                    model_family=fam if fam != "unknown" else rule.family,
+                                    quota_bucket=quota_for(mid),
+                                    source="env",
+                                    score=1.0,
+                                    pinned=True,
+                                )
                 except ValueError:
                     pass
         elif rule.cli == "agy":
             agy_env = str(self._env.get("HFLOW_AGY_MODEL", "")).strip()
-            if agy_env:
+            if agy_env and not self.disabled_model_reason(rule.cli, agy_env) and provider_allowed(agy_env):
                 fam = detect_model_family(agy_env)
                 return ResolvedSlot(
                     slot=canon,
@@ -3501,24 +3511,25 @@ class ModelStack:
                 legacy_val = legacy_map.get(canon) or legacy_map.get(raw.lower())
                 if isinstance(legacy_val, str) and legacy_val.strip():
                     mid = legacy_val.strip()
-                    fam = detect_model_family(mid)
-                    warn = pin_warning
-                    if cli_entry is not None and cli_entry.ok and cli_entry.models and not _catalog_contains_model(cli_entry, mid):
-                        miss_msg = f"Legacy config model '{mid}' for '{canon}' is absent from {rule.cli} catalog"
-                        warn = f"{warn}; {miss_msg}" if warn else miss_msg
-                    return ResolvedSlot(
-                        slot=canon,
-                        cli=rule.cli,
-                        tier=rule.tier,
-                        model_id=mid,
-                        effective_model=mid,
-                        model_family=fam if fam != "unknown" else rule.family,
-                        quota_bucket=quota_for(mid),
-                        source="legacy_config",
-                        score=1.0,
-                        pinned=True,
-                        warning=warn,
-                    )
+                    if not self.disabled_model_reason(rule.cli, mid) and provider_allowed(mid):
+                        fam = detect_model_family(mid)
+                        warn = pin_warning
+                        if cli_entry is not None and cli_entry.ok and cli_entry.models and not _catalog_contains_model(cli_entry, mid):
+                            miss_msg = f"Legacy config model '{mid}' for '{canon}' is absent from {rule.cli} catalog"
+                            warn = f"{warn}; {miss_msg}" if warn else miss_msg
+                        return ResolvedSlot(
+                            slot=canon,
+                            cli=rule.cli,
+                            tier=rule.tier,
+                            model_id=mid,
+                            effective_model=mid,
+                            model_family=fam if fam != "unknown" else rule.family,
+                            quota_bucket=quota_for(mid),
+                            source="legacy_config",
+                            score=1.0,
+                            pinned=True,
+                            warning=warn,
+                        )
 
         # Precedence 5: Native slots omit `--model` and track the discovered default.
         use_native = policy == "native"
@@ -3704,9 +3715,16 @@ class ModelStack:
                     runners_up=tuple(m.model_id for _, m in relaxed[:3]),
                 )
 
+        confirmed_empty = (
+            cli_entry is not None
+            and cli_entry.ok
+            and not cli_entry.snapshot_unconfirmed
+            and not cli_entry.models
+            and not cli_entry.default_model
+        )
         if (
             fb
-            and has_selection_policy()
+            and (has_selection_policy() or confirmed_empty)
             and cli_entry is not None
             and cli_entry.ok
             and not cli_entry.snapshot_unconfirmed
@@ -3715,7 +3733,7 @@ class ModelStack:
             unavailable_warning = f"Fallback model '{fb}' is absent from confirmed {rule.cli} catalog"
             fb = ""
 
-        unavailable = not fb and bool(unavailable_warning or has_selection_policy())
+        unavailable = not fb and bool(unavailable_warning or has_selection_policy() or confirmed_empty)
         if unavailable and not unavailable_warning:
             unavailable_warning = f"No eligible model or fallback is available for '{canon}'"
         fam = detect_model_family(fb) if fb else rule.family

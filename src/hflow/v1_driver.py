@@ -105,7 +105,11 @@ def effective_cursor_tier_models(unified: bool | None = None) -> dict[str, str]:
         from hflow import model_stack
         stack = model_stack.ModelStack()
         for tier in tuple(models.keys()):
-            resolved = stack.resolve_slot(tier, refresh=False, unified_cursor=use_unified)
+            try:
+                resolved = stack.resolve_slot(tier, refresh=False, unified_cursor=use_unified)
+            except KeyError:
+                models.pop(tier, None)
+                continue
             if resolved.source == "unavailable":
                 models[tier] = ""
             elif resolved.source != "fallback" and resolved.model_id:
@@ -1856,6 +1860,21 @@ def _interactive_runner_command(runner: str, prompt: str, batch_dir: Path, work_
                 model = resolved_model
         elif cli == "cursor-agent":
             model = resolve_cursor_model(slot, unified=unified)
+            if slot in CURSOR_TIER_MODELS:
+                if not model:
+                    raise ValueError(f"No model available for Cursor slot '{slot}'")
+                if reason := runner_model_block_reason(stack, cli, model):
+                    raise ValueError(reason)
+                cat_chk = stack.catalog(refresh=False)
+                cat_entry = cat_chk.cli_entry(cli) if cat_chk is not None else None
+                if (
+                    cat_entry is not None
+                    and cat_entry.ok
+                    and not cat_entry.snapshot_unconfirmed
+                    and not cat_entry.models
+                    and not cat_entry.default_model
+                ):
+                    raise ValueError(f"No model available in confirmed {cli} catalog for slot '{slot}'")
         elif cli == "agy":
             model = os.environ.get("HFLOW_AGY_MODEL", "")
     if cli == "grok":
