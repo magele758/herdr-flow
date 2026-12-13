@@ -547,14 +547,18 @@ def run_post_task_check(
     path = directory / "fingerprints.json"
     events_path = directory / "events.jsonl"
 
+    snapshot = collect_cli_fingerprint(cli, env=src_env)
+    scope = _text(snapshot.get("scope_id")) or _digest(canonical_cli_name(cli))
+    confirmed = snapshot.get("status") == "confirmed" and bool(snapshot.get("fingerprint"))
+    result = {
+        "cli": cli, "slot": slot, "attempt_id": attempt_id, "run_id": run_id, "scope_id": scope,
+        "status": snapshot["status"], "fingerprint": snapshot["fingerprint"], "changed": False, "events": [],
+    }
+    # Skip creating adapt/ or lock files when there is nothing confirmed or observed to persist.
+    if not confirmed and not observations and not path.is_file():
+        return result
+
     with _locked_adapt(directory):
-        snapshot = collect_cli_fingerprint(cli, env=src_env)
-        scope = _text(snapshot.get("scope_id")) or _digest(canonical_cli_name(cli))
-        confirmed = snapshot.get("status") == "confirmed" and bool(snapshot.get("fingerprint"))
-        result = {
-            "cli": cli, "slot": slot, "attempt_id": attempt_id, "run_id": run_id, "scope_id": scope,
-            "status": snapshot["status"], "fingerprint": snapshot["fingerprint"], "changed": False, "events": [],
-        }
         store = _load_object(path)
         # Replay a durable event batch if a prior check stopped between the two files.
         if isinstance(store.get("outbox"), list):
@@ -635,6 +639,8 @@ def schedule_post_task_check(
     """Queue one check per observation scope, attempt, or run/CLI/slot fallback."""
     runner = runner_fn or run_post_task_check
     captured = tuple(observations)
+    captured_env = dict(os.environ if env is None else env)
+    resolved_home = _adapt_location(hflow_home, captured_env).parent
     scopes = {
         value for observation in captured
         if (value := _text(
@@ -642,7 +648,7 @@ def schedule_post_task_check(
             else getattr(observation, "scope_id", "")
         ))
     }
-    scope = (os.path.abspath(_adapt_location(hflow_home, env)), "task")
+    scope = (os.path.abspath(resolved_home / "adapt"), "task")
     if len(scopes) == 1:
         scope += (scopes.pop(),)
     elif attempt_id:
@@ -653,7 +659,7 @@ def schedule_post_task_check(
     def work() -> None:
         try:
             runner(cli, slot=slot, attempt_id=attempt_id, run_id=run_id, observations=captured,
-                   hflow_home=hflow_home, env=env)
+                   hflow_home=resolved_home, env=captured_env)
         except Exception:
             # A background diagnostic must never interrupt task completion.
             pass
@@ -673,13 +679,15 @@ def schedule_post_run_check(
     targets = tuple(dict.fromkeys(canonical_cli_name(cli) for cli in clis))
     if not targets:
         return False
-    scope = (os.path.abspath(_adapt_location(hflow_home, env)), "run", run_id)
+    captured_env = dict(os.environ if env is None else env)
+    resolved_home = _adapt_location(hflow_home, captured_env).parent
+    scope = (os.path.abspath(resolved_home / "adapt"), "run", run_id)
     runner = runner_fn or run_post_task_check
 
     def work() -> None:
         for cli in targets:
             try:
-                runner(cli, run_id=run_id, hflow_home=hflow_home, env=env)
+                runner(cli, run_id=run_id, hflow_home=resolved_home, env=captured_env)
             except Exception:
                 # Keep sampling the run's other executors if one cache fails.
                 continue

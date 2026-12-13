@@ -1342,6 +1342,7 @@ class FormationOrchestrator:
             slot = attempt.task.name
             attempt_id = attempt.task.attempt_id
             run_id = self.run_id or attempt.task.run_id
+            captured_env = dict(os.environ)
         except Exception:
             return
 
@@ -1355,6 +1356,7 @@ class FormationOrchestrator:
                     attempt_id=attempt_id,
                     run_id=run_id,
                     observations=observations,
+                    env=captured_env,
                     runner_fn=adapt_hooks.run_post_task_check,
                 )
             except Exception:
@@ -1371,6 +1373,7 @@ class FormationOrchestrator:
         try:
             clis = self._adapt_run_clis()
             run_id = self.run_id
+            captured_env = dict(os.environ)
         except Exception:
             return
 
@@ -1378,7 +1381,7 @@ class FormationOrchestrator:
             try:
                 from . import adapt_hooks
 
-                adapt_hooks.schedule_post_run_check(run_id, clis=clis)
+                adapt_hooks.schedule_post_run_check(run_id, clis=clis, env=captured_env)
             except Exception:
                 return
 
