@@ -5995,7 +5995,8 @@ class HerdrAppModProbeTests(unittest.TestCase):
                 self.assertNotIn("gpt-5", cmd_5)
             (man_dir / "codex.json").unlink()
 
-            # 6) L2 shadow smoke on empty `model_flag=""` executor must NOT re-inject `--model gpt-5`.
+            # 6) L2 smoke on empty `model_flag=""` executor must NOT re-inject `--model gpt-5`:
+            #    host mode verifies native launch without `--model`; shadow mode fails closed (cannot verify in empty CODEX_HOME).
             (codex_home / "config.toml").write_text('model = "gpt-5"\n', encoding="utf-8")
             cfg_file.write_text(json.dumps({"executors": {"codex": {"model_flag": ""}}}), encoding="utf-8")
             captured_smoke_cmds: list[list[str]] = []
@@ -6017,7 +6018,7 @@ class HerdrAppModProbeTests(unittest.TestCase):
                     ledger=l_3,
                     record_incidents_flag=False,
                     run_cmd=_fake_smoke_run,
-                    sandbox_mode="shadow",
+                    sandbox_mode="host",
                     custom_run_cmd=True,
                 )
             self.assertEqual(smoke_res.status, "PASS", smoke_res)
@@ -6119,6 +6120,201 @@ class HerdrAppModProbeTests(unittest.TestCase):
             nav_attempts_7 = [a for a in l_7.list_attempts("run-79a1-7") if a["role"] == "navigator"]
             self.assertEqual(len(nav_attempts_7), 1)
             self.assertEqual(nav_attempts_7[0]["status"], "failed")
+
+    def test_audit_vrd_3bc6_four_regressions(self):
+        """Regression tests for all 4 P1 findings from blind audit vrd-3bc60a593dda."""
+        from hflow import config_ui, model_stack, qa_closeout, resources, v1_driver
+        from hflow.ledger import Ledger
+
+        with TemporaryDirectory() as tmp, _isolated_cli_home() as fake_home:
+            root = Path(tmp)
+            hflow_home = root / "hflow-home"
+            hflow_home.mkdir()
+            cfg_file = hflow_home / "config.json"
+            cat_file = hflow_home / "model-catalog.json"
+            clean_env = {
+                "HFLOW_HOME": str(hflow_home),
+                "CODEX_HOME": str(fake_home / ".codex"),
+                "HC_TERMINAL_ID": "",
+                "ANTHROPIC_MODEL": "",
+                "ANTHROPIC_BASE_URL": "",
+                "ANTHROPIC_DEFAULT_SONNET_MODEL": "",
+                "ANTHROPIC_DEFAULT_OPUS_MODEL": "",
+                "ANTHROPIC_DEFAULT_HAIKU_MODEL": "",
+                "CLAUDE_CODE_SUBAGENT_MODEL": "",
+            }
+            ledger = Ledger(db_path=root / "3bc6.db")
+
+            # 1) Legacy Codex snapshot (from older hflow where models_cache entry kept source="models_cache")
+            #    must clear stale default when config.toml no longer sets `model`, including under provider gate & config_ui.
+            legacy_codex_cat = model_stack.CatalogSnapshot(
+                clis={
+                    "codex": model_stack.CliCatalogEntry(
+                        binary="codex",
+                        ok=True,
+                        default_model="glm-5",
+                        models=[
+                            model_stack.DiscoveredModel(
+                                cli="codex", model_id="glm-5", family="glm", provider="zhipu",
+                                is_default=True, source="models_cache",
+                            )
+                        ],
+                    )
+                }
+            )
+            (fake_home / ".codex" / "config.toml").write_text("", encoding="utf-8")
+            cfg_file.write_text(json.dumps({
+                "executors": {"codex": {"model_flag": ""}},
+                "model_stack": {"slots": {"codex": {"allow_providers": ["zhipu"]}}},
+            }), encoding="utf-8")
+            with mock.patch.dict(os.environ, clean_env, clear=False):
+                model_stack.save_catalog(legacy_codex_cat, path=cat_file)
+                st_1 = model_stack.ModelStack(catalog_file=cat_file)
+                self.assertEqual(st_1.raw_native_default("codex"), ("", ""))
+                self.assertEqual(st_1.catalog(refresh=False).default_model_for("codex"), "")
+                self.assertTrue(all(not m.is_default for m in st_1.catalog(refresh=False).models_for("codex")))
+                res_1 = st_1.resolve_slot("codex", refresh=False)
+                self.assertEqual(res_1.source, "unavailable")
+                rm_1 = resources.ResourceManager(ledger)
+                self.assertIsNone(rm_1._profile("codex"))
+                with self.assertRaises(ValueError):
+                    rm_1.build_headless_cmd("codex", "go")
+                with self.assertRaises(ValueError):
+                    v1_driver._interactive_runner_command("codex", "go", hflow_home, str(hflow_home), ledger_db=ledger.db_path)
+                ui_state = config_ui._state(cfg_file, json.loads(cfg_file.read_text(encoding="utf-8")), None, refresh=False)
+                cx_ui = next(row for row in ui_state["executors"] if row["id"] == "codex")
+                self.assertEqual(cx_ui["default_model"], "")
+                self.assertTrue(all(not m.get("is_default") for m in cx_ui["models"]))
+
+            # 2) Claude refreshed with ANTHROPIC_MODEL=glm-5 then cleared must reset cached `config_alias`
+            #    rolling aliases back to `claude` so resolve_slot("claude") & resolve_slot("claude:sonnet") agree with QA/headless/Herdr.
+            def _ver_only(cmd, **_kwargs):
+                return subprocess.CompletedProcess(cmd, 0, stdout="1.0.0\n", stderr="")
+
+            cfg_file.write_text(json.dumps({}), encoding="utf-8")
+            with mock.patch.dict(os.environ, {**clean_env, "ANTHROPIC_MODEL": "glm-5"}, clear=False):
+                st_2 = model_stack.ModelStack(
+                    catalog_file=cat_file,
+                    which=lambda b: f"/bin/{b}" if b == "claude" else None,
+                    run_cmd=_ver_only,
+                )
+                refreshed_2 = st_2.catalog(refresh=True)
+                self.assertEqual(refreshed_2.default_model_for("claude"), "glm-5")
+                sonnet_before = next(m for m in refreshed_2.models_for("claude") if m.model_id == "sonnet")
+                self.assertEqual(sonnet_before.family, "glm")
+                self.assertEqual(sonnet_before.source, "config_alias")
+
+            (fake_home / ".claude" / "settings.json").write_text(json.dumps({}), encoding="utf-8")
+            for mode_name, cfg_obj in (
+                ("empty-flag", {"executors": {"claude": {"model_flag": ""}}}),
+                ("normal-flag", {}),
+            ):
+                cfg_file.write_text(json.dumps(cfg_obj), encoding="utf-8")
+                with mock.patch.dict(os.environ, clean_env, clear=False):
+                    for stack_label, st_cur in (("refreshed", st_2), ("fresh", model_stack.ModelStack(catalog_file=cat_file))):
+                        label = f"{mode_name}/{stack_label}"
+                        self.assertEqual(st_cur.resolve_slot("claude", refresh=False).model_family, "claude", label)
+                        self.assertEqual(st_cur.resolve_slot("claude:sonnet", refresh=False).model_family, "claude", label)
+                        self.assertEqual(qa_closeout.runner_family("claude", stack=st_cur), "claude", label)
+                        self.assertEqual(qa_closeout.runner_family("claude:sonnet", stack=st_cur), "claude", label)
+                    rm_2 = resources.ResourceManager(ledger)
+                    self.assertEqual(rm_2._profile("claude").model_family, "claude", mode_name)
+                    v3_t2: dict[str, Any] = {}
+                    rm_2.build_headless_cmd("claude", "go", telemetry_out=v3_t2)
+                    self.assertEqual(v3_t2["model_family"], "claude", mode_name)
+                    v1_t2: dict[str, Any] = {}
+                    v1_driver._interactive_runner_command("claude", "go", hflow_home, str(hflow_home), telemetry_out=v1_t2, ledger_db=ledger.db_path)
+                    self.assertEqual(v1_t2["model_family"], "claude", mode_name)
+
+            # 3) OMP under empty `model_flag=""` uses shared flag-less native resolution:
+            #    (a) native default `openai/gpt-5` makes `omp:grok-4.7` resolve to `openai` everywhere;
+            #    (b) unconfirmed native default + `global_exclude_patterns` rejects `omp` in resolve_slot & _profile too.
+            omp_cat = model_stack.CatalogSnapshot(
+                clis={
+                    "omp": model_stack.CliCatalogEntry(
+                        binary="omp",
+                        ok=True,
+                        default_model="openai/gpt-5",
+                        models=[
+                            model_stack.parse_model_attributes("omp", "openai/gpt-5", is_default=True),
+                            model_stack.parse_model_attributes("omp", "xai/grok-4.7"),
+                        ],
+                    )
+                }
+            )
+            cfg_file.write_text(json.dumps({"executors": {"omp": {"model_flag": ""}}}), encoding="utf-8")
+            with mock.patch.dict(os.environ, clean_env, clear=False):
+                model_stack.save_catalog(omp_cat, path=cat_file)
+                st_3a = model_stack.ModelStack(catalog_file=cat_file)
+                res_3a = st_3a.resolve_slot("omp:grok-4.7", refresh=False)
+                self.assertEqual(res_3a.source, "native")
+                self.assertEqual(res_3a.model_id, "")
+                self.assertEqual(res_3a.effective_model, "openai/gpt-5")
+                self.assertEqual(res_3a.model_family, "openai")
+                self.assertEqual(qa_closeout.runner_family("omp:grok-4.7", stack=st_3a), "openai")
+                rm_3a = resources.ResourceManager(ledger)
+                self.assertEqual(rm_3a._profile("omp:grok-4.7").model_family, "openai")
+                v3_t3a: dict[str, Any] = {}
+                cmd_3a = rm_3a.build_headless_cmd("omp:grok-4.7", "go", telemetry_out=v3_t3a)
+                self.assertNotIn("grok-4.7", cmd_3a)
+                self.assertEqual(v3_t3a["model_family"], "openai")
+                v1_t3a: dict[str, Any] = {}
+                v1_cmd_3a = v1_driver._interactive_runner_command("omp:grok-4.7", "go", hflow_home, str(hflow_home), telemetry_out=v1_t3a, ledger_db=ledger.db_path)
+                self.assertNotIn("grok-4.7", v1_cmd_3a)
+                self.assertEqual(v1_t3a["model_family"], "openai")
+
+            cat_file.unlink(missing_ok=True)
+            cfg_file.write_text(json.dumps({
+                "executors": {"omp": {"model_flag": ""}},
+                "model_stack": {"global_exclude_patterns": ["*bad*"]},
+            }), encoding="utf-8")
+            with mock.patch.dict(os.environ, clean_env, clear=False):
+                st_3b = model_stack.ModelStack(catalog_file=cat_file)
+                res_3b = st_3b.resolve_slot("omp", refresh=False)
+                self.assertEqual(res_3b.source, "unavailable")
+                self.assertEqual(res_3b.score, 0.0)
+                rm_3b = resources.ResourceManager(ledger)
+                self.assertIsNone(rm_3b._profile("omp"))
+                with self.assertRaises(ValueError):
+                    rm_3b.build_headless_cmd("omp", "go")
+                with self.assertRaises(ValueError):
+                    v1_driver._interactive_runner_command("omp", "go", hflow_home, str(hflow_home), ledger_db=ledger.db_path)
+
+            # 4) L2 shadow smoke on empty `model_flag=""` Codex must FAIL CLOSED without running an unconfirmed model:
+            #    both with no smoke_model in shadow mode AND with explicit `smoke_model="gpt-5.2"` in shadow or host mode.
+            (fake_home / ".codex" / "config.toml").write_text('model = "gpt-5"\n', encoding="utf-8")
+            cfg_file.write_text(json.dumps({"executors": {"codex": {"model_flag": ""}}}), encoding="utf-8")
+            run_calls_4: list[list[str]] = []
+
+            def _should_not_run(cmd, **_kwargs):
+                run_calls_4.append([str(c) for c in cmd])
+                prompt_text = str(cmd[-1])
+                token = prompt_text.rsplit(":", 1)[-1].strip()
+                out = json.dumps({"type": "item.completed", "item": {"type": "agent_message", "text": token}}) + "\n"
+                return subprocess.CompletedProcess(cmd, 0, stdout=out, stderr="")
+
+            with (
+                mock.patch.dict(os.environ, clean_env, clear=False),
+                mock.patch("hflow.resources.shutil.which", return_value="/bin/codex"),
+            ):
+                for s_mode, s_model in (
+                    ("shadow", None),
+                    ("shadow", "gpt-5.2"),
+                    ("host", "gpt-5.2"),
+                ):
+                    chk = selftest._run_live_smoke(
+                        {"codex": {"installed": True, "healthy": True, "path": "/bin/codex"}},
+                        smoke_runner="codex",
+                        smoke_model=s_model,
+                        ledger=ledger,
+                        record_incidents_flag=False,
+                        run_cmd=_should_not_run,
+                        sandbox_mode=s_mode,
+                        custom_run_cmd=True,
+                    )
+                    self.assertEqual(chk.status, "FAIL", f"{s_mode}/{s_model}: {chk}")
+                    self.assertEqual(chk.failure_domain, "policy_blocked", f"{s_mode}/{s_model}: {chk}")
+            self.assertEqual(run_calls_4, [])
 
 
 if __name__ == "__main__":

@@ -2114,8 +2114,9 @@ def _entry_default_came_from_live_config(
     dmid = (entry.default_model or next((m.model_id for m in entry.models if m.is_default), "")).strip().lower()
     if not dmid:
         return False
+    valid_sources = ("config", "config_alias", "models_cache") if cli == "codex" else ("config", "config_alias")
     for m in entry.models:
-        if m.model_id.strip().lower() == dmid and m.source in ("config", "config_alias"):
+        if m.model_id.strip().lower() == dmid and m.source in valid_sources:
             return True
     return False
 
@@ -3655,7 +3656,22 @@ class ModelStack:
                     live_cl_default, live_cl_aliases = claude_default_and_aliases(env=self._env)
                 except Exception:
                     live_cl_default, live_cl_aliases = "", {}
-                if live_cl_aliases:
+                has_cached_config_alias = (
+                    self._explicit_catalog is None
+                    and any(m.source == "config_alias" and _claude_rolling_alias(m.model_id) for m in filtered_models)
+                )
+                live_cl_alias_map: dict[str, DiscoveredModel] = {}
+                if has_cached_config_alias:
+                    try:
+                        live_cl_models, _ = discover_claude_config(env=self._env, include_history=False)
+                        live_cl_alias_map = {
+                            alias: lm
+                            for lm in live_cl_models
+                            if (alias := _claude_rolling_alias(lm.model_id))
+                        }
+                    except Exception:
+                        live_cl_alias_map = {}
+                if live_cl_aliases or live_cl_alias_map:
                     updated_cl: list[DiscoveredModel] = []
                     for m in filtered_models:
                         alias = _claude_rolling_alias(m.model_id)
@@ -3667,6 +3683,14 @@ class ModelStack:
                                 m,
                                 provider=live_prov,
                                 family=live_fam if live_fam not in ("", "unknown") else "unknown",
+                            )
+                        elif alias and m.source == "config_alias" and alias in live_cl_alias_map:
+                            lm = live_cl_alias_map[alias]
+                            m = replace(
+                                m,
+                                provider=lm.provider,
+                                family=lm.family,
+                                source=lm.source,
                             )
                         updated_cl.append(m)
                     filtered_models = updated_cl
@@ -4074,7 +4098,7 @@ class ModelStack:
 
         catalog = self.catalog(refresh=refresh)
         cli_models = catalog.models_for(cli) if catalog is not None else []
-        if executor is not None and cli != "omp" and not str(meta.get("model_flag") or "").strip():
+        if executor is not None and not str(meta.get("model_flag") or "").strip():
             return self._resolve_flagless_native(
                 slot_label=raw_spec.strip(),
                 cli=cli,
@@ -4209,7 +4233,22 @@ class ModelStack:
         )
         exec_meta = self.executors().get(rule.cli) or {}
         has_model_flag = bool(str(exec_meta.get("model_flag") or "").strip())
-        if rule.cli != "omp" and not has_model_flag:
+        if not has_model_flag:
+            if rule.cli == "omp" and (canon not in DEFAULT_SLOT_RULES or _has_provider_policy(rule)):
+                return ResolvedSlot(
+                    slot=canon,
+                    cli=rule.cli,
+                    tier=rule.tier,
+                    model_id="",
+                    effective_model="",
+                    model_family=rule_concrete_family,
+                    quota_bucket=quota_for(""),
+                    source="unavailable",
+                    score=0.0,
+                    pinned=False,
+                    warning=f"OMP slot '{canon}' requires a model flag",
+                    candidates_considered=len(cli_models),
+                )
             return self._resolve_flagless_native(
                 slot_label=canon,
                 cli=rule.cli,

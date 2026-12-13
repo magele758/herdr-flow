@@ -643,7 +643,7 @@ class ResourceManager:
             add_dir = cli == "cursor-agent" and not unified_cursor
         has_model_flag = bool(str(meta.get("model_flag") or "").strip())
         effective_model = ""
-        if (has_model_flag or cli == "omp") and (self.auto_adapt or configured_slot or has_pin or provider_governed or has_exec_policy) and not explicit and rule is not None:
+        if has_model_flag and (self.auto_adapt or configured_slot or has_pin or provider_governed or has_exec_policy) and not explicit and rule is not None:
             try:
                 resolved = stack.resolve_slot(
                     base,
@@ -699,7 +699,7 @@ class ResourceManager:
                 except Exception:
                     resolved_model = ""
                 model = resolved_model or default_model or model_stack.GROK_CLI_FALLBACK_MODEL
-        if not explicit and (has_model_flag or cli == "omp"):
+        if not explicit and has_model_flag:
             cat_chk = stack.catalog(refresh=False)
             cat_entry = cat_chk.cli_entry(cli) if cat_chk is not None else None
             if (
@@ -730,7 +730,9 @@ class ResourceManager:
                     return None
         if cli == "grok" and model and stack.is_disallowed_grok_model(model):
             return None
-        if not has_model_flag and cli != "omp":
+        if not has_model_flag:
+            if cli == "omp" and not explicit and v1_driver._omp_slot_requires_model(cli, rule, base):
+                return None
             if v1_driver.native_default_block_reason(stack, cli, base, rule, explicit=explicit):
                 return None
         if provider_governed:
