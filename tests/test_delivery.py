@@ -1881,6 +1881,7 @@ class PrAutoMergeCiGraceTests(unittest.TestCase):
             _write_ci_workflow(work, "ci.yml")
             _git(work, "add", ".github/workflows/ci.yml")
             _git(work, "commit", "-m", "ci: add workflow")
+            head_sha = _git(work, "rev-parse", "HEAD")
             self.assertFalse((repo / ".github" / "workflows").exists())
             self.assertTrue((work / ".github" / "workflows" / "ci.yml").is_file())
 
@@ -1908,13 +1909,13 @@ class PrAutoMergeCiGraceTests(unittest.TestCase):
                 if argv[:3] == ["gh", "pr", "view"]:
                     view_n["n"] += 1
                     if view_n["n"] == 1:
-                        payload = _pr_view_payload("OPEN", "CLEAN", [], head_oid="abc123def456")
+                        payload = _pr_view_payload("OPEN", "CLEAN", [], head_oid=head_sha)
                     else:
                         payload = _pr_view_payload(
                             "OPEN",
                             "CLEAN",
                             [{"name": "ci", "status": "COMPLETED", "conclusion": "SUCCESS"}],
-                            head_oid="abc123def456",
+                            head_oid=head_sha,
                         )
                     return SimpleNamespace(returncode=0, stdout=json.dumps(payload), stderr="")
                 if argv[:3] == ["gh", "pr", "merge"] and "--auto" not in argv:
@@ -1950,8 +1951,178 @@ class PrAutoMergeCiGraceTests(unittest.TestCase):
             self.assertEqual(_auto_merge_calls(calls), [])
             direct = _direct_merge_calls(calls)
             self.assertEqual(len(direct), 1)
-            self.assertEqual(_match_head_commit(direct[0]), "abc123def456")
+            self.assertEqual(_match_head_commit(direct[0]), head_sha)
             self.assertEqual(merge_after_views, [2])
+
+    def test_deadline_reached_blocks_merge_even_with_passing_checks(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp) / "repo"
+            repo.mkdir()
+            _write_ci_workflow(repo, "ci.yml")
+            views = [
+                _pr_view_payload(
+                    "OPEN",
+                    "CLEAN",
+                    [{"name": "ci", "status": "COMPLETED", "conclusion": "SUCCESS"}],
+                    head_oid="abc123",
+                ),
+            ]
+            outcome, detail, _clock, calls, view_count, merge_after_views, _ = self._run_wait(
+                repo,
+                views,
+                ci_timeout_secs=30,
+                view_latency_secs=[31.0],
+            )
+            self.assertEqual(outcome, "ci_timeout", detail)
+            self.assertEqual(view_count, 1)
+            self.assertEqual(_direct_merge_calls(calls), [])
+            self.assertEqual(merge_after_views, [])
+
+    def test_uninitialized_check_entry_is_treated_as_pending(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp) / "repo"
+            repo.mkdir()
+            _write_ci_workflow(repo, "ci.yml")
+            views = [
+                _pr_view_payload("OPEN", "CLEAN", [{"name": "ci"}]),
+                _pr_view_payload("OPEN", "CLEAN", [{"name": "ci", "status": "COMPLETED", "conclusion": "SUCCESS"}]),
+            ]
+            outcome, detail, clock, calls, view_count, merge_after_views, _ = self._run_wait(
+                repo, views, ci_timeout_secs=120,
+            )
+            self.assertEqual(outcome, "merged", detail)
+            self.assertEqual(view_count, 2)
+            self.assertEqual(clock.sleeps, [delivery._CI_POLL_INTERVAL_SECS])
+            self.assertEqual(len(_direct_merge_calls(calls)), 1)
+            self.assertEqual(merge_after_views, [2])
+
+    def test_multi_job_single_workflow_waits_for_second_workflow_source(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp) / "repo"
+            repo.mkdir()
+            _write_ci_workflow(repo, "ci.yml")
+            _write_ci_workflow(repo, "lint.yml")
+            head_oid = "feedface1234"
+            views = [
+                _pr_view_payload(
+                    "OPEN",
+                    "CLEAN",
+                    [
+                        {"name": "lint-py", "workflowName": "Lint", "status": "COMPLETED", "conclusion": "SUCCESS"},
+                        {"name": "lint-js", "workflowName": "Lint", "status": "COMPLETED", "conclusion": "SUCCESS"},
+                    ],
+                    head_oid=head_oid,
+                ),
+                _pr_view_payload(
+                    "OPEN",
+                    "CLEAN",
+                    [
+                        {"name": "lint-py", "workflowName": "Lint", "status": "COMPLETED", "conclusion": "SUCCESS"},
+                        {"name": "lint-js", "workflowName": "Lint", "status": "COMPLETED", "conclusion": "SUCCESS"},
+                        {"name": "unit", "workflowName": "CI", "status": "IN_PROGRESS", "conclusion": ""},
+                    ],
+                    head_oid=head_oid,
+                ),
+                _pr_view_payload(
+                    "OPEN",
+                    "CLEAN",
+                    [
+                        {"name": "lint-py", "workflowName": "Lint", "status": "COMPLETED", "conclusion": "SUCCESS"},
+                        {"name": "lint-js", "workflowName": "Lint", "status": "COMPLETED", "conclusion": "SUCCESS"},
+                        {"name": "unit", "workflowName": "CI", "status": "COMPLETED", "conclusion": "SUCCESS"},
+                    ],
+                    head_oid=head_oid,
+                ),
+            ]
+            outcome, detail, clock, calls, view_count, merge_after_views, _ = self._run_wait(
+                repo, views, ci_timeout_secs=120,
+            )
+            self.assertEqual(outcome, "merged", detail)
+            self.assertEqual(view_count, 3)
+            self.assertEqual(clock.sleeps, [delivery._CI_REGISTER_POLL_INTERVAL_SECS, delivery._CI_POLL_INTERVAL_SECS])
+            direct = _direct_merge_calls(calls)
+            self.assertEqual(len(direct), 1)
+            self.assertEqual(_match_head_commit(direct[0]), head_oid)
+            self.assertEqual(merge_after_views, [3])
+
+    def test_expected_head_sha_waits_for_sync_and_rejects_persistent_mismatch(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp) / "repo"
+            repo.mkdir()
+            _write_ci_workflow(repo, "ci.yml")
+            expected_sha = "1111222233334444"
+            stale_sha = "9999888877776666"
+
+            # Subcase A: stale headRefOid with stale failure ignored until head syncs
+            clock = _FakeMonotonicClock()
+            calls: list[list[str]] = []
+            view_n = {"n": 0}
+            views = [
+                _pr_view_payload(
+                    "OPEN",
+                    "UNSTABLE",
+                    [{"name": "ci", "status": "COMPLETED", "conclusion": "FAILURE"}],
+                    head_oid=stale_sha,
+                ),
+                _pr_view_payload(
+                    "OPEN",
+                    "CLEAN",
+                    [{"name": "ci", "status": "COMPLETED", "conclusion": "SUCCESS"}],
+                    head_oid=expected_sha,
+                ),
+            ]
+
+            def cmd(argv, *, cwd=None, timeout=None):
+                calls.append(list(argv))
+                if argv[:3] == ["gh", "pr", "view"]:
+                    idx = min(view_n["n"], len(views) - 1)
+                    view_n["n"] += 1
+                    return SimpleNamespace(returncode=0, stdout=json.dumps(views[idx]), stderr="")
+                if argv[:3] == ["gh", "pr", "merge"] and "--auto" not in argv:
+                    return SimpleNamespace(returncode=0, stdout="merged", stderr="")
+                return SimpleNamespace(returncode=1, stdout="", stderr=f"unexpected {argv}")
+
+            engine = delivery.DeliveryEngine(run_cmd=cmd)
+            with mock.patch.object(delivery.time, "monotonic", new=clock.monotonic), mock.patch.object(
+                delivery.time, "sleep", new=clock.sleep
+            ):
+                outcome, detail = engine._run_pr_auto_merge_wait(
+                    str(repo), self._PR_URL, 120, expected_head_sha=expected_sha,
+                )
+            self.assertEqual(outcome, "merged", detail)
+            self.assertEqual(view_n["n"], 2)
+            self.assertEqual(clock.sleeps, [delivery._CI_REGISTER_POLL_INTERVAL_SECS])
+            direct = _direct_merge_calls(calls)
+            self.assertEqual(len(direct), 1)
+            self.assertEqual(_match_head_commit(direct[0]), expected_sha)
+
+            # Subcase B: persistent head mismatch past grace returns merge_failed with no merge call
+            clock_b = _FakeMonotonicClock()
+            calls_b: list[list[str]] = []
+
+            def cmd_mismatch(argv, *, cwd=None, timeout=None):
+                calls_b.append(list(argv))
+                if argv[:3] == ["gh", "pr", "view"]:
+                    payload = _pr_view_payload(
+                        "OPEN",
+                        "CLEAN",
+                        [{"name": "ci", "status": "COMPLETED", "conclusion": "SUCCESS"}],
+                        head_oid=stale_sha,
+                    )
+                    return SimpleNamespace(returncode=0, stdout=json.dumps(payload), stderr="")
+                return SimpleNamespace(returncode=1, stdout="", stderr=f"unexpected {argv}")
+
+            engine_b = delivery.DeliveryEngine(run_cmd=cmd_mismatch)
+            with mock.patch.object(delivery.time, "monotonic", new=clock_b.monotonic), mock.patch.object(
+                delivery.time, "sleep", new=clock_b.sleep
+            ):
+                outcome_b, detail_b = engine_b._run_pr_auto_merge_wait(
+                    str(repo), self._PR_URL, 120, expected_head_sha=expected_sha,
+                )
+            self.assertEqual(outcome_b, "merge_failed", detail_b)
+            self.assertIn("does not match", detail_b)
+            self.assertEqual(_direct_merge_calls(calls_b), [])
+            self.assertEqual(sum(clock_b.sleeps), delivery._CI_REGISTER_GRACE_SECS)
 
 
 if __name__ == "__main__":
