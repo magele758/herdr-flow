@@ -1593,6 +1593,75 @@ class HerdrAppModProbeTests(unittest.TestCase):
         self.assertEqual(res.status, "WARN")
         self.assertIn("hflow-workers", res.summary)
 
+    def test_l2_live_smoke_model_override_checks_and_records_target_model_backoff(self) -> None:
+        from hflow.contracts import RunnerHealth
+        from hflow.ledger import Ledger
+        import re as _re
+
+        with TemporaryDirectory() as tmp, _isolated_cli_home():
+            root = Path(tmp)
+            hflow_home = root / "hflow-home"
+            hflow_home.mkdir()
+            ledger = Ledger(db_path=hflow_home / "ledger.db")
+            rm = resources.ResourceManager(ledger)
+            # Only glm-4 is backed off; healthy glm-5 override must run and pass cleanly.
+            rm.record_runtime_failure("omp:gateway/zai/glm-4", "usage limit reached")
+            seen_cmds: list[list[str]] = []
+
+            def pass_run(cmd, **_kw):
+                seen_cmds.append(list(cmd))
+                m = _re.search(r"HFLOW_SMOKE_[0-9a-f]+", " ".join(cmd))
+                return _proc(m.group(0) if m else "ok", returncode=0)
+
+            cli_health = {"omp": {"healthy": True, "installed": True}}
+            with mock.patch.dict(os.environ, {"HFLOW_HOME": str(hflow_home)}, clear=False):
+                ok_res = selftest._run_live_smoke(
+                    cli_health,
+                    ledger=ledger,
+                    smoke_runner="omp:gateway/zai/glm-4",
+                    smoke_model="gateway/zai/glm-5",
+                    sandbox_mode="shadow",
+                    run_cmd=pass_run,
+                    record_incidents_flag=True,
+                    custom_run_cmd=True,
+                )
+                self.assertEqual(ok_res.status, "PASS", ok_res)
+                self.assertTrue(seen_cmds and "gateway/zai/glm-5" in seen_cmds[0])
+
+                # When glm-5 fails with quota error, backoff is written to omp:gateway/zai/glm-5 (NOT glm-4).
+                seen_cmds.clear()
+                fail_res = selftest._run_live_smoke(
+                    cli_health,
+                    ledger=ledger,
+                    smoke_runner="omp:gateway/zai/glm-4",
+                    smoke_model="gateway/zai/glm-5",
+                    sandbox_mode="shadow",
+                    run_cmd=lambda cmd, **_kw: _proc("", stderr="Usage limit reached", returncode=1),
+                    record_incidents_flag=True,
+                    custom_run_cmd=True,
+                )
+                self.assertEqual(fail_res.status, "FAIL")
+                glm5_health = ledger.get_runner_health("omp:gateway/zai/glm-5")
+                self.assertIsNotNone(glm5_health)
+                assert glm5_health is not None
+                self.assertEqual(glm5_health.failure_domain, "quota_exhausted")
+
+                # Now that glm-5 IS in backoff, invoking live smoke must return structured FAIL without running cmd.
+                ran_blocked = []
+                blocked_res = selftest._run_live_smoke(
+                    cli_health,
+                    ledger=ledger,
+                    smoke_runner="omp:gateway/zai/glm-4",
+                    smoke_model="gateway/zai/glm-5",
+                    sandbox_mode="shadow",
+                    run_cmd=lambda cmd, **_kw: ran_blocked.append(cmd) or _proc("ok"),
+                    record_incidents_flag=True,
+                    custom_run_cmd=True,
+                )
+                self.assertEqual(blocked_res.status, "FAIL")
+                self.assertEqual(blocked_res.failure_domain, "quota_exhausted")
+                self.assertEqual(ran_blocked, [])
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -3000,22 +3000,42 @@ def rank_candidates(
     return ranked
 
 
-def _catalog_contains_model(entry: CliCatalogEntry, model_id: str) -> bool:
+def _catalog_contains_model(entry: CliCatalogEntry, model_id: str, *, cli: str = "") -> bool:
     target = model_id.strip()
     if not target:
         return False
     low = target.lower()
     if entry.models:
         now = time.time()
+        is_omp = cli == "omp" or entry.binary == "omp"
         for m in entry.models:
             if _is_retired_model(m, now):
                 continue
             if m.model_id.lower() == low:
                 return True
-            if entry.binary == "omp" and "/" in target and m.model_id.lower().endswith("/" + low):
+            if (is_omp or m.cli == "omp") and "/" in target and m.model_id.lower().endswith("/" + low):
                 return True
         return False
     return bool(entry.default_model and entry.default_model.lower() == low)
+
+
+def _selector_matching_ids(
+    models: Iterable[DiscoveredModel],
+    selector: str,
+    *,
+    cli: str = "",
+) -> set[str]:
+    """Return lowercase model IDs matching ``selector``; exact match beats OMP suffix match."""
+    sel = (selector or "").strip().lower()
+    if not sel:
+        return set()
+    mids = [m.model_id.lower() for m in models]
+    exact = {mid for mid in mids if mid == sel}
+    if exact:
+        return exact
+    if cli == "omp" and "/" in sel:
+        return {mid for mid in mids if mid.endswith("/" + sel)}
+    return set()
 
 
 def _model_id_matches_selector(model_id: str, selector: str, *, cli: str = "") -> bool:
@@ -3560,7 +3580,7 @@ class ModelStack:
                     pin_warning = f"Pinned model '{pin_id}' for '{canon}' was rejected: {disabled_reason}"
                 else:
                     can_validate = cli_entry is not None and cli_entry.ok and bool(cli_entry.models)
-                    if not can_validate or _catalog_contains_model(cli_entry, pin_id):
+                    if not can_validate or _catalog_contains_model(cli_entry, canonical_pin, cli=rule.cli):
                         fam = (
                             matched_pin.family
                             if (matched_pin is not None and matched_pin.family and matched_pin.family != "unknown")
@@ -3706,25 +3726,24 @@ class ModelStack:
         source = "catalog"
         best_index = 0
         if ranked and policy == "canary":
+            canary_matched = _selector_matching_ids((m for _, m in ranked), canary_id, cli=rule.cli)
             canary_index = next(
-                (
-                    i for i, (_, model) in enumerate(ranked)
-                    if _model_id_matches_selector(model.model_id, canary_id, cli=rule.cli)
-                ),
+                (i for i, (_, model) in enumerate(ranked) if model.model_id.lower() in canary_matched),
                 None,
             )
             if canary_index is not None and ranked[canary_index][0][1] and self._select_canary(rule):
                 best_index, source = canary_index, "canary"
             else:
-                if canary_id:
+                if canary_matched:
                     ranked = [
                         item for item in ranked
-                        if not _model_id_matches_selector(item[1].model_id, canary_id, cli=rule.cli)
+                        if item[1].model_id.lower() not in canary_matched
                     ]
                 stable_id = rule.previous_stable.lower()
+                stable_matched = _selector_matching_ids((m for _, m in ranked), stable_id, cli=rule.cli)
                 best_index = next((
                     i for i, (key, model) in enumerate(ranked)
-                    if key[1] and _model_id_matches_selector(model.model_id, stable_id, cli=rule.cli)
+                    if key[1] and model.model_id.lower() in stable_matched
                 ), 0)
         elif ranked and unified_cursor_mid:
             # Unified Cursor sets xHigh at launch, so the base ID carries no effort suffix.
@@ -3815,7 +3834,16 @@ class ModelStack:
             elif any(_matches_pattern(fb, pat) for pat in all_excludes):
                 unavailable_warning = f"Fallback model '{fb}' for '{canon}' is excluded by slot policy"
                 fb = ""
-        if fb and canary_id and _model_id_matches_selector(fb, canary_id, cli=rule.cli):
+        canary_catalog_ids = (
+            _selector_matching_ids(cli_models, canary_id, cli=rule.cli)
+            if (canary_id and cli_models)
+            else ({canary_id} if canary_id else set())
+        )
+        if fb and canary_id and (
+            (fb.lower() in canary_catalog_ids)
+            if cli_models
+            else _model_id_matches_selector(fb, canary_id, cli=rule.cli)
+        ):
             unavailable_warning = f"No stable model is available for '{canon}'"
             fb = ""
 
@@ -3823,7 +3851,7 @@ class ModelStack:
             cli_entry is not None
             and (cli_entry.ok or cli_entry.snapshot_unconfirmed)
             and cli_entry.models
-            and (not fb or not _catalog_contains_model(cli_entry, fb))
+            and (not fb or not _catalog_contains_model(cli_entry, fb, cli=rule.cli))
         ):
             same_family_rule = replace(rule, include_patterns=tuple(
                 pattern for pattern in rule.include_patterns if not _is_literal_or_version_locked_pattern(pattern)
@@ -3832,7 +3860,7 @@ class ModelStack:
                 same_family_rule,
                 (
                     model for model in cli_models
-                    if not (canary_id and _model_id_matches_selector(model.model_id, canary_id, cli=rule.cli))
+                    if model.model_id.lower() not in canary_catalog_ids
                 ),
                 telemetry=telemetry,
                 provider_priority=cli_prio,
@@ -3879,7 +3907,7 @@ class ModelStack:
             and cli_entry is not None
             and cli_entry.ok
             and not cli_entry.snapshot_unconfirmed
-            and not _catalog_contains_model(cli_entry, fb)
+            and not _catalog_contains_model(cli_entry, fb, cli=rule.cli)
         ):
             unavailable_warning = f"Fallback model '{fb}' is absent from confirmed {rule.cli} catalog"
             fb = ""

@@ -2410,6 +2410,151 @@ class ManifestDriverWiringTests(unittest.TestCase):
                     self.assertNotIn("gateway/zai/glm-5", r0_inter)
                     self.assertNotIn("gateway/zai/glm-5", r0_head)
 
+                    # 11) Independent direct model zai/glm-4 backoff must NOT cross-block gateway/zai/glm-4.
+                    cross_cat = model_stack.CatalogSnapshot(
+                        clis={
+                            "omp": model_stack.CliCatalogEntry(
+                                binary="omp",
+                                ok=True,
+                                models=[
+                                    model_stack.DiscoveredModel(
+                                        cli="omp", model_id="zai/glm-4",
+                                        provider="zai", family="glm", source="omp",
+                                    ),
+                                    model_stack.DiscoveredModel(
+                                        cli="omp", model_id="gateway/zai/glm-4",
+                                        provider="gateway", family="glm", source="omp",
+                                    ),
+                                    model_stack.DiscoveredModel(
+                                        cli="omp", model_id="zai/glm-5",
+                                        provider="zai", family="glm", source="omp",
+                                    ),
+                                    model_stack.DiscoveredModel(
+                                        cli="omp", model_id="gateway/zai/glm-5",
+                                        provider="gateway", family="glm", source="omp",
+                                    ),
+                                ],
+                            ),
+                        }
+                    )
+                    model_stack.save_catalog(cross_cat)
+                    (hflow_home / "config.json").write_text(json.dumps({
+                        "model_stack": {"slots": {"omp": {"family": "glm", "include_patterns": []}}},
+                    }), encoding="utf-8")
+                    cross_ledger = Ledger(db_path=root / "cross-omp.db")
+                    cross_rm = resources.ResourceManager(cross_ledger)
+                    cross_rm.record_runtime_failure("omp:zai/glm-4", "usage limit reached")
+                    self.assertFalse(cross_rm.probe_runner_health("omp:zai/glm-4").is_usable())
+                    self.assertTrue(cross_rm.probe_runner_health("omp:gateway/zai/glm-4").is_usable())
+                    gw_inter = v1_driver._interactive_runner_command(
+                        "omp:gateway/zai/glm-4", "go", hflow_home, str(hflow_home), ledger_db=cross_ledger.db_path,
+                    )
+                    gw_head = cross_rm.build_headless_cmd("omp:gateway/zai/glm-4", "go")
+                    self.assertIn("gateway/zai/glm-4", gw_inter)
+                    self.assertIn("gateway/zai/glm-4", gw_head)
+
+                    # 12) Exact canary_model='zai/glm-5' + previous_stable='gateway/zai/glm-5' with canary_ratio=0
+                    #     keeps gateway/zai/glm-5 (does not remove it as suffix match); and exact previous_stable='zai/glm-4'
+                    #     beats gateway/zai/glm-4 during canary backoff fallback.
+                    (hflow_home / "config.json").write_text(json.dumps({
+                        "model_stack": {
+                            "slots": {
+                                "omp": {
+                                    "family": "glm",
+                                    "include_patterns": [],
+                                    "policy": "canary",
+                                    "canary_model": "zai/glm-5",
+                                    "previous_stable": "gateway/zai/glm-5",
+                                    "canary_ratio": 0.0,
+                                }
+                            }
+                        }
+                    }), encoding="utf-8")
+                    self.assertEqual(model_stack.ModelStack().resolve_slot("omp", refresh=False).model_id, "gateway/zai/glm-5")
+                    (hflow_home / "config.json").write_text(json.dumps({
+                        "model_stack": {
+                            "slots": {
+                                "omp": {
+                                    "family": "glm",
+                                    "include_patterns": [],
+                                    "policy": "canary",
+                                    "canary_model": "gateway/zai/glm-5",
+                                    "previous_stable": "zai/glm-4",
+                                    "canary_ratio": 1.0,
+                                }
+                            }
+                        }
+                    }), encoding="utf-8")
+                    exact_fb_ledger = Ledger(db_path=root / "exact-fb.db")
+                    exact_fb_rm = resources.ResourceManager(exact_fb_ledger)
+                    exact_fb_rm.record_runtime_failure(
+                        "omp", "usage limit reached",
+                        binary="omp", model_id="gateway/zai/glm-5", policy="canary",
+                    )
+                    self.assertIn("zai/glm-4", exact_fb_rm.build_headless_cmd("omp", "go"))
+                    self.assertNotIn("gateway/zai/glm-4", exact_fb_rm.build_headless_cmd("omp", "go"))
+
+                    # 13) Short pin works on custom OMP wrapper binary with custom_models (default & strict_pin).
+                    model_stack.save_catalog(model_stack.CatalogSnapshot(clis={}))
+                    for strict_flag in (False, True):
+                        (hflow_home / "config.json").write_text(json.dumps({
+                            "executors": {
+                                "omp": {
+                                    "bin": "omp-wrapper",
+                                    "custom_models": [
+                                        {
+                                            "model_id": "old-gateway/zai/glm-4",
+                                            "provider": "old-gateway",
+                                            "family": "glm",
+                                            "retirement_at": "2020-01-01T00:00:00Z",
+                                        },
+                                        {"model_id": "gateway/zai/glm-4", "provider": "gateway", "family": "glm"},
+                                        {"model_id": "gateway/zai/glm-5", "provider": "gateway", "family": "glm"},
+                                    ],
+                                }
+                            },
+                            "model_stack": {
+                                "strict_pin": strict_flag,
+                                "pins": {"omp": "zai/glm-4"},
+                                "slots": {"omp": {"family": "glm", "include_patterns": []}},
+                            },
+                        }), encoding="utf-8")
+                        self.assertEqual(model_stack.ModelStack().resolve_slot("omp", refresh=False).model_id, "gateway/zai/glm-4")
+
+                    # 14) Mixed-case legacy short key in ledger blocks lowercase full ID in catalog.
+                    mixed_cat = model_stack.CatalogSnapshot(
+                        clis={
+                            "omp": model_stack.CliCatalogEntry(
+                                binary="omp",
+                                ok=True,
+                                models=[
+                                    model_stack.DiscoveredModel(
+                                        cli="omp", model_id="gateway/zai-org/glm-5.3-flash",
+                                        provider="gateway", family="glm", source="omp",
+                                    ),
+                                ],
+                            ),
+                        }
+                    )
+                    model_stack.save_catalog(mixed_cat)
+                    (hflow_home / "config.json").write_text(json.dumps({
+                        "model_stack": {"slots": {"omp": {"family": "glm", "include_patterns": []}}},
+                    }), encoding="utf-8")
+                    mixed_ledger = Ledger(db_path=root / "mixed-case.db")
+                    mixed_ledger.upsert_runner_health(RunnerHealth(
+                        runner_id="omp:zai-org/GLM-5.3-Flash", host_id="local", status="blocked",
+                        failure_domain="quota_exhausted", reason="legacy mixed case",
+                        checked_at=time.time(), retry_after=time.time() + 1800.0,
+                    ))
+                    mixed_rm = resources.ResourceManager(mixed_ledger)
+                    with self.assertRaises(ValueError):
+                        mixed_rm.build_headless_cmd("omp:gateway/zai-org/glm-5.3-flash", "go")
+                    with self.assertRaises(ValueError):
+                        v1_driver._interactive_runner_command(
+                            "omp:gateway/zai-org/glm-5.3-flash", "go", hflow_home, str(hflow_home),
+                            ledger_db=mixed_ledger.db_path,
+                        )
+
 
 if __name__ == "__main__":
     unittest.main()

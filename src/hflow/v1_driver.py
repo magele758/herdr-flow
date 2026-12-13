@@ -1895,31 +1895,43 @@ def model_backoff_keys(
     cli: str,
     model_id: str,
 ) -> list[str]:
-    """Return bidirectional canonical ``cli:model`` health keys for ``model_id`` (OMP full <-> short)."""
+    """Return bidirectional canonical ``cli:model`` health keys for ``model_id`` (OMP full <-> short).
+
+    Never cross-maps a gateway model (`gateway/org/model`) to an independent direct model
+    (`org/model`) when that direct model exists explicitly in the catalog.
+    """
     mid = str(model_id or "").strip()
     if not mid:
         return []
     keys = [f"{cli}:{mid}"]
     if cli == "omp" and "/" in mid:
-        # 3-segment full ID (`gateway/org/model`) also maps to 2-segment short selector (`org/model`).
-        if mid.count("/") >= 2:
-            short_key = f"{cli}:{mid.split('/', 1)[1]}"
-            if short_key not in keys:
-                keys.append(short_key)
-        # Short selector (`org/model`) also maps to matching live catalog full IDs (`gateway/org/model`).
+        cat_models: list[model_stack.DiscoveredModel] = []
         try:
             cat = stack.catalog(refresh=False)
             entry = cat.cli_entry(cli) if cat is not None else None
             if entry is not None and entry.models:
-                now = time.time()
-                for match in model_stack._find_catalog_models(entry.models, mid, cli=cli):
-                    if model_stack._is_retired_model(match, now):
-                        continue
-                    full_key = f"{cli}:{match.model_id}"
-                    if full_key not in keys:
-                        keys.append(full_key)
+                cat_models = list(entry.models)
         except Exception:
-            pass
+            cat_models = []
+        # 3-segment full ID (`gateway/org/model`) maps back to legacy 2-segment short key (`org/model`)
+        # ONLY when `org/model` is NOT itself an independent direct model in the catalog.
+        if mid.count("/") >= 2:
+            short_id = mid.split("/", 1)[1]
+            has_direct_entry = any(m.model_id.lower() == short_id.lower() for m in cat_models)
+            if not has_direct_entry:
+                short_key = f"{cli}:{short_id}"
+                if short_key not in keys:
+                    keys.append(short_key)
+        # Short selector (`org/model`) maps to matching live catalog full IDs (`gateway/org/model`)
+        # only when `_find_catalog_models` expands it (exact direct match returns only itself).
+        if cat_models:
+            now = time.time()
+            for match in model_stack._find_catalog_models(cat_models, mid, cli=cli):
+                if model_stack._is_retired_model(match, now):
+                    continue
+                full_key = f"{cli}:{match.model_id}"
+                if full_key not in keys:
+                    keys.append(full_key)
     return keys
 
 
@@ -1991,11 +2003,13 @@ def resolve_canary_backoff_fallback(
     exec_tuple = stack.runner_executor(slot)
     meta = exec_tuple[1] if exec_tuple is not None else {}
 
-    primary_alt = (
-        str(rule.previous_stable or "").strip()
-        if model_stack._model_id_matches_selector(current_model, canary_model, cli=cli)
-        else canary_model
-    )
+    cat_models_for_match = list(entry.models) if (entry is not None and entry.models) else []
+    if cat_models_for_match:
+        canary_ids = model_stack._selector_matching_ids(cat_models_for_match, canary_model, cli=cli)
+        is_current_canary = current_model.lower() in canary_ids
+    else:
+        is_current_canary = model_stack._model_id_matches_selector(current_model, canary_model, cli=cli)
+    primary_alt = str(rule.previous_stable or "").strip() if is_current_canary else canary_model
     candidates: list[tuple[str, Any]] = []
     if entry is not None and entry.models:
         ms_cfg = stack._config().get("model_stack") if isinstance(stack._config(), dict) else None
@@ -2013,11 +2027,12 @@ def resolve_canary_backoff_fallback(
         )
         seen_ids: set[str] = {current_model.lower()}
         if primary_alt:
+            alt_ids = model_stack._selector_matching_ids((m for _, m in ranked), primary_alt, cli=cli)
             for _, m in ranked:
                 low = m.model_id.lower()
                 if low in seen_ids:
                     continue
-                if model_stack._model_id_matches_selector(m.model_id, primary_alt, cli=cli):
+                if low in alt_ids:
                     candidates.append((m.model_id, m))
                     seen_ids.add(low)
         for _, m in ranked:

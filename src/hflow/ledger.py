@@ -824,7 +824,21 @@ class Ledger:
 
     def get_runner_health(self, runner_id: str, host_id: str = "local") -> RunnerHealth | None:
         row = self._one("SELECT data FROM runner_health WHERE runner_id = ? AND host_id = ?", (runner_id, host_id))
-        return RunnerHealth(**json.loads(row["data"])) if row is not None else None
+        if row is not None:
+            return RunnerHealth(**json.loads(row["data"]))
+        if ":" in runner_id:
+            rows = self._all(
+                "SELECT data FROM runner_health WHERE lower(runner_id) = lower(?) AND host_id = ? ORDER BY rowid DESC",
+                (runner_id, host_id),
+            )
+            if rows:
+                now = time.time()
+                parsed = [RunnerHealth(**json.loads(item["data"])) for item in rows]
+                for health in parsed:
+                    if health.status != "healthy" and (health.retry_after <= 0 or now < health.retry_after):
+                        return health
+                return parsed[0]
+        return None
 
     def list_runner_health(self, host_id: str | None = None) -> list[RunnerHealth]:
         rows = self._all("SELECT data FROM runner_health WHERE (? IS NULL OR host_id = ?) ORDER BY runner_id, host_id",
