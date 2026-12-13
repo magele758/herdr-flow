@@ -731,7 +731,7 @@ class ResourceManager:
         if cli == "grok" and model and stack.is_disallowed_grok_model(model):
             return None
         if not has_model_flag:
-            if cli == "omp" and not explicit and v1_driver._omp_slot_requires_model(cli, rule, base):
+            if cli == "omp" and v1_driver._omp_slot_requires_model(cli, rule, base):
                 return None
             if v1_driver.native_default_block_reason(stack, cli, base, rule, explicit=explicit):
                 return None

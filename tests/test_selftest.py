@@ -6316,6 +6316,113 @@ class HerdrAppModProbeTests(unittest.TestCase):
                     self.assertEqual(chk.failure_domain, "policy_blocked", f"{s_mode}/{s_model}: {chk}")
             self.assertEqual(run_calls_4, [])
 
+    def test_audit_vrd_5750_two_regressions(self):
+        """Regression tests for both P1 findings from blind audit vrd-57502eb0eca1."""
+        from hflow import model_stack, resources, v1_driver
+        from hflow.ledger import Ledger
+
+        with TemporaryDirectory() as tmp, _isolated_cli_home() as fake_home:
+            root = Path(tmp)
+            hflow_home = root / "hflow-home"
+            hflow_home.mkdir()
+            cfg_file = hflow_home / "config.json"
+            cat_file = hflow_home / "model-catalog.json"
+            clean_env = {
+                "HFLOW_HOME": str(hflow_home),
+                "CODEX_HOME": str(fake_home / ".codex"),
+                "HC_TERMINAL_ID": "",
+                "ANTHROPIC_MODEL": "",
+            }
+            ledger = Ledger(db_path=root / "5750.db")
+
+            # 1) OMP partial refresh marks `snapshot_unconfirmed=True` while preserving cached `openai/gpt-5` default;
+            #    flag-less launch under `global_exclude_patterns=["*grok*"]` must NOT treat the unconfirmed default as verified.
+            old_omp_cat = model_stack.CatalogSnapshot(
+                clis={
+                    "omp": model_stack.CliCatalogEntry(
+                        binary="omp",
+                        ok=True,
+                        default_model="openai/gpt-5",
+                        models=[
+                            model_stack.parse_model_attributes("omp", "openai/gpt-5", is_default=True),
+                        ],
+                    )
+                }
+            )
+            model_stack.save_catalog(old_omp_cat, path=cat_file)
+
+            def _partial_omp_run(cmd, **_kwargs):
+                if list(cmd)[1:] == ["--version"]:
+                    return subprocess.CompletedProcess(cmd, 0, stdout="omp 1.0.0\n", stderr="")
+                return subprocess.CompletedProcess(
+                    cmd, 0,
+                    stdout=json.dumps({"models": [{"selector": "xai/grok-4.7"}]}),
+                    stderr="",
+                )
+
+            with mock.patch.dict(os.environ, clean_env, clear=False):
+                refreshed = model_stack.refresh_catalog(
+                    clis=["omp"], path=cat_file, run_cmd=_partial_omp_run, which=lambda b: f"/bin/{b}", env=os.environ,
+                )
+                omp_entry = refreshed.cli_entry("omp")
+                self.assertIsNotNone(omp_entry)
+                self.assertTrue(omp_entry.snapshot_unconfirmed)
+                self.assertEqual(omp_entry.default_model, "openai/gpt-5")
+
+                cfg_file.write_text(json.dumps({
+                    "executors": {"omp": {"model_flag": ""}},
+                    "model_stack": {"global_exclude_patterns": ["*grok*"]},
+                }), encoding="utf-8")
+                st_1 = model_stack.ModelStack(catalog_file=cat_file)
+                self.assertEqual(st_1.raw_native_default("omp"), ("", ""))
+                res_1 = st_1.resolve_slot("omp", refresh=False)
+                self.assertEqual(res_1.source, "unavailable")
+                self.assertEqual(res_1.score, 0.0)
+                rm_1 = resources.ResourceManager(ledger)
+                self.assertIsNone(rm_1._profile("omp"))
+                with self.assertRaises(ValueError):
+                    rm_1.build_headless_cmd("omp", "go")
+                with self.assertRaises(ValueError):
+                    v1_driver._interactive_runner_command("omp", "go", hflow_home, str(hflow_home), ledger_db=ledger.db_path)
+
+            # 2) Custom or provider-governed OMP slots with explicit suffix (e.g. `omp-custom:gpt-5`, `omp-glm:gpt-5`)
+            #    must NOT bypass the empty `model_flag` gate in resolve_slot, _profile, headless, or Herdr.
+            confirmed_omp_cat = model_stack.CatalogSnapshot(
+                clis={
+                    "omp": model_stack.CliCatalogEntry(
+                        binary="omp",
+                        ok=True,
+                        snapshot_unconfirmed=False,
+                        default_model="openai/gpt-5",
+                        models=[
+                            model_stack.parse_model_attributes("omp", "openai/gpt-5", is_default=True),
+                        ],
+                    )
+                }
+            )
+            model_stack.save_catalog(confirmed_omp_cat, path=cat_file)
+            cfg_file.write_text(json.dumps({
+                "executors": {"omp": {"model_flag": ""}},
+                "model_stack": {
+                    "slots": {
+                        "omp-custom": {"cli": "omp", "allow_providers": ["openai"]},
+                        "omp-glm": {"cli": "omp", "allow_providers": ["openai"]},
+                    }
+                },
+            }), encoding="utf-8")
+            with mock.patch.dict(os.environ, clean_env, clear=False):
+                st_2 = model_stack.ModelStack(catalog_file=cat_file)
+                rm_2 = resources.ResourceManager(ledger)
+                for spec in ("omp-custom", "omp-custom:gpt-5", "omp-glm", "omp-glm:gpt-5"):
+                    res_2 = st_2.resolve_slot(spec, refresh=False)
+                    self.assertEqual(res_2.source, "unavailable", spec)
+                    self.assertEqual(res_2.score, 0.0, spec)
+                    self.assertIsNone(rm_2._profile(spec), spec)
+                    with self.assertRaises(ValueError, msg=spec):
+                        rm_2.build_headless_cmd(spec, "go")
+                    with self.assertRaises(ValueError, msg=spec):
+                        v1_driver._interactive_runner_command(spec, "go", hflow_home, str(hflow_home), ledger_db=ledger.db_path)
+
 
 if __name__ == "__main__":
     unittest.main()

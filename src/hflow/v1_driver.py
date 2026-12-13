@@ -1907,9 +1907,11 @@ def effective_slot_model(
     try:
         cat = stack.catalog(refresh=False)
         if cat is not None:
-            default_mid = str(cat.default_model_for(cli) or "").strip()
-            if default_mid:
-                return default_mid
+            entry = cat.cli_entry(cli)
+            if entry is None or not entry.snapshot_unconfirmed:
+                default_mid = str(cat.default_model_for(cli) or "").strip()
+                if default_mid:
+                    return default_mid
     except Exception:
         pass
     return ""
@@ -2408,7 +2410,9 @@ def _interactive_runner_command(
         canon_cli = executor_manifest.canonical_cli_name(cli)
         telem_model = backoff_model or (effective_model.strip() if has_model_flag else "")
         if not telem_model and not explicit and cat_chk is not None:
-            telem_model = str(cat_chk.default_model_for(cli) or "").strip()
+            telem_entry = cat_chk.cli_entry(cli)
+            if telem_entry is None or not telem_entry.snapshot_unconfirmed:
+                telem_model = str(cat_chk.default_model_for(cli) or "").strip()
         rule_fam = (rule.family or "").strip().lower() if rule is not None else ""
         if rule_fam == "any":
             default_fam = "unknown"

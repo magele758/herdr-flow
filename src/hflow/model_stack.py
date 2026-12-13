@@ -3819,7 +3819,7 @@ class ModelStack:
                     return "", ""
             except Exception:
                 pass
-        if raw_entry is not None and raw_entry.default_model:
+        if raw_entry is not None and raw_entry.default_model and not raw_entry.snapshot_unconfirmed:
             dmid = str(raw_entry.default_model).strip()
             if dmid:
                 match = _find_catalog_model(raw_models, dmid, cli=canon_cli, known_model_ids=known_raw)
@@ -3992,7 +3992,13 @@ class ModelStack:
             return _provider_allowed(rule, model_id, match.provider if match is not None else "")
 
         raw_default_mid, raw_default_provider = self.raw_native_default(cli)
-        native_default = raw_default_mid or (cat.default_model_for(cli) if cat is not None else "")
+        cat_entry_chk = cat.cli_entry(cli) if cat is not None else None
+        confirmed_cat_default = (
+            cat.default_model_for(cli)
+            if (cat is not None and (cat_entry_chk is None or not cat_entry_chk.snapshot_unconfirmed))
+            else ""
+        )
+        native_default = raw_default_mid or confirmed_cat_default
         slot_explicit_excludes = self.explicit_slot_exclude_patterns(rule)
         native_excludes = (*slot_explicit_excludes, *global_excludes)
         has_policy = bool(
@@ -4099,6 +4105,21 @@ class ModelStack:
         catalog = self.catalog(refresh=refresh)
         cli_models = catalog.models_for(cli) if catalog is not None else []
         if executor is not None and not str(meta.get("model_flag") or "").strip():
+            if cli == "omp" and rule is not None and (rule.slot not in DEFAULT_SLOT_RULES or _has_provider_policy(rule)):
+                return ResolvedSlot(
+                    slot=raw_spec.strip(),
+                    cli=cli,
+                    tier=tier,
+                    model_id="",
+                    effective_model="",
+                    model_family="unknown" if rule_fam == "any" else str(meta.get("default_family") or "unknown"),
+                    quota_bucket=self._quota_bucket(cli, "", slot_rule=rule, executor_meta=meta, catalog=catalog),
+                    source="unavailable",
+                    score=0.0,
+                    pinned=False,
+                    warning=f"OMP slot '{rule.slot}' requires a model flag",
+                    candidates_considered=len(cli_models),
+                )
             return self._resolve_flagless_native(
                 slot_label=raw_spec.strip(),
                 cli=cli,
@@ -4472,7 +4493,12 @@ class ModelStack:
             else ("", {})
         )
         raw_default_mid, raw_default_provider = self.raw_native_default(rule.cli) if use_native else ("", "")
-        native_default = raw_default_mid or live_claude_default or (cat.default_model_for(rule.cli) if cat is not None and use_native else "")
+        confirmed_cat_default = (
+            cat.default_model_for(rule.cli)
+            if (cat is not None and use_native and (cli_entry is None or not cli_entry.snapshot_unconfirmed))
+            else ""
+        )
+        native_default = raw_default_mid or live_claude_default or confirmed_cat_default
         slot_excludes = (*rule.exclude_patterns, *global_excludes)
         native_excludes = (*self.explicit_slot_exclude_patterns(rule), *global_excludes)
         native_blocked_reason = ""
