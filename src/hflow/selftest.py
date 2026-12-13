@@ -2610,22 +2610,32 @@ def _extract_omp_jsonl_assistant(stdout: str) -> tuple[str, bool]:
     for event in _iter_json_objects(stdout):
         ev_type = str(event.get("type") or "")
         message = event.get("message")
-        if isinstance(message, dict) and str(message.get("role") or "") == "assistant":
+        has_assistant_msg = isinstance(message, dict) and str(message.get("role") or "") == "assistant"
+        if ev_type == "result":
+            saw_channel = True
+            res_txt = _smoke_content_to_text(event.get("result"))
+            msg_txt = _smoke_content_to_text(message.get("content")) if has_assistant_msg else ""
+            if res_txt:
+                result_texts.append(res_txt)
+            if msg_txt and msg_txt.strip() != res_txt.strip():
+                result_texts.append(msg_txt)
+        elif has_assistant_msg:
             saw_channel = True
             txt = _smoke_content_to_text(message.get("content"))
             if txt:
                 assistant_texts.append(txt)
-        elif ev_type == "result":
+        elif ev_type == "assistant":
             saw_channel = True
-            txt = _smoke_content_to_text(event.get("result"))
+            txt = _smoke_content_to_text(message) or _smoke_content_to_text(event.get("content"))
             if txt:
-                result_texts.append(txt)
-        elif ev_type == "assistant" or "structured_output" in event:
-            extra, ok = _extract_json_assistant_channels(json.dumps(event, ensure_ascii=False))
-            if ok:
-                saw_channel = True
-                if extra:
-                    other_texts.append(extra)
+                assistant_texts.append(txt)
+        if "structured_output" in event:
+            saw_channel = True
+            structured = event.get("structured_output")
+            if isinstance(structured, str) and structured:
+                other_texts.append(structured)
+            elif structured is not None:
+                other_texts.append(json.dumps(structured, ensure_ascii=False))
     joined = _collapse_assistant_and_result_texts(assistant_texts, result_texts, other_texts)
     if saw_channel:
         return joined, True
@@ -2815,15 +2825,27 @@ def _smoke_model_slug(smoke_model: str | None, *, cli: str = "") -> str:
             if cli:
                 known_prefixes.add(cli.strip().lower())
                 known_prefixes.add(executor_manifest.canonical_cli_name(cli).lower())
-            if model_stack is not None:
+            recognized = pref_low in known_prefixes or (
+                executor_manifest.canonical_cli_name(pref_low) != pref_low
+            )
+            if not recognized and model_stack is not None:
                 try:
-                    known_prefixes.update(k.lower() for k in model_stack.DEFAULT_SLOT_RULES)
-                    st = model_stack.ModelStack()
-                    known_prefixes.update(k.lower() for k in st.executors())
-                    known_prefixes.update(k.lower() for k in st.rules())
+                    slot_aliases = getattr(model_stack, "SLOT_ALIASES", {}) or {}
+                    if pref_low in {k.lower() for k in slot_aliases}:
+                        recognized = True
+                    elif pref_low in {k.lower() for k in model_stack.DEFAULT_SLOT_RULES}:
+                        recognized = True
+                    else:
+                        st = model_stack.ModelStack()
+                        if (
+                            pref_low in {k.lower() for k in st.executors()}
+                            or pref_low in {k.lower() for k in st.rules()}
+                            or st.runner_executor(raw) is not None
+                        ):
+                            recognized = True
                 except Exception:
                     pass
-            if pref_low in known_prefixes:
+            if recognized:
                 return slug.strip() or raw
     return raw
 
@@ -3218,6 +3240,16 @@ def _run_live_smoke(
         smoke_model = str(model_slug or smoke_meta.get("model_id") or effective_profile.model_id or "")
         smoke_policy = "explicit" if model_slug else str(smoke_meta.get("policy") or "")
         target_cmd_model = model_slug or (smoke_model if (mode == "shadow" and runner_id != "mock") else "")
+        if mode == "shadow" and (canonical_cli or profile.binary) == "claude" and target_cmd_model and model_stack is not None:
+            try:
+                alias = model_stack._claude_rolling_alias(target_cmd_model)
+                if alias:
+                    bound = str(model_stack.claude_alias_targets().get(alias) or "").strip()
+                    if bound:
+                        target_cmd_model = bound
+                        smoke_model = bound
+            except Exception:
+                pass
         if target_cmd_model:
             manifest = _load_cli_manifest(canonical_cli or effective_profile.binary)
             model_flag = manifest.argv.model_flag if manifest is not None else "--model"

@@ -2348,7 +2348,7 @@ class HerdrAppModProbeTests(unittest.TestCase):
                 mock.patch.object(shadow_sandbox, "is_sandbox_exec_available", return_value=True),
                 mock.patch.object(
                     shadow_sandbox, "wrap_sandbox_exec_cmd",
-                    side_effect=lambda argv, root_dir, allow_network=True: (["/usr/bin/sandbox-exec", "-p", "(version 1)", *argv], True, "(version 1)"),
+                    side_effect=lambda argv, root_dir, allow_network=True, base_env=None: (["/usr/bin/sandbox-exec", "-p", "(version 1)", *argv], True, "(version 1)"),
                 ),
                 mock.patch.object(
                     shadow_sandbox, "snapshot_host_cli_home_meta",
@@ -2368,6 +2368,264 @@ class HerdrAppModProbeTests(unittest.TestCase):
                 self.assertEqual(kres.status, "PASS", kres)
                 self.assertIn("sandbox_exec_used=true", kres.detail)
                 self.assertIn("host_untouched=true", kres.detail)
+
+    def test_audit_vrd_8e75_ten_regressions(self) -> None:
+        from hflow import model_stack, shadow_sandbox
+
+        with TemporaryDirectory() as tmp, _isolated_cli_home() as fake_home:
+            root = Path(tmp)
+            hflow_home = root / "hflow-home"
+            hflow_home.mkdir()
+
+            # 1) Executor & slot aliases (`claude-code:opus`, `glm-5.3:<model>`) are stripped in `_smoke_model_slug`.
+            self.assertEqual(selftest._smoke_model_slug("claude-code:opus", cli="claude"), "opus")
+            self.assertEqual(selftest._smoke_model_slug("glm-5.3:zai-org/GLM-5.3", cli="omp"), "zai-org/GLM-5.3")
+
+            # 2) Shadow smoke resolves Claude settings alias binding (`model=opus` + `ANTHROPIC_DEFAULT_OPUS_MODEL`).
+            (fake_home / ".claude" / "settings.json").write_text(
+                json.dumps({"model": "opus", "env": {"ANTHROPIC_DEFAULT_OPUS_MODEL": "proxy/opus-x"}}),
+                encoding="utf-8",
+            )
+            seen_shadow: list[list[str]] = []
+
+            def shadow_alias_run(cmd, **_kw):
+                seen_shadow.append([str(x) for x in cmd])
+                return _proc(_cmd_nonce(cmd) + "\n", returncode=0)
+
+            with mock.patch.dict(os.environ, {"HFLOW_HOME": str(hflow_home), "ANTHROPIC_MODEL": ""}, clear=False):
+                sres = selftest._run_live_smoke(
+                    {"claude": {"healthy": True, "installed": True}},
+                    smoke_runner="claude",
+                    ledger=None,
+                    record_incidents_flag=False,
+                    run_cmd=shadow_alias_run,
+                    custom_run_cmd=True,
+                    sandbox_mode="shadow",
+                )
+                self.assertEqual(sres.status, "PASS", sres)
+                self.assertTrue(seen_shadow)
+                self.assertIn("proxy/opus-x", seen_shadow[0])
+                self.assertNotIn("opus", seen_shadow[0])
+
+            # 3) Configured native Claude slot (`policy=native`) in v1 enforces live settings (`opus`) over stale cached `sonnet`.
+            (fake_home / ".claude" / "settings.json").write_text(json.dumps({"model": "opus"}), encoding="utf-8")
+            (hflow_home / "config.json").write_text(
+                json.dumps({"model_stack": {"slots": {"claude": {"policy": "native"}}}}), encoding="utf-8",
+            )
+            stale_cat = model_stack.CatalogSnapshot(
+                clis={
+                    "claude": model_stack.CliCatalogEntry(
+                        binary="claude",
+                        ok=True,
+                        default_model="sonnet",
+                        models=[
+                            model_stack.DiscoveredModel(cli="claude", model_id="sonnet", family="claude", source="claude"),
+                            model_stack.DiscoveredModel(cli="claude", model_id="opus", family="claude", source="claude"),
+                        ],
+                    )
+                }
+            )
+            l_native = Ledger(db_path=root / "v1-native-claude.db")
+            l_native.upsert_runner_health(
+                RunnerHealth(
+                    runner_id="claude:opus", host_id="local", status="blocked",
+                    failure_domain="quota_exhausted", reason="opus quota",
+                    checked_at=time.time(), retry_after=time.time() + 1800.0,
+                )
+            )
+            with mock.patch.dict(os.environ, {"HFLOW_HOME": str(hflow_home), "ANTHROPIC_MODEL": ""}, clear=False):
+                model_stack.save_catalog(stale_cat)
+                with self.assertRaises(ValueError):
+                    v1_driver._interactive_runner_command(
+                        "claude", "go", hflow_home, str(hflow_home), ledger_db=l_native.db_path,
+                    )
+            (fake_home / ".claude" / "settings.json").write_text("{}", encoding="utf-8")
+
+            # 4) Bidirectional Ledger Claude suffix lookup & SQL LIKE `_` wildcard escaping.
+            l_suf = Ledger(db_path=root / "claude-suf-bidir.db")
+            l_suf.upsert_runner_health(
+                RunnerHealth(
+                    runner_id="claude:claude-sonnet-4-6", host_id="local", status="blocked",
+                    failure_domain="quota_exhausted", reason="unsuffixed backoff",
+                    checked_at=time.time(), retry_after=time.time() + 1800.0,
+                )
+            )
+            l_suf.upsert_runner_health(
+                RunnerHealth(
+                    runner_id="claude:customAregion[1m]", host_id="local", status="blocked",
+                    failure_domain="quota_exhausted", reason="wildcard trap",
+                    checked_at=time.time(), retry_after=time.time() + 1800.0,
+                )
+            )
+            hit_200k = l_suf.get_runner_health("claude:claude-sonnet-4-6[200k]", host_id="local")
+            self.assertIsNotNone(hit_200k)
+            assert hit_200k is not None
+            self.assertEqual(hit_200k.status, "blocked")
+            self.assertIsNone(l_suf.get_runner_health("claude:custom_region", host_id="local"))
+
+            # 5a) `normalize_runner("omp-glm")` preserves slot when stale pin restores `previous_policy="canary"`.
+            omp_cat = model_stack.CatalogSnapshot(
+                clis={
+                    "omp": model_stack.CliCatalogEntry(
+                        binary="omp",
+                        ok=True,
+                        models=[
+                            model_stack.DiscoveredModel(cli="omp", model_id="gw/zai/glm-4.5", provider="gw", family="glm", source="omp"),
+                            model_stack.DiscoveredModel(cli="omp", model_id="gw/zai/glm-4.6", provider="gw", family="glm", source="omp"),
+                        ],
+                    )
+                }
+            )
+            (hflow_home / "config.json").write_text(json.dumps({
+                "model_stack": {
+                    "pins": {"omp-glm": "gw/zai/glm-4.0"},
+                    "slots": {
+                        "omp-glm": {
+                            "family": "glm",
+                            "include_patterns": [],
+                            "policy": "pin",
+                            "previous_policy": "canary",
+                            "canary_model": "gw/zai/glm-4.6",
+                            "previous_stable": "gw/zai/glm-4.5",
+                            "canary_ratio": 1.0,
+                        }
+                    },
+                }
+            }), encoding="utf-8")
+            with mock.patch.dict(os.environ, {"HFLOW_HOME": str(hflow_home)}, clear=False):
+                model_stack.save_catalog(omp_cat)
+                self.assertEqual(v1_driver.normalize_runner("omp-glm"), "omp-glm")
+
+            # 5b) Cold health cache `healthy_runners` admits stale-pin slot that resolved to healthy stable catalog model.
+            cl_cat = model_stack.CatalogSnapshot(
+                clis={
+                    "claude": model_stack.CliCatalogEntry(
+                        binary="claude",
+                        ok=True,
+                        models=[
+                            model_stack.DiscoveredModel(cli="claude", model_id="claude-sonnet-4-5", family="claude", subfamily="sonnet", source="claude"),
+                            model_stack.DiscoveredModel(cli="claude", model_id="claude-sonnet-4-6", family="claude", subfamily="sonnet", source="claude"),
+                        ],
+                    )
+                }
+            )
+            (hflow_home / "config.json").write_text(json.dumps({
+                "model_stack": {
+                    "pins": {"claude": "claude-sonnet-4-0"},
+                    "slots": {
+                        "claude": {
+                            "policy": "pin",
+                            "previous_policy": "canary",
+                            "canary_model": "claude-sonnet-4-6",
+                            "previous_stable": "claude-sonnet-4-5",
+                            "canary_ratio": 1.0,
+                        }
+                    },
+                }
+            }), encoding="utf-8")
+            l_adm = Ledger(db_path=root / "stale-pin-admit.db")
+            l_adm.upsert_runner_health(
+                RunnerHealth(
+                    runner_id="claude:claude-sonnet-4-6", host_id="local", status="blocked",
+                    failure_domain="quota_exhausted", reason="canary quota",
+                    checked_at=time.time(), retry_after=time.time() + 1800.0,
+                )
+            )
+            cl_help = "--print --dangerously-skip-permissions --permission-mode --tools --strict-mcp-config --model"
+            with (
+                mock.patch.dict(os.environ, {"HFLOW_HOME": str(hflow_home), "ANTHROPIC_MODEL": ""}, clear=False),
+                mock.patch.object(resources.shutil, "which", return_value="/bin/claude"),
+                mock.patch.object(resources.subprocess, "run", return_value=subprocess.CompletedProcess(args=[], returncode=0, stdout=cl_help.encode(), stderr=b"")),
+            ):
+                model_stack.save_catalog(cl_cat)
+                rm_adm = resources.ResourceManager(l_adm)
+                admitted = rm_adm.healthy_runners(["claude"])
+                self.assertEqual([p.id for p in admitted], ["claude"])
+                self.assertEqual(admitted[0].model_id, "claude-sonnet-4-5")
+
+            # 5c) Nested `binding.previous_policy="track_family"` overrides top-level `previous_policy="canary"`.
+            (hflow_home / "config.json").write_text(json.dumps({
+                "model_stack": {
+                    "pins": {"claude": "claude-sonnet-4-0"},
+                    "slots": {
+                        "claude": {
+                            "policy": "pin",
+                            "previous_policy": "canary",
+                            "binding": {"policy": "pin", "previous_policy": "track_family"},
+                            "canary_model": "claude-sonnet-4-6",
+                            "previous_stable": "claude-sonnet-4-5",
+                            "canary_ratio": 1.0,
+                        }
+                    },
+                }
+            }), encoding="utf-8")
+            with mock.patch.dict(os.environ, {"HFLOW_HOME": str(hflow_home), "ANTHROPIC_MODEL": ""}, clear=False):
+                model_stack.save_catalog(cl_cat)
+                st_nested = model_stack.ModelStack()
+                rule_nested = st_nested.rules()["claude"]
+                res_nested = st_nested.resolve_slot("claude", refresh=False)
+                self.assertIsNone(model_stack.effective_canary_rule(st_nested, rule_nested, resolved=res_nested))
+
+            # 6) Cold-start empty catalog with locked `subfamilies=["sonnet"]` rejects Opus static fallback.
+            (hflow_home / "config.json").write_text(json.dumps({
+                "model_stack": {
+                    "slots": {
+                        "claude": {
+                            "policy": "canary",
+                            "subfamilies": ["sonnet"],
+                            "canary_model": "claude-sonnet-4-6",
+                            "fallback_model": "claude-opus-4-6",
+                            "canary_ratio": 0.0,
+                        }
+                    }
+                }
+            }), encoding="utf-8")
+            with mock.patch.dict(os.environ, {"HFLOW_HOME": str(hflow_home), "ANTHROPIC_MODEL": ""}, clear=False):
+                model_stack.save_catalog(model_stack.CatalogSnapshot(clis={}))
+                res_locked = model_stack.ModelStack().resolve_slot("claude", refresh=False)
+                self.assertNotEqual(res_locked.model_id, "claude-opus-4-6")
+                self.assertEqual(res_locked.model_id, "")
+            (hflow_home / "config.json").unlink()
+
+            # 7) External `OMP_HOME` / `OMP_CODING_AGENT_DIR` outside `$HOME` are stripped from shadow env and denied in SBPL profile.
+            ext_omp = root / "external-omp-host"
+            ext_agent = ext_omp / "agent"
+            ext_agent.mkdir(parents=True)
+            probe_root = root / "probe-root"
+            ext_env = {"OMP_HOME": str(ext_omp), "OMP_CODING_AGENT_DIR": str(ext_agent)}
+            s_env = shadow_sandbox.build_shadow_env("omp", probe_root, base_env=ext_env)
+            self.assertNotEqual(s_env.get("OMP_HOME"), str(ext_omp))
+            self.assertNotEqual(s_env.get("OMP_CODING_AGENT_DIR"), str(ext_agent))
+            self.assertTrue(str(s_env.get("OMP_HOME", "")).startswith(str(probe_root)))
+            sbpl = shadow_sandbox.build_sandbox_exec_profile(probe_root, base_env=ext_env)
+            self.assertIn(f'(deny file-write* (subpath "{ext_omp.resolve()}"))', sbpl)
+            self.assertIn(f'(deny file-write* (subpath "{ext_agent.resolve()}"))', sbpl)
+
+            # 8) OMP JSONL result event with both `message.role=assistant` and `result` deduplicates cleanly,
+            #    while `structured_output` containing prompt echo is still caught and rejected.
+            nonce = "HFLOW_SMOKE_a1b2c3d4"
+            omp_ok_stream = (
+                json.dumps({"type": "message_end", "message": {"role": "assistant", "content": nonce}})
+                + "\n"
+                + json.dumps({"type": "result", "message": {"role": "assistant", "content": nonce}, "result": nonce})
+                + "\n"
+            )
+            omp_text, omp_parsed = selftest.extract_assistant_smoke_text(omp_ok_stream, "", cli="omp")
+            self.assertTrue(omp_parsed)
+            self.assertTrue(selftest._assistant_matches_nonce(omp_text, nonce), omp_text)
+
+            omp_echo_stream = (
+                json.dumps({
+                    "type": "result",
+                    "result": nonce,
+                    "structured_output": f"Reply with exactly the token: {nonce}",
+                })
+                + "\n"
+            )
+            omp_echo_text, _ = selftest.extract_assistant_smoke_text(
+                omp_echo_stream, "", cli="omp", prompt=f"Reply with exactly the token: {nonce}",
+            )
+            self.assertFalse(selftest._assistant_matches_nonce(omp_echo_text, nonce), omp_echo_text)
 
 
 if __name__ == "__main__":

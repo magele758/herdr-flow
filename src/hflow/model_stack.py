@@ -3098,6 +3098,17 @@ def _catalog_contains_model(entry: CliCatalogEntry, model_id: str, *, cli: str =
     return bool(entry.default_model and entry.default_model.lower() == low)
 
 
+def _restored_pin_policy(ms_cfg: Mapping[str, Any], slot: str, current_policy: str) -> str:
+    """Resolve the policy restored when a slot with `policy=pin` falls back from a stale pin."""
+    restored = current_policy
+    for section in _slot_policy_sections(ms_cfg, slot):
+        if "previous_policy" in section:
+            previous = str(section["previous_policy"]).strip().lower()
+            if previous != "pin":
+                restored = previous if previous in _BINDING_POLICIES else ""
+    return restored
+
+
 def effective_canary_rule(
     stack: "ModelStack",
     rule: SlotRule | None,
@@ -3110,19 +3121,16 @@ def effective_canary_rule(
     """
     if rule is None or not str(rule.canary_model or "").strip():
         return None
+    ms_cfg = stack._ms_config()
     if resolved is not None:
         if resolved.pinned:
             return None
         if rule.policy == "pin":
-            ms_cfg = stack._ms_config()
-            for section in _slot_policy_sections(ms_cfg, rule.slot):
-                if "previous_policy" in section:
-                    previous = str(section["previous_policy"]).strip().lower()
-                    if previous == "canary":
-                        return replace(rule, policy="canary")
+            restored = _restored_pin_policy(ms_cfg, rule.slot, rule.policy)
+            if restored == "canary":
+                return replace(rule, policy="canary")
             return None
         return rule if rule.effective_policy(pinned=False) == "canary" else None
-    ms_cfg = stack._ms_config()
     pins = ms_cfg.get("pins")
     has_pin = False
     if isinstance(pins, Mapping):
@@ -3133,12 +3141,7 @@ def effective_canary_rule(
     if not has_pin and rule.policy != "pin":
         return rule if rule.effective_policy(pinned=False) == "canary" else None
     if rule.policy == "pin":
-        has_prev_canary = any(
-            str(section.get("previous_policy") or "").strip().lower() == "canary"
-            for section in _slot_policy_sections(ms_cfg, rule.slot)
-            if "previous_policy" in section
-        )
-        if not has_prev_canary:
+        if _restored_pin_policy(ms_cfg, rule.slot, rule.policy) != "canary":
             return None
     elif rule.effective_policy(pinned=False) != "canary":
         return None
@@ -3793,11 +3796,9 @@ class ModelStack:
                         "falling back to adaptive selection"
                     )
         if pin_warning and rule.policy == "pin":
-            for section in _slot_policy_sections(ms_cfg, canon):
-                if "previous_policy" in section:
-                    previous = str(section["previous_policy"]).strip().lower()
-                    if previous != "pin":
-                        rule = replace(rule, policy=previous if previous in _BINDING_POLICIES else "")
+            restored_policy = _restored_pin_policy(ms_cfg, canon, rule.policy)
+            if restored_policy != rule.policy:
+                rule = replace(rule, policy=restored_policy)
             policy = rule.effective_policy()
 
         # Precedence 4: Legacy `config.json` `cursor_models` / `cursor_unified_models`
@@ -3830,7 +3831,12 @@ class ModelStack:
 
         # Precedence 5: Native slots omit `--model` and track the discovered default.
         use_native = policy == "native"
-        native_default = cat.default_model_for(rule.cli) if cat is not None and use_native else ""
+        live_claude_default = (
+            claude_default_and_aliases(env=self._env)[0]
+            if (use_native and rule.cli == "claude")
+            else ""
+        )
+        native_default = live_claude_default or (cat.default_model_for(rule.cli) if cat is not None and use_native else "")
         if use_native and native_default:
             use_native = provider_allowed(native_default) and not self._configured_model_disabled_reason(
                 rule.cli, native_default,
@@ -3971,6 +3977,11 @@ class ModelStack:
         ):
             unavailable_warning = f"Fallback model '{fb}' does not match the lineage of '{canon}'"
             fb = ""
+        if fb and _subfamily_is_locked(rule):
+            allowed_subs = {s.lower() for s in rule.subfamilies}
+            if parse_model_attributes(rule.cli, fb).subfamily.lower() not in allowed_subs:
+                unavailable_warning = f"Fallback model '{fb}' does not match the subfamily of '{canon}'"
+                fb = ""
         fb_matches = _find_catalog_models(cli_models, fb, cli=rule.cli, known_model_ids=known_ids) if fb else []
         fb_now = time.time()
         all_excludes = (*rule.exclude_patterns, *global_excludes)

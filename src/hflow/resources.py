@@ -1069,7 +1069,10 @@ class ResourceManager:
         explicit = ":" in profile.id
         slot = profile.id.split(":", 1)[0]
         pin_id = "" if explicit else v1_driver.slot_pin_model(self._stack(), slot)
-        target = profile.model_id if explicit else pin_id
+        # If a non-strict stale pin adaptively fell back to a concrete live catalog model
+        # (e.g. restored `canary` / `track_family` stable candidate), check that resolved model.
+        # If it fell back to native (`profile.model_id == ""`), keep checking `pin_id` so the gap stays visible.
+        target = profile.model_id if (explicit or profile.model_id) else pin_id
         if not target:
             return ""
         try:

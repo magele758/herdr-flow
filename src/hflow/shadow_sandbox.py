@@ -112,6 +112,17 @@ def _ensure_probe_layout(probe_root: Path) -> dict[str, Path]:
     return layout
 
 
+_CLI_HOME_ENV_VARS: tuple[str, ...] = (
+    "CODEX_HOME",
+    "CLAUDE_CONFIG_DIR",
+    "CURSOR_CONFIG_DIR",
+    "GROK_HOME",
+    "OMP_HOME",
+    "OMP_CODING_AGENT_DIR",
+    "GEMINI_HOME",
+)
+
+
 def build_shadow_env(
     cli: str,
     probe_root: Path,
@@ -133,7 +144,11 @@ def build_shadow_env(
     else:
         env["HFLOW_HOME"] = str(layout["hflow"])
 
-    spec = executor_manifest.get_isolation_spec(cli, hflow_home=hflow_home)
+    # Never inherit host CLI home overrides pointing outside probe_root.
+    for var in _CLI_HOME_ENV_VARS:
+        env.pop(var, None)
+    norm = _canonical_cli(cli)
+    spec = executor_manifest.get_isolation_spec(norm or cli, hflow_home=hflow_home)
     if spec is not None:
         home_env = str(spec.home_env or "").strip()
         if home_env and home_env != "HOME":
@@ -141,6 +156,9 @@ def build_shadow_env(
         for key, value in dict(spec.disable_autoupdate_env or {}).items():
             if key:
                 env[str(key)] = str(value)
+    if norm == "omp":
+        env["OMP_HOME"] = str(layout["root"] / ".omp")
+        env.setdefault("OMP_CODING_AGENT_DIR", str(layout["cli_home"]))
     return env
 
 
@@ -205,13 +223,16 @@ def wrap_sandbox_exec_cmd(
     probe_root: Path,
     *,
     allow_network: bool = False,
+    base_env: Mapping[str, str] | None = None,
 ) -> tuple[list[str], bool, str]:
     """Wrap cmd in macOS sandbox-exec enforcing zero writes to host CLI homes."""
     argv = [str(part) for part in cmd]
     if is_sandbox_exec_available():
         exe = shutil.which("sandbox-exec")
         if exe:
-            profile = build_sandbox_exec_profile(probe_root, allow_network=allow_network)
+            profile = build_sandbox_exec_profile(
+                probe_root, allow_network=allow_network, base_env=base_env,
+            )
             return [exe, "-p", profile, "--", *argv], True, profile
     return argv, False, ""
 
@@ -468,7 +489,12 @@ def _sbpl_quote(value: str) -> str:
     return str(value).replace("\\", "\\\\").replace('"', '\\"')
 
 
-def build_sandbox_exec_profile(probe_root: Path, *, allow_network: bool = False) -> str:
+def build_sandbox_exec_profile(
+    probe_root: Path,
+    *,
+    allow_network: bool = False,
+    base_env: Mapping[str, str] | None = None,
+) -> str:
     root = Path(probe_root).expanduser().resolve()
     real_home = Path.home().expanduser().resolve()
     lines = [
@@ -477,9 +503,31 @@ def build_sandbox_exec_profile(probe_root: Path, *, allow_network: bool = False)
         f'(deny file-write* (subpath "{_sbpl_quote(str(real_home))}"))',
         f'(deny file-write* (literal "{_sbpl_quote(str(real_home))}"))',
     ]
+    denied_paths: set[str] = {str(real_home)}
     for marker in _HOST_CLI_HOME_DIRNAMES.values():
         host_cli = real_home / marker
+        denied_paths.add(str(host_cli))
         lines.append(f'(deny file-write* (subpath "{_sbpl_quote(str(host_cli))}"))')
+    src_env = os.environ if base_env is None else base_env
+    for var in _CLI_HOME_ENV_VARS:
+        raw_val = str(src_env.get(var) or "").strip()
+        if not raw_val:
+            continue
+        try:
+            ext_path = Path(raw_val).expanduser().resolve()
+        except OSError:
+            continue
+        ext_str = str(ext_path)
+        if ext_str in denied_paths:
+            continue
+        try:
+            ext_path.relative_to(root)
+            continue
+        except ValueError:
+            pass
+        denied_paths.add(ext_str)
+        lines.append(f'(deny file-write* (subpath "{_sbpl_quote(ext_str)}"))')
+        lines.append(f'(deny file-write* (literal "{_sbpl_quote(ext_str)}"))')
     claude_json = real_home / ".claude.json"
     lines.append(f'(deny file-write* (literal "{_sbpl_quote(str(claude_json))}"))')
     lines.append(f'(allow file-write* (subpath "{_sbpl_quote(str(root))}"))')
@@ -606,7 +654,7 @@ def run_shadow_probe(
     profile = ""
     if use_sandbox_exec:
         wrapped, sandbox_exec_used, profile = wrap_sandbox_exec_cmd(
-            argv, probe_root, allow_network=allow_network
+            argv, probe_root, allow_network=allow_network, base_env=base_env,
         )
 
     kernel_enforced = bool(sandbox_exec_used and (run_cmd is None or run_cmd is subprocess.run))

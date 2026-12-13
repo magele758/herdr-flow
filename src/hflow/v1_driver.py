@@ -1170,11 +1170,7 @@ def normalize_runner(raw: str) -> str:
             die(grok_reason)
         if name == "omp-glm" and cli == "omp":
             _, _, slot_rule = executor
-            if (
-                slot_rule is not None
-                and slot_rule.effective_policy(pinned=bool(slot_pin_model(stack, slot_rule.slot))) == "canary"
-                and bool(str(slot_rule.canary_model or "").strip())
-            ):
+            if model_stack.effective_canary_rule(stack, slot_rule) is not None:
                 return name
             try:
                 model_id = resolve_runner_model(stack, name)
@@ -2298,7 +2294,7 @@ def _interactive_runner_command(
     if model.strip():
         if reason := runner_model_block_reason(stack, cli, model.strip()):
             raise ValueError(reason)
-    backoff_model = effective_slot_model(stack, cli, runner, (model or effective_model).strip())
+    backoff_model = effective_slot_model(stack, cli, runner, model.strip()) or effective_model.strip()
     if backoff_model:
         backoff_ledger = _open_ledger_for_backoff(ledger_db)
         if backoff_ledger is not None:
