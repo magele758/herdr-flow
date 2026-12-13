@@ -1332,11 +1332,12 @@ class FormationOrchestrator:
             from . import adapt_hooks, adapt_observer
 
             task = attempt.task
-            drained = adapt_observer.get_global_observer().drain(attempt_id=str(task.attempt_id or ""))
+            attempt_id = str(task.attempt_id or "")
+            drained = adapt_observer.get_global_observer().drain(attempt_id=attempt_id)
             adapt_hooks.schedule_post_task_check(
                 self._adapt_cli_name(task.runner),
                 slot=task.name,
-                attempt_id=task.attempt_id,
+                attempt_id=attempt_id,
                 run_id=self.run_id or task.run_id,
                 observations=self._observation_dicts(drained),
                 env=dict(os.environ),

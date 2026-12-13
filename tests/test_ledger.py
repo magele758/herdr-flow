@@ -583,6 +583,23 @@ ledger.reserve_quota('shared-bucket', worker, max_concurrent=2)
             ).fetchall()
         self.assertEqual(rows, [(default_id, "", "", ""), (scoped_id, "balanced", "codex", "scope-b")])
 
+    def test_record_runner_telemetry_canonicalizes_cli_for_model_aggregation(self):
+        model = "openrouter/openai/gpt-5"
+        for cli in ("omp", "/opt/bin/omp", "omp-wrapper", "/opt/bin/omp-wrapper", ""):
+            self.ledger.record_runner_telemetry(
+                runner_id="omp-slot", cli=cli, model_id=model, ok=True, recorded_at=1000,
+            )
+
+        with closing(sqlite3.connect(self.db_path)) as db:
+            rows = db.execute("SELECT cli FROM runner_telemetry ORDER BY id").fetchall()
+        self.assertEqual(rows, [("omp",)] * 4 + [("",)])
+
+        grouped = self.ledger.summarize_runner_telemetry(group_by="model", now=1000)
+        self.assertEqual({key: stats.total for key, stats in grouped.items()}, {
+            f"omp:{model}": 4,
+            model: 1,
+        })
+
     def test_summarize_runner_telemetry_groups_by_slot_cli_and_model(self):
         model = "openrouter/openai/gpt-5"
         other_model = "huggingface/openai/gpt-5"

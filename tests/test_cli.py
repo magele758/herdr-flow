@@ -703,6 +703,37 @@ class CliTests(unittest.TestCase):
             pinned = self.invoke("models", "show", "--cli", "grok")["slots"][0]
             self.assertEqual((pinned["model_id"], pinned["source"]), ("grok-4.8", "pin"))
 
+    def test_models_cli_pin_rejects_provider_policy_conflict_without_writing(self):
+        home = self.root / "hflow-home"
+        home.mkdir()
+        config_path = home / "config.json"
+        slot = "omp-restricted"
+        allowed = "allowed/glm-5"
+        blocked = "blocked/glm-5"
+        config_path.write_text(json.dumps({"model_stack": {"slots": {
+            slot: {"cli": "omp", "allow_providers": ["allowed"], "policy": "track_latest"},
+        }}}), encoding="utf-8")
+        original = config_path.read_bytes()
+        catalog = model_stack.CatalogSnapshot(clis={
+            "omp": model_stack.CliCatalogEntry(binary="omp", ok=True, models=[
+                model_stack.parse_model_attributes("omp", mid) for mid in (allowed, blocked)
+            ]),
+        })
+        with patch.dict(os.environ, {"HFLOW_HOME": str(home)}):
+            model_stack.save_catalog(catalog)
+            for flags in ((), ("--force",)):
+                with self.subTest(flags=flags):
+                    code, out, err = self.call("models", "pin", slot, blocked, *flags, "--json")
+                    self.assertEqual(code, EXIT_INVALID_INPUT)
+                    self.assertEqual(out, "")
+                    self.assertIn(slot, err)
+                    self.assertIn(blocked, err)
+                    self.assertIn("provider", err.lower())
+                    self.assertEqual(config_path.read_bytes(), original)
+
+            pinned = self.invoke("models", "pin", slot, allowed)
+            self.assertEqual(pinned["model_id"], allowed)
+
     def test_selftest_evolve_and_doctor_cli_wiring(self):
         hflow_home = self.root / "hflow-home-st"
         with patch.dict(os.environ, {"HFLOW_HOME": str(hflow_home)}):
@@ -1075,11 +1106,12 @@ class CliTests(unittest.TestCase):
             self.assertEqual(all_events["count"], 2)
 
         host_proc = subprocess.CompletedProcess(["codex", "--help"], 0, stdout="help", stderr="")
-        with patch.dict(os.environ, {"HFLOW_HOME": str(home)}), \
+        with patch.dict(os.environ, {"HFLOW_HOME": str(home), "HOME": str(self.root)}), \
                 patch.object(cli.shutil, "which", return_value="/usr/bin/codex"), \
                 patch.object(cli.subprocess, "run", return_value=host_proc) as run_cmd:
             hosted = self.invoke("executors", "probe", "codex", "--sandbox", "host")
         self.assertTrue(hosted["ok"])
+        self.assertTrue(hosted["host_untouched"])
         self.assertEqual(hosted["sandbox_mode"], "host")
         self.assertEqual(run_cmd.call_args.kwargs.get("stdin"), subprocess.DEVNULL)
 
@@ -1099,6 +1131,68 @@ class CliTests(unittest.TestCase):
                 self.assertEqual(code, EXIT_FORBIDDEN)
                 self.assertEqual(out, "")
                 self.assertIn("HFLOW_WORKER=1", err)
+
+    def test_executors_host_probe_fails_when_any_protected_cli_home_changes(self):
+        home = self.root / "host"
+        home.mkdir()
+        files = [home / ".claude.json"]
+        for marker in (".codex", ".grok", ".cursor", ".claude", ".gemini", ".omp"):
+            directory = home / marker
+            directory.mkdir()
+            files.append(directory / "settings.json")
+        for path in files:
+            path.write_text("{}", encoding="utf-8")
+
+        for path in files:
+            with self.subTest(path=path.relative_to(home)):
+                def mutate(argv, **kwargs):
+                    self.assertEqual(kwargs["stdin"], subprocess.DEVNULL)
+                    self.assertEqual(kwargs["env"]["DISABLE_UPDATES"], "1")
+                    self.assertEqual(kwargs["env"]["NO_UPDATE_NOTIFIER"], "1")
+                    path.write_text('{"changed":true}', encoding="utf-8")
+                    return subprocess.CompletedProcess(argv, 0, stdout="help", stderr="")
+
+                with patch.dict(os.environ, {"HOME": str(home), "HFLOW_HOME": str(self.root),
+                                             "DISABLE_UPDATES": "0"}), \
+                        patch.object(cli.shutil, "which", return_value="/usr/bin/claude"), \
+                        patch.object(cli.subprocess, "run", side_effect=mutate):
+                    result = self.invoke("executors", "probe", "claude", "--sandbox", "host", status=EXIT_FAILED)
+                self.assertFalse(result["ok"])
+                self.assertFalse(result["host_untouched"])
+                self.assertEqual(result["returncode"], 0)
+                self.assertEqual(result["reason"], "host_cli_home_mutated")
+
+    def test_executors_host_probe_checks_host_after_timeout(self):
+        directory = self.root / ".omp"
+        directory.mkdir()
+
+        def timeout(argv, **kwargs):
+            (directory / "write-on-timeout").touch()
+            raise subprocess.TimeoutExpired(argv, kwargs["timeout"])
+
+        with patch.dict(os.environ, {"HOME": str(self.root), "HFLOW_HOME": str(self.root)}), \
+                patch.object(cli.shutil, "which", return_value="/usr/bin/codex"), \
+                patch.object(cli.subprocess, "run", side_effect=timeout):
+            result = self.invoke("executors", "probe", "codex", "--sandbox", "host", status=EXIT_FAILED)
+        self.assertFalse(result["ok"])
+        self.assertFalse(result["host_untouched"])
+        self.assertIsNone(result["returncode"])
+        self.assertEqual(result["reason"], "host_cli_home_mutated")
+
+    def test_executors_host_probe_fails_when_host_snapshot_is_truncated(self):
+        truncated = {"scope": "all", "homes": {}, "extra": {}, "truncated": True}
+        proc = subprocess.CompletedProcess(["codex", "--help"], 0, stdout="help", stderr="")
+        with patch.dict(os.environ, {"HFLOW_HOME": str(self.root)}), \
+                patch.object(cli.shutil, "which", return_value="/usr/bin/codex"), \
+                patch.object(cli.subprocess, "run", return_value=proc), \
+                patch.object(cli.shadow_sandbox, "snapshot_all_host_cli_homes_meta",
+                             return_value=truncated) as snapshot:
+            result = self.invoke("executors", "probe", "codex", "--sandbox", "host", status=EXIT_FAILED)
+        self.assertEqual(snapshot.call_count, 2)
+        self.assertFalse(result["ok"])
+        self.assertFalse(result["host_untouched"])
+        self.assertEqual(result["returncode"], 0)
+        self.assertEqual(result["reason"], "host_cli_home_truncated")
 
     def test_selftest_sandbox_flag_forwards_to_l2(self):
         hflow_home = self.root / "hflow-selftest-sandbox"

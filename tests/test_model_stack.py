@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import ast
 from dataclasses import replace
+import io
 import json
 import os
 from pathlib import Path
@@ -11,11 +12,12 @@ import subprocess
 import tempfile
 import time
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
-from hflow import adapt_hooks, executor_manifest
+from hflow import adapt_hooks, executor_manifest, qa_closeout
 from hflow import model_stack as ms
-from hflow.contracts import RunnerTelemetryStats
+from hflow.contracts import EventEmitter, ExecutionSpec, QaPolicy, RunnerTelemetryStats
+from hflow.resources import ResourceManager
 
 
 SYNTHETIC_CURSOR_LEGACY = """\
@@ -843,6 +845,42 @@ class TestParsersAndDiscovery(ModelStackBaseTestCase):
         self.assertEqual(len(agy_calls), 1)
         self.assertGreaterEqual(agy_calls[0][1], 12.0)
 
+    def test_discovery_probes_disable_automatic_updates_in_child_env(self) -> None:
+        manifest_dir = self.tmp_path / "probe-config" / "executors"
+        manifest_dir.mkdir(parents=True)
+        manifest_env = {"OMP_FIXTURE_DISABLE_AUTO_UPDATE": "true"}
+        (manifest_dir / "omp.json").write_text(json.dumps({
+            "isolation": {"disable_autoupdate_env": manifest_env},
+        }), encoding="utf-8")
+        for cli, expected in (
+            ("grok", {"GROK_DISABLE_AUTOUPDATER": "1"}),
+            ("agy", {"AGY_CLI_DISABLE_AUTO_UPDATE": "true"}),
+            ("claude", {"DISABLE_UPDATES": "1"}),
+            ("cursor-agent", {}),
+            ("omp", manifest_env),
+        ):
+            with self.subTest(cli=cli):
+                expected = {"NO_UPDATE_NOTIFIER": "1", **expected}
+                caller_env = {
+                    "HOME": str(self.tmp_path), "HFLOW_HOME": str(manifest_dir.parent),
+                    **dict.fromkeys(expected, "0"),
+                }
+                original_env = caller_env.copy()
+                run = Mock(return_value=FakeProc(stdout="probe output"))
+
+                ms.discover_cli(
+                    cli, run_cmd=run, which=lambda name: name, env=caller_env,
+                    claude_settings_path=self.tmp_path / "claude.json", agy_settings_path=self.tmp_path / "agy.json",
+                )
+
+                self.assertGreaterEqual(run.call_count, 1)
+                for call in run.call_args_list:
+                    self.assertEqual(call.kwargs["stdin"], subprocess.DEVNULL)
+                    child_env = call.kwargs["env"]
+                    self.assertEqual(child_env["HOME"], caller_env["HOME"])
+                    self.assertEqual({key: child_env[key] for key in expected}, expected)
+                self.assertEqual(caller_env, original_env)
+
     def test_discover_cli_handles_timeout_and_missing_binary(self) -> None:
         missing = ms.discover_cli("grok", which=lambda _: None)
         self.assertFalse(missing.ok)
@@ -915,6 +953,45 @@ class TestCatalogPersistenceAndTTL(ModelStackBaseTestCase):
         self.assertTrue(partial_again.snapshot_unconfirmed)
         self.assertCountEqual([m.model_id for m in partial_again.models], [*router_ids[1:], *hf_ids[1:4]])
 
+    def test_omp_double_probe_failure_keeps_cached_providers_and_marks_unconfirmed(self) -> None:
+        path = self.tmp_path / "model-catalog.json"
+        cached_ids = ["provider-a/glm-5.3", "provider-b/gpt-5.4"]
+        cached_entry = ms.CliCatalogEntry(binary="omp", ok=True, default_model=cached_ids[0], models=[
+            ms.parse_model_attributes("omp", model_id, is_default=model_id == cached_ids[0])
+            for model_id in cached_ids
+        ])
+        ms.save_catalog(ms.CatalogSnapshot(clis={"omp": cached_entry}), path=path)
+
+        for clis, json_result, json_error in (
+            (["omp"], FakeProc(returncode=1, stderr="fixture JSON timeout"), "fixture JSON timeout"),
+            (None, FakeProc(stdout="{malformed JSON}"), "returned no usable models"),
+        ):
+            with self.subTest(clis=clis):
+                run = Mock(side_effect=[
+                    FakeProc(stdout="omp 1.0.0"), json_result,
+                    FakeProc(returncode=1, stderr="fixture table endpoint unavailable"),
+                ])
+                refreshed = ms.refresh_catalog(
+                    clis=clis, path=path, run_cmd=run, env={},
+                    which=lambda name: name if name == "omp" else None,
+                )
+                self.assertEqual(
+                    [call.args[0] for call in run.call_args_list],
+                    [["omp", "--version"], ["omp", "models", "--json"], ["omp", "models"]],
+                )
+                for call in run.call_args_list:
+                    self.assertEqual(call.kwargs["stdin"], subprocess.DEVNULL)
+                entry = refreshed.cli_entry("omp")
+                self.assertFalse(entry.ok)
+                self.assertTrue(entry.snapshot_unconfirmed)
+                self.assertIn(json_error, entry.error)
+                self.assertIn("fixture table endpoint unavailable", entry.error)
+                self.assertIn("provider-a", entry.warning)
+                self.assertIn("provider-b", entry.warning)
+                self.assertEqual(entry.default_model, cached_ids[0])
+                self.assertCountEqual([model.model_id for model in entry.models], cached_ids)
+                self.assertEqual(ms.load_catalog(path=path).cli_entry("omp"), entry)
+
     def test_missing_catalog_ignores_empty_and_disabled_executor_models(self) -> None:
         for config in (
             {},
@@ -946,7 +1023,7 @@ class TestCatalogPersistenceAndTTL(ModelStackBaseTestCase):
         resolved = stack.resolve_slot("sample-slot")
         self.assertEqual((resolved.model_id, resolved.source), ("gpt-lab", "catalog"))
         self.assertFalse(catalog_file.exists())
-        with self.assertRaisesRegex(ValueError, "not found"):
+        with self.assertRaisesRegex(ValueError, "disabled for executor 'sample'"):
             ms.pin_slot("sample-slot", "gpt-secondary", config_path=cfg_file)
         self.assertEqual(ms.pin_slot("sample-slot", "gpt-lab", config_path=cfg_file)["warning"], "")
 
@@ -1327,6 +1404,54 @@ gpt-8 - GPT 8 (1M context)
                 alias = stack.resolve_slot("claude:sonnet")
                 self.assertEqual((alias.model_id, alias.model_family, alias.source), ("sonnet", family, "explicit"))
 
+    def test_empty_env_cold_claude_alias_does_not_read_process_home(self) -> None:
+        self.assertFalse(ms.catalog_path().exists())
+        alias = ms.ModelStack(config={}, env={}).resolve_slot("claude:sonnet")
+        self.assertEqual((alias.model_id, alias.model_family, alias.source), ("sonnet", "claude", "explicit"))
+
+    def test_cold_claude_proxy_alias_blocks_same_family_audit(self) -> None:
+        home = self.tmp_path / "user-home"
+        claude_dir = home / ".claude"
+        claude_dir.mkdir(parents=True)
+        settings_path = claude_dir / "settings.json"
+        settings = json.dumps({"env": {
+            "ANTHROPIC_BASE_URL": "https://proxy.example",
+            "ANTHROPIC_DEFAULT_SONNET_MODEL": "gpt-5",
+            "ANTHROPIC_DEFAULT_HAIKU_MODEL": "glm-5",
+        }})
+        settings_path.write_text(settings, encoding="utf-8")
+        hflow_home = os.environ["HFLOW_HOME"]
+        env = {"HOME": str(self.tmp_path), "HFLOW_HOME": hflow_home, "CLAUDE_CONFIG_DIR": str(claude_dir)}
+        runner = "claude:sonnet"
+        audit = Mock(available_runners=[runner])
+        spec = ExecutionSpec("qa-task", "hflow", ".", "QA", "", formation="solo",
+                             verify_command="check", qa_policy=QaPolicy(max_fix_rounds=1))
+
+        with patch.dict(os.environ, env, clear=True), patch.object(subprocess, "run") as run:
+            self.assertFalse(ms.catalog_path().exists())
+            alias = ms.ModelStack().resolve_slot(runner)
+            self.assertEqual((alias.model_id, alias.model_family), ("sonnet", "openai"))
+            env_override = {**env, "ANTHROPIC_DEFAULT_SONNET_MODEL": "glm-5"}
+            self.assertEqual(ms.ModelStack(env=env_override).resolve_slot(runner).model_family, "glm")
+            home_stack = ms.ModelStack(env={"HOME": str(home), "HFLOW_HOME": hflow_home})
+            self.assertEqual(home_stack.resolve_slot("claude:haiku[1m]").model_family, "glm")
+            profile = ResourceManager(ledger=Mock())._profile(runner)
+            self.assertEqual(profile.model_family, "openai")
+            self.assertEqual(qa_closeout.runner_family(runner), "openai")
+
+            result = qa_closeout.run_qa_loop(
+                spec, work_dir=str(self.tmp_path), primary_runner="codex",
+                run_verify_fn=Mock(return_value=True), run_audit_fn=audit, run_fix_fn=Mock(),
+                emitter=EventEmitter(json_mode=True, stream=io.StringIO()),
+            )
+            audit.assert_not_called()
+            self.assertFalse(result["passed"])
+            self.assertEqual(result["last_verdict"]["decision"], "inconclusive")
+            self.assertIn("different model family", result["last_verdict"]["summary"])
+            self.assertFalse(ms.catalog_path().exists())
+            self.assertEqual(settings_path.read_text(encoding="utf-8"), settings)
+            run.assert_not_called()
+
     def test_precedence_chain_explicit_env_pin_legacy_config_catalog(self) -> None:
         snap = self._build_full_catalog()
         cfg = {
@@ -1675,6 +1800,33 @@ class TestSlotBindingsAndProviderAccounting(ModelStackBaseTestCase):
         deny_only = replace(rule, allow_providers=())
         self.assertEqual([model.model_id for _, model in ms.rank_candidates(deny_only, models)], [unlisted, allowed])
 
+    def test_omp_rejected_candidates_without_valid_fallback_are_unavailable(self) -> None:
+        rejected = "provider-b/glm-5"
+        catalog = ms.CatalogSnapshot(clis={"omp": ms.CliCatalogEntry(
+            binary="omp", ok=True, default_model=rejected,
+            models=[ms.parse_model_attributes("omp", rejected, is_default=True)],
+        )})
+        for slot_policy, fallback, disabled, excluded in (
+            ({"allow_providers": ["provider-a"]}, "", [], []),
+            ({"deny_providers": ["provider-b"]}, rejected, [], []),
+            ({}, rejected, [rejected], []),
+            ({"prefer_native": True}, "", [rejected], []),
+            ({"prefer_native": True}, "", [], ["provider-b/*"]),
+        ):
+            with self.subTest(slot_policy=slot_policy, fallback=fallback, disabled=disabled, excluded=excluded):
+                config = {
+                    "executors": {"omp": {"disabled_models": disabled}},
+                    "model_stack": {
+                        "global_exclude_patterns": excluded,
+                        "slots": {"fixture": {
+                            "cli": "omp", "family": "glm", "fallback_model": fallback, **slot_policy,
+                        }},
+                    },
+                }
+                resolved = ms.ModelStack(catalog=catalog, config=config, env={}).resolve_slot("fixture")
+                self.assertEqual((resolved.source, resolved.model_id, resolved.effective_model),
+                                 ("unavailable", "", ""))
+
     def test_omp_resolutions_share_provider_quota_buckets(self) -> None:
         config = {"model_stack": {"slots": {"fixture": {
             "cli": "omp", "family": "openai", "quota_bucket": "openai",
@@ -1838,6 +1990,41 @@ class TestPinUnpinAndFormatting(ModelStackBaseTestCase):
         self.assertTrue(unpinned["was_pinned"])
         self.assertEqual(unpinned["removed"], "claude-opus-5-thinking-high")
         self.assertFalse(ms.unpin_slot("cursor-high")["was_pinned"])
+
+    def test_pin_rejects_provider_model_and_grok_policy_conflicts_before_writing(self) -> None:
+        unlisted = "provider-b/glm-5"
+        denied = "provider-c/glm-5"
+        disabled = "provider-a/glm-5"
+        allowed = "glm-5.2"
+        entry = ms.CliCatalogEntry(binary="omp", ok=True, models=[
+            *(ms.parse_model_attributes("omp", model_id) for model_id in (unlisted, denied, disabled)),
+            ms.parse_model_attributes("omp", allowed, provider="provider-a"),
+        ])
+        catalog = ms.CatalogSnapshot(clis={"omp": entry})
+        cfg_path = ms.user_config_path()
+        cfg_path.parent.mkdir(parents=True)
+        original = json.dumps({
+            "executors": {"omp": {"disabled_models": [disabled]}},
+            "model_stack": {"slots": {"fixture": {
+                "cli": "omp", "family": "glm",
+                "binding": {"allow_providers": ["provider-a", "provider-c"], "deny_providers": ["provider-c"]},
+            }}},
+        }).encode("utf-8")
+        for slot, model_id, reason in (
+            ("fixture", unlisted, "disallowed by provider policy"),
+            ("fixture", denied, "disallowed by provider policy"),
+            ("fixture", disabled, "disabled"),
+            ("grok", "grok-4.7@256k", "Grok"),
+        ):
+            for force in (False, True):
+                with self.subTest(slot=slot, model_id=model_id, force=force):
+                    cfg_path.write_bytes(original)
+                    with self.assertRaisesRegex(ValueError, reason):
+                        ms.pin_slot(slot, model_id, catalog=catalog, force=force)
+                    self.assertEqual(cfg_path.read_bytes(), original)
+        ms.pin_slot("fixture", allowed, catalog=catalog)
+        pinned = ms.ModelStack(catalog=catalog, env={}).resolve_slot("fixture")
+        self.assertEqual((pinned.source, pinned.model_id), ("pin", allowed))
 
     def test_tables_listing_and_diagnostics(self) -> None:
         snap = self._build_full_catalog()

@@ -34,6 +34,7 @@ from .contracts import (
     sha256_bytes,
     utc_now_iso,
 )
+from .executor_manifest import BUILTIN_EXECUTOR_MANIFESTS, canonical_cli_name
 
 
 _SCHEMA = """
@@ -872,6 +873,11 @@ class Ledger:
         dialect: str = "",
         scope_id: str = "",
     ) -> int:
+        cli_name = canonical_cli_name(posixpath.basename(str(cli or "").strip().replace("\\", "/")))
+        if cli_name.endswith("-wrapper"):
+            wrapped_cli = canonical_cli_name(cli_name.removesuffix("-wrapper"))
+            if wrapped_cli in BUILTIN_EXECUTOR_MANIFESTS:
+                cli_name = wrapped_cli
         ts = time.time() if recorded_at is None else float(recorded_at)
         vp = None if verify_passed is None else (1 if verify_passed else 0)
         with self._write() as db:
@@ -883,7 +889,7 @@ class Ledger:
                     ok, verify_passed, failure_domain, duration_secs, recorded_at)
                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
                 (
-                    str(runner_id), str(cli), str(model_id), str(model_family or "unknown"),
+                    str(runner_id), cli_name, str(model_id), str(model_family or "unknown"),
                     str(formation), str(role), str(host_id or "local"),
                     str(policy or ""), str(dialect or ""), str(scope_id or ""),
                     1 if ok else 0, vp, str(failure_domain), max(0.0, float(duration_secs)), ts,

@@ -197,23 +197,28 @@ class ExecutorManifestTests(unittest.TestCase):
         }), [])
 
     def test_version_and_help_argv_allow_only_safe_readonly_probe_tokens(self) -> None:
-        allowed = (
+        version_allowed = (
             ["--version"],
             ["-V"],
             ["-v"],
             ["version"],
+            ["models", "--version"],
+            ["exec", "--version"],
+        )
+        help_allowed = (
             ["--help"],
             ["-h"],
             ["help"],
             ["exec", "--help"],
-            ["models"],
         )
-        for argv in allowed:
-            with self.subTest(argv=argv):
+        for argv in version_allowed:
+            with self.subTest(field="version_argv", argv=argv):
                 self.assertEqual(
                     executor_manifest.validate_manifest_dict({"cli": "custom", "version_argv": argv}),
                     [],
                 )
+        for argv in help_allowed:
+            with self.subTest(field="help_argv", argv=argv):
                 self.assertEqual(
                     executor_manifest.validate_manifest_dict({"cli": "custom", "help_argv": argv}),
                     [],
@@ -230,6 +235,18 @@ class ExecutorManifestTests(unittest.TestCase):
             with self.subTest(argv=argv):
                 self.assert_invalid({"cli": "custom", "version_argv": argv}, "version_argv")
                 self.assert_invalid({"cli": "custom", "help_argv": argv}, "help_argv")
+
+    def test_l2_probe_argv_rejects_bare_prefixes_equals_and_mismatched_markers(self) -> None:
+        self.assert_invalid({"cli": "custom", "help_argv": ["exec"]}, "help_argv")
+        self.assert_invalid({"cli": "custom", "help_argv": ["models"]}, "help_argv")
+        self.assert_invalid({"cli": "custom", "version_argv": ["exec"]}, "version_argv")
+        self.assert_invalid({"cli": "custom", "version_argv": ["models"]}, "version_argv")
+        for argv in (["--help=1"], ["--version=full"], ["help=yes"]):
+            with self.subTest(argv=argv):
+                self.assert_invalid({"cli": "custom", "version_argv": argv}, "version_argv")
+                self.assert_invalid({"cli": "custom", "help_argv": argv}, "help_argv")
+        self.assert_invalid({"cli": "custom", "version_argv": ["--help"]}, "version_argv")
+        self.assert_invalid({"cli": "custom", "help_argv": ["--version"]}, "help_argv")
 
     def test_writable_roots_reject_host_directories_absolute_paths_and_escape(self) -> None:
         host_dirs = (".codex", ".grok", ".cursor", ".claude", ".gemini", ".omp")

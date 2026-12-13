@@ -2199,9 +2199,11 @@ def _cmd_executors_probe(args: argparse.Namespace, manifests: dict[str, Any]) ->
         _output(args, payload, _format_executors_probe(payload))
         return EXIT_FAILED
     if sandbox == "host":
+        before = shadow_sandbox.snapshot_all_host_cli_homes_meta()
         try:
             proc = subprocess.run(
                 cmd,
+                env={**os.environ, "NO_UPDATE_NOTIFIER": "1", **manifest.isolation.disable_autoupdate_env},
                 stdin=subprocess.DEVNULL,
                 stdout=subprocess.PIPE,
                 stderr=subprocess.PIPE,
@@ -2240,6 +2242,13 @@ def _cmd_executors_probe(args: argparse.Namespace, manifests: dict[str, Any]) ->
                 "returncode": None,
                 "reason": f"os_error:{exc.__class__.__name__}",
             }
+        finally:
+            after = shadow_sandbox.snapshot_all_host_cli_homes_meta()
+        comparison = shadow_sandbox.compare_host_cli_home_meta(before, after)
+        payload["host_untouched"] = comparison["host_untouched"]
+        if not payload["host_untouched"]:
+            reason = "host_cli_home_truncated" if comparison["truncated"] else "host_cli_home_mutated"
+            payload.update(ok=False, reason=reason)
     else:
         result = _call_with_signature(
             shadow_sandbox.run_shadow_probe,
@@ -2544,7 +2553,10 @@ def cmd_models(args: argparse.Namespace) -> int:
         return EXIT_OK
 
     if action == "pin":
-        res = model_stack.pin_slot(args.slot, args.model_id, force=bool(args.force))
+        try:
+            res = model_stack.pin_slot(args.slot, args.model_id, force=bool(args.force))
+        except ValueError as exc:
+            raise ValueError(f"无法将槽位 {args.slot} 固定到 {args.model_id}，{exc}") from exc
         human = f"Pinned {res['slot']} ({res['cli']}) -> {res['model_id']}"
         if res.get("warning"):
             human += f"\nWarning: {res['warning']}"

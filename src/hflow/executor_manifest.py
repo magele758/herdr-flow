@@ -27,6 +27,8 @@ _SAFE_L2_PROBE_TOKENS = frozenset({
     "--help", "-h", "help",
     "exec", "models",
 })
+_VERSION_PROBE_MARKERS = frozenset({"--version", "-v", "version"})
+_HELP_PROBE_MARKERS = frozenset({"--help", "-h", "help"})
 _UNSAFE_PROBE_TOKEN_CHARS = frozenset("/\\;|&$`\n\r><")
 
 _HOST_CLI_HOME_MARKERS = (
@@ -577,21 +579,33 @@ def _is_safe_l2_probe_token(token: str) -> bool:
     raw = str(token or "").strip()
     if not raw or "\x00" in raw:
         return False
+    if "=" in raw:
+        return False
     if any(ch in raw for ch in _UNSAFE_PROBE_TOKEN_CHARS):
         return False
-    name = _argv_name(raw)
-    return name in _SAFE_L2_PROBE_TOKENS or raw.lower() in _SAFE_L2_PROBE_TOKENS
+    return raw.lower() in _SAFE_L2_PROBE_TOKENS
 
 
 def _check_safe_probe_argv(tokens: Sequence[str], field: str, errors: list[str]) -> None:
     if not tokens:
         errors.append(f"{field} must contain at least one safe read-only probe token")
         return
+    names: list[str] = []
     for token in tokens:
         if not _is_safe_l2_probe_token(token):
             errors.append(
                 f"Unsafe probe token {token!r} in {field}; only read-only version/help tokens are allowed"
             )
+            continue
+        names.append(str(token).strip().lower())
+    if field == "version_argv" and not any(name in _VERSION_PROBE_MARKERS for name in names):
+        errors.append(
+            f"{field} must contain a version identifier (--version, -V, -v, or version)"
+        )
+    elif field == "help_argv" and not any(name in _HELP_PROBE_MARKERS for name in names):
+        errors.append(
+            f"{field} must contain a help identifier (--help, -h, or help)"
+        )
 
 
 def _validate_discovery(discovery: Mapping[str, Any], errors: list[str]) -> None:

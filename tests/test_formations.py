@@ -259,6 +259,62 @@ class RoutingTests(unittest.TestCase):
                             f"{runner}|{cli}:requested-model", ledger.summarize_runner_telemetry(group_by="slot_model"),
                         )
 
+    def test_post_task_adapt_keeps_observations_from_overlapping_attempts(self):
+        with tempfile.TemporaryDirectory() as directory:
+            home = Path(directory)
+            task = WorkerTask(
+                "shard", "codex", directory, run_id="run-observed", task_id="task-observed", attempt_id="att-1",
+            )
+            attempts = (_Attempt(task), _Attempt(replace(task, attempt_id="att-2")))
+            kinds = ("flag_deprecation", "model_missing")
+            observer = adapt_observer.InFlightObserver()
+            for attempt, kind in zip(attempts, kinds):
+                self.assertTrue(observer.emit(adapt_observer.ObservationEvent(
+                    cli="codex", slot=task.name, run_id=task.run_id, attempt_id=attempt.task.attempt_id,
+                    scope_id="shared-cache-scope", signal_kind=kind, source="stderr",
+                )))
+
+            first_started = threading.Event()
+            release_first = threading.Event()
+            workers = []
+            run_check = adapt_hooks.run_post_task_check
+
+            def check(cli, **kwargs):
+                workers.append(threading.current_thread())
+                if kwargs["attempt_id"] == task.attempt_id:
+                    first_started.set()
+                    release_first.wait(2)
+                return run_check(cli, **kwargs)
+
+            env = {"HFLOW_HOME": directory, "HFLOW_DISABLE_ADAPT_HOOKS": "0"}
+            snapshot = {"status": "snapshot_unconfirmed", "fingerprint": "", "scope_id": "shared-cache-scope"}
+            with (
+                patch.dict(os.environ, env),
+                patch.object(adapt_observer, "get_global_observer", return_value=observer),
+                patch.object(adapt_hooks, "collect_cli_fingerprint", return_value=snapshot),
+                patch.object(adapt_hooks, "run_post_task_check", side_effect=check),
+            ):
+                orchestrator = FormationOrchestrator(self.spec(repo_path=directory), None)
+                try:
+                    orchestrator._schedule_post_task_adapt(attempts[0])
+                    self.assertTrue(first_started.wait(1))
+                    orchestrator._schedule_post_task_adapt(attempts[1])
+                finally:
+                    release_first.set()
+                    for worker in set(workers):
+                        worker.join(timeout=2)
+                        self.assertFalse(worker.is_alive())
+
+            self.assertEqual(observer.drain(), [])
+            persisted = [
+                (event["cli"], event["slot"], event["run_id"], event["attempt_id"], event["kind"])
+                for event in adapt_hooks.list_adapt_events(hflow_home=home)
+            ]
+            self.assertEqual(persisted, [
+                ("codex", "shard", "run-observed", "att-1", "flag_deprecation"),
+                ("codex", "shard", "run-observed", "att-2", "model_missing"),
+            ])
+
 
 class FormationTests(unittest.TestCase):
     def setUp(self):
@@ -267,7 +323,18 @@ class FormationTests(unittest.TestCase):
         self.root = Path(directory.name).resolve()
         hflow_home = self.root / "hflow-home"
         hflow_home.mkdir()
-        env_patch = patch.dict(os.environ, {"HFLOW_HOME": str(hflow_home)})
+        fake_home = self.root / "user-home"
+        fake_home.mkdir()
+        env_updates = {
+            "HFLOW_HOME": str(hflow_home),
+            "HOME": str(fake_home),
+            "CLAUDE_CONFIG_DIR": str(fake_home / ".claude"),
+            "ANTHROPIC_MODEL": "",
+            "ANTHROPIC_DEFAULT_SONNET_MODEL": "",
+            "ANTHROPIC_DEFAULT_OPUS_MODEL": "",
+            "ANTHROPIC_DEFAULT_HAIKU_MODEL": "",
+        }
+        env_patch = patch.dict(os.environ, env_updates)
         env_patch.start()
         self.addCleanup(env_patch.stop)
         self.repo = self.root / "repo"

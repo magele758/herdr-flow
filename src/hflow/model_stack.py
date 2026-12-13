@@ -33,6 +33,7 @@ from .executor_manifest import (
     BUILTIN_EXECUTOR_MANIFESTS,
     canonical_cli_name,
     detect_dialect,
+    get_isolation_spec,
     load_executor_manifests,
     manifest_to_executor_default,
     parse_manifest_dict,
@@ -2098,6 +2099,7 @@ def discover_claude_config(
     claude_home: Path | str | None = None,
     settings_path: Path | str | None = None,
     env: Mapping[str, str] | None = None,
+    include_history: bool = True,
 ) -> tuple[list[DiscoveredModel], str]:
     """Read-only multi-source Claude Code discovery (settings, settings.local, env, projects/*.jsonl, stats-cache)."""
     src_env = os.environ if env is None else env
@@ -2109,12 +2111,26 @@ def discover_claude_config(
         primary_path = claude_dir / "settings.json"
     else:
         raw_dir = str(src_env.get("CLAUDE_CONFIG_DIR") or "").strip()
-        claude_dir = Path(raw_dir).expanduser() if raw_dir else (Path.home() / ".claude")
-        primary_path = claude_dir / "settings.json"
+        raw_home = str(src_env.get("HOME") or "").strip()
+        if raw_dir:
+            claude_dir = Path(raw_dir).expanduser()
+        elif raw_home:
+            claude_dir = Path(raw_home).expanduser() / ".claude"
+        elif env is None or env is os.environ:
+            claude_dir = Path.home() / ".claude"
+        else:
+            # Explicit env mappings without HOME/CLAUDE_CONFIG_DIR must not
+            # expand "~" against the process home and leak host Claude settings.
+            claude_dir = None
+        primary_path = (claude_dir / "settings.json") if claude_dir is not None else None
 
-    base_settings = _read_json_dict(primary_path)
-    local_path = claude_dir / "settings.local.json"
-    local_settings = _read_json_dict(local_path) if local_path != primary_path else {}
+    base_settings = _read_json_dict(primary_path) if primary_path is not None else {}
+    local_path = (claude_dir / "settings.local.json") if claude_dir is not None else None
+    local_settings = (
+        _read_json_dict(local_path)
+        if local_path is not None and local_path != primary_path
+        else {}
+    )
 
     base_env = base_settings.get("env") if isinstance(base_settings.get("env"), Mapping) else {}
     local_env = local_settings.get("env") if isinstance(local_settings.get("env"), Mapping) else {}
@@ -2160,8 +2176,16 @@ def discover_claude_config(
     if merged_env.get("ANTHROPIC_SMALL_FAST_MODEL"):
         alias_targets.setdefault("haiku", merged_env["ANTHROPIC_SMALL_FAST_MODEL"])
 
-    session_hints = _sample_claude_project_models(claude_dir / "projects", max_files=2)
-    stats_hints = _read_claude_stats_cache_models(claude_dir / "stats-cache.json")
+    session_hints = (
+        _sample_claude_project_models(claude_dir / "projects", max_files=2)
+        if include_history and claude_dir is not None
+        else []
+    )
+    stats_hints = (
+        _read_claude_stats_cache_models(claude_dir / "stats-cache.json")
+        if include_history and claude_dir is not None
+        else []
+    )
 
     is_proxy_base_url = _is_claude_proxy_url(merged_env.get("ANTHROPIC_BASE_URL", ""))
 
@@ -2286,6 +2310,7 @@ def _exec_cli(
     args: list[str],
     *,
     timeout: float,
+    env: Mapping[str, str],
 ) -> tuple[int, str, str]:
     proc = run_cmd(
         args,
@@ -2295,15 +2320,16 @@ def _exec_cli(
         text=True,
         timeout=timeout,
         check=False,
+        env=env,
     )
     return int(getattr(proc, "returncode", 1)), _decode_stream(getattr(proc, "stdout", "")), _decode_stream(
         getattr(proc, "stderr", "")
     )
 
 
-def _probe_version(run_cmd: Callable[..., Any], binary: str) -> str:
+def _probe_version(run_cmd: Callable[..., Any], binary: str, *, env: Mapping[str, str]) -> str:
     try:
-        rc, out, err = _exec_cli(run_cmd, [binary, "--version"], timeout=5.0)
+        rc, out, err = _exec_cli(run_cmd, [binary, "--version"], timeout=5.0, env=env)
         text = strip_ansi_and_invisibles(out or err).strip()
         if rc == 0 and text:
             return text.splitlines()[0].strip()[:80]
@@ -2339,7 +2365,14 @@ def discover_cli(
         )
 
     timeout = CLI_DEFAULT_TIMEOUTS.get(norm_cli, 10.0) if timeout_secs is None else float(timeout_secs)
-    version = _probe_version(runner, binary_path)
+    probe_env = dict(os.environ if env is None else env)
+    raw_hflow_home = probe_env.get("HFLOW_HOME")
+    manifest_home = Path(raw_hflow_home).expanduser() if raw_hflow_home else None
+    isolation = get_isolation_spec(norm_cli, hflow_home=manifest_home)
+    probe_env["NO_UPDATE_NOTIFIER"] = "1"
+    if isolation is not None:
+        probe_env.update(isolation.disable_autoupdate_env)
+    version = _probe_version(runner, binary_path, env=probe_env)
 
     if norm_cli == "codex":
         models, default_model = discover_codex_config(config_path=codex_config_path, env=env)
@@ -2367,12 +2400,12 @@ def discover_cli(
         if norm_cli == "cursor-agent":
             unified = False
             try:
-                _, help_out, help_err = _exec_cli(runner, [binary_path, "--help"], timeout=5.0)
+                _, help_out, help_err = _exec_cli(runner, [binary_path, "--help"], timeout=5.0, env=probe_env)
                 combined_help = f"{help_out}\n{help_err}"
-                unified = detect_dialect("cursor-agent", combined_help) == "unified"
+                unified = detect_dialect("cursor-agent", combined_help, hflow_home=manifest_home) == "unified"
             except Exception:
                 unified = False
-            rc, out, err = _exec_cli(runner, [binary_path, "--list-models"], timeout=timeout)
+            rc, out, err = _exec_cli(runner, [binary_path, "--list-models"], timeout=timeout, env=probe_env)
             if rc != 0:
                 return CliCatalogEntry(
                     binary=norm_cli,
@@ -2394,7 +2427,7 @@ def discover_cli(
             )
 
         if norm_cli == "grok":
-            rc, out, err = _exec_cli(runner, [binary_path, "--list-models"], timeout=timeout)
+            rc, out, err = _exec_cli(runner, [binary_path, "--list-models"], timeout=timeout, env=probe_env)
             if rc != 0:
                 return CliCatalogEntry(
                     binary=norm_cli,
@@ -2415,35 +2448,33 @@ def discover_cli(
 
         if norm_cli == "omp":
             # Critical: NEVER invoke `omp --list-models` (RC=2) or `omp list-models` (hangs).
-            rc, out, err = _exec_cli(runner, [binary_path, "models", "--json"], timeout=timeout)
-            models: list[DiscoveredModel] = []
-            default_model = ""
-            if rc == 0 and out.strip():
-                models, default_model = parse_omp_models(out)
-            if not models:
-                rc2, out2, err2 = _exec_cli(runner, [binary_path, "models"], timeout=timeout)
-                if rc2 == 0 and out2.strip():
-                    models, default_model = parse_omp_models(out2)
-                elif rc != 0:
+            errors = []
+            for model_args in (["models", "--json"], ["models"]):
+                rc, out, err = _exec_cli(runner, [binary_path, *model_args], timeout=timeout, env=probe_env)
+                models, default_model = parse_omp_models(out) if rc == 0 else ([], "")
+                if models:
                     return CliCatalogEntry(
                         binary=norm_cli,
                         version=version,
                         discovered_at=now_iso,
-                        ok=False,
-                        error=f"omp models --json exited {rc}: {(err or err2 or out).strip()[:240]}",
+                        ok=True,
+                        default_model=default_model,
+                        models=models,
                     )
+                status = f"exited {rc}" if rc else "returned no usable models"
+                detail = (err or out).strip()[:120]
+                errors.append(f"omp {' '.join(model_args)} {status}" + (f": {detail}" if detail else ""))
             return CliCatalogEntry(
                 binary=norm_cli,
                 version=version,
                 discovered_at=now_iso,
-                ok=True,
-                default_model=default_model,
-                models=models,
+                ok=False,
+                error="; ".join(errors),
             )
 
         if norm_cli == "agy":
             agy_timeout = max(12.0, timeout) if timeout_secs is None else timeout
-            rc, out, err = _exec_cli(runner, [binary_path, "models"], timeout=agy_timeout)
+            rc, out, err = _exec_cli(runner, [binary_path, "models"], timeout=agy_timeout, env=probe_env)
             if rc != 0:
                 return CliCatalogEntry(
                     binary=norm_cli,
@@ -2614,7 +2645,7 @@ def _merge_omp_provider_domains(
     new_entry: CliCatalogEntry,
 ) -> CliCatalogEntry:
     """Keep cached models from OMP providers the current refresh could not confirm."""
-    if old_entry is None or not old_entry.ok or not new_entry.ok:
+    if old_entry is None or not (old_entry.ok or old_entry.snapshot_unconfirmed):
         return new_entry
 
     old_models_by_domain = [(_provider_domain(m.model_id, m.provider), m) for m in old_entry.models]
@@ -2650,7 +2681,7 @@ def _merge_omp_provider_domains(
         default_model=resolved_default,
         models=deduped,
         snapshot_unconfirmed=True,
-        warning=warning,
+        warning="; ".join(filter(None, (new_entry.warning, warning))),
     )
 
 
@@ -3032,13 +3063,16 @@ class ModelStack:
                 "Grok CLI requires a non-fast Grok model with at least 500k context; "
                 f"model '{target}' is not allowed"
             )
+        return self._configured_model_disabled_reason(norm_cli, target)
+
+    def _configured_model_disabled_reason(self, cli: str, target: str) -> str:
         if not target:
             return ""
-        meta = self.executors().get(norm_cli) or {}
+        meta = self.executors().get(cli) or {}
         disabled = {str(item).strip().lower() for item in meta.get("disabled_models", ()) if str(item).strip()}
         low = target.lower()
         if low in disabled:
-            return f"Model '{target}' is disabled for executor '{norm_cli}' in config"
+            return f"Model '{target}' is disabled for executor '{cli}' in config"
         for pat in self._global_exclude_patterns():
             if low == pat.lower() or _matches_pattern(target, pat):
                 return f"Model '{target}' matches excluded pattern '{pat}' in config"
@@ -3244,7 +3278,14 @@ class ModelStack:
         default_fam = rule.family if rule is not None else str(meta.get("default_family") or "unknown")
 
         catalog = self.catalog(refresh=refresh)
-        match = _find_catalog_model(catalog.models_for(cli), model) if catalog is not None else None
+        cli_models = catalog.models_for(cli) if catalog is not None else []
+        match = _find_catalog_model(cli_models, model)
+        if cli == "claude" and (alias := _claude_rolling_alias(model)):
+            if match is None and alias != model.lower():
+                match = _find_catalog_model(cli_models, alias)
+            if match is None or match.family in ("", "unknown"):
+                configured_models, _ = discover_claude_config(env=self._env, include_history=False)
+                match = _find_catalog_model(configured_models, alias)
         fam = match.family if match is not None and match.family not in ("", "unknown") else detect_model_family(model)
         if fam == "unknown" and cli in ("codex", "claude", "agy"):
             fam = default_fam
@@ -3302,6 +3343,7 @@ class ModelStack:
         cat = self.catalog(refresh=refresh)
         cli_entry = cat.cli_entry(rule.cli) if cat is not None else None
         cli_models = cli_entry.models if cli_entry is not None else []
+        global_excludes = self._global_exclude_patterns()
         use_unified = bool(unified_cursor)
         if rule.cli == "cursor-agent" and unified_cursor is None:
             use_unified, _ = self.cursor_capabilities(catalog=cat)
@@ -3312,8 +3354,14 @@ class ModelStack:
         def provider_allowed(model_id: str) -> bool:
             if not _has_provider_policy(rule):
                 return True
-            model = next((m for m in cli_models if m.model_id.lower() == model_id.lower()), None)
+            model = _find_catalog_model(cli_models, model_id)
             return _provider_allowed(rule, model_id, model.provider if model is not None else "")
+
+        def has_selection_policy() -> bool:
+            return bool(
+                _has_provider_policy(rule) or global_excludes
+                or (self.executors().get(rule.cli) or {}).get("disabled_models")
+            )
 
         # Precedence 2: Legacy env vars (`HFLOW_CURSOR_*_JSON`, `HFLOW_AGY_MODEL`)
         if rule.cli == "cursor-agent":
@@ -3377,6 +3425,8 @@ class ModelStack:
                 pin_warning = f"Pinned model '{pin_id}' for '{canon}' is disallowed on Grok CLI"
             elif not provider_allowed(pin_id):
                 pin_warning = f"Pinned model '{pin_id}' for '{canon}' is disallowed by provider policy"
+            elif disabled_reason := self._configured_model_disabled_reason(rule.cli, pin_id):
+                pin_warning = f"Pinned model '{pin_id}' for '{canon}' was rejected: {disabled_reason}"
             else:
                 can_validate = cli_entry is not None and cli_entry.ok and bool(cli_entry.models)
                 if not can_validate or _catalog_contains_model(cli_entry, pin_id):
@@ -3456,8 +3506,15 @@ class ModelStack:
                     )
 
         # Precedence 5: Native slots omit `--model` and track the discovered default.
-        native_default = cat.default_model_for(rule.cli) if cat is not None and policy == "native" else ""
-        if policy == "native" and (native_default or not _has_provider_policy(rule)) and provider_allowed(native_default):
+        use_native = policy == "native"
+        native_default = cat.default_model_for(rule.cli) if cat is not None and use_native else ""
+        if use_native and native_default:
+            use_native = provider_allowed(native_default) and not self._configured_model_disabled_reason(
+                rule.cli, native_default,
+            )
+        elif use_native:
+            use_native = not has_selection_policy()
+        if use_native:
             native_entry = next(
                 (m for m in cli_models if native_default and m.model_id.lower() == native_default.lower()),
                 None,
@@ -3505,13 +3562,6 @@ class ModelStack:
             p_val = raw_prio.get(rule.cli)
             if isinstance(p_val, (list, tuple)):
                 cli_prio = tuple(str(x) for x in p_val if str(x).strip())
-        raw_gex = ms_cfg.get("global_exclude_patterns")
-        global_excludes = (
-            tuple(str(x) for x in raw_gex if str(x).strip())
-            if isinstance(raw_gex, (list, tuple))
-            else ()
-        )
-
         # Precedence 6: Live/cached catalog rule engine
         ranked = rank_candidates(
             rule,
@@ -3566,7 +3616,9 @@ class ModelStack:
             )
 
         # Precedence 7: Active same-family fallback (never resurrect retired dead names) -> Static fallback
-        fb = rule.fallback_model or FALLBACK_SLOT_MODELS.get(canon, "")
+        fb = rule.fallback_model
+        if not fb and (legacy_fallback := FALLBACK_SLOT_MODELS.get(canon)) and not has_selection_policy():
+            fb = legacy_fallback
         unavailable_warning = ""
         if unified_cursor_mid and (cli_entry is None or not (cli_entry.ok or cli_models)):
             fb = CURSOR_MID_UNIFIED_MODEL
@@ -3586,13 +3638,16 @@ class ModelStack:
         if fb and not provider_allowed(fb):
             unavailable_warning = f"Fallback model '{fb}' for '{canon}' is disallowed by provider policy"
             fb = ""
+        if fb and (disabled_reason := self.disabled_model_reason(rule.cli, fb)):
+            unavailable_warning = f"Fallback model '{fb}' for '{canon}' was rejected: {disabled_reason}"
+            fb = ""
         if fb and fb.lower() == canary_id:
             unavailable_warning = f"No stable model is available for '{canon}'"
             fb = ""
 
         if (
             cli_entry is not None
-            and cli_entry.ok
+            and (cli_entry.ok or cli_entry.snapshot_unconfirmed)
             and cli_entry.models
             and (not fb or not _catalog_contains_model(cli_entry, fb))
         ):
@@ -3634,6 +3689,9 @@ class ModelStack:
                     runners_up=tuple(m.model_id for _, m in relaxed[:3]),
                 )
 
+        unavailable = not fb and bool(unavailable_warning or has_selection_policy())
+        if unavailable and not unavailable_warning:
+            unavailable_warning = f"No eligible model or fallback is available for '{canon}'"
         fam = detect_model_family(fb) if fb else rule.family
         if fam == "unknown":
             fam = rule.family
@@ -3645,7 +3703,7 @@ class ModelStack:
             effective_model=fb,
             model_family=fam,
             quota_bucket=quota_for(fb),
-            source="unavailable" if unavailable_warning else "fallback",
+            source="unavailable" if unavailable else "fallback",
             score=0.0,
             pinned=False,
             warning="; ".join(filter(None, (pin_warning, unavailable_warning))),
@@ -3754,18 +3812,17 @@ def pin_slot(
 
     cat = stack.catalog()
     warning = ""
-    if rule.cli == "grok":
-        match = _find_catalog_model(cat.models_for("grok"), mid) if cat is not None else None
-        if stack._grok_model_disallowed(mid, match):
-            raise ValueError(f"Model '{mid}' is disallowed on Grok CLI")
-    if cat is not None:
-        cli_entry = cat.cli_entry(rule.cli)
-        if cli_entry is not None and cli_entry.ok and cli_entry.models:
-            if not _catalog_contains_model(cli_entry, mid):
-                msg = f"Model '{mid}' not found in {rule.cli} catalog"
-                if not force:
-                    raise ValueError(f"{msg} (pass force=True to pin anyway)")
-                warning = f"{msg} (pinned due to force=True)"
+    cli_entry = cat.cli_entry(rule.cli) if cat is not None else None
+    match = _find_catalog_model(cli_entry.models, mid) if cli_entry is not None else None
+    if not _provider_allowed(rule, mid, match.provider if match is not None else ""):
+        raise ValueError(f"Model '{mid}' for '{canon}' is disallowed by provider policy")
+    if reason := stack.disabled_model_reason(rule.cli, mid):
+        raise ValueError(reason)
+    if cli_entry is not None and cli_entry.ok and cli_entry.models and not _catalog_contains_model(cli_entry, mid):
+        msg = f"Model '{mid}' not found in {rule.cli} catalog"
+        if not force:
+            raise ValueError(f"{msg} (pass force=True to pin anyway)")
+        warning = f"{msg} (pinned due to force=True)"
 
     ms_section = cfg.get("model_stack")
     if not isinstance(ms_section, dict):

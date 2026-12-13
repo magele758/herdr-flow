@@ -870,30 +870,47 @@ def _v1_existing_ledger():
         return None
 
 
-def _v1_runner_model_info(runner: str) -> tuple[str, str, str]:
-    """Return `(binary, model_id, model_family)` for a v1 runner without spawning subprocesses."""
+def _v1_runner_model_info(runner: str) -> tuple[str, dict[str, str]]:
+    """Return the executable for diagnostics and the logical runner fields for telemetry."""
+    prefix, explicit, model_id = runner.partition(":")
+    slot = model_stack.canonical_slot(prefix)
+    stack = model_stack.ModelStack()
     try:
-        binary = runner_bin(runner)
+        executor = stack.runner_executor(runner)
     except Exception:
-        binary = runner.split(":", 1)[0]
-    model_id = ""
-    family = "unknown"
+        executor = None
+    cli, meta, rule = executor if executor is not None else (_resolve_runner_cli_for_prompt(runner), {}, None)
+    cli = executor_manifest.canonical_cli_name(cli)
+    binary = str(meta.get("bin") or (cli if executor is not None else prefix))
+    if runner == "mock":
+        binary = RUNNERS["mock"]["bin"]
+    unified = None
+    dialect = cli or "unknown"
+    if cli == "cursor-agent":
+        unified = cursor_agent_is_unified(binary)
+        dialect = "unified" if unified else "legacy"
+    policy = "native"
+    if explicit:
+        policy = "explicit"
+    elif rule is not None:
+        policy = rule.effective_policy(pinned=bool(slot_pin_model(stack, slot)))
+
+    model_id = model_id.strip()
+    family = model_stack.detect_model_family(model_id)
     try:
-        from . import model_stack
-        if ":" in runner:
-            model_id = runner.split(":", 1)[1].strip()
+        if not explicit and cli == "cursor-agent" and slot in CURSOR_TIER_MODELS:
+            model_id = resolve_cursor_model(slot, unified=unified)
             family = model_stack.detect_model_family(model_id)
-        elif runner in CURSOR_TIER_MODELS:
-            model_id = resolve_cursor_model(runner)
-            family = model_stack.detect_model_family(model_id)
-        else:
-            resolved = model_stack.ModelStack().resolve_slot(runner, refresh=False)
+        elif not explicit and rule is not None:
+            resolved = stack.resolve_slot(slot, refresh=False, unified_cursor=unified)
             model_id = resolved.effective_model or resolved.model_id
             family = resolved.model_family
     except Exception:
-        if ":" in runner:
-            model_id = runner.split(":", 1)[1].strip()
-    return binary, model_id, family
+        pass
+    return binary, {
+        "cli": cli, "model_id": model_id, "model_family": family,
+        "policy": policy, "dialect": dialect,
+    }
 
 
 def _record_v1_incident(runner: str, text: str, *, source: str, failure_domain: str = "") -> None:
@@ -902,13 +919,13 @@ def _record_v1_incident(runner: str, text: str, *, source: str, failure_domain: 
         return
     try:
         from . import selftest
-        binary, model_id, _ = _v1_runner_model_info(runner)
+        binary, details = _v1_runner_model_info(runner)
         selftest.record_incident(
             ledger,
             text=text,
             runner_id=runner,
             binary=binary,
-            model_id=model_id,
+            model_id=details["model_id"],
             host_id="local",
             formation="v1_batch",
             source=source,
@@ -918,7 +935,9 @@ def _record_v1_incident(runner: str, text: str, *, source: str, failure_domain: 
         pass
 
 
-def _record_v1_telemetry(runner: str, *, ok: bool, outcome: str, duration_secs: float) -> None:
+def _record_v1_telemetry(
+    runner: str, *, ok: bool, outcome: str, duration_secs: float, scope_id: str,
+) -> None:
     ledger = _v1_existing_ledger()
     if ledger is None:
         return
@@ -926,19 +945,18 @@ def _record_v1_telemetry(runner: str, *, ok: bool, outcome: str, duration_secs: 
         record_fn = getattr(ledger, "record_runner_telemetry", None)
         if not callable(record_fn):
             return
-        binary, model_id, family = _v1_runner_model_info(runner)
+        _, details = _v1_runner_model_info(runner)
         record_fn(
             runner_id=runner,
             ok=ok,
-            cli=binary,
-            model_id=model_id,
-            model_family=family,
             formation="v1_batch",
             role="worker",
             host_id="local",
             verify_passed=None,
             failure_domain="" if ok else outcome.lower(),
             duration_secs=max(0.0, duration_secs),
+            scope_id=scope_id or model_stack.canonical_slot(runner.partition(":")[0]),
+            **details,
         )
     except Exception:
         pass
@@ -1757,34 +1775,29 @@ def _ensure_claude_workspace_trusted(path_str: str) -> None:
                     pass
 
 
-def resolve_runner_model(stack, runner: str, *, unified_cursor: bool | None = None) -> str:
-    """Resolve ``runner`` and refuse a slot whose source is ``unavailable``.
+def _omp_slot_requires_model(cli: str, rule: model_stack.SlotRule | None, slot: str) -> bool:
+    return cli == "omp" and rule is not None and (
+        slot not in model_stack.DEFAULT_SLOT_RULES or model_stack._has_provider_policy(rule)
+    )
 
-    An empty ``model_id`` on that source must not fall through to a bare CLI
-    invocation. OMP would otherwise start the provider-policy-denied default.
-    """
+
+def resolve_runner_model(stack, runner: str, *, unified_cursor: bool | None = None) -> str:
+    """Resolve a runner and reject unavailable or model-less governed OMP slots."""
     raw = (runner or "").strip()
     prefix, explicit, explicit_model = raw.partition(":")
-    target = raw if explicit else model_stack.canonical_slot(prefix or raw)
+    slot = model_stack.canonical_slot(prefix)
+    target = raw if explicit else slot
     resolved = stack.resolve_slot(target, unified_cursor=unified_cursor)
     if getattr(resolved, "source", "") == "unavailable":
         warning = str(getattr(resolved, "warning", "") or "").strip()
         raise ValueError(warning or f"No model available for '{raw}'")
-    if explicit:
-        return explicit_model.strip()
-    return str(resolved.model_id or "")
-
-
-def _reject_unavailable_runner(runner: str) -> None:
-    """Fail before spawn when a non-explicit OMP slot is policy-unavailable."""
-    raw = (runner or "").strip()
-    if not raw or raw == "mock" or ":" in raw:
-        return
-    stack = model_stack.ModelStack()
-    executor = stack.runner_executor(raw)
-    if executor is None or executor[0] != "omp":
-        return
-    resolve_runner_model(stack, raw)
+    model_id = str(resolved.model_id or "").strip()
+    if not model_id and (executor := stack.runner_executor(raw)) is not None:
+        cli, _, rule = executor
+        if _omp_slot_requires_model(cli, rule, slot):
+            warning = str(getattr(resolved, "warning", "") or "").strip()
+            raise ValueError(warning or f"No model available for OMP slot '{slot}'")
+    return explicit_model.strip() if explicit else model_id
 
 
 def _interactive_runner_command(runner: str, prompt: str, batch_dir: Path, work_dir: str) -> list[str]:
@@ -1799,6 +1812,7 @@ def _interactive_runner_command(runner: str, prompt: str, batch_dir: Path, work_
     binary = str(meta["bin"] or cli)
     prefix, explicit, model = runner.partition(":")
     slot = model_stack.canonical_slot(prefix)
+    requires_omp_model = _omp_slot_requires_model(cli, rule, slot)
     unified = cli == "cursor-agent" and cursor_agent_is_unified(binary)
     if not explicit:
         pinned = bool(slot_pin_model(stack, slot))
@@ -1809,7 +1823,7 @@ def _interactive_runner_command(runner: str, prompt: str, batch_dir: Path, work_
             resolved_model = resolve_runner_model(
                 stack, slot, unified_cursor=unified if cli == "cursor-agent" else None,
             )
-            if governed:
+            if governed or requires_omp_model:
                 model = resolved_model
         elif cli == "cursor-agent":
             model = resolve_cursor_model(slot, unified=unified)
@@ -1826,6 +1840,13 @@ def _interactive_runner_command(runner: str, prompt: str, batch_dir: Path, work_
                 raise ValueError(reason)
         if reason := runner_model_block_reason(stack, cli, model):
             raise ValueError(reason)
+    model_flag = meta["model_flag"]
+    if requires_omp_model:
+        model = model.strip()
+        if not model:
+            raise ValueError(f"No model available for OMP slot '{slot}'")
+        if not isinstance(model_flag, str) or not model_flag.strip():
+            raise ValueError(f"OMP slot '{slot}' requires a model flag")
     add_dir = ["--add-dir", str(batch_dir)] if meta["supports_add_dir"] else []
     prompt_args = [prompt]
     if cli == "cursor-agent":
@@ -1866,7 +1887,6 @@ def _interactive_runner_command(runner: str, prompt: str, batch_dir: Path, work_
     effort_args = manifest_effort_args(
         cli, model, [*options, *extra_args], custom_models=meta.get("custom_models"), config=config,
     )
-    model_flag = meta["model_flag"]
     model_args = [model_flag, model] if model_flag and model else []
     return [binary, *options, *effort_args, *extra_args, *model_args, *prompt_args]
 
@@ -1913,7 +1933,6 @@ def launch_hc_worker(
             mock_py.write_text(MOCK_WORKER_SOURCE, encoding="utf-8")
         runner_cmd = [sys.executable, "-u", str(mock_py), job_info["prompt_file"], str(ready_file)]
     else:
-        _reject_unavailable_runner(runner)
         runner_cmd = _interactive_runner_command(runner, combined_prompt, batch_dir, wt_dir)
 
     cmd = [
@@ -3150,6 +3169,7 @@ def _failover_quota_exhausted_worker(
         ok=False,
         outcome="QUOTA_EXHAUSTED",
         duration_secs=duration_secs,
+        scope_id=batch_id,
     )
     print(
         f"[hflow] [{ts_label}] 额度耗尽自动补位: worker '{wname}' ({old_runner}) -> ({new_runner})",
@@ -3346,6 +3366,7 @@ def wait_batch(
                     ok=outcome in ("READY", "OK"),
                     outcome=outcome,
                     duration_secs=max(0.0, now - start_ts),
+                    scope_id=batch_id,
                 )
 
             if wait_any and outcomes:

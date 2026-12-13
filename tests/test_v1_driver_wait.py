@@ -6,17 +6,20 @@ import ast
 import concurrent.futures
 import json
 import os
+import sqlite3
 import subprocess
 import tempfile
 import threading
 import time
 import unittest
-from contextlib import redirect_stderr
+from contextlib import closing, redirect_stderr
+from dataclasses import replace
 from io import StringIO
 from pathlib import Path
 from unittest.mock import MagicMock, patch
 
 from hflow import v1_driver
+from hflow.ledger import Ledger
 
 
 class FakeClock:
@@ -356,6 +359,56 @@ class V1DriverWaitTests(unittest.TestCase):
             cmd = v1_driver._interactive_runner_command("omp", "go", Path(td), td)
             self.assertEqual(cmd[0], "omp")
             self.assertIn("--auto-approve", cmd)
+
+    def test_custom_omp_slot_rejects_empty_fallback_before_launch(self) -> None:
+        from hflow import model_stack as ms
+
+        slot = "omp-custom"
+        denied = ms.parse_model_attributes("omp", "gateway-a/gpt-fixture", provider="gateway-a")
+        cases = (({"deny_providers": ["gateway-a"]}, [denied]), ({}, []))
+        for policy, models in cases:
+            with self.subTest(policy=policy), tempfile.TemporaryDirectory() as td:
+                stack = ms.ModelStack(
+                    config={"model_stack": {"slots": {slot: {"cli": "omp", **policy}}}},
+                    catalog=ms.CatalogSnapshot(clis={"omp": ms.CliCatalogEntry(
+                        binary="omp", ok=True, models=models,
+                    )}),
+                    env={},
+                )
+                resolved = stack.resolve_slot(slot)
+                self.assertEqual(resolved.model_id, "")
+                with patch.object(ms, "ModelStack", return_value=stack), self.assertRaises(ValueError):
+                    v1_driver._interactive_runner_command(slot, "go", Path(td), td)
+                # The launch defense must also catch older resolvers that did not report unavailable.
+                fallback = replace(resolved, source="fallback", warning="")
+                job = {"name": "feat", "runner": slot, "worktree": td}
+                with (
+                    patch.object(ms, "ModelStack", return_value=stack),
+                    patch.object(stack, "resolve_slot", return_value=fallback),
+                    patch.object(v1_driver, "run_cmd") as run_cmd,
+                ):
+                    with self.assertRaises(ValueError):
+                        v1_driver.resolve_runner_model(stack, slot)
+                    with self.assertRaises(ValueError):
+                        v1_driver._interactive_runner_command(slot, "go", Path(td), td)
+                    with self.assertRaises(ValueError):
+                        v1_driver.launch_hc_worker(
+                            job, "q1", Path(td), "go", Path(td) / "ready", "shared",
+                            inject_multi_agent=False,
+                        )
+                    run_cmd.assert_not_called()
+
+    def test_custom_omp_slot_requires_model_flag(self) -> None:
+        with tempfile.TemporaryDirectory() as td, patch.dict(os.environ, {"HFLOW_HOME": td}):
+            config = {
+                "executors": {"omp": {"model_flag": ""}},
+                "model_stack": {"slots": {"omp-custom": {
+                    "cli": "omp", "fallback_model": "gateway-a/gpt-fixture",
+                }}},
+            }
+            (Path(td) / "config.json").write_text(json.dumps(config), encoding="utf-8")
+            with self.assertRaisesRegex(ValueError, "requires a model flag"):
+                v1_driver._interactive_runner_command("omp-custom", "go", Path(td), td)
 
     def test_unified_cursor_interactive_reasoning_effort_follows_binary_help(self) -> None:
         cases = (
@@ -1034,7 +1087,7 @@ class V1DriverWaitTests(unittest.TestCase):
                 _, state = v1_driver.load_state(str(repo), "q1")
                 self.assertEqual(state["workers"][0]["failover_count"], 1)
 
-    def _write_quota_batch(self, root: Path) -> tuple[Path, str, str]:
+    def _write_quota_batch(self, root: Path, *, runner: str = "cursor-mid") -> tuple[Path, str, str]:
         repo = root / "repo"
         repo.mkdir()
         prompt = root / "prompt.md"
@@ -1043,7 +1096,7 @@ class V1DriverWaitTests(unittest.TestCase):
         worktree = str(repo / "wt-feat")
         worker = {
             "name": "feat",
-            "runner": "cursor-mid",
+            "runner": runner,
             "tid": "t-old",
             "hc_name": "hf-feat",
             "prompt_file": str(prompt),
@@ -1075,6 +1128,62 @@ class V1DriverWaitTests(unittest.TestCase):
         if outcomes and all(value in ("READY", "OK") for value in outcomes.values()):
             return 0
         return 1
+
+    def test_wait_batch_records_omp_slot_telemetry_for_completion_and_failover(self) -> None:
+        runner = "omp-custom"
+        model = "gateway-a/gpt-fixture"
+        for outcome in ("READY", "ERROR", "QUOTA_EXHAUSTED"):
+            with self.subTest(outcome=outcome), tempfile.TemporaryDirectory() as td, patch.dict(
+                os.environ, {"HOME": td, "HFLOW_HOME": td},
+            ):
+                root = Path(td)
+                (root / "config.json").write_text(json.dumps({
+                    "executors": {"omp": {"bin": "/opt/bin/omp"}},
+                    "model_stack": {"slots": {runner: {
+                        "cli": "omp", "policy": "track_latest", "fallback_model": model,
+                    }}},
+                }), encoding="utf-8")
+                repo, _, _ = self._write_quota_batch(root, runner=runner)
+                self.assertEqual(v1_driver.runner_bin(runner), "/opt/bin/omp")
+                failover = outcome == "QUOTA_EXHAUSTED"
+                outcomes = [(outcome, {"turn": 1})]
+                if failover:
+                    outcomes = [
+                        (outcome, {"quota_error": "Usage limit reached"}),
+                        ("READY", {"turn": 1}),
+                    ]
+
+                ledger = Ledger(db_path=root / "ledger.db", runs_root=root / "runs")
+                with (
+                    patch.object(v1_driver, "wait_single_worker", side_effect=outcomes),
+                    patch.object(v1_driver, "select_v1_failover_runner", return_value="codex") as select,
+                    patch.object(v1_driver, "launch_hc_worker", return_value={
+                        "tid": "t-codex", "hc_name": "hf-codex", "pre_turn": 0,
+                    }),
+                    patch.object(v1_driver, "close_worker_window_and_terminal", return_value=True),
+                    patch.object(v1_driver, "place_worker_windows"),
+                    patch.object(v1_driver, "scoped_dirty_count", return_value=0),
+                    patch.object(v1_driver, "print_review_report", side_effect=self._review_rc),
+                    patch.object(v1_driver, "_v1_existing_ledger", return_value=ledger),
+                    patch.object(v1_driver, "_record_quota_runtime_failure"),
+                    patch.object(ledger, "record_runner_telemetry", wraps=ledger.record_runner_telemetry) as record,
+                    redirect_stderr(StringIO()),
+                ):
+                    rc = v1_driver.wait_batch(str(repo), "q1", timeout=30, heartbeat_sec=0)
+
+                self.assertEqual(rc, int(outcome == "ERROR"))
+                self.assertEqual(select.call_count, int(failover))
+                self.assertEqual(record.call_args_list[0].kwargs["cli"], "omp")
+                with closing(sqlite3.connect(ledger.db_path)) as db:
+                    rows = db.execute(
+                        """SELECT runner_id, cli, model_id, policy, dialect, scope_id, ok, failure_domain
+                           FROM runner_telemetry ORDER BY id""",
+                    ).fetchall()
+                self.assertEqual([row[0] for row in rows], [runner, "codex"] if failover else [runner])
+                self.assertEqual(rows[0], (
+                    runner, "omp", model, "track_latest", "omp", "q1",
+                    int(outcome == "READY"), "" if outcome == "READY" else outcome.lower(),
+                ))
 
     def test_wait_batch_replaces_quota_exhausted_worker(self) -> None:
         with tempfile.TemporaryDirectory() as td:

@@ -8,6 +8,7 @@ from contextlib import ExitStack, closing, contextmanager
 from dataclasses import dataclass
 from datetime import datetime, timezone
 import fcntl
+from functools import partial
 import hashlib
 import json
 import os
@@ -49,8 +50,12 @@ _SIGNAL_KINDS = {
 @dataclass
 class _Check:
     work: Callable[[], dict[str, Any]]
+    cli: str
+    scope_id: str
     run_id: str = ""
-    scope_id: str = ""
+    attempt_id: str = ""
+    slot: str = ""
+    observations: Sequence[Any] = ()
     handoff_token: str = ""
     completed: bool = False
 
@@ -268,10 +273,10 @@ def _claude_entries(home: Path, session: Path) -> list[dict[str, Any]]:
     return _catalog_entries([row for row in rows if row is not None and row != ""])
 
 
-def _ensure_directory(directory: Path) -> None:
+def _ensure_directory(directory: Path, *, create_home: bool = True) -> None:
     if directory.is_symlink():
         raise OSError("adapt directory is a symlink")
-    directory.mkdir(mode=0o700, parents=True, exist_ok=True)
+    directory.mkdir(mode=0o700, parents=create_home, exist_ok=True)
 
 
 def _file_stamp(path: Path) -> tuple[int, int, int, int, int] | None:
@@ -375,9 +380,9 @@ def _locked_file(path: Path) -> Iterator[None]:
 
 
 @contextmanager
-def _locked_adapt(directory: Path, *, create: bool = True) -> Iterator[None]:
+def _locked_adapt(directory: Path, *, create: bool = True, create_home: bool = True) -> Iterator[None]:
     if create:
-        _ensure_directory(directory)
+        _ensure_directory(directory, create_home=create_home)
     elif directory.is_symlink():
         raise OSError("adapt directory is a symlink")
     with _locked_file(directory / ".lock"):
@@ -501,14 +506,18 @@ def _snapshot_changes(
 _MODEL_FIELDS = ("requested_model", "client_reported_model", "provider_reported_model")
 
 
+def _observation_object(observation: Any) -> Mapping[str, Any]:
+    if not isinstance(observation, Mapping) and callable(getattr(observation, "to_dict", None)):
+        observation = observation.to_dict()
+    return _object(observation)
+
+
 def _observation_rows(observations: Sequence[Any]) -> Iterator[Mapping[str, Any]]:
     # Pair separate init/assistant envelopes without pairing different attempts or model changes.
     routes: dict[tuple[str, ...], tuple[dict[str, Any], set[str]]] = {}
     groups: list[tuple[dict[str, Any], set[str]]] = []
     for observation in observations:
-        if not isinstance(observation, Mapping) and callable(getattr(observation, "to_dict", None)):
-            observation = observation.to_dict()
-        row = _object(observation)
+        row = _observation_object(observation)
         if row.get("signal_kind") != "model_served":
             yield row
             continue
@@ -602,18 +611,21 @@ def _stale_snapshot(snapshot: Mapping[str, Any], previous: Mapping[str, Any]) ->
     return type(old_sample) is int and type(new_sample) is int and old_sample > new_sample
 
 
-def _clear_handoff(directory: Path, scope: str, token: str) -> None:
-    if not token:
+def _clear_handoffs(directory: Path, tokens: Mapping[str, str]) -> None:
+    if not tokens:
         return
     path = directory / "pending.json"
     with _locked_file(directory / ".pending.lock"):
         pending = _load_object(path)
-        if _object(pending.get(scope)).get("token") == token:
-            pending.pop(scope)
-            if pending:
-                _write_adapt_json(path, pending)
-            else:
-                path.unlink(missing_ok=True)
+        consumed = [key for key, token in tokens.items() if _object(pending.get(key)).get("token") == token]
+        if not consumed:
+            return
+        for key in consumed:
+            pending.pop(key)
+        if pending:
+            _write_adapt_json(path, pending)
+        else:
+            path.unlink(missing_ok=True)
 
 
 def run_post_task_check(
@@ -625,11 +637,13 @@ def run_post_task_check(
     observations: Sequence[Any] = (),
     hflow_home: Path | None = None,
     env: Mapping[str, str] | None = None,
+    _create_home: bool = True,
 ) -> dict[str, Any]:
     directory = _adapt_location(hflow_home, env)
     src_env = {**(os.environ if env is None else env), "HFLOW_HOME": str(directory.parent)}
     path = directory / "fingerprints.json"
     events_path = directory / "events.jsonl"
+    handoff_path = directory / "pending.json"
 
     observations_by_signature = _observed_drift(observations, slot)
     strong = {key: row for key, row in observations_by_signature.items() if row["status"] != "ephemeral_clue"}
@@ -646,12 +660,15 @@ def run_post_task_check(
             "status": snapshot["status"], "fingerprint": snapshot["fingerprint"], "changed": False, "events": [],
             "stale_skipped": False, "ephemeral_clues": ephemeral,
         }
-        if not confirmed and not strong and not path.is_file():
+        if not confirmed and not strong and not path.is_file() and not handoff_path.is_file():
             return result
         if not existing:
-            lock.enter_context(_locked_adapt(directory))
-        handoff = _object(_load_object(directory / "pending.json").get(scope))
-        resumed_run_id = _redact(handoff.get("run_id")) if handoff else ""
+            lock.enter_context(_locked_adapt(directory, create_home=_create_home))
+        # Legacy files keyed a single run handoff by cache scope. New entries use a token per check.
+        handoffs = {
+            key: row for key, value in _load_object(handoff_path).items()
+            if (row := _object(value)) and (row.get("scope_id") or key) == scope
+        }
 
         store = _load_object(path)
         # Replay a durable event batch if a prior check stopped between the two files.
@@ -670,15 +687,13 @@ def run_post_task_check(
         previous = _object(snapshots.get(scope))
         previous_clues = seen.get(scope)
         clues = {item for item in previous_clues if isinstance(item, str)} if isinstance(previous_clues, list) else set()
-        events = [row for key, row in strong.items() if key not in clues]
-        if events:
-            seen[scope] = sorted(clues | strong.keys())
         stale = confirmed and _stale_snapshot(snapshot, previous)
         result["stale_skipped"] = stale
         model_events: list[dict[str, Any]] = []
+        handoff = next(iter(handoffs.values()), {})
         if confirmed and not stale:
-            if not run_id:
-                result["run_id"] = resumed_run_id
+            if not run_id and handoff:
+                result["run_id"] = _text(handoff.get("run_id"))
             current, missing, model_events = _snapshot_changes(snapshot, previous, _object(pending.get(scope)))
             current.update({key: snapshot[key] for key in ("sampled_at_ns", "source_mtime_ns") if key in snapshot})
             snapshots[scope] = current
@@ -688,13 +703,24 @@ def run_post_task_check(
                 pending.pop(scope, None)
             result["changed"] = current["fingerprint"] != previous.get("fingerprint") or bool(model_events)
         common = {
-            "cli": _redact(canonical_cli_name(cli)), "slot": _redact(slot), "run_id": _redact(result["run_id"]),
+            "cli": _redact(canonical_cli_name(cli)), "slot": _redact(slot), "run_id": _redact(run_id),
             "attempt_id": _redact(attempt_id), "scope_id": scope, "created_at": utc_now_iso(),
         }
-        model_context = {**common, "run_id": resumed_run_id, "slot": "", "attempt_id": ""} if resumed_run_id else common
+        context_keys = ("run_id", "attempt_id", "slot")
+        model_context = {**common, **{key: _text(handoff.get(key)) for key in context_keys}} if handoff else common
         result["events"] = [
             {**model_context, **event, "event_id": uuid.uuid4().hex} for event in model_events
-        ] + [{**common, **event, "event_id": uuid.uuid4().hex} for event in events]
+        ]
+        # Replay each check's observations with its own metadata and one shared cache sample.
+        batches = [*handoffs.values(), {**common, "observations": strong}]
+        for batch in batches:
+            context = {**common, **{key: _text(batch.get(key)) for key in context_keys}}
+            for signature, event in _object(batch.get("observations")).items():
+                if signature not in clues and _object(event):
+                    clues.add(signature)
+                    result["events"].append({**context, **event, "event_id": uuid.uuid4().hex})
+        if len(result["events"]) > len(model_events):
+            seen[scope] = sorted(clues)
 
         state = {"snapshots": snapshots, "pending_removals": pending, "observations": seen}
         if result["events"]:
@@ -702,8 +728,12 @@ def run_post_task_check(
             _append_events(events_path, result["events"], recover=False)
         if result["events"] or (confirmed and not stale and state != store):
             _write_adapt_json(path, state)
-        if confirmed and not stale:
-            _clear_handoff(directory, scope, _text(handoff.get("token")))
+        _clear_handoffs(directory, {
+            key: token for key, row in handoffs.items()
+            if (token := _text(row.get("token"))) and ((confirmed and not stale) or row.get("observations"))
+        })
+        if strong:
+            result["observations_processed"] = True
     return result
 
 
@@ -721,23 +751,24 @@ def _run_scheduled_checks(key: tuple[str, str]) -> None:
 
         with _INFLIGHT_CHANGED:
             check.completed = (
-                outcome.get("status") == "confirmed"
-                and outcome.get("scope_id") == check.scope_id
-                and not outcome.get("stale_skipped")
+                outcome.get("scope_id") == check.scope_id
+                and (outcome.get("observations_processed") or (
+                    outcome.get("status") == "confirmed" and not outcome.get("stale_skipped")
+                ))
             )
-            queue.pop(job_id)
-            last = not queue
-            if last:
-                _INFLIGHT.pop(key)
             token = check.handoff_token
-            _INFLIGHT_CHANGED.notify_all()
         if token and check.completed:
             try:
-                _clear_handoff(Path(key[0]), check.scope_id, token)
+                _clear_handoffs(Path(key[0]), {token: token})
             except OSError:
                 pass
-        if last:
-            return
+        with _INFLIGHT_CHANGED:
+            queue.pop(job_id)
+            if not queue:
+                _INFLIGHT.pop(key)
+            _INFLIGHT_CHANGED.notify_all()
+            if not queue:
+                return
 
 
 def _schedule(key: tuple[str, str], job_id: tuple[str, ...], check: _Check) -> bool:
@@ -759,30 +790,43 @@ def _schedule(key: tuple[str, str], job_id: tuple[str, ...], check: _Check) -> b
 
 
 def flush_pending_checks(timeout_secs: float = 0.25) -> None:
-    """Wait briefly for checks and hand off unfinished run checks to the next sample."""
+    """Wait briefly for checks and hand off unfinished task and run checks."""
     deadline = time.monotonic() + max(0.0, timeout_secs)
-    by_directory: dict[str, dict[str, tuple[str, _Check]]] = defaultdict(dict)
+    by_directory: dict[str, list[_Check]] = defaultdict(list)
     with _INFLIGHT_CHANGED:
         while _INFLIGHT and (remaining := deadline - time.monotonic()) > 0:
             _INFLIGHT_CHANGED.wait(remaining)
-        for (location, cli), queue in _INFLIGHT.items():
+        for (location, _), queue in _INFLIGHT.items():
             for check in queue.values():
-                if check.run_id:
+                if not check.completed and (check.run_id or check.observations):
                     check.handoff_token = check.handoff_token or uuid.uuid4().hex
-                    by_directory[location][check.scope_id] = (cli, check)
+                    by_directory[location].append(check)
 
     for location, checks in by_directory.items():
         directory = Path(location)
-        if directory.is_symlink() or not directory.is_dir():
+        if not directory.parent.is_dir():
             continue
-        rows = {
-            scope: {"cli": cli, "run_id": _redact(check.run_id), "token": check.handoff_token}
-            for scope, (cli, check) in checks.items()
-        }
+        rows = []
+        for check in checks:
+            # Persist the same redacted drift projection used by the live sampler.
+            observations = {
+                key: row for key, row in _observed_drift(check.observations, check.slot).items()
+                if row["status"] != "ephemeral_clue"
+            }
+            if check.run_id or observations:
+                rows.append((check, {
+                    "token": check.handoff_token, "scope_id": check.scope_id, "cli": _redact(check.cli),
+                    "run_id": _redact(check.run_id), "attempt_id": _redact(check.attempt_id),
+                    "slot": _redact(check.slot), "observations": observations,
+                }))
+        if not any(not check.completed for check, _ in rows):
+            continue
         try:
+            # Never recreate a home that has been removed during shutdown.
+            _ensure_directory(directory, create_home=False)
             # The sampler can be holding .lock when a process times out.
             with _locked_file(directory / ".pending.lock"):
-                unfinished = {scope: row for scope, row in rows.items() if not checks[scope][1].completed}
+                unfinished = {check.handoff_token: row for check, row in rows if not check.completed}
                 if unfinished:
                     path = directory / "pending.json"
                     _write_adapt_json(path, {**_load_object(path), **unfinished})
@@ -805,31 +849,34 @@ def schedule_post_task_check(
     runner_fn: Callable[..., dict[str, Any]] | None = None,
 ) -> bool:
     """Queue a deduplicated task check on the adapt directory's CLI worker."""
-    runner = runner_fn or run_post_task_check
+    runner = runner_fn or partial(run_post_task_check, _create_home=False)
     captured = tuple(observations)
     captured_env = dict(os.environ if env is None else env)
     location = os.path.abspath(_adapt_location(hflow_home, captured_env))
     resolved_home = Path(location).parent
     name = canonical_cli_name(cli)
-    scopes = {
-        value for observation in captured
-        if (value := _text(
-            observation.get("scope_id") if isinstance(observation, Mapping)
-            else getattr(observation, "scope_id", "")
-        ))
-    }
-    if len(scopes) == 1:
+    scope = _cache_scope(name, captured_env)
+    rows = tuple(_observation_object(observation) for observation in captured)
+    scopes = {value for row in rows if (value := _text(row.get("scope_id")))}
+    observed_attempts = {value for row in rows if (value := _text(row.get("attempt_id")))}
+    if not attempt_id and len(observed_attempts) == 1:
+        attempt_id = observed_attempts.pop()
+    # Different attempts can share an observation scope but carry distinct evidence.
+    if attempt_id and captured:
+        job_id = ("task", "attempt", scope, run_id, attempt_id)
+    elif len(scopes) == 1:
         job_id = ("task", "scope", scopes.pop())
     elif attempt_id:
         job_id = ("task", "attempt", attempt_id)
     else:
-        job_id = ("task", "slot", run_id, slot, _cache_scope(name, captured_env))
+        job_id = ("task", "slot", run_id, slot, scope)
 
     def work() -> dict[str, Any]:
         return runner(cli, slot=slot, attempt_id=attempt_id, run_id=run_id, observations=captured,
                       hflow_home=resolved_home, env=captured_env)
 
-    return _schedule((location, name), job_id, _Check(work))
+    check = _Check(work, name, scope, run_id=run_id, attempt_id=attempt_id, slot=slot, observations=captured)
+    return _schedule((location, name), job_id, check)
 
 
 def schedule_post_run_check(
@@ -847,7 +894,7 @@ def schedule_post_run_check(
     captured_env = dict(os.environ if env is None else env)
     location = os.path.abspath(_adapt_location(hflow_home, captured_env))
     resolved_home = Path(location).parent
-    runner = runner_fn or run_post_task_check
+    runner = runner_fn or partial(run_post_task_check, _create_home=False)
 
     def work(cli: str) -> dict[str, Any]:
         return runner(cli, run_id=run_id, hflow_home=resolved_home, env=captured_env)
@@ -855,7 +902,7 @@ def schedule_post_run_check(
     queued = False
     for cli in targets:
         scope = _cache_scope(cli, captured_env)
-        check = _Check(lambda cli=cli: work(cli), run_id=run_id, scope_id=scope)
+        check = _Check(lambda cli=cli: work(cli), cli, scope, run_id=run_id)
         if _schedule((location, cli), ("run", run_id, scope), check):
             queued = True
     return queued

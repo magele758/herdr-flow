@@ -30,7 +30,6 @@ class FakeLedger:
 class ResourceTestCase(unittest.TestCase):
     def setUp(self):
         self.ledger = FakeLedger()
-        self.resources = ResourceManager(self.ledger)
         # Reset detection independently of local CLI installs, inheriting the
         # true resolver and tier mappings for both compatibility modes.
         unified_patch = patch.object(v1_driver, "cursor_agent_is_unified", return_value=False)
@@ -38,12 +37,29 @@ class ResourceTestCase(unittest.TestCase):
         self.addCleanup(unified_patch.stop)
         temp_home = tempfile.TemporaryDirectory()
         self.addCleanup(temp_home.cleanup)
-        env_patch = patch.dict(os.environ, {"HFLOW_HOME": temp_home.name})
+        env_patch = patch.dict(os.environ, {
+            "HFLOW_HOME": temp_home.name,
+            "HOME": temp_home.name,
+        })
         env_patch.start()
         self.addCleanup(env_patch.stop)
-        os.environ.pop("HFLOW_AGY_MODEL", None)
-        os.environ.pop("HFLOW_CURSOR_MODELS_JSON", None)
-        os.environ.pop("HFLOW_CURSOR_UNIFIED_MODELS_JSON", None)
+        for key in (
+            "HFLOW_AGY_MODEL",
+            "HFLOW_CURSOR_MODELS_JSON",
+            "HFLOW_CURSOR_UNIFIED_MODELS_JSON",
+            "CLAUDE_CONFIG_DIR",
+            "ANTHROPIC_MODEL",
+            "ANTHROPIC_BASE_URL",
+            "ANTHROPIC_DEFAULT_OPUS_MODEL",
+            "ANTHROPIC_DEFAULT_SONNET_MODEL",
+            "ANTHROPIC_DEFAULT_HAIKU_MODEL",
+            "ANTHROPIC_DEFAULT_FABLE_MODEL",
+            "ANTHROPIC_REASONING_MODEL",
+            "ANTHROPIC_SMALL_FAST_MODEL",
+            "CLAUDE_CODE_SUBAGENT_MODEL",
+        ):
+            os.environ.pop(key, None)
+        self.resources = ResourceManager(self.ledger)
 
     def seed_healthy(self, *runner_ids):
         for runner_id in runner_ids:
@@ -109,6 +125,19 @@ class RunnerProfilesAndCommandsTests(ResourceTestCase):
                 self.assertIsNotNone(profile)
                 self.assertEqual(profile.model_id, "sonnet")
                 self.assertEqual(profile.model_family, family)
+
+    def test_cold_start_claude_alias_uses_isolated_proxy_settings(self):
+        home = Path(os.environ["HOME"])
+        claude_dir = home / ".claude"
+        claude_dir.mkdir()
+        (claude_dir / "settings.json").write_text(json.dumps({"env": {
+            "ANTHROPIC_BASE_URL": "https://proxy.example",
+            "ANTHROPIC_DEFAULT_SONNET_MODEL": "glm-5",
+        }}), encoding="utf-8")
+        profile = self.resources._profile("claude:sonnet")
+        self.assertIsNotNone(profile)
+        self.assertEqual(profile.model_id, "sonnet")
+        self.assertEqual(profile.model_family, "glm")
 
     def test_agy_uses_own_cli_and_model_override(self):
         prompt = "Summarize this source"

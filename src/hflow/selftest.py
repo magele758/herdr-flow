@@ -1300,12 +1300,126 @@ def _expected_headless_flags(binary: str, *, unified_cursor: bool) -> set[str]:
 
 
 @contextmanager
-def _l2_shadow_probe_env(binary: str, sandbox_mode: str) -> Iterator[dict[str, str] | None]:
+def _l2_shadow_probe_env(binary: str, sandbox_mode: str) -> Iterator[tuple[dict[str, str] | None, Path | None]]:
     if _normalize_sandbox_mode(sandbox_mode) != "shadow":
-        yield None
+        yield None, None
         return
     with tempfile.TemporaryDirectory(prefix=f"hflow-l2-{binary}-") as probe_dir:
-        yield shadow_sandbox.build_shadow_env(binary, Path(probe_dir))
+        probe_path = Path(probe_dir)
+        yield shadow_sandbox.build_shadow_env(binary, probe_path), probe_path
+
+
+def _is_real_subprocess_runner(run_cmd: Callable[..., subprocess.CompletedProcess[Any]]) -> bool:
+    return run_cmd is subprocess.run
+
+
+def _l2_kernel_write_guard_active(
+    run_cmd: Callable[..., subprocess.CompletedProcess[Any]],
+    sandbox_mode: str,
+) -> bool:
+    return (
+        _normalize_sandbox_mode(sandbox_mode) == "shadow"
+        and _is_real_subprocess_runner(run_cmd)
+        and shadow_sandbox.is_sandbox_exec_available()
+    )
+
+
+def _snapshot_all_host_cli_homes() -> dict[str, Any]:
+    snap = getattr(shadow_sandbox, "snapshot_all_host_cli_homes_meta", None)
+    if callable(snap):
+        result = snap()
+    else:
+        result = shadow_sandbox.snapshot_host_cli_home_meta(None)
+    return result if isinstance(result, dict) else {}
+
+
+def _compare_host_cli_homes(before: dict[str, Any], after: dict[str, Any]) -> dict[str, Any]:
+    compare_fn = getattr(shadow_sandbox, "compare_host_cli_home_meta", None)
+    if callable(compare_fn):
+        result = compare_fn(before, after)
+        if isinstance(result, dict):
+            truncated = bool(result.get("truncated"))
+            host_untouched = bool(result.get("host_untouched")) and not truncated
+            verified = bool(result.get("verified")) and not truncated
+            return {
+                "host_untouched": host_untouched,
+                "verified": verified,
+                "truncated": truncated,
+            }
+    truncated_fn = getattr(shadow_sandbox, "_snapshot_truncated", None)
+    if callable(truncated_fn):
+        truncated = bool(truncated_fn(before) or truncated_fn(after))
+    else:
+        truncated = bool((before or {}).get("truncated") or (after or {}).get("truncated"))
+        for snap in (before, after):
+            homes = (snap or {}).get("homes")
+            if isinstance(homes, dict) and any(
+                isinstance(item, dict) and item.get("truncated") for item in homes.values()
+            ):
+                truncated = True
+    untouched = False
+    untouched_fn = getattr(shadow_sandbox, "host_cli_home_untouched", None)
+    if callable(untouched_fn) and not truncated:
+        try:
+            untouched = bool(untouched_fn(before, after))
+        except Exception:
+            untouched = False
+    return {
+        "host_untouched": bool(untouched) and not truncated,
+        "verified": bool(untouched) and not truncated,
+        "truncated": truncated,
+    }
+
+
+def _host_cli_home_change_reason(before: dict[str, Any], after: dict[str, Any]) -> str:
+    comparison = _compare_host_cli_homes(before, after)
+    if comparison.get("truncated"):
+        return "host_cli_home_truncated"
+    if not comparison.get("host_untouched"):
+        return "host_cli_home_mutated"
+    return ""
+
+
+def _cli_name_from_cmd(cmd: Sequence[str] | None) -> str:
+    if not cmd:
+        return "cli"
+    name = Path(str(cmd[0])).name
+    if name.endswith(".exe"):
+        name = name[:-4]
+    return name or "cli"
+
+
+def _wrap_shadow_discovery_run_cmd(
+    run_cmd: Callable[..., subprocess.CompletedProcess[Any]],
+    sandbox_mode: str,
+    *,
+    kernel_enforced: bool = False,
+) -> Callable[..., subprocess.CompletedProcess[Any]]:
+    if _normalize_sandbox_mode(sandbox_mode) != "shadow":
+        def _passthrough(cmd: Sequence[str], **kwargs: Any) -> subprocess.CompletedProcess[Any]:
+            kwargs.setdefault("stdin", subprocess.DEVNULL)
+            return run_cmd(cmd, **kwargs)
+
+        return _passthrough
+
+    def _wrapped(cmd: Sequence[str], **kwargs: Any) -> subprocess.CompletedProcess[Any]:
+        kwargs.setdefault("stdin", subprocess.DEVNULL)
+        binary = _cli_name_from_cmd(cmd)
+        with tempfile.TemporaryDirectory(prefix=f"hflow-l2-disc-{binary}-") as probe_dir:
+            probe_path = Path(probe_dir)
+            base_env = kwargs.get("env")
+            if kernel_enforced:
+                kwargs["env"] = shadow_sandbox.build_shadow_discovery_env(
+                    binary, probe_path, base_env=base_env
+                )
+                wrapped_cmd, used, _ = shadow_sandbox.wrap_sandbox_exec_cmd(
+                    cmd, probe_path, allow_network=True
+                )
+                return run_cmd(wrapped_cmd if used else cmd, **kwargs)
+            kwargs["env"] = shadow_sandbox.build_shadow_env(binary, probe_path, base_env=base_env)
+            return run_cmd(cmd, **kwargs)
+
+    return _wrapped
 
 
 def _probe_single_cli(
@@ -1351,7 +1465,8 @@ def _probe_single_cli(
             meta,
         )
 
-    with _l2_shadow_probe_env(binary, sandbox_mode) as probe_env:
+    kernel_enforced = _l2_kernel_write_guard_active(run_cmd, sandbox_mode)
+    with _l2_shadow_probe_env(binary, sandbox_mode) as (probe_env, probe_root):
         return _probe_single_cli_installed(
             binary,
             bin_path,
@@ -1360,6 +1475,8 @@ def _probe_single_cli(
             started=started,
             meta=meta,
             probe_env=probe_env,
+            probe_root=probe_root,
+            kernel_enforced=kernel_enforced,
         )
 
 
@@ -1372,11 +1489,73 @@ def _probe_single_cli_installed(
     started: float,
     meta: dict[str, Any],
     probe_env: dict[str, str] | None,
+    probe_root: Path | None = None,
+    kernel_enforced: bool = False,
+) -> tuple[CheckResult, dict[str, Any]]:
+    before_host = {} if kernel_enforced else _snapshot_all_host_cli_homes()
+    result: tuple[CheckResult, dict[str, Any]] | None = None
+    host_reason = ""
+    try:
+        result = _probe_single_cli_installed_body(
+            binary,
+            bin_path,
+            required=required,
+            run_cmd=run_cmd,
+            started=started,
+            meta=meta,
+            probe_env=probe_env,
+            probe_root=probe_root,
+            kernel_enforced=kernel_enforced,
+        )
+    finally:
+        if not kernel_enforced:
+            after_host = _snapshot_all_host_cli_homes()
+            host_reason = _host_cli_home_change_reason(before_host, after_host)
+    if host_reason:
+        meta["healthy"] = False
+        dur = int((time.monotonic() - started) * 1000)
+        label = "truncated" if host_reason == "host_cli_home_truncated" else "mutated"
+        return (
+            CheckResult(
+                id=f"l2.cli.{binary}",
+                tier="l2",
+                status="FAIL",
+                duration_ms=dur,
+                summary=f"{binary}: host CLI home {label} during version/help probe ({host_reason})",
+                detail=host_reason,
+                failure_domain=host_reason,
+                remediation="Re-run L2 probes in shadow mode and inspect host coding-CLI home directories.",
+            ),
+            meta,
+        )
+    assert result is not None
+    return result
+
+
+def _probe_single_cli_installed_body(
+    binary: str,
+    bin_path: str,
+    *,
+    required: bool,
+    run_cmd: Callable[..., subprocess.CompletedProcess[Any]],
+    started: float,
+    meta: dict[str, Any],
+    probe_env: dict[str, str] | None,
+    probe_root: Path | None = None,
+    kernel_enforced: bool = False,
 ) -> tuple[CheckResult, dict[str, Any]]:
     def _run_probe(cmd: Sequence[str], **kwargs: Any) -> subprocess.CompletedProcess[Any]:
         if probe_env is not None:
             kwargs["env"] = probe_env
-        return run_cmd(cmd, **kwargs)
+        kwargs.setdefault("stdin", subprocess.DEVNULL)
+        effective_cmd: Sequence[str] = cmd
+        if kernel_enforced and probe_root is not None:
+            wrapped_cmd, used, _ = shadow_sandbox.wrap_sandbox_exec_cmd(
+                cmd, probe_root, allow_network=False
+            )
+            if used:
+                effective_cmd = wrapped_cmd
+        return run_cmd(effective_cmd, **kwargs)
 
     manifest = _load_cli_manifest(binary)
     help_argv = list(manifest.help_argv) if manifest is not None and manifest.help_argv else ["--help"]
@@ -1798,6 +1977,29 @@ def _probe_herdr_app(
         )
 
 
+def _fail_models_catalog_if_host_changed(
+    before_host: dict[str, Any],
+    after_host: dict[str, Any],
+    started: float,
+) -> list[CheckResult] | None:
+    reason = _host_cli_home_change_reason(before_host, after_host)
+    if not reason:
+        return None
+    label = "truncated" if reason == "host_cli_home_truncated" else "mutated"
+    return [
+        CheckResult(
+            id="l2.models.catalog",
+            tier="l2",
+            status="FAIL",
+            duration_ms=int((time.monotonic() - started) * 1000),
+            summary=f"Host CLI home {label} during model discovery ({reason})",
+            detail=reason,
+            failure_domain=reason,
+            remediation="Re-run model discovery in shadow mode and inspect host coding-CLI home directories.",
+        )
+    ]
+
+
 def _probe_models_with_stack(
     cli_metas: dict[str, dict[str, Any]],
     *,
@@ -1805,6 +2007,7 @@ def _probe_models_with_stack(
     record_incidents_flag: bool,
     which_fn: Callable[[str], str | None],
     run_cmd: Callable[..., subprocess.CompletedProcess[Any]],
+    sandbox_mode: str = "shadow",
 ) -> list[CheckResult]:
     """Validate live model catalogs using model_stack when available."""
     results: list[CheckResult] = []
@@ -1825,37 +2028,47 @@ def _probe_models_with_stack(
     stack_cls = getattr(model_stack, "ModelStack", None)
     if not callable(discover_fn) or stack_cls is None:
         return _probe_models_fallback(
-            cli_metas, ledger=ledger, record_incidents_flag=record_incidents_flag, run_cmd=run_cmd,
+            cli_metas,
+            ledger=ledger,
+            record_incidents_flag=record_incidents_flag,
+            run_cmd=run_cmd,
+            sandbox_mode=sandbox_mode,
         )
 
+    kernel_enforced = _l2_kernel_write_guard_active(run_cmd, sandbox_mode)
+    discovery_run = _wrap_shadow_discovery_run_cmd(
+        run_cmd, sandbox_mode, kernel_enforced=kernel_enforced
+    )
+    before_host = {} if kernel_enforced else _snapshot_all_host_cli_homes()
+    catalog = None
+    discover_error: Exception | None = None
     try:
-        catalog = discover_fn(clis=installed_clis, which=which_fn, run_cmd=run_cmd)
-    except TypeError:
         try:
-            catalog = discover_fn(clis=installed_clis)
+            catalog = discover_fn(clis=installed_clis, which=which_fn, run_cmd=discovery_run)
+        except TypeError:
+            try:
+                catalog = discover_fn(clis=installed_clis)
+            except Exception as exc:
+                discover_error = exc
         except Exception as exc:
-            return [
-                CheckResult(
-                    id="l2.models.catalog",
-                    tier="l2",
-                    status="WARN",
-                    duration_ms=int((time.monotonic() - started) * 1000),
-                    summary=f"model_stack live discovery failed: {exc}",
-                    detail=str(exc),
-                )
-            ]
-    except Exception as exc:
+            discover_error = exc
+    finally:
+        after_host = {} if kernel_enforced else _snapshot_all_host_cli_homes()
+    if not kernel_enforced:
+        host_fail = _fail_models_catalog_if_host_changed(before_host, after_host, started)
+        if host_fail is not None:
+            return host_fail
+    if discover_error is not None:
         return [
             CheckResult(
                 id="l2.models.catalog",
                 tier="l2",
                 status="WARN",
                 duration_ms=int((time.monotonic() - started) * 1000),
-                summary=f"model_stack live discovery failed: {exc}",
-                detail=str(exc),
+                summary=f"model_stack live discovery failed: {discover_error}",
+                detail=str(discover_error),
             )
         ]
-
     try:
         stack = stack_cls(catalog=catalog)
         resolved = stack.resolve_all()
@@ -1982,6 +2195,7 @@ def _probe_models_fallback(
     ledger: Ledger | None,
     record_incidents_flag: bool,
     run_cmd: Callable[..., subprocess.CompletedProcess[Any]],
+    sandbox_mode: str = "shadow",
 ) -> list[CheckResult]:
     """Fallback live model catalog probe when model_stack is not yet loaded."""
     cursor_meta = cli_metas.get("cursor-agent") or {}
@@ -1998,22 +2212,38 @@ def _probe_models_fallback(
 
     started = time.monotonic()
     bin_path = str(cursor_meta["path"])
+    kernel_enforced = _l2_kernel_write_guard_active(run_cmd, sandbox_mode)
+    discovery_run = _wrap_shadow_discovery_run_cmd(
+        run_cmd, sandbox_mode, kernel_enforced=kernel_enforced
+    )
+    before_host = {} if kernel_enforced else _snapshot_all_host_cli_homes()
+    proc: subprocess.CompletedProcess[Any] | None = None
+    timeout_exc: subprocess.TimeoutExpired | None = None
     try:
-        proc = run_cmd(
-            [bin_path, "--list-models"],
-            stdin=subprocess.DEVNULL,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.STDOUT,
-            text=True,
-            timeout=15,
-            check=False,
-        )
-    except subprocess.TimeoutExpired as exc:
+        try:
+            proc = discovery_run(
+                [bin_path, "--list-models"],
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.STDOUT,
+                text=True,
+                timeout=15,
+                check=False,
+            )
+        except subprocess.TimeoutExpired as exc:
+            timeout_exc = exc
+    finally:
+        after_host = {} if kernel_enforced else _snapshot_all_host_cli_homes()
+    if not kernel_enforced:
+        host_fail = _fail_models_catalog_if_host_changed(before_host, after_host, started)
+        if host_fail is not None:
+            return host_fail
+    if timeout_exc is not None:
         dur = int((time.monotonic() - started) * 1000)
         if record_incidents_flag and ledger is not None:
             record_incident(
                 ledger,
-                text=f"cursor-agent --list-models probe timeout: {exc}",
+                text=f"cursor-agent --list-models probe timeout: {timeout_exc}",
                 runner_id="cursor-mid",
                 binary="cursor-agent",
                 source="l2_probe",
@@ -2026,10 +2256,11 @@ def _probe_models_fallback(
                 status="FAIL",
                 duration_ms=dur,
                 summary="cursor-agent --list-models timed out",
-                detail=str(exc),
+                detail=str(timeout_exc),
                 failure_domain="probe_timeout",
             )
         ]
+    assert proc is not None
 
     if proc.returncode != 0:
         dur = int((time.monotonic() - started) * 1000)
@@ -2204,6 +2435,14 @@ def _json_error_value_nonempty(value: Any) -> bool:
     return True
 
 
+def _json_value_is_error(value: Any) -> bool:
+    if isinstance(value, dict):
+        return _json_object_is_error(value)
+    if isinstance(value, (list, tuple)):
+        return any(_json_value_is_error(item) for item in value)
+    return False
+
+
 def _json_object_is_error(event: dict[str, Any]) -> bool:
     if event.get("is_error") is True:
         return True
@@ -2211,13 +2450,7 @@ def _json_object_is_error(event: dict[str, Any]) -> bool:
         return True
     if _json_error_value_nonempty(event.get("error")):
         return True
-    item = event.get("item")
-    if isinstance(item, dict) and _json_object_is_error(item):
-        return True
-    result = event.get("result")
-    if isinstance(result, dict) and _json_object_is_error(result):
-        return True
-    return False
+    return any(_json_value_is_error(nested) for nested in event.values())
 
 
 def _json_stream_has_error(text: str) -> bool:
@@ -2307,6 +2540,33 @@ _ARGV_DUMP_RE = re.compile(
 )
 
 
+_SMOKE_QUOTE_PAIRS: tuple[tuple[str, str], ...] = (
+    ('"', '"'),
+    ("'", "'"),
+    ("`", "`"),
+    ("“", "”"),
+    ("‘", "’"),
+)
+_PROMPT_PREFIX_RE = re.compile(r"^reply with exactly the token:?\s*", re.IGNORECASE)
+
+
+def _strip_wrapping_quotes(text: str) -> str:
+    cleaned = (text or "").strip()
+    changed = True
+    while cleaned and changed:
+        changed = False
+        for left, right in _SMOKE_QUOTE_PAIRS:
+            if len(cleaned) >= len(left) + len(right) and cleaned.startswith(left) and cleaned.endswith(right):
+                cleaned = cleaned[len(left) : len(cleaned) - len(right)].strip()
+                changed = True
+                break
+    return cleaned
+
+
+def _normalize_smoke_echo_text(text: str) -> str:
+    return _strip_wrapping_quotes(_normalize_smoke_text(text))
+
+
 def _prompt_echo_candidates(prompt: str) -> list[str]:
     raw = (prompt or "").strip()
     if not raw:
@@ -2319,14 +2579,43 @@ def _prompt_echo_candidates(prompt: str) -> list[str]:
         if item and item not in seen:
             seen.add(item)
             out.append(item)
+        quoted = _strip_wrapping_quotes(item)
+        if quoted and quoted not in seen:
+            seen.add(quoted)
+            out.append(quoted)
     return out
 
 
 def _is_prompt_echo_line(stripped: str, prompt: str) -> bool:
-    if _PROMPT_ECHO_RE.search(stripped):
+    candidate = _strip_wrapping_quotes(stripped)
+    if _PROMPT_ECHO_RE.search(stripped) or _PROMPT_ECHO_RE.search(candidate):
+        return True
+    if _PROMPT_PREFIX_RE.match(candidate):
+        return True
+    norm = _normalize_smoke_echo_text(stripped)
+    for echo in _prompt_echo_candidates(prompt):
+        echo_norm = _normalize_smoke_echo_text(echo)
+        if stripped == echo or candidate == echo or norm == echo_norm:
+            return True
+        if stripped.startswith(echo) or candidate.startswith(echo) or echo.startswith(stripped) or echo_norm.startswith(norm):
+            return True
+    return False
+
+
+def _plain_stdout_is_prompt_echo(stdout: str, prompt: str) -> bool:
+    norm_out = _normalize_smoke_echo_text(stdout)
+    if not norm_out:
+        return False
+    if _PROMPT_ECHO_RE.fullmatch(norm_out):
+        return True
+    if _PROMPT_PREFIX_RE.match(norm_out):
+        return True
+    prompt_norm = _normalize_smoke_echo_text(prompt) if prompt else ""
+    if prompt_norm and (norm_out == prompt_norm or prompt_norm in norm_out):
         return True
     for echo in _prompt_echo_candidates(prompt):
-        if stripped == echo or stripped.startswith(echo) or echo.startswith(stripped):
+        echo_norm = _normalize_smoke_echo_text(echo)
+        if echo_norm and (norm_out == echo_norm or echo_norm in norm_out):
             return True
     return False
 
@@ -2334,6 +2623,8 @@ def _is_prompt_echo_line(stripped: str, prompt: str) -> bool:
 def _extract_plain_smoke_text(stdout: str, stderr: str = "", *, prompt: str = "") -> tuple[str, bool]:
     del stderr  # plaintext fallback must never treat stderr as assistant text
     if not (stdout or "").strip():
+        return "", False
+    if _plain_stdout_is_prompt_echo(stdout, prompt):
         return "", False
     kept: list[str] = []
     for line in (stdout or "").splitlines():
@@ -2349,6 +2640,13 @@ def _extract_plain_smoke_text(stdout: str, stderr: str = "", *, prompt: str = ""
         kept.append(stripped)
     leftover = "\n".join(kept)
     if not leftover.strip():
+        return "", False
+    if _plain_stdout_is_prompt_echo(leftover, prompt):
+        return "", False
+    leftover_norm = _normalize_smoke_echo_text(leftover)
+    prompt_norm = _normalize_smoke_echo_text(prompt) if prompt else ""
+    if prompt_norm and leftover_norm and leftover_norm in prompt_norm and _normalize_smoke_echo_text(stdout) != leftover_norm:
+        # leftover is only a fragment of the original prompt (e.g. colon-wrapped nonce)
         return "", False
     return leftover, True
 
@@ -2415,13 +2713,18 @@ def _override_cmd_model(cmd: Sequence[str], slug: str, model_flag: str = "--mode
     if not slug:
         return out
     flag = model_flag or "--model"
-    for idx, token in enumerate(out):
-        if token == flag and idx + 1 < len(out) and not out[idx + 1].startswith("-"):
+    sep = out.index("--") if "--" in out else None
+    scan_end = sep if sep is not None else len(out)
+    for idx in range(scan_end):
+        token = out[idx]
+        if token == flag and idx + 1 < scan_end and not out[idx + 1].startswith("-"):
             out[idx + 1] = slug
             return out
         if token.startswith(flag + "="):
             out[idx] = f"{flag}={slug}"
             return out
+    if sep is not None:
+        return [*out[:sep], flag, slug, *out[sep:]]
     if out:
         last = out[-1]
         return [*out[:-1], flag, slug, last]
@@ -2440,14 +2743,17 @@ def _smoke_model_policy_reason(cli: str, model_id: str) -> tuple[str, str]:
         return "", ""
     stack_cls = getattr(model_stack, "ModelStack", None)
     reason = ""
+    stack_policy_ready = False
     if callable(stack_cls):
         try:
             stack = stack_cls()
             disabled_fn = getattr(stack, "disabled_model_reason", None)
             if callable(disabled_fn):
                 reason = str(disabled_fn(cli, target) or "")
+                stack_policy_ready = True
         except Exception:
             reason = ""
+            stack_policy_ready = False
     cursor_banned = False
     canon = executor_manifest.canonical_cli_name(cli)
     banned_fn = getattr(model_stack, "is_banned_cursor_model", None)
@@ -2457,12 +2763,17 @@ def _smoke_model_policy_reason(cli: str, model_id: str) -> tuple[str, str]:
         except Exception:
             cursor_banned = False
     grok_blocked = False
-    grok_fn = getattr(model_stack, "is_disallowed_grok_model", None)
-    if canon == "grok" and callable(grok_fn):
-        try:
-            grok_blocked = bool(grok_fn(target))
-        except Exception:
-            grok_blocked = False
+    if stack_policy_ready and canon == "grok" and not reason:
+        # Catalog-backed ModelStack is authoritative for grok smoke models.
+        if not cursor_banned:
+            return "", ""
+    elif not stack_policy_ready:
+        grok_fn = getattr(model_stack, "is_disallowed_grok_model", None)
+        if canon == "grok" and callable(grok_fn):
+            try:
+                grok_blocked = bool(grok_fn(target))
+            except Exception:
+                grok_blocked = False
     if not reason and cursor_banned:
         reason = f"Cursor model '{target}' is blocked by policy (auto/composer)"
     if not reason and grok_blocked:
@@ -2612,6 +2923,7 @@ def _run_live_smoke(
         proc: subprocess.CompletedProcess[Any]
         sandbox_exec_used = False
         probe_reason = ""
+        host_change_reason = ""
         try:
             if mode == "shadow":
                 use_sandbox_exec = not custom_run_cmd
@@ -2628,6 +2940,9 @@ def _run_live_smoke(
                 host_untouched = bool(probe.host_untouched)
                 sandbox_exec_used = bool(probe.sandbox_exec_used)
                 probe_reason = str(probe.reason or "")
+                if probe_reason in {"host_cli_home_mutated", "host_cli_home_truncated"}:
+                    host_untouched = False
+                    host_change_reason = probe_reason
                 if probe.reason == "timeout":
                     raise subprocess.TimeoutExpired(cmd=cmd, timeout=30)
                 proc = subprocess.CompletedProcess(
@@ -2637,7 +2952,7 @@ def _run_live_smoke(
                     stderr=str(probe.details.get("stderr") or ""),
                 )
             else:
-                before_host = shadow_sandbox.snapshot_host_cli_home_meta(profile.binary)
+                before_host = _snapshot_all_host_cli_homes()
                 try:
                     proc = run_cmd(
                         cmd,
@@ -2650,8 +2965,13 @@ def _run_live_smoke(
                         check=False,
                     )
                 finally:
-                    after_host = shadow_sandbox.snapshot_host_cli_home_meta(profile.binary)
-                    host_untouched = shadow_sandbox.host_cli_home_untouched(before_host, after_host)
+                    after_host = _snapshot_all_host_cli_homes()
+                    comparison = _compare_host_cli_homes(before_host, after_host)
+                    host_untouched = bool(comparison.get("host_untouched")) and not bool(comparison.get("truncated"))
+                    host_change_reason = _host_cli_home_change_reason(before_host, after_host)
+                    if host_change_reason:
+                        host_untouched = False
+                        probe_reason = host_change_reason
         except subprocess.TimeoutExpired as exc:
             dur = int((time.monotonic() - started) * 1000)
             if ledger is not None:
@@ -2704,7 +3024,7 @@ def _run_live_smoke(
             and nonce_in_assistant
             and host_untouched
             and not sandbox_missing
-            and probe_reason not in {"protected_host_cli_home", "host_cli_home_mutated"}
+            and probe_reason not in {"protected_host_cli_home", "host_cli_home_mutated", "host_cli_home_truncated"}
         ):
             return _annotate_live_smoke_result(
                 CheckResult(
@@ -2719,8 +3039,15 @@ def _run_live_smoke(
                 sandbox_exec_used=sandbox_exec_used if mode == "shadow" else None,
             )
         diag = "live_smoke"
-        if not host_untouched or probe_reason == "host_cli_home_mutated":
-            diag = "host_cli_home_mutated"
+        if (
+            not host_untouched
+            or probe_reason in {"host_cli_home_mutated", "host_cli_home_truncated"}
+            or host_change_reason in {"host_cli_home_mutated", "host_cli_home_truncated"}
+        ):
+            if probe_reason == "host_cli_home_truncated" or host_change_reason == "host_cli_home_truncated":
+                diag = "host_cli_home_truncated"
+            else:
+                diag = "host_cli_home_mutated"
         elif probe_reason == "protected_host_cli_home":
             diag = "protected_host_cli_home"
         elif sandbox_missing:
@@ -2933,6 +3260,7 @@ def run_l2_probes(
                 record_incidents_flag=record_incidents,
                 which_fn=which_fn,
                 run_cmd=run_fn,
+                sandbox_mode=mode,
             )
         )
     else:
@@ -2942,6 +3270,7 @@ def run_l2_probes(
                 ledger=ledger,
                 record_incidents_flag=record_incidents,
                 run_cmd=run_fn,
+                sandbox_mode=mode,
             )
         )
 

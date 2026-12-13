@@ -446,6 +446,24 @@ class AdaptFingerprintTests(unittest.TestCase):
                 self.assertNotIn(path, persisted)
                 self.assertNotIn(token, persisted)
 
+    def test_legacy_pending_run_handoff_is_consumed_after_confirmation(self) -> None:
+        scope = adapt_hooks.collect_cli_fingerprint("codex", env=self.env)["scope_id"]
+        directory = adapt_hooks.adapt_dir(self.hflow_home)
+        directory.mkdir(parents=True)
+        pending = directory / "pending.json"
+        pending.write_text(json.dumps({
+            scope: {"cli": "codex", "run_id": "run-legacy", "token": "legacy-token"},
+        }), encoding="utf-8")
+
+        self.assertEqual(self._check_codex()["status"], "snapshot_unconfirmed")
+        self.assertTrue(pending.is_file())
+        self._write_codex([{"slug": "gpt-example-legacy"}])
+        resumed = self._check_codex(run_id="run-current")
+        self.assertEqual([(row["kind"], row["run_id"], row["attempt_id"]) for row in resumed["events"]], [
+            ("model_added", "run-legacy", ""),
+        ])
+        self.assertFalse(pending.exists())
+
     def test_screen_prose_is_ignored_and_native_screen_clues_do_not_persist(self) -> None:
         observer = adapt_observer.InFlightObserver()
         context = {"cli": "grok", "attempt_id": "attempt-screen"}
@@ -600,7 +618,7 @@ class AdaptSchedulingTests(unittest.TestCase):
             self.assertTrue(workers[0].daemon)
             before = time.monotonic()
             self.assertFalse(adapt_hooks.schedule_post_task_check(
-                "codex", attempt_id=other_attempt_id, observations=observations, **options,
+                "codex", attempt_id=attempt_id, observations=observations, **options,
             ))
             self.assertLess(time.monotonic() - before, 0.25)
             self.assertEqual(calls, [("codex", attempt_id)])
@@ -613,6 +631,56 @@ class AdaptSchedulingTests(unittest.TestCase):
             for worker in workers:
                 if worker is not threading.current_thread():
                     worker.join(timeout=2)
+
+    def test_task_checks_persist_strong_observations_from_both_attempts_in_one_scope(self) -> None:
+        first_started = threading.Event()
+        second_started = threading.Event()
+        release = threading.Event()
+        workers = []
+        env = {"CODEX_HOME": str(self.hflow_home / "missing-codex")}
+        scope = adapt_hooks.collect_cli_fingerprint("codex", env=env)["scope_id"]
+        observer = adapt_observer.InFlightObserver()
+        first = observer.observe_text_chunk(
+            "Warning: --old-model is deprecated", cli="codex", source="stderr", slot="mid",
+            run_id="run-retries", attempt_id="att-1", scope_id=scope,
+        )
+        second = observer.observe_jsonl_line(
+            '{"type": "error", "code": "model_not_found"}', cli="codex", slot="mid",
+            run_id="run-retries", attempt_id="att-2", scope_id=scope,
+        )
+
+        def runner(cli, **kwargs):
+            workers.append(threading.current_thread())
+            if kwargs["attempt_id"] == "att-1":
+                first_started.set()
+                release.wait(2)
+            else:
+                second_started.set()
+            return adapt_hooks.run_post_task_check(cli, **kwargs)
+
+        options = {
+            "slot": "mid", "run_id": "run-retries", "hflow_home": self.hflow_home,
+            "env": env, "runner_fn": runner,
+        }
+        try:
+            self.assertTrue(adapt_hooks.schedule_post_task_check(
+                "codex", attempt_id="att-1", observations=first, **options,
+            ))
+            self.assertTrue(first_started.wait(1))
+            self.assertTrue(adapt_hooks.schedule_post_task_check(
+                "codex", attempt_id="att-2", observations=second, **options,
+            ))
+            self.assertFalse(second_started.wait(0.1))
+        finally:
+            release.set()
+            for worker in workers:
+                worker.join(timeout=2)
+
+        events = adapt_hooks.list_adapt_events(hflow_home=self.hflow_home, cli="codex")
+        self.assertEqual([(row["kind"], row["run_id"], row["attempt_id"], row["slot"]) for row in events], [
+            ("flag_deprecation", "run-retries", "att-1", "mid"),
+            ("model_missing", "run-retries", "att-2", "mid"),
+        ])
 
     def test_post_run_check_is_asynchronous_and_dispatches_each_cli_once(self) -> None:
         started = threading.Event()
@@ -688,70 +756,181 @@ class AdaptSchedulingTests(unittest.TestCase):
         self.assertTrue(run_started.wait(1))
         self.assertEqual(calls, ["task_started", "task_finished", "run_started"])
 
-    def test_atexit_hands_off_pending_run_without_creating_a_new_adapt_directory(self) -> None:
-        directory = adapt_hooks.adapt_dir(self.hflow_home)
-        directory.mkdir()
-        uninitialized_home = self.hflow_home / "uninitialized"
+    def test_atexit_hands_off_task_and_run_checks_only_for_live_homes_with_work(self) -> None:
+        existing = self.hflow_home / "existing"
+        adapt_hooks.adapt_dir(existing).mkdir(parents=True)
+        for name in ("first", "run-only", "deleted", "empty", "idle"):
+            (self.hflow_home / name).mkdir()
         codex_home = self.hflow_home / "codex"
         codex_home.mkdir()
         env = {"HOME": str(self.hflow_home), "CODEX_HOME": str(codex_home)}
+        private_detail = "/Users/" + "fixture/private.json"
         script = dedent("""
             from contextlib import nullcontext
             from pathlib import Path
             import sys
             import threading
 
-            from hflow import adapt_hooks
+            from hflow import adapt_hooks, adapt_observer
 
+            base = Path(sys.argv[1])
             release = threading.Event()
-            started = {run_id: threading.Event() for run_id in ("run-interrupted", "run-uninitialized")}
+            started = {name: threading.Event() for name in ("existing", "first", "run-only", "deleted", "empty")}
+            scope = adapt_hooks.collect_cli_fingerprint("codex")["scope_id"]
 
-            def blocked_runner(cli, *, run_id, hflow_home, **kwargs):
+            def blocked_runner(cli, *, hflow_home, **kwargs):
                 lock = (adapt_hooks._locked_adapt(adapt_hooks.adapt_dir(hflow_home))
-                        if run_id == "run-interrupted" else nullcontext())
+                        if hflow_home.name == "existing" else nullcontext())
                 with lock:
-                    started[run_id].set()
+                    started[hflow_home.name].set()
                     release.wait()
                 return {}
 
-            for run_id, home in zip(started, sys.argv[1:]):
+            def schedule_run(name):
                 if not adapt_hooks.schedule_post_run_check(
-                    run_id, clis=("codex",), hflow_home=Path(home), runner_fn=blocked_runner,
-                ) or not started[run_id].wait(2):
-                    raise RuntimeError(f"check did not start: {run_id}")
+                    f"run-{name}", clis=("codex",), hflow_home=base / name, runner_fn=blocked_runner,
+                ):
+                    raise RuntimeError(f"run check was rejected: {name}")
+
+            def schedule_task(name, attempt="att-1", **evidence):
+                context = {"run_id": f"run-{name}", "slot": f"slot-{name}", "attempt_id": attempt}
+                evidence = evidence or {
+                    "source": "stderr", "signal_kind": "flag_deprecation",
+                    "detail": f"Warning: --old-{name} is deprecated at {sys.argv[2]}",
+                }
+                observations = [adapt_observer.ObservationEvent(
+                    cli="codex", scope_id=scope, **context, **evidence,
+                )]
+                if not adapt_hooks.schedule_post_task_check(
+                    "codex", hflow_home=base / name, runner_fn=blocked_runner,
+                    observations=observations, **context,
+                ):
+                    raise RuntimeError(f"task check was rejected: {name}/{attempt}")
+
+            schedule_run("existing")
+            schedule_task("existing")
+            schedule_task("first")
+            schedule_task(
+                "first", attempt="att-2", signal_kind="model_missing", source="jsonl",
+                requested_model="gpt-example-unavailable",
+            )
+            schedule_run("first")
+            schedule_run("run-only")
+            schedule_task("deleted")
+            if not adapt_hooks.schedule_post_task_check(
+                "codex", hflow_home=base / "empty", attempt_id="att-empty", runner_fn=blocked_runner,
+            ):
+                raise RuntimeError("empty task check was rejected")
+            for name, signal in started.items():
+                if not signal.wait(2):
+                    raise RuntimeError(f"check did not start: {name}")
+            (base / "deleted").rmdir()
         """)
         child = subprocess.run(
-            [sys.executable, "-c", script, str(self.hflow_home), str(uninitialized_home)],
+            [sys.executable, "-c", script, str(self.hflow_home), private_detail],
             env={**os.environ, **env, "PYTHONPATH": str(Path(adapt_hooks.__file__).resolve().parents[1]),
                  "PYTHONDONTWRITEBYTECODE": "1"},
             stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=5,
         )
         self.assertEqual(child.returncode, 0, child.stderr)
-        self.assertFalse(uninitialized_home.exists())
-        pending = directory / "pending.json"
-        self.assertIn("run-interrupted", pending.read_text(encoding="utf-8"))
+        self.assertFalse((self.hflow_home / "deleted").exists())
+        for name in ("empty", "idle"):
+            self.assertFalse(adapt_hooks.adapt_dir(self.hflow_home / name).exists(), name)
 
-        unconfirmed = adapt_hooks.run_post_task_check("codex", hflow_home=self.hflow_home, env=env)
-        self.assertEqual(unconfirmed["status"], "snapshot_unconfirmed")
-        self.assertTrue(pending.is_file())
+        cases = {
+            "existing": [("att-1", "flag_deprecation")],
+            "first": [("att-1", "flag_deprecation"), ("att-2", "model_missing")],
+            "run-only": [],
+        }
+        for name, task_signals in cases.items():
+            with self.subTest(home=name, phase="unconfirmed"):
+                home = self.hflow_home / name
+                pending = adapt_hooks.adapt_dir(home) / "pending.json"
+                handoff = pending.read_text(encoding="utf-8")
+                self.assertNotIn(private_detail, handoff)
+                rows = list(json.loads(handoff).values())
+                self.assertEqual(len({row["scope_id"] for row in rows}), 1)
+                expected = [("codex", f"run-{name}", "", "", ())]
+                expected.extend(
+                    ("codex", f"run-{name}", att, f"slot-{name}", (kind,)) for att, kind in task_signals
+                )
+                self.assertCountEqual([
+                    (row["cli"], row["run_id"], row["attempt_id"], row["slot"],
+                     tuple(event["signal_kind"] for event in row["observations"].values())) for row in rows
+                ], expected)
+
+                unconfirmed = adapt_hooks.run_post_task_check("codex", hflow_home=home, env=env)
+                self.assertEqual(unconfirmed["status"], "snapshot_unconfirmed")
+                recovered = adapt_hooks.list_adapt_events(hflow_home=home)
+                self.assertCountEqual([
+                    (row["kind"], row["run_id"], row["attempt_id"], row["slot"])
+                    for row in recovered
+                ], [(kind, f"run-{name}", att, f"slot-{name}") for att, kind in task_signals])
+                for row in recovered:
+                    if row["kind"] == "flag_deprecation":
+                        self.assertEqual(row["flags"], [f"--old-{name}"])
+                    else:
+                        self.assertEqual(row["requested_model"], "gpt-example-unavailable")
+                remaining = list(json.loads(pending.read_text(encoding="utf-8")).values())
+                self.assertEqual([(row["run_id"], row["attempt_id"]) for row in remaining], [(f"run-{name}", "")])
 
         (codex_home / "models_cache.json").write_text(
             json.dumps({"models": [{"slug": "gpt-example-resumed"}]}), encoding="utf-8",
         )
-        resumed = adapt_hooks.run_post_task_check(
-            "codex", run_id="run-next", slot="slot-next", attempt_id="attempt-next",
-            observations=[adapt_observer.ObservationEvent(
-                cli="codex", source="stderr", signal_kind="flag_deprecation", detail="Warning: --old is deprecated",
-            )],
-            hflow_home=self.hflow_home, env=env,
+        for name in cases:
+            with self.subTest(home=name, phase="confirmed"):
+                home = self.hflow_home / name
+                resumed = adapt_hooks.run_post_task_check(
+                    "codex", run_id="run-next", slot="slot-next", attempt_id="attempt-next",
+                    observations=[adapt_observer.ObservationEvent(
+                        cli="codex", source="stderr", signal_kind="flag_deprecation",
+                        detail="Warning: --old is deprecated",
+                    )],
+                    hflow_home=home, env=env,
+                )
+                self.assertEqual([(row["kind"], row["run_id"], row["attempt_id"]) for row in resumed["events"]], [
+                    ("model_added", f"run-{name}", ""),
+                    ("flag_deprecation", "run-next", "attempt-next"),
+                ])
+                self.assertEqual(resumed["events"][0]["model_id"], "gpt-example-resumed")
+                self.assertFalse((adapt_hooks.adapt_dir(home) / "pending.json").exists())
+
+    def test_background_sampler_does_not_recreate_home_removed_during_sampling(self) -> None:
+        codex_home = self.hflow_home / "codex"
+        codex_home.mkdir()
+        (codex_home / "models_cache.json").write_text(
+            json.dumps({"models": [{"slug": "gpt-example"}]}), encoding="utf-8",
         )
-        self.assertEqual([(e["kind"], e["run_id"], e["attempt_id"]) for e in resumed["events"]], [
-            ("model_added", "run-interrupted", ""),
-            ("flag_deprecation", "run-next", "attempt-next"),
-        ])
-        self.assertEqual(resumed["events"][0]["model_id"], "gpt-example-resumed")
-        if pending.exists():
-            self.assertNotIn("run-interrupted", pending.read_text(encoding="utf-8"))
+        env = {"CODEX_HOME": str(codex_home)}
+        sampled = threading.Event()
+        release = threading.Event()
+        workers = []
+        collect = adapt_hooks.collect_cli_fingerprint
+
+        def blocked_sample(cli, **kwargs):
+            snapshot = collect(cli, **kwargs)
+            workers.append(threading.current_thread())
+            sampled.set()
+            release.wait()
+            return snapshot
+
+        with patch.object(adapt_hooks, "collect_cli_fingerprint", side_effect=blocked_sample):
+            try:
+                with tempfile.TemporaryDirectory(dir=self.hflow_home) as temporary:
+                    removed_home = Path(temporary)
+                    self.assertTrue(adapt_hooks.schedule_post_run_check(
+                        "run-cleanup", clis=("codex",), hflow_home=removed_home, env=env,
+                    ))
+                    self.assertTrue(sampled.wait(1))
+                adapt_hooks.flush_pending_checks(timeout_secs=0)
+                self.assertFalse(removed_home.exists())
+            finally:
+                release.set()
+                for worker in workers:
+                    worker.join(timeout=2)
+
+        self.assertFalse(workers[0].is_alive())
+        self.assertFalse(removed_home.exists())
 
     def test_completed_run_consumes_a_handoff_written_during_shutdown_wait(self) -> None:
         sample_written = threading.Event()

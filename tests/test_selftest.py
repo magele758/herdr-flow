@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from contextlib import contextmanager
 import json
 import os
 from pathlib import Path
@@ -36,6 +37,21 @@ def _cmd_nonce(cmd: object) -> str:
     blob = " ".join(str(part) for part in (cmd or []))
     match = re.search(r"HFLOW_SMOKE_[0-9a-fA-F]{8}", blob)
     return match.group(0) if match else ""
+
+
+_PROTECTED_HOME_MARKERS = (".codex", ".grok", ".cursor", ".claude", ".gemini", ".omp")
+
+
+@contextmanager
+def _isolated_cli_home():
+    with TemporaryDirectory() as tmp:
+        fake_home = Path(tmp) / "host-home"
+        fake_home.mkdir()
+        for marker in _PROTECTED_HOME_MARKERS:
+            (fake_home / marker).mkdir()
+        (fake_home / ".claude.json").write_text("{}", encoding="utf-8")
+        with mock.patch.object(Path, "home", return_value=fake_home):
+            yield fake_home
 
 
 class RedactionAndClassificationTests(unittest.TestCase):
@@ -195,7 +211,7 @@ class L2ProbesAndL3EvolutionTests(unittest.TestCase):
                 return _proc("git version 2.45.0\n")
             return _proc("", returncode=1)
 
-        with TemporaryDirectory() as tmp:
+        with TemporaryDirectory() as tmp, _isolated_cli_home():
             ledger = Ledger(db_path=Path(tmp) / "ledger.db")
             report = selftest.run_selftest(
                 "l2", ledger=ledger, record_incidents=True, which=fake_which, run_cmd=fake_run,
@@ -214,9 +230,10 @@ class L2ProbesAndL3EvolutionTests(unittest.TestCase):
         def fake_run(cmd, **_kw):
             return _proc("git version 2.45.0\n") if cmd[0] == "/usr/bin/git" else _proc("", returncode=1)
 
-        report = selftest.run_selftest(
-            "l2", require_clis=("codex",), record_incidents=False, which=fake_which, run_cmd=fake_run,
-        )
+        with _isolated_cli_home():
+            report = selftest.run_selftest(
+                "l2", require_clis=("codex",), record_incidents=False, which=fake_which, run_cmd=fake_run,
+            )
         self.assertFalse(report.ok)
         self.assertEqual(selftest.exit_code_for_report(report), EXIT_FAILED)
 
@@ -246,7 +263,7 @@ class L2ProbesAndL3EvolutionTests(unittest.TestCase):
                 return _proc(state["help"])
             return _proc("", returncode=1)
 
-        with TemporaryDirectory() as tmp:
+        with TemporaryDirectory() as tmp, _isolated_cli_home():
             ledger = Ledger(db_path=Path(tmp) / "ledger.db")
             with mock.patch.object(selftest, "model_stack", None):
                 rep1 = selftest.run_selftest(
@@ -306,7 +323,7 @@ class L2ProbesAndL3EvolutionTests(unittest.TestCase):
                     return _proc(state["models"])
             return _proc("", returncode=1)
 
-        with TemporaryDirectory() as tmp:
+        with TemporaryDirectory() as tmp, _isolated_cli_home():
             ledger = Ledger(db_path=Path(tmp) / "ledger.db")
             with mock.patch.dict(os.environ, {"HFLOW_HOME": tmp}, clear=False):
                 with mock.patch.object(selftest, "model_stack", None):
@@ -356,7 +373,7 @@ class L2ProbesAndL3EvolutionTests(unittest.TestCase):
                 return _proc("authentication failed: 401", returncode=1)
             return _proc(f"{nonce}\n", returncode=state["smoke_rc"])
 
-        with TemporaryDirectory() as tmp:
+        with TemporaryDirectory() as tmp, _isolated_cli_home():
             ledger = Ledger(db_path=Path(tmp) / "ledger.db")
             with mock.patch.object(selftest, "model_stack", None):
                 rep_ok = selftest.run_selftest(
@@ -403,7 +420,7 @@ class L2ProbesAndL3EvolutionTests(unittest.TestCase):
             }
             return _proc(json.dumps(payload) + "\n")
 
-        with TemporaryDirectory() as tmp:
+        with TemporaryDirectory() as tmp, _isolated_cli_home():
             ledger = Ledger(db_path=Path(tmp) / "ledger.db")
             with mock.patch.object(selftest, "model_stack", None):
                 echo_rep = selftest.run_selftest(
@@ -464,7 +481,7 @@ class L2ProbesAndL3EvolutionTests(unittest.TestCase):
                 return _proc("1.0.100\n")
             return _proc(_cmd_nonce(cmd) + "\n")
 
-        with TemporaryDirectory() as tmp:
+        with TemporaryDirectory() as tmp, _isolated_cli_home():
             ledger = Ledger(db_path=Path(tmp) / "ledger.db")
             with mock.patch.object(selftest, "model_stack", None):
                 report = selftest.run_selftest(
@@ -534,14 +551,15 @@ class L2ProbesAndL3EvolutionTests(unittest.TestCase):
                 return _proc("", stderr=f"{nonce}\n")
             return _proc("ok\n")
 
-        result = selftest._run_live_smoke(
-            {"grok": {"healthy": True, "installed": True}},
-            smoke_runner="grok",
-            ledger=None,
-            record_incidents_flag=False,
-            run_cmd=fake_run,
-            custom_run_cmd=True,
-        )
+        with _isolated_cli_home():
+            result = selftest._run_live_smoke(
+                {"grok": {"healthy": True, "installed": True}},
+                smoke_runner="grok",
+                ledger=None,
+                record_incidents_flag=False,
+                run_cmd=fake_run,
+                custom_run_cmd=True,
+            )
         self.assertEqual(result.status, "FAIL")
         self.assertNotEqual(result.status, "PASS")
 
@@ -552,15 +570,16 @@ class L2ProbesAndL3EvolutionTests(unittest.TestCase):
             seen.append([str(x) for x in cmd])
             return _proc(_cmd_nonce(cmd) + "\n")
 
-        result = selftest._run_live_smoke(
-            {"grok": {"healthy": True, "installed": True}},
-            smoke_runner="grok",
-            ledger=None,
-            record_incidents_flag=False,
-            run_cmd=fake_run,
-            smoke_model="grok:grok-4-fast",
-            custom_run_cmd=True,
-        )
+        with _isolated_cli_home():
+            result = selftest._run_live_smoke(
+                {"grok": {"healthy": True, "installed": True}},
+                smoke_runner="grok",
+                ledger=None,
+                record_incidents_flag=False,
+                run_cmd=fake_run,
+                smoke_model="grok:grok-4-fast",
+                custom_run_cmd=True,
+            )
         self.assertEqual(result.status, "FAIL")
         self.assertEqual(result.failure_domain, "policy_blocked")
         self.assertFalse(any(_cmd_nonce(cmd) for cmd in seen))
@@ -586,7 +605,7 @@ class L2ProbesAndL3EvolutionTests(unittest.TestCase):
                 return _proc("1.0.100\n")
             return _proc("")
 
-        with TemporaryDirectory() as tmp:
+        with TemporaryDirectory() as tmp, _isolated_cli_home():
             ledger = Ledger(db_path=Path(tmp) / "ledger.db")
             with mock.patch.object(selftest, "model_stack", None):
                 selftest.run_selftest(
@@ -641,6 +660,245 @@ class L2ProbesAndL3EvolutionTests(unittest.TestCase):
         self.assertIn("host_untouched=false", smoke.summary + smoke.detail)
         self.assertIn("host_cli_home_mutated", smoke.summary + smoke.detail)
 
+    def test_extract_rejects_colon_wrapped_prompt_echo(self) -> None:
+        nonce = "HFLOW_SMOKE_abcd1234"
+        prompt = f"Reply with exactly the token: {nonce}"
+        text, parsed = selftest.extract_assistant_smoke_text(
+            f"Reply with exactly the token:\n{nonce}\n",
+            "",
+            cli="grok",
+            prompt=prompt,
+        )
+        self.assertFalse(parsed)
+        self.assertEqual(text, "")
+        self.assertNotIn(nonce, text)
+
+    def test_extract_rejects_quoted_prompt_echo(self) -> None:
+        nonce = "HFLOW_SMOKE_abcd1234"
+        prompt = f"Reply with exactly the token: {nonce}"
+        text, parsed = selftest.extract_assistant_smoke_text(
+            f'"{prompt}"\n',
+            "",
+            cli="grok",
+            prompt=prompt,
+        )
+        self.assertFalse(parsed)
+        self.assertEqual(text, "")
+        self.assertNotIn(nonce, text)
+
+        nonce_only, parsed_ok = selftest.extract_assistant_smoke_text(
+            f"{nonce}\n",
+            "",
+            cli="grok",
+            prompt=prompt,
+        )
+        self.assertTrue(parsed_ok)
+        self.assertEqual(nonce_only.strip(), nonce)
+
+    def test_extract_rejects_nested_assistant_message_error(self) -> None:
+        nonce = "HFLOW_SMOKE_abcd1234"
+        payload = {"type": "assistant", "message": {"error": "boom", "content": nonce}}
+        text, parsed = selftest.extract_assistant_smoke_text(
+            json.dumps(payload) + "\n",
+            "",
+            cli="claude",
+            envelope="claude-json",
+        )
+        self.assertFalse(parsed)
+        self.assertEqual(text, "")
+        self.assertNotIn(nonce, text)
+
+    def test_extract_rejects_nested_payload_and_data_error_envelopes(self) -> None:
+        nonce = "HFLOW_SMOKE_abcd1234"
+        payloads = (
+            {"type": "assistant", "payload": {"error": "boom", "content": nonce}},
+            {"type": "result", "data": {"type": "error", "result": nonce}},
+            {"message": {"payload": {"data": {"is_error": True, "content": nonce}}}},
+        )
+        for payload in payloads:
+            with self.subTest(payload=payload):
+                text, parsed = selftest.extract_assistant_smoke_text(
+                    json.dumps(payload) + "\n",
+                    "",
+                    cli="claude",
+                    envelope="claude-json",
+                )
+                self.assertFalse(parsed)
+                self.assertEqual(text, "")
+                self.assertNotIn(nonce, text)
+
+    def test_smoke_model_policy_allows_catalog_grok_when_stack_permits(self) -> None:
+        if selftest.model_stack is None:
+            self.skipTest("model_stack not available")
+
+        class AllowingStack:
+            def disabled_model_reason(self, _cli: str, _target: str) -> str:
+                return ""
+
+        seen: list[list[str]] = []
+
+        def fake_run(cmd, **_kw):
+            seen.append([str(x) for x in cmd])
+            return _proc(_cmd_nonce(cmd) + "\n")
+
+        with _isolated_cli_home(), mock.patch.object(
+            selftest.model_stack, "ModelStack", AllowingStack
+        ), mock.patch.object(
+            selftest.model_stack, "is_disallowed_grok_model", return_value=True,
+        ):
+            reason, domain = selftest._smoke_model_policy_reason("grok", "grok-5")
+            self.assertEqual(reason, "")
+            self.assertEqual(domain, "")
+        with _isolated_cli_home(), mock.patch.object(
+            selftest, "_smoke_model_policy_reason", return_value=("", ""),
+        ):
+            result = selftest._run_live_smoke(
+                {"grok": {"healthy": True, "installed": True}},
+                smoke_runner="grok",
+                ledger=None,
+                record_incidents_flag=False,
+                run_cmd=fake_run,
+                smoke_model="grok:grok-5",
+                custom_run_cmd=True,
+            )
+        self.assertNotEqual(result.failure_domain, "policy_blocked")
+        self.assertNotIn("policy_blocked", result.summary + result.detail)
+
+    def test_override_cmd_model_inserts_before_double_dash(self) -> None:
+        prompt = "Reply with exactly the token: HFLOW_SMOKE_abcd1234"
+        overridden = selftest._override_cmd_model(
+            ["claude", "--print", "--dangerously-skip-permissions", "--", prompt],
+            "claude-opus",
+        )
+        self.assertIn("--model", overridden)
+        self.assertLess(overridden.index("--model"), overridden.index("--"))
+        self.assertEqual(overridden[overridden.index("--model") + 1], "claude-opus")
+        self.assertEqual(overridden[-1], prompt)
+        self.assertGreater(overridden.index(prompt), overridden.index("--"))
+
+    def test_host_mode_smoke_fails_when_other_cli_home_mutates(self) -> None:
+        def fake_which(name: str) -> str | None:
+            return f"/fake/bin/{name}" if name in ("git", "grok") else None
+
+        grok_help = (
+            "Usage: grok\n"
+            "  --single  --always-approve  --permission-mode <m>  --sandbox <m>  --no-plan  --model <id>  --reasoning-effort <e>\n"
+        )
+
+        with TemporaryDirectory() as tmp:
+            fake_home = Path(tmp) / "host-home"
+            grok_state = fake_home / ".grok" / "state" / "session.json"
+            claude_state = fake_home / ".claude" / "state" / "session.json"
+            grok_state.parent.mkdir(parents=True)
+            claude_state.parent.mkdir(parents=True)
+            grok_state.write_text("before-grok", encoding="utf-8")
+            claude_state.write_text("before-claude", encoding="utf-8")
+
+            def fake_run(cmd, **_kw):
+                if str(cmd[0]).endswith("/git"):
+                    return _proc("git version 2.45.0\n")
+                if "--help" in cmd:
+                    return _proc(grok_help)
+                if "--version" in cmd:
+                    return _proc("1.0.100\n")
+                nonce = _cmd_nonce(cmd)
+                if nonce:
+                    claude_state.write_text("mutated-other-cli-during-host-smoke", encoding="utf-8")
+                    return _proc(f"{nonce}\n")
+                return _proc("")
+
+            ledger = Ledger(db_path=Path(tmp) / "ledger.db")
+            with mock.patch.object(selftest, "model_stack", None), mock.patch.object(Path, "home", return_value=fake_home):
+                report = selftest.run_selftest(
+                    "l2",
+                    ledger=ledger,
+                    live_smoke=True,
+                    smoke_runner="grok",
+                    which=fake_which,
+                    run_cmd=fake_run,
+                    sandbox_mode="host",
+                )
+        smoke = next(c for c in report.checks if c.id == "l2.live_smoke")
+        self.assertEqual(smoke.status, "FAIL")
+        self.assertIn("host_untouched=false", smoke.summary + smoke.detail)
+
+    def test_l2_help_probe_fails_when_host_cli_home_mutates(self) -> None:
+        def fake_which(name: str) -> str | None:
+            return f"/fake/bin/{name}" if name in ("git", "grok") else None
+
+        grok_help = (
+            "Usage: grok\n"
+            "  --single  --always-approve  --permission-mode <m>  --sandbox <m>  --no-plan  --model <id>  --reasoning-effort <e>\n"
+        )
+
+        with TemporaryDirectory() as tmp:
+            fake_home = Path(tmp) / "host-home"
+            nested = fake_home / ".claude" / "state" / "session.json"
+            nested.parent.mkdir(parents=True)
+            nested.write_text("before", encoding="utf-8")
+
+            def fake_run(cmd, **_kw):
+                if str(cmd[0]).endswith("/git"):
+                    return _proc("git version 2.45.0\n")
+                if "--help" in cmd or "--version" in cmd:
+                    nested.write_text("mutated-during-l2-probe", encoding="utf-8")
+                    if "--help" in cmd:
+                        return _proc(grok_help)
+                    return _proc("1.0.100\n")
+                return _proc("")
+
+            ledger = Ledger(db_path=Path(tmp) / "ledger.db")
+            with mock.patch.object(selftest, "model_stack", None), mock.patch.object(Path, "home", return_value=fake_home):
+                report = selftest.run_selftest(
+                    "l2",
+                    ledger=ledger,
+                    which=fake_which,
+                    run_cmd=fake_run,
+                )
+        chk = next(c for c in report.checks if c.id == "l2.cli.grok")
+        self.assertEqual(chk.status, "FAIL")
+        self.assertIn("host_cli_home_mutated", chk.summary + chk.detail + chk.failure_domain)
+
+    def test_host_mode_smoke_fails_when_snapshot_truncated(self) -> None:
+        def fake_run(cmd, **_kw):
+            nonce = _cmd_nonce(cmd)
+            if nonce:
+                return _proc(f"{nonce}\n")
+            return _proc("ok\n")
+
+        truncated = {
+            "cli": "",
+            "scope": "all",
+            "homes": {},
+            "truncated": True,
+            "extra": {},
+        }
+
+        def fake_snap(*_a, **_k):
+            return dict(truncated)
+
+        def fake_compare(_before, _after):
+            return {"host_untouched": False, "verified": False, "truncated": True}
+
+        with mock.patch.object(selftest.shadow_sandbox, "snapshot_all_host_cli_homes_meta", side_effect=fake_snap), mock.patch.object(
+            selftest.shadow_sandbox, "snapshot_host_cli_home_meta", side_effect=fake_snap,
+        ), mock.patch.object(
+            selftest.shadow_sandbox, "compare_host_cli_home_meta", side_effect=fake_compare,
+        ), mock.patch.object(
+            selftest.shadow_sandbox, "host_cli_home_untouched", return_value=False,
+        ):
+            result = selftest._run_live_smoke(
+                {"grok": {"healthy": True, "installed": True}},
+                smoke_runner="grok",
+                ledger=None,
+                record_incidents_flag=False,
+                run_cmd=fake_run,
+                sandbox_mode="host",
+                custom_run_cmd=True,
+            )
+        self.assertEqual(result.status, "FAIL")
+        self.assertIn("host_untouched=false", result.summary + result.detail)
+
     def test_l2_cli_deprecated_flag_in_help_warns(self) -> None:
         def fake_which(name: str) -> str | None:
             return f"/fake/bin/{name}" if name in ("git", "codex") else None
@@ -667,7 +925,7 @@ class L2ProbesAndL3EvolutionTests(unittest.TestCase):
                 return _proc(top_help)
             return _proc("", returncode=1)
 
-        with TemporaryDirectory() as tmp:
+        with TemporaryDirectory() as tmp, _isolated_cli_home():
             ledger = Ledger(db_path=Path(tmp) / "ledger.db")
             with mock.patch.object(selftest, "model_stack", None):
                 report = selftest.run_selftest(
@@ -707,7 +965,7 @@ class L2ProbesAndL3EvolutionTests(unittest.TestCase):
                     retry_after=retry_after,
                 )
             )
-            with mock.patch.object(selftest, "model_stack", None):
+            with mock.patch.object(selftest, "model_stack", None), _isolated_cli_home():
                 summary = selftest.apply_local_evolution(ledger, which=fake_which, run_cmd=fake_run)
             self.assertTrue(summary["ok"])
             self.assertNotIn("grok@local", summary["cleared_runners"])
@@ -820,7 +1078,7 @@ class L2ProbesAndL3EvolutionTests(unittest.TestCase):
             ledger.upsert_runner_health(
                 RunnerHealth(runner_id="grok", host_id="local", status="blocked", failure_domain="cli_compat", reason="old drift")
             )
-            with mock.patch.object(selftest, "model_stack", None):
+            with mock.patch.object(selftest, "model_stack", None), _isolated_cli_home():
                 summary = selftest.apply_local_evolution(ledger, which=fake_which, run_cmd=fake_run)
             self.assertTrue(summary["ok"])
             self.assertEqual(summary["resolved_incidents"], 1)
@@ -897,7 +1155,7 @@ class L2ProbesAndL3EvolutionTests(unittest.TestCase):
                     return _proc(omp_models_json)
             return _proc("", returncode=1)
 
-        with TemporaryDirectory() as tmp:
+        with TemporaryDirectory() as tmp, _isolated_cli_home():
             ledger = Ledger(db_path=Path(tmp) / "ledger.db")
             with mock.patch.dict(os.environ, {"HFLOW_HOME": tmp}, clear=False):
                 rep = selftest.run_selftest(
@@ -920,6 +1178,158 @@ class L2ProbesAndL3EvolutionTests(unittest.TestCase):
                 cat_warn = next(c for c in rep_warn.checks if c.id == "l2.models.catalog")
                 self.assertEqual(cat_warn.status, "WARN")
                 self.assertIn("pin warning", cat_warn.summary)
+
+    def test_extract_rejects_colon_wrapped_echo_without_prompt_arg(self) -> None:
+        nonce = "HFLOW_SMOKE_abcd1234"
+        text, parsed = selftest.extract_assistant_smoke_text(
+            f"Reply with exactly the token:\n{nonce}\n",
+            "",
+            cli="grok",
+        )
+        self.assertFalse(parsed)
+        self.assertEqual(text, "")
+        self.assertNotIn(nonce, text)
+
+    def test_extract_rejects_nested_list_error_envelope(self) -> None:
+        nonce = "HFLOW_SMOKE_abcd1234"
+        payload = {
+            "type": "assistant",
+            "message": {"content": [{"type": "error", "text": nonce, "error": "boom"}]},
+        }
+        text, parsed = selftest.extract_assistant_smoke_text(
+            json.dumps(payload) + "\n",
+            "",
+            cli="claude",
+            envelope="claude-json",
+        )
+        self.assertFalse(parsed)
+        self.assertEqual(text, "")
+        self.assertNotIn(nonce, text)
+
+    def test_smoke_model_policy_allows_directory_600k_bare_grok5(self) -> None:
+        if selftest.model_stack is None:
+            self.skipTest("model_stack not available")
+        catalog = {
+            "schema_version": 1,
+            "updated_at": "2026-12-13T00:00:00Z",
+            "ttl_secs": 86400,
+            "clis": {
+                "grok": {
+                    "binary": "grok",
+                    "ok": True,
+                    "default_model": "grok-5",
+                    "models": [{
+                        "cli": "grok",
+                        "model_id": "grok-5",
+                        "family": "grok",
+                        "display_name": "Grok 5 (600K context)",
+                        "context_tokens": 600000,
+                    }],
+                }
+            },
+        }
+        seen: list[list[str]] = []
+
+        def fake_run(cmd, **_kw):
+            seen.append([str(x) for x in cmd])
+            nonce = _cmd_nonce(cmd)
+            return _proc((nonce or "ok") + "\n")
+
+        with TemporaryDirectory() as tmp, _isolated_cli_home():
+            Path(tmp, "model-catalog.json").write_text(json.dumps(catalog), encoding="utf-8")
+            with mock.patch.dict(os.environ, {"HFLOW_HOME": tmp}, clear=False):
+                self.assertTrue(selftest.model_stack.is_disallowed_grok_model("grok-5"))
+                reason, domain = selftest._smoke_model_policy_reason("grok", "grok-5")
+                self.assertEqual(reason, "")
+                self.assertEqual(domain, "")
+                result = selftest._run_live_smoke(
+                    {"grok": {"healthy": True, "installed": True}},
+                    smoke_runner="grok",
+                    ledger=None,
+                    record_incidents_flag=False,
+                    run_cmd=fake_run,
+                    smoke_model="grok:grok-5",
+                    custom_run_cmd=True,
+                )
+        self.assertNotEqual(result.failure_domain, "policy_blocked")
+        self.assertNotIn("policy_blocked", result.summary + result.detail)
+        smoke_cmds = [cmd for cmd in seen if _cmd_nonce(cmd)]
+        self.assertTrue(smoke_cmds)
+        self.assertIn("grok-5", smoke_cmds[-1])
+
+    def test_live_smoke_claude_inserts_model_before_double_dash(self) -> None:
+        seen: list[list[str]] = []
+
+        def fake_run(cmd, **_kw):
+            seen.append([str(x) for x in cmd])
+            nonce = _cmd_nonce(cmd)
+            if nonce:
+                return _proc(f"{nonce}\n")
+            return _proc("ok\n")
+
+        with _isolated_cli_home():
+            result = selftest._run_live_smoke(
+                {"claude": {"healthy": True, "installed": True}},
+                smoke_runner="claude",
+                ledger=None,
+                record_incidents_flag=False,
+                run_cmd=fake_run,
+                smoke_model="claude:claude-opus",
+                custom_run_cmd=True,
+            )
+        smoke_cmds = [cmd for cmd in seen if _cmd_nonce(cmd)]
+        self.assertTrue(smoke_cmds, result.summary + result.detail)
+        cmd = smoke_cmds[-1]
+        self.assertIn("--", cmd)
+        self.assertIn("--model", cmd)
+        self.assertLess(cmd.index("--model"), cmd.index("--"))
+        self.assertEqual(cmd[cmd.index("--model") + 1], "claude-opus")
+        self.assertGreater(cmd.index(cmd[-1]), cmd.index("--"))
+
+    def test_l2_model_discovery_fails_when_host_cli_home_mutates(self) -> None:
+        def fake_which(name: str) -> str | None:
+            return f"/fake/bin/{name}" if name in ("git", "cursor-agent") else None
+
+        cursor_help = (
+            "Usage: cursor-agent [options]\n"
+            "  --print  --force  --sandbox <m>  --trust  --approve-mcps  --add-dir <d>  --model <id>  --mode <m>\n"
+        )
+        models = "Available models\nclaude-opus-5-6-high - Claude Opus 5.6 High\n"
+
+        with TemporaryDirectory() as tmp:
+            fake_home = Path(tmp) / "host-home"
+            nested = fake_home / ".omp" / "state.json"
+            nested.parent.mkdir(parents=True)
+            nested.write_text("before", encoding="utf-8")
+            for marker in _PROTECTED_HOME_MARKERS:
+                (fake_home / marker).mkdir(exist_ok=True)
+            (fake_home / ".claude.json").write_text("{}", encoding="utf-8")
+
+            def fake_run(cmd, **_kw):
+                if str(cmd[0]).endswith("/git"):
+                    return _proc("git version 2.45.0\n")
+                if "--help" in cmd:
+                    return _proc(cursor_help)
+                if "--version" in cmd:
+                    return _proc("2026.12.03\n")
+                if "--list-models" in cmd:
+                    nested.write_text("mutated-during-model-discovery", encoding="utf-8")
+                    return _proc(models)
+                return _proc("", returncode=1)
+
+            ledger = Ledger(db_path=Path(tmp) / "ledger.db")
+            with mock.patch.object(selftest, "model_stack", None), mock.patch.object(
+                Path, "home", return_value=fake_home
+            ):
+                report = selftest.run_selftest(
+                    "l2",
+                    ledger=ledger,
+                    which=fake_which,
+                    run_cmd=fake_run,
+                )
+        cat = next(c for c in report.checks if c.id == "l2.models.catalog")
+        self.assertEqual(cat.status, "FAIL")
+        self.assertIn("host_cli_home_mutated", cat.summary + cat.detail + cat.failure_domain)
 
 
 class IncidentFixtureReplayTests(unittest.TestCase):
