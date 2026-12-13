@@ -7067,6 +7067,116 @@ class HerdrAppModProbeTests(unittest.TestCase):
         standalone_json_err = json.dumps({"short_error": "RESOURCE_EXHAUSTED (code 429): quota exceeded"})
         self.assertTrue(HerdrFleetWorkerExecutor._detect_audit_quota(standalone_json_err + "\n", ""))
 
+        # Live screen/stream detection: single-line and 80-col wrapped Codex command_execution JSONL
+        # must NEVER trigger _detect_screen_quota, while real JSONL error events and plaintext errors MUST.
+        wrapped_cmd_exec = "\n".join(
+            cmd_exec_line[i:i + 80] for i in range(0, len(cmd_exec_line), 80)
+        )
+        self.assertIsNone(HerdrFleetWorkerExecutor._detect_screen_quota(cmd_exec_line + "\n"))
+        self.assertIsNone(HerdrFleetWorkerExecutor._detect_screen_quota(wrapped_cmd_exec + "\n"))
+        wrapped_err_event = "\n".join(
+            err_event[i:i + 32] for i in range(0, len(err_event), 32)
+        )
+        self.assertTrue(HerdrFleetWorkerExecutor._detect_screen_quota(wrapped_err_event + "\n"))
+        self.assertTrue(HerdrFleetWorkerExecutor._detect_screen_quota(plain_err))
+
+        # End-to-end `_communicate_headless`: Codex JSONL command_execution followed by >1.1s pause
+        # must NOT falsely stall-kill the worker as QUOTA_EXHAUSTED.
+        import subprocess as _sp
+        import sys as _sys
+
+        script = (
+            "import sys, time\n"
+            f"sys.stdout.write({(cmd_exec_line + chr(10))!r})\n"
+            "sys.stdout.flush()\n"
+            "time.sleep(1.3)\n"
+            "sys.stdout.write('{\"type\":\"item.completed\",\"item\":{\"type\":\"agent_message\",\"text\":\"ok\"}}\\n')\n"
+            "sys.stdout.flush()\n"
+        )
+        proc = _sp.Popen(
+            [_sys.executable, "-c", script],
+            stdout=_sp.PIPE,
+            stderr=_sp.PIPE,
+            start_new_session=True,
+        )
+        out, err, timed_out, stalled_match = HerdrFleetWorkerExecutor._communicate_headless(proc, timeout=10)
+        self.assertFalse(timed_out)
+        self.assertIsNone(stalled_match)
+        self.assertEqual(proc.returncode, 0)
+        self.assertIn("agent_message", out)
+        self.assertEqual(err, "")
+
+        # End-to-end `_wait_remote`: remote tmux live_tail & remote_output carrying Codex command_execution JSONL
+        # must NOT trigger false QUOTA_EXHAUSTED on running live tail, readonly completion, or non-zero failure.
+        from types import SimpleNamespace
+        from hflow.contracts import ExecutionSpec, WorkerIdentity
+        from hflow.ledger import Ledger
+        import tempfile
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            ledger = Ledger(db_path=root / "remote-jsonl.db")
+            spec = ExecutionSpec(
+                task_id="task-rj", project="proj", title="rj", description="desc",
+                formation="decompose", repo_path=str(root), runners=["codex"],
+            )
+            exec_inst = HerdrFleetWorkerExecutor(spec, ledger=ledger)
+
+            class _FakeRemoteTmux:
+                def __init__(self, polls, tail_text, log_text):
+                    self._polls = list(polls)
+                    self._tail = tail_text
+                    self._log = log_text
+                    self.killed = False
+
+                def poll(self, *_a, **_kw):
+                    return self._polls.pop(0) if len(self._polls) > 1 else self._polls[0]
+
+                def tail(self, *_a, **_kw):
+                    return self._tail
+
+                def read_log(self, *_a, **_kw):
+                    return self._log
+
+                def kill(self, *_a, **_kw):
+                    self.killed = True
+                    return True
+
+            ident = WorkerIdentity(run_id="run-rj", task_id="task-rj", attempt_id="att-rj", role="worker")
+            base_handle = {
+                "host": "gpu-1",
+                "session_name": "hf-rj",
+                "ready_file": "/tmp/done-rj.json",
+                "identity": ident,
+                "task": SimpleNamespace(task_id="task-rj", name="rj", runner="codex", readonly=True),
+                "work_dir": str(root),
+                "branch": "main",
+            }
+            # (a) Readonly completion with wrapped live tail + full JSONL command_execution log -> READY (not QUOTA_EXHAUSTED).
+            fake_ro = _FakeRemoteTmux(
+                [{"ok": False, "status": "running"}, {"ok": False, "status": "running"}, {"ok": True, "status": "ready"}],
+                wrapped_cmd_exec,
+                cmd_exec_line + "\n",
+            )
+            exec_inst.remote_tmux = fake_ro
+            with mock.patch("hflow.executor._wait_or_sleep", return_value=False), mock.patch(
+                "time.monotonic", side_effect=[0.0, 2.0, 2.0, 4.0, 4.0, 6.0, 6.0],
+            ):
+                ro_res = exec_inst._wait_remote(dict(base_handle), timeout=30)
+            self.assertEqual(ro_res.get("status"), "READY")
+            self.assertFalse(fake_ro.killed)
+
+            # (b) Failed remote worker with command_execution JSONL log -> FAILED (not QUOTA_EXHAUSTED) and clean output_tail.
+            fake_fail = _FakeRemoteTmux(
+                [{"ok": False, "status": "failed", "error": "remote exited 1"}],
+                "",
+                cmd_exec_line + "\n",
+            )
+            exec_inst.remote_tmux = fake_fail
+            fail_res = exec_inst._wait_remote(dict(base_handle), timeout=30)
+            self.assertEqual(fail_res.get("status"), "FAILED")
+            self.assertIsNone(FormationOrchestrator._quota_failure_reason(fail_res))
+
 
 if __name__ == "__main__":
     unittest.main()

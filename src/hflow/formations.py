@@ -2206,9 +2206,11 @@ class FormationOrchestrator:
                 }
             return raw
         except (OSError, RuntimeError, ValueError, subprocess.TimeoutExpired) as exc:
+            from .executor import HerdrFleetWorkerExecutor
+
             summary = str(exc)
             payload: dict[str, Any] = {"passed": False, "decision": "inconclusive", "summary": summary}
-            if resources_module.detect_quota_exhausted(summary):
+            if HerdrFleetWorkerExecutor._detect_audit_quota(summary, ""):
                 payload["failure_domain"] = "quota_exhausted"
             return payload
 

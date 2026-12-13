@@ -150,46 +150,107 @@ class HerdrFleetWorkerExecutor:
         return " ".join(parts)
 
     @classmethod
-    def _jsonl_non_assistant_error_text(cls, stdout: str) -> str:
-        """Extract error/rate-limit JSONL events, skipping assistant message bodies."""
-        chunks: list[str] = []
-        for raw in (stdout or "").splitlines():
+    def _extract_quota_scannable_lines(cls, text: str) -> tuple[list[str], list[str]]:
+        """Split output into `(jsonl_error_events, plain_lines)`, dropping non-error JSONL payloads.
+
+        Reassembles wrapped JSON objects (e.g. from 80-col tmux capture-pane) and ignores
+        Codex `command_execution` / `agent_message` / `assistant` payloads so reading source
+        files containing quota regexes never triggers false-positive QUOTA_EXHAUSTED.
+        """
+        raw_lines = [v1_driver.ANSI_STRIP_RE.sub("", ln) for ln in (text or "").splitlines()]
+        error_events: list[str] = []
+        plain_lines: list[str] = []
+        n = len(raw_lines)
+        idx = 0
+        while idx < n:
+            raw = raw_lines[idx]
             line = raw.strip()
-            if not line or line[0] not in "{[":
+            if not line:
+                idx += 1
                 continue
-            try:
-                parsed = json.loads(line)
-            except ValueError:
+            if line[0] in "{[":
+                parsed = None
+                consumed = 1
+                try:
+                    parsed = json.loads(line)
+                except ValueError:
+                    # Try rejoining tmux-wrapped JSON lines (up to 12 wrapped rows).
+                    buf = raw.rstrip("\r\n")
+                    max_j = min(n, idx + 12)
+                    for j in range(idx + 1, max_j):
+                        nxt = raw_lines[j]
+                        if nxt.lstrip().startswith("{"):
+                            break
+                        buf += nxt.rstrip("\r\n")
+                        try:
+                            parsed = json.loads(buf)
+                            consumed = (j - idx) + 1
+                            break
+                        except ValueError:
+                            continue
+                if parsed is not None:
+                    events = parsed if isinstance(parsed, list) else [parsed]
+                    for event in events:
+                        if not isinstance(event, dict):
+                            continue
+                        ev_type = str(event.get("type") or "").strip().lower()
+                        item = event.get("item") if isinstance(event.get("item"), dict) else {}
+                        item_type = str(item.get("type") or "").strip().lower()
+                        if ev_type == "assistant":
+                            continue
+                        if ev_type == "item.completed" and item_type == "agent_message":
+                            continue
+                        if ev_type in {"user", "system", "init", "thread.started", "turn.started", "item.started"}:
+                            continue
+                        errorish = (
+                            ev_type in {"error", "turn.failed", "rate_limit", "rate_limit_event"}
+                            or "rate_limit" in ev_type
+                            or ev_type.endswith(".failed")
+                            or ev_type.endswith("_failed")
+                            or bool(event.get("is_error"))
+                            or item_type in {"error", "turn.failed"}
+                            or (ev_type == "result" and bool(event.get("is_error") or event.get("error")))
+                            or (not ev_type and bool(event.get("error") or event.get("short_error")))
+                        )
+                        if not errorish:
+                            continue
+                        err_text = cls._json_event_error_text(event)
+                        if err_text:
+                            error_events.append(err_text)
+                    idx += consumed
+                    continue
+                # Unclosed/truncated JSON line: drop obvious non-error Codex tool/message envelopes.
+                if any(
+                    marker in line
+                    for marker in (
+                        '"command_execution"',
+                        '"aggregated_output"',
+                        '"agent_message"',
+                        '"type":"item.completed"',
+                        '"type": "item.completed"',
+                        '"type":"item.started"',
+                        '"type": "item.started"',
+                        '"type":"assistant"',
+                        '"type": "assistant"',
+                    )
+                ):
+                    idx += 1
+                    continue
+                plain_lines.append(line)
+                idx += 1
                 continue
-            events = parsed if isinstance(parsed, list) else [parsed]
-            for event in events:
-                if not isinstance(event, dict):
-                    continue
-                ev_type = str(event.get("type") or "").strip().lower()
-                item = event.get("item") if isinstance(event.get("item"), dict) else {}
-                item_type = str(item.get("type") or "").strip().lower()
-                if ev_type == "assistant":
-                    continue
-                if ev_type == "item.completed" and item_type == "agent_message":
-                    continue
-                if ev_type in {"user", "system", "init", "thread.started", "turn.started", "item.started"}:
-                    continue
-                errorish = (
-                    ev_type in {"error", "turn.failed", "rate_limit", "rate_limit_event"}
-                    or "rate_limit" in ev_type
-                    or ev_type.endswith(".failed")
-                    or ev_type.endswith("_failed")
-                    or bool(event.get("is_error"))
-                    or item_type in {"error", "turn.failed"}
-                    or (ev_type == "result" and bool(event.get("is_error") or event.get("error")))
-                    or (not ev_type and bool(event.get("error") or event.get("short_error")))
-                )
-                if not errorish:
-                    continue
-                text = cls._json_event_error_text(event)
-                if text:
-                    chunks.append(text)
-        return "\n".join(chunks)
+            if '"aggregated_output"' in line or '"command_execution"' in line:
+                idx += 1
+                continue
+            plain_lines.append(line)
+            idx += 1
+        return error_events, plain_lines
+
+    @classmethod
+    def _jsonl_non_assistant_error_text(cls, stdout: str) -> str:
+        """Extract error/rate-limit JSONL events, skipping assistant and tool payloads."""
+        error_events, _ = cls._extract_quota_scannable_lines(stdout)
+        return "\n".join(error_events)
 
     @classmethod
     def detect_headless_success_quota(cls, stdout: str, stderr: str) -> str | None:
@@ -209,25 +270,28 @@ class HerdrFleetWorkerExecutor:
 
     @classmethod
     def _detect_audit_quota(cls, stdout: str, stderr: str) -> str | None:
-        """Detect quota exhaustion from audit output without matching JSONL tool/assistant payloads."""
+        """Detect quota exhaustion from audit/worker output without matching JSONL tool/assistant payloads."""
         matched = cls.detect_headless_success_quota(stdout, stderr)
         if matched:
             return matched
-        plain_lines: list[str] = []
-        for raw in (stdout or "").splitlines():
-            line = raw.strip()
-            if not line:
-                continue
-            if line[0] in "{[":
-                try:
-                    json.loads(line)
-                    continue
-                except ValueError:
-                    pass
-            plain_lines.append(raw)
+        _, plain_lines = cls._extract_quota_scannable_lines(stdout or "")
         if not plain_lines:
             return None
         return resources.detect_quota_exhausted("\n".join(plain_lines))
+
+    @classmethod
+    def _detect_screen_quota(cls, screen_text: str) -> str | None:
+        """Live screen/stream quota detector with active-working suppression and JSONL tool filtering."""
+        tail = v1_driver.non_empty_tail_lines(screen_text, limit=30)
+        if not tail:
+            return None
+        bottom = "\n".join(tail[-16:])
+        for pat in v1_driver.WORKING_FOOTER_PATTERNS:
+            if pat.search(bottom):
+                return None
+        if v1_driver.BRAILLE_ACTIVITY_RE.search(bottom):
+            return None
+        return cls._detect_audit_quota("\n".join(tail), "")
 
     @classmethod
     def _audit_error_excerpt(
@@ -242,21 +306,9 @@ class HerdrFleetWorkerExecutor:
         """Extract a concise non-tool error excerpt without copying JSONL command_execution payloads."""
         if (stderr or "").strip():
             return stderr.strip()[-limit:]
-        event_err = cls._jsonl_non_assistant_error_text(stdout or "").strip()
-        if event_err:
-            return event_err[-limit:]
-        plain_lines: list[str] = []
-        for raw in (stdout or "").splitlines():
-            line = raw.strip()
-            if not line:
-                continue
-            if line[0] in "{[":
-                try:
-                    json.loads(line)
-                    continue
-                except ValueError:
-                    pass
-            plain_lines.append(raw)
+        error_events, plain_lines = cls._extract_quota_scannable_lines(stdout or "")
+        if error_events:
+            return "\n".join(error_events).strip()[-limit:]
         if plain_lines:
             return "\n".join(plain_lines).strip()[-limit:]
         return f"{prefix} exited {returncode}"
@@ -768,9 +820,9 @@ class HerdrFleetWorkerExecutor:
                             archived = ""
                         tail = "\n".join(archived.splitlines()[-80:])
                         if status in ("ERROR", "FAILED_STARTUP"):
-                            matched = v1_driver.detect_quota_exhausted_screen(tail)
+                            matched = self._detect_screen_quota(tail)
                         else:
-                            matched = resources.detect_quota_exhausted(tail)
+                            matched = self._detect_audit_quota(tail, "")
                         if matched:
                             redacted = self._redact_quota_text(matched)
                             details.update(
@@ -1045,13 +1097,19 @@ class HerdrFleetWorkerExecutor:
                 with buf_lock:
                     err_quiet = now - last_err_activity[0]
                     out_quiet = now - last_out_activity[0]
+                    err_dropped = len(err_chunks) > 60
+                    out_dropped = len(out_chunks) > 60
                     err_tail = "".join(err_chunks[-60:])
                     out_tail = "".join(out_chunks[-60:])
+                if err_dropped and "\n" in err_tail:
+                    err_tail = err_tail.split("\n", 1)[1]
+                if out_dropped and "\n" in out_tail:
+                    out_tail = out_tail.split("\n", 1)[1]
                 matched = None
                 if err_quiet >= 0.4 and err_tail.strip():
-                    matched = v1_driver.detect_quota_exhausted_screen(err_tail)
+                    matched = HerdrFleetWorkerExecutor._detect_screen_quota(err_tail)
                 if not matched and out_quiet >= 0.4 and out_tail.strip():
-                    matched = v1_driver.detect_quota_exhausted_screen(out_tail)
+                    matched = HerdrFleetWorkerExecutor._detect_screen_quota(out_tail)
                 if matched:
                     quota_hits += 1
                     if quota_hits >= 2:
@@ -1133,8 +1191,10 @@ class HerdrFleetWorkerExecutor:
                 diag = "\n".join(part for part in (error, remote_output) if part)
                 failed = {"ok": False, "status": "FAILED", "error": error}
                 if remote_output:
-                    failed["output_tail"] = remote_output[-4000:]
-                matched = resources.detect_quota_exhausted(diag)
+                    failed["output_tail"] = self._audit_error_excerpt(
+                        remote_output, error, 1, prefix="Remote worker", limit=4000,
+                    )
+                matched = self._detect_audit_quota(remote_output, error)
                 if matched:
                     return self._remote_quota_failure(handle, matched, diag, kill_session=False)
                 return failed
@@ -1149,7 +1209,7 @@ class HerdrFleetWorkerExecutor:
                     except Exception:
                         live_tail = ""
                 self._observe_captured_output(handle, text=live_tail, source="screen")
-                live_matched = v1_driver.detect_quota_exhausted_screen(live_tail) if live_tail else None
+                live_matched = self._detect_screen_quota(live_tail) if live_tail else None
                 if live_matched:
                     live_quota_hits += 1
                     if live_quota_hits >= 2:
@@ -1167,7 +1227,7 @@ class HerdrFleetWorkerExecutor:
                         except Exception:
                             live_tail = ""
                     self._observe_captured_output(handle, text=live_tail, source="screen")
-                    live_matched = v1_driver.detect_quota_exhausted_screen(live_tail) if live_tail else None
+                    live_matched = self._detect_screen_quota(live_tail) if live_tail else None
                     if live_matched:
                         return self._remote_quota_failure(handle, live_matched, live_tail, kill_session=True)
                 return {"ok": False, "status": "TIMEOUT", "error": outcome.get("error", "")}
@@ -1176,7 +1236,7 @@ class HerdrFleetWorkerExecutor:
 
         if handle["task"].readonly:
             remote_output = self._read_remote_output(handle)
-            matched = resources.detect_quota_exhausted(remote_output) if remote_output else None
+            matched = self._detect_audit_quota(remote_output, "") if remote_output else None
             if matched:
                 return self._remote_quota_failure(handle, matched, remote_output, kill_session=False)
             return {"ok": True, "status": "READY"}
@@ -1189,7 +1249,7 @@ class HerdrFleetWorkerExecutor:
         remote_base_sha = str(handle.get("remote_base_sha") or "")
         if remote_base_sha and fetched.get("sha") == remote_base_sha:
             remote_output = self._read_remote_output(handle)
-            matched = resources.detect_quota_exhausted(remote_output) if remote_output else None
+            matched = self._detect_audit_quota(remote_output, "") if remote_output else None
             if matched:
                 return self._remote_quota_failure(handle, matched, remote_output, kill_session=False)
         imported = self._import_remote_ref_safely(
