@@ -29,6 +29,7 @@ _SAFE_L2_PROBE_TOKENS = frozenset({
 })
 _VERSION_PROBE_MARKERS = frozenset({"--version", "-v", "version"})
 _HELP_PROBE_MARKERS = frozenset({"--help", "-h", "help"})
+_SAFE_HELP_SUBCOMMANDS = frozenset({"exec", "models"})
 _UNSAFE_PROBE_TOKEN_CHARS = frozenset("/\\;|&$`\n\r><")
 
 _HOST_CLI_HOME_MARKERS = (
@@ -598,14 +599,29 @@ def _check_safe_probe_argv(tokens: Sequence[str], field: str, errors: list[str])
             )
             continue
         names.append(str(token).strip().lower())
-    if field == "version_argv" and not any(name in _VERSION_PROBE_MARKERS for name in names):
-        errors.append(
-            f"{field} must contain a version identifier (--version, -V, -v, or version)"
-        )
-    elif field == "help_argv" and not any(name in _HELP_PROBE_MARKERS for name in names):
-        errors.append(
-            f"{field} must contain a help identifier (--help, -h, or help)"
-        )
+    if len(names) != len(tokens):
+        return
+    if field == "version_argv":
+        if len(names) != 1 or names[0] not in _VERSION_PROBE_MARKERS:
+            errors.append(
+                f"{field} must be a single version flag/token (--version, -V, -v, or version)"
+            )
+    elif field == "help_argv":
+        if len(names) > 2:
+            errors.append(f"{field} may contain at most 2 read-only help tokens")
+            return
+        if len(names) == 1:
+            if names[0] not in _HELP_PROBE_MARKERS:
+                errors.append(f"{field} must contain a help identifier (--help, -h, or help)")
+        else:
+            valid_two = (
+                (names[0] in _SAFE_HELP_SUBCOMMANDS and names[1] in {"--help", "-h"})
+                or (names[0] == "help" and names[1] in _SAFE_HELP_SUBCOMMANDS)
+            )
+            if not valid_two:
+                errors.append(
+                    f"{field} must be [<subcommand>, --help|-h] or [help, <subcommand>] for safe read-only help probing"
+                )
 
 
 def _validate_discovery(discovery: Mapping[str, Any], errors: list[str]) -> None:

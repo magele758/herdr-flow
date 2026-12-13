@@ -715,9 +715,11 @@ def run_post_task_check(
         batches = [*handoffs.values(), {**common, "observations": strong}]
         for batch in batches:
             context = {**common, **{key: _text(batch.get(key)) for key in context_keys}}
+            batch_attempt = _text(context.get("attempt_id"))
             for signature, event in _object(batch.get("observations")).items():
-                if signature not in clues and _object(event):
-                    clues.add(signature)
+                dedup_key = _digest([signature, batch_attempt]) if batch_attempt else signature
+                if dedup_key not in clues and _object(event):
+                    clues.add(dedup_key)
                     result["events"].append({**context, **event, "event_id": uuid.uuid4().hex})
         if len(result["events"]) > len(model_events):
             seen[scope] = sorted(clues)

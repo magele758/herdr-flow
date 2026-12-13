@@ -663,6 +663,20 @@ class ShadowSandboxSelftestCompatTests(unittest.TestCase):
             self.assertEqual(env["OMP_CODING_AGENT_DIR"], str(probe_root / ".omp" / "agent"))
             self.assertTrue((probe_root / ".omp" / "agent" / "models.yml").is_file())
 
+    def test_file_symlink_target_mutation_is_detected(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            fake_home = Path(td) / "host-home"
+            cli_home = fake_home / ".codex"
+            cli_home.mkdir(parents=True)
+            real_cfg = fake_home / "shared-config.toml"
+            real_cfg.write_text("model = 'before'\n", encoding="utf-8")
+            (cli_home / "config.toml").symlink_to(real_cfg)
+
+            before = shadow_sandbox.snapshot_host_cli_home_meta("codex", real_home=fake_home)
+            real_cfg.write_text("model = 'mutated-behind-file-symlink'\n", encoding="utf-8")
+            after = shadow_sandbox.snapshot_host_cli_home_meta("codex", real_home=fake_home)
+            self.assertFalse(shadow_sandbox.host_cli_home_untouched(before, after))
+
 
 if __name__ == "__main__":
     unittest.main()

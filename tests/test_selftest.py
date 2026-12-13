@@ -1331,6 +1331,75 @@ class L2ProbesAndL3EvolutionTests(unittest.TestCase):
         self.assertEqual(cat.status, "FAIL")
         self.assertIn("host_cli_home_mutated", cat.summary + cat.detail + cat.failure_domain)
 
+    def test_nested_subarray_error_in_json_response_is_rejected(self) -> None:
+        nonce = "HFLOW_SMOKE_subarr12"
+        payload = json.dumps([
+            [{"type": "error", "error": "upstream_error"}],
+            {"type": "result", "result": nonce},
+        ])
+        text, ok = selftest.extract_assistant_smoke_text(payload, "", cli="claude")
+        self.assertFalse(ok)
+        self.assertEqual(text, "")
+
+    def test_live_smoke_uses_discovered_catalog_and_canonical_cli_and_no_raw_cursor_preprobe(self) -> None:
+        from hflow import model_stack as ms, v1_driver
+
+        grok_cat = ms.CatalogSnapshot(
+            clis={
+                "grok": ms.CliCatalogEntry(
+                    binary="/opt/custom/my-grok",
+                    ok=True,
+                    models=[
+                        ms.DiscoveredModel(
+                            cli="grok", model_id="grok-5", family="grok",
+                            context_tokens=600_000, source="grok-cli",
+                        ),
+                    ],
+                )
+            }
+        )
+        # Cold-start catalog passed directly into policy gate allows 600k bare grok-5
+        reason_ok, _ = selftest._smoke_model_policy_reason("grok", "grok-5", catalog=grok_cat)
+        self.assertEqual(reason_ok, "")
+        # Custom wrapper binary path is normalized to canonical cli so fast models remain blocked
+        reason_fast, domain_fast = selftest._smoke_model_policy_reason("/opt/custom/my-grok", "grok-5-fast", catalog=grok_cat)
+        self.assertEqual(domain_fast, "policy_blocked")
+        self.assertTrue(reason_fast)
+
+        # Cursor live-smoke uses cli_metas['cursor-agent']['unified_cursor'] without calling host cursor_agent_is_unified
+        with TemporaryDirectory() as tmp:
+            fake_home = Path(tmp) / "host-home"
+            for marker in _PROTECTED_HOME_MARKERS:
+                (fake_home / marker).mkdir(parents=True, exist_ok=True)
+            (fake_home / ".claude.json").write_text("{}", encoding="utf-8")
+
+            def fake_run(cmd, **_kw):
+                nonce = next((p.split(":")[-1].strip() for p in cmd if "HFLOW_SMOKE_" in str(p)), "")
+                return _proc(json.dumps({"type": "result", "result": nonce}) + "\n")
+
+            cli_metas = {
+                "cursor-agent": {
+                    "binary": "cursor-agent",
+                    "installed": True,
+                    "path": "/fake/bin/cursor-agent",
+                    "healthy": True,
+                    "unified_cursor": False,
+                }
+            }
+            with mock.patch.object(Path, "home", return_value=fake_home), mock.patch.object(
+                v1_driver, "cursor_agent_is_unified", side_effect=AssertionError("raw host cursor --help must not run")
+            ):
+                chk = selftest._run_live_smoke(
+                    cli_metas,
+                    smoke_runner="cursor-mid",
+                    ledger=Ledger(db_path=Path(tmp) / "ledger.db"),
+                    record_incidents_flag=False,
+                    run_cmd=fake_run,
+                    sandbox_mode="shadow",
+                    custom_run_cmd=True,
+                )
+            self.assertEqual(chk.status, "PASS", chk.summary + " " + chk.detail)
+
 
 class IncidentFixtureReplayTests(unittest.TestCase):
     """Auto-discover and replay every tests/fixtures/incidents/*.json in L0."""

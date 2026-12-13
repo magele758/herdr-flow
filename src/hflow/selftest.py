@@ -2008,6 +2008,7 @@ def _probe_models_with_stack(
     which_fn: Callable[[str], str | None],
     run_cmd: Callable[..., subprocess.CompletedProcess[Any]],
     sandbox_mode: str = "shadow",
+    discovered_catalog_out: dict[str, Any] | None = None,
 ) -> list[CheckResult]:
     """Validate live model catalogs using model_stack when available."""
     results: list[CheckResult] = []
@@ -2043,15 +2044,18 @@ def _probe_models_with_stack(
     catalog = None
     discover_error: Exception | None = None
     try:
+        catalog = discover_fn(clis=installed_clis, which=which_fn, run_cmd=discovery_run)
+        if catalog is not None and discovered_catalog_out is not None:
+            discovered_catalog_out["catalog"] = catalog
+    except TypeError:
         try:
-            catalog = discover_fn(clis=installed_clis, which=which_fn, run_cmd=discovery_run)
-        except TypeError:
-            try:
-                catalog = discover_fn(clis=installed_clis)
-            except Exception as exc:
-                discover_error = exc
+            catalog = discover_fn(clis=installed_clis)
+            if catalog is not None and discovered_catalog_out is not None:
+                discovered_catalog_out["catalog"] = catalog
         except Exception as exc:
             discover_error = exc
+    except Exception as exc:
+        discover_error = exc
     finally:
         after_host = {} if kernel_enforced else _snapshot_all_host_cli_homes()
     if not kernel_enforced:
@@ -2405,8 +2409,8 @@ def _smoke_content_to_text(content: Any) -> str:
     return ""
 
 
-def _iter_json_objects(text: str) -> list[dict[str, Any]]:
-    objects: list[dict[str, Any]] = []
+def _iter_json_values(text: str) -> list[Any]:
+    values: list[Any] = []
     seen: set[str] = set()
     candidates = [(text or "").strip()]
     candidates.extend(line.strip() for line in (text or "").splitlines() if line.strip())
@@ -2418,10 +2422,23 @@ def _iter_json_objects(text: str) -> list[dict[str, Any]]:
             parsed = json.loads(raw)
         except ValueError:
             continue
-        if isinstance(parsed, dict):
-            objects.append(parsed)
-        elif isinstance(parsed, list):
-            objects.extend(item for item in parsed if isinstance(item, dict))
+        if isinstance(parsed, (dict, list)):
+            values.append(parsed)
+    return values
+
+
+def _flatten_json_dicts(value: Any, out: list[dict[str, Any]]) -> None:
+    if isinstance(value, dict):
+        out.append(value)
+    elif isinstance(value, list):
+        for item in value:
+            _flatten_json_dicts(item, out)
+
+
+def _iter_json_objects(text: str) -> list[dict[str, Any]]:
+    objects: list[dict[str, Any]] = []
+    for parsed in _iter_json_values(text):
+        _flatten_json_dicts(parsed, objects)
     return objects
 
 
@@ -2454,7 +2471,7 @@ def _json_object_is_error(event: dict[str, Any]) -> bool:
 
 
 def _json_stream_has_error(text: str) -> bool:
-    return any(_json_object_is_error(event) for event in _iter_json_objects(text))
+    return any(_json_value_is_error(value) for value in _iter_json_values(text))
 
 
 def _extract_codex_jsonl_assistant(stdout: str) -> tuple[str, bool]:
@@ -2736,26 +2753,59 @@ def _normalize_sandbox_mode(sandbox_mode: str | None) -> str:
     return mode if mode in {"shadow", "host"} else "shadow"
 
 
-def _smoke_model_policy_reason(cli: str, model_id: str) -> tuple[str, str]:
+def _smoke_model_policy_reason(
+    cli: str,
+    model_id: str,
+    *,
+    catalog: Any = None,
+) -> tuple[str, str]:
     """Return (reason, failure_domain) when smoke_model is blocked by policy."""
     target = str(model_id or "").strip()
     if not target or model_stack is None:
         return "", ""
+    canon = executor_manifest.canonical_cli_name(cli)
+    if catalog is not None and canon not in CODING_CLI_BINARIES:
+        cat_clis = getattr(catalog, "clis", None)
+        if isinstance(cat_clis, dict):
+            for cli_key, entry in cat_clis.items():
+                entry_bin = str(getattr(entry, "binary", "") or "").strip()
+                if entry_bin and (entry_bin == str(cli).strip() or Path(entry_bin).name == Path(str(cli).strip()).name):
+                    canon = executor_manifest.canonical_cli_name(cli_key)
+                    break
     stack_cls = getattr(model_stack, "ModelStack", None)
     reason = ""
     stack_policy_ready = False
     if callable(stack_cls):
         try:
-            stack = stack_cls()
-            disabled_fn = getattr(stack, "disabled_model_reason", None)
-            if callable(disabled_fn):
-                reason = str(disabled_fn(cli, target) or "")
-                stack_policy_ready = True
+            stack = stack_cls(catalog=catalog) if catalog is not None else stack_cls()
+        except TypeError:
+            try:
+                stack = stack_cls()
+            except Exception:
+                stack = None
         except Exception:
-            reason = ""
-            stack_policy_ready = False
+            stack = None
+        if stack is not None:
+            if canon not in CODING_CLI_BINARIES:
+                execs_fn = getattr(stack, "executors", None)
+                if callable(execs_fn):
+                    try:
+                        for cli_key, meta in (execs_fn() or {}).items():
+                            cfg_bin = str((meta or {}).get("bin") or "").strip()
+                            if cfg_bin and (cfg_bin == str(cli).strip() or Path(cfg_bin).name == Path(str(cli).strip()).name):
+                                canon = executor_manifest.canonical_cli_name(cli_key)
+                                break
+                    except Exception:
+                        pass
+            try:
+                disabled_fn = getattr(stack, "disabled_model_reason", None)
+                if callable(disabled_fn):
+                    reason = str(disabled_fn(canon or cli, target) or "")
+                    stack_policy_ready = True
+            except Exception:
+                reason = ""
+                stack_policy_ready = False
     cursor_banned = False
-    canon = executor_manifest.canonical_cli_name(cli)
     banned_fn = getattr(model_stack, "is_banned_cursor_model", None)
     if canon == "cursor-agent" and callable(banned_fn):
         try:
@@ -2840,6 +2890,7 @@ def _run_live_smoke(
     smoke_model: str | None = None,
     sandbox_mode: str = "shadow",
     custom_run_cmd: bool = False,
+    catalog: Any = None,
 ) -> CheckResult:
     started = time.monotonic()
     selected = smoke_runner.strip()
@@ -2882,7 +2933,26 @@ def _run_live_smoke(
 
     with tempfile.TemporaryDirectory(prefix="hflow-smoke-") as tmp_dir:
         tmp_ledger = ledger or Ledger(db_path=Path(tmp_dir) / "smoke.db")
-        rm = ResourceManager(tmp_ledger)
+        discovered_catalog = catalog
+        stack_inst = None
+        if discovered_catalog is not None and model_stack is not None:
+            stack_cls = getattr(model_stack, "ModelStack", None)
+            if callable(stack_cls):
+                try:
+                    stack_inst = stack_cls(catalog=discovered_catalog)
+                except Exception:
+                    stack_inst = None
+        cursor_meta = cli_metas.get("cursor-agent") if isinstance(cli_metas.get("cursor-agent"), dict) else None
+        unified_override = (
+            bool(cursor_meta.get("unified_cursor"))
+            if cursor_meta is not None and "unified_cursor" in cursor_meta
+            else None
+        )
+        rm = ResourceManager(
+            tmp_ledger,
+            model_stack_instance=stack_inst,
+            unified_cursor_override=unified_override,
+        )
         profile = rm._profile(runner_id)
         if profile is None:
             return _annotate_live_smoke_result(
@@ -2896,9 +2966,22 @@ def _run_live_smoke(
                 sandbox_mode=mode,
                 host_untouched=host_untouched,
             )
+        canonical_cli = ""
+        try:
+            executor = rm._stack().runner_executor(runner_id)
+            if executor is not None:
+                canonical_cli = str(executor[0] or "").strip()
+        except Exception:
+            canonical_cli = ""
+        if not canonical_cli:
+            canonical_cli = executor_manifest.canonical_cli_name(profile.binary)
         model_slug = _smoke_model_slug(smoke_model)
         if model_slug:
-            policy_reason, policy_domain = _smoke_model_policy_reason(profile.binary, model_slug)
+            policy_reason, policy_domain = _smoke_model_policy_reason(
+                canonical_cli or profile.binary,
+                model_slug,
+                catalog=discovered_catalog,
+            )
             if policy_reason:
                 return _annotate_live_smoke_result(
                     CheckResult(
@@ -2917,7 +3000,7 @@ def _run_live_smoke(
         prompt = f"Reply with exactly the token: {nonce}"
         cmd = rm.build_headless_cmd(runner_id, prompt, readonly=profile.supports_readonly)
         if model_slug:
-            manifest = _load_cli_manifest(profile.binary)
+            manifest = _load_cli_manifest(canonical_cli or profile.binary)
             model_flag = manifest.argv.model_flag if manifest is not None else "--model"
             cmd = _override_cmd_model(cmd, model_slug, model_flag=model_flag or "--model")
         proc: subprocess.CompletedProcess[Any]
@@ -2928,7 +3011,7 @@ def _run_live_smoke(
             if mode == "shadow":
                 use_sandbox_exec = not custom_run_cmd
                 probe = shadow_sandbox.run_shadow_probe(
-                    profile.binary,
+                    canonical_cli or profile.binary,
                     cmd,
                     model_id=str(profile.model_id or ""),
                     nonce=nonce,
@@ -3252,6 +3335,7 @@ def run_l2_probes(
         )
 
     # Live model catalog sanity (once per listable CLI)
+    discovered_catalog_box: dict[str, Any] = {}
     if model_stack is not None:
         results.extend(
             _probe_models_with_stack(
@@ -3261,6 +3345,7 @@ def run_l2_probes(
                 which_fn=which_fn,
                 run_cmd=run_fn,
                 sandbox_mode=mode,
+                discovered_catalog_out=discovered_catalog_box,
             )
         )
     else:
@@ -3319,6 +3404,7 @@ def run_l2_probes(
                 smoke_model=smoke_model,
                 sandbox_mode=mode,
                 custom_run_cmd=run_cmd is not None,
+                catalog=discovered_catalog_box.get("catalog"),
             )
         )
 

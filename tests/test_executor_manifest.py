@@ -202,14 +202,14 @@ class ExecutorManifestTests(unittest.TestCase):
             ["-V"],
             ["-v"],
             ["version"],
-            ["models", "--version"],
-            ["exec", "--version"],
         )
         help_allowed = (
             ["--help"],
             ["-h"],
             ["help"],
             ["exec", "--help"],
+            ["models", "--help"],
+            ["help", "exec"],
         )
         for argv in version_allowed:
             with self.subTest(field="version_argv", argv=argv):
@@ -241,6 +241,10 @@ class ExecutorManifestTests(unittest.TestCase):
         self.assert_invalid({"cli": "custom", "help_argv": ["models"]}, "help_argv")
         self.assert_invalid({"cli": "custom", "version_argv": ["exec"]}, "version_argv")
         self.assert_invalid({"cli": "custom", "version_argv": ["models"]}, "version_argv")
+        self.assert_invalid({"cli": "codex", "version_argv": ["exec", "version"]}, "version_argv")
+        self.assert_invalid({"cli": "codex", "version_argv": ["exec", "--version"]}, "version_argv")
+        self.assert_invalid({"cli": "omp", "version_argv": ["models", "version"]}, "version_argv")
+        self.assert_invalid({"cli": "codex", "help_argv": ["exec", "help"]}, "help_argv")
         for argv in (["--help=1"], ["--version=full"], ["help=yes"]):
             with self.subTest(argv=argv):
                 self.assert_invalid({"cli": "custom", "version_argv": argv}, "version_argv")

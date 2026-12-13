@@ -3283,9 +3283,13 @@ class ModelStack:
         if cli == "claude" and (alias := _claude_rolling_alias(model)):
             if match is None and alias != model.lower():
                 match = _find_catalog_model(cli_models, alias)
-            if match is None or match.family in ("", "unknown"):
-                configured_models, _ = discover_claude_config(env=self._env, include_history=False)
-                match = _find_catalog_model(configured_models, alias)
+            configured_models, _ = discover_claude_config(env=self._env, include_history=False)
+            live_match = _find_catalog_model(configured_models, alias)
+            if live_match is not None and live_match.family not in ("", "unknown", "claude"):
+                # Live local proxy settings always beat a stale cached alias family.
+                match = live_match
+            elif match is None or match.family in ("", "unknown"):
+                match = live_match
         fam = match.family if match is not None and match.family not in ("", "unknown") else detect_model_family(model)
         if fam == "unknown" and cli in ("codex", "claude", "agy"):
             fam = default_fam
@@ -3689,6 +3693,18 @@ class ModelStack:
                     runners_up=tuple(m.model_id for _, m in relaxed[:3]),
                 )
 
+        if (
+            fb
+            and (rule.allow_providers or rule.deny_providers)
+            and cli_entry is not None
+            and cli_entry.ok
+            and not cli_entry.snapshot_unconfirmed
+            and cli_entry.models
+            and not _catalog_contains_model(cli_entry, fb)
+        ):
+            unavailable_warning = f"Fallback model '{fb}' is absent from confirmed {rule.cli} catalog"
+            fb = ""
+
         unavailable = not fb and bool(unavailable_warning or has_selection_policy())
         if unavailable and not unavailable_warning:
             unavailable_warning = f"No eligible model or fallback is available for '{canon}'"
@@ -3804,6 +3820,11 @@ def pin_slot(
     if canon not in rules:
         raise ValueError(f"Unknown model slot: {slot!r}. Known slots: {', '.join(rules)}")
     rule = rules[canon]
+    if canon in stack.disabled_slots():
+        raise ValueError(f"Model slot '{canon}' is disabled in config")
+    exec_meta = stack.executors().get(rule.cli) or {}
+    if not exec_meta.get("enabled", True):
+        raise ValueError(f"Executor '{rule.cli}' for slot '{canon}' is disabled in config")
 
     if rule.cli == "cursor-agent" and is_banned_cursor_model(mid) and not force:
         raise ValueError(

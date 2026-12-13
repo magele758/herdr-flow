@@ -510,11 +510,18 @@ class ResourceManager:
         health_ttl_secs: float = 300.0,
         auto_adapt: bool = False,
         model_stack_instance: model_stack.ModelStack | None = None,
+        unified_cursor_override: bool | None = None,
     ):
         self.ledger = ledger
         self.health_ttl_secs = health_ttl_secs
         self.auto_adapt = auto_adapt
         self._model_stack = model_stack_instance if model_stack_instance is not None else model_stack.ModelStack()
+        self._unified_cursor_override = unified_cursor_override
+
+    def _is_unified_cursor(self, binary: str) -> bool:
+        if self._unified_cursor_override is not None:
+            return bool(self._unified_cursor_override)
+        return v1_driver.cursor_agent_is_unified(binary)
 
     def _stack(self) -> model_stack.ModelStack:
         return self._model_stack
@@ -608,7 +615,7 @@ class ResourceManager:
         if family == "unknown":
             family = meta["default_family"]
         binary = str(meta["bin"] or cli)
-        unified_cursor = cli == "cursor-agent" and v1_driver.cursor_agent_is_unified(binary)
+        unified_cursor = cli == "cursor-agent" and self._is_unified_cursor(binary)
         readonly = meta["supports_readonly"]
         if readonly is None:
             readonly = not unified_cursor if cli == "cursor-agent" else bool(rule and rule.readonly_capable)
@@ -825,7 +832,7 @@ class ResourceManager:
             models_text = v1_driver.strip_ansi(_process_output(proc).decode("utf-8", errors="replace"))
             if proc.returncode != 0:
                 return f"{profile.binary} --list-models exited {proc.returncode}: {models_text.strip()}"
-            unified = v1_driver.cursor_agent_is_unified(profile.binary)
+            unified = self._is_unified_cursor(profile.binary)
             discovered, default_m = model_stack.parse_cursor_models(models_text, unified=unified)
             listed = {m.model_id for m in discovered}
             if default_m:
@@ -1185,7 +1192,7 @@ class ResourceManager:
     def _configured_options(
         self, profile: RunnerProfile, readonly: bool, cli: str, meta: dict, *, supports_effort: bool | None = None,
     ) -> list[str]:
-        unified_cursor = cli == "cursor-agent" and v1_driver.cursor_agent_is_unified(profile.binary)
+        unified_cursor = cli == "cursor-agent" and self._is_unified_cursor(profile.binary)
         try:
             config = self._stack()._config()
         except Exception:

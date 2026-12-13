@@ -239,19 +239,31 @@ def _empty_meta() -> dict[str, Any]:
 
 
 def _stat_meta(path: Path) -> dict[str, Any]:
-    """Record path identity via lstat. Never follows the final symlink."""
+    """Record path identity via lstat, plus target file metadata for file symlinks."""
     try:
         st = path.lstat()
     except OSError:
         return _empty_meta()
     is_symlink = stat.S_ISLNK(st.st_mode)
     symlink_target: str | None = None
+    target_meta: dict[str, Any] | None = None
     if is_symlink:
         try:
             symlink_target = os.readlink(path)
         except OSError:
             symlink_target = None
-    return {
+        try:
+            tst = path.stat()
+            if not stat.S_ISDIR(tst.st_mode):
+                target_meta = {
+                    "exists": True,
+                    "mtime_ns": int(getattr(tst, "st_mtime_ns", int(tst.st_mtime * 1_000_000_000))),
+                    "ino": int(tst.st_ino),
+                    "size": int(tst.st_size),
+                }
+        except OSError:
+            target_meta = {"exists": False}
+    meta: dict[str, Any] = {
         "exists": True,
         "mtime_ns": int(getattr(st, "st_mtime_ns", int(st.st_mtime * 1_000_000_000))),
         "ino": int(st.st_ino),
@@ -260,6 +272,9 @@ def _stat_meta(path: Path) -> dict[str, Any]:
         "is_symlink": bool(is_symlink),
         "symlink_target": symlink_target,
     }
+    if target_meta is not None:
+        meta["target_meta"] = target_meta
+    return meta
 
 
 def _resolved_under_home(path: Path, real_home: Path) -> Path | None:

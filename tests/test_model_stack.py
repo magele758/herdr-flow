@@ -2207,6 +2207,79 @@ class TestCatalogDrift(ModelStackBaseTestCase):
             diagnosis = ms.diagnose_stack(stack)
         self.assertEqual([d for d in diagnosis["drifts"] if d["cli"] == "codex"], drifts)
 
+    def test_f04_f06_f10_live_proxy_override_confirmed_omp_fallback_and_disabled_executor_pin(self) -> None:
+        from hflow import qa_closeout
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            claude_dir = root / ".claude"
+            claude_dir.mkdir()
+            (claude_dir / "settings.json").write_text(json.dumps({
+                "env": {
+                    "ANTHROPIC_BASE_URL": "https://proxy.example.invalid/v1",
+                    "ANTHROPIC_DEFAULT_SONNET_MODEL": "gpt-5",
+                }
+            }), encoding="utf-8")
+
+            # F04: Live Claude proxy overrides stale cached alias family AND config-only QA sees proxy env
+            stale_catalog = ms.CatalogSnapshot(
+                clis={
+                    "claude": ms.CliCatalogEntry(
+                        binary="claude",
+                        ok=True,
+                        models=[ms.DiscoveredModel(cli="claude", model_id="sonnet", family="claude", source="cache")],
+                    ),
+                }
+            )
+            env = {"HOME": str(root), "CLAUDE_CONFIG_DIR": str(claude_dir)}
+            stack = ms.ModelStack(catalog=stale_catalog, config={}, env=env)
+            resolved = stack.resolve_slot("claude:sonnet", refresh=False)
+            self.assertEqual(resolved.model_family, "openai")
+            with patch.dict(os.environ, env, clear=False):
+                self.assertEqual(qa_closeout.runner_family("claude:sonnet", config={}), "openai")
+                chosen = qa_closeout.select_audit_runner("codex", ["claude:sonnet", "grok"], config={})
+                self.assertEqual(chosen, "grok")
+
+            # F06: Confirmed OMP catalog with only denied providers rejects static unconfirmed fallback
+            omp_catalog = ms.CatalogSnapshot(
+                clis={
+                    "omp": ms.CliCatalogEntry(
+                        binary="omp",
+                        ok=True,
+                        models=[
+                            ms.DiscoveredModel(
+                                cli="omp", model_id="blocked/glm-5", provider="blocked", family="glm", source="omp",
+                            )
+                        ],
+                    )
+                }
+            )
+            omp_cfg = {
+                "model_stack": {
+                    "slots": {
+                        "omp-custom": {
+                            "cli": "omp",
+                            "family": "glm",
+                            "allow_providers": ["allowed"],
+                            "fallback_model": "allowed/nonexistent-glm",
+                        }
+                    }
+                }
+            }
+            omp_stack = ms.ModelStack(catalog=omp_catalog, config=omp_cfg, env=env)
+            omp_res = omp_stack.resolve_slot("omp-custom", refresh=False)
+            self.assertEqual(omp_res.source, "unavailable")
+            self.assertEqual(omp_res.model_id, "")
+
+            # F10: pin_slot refuses saving a pin on a disabled executor
+            cfg_path = root / "config.json"
+            cfg_path.write_text(json.dumps({
+                "executors": {"omp": {"enabled": False}},
+            }), encoding="utf-8")
+            with self.assertRaises(ValueError) as raised:
+                ms.pin_slot("omp", "blocked/glm-5", catalog=omp_catalog, config_path=cfg_path)
+            self.assertIn("disabled", str(raised.exception).lower())
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -429,16 +429,27 @@ class AdaptFingerprintTests(unittest.TestCase):
         path = "/Users/" + "fixture-user/work/cli.json"
         token = "sk" + "-1234567890abcdefghij"
         detail = f"Deprecated: --fixture-flag, details at {path}, token {token}"
-        for attempt_id in ("attempt-one", "attempt-two"):
-            observation = adapt_observer.ObservationEvent(
-                cli="codex", attempt_id=attempt_id, signal_kind="flag_deprecation", source="stderr", detail=detail,
-            )
-            result = self._check_codex(attempt_id=attempt_id, observations=[observation, observation])
-            self.assertEqual(len(result["events"]), 1 if attempt_id == "attempt-one" else 0)
+        obs_one = adapt_observer.ObservationEvent(
+            cli="codex", attempt_id="attempt-one", signal_kind="flag_deprecation", source="stderr", detail=detail,
+        )
+        # Same attempt deduplicates duplicate observations both within one call and across retries.
+        first = self._check_codex(attempt_id="attempt-one", observations=[obs_one, obs_one])
+        self.assertEqual(len(first["events"]), 1)
+        self.assertEqual(first["events"][0]["attempt_id"], "attempt-one")
+        repeat_same_attempt = self._check_codex(attempt_id="attempt-one", observations=[obs_one])
+        self.assertEqual(len(repeat_same_attempt["events"]), 0)
+        # Distinct attempt receives its own attributed drift event instead of being dropped.
+        obs_two = adapt_observer.ObservationEvent(
+            cli="codex", attempt_id="attempt-two", signal_kind="flag_deprecation", source="stderr", detail=detail,
+        )
+        second = self._check_codex(attempt_id="attempt-two", observations=[obs_two])
+        self.assertEqual(len(second["events"]), 1)
+        self.assertEqual(second["events"][0]["attempt_id"], "attempt-two")
 
         adapt = adapt_hooks.adapt_dir(self.hflow_home)
-        events = adapt_hooks.list_adapt_events(hflow_home=self.hflow_home, cli="codex", limit=1)
-        self.assertEqual([event["kind"] for event in events], ["flag_deprecation"])
+        events = adapt_hooks.list_adapt_events(hflow_home=self.hflow_home, cli="codex", limit=5)
+        self.assertEqual([event["attempt_id"] for event in events], ["attempt-one", "attempt-two"])
+        self.assertEqual([event["kind"] for event in events], ["flag_deprecation", "flag_deprecation"])
         self.assertEqual(adapt_hooks.list_adapt_events(hflow_home=self.hflow_home, cli="grok"), [])
         for path_to_check in (adapt / "events.jsonl", adapt / "fingerprints.json"):
             if path_to_check.exists():

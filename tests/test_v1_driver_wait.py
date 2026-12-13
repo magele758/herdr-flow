@@ -1566,6 +1566,22 @@ class ManifestDriverWiringTests(unittest.TestCase):
         self.assertNotIn("4.7@500k", str(raised.exception))
         self.assertIn("long-context", str(raised.exception))
 
+    def test_v1_telemetry_initializes_ledger_on_fresh_install(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            hflow_home = Path(td) / "fresh-hflow-home"
+            self.assertFalse((hflow_home / "ledger.db").exists())
+            with patch.dict(os.environ, {"HFLOW_HOME": str(hflow_home)}, clear=False):
+                v1_driver._record_v1_telemetry(
+                    "codex", ok=True, outcome="done", duration_secs=1.5, scope_id="batch-fresh",
+                )
+            self.assertTrue((hflow_home / "ledger.db").is_file())
+            from hflow.ledger import Ledger
+
+            ledger = Ledger(db_path=hflow_home / "ledger.db")
+            stats = ledger.summarize_runner_telemetry(group_by="runner")
+            self.assertIn("codex", stats)
+            self.assertEqual(stats["codex"].total, 1)
+
 
 if __name__ == "__main__":
     unittest.main()

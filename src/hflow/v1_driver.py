@@ -136,14 +136,40 @@ def effective_cursor_tier_models(unified: bool | None = None) -> dict[str, str]:
             pass
     return models
 
+_STDLIB_SUBPROCESS_RUN = subprocess.run
+
+
 @lru_cache(maxsize=16)
 def cursor_agent_is_unified(binary: str = "cursor-agent") -> bool:
     """Detect whether local `cursor-agent` is the unified Grok Build TUI (`--always-approve`)."""
     if not shutil.which(binary):
         return False
     try:
+        cmd: list[str] = [binary, "--help"]
+        env: dict[str, str] | None = None
+        if subprocess.run is _STDLIB_SUBPROCESS_RUN:
+            from . import shadow_sandbox
+
+            with tempfile.TemporaryDirectory(prefix="hflow-cursor-dialect-") as probe_dir:
+                probe_path = Path(probe_dir)
+                env = shadow_sandbox.build_shadow_env("cursor-agent", probe_path)
+                wrapped, used, _ = shadow_sandbox.wrap_sandbox_exec_cmd(
+                    cmd, probe_path, allow_network=False
+                )
+                proc = subprocess.run(
+                    wrapped if used else cmd,
+                    env=env,
+                    stdin=subprocess.DEVNULL,
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.STDOUT,
+                    text=True,
+                    timeout=5,
+                    check=False,
+                )
+                out = proc.stdout or ""
+                return "--always-approve" in out and "--permission-mode" in out
         proc = subprocess.run(
-            [binary, "--help"],
+            cmd,
             stdin=subprocess.DEVNULL,
             stdout=subprocess.PIPE,
             stderr=subprocess.STDOUT,
@@ -853,7 +879,7 @@ def available_mid_pool(available_pool: tuple[str, ...] | None = None) -> list[st
 
 
 def _v1_existing_ledger():
-    """Open default Ledger ONLY if ledger.db already exists and not under unisolated mock hc_get."""
+    """Open default Ledger (initializing on fresh v1 runs), skipping unisolated mock hc_get tests."""
     try:
         from .contracts import ENV_HFLOW_HOME, ENV_HFLOW_LEDGER_DB, default_ledger_path
         from .ledger import Ledger
@@ -863,8 +889,7 @@ def _v1_existing_ledger():
         ):
             return None
         db_path = default_ledger_path()
-        if not db_path.is_file():
-            return None
+        db_path.parent.mkdir(parents=True, exist_ok=True)
         return Ledger(db_path=db_path)
     except Exception:
         return None

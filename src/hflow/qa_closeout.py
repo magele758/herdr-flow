@@ -73,7 +73,7 @@ def _family_stack(stack: Any, config: Mapping[str, Any] | None) -> Any:
         return stack
     if config is None:
         return None
-    return ModelStack(config=dict(config), env={}, catalog=CatalogSnapshot())
+    return ModelStack(config=dict(config), catalog=CatalogSnapshot())
 
 
 def _resolved_model_family(
