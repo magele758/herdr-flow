@@ -3707,6 +3707,12 @@ class ModelStack:
         if fb and (disabled_reason := self.disabled_model_reason(rule.cli, fb)):
             unavailable_warning = f"Fallback model '{fb}' for '{canon}' was rejected: {disabled_reason}"
             fb = ""
+        if fb and (fb_match := _find_catalog_model(cli_models, fb)) is not None and _is_retired_model(fb_match, time.time()):
+            unavailable_warning = f"Fallback model '{fb}' for '{canon}' is retired"
+            fb = ""
+        if fb and any(_matches_pattern(fb, pat) for pat in (*rule.exclude_patterns, *global_excludes)):
+            unavailable_warning = f"Fallback model '{fb}' for '{canon}' is excluded by slot policy"
+            fb = ""
         if fb and fb.lower() == canary_id:
             unavailable_warning = f"No stable model is available for '{canon}'"
             fb = ""

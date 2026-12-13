@@ -2008,6 +2008,116 @@ class ManifestDriverWiringTests(unittest.TestCase):
                     self.assertNotIn("retired-gateway/glm-4", non_retired_cmd)
                     self.assertEqual(non_retired_profile.model_id, "healthy-gateway/glm-5")
 
+                    # 1) Explicit alias failure writes canonical cli:model key so alias + slot both honor backoff.
+                    alias_ledger = Ledger(db_path=root / "alias-backoff.db")
+                    alias_rm = resources.ResourceManager(alias_ledger)
+                    alias_health = alias_rm.record_runtime_failure(
+                        "omp-glm:canary-gateway/glm-5", "usage limit reached",
+                    )
+                    self.assertEqual(alias_health.runner_id, "omp:canary-gateway/glm-5")
+                    with self.assertRaises(ValueError):
+                        v1_driver._interactive_runner_command(
+                            "omp-glm:canary-gateway/glm-5", "go", hflow_home, str(hflow_home),
+                            ledger_db=alias_ledger.db_path,
+                        )
+                    with self.assertRaises(ValueError):
+                        alias_rm.build_headless_cmd("omp-glm:canary-gateway/glm-5", "go")
+
+                    # 2) Remote build_headless_cmd checks target host backoff (not local expired backoff).
+                    remote_ledger = Ledger(db_path=root / "remote-backoff.db")
+                    remote_ledger.upsert_runner_health(RunnerHealth(
+                        runner_id="omp:canary-gateway/glm-5", host_id="local", status="blocked",
+                        failure_domain="quota_exhausted", reason="expired local",
+                        checked_at=past - 1800.0, retry_after=past,
+                    ))
+                    remote_rm = resources.ResourceManager(remote_ledger)
+                    remote_rm.record_runtime_failure(
+                        "omp", "usage limit reached", host_id="ubuntu",
+                        binary="omp", model_id="canary-gateway/glm-5", policy="canary",
+                    )
+                    with patch("hflow.model_stack.random.random", return_value=0.1):
+                        remote_cmd = remote_rm.build_headless_cmd("omp", "go", host_ids=("ubuntu",))
+                    self.assertIn("healthy-gateway/glm-5", remote_cmd)
+                    self.assertNotIn("canary-gateway/glm-5", remote_cmd)
+
+                    # 3) Retired previous_stable + fallback_model cannot be resurrected via static fallback.
+                    only_retired_cat = model_stack.CatalogSnapshot(
+                        clis={
+                            "omp": model_stack.CliCatalogEntry(
+                                binary="omp",
+                                ok=True,
+                                models=[
+                                    model_stack.DiscoveredModel(
+                                        cli="omp", model_id="retired-gateway/glm-4",
+                                        provider="retired-gateway", family="glm", source="omp",
+                                        retirement_at="2020-01-01T00:00:00Z",
+                                    ),
+                                    model_stack.DiscoveredModel(
+                                        cli="omp", model_id="canary-gateway/glm-5",
+                                        provider="canary-gateway", family="glm", source="omp",
+                                    ),
+                                ],
+                            ),
+                        }
+                    )
+                    model_stack.save_catalog(only_retired_cat)
+                    (hflow_home / "config.json").write_text(json.dumps({
+                        "model_stack": {
+                            "slots": {
+                                "omp": {
+                                    "family": "glm",
+                                    "include_patterns": [],
+                                    "policy": "canary",
+                                    "previous_stable": "retired-gateway/glm-4",
+                                    "fallback_model": "retired-gateway/glm-4",
+                                    "canary_model": "canary-gateway/glm-5",
+                                    "canary_ratio": 0.5,
+                                }
+                            }
+                        }
+                    }), encoding="utf-8")
+                    with patch("hflow.model_stack.random.random", return_value=0.9):
+                        resolved_retired = model_stack.ModelStack().resolve_slot("omp", refresh=False)
+                        self.assertEqual(resolved_retired.source, "unavailable")
+                        with self.assertRaises(ValueError):
+                            v1_driver._interactive_runner_command(
+                                "omp", "go", hflow_home, str(hflow_home), ledger_db=alias_ledger.db_path,
+                            )
+                        with self.assertRaises(ValueError):
+                            resources.ResourceManager(alias_ledger).build_headless_cmd("omp", "go")
+
+                    # 4) Without a catalog, canary backoff fallback still respects slot exclude_patterns.
+                    empty_cat = model_stack.CatalogSnapshot(clis={})
+                    model_stack.save_catalog(empty_cat)
+                    (hflow_home / "config.json").write_text(json.dumps({
+                        "model_stack": {
+                            "slots": {
+                                "omp": {
+                                    "family": "glm",
+                                    "include_patterns": [],
+                                    "exclude_patterns": ["excluded-gateway/*"],
+                                    "policy": "canary",
+                                    "previous_stable": "stable-gateway/glm-5",
+                                    "fallback_model": "stable-gateway/glm-5",
+                                    "canary_model": "excluded-gateway/glm-5",
+                                    "canary_ratio": 0.5,
+                                }
+                            }
+                        }
+                    }), encoding="utf-8")
+                    nocat_ledger = Ledger(db_path=root / "nocat-backoff.db")
+                    resources.ResourceManager(nocat_ledger).record_runtime_failure(
+                        "omp", "usage limit reached",
+                        binary="omp", model_id="stable-gateway/glm-5", policy="canary",
+                    )
+                    with patch("hflow.model_stack.random.random", return_value=0.9):
+                        with self.assertRaises(ValueError):
+                            v1_driver._interactive_runner_command(
+                                "omp", "go", hflow_home, str(hflow_home), ledger_db=nocat_ledger.db_path,
+                            )
+                        with self.assertRaises(ValueError):
+                            resources.ResourceManager(nocat_ledger).build_headless_cmd("omp", "go")
+
 
 if __name__ == "__main__":
     unittest.main()

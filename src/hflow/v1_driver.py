@@ -1913,14 +1913,16 @@ def resolve_canary_backoff_fallback(
     ledger: Any,
     *,
     host_id: str = "local",
+    host_ids: tuple[str, ...] | list[str] | None = None,
     now: float | None = None,
 ) -> tuple[model_stack.ResolvedSlot, bool]:
     """Avoid launching a canary-slot model currently in model-scoped ledger backoff.
 
     Returns ``(effective_resolved, all_backed_off)``. When the sampled model on an
     active canary slot is in unexpired backoff, routes to a healthy eligible
-    alternate (filtering retired/hidden/excluded models via ``rank_candidates``).
-    If no healthy eligible alternate remains, returns ``(resolved, True)``.
+    alternate (filtering retired/hidden/excluded models via ``rank_candidates`` or
+    slot patterns when catalog is absent). If no healthy eligible alternate remains,
+    returns ``(resolved, True)``.
     """
     if rule is None or ledger is None or not hasattr(ledger, "get_runner_health"):
         return resolved, False
@@ -1934,13 +1936,17 @@ def resolve_canary_backoff_fallback(
     if not current_model:
         return resolved, False
     check_now = time.time() if now is None else float(now)
+    check_hosts = tuple(dict.fromkeys(h for h in (host_ids or (host_id,)) if h)) or ("local",)
 
     def _is_blocked(mid: str) -> bool:
-        try:
-            health = ledger.get_runner_health(f"{cli}:{mid}", host_id=host_id)
-        except Exception:
-            return False
-        return is_health_in_active_backoff(health, now=check_now)
+        for hk in check_hosts:
+            try:
+                health = ledger.get_runner_health(f"{cli}:{mid}", host_id=hk)
+            except Exception:
+                continue
+            if is_health_in_active_backoff(health, now=check_now):
+                return True
+        return False
 
     if not _is_blocked(current_model):
         return resolved, False
@@ -1986,11 +1992,24 @@ def resolve_canary_backoff_fallback(
                 candidates.append((cand_id, None))
                 seen_ids.add(cand_id.lower())
 
+    excludes = (*rule.exclude_patterns, *stack._global_exclude_patterns())
     for cand_id, cat_match in candidates:
         if runner_model_block_reason(stack, cli, cand_id):
             continue
         if cli == "grok" and stack.is_disallowed_grok_model(cand_id):
             continue
+        if excludes and any(model_stack._matches_pattern(cand_id, pat) for pat in excludes):
+            continue
+        if rule.include_patterns and not any(model_stack._matches_pattern(cand_id, pat) for pat in rule.include_patterns):
+            continue
+        if rule.family and rule.family.lower() != "any":
+            cand_fam = (
+                cat_match.family
+                if (cat_match is not None and cat_match.family and cat_match.family != "unknown")
+                else model_stack.detect_model_family(cand_id)
+            )
+            if cand_fam != "unknown" and cand_fam.lower() != rule.family.lower():
+                continue
         provider = cat_match.provider if cat_match is not None else ""
         if not model_stack._provider_allowed(rule, cand_id, provider):
             continue

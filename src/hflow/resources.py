@@ -586,7 +586,14 @@ class ResourceManager:
         stack = self._stack()
         return self._configured_profile(runner_id, stack, stack.runner_executor(runner_id))
 
-    def _configured_profile(self, runner_id, stack, executor) -> RunnerProfile | None:
+    def _configured_profile(
+        self,
+        runner_id,
+        stack,
+        executor,
+        *,
+        host_ids: tuple[str, ...] = ("local",),
+    ) -> RunnerProfile | None:
         name, explicit, model = runner_id.partition(":")
         base = "cursor-mid" if name in {"cursor", "cursor-agent"} else name
         if runner_id == "mock":
@@ -643,7 +650,7 @@ class ResourceManager:
                     return None
                 if rule.effective_policy(pinned=has_pin) == "canary":
                     resolved, _ = v1_driver.resolve_canary_backoff_fallback(
-                        stack, base, cli, rule, resolved, self.ledger,
+                        stack, base, cli, rule, resolved, self.ledger, host_ids=host_ids,
                     )
                 if configured_slot or provider_governed:
                     model = resolved.model_id
@@ -674,7 +681,7 @@ class ResourceManager:
                 )
                 if rule is not None and rule.effective_policy(pinned=has_pin) == "canary":
                     resolved_grok, _ = v1_driver.resolve_canary_backoff_fallback(
-                        stack, base, cli, rule, resolved_grok, self.ledger,
+                        stack, base, cli, rule, resolved_grok, self.ledger, host_ids=host_ids,
                     )
                 resolved_model = resolved_grok.model_id
             except Exception:
@@ -786,7 +793,7 @@ class ResourceManager:
         """Return a model-scoped health key (``cli:model``) for canary or mismatched-model failures."""
         rid = _runner_id(runner_id)
         target_model = str(model_id or "").strip()
-        if not rid or ":" in rid or not target_model:
+        if not rid:
             return None
         try:
             st = stack or self._stack()
@@ -796,6 +803,11 @@ class ResourceManager:
         if ex is None:
             return None
         cli, _, rule = ex
+        if ":" in rid:
+            explicit_model = rid.split(":", 1)[1].strip() or target_model
+            return f"{cli}:{explicit_model}" if explicit_model else None
+        if not target_model:
+            return None
         if str(policy or "").strip().lower() == "canary":
             return f"{cli}:{target_model}"
         if rule is None:
@@ -1418,6 +1430,8 @@ class ResourceManager:
         *,
         readonly: bool = False,
         telemetry_out: dict[str, Any] | None = None,
+        host_id: str = "local",
+        host_ids: tuple[str, ...] | list[str] | None = None,
     ) -> list[str]:
         """Build a real non-interactive invocation for the selected runner and model."""
         runner_id = _runner_id(runner)
@@ -1431,7 +1445,8 @@ class ResourceManager:
             )
             if disabled_reason:
                 raise ValueError(disabled_reason)
-        profile = self._configured_profile(runner_id, stack, executor)
+        check_hosts = tuple(dict.fromkeys(h for h in (host_ids or (host_id,)) if h)) or ("local",)
+        profile = self._configured_profile(runner_id, stack, executor, host_ids=check_hosts)
         if profile is None:
             if _provider_governed_slot(runner_id, executor):
                 raise ValueError(f"No OMP model meets the provider policy for '{runner_id}'")
@@ -1439,12 +1454,13 @@ class ResourceManager:
         if readonly and not profile.supports_readonly:
             raise ValueError(f"Runner does not support read-only execution: {runner}")
         if profile.id != "mock" and executor is not None and profile.model_id:
-            try:
-                model_health = self.ledger.get_runner_health(f"{executor[0]}:{profile.model_id}", host_id="local")
-            except Exception:
-                model_health = None
-            if v1_driver.is_health_in_active_backoff(model_health):
-                raise ValueError(f"Model '{executor[0]}:{profile.model_id}' is currently in backoff")
+            for hk in check_hosts:
+                try:
+                    model_health = self.ledger.get_runner_health(f"{executor[0]}:{profile.model_id}", host_id=hk)
+                except Exception:
+                    model_health = None
+                if v1_driver.is_health_in_active_backoff(model_health):
+                    raise ValueError(f"Model '{executor[0]}:{profile.model_id}' is currently in backoff")
         if profile.id == "mock":
             if telemetry_out is not None:
                 telemetry_out.update({

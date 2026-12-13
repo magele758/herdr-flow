@@ -2594,6 +2594,37 @@ class AdaptHookWiringTests(unittest.TestCase):
                 self.assertTrue(resources_mod.ResourceManager(rollback_ledger).probe_runner_health("omp").is_usable())
                 self.assertFalse(resources_mod.ResourceManager(rollback_ledger).probe_runner_health("omp:canary-gateway/glm-5").is_usable())
 
+            # 8) Real-time headless worker quota watch inspects stderr independently of 60+ noisy stdout lines.
+            import sys
+            script = (
+                "import sys, time\n"
+                "sys.stderr.write('Usage limit reached\\n')\n"
+                "sys.stderr.flush()\n"
+                "for i in range(60):\n"
+                "    sys.stdout.write(f'progress line {i}\\n')\n"
+                "sys.stdout.flush()\n"
+                "time.sleep(15)\n"
+            )
+            proc = subprocess.Popen(
+                [sys.executable, "-c", script],
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+                start_new_session=True,
+            )
+            try:
+                started = time.monotonic()
+                _, _, timed_out, stalled_match = timeout_exec._communicate_headless(proc, timeout=12)
+                elapsed = time.monotonic() - started
+            finally:
+                if proc.poll() is None:
+                    proc.kill()
+                    proc.wait(timeout=3)
+            self.assertFalse(timed_out)
+            self.assertTrue(stalled_match and "Usage limit reached" in stalled_match, stalled_match)
+            self.assertLess(elapsed, 6.0)
+
 
 if __name__ == "__main__":
     unittest.main()

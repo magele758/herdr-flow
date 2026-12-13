@@ -394,7 +394,13 @@ class HerdrFleetWorkerExecutor:
         session = f"hf-{namespace}"
         if not task.readonly:
             prompt += "\n\nFinish by committing your changes on the current branch. The coordinator handles the push."
-        argv, launch_telemetry = self._build_headless_cmd(task.runner, prompt, readonly=task.readonly)
+        node = task.node
+        remote_hosts = tuple(dict.fromkeys([
+            k for k in (getattr(node, "id", ""), getattr(node, "host_alias", ""), handle.get("host", "")) if k
+        ])) or (str(handle.get("host") or "local"),)
+        argv, launch_telemetry = self._build_headless_cmd(
+            task.runner, prompt, readonly=task.readonly, host_ids=remote_hosts,
+        )
         if launch_telemetry:
             handle["telemetry_meta"] = launch_telemetry
         command = shlex.join(["env", *(f"{key}={value}" for key, value in extra_env.items()), *argv])
@@ -424,21 +430,21 @@ class HerdrFleetWorkerExecutor:
         prompt: str,
         *,
         readonly: bool = False,
+        host_ids: tuple[str, ...] | None = None,
     ) -> tuple[list[str], dict[str, str]]:
         fn = self.resources.build_headless_cmd
         meta: dict[str, str] = {}
-        accepts_telemetry = False
+        extra_kwargs: dict[str, Any] = {}
         try:
             params = inspect.signature(fn).parameters
-            accepts_telemetry = "telemetry_out" in params or any(
-                item.kind is inspect.Parameter.VAR_KEYWORD for item in params.values()
-            )
+            has_var_kw = any(item.kind is inspect.Parameter.VAR_KEYWORD for item in params.values())
+            if "telemetry_out" in params or has_var_kw:
+                extra_kwargs["telemetry_out"] = meta
+            if host_ids is not None and ("host_ids" in params or has_var_kw):
+                extra_kwargs["host_ids"] = host_ids
         except (TypeError, ValueError):
-            accepts_telemetry = False
-        if accepts_telemetry:
-            cmd = fn(runner, prompt, readonly=readonly, telemetry_out=meta)
-        else:
-            cmd = fn(runner, prompt, readonly=readonly)
+            extra_kwargs = {}
+        cmd = fn(runner, prompt, readonly=readonly, **extra_kwargs)
         return cmd, meta
 
     def _record_headless_incident(
@@ -938,9 +944,13 @@ class HerdrFleetWorkerExecutor:
                 last_quota_check = now
                 with buf_lock:
                     quiet_for = now - last_activity[0]
-                    tail_text = "".join(err_chunks[-60:]) + "\n" + "".join(out_chunks[-60:])
-                if quiet_for >= 0.4 and tail_text.strip():
-                    matched = v1_driver.detect_quota_exhausted_screen(tail_text)
+                    err_tail = "".join(err_chunks[-60:])
+                    out_tail = "".join(out_chunks[-60:])
+                if quiet_for >= 0.4 and (err_tail.strip() or out_tail.strip()):
+                    matched = (
+                        v1_driver.detect_quota_exhausted_screen(err_tail)
+                        or v1_driver.detect_quota_exhausted_screen(out_tail)
+                    )
                     if matched:
                         quota_hits += 1
                         if quota_hits >= 2:
