@@ -7,17 +7,18 @@ Auto-update/upgrade commands or host coding-CLI config writes are forbidden.
 
 from __future__ import annotations
 
+from copy import deepcopy
 from dataclasses import dataclass, field
 import json
 import os
 from pathlib import Path
 import re
-from typing import Any, Mapping
+from typing import Any, Mapping, Sequence
 
 MANIFEST_SCHEMA_VERSION = 1
 
 _FORBIDDEN_UPDATE_WORDS = frozenset({
-    "update", "upgrade", "self-update", "autoupdate", "auto-update",
+    "update", "upgrade", "self-update", "self-upgrade", "autoupdate", "auto-update",
 })
 
 _HOST_CLI_HOME_MARKERS = (
@@ -37,6 +38,36 @@ _CLI_ALIASES: dict[str, str] = {
     "claude-code": "claude",
     "antigravity": "agy",
 }
+
+_EFFORT_ORDER = ("ultra", "max", "xhigh", "high", "medium", "low", "minimal", "none", "off")
+_ANSI_ESCAPE = re.compile(r"\x1b\[[0-?]*[ -/]*[@-~]")
+_HELP_FLAG = re.compile(r"(?<![\w-])(--[\w][\w-]*|-[a-zA-Z])(?![\w-])")
+
+_COMMON_ERROR_REGEXES = {
+    "model_missing": (
+        r"(?i)\b(?:invalid|unknown|unsupported|retired)\s+model\b",
+        r"""(?i)\bmodel\s+(?:['"`]?[\w./:@-]+['"`]?\s+)?"""
+        r"(?:not\s+found|is\s+not\s+(?:available|supported)|does\s+not\s+exist)\b",
+        r"(?i)\bmodel_not_found\b",
+    ),
+    "flag_rejected": (r"(?i)\b(?:unknown|unrecognized|invalid|unexpected|unsupported)\s+(?:option|flag|argument)s?\b",),
+    "quota": (
+        r"(?i)\b(?:quota|usage\s+limit)\s+(?:exceeded|exhausted|reached)\b|\bexhausted\s+(?:your\s+)?quota\b",
+        r"(?i)\b(?:insufficient[_\s]+quota|credit\s+balance\s+is\s+too\s+low)\b",
+    ),
+    "rate_limit": (
+        r"(?i)\b(?:429|rate_limit_error|too\s+many\s+requests)\b",
+        r"(?i)\brate[_\s-]+limit(?:ed|[_\s-]+(?:exceeded|reached|hit))\b",
+    ),
+    "auth": (
+        r"(?i)\b(?:401|unauthorized|not\s+logged\s+in|authentication\s+(?:required|failed))\b",
+        r"(?i)\b(?:(?:invalid|missing|no)\s+api\s+key|session\s+(?:has\s+)?expired)\b",
+    ),
+}
+
+
+def _error_regexes(**extras: tuple[str, ...]) -> dict[str, list[str]]:
+    return {bucket: [*patterns, *extras.get(bucket, ())] for bucket, patterns in _COMMON_ERROR_REGEXES.items()}
 
 
 def canonical_cli_name(cli: str) -> str:
@@ -74,6 +105,7 @@ class CapabilityProbes:
     runtime_reject_flags: tuple[str, ...] = ()
     deprecated_flags: tuple[str, ...] = ()
     dialect_detectors: tuple[dict[str, Any], ...] = ()
+    optional_flags: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -173,16 +205,13 @@ BUILTIN_EXECUTOR_MANIFESTS: dict[str, dict[str, Any]] = {
         },
         "effort_map": {
             "default": "",
+            "config_flag": "-c",
             "config_key": "model_reasoning_effort",
             "supported_order": ["ultra", "max", "xhigh", "high", "medium", "low"],
         },
-        "error_regexes": {
-            "quota": [],
-            "rate_limit": [],
-            "model_missing": [],
-            "flag_rejected": [],
-            "auth": [],
-        },
+        "error_regexes": _error_regexes(
+            quota=(r"(?i)\byou(?:'ve| have)\s+hit\s+your\s+usage\s+limit\b",),
+        ),
         "isolation": {
             "home_env": "CODEX_HOME",
             "stateless_flags": ["--ephemeral", "--ignore-user-config", "--ignore-rules"],
@@ -265,14 +294,12 @@ BUILTIN_EXECUTOR_MANIFESTS: dict[str, dict[str, Any]] = {
         "effort_map": {
             "default": "xhigh",
             "aliases": {"--effort": "--reasoning-effort"},
+            "supported_order": ["xhigh", "high", "medium", "low", "none"],
         },
-        "error_regexes": {
-            "quota": [],
-            "rate_limit": [],
-            "model_missing": [],
-            "flag_rejected": [],
-            "auth": [],
-        },
+        "error_regexes": _error_regexes(
+            flag_rejected=(r"(?i)\badditionalDirectories\s+is\s+not\s+supported\b",),
+            auth=(r"(?i)\bsign_in_unrenewed\b",),
+        ),
         "isolation": {
             "home_env": "GROK_HOME",
             "stateless_flags": ["--no-memory"],
@@ -312,6 +339,7 @@ BUILTIN_EXECUTOR_MANIFESTS: dict[str, dict[str, Any]] = {
             "deprecated_flags": [],
             "dialect_detectors": [
                 {"name": "unified", "all_flags": ["--always-approve", "--permission-mode"]},
+                {"name": "legacy", "all_flags": []},
             ],
         },
         "argv": {
@@ -323,13 +351,9 @@ BUILTIN_EXECUTOR_MANIFESTS: dict[str, dict[str, Any]] = {
             "prompt_style": "positional",
         },
         "effort_map": {"default": ""},
-        "error_regexes": {
-            "quota": [],
-            "rate_limit": [],
-            "model_missing": [],
-            "flag_rejected": [],
-            "auth": [],
-        },
+        "error_regexes": _error_regexes(
+            model_missing=(r"(?i)--list-models\s+does\s+not\s+contain\b",),
+        ),
         "isolation": {
             "home_env": "CURSOR_CONFIG_DIR",
             "stateless_flags": [],
@@ -381,13 +405,10 @@ BUILTIN_EXECUTOR_MANIFESTS: dict[str, dict[str, Any]] = {
             "default": "",
             "supported_order": ["max", "xhigh", "high", "medium", "low", "none"],
         },
-        "error_regexes": {
-            "quota": [],
-            "rate_limit": [],
-            "model_missing": [],
-            "flag_rejected": [],
-            "auth": [],
-        },
+        "error_regexes": _error_regexes(
+            model_missing=(r"(?i)\bplan\s+model\s+not\s+specified\b",),
+            quota=(r"(?i)\b(?:model\s+capacity\s+exhausted|exhausted\s+your\s+capacity\s+on\s+this\s+model)\b",),
+        ),
         "isolation": {
             "home_env": "HOME",
             "stateless_flags": ["--disable-slash-commands"],
@@ -422,7 +443,11 @@ BUILTIN_EXECUTOR_MANIFESTS: dict[str, dict[str, Any]] = {
         },
         "capability_probes": {
             "required_flags": ["--dangerously-skip-permissions", "--add-dir", "--model"],
-            "headless_required_flags": ["--print", "--dangerously-skip-permissions", "--model"],
+            "headless_required_flags": [
+                "--print", "--dangerously-skip-permissions", "--model",
+                "--permission-mode", "--tools", "--strict-mcp-config",
+            ],
+            "optional_flags": ["--output-format", "--effort"],
             "runtime_reject_flags": [],
             "deprecated_flags": [],
             "dialect_detectors": [],
@@ -439,13 +464,9 @@ BUILTIN_EXECUTOR_MANIFESTS: dict[str, dict[str, Any]] = {
             "default": "",
             "supported_order": ["max", "xhigh", "high", "medium", "low"],
         },
-        "error_regexes": {
-            "quota": [],
-            "rate_limit": [],
-            "model_missing": [],
-            "flag_rejected": [],
-            "auth": [],
-        },
+        "error_regexes": _error_regexes(
+            auth=(r"(?i)\bplease\s+run\s+/login\b",),
+        ),
         "isolation": {
             "home_env": "CLAUDE_CONFIG_DIR",
             "stateless_flags": ["--no-session-persistence", "--strict-mcp-config", "--disable-slash-commands"],
@@ -497,13 +518,7 @@ BUILTIN_EXECUTOR_MANIFESTS: dict[str, dict[str, Any]] = {
             "default": "",
             "supported_order": ["max", "xhigh", "high", "medium", "low", "minimal", "off"],
         },
-        "error_regexes": {
-            "quota": [],
-            "rate_limit": [],
-            "model_missing": [],
-            "flag_rejected": [],
-            "auth": [],
-        },
+        "error_regexes": _error_regexes(),
         "isolation": {
             "home_env": "HOME",
             "stateless_flags": ["--no-session", "--no-extensions", "--no-skills", "--no-rules", "--no-context-files"],
@@ -519,46 +534,164 @@ BUILTIN_EXECUTOR_MANIFESTS: dict[str, dict[str, Any]] = {
 }
 
 
+def _object_field(data: Mapping[str, Any], key: str, errors: list[str]) -> Mapping[str, Any]:
+    value = data.get(key, {})
+    if isinstance(value, Mapping):
+        return value
+    errors.append(f"{key} must be an object")
+    return {}
+
+
+def _string_list(value: Any, field: str, errors: list[str]) -> list[str]:
+    if isinstance(value, list) and all(
+        isinstance(item, str) and item.strip() and "\x00" not in item for item in value
+    ):
+        return value
+    errors.append(f"{field} must be a list of non-empty strings")
+    return []
+
+
+def _argv_name(token: str) -> str:
+    return token.strip().lower().partition("=")[0]
+
+
+def _is_update_token(token: str) -> bool:
+    return _argv_name(token).lstrip("-").replace("_", "-") in _FORBIDDEN_UPDATE_WORDS
+
+
+def _check_update_tokens(tokens: Sequence[str], field: str, errors: list[str]) -> None:
+    for token in tokens:
+        if _is_update_token(token):
+            errors.append(f"Forbidden update token {token!r} in {field}")
+
+
+def _validate_discovery(discovery: Mapping[str, Any], errors: list[str]) -> None:
+    forbidden = _string_list(discovery.get("forbidden_argv", []), "discovery.forbidden_argv", errors)
+    forbidden_names = {_argv_name(token) for token in forbidden}
+    sources = discovery.get("sources", [])
+    if not isinstance(sources, list):
+        errors.append("discovery.sources must be a list")
+        return
+    for index, source in enumerate(sources):
+        field = f"discovery.sources[{index}]"
+        if not isinstance(source, Mapping):
+            errors.append(f"{field} must be an object")
+            continue
+        kind = source.get("kind", "cmd")
+        argv = _string_list(source.get("argv", []), f"{field}.argv", errors)
+        _check_update_tokens(argv, f"{field}.argv", errors)
+        path = source.get("path", "")
+        if not isinstance(path, str) or "\x00" in path:
+            errors.append(f"{field}.path must be a path string")
+        elif kind == "cmd":
+            if not argv or path:
+                errors.append(f"{field} cmd requires argv and an empty or omitted path")
+        elif kind in ("file", "config") and (not path.strip() or argv):
+            errors.append(f"{field} {kind} requires a path and empty or omitted argv")
+        if kind not in ("cmd", "file", "config"):
+            errors.append(f"{field}.kind must be cmd, file, or config")
+        if source.get("cost", "free") not in ("local", "free"):
+            errors.append(f"{field}.cost must be local or free")
+        if source.get("role", "catalog") not in ("catalog", "fingerprint", "default"):
+            errors.append(f"{field}.role must be catalog, fingerprint, or default")
+        if not isinstance(source.get("parser", ""), str):
+            errors.append(f"{field}.parser must be a string")
+        for token in argv:
+            if _argv_name(token) in forbidden_names:
+                errors.append(f"Forbidden discovery token {token!r} in {field}.argv")
+
+
+def _validate_isolation(isolation: Mapping[str, Any], errors: list[str]) -> None:
+    flags = _string_list(isolation.get("stateless_flags", []), "isolation.stateless_flags", errors)
+    _check_update_tokens(flags, "isolation.stateless_flags", errors)
+    roots = _string_list(isolation.get("writable_roots", []), "isolation.writable_roots", errors)
+    for root in roots:
+        normalized = root.strip().replace("\\", "/")
+        parts = normalized.split("/")
+        if parts[0] in ("$PROBE_ROOT", "${PROBE_ROOT}"):
+            parts = parts[1:]
+        if (
+            normalized.startswith(("/", "~"))
+            or re.match(r"[A-Za-z]:", normalized)
+            or any(
+                part.rstrip(" ") == ".."
+                or part.rstrip(" .").lower() in _HOST_CLI_HOME_MARKERS
+                or "$" in part
+                or "%" in part
+                for part in parts
+            )
+        ):
+            errors.append(f"Writable root {root!r} in isolation.writable_roots may not target host CLI home or escape the probe root")
+
+
+def _validate_capability_probes(probes: Mapping[str, Any], errors: list[str]) -> None:
+    for key in ("required_flags", "headless_required_flags", "runtime_reject_flags", "deprecated_flags", "optional_flags"):
+        _string_list(probes.get(key, []), f"capability_probes.{key}", errors)
+    detectors = probes.get("dialect_detectors", [])
+    if not isinstance(detectors, list):
+        errors.append("capability_probes.dialect_detectors must be a list")
+        return
+    for index, detector in enumerate(detectors):
+        field = f"capability_probes.dialect_detectors[{index}]"
+        if not isinstance(detector, Mapping):
+            errors.append(f"{field} must be an object")
+            continue
+        name = detector.get("name")
+        if not isinstance(name, str) or not name.strip():
+            errors.append(f"{field}.name must be a non-empty string")
+        _string_list(detector.get("all_flags"), f"{field}.all_flags", errors)
+
+
 def validate_manifest_dict(data: Mapping[str, Any]) -> list[str]:
-    """Validate an ExecutorManifest dict, rejecting unsafe update/host-write directives."""
+    """Return validation errors without executing commands or expanding writable paths."""
     errors: list[str] = []
     if not isinstance(data, Mapping):
         return ["Manifest must be a JSON object"]
-    cli = canonical_cli_name(str(data.get("cli", "")))
-    if not cli:
+    cli = data.get("cli")
+    if not isinstance(cli, str) or not canonical_cli_name(cli):
         errors.append("Manifest missing non-empty 'cli' field")
-    for list_key in ("version_argv", "help_argv"):
-        val = data.get(list_key)
-        if val is not None and not isinstance(val, list):
-            errors.append(f"'{list_key}' must be a list of strings")
-        elif isinstance(val, list):
-            for tok in val:
-                if str(tok).strip().lower() in _FORBIDDEN_UPDATE_WORDS:
-                    errors.append(f"Forbidden update token {tok!r} in '{list_key}'")
-    disc = data.get("discovery")
-    if isinstance(disc, Mapping):
-        for src in disc.get("sources") or []:
-            if isinstance(src, Mapping):
-                for tok in src.get("argv") or []:
-                    if str(tok).strip().lower() in _FORBIDDEN_UPDATE_WORDS:
-                        errors.append(f"Forbidden update token {tok!r} in discovery source argv")
-    iso = data.get("isolation")
-    if isinstance(iso, Mapping):
-        for root in iso.get("writable_roots") or []:
-            r_str = str(root).strip()
-            if any(marker in r_str for marker in _HOST_CLI_HOME_MARKERS):
-                errors.append(f"Writable root {r_str!r} may not target host CLI home")
-    err_rx = data.get("error_regexes")
-    if isinstance(err_rx, Mapping):
-        for bucket, patterns in err_rx.items():
-            if not isinstance(patterns, list):
-                errors.append(f"error_regexes.{bucket} must be a list")
-                continue
-            for pat in patterns:
-                try:
-                    re.compile(str(pat))
-                except re.error as exc:
-                    errors.append(f"Invalid regex in error_regexes.{bucket}: {exc}")
+    schema = data.get("schema", MANIFEST_SCHEMA_VERSION)
+    if type(schema) is not int or schema != MANIFEST_SCHEMA_VERSION:
+        errors.append(f"schema must be {MANIFEST_SCHEMA_VERSION}")
+    for key in ("supports_add_dir", "supports_readonly"):
+        value = data.get(key)
+        if value is not None and not isinstance(value, bool):
+            errors.append(f"{key} must be a boolean or null")
+    binary = data.get("bin")
+    if binary is None or binary == "":
+        binary = cli
+    if isinstance(binary, str):
+        _check_update_tokens([binary.replace("\\", "/").rsplit("/", 1)[-1]], "bin", errors)
+    if binary is not None and (not isinstance(binary, str) or "\x00" in binary):
+        errors.append("bin must be a string")
+    for field in ("version_argv", "help_argv"):
+        if data.get(field) is not None:
+            _check_update_tokens(_string_list(data[field], field, errors), field, errors)
+    argv = _object_field(data, "argv", errors)
+    for mode in ("interactive", "headless", "readonly"):
+        field = f"argv.{mode}"
+        _check_update_tokens(_string_list(argv.get(mode, []), field, errors), field, errors)
+    for key in ("model_flag", "effort_flag"):
+        flag = argv.get(key, "")
+        if not isinstance(flag, str) or "\x00" in flag:
+            errors.append(f"argv.{key} must be a string")
+        else:
+            _check_update_tokens([flag], f"argv.{key}", errors)
+    config_flag = _object_field(data, "effort_map", errors).get("config_flag", "")
+    if not isinstance(config_flag, str) or "\x00" in config_flag:
+        errors.append("effort_map.config_flag must be a string")
+    else:
+        _check_update_tokens([config_flag], "effort_map.config_flag", errors)
+    _validate_discovery(_object_field(data, "discovery", errors), errors)
+    _validate_isolation(_object_field(data, "isolation", errors), errors)
+    _validate_capability_probes(_object_field(data, "capability_probes", errors), errors)
+    for bucket, patterns in _object_field(data, "error_regexes", errors).items():
+        field = f"error_regexes.{bucket}"
+        for index, pattern in enumerate(_string_list(patterns, field, errors)):
+            try:
+                re.compile(pattern)
+            except (re.error, ValueError, OverflowError, RecursionError) as exc:
+                errors.append(f"Invalid regex in {field}[{index}]: {exc}")
     return errors
 
 
@@ -610,7 +743,8 @@ def parse_manifest_dict(data: Mapping[str, Any], *, source: str = "builtin") -> 
             headless_required_flags=_as_str_tuple(cap.get("headless_required_flags")),
             runtime_reject_flags=_as_str_tuple(cap.get("runtime_reject_flags")),
             deprecated_flags=_as_str_tuple(cap.get("deprecated_flags")),
-            dialect_detectors=tuple(d for d in (cap.get("dialect_detectors") or []) if isinstance(d, dict)),
+            dialect_detectors=tuple(deepcopy(d) for d in (cap.get("dialect_detectors") or []) if isinstance(d, dict)),
+            optional_flags=_as_str_tuple(cap.get("optional_flags")),
         ),
         argv=ArgvSpec(
             interactive=_as_str_tuple(argv_raw.get("interactive")),
@@ -620,7 +754,7 @@ def parse_manifest_dict(data: Mapping[str, Any], *, source: str = "builtin") -> 
             effort_flag=str(argv_raw.get("effort_flag") or ""),
             prompt_style=str(argv_raw.get("prompt_style") or "positional"),
         ),
-        effort_map=dict(data.get("effort_map")) if isinstance(data.get("effort_map"), Mapping) else {},
+        effort_map=deepcopy(dict(data["effort_map"])) if isinstance(data.get("effort_map"), Mapping) else {},
         error_regexes=err_map,
         isolation=IsolationSpec(
             home_env=str(iso_raw.get("home_env") or ""),
@@ -648,47 +782,88 @@ def _deep_merge_manifest(base: Mapping[str, Any], override: Mapping[str, Any]) -
     return merged
 
 
+def _load_manifest_specs(
+    hflow_home: Path | None,
+) -> tuple[dict[str, tuple[dict[str, Any], ExecutorManifest]], list[str]]:
+    by_cli = {
+        cli: (spec, parse_manifest_dict(spec))
+        for cli, spec in BUILTIN_EXECUTOR_MANIFESTS.items()
+    }
+    diagnostics: list[str] = []
+    override_dir = executors_dir(hflow_home)
+    try:
+        paths = sorted(path for path in override_dir.iterdir() if path.match("*.json"))
+    except FileNotFoundError:
+        return by_cli, diagnostics
+    except OSError as exc:
+        diagnostics.append(f"executors: {exc.strerror}")
+        return by_cli, diagnostics
+
+    for path in paths:
+        try:
+            if not path.is_file():
+                diagnostics.append(f"{path.name}: Manifest must be a readable JSON file")
+                continue
+            loaded = json.loads(path.read_text(encoding="utf-8"))
+        except (ValueError, RecursionError) as exc:
+            diagnostics.append(f"{path.name}: Invalid JSON: {exc}")
+            continue
+        except OSError as exc:
+            diagnostics.append(f"{path.name}: Could not read manifest: {exc.strerror}")
+            continue
+        if not isinstance(loaded, dict):
+            diagnostics.append(f"{path.name}: Manifest must be a JSON object")
+            continue
+        name = loaded.setdefault("cli", path.stem)
+        if not isinstance(name, str) or not name.strip():
+            diagnostics.append(f"{path.name}: Manifest missing non-empty 'cli' field")
+            continue
+        cli = canonical_cli_name(name)
+        previous = by_cli.get(cli)
+        src_label = "override" if previous else "local"
+        try:
+            candidate = _deep_merge_manifest(previous[0], loaded) if previous else loaded
+            errors = validate_manifest_dict(candidate)
+            if errors:
+                diagnostics.extend(f"{path.name}: {error}" for error in errors)
+                continue
+            manifest = parse_manifest_dict(candidate, source=f"{src_label}:{path.name}")
+        except (ValueError, RecursionError) as exc:
+            diagnostics.append(f"{path.name}: Invalid manifest: {exc}")
+            continue
+        by_cli[cli] = (candidate, manifest)
+    return by_cli, diagnostics
+
+
+def load_executor_manifest_diagnostics(*, hflow_home: Path | None = None) -> list[str]:
+    """Return filename-prefixed errors for skipped local JSON manifests."""
+    return _load_manifest_specs(hflow_home)[1]
+
+
 def load_executor_manifests(
     *,
     hflow_home: Path | None = None,
     config: Mapping[str, Any] | None = None,
 ) -> dict[str, ExecutorManifest]:
-    """Load built-in manifests merged with validated local JSON overrides."""
-    raw_by_cli: dict[str, tuple[dict[str, Any], str]] = {
-        cli: (dict(spec), "builtin")
-        for cli, spec in BUILTIN_EXECUTOR_MANIFESTS.items()
-    }
-    override_dir = executors_dir(hflow_home)
-    if override_dir.is_dir():
-        for path in sorted(override_dir.glob("*.json")):
-            try:
-                loaded = json.loads(path.read_text(encoding="utf-8"))
-            except (OSError, json.JSONDecodeError):
-                continue
-            if not isinstance(loaded, Mapping):
-                continue
-            cli = canonical_cli_name(str(loaded.get("cli") or path.stem))
-            candidate = _deep_merge_manifest(raw_by_cli[cli][0], loaded) if cli in raw_by_cli else dict(loaded, cli=cli)
-            if validate_manifest_dict(candidate):
-                continue
-            src_label = f"override:{path.name}" if cli in raw_by_cli else f"local:{path.name}"
-            raw_by_cli[cli] = (candidate, src_label)
-
-    # Apply lightweight config.executors.<cli> overrides (bin/family/quota/model_flag/supports_*)
-    cfg_execs = config.get("executors") if isinstance(config, Mapping) and isinstance(config.get("executors"), Mapping) else {}
+    """Load built-ins, validated local JSON overrides, and lightweight config overrides."""
+    by_cli, _ = _load_manifest_specs(hflow_home)
+    cfg_execs = config.get("executors") if isinstance(config, Mapping) else None
     out: dict[str, ExecutorManifest] = {}
-    for cli, (spec, src_label) in raw_by_cli.items():
-        merged = dict(spec)
+    for cli, (spec, manifest) in by_cli.items():
         user_ov = cfg_execs.get(cli) if isinstance(cfg_execs, Mapping) else None
         if isinstance(user_ov, Mapping):
-            for key in ("bin", "label", "default_family", "quota_bucket", "supports_add_dir", "supports_readonly"):
-                if key in user_ov and user_ov[key] is not None:
-                    merged[key] = user_ov[key]
+            overrides = {
+                key: user_ov[key]
+                for key in ("bin", "label", "default_family", "quota_bucket", "supports_add_dir", "supports_readonly")
+                if key in user_ov and user_ov[key] is not None
+            }
             if user_ov.get("model_flag"):
-                argv_copy = dict(merged.get("argv") or {})
-                argv_copy["model_flag"] = str(user_ov["model_flag"])
-                merged["argv"] = argv_copy
-        out[cli] = parse_manifest_dict(merged, source=src_label)
+                overrides["argv"] = {"model_flag": str(user_ov["model_flag"])}
+            if overrides:
+                candidate = _deep_merge_manifest(spec, overrides)
+                if not validate_manifest_dict(candidate):
+                    manifest = parse_manifest_dict(candidate, source=manifest.source)
+        out[cli] = manifest
     return out
 
 
@@ -762,6 +937,116 @@ def get_effort_flag(
     return m.argv.effort_flag if m else ""
 
 
+def get_headless_required_flags(
+    cli: str,
+    *,
+    hflow_home: Path | None = None,
+    config: Mapping[str, Any] | None = None,
+) -> tuple[str, ...]:
+    m = get_executor_manifest(cli, hflow_home=hflow_home, config=config)
+    return m.capability_probes.headless_required_flags if m else ()
+
+
+def get_forbidden_argv(
+    cli: str,
+    *,
+    hflow_home: Path | None = None,
+    config: Mapping[str, Any] | None = None,
+) -> tuple[str, ...]:
+    m = get_executor_manifest(cli, hflow_home=hflow_home, config=config)
+    return m.forbidden_argv if m else ()
+
+
+def get_isolation_spec(
+    cli: str,
+    *,
+    hflow_home: Path | None = None,
+    config: Mapping[str, Any] | None = None,
+) -> IsolationSpec | None:
+    m = get_executor_manifest(cli, hflow_home=hflow_home, config=config)
+    return m.isolation if m else None
+
+
+def get_output_spec(
+    cli: str,
+    *,
+    hflow_home: Path | None = None,
+    config: Mapping[str, Any] | None = None,
+) -> OutputSpec | None:
+    m = get_executor_manifest(cli, hflow_home=hflow_home, config=config)
+    return m.output if m else None
+
+
+def detect_dialect(
+    cli: str,
+    help_text: str,
+    *,
+    hflow_home: Path | None = None,
+    config: Mapping[str, Any] | None = None,
+) -> str:
+    """Return the first declared dialect whose flags are advertised, or an empty string."""
+    manifest = get_executor_manifest(cli, hflow_home=hflow_home, config=config)
+    if not manifest:
+        return ""
+    flags = set(_HELP_FLAG.findall(_ANSI_ESCAPE.sub("", help_text)))
+    for detector in manifest.capability_probes.dialect_detectors:
+        if flags.issuperset(detector["all_flags"]):
+            return detector["name"]
+    return ""
+
+
+def _clamp_effort(requested: str, available: set[str], order: tuple[str, ...]) -> str:
+    if not available or requested in available:
+        return requested
+    standard_levels = available.intersection(_EFFORT_ORDER)
+    if requested in _EFFORT_ORDER and not standard_levels.union({requested}).issubset(order):
+        order = _EFFORT_ORDER
+    if requested not in order:
+        return ""
+    eligible = [level for level in order if level in available]
+    if not eligible:
+        return ""
+    at_or_below = order[order.index(requested):]
+    return next((level for level in eligible if level in at_or_below), eligible[-1])
+
+
+def resolve_effort_args(
+    cli: str,
+    effort: str | None,
+    supported_efforts: Sequence[str] = (),
+    *,
+    allow_deprecated: bool = False,
+    hflow_home: Path | None = None,
+    config: Mapping[str, Any] | None = None,
+) -> tuple[str, ...]:
+    """Build effort argv, clamping to the strongest supported level at or below the request.
+
+    If every ranked choice is above the requested level, use the weakest one.
+    An empty capability list leaves an explicit effort unchanged. Legacy config
+    flags such as Codex's -c require explicit opt-in.
+    """
+    requested = (effort or "").strip().lower()
+    if not requested:
+        return ()
+    manifest = get_executor_manifest(cli, hflow_home=hflow_home, config=config)
+    if not manifest:
+        return ()
+    available = {level.strip().lower() for level in supported_efforts if level.strip()}
+    order = tuple(level.strip().lower() for level in _as_str_tuple(manifest.effort_map.get("supported_order")))
+    resolved = _clamp_effort(requested, available, order)
+    if not resolved or resolved.startswith("-") or "\x00" in resolved or _is_update_token(resolved):
+        return ()
+    deprecated = manifest.capability_probes.deprecated_flags
+    flag = manifest.argv.effort_flag
+    if flag:
+        return (flag, resolved) if allow_deprecated or flag not in deprecated else ()
+    config_flag = manifest.effort_map.get("config_flag")
+    config_key = manifest.effort_map.get("config_key")
+    if allow_deprecated and config_flag in deprecated and isinstance(config_key, str) and config_key:
+        return (config_flag, f"{config_key}={json.dumps(resolved)}")
+    return ()
+
+
 def manifest_to_dict(manifest: ExecutorManifest) -> dict[str, Any]:
     return {
         "schema": manifest.schema,
@@ -796,7 +1081,8 @@ def manifest_to_dict(manifest: ExecutorManifest) -> dict[str, Any]:
             "headless_required_flags": list(manifest.capability_probes.headless_required_flags),
             "runtime_reject_flags": list(manifest.capability_probes.runtime_reject_flags),
             "deprecated_flags": list(manifest.capability_probes.deprecated_flags),
-            "dialect_detectors": list(manifest.capability_probes.dialect_detectors),
+            "dialect_detectors": deepcopy(list(manifest.capability_probes.dialect_detectors)),
+            "optional_flags": list(manifest.capability_probes.optional_flags),
         },
         "argv": {
             "interactive": list(manifest.argv.interactive),
@@ -806,7 +1092,7 @@ def manifest_to_dict(manifest: ExecutorManifest) -> dict[str, Any]:
             "effort_flag": manifest.argv.effort_flag,
             "prompt_style": manifest.argv.prompt_style,
         },
-        "effort_map": dict(manifest.effort_map),
+        "effort_map": deepcopy(manifest.effort_map),
         "error_regexes": {k: list(v) for k, v in manifest.error_regexes.items()},
         "isolation": {
             "home_env": manifest.isolation.home_env,

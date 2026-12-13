@@ -122,6 +122,90 @@ class HerdrFleetWorkerExecutor:
         return self._abort_event.is_set()
 
     @staticmethod
+    def _json_event_error_text(event: dict[str, Any]) -> str:
+        """Collect quota-relevant strings from a non-assistant JSON/JSONL event."""
+        parts: list[str] = []
+        ev_type = str(event.get("type") or "")
+        if ev_type:
+            parts.append(ev_type)
+        for key in ("error", "message", "reason", "detail", "subtype", "code"):
+            val = event.get(key)
+            if isinstance(val, str) and val.strip():
+                parts.append(val)
+            elif isinstance(val, dict):
+                for nested_key in ("message", "error", "type", "code", "reason"):
+                    nested = val.get(nested_key)
+                    if isinstance(nested, str) and nested.strip():
+                        parts.append(nested)
+        item = event.get("item")
+        if isinstance(item, dict):
+            item_type = str(item.get("type") or "")
+            if item_type:
+                parts.append(item_type)
+            for key in ("error", "message", "text", "reason"):
+                val = item.get(key)
+                if isinstance(val, str) and val.strip():
+                    parts.append(val)
+        return " ".join(parts)
+
+    @classmethod
+    def _jsonl_non_assistant_error_text(cls, stdout: str) -> str:
+        """Extract error/rate-limit JSONL events, skipping assistant message bodies."""
+        chunks: list[str] = []
+        for raw in (stdout or "").splitlines():
+            line = raw.strip()
+            if not line or line[0] not in "{[":
+                continue
+            try:
+                parsed = json.loads(line)
+            except ValueError:
+                continue
+            events = parsed if isinstance(parsed, list) else [parsed]
+            for event in events:
+                if not isinstance(event, dict):
+                    continue
+                ev_type = str(event.get("type") or "").strip().lower()
+                item = event.get("item") if isinstance(event.get("item"), dict) else {}
+                item_type = str(item.get("type") or "").strip().lower()
+                if ev_type == "assistant":
+                    continue
+                if ev_type == "item.completed" and item_type == "agent_message":
+                    continue
+                if ev_type in {"user", "system", "init", "thread.started", "turn.started", "item.started"}:
+                    continue
+                errorish = (
+                    ev_type in {"error", "turn.failed", "rate_limit", "rate_limit_event"}
+                    or "rate_limit" in ev_type
+                    or ev_type.endswith(".failed")
+                    or ev_type.endswith("_failed")
+                    or bool(event.get("is_error"))
+                    or item_type in {"error", "turn.failed"}
+                    or (ev_type == "result" and bool(event.get("is_error") or event.get("error")))
+                )
+                if not errorish:
+                    continue
+                text = cls._json_event_error_text(event)
+                if text:
+                    chunks.append(text)
+        return "\n".join(chunks)
+
+    @classmethod
+    def detect_headless_success_quota(cls, stdout: str, stderr: str) -> str | None:
+        """Scan stderr plus non-assistant JSONL events after a zero-exit headless run."""
+        matched = resources.detect_quota_exhausted(stderr or "")
+        if matched:
+            return matched
+        event_text = cls._jsonl_non_assistant_error_text(stdout or "")
+        if not event_text:
+            return None
+        matched = resources.detect_quota_exhausted(event_text)
+        if matched:
+            return matched
+        if re.search(r"rate[\s_-]*limit|\b429\b", event_text, re.IGNORECASE):
+            return resources.detect_quota_exhausted(event_text, include_rate_limit=True)
+        return None
+
+    @staticmethod
     def _redact_quota_text(text: str) -> str:
         raw = (text or "").strip()
         if not raw:
@@ -506,12 +590,14 @@ class HerdrFleetWorkerExecutor:
                 else:
                     ok = proc.returncode == 0
                     # A zero exit with no stdout can still be a quota error printed on stderr.
+                    # Codex --json always prints JSONL on stdout, so exit 0 + nonempty stdout
+                    # must still scan stderr and non-assistant error/rate_limit events.
                     if not ok:
                         matched = resources.detect_quota_exhausted(stderr + "\n" + stdout)
                     elif not stdout.strip():
                         matched = resources.detect_quota_exhausted(stderr)
                     else:
-                        matched = None
+                        matched = self.detect_headless_success_quota(stdout, stderr)
                 if matched:
                     ok = False
                     error = f"QUOTA_EXHAUSTED: {self._redact_quota_text(matched)}"

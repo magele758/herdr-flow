@@ -20,7 +20,7 @@ from pathlib import Path
 from typing import Any, Mapping
 from urllib.parse import urlsplit
 
-from . import contracts, model_stack, repo_rules
+from . import contracts, executor_manifest, model_stack, repo_rules
 from .contracts import hflow_home
 
 
@@ -67,9 +67,53 @@ def _model_key(value: Any) -> str:
     return value.strip().lower() if isinstance(value, str) else ""
 
 
+def _manifest_fields(cli: str, manifests: Mapping[str, Any]) -> dict[str, Any]:
+    manifest = manifests.get(cli)
+    if manifest is None:
+        return {"manifest_source": "", "deprecated_flags": [], "runtime_reject_flags": []}
+    probes = manifest.capability_probes
+    return {
+        "manifest_source": manifest.source,
+        "deprecated_flags": list(probes.deprecated_flags),
+        "runtime_reject_flags": list(probes.runtime_reject_flags),
+    }
+
+
+def _literal_lock(patterns: Any) -> bool:
+    items = [str(item).strip() for item in (patterns or ()) if str(item).strip()]
+    return bool(items) and all("*" not in item and "?" not in item for item in items)
+
+
+def _pin_in_catalog(catalog: Any, cli: str, pin: str) -> bool:
+    if not pin or catalog is None:
+        return False
+    entry = catalog.cli_entry(cli)
+    if entry is None:
+        return False
+    checker = getattr(model_stack, "_catalog_contains_model", None)
+    if callable(checker):
+        return bool(checker(entry, pin))
+    target = pin.strip().lower()
+    return any(str(model.model_id).lower() == target for model in (entry.models or ()))
+
+
+def _detect_drifts(stack: Any) -> list[dict[str, Any]]:
+    fn = getattr(model_stack, "detect_model_drifts", None)
+    if not callable(fn):
+        return []
+    try:
+        result = fn(stack)
+    except TypeError:
+        result = fn()
+    if not result:
+        return []
+    return [item for item in result if isinstance(item, dict)]
+
+
 def _state(cfg_file: Path, cfg: dict[str, Any], rules_home: Path | None, *, refresh: bool = False) -> dict[str, Any]:
     catalog_file = cfg_file.with_name("model-catalog.json")
     metadata = model_stack.executor_metadata(cfg)
+    manifests = executor_manifest.load_executor_manifests(hflow_home=cfg_file.parent, config=cfg)
     stack = model_stack.ModelStack(config=cfg, catalog_file=catalog_file)
     active_catalog = stack.catalog(refresh=refresh)
     raw_catalog = model_stack.load_catalog(path=catalog_file) or model_stack.CatalogSnapshot()
@@ -84,7 +128,8 @@ def _state(cfg_file: Path, cfg: dict[str, Any], rules_home: Path | None, *, refr
         custom = {_model_key(x) for x in meta.get("custom_models", [])}
         models = [{**model.to_dict(), "disabled": _model_key(model.model_id) in disabled,
                    "custom": _model_key(model.model_id) in custom} for model in (entry.models if entry else [])]
-        executors.append({"id": cli, **meta, "installed": bool(shutil.which(str(meta["bin"]))),
+        executors.append({"id": cli, **meta, **_manifest_fields(cli, manifests),
+                          "installed": bool(shutil.which(str(meta["bin"]))),
                           "models": models, "version": entry.version if entry else "",
                           "discovery_error": entry.error if entry else "",
                           "default_model": entry.default_model if entry else ""})
@@ -95,6 +140,7 @@ def _state(cfg_file: Path, cfg: dict[str, Any], rules_home: Path | None, *, refr
     active_stack = model_stack.ModelStack(config=cfg, catalog=raw_catalog)
     slots = []
     rules = stack.rules()
+    catalog_for_pins = active_catalog or visible_catalog or raw_catalog
     for name, rule in rules.items():
         pin = pins.get(name) or ""
         candidates = active_catalog.models_for(rule.cli) if active_catalog and metadata.get(rule.cli, {}).get("enabled") else []
@@ -102,7 +148,10 @@ def _state(cfg_file: Path, cfg: dict[str, Any], rules_home: Path | None, *, refr
                       "customized": bool(name in customized_slots or pin),
                       "mode": "pin" if pin else "native" if rule.prefer_native else "adaptive",
                       "model_id": pin, "resolved": active_stack.resolve_slot(name).to_dict(),
-                      "candidates": [m.to_dict() for m in candidates]})
+                      "candidates": [m.to_dict() for m in candidates],
+                      "include_patterns": list(rule.include_patterns),
+                      "pin_in_catalog": _pin_in_catalog(catalog_for_pins, rule.cli, pin),
+                      "literal_lock": _literal_lock(rule.include_patterns)})
     deleted_builtins = [s for s in model_stack.DEFAULT_SLOT_RULES if s in stack.disabled_slots()]
     reviewer_options = ["", *rules]
     reviewer_options.extend(cli for cli, meta in metadata.items() if meta["enabled"] and cli not in rules)
@@ -132,6 +181,7 @@ def _state(cfg_file: Path, cfg: dict[str, Any], rules_home: Path | None, *, refr
             "targets": list(contracts.DELIVERY_TARGETS),
             "judge_slot_options": ["high", *reviewer_options[1:]],
         },
+        "drifts": _detect_drifts(active_stack),
     }
 
 
@@ -252,6 +302,38 @@ def _edit_executor(action: str, payload: Mapping[str, Any], cfg: dict[str, Any],
         entry["disabled_models"] = [x for x in disabled if _model_key(x) != model_key] + ([] if enabled else [model_id])
 
 
+def _pattern_list(value: Any) -> list[str]:
+    items = _string_list(value, "include_patterns")
+    out: list[str] = []
+    for item in items:
+        text = item.strip()
+        if not text:
+            continue
+        if text.startswith("-") or not re.fullmatch(r"[\w./:@=,\[\]\-*?]{1,512}", text):
+            raise ValueError(f"Invalid include_patterns: {item!r}")
+        out.append(text)
+    return out
+
+
+def _restore_include_patterns(entry: dict[str, Any], name: str) -> None:
+    if name in model_stack.DEFAULT_SLOT_RULES:
+        entry.pop("include_patterns", None)
+    else:
+        entry["include_patterns"] = []
+
+
+def _stale_literal_lock(patterns: Any, pin: str, fallback: str) -> bool:
+    if isinstance(patterns, str):
+        patterns = [patterns]
+    if not isinstance(patterns, (list, tuple)):
+        return False
+    items = [str(item).strip() for item in patterns if str(item).strip()]
+    if not items or any("*" in item or "?" in item for item in items):
+        return False
+    anchors = {value.strip().lower() for value in (pin, fallback) if isinstance(value, str) and value.strip()}
+    return bool(anchors) and all(item.lower() in anchors for item in items)
+
+
 def _edit_slots(action: str, payload: Mapping[str, Any], cfg: dict[str, Any]) -> None:
     stack = model_stack.ModelStack(config=cfg)
     rules, tiers = stack.rules(), stack.tiers()
@@ -311,7 +393,10 @@ def _edit_slots(action: str, payload: Mapping[str, Any], cfg: dict[str, Any]) ->
         for key in pin_keys:
             del pins[key]
         return
-    _check_fields(payload, {"slot", "cli", "tier", "mode", "model_id", "fallback_model"})
+    _check_fields(payload, {
+        "slot", "cli", "tier", "mode", "model_id", "fallback_model",
+        "include_patterns", "clear_include_patterns",
+    })
     if name in disabled:
         ms["disabled_slots"] = [s for s in disabled if s != name]
         if not ms["disabled_slots"]:
@@ -324,9 +409,23 @@ def _edit_slots(action: str, payload: Mapping[str, Any], cfg: dict[str, Any]) ->
     tier = _text(payload, "tier") if "tier" in payload else (prior.tier if prior else "mid")
     if tier not in model_stack.INTENT_TIERS:
         raise ValueError(f"Unknown tier: {tier}")
+    old_pin = ""
+    for key in pin_keys:
+        value = pins.get(key)
+        if isinstance(value, str) and value.strip():
+            old_pin = value.strip()
+            break
+    old_fallback = ""
+    if prior is not None and prior.fallback_model:
+        old_fallback = prior.fallback_model
     entry: dict[str, Any] = {}
     for key in prior_keys:
-        entry.update(_object(slots, key))
+        prior_entry = _object(slots, key)
+        if not old_fallback:
+            raw_fallback = prior_entry.get("fallback_model")
+            if isinstance(raw_fallback, str) and raw_fallback.strip():
+                old_fallback = raw_fallback.strip()
+        entry.update(prior_entry)
         del slots[key]
     entry.update(cli=cli, tier=tier)
     if prior is None or cli != prior.cli:
@@ -334,6 +433,7 @@ def _edit_slots(action: str, payload: Mapping[str, Any], cfg: dict[str, Any]) ->
                      readonly_capable=meta["supports_readonly"])
     if "fallback_model" in payload:
         entry["fallback_model"] = _model_id(payload, "fallback_model", empty=True)
+    mode = ""
     if "mode" in payload or "model_id" in payload:
         mode = _text(payload, "mode") if "mode" in payload else "pin"
         if mode not in {"adaptive", "native", "pin"}:
@@ -350,6 +450,19 @@ def _edit_slots(action: str, payload: Mapping[str, Any], cfg: dict[str, Any]) ->
             pins[name] = pin
         elif "model_id" in payload and _model_id(payload, empty=True):
             raise ValueError("model_id is only accepted in pin mode")
+    explicit_patterns = "include_patterns" in payload
+    explicit_clear = "clear_include_patterns" in payload
+    if explicit_patterns and explicit_clear:
+        raise ValueError("include_patterns and clear_include_patterns cannot be combined")
+    if explicit_clear:
+        if not isinstance(payload.get("clear_include_patterns"), bool):
+            raise ValueError("clear_include_patterns must be true or false")
+        if payload["clear_include_patterns"]:
+            _restore_include_patterns(entry, name)
+    elif explicit_patterns:
+        entry["include_patterns"] = _pattern_list(payload.get("include_patterns"))
+    elif mode == "adaptive" and _stale_literal_lock(entry.get("include_patterns"), old_pin, old_fallback):
+        _restore_include_patterns(entry, name)
     slots[name] = entry
 
 
@@ -612,8 +725,11 @@ function executor(ex){
     rows.append(append(el('div',null,'row'),append(el('div'),control,el('br'),meta),
       m.source==='config'?button('移除',()=>mutate('remove_model',{cli:id,model_id:m.model_id}),'danger'):null));
   }
-  return append(card,box(el('h3',ex.label||id),badge(ex.builtin?'内置':'自定义'),badge(ex.installed?'已安装':'未找到命令',ex.installed)),
-    el('code',ex.bin||id,'muted'),box(append(el('label'),enabled,' 启用执行器')),
+  const flags=[...(ex.deprecated_flags||[]),...(ex.runtime_reject_flags||[])].join(', ')||'-';
+  return append(card,box(el('h3',ex.label||id),badge(ex.builtin?'内置':'自定义'),badge(ex.installed?'已安装':'未找到命令',ex.installed),
+      badge(ex.manifest_source||'builtin')),
+    el('code',ex.bin||id,'muted'),el('small','清单来源 '+(ex.manifest_source||'builtin')+' · 弃用/拒收旗标 '+flags),
+    box(append(el('label'),enabled,' 启用执行器')),
     detail('执行器设置',executorForm(ex),!ex.builtin?confirmAction('删除执行器','确认删除 '+id,()=>mutate('delete_executor',{cli:id})):null),
     detail(`可用模型 · ${(ex.models||[]).length}`,rows.childElementCount?rows:el('p','暂无模型。可刷新目录或手动添加。','muted'),
       form([field('模型 ID',model),field('显示名称',name),field('模型族',family)],'添加模型',()=>{
@@ -633,8 +749,12 @@ function slotForm(s={},index=0){
     model.disabled=mode.value!=='pin';model.required=!model.disabled};
   cli.onchange=update;mode.onchange=update;update();
   const resolved=s.resolved||{};
-  return append(el('article'),box(el('h3',s.slot||'新增逻辑槽位'),s.slot?badge(resolved.model_id||'原生默认'):null),
-    s.slot?el('small',resolved.reason||resolved.source||''):null,list,
+  const patterns=(s.include_patterns||[]).join(', ')||'(内置通配或空)';
+  const pinState=!s.model_id?'未固定':(s.pin_in_catalog?'仍在目录':'不在目录');
+  const lock=s.literal_lock?' · 字面量锁':'';
+  return append(el('article'),box(el('h3',s.slot||'新增逻辑槽位'),s.slot?badge(resolved.model_id||'原生默认'):null,
+      s.slot?badge('pin '+pinState,Boolean(s.pin_in_catalog)):null),
+    s.slot?el('small',(resolved.reason||resolved.source||'')+' · include_patterns: '+patterns+' · pin '+pinState+lock):null,list,
     form([field('槽位 ID',id),field('执行器',cli),field('档位',tier),field('选模模式',mode),field('固定模型 ID',model),
       field('兜底模型',fallback)],s.slot?'保存槽位':'添加槽位',()=>mutate('upsert_slot',{slot:id.value.trim(),cli:cli.value,tier:tier.value,
       mode:mode.value,model_id:mode.value==='pin'?model.value.trim():'',fallback_model:fallback.value.trim()})),
@@ -732,26 +852,38 @@ function deliverySettings(){
       field('高风险双裁判',dual),field('Inbox 升级通知',inbox),field('交付成功也通知',notify)),
       box(submit,button('恢复默认',()=>mutate('reset_delivery')))));
 }
+function driftBanner(){
+  const drifts=state.drifts||[];
+  const card=el('article');card.id='drift-banner';
+  append(card,el('h3','模型漂移（只读）'),el('small','仅展示检测结果，不会自动修改 pin。'));
+  if(!drifts.length){card.append(el('p','当前未检测到模型漂移。','muted'));return card}
+  const list=el('div');
+  for(const d of drifts){
+    list.append(el('div','['+(d.severity||'')+'] '+(d.kind||'')+' '+(d.cli||'')+' '+(d.slot||'')+' '+(d.message||''),'row'));
+  }
+  card.append(list);
+  return card;
+}
 function render(){
   $('path').textContent=state.config_path||'';
   $('nav').replaceChildren(...tabs.map((name,i)=>{const b=button(name,()=>{tab=i;creating=false;render();$('nav').children[i].focus()});
     b.setAttribute('aria-pressed',String(tab===i));return b}));
-  const content=$('content'),grid=el('div',null,'grid');
+  const content=$('content'),grid=el('div',null,'grid'),banner=driftBanner();
   if(tab===0){
     const controls=box(el('h2','编码代理'),button('刷新模型目录',()=>mutate('refresh_catalog')),
       button(creating?'取消新增':'新增执行器',()=>{creating=!creating;render()},'primary'));
     append(grid,...(state.executors||[]).map(executor));
-    content.replaceChildren(...[controls,workerView(),deliverySettings(),creating?append(el('article'),executorForm()):null,grid].filter(Boolean));
+    content.replaceChildren(...[banner,controls,workerView(),deliverySettings(),creating?append(el('article'),executorForm()):null,grid].filter(Boolean));
   }else if(tab===1){
     append(grid,...(state.slots||[]).map(slotForm),creating?slotForm({},(state.slots||[]).length):null);
     const restored=deletedBuiltins();
-    content.replaceChildren(...[box(el('h2','逻辑槽位'),button(creating?'取消新增':'新增槽位',()=>{creating=!creating;render()},'primary')),grid,
+    content.replaceChildren(...[banner,box(el('h2','逻辑槽位'),button(creating?'取消新增':'新增槽位',()=>{creating=!creating;render()},'primary')),grid,
       restored,box(el('h2','档位池顺序')),tiers()].filter(Boolean));
   }else if(tab===2){
     append(grid,...(state.repo_rules||[]).map(rule));
-    content.replaceChildren(box(el('h2','本地规则包')),grid.childElementCount?grid:el('p','未加载规则包。规则包保存在 $HFLOW_HOME/rules/。','muted'));
+    content.replaceChildren(...[banner,box(el('h2','本地规则包')),grid.childElementCount?grid:el('p','未加载规则包。规则包保存在 $HFLOW_HOME/rules/。','muted')].filter(Boolean));
   }else if(tab===3){
-    content.replaceChildren(box(el('h2','视觉验证')),uiVerify());
+    content.replaceChildren(banner,box(el('h2','视觉验证')),uiVerify());
   }
 }
 render();

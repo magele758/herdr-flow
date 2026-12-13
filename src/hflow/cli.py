@@ -16,7 +16,7 @@ import subprocess
 import sys
 from typing import Any
 
-from . import config_ui, delivery, graph, model_stack, repo_rules, retro, selftest, ui_verify, v1_driver, viz_tui, viz_web
+from . import config_ui, delivery, executor_manifest, graph, model_stack, repo_rules, retro, selftest, ui_verify, v1_driver, viz_tui, viz_web
 from . import agy_switch, prune
 from .comms import EventComms
 from .contracts import (
@@ -28,7 +28,7 @@ from .contracts import (
     UI_VERIFY_BLOCK_ON, UI_VERIFY_MODES, UI_VERIFY_REVIEW_MODES, UiVerifyPolicy,
     VERDICT_DECISIONS, VERDICT_KINDS, WORKER_DATA_PLANE_COMMANDS, WORKER_VIEW_MODES,
     WORKER_VIEW_OPTIONS, WorkerIdentity,
-    default_ledger_path, load_user_config, new_id, parse_strict_bool,
+    default_ledger_path, hflow_home, load_user_config, new_id, parse_strict_bool,
 )
 from .executor import HerdrFleetWorkerExecutor
 from .fleet import _skip_alias, probe_fleet, sync_hflow_to_nodes
@@ -269,6 +269,11 @@ def _models_subparsers(sub) -> None:
     _json_option(m_doctor)
     m_doctor.set_defaults(func=cmd_models)
 
+    m_diff = msub.add_parser("diff", help="检测模型目录与槽位漂移，仅给出安全迁移提示", allow_abbrev=False)
+    m_diff.add_argument("--cli", help="按 CLI 过滤漂移事件")
+    _json_option(m_diff)
+    m_diff.set_defaults(func=cmd_models)
+
 
 def _rules_and_config_subparsers(sub) -> None:
     rules = sub.add_parser("rules", help="管理本机仓库 Rules 插件（$HFLOW_HOME/rules）", allow_abbrev=False)
@@ -343,6 +348,10 @@ def _rules_and_config_subparsers(sub) -> None:
     c_slot.add_argument("--mode", choices=("pin", "native", "adaptive"))
     c_slot.add_argument("--model")
     c_slot.add_argument("--fallback")
+    c_slot.add_argument("--include-pattern", action="append", default=None, metavar="PATTERN",
+                        help="覆盖槽位 include_patterns，可重复")
+    c_slot.add_argument("--clear-include-patterns", action="store_true",
+                        help="清除槽位 include_patterns，恢复内置通配或空列表")
     c_del_slot = csub.add_parser("delete-slot", help="删除逻辑槽位（含内置槽位禁用移除）", allow_abbrev=False)
     c_del_slot.add_argument("slot")
     c_res_slot = csub.add_parser("restore-slot", help="恢复已删除的内置逻辑槽位", allow_abbrev=False)
@@ -419,6 +428,7 @@ def _selftest_and_evolve_subparsers(sub) -> None:
     )
     st.add_argument("--live-smoke", action="store_true", help="L2 中执行 1 次真实最小 CLI 冒烟请求")
     st.add_argument("--smoke-runner", default="", metavar="RUNNER", help="指定 --live-smoke 使用的 Runner")
+    st.add_argument("--model", default="", metavar="SLUG", help="指定 L2 live-smoke 使用的模型 slug")
     st.add_argument("--no-record", action="store_true", help="不向本地故障账本写入新事件")
     _json_option(st)
     st.set_defaults(func=cmd_selftest)
@@ -449,6 +459,18 @@ def _selftest_and_evolve_subparsers(sub) -> None:
     ev_dis.add_argument("--id", required=True, dest="incident_id", help="故障事件 ID")
     _json_option(ev_dis)
     ev_dis.set_defaults(func=cmd_evolve)
+
+
+def _executors_subparsers(sub) -> None:
+    executors = sub.add_parser("executors", help="只读查看内置与本地执行器声明式清单", allow_abbrev=False)
+    esub = executors.add_subparsers(dest="executors_action", required=True)
+    e_list = esub.add_parser("list", help="列出全部已加载执行器", allow_abbrev=False)
+    _json_option(e_list)
+    e_list.set_defaults(func=cmd_executors)
+    e_show = esub.add_parser("show", help="展示单个执行器的完整声明式清单", allow_abbrev=False)
+    e_show.add_argument("cli", help="执行器 CLI 名")
+    _json_option(e_show)
+    e_show.set_defaults(func=cmd_executors)
 
 
 def _ui_verify_subparser(sub) -> None:
@@ -611,6 +633,7 @@ def build_parser() -> argparse.ArgumentParser:
     _data_subparsers(sub)
     _viz_subparsers(sub)
     _models_subparsers(sub)
+    _executors_subparsers(sub)
     _rules_and_config_subparsers(sub)
     _selftest_and_evolve_subparsers(sub)
     _retro_subparser(sub)
@@ -1837,6 +1860,116 @@ def _load_optional_telemetry(*, days: float = 7.0, group_by: str = "runner") -> 
         return {}
 
 
+_DRIFT_HINTS = {
+    "new_flagship": "发现新旗舰模型。请人工评估后再 pin 或保持自适应，系统不会自动改 pin。",
+    "pin_lag": "当前 pin 落后或已不在目录。请人工核对后 unpin 或改 pin，系统不会自动改 pin。",
+    "literal_lock": "槽位 include_patterns 被字面量锁死。可切换 adaptive 或放宽通配，系统不会自动改 pin。",
+    "retiring": "模型即将或已经退役。请人工迁移，系统不会自动改 pin。",
+    "upgrade_available": "存在可升级模型。请人工确认后再迁移，系统不会自动改 pin。",
+    "hidden_default": "目录默认模型被隐藏或与解析结果不一致。请人工核对，系统不会自动改 pin。",
+}
+
+
+def _detect_model_drifts(stack: Any = None, *, cli: str | None = None) -> list[dict[str, Any]]:
+    fn = getattr(model_stack, "detect_model_drifts", None)
+    if not callable(fn):
+        return []
+    kwargs: dict[str, Any] = {}
+    if cli:
+        kwargs["cli"] = cli
+    try:
+        result = fn(stack, **kwargs) if stack is not None else (fn(**kwargs) if kwargs else fn())
+    except TypeError:
+        try:
+            result = fn()
+        except Exception:
+            return []
+    if not result:
+        return []
+    return [item for item in result if isinstance(item, dict)]
+
+
+def _drift_hints(drifts: list[dict[str, Any]]) -> list[str]:
+    hints: list[str] = []
+    seen: set[str] = set()
+    for item in drifts:
+        kind = str(item.get("kind") or "")
+        if kind in seen:
+            continue
+        seen.add(kind)
+        hints.append(_DRIFT_HINTS.get(kind, "请人工核对模型漂移，系统不会自动修改 pin。"))
+    if not hints:
+        hints.append("未检测到漂移。系统不会自动修改 pin。")
+    return hints
+
+
+def _format_drifts(drifts: list[dict[str, Any]]) -> list[str]:
+    lines = [f"[Drifts] {len(drifts)}"]
+    for item in drifts:
+        lines.append(
+            f"  [{item.get('severity') or '-'}] {item.get('kind') or '-'} "
+            f"{item.get('cli') or '-'} {item.get('slot') or '-'} "
+            f"{item.get('model_id') or '-'} -> {item.get('target_model') or '-'} "
+            f"{item.get('message') or ''}".rstrip()
+        )
+    lines.append("安全迁移提示：仅展示建议，不会自动修改 pin。")
+    for hint in _drift_hints(drifts):
+        lines.append(f"  - {hint}")
+    return lines
+
+
+def _executor_list_row(manifest: Any) -> dict[str, Any]:
+    data = executor_manifest.manifest_to_dict(manifest)
+    probes = data.get("capability_probes") if isinstance(data.get("capability_probes"), dict) else {}
+    return {
+        "cli": data.get("cli"),
+        "source": data.get("source"),
+        "bin": data.get("bin"),
+        "default_family": data.get("default_family"),
+        "quota_bucket": data.get("quota_bucket"),
+        "supports_readonly": data.get("supports_readonly"),
+        "supports_add_dir": data.get("supports_add_dir"),
+        "deprecated_flags": list(probes.get("deprecated_flags") or []),
+        "runtime_reject_flags": list(probes.get("runtime_reject_flags") or []),
+    }
+
+
+def _format_executors_list(rows: list[dict[str, Any]]) -> str:
+    lines = ["=== hflow executors list ==="]
+    for row in rows:
+        readonly = row.get("supports_readonly")
+        add_dir = row.get("supports_add_dir")
+        deprecated = ",".join(row.get("deprecated_flags") or []) or "-"
+        reject = ",".join(row.get("runtime_reject_flags") or []) or "-"
+        lines.append(
+            f"  {row.get('cli')}  source={row.get('source')}  bin={row.get('bin')}  "
+            f"family={row.get('default_family')}  quota={row.get('quota_bucket')}  "
+            f"readonly={readonly}  add-dir={add_dir}  deprecated={deprecated}  reject={reject}"
+        )
+    if len(lines) == 1:
+        lines.append("  (none)")
+    return "\n".join(lines)
+
+
+def cmd_executors(args: argparse.Namespace) -> int:
+    manifests = executor_manifest.load_executor_manifests(hflow_home=hflow_home(), config=load_user_config())
+    action = getattr(args, "executors_action", None)
+    if action == "list":
+        rows = [_executor_list_row(manifest) for manifest in manifests.values()]
+        payload = {"ok": True, "count": len(rows), "executors": rows}
+        _output(args, payload, _format_executors_list(rows))
+        return EXIT_OK
+    if action == "show":
+        name = executor_manifest.canonical_cli_name(args.cli)
+        manifest = manifests.get(name)
+        if manifest is None:
+            raise ValueError(f"未知执行器: {args.cli}")
+        payload = executor_manifest.manifest_to_dict(manifest)
+        _output(args, payload, json.dumps(payload, ensure_ascii=False, indent=2))
+        return EXIT_OK
+    raise ValueError(f"未知 executors 子命令: {action}")
+
+
 def _format_models_doctor(diag: dict[str, Any]) -> str:
     lines = ["=== hflow models doctor ==="]
     updated = diag.get("catalog_updated_at") or "none"
@@ -1888,6 +2021,8 @@ def _format_models_doctor(diag: dict[str, Any]) -> str:
         f"audit={'READY' if diag.get('heterogeneous_audit_ready') else 'LIMITED'} "
         f"({', '.join(audit_fams) or 'none'})"
     )
+    lines.append("")
+    lines.extend(_format_drifts(list(diag.get("drifts") or [])))
     return "\n".join(lines)
 
 
@@ -1947,6 +2082,9 @@ def cmd_models(args: argparse.Namespace) -> int:
             "diffs": diffs,
             "slots": [s.to_dict() for s in after],
         }
+        drifts = _detect_model_drifts(stack_after)
+        payload["drifts"] = drifts
+        payload["drift_count"] = len(drifts)
         lines = [f"Refreshed model catalog at {model_stack.catalog_path()} ({cat.updated_at})"]
         for k, v in cat.clis.items():
             tag = "OK" if v.ok else "SKIP"
@@ -1958,6 +2096,7 @@ def cmd_models(args: argparse.Namespace) -> int:
                 lines.append(f"  - {d['slot']}: {d['old_model'] or '(native)'} -> {d['new_model'] or '(native)'}")
         else:
             lines.append("Slot changes: (none)")
+        lines.extend(_format_drifts(drifts))
         _output(args, payload, "\n".join(lines))
         return EXIT_OK
 
@@ -2027,7 +2166,27 @@ def cmd_models(args: argparse.Namespace) -> int:
             telemetry=telemetry,
             refresh=not bool(args.no_refresh),
         )
+        if "drifts" not in diag:
+            diag["drifts"] = _detect_model_drifts(stack)
         _output(args, diag, _format_models_doctor(diag))
+        return EXIT_OK
+
+    if action == "diff":
+        stack = model_stack.ModelStack()
+        cli_filter = getattr(args, "cli", None)
+        drifts = _detect_model_drifts(stack, cli=cli_filter)
+        payload = {
+            "ok": True,
+            "cli": cli_filter or "",
+            "count": len(drifts),
+            "drifts": drifts,
+            "hints": _drift_hints(drifts),
+        }
+        human_lines = ["=== hflow models diff ==="]
+        if cli_filter:
+            human_lines.append(f"CLI filter: {cli_filter}")
+        human_lines.extend(_format_drifts(drifts))
+        _output(args, payload, "\n".join(human_lines))
         return EXIT_OK
 
     raise ValueError(f"未知 models 子命令: {action}")
@@ -2174,6 +2333,12 @@ def cmd_config(args: argparse.Namespace) -> int:
         mutation = "upsert_slot"
         options = {"cli": args.cli, "tier": args.tier, "mode": args.mode,
                    "model_id": args.model, "fallback_model": args.fallback}
+        if bool(getattr(args, "clear_include_patterns", False)):
+            if getattr(args, "include_pattern", None):
+                raise ValueError("--clear-include-patterns 不能与 --include-pattern 同时使用")
+            options["clear_include_patterns"] = True
+        elif getattr(args, "include_pattern", None) is not None:
+            options["include_patterns"] = list(args.include_pattern)
         payload = {"slot": args.slot}
     elif action == "delete-slot":
         mutation, options, payload = "delete_slot", {}, {"slot": args.slot}
@@ -2262,12 +2427,14 @@ def cmd_config(args: argparse.Namespace) -> int:
 
 
 def cmd_selftest(args: argparse.Namespace) -> int:
+    smoke_model = str(getattr(args, "model", "") or "").strip() or None
     report = selftest.run_selftest(
         tier=args.tier,
         repo_tests=bool(args.repo_tests),
         require_clis=tuple(args.require_cli or ()),
         live_smoke=bool(args.live_smoke),
         smoke_runner=str(args.smoke_runner or ""),
+        smoke_model=smoke_model,
         record_incidents=not bool(args.no_record),
     )
     _output(args, report.to_dict(), selftest.format_selftest_report(report))

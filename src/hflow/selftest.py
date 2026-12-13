@@ -13,6 +13,7 @@ import json
 import os
 from pathlib import Path
 import re
+import secrets
 import shutil
 import subprocess
 import sys
@@ -22,7 +23,7 @@ import time
 from typing import Any, Callable, Sequence
 import urllib.request
 
-from . import formations, graph, memory, qa_closeout, resources, v1_driver, viz_tui, viz_web
+from . import executor_manifest, formations, graph, memory, qa_closeout, resources, v1_driver, viz_tui, viz_web
 from .comms import EventComms
 from .contracts import (
     AuditVerdict,
@@ -59,7 +60,10 @@ VALID_TIERS: tuple[str, ...] = ("l0", "l1", "l2", "l3", "all-offline", "all")
 
 INCIDENT_CATEGORIES: tuple[str, ...] = (
     "cli_flag_drift",
+    "cli_flag_deprecation",
     "model_not_found",
+    "model_drift",
+    "model_retirement",
     "startup_fatal",
     "auth_or_quota",
     "compaction_stall",
@@ -67,6 +71,14 @@ INCIDENT_CATEGORIES: tuple[str, ...] = (
     "probe_timeout",
     "unknown",
 )
+
+_SMOKE_NONCE_RE = re.compile(r"HFLOW_SMOKE_[0-9a-fA-F]{8}")
+_FLAG_ALIASES: dict[str, tuple[str, ...]] = {
+    "-f": ("-f", "--force"),
+    "--force": ("--force", "-f"),
+    "-p": ("-p", "--print"),
+    "--print": ("--print", "-p"),
+}
 
 CODING_CLI_BINARIES: tuple[str, ...] = (
     "codex",
@@ -475,12 +487,41 @@ _CLASSIFY_RULES: tuple[tuple[str, re.Pattern[str]], ...] = (
         ),
     ),
     (
+        "cli_flag_deprecation",
+        re.compile(
+            r"\bcli_flag_deprecation\b|"
+            r"(?:flag|option|argument)\s+['\"`-]*[\w-]+['\"`]?\s+is\s+deprecated|"
+            r"deprecated\s+(?:flag|option|argument)|"
+            r"option\s+['\"`-]*[\w-]+['\"`]?\s+is\s+deprecated",
+            re.IGNORECASE,
+        ),
+    ),
+    (
+        "model_retirement",
+        re.compile(
+            r"\bmodel\s+retired\b|\bretired\s+model\b|"
+            r"model\s+['\"`]?[\w./:@<>-]+['\"`]?\s+(?:has\s+been\s+)?retired|"
+            r"this\s+model\s+(?:has\s+been\s+)?retired",
+            re.IGNORECASE,
+        ),
+    ),
+    (
+        "model_drift",
+        re.compile(
+            r"\bmodel\s+drift\b|\bstale\s+pin\b|\bpinned\s+model\s+(?:no\s+longer|drift)|"
+            r"catalog\s+no\s+longer\s+lists|model\s+id\s+changed",
+            re.IGNORECASE,
+        ),
+    ),
+    (
         "model_not_found",
         re.compile(
             r"(?:invalid|unknown|unsupported|retired)\s+model\b|"
             r"model\s+['\"`]?[\w./:@<>-]+['\"`]?\s+(?:not\s+found|is\s+not\s+available|does\s+not\s+exist|retired)|"
             r"--list-models\s+does\s+not\s+contain|"
-            r"plan\s+model\s+not\s+specified",
+            r"plan\s+model\s+not\s+specified|"
+            r"no\s+such\s+model|unrecognized\s+model|model\s+not\s+supported|"
+            r"not\s+available\s+in\s+your\s+plan",
             re.IGNORECASE,
         ),
     ),
@@ -489,7 +530,8 @@ _CLASSIFY_RULES: tuple[tuple[str, re.Pattern[str]], ...] = (
         re.compile(
             r"additionalDirectories\s+is\s+not\s+supported|"
             r"\b(?:unknown|unrecognized|invalid)\s+(?:option|flag|argument)s?\b|"
-            r"--help\s+is\s+missing|subcommand[s]?\s+missing|flag\s+drift",
+            r"--help\s+is\s+missing|subcommand[s]?\s+missing|flag\s+drift|"
+            r"unexpected\s+argument|invalid\s+value\s+for|unexpected\s+value",
             re.IGNORECASE,
         ),
     ),
@@ -526,9 +568,20 @@ _RESOLUTION_HINTS: dict[str, str] = {
         "Run 'hflow selftest --tier l2' to inspect exact drifted CLI flags, update "
         "CLI_FLAG_PROBES/_headless_options, and export a fixture via 'hflow evolve export-fixture'."
     ),
+    "cli_flag_deprecation": (
+        "Re-read CLI --help (stdout+stderr) via 'hflow selftest --tier l2' and record deprecation "
+        "warnings; do not update the host CLI."
+    ),
     "model_not_found": (
         "Run 'hflow models refresh' or 'hflow evolve apply' to refresh the local model catalog "
         "and roll forward to the strongest live model."
+    ),
+    "model_drift": (
+        "Run read-only 'hflow models show' and 'hflow selftest --tier l2' to compare live catalog IDs "
+        "against current pins; do not change pins automatically."
+    ),
+    "model_retirement": (
+        "Refresh the local catalog with 'hflow models refresh' and re-probe L2; do not pin or update host CLIs."
     ),
     "auth_or_quota": (
         "Check CLI login session, API key environment variables, or quota limits for this runner."
@@ -553,7 +606,10 @@ _RESOLUTION_HINTS: dict[str, str] = {
 
 _CATEGORY_FIXTURE_MAP: dict[str, tuple[str, str]] = {
     "cli_flag_drift": ("cli_compat", "detect_fatal_startup_error"),
+    "cli_flag_deprecation": ("cli_compat", "classify_incident"),
     "model_not_found": ("model_not_found", "detect_fatal_startup_error"),
+    "model_drift": ("model_not_found", "classify_incident"),
+    "model_retirement": ("model_not_found", "classify_incident"),
     "compaction_stall": ("compaction_stall", "infer_screen_activity"),
     "auth_or_quota": ("auth", "record_runtime_failure"),
     "startup_fatal": ("startup_fatal", "detect_fatal_startup_error"),
@@ -589,6 +645,12 @@ def classify_incident(
         category = "compaction_stall"
     elif dom == "model_not_found":
         category = "model_not_found"
+    elif dom == "model_drift":
+        category = "model_drift"
+    elif dom == "model_retirement":
+        category = "model_retirement"
+    elif dom == "cli_flag_deprecation":
+        category = "cli_flag_deprecation"
     elif dom == "probe_timeout":
         category = "probe_timeout"
 
@@ -1186,6 +1248,36 @@ def _find_binary(binary: str, which_fn: Callable[[str], str | None], *, is_custo
     return None
 
 
+def _load_cli_manifest(binary: str) -> Any:
+    try:
+        return executor_manifest.get_executor_manifest(binary, config=load_user_config())
+    except Exception:
+        return None
+
+
+def _flag_advertised(flag: str, advertised: set[str]) -> bool:
+    aliases = _FLAG_ALIASES.get(flag, (flag,))
+    return any(alias in advertised for alias in aliases)
+
+
+def _missing_flags(required: Sequence[str], advertised: set[str]) -> list[str]:
+    return sorted(flag for flag in required if not _flag_advertised(flag, advertised))
+
+
+def _deprecated_flags_near_help(help_text: str, flags: Sequence[str]) -> list[str]:
+    hits: list[str] = []
+    blob = help_text or ""
+    for flag in flags:
+        if not flag:
+            continue
+        for match in re.finditer(re.escape(flag), blob):
+            window = blob[max(0, match.start() - 96) : match.end() + 96]
+            if re.search(r"deprecated", window, re.IGNORECASE):
+                hits.append(flag)
+                break
+    return hits
+
+
 def _expected_headless_flags(binary: str, *, unified_cursor: bool) -> set[str]:
     runner = _CLI_PRIMARY_RUNNER.get(binary, binary)
     supports_ro = binary in {"codex", "claude", "agy"} or (binary == "cursor-agent" and not unified_cursor)
@@ -1248,12 +1340,14 @@ def _probe_single_cli(
             meta,
         )
 
+    manifest = _load_cli_manifest(binary)
+    help_argv = list(manifest.help_argv) if manifest is not None and manifest.help_argv else ["--help"]
     try:
         help_proc = run_cmd(
-            [bin_path, "--help"],
+            [bin_path, *help_argv],
             stdin=subprocess.DEVNULL,
             stdout=subprocess.PIPE,
-            stderr=subprocess.STDOUT,
+            stderr=subprocess.PIPE,
             text=True,
             timeout=10,
             check=False,
@@ -1311,11 +1405,12 @@ def _probe_single_cli(
 
     # Best-effort version probe
     try:
+        version_argv = list(manifest.version_argv) if manifest is not None and manifest.version_argv else ["--version"]
         ver_proc = run_cmd(
-            [bin_path, "--version"],
+            [bin_path, *version_argv],
             stdin=subprocess.DEVNULL,
             stdout=subprocess.PIPE,
-            stderr=subprocess.STDOUT,
+            stderr=subprocess.PIPE,
             text=True,
             timeout=5,
             check=False,
@@ -1325,21 +1420,25 @@ def _probe_single_cli(
     except Exception:
         pass
 
-    # Interactive flags
-    interactive_req = set(
-        _UNIFIED_CURSOR_INTERACTIVE_FLAGS if unified_cursor else v1_driver.CLI_FLAG_PROBES.get(binary, ())
-    )
-    missing_interactive = sorted(interactive_req - advertised)
+    # Interactive flags: prefer executor_manifest, keep unified-cursor dialect overlay.
+    if unified_cursor:
+        interactive_req = set(_UNIFIED_CURSOR_INTERACTIVE_FLAGS)
+    elif manifest is not None and manifest.capability_probes.required_flags:
+        interactive_req = set(manifest.capability_probes.required_flags)
+    else:
+        interactive_req = set(v1_driver.CLI_FLAG_PROBES.get(binary, ()))
+    missing_interactive = _missing_flags(sorted(interactive_req), advertised)
 
     # Headless flags (for codex, headless flags live on `codex exec --help`)
     headless_advertised = advertised
+    headless_help_text = help_text
     if binary == "codex":
         try:
             exec_proc = run_cmd(
                 [bin_path, "exec", "--help"],
                 stdin=subprocess.DEVNULL,
                 stdout=subprocess.PIPE,
-                stderr=subprocess.STDOUT,
+                stderr=subprocess.PIPE,
                 text=True,
                 timeout=10,
                 check=False,
@@ -1358,7 +1457,8 @@ def _probe_single_cli(
                     ),
                     meta,
                 )
-            headless_advertised = set(resources._HELP_FLAGS.findall(_combined_text(exec_proc)))
+            headless_help_text = _combined_text(exec_proc)
+            headless_advertised = set(resources._HELP_FLAGS.findall(headless_help_text))
         except subprocess.TimeoutExpired as exc:
             dur = int((time.monotonic() - started) * 1000)
             return (
@@ -1374,9 +1474,14 @@ def _probe_single_cli(
                 meta,
             )
 
-    headless_req = _expected_headless_flags(binary, unified_cursor=unified_cursor)
-    missing_headless = sorted(headless_req - headless_advertised)
-    if binary == "codex" and "--ask-for-approval" not in advertised:
+    if unified_cursor:
+        headless_req = _expected_headless_flags(binary, unified_cursor=True)
+    elif manifest is not None and manifest.capability_probes.headless_required_flags:
+        headless_req = set(manifest.capability_probes.headless_required_flags)
+    else:
+        headless_req = _expected_headless_flags(binary, unified_cursor=unified_cursor)
+    missing_headless = _missing_flags(sorted(headless_req), headless_advertised)
+    if binary == "codex" and not _flag_advertised("--ask-for-approval", advertised):
         missing_headless = sorted({*missing_headless, "--ask-for-approval"})
 
     policy_notes: list[str] = []
@@ -1416,6 +1521,25 @@ def _probe_single_cli(
     meta["healthy"] = True
     ver_tag = f" ({meta['version']})" if meta["version"] else ""
     note_tag = f" [{', '.join(policy_notes)}]" if policy_notes else ""
+    deprecated = tuple(manifest.capability_probes.deprecated_flags) if manifest is not None else ()
+    dep_hits = _deprecated_flags_near_help(help_text + "\n" + headless_help_text, deprecated)
+    if dep_hits:
+        return (
+            CheckResult(
+                id=f"l2.cli.{binary}",
+                tier="l2",
+                status="WARN",
+                duration_ms=dur,
+                summary=(
+                    f"{binary}{ver_tag}: flags verified with cli_flag_deprecation "
+                    f"({', '.join(dep_hits)}){note_tag}"
+                ),
+                detail=f"cli_flag_deprecation: {', '.join(dep_hits)} marked Deprecated near help text",
+                failure_domain="cli_flag_deprecation",
+                remediation=_RESOLUTION_HINTS["cli_flag_deprecation"],
+            ),
+            meta,
+        )
     return (
         CheckResult(
             id=f"l2.cli.{binary}",
@@ -1962,6 +2086,244 @@ def _probe_models_fallback(
     ]
 
 
+def _proc_stream_text(value: Any) -> str:
+    if isinstance(value, bytes):
+        return value.decode("utf-8", errors="replace")
+    return str(value or "")
+
+
+def _normalize_smoke_text(text: str) -> str:
+    cleaned = v1_driver.strip_ansi(text or "")
+    return re.sub(r"\s+", " ", cleaned).strip()
+
+
+def _looks_like_json_payload(text: str) -> bool:
+    stripped = (text or "").strip()
+    if not stripped:
+        return False
+    if stripped[0] in "{[":
+        return True
+    for line in stripped.splitlines():
+        item = line.strip()
+        if item[:1] in "{[":
+            return True
+    return False
+
+
+def _smoke_content_to_text(content: Any) -> str:
+    if isinstance(content, str):
+        return content
+    if isinstance(content, list):
+        parts: list[str] = []
+        for item in content:
+            if isinstance(item, str):
+                parts.append(item)
+            elif isinstance(item, dict):
+                if isinstance(item.get("text"), str):
+                    parts.append(item["text"])
+                elif "content" in item:
+                    nested = _smoke_content_to_text(item.get("content"))
+                    if nested:
+                        parts.append(nested)
+        return "\n".join(parts)
+    if isinstance(content, dict):
+        if isinstance(content.get("text"), str):
+            return content["text"]
+        if "content" in content:
+            return _smoke_content_to_text(content.get("content"))
+        if "message" in content:
+            return _smoke_content_to_text(content.get("message"))
+    return ""
+
+
+def _iter_json_objects(text: str) -> list[dict[str, Any]]:
+    objects: list[dict[str, Any]] = []
+    seen: set[str] = set()
+    candidates = [(text or "").strip()]
+    candidates.extend(line.strip() for line in (text or "").splitlines() if line.strip())
+    for raw in candidates:
+        if not raw or raw in seen or raw[0] not in "{[":
+            continue
+        seen.add(raw)
+        try:
+            parsed = json.loads(raw)
+        except ValueError:
+            continue
+        if isinstance(parsed, dict):
+            objects.append(parsed)
+        elif isinstance(parsed, list):
+            objects.extend(item for item in parsed if isinstance(item, dict))
+    return objects
+
+
+def _extract_codex_jsonl_assistant(stdout: str) -> tuple[str, bool]:
+    messages: list[str] = []
+    saw_json = False
+    for event in _iter_json_objects(stdout):
+        saw_json = True
+        if event.get("type") != "item.completed":
+            continue
+        item = event.get("item")
+        if isinstance(item, dict) and item.get("type") == "agent_message" and isinstance(item.get("text"), str):
+            messages.append(item["text"])
+    if messages:
+        return messages[-1], True
+    return "", False if saw_json or _looks_like_json_payload(stdout) else False
+
+
+def _extract_json_assistant_channels(stdout: str) -> tuple[str, bool]:
+    texts: list[str] = []
+    saw_channel = False
+    for event in _iter_json_objects(stdout):
+        ev_type = str(event.get("type") or "")
+        if ev_type == "assistant":
+            saw_channel = True
+            message = event.get("message")
+            texts.append(_smoke_content_to_text(message) or _smoke_content_to_text(event.get("content")))
+        if ev_type == "result":
+            saw_channel = True
+            texts.append(_smoke_content_to_text(event.get("result")))
+        if "structured_output" in event:
+            saw_channel = True
+            structured = event.get("structured_output")
+            if isinstance(structured, str):
+                texts.append(structured)
+            elif structured is not None:
+                texts.append(json.dumps(structured, ensure_ascii=False))
+        assistant = event.get("assistant")
+        if isinstance(assistant, dict):
+            saw_channel = True
+            texts.append(
+                _smoke_content_to_text(assistant.get("message") or assistant.get("content") or assistant)
+            )
+    joined = "\n".join(part for part in texts if part)
+    if saw_channel:
+        return joined, True
+    return "", False
+
+
+def _extract_omp_jsonl_assistant(stdout: str) -> tuple[str, bool]:
+    texts: list[str] = []
+    saw_channel = False
+    for event in _iter_json_objects(stdout):
+        message = event.get("message")
+        if isinstance(message, dict) and str(message.get("role") or "") == "assistant":
+            saw_channel = True
+            texts.append(_smoke_content_to_text(message.get("content")))
+        ev_type = str(event.get("type") or "")
+        if ev_type in {"assistant", "result"} or "structured_output" in event:
+            extra, ok = _extract_json_assistant_channels(json.dumps(event, ensure_ascii=False))
+            if ok:
+                saw_channel = True
+                if extra:
+                    texts.append(extra)
+    joined = "\n".join(part for part in texts if part)
+    if saw_channel:
+        return joined, True
+    return "", False
+
+
+_PROMPT_ECHO_RE = re.compile(
+    r"Reply with exactly the token:\s*HFLOW_SMOKE_[0-9a-fA-F]{8}",
+    re.IGNORECASE,
+)
+_ARGV_DUMP_RE = re.compile(
+    r"^(?:Usage:|argv\b|sys\.argv\b|command(?:\s+line)?:)|(?:--single=|--print=).+HFLOW_SMOKE_",
+    re.IGNORECASE,
+)
+
+
+def _extract_plain_smoke_text(stdout: str, stderr: str) -> tuple[str, bool]:
+    combined = f"{stdout or ''}\n{stderr or ''}"
+    kept: list[str] = []
+    for line in combined.splitlines():
+        stripped = line.strip()
+        if not stripped:
+            continue
+        if _PROMPT_ECHO_RE.search(stripped):
+            continue
+        if _ARGV_DUMP_RE.search(stripped):
+            continue
+        if stripped.startswith("[") and "HFLOW_SMOKE_" in stripped and "--" in stripped:
+            continue
+        kept.append(stripped)
+    return "\n".join(kept), True
+
+
+def _resolve_smoke_envelope(cli: str, envelope: str) -> str:
+    if envelope:
+        return envelope.strip()
+    manifest = _load_cli_manifest(cli) if cli else None
+    if manifest is not None:
+        return str(manifest.output.json_envelope or "text")
+    return "text"
+
+
+def extract_assistant_smoke_text(
+    stdout: str,
+    stderr: str,
+    *,
+    cli: str = "",
+    envelope: str = "",
+) -> tuple[str, bool]:
+    """Extract the final assistant smoke reply using the executor_manifest output envelope."""
+    env = _resolve_smoke_envelope(cli, envelope).lower()
+    out = stdout or ""
+    err = stderr or ""
+    if env == "codex-jsonl":
+        text, ok = _extract_codex_jsonl_assistant(out)
+        if ok:
+            return text, True
+        text, ok = _extract_codex_jsonl_assistant(err)
+        return (text, True) if ok else ("", False)
+    if env in {"claude-json", "stream-json", "json", "jsonl"}:
+        text, ok = _extract_json_assistant_channels(out)
+        if ok:
+            return text, True
+        text, ok = _extract_json_assistant_channels(err)
+        if ok:
+            return text, True
+        if not _looks_like_json_payload(out) and not _looks_like_json_payload(err):
+            return _extract_plain_smoke_text(out, err)
+        return "", False
+    if env == "omp-jsonl":
+        text, ok = _extract_omp_jsonl_assistant(out)
+        if ok:
+            return text, True
+        if not _looks_like_json_payload(out) and not _looks_like_json_payload(err):
+            return _extract_plain_smoke_text(out, err)
+        return "", False
+    return _extract_plain_smoke_text(out, err)
+
+
+def _smoke_model_slug(smoke_model: str | None) -> str:
+    raw = str(smoke_model or "").strip()
+    if not raw:
+        return ""
+    if ":" in raw:
+        _cli, slug = raw.split(":", 1)
+        return slug.strip() or raw
+    return raw
+
+
+def _override_cmd_model(cmd: Sequence[str], slug: str, model_flag: str = "--model") -> list[str]:
+    out = [str(part) for part in cmd]
+    if not slug:
+        return out
+    flag = model_flag or "--model"
+    for idx, token in enumerate(out):
+        if token == flag and idx + 1 < len(out) and not out[idx + 1].startswith("-"):
+            out[idx + 1] = slug
+            return out
+        if token.startswith(flag + "="):
+            out[idx] = f"{flag}={slug}"
+            return out
+    if out:
+        last = out[-1]
+        return [*out[:-1], flag, slug, last]
+    return [flag, slug]
+
+
 def _run_live_smoke(
     cli_metas: dict[str, dict[str, Any]],
     *,
@@ -1969,6 +2331,7 @@ def _run_live_smoke(
     ledger: Ledger | None,
     record_incidents_flag: bool,
     run_cmd: Callable[..., subprocess.CompletedProcess[Any]],
+    smoke_model: str | None = None,
 ) -> CheckResult:
     started = time.monotonic()
     selected = smoke_runner.strip()
@@ -2011,15 +2374,21 @@ def _run_live_smoke(
                 duration_ms=int((time.monotonic() - started) * 1000),
                 summary=f"Unknown smoke runner: {selected}",
             )
-        prompt = "Reply with exactly the token: HFLOW_SMOKE_OK"
+        nonce = f"HFLOW_SMOKE_{secrets.token_hex(4)}"
+        prompt = f"Reply with exactly the token: {nonce}"
         cmd = rm.build_headless_cmd(runner_id, prompt, readonly=profile.supports_readonly)
+        model_slug = _smoke_model_slug(smoke_model)
+        if model_slug:
+            manifest = _load_cli_manifest(profile.binary)
+            model_flag = manifest.argv.model_flag if manifest is not None else "--model"
+            cmd = _override_cmd_model(cmd, model_slug, model_flag=model_flag or "--model")
         try:
             proc = run_cmd(
                 cmd,
                 cwd=tmp_dir,
                 stdin=subprocess.DEVNULL,
                 stdout=subprocess.PIPE,
-                stderr=subprocess.STDOUT,
+                stderr=subprocess.PIPE,
                 text=True,
                 timeout=30,
                 check=False,
@@ -2048,9 +2417,18 @@ def _run_live_smoke(
                 failure_domain="probe_timeout",
             )
 
+        stdout = _proc_stream_text(proc.stdout)
+        stderr = _proc_stream_text(proc.stderr)
         out = _combined_text(proc)
         dur = int((time.monotonic() - started) * 1000)
-        if proc.returncode == 0 and "HFLOW_SMOKE_OK" in out:
+        assistant_text, parsed_ok = extract_assistant_smoke_text(
+            stdout, stderr, cli=profile.binary,
+        )
+        assistant_norm = _normalize_smoke_text(assistant_text)
+        raw_norm = _normalize_smoke_text(out)
+        nonce_in_assistant = nonce in assistant_norm
+        nonce_in_raw = nonce in raw_norm
+        if proc.returncode == 0 and parsed_ok and nonce_in_assistant:
             return CheckResult(
                 id="l2.live_smoke",
                 tier="l2",
@@ -2058,13 +2436,20 @@ def _run_live_smoke(
                 duration_ms=dur,
                 summary=f"Live smoke passed for {runner_id} ({dur}ms)",
             )
+        diag = "live_smoke"
+        if not parsed_ok:
+            diag = "smoke_parse_error"
+        elif nonce_in_raw and not nonce_in_assistant:
+            diag = "smoke_echo_only"
+        elif proc.returncode == 0 and not nonce_in_assistant:
+            diag = "smoke_echo_only" if nonce_in_raw else "smoke_parse_error"
         if ledger is not None:
             health = rm.record_runtime_failure(runner_id, out or f"exit={proc.returncode}")
-            dom = health.failure_domain or "live_smoke_error"
+            dom = health.failure_domain or diag
             if record_incidents_flag:
                 record_incident(
                     ledger,
-                    text=out or f"live smoke exited {proc.returncode} without HFLOW_SMOKE_OK",
+                    text=out or f"live smoke exited {proc.returncode} without assistant nonce ({diag})",
                     runner_id=runner_id,
                     binary=profile.binary,
                     model_id=profile.model_id,
@@ -2076,9 +2461,9 @@ def _run_live_smoke(
             tier="l2",
             status="FAIL",
             duration_ms=dur,
-            summary=f"Live smoke failed for {runner_id} (exit={proc.returncode})",
-            detail=redact_incident_text(out),
-            failure_domain="live_smoke",
+            summary=f"Live smoke failed for {runner_id} (exit={proc.returncode}, {diag})",
+            detail=f"{diag}: {redact_incident_text(out)}",
+            failure_domain=diag if diag in {"smoke_echo_only", "smoke_parse_error"} else "live_smoke",
         )
 
 
@@ -2088,6 +2473,7 @@ def run_l2_probes(
     require_clis: Sequence[str] = (),
     live_smoke: bool = False,
     smoke_runner: str = "",
+    smoke_model: str | None = None,
     record_incidents: bool = True,
     which: Callable[[str], str | None] | None = None,
     run_cmd: Callable[..., subprocess.CompletedProcess[Any]] | None = None,
@@ -2118,7 +2504,15 @@ def run_l2_probes(
         git_path = which_fn("git")
         if not git_path:
             return "FAIL", "git executable not found", "", "missing_cli", "Install git on PATH."
-        proc = run_fn([git_path, "--version"], stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, timeout=5, check=False)
+        proc = run_fn(
+            [git_path, "--version"],
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            text=True,
+            timeout=5,
+            check=False,
+        )
         if proc.returncode != 0:
             return "FAIL", f"git --version exited {proc.returncode}", _combined_text(proc), "cli_compat", ""
         return "PASS", _extract_version_line(proc) or "git available", "", "", ""
@@ -2199,8 +2593,18 @@ def run_l2_probes(
                     source="l2_probe",
                     failure_domain=chk.failure_domain,
                 )
+            elif chk.status == "WARN" and chk.failure_domain == "cli_flag_deprecation":
+                record_incident(
+                    ledger,
+                    text=chk.detail or chk.summary,
+                    runner_id=_CLI_PRIMARY_RUNNER.get(binary, binary),
+                    binary=binary,
+                    cli_version=str(meta.get("version", "")),
+                    source="l2_probe",
+                    failure_domain="cli_flag_deprecation",
+                )
             elif chk.status == "PASS":
-                ledger.resolve_incidents_for_binary(binary, ("cli_flag_drift",))
+                ledger.resolve_incidents_for_binary(binary, ("cli_flag_drift", "cli_flag_deprecation"))
 
     if not installed_names:
         results.append(
@@ -2287,6 +2691,7 @@ def run_l2_probes(
                 ledger=ledger,
                 record_incidents_flag=record_incidents,
                 run_cmd=run_fn,
+                smoke_model=smoke_model,
             )
         )
 
@@ -2308,12 +2713,24 @@ def _recommend_for_group(
     inc_id = str(primary["incident_id"])
     runner_id = str(primary.get("runner_id") or binary or "")
     cli_ver = str(primary.get("cli_version") or "")
-    priority = "high" if (category in ("cli_flag_drift", "model_not_found") or total_count >= 2) else "medium"
+    priority = "high" if (category in ("cli_flag_drift", "model_not_found", "model_retirement") or total_count >= 2) else "medium"
 
     if category == "model_not_found":
         summary = f"Model not found on {binary or runner_id} ({total_count}x): {primary.get('model_id') or primary.get('excerpt_redacted', '')[:80]}"
         action = "Refresh local model catalog and roll forward to the strongest live candidate."
         command = "hflow models refresh && hflow evolve apply"
+    elif category == "model_retirement":
+        summary = f"Retired model on {binary or runner_id} ({total_count}x): {primary.get('model_id') or primary.get('excerpt_redacted', '')[:80]}"
+        action = "Refresh the local catalog (read-only) and re-probe L2; do not pin or update host CLIs."
+        command = "hflow models refresh && hflow selftest --tier l2"
+    elif category == "model_drift":
+        summary = f"Model drift on {binary or runner_id} ({total_count}x)"
+        action = "Re-run the read-only model catalog probe and compare live IDs against current pins."
+        command = "hflow models show && hflow selftest --tier l2"
+    elif category == "cli_flag_deprecation":
+        summary = f"Deprecated CLI flag on {binary or runner_id} ({total_count}x)"
+        action = "Re-read CLI --help (stdout+stderr) and record deprecation warnings; do not update the host CLI."
+        command = "hflow selftest --tier l2"
     elif category == "cli_flag_drift":
         ver_note = f" v{cli_ver}" if cli_ver else ""
         summary = f"CLI flag drift on {binary or runner_id}{ver_note} ({total_count}x)"
@@ -2471,6 +2888,12 @@ def run_l3_audit(ledger: Ledger) -> tuple[list[CheckResult], list[dict[str, Any]
     return checks, recommendations
 
 
+def recommend_evolutions(ledger: Ledger) -> list[dict[str, Any]]:
+    """Return actionable read-only/probe evolution recommendations from the L3 audit."""
+    _checks, recommendations = run_l3_audit(ledger)
+    return recommendations
+
+
 def export_incident_fixture(
     ledger: Ledger,
     incident_id: str,
@@ -2547,17 +2970,26 @@ def apply_local_evolution(
     passed_binaries = {
         chk.id.removeprefix("l2.cli.")
         for chk in l2_checks
-        if chk.id.startswith("l2.cli.") and chk.status == "PASS"
+        if chk.id.startswith("l2.cli.") and chk.status in ("PASS", "WARN")
     }
     models_ok = any(chk.id == "l2.models.catalog" and chk.status in ("PASS", "SKIP") for chk in l2_checks)
 
     cleared_runners: list[str] = []
     rm = ResourceManager(ledger)
+    now = time.time()
     for health in ledger.list_runner_health():
         if health.status == "healthy":
             continue
         profile = rm._profile(health.runner_id)
         if profile is None:
+            continue
+        domain = str(health.failure_domain or "").strip().lower()
+        retry_after = float(health.retry_after or 0.0)
+        retry_expired = retry_after <= now
+        # Keep quota backoff intact; only clear cli_compat / probe_timeout / expired retry_after.
+        if domain == "quota_exhausted" and not retry_expired:
+            continue
+        if not retry_expired and domain not in ("cli_compat", "probe_timeout"):
             continue
         if profile.binary in passed_binaries and (profile.binary != "cursor-agent" or models_ok):
             ledger.upsert_runner_health(
@@ -2674,6 +3106,7 @@ def run_selftest(
     require_clis: Sequence[str] = (),
     live_smoke: bool = False,
     smoke_runner: str = "",
+    smoke_model: str | None = None,
     record_incidents: bool = True,
     ledger: Ledger | None = None,
     which: Callable[[str], str | None] | None = None,
@@ -2717,6 +3150,7 @@ def run_selftest(
                 require_clis=require_clis,
                 live_smoke=live_smoke,
                 smoke_runner=smoke_runner,
+                smoke_model=smoke_model,
                 record_incidents=record_incidents,
                 which=which,
                 run_cmd=run_cmd,
@@ -2744,6 +3178,7 @@ def run_selftest(
                     require_clis=require_clis,
                     live_smoke=live_smoke,
                     smoke_runner=smoke_runner,
+                    smoke_model=smoke_model,
                     record_incidents=record_incidents,
                     which=which,
                     run_cmd=run_cmd,
@@ -2844,6 +3279,8 @@ __all__ = [
     "classify_incident",
     "exit_code_for_report",
     "export_incident_fixture",
+    "extract_assistant_smoke_text",
+    "recommend_evolutions",
     "format_doctor_report",
     "format_selftest_report",
     "record_incident",

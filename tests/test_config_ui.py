@@ -377,9 +377,80 @@ class ConfigUiTests(unittest.TestCase):
                 self.assertEqual(status, 200)
                 self.assertIn("sample", self.indexed(json.loads(reply)["state"], "executors", "id"))
                 self.assertIn("sample", json.loads(self.config_path.read_text(encoding="utf-8"))["executors"])
+                status, reply = request(headers=[loopback])
+                self.assertEqual(status, 200)
+                payload = json.loads(reply)["state"]
+                self.assertIn("drifts", payload)
+                self.assertIsInstance(payload["drifts"], list)
             finally:
                 server.shutdown()
                 thread.join(3)
+
+    def test_state_exposes_manifest_slot_and_drift_fields(self):
+        model_stack.save_catalog(self.catalog(), path=self.catalog_path)
+        self.config_path.write_text(json.dumps({
+            "executors": {"codex": {"custom_models": ["gpt-local"]}},
+            "model_stack": {"pins": {"codex": "gpt-local"}},
+        }), encoding="utf-8")
+        state = config_ui.get_config_state(**self.options)
+        self.assertIn("drifts", state)
+        self.assertIsInstance(state["drifts"], list)
+        codex = self.indexed(state, "executors", "id")["codex"]
+        self.assertEqual(codex["manifest_source"], "builtin")
+        self.assertIn("-c", codex["deprecated_flags"])
+        self.assertIsInstance(codex["runtime_reject_flags"], list)
+        grok = self.indexed(state, "executors", "id")["grok"]
+        self.assertIn("--add-dir", grok["runtime_reject_flags"])
+        slot = self.indexed(state, "slots", "slot")["codex"]
+        self.assertIn("include_patterns", slot)
+        self.assertTrue(slot["pin_in_catalog"])
+        self.assertIsInstance(slot["literal_lock"], bool)
+        html = config_ui.render_config_html(initial_state=state, api_token="tok")
+        self.assertIn("模型漂移（只读）", html)
+        self.assertIn("include_patterns", html)
+        self.assertIn("pin_in_catalog", html)
+        self.assertIn("driftBanner()", html)
+
+    def test_switch_adaptive_clears_stale_literal_include_patterns(self):
+        self.config_path.write_text(json.dumps({
+            "model_stack": {
+                "pins": {"cursor-high": "claude-opus-locked"},
+                "slots": {"cursor-high": {"include_patterns": ["claude-opus-locked"]}},
+            },
+        }), encoding="utf-8")
+        before = self.indexed(config_ui.get_config_state(**self.options), "slots", "slot")["cursor-high"]
+        self.assertEqual(before["include_patterns"], ["claude-opus-locked"])
+        self.assertTrue(before["literal_lock"])
+        state = self.mutate("upsert_slot", slot="cursor-high", mode="adaptive")
+        slot = self.indexed(state, "slots", "slot")["cursor-high"]
+        self.assertEqual(slot["mode"], "adaptive")
+        self.assertNotEqual(slot["include_patterns"], ["claude-opus-locked"])
+        self.assertFalse(slot["literal_lock"])
+        saved = json.loads(self.config_path.read_text(encoding="utf-8"))
+        self.assertNotIn("cursor-high", saved.get("model_stack", {}).get("pins", {}))
+        self.assertNotEqual(
+            saved.get("model_stack", {}).get("slots", {}).get("cursor-high", {}).get("include_patterns"),
+            ["claude-opus-locked"],
+        )
+
+        self.mutate("upsert_executor", cli="sample", default_family="qwen")
+        self.mutate("add_model", cli="sample", model_id="qwen-test")
+        self.mutate("upsert_slot", slot="review", cli="sample", tier="mid", mode="pin",
+                    model_id="qwen-test", fallback_model="qwen-fallback",
+                    include_patterns=["qwen-fallback"])
+        locked = self.indexed(config_ui.get_config_state(**self.options), "slots", "slot")["review"]
+        self.assertEqual(locked["include_patterns"], ["qwen-fallback"])
+        unlocked = self.mutate("upsert_slot", slot="review", mode="adaptive")
+        review = self.indexed(unlocked, "slots", "slot")["review"]
+        self.assertEqual(review["include_patterns"], [])
+        self.assertFalse(review["literal_lock"])
+
+        kept = self.mutate("upsert_slot", slot="review", mode="adaptive", include_patterns=["qwen-*"])
+        self.assertEqual(self.indexed(kept, "slots", "slot")["review"]["include_patterns"], ["qwen-*"])
+        cleared = self.mutate("upsert_slot", slot="review", clear_include_patterns=True)
+        self.assertEqual(self.indexed(cleared, "slots", "slot")["review"]["include_patterns"], [])
+        with self.assertRaisesRegex(ValueError, "cannot be combined"):
+            self.mutate("upsert_slot", slot="review", include_patterns=["qwen-*"], clear_include_patterns=True)
 
 
 if __name__ == "__main__":

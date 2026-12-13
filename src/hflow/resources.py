@@ -90,6 +90,9 @@ _QUOTA_EXHAUSTED_PATTERN_TEXTS = (
     r"(?:exhausted\s+your\s+capacity\s+on\s+this\s+model|model\s+capacity\s+exhausted)",
     r"upgrade\s+your\s+plan\s+to\s+continue",
     r"(?:额度不足|额度已用完|额度用尽|额度耗尽|配额已用尽|配额耗尽|配额不足|余额不足|套餐额度已用完)",
+    r"100%\s+of\s+your\s+weekly\s+limit",
+    r"used\s+all\s+your\s+messages",
+    r"usage\s+hard\s+cap",
 )
 QUOTA_EXHAUSTED_PATTERNS: tuple[re.Pattern[str], ...] = tuple(
     re.compile(pat, re.IGNORECASE) for pat in _QUOTA_EXHAUSTED_PATTERN_TEXTS
@@ -121,8 +124,14 @@ _QUOTA_CODE_LINE_SKIP_RE = re.compile(
 )
 
 _FAILURE_RULES = (
+    ("model_not_found", "degraded", 300,
+     r"\bno\s+such\s+model\b|\bunrecognized\s+model\b|\bmodel\s+not\s+supported\b|"
+     r"\bnot\s+available\s+in\s+your\s+plan\b|\bnot\s+supported\s+by\s+this\s+account\b|"
+     r"\b(?:invalid|unknown|retired)\s+model\b"),
     ("cli_compat", "blocked", 1800,
-     r"\b(?:unknown|unrecognized|invalid)\s+(?:option|flag|argument)s?\b|plan\s+model\s+not\s+specified"),
+     r"\b(?:unknown|unrecognized|invalid)\s+(?:option|flag|argument)s?\b|"
+     r"unexpected\s+(?:argument|value)\b|invalid\s+value\s+for\b|"
+     r"plan\s+model\s+not\s+specified"),
     ("missing_key", "blocked", 1800, r"no\s+api\s+key\s+found|invalid\s+api\s+key"),
     ("auth", "blocked", 900,
      r"authentication\s+(?:required|failed)|session\s+(?:has\s+)?expired|"
@@ -134,6 +143,20 @@ _FAILURE_RULES = (
 )
 _HELP_FLAGS = re.compile(r"(?<![\w-])(--[\w][\w-]*|-[a-zA-Z])(?=[\s,=\]|>/]|$)")
 _MODEL_ROW = re.compile(r"^\s*(?:[-*•]\s+)?([\w./:@=,\[\]-]+)(?:\s+.*)?$")
+
+
+def _catalog_lists_model(entry, model_id: str) -> bool:
+    target = (model_id or "").strip()
+    low = target.lower()
+    if not low:
+        return False
+    if entry.default_model and entry.default_model.lower() == low:
+        return True
+    for model in entry.models:
+        mid = model.model_id.lower()
+        if mid == low or ("/" in target and mid.endswith("/" + low)):
+            return True
+    return False
 
 
 def _runner_id(value: str) -> str:
@@ -554,6 +577,8 @@ class ResourceManager:
             or (rule.fallback_model and model_stack.is_disallowed_grok_model(rule.fallback_model))
         ):
             return None
+        pin_slot = rule.slot if rule is not None else base
+        has_pin = (not explicit) and bool(v1_driver.slot_pin_model(stack, pin_slot))
         configured_slot = rule is not None and rule != model_stack.DEFAULT_SLOT_RULES.get(rule.slot)
         if configured_slot and not explicit:
             tier, default_model, family, quota = rule.tier, rule.fallback_model, rule.family, rule.quota_bucket
@@ -567,7 +592,7 @@ class ResourceManager:
         add_dir = meta["supports_add_dir"]
         if add_dir is None:
             add_dir = cli == "cursor-agent" and not unified_cursor
-        if (self.auto_adapt or configured_slot) and not explicit and rule is not None:
+        if (self.auto_adapt or configured_slot or has_pin) and not explicit and rule is not None:
             try:
                 resolved = stack.resolve_slot(
                     base,
@@ -665,7 +690,9 @@ class ResourceManager:
                 runner_id, f"Executor {executor[0]} disabled in config", "local", "config", "blocked", 0,
             )
         if ":" in runner_id and executor is not None:
-            disabled_reason = stack.disabled_model_reason(executor[0], runner_id.split(":", 1)[1])
+            disabled_reason = v1_driver.runner_model_block_reason(
+                stack, executor[0], runner_id.split(":", 1)[1],
+            )
             if disabled_reason:
                 return self._store_failure(runner_id, disabled_reason, "local", "config", "blocked", 0)
         cached = self.ledger.get_runner_health(runner_id)
@@ -681,7 +708,7 @@ class ResourceManager:
         if profile is None and executor is not None and executor[0] == "grok":
             return self._store_failure(
                 runner_id,
-                f"Grok CLI is restricted to {model_stack.GROK_CLI_FALLBACK_MODEL} ({model_stack.GROK_CLI_DEFAULT_EFFORT})",
+                v1_driver.grok_mainline_lock_text(),
                 "local", "config", "blocked", 0,
             )
         problem = ""
@@ -698,7 +725,11 @@ class ResourceManager:
                 problem = str(exc)
 
         if problem:
-            return self._store_failure(runner_id, problem, "local", "cli_compat", "blocked", 0)
+            domain, status = "cli_compat", "blocked"
+            if problem.startswith("model_not_found:"):
+                domain, status = "model_not_found", "degraded"
+                problem = problem.split(":", 1)[1].strip()
+            return self._store_failure(runner_id, problem, "local", domain, status, 0)
 
         reason = ""
         if executor is not None and executor[0] == "agy" and not profile.model_id:
@@ -712,12 +743,13 @@ class ResourceManager:
             return ""
         cli, meta, _ = executor
         help_cmd = [binary, "exec", "--help"] if cli == "codex" else [binary, "--help"]
+        help_label = "exec --help" if cli == "codex" else "--help"
         proc = subprocess.run(
-            help_cmd, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=10,
+            help_cmd, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=10,
         )
         help_text = v1_driver.strip_ansi(_process_output(proc).decode("utf-8", errors="replace"))
         if proc.returncode != 0:
-            return f"{profile.binary} --help exited {proc.returncode}: {help_text.strip()}"
+            return f"{profile.binary} {help_label} exited {proc.returncode}: {help_text.strip()}"
 
         # Check the options emitted by the L3 builder, including its explicit-model path.
         advertised = set(_HELP_FLAGS.findall(help_text))
@@ -734,7 +766,7 @@ class ResourceManager:
 
         if cli == "cursor-agent" and profile.model_id:
             proc = subprocess.run(
-                [binary, "--list-models"], stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=15,
+                [binary, "--list-models"], stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=15,
             )
             models_text = v1_driver.strip_ansi(_process_output(proc).decode("utf-8", errors="replace"))
             if proc.returncode != 0:
@@ -777,7 +809,32 @@ class ResourceManager:
                     except Exception:
                         pass
                 return f"{profile.binary} --list-models does not contain {profile.model_id}"
-        return ""
+        return self._catalog_model_gap(cli, profile)
+
+    def _catalog_model_gap(self, cli: str, profile: RunnerProfile) -> str:
+        """Warn when an explicit or pinned model is absent from a non-empty catalog.
+
+        A stale pin can make ``resolve_slot`` fall back to a native default with an empty
+        ``model_id``. Compare the configured pin itself so that miss stays visible.
+        """
+        if cli not in {"agy", "codex", "omp", "claude"}:
+            return ""
+        explicit = ":" in profile.id
+        slot = profile.id.split(":", 1)[0]
+        pin_id = "" if explicit else v1_driver.slot_pin_model(self._stack(), slot)
+        target = profile.model_id if explicit else pin_id
+        if not target:
+            return ""
+        try:
+            catalog = self._stack().catalog(refresh=False)
+        except Exception:
+            return ""
+        entry = catalog.cli_entry(cli) if catalog is not None else None
+        if entry is None or not entry.models:
+            return ""
+        if _catalog_lists_model(entry, target):
+            return ""
+        return f"model_not_found: {cli} catalog does not list {target}"
 
     def probe_all_runners(self, *, force: bool = False) -> dict[str, RunnerHealth]:
         return {runner_id: self.probe_runner_health(runner_id, force=force) for runner_id in self._runner_ids()}
@@ -1052,13 +1109,40 @@ class ResourceManager:
             return ["--print", "--trust", "--mode", "ask"]
         return ["--print", "--force", "--sandbox", "disabled", "--trust", "--approve-mcps"]
 
+    def _user_set_headless_args(self, cli: str) -> list[str] | None:
+        try:
+            cfg = self._stack()._config()
+        except Exception:
+            return None
+        executors = cfg.get("executors") if isinstance(cfg, dict) else None
+        if not isinstance(executors, dict):
+            return None
+        for key, value in executors.items():
+            if model_stack._normalize_cli_name(str(key)) != cli or not isinstance(value, dict):
+                continue
+            supplied = value.get("headless_args")
+            if "headless_args" in value and isinstance(supplied, list):
+                return list(supplied)
+        return None
+
     def _configured_options(
         self, profile: RunnerProfile, readonly: bool, cli: str, meta: dict, *, supports_effort: bool | None = None,
     ) -> list[str]:
         unified_cursor = cli == "cursor-agent" and v1_driver.cursor_agent_is_unified(profile.binary)
+        try:
+            config = self._stack()._config()
+        except Exception:
+            config = None
         options = meta["headless_args"]
+        allow_effort = False
+        if self._user_set_headless_args(cli) is None:
+            override = v1_driver.manifest_headless_override(cli, readonly=readonly, config=config)
+            if override is not None:
+                options = override
+                allow_effort = True
         if options is None:
             options = self._headless_options(profile, readonly, cli=cli, unified_cursor=unified_cursor)
+            allow_effort = True
             if cli == "grok" and any(
                 a in ("--reasoning-effort", "--effort") or str(a).startswith(("--reasoning-effort=", "--effort="))
                 for a in meta["extra_args"]
@@ -1071,6 +1155,14 @@ class ResourceManager:
         if unified_cursor:
             options.extend(v1_driver.cursor_agent_reasoning_effort_args(
                 profile.binary, profile.model_id, options, supported=supports_effort,
+            ))
+        if allow_effort:
+            options.extend(v1_driver.manifest_effort_args(
+                cli,
+                profile.model_id,
+                options,
+                custom_models=meta.get("custom_models"),
+                config=config,
             ))
         return options
 
@@ -1088,7 +1180,9 @@ class ResourceManager:
         if executor is not None and not executor[1]["enabled"]:
             raise ValueError(f"Executor {executor[0]} disabled in config")
         if ":" in runner_id and executor is not None:
-            disabled_reason = stack.disabled_model_reason(executor[0], runner_id.split(":", 1)[1])
+            disabled_reason = v1_driver.runner_model_block_reason(
+                stack, executor[0], runner_id.split(":", 1)[1],
+            )
             if disabled_reason:
                 raise ValueError(disabled_reason)
         profile = self._configured_profile(runner_id, stack, executor)

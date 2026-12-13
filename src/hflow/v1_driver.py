@@ -22,7 +22,7 @@ import time
 
 if not __package__:  # Support invoking the legacy driver as a script.
     sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from hflow import contracts, model_stack
+from hflow import contracts, executor_manifest, model_stack
 from hflow.workspace_hydration import hydrate_workspace, resolve_hydration_policy
 
 
@@ -202,20 +202,221 @@ MID_BALANCED_ALIASES: frozenset[str] = frozenset(
 POOL_HISTORY_WINDOW = 20
 
 # Required CLI flags passed by hflow; probed via `<bin> --help` in `hflow doctor`.
-# Note: grok >= 1.0.92 rejects --add-dir at runtime even though --help lists it, so hflow intentionally omits it.
-CLI_FLAG_PROBES: dict[str, tuple[str, ...]] = {
-    "codex": (
-        "--no-daemon",
-        "--dangerously-bypass-approvals-and-sandbox",
-        "--dangerously-bypass-hook-trust",
-        "--add-dir",
-    ),
-    "claude": ("--dangerously-skip-permissions", "--add-dir", "--model"),
-    "agy": ("--dangerously-skip-permissions", "--mode", "--add-dir", "--model", "-i"),
-    "grok": ("--always-approve", "--permission-mode", "--sandbox", "--no-plan", "--model", "--reasoning-effort"),
-    "omp": ("--auto-approve", "--approval-mode", "--add-dir", "--model"),
-    "cursor-agent": ("--sandbox", "--trust", "--approve-mcps", "--add-dir", "--model"),
-}
+# Derived from ExecutorManifest so the exported dict stays a plain mapping for existing callers.
+# Grok rejects --add-dir at runtime (runtime_reject_flags) even when --help lists it.
+def _builtin_cli_flag_probes() -> dict[str, tuple[str, ...]]:
+    probes: dict[str, tuple[str, ...]] = {}
+    for cli, spec in executor_manifest.BUILTIN_EXECUTOR_MANIFESTS.items():
+        raw_flags = (spec.get("capability_probes") or {}).get("required_flags") or ()
+        probes[str(cli)] = tuple(str(flag) for flag in raw_flags)
+    return probes
+
+
+CLI_FLAG_PROBES: dict[str, tuple[str, ...]] = _builtin_cli_flag_probes()
+
+_EFFORT_RANK = ("ultra", "max", "xhigh", "high", "medium", "low", "minimal", "none", "off")
+_EFFORT_SUFFIX_RE = re.compile(
+    r"(?:^|[._-])(?:xhigh|extra[-_]?high|high|max|medium|med|low|minimal|none)(?=$|[._-])",
+    re.IGNORECASE,
+)
+_MODEL_EFFORT_BRACKET_RE = re.compile(r"\[([^\]]*)\]\s*$")
+_GROK_MAINLINE_LOCK = (
+    "Grok CLI is locked to the official long-context Grok mainline "
+    "and refuses cross-model or cross-channel calls"
+)
+
+
+def grok_mainline_lock_text(model: str = "") -> str:
+    """Describe the Grok CLI mainline lock without hard-coding one model id."""
+    if model:
+        return f"{_GROK_MAINLINE_LOCK}; model '{model}' is not allowed"
+    return _GROK_MAINLINE_LOCK
+
+
+def slot_pin_model(stack, slot: str) -> str:
+    """Return the configured pin for ``slot``, or ``""`` when the slot is not pinned."""
+    try:
+        section = stack._ms_config()
+    except Exception:
+        return ""
+    pins = section.get("pins") if hasattr(section, "get") else None
+    if not hasattr(pins, "get"):
+        return ""
+    canon = model_stack.canonical_slot(slot)
+    raw = pins.get(canon)
+    if not isinstance(raw, str) or not raw.strip():
+        raw = pins.get((slot or "").strip().lower())
+    return raw.strip() if isinstance(raw, str) else ""
+
+
+def model_has_effort_suffix(model_id: str) -> bool:
+    """Return True when the model leaf already encodes an effort level."""
+    leaf = (model_id or "").strip().rsplit("/", 1)[-1]
+    leaf = leaf.split("@", 1)[0]
+    bracket = _MODEL_EFFORT_BRACKET_RE.search(leaf)
+    if bracket:
+        leaf = leaf[: bracket.start()]
+    return bool(_EFFORT_SUFFIX_RE.search(leaf.lower()))
+
+
+def drop_runtime_reject_flags(argv: list[str], rejected: tuple[str, ...]) -> list[str]:
+    """Remove manifest runtime-rejected flags and a following value argument."""
+    if not argv or not rejected:
+        return list(argv)
+    names = {str(flag).split("=", 1)[0] for flag in rejected if str(flag).strip()}
+    kept: list[str] = []
+    index = 0
+    while index < len(argv):
+        arg = str(argv[index])
+        name = arg.split("=", 1)[0]
+        if name in names:
+            takes_value = "=" not in arg and index + 1 < len(argv) and not str(argv[index + 1]).startswith("-")
+            index += 2 if takes_value else 1
+            continue
+        kept.append(arg)
+        index += 1
+    return kept
+
+
+def _explicit_model_effort(model_id: str) -> str:
+    match = _MODEL_EFFORT_BRACKET_RE.search((model_id or "").strip())
+    if not match:
+        return ""
+    for item in match.group(1).split(","):
+        key, sep, val = item.partition("=")
+        if sep and key.strip().lower() == "effort" and val.strip():
+            return val.strip()
+    return ""
+
+
+def _custom_model_effort(model_id: str, custom_models) -> str:
+    target = (model_id or "").strip().lower()
+    if not target:
+        return ""
+    for raw in custom_models or []:
+        if not isinstance(raw, dict):
+            continue
+        mid = str(raw.get("model_id") or raw.get("id") or "").strip().lower()
+        effort = str(raw.get("effort") or "").strip()
+        if mid and mid == target and effort:
+            return effort
+    return ""
+
+
+def _clamp_effort(effort: str, supported) -> str:
+    cleaned = (effort or "").strip()
+    if not cleaned:
+        return ""
+    order = [str(item).strip().lower() for item in (supported or ()) if str(item).strip()]
+    if not order:
+        return cleaned
+    low = cleaned.lower()
+    if low in order:
+        return order[order.index(low)]
+    if low not in _EFFORT_RANK:
+        return order[0]
+    target = _EFFORT_RANK.index(low)
+
+    def _distance(level: str) -> int:
+        if level not in _EFFORT_RANK:
+            return 99
+        return abs(_EFFORT_RANK.index(level) - target)
+
+    return min(order, key=_distance)
+
+
+def _effort_flag_names(manifest) -> set[str]:
+    names: set[str] = set()
+    flag = str(getattr(getattr(manifest, "argv", None), "effort_flag", "") or "").strip()
+    if flag:
+        names.add(flag.split("=", 1)[0])
+    aliases = manifest.effort_map.get("aliases") if isinstance(getattr(manifest, "effort_map", None), dict) else None
+    if isinstance(aliases, dict):
+        for src, dst in aliases.items():
+            if str(src).strip():
+                names.add(str(src).split("=", 1)[0])
+            if str(dst).strip():
+                names.add(str(dst).split("=", 1)[0])
+    return names
+
+
+def _args_include_flag(args, names: set[str]) -> bool:
+    for arg in args or []:
+        if str(arg).split("=", 1)[0] in names:
+            return True
+    return False
+
+
+def manifest_effort_args(
+    cli: str,
+    model_id: str,
+    configured_args,
+    *,
+    custom_models=None,
+    config: dict | None = None,
+) -> list[str]:
+    """Emit a manifest effort flag when requested and the model id does not already encode it.
+
+    Skips models whose leaf already has an effort suffix (for example AGY ``*-low`` / ``*-xhigh``)
+    so ``--effort`` is never passed twice. An explicit bracket effort, a custom-model effort, or a
+    non-empty manifest default all count as a request.
+    """
+    manifest = executor_manifest.get_executor_manifest(cli, config=config)
+    if manifest is None:
+        return []
+    flag = str(manifest.argv.effort_flag or "").strip()
+    if not flag:
+        return []
+    if model_has_effort_suffix(model_id):
+        return []
+    if _args_include_flag(configured_args, _effort_flag_names(manifest)):
+        return []
+    effort = _explicit_model_effort(model_id) or _custom_model_effort(model_id, custom_models)
+    if not effort and isinstance(manifest.effort_map, dict):
+        effort = str(manifest.effort_map.get("default") or "").strip()
+    if not effort:
+        return []
+    supported = manifest.effort_map.get("supported_order") if isinstance(manifest.effort_map, dict) else ()
+    effort = _clamp_effort(effort, supported)
+    if not effort:
+        return []
+    resolver = getattr(executor_manifest, "resolve_effort_args", None)
+    if callable(resolver):
+        try:
+            resolved = resolver(cli, effort, supported, config=config)
+        except TypeError:
+            try:
+                resolved = resolver(cli, effort, config=config)
+            except TypeError:
+                resolved = resolver(cli, effort)
+        return [str(part) for part in resolved]
+    name = flag.split("=", 1)[0]
+    if flag.endswith("="):
+        return [f"{flag}{effort}"]
+    if "=" in flag:
+        return [flag]
+    return [name, effort]
+
+
+def manifest_headless_override(cli: str, *, readonly: bool, config: dict | None = None) -> list[str] | None:
+    """Return headless argv from a JSON executor override.
+
+    Builtin snapshots stay in place when a local file does not change headless or read-only argv.
+    A new CLI declared under ``$HFLOW_HOME/executors/*.json`` uses its manifest argv.
+    """
+    manifest = executor_manifest.get_executor_manifest(cli, config=config)
+    if manifest is None or str(manifest.source).startswith("builtin"):
+        return None
+    builtin_spec = executor_manifest.BUILTIN_EXECUTOR_MANIFESTS.get(manifest.cli)
+    if isinstance(builtin_spec, dict):
+        builtin = executor_manifest.parse_manifest_dict(builtin_spec)
+        if (
+            manifest.argv.headless == builtin.argv.headless
+            and manifest.argv.readonly == builtin.argv.readonly
+        ):
+            return None
+    spec = manifest.argv.readonly if readonly and manifest.argv.readonly else manifest.argv.headless
+    return list(spec) if spec else None
 
 # One hflow spawn batch. The herdr-flow skill uses the same ceiling.
 MAX_CONCURRENT_JOBS = 16
@@ -834,10 +1035,19 @@ def resolve_retry_runner(
 
 
 def _grok_lock_message(model: str) -> str:
-    return (
-        f"Grok CLI is restricted to {model_stack.GROK_CLI_FALLBACK_MODEL} "
-        f"({model_stack.GROK_CLI_DEFAULT_EFFORT}); model '{model}' is not allowed"
-    )
+    return grok_mainline_lock_text(model)
+
+
+def runner_model_block_reason(stack, cli: str, model: str) -> str:
+    """Return a config or policy block reason for one model.
+
+    Grok CLI rejection stays on the mainline lock. ``model_stack`` still names one
+    fallback id; callers in this module do not surface that sentence.
+    """
+    if cli == "grok" and model_stack.is_disallowed_grok_model(model or ""):
+        return _grok_lock_message(model)
+    reason = stack.disabled_model_reason(cli, model)
+    return reason or ""
 
 
 def _grok_slot_block_reason(stack: "model_stack.ModelStack", slot: str, cli: str, rule=None) -> str:
@@ -846,7 +1056,7 @@ def _grok_slot_block_reason(stack: "model_stack.ModelStack", slot: str, cli: str
         rule = stack.rules().get(slot)
     if rule is not None and rule.slot != "grok":
         if rule.family not in ("", "unknown", "grok"):
-            return f"Grok CLI is restricted to {model_stack.GROK_CLI_FALLBACK_MODEL}; slot '{slot}' targets family '{rule.family}'"
+            return f"{_GROK_MAINLINE_LOCK}; slot '{slot}' targets family '{rule.family}'"
         if rule.fallback_model and model_stack.is_disallowed_grok_model(rule.fallback_model):
             return _grok_lock_message(rule.fallback_model)
     try:
@@ -854,9 +1064,7 @@ def _grok_slot_block_reason(stack: "model_stack.ModelStack", slot: str, cli: str
     except Exception:
         resolved = ""
     resolved = resolved or model_stack.GROK_CLI_FALLBACK_MODEL
-    return stack.disabled_model_reason(cli, resolved) or (
-        _grok_lock_message(resolved) if model_stack.is_disallowed_grok_model(resolved) else ""
-    )
+    return runner_model_block_reason(stack, cli, resolved)
 
 
 def normalize_runner(raw: str) -> str:
@@ -893,10 +1101,8 @@ def normalize_runner(raw: str) -> str:
             die(f"已按规则禁用 Cursor 的 auto 与 composer 模型 ('{raw}')")
         if model.lower() in ("glm-5.3", "glm-5p3"):
             model = "glm-5.2-high"
-    if disabled_reason := stack.disabled_model_reason(cli, model):
+    if disabled_reason := runner_model_block_reason(stack, cli, model):
         die(disabled_reason)
-    if cli == "grok" and model_stack.is_disallowed_grok_model(model):
-        die(_grok_lock_message(model))
     if not model or model.startswith("-") or not re.fullmatch(r"[a-zA-Z0-9._:\[\]=,@/-]+", model):
         die(f"非法的 {cli} 模型 ID: '{raw}'")
     if model_stack._normalize_cli_name(prefix) == cli:
@@ -1560,7 +1766,10 @@ def _interactive_runner_command(runner: str, prompt: str, batch_dir: Path, work_
     slot = model_stack.canonical_slot(prefix)
     unified = cli == "cursor-agent" and cursor_agent_is_unified(binary)
     if not explicit:
-        if rule is not None and (rule != model_stack.DEFAULT_SLOT_RULES.get(slot) or slot == "omp-glm"):
+        pinned = bool(slot_pin_model(stack, slot))
+        if rule is not None and (
+            rule != model_stack.DEFAULT_SLOT_RULES.get(slot) or slot == "omp-glm" or pinned
+        ):
             model = stack.resolve_slot(slot, unified_cursor=unified if cli == "cursor-agent" else None).model_id
         elif cli == "cursor-agent":
             model = resolve_cursor_model(slot, unified=unified)
@@ -1575,10 +1784,8 @@ def _interactive_runner_command(runner: str, prompt: str, batch_dir: Path, work_
             model = model or model_stack.GROK_CLI_FALLBACK_MODEL
             if rule is not None and rule.slot != "grok" and (reason := _grok_slot_block_reason(stack, slot, cli, rule)):
                 raise ValueError(reason)
-        if reason := stack.disabled_model_reason(cli, model):
+        if reason := runner_model_block_reason(stack, cli, model):
             raise ValueError(reason)
-        if model_stack.is_disallowed_grok_model(model):
-            raise ValueError(_grok_lock_message(model))
     add_dir = ["--add-dir", str(batch_dir)] if meta["supports_add_dir"] else []
     prompt_args = [prompt]
     if cli == "cursor-agent":
@@ -1609,17 +1816,19 @@ def _interactive_runner_command(runner: str, prompt: str, batch_dir: Path, work_
         prompt_args = ["--", prompt]
     elif cli == "grok":
         options = ["--always-approve", "--permission-mode", "bypassPermissions", "--sandbox", "off", "--no-plan", *add_dir]
-        if not any(
-            a in ("--reasoning-effort", "--effort") or str(a).startswith(("--reasoning-effort=", "--effort="))
-            for a in meta["extra_args"]
-        ):
-            options.extend(["--reasoning-effort", model_stack.GROK_CLI_DEFAULT_EFFORT])
     else:
         options = add_dir
 
+    config = stack._config()
+    rejected = executor_manifest.get_runtime_reject_flags(cli, config=config)
+    options = drop_runtime_reject_flags(options, rejected)
+    extra_args = drop_runtime_reject_flags(list(meta["extra_args"]), rejected)
+    effort_args = manifest_effort_args(
+        cli, model, [*options, *extra_args], custom_models=meta.get("custom_models"), config=config,
+    )
     model_flag = meta["model_flag"]
     model_args = [model_flag, model] if model_flag and model else []
-    return [binary, *options, *meta["extra_args"], *model_args, *prompt_args]
+    return [binary, *options, *effort_args, *extra_args, *model_args, *prompt_args]
 
 
 def launch_hc_worker(

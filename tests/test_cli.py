@@ -882,6 +882,106 @@ class CliTests(unittest.TestCase):
         self.assertIn("pack_id", err)
         self.assertEqual(self.call("rules", "init-delivery", "sample-pack", "--target", "nope")[0], 2)
 
+    def test_executors_list_show_json_and_worker_block(self):
+        home = self.root / "hflow-executors-home"
+        home.mkdir()
+        with patch.dict(os.environ, {"HFLOW_HOME": str(home)}):
+            listed = self.invoke("executors", "list")
+            self.assertTrue(listed["ok"])
+            self.assertGreaterEqual(listed["count"], 6)
+            rows = {item["cli"]: item for item in listed["executors"]}
+            self.assertIn("codex", rows)
+            self.assertEqual(rows["codex"]["source"], "builtin")
+            self.assertTrue(rows["codex"]["bin"])
+            self.assertTrue(rows["codex"]["default_family"])
+            self.assertTrue(rows["codex"]["quota_bucket"])
+            self.assertIn("supports_readonly", rows["codex"])
+            self.assertIn("supports_add_dir", rows["codex"])
+            self.assertIn("-c", rows["codex"]["deprecated_flags"])
+            self.assertIn("--add-dir", rows["grok"]["runtime_reject_flags"])
+            shown = self.invoke("executors", "show", "codex")
+            self.assertEqual(shown["cli"], "codex")
+            self.assertEqual(shown["source"], "builtin")
+            self.assertIn("capability_probes", shown)
+            self.assertIn("argv", shown)
+            self.invoke("executors", "show", "missing-cli", status=EXIT_INVALID_INPUT)
+            for blocked in (("executors",), ("executors", "list"), ("executors", "show", "codex")):
+                with self.subTest(blocked=blocked):
+                    code, out, err = self.call(*blocked, worker=True)
+                    self.assertEqual(code, EXIT_FORBIDDEN)
+                    self.assertEqual(out, "")
+                    self.assertIn("HFLOW_WORKER=1", err)
+
+    def test_models_diff_doctor_refresh_include_drifts(self):
+        hflow_home = self.root / "hflow-diff-home"
+        fake_cat = model_stack.CatalogSnapshot(
+            clis={
+                "cursor-agent": model_stack.CliCatalogEntry(
+                    binary="cursor-agent", version="2026.12.03", ok=True,
+                    models=[
+                        model_stack.parse_model_attributes("cursor-agent", "claude-opus-5-6-high", "Claude Opus 5.6 High"),
+                        model_stack.parse_model_attributes("cursor-agent", "claude-sonnet-5-6-high", "Claude Sonnet 5.6 High"),
+                    ],
+                ),
+            }
+        )
+        with patch.dict(os.environ, {"HFLOW_HOME": str(hflow_home)}):
+            diff = self.invoke("models", "diff")
+            self.assertTrue(diff["ok"])
+            self.assertIsInstance(diff["drifts"], list)
+            self.assertEqual(diff["count"], len(diff["drifts"]))
+            self.assertTrue(diff["hints"])
+            filtered = self.invoke("models", "diff", "--cli", "cursor-agent")
+            self.assertEqual(filtered["cli"], "cursor-agent")
+            self.assertTrue(all(item.get("cli") in ("", "cursor-agent") for item in filtered["drifts"]))
+            with patch.object(model_stack, "discover_all_clis", return_value=fake_cat):
+                refreshed = self.invoke("models", "refresh")
+                code, refresh_out, err = self.call("models", "refresh")
+            self.assertTrue(refreshed["ok"])
+            self.assertIn("drifts", refreshed)
+            self.assertIsInstance(refreshed["drifts"], list)
+            self.assertEqual(code, EXIT_OK, err)
+            self.assertIn("[Drifts]", refresh_out)
+            diag = self.invoke("models", "doctor", "--no-refresh")
+            self.assertIn("drifts", diag)
+            self.assertIsInstance(diag["drifts"], list)
+            code, doctor_out, err = self.call("models", "doctor", "--no-refresh")
+            self.assertEqual(code, EXIT_OK, err)
+            self.assertIn("[Drifts]", doctor_out)
+            code, out, err = self.call("models", "diff")
+            self.assertEqual(code, EXIT_OK, err)
+            self.assertIn("[Drifts]", out)
+            self.assertIn("不会自动修改 pin", out)
+
+    def test_selftest_model_flag_forwards_smoke_model(self):
+        hflow_home = self.root / "hflow-selftest-model"
+        ok_checks = [selftest.CheckResult("l2.core.hc", "l2", "PASS", 2, "hc ok")]
+        with patch.dict(os.environ, {"HFLOW_HOME": str(hflow_home)}), \
+                patch.object(selftest, "run_l2_probes", return_value=ok_checks) as probes:
+            report = self.invoke("selftest", "--tier", "l2", "--model", "fixture-smoke-model", "--no-record")
+        self.assertTrue(report["ok"])
+        self.assertEqual(probes.call_args.kwargs.get("smoke_model"), "fixture-smoke-model")
+
+    def test_config_set_slot_include_patterns(self):
+        home = self.rules_home()
+        self.invoke("config", "set-executor", "mycli", "--bin", "mycli-bin", "--enable")
+        self.invoke("config", "add-model", "mycli", "my-model")
+        state = self.invoke(
+            "config", "set-slot", "my-slot", "--cli", "mycli", "--tier", "mid",
+            "--mode", "adaptive", "--include-pattern", "my-*", "--include-pattern", "alt-*",
+        )["state"]
+        slot = next(item for item in state["slots"] if item["slot"] == "my-slot")
+        self.assertEqual(slot["include_patterns"], ["my-*", "alt-*"])
+        saved = json.loads((home / "config.json").read_text(encoding="utf-8"))
+        self.assertEqual(saved["model_stack"]["slots"]["my-slot"]["include_patterns"], ["my-*", "alt-*"])
+        cleared = self.invoke("config", "set-slot", "my-slot", "--clear-include-patterns")["state"]
+        slot = next(item for item in cleared["slots"] if item["slot"] == "my-slot")
+        self.assertEqual(slot["include_patterns"], [])
+        self.invoke(
+            "config", "set-slot", "my-slot", "--include-pattern", "my-*", "--clear-include-patterns",
+            status=EXIT_INVALID_INPUT,
+        )
+
 
 class ExecutorTests(unittest.TestCase):
     def setUp(self):

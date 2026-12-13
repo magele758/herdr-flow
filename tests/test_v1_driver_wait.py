@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import ast
 import concurrent.futures
+import json
 import os
 import subprocess
 import tempfile
@@ -1357,6 +1358,66 @@ class V1DriverWaitTests(unittest.TestCase):
         )
         self.assertEqual(data_res.returncode, 0, data_res.stderr)
         self.assertEqual(data_res.stdout.strip(), "payload")
+
+
+class ManifestDriverWiringTests(unittest.TestCase):
+    def test_cli_flag_probes_are_derived_from_executor_manifest(self) -> None:
+        from hflow import executor_manifest
+
+        self.assertIsInstance(v1_driver.CLI_FLAG_PROBES, dict)
+        for cli, spec in executor_manifest.BUILTIN_EXECUTOR_MANIFESTS.items():
+            expected = tuple(spec["capability_probes"]["required_flags"])
+            self.assertEqual(v1_driver.CLI_FLAG_PROBES[cli], expected)
+
+    def test_pins_reach_interactive_commands_for_default_slots(self) -> None:
+        with tempfile.TemporaryDirectory() as td, patch.dict(os.environ, {"HFLOW_HOME": td}, clear=False):
+            Path(td, "config.json").write_text(json.dumps({
+                "model_stack": {"pins": {"codex": "gpt-pin-model", "cursor-mid": "grok-4.7-pin"}},
+            }), encoding="utf-8")
+            codex = v1_driver._interactive_runner_command("codex", "go", Path(td), td)
+            self.assertEqual(codex[codex.index("--model") + 1], "gpt-pin-model")
+            with patch.object(v1_driver, "cursor_agent_is_unified", return_value=False):
+                cursor = v1_driver._interactive_runner_command("cursor-mid", "go", Path(td), td)
+            self.assertEqual(cursor[cursor.index("--model") + 1], "grok-4.7-pin")
+
+    def test_grok_interactive_strips_runtime_rejected_add_dir_and_emits_effort_once(self) -> None:
+        with tempfile.TemporaryDirectory() as td, patch.dict(os.environ, {"HFLOW_HOME": td}, clear=False):
+            Path(td, "config.json").write_text(json.dumps({
+                "executors": {"grok": {"supports_add_dir": True}},
+            }), encoding="utf-8")
+            cmd = v1_driver._interactive_runner_command("grok", "go", Path(td), td)
+            self.assertNotIn("--add-dir", cmd)
+            self.assertEqual(cmd.count("--reasoning-effort"), 1)
+            self.assertEqual(cmd[cmd.index("--reasoning-effort") + 1], "xhigh")
+            self.assertEqual(cmd[cmd.index("--model") + 1], "grok-4.7@500k")
+
+    def test_agy_effort_suffix_is_not_passed_again(self) -> None:
+        with tempfile.TemporaryDirectory() as td, patch.dict(os.environ, {"HFLOW_HOME": td}, clear=False):
+            Path(td, "config.json").write_text(json.dumps({
+                "executors": {"agy": {"custom_models": [
+                    {"model_id": "gemini-plain", "effort": "high"},
+                    {"model_id": "gemini-flash-high", "effort": "low"},
+                ]}},
+            }), encoding="utf-8")
+            plain = v1_driver._interactive_runner_command("agy:gemini-plain", "go", Path(td), td)
+            self.assertEqual(plain.count("--effort"), 1)
+            self.assertEqual(plain[plain.index("--effort") + 1], "high")
+            self.assertEqual(plain[-1], "-i=go")
+            suffixed = v1_driver._interactive_runner_command("agy:gemini-flash-high", "go", Path(td), td)
+            self.assertNotIn("--effort", suffixed)
+            self.assertFalse(any(str(arg).startswith("--effort=") for arg in suffixed))
+
+    def test_grok_lock_message_describes_mainline_without_a_hardcoded_id(self) -> None:
+        message = v1_driver._grok_lock_message("kimi-k3-1")
+        self.assertIn("long-context", message)
+        self.assertIn("cross-model", message)
+        self.assertIn("cross-channel", message)
+        self.assertNotIn("4.7@500k", message)
+        with tempfile.TemporaryDirectory() as td, patch.dict(os.environ, {"HFLOW_HOME": td}, clear=False):
+            with self.assertRaises(ValueError) as raised:
+                v1_driver._interactive_runner_command("grok:kimi-k3-1", "go", Path(td), td)
+        self.assertNotIn("4.7@500k", str(raised.exception))
+        self.assertIn("long-context", str(raised.exception))
 
 
 if __name__ == "__main__":

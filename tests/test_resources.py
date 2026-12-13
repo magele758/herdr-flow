@@ -790,3 +790,183 @@ class AdaptiveStackAndTelemetryWiringTests(ResourceTestCase):
         )
         self.assertEqual(known_only, ["agy"])
 
+
+class ManifestResourceWiringTests(ResourceTestCase):
+    def _help(self, text: str, *, code: int = 0, stderr: str = "") -> subprocess.CompletedProcess:
+        return subprocess.CompletedProcess([], code, text.encode(), stderr.encode())
+
+    def test_pins_apply_to_headless_commands_for_default_slots(self) -> None:
+        path = Path(os.environ["HFLOW_HOME"]) / "config.json"
+        path.write_text(json.dumps({
+            "model_stack": {"pins": {"codex": "gpt-pin-model", "agy": "gemini-pin-model"}},
+        }), encoding="utf-8")
+        codex = self.resources.build_headless_cmd("codex", "Inspect")
+        self.assertEqual(codex[codex.index("--model") + 1], "gpt-pin-model")
+        agy = self.resources.build_headless_cmd("agy", "Inspect")
+        self.assertEqual(agy[agy.index("--model") + 1], "gemini-pin-model")
+        self.assertNotIn("--effort", agy)
+
+    def test_custom_and_manifest_effort_skips_suffixed_models(self) -> None:
+        path = Path(os.environ["HFLOW_HOME"]) / "config.json"
+        path.write_text(json.dumps({
+            "executors": {"agy": {"custom_models": [
+                {"model_id": "gemini-plain", "effort": "high"},
+            ]}},
+        }), encoding="utf-8")
+        plain = self.resources.build_headless_cmd("agy:gemini-plain", "Inspect")
+        self.assertEqual(plain.count("--effort"), 1)
+        self.assertEqual(plain[plain.index("--effort") + 1], "high")
+        suffixed = self.resources.build_headless_cmd("agy:gemini-4-carbon-low", "Inspect")
+        self.assertNotIn("--effort", suffixed)
+        self.assertFalse(any(str(arg).startswith("--effort=") for arg in suffixed))
+
+    def test_executor_json_overrides_headless_argv_for_a_new_cli(self) -> None:
+        home = Path(os.environ["HFLOW_HOME"])
+        (home / "executors").mkdir()
+        (home / "executors" / "labcli.json").write_text(json.dumps({
+            "cli": "labcli",
+            "bin": "labcli",
+            "argv": {
+                "headless": ["--batch", "--json"],
+                "readonly": ["--batch", "--read-only"],
+                "model_flag": "--model",
+                "effort_flag": "--effort",
+            },
+            "effort_map": {"default": "high"},
+            "supports_readonly": True,
+        }), encoding="utf-8")
+        (home / "config.json").write_text(json.dumps({
+            "executors": {"labcli": {"bin": "labcli", "supports_readonly": True}},
+            "model_stack": {"slots": {"lab": {
+                "cli": "labcli", "tier": "low", "family": "qwen", "quota_bucket": "lab",
+                "fallback_model": "qwen-plain", "readonly_capable": True,
+            }}},
+        }), encoding="utf-8")
+        cmd = self.resources.build_headless_cmd("lab", "Inspect")
+        self.assertEqual(cmd[:3], ["labcli", "--batch", "--json"])
+        self.assertEqual(cmd[cmd.index("--effort") + 1], "high")
+        self.assertEqual(cmd[cmd.index("--model") + 1], "qwen-plain")
+        readonly = self.resources.build_headless_cmd("lab", "Inspect", readonly=True)
+        self.assertIn("--read-only", readonly)
+        self.assertNotIn("--json", readonly)
+
+    def test_probe_merges_stderr_help_and_names_codex_exec_help(self) -> None:
+        agy_help = self._help("", stderr="--print --dangerously-skip-permissions --mode --sandbox --model")
+        with patch("hflow.resources.shutil.which", return_value="/bin/agy"), \
+                patch("hflow.resources.subprocess.run", return_value=agy_help):
+            health = self.resources.probe_runner_health("agy", force=True)
+        self.assertTrue(health.is_usable(), health.reason)
+        self.assertNotEqual(health.failure_domain, "cli_compat")
+
+        codex_help = self._help("", code=2, stderr="boom")
+        with patch("hflow.resources.shutil.which", return_value="/bin/codex"), \
+                patch("hflow.resources.subprocess.run", return_value=codex_help):
+            failed = self.resources.probe_runner_health("codex", force=True)
+        self.assertIn("codex exec --help exited 2", failed.reason)
+        self.assertNotIn("codex --help exited", failed.reason)
+        self.assertEqual(failed.failure_domain, "cli_compat")
+
+    def test_catalog_miss_marks_explicit_and_pinned_models(self) -> None:
+        from hflow import model_stack
+
+        catalog = model_stack.CatalogSnapshot(clis={
+            "agy": model_stack.CliCatalogEntry(
+                binary="agy", ok=True,
+                models=[model_stack.DiscoveredModel(cli="agy", model_id="gemini-known")],
+            ),
+            "codex": model_stack.CliCatalogEntry(
+                binary="codex", ok=True,
+                models=[model_stack.DiscoveredModel(cli="codex", model_id="gpt-known")],
+            ),
+            "omp": model_stack.CliCatalogEntry(
+                binary="omp", ok=True,
+                models=[model_stack.DiscoveredModel(cli="omp", model_id="vendor/grok-known")],
+            ),
+            "claude": model_stack.CliCatalogEntry(
+                binary="claude", ok=True,
+                models=[model_stack.DiscoveredModel(cli="claude", model_id="sonnet-known")],
+            ),
+        })
+        home = Path(os.environ["HFLOW_HOME"])
+        (home / "model-catalog.json").write_text(json.dumps(catalog.to_dict()), encoding="utf-8")
+        (home / "config.json").write_text(json.dumps({
+            "model_stack": {"pins": {"codex": "gpt-missing"}},
+        }), encoding="utf-8")
+        help_by_cli = {
+            "agy": "--print --dangerously-skip-permissions --mode --sandbox --model",
+            "codex": "--sandbox --json --model",
+            "omp": "--print --auto-approve --approval-mode --model",
+            "claude": "--print --dangerously-skip-permissions --permission-mode --tools --strict-mcp-config --model",
+        }
+
+        def run_probe(runner: str):
+            cli = runner.split(":", 1)[0]
+            proc = self._help(help_by_cli[cli])
+            with patch("hflow.resources.shutil.which", return_value=f"/bin/{cli}"), \
+                    patch("hflow.resources.subprocess.run", return_value=proc):
+                return self.resources.probe_runner_health(runner, force=True)
+
+        missing = run_probe("agy:gemini-missing")
+        self.assertEqual(missing.failure_domain, "model_not_found")
+        self.assertEqual(missing.status, "degraded")
+        self.assertIn("gemini-missing", missing.reason)
+        self.assertFalse(missing.is_usable())
+        self.assertTrue(run_probe("agy:gemini-known").is_usable())
+        pinned = run_probe("codex")
+        self.assertEqual(pinned.failure_domain, "model_not_found")
+        self.assertIn("gpt-missing", pinned.reason)
+        self.assertEqual(run_probe("omp:vendor/grok-known").failure_domain, "")
+        self.assertEqual(run_probe("claude:sonnet-missing").failure_domain, "model_not_found")
+
+    def test_failure_rules_cover_model_clap_and_quota_phrases(self) -> None:
+        from hflow.resources import detect_quota_exhausted
+
+        with patch("hflow.resources.time.time", return_value=5_000):
+            for reason in (
+                "no such model",
+                "unrecognized model 'demo'",
+                "model not supported",
+                "not available in your plan",
+                "not supported by this account",
+                "invalid model demo",
+                "unknown model demo",
+                "retired model demo",
+            ):
+                with self.subTest(reason=reason):
+                    health = self.resources.record_runtime_failure("codex", reason)
+                    self.assertEqual(health.failure_domain, "model_not_found")
+                    self.assertEqual(health.status, "degraded")
+            for reason in (
+                "unexpected argument '--force'",
+                "unexpected value 'nope'",
+                "invalid value for '--model'",
+            ):
+                with self.subTest(reason=reason):
+                    health = self.resources.record_runtime_failure("codex", reason)
+                    self.assertEqual(health.failure_domain, "cli_compat")
+                    self.assertEqual(health.status, "blocked")
+            for reason in (
+                "100% of your weekly limit",
+                "used all your messages",
+                "usage hard cap reached",
+            ):
+                with self.subTest(reason=reason):
+                    health = self.resources.record_runtime_failure("agy", reason)
+                    self.assertEqual(health.failure_domain, "quota_exhausted")
+                    self.assertIsNotNone(detect_quota_exhausted(reason))
+        self.assertIsNone(detect_quota_exhausted("Only 12% of your weekly limit remaining"))
+        self.assertIsNone(detect_quota_exhausted("weekly limit: only 4% left"))
+
+    def test_grok_block_message_describes_mainline_lock(self) -> None:
+        path = Path(os.environ["HFLOW_HOME"]) / "config.json"
+        path.write_text(json.dumps({
+            "model_stack": {"slots": {"lab": {
+                "cli": "grok", "family": "claude", "fallback_model": "claude-sonnet-4",
+            }}},
+        }), encoding="utf-8")
+        health = self.resources.probe_runner_health("lab", force=True)
+        self.assertEqual(health.status, "blocked")
+        self.assertIn("long-context", health.reason)
+        self.assertIn("cross-channel", health.reason)
+        self.assertNotIn("4.7@500k", health.reason)
+

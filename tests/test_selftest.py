@@ -5,13 +5,17 @@ from __future__ import annotations
 import json
 import os
 from pathlib import Path
+import re
 import subprocess
 from tempfile import TemporaryDirectory
 from types import SimpleNamespace
+import time
 import unittest
 from unittest import mock
 
 from hflow import cli, resources, selftest, v1_driver
+from hflow.contracts import ExecutionSpec
+from hflow.executor import HerdrFleetWorkerExecutor
 from hflow.contracts import (
     EXIT_COMPAT_ERROR,
     EXIT_FAILED,
@@ -26,6 +30,12 @@ FIXTURES_DIR = Path(__file__).resolve().parent / "fixtures" / "incidents"
 
 def _proc(stdout: str = "", stderr: str = "", returncode: int = 0) -> subprocess.CompletedProcess[str]:
     return subprocess.CompletedProcess(args=[], returncode=returncode, stdout=stdout, stderr=stderr)
+
+
+def _cmd_nonce(cmd: object) -> str:
+    blob = " ".join(str(part) for part in (cmd or []))
+    match = re.search(r"HFLOW_SMOKE_[0-9a-fA-F]{8}", blob)
+    return match.group(0) if match else ""
 
 
 class RedactionAndClassificationTests(unittest.TestCase):
@@ -81,6 +91,16 @@ class RedactionAndClassificationTests(unittest.TestCase):
         cases = (
             ("Error: additionalDirectories is not supported", {}, "cli_flag_drift"),
             ("cursor-agent --list-models does not contain claude-opus-4-0-high", {}, "model_not_found"),
+            ("Error: no such model 'gpt-x'", {}, "model_not_found"),
+            ("unrecognized model slug", {}, "model_not_found"),
+            ("model not supported by this CLI", {}, "model_not_found"),
+            ("model foo is not available in your plan", {}, "model_not_found"),
+            ("error: unexpected argument '--foo' found", {}, "cli_flag_drift"),
+            ("invalid value for '--mode'", {}, "cli_flag_drift"),
+            ("unexpected value 'bar' for option", {}, "cli_flag_drift"),
+            ("this model has been retired", {}, "model_retirement"),
+            ("stale pin detected: model drift versus live catalog", {}, "model_drift"),
+            ("cli_flag_deprecation: -c marked Deprecated", {}, "cli_flag_deprecation"),
             ("Session creation failed: EACCES: permission denied", {}, "startup_fatal"),
             ("HTTP 429 rate limit exceeded for quota bucket", {}, "auth_or_quota"),
             ("Compacting conversation context complete", {"source": "idle_no_ready"}, "compaction_stall"),
@@ -320,7 +340,7 @@ class L2ProbesAndL3EvolutionTests(unittest.TestCase):
             "Usage: grok\n"
             "  --single  --always-approve  --permission-mode <m>  --sandbox <m>  --no-plan  --model <id>  --reasoning-effort <e>\n"
         )
-        state = {"smoke_out": "HFLOW_SMOKE_OK\n", "smoke_rc": 0}
+        state = {"smoke_mode": "assistant", "smoke_rc": 0}
 
         def fake_run(cmd, **_kw):
             if cmd[0].endswith("/git"):
@@ -329,7 +349,12 @@ class L2ProbesAndL3EvolutionTests(unittest.TestCase):
                 return _proc(grok_help)
             if "--version" in cmd:
                 return _proc("1.0.100\n")
-            return _proc(state["smoke_out"], returncode=state["smoke_rc"])
+            nonce = _cmd_nonce(cmd)
+            if state["smoke_mode"] == "echo":
+                return _proc(f"Reply with exactly the token: {nonce}\n", returncode=0)
+            if state["smoke_mode"] == "auth":
+                return _proc("authentication failed: 401", returncode=1)
+            return _proc(f"{nonce}\n", returncode=state["smoke_rc"])
 
         with TemporaryDirectory() as tmp:
             ledger = Ledger(db_path=Path(tmp) / "ledger.db")
@@ -341,7 +366,7 @@ class L2ProbesAndL3EvolutionTests(unittest.TestCase):
                 smoke_chk = next(c for c in rep_ok.checks if c.id == "l2.live_smoke")
                 self.assertEqual(smoke_chk.status, "PASS")
 
-                state["smoke_out"] = "authentication failed: 401"
+                state["smoke_mode"] = "auth"
                 state["smoke_rc"] = 1
                 rep_fail = selftest.run_selftest(
                     "l2", ledger=ledger, live_smoke=True, smoke_runner="grok",
@@ -350,6 +375,229 @@ class L2ProbesAndL3EvolutionTests(unittest.TestCase):
                 smoke_chk2 = next(c for c in rep_fail.checks if c.id == "l2.live_smoke")
                 self.assertEqual(smoke_chk2.status, "FAIL")
                 self.assertTrue(ledger.list_incidents(status="open"))
+
+    def test_l2_live_smoke_echo_prompt_is_fail_and_assistant_nonce_passes(self) -> None:
+        def fake_which(name: str) -> str | None:
+            return f"/fake/bin/{name}" if name in ("git", "grok") else None
+
+        grok_help = (
+            "Usage: grok\n"
+            "  --single  --always-approve  --permission-mode <m>  --sandbox <m>  --no-plan  --model <id>  --reasoning-effort <e>\n"
+        )
+        state = {"mode": "echo"}
+
+        def fake_run(cmd, **_kw):
+            if cmd[0].endswith("/git"):
+                return _proc("git version 2.45.0\n")
+            if "--help" in cmd:
+                return _proc(grok_help)
+            if "--version" in cmd:
+                return _proc("1.0.100\n")
+            nonce = _cmd_nonce(cmd)
+            prompt = f"Reply with exactly the token: {nonce}"
+            if state["mode"] == "echo":
+                return _proc(prompt + "\n" + " ".join(str(x) for x in cmd) + "\n")
+            payload = {
+                "type": "assistant",
+                "message": {"content": [{"type": "text", "text": nonce}]},
+            }
+            return _proc(json.dumps(payload) + "\n")
+
+        with TemporaryDirectory() as tmp:
+            ledger = Ledger(db_path=Path(tmp) / "ledger.db")
+            with mock.patch.object(selftest, "model_stack", None):
+                echo_rep = selftest.run_selftest(
+                    "l2", ledger=ledger, live_smoke=True, smoke_runner="grok",
+                    which=fake_which, run_cmd=fake_run,
+                )
+                echo_chk = next(c for c in echo_rep.checks if c.id == "l2.live_smoke")
+                self.assertEqual(echo_chk.status, "FAIL")
+                self.assertIn("smoke_echo_only", echo_chk.summary + echo_chk.detail)
+
+                extracted, parsed = selftest.extract_assistant_smoke_text(
+                    "Reply with exactly the token: HFLOW_SMOKE_deadbeef\n",
+                    "",
+                    cli="grok",
+                )
+                self.assertTrue(parsed)
+                self.assertNotIn("HFLOW_SMOKE_deadbeef", extracted)
+
+                state["mode"] = "assistant"
+                ok_rep = selftest.run_selftest(
+                    "l2", ledger=ledger, live_smoke=True, smoke_runner="grok",
+                    which=fake_which, run_cmd=fake_run,
+                )
+                ok_chk = next(c for c in ok_rep.checks if c.id == "l2.live_smoke")
+                self.assertEqual(ok_chk.status, "PASS")
+
+                assistant, parsed_ok = selftest.extract_assistant_smoke_text(
+                    json.dumps({
+                        "type": "item.completed",
+                        "item": {"type": "agent_message", "text": "HFLOW_SMOKE_abcd1234"},
+                    }) + "\n",
+                    "",
+                    cli="codex",
+                    envelope="codex-jsonl",
+                )
+                self.assertTrue(parsed_ok)
+                self.assertIn("HFLOW_SMOKE_abcd1234", assistant)
+
+    def test_l2_live_smoke_model_override(self) -> None:
+        seen: list[list[str]] = []
+
+        def fake_which(name: str) -> str | None:
+            return f"/fake/bin/{name}" if name in ("git", "grok") else None
+
+        grok_help = (
+            "Usage: grok\n"
+            "  --single  --always-approve  --permission-mode <m>  --sandbox <m>  --no-plan  --model <id>  --reasoning-effort <e>\n"
+        )
+
+        def fake_run(cmd, **_kw):
+            seen.append([str(x) for x in cmd])
+            if cmd[0].endswith("/git"):
+                return _proc("git version 2.45.0\n")
+            if "--help" in cmd:
+                return _proc(grok_help)
+            if "--version" in cmd:
+                return _proc("1.0.100\n")
+            return _proc(_cmd_nonce(cmd) + "\n")
+
+        with TemporaryDirectory() as tmp:
+            ledger = Ledger(db_path=Path(tmp) / "ledger.db")
+            with mock.patch.object(selftest, "model_stack", None):
+                report = selftest.run_selftest(
+                    "l2",
+                    ledger=ledger,
+                    live_smoke=True,
+                    smoke_runner="grok",
+                    smoke_model="grok:smoke-override-model",
+                    which=fake_which,
+                    run_cmd=fake_run,
+                )
+                smoke_chk = next(c for c in report.checks if c.id == "l2.live_smoke")
+                self.assertEqual(smoke_chk.status, "PASS")
+        smoke_cmds = [cmd for cmd in seen if _cmd_nonce(cmd)]
+        self.assertTrue(smoke_cmds)
+        joined = " ".join(smoke_cmds[-1])
+        self.assertIn("--model", smoke_cmds[-1])
+        self.assertIn("smoke-override-model", joined)
+
+    def test_l2_cli_deprecated_flag_in_help_warns(self) -> None:
+        def fake_which(name: str) -> str | None:
+            return f"/fake/bin/{name}" if name in ("git", "codex") else None
+
+        top_help = (
+            "Usage: codex [options]\n"
+            "  --no-daemon\n"
+            "  --dangerously-bypass-approvals-and-sandbox\n"
+            "  --dangerously-bypass-hook-trust\n"
+            "  --add-dir <dir>\n"
+            "  --ask-for-approval <mode>\n"
+            "  -c, --config <key=value>  Deprecated alias for config overrides\n"
+        )
+        exec_help = "Usage: codex exec\n  --sandbox <m>  --json  --model <id>\n"
+
+        def fake_run(cmd, **_kw):
+            if cmd[0].endswith("/git"):
+                return _proc("git version 2.45.0\n")
+            if cmd[0].endswith("/codex"):
+                if "--version" in cmd:
+                    return _proc("codex 0.1.0\n")
+                if "exec" in cmd and "--help" in cmd:
+                    return _proc(exec_help)
+                return _proc(top_help)
+            return _proc("", returncode=1)
+
+        with TemporaryDirectory() as tmp:
+            ledger = Ledger(db_path=Path(tmp) / "ledger.db")
+            with mock.patch.object(selftest, "model_stack", None):
+                report = selftest.run_selftest(
+                    "l2", ledger=ledger, record_incidents=True, which=fake_which, run_cmd=fake_run,
+                )
+                chk = next(c for c in report.checks if c.id == "l2.cli.codex")
+                self.assertEqual(chk.status, "WARN")
+                self.assertIn("cli_flag_deprecation", chk.summary + chk.detail)
+                self.assertTrue(report.ok, report.to_dict())
+                recs = selftest.recommend_evolutions(ledger)
+                self.assertTrue(any(r.get("category") == "cli_flag_deprecation" for r in recs))
+                self.assertTrue(any("selftest --tier l2" in str(r.get("command")) for r in recs))
+
+    def test_apply_local_evolution_keeps_unexpired_quota_backoff(self) -> None:
+        def fake_which(name: str) -> str | None:
+            return f"/fake/bin/{name}" if name in ("git", "grok") else None
+
+        grok_help = "Usage: grok\n  --single  --always-approve  --permission-mode <m>  --sandbox <m>  --no-plan  --model <id>  --reasoning-effort <e>\n"
+
+        def fake_run(cmd, **_kw):
+            if cmd[0].endswith("/git"):
+                return _proc("git version 2.45.0\n")
+            if "--version" in cmd:
+                return _proc("1.0.100\n")
+            return _proc(grok_help)
+
+        with TemporaryDirectory() as tmp:
+            ledger = Ledger(db_path=Path(tmp) / "ledger.db")
+            retry_after = time.time() + 1800
+            ledger.upsert_runner_health(
+                RunnerHealth(
+                    runner_id="grok",
+                    host_id="local",
+                    status="blocked",
+                    failure_domain="quota_exhausted",
+                    reason="quota backoff",
+                    retry_after=retry_after,
+                )
+            )
+            with mock.patch.object(selftest, "model_stack", None):
+                summary = selftest.apply_local_evolution(ledger, which=fake_which, run_cmd=fake_run)
+            self.assertTrue(summary["ok"])
+            self.assertNotIn("grok@local", summary["cleared_runners"])
+            health = ledger.get_runner_health("grok", "local")
+            self.assertEqual(health.status, "blocked")
+            self.assertEqual(health.failure_domain, "quota_exhausted")
+            self.assertGreater(health.retry_after, time.time())
+
+    def test_headless_exit0_jsonl_quota_error_is_captured(self) -> None:
+        assistant_ok = json.dumps({
+            "type": "item.completed",
+            "item": {"type": "agent_message", "text": "implemented insufficient_quota handling in parser"},
+        })
+        quota_event = json.dumps({
+            "type": "turn.failed",
+            "error": {"message": "insufficient_quota"},
+        })
+        stdout = assistant_ok + "\n" + quota_event + "\n"
+        matched = HerdrFleetWorkerExecutor.detect_headless_success_quota(stdout, "")
+        self.assertIsNotNone(matched)
+        self.assertIn("insufficient_quota", matched or "")
+
+        body_only = HerdrFleetWorkerExecutor.detect_headless_success_quota(assistant_ok + "\n", "")
+        self.assertIsNone(body_only)
+
+        with TemporaryDirectory() as tmp:
+            ledger = Ledger(db_path=Path(tmp) / "ledger.db")
+            spec = ExecutionSpec(
+                task_id="quota-jsonl",
+                project="hflow",
+                repo_path=tmp,
+                title="quota",
+                description="headless jsonl quota",
+            )
+            executor = HerdrFleetWorkerExecutor(spec, ledger=ledger)
+            proc = SimpleNamespace(returncode=0, args=["codex", "exec", "--json"])
+            handle = {
+                "remote": False,
+                "proc": proc,
+                "branch": "hf-quota",
+                "work_dir": tmp,
+                "task": SimpleNamespace(runner="codex", run_id=""),
+            }
+            with mock.patch.object(executor, "_communicate_headless", return_value=(stdout, "", False, None)):
+                result = executor.wait_worker(handle)
+            self.assertFalse(result["ok"])
+            self.assertEqual(result["status"], "QUOTA_EXHAUSTED")
+            self.assertEqual(result["failure_domain"], "quota_exhausted")
 
     def test_l3_audit_export_fixture_and_privacy_gate(self) -> None:
         with TemporaryDirectory() as tmp:
