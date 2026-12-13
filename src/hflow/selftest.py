@@ -1423,7 +1423,12 @@ def _wrap_shadow_discovery_run_cmd(
                     cmd, probe_path, allow_network=True
                 )
                 return run_cmd(wrapped_cmd if used else cmd, **kwargs)
-            kwargs["env"] = shadow_sandbox.build_shadow_env(binary, probe_path, base_env=base_env)
+            if executor_manifest.canonical_cli_name(binary) == "omp":
+                kwargs["env"] = shadow_sandbox.build_shadow_discovery_env(
+                    binary, probe_path, base_env=base_env
+                )
+            else:
+                kwargs["env"] = shadow_sandbox.build_shadow_env(binary, probe_path, base_env=base_env)
             return run_cmd(cmd, **kwargs)
 
     return _wrapped
@@ -2160,11 +2165,16 @@ def _probe_models_with_stack(
             continue
         entry_ok = entry.get("ok", True) if isinstance(entry, dict) else getattr(entry, "ok", True)
         entry_models = entry.get("models", ()) if isinstance(entry, dict) else getattr(entry, "models", ())
+        entry_default = str(
+            (entry.get("default_model", "") if isinstance(entry, dict) else getattr(entry, "default_model", "")) or ""
+        ).strip()
         entry_err = str(
             (entry.get("error", "") if isinstance(entry, dict) else getattr(entry, "error", "")) or ""
         ).strip()
         if not entry_ok and not entry_models and entry_err:
             pin_warnings.append(f"{cli_name} discovery failed: {entry_err}")
+        elif not entry_models and not entry_default:
+            pin_warnings.append(f"{cli_name} discovery returned 0 models")
 
     dur = int((time.monotonic() - started) * 1000)
     if missing_slots or banned_slots:
@@ -2416,10 +2426,10 @@ def _smoke_content_to_text(content: Any) -> str:
         elif isinstance(current, list):
             for item in reversed(current):
                 if isinstance(item, str):
-                    parts.append(item)
+                    stack.append(item)
                 elif isinstance(item, dict):
                     if isinstance(item.get("text"), str):
-                        parts.append(item["text"])
+                        stack.append(item["text"])
                     elif "content" in item:
                         stack.append(item.get("content"))
         elif isinstance(current, dict):

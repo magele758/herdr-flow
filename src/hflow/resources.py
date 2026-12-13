@@ -612,6 +612,7 @@ class ResourceManager:
         pin_slot = rule.slot if rule is not None else base
         has_pin = (not explicit) and bool(v1_driver.slot_pin_model(stack, pin_slot))
         configured_slot = rule is not None and rule != model_stack.DEFAULT_SLOT_RULES.get(rule.slot)
+        has_exec_policy = bool(meta.get("disabled_models") or stack._global_exclude_patterns())
         if configured_slot and not explicit:
             tier, default_model, family = rule.tier, rule.fallback_model, rule.family
         if family == "unknown":
@@ -625,7 +626,7 @@ class ResourceManager:
         if add_dir is None:
             add_dir = cli == "cursor-agent" and not unified_cursor
         effective_model = ""
-        if (self.auto_adapt or configured_slot or has_pin or provider_governed) and not explicit and rule is not None:
+        if (self.auto_adapt or configured_slot or has_pin or provider_governed or has_exec_policy) and not explicit and rule is not None:
             try:
                 resolved = stack.resolve_slot(
                     base,

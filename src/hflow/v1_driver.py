@@ -106,7 +106,9 @@ def effective_cursor_tier_models(unified: bool | None = None) -> dict[str, str]:
         stack = model_stack.ModelStack()
         for tier in tuple(models.keys()):
             resolved = stack.resolve_slot(tier, refresh=False, unified_cursor=use_unified)
-            if resolved.source != "fallback" and resolved.model_id:
+            if resolved.source == "unavailable":
+                models[tier] = ""
+            elif resolved.source != "fallback" and resolved.model_id:
                 models[tier] = resolved.model_id
         return models
     except Exception:
@@ -1839,8 +1841,12 @@ def _interactive_runner_command(runner: str, prompt: str, batch_dir: Path, work_
     unified = cli == "cursor-agent" and cursor_agent_is_unified(binary)
     if not explicit:
         pinned = bool(slot_pin_model(stack, slot))
+        has_exec_policy = bool(meta.get("disabled_models") or stack._global_exclude_patterns())
         governed = rule is not None and (
-            rule != model_stack.DEFAULT_SLOT_RULES.get(slot) or slot == "omp-glm" or pinned
+            rule != model_stack.DEFAULT_SLOT_RULES.get(slot)
+            or slot == "omp-glm"
+            or pinned
+            or has_exec_policy
         )
         if governed or cli == "omp":
             resolved_model = resolve_runner_model(

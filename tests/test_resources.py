@@ -1244,3 +1244,31 @@ class ManifestResourceWiringTests(ResourceTestCase):
         self.assertIsNotNone(explicit_profile)
         self.assertEqual(explicit_profile.model_id, "grok-5")
 
+    def test_disabled_models_on_builtin_cursor_slot_blocks_launch_in_both_drivers(self) -> None:
+        from hflow import model_stack, v1_driver
+
+        catalog = model_stack.CatalogSnapshot(
+            clis={
+                "cursor-agent": model_stack.CliCatalogEntry(
+                    binary="/usr/local/bin/cursor-agent",
+                    ok=True,
+                    models=[
+                        model_stack.DiscoveredModel(
+                            cli="cursor-agent",
+                            model_id="grok-4.7-xhigh-v2",
+                            family="grok",
+                            source="cursor-cli",
+                        ),
+                    ],
+                ),
+            },
+        )
+        model_stack.save_catalog(catalog)
+        cfg_path = Path(os.environ["HFLOW_HOME"]) / "config.json"
+        cfg_path.write_text(json.dumps({
+            "executors": {"cursor-agent": {"disabled_models": ["grok-4.7-xhigh-v2"]}},
+        }), encoding="utf-8")
+        self.assertIsNone(self.resources._profile("cursor-mid"))
+        with self.assertRaises(ValueError):
+            v1_driver._interactive_runner_command("cursor-mid", "go", Path(os.environ["HFLOW_HOME"]), os.environ["HFLOW_HOME"])
+

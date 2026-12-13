@@ -1363,20 +1363,51 @@ class L2ProbesAndL3EvolutionTests(unittest.TestCase):
         for _ in range(1200):
             deep_content = {"content": deep_content}
         self.assertEqual(selftest._smoke_content_to_text(deep_content), nonce)
-
-        # Wrapper binary mapping resolves non-matching basename (e.g. team-agent) to 'omp' for shadow discovery env
-        captured_env: dict[str, str] = {}
-
-        def fake_disc_run(_cmd, **kw):
-            captured_env.update(kw.get("env") or {})
-            return _proc("[]")
-
-        wrapped = selftest._wrap_shadow_discovery_run_cmd(
-            fake_disc_run, "shadow", kernel_enforced=True, bin_to_cli={"/opt/bin/team-agent": "omp", "team-agent": "omp"},
+        # Preserve exact left-to-right order across mixed string/nested-content list items
+        self.assertEqual(
+            selftest._smoke_content_to_text(["first", {"content": "second"}, "third"]),
+            "first\nsecond\nthird",
         )
-        with mock.patch.object(selftest.shadow_sandbox, "wrap_sandbox_exec_cmd", side_effect=lambda c, *_a, **_k: (list(c), False, "")):
-            wrapped(["/opt/bin/team-agent", "models", "--json"])
-        self.assertIn("OMP_CODING_AGENT_DIR", captured_env)
+
+        # Wrapper binary mapping resolves non-matching basename (e.g. team-agent) to 'omp' for BOTH kernel and non-kernel shadow paths
+        for kernel_flag in (True, False):
+            captured_env: dict[str, str] = {}
+
+            def fake_disc_run(_cmd, **kw):
+                captured_env.update(kw.get("env") or {})
+                return _proc("[]")
+
+            wrapped = selftest._wrap_shadow_discovery_run_cmd(
+                fake_disc_run, "shadow", kernel_enforced=kernel_flag, bin_to_cli={"/opt/bin/team-agent": "omp", "team-agent": "omp"},
+            )
+            with mock.patch.object(selftest.shadow_sandbox, "wrap_sandbox_exec_cmd", side_effect=lambda c, *_a, **_k: (list(c), False, "")):
+                wrapped(["/opt/bin/team-agent", "models", "--json"])
+            self.assertIn("OMP_CODING_AGENT_DIR", captured_env, f"kernel_enforced={kernel_flag}")
+
+        # Empty catalog discovery (exit 0 login banner, 0 models) must WARN instead of PASS
+        from hflow import model_stack as ms
+
+        empty_cat = ms.CatalogSnapshot(
+            clis={"cursor-agent": ms.CliCatalogEntry(binary="cursor-agent", ok=True, models=[])}
+        )
+        with TemporaryDirectory() as td:
+            fake_home = Path(td) / "host-home"
+            for marker in _PROTECTED_HOME_MARKERS:
+                (fake_home / marker).mkdir(parents=True, exist_ok=True)
+            (fake_home / ".claude.json").write_text("{}", encoding="utf-8")
+            with mock.patch.object(Path, "home", return_value=fake_home), mock.patch.object(
+                ms, "discover_all_clis", return_value=empty_cat
+            ):
+                chks = selftest._probe_models_with_stack(
+                    {"cursor-agent": {"installed": True, "path": "/fake/bin/cursor-agent", "version": "1.0"}},
+                    ledger=None,
+                    record_incidents_flag=False,
+                    which_fn=lambda n: f"/fake/bin/{n}" if n == "cursor-agent" else None,
+                    run_cmd=lambda *_a, **_k: _proc("Please log in first\n"),
+                    sandbox_mode="shadow",
+                )
+        self.assertEqual(chks[0].status, "WARN")
+        self.assertIn("0 models", chks[0].detail)
 
     def test_live_smoke_uses_discovered_catalog_and_canonical_cli_and_no_raw_cursor_preprobe(self) -> None:
         from hflow import model_stack as ms, v1_driver
