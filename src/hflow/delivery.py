@@ -104,6 +104,8 @@ _SHIP_AGENT_TIMEOUT_SECS = 300
 _SHELL_STEP_TIMEOUT_SECS = 600
 _INBOX_TIMEOUT_SECS = 20
 _CI_POLL_INTERVAL_SECS = 15.0
+_CI_REGISTER_GRACE_SECS = 45.0
+_CI_REGISTER_POLL_INTERVAL_SECS = 5.0
 
 _SANITIZED_ENV_KEYS: tuple[str, ...] = (
     "PYTHONPATH",
@@ -500,6 +502,19 @@ def _delivery_result_from_dict(data: dict[str, Any]) -> DeliveryResult:
 # ---------------------------------------------------------------------------
 
 
+def _find_ci_workflows(repo_path: str | Path) -> list[str]:
+    ci_files: list[str] = []
+    workflows_dir = Path(repo_path) / ".github" / "workflows"
+    try:
+        if workflows_dir.is_dir():
+            for entry in sorted(workflows_dir.iterdir()):
+                if entry.is_file() and entry.suffix.lower() in (".yml", ".yaml"):
+                    ci_files.append(f".github/workflows/{entry.name}")
+    except OSError:
+        pass
+    return ci_files
+
+
 def detect_repo_delivery_capabilities(repo_path: str, *, run_cmd: Any = None) -> dict[str, Any]:
     """Detect remote host type (github/other/none), CI workflows presence, and default branch."""
     repo = Path(repo_path).expanduser().resolve()
@@ -510,15 +525,7 @@ def detect_repo_delivery_capabilities(repo_path: str, *, run_cmd: Any = None) ->
     has_remote = bool(remote_url)
     is_github = _is_github_remote_url(remote_url) if has_remote else False
 
-    ci_files: list[str] = []
-    workflows_dir = repo / ".github" / "workflows"
-    if workflows_dir.is_dir():
-        try:
-            for entry in sorted(workflows_dir.iterdir()):
-                if entry.is_file() and entry.suffix.lower() in (".yml", ".yaml"):
-                    ci_files.append(f".github/workflows/{entry.name}")
-        except OSError:
-            pass
+    ci_files = _find_ci_workflows(repo)
     has_ci_workflows = bool(ci_files)
 
     cur_proc = _call_run_cmd(run_cmd, ["git", "branch", "--show-current"], cwd=cwd, timeout=10)
@@ -1802,6 +1809,8 @@ class DeliveryEngine:
         ci_timeout_secs: int,
         *,
         wait_until_merged: bool = False,
+        has_ci_workflows: bool | None = None,
+        ci_register_grace_secs: float | None = None,
     ) -> tuple[str, str]:
         """Enable auto-merge or poll CI checks and merge once green.
 
@@ -1821,7 +1830,11 @@ class DeliveryEngine:
         if auto_enabled and not wait_until_merged:
             return "auto_merge_enabled", auto_proc.stdout.strip()
 
-        deadline = time.monotonic() + max(1, int(ci_timeout_secs))
+        expect_ci_checks = bool(_find_ci_workflows(work)) if has_ci_workflows is None else bool(has_ci_workflows)
+        grace_secs = _CI_REGISTER_GRACE_SECS if ci_register_grace_secs is None else max(0.0, float(ci_register_grace_secs))
+        started_at = time.monotonic()
+        deadline = started_at + max(1, int(ci_timeout_secs))
+        register_deadline = started_at + grace_secs
         while True:
             view_proc = self._cmd(
                 ["gh", "pr", "view", pr_url, "--json", "state,mergeStateStatus,statusCheckRollup"],
@@ -1863,14 +1876,22 @@ class DeliveryEngine:
                     pending = True
                 elif c_status and c_status != "COMPLETED" and not c_concl:
                     pending = True
+                elif c_status == "COMPLETED" and not c_concl and not c_state:
+                    pending = True
 
             if failed_names:
                 return "ci_failed", "CI checks failed: " + ", ".join(failed_names)
 
+            now = time.monotonic()
             if not pending:
                 if merge_state in ("DIRTY", "CONFLICTING"):
                     return "merge_failed", f"PR has merge conflicts ({merge_state})"
-                if not auto_enabled:
+                in_register_grace = now < register_deadline
+                waiting_for_unknown = merge_state == "UNKNOWN"
+                waiting_for_ci_registration = in_register_grace and (
+                    (not checks and expect_ci_checks) or merge_state == "BLOCKED"
+                )
+                if not auto_enabled and not waiting_for_unknown and not waiting_for_ci_registration:
                     merge_proc = self._cmd(
                         ["gh", "pr", "merge", pr_url, "--merge", "--delete-branch"],
                         cwd=work,
@@ -1881,10 +1902,17 @@ class DeliveryEngine:
                     err = (merge_proc.stderr or merge_proc.stdout or "gh pr merge failed").strip()
                     return "merge_failed", err
 
-            remaining = deadline - time.monotonic()
+            remaining = deadline - now
             if remaining <= 0:
                 return "ci_timeout", f"Timed out waiting for CI checks after {ci_timeout_secs}s"
-            time.sleep(min(_CI_POLL_INTERVAL_SECS, remaining))
+            poll_interval = _CI_POLL_INTERVAL_SECS
+            if not pending and (waiting_for_unknown or waiting_for_ci_registration):
+                poll_interval = min(poll_interval, _CI_REGISTER_POLL_INTERVAL_SECS)
+                if in_register_grace and not waiting_for_unknown:
+                    grace_rem = register_deadline - now
+                    if grace_rem > 0:
+                        poll_interval = min(poll_interval, grace_rem)
+            time.sleep(min(poll_interval, remaining))
 
     def _run_rollback(self, result: DeliveryResult, policy: dict[str, Any], work: str) -> str:
         rollback_cmd = str(policy.get("rollback_command") or "").strip()
@@ -2435,6 +2463,7 @@ class DeliveryEngine:
                     )
                     outcome, detail = self._run_pr_auto_merge_wait(
                         work, result.pr_url, ci_timeout, wait_until_merged=needs_merged_before_ship,
+                        has_ci_workflows=bool(caps.get("has_ci_workflows") or _find_ci_workflows(work)),
                     )
                     if outcome in ("auto_merge_enabled", "merged"):
                         self._mark_step(result, "pr_auto_merge", {"mode": outcome, "detail": detail})
