@@ -666,15 +666,7 @@ class ResourceManager:
             except Exception:
                 resolved_model = ""
             model = resolved_model or default_model or model_stack.GROK_CLI_FALLBACK_MODEL
-        if base == "cursor-glm" and not explicit and not configured_slot and unified_cursor and _model_family(model) != "glm":
-            # Keep the legacy GLM tier on a GLM family model before policy checks.
-            model = "glm-5.2-high"
-        if cli == "cursor-agent" and not explicit and base in v1_driver.CURSOR_TIER_MODELS:
-            candidate_model = model or effective_model
-            if not candidate_model or stack.disabled_model_reason(cli, candidate_model):
-                return None
-            if rule is not None and not model_stack._provider_allowed(rule, candidate_model):
-                return None
+        if not explicit:
             cat_chk = stack.catalog(refresh=False)
             cat_entry = cat_chk.cli_entry(cli) if cat_chk is not None else None
             if (
@@ -685,6 +677,24 @@ class ResourceManager:
                 and not cat_entry.default_model
             ):
                 return None
+        else:
+            cat_entry = None
+        if base == "cursor-glm" and not explicit and not configured_slot and unified_cursor and _model_family(model) != "glm":
+            # Keep the legacy GLM tier on a GLM family model before policy checks.
+            model = "glm-5.2-high"
+        if cli == "cursor-agent" and not explicit and base in v1_driver.CURSOR_TIER_MODELS:
+            candidate_model = model or effective_model
+            if not candidate_model or stack.disabled_model_reason(cli, candidate_model):
+                return None
+            if rule is not None:
+                cat_match = (
+                    model_stack._find_catalog_model(cat_entry.models, candidate_model)
+                    if cat_entry is not None
+                    else None
+                )
+                cand_provider = cat_match.provider if cat_match is not None else ""
+                if not model_stack._provider_allowed(rule, candidate_model, cand_provider):
+                    return None
         if cli == "grok" and stack.is_disallowed_grok_model(model):
             return None
         if provider_governed and (not (model or effective_model) or (model and not meta["model_flag"])):

@@ -1394,3 +1394,54 @@ class ManifestResourceWiringTests(ResourceTestCase):
         }), encoding="utf-8")
         self.assertTrue(v1_driver.resolve_cursor_model("cursor-high", unified=False))
 
+        # F06-launch-cursor-provider-metadata: unprefixed Cursor model with catalog provider="approved" passes allow_providers=["approved"]
+        prov_catalog = model_stack.CatalogSnapshot(
+            clis={
+                "cursor-agent": model_stack.CliCatalogEntry(
+                    binary="/usr/local/bin/cursor-agent",
+                    ok=True,
+                    default_model="grok-4.7-xhigh",
+                    models=[
+                        model_stack.DiscoveredModel(
+                            cli="cursor-agent",
+                            model_id="grok-4.7-xhigh",
+                            provider="approved",
+                            family="grok",
+                            source="cursor-cli",
+                        ),
+                    ],
+                ),
+            },
+        )
+        model_stack.save_catalog(prov_catalog)
+        for policy_mode in ("track_latest", "native"):
+            cfg_path.write_text(json.dumps({
+                "model_stack": {
+                    "slots": {"cursor-mid": {"policy": policy_mode, "allow_providers": ["approved"]}},
+                },
+            }), encoding="utf-8")
+            for unified_flag in (False, True):
+                with patch.object(v1_driver, "cursor_agent_is_unified", return_value=unified_flag):
+                    prof = self.resources._profile("cursor-mid")
+                    self.assertIsNotNone(prof, f"policy={policy_mode} unified={unified_flag}")
+                    cmd = self.resources.build_headless_cmd("cursor-mid", "go")
+                    if policy_mode == "native":
+                        self.assertNotIn("--model", cmd)
+
+        # F06-launch-confirmed-empty-non-cursor: confirmed empty catalog blocks AGY & Grok in both drivers
+        empty_non_cursor = model_stack.CatalogSnapshot(
+            clis={
+                "agy": model_stack.CliCatalogEntry(binary="agy", ok=True, snapshot_unconfirmed=False, default_model="", models=[]),
+                "grok": model_stack.CliCatalogEntry(binary="grok", ok=True, snapshot_unconfirmed=False, default_model="", models=[]),
+            },
+        )
+        model_stack.save_catalog(empty_non_cursor)
+        cfg_path.write_text(json.dumps({}), encoding="utf-8")
+        with patch.dict(os.environ, {"HFLOW_AGY_MODEL": "gemini-4-neon-xhigh"}, clear=False):
+            self.assertIsNone(self.resources._profile("agy"))
+            self.assertIsNone(self.resources._profile("grok"))
+            with self.assertRaises(ValueError):
+                v1_driver._interactive_runner_command("agy", "go", Path(os.environ["HFLOW_HOME"]), os.environ["HFLOW_HOME"])
+            with self.assertRaises(ValueError):
+                v1_driver._interactive_runner_command("grok", "go", Path(os.environ["HFLOW_HOME"]), os.environ["HFLOW_HOME"])
+

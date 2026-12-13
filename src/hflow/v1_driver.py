@@ -965,7 +965,13 @@ def _record_v1_incident(runner: str, text: str, *, source: str, failure_domain: 
 
 
 def _record_v1_telemetry(
-    runner: str, *, ok: bool, outcome: str, duration_secs: float, scope_id: str,
+    runner: str,
+    *,
+    ok: bool,
+    outcome: str,
+    duration_secs: float,
+    scope_id: str,
+    telemetry_meta: dict[str, str] | None = None,
 ) -> None:
     ledger = _v1_existing_ledger()
     if ledger is None:
@@ -974,7 +980,16 @@ def _record_v1_telemetry(
         record_fn = getattr(ledger, "record_runner_telemetry", None)
         if not callable(record_fn):
             return
-        _, details = _v1_runner_model_info(runner)
+        if isinstance(telemetry_meta, dict) and telemetry_meta.get("cli"):
+            details = {
+                "cli": str(telemetry_meta.get("cli") or ""),
+                "model_id": str(telemetry_meta.get("model_id") or ""),
+                "model_family": str(telemetry_meta.get("model_family") or "unknown"),
+                "policy": str(telemetry_meta.get("policy") or ""),
+                "dialect": str(telemetry_meta.get("dialect") or ""),
+            }
+        else:
+            _, details = _v1_runner_model_info(runner)
         record_fn(
             runner_id=runner,
             ok=ok,
@@ -1829,7 +1844,14 @@ def resolve_runner_model(stack, runner: str, *, unified_cursor: bool | None = No
     return explicit_model.strip() if explicit else model_id
 
 
-def _interactive_runner_command(runner: str, prompt: str, batch_dir: Path, work_dir: str) -> list[str]:
+def _interactive_runner_command(
+    runner: str,
+    prompt: str,
+    batch_dir: Path,
+    work_dir: str,
+    *,
+    telemetry_out: dict[str, str] | None = None,
+) -> list[str]:
     stack = model_stack.ModelStack()
     executor = stack.runner_executor(runner)
     if executor is None:
@@ -1844,6 +1866,19 @@ def _interactive_runner_command(runner: str, prompt: str, batch_dir: Path, work_
     requires_omp_model = _omp_slot_requires_model(cli, rule, slot)
     unified = cli == "cursor-agent" and cursor_agent_is_unified(binary)
     if not explicit:
+        cat_chk = stack.catalog(refresh=False)
+        cat_entry = cat_chk.cli_entry(cli) if cat_chk is not None else None
+        if (
+            cat_entry is not None
+            and cat_entry.ok
+            and not cat_entry.snapshot_unconfirmed
+            and not cat_entry.models
+            and not cat_entry.default_model
+        ):
+            raise ValueError(f"No model available in confirmed {cli} catalog for slot '{slot}'")
+    effective_model = ""
+    resolved_family = ""
+    if not explicit:
         pinned = bool(slot_pin_model(stack, slot))
         has_exec_policy = bool(meta.get("disabled_models") or stack._global_exclude_patterns())
         governed = rule is not None and (
@@ -1853,9 +1888,18 @@ def _interactive_runner_command(runner: str, prompt: str, batch_dir: Path, work_
             or has_exec_policy
         )
         if governed or cli == "omp":
-            resolved_model = resolve_runner_model(
-                stack, slot, unified_cursor=unified if cli == "cursor-agent" else None,
+            resolved_slot = stack.resolve_slot(
+                slot, refresh=False, unified_cursor=unified if cli == "cursor-agent" else None,
             )
+            if resolved_slot.source == "unavailable":
+                warning = str(getattr(resolved_slot, "warning", "") or "").strip()
+                raise ValueError(warning or f"No model available for '{slot}'")
+            resolved_model = str(resolved_slot.model_id or "").strip()
+            effective_model = str(resolved_slot.effective_model or resolved_model).strip()
+            resolved_family = str(resolved_slot.model_family or "").strip()
+            if not resolved_model and requires_omp_model:
+                warning = str(getattr(resolved_slot, "warning", "") or "").strip()
+                raise ValueError(warning or f"No model available for OMP slot '{slot}'")
             if governed or requires_omp_model:
                 model = resolved_model
         elif cli == "cursor-agent":
@@ -1865,22 +1909,15 @@ def _interactive_runner_command(runner: str, prompt: str, batch_dir: Path, work_
                     raise ValueError(f"No model available for Cursor slot '{slot}'")
                 if reason := runner_model_block_reason(stack, cli, model):
                     raise ValueError(reason)
-                cat_chk = stack.catalog(refresh=False)
-                cat_entry = cat_chk.cli_entry(cli) if cat_chk is not None else None
-                if (
-                    cat_entry is not None
-                    and cat_entry.ok
-                    and not cat_entry.snapshot_unconfirmed
-                    and not cat_entry.models
-                    and not cat_entry.default_model
-                ):
-                    raise ValueError(f"No model available in confirmed {cli} catalog for slot '{slot}'")
         elif cli == "agy":
             model = os.environ.get("HFLOW_AGY_MODEL", "")
     if cli == "grok":
         if not explicit:
             try:
-                model = stack.resolve_slot(slot).model_id
+                resolved_grok = stack.resolve_slot(slot)
+                model = resolved_grok.model_id
+                effective_model = resolved_grok.effective_model or model
+                resolved_family = resolved_grok.model_family or resolved_family
             except Exception:
                 model = ""
             model = model or model_stack.GROK_CLI_FALLBACK_MODEL
@@ -1888,6 +1925,25 @@ def _interactive_runner_command(runner: str, prompt: str, batch_dir: Path, work_
                 raise ValueError(reason)
         if reason := runner_model_block_reason(stack, cli, model):
             raise ValueError(reason)
+    if telemetry_out is not None:
+        canon_cli = executor_manifest.canonical_cli_name(cli)
+        telem_model = (effective_model or model).strip()
+        telem_family = resolved_family or model_stack.detect_model_family(telem_model)
+        if telem_family == "unknown" and rule is not None and rule.family:
+            telem_family = rule.family
+        telem_policy = (
+            "explicit"
+            if explicit
+            else (rule.effective_policy(pinned=bool(slot_pin_model(stack, slot))) if rule is not None else "native")
+        )
+        telem_dialect = ("unified" if unified else "legacy") if canon_cli == "cursor-agent" else (canon_cli or "unknown")
+        telemetry_out.update({
+            "cli": canon_cli,
+            "model_id": telem_model,
+            "model_family": telem_family or "unknown",
+            "policy": telem_policy,
+            "dialect": telem_dialect,
+        })
     model_flag = meta["model_flag"]
     if requires_omp_model:
         model = model.strip()
@@ -1975,13 +2031,16 @@ def launch_hc_worker(
         + build_sync_footer(ready_file, isolation=isolation, owned_paths=owned_paths)
     )
 
+    launch_telemetry: dict[str, str] = {}
     if runner == "mock":
         mock_py = batch_dir / "_mock_worker.py"
         if not mock_py.exists():
             mock_py.write_text(MOCK_WORKER_SOURCE, encoding="utf-8")
         runner_cmd = [sys.executable, "-u", str(mock_py), job_info["prompt_file"], str(ready_file)]
     else:
-        runner_cmd = _interactive_runner_command(runner, combined_prompt, batch_dir, wt_dir)
+        runner_cmd = _interactive_runner_command(
+            runner, combined_prompt, batch_dir, wt_dir, telemetry_out=launch_telemetry,
+        )
 
     cmd = [
         hc_bin(), "run", "--bg", "--no-notify", "--name", hc_name, "--cwd", wt_dir,
@@ -2010,11 +2069,14 @@ def launch_hc_worker(
             argv_prompt_passed=(runner != "mock"),
         )
 
-    return {
+    result_meta = {
         "tid": tid,
         "hc_name": hc_name,
         "pre_turn": initial_pre_turn,
     }
+    if launch_telemetry:
+        result_meta["telemetry_meta"] = launch_telemetry
+    return result_meta
 
 
 def close_terminal_by_id(
@@ -3196,12 +3258,14 @@ def _failover_quota_exhausted_worker(
         )
         return None
 
+    old_telemetry_meta = w.get("telemetry_meta") if isinstance(w.get("telemetry_meta"), dict) else None
     w["runner"] = new_runner
     w["tid"] = meta["tid"]
     w["hc_name"] = meta["hc_name"]
     w["prompt_file"] = str(handoff_path)
     w["round"] = next_round
     w["pre_turn"] = meta["pre_turn"]
+    w["telemetry_meta"] = meta.get("telemetry_meta")
     w["pane_id"] = None
     w["tab_id"] = None
     if new_runner not in tried_runners:
@@ -3218,6 +3282,7 @@ def _failover_quota_exhausted_worker(
         outcome="QUOTA_EXHAUSTED",
         duration_secs=duration_secs,
         scope_id=batch_id,
+        telemetry_meta=old_telemetry_meta,
     )
     print(
         f"[hflow] [{ts_label}] 额度耗尽自动补位: worker '{wname}' ({old_runner}) -> ({new_runner})",
@@ -3415,6 +3480,7 @@ def wait_batch(
                     outcome=outcome,
                     duration_secs=max(0.0, now - start_ts),
                     scope_id=batch_id,
+                    telemetry_meta=w.get("telemetry_meta") if isinstance(w.get("telemetry_meta"), dict) else None,
                 )
 
             if wait_any and outcomes:
@@ -3823,6 +3889,7 @@ def cmd_spawn(args) -> int:
                 "worktree": j["worktree"],
                 "round": 1,
                 "pre_turn": meta["pre_turn"],
+                "telemetry_meta": meta.get("telemetry_meta"),
                 "pane_id": None,
                 "tab_id": None,
             }
@@ -4019,6 +4086,7 @@ def cmd_retry(args) -> int:
         w["prompt_file"] = pfile_str
         w["round"] = lj["next_round"]
         w["pre_turn"] = meta["pre_turn"]
+        w["telemetry_meta"] = meta.get("telemetry_meta")
         w["pane_id"] = None
         w["tab_id"] = None
         retried_workers.append(w)

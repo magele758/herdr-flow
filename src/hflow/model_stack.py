@@ -2453,6 +2453,14 @@ def discover_cli(
                     error=f"grok --list-models exited {rc}: {(err or out).strip()[:240]}",
                 )
             models, default_model = parse_grok_models(out or err)
+            if not models and not default_model:
+                return CliCatalogEntry(
+                    binary=norm_cli,
+                    version=version,
+                    discovered_at=now_iso,
+                    ok=False,
+                    error="grok --list-models returned no models",
+                )
             return CliCatalogEntry(
                 binary=norm_cli,
                 version=version,
@@ -2501,6 +2509,14 @@ def discover_cli(
                 )
             settings_default = _read_agy_default_model(agy_settings_path)
             models, default_model = parse_agy_models(out, default_model=settings_default)
+            if not models and not default_model:
+                return CliCatalogEntry(
+                    binary=norm_cli,
+                    version=version,
+                    discovered_at=now_iso,
+                    ok=False,
+                    error="agy models returned no models",
+                )
             return CliCatalogEntry(
                 binary=norm_cli,
                 version=version,

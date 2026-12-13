@@ -1631,6 +1631,59 @@ class ManifestDriverWiringTests(unittest.TestCase):
             )
             self.assertEqual(proc.returncode, 0, proc.stderr)
 
+    def test_v1_canary_telemetry_records_exact_launched_model_without_resampling(self) -> None:
+        from hflow import model_stack
+        from hflow.ledger import Ledger
+
+        with tempfile.TemporaryDirectory() as td:
+            hflow_home = Path(td) / "canary-home"
+            hflow_home.mkdir()
+            catalog = model_stack.CatalogSnapshot(
+                clis={
+                    "agy": model_stack.CliCatalogEntry(
+                        binary="agy",
+                        ok=True,
+                        models=[
+                            model_stack.DiscoveredModel(cli="agy", model_id="gemini-4-neon-xhigh", family="gemini", source="agy"),
+                            model_stack.DiscoveredModel(cli="agy", model_id="gemini-5-neon-xhigh", family="gemini", source="agy"),
+                        ],
+                    )
+                }
+            )
+            (hflow_home / "config.json").write_text(json.dumps({
+                "model_stack": {
+                    "slots": {
+                        "agy": {
+                            "policy": "canary",
+                            "previous_stable": "gemini-4-neon-xhigh",
+                            "canary_model": "gemini-5-neon-xhigh",
+                            "canary_ratio": 0.5,
+                        }
+                    }
+                }
+            }), encoding="utf-8")
+            with patch.dict(os.environ, {"HFLOW_HOME": str(hflow_home)}, clear=False):
+                model_stack.save_catalog(catalog)
+                launch_telem: dict[str, str] = {}
+                with patch("hflow.model_stack.random.random", side_effect=[0.1, 0.9]):
+                    cmd = v1_driver._interactive_runner_command(
+                        "agy", "go", hflow_home, str(hflow_home), telemetry_out=launch_telem,
+                    )
+                    self.assertIn("gemini-5-neon-xhigh", cmd)
+                    self.assertEqual(launch_telem["model_id"], "gemini-5-neon-xhigh")
+                    v1_driver._record_v1_telemetry(
+                        "agy",
+                        ok=True,
+                        outcome="READY",
+                        duration_secs=2.0,
+                        scope_id="batch-canary",
+                        telemetry_meta=launch_telem,
+                    )
+                ledger = Ledger(db_path=hflow_home / "ledger.db")
+                by_model = ledger.summarize_runner_telemetry(group_by="slot_model")
+                self.assertIn("agy|agy:gemini-5-neon-xhigh", by_model)
+                self.assertNotIn("agy|agy:gemini-4-neon-xhigh", by_model)
+
 
 if __name__ == "__main__":
     unittest.main()
