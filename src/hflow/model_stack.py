@@ -1945,6 +1945,7 @@ def discover_codex_config(
         matched = next((m for m in merged if m.model_id.lower() == low_cfg), None)
         if matched is not None:
             matched.is_default = True
+            matched.source = "config"
             if config_effort:
                 matched.effort = _normalize_effort_label(config_effort)
             default_model = matched.model_id
@@ -3337,6 +3338,7 @@ class ModelStack:
         catalog_file: Path | None = None,
     ):
         self._explicit_catalog = catalog
+        self._refreshed_catalog: CatalogSnapshot | None = None
         self._explicit_config = dict(config) if config is not None else None
         self._env = os.environ if env is None else env
         self._run_cmd = run_cmd
@@ -3543,11 +3545,18 @@ class ModelStack:
     def catalog(self, *, refresh: bool = False) -> CatalogSnapshot | None:
         return self._catalog(refresh=refresh)
 
+    def _base_catalog(self) -> CatalogSnapshot | None:
+        if self._explicit_catalog is not None:
+            return self._explicit_catalog
+        if self._refreshed_catalog is not None:
+            return self._refreshed_catalog
+        return load_catalog(path=self._catalog_file)
+
     def known_catalog_model_ids(self, cli: str) -> set[str]:
         """Return lowercase model IDs known for ``cli`` prior to disabled/exclude filtering."""
         norm_cli = _normalize_cli_name(cli)
         ids: set[str] = set()
-        base = self._explicit_catalog if self._explicit_catalog is not None else load_catalog(path=self._catalog_file)
+        base = self._base_catalog()
         if base is not None:
             for model in base.models_for(norm_cli):
                 mid = str(model.model_id or "").strip().lower()
@@ -3571,14 +3580,14 @@ class ModelStack:
 
     def _catalog(self, *, refresh: bool = False, filter_grok: bool = True) -> CatalogSnapshot | None:
         if refresh:
-            self._explicit_catalog = refresh_catalog(
+            self._refreshed_catalog = refresh_catalog(
                 path=self._catalog_file,
                 run_cmd=self._run_cmd,
                 which=self._which,
                 env=self._env,
                 config=self._config(),
             )
-        base = self._explicit_catalog if self._explicit_catalog is not None else load_catalog(path=self._catalog_file)
+        base = self._base_catalog()
         executors_meta = self.executors()
         if base is None:
             if not any(meta["enabled"] and meta["custom_models"] for meta in executors_meta.values()):
@@ -3750,11 +3759,7 @@ class ModelStack:
         default model a CLI will launch when `--model` is omitted.
         """
         canon_cli = _normalize_cli_name(cli)
-        raw_cat = (
-            self._explicit_catalog
-            if self._explicit_catalog is not None
-            else load_catalog(path=self._catalog_file)
-        )
+        raw_cat = self._base_catalog()
         raw_entry = raw_cat.cli_entry(canon_cli) if raw_cat is not None else None
         raw_models = raw_entry.models if raw_entry is not None else []
         known_raw = {m.model_id.lower() for m in raw_models}
@@ -3832,11 +3837,7 @@ class ModelStack:
                 # unrecognized family must stay "unknown", never fall back to static "claude".
                 return "unknown"
         if target:
-            raw_cat = (
-                self._explicit_catalog
-                if self._explicit_catalog is not None
-                else load_catalog(path=self._catalog_file)
-            )
+            raw_cat = self._base_catalog()
             raw_entry = raw_cat.cli_entry(canon_cli) if raw_cat is not None else None
             if raw_entry is not None and raw_entry.models:
                 raw_match = _find_catalog_model(raw_entry.models, target, cli=canon_cli)
@@ -3935,6 +3936,127 @@ class ModelStack:
                     )
         return merged
 
+    def _resolve_flagless_native(
+        self,
+        *,
+        slot_label: str,
+        cli: str,
+        tier: str,
+        rule: SlotRule | None,
+        exec_meta: Mapping[str, Any],
+        cat: CatalogSnapshot | None,
+        cli_models: list[DiscoveredModel],
+        global_excludes: tuple[str, ...],
+        telemetry: Mapping[str, RunnerTelemetryStats] | None = None,
+        explicit_model: str = "",
+    ) -> ResolvedSlot:
+        """Resolve a non-OMP slot or explicit spec whose executor has an empty `model_flag`."""
+        known_ids = self.known_catalog_model_ids(cli) | {m.model_id.lower() for m in cli_models}
+        live_claude_aliases = claude_alias_targets(env=self._env) if cli == "claude" else {}
+
+        def _provider_ok(model_id: str, raw_provider: str = "") -> bool:
+            if rule is None or not _has_provider_policy(rule):
+                return True
+            if raw_provider:
+                return _provider_allowed(rule, model_id, raw_provider)
+            if cli == "claude":
+                alias = _claude_rolling_alias(model_id)
+                live_target = str(live_claude_aliases.get(alias) or "").strip() if alias else ""
+                if live_target:
+                    return _provider_allowed(rule, model_id, _provider_domain(live_target, ""))
+            match = _find_catalog_model(cli_models, model_id, cli=cli, known_model_ids=known_ids)
+            return _provider_allowed(rule, model_id, match.provider if match is not None else "")
+
+        raw_default_mid, raw_default_provider = self.raw_native_default(cli)
+        native_default = raw_default_mid or (cat.default_model_for(cli) if cat is not None else "")
+        slot_explicit_excludes = self.explicit_slot_exclude_patterns(rule)
+        native_excludes = (*slot_explicit_excludes, *global_excludes)
+        has_policy = bool(
+            (rule is not None and _has_provider_policy(rule))
+            or global_excludes
+            or slot_explicit_excludes
+            or exec_meta.get("disabled_models")
+        )
+        rule_is_any = rule is not None and (rule.family or "").strip().lower() == "any"
+        default_fam = "unknown" if rule_is_any else str(exec_meta.get("default_family") or "unknown")
+        if default_fam.strip().lower() == "any":
+            default_fam = "unknown"
+
+        blocked_reason = ""
+        if explicit_model:
+            if cli == "cursor-agent" and is_banned_cursor_model(explicit_model):
+                blocked_reason = f"Cursor model '{explicit_model}' matches blocked auto/composer policy"
+            elif disabled_explicit := self.disabled_model_reason(cli, explicit_model):
+                blocked_reason = disabled_explicit
+        if not blocked_reason:
+            if native_default:
+                if cli == "grok" and self._grok_model_disallowed(
+                    native_default, _find_catalog_model(cli_models, native_default),
+                ):
+                    blocked_reason = f"Native default '{native_default}' for '{slot_label}' is disallowed on Grok CLI"
+                elif not _provider_ok(native_default, raw_default_provider):
+                    blocked_reason = f"Native default '{native_default}' for '{slot_label}' is disallowed by provider policy"
+                elif disabled_native := self._configured_model_disabled_reason(cli, native_default):
+                    blocked_reason = disabled_native
+                elif native_excludes and (
+                    any(_matches_pattern(native_default, pat) for pat in native_excludes)
+                    or (cli == "claude" and self._claude_alias_matches_patterns(native_default, native_excludes))
+                ):
+                    blocked_reason = f"Native default '{native_default}' for '{slot_label}' is excluded by slot policy"
+            elif cli == "grok":
+                blocked_reason = f"Grok CLI native default for '{slot_label}' is undiscovered"
+            elif has_policy:
+                blocked_reason = f"Native default for '{slot_label}' is unconfirmed under active selection policy"
+
+        if blocked_reason:
+            return ResolvedSlot(
+                slot=slot_label,
+                cli=cli,
+                tier=tier,
+                model_id="",
+                effective_model="",
+                model_family=default_fam,
+                quota_bucket=self._quota_bucket(cli, "", slot_rule=rule, executor_meta=exec_meta, catalog=cat),
+                source="unavailable",
+                score=0.0,
+                pinned=False,
+                warning=blocked_reason,
+                candidates_considered=len(cli_models),
+            )
+
+        if native_default:
+            fam = self.native_model_family(cli, native_default, default_family=default_fam)
+        elif cli == "claude" and cli_models and not rule_is_any:
+            alias_fams = {
+                m.family
+                for m in cli_models
+                if m.model_id.lower() in CLAUDE_ROLLING_ALIASES and m.family not in ("", "unknown", "any")
+            }
+            fam = next(iter(alias_fams)) if len(alias_fams) == 1 else default_fam
+        else:
+            fam = default_fam
+        if fam.strip().lower() == "any":
+            fam = "unknown"
+        stat = _lookup_model_telemetry(telemetry, cli, native_default, slot=slot_label)
+        score = round(stat.reliability, 2) if (stat is not None and stat.total >= 3) else DEFAULT_RELIABILITY_PRIOR
+        warn = ""
+        if _is_stat_degraded(stat):
+            warn = f"Native default '{native_default}' for '{slot_label}' is empirically degraded"
+        return ResolvedSlot(
+            slot=slot_label,
+            cli=cli,
+            tier=tier,
+            model_id="",
+            effective_model=native_default,
+            model_family=fam,
+            quota_bucket=self._quota_bucket(cli, native_default, slot_rule=rule, executor_meta=exec_meta, catalog=cat),
+            source="native",
+            score=score,
+            pinned=False,
+            warning=warn,
+            candidates_considered=len(cli_models),
+        )
+
     def _resolve_explicit(self, raw_spec: str, *, refresh: bool = False) -> ResolvedSlot:
         prefix, _, model = raw_spec.strip().partition(":")
         model = model.strip()
@@ -3951,39 +4073,19 @@ class ModelStack:
             default_fam = str(meta.get("default_family") or "unknown")
 
         catalog = self.catalog(refresh=refresh)
+        cli_models = catalog.models_for(cli) if catalog is not None else []
         if executor is not None and cli != "omp" and not str(meta.get("model_flag") or "").strip():
-            raw_default_mid, _ = self.raw_native_default(cli)
-            native_default = raw_default_mid or (catalog.default_model_for(cli) if catalog is not None else "")
-            if native_default:
-                fam = self.native_model_family(cli, native_default, default_family=default_fam)
-            else:
-                fam = default_fam
-            if fam.strip().lower() == "any":
-                fam = "unknown"
-            warning = ""
-            score = 1.0
-            if native_default:
-                if cli == "grok" and self._grok_model_disallowed(native_default):
-                    warning = f"Native default '{native_default}' is disallowed on Grok CLI"
-                    score = 0.0
-                elif disabled_reason := self.disabled_model_reason(cli, native_default):
-                    warning = disabled_reason
-                    score = 0.0
-            return ResolvedSlot(
-                slot=raw_spec.strip(),
+            return self._resolve_flagless_native(
+                slot_label=raw_spec.strip(),
                 cli=cli,
                 tier=tier,
-                model_id="",
-                effective_model=native_default,
-                model_family=fam,
-                quota_bucket=self._quota_bucket(cli, native_default, slot_rule=rule, executor_meta=meta, catalog=catalog),
-                source="native",
-                score=score,
-                pinned=False,
-                warning=warning,
-                candidates_considered=1,
+                rule=rule,
+                exec_meta=meta,
+                cat=catalog,
+                cli_models=cli_models,
+                global_excludes=self._global_exclude_patterns(),
+                explicit_model=model,
             )
-        cli_models = catalog.models_for(cli) if catalog is not None else []
         match = _find_catalog_model(cli_models, model)
         if cli == "claude" and (alias := _claude_rolling_alias(model)):
             if match is None and alias != model.lower():
@@ -4108,88 +4210,16 @@ class ModelStack:
         exec_meta = self.executors().get(rule.cli) or {}
         has_model_flag = bool(str(exec_meta.get("model_flag") or "").strip())
         if rule.cli != "omp" and not has_model_flag:
-            raw_default_mid, raw_default_provider = self.raw_native_default(rule.cli)
-            native_default = raw_default_mid or (cat.default_model_for(rule.cli) if cat is not None else "")
-            native_excludes = (*self.explicit_slot_exclude_patterns(rule), *global_excludes)
-            blocked_reason = ""
-            if native_default:
-                if rule.cli == "grok" and self._grok_model_disallowed(
-                    native_default, _find_catalog_model(cli_models, native_default),
-                ):
-                    blocked_reason = f"Native default '{native_default}' for '{canon}' is disallowed on Grok CLI"
-                else:
-                    native_prov_ok = (
-                        _provider_allowed(rule, native_default, raw_default_provider)
-                        if raw_default_provider
-                        else provider_allowed(native_default)
-                    )
-                    if not native_prov_ok:
-                        blocked_reason = f"Native default '{native_default}' for '{canon}' is disallowed by provider policy"
-                    elif disabled_native := self._configured_model_disabled_reason(rule.cli, native_default):
-                        blocked_reason = disabled_native
-                    elif native_excludes and (
-                        any(_matches_pattern(native_default, pat) for pat in native_excludes)
-                        or (rule.cli == "claude" and self._claude_alias_matches_patterns(native_default, native_excludes))
-                    ):
-                        blocked_reason = f"Native default '{native_default}' for '{canon}' is excluded by slot policy"
-            elif rule.cli == "grok":
-                blocked_reason = f"Grok CLI native default for '{canon}' is undiscovered"
-            elif has_selection_policy():
-                blocked_reason = f"Native default for '{canon}' is unconfirmed under active selection policy"
-            if blocked_reason:
-                return ResolvedSlot(
-                    slot=canon,
-                    cli=rule.cli,
-                    tier=rule.tier,
-                    model_id="",
-                    effective_model="",
-                    model_family=rule_concrete_family,
-                    quota_bucket=quota_for(""),
-                    source="unavailable",
-                    score=0.0,
-                    pinned=False,
-                    warning=blocked_reason,
-                    candidates_considered=len(cli_models),
-                )
-            rule_is_any = (rule.family or "").strip().lower() == "any"
-            default_fam = (
-                "unknown"
-                if rule_is_any
-                else (
-                    rule_concrete_family
-                    if rule_concrete_family != "unknown"
-                    else str(exec_meta.get("default_family") or "unknown")
-                )
-            )
-            if native_default:
-                fam = self.native_model_family(rule.cli, native_default, default_family=default_fam)
-            elif rule.cli == "claude" and cli_models and not rule_is_any:
-                alias_fams = {
-                    m.family
-                    for m in cli_models
-                    if m.model_id.lower() in CLAUDE_ROLLING_ALIASES and m.family not in ("", "unknown", "any")
-                }
-                fam = next(iter(alias_fams)) if len(alias_fams) == 1 else default_fam
-            else:
-                fam = default_fam
-            stat = _lookup_model_telemetry(telemetry, rule.cli, native_default, slot=canon)
-            score = round(stat.reliability, 2) if (stat is not None and stat.total >= 3) else DEFAULT_RELIABILITY_PRIOR
-            warn = ""
-            if _is_stat_degraded(stat):
-                warn = f"Native default '{native_default}' for '{canon}' is empirically degraded"
-            return ResolvedSlot(
-                slot=canon,
+            return self._resolve_flagless_native(
+                slot_label=canon,
                 cli=rule.cli,
                 tier=rule.tier,
-                model_id="",
-                effective_model=native_default,
-                model_family=fam,
-                quota_bucket=quota_for(native_default),
-                source="native",
-                score=score,
-                pinned=False,
-                warning=warn,
-                candidates_considered=len(cli_models),
+                rule=rule,
+                exec_meta=exec_meta,
+                cat=cat,
+                cli_models=cli_models,
+                global_excludes=global_excludes,
+                telemetry=telemetry,
             )
         if confirmed_empty:
             return ResolvedSlot(

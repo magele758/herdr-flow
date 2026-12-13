@@ -2872,9 +2872,9 @@ def _smoke_model_slug(smoke_model: str | None, *, cli: str = "") -> str:
 
 def _override_cmd_model(cmd: Sequence[str], slug: str, model_flag: str = "--model") -> list[str]:
     out = [str(part) for part in cmd]
-    if not slug:
+    flag = str(model_flag or "").strip()
+    if not slug or not flag:
         return out
-    flag = model_flag or "--model"
     sep = out.index("--") if "--" in out else None
     scan_end = sep if sep is not None else len(out)
     for idx in range(scan_end):
@@ -3320,9 +3320,14 @@ def _run_live_smoke(
                 target_cmd_model = resolved_shadow_model
                 smoke_model = resolved_shadow_model
         if target_cmd_model:
-            manifest = _load_cli_manifest(canonical_cli or effective_profile.binary)
-            model_flag = manifest.argv.model_flag if manifest is not None else "--model"
-            cmd = _override_cmd_model(cmd, target_cmd_model, model_flag=model_flag or "--model")
+            exec_info = rm._stack().runner_executor(effective_runner_id)
+            if exec_info is not None:
+                model_flag = str(exec_info[1].get("model_flag") or "").strip()
+            else:
+                manifest = _load_cli_manifest(canonical_cli or effective_profile.binary)
+                model_flag = str(manifest.argv.model_flag or "").strip() if manifest is not None else "--model"
+            if model_flag:
+                cmd = _override_cmd_model(cmd, target_cmd_model, model_flag=model_flag)
         proc: subprocess.CompletedProcess[Any]
         sandbox_exec_used = False
         probe_reason = ""

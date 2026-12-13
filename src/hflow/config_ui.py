@@ -193,11 +193,10 @@ def _state(cfg_file: Path, cfg: dict[str, Any], rules_home: Path | None, *, refr
     manifests = executor_manifest.load_executor_manifests(hflow_home=cfg_file.parent, config=cfg)
     stack = model_stack.ModelStack(config=cfg, catalog_file=catalog_file)
     active_catalog = stack.catalog(refresh=refresh)
-    raw_catalog = model_stack.load_catalog(path=catalog_file) or model_stack.CatalogSnapshot()
     # Merge custom models the same way as the resolver, without hiding disabled rows from the editor.
     visible_cfg = {"executors": {cli: {**meta, "enabled": True, "disabled_models": []}
                                  for cli, meta in metadata.items()}}
-    visible_catalog = model_stack.ModelStack(config=visible_cfg, catalog=raw_catalog).catalog()
+    visible_catalog = model_stack.ModelStack(config=visible_cfg, catalog_file=catalog_file).catalog()
     executors = []
     for cli, meta in metadata.items():
         entry = visible_catalog.cli_entry(cli) if visible_catalog is not None else None
@@ -218,10 +217,10 @@ def _state(cfg_file: Path, cfg: dict[str, Any], rules_home: Path | None, *, refr
     pins = _object(ms, "pins")
     raw_slots = _object(ms, "slots")
     customized_slots = {model_stack.canonical_slot(str(k)) for k in raw_slots}
-    active_stack = model_stack.ModelStack(config=cfg, catalog=raw_catalog)
+    active_stack = model_stack.ModelStack(config=cfg, catalog_file=catalog_file)
     slots = []
     rules = stack.rules()
-    catalog_for_pins = active_catalog or visible_catalog or raw_catalog
+    catalog_for_pins = active_catalog or visible_catalog or model_stack.CatalogSnapshot()
     for name, rule in rules.items():
         pin = pins.get(name) or ""
         candidates = active_catalog.models_for(rule.cli) if active_catalog and metadata.get(rule.cli, {}).get("enabled") else []

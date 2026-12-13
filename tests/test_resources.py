@@ -608,6 +608,15 @@ class ConfiguredExecutorTests(ResourceTestCase):
         cmd = self.resources.build_headless_cmd("cursor-mid", "Inspect")
         self.assertEqual(cmd[0], "cursor-wrapper")
         self.assertIn("--trust", cmd)
+        from hflow import model_stack
+        model_stack.save_catalog(model_stack.CatalogSnapshot(clis={
+            "grok": model_stack.CliCatalogEntry(
+                binary="grok",
+                ok=True,
+                default_model="grok-4.7@500k",
+                models=[model_stack.parse_model_attributes("grok", "grok-4.7@500k", is_default=True)],
+            ),
+        }))
         self.assertEqual(self.resources.build_headless_cmd("grok:grok-4.7@500k", "Inspect"), ["grok", "Inspect"])
 
     def test_v1_launch_uses_executor_and_slot_configuration(self):

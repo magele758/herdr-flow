@@ -3307,6 +3307,13 @@ class FormationOrchestrator:
                     objective="等待 Driver 提供快照 SHA，逐轮核对验收标准并给出独立评审。",
                 )
 
+                def _navigator_live_family() -> str:
+                    if navigator.handle is not None:
+                        handle_meta = navigator.handle.get("telemetry_meta") if isinstance(navigator.handle, dict) else None
+                        handle_fam = str((handle_meta or {}).get("model_family") or "").strip().lower()
+                        return ("unknown" if handle_fam == "any" else handle_fam) or self._family(navigator.task.runner)
+                    return self._attempt_family(navigator)
+
                 def _failover_driver(
                     quota_reason: str, *, turn_idx: int, turn_defects: list[str], turn_feedback: str,
                 ) -> bool:
@@ -3327,7 +3334,7 @@ class FormationOrchestrator:
                     if from_bucket and not resources_module.is_model_capacity_error(quota_reason):
                         tried_driver_buckets.add(from_bucket)
                     tried_drivers.add(_runner_id(from_runner))
-                    nav_family = self._attempt_family(navigator)
+                    nav_family = _navigator_live_family()
                     exclude_fams = (
                         {nav_family}
                         if nav_family and nav_family not in ("", "unknown", "mock")
@@ -3417,19 +3424,14 @@ class FormationOrchestrator:
                     nonlocal driver_may_be_active
                     driver_may_be_active = True
 
-                def _reconcile_navigator_for_driver(*, spawn_persistent: bool = False) -> None:
+                def _reconcile_navigator_for_driver(*, spawn_persistent: bool = False) -> bool:
                     nonlocal navigator, tried_navs
                     driver_fam = self._attempt_family(driver)
                     if driver_fam in ("", "unknown", "any", "mock"):
-                        return
-                    if navigator.handle is not None:
-                        handle_meta = navigator.handle.get("telemetry_meta") if isinstance(navigator.handle, dict) else None
-                        handle_fam = str((handle_meta or {}).get("model_family") or "").strip().lower()
-                        nav_fam = ("unknown" if handle_fam == "any" else handle_fam) or self._family(navigator.task.runner)
-                    else:
-                        nav_fam = self._family(navigator.task.runner)
+                        return True
+                    nav_fam = _navigator_live_family() if navigator.handle is not None else self._family(navigator.task.runner)
                     if nav_fam not in (driver_fam, "", "unknown", "any") and navigator.task.runner != driver.task.runner:
-                        return
+                        return True
                     nav_candidates = (
                         [r for r in reviewers_pool if _runner_id(r) != _runner_id(navigator.task.runner)]
                         if navigator.handle is not None
@@ -3437,9 +3439,12 @@ class FormationOrchestrator:
                     )
                     better_nav = self._different_runner(driver.task.runner, nav_candidates, family=driver_fam)
                     if not better_nav or better_nav == navigator.task.runner:
-                        return
+                        return True
                     if navigator.handle is not None:
-                        self._cleanup_attempt_worker(navigator)
+                        if not self._cleanup_attempt_worker(navigator):
+                            navigator.teardown_failed = True
+                            navigator.error = "Failed to stop previous navigator before re-pairing"
+                            return False
                     navigator = self._prepare(
                         "navigator", better_nav, mode="pair", base_sha=self.base_sha,
                         work_dir=review_dir, role="navigator", readonly=True,
@@ -3454,6 +3459,7 @@ class FormationOrchestrator:
                             raise
                         except (OSError, RuntimeError) as exc:
                             navigator.error = str(exc)
+                    return True
 
                 try:
                     driver_spawned = False
@@ -3478,8 +3484,10 @@ class FormationOrchestrator:
                                 break
                             raise
                     persistent = getattr(self.executor, "supports_persistent_navigator", True)
-                    if driver_spawned:
-                        _reconcile_navigator_for_driver(spawn_persistent=False)
+                    if driver_spawned and not _reconcile_navigator_for_driver(spawn_persistent=False):
+                        reason = "navigator_teardown_failed"
+                        feedback = navigator.error
+                        driver_spawned = False
                     if driver_spawned and persistent and callable(getattr(self.executor, "send_message", None)):
                         try:
                             navigator.handle = self._before_deadline(deadline, self.executor.spawn_worker, navigator.task)
@@ -3575,7 +3583,10 @@ class FormationOrchestrator:
                         if not turn_ok:
                             break
                         driver.sha = self._capture(driver)
-                        _reconcile_navigator_for_driver(spawn_persistent=True)
+                        if not _reconcile_navigator_for_driver(spawn_persistent=True):
+                            reason = "navigator_teardown_failed"
+                            feedback = navigator.error
+                            break
                         navigator.sha = driver.sha
                         outward = self.comms.send_mention(
                             self.run_id, actor="driver", to="navigator", text=f"请复核当前快照 {driver.sha}。",
@@ -3742,8 +3753,10 @@ class FormationOrchestrator:
                 except TimeoutError:
                     reason = "pair_timeout"
                 finally:
-                    self._complete(navigator, status="completed" if navigator.sha else "blocked")
-                    self._cleanup_attempt_worker(navigator)
+                    nav_status = "failed" if navigator.teardown_failed else ("completed" if navigator.sha else "blocked")
+                    self._complete(navigator, status=nav_status)
+                    if not navigator.teardown_failed:
+                        self._cleanup_attempt_worker(navigator)
         finally:
             # Keep the claim on timeout only while a spawned Driver may still be active in work_dir,
             # or if teardown of a non-consensual Driver failed.

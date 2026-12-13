@@ -679,8 +679,12 @@ class ResourceManager:
                 return None
         elif not explicit:
             model = (os.environ.get("HFLOW_AGY_MODEL", "").strip() if cli == "agy" else default_model) if has_model_flag else ""
-        if cli == "grok" and not explicit:
-            if has_model_flag:
+        if cli == "grok":
+            if not has_model_flag:
+                native_grok, _ = stack.raw_native_default("grok")
+                if not native_grok or stack.is_disallowed_grok_model(native_grok):
+                    return None
+            elif not explicit:
                 try:
                     resolved_grok = stack.resolve_slot(
                         base, telemetry=self._model_telemetry(), refresh=False,
@@ -695,10 +699,6 @@ class ResourceManager:
                 except Exception:
                     resolved_model = ""
                 model = resolved_model or default_model or model_stack.GROK_CLI_FALLBACK_MODEL
-            else:
-                native_grok, _ = stack.raw_native_default("grok")
-                if not native_grok or stack.is_disallowed_grok_model(native_grok):
-                    return None
         if not explicit and (has_model_flag or cli == "omp"):
             cat_chk = stack.catalog(refresh=False)
             cat_entry = cat_chk.cli_entry(cli) if cat_chk is not None else None
@@ -730,15 +730,14 @@ class ResourceManager:
                     return None
         if cli == "grok" and model and stack.is_disallowed_grok_model(model):
             return None
+        if not has_model_flag and cli != "omp":
+            if v1_driver.native_default_block_reason(stack, cli, base, rule, explicit=explicit):
+                return None
         if provider_governed:
             if cli == "omp" and (not (model or effective_model) or (model and not has_model_flag)):
                 return None
-            if cli != "omp":
-                if not has_model_flag:
-                    if v1_driver.native_default_block_reason(stack, cli, base, rule):
-                        return None
-                elif not (model or effective_model):
-                    return None
+            if cli != "omp" and has_model_flag and not (model or effective_model):
+                return None
 
         if not has_model_flag or (not explicit and not model):
             # When `--model` is not passed on argv (empty `model_flag` or native slot),

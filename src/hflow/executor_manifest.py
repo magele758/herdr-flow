@@ -810,7 +810,7 @@ def parse_manifest_dict(data: Mapping[str, Any], *, source: str = "builtin") -> 
             interactive=_as_str_tuple(argv_raw.get("interactive")),
             headless=_as_str_tuple(argv_raw.get("headless")),
             readonly=_as_str_tuple(argv_raw.get("readonly")),
-            model_flag=str(argv_raw.get("model_flag") or "--model"),
+            model_flag=str(argv_raw["model_flag"]) if isinstance(argv_raw.get("model_flag"), str) else "--model",
             effort_flag=str(argv_raw.get("effort_flag") or ""),
             prompt_style=str(argv_raw.get("prompt_style") or "positional"),
         ),

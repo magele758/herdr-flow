@@ -1929,7 +1929,7 @@ def native_default_block_reason(
     if canon_cli == "grok":
         if native_target and stack.is_disallowed_grok_model(native_target):
             return grok_mainline_lock_text(native_target)
-        if not native_target and not explicit:
+        if not native_target:
             return grok_mainline_lock_text()
     if not native_target:
         meta = stack.executors().get(canon_cli) or {}

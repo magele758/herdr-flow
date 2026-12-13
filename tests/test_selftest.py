@@ -5838,6 +5838,288 @@ class HerdrAppModProbeTests(unittest.TestCase):
             self.assertEqual(nav_rows_3b[-1], ("claude", "sonnet", "claude"))
             self.assertTrue(all(row == ("claude", "sonnet", "claude") for row in nav_rows_3b), nav_rows_3b)
 
+    def test_audit_vrd_79a1_seven_regressions(self):
+        """Regression tests for all 7 P1 findings from blind audit vrd-79a182b45594."""
+        from hflow import config_ui, executor_manifest, formations, model_stack, qa_closeout, resources, v1_driver
+        from hflow import executor as hflow_executor
+        from hflow.comms import EventComms
+        from hflow.contracts import ExecutionSpec, QaPolicy, RunnerProfile
+        from hflow.ledger import Ledger
+        from hflow.memory import SharedMemory
+
+        with TemporaryDirectory() as tmp, _isolated_cli_home() as fake_home:
+            root = Path(tmp)
+            hflow_home = root / "hflow-home"
+            hflow_home.mkdir()
+            clean_env = {
+                "HFLOW_HOME": str(hflow_home),
+                "CODEX_HOME": str(fake_home / ".codex"),
+                "HC_TERMINAL_ID": "",
+                "ANTHROPIC_MODEL": "",
+                "ANTHROPIC_BASE_URL": "",
+                "ANTHROPIC_DEFAULT_SONNET_MODEL": "",
+                "ANTHROPIC_DEFAULT_OPUS_MODEL": "",
+                "ANTHROPIC_DEFAULT_HAIKU_MODEL": "",
+                "CLAUDE_CODE_SUBAGENT_MODEL": "",
+            }
+
+            # 1) Refreshed `ModelStack` instance + `config_ui._state` must NOT resurrect cleared Claude default `glm-5`.
+            cat_file = hflow_home / "model-catalog.json"
+            cfg_file = hflow_home / "config.json"
+            cfg_file.write_text(json.dumps({"model_stack": {"slots": {"claude": {"family": "any"}}}}), encoding="utf-8")
+
+            def _ver_only(cmd, **_kwargs):
+                return subprocess.CompletedProcess(cmd, 0, stdout="1.0.0\n", stderr="")
+
+            with mock.patch.dict(os.environ, {**clean_env, "ANTHROPIC_MODEL": "glm-5"}, clear=False):
+                st_1 = model_stack.ModelStack(
+                    catalog_file=cat_file,
+                    which=lambda b: f"/bin/{b}" if b == "claude" else None,
+                    run_cmd=_ver_only,
+                )
+                refreshed = st_1.catalog(refresh=True)
+                self.assertIsNotNone(refreshed)
+                self.assertEqual(refreshed.default_model_for("claude"), "glm-5")
+
+            # Now clear live Claude config/env and reuse the SAME refreshed `st_1` instance + check `config_ui._state`.
+            (fake_home / ".claude" / "settings.json").write_text(json.dumps({}), encoding="utf-8")
+            with mock.patch.dict(os.environ, clean_env, clear=False):
+                after_cat = st_1.catalog(refresh=False)
+                self.assertEqual(after_cat.default_model_for("claude"), "")
+                self.assertTrue(all(not m.is_default for m in after_cat.models_for("claude")))
+                self.assertEqual(st_1.raw_native_default("claude"), ("", ""))
+                self.assertEqual(st_1.resolve_slot("claude", refresh=False).model_family, "unknown")
+                # Also verify with empty model_flag on same refreshed stack.
+                cfg_file.write_text(json.dumps({
+                    "executors": {"claude": {"model_flag": ""}},
+                    "model_stack": {"slots": {"claude": {"family": "any"}}},
+                }), encoding="utf-8")
+                self.assertEqual(st_1.resolve_slot("claude", refresh=False).model_family, "unknown")
+                ui_state = config_ui._state(cfg_file, json.loads(cfg_file.read_text(encoding="utf-8")), None, refresh=False)
+                cl_ui = next(row for row in ui_state["executors"] if row["id"] == "claude")
+                self.assertEqual(cl_ui["default_model"], "")
+                self.assertTrue(all(not m.get("is_default") for m in cl_ui["models"]))
+
+            # 2) Codex `config.toml` default matching an existing `models_cache.json` entry must preserve `source="config"`
+            #    so deleting `model` from `config.toml` clears the stale default on fresh `ModelStack()`.
+            codex_home = fake_home / ".codex"
+            (codex_home / "models_cache.json").write_text(
+                json.dumps({"models": [{"slug": "glm-5", "display_name": "GLM-5", "visibility": "list"}]}),
+                encoding="utf-8",
+            )
+            (codex_home / "config.toml").write_text('model = "glm-5"\n', encoding="utf-8")
+            cfg_file.write_text(json.dumps({"model_stack": {"slots": {"codex": {"family": "any"}}}}), encoding="utf-8")
+            with mock.patch.dict(os.environ, clean_env, clear=False):
+                cx_entry = model_stack.discover_cli("codex", run_cmd=_ver_only, which=lambda b: f"/bin/{b}", env=os.environ)
+                self.assertEqual(cx_entry.default_model, "glm-5")
+                glm_m = next(m for m in cx_entry.models if m.model_id == "glm-5")
+                self.assertTrue(glm_m.is_default)
+                self.assertEqual(glm_m.source, "config")
+                model_stack.save_catalog(model_stack.CatalogSnapshot(clis={"codex": cx_entry}))
+                # Delete model from config.toml -> fresh ModelStack must NOT resurrect glm-5.
+                (codex_home / "config.toml").write_text("", encoding="utf-8")
+                st_2 = model_stack.ModelStack()
+                self.assertEqual(st_2.raw_native_default("codex"), ("", ""))
+                self.assertEqual(st_2.catalog(refresh=False).default_model_for("codex"), "")
+                self.assertEqual(st_2.resolve_slot("codex", refresh=False).model_family, "unknown")
+
+            # 3) Empty `model_flag=""` explicit entry (`codex:gpt-5`):
+            #    (a) with `slots.codex.family="glm"` and unconfirmed native default -> `openai` (matches QA/headless/Herdr);
+            #    (b) with provider restriction and unconfirmed native default -> `source="unavailable", score=0.0` + blocked everywhere.
+            (codex_home / "models_cache.json").unlink(missing_ok=True)
+            (codex_home / "config.toml").unlink(missing_ok=True)
+            cat_file.unlink(missing_ok=True)
+            l_3 = Ledger(db_path=root / "79a1-3.db")
+            cfg_file.write_text(json.dumps({
+                "executors": {"codex": {"model_flag": ""}},
+                "model_stack": {"slots": {"codex": {"family": "glm"}}},
+            }), encoding="utf-8")
+            with mock.patch.dict(os.environ, clean_env, clear=False):
+                st_3a = model_stack.ModelStack()
+                res_3a = st_3a.resolve_slot("codex:gpt-5", refresh=False)
+                self.assertEqual(res_3a.source, "native")
+                self.assertEqual(res_3a.model_family, "openai")
+                self.assertEqual(qa_closeout.runner_family("codex:gpt-5", stack=st_3a), "openai")
+                rm_3a = resources.ResourceManager(l_3)
+                v3_t3a: dict[str, Any] = {}
+                rm_3a.build_headless_cmd("codex:gpt-5", "go", telemetry_out=v3_t3a)
+                self.assertEqual(v3_t3a["model_family"], "openai")
+                v1_t3a: dict[str, Any] = {}
+                v1_driver._interactive_runner_command("codex:gpt-5", "go", hflow_home, str(hflow_home), telemetry_out=v1_t3a, ledger_db=l_3.db_path)
+                self.assertEqual(v1_t3a["model_family"], "openai")
+
+            cfg_file.write_text(json.dumps({
+                "executors": {"codex": {"model_flag": ""}},
+                "model_stack": {"slots": {"codex": {"allow_providers": ["anthropic"]}}},
+            }), encoding="utf-8")
+            with mock.patch.dict(os.environ, clean_env, clear=False):
+                st_3b = model_stack.ModelStack()
+                res_3b = st_3b.resolve_slot("codex:gpt-5", refresh=False)
+                self.assertEqual(res_3b.source, "unavailable")
+                self.assertEqual(res_3b.score, 0.0)
+                rm_3b = resources.ResourceManager(l_3)
+                self.assertIsNone(rm_3b._profile("codex:gpt-5"))
+                with self.assertRaises(ValueError):
+                    rm_3b.build_headless_cmd("codex:gpt-5", "go")
+                with self.assertRaises(ValueError):
+                    v1_driver._interactive_runner_command("codex:gpt-5", "go", hflow_home, str(hflow_home), ledger_db=l_3.db_path)
+
+            # 4) Explicit `grok:grok-4.7@500k` under empty `model_flag=""` and unconfirmed native default must fail closed everywhere.
+            cfg_file.write_text(json.dumps({"executors": {"grok": {"model_flag": ""}}}), encoding="utf-8")
+            with mock.patch.dict(os.environ, clean_env, clear=False):
+                st_4 = model_stack.ModelStack()
+                res_4 = st_4.resolve_slot("grok:grok-4.7@500k", refresh=False)
+                self.assertEqual(res_4.source, "unavailable")
+                self.assertEqual(res_4.score, 0.0)
+                rm_4 = resources.ResourceManager(l_3)
+                self.assertIsNone(rm_4._profile("grok:grok-4.7@500k"))
+                with self.assertRaises(ValueError):
+                    rm_4.build_headless_cmd("grok:grok-4.7@500k", "go")
+                with self.assertRaises(ValueError):
+                    v1_driver._interactive_runner_command("grok:grok-4.7@500k", "go", hflow_home, str(hflow_home), ledger_db=l_3.db_path)
+
+            # 5) Declarative local manifest with `"argv": {"model_flag": ""}` must preserve `""` (not revert to `"--model"`).
+            cfg_file.write_text(json.dumps({}), encoding="utf-8")
+            man_dir = hflow_home / "executors"
+            man_dir.mkdir(exist_ok=True)
+            manifest_payload = {"schema": 1, "cli": "codex", "argv": {"model_flag": ""}}
+            self.assertEqual(executor_manifest.validate_manifest_dict(manifest_payload), [])
+            (man_dir / "codex.json").write_text(json.dumps(manifest_payload), encoding="utf-8")
+            with mock.patch.dict(os.environ, clean_env, clear=False):
+                parsed_m = executor_manifest.get_executor_manifest("codex", hflow_home=hflow_home)
+                self.assertIsNotNone(parsed_m)
+                self.assertEqual(parsed_m.argv.model_flag, "")
+                self.assertEqual(model_stack.ModelStack().executors()["codex"]["model_flag"], "")
+                cmd_5 = resources.ResourceManager(l_3).build_headless_cmd("codex:gpt-5", "go")
+                self.assertNotIn("--model", cmd_5)
+                self.assertNotIn("gpt-5", cmd_5)
+            (man_dir / "codex.json").unlink()
+
+            # 6) L2 shadow smoke on empty `model_flag=""` executor must NOT re-inject `--model gpt-5`.
+            (codex_home / "config.toml").write_text('model = "gpt-5"\n', encoding="utf-8")
+            cfg_file.write_text(json.dumps({"executors": {"codex": {"model_flag": ""}}}), encoding="utf-8")
+            captured_smoke_cmds: list[list[str]] = []
+
+            def _fake_smoke_run(cmd, **_kwargs):
+                captured_smoke_cmds.append([str(c) for c in cmd])
+                prompt_text = str(cmd[-1])
+                token = prompt_text.rsplit(":", 1)[-1].strip()
+                out = json.dumps({"type": "item.completed", "item": {"type": "agent_message", "text": token}}) + "\n"
+                return subprocess.CompletedProcess(cmd, 0, stdout=out, stderr="")
+
+            with (
+                mock.patch.dict(os.environ, clean_env, clear=False),
+                mock.patch("hflow.resources.shutil.which", return_value="/bin/codex"),
+            ):
+                smoke_res = selftest._run_live_smoke(
+                    {"codex": {"installed": True, "healthy": True, "path": "/bin/codex"}},
+                    smoke_runner="codex",
+                    ledger=l_3,
+                    record_incidents_flag=False,
+                    run_cmd=_fake_smoke_run,
+                    sandbox_mode="shadow",
+                    custom_run_cmd=True,
+                )
+            self.assertEqual(smoke_res.status, "PASS", smoke_res)
+            self.assertEqual(len(captured_smoke_cmds), 1)
+            self.assertNotIn("--model", captured_smoke_cmds[0])
+            self.assertNotIn("gpt-5", captured_smoke_cmds[0])
+
+            # 7) Pair `_reconcile_navigator_for_driver` must FAIL CLOSED when stopping previous persistent Navigator fails
+            #    (never spawning replacement `agy` and never entering passing closeout while old Claude stays in `_workers`).
+            (codex_home / "config.toml").unlink(missing_ok=True)
+            (fake_home / ".claude" / "settings.json").write_text(json.dumps({"model": "sonnet"}), encoding="utf-8")
+            cfg_file.write_text(json.dumps({}), encoding="utf-8")
+            repo_7 = root / "repo-pair-79a1"
+            repo_7.mkdir()
+            subprocess.run(["git", "init", "-q"], cwd=repo_7, check=True)
+            subprocess.run(["git", "config", "user.email", "t@example.com"], cwd=repo_7, check=True)
+            subprocess.run(["git", "config", "user.name", "Test"], cwd=repo_7, check=True)
+            (repo_7 / "a.txt").write_text("v1\n", encoding="utf-8")
+            subprocess.run(["git", "add", "a.txt"], cwd=repo_7, check=True)
+            subprocess.run(["git", "commit", "-qm", "init"], cwd=repo_7, check=True)
+            base_sha = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=repo_7, text=True).strip()
+
+            l_7 = Ledger(db_path=root / "79a1-7.db")
+            spec_7 = ExecutionSpec(
+                task_id="task-79a1-7", project="demo", repo_path=str(repo_7),
+                title="pair-reconcile-teardown-fail", description="test", run_id="run-79a1-7",
+                formation="pair", runners=["omp", "claude", "agy"], max_pair_cycles=2,
+                verify_command="true",
+                qa_policy=QaPolicy(max_fix_rounds=1, max_duration_secs=60, skip_audit=True),
+            )
+            comms_7 = EventComms(l_7)
+            spawned_roles_runners: list[tuple[str, str]] = []
+            closeout_called: list[bool] = []
+            with mock.patch.dict(os.environ, clean_env, clear=False):
+                rm_7 = resources.ResourceManager(l_7)
+                real_exec_7 = hflow_executor.HerdrFleetWorkerExecutor(spec_7, ledger=l_7, comms=comms_7, resources=rm_7)
+                driver_spawn_count = [0]
+
+                class _TeardownFailPairExec:
+                    def available_runners(self, readonly: bool = False):
+                        return [
+                            RunnerProfile("omp", "headless", "omp", "gw/gpt-5", "openai", supports_readonly=True),
+                            RunnerProfile("claude", "headless", "claude", "sonnet", "claude", supports_readonly=True),
+                            RunnerProfile("agy", "headless", "agy", "gemini-4-pro", "gemini", supports_readonly=True),
+                        ]
+                    def create_worktree(self, repo_path: str, branch: str, *, source_dir: str, base_sha: str = ""):
+                        return str(repo_7)
+                    def spawn_worker(self, task):
+                        spawned_roles_runners.append((task.role, task.runner))
+                        if task.role == "driver":
+                            driver_spawn_count[0] += 1
+                            fam = "openai" if driver_spawn_count[0] == 1 else "claude"
+                            mid = "gw/gpt-5" if fam == "openai" else "gw/claude-opus"
+                            return {"tid": f"t-drv-{driver_spawn_count[0]}", "telemetry_meta": {"cli": "omp", "model_id": mid, "model_family": fam}}
+                        h = {"tid": f"t-nav-{task.runner}", "telemetry_meta": {"cli": task.runner, "model_id": "sonnet", "model_family": "claude"}}
+                        real_exec_7._workers.append(h)
+                        return h
+                    def send_fix(self, handle, round_idx, defects, feedback_text):
+                        # Turn 2 Driver re-spawns and lands on `claude` family (colliding with persistent Claude Navigator!).
+                        driver_spawn_count[0] += 1
+                        return {"tid": f"t-drv-{driver_spawn_count[0]}", "telemetry_meta": {"cli": "omp", "model_id": "gw/claude-opus", "model_family": "claude"}}
+                    def send_message(self, handle, message):
+                        return True
+                    def wait_worker(self, handle, timeout=60):
+                        return {"ok": True, "subject_sha": base_sha}
+                    def run_verify(self, command, work_dir, *, subject_sha=""):
+                        return {"status": "pass", "output_tail": "ok"}
+                    def run_audit(self, work_dir, runner, *, depth="strict", subject_sha="", criteria=None, readonly=True):
+                        return {
+                            "passed": False, "decision": "fail", "summary": "turn1 fail",
+                            "defects": ["d1"], "model_family": "unknown",
+                            "telemetry_meta": {"cli": "claude", "model_id": "proxy/internal-prod", "model_family": "unknown"},
+                        }
+                    def cleanup_worker(self, handle, *, remove_worktree=False):
+                        if handle in real_exec_7._workers:
+                            # Simulate failure to stop the live persistent Claude Navigator!
+                            return {"ok": False, "errors": ["process refused to stop"]}
+                        return {"ok": True, "errors": []}
+                    def write_checkpoint(self, path, checkpoint):
+                        Path(path).parent.mkdir(parents=True, exist_ok=True)
+                        Path(path).write_text(json.dumps(checkpoint), encoding="utf-8")
+
+                orch_7 = formations.FormationOrchestrator(
+                    spec=spec_7, executor=_TeardownFailPairExec(), ledger=l_7, comms=comms_7,
+                    memory=SharedMemory(l_7, comms_7), resources=rm_7, no_viz=True,
+                )
+                with (
+                    mock.patch.object(orch_7, "_navigator_response", return_value=None),
+                    mock.patch.object(orch_7, "_qa_closeout", side_effect=lambda *a, **kw: closeout_called.append(True)),
+                ):
+                    res_7 = orch_7.execute()
+
+            self.assertFalse(res_7.get("passed"))
+            self.assertEqual(res_7.get("status"), "blocked")
+            self.assertEqual(res_7.get("detail"), "navigator_teardown_failed")
+            self.assertEqual(closeout_called, [])
+            self.assertNotIn(("navigator", "agy"), spawned_roles_runners)
+            self.assertEqual(len(real_exec_7._workers), 1)
+            nav_attempts_7 = [a for a in l_7.list_attempts("run-79a1-7") if a["role"] == "navigator"]
+            self.assertEqual(len(nav_attempts_7), 1)
+            self.assertEqual(nav_attempts_7[0]["status"], "failed")
+
 
 if __name__ == "__main__":
     unittest.main()
