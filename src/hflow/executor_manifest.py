@@ -21,6 +21,14 @@ _FORBIDDEN_UPDATE_WORDS = frozenset({
     "update", "upgrade", "self-update", "self-upgrade", "autoupdate", "auto-update",
 })
 
+# L2 version/help probes must stay read-only. Local hot-overrides cannot inject write commands.
+_SAFE_L2_PROBE_TOKENS = frozenset({
+    "--version", "-v", "version",
+    "--help", "-h", "help",
+    "exec", "models",
+})
+_UNSAFE_PROBE_TOKEN_CHARS = frozenset("/\\;|&$`\n\r><")
+
 _HOST_CLI_HOME_MARKERS = (
     ".codex",
     ".grok",
@@ -565,6 +573,27 @@ def _check_update_tokens(tokens: Sequence[str], field: str, errors: list[str]) -
             errors.append(f"Forbidden update token {token!r} in {field}")
 
 
+def _is_safe_l2_probe_token(token: str) -> bool:
+    raw = str(token or "").strip()
+    if not raw or "\x00" in raw:
+        return False
+    if any(ch in raw for ch in _UNSAFE_PROBE_TOKEN_CHARS):
+        return False
+    name = _argv_name(raw)
+    return name in _SAFE_L2_PROBE_TOKENS or raw.lower() in _SAFE_L2_PROBE_TOKENS
+
+
+def _check_safe_probe_argv(tokens: Sequence[str], field: str, errors: list[str]) -> None:
+    if not tokens:
+        errors.append(f"{field} must contain at least one safe read-only probe token")
+        return
+    for token in tokens:
+        if not _is_safe_l2_probe_token(token):
+            errors.append(
+                f"Unsafe probe token {token!r} in {field}; only read-only version/help tokens are allowed"
+            )
+
+
 def _validate_discovery(discovery: Mapping[str, Any], errors: list[str]) -> None:
     forbidden = _string_list(discovery.get("forbidden_argv", []), "discovery.forbidden_argv", errors)
     forbidden_names = {_argv_name(token) for token in forbidden}
@@ -666,7 +695,9 @@ def validate_manifest_dict(data: Mapping[str, Any]) -> list[str]:
         errors.append("bin must be a string")
     for field in ("version_argv", "help_argv"):
         if data.get(field) is not None:
-            _check_update_tokens(_string_list(data[field], field, errors), field, errors)
+            tokens = _string_list(data[field], field, errors)
+            _check_update_tokens(tokens, field, errors)
+            _check_safe_probe_argv(tokens, field, errors)
     argv = _object_field(data, "argv", errors)
     for mode in ("interactive", "headless", "readonly"):
         field = f"argv.{mode}"

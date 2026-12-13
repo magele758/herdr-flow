@@ -99,6 +99,32 @@ def _resolved_model_family(
     return family
 
 
+class _ExplicitAliasStack:
+    """Resolve explicit ``cli:model`` ids against the live stack.
+
+    Bare slots still raise so callers keep the static family table unless they
+    passed their own ``ModelStack``.
+    """
+
+    def __init__(self) -> None:
+        self._stack: ModelStack | None = None
+
+    def resolve_slot(self, runner: str, **_kwargs: Any):
+        raw = (runner or "").strip()
+        if ":" not in raw:
+            raise KeyError(raw)
+        if self._stack is None:
+            self._stack = ModelStack()
+        return self._stack.resolve_slot(raw, refresh=False)
+
+
+def _audit_resolution_stack(stack: Any, config: Mapping[str, Any] | None) -> Any:
+    active = _family_stack(stack, config)
+    if active is not None:
+        return active
+    return _ExplicitAliasStack()
+
+
 def runner_family(
     runner: str,
     *,
@@ -107,14 +133,20 @@ def runner_family(
 ) -> str:
     """Return the model family for a runner.
 
-    An explicit ``cli:model`` id is classified from the model id. A bare slot uses
-    ``stack`` or ``config`` via ``ModelStack.resolve_slot`` when one is supplied,
-    so a slot that actually runs another family is not frozen to the static table.
-    With neither, the historical static table is unchanged.
+    Bare slots use ``stack`` or ``config`` via ``ModelStack.resolve_slot`` when
+    one is supplied, and otherwise keep the historical static table. An explicit
+    ``cli:model`` id such as ``claude:sonnet`` uses the same resolver so a catalog
+    proxy binding (openai, glm, ...) wins over the static leaf name.
     """
     raw = (runner or "").strip()
     _name, sep, model = raw.partition(":")
     if sep and model.strip():
+        active = _family_stack(stack, config)
+        if active is None:
+            active = ModelStack()
+        resolved = _resolved_model_family(raw, stack=active)
+        if resolved:
+            return resolved
         return _static_runner_family(raw)
     resolved = _resolved_model_family(raw, stack=stack, config=config)
     if resolved:
@@ -290,6 +322,7 @@ def run_qa_loop(
     run_verify_fn, run_audit_fn, run_fix_fn, escalate_fn=None,
     emitter: EventEmitter | None = None, now_fn=time.monotonic, cost_fn=None,
     require_verify: bool = False, ledger: Any = None,
+    stack: Any = None, config: Mapping[str, Any] | None = None,
 ) -> dict:
     """Gate and repair a workspace.
 
@@ -300,6 +333,7 @@ def run_qa_loop(
     are counted as incremental charges. Budgets are checked around callbacks.
     """
     emitter = emitter if emitter is not None else EventEmitter()
+    audit_stack = _audit_resolution_stack(stack, config)
     policy = spec.qa_policy
     tier = _qa_risk(spec)
     has_verify_command = bool(spec.verify_command.strip())
@@ -382,7 +416,7 @@ def run_qa_loop(
 
         if verification_ok and not skip_audit:
             available = getattr(run_audit_fn, "available_runners", None)
-            auditor = select_audit_runner(primary_runner, available)
+            auditor = select_audit_runner(primary_runner, available, stack=audit_stack)
             depth = "strict" if tier in ("high", "critical") else "lightweight"
             if available is not None and auditor == primary_runner:
                 audited = None

@@ -597,7 +597,7 @@ class ResourceManager:
         )
         if cli == "grok" and rule is not None and not explicit and rule.slot != "grok" and (
             (rule.family and rule.family not in ("grok", "unknown"))
-            or (rule.fallback_model and model_stack.is_disallowed_grok_model(rule.fallback_model))
+            or (rule.fallback_model and stack.is_disallowed_grok_model(rule.fallback_model))
         ):
             return None
         pin_slot = rule.slot if rule is not None else base
@@ -654,7 +654,7 @@ class ResourceManager:
             except Exception:
                 resolved_model = ""
             model = resolved_model or default_model or model_stack.GROK_CLI_FALLBACK_MODEL
-        if cli == "grok" and model_stack.is_disallowed_grok_model(model):
+        if cli == "grok" and stack.is_disallowed_grok_model(model):
             return None
         if provider_governed and (not (model or effective_model) or (model and not meta["model_flag"])):
             return None
@@ -663,9 +663,22 @@ class ResourceManager:
             model = "glm-5.2-high"
 
         if explicit or (cli == "agy" and model):
-            detected_family = _model_family(model)
-            if detected_family != "unknown" or cli in {"cursor-agent", "omp", "grok"}:
-                family = detected_family
+            # Explicit cli:model ids such as claude:sonnet are catalog aliases. The
+            # leaf name "sonnet" is Claude, but a proxy binding may be openai or glm.
+            resolved_family = ""
+            if explicit:
+                try:
+                    resolved = stack.resolve_slot(runner_id, refresh=False)
+                except Exception:
+                    resolved = None
+                else:
+                    resolved_family = str(getattr(resolved, "model_family", "") or "").strip().lower()
+            if resolved_family and resolved_family != "unknown":
+                family = resolved_family
+            else:
+                detected_family = _model_family(model)
+                if detected_family != "unknown" or cli in {"cursor-agent", "omp", "grok"}:
+                    family = detected_family
         quota = stack._quota_bucket(
             cli, model or effective_model, slot_rule=None if explicit else rule, executor_meta=meta,
         )

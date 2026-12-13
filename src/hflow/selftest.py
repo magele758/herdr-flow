@@ -7,6 +7,7 @@ Never shells out to external `timeout`; always uses subprocess.run(..., timeout=
 from __future__ import annotations
 
 import concurrent.futures
+from contextlib import contextmanager
 from dataclasses import asdict, dataclass, field
 import hashlib
 import json
@@ -20,7 +21,7 @@ import sys
 import tempfile
 import threading
 import time
-from typing import Any, Callable, Sequence
+from typing import Any, Callable, Iterator, Sequence
 import urllib.request
 
 from . import executor_manifest, formations, graph, memory, qa_closeout, resources, shadow_sandbox, v1_driver, viz_tui, viz_web
@@ -1298,12 +1299,22 @@ def _expected_headless_flags(binary: str, *, unified_cursor: bool) -> set[str]:
     return flags
 
 
+@contextmanager
+def _l2_shadow_probe_env(binary: str, sandbox_mode: str) -> Iterator[dict[str, str] | None]:
+    if _normalize_sandbox_mode(sandbox_mode) != "shadow":
+        yield None
+        return
+    with tempfile.TemporaryDirectory(prefix=f"hflow-l2-{binary}-") as probe_dir:
+        yield shadow_sandbox.build_shadow_env(binary, Path(probe_dir))
+
+
 def _probe_single_cli(
     binary: str,
     bin_path: str | None,
     *,
     required: bool,
     run_cmd: Callable[..., subprocess.CompletedProcess[Any]],
+    sandbox_mode: str = "shadow",
 ) -> tuple[CheckResult, dict[str, Any]]:
     started = time.monotonic()
     meta: dict[str, Any] = {
@@ -1340,10 +1351,37 @@ def _probe_single_cli(
             meta,
         )
 
+    with _l2_shadow_probe_env(binary, sandbox_mode) as probe_env:
+        return _probe_single_cli_installed(
+            binary,
+            bin_path,
+            required=required,
+            run_cmd=run_cmd,
+            started=started,
+            meta=meta,
+            probe_env=probe_env,
+        )
+
+
+def _probe_single_cli_installed(
+    binary: str,
+    bin_path: str,
+    *,
+    required: bool,
+    run_cmd: Callable[..., subprocess.CompletedProcess[Any]],
+    started: float,
+    meta: dict[str, Any],
+    probe_env: dict[str, str] | None,
+) -> tuple[CheckResult, dict[str, Any]]:
+    def _run_probe(cmd: Sequence[str], **kwargs: Any) -> subprocess.CompletedProcess[Any]:
+        if probe_env is not None:
+            kwargs["env"] = probe_env
+        return run_cmd(cmd, **kwargs)
+
     manifest = _load_cli_manifest(binary)
     help_argv = list(manifest.help_argv) if manifest is not None and manifest.help_argv else ["--help"]
     try:
-        help_proc = run_cmd(
+        help_proc = _run_probe(
             [bin_path, *help_argv],
             stdin=subprocess.DEVNULL,
             stdout=subprocess.PIPE,
@@ -1406,7 +1444,7 @@ def _probe_single_cli(
     # Best-effort version probe
     try:
         version_argv = list(manifest.version_argv) if manifest is not None and manifest.version_argv else ["--version"]
-        ver_proc = run_cmd(
+        ver_proc = _run_probe(
             [bin_path, *version_argv],
             stdin=subprocess.DEVNULL,
             stdout=subprocess.PIPE,
@@ -1434,7 +1472,7 @@ def _probe_single_cli(
     headless_help_text = help_text
     if binary == "codex":
         try:
-            exec_proc = run_cmd(
+            exec_proc = _run_probe(
                 [bin_path, "exec", "--help"],
                 stdin=subprocess.DEVNULL,
                 stdout=subprocess.PIPE,
@@ -2156,7 +2194,39 @@ def _iter_json_objects(text: str) -> list[dict[str, Any]]:
     return objects
 
 
+def _json_error_value_nonempty(value: Any) -> bool:
+    if value is None or value is False:
+        return False
+    if isinstance(value, str):
+        return bool(value.strip())
+    if isinstance(value, (list, tuple, dict, set)):
+        return bool(value)
+    return True
+
+
+def _json_object_is_error(event: dict[str, Any]) -> bool:
+    if event.get("is_error") is True:
+        return True
+    if str(event.get("type") or "").strip().lower() == "error":
+        return True
+    if _json_error_value_nonempty(event.get("error")):
+        return True
+    item = event.get("item")
+    if isinstance(item, dict) and _json_object_is_error(item):
+        return True
+    result = event.get("result")
+    if isinstance(result, dict) and _json_object_is_error(result):
+        return True
+    return False
+
+
+def _json_stream_has_error(text: str) -> bool:
+    return any(_json_object_is_error(event) for event in _iter_json_objects(text))
+
+
 def _extract_codex_jsonl_assistant(stdout: str) -> tuple[str, bool]:
+    if _json_stream_has_error(stdout):
+        return "", False
     messages: list[str] = []
     saw_json = False
     for event in _iter_json_objects(stdout):
@@ -2172,6 +2242,8 @@ def _extract_codex_jsonl_assistant(stdout: str) -> tuple[str, bool]:
 
 
 def _extract_json_assistant_channels(stdout: str) -> tuple[str, bool]:
+    if _json_stream_has_error(stdout):
+        return "", False
     texts: list[str] = []
     saw_channel = False
     for event in _iter_json_objects(stdout):
@@ -2203,6 +2275,8 @@ def _extract_json_assistant_channels(stdout: str) -> tuple[str, bool]:
 
 
 def _extract_omp_jsonl_assistant(stdout: str) -> tuple[str, bool]:
+    if _json_stream_has_error(stdout):
+        return "", False
     texts: list[str] = []
     saw_channel = False
     for event in _iter_json_objects(stdout):
@@ -2233,21 +2307,50 @@ _ARGV_DUMP_RE = re.compile(
 )
 
 
-def _extract_plain_smoke_text(stdout: str, stderr: str) -> tuple[str, bool]:
-    combined = f"{stdout or ''}\n{stderr or ''}"
+def _prompt_echo_candidates(prompt: str) -> list[str]:
+    raw = (prompt or "").strip()
+    if not raw:
+        return []
+    lines = [raw]
+    lines.extend(line.strip() for line in raw.splitlines() if line.strip())
+    seen: set[str] = set()
+    out: list[str] = []
+    for item in lines:
+        if item and item not in seen:
+            seen.add(item)
+            out.append(item)
+    return out
+
+
+def _is_prompt_echo_line(stripped: str, prompt: str) -> bool:
+    if _PROMPT_ECHO_RE.search(stripped):
+        return True
+    for echo in _prompt_echo_candidates(prompt):
+        if stripped == echo or stripped.startswith(echo) or echo.startswith(stripped):
+            return True
+    return False
+
+
+def _extract_plain_smoke_text(stdout: str, stderr: str = "", *, prompt: str = "") -> tuple[str, bool]:
+    del stderr  # plaintext fallback must never treat stderr as assistant text
+    if not (stdout or "").strip():
+        return "", False
     kept: list[str] = []
-    for line in combined.splitlines():
+    for line in (stdout or "").splitlines():
         stripped = line.strip()
         if not stripped:
             continue
-        if _PROMPT_ECHO_RE.search(stripped):
+        if _is_prompt_echo_line(stripped, prompt):
             continue
         if _ARGV_DUMP_RE.search(stripped):
             continue
         if stripped.startswith("[") and "HFLOW_SMOKE_" in stripped and "--" in stripped:
             continue
         kept.append(stripped)
-    return "\n".join(kept), True
+    leftover = "\n".join(kept)
+    if not leftover.strip():
+        return "", False
+    return leftover, True
 
 
 def _resolve_smoke_envelope(cli: str, envelope: str) -> str:
@@ -2265,35 +2368,36 @@ def extract_assistant_smoke_text(
     *,
     cli: str = "",
     envelope: str = "",
+    prompt: str = "",
 ) -> tuple[str, bool]:
     """Extract the final assistant smoke reply using the executor_manifest output envelope."""
     env = _resolve_smoke_envelope(cli, envelope).lower()
     out = stdout or ""
     err = stderr or ""
     if env == "codex-jsonl":
+        if _json_stream_has_error(out) or _json_stream_has_error(err):
+            return "", False
         text, ok = _extract_codex_jsonl_assistant(out)
-        if ok:
-            return text, True
-        text, ok = _extract_codex_jsonl_assistant(err)
         return (text, True) if ok else ("", False)
     if env in {"claude-json", "stream-json", "json", "jsonl"}:
+        if _json_stream_has_error(out) or _json_stream_has_error(err):
+            return "", False
         text, ok = _extract_json_assistant_channels(out)
         if ok:
             return text, True
-        text, ok = _extract_json_assistant_channels(err)
-        if ok:
-            return text, True
-        if not _looks_like_json_payload(out) and not _looks_like_json_payload(err):
-            return _extract_plain_smoke_text(out, err)
+        if not _looks_like_json_payload(out):
+            return _extract_plain_smoke_text(out, err, prompt=prompt)
         return "", False
     if env == "omp-jsonl":
+        if _json_stream_has_error(out) or _json_stream_has_error(err):
+            return "", False
         text, ok = _extract_omp_jsonl_assistant(out)
         if ok:
             return text, True
-        if not _looks_like_json_payload(out) and not _looks_like_json_payload(err):
-            return _extract_plain_smoke_text(out, err)
+        if not _looks_like_json_payload(out):
+            return _extract_plain_smoke_text(out, err, prompt=prompt)
         return "", False
-    return _extract_plain_smoke_text(out, err)
+    return _extract_plain_smoke_text(out, err, prompt=prompt)
 
 
 def _smoke_model_slug(smoke_model: str | None) -> str:
@@ -2329,8 +2433,68 @@ def _normalize_sandbox_mode(sandbox_mode: str | None) -> str:
     return mode if mode in {"shadow", "host"} else "shadow"
 
 
-def _sandbox_meta_text(sandbox_mode: str, host_untouched: bool) -> str:
-    return f"sandbox_mode={sandbox_mode}; host_untouched={str(bool(host_untouched)).lower()}"
+def _smoke_model_policy_reason(cli: str, model_id: str) -> tuple[str, str]:
+    """Return (reason, failure_domain) when smoke_model is blocked by policy."""
+    target = str(model_id or "").strip()
+    if not target or model_stack is None:
+        return "", ""
+    stack_cls = getattr(model_stack, "ModelStack", None)
+    reason = ""
+    if callable(stack_cls):
+        try:
+            stack = stack_cls()
+            disabled_fn = getattr(stack, "disabled_model_reason", None)
+            if callable(disabled_fn):
+                reason = str(disabled_fn(cli, target) or "")
+        except Exception:
+            reason = ""
+    cursor_banned = False
+    canon = executor_manifest.canonical_cli_name(cli)
+    banned_fn = getattr(model_stack, "is_banned_cursor_model", None)
+    if canon == "cursor-agent" and callable(banned_fn):
+        try:
+            cursor_banned = bool(banned_fn(target))
+        except Exception:
+            cursor_banned = False
+    grok_blocked = False
+    grok_fn = getattr(model_stack, "is_disallowed_grok_model", None)
+    if canon == "grok" and callable(grok_fn):
+        try:
+            grok_blocked = bool(grok_fn(target))
+        except Exception:
+            grok_blocked = False
+    if not reason and cursor_banned:
+        reason = f"Cursor model '{target}' is blocked by policy (auto/composer)"
+    if not reason and grok_blocked:
+        reason = (
+            "Grok CLI requires a non-fast Grok model with at least 500k context; "
+            f"model '{target}' is not allowed"
+        )
+    if not reason:
+        return "", ""
+    domain = "model_not_found" if "not found" in reason.lower() else "policy_blocked"
+    return reason, domain
+
+
+def _assistant_matches_nonce(assistant_text: str, nonce: str) -> bool:
+    stripped = (assistant_text or "").strip()
+    if stripped == nonce:
+        return True
+    if _normalize_smoke_text(assistant_text) == nonce:
+        return True
+    lines = [line.strip() for line in (assistant_text or "").splitlines() if line.strip()]
+    return len(lines) == 1 and (lines[0] == nonce or _normalize_smoke_text(lines[0]) == nonce)
+
+
+def _sandbox_meta_text(
+    sandbox_mode: str,
+    host_untouched: bool,
+    sandbox_exec_used: bool | None = None,
+) -> str:
+    text = f"sandbox_mode={sandbox_mode}; host_untouched={str(bool(host_untouched)).lower()}"
+    if sandbox_exec_used is not None:
+        text += f"; sandbox_exec_used={str(bool(sandbox_exec_used)).lower()}"
+    return text
 
 
 def _annotate_live_smoke_result(
@@ -2338,8 +2502,9 @@ def _annotate_live_smoke_result(
     *,
     sandbox_mode: str,
     host_untouched: bool,
+    sandbox_exec_used: bool | None = None,
 ) -> CheckResult:
-    meta = _sandbox_meta_text(sandbox_mode, host_untouched)
+    meta = _sandbox_meta_text(sandbox_mode, host_untouched, sandbox_exec_used)
     summary = result.summary if meta in result.summary else f"{result.summary}; {meta}"
     detail = result.detail if meta in (result.detail or "") else (f"{result.detail}; {meta}" if result.detail else meta)
     return CheckResult(
@@ -2420,28 +2585,49 @@ def _run_live_smoke(
                 sandbox_mode=mode,
                 host_untouched=host_untouched,
             )
+        model_slug = _smoke_model_slug(smoke_model)
+        if model_slug:
+            policy_reason, policy_domain = _smoke_model_policy_reason(profile.binary, model_slug)
+            if policy_reason:
+                return _annotate_live_smoke_result(
+                    CheckResult(
+                        id="l2.live_smoke",
+                        tier="l2",
+                        status="FAIL",
+                        duration_ms=int((time.monotonic() - started) * 1000),
+                        summary=f"Live smoke blocked for {runner_id}: {policy_reason}",
+                        detail=policy_reason,
+                        failure_domain=policy_domain or "policy_blocked",
+                    ),
+                    sandbox_mode=mode,
+                    host_untouched=host_untouched,
+                )
         nonce = f"HFLOW_SMOKE_{secrets.token_hex(4)}"
         prompt = f"Reply with exactly the token: {nonce}"
         cmd = rm.build_headless_cmd(runner_id, prompt, readonly=profile.supports_readonly)
-        model_slug = _smoke_model_slug(smoke_model)
         if model_slug:
             manifest = _load_cli_manifest(profile.binary)
             model_flag = manifest.argv.model_flag if manifest is not None else "--model"
             cmd = _override_cmd_model(cmd, model_slug, model_flag=model_flag or "--model")
         proc: subprocess.CompletedProcess[Any]
+        sandbox_exec_used = False
+        probe_reason = ""
         try:
             if mode == "shadow":
+                use_sandbox_exec = not custom_run_cmd
                 probe = shadow_sandbox.run_shadow_probe(
                     profile.binary,
                     cmd,
                     model_id=str(profile.model_id or ""),
                     nonce=nonce,
                     timeout_secs=30.0,
-                    use_sandbox_exec=(not custom_run_cmd),
+                    use_sandbox_exec=use_sandbox_exec,
                     allow_network=True,
                     run_cmd=run_cmd,
                 )
                 host_untouched = bool(probe.host_untouched)
+                sandbox_exec_used = bool(probe.sandbox_exec_used)
+                probe_reason = str(probe.reason or "")
                 if probe.reason == "timeout":
                     raise subprocess.TimeoutExpired(cmd=cmd, timeout=30)
                 proc = subprocess.CompletedProcess(
@@ -2451,16 +2637,21 @@ def _run_live_smoke(
                     stderr=str(probe.details.get("stderr") or ""),
                 )
             else:
-                proc = run_cmd(
-                    cmd,
-                    cwd=tmp_dir,
-                    stdin=subprocess.DEVNULL,
-                    stdout=subprocess.PIPE,
-                    stderr=subprocess.PIPE,
-                    text=True,
-                    timeout=30,
-                    check=False,
-                )
+                before_host = shadow_sandbox.snapshot_host_cli_home_meta(profile.binary)
+                try:
+                    proc = run_cmd(
+                        cmd,
+                        cwd=tmp_dir,
+                        stdin=subprocess.DEVNULL,
+                        stdout=subprocess.PIPE,
+                        stderr=subprocess.PIPE,
+                        text=True,
+                        timeout=30,
+                        check=False,
+                    )
+                finally:
+                    after_host = shadow_sandbox.snapshot_host_cli_home_meta(profile.binary)
+                    host_untouched = shadow_sandbox.host_cli_home_untouched(before_host, after_host)
         except subprocess.TimeoutExpired as exc:
             dur = int((time.monotonic() - started) * 1000)
             if ledger is not None:
@@ -2487,6 +2678,7 @@ def _run_live_smoke(
                 ),
                 sandbox_mode=mode,
                 host_untouched=host_untouched,
+                sandbox_exec_used=sandbox_exec_used if mode == "shadow" else None,
             )
 
         stdout = _proc_stream_text(proc.stdout)
@@ -2494,13 +2686,26 @@ def _run_live_smoke(
         out = _combined_text(proc)
         dur = int((time.monotonic() - started) * 1000)
         assistant_text, parsed_ok = extract_assistant_smoke_text(
-            stdout, stderr, cli=profile.binary,
+            stdout, stderr, cli=profile.binary, prompt=prompt,
         )
-        assistant_norm = _normalize_smoke_text(assistant_text)
         raw_norm = _normalize_smoke_text(out)
-        nonce_in_assistant = nonce in assistant_norm
+        nonce_in_assistant = _assistant_matches_nonce(assistant_text, nonce)
         nonce_in_raw = nonce in raw_norm
-        if proc.returncode == 0 and parsed_ok and nonce_in_assistant and host_untouched:
+        sandbox_supported = bool(shadow_sandbox.is_sandbox_exec_available())
+        sandbox_missing = (
+            mode == "shadow"
+            and not custom_run_cmd
+            and sandbox_supported
+            and not sandbox_exec_used
+        )
+        if (
+            proc.returncode == 0
+            and parsed_ok
+            and nonce_in_assistant
+            and host_untouched
+            and not sandbox_missing
+            and probe_reason not in {"protected_host_cli_home", "host_cli_home_mutated"}
+        ):
             return _annotate_live_smoke_result(
                 CheckResult(
                     id="l2.live_smoke",
@@ -2511,14 +2716,19 @@ def _run_live_smoke(
                 ),
                 sandbox_mode=mode,
                 host_untouched=host_untouched,
+                sandbox_exec_used=sandbox_exec_used if mode == "shadow" else None,
             )
         diag = "live_smoke"
-        if not host_untouched:
-            diag = "host_mutated"
-        elif not parsed_ok:
-            diag = "smoke_parse_error"
+        if not host_untouched or probe_reason == "host_cli_home_mutated":
+            diag = "host_cli_home_mutated"
+        elif probe_reason == "protected_host_cli_home":
+            diag = "protected_host_cli_home"
+        elif sandbox_missing:
+            diag = "sandbox_exec_unused"
         elif nonce_in_raw and not nonce_in_assistant:
             diag = "smoke_echo_only"
+        elif not parsed_ok:
+            diag = "smoke_parse_error"
         elif proc.returncode == 0 and not nonce_in_assistant:
             diag = "smoke_echo_only" if nonce_in_raw else "smoke_parse_error"
         if ledger is not None:
@@ -2542,10 +2752,11 @@ def _run_live_smoke(
                 duration_ms=dur,
                 summary=f"Live smoke failed for {runner_id} (exit={proc.returncode}, {diag})",
                 detail=f"{diag}: {redact_incident_text(out)}",
-                failure_domain=diag if diag in {"smoke_echo_only", "smoke_parse_error"} else "live_smoke",
+                failure_domain=diag if diag in {"smoke_echo_only", "smoke_parse_error", "policy_blocked", "model_not_found"} else "live_smoke",
             ),
             sandbox_mode=mode,
             host_untouched=host_untouched,
+            sandbox_exec_used=sandbox_exec_used if mode == "shadow" else None,
         )
 
 
@@ -2628,6 +2839,7 @@ def run_l2_probes(
                 _find_binary(binary, which_fn, is_custom_which=is_custom_which),
                 required=(binary in require_binaries),
                 run_cmd=run_fn,
+                sandbox_mode=mode,
             ): binary
             for binary in CODING_CLI_BINARIES
         }

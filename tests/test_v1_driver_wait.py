@@ -319,6 +319,44 @@ class V1DriverWaitTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 v1_driver._interactive_runner_command("grok:grok-4.7-build-fast@500k", "go", Path(td), td)
 
+    def test_omp_provider_denial_fails_fast_without_bare_command(self) -> None:
+        policies = (
+            {"deny_providers": ["xai", "openai", "zai-org", "anthropic", "google"]},
+            {"allow_providers": ["no-such-provider"]},
+        )
+        for policy in policies:
+            with self.subTest(policy=sorted(policy)), tempfile.TemporaryDirectory() as td, patch.dict(
+                os.environ, {"HFLOW_HOME": td},
+            ):
+                config = {"model_stack": {"slots": {"omp": policy}}}
+                (Path(td) / "config.json").write_text(json.dumps(config), encoding="utf-8")
+                with self.assertRaises(ValueError) as caught:
+                    v1_driver._interactive_runner_command("omp", "go", Path(td), td)
+                self.assertNotIn("--auto-approve", str(caught.exception))
+                message = str(caught.exception).lower()
+                self.assertTrue(
+                    "disallowed" in message or "no model available" in message,
+                    message,
+                )
+                job = {
+                    "name": "feat",
+                    "runner": "omp",
+                    "worktree": td,
+                    "prompt_file": str(Path(td) / "prompt.md"),
+                }
+                with patch.object(v1_driver, "run_cmd") as run_cmd:
+                    with self.assertRaises(ValueError):
+                        v1_driver.launch_hc_worker(
+                            job, "batch123", Path(td), "go", Path(td) / "ready", "shared",
+                        )
+                    run_cmd.assert_not_called()
+
+    def test_default_omp_command_still_builds_without_provider_policy(self) -> None:
+        with tempfile.TemporaryDirectory() as td, patch.dict(os.environ, {"HFLOW_HOME": td}):
+            cmd = v1_driver._interactive_runner_command("omp", "go", Path(td), td)
+            self.assertEqual(cmd[0], "omp")
+            self.assertIn("--auto-approve", cmd)
+
     def test_unified_cursor_interactive_reasoning_effort_follows_binary_help(self) -> None:
         cases = (
             ("--reasoning-effort <effort>", True),

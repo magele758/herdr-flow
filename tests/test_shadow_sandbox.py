@@ -151,7 +151,70 @@ class ShadowSandboxHostMetaTests(unittest.TestCase):
                 )
             self.assertFalse(result.host_untouched)
             self.assertFalse(result.ok)
-            self.assertEqual(result.reason, "host_mutated")
+            self.assertEqual(result.reason, "host_cli_home_mutated")
+
+    def test_nested_file_rewrite_is_detected(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            fake_home = Path(td) / "host-home"
+            nested = fake_home / ".codex" / "sessions" / "turn.json"
+            nested.parent.mkdir(parents=True)
+            nested.write_text("before", encoding="utf-8")
+            before = shadow_sandbox.snapshot_host_cli_home_meta("codex", real_home=fake_home)
+            self.assertIn("sessions/turn.json", before["entries"])
+            self.assertEqual(before["entries"]["sessions/turn.json"]["size"], len("before"))
+            nested.write_text("after-nested-mutation", encoding="utf-8")
+            after = shadow_sandbox.snapshot_host_cli_home_meta("codex", real_home=fake_home)
+            self.assertNotEqual(before["entries"], after["entries"])
+            self.assertFalse(shadow_sandbox.host_cli_home_untouched(before, after))
+
+            hflow_home = Path(td) / "hflow"
+
+            def mutating_run(cmd, **_kwargs):
+                nested.write_text("probe-mutated-nested", encoding="utf-8")
+                payload = {
+                    "type": "item.completed",
+                    "item": {"type": "agent_message", "text": "HFLOW_SMOKE_abcd1234"},
+                }
+                return _proc(json.dumps(payload) + "\n")
+
+            nested.write_text("before-probe", encoding="utf-8")
+            with mock.patch.object(Path, "home", return_value=fake_home):
+                result = shadow_sandbox.run_shadow_probe(
+                    "codex",
+                    ["codex", "Reply with exactly the token: HFLOW_SMOKE_abcd1234"],
+                    nonce="HFLOW_SMOKE_abcd1234",
+                    use_sandbox_exec=False,
+                    hflow_home=hflow_home,
+                    run_cmd=mutating_run,
+                )
+            self.assertFalse(result.host_untouched)
+            self.assertFalse(result.ok)
+            self.assertEqual(result.reason, "host_cli_home_mutated")
+
+    def test_protected_hflow_home_is_rejected_before_creating_probe_root(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            fake_home = Path(td) / "host-home"
+            protected_home = fake_home / ".codex" / "hflow"
+            protected_home.mkdir(parents=True)
+            ran = {"value": False}
+
+            def fake_run(*_args, **_kwargs):
+                ran["value"] = True
+                return _proc("should-not-run")
+
+            with mock.patch.object(Path, "home", return_value=fake_home):
+                result = shadow_sandbox.run_shadow_probe(
+                    "codex",
+                    ["codex", "--version"],
+                    use_sandbox_exec=False,
+                    hflow_home=protected_home,
+                    run_cmd=fake_run,
+                )
+            self.assertFalse(result.ok)
+            self.assertTrue(result.host_untouched)
+            self.assertEqual(result.reason, "protected_host_cli_home")
+            self.assertFalse(ran["value"])
+            self.assertFalse((protected_home / "sandbox").exists())
 
 
 class ShadowSandboxNonceTests(unittest.TestCase):

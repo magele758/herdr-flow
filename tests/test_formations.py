@@ -12,7 +12,7 @@ import time
 import unittest
 from unittest.mock import patch
 
-from hflow import adapt_hooks, adapt_observer, v1_driver
+from hflow import adapt_hooks, adapt_observer, model_stack, v1_driver
 from hflow.comms import EventComms
 from hflow.contracts import (
     AuditVerdict, CloseoutPolicy, DeliveryPolicy, DeliveryResult, EventEmitter, ExecutionSpec,
@@ -27,7 +27,7 @@ from hflow.resources import ResourceManager
 
 def git(repo, *args):
     return subprocess.run(
-        ["git", "-C", str(repo), *args], check=True, capture_output=True, text=True,
+        ["git", "-C", str(repo), *args], stdin=subprocess.DEVNULL, check=True, capture_output=True, text=True,
     ).stdout.strip()
 
 
@@ -207,6 +207,57 @@ class RoutingTests(unittest.TestCase):
             with self.subTest(phrase=phrase, kwargs=kwargs):
                 routed = resolve_formation(self.spec(phrase, **kwargs))
                 self.assertEqual(routed if isinstance(expected, tuple) else routed[0], expected)
+
+    def test_attempt_telemetry_uses_slot_binding_for_wrapped_executors(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            codex = str(root / "bin" / "my-codex")
+            cursor = str(root / "bin" / "my-cursor")
+            ledger = Ledger(root / "ledger.sqlite3", root / "runs")
+            stack = model_stack.ModelStack(
+                config={
+                    "executors": {"codex": {"bin": codex}, "cursor-agent": {"bin": cursor}},
+                    "model_stack": {"slots": {
+                        "codex-vision": {"cli": "codex", "policy": "track_latest"},
+                        "cursor-review": {"cli": "cursor", "policy": "track_family"},
+                    }},
+                },
+                catalog=model_stack.CatalogSnapshot(clis={
+                    "cursor-agent": model_stack.CliCatalogEntry(binary=cursor, ok=True, unified=True),
+                }),
+                env={"HFLOW_HOME": directory},
+            )
+            orch = FormationOrchestrator(
+                self.spec(formation="solo", repo_path=directory), None, ledger=ledger,
+                resources=ResourceManager(ledger, model_stack_instance=stack),
+            )
+            observer = adapt_observer.InFlightObserver()
+            observer.emit(adapt_observer.ObservationEvent(
+                cli="codex", attempt_id="att-vision", source="jsonl", signal_kind="model_served",
+                provider_reported_model="served-model", scope_id="observed-scope",
+            ))
+            cases = (
+                ("codex-vision", codex, "codex", "track_latest", "codex", "observed-scope", "att-vision"),
+                ("cursor-review", cursor, "cursor-agent", "track_family", "unified", "task-default", "att-review"),
+                ("codex:requested-model", codex, "codex", "explicit", "codex", "task-default", "att-explicit"),
+            )
+            with patch("hflow.adapt_observer.get_global_observer", return_value=observer):
+                for runner, binary, cli, policy, dialect, scope, attempt_id in cases:
+                    with self.subTest(runner=runner):
+                        orch._profiles[runner] = RunnerProfile(runner, "mock", binary, "requested-model", "gpt")
+                        attempt = _Attempt(WorkerTask(
+                            "shard", runner, directory, attempt_id=attempt_id, task_id="task-default",
+                        ))
+                        orch._record_attempt_telemetry(attempt, ok=True)
+                        row = ledger._one(
+                            "SELECT cli, model_id, policy, dialect, scope_id FROM runner_telemetry WHERE runner_id = ?",
+                            (runner,),
+                        )
+                        self.assertIsNotNone(row)
+                        self.assertEqual(tuple(row), (cli, "requested-model", policy, dialect, scope))
+                        self.assertIn(
+                            f"{runner}|{cli}:requested-model", ledger.summarize_runner_telemetry(group_by="slot_model"),
+                        )
 
 
 class FormationTests(unittest.TestCase):
@@ -1892,44 +1943,44 @@ class AdaptHookWiringTests(FormationTests):
         run_calls: list[dict] = []
         task_entered = threading.Event()
         run_entered = threading.Event()
+        release_task = threading.Event()
+        schedule_task = adapt_hooks.schedule_post_task_check
+        schedule_run = adapt_hooks.schedule_post_run_check
+        caller_thread = threading.get_ident()
 
-        def slow_task_runner(*_args, **_kwargs):
-            task_entered.set()
-            time.sleep(2)
+        def slow_task_runner(_cli, *, attempt_id="", **_kwargs):
+            if attempt_id:
+                task_entered.set()
+                release_task.wait(2)
+            else:
+                run_entered.set()
             return {"changed": False, "events": []}
 
-        def sync_task_schedule(cli, *, runner_fn=None, observations=(), **kwargs):
-            task_calls.append({
-                "cli": cli,
-                "observations": list(observations),
-                "runner_fn": runner_fn,
-                **kwargs,
-            })
-            fn = runner_fn or slow_task_runner
-            return fn(cli, observations=observations, **kwargs)
+        def track_task_schedule(cli, **kwargs):
+            task_calls.append({"cli": cli, "thread": threading.get_ident(), **kwargs})
+            return schedule_task(cli, **kwargs)
 
-        def sync_run_schedule(run_id, *, clis=(), runner_fn=None, **kwargs):
-            run_calls.append({"run_id": run_id, "clis": list(clis), **kwargs})
-            run_entered.set()
-            if runner_fn is not None:
-                runner_fn()
-            time.sleep(2)
-            return True
+        def track_run_schedule(run_id, **kwargs):
+            run_calls.append({"run_id": run_id, "thread": threading.get_ident(), **kwargs})
+            return schedule_run(run_id, **kwargs)
 
         with (
             patch("hflow.adapt_hooks.run_post_task_check", slow_task_runner),
-            patch("hflow.adapt_hooks.schedule_post_task_check", sync_task_schedule),
-            patch("hflow.adapt_hooks.schedule_post_run_check", sync_run_schedule),
+            patch("hflow.adapt_hooks.schedule_post_task_check", track_task_schedule),
+            patch("hflow.adapt_hooks.schedule_post_run_check", track_run_schedule),
         ):
-            started = time.perf_counter()
-            orch._complete(attempt)
-            complete_elapsed = time.perf_counter() - started
-            self.assertLess(complete_elapsed, 0.5, f"_complete blocked for {complete_elapsed:.3f}s")
-            self.assertTrue(task_entered.wait(1.0))
-            started = time.perf_counter()
-            finished = orch._finish({"ok": True})
-            finish_elapsed = time.perf_counter() - started
-            self.assertLess(finish_elapsed, 0.5, f"_finish blocked for {finish_elapsed:.3f}s")
+            try:
+                started = time.perf_counter()
+                orch._complete(attempt)
+                complete_elapsed = time.perf_counter() - started
+                self.assertLess(complete_elapsed, 0.5, f"_complete blocked for {complete_elapsed:.3f}s")
+                self.assertTrue(task_entered.wait(1.0))
+                started = time.perf_counter()
+                finished = orch._finish({"ok": True})
+                finish_elapsed = time.perf_counter() - started
+                self.assertLess(finish_elapsed, 0.5, f"_finish blocked for {finish_elapsed:.3f}s")
+            finally:
+                release_task.set()
             self.assertTrue(run_entered.wait(1.0))
         self.assertEqual(finished["status"], "completed")
         self.assertEqual(adapt_observer.get_global_observer().drain(attempt_id=attempt_id), [])
@@ -1938,9 +1989,10 @@ class AdaptHookWiringTests(FormationTests):
         self.assertEqual(task_calls[0]["attempt_id"], attempt_id)
         self.assertEqual(task_calls[0]["run_id"], orch.run_id)
         self.assertEqual(task_calls[0]["observations"][0]["provider_reported_model"], "served-model")
-        self.assertIs(task_calls[0]["runner_fn"], slow_task_runner)
+        self.assertEqual(task_calls[0]["thread"], caller_thread)
         self.assertEqual(run_calls[0]["run_id"], orch.run_id)
         self.assertEqual(run_calls[0]["clis"], ["codex"])
+        self.assertEqual(run_calls[0]["thread"], caller_thread)
         events = self.ledger.list_events(orch.run_id, event_types=["job.finished"])
         self.assertEqual(events[-1].payload.get("requested_model"), "requested-model")
         self.assertEqual(events[-1].payload.get("provider_reported_model"), "served-model")

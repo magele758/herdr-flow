@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+import atexit
 from collections import defaultdict, deque
-from contextlib import closing, contextmanager
+from contextlib import ExitStack, closing, contextmanager
+from dataclasses import dataclass
 from datetime import datetime, timezone
 import fcntl
 import hashlib
@@ -15,6 +17,7 @@ import shutil
 import sqlite3
 import tempfile
 import threading
+import time
 from typing import Any, Callable, Iterator, Mapping, Sequence
 import uuid
 
@@ -24,7 +27,6 @@ from .model_stack import (
     _CLAUDE_ALIAS_ENV_KEYS,
     _CLAUDE_EXTRA_ENV_KEYS,
     _CLAUDE_JSONL_TAIL_BYTES,
-    _atomic_write_json,
     _normalize_str_tuple,
     _parse_context_value,
 )
@@ -42,8 +44,19 @@ _SIGNAL_KINDS = {
     "model_served", "flag_deprecation", "dialect_banner", "retirement_notice",
     "model_missing", "quota_signal", "schema_change",
 }
-_INFLIGHT: set[tuple[str, ...]] = set()
-_INFLIGHT_LOCK = threading.Lock()
+
+
+@dataclass
+class _Check:
+    work: Callable[[], dict[str, Any]]
+    run_id: str = ""
+    scope_id: str = ""
+    handoff_token: str = ""
+    completed: bool = False
+
+
+_INFLIGHT: dict[tuple[str, str], dict[tuple[str, ...], _Check]] = {}
+_INFLIGHT_CHANGED = threading.Condition()
 
 
 def adapt_dir(hflow_home: Path | None = None) -> Path:
@@ -138,6 +151,12 @@ def _source_home(cli: str, env: Mapping[str, str]) -> Path:
     return Path(override).expanduser() if override else home / default
 
 
+def _cache_scope(cli: str, env: Mapping[str, str]) -> str:
+    if cli in _CLI_HOMES:
+        return _digest([cli, os.path.realpath(_source_home(cli, env))])
+    return _digest(cli)
+
+
 def _adapt_location(hflow_home: Path | None, env: Mapping[str, str] | None) -> Path:
     if hflow_home is None and env is not None:
         override = _text(env.get("HFLOW_HOME"))
@@ -188,14 +207,18 @@ def _cursor_entries(payload: Any) -> list[dict[str, Any]]:
     return _catalog_entries(rows)
 
 
-def _claude_tail_models(projects: Path) -> list[str]:
+def _newest_claude_session(projects: Path) -> Path:
     newest = max(
         ((path.stat().st_mtime_ns, path) for path in projects.rglob("*.jsonl") if path.is_file()),
         default=None,
     )
     if newest is None:
         raise ValueError("missing Claude session")
-    with newest[1].open("rb") as stream:
+    return newest[1]
+
+
+def _claude_tail_models(session: Path) -> list[str]:
+    with session.open("rb") as stream:
         size = stream.seek(0, os.SEEK_END)
         start = max(0, size - _CLAUDE_JSONL_TAIL_BYTES)
         if start:
@@ -221,7 +244,7 @@ def _claude_tail_models(projects: Path) -> list[str]:
     return models
 
 
-def _claude_entries(home: Path) -> list[dict[str, Any]]:
+def _claude_entries(home: Path, session: Path) -> list[dict[str, Any]]:
     settings = _read_json(home / "settings.json")
     stats = _read_json(home / "stats-cache.json")
     if any(not isinstance(item, dict) or _is_unconfirmed(item) for item in (settings, stats)):
@@ -241,7 +264,7 @@ def _claude_entries(home: Path) -> list[dict[str, Any]]:
             raise ValueError("invalid daily Claude model stats")
         rows.extend(daily_models)
     rows.extend(exported_models)
-    rows.extend(_claude_tail_models(home / "projects"))
+    rows.extend(_claude_tail_models(session))
     return _catalog_entries([row for row in rows if row is not None and row != ""])
 
 
@@ -259,22 +282,31 @@ def _file_stamp(path: Path) -> tuple[int, int, int, int, int] | None:
     return stat.st_dev, stat.st_ino, stat.st_size, stat.st_mtime_ns, stat.st_ctime_ns
 
 
-def _omp_watermarks(source: Path, directory: Path) -> list[dict[str, Any]]:
-    """Copy the DB and its WAL to keep SQLite sidecar activity inside adapt."""
-    wal = source.with_name(source.name + "-wal")
-    paths = (source, wal)
-    stamps = tuple(_file_stamp(path) for path in paths)
+def _fingerprint_sources(name: str, home: Path) -> tuple[Path, ...]:
+    if name == "omp":
+        source = home / "agent" / "models.db"
+        return source, source.with_name(source.name + "-wal")
+    if name == "claude":
+        return home / "settings.json", home / "stats-cache.json", _newest_claude_session(home / "projects")
+    filename = "cli-config.json" if name == "cursor-agent" else "models_cache.json"
+    return (home / filename,)
+
+
+def _omp_watermarks(
+    paths: tuple[Path, ...],
+    stamps: Sequence[tuple[int, int, int, int, int] | None],
+    directory: Path,
+) -> list[dict[str, Any]]:
+    """Copy the DB and its WAL so SQLite cannot write to the source directory."""
     if stamps[0] is None:
         raise ValueError("missing OMP models DB")
-    _ensure_directory(directory)
-    with tempfile.TemporaryDirectory(dir=directory, prefix=".omp-") as temporary:
+    scratch = directory if directory.is_dir() and not directory.is_symlink() else None
+    with tempfile.TemporaryDirectory(dir=scratch, prefix=".omp-") as temporary:
         root = Path(temporary).absolute()
         for path, stamp in zip(paths, stamps):
             if stamp is not None:
                 shutil.copyfile(path, root / path.name)
-        if stamps != tuple(_file_stamp(path) for path in paths):
-            raise ValueError("OMP models DB changed while being sampled")
-        uri = (root / source.name).as_uri() + "?mode=ro"
+        uri = (root / paths[0].name).as_uri() + "?mode=ro"
         with closing(sqlite3.connect(uri, uri=True)) as conn:
             rows = conn.execute("SELECT provider_id, authoritative, models_hash FROM model_cache").fetchall()
 
@@ -300,43 +332,74 @@ def collect_cli_fingerprint(
     name = canonical_cli_name(cli)
     result: dict[str, Any] = {
         "cli": cli, "status": "snapshot_unconfirmed", "fingerprint": "", "complete": False,
+        "sampled_at_ns": time.monotonic_ns(), "source_mtime_ns": 0,
     }
     if name not in _CLI_HOMES:
         return {**result, "reason": "unsupported_cli"}
 
-    home = _source_home(name, src_env)
-    result["scope_id"] = _digest([name, os.path.realpath(home)])
+    home = Path(os.path.realpath(_source_home(name, src_env)))
+    result["scope_id"] = _digest([name, str(home)])
     try:
+        sources = _fingerprint_sources(name, home)
+        stamps = tuple(_file_stamp(path) for path in sources)
+        result["source_mtime_ns"] = max((stamp[3] for stamp in stamps if stamp is not None), default=0)
         if name == "omp":
-            watermarks = _omp_watermarks(home / "agent" / "models.db", _adapt_location(None, src_env))
-            return {**result, "status": "confirmed", "fingerprint": _digest(watermarks)}
-        if name == "claude":
-            entries = _claude_entries(home)
+            watermarks = _omp_watermarks(sources, stamps, _adapt_location(None, src_env))
+            result["fingerprint"] = _digest(watermarks)
         else:
-            filename = "cli-config.json" if name == "cursor-agent" else "models_cache.json"
-            payload = _read_json(home / filename)
-            if _is_unconfirmed(payload):
-                raise ValueError("unconfirmed models cache")
-            entries = _cursor_entries(payload) if name == "cursor-agent" else _catalog_entries(payload)
+            if name == "claude":
+                entries = _claude_entries(home, sources[-1])
+            else:
+                payload = _read_json(sources[0])
+                if _is_unconfirmed(payload):
+                    raise ValueError("unconfirmed models cache")
+                entries = _cursor_entries(payload) if name == "cursor-agent" else _catalog_entries(payload)
+            result["fingerprint"] = compute_semantic_fingerprint(entries)
+            result["entries"] = _canonical_entries(entries)
+        if sources != _fingerprint_sources(name, home) or stamps != tuple(_file_stamp(path) for path in sources):
+            raise ValueError("source changed while being sampled")
     except (OSError, ValueError, OverflowError, RecursionError, sqlite3.Error):
+        result.pop("entries", None)
+        result["fingerprint"] = ""
         return {**result, "reason": "unavailable_or_unconfirmed_cache"}
 
-    return {
-        **result,
-        "status": "confirmed",
-        "complete": name in {"codex", "grok"},
-        "fingerprint": compute_semantic_fingerprint(entries),
-        "entries": _canonical_entries(entries),
-    }
+    return {**result, "status": "confirmed", "complete": name in {"codex", "grok"}}
 
 
 @contextmanager
-def _locked_adapt(directory: Path) -> Iterator[None]:
-    _ensure_directory(directory)
-    fd = os.open(directory / ".lock", os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW, 0o600)
+def _locked_file(path: Path) -> Iterator[None]:
+    fd = os.open(path, os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW, 0o600)
     with os.fdopen(fd, "a") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
         yield
+
+
+@contextmanager
+def _locked_adapt(directory: Path, *, create: bool = True) -> Iterator[None]:
+    if create:
+        _ensure_directory(directory)
+    elif directory.is_symlink():
+        raise OSError("adapt directory is a symlink")
+    with _locked_file(directory / ".lock"):
+        yield
+
+
+def _write_adapt_json(path: Path, data: Mapping[str, Any]) -> Path:
+    # An atomic replacement must not recreate a directory being cleaned up.
+    with tempfile.NamedTemporaryFile(
+        mode="w", encoding="utf-8", dir=path.parent, prefix=f".{path.name}.", delete=False,
+    ) as stream:
+        temporary = Path(stream.name)
+        try:
+            json.dump(data, stream, ensure_ascii=False, indent=2)
+            stream.write("\n")
+            stream.flush()
+            os.fsync(stream.fileno())
+            stream.close()
+            os.replace(temporary, path)
+        finally:
+            temporary.unlink(missing_ok=True)
+    return path
 
 
 def _redact(value: Any) -> str:
@@ -450,7 +513,7 @@ def _observation_rows(observations: Sequence[Any]) -> Iterator[Mapping[str, Any]
             yield row
             continue
         context = (
-            canonical_cli_name(_text(row.get("cli"))), _text(row.get("slot")),
+            canonical_cli_name(_text(row.get("cli"))), _text(row.get("slot")), _text(row.get("source")),
             _text(row.get("attempt_id")) or _text(row.get("scope_id")) or _text(row.get("run_id")),
         )
         group = routes.get(context)
@@ -471,8 +534,8 @@ def _observation_rows(observations: Sequence[Any]) -> Iterator[Mapping[str, Any]
             yield {**metadata, "provider_reported_model": provider}
 
 
-def _observed_drift(observations: Sequence[Any], seen: set[str], slot: str) -> list[dict[str, Any]]:
-    events: list[dict[str, Any]] = []
+def _observed_drift(observations: Sequence[Any], slot: str) -> dict[str, dict[str, Any]]:
+    events: dict[str, dict[str, Any]] = {}
     for row in _observation_rows(observations):
         kind = _text(row.get("signal_kind"))
         source = _text(row.get("source"))
@@ -493,13 +556,11 @@ def _observed_drift(observations: Sequence[Any], seen: set[str], slot: str) -> l
         signature = _digest([
             kind, source, _text(row.get("slot")) or slot, models, diagnostic, _redact(row.get("normalized_error")),
         ])
-        if signature in seen:
-            continue
-        seen.add(signature)
-        events.append({
-            "kind": kind, "signal_kind": kind, "source": source, "status": "candidate",
+        events[signature] = {
+            "kind": kind, "signal_kind": kind, "source": source,
+            "status": "ephemeral_clue" if source == "screen" else "candidate",
             **{key: value for key, value in fields.items() if value},
-        })
+        }
     return events
 
 
@@ -532,6 +593,29 @@ def _append_events(path: Path, events: Sequence[Mapping[str, Any]], *, recover: 
         os.fsync(stream.fileno())
 
 
+def _stale_snapshot(snapshot: Mapping[str, Any], previous: Mapping[str, Any]) -> bool:
+    # Source versions also order samples taken across different processes.
+    old_source, new_source = previous.get("source_mtime_ns"), snapshot.get("source_mtime_ns")
+    if type(old_source) is int and type(new_source) is int and old_source and new_source and old_source != new_source:
+        return old_source > new_source
+    old_sample, new_sample = previous.get("sampled_at_ns"), snapshot.get("sampled_at_ns")
+    return type(old_sample) is int and type(new_sample) is int and old_sample > new_sample
+
+
+def _clear_handoff(directory: Path, scope: str, token: str) -> None:
+    if not token:
+        return
+    path = directory / "pending.json"
+    with _locked_file(directory / ".pending.lock"):
+        pending = _load_object(path)
+        if _object(pending.get(scope)).get("token") == token:
+            pending.pop(scope)
+            if pending:
+                _write_adapt_json(path, pending)
+            else:
+                path.unlink(missing_ok=True)
+
+
 def run_post_task_check(
     cli: str,
     *,
@@ -547,18 +631,28 @@ def run_post_task_check(
     path = directory / "fingerprints.json"
     events_path = directory / "events.jsonl"
 
-    snapshot = collect_cli_fingerprint(cli, env=src_env)
-    scope = _text(snapshot.get("scope_id")) or _digest(canonical_cli_name(cli))
-    confirmed = snapshot.get("status") == "confirmed" and bool(snapshot.get("fingerprint"))
-    result = {
-        "cli": cli, "slot": slot, "attempt_id": attempt_id, "run_id": run_id, "scope_id": scope,
-        "status": snapshot["status"], "fingerprint": snapshot["fingerprint"], "changed": False, "events": [],
-    }
-    # Skip creating adapt/ or lock files when there is nothing confirmed or observed to persist.
-    if not confirmed and not observations and not path.is_file():
-        return result
+    observations_by_signature = _observed_drift(observations, slot)
+    strong = {key: row for key, row in observations_by_signature.items() if row["status"] != "ephemeral_clue"}
+    ephemeral = [row for row in observations_by_signature.values() if row["status"] == "ephemeral_clue"]
+    with ExitStack() as lock:
+        existing = directory.is_dir()
+        if existing:
+            lock.enter_context(_locked_adapt(directory, create=False))
+        snapshot = collect_cli_fingerprint(cli, env=src_env)
+        scope = _text(snapshot.get("scope_id")) or _digest(canonical_cli_name(cli))
+        confirmed = snapshot.get("status") == "confirmed" and bool(snapshot.get("fingerprint"))
+        result = {
+            "cli": cli, "slot": slot, "attempt_id": attempt_id, "run_id": run_id, "scope_id": scope,
+            "status": snapshot["status"], "fingerprint": snapshot["fingerprint"], "changed": False, "events": [],
+            "stale_skipped": False, "ephemeral_clues": ephemeral,
+        }
+        if not confirmed and not strong and not path.is_file():
+            return result
+        if not existing:
+            lock.enter_context(_locked_adapt(directory))
+        handoff = _object(_load_object(directory / "pending.json").get(scope))
+        resumed_run_id = _redact(handoff.get("run_id")) if handoff else ""
 
-    with _locked_adapt(directory):
         store = _load_object(path)
         # Replay a durable event batch if a prior check stopped between the two files.
         if isinstance(store.get("outbox"), list):
@@ -568,7 +662,7 @@ def run_post_task_check(
                  if isinstance(event, dict) and isinstance(event.get("event_id"), str)],
                 recover=True,
             )
-            _atomic_write_json(path, store)
+            _write_adapt_json(path, store)
 
         snapshots = dict(_object(store.get("snapshots")))
         pending = dict(_object(store.get("pending_removals")))
@@ -576,53 +670,127 @@ def run_post_task_check(
         previous = _object(snapshots.get(scope))
         previous_clues = seen.get(scope)
         clues = {item for item in previous_clues if isinstance(item, str)} if isinstance(previous_clues, list) else set()
-        events = _observed_drift(observations, clues, slot)
+        events = [row for key, row in strong.items() if key not in clues]
         if events:
-            seen[scope] = sorted(clues)
-        if confirmed:
+            seen[scope] = sorted(clues | strong.keys())
+        stale = confirmed and _stale_snapshot(snapshot, previous)
+        result["stale_skipped"] = stale
+        model_events: list[dict[str, Any]] = []
+        if confirmed and not stale:
+            if not run_id:
+                result["run_id"] = resumed_run_id
             current, missing, model_events = _snapshot_changes(snapshot, previous, _object(pending.get(scope)))
+            current.update({key: snapshot[key] for key in ("sampled_at_ns", "source_mtime_ns") if key in snapshot})
             snapshots[scope] = current
             if missing:
                 pending[scope] = missing
             else:
                 pending.pop(scope, None)
-            events = model_events + events
             result["changed"] = current["fingerprint"] != previous.get("fingerprint") or bool(model_events)
         common = {
-            "cli": _redact(canonical_cli_name(cli)), "slot": _redact(slot), "run_id": _redact(run_id),
+            "cli": _redact(canonical_cli_name(cli)), "slot": _redact(slot), "run_id": _redact(result["run_id"]),
             "attempt_id": _redact(attempt_id), "scope_id": scope, "created_at": utc_now_iso(),
         }
-        result["events"] = [{**common, **event, "event_id": uuid.uuid4().hex} for event in events]
+        model_context = {**common, "run_id": resumed_run_id, "slot": "", "attempt_id": ""} if resumed_run_id else common
+        result["events"] = [
+            {**model_context, **event, "event_id": uuid.uuid4().hex} for event in model_events
+        ] + [{**common, **event, "event_id": uuid.uuid4().hex} for event in events]
 
         state = {"snapshots": snapshots, "pending_removals": pending, "observations": seen}
-        if events:
-            _atomic_write_json(path, {**state, "outbox": result["events"]})
+        if result["events"]:
+            _write_adapt_json(path, {**state, "outbox": result["events"]})
             _append_events(events_path, result["events"], recover=False)
-        if events or (confirmed and state != store):
-            _atomic_write_json(path, state)
+        if result["events"] or (confirmed and not stale and state != store):
+            _write_adapt_json(path, state)
+        if confirmed and not stale:
+            _clear_handoff(directory, scope, _text(handoff.get("token")))
     return result
 
 
-def _schedule(scope: tuple[str, ...], work: Callable[[], None]) -> bool:
-    with _INFLIGHT_LOCK:
-        if scope in _INFLIGHT:
-            return False
-        _INFLIGHT.add(scope)
-
-    def run() -> None:
+def _run_scheduled_checks(key: tuple[str, str]) -> None:
+    while True:
+        with _INFLIGHT_CHANGED:
+            queue = _INFLIGHT[key]
+            job_id = next(iter(queue))
+            check = queue[job_id]
         try:
-            work()
-        finally:
-            with _INFLIGHT_LOCK:
-                _INFLIGHT.discard(scope)
+            outcome = _object(check.work())
+        except Exception:
+            # A background diagnostic must never interrupt task or run completion.
+            outcome = {}
 
-    try:
-        threading.Thread(target=run, name="hflow-adapt", daemon=True).start()
-    except RuntimeError:
-        with _INFLIGHT_LOCK:
-            _INFLIGHT.discard(scope)
-        return False
-    return True
+        with _INFLIGHT_CHANGED:
+            check.completed = (
+                outcome.get("status") == "confirmed"
+                and outcome.get("scope_id") == check.scope_id
+                and not outcome.get("stale_skipped")
+            )
+            queue.pop(job_id)
+            last = not queue
+            if last:
+                _INFLIGHT.pop(key)
+            token = check.handoff_token
+            _INFLIGHT_CHANGED.notify_all()
+        if token and check.completed:
+            try:
+                _clear_handoff(Path(key[0]), check.scope_id, token)
+            except OSError:
+                pass
+        if last:
+            return
+
+
+def _schedule(key: tuple[str, str], job_id: tuple[str, ...], check: _Check) -> bool:
+    with _INFLIGHT_CHANGED:
+        queue = _INFLIGHT.get(key)
+        if queue is not None:
+            if job_id in queue:
+                return False
+            queue[job_id] = check
+            return True
+
+        _INFLIGHT[key] = {job_id: check}
+        try:
+            threading.Thread(target=_run_scheduled_checks, args=(key,), name="hflow-adapt", daemon=True).start()
+        except RuntimeError:
+            _INFLIGHT.pop(key)
+            return False
+        return True
+
+
+def flush_pending_checks(timeout_secs: float = 0.25) -> None:
+    """Wait briefly for checks and hand off unfinished run checks to the next sample."""
+    deadline = time.monotonic() + max(0.0, timeout_secs)
+    by_directory: dict[str, dict[str, tuple[str, _Check]]] = defaultdict(dict)
+    with _INFLIGHT_CHANGED:
+        while _INFLIGHT and (remaining := deadline - time.monotonic()) > 0:
+            _INFLIGHT_CHANGED.wait(remaining)
+        for (location, cli), queue in _INFLIGHT.items():
+            for check in queue.values():
+                if check.run_id:
+                    check.handoff_token = check.handoff_token or uuid.uuid4().hex
+                    by_directory[location][check.scope_id] = (cli, check)
+
+    for location, checks in by_directory.items():
+        directory = Path(location)
+        if directory.is_symlink() or not directory.is_dir():
+            continue
+        rows = {
+            scope: {"cli": cli, "run_id": _redact(check.run_id), "token": check.handoff_token}
+            for scope, (cli, check) in checks.items()
+        }
+        try:
+            # The sampler can be holding .lock when a process times out.
+            with _locked_file(directory / ".pending.lock"):
+                unfinished = {scope: row for scope, row in rows.items() if not checks[scope][1].completed}
+                if unfinished:
+                    path = directory / "pending.json"
+                    _write_adapt_json(path, {**_load_object(path), **unfinished})
+        except OSError:
+            pass
+
+
+atexit.register(flush_pending_checks)
 
 
 def schedule_post_task_check(
@@ -636,11 +804,13 @@ def schedule_post_task_check(
     env: Mapping[str, str] | None = None,
     runner_fn: Callable[..., dict[str, Any]] | None = None,
 ) -> bool:
-    """Queue one check per observation scope, attempt, or run/CLI/slot fallback."""
+    """Queue a deduplicated task check on the adapt directory's CLI worker."""
     runner = runner_fn or run_post_task_check
     captured = tuple(observations)
     captured_env = dict(os.environ if env is None else env)
-    resolved_home = _adapt_location(hflow_home, captured_env).parent
+    location = os.path.abspath(_adapt_location(hflow_home, captured_env))
+    resolved_home = Path(location).parent
+    name = canonical_cli_name(cli)
     scopes = {
         value for observation in captured
         if (value := _text(
@@ -648,23 +818,18 @@ def schedule_post_task_check(
             else getattr(observation, "scope_id", "")
         ))
     }
-    scope = (os.path.abspath(resolved_home / "adapt"), "task")
     if len(scopes) == 1:
-        scope += (scopes.pop(),)
+        job_id = ("task", "scope", scopes.pop())
     elif attempt_id:
-        scope += (attempt_id,)
+        job_id = ("task", "attempt", attempt_id)
     else:
-        scope += (run_id, canonical_cli_name(cli), slot)
+        job_id = ("task", "slot", run_id, slot, _cache_scope(name, captured_env))
 
-    def work() -> None:
-        try:
-            runner(cli, slot=slot, attempt_id=attempt_id, run_id=run_id, observations=captured,
-                   hflow_home=resolved_home, env=captured_env)
-        except Exception:
-            # A background diagnostic must never interrupt task completion.
-            pass
+    def work() -> dict[str, Any]:
+        return runner(cli, slot=slot, attempt_id=attempt_id, run_id=run_id, observations=captured,
+                      hflow_home=resolved_home, env=captured_env)
 
-    return _schedule(scope, work)
+    return _schedule((location, name), job_id, _Check(work))
 
 
 def schedule_post_run_check(
@@ -680,19 +845,20 @@ def schedule_post_run_check(
     if not targets:
         return False
     captured_env = dict(os.environ if env is None else env)
-    resolved_home = _adapt_location(hflow_home, captured_env).parent
-    scope = (os.path.abspath(resolved_home / "adapt"), "run", run_id)
+    location = os.path.abspath(_adapt_location(hflow_home, captured_env))
+    resolved_home = Path(location).parent
     runner = runner_fn or run_post_task_check
 
-    def work() -> None:
-        for cli in targets:
-            try:
-                runner(cli, run_id=run_id, hflow_home=resolved_home, env=captured_env)
-            except Exception:
-                # Keep sampling the run's other executors if one cache fails.
-                continue
+    def work(cli: str) -> dict[str, Any]:
+        return runner(cli, run_id=run_id, hflow_home=resolved_home, env=captured_env)
 
-    return _schedule(scope, work)
+    queued = False
+    for cli in targets:
+        scope = _cache_scope(cli, captured_env)
+        check = _Check(lambda cli=cli: work(cli), run_id=run_id, scope_id=scope)
+        if _schedule((location, cli), ("run", run_id, scope), check):
+            queued = True
+    return queued
 
 
 def load_executor_caps(hflow_home: Path | None = None) -> dict[str, Any]:
@@ -702,7 +868,7 @@ def load_executor_caps(hflow_home: Path | None = None) -> dict[str, Any]:
 def save_executor_caps(caps: Mapping[str, Any], hflow_home: Path | None = None) -> Path:
     directory = adapt_dir(hflow_home)
     with _locked_adapt(directory):
-        return _atomic_write_json(directory / "caps.json", dict(caps))
+        return _write_adapt_json(directory / "caps.json", dict(caps))
 
 
 def list_adapt_events(

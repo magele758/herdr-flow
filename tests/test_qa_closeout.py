@@ -67,6 +67,31 @@ class QaLoopTests(unittest.TestCase):
         self.assertEqual(runner_family("claude:openrouter/anthropic/claude-sonnet", stack=self.stack), "claude")
         self.assertEqual(runner_family("omp:gateway-a/glm-5.3", config=self.config), "glm")
 
+    def test_explicit_proxy_alias_uses_catalog_family_and_blocks_same_family_audit(self):
+        for family, primary in (("openai", "codex"), ("glm", "cursor-glm")):
+            with self.subTest(family=family, primary=primary):
+                sonnet = parse_model_attributes("claude", "sonnet", family=family)
+                catalog = CatalogSnapshot(clis={
+                    "claude": CliCatalogEntry(
+                        binary="claude", ok=True, default_model="sonnet", models=[sonnet],
+                    ),
+                })
+                stack = ModelStack(config={}, env={}, catalog=catalog)
+                self.assertEqual(runner_family("claude:sonnet", stack=stack), family)
+                self.assertEqual(runner_family("codex", stack=stack), "openai")
+                self.audit.available_runners = ["claude:sonnet"]
+                self.audit.reset_mock()
+                result = run_qa_loop(
+                    self.spec, work_dir="/feature", primary_runner=primary,
+                    run_verify_fn=self.verify, run_audit_fn=self.audit, run_fix_fn=self.fix,
+                    emitter=self.emitter, stack=stack,
+                )
+                self.audit.assert_not_called()
+                verdict = result["last_verdict"]
+                self.assertEqual(verdict["decision"], "inconclusive")
+                self.assertIn("different model family", verdict["summary"])
+                self.assertNotEqual(verdict.get("auditor_runner"), "claude:sonnet")
+
     def test_falls_back_when_resolver_cannot_identify_family(self):
         for resolve in (
             Mock(side_effect=KeyError("claude")),

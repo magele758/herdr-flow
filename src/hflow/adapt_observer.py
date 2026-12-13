@@ -34,11 +34,12 @@ _DEPRECATED_WARNING = re.compile(
     r"^(?:(?:warning|warn)\s*:\s*.*\bdeprecated\b|deprecated\b)",
     re.IGNORECASE,
 )
+_LEGACY_CONFIG_WARNING = re.compile(
+    r"^deprecated\.\s+override a legacy configuration key\b",
+    re.IGNORECASE,
+)
 _DIALECT_BANNER = re.compile(
-    r"^(?:(?:welcome\s+to|now\s+(?:powered\s+by|running)|migrat(?:e|ed|ing)\s+to)\s+)?"
-    r"grok\s+build\b"
-    r"|^(?:cursor(?:\s+agent)?|grok\s+cli)\b.{0,70}?"
-    r"(?:\b(?:now|renamed|migrated|switched)\b|→|->).{0,30}?\bgrok\s+build\b",
+    r"^tip:\s*cursor cli is now grok build\b",
     re.IGNORECASE,
 )
 _RETIREMENT = re.compile(
@@ -48,7 +49,8 @@ _RETIREMENT = re.compile(
     re.IGNORECASE,
 )
 _CLAP_ERROR = re.compile(
-    r"^(?:error\s*:\s*)?(?:unexpected\s+argument\b|invalid\s+value\s+.+?\s+for\s+[-'\x22`])",
+    r"^error:\s*(?:unexpected argument ['\x22`].+?['\x22`] found\b"
+    r"|invalid value ['\x22`].*?['\x22`] for (?:['\x22`].+?['\x22`]|-\S+))",
     re.IGNORECASE,
 )
 _MODEL_MISSING = re.compile(
@@ -92,7 +94,7 @@ _ERROR_FIELDS = (
     "error_code", "message", "reason", "detail",
 )
 _SCREEN_DIAGNOSTIC = re.compile(
-    rf"^(?:(?:warning|warn|notice|error|deprecated|model|the model|this model|retired|retiring)\b|{_FLAG})",
+    r"^(?:warning|warn|notice|error):\s*",
     re.IGNORECASE,
 )
 
@@ -245,6 +247,11 @@ def _text_signals(text: str, source: str) -> Iterator[dict[str, str]]:
             yield {"signal_kind": "dialect_banner", "detail": "Grok Build"}
         if _CLAP_ERROR.search(line):
             yield {"signal_kind": "schema_change", "detail": _detail(line), "normalized_error": "schema_change"}
+        if _LEGACY_CONFIG_WARNING.search(line):
+            yield {"signal_kind": "flag_deprecation", "detail": _detail(line)}
+            continue
+        # Screen captures also contain assistant prose. Require a diagnostic prefix
+        # before inspecting their general warning and retirement text.
         if source == "screen" and not _SCREEN_DIAGNOSTIC.match(line):
             continue
         if _DEPRECATED_FLAG.search(line):

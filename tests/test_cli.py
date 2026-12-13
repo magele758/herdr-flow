@@ -649,6 +649,60 @@ class CliTests(unittest.TestCase):
             self.assertTrue(diag["catalog_present"])
             self.assertTrue(diag["heterogeneous_race_ready"])
 
+    def test_models_cli_pin_and_unpin_restore_explicit_track_latest(self):
+        hflow_home = self.root / "hflow-home"
+        older = "claude-opus-5-5-high"
+        latest = "claude-opus-5-6-high"
+        catalog = model_stack.CatalogSnapshot(clis={
+            "cursor-agent": model_stack.CliCatalogEntry(
+                binary="cursor-agent", ok=True,
+                models=[model_stack.parse_model_attributes("cursor-agent", mid) for mid in (older, latest)],
+            ),
+        })
+
+        def show_cursor_high():
+            shown = self.invoke("models", "show", "--cli", "cursor-agent", "--tier", "high")
+            return next(slot for slot in shown["slots"] if slot["slot"] == "cursor-high")
+
+        with patch.dict(os.environ, {"HFLOW_HOME": str(hflow_home)}):
+            model_stack.save_catalog(catalog)
+            self.invoke("config", "set-slot", "cursor-high", "--mode", "track_latest", "--fallback", older)
+            tracked = show_cursor_high()
+            self.assertEqual((tracked["model_id"], tracked["policy"], tracked["source"]),
+                             (latest, "track_latest", "catalog"))
+
+            self.invoke("models", "pin", "cursor-high", older)
+            pinned = show_cursor_high()
+            self.assertEqual((pinned["model_id"], pinned["policy"], pinned["source"], pinned["pinned"]),
+                             (older, "pin", "pin", True))
+            saved = json.loads((hflow_home / "config.json").read_text(encoding="utf-8"))
+            self.assertEqual(saved["model_stack"]["slots"]["cursor-high"]["binding"]["policy"], "pin")
+
+            self.assertTrue(self.invoke("models", "unpin", "cursor-high")["was_pinned"])
+            restored = show_cursor_high()
+            self.assertEqual((restored["model_id"], restored["policy"], restored["source"], restored["pinned"]),
+                             (latest, "track_latest", "catalog", False))
+
+    def test_models_cli_resolves_and_pins_grok_from_catalog_context(self):
+        hflow_home = self.root / "hflow-home"
+        models, default = model_stack.parse_grok_models(
+            "Default model: grok-5\n"
+            "grok-4.8 - Grok 4.8 (500K context)\n"
+            "grok-5 - Grok 5 (1M context)\n"
+            "grok-5-fast - Grok 5 Fast (1M context)\n"
+        )
+        catalog = model_stack.CatalogSnapshot(clis={
+            "grok": model_stack.CliCatalogEntry(binary="grok", ok=True, models=models, default_model=default),
+        })
+        with patch.dict(os.environ, {"HFLOW_HOME": str(hflow_home)}):
+            model_stack.save_catalog(catalog)
+            shown = self.invoke("models", "show", "--cli", "grok")["slots"][0]
+            self.assertEqual((shown["model_id"], shown["source"]), ("grok-5", "catalog"))
+
+            self.invoke("models", "pin", "grok", "grok-4.8")
+            pinned = self.invoke("models", "show", "--cli", "grok")["slots"][0]
+            self.assertEqual((pinned["model_id"], pinned["source"]), ("grok-4.8", "pin"))
+
     def test_selftest_evolve_and_doctor_cli_wiring(self):
         hflow_home = self.root / "hflow-home-st"
         with patch.dict(os.environ, {"HFLOW_HOME": str(hflow_home)}):

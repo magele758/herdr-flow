@@ -92,6 +92,24 @@ class RunnerProfilesAndCommandsTests(ResourceTestCase):
         self.assertEqual({p.id: p.model_family for p in profiles}, cases)
         self.assertNotIn(blocked, {p.id for p in profiles})
 
+    def test_explicit_claude_alias_keeps_catalog_proxy_family(self):
+        from hflow.model_stack import CatalogSnapshot, CliCatalogEntry, ModelStack, parse_model_attributes
+
+        for family in ("openai", "glm"):
+            with self.subTest(family=family):
+                sonnet = parse_model_attributes("claude", "sonnet", family=family)
+                catalog = CatalogSnapshot(clis={
+                    "claude": CliCatalogEntry(
+                        binary="claude", ok=True, default_model="sonnet", models=[sonnet],
+                    ),
+                })
+                stack = ModelStack(config={}, env={}, catalog=catalog)
+                resources = ResourceManager(self.ledger, model_stack_instance=stack)
+                profile = resources._profile("claude:sonnet")
+                self.assertIsNotNone(profile)
+                self.assertEqual(profile.model_id, "sonnet")
+                self.assertEqual(profile.model_family, family)
+
     def test_agy_uses_own_cli_and_model_override(self):
         prompt = "Summarize this source"
         self.assertEqual(
@@ -1157,4 +1175,43 @@ class ManifestResourceWiringTests(ResourceTestCase):
         self.assertIn("long-context", health.reason)
         self.assertIn("cross-channel", health.reason)
         self.assertNotIn("4.7@500k", health.reason)
+
+    def test_launch_layer_allows_catalog_verified_bare_grok_long_context(self) -> None:
+        from hflow import model_stack, v1_driver
+
+        catalog = model_stack.CatalogSnapshot(
+            clis={
+                "grok": model_stack.CliCatalogEntry(
+                    binary="/usr/local/bin/grok",
+                    ok=True,
+                    models=[
+                        model_stack.DiscoveredModel(
+                            cli="grok",
+                            model_id="grok-5",
+                            family="grok",
+                            context_tokens=1_000_000,
+                            source="grok-cli",
+                        ),
+                        model_stack.DiscoveredModel(
+                            cli="grok",
+                            model_id="grok-5-fast",
+                            family="grok",
+                            context_tokens=1_000_000,
+                            source="grok-cli",
+                        ),
+                    ],
+                ),
+            },
+        )
+        model_stack.save_catalog(catalog)
+        stack = model_stack.ModelStack()
+        self.assertEqual(v1_driver.runner_model_block_reason(stack, "grok", "grok-5"), "")
+        self.assertTrue(v1_driver.runner_model_block_reason(stack, "grok", "grok-5-fast"))
+        self.assertTrue(v1_driver.runner_model_block_reason(stack, "grok", "grok-9"))
+        profile = self.resources._profile("grok")
+        self.assertIsNotNone(profile)
+        self.assertEqual(profile.model_id, "grok-5")
+        explicit_profile = self.resources._profile("grok:grok-5")
+        self.assertIsNotNone(explicit_profile)
+        self.assertEqual(explicit_profile.model_id, "grok-5")
 

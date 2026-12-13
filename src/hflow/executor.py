@@ -558,12 +558,13 @@ class HerdrFleetWorkerExecutor:
         def _feed_lines(blob: str, plain_source: str) -> None:
             if not isinstance(blob, str) or not blob.strip():
                 return
+            allow_jsonl = plain_source != "screen"
             plain: list[str] = []
             for line in blob.splitlines():
                 stripped = line.strip()
                 if not stripped:
                     continue
-                if stripped.startswith("{") and stripped.endswith("}"):
+                if allow_jsonl and stripped.startswith("{") and stripped.endswith("}"):
                     try:
                         observer.observe_jsonl_line(stripped, **ctx)
                     except Exception:

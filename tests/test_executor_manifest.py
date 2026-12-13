@@ -196,6 +196,41 @@ class ExecutorManifestTests(unittest.TestCase):
             "cli": "custom", "argv": {"headless": ["--disable-updates", "model-update-preview"]},
         }), [])
 
+    def test_version_and_help_argv_allow_only_safe_readonly_probe_tokens(self) -> None:
+        allowed = (
+            ["--version"],
+            ["-V"],
+            ["-v"],
+            ["version"],
+            ["--help"],
+            ["-h"],
+            ["help"],
+            ["exec", "--help"],
+            ["models"],
+        )
+        for argv in allowed:
+            with self.subTest(argv=argv):
+                self.assertEqual(
+                    executor_manifest.validate_manifest_dict({"cli": "custom", "version_argv": argv}),
+                    [],
+                )
+                self.assertEqual(
+                    executor_manifest.validate_manifest_dict({"cli": "custom", "help_argv": argv}),
+                    [],
+                )
+        forbidden = (
+            ["rm", "-rf", "/tmp/x"],
+            ["config", "set", "foo"],
+            ["--write"],
+            ["install"],
+            ["login"],
+            ["--output", "host.json"],
+        )
+        for argv in forbidden:
+            with self.subTest(argv=argv):
+                self.assert_invalid({"cli": "custom", "version_argv": argv}, "version_argv")
+                self.assert_invalid({"cli": "custom", "help_argv": argv}, "help_argv")
+
     def test_writable_roots_reject_host_directories_absolute_paths_and_escape(self) -> None:
         host_dirs = (".codex", ".grok", ".cursor", ".claude", ".gemini", ".omp")
         roots = [f"{prefix}/{name}/cache" for prefix in ("$HOME", "shadow") for name in host_dirs] + [

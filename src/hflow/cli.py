@@ -2553,11 +2553,11 @@ def cmd_models(args: argparse.Namespace) -> int:
 
     if action == "unpin":
         res = model_stack.unpin_slot(args.slot)
-        human = (
-            f"Unpinned {res['slot']} (was {res['removed']})"
-            if res.get("was_pinned")
-            else f"Slot {res['slot']} was not pinned"
-        )
+        human = f"Slot {res['slot']} was not pinned"
+        if res["was_pinned"]:
+            human = f"Unpinned {res['slot']}"
+            if res["removed"] is not None:
+                human += f" (was {res['removed']})"
         _output(args, res, human)
         return EXIT_OK
 

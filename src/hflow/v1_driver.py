@@ -1044,7 +1044,8 @@ def runner_model_block_reason(stack, cli: str, model: str) -> str:
     Grok CLI rejection stays on the mainline lock. ``model_stack`` still names one
     fallback id; callers in this module do not surface that sentence.
     """
-    if cli == "grok" and model_stack.is_disallowed_grok_model(model or ""):
+    grok_disallowed = getattr(stack, "is_disallowed_grok_model", model_stack.is_disallowed_grok_model)
+    if cli == "grok" and grok_disallowed(model or ""):
         return _grok_lock_message(model)
     reason = stack.disabled_model_reason(cli, model)
     return reason or ""
@@ -1057,7 +1058,8 @@ def _grok_slot_block_reason(stack: "model_stack.ModelStack", slot: str, cli: str
     if rule is not None and rule.slot != "grok":
         if rule.family not in ("", "unknown", "grok"):
             return f"{_GROK_MAINLINE_LOCK}; slot '{slot}' targets family '{rule.family}'"
-        if rule.fallback_model and model_stack.is_disallowed_grok_model(rule.fallback_model):
+        grok_disallowed = getattr(stack, "is_disallowed_grok_model", model_stack.is_disallowed_grok_model)
+        if rule.fallback_model and grok_disallowed(rule.fallback_model):
             return _grok_lock_message(rule.fallback_model)
     try:
         resolved = stack.resolve_slot(slot).model_id
@@ -1093,8 +1095,11 @@ def normalize_runner(raw: str) -> str:
         if cli == "grok" and (grok_reason := _grok_slot_block_reason(stack, name, cli)):
             die(grok_reason)
         if name == "omp-glm" and cli == "omp":
-            resolved = stack.resolve_slot(name)
-            return f"omp:{resolved.model_id}" if resolved.model_id else name
+            try:
+                model_id = resolve_runner_model(stack, name)
+            except ValueError as exc:
+                die(str(exc))
+            return f"omp:{model_id}" if model_id else name
         return name
     if cli == "cursor-agent":
         if model_stack.is_banned_cursor_model(model):
@@ -1752,6 +1757,36 @@ def _ensure_claude_workspace_trusted(path_str: str) -> None:
                     pass
 
 
+def resolve_runner_model(stack, runner: str, *, unified_cursor: bool | None = None) -> str:
+    """Resolve ``runner`` and refuse a slot whose source is ``unavailable``.
+
+    An empty ``model_id`` on that source must not fall through to a bare CLI
+    invocation. OMP would otherwise start the provider-policy-denied default.
+    """
+    raw = (runner or "").strip()
+    prefix, explicit, explicit_model = raw.partition(":")
+    target = raw if explicit else model_stack.canonical_slot(prefix or raw)
+    resolved = stack.resolve_slot(target, unified_cursor=unified_cursor)
+    if getattr(resolved, "source", "") == "unavailable":
+        warning = str(getattr(resolved, "warning", "") or "").strip()
+        raise ValueError(warning or f"No model available for '{raw}'")
+    if explicit:
+        return explicit_model.strip()
+    return str(resolved.model_id or "")
+
+
+def _reject_unavailable_runner(runner: str) -> None:
+    """Fail before spawn when a non-explicit OMP slot is policy-unavailable."""
+    raw = (runner or "").strip()
+    if not raw or raw == "mock" or ":" in raw:
+        return
+    stack = model_stack.ModelStack()
+    executor = stack.runner_executor(raw)
+    if executor is None or executor[0] != "omp":
+        return
+    resolve_runner_model(stack, raw)
+
+
 def _interactive_runner_command(runner: str, prompt: str, batch_dir: Path, work_dir: str) -> list[str]:
     stack = model_stack.ModelStack()
     executor = stack.runner_executor(runner)
@@ -1767,10 +1802,15 @@ def _interactive_runner_command(runner: str, prompt: str, batch_dir: Path, work_
     unified = cli == "cursor-agent" and cursor_agent_is_unified(binary)
     if not explicit:
         pinned = bool(slot_pin_model(stack, slot))
-        if rule is not None and (
+        governed = rule is not None and (
             rule != model_stack.DEFAULT_SLOT_RULES.get(slot) or slot == "omp-glm" or pinned
-        ):
-            model = stack.resolve_slot(slot, unified_cursor=unified if cli == "cursor-agent" else None).model_id
+        )
+        if governed or cli == "omp":
+            resolved_model = resolve_runner_model(
+                stack, slot, unified_cursor=unified if cli == "cursor-agent" else None,
+            )
+            if governed:
+                model = resolved_model
         elif cli == "cursor-agent":
             model = resolve_cursor_model(slot, unified=unified)
         elif cli == "agy":
@@ -1873,6 +1913,7 @@ def launch_hc_worker(
             mock_py.write_text(MOCK_WORKER_SOURCE, encoding="utf-8")
         runner_cmd = [sys.executable, "-u", str(mock_py), job_info["prompt_file"], str(ready_file)]
     else:
+        _reject_unavailable_runner(runner)
         runner_cmd = _interactive_runner_command(runner, combined_prompt, batch_dir, wt_dir)
 
     cmd = [

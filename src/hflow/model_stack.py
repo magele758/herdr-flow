@@ -864,7 +864,7 @@ DEFAULT_SLOT_RULES: dict[str, SlotRule] = {
         tier="mid",
         family="grok",
         quota_bucket="xai-grok",
-        include_patterns=("grok*",),
+        # Candidate validation checks the family and context even for IDs without a window suffix.
         exclude_patterns=("*fast*", "*auto*", "*composer*", "*/cursor/*", "cursor/*", "*/group/*", "group/*"),
         effort_preference=(GROK_CLI_DEFAULT_EFFORT, "high", "medium", "low"),
         fast_preference="avoid",
@@ -1115,16 +1115,15 @@ def is_banned_cursor_model(model_id: str) -> bool:
     return False
 
 
-def is_disallowed_grok_model(model_id: str) -> bool:
-    """Return True unless `model_id` satisfies Grok CLI policy: grok family, >=500k long context, no fast/auto/composer, no cursor/group provider."""
+def is_disallowed_grok_model(model_id: str, *, context_tokens: int | None = None) -> bool:
+    """Check Grok CLI policy using the ID and any context window reported by the catalog."""
     cleaned = strip_ansi_and_invisibles(model_id or "").strip().lower()
     if not cleaned:
         return True
     if is_banned_cursor_model(cleaned):
         return True
     provider, leaf, ctx_from_at, overrides = _split_model_parts(cleaned)
-    provider_parts = {seg for seg in provider.split("/") if seg}
-    if provider_parts & {"cursor", "group"}:
+    if _is_blocked_grok_provider(provider):
         return True
     if detect_model_family(cleaned) != "grok" or not re.match(r"^grok(?=$|[\d._-])", leaf):
         return True
@@ -1133,8 +1132,21 @@ def is_disallowed_grok_model(model_id: str) -> bool:
     if _parse_bool_hint(overrides.get("fast")) is True:
         return True
     ctx = _parse_context_value(overrides.get("context") or overrides.get("context_window"))
-    ctx = ctx or ctx_from_at or _parse_context_value(leaf)
+    ctx = ctx or context_tokens or ctx_from_at or _parse_context_value(leaf)
     return ctx is None or ctx < 500_000
+
+
+def _is_blocked_grok_provider(provider: str) -> bool:
+    return any(part.strip().lower() in {"cursor", "group"} for part in provider.split("/"))
+
+
+def _is_disallowed_catalog_grok_model(model: DiscoveredModel) -> bool:
+    return (
+        model.family.strip().lower() != "grok"
+        or model.fast
+        or _is_blocked_grok_provider(model.provider)
+        or is_disallowed_grok_model(model.model_id, context_tokens=model.context_tokens)
+    )
 
 
 def detect_model_family(model_id: str) -> str:
@@ -1407,6 +1419,8 @@ def _dedupe_models(models: list[DiscoveredModel], default_model: str) -> tuple[l
                 existing.retirement_at = m.retirement_at
             if existing.context_tokens is None and m.context_tokens is not None:
                 existing.context_tokens = m.context_tokens
+            if m.cli == "grok" and m.fast:
+                existing.fast = True
             if existing.max_context_tokens is None and m.max_context_tokens is not None:
                 existing.max_context_tokens = m.max_context_tokens
             if existing.family == "unknown" and m.family != "unknown":
@@ -1429,7 +1443,7 @@ def _dedupe_models(models: list[DiscoveredModel], default_model: str) -> tuple[l
     return ordered, default_model
 
 
-def _parse_bullet_line(line: str) -> tuple[str, bool] | None:
+def _parse_bullet_line(line: str) -> tuple[str, bool, str] | None:
     """Parse `- <id>`, `* <id> (default)`, or `• <id>` bullet rows."""
     m = re.match(r"^\s*([-*•])\s+(\S+)(?:\s+(.*))?$", line)
     if not m:
@@ -1438,7 +1452,7 @@ def _parse_bullet_line(line: str) -> tuple[str, bool] | None:
     if not _VALID_ID_RE.match(token):
         return None
     is_def = marker == "*" or bool(re.search(r"\bdefault\b", tail, re.I))
-    return token, is_def
+    return token, is_def, tail.removeprefix("- ").strip()
 
 
 def parse_cursor_models(output: str, *, unified: bool = False) -> tuple[list[DiscoveredModel], str]:
@@ -1463,7 +1477,7 @@ def parse_cursor_models(output: str, *, unified: bool = False) -> tuple[list[Dis
 
         bullet = _parse_bullet_line(line)
         if bullet is not None:
-            mid, is_def = bullet
+            mid, is_def, _ = bullet
             if is_def and not default_model:
                 default_model = mid
             models.append(parse_model_attributes("cursor-agent", mid, is_default=is_def))
@@ -1505,10 +1519,10 @@ def parse_grok_models(output: str) -> tuple[list[DiscoveredModel], str]:
 
         bullet = _parse_bullet_line(line)
         if bullet is not None:
-            mid, is_def = bullet
+            mid, is_def, display = bullet
             if is_def and not default_model:
                 default_model = mid
-            models.append(parse_model_attributes("grok", mid, is_default=is_def))
+            models.append(parse_model_attributes("grok", mid, display_name=display, is_default=is_def))
             continue
 
         if " - " in line:
@@ -1704,7 +1718,7 @@ def parse_agy_models(output: str, *, default_model: str = "") -> tuple[list[Disc
         is_def_bullet = False
 
         if (bullet := _parse_bullet_line(line)) is not None:
-            mid, is_def_bullet = bullet
+            mid, is_def_bullet, _ = bullet
             if not _looks_like_bare_model_id(mid):
                 continue
         elif (row := re.match(r"^(\S+)(\s+)(.+)$", line)) is not None:
@@ -2595,44 +2609,25 @@ def save_catalog(catalog: CatalogSnapshot, *, path: Path | None = None) -> Path:
     return _atomic_write_json(target, catalog.to_dict())
 
 
-_OMP_COLLAPSE_OLD_MIN = 20
-_OMP_COLLAPSE_NEW_MAX = 5
-
-
-def _omp_provider_domain(model: DiscoveredModel) -> str:
-    prov = (model.provider or "").strip().lower()
-    if prov:
-        return prov.split("/", 1)[0]
-    if "/" in model.model_id:
-        return model.model_id.split("/", 1)[0].strip().lower()
-    return ""
-
-
-def _protect_omp_domain_collapse(
+def _merge_omp_provider_domains(
     old_entry: CliCatalogEntry | None,
     new_entry: CliCatalogEntry,
-    *,
-    env: Mapping[str, str],
 ) -> CliCatalogEntry:
-    """Prevent OMP 133<->3 jitter when refreshing under a different auth domain or missing env vars."""
+    """Keep cached models from OMP providers the current refresh could not confirm."""
     if old_entry is None or not old_entry.ok or not new_entry.ok:
         return new_entry
-    old_count = len(old_entry.models)
-    new_count = len(new_entry.models)
-    if old_count < _OMP_COLLAPSE_OLD_MIN or new_count > _OMP_COLLAPSE_NEW_MAX:
-        return new_entry
 
-    new_providers = {_omp_provider_domain(m) for m in new_entry.models}
-    unconfirmed_domains = {_omp_provider_domain(m) for m in old_entry.models} - new_providers
-    if not env.get("HF_TOKEN"):
-        unconfirmed_domains.add("huggingface")
-    fresh_ids = {m.model_id.lower() for m in new_entry.models}
-    preserved = [
-        m for m in old_entry.models
-        if _omp_provider_domain(m) in unconfirmed_domains and m.model_id.lower() not in fresh_ids
-    ]
-    if not preserved:
+    old_models_by_domain = [(_provider_domain(m.model_id, m.provider), m) for m in old_entry.models]
+    new_domains = {_provider_domain(m.model_id, m.provider) for m in new_entry.models}
+    unconfirmed_domains = {domain for domain, _ in old_models_by_domain} - new_domains
+    if not unconfirmed_domains:
         return new_entry
+    fresh_ids = {m.model_id.lower() for m in new_entry.models}
+    # A bare selector can be reported by two providers; keep the live selector authoritative.
+    preserved = [
+        m for domain, m in old_models_by_domain
+        if domain in unconfirmed_domains and m.model_id.lower() not in fresh_ids
+    ]
 
     merged_default = new_entry.default_model
     if not merged_default:
@@ -2644,10 +2639,9 @@ def _protect_omp_domain_collapse(
     if not any(m.model_id.lower() == merged_default.lower() for m in merged_models):
         merged_default = ""
     deduped, resolved_default = _dedupe_models(merged_models, merged_default)
-    domains = sorted({_omp_provider_domain(m) for m in preserved})
-    domain_note = ", ".join(domain or "unprefixed" for domain in domains)
+    domain_note = ", ".join(domain or "unprefixed" for domain in sorted(unconfirmed_domains))
     warning = (
-        f"OMP refresh returned {new_count} models vs {old_count} cached "
+        f"OMP refresh returned {len(new_entry.models)} models vs {len(old_entry.models)} cached "
         f"(unconfirmed provider domains: {domain_note}) and preserved {len(preserved)} "
         "cached entries"
     )
@@ -2695,10 +2689,9 @@ def refresh_catalog(
     )
     fresh_clis = dict(fresh.clis)
     if existing is not None and "omp" in fresh_clis:
-        fresh_clis["omp"] = _protect_omp_domain_collapse(
+        fresh_clis["omp"] = _merge_omp_provider_domains(
             existing.cli_entry("omp"),
             fresh_clis["omp"],
-            env=os.environ if env is None else env,
         )
     if clis is not None and existing is not None:
         merged = dict(existing.clis)
@@ -2864,6 +2857,8 @@ def rank_candidates(
     for m in models:
         if rule_cli and m.cli and _normalize_cli_name(m.cli) != rule_cli:
             continue
+        if rule_cli == "grok" and _is_disallowed_catalog_grok_model(m):
+            continue
         if _is_retired_model(m, now):
             continue
         if (
@@ -2958,6 +2953,11 @@ def _catalog_contains_model(entry: CliCatalogEntry, model_id: str) -> bool:
     return bool(entry.default_model and entry.default_model.lower() == low)
 
 
+def _find_catalog_model(models: Iterable[DiscoveredModel], model_id: str) -> DiscoveredModel | None:
+    target = model_id.lower()
+    return next((model for model in models if model.model_id.lower() == target), None)
+
+
 class ModelStack:
     """Declarative slot-to-model resolver backed by cached discovery, user config, and telemetry."""
 
@@ -3011,10 +3011,23 @@ class ModelStack:
             return ()
         return tuple(str(item).strip() for item in raw if str(item).strip())
 
+    def _grok_model_disallowed(self, model_id: str, model: DiscoveredModel | None = None) -> bool:
+        if model is None:
+            # Keep metadata for policy-rejected models available when validating a direct selection.
+            catalog = self._catalog(filter_grok=False)
+            if catalog is not None:
+                model = _find_catalog_model(catalog.models_for("grok"), model_id)
+        if model is not None:
+            return _is_disallowed_catalog_grok_model(model)
+        return is_disallowed_grok_model(model_id)
+
+    def is_disallowed_grok_model(self, model_id: str) -> bool:
+        return self._grok_model_disallowed(model_id)
+
     def disabled_model_reason(self, cli: str, model_id: str) -> str:
         target = (model_id or "").strip()
         norm_cli = _normalize_cli_name(cli)
-        if norm_cli == "grok" and is_disallowed_grok_model(target):
+        if norm_cli == "grok" and self._grok_model_disallowed(target):
             return (
                 "Grok CLI requires a non-fast Grok model with at least 500k context; "
                 f"model '{target}' is not allowed"
@@ -3107,6 +3120,9 @@ class ModelStack:
         return self._canary_draws[rule.slot] < rule.canary_ratio
 
     def catalog(self, *, refresh: bool = False) -> CatalogSnapshot | None:
+        return self._catalog(refresh=refresh)
+
+    def _catalog(self, *, refresh: bool = False, filter_grok: bool = True) -> CatalogSnapshot | None:
         if refresh:
             self._explicit_catalog = refresh_catalog(
                 path=self._catalog_file,
@@ -3141,8 +3157,6 @@ class ModelStack:
             if entry is None:
                 entry = CliCatalogEntry(binary=str(meta.get("bin") or cli), ok=False)
             models = list(entry.models)
-            if cli == "grok":
-                models = [model for model in models if not is_disallowed_grok_model(model.model_id)]
             seen = {model.model_id.lower() for model in models}
             has_custom_model = False
             for raw in custom:
@@ -3151,22 +3165,28 @@ class ModelStack:
                 model_id = raw.get("model_id") if isinstance(raw, Mapping) else None
                 if not isinstance(model_id, str) or not (model_id := model_id.strip()):
                     continue
-                if cli == "grok" and is_disallowed_grok_model(model_id):
-                    continue
                 model = DiscoveredModel.from_dict({**raw, "model_id": model_id, "cli": cli, "source": "config"})
                 key = model.model_id.lower()
                 if key in disabled:
                     continue
-                has_custom_model = True
                 if model.family == "unknown":
                     inferred = detect_model_family(model.model_id)
                     model.family = inferred if inferred != "unknown" else str(meta["default_family"] or "unknown")
+                if cli == "grok" and filter_grok and _is_disallowed_catalog_grok_model(model):
+                    continue
+                has_custom_model = True
                 if key not in seen:
                     models.append(model)
                     seen.add(key)
             clear_default = entry.default_model.lower() in disabled or default_excluded
-            if cli == "grok":
-                clear_default = clear_default or is_disallowed_grok_model(entry.default_model)
+            if cli == "grok" and filter_grok:
+                default = _find_catalog_model(models, entry.default_model)
+                clear_default = clear_default or (
+                    _is_disallowed_catalog_grok_model(default)
+                    if default is not None
+                    else is_disallowed_grok_model(entry.default_model)
+                )
+                models = [model for model in models if not _is_disallowed_catalog_grok_model(model)]
             entries[cli] = replace(
                 entry,
                 ok=entry.ok or has_custom_model,
@@ -3214,7 +3234,7 @@ class ModelStack:
                     )
         return merged
 
-    def _resolve_explicit(self, raw_spec: str) -> ResolvedSlot:
+    def _resolve_explicit(self, raw_spec: str, *, refresh: bool = False) -> ResolvedSlot:
         prefix, _, model = raw_spec.strip().partition(":")
         model = model.strip()
         cli = _normalize_cli_name(prefix)
@@ -3223,7 +3243,9 @@ class ModelStack:
         tier = rule.tier if rule is not None else "mid"
         default_fam = rule.family if rule is not None else str(meta.get("default_family") or "unknown")
 
-        fam = detect_model_family(model)
+        catalog = self.catalog(refresh=refresh)
+        match = _find_catalog_model(catalog.models_for(cli), model) if catalog is not None else None
+        fam = match.family if match is not None and match.family not in ("", "unknown") else detect_model_family(model)
         if fam == "unknown" and cli in ("codex", "claude", "agy"):
             fam = default_fam
         warning = ""
@@ -3241,7 +3263,7 @@ class ModelStack:
             model_id=model,
             effective_model=model,
             model_family=fam,
-            quota_bucket=self._quota_bucket(cli, model, slot_rule=rule, executor_meta=meta),
+            quota_bucket=self._quota_bucket(cli, model, slot_rule=rule, executor_meta=meta, catalog=catalog),
             source="explicit",
             score=score,
             pinned=False,
@@ -3262,7 +3284,7 @@ class ModelStack:
         if not raw:
             raise ValueError("Slot name cannot be empty")
         if ":" in raw:
-            return self._resolve_explicit(raw)
+            return self._resolve_explicit(raw, refresh=refresh)
 
         canon = canonical_slot(raw)
         all_rules = self.rules()
@@ -3339,25 +3361,25 @@ class ModelStack:
         # Precedence 3: `model_stack.pins` (validated against catalog; stale pin warns & falls back unless strict_pin)
         pin_warning = ""
         pins = ms_cfg.get("pins")
-        raw_pin = (pins.get(canon) or pins.get(raw.lower())) if isinstance(pins, Mapping) else None
-        pin_id = raw_pin.strip() if isinstance(raw_pin, str) else ""
-        policy = rule.effective_policy(pinned=bool(pin_id))
-        if policy == "pin":
-            pin_id = pin_id or rule.previous_stable or rule.fallback_model
-        elif rule.cli != "grok":
-            pin_id = ""
+        pin_id = ""
+        if isinstance(pins, Mapping):
+            for key in dict.fromkeys((canon, raw.lower(), *pins)):
+                value = pins.get(key)
+                if canonical_slot(str(key)) == canon and isinstance(value, str) and value.strip():
+                    pin_id = value.strip()
+                    break
+        policy = rule.effective_policy()
+        if not pin_id and policy == "pin":
+            pin_id = rule.previous_stable or rule.fallback_model
         if pin_id:
-            if rule.cli == "grok" and is_disallowed_grok_model(pin_id):
+            matched_pin = _find_catalog_model(cli_models, pin_id)
+            if rule.cli == "grok" and self._grok_model_disallowed(pin_id, matched_pin):
                 pin_warning = f"Pinned model '{pin_id}' for '{canon}' is disallowed on Grok CLI"
             elif not provider_allowed(pin_id):
                 pin_warning = f"Pinned model '{pin_id}' for '{canon}' is disallowed by provider policy"
             else:
                 can_validate = cli_entry is not None and cli_entry.ok and bool(cli_entry.models)
                 if not can_validate or _catalog_contains_model(cli_entry, pin_id):
-                    matched_pin = next(
-                        (m for m in cli_models if m.model_id.lower() == pin_id.lower()),
-                        None,
-                    )
                     fam = (
                         matched_pin.family
                         if (matched_pin is not None and matched_pin.family and matched_pin.family != "unknown")
@@ -3398,7 +3420,13 @@ class ModelStack:
                     f"Pinned model '{pin_id}' for '{canon}' is absent from {rule.cli} catalog; "
                     "falling back to adaptive selection"
                 )
-        policy = rule.effective_policy()
+        if pin_warning and rule.policy == "pin":
+            for section in _slot_policy_sections(ms_cfg, canon):
+                if "previous_policy" in section:
+                    previous = str(section["previous_policy"]).strip().lower()
+                    if previous != "pin":
+                        rule = replace(rule, policy=previous if previous in _BINDING_POLICIES else "")
+            policy = rule.effective_policy()
 
         # Precedence 4: Legacy `config.json` `cursor_models` / `cursor_unified_models`
         if rule.cli == "cursor-agent":
@@ -3547,7 +3575,7 @@ class ModelStack:
         ):
             unavailable_warning = f"No catalog model matches '{canon}' on Cursor"
             fb = ""
-        if rule.cli == "grok" and is_disallowed_grok_model(fb):
+        if rule.cli == "grok" and self._grok_model_disallowed(fb, _find_catalog_model(cli_models, fb)):
             fb = GROK_CLI_FALLBACK_MODEL
         lineage = rule.lineage.strip().lower()
         if fb and lineage and policy in ("track_family", "canary") and not _matches_lineage(
@@ -3683,6 +3711,20 @@ def _load_config_dict(path: Path) -> dict[str, Any]:
         return {}
 
 
+def _slot_policy_sections(ms_section: Mapping[str, Any], slot: str) -> Iterable[dict[str, Any]]:
+    slots = ms_section.get("slots")
+    if not isinstance(slots, Mapping):
+        return
+    for key, override in slots.items():
+        if canonical_slot(str(key)) != slot or not isinstance(override, dict):
+            continue
+        if "policy" in override:
+            yield override
+        binding = override.get("binding")
+        if isinstance(binding, dict) and "policy" in binding:
+            yield binding
+
+
 def pin_slot(
     slot: str,
     model_id: str,
@@ -3712,6 +3754,10 @@ def pin_slot(
 
     cat = stack.catalog()
     warning = ""
+    if rule.cli == "grok":
+        match = _find_catalog_model(cat.models_for("grok"), mid) if cat is not None else None
+        if stack._grok_model_disallowed(mid, match):
+            raise ValueError(f"Model '{mid}' is disallowed on Grok CLI")
     if cat is not None:
         cli_entry = cat.cli_entry(rule.cli)
         if cli_entry is not None and cli_entry.ok and cli_entry.models:
@@ -3732,6 +3778,11 @@ def pin_slot(
 
     previous = pins.get(canon)
     pins[canon] = mid
+    for section in _slot_policy_sections(ms_section, canon):
+        policy = str(section["policy"]).strip().lower()
+        if policy != "pin":
+            section["previous_policy"] = section["policy"]
+            section["policy"] = "pin"
     _atomic_write_json(cfg_path, cfg)
     return {
         "slot": canon,
@@ -3746,27 +3797,39 @@ def pin_slot(
 def unpin_slot(slot: str, *, config_path: Path | None = None) -> dict[str, Any]:
     """Atomically remove a slot pin from `$HFLOW_HOME/config.json`."""
     canon = canonical_slot(slot)
-    raw_low = (slot or "").strip().lower()
     cfg_path = user_config_path() if config_path is None else Path(config_path)
     cfg = _load_config_dict(cfg_path)
 
     removed: str | None = None
+    policy_removed = False
     ms_section = cfg.get("model_stack")
-    if isinstance(ms_section, dict) and isinstance(ms_section.get("pins"), dict):
-        pins = ms_section["pins"]
-        if canon in pins:
-            removed = str(pins.pop(canon))
-        if raw_low != canon and raw_low in pins:
-            alt = str(pins.pop(raw_low))
-            if removed is None:
-                removed = alt
-        if removed is not None:
+    if isinstance(ms_section, dict):
+        pins = ms_section.get("pins")
+        if isinstance(pins, dict):
+            for key in list(pins):
+                if canonical_slot(key) == canon:
+                    value = str(pins.pop(key))
+                    if removed is None or key == canon:
+                        removed = value
+        for section in _slot_policy_sections(ms_section, canon):
+            if str(section["policy"]).strip().lower() != "pin":
+                continue
+            if "previous_policy" in section:
+                previous = section.pop("previous_policy")
+                if str(previous).strip().lower() != "pin":
+                    section["policy"] = previous
+                else:
+                    section.pop("policy")
+            else:
+                section.pop("policy")
+            policy_removed = True
+        if removed is not None or policy_removed:
             _atomic_write_json(cfg_path, cfg)
 
     return {
         "slot": canon,
         "removed": removed,
-        "was_pinned": removed is not None,
+        "was_pinned": removed is not None or policy_removed,
         "config_path": str(cfg_path),
     }
 
@@ -3850,7 +3913,7 @@ def _is_flagship_eligible(model: DiscoveredModel, *, global_excludes: Sequence[s
         return False
     if any(_matches_pattern(model.model_id, pat) for pat in (*DEFAULT_EXCLUDE_PATTERNS, *global_excludes)):
         return False
-    if _normalize_cli_name(model.cli) == "grok" and is_disallowed_grok_model(model.model_id):
+    if _normalize_cli_name(model.cli) == "grok" and _is_disallowed_catalog_grok_model(model):
         return False
     return True
 

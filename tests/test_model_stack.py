@@ -878,13 +878,12 @@ class TestParsersAndDiscovery(ModelStackBaseTestCase):
 class TestCatalogPersistenceAndTTL(ModelStackBaseTestCase):
     def test_omp_partial_provider_refresh_preserves_unconfirmed_domains(self) -> None:
         path = self.tmp_path / "catalog.json"
-        hf_ids = [f"huggingface/fixture/glm-5.3-{i}" for i in range(130)]
-        old_router_ids = ["openrouter/glm-5.1", "openrouter/grok-4.8@500k", "openrouter/gpt-5.3"]
+        hf_ids = [f"huggingface/fixture/glm-5.3-{i}" for i in range(25)]
+        router_ids = [f"openrouter/fixture/gpt-{i}" for i in range(6)]
         entry = ms.CliCatalogEntry(binary="omp", ok=True, default_model=hf_ids[0], models=[
-            ms.parse_model_attributes("omp", model_id) for model_id in (*hf_ids, *old_router_ids)
+            ms.parse_model_attributes("omp", model_id) for model_id in hf_ids
         ])
         ms.save_catalog(ms.CatalogSnapshot(clis={"omp": entry}), path=path)
-        fresh_router_ids = ["openrouter/glm-5.2", *old_router_ids[1:]]
 
         def refresh_with(selector_ids):
             def run_models(args, **kwargs):
@@ -896,25 +895,25 @@ class TestCatalogPersistenceAndTTL(ModelStackBaseTestCase):
 
             return ms.refresh_catalog(clis=["omp"], path=path, run_cmd=run_models, which=lambda name: name, env={})
 
-        partial = refresh_with(fresh_router_ids)
+        partial = refresh_with(router_ids)
         protected = partial.cli_entry("omp")
         self.assertTrue(protected.snapshot_unconfirmed)
         self.assertIn("huggingface", protected.warning)
         self.assertEqual(protected.default_model, hf_ids[0])
-        self.assertCountEqual([m.model_id for m in protected.models], [*fresh_router_ids, *hf_ids])
+        self.assertCountEqual([m.model_id for m in protected.models], [*router_ids, *hf_ids])
         self.assertEqual(ms.load_catalog(path=path), partial)
         health = ms.diagnose_stack(ms.ModelStack(config={}, catalog=partial, env={}))["clis"]["omp"]
         self.assertTrue(health["snapshot_unconfirmed"])
 
-        full = refresh_with([*fresh_router_ids, *hf_ids[1:]])
+        full = refresh_with([*router_ids[1:], *hf_ids[1:]])
         confirmed = full.cli_entry("omp")
         self.assertFalse(confirmed.snapshot_unconfirmed)
         self.assertEqual(confirmed.warning, "")
-        self.assertCountEqual([m.model_id for m in confirmed.models], [*fresh_router_ids, *hf_ids[1:]])
+        self.assertCountEqual([m.model_id for m in confirmed.models], [*router_ids[1:], *hf_ids[1:]])
 
-        same_domain = refresh_with(hf_ids[1:4]).cli_entry("omp")
-        self.assertTrue(same_domain.snapshot_unconfirmed)
-        self.assertCountEqual([m.model_id for m in same_domain.models], [*fresh_router_ids, *hf_ids[1:]])
+        partial_again = refresh_with(hf_ids[1:4]).cli_entry("omp")
+        self.assertTrue(partial_again.snapshot_unconfirmed)
+        self.assertCountEqual([m.model_id for m in partial_again.models], [*router_ids[1:], *hf_ids[1:4]])
 
     def test_missing_catalog_ignores_empty_and_disabled_executor_models(self) -> None:
         for config in (
@@ -1143,6 +1142,54 @@ class TestModelStackResolutionAndTelemetry(ModelStackBaseTestCase):
         winner = stack.resolve_slot("grok")
         self.assertEqual((winner.model_id, winner.source, winner.runners_up), (allowed[1], "catalog", (allowed[0],)))
 
+    def test_grok_long_context_from_catalog_descriptions_is_selectable(self) -> None:
+        models, default = ms.parse_grok_models("""\
+Default model: grok-5
+Available models:
+  - grok-4.8 - Grok 4.8 (500K context)
+grok-5 - Grok 5 (1M context)
+grok-6 - Grok 6 (256K context)
+  - grok-8
+grok-8 - Grok 8 Fast (1M context)
+grok-8-auto - Grok Auto (1M context)
+grok-8-composer - Grok Composer (1M context)
+cursor/grok-8 - Grok 8 (1M context)
+gateway/group/grok-8 - Grok 8 (1M context)
+gpt-8 - GPT 8 (1M context)
+""")
+        entry = ms.CliCatalogEntry(binary="grok", ok=True, default_model=default, models=models)
+        catalog = ms.CatalogSnapshot(clis={"grok": entry})
+        stack = ms.ModelStack(config={}, env={}, catalog=catalog)
+        filtered = stack.catalog().cli_entry("grok")
+        self.assertEqual(filtered.default_model, "grok-5")
+        self.assertEqual(
+            {m.model_id: m.context_tokens for m in filtered.models},
+            {"grok-4.8": 500_000, "grok-5": 1_000_000},
+        )
+        ranked = ms.rank_candidates(ms.DEFAULT_SLOT_RULES["grok"], models)
+        self.assertEqual([model.model_id for _, model in ranked], ["grok-5", "grok-4.8"])
+        winner = stack.resolve_slot("grok")
+        self.assertEqual((winner.model_id, winner.source, winner.runners_up), ("grok-5", "catalog", ("grok-4.8",)))
+        self.assertEqual(stack.disabled_model_reason("grok", "grok-5"), "")
+        self.assertIn("is not allowed", stack.disabled_model_reason("grok", "grok-8"))
+        explicit = stack.resolve_slot("grok:grok-5")
+        self.assertEqual((explicit.source, explicit.score, explicit.warning), ("explicit", 1.0, ""))
+
+        pins = {"model_stack": {"pins": {"grok": "grok-4.8"}}}
+        pinned = ms.ModelStack(config=pins, env={}, catalog=catalog).resolve_slot("grok")
+        self.assertEqual((pinned.model_id, pinned.source, pinned.pinned), ("grok-4.8", "pin", True))
+
+    def test_grok_context_argument_does_not_override_model_policy(self) -> None:
+        self.assertTrue(ms.is_disallowed_grok_model("grok-5"))
+        self.assertTrue(ms.is_disallowed_grok_model("grok-5", context_tokens=499_999))
+        self.assertFalse(ms.is_disallowed_grok_model("grok-5", context_tokens=500_000))
+        blocked = (
+            "gpt-5", "grok-5-fast", "grok-5-auto", "grok-5-composer", "cursor/grok-5", "gateway/group/grok-5",
+        )
+        for model_id in blocked:
+            with self.subTest(model_id=model_id):
+                self.assertTrue(ms.is_disallowed_grok_model(model_id, context_tokens=1_000_000))
+
     def test_grok_catalog_rejects_disallowed_custom_models(self) -> None:
         config = {"executors": {"grok": {"custom_models": list(BLOCKED_GROK_MODELS)}}}
         stack = ms.ModelStack(config=config, env={})
@@ -1267,6 +1314,19 @@ class TestModelStackResolutionAndTelemetry(ModelStackBaseTestCase):
         winner = stack.resolve_slot("fixture")
         self.assertEqual((winner.model_id, winner.source), (active, "catalog_fallback"))
 
+    def test_explicit_claude_alias_uses_catalog_proxy_family(self) -> None:
+        for target, family in (("gateway-a/gpt-5.3", "openai"), ("gateway-a/glm-5.4", "glm")):
+            with self.subTest(target=target):
+                env = {
+                    "ANTHROPIC_BASE_URL": "https://gateway-a.example",
+                    "ANTHROPIC_DEFAULT_SONNET_MODEL": target,
+                }
+                models, default = ms.discover_claude_config(claude_home=self.tmp_path, env=env)
+                entry = ms.CliCatalogEntry(binary="claude", ok=True, default_model=default, models=models)
+                stack = ms.ModelStack(config={}, env={}, catalog=ms.CatalogSnapshot(clis={"claude": entry}))
+                alias = stack.resolve_slot("claude:sonnet")
+                self.assertEqual((alias.model_id, alias.model_family, alias.source), ("sonnet", family, "explicit"))
+
     def test_precedence_chain_explicit_env_pin_legacy_config_catalog(self) -> None:
         snap = self._build_full_catalog()
         cfg = {
@@ -1377,12 +1437,14 @@ class TestModelStackResolutionAndTelemetry(ModelStackBaseTestCase):
             family="grok",
             quota_bucket="xai-grok",
             include_patterns=("*grok*",),
-            fast_preference="prefer",
             prefer_unprefixed=True,
         )
-        grok_models = snap.models_for("grok")
+        grok_models = [
+            ms.parse_model_attributes("grok", model_id)
+            for model_id in ("grok-4.7@500k", "gateway/vendor/grok-4.7@500k")
+        ]
         bare_first = ms.rank_candidates(grok_rule, grok_models)
-        self.assertEqual(bare_first[0][1].model_id, "grok-4.7-build-fast")
+        self.assertEqual(bare_first[0][1].model_id, "grok-4.7@500k")
 
         gw_first = ms.rank_candidates(grok_rule, grok_models, provider_priority=("gateway/vendor/",))
         self.assertTrue(gw_first[0][1].model_id.startswith("gateway/vendor/"))
@@ -1682,6 +1744,63 @@ class TestSlotBindingsAndProviderAccounting(ModelStackBaseTestCase):
 
 
 class TestPinUnpinAndFormatting(ModelStackBaseTestCase):
+    def test_pin_and_unpin_synchronize_flat_and_nested_tracking_policies(self) -> None:
+        stable, latest = "gpt-5.3", "gpt-5.4"
+        entry = ms.CliCatalogEntry(binary="codex", ok=True, models=[
+            ms.parse_model_attributes("codex", model_id) for model_id in (stable, latest)
+        ])
+        catalog = ms.CatalogSnapshot(clis={"codex": entry})
+        cfg_path = ms.user_config_path()
+        cfg_path.parent.mkdir(parents=True)
+        stack = ms.ModelStack(catalog=catalog, env={})
+
+        binding = {"policy": "track_latest", "previous_stable": stable}
+        for slot_config in (binding, {"binding": binding}, {**binding, "binding": binding}):
+            with self.subTest(slot_config=slot_config):
+                config = {"model_stack": {"slots": {"codex": slot_config}}}
+                cfg_path.write_text(json.dumps(config), encoding="utf-8")
+                self.assertEqual(stack.resolve_slot("codex").model_id, latest)
+
+                ms.pin_slot("codex", stable, catalog=catalog)
+                saved = json.loads(cfg_path.read_text(encoding="utf-8"))["model_stack"]["slots"]["codex"]
+                if "policy" in slot_config:
+                    self.assertEqual(saved["policy"], "pin")
+                if "binding" in slot_config:
+                    self.assertEqual(saved["binding"]["policy"], "pin")
+                pinned = stack.resolve_slot("codex")
+                self.assertEqual((pinned.model_id, pinned.source, pinned.pinned), (stable, "pin", True))
+
+                ms.pin_slot("codex", latest, catalog=catalog)
+                ms.unpin_slot("codex")
+                self.assertEqual(stack.rules()["codex"].effective_policy(), "track_latest")
+                self.assertEqual(stack.rules()["codex"].previous_stable, stable)
+                restored = stack.resolve_slot("codex")
+                self.assertEqual((restored.model_id, restored.source, restored.pinned), (latest, "catalog", False))
+
+    def test_existing_pins_override_non_pin_binding_and_unpin_clears_hard_pin(self) -> None:
+        stable, latest = "gpt-5.3", "gpt-5.4"
+        entry = ms.CliCatalogEntry(binary="codex", ok=True, models=[
+            ms.parse_model_attributes("codex", model_id) for model_id in (stable, latest)
+        ])
+        catalog = ms.CatalogSnapshot(clis={"codex": entry})
+        cfg_path = ms.user_config_path()
+        cfg_path.parent.mkdir(parents=True)
+        stack = ms.ModelStack(catalog=catalog, env={})
+        for policy, pins in (("track_latest", {"codex": stable}), ("pin", {"codex": stable}), ("pin", None)):
+            with self.subTest(policy=policy, pins=pins):
+                config = {"model_stack": {"slots": {"codex": {
+                    "prefer_native": False,
+                    "binding": {"policy": policy, "previous_stable": stable},
+                }}}}
+                if pins is not None:
+                    config["model_stack"]["pins"] = pins
+                cfg_path.write_text(json.dumps(config), encoding="utf-8")
+                pinned = stack.resolve_slot("codex")
+                self.assertEqual((pinned.model_id, pinned.source), (stable, "pin"))
+                self.assertTrue(ms.unpin_slot("codex")["was_pinned"])
+                restored = stack.resolve_slot("codex")
+                self.assertEqual((restored.model_id, restored.source), (latest, "catalog"))
+
     def test_pin_and_unpin_atomic_config_updates_and_policy_guards(self) -> None:
         snap = self._build_full_catalog()
         cfg_file = ms.user_config_path()

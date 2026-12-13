@@ -42,6 +42,7 @@ from .contracts import (
     new_id, resolve_machine_concurrency_limit, utc_now_iso,
 )
 from .delivery import DeliveryEngine, format_escalation_report
+from .executor_manifest import canonical_cli_name
 from .fleet import select_node
 from .ledger import Ledger, LedgerConflictError
 from .memory import SharedMemory, compare_verdicts, parse_strict_verdict_json, validate_board_dag
@@ -1241,12 +1242,19 @@ class FormationOrchestrator:
     def _adapt_hooks_disabled(self) -> bool:
         return os.environ.get("HFLOW_DISABLE_ADAPT_HOOKS", "").strip() == "1"
 
+    def _runner_model_binding(self, runner: str) -> tuple[model_stack.ModelStack, str, model_stack.SlotRule | None]:
+        stack = getattr(self.resources, "_stack", model_stack.ModelStack)()
+        try:
+            executor = stack.runner_executor(runner)
+        except Exception:
+            executor = None
+        cli = canonical_cli_name(executor[0] if executor is not None else runner.partition(":")[0])
+        if "/" in cli or "\\" in cli:
+            cli = ""
+        return stack, cli, executor[2] if executor is not None else None
+
     def _adapt_cli_name(self, runner: str) -> str:
-        profile = self._profiles.get(runner)
-        if profile is not None and getattr(profile, "binary", ""):
-            return str(profile.binary)
-        text = str(runner or "").strip()
-        return text.split(":", 1)[0] if text else ""
+        return self._runner_model_binding(runner)[1]
 
     def _adapt_run_clis(self) -> list[str]:
         runners: list[str] = []
@@ -1271,9 +1279,9 @@ class FormationOrchestrator:
                 clis.append(cli)
         return clis
 
-    def _peek_provider_reported_model(self, attempt_id: str) -> str:
+    def _peek_attempt_observations(self, attempt_id: str) -> list[dict[str, Any]]:
         if not attempt_id:
-            return ""
+            return []
         try:
             from . import adapt_observer
 
@@ -1286,19 +1294,8 @@ class FormationOrchestrator:
                 with lock:
                     items = list(queue)
         except Exception:
-            return ""
-        for event in items:
-            if isinstance(event, dict):
-                if str(event.get("attempt_id") or "") != attempt_id:
-                    continue
-                model = str(event.get("provider_reported_model") or "")
-            else:
-                if str(getattr(event, "attempt_id", "") or "") != attempt_id:
-                    continue
-                model = str(getattr(event, "provider_reported_model", "") or "")
-            if model.strip():
-                return model.strip()
-        return ""
+            return []
+        return [event for event in self._observation_dicts(items) if event.get("attempt_id") == attempt_id]
 
     @staticmethod
     def _observation_dicts(events: list[Any]) -> list[dict[str, Any]]:
@@ -1319,51 +1316,31 @@ class FormationOrchestrator:
         return out
 
     @staticmethod
-    def _recorder_accepts_provider_model(record_fn: Any) -> bool:
+    def _supported_telemetry_metadata(record_fn: Any, metadata: dict[str, str]) -> dict[str, str]:
         try:
             params = inspect.signature(record_fn).parameters
         except (TypeError, ValueError):
-            return False
-        if "provider_reported_model" in params:
-            return True
-        return any(item.kind is inspect.Parameter.VAR_KEYWORD for item in params.values())
+            return {}
+        if any(item.kind is inspect.Parameter.VAR_KEYWORD for item in params.values()):
+            return metadata
+        return {key: value for key, value in metadata.items() if key in params}
 
     def _schedule_post_task_adapt(self, attempt: _Attempt) -> None:
         if self._adapt_hooks_disabled():
             return
         try:
-            from . import adapt_observer
+            from . import adapt_hooks, adapt_observer
 
-            drained = adapt_observer.get_global_observer().drain(
-                attempt_id=str(attempt.task.attempt_id or ""),
+            task = attempt.task
+            drained = adapt_observer.get_global_observer().drain(attempt_id=str(task.attempt_id or ""))
+            adapt_hooks.schedule_post_task_check(
+                self._adapt_cli_name(task.runner),
+                slot=task.name,
+                attempt_id=task.attempt_id,
+                run_id=self.run_id or task.run_id,
+                observations=self._observation_dicts(drained),
+                env=dict(os.environ),
             )
-            observations = self._observation_dicts(drained)
-            cli = self._adapt_cli_name(attempt.task.runner)
-            slot = attempt.task.name
-            attempt_id = attempt.task.attempt_id
-            run_id = self.run_id or attempt.task.run_id
-            captured_env = dict(os.environ)
-        except Exception:
-            return
-
-        def _run() -> None:
-            try:
-                from . import adapt_hooks
-
-                adapt_hooks.schedule_post_task_check(
-                    cli,
-                    slot=slot,
-                    attempt_id=attempt_id,
-                    run_id=run_id,
-                    observations=observations,
-                    env=captured_env,
-                    runner_fn=adapt_hooks.run_post_task_check,
-                )
-            except Exception:
-                return
-
-        try:
-            Thread(target=_run, daemon=True).start()
         except Exception:
             return
 
@@ -1371,22 +1348,9 @@ class FormationOrchestrator:
         if self._adapt_hooks_disabled():
             return
         try:
-            clis = self._adapt_run_clis()
-            run_id = self.run_id
-            captured_env = dict(os.environ)
-        except Exception:
-            return
+            from . import adapt_hooks
 
-        def _run() -> None:
-            try:
-                from . import adapt_hooks
-
-                adapt_hooks.schedule_post_run_check(run_id, clis=clis, env=captured_env)
-            except Exception:
-                return
-
-        try:
-            Thread(target=_run, daemon=True).start()
+            adapt_hooks.schedule_post_run_check(self.run_id, clis=self._adapt_run_clis(), env=dict(os.environ))
         except Exception:
             return
 
@@ -1402,21 +1366,23 @@ class FormationOrchestrator:
         provider_model = ""
         try:
             task = attempt.task
-            provider_model = self._peek_provider_reported_model(str(task.attempt_id or ""))
+            observations = self._peek_attempt_observations(task.attempt_id)
+            provider_model = next((
+                value for event in observations if (value := str(event.get("provider_reported_model") or "").strip())
+            ), "")
             record_fn = getattr(self.ledger, "record_runner_telemetry", None)
             if not callable(record_fn):
                 return "", provider_model
             runner = task.runner
+            stack, cli_name, rule = self._runner_model_binding(runner)
             profile = self._profiles.get(runner)
             if profile is None and self.resources is not None:
                 profile = self.resources._profile(_runner_id(runner))
-            cli_name = profile.binary if profile is not None else runner.split(":", 1)[0]
             effective_model = profile.model_id if profile is not None else ""
             if not effective_model:
                 try:
-                    from . import model_stack
                     canon = runner if ":" in runner else _runner_id(runner)
-                    resolved = model_stack.ModelStack().resolve_slot(canon, refresh=False)
+                    resolved = stack.resolve_slot(canon, refresh=False)
                     effective_model = resolved.effective_model or resolved.model_id
                 except Exception:
                     pass
@@ -1436,6 +1402,21 @@ class FormationOrchestrator:
                     dom = cat if cat != "unknown" else "worker_error"
                 except Exception:
                     dom = "worker_error"
+            policy = "native"
+            if ":" in runner:
+                policy = "explicit"
+            elif rule is not None:
+                policy = rule.effective_policy(pinned=bool(v1_driver.slot_pin_model(stack, rule.slot)))
+            dialect = cli_name or "unknown"
+            if cli_name == "cursor-agent":
+                try:
+                    unified, _ = stack.cursor_capabilities(catalog=stack.catalog())
+                    dialect = "unified" if unified else "legacy"
+                except Exception:
+                    dialect = "unknown"
+            scope_id = next((
+                value for event in observations if (value := str(event.get("scope_id") or "").strip())
+            ), task.task_id or task.run_id or self.run_id or "default")
             record_kwargs: dict[str, Any] = {
                 "runner_id": runner,
                 "ok": ok,
@@ -1449,8 +1430,10 @@ class FormationOrchestrator:
                 "failure_domain": dom,
                 "duration_secs": duration_secs,
             }
-            if provider_model and self._recorder_accepts_provider_model(record_fn):
-                record_kwargs["provider_reported_model"] = provider_model
+            metadata = {"policy": policy, "dialect": dialect, "scope_id": scope_id}
+            if provider_model:
+                metadata["provider_reported_model"] = provider_model
+            record_kwargs.update(self._supported_telemetry_metadata(record_fn, metadata))
             record_fn(**record_kwargs)
         except Exception:
             pass

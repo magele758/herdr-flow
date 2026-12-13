@@ -28,6 +28,9 @@ _HOST_CLI_HOME_DIRNAMES: dict[str, str] = {
 }
 
 _SANDBOX_EXEC_SELFTEST_PROFILE = "(version 1)(allow default)"
+_SNAPSHOT_MAX_DEPTH = 4
+_SNAPSHOT_MAX_ENTRIES = 500
+_PROTECTED_CLI_HOME_MARKERS = tuple(_HOST_CLI_HOME_DIRNAMES.values())
 
 
 @dataclass(frozen=True)
@@ -151,17 +154,57 @@ def _stat_meta(path: Path) -> dict[str, Any]:
     try:
         st = path.stat()
     except OSError:
-        return {"exists": False, "mtime_ns": None, "ino": None, "is_dir": False}
+        return {"exists": False, "mtime_ns": None, "ino": None, "size": None, "is_dir": False}
     return {
         "exists": True,
         "mtime_ns": int(getattr(st, "st_mtime_ns", int(st.st_mtime * 1_000_000_000))),
         "ino": int(st.st_ino),
+        "size": int(st.st_size),
         "is_dir": path.is_dir(),
     }
 
 
+def _collect_tree_meta(
+    root: Path,
+    *,
+    max_depth: int = _SNAPSHOT_MAX_DEPTH,
+    max_entries: int = _SNAPSHOT_MAX_ENTRIES,
+) -> dict[str, Any]:
+    """Walk a directory tree and record metadata only. Never reads file contents."""
+    entries: dict[str, Any] = {}
+    count = 0
+
+    def _walk(current: Path, rel: str, depth: int) -> None:
+        nonlocal count
+        if count >= max_entries or depth > max_depth:
+            return
+        try:
+            children = sorted(current.iterdir(), key=lambda item: item.name)
+        except OSError:
+            return
+        for child in children:
+            if count >= max_entries:
+                return
+            child_rel = f"{rel}/{child.name}" if rel else child.name
+            entries[child_rel] = _stat_meta(child)
+            count += 1
+            try:
+                is_dir = child.is_dir() and not child.is_symlink()
+            except OSError:
+                is_dir = False
+            if is_dir and depth < max_depth:
+                _walk(child, child_rel, depth + 1)
+
+    try:
+        if root.is_dir() and not root.is_symlink():
+            _walk(root, "", 1)
+    except OSError:
+        return entries
+    return entries
+
+
 def snapshot_host_cli_home_meta(cli: str, *, real_home: Path | None = None) -> dict[str, Any]:
-    """Collect host CLI-home metadata only (existence, mtime_ns, ino). Never reads credentials."""
+    """Collect host CLI-home metadata only (existence, mtime_ns, ino, size). Never reads credentials."""
     home = Path(real_home).expanduser() if real_home is not None else Path.home()
     cli_home = _host_cli_home_path(cli, home)
     snapshot: dict[str, Any] = {
@@ -172,14 +215,7 @@ def snapshot_host_cli_home_meta(cli: str, *, real_home: Path | None = None) -> d
         "extra": {},
     }
     if cli_home.is_dir():
-        entries: dict[str, Any] = {}
-        try:
-            children = list(cli_home.iterdir())
-        except OSError:
-            children = []
-        for child in children:
-            entries[child.name] = _stat_meta(child)
-        snapshot["entries"] = entries
+        snapshot["entries"] = _collect_tree_meta(cli_home)
 
     extra_files: list[Path] = []
     if _canonical_cli(cli) == "claude":
@@ -189,6 +225,38 @@ def snapshot_host_cli_home_meta(cli: str, *, real_home: Path | None = None) -> d
         extra[path.name] = _stat_meta(path)
     snapshot["extra"] = extra
     return snapshot
+
+
+def _resolved_path(path: Path) -> Path:
+    try:
+        return Path(path).expanduser().resolve()
+    except OSError:
+        return Path(path).expanduser()
+
+
+def path_inside_protected_cli_home(path: Path, *, real_home: Path | None = None) -> bool:
+    """Return True if path is inside a protected host coding-CLI home directory."""
+    target = _resolved_path(Path(path))
+    home = _resolved_path(Path(real_home) if real_home is not None else Path.home())
+    for marker in _PROTECTED_CLI_HOME_MARKERS:
+        protected = _resolved_path(home / marker)
+        if target == protected:
+            return True
+        try:
+            target.relative_to(protected)
+            return True
+        except ValueError:
+            continue
+    return False
+
+
+def _resolved_hflow_home(hflow_home: Path | None) -> Path:
+    if hflow_home is not None:
+        return Path(hflow_home).expanduser()
+    env_home = os.environ.get("HFLOW_HOME", "").strip()
+    if env_home:
+        return Path(env_home).expanduser()
+    return Path.home() / ".herdr" / "hflow"
 
 
 def _sbpl_quote(value: str) -> str:
@@ -224,6 +292,11 @@ def _host_meta_untouched(before: Mapping[str, Any], after: Mapping[str, Any]) ->
     )
 
 
+def host_cli_home_untouched(before: Mapping[str, Any], after: Mapping[str, Any]) -> bool:
+    """Compare two host CLI-home snapshots. True only when metadata is unchanged."""
+    return _host_meta_untouched(before, after)
+
+
 def _stream_text(value: Any) -> str:
     if isinstance(value, bytes):
         return value.decode("utf-8", errors="replace")
@@ -236,12 +309,20 @@ def _extract_assistant(stdout: str, stderr: str, cli: str) -> tuple[str, bool]:
     return selftest.extract_assistant_smoke_text(stdout, stderr, cli=cli)
 
 
+def _assistant_matches_nonce(assistant_text: str, nonce: str) -> bool:
+    stripped = (assistant_text or "").strip()
+    if stripped == nonce:
+        return True
+    lines = [line.strip() for line in (assistant_text or "").splitlines() if line.strip()]
+    return len(lines) == 1 and lines[0] == nonce
+
+
 def _nonce_ok(nonce: str, assistant_text: str, parsed_ok: bool, raw: str) -> tuple[bool, str]:
     if not nonce:
         return True, ""
-    if parsed_ok and nonce in (assistant_text or ""):
+    if parsed_ok and _assistant_matches_nonce(assistant_text, nonce):
         return True, ""
-    if nonce in (raw or "") and nonce not in (assistant_text or ""):
+    if nonce in (raw or "") and not _assistant_matches_nonce(assistant_text, nonce):
         return False, "smoke_echo_only"
     return False, "nonce_missing"
 
@@ -261,7 +342,24 @@ def run_shadow_probe(
 ) -> ShadowProbeResult:
     argv = [str(part) for part in cmd]
     probe_id = secrets.token_hex(8)
+    resolved_home = _resolved_hflow_home(hflow_home)
     probe_root = sandbox_base_dir(hflow_home) / probe_id
+    if (
+        path_inside_protected_cli_home(resolved_home)
+        or path_inside_protected_cli_home(sandbox_base_dir(hflow_home))
+        or path_inside_protected_cli_home(probe_root)
+    ):
+        return ShadowProbeResult(
+            ok=False,
+            cli=cli,
+            model_id=model_id,
+            sandbox_mode="shadow",
+            probe_root=str(probe_root),
+            host_untouched=True,
+            sandbox_exec_used=False,
+            reason="protected_host_cli_home",
+            details={"hflow_home": str(resolved_home), "probe_root": str(probe_root)},
+        )
     probe_root.mkdir(parents=True, exist_ok=True)
     before = snapshot_host_cli_home_meta(cli)
     shadow_env = build_shadow_env(cli, probe_root, base_env=base_env, hflow_home=hflow_home)
@@ -322,10 +420,11 @@ def run_shadow_probe(
         and host_untouched
         and nonce_pass
     )
-    if not ok and not reason:
-        if not host_untouched:
-            reason = "host_mutated"
-        elif not nonce_pass:
+    if not host_untouched:
+        ok = False
+        reason = "host_cli_home_mutated"
+    elif not ok and not reason:
+        if not nonce_pass:
             reason = nonce_reason or "nonce_missing"
         elif returncode not in (0, None):
             reason = f"exit_{returncode}"
