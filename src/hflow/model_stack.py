@@ -3128,6 +3128,21 @@ class ModelStack:
         low = target.lower()
         if low in disabled:
             return f"Model '{target}' is disabled for executor '{cli}' in config"
+        if cli == "omp" and "/" in low:
+            suffix_disabled = any(item.endswith("/" + low) for item in disabled)
+            if suffix_disabled:
+                try:
+                    entry = self.catalog(refresh=False).cli_entry(cli)
+                    live_models = entry.models if entry is not None else []
+                except Exception:
+                    live_models = []
+                now = time.time()
+                live_matches = [
+                    m for m in _find_catalog_models(live_models, target, cli=cli)
+                    if not _is_retired_model(m, now)
+                ]
+                if not live_matches:
+                    return f"Model '{target}' is disabled for executor '{cli}' in config"
         for pat in self._global_exclude_patterns():
             if low == pat.lower() or _matches_pattern(target, pat):
                 return f"Model '{target}' matches excluded pattern '{pat}' in config"
@@ -3506,12 +3521,16 @@ class ModelStack:
         if not pin_id and policy == "pin":
             pin_id = rule.previous_stable or rule.fallback_model
         if pin_id:
-            matched_pin = _find_catalog_model(cli_models, pin_id)
-            if rule.cli == "grok" and self._grok_model_disallowed(pin_id, matched_pin):
+            matched_pin = _find_catalog_model(cli_models, pin_id, cli=rule.cli)
+            canonical_pin = matched_pin.model_id if matched_pin is not None else pin_id
+            if rule.cli == "grok" and self._grok_model_disallowed(canonical_pin, matched_pin):
                 pin_warning = f"Pinned model '{pin_id}' for '{canon}' is disallowed on Grok CLI"
-            elif not provider_allowed(pin_id):
+            elif not provider_allowed(canonical_pin):
                 pin_warning = f"Pinned model '{pin_id}' for '{canon}' is disallowed by provider policy"
-            elif disabled_reason := self._configured_model_disabled_reason(rule.cli, pin_id):
+            elif disabled_reason := (
+                self._configured_model_disabled_reason(rule.cli, pin_id)
+                or self._configured_model_disabled_reason(rule.cli, canonical_pin)
+            ):
                 pin_warning = f"Pinned model '{pin_id}' for '{canon}' was rejected: {disabled_reason}"
             else:
                 can_validate = cli_entry is not None and cli_entry.ok and bool(cli_entry.models)
@@ -3519,16 +3538,16 @@ class ModelStack:
                     fam = (
                         matched_pin.family
                         if (matched_pin is not None and matched_pin.family and matched_pin.family != "unknown")
-                        else detect_model_family(pin_id)
+                        else detect_model_family(canonical_pin)
                     )
                     return ResolvedSlot(
                         slot=canon,
                         cli=rule.cli,
                         tier=rule.tier,
-                        model_id=pin_id,
-                        effective_model=pin_id,
+                        model_id=canonical_pin,
+                        effective_model=canonical_pin,
                         model_family=fam if fam != "unknown" else rule.family,
-                        quota_bucket=quota_for(pin_id),
+                        quota_bucket=quota_for(canonical_pin),
                         source="pin",
                         score=1.0,
                         pinned=True,
@@ -3748,6 +3767,8 @@ class ModelStack:
                     if not allowed:
                         unavailable_warning = f"Fallback model '{fb}' for '{canon}' is disallowed by slot policy"
                         fb = ""
+                    else:
+                        fb = allowed[0].model_id
         elif fb:
             if not provider_allowed(fb):
                 unavailable_warning = f"Fallback model '{fb}' for '{canon}' is disallowed by provider policy"

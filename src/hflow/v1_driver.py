@@ -1890,6 +1890,30 @@ def _open_ledger_for_backoff(ledger_db: str | Path | None = None):
         return None
 
 
+def model_backoff_keys(
+    stack: model_stack.ModelStack,
+    cli: str,
+    model_id: str,
+) -> list[str]:
+    """Return canonical ``cli:model`` health keys for ``model_id`` (expanding OMP short selectors)."""
+    mid = str(model_id or "").strip()
+    if not mid:
+        return []
+    keys = [f"{cli}:{mid}"]
+    if cli == "omp" and "/" in mid:
+        try:
+            cat = stack.catalog(refresh=False)
+            entry = cat.cli_entry(cli) if cat is not None else None
+            if entry is not None and entry.models:
+                for match in model_stack._find_catalog_models(entry.models, mid, cli=cli):
+                    full_key = f"{cli}:{match.model_id}"
+                    if full_key not in keys:
+                        keys.append(full_key)
+        except Exception:
+            pass
+    return keys
+
+
 def is_health_in_active_backoff(health: Any, *, now: float | None = None) -> bool:
     """Return True when ``health`` represents an unexpired backoff or permanent block."""
     if health is None:
@@ -1939,13 +1963,15 @@ def resolve_canary_backoff_fallback(
     check_hosts = tuple(dict.fromkeys(h for h in (host_ids or (host_id,)) if h)) or ("local",)
 
     def _is_blocked(mid: str) -> bool:
+        keys = model_backoff_keys(stack, cli, mid)
         for hk in check_hosts:
-            try:
-                health = ledger.get_runner_health(f"{cli}:{mid}", host_id=hk)
-            except Exception:
-                continue
-            if is_health_in_active_backoff(health, now=check_now):
-                return True
+            for key in keys:
+                try:
+                    health = ledger.get_runner_health(key, host_id=hk)
+                except Exception:
+                    continue
+                if is_health_in_active_backoff(health, now=check_now):
+                    return True
         return False
 
     if not _is_blocked(current_model):
@@ -2146,17 +2172,18 @@ def _interactive_runner_command(
             model = model or model_stack.GROK_CLI_FALLBACK_MODEL
             if rule is not None and rule.slot != "grok" and (reason := _grok_slot_block_reason(stack, slot, cli, rule)):
                 raise ValueError(reason)
-        if reason := runner_model_block_reason(stack, cli, model):
-            raise ValueError(reason)
     if model.strip():
+        if reason := runner_model_block_reason(stack, cli, model.strip()):
+            raise ValueError(reason)
         backoff_ledger = _open_ledger_for_backoff(ledger_db)
         if backoff_ledger is not None:
-            try:
-                model_health = backoff_ledger.get_runner_health(f"{cli}:{model.strip()}", host_id="local")
-            except Exception:
-                model_health = None
-            if is_health_in_active_backoff(model_health):
-                raise ValueError(f"Model '{cli}:{model.strip()}' is currently in backoff")
+            for mkey in model_backoff_keys(stack, cli, model.strip()):
+                try:
+                    model_health = backoff_ledger.get_runner_health(mkey, host_id="local")
+                except Exception:
+                    model_health = None
+                if is_health_in_active_backoff(model_health):
+                    raise ValueError(f"Model '{mkey}' is currently in backoff")
     if telemetry_out is not None:
         canon_cli = executor_manifest.canonical_cli_name(cli)
         telem_model = (effective_model or model).strip()

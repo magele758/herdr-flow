@@ -2207,6 +2207,114 @@ class ManifestDriverWiringTests(unittest.TestCase):
                     with self.assertRaises(ValueError):
                         resources.ResourceManager(nocat_ledger).build_headless_cmd("grok", "go")
 
+                    # 8) OMP short-selector fallback canonicalizes to full catalog ID and enforces split
+                    #    node-id / SSH-alias backoff in both usable_fleet_nodes and build_headless_cmd.
+                    from hflow.contracts import FleetNode
+                    split_cat = model_stack.CatalogSnapshot(
+                        clis={
+                            "omp": model_stack.CliCatalogEntry(
+                                binary="omp",
+                                ok=True,
+                                models=[
+                                    model_stack.DiscoveredModel(
+                                        cli="omp", model_id="gateway/zai/glm-4",
+                                        provider="gateway", family="glm", source="omp",
+                                    ),
+                                    model_stack.DiscoveredModel(
+                                        cli="omp", model_id="canary-gateway/glm-5",
+                                        provider="canary-gateway", family="glm", source="omp",
+                                    ),
+                                ],
+                            ),
+                        }
+                    )
+                    model_stack.save_catalog(split_cat)
+                    (hflow_home / "config.json").write_text(json.dumps({
+                        "model_stack": {
+                            "slots": {
+                                "omp": {
+                                    "family": "glm",
+                                    "include_patterns": ["*glm-5*"],
+                                    "policy": "canary",
+                                    "previous_stable": "zai/glm-4",
+                                    "fallback_model": "zai/glm-4",
+                                    "canary_model": "canary-gateway/glm-5",
+                                    "canary_ratio": 0.5,
+                                }
+                            }
+                        }
+                    }), encoding="utf-8")
+                    with patch("hflow.model_stack.random.random", return_value=0.9):
+                        resolved_short = model_stack.ModelStack().resolve_slot("omp", refresh=False)
+                        self.assertEqual(resolved_short.model_id, "gateway/zai/glm-4")
+                    split_ledger = Ledger(db_path=root / "split-node-backoff.db")
+                    split_rm = resources.ResourceManager(split_ledger)
+                    split_rm.record_runtime_failure(
+                        "omp", "usage limit reached", host_id="node-1",
+                        binary="omp", model_id="gateway/zai/glm-4", policy="canary",
+                    )
+                    split_rm.record_runtime_failure(
+                        "omp", "usage limit reached", host_id="ubuntu-alias",
+                        binary="omp", model_id="canary-gateway/glm-5", policy="canary",
+                    )
+                    split_node = FleetNode("node-1", "ubuntu-alias", is_local=False, online=True, available_clis=["omp"])
+                    with patch("hflow.model_stack.random.random", return_value=0.9):
+                        prof = split_rm._profile("omp")
+                        self.assertIsNotNone(prof)
+                        self.assertEqual(split_rm.usable_fleet_nodes(prof, [split_node]), [])
+                        with self.assertRaises(ValueError):
+                            split_rm.build_headless_cmd("omp", "go", host_ids=("node-1", "ubuntu-alias"))
+
+                    # 9) Partial-refresh OMP catalog with disabled full ID still rejects short selector.
+                    partial_cat = model_stack.CatalogSnapshot(
+                        clis={
+                            "omp": model_stack.CliCatalogEntry(
+                                binary="omp",
+                                ok=False,
+                                snapshot_unconfirmed=True,
+                                models=[
+                                    model_stack.DiscoveredModel(
+                                        cli="omp", model_id="gateway/zai/glm-4",
+                                        provider="gateway", family="glm", source="omp",
+                                    ),
+                                    model_stack.DiscoveredModel(
+                                        cli="omp", model_id="canary-gateway/glm-5",
+                                        provider="canary-gateway", family="glm", source="omp",
+                                    ),
+                                ],
+                            ),
+                        }
+                    )
+                    model_stack.save_catalog(partial_cat)
+                    (hflow_home / "config.json").write_text(json.dumps({
+                        "executors": {
+                            "omp": {"disabled_models": ["gateway/zai/glm-4"]},
+                        },
+                        "model_stack": {
+                            "slots": {
+                                "omp": {
+                                    "family": "glm",
+                                    "include_patterns": ["*glm-5*"],
+                                    "policy": "canary",
+                                    "previous_stable": "zai/glm-4",
+                                    "fallback_model": "zai/glm-4",
+                                    "canary_model": "canary-gateway/glm-5",
+                                    "canary_ratio": 0.5,
+                                }
+                            }
+                        },
+                    }), encoding="utf-8")
+                    with patch("hflow.model_stack.random.random", return_value=0.9):
+                        self.assertEqual(model_stack.ModelStack().resolve_slot("omp", refresh=False).source, "unavailable")
+                        with self.assertRaises(ValueError):
+                            v1_driver._interactive_runner_command("omp", "go", hflow_home, str(hflow_home))
+                        with self.assertRaises(ValueError):
+                            v1_driver._interactive_runner_command("omp:zai/glm-4", "go", hflow_home, str(hflow_home))
+                        with self.assertRaises(ValueError):
+                            resources.ResourceManager(split_ledger).build_headless_cmd("omp", "go")
+                        with self.assertRaises(ValueError):
+                            resources.ResourceManager(split_ledger).build_headless_cmd("omp:zai/glm-4", "go")
+
 
 if __name__ == "__main__":
     unittest.main()

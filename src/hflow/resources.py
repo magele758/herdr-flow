@@ -879,9 +879,11 @@ class ResourceManager:
                 )
         now = time.time()
         if ":" in runner_id and executor is not None:
-            canonical_model_key = f"{executor[0]}:{runner_id.split(':', 1)[1]}"
-            if canonical_model_key != runner_id:
-                canon_cached = self.ledger.get_runner_health(canonical_model_key)
+            explicit_mid = runner_id.split(":", 1)[1]
+            for canon_key in v1_driver.model_backoff_keys(stack, executor[0], explicit_mid):
+                if canon_key == runner_id:
+                    continue
+                canon_cached = self.ledger.get_runner_health(canon_key)
                 if not force and canon_cached is not None and canon_cached.failure_domain != "config":
                     if canon_cached.retry_after > now:
                         return canon_cached
@@ -1146,21 +1148,29 @@ class ResourceManager:
                 node_profile = self._configured_profile(profile.id, stack, executor, host_ids=host_keys)
                 if node_profile is None:
                     continue
-                node_model_key = f"{executor[0]}:{node_profile.model_id}" if node_profile.model_id else ""
-                if node_model_key and any(
+                node_keys = v1_driver.model_backoff_keys(stack, executor[0], node_profile.model_id)
+                if node_keys and any(
                     v1_driver.is_health_in_active_backoff(
-                        self.ledger.get_runner_health(node_model_key, host_key), now=now,
+                        self.ledger.get_runner_health(nkey, host_key), now=now,
                     )
                     for host_key in host_keys
+                    for nkey in node_keys
                 ):
                     continue
-            elif scoped_key:
+            elif scoped_key or (executor is not None and profile.model_id):
+                check_keys = list(dict.fromkeys([
+                    *(v1_driver.model_backoff_keys(stack, executor[0], profile.model_id) if executor is not None and profile.model_id else []),
+                    *([scoped_key] if scoped_key else []),
+                ]))
                 for host_key in host_keys:
-                    health = self.ledger.get_runner_health(scoped_key, host_key)
-                    if health is not None and not health.is_usable(now=now):
-                        if not (health.retry_after > 0 and now >= health.retry_after):
-                            node_ok = False
-                            break
+                    for ckey in check_keys:
+                        health = self.ledger.get_runner_health(ckey, host_key)
+                        if health is not None and not health.is_usable(now=now):
+                            if not (health.retry_after > 0 and now >= health.retry_after):
+                                node_ok = False
+                                break
+                    if not node_ok:
+                        break
                 if not node_ok:
                     continue
             usable.append(node)
@@ -1477,12 +1487,13 @@ class ResourceManager:
             raise ValueError(f"Runner does not support read-only execution: {runner}")
         if profile.id != "mock" and executor is not None and profile.model_id:
             for hk in check_hosts:
-                try:
-                    model_health = self.ledger.get_runner_health(f"{executor[0]}:{profile.model_id}", host_id=hk)
-                except Exception:
-                    model_health = None
-                if v1_driver.is_health_in_active_backoff(model_health):
-                    raise ValueError(f"Model '{executor[0]}:{profile.model_id}' is currently in backoff")
+                for mkey in v1_driver.model_backoff_keys(stack, executor[0], profile.model_id):
+                    try:
+                        model_health = self.ledger.get_runner_health(mkey, host_id=hk)
+                    except Exception:
+                        model_health = None
+                    if v1_driver.is_health_in_active_backoff(model_health):
+                        raise ValueError(f"Model '{mkey}' is currently in backoff")
         if profile.id == "mock":
             if telemetry_out is not None:
                 telemetry_out.update({
