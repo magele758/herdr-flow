@@ -33,7 +33,11 @@ class GitSnapshotTests(unittest.TestCase):
         self.git("config", "user.name", "Snapshot Test")
         self.git("config", "user.email", "snapshot@example.invalid")
         self.git("config", "commit.gpgsign", "false")
-        (self.repo / ".gitignore").write_text("node_modules/\n", encoding="utf-8")
+        hydration_env = patch.dict(os.environ)
+        hydration_env.start()
+        self.addCleanup(hydration_env.stop)
+        os.environ.pop("HFLOW_WORKSPACE_HYDRATION", None)
+        (self.repo / ".gitignore").write_text("node_modules/\ndist/\n", encoding="utf-8")
         (self.repo / "tracked.txt").write_text("HEAD contents\n", encoding="utf-8")
         (self.repo / "deleted.txt").touch()
         self.git("add", "-A")
@@ -67,7 +71,19 @@ class GitSnapshotTests(unittest.TestCase):
         (self.repo / "new file.txt").write_text("new bytes\n", encoding="utf-8")
         modules = self.repo / "node_modules"
         modules.mkdir()
-        (modules / "ignored").touch()
+        (modules / "ignored").write_text("repo-modules\n", encoding="utf-8")
+        dist = self.repo / "dist"
+        dist.mkdir()
+        (dist / "bundle.js").write_text("repo-dist\n", encoding="utf-8")
+        pkg = self.repo / "packages" / "pkg"
+        pkg.mkdir(parents=True)
+        (pkg / "package.json").write_text('{"name":"pkg"}\n', encoding="utf-8")
+        pkg_modules = pkg / "node_modules"
+        pkg_modules.mkdir()
+        (pkg_modules / "nested").write_text("repo-pkg-modules\n", encoding="utf-8")
+        pkg_dist = pkg / "dist"
+        pkg_dist.mkdir()
+        (pkg_dist / "pkg.js").write_text("repo-pkg-dist\n", encoding="utf-8")
         index = (self.repo / ".git" / "index").read_bytes()
         status = self.git("status", "--porcelain=v1", "--untracked-files=all")
 
@@ -89,12 +105,48 @@ class GitSnapshotTests(unittest.TestCase):
         self.assertEqual((destination / "tracked.txt").read_text(), "working version\n")
         self.assertEqual((destination / "new file.txt").read_text(), "new bytes\n")
         self.assertFalse((destination / "deleted.txt").exists())
-        self.assertTrue((destination / "node_modules").is_symlink())
-        self.assertEqual((destination / "node_modules").resolve(), modules)
+        self.assertTrue((destination / "node_modules").exists())
+        self.assertEqual((destination / "node_modules" / "ignored").read_text(), "repo-modules\n")
+        self.assertTrue((destination / "dist").exists())
+        self.assertEqual((destination / "dist" / "bundle.js").read_text(), "repo-dist\n")
+        self.assertTrue((destination / "packages" / "pkg" / "node_modules").exists())
+        self.assertEqual(
+            (destination / "packages" / "pkg" / "node_modules" / "nested").read_text(), "repo-pkg-modules\n",
+        )
+        self.assertTrue((destination / "packages" / "pkg" / "dist").exists())
+        self.assertEqual((destination / "packages" / "pkg" / "dist" / "pkg.js").read_text(), "repo-pkg-dist\n")
+
+        (destination / "dist" / "bundle.js").write_text("mutated-dist\n", encoding="utf-8")
+        self.assertEqual((self.repo / "dist" / "bundle.js").read_text(), "repo-dist\n")
+        dest_modules = destination / "node_modules"
+        if not dest_modules.is_symlink():
+            (dest_modules / "ignored").write_text("mutated-modules\n", encoding="utf-8")
+            self.assertEqual((modules / "ignored").read_text(), "repo-modules\n")
+        self.assertEqual(self.git("status", "--porcelain", cwd=destination), "")
+
+        linked = self.root / "symlink-mode"
+        materialize_worktree(str(self.repo), "symlink-mode", snapshot, linked, hydration_mode="symlink")
+        self.assertTrue((linked / "node_modules").is_symlink())
+        self.assertEqual((linked / "node_modules").resolve(), modules)
 
         second = self.root / "without-link"
         materialize_worktree(str(self.repo), "without-link", snapshot, second, symlink_node_modules=False)
         self.assertFalse((second / "node_modules").exists())
+        self.assertFalse((second / "dist").exists())
+
+        off = self.root / "hydration-off"
+        materialize_worktree(str(self.repo), "hydration-off", snapshot, off, hydration_mode="off")
+        self.assertFalse((off / "node_modules").exists())
+        self.assertFalse((off / "dist").exists())
+
+        source = self.root / "linked-source"
+        materialize_worktree(str(self.repo), "linked-source", snapshot, source, symlink_node_modules=False)
+        (source / "dist").mkdir()
+        (source / "dist" / "fresh.js").write_text("from-source\n", encoding="utf-8")
+        hydrated = self.root / "from-source"
+        materialize_worktree(str(self.repo), "from-source", snapshot, hydrated, source_dir=source)
+        self.assertEqual((hydrated / "dist" / "fresh.js").read_text(), "from-source\n")
+        self.assertFalse((self.repo / "dist" / "fresh.js").exists())
 
     def test_snapshot_uses_linked_source_head_and_does_not_modify_it(self):
         source = self.root / "source"

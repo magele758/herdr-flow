@@ -955,9 +955,9 @@ class HerdrFleetWorkerExecutor:
     def create_worktree(self, repo_path: str, branch: str, *, source_dir: str, base_sha: str = "") -> str:
         repo = str(Path(repo_path).resolve())
         base = base_sha or memory_ops.freeze_git_snapshot(repo, source_dir)
-        return self._materialize(repo, branch, base)
+        return self._materialize(repo, branch, base, source_dir=source_dir)
 
-    def _materialize(self, repo: str, branch: str, base: str, *, audit: bool = False) -> str:
+    def _materialize(self, repo: str, branch: str, base: str, *, audit: bool = False, source_dir: str = "") -> str:
         root = Path(tempfile.mkdtemp(prefix="hflow-")).resolve()
         path = root / "worktree"
         try:
@@ -973,7 +973,7 @@ class HerdrFleetWorkerExecutor:
         try:
             if audit:
                 return str(memory_ops.materialize_worktree(repo, branch, base, path, symlink_node_modules=False))
-            return str(memory_ops.materialize_worktree(repo, branch, base, path))
+            return str(memory_ops.materialize_worktree(repo, branch, base, path, source_dir=source_dir or repo))
         except Exception:
             self._remove_worktree(str(path), repo)
             _git(repo, "branch", "-D", "--", branch)

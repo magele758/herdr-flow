@@ -35,6 +35,7 @@ from .contracts import (
     new_id,
 )
 from .ledger import Ledger
+from .workspace_hydration import hydrate_workspace, resolve_hydration_policy
 
 
 class MemoryValidationError(ValueError):
@@ -295,6 +296,8 @@ def materialize_worktree(
     worktree_dir: Path,
     *,
     symlink_node_modules: bool = True,
+    source_dir: str | Path | None = None,
+    hydration_mode: str | None = None,
 ) -> Path:
     """Create an isolated worktree anchored at the supplied commit ID."""
     repo = Path(_git(Path(repo_path), "rev-parse", "--show-toplevel"))
@@ -305,20 +308,14 @@ def materialize_worktree(
     if not commit.startswith(base_sha.lower()):
         raise RuntimeError(f"Worktree base did not resolve to the requested commit: {base_sha!r}")
 
-    original_modules = repo / "node_modules"
-    link_modules = (
-        symlink_node_modules
-        and original_modules.is_dir()
-        and _git_result(repo, "check-ignore", "-q", "--", "node_modules/").returncode == 0
-        and not _git(repo, "ls-files", "--", "node_modules")
-    )
     _git(repo, "worktree", "add", "-B", branch, str(destination), commit)
-    modules = destination / "node_modules"
-    if link_modules and not os.path.lexists(modules):
-        try:
-            modules.symlink_to(original_modules, target_is_directory=True)
-        except OSError as exc:
-            raise RuntimeError(f"Could not link node_modules in {destination}: {exc}") from exc
+    if symlink_node_modules and hydration_mode != "off":
+        hydrate_workspace(
+            source_dir or repo,
+            destination,
+            repo_root=repo,
+            policy=resolve_hydration_policy(repo, mode=hydration_mode),
+        )
     return destination
 
 
