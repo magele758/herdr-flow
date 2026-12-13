@@ -3206,6 +3206,244 @@ class HerdrAppModProbeTests(unittest.TestCase):
                 with self.assertRaises(ValueError):
                     resources.ResourceManager(l_ov).build_headless_cmd("claude:opus", "go")
 
+    def test_audit_vrd_6ce1_four_regressions(self) -> None:
+        from hflow import model_stack
+        from hflow.contracts import FleetNode, RunnerHealth
+
+        with TemporaryDirectory() as tmp, _isolated_cli_home() as fake_home:
+            root = Path(tmp)
+            hflow_home = root / "hflow-home"
+            hflow_home.mkdir()
+
+            # 1a) Native default excluded by slot `exclude_patterns` with NO alternative in catalog -> `unavailable` (both v1 & v3 fail closed).
+            (fake_home / ".claude" / "settings.json").write_text(
+                json.dumps({"model": "opus", "env": {"ANTHROPIC_DEFAULT_OPUS_MODEL": "proxy/claude-opus-4-6"}}),
+                encoding="utf-8",
+            )
+            only_opus_cat = model_stack.CatalogSnapshot(
+                clis={
+                    "claude": model_stack.CliCatalogEntry(
+                        binary="claude",
+                        ok=True,
+                        default_model="opus",
+                        models=[
+                            model_stack.DiscoveredModel(cli="claude", model_id="opus", family="claude", source="claude"),
+                        ],
+                    )
+                }
+            )
+            (hflow_home / "config.json").write_text(json.dumps({
+                "model_stack": {"slots": {"claude": {"exclude_patterns": ["proxy/claude-opus-*"]}}},
+            }), encoding="utf-8")
+            clean_env = {
+                "HFLOW_HOME": str(hflow_home),
+                "ANTHROPIC_MODEL": "",
+                "ANTHROPIC_DEFAULT_OPUS_MODEL": "",
+                "ANTHROPIC_DEFAULT_SONNET_MODEL": "",
+                "ANTHROPIC_DEFAULT_HAIKU_MODEL": "",
+                "CLAUDE_CODE_SUBAGENT_MODEL": "",
+            }
+            l_1a = Ledger(db_path=root / "vrd-6ce1-1a.db")
+            with mock.patch.dict(os.environ, clean_env, clear=False):
+                model_stack.save_catalog(only_opus_cat)
+                res_1a = model_stack.ModelStack().resolve_slot("claude", refresh=False)
+                self.assertEqual(res_1a.source, "unavailable")
+                self.assertEqual(res_1a.model_id, "")
+                with self.assertRaises(ValueError):
+                    v1_driver._interactive_runner_command("claude", "go", hflow_home, str(hflow_home), ledger_db=l_1a.db_path)
+                with self.assertRaises(ValueError):
+                    resources.ResourceManager(l_1a).build_headless_cmd("claude", "go")
+
+            # 1b) Slot `exclude_patterns` + alternative exists in catalog + `model_flag=""` -> refuses flag-less launch of excluded native default.
+            with_sonnet_cat = model_stack.CatalogSnapshot(
+                clis={
+                    "claude": model_stack.CliCatalogEntry(
+                        binary="claude",
+                        ok=True,
+                        default_model="opus",
+                        models=[
+                            model_stack.DiscoveredModel(cli="claude", model_id="opus", family="claude", source="claude"),
+                            model_stack.DiscoveredModel(cli="claude", model_id="claude-sonnet-4-6", family="claude", source="claude"),
+                        ],
+                    )
+                }
+            )
+            (hflow_home / "config.json").write_text(json.dumps({
+                "executors": {"claude": {"model_flag": ""}},
+                "model_stack": {"slots": {"claude": {"exclude_patterns": ["proxy/claude-opus-*"]}}},
+            }), encoding="utf-8")
+            l_1b = Ledger(db_path=root / "vrd-6ce1-1b.db")
+            with mock.patch.dict(os.environ, clean_env, clear=False):
+                model_stack.save_catalog(with_sonnet_cat)
+                with self.assertRaises(ValueError):
+                    v1_driver._interactive_runner_command("claude", "go", hflow_home, str(hflow_home), ledger_db=l_1b.db_path)
+                rm_1b = resources.ResourceManager(l_1b)
+                with self.assertRaises(ValueError):
+                    rm_1b.build_headless_cmd("claude", "go")
+                probe_1b = rm_1b.probe_runner_health("claude", force=True)
+                self.assertEqual(probe_1b.status, "blocked")
+                self.assertEqual(probe_1b.failure_domain, "config")
+
+            # Sanity: unmodified built-in `claude` slot with native `"default"` is NOT falsely rejected by DEFAULT_SLOT_RULES meta-excludes.
+            (fake_home / ".claude" / "settings.json").write_text(
+                json.dumps({"model": "default"}),
+                encoding="utf-8",
+            )
+            (hflow_home / "config.json").write_text(json.dumps({}), encoding="utf-8")
+            l_def = Ledger(db_path=root / "vrd-6ce1-default.db")
+            with mock.patch.dict(os.environ, clean_env, clear=False):
+                res_def = model_stack.ModelStack().resolve_slot("claude", refresh=False)
+                self.assertEqual(res_def.source, "native")
+                v1_def = v1_driver._interactive_runner_command("claude", "go", hflow_home, str(hflow_home), ledger_db=l_def.db_path)
+                v3_def = resources.ResourceManager(l_def).build_headless_cmd("claude", "go")
+                self.assertIn("claude", v1_def)
+                self.assertEqual(v3_def[0], "claude")
+
+            # 2) Remote SSH host with omitted `--model` (`model_flag=""`) + `disabled_models` -> fail closed in both `build_headless_cmd` and `usable_fleet_nodes`.
+            (fake_home / ".claude" / "settings.json").write_text(
+                json.dumps({"model": "sonnet"}),
+                encoding="utf-8",
+            )
+            (hflow_home / "config.json").write_text(json.dumps({
+                "executors": {"claude": {"model_flag": "", "disabled_models": ["glm-5"]}},
+            }), encoding="utf-8")
+            l_2 = Ledger(db_path=root / "vrd-6ce1-2.db")
+            with mock.patch.dict(os.environ, clean_env, clear=False):
+                model_stack.save_catalog(with_sonnet_cat)
+                rm_2 = resources.ResourceManager(l_2)
+                with self.assertRaises(ValueError):
+                    rm_2.build_headless_cmd("claude", "go", host_ids=("gpu-1",))
+                prof_2 = rm_2._profile("claude")
+                self.assertIsNotNone(prof_2)
+                remote_node = FleetNode(
+                    id="gpu-1",
+                    host_alias="gpu-1",
+                    is_local=False,
+                    online=True,
+                    available_clis=("claude",),
+                )
+                self.assertEqual(rm_2.usable_fleet_nodes(prof_2, [remote_node]), [])
+
+            # 3) Claude context-suffix backoff isolation: `[1m]` backoff must NOT block `[200k]`, while `[200k]` and unsuffixed DO block `[200k]`, and `[1m]` STILL blocks unsuffixed.
+            (fake_home / ".claude" / "settings.json").write_text(
+                json.dumps({"env": {"ANTHROPIC_DEFAULT_OPUS_MODEL": "proxy/opus-x[1m]"}}),
+                encoding="utf-8",
+            )
+            (hflow_home / "config.json").write_text(json.dumps({}), encoding="utf-8")
+            future_retry = time.time() + 300.0
+            with mock.patch.dict(os.environ, clean_env, clear=False):
+                # 3a: Backoff ONLY on `claude:proxy/opus-x[1m]` (written via `record_runtime_failure` preserving suffix).
+                l_3a = Ledger(db_path=root / "vrd-6ce1-3a.db")
+                rm_3a = resources.ResourceManager(l_3a)
+                rec = rm_3a.record_runtime_failure(
+                    "claude:proxy/opus-x[1m]",
+                    "usage limit reached",
+                    binary="claude",
+                    model_id="proxy/opus-x[1m]",
+                )
+                self.assertEqual(rec.runner_id, "claude:proxy/opus-x[1m]")
+                # `opus[200k]` and `proxy/opus-x[200k]` are ALLOWED in both v1 and v3!
+                v1_200k = v1_driver._interactive_runner_command("claude:opus[200k]", "go", hflow_home, str(hflow_home), ledger_db=l_3a.db_path)
+                v3_200k = rm_3a.build_headless_cmd("claude:opus[200k]", "go")
+                self.assertIn("opus[200k]", v1_200k)
+                self.assertIn("opus[200k]", v3_200k)
+                self.assertIn("proxy/opus-x[200k]", rm_3a.build_headless_cmd("claude:proxy/opus-x[200k]", "go"))
+                # Unsuffixed `proxy/opus-x` and `opus` (which keeps bound `[1m]`) remain BLOCKED!
+                with self.assertRaises(ValueError):
+                    rm_3a.build_headless_cmd("claude:proxy/opus-x", "go")
+                with self.assertRaises(ValueError):
+                    rm_3a.build_headless_cmd("claude:opus", "go")
+                with self.assertRaises(ValueError):
+                    v1_driver._interactive_runner_command("claude:opus", "go", hflow_home, str(hflow_home), ledger_db=l_3a.db_path)
+
+                # 3b: Backoff ONLY on `claude:proxy/opus-x[200k]` blocks `claude:opus[200k]` in BOTH v1 & v3.
+                l_3b = Ledger(db_path=root / "vrd-6ce1-3b.db")
+                l_3b.upsert_runner_health(
+                    RunnerHealth("claude:proxy/opus-x[200k]", "local", "degraded", "rate_limit", "429", time.time(), future_retry)
+                )
+                with self.assertRaises(ValueError):
+                    v1_driver._interactive_runner_command("claude:opus[200k]", "go", hflow_home, str(hflow_home), ledger_db=l_3b.db_path)
+                with self.assertRaises(ValueError):
+                    resources.ResourceManager(l_3b).build_headless_cmd("claude:opus[200k]", "go")
+
+                # 3c: Backoff on unsuffixed `claude:proxy/opus-x` blocks `claude:opus[200k]` too.
+                l_3c = Ledger(db_path=root / "vrd-6ce1-3c.db")
+                l_3c.upsert_runner_health(
+                    RunnerHealth("claude:proxy/opus-x", "local", "degraded", "rate_limit", "429", time.time(), future_retry)
+                )
+                with self.assertRaises(ValueError):
+                    v1_driver._interactive_runner_command("claude:opus[200k]", "go", hflow_home, str(hflow_home), ledger_db=l_3c.db_path)
+                with self.assertRaises(ValueError):
+                    resources.ResourceManager(l_3c).build_headless_cmd("claude:opus[200k]", "go")
+
+            # 4) Canary slot + `model_flag=""`: telemetry reports actual launched native default (`sonnet` bound to `glm-5`, NOT un-sent canary `opus`),
+            #    so runtime failure backoff targets `claude:sonnet` and leaves `claude:opus` untouched.
+            (fake_home / ".claude" / "settings.json").write_text(
+                json.dumps({"model": "sonnet", "env": {"ANTHROPIC_DEFAULT_SONNET_MODEL": "glm-5"}}),
+                encoding="utf-8",
+            )
+            canary_cat = model_stack.CatalogSnapshot(
+                clis={
+                    "claude": model_stack.CliCatalogEntry(
+                        binary="claude",
+                        ok=True,
+                        default_model="sonnet",
+                        models=[
+                            model_stack.DiscoveredModel(cli="claude", model_id="opus", family="claude", source="claude"),
+                            model_stack.DiscoveredModel(cli="claude", model_id="sonnet", family="claude", source="claude"),
+                        ],
+                    )
+                }
+            )
+            (hflow_home / "config.json").write_text(json.dumps({
+                "executors": {"claude": {"model_flag": ""}},
+                "model_stack": {
+                    "slots": {
+                        "claude": {
+                            "policy": "canary",
+                            "canary_model": "opus",
+                            "previous_stable": "sonnet",
+                            "canary_ratio": 1.0,
+                        }
+                    }
+                },
+            }), encoding="utf-8")
+            l_4 = Ledger(db_path=root / "vrd-6ce1-4.db")
+            with mock.patch.dict(os.environ, clean_env, clear=False):
+                model_stack.save_catalog(canary_cat)
+                v1_telem: dict[str, Any] = {}
+                v1_cmd4 = v1_driver._interactive_runner_command(
+                    "claude", "go", hflow_home, str(hflow_home), telemetry_out=v1_telem, ledger_db=l_4.db_path,
+                )
+                self.assertNotIn("opus", v1_cmd4)
+                self.assertEqual(v1_telem["model_id"], "sonnet")
+                self.assertEqual(v1_telem["policy"], "canary")
+                self.assertEqual(v1_telem["model_family"], "glm")
+
+                rm_4 = resources.ResourceManager(l_4)
+                v3_telem: dict[str, Any] = {}
+                v3_cmd4 = rm_4.build_headless_cmd("claude", "go", telemetry_out=v3_telem)
+                self.assertNotIn("opus", v3_cmd4)
+                self.assertEqual(v3_telem["model_id"], "sonnet")
+                self.assertEqual(v3_telem["policy"], "canary")
+                self.assertEqual(v3_telem["model_family"], "glm")
+
+                # Recording runtime failure from telemetry backs off `claude:sonnet` (NOT `claude:opus`) and blocks subsequent flag-less launches.
+                fail_h = rm_4.record_runtime_failure(
+                    "claude",
+                    "usage limit reached",
+                    binary=v3_telem["binary"],
+                    model_id=v3_telem["model_id"],
+                    policy=v3_telem["policy"],
+                )
+                self.assertEqual(fail_h.runner_id, "claude:sonnet")
+                self.assertIsNone(l_4.get_runner_health("claude:opus", host_id="local"))
+                with self.assertRaises(ValueError):
+                    v1_driver._interactive_runner_command("claude", "go", hflow_home, str(hflow_home), ledger_db=l_4.db_path)
+                with self.assertRaises(ValueError):
+                    rm_4.build_headless_cmd("claude", "go")
+                self.assertFalse(rm_4.probe_runner_health("claude").is_usable())
+
 
 if __name__ == "__main__":
     unittest.main()

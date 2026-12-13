@@ -3611,6 +3611,22 @@ class ModelStack:
             )
         return replace(base, clis=entries)
 
+    def explicit_slot_exclude_patterns(self, rule: SlotRule | None) -> tuple[str, ...]:
+        """Return user-configured or custom-slot exclude patterns (excluding unmodified built-in defaults)."""
+        if rule is None:
+            return ()
+        raw_slots = self._ms_config().get("slots")
+        if isinstance(raw_slots, Mapping):
+            for raw_name, override in raw_slots.items():
+                if isinstance(override, Mapping) and canonical_slot(str(raw_name)) == rule.slot:
+                    if "exclude_patterns" in override:
+                        return tuple(rule.exclude_patterns)
+        default_rule = DEFAULT_SLOT_RULES.get(rule.slot)
+        if default_rule is None:
+            return tuple(rule.exclude_patterns)
+        default_excludes = set(default_rule.exclude_patterns)
+        return tuple(p for p in rule.exclude_patterns if p not in default_excludes)
+
     def rules(self, *, include_disabled: bool = False) -> dict[str, SlotRule]:
         merged: dict[str, SlotRule] = dict(DEFAULT_SLOT_RULES)
         raw_slots = self._ms_config().get("slots")
@@ -3948,18 +3964,21 @@ class ModelStack:
         )
         native_default = live_claude_default or (cat.default_model_for(rule.cli) if cat is not None and use_native else "")
         slot_excludes = (*rule.exclude_patterns, *global_excludes)
+        native_excludes = (*self.explicit_slot_exclude_patterns(rule), *global_excludes)
+        native_blocked_reason = ""
         if use_native and native_default:
-            use_native = (
-                provider_allowed(native_default)
-                and not self._configured_model_disabled_reason(rule.cli, native_default)
-                and not (
-                    rule.cli == "claude"
-                    and (
-                        any(_matches_pattern(native_default, pat) for pat in slot_excludes)
-                        or self._claude_alias_matches_patterns(native_default, slot_excludes)
-                    )
-                )
-            )
+            if not provider_allowed(native_default):
+                native_blocked_reason = f"Native default '{native_default}' for '{canon}' is disallowed by provider policy"
+                use_native = False
+            elif disabled_native := self._configured_model_disabled_reason(rule.cli, native_default):
+                native_blocked_reason = disabled_native
+                use_native = False
+            elif native_excludes and (
+                any(_matches_pattern(native_default, pat) for pat in native_excludes)
+                or (rule.cli == "claude" and self._claude_alias_matches_patterns(native_default, native_excludes))
+            ):
+                native_blocked_reason = f"Native default '{native_default}' for '{canon}' is excluded by slot policy"
+                use_native = False
         elif use_native:
             use_native = not has_selection_policy()
         if use_native:
@@ -4110,7 +4129,7 @@ class ModelStack:
         fb = rule.fallback_model
         if not fb and (legacy_fallback := FALLBACK_SLOT_MODELS.get(canon)) and not has_selection_policy():
             fb = legacy_fallback
-        unavailable_warning = ""
+        unavailable_warning = native_blocked_reason
         if unified_cursor_mid and (cli_entry is None or not (cli_entry.ok or cli_models)):
             fb = CURSOR_MID_UNIFIED_MODEL
         elif (unified_cursor_mid or (rule.cli == "cursor-agent" and fb.lower() == CURSOR_MID_UNIFIED_MODEL)) and (

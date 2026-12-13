@@ -858,6 +858,8 @@ class Ledger:
             base_rid = re.sub(r"\[\d+[km]\]$", "", low_rid)
             seen_raw = {item["data"] for item in rows}
             if base_rid != low_rid:
+                # Explicit context suffix requested (e.g. `claude:proxy/opus-x[200k]`):
+                # also match unsuffixed `claude:proxy/opus-x`, but NEVER a different suffix like `[1m]`.
                 for item in self._all(
                     "SELECT data FROM runner_health WHERE lower(runner_id) = ? AND host_id = ? ORDER BY rowid DESC",
                     (base_rid, host_id),
@@ -865,22 +867,25 @@ class Ledger:
                     if item["data"] not in seen_raw:
                         rows.append(item)
                         seen_raw.add(item["data"])
-            escaped_base = base_rid.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
-            extra = self._all(
-                "SELECT data FROM runner_health WHERE lower(runner_id) LIKE ? ESCAPE '\\' AND host_id = ? ORDER BY rowid DESC",
-                (f"{escaped_base}[%", host_id),
-            )
-            if extra:
-                for item in extra:
-                    try:
-                        cand_id = str(json.loads(item["data"]).get("runner_id") or "").lower()
-                    except Exception:
-                        continue
-                    if cand_id.startswith(base_rid + "["):
-                        suffix = cand_id[len(base_rid):]
-                        if re.fullmatch(r"\[\d+[km]\]", suffix) and item["data"] not in seen_raw:
-                            rows.append(item)
-                            seen_raw.add(item["data"])
+            else:
+                # Unsuffixed key requested (e.g. `claude:claude-sonnet-4-6`):
+                # also match any suffixed backoff rows like `claude:claude-sonnet-4-6[1m]`.
+                escaped_base = base_rid.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+                extra = self._all(
+                    "SELECT data FROM runner_health WHERE lower(runner_id) LIKE ? ESCAPE '\\' AND host_id = ? ORDER BY rowid DESC",
+                    (f"{escaped_base}[%", host_id),
+                )
+                if extra:
+                    for item in extra:
+                        try:
+                            cand_id = str(json.loads(item["data"]).get("runner_id") or "").lower()
+                        except Exception:
+                            continue
+                        if cand_id.startswith(base_rid + "["):
+                            suffix = cand_id[len(base_rid):]
+                            if re.fullmatch(r"\[\d+[km]\]", suffix) and item["data"] not in seen_raw:
+                                rows.append(item)
+                                seen_raw.add(item["data"])
         if not rows:
             return None
         now = time.time()

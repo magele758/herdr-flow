@@ -1931,37 +1931,49 @@ def model_backoff_keys(
         return []
     keys = [f"{cli}:{mid}"]
     if cli == "claude":
-        base_mid = re.sub(r"\[\d+[km]\]$", "", mid, flags=re.IGNORECASE).strip()
-        if base_mid and base_mid != mid:
-            base_key = f"{cli}:{base_mid}"
-            if base_key not in keys:
-                keys.append(base_key)
+        caller_suffix_match = re.search(r"(\[\d+[km]\])$", mid, flags=re.IGNORECASE)
         try:
             alias_targets = model_stack.claude_alias_targets(env=getattr(stack, "_env", None))
         except Exception:
             alias_targets = {}
         alias = model_stack._claude_rolling_alias(mid)
         if alias:
-            alias_key = f"{cli}:{alias}"
-            if alias_key not in keys:
-                keys.append(alias_key)
             target = str(alias_targets.get(alias) or "").strip()
-            if target:
-                target_key = f"{cli}:{target}"
-                if target_key not in keys:
-                    keys.append(target_key)
-                base_target = re.sub(r"\[\d+[km]\]$", "", target, flags=re.IGNORECASE).strip()
-                if base_target and base_target != target:
-                    base_target_key = f"{cli}:{base_target}"
-                    if base_target_key not in keys:
-                        keys.append(base_target_key)
+            if caller_suffix_match:
+                # Caller explicitly specified a context suffix (e.g. `opus[200k]`):
+                # check `claude:<effective_bound_with_caller_suffix>` without matching unrelated suffixes like `[1m]`.
+                if target:
+                    base_target = re.sub(r"\[\d+[km]\]$", "", target, flags=re.IGNORECASE).strip() or target
+                    eff_target = f"{base_target}{caller_suffix_match.group(1)}"
+                    eff_key = f"{cli}:{eff_target}"
+                    if eff_key not in keys:
+                        keys.append(eff_key)
+            else:
+                alias_key = f"{cli}:{alias}"
+                if alias_key not in keys:
+                    keys.append(alias_key)
+                if target:
+                    target_key = f"{cli}:{target}"
+                    if target_key not in keys:
+                        keys.append(target_key)
         else:
+            mid_base_low = re.sub(r"\[\d+[km]\]$", "", mid, flags=re.IGNORECASE).strip().lower()
             for alias_name, target in alias_targets.items():
-                t_norm = re.sub(r"\[\d+[km]\]$", "", str(target or "").strip(), flags=re.IGNORECASE).strip().lower()
-                if t_norm and t_norm == base_mid.lower():
+                t_raw = str(target or "").strip()
+                t_base_low = re.sub(r"\[\d+[km]\]$", "", t_raw, flags=re.IGNORECASE).strip().lower()
+                if not t_base_low or t_base_low != mid_base_low:
+                    continue
+                if caller_suffix_match:
+                    t_suf_match = re.search(r"(\[\d+[km]\])$", t_raw, flags=re.IGNORECASE)
+                    if t_suf_match and t_suf_match.group(1).lower() != caller_suffix_match.group(1).lower():
+                        # Explicit caller suffix differs from alias's bound suffix; check alias with caller suffix only.
+                        alias_key = f"{cli}:{alias_name}{caller_suffix_match.group(1)}"
+                    else:
+                        alias_key = f"{cli}:{alias_name}"
+                else:
                     alias_key = f"{cli}:{alias_name}"
-                    if alias_key not in keys:
-                        keys.append(alias_key)
+                if alias_key not in keys:
+                    keys.append(alias_key)
     if cli == "omp" and "/" in mid:
         cat_models: list[model_stack.DiscoveredModel] = []
         try:
@@ -2297,28 +2309,27 @@ def _interactive_runner_command(
             model = model or model_stack.GROK_CLI_FALLBACK_MODEL
             if rule is not None and rule.slot != "grok" and (reason := _grok_slot_block_reason(stack, slot, cli, rule)):
                 raise ValueError(reason)
+    has_model_flag = bool(str(meta.get("model_flag") or "").strip())
+    argv_model = model.strip() if has_model_flag else ""
     if model.strip():
         if reason := runner_model_block_reason(stack, cli, model.strip()):
             raise ValueError(reason)
-    if not str(meta.get("model_flag") or "").strip():
-        # When `model_flag` is empty, `--model` is omitted and the CLI launches its native default.
+    slot_excludes = stack.explicit_slot_exclude_patterns(rule)
+    if not argv_model:
+        # `--model` is omitted (native slot or empty `model_flag`): validate the actual native default.
         native_target = effective_slot_model(stack, cli, slot, "")
         if native_target:
             if reason := runner_model_block_reason(stack, cli, native_target):
                 raise ValueError(reason)
-            backoff_ledger = _open_ledger_for_backoff(ledger_db)
-            if backoff_ledger is not None:
-                for mkey in model_backoff_keys(stack, cli, native_target):
-                    try:
-                        model_health = backoff_ledger.get_runner_health(mkey, host_id="local")
-                    except Exception:
-                        model_health = None
-                    if is_health_in_active_backoff(model_health):
-                        raise ValueError(f"Model '{mkey}' is currently in backoff")
-    backoff_model = effective_slot_model(stack, cli, runner, model.strip()) or effective_model.strip()
-    if backoff_model and not model.strip():
-        if reason := runner_model_block_reason(stack, cli, backoff_model):
-            raise ValueError(reason)
+            if slot_excludes and (
+                any(model_stack._matches_pattern(native_target, pat) for pat in slot_excludes)
+                or (cli == "claude" and stack._claude_alias_matches_patterns(native_target, slot_excludes))
+            ):
+                raise ValueError(f"Native default '{native_target}' for '{slot}' is excluded by slot policy")
+    backoff_model = (
+        effective_slot_model(stack, cli, slot if not has_model_flag else runner, argv_model)
+        or (effective_model.strip() if has_model_flag else "")
+    )
     if backoff_model:
         backoff_ledger = _open_ledger_for_backoff(ledger_db)
         if backoff_ledger is not None:
@@ -2331,10 +2342,10 @@ def _interactive_runner_command(
                     raise ValueError(f"Model '{mkey}' is currently in backoff")
     if telemetry_out is not None:
         canon_cli = executor_manifest.canonical_cli_name(cli)
-        telem_model = backoff_model or (effective_model or model).strip()
+        telem_model = backoff_model or (effective_model.strip() if has_model_flag else "")
         if not telem_model and not explicit and cat_chk is not None:
             telem_model = str(cat_chk.default_model_for(cli) or "").strip()
-        telem_family = resolved_family
+        telem_family = resolved_family if has_model_flag else ""
         if not telem_family and cli == "claude" and telem_model:
             try:
                 alias = model_stack._claude_rolling_alias(telem_model)

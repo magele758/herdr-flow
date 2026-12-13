@@ -809,8 +809,6 @@ class ResourceManager:
             explicit_model = rid.split(":", 1)[1].strip() or target_model
             if not explicit_model:
                 return None
-            if cli == "claude":
-                explicit_model = re.sub(r"\[\d+[km]\]$", "", explicit_model, flags=re.IGNORECASE).strip() or explicit_model
             if cli == "omp" and "/" in explicit_model:
                 try:
                     cat = st.catalog(refresh=False)
@@ -831,8 +829,6 @@ class ResourceManager:
             return f"{cli}:{explicit_model}"
         if not target_model:
             return None
-        if cli == "claude":
-            target_model = re.sub(r"\[\d+[km]\]$", "", target_model, flags=re.IGNORECASE).strip() or target_model
         if str(policy or "").strip().lower() == "canary":
             return f"{cli}:{target_model}"
         if rule is None:
@@ -888,6 +884,22 @@ class ResourceManager:
             )
             if disabled_reason:
                 return self._store_failure(runner_id, disabled_reason, "local", "config", "blocked", 0)
+        has_model_flag = bool(executor is not None and str(executor[1].get("model_flag") or "").strip())
+        if executor is not None and not has_model_flag:
+            native_target = v1_driver.effective_slot_model(stack, executor[0], runner_id.split(":", 1)[0], "")
+            if native_target:
+                if disabled_native := v1_driver.runner_model_block_reason(stack, executor[0], native_target):
+                    return self._store_failure(runner_id, disabled_native, "local", "config", "blocked", 0)
+                slot_excludes = stack.explicit_slot_exclude_patterns(executor[2])
+                if slot_excludes and (
+                    any(model_stack._matches_pattern(native_target, pat) for pat in slot_excludes)
+                    or (executor[0] == "claude" and stack._claude_alias_matches_patterns(native_target, slot_excludes))
+                ):
+                    return self._store_failure(
+                        runner_id,
+                        f"Native default '{native_target}' for '{runner_id}' is excluded by slot policy",
+                        "local", "config", "blocked", 0,
+                    )
         is_canary = self._is_canary_slot(runner_id, stack, executor)
         has_pin = (
             ":" not in runner_id
@@ -903,7 +915,15 @@ class ResourceManager:
                     "local", "config", "blocked", 0,
                 )
         now = time.time()
-        if ":" in runner_id and executor is not None:
+        if executor is not None and not has_model_flag:
+            native_target = v1_driver.effective_slot_model(stack, executor[0], runner_id.split(":", 1)[0], "")
+            if native_target and not force:
+                for native_key in v1_driver.model_backoff_keys(stack, executor[0], native_target):
+                    native_cached = self.ledger.get_runner_health(native_key)
+                    if native_cached is not None and native_cached.failure_domain != "config":
+                        if v1_driver.is_health_in_active_backoff(native_cached, now=now):
+                            return native_cached
+        if ":" in runner_id and executor is not None and has_model_flag:
             explicit_mid = runner_id.split(":", 1)[1]
             for canon_key in v1_driver.model_backoff_keys(stack, executor[0], explicit_mid):
                 if canon_key == runner_id:
@@ -912,7 +932,7 @@ class ResourceManager:
                 if not force and canon_cached is not None and canon_cached.failure_domain != "config":
                     if v1_driver.is_health_in_active_backoff(canon_cached, now=now):
                         return canon_cached
-        if (is_canary or has_pin) and executor is not None and profile is not None:
+        if (is_canary or has_pin) and executor is not None and profile is not None and has_model_flag:
             scoped_model = v1_driver.effective_slot_model(stack, executor[0], runner_id, profile.model_id)
             if scoped_model:
                 for scoped_key in v1_driver.model_backoff_keys(stack, executor[0], scoped_model):
@@ -920,7 +940,7 @@ class ResourceManager:
                     if not force and scoped_cached is not None and scoped_cached.failure_domain != "config":
                         if v1_driver.is_health_in_active_backoff(scoped_cached, now=now):
                             return scoped_cached
-        if not force and not (is_canary or has_pin) and ":" not in runner_id and executor is not None:
+        if not force and not (is_canary or has_pin) and ":" not in runner_id and executor is not None and has_model_flag:
             has_local_model_backoff = False
             try:
                 prefix = f"{executor[0].lower()}:"
@@ -1198,8 +1218,9 @@ class ResourceManager:
         except Exception:
             executor = None
         is_canary = self._is_canary_slot(profile.id, stack, executor)
-        scoped_key = self._canary_scoped_health_key(profile.id, profile.model_id)
-        if not scoped_key and profile.model_id and executor is not None:
+        has_model_flag = bool(executor is not None and str(executor[1].get("model_flag") or "").strip())
+        scoped_key = self._canary_scoped_health_key(profile.id, profile.model_id) if has_model_flag else None
+        if not scoped_key and profile.model_id and executor is not None and has_model_flag:
             cand_key = f"{executor[0]}:{profile.model_id}"
             if cand_key != profile.id:
                 scoped_key = cand_key
@@ -1220,37 +1241,48 @@ class ResourceManager:
                         break
             if not node_ok:
                 continue
-            if is_canary and executor is not None:
-                node_profile = self._configured_profile(profile.id, stack, executor, host_ids=host_keys)
-                if node_profile is None:
-                    continue
-                node_keys = v1_driver.model_backoff_keys(stack, executor[0], node_profile.model_id)
-                if node_keys and any(
-                    v1_driver.is_health_in_active_backoff(
-                        self.ledger.get_runner_health(nkey, host_key), now=now,
-                    )
-                    for host_key in host_keys
-                    for nkey in node_keys
-                ):
-                    continue
-            elif scoped_key or (executor is not None and profile.model_id):
-                check_keys = list(dict.fromkeys([
-                    *(v1_driver.model_backoff_keys(stack, executor[0], profile.model_id) if executor is not None and profile.model_id else []),
-                    *([scoped_key] if scoped_key else []),
-                ]))
-                for host_key in host_keys:
-                    for ckey in check_keys:
-                        health = self.ledger.get_runner_health(ckey, host_key)
-                        if health is not None and not health.is_usable(now=now):
-                            if not (health.retry_after > 0 and now >= health.retry_after):
-                                node_ok = False
-                                break
+            if executor is not None:
+                if is_canary:
+                    node_profile = self._configured_profile(profile.id, stack, executor, host_ids=host_keys)
+                    if node_profile is None:
+                        continue
+                    effective_remote_model = (node_profile.model_id or "").strip() if has_model_flag else ""
+                else:
+                    effective_remote_model = (profile.model_id or "").strip() if has_model_flag else ""
+                if effective_remote_model:
+                    check_keys = list(dict.fromkeys([
+                        *v1_driver.model_backoff_keys(stack, executor[0], effective_remote_model),
+                        *([scoped_key] if (not is_canary and scoped_key) else []),
+                    ]))
+                    for host_key in host_keys:
+                        for ckey in check_keys:
+                            health = self.ledger.get_runner_health(ckey, host_key)
+                            if health is not None and not health.is_usable(now=now):
+                                if not (health.retry_after > 0 and now >= health.retry_after):
+                                    node_ok = False
+                                    break
+                        if not node_ok:
+                            break
                     if not node_ok:
-                        break
+                        continue
+                else:
+                    cli_name_chk, meta_chk, rule_chk = executor
+                    if (
+                        meta_chk.get("disabled_models")
+                        or stack._global_exclude_patterns()
+                        or stack.explicit_slot_exclude_patterns(rule_chk)
+                    ):
+                        continue
+                    if self._remote_native_cli_backoff(cli_name_chk, host_keys, now=now) is not None:
+                        continue
+            elif scoped_key:
+                for host_key in host_keys:
+                    health = self.ledger.get_runner_health(scoped_key, host_key)
+                    if health is not None and not health.is_usable(now=now):
+                        if not (health.retry_after > 0 and now >= health.retry_after):
+                            node_ok = False
+                            break
                 if not node_ok:
-                    continue
-            elif executor is not None and not profile.model_id:
-                if self._remote_native_cli_backoff(executor[0], host_keys, now=now) is not None:
                     continue
             usable.append(node)
         return usable
@@ -1577,22 +1609,32 @@ class ResourceManager:
             else effective_argv_model
         )
         if profile.id != "mock" and executor is not None:
-            if explicit_profile_model:
-                if disabled_explicit := v1_driver.runner_model_block_reason(stack, executor[0], explicit_profile_model):
+            cli_name_chk, meta_chk, rule_chk = executor
+            if effective_argv_model:
+                if disabled_explicit := v1_driver.runner_model_block_reason(stack, cli_name_chk, effective_argv_model):
                     raise ValueError(disabled_explicit)
                 for hk in check_hosts:
-                    for mkey in v1_driver.model_backoff_keys(stack, executor[0], explicit_profile_model):
+                    for mkey in v1_driver.model_backoff_keys(stack, cli_name_chk, effective_argv_model):
                         try:
                             model_health = self.ledger.get_runner_health(mkey, host_id=hk)
                         except Exception:
                             model_health = None
                         if v1_driver.is_health_in_active_backoff(model_health):
                             raise ValueError(f"Model '{mkey}' is currently in backoff")
-            if not effective_argv_model:
+            else:
+                if explicit_profile_model:
+                    if disabled_explicit := v1_driver.runner_model_block_reason(stack, cli_name_chk, explicit_profile_model):
+                        raise ValueError(disabled_explicit)
                 if local_hosts and local_effective_model:
-                    if disabled_native := v1_driver.runner_model_block_reason(stack, executor[0], local_effective_model):
+                    if disabled_native := v1_driver.runner_model_block_reason(stack, cli_name_chk, local_effective_model):
                         raise ValueError(disabled_native)
-                    for mkey in v1_driver.model_backoff_keys(stack, executor[0], local_effective_model):
+                    slot_excludes = stack.explicit_slot_exclude_patterns(rule_chk)
+                    if slot_excludes and (
+                        any(model_stack._matches_pattern(local_effective_model, pat) for pat in slot_excludes)
+                        or (cli_name_chk == "claude" and stack._claude_alias_matches_patterns(local_effective_model, slot_excludes))
+                    ):
+                        raise ValueError(f"Native default '{local_effective_model}' for '{runner_id}' is excluded by slot policy")
+                    for mkey in v1_driver.model_backoff_keys(stack, cli_name_chk, local_effective_model):
                         try:
                             model_health = self.ledger.get_runner_health(mkey, host_id="local")
                         except Exception:
@@ -1600,7 +1642,12 @@ class ResourceManager:
                         if v1_driver.is_health_in_active_backoff(model_health):
                             raise ValueError(f"Model '{mkey}' is currently in backoff")
                 if remote_hosts:
-                    remote_backoff = self._remote_native_cli_backoff(executor[0], remote_hosts)
+                    custom_slot_excludes = stack.explicit_slot_exclude_patterns(rule_chk)
+                    if meta_chk.get("disabled_models") or stack._global_exclude_patterns() or custom_slot_excludes:
+                        raise ValueError(
+                            f"Cannot enforce disabled/excluded model policy on remote host without --model flag for '{cli_name_chk}'"
+                        )
+                    remote_backoff = self._remote_native_cli_backoff(cli_name_chk, remote_hosts)
                     if remote_backoff is not None:
                         raise ValueError(f"Model '{remote_backoff.runner_id}' is currently in backoff")
         if profile.id == "mock":
@@ -1620,10 +1667,33 @@ class ResourceManager:
         if telemetry_out is not None:
             canon_cli = executor_manifest.canonical_cli_name(cli)
             cursor_unified = self._is_unified_cursor(profile.binary) if canon_cli == "cursor-agent" else None
-            telem_model = explicit_profile_model or (local_effective_model if local_hosts else "")
-            telem_family = profile.model_family or (
-                model_stack.detect_model_family(telem_model) if telem_model else "unknown"
-            )
+            telem_model = effective_argv_model or (local_effective_model if local_hosts else "")
+            if has_model_flag:
+                telem_family = profile.model_family or (
+                    model_stack.detect_model_family(telem_model) if telem_model else "unknown"
+                )
+            else:
+                telem_family = ""
+                if canon_cli == "claude" and telem_model:
+                    try:
+                        alias = model_stack._claude_rolling_alias(telem_model)
+                        if alias:
+                            live_target = str(
+                                model_stack.claude_alias_targets(env=getattr(stack, "_env", None)).get(alias) or ""
+                            ).strip()
+                            if live_target:
+                                cand_fam = model_stack.detect_model_family(live_target)
+                                if cand_fam not in ("", "unknown"):
+                                    telem_family = cand_fam
+                    except Exception:
+                        pass
+                if not telem_family and telem_model:
+                    telem_family = model_stack.detect_model_family(telem_model)
+                if not telem_family or telem_family == "unknown":
+                    if rule is not None and rule.family:
+                        telem_family = rule.family
+                    elif profile.model_family:
+                        telem_family = profile.model_family
             if telem_family == "unknown" and rule is not None and rule.family:
                 telem_family = rule.family
             telem_policy = (
