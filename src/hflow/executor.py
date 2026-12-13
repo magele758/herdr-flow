@@ -280,6 +280,24 @@ class HerdrFleetWorkerExecutor:
             lines.append(directive)
         return "\n\n".join(lines)
 
+    def _record_pre_spawn_family(
+        self,
+        attempt_id: str,
+        launch_telemetry: dict[str, str] | None,
+        extra_env: dict[str, str],
+    ) -> None:
+        fam = str((launch_telemetry or {}).get("model_family") or "").strip().lower()
+        if fam == "any":
+            fam = "unknown"
+        if not fam:
+            return
+        extra_env["HFLOW_MODEL_FAMILY"] = fam
+        if attempt_id and self.ledger is not None:
+            try:
+                self.ledger.update_attempt(attempt_id, model_family=fam)
+            except Exception:
+                pass
+
     def spawn_worker(self, task: WorkerTask) -> dict[str, Any]:
         if self._abort_event.is_set():
             raise KeyboardInterrupt("Run aborted before spawning worker")
@@ -315,6 +333,7 @@ class HerdrFleetWorkerExecutor:
                 command, launch_telemetry = self._build_headless_cmd(task.runner, prompt, readonly=task.readonly)
                 if launch_telemetry:
                     handle["telemetry_meta"] = launch_telemetry
+                self._record_pre_spawn_family(identity.attempt_id, launch_telemetry, extra_env)
                 handle["proc"] = subprocess.Popen(
                     command, cwd=handle["work_dir"], env={**os.environ, **extra_env},
                     stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
@@ -403,6 +422,7 @@ class HerdrFleetWorkerExecutor:
         )
         if launch_telemetry:
             handle["telemetry_meta"] = launch_telemetry
+        self._record_pre_spawn_family(identity.attempt_id, launch_telemetry, extra_env)
         command = shlex.join(["env", *(f"{key}={value}" for key, value in extra_env.items()), *argv])
         push = ""
         if not task.readonly:
@@ -1268,7 +1288,7 @@ class HerdrFleetWorkerExecutor:
         audit_dir = ""
         live_stack = self.resources._stack() if self.resources is not None else model_stack.ModelStack()
         context = {
-            "auditor_runner": runner, "model_family": runner_family(runner, stack=live_stack),
+            "auditor_runner": runner, "model_family": runner_family(runner, stack=live_stack, ledger=self.ledger),
             "verify_passed": True, "subject_sha": subject_sha,
             "run_id": self.spec.run_id or "", "task_id": self.spec.task_id,
         }

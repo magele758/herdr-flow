@@ -66,7 +66,8 @@ CREATE TABLE IF NOT EXISTS attempts (
     runner TEXT NOT NULL, role TEXT NOT NULL, host TEXT NOT NULL, work_dir TEXT NOT NULL,
     branch TEXT NOT NULL, terminal_id TEXT NOT NULL, status TEXT NOT NULL,
     subject_sha TEXT NOT NULL DEFAULT '', error TEXT NOT NULL DEFAULT '',
-    created_at TEXT NOT NULL, updated_at TEXT NOT NULL
+    created_at TEXT NOT NULL, updated_at TEXT NOT NULL,
+    model_family TEXT NOT NULL DEFAULT ''
 );
 CREATE INDEX IF NOT EXISTS attempts_by_run ON attempts(run_id, task_id);
 CREATE TABLE IF NOT EXISTS write_claims (
@@ -175,6 +176,7 @@ COMMIT;
 """
 
 _RUNNER_TELEMETRY_EXTRA_COLUMNS: tuple[str, ...] = ("policy", "dialect", "scope_id")
+_ATTEMPT_EXTRA_COLUMNS: tuple[str, ...] = ("model_family",)
 
 
 def _ensure_runner_telemetry_columns(db: sqlite3.Connection) -> None:
@@ -188,6 +190,22 @@ def _ensure_runner_telemetry_columns(db: sqlite3.Connection) -> None:
             continue
         try:
             db.execute(f"ALTER TABLE runner_telemetry ADD COLUMN {name} TEXT DEFAULT ''")
+        except sqlite3.OperationalError as exc:
+            if "duplicate column" not in str(exc).lower():
+                raise
+
+
+def _ensure_attempt_columns(db: sqlite3.Connection) -> None:
+    """Add attempt launch-metadata columns on databases created before they existed."""
+    rows = db.execute("PRAGMA table_info(attempts)").fetchall()
+    if not rows:
+        return
+    present = {str(row[1]) for row in rows}
+    for name in _ATTEMPT_EXTRA_COLUMNS:
+        if name in present:
+            continue
+        try:
+            db.execute(f"ALTER TABLE attempts ADD COLUMN {name} TEXT NOT NULL DEFAULT ''")
         except sqlite3.OperationalError as exc:
             if "duplicate column" not in str(exc).lower():
                 raise
@@ -284,6 +302,7 @@ class Ledger:
                 raise LedgerError(f"Database could not enter WAL mode: {self.db_path}")
             db.executescript(_SCHEMA)
             _ensure_runner_telemetry_columns(db)
+            _ensure_attempt_columns(db)
             _ensure_incidents_index(db)
 
     def _connect(self) -> sqlite3.Connection:
@@ -609,9 +628,12 @@ class Ledger:
                 return dict(row)
             now = utc_now_iso()
             record = dict(attempt_id=attempt_id, **identity, terminal_id=terminal_id, status=status,
-                          subject_sha="", error="", created_at=now, updated_at=now)
-            db.execute("""INSERT INTO attempts VALUES (:attempt_id, :run_id, :task_id, :runner, :role, :host,
-                          :work_dir, :branch, :terminal_id, :status, :subject_sha, :error, :created_at, :updated_at)""",
+                          subject_sha="", error="", created_at=now, updated_at=now, model_family="")
+            db.execute("""INSERT INTO attempts
+                          (attempt_id, run_id, task_id, runner, role, host, work_dir, branch,
+                           terminal_id, status, subject_sha, error, created_at, updated_at, model_family)
+                          VALUES (:attempt_id, :run_id, :task_id, :runner, :role, :host, :work_dir, :branch,
+                                  :terminal_id, :status, :subject_sha, :error, :created_at, :updated_at, :model_family)""",
                        record)
             return record
 
@@ -623,12 +645,14 @@ class Ledger:
         terminal_id: str | None = None,
         subject_sha: str | None = None,
         error: str | None = None,
+        model_family: str | None = None,
     ) -> None:
         with self._write() as db:
             changed = db.execute("""UPDATE attempts SET status = coalesce(?, status),
                                     terminal_id = coalesce(?, terminal_id), subject_sha = coalesce(?, subject_sha),
-                                    error = coalesce(?, error), updated_at = ? WHERE attempt_id = ?""",
-                                 (status, terminal_id, subject_sha, error, utc_now_iso(), attempt_id))
+                                    error = coalesce(?, error), model_family = coalesce(?, model_family),
+                                    updated_at = ? WHERE attempt_id = ?""",
+                                 (status, terminal_id, subject_sha, error, model_family, utc_now_iso(), attempt_id))
             if not changed.rowcount:
                 raise LedgerError(f"Unknown attempt: {attempt_id}")
 

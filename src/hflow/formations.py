@@ -483,12 +483,13 @@ class FormationOrchestrator:
     def _family(self, runner: str) -> str:
         profile = self._profiles.get(runner)
         if profile is not None:
-            return profile.model_family
+            return "unknown" if str(profile.model_family or "").strip().lower() == "any" else profile.model_family
         if getattr(self.executor, "available_runners", None) is None and runner != "mock" and ":" not in runner:
             stack = model_stack.ModelStack()
             canon = model_stack.canonical_slot(runner)
             rule = stack.rules().get(canon)
             if rule is not None:
+                rule_fam = (rule.family or "").strip().lower()
                 try:
                     exec_meta = stack.executors().get(rule.cli) or {}
                     if not str(exec_meta.get("model_flag") or "").strip() or (
@@ -498,16 +499,25 @@ class FormationOrchestrator:
                         return stack.native_model_family(
                             rule.cli,
                             native_mid,
-                            default_family=str(exec_meta.get("default_family") or "unknown"),
+                            default_family=(
+                                "unknown"
+                                if rule_fam == "any"
+                                else str(exec_meta.get("default_family") or "unknown")
+                            ),
                         )
                     if rule != model_stack.DEFAULT_SLOT_RULES.get(canon):
                         resolved = stack.resolve_slot(canon, refresh=False)
-                        if resolved.model_family and resolved.model_family != "unknown":
-                            return resolved.model_family
+                        fam = str(resolved.model_family or "").strip().lower()
+                        if fam:
+                            fam = "unknown" if fam == "any" else fam
+                            if fam != "unknown" or rule_fam == "any" or rule.cli == "claude":
+                                return fam
                 except Exception:
                     pass
-                if rule.family and rule.family != "unknown":
-                    return rule.family
+                if rule_fam == "any":
+                    return "unknown"
+                if rule_fam and rule_fam != "unknown":
+                    return rule_fam
         return runner_family(runner)
 
     def _candidate_ids(self, *, readonly: bool = False) -> list[str]:
@@ -1186,12 +1196,20 @@ class FormationOrchestrator:
         handle = attempt.handle
         self._capture_handle_telemetry(attempt, handle)
         tid = handle.get("terminal_id") or handle.get("tid") if isinstance(handle, dict) else getattr(handle, "terminal_id", "")
+        launch_fam = str(attempt.telemetry_meta.get("model_family") or "").strip().lower()
+        if launch_fam == "any":
+            launch_fam = "unknown"
+        update_kwargs: dict[str, Any] = {}
         if tid:
-            self.ledger.update_attempt(attempt.task.attempt_id, terminal_id=str(tid))
+            update_kwargs["terminal_id"] = str(tid)
+        if launch_fam:
+            update_kwargs["model_family"] = launch_fam
+        if update_kwargs:
+            self.ledger.update_attempt(attempt.task.attempt_id, **update_kwargs)
         self._worker_event("job.started", attempt)
         spawn_extra: dict[str, Any] = {"terminal_id": str(tid or "")}
-        if attempt.telemetry_meta.get("model_family"):
-            spawn_extra["model_family"] = str(attempt.telemetry_meta["model_family"])
+        if launch_fam:
+            spawn_extra["model_family"] = launch_fam
         if attempt.telemetry_meta.get("model_id"):
             spawn_extra["model_id"] = str(attempt.telemetry_meta["model_id"])
         self._worker_event("worker_spawned", attempt, **spawn_extra)
@@ -1447,9 +1465,9 @@ class FormationOrchestrator:
                     pass
             # model_id stays the requested model. The served model is an annotation.
             requested_model = effective_model
-            launched_family = launched_meta.get("model_family", "").strip()
-            if launched_family and launched_family != "unknown":
-                family = launched_family
+            launched_family = launched_meta.get("model_family", "").strip().lower()
+            if launched_family:
+                family = "unknown" if launched_family == "any" else launched_family
             elif launched_meta.get("model_id", "").strip():
                 detected_family = model_stack.detect_model_family(effective_model)
                 family = detected_family if detected_family != "unknown" else self._family(runner)
@@ -2056,7 +2074,7 @@ class FormationOrchestrator:
         """Return the actual launched model family for ``attempt``, falling back to configured slot family."""
         launched = self._attempt_telemetry_meta(attempt).get("model_family", "").strip().lower()
         if launched:
-            return launched
+            return "unknown" if launched == "any" else launched
         return self._family(attempt.task.runner)
 
     def _verdict(self, raw: Any, attempt: _Attempt, verification: VerifyResult, kind: str) -> AuditVerdict:
@@ -2069,6 +2087,8 @@ class FormationOrchestrator:
             raw_family = str(raw.get("model_family") or "").strip().lower()
         launched_family = self._attempt_telemetry_meta(attempt).get("model_family", "").strip().lower()
         actual_family = raw_family or launched_family or self._family(task.runner)
+        if actual_family == "any":
+            actual_family = "unknown"
         context = dict(
             auditor_runner=task.runner, model_family=actual_family,
             verify_passed=verification.passed, subject_sha=attempt.sha, run_id=self.run_id,
@@ -2396,12 +2416,16 @@ class FormationOrchestrator:
         if attempt.handle is not None and callable(send_fix):
             claim = self._claim(attempt)
             try:
+                old_handle = attempt.handle
                 handle = send_fix(attempt.handle, round_idx, list(defects), feedback)
                 if handle is False:
                     attempt.error = "Could not dispatch a UI fix"
                     return False
                 if handle is not None and handle is not True:
                     attempt.handle = handle
+                    if handle is not old_handle:
+                        attempt.telemetry_meta = {}
+                        self._record_spawn(attempt)
                 self._worker_result(attempt, self.executor.wait_worker(attempt.handle))
                 if not attempt.error:
                     attempt.sha = self._capture(attempt)

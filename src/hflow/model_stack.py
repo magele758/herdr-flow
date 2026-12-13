@@ -3904,11 +3904,13 @@ class ModelStack:
         executor = self.runner_executor(raw_spec)
         cli, meta, rule = executor if executor is not None else (cli, {}, None)
         tier = rule.tier if rule is not None else "mid"
-        default_fam = (
-            rule.family
-            if (rule is not None and (rule.family or "").strip().lower() not in ("", "any", "unknown"))
-            else str(meta.get("default_family") or "unknown")
-        )
+        rule_fam = (rule.family or "").strip().lower() if rule is not None else ""
+        if rule_fam == "any":
+            default_fam = "unknown"
+        elif rule_fam and rule_fam != "unknown":
+            default_fam = rule_fam
+        else:
+            default_fam = str(meta.get("default_family") or "unknown")
 
         catalog = self.catalog(refresh=refresh)
         cli_models = catalog.models_for(cli) if catalog is not None else []

@@ -630,7 +630,7 @@ class ResourceManager:
         if family in ("", "unknown", "any"):
             family = (
                 "unknown"
-                if (configured_slot and rule is not None and (rule.family or "").strip().lower() == "any")
+                if (rule is not None and (rule.family or "").strip().lower() == "any")
                 else meta["default_family"]
             )
         binary = str(meta["bin"] or cli)
@@ -745,11 +745,13 @@ class ResourceManager:
             # expose the actual local native default's family and omit un-sent model_id
             # so heterogeneous routing and remote telemetry never attribute un-sent canary or stale default families.
             native_mid, _ = stack.raw_native_default(cli)
-            default_fam = (
-                str(meta.get("default_family") or "unknown")
-                if not has_model_flag
-                else str(family or meta.get("default_family") or "unknown")
-            )
+            rule_is_any = rule is not None and (rule.family or "").strip().lower() == "any"
+            if rule_is_any:
+                default_fam = "unknown"
+            elif not has_model_flag:
+                default_fam = str(meta.get("default_family") or "unknown")
+            else:
+                default_fam = str(family or meta.get("default_family") or "unknown")
             family = stack.native_model_family(cli, native_mid, default_family=default_fam)
             model = ""
             if native_mid:
@@ -1751,7 +1753,7 @@ class ResourceManager:
                 # Remote omitted-`--model` launch uses the remote host's unconfirmed native default.
                 telem_family = "unknown"
             else:
-                telem_family = str(meta.get("default_family") or "unknown")
+                telem_family = default_fam
             if telem_family.strip().lower() == "any":
                 telem_family = "unknown"
             telem_policy = (

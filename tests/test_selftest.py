@@ -5022,6 +5022,245 @@ class HerdrAppModProbeTests(unittest.TestCase):
                 rm_6.build_headless_cmd("claude:claude-sonnet-4-6", "go", host_ids=("gpu-1",), telemetry_out=ssh_concrete_t)
                 self.assertEqual(ssh_concrete_t["model_family"], "claude")
 
+    def test_audit_vrd_e537_three_regressions(self):
+        """Regression tests for all 3 P1 findings from blind audit vrd-e537e4e4bd51."""
+        import argparse
+        import sqlite3
+        from hflow import cli as hflow_cli
+        from hflow import executor as hflow_executor
+        from hflow import formations, model_stack, qa_closeout, resources, v1_driver
+        from hflow.comms import EventComms
+        from hflow.contracts import ExecutionSpec, RunnerProfile, WorkerIdentity
+        from hflow.ledger import Ledger
+        from hflow.memory import SharedMemory
+
+        with TemporaryDirectory() as tmp, _isolated_cli_home() as fake_home:
+            root = Path(tmp)
+            hflow_home = root / "hflow-home"
+            hflow_home.mkdir()
+            clean_env = {
+                "HFLOW_HOME": str(hflow_home),
+                "CODEX_HOME": str(fake_home / ".codex"),
+                "HC_TERMINAL_ID": "",
+                "ANTHROPIC_MODEL": "",
+                "ANTHROPIC_BASE_URL": "",
+                "ANTHROPIC_DEFAULT_SONNET_MODEL": "",
+                "ANTHROPIC_DEFAULT_OPUS_MODEL": "",
+                "ANTHROPIC_DEFAULT_HAIKU_MODEL": "",
+                "CLAUDE_CODE_SUBAGENT_MODEL": "",
+            }
+
+            # 1) `send_fix` / `spawn_worker` / `launch_hc_worker` must persist `attempts.model_family`
+            #    BEFORE launching the child process so an early `verdict submit` never sees Round 1's stale family.
+            (fake_home / ".claude" / "settings.json").write_text(json.dumps({"model": "sonnet"}), encoding="utf-8")
+            (hflow_home / "config.json").write_text(json.dumps({}), encoding="utf-8")
+            l_1 = Ledger(db_path=root / "e537-1.db")
+            spec_1 = ExecutionSpec(
+                task_id="task-e537-1", project="demo", repo_path=str(root),
+                title="send-fix-race", description="test", run_id="run-e537-1",
+            )
+            l_1.create_run(spec_1)
+            l_1.register_attempt("run-e537-1", "task-e537-1", "att-race-1", runner="claude", role="worker", work_dir=str(root))
+            vfile_1 = root / "v-e537-1.json"
+            vfile_1.write_text(json.dumps({
+                "subject_sha": "deadbeef", "passed": True, "verify_passed": True, "summary": "ok",
+            }), encoding="utf-8")
+            comms_1 = EventComms(l_1)
+            with mock.patch.dict(os.environ, clean_env, clear=False):
+                rm_1 = resources.ResourceManager(l_1)
+                exec_1 = hflow_executor.HerdrFleetWorkerExecutor(spec_1, ledger=l_1, comms=comms_1, resources=rm_1)
+                orch_1 = formations.FormationOrchestrator(
+                    spec=spec_1, executor=exec_1, ledger=l_1, comms=comms_1,
+                    memory=SharedMemory(l_1, comms_1), resources=rm_1, no_viz=True,
+                )
+                orch_1.run_id = "run-e537-1"
+                orch_1.base_sha = "deadbeef"
+
+                class _FakeProc:
+                    pid = 999999
+                    def poll(self):
+                        return 0
+                    def communicate(self):
+                        return ("", "")
+
+                with mock.patch("subprocess.Popen", return_value=_FakeProc()):
+                    task_r1 = formations.WorkerTask(
+                        name="worker", runner="claude", work_dir=str(root),
+                        run_id="run-e537-1", task_id="task-e537-1", attempt_id="att-race-1",
+                    )
+                    handle_r1 = exec_1.spawn_worker(task_r1)
+                    att_r1 = formations._Attempt(task=task_r1, handle=handle_r1, sha="deadbeef")
+                    orch_1._record_spawn(att_r1)
+                self.assertEqual(l_1.get_attempt("att-race-1")["model_family"], "claude")
+                self.assertEqual(l_1.latest_attempt_spawn_meta("run-e537-1", "att-race-1").get("model_family"), "claude")
+
+                # Rebind Claude sonnet -> gpt-5 (openai) before Round 2 `send_fix`.
+                (fake_home / ".claude" / "settings.json").write_text(
+                    json.dumps({
+                        "model": "sonnet",
+                        "env": {"ANTHROPIC_DEFAULT_SONNET_MODEL": "gpt-5"},
+                    }),
+                    encoding="utf-8",
+                )
+                mid_spawn_verdict: list[Any] = []
+                popen_envs: list[dict[str, str]] = []
+
+                def _popen_hook(*args, **kwargs):
+                    popen_envs.append(dict(kwargs.get("env") or {}))
+                    # Simulate Round 2 child calling `hflow verdict submit` BEFORE `send_fix` returns!
+                    ident_w = WorkerIdentity(True, "run-e537-1", "task-e537-1", "att-race-1", "claude", "worker")
+                    verdict = hflow_cli._submit_verdict(
+                        argparse.Namespace(file=str(vfile_1)), l_1.get_run("run-e537-1"), ident_w, l_1,
+                    )
+                    mid_spawn_verdict.append(verdict)
+                    return _FakeProc()
+
+                with mock.patch("subprocess.Popen", side_effect=_popen_hook):
+                    exec_1.send_fix(handle_r1, 2, ["defect-1"], "fix now")
+
+                self.assertEqual(len(mid_spawn_verdict), 1)
+                self.assertEqual(mid_spawn_verdict[0].model_family, "openai")
+                self.assertEqual(popen_envs[0].get("HFLOW_MODEL_FAMILY"), "openai")
+                self.assertEqual(l_1.get_attempt("att-race-1")["model_family"], "openai")
+
+                # Herdr interactive launch (`v1_driver.launch_hc_worker`) must also persist `attempts.model_family` BEFORE `hc run`.
+                l_1.register_attempt("run-e537-1", "task-e537-1", "att-hc-1", runner="claude", role="worker", work_dir=str(root))
+                l_1.update_attempt("att-hc-1", model_family="claude")
+                hc_seen: list[tuple[str, list[str]]] = []
+
+                def _hc_run_hook(cmd, **_kwargs):
+                    hc_seen.append((l_1.get_attempt("att-hc-1")["model_family"], list(cmd)))
+                    return subprocess.CompletedProcess(cmd, 0, stdout=json.dumps({"address": "t-hc-1"}), stderr="")
+
+                hc_batch = root / "hc-batch"
+                hc_batch.mkdir()
+                with (
+                    mock.patch.object(v1_driver, "run_cmd", side_effect=_hc_run_hook),
+                    mock.patch.object(v1_driver, "hc_get", return_value={"turn": 0}),
+                    mock.patch.object(v1_driver, "settle_startup_trust_and_prompt"),
+                ):
+                    v1_driver.launch_hc_worker(
+                        {"name": "w", "runner": "claude", "worktree": str(root), "prompt_file": str(hc_batch / "p.md")},
+                        "batch-e537",
+                        hc_batch,
+                        "go",
+                        hc_batch / "ready",
+                        "shared",
+                        extra_env={"HFLOW_ATTEMPT_ID": "att-hc-1", "HFLOW_LEDGER_DB": str(l_1.db_path)},
+                        inject_multi_agent=False,
+                    )
+                self.assertEqual(len(hc_seen), 1)
+                self.assertEqual(hc_seen[0][0], "openai")
+                self.assertIn("HFLOW_MODEL_FAMILY=openai", hc_seen[0][1])
+
+            # 2) `family="any"` with unconfirmed native model must stay `"unknown"` (never fall back to executor `default_family`).
+            l_2 = Ledger(db_path=root / "e537-2.db")
+            spec_2 = ExecutionSpec(
+                task_id="task-e537-2", project="demo", repo_path=str(root),
+                title="codex-any-native", description="test", run_id="run-e537-2",
+            )
+            l_2.create_run(spec_2)
+            l_2.register_attempt("run-e537-2", "task-e537-2", "att-any-1", runner="codex", role="worker", work_dir=str(root))
+            for mode_name, cfg_payload in (
+                (
+                    "normal-model-flag",
+                    {"model_stack": {"slots": {"codex": {"family": "any"}}}},
+                ),
+                (
+                    "empty-model-flag",
+                    {
+                        "executors": {"codex": {"model_flag": ""}},
+                        "model_stack": {"slots": {"codex": {"family": "any"}}},
+                    },
+                ),
+            ):
+                (hflow_home / "config.json").write_text(json.dumps(cfg_payload), encoding="utf-8")
+                with mock.patch.dict(os.environ, clean_env, clear=False):
+                    st_2 = model_stack.ModelStack()
+                    self.assertEqual(st_2.resolve_slot("codex", refresh=False).model_family, "unknown", mode_name)
+                    rm_2 = resources.ResourceManager(l_2)
+                    prof_2 = rm_2._profile("codex")
+                    self.assertIsNotNone(prof_2, mode_name)
+                    self.assertEqual(prof_2.model_family, "unknown", mode_name)
+                    v1_t2: dict[str, Any] = {}
+                    v1_driver._interactive_runner_command(
+                        "codex", "go", hflow_home, str(hflow_home), telemetry_out=v1_t2, ledger_db=l_2.db_path,
+                    )
+                    self.assertEqual(v1_t2["model_family"], "unknown", mode_name)
+                    v3_t2: dict[str, Any] = {}
+                    rm_2.build_headless_cmd("codex", "go", telemetry_out=v3_t2)
+                    self.assertEqual(v3_t2["model_family"], "unknown", mode_name)
+                    self.assertEqual(qa_closeout.runner_family("codex", stack=st_2), "unknown", mode_name)
+                    comms_2 = EventComms(l_2)
+                    orch_2 = formations.FormationOrchestrator(
+                        spec=spec_2, executor=mock.MagicMock(available_runners=None), ledger=l_2, comms=comms_2,
+                        memory=SharedMemory(l_2, comms_2), resources=rm_2, no_viz=True,
+                    )
+                    self.assertEqual(orch_2._family("codex"), "unknown", mode_name)
+                    ident_2 = WorkerIdentity(True, "run-e537-2", "task-e537-2", "att-any-1", "codex", "worker")
+                    v_2 = hflow_cli._submit_verdict(
+                        argparse.Namespace(file=str(vfile_1)), l_2.get_run("run-e537-2"), ident_2, l_2,
+                    )
+                    self.assertEqual(v_2.model_family, "unknown", mode_name)
+
+            # 3) `_record_attempt_telemetry` must persist explicit `launched_meta["model_family"] == "unknown"`
+            #    into `runner_telemetry` for SSH Claude rolling aliases and local direct proxy models.
+            (fake_home / ".claude" / "settings.json").write_text(json.dumps({"model": "sonnet"}), encoding="utf-8")
+            (hflow_home / "config.json").write_text(json.dumps({}), encoding="utf-8")
+            l_3 = Ledger(db_path=root / "e537-3.db")
+            spec_3 = ExecutionSpec(
+                task_id="task-e537-3", project="demo", repo_path=str(root),
+                title="unknown-telemetry", description="test", run_id="run-e537-3",
+            )
+            l_3.create_run(spec_3)
+            comms_3 = EventComms(l_3)
+            with mock.patch.dict(os.environ, clean_env, clear=False):
+                rm_3 = resources.ResourceManager(l_3)
+                orch_3 = formations.FormationOrchestrator(
+                    spec=spec_3, executor=mock.MagicMock(), ledger=l_3, comms=comms_3,
+                    memory=SharedMemory(l_3, comms_3), resources=rm_3, no_viz=True,
+                )
+                orch_3.run_id = "run-e537-3"
+                orch_3._profiles = {
+                    "claude": RunnerProfile("claude", "headless", "claude", "opus", "claude"),
+                }
+                for alias in ("sonnet", "opus", "haiku", "fable"):
+                    ssh_meta: dict[str, Any] = {}
+                    rm_3.build_headless_cmd(f"claude:{alias}", "go", host_ids=("gpu-1",), telemetry_out=ssh_meta)
+                    self.assertEqual(ssh_meta["model_family"], "unknown", alias)
+                    att = formations._Attempt(
+                        task=formations.WorkerTask(
+                            name=f"ssh-{alias}", runner=f"claude:{alias}", work_dir=str(root),
+                            run_id="run-e537-3", task_id="task-e537-3", attempt_id=f"att-ssh-{alias}",
+                        ),
+                        handle={"host": "gpu-1", "telemetry_meta": dict(ssh_meta)},
+                        started_at=time.monotonic(),
+                    )
+                    orch_3._record_attempt_telemetry(att, ok=True, verify_passed=True)
+
+            env_3_proxy = {**clean_env, "ANTHROPIC_MODEL": "proxy/internal-prod"}
+            with mock.patch.dict(os.environ, env_3_proxy, clear=False):
+                local_meta: dict[str, Any] = {}
+                rm_3.build_headless_cmd("claude", "go", host_ids=("local",), telemetry_out=local_meta)
+                self.assertEqual(local_meta["model_family"], "unknown")
+                att_local = formations._Attempt(
+                    task=formations.WorkerTask(
+                        name="local-proxy", runner="claude", work_dir=str(root),
+                        run_id="run-e537-3", task_id="task-e537-3", attempt_id="att-local-proxy",
+                    ),
+                    handle={"host": "local", "telemetry_meta": dict(local_meta)},
+                    started_at=time.monotonic(),
+                )
+                orch_3._record_attempt_telemetry(att_local, ok=True, verify_passed=True)
+
+            with sqlite3.connect(l_3.db_path) as conn:
+                rows_3 = conn.execute(
+                    "SELECT runner_id, host_id, model_id, model_family FROM runner_telemetry ORDER BY id ASC"
+                ).fetchall()
+            self.assertEqual(len(rows_3), 5)
+            for row in rows_3:
+                self.assertEqual(row[3], "unknown", f"Unexpected family in runner_telemetry row: {row}")
+
 
 if __name__ == "__main__":
     unittest.main()

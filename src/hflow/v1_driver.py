@@ -2553,6 +2553,22 @@ def launch_hc_worker(
             runner, combined_prompt, batch_dir, wt_dir,
             telemetry_out=launch_telemetry, ledger_db=launch_ledger_db,
         )
+        launch_fam = str(launch_telemetry.get("model_family") or "").strip().lower()
+        if launch_fam == "any":
+            launch_fam = "unknown"
+        if launch_fam:
+            env_prefix = [
+                *(arg for arg in env_prefix if not arg.startswith("HFLOW_MODEL_FAMILY=")),
+                f"HFLOW_MODEL_FAMILY={launch_fam}",
+            ]
+            launch_attempt_id = str((extra_env or {}).get("HFLOW_ATTEMPT_ID") or "").strip()
+            if launch_attempt_id and launch_ledger_db:
+                try:
+                    from hflow.ledger import Ledger
+
+                    Ledger(Path(launch_ledger_db)).update_attempt(launch_attempt_id, model_family=launch_fam)
+                except Exception:
+                    pass
 
     cmd = [
         hc_bin(), "run", "--bg", "--no-notify", "--name", hc_name, "--cwd", wt_dir,
