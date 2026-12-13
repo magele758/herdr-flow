@@ -3124,6 +3124,88 @@ class HerdrAppModProbeTests(unittest.TestCase):
                     )
                     self.assertFalse((ext_mixed / "hflow-sub").exists())
 
+    def test_audit_vrd_d0ec_three_regressions(self) -> None:
+        from hflow import model_stack
+
+        with TemporaryDirectory() as tmp, _isolated_cli_home() as fake_home:
+            root = Path(tmp)
+            hflow_home = root / "hflow-home"
+            hflow_home.mkdir()
+
+            # 1) Slot-level `exclude_patterns` on Claude matches live alias bound target (both normal rank and relaxed fallback).
+            (fake_home / ".claude" / "settings.json").write_text(
+                json.dumps({"model": "opus", "env": {"ANTHROPIC_DEFAULT_OPUS_MODEL": "proxy/claude-opus-4-6"}}),
+                encoding="utf-8",
+            )
+            with mock.patch.dict(os.environ, {"HFLOW_HOME": str(hflow_home), "ANTHROPIC_MODEL": ""}, clear=False):
+                disc_models, disc_default = model_stack.discover_claude_config(include_history=False)
+                disc_cat = model_stack.CatalogSnapshot(
+                    clis={
+                        "claude": model_stack.CliCatalogEntry(
+                            binary="claude", ok=True, default_model=disc_default, models=disc_models,
+                        )
+                    }
+                )
+                model_stack.save_catalog(disc_cat)
+                (hflow_home / "config.json").write_text(json.dumps({
+                    "model_stack": {"slots": {"claude": {"exclude_patterns": ["proxy/claude-opus-*"]}}}
+                }), encoding="utf-8")
+                res_excl = model_stack.ModelStack().resolve_slot("claude", refresh=False)
+                self.assertNotEqual(res_excl.model_id.lower(), "opus")
+                self.assertNotEqual(res_excl.source, "native")
+                l_ex = Ledger(db_path=root / "claude-slot-excl.db")
+                v1_cmd = v1_driver._interactive_runner_command("claude", "go", hflow_home, str(hflow_home), ledger_db=l_ex.db_path)
+                v3_cmd = resources.ResourceManager(l_ex).build_headless_cmd("claude", "go")
+                self.assertNotIn("opus", v1_cmd)
+                self.assertNotIn("opus", v3_cmd)
+
+            # 2) Claude executor with empty `model_flag=""` must NOT emit a flag-less command when native default is disabled.
+            (fake_home / ".claude" / "settings.json").write_text(
+                json.dumps({"model": "opus", "env": {"ANTHROPIC_DEFAULT_OPUS_MODEL": "glm-5"}}),
+                encoding="utf-8",
+            )
+            (hflow_home / "config.json").write_text(json.dumps({
+                "executors": {"claude": {"model_flag": "", "disabled_models": ["glm-5"]}},
+            }), encoding="utf-8")
+            cl_sonnet_cat = model_stack.CatalogSnapshot(
+                clis={
+                    "claude": model_stack.CliCatalogEntry(
+                        binary="claude",
+                        ok=True,
+                        default_model="opus",
+                        models=[
+                            model_stack.DiscoveredModel(cli="claude", model_id="claude-sonnet-4-6", family="claude", source="claude"),
+                        ],
+                    )
+                }
+            )
+            l_nf = Ledger(db_path=root / "claude-no-flag.db")
+            with mock.patch.dict(os.environ, {"HFLOW_HOME": str(hflow_home), "ANTHROPIC_MODEL": ""}, clear=False):
+                model_stack.save_catalog(cl_sonnet_cat)
+                with self.assertRaises(ValueError):
+                    v1_driver._interactive_runner_command("claude", "go", hflow_home, str(hflow_home), ledger_db=l_nf.db_path)
+                with self.assertRaises(ValueError):
+                    resources.ResourceManager(l_nf).build_headless_cmd("claude", "go")
+
+            # 3) Caller suffix override `opus[200k]` bound to `proxy/opus-x[1m]` is ALLOWED when only `[1m]` is disabled.
+            (fake_home / ".claude" / "settings.json").write_text(
+                json.dumps({"env": {"ANTHROPIC_DEFAULT_OPUS_MODEL": "proxy/opus-x[1m]"}}),
+                encoding="utf-8",
+            )
+            (hflow_home / "config.json").write_text(json.dumps({
+                "executors": {"claude": {"disabled_models": ["proxy/opus-x[1m]"]}},
+            }), encoding="utf-8")
+            l_ov = Ledger(db_path=root / "claude-suffix-allow.db")
+            with mock.patch.dict(os.environ, {"HFLOW_HOME": str(hflow_home), "ANTHROPIC_MODEL": ""}, clear=False):
+                v1_ok = v1_driver._interactive_runner_command("claude:opus[200k]", "go", hflow_home, str(hflow_home), ledger_db=l_ov.db_path)
+                v3_ok = resources.ResourceManager(l_ov).build_headless_cmd("claude:opus[200k]", "go")
+                self.assertIn("opus[200k]", v1_ok)
+                self.assertIn("opus[200k]", v3_ok)
+                # Direct `proxy/opus-x[200k]` is also allowed, while unsuffixed `opus` (which keeps `[1m]`) is still blocked.
+                self.assertIn("proxy/opus-x[200k]", resources.ResourceManager(l_ov).build_headless_cmd("claude:proxy/opus-x[200k]", "go"))
+                with self.assertRaises(ValueError):
+                    resources.ResourceManager(l_ov).build_headless_cmd("claude:opus", "go")
+
 
 if __name__ == "__main__":
     unittest.main()

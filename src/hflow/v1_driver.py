@@ -2134,7 +2134,10 @@ def resolve_canary_backoff_fallback(
             continue
         if cli == "grok" and stack.is_disallowed_grok_model(cand_id):
             continue
-        if excludes and any(model_stack._matches_pattern(cand_id, pat) for pat in excludes):
+        if excludes and (
+            any(model_stack._matches_pattern(cand_id, pat) for pat in excludes)
+            or (cli == "claude" and stack._claude_alias_matches_patterns(cand_id, excludes))
+        ):
             continue
         if rule.include_patterns and not any(model_stack._matches_pattern(cand_id, pat) for pat in rule.include_patterns):
             continue
@@ -2297,6 +2300,21 @@ def _interactive_runner_command(
     if model.strip():
         if reason := runner_model_block_reason(stack, cli, model.strip()):
             raise ValueError(reason)
+    if not str(meta.get("model_flag") or "").strip():
+        # When `model_flag` is empty, `--model` is omitted and the CLI launches its native default.
+        native_target = effective_slot_model(stack, cli, slot, "")
+        if native_target:
+            if reason := runner_model_block_reason(stack, cli, native_target):
+                raise ValueError(reason)
+            backoff_ledger = _open_ledger_for_backoff(ledger_db)
+            if backoff_ledger is not None:
+                for mkey in model_backoff_keys(stack, cli, native_target):
+                    try:
+                        model_health = backoff_ledger.get_runner_health(mkey, host_id="local")
+                    except Exception:
+                        model_health = None
+                    if is_health_in_active_backoff(model_health):
+                        raise ValueError(f"Model '{mkey}' is currently in backoff")
     backoff_model = effective_slot_model(stack, cli, runner, model.strip()) or effective_model.strip()
     if backoff_model and not model.strip():
         if reason := runner_model_block_reason(stack, cli, backoff_model):

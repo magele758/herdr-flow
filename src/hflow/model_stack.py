@@ -3368,6 +3368,33 @@ class ModelStack:
             )
         return self._configured_model_disabled_reason(norm_cli, target)
 
+    def _claude_alias_bound_variants(self, target: str) -> list[str]:
+        """Return effective bound target variants for a Claude rolling alias (honoring caller suffix override)."""
+        alias = _claude_rolling_alias(target)
+        if not alias:
+            return []
+        bound = str(claude_alias_targets(env=self._env).get(alias) or "").strip()
+        if not bound:
+            return []
+        caller_suffix_match = re.search(r"(\[\d+[km]\])$", target, flags=re.IGNORECASE)
+        bound_base_raw = re.sub(r"\[\d+[km]\]$", "", bound, flags=re.IGNORECASE).strip() or bound
+        effective_bound = (
+            f"{bound_base_raw}{caller_suffix_match.group(1)}"
+            if caller_suffix_match
+            else bound
+        )
+        return list(dict.fromkeys([effective_bound, bound_base_raw]))
+
+    def _claude_alias_matches_patterns(self, target: str, patterns: Sequence[str]) -> bool:
+        if not patterns:
+            return False
+        for variant in self._claude_alias_bound_variants(target):
+            v_low = variant.lower()
+            for pat in patterns:
+                if v_low == pat.lower() or _matches_pattern(variant, pat):
+                    return True
+        return False
+
     def _configured_model_disabled_reason(self, cli: str, target: str) -> str:
         if not target:
             return ""
@@ -3380,29 +3407,13 @@ class ModelStack:
             base_low = re.sub(r"\[\d+[km]\]$", "", low)
             if base_low and base_low != low and base_low in disabled:
                 return f"Model '{target}' is disabled for executor '{cli}' in config"
-            alias = _claude_rolling_alias(target)
-            if alias:
-                bound = str(claude_alias_targets(env=self._env).get(alias) or "").strip()
-                if bound:
-                    caller_suffix_match = re.search(r"(\[\d+[km]\])$", target, flags=re.IGNORECASE)
-                    bound_base_raw = re.sub(r"\[\d+[km]\]$", "", bound, flags=re.IGNORECASE).strip() or bound
-                    effective_bound = (
-                        f"{bound_base_raw}{caller_suffix_match.group(1)}"
-                        if caller_suffix_match
-                        else bound
-                    )
-                    bound_variants = list(dict.fromkeys([
-                        effective_bound,
-                        bound,
-                        bound_base_raw,
-                    ]))
-                    for variant in bound_variants:
-                        v_low = variant.lower()
-                        if v_low in disabled:
-                            return f"Model '{target}' (bound to '{variant}') is disabled for executor '{cli}' in config"
-                        for pat in self._global_exclude_patterns():
-                            if v_low == pat.lower() or _matches_pattern(variant, pat):
-                                return f"Model '{target}' (bound to '{variant}') matches excluded pattern '{pat}' in config"
+            for variant in self._claude_alias_bound_variants(target):
+                v_low = variant.lower()
+                if v_low in disabled:
+                    return f"Model '{target}' (bound to '{variant}') is disabled for executor '{cli}' in config"
+                for pat in self._global_exclude_patterns():
+                    if v_low == pat.lower() or _matches_pattern(variant, pat):
+                        return f"Model '{target}' (bound to '{variant}') matches excluded pattern '{pat}' in config"
         if cli == "omp" and "/" in low:
             suffix_disabled = any(item.endswith("/" + low) for item in disabled)
             if suffix_disabled:
@@ -3936,9 +3947,18 @@ class ModelStack:
             else ("", {})
         )
         native_default = live_claude_default or (cat.default_model_for(rule.cli) if cat is not None and use_native else "")
+        slot_excludes = (*rule.exclude_patterns, *global_excludes)
         if use_native and native_default:
-            use_native = provider_allowed(native_default) and not self._configured_model_disabled_reason(
-                rule.cli, native_default,
+            use_native = (
+                provider_allowed(native_default)
+                and not self._configured_model_disabled_reason(rule.cli, native_default)
+                and not (
+                    rule.cli == "claude"
+                    and (
+                        any(_matches_pattern(native_default, pat) for pat in slot_excludes)
+                        or self._claude_alias_matches_patterns(native_default, slot_excludes)
+                    )
+                )
             )
         elif use_native:
             use_native = not has_selection_policy()
@@ -4013,7 +4033,11 @@ class ModelStack:
                 cli_prio = tuple(str(x) for x in p_val if str(x).strip())
         # Precedence 6: Live/cached catalog rule engine
         eligible_cli_models = (
-            [m for m in cli_models if not self._configured_model_disabled_reason(rule.cli, m.model_id)]
+            [
+                m for m in cli_models
+                if not self._configured_model_disabled_reason(rule.cli, m.model_id)
+                and not self._claude_alias_matches_patterns(m.model_id, slot_excludes)
+            ]
             if (cli_models and rule.cli == "claude")
             else cli_models
         )
@@ -4119,6 +4143,13 @@ class ModelStack:
                 non_excluded = [
                     m for m in live_matches
                     if not any(_matches_pattern(name, pat) for name in (fb, m.model_id) for pat in all_excludes)
+                    and not (
+                        rule.cli == "claude"
+                        and (
+                            self._claude_alias_matches_patterns(fb, all_excludes)
+                            or self._claude_alias_matches_patterns(m.model_id, all_excludes)
+                        )
+                    )
                 ]
                 if not non_excluded:
                     unavailable_warning = f"Fallback model '{fb}' for '{canon}' is excluded by slot policy"
@@ -4142,7 +4173,9 @@ class ModelStack:
             elif disabled_reason := self.disabled_model_reason(rule.cli, fb):
                 unavailable_warning = f"Fallback model '{fb}' for '{canon}' was rejected: {disabled_reason}"
                 fb = ""
-            elif any(_matches_pattern(fb, pat) for pat in all_excludes):
+            elif any(_matches_pattern(fb, pat) for pat in all_excludes) or (
+                rule.cli == "claude" and self._claude_alias_matches_patterns(fb, all_excludes)
+            ):
                 unavailable_warning = f"Fallback model '{fb}' for '{canon}' is excluded by slot policy"
                 fb = ""
         canary_catalog_ids = (

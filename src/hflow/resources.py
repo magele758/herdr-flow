@@ -1567,10 +1567,14 @@ class ResourceManager:
         local_hosts = tuple(h for h in check_hosts if h == "local")
         remote_hosts = tuple(h for h in check_hosts if h != "local")
         explicit_profile_model = (profile.model_id or "").strip()
+        has_model_flag = bool(executor is not None and executor[1].get("model_flag"))
+        effective_argv_model = explicit_profile_model if has_model_flag else ""
         local_effective_model = (
-            v1_driver.effective_slot_model(stack, executor[0], runner_id, explicit_profile_model)
-            if (profile.id != "mock" and executor is not None and (explicit_profile_model or local_hosts))
-            else explicit_profile_model
+            v1_driver.effective_slot_model(
+                stack, executor[0], runner_id.split(":", 1)[0] if not has_model_flag else runner_id, effective_argv_model,
+            )
+            if (profile.id != "mock" and executor is not None and (effective_argv_model or local_hosts))
+            else effective_argv_model
         )
         if profile.id != "mock" and executor is not None:
             if explicit_profile_model:
@@ -1584,7 +1588,7 @@ class ResourceManager:
                             model_health = None
                         if v1_driver.is_health_in_active_backoff(model_health):
                             raise ValueError(f"Model '{mkey}' is currently in backoff")
-            else:
+            if not effective_argv_model:
                 if local_hosts and local_effective_model:
                     if disabled_native := v1_driver.runner_model_block_reason(stack, executor[0], local_effective_model):
                         raise ValueError(disabled_native)
