@@ -2509,7 +2509,7 @@ def discover_cli(
                 )
             settings_default = _read_agy_default_model(agy_settings_path)
             models, default_model = parse_agy_models(out, default_model=settings_default)
-            if not models and not default_model:
+            if not models:
                 return CliCatalogEntry(
                     binary=norm_cli,
                     version=version,

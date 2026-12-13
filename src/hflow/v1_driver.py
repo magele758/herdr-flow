@@ -942,19 +942,31 @@ def _v1_runner_model_info(runner: str) -> tuple[str, dict[str, str]]:
     }
 
 
-def _record_v1_incident(runner: str, text: str, *, source: str, failure_domain: str = "") -> None:
+def _record_v1_incident(
+    runner: str,
+    text: str,
+    *,
+    source: str,
+    failure_domain: str = "",
+    telemetry_meta: dict[str, str] | None = None,
+) -> None:
     ledger = _v1_existing_ledger()
     if ledger is None:
         return
     try:
         from hflow import selftest
-        binary, details = _v1_runner_model_info(runner)
+        if isinstance(telemetry_meta, dict) and telemetry_meta.get("cli"):
+            binary = str(telemetry_meta.get("binary") or telemetry_meta.get("cli") or runner)
+            model_id = str(telemetry_meta.get("model_id") or "")
+        else:
+            binary, details = _v1_runner_model_info(runner)
+            model_id = details["model_id"]
         selftest.record_incident(
             ledger,
             text=text,
             runner_id=runner,
             binary=binary,
-            model_id=details["model_id"],
+            model_id=model_id,
             host_id="local",
             formation="v1_batch",
             source=source,
@@ -1865,8 +1877,8 @@ def _interactive_runner_command(
     slot = model_stack.canonical_slot(prefix)
     requires_omp_model = _omp_slot_requires_model(cli, rule, slot)
     unified = cli == "cursor-agent" and cursor_agent_is_unified(binary)
+    cat_chk = stack.catalog(refresh=False) if not explicit else None
     if not explicit:
-        cat_chk = stack.catalog(refresh=False)
         cat_entry = cat_chk.cli_entry(cli) if cat_chk is not None else None
         if (
             cat_entry is not None
@@ -1878,6 +1890,7 @@ def _interactive_runner_command(
             raise ValueError(f"No model available in confirmed {cli} catalog for slot '{slot}'")
     effective_model = ""
     resolved_family = ""
+    resolved_quota_bucket = ""
     if not explicit:
         pinned = bool(slot_pin_model(stack, slot))
         has_exec_policy = bool(meta.get("disabled_models") or stack._global_exclude_patterns())
@@ -1897,6 +1910,7 @@ def _interactive_runner_command(
             resolved_model = str(resolved_slot.model_id or "").strip()
             effective_model = str(resolved_slot.effective_model or resolved_model).strip()
             resolved_family = str(resolved_slot.model_family or "").strip()
+            resolved_quota_bucket = str(resolved_slot.quota_bucket or "").strip()
             if not resolved_model and requires_omp_model:
                 warning = str(getattr(resolved_slot, "warning", "") or "").strip()
                 raise ValueError(warning or f"No model available for OMP slot '{slot}'")
@@ -1918,6 +1932,7 @@ def _interactive_runner_command(
                 model = resolved_grok.model_id
                 effective_model = resolved_grok.effective_model or model
                 resolved_family = resolved_grok.model_family or resolved_family
+                resolved_quota_bucket = resolved_grok.quota_bucket or resolved_quota_bucket
             except Exception:
                 model = ""
             model = model or model_stack.GROK_CLI_FALLBACK_MODEL
@@ -1928,6 +1943,8 @@ def _interactive_runner_command(
     if telemetry_out is not None:
         canon_cli = executor_manifest.canonical_cli_name(cli)
         telem_model = (effective_model or model).strip()
+        if not telem_model and not explicit and cat_chk is not None:
+            telem_model = str(cat_chk.default_model_for(cli) or "").strip()
         telem_family = resolved_family or model_stack.detect_model_family(telem_model)
         if telem_family == "unknown" and rule is not None and rule.family:
             telem_family = rule.family
@@ -1937,12 +1954,22 @@ def _interactive_runner_command(
             else (rule.effective_policy(pinned=bool(slot_pin_model(stack, slot))) if rule is not None else "native")
         )
         telem_dialect = ("unified" if unified else "legacy") if canon_cli == "cursor-agent" else (canon_cli or "unknown")
+        telem_bucket = resolved_quota_bucket
+        if not telem_bucket:
+            try:
+                telem_bucket = str(
+                    stack._quota_bucket(cli, telem_model, slot_rule=rule, executor_meta=meta, catalog=cat_chk) or ""
+                ).strip()
+            except Exception:
+                telem_bucket = ""
         telemetry_out.update({
             "cli": canon_cli,
+            "binary": binary,
             "model_id": telem_model,
             "model_family": telem_family or "unknown",
             "policy": telem_policy,
             "dialect": telem_dialect,
+            "quota_bucket": telem_bucket,
         })
     model_flag = meta["model_flag"]
     if requires_omp_model:
@@ -2665,6 +2692,7 @@ def wait_single_worker(
                             redacted,
                             source="quota_exhausted",
                             failure_domain="quota_exhausted",
+                            telemetry_meta=w.get("telemetry_meta") if isinstance(w.get("telemetry_meta"), dict) else None,
                         )
                         info_out = dict(info) if isinstance(info, dict) else {}
                         info_out["quota_error"] = redacted
@@ -2749,6 +2777,7 @@ def wait_single_worker(
                             redacted,
                             source="quota_exhausted",
                             failure_domain="quota_exhausted",
+                            telemetry_meta=w.get("telemetry_meta") if isinstance(w.get("telemetry_meta"), dict) else None,
                         )
                         info_out = dict(info) if isinstance(info, dict) else {}
                         info_out["quota_error"] = redacted
@@ -2783,7 +2812,12 @@ def wait_single_worker(
                             file=sys.stderr,
                             flush=True,
                         )
-                        _record_v1_incident(runner, fatal_err, source="failed_startup")
+                        _record_v1_incident(
+                            runner,
+                            fatal_err,
+                            source="failed_startup",
+                            telemetry_meta=w.get("telemetry_meta") if isinstance(w.get("telemetry_meta"), dict) else None,
+                        )
                         return "FAILED_STARTUP", info
                 else:
                     fatal_hits = 0
@@ -2832,7 +2866,12 @@ def wait_single_worker(
                         ):
                             if ready_file.is_file():
                                 return "READY", info
-                            _record_v1_incident(runner, screen or "ERROR", source="error_prompt")
+                            _record_v1_incident(
+                                runner,
+                                screen or "ERROR",
+                                source="error_prompt",
+                                telemetry_meta=w.get("telemetry_meta") if isinstance(w.get("telemetry_meta"), dict) else None,
+                            )
                             return "ERROR", info
 
                         if (
@@ -2890,6 +2929,7 @@ def wait_single_worker(
                                     screen or "IDLE_NO_READY",
                                     source="idle_no_ready",
                                     failure_domain="compaction_stall",
+                                    telemetry_meta=w.get("telemetry_meta") if isinstance(w.get("telemetry_meta"), dict) else None,
                                 )
                                 return "IDLE_NO_READY", info
                 else:
@@ -3187,10 +3227,13 @@ def _failover_quota_exhausted_worker(
     _record_quota_runtime_failure(old_runner, quota_err or "quota_exhausted")
     if old_runner and old_runner not in tried_runners:
         tried_runners.append(old_runner)
-    try:
-        bucket = resources.runner_quota_bucket(old_runner)
-    except Exception:
-        bucket = ""
+    old_meta = w.get("telemetry_meta") if isinstance(w.get("telemetry_meta"), dict) else None
+    bucket = str((old_meta or {}).get("quota_bucket") or "").strip()
+    if not bucket:
+        try:
+            bucket = resources.runner_quota_bucket(old_runner)
+        except Exception:
+            bucket = ""
     if bucket and bucket not in tried_buckets:
         tried_buckets.append(bucket)
     w["tried_runners"] = list(dict.fromkeys(tried_runners))

@@ -1684,6 +1684,70 @@ class ManifestDriverWiringTests(unittest.TestCase):
                 self.assertIn("agy|agy:gemini-5-neon-xhigh", by_model)
                 self.assertNotIn("agy|agy:gemini-4-neon-xhigh", by_model)
 
+                # Incident recording also uses launch telemetry_meta without re-sampling
+                with patch("hflow.model_stack.random.random", return_value=0.9):
+                    v1_driver._record_v1_incident(
+                        "agy", "usage limit reached", source="quota_exhausted",
+                        failure_domain="quota_exhausted", telemetry_meta=launch_telem,
+                    )
+                incidents = ledger.list_incidents()
+                self.assertTrue(any(inc["model_id"] == "gemini-5-neon-xhigh" for inc in incidents))
+
+                # Native codex launch populates catalog default_model in telemetry_out
+                codex_cat = model_stack.CatalogSnapshot(
+                    clis={
+                        "codex": model_stack.CliCatalogEntry(
+                            binary="codex",
+                            ok=True,
+                            default_model="gpt-5.4",
+                            models=[model_stack.DiscoveredModel(cli="codex", model_id="gpt-5.4", family="openai", source="codex")],
+                        ),
+                        "omp": model_stack.CliCatalogEntry(
+                            binary="omp",
+                            ok=True,
+                            models=[
+                                model_stack.DiscoveredModel(cli="omp", model_id="stable-gateway/glm-5", provider="stable-gateway", family="glm", source="omp"),
+                                model_stack.DiscoveredModel(cli="omp", model_id="canary-gateway/glm-5", provider="canary-gateway", family="glm", source="omp"),
+                            ],
+                        ),
+                    }
+                )
+                model_stack.save_catalog(codex_cat)
+                (hflow_home / "config.json").write_text(json.dumps({
+                    "model_stack": {
+                        "slots": {
+                            "omp": {
+                                "family": "glm",
+                                "include_patterns": [],
+                                "policy": "canary",
+                                "previous_stable": "stable-gateway/glm-5",
+                                "canary_model": "canary-gateway/glm-5",
+                                "canary_ratio": 0.5,
+                            }
+                        }
+                    }
+                }), encoding="utf-8")
+                native_telem: dict[str, str] = {}
+                v1_driver._interactive_runner_command("codex", "go", hflow_home, str(hflow_home), telemetry_out=native_telem)
+                self.assertEqual(native_telem["model_id"], "gpt-5.4")
+
+                # OMP canary preserves exact exhausted quota_bucket ('omp:canary-gateway')
+                omp_telem: dict[str, str] = {}
+                with patch("hflow.model_stack.random.random", side_effect=[0.1, 0.9]):
+                    v1_driver._interactive_runner_command("omp", "go", hflow_home, str(hflow_home), telemetry_out=omp_telem)
+                self.assertEqual(omp_telem["quota_bucket"], "omp:canary-gateway")
+
+                # Empty agy models stdout returns ok=False even when settings.json has a default model
+                agy_settings = hflow_home / "agy-settings.json"
+                agy_settings.write_text(json.dumps({"model": "gemini-4-neon-xhigh"}), encoding="utf-8")
+                entry = model_stack.discover_cli(
+                    "agy",
+                    which=lambda n: f"/mock/{n}",
+                    run_cmd=lambda *_a, **_k: subprocess.CompletedProcess(["agy"], 0, "", ""),
+                    agy_settings_path=agy_settings,
+                )
+                self.assertFalse(entry.ok)
+
 
 if __name__ == "__main__":
     unittest.main()
