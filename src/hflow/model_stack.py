@@ -3622,10 +3622,94 @@ class ModelStack:
                     if "exclude_patterns" in override:
                         return tuple(rule.exclude_patterns)
         default_rule = DEFAULT_SLOT_RULES.get(rule.slot)
-        if default_rule is None:
-            return tuple(rule.exclude_patterns)
-        default_excludes = set(default_rule.exclude_patterns)
+        default_excludes = (
+            set(default_rule.exclude_patterns)
+            if default_rule is not None
+            else set(DEFAULT_EXCLUDE_PATTERNS)
+        )
         return tuple(p for p in rule.exclude_patterns if p not in default_excludes)
+
+    def raw_native_default(self, cli: str) -> tuple[str, str]:
+        """Return `(default_model_id, provider)` from live Claude settings or the unfiltered catalog.
+
+        Unlike `catalog().default_model_for(cli)` (which clears `default_model` when disabled or
+        globally excluded so catalog ranking never picks it), this preserves the actual native
+        default model a CLI will launch when `--model` is omitted.
+        """
+        canon_cli = _normalize_cli_name(cli)
+        raw_cat = (
+            self._explicit_catalog
+            if self._explicit_catalog is not None
+            else load_catalog(path=self._catalog_file)
+        )
+        raw_entry = raw_cat.cli_entry(canon_cli) if raw_cat is not None else None
+        raw_models = raw_entry.models if raw_entry is not None else []
+        known_raw = {m.model_id.lower() for m in raw_models}
+        if canon_cli == "claude":
+            try:
+                cfg_default, live_aliases = claude_default_and_aliases(env=self._env)
+                if cfg_default:
+                    match = _find_catalog_model(raw_models, cfg_default, cli=canon_cli, known_model_ids=known_raw)
+                    prov = match.provider if match is not None else ""
+                    alias = _claude_rolling_alias(cfg_default)
+                    live_target = str(live_aliases.get(alias) or "").strip() if alias else ""
+                    if live_target:
+                        live_prov = _provider_domain(live_target, "")
+                        if live_prov:
+                            prov = live_prov
+                    return cfg_default, prov
+            except Exception:
+                pass
+        if raw_entry is not None and raw_entry.default_model:
+            dmid = str(raw_entry.default_model).strip()
+            if dmid:
+                match = _find_catalog_model(raw_models, dmid, cli=canon_cli, known_model_ids=known_raw)
+                return dmid, (match.provider if match is not None else "")
+        return "", ""
+
+    def native_model_family(self, cli: str, native_default: str, *, default_family: str = "unknown") -> str:
+        """Resolve the actual model family of a CLI's local native default (respecting live Claude bindings)."""
+        canon_cli = _normalize_cli_name(cli)
+        target = str(native_default or "").strip()
+        fam = ""
+        if canon_cli == "claude" and target:
+            alias = _claude_rolling_alias(target)
+            live_target = ""
+            if alias:
+                try:
+                    live_target = str(claude_alias_targets(env=self._env).get(alias) or "").strip()
+                except Exception:
+                    live_target = ""
+            if live_target:
+                cand_fam = detect_model_family(live_target)
+                return cand_fam if cand_fam not in ("", "unknown") else "unknown"
+            if not alias:
+                cand_fam = detect_model_family(target)
+                if cand_fam not in ("", "unknown"):
+                    return cand_fam
+            try:
+                live_models, _ = discover_claude_config(env=self._env, include_history=False)
+                live_match = _find_catalog_model(live_models, alias or target)
+                if live_match is not None and live_match.family not in ("", "unknown"):
+                    return live_match.family
+            except Exception:
+                pass
+        if target:
+            raw_cat = (
+                self._explicit_catalog
+                if self._explicit_catalog is not None
+                else load_catalog(path=self._catalog_file)
+            )
+            raw_entry = raw_cat.cli_entry(canon_cli) if raw_cat is not None else None
+            if raw_entry is not None and raw_entry.models:
+                raw_match = _find_catalog_model(raw_entry.models, target, cli=canon_cli)
+                if raw_match is not None and raw_match.family not in ("", "unknown"):
+                    fam = raw_match.family
+            if not fam:
+                fam = detect_model_family(target)
+        if not fam or fam == "unknown":
+            fam = str(default_family or "unknown").strip() or "unknown"
+        return fam
 
     def rules(self, *, include_disabled: bool = False) -> dict[str, SlotRule]:
         merged: dict[str, SlotRule] = dict(DEFAULT_SLOT_RULES)
@@ -3768,6 +3852,7 @@ class ModelStack:
         def has_selection_policy() -> bool:
             return bool(
                 _has_provider_policy(rule) or global_excludes
+                or self.explicit_slot_exclude_patterns(rule)
                 or (self.executors().get(rule.cli) or {}).get("disabled_models")
             )
 
@@ -3962,12 +4047,18 @@ class ModelStack:
             if (use_native and rule.cli == "claude")
             else ("", {})
         )
-        native_default = live_claude_default or (cat.default_model_for(rule.cli) if cat is not None and use_native else "")
+        raw_default_mid, raw_default_provider = self.raw_native_default(rule.cli) if use_native else ("", "")
+        native_default = live_claude_default or (cat.default_model_for(rule.cli) if cat is not None and use_native else "") or raw_default_mid
         slot_excludes = (*rule.exclude_patterns, *global_excludes)
         native_excludes = (*self.explicit_slot_exclude_patterns(rule), *global_excludes)
         native_blocked_reason = ""
         if use_native and native_default:
-            if not provider_allowed(native_default):
+            native_prov_ok = (
+                _provider_allowed(rule, native_default, raw_default_provider)
+                if raw_default_provider
+                else provider_allowed(native_default)
+            )
+            if not native_prov_ok:
                 native_blocked_reason = f"Native default '{native_default}' for '{canon}' is disallowed by provider policy"
                 use_native = False
             elif disabled_native := self._configured_model_disabled_reason(rule.cli, native_default):

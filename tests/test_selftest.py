@@ -3444,6 +3444,257 @@ class HerdrAppModProbeTests(unittest.TestCase):
                     rm_4.build_headless_cmd("claude", "go")
                 self.assertFalse(rm_4.probe_runner_health("claude").is_usable())
 
+    def test_audit_vrd_b557_six_regressions(self) -> None:
+        from hflow import formations, model_stack
+        from hflow.contracts import ExecutionSpec, FleetNode, RunnerHealth, RunnerProfile
+
+        with TemporaryDirectory() as tmp, _isolated_cli_home() as fake_home:
+            root = Path(tmp)
+            hflow_home = root / "hflow-home"
+            hflow_home.mkdir()
+            clean_env = {
+                "HFLOW_HOME": str(hflow_home),
+                "ANTHROPIC_MODEL": "",
+                "ANTHROPIC_DEFAULT_OPUS_MODEL": "",
+                "ANTHROPIC_DEFAULT_SONNET_MODEL": "",
+                "ANTHROPIC_DEFAULT_HAIKU_MODEL": "",
+                "CLAUDE_CODE_SUBAGENT_MODEL": "",
+            }
+
+            # 1) Slot `exclude_patterns` excludes native default + confirmed catalog has ONLY that model
+            #    + static `fallback_model` absent from confirmed catalog -> `unavailable` (both v1 & v3 reject).
+            (fake_home / ".claude" / "settings.json").write_text(
+                json.dumps({"model": "opus", "env": {"ANTHROPIC_DEFAULT_OPUS_MODEL": "proxy/claude-opus-4-6"}}),
+                encoding="utf-8",
+            )
+            only_opus_cat = model_stack.CatalogSnapshot(
+                clis={
+                    "claude": model_stack.CliCatalogEntry(
+                        binary="claude",
+                        ok=True,
+                        default_model="opus",
+                        models=[
+                            model_stack.DiscoveredModel(cli="claude", model_id="opus", family="claude", source="claude"),
+                        ],
+                    )
+                }
+            )
+            (hflow_home / "config.json").write_text(json.dumps({
+                "model_stack": {
+                    "slots": {
+                        "claude": {
+                            "exclude_patterns": ["proxy/claude-opus-*"],
+                            "fallback_model": "claude-sonnet-4-6",
+                        }
+                    }
+                },
+            }), encoding="utf-8")
+            l_1 = Ledger(db_path=root / "b557-1.db")
+            with mock.patch.dict(os.environ, clean_env, clear=False):
+                model_stack.save_catalog(only_opus_cat)
+                res_1 = model_stack.ModelStack().resolve_slot("claude", refresh=False)
+                self.assertEqual(res_1.source, "unavailable")
+                self.assertEqual(res_1.model_id, "")
+                with self.assertRaises(ValueError):
+                    v1_driver._interactive_runner_command("claude", "go", hflow_home, str(hflow_home), ledger_db=l_1.db_path)
+                with self.assertRaises(ValueError):
+                    resources.ResourceManager(l_1).build_headless_cmd("claude", "go")
+
+            # 2) Flag-less (`model_flag=""`) Codex launch must NOT bypass `disabled_models`, `global_exclude_patterns`, or `deny_providers`
+            #    even when filtered `catalog()` clears `default_model` and another catalog model exists.
+            codex_cat = model_stack.CatalogSnapshot(
+                clis={
+                    "codex": model_stack.CliCatalogEntry(
+                        binary="codex",
+                        ok=True,
+                        default_model="gpt-5",
+                        models=[
+                            model_stack.DiscoveredModel(cli="codex", model_id="gpt-5", family="openai", provider="openai", source="codex"),
+                            model_stack.DiscoveredModel(cli="codex", model_id="openrouter/gpt-5.1", family="openai", provider="openrouter", source="codex"),
+                        ],
+                    )
+                }
+            )
+            for label, cfg_obj in (
+                ("disabled_models", {"executors": {"codex": {"model_flag": "", "disabled_models": ["gpt-5"]}}}),
+                ("global_exclude", {"executors": {"codex": {"model_flag": ""}}, "model_stack": {"global_exclude_patterns": ["gpt-5"]}}),
+                ("deny_providers", {"executors": {"codex": {"model_flag": ""}}, "model_stack": {"slots": {"codex": {"deny_providers": ["openai"]}}}}),
+            ):
+                (hflow_home / "config.json").write_text(json.dumps(cfg_obj), encoding="utf-8")
+                l_2 = Ledger(db_path=root / f"b557-2-{label}.db")
+                with mock.patch.dict(os.environ, clean_env, clear=False):
+                    model_stack.save_catalog(codex_cat)
+                    with self.assertRaises(ValueError, msg=f"v1 failed to reject {label}"):
+                        v1_driver._interactive_runner_command("codex", "go", hflow_home, str(hflow_home), ledger_db=l_2.db_path)
+                    rm_2 = resources.ResourceManager(l_2)
+                    with self.assertRaises(ValueError, msg=f"v3 failed to reject {label}"):
+                        rm_2.build_headless_cmd("codex", "go")
+                    probe_2 = rm_2.probe_runner_health("codex", force=True)
+                    self.assertEqual(probe_2.status, "blocked", msg=f"probe failed to block {label}")
+
+            # 3) Claude reverse suffix isolation: `opus` -> unsuffixed `proxy/opus-x`; backoff on `claude:opus[1m]`
+            #    must NOT block `claude:proxy/opus-x[200k]` in either v1 or v3, while still blocking unsuffixed `proxy/opus-x`.
+            (fake_home / ".claude" / "settings.json").write_text(
+                json.dumps({"env": {"ANTHROPIC_DEFAULT_OPUS_MODEL": "proxy/opus-x"}}),
+                encoding="utf-8",
+            )
+            (hflow_home / "config.json").write_text(json.dumps({}), encoding="utf-8")
+            with mock.patch.dict(os.environ, clean_env, clear=False):
+                l_3 = Ledger(db_path=root / "b557-3.db")
+                rm_3 = resources.ResourceManager(l_3)
+                rec_3 = rm_3.record_runtime_failure(
+                    "claude:opus[1m]",
+                    "usage limit reached",
+                    binary="claude",
+                    model_id="opus[1m]",
+                )
+                self.assertEqual(rec_3.runner_id, "claude:opus[1m]")
+                v1_ok3 = v1_driver._interactive_runner_command("claude:proxy/opus-x[200k]", "go", hflow_home, str(hflow_home), ledger_db=l_3.db_path)
+                v3_ok3 = rm_3.build_headless_cmd("claude:proxy/opus-x[200k]", "go")
+                self.assertIn("proxy/opus-x[200k]", v1_ok3)
+                self.assertIn("proxy/opus-x[200k]", v3_ok3)
+                with self.assertRaises(ValueError):
+                    v1_driver._interactive_runner_command("claude:proxy/opus-x", "go", hflow_home, str(hflow_home), ledger_db=l_3.db_path)
+                with self.assertRaises(ValueError):
+                    rm_3.build_headless_cmd("claude:proxy/opus-x", "go")
+
+                # Backoff on `claude:opus[200k]` DOES block `claude:proxy/opus-x[200k]`.
+                l_3b = Ledger(db_path=root / "b557-3b.db")
+                l_3b.upsert_runner_health(
+                    RunnerHealth("claude:opus[200k]", "local", "degraded", "rate_limit", "429", time.time(), time.time() + 300.0)
+                )
+                with self.assertRaises(ValueError):
+                    v1_driver._interactive_runner_command("claude:proxy/opus-x[200k]", "go", hflow_home, str(hflow_home), ledger_db=l_3b.db_path)
+                with self.assertRaises(ValueError):
+                    resources.ResourceManager(l_3b).build_headless_cmd("claude:proxy/opus-x[200k]", "go")
+
+            # 4) Canary slot + `model_flag=""` with healthy native `sonnet` and backed-off un-sent canary `opus`:
+            #    BOTH v1 and v3 must launch cleanly (not throw "All canary models ... in backoff").
+            (fake_home / ".claude" / "settings.json").write_text(
+                json.dumps({"model": "sonnet", "env": {"ANTHROPIC_DEFAULT_SONNET_MODEL": "gpt-5"}}),
+                encoding="utf-8",
+            )
+            canary_cat = model_stack.CatalogSnapshot(
+                clis={
+                    "claude": model_stack.CliCatalogEntry(
+                        binary="claude",
+                        ok=True,
+                        default_model="sonnet",
+                        models=[
+                            model_stack.DiscoveredModel(cli="claude", model_id="opus", family="claude", source="claude"),
+                            model_stack.DiscoveredModel(cli="claude", model_id="sonnet", family="claude", source="claude"),
+                        ],
+                    ),
+                    "codex": model_stack.CliCatalogEntry(
+                        binary="codex",
+                        ok=True,
+                        default_model="gpt-5.4",
+                        models=[
+                            model_stack.DiscoveredModel(cli="codex", model_id="gpt-5.4", family="openai", source="codex"),
+                        ],
+                    ),
+                }
+            )
+            (hflow_home / "config.json").write_text(json.dumps({
+                "executors": {"claude": {"model_flag": ""}},
+                "model_stack": {
+                    "slots": {
+                        "claude": {
+                            "policy": "canary",
+                            "canary_model": "opus",
+                            "previous_stable": "sonnet",
+                            "canary_ratio": 1.0,
+                        }
+                    }
+                },
+            }), encoding="utf-8")
+            l_4 = Ledger(db_path=root / "b557-4.db")
+            l_4.upsert_runner_health(
+                RunnerHealth("claude:opus", "local", "degraded", "rate_limit", "429", time.time(), time.time() + 300.0)
+            )
+            with mock.patch.dict(os.environ, clean_env, clear=False):
+                model_stack.save_catalog(canary_cat)
+                v1_cmd4 = v1_driver._interactive_runner_command("claude", "go", hflow_home, str(hflow_home), ledger_db=l_4.db_path)
+                rm_4 = resources.ResourceManager(l_4)
+                v3_cmd4 = rm_4.build_headless_cmd("claude", "go")
+                self.assertNotIn("opus", v1_cmd4)
+                self.assertNotIn("opus", v3_cmd4)
+
+                # 5) v3 heterogeneous routing sees actual native family (`openai` via `sonnet` -> `gpt-5`), NOT un-sent canary `claude`:
+                #    must NOT pick `claude` as a heterogeneous auditor for OpenAI `codex`.
+                claude_prof = rm_4._profile("claude")
+                self.assertIsNotNone(claude_prof)
+                self.assertEqual(claude_prof.model_id, "")
+                self.assertEqual(claude_prof.model_family, "openai")
+                now_ts = time.time()
+                l_4.upsert_runner_health(RunnerHealth("claude", "local", "healthy", "", "", now_ts, 0.0))
+                l_4.upsert_runner_health(RunnerHealth("codex", "local", "healthy", "", "", now_ts, 0.0))
+                l_4.upsert_runner_health(RunnerHealth("grok", "local", "healthy", "", "", now_ts, 0.0))
+                self.assertIsNone(
+                    rm_4.select_heterogeneous_runner("codex", candidates=["claude"], strict_heterogeneous=True)
+                )
+                picked = rm_4.select_heterogeneous_runner("codex", candidates=["claude", "grok"], strict_heterogeneous=True)
+                self.assertIsNotNone(picked)
+                self.assertEqual(picked.id, "grok")
+
+                # 6) v3 SSH remote task with `model_flag=""` on canary slot must NOT backfill un-sent `opus` into runner_telemetry.
+                l_6 = Ledger(db_path=root / "b557-6.db")
+                rm_6 = resources.ResourceManager(l_6)
+                remote_telem: dict[str, Any] = {}
+                remote_cmd = rm_6.build_headless_cmd("claude", "go", host_ids=("gpu-1",), telemetry_out=remote_telem)
+                self.assertNotIn("opus", remote_cmd)
+                self.assertEqual(remote_telem["model_id"], "")
+                spec_6 = ExecutionSpec(
+                    task_id="task-b557-6",
+                    project="demo",
+                    repo_path=str(root),
+                    title="remote-canary",
+                    description="test",
+                    run_id="run-b557-6",
+                )
+                orch = formations.FormationOrchestrator(
+                    spec=spec_6,
+                    executor=mock.MagicMock(),
+                    ledger=l_6,
+                    resources=rm_6,
+                    no_viz=True,
+                )
+                # Even if an external caller pre-seeded a stale profile carrying `opus`, remote telemetry stays empty.
+                orch._profiles["claude"] = RunnerProfile(
+                    id="claude", adapter="headless", binary="claude", model_id="opus", model_family="claude",
+                )
+                remote_node = FleetNode(
+                    id="gpu-1", host_alias="gpu-1", is_local=False, online=True, available_clis=("claude",),
+                )
+                task_6 = formations.WorkerTask(
+                    name="remote-work",
+                    runner="claude",
+                    work_dir=str(root),
+                    node=remote_node,
+                    run_id="run-b557-6",
+                    task_id="task-b557-6",
+                    attempt_id="att-b557-6",
+                )
+                attempt_6 = formations._Attempt(
+                    task=task_6,
+                    handle={"host": "gpu-1", "telemetry_meta": dict(remote_telem)},
+                    started_at=time.monotonic() - 1.0,
+                    error="usage limit reached",
+                )
+                req_model, _ = orch._record_attempt_telemetry(
+                    attempt_6, ok=False, failure_domain="quota_exhausted",
+                )
+                self.assertEqual(req_model, "")
+                rows_6 = l_6._all("SELECT runner_id, model_id, failure_domain FROM runner_telemetry", ())
+                self.assertEqual(len(rows_6), 1)
+                self.assertEqual(rows_6[0]["model_id"], "")
+                self.assertEqual(rows_6[0]["failure_domain"], "quota_exhausted")
+                summary_6 = l_6.summarize_runner_telemetry(group_by="model")
+                self.assertFalse(
+                    any("opus" in str(k).lower() for k in summary_6),
+                    summary_6,
+                )
+
 
 if __name__ == "__main__":
     unittest.main()

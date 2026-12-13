@@ -637,6 +637,7 @@ class ResourceManager:
         add_dir = meta["supports_add_dir"]
         if add_dir is None:
             add_dir = cli == "cursor-agent" and not unified_cursor
+        has_model_flag = bool(str(meta.get("model_flag") or "").strip())
         effective_model = ""
         if (self.auto_adapt or configured_slot or has_pin or provider_governed or has_exec_policy) and not explicit and rule is not None:
             try:
@@ -648,7 +649,7 @@ class ResourceManager:
                 )
                 if resolved.source == "unavailable":
                     return None
-                if (eff_canary := model_stack.effective_canary_rule(stack, rule, resolved=resolved)) is not None:
+                if has_model_flag and (eff_canary := model_stack.effective_canary_rule(stack, rule, resolved=resolved)) is not None:
                     resolved, _ = v1_driver.resolve_canary_backoff_fallback(
                         stack, base, cli, eff_canary, resolved, self.ledger, host_ids=host_ids,
                     )
@@ -681,7 +682,7 @@ class ResourceManager:
                 )
                 if resolved_grok.source == "unavailable":
                     return None
-                if rule is not None and (eff_grok := model_stack.effective_canary_rule(stack, rule, resolved=resolved_grok)) is not None:
+                if has_model_flag and rule is not None and (eff_grok := model_stack.effective_canary_rule(stack, rule, resolved=resolved_grok)) is not None:
                     resolved_grok, _ = v1_driver.resolve_canary_backoff_fallback(
                         stack, base, cli, eff_grok, resolved_grok, self.ledger, host_ids=host_ids,
                     )
@@ -723,7 +724,17 @@ class ResourceManager:
         if provider_governed and (not (model or effective_model) or (model and not meta["model_flag"])):
             return None
 
-        if explicit or (cli == "agy" and model):
+        if not has_model_flag:
+            # When `model_flag` is empty, `--model` is never passed on argv:
+            # expose the actual native default's family and omit the un-sent model_id
+            # so heterogeneous routing and remote telemetry never attribute un-sent canary models.
+            native_mid, _ = stack.raw_native_default(cli)
+            family = stack.native_model_family(
+                cli, native_mid, default_family=str(meta.get("default_family") or "unknown"),
+            )
+            model = ""
+            effective_model = native_mid
+        elif explicit or (cli == "agy" and model):
             # Explicit cli:model ids such as claude:sonnet are catalog aliases. The
             # leaf name "sonnet" is Claude, but a proxy binding may be openai or glm.
             resolved_family = ""
@@ -886,20 +897,10 @@ class ResourceManager:
                 return self._store_failure(runner_id, disabled_reason, "local", "config", "blocked", 0)
         has_model_flag = bool(executor is not None and str(executor[1].get("model_flag") or "").strip())
         if executor is not None and not has_model_flag:
-            native_target = v1_driver.effective_slot_model(stack, executor[0], runner_id.split(":", 1)[0], "")
-            if native_target:
-                if disabled_native := v1_driver.runner_model_block_reason(stack, executor[0], native_target):
-                    return self._store_failure(runner_id, disabled_native, "local", "config", "blocked", 0)
-                slot_excludes = stack.explicit_slot_exclude_patterns(executor[2])
-                if slot_excludes and (
-                    any(model_stack._matches_pattern(native_target, pat) for pat in slot_excludes)
-                    or (executor[0] == "claude" and stack._claude_alias_matches_patterns(native_target, slot_excludes))
-                ):
-                    return self._store_failure(
-                        runner_id,
-                        f"Native default '{native_target}' for '{runner_id}' is excluded by slot policy",
-                        "local", "config", "blocked", 0,
-                    )
+            if native_block := v1_driver.native_default_block_reason(
+                stack, executor[0], runner_id.split(":", 1)[0], executor[2],
+            ):
+                return self._store_failure(runner_id, native_block, "local", "config", "blocked", 0)
         is_canary = self._is_canary_slot(runner_id, stack, executor)
         has_pin = (
             ":" not in runner_id
@@ -1271,6 +1272,7 @@ class ResourceManager:
                         meta_chk.get("disabled_models")
                         or stack._global_exclude_patterns()
                         or stack.explicit_slot_exclude_patterns(rule_chk)
+                        or (rule_chk is not None and model_stack._has_provider_policy(rule_chk))
                     ):
                         continue
                     if self._remote_native_cli_backoff(cli_name_chk, host_keys, now=now) is not None:
@@ -1625,15 +1627,12 @@ class ResourceManager:
                 if explicit_profile_model:
                     if disabled_explicit := v1_driver.runner_model_block_reason(stack, cli_name_chk, explicit_profile_model):
                         raise ValueError(disabled_explicit)
-                if local_hosts and local_effective_model:
-                    if disabled_native := v1_driver.runner_model_block_reason(stack, cli_name_chk, local_effective_model):
-                        raise ValueError(disabled_native)
-                    slot_excludes = stack.explicit_slot_exclude_patterns(rule_chk)
-                    if slot_excludes and (
-                        any(model_stack._matches_pattern(local_effective_model, pat) for pat in slot_excludes)
-                        or (cli_name_chk == "claude" and stack._claude_alias_matches_patterns(local_effective_model, slot_excludes))
+                if local_hosts:
+                    if native_block := v1_driver.native_default_block_reason(
+                        stack, cli_name_chk, runner_id.split(":", 1)[0] if not has_model_flag else runner_id, rule_chk,
                     ):
-                        raise ValueError(f"Native default '{local_effective_model}' for '{runner_id}' is excluded by slot policy")
+                        raise ValueError(native_block)
+                if local_hosts and local_effective_model:
                     for mkey in v1_driver.model_backoff_keys(stack, cli_name_chk, local_effective_model):
                         try:
                             model_health = self.ledger.get_runner_health(mkey, host_id="local")
@@ -1643,7 +1642,12 @@ class ResourceManager:
                             raise ValueError(f"Model '{mkey}' is currently in backoff")
                 if remote_hosts:
                     custom_slot_excludes = stack.explicit_slot_exclude_patterns(rule_chk)
-                    if meta_chk.get("disabled_models") or stack._global_exclude_patterns() or custom_slot_excludes:
+                    if (
+                        meta_chk.get("disabled_models")
+                        or stack._global_exclude_patterns()
+                        or custom_slot_excludes
+                        or (rule_chk is not None and model_stack._has_provider_policy(rule_chk))
+                    ):
                         raise ValueError(
                             f"Cannot enforce disabled/excluded model policy on remote host without --model flag for '{cli_name_chk}'"
                         )
@@ -1672,29 +1676,13 @@ class ResourceManager:
                 telem_family = profile.model_family or (
                     model_stack.detect_model_family(telem_model) if telem_model else "unknown"
                 )
+            elif local_hosts and telem_model:
+                telem_family = stack.native_model_family(
+                    canon_cli, telem_model, default_family=str(meta.get("default_family") or "unknown"),
+                )
             else:
-                telem_family = ""
-                if canon_cli == "claude" and telem_model:
-                    try:
-                        alias = model_stack._claude_rolling_alias(telem_model)
-                        if alias:
-                            live_target = str(
-                                model_stack.claude_alias_targets(env=getattr(stack, "_env", None)).get(alias) or ""
-                            ).strip()
-                            if live_target:
-                                cand_fam = model_stack.detect_model_family(live_target)
-                                if cand_fam not in ("", "unknown"):
-                                    telem_family = cand_fam
-                    except Exception:
-                        pass
-                if not telem_family and telem_model:
-                    telem_family = model_stack.detect_model_family(telem_model)
-                if not telem_family or telem_family == "unknown":
-                    if rule is not None and rule.family:
-                        telem_family = rule.family
-                    elif profile.model_family:
-                        telem_family = profile.model_family
-            if telem_family == "unknown" and rule is not None and rule.family:
+                telem_family = str(meta.get("default_family") or "unknown")
+            if telem_family == "unknown" and has_model_flag and rule is not None and rule.family:
                 telem_family = rule.family
             telem_policy = (
                 "explicit"

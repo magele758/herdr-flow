@@ -1898,13 +1898,12 @@ def effective_slot_model(
         return mid
     if ":" in str(runner_id or ""):
         return ""
-    if cli == "claude":
-        try:
-            cfg_default, _ = model_stack.claude_default_and_aliases(env=getattr(stack, "_env", None))
-            if cfg_default:
-                return cfg_default
-        except Exception:
-            pass
+    try:
+        raw_mid, _ = stack.raw_native_default(cli)
+        if raw_mid:
+            return raw_mid
+    except Exception:
+        pass
     try:
         cat = stack.catalog(refresh=False)
         if cat is not None:
@@ -1913,6 +1912,39 @@ def effective_slot_model(
                 return default_mid
     except Exception:
         pass
+    return ""
+
+
+def native_default_block_reason(
+    stack: model_stack.ModelStack,
+    cli: str,
+    slot: str,
+    rule: model_stack.SlotRule | None,
+) -> str:
+    """Validate the actual local native default model when `--model` will be omitted."""
+    native_target, native_provider = stack.raw_native_default(cli)
+    if not native_target:
+        meta = stack.executors().get(model_stack._normalize_cli_name(cli)) or {}
+        has_policy = bool(
+            meta.get("disabled_models")
+            or stack._global_exclude_patterns()
+            or stack.explicit_slot_exclude_patterns(rule)
+            or (rule is not None and model_stack._has_provider_policy(rule))
+        )
+        if has_policy:
+            return f"Cannot verify native default for '{slot}' against configured model/provider policy without --model"
+        return ""
+    if reason := runner_model_block_reason(stack, cli, native_target):
+        return reason
+    slot_excludes = stack.explicit_slot_exclude_patterns(rule)
+    if slot_excludes and (
+        any(model_stack._matches_pattern(native_target, pat) for pat in slot_excludes)
+        or (cli == "claude" and stack._claude_alias_matches_patterns(native_target, slot_excludes))
+    ):
+        return f"Native default '{native_target}' for '{slot}' is excluded by slot policy"
+    if rule is not None and model_stack._has_provider_policy(rule):
+        if not model_stack._provider_allowed(rule, native_target, native_provider):
+            return f"Native default '{native_target}' for '{slot}' is disallowed by provider policy"
     return ""
 
 
@@ -1964,12 +1996,9 @@ def model_backoff_keys(
                 if not t_base_low or t_base_low != mid_base_low:
                     continue
                 if caller_suffix_match:
-                    t_suf_match = re.search(r"(\[\d+[km]\])$", t_raw, flags=re.IGNORECASE)
-                    if t_suf_match and t_suf_match.group(1).lower() != caller_suffix_match.group(1).lower():
-                        # Explicit caller suffix differs from alias's bound suffix; check alias with caller suffix only.
-                        alias_key = f"{cli}:{alias_name}{caller_suffix_match.group(1)}"
-                    else:
-                        alias_key = f"{cli}:{alias_name}"
+                    # Explicit caller suffix (e.g. `proxy/opus-x[200k]`): check `claude:<alias>[200k]`
+                    # which matches `[200k]` and unsuffixed `claude:<alias>`, never sibling `[1m]`.
+                    alias_key = f"{cli}:{alias_name}{caller_suffix_match.group(1)}"
                 else:
                     alias_key = f"{cli}:{alias_name}"
                 if alias_key not in keys:
@@ -2241,6 +2270,7 @@ def _interactive_runner_command(
     resolved_family = ""
     resolved_quota_bucket = ""
     resolved_policy = ""
+    has_model_flag = bool(str(meta.get("model_flag") or "").strip())
     if not explicit:
         pinned = bool(slot_pin_model(stack, slot))
         has_exec_policy = bool(meta.get("disabled_models") or stack._global_exclude_patterns())
@@ -2257,7 +2287,7 @@ def _interactive_runner_command(
             if resolved_slot.source == "unavailable":
                 warning = str(getattr(resolved_slot, "warning", "") or "").strip()
                 raise ValueError(warning or f"No model available for '{slot}'")
-            if rule is not None and (eff_canary_rule := model_stack.effective_canary_rule(stack, rule, resolved=resolved_slot)) is not None:
+            if has_model_flag and rule is not None and (eff_canary_rule := model_stack.effective_canary_rule(stack, rule, resolved=resolved_slot)) is not None:
                 backoff_ledger = _open_ledger_for_backoff(ledger_db)
                 resolved_slot, all_backed_off = resolve_canary_backoff_fallback(
                     stack, slot, cli, eff_canary_rule, resolved_slot, backoff_ledger,
@@ -2290,7 +2320,7 @@ def _interactive_runner_command(
                 if resolved_grok.source == "unavailable":
                     warning = str(getattr(resolved_grok, "warning", "") or "").strip()
                     raise ValueError(warning or f"No model available for '{slot}'")
-                if rule is not None and (eff_grok_rule := model_stack.effective_canary_rule(stack, rule, resolved=resolved_grok)) is not None:
+                if has_model_flag and rule is not None and (eff_grok_rule := model_stack.effective_canary_rule(stack, rule, resolved=resolved_grok)) is not None:
                     backoff_ledger = _open_ledger_for_backoff(ledger_db)
                     resolved_grok, all_backed_off = resolve_canary_backoff_fallback(
                         stack, slot, cli, eff_grok_rule, resolved_grok, backoff_ledger,
@@ -2309,23 +2339,20 @@ def _interactive_runner_command(
             model = model or model_stack.GROK_CLI_FALLBACK_MODEL
             if rule is not None and rule.slot != "grok" and (reason := _grok_slot_block_reason(stack, slot, cli, rule)):
                 raise ValueError(reason)
-    has_model_flag = bool(str(meta.get("model_flag") or "").strip())
+    if requires_omp_model:
+        model = model.strip()
+        if not model:
+            raise ValueError(f"No model available for OMP slot '{slot}'")
+        if not has_model_flag:
+            raise ValueError(f"OMP slot '{slot}' requires a model flag")
     argv_model = model.strip() if has_model_flag else ""
     if model.strip():
         if reason := runner_model_block_reason(stack, cli, model.strip()):
             raise ValueError(reason)
-    slot_excludes = stack.explicit_slot_exclude_patterns(rule)
     if not argv_model:
         # `--model` is omitted (native slot or empty `model_flag`): validate the actual native default.
-        native_target = effective_slot_model(stack, cli, slot, "")
-        if native_target:
-            if reason := runner_model_block_reason(stack, cli, native_target):
-                raise ValueError(reason)
-            if slot_excludes and (
-                any(model_stack._matches_pattern(native_target, pat) for pat in slot_excludes)
-                or (cli == "claude" and stack._claude_alias_matches_patterns(native_target, slot_excludes))
-            ):
-                raise ValueError(f"Native default '{native_target}' for '{slot}' is excluded by slot policy")
+        if reason := native_default_block_reason(stack, cli, slot, rule):
+            raise ValueError(reason)
     backoff_model = (
         effective_slot_model(stack, cli, slot if not has_model_flag else runner, argv_model)
         or (effective_model.strip() if has_model_flag else "")
@@ -2345,7 +2372,9 @@ def _interactive_runner_command(
         telem_model = backoff_model or (effective_model.strip() if has_model_flag else "")
         if not telem_model and not explicit and cat_chk is not None:
             telem_model = str(cat_chk.default_model_for(cli) or "").strip()
-        telem_family = resolved_family if has_model_flag else ""
+        telem_family = resolved_family if has_model_flag else stack.native_model_family(
+            cli, telem_model, default_family=str(meta.get("default_family") or "unknown"),
+        )
         if not telem_family and cli == "claude" and telem_model:
             try:
                 alias = model_stack._claude_rolling_alias(telem_model)
@@ -2366,7 +2395,7 @@ def _interactive_runner_command(
                 pass
         if not telem_family:
             telem_family = model_stack.detect_model_family(telem_model)
-        if telem_family == "unknown" and rule is not None and rule.family:
+        if telem_family == "unknown" and has_model_flag and rule is not None and rule.family:
             telem_family = rule.family
         telem_policy = (
             "explicit"

@@ -490,6 +490,14 @@ class FormationOrchestrator:
             rule = stack.rules().get(canon)
             if rule is not None and rule != model_stack.DEFAULT_SLOT_RULES.get(canon):
                 try:
+                    exec_meta = stack.executors().get(rule.cli) or {}
+                    if not str(exec_meta.get("model_flag") or "").strip():
+                        native_mid, _ = stack.raw_native_default(rule.cli)
+                        return stack.native_model_family(
+                            rule.cli,
+                            native_mid,
+                            default_family=str(exec_meta.get("default_family") or "unknown"),
+                        )
                     resolved = stack.resolve_slot(canon, refresh=False)
                     if resolved.model_family and resolved.model_family != "unknown":
                         return resolved.model_family
@@ -1409,17 +1417,23 @@ class FormationOrchestrator:
                 (task.node is not None and not task.node.is_local)
                 or (handle_host and handle_host != "local")
             )
+            has_launched_meta = bool(launched_meta and ("model_id" in launched_meta or launched_meta.get("cli")))
+            exec_tuple = stack.runner_executor(runner)
+            has_model_flag = bool(exec_tuple is None or str(exec_tuple[1].get("model_flag") or "").strip())
             effective_model = launched_meta.get("model_id", "").strip()
-            if not effective_model:
+            if not effective_model and has_model_flag and not (is_remote_host and has_launched_meta):
                 profile = self._profiles.get(runner)
                 if profile is None and self.resources is not None:
                     profile = self.resources._profile(_runner_id(runner))
                 effective_model = profile.model_id if profile is not None else ""
-            if not effective_model and not is_remote_host:
+            if not effective_model and not is_remote_host and not has_launched_meta:
                 try:
-                    canon = runner if ":" in runner else _runner_id(runner)
-                    resolved = stack.resolve_slot(canon, refresh=False)
-                    effective_model = resolved.effective_model or resolved.model_id
+                    if has_model_flag:
+                        canon = runner if ":" in runner else _runner_id(runner)
+                        resolved = stack.resolve_slot(canon, refresh=False)
+                        effective_model = resolved.effective_model or resolved.model_id
+                    else:
+                        effective_model = stack.raw_native_default(cli_name)[0]
                 except Exception:
                     pass
             # model_id stays the requested model. The served model is an annotation.
