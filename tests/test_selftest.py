@@ -7022,6 +7022,25 @@ class HerdrAppModProbeTests(unittest.TestCase):
                 self.assertEqual(remote_cmds[0], remote_cmds[1])
                 self.assertEqual(remote_buckets[0], remote_buckets[1])
 
+    def test_audit_quota_detection_ignores_jsonl_command_execution_payloads(self) -> None:
+        """Reading source files containing quota regexes during Codex JSONL audit must not false-trigger QUOTA_EXHAUSTED."""
+        from hflow.executor import HerdrFleetWorkerExecutor
+
+        cmd_exec_line = json.dumps({
+            "type": "item.completed",
+            "item": {
+                "id": "item_30",
+                "type": "command_execution",
+                "command": "nl -ba src/hflow/resources.py",
+                "aggregated_output": "You've hit your usage limit\nquota_exhausted",
+            },
+        })
+        self.assertIsNone(HerdrFleetWorkerExecutor._detect_audit_quota(cmd_exec_line + "\n", ""))
+        plain_err = "ActionRequiredError: You've hit your usage limit for Opus\n"
+        self.assertTrue(HerdrFleetWorkerExecutor._detect_audit_quota(plain_err, ""))
+        err_event = json.dumps({"type": "error", "message": "You've hit your usage limit"})
+        self.assertTrue(HerdrFleetWorkerExecutor._detect_audit_quota(err_event + "\n", ""))
+
 
 if __name__ == "__main__":
     unittest.main()
