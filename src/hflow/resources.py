@@ -639,7 +639,7 @@ class ResourceManager:
             add_dir = cli == "cursor-agent" and not unified_cursor
         has_model_flag = bool(str(meta.get("model_flag") or "").strip())
         effective_model = ""
-        if (self.auto_adapt or configured_slot or has_pin or provider_governed or has_exec_policy) and not explicit and rule is not None:
+        if (has_model_flag or cli == "omp") and (self.auto_adapt or configured_slot or has_pin or provider_governed or has_exec_policy) and not explicit and rule is not None:
             try:
                 resolved = stack.resolve_slot(
                     base,
@@ -660,7 +660,7 @@ class ResourceManager:
                 else:
                     model = resolved.model_id or default_model
                 effective_model = resolved.effective_model
-                if resolved.model_family and resolved.model_family != "unknown":
+                if resolved.model_family:
                     family = resolved.model_family
             except Exception:
                 if provider_governed:
@@ -669,28 +669,33 @@ class ResourceManager:
                     model = v1_driver.resolve_cursor_model(base, unified=unified_cursor)
                 else:
                     model = default_model
-        elif cli == "cursor-agent" and not explicit:
+        elif (has_model_flag or cli == "omp") and cli == "cursor-agent" and not explicit:
             model = v1_driver.resolve_cursor_model(base, unified=unified_cursor)
             if not model and base in v1_driver.CURSOR_TIER_MODELS:
                 return None
         elif not explicit:
-            model = os.environ.get("HFLOW_AGY_MODEL", "").strip() if cli == "agy" else default_model
+            model = (os.environ.get("HFLOW_AGY_MODEL", "").strip() if cli == "agy" else default_model) if has_model_flag else ""
         if cli == "grok" and not explicit:
-            try:
-                resolved_grok = stack.resolve_slot(
-                    base, telemetry=self._model_telemetry(), refresh=False,
-                )
-                if resolved_grok.source == "unavailable":
-                    return None
-                if has_model_flag and rule is not None and (eff_grok := model_stack.effective_canary_rule(stack, rule, resolved=resolved_grok)) is not None:
-                    resolved_grok, _ = v1_driver.resolve_canary_backoff_fallback(
-                        stack, base, cli, eff_grok, resolved_grok, self.ledger, host_ids=host_ids,
+            if has_model_flag:
+                try:
+                    resolved_grok = stack.resolve_slot(
+                        base, telemetry=self._model_telemetry(), refresh=False,
                     )
-                resolved_model = resolved_grok.model_id
-            except Exception:
-                resolved_model = ""
-            model = resolved_model or default_model or model_stack.GROK_CLI_FALLBACK_MODEL
-        if not explicit:
+                    if resolved_grok.source == "unavailable":
+                        return None
+                    if rule is not None and (eff_grok := model_stack.effective_canary_rule(stack, rule, resolved=resolved_grok)) is not None:
+                        resolved_grok, _ = v1_driver.resolve_canary_backoff_fallback(
+                            stack, base, cli, eff_grok, resolved_grok, self.ledger, host_ids=host_ids,
+                        )
+                    resolved_model = resolved_grok.model_id
+                except Exception:
+                    resolved_model = ""
+                model = resolved_model or default_model or model_stack.GROK_CLI_FALLBACK_MODEL
+            else:
+                native_grok, _ = stack.raw_native_default("grok")
+                if native_grok and stack.is_disallowed_grok_model(native_grok):
+                    return None
+        if not explicit and (has_model_flag or cli == "omp"):
             cat_chk = stack.catalog(refresh=False)
             cat_entry = cat_chk.cli_entry(cli) if cat_chk is not None else None
             if (
@@ -703,10 +708,10 @@ class ResourceManager:
                 return None
         else:
             cat_entry = None
-        if base == "cursor-glm" and not explicit and not configured_slot and unified_cursor and _model_family(model) != "glm":
+        if has_model_flag and base == "cursor-glm" and not explicit and not configured_slot and unified_cursor and _model_family(model) != "glm":
             # Keep the legacy GLM tier on a GLM family model before policy checks.
             model = "glm-5.2-high"
-        if cli == "cursor-agent" and not explicit and base in v1_driver.CURSOR_TIER_MODELS:
+        if has_model_flag and cli == "cursor-agent" and not explicit and base in v1_driver.CURSOR_TIER_MODELS:
             candidate_model = model or effective_model
             if not candidate_model or stack.disabled_model_reason(cli, candidate_model):
                 return None
@@ -756,12 +761,12 @@ class ResourceManager:
                     resolved = None
                 else:
                     resolved_family = str(getattr(resolved, "model_family", "") or "").strip().lower()
-            if resolved_family and resolved_family != "unknown":
-                family = resolved_family
-            else:
-                detected_family = _model_family(model)
-                if detected_family != "unknown" or cli in {"cursor-agent", "omp", "grok"}:
-                    family = detected_family
+            family = stack.model_effective_family(
+                cli,
+                model,
+                catalog_family=resolved_family,
+                default_family=family if cli not in {"cursor-agent", "omp", "grok"} else "unknown",
+            )
         quota = stack._quota_bucket(
             cli, model or effective_model, slot_rule=None if explicit else rule, executor_meta=meta,
         )

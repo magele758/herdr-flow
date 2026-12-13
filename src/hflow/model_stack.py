@@ -3580,7 +3580,12 @@ class ModelStack:
                 and global_excludes
                 and any(_matches_pattern(entry.default_model, pat) for pat in global_excludes)
             )
-            if not custom and not disabled and not default_excluded and (cli != "grok" or entry is None):
+            if (
+                not custom
+                and not disabled
+                and not default_excluded
+                and (cli not in ("grok", "claude", "codex") or entry is None)
+            ):
                 continue
             if entry is None:
                 entry = CliCatalogEntry(binary=str(meta.get("bin") or cli), ok=False)
@@ -3615,11 +3620,76 @@ class ModelStack:
                     else is_disallowed_grok_model(entry.default_model)
                 )
                 models = [model for model in models if not _is_disallowed_catalog_grok_model(model)]
+            filtered_models = [model for model in models if model.model_id.lower() not in disabled]
+            effective_default = "" if clear_default else entry.default_model
+            if cli == "claude":
+                try:
+                    live_cl_default, live_cl_aliases = claude_default_and_aliases(env=self._env)
+                except Exception:
+                    live_cl_default, live_cl_aliases = "", {}
+                if live_cl_aliases:
+                    updated_cl: list[DiscoveredModel] = []
+                    for m in filtered_models:
+                        alias = _claude_rolling_alias(m.model_id)
+                        live_target = str(live_cl_aliases.get(alias) or "").strip() if alias else ""
+                        if live_target:
+                            live_prov = _provider_domain(live_target, "")
+                            live_fam = detect_model_family(live_target)
+                            m = replace(
+                                m,
+                                provider=live_prov,
+                                family=live_fam if live_fam not in ("", "unknown") else "unknown",
+                            )
+                        updated_cl.append(m)
+                    filtered_models = updated_cl
+                filtered_models = [
+                    m for m in filtered_models
+                    if not self._configured_model_disabled_reason("claude", m.model_id)
+                ]
+                if effective_default and self._configured_model_disabled_reason("claude", effective_default):
+                    effective_default = ""
+                    clear_default = True
+                if (
+                    live_cl_default
+                    and (not filtered_models or clear_default or not effective_default)
+                    and not self._configured_model_disabled_reason("claude", live_cl_default)
+                    and not (global_excludes and any(_matches_pattern(live_cl_default, pat) for pat in global_excludes))
+                ):
+                    effective_default = live_cl_default
+                    if not filtered_models:
+                        live_prov = self.model_effective_provider("claude", live_cl_default)
+                        live_fam = self.model_effective_family("claude", live_cl_default, default_family="claude")
+                        filtered_models.append(
+                            parse_model_attributes(
+                                "claude", live_cl_default, family=live_fam, provider=live_prov, is_default=True, source="config",
+                            )
+                        )
+            elif cli == "codex":
+                try:
+                    live_cx_models, live_cx_default = discover_codex_config(env=self._env, include_cache=False)
+                except Exception:
+                    live_cx_models, live_cx_default = [], ""
+                if live_cx_default:
+                    live_cx_blocked = (
+                        live_cx_default.lower() in disabled
+                        or bool(global_excludes and any(_matches_pattern(live_cx_default, pat) for pat in global_excludes))
+                    )
+                    if live_cx_blocked:
+                        effective_default = ""
+                    elif not filtered_models or clear_default or not effective_default:
+                        effective_default = live_cx_default
+                        if not filtered_models:
+                            live_match = _find_catalog_model(live_cx_models, live_cx_default, cli="codex")
+                            filtered_models.append(
+                                live_match
+                                if live_match is not None
+                                else parse_model_attributes("codex", live_cx_default, is_default=True, source="config")
+                            )
             entries[cli] = replace(
                 entry,
                 ok=entry.ok or has_custom_model,
-                default_model="" if clear_default else entry.default_model,
-                models=[model for model in models if model.model_id.lower() not in disabled],
+                default_model=effective_default,
+                models=filtered_models,
             )
         return replace(base, clis=entries)
 
@@ -3736,6 +3806,50 @@ class ModelStack:
             fam = str(default_family or "unknown").strip() or "unknown"
         return fam
 
+    def model_effective_provider(self, cli: str, model_id: str, catalog_provider: str = "") -> str:
+        """Return the effective provider domain for `model_id`, applying live Claude alias bindings."""
+        canon_cli = _normalize_cli_name(cli)
+        target = str(model_id or "").strip()
+        if canon_cli == "claude" and target:
+            alias = _claude_rolling_alias(target)
+            if alias:
+                try:
+                    live_target = str(claude_alias_targets(env=self._env).get(alias) or "").strip()
+                except Exception:
+                    live_target = ""
+                if live_target:
+                    return _provider_domain(live_target, "")
+        return _provider_domain(target, catalog_provider)
+
+    def model_effective_family(
+        self,
+        cli: str,
+        model_id: str,
+        *,
+        catalog_family: str = "",
+        default_family: str = "unknown",
+    ) -> str:
+        """Return the effective model family for `model_id`, preferring live Claude alias bindings over stale cache."""
+        canon_cli = _normalize_cli_name(cli)
+        target = str(model_id or "").strip()
+        if canon_cli == "claude" and target:
+            alias = _claude_rolling_alias(target)
+            if alias:
+                try:
+                    live_target = str(claude_alias_targets(env=self._env).get(alias) or "").strip()
+                except Exception:
+                    live_target = ""
+                if live_target:
+                    cand_fam = detect_model_family(live_target)
+                    return cand_fam if cand_fam not in ("", "unknown") else "unknown"
+        if catalog_family and catalog_family != "unknown":
+            return catalog_family
+        if target:
+            det = detect_model_family(target)
+            if det not in ("", "unknown"):
+                return det
+        return str(default_family or "unknown").strip() or "unknown"
+
     def rules(self, *, include_disabled: bool = False) -> dict[str, SlotRule]:
         merged: dict[str, SlotRule] = dict(DEFAULT_SLOT_RULES)
         raw_slots = self._ms_config().get("slots")
@@ -3801,9 +3915,12 @@ class ModelStack:
                 match = live_match
             elif match is None or match.family in ("", "unknown"):
                 match = live_match
-        fam = match.family if match is not None and match.family not in ("", "unknown") else detect_model_family(model)
-        if fam == "unknown" and cli in ("codex", "claude", "agy"):
-            fam = default_fam
+        fam = self.model_effective_family(
+            cli,
+            model,
+            catalog_family=match.family if match is not None else "",
+            default_family=default_fam if cli in ("codex", "claude", "agy") else "unknown",
+        )
         warning = ""
         score = 1.0
         if cli == "cursor-agent" and is_banned_cursor_model(model):
@@ -3914,6 +4031,15 @@ class ModelStack:
                 warning=f"Confirmed {rule.cli} catalog is empty for '{canon}'",
             )
 
+        pin_excludes = (*self.explicit_slot_exclude_patterns(rule), *global_excludes)
+
+        def _excluded_by_explicit_policy(mid: str) -> bool:
+            if not pin_excludes or not mid:
+                return False
+            return any(_matches_pattern(mid, pat) for pat in pin_excludes) or (
+                rule.cli == "claude" and self._claude_alias_matches_patterns(mid, pin_excludes)
+            )
+
         # Precedence 2: Legacy env vars (`HFLOW_CURSOR_*_JSON`, `HFLOW_AGY_MODEL`)
         if rule.cli == "cursor-agent":
             env_key = "HFLOW_CURSOR_UNIFIED_MODELS_JSON" if use_unified else "HFLOW_CURSOR_MODELS_JSON"
@@ -3925,7 +4051,11 @@ class ModelStack:
                         env_val = parsed.get(canon) or parsed.get(raw.lower())
                         if isinstance(env_val, str) and env_val.strip():
                             mid = env_val.strip()
-                            if not self.disabled_model_reason(rule.cli, mid) and provider_allowed(mid):
+                            if (
+                                not self.disabled_model_reason(rule.cli, mid)
+                                and provider_allowed(mid)
+                                and not _excluded_by_explicit_policy(mid)
+                            ):
                                 fam = detect_model_family(mid)
                                 return ResolvedSlot(
                                     slot=canon,
@@ -3943,7 +4073,12 @@ class ModelStack:
                     pass
         elif rule.cli == "agy":
             agy_env = str(self._env.get("HFLOW_AGY_MODEL", "")).strip()
-            if agy_env and not self.disabled_model_reason(rule.cli, agy_env) and provider_allowed(agy_env):
+            if (
+                agy_env
+                and not self.disabled_model_reason(rule.cli, agy_env)
+                and provider_allowed(agy_env)
+                and not _excluded_by_explicit_policy(agy_env)
+            ):
                 fam = detect_model_family(agy_env)
                 return ResolvedSlot(
                     slot=canon,
@@ -3959,6 +4094,7 @@ class ModelStack:
                 )
 
         # Precedence 3: `model_stack.pins` (validated against catalog; stale pin warns & falls back unless strict_pin)
+
         pin_warning = ""
         pins = ms_cfg.get("pins")
         pin_id = ""
@@ -3981,8 +4117,9 @@ class ModelStack:
                 eligible_pin_matches = [
                     m for m in live_pin_matches
                     if not (rule.cli == "grok" and self._grok_model_disallowed(m.model_id, m))
-                    and _provider_allowed(rule, m.model_id, m.provider)
+                    and _provider_allowed(rule, m.model_id, self.model_effective_provider(rule.cli, m.model_id, m.provider))
                     and not self._configured_model_disabled_reason(rule.cli, m.model_id)
+                    and not _excluded_by_explicit_policy(m.model_id)
                 ]
                 matched_pin = (
                     eligible_pin_matches[0]
@@ -3999,13 +4136,16 @@ class ModelStack:
                     or self._configured_model_disabled_reason(rule.cli, canonical_pin)
                 ):
                     pin_warning = f"Pinned model '{pin_id}' for '{canon}' was rejected: {disabled_reason}"
+                elif _excluded_by_explicit_policy(pin_id) or _excluded_by_explicit_policy(canonical_pin):
+                    pin_warning = f"Pinned model '{pin_id}' for '{canon}' is excluded by slot policy"
                 else:
                     can_validate = cli_entry is not None and cli_entry.ok and bool(cli_entry.models)
                     if not can_validate or _catalog_contains_model(cli_entry, canonical_pin, cli=rule.cli):
-                        fam = (
-                            matched_pin.family
-                            if (matched_pin is not None and matched_pin.family and matched_pin.family != "unknown")
-                            else detect_model_family(canonical_pin)
+                        fam = self.model_effective_family(
+                            rule.cli,
+                            canonical_pin,
+                            catalog_family=matched_pin.family if matched_pin is not None else "",
+                            default_family=rule.family,
                         )
                         return ResolvedSlot(
                             slot=canon,
@@ -4013,7 +4153,7 @@ class ModelStack:
                             tier=rule.tier,
                             model_id=canonical_pin,
                             effective_model=canonical_pin,
-                            model_family=fam if fam != "unknown" else rule.family,
+                            model_family=fam,
                             quota_bucket=quota_for(canonical_pin),
                             source="pin",
                             score=1.0,
@@ -4021,14 +4161,14 @@ class ModelStack:
                         )
                     strict_pin = bool(ms_cfg.get("strict_pin", False))
                     if strict_pin:
-                        fam = detect_model_family(pin_id)
+                        fam = self.model_effective_family(rule.cli, pin_id, default_family=rule.family)
                         return ResolvedSlot(
                             slot=canon,
                             cli=rule.cli,
                             tier=rule.tier,
                             model_id=pin_id,
                             effective_model=pin_id,
-                            model_family=fam if fam != "unknown" else rule.family,
+                            model_family=fam,
                             quota_bucket=quota_for(pin_id),
                             source="pin",
                             score=0.0,
@@ -4056,7 +4196,11 @@ class ModelStack:
                 legacy_val = legacy_map.get(canon) or legacy_map.get(raw.lower())
                 if isinstance(legacy_val, str) and legacy_val.strip():
                     mid = legacy_val.strip()
-                    if not self.disabled_model_reason(rule.cli, mid) and provider_allowed(mid):
+                    if (
+                        not self.disabled_model_reason(rule.cli, mid)
+                        and provider_allowed(mid)
+                        and not _excluded_by_explicit_policy(mid)
+                    ):
                         fam = detect_model_family(mid)
                         warn = pin_warning
                         if cli_entry is not None and cli_entry.ok and cli_entry.models and not _catalog_contains_model(cli_entry, mid):
@@ -4316,7 +4460,8 @@ class ModelStack:
                 else:
                     allowed = [
                         m for m in non_excluded
-                        if _provider_allowed(rule, m.model_id, m.provider)
+                        if _provider_allowed(rule, m.model_id, self.model_effective_provider(rule.cli, m.model_id, m.provider))
+                        and provider_allowed(fb)
                         and not self.disabled_model_reason(rule.cli, fb)
                         and not self.disabled_model_reason(rule.cli, m.model_id)
                     ]
@@ -4418,9 +4563,7 @@ class ModelStack:
         unavailable = not fb and bool(unavailable_warning or has_selection_policy() or confirmed_empty)
         if unavailable and not unavailable_warning:
             unavailable_warning = f"No eligible model or fallback is available for '{canon}'"
-        fam = detect_model_family(fb) if fb else rule.family
-        if fam == "unknown":
-            fam = rule.family
+        fam = self.model_effective_family(rule.cli, fb, default_family=rule.family) if fb else rule.family
         return ResolvedSlot(
             slot=canon,
             cli=rule.cli,

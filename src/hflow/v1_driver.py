@@ -2207,10 +2207,11 @@ def resolve_canary_backoff_fallback(
         if rule.include_patterns and not any(model_stack._matches_pattern(cand_id, pat) for pat in rule.include_patterns):
             continue
         if rule.family and rule.family.lower() != "any":
-            cand_fam = (
-                cat_match.family
-                if (cat_match is not None and cat_match.family and cat_match.family != "unknown")
-                else model_stack.detect_model_family(cand_id)
+            cand_fam = stack.model_effective_family(
+                cli,
+                cand_id,
+                catalog_family=cat_match.family if cat_match is not None else "",
+                default_family="unknown",
             )
             if cand_fam.lower() != rule.family.lower():
                 continue
@@ -2223,18 +2224,17 @@ def resolve_canary_backoff_fallback(
                 allowed_subs = {s.lower() for s in rule.subfamilies}
                 if cand_attrs.subfamily.lower() not in allowed_subs:
                     continue
-        provider = cat_match.provider if cat_match is not None else ""
+        provider = stack.model_effective_provider(cli, cand_id, cat_match.provider if cat_match is not None else "")
         if not model_stack._provider_allowed(rule, cand_id, provider):
             continue
         if _is_blocked(cand_id):
             continue
-        fam = (
-            cat_match.family
-            if cat_match is not None and cat_match.family and cat_match.family != "unknown"
-            else model_stack.detect_model_family(cand_id)
+        fam = stack.model_effective_family(
+            cli,
+            cand_id,
+            catalog_family=cat_match.family if cat_match is not None else "",
+            default_family=rule.family or "unknown",
         )
-        if fam == "unknown" and rule.family:
-            fam = rule.family
         bucket = stack._quota_bucket(cli, cand_id, slot_rule=rule, executor_meta=meta, catalog=cat)
         return (
             model_stack.ResolvedSlot(
@@ -2279,8 +2279,9 @@ def _interactive_runner_command(
     slot = model_stack.canonical_slot(prefix)
     requires_omp_model = _omp_slot_requires_model(cli, rule, slot)
     unified = cli == "cursor-agent" and cursor_agent_is_unified(binary)
+    has_model_flag = bool(str(meta.get("model_flag") or "").strip())
     cat_chk = stack.catalog(refresh=False) if not explicit else None
-    if not explicit:
+    if not explicit and (has_model_flag or requires_omp_model):
         cat_entry = cat_chk.cli_entry(cli) if cat_chk is not None else None
         if (
             cat_entry is not None
@@ -2294,8 +2295,7 @@ def _interactive_runner_command(
     resolved_family = ""
     resolved_quota_bucket = ""
     resolved_policy = ""
-    has_model_flag = bool(str(meta.get("model_flag") or "").strip())
-    if not explicit:
+    if not explicit and (has_model_flag or requires_omp_model):
         pinned = bool(slot_pin_model(stack, slot))
         has_exec_policy = bool(meta.get("disabled_models") or stack._global_exclude_patterns())
         governed = rule is not None and (
@@ -2339,28 +2339,33 @@ def _interactive_runner_command(
             model = os.environ.get("HFLOW_AGY_MODEL", "")
     if cli == "grok":
         if not explicit:
-            try:
-                resolved_grok = stack.resolve_slot(slot)
-                if resolved_grok.source == "unavailable":
-                    warning = str(getattr(resolved_grok, "warning", "") or "").strip()
-                    raise ValueError(warning or f"No model available for '{slot}'")
-                if has_model_flag and rule is not None and (eff_grok_rule := model_stack.effective_canary_rule(stack, rule, resolved=resolved_grok)) is not None:
-                    backoff_ledger = _open_ledger_for_backoff(ledger_db)
-                    resolved_grok, all_backed_off = resolve_canary_backoff_fallback(
-                        stack, slot, cli, eff_grok_rule, resolved_grok, backoff_ledger,
-                    )
-                    if all_backed_off:
-                        raise ValueError(f"All canary models for slot '{slot}' are currently in backoff")
-                resolved_policy = model_stack.effective_slot_policy(stack, rule, resolved=resolved_grok)
-                model = resolved_grok.model_id
-                effective_model = resolved_grok.effective_model or model
-                resolved_family = resolved_grok.model_family or resolved_family
-                resolved_quota_bucket = resolved_grok.quota_bucket or resolved_quota_bucket
-            except ValueError:
-                raise
-            except Exception:
-                model = ""
-            model = model or model_stack.GROK_CLI_FALLBACK_MODEL
+            if has_model_flag:
+                try:
+                    resolved_grok = stack.resolve_slot(slot)
+                    if resolved_grok.source == "unavailable":
+                        warning = str(getattr(resolved_grok, "warning", "") or "").strip()
+                        raise ValueError(warning or f"No model available for '{slot}'")
+                    if rule is not None and (eff_grok_rule := model_stack.effective_canary_rule(stack, rule, resolved=resolved_grok)) is not None:
+                        backoff_ledger = _open_ledger_for_backoff(ledger_db)
+                        resolved_grok, all_backed_off = resolve_canary_backoff_fallback(
+                            stack, slot, cli, eff_grok_rule, resolved_grok, backoff_ledger,
+                        )
+                        if all_backed_off:
+                            raise ValueError(f"All canary models for slot '{slot}' are currently in backoff")
+                    resolved_policy = model_stack.effective_slot_policy(stack, rule, resolved=resolved_grok)
+                    model = resolved_grok.model_id
+                    effective_model = resolved_grok.effective_model or model
+                    resolved_family = resolved_grok.model_family or resolved_family
+                    resolved_quota_bucket = resolved_grok.quota_bucket or resolved_quota_bucket
+                except ValueError:
+                    raise
+                except Exception:
+                    model = ""
+                model = model or model_stack.GROK_CLI_FALLBACK_MODEL
+            else:
+                native_grok, _ = stack.raw_native_default("grok")
+                if native_grok and stack.is_disallowed_grok_model(native_grok):
+                    raise ValueError(grok_mainline_lock_text(native_grok))
             if rule is not None and rule.slot != "grok" and (reason := _grok_slot_block_reason(stack, slot, cli, rule)):
                 raise ValueError(reason)
     if requires_omp_model:

@@ -3953,6 +3953,228 @@ class HerdrAppModProbeTests(unittest.TestCase):
                 summary_6 = l_6.summarize_runner_telemetry(group_by="model")
                 self.assertFalse(any("opus" in str(k).lower() for k in summary_6), summary_6)
 
+    def test_audit_vrd_0b2f_six_regressions(self) -> None:
+        from hflow import model_stack
+        from hflow.contracts import RunnerHealth
+
+        with TemporaryDirectory() as tmp, _isolated_cli_home() as fake_home:
+            root = Path(tmp)
+            hflow_home = root / "hflow-home"
+            hflow_home.mkdir()
+            clean_env = {
+                "HFLOW_HOME": str(hflow_home),
+                "CODEX_HOME": str(fake_home / ".codex"),
+                "ANTHROPIC_MODEL": "",
+                "ANTHROPIC_DEFAULT_OPUS_MODEL": "",
+                "ANTHROPIC_DEFAULT_SONNET_MODEL": "",
+                "ANTHROPIC_DEFAULT_HAIKU_MODEL": "",
+                "CLAUDE_CODE_SUBAGENT_MODEL": "",
+            }
+
+            # 1) Existing pin to `sonnet` must NOT bypass slot `exclude_patterns` matching live `blocked/claude-sonnet-4-6`.
+            (fake_home / ".claude" / "settings.json").write_text(
+                json.dumps({"model": "sonnet", "env": {"ANTHROPIC_DEFAULT_SONNET_MODEL": "blocked/claude-sonnet-4-6"}}),
+                encoding="utf-8",
+            )
+            only_sonnet_cat = model_stack.CatalogSnapshot(
+                clis={
+                    "claude": model_stack.CliCatalogEntry(
+                        binary="claude",
+                        ok=True,
+                        default_model="sonnet",
+                        models=[
+                            model_stack.DiscoveredModel(cli="claude", model_id="sonnet", family="claude", provider="", source="alias"),
+                        ],
+                    )
+                }
+            )
+            (hflow_home / "config.json").write_text(json.dumps({
+                "model_stack": {
+                    "pins": {"claude": "sonnet"},
+                    "slots": {"claude": {"exclude_patterns": ["blocked/*"]}},
+                },
+            }), encoding="utf-8")
+            l_1 = Ledger(db_path=root / "0b2f-1.db")
+            l_1.upsert_runner_health(RunnerHealth("claude", "local", "healthy", "", "", time.time(), 0.0))
+            with mock.patch.dict(os.environ, clean_env, clear=False):
+                model_stack.save_catalog(only_sonnet_cat)
+                res_1 = model_stack.ModelStack().resolve_slot("claude", refresh=False)
+                self.assertEqual(res_1.source, "unavailable")
+                rm_1 = resources.ResourceManager(l_1)
+                self.assertEqual(rm_1.probe_runner_health("claude", force=False).status, "blocked")
+                with self.assertRaises(ValueError):
+                    v1_driver._interactive_runner_command("claude", "go", hflow_home, str(hflow_home), ledger_db=l_1.db_path)
+                with self.assertRaises(ValueError):
+                    rm_1.build_headless_cmd("claude", "go")
+
+            # 2) Static `fallback_model="sonnet"` must NOT re-select alias bound to denied provider `blocked` even with stale empty catalog provider.
+            (hflow_home / "config.json").write_text(json.dumps({
+                "model_stack": {
+                    "slots": {"claude": {"deny_providers": ["blocked"], "fallback_model": "sonnet"}},
+                },
+            }), encoding="utf-8")
+            l_2 = Ledger(db_path=root / "0b2f-2.db")
+            with mock.patch.dict(os.environ, clean_env, clear=False):
+                model_stack.save_catalog(only_sonnet_cat)
+                res_2 = model_stack.ModelStack().resolve_slot("claude", refresh=False)
+                self.assertEqual(res_2.source, "unavailable")
+                with self.assertRaises(ValueError):
+                    v1_driver._interactive_runner_command("claude", "go", hflow_home, str(hflow_home), ledger_db=l_2.db_path)
+                with self.assertRaises(ValueError):
+                    resources.ResourceManager(l_2).build_headless_cmd("claude", "go")
+
+            # 3) Catalog-less Claude canary backoff must NOT fall back to `sonnet` bound to denied provider `blocked`.
+            cat_file = hflow_home / "models_catalog.json"
+            if cat_file.exists():
+                cat_file.unlink()
+            (fake_home / ".claude" / "settings.json").write_text(
+                json.dumps({
+                    "model": "opus",
+                    "env": {
+                        "ANTHROPIC_DEFAULT_OPUS_MODEL": "edge/claude-opus-4-6",
+                        "ANTHROPIC_DEFAULT_SONNET_MODEL": "blocked/claude-sonnet-4-6",
+                    },
+                }),
+                encoding="utf-8",
+            )
+            (hflow_home / "config.json").write_text(json.dumps({
+                "model_stack": {
+                    "slots": {
+                        "claude": {
+                            "deny_providers": ["blocked"],
+                            "policy": "canary",
+                            "canary_model": "opus",
+                            "previous_stable": "sonnet",
+                            "fallback_model": "opus",
+                            "canary_ratio": 1.0,
+                        }
+                    }
+                },
+            }), encoding="utf-8")
+            l_3 = Ledger(db_path=root / "0b2f-3.db")
+            l_3.upsert_runner_health(
+                RunnerHealth("claude:opus", "local", "degraded", "rate_limit", "429", time.time(), time.time() + 300.0)
+            )
+            with mock.patch.dict(os.environ, clean_env, clear=False):
+                with self.assertRaises(ValueError):
+                    v1_driver._interactive_runner_command("claude", "go", hflow_home, str(hflow_home), ledger_db=l_3.db_path)
+                with self.assertRaises(ValueError):
+                    resources.ResourceManager(l_3).build_headless_cmd("claude", "go")
+
+            # 4) Flag-less Claude (`model_flag=""`) with legal native `sonnet -> edge/...` must NOT be rejected by stale catalog containing only `opus -> blocked`.
+            (fake_home / ".claude" / "settings.json").write_text(
+                json.dumps({
+                    "model": "sonnet",
+                    "env": {
+                        "ANTHROPIC_DEFAULT_SONNET_MODEL": "edge/claude-sonnet-4-6",
+                        "ANTHROPIC_DEFAULT_OPUS_MODEL": "blocked/claude-opus-4-6",
+                    },
+                }),
+                encoding="utf-8",
+            )
+            stale_blocked_opus_cat = model_stack.CatalogSnapshot(
+                clis={
+                    "claude": model_stack.CliCatalogEntry(
+                        binary="claude",
+                        ok=True,
+                        default_model="opus",
+                        models=[
+                            model_stack.DiscoveredModel(cli="claude", model_id="opus", family="claude", provider="blocked", source="claude"),
+                        ],
+                    )
+                }
+            )
+            (hflow_home / "config.json").write_text(json.dumps({
+                "executors": {"claude": {"model_flag": ""}},
+                "model_stack": {
+                    "slots": {
+                        "claude": {
+                            "allow_providers": ["edge"],
+                            "policy": "canary",
+                            "canary_model": "opus",
+                            "previous_stable": "sonnet",
+                            "canary_ratio": 1.0,
+                        }
+                    }
+                },
+            }), encoding="utf-8")
+            l_4 = Ledger(db_path=root / "0b2f-4.db")
+            with mock.patch.dict(os.environ, clean_env, clear=False):
+                model_stack.save_catalog(stale_blocked_opus_cat)
+                v1_cmd4 = v1_driver._interactive_runner_command("claude", "go", hflow_home, str(hflow_home), ledger_db=l_4.db_path)
+                rm_4 = resources.ResourceManager(l_4)
+                v3_cmd4 = rm_4.build_headless_cmd("claude", "go")
+                self.assertNotIn("opus", v1_cmd4)
+                self.assertNotIn("opus", v3_cmd4)
+                with mock.patch("hflow.resources.shutil.which", return_value="/mock/claude"), mock.patch(
+                    "hflow.resources.subprocess.run",
+                    return_value=subprocess.CompletedProcess([], 0, b"--print --dangerously-skip-permissions --permission-mode --tools --strict-mcp-config"),
+                ):
+                    h_4 = rm_4.probe_runner_health("claude", force=True)
+                self.assertEqual(h_4.status, "healthy", h_4.reason)
+
+            # 5) Stale Codex catalog emptied by `disabled_models=["gpt-5"]` must NOT block legal live `config.toml` (`gpt-5.1`).
+            (fake_home / ".codex" / "config.toml").write_text('model = "gpt-5.1"\n', encoding="utf-8")
+            stale_gpt5_cat = model_stack.CatalogSnapshot(
+                clis={
+                    "codex": model_stack.CliCatalogEntry(
+                        binary="codex",
+                        ok=True,
+                        default_model="gpt-5",
+                        models=[
+                            model_stack.DiscoveredModel(cli="codex", model_id="gpt-5", family="openai", source="codex"),
+                        ],
+                    )
+                }
+            )
+            (hflow_home / "config.json").write_text(json.dumps({
+                "executors": {"codex": {"disabled_models": ["gpt-5"]}},
+            }), encoding="utf-8")
+            l_5 = Ledger(db_path=root / "0b2f-5.db")
+            with mock.patch.dict(os.environ, clean_env, clear=False):
+                model_stack.save_catalog(stale_gpt5_cat)
+                v1_cmd5 = v1_driver._interactive_runner_command("codex", "go", hflow_home, str(hflow_home), ledger_db=l_5.db_path)
+                rm_5 = resources.ResourceManager(l_5)
+                v3_cmd5 = rm_5.build_headless_cmd("codex", "go")
+                self.assertIn("codex", v1_cmd5)
+                self.assertEqual(v3_cmd5[0], "codex")
+                with mock.patch("hflow.resources.shutil.which", return_value="/mock/codex"), mock.patch(
+                    "hflow.resources.subprocess.run",
+                    return_value=subprocess.CompletedProcess([], 0, b"--sandbox --json --model"),
+                ):
+                    h_5 = rm_5.probe_runner_health("codex", force=True)
+                self.assertEqual(h_5.status, "healthy", h_5.reason)
+
+            # 6) Pinned Claude (`pins.claude = "sonnet"`) whose live binding switched to `gpt-5` reports `openai` family
+            #    so strict heterogeneous routing refuses to pair it with OpenAI `codex`.
+            (fake_home / ".claude" / "settings.json").write_text(
+                json.dumps({"model": "sonnet", "env": {"ANTHROPIC_DEFAULT_SONNET_MODEL": "gpt-5"}}),
+                encoding="utf-8",
+            )
+            (hflow_home / "config.json").write_text(json.dumps({
+                "model_stack": {"pins": {"claude": "sonnet"}},
+            }), encoding="utf-8")
+            l_6 = Ledger(db_path=root / "0b2f-6.db")
+            now_ts = time.time()
+            l_6.upsert_runner_health(RunnerHealth("claude", "local", "healthy", "", "", now_ts, 0.0))
+            l_6.upsert_runner_health(RunnerHealth("codex", "local", "healthy", "", "", now_ts, 0.0))
+            l_6.upsert_runner_health(RunnerHealth("grok", "local", "healthy", "", "", now_ts, 0.0))
+            with mock.patch.dict(os.environ, clean_env, clear=False):
+                model_stack.save_catalog(only_sonnet_cat)
+                res_6 = model_stack.ModelStack().resolve_slot("claude", refresh=False)
+                self.assertEqual(res_6.source, "pin")
+                self.assertEqual(res_6.model_family, "openai")
+                rm_6 = resources.ResourceManager(l_6)
+                prof_6 = rm_6._profile("claude")
+                self.assertIsNotNone(prof_6)
+                self.assertEqual(prof_6.model_family, "openai")
+                self.assertIsNone(
+                    rm_6.select_heterogeneous_runner("codex", candidates=["claude"], strict_heterogeneous=True)
+                )
+                picked_6 = rm_6.select_heterogeneous_runner("codex", candidates=["claude", "grok"], strict_heterogeneous=True)
+                self.assertIsNotNone(picked_6)
+                self.assertEqual(picked_6.id, "grok")
+
 
 if __name__ == "__main__":
     unittest.main()
