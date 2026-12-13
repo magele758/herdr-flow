@@ -1662,6 +1662,89 @@ class HerdrAppModProbeTests(unittest.TestCase):
                 self.assertEqual(blocked_res.failure_domain, "quota_exhausted")
                 self.assertEqual(ran_blocked, [])
 
+    def test_l2_live_smoke_no_record_reads_persistent_backoff_without_writing(self) -> None:
+        with TemporaryDirectory() as tmp, _isolated_cli_home():
+            root = Path(tmp)
+            hflow_home = root / "hflow-home"
+            hflow_home.mkdir()
+            db_path = hflow_home / "ledger.db"
+            ledger = Ledger(db_path=db_path)
+            rm = resources.ResourceManager(ledger)
+            rm.record_runtime_failure("omp:gateway/zai/glm-5", "usage limit reached")
+            incidents_before = len(ledger.list_incidents(status=None, limit=100))
+
+            smoke_calls: list[list[str]] = []
+
+            def fake_which(name: str) -> str | None:
+                return f"/fake/bin/{name}" if name in ("git", "omp") else None
+
+            def fake_run(cmd, **_kw):
+                joined = " ".join(str(x) for x in cmd)
+                if "--version" in cmd:
+                    return _proc("1.0.0\n")
+                if "--help" in cmd:
+                    return _proc("Usage: omp -p --model <id> --no-session --mode json --tools read,grep,find,ls\n")
+                if "--list-models" in cmd or "models" in cmd:
+                    return _proc("gateway/zai/glm-4\ngateway/zai/glm-5\ngateway/zai/glm-6\n")
+                smoke_calls.append([str(x) for x in cmd])
+                if "gateway/zai/glm-6" in joined:
+                    return _proc("", stderr="Usage limit reached", returncode=1)
+                nonce = _cmd_nonce(cmd)
+                return _proc(f"{nonce}\n", returncode=0)
+
+            with mock.patch.dict(os.environ, {"HFLOW_HOME": str(hflow_home)}, clear=False):
+                # 1) --no-record (record_incidents=False, ledger=None) must STILL read persistent backoff for --model target.
+                rep_blocked = selftest.run_selftest(
+                    "l2",
+                    live_smoke=True,
+                    smoke_runner="omp:gateway/zai/glm-4",
+                    smoke_model="gateway/zai/glm-5",
+                    record_incidents=False,
+                    which=fake_which,
+                    run_cmd=fake_run,
+                    sandbox_mode="shadow",
+                )
+                chk_blocked = next(c for c in rep_blocked.checks if c.id == "l2.live_smoke")
+                self.assertEqual(chk_blocked.status, "FAIL", chk_blocked)
+                self.assertEqual(chk_blocked.failure_domain, "quota_exhausted")
+                self.assertEqual(smoke_calls, [])
+
+                # 2) On a healthy --model target that fails with quota error, --no-record must NOT write backoff or incidents.
+                rep_fail = selftest.run_selftest(
+                    "l2",
+                    live_smoke=True,
+                    smoke_runner="omp:gateway/zai/glm-4",
+                    smoke_model="gateway/zai/glm-6",
+                    record_incidents=False,
+                    which=fake_which,
+                    run_cmd=fake_run,
+                    sandbox_mode="shadow",
+                )
+                chk_fail = next(c for c in rep_fail.checks if c.id == "l2.live_smoke")
+                self.assertEqual(chk_fail.status, "FAIL", chk_fail)
+                self.assertTrue(smoke_calls)
+                self.assertIsNone(ledger.get_runner_health("omp:gateway/zai/glm-6"))
+                self.assertEqual(len(ledger.list_incidents(status=None, limit=100)), incidents_before)
+
+            # 3) On a fresh HFLOW_HOME with no ledger.db, --no-record must NOT create ledger.db on disk.
+            fresh_home = root / "fresh-home"
+            fresh_home.mkdir()
+            smoke_calls.clear()
+            with mock.patch.dict(os.environ, {"HFLOW_HOME": str(fresh_home)}, clear=False):
+                rep_fresh = selftest.run_selftest(
+                    "l2",
+                    live_smoke=True,
+                    smoke_runner="omp:gateway/zai/glm-4",
+                    smoke_model="gateway/zai/glm-5",
+                    record_incidents=False,
+                    which=fake_which,
+                    run_cmd=fake_run,
+                    sandbox_mode="shadow",
+                )
+                chk_fresh = next(c for c in rep_fresh.checks if c.id == "l2.live_smoke")
+                self.assertEqual(chk_fresh.status, "PASS", chk_fresh)
+                self.assertFalse((fresh_home / "ledger.db").exists())
+
 
 if __name__ == "__main__":
     unittest.main()

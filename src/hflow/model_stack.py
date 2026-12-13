@@ -3024,8 +3024,14 @@ def _selector_matching_ids(
     selector: str,
     *,
     cli: str = "",
+    known_model_ids: Iterable[str] | None = None,
 ) -> set[str]:
-    """Return lowercase model IDs matching ``selector``; exact match beats OMP suffix match."""
+    """Return lowercase model IDs matching ``selector``; exact match beats OMP suffix match.
+
+    When ``known_model_ids`` is supplied and already contains an exact match for
+    ``selector`` (for example, a direct OMP model filtered out by exclude patterns,
+    disabled_models, or retirement), never fall back to OMP suffix matching.
+    """
     sel = (selector or "").strip().lower()
     if not sel:
         return set()
@@ -3033,6 +3039,8 @@ def _selector_matching_ids(
     exact = {mid for mid in mids if mid == sel}
     if exact:
         return exact
+    if known_model_ids is not None and any(str(mid).strip().lower() == sel for mid in known_model_ids):
+        return set()
     if cli == "omp" and "/" in sel:
         return {mid for mid in mids if mid.endswith("/" + sel)}
     return set()
@@ -3053,12 +3061,15 @@ def _find_catalog_models(
     model_id: str,
     *,
     cli: str = "",
+    known_model_ids: Iterable[str] | None = None,
 ) -> list[DiscoveredModel]:
     target = model_id.lower()
     model_list = list(models)
     exact = [model for model in model_list if model.model_id.lower() == target]
     if exact:
         return exact
+    if known_model_ids is not None and any(str(mid).strip().lower() == target for mid in known_model_ids):
+        return []
     if cli == "omp" and "/" in target:
         return [model for model in model_list if model.model_id.lower().endswith("/" + target)]
     return []
@@ -3069,8 +3080,9 @@ def _find_catalog_model(
     model_id: str,
     *,
     cli: str = "",
+    known_model_ids: Iterable[str] | None = None,
 ) -> DiscoveredModel | None:
-    matches = _find_catalog_models(models, model_id, cli=cli)
+    matches = _find_catalog_models(models, model_id, cli=cli, known_model_ids=known_model_ids)
     return matches[0] if matches else None
 
 
@@ -3255,6 +3267,32 @@ class ModelStack:
 
     def catalog(self, *, refresh: bool = False) -> CatalogSnapshot | None:
         return self._catalog(refresh=refresh)
+
+    def known_catalog_model_ids(self, cli: str) -> set[str]:
+        """Return lowercase model IDs known for ``cli`` prior to disabled/exclude filtering."""
+        norm_cli = _normalize_cli_name(cli)
+        ids: set[str] = set()
+        base = self._explicit_catalog if self._explicit_catalog is not None else load_catalog(path=self._catalog_file)
+        if base is not None:
+            for model in base.models_for(norm_cli):
+                mid = str(model.model_id or "").strip().lower()
+                if mid:
+                    ids.add(mid)
+        meta = self.executors().get(norm_cli) or {}
+        for item in meta.get("disabled_models", ()):
+            mid = str(item or "").strip().lower()
+            if mid:
+                ids.add(mid)
+        for raw in meta.get("custom_models", ()):
+            if isinstance(raw, str):
+                mid = raw.strip().lower()
+            elif isinstance(raw, Mapping):
+                mid = str(raw.get("model_id") or "").strip().lower()
+            else:
+                mid = ""
+            if mid:
+                ids.add(mid)
+        return ids
 
     def _catalog(self, *, refresh: bool = False, filter_grok: bool = True) -> CatalogSnapshot | None:
         if refresh:
@@ -3459,10 +3497,12 @@ class ModelStack:
         def quota_for(model_id: str) -> str:
             return self._quota_bucket(rule.cli, model_id, slot_rule=rule, catalog=cat)
 
+        known_ids = self.known_catalog_model_ids(rule.cli) | {m.model_id.lower() for m in cli_models}
+
         def provider_allowed(model_id: str) -> bool:
             if not _has_provider_policy(rule):
                 return True
-            model = _find_catalog_model(cli_models, model_id, cli=rule.cli)
+            model = _find_catalog_model(cli_models, model_id, cli=rule.cli, known_model_ids=known_ids)
             return _provider_allowed(rule, model_id, model.provider if model is not None else "")
 
         def has_selection_policy() -> bool:
@@ -3551,7 +3591,7 @@ class ModelStack:
         if not pin_id and policy == "pin":
             pin_id = rule.previous_stable or rule.fallback_model
         if pin_id:
-            pin_matches = _find_catalog_models(cli_models, pin_id, cli=rule.cli)
+            pin_matches = _find_catalog_models(cli_models, pin_id, cli=rule.cli, known_model_ids=known_ids)
             pin_now = time.time()
             live_pin_matches = [m for m in pin_matches if not _is_retired_model(m, pin_now)]
             if pin_matches and not live_pin_matches:
@@ -3726,7 +3766,9 @@ class ModelStack:
         source = "catalog"
         best_index = 0
         if ranked and policy == "canary":
-            canary_matched = _selector_matching_ids((m for _, m in ranked), canary_id, cli=rule.cli)
+            canary_matched = _selector_matching_ids(
+                (m for _, m in ranked), canary_id, cli=rule.cli, known_model_ids=known_ids,
+            )
             canary_index = next(
                 (i for i, (_, model) in enumerate(ranked) if model.model_id.lower() in canary_matched),
                 None,
@@ -3740,7 +3782,9 @@ class ModelStack:
                         if item[1].model_id.lower() not in canary_matched
                     ]
                 stable_id = rule.previous_stable.lower()
-                stable_matched = _selector_matching_ids((m for _, m in ranked), stable_id, cli=rule.cli)
+                stable_matched = _selector_matching_ids(
+                    (m for _, m in ranked), stable_id, cli=rule.cli, known_model_ids=known_ids,
+                )
                 best_index = next((
                     i for i, (key, model) in enumerate(ranked)
                     if key[1] and model.model_id.lower() in stable_matched
@@ -3796,7 +3840,7 @@ class ModelStack:
         ):
             unavailable_warning = f"Fallback model '{fb}' does not match the lineage of '{canon}'"
             fb = ""
-        fb_matches = _find_catalog_models(cli_models, fb, cli=rule.cli) if fb else []
+        fb_matches = _find_catalog_models(cli_models, fb, cli=rule.cli, known_model_ids=known_ids) if fb else []
         fb_now = time.time()
         all_excludes = (*rule.exclude_patterns, *global_excludes)
         if fb and fb_matches:
@@ -3835,7 +3879,7 @@ class ModelStack:
                 unavailable_warning = f"Fallback model '{fb}' for '{canon}' is excluded by slot policy"
                 fb = ""
         canary_catalog_ids = (
-            _selector_matching_ids(cli_models, canary_id, cli=rule.cli)
+            (_selector_matching_ids(cli_models, canary_id, cli=rule.cli, known_model_ids=known_ids) | {canary_id})
             if (canary_id and cli_models)
             else ({canary_id} if canary_id else set())
         )

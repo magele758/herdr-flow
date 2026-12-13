@@ -1913,20 +1913,29 @@ def model_backoff_keys(
                 cat_models = list(entry.models)
         except Exception:
             cat_models = []
+        known_ids: set[str] = {m.model_id.lower() for m in cat_models}
+        known_fn = getattr(stack, "known_catalog_model_ids", None)
+        if callable(known_fn):
+            try:
+                known_ids.update(known_fn(cli))
+            except Exception:
+                pass
         # 3-segment full ID (`gateway/org/model`) maps back to legacy 2-segment short key (`org/model`)
-        # ONLY when `org/model` is NOT itself an independent direct model in the catalog.
+        # ONLY when `org/model` is NOT itself an independent direct model in the raw/disabled catalog.
         if mid.count("/") >= 2:
             short_id = mid.split("/", 1)[1]
-            has_direct_entry = any(m.model_id.lower() == short_id.lower() for m in cat_models)
+            has_direct_entry = short_id.lower() in known_ids
             if not has_direct_entry:
                 short_key = f"{cli}:{short_id}"
                 if short_key not in keys:
                     keys.append(short_key)
         # Short selector (`org/model`) maps to matching live catalog full IDs (`gateway/org/model`)
-        # only when `_find_catalog_models` expands it (exact direct match returns only itself).
+        # only when `_find_catalog_models` expands it (exact direct match, even if disabled, never suffix-expands).
         if cat_models:
             now = time.time()
-            for match in model_stack._find_catalog_models(cat_models, mid, cli=cli):
+            for match in model_stack._find_catalog_models(
+                cat_models, mid, cli=cli, known_model_ids=known_ids,
+            ):
                 if model_stack._is_retired_model(match, now):
                     continue
                 full_key = f"{cli}:{match.model_id}"
@@ -2004,8 +2013,17 @@ def resolve_canary_backoff_fallback(
     meta = exec_tuple[1] if exec_tuple is not None else {}
 
     cat_models_for_match = list(entry.models) if (entry is not None and entry.models) else []
+    known_ids_for_match: set[str] = {m.model_id.lower() for m in cat_models_for_match}
+    known_fn = getattr(stack, "known_catalog_model_ids", None)
+    if callable(known_fn):
+        try:
+            known_ids_for_match.update(known_fn(cli))
+        except Exception:
+            pass
     if cat_models_for_match:
-        canary_ids = model_stack._selector_matching_ids(cat_models_for_match, canary_model, cli=cli)
+        canary_ids = model_stack._selector_matching_ids(
+            cat_models_for_match, canary_model, cli=cli, known_model_ids=known_ids_for_match,
+        )
         is_current_canary = current_model.lower() in canary_ids
     else:
         is_current_canary = model_stack._model_id_matches_selector(current_model, canary_model, cli=cli)
@@ -2027,7 +2045,9 @@ def resolve_canary_backoff_fallback(
         )
         seen_ids: set[str] = {current_model.lower()}
         if primary_alt:
-            alt_ids = model_stack._selector_matching_ids((m for _, m in ranked), primary_alt, cli=cli)
+            alt_ids = model_stack._selector_matching_ids(
+                (m for _, m in ranked), primary_alt, cli=cli, known_model_ids=known_ids_for_match,
+            )
             for _, m in ranked:
                 low = m.model_id.lower()
                 if low in seen_ids:

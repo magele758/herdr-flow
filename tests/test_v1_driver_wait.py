@@ -2555,6 +2555,140 @@ class ManifestDriverWiringTests(unittest.TestCase):
                             ledger_db=mixed_ledger.db_path,
                         )
 
+                    # 15) Exact-case healthy row must NEVER mask an active mixed-case backoff row.
+                    mixed_ledger.upsert_runner_health(RunnerHealth(
+                        runner_id="omp:zai-org/glm-5.3-flash", host_id="local", status="healthy",
+                        failure_domain="none", reason="older healthy cache",
+                        checked_at=time.time(), retry_after=0.0,
+                    ))
+                    masked_chk = mixed_ledger.get_runner_health("omp:zai-org/glm-5.3-flash", host_id="local")
+                    self.assertIsNotNone(masked_chk)
+                    assert masked_chk is not None
+                    self.assertEqual(masked_chk.status, "blocked")
+                    with self.assertRaises(ValueError):
+                        mixed_rm.build_headless_cmd("omp:gateway/zai-org/glm-5.3-flash", "go")
+                    # Once mixed-case backoff expires, exact-case healthy row takes over.
+                    mixed_ledger.upsert_runner_health(RunnerHealth(
+                        runner_id="omp:zai-org/GLM-5.3-Flash", host_id="local", status="blocked",
+                        failure_domain="quota_exhausted", reason="expired mixed case",
+                        checked_at=time.time() - 3600.0, retry_after=time.time() - 10.0,
+                    ))
+                    recovered_chk = mixed_ledger.get_runner_health("omp:zai-org/glm-5.3-flash", host_id="local")
+                    self.assertIsNotNone(recovered_chk)
+                    assert recovered_chk is not None
+                    self.assertEqual(recovered_chk.status, "healthy")
+                    self.assertIn(
+                        "gateway/zai-org/glm-5.3-flash",
+                        mixed_rm.build_headless_cmd("omp:gateway/zai-org/glm-5.3-flash", "go"),
+                    )
+
+                    # 16) Disabling direct `zai/glm-4` must NOT cross-contaminate `gateway/zai/glm-4` backoff.
+                    dis_direct_cat = model_stack.CatalogSnapshot(
+                        clis={
+                            "omp": model_stack.CliCatalogEntry(
+                                binary="omp",
+                                ok=True,
+                                models=[
+                                    model_stack.DiscoveredModel(
+                                        cli="omp", model_id="zai/glm-4",
+                                        provider="zai", family="glm", source="omp",
+                                    ),
+                                    model_stack.DiscoveredModel(
+                                        cli="omp", model_id="gateway/zai/glm-4",
+                                        provider="gateway", family="glm", source="omp",
+                                    ),
+                                    model_stack.DiscoveredModel(
+                                        cli="omp", model_id="gateway/zai/glm-5",
+                                        provider="gateway", family="glm", source="omp",
+                                    ),
+                                    model_stack.DiscoveredModel(
+                                        cli="omp", model_id="gateway/zai/glm-6",
+                                        provider="gateway", family="glm", source="omp",
+                                    ),
+                                ],
+                            ),
+                        }
+                    )
+                    model_stack.save_catalog(dis_direct_cat)
+                    (hflow_home / "config.json").write_text(json.dumps({
+                        "executors": {"omp": {"disabled_models": ["zai/glm-4"]}},
+                        "model_stack": {"slots": {"omp": {"family": "glm", "include_patterns": []}}},
+                    }), encoding="utf-8")
+                    st_dis = model_stack.ModelStack()
+                    self.assertEqual(
+                        v1_driver.model_backoff_keys(st_dis, "omp", "gateway/zai/glm-4"),
+                        ["omp:gateway/zai/glm-4"],
+                    )
+                    self.assertEqual(
+                        v1_driver.model_backoff_keys(st_dis, "omp", "zai/glm-4"),
+                        ["omp:zai/glm-4"],
+                    )
+                    dis_ledger = Ledger(db_path=root / "dis-direct.db")
+                    dis_ledger.upsert_runner_health(RunnerHealth(
+                        runner_id="omp:zai/glm-4", host_id="local", status="blocked",
+                        failure_domain="quota_exhausted", reason="direct quota exhausted",
+                        checked_at=time.time(), retry_after=time.time() + 1800.0,
+                    ))
+                    dis_rm = resources.ResourceManager(dis_ledger)
+                    self.assertIn("gateway/zai/glm-4", dis_rm.build_headless_cmd("omp:gateway/zai/glm-4", "go"))
+                    self.assertTrue(dis_rm.probe_runner_health("omp:gateway/zai/glm-4").is_usable())
+                    # Pinning disabled direct `zai/glm-4` must warn and fall back, never silently rewrite to gateway/zai/glm-4.
+                    (hflow_home / "config.json").write_text(json.dumps({
+                        "executors": {"omp": {"disabled_models": ["zai/glm-4"]}},
+                        "model_stack": {
+                            "pins": {"omp": "zai/glm-4"},
+                            "slots": {"omp": {"family": "glm", "include_patterns": []}},
+                        },
+                    }), encoding="utf-8")
+                    dis_pin_res = model_stack.ModelStack().resolve_slot("omp", refresh=False)
+                    self.assertFalse(dis_pin_res.pinned)
+                    self.assertEqual(dis_pin_res.model_id, "gateway/zai/glm-6")
+                    self.assertIn("disabled", dis_pin_res.warning.lower())
+
+                    # 17) Excluded direct OMP model must NEVER degrade exact canary/previous_stable selector into suffix match.
+                    (hflow_home / "config.json").write_text(json.dumps({
+                        "model_stack": {
+                            "slots": {
+                                "omp": {
+                                    "family": "glm",
+                                    "include_patterns": [],
+                                    "exclude_patterns": ["zai/*"],
+                                    "policy": "canary",
+                                    "canary_model": "zai/glm-4",
+                                    "previous_stable": "gateway/zai/glm-5",
+                                    "canary_ratio": 1.0,
+                                }
+                            }
+                        }
+                    }), encoding="utf-8")
+                    excl_canary_res = model_stack.ModelStack().resolve_slot("omp", refresh=False)
+                    self.assertNotEqual(excl_canary_res.source, "canary")
+                    self.assertEqual(excl_canary_res.model_id, "gateway/zai/glm-5")
+                    (hflow_home / "config.json").write_text(json.dumps({
+                        "model_stack": {
+                            "slots": {
+                                "omp": {
+                                    "family": "glm",
+                                    "include_patterns": [],
+                                    "exclude_patterns": ["zai/*"],
+                                    "policy": "canary",
+                                    "canary_model": "gateway/zai/glm-5",
+                                    "previous_stable": "zai/glm-4",
+                                    "canary_ratio": 1.0,
+                                }
+                            }
+                        }
+                    }), encoding="utf-8")
+                    excl_fb_ledger = Ledger(db_path=root / "excl-fb.db")
+                    excl_fb_rm = resources.ResourceManager(excl_fb_ledger)
+                    excl_fb_rm.record_runtime_failure(
+                        "omp", "usage limit reached",
+                        binary="omp", model_id="gateway/zai/glm-5", policy="canary",
+                    )
+                    excl_fb_cmd = excl_fb_rm.build_headless_cmd("omp", "go")
+                    self.assertIn("gateway/zai/glm-6", excl_fb_cmd)
+                    self.assertNotIn("gateway/zai/glm-4", excl_fb_cmd)
+
 
 if __name__ == "__main__":
     unittest.main()

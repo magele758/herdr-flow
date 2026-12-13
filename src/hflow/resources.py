@@ -815,8 +815,11 @@ class ResourceManager:
                     entry = cat.cli_entry(cli) if cat is not None else None
                     if entry is not None and entry.models:
                         now = time.time()
+                        known_ids = st.known_catalog_model_ids(cli) | {m.model_id.lower() for m in entry.models}
                         live = [
-                            m for m in model_stack._find_catalog_models(entry.models, explicit_model, cli=cli)
+                            m for m in model_stack._find_catalog_models(
+                                entry.models, explicit_model, cli=cli, known_model_ids=known_ids,
+                            )
                             if not model_stack._is_retired_model(m, now)
                         ]
                         if len(live) == 1:

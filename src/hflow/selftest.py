@@ -2986,7 +2986,18 @@ def _run_live_smoke(
         )
 
     with tempfile.TemporaryDirectory(prefix="hflow-smoke-") as tmp_dir:
-        tmp_ledger = ledger or Ledger(db_path=Path(tmp_dir) / "smoke.db")
+        read_ledger: Ledger | None = ledger
+        if read_ledger is None:
+            from .contracts import default_ledger_path
+
+            db_path = default_ledger_path()
+            if db_path.is_file():
+                try:
+                    read_ledger = Ledger(db_path=db_path, read_only=True)
+                except Exception:
+                    read_ledger = None
+        tmp_ledger = read_ledger or Ledger(db_path=Path(tmp_dir) / "smoke.db")
+        write_ledger = ledger if (ledger is not None and record_incidents_flag) else None
         discovered_catalog = catalog
         stack_inst = None
         if discovered_catalog is not None and model_stack is not None:
@@ -3068,6 +3079,28 @@ def _run_live_smoke(
             if effective_runner_id != runner_id
             else profile
         ) or profile
+        if model_slug and runner_id != "mock":
+            chk_cli = canonical_cli or profile.binary
+            for mkey in v1_driver.model_backoff_keys(rm._stack(), chk_cli, model_slug):
+                try:
+                    mhealth = tmp_ledger.get_runner_health(mkey, host_id="local")
+                except Exception:
+                    mhealth = None
+                if v1_driver.is_health_in_active_backoff(mhealth):
+                    msg = f"Model '{mkey}' is currently in backoff"
+                    return _annotate_live_smoke_result(
+                        CheckResult(
+                            id="l2.live_smoke",
+                            tier="l2",
+                            status="FAIL",
+                            duration_ms=int((time.monotonic() - started) * 1000),
+                            summary=f"Live smoke blocked for {effective_runner_id}: {msg}",
+                            detail=msg,
+                            failure_domain="quota_exhausted",
+                        ),
+                        sandbox_mode=mode,
+                        host_untouched=host_untouched,
+                    )
         smoke_meta: dict[str, Any] = {}
         try:
             cmd = rm.build_headless_cmd(
@@ -3179,7 +3212,7 @@ def _run_live_smoke(
                         probe_reason = host_change_reason
         except subprocess.TimeoutExpired as exc:
             dur = int((time.monotonic() - started) * 1000)
-            if ledger is not None:
+            if write_ledger is not None:
                 rm.record_runtime_failure(
                     effective_runner_id,
                     f"live smoke timeout: {exc}",
@@ -3187,16 +3220,15 @@ def _run_live_smoke(
                     model_id=smoke_model,
                     policy=smoke_policy or None,
                 )
-                if record_incidents_flag:
-                    record_incident(
-                        ledger,
-                        text=f"Live smoke timed out for {effective_runner_id}: {exc}",
-                        runner_id=effective_runner_id,
-                        binary=smoke_binary,
-                        model_id=smoke_model,
-                        source="live_smoke",
-                        failure_domain="probe_timeout",
-                    )
+                record_incident(
+                    write_ledger,
+                    text=f"Live smoke timed out for {effective_runner_id}: {exc}",
+                    runner_id=effective_runner_id,
+                    binary=smoke_binary,
+                    model_id=smoke_model,
+                    source="live_smoke",
+                    failure_domain="probe_timeout",
+                )
             return _annotate_live_smoke_result(
                 CheckResult(
                     id="l2.live_smoke",
@@ -3269,7 +3301,7 @@ def _run_live_smoke(
             diag = "smoke_parse_error"
         elif proc.returncode == 0 and not nonce_in_assistant:
             diag = "smoke_echo_only" if nonce_in_raw else "smoke_parse_error"
-        if ledger is not None:
+        if write_ledger is not None:
             health = rm.record_runtime_failure(
                 effective_runner_id,
                 out or f"exit={proc.returncode}",
@@ -3278,16 +3310,15 @@ def _run_live_smoke(
                 policy=smoke_policy or None,
             )
             dom = health.failure_domain or diag
-            if record_incidents_flag:
-                record_incident(
-                    ledger,
-                    text=out or f"live smoke exited {proc.returncode} without assistant nonce ({diag})",
-                    runner_id=effective_runner_id,
-                    binary=smoke_binary,
-                    model_id=smoke_model,
-                    source="live_smoke",
-                    failure_domain=dom,
-                )
+            record_incident(
+                write_ledger,
+                text=out or f"live smoke exited {proc.returncode} without assistant nonce ({diag})",
+                runner_id=effective_runner_id,
+                binary=smoke_binary,
+                model_id=smoke_model,
+                source="live_smoke",
+                failure_domain=dom,
+            )
         return _annotate_live_smoke_result(
             CheckResult(
                 id="l2.live_smoke",
@@ -4059,7 +4090,7 @@ def run_selftest(
         checks.extend(l0_res)
         if all(c.status != "FAIL" for c in l0_res):
             checks.extend(_run_l1())
-            active_ledger = ledger if ledger is not None else Ledger()
+            active_ledger = ledger if ledger is not None else (Ledger() if record_incidents else None)
             checks.extend(
                 run_l2_probes(
                     ledger=active_ledger,

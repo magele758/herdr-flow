@@ -254,9 +254,18 @@ def _claim_paths_overlap(left: list[str], right: list[str]) -> bool:
 class Ledger:
     """Single-file SQLite (WAL) authoritative store with atomic file artifacts under run_dir."""
 
-    def __init__(self, db_path: Path | None = None, runs_root: Path | None = None):
+    def __init__(
+        self,
+        db_path: Path | None = None,
+        runs_root: Path | None = None,
+        *,
+        read_only: bool = False,
+    ):
+        self._read_only = bool(read_only)
         self.db_path = Path(db_path) if db_path else default_ledger_path()
         self.runs_root = Path(runs_root) if runs_root else (self.db_path.parent / "runs")
+        if self._read_only:
+            return
         self.db_path.parent.mkdir(parents=True, exist_ok=True)
         self.runs_root.mkdir(parents=True, exist_ok=True)
         with closing(self._connect()) as db:
@@ -277,6 +286,17 @@ class Ledger:
             _ensure_incidents_index(db)
 
     def _connect(self) -> sqlite3.Connection:
+        if self._read_only:
+            uri = f"{self.db_path.resolve().as_uri()}?mode=ro"
+            db = sqlite3.connect(uri, uri=True, timeout=10, isolation_level=None)
+            try:
+                db.row_factory = sqlite3.Row
+                db.execute("PRAGMA busy_timeout=10000")
+                db.execute("PRAGMA query_only=ON")
+            except BaseException:
+                db.close()
+                raise
+            return db
         db = sqlite3.connect(self.db_path, timeout=10, isolation_level=None)
         try:
             db.row_factory = sqlite3.Row
@@ -290,6 +310,8 @@ class Ledger:
 
     @contextmanager
     def _write(self) -> Iterator[sqlite3.Connection]:
+        if self._read_only:
+            raise LedgerError("Ledger opened in read-only mode")
         with closing(self._connect()) as db, db:
             db.execute("BEGIN IMMEDIATE")
             yield db
@@ -823,22 +845,29 @@ class Ledger:
                        (health.runner_id, health.host_id, _json(health.to_dict())))
 
     def get_runner_health(self, runner_id: str, host_id: str = "local") -> RunnerHealth | None:
-        row = self._one("SELECT data FROM runner_health WHERE runner_id = ? AND host_id = ?", (runner_id, host_id))
-        if row is not None:
-            return RunnerHealth(**json.loads(row["data"]))
-        if ":" in runner_id:
-            rows = self._all(
-                "SELECT data FROM runner_health WHERE lower(runner_id) = lower(?) AND host_id = ? ORDER BY rowid DESC",
-                (runner_id, host_id),
-            )
-            if rows:
-                now = time.time()
-                parsed = [RunnerHealth(**json.loads(item["data"])) for item in rows]
-                for health in parsed:
-                    if health.status != "healthy" and (health.retry_after <= 0 or now < health.retry_after):
-                        return health
-                return parsed[0]
-        return None
+        if ":" not in runner_id:
+            row = self._one("SELECT data FROM runner_health WHERE runner_id = ? AND host_id = ?", (runner_id, host_id))
+            return RunnerHealth(**json.loads(row["data"])) if row is not None else None
+        rows = self._all(
+            "SELECT data FROM runner_health WHERE lower(runner_id) = lower(?) AND host_id = ? ORDER BY rowid DESC",
+            (runner_id, host_id),
+        )
+        if not rows:
+            return None
+        now = time.time()
+        parsed = [RunnerHealth(**json.loads(item["data"])) for item in rows]
+        exact = next((h for h in parsed if h.runner_id == runner_id), None)
+        active_backoff = [
+            h for h in parsed
+            if h.status != "healthy"
+            and ((h.retry_after > 0 and now < h.retry_after) or (h.retry_after <= 0 and h.status == "blocked"))
+        ]
+        if active_backoff:
+            if exact is not None and exact in active_backoff:
+                return exact
+            active_backoff.sort(key=lambda h: float(h.checked_at or 0.0), reverse=True)
+            return active_backoff[0]
+        return exact if exact is not None else parsed[0]
 
     def list_runner_health(self, host_id: str | None = None) -> list[RunnerHealth]:
         rows = self._all("SELECT data FROM runner_health WHERE (? IS NULL OR host_id = ?) ORDER BY runner_id, host_id",
