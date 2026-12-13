@@ -2137,9 +2137,33 @@ def resolve_canary_backoff_fallback(
             p_val = raw_prio.get(cli)
             if isinstance(p_val, (list, tuple)):
                 cli_prio = tuple(str(x) for x in p_val if str(x).strip())
+        cand_models = entry.models
+        if cli == "claude":
+            live_aliases = model_stack.claude_alias_targets(env=getattr(stack, "_env", None))
+            slot_excl = (*rule.exclude_patterns, *stack._global_exclude_patterns())
+            enriched: list[model_stack.DiscoveredModel] = []
+            for m in cand_models:
+                if stack._configured_model_disabled_reason(cli, m.model_id):
+                    continue
+                if stack._claude_alias_matches_patterns(m.model_id, slot_excl):
+                    continue
+                alias = model_stack._claude_rolling_alias(m.model_id)
+                live_target = str(live_aliases.get(alias) or "").strip() if alias else ""
+                if live_target:
+                    live_prov = model_stack._provider_domain(live_target, "")
+                    live_fam = model_stack.detect_model_family(live_target)
+                    updates: dict[str, Any] = {}
+                    if live_prov and live_prov != m.provider:
+                        updates["provider"] = live_prov
+                    if live_fam not in ("", "unknown") and live_fam != m.family:
+                        updates["family"] = live_fam
+                    if updates:
+                        m = replace(m, **updates)
+                enriched.append(m)
+            cand_models = enriched
         ranked = model_stack.rank_candidates(
             rule,
-            entry.models,
+            cand_models,
             provider_priority=cli_prio,
             global_exclude_patterns=stack._global_exclude_patterns(),
         )

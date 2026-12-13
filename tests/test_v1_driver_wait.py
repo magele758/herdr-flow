@@ -1570,7 +1570,7 @@ class ManifestDriverWiringTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as td:
             hflow_home = Path(td) / "fresh-hflow-home"
             self.assertFalse((hflow_home / "ledger.db").exists())
-            with patch.dict(os.environ, {"HFLOW_HOME": str(hflow_home)}, clear=False):
+            with patch.dict(os.environ, {"HFLOW_HOME": str(hflow_home), "CODEX_HOME": str(hflow_home / "codex-home")}, clear=False):
                 v1_driver._record_v1_telemetry(
                     "codex", ok=True, outcome="done", duration_secs=1.5, scope_id="batch-fresh",
                 )
@@ -1662,7 +1662,7 @@ class ManifestDriverWiringTests(unittest.TestCase):
                     }
                 }
             }), encoding="utf-8")
-            with patch.dict(os.environ, {"HFLOW_HOME": str(hflow_home)}, clear=False):
+            with patch.dict(os.environ, {"HFLOW_HOME": str(hflow_home), "CODEX_HOME": str(hflow_home / "codex-home")}, clear=False):
                 model_stack.save_catalog(catalog)
                 launch_telem: dict[str, str] = {}
                 with patch("hflow.model_stack.random.random", side_effect=[0.1, 0.9]):
@@ -1788,7 +1788,7 @@ class ManifestDriverWiringTests(unittest.TestCase):
                     }
                 }
             }), encoding="utf-8")
-            with patch.dict(os.environ, {"HFLOW_HOME": str(hflow_home)}, clear=False):
+            with patch.dict(os.environ, {"HFLOW_HOME": str(hflow_home), "CODEX_HOME": str(hflow_home / "codex-home")}, clear=False):
                 model_stack.save_catalog(catalog)
                 omp_telem: dict[str, str] = {}
                 with patch("hflow.model_stack.random.random", return_value=0.1):

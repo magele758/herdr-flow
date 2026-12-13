@@ -488,19 +488,22 @@ class FormationOrchestrator:
             stack = model_stack.ModelStack()
             canon = model_stack.canonical_slot(runner)
             rule = stack.rules().get(canon)
-            if rule is not None and rule != model_stack.DEFAULT_SLOT_RULES.get(canon):
+            if rule is not None:
                 try:
                     exec_meta = stack.executors().get(rule.cli) or {}
-                    if not str(exec_meta.get("model_flag") or "").strip():
+                    if not str(exec_meta.get("model_flag") or "").strip() or (
+                        rule == model_stack.DEFAULT_SLOT_RULES.get(canon) and rule.effective_policy() == "native"
+                    ):
                         native_mid, _ = stack.raw_native_default(rule.cli)
                         return stack.native_model_family(
                             rule.cli,
                             native_mid,
                             default_family=str(exec_meta.get("default_family") or "unknown"),
                         )
-                    resolved = stack.resolve_slot(canon, refresh=False)
-                    if resolved.model_family and resolved.model_family != "unknown":
-                        return resolved.model_family
+                    if rule != model_stack.DEFAULT_SLOT_RULES.get(canon):
+                        resolved = stack.resolve_slot(canon, refresh=False)
+                        if resolved.model_family and resolved.model_family != "unknown":
+                            return resolved.model_family
                 except Exception:
                     pass
                 if rule.family and rule.family != "unknown":
@@ -1418,15 +1421,16 @@ class FormationOrchestrator:
                 or (handle_host and handle_host != "local")
             )
             has_launched_meta = bool(launched_meta and ("model_id" in launched_meta or launched_meta.get("cli")))
+            pre_launch_failure = (not ok) and (attempt.handle is None) and (not has_launched_meta)
             exec_tuple = stack.runner_executor(runner)
             has_model_flag = bool(exec_tuple is None or str(exec_tuple[1].get("model_flag") or "").strip())
             effective_model = launched_meta.get("model_id", "").strip()
-            if not effective_model and has_model_flag and not (is_remote_host and has_launched_meta):
+            if not effective_model and not is_remote_host and not pre_launch_failure and has_model_flag and not has_launched_meta:
                 profile = self._profiles.get(runner)
                 if profile is None and self.resources is not None:
                     profile = self.resources._profile(_runner_id(runner))
                 effective_model = profile.model_id if profile is not None else ""
-            if not effective_model and not is_remote_host and not has_launched_meta:
+            if not effective_model and not is_remote_host and not pre_launch_failure and not has_launched_meta:
                 try:
                     if has_model_flag:
                         canon = runner if ":" in runner else _runner_id(runner)

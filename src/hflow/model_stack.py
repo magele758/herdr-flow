@@ -1791,8 +1791,15 @@ def _resolve_codex_home(
     if codex_home is not None:
         return Path(codex_home).expanduser()
     src_env = os.environ if env is None else env
-    raw_home = str(src_env.get("CODEX_HOME") or "").strip()
-    return Path(raw_home).expanduser() if raw_home else (Path.home() / ".codex")
+    raw_codex = str(src_env.get("CODEX_HOME") or "").strip()
+    if raw_codex:
+        return Path(raw_codex).expanduser()
+    if env is None or env is os.environ:
+        return Path.home() / ".codex"
+    raw_home = str(src_env.get("HOME") or "").strip()
+    if raw_home:
+        return Path(raw_home).expanduser() / ".codex"
+    return Path(os.devnull) / ".codex"
 
 
 def discover_codex_models_cache(
@@ -2193,10 +2200,10 @@ def discover_claude_config(
         raw_home = str(src_env.get("HOME") or "").strip()
         if raw_dir:
             claude_dir = Path(raw_dir).expanduser()
-        elif raw_home:
-            claude_dir = Path(raw_home).expanduser() / ".claude"
         elif env is None or env is os.environ:
             claude_dir = Path.home() / ".claude"
+        elif raw_home:
+            claude_dir = Path(raw_home).expanduser() / ".claude"
         else:
             # Explicit env mappings without HOME/CLAUDE_CONFIG_DIR must not
             # expand "~" against the process home and leak host Claude settings.
@@ -2326,6 +2333,11 @@ def discover_claude_config(
             "claude", model_id, display_name=display, family=family,
             is_default=is_default, source=source,
         )
+        bound_target = alias_targets.get(alias, "")
+        if bound_target and not model.provider:
+            bound_prov = _provider_domain(bound_target, "")
+            if bound_prov:
+                model.provider = bound_prov
         if version and any(version):
             model.version = version
         if model.context_tokens is None:
@@ -3660,6 +3672,19 @@ class ModelStack:
                     return cfg_default, prov
             except Exception:
                 pass
+        if canon_cli == "codex":
+            try:
+                live_models, live_default = discover_codex_config(env=self._env, include_cache=False)
+                if live_default:
+                    match = _find_catalog_model(raw_models, live_default, cli=canon_cli, known_model_ids=known_raw)
+                    live_match = _find_catalog_model(live_models, live_default, cli=canon_cli)
+                    prov = (
+                        (match.provider if match is not None and match.provider else "")
+                        or (live_match.provider if live_match is not None else "")
+                    )
+                    return live_default, prov
+            except Exception:
+                pass
         if raw_entry is not None and raw_entry.default_model:
             dmid = str(raw_entry.default_model).strip()
             if dmid:
@@ -3842,10 +3867,21 @@ class ModelStack:
             return self._quota_bucket(rule.cli, model_id, slot_rule=rule, catalog=cat)
 
         known_ids = self.known_catalog_model_ids(rule.cli) | {m.model_id.lower() for m in cli_models}
+        live_claude_aliases = claude_alias_targets(env=self._env) if rule.cli == "claude" else {}
+
+        def _claude_live_provider(model_id: str) -> str:
+            if rule.cli != "claude":
+                return ""
+            alias = _claude_rolling_alias(model_id)
+            live_target = str(live_claude_aliases.get(alias) or "").strip() if alias else ""
+            return _provider_domain(live_target, "") if live_target else ""
 
         def provider_allowed(model_id: str) -> bool:
             if not _has_provider_policy(rule):
                 return True
+            live_prov = _claude_live_provider(model_id)
+            if live_prov:
+                return _provider_allowed(rule, model_id, live_prov)
             model = _find_catalog_model(cli_models, model_id, cli=rule.cli, known_model_ids=known_ids)
             return _provider_allowed(rule, model_id, model.provider if model is not None else "")
 
@@ -4042,13 +4078,13 @@ class ModelStack:
 
         # Precedence 5: Native slots omit `--model` and track the discovered default.
         use_native = policy == "native"
-        live_claude_default, live_claude_aliases = (
+        live_claude_default, _ = (
             claude_default_and_aliases(env=self._env)
             if (use_native and rule.cli == "claude")
             else ("", {})
         )
         raw_default_mid, raw_default_provider = self.raw_native_default(rule.cli) if use_native else ("", "")
-        native_default = live_claude_default or (cat.default_model_for(rule.cli) if cat is not None and use_native else "") or raw_default_mid
+        native_default = raw_default_mid or live_claude_default or (cat.default_model_for(rule.cli) if cat is not None and use_native else "")
         slot_excludes = (*rule.exclude_patterns, *global_excludes)
         native_excludes = (*self.explicit_slot_exclude_patterns(rule), *global_excludes)
         native_blocked_reason = ""
@@ -4142,15 +4178,28 @@ class ModelStack:
             if isinstance(p_val, (list, tuple)):
                 cli_prio = tuple(str(x) for x in p_val if str(x).strip())
         # Precedence 6: Live/cached catalog rule engine
-        eligible_cli_models = (
-            [
-                m for m in cli_models
-                if not self._configured_model_disabled_reason(rule.cli, m.model_id)
-                and not self._claude_alias_matches_patterns(m.model_id, slot_excludes)
-            ]
-            if (cli_models and rule.cli == "claude")
-            else cli_models
-        )
+        if cli_models and rule.cli == "claude":
+            eligible_cli_models: list[DiscoveredModel] = []
+            for m in cli_models:
+                if self._configured_model_disabled_reason(rule.cli, m.model_id):
+                    continue
+                if self._claude_alias_matches_patterns(m.model_id, slot_excludes):
+                    continue
+                alias = _claude_rolling_alias(m.model_id)
+                live_target = str(live_claude_aliases.get(alias) or "").strip() if alias else ""
+                if live_target:
+                    live_prov = _provider_domain(live_target, "")
+                    live_fam = detect_model_family(live_target)
+                    updates: dict[str, Any] = {}
+                    if live_prov and live_prov != m.provider:
+                        updates["provider"] = live_prov
+                    if live_fam not in ("", "unknown") and live_fam != m.family:
+                        updates["family"] = live_fam
+                    if updates:
+                        m = replace(m, **updates)
+                eligible_cli_models.append(m)
+        else:
+            eligible_cli_models = cli_models
         ranked = rank_candidates(
             rule,
             eligible_cli_models,

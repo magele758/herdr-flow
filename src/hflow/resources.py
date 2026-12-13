@@ -721,19 +721,30 @@ class ResourceManager:
                     return None
         if cli == "grok" and stack.is_disallowed_grok_model(model):
             return None
-        if provider_governed and (not (model or effective_model) or (model and not meta["model_flag"])):
-            return None
+        if provider_governed:
+            if cli == "omp" and (not (model or effective_model) or (model and not has_model_flag)):
+                return None
+            if cli != "omp":
+                if not has_model_flag:
+                    if v1_driver.native_default_block_reason(stack, cli, base, rule):
+                        return None
+                elif not (model or effective_model):
+                    return None
 
-        if not has_model_flag:
-            # When `model_flag` is empty, `--model` is never passed on argv:
-            # expose the actual native default's family and omit the un-sent model_id
-            # so heterogeneous routing and remote telemetry never attribute un-sent canary models.
+        if not has_model_flag or (not explicit and not model):
+            # When `--model` is not passed on argv (empty `model_flag` or native slot),
+            # expose the actual local native default's family and omit un-sent model_id
+            # so heterogeneous routing and remote telemetry never attribute un-sent canary or stale default families.
             native_mid, _ = stack.raw_native_default(cli)
-            family = stack.native_model_family(
-                cli, native_mid, default_family=str(meta.get("default_family") or "unknown"),
+            default_fam = (
+                str(meta.get("default_family") or "unknown")
+                if not has_model_flag
+                else str(family or meta.get("default_family") or "unknown")
             )
+            family = stack.native_model_family(cli, native_mid, default_family=default_fam)
             model = ""
-            effective_model = native_mid
+            if native_mid:
+                effective_model = native_mid
         elif explicit or (cli == "agy" and model):
             # Explicit cli:model ids such as claude:sonnet are catalog aliases. The
             # leaf name "sonnet" is Claude, but a proxy binding may be openai or glm.
@@ -908,13 +919,36 @@ class ResourceManager:
             and executor[2] is not None
             and bool(v1_driver.slot_pin_model(stack, executor[2].slot))
         )
-        if profile is None and (_provider_governed_slot(runner_id, executor) or is_canary or has_pin):
+        rule_chk = executor[2] if executor is not None else None
+        has_slot_policy = bool(
+            executor is not None
+            and ":" not in runner_id
+            and (
+                _provider_governed_slot(runner_id, executor)
+                or bool(executor[1].get("disabled_models"))
+                or bool(stack._global_exclude_patterns())
+                or bool(stack.explicit_slot_exclude_patterns(rule_chk))
+            )
+        )
+        if profile is None and (has_slot_policy or is_canary or has_pin):
             profile = self._configured_profile(runner_id, stack, executor)
-            if profile is None and _provider_governed_slot(runner_id, executor):
-                return self._store_failure(
-                    runner_id, f"No OMP model meets the provider policy for '{runner_id}'",
-                    "local", "config", "blocked", 0,
+            if profile is None and has_slot_policy:
+                msg = (
+                    f"No OMP model meets the provider policy for '{runner_id}'"
+                    if _provider_governed_slot(runner_id, executor) and executor[0] == "omp"
+                    else f"No eligible model meets the configured policy for '{runner_id}'"
                 )
+                return self._store_failure(runner_id, msg, "local", "config", "blocked", 0)
+        if (
+            executor is not None
+            and has_slot_policy
+            and profile is not None
+            and not profile.model_id
+        ):
+            if native_block := v1_driver.native_default_block_reason(
+                stack, executor[0], runner_id.split(":", 1)[0], rule_chk,
+            ):
+                return self._store_failure(runner_id, native_block, "local", "config", "blocked", 0)
         now = time.time()
         if executor is not None and not has_model_flag:
             native_target = v1_driver.effective_slot_model(stack, executor[0], runner_id.split(":", 1)[0], "")
