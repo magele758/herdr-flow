@@ -1303,5 +1303,999 @@ class DeliveryEngineTests(unittest.TestCase):
         self.assertEqual(with_in.stdout.strip(), "hello-stdin")
 
 
+class _FakeMonotonicClock:
+    """Deterministic clock: time advances by sleep() and explicit command latency."""
+
+    def __init__(self, start: float = 1000.0) -> None:
+        self.start = float(start)
+        self.now = float(start)
+        self.sleeps: list[float] = []
+
+    def monotonic(self) -> float:
+        return self.now
+
+    def advance(self, secs: float) -> None:
+        delay = float(secs)
+        if delay < 0:
+            raise AssertionError(f"negative clock advance: {delay}")
+        self.now += delay
+
+    def sleep(self, secs: float) -> None:
+        delay = float(secs)
+        if delay < 0:
+            raise AssertionError(f"negative sleep: {delay}")
+        self.sleeps.append(delay)
+        self.now += delay
+        if len(self.sleeps) > 200:
+            raise AssertionError("fake clock sleep loop exceeded 200 iterations")
+
+
+def _write_ci_workflow(repo: Path, name: str = "ci.yml") -> None:
+    wf_dir = repo / ".github" / "workflows"
+    wf_dir.mkdir(parents=True, exist_ok=True)
+    (wf_dir / name).write_text("name: CI\n", encoding="utf-8")
+
+
+def _pr_view_payload(state: str, merge_state: str, checks: list, *, head_oid: str = "") -> dict:
+    payload = {
+        "state": state,
+        "mergeStateStatus": merge_state,
+        "statusCheckRollup": checks,
+    }
+    if head_oid:
+        payload["headRefOid"] = head_oid
+    return payload
+
+
+def _direct_merge_calls(calls: list[list[str]]) -> list[list[str]]:
+    return [argv for argv in calls if argv[:3] == ["gh", "pr", "merge"] and "--auto" not in argv]
+
+
+def _auto_merge_calls(calls: list[list[str]]) -> list[list[str]]:
+    return [argv for argv in calls if argv[:3] == ["gh", "pr", "merge"] and "--auto" in argv]
+
+
+def _match_head_commit(argv: list[str]) -> str:
+    if "--match-head-commit" not in argv:
+        return ""
+    idx = argv.index("--match-head-commit")
+    if idx + 1 >= len(argv):
+        return ""
+    return argv[idx + 1]
+
+
+class PrAutoMergeCiGraceTests(unittest.TestCase):
+    """CI registration grace, mergeStateStatus, and pending-check wait tests."""
+
+    _PR_URL = "https://github.com/acme/demo/pull/7"
+
+    def _run_wait(
+        self,
+        repo: Path,
+        views: list[dict],
+        *,
+        ci_timeout_secs: int,
+        merge_returncode: int = 0,
+        merge_stdout: str = "merged",
+        merge_stderr: str = "",
+        auto_returncode: int = 1,
+        auto_stdout: str = "",
+        auto_stderr: str = "auto-merge is not enabled",
+        wait_until_merged: bool = False,
+        ci_register_grace_secs: float | None = None,
+        has_ci_workflows: bool | None = None,
+        expected_ci_workflows: int | None = None,
+        view_latency_secs: float | list[float] = 0.0,
+        view_returncodes: list[int] | None = None,
+        view_timeouts: list[int | float | None] | None = None,
+        view_clocks: list[float] | None = None,
+    ) -> tuple[str, str, _FakeMonotonicClock, list[list[str]], int, list[int], list[float]]:
+        clock = _FakeMonotonicClock()
+        calls: list[list[str]] = []
+        view_n = {"n": 0}
+        merge_after_views: list[int] = []
+        merge_times: list[float] = []
+
+        def cmd(argv, *, cwd=None, timeout=None):
+            calls.append(list(argv))
+            if argv[:3] == ["gh", "pr", "merge"] and "--auto" in argv:
+                return SimpleNamespace(returncode=auto_returncode, stdout=auto_stdout, stderr=auto_stderr)
+            if argv[:3] == ["gh", "pr", "view"]:
+                idx = view_n["n"]
+                if view_timeouts is not None:
+                    view_timeouts.append(timeout)
+                if isinstance(view_latency_secs, (list, tuple)):
+                    if idx < len(view_latency_secs):
+                        latency = float(view_latency_secs[idx])
+                    elif view_latency_secs:
+                        latency = float(view_latency_secs[-1])
+                    else:
+                        latency = 0.0
+                else:
+                    latency = float(view_latency_secs)
+                if latency:
+                    clock.advance(latency)
+                if view_clocks is not None:
+                    view_clocks.append(clock.now)
+                rc = 0
+                if view_returncodes is not None:
+                    rc = int(view_returncodes[min(idx, len(view_returncodes) - 1)])
+                view_n["n"] += 1
+                if rc != 0:
+                    return SimpleNamespace(returncode=rc, stdout="", stderr="gh pr view timed out")
+                payload_idx = min(idx, len(views) - 1) if views else 0
+                payload = views[payload_idx] if views else {}
+                return SimpleNamespace(returncode=0, stdout=json.dumps(payload), stderr="")
+            if argv[:3] == ["gh", "pr", "merge"] and "--auto" not in argv:
+                merge_after_views.append(view_n["n"])
+                merge_times.append(clock.now)
+                return SimpleNamespace(
+                    returncode=merge_returncode,
+                    stdout=merge_stdout,
+                    stderr=merge_stderr,
+                )
+            return SimpleNamespace(returncode=1, stdout="", stderr=f"unexpected {argv}")
+
+        engine = delivery.DeliveryEngine(run_cmd=cmd)
+        wait_kwargs: dict = {"wait_until_merged": wait_until_merged}
+        if ci_register_grace_secs is not None:
+            wait_kwargs["ci_register_grace_secs"] = ci_register_grace_secs
+        if has_ci_workflows is not None:
+            wait_kwargs["has_ci_workflows"] = has_ci_workflows
+        if expected_ci_workflows is not None:
+            wait_kwargs["expected_ci_workflows"] = expected_ci_workflows
+        with mock.patch.object(delivery.time, "monotonic", new=clock.monotonic), mock.patch.object(
+            delivery.time, "sleep", new=clock.sleep
+        ):
+            outcome, detail = engine._run_pr_auto_merge_wait(
+                str(repo), self._PR_URL, ci_timeout_secs, **wait_kwargs,
+            )
+        return outcome, detail, clock, calls, view_n["n"], merge_after_views, merge_times
+
+    def test_workflow_repo_waits_for_late_ci_then_merges_on_green(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp) / "repo"
+            repo.mkdir()
+            _write_ci_workflow(repo, "ci.yml")
+            views = [
+                _pr_view_payload("OPEN", "CLEAN", []),
+                _pr_view_payload("OPEN", "CLEAN", [{"name": "ci", "status": "IN_PROGRESS", "conclusion": ""}]),
+                _pr_view_payload("OPEN", "CLEAN", [{"name": "ci", "status": "COMPLETED", "conclusion": "SUCCESS"}]),
+            ]
+            outcome, detail, clock, calls, view_count, merge_after_views, _merge_times = self._run_wait(
+                repo, views, ci_timeout_secs=120,
+            )
+            self.assertEqual(outcome, "merged", detail)
+            self.assertEqual(view_count, 3)
+            self.assertEqual(clock.sleeps, [delivery._CI_REGISTER_POLL_INTERVAL_SECS, delivery._CI_POLL_INTERVAL_SECS])
+            self.assertEqual(len(_direct_merge_calls(calls)), 1)
+            self.assertEqual(merge_after_views, [3])
+
+    def test_workflow_repo_late_ci_failure_never_merges(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp) / "repo"
+            repo.mkdir()
+            _write_ci_workflow(repo, "ci.yml")
+            views = [
+                _pr_view_payload("OPEN", "CLEAN", []),
+                _pr_view_payload(
+                    "OPEN",
+                    "UNSTABLE",
+                    [{"name": "python-tools", "status": "COMPLETED", "conclusion": "FAILURE"}],
+                ),
+            ]
+            outcome, detail, clock, calls, view_count, merge_after_views, _merge_times = self._run_wait(
+                repo, views, ci_timeout_secs=120,
+            )
+            self.assertEqual(outcome, "ci_failed", detail)
+            self.assertIn("python-tools", detail)
+            self.assertEqual(view_count, 2)
+            self.assertEqual(clock.sleeps, [delivery._CI_REGISTER_POLL_INTERVAL_SECS])
+            self.assertEqual(_direct_merge_calls(calls), [])
+            self.assertEqual(merge_after_views, [])
+
+    def test_path_filtered_workflow_merges_after_register_grace(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp) / "repo"
+            repo.mkdir()
+            _write_ci_workflow(repo, "optional.yml")
+            views = [_pr_view_payload("OPEN", "CLEAN", [])]
+            outcome, detail, clock, calls, view_count, merge_after_views, merge_times = self._run_wait(
+                repo, views, ci_timeout_secs=900,
+            )
+            grace = delivery._CI_REGISTER_GRACE_SECS
+            self.assertEqual(outcome, "merged", detail)
+            self.assertEqual(sum(clock.sleeps), grace)
+            self.assertNotEqual(sum(clock.sleeps), 900)
+            self.assertTrue(clock.sleeps)
+            self.assertTrue(all(delay == delivery._CI_REGISTER_POLL_INTERVAL_SECS for delay in clock.sleeps))
+            self.assertEqual(len(_direct_merge_calls(calls)), 1)
+            self.assertEqual(merge_times, [clock.start + grace])
+            self.assertGreater(view_count, 1)
+            self.assertEqual(merge_after_views, [view_count])
+            self.assertLess(clock.start + sum(clock.sleeps[:-1] or [0.0]), clock.start + grace)
+
+    def test_workflow_repo_times_out_when_ci_timeout_shorter_than_grace(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp) / "repo"
+            repo.mkdir()
+            _write_ci_workflow(repo, "ci.yml")
+            views = [_pr_view_payload("OPEN", "CLEAN", [])]
+            outcome, detail, clock, calls, _view_count, merge_after_views, _merge_times = self._run_wait(
+                repo, views, ci_timeout_secs=10,
+            )
+            self.assertEqual(outcome, "ci_timeout", detail)
+            self.assertEqual(_direct_merge_calls(calls), [])
+            self.assertEqual(merge_after_views, [])
+            self.assertLessEqual(sum(clock.sleeps), 10.0)
+            self.assertLess(sum(clock.sleeps), delivery._CI_REGISTER_GRACE_SECS)
+
+    def test_unknown_merge_state_blocks_premature_merge_without_workflows(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp) / "repo-a"
+            repo.mkdir()
+            views = [
+                _pr_view_payload("OPEN", "UNKNOWN", []),
+                _pr_view_payload("OPEN", "CLEAN", []),
+            ]
+            outcome, detail, clock, calls, view_count, merge_after_views, _merge_times = self._run_wait(
+                repo, views, ci_timeout_secs=120,
+            )
+            self.assertEqual(outcome, "merged", detail)
+            self.assertEqual(view_count, 2)
+            self.assertEqual(clock.sleeps, [delivery._CI_REGISTER_POLL_INTERVAL_SECS])
+            self.assertEqual(len(_direct_merge_calls(calls)), 1)
+            self.assertEqual(merge_after_views, [2])
+
+            repo_b = Path(tmp) / "repo-b"
+            repo_b.mkdir()
+            views_dirty = [
+                _pr_view_payload("OPEN", "UNKNOWN", []),
+                _pr_view_payload("OPEN", "DIRTY", []),
+            ]
+            outcome_b, detail_b, clock_b, calls_b, view_count_b, merge_after_views_b, _ = self._run_wait(
+                repo_b, views_dirty, ci_timeout_secs=120,
+            )
+            self.assertEqual(outcome_b, "merge_failed", detail_b)
+            self.assertIn("DIRTY", detail_b)
+            self.assertEqual(view_count_b, 2)
+            self.assertEqual(clock_b.sleeps, [delivery._CI_REGISTER_POLL_INTERVAL_SECS])
+            self.assertEqual(_direct_merge_calls(calls_b), [])
+            self.assertEqual(merge_after_views_b, [])
+
+    def test_blocked_merge_state_waits_during_grace_then_surfaces_github_error(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp) / "repo-a"
+            repo.mkdir()
+            views = [
+                _pr_view_payload("OPEN", "BLOCKED", []),
+                _pr_view_payload("OPEN", "BLOCKED", [{"name": "ci", "status": "IN_PROGRESS", "conclusion": ""}]),
+                _pr_view_payload("OPEN", "CLEAN", [{"name": "ci", "status": "COMPLETED", "conclusion": "SUCCESS"}]),
+            ]
+            outcome, detail, clock, calls, view_count, merge_after_views, _merge_times = self._run_wait(
+                repo, views, ci_timeout_secs=120,
+            )
+            self.assertEqual(outcome, "merged", detail)
+            self.assertEqual(view_count, 3)
+            self.assertEqual(clock.sleeps, [delivery._CI_REGISTER_POLL_INTERVAL_SECS, delivery._CI_POLL_INTERVAL_SECS])
+            self.assertEqual(len(_direct_merge_calls(calls)), 1)
+            self.assertEqual(merge_after_views, [3])
+
+            repo_b = Path(tmp) / "repo-b"
+            repo_b.mkdir()
+            views_blocked = [_pr_view_payload("OPEN", "BLOCKED", [])]
+            outcome_b, detail_b, clock_b, calls_b, _view_count_b, merge_after_views_b, merge_times_b = self._run_wait(
+                repo_b,
+                views_blocked,
+                ci_timeout_secs=120,
+            )
+            grace = delivery._CI_REGISTER_GRACE_SECS
+            self.assertEqual(outcome_b, "merge_failed", detail_b)
+            self.assertIn("BLOCKED", detail_b)
+            self.assertEqual(_direct_merge_calls(calls_b), [])
+            self.assertEqual(merge_after_views_b, [])
+            self.assertEqual(merge_times_b, [])
+            self.assertEqual(sum(clock_b.sleeps), grace)
+            self.assertLess(sum(clock_b.sleeps), 120.0)
+
+            repo_c = Path(tmp) / "repo-c"
+            repo_c.mkdir()
+            outcome_c, detail_c, clock_c, calls_c, view_count_c, merge_after_views_c, _ = self._run_wait(
+                repo_c,
+                views_blocked,
+                ci_timeout_secs=120,
+                ci_register_grace_secs=0,
+            )
+            self.assertEqual(outcome_c, "merge_failed", detail_c)
+            self.assertIn("BLOCKED", detail_c)
+            self.assertEqual(view_count_c, 1)
+            self.assertEqual(clock_c.sleeps, [])
+            self.assertEqual(_direct_merge_calls(calls_c), [])
+            self.assertEqual(merge_after_views_c, [])
+
+    def test_non_ci_repo_clean_empty_checks_merges_immediately(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp) / "repo"
+            repo.mkdir()
+            views = [_pr_view_payload("OPEN", "CLEAN", [])]
+            outcome, detail, clock, calls, view_count, merge_after_views, _merge_times = self._run_wait(
+                repo, views, ci_timeout_secs=120,
+            )
+            self.assertEqual(outcome, "merged", detail)
+            self.assertEqual(view_count, 1)
+            self.assertEqual(clock.sleeps, [])
+            self.assertEqual(len(_direct_merge_calls(calls)), 1)
+            self.assertEqual(merge_after_views, [1])
+
+    def test_completed_check_with_null_conclusion_is_treated_as_pending(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp) / "repo"
+            repo.mkdir()
+            _write_ci_workflow(repo, "ci.yml")
+            views = [
+                _pr_view_payload("OPEN", "CLEAN", [{"name": "ci", "status": "COMPLETED", "conclusion": None}]),
+                _pr_view_payload("OPEN", "CLEAN", [{"name": "ci", "status": "COMPLETED", "conclusion": "SUCCESS"}]),
+            ]
+            outcome, detail, clock, calls, view_count, merge_after_views, _merge_times = self._run_wait(
+                repo, views, ci_timeout_secs=120,
+            )
+            self.assertEqual(outcome, "merged", detail)
+            self.assertEqual(view_count, 2)
+            self.assertEqual(clock.sleeps, [delivery._CI_POLL_INTERVAL_SECS])
+            self.assertEqual(len(_direct_merge_calls(calls)), 1)
+            self.assertEqual(merge_after_views, [2])
+
+    def test_slow_pr_view_crossing_timeout_and_grace_returns_ci_timeout(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp) / "repo"
+            repo.mkdir()
+            _write_ci_workflow(repo, "ci.yml")
+            view_timeouts: list[int | float | None] = []
+            view_clocks: list[float] = []
+            views = [_pr_view_payload("OPEN", "CLEAN", [])]
+            outcome, detail, clock, calls, view_count, merge_after_views, _merge_times = self._run_wait(
+                repo,
+                views,
+                ci_timeout_secs=40,
+                ci_register_grace_secs=45,
+                view_latency_secs=[20.0, 21.0],
+                view_timeouts=view_timeouts,
+                view_clocks=view_clocks,
+            )
+            self.assertEqual(outcome, "ci_timeout", detail)
+            self.assertGreaterEqual(view_count, 2)
+            self.assertLessEqual(view_count, 3)
+            self.assertIn(46.0, [round(ts - clock.start, 1) for ts in view_clocks[1:3]])
+            self.assertEqual(_direct_merge_calls(calls), [])
+            self.assertEqual(merge_after_views, [])
+            self.assertTrue(view_timeouts)
+            self.assertEqual(view_timeouts[0], 30)
+            self.assertTrue(any(timeout is not None and float(timeout) < 30 for timeout in view_timeouts[1:]))
+
+            repo_timeout = Path(tmp) / "repo-timeout"
+            repo_timeout.mkdir()
+            _write_ci_workflow(repo_timeout, "ci.yml")
+            outcome_124, detail_124, clock_124, calls_124, view_count_124, merge_after_124, _ = self._run_wait(
+                repo_timeout,
+                views,
+                ci_timeout_secs=40,
+                view_latency_secs=40.0,
+                view_returncodes=[124],
+            )
+            self.assertEqual(outcome_124, "ci_timeout", detail_124)
+            self.assertNotEqual(outcome_124, "merge_failed")
+            self.assertEqual(view_count_124, 1)
+            self.assertGreaterEqual(clock_124.now, clock_124.start + 40.0)
+            self.assertEqual(clock_124.sleeps, [])
+            self.assertEqual(_direct_merge_calls(calls_124), [])
+            self.assertEqual(merge_after_124, [])
+
+    def test_workflow_repo_defers_auto_on_clean_and_arms_auto_on_blocked(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp) / "repo-clean"
+            repo.mkdir()
+            _write_ci_workflow(repo, "ci.yml")
+            head_oid = "abc123def456"
+            views = [
+                _pr_view_payload("OPEN", "CLEAN", [], head_oid=head_oid),
+                _pr_view_payload(
+                    "OPEN",
+                    "CLEAN",
+                    [{"name": "ci", "status": "IN_PROGRESS", "conclusion": ""}],
+                    head_oid=head_oid,
+                ),
+                _pr_view_payload(
+                    "OPEN",
+                    "CLEAN",
+                    [{"name": "ci", "status": "COMPLETED", "conclusion": "SUCCESS"}],
+                    head_oid=head_oid,
+                ),
+            ]
+            outcome, detail, clock, calls, view_count, merge_after_views, _merge_times = self._run_wait(
+                repo,
+                views,
+                ci_timeout_secs=120,
+                auto_returncode=0,
+                auto_stdout="auto-merge enabled",
+            )
+            self.assertEqual(outcome, "merged", detail)
+            self.assertEqual(view_count, 3)
+            self.assertEqual(_auto_merge_calls(calls), [])
+            self.assertEqual(clock.sleeps, [delivery._CI_REGISTER_POLL_INTERVAL_SECS, delivery._CI_POLL_INTERVAL_SECS])
+            direct = _direct_merge_calls(calls)
+            self.assertEqual(len(direct), 1)
+            self.assertEqual(_match_head_commit(direct[0]), head_oid)
+            self.assertEqual(merge_after_views, [3])
+
+            repo_blocked = Path(tmp) / "repo-blocked"
+            repo_blocked.mkdir()
+            _write_ci_workflow(repo_blocked, "ci.yml")
+            blocked_oid = "deadbeef1234"
+            blocked_views = [_pr_view_payload("OPEN", "BLOCKED", [], head_oid=blocked_oid)]
+            outcome_b, detail_b, clock_b, calls_b, view_count_b, merge_after_b, _ = self._run_wait(
+                repo_blocked,
+                blocked_views,
+                ci_timeout_secs=120,
+                auto_returncode=0,
+                auto_stdout="auto-merge enabled",
+                wait_until_merged=False,
+            )
+            self.assertEqual(outcome_b, "auto_merge_enabled", detail_b)
+            self.assertEqual(view_count_b, 1)
+            self.assertEqual(clock_b.sleeps, [])
+            auto_calls = _auto_merge_calls(calls_b)
+            self.assertEqual(len(auto_calls), 1)
+            self.assertEqual(_match_head_commit(auto_calls[0]), blocked_oid)
+            view_idx = next(i for i, argv in enumerate(calls_b) if argv[:3] == ["gh", "pr", "view"])
+            auto_idx = next(i for i, argv in enumerate(calls_b) if argv[:3] == ["gh", "pr", "merge"] and "--auto" in argv)
+            self.assertGreater(auto_idx, view_idx)
+            self.assertEqual(_direct_merge_calls(calls_b), [])
+            self.assertEqual(merge_after_b, [])
+
+            wait_views = [
+                _pr_view_payload("OPEN", "BLOCKED", [], head_oid=blocked_oid),
+                _pr_view_payload("MERGED", "CLEAN", [], head_oid=blocked_oid),
+            ]
+            outcome_w, detail_w, clock_w, calls_w, view_count_w, merge_after_w, _ = self._run_wait(
+                repo_blocked,
+                wait_views,
+                ci_timeout_secs=120,
+                auto_returncode=0,
+                auto_stdout="auto-merge enabled",
+                wait_until_merged=True,
+            )
+            self.assertEqual(outcome_w, "merged", detail_w)
+            self.assertGreaterEqual(view_count_w, 2)
+            auto_wait = _auto_merge_calls(calls_w)
+            self.assertEqual(len(auto_wait), 1)
+            self.assertEqual(_match_head_commit(auto_wait[0]), blocked_oid)
+            view_idx_w = next(i for i, argv in enumerate(calls_w) if argv[:3] == ["gh", "pr", "view"])
+            auto_idx_w = next(
+                i for i, argv in enumerate(calls_w) if argv[:3] == ["gh", "pr", "merge"] and "--auto" in argv
+            )
+            self.assertGreater(auto_idx_w, view_idx_w)
+            self.assertEqual(_direct_merge_calls(calls_w), [])
+            self.assertEqual(merge_after_w, [])
+            self.assertTrue(clock_w.sleeps)
+
+    def test_multi_workflow_registration_grace_and_match_head_commit(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp) / "repo"
+            repo.mkdir()
+            _write_ci_workflow(repo, "ci.yml")
+            _write_ci_workflow(repo, "lint.yml")
+            head_oid = "cafebabef00d"
+            lint_ok = {"name": "lint", "status": "COMPLETED", "conclusion": "SUCCESS"}
+            views = [
+                _pr_view_payload("OPEN", "CLEAN", [], head_oid=head_oid),
+                _pr_view_payload("OPEN", "CLEAN", [lint_ok], head_oid=head_oid),
+                _pr_view_payload(
+                    "OPEN",
+                    "CLEAN",
+                    [lint_ok, {"name": "ci", "status": "IN_PROGRESS", "conclusion": ""}],
+                    head_oid=head_oid,
+                ),
+                _pr_view_payload(
+                    "OPEN",
+                    "CLEAN",
+                    [lint_ok, {"name": "ci", "status": "COMPLETED", "conclusion": "SUCCESS"}],
+                    head_oid=head_oid,
+                ),
+            ]
+            outcome, detail, clock, calls, view_count, merge_after_views, merge_times = self._run_wait(
+                repo, views, ci_timeout_secs=120,
+            )
+            self.assertEqual(outcome, "merged", detail)
+            self.assertEqual(view_count, 4)
+            self.assertEqual(merge_after_views, [4])
+            self.assertEqual(len(merge_times), 1)
+            self.assertGreater(merge_times[0], clock.start + delivery._CI_REGISTER_POLL_INTERVAL_SECS)
+            self.assertNotEqual(merge_times[0], clock.start + delivery._CI_REGISTER_POLL_INTERVAL_SECS)
+            direct = _direct_merge_calls(calls)
+            self.assertEqual(len(direct), 1)
+            self.assertEqual(_match_head_commit(direct[0]), head_oid)
+
+            repo_filtered = Path(tmp) / "repo-filtered"
+            repo_filtered.mkdir()
+            _write_ci_workflow(repo_filtered, "ci.yml")
+            _write_ci_workflow(repo_filtered, "lint.yml")
+            filtered_views = [
+                _pr_view_payload("OPEN", "CLEAN", [], head_oid=head_oid),
+                _pr_view_payload("OPEN", "CLEAN", [lint_ok], head_oid=head_oid),
+            ]
+            outcome_f, detail_f, clock_f, calls_f, view_count_f, merge_after_f, merge_times_f = self._run_wait(
+                repo_filtered, filtered_views, ci_timeout_secs=120,
+            )
+            grace = delivery._CI_REGISTER_GRACE_SECS
+            self.assertEqual(outcome_f, "merged", detail_f)
+            self.assertGreater(view_count_f, 2)
+            self.assertEqual(merge_times_f, [clock_f.start + grace])
+            self.assertEqual(sum(clock_f.sleeps), grace)
+            self.assertEqual(merge_after_f, [view_count_f])
+            direct_f = _direct_merge_calls(calls_f)
+            self.assertEqual(len(direct_f), 1)
+            self.assertEqual(_match_head_commit(direct_f[0]), head_oid)
+
+    def test_dirty_or_conflicting_fails_fast_while_check_pending(self) -> None:
+        pending_check = [{"name": "ci", "status": "IN_PROGRESS", "conclusion": ""}]
+        for merge_state in ("DIRTY", "CONFLICTING"):
+            for auto_enabled, wait_until_merged in ((False, False), (True, True)):
+                with self.subTest(
+                    merge_state=merge_state,
+                    auto_enabled=auto_enabled,
+                    wait_until_merged=wait_until_merged,
+                ):
+                    with tempfile.TemporaryDirectory() as tmp:
+                        repo = Path(tmp) / "repo"
+                        repo.mkdir()
+                        if not auto_enabled:
+                            _write_ci_workflow(repo, "ci.yml")
+                        views = [_pr_view_payload("OPEN", merge_state, pending_check)]
+                        outcome, detail, clock, calls, view_count, merge_after_views, _ = self._run_wait(
+                            repo,
+                            views,
+                            ci_timeout_secs=120,
+                            auto_returncode=0 if auto_enabled else 1,
+                            auto_stdout="auto-merge enabled" if auto_enabled else "",
+                            wait_until_merged=wait_until_merged,
+                        )
+                        self.assertEqual(outcome, "merge_failed", detail)
+                        self.assertIn(merge_state, detail)
+                        self.assertEqual(view_count, 1)
+                        self.assertEqual(clock.sleeps, [])
+                        self.assertEqual(_direct_merge_calls(calls), [])
+                        self.assertEqual(merge_after_views, [])
+                        if auto_enabled:
+                            self.assertEqual(len(_auto_merge_calls(calls)), 1)
+                        else:
+                            self.assertEqual(_auto_merge_calls(calls), [])
+
+    def test_deliver_run_detects_workflows_in_work_dir_when_repo_path_has_none(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            home = Path(tmp) / "home"
+            repo = Path(tmp) / "repo"
+            work = Path(tmp) / "work"
+            _init_git_repo(repo, branch="main")
+            _git(repo, "remote", "add", "origin", "https://github.com/acme/demo.git")
+            _git(repo, "worktree", "add", "-b", "hf-ci-work", str(work))
+            _write_ci_workflow(work, "ci.yml")
+            _git(work, "add", ".github/workflows/ci.yml")
+            _git(work, "commit", "-m", "ci: add workflow")
+            head_sha = _git(work, "rev-parse", "HEAD")
+            self.assertFalse((repo / ".github" / "workflows").exists())
+            self.assertTrue((work / ".github" / "workflows" / "ci.yml").is_file())
+
+            clock = _FakeMonotonicClock()
+            calls: list[list[str]] = []
+            view_n = {"n": 0}
+            merge_after_views: list[int] = []
+
+            def cmd(argv, *, cwd=None, timeout=None):
+                calls.append(list(argv))
+                if argv[0] == "git":
+                    if argv[1] == "push":
+                        return SimpleNamespace(returncode=0, stdout="", stderr="")
+                    return subprocess.run(argv, cwd=cwd, capture_output=True, text=True, check=False)
+                if argv[:3] == ["gh", "pr", "list"]:
+                    return SimpleNamespace(returncode=0, stdout="[]", stderr="")
+                if argv[:3] == ["gh", "pr", "create"]:
+                    return SimpleNamespace(
+                        returncode=0,
+                        stdout="https://github.com/acme/demo/pull/77\n",
+                        stderr="",
+                    )
+                if argv[:3] == ["gh", "pr", "merge"] and "--auto" in argv:
+                    return SimpleNamespace(returncode=0, stdout="auto-merge enabled", stderr="")
+                if argv[:3] == ["gh", "pr", "view"]:
+                    view_n["n"] += 1
+                    if view_n["n"] == 1:
+                        payload = _pr_view_payload("OPEN", "CLEAN", [], head_oid=head_sha)
+                    else:
+                        payload = _pr_view_payload(
+                            "OPEN",
+                            "CLEAN",
+                            [{"name": "ci", "status": "COMPLETED", "conclusion": "SUCCESS"}],
+                            head_oid=head_sha,
+                        )
+                    return SimpleNamespace(returncode=0, stdout=json.dumps(payload), stderr="")
+                if argv[:3] == ["gh", "pr", "merge"] and "--auto" not in argv:
+                    merge_after_views.append(view_n["n"])
+                    return SimpleNamespace(returncode=0, stdout="merged", stderr="")
+                return SimpleNamespace(returncode=1, stdout="", stderr=f"unexpected {argv}")
+
+            spec = _make_spec(
+                repo,
+                delivery=DeliveryPolicy.from_dict({
+                    "autonomy": "judge",
+                    "target": "pr_auto_merge",
+                    "ci_timeout_secs": 120,
+                }),
+            )
+            with mock.patch.dict(os.environ, {"HFLOW_HOME": str(home)}), mock.patch.object(
+                delivery.time, "monotonic", new=clock.monotonic
+            ), mock.patch.object(delivery.time, "sleep", new=clock.sleep):
+                res = delivery.deliver_run(
+                    spec,
+                    repo_path=str(repo),
+                    work_dir=str(work),
+                    work_branch="hf-ci-work",
+                    target_branch="main",
+                    run_cmd=cmd,
+                    available_runners=["claude"],
+                    invoke_judge_fn=lambda *_: _ship_json(),
+                )
+            self.assertTrue(res.ok, res.summary)
+            self.assertEqual(res.status, "delivered")
+            self.assertEqual(view_n["n"], 2)
+            self.assertEqual(clock.sleeps, [delivery._CI_REGISTER_POLL_INTERVAL_SECS])
+            self.assertEqual(_auto_merge_calls(calls), [])
+            direct = _direct_merge_calls(calls)
+            self.assertEqual(len(direct), 1)
+            self.assertEqual(_match_head_commit(direct[0]), head_sha)
+            self.assertEqual(merge_after_views, [2])
+
+    def test_deadline_reached_blocks_merge_even_with_passing_checks(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp) / "repo"
+            repo.mkdir()
+            _write_ci_workflow(repo, "ci.yml")
+            views = [
+                _pr_view_payload(
+                    "OPEN",
+                    "CLEAN",
+                    [{"name": "ci", "status": "COMPLETED", "conclusion": "SUCCESS"}],
+                    head_oid="abc123",
+                ),
+            ]
+            outcome, detail, _clock, calls, view_count, merge_after_views, _ = self._run_wait(
+                repo,
+                views,
+                ci_timeout_secs=30,
+                view_latency_secs=[31.0],
+            )
+            self.assertEqual(outcome, "ci_timeout", detail)
+            self.assertEqual(view_count, 1)
+            self.assertEqual(_direct_merge_calls(calls), [])
+            self.assertEqual(merge_after_views, [])
+
+    def test_uninitialized_check_entry_is_treated_as_pending(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp) / "repo"
+            repo.mkdir()
+            _write_ci_workflow(repo, "ci.yml")
+            views = [
+                _pr_view_payload("OPEN", "CLEAN", [{"name": "ci"}]),
+                _pr_view_payload("OPEN", "CLEAN", [{"name": "ci", "status": "COMPLETED", "conclusion": "SUCCESS"}]),
+            ]
+            outcome, detail, clock, calls, view_count, merge_after_views, _ = self._run_wait(
+                repo, views, ci_timeout_secs=120,
+            )
+            self.assertEqual(outcome, "merged", detail)
+            self.assertEqual(view_count, 2)
+            self.assertEqual(clock.sleeps, [delivery._CI_POLL_INTERVAL_SECS])
+            self.assertEqual(len(_direct_merge_calls(calls)), 1)
+            self.assertEqual(merge_after_views, [2])
+
+    def test_multi_job_single_workflow_waits_for_second_workflow_source(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp) / "repo"
+            repo.mkdir()
+            _write_ci_workflow(repo, "ci.yml")
+            _write_ci_workflow(repo, "lint.yml")
+            head_oid = "feedface1234"
+            views = [
+                _pr_view_payload(
+                    "OPEN",
+                    "CLEAN",
+                    [
+                        {"name": "lint-py", "workflowName": "Lint", "status": "COMPLETED", "conclusion": "SUCCESS"},
+                        {"name": "lint-js", "workflowName": "Lint", "status": "COMPLETED", "conclusion": "SUCCESS"},
+                    ],
+                    head_oid=head_oid,
+                ),
+                _pr_view_payload(
+                    "OPEN",
+                    "CLEAN",
+                    [
+                        {"name": "lint-py", "workflowName": "Lint", "status": "COMPLETED", "conclusion": "SUCCESS"},
+                        {"name": "lint-js", "workflowName": "Lint", "status": "COMPLETED", "conclusion": "SUCCESS"},
+                        {"name": "unit", "workflowName": "CI", "status": "IN_PROGRESS", "conclusion": ""},
+                    ],
+                    head_oid=head_oid,
+                ),
+                _pr_view_payload(
+                    "OPEN",
+                    "CLEAN",
+                    [
+                        {"name": "lint-py", "workflowName": "Lint", "status": "COMPLETED", "conclusion": "SUCCESS"},
+                        {"name": "lint-js", "workflowName": "Lint", "status": "COMPLETED", "conclusion": "SUCCESS"},
+                        {"name": "unit", "workflowName": "CI", "status": "COMPLETED", "conclusion": "SUCCESS"},
+                    ],
+                    head_oid=head_oid,
+                ),
+            ]
+            outcome, detail, clock, calls, view_count, merge_after_views, _ = self._run_wait(
+                repo, views, ci_timeout_secs=120,
+            )
+            self.assertEqual(outcome, "merged", detail)
+            self.assertEqual(view_count, 3)
+            self.assertEqual(clock.sleeps, [delivery._CI_REGISTER_POLL_INTERVAL_SECS, delivery._CI_POLL_INTERVAL_SECS])
+            direct = _direct_merge_calls(calls)
+            self.assertEqual(len(direct), 1)
+            self.assertEqual(_match_head_commit(direct[0]), head_oid)
+            self.assertEqual(merge_after_views, [3])
+
+    def test_expected_head_sha_waits_for_sync_and_rejects_persistent_mismatch(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp) / "repo"
+            repo.mkdir()
+            _write_ci_workflow(repo, "ci.yml")
+            expected_sha = "1111222233334444"
+            stale_sha = "9999888877776666"
+
+            # Subcase A: stale headRefOid with stale failure ignored until head syncs
+            clock = _FakeMonotonicClock()
+            calls: list[list[str]] = []
+            view_n = {"n": 0}
+            views = [
+                _pr_view_payload(
+                    "OPEN",
+                    "UNSTABLE",
+                    [{"name": "ci", "status": "COMPLETED", "conclusion": "FAILURE"}],
+                    head_oid=stale_sha,
+                ),
+                _pr_view_payload(
+                    "OPEN",
+                    "CLEAN",
+                    [{"name": "ci", "status": "COMPLETED", "conclusion": "SUCCESS"}],
+                    head_oid=expected_sha,
+                ),
+            ]
+
+            def cmd(argv, *, cwd=None, timeout=None):
+                calls.append(list(argv))
+                if argv[:3] == ["gh", "pr", "view"]:
+                    idx = min(view_n["n"], len(views) - 1)
+                    view_n["n"] += 1
+                    return SimpleNamespace(returncode=0, stdout=json.dumps(views[idx]), stderr="")
+                if argv[:3] == ["gh", "pr", "merge"] and "--auto" not in argv:
+                    return SimpleNamespace(returncode=0, stdout="merged", stderr="")
+                return SimpleNamespace(returncode=1, stdout="", stderr=f"unexpected {argv}")
+
+            engine = delivery.DeliveryEngine(run_cmd=cmd)
+            with mock.patch.object(delivery.time, "monotonic", new=clock.monotonic), mock.patch.object(
+                delivery.time, "sleep", new=clock.sleep
+            ):
+                outcome, detail = engine._run_pr_auto_merge_wait(
+                    str(repo), self._PR_URL, 120, expected_head_sha=expected_sha,
+                )
+            self.assertEqual(outcome, "merged", detail)
+            self.assertEqual(view_n["n"], 2)
+            self.assertEqual(clock.sleeps, [delivery._CI_REGISTER_POLL_INTERVAL_SECS])
+            direct = _direct_merge_calls(calls)
+            self.assertEqual(len(direct), 1)
+            self.assertEqual(_match_head_commit(direct[0]), expected_sha)
+
+            # Subcase B: persistent head mismatch past grace returns merge_failed with no merge call
+            clock_b = _FakeMonotonicClock()
+            calls_b: list[list[str]] = []
+
+            def cmd_mismatch(argv, *, cwd=None, timeout=None):
+                calls_b.append(list(argv))
+                if argv[:3] == ["gh", "pr", "view"]:
+                    payload = _pr_view_payload(
+                        "OPEN",
+                        "CLEAN",
+                        [{"name": "ci", "status": "COMPLETED", "conclusion": "SUCCESS"}],
+                        head_oid=stale_sha,
+                    )
+                    return SimpleNamespace(returncode=0, stdout=json.dumps(payload), stderr="")
+                return SimpleNamespace(returncode=1, stdout="", stderr=f"unexpected {argv}")
+
+            engine_b = delivery.DeliveryEngine(run_cmd=cmd_mismatch)
+            with mock.patch.object(delivery.time, "monotonic", new=clock_b.monotonic), mock.patch.object(
+                delivery.time, "sleep", new=clock_b.sleep
+            ):
+                outcome_b, detail_b = engine_b._run_pr_auto_merge_wait(
+                    str(repo), self._PR_URL, 120, expected_head_sha=expected_sha,
+                )
+            self.assertEqual(outcome_b, "merge_failed", detail_b)
+            self.assertIn("does not match", detail_b)
+            self.assertEqual(_direct_merge_calls(calls_b), [])
+            self.assertEqual(sum(clock_b.sleeps), delivery._CI_REGISTER_GRACE_SECS)
+
+    def test_null_rollup_entry_prevents_premature_merge(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp) / "repo"
+            repo.mkdir()
+            _write_ci_workflow(repo, "ci.yml")
+            views = [
+                _pr_view_payload(
+                    "OPEN",
+                    "CLEAN",
+                    [{"name": "ci", "status": "COMPLETED", "conclusion": "SUCCESS"}, None],
+                ),
+                _pr_view_payload(
+                    "OPEN",
+                    "CLEAN",
+                    [{"name": "ci", "status": "COMPLETED", "conclusion": "SUCCESS"}],
+                ),
+            ]
+            outcome, detail, clock, calls, view_count, merge_after_views, _ = self._run_wait(
+                repo, views, ci_timeout_secs=120,
+            )
+            self.assertEqual(outcome, "merged", detail)
+            self.assertEqual(view_count, 2)
+            self.assertEqual(clock.sleeps, [delivery._CI_POLL_INTERVAL_SECS])
+            self.assertEqual(len(_direct_merge_calls(calls)), 1)
+            self.assertEqual(merge_after_views, [2])
+
+    def test_same_actions_run_url_without_workflow_name_counts_as_one_workflow(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp) / "repo"
+            repo.mkdir()
+            _write_ci_workflow(repo, "ci.yml")
+            _write_ci_workflow(repo, "lint.yml")
+            views = [
+                _pr_view_payload(
+                    "OPEN",
+                    "CLEAN",
+                    [
+                        {
+                            "name": "lint-py",
+                            "workflowName": "Lint",
+                            "status": "COMPLETED",
+                            "conclusion": "SUCCESS",
+                            "detailsUrl": "https://github.com/acme/demo/actions/runs/999001/job/11",
+                        },
+                        {
+                            "name": "lint-js",
+                            "status": "COMPLETED",
+                            "conclusion": "SUCCESS",
+                            "detailsUrl": "https://github.com/acme/demo/actions/runs/999001/job/12",
+                        },
+                    ],
+                ),
+                _pr_view_payload(
+                    "OPEN",
+                    "CLEAN",
+                    [
+                        {
+                            "name": "lint-py",
+                            "workflowName": "Lint",
+                            "status": "COMPLETED",
+                            "conclusion": "SUCCESS",
+                            "detailsUrl": "https://github.com/acme/demo/actions/runs/999001/job/11",
+                        },
+                        {
+                            "name": "lint-js",
+                            "status": "COMPLETED",
+                            "conclusion": "SUCCESS",
+                            "detailsUrl": "https://github.com/acme/demo/actions/runs/999001/job/12",
+                        },
+                        {
+                            "name": "unit",
+                            "status": "COMPLETED",
+                            "conclusion": "SUCCESS",
+                            "detailsUrl": "https://github.com/acme/demo/actions/runs/999002/job/21",
+                        },
+                    ],
+                ),
+            ]
+            outcome, detail, clock, calls, view_count, merge_after_views, _ = self._run_wait(
+                repo, views, ci_timeout_secs=120,
+            )
+            self.assertEqual(outcome, "merged", detail)
+            self.assertEqual(view_count, 2)
+            self.assertEqual(clock.sleeps, [delivery._CI_REGISTER_POLL_INTERVAL_SECS])
+            self.assertEqual(len(_direct_merge_calls(calls)), 1)
+            self.assertEqual(merge_after_views, [2])
+
+    def test_unstable_empty_rollup_fails_fast_even_when_auto_enabled_wait_until_merged(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp) / "repo"
+            repo.mkdir()
+            _write_ci_workflow(repo, "ci.yml")
+            views = [
+                _pr_view_payload("OPEN", "BLOCKED", []),
+                _pr_view_payload("OPEN", "UNSTABLE", []),
+            ]
+            outcome, detail, clock, calls, _view_count, merge_after_views, _ = self._run_wait(
+                repo,
+                views,
+                ci_timeout_secs=120,
+                auto_returncode=0,
+                auto_stdout="auto-merge enabled",
+                wait_until_merged=True,
+            )
+            self.assertEqual(outcome, "ci_failed", detail)
+            self.assertIn("UNSTABLE", detail)
+            self.assertEqual(len(_auto_merge_calls(calls)), 1)
+            self.assertEqual(_direct_merge_calls(calls), [])
+            self.assertEqual(merge_after_views, [])
+            self.assertEqual(sum(clock.sleeps), delivery._CI_REGISTER_GRACE_SECS)
+
+    def test_non_ci_auto_pins_expected_head_sha_and_bounds_view_timeout_after_auto(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp) / "repo"
+            repo.mkdir()
+            expected_sha = "abcdef1234567890"
+            clock = _FakeMonotonicClock()
+            calls: list[list[str]] = []
+            seen_view_timeouts: list[int | float | None] = []
+
+            def cmd(argv, *, cwd=None, timeout=None):
+                calls.append(list(argv))
+                if argv[:3] == ["gh", "pr", "merge"] and "--auto" in argv:
+                    clock.now += 29.5
+                    return SimpleNamespace(returncode=1, stdout="", stderr="auto-merge disabled")
+                if argv[:3] == ["gh", "pr", "view"]:
+                    seen_view_timeouts.append(timeout)
+                    payload = _pr_view_payload("OPEN", "CLEAN", [], head_oid="")
+                    return SimpleNamespace(returncode=0, stdout=json.dumps(payload), stderr="")
+                if argv[:3] == ["gh", "pr", "merge"] and "--auto" not in argv:
+                    return SimpleNamespace(returncode=0, stdout="merged", stderr="")
+                return SimpleNamespace(returncode=1, stdout="", stderr=f"unexpected {argv}")
+
+            engine = delivery.DeliveryEngine(run_cmd=cmd)
+            with mock.patch.object(delivery.time, "monotonic", new=clock.monotonic), mock.patch.object(
+                delivery.time, "sleep", new=clock.sleep
+            ):
+                outcome, detail = engine._run_pr_auto_merge_wait(
+                    str(repo), self._PR_URL, 30, expected_head_sha=expected_sha,
+                )
+            self.assertEqual(outcome, "merged", detail)
+            auto_calls = _auto_merge_calls(calls)
+            self.assertEqual(len(auto_calls), 1)
+            self.assertEqual(_match_head_commit(auto_calls[0]), expected_sha)
+            self.assertEqual(seen_view_timeouts, [0.5])
+            direct_calls = _direct_merge_calls(calls)
+            self.assertEqual(len(direct_calls), 1)
+            self.assertEqual(_match_head_commit(direct_calls[0]), expected_sha)
+
+    def test_merged_with_wrong_head_sha_returns_merge_failed(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp) / "repo"
+            repo.mkdir()
+            _write_ci_workflow(repo, "ci.yml")
+            clock = _FakeMonotonicClock()
+
+            def cmd(argv, *, cwd=None, timeout=None):
+                if argv[:3] == ["gh", "pr", "view"]:
+                    payload = _pr_view_payload("MERGED", "CLEAN", [], head_oid="9999888877776666")
+                    return SimpleNamespace(returncode=0, stdout=json.dumps(payload), stderr="")
+                return SimpleNamespace(returncode=1, stdout="", stderr=f"unexpected {argv}")
+
+            engine = delivery.DeliveryEngine(run_cmd=cmd)
+            with mock.patch.object(delivery.time, "monotonic", new=clock.monotonic), mock.patch.object(
+                delivery.time, "sleep", new=clock.sleep
+            ):
+                outcome, detail = engine._run_pr_auto_merge_wait(
+                    str(repo), self._PR_URL, 120, expected_head_sha="1111222233334444",
+                )
+            self.assertEqual(outcome, "merge_failed", detail)
+            self.assertIn("expected", detail)
+
+
 if __name__ == "__main__":
     unittest.main()
