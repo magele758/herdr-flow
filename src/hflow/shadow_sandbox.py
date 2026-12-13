@@ -460,6 +460,31 @@ def _resolved_path(path: Path) -> Path:
         return Path(path).expanduser()
 
 
+def _path_is_same_or_inside(target: Path, protected: Path) -> bool:
+    """Return True if ``target`` equals or lies beneath ``protected`` (case-insensitive safe on macOS)."""
+    if target == protected:
+        return True
+    try:
+        target.relative_to(protected)
+        return True
+    except ValueError:
+        pass
+    if protected.exists():
+        for cand in (target, *target.parents):
+            if cand.exists():
+                try:
+                    if os.path.samefile(cand, protected):
+                        return True
+                except OSError:
+                    pass
+    if sys.platform == "darwin":
+        t_parts = tuple(part.lower() for part in target.parts)
+        p_parts = tuple(part.lower() for part in protected.parts)
+        if p_parts and len(t_parts) >= len(p_parts) and t_parts[:len(p_parts)] == p_parts:
+            return True
+    return False
+
+
 def path_inside_protected_cli_home(
     path: Path,
     *,
@@ -475,15 +500,7 @@ def path_inside_protected_cli_home(
         raw_val = str(src_env.get(var) or "").strip()
         if raw_val:
             protected_roots.append(_resolved_path(Path(raw_val)))
-    for protected in protected_roots:
-        if target == protected:
-            return True
-        try:
-            target.relative_to(protected)
-            return True
-        except ValueError:
-            continue
-    return False
+    return any(_path_is_same_or_inside(target, protected) for protected in protected_roots)
 
 
 def _resolved_hflow_home(
@@ -535,11 +552,8 @@ def build_sandbox_exec_profile(
         ext_str = str(ext_path)
         if ext_str in denied_paths:
             continue
-        try:
-            ext_path.relative_to(root)
+        if _path_is_same_or_inside(ext_path, root):
             continue
-        except ValueError:
-            pass
         denied_paths.add(ext_str)
         lines.append(f'(deny file-write* (subpath "{_sbpl_quote(ext_str)}"))')
         lines.append(f'(deny file-write* (literal "{_sbpl_quote(ext_str)}"))')

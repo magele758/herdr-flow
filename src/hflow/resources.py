@@ -1574,6 +1574,8 @@ class ResourceManager:
         )
         if profile.id != "mock" and executor is not None:
             if explicit_profile_model:
+                if disabled_explicit := v1_driver.runner_model_block_reason(stack, executor[0], explicit_profile_model):
+                    raise ValueError(disabled_explicit)
                 for hk in check_hosts:
                     for mkey in v1_driver.model_backoff_keys(stack, executor[0], explicit_profile_model):
                         try:

@@ -2999,6 +2999,131 @@ class HerdrAppModProbeTests(unittest.TestCase):
                 )
                 self.assertFalse(bad_hflow.exists())
 
+    def test_audit_vrd_e7ad_four_regressions(self) -> None:
+        from hflow import model_stack, shadow_sandbox
+
+        with TemporaryDirectory() as tmp, _isolated_cli_home() as fake_home:
+            root = Path(tmp)
+            hflow_home = root / "hflow-home"
+            hflow_home.mkdir()
+
+            # 1) Claude v3 launch must NOT re-select `opus` from catalog when its bound target is disabled/excluded.
+            (fake_home / ".claude" / "settings.json").write_text(
+                json.dumps({"model": "opus", "env": {"ANTHROPIC_DEFAULT_OPUS_MODEL": "proxy/claude-opus-4-6"}}),
+                encoding="utf-8",
+            )
+            with mock.patch.dict(os.environ, {"HFLOW_HOME": str(hflow_home), "ANTHROPIC_MODEL": ""}, clear=False):
+                disc_models, disc_default = model_stack.discover_claude_config(include_history=False)
+                disc_cat = model_stack.CatalogSnapshot(
+                    clis={
+                        "claude": model_stack.CliCatalogEntry(
+                            binary="claude", ok=True, default_model=disc_default, models=disc_models,
+                        )
+                    }
+                )
+                model_stack.save_catalog(disc_cat)
+                for cfg_payload in (
+                    {"executors": {"claude": {"disabled_models": ["proxy/claude-opus-4-6"]}}},
+                    {"model_stack": {"global_exclude_patterns": ["proxy/claude-opus-*"]}},
+                ):
+                    (hflow_home / "config.json").write_text(json.dumps(cfg_payload), encoding="utf-8")
+                    res = model_stack.ModelStack().resolve_slot("claude", refresh=False)
+                    self.assertNotEqual(res.model_id.lower(), "opus")
+                    self.assertNotEqual(res.source, "native")
+                    l_v3 = Ledger(db_path=root / "claude-v3-dis.db")
+                    rm_v3 = resources.ResourceManager(l_v3)
+                    try:
+                        cmd = rm_v3.build_headless_cmd("claude", "go")
+                    except ValueError:
+                        cmd = []
+                    self.assertNotIn("opus", cmd)
+
+            # 2) Claude native default `opus[200k]` bound to `proxy/opus-x[1m]` checks effective `proxy/opus-x[200k]`.
+            (fake_home / ".claude" / "settings.json").write_text(
+                json.dumps({"model": "opus[200k]", "env": {"ANTHROPIC_DEFAULT_OPUS_MODEL": "proxy/opus-x[1m]"}}),
+                encoding="utf-8",
+            )
+            (hflow_home / "config.json").write_text(
+                json.dumps({"executors": {"claude": {"disabled_models": ["proxy/opus-x[200k]"]}}}),
+                encoding="utf-8",
+            )
+            l_ctx = Ledger(db_path=root / "claude-ctx-dis.db")
+            with mock.patch.dict(os.environ, {"HFLOW_HOME": str(hflow_home), "ANTHROPIC_MODEL": ""}, clear=False):
+                model_stack.save_catalog(model_stack.CatalogSnapshot(clis={}))
+                with self.assertRaises(ValueError):
+                    v1_driver._interactive_runner_command("claude", "go", hflow_home, str(hflow_home), ledger_db=l_ctx.db_path)
+                with self.assertRaises(ValueError):
+                    resources.ResourceManager(l_ctx).build_headless_cmd("claude", "go")
+            (fake_home / ".claude" / "settings.json").write_text("{}", encoding="utf-8")
+
+            # 3) Unified Cursor `HFLOW_CURSOR_UNIFIED_MODELS_JSON` override on a `policy=canary` slot
+            #    must record `policy="pin"` (NOT `"canary"`) and not treat slot as active canary.
+            cursor_cat = model_stack.CatalogSnapshot(
+                clis={
+                    "cursor-agent": model_stack.CliCatalogEntry(
+                        binary="cursor-agent",
+                        ok=True,
+                        unified=True,
+                        models=[
+                            model_stack.DiscoveredModel(
+                                cli="cursor-agent", model_id="claude-sonnet-4-5", family="claude", subfamily="sonnet", source="cursor-agent",
+                            ),
+                            model_stack.DiscoveredModel(
+                                cli="cursor-agent", model_id="claude-sonnet-4-6", family="claude", subfamily="sonnet", source="cursor-agent",
+                            ),
+                        ],
+                    )
+                }
+            )
+            (hflow_home / "config.json").write_text(json.dumps({
+                "model_stack": {
+                    "slots": {
+                        "cursor-sonnet": {
+                            "policy": "canary",
+                            "canary_model": "claude-sonnet-4-6",
+                            "previous_stable": "claude-sonnet-4-5",
+                            "canary_ratio": 1.0,
+                        }
+                    }
+                }
+            }), encoding="utf-8")
+            l_env_cur = Ledger(db_path=root / "cursor-env-ovr.db")
+            with mock.patch.dict(
+                os.environ,
+                {
+                    "HFLOW_HOME": str(hflow_home),
+                    "HFLOW_CURSOR_UNIFIED_MODELS_JSON": json.dumps({"cursor-sonnet": "claude-sonnet-4-5"}),
+                },
+                clear=False,
+            ):
+                model_stack.save_catalog(cursor_cat)
+                rm_env_cur = resources.ResourceManager(l_env_cur, unified_cursor_override=True)
+                env_telem: dict[str, str] = {}
+                env_cmd = rm_env_cur.build_headless_cmd("cursor-sonnet", "go", telemetry_out=env_telem)
+                self.assertIn("claude-sonnet-4-5", env_cmd)
+                self.assertEqual(env_telem.get("policy"), "pin")
+                self.assertFalse(rm_env_cur._is_canary_slot("cursor-sonnet", rm_env_cur._stack(), rm_env_cur._stack().runner_executor("cursor-sonnet")))
+            (hflow_home / "config.json").unlink()
+
+            # 4) Case-insensitive volume path equivalence (e.g. macOS MixedCase vs lowercase) blocks Ledger() before mkdir.
+            ext_mixed = root / "ExtOmpDir"
+            ext_mixed.mkdir()
+            alt_case_hflow = Path(str(ext_mixed).lower()) / "hflow-sub"
+            with mock.patch.dict(
+                os.environ,
+                {"OMP_HOME": str(ext_mixed), "HFLOW_HOME": str(alt_case_hflow)},
+                clear=False,
+            ):
+                if os.path.exists(str(ext_mixed).lower()):
+                    self.assertTrue(shadow_sandbox.path_inside_protected_cli_home(alt_case_hflow))
+                    rep_ci = selftest.run_selftest("l2", record_incidents=True, sandbox_mode="shadow")
+                    self.assertFalse(rep_ci.ok)
+                    self.assertTrue(
+                        any(c.failure_domain == "protected_host_cli_home" for c in rep_ci.checks),
+                        rep_ci,
+                    )
+                    self.assertFalse((ext_mixed / "hflow-sub").exists())
+
 
 if __name__ == "__main__":
     unittest.main()

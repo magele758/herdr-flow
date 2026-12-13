@@ -3109,6 +3109,45 @@ def _restored_pin_policy(ms_cfg: Mapping[str, Any], slot: str, current_policy: s
     return restored
 
 
+def _slot_has_override_source(
+    stack: "ModelStack",
+    rule: SlotRule,
+    *,
+    unified_cursor: bool | None = None,
+) -> bool:
+    """Return True if env vars, pins, legacy config, or `policy=pin` may override ``rule``."""
+    if rule.policy == "pin":
+        return True
+    ms_cfg = stack._ms_config()
+    pins = ms_cfg.get("pins")
+    if isinstance(pins, Mapping):
+        for key, value in pins.items():
+            if canonical_slot(str(key)) == rule.slot and isinstance(value, str) and value.strip():
+                return True
+    env = getattr(stack, "_env", os.environ)
+    if rule.cli == "cursor-agent":
+        use_unified = bool(unified_cursor)
+        if unified_cursor is None:
+            try:
+                use_unified, _ = stack.cursor_capabilities(catalog=stack.catalog(refresh=False))
+            except Exception:
+                use_unified = False
+        env_key = "HFLOW_CURSOR_UNIFIED_MODELS_JSON" if use_unified else "HFLOW_CURSOR_MODELS_JSON"
+        if str(env.get(env_key, "") or "").strip():
+            return True
+        legacy_key = "cursor_unified_models" if use_unified else "cursor_models"
+        cfg = stack._config()
+        legacy_map = cfg.get(legacy_key)
+        if isinstance(legacy_map, Mapping) and any(
+            canonical_slot(str(k)) == rule.slot and isinstance(v, str) and v.strip()
+            for k, v in legacy_map.items()
+        ):
+            return True
+    elif rule.cli == "agy" and str(env.get("HFLOW_AGY_MODEL", "") or "").strip():
+        return True
+    return False
+
+
 def effective_canary_rule(
     stack: "ModelStack",
     rule: SlotRule | None,
@@ -3118,7 +3157,7 @@ def effective_canary_rule(
 ) -> SlotRule | None:
     """Return an active canary SlotRule (accounting for stale pins that restored `previous_policy`).
 
-    Returns ``None`` when the slot is actively pinned or its effective policy is not ``canary``.
+    Returns ``None`` when the slot is actively pinned/overridden or its effective policy is not ``canary``.
     """
     if rule is None or not str(rule.canary_model or "").strip():
         return None
@@ -3132,21 +3171,15 @@ def effective_canary_rule(
                 return replace(rule, policy="canary")
             return None
         return rule if rule.effective_policy(pinned=False) == "canary" else None
-    pins = ms_cfg.get("pins")
-    has_pin = False
-    if isinstance(pins, Mapping):
-        for key, value in pins.items():
-            if canonical_slot(str(key)) == rule.slot and isinstance(value, str) and value.strip():
-                has_pin = True
-                break
-    if not has_pin and rule.policy != "pin":
+    has_override = _slot_has_override_source(stack, rule, unified_cursor=unified_cursor)
+    if not has_override:
         return rule if rule.effective_policy(pinned=False) == "canary" else None
     if rule.policy == "pin":
         if _restored_pin_policy(ms_cfg, rule.slot, rule.policy) != "canary":
             return None
     elif rule.effective_policy(pinned=False) != "canary":
         return None
-    # Check whether a configured pin or `policy=pin` actually fell back to `canary`.
+    # Check whether a configured pin, env override, or `policy=pin` actually fell back to `canary`.
     try:
         probe_res = stack.resolve_slot(
             rule.slot,
@@ -3165,7 +3198,7 @@ def effective_slot_policy(
     resolved: ResolvedSlot | None = None,
     unified_cursor: bool | None = None,
 ) -> str:
-    """Return the effective binding policy for ``rule`` (accounting for stale pins restoring `previous_policy`)."""
+    """Return the effective binding policy for ``rule`` (accounting for pins, env overrides, and stale-pin fallbacks)."""
     if rule is None:
         return "native"
     if effective_canary_rule(stack, rule, resolved=resolved, unified_cursor=unified_cursor) is not None:
@@ -3179,14 +3212,7 @@ def effective_slot_policy(
             if restored and restored != "pin":
                 return restored
         return rule.effective_policy(pinned=False)
-    pins = ms_cfg.get("pins")
-    has_pin = False
-    if isinstance(pins, Mapping):
-        for key, value in pins.items():
-            if canonical_slot(str(key)) == rule.slot and isinstance(value, str) and value.strip():
-                has_pin = True
-                break
-    if has_pin or rule.policy == "pin":
+    if _slot_has_override_source(stack, rule, unified_cursor=unified_cursor):
         try:
             probe_res = stack.resolve_slot(
                 rule.slot,
@@ -3196,7 +3222,7 @@ def effective_slot_policy(
             return effective_slot_policy(stack, rule, resolved=probe_res, unified_cursor=unified_cursor)
         except Exception:
             pass
-    return rule.effective_policy(pinned=has_pin)
+    return rule.effective_policy(pinned=False)
 
 
 def _selector_matching_ids(
@@ -3358,13 +3384,25 @@ class ModelStack:
             if alias:
                 bound = str(claude_alias_targets(env=self._env).get(alias) or "").strip()
                 if bound:
-                    bound_low = bound.lower()
-                    bound_base = re.sub(r"\[\d+[km]\]$", "", bound_low)
-                    if bound_low in disabled or (bound_base and bound_base in disabled):
-                        return f"Model '{target}' (bound to '{bound}') is disabled for executor '{cli}' in config"
-                    for pat in self._global_exclude_patterns():
-                        if bound_low == pat.lower() or _matches_pattern(bound, pat):
-                            return f"Model '{target}' (bound to '{bound}') matches excluded pattern '{pat}' in config"
+                    caller_suffix_match = re.search(r"(\[\d+[km]\])$", target, flags=re.IGNORECASE)
+                    bound_base_raw = re.sub(r"\[\d+[km]\]$", "", bound, flags=re.IGNORECASE).strip() or bound
+                    effective_bound = (
+                        f"{bound_base_raw}{caller_suffix_match.group(1)}"
+                        if caller_suffix_match
+                        else bound
+                    )
+                    bound_variants = list(dict.fromkeys([
+                        effective_bound,
+                        bound,
+                        bound_base_raw,
+                    ]))
+                    for variant in bound_variants:
+                        v_low = variant.lower()
+                        if v_low in disabled:
+                            return f"Model '{target}' (bound to '{variant}') is disabled for executor '{cli}' in config"
+                        for pat in self._global_exclude_patterns():
+                            if v_low == pat.lower() or _matches_pattern(variant, pat):
+                                return f"Model '{target}' (bound to '{variant}') matches excluded pattern '{pat}' in config"
         if cli == "omp" and "/" in low:
             suffix_disabled = any(item.endswith("/" + low) for item in disabled)
             if suffix_disabled:
@@ -3974,13 +4012,18 @@ class ModelStack:
             if isinstance(p_val, (list, tuple)):
                 cli_prio = tuple(str(x) for x in p_val if str(x).strip())
         # Precedence 6: Live/cached catalog rule engine
+        eligible_cli_models = (
+            [m for m in cli_models if not self._configured_model_disabled_reason(rule.cli, m.model_id)]
+            if (cli_models and rule.cli == "claude")
+            else cli_models
+        )
         ranked = rank_candidates(
             rule,
-            cli_models,
+            eligible_cli_models,
             telemetry=telemetry,
             provider_priority=cli_prio,
             global_exclude_patterns=global_excludes,
-        ) if cli_models else []
+        ) if eligible_cli_models else []
         canary_id = rule.canary_model.lower() if policy == "canary" else ""
         source = "catalog"
         best_index = 0
@@ -4127,7 +4170,7 @@ class ModelStack:
             relaxed = rank_candidates(
                 same_family_rule,
                 (
-                    model for model in cli_models
+                    model for model in eligible_cli_models
                     if model.model_id.lower() not in canary_catalog_ids
                 ),
                 telemetry=telemetry,
