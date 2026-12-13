@@ -129,7 +129,7 @@ class HerdrFleetWorkerExecutor:
         ev_type = str(event.get("type") or "")
         if ev_type:
             parts.append(ev_type)
-        for key in ("error", "message", "reason", "detail", "subtype", "code"):
+        for key in ("error", "short_error", "message", "reason", "detail", "subtype", "code"):
             val = event.get(key)
             if isinstance(val, str) and val.strip():
                 parts.append(val)
@@ -182,6 +182,7 @@ class HerdrFleetWorkerExecutor:
                     or bool(event.get("is_error"))
                     or item_type in {"error", "turn.failed"}
                     or (ev_type == "result" and bool(event.get("is_error") or event.get("error")))
+                    or (not ev_type and bool(event.get("error") or event.get("short_error")))
                 )
                 if not errorish:
                     continue
@@ -227,6 +228,50 @@ class HerdrFleetWorkerExecutor:
         if not plain_lines:
             return None
         return resources.detect_quota_exhausted("\n".join(plain_lines))
+
+    @classmethod
+    def _audit_error_excerpt(
+        cls,
+        stdout: str,
+        stderr: str,
+        returncode: int,
+        *,
+        prefix: str = "Auditor",
+        limit: int = 1200,
+    ) -> str:
+        """Extract a concise non-tool error excerpt without copying JSONL command_execution payloads."""
+        if (stderr or "").strip():
+            return stderr.strip()[-limit:]
+        event_err = cls._jsonl_non_assistant_error_text(stdout or "").strip()
+        if event_err:
+            return event_err[-limit:]
+        plain_lines: list[str] = []
+        for raw in (stdout or "").splitlines():
+            line = raw.strip()
+            if not line:
+                continue
+            if line[0] in "{[":
+                try:
+                    json.loads(line)
+                    continue
+                except ValueError:
+                    pass
+            plain_lines.append(raw)
+        if plain_lines:
+            return "\n".join(plain_lines).strip()[-limit:]
+        return f"{prefix} exited {returncode}"
+
+    @staticmethod
+    def _tail_clean_lines(text: str, limit: int) -> str:
+        if len(text) <= limit:
+            return text
+        sliced = text[-limit:]
+        if "\n" in sliced:
+            first_nl = sliced.find("\n")
+            head = sliced[:first_nl].lstrip()
+            if head and head[0] not in "{[" and ("{" in text or "}" in head):
+                sliced = sliced[first_nl + 1:]
+        return sliced
 
     @staticmethod
     def _redact_quota_text(text: str) -> str:
@@ -754,7 +799,7 @@ class HerdrFleetWorkerExecutor:
                 if stalled_match:
                     matched = stalled_match
                 elif timed_out:
-                    matched = resources.detect_quota_exhausted(stderr) or resources.detect_quota_exhausted(stdout)
+                    matched = self._detect_audit_quota(stdout, stderr)
                     if not matched:
                         self._record_headless_incident(
                             handle,
@@ -769,7 +814,7 @@ class HerdrFleetWorkerExecutor:
                     # Codex --json always prints JSONL on stdout, so exit 0 + nonempty stdout
                     # must still scan stderr and non-assistant error/rate_limit events.
                     if not ok:
-                        matched = resources.detect_quota_exhausted(stderr) or resources.detect_quota_exhausted(stdout)
+                        matched = self._detect_audit_quota(stdout, stderr)
                     elif not stdout.strip():
                         matched = resources.detect_quota_exhausted(stderr)
                     else:
@@ -788,19 +833,28 @@ class HerdrFleetWorkerExecutor:
                         "status": "QUOTA_EXHAUSTED",
                         "failure_domain": "quota_exhausted",
                         "error": error,
-                        "output_tail": (stdout or stderr)[-4000:],
+                        "output_tail": self._tail_clean_lines(stdout or stderr, 4000),
                     }
                 else:
                     ok = proc.returncode == 0
                     if not ok:
+                        err_excerpt = self._audit_error_excerpt(
+                            stdout, stderr, proc.returncode, prefix="Headless worker", limit=2000,
+                        )
                         self._record_headless_incident(
                             handle,
-                            (stderr or stdout or f"Headless worker exited {proc.returncode}")[-2000:],
+                            err_excerpt,
                             source="headless_exit",
                         )
                     details = {
                         "ok": ok, "status": "READY" if ok else f"EXITED({proc.returncode})",
-                        "output_tail": (stdout or stderr)[-4000:],
+                        "output_tail": (
+                            self._tail_clean_lines(stdout or stderr, 4000)
+                            if ok
+                            else self._audit_error_excerpt(
+                                stdout, stderr, proc.returncode, prefix="Headless worker", limit=4000,
+                            )
+                        ),
                     }
             if details["ok"] and not details.get("subject_sha"):
                 head = _git(handle["work_dir"], "rev-parse", "--verify", "HEAD")
@@ -1372,7 +1426,7 @@ class HerdrFleetWorkerExecutor:
             matched = self._detect_audit_quota(stdout, stderr)
             if matched:
                 return self._quota_audit_verdict(runner, matched, telemetry_meta=audit_meta)
-            err_msg = (stderr or stdout)[-1200:] or f"Auditor exited {proc.returncode}"
+            err_msg = self._audit_error_excerpt(stdout, stderr, proc.returncode, prefix="Auditor", limit=1200)
             try:
                 from . import selftest
                 if audit_meta.get("cli"):

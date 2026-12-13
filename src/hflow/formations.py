@@ -1678,8 +1678,10 @@ class FormationOrchestrator:
         if not is_failure:
             return None
 
+        from .executor import HerdrFleetWorkerExecutor
+
         for text in candidates:
-            matched = resources_module.detect_quota_exhausted(text)
+            matched = HerdrFleetWorkerExecutor._detect_audit_quota(text, "")
             if matched:
                 return matched
         return None

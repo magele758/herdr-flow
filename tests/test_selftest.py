@@ -7023,8 +7023,11 @@ class HerdrAppModProbeTests(unittest.TestCase):
                 self.assertEqual(remote_buckets[0], remote_buckets[1])
 
     def test_audit_quota_detection_ignores_jsonl_command_execution_payloads(self) -> None:
-        """Reading source files containing quota regexes during Codex JSONL audit must not false-trigger QUOTA_EXHAUSTED."""
+        """Reading source files containing quota regexes during Codex JSONL audit must not false-trigger QUOTA_EXHAUSTED
+        in either executor._detect_audit_quota, run_audit non-zero exit summary, or formations._quota_failure_reason."""
+        from hflow.contracts import AuditVerdict
         from hflow.executor import HerdrFleetWorkerExecutor
+        from hflow.formations import FormationOrchestrator
 
         cmd_exec_line = json.dumps({
             "type": "item.completed",
@@ -7036,10 +7039,33 @@ class HerdrAppModProbeTests(unittest.TestCase):
             },
         })
         self.assertIsNone(HerdrFleetWorkerExecutor._detect_audit_quota(cmd_exec_line + "\n", ""))
+        excerpt = HerdrFleetWorkerExecutor._audit_error_excerpt(cmd_exec_line + "\n", "", 1)
+        self.assertEqual(excerpt, "Auditor exited 1")
+        self.assertNotIn("usage limit", excerpt)
+        # Downstream formations._quota_failure_reason must ignore command_execution JSONL even if passed directly
+        # inside an inconclusive AuditVerdict summary or worker output_tail.
+        inconclusive_raw = AuditVerdict(
+            passed=False, verify_passed=True, auditor_runner="codex", decision="inconclusive", summary=cmd_exec_line,
+        )
+        self.assertIsNone(FormationOrchestrator._quota_failure_reason(inconclusive_raw))
+        inconclusive_clean = AuditVerdict(
+            passed=False, verify_passed=True, auditor_runner="codex", decision="inconclusive", summary=excerpt,
+        )
+        self.assertIsNone(FormationOrchestrator._quota_failure_reason(inconclusive_clean))
+        self.assertIsNone(FormationOrchestrator._quota_failure_reason({"ok": False, "output_tail": cmd_exec_line}))
+
         plain_err = "ActionRequiredError: You've hit your usage limit for Opus\n"
         self.assertTrue(HerdrFleetWorkerExecutor._detect_audit_quota(plain_err, ""))
+        self.assertTrue(FormationOrchestrator._quota_failure_reason(
+            AuditVerdict(passed=False, verify_passed=True, auditor_runner="codex", decision="inconclusive", summary=plain_err)
+        ))
         err_event = json.dumps({"type": "error", "message": "You've hit your usage limit"})
         self.assertTrue(HerdrFleetWorkerExecutor._detect_audit_quota(err_event + "\n", ""))
+        self.assertTrue(FormationOrchestrator._quota_failure_reason(
+            AuditVerdict(passed=False, verify_passed=True, auditor_runner="codex", decision="inconclusive", summary=err_event)
+        ))
+        standalone_json_err = json.dumps({"short_error": "RESOURCE_EXHAUSTED (code 429): quota exceeded"})
+        self.assertTrue(HerdrFleetWorkerExecutor._detect_audit_quota(standalone_json_err + "\n", ""))
 
 
 if __name__ == "__main__":
