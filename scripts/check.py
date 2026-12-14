@@ -25,6 +25,7 @@ TIERS: dict[str, tuple[str, ...]] = {
         "tests.test_comms",
         "tests.test_resources",
         "tests.test_skill_rules",
+        "tests.test_readme_sync",
         "tests.test_v1_driver_wait",
         "tests.test_worker_view_focus",
         "tests.test_viz_auto",
