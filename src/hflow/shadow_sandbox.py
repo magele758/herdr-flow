@@ -8,6 +8,7 @@ wraps execution with macOS sandbox-exec, and verifies zero writes to host CLI ho
 from __future__ import annotations
 
 from dataclasses import dataclass, field
+import inspect
 import os
 from pathlib import Path
 import re
@@ -68,10 +69,41 @@ class ShadowProbeResult:
         }
 
 
+def _env_nonblank_path(src_env: Mapping[str, str], var: str) -> str:
+    """Return raw env path without stripping legal leading/trailing spaces; empty/blank -> ''."""
+    raw = src_env.get(var)
+    if raw is None:
+        return ""
+    val = str(raw)
+    return val if val.strip() else ""
+
+
+def _env_cli_home_path(src_env: Mapping[str, str], var: str) -> str:
+    """Return raw CLI home env path verbatim (never strips spaces); unset/empty -> ''."""
+    raw = src_env.get(var)
+    if raw is None:
+        return ""
+    val = str(raw)
+    return val if val != "" else ""
+
+
+def _call_with_optional_kwargs(fn: Any, *args: Any, **kwargs: Any) -> Any:
+    target = getattr(fn, "side_effect", None)
+    sig_target = target if callable(target) else fn
+    try:
+        sig = inspect.signature(sig_target)
+        params = sig.parameters
+        accepts_varkw = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values())
+        filtered = kwargs if accepts_varkw else {k: v for k, v in kwargs.items() if k in params}
+    except (TypeError, ValueError):
+        filtered = kwargs
+    return fn(*args, **filtered)
+
+
 def sandbox_base_dir(hflow_home: Path | None = None) -> Path:
     if hflow_home is not None:
         return Path(hflow_home).expanduser() / "sandbox"
-    env_home = os.environ.get("HFLOW_HOME", "").strip()
+    env_home = _env_nonblank_path(os.environ, "HFLOW_HOME")
     base = Path(env_home).expanduser() if env_home else (Path.home() / ".herdr" / "hflow")
     return base / "sandbox"
 
@@ -168,10 +200,11 @@ def build_shadow_env(
         env["HFLOW_HOME"] = str(layout["hflow"])
 
     # Never inherit host CLI home overrides pointing outside probe_root.
-    for var in _CLI_HOME_ENV_VARS:
+    resolved_hf = _resolved_hflow_home(hflow_home, base_env=base_env)
+    for var in _protected_home_env_vars(hflow_home=resolved_hf):
         env.pop(var, None)
     norm = _canonical_cli(cli)
-    spec = executor_manifest.get_isolation_spec(norm or cli, hflow_home=hflow_home)
+    spec = executor_manifest.get_isolation_spec(norm or cli, hflow_home=resolved_hf)
     if spec is not None:
         home_env = str(spec.home_env or "").strip()
         blocked_keys = _PROTECTED_SHADOW_ENV_VARS | ({home_env.upper()} if home_env else set())
@@ -238,7 +271,8 @@ def build_shadow_discovery_env(
     if hflow_home is not None:
         env["HFLOW_HOME"] = str(Path(hflow_home).expanduser())
     norm = _canonical_cli(cli)
-    spec = executor_manifest.get_isolation_spec(norm or cli, hflow_home=hflow_home)
+    resolved_hf = _resolved_hflow_home(hflow_home, base_env=base_env)
+    spec = executor_manifest.get_isolation_spec(norm or cli, hflow_home=resolved_hf)
     if spec is not None:
         home_env = str(spec.home_env or "").strip()
         blocked_keys = _PROTECTED_SHADOW_ENV_VARS | ({home_env.upper()} if home_env else set())
@@ -266,6 +300,7 @@ def wrap_sandbox_exec_cmd(
     *,
     allow_network: bool = False,
     base_env: Mapping[str, str] | None = None,
+    hflow_home: Path | None = None,
 ) -> tuple[list[str], bool, str]:
     """Wrap cmd in macOS sandbox-exec enforcing zero writes to host CLI homes."""
     argv = [str(part) for part in cmd]
@@ -273,7 +308,10 @@ def wrap_sandbox_exec_cmd(
         exe = shutil.which("sandbox-exec")
         if exe:
             profile = build_sandbox_exec_profile(
-                probe_root, allow_network=allow_network, base_env=base_env,
+                probe_root,
+                allow_network=allow_network,
+                base_env=base_env,
+                hflow_home=hflow_home,
             )
             return [exe, "-p", profile, "--", *argv], True, profile
     return argv, False, ""
@@ -501,6 +539,7 @@ def _snapshot_single_cli_home(
     home: Path,
     *,
     base_env: Mapping[str, str] | None = None,
+    hflow_home: Path | None = None,
 ) -> dict[str, Any]:
     norm = _canonical_cli(cli)
     cli_home = _host_cli_home_path(cli, home)
@@ -509,16 +548,17 @@ def _snapshot_single_cli_home(
     if norm == "claude":
         extra[".claude.json"] = _stat_meta(home / ".claude.json")
     src_env = os.environ if base_env is None else base_env
+    resolved_hf = _resolved_hflow_home(hflow_home, base_env=base_env)
     env_vars = list(_CLI_TO_HOME_ENV_VARS.get(norm, ()))
     try:
-        spec = executor_manifest.get_isolation_spec(norm or cli)
+        spec = executor_manifest.get_isolation_spec(norm or cli, hflow_home=resolved_hf)
     except Exception:
         spec = None
     if spec is not None and spec.home_env and spec.home_env.upper() != "HOME":
         if spec.home_env not in env_vars:
             env_vars.append(spec.home_env)
     for var in env_vars:
-        raw_val = str(src_env.get(var) or "").strip()
+        raw_val = _env_cli_home_path(src_env, var)
         if not raw_val:
             continue
         env_snap = _snapshot_env_cli_path(var, raw_val)
@@ -539,17 +579,19 @@ def _snapshot_all_host_cli_homes_meta(
     home: Path,
     *,
     base_env: Mapping[str, str] | None = None,
+    hflow_home: Path | None = None,
 ) -> dict[str, Any]:
+    resolved_hf = _resolved_hflow_home(hflow_home, base_env=base_env)
     homes: dict[str, Any] = {}
     truncated = False
     for name in _PROTECTED_CLI_NAMES:
-        snap = _snapshot_single_cli_home(name, home, base_env=base_env)
+        snap = _snapshot_single_cli_home(name, home, base_env=base_env, hflow_home=resolved_hf)
         homes[name] = snap
         if snap.get("truncated"):
             truncated = True
     src_env = os.environ if base_env is None else base_env
-    for var in _protected_home_env_vars():
-        raw_val = str(src_env.get(var) or "").strip()
+    for var in _protected_home_env_vars(hflow_home=resolved_hf):
+        raw_val = _env_cli_home_path(src_env, var)
         if not raw_val:
             continue
         env_snap = _snapshot_env_cli_path(var, raw_val)
@@ -570,21 +612,23 @@ def snapshot_host_cli_home_meta(
     *,
     real_home: Path | None = None,
     base_env: Mapping[str, str] | None = None,
+    hflow_home: Path | None = None,
 ) -> dict[str, Any]:
     """Collect host CLI-home metadata only (existence, mtime_ns, ino, size). Never reads credentials."""
     home = Path(real_home).expanduser() if real_home is not None else Path.home()
     if cli is None or str(cli).strip() == "":
-        return _snapshot_all_host_cli_homes_meta(home, base_env=base_env)
-    return _snapshot_single_cli_home(cli, home, base_env=base_env)
+        return _snapshot_all_host_cli_homes_meta(home, base_env=base_env, hflow_home=hflow_home)
+    return _snapshot_single_cli_home(cli, home, base_env=base_env, hflow_home=hflow_home)
 
 
 def snapshot_all_host_cli_homes_meta(
     *,
     real_home: Path | None = None,
     base_env: Mapping[str, str] | None = None,
+    hflow_home: Path | None = None,
 ) -> dict[str, Any]:
     """Snapshot all protected host CLI homes (including env-overridden homes like CODEX_HOME)."""
-    return snapshot_host_cli_home_meta(None, real_home=real_home, base_env=base_env)
+    return snapshot_host_cli_home_meta(None, real_home=real_home, base_env=base_env, hflow_home=hflow_home)
 
 
 def _resolved_path(path: Path) -> Path:
@@ -624,14 +668,16 @@ def path_inside_protected_cli_home(
     *,
     real_home: Path | None = None,
     base_env: Mapping[str, str] | None = None,
+    hflow_home: Path | None = None,
 ) -> bool:
     """Return True if path is inside a protected host coding-CLI home directory."""
     target = _resolved_path(Path(path))
     home = _resolved_path(Path(real_home) if real_home is not None else Path.home())
     protected_roots: list[Path] = [_resolved_path(home / marker) for marker in _PROTECTED_CLI_HOME_MARKERS]
     src_env = os.environ if base_env is None else base_env
-    for var in _protected_home_env_vars():
-        raw_val = str(src_env.get(var) or "").strip()
+    resolved_hf = _resolved_hflow_home(hflow_home, base_env=base_env)
+    for var in _protected_home_env_vars(hflow_home=resolved_hf):
+        raw_val = _env_cli_home_path(src_env, var)
         if not raw_val or "\x00" in raw_val:
             continue
         try:
@@ -649,7 +695,7 @@ def _resolved_hflow_home(
     if hflow_home is not None:
         return Path(hflow_home).expanduser()
     src_env = os.environ if base_env is None else base_env
-    env_home = str(src_env.get("HFLOW_HOME") or "").strip()
+    env_home = _env_nonblank_path(src_env, "HFLOW_HOME")
     if env_home:
         return Path(env_home).expanduser()
     return Path.home() / ".herdr" / "hflow"
@@ -664,6 +710,7 @@ def build_sandbox_exec_profile(
     *,
     allow_network: bool = False,
     base_env: Mapping[str, str] | None = None,
+    hflow_home: Path | None = None,
 ) -> str:
     root = Path(probe_root).expanduser().resolve()
     real_home = Path.home().expanduser().resolve()
@@ -679,8 +726,9 @@ def build_sandbox_exec_profile(
         denied_paths.add(str(host_cli))
         lines.append(f'(deny file-write* (subpath "{_sbpl_quote(str(host_cli))}"))')
     src_env = os.environ if base_env is None else base_env
-    for var in _protected_home_env_vars():
-        raw_val = str(src_env.get(var) or "").strip()
+    resolved_hf = _resolved_hflow_home(hflow_home, base_env=base_env)
+    for var in _protected_home_env_vars(hflow_home=resolved_hf):
+        raw_val = _env_cli_home_path(src_env, var)
         if not raw_val or "\x00" in raw_val:
             continue
         try:
@@ -803,9 +851,9 @@ def run_shadow_probe(
     resolved_home = _resolved_hflow_home(hflow_home, base_env=base_env)
     probe_root = sandbox_base_dir(resolved_home) / probe_id
     if (
-        path_inside_protected_cli_home(resolved_home, base_env=base_env)
-        or path_inside_protected_cli_home(sandbox_base_dir(resolved_home), base_env=base_env)
-        or path_inside_protected_cli_home(probe_root, base_env=base_env)
+        path_inside_protected_cli_home(resolved_home, base_env=base_env, hflow_home=resolved_home)
+        or path_inside_protected_cli_home(sandbox_base_dir(resolved_home), base_env=base_env, hflow_home=resolved_home)
+        or path_inside_protected_cli_home(probe_root, base_env=base_env, hflow_home=resolved_home)
     ):
         return ShadowProbeResult(
             ok=False,
@@ -827,19 +875,23 @@ def run_shadow_probe(
         wrapped = list(argv)
         profile = ""
         if use_sandbox_exec:
-            wrapped, sandbox_exec_used, profile = wrap_sandbox_exec_cmd(
-                argv, probe_root, allow_network=allow_network, base_env=base_env,
+            wrapped, sandbox_exec_used, profile = _call_with_optional_kwargs(
+                wrap_sandbox_exec_cmd,
+                argv,
+                probe_root,
+                allow_network=allow_network,
+                base_env=base_env,
+                hflow_home=resolved_home,
             )
 
         kernel_enforced = bool(sandbox_exec_used and (run_cmd is None or run_cmd is subprocess.run))
+        snap_kwargs: dict[str, Any] = {"hflow_home": resolved_home}
+        if base_env is not None:
+            snap_kwargs["base_env"] = base_env
         before: dict[str, Any] = (
             {"scope": "all", "verification": "sandbox_exec_kernel", "truncated": False}
             if kernel_enforced
-            else (
-                snapshot_host_cli_home_meta(None, base_env=base_env)
-                if base_env is not None
-                else snapshot_host_cli_home_meta(None)
-            )
+            else _call_with_optional_kwargs(snapshot_host_cli_home_meta, None, **snap_kwargs)
         )
 
         runner = run_cmd or subprocess.run
@@ -884,11 +936,7 @@ def run_shadow_probe(
             after = dict(before)
             comparison = {"host_untouched": True, "verified": True, "truncated": False}
         else:
-            after = (
-                snapshot_host_cli_home_meta(None, base_env=base_env)
-                if base_env is not None
-                else snapshot_host_cli_home_meta(None)
-            )
+            after = _call_with_optional_kwargs(snapshot_host_cli_home_meta, None, **snap_kwargs)
             comparison = compare_host_cli_home_meta(before, after)
         host_untouched = bool(comparison["host_untouched"])
         raw = f"{stdout}\n{stderr}"

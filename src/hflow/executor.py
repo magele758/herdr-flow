@@ -215,6 +215,7 @@ class HerdrFleetWorkerExecutor:
         max_keep_depth: int = 8,
         max_lines: int | None = None,
         unclosable_out: set[int] | None = None,
+        failed_in_str_entry: set[tuple[int, bool]] | None = None,
     ) -> tuple[Any | None, int, str]:
         """Unified strict RFC 8259 incremental line-by-line JSON parser (zero recursion, amortized O(chars)).
 
@@ -240,8 +241,9 @@ class HerdrFleetWorkerExecutor:
         pending_tok = ""
         buf_parts: list[str] = []
         syntax_error = False
-        unterminated_str_break_line: int | None = None
+        first_wrapped_str_open_line: int | None = None
         first_popped_child_line: int | None = None
+        seen_in_str_entries: list[tuple[int, bool]] = []
         num_re = cls._JSON_NUMBER_RE
         num_span_re = cls._JSON_NUM_SPAN_RE
 
@@ -286,8 +288,13 @@ class HerdrFleetWorkerExecutor:
         while idx < limit:
             if idx > start and block_skip is not None and block_skip[idx]:
                 break
+            if in_str:
+                str_state_key = (idx, str_for_key)
+                if failed_in_str_entry is not None and str_state_key in failed_in_str_entry:
+                    break
+                if first_wrapped_str_open_line is not None and idx > first_wrapped_str_open_line + 1:
+                    seen_in_str_entries.append(str_state_key)
             entered_clean = (not in_str) and (not in_num) and (not pending_tok)
-            wrapped_str_open_line_on_idx = -1
             raw_seg = raw_lines[idx].rstrip("\r\n")
             buf_parts.append(raw_seg)
             seg = (pending_tok + raw_seg) if pending_tok else raw_seg
@@ -320,8 +327,8 @@ class HerdrFleetWorkerExecutor:
                     if closed_at < 0:
                         str_parts.append(seg[s_start:])
                         break
-                    if idx > str_open_line >= start:
-                        wrapped_str_open_line_on_idx = str_open_line
+                    if idx > str_open_line >= start and first_wrapped_str_open_line is None:
+                        first_wrapped_str_open_line = str_open_line
                     str_parts.append(seg[s_start:closed_at + 1])
                     raw_str_tok = "".join(str_parts)
                     str_parts.clear()
@@ -621,28 +628,31 @@ class HerdrFleetWorkerExecutor:
                 break
 
             if syntax_error:
-                if wrapped_str_open_line_on_idx >= start:
-                    unterminated_str_break_line = wrapped_str_open_line_on_idx + 1
                 break
             idx += 1
 
+        if failed_in_str_entry is not None and seen_in_str_entries:
+            failed_in_str_entry.update(seen_in_str_entries)
+        recovery_line: int | None = None
+        if first_popped_child_line is not None and first_popped_child_line > start:
+            recovery_line = first_popped_child_line
+        if first_wrapped_str_open_line is not None and first_wrapped_str_open_line + 1 > start:
+            cand = first_wrapped_str_open_line + 1
+            if recovery_line is None or cand < recovery_line:
+                recovery_line = cand
+
         if unclosable_out is not None and stack:
-            err_line = idx
+            err_line = recovery_line if recovery_line is not None else idx
             for frame in stack:
                 ol = frame[4]
                 if start < ol < err_line:
                     unclosable_out.add(ol)
-        if first_popped_child_line is not None and first_popped_child_line > start:
-            # Root object never closed while an independent child object/array on a later line
-            # completed cleanly: stop before that outermost child so standalone 429 JSON objects
-            # are parsed even if a subsequent log/event line triggered syntax_error.
-            prefix_count = first_popped_child_line - start
-            return None, first_popped_child_line, "".join(buf_parts[:prefix_count]).strip()
-        if unterminated_str_break_line is not None and unterminated_str_break_line > start:
-            # String opened on `str_open_line` was truncated mid-string and collided with a quote
-            # inside a subsequent independent JSON object: resume right after `str_open_line`.
-            prefix_count = unterminated_str_break_line - start
-            return None, unterminated_str_break_line, "".join(buf_parts[:prefix_count]).strip()
+        if recovery_line is not None:
+            # Root object never closed while an independent child completed or a wrapped string
+            # collided with quotes on a later line: stop at the earliest recovery point so
+            # subsequent standalone 429 JSON objects are parsed cleanly.
+            prefix_count = recovery_line - start
+            return None, recovery_line, "".join(buf_parts[:prefix_count]).strip()
         if syntax_error:
             if idx > start and entered_clean and pos <= first_non_ws_col:
                 # Error occurred at the very start of an independent line `idx`: stop before `idx`
@@ -665,6 +675,7 @@ class HerdrFleetWorkerExecutor:
         *,
         allow_multiline: bool = True,
         unclosable_out: set[int] | None = None,
+        failed_in_str_entry: set[tuple[int, bool]] | None = None,
     ) -> tuple[Any | None, int, str]:
         """Consume a single-line or arbitrarily wrapped JSON object/array starting at `raw_lines[start]`.
 
@@ -697,7 +708,12 @@ class HerdrFleetWorkerExecutor:
         if not allow_multiline:
             return None, start + 1, ""
         return cls._parse_json_lines_iterative(
-            raw_lines, start, block_skip, max_keep_depth=8, unclosable_out=unclosable_out,
+            raw_lines,
+            start,
+            block_skip,
+            max_keep_depth=8,
+            unclosable_out=unclosable_out,
+            failed_in_str_entry=failed_in_str_entry,
         )
 
     @classmethod
@@ -730,13 +746,33 @@ class HerdrFleetWorkerExecutor:
         entries: list[tuple[str, str, str]] = []
         idx = 0
         unclosable_multiline: set[int] = set()
+        failed_in_str_entry: set[tuple[int, bool]] = set()
+
+        next_nonempty = [n] * n
+        nxt_ne = n
+        for i in range(n - 1, -1, -1):
+            next_nonempty[i] = nxt_ne
+            if raw_lines[i].strip():
+                nxt_ne = i
+
+        def _is_json_obj_start(line_idx: int) -> bool:
+            ls = raw_lines[line_idx].lstrip()
+            if not ls.startswith("{"):
+                return False
+            rest = ls[1:].lstrip()
+            if rest:
+                return rest.startswith(('"', "}"))
+            nxt_i = next_nonempty[line_idx]
+            if nxt_i >= n or block_skip[nxt_i]:
+                return False
+            return raw_lines[nxt_i].lstrip().startswith(('"', "}"))
 
         # Detect top-clipped Codex non-error JSONL tail fragments whose opening `{` scrolled off the top,
         # tolerating leading blank lines and fragments whose text happens to start with `[` (not a JSON array).
         first_idx = next((i for i in range(n) if raw_lines[i].strip()), n)
         if first_idx < n and not block_skip[first_idx]:
             first_ls = raw_lines[first_idx].lstrip()
-            starts_json_obj = first_ls.startswith("{") and first_ls[1:].lstrip().startswith('"')
+            starts_json_obj = _is_json_obj_start(first_idx)
             starts_valid_json_arr = False
             if first_ls.startswith("["):
                 arr_parsed, _, _ = cls._consume_json_object_lines(
@@ -771,10 +807,8 @@ class HerdrFleetWorkerExecutor:
                     if block_skip[k]:
                         break
                     seg = raw_lines[k].rstrip("\r\n")
-                    if k > first_idx:
-                        seg_ls = seg.lstrip()
-                        if seg_ls.startswith("{") and seg_ls[1:].lstrip().startswith('"'):
-                            break
+                    if k > first_idx and _is_json_obj_start(k):
+                        break
                     head_parts.append(seg)
                     window = carry + seg
                     if any(m in window for m in cls._ERROR_JSONL_MARKERS):
@@ -825,6 +859,7 @@ class HerdrFleetWorkerExecutor:
                     block_skip,
                     allow_multiline=(idx not in unclosable_multiline),
                     unclosable_out=unclosable_multiline,
+                    failed_in_str_entry=failed_in_str_entry,
                 )
                 if sub_parsed is not None:
                     events = sub_parsed if isinstance(sub_parsed, list) else [sub_parsed]

@@ -8606,6 +8606,214 @@ class HerdrAppModProbeTests(unittest.TestCase):
             self.assertEqual(ch_smoke.status, "FAIL")
             self.assertEqual(ch_smoke.failure_domain, "host_cli_home_mutated")
 
+            # (t) vrd-c3f64268d44e regressions (all 6 P1s):
+            # 1) Wrapped string collision where first key is `},` and colon is on the NEXT line.
+            for tail_name, tail_line in (
+                ("plain", "plain trailing diagnostic\n"),
+                ("jsonl", '{"type":"turn.started"}\n'),
+            ):
+                nextline_colon_blob = (
+                    '{"type":"item.completed","item":{"type":"command_execution","aggregated_output":"partial...\n'
+                    '{\n'
+                    '  "},"\n'
+                    '  : "x",\n'
+                    '  "type": "error",\n'
+                    '  "message": "HTTP 429 Too Many Requests"\n'
+                    '}\n'
+                    + tail_line
+                )
+                self.assertTrue(
+                    HerdrFleetWorkerExecutor.detect_headless_success_quota(nextline_colon_blob, ""),
+                    msg=f"nextline-colon:{tail_name}",
+                )
+                self.assertTrue(
+                    HerdrFleetWorkerExecutor._detect_audit_quota(nextline_colon_blob, ""),
+                    msg=f"nextline-colon:{tail_name}",
+                )
+
+            # 2) Truncated command_execution starting with bare `{` on line 0 must NOT enter
+            #    top-clipped swallowing and hide subsequent spaced-colon or typeless 429.
+            for label, err_obj in (
+                (
+                    "space-colon",
+                    '{\n  "type" : "error",\n  "message": "HTTP 429 Too Many Requests"\n}\n',
+                ),
+                (
+                    "typeless",
+                    '{\n  "error": {"message": "HTTP 429 Too Many Requests"}\n}\n',
+                ),
+            ):
+                bare_brace_blob = (
+                    '{\n'
+                    '  "type": "item.completed",\n'
+                    '  "item": {"type": "command_execution", "aggregated_output": "partial...\n'
+                    + err_obj
+                )
+                self.assertTrue(
+                    HerdrFleetWorkerExecutor.detect_headless_success_quota(bare_brace_blob, ""),
+                    msg=f"bare-brace:{label}",
+                )
+                self.assertTrue(
+                    HerdrFleetWorkerExecutor._detect_audit_quota(bare_brace_blob, ""),
+                    msg=f"bare-brace:{label}",
+                )
+
+            # 3) Non-zero quota warning regex must be strictly O(N) on long decimals (no quadratic backtracking).
+            long_dec_blob = (
+                '{\n  "type": "error",\n  "message": "HTTP 429 Too Many Requests 0.'
+                + ("1" * 8000)
+                + '"\n}\n'
+            )
+            t0 = time.monotonic()
+            self.assertTrue(HerdrFleetWorkerExecutor.detect_headless_success_quota(long_dec_blob, ""))
+            self.assertTrue(HerdrFleetWorkerExecutor._detect_audit_quota(long_dec_blob, ""))
+            self.assertLess(time.monotonic() - t0, 1.0)
+            self.assertTrue(resources._QUOTA_WARNING_NONZERO_LEFT_RE.search("0.05% left"))
+            self.assertIsNone(resources._QUOTA_WARNING_NONZERO_LEFT_RE.search("0.00% left"))
+            chained_unterm = '["x\n' + ('[",",["x\n' * 1000)
+            t1 = time.monotonic()
+            self.assertIsNone(HerdrFleetWorkerExecutor.detect_headless_success_quota(chained_unterm, ""))
+            self.assertLess(time.monotonic() - t1, 1.0)
+
+            # 4) Explicit `hflow_home` AND `base_env["HFLOW_HOME"]` manifest `isolation.home_env`
+            #    are respected across snapshot, path guard, SBPL profile, and run_shadow_probe.
+            custom_hf_home = Path(td) / "alt-hflow-home"
+            custom_exec_dir = custom_hf_home / "executors"
+            custom_exec_dir.mkdir(parents=True, exist_ok=True)
+            (custom_exec_dir / "codex.json").write_text(
+                json.dumps({"isolation": {"home_env": "ALT_CODEX_HOME"}}),
+                encoding="utf-8",
+            )
+            alt_cli_home = Path(td) / "alt-codex-home"
+            alt_cli_home.mkdir(parents=True, exist_ok=True)
+            alt_env = {"ALT_CODEX_HOME": str(alt_cli_home), "HFLOW_HOME": str(custom_hf_home)}
+            snap_explicit = shadow_sandbox.snapshot_all_host_cli_homes_meta(
+                real_home=probe_fake_home, base_env={"ALT_CODEX_HOME": str(alt_cli_home)}, hflow_home=custom_hf_home,
+            )
+            self.assertIn("env:ALT_CODEX_HOME", snap_explicit.get("homes", {}))
+            snap_base_env = shadow_sandbox.snapshot_all_host_cli_homes_meta(
+                real_home=probe_fake_home, base_env=alt_env,
+            )
+            self.assertIn("env:ALT_CODEX_HOME", snap_base_env.get("homes", {}))
+            self.assertTrue(
+                shadow_sandbox.path_inside_protected_cli_home(
+                    alt_cli_home / "sub", real_home=probe_fake_home,
+                    base_env={"ALT_CODEX_HOME": str(alt_cli_home)}, hflow_home=custom_hf_home,
+                )
+            )
+            self.assertTrue(
+                shadow_sandbox.path_inside_protected_cli_home(
+                    alt_cli_home / "sub", real_home=probe_fake_home, base_env=alt_env,
+                )
+            )
+            sbpl_explicit = shadow_sandbox.build_sandbox_exec_profile(
+                Path(td) / "sb-root", base_env={"ALT_CODEX_HOME": str(alt_cli_home)}, hflow_home=custom_hf_home,
+            )
+            self.assertIn(str(alt_cli_home.resolve()), sbpl_explicit)
+            sbpl_base_env = shadow_sandbox.build_sandbox_exec_profile(
+                Path(td) / "sb-root", base_env=alt_env,
+            )
+            self.assertIn(str(alt_cli_home.resolve()), sbpl_base_env)
+
+            def _mutate_alt_home(cmd, **kw):
+                (alt_cli_home / "touch.txt").write_text("x", encoding="utf-8")
+                return subprocess.CompletedProcess(cmd, 0, "ok\n", "")
+
+            probe_alt = shadow_sandbox.run_shadow_probe(
+                "codex", ["codex", "--help"],
+                use_sandbox_exec=False,
+                hflow_home=custom_hf_home,
+                base_env={"ALT_CODEX_HOME": str(alt_cli_home)},
+                run_cmd=_mutate_alt_home,
+            )
+            self.assertFalse(probe_alt.ok)
+            self.assertFalse(probe_alt.host_untouched)
+            self.assertEqual(probe_alt.reason, "host_cli_home_mutated")
+
+            # 5) Trailing-space directory in CLI home env var is NOT stripped by snapshot/path/SBPL.
+            spaced_home = Path(td) / "codex-trailing-space "
+            spaced_home.mkdir(parents=True, exist_ok=True)
+            spaced_env = {"CODEX_HOME": str(spaced_home)}
+            spaced_snap_before = shadow_sandbox.snapshot_all_host_cli_homes_meta(
+                real_home=probe_fake_home, base_env=spaced_env,
+            )
+            self.assertEqual(spaced_snap_before["homes"]["env:CODEX_HOME"]["cli_home"], str(spaced_home))
+            (spaced_home / "changed.txt").write_text("1", encoding="utf-8")
+            spaced_snap_after = shadow_sandbox.snapshot_all_host_cli_homes_meta(
+                real_home=probe_fake_home, base_env=spaced_env,
+            )
+            self.assertFalse(shadow_sandbox.compare_host_cli_home_meta(spaced_snap_before, spaced_snap_after)["host_untouched"])
+            self.assertTrue(
+                shadow_sandbox.path_inside_protected_cli_home(
+                    spaced_home / "nested", real_home=probe_fake_home, base_env=spaced_env,
+                )
+            )
+            sbpl_spaced = shadow_sandbox.build_sandbox_exec_profile(
+                Path(td) / "sb-spaced", base_env=spaced_env,
+            )
+            self.assertIn(f'"{str(spaced_home.resolve())}"', sbpl_spaced)
+
+            # 6) `_run_live_smoke` with ledger recording enabled persists `failure_domain` and
+            #    non-unknown category (`sandbox_isolation`) for regular FAIL, TimeoutExpired, and
+            #    OSError/UnicodeDecodeError when host isolation is violated.
+            from hflow.ledger import Ledger as _IncLedger
+            inc_ledger = _IncLedger(Path(td) / "inc-smoke.db", Path(td) / "inc-runs")
+            with (
+                mock.patch.object(Path, "home", return_value=probe_fake_home),
+                mock.patch.dict(os.environ, {"CODEX_HOME": str(custom_codex_home)}, clear=False),
+            ):
+                def _mut_normal(cmd, **kw):
+                    (custom_codex_home / "inc-normal.txt").write_text("1", encoding="utf-8")
+                    return subprocess.CompletedProcess(cmd, 0, "ok\n", "")
+
+                r_norm = sf_mod._run_live_smoke(
+                    smoke_cli_metas, smoke_runner="codex", ledger=inc_ledger,
+                    record_incidents_flag=True, run_cmd=_mut_normal,
+                    sandbox_mode="host", custom_run_cmd=True,
+                )
+                self.assertEqual(r_norm.failure_domain, "host_cli_home_mutated")
+                incs_after_norm = inc_ledger.list_incidents(status=None)
+                self.assertTrue(any(
+                    i.get("category") == "sandbox_isolation" and i.get("failure_domain") == "host_cli_home_mutated"
+                    for i in incs_after_norm
+                ), incs_after_norm)
+
+                def _mut_timeout(cmd, **kw):
+                    (custom_codex_home / "inc-timeout.txt").write_text("2", encoding="utf-8")
+                    raise subprocess.TimeoutExpired(cmd=cmd, timeout=30)
+
+                r_to = sf_mod._run_live_smoke(
+                    smoke_cli_metas, smoke_runner="codex", ledger=inc_ledger,
+                    record_incidents_flag=True, run_cmd=_mut_timeout,
+                    sandbox_mode="host", custom_run_cmd=True,
+                )
+                self.assertEqual(r_to.failure_domain, "host_cli_home_mutated")
+                incs_after_to = inc_ledger.list_incidents(status=None)
+                self.assertTrue(any(
+                    "timed out and violated host isolation" in str(i.get("excerpt_redacted", ""))
+                    and i.get("category") == "sandbox_isolation"
+                    and i.get("failure_domain") == "host_cli_home_mutated"
+                    for i in incs_after_to
+                ), incs_after_to)
+
+            with (
+                mock.patch.object(Path, "home", return_value=probe_fake_home),
+                mock.patch.object(shadow_sandbox, "snapshot_all_host_cli_homes_meta", return_value=trunc_snap),
+            ):
+                r_exc = sf_mod._run_live_smoke(
+                    smoke_cli_metas, smoke_runner="codex", ledger=inc_ledger,
+                    record_incidents_flag=True,
+                    run_cmd=lambda *_a, **_k: (_ for _ in ()).throw(UnicodeDecodeError("utf-8", b"\xff", 0, 1, "bad")),
+                    sandbox_mode="host", custom_run_cmd=True,
+                )
+                self.assertEqual(r_exc.failure_domain, "host_cli_home_truncated")
+                incs_after_exc = inc_ledger.list_incidents(status=None)
+                self.assertTrue(any(
+                    i.get("category") == "sandbox_isolation"
+                    and i.get("failure_domain") == "host_cli_home_truncated"
+                    for i in incs_after_exc
+                ), incs_after_exc)
+
 
 if __name__ == "__main__":
     unittest.main()

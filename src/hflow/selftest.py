@@ -600,6 +600,10 @@ _RESOLUTION_HINTS: dict[str, str] = {
     "probe_timeout": (
         "Check network connectivity, local proxy settings, or CLI cold-start latency."
     ),
+    "sandbox_isolation": (
+        "Host CLI-home isolation was violated or unverified during probing; "
+        "run probes in default shadow sandbox mode and inspect host CLI home permissions/overrides."
+    ),
     "unknown": (
         "Inspect the redacted incident excerpt and run 'hflow selftest --tier all' for diagnostics."
     ),
@@ -615,6 +619,7 @@ _CATEGORY_FIXTURE_MAP: dict[str, tuple[str, str]] = {
     "auth_or_quota": ("auth", "record_runtime_failure"),
     "startup_fatal": ("startup_fatal", "detect_fatal_startup_error"),
     "probe_timeout": ("network", "record_runtime_failure"),
+    "sandbox_isolation": ("sandbox_isolation", "run_shadow_probe"),
     "repeated_qa_error": ("repeated_qa_error", "compute_error_fingerprint"),
     "unknown": ("unknown", "classify_incident"),
 }
@@ -623,6 +628,14 @@ _QUOTA_FAILOVER_HINT = (
     "Automatic failover switches to another healthy runner. "
     "Check the account quota and run 'hflow models show'."
 )
+
+
+_SANDBOX_ISOLATION_DOMAINS: frozenset[str] = frozenset((
+    "host_cli_home_mutated",
+    "host_cli_home_truncated",
+    "protected_host_cli_home",
+    "sandbox_exec_unused",
+))
 
 
 def classify_incident(
@@ -638,7 +651,9 @@ def classify_incident(
     quota_signal = dom == "quota_exhausted" or resources.is_quota_exhausted(redacted)
 
     category = ""
-    if quota_signal:
+    if dom in _SANDBOX_ISOLATION_DOMAINS:
+        category = "sandbox_isolation"
+    elif quota_signal:
         category = "auth_or_quota"
     elif src in ("qa_loop", "repeated_qa_error") or dom == "repeated_qa_error":
         category = "repeated_qa_error"
@@ -674,8 +689,13 @@ def classify_incident(
             category = "unknown"
 
     base_fp = qa_closeout.compute_error_fingerprint(redacted or src or dom or "empty")
-    fingerprint = hashlib.sha256(f"{category}:{base_fp}".encode("utf-8")).hexdigest()[:16]
-    hint = _QUOTA_FAILOVER_HINT if quota_signal else _RESOLUTION_HINTS.get(category, _RESOLUTION_HINTS["unknown"])
+    fp_key = f"{category}:{dom}:{base_fp}" if dom in _SANDBOX_ISOLATION_DOMAINS else f"{category}:{base_fp}"
+    fingerprint = hashlib.sha256(fp_key.encode("utf-8")).hexdigest()[:16]
+    hint = (
+        _RESOLUTION_HINTS["sandbox_isolation"]
+        if category == "sandbox_isolation"
+        else (_QUOTA_FAILOVER_HINT if quota_signal else _RESOLUTION_HINTS.get(category, _RESOLUTION_HINTS["unknown"]))
+    )
     return category, fingerprint, hint
 
 
@@ -705,6 +725,7 @@ def record_incident(
             {
                 "fingerprint": fingerprint,
                 "category": category,
+                "failure_domain": str(failure_domain or ""),
                 "runner_id": str(runner_id or ""),
                 "binary": str(binary or ""),
                 "model_id": _redact_model_id(str(model_id or "")),
@@ -1418,7 +1439,7 @@ def _wrap_shadow_discovery_run_cmd(
             base_env = kwargs.get("env")
             if kernel_enforced:
                 wrapped_cmd, used, _ = shadow_sandbox.wrap_sandbox_exec_cmd(
-                    cmd, probe_path, allow_network=True
+                    cmd, probe_path, allow_network=True, base_env=base_env,
                 )
                 if used:
                     kwargs["env"] = shadow_sandbox.build_shadow_discovery_env(
@@ -3523,6 +3544,23 @@ def _run_live_smoke(
             dur = int((time.monotonic() - started) * 1000)
             if not host_untouched or probe_reason in {"host_cli_home_mutated", "host_cli_home_truncated"}:
                 host_dom = probe_reason if probe_reason in {"host_cli_home_mutated", "host_cli_home_truncated"} else "host_cli_home_mutated"
+                if write_ledger is not None:
+                    rm.record_runtime_failure(
+                        effective_runner_id,
+                        f"live smoke timeout ({host_dom}): {exc}",
+                        binary=smoke_binary,
+                        model_id=smoke_model,
+                        policy=smoke_policy or None,
+                    )
+                    record_incident(
+                        write_ledger,
+                        text=f"Live smoke for {effective_runner_id} timed out and violated host isolation ({host_dom}): {exc}",
+                        runner_id=effective_runner_id,
+                        binary=smoke_binary,
+                        model_id=smoke_model,
+                        source="live_smoke",
+                        failure_domain=host_dom,
+                    )
                 return _annotate_live_smoke_result(
                     CheckResult(
                         id="l2.live_smoke",
@@ -3572,6 +3610,23 @@ def _run_live_smoke(
             dur = int((time.monotonic() - started) * 1000)
             if not host_untouched or probe_reason in {"host_cli_home_mutated", "host_cli_home_truncated"}:
                 host_dom = probe_reason if probe_reason in {"host_cli_home_mutated", "host_cli_home_truncated"} else "host_cli_home_mutated"
+                if write_ledger is not None:
+                    rm.record_runtime_failure(
+                        effective_runner_id,
+                        f"live smoke error ({host_dom}): {exc}",
+                        binary=smoke_binary,
+                        model_id=smoke_model,
+                        policy=smoke_policy or None,
+                    )
+                    record_incident(
+                        write_ledger,
+                        text=f"Live smoke for {effective_runner_id} failed and violated host isolation ({host_dom}): {exc}",
+                        runner_id=effective_runner_id,
+                        binary=smoke_binary,
+                        model_id=smoke_model,
+                        source="live_smoke",
+                        failure_domain=host_dom,
+                    )
                 return _annotate_live_smoke_result(
                     CheckResult(
                         id="l2.live_smoke",
@@ -3585,6 +3640,23 @@ def _run_live_smoke(
                     sandbox_mode=mode,
                     host_untouched=False,
                     sandbox_exec_used=sandbox_exec_used if mode == "shadow" else None,
+                )
+            if write_ledger is not None:
+                rm.record_runtime_failure(
+                    effective_runner_id,
+                    f"live smoke error ({exc.__class__.__name__}): {exc}",
+                    binary=smoke_binary,
+                    model_id=smoke_model,
+                    policy=smoke_policy or None,
+                )
+                record_incident(
+                    write_ledger,
+                    text=f"Live smoke for {effective_runner_id} failed ({exc.__class__.__name__}: {exc})",
+                    runner_id=effective_runner_id,
+                    binary=smoke_binary,
+                    model_id=smoke_model,
+                    source="live_smoke",
+                    failure_domain="cli_compat",
                 )
             return _annotate_live_smoke_result(
                 CheckResult(

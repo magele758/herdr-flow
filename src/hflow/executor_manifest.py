@@ -89,9 +89,9 @@ def canonical_cli_name(cli: str) -> str:
 def _hflow_home(hflow_home: Path | None = None) -> Path:
     if hflow_home is not None:
         return Path(hflow_home).expanduser()
-    env_home = os.environ.get("HFLOW_HOME", "").strip()
-    if env_home:
-        return Path(env_home).expanduser()
+    raw_env_home = os.environ.get("HFLOW_HOME", "")
+    if raw_env_home.strip():
+        return Path(raw_env_home).expanduser()
     return Path.home() / ".herdr" / "hflow"
 
 

@@ -103,10 +103,10 @@ _RATE_LIMIT_EXHAUSTION_RE = re.compile(
     re.IGNORECASE,
 )
 _QUOTA_WARNING_NONZERO_LEFT_RE = re.compile(
-    r"(?:(?<!\d)(?:[1-9]\d*(?:\.\d+)?|0\.\d*[1-9]\d*)\s*%\s*"
+    r"(?:(?<!\d)(?:[1-9]\d*(?:\.\d+)?|0\.0*[1-9]\d*)\s*%\s*"
     r"(?:of\s+(?:your\s+)?(?:[\w-]+\s+){0,3})?"
     r"(?:left|remaining|remains)\b"
-    r"|(?:remaining|left)\s*:\s*(?:[1-9]\d*(?:\.\d+)?|0\.\d*[1-9]\d*)\s*%)",
+    r"|(?:remaining|left)\s*:\s*(?:[1-9]\d*(?:\.\d+)?|0\.0*[1-9]\d*)\s*%)",
     re.IGNORECASE,
 )
 _QUOTA_UPGRADE_ONLY_RE = re.compile(r"upgrade\s+your\s+plan\s+to\s+continue", re.IGNORECASE)

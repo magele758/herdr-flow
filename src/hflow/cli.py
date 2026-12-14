@@ -2236,7 +2236,8 @@ def _cmd_executors_probe(args: argparse.Namespace, manifests: dict[str, Any]) ->
         _output(args, payload, _format_executors_probe(payload))
         return EXIT_FAILED
     if sandbox == "host":
-        before = shadow_sandbox.snapshot_all_host_cli_homes_meta()
+        hf_home = hflow_home()
+        before = _call_with_signature(shadow_sandbox.snapshot_all_host_cli_homes_meta, hflow_home=hf_home)
         try:
             proc = subprocess.run(
                 cmd,
@@ -2289,7 +2290,7 @@ def _cmd_executors_probe(args: argparse.Namespace, manifests: dict[str, Any]) ->
                 "reason": f"probe_error:{exc.__class__.__name__}",
             }
         finally:
-            after = shadow_sandbox.snapshot_all_host_cli_homes_meta()
+            after = _call_with_signature(shadow_sandbox.snapshot_all_host_cli_homes_meta, hflow_home=hf_home)
         comparison = shadow_sandbox.compare_host_cli_home_meta(before, after)
         payload["host_untouched"] = comparison["host_untouched"]
         if not payload["host_untouched"]:

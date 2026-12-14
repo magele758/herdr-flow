@@ -143,6 +143,7 @@ CREATE TABLE IF NOT EXISTS incidents (
     incident_id TEXT PRIMARY KEY,
     fingerprint TEXT NOT NULL,
     category TEXT NOT NULL,
+    failure_domain TEXT NOT NULL DEFAULT '',
     runner_id TEXT NOT NULL DEFAULT '',
     binary TEXT NOT NULL DEFAULT '',
     model_id TEXT NOT NULL DEFAULT '',
@@ -177,6 +178,7 @@ COMMIT;
 
 _RUNNER_TELEMETRY_EXTRA_COLUMNS: tuple[str, ...] = ("policy", "dialect", "scope_id")
 _ATTEMPT_EXTRA_COLUMNS: tuple[str, ...] = ("model_family",)
+_INCIDENTS_EXTRA_COLUMNS: tuple[str, ...] = ("failure_domain",)
 
 
 def _ensure_runner_telemetry_columns(db: sqlite3.Connection) -> None:
@@ -206,6 +208,22 @@ def _ensure_attempt_columns(db: sqlite3.Connection) -> None:
             continue
         try:
             db.execute(f"ALTER TABLE attempts ADD COLUMN {name} TEXT NOT NULL DEFAULT ''")
+        except sqlite3.OperationalError as exc:
+            if "duplicate column" not in str(exc).lower():
+                raise
+
+
+def _ensure_incidents_columns(db: sqlite3.Connection) -> None:
+    """Add structured failure_domain column on incident databases created before it existed."""
+    rows = db.execute("PRAGMA table_info(incidents)").fetchall()
+    if not rows:
+        return
+    present = {str(row[1]) for row in rows}
+    for name in _INCIDENTS_EXTRA_COLUMNS:
+        if name in present:
+            continue
+        try:
+            db.execute(f"ALTER TABLE incidents ADD COLUMN {name} TEXT NOT NULL DEFAULT ''")
         except sqlite3.OperationalError as exc:
             if "duplicate column" not in str(exc).lower():
                 raise
@@ -303,6 +321,7 @@ class Ledger:
             db.executescript(_SCHEMA)
             _ensure_runner_telemetry_columns(db)
             _ensure_attempt_columns(db)
+            _ensure_incidents_columns(db)
             _ensure_incidents_index(db)
 
     def _connect(self) -> sqlite3.Connection:
@@ -1129,6 +1148,7 @@ class Ledger:
         now = utc_now_iso()
         fingerprint = str(record["fingerprint"])
         category = str(record["category"])
+        failure_domain = str(record.get("failure_domain", ""))
         runner_id = str(record.get("runner_id", ""))
         binary = str(record.get("binary", ""))
         model_id = str(record.get("model_id", ""))
@@ -1142,12 +1162,13 @@ class Ledger:
         with self._write() as db:
             db.execute(
                 """INSERT INTO incidents
-                   (incident_id, fingerprint, category, runner_id, binary, model_id, host_id,
+                   (incident_id, fingerprint, category, failure_domain, runner_id, binary, model_id, host_id,
                     cli_version, run_id, formation, excerpt_redacted, count,
                     first_seen_at, last_seen_at, status, resolution_hint)
-                   VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?, 'open', ?)
+                   VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?, 'open', ?)
                    ON CONFLICT (fingerprint, runner_id, host_id, model_id) DO UPDATE SET
                        category = excluded.category,
+                       failure_domain = CASE WHEN excluded.failure_domain != '' THEN excluded.failure_domain ELSE incidents.failure_domain END,
                        binary = CASE WHEN excluded.binary != '' THEN excluded.binary ELSE incidents.binary END,
                        cli_version = CASE WHEN excluded.cli_version != '' THEN excluded.cli_version ELSE incidents.cli_version END,
                        run_id = CASE WHEN excluded.run_id != '' THEN excluded.run_id ELSE incidents.run_id END,
@@ -1158,7 +1179,7 @@ class Ledger:
                        status = CASE WHEN incidents.status = 'ignored' THEN 'ignored' ELSE 'open' END,
                        resolution_hint = CASE WHEN excluded.resolution_hint != '' THEN excluded.resolution_hint ELSE incidents.resolution_hint END""",
                 (
-                    incident_id, fingerprint, category, runner_id, binary, model_id, host_id,
+                    incident_id, fingerprint, category, failure_domain, runner_id, binary, model_id, host_id,
                     cli_version, run_id, formation, excerpt, now, now, hint,
                 ),
             )
