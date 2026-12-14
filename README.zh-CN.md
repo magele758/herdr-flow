@@ -393,16 +393,23 @@ hflow rules check --repo . --stage release
 
 - **入口与三档自主级别**：运行 `hflow deliver --run "$RUN_ID" [--plan|--approve|--resume]`，支持三档自主级别——**`manual`**（默认，只输出交付计划，绝不改动 Git 或远端）、**`judge`**（1 名异构高档 Release Judge；若 `risk_tier` 为 `high`/`critical` 且启用 `dual_for_high_risk` 则自动升格为双 Judge 共识）、**`strict`**（始终要求 2 名异构高档 Release Judge 全票一致放行）。可用 `hflow config set-delivery`、编排参数 `--delivery` / `--delivery-target` 或环境变量 `HFLOW_DELIVERY*` 配置。
 - **异构高档 Release Judge + 确定性 Python 安全护栏**：裁判默认从 `high` 档位（优先异于主执行器模型族）以无头只读方式输出结构化裁决（`ship | fix | ask_human | abort`），并叠加 LLM 裁判不可绕过的确定性 Python 护栏：硬门禁（`verify` / `qa` / `closeout` / `ui_verify` 等）任一未过一律禁发、脏 WIP 写边界隔离、最低置信度下限 `0.8`（`min_confidence`）、高风险/严格模式双 Judge 共识、敏感与破坏性模式扫描（拦截强推 `git push --force`、`rm -rf /`、生产确认参数与删库语句等），以及 PR 自动合入的 **CI 检查注册宽限窗口（45 秒）与精确截止时间控制**（防止 CI 尚未注册就过早自动合入，并以 `--match-head-commit` 锁定提交）。
+- **可配置裁判超时**：无头 Release Judge 默认超时 **300 秒**（钳制 `30–1800`）。可用 `hflow config set-delivery --judge-timeout <秒>`、单次 `hflow deliver --judge-timeout <秒>`、本机 `delivery.judge_timeout_secs`，或环境变量 `HFLOW_DELIVERY_JUDGE_TIMEOUT_SECS` 覆盖。
+- **裁判弹性、故障转移与并行双审**：无头裁判若因无效 `--model` 失败（例如 `agy` 账号未识别已固定模型），会自动剥离 `--model` 并重试一次。遇到超时、认证失败、无效模型、配额异常或进程崩溃时，自动异构故障转移到健康候选；已解析出的真实裁决（`ship` / `fix` / `ask_human` / `abort`）不会触发故障转移。双裁判并行执行。
+- **`judging` 崩溃安全与过期回收**：裁判过程中断或异常时，交付记录会从 `judging` 收敛，避免留下僵尸行。`hflow deliver` 与 `hflow prune` 会按 `max(900 秒, 3 × 裁判超时)` 回收过期 `judging`；`prune` 默认只出计划，`--apply` 才把过期记录标为 `failed`，且从不删除交付行或判决。
+- **交付记录管理**：`hflow deliver --list [--run] [--status]` 列出记录并先收敛过期 `judging`；`--status` 配合 `--list` / `--dismiss-stale` 按状态筛选（支持逗号分隔）；`--dismiss <DELIVERY_ID> [--reason ...]` 将未完成记录标为 `cancelled`（已 `delivered` 不可驳回）；`--dismiss-stale [--plan] [--older-than-hours N] [--reason ...] [--status ...]` 批量归档未完成历史记录，`--plan` 仅预览。
 - **6 种交付目标与发布/回滚闭环**：支持 `local_commit`、`local_merge`、`push_branch`、`open_pr`、`pr_auto_merge`（默认目标）与 `custom_ship`；结合仓库私有规则（`hflow rules init-delivery`）可声明 `ship_steps`（或 agent 模式的 `ship_instructions`）、`post_ship_verify` 发布后验证与失败自动执行的 `rollback_command`，交付记录持久化在 SQLite `deliveries` 表。
 - **红线升级人工（`needs_human`）**：遇到硬门禁失败、脏 WIP 冲突、裁判分歧、低置信度或命中敏感动作时，立即暂停在 `needs_human`，在终端输出结构化升级报告，并向 Plannotator Inbox 发送幂等 `:::question` 决策卡；人工审核确认后通过 `hflow deliver --run "$RUN_ID" --approve` 或 `--resume` 继续执行。
 
 ```bash
-hflow config set-delivery --autonomy judge --default-target pr_auto_merge
+hflow config set-delivery --autonomy judge --default-target pr_auto_merge --judge-timeout 300
 hflow rules init-delivery --repo . --target pr_auto_merge --autonomy judge
 hflow deliver --run "$RUN_ID" --plan        # 先预览自主交付计划，零副作用
-hflow deliver --run "$RUN_ID"               # 由异构高档 Release Judge 评审并按标准落地
+hflow deliver --run "$RUN_ID" --judge-timeout 300  # 由异构高档 Release Judge 评审并按标准落地
 hflow deliver --run "$RUN_ID" --approve     # 人工审核 Inbox 决策卡后批准放行
 hflow deliver --run "$RUN_ID" --resume      # 从中断或 needs_human 的交付记录续跑
+hflow deliver --list --status needs_human,judging  # 列出记录并先回收过期 judging
+hflow deliver --dismiss "$DELIVERY_ID" --reason "过期人工升级"
+hflow deliver --dismiss-stale --plan --older-than-hours 24
 ```
 
 ### UI 与自动化工作流录像验证（`hflow ui-verify`）
@@ -426,7 +433,7 @@ flowchart LR
   - `--command`（注入 `$HFLOW_UI_VERIFY_DIR` 执行 Shell 命令，测试/工作流脚本须把 `.mp4`/`.webm` 及可选 `telemetry.json` 写入该目录）；
   - `--video`（直接审查已有 `.mp4`/`.webm`，可选 `--telemetry` 与 `--context`）。
 - **功能验收标准**：重复传入 `--ui-criteria "<标准>"`（`run` 与各队形快捷命令同样支持），审查模型会逐条返回 `criteria_results`——`pass`、`fail` 或 `unverified`，附证据与时间戳，而不只是泛化的视觉缺陷。`--ui-dual-review` 启用第二审查员复核关键帧。自动 VLM 链为 `agy`（Gemini 族，原生视频）→ `codex` → `grok`（仅关键帧图像）；可用 `--reviewer` 与 `--review-mode auto|hybrid|video|keyframes` 覆盖。
-- **维护清理（`hflow prune`）**：计划优先的磁盘与终端回收，覆盖 UI 草稿、过期或超额录像、已结束或失联 run 的孤儿 Worker 终端以及遗留的 `hflow-*` 临时目录。未传 `--apply` 时只打印 dry-run 计划；用 `--days`（默认 `7`）、`--max-mb`（默认 `500`）、`--tmp-hours`（默认 `24`）调整，并以 `--no-tmp`、`--no-media`、`--no-scratch`、`--no-terminals` 跳过对应类别。JSON 判决与活跃 run 会被保留，且从不跟随符号链接。
+- **维护清理（`hflow prune`）**：计划优先的磁盘与终端回收，覆盖 UI 草稿、过期或超额录像、已结束或失联 run 的孤儿 Worker 终端以及遗留的 `hflow-*` 临时目录；同时规划并回收账本中过期僵尸 `judging` 交付（默认阈值 `max(900 秒, 3 × 裁判超时)`）。未传 `--apply` 时只打印 dry-run 计划；用 `--days`（默认 `7`）、`--max-mb`（默认 `500`）、`--tmp-hours`（默认 `24`）调整，并以 `--no-tmp`、`--no-media`、`--no-scratch`、`--no-terminals` 跳过对应类别。`--apply` 才把过期 `judging` 标为 `failed`。JSON 判决、交付行与活跃 run 会被保留，且从不跟随符号链接。
 - **门禁策略与收尾衔接**：支持 `on_fail`（`block` | `once` | `warn`）、`block_on`（`p0` | `p1` | `never`）、`on_inconclusive`（`warn` | `block`）及 CLI `--required`（使 `not_run`/`skipped_unavailable` 以退出码 `1` 失败）。采集退出码与收尾门禁相互独立：例如采集报错若写入了 `inconclusive` 判决，在默认策略下仍可阻断 `closeout --apply`；缺少必需证据或过期的 `waive` 同样阻断。独立调用 `hflow ui-verify --run "$RUN_ID"` 时，请将 `--repo` 指向交付 worktree（或直接在队形 spec 中启用集成 `uiVerify`），确保判决 `subject_sha` 与收尾核对的 worktree `HEAD` 一致。
 - **可回放证据与可审计放行**：`hflow ui-verify show --run "$RUN_ID" --open` 启动启用媒体回放的 `hflow ui`，在图中选中带 `ui_visual` 判决的节点即可在检查器中播放 SHA-256 校验的 HTTP 206 `<video controls>`（超限视频或 `keyframes` 模式可能只发布关键帧）并按时间戳跳转缺陷；人工放行通过 `hflow ui-verify waive --run "$RUN_ID" --reason "已核实录屏符合预期"` 记录。
 - **安全边界**：内置 `--url` 录制默认将目标 URL 与经 Playwright 路由的 HTTP(S) 子请求限定在回环地址（远端需显式 `--allow-remote`；该拦截基于路由过滤而非浏览器级全网隔离，Service Worker 仍启用）。自定义 `--command` 以 Shell 命令执行。自动脱敏覆盖文本遥测、日志与判决，录像和关键帧作为常规媒体产物发布（`O_NOFOLLOW`、SHA-256 校验）。自动化试跑遵循 [`skill/SKILL.md`](skill/SKILL.md) 护栏：停在不可逆提交、扣费、登录墙与验证码之前。
@@ -575,7 +582,7 @@ hflow ui --run "$RUN_ID"
 | 编排调度 | `hflow decompose` | 契约优先流式 DAG 分片拆解快捷命令 |
 | 编排调度 | `hflow audit` | 冻结 SHA 隔离只读盲审快捷命令 |
 | 编排调度 | `hflow closeout` | 带 `--run` 时计划优先收尾；仅加 `--apply` 改动 Git / PR |
-| 编排调度 | `hflow deliver` | 自主交付与异构高档 Release Judge（`--plan`、`--approve`、`--resume`、`--autonomy`、`--delivery-target`、`--no-inbox`） |
+| 编排调度 | `hflow deliver` | 自主交付与异构高档 Release Judge（`--plan`、`--approve`、`--resume`、`--autonomy`、`--delivery-target`、`--no-inbox`、`--judge-timeout`、`--list`、`--status`、`--dismiss`、`--dismiss-stale`、`--older-than-hours`、`--reason`） |
 | 数据面 | `hflow mention` | 在绑定 run 内发送持久化 `@mention` |
 | 数据面 | `hflow note` | `add` · `next`（发布不可变 `Next` 检查点） |
 | 数据面 | `hflow wait` | 等待 run 事件（`--for`、`--quorum`、`--heterogeneous`）或 v1 `--batch` |
@@ -593,7 +600,7 @@ hflow ui --run "$RUN_ID"
 | 模型与规则 | `hflow cursor-models` | 列出 `cursor-agent` 本机可用模型 ID |
 | 模型与规则 | `hflow agy-switch` | 官方 `agy` OAuth 切号（`logout` / `login --no-browser` / `usage`）+ 本机 Shell 托管 Herdr `agy` 终端优雅原地重载（`agy -r <uuid>` / `agy -c`；`--dry-run`、`--reload-only`、`--include-working`、`--continue-only`、`--no-reload`、`-f`、`--json`） |
 | 验证与演进 | `hflow ui-verify` | UI / 工作流录像验证（`--ui-criteria` 功能验收、`--ui-dual-review`、`--reviewer`、`--review-mode`；自动 VLM 链 `agy` → `codex` → `grok`）；子命令 `show`、`waive` |
-| 验证与演进 | `hflow prune` | 计划优先的磁盘与孤儿终端回收：UI 草稿、过期录像、孤儿 Worker 终端与遗留临时目录（`--days`、`--max-mb`、`--tmp-hours`、`--no-tmp` / `--no-media` / `--no-scratch` / `--no-terminals`；`--apply` 才删除；保留判决） |
+| 验证与演进 | `hflow prune` | 计划优先的磁盘与孤儿终端回收：UI 草稿、过期录像、孤儿 Worker 终端与遗留临时目录，并规划/回收过期僵尸 `judging` 交付（`--days`、`--max-mb`、`--tmp-hours`、`--no-tmp` / `--no-media` / `--no-scratch` / `--no-terminals`；`--apply` 才删除或回收；保留判决与交付行） |
 | 验证与演进 | `hflow doctor` | 本机主机、Herdr、CLI 与模型栈实时体检 |
 | 验证与演进 | `hflow selftest` | `--tier l0\|l1\|l2\|l3\|all-offline\|all`、`--repo-tests`、`--require-cli`、`--live-smoke`、`--smoke-runner`、`--model`、`--sandbox shadow\|host`（默认 `shadow`）、`--no-record` |
 | 验证与演进 | `hflow evolve` | `status` · `recommend` · `apply` · `export-fixture` · `dismiss` |
@@ -627,6 +634,7 @@ hflow ui --run "$RUN_ID"
 | `HFLOW_DELIVERY` | 覆盖自主交付级别（`manual`、`judge` 或 `strict`；默认 `manual`） |
 | `HFLOW_DELIVERY_TARGET` | 覆盖自主交付默认目标（`local_commit`、`local_merge`、`push_branch`、`open_pr`、`pr_auto_merge` 或 `custom_ship`；默认 `pr_auto_merge`） |
 | `HFLOW_DELIVERY_INBOX` | 设为 `0`/`false`/`no`/`off` 或 `1`/`true`/`yes`/`on` 覆盖 `delivery.notify_inbox`（`needs_human` 时是否发 Plannotator Inbox 决策卡，默认 `true`） |
+| `HFLOW_DELIVERY_JUDGE_TIMEOUT_SECS` | 覆盖 Release Judge 无头裁判超时秒数（默认 `300`，钳制 `30–1800`） |
 | `HFLOW_DISABLE_ADAPT_HOOKS` | 设为 `1` 关闭任务后 / 运行后本地执行器适配钩子与漂移事件落盘 |
 | `HFLOW_VIZ` | 设为 `0`（`false`/`off`/`no`）关闭自动图谱发布与 Herdr 后台开页 |
 | `HFLOW_GIT_HUB_HOST` / `HFLOW_GIT_HUB_BASE` | 多机集群可选 SSH 裸仓 Git Hub（未设时按需回退 `origin`） |
@@ -696,6 +704,7 @@ hflow ui --run "$RUN_ID"
     "min_confidence": 0.8,
     "max_fix_rounds": 2,
     "ci_timeout_secs": 900,
+    "judge_timeout_secs": 300,
     "notify_inbox": true,
     "notify_on_delivered": false
   }
