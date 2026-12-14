@@ -622,6 +622,12 @@ class HerdrFleetWorkerExecutor:
                 ol = frame[4]
                 if start < ol < err_line:
                     unclosable_out.add(ol)
+        if first_popped_child_line is not None and first_popped_child_line > start:
+            # Root object never closed while an independent child object/array on a later line
+            # completed cleanly: stop before that outermost child so standalone 429 JSON objects
+            # are parsed even if a subsequent log/event line triggered syntax_error.
+            prefix_count = first_popped_child_line - start
+            return None, first_popped_child_line, "".join(buf_parts[:prefix_count]).strip()
         if syntax_error:
             if idx > start and entered_clean and pos <= first_non_ws_col:
                 # Error occurred at the very start of an independent line `idx`: stop before `idx`
@@ -632,11 +638,6 @@ class HerdrFleetWorkerExecutor:
             # Unterminated string never closed through EOF: only treat line `start` as the
             # truncated JSON fragment so subsequent plain-text diagnostics remain scannable.
             return None, start + 1, raw_lines[start].strip()
-        if first_popped_child_line is not None and first_popped_child_line > start:
-            # Root object never closed while an independent child object/array on a later line
-            # completed cleanly: stop before that child so standalone 429 JSON objects are parsed.
-            prefix_count = first_popped_child_line - start
-            return None, first_popped_child_line, "".join(buf_parts[:prefix_count]).strip()
         return None, idx, "".join(buf_parts).strip()
 
     @classmethod

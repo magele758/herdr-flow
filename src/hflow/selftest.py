@@ -3521,6 +3521,22 @@ def _run_live_smoke(
                         probe_reason = host_change_reason
         except subprocess.TimeoutExpired as exc:
             dur = int((time.monotonic() - started) * 1000)
+            if not host_untouched or probe_reason in {"host_cli_home_mutated", "host_cli_home_truncated"}:
+                host_dom = probe_reason if probe_reason in {"host_cli_home_mutated", "host_cli_home_truncated"} else "host_cli_home_mutated"
+                return _annotate_live_smoke_result(
+                    CheckResult(
+                        id="l2.live_smoke",
+                        tier="l2",
+                        status="FAIL",
+                        duration_ms=dur,
+                        summary=f"Live smoke for {runner_id} timed out and violated host isolation ({host_dom})",
+                        detail=str(exc),
+                        failure_domain=host_dom,
+                    ),
+                    sandbox_mode=mode,
+                    host_untouched=False,
+                    sandbox_exec_used=sandbox_exec_used if mode == "shadow" else None,
+                )
             if write_ledger is not None:
                 rm.record_runtime_failure(
                     effective_runner_id,
@@ -3547,6 +3563,38 @@ def _run_live_smoke(
                     summary=f"Live smoke timed out for {runner_id} (30s)",
                     detail=str(exc),
                     failure_domain="probe_timeout",
+                ),
+                sandbox_mode=mode,
+                host_untouched=host_untouched,
+                sandbox_exec_used=sandbox_exec_used if mode == "shadow" else None,
+            )
+        except (OSError, UnicodeError, ValueError) as exc:
+            dur = int((time.monotonic() - started) * 1000)
+            if not host_untouched or probe_reason in {"host_cli_home_mutated", "host_cli_home_truncated"}:
+                host_dom = probe_reason if probe_reason in {"host_cli_home_mutated", "host_cli_home_truncated"} else "host_cli_home_mutated"
+                return _annotate_live_smoke_result(
+                    CheckResult(
+                        id="l2.live_smoke",
+                        tier="l2",
+                        status="FAIL",
+                        duration_ms=dur,
+                        summary=f"Live smoke for {runner_id} failed and violated host isolation ({host_dom})",
+                        detail=str(exc),
+                        failure_domain=host_dom,
+                    ),
+                    sandbox_mode=mode,
+                    host_untouched=False,
+                    sandbox_exec_used=sandbox_exec_used if mode == "shadow" else None,
+                )
+            return _annotate_live_smoke_result(
+                CheckResult(
+                    id="l2.live_smoke",
+                    tier="l2",
+                    status="FAIL",
+                    duration_ms=dur,
+                    summary=f"Live smoke for {runner_id} failed ({exc.__class__.__name__}: {exc})",
+                    detail=str(exc),
+                    failure_domain="cli_compat",
                 ),
                 sandbox_mode=mode,
                 host_untouched=host_untouched,

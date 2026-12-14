@@ -764,7 +764,15 @@ def _validate_isolation(
         "CODEX_HOME", "CLAUDE_CONFIG_DIR", "CURSOR_CONFIG_DIR",
         "GROK_HOME", "OMP_HOME", "OMP_CODING_AGENT_DIR", "GEMINI_HOME",
     }
-    home_env_key = str(isolation.get("home_env") or "").strip().upper()
+    raw_home_env = isolation.get("home_env")
+    if raw_home_env is not None and not isinstance(raw_home_env, str):
+        errors.append("isolation.home_env must be a string")
+    elif isinstance(raw_home_env, str) and raw_home_env:
+        if "\x00" in raw_home_env or not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", raw_home_env.strip()):
+            errors.append(
+                f"isolation.home_env {raw_home_env!r} must be a valid env var name without NUL bytes"
+            )
+    home_env_key = str(raw_home_env or "").strip().upper()
     if home_env_key:
         protected_env.add(home_env_key)
     disable_env = isolation.get("disable_autoupdate_env")

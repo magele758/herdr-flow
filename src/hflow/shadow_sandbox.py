@@ -10,6 +10,7 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 import os
 from pathlib import Path
+import re
 import secrets
 import shutil
 import stat
@@ -179,7 +180,13 @@ def build_shadow_env(
             v = "" if value is None else str(value)
             if not _is_blocked_shadow_env_entry(k, v, blocked_keys):
                 env[k] = v
-        if home_env and home_env.upper() != "HOME":
+        if (
+            home_env
+            and "\x00" not in home_env
+            and re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", home_env)
+            and home_env.upper() not in {"HOME", "TMPDIR", "HFLOW_HOME"}
+            and not home_env.upper().startswith("XDG_")
+        ):
             env[home_env] = str(layout["cli_home"])
     if norm == "omp":
         env["OMP_HOME"] = str(layout["root"] / ".omp")
@@ -226,6 +233,8 @@ def build_shadow_discovery_env(
     env["TMPDIR"] = str(layout["tmp"])
     env["XDG_CACHE_HOME"] = str(layout["xdg_cache"])
     env["XDG_STATE_HOME"] = str(layout["xdg_state"])
+    for xdg_extra in ("XDG_RUNTIME_DIR", "XDG_CONFIG_DIRS", "XDG_DATA_DIRS"):
+        env.pop(xdg_extra, None)
     if hflow_home is not None:
         env["HFLOW_HOME"] = str(Path(hflow_home).expanduser())
     norm = _canonical_cli(cli)
@@ -242,8 +251,6 @@ def build_shadow_discovery_env(
         dst_agent = prepare_omp_shadow_agent_dir(Path(probe_root))
         for var in _CLI_HOME_ENV_VARS:
             env.pop(var, None)
-        for xdg_extra in ("XDG_RUNTIME_DIR", "XDG_CONFIG_DIRS", "XDG_DATA_DIRS"):
-            env.pop(xdg_extra, None)
         env["HOME"] = str(layout["root"])
         env["XDG_CONFIG_HOME"] = str(layout["xdg_config"])
         env["XDG_DATA_HOME"] = str(layout["xdg_data"])

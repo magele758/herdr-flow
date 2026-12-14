@@ -8441,6 +8441,96 @@ class HerdrAppModProbeTests(unittest.TestCase):
             self.assertEqual(sp_uni.reason, "host_cli_home_truncated")
             self.assertFalse(Path(sp_uni.probe_root).exists())
 
+            # (r) vrd-ab9f9e2ce256 regressions (all 3 P1s):
+            # 1) Truncated command_execution + formatted 429 with nested details array + trailing log/JSONL
+            #    (including space-before-colon `"type" : "error"` and typeless `{"error": ...}` objects).
+            for label, err_obj in (
+                (
+                    "space-before-colon",
+                    '{\n  "type" : "error",\n  "error": {\n    "details": [\n      {\n        "reason": "RL"\n      }\n    ],\n    "message": "HTTP 429 Too Many Requests"\n  }\n}\n',
+                ),
+                (
+                    "typeless-error",
+                    '{\n  "error": {\n    "details": [\n      {\n        "reason": "RL"\n      }\n    ],\n    "message": "HTTP 429 Too Many Requests"\n  }\n}\n',
+                ),
+            ):
+                trailing_blob = (
+                    '{"type":"item.completed","item":{"type":"command_execution","aggregated_output":\n'
+                    + err_obj
+                    + "trailing diagnostic line\n"
+                )
+                self.assertTrue(
+                    HerdrFleetWorkerExecutor.detect_headless_success_quota(trailing_blob, ""), msg=label,
+                )
+                self.assertTrue(
+                    HerdrFleetWorkerExecutor._detect_audit_quota(trailing_blob, ""), msg=label,
+                )
+
+            # 2) Non-OMP discovery env strips XDG_RUNTIME_DIR / XDG_CONFIG_DIRS / XDG_DATA_DIRS, and
+            #    NUL-byte `isolation.home_env` is rejected by manifest validation and skipped in shadow env.
+            for cli_name in ("cursor-agent", "claude"):
+                disc_env = shadow_sandbox.build_shadow_discovery_env(
+                    cli_name,
+                    iso_probe_dir,
+                    base_env={
+                        "HOME": "/host/home",
+                        "XDG_RUNTIME_DIR": "/host/run",
+                        "XDG_CONFIG_DIRS": "/host/etc/xdg",
+                        "XDG_DATA_DIRS": "/host/usr/share",
+                    },
+                )
+                for bad_xdg in ("XDG_RUNTIME_DIR", "XDG_CONFIG_DIRS", "XDG_DATA_DIRS"):
+                    self.assertNotIn(bad_xdg, disc_env, msg=f"{cli_name}:{bad_xdg}")
+            bad_home_env_m = {"cli": "cursor-agent", "isolation": {"home_env": "BAD\x00HOME"}}
+            self.assertTrue(any("home_env" in e for e in em_mod.validate_manifest_dict(bad_home_env_m)))
+            with mock.patch.object(
+                em_mod,
+                "get_isolation_spec",
+                return_value=em_mod.IsolationSpec(home_env="BAD\x00HOME"),
+            ):
+                s_env_nul = shadow_sandbox.build_shadow_env("cursor-agent", iso_probe_dir, base_env={"HOME": "/host"})
+            self.assertNotIn("BAD\x00HOME", s_env_nul)
+
+            # 3) Explicit host mode in `executors probe` and L2 `live-smoke` preserves host snapshot
+            #    failures on `UnicodeDecodeError`, `ValueError`, and `TimeoutExpired`.
+            import types
+            from hflow import cli as cli_mod
+            host_probe_args = types.SimpleNamespace(
+                cli="codex", model="gpt-6.2-sol", sandbox="host", json=True, quiet=True,
+            )
+            manifests_map = em_mod.load_executor_manifests()
+            with (
+                mock.patch.object(cli_mod, "_executor_binary_available", return_value=True),
+                mock.patch.object(cli_mod.subprocess, "run", side_effect=UnicodeDecodeError("utf-8", b"\xff", 0, 1, "bad")),
+                mock.patch.object(shadow_sandbox, "snapshot_all_host_cli_homes_meta", return_value=trunc_snap),
+                mock.patch.object(cli_mod, "_output") as out_mock,
+            ):
+                rc_hp = cli_mod._cmd_executors_probe(host_probe_args, manifests_map)
+            self.assertNotEqual(rc_hp, 0)
+            hp_payload = out_mock.call_args[0][1]
+            self.assertEqual(hp_payload.get("reason"), "host_cli_home_truncated")
+
+            smoke_cli_metas = {"codex": {"installed": True, "path": "/usr/local/bin/codex", "healthy": True}}
+            for exc_obj in (
+                UnicodeDecodeError("utf-8", b"\xff", 0, 1, "bad"),
+                ValueError("embedded null byte"),
+                subprocess.TimeoutExpired(["codex"], 30),
+            ):
+                with (
+                    mock.patch.object(sf_mod, "_snapshot_all_host_cli_homes", return_value=trunc_snap),
+                ):
+                    ls_chk = sf_mod._run_live_smoke(
+                        smoke_cli_metas,
+                        smoke_runner="codex",
+                        ledger=None,
+                        record_incidents_flag=False,
+                        run_cmd=mock.MagicMock(side_effect=exc_obj),
+                        sandbox_mode="host",
+                        custom_run_cmd=True,
+                    )
+                self.assertEqual(ls_chk.status, "FAIL", msg=type(exc_obj).__name__)
+                self.assertEqual(ls_chk.failure_domain, "host_cli_home_truncated", msg=type(exc_obj).__name__)
+
 
 if __name__ == "__main__":
     unittest.main()

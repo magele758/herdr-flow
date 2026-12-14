@@ -2279,6 +2279,15 @@ def _cmd_executors_probe(args: argparse.Namespace, manifests: dict[str, Any]) ->
                 "returncode": None,
                 "reason": f"os_error:{exc.__class__.__name__}",
             }
+        except (UnicodeError, ValueError) as exc:
+            payload = {
+                "ok": False,
+                "cli": name,
+                "model_id": model_id,
+                "sandbox_mode": "host",
+                "returncode": None,
+                "reason": f"probe_error:{exc.__class__.__name__}",
+            }
         finally:
             after = shadow_sandbox.snapshot_all_host_cli_homes_meta()
         comparison = shadow_sandbox.compare_host_cli_home_meta(before, after)
