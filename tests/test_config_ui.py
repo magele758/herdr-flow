@@ -223,13 +223,17 @@ class ConfigUiTests(unittest.TestCase):
         self.assertEqual(bootstrap["state"]["worker_view"]["default_view"], "split")
 
     def test_delivery_mutation_state_validation_and_html(self):
-        for key in ("HFLOW_DELIVERY", "HFLOW_DELIVERY_TARGET", "HFLOW_DELIVERY_INBOX"):
+        for key in (
+            "HFLOW_DELIVERY", "HFLOW_DELIVERY_TARGET", "HFLOW_DELIVERY_INBOX",
+            "HFLOW_DELIVERY_JUDGE_TIMEOUT_SECS",
+        ):
             previous = os.environ.pop(key, None)
             if previous is not None:
                 self.addCleanup(os.environ.__setitem__, key, previous)
         fresh = config_ui.get_config_state(**self.options)["delivery"]
         self.assertEqual(fresh["autonomy"], "manual")
         self.assertEqual(fresh["default_target"], "pr_auto_merge")
+        self.assertEqual(fresh["judge_timeout_secs"], 300)
         self.assertEqual(fresh["autonomy_modes"], ["manual", "judge", "strict"])
         self.assertIn("custom_ship", fresh["targets"])
         self.assertEqual(fresh["judge_slot_options"][0], "high")
@@ -296,6 +300,56 @@ class ConfigUiTests(unittest.TestCase):
         bootstrap = json.loads(html.split('<script id="bootstrap" type="application/json">', 1)[1].split("</script>", 1)[0])
         self.assertEqual(bootstrap["state"]["delivery"]["autonomy"], "judge")
         self.assertEqual(bootstrap["state"]["delivery"]["judge_slot_options"][0], "high")
+        self.assertEqual(bootstrap["state"]["delivery"]["judge_timeout_secs"], 300)
+
+    def test_delivery_judge_timeout_secs_validation_reset_and_html(self):
+        for key in ("HFLOW_DELIVERY_JUDGE_TIMEOUT_SECS",):
+            previous = os.environ.pop(key, None)
+            if previous is not None:
+                self.addCleanup(os.environ.__setitem__, key, previous)
+        fresh = config_ui.get_config_state(**self.options)["delivery"]
+        self.assertEqual(fresh["judge_timeout_secs"], 300)
+        self.assertFalse(self.config_path.exists())
+
+        for value in (30, 300, 1800):
+            with self.subTest(value=value):
+                state = self.mutate("set_delivery", judge_timeout_secs=value)
+                self.assertEqual(state["delivery"]["judge_timeout_secs"], value)
+                stored = json.loads(self.config_path.read_text(encoding="utf-8"))["delivery"]
+                self.assertEqual(stored["judge_timeout_secs"], value)
+                self.assertIsInstance(stored["judge_timeout_secs"], int)
+
+        before = self.config_path.read_bytes()
+        rejected = (
+            {"judge_timeout_secs": True},
+            {"judge_timeout_secs": False},
+            {"judge_timeout_secs": 29},
+            {"judge_timeout_secs": 1801},
+            {"judge_timeout_secs": "300"},
+            {"judge_timeout_secs": 300.0},
+            {"judge_timeout_secs": 30.5},
+        )
+        for payload in rejected:
+            with self.subTest(payload=payload):
+                with self.assertRaisesRegex(ValueError, "judge_timeout_secs must be an integer between 30 and 1800"):
+                    self.mutate("set_delivery", **payload)
+                self.assertEqual(self.config_path.read_bytes(), before)
+
+        state = self.mutate("reset_delivery")
+        self.assertEqual(state["delivery"]["judge_timeout_secs"], 300)
+        self.assertNotIn("delivery", json.loads(self.config_path.read_text(encoding="utf-8")))
+
+        self.mutate("set_delivery", judge_timeout_secs=30)
+        html = config_ui.render_config_html(initial_state=config_ui.get_config_state(**self.options))
+        self.assertIn("judge_timeout_secs", html)
+        self.assertIn("d.judge_timeout_secs??300", html)
+        self.assertIn("{type:'number',min:'30',max:'1800',step:'1',required:true}", html)
+        self.assertIn("judge_timeout_secs:judgeTimeout.valueAsNumber", html)
+        self.assertIn("field('裁判超时（秒）',judgeTimeout)", html)
+        self.assertIn("mutate('set_delivery',changes)", html)
+        self.assertIn("mutate('reset_delivery')", html)
+        bootstrap = json.loads(html.split('<script id="bootstrap" type="application/json">', 1)[1].split("</script>", 1)[0])
+        self.assertEqual(bootstrap["state"]["delivery"]["judge_timeout_secs"], 30)
 
     def test_refresh_catalog_publishes_discovery_without_writing_config(self):
         with patch.object(model_stack, "discover_all_clis", return_value=self.catalog()) as discover:
