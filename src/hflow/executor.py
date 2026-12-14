@@ -188,6 +188,7 @@ class HerdrFleetWorkerExecutor:
 
     _JSON_OUTSIDE_STR_CHARS = frozenset('{}[]:," \t\r\n0123456789.-+eEtruefalsn')
     _JSON_NUMBER_RE = re.compile(r"-?(?:0|[1-9][0-9]*)(?:\.[0-9]+)?(?:[eE][+-]?[0-9]+)?", re.ASCII)
+    _JSON_NUM_SPAN_RE = re.compile(r"[-0-9.+eE]+", re.ASCII)
 
     @staticmethod
     def _scan_json_string_end(s: str, pos: int) -> int:
@@ -205,27 +206,39 @@ class HerdrFleetWorkerExecutor:
         return -1
 
     @classmethod
-    def _parse_json_iterative(
+    def _parse_json_lines_iterative(
         cls,
-        raw_json: str,
+        raw_lines: list[str],
+        start: int,
+        block_skip: list[bool] | None = None,
         *,
         max_keep_depth: int = 5,
-    ) -> tuple[bool, Any]:
-        """Strict RFC 8259 iterative JSON parser (zero recursion, O(len)).
+        max_lines: int | None = None,
+        unclosable_out: set[int] | None = None,
+    ) -> tuple[Any | None, int, str]:
+        """Unified strict RFC 8259 incremental line-by-line JSON parser (zero recursion, amortized O(chars)).
 
-        Validates the entire document strictly (matching brackets, mandatory commas/colons,
-        valid string escapes/numbers/literals, no trailing garbage) while materializing Python
-        containers up to ``max_keep_depth`` so arbitrarily deep subtrees never trigger
-        ``RecursionError`` or lose shallow top-level/error fields.
+        Validates strict RFC 8259 grammar across single-line or arbitrarily terminal-wrapped JSON
+        objects/arrays while materializing containers up to ``max_keep_depth``. On syntax error or
+        unclosed EOF, records provably failing interior opening lines in ``unclosable_out`` so
+        nested malformed streams never degrade to O(N^2).
         """
-        s = raw_json
-        n = len(s)
-        pos = 0
+        n = len(raw_lines)
+        limit = n if max_lines is None else min(n, start + max_lines)
+        # Frame: [bracket_ch, container_or_None, state, pending_key, open_line_idx]
         # States: 0=OBJ_START, 1=OBJ_KEY, 2=OBJ_COLON, 3=OBJ_VAL, 4=OBJ_NEXT, 5=ARR_START, 6=ARR_VAL, 7=ARR_NEXT
         stack: list[list[Any]] = []
         has_root = False
         root_val: Any = None
+        in_str = False
+        str_escape = False
+        str_for_key = False
+        str_parts: list[str] = []
+        pending_tok = ""
+        buf_parts: list[str] = []
+        syntax_error = False
         num_re = cls._JSON_NUMBER_RE
+        num_span_re = cls._JSON_NUM_SPAN_RE
 
         def _attach(val: Any) -> bool:
             nonlocal has_root, root_val
@@ -251,154 +264,345 @@ class HerdrFleetWorkerExecutor:
             top[2] = 7
             return True
 
-        while pos < n:
-            while pos < n and s[pos] in " \t\r\n":
-                pos += 1
-            if pos >= n:
+        idx = start
+        while idx < limit:
+            if idx > start and block_skip is not None and block_skip[idx]:
                 break
-            ch = s[pos]
-            if not stack:
-                if has_root:
-                    return False, None
-            else:
-                top = stack[-1]
-                st = top[2]
-                if top[0] == "{":
-                    if st == 0:  # OBJ_START
-                        if ch == "}":
+            raw_seg = raw_lines[idx].rstrip("\r\n")
+            buf_parts.append(raw_seg)
+            seg = (pending_tok + raw_seg) if pending_tok else raw_seg
+            pending_tok = ""
+            sn = len(seg)
+            last_non_ws_col = len(seg.rstrip(" \t\r\n")) - 1
+            pos = 0
+
+            while pos < sn:
+                if in_str:
+                    # Continue an open double-quoted JSON string across terminal-wrapped lines.
+                    s_start = pos
+                    closed_at = -1
+                    while pos < sn:
+                        c = seg[pos]
+                        if str_escape:
+                            str_escape = False
                             pos += 1
-                            frame = stack.pop()
-                            if not _attach(frame[1]):
-                                return False, None
                             continue
-                        if ch != '"':
-                            return False, None
-                        k_end = cls._scan_json_string_end(s, pos)
-                        if k_end < 0:
-                            return False, None
-                        try:
-                            key = json.loads(s[pos:k_end])
-                        except ValueError:
-                            return False, None
-                        top[3] = key if top[1] is not None else None
-                        top[2] = 2
-                        pos = k_end
-                        continue
-                    if st == 1:  # OBJ_KEY (after comma)
-                        if ch != '"':
-                            return False, None
-                        k_end = cls._scan_json_string_end(s, pos)
-                        if k_end < 0:
-                            return False, None
-                        try:
-                            key = json.loads(s[pos:k_end])
-                        except ValueError:
-                            return False, None
-                        top[3] = key if top[1] is not None else None
-                        top[2] = 2
-                        pos = k_end
-                        continue
-                    if st == 2:  # OBJ_COLON
-                        if ch != ":":
-                            return False, None
+                        if c == "\\":
+                            str_escape = True
+                            pos += 1
+                            continue
+                        if c == '"':
+                            closed_at = pos
+                            pos += 1
+                            break
                         pos += 1
-                        top[2] = 3
-                        continue
-                    if st == 4:  # OBJ_NEXT
-                        if ch == ",":
-                            pos += 1
-                            top[2] = 1
-                            continue
-                        if ch == "}":
-                            pos += 1
-                            frame = stack.pop()
-                            if not _attach(frame[1]):
-                                return False, None
-                            continue
-                        return False, None
-                    # st == 3 (OBJ_VAL): fall through to parse value
-                else:  # Array frame
-                    if st == 5:  # ARR_START
-                        if ch == "]":
-                            pos += 1
-                            frame = stack.pop()
-                            if not _attach(frame[1]):
-                                return False, None
-                            continue
-                        # fall through to parse value
-                    elif st == 7:  # ARR_NEXT
-                        if ch == ",":
-                            pos += 1
-                            top[2] = 6
-                            continue
-                        if ch == "]":
-                            pos += 1
-                            frame = stack.pop()
-                            if not _attach(frame[1]):
-                                return False, None
-                            continue
-                        return False, None
-                    # st == 6 (ARR_VAL): fall through to parse value
-
-            # Parse a JSON value starting at s[pos]
-            if ch == "{":
-                keep = len(stack) < max_keep_depth
-                stack.append(["{", {} if keep else None, 0, None])
-                pos += 1
-                continue
-            if ch == "[":
-                keep = len(stack) < max_keep_depth
-                stack.append(["[", [] if keep else None, 5])
-                pos += 1
-                continue
-            if ch == '"':
-                end_s = cls._scan_json_string_end(s, pos)
-                if end_s < 0:
-                    return False, None
-                try:
-                    sval = json.loads(s[pos:end_s])
-                except ValueError:
-                    return False, None
-                pos = end_s
-                if not _attach(sval if len(stack) <= max_keep_depth else None):
-                    return False, None
-                continue
-            if ch == "t" and s.startswith("true", pos):
-                pos += 4
-                if not _attach(True):
-                    return False, None
-                continue
-            if ch == "f" and s.startswith("false", pos):
-                pos += 5
-                if not _attach(False):
-                    return False, None
-                continue
-            if ch == "n" and s.startswith("null", pos):
-                pos += 4
-                if not _attach(None):
-                    return False, None
-                continue
-            if ch == "-" or ("0" <= ch <= "9"):
-                m = num_re.match(s, pos)
-                if not m:
-                    return False, None
-                if len(stack) <= max_keep_depth:
+                    if closed_at < 0:
+                        str_parts.append(seg[s_start:])
+                        break
+                    str_parts.append(seg[s_start:closed_at + 1])
+                    raw_str_tok = "".join(str_parts)
+                    str_parts.clear()
+                    in_str = False
+                    str_escape = False
                     try:
-                        nval: Any = json.loads(m.group(0))
+                        decoded_str = json.loads(raw_str_tok)
                     except ValueError:
-                        # Valid RFC 8259 integer exceeding Python's int_max_str_digits (>4300 digits).
-                        nval = None
-                else:
-                    nval = None
-                pos = m.end()
-                if not _attach(nval):
-                    return False, None
-                continue
-            return False, None
+                        syntax_error = True
+                        break
+                    if str_for_key:
+                        top = stack[-1]
+                        top[3] = decoded_str if top[1] is not None else None
+                        top[2] = 2
+                        str_for_key = False
+                    else:
+                        if not _attach(decoded_str if len(stack) <= max_keep_depth else None):
+                            syntax_error = True
+                            break
+                    continue
 
-        if has_root and not stack:
-            return True, root_val
-        return False, None
+                while pos < sn and seg[pos] in " \t\r\n":
+                    pos += 1
+                if pos >= sn:
+                    break
+                ch = seg[pos]
+                if not stack:
+                    if has_root:
+                        syntax_error = True
+                        break
+                else:
+                    top = stack[-1]
+                    st = top[2]
+                    if top[0] == "{":
+                        if st == 0:  # OBJ_START
+                            if ch == "}":
+                                col = pos
+                                pos += 1
+                                frame = stack.pop()
+                                ol = frame[4]
+                                if (
+                                    unclosable_out is not None
+                                    and ol > start
+                                    and col < last_non_ws_col
+                                    and (not stack or stack[-1][4] != ol)
+                                ):
+                                    unclosable_out.add(ol)
+                                if not _attach(frame[1]):
+                                    syntax_error = True
+                                    break
+                                if not stack and has_root:
+                                    if col >= last_non_ws_col:
+                                        if isinstance(root_val, (dict, list)):
+                                            return root_val, idx + 1, "".join(buf_parts).strip()
+                                        syntax_error = True
+                                        break
+                                    syntax_error = True
+                                    break
+                                continue
+                            if ch != '"':
+                                syntax_error = True
+                                break
+                            k_end = cls._scan_json_string_end(seg, pos)
+                            if k_end < 0:
+                                in_str = True
+                                str_for_key = True
+                                str_escape = False
+                                str_parts = [seg[pos:]]
+                                # Check trailing backslash for escape state across wrap
+                                bs = 0
+                                j = sn - 1
+                                while j > pos and seg[j] == "\\":
+                                    bs += 1
+                                    j -= 1
+                                str_escape = (bs % 2) == 1
+                                break
+                            try:
+                                key = json.loads(seg[pos:k_end])
+                            except ValueError:
+                                syntax_error = True
+                                break
+                            top[3] = key if top[1] is not None else None
+                            top[2] = 2
+                            pos = k_end
+                            continue
+                        if st == 1:  # OBJ_KEY
+                            if ch != '"':
+                                syntax_error = True
+                                break
+                            k_end = cls._scan_json_string_end(seg, pos)
+                            if k_end < 0:
+                                in_str = True
+                                str_for_key = True
+                                str_parts = [seg[pos:]]
+                                bs = 0
+                                j = sn - 1
+                                while j > pos and seg[j] == "\\":
+                                    bs += 1
+                                    j -= 1
+                                str_escape = (bs % 2) == 1
+                                break
+                            try:
+                                key = json.loads(seg[pos:k_end])
+                            except ValueError:
+                                syntax_error = True
+                                break
+                            top[3] = key if top[1] is not None else None
+                            top[2] = 2
+                            pos = k_end
+                            continue
+                        if st == 2:  # OBJ_COLON
+                            if ch != ":":
+                                syntax_error = True
+                                break
+                            pos += 1
+                            top[2] = 3
+                            continue
+                        if st == 4:  # OBJ_NEXT
+                            if ch == ",":
+                                pos += 1
+                                top[2] = 1
+                                continue
+                            if ch == "}":
+                                col = pos
+                                pos += 1
+                                frame = stack.pop()
+                                ol = frame[4]
+                                if (
+                                    unclosable_out is not None
+                                    and ol > start
+                                    and col < last_non_ws_col
+                                    and (not stack or stack[-1][4] != ol)
+                                ):
+                                    unclosable_out.add(ol)
+                                if not _attach(frame[1]):
+                                    syntax_error = True
+                                    break
+                                if not stack and has_root:
+                                    if col >= last_non_ws_col:
+                                        if isinstance(root_val, (dict, list)):
+                                            return root_val, idx + 1, "".join(buf_parts).strip()
+                                        syntax_error = True
+                                        break
+                                    syntax_error = True
+                                    break
+                                continue
+                            syntax_error = True
+                            break
+                    else:  # Array frame
+                        if st == 5:  # ARR_START
+                            if ch == "]":
+                                col = pos
+                                pos += 1
+                                frame = stack.pop()
+                                ol = frame[4]
+                                if (
+                                    unclosable_out is not None
+                                    and ol > start
+                                    and col < last_non_ws_col
+                                    and (not stack or stack[-1][4] != ol)
+                                ):
+                                    unclosable_out.add(ol)
+                                if not _attach(frame[1]):
+                                    syntax_error = True
+                                    break
+                                if not stack and has_root:
+                                    if col >= last_non_ws_col:
+                                        if isinstance(root_val, (dict, list)):
+                                            return root_val, idx + 1, "".join(buf_parts).strip()
+                                        syntax_error = True
+                                        break
+                                    syntax_error = True
+                                    break
+                                continue
+                        elif st == 7:  # ARR_NEXT
+                            if ch == ",":
+                                pos += 1
+                                top[2] = 6
+                                continue
+                            if ch == "]":
+                                col = pos
+                                pos += 1
+                                frame = stack.pop()
+                                ol = frame[4]
+                                if (
+                                    unclosable_out is not None
+                                    and ol > start
+                                    and col < last_non_ws_col
+                                    and (not stack or stack[-1][4] != ol)
+                                ):
+                                    unclosable_out.add(ol)
+                                if not _attach(frame[1]):
+                                    syntax_error = True
+                                    break
+                                if not stack and has_root:
+                                    if col >= last_non_ws_col:
+                                        if isinstance(root_val, (dict, list)):
+                                            return root_val, idx + 1, "".join(buf_parts).strip()
+                                        syntax_error = True
+                                        break
+                                    syntax_error = True
+                                    break
+                                continue
+                            syntax_error = True
+                            break
+
+                # Parse a JSON value at seg[pos]
+                if ch == "{":
+                    keep = len(stack) < max_keep_depth
+                    stack.append(["{", {} if keep else None, 0, None, idx])
+                    pos += 1
+                    continue
+                if ch == "[":
+                    keep = len(stack) < max_keep_depth
+                    stack.append(["[", [] if keep else None, 5, None, idx])
+                    pos += 1
+                    continue
+                if ch == '"':
+                    end_s = cls._scan_json_string_end(seg, pos)
+                    if end_s < 0:
+                        in_str = True
+                        str_for_key = False
+                        str_parts = [seg[pos:]]
+                        bs = 0
+                        j = sn - 1
+                        while j > pos and seg[j] == "\\":
+                            bs += 1
+                            j -= 1
+                        str_escape = (bs % 2) == 1
+                        break
+                    try:
+                        sval = json.loads(seg[pos:end_s])
+                    except ValueError:
+                        syntax_error = True
+                        break
+                    pos = end_s
+                    if not _attach(sval if len(stack) <= max_keep_depth else None):
+                        syntax_error = True
+                        break
+                    continue
+                if ch in ("t", "f", "n"):
+                    target, lit_val = (
+                        ("true", True) if ch == "t" else (("false", False) if ch == "f" else ("null", None))
+                    )
+                    tlen = len(target)
+                    if seg.startswith(target, pos):
+                        pos += tlen
+                        if not _attach(lit_val):
+                            syntax_error = True
+                            break
+                        continue
+                    rem = seg[pos:]
+                    if pos + len(rem) == sn and target.startswith(rem) and idx + 1 < limit:
+                        pending_tok = rem
+                        break
+                    syntax_error = True
+                    break
+                if ch == "-" or ("0" <= ch <= "9"):
+                    ms = num_span_re.match(seg, pos)
+                    if not ms:
+                        syntax_error = True
+                        break
+                    if (
+                        ms.end() == sn
+                        and idx + 1 < limit
+                        and (block_skip is None or not block_skip[idx + 1])
+                        and raw_lines[idx + 1]
+                        and raw_lines[idx + 1][0] in "0123456789.+-eE"
+                    ):
+                        pending_tok = ms.group(0)
+                        break
+                    tok = ms.group(0)
+                    if not num_re.fullmatch(tok):
+                        syntax_error = True
+                        break
+                    if len(stack) <= max_keep_depth:
+                        try:
+                            nval: Any = json.loads(tok)
+                        except ValueError:
+                            # Valid RFC 8259 integer exceeding Python's int_max_str_digits (>4300 digits).
+                            nval = None
+                    else:
+                        nval = None
+                    pos = ms.end()
+                    if not _attach(nval):
+                        syntax_error = True
+                        break
+                    continue
+                syntax_error = True
+                break
+
+            if syntax_error:
+                break
+            idx += 1
+
+        if unclosable_out is not None and stack:
+            err_line = idx
+            for frame in stack:
+                ol = frame[4]
+                if start < ol < err_line:
+                    unclosable_out.add(ol)
+        if syntax_error:
+            return None, start + 1, ""
+        return None, idx, "".join(buf_parts).strip()
 
     @classmethod
     def _consume_json_object_lines(
@@ -412,139 +616,37 @@ class HerdrFleetWorkerExecutor:
     ) -> tuple[Any | None, int, str]:
         """Consume a single-line or arbitrarily wrapped JSON object/array starting at `raw_lines[start]`.
 
-        Runs in O(chars) amortized across a stream: rejects malformed bracket nesting, illegal
-        tokens after root close (e.g. ``{} {``), and non-key starts inside objects immediately,
-        and caches interior unclosable lines in ``unclosable_out`` on abort/EOF. Safely handles
-        arbitrarily deep valid JSON via ``_parse_json_iterative`` without ``RecursionError``.
+        Fast-paths single-line JSON via C ``json.loads`` and falls back to the strict iterative
+        RFC 8259 parser for deep JSON (``RecursionError``), huge integers (``>4300`` digits),
+        and terminal-wrapped multi-line events in amortized O(chars).
         """
-        n = len(raw_lines)
         first = raw_lines[start].strip()
         if not first or first[0] not in "{[":
             return None, start + 1, ""
-        try:
-            return json.loads(first), start + 1, first
-        except ValueError:
-            pass
-        except RecursionError:
-            ok_iter, parsed_iter = cls._parse_json_iterative(first, max_keep_depth=5)
-            if ok_iter and isinstance(parsed_iter, (dict, list)):
-                return parsed_iter, start + 1, first
+        if len(first) >= 2 and first[-1] in "}]":
+            try:
+                parsed = json.loads(first)
+                if isinstance(parsed, (dict, list)):
+                    return parsed, start + 1, first
+                return None, start + 1, ""
+            except RecursionError:
+                parsed_i, end_i, joined_i = cls._parse_json_lines_iterative(
+                    raw_lines, start, block_skip, max_keep_depth=5, max_lines=1,
+                )
+                if parsed_i is not None:
+                    return parsed_i, end_i, joined_i
+            except ValueError:
+                if len(first) > 4300:
+                    parsed_i, end_i, joined_i = cls._parse_json_lines_iterative(
+                        raw_lines, start, block_skip, max_keep_depth=5, max_lines=1,
+                    )
+                    if parsed_i is not None:
+                        return parsed_i, end_i, joined_i
         if not allow_multiline:
             return None, start + 1, ""
-        outside_ok = cls._JSON_OUTSIDE_STR_CHARS
-        buf_parts: list[str] = []
-        line_states: list[tuple[int, int, bool, int]] = []
-        open_stack: list[tuple[int, str]] = []
-        depth = 0
-        in_str = False
-        escape = False
-        started_root = False
-        closed_root = False
-        last_sig_ch = ""
-        aborted_invalid = False
-        idx = start
-        while idx < n:
-            if idx > start and block_skip is not None and block_skip[idx]:
-                break
-            seg = raw_lines[idx].rstrip("\r\n")
-            if idx > start and not in_str and depth == 0 and seg.lstrip().startswith(("{", "[")):
-                break
-            buf_parts.append(seg)
-            line_min_depth: int | None = None
-            for col, ch in enumerate(seg):
-                if in_str:
-                    if escape:
-                        escape = False
-                    elif ch == "\\":
-                        escape = True
-                    elif ch == '"':
-                        in_str = False
-                        last_sig_ch = '"'
-                else:
-                    if closed_root:
-                        if ch not in " \t\r\n":
-                            aborted_invalid = True
-                            break
-                        continue
-                    if ch in " \t\r\n":
-                        continue
-                    if open_stack and open_stack[-1][1] == "}" and last_sig_ch in ("{", ",") and ch not in ('"', "}"):
-                        aborted_invalid = True
-                        break
-                    if ch == '"':
-                        in_str = True
-                    elif ch == "{":
-                        open_stack.append((idx, "}"))
-                        depth += 1
-                        started_root = True
-                        last_sig_ch = "{"
-                        if line_min_depth is None or depth < line_min_depth:
-                            line_min_depth = depth
-                    elif ch == "[":
-                        open_stack.append((idx, "]"))
-                        depth += 1
-                        started_root = True
-                        last_sig_ch = "["
-                        if line_min_depth is None or depth < line_min_depth:
-                            line_min_depth = depth
-                    elif ch in "}]":
-                        if not open_stack or open_stack[-1][1] != ch:
-                            aborted_invalid = True
-                            break
-                        open_line_idx, _expected_ch = open_stack.pop()
-                        depth -= 1
-                        last_sig_ch = ch
-                        if line_min_depth is None or depth < line_min_depth:
-                            line_min_depth = depth
-                        if unclosable_out is not None and open_line_idx > start and seg[col + 1:].strip():
-                            # Starting fresh at `open_line_idx` would close root here and hit trailing tokens.
-                            unclosable_out.add(open_line_idx)
-                        if depth == 0 and started_root:
-                            closed_root = True
-                    elif ch in outside_ok:
-                        if ch == ":" and (not open_stack or open_stack[-1][1] != "}"):
-                            aborted_invalid = True
-                            break
-                        last_sig_ch = ch
-                    else:
-                        aborted_invalid = True
-                        break
-            if aborted_invalid:
-                break
-            line_states.append((idx, depth, in_str, depth if line_min_depth is None else line_min_depth))
-            idx += 1
-            if not in_str and depth <= 0:
-                joined = "".join(buf_parts).strip()
-                try:
-                    return json.loads(joined), idx, joined
-                except RecursionError:
-                    ok_iter, parsed_iter = cls._parse_json_iterative(joined, max_keep_depth=5)
-                    if ok_iter and isinstance(parsed_iter, (dict, list)):
-                        return parsed_iter, idx, joined
-                    return None, idx, joined
-                except ValueError:
-                    return None, idx, joined
-        if unclosable_out is not None and len(line_states) > 1:
-            suf_min = line_states[-1][3]
-            for pos in range(len(line_states) - 1, 0, -1):
-                cur_idx, _cur_d, _cur_in_str, cur_min = line_states[pos]
-                if cur_min < suf_min:
-                    suf_min = cur_min
-                _prev_idx, prev_d, prev_in_str, _prev_min = line_states[pos - 1]
-                if not prev_in_str and (suf_min > prev_d or cur_min <= prev_d):
-                    unclosable_out.add(cur_idx)
-        if aborted_invalid:
-            return None, start + 1, ""
-        joined = "".join(buf_parts).strip()
-        try:
-            return json.loads(joined), idx, joined
-        except RecursionError:
-            ok_iter, parsed_iter = cls._parse_json_iterative(joined, max_keep_depth=5)
-            if ok_iter and isinstance(parsed_iter, (dict, list)):
-                return parsed_iter, idx, joined
-            return None, idx, joined
-        except ValueError:
-            return None, idx, joined
+        return cls._parse_json_lines_iterative(
+            raw_lines, start, block_skip, max_keep_depth=5, unclosable_out=unclosable_out,
+        )
 
     @classmethod
     def _prepare_quota_scan_entries(
@@ -575,6 +677,7 @@ class HerdrFleetWorkerExecutor:
         )
         entries: list[tuple[str, str, str]] = []
         idx = 0
+        unclosable_multiline: set[int] = set()
 
         # Detect top-clipped Codex non-error JSONL tail fragments whose opening `{` scrolled off the top,
         # tolerating leading blank lines and fragments whose text happens to start with `[` (not a JSON array).
@@ -584,8 +687,12 @@ class HerdrFleetWorkerExecutor:
             starts_json_obj = first_ls.startswith("{") and first_ls[1:].lstrip().startswith('"')
             starts_valid_json_arr = False
             if first_ls.startswith("["):
-                arr_parsed, _, _ = cls._consume_json_object_lines(raw_lines, first_idx, block_skip)
+                arr_parsed, _, _ = cls._consume_json_object_lines(
+                    raw_lines, first_idx, block_skip, unclosable_out=unclosable_multiline,
+                )
                 starts_valid_json_arr = isinstance(arr_parsed, list)
+                if not starts_valid_json_arr:
+                    unclosable_multiline.add(first_idx)
             if not starts_json_obj and not starts_valid_json_arr:
                 explicit_non_err = (
                     '"aggregated_output"',
@@ -648,7 +755,6 @@ class HerdrFleetWorkerExecutor:
                             idx = k + 1
                             break
 
-        unclosable_multiline: set[int] = set()
         while idx < n:
             raw = raw_lines[idx]
             if block_skip[idx]:
@@ -714,10 +820,9 @@ class HerdrFleetWorkerExecutor:
                     entries.append(("jsonl_non_error", raw, ""))
                     idx = end_idx
                     continue
-                cand_obj = joined or line
-                if cand_obj.startswith("{") and cand_obj[1:].lstrip().startswith('"') and cand_obj.endswith("}"):
+                if line.startswith("{") and line[1:].lstrip().startswith('"') and "}" in line:
                     entries.append(("skipped", raw, ""))
-                    idx = end_idx if joined else idx + 1
+                    idx += 1
                     continue
                 entries.append(("plain", raw, line))
                 idx += 1

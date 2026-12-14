@@ -8109,6 +8109,46 @@ class HerdrAppModProbeTests(unittest.TestCase):
             self.assertTrue(HerdrFleetWorkerExecutor._detect_audit_quota(nested_comma_blob, ""))
             self.assertLess(time.monotonic() - t_nc, 0.3)
 
+            # (m) vrd-328edd3eb67e regressions (all 6 P1s):
+            # 1) Truncated JSON object followed by independent valid JSONL 429 must NOT swallow the 429.
+            trunc_then_429 = '{"note":"truncated"\n' + stale_429 + "\n"
+            self.assertTrue(HerdrFleetWorkerExecutor.detect_headless_success_quota(trunc_then_429, ""))
+            self.assertTrue(HerdrFleetWorkerExecutor._detect_audit_quota(trunc_then_429, ""))
+
+            # 2) `[` followed by wrapped `{"type":"error",...,"meta":[` + `]}` must NOT falsely cache line 1 unclosable.
+            bracket_then_wrapped_429 = (
+                "[\n"
+                '{"type":"error","message":"HTTP 429 Too Many Requests","meta":[\n'
+                "]}\n"
+            )
+            self.assertTrue(HerdrFleetWorkerExecutor.detect_headless_success_quota(bracket_then_wrapped_429, ""))
+            self.assertTrue(HerdrFleetWorkerExecutor._detect_audit_quota(bracket_then_wrapped_429, ""))
+
+            # 3) Shallow valid 429 event containing a 4301-digit integer `id` must still be parsed and detected.
+            shallow_bigint_429 = (
+                '{"id":' + ("9" * 4301) + ',"type":"error","message":"HTTP 429 Too Many Requests"}\n'
+            )
+            self.assertTrue(HerdrFleetWorkerExecutor.detect_headless_success_quota(shallow_bigint_429, ""))
+            self.assertTrue(HerdrFleetWorkerExecutor._detect_audit_quota(shallow_bigint_429, ""))
+
+            # 4) Malformed object with trailing comma `{"message":"quota exhausted"},` must NOT trigger plaintext quota.
+            trailing_comma_obj = '{"message":"quota exhausted; You\'ve hit your usage limit"},\n'
+            self.assertIsNone(HerdrFleetWorkerExecutor.detect_headless_success_quota("", trailing_comma_obj))
+            self.assertIsNone(HerdrFleetWorkerExecutor._detect_audit_quota("", trailing_comma_obj))
+
+            # 5) O(N) on N `[` lines + single line with N `]` + `,` + N spaces + real 429.
+            big_close_n = 32000
+            big_close_blob = ("[\n" * big_close_n) + ("]" * big_close_n) + "," + (" " * big_close_n) + "\n" + stale_429 + "\n"
+            t_bc = time.monotonic()
+            self.assertTrue(HerdrFleetWorkerExecutor._detect_audit_quota(big_close_blob, ""))
+            self.assertLess(time.monotonic() - t_bc, 0.5)
+
+            # 6) O(N) on N `[` lines + invalid `1 2` + N `]` lines + real 429.
+            bad_inner_blob = ("[\n" * 2000) + "1 2\n" + ("]\n" * 2000) + stale_429 + "\n"
+            t_bi = time.monotonic()
+            self.assertTrue(HerdrFleetWorkerExecutor._detect_audit_quota(bad_inner_blob, ""))
+            self.assertLess(time.monotonic() - t_bi, 0.3)
+
 
 if __name__ == "__main__":
     unittest.main()
