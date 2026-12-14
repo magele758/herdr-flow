@@ -239,6 +239,7 @@ class HerdrFleetWorkerExecutor:
         pending_tok = ""
         buf_parts: list[str] = []
         syntax_error = False
+        first_popped_child_line: int | None = None
         num_re = cls._JSON_NUMBER_RE
         num_span_re = cls._JSON_NUM_SPAN_RE
 
@@ -378,13 +379,11 @@ class HerdrFleetWorkerExecutor:
                                 pos += 1
                                 frame = stack.pop()
                                 ol = frame[4]
-                                if (
-                                    unclosable_out is not None
-                                    and ol > start
-                                    and col < last_non_ws_col
-                                    and (not stack or stack[-1][4] != ol)
-                                ):
-                                    unclosable_out.add(ol)
+                                if ol > start and (not stack or stack[-1][4] != ol):
+                                    if first_popped_child_line is None:
+                                        first_popped_child_line = ol
+                                    if unclosable_out is not None and col < last_non_ws_col:
+                                        unclosable_out.add(ol)
                                 if not _attach(frame[1]):
                                     syntax_error = True
                                     break
@@ -464,13 +463,11 @@ class HerdrFleetWorkerExecutor:
                                 pos += 1
                                 frame = stack.pop()
                                 ol = frame[4]
-                                if (
-                                    unclosable_out is not None
-                                    and ol > start
-                                    and col < last_non_ws_col
-                                    and (not stack or stack[-1][4] != ol)
-                                ):
-                                    unclosable_out.add(ol)
+                                if ol > start and (not stack or stack[-1][4] != ol):
+                                    if first_popped_child_line is None:
+                                        first_popped_child_line = ol
+                                    if unclosable_out is not None and col < last_non_ws_col:
+                                        unclosable_out.add(ol)
                                 if not _attach(frame[1]):
                                     syntax_error = True
                                     break
@@ -492,13 +489,11 @@ class HerdrFleetWorkerExecutor:
                                 pos += 1
                                 frame = stack.pop()
                                 ol = frame[4]
-                                if (
-                                    unclosable_out is not None
-                                    and ol > start
-                                    and col < last_non_ws_col
-                                    and (not stack or stack[-1][4] != ol)
-                                ):
-                                    unclosable_out.add(ol)
+                                if ol > start and (not stack or stack[-1][4] != ol):
+                                    if first_popped_child_line is None:
+                                        first_popped_child_line = ol
+                                    if unclosable_out is not None and col < last_non_ws_col:
+                                        unclosable_out.add(ol)
                                 if not _attach(frame[1]):
                                     syntax_error = True
                                     break
@@ -521,13 +516,11 @@ class HerdrFleetWorkerExecutor:
                                 pos += 1
                                 frame = stack.pop()
                                 ol = frame[4]
-                                if (
-                                    unclosable_out is not None
-                                    and ol > start
-                                    and col < last_non_ws_col
-                                    and (not stack or stack[-1][4] != ol)
-                                ):
-                                    unclosable_out.add(ol)
+                                if ol > start and (not stack or stack[-1][4] != ol):
+                                    if first_popped_child_line is None:
+                                        first_popped_child_line = ol
+                                    if unclosable_out is not None and col < last_non_ws_col:
+                                        unclosable_out.add(ol)
                                 if not _attach(frame[1]):
                                     syntax_error = True
                                     break
@@ -635,6 +628,15 @@ class HerdrFleetWorkerExecutor:
                 # so standalone `{`, JSONL events, or plain-text quota lines on `idx` are preserved.
                 return None, idx, "".join(buf_parts[:-1]).strip()
             return None, idx + 1 if idx < n else idx, "".join(buf_parts).strip()
+        if in_str and idx > start + 1:
+            # Unterminated string never closed through EOF: only treat line `start` as the
+            # truncated JSON fragment so subsequent plain-text diagnostics remain scannable.
+            return None, start + 1, raw_lines[start].strip()
+        if first_popped_child_line is not None and first_popped_child_line > start:
+            # Root object never closed while an independent child object/array on a later line
+            # completed cleanly: stop before that child so standalone 429 JSON objects are parsed.
+            prefix_count = first_popped_child_line - start
+            return None, first_popped_child_line, "".join(buf_parts[:prefix_count]).strip()
         return None, idx, "".join(buf_parts).strip()
 
     @classmethod

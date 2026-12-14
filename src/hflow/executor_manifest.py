@@ -757,6 +757,23 @@ def _validate_isolation(
             )
         ):
             errors.append(f"Writable root {root!r} in isolation.writable_roots may not target host CLI home or escape the probe root")
+    protected_env = {
+        "HOME", "TMPDIR", "HFLOW_HOME",
+        "XDG_CONFIG_HOME", "XDG_DATA_HOME", "XDG_STATE_HOME", "XDG_CACHE_HOME",
+        "CODEX_HOME", "CLAUDE_CONFIG_DIR", "CURSOR_CONFIG_DIR",
+        "GROK_HOME", "OMP_HOME", "OMP_CODING_AGENT_DIR", "GEMINI_HOME",
+    }
+    home_env_key = str(isolation.get("home_env") or "").strip().upper()
+    if home_env_key:
+        protected_env.add(home_env_key)
+    disable_env = isolation.get("disable_autoupdate_env")
+    if isinstance(disable_env, Mapping):
+        for k in disable_env:
+            key_str = str(k or "").strip()
+            if key_str.upper() in protected_env:
+                errors.append(
+                    f"Env key {key_str!r} in isolation.disable_autoupdate_env may not override protected shadow path variables"
+                )
 
 
 def _validate_capability_probes(probes: Mapping[str, Any], errors: list[str]) -> None:

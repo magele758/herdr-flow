@@ -121,6 +121,16 @@ _CLI_HOME_ENV_VARS: tuple[str, ...] = (
     "OMP_CODING_AGENT_DIR",
     "GEMINI_HOME",
 )
+_PROTECTED_SHADOW_ENV_VARS: frozenset[str] = frozenset((
+    "HOME",
+    "TMPDIR",
+    "HFLOW_HOME",
+    "XDG_CONFIG_HOME",
+    "XDG_DATA_HOME",
+    "XDG_STATE_HOME",
+    "XDG_CACHE_HOME",
+    *_CLI_HOME_ENV_VARS,
+))
 
 
 def build_shadow_env(
@@ -151,11 +161,13 @@ def build_shadow_env(
     spec = executor_manifest.get_isolation_spec(norm or cli, hflow_home=hflow_home)
     if spec is not None:
         home_env = str(spec.home_env or "").strip()
-        if home_env and home_env != "HOME":
-            env[home_env] = str(layout["cli_home"])
+        blocked_keys = _PROTECTED_SHADOW_ENV_VARS | ({home_env.upper()} if home_env else set())
         for key, value in dict(spec.disable_autoupdate_env or {}).items():
-            if key:
-                env[str(key)] = str(value)
+            k = str(key or "").strip()
+            if k and k.upper() not in blocked_keys:
+                env[k] = str(value)
+        if home_env and home_env.upper() != "HOME":
+            env[home_env] = str(layout["cli_home"])
     if norm == "omp":
         env["OMP_HOME"] = str(layout["root"] / ".omp")
         env.setdefault("OMP_CODING_AGENT_DIR", str(layout["cli_home"]))
@@ -206,12 +218,19 @@ def build_shadow_discovery_env(
     norm = _canonical_cli(cli)
     spec = executor_manifest.get_isolation_spec(norm or cli, hflow_home=hflow_home)
     if spec is not None:
+        home_env = str(spec.home_env or "").strip()
+        blocked_keys = _PROTECTED_SHADOW_ENV_VARS | ({home_env.upper()} if home_env else set())
         for key, value in dict(spec.disable_autoupdate_env or {}).items():
-            if key:
-                env[str(key)] = str(value)
+            k = str(key or "").strip()
+            if k and k.upper() not in blocked_keys:
+                env[k] = str(value)
     if norm == "omp":
         dst_agent = prepare_omp_shadow_agent_dir(Path(probe_root))
+        for var in _CLI_HOME_ENV_VARS:
+            env.pop(var, None)
         env["HOME"] = str(layout["root"])
+        env["XDG_CONFIG_HOME"] = str(layout["xdg_config"])
+        env["XDG_DATA_HOME"] = str(layout["xdg_data"])
         env["OMP_HOME"] = str(Path(probe_root) / ".omp")
         if dst_agent is not None:
             env["OMP_CODING_AGENT_DIR"] = str(dst_agent)

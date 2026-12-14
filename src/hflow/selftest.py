@@ -1527,6 +1527,7 @@ def _probe_single_cli_installed(
     result: tuple[CheckResult, dict[str, Any]] | None = None
     host_reason = ""
     guard_state: dict[str, str] = {}
+    body_exc: Exception | None = None
     try:
         result = _probe_single_cli_installed_body(
             binary,
@@ -1540,6 +1541,8 @@ def _probe_single_cli_installed(
             kernel_enforced=kernel_enforced,
             guard_state=guard_state,
         )
+    except Exception as exc:
+        body_exc = exc
     finally:
         if not kernel_enforced:
             after_host = _snapshot_all_host_cli_homes()
@@ -1563,6 +1566,24 @@ def _probe_single_cli_installed(
             ),
             meta,
         )
+    if body_exc is not None:
+        if isinstance(body_exc, (OSError, UnicodeError)):
+            meta["healthy"] = False
+            dur = int((time.monotonic() - started) * 1000)
+            return (
+                CheckResult(
+                    id=f"l2.cli.{binary}",
+                    tier="l2",
+                    status="FAIL",
+                    duration_ms=dur,
+                    summary=f"{binary}: version/help probe failed ({body_exc.__class__.__name__}: {body_exc})",
+                    detail=str(body_exc),
+                    failure_domain="cli_compat",
+                    remediation=f"Check '{binary} --help' output encoding and executable health.",
+                ),
+                meta,
+            )
+        raise body_exc
     assert result is not None
     return result
 
@@ -2303,6 +2324,7 @@ def _probe_models_fallback(
     before_host = {} if kernel_enforced else _snapshot_all_host_cli_homes()
     proc: subprocess.CompletedProcess[Any] | None = None
     timeout_exc: subprocess.TimeoutExpired | None = None
+    run_exc: Exception | None = None
     try:
         try:
             proc = discovery_run(
@@ -2316,6 +2338,8 @@ def _probe_models_fallback(
             )
         except subprocess.TimeoutExpired as exc:
             timeout_exc = exc
+        except (OSError, UnicodeError) as exc:
+            run_exc = exc
     finally:
         after_host = {} if kernel_enforced else _snapshot_all_host_cli_homes()
     if not kernel_enforced:
@@ -2335,6 +2359,19 @@ def _probe_models_fallback(
                 detail=fb_reason,
                 failure_domain=fb_reason,
                 remediation="Re-run L2 model discovery in shadow mode and verify host coding-CLI directories.",
+            )
+        ]
+    if run_exc is not None:
+        return [
+            CheckResult(
+                id="l2.models.catalog",
+                tier="l2",
+                status="FAIL",
+                duration_ms=int((time.monotonic() - started) * 1000),
+                summary=f"cursor-agent --list-models probe failed: {run_exc}",
+                detail=str(run_exc),
+                failure_domain="cli_compat",
+                remediation="Verify cursor-agent executable and output encoding.",
             )
         ]
     if timeout_exc is not None:

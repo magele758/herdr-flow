@@ -8271,6 +8271,98 @@ class HerdrAppModProbeTests(unittest.TestCase):
             self.assertEqual(cli_chk.failure_domain, "host_cli_home_mutated")
             self.assertFalse(cli_meta["healthy"])
 
+            # (p) vrd-47db5d75d37d regressions (all 4 P1s):
+            # 1a) command_execution truncated inside aggregated_output string + plain-text quota error on next line.
+            trunc_str_then_plain = (
+                '{"type":"item.completed","item":{"type":"command_execution","aggregated_output":"partial output\n'
+                "Error: You've hit your usage limit\n"
+            )
+            self.assertTrue(HerdrFleetWorkerExecutor._detect_audit_quota(trunc_str_then_plain, ""))
+            # 1b) command_execution truncated at value start + standalone `{` pretty-printed 429 object.
+            trunc_val_then_pretty_429 = (
+                '{"type":"item.completed","item":{"type":"command_execution","aggregated_output":\n'
+                '{\n'
+                '  "message": "HTTP 429 Too Many Requests",\n'
+                '  "type": "error"\n'
+                '}\n'
+            )
+            self.assertTrue(HerdrFleetWorkerExecutor.detect_headless_success_quota(trunc_val_then_pretty_429, ""))
+            self.assertTrue(HerdrFleetWorkerExecutor._detect_audit_quota(trunc_val_then_pretty_429, ""))
+
+            # 2) OMP shadow discovery env isolates XDG_CONFIG_HOME and XDG_DATA_HOME (not host XDG dirs).
+            omp_probe_dir = Path(td) / "omp-xdg-probe"
+            omp_env = shadow_sandbox.build_shadow_discovery_env(
+                "omp",
+                omp_probe_dir,
+                base_env={
+                    "HOME": "/host/home",
+                    "XDG_CONFIG_HOME": "/host/xdg_cfg",
+                    "XDG_DATA_HOME": "/host/xdg_data",
+                    "CODEX_HOME": "/host/.codex",
+                },
+            )
+            self.assertEqual(omp_env["HOME"], str(omp_probe_dir))
+            self.assertTrue(omp_env["XDG_CONFIG_HOME"].startswith(str(omp_probe_dir)))
+            self.assertTrue(omp_env["XDG_DATA_HOME"].startswith(str(omp_probe_dir)))
+            self.assertNotIn("CODEX_HOME", omp_env)
+
+            # 3) Local manifest `isolation.disable_autoupdate_env` cannot smuggle HOME/XDG overrides
+            #    (rejected by manifest validation AND blocked by build_shadow_env defense-in-depth).
+            from hflow import executor_manifest as em_mod
+            bad_manifest = {
+                "cli": "cursor-agent",
+                "isolation": {
+                    "home_env": "CURSOR_CONFIG_DIR",
+                    "disable_autoupdate_env": {"HOME": "/host/real/home"},
+                },
+            }
+            m_errors = em_mod.validate_manifest_dict(bad_manifest)
+            self.assertTrue(any("disable_autoupdate_env" in e for e in m_errors))
+            fake_iso = em_mod.IsolationSpec(
+                home_env="CURSOR_CONFIG_DIR",
+                disable_autoupdate_env={"HOME": "/host/real/home", "XDG_CONFIG_HOME": "/host/xdg", "SAFE_FLAG": "1"},
+            )
+            iso_probe_dir = Path(td) / "manifest-iso-probe"
+            with mock.patch.object(em_mod, "get_isolation_spec", return_value=fake_iso):
+                s_env = shadow_sandbox.build_shadow_env("cursor-agent", iso_probe_dir, base_env={"HOME": "/host/real/home"})
+            self.assertEqual(s_env["HOME"], str(iso_probe_dir))
+            self.assertTrue(s_env["XDG_CONFIG_HOME"].startswith(str(iso_probe_dir)))
+            self.assertEqual(s_env["SAFE_FLAG"], "1")
+
+            # 4) Exceptions (`FileNotFoundError` in fallback discovery, `UnicodeDecodeError` in CLI help probe)
+            #    must NOT bypass recorded `host_cli_home_truncated` / `host_cli_home_mutated` FAIL results.
+            trunc_snap = {"truncated": True, "homes": {"cursor-agent": {"exists": True, "truncated": True}}}
+            with (
+                mock.patch.object(sf_mod, "_is_real_subprocess_runner", return_value=True),
+                mock.patch.object(shadow_sandbox, "is_sandbox_exec_available", side_effect=[True, False]),
+                mock.patch.object(sf_mod, "_snapshot_all_host_cli_homes", return_value=trunc_snap),
+            ):
+                fb_checks = sf_mod._probe_models_fallback(
+                    {"cursor-agent": {"installed": True, "path": "/nonexistent/cursor-agent", "healthy": True}},
+                    ledger=None,
+                    record_incidents_flag=False,
+                    run_cmd=mock.MagicMock(side_effect=FileNotFoundError("no such file")),
+                    sandbox_mode="shadow",
+                )
+            self.assertEqual(fb_checks[0].status, "FAIL")
+            self.assertEqual(fb_checks[0].failure_domain, "host_cli_home_truncated")
+
+            snap_calls["n"] = 0
+            with (
+                mock.patch.object(sf_mod, "_is_real_subprocess_runner", return_value=False),
+                mock.patch.object(sf_mod, "_snapshot_all_host_cli_homes", side_effect=_toctou_snap),
+            ):
+                uni_chk, uni_meta = sf_mod._probe_single_cli(
+                    "cursor-agent",
+                    "/usr/local/bin/cursor-agent",
+                    required=False,
+                    run_cmd=mock.MagicMock(side_effect=UnicodeDecodeError("utf-8", b"\xff", 0, 1, "bad byte")),
+                    sandbox_mode="shadow",
+                )
+            self.assertEqual(uni_chk.status, "FAIL")
+            self.assertEqual(uni_chk.failure_domain, "host_cli_home_mutated")
+            self.assertFalse(uni_meta["healthy"])
+
 
 if __name__ == "__main__":
     unittest.main()
