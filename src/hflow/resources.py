@@ -279,23 +279,34 @@ def quota_block_skip_mask(
         suf_max_bare_bt[pf] = max(suf_max_bare_bt[pf + 1], flen_i if (fbare and fch == "`") else 0)
         suf_max_bare_td[pf] = max(suf_max_bare_td[pf + 1], flen_i if (fbare and fch == "~") else 0)
 
+    pref_nonempty = [0] * (total + 1)
+    pref_jsonl = [0] * (total + 1)
+    for idx_p, raw_ln in enumerate(raw_lines):
+        is_ne = False
+        is_jl = False
+        if not diff_skip[idx_p]:
+            ls = raw_ln.lstrip()
+            if ls:
+                is_ne = True
+                if ls.startswith("{") and ls[1:].lstrip().startswith('"'):
+                    is_jl = True
+        pref_nonempty[idx_p + 1] = pref_nonempty[idx_p] + (1 if is_ne else 0)
+        pref_jsonl[idx_p + 1] = pref_jsonl[idx_p] + (1 if is_jl else 0)
+
     def _has_unspanned_jsonl(lo: int, hi: int, covered_spans: list[tuple[int, int]]) -> bool:
-        """Return True if any line in [lo, hi) outside sorted disjoint covered_spans looks like a raw JSONL event."""
-        sp_idx = 0
-        sp_n = len(covered_spans)
-        i = lo
-        while i < hi:
-            while sp_idx < sp_n and covered_spans[sp_idx][1] < i:
-                sp_idx += 1
-            if sp_idx < sp_n and covered_spans[sp_idx][0] <= i <= covered_spans[sp_idx][1]:
-                i = covered_spans[sp_idx][1] + 1
-                continue
-            if not diff_skip[i]:
-                ls = raw_lines[i].lstrip()
-                if ls.startswith(('{"type":', '{"type" :')):
-                    return True
-            i += 1
-        return False
+        """Return True in O(1 + len(covered_spans)) if any line in [lo, hi) outside covered_spans is JSONL."""
+        total_jl = pref_jsonl[hi] - pref_jsonl[lo]
+        if total_jl <= 0:
+            return False
+        if not covered_spans:
+            return True
+        covered_jl = 0
+        for s_lo, s_hi in covered_spans:
+            c_lo = lo if lo > s_lo else s_lo
+            c_hi = hi - 1 if (hi - 1) < s_hi else s_hi
+            if c_lo <= c_hi:
+                covered_jl += pref_jsonl[c_hi + 1] - pref_jsonl[c_lo]
+        return total_jl > covered_jl
 
     def _scan_fences(
         start_line: int,
@@ -335,8 +346,8 @@ def quota_block_skip_mask(
                 and ch == o_ch
                 and flen >= o_len
                 and (suf_max_bare_bt[pos_f + 1] if ch == "`" else suf_max_bare_td[pos_f + 1]) >= flen
-                and not _has_unspanned_jsonl(start_line, o_idx, spans)
-                and any(raw_lines[i].strip() and not diff_skip[i] for i in range(start_line, o_idx))
+                and pref_jsonl[o_idx] == pref_jsonl[start_line]
+                and pref_nonempty[o_idx] > pref_nonempty[start_line]
             ):
                 close_match: int | None = None
                 for c_pos in range(pos_f + 1, num_fences):
@@ -356,8 +367,8 @@ def quota_block_skip_mask(
                     and not spans
                     and not headerless_mask[o_idx]
                     and flen > o_len
-                    and not _has_unspanned_jsonl(start_line, o_idx, spans)
-                    and any(raw_lines[i].strip() and not diff_skip[i] for i in range(start_line, o_idx))
+                    and pref_jsonl[o_idx] == pref_jsonl[start_line]
+                    and pref_nonempty[o_idx] > pref_nonempty[start_line]
                 ):
                     longer_close = f_idx
                     break
@@ -407,7 +418,7 @@ def quota_block_skip_mask(
                 )
             )
             and not _has_unspanned_jsonl(scan_from, open_fence[0], spans)
-            and any(raw_lines[i].strip() and not diff_skip[i] for i in range(scan_from, open_fence[0]))
+            and pref_nonempty[open_fence[0]] > pref_nonempty[scan_from]
         ):
             # Bare fence left unclosed at EOF with content above -> clipped top closing fence.
             for i in range(scan_from, open_fence[0] + 1):

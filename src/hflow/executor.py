@@ -187,7 +187,7 @@ class HerdrFleetWorkerExecutor:
     )
 
     _JSON_OUTSIDE_STR_CHARS = frozenset('{}[]:," \t\r\n0123456789.-+eEtruefalsn')
-    _JSON_NUMBER_RE = re.compile(r"-?(?:0|[1-9]\d*)(?:\.\d+)?(?:[eE][+-]?\d+)?")
+    _JSON_NUMBER_RE = re.compile(r"-?(?:0|[1-9][0-9]*)(?:\.[0-9]+)?(?:[eE][+-]?[0-9]+)?", re.ASCII)
 
     @staticmethod
     def _scan_json_string_end(s: str, pos: int) -> int:
@@ -382,7 +382,14 @@ class HerdrFleetWorkerExecutor:
                 m = num_re.match(s, pos)
                 if not m:
                     return False, None
-                nval = json.loads(m.group(0)) if len(stack) <= max_keep_depth else None
+                if len(stack) <= max_keep_depth:
+                    try:
+                        nval: Any = json.loads(m.group(0))
+                    except ValueError:
+                        # Valid RFC 8259 integer exceeding Python's int_max_str_digits (>4300 digits).
+                        nval = None
+                else:
+                    nval = None
                 pos = m.end()
                 if not _attach(nval):
                     return False, None
@@ -427,7 +434,7 @@ class HerdrFleetWorkerExecutor:
         outside_ok = cls._JSON_OUTSIDE_STR_CHARS
         buf_parts: list[str] = []
         line_states: list[tuple[int, int, bool, int]] = []
-        open_stack: list[str] = []
+        open_stack: list[tuple[int, str]] = []
         depth = 0
         in_str = False
         escape = False
@@ -444,7 +451,7 @@ class HerdrFleetWorkerExecutor:
                 break
             buf_parts.append(seg)
             line_min_depth: int | None = None
-            for ch in seg:
+            for col, ch in enumerate(seg):
                 if in_str:
                     if escape:
                         escape = False
@@ -461,38 +468,41 @@ class HerdrFleetWorkerExecutor:
                         continue
                     if ch in " \t\r\n":
                         continue
-                    if open_stack and open_stack[-1] == "}" and last_sig_ch in ("{", ",") and ch not in ('"', "}"):
+                    if open_stack and open_stack[-1][1] == "}" and last_sig_ch in ("{", ",") and ch not in ('"', "}"):
                         aborted_invalid = True
                         break
                     if ch == '"':
                         in_str = True
                     elif ch == "{":
-                        open_stack.append("}")
+                        open_stack.append((idx, "}"))
                         depth += 1
                         started_root = True
                         last_sig_ch = "{"
                         if line_min_depth is None or depth < line_min_depth:
                             line_min_depth = depth
                     elif ch == "[":
-                        open_stack.append("]")
+                        open_stack.append((idx, "]"))
                         depth += 1
                         started_root = True
                         last_sig_ch = "["
                         if line_min_depth is None or depth < line_min_depth:
                             line_min_depth = depth
                     elif ch in "}]":
-                        if not open_stack or open_stack[-1] != ch:
+                        if not open_stack or open_stack[-1][1] != ch:
                             aborted_invalid = True
                             break
-                        open_stack.pop()
+                        open_line_idx, _expected_ch = open_stack.pop()
                         depth -= 1
                         last_sig_ch = ch
                         if line_min_depth is None or depth < line_min_depth:
                             line_min_depth = depth
+                        if unclosable_out is not None and open_line_idx > start and seg[col + 1:].strip():
+                            # Starting fresh at `open_line_idx` would close root here and hit trailing tokens.
+                            unclosable_out.add(open_line_idx)
                         if depth == 0 and started_root:
                             closed_root = True
                     elif ch in outside_ok:
-                        if ch == ":" and (not open_stack or open_stack[-1] != "}"):
+                        if ch == ":" and (not open_stack or open_stack[-1][1] != "}"):
                             aborted_invalid = True
                             break
                         last_sig_ch = ch
@@ -703,6 +713,11 @@ class HerdrFleetWorkerExecutor:
                 if has_non_err and not has_err:
                     entries.append(("jsonl_non_error", raw, ""))
                     idx = end_idx
+                    continue
+                cand_obj = joined or line
+                if cand_obj.startswith("{") and cand_obj[1:].lstrip().startswith('"') and cand_obj.endswith("}"):
+                    entries.append(("skipped", raw, ""))
+                    idx = end_idx if joined else idx + 1
                     continue
                 entries.append(("plain", raw, line))
                 idx += 1

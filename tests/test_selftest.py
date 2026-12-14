@@ -8047,6 +8047,68 @@ class HerdrAppModProbeTests(unittest.TestCase):
             self.assertTrue(HerdrFleetWorkerExecutor._detect_audit_quota(pair_brace_stream, ""))
             self.assertLess(time.monotonic() - t_pb, 0.3)
 
+            # (l) vrd-03cd41f2b5ba regressions (all 5 P1s):
+            # 1) JSONL with `message` before `type` or leading space after `{` before unclosed 4-tick fence.
+            for label, ev_line in (
+                ("msg-first", '{"message":"HTTP 429 Too Many Requests","type":"error"}'),
+                ("space-brace", '{ "type": "error", "message": "HTTP 429 Too Many Requests" }'),
+            ):
+                arch_j = arch_dir / f"exited1-{label}.log"
+                arch_j.write_text(
+                    "preamble\n```\na\n```\n" + ev_line + "\n````\nb\n",
+                    encoding="utf-8",
+                )
+                with (
+                    mock.patch("hflow.v1_driver.wait_single_worker", return_value=("EXITED(1)", {})),
+                    mock.patch.object(arch_exec, "_archive_worker_log", return_value=str(arch_j)),
+                ):
+                    j_res = arch_exec.wait_worker(
+                        {k: v for k, v in arch_handle.items() if k != "result"} | {"name": f"w-{label}"},
+                    )
+                self.assertEqual(j_res["status"], "QUOTA_EXHAUSTED", msg=label)
+
+            # 2) O(N) prefix checks in `_scan_fences` on N diag + 429 + bare ``` + N ```json + bare ```.
+            n_qf = 4000
+            qf_blob = (
+                "\n".join(f"diag {i}" for i in range(n_qf)) + "\n"
+                + stale_429 + "\n"
+                + "```\n"
+                + ("```json\n" * n_qf)
+                + "```\n"
+            )
+            t_qf = time.monotonic()
+            self.assertTrue(HerdrFleetWorkerExecutor._detect_audit_quota(
+                qf_blob, "", tail_lines=None, allow_top_clipped_fence=True,
+            ))
+            self.assertLess(time.monotonic() - t_qf, 0.3)
+
+            # 3) Non-ASCII digit `1٢` strictly rejected (even at depth 2000+) and 4301-digit int doesn't raise ValueError.
+            deep_arabic = (
+                '{"type":"error","meta":' + ("[" * 2000) + "1\u0662" + ("]" * 2000)
+                + ',"message":"HTTP 429 Too Many Requests"}\n'
+            )
+            self.assertIsNone(HerdrFleetWorkerExecutor._detect_audit_quota(deep_arabic, ""))
+            deep_arabic_top = (
+                '{"type":"item.completed","meta":' + deep_nest + ',"bad":1\u0662}\n' + stale_429 + "\n"
+            )
+            self.assertTrue(HerdrFleetWorkerExecutor._detect_audit_quota(deep_arabic_top, ""))
+            deep_bigint = (
+                '{"type":"item.completed","meta":' + deep_nest + ',"big":' + ("1" * 4301) + '}\n' + stale_429 + "\n"
+            )
+            self.assertTrue(HerdrFleetWorkerExecutor._detect_audit_quota(deep_bigint, ""))
+
+            # 4) Malformed missing-comma deep object containing quota text must NOT trigger QUOTA_EXHAUSTED on non-zero exit.
+            malformed_quota_obj = (
+                '{"meta":' + deep_nest + ' "message":"You\'ve hit your usage limit; quota exhausted"}\n'
+            )
+            self.assertIsNone(HerdrFleetWorkerExecutor._detect_audit_quota(malformed_quota_obj, ""))
+
+            # 5) O(N) on N lines of `[` followed by N lines of `],` + real 429.
+            nested_comma_blob = ("[\n" * 4000) + ("],\n" * 4000) + stale_429 + "\n"
+            t_nc = time.monotonic()
+            self.assertTrue(HerdrFleetWorkerExecutor._detect_audit_quota(nested_comma_blob, ""))
+            self.assertLess(time.monotonic() - t_nc, 0.3)
+
 
 if __name__ == "__main__":
     unittest.main()
