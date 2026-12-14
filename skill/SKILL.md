@@ -113,16 +113,24 @@ hflow audit --spec-file audit.json
 
 仅 `manual` 模式，或撞上无法自动化解的红线（`needs_human`：硬门禁失败需豁免、产品取舍含糊、破坏性或生产动作、耦合的脏 WIP、Judge 分歧或低置信）时暂停：输出终端升级报告，并发送 Plannotator Inbox escalation 决策卡。人工确认后用 `hflow deliver --run "$R" --approve` 或 `hflow deliver --run "$R" --resume` 继续。
 
+交付记录管理与裁判韧性：用 `hflow deliver --list` 查看交付记录，用 `hflow deliver --dismiss <DELIVERY_ID>` 将单条未交付记录标记为 `cancelled`，用 `hflow deliver --dismiss-stale [--plan]` 批量预览或清理过期的未交付记录。Release Judge 超时默认 `300s`，单次可用 `--judge-timeout <secs>` 覆盖，本机默认通过 `hflow config set-delivery --judge-timeout <secs>` 配置；裁判调用遇到无效 `--model` 会自动自愈，遇超时、配额耗尽或模型不可用时会自动故障转移至健康的异构高档 Judge，且 `deliver` 与 `prune` 均会自动收割过期滞留的 `judging` 记录。
+
 目标仓还没有专属 `delivery` 规则包时，按已配置的默认上限（例如 `pr_auto_merge`）执行，并请用户确认后用 `hflow rules init-delivery` 保存其落地标准。`manual` 或未启用自主交付时，仍可先出 closeout 计划，核对目标分支、写范围、冲突、审批和待清理资源，再显式 `--apply`。
 
 ```bash
 hflow rules check --repo <path> --stage closeout
 hflow deliver --run "$R" --plan
 hflow deliver --run "$R"
+hflow deliver --run "$R" --judge-timeout <secs>
 # needs_human 或 manual 确认后
 hflow deliver --run "$R" --approve
 hflow deliver --run "$R" --resume
+# 查询与清理未交付/滞留记录
+hflow deliver --list
+hflow deliver --dismiss <DELIVERY_ID>
+hflow deliver --dismiss-stale --plan
 hflow config set-delivery
+hflow config set-delivery --judge-timeout <secs>
 hflow rules init-delivery
 # manual / 传统收尾：核对计划并获得执行授权后
 hflow closeout --run "$R"
