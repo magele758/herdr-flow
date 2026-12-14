@@ -284,8 +284,9 @@ def quota_block_skip_mask(
         start_pos: int,
         excluded: set[int],
         top_clipped_allowed: bool,
-    ) -> tuple[list[tuple[int, int]], tuple[int, str, int, bool] | None, int | None, int | None, int]:
+    ) -> tuple[list[tuple[int, int]], tuple[int, str, int, bool] | None, int | None, int | None, int, dict[str, int]]:
         spans: list[tuple[int, int]] = []
+        max_span_len_by_ch: dict[str, int] = {}
         open_fence: tuple[int, str, int, bool] | None = None
         longer_close: int | None = None
         clipped_before_lang: int | None = None
@@ -333,6 +334,7 @@ def quota_block_skip_mask(
             if ch == o_ch and flen >= o_len and is_bare:
                 if (
                     top_clipped_allowed
+                    and not spans
                     and not headerless_mask[o_idx]
                     and flen > o_len
                     and any(raw_lines[i].strip() and not diff_skip[i] for i in range(start_line, o_idx))
@@ -340,15 +342,18 @@ def quota_block_skip_mask(
                     longer_close = f_idx
                     break
                 spans.append((o_idx, f_idx))
+                prev_max = max_span_len_by_ch.get(o_ch, 0)
+                if flen > prev_max:
+                    max_span_len_by_ch[o_ch] = flen
                 open_fence = None
-        return spans, open_fence, longer_close, clipped_before_lang, cur_pos
+        return spans, open_fence, longer_close, clipped_before_lang, cur_pos, max_span_len_by_ch
 
     scan_from = 0
     fence_pos = 0
     excluded_fences: set[int] = set()
     while scan_from < total:
         top_clipped_allowed = allow_top_clipped_fence and scan_from == 0
-        spans, open_fence, longer_close, clipped_before_lang, fence_pos = _scan_fences(
+        spans, open_fence, longer_close, clipped_before_lang, fence_pos, max_span_len_by_ch = _scan_fences(
             scan_from, fence_pos, excluded_fences, top_clipped_allowed,
         )
         if clipped_before_lang is not None:
@@ -374,6 +379,7 @@ def quota_block_skip_mask(
             top_clipped_allowed
             and open_fence is not None
             and open_fence[3]
+            and (not spans or open_fence[2] > max_span_len_by_ch.get(open_fence[1], 0))
             and any(raw_lines[i].strip() and not diff_skip[i] for i in range(scan_from, open_fence[0]))
         ):
             # Bare fence left unclosed at EOF with content above -> clipped top closing fence.

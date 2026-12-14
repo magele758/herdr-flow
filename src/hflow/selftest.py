@@ -2453,7 +2453,7 @@ def _iter_json_values(text: str) -> list[Any]:
         seen.add(raw)
         try:
             parsed = json.loads(raw)
-        except ValueError:
+        except (ValueError, RecursionError):
             continue
         if isinstance(parsed, (dict, list)):
             values.append(parsed)

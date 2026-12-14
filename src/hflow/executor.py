@@ -187,20 +187,176 @@ class HerdrFleetWorkerExecutor:
     )
 
     _JSON_OUTSIDE_STR_CHARS = frozenset('{}[]:," \t\r\n0123456789.-+eEtruefalsn')
+    _DEEP_TOP_KEYS = frozenset((
+        "type", "subtype", "is_error", "error", "errors", "short_error",
+        "message", "reason", "detail", "code", "item",
+    ))
+    _DEEP_ITEM_KEYS = frozenset((
+        "type", "error", "errors", "short_error", "message", "reason", "detail", "code",
+    ))
+    _DEEP_ERR_KEYS = frozenset((
+        "error", "errors", "short_error", "message", "reason", "detail",
+        "subtype", "code", "type", "text",
+    ))
+
+    @staticmethod
+    def _skip_json_ws(s: str, pos: int) -> int:
+        n = len(s)
+        while pos < n and s[pos] in " \t\r\n":
+            pos += 1
+        return pos
+
+    @staticmethod
+    def _scan_json_string_end(s: str, pos: int) -> int:
+        """Given s[pos] == '\"', return index just past the closing quote, or -1."""
+        n = len(s)
+        pos += 1
+        while pos < n:
+            ch = s[pos]
+            if ch == "\\":
+                pos += 2
+                continue
+            if ch == '"':
+                return pos + 1
+            pos += 1
+        return -1
 
     @classmethod
-    def _fallback_deep_json_event(cls, raw_json: str) -> dict[str, Any]:
-        """Classify a syntactically balanced JSON event that exceeded Python's recursion limit."""
-        head = raw_json[:256]
-        tail = raw_json[-256:] if len(raw_json) > 256 else ""
-        if any(m in head or m in tail for m in cls._ERROR_JSONL_MARKERS):
-            return {"type": "error", "message": raw_json}
-        if any(
-            m in head or m in tail
-            for m in ('"type":"item.completed"', '"type": "item.completed"', '"type":"turn.completed"', '"type": "turn.completed"', '"type":"assistant"', '"type": "assistant"')
-        ):
-            return {"type": "item.completed", "item": {"type": "command_execution"}}
-        return {}
+    def _scan_json_value_end(cls, s: str, pos: int) -> int:
+        """Return index just past the JSON value starting at s[pos], iteratively in O(len)."""
+        n = len(s)
+        if pos >= n:
+            return -1
+        ch = s[pos]
+        if ch == '"':
+            return cls._scan_json_string_end(s, pos)
+        if ch in "{[":
+            depth = 0
+            while pos < n:
+                c = s[pos]
+                if c == '"':
+                    end_s = cls._scan_json_string_end(s, pos)
+                    if end_s < 0:
+                        return -1
+                    pos = end_s
+                    continue
+                if c in "{[":
+                    depth += 1
+                elif c in "}]":
+                    depth -= 1
+                    if depth == 0:
+                        return pos + 1
+                pos += 1
+            return -1
+        while pos < n and s[pos] not in ",}] \t\r\n":
+            pos += 1
+        return pos
+
+    @classmethod
+    def _extract_iterative_json_obj(
+        cls,
+        raw_json: str,
+        *,
+        max_nested_depth: int = 2,
+        allowed_keys: frozenset[str] | None = None,
+    ) -> dict[str, Any]:
+        """Extract shallow top-level fields from a balanced JSON object without deep recursion."""
+        n = len(raw_json)
+        pos = cls._skip_json_ws(raw_json, 0)
+        if pos >= n or raw_json[pos] != "{":
+            return {}
+        pos = cls._skip_json_ws(raw_json, pos + 1)
+        out: dict[str, Any] = {}
+        while pos < n and raw_json[pos] != "}":
+            if raw_json[pos] != '"':
+                break
+            k_end = cls._scan_json_string_end(raw_json, pos)
+            if k_end < 0:
+                break
+            try:
+                key = json.loads(raw_json[pos:k_end])
+            except ValueError:
+                break
+            pos = cls._skip_json_ws(raw_json, k_end)
+            if pos >= n or raw_json[pos] != ":":
+                break
+            pos = cls._skip_json_ws(raw_json, pos + 1)
+            v_end = cls._scan_json_value_end(raw_json, pos)
+            if v_end < 0:
+                break
+            if allowed_keys is None or key in allowed_keys:
+                val_slice = raw_json[pos:v_end]
+                first_c = raw_json[pos] if pos < n else ""
+                if first_c not in "{[":
+                    try:
+                        out[key] = json.loads(val_slice)
+                    except ValueError:
+                        pass
+                elif max_nested_depth > 0:
+                    if first_c == "{":
+                        sub_allowed = cls._DEEP_ITEM_KEYS if key == "item" else cls._DEEP_ERR_KEYS
+                        out[key] = cls._extract_iterative_json_obj(
+                            val_slice,
+                            max_nested_depth=max_nested_depth - 1,
+                            allowed_keys=sub_allowed,
+                        )
+                    elif first_c == "[" and key == "errors":
+                        items: list[Any] = []
+                        apos = cls._skip_json_ws(val_slice, 1)
+                        an = len(val_slice)
+                        while apos < an and val_slice[apos] != "]":
+                            el_end = cls._scan_json_value_end(val_slice, apos)
+                            if el_end < 0:
+                                break
+                            el_slice = val_slice[apos:el_end]
+                            ec = val_slice[apos]
+                            if ec not in "{[":
+                                try:
+                                    items.append(json.loads(el_slice))
+                                except ValueError:
+                                    pass
+                            elif ec == "{":
+                                items.append(cls._extract_iterative_json_obj(
+                                    el_slice,
+                                    max_nested_depth=max_nested_depth - 1,
+                                    allowed_keys=cls._DEEP_ERR_KEYS,
+                                ))
+                            apos = cls._skip_json_ws(val_slice, el_end)
+                            if apos < an and val_slice[apos] == ",":
+                                apos = cls._skip_json_ws(val_slice, apos + 1)
+                        out[key] = items
+            pos = cls._skip_json_ws(raw_json, v_end)
+            if pos < n and raw_json[pos] == ",":
+                pos = cls._skip_json_ws(raw_json, pos + 1)
+        return out
+
+    @classmethod
+    def _fallback_deep_json_event(cls, raw_json: str) -> dict[str, Any] | list[Any]:
+        """Extract shallow top-level fields of a balanced deep JSON event/array without deep recursion."""
+        pos = cls._skip_json_ws(raw_json, 0)
+        if pos < len(raw_json) and raw_json[pos] == "[":
+            out_list: list[Any] = []
+            apos = cls._skip_json_ws(raw_json, pos + 1)
+            an = len(raw_json)
+            while apos < an and raw_json[apos] != "]":
+                el_end = cls._scan_json_value_end(raw_json, apos)
+                if el_end < 0:
+                    break
+                if raw_json[apos] == "{":
+                    out_list.append(cls._extract_iterative_json_obj(
+                        raw_json[apos:el_end],
+                        max_nested_depth=2,
+                        allowed_keys=cls._DEEP_TOP_KEYS,
+                    ))
+                apos = cls._skip_json_ws(raw_json, el_end)
+                if apos < an and raw_json[apos] == ",":
+                    apos = cls._skip_json_ws(raw_json, apos + 1)
+            return out_list
+        return cls._extract_iterative_json_obj(
+            raw_json,
+            max_nested_depth=2,
+            allowed_keys=cls._DEEP_TOP_KEYS,
+        )
 
     @classmethod
     def _consume_json_object_lines(
@@ -259,6 +415,7 @@ class HerdrFleetWorkerExecutor:
         depth = 0
         in_str = False
         escape = False
+        aborted_invalid = False
         idx = start
         while idx < n:
             if idx > start and block_skip is not None and block_skip[idx]:
@@ -288,7 +445,10 @@ class HerdrFleetWorkerExecutor:
                         if line_min_depth is None or depth < line_min_depth:
                             line_min_depth = depth
                     elif ch not in outside_ok:
-                        return None, start + 1, ""
+                        aborted_invalid = True
+                        break
+            if aborted_invalid:
+                break
             line_states.append((idx, depth, in_str, depth if line_min_depth is None else line_min_depth))
             idx += 1
             if not in_str and depth <= 0:
@@ -310,6 +470,8 @@ class HerdrFleetWorkerExecutor:
                 _prev_idx, prev_d, prev_in_str, _prev_min = line_states[pos - 1]
                 if not prev_in_str and suf_min > prev_d:
                     unclosable_out.add(cur_idx)
+        if aborted_invalid:
+            return None, start + 1, ""
         joined = "".join(buf_parts).strip()
         try:
             return json.loads(joined), idx, joined
@@ -1978,7 +2140,7 @@ class HerdrFleetWorkerExecutor:
         for line in stdout.splitlines():
             try:
                 event = json.loads(line)
-            except ValueError:
+            except (ValueError, RecursionError):
                 continue
             if not isinstance(event, dict) or event.get("type") != "item.completed":
                 continue
@@ -1990,7 +2152,7 @@ class HerdrFleetWorkerExecutor:
     def read_checkpoint(self, path: str) -> dict | None:
         try:
             data = json.loads(Path(path).read_text(encoding="utf-8"))
-        except (FileNotFoundError, ValueError):
+        except (FileNotFoundError, ValueError, RecursionError):
             return None
         return data if isinstance(data, dict) else None
 

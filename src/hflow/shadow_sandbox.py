@@ -676,107 +676,109 @@ def run_shadow_probe(
             details={"hflow_home": str(resolved_home), "probe_root": str(probe_root)},
         )
     probe_root.mkdir(parents=True, exist_ok=True)
-    shadow_env = build_shadow_env(cli, probe_root, base_env=base_env, hflow_home=hflow_home)
+    details: dict[str, Any] = {}
+    try:
+        shadow_env = build_shadow_env(cli, probe_root, base_env=base_env, hflow_home=hflow_home)
 
-    sandbox_exec_used = False
-    wrapped = list(argv)
-    profile = ""
-    if use_sandbox_exec:
-        wrapped, sandbox_exec_used, profile = wrap_sandbox_exec_cmd(
-            argv, probe_root, allow_network=allow_network, base_env=base_env,
+        sandbox_exec_used = False
+        wrapped = list(argv)
+        profile = ""
+        if use_sandbox_exec:
+            wrapped, sandbox_exec_used, profile = wrap_sandbox_exec_cmd(
+                argv, probe_root, allow_network=allow_network, base_env=base_env,
+            )
+
+        kernel_enforced = bool(sandbox_exec_used and (run_cmd is None or run_cmd is subprocess.run))
+        before: dict[str, Any] = (
+            {"scope": "all", "verification": "sandbox_exec_kernel", "truncated": False}
+            if kernel_enforced
+            else snapshot_host_cli_home_meta(None)
         )
 
-    kernel_enforced = bool(sandbox_exec_used and (run_cmd is None or run_cmd is subprocess.run))
-    before: dict[str, Any] = (
-        {"scope": "all", "verification": "sandbox_exec_kernel", "truncated": False}
-        if kernel_enforced
-        else snapshot_host_cli_home_meta(None)
-    )
+        runner = run_cmd or subprocess.run
+        stdout = ""
+        stderr = ""
+        returncode: int | None = None
+        reason = ""
+        try:
+            proc = runner(
+                wrapped,
+                cwd=str(probe_root),
+                env=shadow_env,
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+                timeout=timeout_secs,
+                check=False,
+            )
+            stdout = _stream_text(getattr(proc, "stdout", ""))
+            stderr = _stream_text(getattr(proc, "stderr", ""))
+            raw_rc = getattr(proc, "returncode", None)
+            returncode = int(raw_rc) if raw_rc is not None else None
+        except subprocess.TimeoutExpired as exc:
+            stdout = _stream_text(getattr(exc, "stdout", ""))
+            stderr = _stream_text(getattr(exc, "stderr", ""))
+            reason = "timeout"
+            returncode = None
+        except OSError as exc:
+            reason = f"os_error:{exc.__class__.__name__}"
+            returncode = None
 
-    runner = run_cmd or subprocess.run
-    stdout = ""
-    stderr = ""
-    returncode: int | None = None
-    reason = ""
-    try:
-        proc = runner(
-            wrapped,
-            cwd=str(probe_root),
-            env=shadow_env,
-            stdin=subprocess.DEVNULL,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-            text=True,
-            timeout=timeout_secs,
-            check=False,
+        assistant_text = ""
+        parsed_ok = False
+        if nonce or stdout or stderr:
+            assistant_text, parsed_ok = _extract_assistant(stdout, stderr, cli, nonce=nonce)
+
+        if kernel_enforced:
+            after = dict(before)
+            comparison = {"host_untouched": True, "verified": True, "truncated": False}
+        else:
+            after = snapshot_host_cli_home_meta(None)
+            comparison = compare_host_cli_home_meta(before, after)
+        host_untouched = bool(comparison["host_untouched"])
+        raw = f"{stdout}\n{stderr}"
+        nonce_pass, nonce_reason = _nonce_ok(nonce, assistant_text, parsed_ok, raw)
+
+        ok = (
+            reason == ""
+            and returncode == 0
+            and host_untouched
+            and nonce_pass
         )
-        stdout = _stream_text(getattr(proc, "stdout", ""))
-        stderr = _stream_text(getattr(proc, "stderr", ""))
-        raw_rc = getattr(proc, "returncode", None)
-        returncode = int(raw_rc) if raw_rc is not None else None
-    except subprocess.TimeoutExpired as exc:
-        stdout = _stream_text(getattr(exc, "stdout", ""))
-        stderr = _stream_text(getattr(exc, "stderr", ""))
-        reason = "timeout"
-        returncode = None
-    except OSError as exc:
-        reason = f"os_error:{exc.__class__.__name__}"
-        returncode = None
+        if not host_untouched:
+            ok = False
+            if comparison.get("truncated") and _host_meta_untouched(before, after):
+                reason = "host_cli_home_truncated"
+            else:
+                reason = "host_cli_home_mutated"
+        elif not ok and not reason:
+            if not nonce_pass:
+                reason = nonce_reason or "nonce_missing"
+            elif returncode not in (0, None):
+                reason = f"exit_{returncode}"
+            else:
+                reason = "probe_failed"
 
-    assistant_text = ""
-    parsed_ok = False
-    if nonce or stdout or stderr:
-        assistant_text, parsed_ok = _extract_assistant(stdout, stderr, cli, nonce=nonce)
-
-    if kernel_enforced:
-        after = dict(before)
-        comparison = {"host_untouched": True, "verified": True, "truncated": False}
-    else:
-        after = snapshot_host_cli_home_meta(None)
-        comparison = compare_host_cli_home_meta(before, after)
-    host_untouched = bool(comparison["host_untouched"])
-    raw = f"{stdout}\n{stderr}"
-    nonce_pass, nonce_reason = _nonce_ok(nonce, assistant_text, parsed_ok, raw)
-
-    ok = (
-        reason == ""
-        and returncode == 0
-        and host_untouched
-        and nonce_pass
-    )
-    if not host_untouched:
-        ok = False
-        if comparison.get("truncated") and _host_meta_untouched(before, after):
-            reason = "host_cli_home_truncated"
-        else:
-            reason = "host_cli_home_mutated"
-    elif not ok and not reason:
-        if not nonce_pass:
-            reason = nonce_reason or "nonce_missing"
-        elif returncode not in (0, None):
-            reason = f"exit_{returncode}"
-        else:
-            reason = "probe_failed"
-
-    details = {
-        "stdout": stdout,
-        "stderr": stderr,
-        "cmd": list(wrapped),
-        "original_cmd": list(argv),
-        "parsed_ok": parsed_ok,
-        "allow_network": bool(allow_network),
-        "sandbox_exec_used": sandbox_exec_used,
-        "host_verification": "sandbox_exec_kernel" if kernel_enforced else "tree_snapshot",
-        "host_meta_before": before,
-        "host_meta_after": after,
-    }
-    if profile:
-        details["sandbox_profile"] = profile
-
-    try:
-        shutil.rmtree(probe_root, ignore_errors=True)
-    except OSError:
-        details["probe_root_cleanup"] = "failed"
+        details = {
+            "stdout": stdout,
+            "stderr": stderr,
+            "cmd": list(wrapped),
+            "original_cmd": list(argv),
+            "parsed_ok": parsed_ok,
+            "allow_network": bool(allow_network),
+            "sandbox_exec_used": sandbox_exec_used,
+            "host_verification": "sandbox_exec_kernel" if kernel_enforced else "tree_snapshot",
+            "host_meta_before": before,
+            "host_meta_after": after,
+        }
+        if profile:
+            details["sandbox_profile"] = profile
+    finally:
+        try:
+            shutil.rmtree(probe_root, ignore_errors=True)
+        except OSError:
+            details["probe_root_cleanup"] = "failed"
 
     return ShadowProbeResult(
         ok=ok,

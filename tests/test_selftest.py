@@ -7887,6 +7887,116 @@ class HerdrAppModProbeTests(unittest.TestCase):
                 deep2000_line + "\n" + stale_429 + "\n", "",
             ))
 
+            # (j) vrd-a969f3d95d98 regressions (all 5 P1s):
+            # 1) Real 429 between a normal closed fence and either a longer-close fence OR an unclosed bare fence.
+            for label, tail_fence in (
+                ("longer-close", "```\nb\n````\n"),
+                ("unclosed-bare", "```\nb\n"),
+            ):
+                arch_between = arch_dir / f"exited1-between-{label}.log"
+                arch_between.write_text(
+                    "preamble\n"
+                    "```\n"
+                    "a\n"
+                    "```\n"
+                    + stale_429 + "\n"
+                    + tail_fence,
+                    encoding="utf-8",
+                )
+                with (
+                    mock.patch("hflow.v1_driver.wait_single_worker", return_value=("EXITED(1)", {})),
+                    mock.patch.object(arch_exec, "_archive_worker_log", return_value=str(arch_between)),
+                ):
+                    btw_res = arch_exec.wait_worker(
+                        {k: v for k, v in arch_handle.items() if k != "result"} | {"name": f"w-{label}"},
+                    )
+                self.assertEqual(btw_res["status"], "QUOTA_EXHAUSTED", msg=label)
+
+            # 2) O(N) on N unclosed `{` lines followed by `worker exited` (aborted_invalid caches unclosable_out).
+            unclosed_then_plain = ("{\n" * 6000) + "worker exited\n" + stale_429 + "\n"
+            t_up = time.monotonic()
+            self.assertTrue(HerdrFleetWorkerExecutor._detect_audit_quota(unclosed_then_plain, ""))
+            self.assertLess(time.monotonic() - t_up, 0.5)
+
+            # 3) Deep-2000 cleanup / item.started events with nested `"type":"item.completed"` must NOT
+            #    count as top-level recovery events in wait_worker archived scans.
+            deep_nest = ("[" * 2000) + "1" + ("]" * 2000)
+            for label, row_tpl in (
+                ("cleanup", lambda i: f'{{"cleanup":{i},"nested":{{"type":"item.completed"}},"deep":{deep_nest}}}'),
+                ("started", lambda i: f'{{"type":"item.started","nested":{{"type":"item.completed"}},"deep":{deep_nest}}}'),
+            ):
+                arch_deep_nr = arch_dir / f"exited1-deep-{label}.log"
+                arch_deep_nr.write_text(
+                    stale_429 + "\n"
+                    + "\n".join(row_tpl(i) for i in range(5)) + "\n"
+                    + "\n".join(f"plain diag {i}" for i in range(81)) + "\n",
+                    encoding="utf-8",
+                )
+                with (
+                    mock.patch("hflow.v1_driver.wait_single_worker", return_value=("EXITED(1)", {})),
+                    mock.patch.object(arch_exec, "_archive_worker_log", return_value=str(arch_deep_nr)),
+                ):
+                    dnr_res = arch_exec.wait_worker(
+                        {k: v for k, v in arch_handle.items() if k != "result"} | {"name": f"w-deep-{label}"},
+                    )
+                self.assertEqual(dnr_res["status"], "QUOTA_EXHAUSTED", msg=label)
+
+            # 4) Deep-2000 command_execution containing nested error/429 must NOT trigger headless success quota;
+            #    real deep top-level error with RFC 8259 whitespace around `:` MUST still trigger quota.
+            deep_cmd_with_429 = (
+                '{"type":"item.completed","item":{"type":"command_execution","deep":' + deep_nest
+                + ',"aggregated_output":"{\\"type\\":\\"error\\",\\"message\\":\\"HTTP 429 Too Many Requests\\"}"}}\n'
+            )
+            self.assertIsNone(HerdrFleetWorkerExecutor.detect_headless_success_quota(deep_cmd_with_429, ""))
+            deep_cmd_wrapped = (
+                '{"type":"item.completed","item":{"type":"command_execution","deep":' + deep_nest + ',\n'
+                '"aggregated_output":"{\\"type\\":\\"error\\",\\"message\\":\\"HTTP 429 Too Many Requests\\"}"}}\n'
+            )
+            self.assertIsNone(HerdrFleetWorkerExecutor.detect_headless_success_quota(deep_cmd_wrapped, ""))
+            deep_ws_err = (
+                '{"type" \t : \n "error", "deep": ' + deep_nest
+                + ', "message" : "HTTP 429 Too Many Requests"}\n'
+            )
+            self.assertTrue(HerdrFleetWorkerExecutor._detect_audit_quota(deep_ws_err, ""))
+            self.assertTrue(HerdrFleetWorkerExecutor.detect_headless_success_quota(deep_ws_err, ""))
+
+            # 5) Deep-2000 tool event before valid pass verdict / shadow probe nonce does NOT crash or leak probe_root.
+            pass_verdict_line = json.dumps({
+                "type": "item.completed",
+                "item": {
+                    "type": "agent_message",
+                    "text": json.dumps({
+                        "passed": True, "decision": True, "summary": "ok",
+                        "defects": [], "evidence_refs": [],
+                    }),
+                },
+            })
+            audit_text_out = HerdrFleetWorkerExecutor._audit_text(deep2000_line + "\n" + pass_verdict_line + "\n")
+            parsed_pass = json.loads(audit_text_out)
+            self.assertTrue(parsed_pass["passed"] and parsed_pass["decision"])
+
+            from hflow import shadow_sandbox
+            probe_stdout = (
+                deep2000_line + "\n"
+                + json.dumps({"type": "item.completed", "item": {"type": "agent_message", "text": "NONCE-DEEP-OK"}})
+                + "\n"
+            )
+            probe_fake_home = Path(td) / "deep-probe-fake-home"
+            probe_fake_home.mkdir(parents=True, exist_ok=True)
+            probe_home = probe_fake_home / ".herdr" / "hflow"
+            with mock.patch.object(Path, "home", return_value=probe_fake_home):
+                probe_res = shadow_sandbox.run_shadow_probe(
+                    "codex",
+                    ["codex", "exec", "hi"],
+                    model_id="gpt-6.2-sol",
+                    nonce="NONCE-DEEP-OK",
+                    hflow_home=probe_home,
+                    use_sandbox_exec=False,
+                    run_cmd=lambda *a, **kw: subprocess.CompletedProcess(a[0], 0, probe_stdout, ""),
+                )
+            self.assertTrue(probe_res.ok, msg=probe_res.reason)
+            self.assertFalse(Path(probe_res.probe_root).exists())
+
 
 if __name__ == "__main__":
     unittest.main()
