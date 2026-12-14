@@ -16,6 +16,7 @@ Pure Python 3.10+ standard library only.
 
 from __future__ import annotations
 
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import replace
 from fnmatch import fnmatchcase
 import hashlib
@@ -37,7 +38,9 @@ from .contracts import (
     DEFAULT_DELIVERY_AUTONOMY,
     DEFAULT_DELIVERY_CI_TIMEOUT_SECS,
     DEFAULT_DELIVERY_JUDGE_SLOT,
+    DEFAULT_DELIVERY_JUDGE_TIMEOUT_SECS,
     DEFAULT_DELIVERY_MIN_CONFIDENCE,
+    DEFAULT_DELIVERY_STALE_JUDGING_SECS,
     DELIVERY_AUTONOMY_MODES,
     DELIVERY_DECISIONS,
     DELIVERY_SHIP_MODES,
@@ -98,11 +101,18 @@ _FENCED_BLOCK_RE = re.compile(r"```(?:json)?\s*([\s\S]*?)```", re.IGNORECASE)
 _GITHUB_SCP_RE = re.compile(r"^(?:[^/@]+@)?github\.com:[^/].+", re.IGNORECASE)
 _PR_URL_RE = re.compile(r"https?://[^\s/<>]+(?:/[^\s/<>]+)*/pull/\d+(?=$|[\s<>),.])")
 _GH_ACTIONS_RUN_RE = re.compile(r"/actions/runs/(\d+)")
+_INVALID_MODEL_RE = re.compile(
+    r"\b(?:invalid|unknown|unrecogni[sz]ed|unsupported|no such)\s+(?:--)?model\b"
+    r"|\bmodel\b[^\n]{0,160}\b(?:not\s+(?:found|supported|recogni[sz]ed|a\s+known\s+model)"
+    r"|does\s+not\s+exist|is\s+(?:invalid|unknown|unsupported))\b"
+    r"|\bmodel_not_found\b|\binvalid\s+value\b[^\n]{0,120}\bfor\s+['\"]?(?:--model|-m)\b",
+    re.IGNORECASE,
+)
 _RECOMMENDED_TAG_RE = re.compile(r"\s*\(\s*recommended\s*\)\s*", re.IGNORECASE)
 _NEGATIVE_STOP_WORDS: frozenset[str] = frozenset({"", "no", "none", "n/a", "na", "-", "--"})
 
 _MAX_DIFF_EXCERPT_CHARS = 16000
-_JUDGE_TIMEOUT_SECS = 180
+_JUDGE_TIMEOUT_SECS = DEFAULT_DELIVERY_JUDGE_TIMEOUT_SECS
 _SHIP_AGENT_TIMEOUT_SECS = 300
 _SHELL_STEP_TIMEOUT_SECS = 600
 _INBOX_TIMEOUT_SECS = 20
@@ -584,7 +594,9 @@ def detect_repo_delivery_capabilities(repo_path: str, *, run_cmd: Any = None) ->
 # ---------------------------------------------------------------------------
 
 
-def _resolve_model_stack_judge_pool(judge_slot: str) -> list[str]:
+def _resolve_model_stack_judge_pool(
+    judge_slot: str, *, include_backups: bool = False,
+) -> tuple[list[str], list[str]]:
     slot_raw = (judge_slot or DEFAULT_DELIVERY_JUDGE_SLOT).strip()
     slot_low = slot_raw.lower()
     try:
@@ -607,27 +619,73 @@ def _resolve_model_stack_judge_pool(judge_slot: str) -> list[str]:
         high_slots = [s for s in tiers.get("high", ()) if _is_enabled(s)]
         if slot_low in tiers:
             pool = [s for s in tiers[slot_low] if _is_enabled(s)]
-            if pool:
-                return list(dict.fromkeys(pool))
         elif ":" in slot_raw:
-            pool = ([slot_raw] if _is_enabled(slot_raw) else []) + high_slots
-            if pool:
-                return list(dict.fromkeys(pool))
+            pool = [slot_raw] if _is_enabled(slot_raw) else []
         else:
             canon = model_stack.canonical_slot(slot_low)
-            pool: list[str] = []
-            if canon in rules and _is_enabled(canon):
-                pool.append(canon)
-            for s in high_slots:
-                if s not in pool:
-                    pool.append(s)
-            if pool:
-                return pool
-        if high_slots:
-            return list(dict.fromkeys(high_slots))
+            pool = [canon] if canon in rules and _is_enabled(canon) else []
+        if include_backups or slot_low not in tiers or not pool:
+            pool.extend(high_slots)
+        audit_slots = [s for s in tiers.get("audit", ()) if _is_enabled(s)] if include_backups else []
+        if not pool and not include_backups:
+            pool = list(_HIGH_TIER_FALLBACK)
+        return list(dict.fromkeys(pool)), audit_slots
     except Exception:
-        pass
-    return list(_HIGH_TIER_FALLBACK)
+        return list(_HIGH_TIER_FALLBACK), []
+
+
+def _explicit_judge_pool(available: list[str], judge_slot: str) -> list[str]:
+    pool = list(dict.fromkeys(str(r).strip() for r in available if str(r).strip()))
+    slot = (judge_slot or "").strip().lower()
+    if slot and slot not in ("high", "mid", "low", "audit"):
+        canon = model_stack.canonical_slot(slot)
+        for index, candidate in enumerate(pool):
+            if candidate.lower() in (slot, canon):
+                return [candidate, *pool[:index], *pool[index + 1:]]
+    return pool
+
+
+def _judge_family(runner: str) -> str:
+    return qa_closeout.runner_family(runner) or runner.strip().lower()
+
+
+def _prioritize_judge_pool(pool: list[str], primary_runner: str) -> list[str]:
+    primary_norm = (primary_runner or "").strip().lower()
+    if not primary_norm:
+        return pool
+    primary_family = qa_closeout.runner_family(primary_runner)
+
+    def rank(candidate: str) -> int:
+        if candidate.lower() == primary_norm:
+            return 2
+        return int(primary_family not in ("", "unknown") and _judge_family(candidate) == primary_family)
+
+    return sorted(pool, key=rank)
+
+
+def select_judge_candidates(
+    *,
+    primary_runner: str = "",
+    judge_slot: str = "high",
+    available: list[str] | None = None,
+) -> list[str]:
+    """Return prioritized Release Judge candidates, followed by configured audit backups."""
+    if available is not None:
+        return _prioritize_judge_pool(_explicit_judge_pool(available, judge_slot), primary_runner)
+    pool, audit = _resolve_model_stack_judge_pool(judge_slot, include_backups=True)
+    return list(dict.fromkeys([
+        *_prioritize_judge_pool(pool, primary_runner),
+        *_prioritize_judge_pool(audit, primary_runner),
+    ]))
+
+
+def _initial_judge_runners(candidates: list[str], dual: bool) -> list[str]:
+    if not dual or len(candidates) < 2:
+        return candidates[:1]
+    first = candidates[0]
+    family = _judge_family(first)
+    second = next((r for r in candidates[1:] if _judge_family(r) != family), candidates[1])
+    return [first, second]
 
 
 def select_judge_runners(
@@ -639,83 +697,10 @@ def select_judge_runners(
 ) -> list[str]:
     """Select one or two heterogeneous high-tier Release Judge runners."""
     if available is not None:
-        pool = list(dict.fromkeys(str(r).strip() for r in available if str(r).strip()))
+        pool = _explicit_judge_pool(available, judge_slot)
     else:
-        pool = _resolve_model_stack_judge_pool(judge_slot)
-
-    if not pool:
-        return []
-
-    # If a specific non-tier judge_slot is present in an explicit pool, give it priority within order.
-    slot_low = (judge_slot or "").strip().lower()
-    if available is not None and slot_low and slot_low not in ("high", "mid", "low", "audit"):
-        canon = model_stack.canonical_slot(slot_low)
-        for idx, candidate in enumerate(pool):
-            if candidate.lower() in (slot_low, canon):
-                if idx > 0:
-                    pool = [candidate, *pool[:idx], *pool[idx + 1:]]
-                break
-
-    primary_norm = (primary_runner or "").strip().lower()
-    primary_fam = qa_closeout.runner_family(primary_runner) if primary_norm else ""
-
-    def _fam(runner: str) -> str:
-        fam = qa_closeout.runner_family(runner)
-        return fam or runner.strip().lower()
-
-    hetero: list[str] = []
-    same_family_diff_runner: list[str] = []
-    same_runner: list[str] = []
-    for candidate in pool:
-        cand_low = candidate.lower()
-        cand_fam = _fam(candidate)
-        if not primary_norm:
-            hetero.append(candidate)
-        elif primary_fam and primary_fam != "unknown":
-            if cand_fam != primary_fam and cand_low != primary_norm:
-                hetero.append(candidate)
-            elif cand_low != primary_norm:
-                same_family_diff_runner.append(candidate)
-            else:
-                same_runner.append(candidate)
-        else:
-            if cand_low != primary_norm:
-                hetero.append(candidate)
-            else:
-                same_runner.append(candidate)
-
-    ordered_groups = (hetero, same_family_diff_runner, same_runner)
-
-    if not dual:
-        for group in ordered_groups:
-            if group:
-                return [group[0]]
-        return []
-
-    selected: list[str] = []
-    selected_families: set[str] = set()
-
-    # Pass 1: select up to 2 runners from 2 distinct families (preferring families != primary).
-    for group in ordered_groups:
-        for candidate in group:
-            fam = _fam(candidate)
-            if candidate in selected:
-                continue
-            if fam not in selected_families:
-                selected.append(candidate)
-                selected_families.add(fam)
-                if len(selected) == 2:
-                    return selected
-
-    # Pass 2: if only 1 family exists across all candidates, fall back to 2 distinct runners.
-    for group in ordered_groups:
-        for candidate in group:
-            if candidate not in selected:
-                selected.append(candidate)
-                if len(selected) == 2:
-                    return selected
-
-    return selected
+        pool, _ = _resolve_model_stack_judge_pool(judge_slot)
+    return _initial_judge_runners(_prioritize_judge_pool(pool, primary_runner), dual)
 
 
 # ---------------------------------------------------------------------------
@@ -797,30 +782,17 @@ def _collect_nested_verdict_dicts(obj: Any, *, depth: int = 0) -> list[dict[str,
     return found
 
 
-def parse_delivery_verdict_json(
+def _parse_release_judge_output(
     text: str,
     *,
     judge_runner: str = "",
     judge_family: str = "",
     subject_sha: str = "",
-) -> DeliveryVerdict:
-    """Parse strict JSON Release Judge output into a DeliveryVerdict."""
+) -> DeliveryVerdict | None:
     effective_family = judge_family or (qa_closeout.runner_family(judge_runner) if judge_runner else "")
     cleaned = _ANSI_RE.sub("", text or "").strip()
-
-    def _invalid() -> DeliveryVerdict:
-        return DeliveryVerdict(
-            decision="ask_human",
-            confidence=0.0,
-            rationale="Invalid judge JSON output",
-            escalation_reasons=["invalid_judge_output"],
-            judge_runner=judge_runner,
-            judge_family=effective_family,
-            subject_sha=subject_sha,
-        )
-
     if not cleaned:
-        return _invalid()
+        return None
 
     candidates: list[dict[str, Any]] = []
 
@@ -845,7 +817,7 @@ def parse_delivery_verdict_json(
             candidates.extend(_collect_nested_verdict_dicts(obj))
 
     if not candidates:
-        return _invalid()
+        return None
 
     chosen = candidates[-1]
     verdict = DeliveryVerdict.from_dict(chosen)
@@ -858,6 +830,27 @@ def parse_delivery_verdict_json(
     if subject_sha:
         verdict.subject_sha = subject_sha
     return verdict
+
+
+def parse_delivery_verdict_json(
+    text: str,
+    *,
+    judge_runner: str = "",
+    judge_family: str = "",
+    subject_sha: str = "",
+) -> DeliveryVerdict:
+    """Parse strict JSON Release Judge output into a DeliveryVerdict."""
+    verdict = _parse_release_judge_output(
+        text, judge_runner=judge_runner, judge_family=judge_family, subject_sha=subject_sha,
+    )
+    return verdict if verdict is not None else DeliveryVerdict(
+        decision="ask_human",
+        rationale="Invalid judge JSON output",
+        escalation_reasons=["invalid_judge_output"],
+        judge_runner=judge_runner,
+        judge_family=judge_family or (qa_closeout.runner_family(judge_runner) if judge_runner else ""),
+        subject_sha=subject_sha,
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -1066,6 +1059,36 @@ def _build_release_judge_prompt(
     return "\n\n".join(sections)
 
 
+def _is_invalid_model_error(text: str) -> bool:
+    return bool(_INVALID_MODEL_RE.search(_ANSI_RE.sub("", text)))
+
+
+def _strip_model_flag(cmd: list[str]) -> list[str] | None:
+    stripped = cmd[:1]
+    index = 1
+    while index < len(cmd):
+        arg = cmd[index]
+        if arg == "--":
+            stripped.extend(cmd[index:])
+            break
+        index += 1
+        if arg in ("--model", "-m"):
+            if index < len(cmd) and not cmd[index].startswith("-"):
+                index += 1
+        elif not arg.startswith(("--model=", "-m=")):
+            stripped.append(arg)
+    return stripped if stripped != cmd else None
+
+
+def _kill_headless_process(proc: subprocess.Popen) -> None:
+    try:
+        os.killpg(proc.pid, signal.SIGKILL)
+    except ProcessLookupError:
+        pass
+    except OSError:
+        proc.kill()
+
+
 def _invoke_headless_cli(
     runner: str,
     prompt: str,
@@ -1091,41 +1114,49 @@ def _invoke_headless_cli(
         return False, f"Unable to build headless command for {runner}: {exc}"
 
     env = _sanitized_headless_env()
-    try:
-        with subprocess.Popen(
-            cmd,
-            cwd=work_dir,
-            env=env,
-            stdin=subprocess.DEVNULL,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-            text=True,
-            errors="replace",
-            start_new_session=True,
-        ) as proc:
-            try:
-                stdout, stderr = proc.communicate(timeout=timeout_secs)
-            except subprocess.TimeoutExpired:
+    while True:
+        try:
+            with subprocess.Popen(
+                cmd,
+                cwd=work_dir,
+                env=env,
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+                errors="replace",
+                start_new_session=True,
+            ) as proc:
                 try:
-                    os.killpg(proc.pid, signal.SIGKILL)
-                except ProcessLookupError:
-                    pass
-                except OSError:
-                    proc.kill()
-                try:
-                    proc.communicate(timeout=5)
-                except Exception:
-                    pass
-                return False, f"Headless runner {runner} timed out after {timeout_secs}s"
-            combined = (stdout or "").strip()
-            if proc.returncode != 0:
-                err_txt = (stderr or stdout or f"exited {proc.returncode}").strip()
-                if combined and "{" in combined and "decision" in combined:
-                    return True, combined
-                return False, f"Headless runner {runner} exited {proc.returncode}: {err_txt[-1000:]}"
-            return True, combined or (stderr or "").strip()
-    except OSError as exc:
-        return False, f"Failed to start headless runner {runner}: {exc}"
+                    stdout, stderr = proc.communicate(timeout=timeout_secs)
+                except subprocess.TimeoutExpired:
+                    _kill_headless_process(proc)
+                    try:
+                        proc.communicate(timeout=5)
+                    except Exception:
+                        pass
+                    return False, f"Headless runner {runner} timed out after {timeout_secs}s"
+                except BaseException:
+                    _kill_headless_process(proc)
+                    raise
+                returncode = proc.returncode
+        except OSError as exc:
+            return False, f"Failed to start headless runner {runner}: {exc}"
+
+        output = (stdout or "").strip()
+        err_txt = (stderr or "").strip()
+        if returncode == 0:
+            return True, output or err_txt
+        err_txt = err_txt or output or f"exited {returncode}"
+        if _is_invalid_model_error(err_txt):
+            stripped = _strip_model_flag(cmd)
+            if stripped is not None:
+                cmd = stripped
+                continue
+        elif not readonly and "{" in output and "decision" in output:
+            # Preserve the ship agent's handling of a completed response on nonzero exit.
+            return True, output
+        return False, f"Headless runner {runner} exited {returncode}: {err_txt[-1000:]}"
 
 
 def _collect_diff_context(
@@ -1216,8 +1247,11 @@ def run_release_judge(
     available_runners: list[str] | None = None,
     invoke_judge_fn: Any = None,
     run_cmd: Any = None,
+    timeout_secs: int | None = None,
 ) -> DeliveryVerdict:
     """Invoke one or two heterogeneous high-tier read-only coding-agents as Release Judge."""
+    if timeout_secs is None:
+        timeout_secs = int(policy.get("judge_timeout_secs") or _JUDGE_TIMEOUT_SECS)
     caps = detect_repo_delivery_capabilities(repo_path, run_cmd=run_cmd)
     target_branch = (
         str(policy.get("target_branch") or "").strip()
@@ -1235,23 +1269,26 @@ def run_release_judge(
     )
 
     judge_slot = str(policy.get("judge_slot") or DEFAULT_DELIVERY_JUDGE_SLOT)
-    runners = select_judge_runners(
+    candidates = select_judge_candidates(
         primary_runner=primary_runner,
         judge_slot=judge_slot,
         available=available_runners,
-        dual=dual,
     )
+    runners = _initial_judge_runners(candidates, dual)
 
     ship_cmds = list(policy.get("ship_steps") or [])
     if policy.get("ship_instructions"):
         ship_cmds.append(str(policy["ship_instructions"]))
 
     if not runners:
+        reasons = ["no_judge_runner_available"]
+        if dual:
+            reasons.append("judge_invocation_error")
         fallback = DeliveryVerdict(
             decision="ask_human",
             confidence=0.0,
             rationale="No eligible Release Judge runner available",
-            escalation_reasons=["no_judge_runner_available"],
+            escalation_reasons=reasons,
             subject_sha=subject_sha,
         )
         return enforce_delivery_guardrails(
@@ -1275,81 +1312,96 @@ def run_release_judge(
         diff_excerpt=diff_excerpt,
     )
 
-    verdicts: list[DeliveryVerdict] = []
-    for runner in runners:
-        fam = qa_closeout.runner_family(runner)
-        if invoke_judge_fn is not None:
-            try:
+    def invoke(runner: str) -> DeliveryVerdict | str:
+        family = _judge_family(runner)
+        try:
+            if invoke_judge_fn is not None:
                 raw = invoke_judge_fn(runner, prompt, work_dir)
-            except Exception as exc:
-                verdicts.append(
-                    DeliveryVerdict(
-                        decision="ask_human",
-                        confidence=0.0,
-                        rationale=f"Release Judge error ({runner}): {exc}",
-                        escalation_reasons=["judge_invocation_error"],
-                        judge_runner=runner,
-                        judge_family=fam,
-                        subject_sha=subject_sha,
-                    )
+            else:
+                ok, raw = _invoke_headless_cli(
+                    runner, prompt, work_dir, readonly=True, timeout_secs=timeout_secs,
                 )
-                continue
+                if not ok:
+                    return str(raw or "Headless command failed without output")
             if isinstance(raw, DeliveryVerdict):
                 parsed = DeliveryVerdict.from_dict(raw.to_dict())
-                if not parsed.judge_runner:
-                    parsed.judge_runner = runner
-                if not parsed.judge_family:
-                    parsed.judge_family = fam
-                if not parsed.subject_sha:
-                    parsed.subject_sha = subject_sha
-            elif isinstance(raw, dict):
-                parsed = parse_delivery_verdict_json(
-                    json.dumps(raw, ensure_ascii=False),
-                    judge_runner=runner,
-                    judge_family=fam,
-                    subject_sha=subject_sha,
-                )
-            else:
-                parsed = parse_delivery_verdict_json(
-                    str(raw or ""),
-                    judge_runner=runner,
-                    judge_family=fam,
-                    subject_sha=subject_sha,
-                )
-            verdicts.append(parsed)
-        else:
-            ok, output = _invoke_headless_cli(
-                runner,
-                prompt,
-                work_dir,
-                readonly=True,
-                timeout_secs=_JUDGE_TIMEOUT_SECS,
+                parsed.judge_runner = parsed.judge_runner or runner
+                parsed.judge_family = parsed.judge_family or family
+                parsed.subject_sha = parsed.subject_sha or subject_sha
+                return parsed
+            output = json.dumps(raw, ensure_ascii=False) if isinstance(raw, dict) else str(raw or "")
+            parsed = _parse_release_judge_output(
+                output, judge_runner=runner, judge_family=family, subject_sha=subject_sha,
             )
-            if not ok:
-                verdicts.append(
-                    DeliveryVerdict(
-                        decision="ask_human",
-                        confidence=0.0,
-                        rationale=output,
-                        escalation_reasons=["judge_invocation_error"],
-                        judge_runner=runner,
-                        judge_family=fam,
-                        subject_sha=subject_sha,
-                    )
-                )
-            else:
-                verdicts.append(
-                    parse_delivery_verdict_json(
-                        output,
-                        judge_runner=runner,
-                        judge_family=fam,
-                        subject_sha=subject_sha,
-                    )
-                )
+            if parsed is not None:
+                return parsed
+            detail = _ANSI_RE.sub("", output).strip()[-1000:]
+            return f"Invalid judge JSON output: {detail}" if detail else "Empty judge output"
+        except Exception as exc:
+            return f"{type(exc).__name__}: {exc}"
 
-    primary_verdict = verdicts[0]
-    dual_list = verdicts if len(verdicts) >= 2 else None
-    return enforce_delivery_guardrails(
+    slots: list[tuple[str, DeliveryVerdict] | None] = [None] * (2 if dual else 1)
+    failures: list[str] = []
+
+    def record(slot: int, runner: str, outcome: DeliveryVerdict | str) -> None:
+        if isinstance(outcome, DeliveryVerdict):
+            slots[slot] = (runner, outcome)
+        else:
+            failures.append(f"{runner}: {outcome}")
+
+    if len(runners) == 2:
+        outcomes: dict[str, DeliveryVerdict | str] = {}
+        executor = ThreadPoolExecutor(max_workers=2)
+        try:
+            futures = {executor.submit(invoke, runner): runner for runner in runners}
+            for future in as_completed(futures):
+                outcomes[futures[future]] = future.result()
+        except BaseException:
+            # Let the delivery ledger record the interruption immediately.
+            executor.shutdown(wait=False, cancel_futures=True)
+            raise
+        else:
+            executor.shutdown()
+        for slot, runner in enumerate(runners):
+            record(slot, runner, outcomes[runner])
+    else:
+        record(0, runners[0], invoke(runners[0]))
+
+    backups = [runner for runner in candidates if runner not in runners]
+    primary_family = _judge_family(primary_runner)
+    for _ in range(2):
+        if not backups or None not in slots:
+            break
+        if dual:
+            excluded_families = {_judge_family(entry[0]) for entry in slots if entry is not None}
+
+            def backup_rank(runner: str) -> tuple[bool, bool]:
+                family = _judge_family(runner)
+                return family in excluded_families, family == primary_family
+
+            runner = min(backups, key=backup_rank)
+        else:
+            runner = backups[0]
+        backups.remove(runner)
+        record(slots.index(None), runner, invoke(runner))
+
+    valid = [entry for entry in slots if entry is not None]
+    verdicts = [verdict for _, verdict in valid]
+    complete = len(verdicts) == len(slots)
+    if complete:
+        primary_verdict = verdicts[0]
+    else:
+        rationale = f"Release Judge obtained {len(verdicts)} of {len(slots)} required verdicts."
+        if failures:
+            rationale += " Invocation failures: " + "; ".join(failures)
+        primary_verdict = DeliveryVerdict(
+            decision="ask_human",
+            rationale=rationale,
+            escalation_reasons=["judge_invocation_error"],
+            subject_sha=subject_sha,
+            raw_verdicts=[verdict.to_dict() for verdict in verdicts],
+        )
+    result = enforce_delivery_guardrails(
         primary_verdict,
         policy=policy,
         gates=gates,
@@ -1357,8 +1409,14 @@ def run_release_judge(
         allowed_paths=spec.paths or None,
         diff_text=full_diff_text,
         ship_commands=ship_cmds,
-        dual_verdicts=dual_list,
+        dual_verdicts=verdicts if complete and dual else None,
     )
+    if complete and failures:
+        judges = ", ".join(runner for runner, _ in valid)
+        diagnostics = f"Release Judge failover obtained verdicts from {judges}. Invocation failures: "
+        diagnostics += "; ".join(failures)
+        result.rationale = "\n".join(filter(None, (result.rationale, diagnostics)))
+    return result
 
 
 # ---------------------------------------------------------------------------
@@ -1598,7 +1656,7 @@ def _merge_delivery_policies(
     pack_delivery: dict[str, Any],
     config: dict[str, Any] | None,
 ) -> dict[str, Any]:
-    """Merge matched RulePack.delivery < spec.delivery (explicit) < resolved defaults."""
+    """Resolve delivery fields in precedence order: spec, rule pack, machine defaults."""
     if not pack_delivery:
         return spec_policy.resolve(config)
 
@@ -1612,6 +1670,8 @@ def _merge_delivery_policies(
             for name in default.to_dict()
             if name != "_explicit_fields" and getattr(spec_policy, name) != getattr(default, name)
         }
+    if spec_policy.judge_timeout_secs is not None:
+        explicit.add("judge_timeout_secs")
     explicit.discard("source_pack")
 
     for name in explicit:
@@ -2064,6 +2124,28 @@ class DeliveryEngine:
         work = str(Path(work_dir).expanduser().resolve()) if work_dir else repo
         resolved_run_id = run_id or spec.run_id or getattr(self.emitter, "run_id", "") or ""
 
+        pack_id = ""
+        pack_delivery: dict[str, Any] = {}
+        try:
+            _, matched_packs = repo_rules.match_rule_packs(repo)
+            for pack in matched_packs:
+                raw_deliv = getattr(pack, "delivery", None)
+                if isinstance(raw_deliv, dict) and raw_deliv:
+                    pack_id = pack.pack_id
+                    pack_delivery = dict(raw_deliv)
+                    break
+        except Exception:
+            pass
+
+        policy = _merge_delivery_policies(spec.delivery, pack_id, pack_delivery, self.config)
+        timeout_secs = policy["judge_timeout_secs"]
+        try:
+            reap_stale = getattr(self.ledger, "reap_stale_deliveries", None)
+            if callable(reap_stale):
+                reap_stale(max_judging_age_secs=max(DEFAULT_DELIVERY_STALE_JUDGING_SECS, 3 * timeout_secs))
+        except Exception:
+            pass
+
         # 1. Load existing delivery record on resume, or initialize a fresh record.
         resumed = False
         result: DeliveryResult | None = None
@@ -2093,22 +2175,8 @@ class DeliveryEngine:
         if resumed and result.status == "delivered" and result.ok and not plan_only:
             return result
 
-        # 2. Detect repo capabilities and resolve policy (RulePack.delivery + spec.delivery + config).
+        # 2. Detect repo capabilities and set delivery defaults for this repository.
         caps = detect_repo_delivery_capabilities(repo, run_cmd=self.run_cmd)
-        pack_id = ""
-        pack_delivery: dict[str, Any] = {}
-        try:
-            _, matched_packs = repo_rules.match_rule_packs(repo)
-            for pack in matched_packs:
-                raw_deliv = getattr(pack, "delivery", None)
-                if isinstance(raw_deliv, dict) and raw_deliv:
-                    pack_id = pack.pack_id
-                    pack_delivery = dict(raw_deliv)
-                    break
-        except Exception:
-            matched_packs = []
-
-        policy = _merge_delivery_policies(spec.delivery, pack_id, pack_delivery, self.config)
         if pack_id:
             result.rule_pack = pack_id
             result.rule_onboarding_hint = ""
@@ -2252,18 +2320,26 @@ class DeliveryEngine:
         else:
             result.status = "judging"
             self._persist(result)
-            verdict_obj = run_release_judge(
-                spec=spec,
-                policy=policy,
-                repo_path=repo,
-                work_dir=work,
-                subject_sha=result.subject_sha,
-                gates=merged_gates,
-                primary_runner=primary_runner,
-                available_runners=available_runners,
-                invoke_judge_fn=self.invoke_judge_fn,
-                run_cmd=self.run_cmd,
-            )
+            try:
+                verdict_obj = run_release_judge(
+                    spec=spec,
+                    policy=policy,
+                    repo_path=repo,
+                    work_dir=work,
+                    subject_sha=result.subject_sha,
+                    gates=merged_gates,
+                    primary_runner=primary_runner,
+                    available_runners=available_runners,
+                    invoke_judge_fn=self.invoke_judge_fn,
+                    run_cmd=self.run_cmd,
+                    timeout_secs=timeout_secs,
+                )
+            except BaseException as exc:
+                result.status = "failed"
+                result.ok = False
+                result.summary = f"Release Judge interrupted: {type(exc).__name__}: {exc}"
+                self._persist(result)
+                raise
             result.verdict = verdict_obj.to_dict()
             result.decision = verdict_obj.decision
             self._emit(
