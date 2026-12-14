@@ -93,7 +93,7 @@ hflow pair --spec-file pair.json
 hflow decompose --spec-file decompose.json
 ```
 
-主控先落盘可编译契约桩，跑通基线检查，再把独立任务、依赖和允许写路径落实到 `subtasks` 和 DAG 任务板。按依赖放行就绪任务，最多 **16 路** 并发，写范围冲突则串行或隔离。主控应按真实模块/子问题粒度拆分：互相独立时每个 Wave 拆 **4–16** 个并行分片，不要因为某档位只列了 3 个槽位名就人为停在 3 片；高吞吐槽位（`cursor-mid`、`grok`、`cursor-sonnet`、`codex`、`agy`、`omp`）可在同一 Wave 内被多个分片并发复用。Worker 查看 `hflow board show` 并登记产物。主控核验路径和接口、整合产物并跑全量验收。
+主控先落盘可编译契约桩，跑通基线检查，再把独立任务、依赖和允许写路径落实到 `subtasks` 和 DAG 任务板。**反保守拆片与事件驱动流水线**：中大型任务严禁惯性压成 2–3 片；只要能按模块、文件目录、实现/单测/文档或调研维度切出独立边界，优先拆满 **6–16** 路（总体 **4–16** 路，最多 **16 路** 并发），不要因为某档位只列了 3 个槽位名就人为停在 3 片；高吞吐槽位（`cursor-mid`、`grok`、`cursor-sonnet`、`codex`、`agy`、`omp`）由调度器按在飞负载与配额桶均衡跨多路并发复用。尽量拍平 `depends_on`，有前置依赖的下游直接放进同一张 DAG 任务板：`worktree` 隔离模式已支持**事件驱动流水线放行**（上游单片一过 `required_checks` 即合入并秒解锁下游，失败重试同样并发跑，不等整波最慢任务），且自动把上游已合入 SHA、变更文件清单、登记产物及 `hflow note add` 交接笔记注入下游简报，同时向各分片注入兄弟分片写边界防踩踏。每个分片必须给出精准允许路径、接口契约与最小独立 `required_checks`；Worker 查看 `hflow board show`，完工前用 `hflow note add` 留一句关键接口/路径摘要并登记产物，大幅降低下游摸索与集成返工。主控核验路径和接口、整合产物并跑全量验收。
 
 ### Audit：冻结 SHA 独立盲审
 
@@ -157,7 +157,7 @@ hflow ui-verify --repo . --video ./artifacts/trial.webm --telemetry ./artifacts/
 | 中坚主力 | `mid`（`cursor-mid` / `grok`）、`agy`、`cursor-sonnet` | 独立 Feature、集成接线、一般 Review |
 | 轻量快跑 | `omp`、`omp-glm`、`cursor-low`、`cursor-glm` | 单测、文档、样板与胶水层 |
 
-档位列出的槽位名只是候选池，不是并发上限：`decompose` 单 Wave 可拆 **4–16** 个并行分片，同一高吞吐槽位（`cursor-mid`、`grok`、`cursor-sonnet`、`codex`、`agy`、`omp`）可被多个分片并发复用，不要人为封顶 3 片。
+档位列出的槽位名只是候选池，不是并发上限：中大型任务优先拆满 **6–16** 路（总体 `decompose` 单 Wave 可拆 **4–16** 个并行分片），同一高吞吐槽位（`cursor-mid`、`grok`、`cursor-sonnet`、`codex`、`agy`、`omp`）可被多个分片跨配额桶负载均衡并发复用，不要惯性压缩成 2–3 片或人为封顶 3 片。
 
 逻辑槽位到具体模型 ID 的实时映射以本机自适应模型栈为准，不在文档中硬编码模型版本号：
 

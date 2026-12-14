@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from concurrent.futures import Future, ThreadPoolExecutor, wait as wait_futures
+from concurrent.futures import FIRST_COMPLETED, Future, ThreadPoolExecutor, wait as wait_futures
 from dataclasses import dataclass, field, replace
 import inspect
 import json
@@ -1086,11 +1086,14 @@ class FormationOrchestrator:
         checkpoint: NextCheckpoint | None = None, hypothesis: str = "",
         dependencies: list[dict[str, Any]] | None = None,
         planned_jobs: dict[str, int] | None = None,
+        extra_constraints: list[str] | None = None,
     ) -> _Attempt:
         task_id = task_id or self.spec.task_id
         attempt_id = attempt_id or new_id("att")
         paths = list(self.spec.paths if paths is None else paths)
         constraints = ["只读评审。基于指定提交与验收标准独立判断。"] if readonly else []
+        if extra_constraints:
+            constraints.extend(c for c in extra_constraints if c)
         refs = list(dependencies or [])
         if checkpoint:
             refs.append(checkpoint.to_dict())
@@ -3838,12 +3841,111 @@ class FormationOrchestrator:
         elif not shared:
             integration_dir, branch = self._worktree("integration", sha, self.repo)
 
+        records = {task.id: task for task in board.tasks}
+        handoffs: dict[str, dict[str, Any]] = {}
+        active_runner_counts: dict[str, int] = {}
+        dispatch_seq = 0
+
+        def _shard_changed_files(work_dir: str, old_sha: str, new_sha: str) -> list[str]:
+            if not old_sha or not new_sha or old_sha == new_sha or not _is_repository(work_dir):
+                return []
+            res = _git(work_dir, "diff", "--name-only", old_sha, new_sha)
+            if res.returncode != 0:
+                return []
+            return [line.strip() for line in (res.stdout or "").splitlines() if line.strip()][:25]
+
+        def _build_dependency_handoff(
+            task: BoardTask,
+            attempt: _Attempt,
+            changed_files: list[str],
+        ) -> dict[str, Any]:
+            ref: dict[str, Any] = {
+                "task_id": task.id,
+                "subject_sha": attempt.sha,
+            }
+            if task.title and task.title != task.id:
+                ref["title"] = task.title
+            if changed_files:
+                ref["changed_files"] = list(changed_files[:25])
+            try:
+                task_events = self.ledger.list_events(
+                    self.run_id,
+                    event_types=["note.added", "artifact.published"],
+                    task_id=task.id,
+                    limit=20,
+                )
+            except Exception:
+                task_events = []
+            note_excerpts: list[str] = []
+            artifact_uris: list[str] = []
+            for ev in task_events:
+                if ev.type == "note.added":
+                    note_text = ""
+                    if ev.payload_ref:
+                        try:
+                            note_path = Path(ev.payload_ref)
+                            if note_path.is_file():
+                                note_text = note_path.read_text(encoding="utf-8", errors="replace").strip()
+                        except OSError:
+                            note_text = ""
+                    if not note_text and isinstance(ev.payload, dict):
+                        note_text = str(ev.payload.get("content") or ev.payload.get("text") or "").strip()
+                    if note_text:
+                        note_excerpts.append(" ".join(note_text.split())[:280])
+                elif ev.type == "artifact.published" and isinstance(ev.payload, dict):
+                    for entry in (ev.payload.get("entries") or []):
+                        if isinstance(entry, dict) and entry.get("uri"):
+                            artifact_uris.append(str(entry["uri"]))
+            if artifact_uris:
+                ref["artifacts"] = list(dict.fromkeys(artifact_uris))[:8]
+            if note_excerpts:
+                ref["notes"] = note_excerpts[-2:]
+            return ref
+
+        def _peer_collab_constraints(task: BoardTask) -> list[str]:
+            if len(board.tasks) <= 1:
+                return []
+            peer_scopes = [
+                f"{other.id}({', '.join(other.allowed_paths[:3])})"
+                for other in board.tasks
+                if other.id != task.id and other.allowed_paths
+            ][:8]
+            if peer_scopes:
+                return [
+                    "并发协作边界：同 run 其它分片负责 "
+                    + "、".join(peer_scopes)
+                    + "；严格留在自身允许路径内，完工前可用 `hflow note add` 留下关键接口/变更说明供下游衔接。"
+                ]
+            return ["并发协作：完工前可用 `hflow note add` 记录关键接口或变更摘要供下游分片直接衔接。"]
+
+        def _pick_balanced_runner(candidates: list[str], seq: int) -> str:
+            if len(candidates) <= 1:
+                return candidates[0]
+            bucket_counts: dict[str, int] = {}
+            for r_key, cnt in active_runner_counts.items():
+                if cnt > 0:
+                    b_key = resources_module.runner_quota_bucket(r_key, self._profiles)
+                    if b_key:
+                        bucket_counts[b_key] = bucket_counts.get(b_key, 0) + cnt
+            total = len(candidates)
+            return min(
+                enumerate(candidates),
+                key=lambda item: (
+                    active_runner_counts.get(_runner_id(item[1]), 0),
+                    bucket_counts.get(resources_module.runner_quota_bucket(item[1], self._profiles), 0),
+                    (item[0] - seq) % total,
+                ),
+            )[1]
+
         def start(
             task: BoardTask,
             index: int,
             wave_sha: str,
             planned_jobs: dict[str, int] | None = None,
+            *,
+            force_isolated: bool = False,
         ) -> _Attempt:
+            nonlocal dispatch_seq
             with self._failover_lock:
                 exhausted_runners = set(self._exhausted_runners)
                 exhausted_buckets = set(self._exhausted_buckets)
@@ -3873,12 +3975,20 @@ class FormationOrchestrator:
                         r for r in healthy_pool
                         if resources_module.runner_quota_bucket(r, self._profiles) not in exhausted_buckets
                     ] or healthy_pool
-                    runner = fresh_pool[index % len(fresh_pool)]
+                    runner = _pick_balanced_runner(fresh_pool, dispatch_seq)
                 else:
-                    runner = pool[index % len(pool)]
-            work_dir, shard_branch = (integration_dir, branch) if shared else self._worktree(task.id, wave_sha, integration_dir)
+                    runner = _pick_balanced_runner(pool, dispatch_seq)
+            dispatch_seq += 1
+            use_shared_dir = shared and not force_isolated
+            work_dir, shard_branch = (
+                (integration_dir, branch)
+                if use_shared_dir
+                else self._worktree(task.id, wave_sha, integration_dir)
+            )
             dependencies = [
-                {"task_id": dependency, "subject_sha": records[dependency].accepted_sha}
+                dict(handoffs[dependency])
+                if dependency in handoffs
+                else {"task_id": dependency, "subject_sha": records[dependency].accepted_sha}
                 for dependency in task.depends_on
             ]
             attempt = self._prepare(
@@ -3886,16 +3996,17 @@ class FormationOrchestrator:
                 role=task.role, task_id=task.id, paths=task.allowed_paths,
                 objective=f"{task.title}\n\n{task.description}", checks=task.required_checks, dependencies=dependencies,
                 planned_jobs=planned_jobs,
+                extra_constraints=_peer_collab_constraints(task),
             )
             self._board_status(task.id, "running", active_attempt_id=attempt.task.attempt_id)
             return attempt
 
-        def check_shard(task: BoardTask, attempt: _Attempt, shared_sha: str) -> None:
+        def check_shard(task: BoardTask, attempt: _Attempt, shared_sha: str, *, use_shared_clone: bool = False) -> None:
             if attempt.error or not task.required_checks:
                 return
             with TemporaryDirectory(prefix="hflow-shard-check-") as root:
                 checked = attempt
-                if shared:
+                if use_shared_clone:
                     work_dir = self._review_workspace(
                         attempt.task.work_dir, shared_sha, root, symlink_node_modules=True,
                     )
@@ -3926,105 +4037,312 @@ class FormationOrchestrator:
                         return total
             return max(1, resolve_machine_concurrency_limit("local", limits, default_lim))
 
-        records = {task.id: task for task in board.tasks}
         errors: dict[str, str] = {}
-        accepted = []
-        while all_ready := self.memory.runnable_tasks(self.run_id):
-            wave_cap = _wave_budget()
-            ready = all_ready[:wave_cap]
-            planned_jobs: dict[str, int] = {}
-            jobs = []
-            for index, task in enumerate(ready):
-                try:
-                    attempt = start(task, index, sha, planned_jobs=planned_jobs)
-                    host_key = attempt.task.node.host_alias if attempt.task.node is not None else "local"
-                    planned_jobs[host_key] = planned_jobs.get(host_key, 0) + 1
-                    jobs.append((task, attempt))
-                except (OSError, RuntimeError, ValueError) as exc:
-                    if jobs and "No eligible fleet node" in str(exc):
-                        # Remaining tasks wait for the next wave once slots free up.
-                        continue
-                    errors[task.id] = str(exc)
-                    self._board_status(task.id, "failed")
-            if not jobs:
-                break
-            def run_shard(shard_task: BoardTask, shard_attempt: _Attempt) -> _Attempt:
-                return self._run_worker_with_failover(
+        accepted: list[str] = []
+
+        if not shared:
+            # Event-driven streaming DAG pipeline: as soon as any isolated shard finishes,
+            # verify/merge/accept it (or launch an isolated retry concurrently) and immediately
+            # unlock downstream dependents without waiting for unrelated slow siblings.
+            def run_isolated_shard(shard_task: BoardTask, shard_attempt: _Attempt) -> _Attempt:
+                done_attempt = self._run_worker_with_failover(
                     shard_attempt,
                     pool=pool,
-                    shared=shared,
+                    shared=False,
                     mode="decompose",
                     on_replace=lambda rep, tid=shard_task.id: self._board_status(
                         tid, "running", active_attempt_id=rep.task.attempt_id,
                     ),
                 )
+                check_shard(shard_task, done_attempt, "", use_shared_clone=False)
+                self._cleanup_attempt_worker(done_attempt, prune_empty_worktree=bool(done_attempt.error))
+                return done_attempt
 
-            workers = ThreadPoolExecutor(max_workers=max(1, len(jobs)))
-            completed_jobs: list[tuple[BoardTask, _Attempt | None, Exception | None]] = []
-            futures: list[tuple[BoardTask, Future[Any]]] = []
-            try:
-                futures = [(task, workers.submit(run_shard, task, attempt)) for task, attempt in jobs]
-                for task, future in futures:
+            pool_workers = max(1, _wave_budget())
+            workers = ThreadPoolExecutor(max_workers=pool_workers)
+            in_flight: dict[Future[Any], tuple[BoardTask, _Attempt, str, str, bool]] = {}
+            dispatched_ids: set[str] = set()
+            retried_ids: set[str] = set()
+            first_errors: dict[str, str] = {}
+            active_hosts: dict[str, int] = {}
+
+            def _submit_shard(
+                shard_task: BoardTask,
+                shard_attempt: _Attempt,
+                *,
+                is_retry: bool = False,
+            ) -> None:
+                host_key = shard_attempt.task.node.host_alias if shard_attempt.task.node is not None else "local"
+                runner_key = _runner_id(shard_attempt.task.runner)
+                active_hosts[host_key] = active_hosts.get(host_key, 0) + 1
+                active_runner_counts[runner_key] = active_runner_counts.get(runner_key, 0) + 1
+                fut = workers.submit(run_isolated_shard, shard_task, shard_attempt)
+                in_flight[fut] = (shard_task, shard_attempt, host_key, runner_key, is_retry)
+
+            def _fill_ready_slots() -> None:
+                cap = max(1, _wave_budget())
+                runnable = [t for t in self.memory.runnable_tasks(self.run_id) if t.id not in dispatched_ids]
+                for index, task in enumerate(runnable):
+                    if len(in_flight) >= cap:
+                        break
                     try:
-                        completed_jobs.append((task, future.result(), None))
-                    except Exception as exc:
-                        completed_jobs.append((task, None, exc))
+                        attempt = start(task, index, sha, planned_jobs=dict(active_hosts))
+                    except (OSError, RuntimeError, ValueError) as exc:
+                        if in_flight and "No eligible fleet node" in str(exc):
+                            # Remaining runnable tasks retry automatically as soon as a slot frees.
+                            continue
+                        dispatched_ids.add(task.id)
+                        errors[task.id] = str(exc)
+                        self._board_status(task.id, "failed")
+                        continue
+                    dispatched_ids.add(task.id)
+                    _submit_shard(task, attempt, is_retry=False)
+
+            try:
+                _fill_ready_slots()
+                while in_flight:
+                    done_futs, _ = wait_futures(list(in_flight.keys()), return_when=FIRST_COMPLETED)
+                    ordered_done = sorted(done_futs, key=lambda f: in_flight[f][0].id)
+                    for fut in ordered_done:
+                        task, orig_attempt, host_key, runner_key, is_retry = in_flight.pop(fut)
+                        active_hosts[host_key] = max(0, active_hosts.get(host_key, 1) - 1)
+                        active_runner_counts[runner_key] = max(0, active_runner_counts.get(runner_key, 1) - 1)
+                        try:
+                            attempt = fut.result()
+                            if (
+                                not is_retry
+                                and attempt.error
+                                and task.id not in retried_ids
+                                and self.spec.qa_policy.enable_auto_escalation
+                                and not self._quota_failure_reason(attempt)
+                            ):
+                                retried_ids.add(task.id)
+                                first_errors[task.id] = attempt.error
+                                retry_attempt = start(
+                                    replace(task, runner_hint=attempt.task.runner),
+                                    0,
+                                    sha,
+                                    planned_jobs=dict(active_hosts),
+                                    force_isolated=True,
+                                )
+                                retry_attempt.task.feedback_text = attempt.error
+                                _submit_shard(task, retry_attempt, is_retry=True)
+                                continue
+                            if is_retry and attempt.error:
+                                first_err = first_errors.get(task.id, "")
+                                if first_err and compute_error_fingerprint(attempt.error) == compute_error_fingerprint(first_err):
+                                    self._worker_event(
+                                        "escalation.triggered", attempt, next_mode="pair",
+                                        reason="same_shard_failure_after_retry",
+                                        error_fingerprint=compute_error_fingerprint(attempt.error),
+                                    )
+                            if attempt.error:
+                                raise RuntimeError(attempt.error)
+                            pre_merge_sha = sha
+                            self._merge_shard(attempt, integration_dir)
+                            sha = self._snapshot(integration_dir, fallback=sha)
+                            changed_files = _shard_changed_files(integration_dir, pre_merge_sha, sha)
+                            records[task.id].accepted_sha = attempt.sha
+                            handoffs[task.id] = _build_dependency_handoff(task, attempt, changed_files)
+                            self._board_status(task.id, "accepted", accepted_sha=attempt.sha)
+                            accepted.append(task.id)
+                        except (OSError, RuntimeError, ValueError) as exc:
+                            errors[task.id] = str(exc)
+                            self._board_status(task.id, "failed")
+                    _fill_ready_slots()
             except BaseException:
-                self._abort_pool(workers, [f for _, f in futures])
+                self._abort_pool(workers, list(in_flight.keys()))
                 raise
             else:
                 workers.shutdown(wait=True)
-            shared_sha = self._snapshot(integration_dir, fallback=sha) if shared else ""
-            if shared:
+        else:
+            # Shared-workspace mode: run wave workers concurrently, pin shared_sha, then run
+            # shard checks and isolated auto-escalation retries in parallel across failed shards.
+            while all_ready := self.memory.runnable_tasks(self.run_id):
+                wave_cap = _wave_budget()
+                ready = all_ready[:wave_cap]
+                planned_jobs: dict[str, int] = {}
+                jobs = []
+                wave_runners: list[str] = []
+                for index, task in enumerate(ready):
+                    try:
+                        attempt = start(task, index, sha, planned_jobs=planned_jobs)
+                        host_key = attempt.task.node.host_alias if attempt.task.node is not None else "local"
+                        planned_jobs[host_key] = planned_jobs.get(host_key, 0) + 1
+                        r_key = _runner_id(attempt.task.runner)
+                        active_runner_counts[r_key] = active_runner_counts.get(r_key, 0) + 1
+                        wave_runners.append(r_key)
+                        jobs.append((task, attempt))
+                    except (OSError, RuntimeError, ValueError) as exc:
+                        if jobs and "No eligible fleet node" in str(exc):
+                            continue
+                        errors[task.id] = str(exc)
+                        self._board_status(task.id, "failed")
+                if not jobs:
+                    break
+
+                def run_shared_shard(shard_task: BoardTask, shard_attempt: _Attempt) -> _Attempt:
+                    return self._run_worker_with_failover(
+                        shard_attempt,
+                        pool=pool,
+                        shared=True,
+                        mode="decompose",
+                        on_replace=lambda rep, tid=shard_task.id: self._board_status(
+                            tid, "running", active_attempt_id=rep.task.attempt_id,
+                        ),
+                    )
+
+                workers = ThreadPoolExecutor(max_workers=max(1, len(jobs)))
+                completed_jobs: list[tuple[BoardTask, _Attempt | None, Exception | None]] = []
+                futures: list[tuple[BoardTask, Future[Any]]] = []
+                try:
+                    futures = [(task, workers.submit(run_shared_shard, task, attempt)) for task, attempt in jobs]
+                    for task, future in futures:
+                        try:
+                            completed_jobs.append((task, future.result(), None))
+                        except Exception as exc:
+                            completed_jobs.append((task, None, exc))
+                except BaseException:
+                    self._abort_pool(workers, [f for _, f in futures])
+                    raise
+                else:
+                    workers.shutdown(wait=True)
+                finally:
+                    for r_key in wave_runners:
+                        active_runner_counts[r_key] = max(0, active_runner_counts.get(r_key, 1) - 1)
+
+                prev_wave_sha = sha
+                shared_sha = self._snapshot(integration_dir, fallback=sha)
                 for _, attempt, exc in completed_jobs:
                     if exc is None and attempt is not None and not attempt.error:
                         attempt.sha = shared_sha
                         self.ledger.update_attempt(attempt.task.attempt_id, subject_sha=shared_sha)
-            wave_modified = not shared
-            for task, attempt, exc in completed_jobs:
-                try:
-                    if exc is not None:
-                        raise exc
-                    assert attempt is not None
-                    check_shard(task, attempt, shared_sha)
+
+                # Run isolated shard verification clones concurrently across the wave.
+                def _verify_and_cleanup(task: BoardTask, attempt: _Attempt) -> _Attempt:
+                    check_shard(task, attempt, shared_sha, use_shared_clone=True)
                     self._cleanup_attempt_worker(attempt, prune_empty_worktree=bool(attempt.error))
+                    return attempt
+
+                check_targets = [(task, attempt) for task, attempt, exc in completed_jobs if exc is None and attempt is not None]
+                check_errors: dict[str, Exception] = {}
+                if len(check_targets) > 1:
+                    check_pool = ThreadPoolExecutor(max_workers=len(check_targets))
+                    check_futs: list[tuple[BoardTask, Future[Any]]] = []
+                    try:
+                        check_futs = [(t, check_pool.submit(_verify_and_cleanup, t, a)) for t, a in check_targets]
+                        for ct, fut in check_futs:
+                            try:
+                                fut.result()
+                            except Exception as exc:
+                                check_errors[ct.id] = exc
+                    except BaseException:
+                        self._abort_pool(check_pool, [f for _, f in check_futs])
+                        raise
+                    else:
+                        check_pool.shutdown(wait=True)
+                elif len(check_targets) == 1:
+                    ct, ca = check_targets[0]
+                    try:
+                        _verify_and_cleanup(ct, ca)
+                    except Exception as exc:
+                        check_errors[ct.id] = exc
+
+                # Launch isolated retries concurrently for any failed shards eligible for escalation.
+                retry_specs: list[tuple[BoardTask, _Attempt, str]] = []
+                retry_attempts: dict[str, tuple[_Attempt | None, str, Exception | None]] = {}
+                wave_modified = False
+                for task, attempt, exc in completed_jobs:
                     if (
-                        attempt.error
+                        exc is None
+                        and task.id not in check_errors
+                        and attempt is not None
+                        and attempt.error
                         and self.spec.qa_policy.enable_auto_escalation
                         and not self._quota_failure_reason(attempt)
                     ):
                         first_error = attempt.error
                         wave_modified = True
-                        retry = start(replace(task, runner_hint=attempt.task.runner), 0, shared_sha or sha)
+                        retry = start(
+                            replace(task, runner_hint=attempt.task.runner),
+                            0,
+                            shared_sha or sha,
+                            force_isolated=True,
+                        )
                         retry.task.feedback_text = first_error
-                        retry = self._run_worker_with_failover(
-                            retry,
+                        retry_specs.append((task, retry, first_error))
+
+                if retry_specs:
+                    def _run_shared_retry(r_task: BoardTask, r_attempt: _Attempt) -> _Attempt:
+                        done_retry = self._run_worker_with_failover(
+                            r_attempt,
                             pool=pool,
                             shared=False,
                             mode="decompose",
-                            on_replace=lambda rep, tid=task.id: self._board_status(
+                            on_replace=lambda rep, tid=r_task.id: self._board_status(
                                 tid, "running", active_attempt_id=rep.task.attempt_id,
                             ),
                         )
-                        check_shard(task, retry, retry.sha)
-                        self._cleanup_attempt_worker(retry, prune_empty_worktree=bool(retry.error))
-                        attempt = retry
-                        if attempt.error and compute_error_fingerprint(attempt.error) == compute_error_fingerprint(first_error):
-                            self._worker_event(
-                                "escalation.triggered", attempt, next_mode="pair", reason="same_shard_failure_after_retry",
-                                error_fingerprint=compute_error_fingerprint(attempt.error),
-                            )
-                    if attempt.error:
-                        raise RuntimeError(attempt.error)
-                    if not shared:
-                        self._merge_shard(attempt, integration_dir)
-                    records[task.id].accepted_sha = attempt.sha
-                    self._board_status(task.id, "accepted", accepted_sha=attempt.sha)
-                    accepted.append(task.id)
-                except (OSError, RuntimeError, ValueError) as exc:
-                    errors[task.id] = str(exc)
-                    self._board_status(task.id, "failed")
-            sha = self._snapshot(integration_dir, fallback=sha) if wave_modified else (shared_sha or sha)
+                        check_shard(r_task, done_retry, done_retry.sha, use_shared_clone=False)
+                        self._cleanup_attempt_worker(done_retry, prune_empty_worktree=bool(done_retry.error))
+                        return done_retry
+
+                    retry_pool = ThreadPoolExecutor(max_workers=len(retry_specs))
+                    retry_futs: list[tuple[BoardTask, str, Future[Any]]] = []
+                    try:
+                        retry_futs = [
+                            (rt, first_err, retry_pool.submit(_run_shared_retry, rt, ra))
+                            for rt, ra, first_err in retry_specs
+                        ]
+                        for rt, first_err, rf in retry_futs:
+                            try:
+                                retry_attempts[rt.id] = (rf.result(), first_err, None)
+                            except Exception as exc:
+                                retry_attempts[rt.id] = (None, first_err, exc)
+                    except BaseException:
+                        self._abort_pool(retry_pool, [f for _, _, f in retry_futs])
+                        raise
+                    else:
+                        retry_pool.shutdown(wait=True)
+
+                wave_changed = _shard_changed_files(integration_dir, prev_wave_sha, shared_sha)
+                for task, attempt, exc in completed_jobs:
+                    try:
+                        if exc is not None:
+                            raise exc
+                        if task.id in check_errors:
+                            raise check_errors[task.id]
+                        assert attempt is not None
+                        from_retry = False
+                        if task.id in retry_attempts:
+                            retry_done, first_error, retry_exc = retry_attempts[task.id]
+                            if retry_exc is not None:
+                                raise retry_exc
+                            assert retry_done is not None
+                            attempt = retry_done
+                            from_retry = True
+                            if attempt.error and compute_error_fingerprint(attempt.error) == compute_error_fingerprint(first_error):
+                                self._worker_event(
+                                    "escalation.triggered", attempt, next_mode="pair",
+                                    reason="same_shard_failure_after_retry",
+                                    error_fingerprint=compute_error_fingerprint(attempt.error),
+                                )
+                        if attempt.error:
+                            raise RuntimeError(attempt.error)
+                        shard_changed = list(wave_changed)
+                        if from_retry:
+                            pre_m = self._snapshot(integration_dir, fallback=shared_sha or sha)
+                            self._merge_shard(attempt, integration_dir)
+                            post_m = self._snapshot(integration_dir, fallback=pre_m)
+                            shard_changed = _shard_changed_files(integration_dir, pre_m, post_m) or shard_changed
+                        records[task.id].accepted_sha = attempt.sha
+                        handoffs[task.id] = _build_dependency_handoff(task, attempt, shard_changed)
+                        self._board_status(task.id, "accepted", accepted_sha=attempt.sha)
+                        accepted.append(task.id)
+                    except (OSError, RuntimeError, ValueError) as exc:
+                        errors[task.id] = str(exc)
+                        self._board_status(task.id, "failed")
+                sha = self._snapshot(integration_dir, fallback=sha) if wave_modified else (shared_sha or sha)
 
         board = self.ledger.get_board(self.run_id)
         blocked = [task.id for task in board.tasks if task.status in ("queued", "runnable")]

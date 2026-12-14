@@ -769,13 +769,111 @@ class FormationTests(unittest.TestCase):
         self.assertEqual(result["status"], "awaiting_closeout", result)
         self.assertEqual({part["status"] for part in result["tasks"]}, {"accepted"})
         accepted = [e.task_id for e in self.events(result, "board.updated") if e.payload.get("status") == "accepted"]
-        self.assertEqual(accepted, ["a", "b", "c", "d"])
+        self.assertEqual(set(accepted[:2]), {"a", "b"})
+        self.assertEqual(accepted[2:], ["c", "d"])
         projected = [e for e in map(json.loads, self.stream.getvalue().splitlines()) if e["event"] == "worker_completed"]
         self.assertEqual({e["taskId"] for e in projected}, {"feature"})
         self.assertEqual({e["task_id"] for e in projected}, {"a", "b", "c", "d"})
         self.assertEqual({cmd for cmd, *_ in self.executor.verifications}, {"check a", "check b", "check"})
         self.assertEqual(len(self.executor.merges), 4)
         self.assertEqual(git(result["work_dir"], "show", "HEAD:d.txt"), "d:1")
+
+    def test_decompose_streaming_pipeline_unblocks_downstream_without_waiting_for_slow_sibling(self):
+        child_started = threading.Event()
+        subtasks = [
+            {"id": "fast_a", "paths": ["fast_a.txt"], "required_checks": ["check fast_a"]},
+            {"id": "slow_b", "paths": ["slow_b.txt"]},
+            {"id": "child_a", "depends_on": ["fast_a"], "paths": ["child_a.txt"]},
+        ]
+
+        def on_wait(task, _round):
+            if task.name == "child_a":
+                self.assertEqual(git(task.work_dir, "show", "HEAD:fast_a.txt"), "fast_a:1")
+                child_started.set()
+            elif task.name == "slow_b":
+                # Proves child_a starts while slow_b is still running (no wave-barrier stall).
+                self.assertTrue(child_started.wait(5), "child_a was blocked behind unrelated slow_b")
+
+        self.executor.on_wait = on_wait
+        result = self.orchestrator(self.spec("decompose", subtasks=subtasks)).execute()
+        self.assertEqual(result["status"], "awaiting_closeout", result)
+        self.assertTrue(child_started.is_set())
+        self.assertEqual({part["status"] for part in result["tasks"]}, {"accepted"})
+        self.assertEqual(git(result["work_dir"], "show", "HEAD:child_a.txt"), "child_a:1")
+        self.assertEqual(git(result["work_dir"], "show", "HEAD:slow_b.txt"), "slow_b:1")
+
+    def test_decompose_upstream_handoff_injects_changed_files_notes_and_peer_scopes(self):
+        captured_desc: dict[str, str] = {}
+        orch = self.orchestrator(self.spec("decompose", subtasks=self.dag()[:3]))
+
+        def on_wait(task, _round):
+            captured_desc[task.name] = task.description
+            if task.name == "a":
+                note = orch.ledger.save_note(
+                    task.run_id, task.task_id, task.attempt_id, "worker",
+                    "Exported helper foo() in a.txt for downstream c",
+                )
+                orch.ledger.append_event(
+                    task.run_id, "note.added", "worker",
+                    task_id=task.task_id, attempt_id=task.attempt_id,
+                    payload_ref=note["path"], payload={"note_id": note["note_id"]},
+                )
+
+        self.executor.on_wait = on_wait
+        result = orch.execute()
+        self.assertEqual(result["status"], "awaiting_closeout", result)
+        self.assertIn("a.txt", captured_desc["c"])
+        self.assertIn("Exported helper foo() in a.txt for downstream c", captured_desc["c"])
+        self.assertIn("并发协作边界", captured_desc["a"])
+        self.assertIn("b(b.txt)", captured_desc["a"])
+
+    def test_decompose_parallel_retries_run_concurrently(self):
+        retry_barrier = threading.Barrier(2)
+        seen_checks: dict[str, int] = {}
+        seen_lock = threading.Lock()
+        subtasks = [
+            {"id": "a", "paths": ["a.txt"], "required_checks": ["check a"]},
+            {"id": "b", "paths": ["b.txt"], "required_checks": ["check b"]},
+        ]
+
+        def on_verify(command, _cwd, _sha):
+            if command in ("check a", "check b"):
+                with seen_lock:
+                    count = seen_checks.get(command, 0) + 1
+                    seen_checks[command] = count
+                if count == 1:
+                    return {"status": "fail", "output": f"transient failure for {command}"}
+            return {"status": "pass", "output": "ok"}
+
+        def on_wait(task, _round):
+            if task.feedback_text:
+                retry_barrier.wait(5)
+
+        self.executor.on_verify = on_verify
+        self.executor.on_wait = on_wait
+        result = self.orchestrator(self.spec("decompose", subtasks=subtasks)).execute()
+        self.assertEqual(result["status"], "awaiting_closeout", result)
+        self.assertEqual(sum(t.name == "a" for t in self.executor.spawns), 2)
+        self.assertEqual(sum(t.name == "b" for t in self.executor.spawns), 2)
+        self.assertEqual({part["status"] for part in result["tasks"]}, {"accepted"})
+
+    def test_decompose_runner_selection_spreads_across_buckets_and_waves(self):
+        self.executor.available_runners = ["cursor-mid", "cursor-sonnet", "grok"]
+        subtasks = [
+            {"id": "s1", "paths": ["s1.txt"]},
+            {"id": "s2", "paths": ["s2.txt"]},
+            {"id": "s3", "paths": ["s3.txt"]},
+            {"id": "s4", "depends_on": ["s1", "s2", "s3"], "paths": ["s4.txt"]},
+        ]
+        spec = self.spec("decompose", runners=["cursor-mid", "cursor-sonnet", "grok"], subtasks=subtasks)
+        result = self.orchestrator(spec).execute()
+        self.assertEqual(result["status"], "awaiting_closeout", result)
+        spawn_map = {t.name: t.runner for t in self.executor.spawns if t.name in {"s1", "s2", "s3", "s4"}}
+        # s1 picks cursor-mid (cursor bucket); s2 prefers grok (magpie bucket) over cursor-sonnet (cursor bucket).
+        self.assertEqual(spawn_map["s1"], "cursor-mid")
+        self.assertEqual(spawn_map["s2"], "grok")
+        self.assertEqual(spawn_map["s3"], "cursor-sonnet")
+        self.assertEqual(len({spawn_map["s1"], spawn_map["s2"], spawn_map["s3"]}), 3)
 
     def test_decompose_rejects_cycles_unknown_dependencies_and_shared_overlap(self):
         cases = [

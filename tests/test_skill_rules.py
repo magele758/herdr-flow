@@ -103,10 +103,15 @@ class SkillRulesTests(unittest.TestCase):
         skill = self.docs["skill/SKILL.md"]
         rules = self.docs["rules/AGENTS.md"]
         self.assertIn("**4–16**", skill)
+        self.assertIn("**6–16**", skill)
         self.assertIn("**2–16**", skill)
         self.assertRegex(skill, r"并发复用")
+        self.assertIn("事件驱动流水线", skill)
+        self.assertIn("hflow note add", skill)
         self.assertRegex(rules, r"最多 16 路分片")
-        self.assertRegex(rules, r"`cursor-mid`、`grok` 等.*复用")
+        self.assertIn("**6–16**", rules)
+        self.assertIn("事件驱动流水线", rules)
+        self.assertRegex(rules, r"`cursor-mid`、`grok`.*复用")
 
     def test_docs_include_agy_in_mid_and_high_subagent_pools(self):
         skill = self.docs["skill/SKILL.md"]
