@@ -1318,10 +1318,15 @@ def detect_fatal_startup_error(screen_text: str) -> str | None:
 def detect_quota_exhausted_screen(screen_text: str) -> str | None:
     """Return a quota-exhaustion excerpt, or None while the agent is actively working.
 
-    Inspects the bottom 30 non-empty ANSI-stripped lines. Active working markers in
-    the bottom 16 lines (matching ``infer_screen_activity``'s mid-screen window)
-    suppress detection so a live worker is never failed over.
+    Delegates to the shared JSONL-aware, Markdown/diff-preserving screen quota detector
+    so truncated Codex tool/assistant payloads cannot trigger false positives.
     """
+    try:
+        from hflow.executor import HerdrFleetWorkerExecutor
+
+        return HerdrFleetWorkerExecutor._detect_screen_quota(screen_text)
+    except Exception:
+        pass
     tail = non_empty_tail_lines(screen_text, limit=30)
     if not tail:
         return None
@@ -2572,7 +2577,10 @@ def launch_hc_worker(
         runner_cmd = [sys.executable, "-u", str(mock_py), job_info["prompt_file"], str(ready_file)]
     else:
         launch_ledger_db = (extra_env or {}).get("HFLOW_LEDGER_DB") or None
-        launch_attempt_id_arg = str((extra_env or {}).get("HFLOW_ATTEMPT_ID") or "").strip() or None
+        launch_attempt_id_arg = (
+            str((extra_env or {}).get("HFLOW_ATTEMPT_ID") or "").strip()
+            or f"v1:{batch_id}:{name}:{ready_file.name}"
+        )
         runner_cmd = _interactive_runner_command(
             runner, combined_prompt, batch_dir, wt_dir,
             telemetry_out=launch_telemetry, ledger_db=launch_ledger_db, attempt_id=launch_attempt_id_arg,
@@ -3201,9 +3209,16 @@ def wait_single_worker(
                     if outcome == "ERROR":
                         settled_quota = detect_quota_exhausted_screen(settled_screen)
                     else:
-                        from hflow import resources
+                        try:
+                            from hflow.executor import HerdrFleetWorkerExecutor
 
-                        settled_quota = resources.detect_quota_exhausted(settled_screen, tail_lines=30)
+                            settled_quota = HerdrFleetWorkerExecutor._detect_audit_quota(
+                                settled_screen, "", tail_lines=30, allow_top_clipped_fence=True,
+                            )
+                        except Exception:
+                            from hflow import resources
+
+                            settled_quota = resources.detect_quota_exhausted(settled_screen, tail_lines=30)
                     if settled_quota:
                         redacted = _redact_v1_quota_text(settled_quota)
                         ts_label = time.strftime("%H:%M:%S")

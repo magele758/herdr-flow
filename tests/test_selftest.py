@@ -7368,6 +7368,89 @@ class HerdrAppModProbeTests(unittest.TestCase):
             self.assertGreater(canary_hits, 0)
             self.assertLess(canary_hits, 30)
 
+            # (e) vrd-9fb1dcc73cf0 regressions (all 6 P1s):
+            # 1) Top-clipped Codex fragment after blank line OR starting with `[` (not JSON array),
+            #    and v1_driver.detect_quota_exhausted_screen delegation.
+            from hflow import v1_driver
+            self.assertIsNone(HerdrFleetWorkerExecutor._detect_screen_quota('\n[example] You\'ve hit your usage limit"}}'))
+            self.assertIsNone(v1_driver.detect_quota_exhausted_screen('\n[example] You\'ve hit your usage limit"}}'))
+            self.assertTrue(HerdrFleetWorkerExecutor._detect_screen_quota(
+                '\n[Esc to cancel]"}}\n' + stale_429 + "\n"
+            ))
+
+            # 2) Markdown fence inside unified diff hunk must NOT break the hunk mask for trailing diff context lines.
+            diff_with_fence = "\n".join([
+                "@@ -1,4 +1,5 @@",
+                " intro",
+                " ```json",
+                " " + real_err,
+                " ```",
+            ])
+            self.assertIsNone(HerdrFleetWorkerExecutor._detect_screen_quota(diff_with_fence))
+            self.assertIsNone(HerdrFleetWorkerExecutor._detect_audit_quota(diff_with_fence, ""))
+
+            # 3) `_audit_error_excerpt` must NOT resurrect a stale aged-out 429 from >40 events ago.
+            stale_excerpt = HerdrFleetWorkerExecutor._audit_error_excerpt(aged_stream, "", 1)
+            self.assertEqual(stale_excerpt, "Auditor exited 1")
+            self.assertIsNone(FormationOrchestrator._quota_failure_reason(
+                AuditVerdict(
+                    passed=False, verify_passed=True, auditor_runner="codex",
+                    decision="inconclusive", summary=stale_excerpt,
+                )
+            ))
+
+            # 4) Bare unclosed fence after preamble in complete stderr AND >60-chunk fenced stdout in `_communicate_headless`.
+            bare_unclosed_after_preamble = "Error summary:\n```\n" + ("z" * 1600) + "\nYou've hit your usage limit\n"
+            self.assertIsNone(HerdrFleetWorkerExecutor._detect_audit_quota("", bare_unclosed_after_preamble))
+            bare_excerpt = HerdrFleetWorkerExecutor._audit_error_excerpt("", bare_unclosed_after_preamble, 1)
+            self.assertEqual(bare_excerpt, "Error summary:")
+            self.assertIsNone(FormationOrchestrator._quota_failure_reason(
+                {"ok": False, "status": "EXITED(1)", "output_tail": bare_excerpt}
+            ))
+            many_fenced_chunks = ["```python\n"] + [f"line_{i} = '{'a' * 4080}'\n" for i in range(65)] + [
+                "You've hit your usage limit\n"
+            ]
+            reconstructed_fenced = HerdrFleetWorkerExecutor._extract_complete_chunk_tail(many_fenced_chunks, 60)
+            self.assertIsNone(HerdrFleetWorkerExecutor._detect_screen_quota(
+                reconstructed_fenced, allow_top_clipped_fence=False,
+            ))
+
+            # 5) Native v1 `launch_hc_worker` without HFLOW_ATTEMPT_ID must hash deterministically (no random.random).
+            hflow_v1 = root / "hflow-v1"
+            hflow_v1.mkdir()
+            model_stack.save_catalog(canary_cat, path=hflow_v1 / "model-catalog.json")
+            (hflow_v1 / "config.json").write_text(json.dumps(canary_cfg), encoding="utf-8")
+            fake_hc = subprocess.CompletedProcess(["hc"], 0, json.dumps({"address": "t-v1-canary"}), "")
+            seen_v1_cmds: list[list[str]] = []
+            def _capture_hc(cmd, **_kw):
+                seen_v1_cmds.append(list(cmd))
+                return fake_hc
+            with (
+                mock.patch.dict(os.environ, {"HFLOW_HOME": str(hflow_v1), "HFLOW_ATTEMPT_ID": ""}, clear=False),
+                mock.patch("hflow.model_stack.random.random", side_effect=AssertionError("must not call random.random")),
+                mock.patch.object(v1_driver, "run_cmd", side_effect=_capture_hc),
+                mock.patch.object(v1_driver, "hc_read", return_value=""),
+            ):
+                job = {"name": "w1", "runner": "omp", "worktree": str(root), "owned_paths": []}
+                rf = hflow_v1 / "ready-w1-r1"
+                v1_driver.launch_hc_worker(job, "batch-1", hflow_v1, "go", rf, "shared", inject_multi_agent=False)
+                v1_driver.launch_hc_worker(job, "batch-1", hflow_v1, "go", rf, "shared", inject_multi_agent=False)
+            hc_run_cmds = [c for c in seen_v1_cmds if len(c) > 1 and c[1] == "run"]
+            self.assertEqual(len(hc_run_cmds), 2)
+            self.assertEqual(hc_run_cmds[0], hc_run_cmds[1])
+
+            # 6) Claude structured failure JSON (`type=result`, `is_error=true`, `errors=[...]`) preserves quota 429.
+            claude_result_err = json.dumps({
+                "type": "result",
+                "subtype": "error_during_execution",
+                "is_error": True,
+                "errors": ["API Error: 429 rate_limit_error: You've hit your usage limit"],
+            })
+            self.assertTrue(HerdrFleetWorkerExecutor._detect_audit_quota(claude_result_err + "\n", ""))
+            self.assertTrue(HerdrFleetWorkerExecutor.detect_headless_success_quota(claude_result_err + "\n", ""))
+            claude_ex = HerdrFleetWorkerExecutor._audit_error_excerpt(claude_result_err + "\n", "", 1)
+            self.assertIn("429", claude_ex)
+
 
 if __name__ == "__main__":
     unittest.main()

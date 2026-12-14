@@ -176,12 +176,35 @@ def _provider_governed_slot(runner_id: str, executor) -> bool:
     return rule is not None and ":" not in runner_id and model_stack._has_provider_policy(rule)
 
 
-def quota_block_skip_mask(raw_lines: Sequence[str]) -> list[bool]:
-    """Return a per-line boolean mask marking Markdown fenced code blocks and unified diffs."""
+def quota_block_skip_mask(
+    raw_lines: Sequence[str], *, allow_top_clipped_fence: bool = True,
+) -> list[bool]:
+    """Return a per-line boolean mask marking Markdown fenced code blocks and unified diffs.
+
+    Unified diff hunks (`@@ ... @@` / `diff --git` followed by diff lines) are masked first
+    so fenced code markers inside a diff hunk never terminate the hunk or pair with outside fences.
+    When `allow_top_clipped_fence=False` (complete process stdout/stderr starting at byte 0),
+    an unclosed bare fence after preamble prose opens a fenced block through EOF per CommonMark.
+    """
     total = len(raw_lines)
-    skip_idx = [False] * total
+    diff_skip = [False] * total
+    in_diff_hunk = False
+    for idx, raw_ln in enumerate(raw_lines):
+        if _QUOTA_DIFF_START_RE.match(raw_ln):
+            in_diff_hunk = True
+            diff_skip[idx] = True
+            continue
+        if in_diff_hunk:
+            if not raw_ln or _QUOTA_DIFF_LINE_RE.match(raw_ln):
+                diff_skip[idx] = True
+                continue
+            in_diff_hunk = False
+
+    skip_idx = list(diff_skip)
     fences: list[tuple[int, str, int, bool]] = []
     for idx, raw_ln in enumerate(raw_lines):
+        if diff_skip[idx]:
+            continue
         m = _QUOTA_FENCE_OPEN_RE.match(raw_ln)
         if m:
             marker, rest = m.group(1), m.group(2)
@@ -199,8 +222,8 @@ def quota_block_skip_mask(raw_lines: Sequence[str]) -> list[bool]:
                 continue
             o_idx, o_ch, o_len, o_bare = open_fence
             if ch == o_ch and flen >= o_len and is_bare:
-                if flen > o_len and longer_close is None and any(
-                    raw_lines[i].strip() for i in range(start_line, o_idx)
+                if allow_top_clipped_fence and flen > o_len and longer_close is None and any(
+                    raw_lines[i].strip() and not diff_skip[i] for i in range(start_line, o_idx)
                 ):
                     longer_close = f_idx
                 spans.append((o_idx, f_idx))
@@ -216,9 +239,10 @@ def quota_block_skip_mask(raw_lines: Sequence[str]) -> list[bool]:
             scan_from = longer_close + 1
             continue
         if (
-            open_fence is not None
+            allow_top_clipped_fence
+            and open_fence is not None
             and open_fence[3]
-            and any(raw_lines[i].strip() for i in range(scan_from, open_fence[0]))
+            and any(raw_lines[i].strip() and not diff_skip[i] for i in range(scan_from, open_fence[0]))
         ):
             # Bare fence left unclosed at EOF with content above -> clipped top closing fence.
             for i in range(scan_from, open_fence[0] + 1):
@@ -233,23 +257,8 @@ def quota_block_skip_mask(raw_lines: Sequence[str]) -> list[bool]:
                 skip_idx[i] = True
         break
 
-    # Mark unified diff hunks (with headers) AND contiguous headerless diff runs
-    # (contiguous lines starting with ' ', '+', '-', or '\ No newline' containing diff changes).
-    in_diff_hunk = False
-    for idx, raw_ln in enumerate(raw_lines):
-        if skip_idx[idx]:
-            in_diff_hunk = False
-            continue
-        if _QUOTA_DIFF_START_RE.match(raw_ln):
-            in_diff_hunk = True
-            skip_idx[idx] = True
-            continue
-        if in_diff_hunk:
-            if not raw_ln or _QUOTA_DIFF_LINE_RE.match(raw_ln):
-                skip_idx[idx] = True
-                continue
-            in_diff_hunk = False
-
+    # Mark contiguous headerless diff runs (contiguous lines starting with ' ', '+', '-', or '\ No newline'
+    # containing diff changes), skipping already-masked Markdown fences and diff hunks.
     _diff_real_minus_re = re.compile(r"^-(?:\S| {2,}|\t)")
     idx = 0
     while idx < total:

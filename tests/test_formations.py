@@ -2432,7 +2432,11 @@ class AdaptHookWiringTests(unittest.TestCase):
                 return real_subproc_run(cmd, *args, **kwargs)
 
             with (
-                patch("hflow.model_stack.random.random", side_effect=[0.1, AssertionError("must not resample")]),
+                patch.object(
+                    model_stack.ModelStack,
+                    "_select_canary",
+                    side_effect=[True, AssertionError("must not resample")],
+                ),
                 patch("hflow.executor.subprocess.run", side_effect=selective_run),
             ):
                 verdict_dict = real_exec.run_audit(str(self.repo), "omp", depth="strict", subject_sha=self.base)
@@ -2505,7 +2509,11 @@ class AdaptHookWiringTests(unittest.TestCase):
                 return real_subproc_run(cmd, *args, **kwargs)
 
             with (
-                patch("hflow.model_stack.random.random", side_effect=[0.1, AssertionError("must not resample")]),
+                patch.object(
+                    model_stack.ModelStack,
+                    "_select_canary",
+                    side_effect=[True, AssertionError("must not resample")],
+                ),
                 patch("hflow.executor.subprocess.run", side_effect=timeout_quota_run),
             ):
                 timeout_verdict = timeout_exec.run_audit(str(self.repo), "omp", depth="strict", subject_sha=self.base)
@@ -2553,7 +2561,7 @@ class AdaptHookWiringTests(unittest.TestCase):
 
             with (
                 patch.dict(os.environ, {"HC_TERMINAL_ID": "t-caller"}, clear=False),
-                patch("hflow.model_stack.random.random", return_value=0.1),
+                patch.object(model_stack.ModelStack, "_select_canary", return_value=True),
                 patch.object(v1_driver, "run_cmd", side_effect=fake_hc_run),
                 patch.object(v1_driver, "hc_get", return_value={"turn": 0}),
                 patch.object(v1_driver, "settle_startup_trust_and_prompt"),
