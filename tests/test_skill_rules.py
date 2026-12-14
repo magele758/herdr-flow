@@ -167,6 +167,23 @@ class SkillRulesTests(unittest.TestCase):
                 self.assertIn("Release Judge", doc)
                 self.assertRegex(doc, r"hflow deliver --run \"\$R\"")
 
+    def test_readme_sync_discipline_is_documented(self):
+        # User-facing feature, CLI, or config changes must sync both READMEs
+        # before closeout or delivery. Wording may differ between the two docs.
+        sync = re.compile(
+            r"用户可见功能.{0,200}?CLI.{0,120}?配置.{0,160}?"
+            r"(?:closeout|收尾).{0,40}?交付前.{0,80}?"
+            r"(?:同步|更新).{0,60}?README.{0,160}?"
+            r"`README\.md`.{0,80}?`README\.zh-CN\.md`",
+            re.DOTALL,
+        )
+        for path, doc in self.docs.items():
+            with self.subTest(path=path):
+                self.assertRegex(doc, sync)
+        skill = self.docs["skill/SKILL.md"]
+        self.assertIn("hflow executors", skill)
+        self.assertIn("hflow models diff", skill)
+
 
 if __name__ == "__main__":
     unittest.main()
