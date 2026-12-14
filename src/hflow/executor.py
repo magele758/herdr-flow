@@ -129,34 +129,34 @@ class HerdrFleetWorkerExecutor:
         ev_type = str(event.get("type") or "")
         if ev_type:
             parts.append(ev_type)
-        for key in ("error", "short_error", "message", "reason", "detail", "subtype", "code"):
-            val = event.get(key)
+        def _append_scalar(val: Any) -> None:
             if isinstance(val, str) and val.strip():
                 parts.append(val)
-            elif isinstance(val, dict):
-                for nested_key in ("message", "error", "type", "code", "reason"):
-                    nested = val.get(nested_key)
-                    if isinstance(nested, str) and nested.strip():
-                        parts.append(nested)
+            elif isinstance(val, int) and not isinstance(val, bool):
+                parts.append(str(val))
+
+        for key in ("error", "short_error", "message", "reason", "detail", "subtype", "code"):
+            val = event.get(key)
+            if isinstance(val, dict):
+                for nested_key in ("message", "error", "short_error", "type", "code", "reason", "detail"):
+                    _append_scalar(val.get(nested_key))
+            else:
+                _append_scalar(val)
         errs = event.get("errors")
         if isinstance(errs, list):
             for entry in errs:
-                if isinstance(entry, str) and entry.strip():
-                    parts.append(entry)
-                elif isinstance(entry, dict):
+                if isinstance(entry, dict):
                     for nested_key in ("message", "error", "short_error", "type", "code", "reason", "detail"):
-                        nested = entry.get(nested_key)
-                        if isinstance(nested, str) and nested.strip():
-                            parts.append(nested)
+                        _append_scalar(entry.get(nested_key))
+                else:
+                    _append_scalar(entry)
         item = event.get("item")
         if isinstance(item, dict):
             item_type = str(item.get("type") or "")
             if item_type:
                 parts.append(item_type)
-            for key in ("error", "message", "text", "reason"):
-                val = item.get(key)
-                if isinstance(val, str) and val.strip():
-                    parts.append(val)
+            for key in ("error", "message", "text", "reason", "code"):
+                _append_scalar(item.get(key))
         return " ".join(parts)
 
     _NON_ERROR_JSONL_MARKERS = (
@@ -314,7 +314,7 @@ class HerdrFleetWorkerExecutor:
                         ):
                             entries.append(("jsonl_non_error", joined_head, ""))
                             idx = k + 1
-                        break
+                            break
 
         while idx < n:
             raw = raw_lines[idx]
@@ -427,7 +427,7 @@ class HerdrFleetWorkerExecutor:
             if kind == "jsonl_error":
                 is_warn = bool(resources._QUOTA_WARNING_NONZERO_LEFT_RE.search(scannable))
                 annotated.append((scannable, False, is_warn))
-                rl_flags.append(bool(re.search(r"rate[\s_-]*limit|\b429\b", scannable, re.IGNORECASE)))
+                rl_flags.append(bool(resources._RATE_LIMIT_EXHAUSTION_RE.search(scannable)))
             elif kind == "plain" and include_plain:
                 is_warn = bool(resources._QUOTA_WARNING_NONZERO_LEFT_RE.search(scannable))
                 annotated.append((scannable, False, is_warn))
@@ -520,10 +520,19 @@ class HerdrFleetWorkerExecutor:
 
     @staticmethod
     def _open_markdown_fence_state(lines: list[str]) -> tuple[str, int] | None:
-        """Return `(fence_char, fence_len)` if `lines` ends inside an unclosed CommonMark fence."""
+        """Return `(fence_char, fence_len)` if `lines` ends inside an unclosed CommonMark fence
+        outside unified diff hunks."""
+        clean_lines = [v1_driver.ANSI_STRIP_RE.sub("", raw_ln) for raw_ln in lines]
+        in_diff_hunk = False
         open_fence: tuple[str, int] | None = None
-        for raw_ln in lines:
-            clean_ln = v1_driver.ANSI_STRIP_RE.sub("", raw_ln)
+        for clean_ln in clean_lines:
+            if resources._QUOTA_DIFF_START_RE.match(clean_ln):
+                in_diff_hunk = True
+                continue
+            if in_diff_hunk:
+                if not clean_ln or resources._QUOTA_DIFF_LINE_RE.match(clean_ln):
+                    continue
+                in_diff_hunk = False
             m = resources._QUOTA_FENCE_OPEN_RE.match(clean_ln)
             if not m:
                 continue
@@ -1081,7 +1090,7 @@ class HerdrFleetWorkerExecutor:
                         if status in ("ERROR", "FAILED_STARTUP"):
                             matched = self._detect_screen_quota(tail)
                         else:
-                            matched = self._detect_audit_quota(tail, "")
+                            matched = self._detect_audit_quota(tail, "", allow_top_clipped_fence=True)
                         if matched:
                             redacted = self._redact_quota_text(matched)
                             details.update(
@@ -1339,6 +1348,10 @@ class HerdrFleetWorkerExecutor:
         last_quota_check = 0.0
         stalled_match: str | None = None
         timed_out = False
+        last_err_len = -1
+        last_out_len = -1
+        cached_err_match: str | None = None
+        cached_out_match: str | None = None
 
         aborted = False
         while True:
@@ -1356,17 +1369,29 @@ class HerdrFleetWorkerExecutor:
                 with buf_lock:
                     err_quiet = now - last_err_activity[0]
                     out_quiet = now - last_out_activity[0]
-                    err_tail = HerdrFleetWorkerExecutor._extract_complete_chunk_tail(err_chunks, 60)
-                    out_tail = HerdrFleetWorkerExecutor._extract_complete_chunk_tail(out_chunks, 60)
+                    err_len = len(err_chunks)
+                    out_len = len(out_chunks)
+                    err_full = "".join(err_chunks) if (err_quiet >= 0.4 and err_len != last_err_len) else None
+                    out_full = "".join(out_chunks) if (out_quiet >= 0.4 and out_len != last_out_len) else None
                 matched = None
-                if err_quiet >= 0.4 and err_tail.strip():
-                    matched = HerdrFleetWorkerExecutor._detect_screen_quota(
-                        err_tail, allow_top_clipped_fence=False,
-                    )
-                if not matched and out_quiet >= 0.4 and out_tail.strip():
-                    matched = HerdrFleetWorkerExecutor._detect_screen_quota(
-                        out_tail, allow_top_clipped_fence=False,
-                    )
+                if err_quiet >= 0.4 and err_len > 0:
+                    if err_full is not None:
+                        last_err_len = err_len
+                        cached_err_match = (
+                            HerdrFleetWorkerExecutor._detect_screen_quota(err_full, allow_top_clipped_fence=False)
+                            if err_full.strip()
+                            else None
+                        )
+                    matched = cached_err_match
+                if not matched and out_quiet >= 0.4 and out_len > 0:
+                    if out_full is not None:
+                        last_out_len = out_len
+                        cached_out_match = (
+                            HerdrFleetWorkerExecutor._detect_screen_quota(out_full, allow_top_clipped_fence=False)
+                            if out_full.strip()
+                            else None
+                        )
+                    matched = cached_out_match
                 if matched:
                     quota_hits += 1
                     if quota_hits >= 2:

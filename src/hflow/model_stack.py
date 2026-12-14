@@ -3249,6 +3249,7 @@ def effective_canary_rule(
     *,
     resolved: ResolvedSlot | None = None,
     unified_cursor: bool | None = None,
+    attempt_id: str | None = None,
 ) -> SlotRule | None:
     """Return an active canary SlotRule (accounting for stale pins that restored `previous_policy`).
 
@@ -3280,10 +3281,13 @@ def effective_canary_rule(
             rule.slot,
             refresh=False,
             unified_cursor=unified_cursor if rule.cli == "cursor-agent" else None,
+            attempt_id=attempt_id,
         )
     except Exception:
         return None
-    return effective_canary_rule(stack, rule, resolved=probe_res, unified_cursor=unified_cursor)
+    return effective_canary_rule(
+        stack, rule, resolved=probe_res, unified_cursor=unified_cursor, attempt_id=attempt_id,
+    )
 
 
 def effective_slot_policy(
@@ -3292,11 +3296,17 @@ def effective_slot_policy(
     *,
     resolved: ResolvedSlot | None = None,
     unified_cursor: bool | None = None,
+    attempt_id: str | None = None,
 ) -> str:
     """Return the effective binding policy for ``rule`` (accounting for pins, env overrides, and stale-pin fallbacks)."""
     if rule is None:
         return "native"
-    if effective_canary_rule(stack, rule, resolved=resolved, unified_cursor=unified_cursor) is not None:
+    if (
+        effective_canary_rule(
+            stack, rule, resolved=resolved, unified_cursor=unified_cursor, attempt_id=attempt_id,
+        )
+        is not None
+    ):
         return "canary"
     ms_cfg = stack._ms_config()
     if resolved is not None:

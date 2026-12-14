@@ -617,6 +617,7 @@ class ResourceManager:
         *,
         host_ids: tuple[str, ...] = ("local",),
         attempt_id: str | None = None,
+        resolved_out: list[model_stack.ResolvedSlot] | None = None,
     ) -> RunnerProfile | None:
         name, explicit, model = runner_id.partition(":")
         base = "cursor-mid" if name in {"cursor", "cursor-agent"} else name
@@ -689,6 +690,8 @@ class ResourceManager:
                     resolved, _ = v1_driver.resolve_canary_backoff_fallback(
                         stack, base, cli, eff_canary, resolved, self.ledger, host_ids=host_ids,
                     )
+                if resolved_out is not None:
+                    resolved_out.append(resolved)
                 if configured_slot or provider_governed:
                     model = resolved.model_id
                 elif cli == "cursor-agent":
@@ -727,6 +730,8 @@ class ResourceManager:
                         resolved_grok, _ = v1_driver.resolve_canary_backoff_fallback(
                             stack, base, cli, eff_grok, resolved_grok, self.ledger, host_ids=host_ids,
                         )
+                    if resolved_out is not None:
+                        resolved_out.append(resolved_grok)
                     resolved_model = resolved_grok.model_id
                 except Exception:
                     resolved_model = ""
@@ -1712,8 +1717,14 @@ class ResourceManager:
             if disabled_reason:
                 raise ValueError(disabled_reason)
         check_hosts = tuple(dict.fromkeys(h for h in (host_ids or (host_id,)) if h)) or ("local",)
+        resolved_holder: list[model_stack.ResolvedSlot] = []
         profile = self._configured_profile(
-            runner_id, stack, executor, host_ids=check_hosts, attempt_id=attempt_id,
+            runner_id,
+            stack,
+            executor,
+            host_ids=check_hosts,
+            attempt_id=attempt_id,
+            resolved_out=resolved_holder,
         )
         if profile is None:
             if _provider_governed_slot(runner_id, executor):
@@ -1833,11 +1844,18 @@ class ResourceManager:
                 telem_family = default_fam
             if telem_family.strip().lower() == "any":
                 telem_family = "unknown"
+            resolved_slot_for_policy = resolved_holder[-1] if resolved_holder else None
             telem_policy = (
                 "explicit"
                 if ":" in runner_id
                 else (
-                    model_stack.effective_slot_policy(stack, rule, unified_cursor=cursor_unified)
+                    model_stack.effective_slot_policy(
+                        stack,
+                        rule,
+                        resolved=resolved_slot_for_policy,
+                        unified_cursor=cursor_unified,
+                        attempt_id=attempt_id,
+                    )
                     if rule is not None
                     else "native"
                 )

@@ -2453,7 +2453,10 @@ def _interactive_runner_command(
                 (resolved_policy if (argv_model or resolved_native_omp) else "")
                 or (
                     model_stack.effective_slot_policy(
-                        stack, rule, unified_cursor=unified if cli == "cursor-agent" else None,
+                        stack,
+                        rule,
+                        unified_cursor=unified if cli == "cursor-agent" else None,
+                        attempt_id=attempt_id,
                     )
                     if rule is not None
                     else "native"

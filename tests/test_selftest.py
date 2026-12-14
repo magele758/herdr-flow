@@ -7451,6 +7451,107 @@ class HerdrAppModProbeTests(unittest.TestCase):
             claude_ex = HerdrFleetWorkerExecutor._audit_error_excerpt(claude_result_err + "\n", "", 1)
             self.assertIn("429", claude_ex)
 
+            # (f) vrd-2efd5be7f2a4 regressions (all 5 P1s):
+            # 1) Top-clipped agent_message whose first line starts with `[example]` and wraps on an inner `}`
+            #    before the real `"}}` closing on line 2 must NOT break early and misclassify line 2 as quota.
+            wrapped_brace_fragment = (
+                '[example] sample = {ok: 1}\n'
+                'quoted error: You\'ve hit your usage limit"}}'
+            )
+            self.assertIsNone(HerdrFleetWorkerExecutor._detect_screen_quota(wrapped_brace_fragment))
+            self.assertIsNone(HerdrFleetWorkerExecutor._detect_audit_quota(
+                wrapped_brace_fragment, "", tail_lines=30, allow_top_clipped_fence=True,
+            ))
+
+            # 2) Headless live `_communicate_headless` preserves diff hunk state across >290 KB streams AND
+            #    ignores fences inside dropped diff hunks so subsequent real HTTP 429 is NOT suppressed.
+            big_diff = (
+                "diff --git a/doc.md b/doc.md\n"
+                "@@ -1,3 +1,5000 @@\n"
+                + "".join(f" context_line_{i:04d} {'x' * 50}\n" for i in range(4200))
+                + " You've hit your usage limit\n"
+                + "+new line\n"
+            )
+            big_diff_file = root / "big.diff"
+            big_diff_file.write_text(big_diff, encoding="utf-8")
+            diff_script = (
+                "import sys, time\n"
+                f"sys.stdout.write(open({str(big_diff_file)!r}, 'r', encoding='utf-8').read())\n"
+                "sys.stdout.flush()\n"
+                "time.sleep(1.3)\n"
+            )
+            diff_proc = _sp.Popen(
+                [_sys.executable, "-c", diff_script],
+                stdout=_sp.PIPE, stderr=_sp.PIPE, start_new_session=True,
+            )
+            _dout, _derr, d_to, d_stall = HerdrFleetWorkerExecutor._communicate_headless(diff_proc, timeout=15)
+            self.assertFalse(d_to)
+            self.assertIsNone(d_stall)
+            self.assertEqual(diff_proc.returncode, 0)
+
+            diff_fence_then_429 = (
+                "diff --git a/a.md b/a.md\n"
+                "@@ -1,2 +1,65 @@\n"
+                " ```python\n"
+                + "".join(f" line_{i} = '{'a' * 4080}'\n" for i in range(65))
+                + "+end\n"
+                + stale_429 + "\n"
+            )
+            self.assertTrue(HerdrFleetWorkerExecutor._detect_screen_quota(
+                diff_fence_then_429, allow_top_clipped_fence=False,
+            ))
+
+            # 3) Archived Herdr log tail with scrolled-off opening fence + visible closing fence stays skipped.
+            archived_clipped = "You've hit your usage limit\n```\nAll done.\n"
+            self.assertIsNone(HerdrFleetWorkerExecutor._detect_audit_quota(
+                archived_clipped, "", allow_top_clipped_fence=True,
+            ))
+
+            # 4) Stale pin restoring `previous_policy="canary"` in `build_headless_cmd(..., attempt_id=...)`
+            #    must NOT resample or call `random.random()` during telemetry policy lookup.
+            stale_pin_cfg = {
+                "model_stack": {
+                    "pins": {"omp": "xai/retired-model"},
+                    "slots": {
+                        "omp": {
+                            "cli": "omp",
+                            "policy": "pin",
+                            "previous_policy": "canary",
+                            "canary_model": "xai/grok-4.8",
+                            "previous_stable": "xai/grok-4.7",
+                            "canary_ratio": 0.5,
+                        }
+                    },
+                }
+            }
+            sp_stack = model_stack.ModelStack(catalog=canary_cat, config=stale_pin_cfg)
+            sp_rm = res_mod.ResourceManager(ledger, model_stack_instance=sp_stack)
+            sp_telem: dict[str, Any] = {}
+            with mock.patch("hflow.model_stack.random.random", side_effect=AssertionError("must not call random.random")):
+                sp_rm.build_headless_cmd("omp", "go", telemetry_out=sp_telem, attempt_id="audit-stale-pin-1")
+            self.assertEqual(sp_telem.get("policy"), "canary")
+
+            # 5) Claude structured failure `result.errors` with numeric `code: 429` AND `"Too Many Requests"` string.
+            claude_num_429 = json.dumps({
+                "type": "result",
+                "subtype": "error_during_execution",
+                "is_error": True,
+                "errors": [{"code": 429, "message": "Request failed"}],
+            })
+            self.assertTrue(HerdrFleetWorkerExecutor._detect_audit_quota(claude_num_429 + "\n", ""))
+            self.assertTrue(HerdrFleetWorkerExecutor.detect_headless_success_quota(claude_num_429 + "\n", ""))
+            self.assertIn("429", HerdrFleetWorkerExecutor._audit_error_excerpt(claude_num_429 + "\n", "", 1))
+
+            claude_tmr = json.dumps({
+                "type": "result",
+                "subtype": "error_during_execution",
+                "is_error": True,
+                "errors": ["Too Many Requests"],
+            })
+            self.assertTrue(HerdrFleetWorkerExecutor._detect_audit_quota(claude_tmr + "\n", ""))
+            self.assertTrue(HerdrFleetWorkerExecutor.detect_headless_success_quota(claude_tmr + "\n", ""))
+            self.assertIn("Too Many Requests", HerdrFleetWorkerExecutor._audit_error_excerpt(claude_tmr + "\n", "", 1))
+
 
 if __name__ == "__main__":
     unittest.main()
