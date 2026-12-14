@@ -3592,14 +3592,14 @@ class ModelStack:
         unified = bool(cursor and cursor.unified) if unified_cursor is None else bool(unified_cursor)
         return unified, not unified
 
-    def _select_canary(self, rule: SlotRule) -> bool:
+    def _select_canary(self, rule: SlotRule, *, attempt_id: str | None = None) -> bool:
         if rule.canary_ratio <= 0.0:
             return False
         if rule.canary_ratio >= 1.0:
             return True
-        attempt_id = self._env.get("HFLOW_ATTEMPT_ID")
-        if attempt_id:
-            digest = hashlib.sha256(f"{attempt_id}|{rule.slot}".encode()).digest()
+        eff_attempt_id = str(attempt_id or self._env.get("HFLOW_ATTEMPT_ID") or "").strip()
+        if eff_attempt_id:
+            digest = hashlib.sha256(f"{eff_attempt_id}|{rule.slot}".encode()).digest()
             return int.from_bytes(digest[:8], "big") / 2**64 < rule.canary_ratio
         if rule.slot not in self._canary_draws:
             self._canary_draws[rule.slot] = random.random()
@@ -4278,6 +4278,7 @@ class ModelStack:
         telemetry: Mapping[str, RunnerTelemetryStats] | None = None,
         refresh: bool = False,
         unified_cursor: bool | None = None,
+        attempt_id: str | None = None,
     ) -> ResolvedSlot:
         """Resolve a logical slot (or explicit `cli:model`) following full precedence rules."""
         raw = (slot or "").strip()
@@ -4734,7 +4735,7 @@ class ModelStack:
                 (i for i, (_, model) in enumerate(ranked) if model.model_id.lower() in canary_matched),
                 None,
             )
-            if canary_index is not None and ranked[canary_index][0][1] and self._select_canary(rule):
+            if canary_index is not None and ranked[canary_index][0][1] and self._select_canary(rule, attempt_id=attempt_id):
                 best_index, source = canary_index, "canary"
             else:
                 if canary_matched:

@@ -224,31 +224,42 @@ class HerdrFleetWorkerExecutor:
             return None, idx, joined
 
     @classmethod
-    def _extract_quota_scannable_lines(cls, text: str) -> tuple[list[str], list[str]]:
-        """Split output into `(jsonl_error_events, plain_lines)`, preserving raw plaintext indentation.
+    def _prepare_quota_scan_entries(cls, text: str) -> list[tuple[str, str, str]]:
+        """Build a chronological list of `(kind, raw_line, scannable_text)` entries.
 
-        Reassembles arbitrarily long wrapped JSON objects (e.g. 19+ rows from 80-col tmux capture-pane),
-        skips top/bottom-clipped Codex tool/assistant envelopes, and preserves leading spaces and blank
-        lines in `plain_lines` so `resources.detect_quota_exhausted` keeps exact Markdown code-fence and
-        unified-diff context.
+        `kind` is one of:
+          - `"skipped"`: line inside a Markdown code fence or unified diff (never parsed as JSONL or quota)
+          - `"jsonl_non_error"`: non-error Codex/CLI JSONL event or top/bottom-clipped tool/assistant fragment
+          - `"jsonl_error"`: genuine JSONL error/rate-limit event
+          - `"plain"`: non-blank plaintext line outside Markdown fences and unified diffs
+
+        Preserving 1 chronological slot per non-blank event/line guarantees that trailing
+        normal JSONL events naturally age out stale earlier errors from `tail_lines` windows,
+        and computing `quota_block_skip_mask` BEFORE JSONL parsing guarantees fenced/diff JSON
+        examples can never bypass Markdown/diff protection.
         """
         raw_lines = [v1_driver.ANSI_STRIP_RE.sub("", ln) for ln in (text or "").splitlines()]
-        error_events: list[str] = []
-        plain_lines: list[str] = []
         n = len(raw_lines)
+        if n == 0:
+            return []
+        block_skip = resources.quota_block_skip_mask(raw_lines)
+        entries: list[tuple[str, str, str]] = []
         idx = 0
 
-        # Skip a top-clipped Codex non-error JSONL tail fragment whose opening `{` scrolled off the top.
-        if n > 0 and raw_lines[0].strip() and raw_lines[0].lstrip()[0] not in "{[":
+        # Detect top-clipped Codex non-error JSONL tail fragments whose opening `{` scrolled off the top.
+        if not block_skip[0] and raw_lines[0].strip() and raw_lines[0].lstrip()[0] not in "{[":
             head_parts: list[str] = []
             for k in range(n):
+                if block_skip[k]:
+                    break
                 seg = raw_lines[k].rstrip("\r\n")
                 if k > 0 and seg.lstrip().startswith(("{", "[")):
                     break
                 head_parts.append(seg)
                 if seg.rstrip().endswith("}"):
                     joined_head = "".join(head_parts)
-                    has_non_err = any(
+                    has_err = any(m in joined_head for m in cls._ERROR_JSONL_MARKERS)
+                    has_explicit_non_err = any(
                         m in joined_head
                         for m in (
                             '"aggregated_output"',
@@ -260,22 +271,43 @@ class HerdrFleetWorkerExecutor:
                             '"status": "completed"',
                         )
                     )
-                    has_err = any(m in joined_head for m in cls._ERROR_JSONL_MARKERS)
-                    if has_non_err and not has_err:
+                    ends_nested_str_obj = joined_head.rstrip().endswith('"}}')
+                    has_next_jsonl = False
+                    for nxt_idx in range(k + 1, n):
+                        nxt_s = raw_lines[nxt_idx].strip()
+                        if nxt_s:
+                            has_next_jsonl = nxt_s.startswith(('{"type":', '{"type" :'))
+                            break
+                    unbalanced_close = joined_head.count("}") > joined_head.count("{")
+                    if not has_err and (
+                        has_explicit_non_err
+                        or (ends_nested_str_obj and (unbalanced_close or has_next_jsonl))
+                    ):
+                        entries.append(("jsonl_non_error", joined_head, ""))
                         idx = k + 1
                     break
 
         while idx < n:
             raw = raw_lines[idx]
+            if block_skip[idx]:
+                if raw.strip():
+                    entries.append(("skipped", raw, ""))
+                idx += 1
+                continue
             line = raw.strip()
             if not line:
-                plain_lines.append(raw)
                 idx += 1
                 continue
             if line[0] in "{[":
-                parsed, end_idx, joined = cls._consume_json_object_lines(raw_lines, idx)
-                if parsed is not None:
-                    events = parsed if isinstance(parsed, list) else [parsed]
+                # Limit wrapped JSON consumption to contiguous non-skipped lines.
+                scan_end = idx + 1
+                while scan_end < n and not block_skip[scan_end]:
+                    scan_end += 1
+                sub_parsed, sub_rel_end, joined = cls._consume_json_object_lines(raw_lines[idx:scan_end], 0)
+                end_idx = idx + sub_rel_end
+                if sub_parsed is not None:
+                    events = sub_parsed if isinstance(sub_parsed, list) else [sub_parsed]
+                    emitted_error = False
                     for event in events:
                         if not isinstance(event, dict):
                             continue
@@ -302,28 +334,33 @@ class HerdrFleetWorkerExecutor:
                             continue
                         err_text = cls._json_event_error_text(event)
                         if err_text:
-                            error_events.append(err_text)
+                            entries.append(("jsonl_error", raw, err_text))
+                            emitted_error = True
+                    if not emitted_error:
+                        entries.append(("jsonl_non_error", raw, ""))
                     idx = end_idx
                     continue
-                # Unclosed/truncated JSON envelope: drop the entire span ONLY if it is a known non-error
-                # Codex JSONL envelope; otherwise keep raw_lines[idx] as plaintext and advance by 1 line.
                 has_non_err = any(m in joined for m in cls._NON_ERROR_JSONL_MARKERS)
                 has_err = any(m in joined for m in cls._ERROR_JSONL_MARKERS)
                 if has_non_err and not has_err:
+                    entries.append(("jsonl_non_error", raw, ""))
                     idx = end_idx
                     continue
-                plain_lines.append(raw)
+                entries.append(("plain", raw, line))
                 idx += 1
                 continue
-            plain_lines.append(raw)
+            entries.append(("plain", raw, line))
             idx += 1
-        return error_events, plain_lines
+        return entries
 
     @classmethod
     def _jsonl_non_assistant_error_text(cls, stdout: str) -> str:
-        """Extract error/rate-limit JSONL events, skipping assistant and tool payloads."""
-        error_events, _ = cls._extract_quota_scannable_lines(stdout)
-        return "\n".join(error_events)
+        """Extract error/rate-limit JSONL events, skipping assistant, tool, and fenced payloads."""
+        return "\n".join(
+            scannable
+            for kind, _raw, scannable in cls._prepare_quota_scan_entries(stdout)
+            if kind == "jsonl_error" and scannable
+        )
 
     @classmethod
     def _detect_quota_in_stream(
@@ -332,38 +369,58 @@ class HerdrFleetWorkerExecutor:
         *,
         include_plain: bool = True,
         tail_lines: int = 40,
+        suppress_working_footer: bool = False,
     ) -> str | None:
         if not text:
             return None
-        error_events, plain_lines = cls._extract_quota_scannable_lines(text)
-        if error_events:
-            event_text = "\n".join(error_events)
-            matched = resources.detect_quota_exhausted(event_text, tail_lines=tail_lines)
-            if matched:
-                return matched
-            if re.search(r"rate[\s_-]*limit|\b429\b", event_text, re.IGNORECASE):
-                matched = resources.detect_quota_exhausted(
-                    event_text, include_rate_limit=True, tail_lines=tail_lines,
-                )
-                if matched:
-                    return matched
-        if include_plain and plain_lines:
-            plain_text = "\n".join(plain_lines)
-            if plain_text.strip():
-                return resources.detect_quota_exhausted(plain_text, tail_lines=tail_lines)
-        return None
+        entries = cls._prepare_quota_scan_entries(text)
+        if not entries:
+            return None
+        if suppress_working_footer:
+            recent_plain = [
+                scannable
+                for kind, _raw, scannable in entries[-16:]
+                if kind == "plain" and scannable
+            ]
+            if recent_plain:
+                bottom = "\n".join(recent_plain)
+                for pat in v1_driver.WORKING_FOOTER_PATTERNS:
+                    if pat.search(bottom):
+                        return None
+                if v1_driver.BRAILLE_ACTIVITY_RE.search(bottom):
+                    return None
+        annotated: list[tuple[str, bool, bool]] = []
+        rl_flags: list[bool] = []
+        for kind, _raw, scannable in entries:
+            if kind == "jsonl_error":
+                is_warn = bool(resources._QUOTA_WARNING_NONZERO_LEFT_RE.search(scannable))
+                annotated.append((scannable, False, is_warn))
+                rl_flags.append(bool(re.search(r"rate[\s_-]*limit|\b429\b", scannable, re.IGNORECASE)))
+            elif kind == "plain" and include_plain:
+                is_warn = bool(resources._QUOTA_WARNING_NONZERO_LEFT_RE.search(scannable))
+                annotated.append((scannable, False, is_warn))
+                rl_flags.append(False)
+            else:
+                annotated.append(("<skipped>", True, False))
+                rl_flags.append(False)
+        return resources.match_quota_annotated_window(
+            annotated,
+            include_rate_limit=False,
+            tail_lines=tail_lines,
+            rate_limit_entries=rl_flags,
+        )
 
     @classmethod
     def detect_headless_success_quota(cls, stdout: str, stderr: str) -> str | None:
         """Scan JSONL-filtered stderr plus non-assistant JSONL error events in stdout after zero exit."""
-        matched = cls._detect_quota_in_stream(stderr or "", include_plain=True)
+        matched = cls._detect_quota_in_stream(stderr or "", include_plain=True, tail_lines=40)
         if matched:
             return matched
-        return cls._detect_quota_in_stream(stdout or "", include_plain=False)
+        return cls._detect_quota_in_stream(stdout or "", include_plain=False, tail_lines=40)
 
     @classmethod
     def _detect_audit_quota(cls, stdout: str, stderr: str, *, tail_lines: int = 40) -> str | None:
-        """Detect quota exhaustion from audit/worker stdout+stderr without matching JSONL tool payloads."""
+        """Detect quota exhaustion from audit/worker stdout+stderr without matching JSONL tool/fenced payloads."""
         matched = cls._detect_quota_in_stream(stderr or "", include_plain=True, tail_lines=tail_lines)
         if matched:
             return matched
@@ -371,33 +428,13 @@ class HerdrFleetWorkerExecutor:
 
     @classmethod
     def _detect_screen_quota(cls, screen_text: str) -> str | None:
-        """Live screen/stream quota detector: filter JSONL first, then apply working-footer suppression
-        and full-context Markdown/diff-preserving quota matching."""
-        if not screen_text:
-            return None
-        error_events, plain_lines = cls._extract_quota_scannable_lines(screen_text)
-        non_empty_plain = [ln.strip() for ln in plain_lines if ln.strip()]
-        if non_empty_plain:
-            bottom = "\n".join(non_empty_plain[-16:])
-            for pat in v1_driver.WORKING_FOOTER_PATTERNS:
-                if pat.search(bottom):
-                    return None
-            if v1_driver.BRAILLE_ACTIVITY_RE.search(bottom):
-                return None
-        if error_events:
-            event_text = "\n".join(error_events)
-            matched = resources.detect_quota_exhausted(event_text, tail_lines=30)
-            if matched:
-                return matched
-            if re.search(r"rate[\s_-]*limit|\b429\b", event_text, re.IGNORECASE):
-                matched = resources.detect_quota_exhausted(
-                    event_text, include_rate_limit=True, tail_lines=30,
-                )
-                if matched:
-                    return matched
-        if non_empty_plain:
-            return resources.detect_quota_exhausted("\n".join(plain_lines), tail_lines=30)
-        return None
+        """Live screen/stream quota detector with unified Markdown/diff/JSONL filtering and working suppression."""
+        return cls._detect_quota_in_stream(
+            screen_text or "",
+            include_plain=True,
+            tail_lines=30,
+            suppress_working_footer=True,
+        )
 
     @classmethod
     def _audit_error_excerpt(
@@ -409,13 +446,15 @@ class HerdrFleetWorkerExecutor:
         prefix: str = "Auditor",
         limit: int = 1200,
     ) -> str:
-        """Extract a concise non-tool error excerpt from stderr/stdout without JSONL tool payloads."""
+        """Extract a concise non-tool, non-fenced error excerpt from stderr/stdout."""
         for stream in (stderr or "", stdout or ""):
             if not stream.strip():
                 continue
-            error_events, plain_lines = cls._extract_quota_scannable_lines(stream)
+            entries = cls._prepare_quota_scan_entries(stream)
+            error_events = [sc for kind, _raw, sc in entries if kind == "jsonl_error" and sc]
             if error_events:
                 return "\n".join(error_events).strip()[-limit:]
+            plain_lines = [raw for kind, raw, sc in entries if kind == "plain" and sc]
             plain_text = "\n".join(plain_lines).strip()
             if plain_text:
                 return plain_text[-limit:]
@@ -578,7 +617,9 @@ class HerdrFleetWorkerExecutor:
             else:
                 if not task.readonly and task.branch:
                     prompt += "\n\nFinish by committing your changes to the current task branch."
-                command, launch_telemetry = self._build_headless_cmd(task.runner, prompt, readonly=task.readonly)
+                command, launch_telemetry = self._build_headless_cmd(
+                    task.runner, prompt, readonly=task.readonly, attempt_id=identity.attempt_id,
+                )
                 if launch_telemetry:
                     handle["telemetry_meta"] = launch_telemetry
                 self._record_pre_spawn_family(identity.attempt_id, launch_telemetry, extra_env)
@@ -666,7 +707,7 @@ class HerdrFleetWorkerExecutor:
             k for k in (getattr(node, "id", ""), getattr(node, "host_alias", ""), handle.get("host", "")) if k
         ])) or (str(handle.get("host") or "local"),)
         argv, launch_telemetry = self._build_headless_cmd(
-            task.runner, prompt, readonly=task.readonly, host_ids=remote_hosts,
+            task.runner, prompt, readonly=task.readonly, host_ids=remote_hosts, attempt_id=identity.attempt_id,
         )
         if launch_telemetry:
             handle["telemetry_meta"] = launch_telemetry
@@ -699,6 +740,7 @@ class HerdrFleetWorkerExecutor:
         *,
         readonly: bool = False,
         host_ids: tuple[str, ...] | None = None,
+        attempt_id: str | None = None,
     ) -> tuple[list[str], dict[str, str]]:
         fn = self.resources.build_headless_cmd
         meta: dict[str, str] = {}
@@ -710,6 +752,8 @@ class HerdrFleetWorkerExecutor:
                 extra_kwargs["telemetry_out"] = meta
             if host_ids is not None and ("host_ids" in params or has_var_kw):
                 extra_kwargs["host_ids"] = host_ids
+            if attempt_id is not None and ("attempt_id" in params or has_var_kw):
+                extra_kwargs["attempt_id"] = attempt_id
         except (TypeError, ValueError):
             extra_kwargs = {}
         cmd = fn(runner, prompt, readonly=readonly, **extra_kwargs)
@@ -1584,7 +1628,9 @@ class HerdrFleetWorkerExecutor:
             identity = WorkerIdentity(
                 True, self.spec.run_id or "", self.spec.task_id, new_id("audit"), runner, "auditor",
             )
-            command, audit_meta = self._build_headless_cmd(runner, prompt, readonly=True)
+            command, audit_meta = self._build_headless_cmd(
+                runner, prompt, readonly=True, attempt_id=identity.attempt_id,
+            )
             if audit_meta.get("model_family"):
                 context["model_family"] = str(audit_meta["model_family"])
             proc = subprocess.run(

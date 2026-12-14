@@ -2277,6 +2277,7 @@ def _interactive_runner_command(
     *,
     telemetry_out: dict[str, str] | None = None,
     ledger_db: str | Path | None = None,
+    attempt_id: str | None = None,
 ) -> list[str]:
     stack = model_stack.ModelStack()
     executor = stack.runner_executor(runner)
@@ -2326,7 +2327,10 @@ def _interactive_runner_command(
         )
         if governed or cli == "omp":
             resolved_slot = stack.resolve_slot(
-                slot, refresh=False, unified_cursor=unified if cli == "cursor-agent" else None,
+                slot,
+                refresh=False,
+                unified_cursor=unified if cli == "cursor-agent" else None,
+                attempt_id=attempt_id,
             )
             if resolved_slot.source == "unavailable":
                 warning = str(getattr(resolved_slot, "warning", "") or "").strip()
@@ -2362,7 +2366,7 @@ def _interactive_runner_command(
         if not explicit:
             if has_model_flag:
                 try:
-                    resolved_grok = stack.resolve_slot(slot)
+                    resolved_grok = stack.resolve_slot(slot, attempt_id=attempt_id)
                     if resolved_grok.source == "unavailable":
                         warning = str(getattr(resolved_grok, "warning", "") or "").strip()
                         raise ValueError(warning or f"No model available for '{slot}'")
@@ -2568,9 +2572,10 @@ def launch_hc_worker(
         runner_cmd = [sys.executable, "-u", str(mock_py), job_info["prompt_file"], str(ready_file)]
     else:
         launch_ledger_db = (extra_env or {}).get("HFLOW_LEDGER_DB") or None
+        launch_attempt_id_arg = str((extra_env or {}).get("HFLOW_ATTEMPT_ID") or "").strip() or None
         runner_cmd = _interactive_runner_command(
             runner, combined_prompt, batch_dir, wt_dir,
-            telemetry_out=launch_telemetry, ledger_db=launch_ledger_db,
+            telemetry_out=launch_telemetry, ledger_db=launch_ledger_db, attempt_id=launch_attempt_id_arg,
         )
         launch_fam = str(launch_telemetry.get("model_family") or "").strip().lower()
         if launch_fam == "any":

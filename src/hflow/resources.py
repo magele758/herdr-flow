@@ -176,28 +176,9 @@ def _provider_governed_slot(runner_id: str, executor) -> bool:
     return rule is not None and ":" not in runner_id and model_stack._has_provider_policy(rule)
 
 
-def detect_quota_exhausted(
-    text: str, *, include_rate_limit: bool = False, tail_lines: int = 40,
-) -> str | None:
-    """Detect quota, credit, billing, or usage-limit exhaustion in CLI output.
-
-    Ignores Markdown fenced code blocks (including fences whose opening scrolled off
-    the top of the captured screen), unified diff hunks and headerless diff context
-    runs, quoted code lines, and non-zero remaining-quota warnings (such as
-    ``weekly limit: only 3% left`` or ``3 % remains — upgrade your plan to continue``)
-    so active workers are never prematurely replaced. Returns the matched excerpt
-    (up to 180 chars) or ``None``.
-    """
-    clean = v1_driver.strip_ansi(text or "")
-    raw_lines = clean.splitlines()
-    if not raw_lines:
-        return None
-
+def quota_block_skip_mask(raw_lines: Sequence[str]) -> list[bool]:
+    """Return a per-line boolean mask marking Markdown fenced code blocks and unified diffs."""
     total = len(raw_lines)
-    # Parse Markdown fenced code blocks using CommonMark fence-length matching
-    # (e.g. a 4-backtick fence can contain literal 3-backtick lines), and also detect
-    # top-clipped fences (either an unclosed bare fence with content above, or a strictly
-    # longer bare closer closing a shorter bare fence with content above).
     skip_idx = [False] * total
     fences: list[tuple[int, str, int, bool]] = []
     for idx, raw_ln in enumerate(raw_lines):
@@ -309,27 +290,25 @@ def detect_quota_exhausted(
                 ln.startswith(" ") and not ln.startswith("  ")
             ):
                 skip_idx[pos] = True
+    return skip_idx
 
-    # Build annotated list of non-empty lines, then inspect only the last `tail_lines`
-    # so stale earlier errors cannot resurface while block/diff context stays exact.
-    annotated: list[tuple[str, bool, bool]] = []
-    for idx, raw_ln in enumerate(raw_lines):
-        stripped = raw_ln.strip()
-        if not stripped:
-            continue
-        is_block_skip = skip_idx[idx]
-        is_nonzero_warn = False if is_block_skip else bool(_QUOTA_WARNING_NONZERO_LEFT_RE.search(stripped))
-        annotated.append((stripped, is_block_skip, is_nonzero_warn))
 
-    window = annotated[-max(1, int(tail_lines)):]
+def match_quota_annotated_window(
+    annotated: Sequence[tuple[str, bool, bool]],
+    *,
+    include_rate_limit: bool = False,
+    tail_lines: int = 40,
+    rate_limit_entries: Sequence[bool] | None = None,
+) -> str | None:
+    """Scan the last `tail_lines` annotated `(text, skip_block, is_nonzero_warn)` entries."""
+    limit = max(1, int(tail_lines))
+    start = max(0, len(annotated) - limit)
+    window = annotated[start:]
     if not window:
         return None
-    patterns = (
-        (*QUOTA_EXHAUSTED_PATTERNS, _RATE_LIMIT_EXHAUSTION_RE)
-        if include_rate_limit
-        else QUOTA_EXHAUSTED_PATTERNS
-    )
-    hard_patterns = tuple(p for p in patterns if p.pattern != _QUOTA_UPGRADE_ONLY_RE.pattern)
+    rl_flags = rate_limit_entries[start:] if rate_limit_entries is not None else None
+    base_patterns = QUOTA_EXHAUSTED_PATTERNS
+    rl_patterns = (*QUOTA_EXHAUSTED_PATTERNS, _RATE_LIMIT_EXHAUSTION_RE)
     for pos in range(len(window) - 1, -1, -1):
         ln, skip_block, is_nonzero_warn = window[pos]
         if skip_block or is_nonzero_warn:
@@ -342,12 +321,47 @@ def detect_quota_exhausted(
             or "_QUOTA_EXHAUSTED_PATTERN_TEXTS" in ln
         ):
             continue
+        use_rl = include_rate_limit or (rl_flags is not None and bool(rl_flags[pos]))
+        patterns = rl_patterns if use_rl else base_patterns
+        hard_patterns = tuple(p for p in patterns if p.pattern != _QUOTA_UPGRADE_ONLY_RE.pattern)
         prev_was_warn = pos > 0 and window[pos - 1][2]
         active_patterns = hard_patterns if prev_was_warn else patterns
         for pat in active_patterns:
             if pat.search(ln):
                 return ln[:180]
     return None
+
+
+def detect_quota_exhausted(
+    text: str, *, include_rate_limit: bool = False, tail_lines: int = 40,
+) -> str | None:
+    """Detect quota, credit, billing, or usage-limit exhaustion in CLI output.
+
+    Ignores Markdown fenced code blocks (including fences whose opening scrolled off
+    the top of the captured screen), unified diff hunks and headerless diff context
+    runs, quoted code lines, and non-zero remaining-quota warnings (such as
+    ``weekly limit: only 3% left`` or ``3 % remains — upgrade your plan to continue``)
+    so active workers are never prematurely replaced. Returns the matched excerpt
+    (up to 180 chars) or ``None``.
+    """
+    clean = v1_driver.strip_ansi(text or "")
+    raw_lines = clean.splitlines()
+    if not raw_lines:
+        return None
+    skip_idx = quota_block_skip_mask(raw_lines)
+    # Build annotated list of non-empty lines, then inspect only the last `tail_lines`
+    # so stale earlier errors cannot resurface while block/diff context stays exact.
+    annotated: list[tuple[str, bool, bool]] = []
+    for idx, raw_ln in enumerate(raw_lines):
+        stripped = raw_ln.strip()
+        if not stripped:
+            continue
+        is_block_skip = skip_idx[idx]
+        is_nonzero_warn = False if is_block_skip else bool(_QUOTA_WARNING_NONZERO_LEFT_RE.search(stripped))
+        annotated.append((stripped, is_block_skip, is_nonzero_warn))
+    return match_quota_annotated_window(
+        annotated, include_rate_limit=include_rate_limit, tail_lines=tail_lines,
+    )
 
 
 def is_quota_exhausted(text: str, *, include_rate_limit: bool = False) -> bool:
@@ -593,6 +607,7 @@ class ResourceManager:
         executor,
         *,
         host_ids: tuple[str, ...] = ("local",),
+        attempt_id: str | None = None,
     ) -> RunnerProfile | None:
         name, explicit, model = runner_id.partition(":")
         base = "cursor-mid" if name in {"cursor", "cursor-agent"} else name
@@ -657,6 +672,7 @@ class ResourceManager:
                     telemetry=self._model_telemetry(),
                     refresh=False,
                     unified_cursor=unified_cursor if cli == "cursor-agent" else None,
+                    attempt_id=attempt_id,
                 )
                 if resolved.source == "unavailable":
                     return None
@@ -694,7 +710,7 @@ class ResourceManager:
             elif not explicit:
                 try:
                     resolved_grok = stack.resolve_slot(
-                        base, telemetry=self._model_telemetry(), refresh=False,
+                        base, telemetry=self._model_telemetry(), refresh=False, attempt_id=attempt_id,
                     )
                     if resolved_grok.source == "unavailable":
                         return None
@@ -1664,6 +1680,7 @@ class ResourceManager:
         telemetry_out: dict[str, Any] | None = None,
         host_id: str = "local",
         host_ids: tuple[str, ...] | list[str] | None = None,
+        attempt_id: str | None = None,
     ) -> list[str]:
         """Build a real non-interactive invocation for the selected runner and model."""
         runner_id = _runner_id(runner)
@@ -1686,7 +1703,9 @@ class ResourceManager:
             if disabled_reason:
                 raise ValueError(disabled_reason)
         check_hosts = tuple(dict.fromkeys(h for h in (host_ids or (host_id,)) if h)) or ("local",)
-        profile = self._configured_profile(runner_id, stack, executor, host_ids=check_hosts)
+        profile = self._configured_profile(
+            runner_id, stack, executor, host_ids=check_hosts, attempt_id=attempt_id,
+        )
         if profile is None:
             if _provider_governed_slot(runner_id, executor):
                 raise ValueError(f"No OMP model meets the provider policy for '{runner_id}'")

@@ -7275,6 +7275,99 @@ class HerdrAppModProbeTests(unittest.TestCase):
             ])
             self.assertIsNone(HerdrFleetWorkerExecutor._detect_screen_quota(unified_diff))
 
+            # (d) vrd-bcba536c31d3 regressions (all 5 P1s):
+            # 1) Top-clipped Codex `agent_message` cut inside `text` (no `"agent_message"` marker left, ends with `"}}`):
+            #    must NOT trigger false QUOTA_EXHAUSTED, and if it contains `Esc to cancel`, must NOT suppress a real error after it.
+            top_clipped_quota = 'example error text: You\'ve hit your usage limit. Please check plan."}}'
+            fake_tc = _FakeRemoteTmux(
+                [{"ok": False, "status": "running"}, {"ok": False, "status": "running"}, {"ok": True, "status": "ready"}],
+                top_clipped_quota,
+                "",
+            )
+            exec_inst.remote_tmux = fake_tc
+            with mock.patch("hflow.executor._wait_or_sleep", return_value=False), mock.patch(
+                "time.monotonic", side_effect=[0.0, 2.0, 2.0, 4.0, 4.0, 6.0, 6.0],
+            ):
+                tc_res = exec_inst._wait_remote(dict(base_handle), timeout=30)
+            self.assertEqual(tc_res.get("status"), "READY")
+            self.assertFalse(fake_tc.killed)
+            top_clipped_esc_plus_real_err = 'press Esc to cancel anytime."}}\n' + real_err + "\n"
+            self.assertTrue(HerdrFleetWorkerExecutor._detect_screen_quota(top_clipped_esc_plus_real_err))
+
+            # 2) JSON error example inside Markdown fenced code block OR 1-space unified diff context:
+            #    must NOT trigger `_detect_screen_quota` or `_detect_audit_quota` or SIGKILL headless worker.
+            fenced_json_err = "\n".join(["```json", real_err, "```"])
+            self.assertIsNone(HerdrFleetWorkerExecutor._detect_screen_quota(fenced_json_err))
+            self.assertIsNone(HerdrFleetWorkerExecutor._detect_audit_quota(fenced_json_err, ""))
+            diff_json_err = "\n".join(["- old_line = 1", "+ new_line = 2", " " + real_err])
+            self.assertIsNone(HerdrFleetWorkerExecutor._detect_screen_quota(diff_json_err))
+            self.assertIsNone(HerdrFleetWorkerExecutor._detect_audit_quota(diff_json_err, ""))
+
+            # 3) Stale 429 JSONL error followed by 42 normal JSONL events must age out of the 30-entry window.
+            stale_429 = json.dumps({"type": "error", "message": "429 rate limit exceeded"})
+            normal_ev = json.dumps({"type": "item.completed", "item": {"type": "agent_message", "text": "ok"}})
+            aged_stream = "\n".join([stale_429] + [normal_ev] * 42) + "\n"
+            self.assertIsNone(HerdrFleetWorkerExecutor._detect_screen_quota(aged_stream))
+            self.assertIsNone(HerdrFleetWorkerExecutor._detect_audit_quota(aged_stream, ""))
+
+            # 4) Long unclosed Markdown fence in stderr with quota example: `_audit_error_excerpt` must NOT
+            #    strip the opening fence and re-expose the example to downstream `formations._quota_failure_reason`.
+            long_unclosed_fence = "```text\n" + ("x" * 1600) + "\nYou've hit your usage limit\n"
+            self.assertIsNone(HerdrFleetWorkerExecutor._detect_audit_quota("", long_unclosed_fence))
+            clean_excerpt = HerdrFleetWorkerExecutor._audit_error_excerpt("", long_unclosed_fence, 1, prefix="Headless worker")
+            self.assertEqual(clean_excerpt, "Headless worker exited 1")
+            self.assertIsNone(FormationOrchestrator._quota_failure_reason(
+                {"ok": False, "status": "EXITED(1)", "output_tail": clean_excerpt}
+            ))
+
+            # 5) Phase 2 headless canary ratio must be evaluated per `attempt_id`, NOT cached once on shared ModelStack.
+            from hflow import model_stack, resources as res_mod
+            canary_cat = model_stack.CatalogSnapshot(
+                clis={
+                    "omp": model_stack.CliCatalogEntry(
+                        binary="omp",
+                        ok=True,
+                        models=[
+                            model_stack.parse_model_attributes("omp", "xai/grok-4.7"),
+                            model_stack.parse_model_attributes("omp", "xai/grok-4.8"),
+                        ],
+                    )
+                }
+            )
+            canary_cfg = {
+                "model_stack": {
+                    "slots": {
+                        "omp": {
+                            "cli": "omp",
+                            "policy": "canary",
+                            "canary_model": "xai/grok-4.8",
+                            "previous_stable": "xai/grok-4.7",
+                            "canary_ratio": 0.10,
+                        }
+                    }
+                }
+            }
+            shared_stack = model_stack.ModelStack(catalog=canary_cat, config=canary_cfg)
+            rm_canary = res_mod.ResourceManager(ledger, model_stack_instance=shared_stack)
+            exec_canary = HerdrFleetWorkerExecutor(spec, ledger=ledger, resources=rm_canary)
+            canary_hits = 0
+            expected_hits = 0
+            for i in range(100):
+                att_id = f"att-canary-test-{i:03d}"
+                cmd_c, meta_c = exec_canary._build_headless_cmd("omp", "go", attempt_id=att_id)
+                picked_canary = "xai/grok-4.8" in cmd_c
+                if picked_canary:
+                    canary_hits += 1
+                expected = model_stack.ModelStack(
+                    catalog=canary_cat, config=canary_cfg, env={"HFLOW_ATTEMPT_ID": att_id},
+                ).resolve_slot("omp", refresh=False)
+                if expected.model_id == "xai/grok-4.8":
+                    expected_hits += 1
+                self.assertEqual(meta_c["model_id"], expected.model_id)
+            self.assertEqual(canary_hits, expected_hits)
+            self.assertGreater(canary_hits, 0)
+            self.assertLess(canary_hits, 30)
+
 
 if __name__ == "__main__":
     unittest.main()
