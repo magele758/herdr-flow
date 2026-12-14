@@ -283,6 +283,7 @@ def quota_block_skip_mask(
         start_line: int,
         start_pos: int,
         excluded: set[int],
+        top_clipped_allowed: bool,
     ) -> tuple[list[tuple[int, int]], tuple[int, str, int, bool] | None, int | None, int | None, int]:
         spans: list[tuple[int, int]] = []
         open_fence: tuple[int, str, int, bool] | None = None
@@ -298,27 +299,31 @@ def quota_block_skip_mask(
             if open_fence is None:
                 if f_idx in strict_inner_ctx:
                     continue
+                if headerless_mask[f_idx]:
+                    suf_bare = suf_max_bare_bt[pos_f + 1] if ch == "`" else suf_max_bare_td[pos_f + 1]
+                    if suf_bare < flen:
+                        # Unclosable fence inside a headerless diff run is diff context, not an open block.
+                        continue
                 open_fence = (f_idx, ch, flen, is_bare)
                 continue
             o_idx, o_ch, o_len, o_bare = open_fence
             if (
-                allow_top_clipped_fence
+                top_clipped_allowed
                 and not spans
                 and o_bare
+                and not headerless_mask[o_idx]
                 and not is_bare
                 and ch == o_ch
                 and flen >= o_len
                 and (suf_max_bare_bt[pos_f + 1] if ch == "`" else suf_max_bare_td[pos_f + 1]) >= flen
                 and any(raw_lines[i].strip() and not diff_skip[i] for i in range(start_line, o_idx))
             ):
-                close_match = next(
-                    (
-                        c_idx
-                        for c_idx, c_ch, c_len, c_bare in fences[pos_f + 1:]
-                        if c_idx not in excluded and c_ch == ch and c_len >= flen and c_bare
-                    ),
-                    None,
-                )
+                close_match: int | None = None
+                for c_pos in range(pos_f + 1, num_fences):
+                    c_idx, c_ch, c_len, c_bare = fences[c_pos]
+                    if c_idx not in excluded and c_ch == ch and c_len >= flen and c_bare:
+                        close_match = c_idx
+                        break
                 if close_match is not None:
                     # Union [start_line .. close_match] covers both scrolled-off bare close before a
                     # complete language-tagged block AND a complete bare fence containing a literal
@@ -326,10 +331,14 @@ def quota_block_skip_mask(
                     clipped_before_lang = close_match
                     break
             if ch == o_ch and flen >= o_len and is_bare:
-                if allow_top_clipped_fence and flen > o_len and longer_close is None and any(
-                    raw_lines[i].strip() and not diff_skip[i] for i in range(start_line, o_idx)
+                if (
+                    top_clipped_allowed
+                    and not headerless_mask[o_idx]
+                    and flen > o_len
+                    and any(raw_lines[i].strip() and not diff_skip[i] for i in range(start_line, o_idx))
                 ):
                     longer_close = f_idx
+                    break
                 spans.append((o_idx, f_idx))
                 open_fence = None
         return spans, open_fence, longer_close, clipped_before_lang, cur_pos
@@ -338,8 +347,9 @@ def quota_block_skip_mask(
     fence_pos = 0
     excluded_fences: set[int] = set()
     while scan_from < total:
+        top_clipped_allowed = allow_top_clipped_fence and scan_from == 0
         spans, open_fence, longer_close, clipped_before_lang, fence_pos = _scan_fences(
-            scan_from, fence_pos, excluded_fences,
+            scan_from, fence_pos, excluded_fences, top_clipped_allowed,
         )
         if clipped_before_lang is not None:
             for i in range(scan_from, clipped_before_lang + 1):
@@ -351,8 +361,17 @@ def quota_block_skip_mask(
                 skip_idx[i] = True
             scan_from = longer_close + 1
             continue
+        if open_fence is not None and headerless_mask[open_fence[0]]:
+            # Unclosed fence inside a headerless diff run is diff context, not an open Markdown block
+            # (checked before top-clipped bare close so it never swallows earlier real 429s).
+            for s_start, s_end in spans:
+                for i in range(s_start, s_end + 1):
+                    skip_idx[i] = True
+            excluded_fences.add(open_fence[0])
+            scan_from = open_fence[0] + 1
+            continue
         if (
-            allow_top_clipped_fence
+            top_clipped_allowed
             and open_fence is not None
             and open_fence[3]
             and any(raw_lines[i].strip() and not diff_skip[i] for i in range(scan_from, open_fence[0]))
@@ -360,14 +379,6 @@ def quota_block_skip_mask(
             # Bare fence left unclosed at EOF with content above -> clipped top closing fence.
             for i in range(scan_from, open_fence[0] + 1):
                 skip_idx[i] = True
-            scan_from = open_fence[0] + 1
-            continue
-        if open_fence is not None and headerless_mask[open_fence[0]]:
-            # Unclosed fence inside a headerless diff run is diff context, not an open Markdown block.
-            for s_start, s_end in spans:
-                for i in range(s_start, s_end + 1):
-                    skip_idx[i] = True
-            excluded_fences.add(open_fence[0])
             scan_from = open_fence[0] + 1
             continue
         for s_start, s_end in spans:

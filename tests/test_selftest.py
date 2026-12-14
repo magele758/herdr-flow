@@ -7796,6 +7796,97 @@ class HerdrAppModProbeTests(unittest.TestCase):
                 "track_family",
             )
 
+            # (i) vrd-861e93bfee07 regressions (all 5 P1s):
+            # 1) O(N) fence scanning on 30,000 lines mixing `}` diagnostics + longer-close + bare-with-lang fences.
+            many_fences_lines = ["preamble }"]
+            for i in range(6000):
+                many_fences_lines.extend([
+                    f"diag {i} }}",
+                    "```",
+                    f"code {i}",
+                    "````",
+                    f"tail {i} }}",
+                ])
+            many_fences_lines.append(stale_429)
+            t_mf = time.monotonic()
+            self.assertTrue(HerdrFleetWorkerExecutor._detect_audit_quota(
+                "\n".join(many_fences_lines) + "\n", "", allow_top_clipped_fence=True,
+            ))
+            self.assertLess(time.monotonic() - t_mf, 1.0)
+
+            # 2) Unclosed bare fence inside headerless diff after a real 429 must NOT swallow the 429.
+            arch_hd_bare = arch_dir / "exited1-hd-bare.log"
+            arch_hd_bare.write_text(
+                stale_429 + "\n"
+                "+changed line\n"
+                " ```\n"
+                "normal diagnostic tail\n",
+                encoding="utf-8",
+            )
+            with (
+                mock.patch("hflow.v1_driver.wait_single_worker", return_value=("EXITED(1)", {})),
+                mock.patch.object(arch_exec, "_archive_worker_log", return_value=str(arch_hd_bare)),
+            ):
+                hd_bare_res = arch_exec.wait_worker(
+                    {k: v for k, v in arch_handle.items() if k != "result"} | {"name": "w-hd-bare"},
+                )
+            self.assertEqual(hd_bare_res["status"], "QUOTA_EXHAUSTED")
+
+            # 3) Real 429 sandwiched between TWO complete bare fences each containing literal ` ```python`.
+            arch_two_bare = arch_dir / "exited1-two-bare.log"
+            arch_two_bare.write_text(
+                "preamble\n"
+                "```\n"
+                "```python\n"
+                "x = 1\n"
+                "```\n"
+                + stale_429 + "\n"
+                "```\n"
+                "```python\n"
+                "y = 2\n"
+                "```\n",
+                encoding="utf-8",
+            )
+            with (
+                mock.patch("hflow.v1_driver.wait_single_worker", return_value=("EXITED(1)", {})),
+                mock.patch.object(arch_exec, "_archive_worker_log", return_value=str(arch_two_bare)),
+            ):
+                two_bare_res = arch_exec.wait_worker(
+                    {k: v for k, v in arch_handle.items() if k != "result"} | {"name": "w-two-bare"},
+                )
+            self.assertEqual(two_bare_res["status"], "QUOTA_EXHAUSTED")
+
+            # 4) Cleanup diagnostic JSON and `item.started` events after a real 429 do NOT count as recovery.
+            arch_non_rec = arch_dir / "exited1-non-recovery.log"
+            arch_non_rec.write_text(
+                stale_429 + "\n"
+                + "\n".join(json.dumps({"cleanup": i, "status": "draining"}) for i in range(5)) + "\n"
+                + "\n".join(json.dumps({"type": "item.started", "item": {"id": f"i{i}"}}) for i in range(5)) + "\n"
+                + "\n".join(f"plain diagnostic {i}" for i in range(81)) + "\n",
+                encoding="utf-8",
+            )
+            with (
+                mock.patch("hflow.v1_driver.wait_single_worker", return_value=("EXITED(1)", {})),
+                mock.patch.object(arch_exec, "_archive_worker_log", return_value=str(arch_non_rec)),
+            ):
+                non_rec_res = arch_exec.wait_worker(
+                    {k: v for k, v in arch_handle.items() if k != "result"} | {"name": "w-non-rec"},
+                )
+            self.assertEqual(non_rec_res["status"], "QUOTA_EXHAUSTED")
+
+            # 5) Depth-65 wrapped `command_execution` JSON does NOT leak quoted quota text, and depth-2000
+            #    single-line JSON triggering `RecursionError` does NOT crash or prevent scanning a following 429.
+            deep65 = '{"a":' * 65 + '1' + '}' * 65
+            wrapped_deep65 = (
+                '{"type":"item.completed","item":{"id":"d65","type":"command_execution","meta":' + deep65 + ',\n'
+                '"aggregated_output":"You\'ve hit your usage limit"}}\n'
+            )
+            self.assertIsNone(HerdrFleetWorkerExecutor._detect_audit_quota(wrapped_deep65, ""))
+            deep2000_line = '{"type":"item.completed","deep":' + ('[' * 2000) + '1' + (']' * 2000) + '}'
+            self.assertTrue(HerdrFleetWorkerExecutor._detect_audit_quota(
+                deep2000_line + "\n" + stale_429 + "\n", "",
+            ))
+
 
 if __name__ == "__main__":
     unittest.main()

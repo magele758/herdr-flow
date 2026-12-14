@@ -189,13 +189,36 @@ class HerdrFleetWorkerExecutor:
     _JSON_OUTSIDE_STR_CHARS = frozenset('{}[]:," \t\r\n0123456789.-+eEtruefalsn')
 
     @classmethod
+    def _fallback_deep_json_event(cls, raw_json: str) -> dict[str, Any]:
+        """Classify a syntactically balanced JSON event that exceeded Python's recursion limit."""
+        head = raw_json[:256]
+        tail = raw_json[-256:] if len(raw_json) > 256 else ""
+        if any(m in head or m in tail for m in cls._ERROR_JSONL_MARKERS):
+            return {"type": "error", "message": raw_json}
+        if any(
+            m in head or m in tail
+            for m in ('"type":"item.completed"', '"type": "item.completed"', '"type":"turn.completed"', '"type": "turn.completed"', '"type":"assistant"', '"type": "assistant"')
+        ):
+            return {"type": "item.completed", "item": {"type": "command_execution"}}
+        return {}
+
+    @classmethod
     def _consume_json_object_lines(
         cls,
         raw_lines: list[str],
         start: int,
         block_skip: list[bool] | None = None,
+        *,
+        allow_multiline: bool = True,
+        unclosable_out: set[int] | None = None,
     ) -> tuple[Any | None, int, str]:
-        """Consume a single-line or arbitrarily wrapped JSON object/array starting at `raw_lines[start]` in O(chars)."""
+        """Consume a single-line or arbitrarily wrapped JSON object/array starting at `raw_lines[start]`.
+
+        Runs in O(chars) amortized across a stream: when a multi-line scan ends unclosed, any
+        interior line whose suffix minimum brace depth strictly exceeds the prior line's depth
+        (with `in_str=False`) is recorded in ``unclosable_out`` so later iterations skip redundant
+        multi-line scans. Safely handles arbitrarily deep valid JSON and ``RecursionError``.
+        """
         n = len(raw_lines)
         first = raw_lines[start].strip()
         if not first or first[0] not in "{[":
@@ -204,8 +227,35 @@ class HerdrFleetWorkerExecutor:
             return json.loads(first), start + 1, first
         except ValueError:
             pass
+        except RecursionError:
+            pass
         outside_ok = cls._JSON_OUTSIDE_STR_CHARS
+        if not allow_multiline:
+            depth = 0
+            in_str = False
+            escape = False
+            for ch in first:
+                if in_str:
+                    if escape:
+                        escape = False
+                    elif ch == "\\":
+                        escape = True
+                    elif ch == '"':
+                        in_str = False
+                else:
+                    if ch == '"':
+                        in_str = True
+                    elif ch in "{[":
+                        depth += 1
+                    elif ch in "}]":
+                        depth -= 1
+                    elif ch not in outside_ok:
+                        return None, start + 1, ""
+            if not in_str and depth == 0:
+                return cls._fallback_deep_json_event(first), start + 1, first
+            return None, start + 1, ""
         buf_parts: list[str] = []
+        line_states: list[tuple[int, int, bool, int]] = []
         depth = 0
         in_str = False
         escape = False
@@ -217,6 +267,7 @@ class HerdrFleetWorkerExecutor:
             if idx > start and not in_str and depth == 0 and seg.lstrip().startswith(("{", "[")):
                 break
             buf_parts.append(seg)
+            line_min_depth: int | None = None
             for ch in seg:
                 if in_str:
                     if escape:
@@ -230,22 +281,42 @@ class HerdrFleetWorkerExecutor:
                         in_str = True
                     elif ch in "{[":
                         depth += 1
-                        if depth > 64:
-                            return None, start + 1, ""
+                        if line_min_depth is None or depth < line_min_depth:
+                            line_min_depth = depth
                     elif ch in "}]":
                         depth -= 1
+                        if line_min_depth is None or depth < line_min_depth:
+                            line_min_depth = depth
                     elif ch not in outside_ok:
                         return None, start + 1, ""
+            line_states.append((idx, depth, in_str, depth if line_min_depth is None else line_min_depth))
             idx += 1
             if not in_str and depth <= 0:
                 joined = "".join(buf_parts).strip()
                 try:
                     return json.loads(joined), idx, joined
+                except RecursionError:
+                    if depth == 0:
+                        return cls._fallback_deep_json_event(joined), idx, joined
+                    return None, idx, joined
                 except ValueError:
                     return None, idx, joined
+        if unclosable_out is not None and len(line_states) > 1:
+            suf_min = line_states[-1][3]
+            for pos in range(len(line_states) - 1, 0, -1):
+                cur_idx, _cur_d, _cur_in_str, cur_min = line_states[pos]
+                if cur_min < suf_min:
+                    suf_min = cur_min
+                _prev_idx, prev_d, prev_in_str, _prev_min = line_states[pos - 1]
+                if not prev_in_str and suf_min > prev_d:
+                    unclosable_out.add(cur_idx)
         joined = "".join(buf_parts).strip()
         try:
             return json.loads(joined), idx, joined
+        except RecursionError:
+            if not in_str and depth == 0:
+                return cls._fallback_deep_json_event(joined), idx, joined
+            return None, idx, joined
         except ValueError:
             return None, idx, joined
 
@@ -351,6 +422,7 @@ class HerdrFleetWorkerExecutor:
                             idx = k + 1
                             break
 
+        unclosable_multiline: set[int] = set()
         while idx < n:
             raw = raw_lines[idx]
             if block_skip[idx]:
@@ -363,10 +435,17 @@ class HerdrFleetWorkerExecutor:
                 idx += 1
                 continue
             if line[0] in "{[":
-                sub_parsed, end_idx, joined = cls._consume_json_object_lines(raw_lines, idx, block_skip)
+                sub_parsed, end_idx, joined = cls._consume_json_object_lines(
+                    raw_lines,
+                    idx,
+                    block_skip,
+                    allow_multiline=(idx not in unclosable_multiline),
+                    unclosable_out=unclosable_multiline,
+                )
                 if sub_parsed is not None:
                     events = sub_parsed if isinstance(sub_parsed, list) else [sub_parsed]
                     emitted_error = False
+                    saw_recovery = False
                     for event in events:
                         if not isinstance(event, dict):
                             continue
@@ -374,8 +453,10 @@ class HerdrFleetWorkerExecutor:
                         item = event.get("item") if isinstance(event.get("item"), dict) else {}
                         item_type = str(item.get("type") or "").strip().lower()
                         if ev_type == "assistant":
+                            saw_recovery = True
                             continue
                         if ev_type == "item.completed" and item_type == "agent_message":
+                            saw_recovery = True
                             continue
                         if ev_type in {"user", "system", "init", "thread.started", "turn.started", "item.started"}:
                             continue
@@ -390,13 +471,15 @@ class HerdrFleetWorkerExecutor:
                             or (not ev_type and bool(event.get("error") or event.get("short_error")))
                         )
                         if not errorish:
+                            if ev_type in {"item.completed", "turn.completed", "result"}:
+                                saw_recovery = True
                             continue
                         err_text = cls._json_event_error_text(event)
                         if err_text:
                             entries.append(("jsonl_error", raw, err_text))
                             emitted_error = True
                     if not emitted_error:
-                        entries.append(("jsonl_non_error", raw, ""))
+                        entries.append(("jsonl_recovery" if saw_recovery else "jsonl_non_error", raw, ""))
                     idx = end_idx
                     continue
                 has_non_err = any(m in joined for m in cls._NON_ERROR_JSONL_MARKERS)
@@ -466,8 +549,8 @@ class HerdrFleetWorkerExecutor:
                 annotated.append(("<skipped>", True, False))
                 rl_flags.append(False)
         if tail_lines is None:
-            non_err_positions = [i for i, (kind, _, _) in enumerate(entries) if kind == "jsonl_non_error"]
-            start_idx = non_err_positions[-5] + 1 if len(non_err_positions) >= 5 else 0
+            recovery_positions = [i for i, (kind, _, _) in enumerate(entries) if kind == "jsonl_recovery"]
+            start_idx = recovery_positions[-5] + 1 if len(recovery_positions) >= 5 else 0
             effective_tail = max(1, len(annotated) - start_idx)
         else:
             effective_tail = tail_lines
