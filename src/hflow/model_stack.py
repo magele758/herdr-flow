@@ -3303,6 +3303,8 @@ def effective_slot_policy(
     """Return the effective binding policy for ``rule`` (accounting for pins, env overrides, and stale-pin fallbacks)."""
     if rule is None:
         return "native"
+    if canonical_slot(rule.slot) == "grok" or _normalize_cli_name(rule.cli) == "grok":
+        return "track_family"
     if (
         effective_canary_rule(
             stack, rule, resolved=resolved, unified_cursor=unified_cursor, attempt_id=attempt_id,
@@ -3314,8 +3316,6 @@ def effective_slot_policy(
     if resolved is not None:
         if resolved.pinned:
             return "pin"
-        if canonical_slot(rule.slot) == "grok" or _normalize_cli_name(rule.cli) == "grok":
-            return "track_family"
         if rule.policy == "pin":
             restored = _restored_pin_policy(ms_cfg, rule.slot, rule.policy)
             if restored and restored != "pin":

@@ -1125,7 +1125,15 @@ def runner_model_block_reason(stack, cli: str, model: str) -> str:
     return reason or ""
 
 
-def _grok_slot_block_reason(stack: "model_stack.ModelStack", slot: str, cli: str, rule=None) -> str:
+def _grok_slot_block_reason(
+    stack: "model_stack.ModelStack",
+    slot: str,
+    cli: str,
+    rule=None,
+    *,
+    resolved_model: str | None = None,
+    attempt_id: str | None = None,
+) -> str:
     """Return a non-empty reason when a non-explicit slot on the Grok CLI would leave the locked model."""
     if rule is None:
         rule = stack.rules().get(slot)
@@ -1135,10 +1143,13 @@ def _grok_slot_block_reason(stack: "model_stack.ModelStack", slot: str, cli: str
         grok_disallowed = getattr(stack, "is_disallowed_grok_model", model_stack.is_disallowed_grok_model)
         if rule.fallback_model and grok_disallowed(rule.fallback_model):
             return _grok_lock_message(rule.fallback_model)
-    try:
-        resolved = stack.resolve_slot(slot).model_id
-    except Exception:
-        resolved = ""
+    if resolved_model is not None:
+        resolved = str(resolved_model or "").strip()
+    else:
+        try:
+            resolved = stack.resolve_slot(slot, attempt_id=attempt_id).model_id
+        except Exception:
+            resolved = ""
     resolved = resolved or model_stack.GROK_CLI_FALLBACK_MODEL
     return runner_model_block_reason(stack, cli, resolved)
 
@@ -2369,20 +2380,27 @@ def _interactive_runner_command(
             model = os.environ.get("HFLOW_AGY_MODEL", "")
     if cli == "grok":
         if not explicit:
+            grok_resolved_for_check: str | None = None
             if has_model_flag:
                 try:
                     resolved_grok = stack.resolve_slot(slot, attempt_id=attempt_id)
                     if resolved_grok.source == "unavailable":
                         warning = str(getattr(resolved_grok, "warning", "") or "").strip()
                         raise ValueError(warning or f"No model available for '{slot}'")
-                    if rule is not None and (eff_grok_rule := model_stack.effective_canary_rule(stack, rule, resolved=resolved_grok)) is not None:
+                    if rule is not None and (
+                        eff_grok_rule := model_stack.effective_canary_rule(
+                            stack, rule, resolved=resolved_grok, attempt_id=attempt_id,
+                        )
+                    ) is not None:
                         backoff_ledger = _open_ledger_for_backoff(ledger_db)
                         resolved_grok, all_backed_off = resolve_canary_backoff_fallback(
                             stack, slot, cli, eff_grok_rule, resolved_grok, backoff_ledger,
                         )
                         if all_backed_off:
                             raise ValueError(f"All canary models for slot '{slot}' are currently in backoff")
-                    resolved_policy = model_stack.effective_slot_policy(stack, rule, resolved=resolved_grok)
+                    resolved_policy = model_stack.effective_slot_policy(
+                        stack, rule, resolved=resolved_grok, attempt_id=attempt_id,
+                    )
                     model = resolved_grok.model_id
                     effective_model = resolved_grok.effective_model or model
                     resolved_family = resolved_grok.model_family or resolved_family
@@ -2392,11 +2410,22 @@ def _interactive_runner_command(
                 except Exception:
                     model = ""
                 model = model or model_stack.GROK_CLI_FALLBACK_MODEL
+                grok_resolved_for_check = model
             else:
                 native_grok, _ = stack.raw_native_default("grok")
                 if not native_grok or stack.is_disallowed_grok_model(native_grok):
                     raise ValueError(grok_mainline_lock_text(native_grok))
-            if rule is not None and rule.slot != "grok" and (reason := _grok_slot_block_reason(stack, slot, cli, rule)):
+                grok_resolved_for_check = native_grok
+            if rule is not None and rule.slot != "grok" and (
+                reason := _grok_slot_block_reason(
+                    stack,
+                    slot,
+                    cli,
+                    rule,
+                    resolved_model=grok_resolved_for_check,
+                    attempt_id=attempt_id,
+                )
+            ):
                 raise ValueError(reason)
     if requires_omp_model:
         model = model.strip()

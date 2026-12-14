@@ -176,39 +176,24 @@ def _provider_governed_slot(runner_id: str, executor) -> bool:
     return rule is not None and ":" not in runner_id and model_stack._has_provider_policy(rule)
 
 
-def quota_block_skip_mask(
-    raw_lines: Sequence[str], *, allow_top_clipped_fence: bool = True,
-) -> list[bool]:
-    """Return a per-line boolean mask marking Markdown fenced code blocks and unified diffs.
+def _collect_headerless_diff_runs(
+    raw_lines: Sequence[str],
+    skip_mask: Sequence[bool],
+) -> tuple[list[bool], set[int]]:
+    """Find contiguous headerless diff runs on lines where ``skip_mask`` is False.
 
-    Unified diff hunks AND contiguous headerless diff runs are masked BEFORE Markdown fence
-    scanning so indented/prefixed fence lines inside diffs never open a Markdown fence across
-    the rest of the stream or terminate diff tracking. When `allow_top_clipped_fence=False`
-    (complete process stdout/stderr starting at byte 0), an unclosed bare fence after preamble
-    prose opens a fenced block through EOF per CommonMark.
+    Returns ``(run_mask, strict_inner_context)`` where ``run_mask`` marks lines belonging
+    to headerless diff runs and ``strict_inner_context`` marks leading-space context lines
+    strictly between ``first_chg`` and ``last_chg`` of a real diff run (containing ``+`` or
+    non-bullet ``-`` lines).
     """
     total = len(raw_lines)
-    diff_skip = [False] * total
-    in_diff_hunk = False
-    for idx, raw_ln in enumerate(raw_lines):
-        if _QUOTA_DIFF_START_RE.match(raw_ln):
-            in_diff_hunk = True
-            diff_skip[idx] = True
-            continue
-        if in_diff_hunk:
-            if not raw_ln or _QUOTA_DIFF_LINE_RE.match(raw_ln):
-                diff_skip[idx] = True
-                continue
-            in_diff_hunk = False
-
-    # Mark contiguous headerless diff runs before fence parsing so single-space indented
-    # fence lines inside a headerless diff cannot open a real Markdown fence.
+    run_mask = [False] * total
+    strict_inner: set[int] = set()
     _diff_real_minus_re = re.compile(r"^-(?:\S| {2,}|\t)")
     idx = 0
     while idx < total:
-        if diff_skip[idx] or not (
-            raw_lines[idx].startswith((" ", "+", "-", "\\ No newline"))
-        ):
+        if skip_mask[idx] or not raw_lines[idx].startswith((" ", "+", "-", "\\ No newline")):
             idx += 1
             continue
         run_start = idx
@@ -216,7 +201,7 @@ def quota_block_skip_mask(
         has_minus = False
         has_real_minus = False
         change_positions: list[int] = []
-        while idx < total and not diff_skip[idx] and (
+        while idx < total and not skip_mask[idx] and (
             not raw_lines[idx] or raw_lines[idx].startswith((" ", "+", "-", "\\ No newline"))
         ):
             ln = raw_lines[idx]
@@ -238,12 +223,44 @@ def quota_block_skip_mask(
             if not ln:
                 continue
             if ln.startswith(("+", "-", "\\ No newline")):
-                diff_skip[pos] = True
+                run_mask[pos] = True
             elif has_plus or is_deletion_hunk or (has_minus and first_chg <= pos <= last_chg) or (
                 ln.startswith(" ") and not ln.startswith("  ")
             ):
-                diff_skip[pos] = True
+                run_mask[pos] = True
+                if (has_plus or has_real_minus) and first_chg < pos < last_chg and ln.startswith(" "):
+                    strict_inner.add(pos)
+    return run_mask, strict_inner
 
+
+def quota_block_skip_mask(
+    raw_lines: Sequence[str], *, allow_top_clipped_fence: bool = True,
+) -> list[bool]:
+    """Return a per-line boolean mask marking Markdown fenced code blocks and unified diffs.
+
+    Explicit unified diff hunks (`@@ ... @@` / `diff --git`) are masked first so fenced code
+    markers inside diff hunks never pair with outside fences. Balanced Markdown fences are
+    preserved even when they contain `+`/`-` diff lines; only leading-space fence markers
+    sandwiched inside a headerless diff run (or left unclosed inside a headerless diff run)
+    are treated as diff context rather than Markdown fences. When `allow_top_clipped_fence=False`
+    (complete process stdout/stderr starting at byte 0), an unclosed bare fence after preamble
+    prose opens a fenced block through EOF per CommonMark.
+    """
+    total = len(raw_lines)
+    diff_skip = [False] * total
+    in_diff_hunk = False
+    for idx, raw_ln in enumerate(raw_lines):
+        if _QUOTA_DIFF_START_RE.match(raw_ln):
+            in_diff_hunk = True
+            diff_skip[idx] = True
+            continue
+        if in_diff_hunk:
+            if not raw_ln or _QUOTA_DIFF_LINE_RE.match(raw_ln):
+                diff_skip[idx] = True
+                continue
+            in_diff_hunk = False
+
+    headerless_mask, strict_inner_ctx = _collect_headerless_diff_runs(raw_lines, diff_skip)
     skip_idx = list(diff_skip)
     fences: list[tuple[int, str, int, bool]] = []
     for idx, raw_ln in enumerate(raw_lines):
@@ -254,17 +271,33 @@ def quota_block_skip_mask(
             marker, rest = m.group(1), m.group(2)
             fences.append((idx, marker[0], len(marker), not rest.strip()))
 
+    num_fences = len(fences)
+    suf_max_bare_bt = [0] * (num_fences + 1)
+    suf_max_bare_td = [0] * (num_fences + 1)
+    for pf in range(num_fences - 1, -1, -1):
+        _fi, fch, flen_i, fbare = fences[pf]
+        suf_max_bare_bt[pf] = max(suf_max_bare_bt[pf + 1], flen_i if (fbare and fch == "`") else 0)
+        suf_max_bare_td[pf] = max(suf_max_bare_td[pf + 1], flen_i if (fbare and fch == "~") else 0)
+
     def _scan_fences(
         start_line: int,
-    ) -> tuple[list[tuple[int, int]], tuple[int, str, int, bool] | None, int | None, int | None]:
+        start_pos: int,
+        excluded: set[int],
+    ) -> tuple[list[tuple[int, int]], tuple[int, str, int, bool] | None, int | None, int | None, int]:
         spans: list[tuple[int, int]] = []
         open_fence: tuple[int, str, int, bool] | None = None
         longer_close: int | None = None
         clipped_before_lang: int | None = None
-        for pos_f, (f_idx, ch, flen, is_bare) in enumerate(fences):
-            if f_idx < start_line:
+        cur_pos = start_pos
+        while cur_pos < num_fences and fences[cur_pos][0] < start_line:
+            cur_pos += 1
+        for pos_f in range(cur_pos, num_fences):
+            f_idx, ch, flen, is_bare = fences[pos_f]
+            if f_idx in excluded:
                 continue
             if open_fence is None:
+                if f_idx in strict_inner_ctx:
+                    continue
                 open_fence = (f_idx, ch, flen, is_bare)
                 continue
             o_idx, o_ch, o_len, o_bare = open_fence
@@ -275,16 +308,23 @@ def quota_block_skip_mask(
                 and not is_bare
                 and ch == o_ch
                 and flen >= o_len
+                and (suf_max_bare_bt[pos_f + 1] if ch == "`" else suf_max_bare_td[pos_f + 1]) >= flen
                 and any(raw_lines[i].strip() and not diff_skip[i] for i in range(start_line, o_idx))
-                and any(
-                    c_ch == ch and c_len >= flen and c_bare
-                    for _c_idx, c_ch, c_len, c_bare in fences[pos_f + 1:]
-                )
             ):
-                # Bare fence with content above followed by a complete same-length language-tagged block
-                # in a scrolled capture -> the leading bare fence closed a scrolled-off block above.
-                clipped_before_lang = o_idx
-                break
+                close_match = next(
+                    (
+                        c_idx
+                        for c_idx, c_ch, c_len, c_bare in fences[pos_f + 1:]
+                        if c_idx not in excluded and c_ch == ch and c_len >= flen and c_bare
+                    ),
+                    None,
+                )
+                if close_match is not None:
+                    # Union [start_line .. close_match] covers both scrolled-off bare close before a
+                    # complete language-tagged block AND a complete bare fence containing a literal
+                    # language-tagged fence line, while leaving real errors after close_match unmasked.
+                    clipped_before_lang = close_match
+                    break
             if ch == o_ch and flen >= o_len and is_bare:
                 if allow_top_clipped_fence and flen > o_len and longer_close is None and any(
                     raw_lines[i].strip() and not diff_skip[i] for i in range(start_line, o_idx)
@@ -292,11 +332,15 @@ def quota_block_skip_mask(
                     longer_close = f_idx
                 spans.append((o_idx, f_idx))
                 open_fence = None
-        return spans, open_fence, longer_close, clipped_before_lang
+        return spans, open_fence, longer_close, clipped_before_lang, cur_pos
 
     scan_from = 0
+    fence_pos = 0
+    excluded_fences: set[int] = set()
     while scan_from < total:
-        spans, open_fence, longer_close, clipped_before_lang = _scan_fences(scan_from)
+        spans, open_fence, longer_close, clipped_before_lang, fence_pos = _scan_fences(
+            scan_from, fence_pos, excluded_fences,
+        )
         if clipped_before_lang is not None:
             for i in range(scan_from, clipped_before_lang + 1):
                 skip_idx[i] = True
@@ -318,6 +362,14 @@ def quota_block_skip_mask(
                 skip_idx[i] = True
             scan_from = open_fence[0] + 1
             continue
+        if open_fence is not None and headerless_mask[open_fence[0]]:
+            # Unclosed fence inside a headerless diff run is diff context, not an open Markdown block.
+            for s_start, s_end in spans:
+                for i in range(s_start, s_end + 1):
+                    skip_idx[i] = True
+            excluded_fences.add(open_fence[0])
+            scan_from = open_fence[0] + 1
+            continue
         for s_start, s_end in spans:
             for i in range(s_start, s_end + 1):
                 skip_idx[i] = True
@@ -325,6 +377,11 @@ def quota_block_skip_mask(
             for i in range(open_fence[0], total):
                 skip_idx[i] = True
         break
+
+    final_headerless, _ = _collect_headerless_diff_runs(raw_lines, skip_idx)
+    for i, marked in enumerate(final_headerless):
+        if marked:
+            skip_idx[i] = True
     return skip_idx
 
 

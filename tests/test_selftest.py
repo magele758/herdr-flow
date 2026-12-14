@@ -7647,6 +7647,155 @@ class HerdrAppModProbeTests(unittest.TestCase):
             self.assertTrue(HerdrFleetWorkerExecutor.detect_headless_success_quota(claude_nested_429 + "\n", ""))
             self.assertIn("429", HerdrFleetWorkerExecutor._audit_error_excerpt(claude_nested_429 + "\n", "", 1))
 
+            # (h) vrd-ebdf4b542f2e regressions (all 6 P1s):
+            # 1) Top-clipped capture starting directly on `{literal sample}` before quoted usage limit + `"}}`.
+            starts_brace_frag = (
+                '{literal sample}\n'
+                'quoted prompt: You\'ve hit your usage limit"}}'
+            )
+            self.assertIsNone(HerdrFleetWorkerExecutor._detect_screen_quota(starts_brace_frag))
+            self.assertIsNone(HerdrFleetWorkerExecutor._detect_audit_quota(
+                starts_brace_frag, "", tail_lines=30, allow_top_clipped_fence=True,
+            ))
+
+            # 2) Balanced Markdown fences containing `+1` with 1-space closing/opening fence must not be
+            # swallowed by headerless diff detection (forward AND reverse cases).
+            md_fence_with_plus_and_429 = (
+                "```text\n"
+                "+1\n"
+                " ```\n"
+                + stale_429 + "\n"
+            )
+            self.assertTrue(HerdrFleetWorkerExecutor._detect_screen_quota(
+                md_fence_with_plus_and_429, allow_top_clipped_fence=False,
+            ))
+            md_indented_fence_with_plus_and_fake = (
+                " ```text\n"
+                "+1\n"
+                "You've hit your usage limit\n"
+                " ```\n"
+            )
+            self.assertIsNone(HerdrFleetWorkerExecutor._detect_screen_quota(
+                md_indented_fence_with_plus_and_fake, allow_top_clipped_fence=False,
+            ))
+
+            # 3) Mixed diagnostic stream: plain prefix + 30,000 `}`-ending lines + real JSONL 429 must be O(N).
+            mixed_brace_stream = (
+                "Diagnostic preamble\n"
+                + "\n".join(f"diag item {i} {{x={i}}}" for i in range(30000))
+                + "\n"
+                + stale_429 + "\n"
+            )
+            t1 = time.monotonic()
+            self.assertTrue(HerdrFleetWorkerExecutor._detect_screen_quota(
+                mixed_brace_stream, allow_top_clipped_fence=False,
+            ))
+            self.assertLess(time.monotonic() - t1, 1.5)
+
+            # 4) wait_worker archived failure log with real 429 + 81 trailing plain diagnostic lines must
+            # classify as QUOTA_EXHAUSTED (while still ignoring a stale 429 recovered by >=5 JSONL turns).
+            arch_dir = Path(td) / "arch-fail-logs"
+            arch_dir.mkdir(parents=True, exist_ok=True)
+            arch_429_log = arch_dir / "exited1-429.log"
+            arch_429_log.write_text(
+                stale_429 + "\n" + "\n".join(f"diagnostic trailer line {i}" for i in range(81)) + "\n",
+                encoding="utf-8",
+            )
+            from hflow.contracts import ExecutionSpec
+            arch_exec = HerdrFleetWorkerExecutor(
+                ExecutionSpec(task_id="t-arch", project="p", title="t", description="d", repo_path=str(td)),
+                ledger=ledger,
+            )
+            arch_handle = {
+                "remote": False,
+                "tid": "t-arch-429",
+                "batch_dir": arch_dir,
+                "name": "w-arch-429",
+                "runner": "codex",
+                "branch": "b",
+                "work_dir": str(td),
+                "ready_file": str(arch_dir / "ready.json"),
+                "runner_telemetry": {"cli": "codex", "model_id": "gpt-6.2-sol", "quota_bucket": "openai"},
+            }
+            with (
+                mock.patch("hflow.v1_driver.wait_single_worker", return_value=("EXITED(1)", {})),
+                mock.patch.object(arch_exec, "_archive_worker_log", return_value=str(arch_429_log)),
+            ):
+                arch_res = arch_exec.wait_worker(arch_handle)
+            self.assertEqual(arch_res["status"], "QUOTA_EXHAUSTED")
+            self.assertEqual(arch_res.get("failure_domain"), "quota_exhausted")
+
+            # 5) Complete bare fence with preamble, quoted quota, literal ` ```python`, code, and close
+            # must NOT be misread as a scrolled-off closing fence in wait_worker (EXITED(1) stays EXITED(1)).
+            arch_bare_log = arch_dir / "exited1-bare-fence.log"
+            arch_bare_log.write_text(
+                "Normal preamble\n"
+                "```\n"
+                "You've hit your usage limit\n"
+                "```python\n"
+                "x = 1\n"
+                "```\n",
+                encoding="utf-8",
+            )
+            with (
+                mock.patch("hflow.v1_driver.wait_single_worker", return_value=("EXITED(1)", {})),
+                mock.patch.object(arch_exec, "_archive_worker_log", return_value=str(arch_bare_log)),
+            ):
+                arch_bare_handle = {k: v for k, v in arch_handle.items() if k != "result"}
+                arch_bare_handle["name"] = "w-bare"
+                arch_bare_res = arch_exec.wait_worker(arch_bare_handle)
+            self.assertEqual(arch_bare_res["status"], "EXITED(1)")
+            self.assertNotEqual(arch_bare_res.get("failure_domain"), "quota_exhausted")
+
+            # 6) Custom Grok slot `grok-work` with stale pin + previous_policy=canary resolves ONCE in
+            # interactive launch with attempt_id preserved; valid Grok pin also reports policy="track_family".
+            grok_work_cfg = {
+                "model_stack": {
+                    "pins": {"grok-work": "grok-retired@500k"},
+                    "slots": {
+                        "grok-work": {
+                            "cli": "grok",
+                            "tier": "mid",
+                            "family": "grok",
+                            "policy": "pin",
+                            "previous_policy": "canary",
+                            "canary_model": "grok-4.7@500k",
+                            "canary_ratio": 0.5,
+                        }
+                    },
+                }
+            }
+            gw_stack = model_stack.ModelStack(catalog=grok_cat, config=grok_work_cfg)
+            gw_calls: list[str | None] = []
+            orig_gw_resolve = gw_stack.resolve_slot
+            def _counted_gw_resolve(*a, **kw):
+                gw_calls.append(kw.get("attempt_id"))
+                return orig_gw_resolve(*a, **kw)
+            gw_telem: dict[str, Any] = {}
+            with (
+                mock.patch.object(gw_stack, "resolve_slot", side_effect=_counted_gw_resolve),
+                mock.patch("hflow.model_stack.ModelStack", return_value=gw_stack),
+            ):
+                v1_driver._interactive_runner_command(
+                    "grok-work", "go", arch_dir, str(td), telemetry_out=gw_telem, attempt_id="att-gw-1",
+                )
+            self.assertEqual(gw_calls, ["att-gw-1"])
+            self.assertEqual(gw_telem.get("policy"), "track_family")
+
+            grok_valid_pin_cfg = {
+                "model_stack": {
+                    "pins": {"grok": "grok-4.7@500k"},
+                    "slots": {"grok": {"cli": "grok", "policy": "pin"}},
+                }
+            }
+            gp_stack = model_stack.ModelStack(catalog=grok_cat, config=grok_valid_pin_cfg)
+            gp_res = gp_stack.resolve_slot("grok")
+            self.assertTrue(gp_res.pinned)
+            self.assertEqual(
+                model_stack.effective_slot_policy(gp_stack, gp_stack.rules()["grok"], resolved=gp_res),
+                "track_family",
+            )
+
 
 if __name__ == "__main__":
     unittest.main()

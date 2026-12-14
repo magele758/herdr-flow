@@ -186,8 +186,11 @@ class HerdrFleetWorkerExecutor:
         '"short_error"',
     )
 
-    @staticmethod
+    _JSON_OUTSIDE_STR_CHARS = frozenset('{}[]:," \t\r\n0123456789.-+eEtruefalsn')
+
+    @classmethod
     def _consume_json_object_lines(
+        cls,
         raw_lines: list[str],
         start: int,
         block_skip: list[bool] | None = None,
@@ -201,6 +204,7 @@ class HerdrFleetWorkerExecutor:
             return json.loads(first), start + 1, first
         except ValueError:
             pass
+        outside_ok = cls._JSON_OUTSIDE_STR_CHARS
         buf_parts: list[str] = []
         depth = 0
         in_str = False
@@ -226,8 +230,12 @@ class HerdrFleetWorkerExecutor:
                         in_str = True
                     elif ch in "{[":
                         depth += 1
+                        if depth > 64:
+                            return None, start + 1, ""
                     elif ch in "}]":
                         depth -= 1
+                    elif ch not in outside_ok:
+                        return None, start + 1, ""
             idx += 1
             if not in_str and depth <= 0:
                 joined = "".join(buf_parts).strip()
@@ -276,13 +284,33 @@ class HerdrFleetWorkerExecutor:
         first_idx = next((i for i in range(n) if raw_lines[i].strip()), n)
         if first_idx < n and not block_skip[first_idx]:
             first_ls = raw_lines[first_idx].lstrip()
-            starts_json_obj = first_ls.startswith("{")
+            starts_json_obj = first_ls.startswith("{") and first_ls[1:].lstrip().startswith('"')
             starts_valid_json_arr = False
             if first_ls.startswith("["):
                 arr_parsed, _, _ = cls._consume_json_object_lines(raw_lines, first_idx, block_skip)
                 starts_valid_json_arr = isinstance(arr_parsed, list)
             if not starts_json_obj and not starts_valid_json_arr:
+                explicit_non_err = (
+                    '"aggregated_output"',
+                    '"command_execution"',
+                    '"agent_message"',
+                    '"exit_code":',
+                    '"exit_code": ',
+                    '"status":"completed"',
+                    '"status": "completed"',
+                )
+                max_mlen = max(
+                    max(len(m) for m in cls._ERROR_JSONL_MARKERS),
+                    max(len(m) for m in explicit_non_err),
+                )
                 head_parts: list[str] = []
+                carry = ""
+                effective_tail = ""
+                pending_ws = ""
+                open_braces = 0
+                close_braces = 0
+                has_explicit_non_err = False
+                nxt_ptr = first_idx
                 for k in range(first_idx, n):
                     if block_skip[k]:
                         break
@@ -292,34 +320,34 @@ class HerdrFleetWorkerExecutor:
                         if seg_ls.startswith("{") and seg_ls[1:].lstrip().startswith('"'):
                             break
                     head_parts.append(seg)
-                    if seg.rstrip().endswith("}"):
-                        joined_head = "".join(head_parts)
-                        has_err = any(m in joined_head for m in cls._ERROR_JSONL_MARKERS)
-                        has_explicit_non_err = any(
-                            m in joined_head
-                            for m in (
-                                '"aggregated_output"',
-                                '"command_execution"',
-                                '"agent_message"',
-                                '"exit_code":',
-                                '"exit_code": ',
-                                '"status":"completed"',
-                                '"status": "completed"',
-                            )
-                        )
-                        ends_nested_str_obj = joined_head.rstrip().endswith('"}}')
+                    window = carry + seg
+                    if any(m in window for m in cls._ERROR_JSONL_MARKERS):
+                        break
+                    if not has_explicit_non_err and any(m in window for m in explicit_non_err):
+                        has_explicit_non_err = True
+                    open_braces += seg.count("{")
+                    close_braces += seg.count("}")
+                    carry = window[-max_mlen:]
+                    seg_r = seg.rstrip()
+                    if seg_r:
+                        effective_tail = (effective_tail + pending_ws + seg_r)[-4:]
+                        pending_ws = seg[len(seg_r):][:4]
+                    elif seg:
+                        pending_ws = (pending_ws + seg)[:4]
+                    if seg_r.endswith("}"):
+                        ends_nested_str_obj = effective_tail.endswith('"}}')
+                        unbalanced_close = close_braces > open_braces
                         has_next_jsonl = False
-                        for nxt_idx in range(k + 1, n):
-                            nxt_s = raw_lines[nxt_idx].strip()
-                            if nxt_s:
+                        if ends_nested_str_obj and not unbalanced_close:
+                            if nxt_ptr <= k:
+                                nxt_ptr = k + 1
+                                while nxt_ptr < n and not raw_lines[nxt_ptr].strip():
+                                    nxt_ptr += 1
+                            if nxt_ptr < n:
+                                nxt_s = raw_lines[nxt_ptr].strip()
                                 has_next_jsonl = nxt_s.startswith(('{"type":', '{"type" :'))
-                                break
-                        unbalanced_close = joined_head.count("}") > joined_head.count("{")
-                        if not has_err and (
-                            has_explicit_non_err
-                            or (ends_nested_str_obj and (unbalanced_close or has_next_jsonl))
-                        ):
-                            entries.append(("jsonl_non_error", joined_head, ""))
+                        if has_explicit_non_err or (ends_nested_str_obj and (unbalanced_close or has_next_jsonl)):
+                            entries.append(("jsonl_non_error", "".join(head_parts), ""))
                             idx = k + 1
                             break
 
@@ -399,7 +427,7 @@ class HerdrFleetWorkerExecutor:
         text: str,
         *,
         include_plain: bool = True,
-        tail_lines: int = 40,
+        tail_lines: int | None = 40,
         suppress_working_footer: bool = False,
         allow_top_clipped_fence: bool = True,
     ) -> str | None:
@@ -437,10 +465,16 @@ class HerdrFleetWorkerExecutor:
             else:
                 annotated.append(("<skipped>", True, False))
                 rl_flags.append(False)
+        if tail_lines is None:
+            non_err_positions = [i for i, (kind, _, _) in enumerate(entries) if kind == "jsonl_non_error"]
+            start_idx = non_err_positions[-5] + 1 if len(non_err_positions) >= 5 else 0
+            effective_tail = max(1, len(annotated) - start_idx)
+        else:
+            effective_tail = tail_lines
         return resources.match_quota_annotated_window(
             annotated,
             include_rate_limit=False,
-            tail_lines=tail_lines,
+            tail_lines=effective_tail,
             rate_limit_entries=rl_flags,
         )
 
@@ -462,7 +496,7 @@ class HerdrFleetWorkerExecutor:
         stdout: str,
         stderr: str,
         *,
-        tail_lines: int = 40,
+        tail_lines: int | None = 40,
         allow_top_clipped_fence: bool = False,
     ) -> str | None:
         """Detect quota exhaustion from audit/worker stdout+stderr without matching JSONL tool/fenced payloads."""
@@ -480,13 +514,14 @@ class HerdrFleetWorkerExecutor:
         cls,
         screen_text: str,
         *,
+        tail_lines: int | None = 30,
         allow_top_clipped_fence: bool = True,
     ) -> str | None:
         """Live screen/stream quota detector with unified Markdown/diff/JSONL filtering and working suppression."""
         return cls._detect_quota_in_stream(
             screen_text or "",
             include_plain=True,
-            tail_lines=30,
+            tail_lines=tail_lines,
             suppress_working_footer=True,
             allow_top_clipped_fence=allow_top_clipped_fence,
         )
@@ -1089,9 +1124,11 @@ class HerdrFleetWorkerExecutor:
                         except OSError:
                             archived = ""
                         if status in ("ERROR", "FAILED_STARTUP"):
-                            matched = self._detect_screen_quota(archived)
+                            matched = self._detect_screen_quota(archived, tail_lines=None)
                         else:
-                            matched = self._detect_audit_quota(archived, "", allow_top_clipped_fence=True)
+                            matched = self._detect_audit_quota(
+                                archived, "", tail_lines=None, allow_top_clipped_fence=True,
+                            )
                         if matched:
                             redacted = self._redact_quota_text(matched)
                             details.update(
