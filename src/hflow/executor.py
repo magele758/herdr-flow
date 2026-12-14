@@ -187,24 +187,7 @@ class HerdrFleetWorkerExecutor:
     )
 
     _JSON_OUTSIDE_STR_CHARS = frozenset('{}[]:," \t\r\n0123456789.-+eEtruefalsn')
-    _DEEP_TOP_KEYS = frozenset((
-        "type", "subtype", "is_error", "error", "errors", "short_error",
-        "message", "reason", "detail", "code", "item",
-    ))
-    _DEEP_ITEM_KEYS = frozenset((
-        "type", "error", "errors", "short_error", "message", "reason", "detail", "code",
-    ))
-    _DEEP_ERR_KEYS = frozenset((
-        "error", "errors", "short_error", "message", "reason", "detail",
-        "subtype", "code", "type", "text",
-    ))
-
-    @staticmethod
-    def _skip_json_ws(s: str, pos: int) -> int:
-        n = len(s)
-        while pos < n and s[pos] in " \t\r\n":
-            pos += 1
-        return pos
+    _JSON_NUMBER_RE = re.compile(r"-?(?:0|[1-9]\d*)(?:\.\d+)?(?:[eE][+-]?\d+)?")
 
     @staticmethod
     def _scan_json_string_end(s: str, pos: int) -> int:
@@ -222,141 +205,193 @@ class HerdrFleetWorkerExecutor:
         return -1
 
     @classmethod
-    def _scan_json_value_end(cls, s: str, pos: int) -> int:
-        """Return index just past the JSON value starting at s[pos], iteratively in O(len)."""
-        n = len(s)
-        if pos >= n:
-            return -1
-        ch = s[pos]
-        if ch == '"':
-            return cls._scan_json_string_end(s, pos)
-        if ch in "{[":
-            depth = 0
-            while pos < n:
-                c = s[pos]
-                if c == '"':
-                    end_s = cls._scan_json_string_end(s, pos)
-                    if end_s < 0:
-                        return -1
-                    pos = end_s
-                    continue
-                if c in "{[":
-                    depth += 1
-                elif c in "}]":
-                    depth -= 1
-                    if depth == 0:
-                        return pos + 1
-                pos += 1
-            return -1
-        while pos < n and s[pos] not in ",}] \t\r\n":
-            pos += 1
-        return pos
-
-    @classmethod
-    def _extract_iterative_json_obj(
+    def _parse_json_iterative(
         cls,
         raw_json: str,
         *,
-        max_nested_depth: int = 2,
-        allowed_keys: frozenset[str] | None = None,
-    ) -> dict[str, Any]:
-        """Extract shallow top-level fields from a balanced JSON object without deep recursion."""
-        n = len(raw_json)
-        pos = cls._skip_json_ws(raw_json, 0)
-        if pos >= n or raw_json[pos] != "{":
-            return {}
-        pos = cls._skip_json_ws(raw_json, pos + 1)
-        out: dict[str, Any] = {}
-        while pos < n and raw_json[pos] != "}":
-            if raw_json[pos] != '"':
-                break
-            k_end = cls._scan_json_string_end(raw_json, pos)
-            if k_end < 0:
-                break
-            try:
-                key = json.loads(raw_json[pos:k_end])
-            except ValueError:
-                break
-            pos = cls._skip_json_ws(raw_json, k_end)
-            if pos >= n or raw_json[pos] != ":":
-                break
-            pos = cls._skip_json_ws(raw_json, pos + 1)
-            v_end = cls._scan_json_value_end(raw_json, pos)
-            if v_end < 0:
-                break
-            if allowed_keys is None or key in allowed_keys:
-                val_slice = raw_json[pos:v_end]
-                first_c = raw_json[pos] if pos < n else ""
-                if first_c not in "{[":
-                    try:
-                        out[key] = json.loads(val_slice)
-                    except ValueError:
-                        pass
-                elif max_nested_depth > 0:
-                    if first_c == "{":
-                        sub_allowed = cls._DEEP_ITEM_KEYS if key == "item" else cls._DEEP_ERR_KEYS
-                        out[key] = cls._extract_iterative_json_obj(
-                            val_slice,
-                            max_nested_depth=max_nested_depth - 1,
-                            allowed_keys=sub_allowed,
-                        )
-                    elif first_c == "[" and key == "errors":
-                        items: list[Any] = []
-                        apos = cls._skip_json_ws(val_slice, 1)
-                        an = len(val_slice)
-                        while apos < an and val_slice[apos] != "]":
-                            el_end = cls._scan_json_value_end(val_slice, apos)
-                            if el_end < 0:
-                                break
-                            el_slice = val_slice[apos:el_end]
-                            ec = val_slice[apos]
-                            if ec not in "{[":
-                                try:
-                                    items.append(json.loads(el_slice))
-                                except ValueError:
-                                    pass
-                            elif ec == "{":
-                                items.append(cls._extract_iterative_json_obj(
-                                    el_slice,
-                                    max_nested_depth=max_nested_depth - 1,
-                                    allowed_keys=cls._DEEP_ERR_KEYS,
-                                ))
-                            apos = cls._skip_json_ws(val_slice, el_end)
-                            if apos < an and val_slice[apos] == ",":
-                                apos = cls._skip_json_ws(val_slice, apos + 1)
-                        out[key] = items
-            pos = cls._skip_json_ws(raw_json, v_end)
-            if pos < n and raw_json[pos] == ",":
-                pos = cls._skip_json_ws(raw_json, pos + 1)
-        return out
+        max_keep_depth: int = 5,
+    ) -> tuple[bool, Any]:
+        """Strict RFC 8259 iterative JSON parser (zero recursion, O(len)).
 
-    @classmethod
-    def _fallback_deep_json_event(cls, raw_json: str) -> dict[str, Any] | list[Any]:
-        """Extract shallow top-level fields of a balanced deep JSON event/array without deep recursion."""
-        pos = cls._skip_json_ws(raw_json, 0)
-        if pos < len(raw_json) and raw_json[pos] == "[":
-            out_list: list[Any] = []
-            apos = cls._skip_json_ws(raw_json, pos + 1)
-            an = len(raw_json)
-            while apos < an and raw_json[apos] != "]":
-                el_end = cls._scan_json_value_end(raw_json, apos)
-                if el_end < 0:
-                    break
-                if raw_json[apos] == "{":
-                    out_list.append(cls._extract_iterative_json_obj(
-                        raw_json[apos:el_end],
-                        max_nested_depth=2,
-                        allowed_keys=cls._DEEP_TOP_KEYS,
-                    ))
-                apos = cls._skip_json_ws(raw_json, el_end)
-                if apos < an and raw_json[apos] == ",":
-                    apos = cls._skip_json_ws(raw_json, apos + 1)
-            return out_list
-        return cls._extract_iterative_json_obj(
-            raw_json,
-            max_nested_depth=2,
-            allowed_keys=cls._DEEP_TOP_KEYS,
-        )
+        Validates the entire document strictly (matching brackets, mandatory commas/colons,
+        valid string escapes/numbers/literals, no trailing garbage) while materializing Python
+        containers up to ``max_keep_depth`` so arbitrarily deep subtrees never trigger
+        ``RecursionError`` or lose shallow top-level/error fields.
+        """
+        s = raw_json
+        n = len(s)
+        pos = 0
+        # States: 0=OBJ_START, 1=OBJ_KEY, 2=OBJ_COLON, 3=OBJ_VAL, 4=OBJ_NEXT, 5=ARR_START, 6=ARR_VAL, 7=ARR_NEXT
+        stack: list[list[Any]] = []
+        has_root = False
+        root_val: Any = None
+        num_re = cls._JSON_NUMBER_RE
+
+        def _attach(val: Any) -> bool:
+            nonlocal has_root, root_val
+            if not stack:
+                if has_root:
+                    return False
+                root_val = val
+                has_root = True
+                return True
+            top = stack[-1]
+            if top[0] == "{":
+                if top[2] != 3:
+                    return False
+                if top[1] is not None and top[3] is not None:
+                    top[1][top[3]] = val
+                top[3] = None
+                top[2] = 4
+                return True
+            if top[2] not in (5, 6):
+                return False
+            if top[1] is not None:
+                top[1].append(val)
+            top[2] = 7
+            return True
+
+        while pos < n:
+            while pos < n and s[pos] in " \t\r\n":
+                pos += 1
+            if pos >= n:
+                break
+            ch = s[pos]
+            if not stack:
+                if has_root:
+                    return False, None
+            else:
+                top = stack[-1]
+                st = top[2]
+                if top[0] == "{":
+                    if st == 0:  # OBJ_START
+                        if ch == "}":
+                            pos += 1
+                            frame = stack.pop()
+                            if not _attach(frame[1]):
+                                return False, None
+                            continue
+                        if ch != '"':
+                            return False, None
+                        k_end = cls._scan_json_string_end(s, pos)
+                        if k_end < 0:
+                            return False, None
+                        try:
+                            key = json.loads(s[pos:k_end])
+                        except ValueError:
+                            return False, None
+                        top[3] = key if top[1] is not None else None
+                        top[2] = 2
+                        pos = k_end
+                        continue
+                    if st == 1:  # OBJ_KEY (after comma)
+                        if ch != '"':
+                            return False, None
+                        k_end = cls._scan_json_string_end(s, pos)
+                        if k_end < 0:
+                            return False, None
+                        try:
+                            key = json.loads(s[pos:k_end])
+                        except ValueError:
+                            return False, None
+                        top[3] = key if top[1] is not None else None
+                        top[2] = 2
+                        pos = k_end
+                        continue
+                    if st == 2:  # OBJ_COLON
+                        if ch != ":":
+                            return False, None
+                        pos += 1
+                        top[2] = 3
+                        continue
+                    if st == 4:  # OBJ_NEXT
+                        if ch == ",":
+                            pos += 1
+                            top[2] = 1
+                            continue
+                        if ch == "}":
+                            pos += 1
+                            frame = stack.pop()
+                            if not _attach(frame[1]):
+                                return False, None
+                            continue
+                        return False, None
+                    # st == 3 (OBJ_VAL): fall through to parse value
+                else:  # Array frame
+                    if st == 5:  # ARR_START
+                        if ch == "]":
+                            pos += 1
+                            frame = stack.pop()
+                            if not _attach(frame[1]):
+                                return False, None
+                            continue
+                        # fall through to parse value
+                    elif st == 7:  # ARR_NEXT
+                        if ch == ",":
+                            pos += 1
+                            top[2] = 6
+                            continue
+                        if ch == "]":
+                            pos += 1
+                            frame = stack.pop()
+                            if not _attach(frame[1]):
+                                return False, None
+                            continue
+                        return False, None
+                    # st == 6 (ARR_VAL): fall through to parse value
+
+            # Parse a JSON value starting at s[pos]
+            if ch == "{":
+                keep = len(stack) < max_keep_depth
+                stack.append(["{", {} if keep else None, 0, None])
+                pos += 1
+                continue
+            if ch == "[":
+                keep = len(stack) < max_keep_depth
+                stack.append(["[", [] if keep else None, 5])
+                pos += 1
+                continue
+            if ch == '"':
+                end_s = cls._scan_json_string_end(s, pos)
+                if end_s < 0:
+                    return False, None
+                try:
+                    sval = json.loads(s[pos:end_s])
+                except ValueError:
+                    return False, None
+                pos = end_s
+                if not _attach(sval if len(stack) <= max_keep_depth else None):
+                    return False, None
+                continue
+            if ch == "t" and s.startswith("true", pos):
+                pos += 4
+                if not _attach(True):
+                    return False, None
+                continue
+            if ch == "f" and s.startswith("false", pos):
+                pos += 5
+                if not _attach(False):
+                    return False, None
+                continue
+            if ch == "n" and s.startswith("null", pos):
+                pos += 4
+                if not _attach(None):
+                    return False, None
+                continue
+            if ch == "-" or ("0" <= ch <= "9"):
+                m = num_re.match(s, pos)
+                if not m:
+                    return False, None
+                nval = json.loads(m.group(0)) if len(stack) <= max_keep_depth else None
+                pos = m.end()
+                if not _attach(nval):
+                    return False, None
+                continue
+            return False, None
+
+        if has_root and not stack:
+            return True, root_val
+        return False, None
 
     @classmethod
     def _consume_json_object_lines(
@@ -370,10 +405,10 @@ class HerdrFleetWorkerExecutor:
     ) -> tuple[Any | None, int, str]:
         """Consume a single-line or arbitrarily wrapped JSON object/array starting at `raw_lines[start]`.
 
-        Runs in O(chars) amortized across a stream: when a multi-line scan ends unclosed, any
-        interior line whose suffix minimum brace depth strictly exceeds the prior line's depth
-        (with `in_str=False`) is recorded in ``unclosable_out`` so later iterations skip redundant
-        multi-line scans. Safely handles arbitrarily deep valid JSON and ``RecursionError``.
+        Runs in O(chars) amortized across a stream: rejects malformed bracket nesting, illegal
+        tokens after root close (e.g. ``{} {``), and non-key starts inside objects immediately,
+        and caches interior unclosable lines in ``unclosable_out`` on abort/EOF. Safely handles
+        arbitrarily deep valid JSON via ``_parse_json_iterative`` without ``RecursionError``.
         """
         n = len(raw_lines)
         first = raw_lines[start].strip()
@@ -384,37 +419,21 @@ class HerdrFleetWorkerExecutor:
         except ValueError:
             pass
         except RecursionError:
-            pass
-        outside_ok = cls._JSON_OUTSIDE_STR_CHARS
+            ok_iter, parsed_iter = cls._parse_json_iterative(first, max_keep_depth=5)
+            if ok_iter and isinstance(parsed_iter, (dict, list)):
+                return parsed_iter, start + 1, first
         if not allow_multiline:
-            depth = 0
-            in_str = False
-            escape = False
-            for ch in first:
-                if in_str:
-                    if escape:
-                        escape = False
-                    elif ch == "\\":
-                        escape = True
-                    elif ch == '"':
-                        in_str = False
-                else:
-                    if ch == '"':
-                        in_str = True
-                    elif ch in "{[":
-                        depth += 1
-                    elif ch in "}]":
-                        depth -= 1
-                    elif ch not in outside_ok:
-                        return None, start + 1, ""
-            if not in_str and depth == 0:
-                return cls._fallback_deep_json_event(first), start + 1, first
             return None, start + 1, ""
+        outside_ok = cls._JSON_OUTSIDE_STR_CHARS
         buf_parts: list[str] = []
         line_states: list[tuple[int, int, bool, int]] = []
+        open_stack: list[str] = []
         depth = 0
         in_str = False
         escape = False
+        started_root = False
+        closed_root = False
+        last_sig_ch = ""
         aborted_invalid = False
         idx = start
         while idx < n:
@@ -433,18 +452,51 @@ class HerdrFleetWorkerExecutor:
                         escape = True
                     elif ch == '"':
                         in_str = False
+                        last_sig_ch = '"'
                 else:
+                    if closed_root:
+                        if ch not in " \t\r\n":
+                            aborted_invalid = True
+                            break
+                        continue
+                    if ch in " \t\r\n":
+                        continue
+                    if open_stack and open_stack[-1] == "}" and last_sig_ch in ("{", ",") and ch not in ('"', "}"):
+                        aborted_invalid = True
+                        break
                     if ch == '"':
                         in_str = True
-                    elif ch in "{[":
+                    elif ch == "{":
+                        open_stack.append("}")
                         depth += 1
+                        started_root = True
+                        last_sig_ch = "{"
+                        if line_min_depth is None or depth < line_min_depth:
+                            line_min_depth = depth
+                    elif ch == "[":
+                        open_stack.append("]")
+                        depth += 1
+                        started_root = True
+                        last_sig_ch = "["
                         if line_min_depth is None or depth < line_min_depth:
                             line_min_depth = depth
                     elif ch in "}]":
+                        if not open_stack or open_stack[-1] != ch:
+                            aborted_invalid = True
+                            break
+                        open_stack.pop()
                         depth -= 1
+                        last_sig_ch = ch
                         if line_min_depth is None or depth < line_min_depth:
                             line_min_depth = depth
-                    elif ch not in outside_ok:
+                        if depth == 0 and started_root:
+                            closed_root = True
+                    elif ch in outside_ok:
+                        if ch == ":" and (not open_stack or open_stack[-1] != "}"):
+                            aborted_invalid = True
+                            break
+                        last_sig_ch = ch
+                    else:
                         aborted_invalid = True
                         break
             if aborted_invalid:
@@ -456,8 +508,9 @@ class HerdrFleetWorkerExecutor:
                 try:
                     return json.loads(joined), idx, joined
                 except RecursionError:
-                    if depth == 0:
-                        return cls._fallback_deep_json_event(joined), idx, joined
+                    ok_iter, parsed_iter = cls._parse_json_iterative(joined, max_keep_depth=5)
+                    if ok_iter and isinstance(parsed_iter, (dict, list)):
+                        return parsed_iter, idx, joined
                     return None, idx, joined
                 except ValueError:
                     return None, idx, joined
@@ -468,7 +521,7 @@ class HerdrFleetWorkerExecutor:
                 if cur_min < suf_min:
                     suf_min = cur_min
                 _prev_idx, prev_d, prev_in_str, _prev_min = line_states[pos - 1]
-                if not prev_in_str and suf_min > prev_d:
+                if not prev_in_str and (suf_min > prev_d or cur_min <= prev_d):
                     unclosable_out.add(cur_idx)
         if aborted_invalid:
             return None, start + 1, ""
@@ -476,8 +529,9 @@ class HerdrFleetWorkerExecutor:
         try:
             return json.loads(joined), idx, joined
         except RecursionError:
-            if not in_str and depth == 0:
-                return cls._fallback_deep_json_event(joined), idx, joined
+            ok_iter, parsed_iter = cls._parse_json_iterative(joined, max_keep_depth=5)
+            if ok_iter and isinstance(parsed_iter, (dict, list)):
+                return parsed_iter, idx, joined
             return None, idx, joined
         except ValueError:
             return None, idx, joined

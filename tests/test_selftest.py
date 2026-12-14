@@ -7997,6 +7997,56 @@ class HerdrAppModProbeTests(unittest.TestCase):
             self.assertTrue(probe_res.ok, msg=probe_res.reason)
             self.assertFalse(Path(probe_res.probe_root).exists())
 
+            # (k) vrd-d279ff1def0b regressions (all 4 P1s):
+            # 1) Closed 3-tick fence + real JSONL 429 + unclosed 4-tick OR `~~~` bare fence must NOT mask the 429.
+            for label, tail_fence in (
+                ("unclosed-4tick", "````\nb\n"),
+                ("unclosed-tilde", "~~~\nb\n"),
+            ):
+                arch_outer = arch_dir / f"exited1-{label}.log"
+                arch_outer.write_text(
+                    "preamble\n"
+                    "```\n"
+                    "a\n"
+                    "```\n"
+                    + stale_429 + "\n"
+                    + tail_fence,
+                    encoding="utf-8",
+                )
+                with (
+                    mock.patch("hflow.v1_driver.wait_single_worker", return_value=("EXITED(1)", {})),
+                    mock.patch.object(arch_exec, "_archive_worker_log", return_value=str(arch_outer)),
+                ):
+                    outer_res = arch_exec.wait_worker(
+                        {k: v for k, v in arch_handle.items() if k != "result"} | {"name": f"w-{label}"},
+                    )
+                self.assertEqual(outer_res["status"], "QUOTA_EXHAUSTED", msg=label)
+
+            # 2) Malformed deep-2000 JSON (missing comma between fields, OR deep array with mismatched `}`)
+            #    must be strictly rejected without hanging, and a following real 429 must still be detected.
+            malformed_missing_comma = (
+                '{"type":"error" "deep":' + deep_nest + ', "message":"HTTP 429 Too Many Requests"}\n'
+            )
+            self.assertIsNone(HerdrFleetWorkerExecutor.detect_headless_success_quota(malformed_missing_comma, ""))
+            malformed_deep_array = ("[" * 2000) + "}" + ("]" * 1999) + "\n" + stale_429 + "\n"
+            t_ma = time.monotonic()
+            self.assertTrue(HerdrFleetWorkerExecutor._detect_audit_quota(malformed_deep_array, ""))
+            self.assertLess(time.monotonic() - t_ma, 0.5)
+
+            # 3) Deep-2000 top-level error with array-valued `message: ["HTTP 429 Too Many Requests"]` MUST match.
+            deep_arr_msg_err = (
+                '{"type":"error","meta":' + deep_nest
+                + ',"message":["request failed","HTTP 429 Too Many Requests"]}\n'
+            )
+            self.assertTrue(HerdrFleetWorkerExecutor._detect_audit_quota(deep_arr_msg_err, ""))
+            self.assertTrue(HerdrFleetWorkerExecutor.detect_headless_success_quota(deep_arr_msg_err, ""))
+
+            # 4) O(N) on 2,000+ repeated `{} {` lines followed by `worker exited` + real 429.
+            pair_brace_stream = ("{} {\n" * 4000) + "worker exited\n" + stale_429 + "\n"
+            t_pb = time.monotonic()
+            self.assertTrue(HerdrFleetWorkerExecutor._detect_audit_quota(pair_brace_stream, ""))
+            self.assertLess(time.monotonic() - t_pb, 0.3)
+
 
 if __name__ == "__main__":
     unittest.main()

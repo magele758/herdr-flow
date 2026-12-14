@@ -279,6 +279,24 @@ def quota_block_skip_mask(
         suf_max_bare_bt[pf] = max(suf_max_bare_bt[pf + 1], flen_i if (fbare and fch == "`") else 0)
         suf_max_bare_td[pf] = max(suf_max_bare_td[pf + 1], flen_i if (fbare and fch == "~") else 0)
 
+    def _has_unspanned_jsonl(lo: int, hi: int, covered_spans: list[tuple[int, int]]) -> bool:
+        """Return True if any line in [lo, hi) outside sorted disjoint covered_spans looks like a raw JSONL event."""
+        sp_idx = 0
+        sp_n = len(covered_spans)
+        i = lo
+        while i < hi:
+            while sp_idx < sp_n and covered_spans[sp_idx][1] < i:
+                sp_idx += 1
+            if sp_idx < sp_n and covered_spans[sp_idx][0] <= i <= covered_spans[sp_idx][1]:
+                i = covered_spans[sp_idx][1] + 1
+                continue
+            if not diff_skip[i]:
+                ls = raw_lines[i].lstrip()
+                if ls.startswith(('{"type":', '{"type" :')):
+                    return True
+            i += 1
+        return False
+
     def _scan_fences(
         start_line: int,
         start_pos: int,
@@ -317,6 +335,7 @@ def quota_block_skip_mask(
                 and ch == o_ch
                 and flen >= o_len
                 and (suf_max_bare_bt[pos_f + 1] if ch == "`" else suf_max_bare_td[pos_f + 1]) >= flen
+                and not _has_unspanned_jsonl(start_line, o_idx, spans)
                 and any(raw_lines[i].strip() and not diff_skip[i] for i in range(start_line, o_idx))
             ):
                 close_match: int | None = None
@@ -337,6 +356,7 @@ def quota_block_skip_mask(
                     and not spans
                     and not headerless_mask[o_idx]
                     and flen > o_len
+                    and not _has_unspanned_jsonl(start_line, o_idx, spans)
                     and any(raw_lines[i].strip() and not diff_skip[i] for i in range(start_line, o_idx))
                 ):
                     longer_close = f_idx
@@ -379,7 +399,14 @@ def quota_block_skip_mask(
             top_clipped_allowed
             and open_fence is not None
             and open_fence[3]
-            and (not spans or open_fence[2] > max_span_len_by_ch.get(open_fence[1], 0))
+            and (
+                not spans
+                or (
+                    open_fence[1] in max_span_len_by_ch
+                    and open_fence[2] > max_span_len_by_ch[open_fence[1]]
+                )
+            )
+            and not _has_unspanned_jsonl(scan_from, open_fence[0], spans)
             and any(raw_lines[i].strip() and not diff_skip[i] for i in range(scan_from, open_fence[0]))
         ):
             # Bare fence left unclosed at EOF with content above -> clipped top closing fence.
