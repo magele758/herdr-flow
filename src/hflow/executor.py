@@ -215,7 +215,6 @@ class HerdrFleetWorkerExecutor:
         max_keep_depth: int = 8,
         max_lines: int | None = None,
         unclosable_out: set[int] | None = None,
-        failed_in_str_entry: set[tuple[int, bool]] | None = None,
     ) -> tuple[Any | None, int, str]:
         """Unified strict RFC 8259 incremental line-by-line JSON parser (zero recursion, amortized O(chars)).
 
@@ -241,9 +240,9 @@ class HerdrFleetWorkerExecutor:
         pending_tok = ""
         buf_parts: list[str] = []
         syntax_error = False
-        first_wrapped_str_open_line: int | None = None
+        collided_str_open_line: int | None = None
+        wrapped_str_closes_since_reset = 0
         first_popped_child_line: int | None = None
-        seen_in_str_entries: list[tuple[int, bool]] = []
         num_re = cls._JSON_NUMBER_RE
         num_span_re = cls._JSON_NUM_SPAN_RE
 
@@ -288,12 +287,6 @@ class HerdrFleetWorkerExecutor:
         while idx < limit:
             if idx > start and block_skip is not None and block_skip[idx]:
                 break
-            if in_str:
-                str_state_key = (idx, str_for_key)
-                if failed_in_str_entry is not None and str_state_key in failed_in_str_entry:
-                    break
-                if first_wrapped_str_open_line is not None and idx > first_wrapped_str_open_line + 1:
-                    seen_in_str_entries.append(str_state_key)
             entered_clean = (not in_str) and (not in_num) and (not pending_tok)
             raw_seg = raw_lines[idx].rstrip("\r\n")
             buf_parts.append(raw_seg)
@@ -327,8 +320,10 @@ class HerdrFleetWorkerExecutor:
                     if closed_at < 0:
                         str_parts.append(seg[s_start:])
                         break
-                    if idx > str_open_line >= start and first_wrapped_str_open_line is None:
-                        first_wrapped_str_open_line = str_open_line
+                    if idx > str_open_line >= start:
+                        wrapped_str_closes_since_reset += 1
+                        if collided_str_open_line is None:
+                            collided_str_open_line = str_open_line
                     str_parts.append(seg[s_start:closed_at + 1])
                     raw_str_tok = "".join(str_parts)
                     str_parts.clear()
@@ -586,6 +581,8 @@ class HerdrFleetWorkerExecutor:
                     if not _attach(sval if len(stack) <= max_keep_depth else None):
                         syntax_error = True
                         break
+                    collided_str_open_line = None
+                    wrapped_str_closes_since_reset = 0
                     continue
                 if ch in ("t", "f", "n"):
                     target, lit_val = (
@@ -631,13 +628,16 @@ class HerdrFleetWorkerExecutor:
                 break
             idx += 1
 
-        if failed_in_str_entry is not None and seen_in_str_entries:
-            failed_in_str_entry.update(seen_in_str_entries)
         recovery_line: int | None = None
         if first_popped_child_line is not None and first_popped_child_line > start:
             recovery_line = first_popped_child_line
-        if first_wrapped_str_open_line is not None and first_wrapped_str_open_line + 1 > start:
-            cand = first_wrapped_str_open_line + 1
+        if (
+            syntax_error
+            and collided_str_open_line is not None
+            and collided_str_open_line + 1 > start
+            and wrapped_str_closes_since_reset <= 4
+        ):
+            cand = collided_str_open_line + 1
             if recovery_line is None or cand < recovery_line:
                 recovery_line = cand
 
@@ -675,7 +675,6 @@ class HerdrFleetWorkerExecutor:
         *,
         allow_multiline: bool = True,
         unclosable_out: set[int] | None = None,
-        failed_in_str_entry: set[tuple[int, bool]] | None = None,
     ) -> tuple[Any | None, int, str]:
         """Consume a single-line or arbitrarily wrapped JSON object/array starting at `raw_lines[start]`.
 
@@ -708,12 +707,7 @@ class HerdrFleetWorkerExecutor:
         if not allow_multiline:
             return None, start + 1, ""
         return cls._parse_json_lines_iterative(
-            raw_lines,
-            start,
-            block_skip,
-            max_keep_depth=8,
-            unclosable_out=unclosable_out,
-            failed_in_str_entry=failed_in_str_entry,
+            raw_lines, start, block_skip, max_keep_depth=8, unclosable_out=unclosable_out,
         )
 
     @classmethod
@@ -746,7 +740,7 @@ class HerdrFleetWorkerExecutor:
         entries: list[tuple[str, str, str]] = []
         idx = 0
         unclosable_multiline: set[int] = set()
-        failed_in_str_entry: set[tuple[int, bool]] = set()
+        checked_next_jsonl: set[int] = set()
 
         next_nonempty = [n] * n
         nxt_ne = n
@@ -802,7 +796,6 @@ class HerdrFleetWorkerExecutor:
                 open_braces = 0
                 close_braces = 0
                 has_explicit_non_err = False
-                nxt_ptr = first_idx
                 for k in range(first_idx, n):
                     if block_skip[k]:
                         break
@@ -829,13 +822,31 @@ class HerdrFleetWorkerExecutor:
                         unbalanced_close = close_braces > open_braces
                         has_next_jsonl = False
                         if ends_nested_str_obj and not unbalanced_close:
-                            if nxt_ptr <= k:
-                                nxt_ptr = k + 1
-                                while nxt_ptr < n and not raw_lines[nxt_ptr].strip():
-                                    nxt_ptr += 1
-                            if nxt_ptr < n:
-                                nxt_s = raw_lines[nxt_ptr].strip()
-                                has_next_jsonl = nxt_s.startswith(('{"type":', '{"type" :'))
+                            nxt_i = next_nonempty[k]
+                            if nxt_i < n and not block_skip[nxt_i]:
+                                nxt_ls = raw_lines[nxt_i].lstrip()
+                                if nxt_ls.startswith("{"):
+                                    nxt_rest = nxt_ls[1:].lstrip()
+                                    if nxt_rest:
+                                        if nxt_rest.startswith('"type"') and nxt_rest[6:].lstrip().startswith(":"):
+                                            has_next_jsonl = True
+                                    else:
+                                        nxt2 = next_nonempty[nxt_i]
+                                        if nxt2 < n and not block_skip[nxt2]:
+                                            ls2 = raw_lines[nxt2].lstrip()
+                                            if ls2.startswith('"type"') and ls2[6:].lstrip().startswith(":"):
+                                                has_next_jsonl = True
+                                    if not has_next_jsonl and _is_json_obj_start(nxt_i) and nxt_i not in checked_next_jsonl:
+                                        checked_next_jsonl.add(nxt_i)
+                                        nxt_parsed, _, _ = cls._consume_json_object_lines(
+                                            raw_lines,
+                                            nxt_i,
+                                            block_skip,
+                                            allow_multiline=(nxt_i not in unclosable_multiline),
+                                            unclosable_out=unclosable_multiline,
+                                        )
+                                        if isinstance(nxt_parsed, dict) and isinstance(nxt_parsed.get("type"), str):
+                                            has_next_jsonl = True
                         if has_explicit_non_err or (ends_nested_str_obj and (unbalanced_close or has_next_jsonl)):
                             entries.append(("jsonl_non_error", "".join(head_parts), ""))
                             idx = k + 1
@@ -859,7 +870,6 @@ class HerdrFleetWorkerExecutor:
                     block_skip,
                     allow_multiline=(idx not in unclosable_multiline),
                     unclosable_out=unclosable_multiline,
-                    failed_in_str_entry=failed_in_str_entry,
                 )
                 if sub_parsed is not None:
                     events = sub_parsed if isinstance(sub_parsed, list) else [sub_parsed]

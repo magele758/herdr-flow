@@ -899,6 +899,8 @@ def run_shadow_probe(
         stderr = ""
         returncode: int | None = None
         reason = ""
+        probe_error_reason = ""
+        probe_error_detail = ""
         try:
             proc = runner(
                 wrapped,
@@ -919,12 +921,18 @@ def run_shadow_probe(
             stdout = _stream_text(getattr(exc, "stdout", ""))
             stderr = _stream_text(getattr(exc, "stderr", ""))
             reason = "timeout"
+            probe_error_reason = reason
+            probe_error_detail = str(exc)
             returncode = None
         except OSError as exc:
             reason = f"os_error:{exc.__class__.__name__}"
+            probe_error_reason = reason
+            probe_error_detail = f"{exc.__class__.__name__}: {exc}"
             returncode = None
         except (UnicodeError, ValueError) as exc:
             reason = f"probe_error:{exc.__class__.__name__}"
+            probe_error_reason = reason
+            probe_error_detail = f"{exc.__class__.__name__}: {exc}"
             returncode = None
 
         assistant_text = ""
@@ -976,6 +984,10 @@ def run_shadow_probe(
         }
         if profile:
             details["sandbox_profile"] = profile
+        if probe_error_reason:
+            details["probe_error_reason"] = probe_error_reason
+        if probe_error_detail:
+            details["error"] = probe_error_detail
     finally:
         try:
             shutil.rmtree(probe_root, ignore_errors=True)

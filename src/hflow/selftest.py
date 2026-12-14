@@ -3492,6 +3492,9 @@ def _run_live_smoke(
         sandbox_exec_used = False
         probe_reason = ""
         host_change_reason = ""
+        class _ShadowProbeRuntimeError(ValueError):
+            """Internal wrapper preserving original exception text from run_shadow_probe."""
+
         try:
             if mode == "shadow":
                 use_sandbox_exec = not custom_run_cmd
@@ -3508,11 +3511,15 @@ def _run_live_smoke(
                 host_untouched = bool(probe.host_untouched)
                 sandbox_exec_used = bool(probe.sandbox_exec_used)
                 probe_reason = str(probe.reason or "")
+                raw_probe_err_reason = str(probe.details.get("probe_error_reason") or probe_reason)
                 if probe_reason in {"host_cli_home_mutated", "host_cli_home_truncated"}:
                     host_untouched = False
                     host_change_reason = probe_reason
-                if probe.reason == "timeout":
+                if probe.reason == "timeout" or raw_probe_err_reason == "timeout":
                     raise subprocess.TimeoutExpired(cmd=cmd, timeout=30)
+                if raw_probe_err_reason.startswith(("os_error:", "probe_error:")):
+                    err_detail = str(probe.details.get("error") or raw_probe_err_reason)
+                    raise _ShadowProbeRuntimeError(err_detail)
                 proc = subprocess.CompletedProcess(
                     args=list(probe.details.get("cmd") or cmd),
                     returncode=int(probe.returncode) if probe.returncode is not None else 1,
@@ -3608,19 +3615,20 @@ def _run_live_smoke(
             )
         except (OSError, UnicodeError, ValueError) as exc:
             dur = int((time.monotonic() - started) * 1000)
+            err_label = str(exc) if isinstance(exc, _ShadowProbeRuntimeError) else f"{exc.__class__.__name__}: {exc}"
             if not host_untouched or probe_reason in {"host_cli_home_mutated", "host_cli_home_truncated"}:
                 host_dom = probe_reason if probe_reason in {"host_cli_home_mutated", "host_cli_home_truncated"} else "host_cli_home_mutated"
                 if write_ledger is not None:
                     rm.record_runtime_failure(
                         effective_runner_id,
-                        f"live smoke error ({host_dom}): {exc}",
+                        f"live smoke error ({host_dom}): {err_label}",
                         binary=smoke_binary,
                         model_id=smoke_model,
                         policy=smoke_policy or None,
                     )
                     record_incident(
                         write_ledger,
-                        text=f"Live smoke for {effective_runner_id} failed and violated host isolation ({host_dom}): {exc}",
+                        text=f"Live smoke for {effective_runner_id} failed and violated host isolation ({host_dom}): {err_label}",
                         runner_id=effective_runner_id,
                         binary=smoke_binary,
                         model_id=smoke_model,
@@ -3634,7 +3642,7 @@ def _run_live_smoke(
                         status="FAIL",
                         duration_ms=dur,
                         summary=f"Live smoke for {runner_id} failed and violated host isolation ({host_dom})",
-                        detail=str(exc),
+                        detail=err_label,
                         failure_domain=host_dom,
                     ),
                     sandbox_mode=mode,
@@ -3644,14 +3652,14 @@ def _run_live_smoke(
             if write_ledger is not None:
                 rm.record_runtime_failure(
                     effective_runner_id,
-                    f"live smoke error ({exc.__class__.__name__}): {exc}",
+                    f"live smoke error ({err_label})",
                     binary=smoke_binary,
                     model_id=smoke_model,
                     policy=smoke_policy or None,
                 )
                 record_incident(
                     write_ledger,
-                    text=f"Live smoke for {effective_runner_id} failed ({exc.__class__.__name__}: {exc})",
+                    text=f"Live smoke for {effective_runner_id} failed ({err_label})",
                     runner_id=effective_runner_id,
                     binary=smoke_binary,
                     model_id=smoke_model,
@@ -3664,8 +3672,8 @@ def _run_live_smoke(
                     tier="l2",
                     status="FAIL",
                     duration_ms=dur,
-                    summary=f"Live smoke for {runner_id} failed ({exc.__class__.__name__}: {exc})",
-                    detail=str(exc),
+                    summary=f"Live smoke for {runner_id} failed ({err_label})",
+                    detail=err_label,
                     failure_domain="cli_compat",
                 ),
                 sandbox_mode=mode,

@@ -8814,6 +8814,75 @@ class HerdrAppModProbeTests(unittest.TestCase):
                     for i in incs_after_exc
                 ), incs_after_exc)
 
+            # (u) vrd-eb7ce28ccee3 regressions (all 4 P1s):
+            # 1) Truncated record followed by a complete multi-line 429 error object whose own
+            #    message wraps across lines must NOT be aborted by cross-call string caching.
+            multiline_429_after_trunc = (
+                '{"type":"item.completed","item":{"type":"command_execution","aggregated_output":"partial...\n'
+                '{\n'
+                '  "type": "error",\n'
+                '  "message": "HTTP 429\n'
+                'Too Many Requests"\n'
+                '}\n'
+            )
+            self.assertTrue(HerdrFleetWorkerExecutor.detect_headless_success_quota(multiline_429_after_trunc, ""))
+            self.assertTrue(HerdrFleetWorkerExecutor._detect_audit_quota(multiline_429_after_trunc, ""))
+            # Also verify chained_unterm with trailing syntax error stays O(N).
+            chained_unterm_err = '["x\n' + ('[",",["x\n' * 1000) + '"bad\n'
+            t2 = time.monotonic()
+            self.assertIsNone(HerdrFleetWorkerExecutor.detect_headless_success_quota(chained_unterm_err, ""))
+            self.assertLess(time.monotonic() - t2, 1.0)
+
+            # 2) Outer truncated command_execution missing closing `}` at EOF (after an earlier
+            #    valid wrapped string) must NOT rewind and expose inner `insufficient_quota`.
+            eof_trunc_cmd_exec = (
+                '{"type":"item.completed","item":{"id":"1","cmd":"echo hello\n'
+                'world","type":"command_execution","aggregated_output":"line1\n'
+                'insufficient_quota\n'
+                'line2"}}\n'[:-2]  # drop final `}` so outer JSON is unclosed at EOF
+            )
+            self.assertIsNone(HerdrFleetWorkerExecutor.detect_headless_success_quota("", eof_trunc_cmd_exec))
+            self.assertIsNone(HerdrFleetWorkerExecutor._detect_audit_quota(eof_trunc_cmd_exec, ""))
+            self.assertIsNone(HerdrFleetWorkerExecutor._detect_quota_in_stream(eof_trunc_cmd_exec))
+
+            # 3) Top-clipped fragment followed by a valid multi-line `turn.started` JSON starting
+            #    with bare `{` must still suppress inner `insufficient_quota` in the top-clipped tail.
+            top_clipped_bare_brace_next = (
+                'sample output\n'
+                'insufficient_quota\n'
+                '"}}\n'
+                '{\n'
+                '  "type": "turn.started"\n'
+                '}\n'
+            )
+            self.assertIsNone(HerdrFleetWorkerExecutor._detect_audit_quota(top_clipped_bare_brace_next, ""))
+            self.assertIsNone(HerdrFleetWorkerExecutor.detect_headless_success_quota(top_clipped_bare_brace_next, ""))
+
+            # 4) Default `shadow` mode live-smoke preserves `UnicodeDecodeError` / `OSError`
+            #    classification (`failure_domain="cli_compat"`, `category="cli_flag_drift"`,
+            #    original exception preserved in detail & incident excerpt) matching `host` mode.
+            inc_ledger_shadow = _IncLedger(Path(td) / "inc-shadow.db", Path(td) / "inc-shadow-runs")
+            with mock.patch.object(Path, "home", return_value=probe_fake_home):
+                r_sh_exc = sf_mod._run_live_smoke(
+                    smoke_cli_metas,
+                    smoke_runner="codex",
+                    ledger=inc_ledger_shadow,
+                    record_incidents_flag=True,
+                    run_cmd=lambda *_a, **_k: (_ for _ in ()).throw(UnicodeDecodeError("utf-8", b"\xff", 0, 1, "bad")),
+                    sandbox_mode="shadow",
+                    custom_run_cmd=True,
+                )
+            self.assertEqual(r_sh_exc.status, "FAIL")
+            self.assertEqual(r_sh_exc.failure_domain, "cli_compat")
+            self.assertIn("UnicodeDecodeError", r_sh_exc.summary + " " + r_sh_exc.detail)
+            sh_incs = inc_ledger_shadow.list_incidents(status=None)
+            self.assertTrue(any(
+                i.get("category") == "cli_flag_drift"
+                and i.get("failure_domain") == "cli_compat"
+                and "UnicodeDecodeError" in str(i.get("excerpt_redacted", ""))
+                for i in sh_incs
+            ), sh_incs)
+
 
 if __name__ == "__main__":
     unittest.main()
