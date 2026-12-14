@@ -7177,6 +7177,104 @@ class HerdrAppModProbeTests(unittest.TestCase):
             self.assertEqual(fail_res.get("status"), "FAILED")
             self.assertIsNone(FormationOrchestrator._quota_failure_reason(fail_res))
 
+            # (c) vrd-ff3c9363b082 regressions (all 5 P1s):
+            # 1) Long 19-row 80-col wrapped command_execution JSONL in tmux live_tail & pane fallback -> NEVER QUOTA_EXHAUSTED.
+            long_cmd_exec = json.dumps({
+                "type": "item.completed",
+                "item": {
+                    "id": "item_long",
+                    "type": "command_execution",
+                    "command": "nl -ba src/hflow/resources.py",
+                    "aggregated_output": ("x" * 900) + "\nYou've hit your usage limit\nquota_exhausted\n" + ("y" * 400),
+                    "exit_code": 0,
+                    "status": "completed",
+                },
+            })
+            wrapped_19 = "\n".join(long_cmd_exec[i:i + 80] for i in range(0, len(long_cmd_exec), 80))
+            self.assertGreaterEqual(len(wrapped_19.splitlines()), 18)
+            self.assertIsNone(HerdrFleetWorkerExecutor._detect_screen_quota(wrapped_19))
+            self.assertIsNone(HerdrFleetWorkerExecutor._detect_audit_quota(wrapped_19, ""))
+            fake_long = _FakeRemoteTmux(
+                [{"ok": False, "status": "running"}, {"ok": False, "status": "running"}, {"ok": True, "status": "ready"}],
+                wrapped_19,
+                "",
+            )
+            exec_inst.remote_tmux = fake_long
+            with mock.patch("hflow.executor._wait_or_sleep", return_value=False), mock.patch(
+                "time.monotonic", side_effect=[0.0, 2.0, 2.0, 4.0, 4.0, 6.0, 6.0],
+            ):
+                long_ro = exec_inst._wait_remote(dict(base_handle), timeout=30)
+            self.assertEqual(long_ro.get("status"), "READY")
+            self.assertFalse(fake_long.killed)
+
+            # 2) Huge >266 KB single-line command_execution JSONL with delayed trailing newline in `_communicate_headless`:
+            #    must NOT SIGKILL or misclassify as QUOTA_EXHAUSTED.
+            huge_cmd_exec = json.dumps({
+                "type": "item.completed",
+                "item": {
+                    "id": "item_huge",
+                    "type": "command_execution",
+                    "command": "cat huge_file",
+                    "aggregated_output": ("a" * 270000) + "\nYou've hit your usage limit\nquota_exhausted",
+                    "exit_code": 0,
+                    "status": "completed",
+                },
+            })
+            huge_file = root / "huge_event.jsonl"
+            huge_file.write_text(huge_cmd_exec, encoding="utf-8")
+            huge_script = (
+                "import sys, time\n"
+                f"data = open({str(huge_file)!r}, 'r', encoding='utf-8').read()\n"
+                "sys.stdout.write(data)\n"
+                "sys.stdout.flush()\n"
+                "time.sleep(1.3)\n"
+                "sys.stdout.write('\\n')\n"
+                "sys.stdout.flush()\n"
+            )
+            huge_proc = _sp.Popen(
+                [_sys.executable, "-c", huge_script],
+                stdout=_sp.PIPE,
+                stderr=_sp.PIPE,
+                start_new_session=True,
+            )
+            _hout, _herr, h_to, h_stall = HerdrFleetWorkerExecutor._communicate_headless(huge_proc, timeout=15)
+            self.assertFalse(h_to)
+            self.assertIsNone(h_stall)
+            self.assertEqual(huge_proc.returncode, 0)
+
+            # 3) Same command_execution JSONL moved to stderr -> still ignored by _detect_audit_quota,
+            #    detect_headless_success_quota, and _audit_error_excerpt.
+            self.assertIsNone(HerdrFleetWorkerExecutor._detect_audit_quota("", cmd_exec_line + "\n"))
+            self.assertIsNone(HerdrFleetWorkerExecutor.detect_headless_success_quota("", cmd_exec_line + "\n"))
+            self.assertEqual(
+                HerdrFleetWorkerExecutor._audit_error_excerpt("", cmd_exec_line + "\n", 1),
+                "Auditor exited 1",
+            )
+
+            # 4) Assistant JSONL containing `Esc to cancel` MUST NOT suppress a real JSONL `error` quota event!
+            assistant_esc = json.dumps({
+                "type": "item.completed",
+                "item": {"type": "agent_message", "text": "Tip: press Esc to cancel anytime."},
+            })
+            real_err = json.dumps({"type": "error", "message": "You've hit your usage limit"})
+            combo_screen = assistant_esc + "\n" + real_err + "\n"
+            self.assertTrue(HerdrFleetWorkerExecutor._detect_screen_quota(combo_screen))
+
+            # 5) Plaintext Markdown fenced code blocks (>30 lines from fence open) and unified diff context lines
+            #    (with leading single space) must retain baseline protection in `_detect_screen_quota`.
+            fenced_md = "\n".join(
+                ["```python"]
+                + [f"line_{i} = {i}" for i in range(35)]
+                + ["You've hit your usage limit", "```"]
+            )
+            self.assertIsNone(HerdrFleetWorkerExecutor._detect_screen_quota(fenced_md))
+            unified_diff = "\n".join([
+                "- old_line = 1",
+                "+ new_line = 2",
+                " You've hit your usage limit",
+            ])
+            self.assertIsNone(HerdrFleetWorkerExecutor._detect_screen_quota(unified_diff))
+
 
 if __name__ == "__main__":
     unittest.main()

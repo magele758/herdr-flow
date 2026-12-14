@@ -1132,7 +1132,7 @@ class RemoteTmuxExecutor:
 
     def tail(self, host: str, session_name: str, lines: int = 40) -> str:
         count = max(1, int(lines))
-        remote = f"tmux capture-pane -pt {shlex.quote(session_name)} -S -{count}"
+        remote = f"tmux capture-pane -pJt {shlex.quote(session_name)} -S -{count}"
         try:
             proc = self._run(_ssh_argv(host, remote), timeout=12)
         except (OSError, subprocess.SubprocessError, TimeoutError, Exception):
