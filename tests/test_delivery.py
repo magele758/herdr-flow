@@ -7,6 +7,7 @@ import os
 from pathlib import Path
 import subprocess
 import tempfile
+import threading
 from types import SimpleNamespace
 import unittest
 from unittest import mock
@@ -200,6 +201,30 @@ class SelectJudgeRunnersTests(unittest.TestCase):
                 picked = delivery.select_judge_runners(primary_runner="claude", judge_slot="high", dual=False)
                 self.assertEqual(len(picked), 1)
                 self.assertEqual(picked[0], "agy")
+
+    def test_candidates_include_all_preference_groups_in_order(self) -> None:
+        picked = delivery.select_judge_candidates(
+            primary_runner="claude",
+            judge_slot="codex",
+            available=["claude", "cursor-high", "agy", "codex", "agy", ""],
+        )
+        self.assertEqual(picked, ["codex", "agy", "cursor-high", "claude"])
+
+    def test_candidates_append_only_enabled_audit_backups(self) -> None:
+        stack = mock.Mock()
+        stack.rules.return_value = {
+            name: SimpleNamespace(cli=name)
+            for name in ("codex", "claude", "agy", "grok")
+        }
+        stack.executors.return_value = {"agy": {"enabled": False}}
+        stack.tiers.return_value = {
+            "high": ("codex", "claude"),
+            "audit": ("claude", "agy", "grok"),
+        }
+        with mock.patch.object(delivery.model_stack, "ModelStack", return_value=stack):
+            self.assertEqual(delivery.select_judge_candidates(), ["codex", "claude", "grok"])
+            self.assertEqual(delivery.select_judge_candidates(available=["codex"]), ["codex"])
+            self.assertEqual(delivery.select_judge_candidates(available=[]), [])
 
 
 class ParseDeliveryVerdictJsonTests(unittest.TestCase):
@@ -477,7 +502,7 @@ class RunReleaseJudgeTests(unittest.TestCase):
                 available_runners=["codex", "claude", "agy"],
                 invoke_judge_fn=fake_dual_judge,
             )
-            self.assertEqual(seen_dual, ["claude", "agy"])
+            self.assertCountEqual(seen_dual, ["claude", "agy"])
             self.assertEqual(verdict_dual.decision, "ship")
             self.assertEqual(len(verdict_dual.raw_verdicts), 2)
 
@@ -511,7 +536,7 @@ class RunReleaseJudgeTests(unittest.TestCase):
 
             def judge_split(runner, prompt, work_dir):
                 called.append(runner)
-                if len(called) == 1:
+                if runner == "claude":
                     return _ship_json(confidence=0.95)
                 return _ship_json(decision="ask_human", confidence=0.6, rationale="Needs review")
 
@@ -526,7 +551,7 @@ class RunReleaseJudgeTests(unittest.TestCase):
                 available_runners=["codex", "claude", "agy"],
                 invoke_judge_fn=judge_split,
             )
-            self.assertEqual(called, ["claude", "agy"])
+            self.assertCountEqual(called, ["claude", "agy"])
             self.assertEqual(v_strict.decision, "ask_human")
             self.assertIn("judge_split", v_strict.escalation_reasons)
 
@@ -535,7 +560,7 @@ class RunReleaseJudgeTests(unittest.TestCase):
             fake_proc.__enter__.return_value = fake_proc
             fake_proc.pid = 999999
             fake_proc.communicate.side_effect = [
-                subprocess.TimeoutExpired(cmd=["claude"], timeout=180),
+                subprocess.TimeoutExpired(cmd=["claude"], timeout=300),
                 ("", ""),
             ]
             with mock.patch("hflow.delivery.subprocess.Popen", return_value=fake_proc), mock.patch("hflow.delivery.os.killpg"):
@@ -553,6 +578,215 @@ class RunReleaseJudgeTests(unittest.TestCase):
             self.assertEqual(v_to.decision, "ask_human")
             self.assertIn("judge_invocation_error", v_to.escalation_reasons)
             self.assertIn("timed out", v_to.rationale)
+            self.assertEqual(fake_proc.communicate.call_args_list[0], mock.call(timeout=300))
+
+
+class HeadlessJudgeInvocationTests(unittest.TestCase):
+    def test_invalid_model_retries_with_native_default_for_each_model_flag(self) -> None:
+        for flag, error in (
+            (["--model", "legacy"], "invalid model selection (--model legacy): model legacy is not recognized as a known model"),
+            (["--model=legacy"], "Unknown model: legacy"),
+            (["-m", "legacy"], "Unrecognized model: legacy"),
+            (["-m=legacy"], "Error: invalid model legacy"),
+        ):
+            with self.subTest(flag=flag):
+                first = mock.MagicMock(returncode=1)
+                first.__enter__.return_value = first
+                first.communicate.return_value = ("", error)
+                second = mock.MagicMock(returncode=0)
+                second.__enter__.return_value = second
+                second.communicate.return_value = (_ship_json(), "")
+                cmd = ["agy", *flag, "--print", "judge this change"]
+                with (
+                    mock.patch.object(delivery.resources, "ResourceManager") as manager,
+                    mock.patch.object(delivery.subprocess, "Popen", side_effect=[first, second]) as popen,
+                ):
+                    manager.return_value.build_headless_cmd.return_value = cmd
+                    ok, output = delivery._invoke_headless_cli("agy", "judge this change", "/repo")
+                self.assertTrue(ok)
+                self.assertEqual(output, _ship_json())
+                self.assertEqual(
+                    [call.args[0] for call in popen.call_args_list],
+                    [cmd, ["agy", "--print", "judge this change"]],
+                )
+                first.communicate.assert_called_once_with(timeout=300)
+
+    def test_retry_is_bounded_and_requires_a_failed_model_selection_with_a_flag(self) -> None:
+        for flags, code, error, count in (
+            (["--model", "legacy"], 1, "Unknown model: legacy", 2),
+            ([], 1, "Unknown model: legacy", 1),
+            (["--model", "legacy"], 1, "Authentication required", 1),
+            (["--model", "legacy"], 0, "Unknown model: legacy", 1),
+        ):
+            with self.subTest(flags=flags, code=code, error=error):
+                child = mock.MagicMock(returncode=code)
+                child.__enter__.return_value = child
+                child.communicate.return_value = (_ship_json() if code == 0 else "", error)
+                with (
+                    mock.patch.object(delivery.resources, "ResourceManager") as manager,
+                    mock.patch.object(delivery.subprocess, "Popen", return_value=child) as popen,
+                ):
+                    manager.return_value.build_headless_cmd.return_value = ["agy", *flags, "--print", "review"]
+                    ok, output = delivery._invoke_headless_cli("agy", "review", "/repo")
+                self.assertEqual(popen.call_count, count)
+                self.assertEqual(ok, code == 0)
+                self.assertIn(error if code else '"decision": "ship"', output)
+
+
+class ReleaseJudgeFailoverTests(unittest.TestCase):
+    def run_judge(self, *, available=None, invoke=None, strict=False) -> DeliveryVerdict:
+        repo = Path("/repo")
+        return delivery.run_release_judge(
+            spec=_make_spec(repo),
+            policy={"autonomy": "strict" if strict else "judge", "judge_timeout_secs": 53},
+            repo_path=str(repo),
+            work_dir=str(repo),
+            subject_sha="test-sha",
+            gates={},
+            primary_runner="codex",
+            available_runners=["claude", "agy", "grok", "codex"] if available is None else available,
+            invoke_judge_fn=invoke,
+            run_cmd=lambda *a, **kw: SimpleNamespace(returncode=0, stdout="", stderr=""),
+        )
+
+    def test_single_fails_over_after_headless_timeout_or_cli_error(self) -> None:
+        for error in (
+            "timed out", "Authentication required", "quota exceeded", "Invalid model selection",
+        ):
+            with self.subTest(error=error):
+                first = mock.MagicMock(returncode=1, pid=999999)
+                first.__enter__.return_value = first
+                stdout = _ship_json() if error == "Authentication required" else ""
+                first.communicate.return_value = (stdout, error)
+                if error == "timed out":
+                    first.communicate.side_effect = [subprocess.TimeoutExpired(["claude"], 53), ("", "")]
+                second = mock.MagicMock(returncode=0)
+                second.__enter__.return_value = second
+                second.communicate.return_value = (_ship_json(), "")
+                with (
+                    mock.patch.object(delivery.resources, "ResourceManager") as manager,
+                    mock.patch.object(delivery.subprocess, "Popen", side_effect=[first, second]) as popen,
+                    mock.patch.object(delivery.os, "killpg") as killpg,
+                ):
+                    manager.return_value.build_headless_cmd.side_effect = lambda runner, *_a, **_kw: [runner]
+                    verdict = self.run_judge()
+                self.assertEqual(verdict.decision, "ship")
+                self.assertEqual(verdict.judge_runner, "agy")
+                self.assertNotIn("judge_invocation_error", verdict.escalation_reasons)
+                self.assertIn("claude", verdict.rationale)
+                self.assertIn(error, verdict.rationale)
+                self.assertEqual([call.args[0] for call in popen.call_args_list], [["claude"], ["agy"]])
+                self.assertEqual(first.communicate.call_args_list[0], mock.call(timeout=53))
+                second.communicate.assert_called_once_with(timeout=53)
+                self.assertEqual(killpg.call_count, int(error == "timed out"))
+
+    def test_single_fails_over_after_exception_and_empty_output(self) -> None:
+        invoke = mock.Mock(side_effect=[RuntimeError("runner crashed"), "", json.loads(_ship_json())])
+        verdict = self.run_judge(invoke=invoke)
+        self.assertEqual([call.args[0] for call in invoke.call_args_list], ["claude", "agy", "grok"])
+        self.assertEqual(verdict.decision, "ship")
+        self.assertEqual(verdict.judge_runner, "grok")
+        for detail in ("claude", "runner crashed", "agy"):
+            self.assertIn(detail, verdict.rationale)
+
+    def test_single_fails_over_after_invalid_model_retry_fails(self) -> None:
+        invalid = mock.MagicMock(returncode=1)
+        invalid.__enter__.return_value = invalid
+        invalid.communicate.return_value = ("", "Invalid model selection")
+        backup = mock.MagicMock(returncode=0)
+        backup.__enter__.return_value = backup
+        backup.communicate.return_value = (_ship_json(), "")
+        with (
+            mock.patch.object(delivery.resources, "ResourceManager") as manager,
+            mock.patch.object(delivery.subprocess, "Popen", side_effect=[invalid, invalid, backup]) as popen,
+        ):
+            manager.return_value.build_headless_cmd.side_effect = lambda runner, *_a, **_kw: [runner, "--model", "legacy"]
+            verdict = self.run_judge(available=["agy", "claude"])
+        self.assertEqual(verdict.decision, "ship")
+        self.assertEqual(verdict.judge_runner, "claude")
+        self.assertEqual(
+            [call.args[0] for call in popen.call_args_list],
+            [["agy", "--model", "legacy"], ["agy"], ["claude", "--model", "legacy"]],
+        )
+
+    def test_single_escalates_after_three_attempts(self) -> None:
+        invoke = mock.Mock(side_effect=[RuntimeError("runner crashed"), "no verdict", ""])
+        verdict = self.run_judge(invoke=invoke)
+        self.assertEqual([call.args[0] for call in invoke.call_args_list], ["claude", "agy", "grok"])
+        self.assertEqual(verdict.decision, "ask_human")
+        self.assertIn("judge_invocation_error", verdict.escalation_reasons)
+        self.assertIsNotNone(verdict.human_question)
+        for runner in ("claude", "agy", "grok"):
+            self.assertIn(runner, verdict.rationale)
+
+    def test_single_never_fails_over_after_a_genuine_verdict(self) -> None:
+        for decision in ("fix", "ask_human", "abort", "ship"):
+            with self.subTest(decision=decision):
+                verdict_json = _ship_json(
+                    decision=decision,
+                    rationale="Authentication required for deployment",
+                    fix_instructions=["Check release credentials"],
+                    escalation_reasons=["invalid_judge_output"] if decision == "ask_human" else [],
+                )
+                invoke = mock.Mock(return_value=verdict_json)
+                verdict = self.run_judge(invoke=invoke)
+                self.assertEqual(verdict.decision, decision)
+                invoke.assert_called_once()
+                self.assertEqual(invoke.call_args.args[0], "claude")
+
+    def test_dual_judges_run_concurrently_and_fail_over_to_a_distinct_family(self) -> None:
+        for failed, backup, ordered_runners, ordered_families in (
+            ("claude", "cursor-high", ["cursor-high", "agy"], ["claude", "gemini"]),
+            ("agy", "grok", ["claude", "grok"], ["claude", "grok"]),
+        ):
+            with self.subTest(failed=failed):
+                both_running = threading.Barrier(2, timeout=5)
+
+                def judge(runner, prompt, work_dir):
+                    if runner in ("agy", "claude"):
+                        both_running.wait()
+                    if runner == failed:
+                        raise RuntimeError("runner unavailable")
+                    return DeliveryVerdict(decision="ship", confidence=0.95)
+
+                invoke = mock.Mock(side_effect=judge)
+                verdict = self.run_judge(
+                    available=["claude", "cursor-high", "agy", "codex", "grok"],
+                    invoke=invoke,
+                    strict=True,
+                )
+                runners = [call.args[0] for call in invoke.call_args_list]
+                self.assertCountEqual(runners[:2], ["claude", "agy"])
+                self.assertEqual(runners[2:], [backup])
+                self.assertEqual(verdict.decision, "ship")
+                self.assertEqual([v["judge_runner"] for v in verdict.raw_verdicts], ordered_runners)
+                self.assertEqual([v["judge_family"] for v in verdict.raw_verdicts], ordered_families)
+                self.assertIn("runner unavailable", verdict.rationale)
+
+    def test_dual_escalates_after_two_backup_failures_without_using_a_single_ship(self) -> None:
+        def judge(runner, prompt, work_dir):
+            return _ship_json() if runner == "claude" else ""
+
+        invoke = mock.Mock(side_effect=judge)
+        verdict = self.run_judge(
+            available=["claude", "agy", "grok", "cursor-high", "codex"],
+            invoke=invoke,
+            strict=True,
+        )
+        runners = [call.args[0] for call in invoke.call_args_list]
+        self.assertCountEqual(runners[:2], ["claude", "agy"])
+        self.assertEqual(len(runners[2:]), 2)
+        self.assertEqual(len(set(runners)), len(runners))
+        self.assertEqual(verdict.decision, "ask_human")
+        self.assertIn("judge_invocation_error", verdict.escalation_reasons)
+        self.assertIsNotNone(verdict.human_question)
+
+    def test_dual_escalates_when_only_one_runner_is_available(self) -> None:
+        invoke = mock.Mock(return_value=_ship_json())
+        verdict = self.run_judge(available=["claude"], invoke=invoke, strict=True)
+        invoke.assert_called_once()
+        self.assertEqual(verdict.decision, "ask_human")
+        self.assertIn("judge_invocation_error", verdict.escalation_reasons)
 
 
 class FormattingAndInboxTests(unittest.TestCase):
@@ -675,6 +909,127 @@ class FormattingAndInboxTests(unittest.TestCase):
 
 
 class DeliveryEngineTests(unittest.TestCase):
+    def test_judge_timeout_uses_config_env_rule_pack_and_explicit_spec_precedence(self) -> None:
+        cases = (
+            ("default", None, "", None, None, 300),
+            ("config", 180, "", None, None, 180),
+            ("environment", 180, "510", None, None, 510),
+            ("pack inherits config", 420, "", {}, None, 420),
+            ("pack overrides config and environment", 420, "510", {"judge_timeout_secs": 620}, None, 620),
+            ("spec overrides pack", 420, "510", {"judge_timeout_secs": 620}, 300, 300),
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            home = Path(tmp) / "home"
+            repo = Path(tmp) / "repo"
+            _init_git_repo(repo)
+            identity = delivery.repo_rules.RepoIdentity(str(repo), str(repo))
+            for label, config_timeout, env_timeout, pack, spec_timeout, expected in cases:
+                with self.subTest(label=label):
+                    matched = []
+                    if pack is not None:
+                        pack_policy = DeliveryPolicy.from_dict({"autonomy": "judge", **pack})
+                        matched.append(delivery.repo_rules.RulePack("repo", "Repo rules", delivery=pack_policy.to_dict()))
+                    spec_policy = {"autonomy": "judge", "target": "local_commit"}
+                    if spec_timeout is not None:
+                        spec_policy["judge_timeout_secs"] = spec_timeout
+                    spec = _make_spec(repo, delivery=DeliveryPolicy.from_dict(spec_policy))
+                    config = {} if config_timeout is None else {"delivery": {"judge_timeout_secs": config_timeout}}
+                    ledger = mock.Mock(spec=Ledger)
+                    with (
+                        mock.patch.dict(os.environ, {
+                            "HFLOW_HOME": str(home),
+                            "HFLOW_DELIVERY_JUDGE_TIMEOUT_SECS": env_timeout,
+                        }),
+                        mock.patch.object(delivery.repo_rules, "match_rule_packs", return_value=(identity, matched)),
+                        mock.patch.object(delivery, "_invoke_headless_cli", return_value=(
+                            True, _ship_json(decision="fix", fix_instructions=["Update docs"]),
+                        )) as invoke,
+                    ):
+                        result = delivery.deliver_run(
+                            spec, repo_path=str(repo), ledger=ledger, config=config,
+                            available_runners=["claude"],
+                        )
+                    self.assertEqual(result.status, "needs_fix")
+                    self.assertEqual(result.rule_pack, "repo" if matched else "")
+                    invoke.assert_called_once()
+                    self.assertEqual(invoke.call_args.kwargs["timeout_secs"], expected)
+                    ledger.reap_stale_deliveries.assert_called_once_with(max_judging_age_secs=max(900, 3 * expected))
+
+    def test_judge_interruption_persists_failed_status_before_reraising(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            home = Path(tmp) / "home"
+            repo = Path(tmp) / "repo"
+            _init_git_repo(repo)
+            ledger = Ledger(db_path=home / "ledger.db")
+            spec = _make_spec(repo)
+            for interruption in (KeyboardInterrupt("stop"), SystemExit("exit"), RuntimeError("judge crashed")):
+                name = type(interruption).__name__
+                run_id = f"judge-{name}"
+
+                def interrupt(**kwargs):
+                    persisted = ledger.latest_delivery_for_run(run_id)
+                    self.assertEqual(persisted["status"], "judging")
+                    raise interruption
+
+                with self.subTest(interruption=name):
+                    with (
+                        mock.patch.dict(os.environ, {"HFLOW_HOME": str(home)}),
+                        mock.patch.object(delivery, "run_release_judge", side_effect=interrupt),
+                        self.assertRaises(type(interruption)) as raised,
+                    ):
+                        delivery.deliver_run(spec, repo_path=str(repo), ledger=ledger, run_id=run_id)
+                    self.assertIs(raised.exception, interruption)
+                    persisted = ledger.latest_delivery_for_run(run_id)
+                    self.assertEqual(persisted["status"], "failed")
+                    self.assertFalse(persisted["ok"])
+                    self.assertEqual(persisted["summary"], f"Release Judge interrupted: {name}: {interruption}")
+
+    def test_deliver_reaps_stale_judging_rows_and_preserves_current_judges(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            home = Path(tmp) / "home"
+            repo = Path(tmp) / "repo"
+            _init_git_repo(repo)
+            rows = {
+                delivery_id: DeliveryResult(delivery_id=delivery_id, status="judging").to_dict()
+                for delivery_id in ("stale", "current")
+            }
+            persisted: list[dict] = []
+            ledger = mock.Mock(spec=Ledger)
+
+            def reap(*, max_judging_age_secs):
+                rows["stale"]["status"] = "failed"
+                return [rows["stale"]]
+
+            ledger.reap_stale_deliveries.side_effect = reap
+            ledger.get_delivery.side_effect = rows.__getitem__
+            ledger.upsert_delivery.side_effect = lambda record: persisted.append(record.to_dict())
+            spec = _make_spec(repo, delivery=DeliveryPolicy.from_dict({"judge_timeout_secs": 400}))
+            with mock.patch.dict(os.environ, {"HFLOW_HOME": str(home)}):
+                result = delivery.deliver_run(
+                    spec, repo_path=str(repo), ledger=ledger, resume_delivery_id="stale", plan_only=True,
+                )
+            self.assertTrue(result.ok)
+            self.assertEqual(ledger.mock_calls[:3], [
+                mock.call.reap_stale_deliveries(max_judging_age_secs=1200),
+                mock.call.get_delivery("stale"),
+                mock.call.upsert_delivery(mock.ANY),
+            ])
+            self.assertEqual(persisted[0]["status"], "failed")
+            self.assertEqual({record["delivery_id"] for record in persisted}, {"stale"})
+            self.assertEqual(rows["current"]["status"], "judging")
+
+    def test_stale_reap_failure_does_not_block_delivery(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp) / "repo"
+            _init_git_repo(repo)
+            ledger = mock.Mock(spec=Ledger)
+            ledger.reap_stale_deliveries.side_effect = OSError("temporarily unavailable")
+            with mock.patch.dict(os.environ, {"HFLOW_HOME": str(Path(tmp) / "home")}):
+                result = delivery.deliver_run(_make_spec(repo), repo_path=str(repo), ledger=ledger, plan_only=True)
+            ledger.reap_stale_deliveries.assert_called_once()
+            self.assertEqual(result.status, "pending")
+            self.assertTrue(result.ok)
+
     def test_plan_only_and_manual_autonomy_do_not_mutate_repo(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             home = Path(tmp) / "home"
