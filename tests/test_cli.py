@@ -12,6 +12,7 @@ import unittest
 from unittest.mock import Mock, patch
 
 from hflow import cli, model_stack, selftest
+from hflow.shadow_sandbox import ShadowProbeResult
 from hflow.contracts import (
     AuditVerdict, CloseoutResult, CONTROL_PLANE_COMMANDS, DeliveryResult, ExecutionSpec, EXIT_COMPAT_ERROR,
     EXIT_CONFLICT, EXIT_FAILED, EXIT_FORBIDDEN, EXIT_INVALID_INPUT, EXIT_OK, EXIT_TIMEOUT, FleetNode,
@@ -648,6 +649,91 @@ class CliTests(unittest.TestCase):
             self.assertTrue(diag["catalog_present"])
             self.assertTrue(diag["heterogeneous_race_ready"])
 
+    def test_models_cli_pin_and_unpin_restore_explicit_track_latest(self):
+        hflow_home = self.root / "hflow-home"
+        older = "claude-opus-5-5-high"
+        latest = "claude-opus-5-6-high"
+        catalog = model_stack.CatalogSnapshot(clis={
+            "cursor-agent": model_stack.CliCatalogEntry(
+                binary="cursor-agent", ok=True,
+                models=[model_stack.parse_model_attributes("cursor-agent", mid) for mid in (older, latest)],
+            ),
+        })
+
+        def show_cursor_high():
+            shown = self.invoke("models", "show", "--cli", "cursor-agent", "--tier", "high")
+            return next(slot for slot in shown["slots"] if slot["slot"] == "cursor-high")
+
+        with patch.dict(os.environ, {"HFLOW_HOME": str(hflow_home)}):
+            model_stack.save_catalog(catalog)
+            self.invoke("config", "set-slot", "cursor-high", "--mode", "track_latest", "--fallback", older)
+            tracked = show_cursor_high()
+            self.assertEqual((tracked["model_id"], tracked["policy"], tracked["source"]),
+                             (latest, "track_latest", "catalog"))
+
+            self.invoke("models", "pin", "cursor-high", older)
+            pinned = show_cursor_high()
+            self.assertEqual((pinned["model_id"], pinned["policy"], pinned["source"], pinned["pinned"]),
+                             (older, "pin", "pin", True))
+            saved = json.loads((hflow_home / "config.json").read_text(encoding="utf-8"))
+            self.assertEqual(saved["model_stack"]["slots"]["cursor-high"]["binding"]["policy"], "pin")
+
+            self.assertTrue(self.invoke("models", "unpin", "cursor-high")["was_pinned"])
+            restored = show_cursor_high()
+            self.assertEqual((restored["model_id"], restored["policy"], restored["source"], restored["pinned"]),
+                             (latest, "track_latest", "catalog", False))
+
+    def test_models_cli_resolves_and_pins_grok_from_catalog_context(self):
+        hflow_home = self.root / "hflow-home"
+        models, default = model_stack.parse_grok_models(
+            "Default model: grok-5\n"
+            "grok-4.8 - Grok 4.8 (500K context)\n"
+            "grok-5 - Grok 5 (1M context)\n"
+            "grok-5-fast - Grok 5 Fast (1M context)\n"
+        )
+        catalog = model_stack.CatalogSnapshot(clis={
+            "grok": model_stack.CliCatalogEntry(binary="grok", ok=True, models=models, default_model=default),
+        })
+        with patch.dict(os.environ, {"HFLOW_HOME": str(hflow_home)}):
+            model_stack.save_catalog(catalog)
+            shown = self.invoke("models", "show", "--cli", "grok")["slots"][0]
+            self.assertEqual((shown["model_id"], shown["source"]), ("grok-5", "catalog"))
+
+            self.invoke("models", "pin", "grok", "grok-4.8")
+            pinned = self.invoke("models", "show", "--cli", "grok")["slots"][0]
+            self.assertEqual((pinned["model_id"], pinned["source"]), ("grok-4.8", "pin"))
+
+    def test_models_cli_pin_rejects_provider_policy_conflict_without_writing(self):
+        home = self.root / "hflow-home"
+        home.mkdir()
+        config_path = home / "config.json"
+        slot = "omp-restricted"
+        allowed = "allowed/glm-5"
+        blocked = "blocked/glm-5"
+        config_path.write_text(json.dumps({"model_stack": {"slots": {
+            slot: {"cli": "omp", "allow_providers": ["allowed"], "policy": "track_latest"},
+        }}}), encoding="utf-8")
+        original = config_path.read_bytes()
+        catalog = model_stack.CatalogSnapshot(clis={
+            "omp": model_stack.CliCatalogEntry(binary="omp", ok=True, models=[
+                model_stack.parse_model_attributes("omp", mid) for mid in (allowed, blocked)
+            ]),
+        })
+        with patch.dict(os.environ, {"HFLOW_HOME": str(home)}):
+            model_stack.save_catalog(catalog)
+            for flags in ((), ("--force",)):
+                with self.subTest(flags=flags):
+                    code, out, err = self.call("models", "pin", slot, blocked, *flags, "--json")
+                    self.assertEqual(code, EXIT_INVALID_INPUT)
+                    self.assertEqual(out, "")
+                    self.assertIn(slot, err)
+                    self.assertIn(blocked, err)
+                    self.assertIn("provider", err.lower())
+                    self.assertEqual(config_path.read_bytes(), original)
+
+            pinned = self.invoke("models", "pin", slot, allowed)
+            self.assertEqual(pinned["model_id"], allowed)
+
     def test_selftest_evolve_and_doctor_cli_wiring(self):
         hflow_home = self.root / "hflow-home-st"
         with patch.dict(os.environ, {"HFLOW_HOME": str(hflow_home)}):
@@ -881,6 +967,326 @@ class CliTests(unittest.TestCase):
         self.assertEqual(code, EXIT_INVALID_INPUT, err)
         self.assertIn("pack_id", err)
         self.assertEqual(self.call("rules", "init-delivery", "sample-pack", "--target", "nope")[0], 2)
+
+    def test_executors_list_show_json_and_worker_block(self):
+        home = self.root / "hflow-executors-home"
+        home.mkdir()
+        with patch.dict(os.environ, {"HFLOW_HOME": str(home)}):
+            listed = self.invoke("executors", "list")
+            self.assertTrue(listed["ok"])
+            self.assertGreaterEqual(listed["count"], 6)
+            rows = {item["cli"]: item for item in listed["executors"]}
+            self.assertIn("codex", rows)
+            self.assertEqual(rows["codex"]["source"], "builtin")
+            self.assertTrue(rows["codex"]["bin"])
+            self.assertTrue(rows["codex"]["default_family"])
+            self.assertTrue(rows["codex"]["quota_bucket"])
+            self.assertIn("supports_readonly", rows["codex"])
+            self.assertIn("supports_add_dir", rows["codex"])
+            self.assertIn("-c", rows["codex"]["deprecated_flags"])
+            self.assertIn("--add-dir", rows["grok"]["runtime_reject_flags"])
+            shown = self.invoke("executors", "show", "codex")
+            self.assertEqual(shown["cli"], "codex")
+            self.assertEqual(shown["source"], "builtin")
+            self.assertIn("capability_probes", shown)
+            self.assertIn("argv", shown)
+            self.invoke("executors", "show", "missing-cli", status=EXIT_INVALID_INPUT)
+            for blocked in (("executors",), ("executors", "list"), ("executors", "show", "codex")):
+                with self.subTest(blocked=blocked):
+                    code, out, err = self.call(*blocked, worker=True)
+                    self.assertEqual(code, EXIT_FORBIDDEN)
+                    self.assertEqual(out, "")
+                    self.assertIn("HFLOW_WORKER=1", err)
+
+    def test_models_diff_doctor_refresh_include_drifts(self):
+        hflow_home = self.root / "hflow-diff-home"
+        fake_cat = model_stack.CatalogSnapshot(
+            clis={
+                "cursor-agent": model_stack.CliCatalogEntry(
+                    binary="cursor-agent", version="2026.12.03", ok=True,
+                    models=[
+                        model_stack.parse_model_attributes("cursor-agent", "claude-opus-5-6-high", "Claude Opus 5.6 High"),
+                        model_stack.parse_model_attributes("cursor-agent", "claude-sonnet-5-6-high", "Claude Sonnet 5.6 High"),
+                    ],
+                ),
+            }
+        )
+        with patch.dict(os.environ, {"HFLOW_HOME": str(hflow_home)}):
+            diff = self.invoke("models", "diff")
+            self.assertTrue(diff["ok"])
+            self.assertIsInstance(diff["drifts"], list)
+            self.assertEqual(diff["count"], len(diff["drifts"]))
+            self.assertTrue(diff["hints"])
+            filtered = self.invoke("models", "diff", "--cli", "cursor-agent")
+            self.assertEqual(filtered["cli"], "cursor-agent")
+            self.assertTrue(all(item.get("cli") in ("", "cursor-agent") for item in filtered["drifts"]))
+            with patch.object(model_stack, "discover_all_clis", return_value=fake_cat):
+                refreshed = self.invoke("models", "refresh")
+                code, refresh_out, err = self.call("models", "refresh")
+            self.assertTrue(refreshed["ok"])
+            self.assertIn("drifts", refreshed)
+            self.assertIsInstance(refreshed["drifts"], list)
+            self.assertEqual(code, EXIT_OK, err)
+            self.assertIn("[Drifts]", refresh_out)
+            diag = self.invoke("models", "doctor", "--no-refresh")
+            self.assertIn("drifts", diag)
+            self.assertIsInstance(diag["drifts"], list)
+            code, doctor_out, err = self.call("models", "doctor", "--no-refresh")
+            self.assertEqual(code, EXIT_OK, err)
+            self.assertIn("[Drifts]", doctor_out)
+            code, out, err = self.call("models", "diff")
+            self.assertEqual(code, EXIT_OK, err)
+            self.assertIn("[Drifts]", out)
+            self.assertIn("不会自动修改 pin", out)
+
+    def test_selftest_model_flag_forwards_smoke_model(self):
+        hflow_home = self.root / "hflow-selftest-model"
+        ok_checks = [selftest.CheckResult("l2.core.hc", "l2", "PASS", 2, "hc ok")]
+        with patch.dict(os.environ, {"HFLOW_HOME": str(hflow_home)}), \
+                patch.object(selftest, "run_l2_probes", return_value=ok_checks) as probes:
+            report = self.invoke("selftest", "--tier", "l2", "--model", "fixture-smoke-model", "--no-record")
+        self.assertTrue(report["ok"])
+        self.assertEqual(probes.call_args.kwargs.get("smoke_model"), "fixture-smoke-model")
+
+    def test_config_set_slot_include_patterns(self):
+        home = self.rules_home()
+        self.invoke("config", "set-executor", "mycli", "--bin", "mycli-bin", "--enable")
+        self.invoke("config", "add-model", "mycli", "my-model")
+        state = self.invoke(
+            "config", "set-slot", "my-slot", "--cli", "mycli", "--tier", "mid",
+            "--mode", "adaptive", "--include-pattern", "my-*", "--include-pattern", "alt-*",
+        )["state"]
+        slot = next(item for item in state["slots"] if item["slot"] == "my-slot")
+        self.assertEqual(slot["include_patterns"], ["my-*", "alt-*"])
+        saved = json.loads((home / "config.json").read_text(encoding="utf-8"))
+        self.assertEqual(saved["model_stack"]["slots"]["my-slot"]["include_patterns"], ["my-*", "alt-*"])
+        cleared = self.invoke("config", "set-slot", "my-slot", "--clear-include-patterns")["state"]
+        slot = next(item for item in cleared["slots"] if item["slot"] == "my-slot")
+        self.assertEqual(slot["include_patterns"], [])
+        self.invoke(
+            "config", "set-slot", "my-slot", "--include-pattern", "my-*", "--clear-include-patterns",
+            status=EXIT_INVALID_INPUT,
+        )
+
+    def test_executors_probe_and_events_json(self):
+        home = self.root / "hflow-executors-phase2"
+        home.mkdir()
+        adapt = home / "adapt"
+        adapt.mkdir()
+        (adapt / "events.jsonl").write_text(
+            json.dumps({"cli": "codex", "kind": "flag_drift", "reason": "help changed"}) + "\n"
+            + json.dumps({"cli": "omp", "kind": "model_drift", "reason": "catalog changed"}) + "\n",
+            encoding="utf-8",
+        )
+        probe_result = ShadowProbeResult(
+            ok=True, cli="codex", model_id="gpt-test", sandbox_mode="shadow",
+            probe_root=str(home / "sandbox" / "probe"), returncode=0,
+            assistant_text="", host_untouched=True, sandbox_exec_used=False, reason="",
+        )
+        with patch.dict(os.environ, {"HFLOW_HOME": str(home)}), \
+                patch.object(cli.shutil, "which", return_value="/usr/bin/codex"), \
+                patch.object(cli.shadow_sandbox, "run_shadow_probe", return_value=probe_result) as shadow:
+            probed = self.invoke("executors", "probe", "codex", "--model", "gpt-test")
+            self.assertTrue(probed["ok"])
+            self.assertEqual(probed["cli"], "codex")
+            self.assertEqual(probed["sandbox_mode"], "shadow")
+            self.assertEqual(probed["model_id"], "gpt-test")
+            shadow.assert_called_once()
+            self.assertEqual(shadow.call_args.args[0], "codex")
+            self.assertEqual(shadow.call_args.kwargs.get("model_id"), "gpt-test")
+
+            events = self.invoke("executors", "events", "--cli", "codex", "--limit", "10")
+            self.assertTrue(events["ok"])
+            self.assertEqual(events["cli"], "codex")
+            self.assertEqual(events["limit"], 10)
+            self.assertEqual(events["count"], 1)
+            self.assertEqual(events["events"][0]["kind"], "flag_drift")
+
+            all_events = self.invoke("executors", "events")
+            self.assertEqual(all_events["count"], 2)
+
+        host_proc = subprocess.CompletedProcess(["codex", "--help"], 0, stdout="help", stderr="")
+        with patch.dict(os.environ, {"HFLOW_HOME": str(home), "HOME": str(self.root)}), \
+                patch.object(cli.shutil, "which", return_value="/usr/bin/codex"), \
+                patch.object(cli.subprocess, "run", return_value=host_proc) as run_cmd:
+            hosted = self.invoke("executors", "probe", "codex", "--sandbox", "host")
+        self.assertTrue(hosted["ok"])
+        self.assertTrue(hosted["host_untouched"])
+        self.assertEqual(hosted["sandbox_mode"], "host")
+        self.assertEqual(run_cmd.call_args.kwargs.get("stdin"), subprocess.DEVNULL)
+
+        with patch.dict(os.environ, {"HFLOW_HOME": str(home)}), \
+                patch.object(cli.shutil, "which", return_value=None):
+            missing = self.invoke("executors", "probe", "codex", status=EXIT_FAILED)
+        self.assertFalse(missing["ok"])
+        self.assertEqual(missing["reason"], "binary_missing")
+        self.assertEqual(missing["sandbox_mode"], "shadow")
+
+        for blocked in (
+            ("executors", "probe", "codex"),
+            ("executors", "events"),
+        ):
+            with self.subTest(blocked=blocked):
+                code, out, err = self.call(*blocked, worker=True)
+                self.assertEqual(code, EXIT_FORBIDDEN)
+                self.assertEqual(out, "")
+                self.assertIn("HFLOW_WORKER=1", err)
+
+    def test_executors_host_probe_fails_when_any_protected_cli_home_changes(self):
+        home = self.root / "host"
+        home.mkdir()
+        files = [home / ".claude.json"]
+        for marker in (".codex", ".grok", ".cursor", ".claude", ".gemini", ".omp"):
+            directory = home / marker
+            directory.mkdir()
+            files.append(directory / "settings.json")
+        for path in files:
+            path.write_text("{}", encoding="utf-8")
+
+        for path in files:
+            with self.subTest(path=path.relative_to(home)):
+                def mutate(argv, **kwargs):
+                    self.assertEqual(kwargs["stdin"], subprocess.DEVNULL)
+                    self.assertEqual(kwargs["env"]["DISABLE_UPDATES"], "1")
+                    self.assertEqual(kwargs["env"]["NO_UPDATE_NOTIFIER"], "1")
+                    path.write_text('{"changed":true}', encoding="utf-8")
+                    return subprocess.CompletedProcess(argv, 0, stdout="help", stderr="")
+
+                with patch.dict(os.environ, {"HOME": str(home), "HFLOW_HOME": str(self.root),
+                                             "DISABLE_UPDATES": "0"}), \
+                        patch.object(cli.shutil, "which", return_value="/usr/bin/claude"), \
+                        patch.object(cli.subprocess, "run", side_effect=mutate):
+                    result = self.invoke("executors", "probe", "claude", "--sandbox", "host", status=EXIT_FAILED)
+                self.assertFalse(result["ok"])
+                self.assertFalse(result["host_untouched"])
+                self.assertEqual(result["returncode"], 0)
+                self.assertEqual(result["reason"], "host_cli_home_mutated")
+
+    def test_executors_host_probe_checks_host_after_timeout(self):
+        directory = self.root / ".omp"
+        directory.mkdir()
+
+        def timeout(argv, **kwargs):
+            (directory / "write-on-timeout").touch()
+            raise subprocess.TimeoutExpired(argv, kwargs["timeout"])
+
+        with patch.dict(os.environ, {"HOME": str(self.root), "HFLOW_HOME": str(self.root)}), \
+                patch.object(cli.shutil, "which", return_value="/usr/bin/codex"), \
+                patch.object(cli.subprocess, "run", side_effect=timeout):
+            result = self.invoke("executors", "probe", "codex", "--sandbox", "host", status=EXIT_FAILED)
+        self.assertFalse(result["ok"])
+        self.assertFalse(result["host_untouched"])
+        self.assertIsNone(result["returncode"])
+        self.assertEqual(result["reason"], "host_cli_home_mutated")
+
+    def test_executors_host_probe_fails_when_host_snapshot_is_truncated(self):
+        truncated = {"scope": "all", "homes": {}, "extra": {}, "truncated": True}
+        proc = subprocess.CompletedProcess(["codex", "--help"], 0, stdout="help", stderr="")
+        with patch.dict(os.environ, {"HFLOW_HOME": str(self.root)}), \
+                patch.object(cli.shutil, "which", return_value="/usr/bin/codex"), \
+                patch.object(cli.subprocess, "run", return_value=proc), \
+                patch.object(cli.shadow_sandbox, "snapshot_all_host_cli_homes_meta",
+                             return_value=truncated) as snapshot:
+            result = self.invoke("executors", "probe", "codex", "--sandbox", "host", status=EXIT_FAILED)
+        self.assertEqual(snapshot.call_count, 2)
+        self.assertFalse(result["ok"])
+        self.assertFalse(result["host_untouched"])
+        self.assertEqual(result["returncode"], 0)
+        self.assertEqual(result["reason"], "host_cli_home_truncated")
+
+    def test_selftest_sandbox_flag_forwards_to_l2(self):
+        hflow_home = self.root / "hflow-selftest-sandbox"
+        ok_checks = [selftest.CheckResult("l2.core.hc", "l2", "PASS", 2, "hc ok")]
+        with patch.dict(os.environ, {"HFLOW_HOME": str(hflow_home)}), \
+                patch.object(selftest, "run_l2_probes", return_value=ok_checks) as probes:
+            defaulted = self.invoke("selftest", "--tier", "l2", "--no-record")
+            self.assertTrue(defaulted["ok"])
+            self.assertEqual(probes.call_args.kwargs.get("sandbox_mode"), "shadow")
+            hosted = self.invoke("selftest", "--tier", "l2", "--sandbox", "host", "--no-record")
+            self.assertTrue(hosted["ok"])
+            self.assertEqual(probes.call_args.kwargs.get("sandbox_mode"), "host")
+            shadowed = self.invoke("selftest", "--tier", "l2", "--sandbox", "shadow", "--no-record")
+            self.assertTrue(shadowed["ok"])
+            self.assertEqual(probes.call_args.kwargs.get("sandbox_mode"), "shadow")
+
+    def test_models_stats_slot_model_and_show_policies(self):
+        hflow_home = self.root / "hflow-slot-model-home"
+        with patch.dict(os.environ, {"HFLOW_HOME": str(hflow_home)}):
+            self.ledger.record_runner_telemetry(
+                runner_id="cursor-high", cli="cursor-agent", model_id="claude-opus-5-6-high",
+                model_family="claude", ok=True, verify_passed=True, duration_secs=3.1,
+            )
+            self.ledger.record_runner_telemetry(
+                runner_id="omp", cli="omp", model_id="huggingface/zai-org/GLM-5.3",
+                model_family="glm", ok=True, verify_passed=True, duration_secs=2.4,
+            )
+            stats = self.invoke("models", "stats", "--days", "7", "--by", "slot-model")
+            self.assertEqual(stats["group_by"], "slot_model")
+            self.assertTrue(stats["stats"])
+            self.assertTrue(any("|" in key for key in stats["stats"]))
+            self.assertIn("cursor-high|cursor-agent:claude-opus-5-6-high", stats["stats"])
+            alias = self.invoke("models", "stats", "--by", "slot_model")
+            self.assertEqual(alias["group_by"], "slot_model")
+            self.assertEqual(set(alias["stats"]), set(stats["stats"]))
+
+            shown = self.invoke("models", "show")
+            policies = {item["slot"]: item.get("policy") for item in shown["slots"]}
+            self.assertTrue(policies)
+            allowed = {"pin", "track_latest", "track_family", "canary", "native"}
+            self.assertTrue(all(value in allowed for value in policies.values()))
+            code, out, err = self.call("models", "show")
+            self.assertEqual(code, EXIT_OK, err)
+            self.assertIn("[Policies]", out)
+            self.assertIn("policy=", out)
+
+            self.invoke("models", "pin", "cursor-high", "claude-opus-5-6-high", "--force")
+            pinned = self.invoke("models", "show")
+            high = next(item for item in pinned["slots"] if item["slot"] == "cursor-high")
+            self.assertEqual(high["policy"], "pin")
+
+    def test_config_set_slot_four_policies_and_providers(self):
+        home = self.rules_home()
+        self.invoke("config", "set-executor", "mycli", "--bin", "mycli-bin", "--enable")
+        self.invoke("config", "add-model", "mycli", "my-model")
+        tracked = self.invoke(
+            "config", "set-slot", "my-slot", "--cli", "mycli", "--tier", "mid",
+            "--mode", "track_latest", "--lineage", "myline",
+            "--allow-provider", "huggingface", "--deny-provider", "blockedprov",
+        )["state"]
+        slot = next(item for item in tracked["slots"] if item["slot"] == "my-slot")
+        self.assertEqual(slot["policy"], "track_latest")
+        self.assertEqual(slot["lineage"], "myline")
+        self.assertEqual(slot["allow_providers"], ["huggingface"])
+        self.assertEqual(slot["deny_providers"], ["blockedprov"])
+        self.assertNotEqual(slot["include_patterns"], ["my-model"])
+        saved = json.loads((home / "config.json").read_text(encoding="utf-8"))
+        stored = saved["model_stack"]["slots"]["my-slot"]
+        self.assertEqual(stored.get("policy") or stored.get("binding", {}).get("policy"), "track_latest")
+        self.assertNotEqual(stored.get("include_patterns"), ["my-model"])
+
+        family = self.invoke("config", "set-slot", "my-slot", "--mode", "track_family")["state"]
+        self.assertEqual(next(item for item in family["slots"] if item["slot"] == "my-slot")["policy"], "track_family")
+
+        canary = self.invoke(
+            "config", "set-slot", "my-slot", "--mode", "canary", "--model", "my-model",
+        )["state"]
+        canary_slot = next(item for item in canary["slots"] if item["slot"] == "my-slot")
+        self.assertEqual(canary_slot["policy"], "canary")
+        self.assertEqual(canary_slot["canary_model"], "my-model")
+        self.assertNotEqual(canary_slot["include_patterns"], ["my-model"])
+
+        native = self.invoke("config", "set-slot", "my-slot", "--mode", "native")["state"]
+        self.assertEqual(next(item for item in native["slots"] if item["slot"] == "my-slot")["policy"], "native")
+
+        pinned = self.invoke(
+            "config", "set-slot", "my-slot", "--mode", "pin", "--model", "my-model",
+        )["state"]
+        self.assertEqual(next(item for item in pinned["slots"] if item["slot"] == "my-slot")["policy"], "pin")
+
+        adaptive = self.invoke("config", "set-slot", "my-slot", "--mode", "adaptive")["state"]
+        adaptive_slot = next(item for item in adaptive["slots"] if item["slot"] == "my-slot")
+        self.assertEqual(adaptive_slot["mode"], "adaptive")
+        self.assertNotEqual(adaptive_slot.get("include_patterns"), ["my-model"])
 
 
 class ExecutorTests(unittest.TestCase):

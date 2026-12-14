@@ -7,7 +7,7 @@ import tempfile
 import unittest
 from unittest.mock import patch
 
-from hflow.contracts import FleetNode, RunnerHealth
+from hflow.contracts import FleetNode, RunnerHealth, RunnerTelemetryStats
 from hflow.resources import ResourceManager
 from hflow import v1_driver
 
@@ -30,7 +30,6 @@ class FakeLedger:
 class ResourceTestCase(unittest.TestCase):
     def setUp(self):
         self.ledger = FakeLedger()
-        self.resources = ResourceManager(self.ledger)
         # Reset detection independently of local CLI installs, inheriting the
         # true resolver and tier mappings for both compatibility modes.
         unified_patch = patch.object(v1_driver, "cursor_agent_is_unified", return_value=False)
@@ -38,12 +37,29 @@ class ResourceTestCase(unittest.TestCase):
         self.addCleanup(unified_patch.stop)
         temp_home = tempfile.TemporaryDirectory()
         self.addCleanup(temp_home.cleanup)
-        env_patch = patch.dict(os.environ, {"HFLOW_HOME": temp_home.name})
+        env_patch = patch.dict(os.environ, {
+            "HFLOW_HOME": temp_home.name,
+            "HOME": temp_home.name,
+        })
         env_patch.start()
         self.addCleanup(env_patch.stop)
-        os.environ.pop("HFLOW_AGY_MODEL", None)
-        os.environ.pop("HFLOW_CURSOR_MODELS_JSON", None)
-        os.environ.pop("HFLOW_CURSOR_UNIFIED_MODELS_JSON", None)
+        for key in (
+            "HFLOW_AGY_MODEL",
+            "HFLOW_CURSOR_MODELS_JSON",
+            "HFLOW_CURSOR_UNIFIED_MODELS_JSON",
+            "CLAUDE_CONFIG_DIR",
+            "ANTHROPIC_MODEL",
+            "ANTHROPIC_BASE_URL",
+            "ANTHROPIC_DEFAULT_OPUS_MODEL",
+            "ANTHROPIC_DEFAULT_SONNET_MODEL",
+            "ANTHROPIC_DEFAULT_HAIKU_MODEL",
+            "ANTHROPIC_DEFAULT_FABLE_MODEL",
+            "ANTHROPIC_REASONING_MODEL",
+            "ANTHROPIC_SMALL_FAST_MODEL",
+            "CLAUDE_CODE_SUBAGENT_MODEL",
+        ):
+            os.environ.pop(key, None)
+        self.resources = ResourceManager(self.ledger)
 
     def seed_healthy(self, *runner_ids):
         for runner_id in runner_ids:
@@ -91,6 +107,37 @@ class RunnerProfilesAndCommandsTests(ResourceTestCase):
         profiles = self.resources.healthy_runners([*cases, blocked])
         self.assertEqual({p.id: p.model_family for p in profiles}, cases)
         self.assertNotIn(blocked, {p.id for p in profiles})
+
+    def test_explicit_claude_alias_keeps_catalog_proxy_family(self):
+        from hflow.model_stack import CatalogSnapshot, CliCatalogEntry, ModelStack, parse_model_attributes
+
+        for family in ("openai", "glm"):
+            with self.subTest(family=family):
+                sonnet = parse_model_attributes("claude", "sonnet", family=family)
+                catalog = CatalogSnapshot(clis={
+                    "claude": CliCatalogEntry(
+                        binary="claude", ok=True, default_model="sonnet", models=[sonnet],
+                    ),
+                })
+                stack = ModelStack(config={}, env={}, catalog=catalog)
+                resources = ResourceManager(self.ledger, model_stack_instance=stack)
+                profile = resources._profile("claude:sonnet")
+                self.assertIsNotNone(profile)
+                self.assertEqual(profile.model_id, "sonnet")
+                self.assertEqual(profile.model_family, family)
+
+    def test_cold_start_claude_alias_uses_isolated_proxy_settings(self):
+        home = Path(os.environ["HOME"])
+        claude_dir = home / ".claude"
+        claude_dir.mkdir()
+        (claude_dir / "settings.json").write_text(json.dumps({"env": {
+            "ANTHROPIC_BASE_URL": "https://proxy.example",
+            "ANTHROPIC_DEFAULT_SONNET_MODEL": "glm-5",
+        }}), encoding="utf-8")
+        profile = self.resources._profile("claude:sonnet")
+        self.assertIsNotNone(profile)
+        self.assertEqual(profile.model_id, "sonnet")
+        self.assertEqual(profile.model_family, "glm")
 
     def test_agy_uses_own_cli_and_model_override(self):
         prompt = "Summarize this source"
@@ -561,6 +608,15 @@ class ConfiguredExecutorTests(ResourceTestCase):
         cmd = self.resources.build_headless_cmd("cursor-mid", "Inspect")
         self.assertEqual(cmd[0], "cursor-wrapper")
         self.assertIn("--trust", cmd)
+        from hflow import model_stack
+        model_stack.save_catalog(model_stack.CatalogSnapshot(clis={
+            "grok": model_stack.CliCatalogEntry(
+                binary="grok",
+                ok=True,
+                default_model="grok-4.7@500k",
+                models=[model_stack.parse_model_attributes("grok", "grok-4.7@500k", is_default=True)],
+            ),
+        }))
         self.assertEqual(self.resources.build_headless_cmd("grok:grok-4.7@500k", "Inspect"), ["grok", "Inspect"])
 
     def test_v1_launch_uses_executor_and_slot_configuration(self):
@@ -598,6 +654,177 @@ class ConfiguredExecutorTests(ResourceTestCase):
 
 
 class AdaptiveStackAndTelemetryWiringTests(ResourceTestCase):
+    def test_omp_quota_buckets_match_slot_and_explicit_runner(self):
+        from hflow.resources import runner_quota_bucket
+
+        path = Path(os.environ["HFLOW_HOME"]) / "config.json"
+        path.write_text(json.dumps({"model_stack": {"slots": {"omp-review": {
+            "cli": "omp",
+            "fallback_model": "gateway-a/gpt-6.2-sol",
+            "quota_bucket": "openai",
+        }}}}), encoding="utf-8")
+
+        cases = {
+            "omp-review": "omp:gateway-a",
+            "omp:gateway-a/gpt-6.2-sol": "omp:gateway-a",
+            "omp:gateway-a/claude-sonnet-5": "omp:gateway-a",
+            "omp:openrouter/openai/gpt-6.2-sol": "omp:openrouter",
+            "omp:huggingface/openai/gpt-6.2-sol": "omp:huggingface",
+        }
+        self.seed_healthy(*cases)
+        self.assertEqual({p.id: p.quota_bucket for p in self.resources.healthy_runners(list(cases))}, cases)
+        self.assertEqual({runner: runner_quota_bucket(runner) for runner in cases}, cases)
+
+        different_provider = "omp:openrouter/openai/gpt-6.2-sol"
+        replacement = self.resources.select_failover_runner(
+            "omp-review",
+            ["omp:gateway-a/claude-sonnet-5", different_provider],
+            allow_same_bucket_fallback=False,
+        )
+        self.assertIsNotNone(replacement)
+        self.assertEqual(replacement.id, different_provider)
+
+    def test_runner_selection_prefers_slot_model_telemetry(self):
+        model = "gateway-a/gpt-6.2-sol"
+        path = Path(os.environ["HFLOW_HOME"]) / "config.json"
+        path.write_text(json.dumps({
+            "executors": {"omp": {"bin": "omp-wrapper"}},
+            "model_stack": {"slots": {
+                slot: {"cli": "omp", "fallback_model": model}
+                for slot in ("omp-review", "omp-build")
+            }},
+        }), encoding="utf-8")
+        self.seed_healthy("omp-review", "omp-build")
+
+        model_key = f"omp:{model}"
+        slot_model_key = f"omp-build|{model_key}"
+        summaries = {
+            "model": {model_key: RunnerTelemetryStats(model_key, reliability=0.4, degraded=True)},
+            "slot_model": {slot_model_key: RunnerTelemetryStats(slot_model_key, reliability=0.9)},
+        }
+        with patch.object(self.ledger, "summarize_runner_telemetry", create=True,
+                          side_effect=lambda *, group_by: summaries.get(group_by, {})):
+            chosen = self.resources.select_heterogeneous_runner(
+                "claude", candidates=["omp-review", "omp-build"],
+            )
+            self.assertIsNotNone(chosen)
+            self.assertEqual(chosen.id, "omp-build")
+
+    def test_omp_catalog_provider_is_used_for_bare_models(self):
+        from hflow import model_stack
+
+        model = "gpt-6.2-sol"
+        stack = model_stack.ModelStack(
+            catalog=model_stack.CatalogSnapshot(clis={"omp": model_stack.CliCatalogEntry(
+                binary="omp", ok=True,
+                models=[model_stack.parse_model_attributes("omp", model, provider="openrouter")],
+            )}),
+            config={"model_stack": {"slots": {"omp-review": {"cli": "omp", "family": "openai"}}}},
+        )
+        resources = ResourceManager(self.ledger, auto_adapt=True, model_stack_instance=stack)
+        explicit = f"omp:{model}"
+        same_provider = "omp:openrouter/anthropic/claude-sonnet-5"
+        alternative = "omp:gateway-a/gpt-6.2-sol"
+        self.seed_healthy("omp-review", explicit, same_provider, alternative)
+
+        profiles = resources.healthy_runners(["omp-review", explicit])
+        self.assertEqual([(p.model_id, p.quota_bucket) for p in profiles], [(model, "omp:openrouter")] * 2)
+        chosen = resources.select_failover_runner(
+            "omp-review", [same_provider, alternative], allow_same_bucket_fallback=False,
+        )
+        self.assertIsNotNone(chosen)
+        self.assertEqual(chosen.id, alternative)
+
+    def test_provider_governed_omp_slot_requires_an_allowed_model(self):
+        from hflow import model_stack
+
+        slot = "omp-review"
+        denied = "huggingface/openai/gpt-6.2-sol"
+        allowed = "openrouter/openai/gpt-6.2-sol"
+        config = {"model_stack": {"slots": {slot: {
+            "cli": "omp", "family": "openai", "fallback_model": denied,
+            "binding": {"policy": "native", "deny_providers": ["huggingface"]},
+        }}}}
+        for default in ("", "gpt-6.2-sol", denied, allowed):
+            with self.subTest(default=default):
+                entry = model_stack.CliCatalogEntry(
+                    binary="omp", ok=True, default_model=default,
+                    models=[model_stack.parse_model_attributes("omp", default)] if default else [],
+                )
+                stack = model_stack.ModelStack(catalog=model_stack.CatalogSnapshot(clis={"omp": entry}), config=config)
+                resources = ResourceManager(self.ledger, model_stack_instance=stack)
+                self.seed_healthy(slot)
+
+                if default == allowed:
+                    self.assertNotIn("--model", resources.build_headless_cmd(slot, "Inspect"))
+                    profile, = resources.healthy_runners([slot])
+                    self.assertEqual(profile.quota_bucket, "omp:openrouter")
+                else:
+                    self.assertEqual(resources.healthy_runners([slot]), [])
+                    with self.assertRaisesRegex(ValueError, "provider policy"):
+                        resources.build_headless_cmd(slot, "Inspect")
+                    health = resources.probe_runner_health(slot)
+                    self.assertEqual((health.status, health.failure_domain), ("blocked", "config"))
+
+        with patch.object(stack, "resolve_slot", side_effect=OSError):
+            with self.assertRaisesRegex(ValueError, "provider policy"):
+                resources.build_headless_cmd(slot, "Inspect")
+
+    def test_runner_selection_ignores_unrelated_slot_and_model_telemetry(self):
+        current = "gateway-a/gpt-6.2-sol"
+        old = "gateway-a/gpt-6.1-sol"
+        runner = f"omp:{current}"
+        alternative = "omp:openrouter/openai/gpt-6.2-sol"
+        self.seed_healthy(runner, alternative)
+        unrelated = [
+            f"omp-review|omp:{current}", f"{runner}|omp:{old}",
+            f"claude:{current}", current,
+        ]
+        summaries = {
+            group: {key: RunnerTelemetryStats(key, reliability=0.3, degraded=True) for key in keys}
+            for group, keys in (
+                ("slot_model", unrelated[:2]), ("model", unrelated[2:]), ("runner", [runner]),
+            )
+        }
+        with patch.object(self.ledger, "summarize_runner_telemetry", create=True,
+                          side_effect=lambda *, group_by: summaries.get(group_by, {})):
+            chosen = self.resources.select_heterogeneous_runner(
+                "claude", candidates=[runner, alternative],
+            )
+            self.assertIsNotNone(chosen)
+            self.assertEqual(chosen.id, runner)
+
+            model_key = f"omp:{current}"
+            summaries["model"][model_key] = RunnerTelemetryStats(model_key, reliability=0.3, degraded=True)
+            chosen = self.resources.select_heterogeneous_runner(
+                "claude", candidates=[runner, alternative],
+            )
+            self.assertIsNotNone(chosen)
+            self.assertEqual(chosen.id, alternative)
+
+    def test_adaptive_profiles_use_slot_scoped_model_telemetry(self):
+        from hflow import model_stack
+
+        latest = "gateway-a/gpt-6.2-sol"
+        stable = "gateway-a/gpt-6.1-sol"
+        stack = model_stack.ModelStack(
+            catalog=model_stack.CatalogSnapshot(clis={"omp": model_stack.CliCatalogEntry(
+                binary="omp", ok=True,
+                models=[model_stack.parse_model_attributes("omp", model) for model in (latest, stable)],
+            )}),
+            config={"model_stack": {"slots": {
+                slot: {"cli": "omp", "family": "openai"} for slot in ("omp-review", "omp-build")
+            }}},
+        )
+        resources = ResourceManager(self.ledger, auto_adapt=True, model_stack_instance=stack)
+        self.seed_healthy("omp-review", "omp-build")
+        key = f"omp-review|omp:{latest}"
+        scoped = {key: RunnerTelemetryStats(key, reliability=0.3, degraded=True)}
+        with patch.object(self.ledger, "summarize_runner_telemetry", create=True,
+                          side_effect=lambda *, group_by: scoped if group_by == "slot_model" else {}):
+            profiles = resources.healthy_runners(["omp-review", "omp-build"])
+        self.assertEqual({p.id: p.model_id for p in profiles}, {"omp-review": stable, "omp-build": latest})
+
     def test_omp_glm_alias_and_auto_adapt_catalog_resolution(self):
         from hflow import model_stack
         from hflow.resources import _runner_id
@@ -623,6 +850,23 @@ class AdaptiveStackAndTelemetryWiringTests(ResourceTestCase):
         )
         self.assertEqual(adaptive._profile("cursor-high").model_id, "claude-opus-6-0-high")
         self.assertEqual(self.resources._profile("cursor-high").model_id, v1_driver.CURSOR_TIER_MODELS["cursor-high"])
+
+    def test_adaptive_cursor_does_not_launch_an_unavailable_model(self):
+        from hflow import model_stack
+
+        self.unified.return_value = True
+        stack = model_stack.ModelStack(
+            catalog=model_stack.CatalogSnapshot(clis={"cursor-agent": model_stack.CliCatalogEntry(
+                binary="cursor-agent", ok=True, unified=True,
+                models=[model_stack.parse_model_attributes("cursor-agent", "claude-sonnet-5")],
+            )}),
+            config={},
+        )
+        adaptive = ResourceManager(self.ledger, auto_adapt=True, model_stack_instance=stack)
+        self.seed_healthy("cursor-mid")
+        self.assertEqual(adaptive.healthy_runners(["cursor-mid"]), [])
+        with self.assertRaises(ValueError):
+            adaptive.build_headless_cmd("cursor-mid", "Inspect")
 
     def test_telemetry_tie_breaks_after_strict_heterogeneity_and_records_incidents(self):
         from hflow.ledger import Ledger
@@ -789,4 +1033,424 @@ class AdaptiveStackAndTelemetryWiringTests(ResourceTestCase):
             require_known_family=True,
         )
         self.assertEqual(known_only, ["agy"])
+
+
+class ManifestResourceWiringTests(ResourceTestCase):
+    def _help(self, text: str, *, code: int = 0, stderr: str = "") -> subprocess.CompletedProcess:
+        return subprocess.CompletedProcess([], code, text.encode(), stderr.encode())
+
+    def test_pins_apply_to_headless_commands_for_default_slots(self) -> None:
+        path = Path(os.environ["HFLOW_HOME"]) / "config.json"
+        path.write_text(json.dumps({
+            "model_stack": {"pins": {"codex": "gpt-pin-model", "agy": "gemini-pin-model"}},
+        }), encoding="utf-8")
+        codex = self.resources.build_headless_cmd("codex", "Inspect")
+        self.assertEqual(codex[codex.index("--model") + 1], "gpt-pin-model")
+        agy = self.resources.build_headless_cmd("agy", "Inspect")
+        self.assertEqual(agy[agy.index("--model") + 1], "gemini-pin-model")
+        self.assertNotIn("--effort", agy)
+
+    def test_custom_and_manifest_effort_skips_suffixed_models(self) -> None:
+        path = Path(os.environ["HFLOW_HOME"]) / "config.json"
+        path.write_text(json.dumps({
+            "executors": {"agy": {"custom_models": [
+                {"model_id": "gemini-plain", "effort": "high"},
+            ]}},
+        }), encoding="utf-8")
+        plain = self.resources.build_headless_cmd("agy:gemini-plain", "Inspect")
+        self.assertEqual(plain.count("--effort"), 1)
+        self.assertEqual(plain[plain.index("--effort") + 1], "high")
+        suffixed = self.resources.build_headless_cmd("agy:gemini-4-carbon-low", "Inspect")
+        self.assertNotIn("--effort", suffixed)
+        self.assertFalse(any(str(arg).startswith("--effort=") for arg in suffixed))
+
+    def test_executor_json_overrides_headless_argv_for_a_new_cli(self) -> None:
+        home = Path(os.environ["HFLOW_HOME"])
+        (home / "executors").mkdir()
+        (home / "executors" / "labcli.json").write_text(json.dumps({
+            "cli": "labcli",
+            "bin": "labcli",
+            "argv": {
+                "headless": ["--batch", "--json"],
+                "readonly": ["--batch", "--read-only"],
+                "model_flag": "--model",
+                "effort_flag": "--effort",
+            },
+            "effort_map": {"default": "high"},
+            "supports_readonly": True,
+        }), encoding="utf-8")
+        (home / "config.json").write_text(json.dumps({
+            "executors": {"labcli": {"bin": "labcli", "supports_readonly": True}},
+            "model_stack": {"slots": {"lab": {
+                "cli": "labcli", "tier": "low", "family": "qwen", "quota_bucket": "lab",
+                "fallback_model": "qwen-plain", "readonly_capable": True,
+            }}},
+        }), encoding="utf-8")
+        cmd = self.resources.build_headless_cmd("lab", "Inspect")
+        self.assertEqual(cmd[:3], ["labcli", "--batch", "--json"])
+        self.assertEqual(cmd[cmd.index("--effort") + 1], "high")
+        self.assertEqual(cmd[cmd.index("--model") + 1], "qwen-plain")
+        readonly = self.resources.build_headless_cmd("lab", "Inspect", readonly=True)
+        self.assertIn("--read-only", readonly)
+        self.assertNotIn("--json", readonly)
+
+    def test_probe_merges_stderr_help_and_names_codex_exec_help(self) -> None:
+        agy_help = self._help("", stderr="--print --dangerously-skip-permissions --mode --sandbox --model")
+        with patch("hflow.resources.shutil.which", return_value="/bin/agy"), \
+                patch("hflow.resources.subprocess.run", return_value=agy_help):
+            health = self.resources.probe_runner_health("agy", force=True)
+        self.assertTrue(health.is_usable(), health.reason)
+        self.assertNotEqual(health.failure_domain, "cli_compat")
+
+        codex_help = self._help("", code=2, stderr="boom")
+        with patch("hflow.resources.shutil.which", return_value="/bin/codex"), \
+                patch("hflow.resources.subprocess.run", return_value=codex_help):
+            failed = self.resources.probe_runner_health("codex", force=True)
+        self.assertIn("codex exec --help exited 2", failed.reason)
+        self.assertNotIn("codex --help exited", failed.reason)
+        self.assertEqual(failed.failure_domain, "cli_compat")
+
+    def test_catalog_miss_marks_explicit_and_pinned_models(self) -> None:
+        from hflow import model_stack
+
+        catalog = model_stack.CatalogSnapshot(clis={
+            "agy": model_stack.CliCatalogEntry(
+                binary="agy", ok=True,
+                models=[model_stack.DiscoveredModel(cli="agy", model_id="gemini-known")],
+            ),
+            "codex": model_stack.CliCatalogEntry(
+                binary="codex", ok=True,
+                models=[model_stack.DiscoveredModel(cli="codex", model_id="gpt-known")],
+            ),
+            "omp": model_stack.CliCatalogEntry(
+                binary="omp", ok=True,
+                models=[model_stack.DiscoveredModel(cli="omp", model_id="vendor/grok-known")],
+            ),
+            "claude": model_stack.CliCatalogEntry(
+                binary="claude", ok=True,
+                models=[model_stack.DiscoveredModel(cli="claude", model_id="sonnet-known")],
+            ),
+        })
+        home = Path(os.environ["HFLOW_HOME"])
+        (home / "model-catalog.json").write_text(json.dumps(catalog.to_dict()), encoding="utf-8")
+        (home / "config.json").write_text(json.dumps({
+            "model_stack": {"pins": {"codex": "gpt-missing"}},
+        }), encoding="utf-8")
+        help_by_cli = {
+            "agy": "--print --dangerously-skip-permissions --mode --sandbox --model",
+            "codex": "--sandbox --json --model",
+            "omp": "--print --auto-approve --approval-mode --model",
+            "claude": "--print --dangerously-skip-permissions --permission-mode --tools --strict-mcp-config --model",
+        }
+
+        def run_probe(runner: str):
+            cli = runner.split(":", 1)[0]
+            proc = self._help(help_by_cli[cli])
+            with patch("hflow.resources.shutil.which", return_value=f"/bin/{cli}"), \
+                    patch("hflow.resources.subprocess.run", return_value=proc):
+                return self.resources.probe_runner_health(runner, force=True)
+
+        missing = run_probe("agy:gemini-missing")
+        self.assertEqual(missing.failure_domain, "model_not_found")
+        self.assertEqual(missing.status, "degraded")
+        self.assertIn("gemini-missing", missing.reason)
+        self.assertFalse(missing.is_usable())
+        self.assertTrue(run_probe("agy:gemini-known").is_usable())
+        pinned = run_probe("codex")
+        self.assertEqual(pinned.failure_domain, "model_not_found")
+        self.assertIn("gpt-missing", pinned.reason)
+        self.assertEqual(run_probe("omp:vendor/grok-known").failure_domain, "")
+        self.assertEqual(run_probe("claude:sonnet-missing").failure_domain, "model_not_found")
+
+    def test_failure_rules_cover_model_clap_and_quota_phrases(self) -> None:
+        from hflow.resources import detect_quota_exhausted
+
+        with patch("hflow.resources.time.time", return_value=5_000):
+            for reason in (
+                "no such model",
+                "unrecognized model 'demo'",
+                "model not supported",
+                "not available in your plan",
+                "not supported by this account",
+                "invalid model demo",
+                "unknown model demo",
+                "retired model demo",
+            ):
+                with self.subTest(reason=reason):
+                    health = self.resources.record_runtime_failure("codex", reason)
+                    self.assertEqual(health.failure_domain, "model_not_found")
+                    self.assertEqual(health.status, "degraded")
+            for reason in (
+                "unexpected argument '--force'",
+                "unexpected value 'nope'",
+                "invalid value for '--model'",
+            ):
+                with self.subTest(reason=reason):
+                    health = self.resources.record_runtime_failure("codex", reason)
+                    self.assertEqual(health.failure_domain, "cli_compat")
+                    self.assertEqual(health.status, "blocked")
+            for reason in (
+                "100% of your weekly limit",
+                "used all your messages",
+                "usage hard cap reached",
+            ):
+                with self.subTest(reason=reason):
+                    health = self.resources.record_runtime_failure("agy", reason)
+                    self.assertEqual(health.failure_domain, "quota_exhausted")
+                    self.assertIsNotNone(detect_quota_exhausted(reason))
+        self.assertIsNone(detect_quota_exhausted("Only 12% of your weekly limit remaining"))
+        self.assertIsNone(detect_quota_exhausted("weekly limit: only 4% left"))
+
+    def test_grok_block_message_describes_mainline_lock(self) -> None:
+        path = Path(os.environ["HFLOW_HOME"]) / "config.json"
+        path.write_text(json.dumps({
+            "model_stack": {"slots": {"lab": {
+                "cli": "grok", "family": "claude", "fallback_model": "claude-sonnet-4",
+            }}},
+        }), encoding="utf-8")
+        health = self.resources.probe_runner_health("lab", force=True)
+        self.assertEqual(health.status, "blocked")
+        self.assertIn("long-context", health.reason)
+        self.assertIn("cross-channel", health.reason)
+        self.assertNotIn("4.7@500k", health.reason)
+
+    def test_launch_layer_allows_catalog_verified_bare_grok_long_context(self) -> None:
+        from hflow import model_stack, v1_driver
+
+        catalog = model_stack.CatalogSnapshot(
+            clis={
+                "grok": model_stack.CliCatalogEntry(
+                    binary="/usr/local/bin/grok",
+                    ok=True,
+                    models=[
+                        model_stack.DiscoveredModel(
+                            cli="grok",
+                            model_id="grok-5",
+                            family="grok",
+                            context_tokens=1_000_000,
+                            source="grok-cli",
+                        ),
+                        model_stack.DiscoveredModel(
+                            cli="grok",
+                            model_id="grok-5-fast",
+                            family="grok",
+                            context_tokens=1_000_000,
+                            source="grok-cli",
+                        ),
+                    ],
+                ),
+            },
+        )
+        model_stack.save_catalog(catalog)
+        stack = model_stack.ModelStack()
+        self.assertEqual(v1_driver.runner_model_block_reason(stack, "grok", "grok-5"), "")
+        self.assertTrue(v1_driver.runner_model_block_reason(stack, "grok", "grok-5-fast"))
+        self.assertTrue(v1_driver.runner_model_block_reason(stack, "grok", "grok-9"))
+        profile = self.resources._profile("grok")
+        self.assertIsNotNone(profile)
+        self.assertEqual(profile.model_id, "grok-5")
+        explicit_profile = self.resources._profile("grok:grok-5")
+        self.assertIsNotNone(explicit_profile)
+        self.assertEqual(explicit_profile.model_id, "grok-5")
+
+    def test_disabled_models_on_builtin_cursor_slot_blocks_launch_in_both_drivers(self) -> None:
+        from hflow import model_stack, v1_driver
+
+        catalog = model_stack.CatalogSnapshot(
+            clis={
+                "cursor-agent": model_stack.CliCatalogEntry(
+                    binary="/usr/local/bin/cursor-agent",
+                    ok=True,
+                    models=[
+                        model_stack.DiscoveredModel(
+                            cli="cursor-agent",
+                            model_id="grok-4.7-xhigh-v2",
+                            family="grok",
+                            source="cursor-cli",
+                        ),
+                    ],
+                ),
+            },
+        )
+        model_stack.save_catalog(catalog)
+        cfg_path = Path(os.environ["HFLOW_HOME"]) / "config.json"
+        cfg_path.write_text(json.dumps({
+            "executors": {"cursor-agent": {"disabled_models": ["grok-4.7-xhigh-v2"]}},
+        }), encoding="utf-8")
+        self.assertIsNone(self.resources._profile("cursor-mid"))
+        with self.assertRaises(ValueError):
+            v1_driver._interactive_runner_command("cursor-mid", "go", Path(os.environ["HFLOW_HOME"]), os.environ["HFLOW_HOME"])
+
+        # F06-launch-legacy-override: legacy cursor_models & HFLOW_CURSOR_MODELS_JSON cannot bypass disabled_models / global_exclude_patterns
+        cfg_path.write_text(json.dumps({
+            "cursor_models": {"cursor-mid": "grok-4.7-xhigh-v2"},
+            "executors": {"cursor-agent": {"disabled_models": ["grok-4.7-xhigh-v2"]}},
+        }), encoding="utf-8")
+        self.assertIsNone(self.resources._profile("cursor-mid"))
+        with self.assertRaises(ValueError):
+            v1_driver._interactive_runner_command("cursor-mid", "go", Path(os.environ["HFLOW_HOME"]), os.environ["HFLOW_HOME"])
+        self.assertEqual(v1_driver.effective_cursor_tier_models(unified=False).get("cursor-mid"), "")
+
+        cfg_path.write_text(json.dumps({
+            "model_stack": {"global_exclude_patterns": ["*grok-4.7-xhigh*"]},
+        }), encoding="utf-8")
+        with patch.dict(os.environ, {"HFLOW_CURSOR_MODELS_JSON": json.dumps({"cursor-mid": "grok-4.7-xhigh-v2"})}, clear=False):
+            self.assertIsNone(self.resources._profile("cursor-mid"))
+            with self.assertRaises(ValueError):
+                v1_driver._interactive_runner_command("cursor-mid", "go", Path(os.environ["HFLOW_HOME"]), os.environ["HFLOW_HOME"])
+            self.assertEqual(v1_driver.effective_cursor_tier_models(unified=False).get("cursor-mid"), "")
+
+        # F06-launch-tier-map: disabling cursor-high must not short-circuit cursor-mid policy evaluation
+        cfg_path.write_text(json.dumps({
+            "model_stack": {
+                "disabled_slots": ["cursor-high"],
+                "global_exclude_patterns": ["*grok-4.7-xhigh*"],
+            },
+        }), encoding="utf-8")
+        tier_map = v1_driver.effective_cursor_tier_models(unified=False)
+        self.assertNotIn("cursor-high", tier_map)
+        self.assertEqual(tier_map.get("cursor-mid"), "")
+
+        # F06-launch-confirmed-empty: confirmed empty catalog blocks built-in cursor-mid for BOTH legacy and unified
+        empty_catalog = model_stack.CatalogSnapshot(
+            clis={
+                "cursor-agent": model_stack.CliCatalogEntry(
+                    binary="/usr/local/bin/cursor-agent",
+                    ok=True,
+                    snapshot_unconfirmed=False,
+                    default_model="",
+                    models=[],
+                ),
+            },
+        )
+        model_stack.save_catalog(empty_catalog)
+        cfg_path.write_text(json.dumps({}), encoding="utf-8")
+        for unified_flag in (False, True):
+            with patch.object(v1_driver, "cursor_agent_is_unified", return_value=unified_flag):
+                self.assertIsNone(self.resources._profile("cursor-mid"), f"unified={unified_flag}")
+                with self.assertRaises(ValueError):
+                    v1_driver._interactive_runner_command("cursor-mid", "go", Path(os.environ["HFLOW_HOME"]), os.environ["HFLOW_HOME"])
+
+        # Confirmed empty catalog blocks even native / pinned built-in slots in both drivers
+        cfg_path.write_text(json.dumps({
+            "model_stack": {
+                "slots": {"cursor-mid": {"policy": "native"}},
+                "pins": {"cursor-high": "claude-opus-5-5-high"},
+            },
+        }), encoding="utf-8")
+        for unified_flag in (False, True):
+            with patch.object(v1_driver, "cursor_agent_is_unified", return_value=unified_flag):
+                self.assertIsNone(self.resources._profile("cursor-mid"))
+                self.assertIsNone(self.resources._profile("cursor-high"))
+                with self.assertRaises(ValueError):
+                    v1_driver._interactive_runner_command("cursor-mid", "go", Path(os.environ["HFLOW_HOME"]), os.environ["HFLOW_HOME"])
+                with self.assertRaises(ValueError):
+                    v1_driver._interactive_runner_command("cursor-high", "go", Path(os.environ["HFLOW_HOME"]), os.environ["HFLOW_HOME"])
+
+        # Native Cursor slot with valid non-empty confirmed default model MUST still launch cleanly in ResourceManager
+        nonempty_catalog = model_stack.CatalogSnapshot(
+            clis={
+                "cursor-agent": model_stack.CliCatalogEntry(
+                    binary="/usr/local/bin/cursor-agent",
+                    ok=True,
+                    default_model="grok-4.7-xhigh",
+                    models=[
+                        model_stack.DiscoveredModel(
+                            cli="cursor-agent", model_id="grok-4.7-xhigh", family="grok", source="cursor-cli",
+                        ),
+                    ],
+                ),
+            },
+        )
+        model_stack.save_catalog(nonempty_catalog)
+        cfg_path.write_text(json.dumps({
+            "model_stack": {"slots": {"cursor-mid": {"policy": "native"}}},
+        }), encoding="utf-8")
+        for unified_flag in (False, True):
+            with patch.object(v1_driver, "cursor_agent_is_unified", return_value=unified_flag):
+                prof = self.resources._profile("cursor-mid")
+                self.assertIsNotNone(prof, f"native cursor-mid failed for unified={unified_flag}")
+                self.assertEqual(prof.model_id, "")
+                cmd = self.resources.build_headless_cmd("cursor-mid", "go")
+                self.assertNotIn("--model", cmd)
+
+        # deny_providers applies to Cursor & AGY legacy overrides too
+        cfg_path.write_text(json.dumps({
+            "cursor_models": {"cursor-mid": "blocked/grok-4.7-xhigh"},
+            "model_stack": {
+                "slots": {
+                    "cursor-mid": {"deny_providers": ["blocked"]},
+                    "agy": {"deny_providers": ["blocked"]},
+                },
+            },
+        }), encoding="utf-8")
+        with patch.dict(os.environ, {"HFLOW_AGY_MODEL": "blocked/gemini-neon"}, clear=False):
+            stack_dp = model_stack.ModelStack()
+            self.assertNotEqual(stack_dp.resolve_slot("cursor-mid", refresh=False).model_id, "blocked/grok-4.7-xhigh")
+            self.assertNotEqual(stack_dp.resolve_slot("agy", refresh=False).model_id, "blocked/gemini-neon")
+
+        # Unified cursor-glm cannot rewrite to disabled glm-5.2-high
+        cfg_path.write_text(json.dumps({
+            "cursor_unified_models": {"cursor-glm": "claude-opus-5-5-high"},
+            "executors": {"cursor-agent": {"disabled_models": ["glm-5.2-high"]}},
+        }), encoding="utf-8")
+        with patch.object(v1_driver, "cursor_agent_is_unified", return_value=True):
+            self.assertIsNone(self.resources._profile("cursor-glm"))
+
+        # Disabling cursor-mid must not cause KeyError in resolve_cursor_model("cursor-high")
+        cfg_path.write_text(json.dumps({
+            "model_stack": {"disabled_slots": ["cursor-mid"]},
+        }), encoding="utf-8")
+        self.assertTrue(v1_driver.resolve_cursor_model("cursor-high", unified=False))
+
+        # F06-launch-cursor-provider-metadata: unprefixed Cursor model with catalog provider="approved" passes allow_providers=["approved"]
+        prov_catalog = model_stack.CatalogSnapshot(
+            clis={
+                "cursor-agent": model_stack.CliCatalogEntry(
+                    binary="/usr/local/bin/cursor-agent",
+                    ok=True,
+                    default_model="grok-4.7-xhigh",
+                    models=[
+                        model_stack.DiscoveredModel(
+                            cli="cursor-agent",
+                            model_id="grok-4.7-xhigh",
+                            provider="approved",
+                            family="grok",
+                            source="cursor-cli",
+                        ),
+                    ],
+                ),
+            },
+        )
+        model_stack.save_catalog(prov_catalog)
+        for policy_mode in ("track_latest", "native"):
+            cfg_path.write_text(json.dumps({
+                "model_stack": {
+                    "slots": {"cursor-mid": {"policy": policy_mode, "allow_providers": ["approved"]}},
+                },
+            }), encoding="utf-8")
+            for unified_flag in (False, True):
+                with patch.object(v1_driver, "cursor_agent_is_unified", return_value=unified_flag):
+                    prof = self.resources._profile("cursor-mid")
+                    self.assertIsNotNone(prof, f"policy={policy_mode} unified={unified_flag}")
+                    cmd = self.resources.build_headless_cmd("cursor-mid", "go")
+                    if policy_mode == "native":
+                        self.assertNotIn("--model", cmd)
+
+        # F06-launch-confirmed-empty-non-cursor: confirmed empty catalog blocks AGY & Grok in both drivers
+        empty_non_cursor = model_stack.CatalogSnapshot(
+            clis={
+                "agy": model_stack.CliCatalogEntry(binary="agy", ok=True, snapshot_unconfirmed=False, default_model="", models=[]),
+                "grok": model_stack.CliCatalogEntry(binary="grok", ok=True, snapshot_unconfirmed=False, default_model="", models=[]),
+            },
+        )
+        model_stack.save_catalog(empty_non_cursor)
+        cfg_path.write_text(json.dumps({}), encoding="utf-8")
+        with patch.dict(os.environ, {"HFLOW_AGY_MODEL": "gemini-4-neon-xhigh"}, clear=False):
+            self.assertIsNone(self.resources._profile("agy"))
+            self.assertIsNone(self.resources._profile("grok"))
+            with self.assertRaises(ValueError):
+                v1_driver._interactive_runner_command("agy", "go", Path(os.environ["HFLOW_HOME"]), os.environ["HFLOW_HOME"])
+            with self.assertRaises(ValueError):
+                v1_driver._interactive_runner_command("grok", "go", Path(os.environ["HFLOW_HOME"]), os.environ["HFLOW_HOME"])
 

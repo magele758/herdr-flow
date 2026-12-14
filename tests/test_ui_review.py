@@ -479,6 +479,14 @@ class ReviewerSelectionAndCommandTests(unittest.TestCase):
     def setUp(self) -> None:
         self._tmp = tempfile.TemporaryDirectory(prefix="test-ui-review-sel-")
         self.tmp = Path(self._tmp.name)
+        env = mock.patch.dict(os.environ, {
+            "HFLOW_HOME": str(self.tmp),
+            ENV_HFLOW_UI_VERIFY_REVIEWER: "",
+            ENV_HFLOW_UI_VERIFY_MODEL: "",
+            ENV_HFLOW_UI_VERIFY_EFFORT: "",
+        })
+        env.start()
+        self.addCleanup(env.stop)
         self.stack = model_stack.ModelStack(catalog=_sample_agy_catalog(), config={}, env={})
 
     def tearDown(self) -> None:
@@ -612,6 +620,130 @@ class ReviewerSelectionAndCommandTests(unittest.TestCase):
                 resources=resources, model_stack_obj=self.stack,
             )
             self.assertEqual(sel_no_vid.effective_tier, "keyframes")
+
+    def test_agy_pin_requires_catalog_membership(self) -> None:
+        present = "gemini-4-neon-medium"
+        missing = "gemini-4-hydrogen-high"
+        empty_agy_catalog = model_stack.CatalogSnapshot(clis={
+            "agy": model_stack.CliCatalogEntry(binary="agy", ok=True),
+        })
+        for catalog, pin, expected_model, expected_effort in (
+            (_sample_agy_catalog(), present, present, "medium"),
+            (_sample_agy_catalog(), missing, "gemini-4-carbon-low", "low"),
+            (empty_agy_catalog, missing, "", ""),
+        ):
+            with self.subTest(pin=pin, expected=expected_model):
+                stack = model_stack.ModelStack(
+                    catalog=catalog,
+                    config={"model_stack": {"pins": {"agy": pin}}},
+                    env={},
+                )
+                selection = ui_review.resolve_vlm_reviewer(
+                    resources=_FakeResources({"agy"}, stack=stack), model_stack_obj=stack,
+                )
+                self.assertEqual(selection.cli, "agy")
+                self.assertEqual(selection.model_id, expected_model)
+                self.assertEqual(selection.effort, expected_effort)
+
+    def test_agy_prefers_newer_version_over_preferred_subfamily(self) -> None:
+        older = "gemini-4-carbon-low"
+        for newer in ("gemini-5-ultra-max", "gemini-5-krypton-high"):
+            with self.subTest(newer=newer):
+                catalog = model_stack.CatalogSnapshot(clis={
+                    "agy": model_stack.CliCatalogEntry(
+                        binary="agy",
+                        ok=True,
+                        default_model=older,
+                        models=[model_stack.parse_model_attributes("agy", m) for m in (older, newer)],
+                    ),
+                })
+                stack = model_stack.ModelStack(catalog=catalog, config={}, env={})
+                selection = ui_review.resolve_vlm_reviewer(
+                    risk_tier="medium", resources=_FakeResources({"agy"}, stack=stack), model_stack_obj=stack,
+                )
+                self.assertEqual(selection.model_id, newer)
+
+    def test_agy_command_uses_manifest_and_catalog_effort_suffixes(self) -> None:
+        manifest_dir = self.tmp / "executors"
+        manifest_dir.mkdir()
+        (manifest_dir / "agy.json").write_text(
+            json.dumps({"effort_map": {"supported_order": ["very-deep", "low"]}}), encoding="utf-8",
+        )
+        bare_id = "gemini-5-krypton"
+        catalog_effort_id = "gemini-5-krypton-adaptive"
+        catalog = model_stack.CatalogSnapshot(clis={
+            "agy": model_stack.CliCatalogEntry(
+                binary="agy",
+                ok=True,
+                models=[
+                    model_stack.parse_model_attributes("agy", bare_id),
+                    model_stack.parse_model_attributes("agy", catalog_effort_id, effort="adaptive"),
+                ],
+            ),
+        })
+        stack = model_stack.ModelStack(catalog=catalog, config={}, env={})
+
+        for model_id, expect_flag in (
+            (bare_id, True),
+            ("gemini-5-ultra-max", False),
+            ("gemini-5-krypton-ULTRA", False),
+            ("openrouter/gemini-5-krypton-very-deep@200k", False),
+            (catalog_effort_id, False),
+        ):
+            with self.subTest(model_id=model_id):
+                cmd = ui_review.build_vlm_review_cmd(
+                    ui_review.ReviewerSelection(cli="agy", model_id=model_id, effort="low"),
+                    staged_media_dir=self.tmp, schema_file=self.tmp / "schema.json", prompt="Inspect", stack=stack,
+                )
+                self.assertEqual(cmd[cmd.index("--model") + 1], model_id)
+                if expect_flag:
+                    self.assertIn("--effort", cmd)
+                    self.assertEqual(cmd[cmd.index("--effort") + 1], "low")
+                else:
+                    self.assertNotIn("--effort", cmd)
+
+    def test_reviewer_resolves_configured_slot_to_cli(self) -> None:
+        stack = model_stack.ModelStack(
+            catalog=_sample_agy_catalog(),
+            config={
+                "model_stack": {"slots": {
+                    "codex-vision": {"cli": "codex", "family": "openai"},
+                    "codex": {"cli": "claude", "family": "claude"},
+                }},
+                "executors": {"codex": {"bin": "test-codex"}},
+            },
+            env={},
+        )
+        selection = ui_review.resolve_vlm_reviewer(
+            UiVerifyPolicy(reviewer="codex-vision:gpt-5.4", review_mode="video"),
+            has_video=True, video_duration_secs=8,
+            resources=_FakeResources({"codex"}, stack=stack), model_stack_obj=stack,
+        )
+        self.assertEqual(selection.cli, "codex")
+        self.assertEqual(selection.binary, "test-codex")
+        self.assertEqual(selection.runner_id, "codex:gpt-5.4")
+        self.assertEqual(selection.capability, "image_only")
+        self.assertEqual(selection.effective_tier, "keyframes")
+
+        direct_slot = ui_review.ReviewerSelection(
+            cli="codex-vision", binary=selection.binary, model_id=selection.model_id,
+        )
+        for reviewer in (selection, direct_slot):
+            with self.subTest(cli=reviewer.cli):
+                cmd = ui_review.build_vlm_review_cmd(
+                    reviewer, staged_media_dir=self.tmp, schema_file=self.tmp / "schema.json", prompt="Inspect", stack=stack,
+                )
+                self.assertEqual(cmd[:4], ["test-codex", "--ask-for-approval", "never", "exec"])
+
+    def test_reviewer_resolves_executor_manifest_alias_to_cli(self) -> None:
+        selection = ui_review.resolve_vlm_reviewer(
+            UiVerifyPolicy(reviewer="claude-code:sonnet"),
+            resources=_FakeResources({"claude"}, stack=self.stack), model_stack_obj=self.stack,
+        )
+        self.assertEqual(selection.runner_id, "claude:sonnet")
+        self.assertEqual(selection.cli, "claude")
+        self.assertEqual(selection.binary, "claude")
+        self.assertEqual(selection.capability, "image_only")
 
     def test_reviewer_precedence_policy_over_env_over_config_over_auto(self) -> None:
         cfg_stack = model_stack.ModelStack(

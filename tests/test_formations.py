@@ -12,12 +12,14 @@ import time
 import unittest
 from unittest.mock import patch
 
+from hflow import adapt_hooks, adapt_observer, model_stack, v1_driver
 from hflow.comms import EventComms
 from hflow.contracts import (
     AuditVerdict, CloseoutPolicy, DeliveryPolicy, DeliveryResult, EventEmitter, ExecutionSpec,
     QaPolicy, RunnerProfile, VerifyResult,
 )
-from hflow.formations import FormationOrchestrator, _HYPOTHESES, resolve_formation
+from hflow.executor import HerdrFleetWorkerExecutor
+from hflow.formations import FormationOrchestrator, WorkerTask, _Attempt, _HYPOTHESES, resolve_formation
 from hflow.ledger import Ledger, LedgerConflictError
 from hflow.memory import SharedMemory, materialize_worktree
 from hflow.resources import ResourceManager
@@ -25,7 +27,7 @@ from hflow.resources import ResourceManager
 
 def git(repo, *args):
     return subprocess.run(
-        ["git", "-C", str(repo), *args], check=True, capture_output=True, text=True,
+        ["git", "-C", str(repo), *args], stdin=subprocess.DEVNULL, check=True, capture_output=True, text=True,
     ).stdout.strip()
 
 
@@ -206,6 +208,113 @@ class RoutingTests(unittest.TestCase):
                 routed = resolve_formation(self.spec(phrase, **kwargs))
                 self.assertEqual(routed if isinstance(expected, tuple) else routed[0], expected)
 
+    def test_attempt_telemetry_uses_slot_binding_for_wrapped_executors(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            codex = str(root / "bin" / "my-codex")
+            cursor = str(root / "bin" / "my-cursor")
+            ledger = Ledger(root / "ledger.sqlite3", root / "runs")
+            stack = model_stack.ModelStack(
+                config={
+                    "executors": {"codex": {"bin": codex}, "cursor-agent": {"bin": cursor}},
+                    "model_stack": {"slots": {
+                        "codex-vision": {"cli": "codex", "policy": "track_latest"},
+                        "cursor-review": {"cli": "cursor", "policy": "track_family"},
+                    }},
+                },
+                catalog=model_stack.CatalogSnapshot(clis={
+                    "cursor-agent": model_stack.CliCatalogEntry(binary=cursor, ok=True, unified=True),
+                }),
+                env={"HFLOW_HOME": directory},
+            )
+            orch = FormationOrchestrator(
+                self.spec(formation="solo", repo_path=directory), None, ledger=ledger,
+                resources=ResourceManager(ledger, model_stack_instance=stack),
+            )
+            observer = adapt_observer.InFlightObserver()
+            observer.emit(adapt_observer.ObservationEvent(
+                cli="codex", attempt_id="att-vision", source="jsonl", signal_kind="model_served",
+                provider_reported_model="served-model", scope_id="observed-scope",
+            ))
+            cases = (
+                ("codex-vision", codex, "codex", "track_latest", "codex", "observed-scope", "att-vision"),
+                ("cursor-review", cursor, "cursor-agent", "track_family", "unified", "task-default", "att-review"),
+                ("codex:requested-model", codex, "codex", "explicit", "codex", "task-default", "att-explicit"),
+            )
+            with patch("hflow.adapt_observer.get_global_observer", return_value=observer):
+                for runner, binary, cli, policy, dialect, scope, attempt_id in cases:
+                    with self.subTest(runner=runner):
+                        orch._profiles[runner] = RunnerProfile(runner, "mock", binary, "requested-model", "gpt")
+                        attempt = _Attempt(WorkerTask(
+                            "shard", runner, directory, attempt_id=attempt_id, task_id="task-default",
+                        ))
+                        orch._record_attempt_telemetry(attempt, ok=True)
+                        row = ledger._one(
+                            "SELECT cli, model_id, policy, dialect, scope_id FROM runner_telemetry WHERE runner_id = ?",
+                            (runner,),
+                        )
+                        self.assertIsNotNone(row)
+                        self.assertEqual(tuple(row), (cli, "requested-model", policy, dialect, scope))
+                        self.assertIn(
+                            f"{runner}|{cli}:requested-model", ledger.summarize_runner_telemetry(group_by="slot_model"),
+                        )
+
+    def test_post_task_adapt_keeps_observations_from_overlapping_attempts(self):
+        with tempfile.TemporaryDirectory() as directory:
+            home = Path(directory)
+            task = WorkerTask(
+                "shard", "codex", directory, run_id="run-observed", task_id="task-observed", attempt_id="att-1",
+            )
+            attempts = (_Attempt(task), _Attempt(replace(task, attempt_id="att-2")))
+            kinds = ("flag_deprecation", "model_missing")
+            observer = adapt_observer.InFlightObserver()
+            for attempt, kind in zip(attempts, kinds):
+                self.assertTrue(observer.emit(adapt_observer.ObservationEvent(
+                    cli="codex", slot=task.name, run_id=task.run_id, attempt_id=attempt.task.attempt_id,
+                    scope_id="shared-cache-scope", signal_kind=kind, source="stderr",
+                )))
+
+            first_started = threading.Event()
+            release_first = threading.Event()
+            workers = []
+            run_check = adapt_hooks.run_post_task_check
+
+            def check(cli, **kwargs):
+                workers.append(threading.current_thread())
+                if kwargs["attempt_id"] == task.attempt_id:
+                    first_started.set()
+                    release_first.wait(2)
+                return run_check(cli, **kwargs)
+
+            env = {"HFLOW_HOME": directory, "HFLOW_DISABLE_ADAPT_HOOKS": "0"}
+            snapshot = {"status": "snapshot_unconfirmed", "fingerprint": "", "scope_id": "shared-cache-scope"}
+            with (
+                patch.dict(os.environ, env),
+                patch.object(adapt_observer, "get_global_observer", return_value=observer),
+                patch.object(adapt_hooks, "collect_cli_fingerprint", return_value=snapshot),
+                patch.object(adapt_hooks, "run_post_task_check", side_effect=check),
+            ):
+                orchestrator = FormationOrchestrator(self.spec(repo_path=directory), None)
+                try:
+                    orchestrator._schedule_post_task_adapt(attempts[0])
+                    self.assertTrue(first_started.wait(1))
+                    orchestrator._schedule_post_task_adapt(attempts[1])
+                finally:
+                    release_first.set()
+                    for worker in set(workers):
+                        worker.join(timeout=2)
+                        self.assertFalse(worker.is_alive())
+
+            self.assertEqual(observer.drain(), [])
+            persisted = [
+                (event["cli"], event["slot"], event["run_id"], event["attempt_id"], event["kind"])
+                for event in adapt_hooks.list_adapt_events(hflow_home=home)
+            ]
+            self.assertEqual(persisted, [
+                ("codex", "shard", "run-observed", "att-1", "flag_deprecation"),
+                ("codex", "shard", "run-observed", "att-2", "model_missing"),
+            ])
+
 
 class FormationTests(unittest.TestCase):
     def setUp(self):
@@ -214,7 +323,18 @@ class FormationTests(unittest.TestCase):
         self.root = Path(directory.name).resolve()
         hflow_home = self.root / "hflow-home"
         hflow_home.mkdir()
-        env_patch = patch.dict(os.environ, {"HFLOW_HOME": str(hflow_home)})
+        fake_home = self.root / "user-home"
+        fake_home.mkdir()
+        env_updates = {
+            "HFLOW_HOME": str(hflow_home),
+            "HOME": str(fake_home),
+            "CLAUDE_CONFIG_DIR": str(fake_home / ".claude"),
+            "ANTHROPIC_MODEL": "",
+            "ANTHROPIC_DEFAULT_SONNET_MODEL": "",
+            "ANTHROPIC_DEFAULT_OPUS_MODEL": "",
+            "ANTHROPIC_DEFAULT_HAIKU_MODEL": "",
+        }
+        env_patch = patch.dict(os.environ, env_updates)
         env_patch.start()
         self.addCleanup(env_patch.stop)
         self.repo = self.root / "repo"
@@ -1844,6 +1964,723 @@ class FormationTests(unittest.TestCase):
             ).execute()
         self.assertTrue(recovered["ok"], recovered)
         self.assertEqual(self.ledger.list_active_claims(workspace=ws), [])
+
+
+class AdaptHookWiringTests(unittest.TestCase):
+    setUp = FormationTests.setUp
+    spec = FormationTests.spec
+    orchestrator = FormationTests.orchestrator
+
+    def _prepared(self, attempt_id: str = "att-adapt-hook"):
+        spec = self.spec("solo")
+        orch = self.orchestrator(spec)
+        orch.no_viz = True
+        orch.mode = "solo"
+        record = self.ledger.create_run(spec, base_sha=self.base, resolved_mode="solo")
+        orch.run_id = record["run_id"]
+        orch.base_sha = self.base
+        orch._profiles["codex"] = RunnerProfile(
+            "codex", "mock", "codex", "requested-model", "gpt",
+        )
+        task = WorkerTask(
+            "shard", "codex", str(self.repo),
+            run_id=orch.run_id, task_id=spec.task_id, attempt_id=attempt_id,
+            role="shard", base_sha=self.base,
+        )
+        self.ledger.register_attempt(
+            orch.run_id, spec.task_id, attempt_id, runner="codex", role="shard", work_dir=str(self.repo),
+        )
+        attempt = _Attempt(task)
+        attempt.started_at = time.monotonic()
+        adapt_observer.get_global_observer().drain(attempt_id=attempt_id)
+        return orch, attempt
+
+    def test_complete_and_finish_stay_fast_when_hook_runner_blocks(self) -> None:
+        orch, attempt = self._prepared()
+        attempt_id = attempt.task.attempt_id
+        emitted = adapt_observer.get_global_observer().emit(adapt_observer.ObservationEvent(
+            cli="codex",
+            slot="shard",
+            attempt_id=attempt_id,
+            run_id=orch.run_id,
+            signal_kind="model_served",
+            source="jsonl",
+            requested_model="requested-model",
+            provider_reported_model="served-model",
+            detail="served-model",
+        ))
+        self.assertTrue(emitted)
+        task_calls: list[dict] = []
+        run_calls: list[dict] = []
+        task_entered = threading.Event()
+        run_entered = threading.Event()
+        release_task = threading.Event()
+        schedule_task = adapt_hooks.schedule_post_task_check
+        schedule_run = adapt_hooks.schedule_post_run_check
+        caller_thread = threading.get_ident()
+
+        def slow_task_runner(_cli, *, attempt_id="", **_kwargs):
+            if attempt_id:
+                task_entered.set()
+                release_task.wait(2)
+            else:
+                run_entered.set()
+            return {"changed": False, "events": []}
+
+        def track_task_schedule(cli, **kwargs):
+            task_calls.append({"cli": cli, "thread": threading.get_ident(), **kwargs})
+            return schedule_task(cli, **kwargs)
+
+        def track_run_schedule(run_id, **kwargs):
+            run_calls.append({"run_id": run_id, "thread": threading.get_ident(), **kwargs})
+            return schedule_run(run_id, **kwargs)
+
+        with (
+            patch("hflow.adapt_hooks.run_post_task_check", slow_task_runner),
+            patch("hflow.adapt_hooks.schedule_post_task_check", track_task_schedule),
+            patch("hflow.adapt_hooks.schedule_post_run_check", track_run_schedule),
+        ):
+            try:
+                started = time.perf_counter()
+                orch._complete(attempt)
+                complete_elapsed = time.perf_counter() - started
+                self.assertLess(complete_elapsed, 0.5, f"_complete blocked for {complete_elapsed:.3f}s")
+                self.assertTrue(task_entered.wait(1.0))
+                started = time.perf_counter()
+                finished = orch._finish({"ok": True})
+                finish_elapsed = time.perf_counter() - started
+                self.assertLess(finish_elapsed, 0.5, f"_finish blocked for {finish_elapsed:.3f}s")
+            finally:
+                release_task.set()
+            self.assertTrue(run_entered.wait(1.0))
+        self.assertEqual(finished["status"], "completed")
+        self.assertEqual(adapt_observer.get_global_observer().drain(attempt_id=attempt_id), [])
+        self.assertEqual(task_calls[0]["cli"], "codex")
+        self.assertEqual(task_calls[0]["slot"], "shard")
+        self.assertEqual(task_calls[0]["attempt_id"], attempt_id)
+        self.assertEqual(task_calls[0]["run_id"], orch.run_id)
+        self.assertEqual(task_calls[0]["observations"][0]["provider_reported_model"], "served-model")
+        self.assertEqual(task_calls[0]["thread"], caller_thread)
+        self.assertEqual(run_calls[0]["run_id"], orch.run_id)
+        self.assertEqual(run_calls[0]["clis"], ["codex"])
+        self.assertEqual(run_calls[0]["thread"], caller_thread)
+        events = self.ledger.list_events(orch.run_id, event_types=["job.finished"])
+        self.assertEqual(events[-1].payload.get("requested_model"), "requested-model")
+        self.assertEqual(events[-1].payload.get("provider_reported_model"), "served-model")
+        row = self.ledger._one(
+            "SELECT model_id FROM runner_telemetry WHERE runner_id = ? ORDER BY id DESC LIMIT 1",
+            ("codex",),
+        )
+        self.assertIsNotNone(row)
+        self.assertEqual(row["model_id"], "requested-model")
+
+    def test_disable_env_skips_drain_and_hooks(self) -> None:
+        orch, attempt = self._prepared("att-adapt-disabled")
+        attempt_id = attempt.task.attempt_id
+        self.assertTrue(adapt_observer.get_global_observer().emit(adapt_observer.ObservationEvent(
+            cli="codex", slot="shard", attempt_id=attempt_id, run_id=orch.run_id,
+            signal_kind="model_served", source="screen", detail="keep-me",
+        )))
+        called = threading.Event()
+
+        def mark(*_args, **_kwargs):
+            called.set()
+            return False
+
+        with (
+            patch.dict(os.environ, {"HFLOW_DISABLE_ADAPT_HOOKS": "1"}),
+            patch("hflow.adapt_hooks.schedule_post_task_check", mark),
+            patch("hflow.adapt_hooks.schedule_post_run_check", mark),
+        ):
+            orch._complete(attempt)
+            orch._finish({"ok": True})
+            self.assertFalse(called.wait(0.2))
+        left = adapt_observer.get_global_observer().drain(attempt_id=attempt_id)
+        self.assertEqual([event.detail for event in left], ["keep-me"])
+
+    def test_screen_and_headless_output_are_side_channeled(self) -> None:
+        seen: list[tuple] = []
+
+        class Recorder:
+            def observe_jsonl_line(self, line, **kwargs):
+                seen.append(("jsonl", line, kwargs))
+                return []
+
+            def observe_text_chunk(self, text, **kwargs):
+                seen.append(("text", text, kwargs))
+                return []
+
+        handle = {
+            "name": "shard",
+            "task": WorkerTask(
+                "shard", "codex:served-slot", ".",
+                run_id="run-side", task_id="task-side", attempt_id="att-side",
+            ),
+            "identity": type("Identity", (), {"attempt_id": "att-side", "run_id": "run-side"})(),
+        }
+        executor = object.__new__(HerdrFleetWorkerExecutor)
+        executor.resources = None
+        executor.spec = self.spec("solo")
+        with patch("hflow.adapt_observer.get_global_observer", return_value=Recorder()):
+            v1_driver._observe_screen_tail(
+                {"name": "shard", "runner": "codex:served-slot", "attempt_id": "att-side", "run_id": "run-side", "tid": "t1"},
+                "screen banner",
+            )
+            v1_driver._observe_screen_tail({"name": "shard", "runner": "codex"}, "")
+            executor._observe_captured_output(
+                handle,
+                stdout='{"type":"model"}\nplain banner',
+                stderr="stderr banner",
+            )
+            executor._observe_captured_output(handle, text='{"kind":"tail"}\nremote banner', source="screen")
+
+        self.assertEqual(seen[0][0], "text")
+        self.assertEqual(seen[0][1], "screen banner")
+        self.assertEqual(seen[0][2]["source"], "screen")
+        self.assertEqual(seen[0][2]["cli"], "codex")
+        self.assertEqual(seen[0][2]["slot"], "shard")
+        self.assertEqual(seen[0][2]["attempt_id"], "att-side")
+        self.assertEqual(seen[0][2]["requested_model"], "served-slot")
+        kinds = [(item[0], item[1]) for item in seen[1:]]
+        self.assertIn(("jsonl", '{"type":"model"}'), kinds)
+        self.assertIn(("text", "plain banner"), kinds)
+        self.assertIn(("text", "stderr banner"), kinds)
+        self.assertNotIn(("jsonl", '{"kind":"tail"}'), kinds)
+        self.assertIn(("text", '{"kind":"tail"}\nremote banner'), kinds)
+        stderr = next(item for item in seen if item[1] == "stderr banner")
+        self.assertEqual(stderr[2]["source"], "stderr")
+        self.assertEqual(stderr[2]["attempt_id"], "att-side")
+        self.assertEqual(stderr[2]["run_id"], "run-side")
+
+    def test_formation_canary_telemetry_and_failover_use_launched_handle_metadata(self) -> None:
+        from hflow import model_stack, resources as resources_mod
+
+        hflow_home = self.root / "canary-home"
+        hflow_home.mkdir()
+        catalog = model_stack.CatalogSnapshot(
+            clis={
+                "omp": model_stack.CliCatalogEntry(
+                    binary="omp",
+                    ok=True,
+                    models=[
+                        model_stack.DiscoveredModel(
+                            cli="omp", model_id="stable-gateway/glm-5",
+                            provider="stable-gateway", family="glm", source="omp",
+                        ),
+                        model_stack.DiscoveredModel(
+                            cli="omp", model_id="canary-gateway/glm-5",
+                            provider="canary-gateway", family="glm", source="omp",
+                        ),
+                    ],
+                ),
+            }
+        )
+        (hflow_home / "config.json").write_text(json.dumps({
+            "executors": {
+                "omp": {"supports_readonly": True},
+            },
+            "model_stack": {
+                "slots": {
+                    "omp": {
+                        "family": "glm",
+                        "include_patterns": [],
+                        "policy": "canary",
+                        "previous_stable": "stable-gateway/glm-5",
+                        "canary_model": "canary-gateway/glm-5",
+                        "canary_ratio": 0.5,
+                    }
+                }
+            }
+        }), encoding="utf-8")
+
+        with patch.dict(os.environ, {"HFLOW_HOME": str(hflow_home), "HFLOW_DISABLE_ADAPT_HOOKS": "1"}, clear=False):
+            model_stack.save_catalog(catalog)
+            rm = resources_mod.ResourceManager(self.ledger)
+
+            # Headless build captures exact launched canary telemetry_out without drifting.
+            headless_meta: dict[str, str] = {}
+            with patch("hflow.model_stack.random.random", return_value=0.1):
+                cmd = rm.build_headless_cmd("omp", "inspect", telemetry_out=headless_meta)
+            self.assertIn("canary-gateway/glm-5", cmd)
+            self.assertEqual(headless_meta["model_id"], "canary-gateway/glm-5")
+            self.assertEqual(headless_meta["quota_bucket"], "omp:canary-gateway")
+            self.assertEqual(headless_meta["policy"], "canary")
+
+            # Formation pre-selected profile had stable-gateway/glm-5, while launched handle ran canary-gateway/glm-5.
+            spec = self.spec("solo")
+            orch = self.orchestrator(spec)
+            orch.no_viz = True
+            orch.mode = "solo"
+            record = self.ledger.create_run(spec, base_sha=self.base, resolved_mode="solo")
+            orch.run_id = record["run_id"]
+            orch.base_sha = self.base
+            orch._profiles["omp"] = RunnerProfile(
+                id="omp", tier="low", adapter="omp", binary="omp",
+                model_id="stable-gateway/glm-5", model_family="glm",
+                quota_bucket="omp:stable-gateway",
+            )
+            self.ledger.register_attempt(
+                orch.run_id, spec.task_id, "att-canary", runner="omp", role="shard", work_dir=str(self.repo),
+            )
+            attempt = _Attempt(
+                WorkerTask("shard", "omp", str(self.repo), run_id=orch.run_id, task_id=spec.task_id, attempt_id="att-canary", role="shard", base_sha=self.base),
+                handle={"tid": "t-canary", "telemetry_meta": dict(headless_meta)},
+                sha=self.base,
+                started_at=time.monotonic() - 1.0,
+            )
+            with patch("hflow.model_stack.random.random", side_effect=AssertionError("must not resample canary")):
+                orch._complete(attempt, status="completed")
+
+            events = self.ledger.list_events(orch.run_id, event_types=["job.finished"])
+            self.assertEqual(events[-1].payload.get("requested_model"), "canary-gateway/glm-5")
+            slot_stats = self.ledger.summarize_runner_telemetry(group_by="slot_model")
+            self.assertIn("omp|omp:canary-gateway/glm-5", slot_stats)
+            self.assertNotIn("omp|omp:stable-gateway/glm-5", slot_stats)
+
+            # v3 quota exhaustion also records exact launched canary model and bucket without re-sampling.
+            with patch("hflow.model_stack.random.random", side_effect=AssertionError("must not resample canary")):
+                orch._record_quota_exhaustion(
+                    "omp", "usage limit reached", host_id="local", telemetry_meta=headless_meta,
+                )
+            self.assertIn("omp:canary-gateway", orch._exhausted_buckets)
+            self.assertNotIn("omp:stable-gateway", orch._exhausted_buckets)
+            incidents = [inc for inc in self.ledger.list_incidents() if inc["runner_id"] == "omp"]
+            self.assertTrue(incidents)
+            self.assertTrue(all(inc["model_id"] == "canary-gateway/glm-5" for inc in incidents))
+
+    def test_v3_cleanup_race_and_headless_audit_preserve_canary_telemetry_and_bucket(self) -> None:
+        from hflow import model_stack, resources as resources_mod
+
+        hflow_home = self.root / "canary-v3-home"
+        hflow_home.mkdir()
+        catalog = model_stack.CatalogSnapshot(
+            clis={
+                "omp": model_stack.CliCatalogEntry(
+                    binary="omp",
+                    ok=True,
+                    models=[
+                        model_stack.DiscoveredModel(
+                            cli="omp", model_id="stable-gateway/glm-5",
+                            provider="stable-gateway", family="glm", source="omp",
+                        ),
+                        model_stack.DiscoveredModel(
+                            cli="omp", model_id="canary-gateway/glm-5",
+                            provider="canary-gateway", family="glm", source="omp",
+                        ),
+                    ],
+                ),
+            }
+        )
+        (hflow_home / "config.json").write_text(json.dumps({
+            "executors": {
+                "omp": {"supports_readonly": True},
+            },
+            "model_stack": {
+                "slots": {
+                    "omp": {
+                        "family": "glm",
+                        "include_patterns": [],
+                        "policy": "canary",
+                        "previous_stable": "stable-gateway/glm-5",
+                        "canary_model": "canary-gateway/glm-5",
+                        "canary_ratio": 0.5,
+                    }
+                }
+            }
+        }), encoding="utf-8")
+
+        canary_meta = {
+            "cli": "omp",
+            "binary": "omp",
+            "model_id": "canary-gateway/glm-5",
+            "model_family": "glm",
+            "policy": "canary",
+            "dialect": "omp",
+            "quota_bucket": "omp:canary-gateway",
+        }
+
+        class CanaryQuotaExecutor(FakeExecutor):
+            def __init__(self, root: Path, ledger: Ledger) -> None:
+                super().__init__(root, ledger)
+                self.available_runners = ["omp", "omp:stable-gateway/glm-5", "codex", "claude"]
+                self.cleaned_handles: list[dict] = []
+
+            def spawn_worker(self, task: WorkerTask) -> dict:
+                handle = super().spawn_worker(task)
+                if task.runner == "omp":
+                    handle["telemetry_meta"] = dict(canary_meta)
+                elif task.runner == "omp:stable-gateway/glm-5":
+                    handle["telemetry_meta"] = {
+                        "cli": "omp", "binary": "omp", "model_id": "stable-gateway/glm-5",
+                        "model_family": "glm", "policy": "explicit", "dialect": "omp",
+                        "quota_bucket": "omp:stable-gateway",
+                    }
+                return handle
+
+            def wait_worker(self, handle: dict) -> dict:
+                task = handle["task"]
+                if task.runner == "omp":
+                    return {"ok": False, "status": "QUOTA_EXHAUSTED", "error": "Usage limit reached"}
+                return super().wait_worker(handle)
+
+            def cleanup_worker(self, handle: dict, *, prune_empty_worktree: bool = False) -> dict:
+                self.cleaned_handles.append(handle)
+                return {"ok": True}
+
+        with patch.dict(os.environ, {"HFLOW_HOME": str(hflow_home), "HFLOW_DISABLE_ADAPT_HOOKS": "1"}, clear=False):
+            model_stack.save_catalog(catalog)
+
+            # 1) _run_worker cleans up handle BEFORE _complete + failover; canary attribution must survive.
+            exec_cleanup = CanaryQuotaExecutor(self.root, self.ledger)
+            spec = self.spec(
+                "solo",
+                runners=["omp", "omp:stable-gateway/glm-5", "codex"],
+                qa_policy=QaPolicy(skip_audit=True, enable_quota_failover=True, max_quota_failovers=2),
+            )
+            orch = self.orchestrator(spec, executor=exec_cleanup)
+            orch.no_viz = True
+            orch.mode = "solo"
+            record = self.ledger.create_run(spec, base_sha=self.base, resolved_mode="solo")
+            orch.run_id = record["run_id"]
+            orch.base_sha = self.base
+            orch._profiles["omp"] = RunnerProfile(
+                id="omp", tier="low", adapter="omp", binary="omp",
+                model_id="stable-gateway/glm-5", model_family="glm",
+                quota_bucket="omp:stable-gateway",
+            )
+            orch._profiles["omp:stable-gateway/glm-5"] = RunnerProfile(
+                id="omp:stable-gateway/glm-5", tier="low", adapter="omp", binary="omp",
+                model_id="stable-gateway/glm-5", model_family="glm",
+                quota_bucket="omp:stable-gateway",
+            )
+            orch._profiles["codex"] = RunnerProfile(
+                id="codex", tier="high", adapter="codex", binary="codex",
+                model_id="gpt-5.4", model_family="openai", quota_bucket="openai",
+            )
+            first = orch._prepare("shard", "omp", mode="solo", base_sha=self.base, work_dir=str(self.repo))
+            with patch("hflow.model_stack.random.random", side_effect=AssertionError("must not resample canary")):
+                final = orch._run_worker_with_failover(
+                    first, pool=["omp", "omp:stable-gateway/glm-5", "codex"], mode="solo",
+                )
+            self.assertTrue(exec_cleanup.cleaned_handles)
+            self.assertEqual(final.task.runner, "omp:stable-gateway/glm-5")
+            self.assertIn("omp:canary-gateway", orch._exhausted_buckets)
+            self.assertNotIn("omp:stable-gateway", orch._exhausted_buckets)
+            finished_events = self.ledger.list_events(orch.run_id, event_types=["job.finished"])
+            omp_finished = [e for e in finished_events if e.payload.get("runner") == "omp"]
+            self.assertEqual(omp_finished[-1].payload.get("requested_model"), "canary-gateway/glm-5")
+            slot_stats = self.ledger.summarize_runner_telemetry(group_by="slot_model")
+            self.assertIn("omp|omp:canary-gateway/glm-5", slot_stats)
+            self.assertNotIn("omp|omp:stable-gateway/glm-5", slot_stats)
+            omp_incidents = [inc for inc in self.ledger.list_incidents() if inc["runner_id"] == "omp"]
+            self.assertTrue(omp_incidents)
+            self.assertTrue(all(inc["model_id"] == "canary-gateway/glm-5" for inc in omp_incidents))
+
+            # 2) Race callback forwards failed_bucket so healthy same-tier stable beats cross-tier codex.
+            race_ledger = Ledger(self.root / "race-canary.db")
+            race_exec = CanaryQuotaExecutor(self.root, race_ledger)
+            race_spec = self.spec(
+                "race",
+                runners=["omp", "claude", "omp:stable-gateway/glm-5", "codex"],
+                hypotheses=["h1", "h2"],
+                allow_same_family_race=True,
+                qa_policy=QaPolicy(skip_audit=True, enable_quota_failover=True, max_quota_failovers=2),
+            )
+            race_orch = self.orchestrator(race_spec, executor=race_exec, ledger=race_ledger)
+            race_orch.no_viz = True
+            race_orch._profiles["omp"] = RunnerProfile(
+                id="omp", tier="low", adapter="omp", binary="omp",
+                model_id="stable-gateway/glm-5", model_family="glm",
+                quota_bucket="omp:stable-gateway",
+            )
+            race_orch._profiles["omp:stable-gateway/glm-5"] = RunnerProfile(
+                id="omp:stable-gateway/glm-5", tier="low", adapter="omp", binary="omp",
+                model_id="stable-gateway/glm-5", model_family="glm",
+                quota_bucket="omp:stable-gateway",
+            )
+            race_orch._profiles["codex"] = RunnerProfile(
+                id="codex", tier="high", adapter="codex", binary="codex",
+                model_id="gpt-5.4", model_family="openai", quota_bucket="openai",
+            )
+            race_orch._profiles["claude"] = RunnerProfile(
+                id="claude", tier="high", adapter="claude", binary="claude",
+                model_id="claude-sonnet", model_family="claude", quota_bucket="anthropic",
+            )
+            with patch("hflow.model_stack.random.random", side_effect=AssertionError("must not resample canary")):
+                race_result = race_orch.execute()
+            failover_events = race_ledger.list_events(race_result["run_id"], event_types=["runner.failover"])
+            self.assertTrue(failover_events)
+            self.assertEqual(failover_events[0].payload.get("from_runner"), "omp")
+            self.assertEqual(failover_events[0].payload.get("to_runner"), "omp:stable-gateway/glm-5")
+            self.assertEqual(failover_events[0].payload.get("from_bucket"), "omp:canary-gateway")
+
+            # 3) Headless audit quota branch preserves audit_meta into incident and Formation._run_audit.
+            audit_ledger = Ledger(self.root / "audit-canary.db")
+            audit_spec = self.spec(
+                "audit",
+                runners=["codex"],
+                qa_policy=QaPolicy(skip_audit=False, enable_quota_failover=True, max_quota_failovers=1),
+            )
+            real_rm = resources_mod.ResourceManager(audit_ledger)
+            real_exec = HerdrFleetWorkerExecutor(audit_spec, ledger=audit_ledger, resources=real_rm)
+            quota_proc = subprocess.CompletedProcess(["omp"], 1, "", "Usage limit reached")
+            real_subproc_run = subprocess.run
+
+            def selective_run(cmd, *args, **kwargs):
+                if isinstance(cmd, list) and cmd and cmd[0] == "omp":
+                    return quota_proc
+                return real_subproc_run(cmd, *args, **kwargs)
+
+            with (
+                patch.object(
+                    model_stack.ModelStack,
+                    "_select_canary",
+                    side_effect=[True, AssertionError("must not resample")],
+                ),
+                patch("hflow.executor.subprocess.run", side_effect=selective_run),
+            ):
+                verdict_dict = real_exec.run_audit(str(self.repo), "omp", depth="strict", subject_sha=self.base)
+            self.assertIsInstance(verdict_dict, dict)
+            self.assertEqual(verdict_dict.get("failure_domain"), "quota_exhausted")
+            self.assertEqual(verdict_dict.get("telemetry_meta", {}).get("model_id"), "canary-gateway/glm-5")
+            self.assertEqual(verdict_dict.get("telemetry_meta", {}).get("quota_bucket"), "omp:canary-gateway")
+            audit_incidents = [inc for inc in audit_ledger.list_incidents() if inc["runner_id"] == "omp"]
+            self.assertTrue(audit_incidents)
+            self.assertTrue(all(inc["model_id"] == "canary-gateway/glm-5" for inc in audit_incidents))
+
+            audit_fake_exec = FakeExecutor(self.root, audit_ledger)
+            audit_fake_exec.available_runners = ["omp", "omp:stable-gateway/glm-5", "claude"]
+            audit_orch = self.orchestrator(audit_spec, executor=audit_fake_exec, ledger=audit_ledger)
+            audit_orch.no_viz = True
+            audit_orch.mode = "audit"
+            audit_orch.run_id = audit_ledger.create_run(audit_spec, base_sha=self.base, resolved_mode="audit")["run_id"]
+            audit_orch.base_sha = self.base
+            audit_orch._active_reviewers = ["omp", "omp:stable-gateway/glm-5", "claude"]
+            audit_orch._profiles["omp"] = RunnerProfile(
+                id="omp", tier="low", adapter="omp", binary="omp",
+                model_id="stable-gateway/glm-5", model_family="glm",
+                quota_bucket="omp:stable-gateway", supports_readonly=True,
+            )
+            audit_orch._profiles["omp:stable-gateway/glm-5"] = RunnerProfile(
+                id="omp:stable-gateway/glm-5", tier="low", adapter="omp", binary="omp",
+                model_id="stable-gateway/glm-5", model_family="glm",
+                quota_bucket="omp:stable-gateway", supports_readonly=True,
+            )
+            audit_orch._profiles["claude"] = RunnerProfile(
+                id="claude", tier="high", adapter="claude", binary="claude",
+                model_id="claude-sonnet", model_family="claude",
+                quota_bucket="anthropic", supports_readonly=True,
+            )
+            audit_calls: list[str] = []
+
+            def fake_run_audit(_work_dir, runner, **_kwargs):
+                audit_calls.append(runner)
+                if runner == "omp":
+                    return dict(verdict_dict)
+                return {"passed": True, "decision": True, "summary": "ok", "defects": [], "evidence_refs": []}
+
+            audit_orch.executor.run_audit = fake_run_audit
+            source = _Attempt(
+                WorkerTask("main", "codex", str(self.repo), run_id=audit_orch.run_id, task_id=audit_spec.task_id),
+                sha=self.base,
+            )
+            with patch("hflow.model_stack.random.random", side_effect=AssertionError("must not resample canary")):
+                verdict, _ = audit_orch._run_audit(
+                    source, "omp", kind="independent_audit", mode="audit",
+                    verification=VerifyResult("v", "", self.base, status="pass"),
+                )
+            self.assertTrue(verdict.passed)
+            self.assertEqual(audit_calls, ["omp", "omp:stable-gateway/glm-5"])
+            self.assertIn("omp:canary-gateway", audit_orch._exhausted_buckets)
+            self.assertNotIn("omp:stable-gateway", audit_orch._exhausted_buckets)
+            audit_incidents_after = [inc for inc in audit_ledger.list_incidents() if inc["runner_id"] == "omp"]
+            self.assertTrue(all(inc["model_id"] == "canary-gateway/glm-5" for inc in audit_incidents_after))
+
+            # 4) Headless audit TimeoutExpired carrying quota stderr + >40 lines of normal stdout
+            #    still emits quota verdict + audit_meta (stdout cannot push stderr out of the window).
+            timeout_ledger = Ledger(self.root / "audit-timeout-canary.db")
+            timeout_rm = resources_mod.ResourceManager(timeout_ledger)
+            timeout_exec = HerdrFleetWorkerExecutor(audit_spec, ledger=timeout_ledger, resources=timeout_rm)
+            noisy_stdout = "\n".join(f"normal progress line {i}" for i in range(60))
+
+            def timeout_quota_run(cmd, *args, **kwargs):
+                if isinstance(cmd, list) and cmd and cmd[0] == "omp":
+                    raise subprocess.TimeoutExpired(cmd, 30, output=noisy_stdout, stderr="Usage limit reached")
+                return real_subproc_run(cmd, *args, **kwargs)
+
+            with (
+                patch.object(
+                    model_stack.ModelStack,
+                    "_select_canary",
+                    side_effect=[True, AssertionError("must not resample")],
+                ),
+                patch("hflow.executor.subprocess.run", side_effect=timeout_quota_run),
+            ):
+                timeout_verdict = timeout_exec.run_audit(str(self.repo), "omp", depth="strict", subject_sha=self.base)
+            self.assertIsInstance(timeout_verdict, dict)
+            self.assertEqual(timeout_verdict.get("failure_domain"), "quota_exhausted")
+            self.assertEqual(timeout_verdict.get("telemetry_meta", {}).get("model_id"), "canary-gateway/glm-5")
+            self.assertEqual(timeout_verdict.get("telemetry_meta", {}).get("quota_bucket"), "omp:canary-gateway")
+            timeout_incs = [inc for inc in timeout_ledger.list_incidents() if inc["runner_id"] == "omp"]
+            self.assertEqual(len(timeout_incs), 1)
+            self.assertEqual(timeout_incs[0]["category"], "auth_or_quota")
+            self.assertEqual(timeout_incs[0]["model_id"], "canary-gateway/glm-5")
+
+            # 5) Incident ledger deduplicates per (fingerprint, runner_id, host_id, model_id),
+            #    keeping canary and stable errors separate instead of overwriting canary.
+            from hflow import selftest as selftest_mod
+            selftest_mod.record_incident(
+                timeout_ledger,
+                text="QUOTA_EXHAUSTED: Usage limit reached",
+                runner_id="omp", binary="omp", model_id="stable-gateway/glm-5",
+                source="headless_audit", failure_domain="quota_exhausted",
+            )
+            selftest_mod.record_incident(
+                timeout_ledger,
+                text="QUOTA_EXHAUSTED: Usage limit reached",
+                runner_id="omp", binary="omp", model_id="canary-gateway/glm-5",
+                source="headless_audit", failure_domain="quota_exhausted",
+            )
+            by_model = {inc["model_id"]: inc for inc in timeout_ledger.list_incidents() if inc["runner_id"] == "omp"}
+            self.assertEqual(set(by_model), {"canary-gateway/glm-5", "stable-gateway/glm-5"})
+            self.assertEqual(by_model["canary-gateway/glm-5"]["count"], 2)
+            self.assertEqual(by_model["stable-gateway/glm-5"]["count"], 1)
+
+            # 6) v3 Herdr interactive spawn respects model-level backoff stored in the executor's ledger DB.
+            herdr_ledger = Ledger(self.root / "herdr-backoff.db")
+            herdr_rm = resources_mod.ResourceManager(herdr_ledger)
+            herdr_rm.record_runtime_failure(
+                "omp", "usage limit reached", binary="omp", model_id="canary-gateway/glm-5", policy="canary",
+            )
+            herdr_exec = HerdrFleetWorkerExecutor(spec, ledger=herdr_ledger, resources=herdr_rm)
+            launched_cmds: list[list[str]] = []
+
+            def fake_hc_run(cmd, **_kwargs):
+                launched_cmds.append(list(cmd))
+                return subprocess.CompletedProcess(cmd, 0, json.dumps({"address": "t-herdr-1"}), "")
+
+            with (
+                patch.dict(os.environ, {"HC_TERMINAL_ID": "t-caller"}, clear=False),
+                patch.object(model_stack.ModelStack, "_select_canary", return_value=True),
+                patch.object(v1_driver, "run_cmd", side_effect=fake_hc_run),
+                patch.object(v1_driver, "hc_get", return_value={"turn": 0}),
+                patch.object(v1_driver, "settle_startup_trust_and_prompt"),
+                patch.object(v1_driver, "place_worker_windows"),
+            ):
+                herdr_handle = herdr_exec.spawn_worker(
+                    WorkerTask("shard", "omp", str(self.repo), run_id="run-herdr", task_id="t1", attempt_id="a1")
+                )
+            self.assertTrue(launched_cmds)
+            self.assertIn("stable-gateway/glm-5", launched_cmds[0])
+            self.assertNotIn("canary-gateway/glm-5", launched_cmds[0])
+            self.assertEqual(herdr_handle.get("telemetry_meta", {}).get("model_id"), "stable-gateway/glm-5")
+
+            # 7) Late canary quota error arriving AFTER rollback/pin to stable must NOT block pinned slot.
+            rollback_ledger = Ledger(self.root / "rollback-canary.db")
+            (hflow_home / "config.json").write_text(json.dumps({
+                "executors": {"omp": {"supports_readonly": True}},
+                "model_stack": {
+                    "pins": {"omp": "stable-gateway/glm-5"},
+                    "slots": {
+                        "omp": {
+                            "family": "glm",
+                            "include_patterns": [],
+                            "policy": "pin",
+                            "previous_stable": "stable-gateway/glm-5",
+                        }
+                    },
+                },
+            }), encoding="utf-8")
+            rollback_orch = self.orchestrator(spec, executor=FakeExecutor(self.root, rollback_ledger), ledger=rollback_ledger)
+            rollback_orch._record_quota_exhaustion(
+                "omp", "usage limit reached", host_id="local", telemetry_meta=canary_meta,
+            )
+            with (
+                patch.object(resources_mod.shutil, "which", return_value="/mock/omp"),
+                patch.object(resources_mod.ResourceManager, "_probe_cli", return_value=""),
+            ):
+                self.assertTrue(resources_mod.ResourceManager(rollback_ledger).probe_runner_health("omp").is_usable())
+                self.assertFalse(resources_mod.ResourceManager(rollback_ledger).probe_runner_health("omp:canary-gateway/glm-5").is_usable())
+
+            # 8) Real-time headless worker quota watch inspects stderr independently of 60+ noisy stdout lines
+            #    and continuous stdout heartbeats every 150ms.
+            import sys
+            script = (
+                "import sys, time\n"
+                "sys.stderr.write('Usage limit reached\\n')\n"
+                "sys.stderr.flush()\n"
+                "for i in range(80):\n"
+                "    sys.stdout.write(f'progress line {i}\\n')\n"
+                "sys.stdout.flush()\n"
+                "for i in range(100):\n"
+                "    sys.stdout.write(f'heartbeat {i}\\n')\n"
+                "    sys.stdout.flush()\n"
+                "    time.sleep(0.15)\n"
+            )
+            proc = subprocess.Popen(
+                [sys.executable, "-c", script],
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+                start_new_session=True,
+            )
+            try:
+                started = time.monotonic()
+                _, _, timed_out, stalled_match = timeout_exec._communicate_headless(proc, timeout=12)
+                elapsed = time.monotonic() - started
+            finally:
+                if proc.poll() is None:
+                    proc.kill()
+                    proc.wait(timeout=3)
+            self.assertFalse(timed_out)
+            self.assertTrue(stalled_match and "Usage limit reached" in stalled_match, stalled_match)
+            self.assertLess(elapsed, 6.0)
+
+            # 9) Remote scheduling admits a target node where canary is backed off and stable is healthy.
+            from hflow.contracts import FleetConfig, FleetNode
+            remote_sched_ledger = Ledger(self.root / "remote-sched-canary.db")
+            (hflow_home / "config.json").write_text(json.dumps({
+                "model_stack": {
+                    "slots": {
+                        "omp": {
+                            "family": "glm",
+                            "include_patterns": [],
+                            "policy": "canary",
+                            "previous_stable": "stable-gateway/glm-5",
+                            "canary_model": "canary-gateway/glm-5",
+                            "canary_ratio": 0.5,
+                        }
+                    }
+                }
+            }), encoding="utf-8")
+            remote_sched_rm = resources_mod.ResourceManager(remote_sched_ledger)
+            remote_sched_rm.record_runtime_failure(
+                "omp", "usage limit reached", host_id="ubuntu",
+                binary="omp", model_id="canary-gateway/glm-5", policy="canary",
+            )
+            remote_node = FleetNode("ubuntu", "ubuntu", is_local=False, online=True, available_clis=["omp"])
+            remote_spec = self.spec(
+                "solo",
+                runners=["omp"],
+                fleet=FleetConfig(target_host="ubuntu"),
+                qa_policy=QaPolicy(skip_audit=True),
+            )
+            remote_exec_stub = FakeExecutor(self.root, remote_sched_ledger)
+            remote_exec_stub.available_runners = None
+            remote_orch = self.orchestrator(remote_spec, executor=remote_exec_stub, ledger=remote_sched_ledger)
+            remote_orch.fleet_nodes = [remote_node]
+            with patch("hflow.model_stack.random.random", return_value=0.1):
+                admitted = remote_orch._runners()
+            self.assertIn("omp", admitted)
+            # When BOTH canary and stable are backed off on the remote node, admission rejects omp.
+            remote_sched_rm.record_runtime_failure(
+                "omp", "usage limit reached", host_id="ubuntu",
+                binary="omp", model_id="stable-gateway/glm-5", policy="canary",
+            )
+            with patch("hflow.model_stack.random.random", return_value=0.1):
+                rejected = remote_orch._runners()
+            self.assertNotIn("omp", rejected)
 
 
 if __name__ == "__main__":

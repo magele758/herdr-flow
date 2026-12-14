@@ -42,6 +42,7 @@ from .contracts import (
     new_id, resolve_machine_concurrency_limit, utc_now_iso,
 )
 from .delivery import DeliveryEngine, format_escalation_report
+from .executor_manifest import canonical_cli_name
 from .fleet import select_node
 from .ledger import Ledger, LedgerConflictError
 from .memory import SharedMemory, compare_verdicts, parse_strict_verdict_json, validate_board_dag
@@ -172,6 +173,8 @@ class _Attempt:
     dependencies: list[dict[str, Any]] | None = None
     teardown_failed: bool = False
     failover_count: int = 0
+    telemetry_meta: dict[str, str] = field(default_factory=dict)
+    telemetry_override: bool = False
 
 
 class _RunEvents:
@@ -426,6 +429,7 @@ class FormationOrchestrator:
         self._failover_lock = Lock()
         self._exhausted_runners: set[str] = set()
         self._exhausted_buckets: set[str] = set()
+        self._exhausted_runner_buckets: dict[str, str] = {}
         self._active_pool: list[str] = []
         self._active_reviewers: list[str] = []
         self._run_events = _RunEvents(self)
@@ -480,20 +484,41 @@ class FormationOrchestrator:
     def _family(self, runner: str) -> str:
         profile = self._profiles.get(runner)
         if profile is not None:
-            return profile.model_family
+            return "unknown" if str(profile.model_family or "").strip().lower() == "any" else profile.model_family
         if getattr(self.executor, "available_runners", None) is None and runner != "mock" and ":" not in runner:
             stack = model_stack.ModelStack()
             canon = model_stack.canonical_slot(runner)
             rule = stack.rules().get(canon)
-            if rule is not None and rule != model_stack.DEFAULT_SLOT_RULES.get(canon):
+            if rule is not None:
+                rule_fam = (rule.family or "").strip().lower()
                 try:
-                    resolved = stack.resolve_slot(canon, refresh=False)
-                    if resolved.model_family and resolved.model_family != "unknown":
-                        return resolved.model_family
+                    exec_meta = stack.executors().get(rule.cli) or {}
+                    if not str(exec_meta.get("model_flag") or "").strip() or (
+                        rule == model_stack.DEFAULT_SLOT_RULES.get(canon) and rule.effective_policy() == "native"
+                    ):
+                        native_mid, _ = stack.raw_native_default(rule.cli)
+                        return stack.native_model_family(
+                            rule.cli,
+                            native_mid,
+                            default_family=(
+                                "unknown"
+                                if rule_fam == "any"
+                                else str(exec_meta.get("default_family") or "unknown")
+                            ),
+                        )
+                    if rule != model_stack.DEFAULT_SLOT_RULES.get(canon):
+                        resolved = stack.resolve_slot(canon, refresh=False)
+                        fam = str(resolved.model_family or "").strip().lower()
+                        if fam:
+                            fam = "unknown" if fam == "any" else fam
+                            if fam != "unknown" or rule_fam == "any" or rule.cli == "claude":
+                                return fam
                 except Exception:
                     pass
-                if rule.family and rule.family != "unknown":
-                    return rule.family
+                if rule_fam == "any":
+                    return "unknown"
+                if rule_fam and rule_fam != "unknown":
+                    return rule_fam
         return runner_family(runner)
 
     def _candidate_ids(self, *, readonly: bool = False) -> list[str]:
@@ -610,7 +635,7 @@ class FormationOrchestrator:
         self, primary: str, pool: list[str], *, family: str = "", avoid: str = "",
     ) -> str:
         family = family or self._family(primary)
-        if family in ("", "unknown", "mock"):
+        if family in ("", "unknown", "any", "mock"):
             return ""
         with self._failover_lock:
             exhausted = set(self._exhausted_runners)
@@ -618,7 +643,7 @@ class FormationOrchestrator:
         eligible = [
             runner for runner in pool if runner != primary
             and _runner_id(runner) not in exhausted
-            and self._family(runner) not in (family, "", "unknown", "mock")
+            and self._family(runner) not in (family, "", "unknown", "any", "mock")
         ]
         preferred = [
             runner for runner in eligible
@@ -947,6 +972,7 @@ class FormationOrchestrator:
         if attempt.handle is None:
             return True
         handle = attempt.handle
+        self._capture_handle_telemetry(attempt, handle)
         attempt.handle = None
         cleanup_one = getattr(self.executor, "cleanup_worker", None)
         if not callable(cleanup_one):
@@ -1038,6 +1064,7 @@ class FormationOrchestrator:
         self._event("run.finished", **result)
         self._event("execution_finished", **result)
         self._publish_viz()
+        self._schedule_post_run_adapt()
         return result
 
     def _branch(self, name: str) -> str:
@@ -1168,11 +1195,26 @@ class FormationOrchestrator:
         if not attempt.started_at:
             attempt.started_at = time.monotonic()
         handle = attempt.handle
+        attempt.telemetry_override = False
+        self._capture_handle_telemetry(attempt, handle)
         tid = handle.get("terminal_id") or handle.get("tid") if isinstance(handle, dict) else getattr(handle, "terminal_id", "")
+        launch_fam = str(attempt.telemetry_meta.get("model_family") or "").strip().lower()
+        if launch_fam == "any":
+            launch_fam = "unknown"
+        update_kwargs: dict[str, Any] = {}
         if tid:
-            self.ledger.update_attempt(attempt.task.attempt_id, terminal_id=str(tid))
+            update_kwargs["terminal_id"] = str(tid)
+        if launch_fam:
+            update_kwargs["model_family"] = launch_fam
+        if update_kwargs:
+            self.ledger.update_attempt(attempt.task.attempt_id, **update_kwargs)
         self._worker_event("job.started", attempt)
-        self._worker_event("worker_spawned", attempt, terminal_id=str(tid or ""))
+        spawn_extra: dict[str, Any] = {"terminal_id": str(tid or "")}
+        if launch_fam:
+            spawn_extra["model_family"] = launch_fam
+        if attempt.telemetry_meta.get("model_id"):
+            spawn_extra["model_id"] = str(attempt.telemetry_meta["model_id"])
+        self._worker_event("worker_spawned", attempt, **spawn_extra)
 
     def _reap_orphaned_claims(self, workspace: str, paths: list[str] | tuple[str, ...]) -> list[str]:
         reap_fn = getattr(self.ledger, "reap_orphaned_claims", None)
@@ -1237,6 +1279,141 @@ class FormationOrchestrator:
         # Parallel shared shards can only pin their per-wave base until their peers finish.
         return snapshot if shared else self._snapshot(task.work_dir, fallback=snapshot)
 
+    def _adapt_hooks_disabled(self) -> bool:
+        return os.environ.get("HFLOW_DISABLE_ADAPT_HOOKS", "").strip() == "1"
+
+    def _runner_model_binding(self, runner: str) -> tuple[model_stack.ModelStack, str, model_stack.SlotRule | None]:
+        stack = getattr(self.resources, "_stack", model_stack.ModelStack)()
+        try:
+            executor = stack.runner_executor(runner)
+        except Exception:
+            executor = None
+        cli = canonical_cli_name(executor[0] if executor is not None else runner.partition(":")[0])
+        if "/" in cli or "\\" in cli:
+            cli = ""
+        return stack, cli, executor[2] if executor is not None else None
+
+    def _adapt_cli_name(self, runner: str) -> str:
+        return self._runner_model_binding(runner)[1]
+
+    def _adapt_run_clis(self) -> list[str]:
+        runners: list[str] = []
+        try:
+            list_fn = getattr(self.ledger, "list_attempts", None)
+            if self.run_id and callable(list_fn):
+                for row in list_fn(self.run_id):
+                    runner = str((row or {}).get("runner") or "")
+                    if runner and runner not in runners:
+                        runners.append(runner)
+        except Exception:
+            runners = []
+        if not runners:
+            for runner in [*self._active_pool, *self._active_reviewers]:
+                text = str(runner or "")
+                if text and text not in runners:
+                    runners.append(text)
+        clis: list[str] = []
+        for runner in runners:
+            cli = self._adapt_cli_name(runner)
+            if cli and cli not in clis:
+                clis.append(cli)
+        return clis
+
+    def _peek_attempt_observations(self, attempt_id: str) -> list[dict[str, Any]]:
+        if not attempt_id:
+            return []
+        try:
+            from . import adapt_observer
+
+            observer = adapt_observer.get_global_observer()
+            lock = getattr(observer, "_lock", None)
+            queue = getattr(observer, "_queue", ())
+            if lock is None:
+                items = list(queue)
+            else:
+                with lock:
+                    items = list(queue)
+        except Exception:
+            return []
+        return [event for event in self._observation_dicts(items) if event.get("attempt_id") == attempt_id]
+
+    @staticmethod
+    def _observation_dicts(events: list[Any]) -> list[dict[str, Any]]:
+        out: list[dict[str, Any]] = []
+        for event in events:
+            if isinstance(event, dict):
+                out.append(dict(event))
+                continue
+            to_dict = getattr(event, "to_dict", None)
+            if not callable(to_dict):
+                continue
+            try:
+                data = to_dict()
+            except Exception:
+                continue
+            if isinstance(data, dict):
+                out.append(data)
+        return out
+
+    @staticmethod
+    def _supported_telemetry_metadata(record_fn: Any, metadata: dict[str, str]) -> dict[str, str]:
+        try:
+            params = inspect.signature(record_fn).parameters
+        except (TypeError, ValueError):
+            return {}
+        if any(item.kind is inspect.Parameter.VAR_KEYWORD for item in params.values()):
+            return metadata
+        return {key: value for key, value in metadata.items() if key in params}
+
+    def _schedule_post_task_adapt(self, attempt: _Attempt) -> None:
+        if self._adapt_hooks_disabled():
+            return
+        try:
+            from . import adapt_hooks, adapt_observer
+
+            task = attempt.task
+            attempt_id = str(task.attempt_id or "")
+            drained = adapt_observer.get_global_observer().drain(attempt_id=attempt_id)
+            adapt_hooks.schedule_post_task_check(
+                self._adapt_cli_name(task.runner),
+                slot=task.name,
+                attempt_id=attempt_id,
+                run_id=self.run_id or task.run_id,
+                observations=self._observation_dicts(drained),
+                env=dict(os.environ),
+            )
+        except Exception:
+            return
+
+    def _schedule_post_run_adapt(self) -> None:
+        if self._adapt_hooks_disabled():
+            return
+        try:
+            from . import adapt_hooks
+
+            adapt_hooks.schedule_post_run_check(self.run_id, clis=self._adapt_run_clis(), env=dict(os.environ))
+        except Exception:
+            return
+
+    @staticmethod
+    def _capture_handle_telemetry(attempt: _Attempt | None, handle: Any = None) -> dict[str, str]:
+        if attempt is None:
+            return {}
+        saved = getattr(attempt, "telemetry_meta", None)
+        if getattr(attempt, "telemetry_override", False) and isinstance(saved, dict) and saved:
+            return dict(saved)
+        source = handle if handle is not None else getattr(attempt, "handle", None)
+        if isinstance(source, dict) and isinstance(source.get("telemetry_meta"), dict):
+            captured = {str(k): str(v or "") for k, v in source["telemetry_meta"].items()}
+            if captured:
+                attempt.telemetry_meta = captured
+                return captured
+        return dict(saved) if isinstance(saved, dict) and saved else {}
+
+    @staticmethod
+    def _attempt_telemetry_meta(attempt: _Attempt | None) -> dict[str, str]:
+        return FormationOrchestrator._capture_handle_telemetry(attempt)
+
     def _record_attempt_telemetry(
         self,
         attempt: _Attempt,
@@ -1244,27 +1421,64 @@ class FormationOrchestrator:
         ok: bool,
         verify_passed: bool | None = None,
         failure_domain: str = "",
-    ) -> None:
-        record_fn = getattr(self.ledger, "record_runner_telemetry", None)
-        if not callable(record_fn):
-            return
+    ) -> tuple[str, str]:
+        requested_model = ""
+        provider_model = ""
         try:
             task = attempt.task
+            observations = self._peek_attempt_observations(task.attempt_id)
+            provider_model = next((
+                value for event in observations if (value := str(event.get("provider_reported_model") or "").strip())
+            ), "")
+            record_fn = getattr(self.ledger, "record_runner_telemetry", None)
+            if not callable(record_fn):
+                return "", provider_model
+            launched_meta = self._attempt_telemetry_meta(attempt)
             runner = task.runner
-            profile = self._profiles.get(runner)
-            if profile is None and self.resources is not None:
-                profile = self.resources._profile(_runner_id(runner))
-            cli_name = profile.binary if profile is not None else runner.split(":", 1)[0]
-            effective_model = profile.model_id if profile is not None else ""
-            if not effective_model:
+            stack, cli_name, rule = self._runner_model_binding(runner)
+            if launched_meta.get("cli", "").strip():
+                cli_name = launched_meta["cli"].strip()
+            handle_host = (
+                str(attempt.handle.get("host") or "").strip()
+                if isinstance(attempt.handle, dict)
+                else ""
+            )
+            is_remote_host = bool(
+                (task.node is not None and not task.node.is_local)
+                or (handle_host and handle_host != "local")
+            )
+            has_launched_meta = bool(
+                launched_meta and ("model_id" in launched_meta or launched_meta.get("cli") or launched_meta.get("model_family"))
+            )
+            pre_launch_failure = (not ok) and (attempt.handle is None) and (not has_launched_meta)
+            exec_tuple = stack.runner_executor(runner)
+            has_model_flag = bool(exec_tuple is None or str(exec_tuple[1].get("model_flag") or "").strip())
+            effective_model = launched_meta.get("model_id", "").strip()
+            if not effective_model and not is_remote_host and not pre_launch_failure and has_model_flag and not has_launched_meta:
+                profile = self._profiles.get(runner)
+                if profile is None and self.resources is not None:
+                    profile = self.resources._profile(_runner_id(runner))
+                effective_model = profile.model_id if profile is not None else ""
+            if not effective_model and not is_remote_host and not pre_launch_failure and not has_launched_meta:
                 try:
-                    from . import model_stack
-                    canon = runner if ":" in runner else _runner_id(runner)
-                    resolved = model_stack.ModelStack().resolve_slot(canon, refresh=False)
-                    effective_model = resolved.effective_model or resolved.model_id
+                    if has_model_flag:
+                        canon = runner if ":" in runner else _runner_id(runner)
+                        resolved = stack.resolve_slot(canon, refresh=False)
+                        effective_model = resolved.effective_model or resolved.model_id
+                    else:
+                        effective_model = stack.raw_native_default(cli_name)[0]
                 except Exception:
                     pass
-            family = self._family(runner)
+            # model_id stays the requested model. The served model is an annotation.
+            requested_model = effective_model
+            launched_family = launched_meta.get("model_family", "").strip().lower()
+            if launched_family:
+                family = "unknown" if launched_family == "any" else launched_family
+            elif launched_meta.get("model_id", "").strip():
+                detected_family = model_stack.detect_model_family(effective_model)
+                family = detected_family if detected_family != "unknown" else self._family(runner)
+            else:
+                family = self._family(runner)
             duration_secs = (
                 max(0.0, time.monotonic() - attempt.started_at)
                 if attempt.started_at > 0
@@ -1278,21 +1492,54 @@ class FormationOrchestrator:
                     dom = cat if cat != "unknown" else "worker_error"
                 except Exception:
                     dom = "worker_error"
-            record_fn(
-                runner_id=runner,
-                ok=ok,
-                cli=cli_name,
-                model_id=effective_model,
-                model_family=family,
-                formation=self.mode or self.spec.formation,
-                role=task.role,
-                host_id=task.node.host_alias if task.node else "local",
-                verify_passed=verify_passed,
-                failure_domain=dom,
-                duration_secs=duration_secs,
-            )
+            policy = launched_meta.get("policy", "").strip()
+            if not policy:
+                policy = "native"
+                if ":" in runner:
+                    policy = "explicit"
+                elif rule is not None:
+                    cursor_unified = None
+                    if cli_name == "cursor-agent" and self.resources is not None:
+                        try:
+                            cursor_unified = self.resources._is_unified_cursor(
+                                launched_meta.get("binary", "") or "cursor-agent",
+                            )
+                        except Exception:
+                            cursor_unified = None
+                    policy = model_stack.effective_slot_policy(stack, rule, unified_cursor=cursor_unified)
+            dialect = launched_meta.get("dialect", "").strip()
+            if not dialect:
+                dialect = cli_name or "unknown"
+                if cli_name == "cursor-agent":
+                    try:
+                        unified, _ = stack.cursor_capabilities(catalog=stack.catalog())
+                        dialect = "unified" if unified else "legacy"
+                    except Exception:
+                        dialect = "unknown"
+            scope_id = next((
+                value for event in observations if (value := str(event.get("scope_id") or "").strip())
+            ), task.task_id or task.run_id or self.run_id or "default")
+            record_kwargs: dict[str, Any] = {
+                "runner_id": runner,
+                "ok": ok,
+                "cli": cli_name,
+                "model_id": effective_model,
+                "model_family": family,
+                "formation": self.mode or self.spec.formation,
+                "role": task.role,
+                "host_id": task.node.host_alias if task.node else (handle_host or "local"),
+                "verify_passed": verify_passed,
+                "failure_domain": dom,
+                "duration_secs": duration_secs,
+            }
+            metadata = {"policy": policy, "dialect": dialect, "scope_id": scope_id}
+            if provider_model:
+                metadata["provider_reported_model"] = provider_model
+            record_kwargs.update(self._supported_telemetry_metadata(record_fn, metadata))
+            record_fn(**record_kwargs)
         except Exception:
             pass
+        return requested_model, provider_model
 
     def _complete(self, attempt: _Attempt, *, status: str | None = None) -> None:
         status = status or ("failed" if attempt.error else "completed")
@@ -1301,14 +1548,19 @@ class FormationOrchestrator:
             attempt.task.attempt_id, status=status, subject_sha=attempt.sha, error=attempt.error,
         )
         failure_domain = "quota_exhausted" if (not ok and self._quota_failure_reason(attempt)) else ""
-        self._record_attempt_telemetry(
+        requested_model, provider_model = self._record_attempt_telemetry(
             attempt, ok=ok, verify_passed=attempt.verify_passed, failure_domain=failure_domain,
         )
         payload = {"ok": ok, "passed": ok, "status": status, "error": attempt.error}
+        if requested_model:
+            payload["requested_model"] = requested_model
+        if provider_model:
+            payload["provider_reported_model"] = provider_model
         self._worker_event("job.finished", attempt, **payload)
         self._worker_event("worker_completed", attempt, **payload)
         if ok:
             self._worker_event("delivery.ready", attempt)
+        self._schedule_post_task_adapt(attempt)
 
     def _failover_pool(self, pool: list[str] | None = None) -> list[str]:
         if pool:
@@ -1426,26 +1678,48 @@ class FormationOrchestrator:
         if not is_failure:
             return None
 
+        from .executor import HerdrFleetWorkerExecutor
+
         for text in candidates:
-            matched = resources_module.detect_quota_exhausted(text)
+            matched = HerdrFleetWorkerExecutor._detect_audit_quota(text, "")
             if matched:
                 return matched
         return None
 
-    def _record_quota_exhaustion(self, runner: str, reason: str, *, host_id: str = "local") -> None:
+    def _record_quota_exhaustion(
+        self,
+        runner: str,
+        reason: str,
+        *,
+        host_id: str = "local",
+        telemetry_meta: dict[str, str] | None = None,
+    ) -> None:
         rid = _runner_id(runner)
-        bucket = resources_module.runner_quota_bucket(rid, self._profiles)
+        launched_bucket = str((telemetry_meta or {}).get("quota_bucket") or "").strip()
+        bucket = launched_bucket or resources_module.runner_quota_bucket(rid, self._profiles)
         model_scoped = resources_module.is_model_capacity_error(reason)
         with self._failover_lock:
             if rid:
                 self._exhausted_runners.add(rid)
+                if bucket:
+                    self._exhausted_runner_buckets[rid] = bucket
             if bucket and not model_scoped:
                 self._exhausted_buckets.add(bucket)
-        if self.resources is not None and callable(getattr(self.resources, "record_runtime_failure", None)):
+        record_fn = getattr(self.resources, "record_runtime_failure", None) if self.resources is not None else None
+        if callable(record_fn):
             failure_text = reason if resources_module.is_quota_exhausted(reason) else (
                 f"quota_exhausted: {reason}" if reason else "quota_exhausted"
             )
-            self.resources.record_runtime_failure(rid or runner, failure_text, host_id=host_id)
+            extra_kwargs: dict[str, str] = {}
+            if isinstance(telemetry_meta, dict) and telemetry_meta.get("cli"):
+                failure_meta = {
+                    "binary": str(telemetry_meta.get("binary") or telemetry_meta.get("cli") or ""),
+                    "model_id": str(telemetry_meta.get("model_id") or ""),
+                }
+                if telemetry_meta.get("policy"):
+                    failure_meta["policy"] = str(telemetry_meta.get("policy") or "")
+                extra_kwargs = self._supported_telemetry_metadata(record_fn, failure_meta)
+            record_fn(rid or runner, failure_text, host_id=host_id, **extra_kwargs)
 
     def _pick_failover_runner(
         self,
@@ -1454,6 +1728,7 @@ class FormationOrchestrator:
         *,
         tried_runners: set[str] | tuple[str, ...] = (),
         tried_buckets: set[str] | tuple[str, ...] = (),
+        failed_bucket: str | None = None,
         exclude_families: set[str] | tuple[str, ...] = (),
         require_readonly: bool = False,
         allow_same_bucket_fallback: bool = True,
@@ -1463,6 +1738,12 @@ class FormationOrchestrator:
         with self._failover_lock:
             exhausted_runners = set(self._exhausted_runners)
             exhausted_buckets = set(self._exhausted_buckets)
+            known_failed_bucket = self._exhausted_runner_buckets.get(_runner_id(failed_runner))
+        effective_failed_bucket = (
+            failed_bucket
+            if failed_bucket is not None
+            else (known_failed_bucket if known_failed_bucket else None)
+        )
         all_tried_runners = {_runner_id(r) for r in tried_runners if r} | exhausted_runners
         all_tried_buckets = {b for b in tried_buckets if b} | exhausted_buckets
         candidates = [r for r in pool if _runner_id(r) not in all_tried_runners]
@@ -1471,6 +1752,7 @@ class FormationOrchestrator:
             candidates,
             tried_runners=all_tried_runners,
             tried_buckets=all_tried_buckets,
+            failed_bucket=effective_failed_bucket,
             exclude_families=exclude_families,
             profiles=self._profiles,
             family_fn=self._family,
@@ -1535,8 +1817,15 @@ class FormationOrchestrator:
         error_excerpt: str,
         failover_round: int,
         max_failovers: int,
+        from_bucket: str = "",
     ) -> None:
-        from_bucket = resources_module.runner_quota_bucket(from_runner, self._profiles)
+        with self._failover_lock:
+            recorded_from_bucket = self._exhausted_runner_buckets.get(_runner_id(from_runner), "")
+        resolved_from_bucket = (
+            str(from_bucket).strip()
+            or recorded_from_bucket
+            or resources_module.runner_quota_bucket(from_runner, self._profiles)
+        )
         to_bucket = resources_module.runner_quota_bucket(to_runner, self._profiles)
         excerpt = self._redact_quota_excerpt(error_excerpt, fallback="quota_exhausted", max_len=180)
         self._event(
@@ -1545,7 +1834,7 @@ class FormationOrchestrator:
             attempt_id=to_attempt_id,
             from_runner=from_runner,
             to_runner=to_runner,
-            from_bucket=from_bucket,
+            from_bucket=resolved_from_bucket,
             to_bucket=to_bucket,
             from_attempt_id=from_attempt_id,
             to_attempt_id=to_attempt_id,
@@ -1622,7 +1911,10 @@ class FormationOrchestrator:
             if not quota_reason:
                 break
             host_id = (attempt.task.node.id or attempt.task.node.host_alias) if attempt.task.node else "local"
-            self._record_quota_exhaustion(attempt.task.runner, quota_reason, host_id=host_id)
+            launched_meta = self._attempt_telemetry_meta(attempt)
+            self._record_quota_exhaustion(
+                attempt.task.runner, quota_reason, host_id=host_id, telemetry_meta=launched_meta,
+            )
             redacted_reason = self._redact_quota_excerpt(quota_reason)
             if attempt.teardown_failed:
                 attempt.error = (
@@ -1633,18 +1925,34 @@ class FormationOrchestrator:
             if not self.spec.qa_policy.enable_quota_failover or failover_round >= max_failovers:
                 break
             from_runner = attempt.task.runner
-            from_bucket = resources_module.runner_quota_bucket(from_runner, self._profiles)
+            from_bucket = (
+                launched_meta.get("quota_bucket", "").strip()
+                or resources_module.runner_quota_bucket(from_runner, self._profiles)
+            )
             if from_bucket and not resources_module.is_model_capacity_error(quota_reason):
                 seen_buckets.add(from_bucket)
             seen_runners.add(_runner_id(from_runner))
             if callable(pick_runner_fn):
-                replacement_runner = pick_runner_fn(from_runner, seen_runners, seen_buckets)
+                try:
+                    params = inspect.signature(pick_runner_fn).parameters
+                    accepts_failed_bucket = "failed_bucket" in params or any(
+                        item.kind is inspect.Parameter.VAR_KEYWORD for item in params.values()
+                    )
+                except (TypeError, ValueError):
+                    accepts_failed_bucket = False
+                if accepts_failed_bucket:
+                    replacement_runner = pick_runner_fn(
+                        from_runner, seen_runners, seen_buckets, failed_bucket=from_bucket,
+                    )
+                else:
+                    replacement_runner = pick_runner_fn(from_runner, seen_runners, seen_buckets)
             else:
                 replacement_runner = self._pick_failover_runner(
                     from_runner,
                     pool,
                     tried_runners=seen_runners,
                     tried_buckets=seen_buckets,
+                    failed_bucket=from_bucket,
                     exclude_families=exclude_families,
                     require_readonly=attempt.task.readonly,
                     allow_same_bucket_fallback=True,
@@ -1706,6 +2014,7 @@ class FormationOrchestrator:
                 error_excerpt=quota_reason,
                 failover_round=failover_round,
                 max_failovers=max_failovers,
+                from_bucket=from_bucket,
             )
             if callable(on_replace):
                 on_replace(replacement)
@@ -1769,15 +2078,30 @@ class FormationOrchestrator:
         self._worker_event("verify.finished", attempt, verify=result.to_dict(), passed=result.passed)
         return result
 
+    def _attempt_family(self, attempt: _Attempt) -> str:
+        """Return the actual launched model family for ``attempt``, falling back to configured slot family."""
+        launched = self._attempt_telemetry_meta(attempt).get("model_family", "").strip().lower()
+        if launched:
+            return "unknown" if launched == "any" else launched
+        return self._family(attempt.task.runner)
+
     def _verdict(self, raw: Any, attempt: _Attempt, verification: VerifyResult, kind: str) -> AuditVerdict:
         task = attempt.task
+        raw_family = ""
+        if isinstance(raw, AuditVerdict):
+            raw_family = str(raw.model_family or "").strip().lower()
+            raw = raw.to_dict()
+        elif isinstance(raw, dict):
+            raw_family = str(raw.get("model_family") or "").strip().lower()
+        launched_family = self._attempt_telemetry_meta(attempt).get("model_family", "").strip().lower()
+        actual_family = raw_family or launched_family or self._family(task.runner)
+        if actual_family == "any":
+            actual_family = "unknown"
         context = dict(
-            auditor_runner=task.runner, model_family=self._family(task.runner),
+            auditor_runner=task.runner, model_family=actual_family,
             verify_passed=verification.passed, subject_sha=attempt.sha, run_id=self.run_id,
             task_id=task.task_id, attempt_id=task.attempt_id, verify_output_tail=verification.output_tail,
         )
-        if isinstance(raw, AuditVerdict):
-            raw = raw.to_dict()
         reported_sha = raw.get("subject_sha") if isinstance(raw, dict) else None
         if reported_sha and reported_sha != attempt.sha:
             return AuditVerdict(False, summary="Auditor returned a different subject SHA", decision="inconclusive", kind=kind, **context)
@@ -1799,8 +2123,38 @@ class FormationOrchestrator:
         parsed = parse_strict_verdict_json(raw if isinstance(raw, str) else "", **parse_context)
         return replace(parsed, verify_passed=verification.passed, kind=kind)
 
-    def _submit_audit(self, attempt: _Attempt, verification: VerifyResult, raw: Any, kind: str) -> tuple[AuditVerdict, Path]:
+    def _submit_audit(
+        self,
+        attempt: _Attempt,
+        verification: VerifyResult,
+        raw: Any,
+        kind: str,
+        *,
+        exclude_families: set[str] | tuple[str, ...] = (),
+        primary_family: str = "",
+    ) -> tuple[AuditVerdict, Path]:
         verdict = self._verdict(raw, attempt, verification, kind)
+        excluded = {str(f).strip().lower() for f in exclude_families if str(f).strip().lower() not in ("", "unknown", "any", "mock")}
+        prim_fam = str(primary_family or "").strip().lower()
+        if verdict.passed and prim_fam in ("unknown", "any"):
+            verdict = replace(
+                verdict,
+                passed=False,
+                decision="inconclusive",
+                summary=f"Cannot verify heterogeneous audit when primary family is unknown (auditor '{verdict.auditor_runner}')",
+            )
+        elif excluded and verdict.passed:
+            actual_fam = str(verdict.model_family or "").strip().lower()
+            if actual_fam in excluded or actual_fam in ("", "unknown", "any"):
+                verdict = replace(
+                    verdict,
+                    passed=False,
+                    decision="inconclusive",
+                    summary=(
+                        f"Auditor '{verdict.auditor_runner}' resolved to non-heterogeneous family "
+                        f"'{actual_fam or 'unknown'}' (excluded: {', '.join(sorted(excluded))})"
+                    ),
+                )
         path, verdict = self.memory.submit_verdict(verdict)
         if kind != "qa":
             self._worker_event(
@@ -1833,14 +2187,30 @@ class FormationOrchestrator:
 
     def _headless_audit(self, attempt: _Attempt, *, depth: str) -> Any:
         try:
-            return self.executor.run_audit(
+            raw = self.executor.run_audit(
                 attempt.task.work_dir, attempt.task.runner, depth=depth, subject_sha=attempt.sha,
                 criteria=list(self.spec.criteria), readonly=True,
             )
+            meta = None
+            if isinstance(raw, dict) and isinstance(raw.get("telemetry_meta"), dict):
+                meta = raw["telemetry_meta"]
+            elif isinstance(getattr(raw, "_telemetry_meta", None), dict):
+                meta = getattr(raw, "_telemetry_meta")
+            if meta:
+                attempt.telemetry_meta = {str(k): str(v or "") for k, v in meta.items()}
+            elif isinstance(raw, AuditVerdict) and str(raw.model_family or "").strip():
+                fam = str(raw.model_family).strip().lower()
+                attempt.telemetry_meta = {
+                    **attempt.telemetry_meta,
+                    "model_family": "unknown" if fam == "any" else fam,
+                }
+            return raw
         except (OSError, RuntimeError, ValueError, subprocess.TimeoutExpired) as exc:
+            from .executor import HerdrFleetWorkerExecutor
+
             summary = str(exc)
             payload: dict[str, Any] = {"passed": False, "decision": "inconclusive", "summary": summary}
-            if resources_module.detect_quota_exhausted(summary):
+            if HerdrFleetWorkerExecutor._detect_audit_quota(summary, ""):
                 payload["failure_domain"] = "quota_exhausted"
             return payload
 
@@ -1870,22 +2240,28 @@ class FormationOrchestrator:
                 tried_runners: set[str] = {_runner_id(runner)}
                 tried_buckets: set[str] = set()
                 reviewers_pool = self._failover_reviewers()
+                src_family = self._attempt_family(source)
                 if exclude_families:
                     excluded = {f for f in exclude_families if f and f not in ("unknown", "mock")}
                 else:
-                    src_family = self._family(source.task.runner)
                     excluded = {src_family} if src_family and src_family not in ("", "unknown", "mock") else set()
                 while True:
                     quota_reason = self._quota_failure_reason(raw)
                     if not quota_reason:
                         break
-                    self._record_quota_exhaustion(attempt.task.runner, quota_reason, host_id="local")
+                    launched_meta = self._attempt_telemetry_meta(attempt)
+                    self._record_quota_exhaustion(
+                        attempt.task.runner, quota_reason, host_id="local", telemetry_meta=launched_meta,
+                    )
                     if not self.spec.qa_policy.enable_quota_failover or failover_round >= max_failovers:
                         attempt_status = "failed"
                         attempt_error = quota_reason
                         break
                     from_runner = attempt.task.runner
-                    from_bucket = resources_module.runner_quota_bucket(from_runner, self._profiles)
+                    from_bucket = (
+                        launched_meta.get("quota_bucket", "").strip()
+                        or resources_module.runner_quota_bucket(from_runner, self._profiles)
+                    )
                     if from_bucket and not resources_module.is_model_capacity_error(quota_reason):
                         tried_buckets.add(from_bucket)
                     tried_runners.add(_runner_id(from_runner))
@@ -1894,6 +2270,7 @@ class FormationOrchestrator:
                         reviewers_pool,
                         tried_runners=tried_runners,
                         tried_buckets=tried_buckets,
+                        failed_bucket=from_bucket,
                         exclude_families=excluded,
                         require_readonly=True,
                         allow_same_bucket_fallback=True,
@@ -1931,9 +2308,14 @@ class FormationOrchestrator:
                         error_excerpt=quota_reason,
                         failover_round=failover_round,
                         max_failovers=max_failovers,
+                        from_bucket=from_bucket,
                     )
                     raw = self._headless_audit(attempt, depth=depth)
-                return self._submit_audit(attempt, verification, raw, kind)
+                return self._submit_audit(
+                    attempt, verification, raw, kind,
+                    exclude_families=excluded,
+                    primary_family="" if exclude_families else src_family,
+                )
             finally:
                 self.ledger.update_attempt(
                     attempt.task.attempt_id, status=attempt_status, subject_sha=attempt.sha, error=attempt_error,
@@ -2055,12 +2437,16 @@ class FormationOrchestrator:
         if attempt.handle is not None and callable(send_fix):
             claim = self._claim(attempt)
             try:
+                old_handle = attempt.handle
                 handle = send_fix(attempt.handle, round_idx, list(defects), feedback)
                 if handle is False:
                     attempt.error = "Could not dispatch a UI fix"
                     return False
                 if handle is not None and handle is not True:
                     attempt.handle = handle
+                    if handle is not old_handle:
+                        attempt.telemetry_meta = {}
+                        self._record_spawn(attempt)
                 self._worker_result(attempt, self.executor.wait_worker(attempt.handle))
                 if not attempt.error:
                     attempt.sha = self._capture(attempt)
@@ -2155,14 +2541,17 @@ class FormationOrchestrator:
             return verification
 
         def audit(_work_dir: str, _runner: str, *, depth: str) -> AuditVerdict:
-            runner = self._different_runner(active.task.runner, reviewers)
+            active_fam = self._attempt_family(active)
+            runner = self._different_runner(active.task.runner, reviewers, family=active_fam)
             if not runner:
                 return AuditVerdict(
                     False, verification.passed, "", "QA requires an available auditor from a different model family",
                     decision="inconclusive", subject_sha=active.sha,
                 )
+            qa_audit_exclude = {active_fam} if active_fam and active_fam not in ("", "unknown", "mock") else set()
             return self._run_audit(
                 active, runner, kind="qa", mode=self.mode, verification=verification, depth=depth,
+                exclude_families=qa_audit_exclude,
             )[0]
 
         def fix(round_idx: int, defects: list[str], feedback: str, runner: str) -> dict[str, Any]:
@@ -2239,6 +2628,7 @@ class FormationOrchestrator:
                 dispatched_failed = False
                 quota_reason = None
                 try:
+                    old_handle = active.handle
                     handle = self.executor.send_fix(active.handle, round_idx, defects, feedback)
                     if handle is False:
                         active.error = "Could not dispatch a QA fix"
@@ -2246,6 +2636,9 @@ class FormationOrchestrator:
                     else:
                         if handle is not None and handle is not True:
                             active.handle = handle
+                            if handle is not old_handle:
+                                active.telemetry_meta = {}
+                                self._record_spawn(active)
                         self._worker_result(active, self.executor.wait_worker(active.handle))
                         if not active.error:
                             active.sha = self._capture(active)
@@ -2266,7 +2659,10 @@ class FormationOrchestrator:
                     return {"ok": False}
                 if quota_reason:
                     host_id = (active.task.node.id or active.task.node.host_alias) if active.task.node else "local"
-                    self._record_quota_exhaustion(active.task.runner, quota_reason, host_id=host_id)
+                    launched_meta = self._attempt_telemetry_meta(active)
+                    self._record_quota_exhaustion(
+                        active.task.runner, quota_reason, host_id=host_id, telemetry_meta=launched_meta,
+                    )
                     redacted_reason = self._redact_quota_excerpt(quota_reason)
                     if active.teardown_failed:
                         active.error = (
@@ -2275,7 +2671,10 @@ class FormationOrchestrator:
                         )
                     elif self.spec.qa_policy.enable_quota_failover and qa_failovers < max_failovers:
                         from_runner = active.task.runner
-                        from_bucket = resources_module.runner_quota_bucket(from_runner, self._profiles)
+                        from_bucket = (
+                            launched_meta.get("quota_bucket", "").strip()
+                            or resources_module.runner_quota_bucket(from_runner, self._profiles)
+                        )
                         tried_buckets = (
                             {from_bucket}
                             if (from_bucket and not resources_module.is_model_capacity_error(quota_reason))
@@ -2286,6 +2685,7 @@ class FormationOrchestrator:
                             pool,
                             tried_runners={_runner_id(from_runner)},
                             tried_buckets=tried_buckets,
+                            failed_bucket=from_bucket,
                             exclude_families=qa_exclude,
                             allow_same_bucket_fallback=True,
                             require_known_family=qa_require_known,
@@ -2322,6 +2722,7 @@ class FormationOrchestrator:
                                 error_excerpt=quota_reason,
                                 failover_round=qa_failovers,
                                 max_failovers=max_failovers,
+                                from_bucket=from_bucket,
                             )
                             active = self._run_worker_with_failover(
                                 replacement,
@@ -2533,7 +2934,11 @@ class FormationOrchestrator:
             slot_name = attempt.task.name
 
             def pick_race_replacement(
-                failed_runner: str, tried_runners: set[str], tried_buckets: set[str],
+                failed_runner: str,
+                tried_runners: set[str],
+                tried_buckets: set[str],
+                *,
+                failed_bucket: str | None = None,
             ) -> str | None:
                 with race_pick_lock:
                     with self._failover_lock:
@@ -2552,6 +2957,7 @@ class FormationOrchestrator:
                         pool,
                         tried_runners=combined_tried,
                         tried_buckets=tried_buckets,
+                        failed_bucket=failed_bucket,
                         exclude_families=excluded,
                         require_readonly=False,
                         allow_same_bucket_fallback=True,
@@ -2596,12 +3002,15 @@ class FormationOrchestrator:
             candidate.update(verified=verification.passed, verification=verification.to_dict())
             if verification.status not in ("pass", "not_run"):
                 continue
-            audit_runner = self._different_runner(task.runner, reviewers)
+            cand_fam = self._attempt_family(attempt)
+            audit_runner = self._different_runner(task.runner, reviewers, family=cand_fam)
             if not audit_runner:
                 candidate["error"] = "No available read-only auditor from a different model family"
                 continue
+            cand_exclude = {cand_fam} if cand_fam and cand_fam not in ("", "unknown", "mock") else set()
             verdict, path = self._run_audit(
                 attempt, audit_runner, kind="candidate", mode="race", verification=verification,
+                exclude_families=cand_exclude,
             )
             candidate.update(audit=verdict.to_dict(), verdict_path=str(path))
             if verification.passed and verdict.passed:
@@ -2615,6 +3024,28 @@ class FormationOrchestrator:
             return {**context, "ok": False, "passed": False, "outcome": "no_best", "reason": "No race candidate passed both verification and audit."}
 
         qualified.sort(key=lambda item: (-(item[1].score or 0.0), item[0].task.name))
+        strict_race = not self.spec.allow_same_family_race
+        if strict_race:
+            deduped_qualified: list[tuple[_Attempt, AuditVerdict]] = []
+            seen_race_families: set[str] = set()
+            for item in qualified:
+                item_attempt = item[0]
+                item_fam = self._attempt_family(item_attempt)
+                if item_fam == "mock":
+                    deduped_qualified.append(item)
+                    continue
+                if item_fam in ("", "unknown", "any"):
+                    continue
+                if item_fam in seen_race_families:
+                    continue
+                seen_race_families.add(item_fam)
+                deduped_qualified.append(item)
+            qualified = deduped_qualified
+            if not qualified:
+                for delivery in deliveries:
+                    self._cleanup_attempt_worker(delivery, prune_empty_worktree=bool(delivery.error))
+                self._event("selection.decided", outcome="no_best", candidates=candidates)
+                return {**context, "ok": False, "passed": False, "outcome": "no_best", "reason": "No race candidate passed both verification and heterogeneous audit."}
         winner, verdict = qualified[0]
         for delivery in deliveries:
             if delivery is not winner:
@@ -2641,7 +3072,8 @@ class FormationOrchestrator:
         context.update(winner=selection, rank=rank, outcome=rank)
 
         if "audit" in self.spec.post_formations:
-            runner = self._different_runner(winner.task.runner, reviewers, avoid=verdict.model_family)
+            winner_fam = self._attempt_family(winner)
+            runner = self._different_runner(winner.task.runner, reviewers, family=winner_fam, avoid=verdict.model_family)
             if not runner:
                 return {**context, "ok": False, "passed": False, "reason": "post_audit_unavailable"}
             independent, path = self._run_audit(winner, runner, kind="independent_audit", mode="audit")
@@ -2649,12 +3081,11 @@ class FormationOrchestrator:
             if not independent.passed or not independent.verify_passed:
                 return {**context, "ok": False, "passed": False, "reason": "post_audit_failed"}
         race_exclude: set[str] = set()
-        strict_race = not self.spec.allow_same_family_race
         if strict_race:
             for delivery in deliveries:
                 if delivery is not winner:
-                    fam = self._family(delivery.task.runner)
-                    if fam and fam not in ("", "unknown", "mock"):
+                    fam = self._attempt_family(delivery)
+                    if fam and fam not in ("", "unknown", "any", "mock"):
                         race_exclude.add(fam)
         if self.spec.subtasks:
             return self._run_decompose(
@@ -2880,21 +3311,34 @@ class FormationOrchestrator:
                     objective="等待 Driver 提供快照 SHA，逐轮核对验收标准并给出独立评审。",
                 )
 
+                def _navigator_live_family() -> str:
+                    if navigator.handle is not None:
+                        handle_meta = navigator.handle.get("telemetry_meta") if isinstance(navigator.handle, dict) else None
+                        handle_fam = str((handle_meta or {}).get("model_family") or "").strip().lower()
+                        return ("unknown" if handle_fam == "any" else handle_fam) or self._family(navigator.task.runner)
+                    return self._attempt_family(navigator)
+
                 def _failover_driver(
                     quota_reason: str, *, turn_idx: int, turn_defects: list[str], turn_feedback: str,
                 ) -> bool:
                     nonlocal driver, claim, driver_failover_round, driver_may_be_active
                     host_id = (driver.task.node.id or driver.task.node.host_alias) if driver.task.node else "local"
-                    self._record_quota_exhaustion(driver.task.runner, quota_reason, host_id=host_id)
+                    driver_meta = self._attempt_telemetry_meta(driver)
+                    self._record_quota_exhaustion(
+                        driver.task.runner, quota_reason, host_id=host_id, telemetry_meta=driver_meta,
+                    )
                     if not self.spec.qa_policy.enable_quota_failover or driver_failover_round >= max_failovers:
                         return False
                     from_runner = driver.task.runner
                     redacted_reason = self._redact_quota_excerpt(quota_reason)
-                    from_bucket = resources_module.runner_quota_bucket(from_runner, self._profiles)
+                    from_bucket = (
+                        driver_meta.get("quota_bucket", "").strip()
+                        or resources_module.runner_quota_bucket(from_runner, self._profiles)
+                    )
                     if from_bucket and not resources_module.is_model_capacity_error(quota_reason):
                         tried_driver_buckets.add(from_bucket)
                     tried_drivers.add(_runner_id(from_runner))
-                    nav_family = self._family(navigator.task.runner)
+                    nav_family = _navigator_live_family()
                     exclude_fams = (
                         {nav_family}
                         if nav_family and nav_family not in ("", "unknown", "mock")
@@ -2905,6 +3349,7 @@ class FormationOrchestrator:
                         pool,
                         tried_runners=tried_drivers,
                         tried_buckets=tried_driver_buckets,
+                        failed_bucket=from_bucket,
                         exclude_families=exclude_fams,
                         require_readonly=False,
                         allow_same_bucket_fallback=True,
@@ -2969,6 +3414,7 @@ class FormationOrchestrator:
                         error_excerpt=quota_reason,
                         failover_round=driver_failover_round,
                         max_failovers=max_failovers,
+                        from_bucket=from_bucket,
                     )
                     driver = replacement
                     claim = self._claim(driver, max(3600, self.spec.pair_timeout_secs))
@@ -2981,6 +3427,43 @@ class FormationOrchestrator:
                 def _mark_driver_active() -> None:
                     nonlocal driver_may_be_active
                     driver_may_be_active = True
+
+                def _reconcile_navigator_for_driver(*, spawn_persistent: bool = False) -> bool:
+                    nonlocal navigator, tried_navs
+                    driver_fam = self._attempt_family(driver)
+                    if driver_fam in ("", "unknown", "any", "mock"):
+                        return True
+                    nav_fam = _navigator_live_family() if navigator.handle is not None else self._family(navigator.task.runner)
+                    if nav_fam not in (driver_fam, "", "unknown", "any") and navigator.task.runner != driver.task.runner:
+                        return True
+                    nav_candidates = (
+                        [r for r in reviewers_pool if _runner_id(r) != _runner_id(navigator.task.runner)]
+                        if navigator.handle is not None
+                        else reviewers_pool
+                    )
+                    better_nav = self._different_runner(driver.task.runner, nav_candidates, family=driver_fam)
+                    if not better_nav or better_nav == navigator.task.runner:
+                        return True
+                    if navigator.handle is not None:
+                        if not self._cleanup_attempt_worker(navigator):
+                            navigator.teardown_failed = True
+                            navigator.error = "Failed to stop previous navigator before re-pairing"
+                            return False
+                    navigator = self._prepare(
+                        "navigator", better_nav, mode="pair", base_sha=self.base_sha,
+                        work_dir=review_dir, role="navigator", readonly=True,
+                        objective="等待 Driver 提供快照 SHA，逐轮核对验收标准并给出独立评审。",
+                    )
+                    tried_navs = {_runner_id(better_nav)}
+                    if spawn_persistent and persistent and callable(getattr(self.executor, "send_message", None)):
+                        try:
+                            navigator.handle = self._before_deadline(deadline, self.executor.spawn_worker, navigator.task)
+                            self._record_spawn(navigator)
+                        except TimeoutError:
+                            raise
+                        except (OSError, RuntimeError) as exc:
+                            navigator.error = str(exc)
+                    return True
 
                 try:
                     driver_spawned = False
@@ -3005,6 +3488,10 @@ class FormationOrchestrator:
                                 break
                             raise
                     persistent = getattr(self.executor, "supports_persistent_navigator", True)
+                    if driver_spawned and not _reconcile_navigator_for_driver(spawn_persistent=False):
+                        reason = "navigator_teardown_failed"
+                        feedback = navigator.error
+                        driver_spawned = False
                     if driver_spawned and persistent and callable(getattr(self.executor, "send_message", None)):
                         try:
                             navigator.handle = self._before_deadline(deadline, self.executor.spawn_worker, navigator.task)
@@ -3043,6 +3530,7 @@ class FormationOrchestrator:
                                         break
                                     raise
                             elif need_send_fix:
+                                old_driver_handle = driver.handle
                                 try:
                                     handle = self._before_deadline(
                                         deadline, self.executor.send_fix, driver.handle, turns, defects, feedback,
@@ -3068,6 +3556,9 @@ class FormationOrchestrator:
                                     break
                                 if handle is not None and handle is not True:
                                     driver.handle = handle
+                                    if handle is not old_driver_handle:
+                                        driver.telemetry_meta = {}
+                                        self._record_spawn(driver)
                                 need_send_fix = False
                             try:
                                 raw = self._before_deadline(deadline, self.executor.wait_worker, driver.handle)
@@ -3096,6 +3587,10 @@ class FormationOrchestrator:
                         if not turn_ok:
                             break
                         driver.sha = self._capture(driver)
+                        if not _reconcile_navigator_for_driver(spawn_persistent=True):
+                            reason = "navigator_teardown_failed"
+                            feedback = navigator.error
+                            break
                         navigator.sha = driver.sha
                         outward = self.comms.send_mention(
                             self.run_id, actor="driver", to="navigator", text=f"请复核当前快照 {driver.sha}。",
@@ -3107,26 +3602,55 @@ class FormationOrchestrator:
                                 work_dir, driver.sha, turn_root,
                                 hydrate=bool(self.spec.verify_command),
                             )
-                            reviewer = replace(navigator, task=replace(navigator.task, work_dir=turn_dir))
+                            nav_handle_meta = (
+                                {str(k): str(v or "") for k, v in navigator.handle["telemetry_meta"].items()}
+                                if isinstance(navigator.handle, dict) and isinstance(navigator.handle.get("telemetry_meta"), dict)
+                                else dict(navigator.telemetry_meta)
+                            )
+                            reviewer = replace(
+                                navigator,
+                                task=replace(navigator.task, work_dir=turn_dir),
+                                telemetry_meta=nav_handle_meta,
+                                telemetry_override=False,
+                            )
                             verification = self._verify(
                                 reviewer, self.spec.verify_command, check_id=f"pair-{turns}", deadline=deadline,
                             )
                             raw = self._navigator_response(navigator, driver, deadline, turns)
                             if raw is None:
+                                reviewer = replace(reviewer, handle=None, telemetry_meta={}, telemetry_override=False)
                                 raw = self._before_deadline(deadline, self._headless_audit, reviewer, depth="strict")
+                                if reviewer.telemetry_meta:
+                                    navigator.telemetry_meta = dict(reviewer.telemetry_meta)
+                                    navigator.telemetry_override = True
+                            else:
+                                navigator.telemetry_override = False
+                                self._capture_handle_telemetry(navigator, navigator.handle)
+                                reviewer = replace(
+                                    reviewer,
+                                    telemetry_override=False,
+                                    telemetry_meta=dict(navigator.telemetry_meta),
+                                )
                             nav_quota_reason = self._quota_failure_reason(raw)
+                            driver_fam = self._attempt_family(driver)
+                            pair_exclude = (
+                                {driver_fam}
+                                if driver_fam and driver_fam not in ("", "unknown", "mock")
+                                else set()
+                            )
                             if nav_quota_reason:
-                                self._record_quota_exhaustion(reviewer.task.runner, nav_quota_reason, host_id="local")
+                                nav_meta = self._attempt_telemetry_meta(reviewer) or self._attempt_telemetry_meta(navigator)
+                                self._record_quota_exhaustion(
+                                    reviewer.task.runner, nav_quota_reason, host_id="local", telemetry_meta=nav_meta,
+                                )
                                 tried_navs.add(_runner_id(reviewer.task.runner))
-                                nav_bucket = resources_module.runner_quota_bucket(reviewer.task.runner, self._profiles)
+                                nav_bucket = (
+                                    nav_meta.get("quota_bucket", "").strip()
+                                    or resources_module.runner_quota_bucket(reviewer.task.runner, self._profiles)
+                                )
                                 if nav_bucket and not resources_module.is_model_capacity_error(nav_quota_reason):
                                     tried_nav_buckets.add(nav_bucket)
-                                driver_fam = self._family(driver.task.runner)
-                                nav_exclude = (
-                                    {driver_fam}
-                                    if driver_fam and driver_fam not in ("", "unknown", "mock")
-                                    else set()
-                                )
+                                nav_exclude = pair_exclude
                                 while (
                                     nav_quota_reason
                                     and self.spec.qa_policy.enable_quota_failover
@@ -3137,6 +3661,7 @@ class FormationOrchestrator:
                                         reviewers_pool,
                                         tried_runners=tried_navs,
                                         tried_buckets=tried_nav_buckets,
+                                        failed_bucket=nav_bucket,
                                         exclude_families=nav_exclude,
                                         require_readonly=True,
                                         allow_same_bucket_fallback=True,
@@ -3173,16 +3698,36 @@ class FormationOrchestrator:
                                         error_excerpt=nav_quota_reason,
                                         failover_round=nav_failovers,
                                         max_failovers=max_failovers,
+                                        from_bucket=nav_bucket,
                                     )
-                                    reviewer = replace(navigator, task=replace(navigator.task, work_dir=turn_dir))
+                                    reviewer = replace(
+                                        navigator,
+                                        task=replace(navigator.task, work_dir=turn_dir),
+                                        handle=None,
+                                        telemetry_meta={},
+                                        telemetry_override=False,
+                                    )
                                     raw = self._before_deadline(deadline, self._headless_audit, reviewer, depth="strict")
+                                    if reviewer.telemetry_meta:
+                                        navigator.telemetry_meta = dict(reviewer.telemetry_meta)
+                                        navigator.telemetry_override = True
                                     nav_quota_reason = self._quota_failure_reason(raw)
                                     if nav_quota_reason:
-                                        self._record_quota_exhaustion(alt_nav, nav_quota_reason, host_id="local")
-                                        alt_bucket = resources_module.runner_quota_bucket(alt_nav, self._profiles)
-                                        if alt_bucket and not resources_module.is_model_capacity_error(nav_quota_reason):
-                                            tried_nav_buckets.add(alt_bucket)
-                            verdict, path = self._submit_audit(reviewer, verification, raw, "navigator")
+                                        alt_meta = self._attempt_telemetry_meta(reviewer)
+                                        self._record_quota_exhaustion(
+                                            alt_nav, nav_quota_reason, host_id="local", telemetry_meta=alt_meta,
+                                        )
+                                        nav_bucket = (
+                                            alt_meta.get("quota_bucket", "").strip()
+                                            or resources_module.runner_quota_bucket(alt_nav, self._profiles)
+                                        )
+                                        if nav_bucket and not resources_module.is_model_capacity_error(nav_quota_reason):
+                                            tried_nav_buckets.add(nav_bucket)
+                            verdict, path = self._submit_audit(
+                                reviewer, verification, raw, "navigator",
+                                exclude_families=pair_exclude,
+                                primary_family=driver_fam,
+                            )
                         defects = verdict.defects or ([] if verdict.passed else [verdict.summary])
                         feedback = "\n".join(dict.fromkeys([
                             verdict.summary, *defects, *([verification.output_tail] if not verification.passed else []),
@@ -3212,8 +3757,10 @@ class FormationOrchestrator:
                 except TimeoutError:
                     reason = "pair_timeout"
                 finally:
-                    self._complete(navigator, status="completed" if navigator.sha else "blocked")
-                    self._cleanup_attempt_worker(navigator)
+                    nav_status = "failed" if navigator.teardown_failed else ("completed" if navigator.sha else "blocked")
+                    self._complete(navigator, status=nav_status)
+                    if not navigator.teardown_failed:
+                        self._cleanup_attempt_worker(navigator)
         finally:
             # Keep the claim on timeout only while a spawned Driver may still be active in work_dir,
             # or if teardown of a non-consensual Driver failed.
@@ -3229,7 +3776,7 @@ class FormationOrchestrator:
                 self._cleanup_attempt_worker(driver)
 
         if consensual:
-            nav_fam = self._family(navigator.task.runner)
+            nav_fam = self._attempt_family(navigator)
             pair_exclude = {nav_fam} if nav_fam and nav_fam not in ("", "unknown", "mock") else set()
             return self._qa_closeout(
                 driver,

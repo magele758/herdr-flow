@@ -4,18 +4,22 @@ from __future__ import annotations
 
 import ast
 import concurrent.futures
+import json
 import os
+import sqlite3
 import subprocess
 import tempfile
 import threading
 import time
 import unittest
-from contextlib import redirect_stderr
+from contextlib import closing, redirect_stderr
+from dataclasses import replace
 from io import StringIO
 from pathlib import Path
 from unittest.mock import MagicMock, patch
 
 from hflow import v1_driver
+from hflow.ledger import Ledger
 
 
 class FakeClock:
@@ -317,6 +321,94 @@ class V1DriverWaitTests(unittest.TestCase):
                     self.assertEqual(cmd[cmd.index("--reasoning-effort") + 1], "xhigh")
             with self.assertRaises(ValueError):
                 v1_driver._interactive_runner_command("grok:grok-4.7-build-fast@500k", "go", Path(td), td)
+
+    def test_omp_provider_denial_fails_fast_without_bare_command(self) -> None:
+        policies = (
+            {"deny_providers": ["xai", "openai", "zai-org", "anthropic", "google"]},
+            {"allow_providers": ["no-such-provider"]},
+        )
+        for policy in policies:
+            with self.subTest(policy=sorted(policy)), tempfile.TemporaryDirectory() as td, patch.dict(
+                os.environ, {"HFLOW_HOME": td},
+            ):
+                config = {"model_stack": {"slots": {"omp": policy}}}
+                (Path(td) / "config.json").write_text(json.dumps(config), encoding="utf-8")
+                with self.assertRaises(ValueError) as caught:
+                    v1_driver._interactive_runner_command("omp", "go", Path(td), td)
+                self.assertNotIn("--auto-approve", str(caught.exception))
+                message = str(caught.exception).lower()
+                self.assertTrue(
+                    "disallowed" in message or "no model available" in message,
+                    message,
+                )
+                job = {
+                    "name": "feat",
+                    "runner": "omp",
+                    "worktree": td,
+                    "prompt_file": str(Path(td) / "prompt.md"),
+                }
+                with patch.object(v1_driver, "run_cmd") as run_cmd:
+                    with self.assertRaises(ValueError):
+                        v1_driver.launch_hc_worker(
+                            job, "batch123", Path(td), "go", Path(td) / "ready", "shared",
+                        )
+                    run_cmd.assert_not_called()
+
+    def test_default_omp_command_still_builds_without_provider_policy(self) -> None:
+        with tempfile.TemporaryDirectory() as td, patch.dict(os.environ, {"HFLOW_HOME": td}):
+            cmd = v1_driver._interactive_runner_command("omp", "go", Path(td), td)
+            self.assertEqual(cmd[0], "omp")
+            self.assertIn("--auto-approve", cmd)
+
+    def test_custom_omp_slot_rejects_empty_fallback_before_launch(self) -> None:
+        from hflow import model_stack as ms
+
+        slot = "omp-custom"
+        denied = ms.parse_model_attributes("omp", "gateway-a/gpt-fixture", provider="gateway-a")
+        cases = (({"deny_providers": ["gateway-a"]}, [denied]), ({}, []))
+        for policy, models in cases:
+            with self.subTest(policy=policy), tempfile.TemporaryDirectory() as td:
+                stack = ms.ModelStack(
+                    config={"model_stack": {"slots": {slot: {"cli": "omp", **policy}}}},
+                    catalog=ms.CatalogSnapshot(clis={"omp": ms.CliCatalogEntry(
+                        binary="omp", ok=True, models=models,
+                    )}),
+                    env={},
+                )
+                resolved = stack.resolve_slot(slot)
+                self.assertEqual(resolved.model_id, "")
+                with patch.object(ms, "ModelStack", return_value=stack), self.assertRaises(ValueError):
+                    v1_driver._interactive_runner_command(slot, "go", Path(td), td)
+                # The launch defense must also catch older resolvers that did not report unavailable.
+                fallback = replace(resolved, source="fallback", warning="")
+                job = {"name": "feat", "runner": slot, "worktree": td}
+                with (
+                    patch.object(ms, "ModelStack", return_value=stack),
+                    patch.object(stack, "resolve_slot", return_value=fallback),
+                    patch.object(v1_driver, "run_cmd") as run_cmd,
+                ):
+                    with self.assertRaises(ValueError):
+                        v1_driver.resolve_runner_model(stack, slot)
+                    with self.assertRaises(ValueError):
+                        v1_driver._interactive_runner_command(slot, "go", Path(td), td)
+                    with self.assertRaises(ValueError):
+                        v1_driver.launch_hc_worker(
+                            job, "q1", Path(td), "go", Path(td) / "ready", "shared",
+                            inject_multi_agent=False,
+                        )
+                    run_cmd.assert_not_called()
+
+    def test_custom_omp_slot_requires_model_flag(self) -> None:
+        with tempfile.TemporaryDirectory() as td, patch.dict(os.environ, {"HFLOW_HOME": td}):
+            config = {
+                "executors": {"omp": {"model_flag": ""}},
+                "model_stack": {"slots": {"omp-custom": {
+                    "cli": "omp", "fallback_model": "gateway-a/gpt-fixture",
+                }}},
+            }
+            (Path(td) / "config.json").write_text(json.dumps(config), encoding="utf-8")
+            with self.assertRaisesRegex(ValueError, "requires a model flag"):
+                v1_driver._interactive_runner_command("omp-custom", "go", Path(td), td)
 
     def test_unified_cursor_interactive_reasoning_effort_follows_binary_help(self) -> None:
         cases = (
@@ -995,7 +1087,7 @@ class V1DriverWaitTests(unittest.TestCase):
                 _, state = v1_driver.load_state(str(repo), "q1")
                 self.assertEqual(state["workers"][0]["failover_count"], 1)
 
-    def _write_quota_batch(self, root: Path) -> tuple[Path, str, str]:
+    def _write_quota_batch(self, root: Path, *, runner: str = "cursor-mid") -> tuple[Path, str, str]:
         repo = root / "repo"
         repo.mkdir()
         prompt = root / "prompt.md"
@@ -1004,7 +1096,7 @@ class V1DriverWaitTests(unittest.TestCase):
         worktree = str(repo / "wt-feat")
         worker = {
             "name": "feat",
-            "runner": "cursor-mid",
+            "runner": runner,
             "tid": "t-old",
             "hc_name": "hf-feat",
             "prompt_file": str(prompt),
@@ -1036,6 +1128,62 @@ class V1DriverWaitTests(unittest.TestCase):
         if outcomes and all(value in ("READY", "OK") for value in outcomes.values()):
             return 0
         return 1
+
+    def test_wait_batch_records_omp_slot_telemetry_for_completion_and_failover(self) -> None:
+        runner = "omp-custom"
+        model = "gateway-a/gpt-fixture"
+        for outcome in ("READY", "ERROR", "QUOTA_EXHAUSTED"):
+            with self.subTest(outcome=outcome), tempfile.TemporaryDirectory() as td, patch.dict(
+                os.environ, {"HOME": td, "HFLOW_HOME": td},
+            ):
+                root = Path(td)
+                (root / "config.json").write_text(json.dumps({
+                    "executors": {"omp": {"bin": "/opt/bin/omp"}},
+                    "model_stack": {"slots": {runner: {
+                        "cli": "omp", "policy": "track_latest", "fallback_model": model,
+                    }}},
+                }), encoding="utf-8")
+                repo, _, _ = self._write_quota_batch(root, runner=runner)
+                self.assertEqual(v1_driver.runner_bin(runner), "/opt/bin/omp")
+                failover = outcome == "QUOTA_EXHAUSTED"
+                outcomes = [(outcome, {"turn": 1})]
+                if failover:
+                    outcomes = [
+                        (outcome, {"quota_error": "Usage limit reached"}),
+                        ("READY", {"turn": 1}),
+                    ]
+
+                ledger = Ledger(db_path=root / "ledger.db", runs_root=root / "runs")
+                with (
+                    patch.object(v1_driver, "wait_single_worker", side_effect=outcomes),
+                    patch.object(v1_driver, "select_v1_failover_runner", return_value="codex") as select,
+                    patch.object(v1_driver, "launch_hc_worker", return_value={
+                        "tid": "t-codex", "hc_name": "hf-codex", "pre_turn": 0,
+                    }),
+                    patch.object(v1_driver, "close_worker_window_and_terminal", return_value=True),
+                    patch.object(v1_driver, "place_worker_windows"),
+                    patch.object(v1_driver, "scoped_dirty_count", return_value=0),
+                    patch.object(v1_driver, "print_review_report", side_effect=self._review_rc),
+                    patch.object(v1_driver, "_v1_existing_ledger", return_value=ledger),
+                    patch.object(v1_driver, "_record_quota_runtime_failure"),
+                    patch.object(ledger, "record_runner_telemetry", wraps=ledger.record_runner_telemetry) as record,
+                    redirect_stderr(StringIO()),
+                ):
+                    rc = v1_driver.wait_batch(str(repo), "q1", timeout=30, heartbeat_sec=0)
+
+                self.assertEqual(rc, int(outcome == "ERROR"))
+                self.assertEqual(select.call_count, int(failover))
+                self.assertEqual(record.call_args_list[0].kwargs["cli"], "omp")
+                with closing(sqlite3.connect(ledger.db_path)) as db:
+                    rows = db.execute(
+                        """SELECT runner_id, cli, model_id, policy, dialect, scope_id, ok, failure_domain
+                           FROM runner_telemetry ORDER BY id""",
+                    ).fetchall()
+                self.assertEqual([row[0] for row in rows], [runner, "codex"] if failover else [runner])
+                self.assertEqual(rows[0], (
+                    runner, "omp", model, "track_latest", "omp", "q1",
+                    int(outcome == "READY"), "" if outcome == "READY" else outcome.lower(),
+                ))
 
     def test_wait_batch_replaces_quota_exhausted_worker(self) -> None:
         with tempfile.TemporaryDirectory() as td:
@@ -1357,6 +1505,1189 @@ class V1DriverWaitTests(unittest.TestCase):
         )
         self.assertEqual(data_res.returncode, 0, data_res.stderr)
         self.assertEqual(data_res.stdout.strip(), "payload")
+
+
+class ManifestDriverWiringTests(unittest.TestCase):
+    def test_cli_flag_probes_are_derived_from_executor_manifest(self) -> None:
+        from hflow import executor_manifest
+
+        self.assertIsInstance(v1_driver.CLI_FLAG_PROBES, dict)
+        for cli, spec in executor_manifest.BUILTIN_EXECUTOR_MANIFESTS.items():
+            expected = tuple(spec["capability_probes"]["required_flags"])
+            self.assertEqual(v1_driver.CLI_FLAG_PROBES[cli], expected)
+
+    def test_pins_reach_interactive_commands_for_default_slots(self) -> None:
+        with tempfile.TemporaryDirectory() as td, patch.dict(os.environ, {"HFLOW_HOME": td}, clear=False):
+            Path(td, "config.json").write_text(json.dumps({
+                "model_stack": {"pins": {"codex": "gpt-pin-model", "cursor-mid": "grok-4.7-pin"}},
+            }), encoding="utf-8")
+            codex = v1_driver._interactive_runner_command("codex", "go", Path(td), td)
+            self.assertEqual(codex[codex.index("--model") + 1], "gpt-pin-model")
+            with patch.object(v1_driver, "cursor_agent_is_unified", return_value=False):
+                cursor = v1_driver._interactive_runner_command("cursor-mid", "go", Path(td), td)
+            self.assertEqual(cursor[cursor.index("--model") + 1], "grok-4.7-pin")
+
+    def test_grok_interactive_strips_runtime_rejected_add_dir_and_emits_effort_once(self) -> None:
+        with tempfile.TemporaryDirectory() as td, patch.dict(os.environ, {"HFLOW_HOME": td}, clear=False):
+            Path(td, "config.json").write_text(json.dumps({
+                "executors": {"grok": {"supports_add_dir": True}},
+            }), encoding="utf-8")
+            cmd = v1_driver._interactive_runner_command("grok", "go", Path(td), td)
+            self.assertNotIn("--add-dir", cmd)
+            self.assertEqual(cmd.count("--reasoning-effort"), 1)
+            self.assertEqual(cmd[cmd.index("--reasoning-effort") + 1], "xhigh")
+            self.assertEqual(cmd[cmd.index("--model") + 1], "grok-4.7@500k")
+
+    def test_agy_effort_suffix_is_not_passed_again(self) -> None:
+        with tempfile.TemporaryDirectory() as td, patch.dict(os.environ, {"HFLOW_HOME": td}, clear=False):
+            Path(td, "config.json").write_text(json.dumps({
+                "executors": {"agy": {"custom_models": [
+                    {"model_id": "gemini-plain", "effort": "high"},
+                    {"model_id": "gemini-flash-high", "effort": "low"},
+                ]}},
+            }), encoding="utf-8")
+            plain = v1_driver._interactive_runner_command("agy:gemini-plain", "go", Path(td), td)
+            self.assertEqual(plain.count("--effort"), 1)
+            self.assertEqual(plain[plain.index("--effort") + 1], "high")
+            self.assertEqual(plain[-1], "-i=go")
+            suffixed = v1_driver._interactive_runner_command("agy:gemini-flash-high", "go", Path(td), td)
+            self.assertNotIn("--effort", suffixed)
+            self.assertFalse(any(str(arg).startswith("--effort=") for arg in suffixed))
+
+    def test_grok_lock_message_describes_mainline_without_a_hardcoded_id(self) -> None:
+        message = v1_driver._grok_lock_message("kimi-k3-1")
+        self.assertIn("long-context", message)
+        self.assertIn("cross-model", message)
+        self.assertIn("cross-channel", message)
+        self.assertNotIn("4.7@500k", message)
+        with tempfile.TemporaryDirectory() as td, patch.dict(os.environ, {"HFLOW_HOME": td}, clear=False):
+            with self.assertRaises(ValueError) as raised:
+                v1_driver._interactive_runner_command("grok:kimi-k3-1", "go", Path(td), td)
+        self.assertNotIn("4.7@500k", str(raised.exception))
+        self.assertIn("long-context", str(raised.exception))
+
+    def test_v1_telemetry_initializes_ledger_on_fresh_install(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            hflow_home = Path(td) / "fresh-hflow-home"
+            self.assertFalse((hflow_home / "ledger.db").exists())
+            with patch.dict(os.environ, {"HFLOW_HOME": str(hflow_home), "CODEX_HOME": str(hflow_home / "codex-home")}, clear=False):
+                v1_driver._record_v1_telemetry(
+                    "codex", ok=True, outcome="done", duration_secs=1.5, scope_id="batch-fresh",
+                )
+            self.assertTrue((hflow_home / "ledger.db").is_file())
+            from hflow.ledger import Ledger
+
+            ledger = Ledger(db_path=hflow_home / "ledger.db")
+            stats = ledger.summarize_runner_telemetry(group_by="runner")
+            self.assertIn("codex", stats)
+            self.assertEqual(stats["codex"].total, 1)
+
+    def test_v1_driver_standalone_script_mode_initializes_ledger(self) -> None:
+        import sys
+
+        with tempfile.TemporaryDirectory() as td:
+            hflow_home = Path(td) / "script-hflow-home"
+            script_path = Path(v1_driver.__file__).resolve()
+            code = (
+                "import importlib.util, os\n"
+                f"spec = importlib.util.spec_from_file_location('v1_driver_standalone', {str(script_path)!r})\n"
+                "mod = importlib.util.module_from_spec(spec)\n"
+                "spec.loader.exec_module(mod)\n"
+                "assert not mod.__package__\n"
+                "mod._record_v1_telemetry('codex', ok=True, outcome='done', duration_secs=1.0, scope_id='b1')\n"
+            )
+            env = {**os.environ, "HFLOW_HOME": str(hflow_home), "PYTHONDONTWRITEBYTECODE": "1"}
+            proc = subprocess.run(
+                [sys.executable, "-c", code],
+                env=env, stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=15, check=False,
+            )
+            self.assertEqual(proc.returncode, 0, proc.stderr)
+            self.assertTrue((hflow_home / "ledger.db").is_file())
+
+    def test_v1_driver_has_zero_relative_imports_and_runs_doctor_as_script(self) -> None:
+        import sys
+
+        src = Path(v1_driver.__file__).read_text(encoding="utf-8")
+        self.assertNotRegex(src, r"(?m)^\s*from\s+\.")
+        with tempfile.TemporaryDirectory() as td:
+            hflow_home = Path(td) / "script-doc"
+            hflow_home.mkdir()
+            (hflow_home / "config.json").write_text(json.dumps({
+                "model_stack": {"pins": {"cursor-mid": "grok-audit@500k"}},
+            }), encoding="utf-8")
+            env = {**os.environ, "HFLOW_HOME": str(hflow_home), "PYTHONDONTWRITEBYTECODE": "1"}
+            code = (
+                "import importlib.util\n"
+                f"spec = importlib.util.spec_from_file_location('v1_script', {str(Path(v1_driver.__file__).resolve())!r})\n"
+                "mod = importlib.util.module_from_spec(spec)\n"
+                "spec.loader.exec_module(mod)\n"
+                "assert not mod.__package__\n"
+                "models = mod.effective_cursor_tier_models(unified=False)\n"
+                "assert models['cursor-mid'] == 'grok-audit@500k', models\n"
+            )
+            proc = subprocess.run(
+                [sys.executable, "-B", "-c", code],
+                env=env, stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=15, check=False,
+            )
+            self.assertEqual(proc.returncode, 0, proc.stderr)
+
+    def test_v1_canary_telemetry_records_exact_launched_model_without_resampling(self) -> None:
+        from hflow import model_stack
+        from hflow.ledger import Ledger
+
+        with tempfile.TemporaryDirectory() as td:
+            hflow_home = Path(td) / "canary-home"
+            hflow_home.mkdir()
+            catalog = model_stack.CatalogSnapshot(
+                clis={
+                    "agy": model_stack.CliCatalogEntry(
+                        binary="agy",
+                        ok=True,
+                        models=[
+                            model_stack.DiscoveredModel(cli="agy", model_id="gemini-4-neon-xhigh", family="gemini", source="agy"),
+                            model_stack.DiscoveredModel(cli="agy", model_id="gemini-5-neon-xhigh", family="gemini", source="agy"),
+                        ],
+                    )
+                }
+            )
+            (hflow_home / "config.json").write_text(json.dumps({
+                "model_stack": {
+                    "slots": {
+                        "agy": {
+                            "policy": "canary",
+                            "previous_stable": "gemini-4-neon-xhigh",
+                            "canary_model": "gemini-5-neon-xhigh",
+                            "canary_ratio": 0.5,
+                        }
+                    }
+                }
+            }), encoding="utf-8")
+            with patch.dict(os.environ, {"HFLOW_HOME": str(hflow_home), "CODEX_HOME": str(hflow_home / "codex-home")}, clear=False):
+                model_stack.save_catalog(catalog)
+                launch_telem: dict[str, str] = {}
+                with patch("hflow.model_stack.random.random", side_effect=[0.1, 0.9]):
+                    cmd = v1_driver._interactive_runner_command(
+                        "agy", "go", hflow_home, str(hflow_home), telemetry_out=launch_telem,
+                    )
+                    self.assertIn("gemini-5-neon-xhigh", cmd)
+                    self.assertEqual(launch_telem["model_id"], "gemini-5-neon-xhigh")
+                    v1_driver._record_v1_telemetry(
+                        "agy",
+                        ok=True,
+                        outcome="READY",
+                        duration_secs=2.0,
+                        scope_id="batch-canary",
+                        telemetry_meta=launch_telem,
+                    )
+                ledger = Ledger(db_path=hflow_home / "ledger.db")
+                by_model = ledger.summarize_runner_telemetry(group_by="slot_model")
+                self.assertIn("agy|agy:gemini-5-neon-xhigh", by_model)
+                self.assertNotIn("agy|agy:gemini-4-neon-xhigh", by_model)
+
+                # Incident recording also uses launch telemetry_meta without re-sampling
+                with patch("hflow.model_stack.random.random", return_value=0.9):
+                    v1_driver._record_v1_incident(
+                        "agy", "usage limit reached", source="quota_exhausted",
+                        failure_domain="quota_exhausted", telemetry_meta=launch_telem,
+                    )
+                incidents = ledger.list_incidents()
+                self.assertTrue(any(inc["model_id"] == "gemini-5-neon-xhigh" for inc in incidents))
+
+                # Native codex launch populates catalog default_model in telemetry_out
+                codex_cat = model_stack.CatalogSnapshot(
+                    clis={
+                        "codex": model_stack.CliCatalogEntry(
+                            binary="codex",
+                            ok=True,
+                            default_model="gpt-5.4",
+                            models=[model_stack.DiscoveredModel(cli="codex", model_id="gpt-5.4", family="openai", source="codex")],
+                        ),
+                        "omp": model_stack.CliCatalogEntry(
+                            binary="omp",
+                            ok=True,
+                            models=[
+                                model_stack.DiscoveredModel(cli="omp", model_id="stable-gateway/glm-5", provider="stable-gateway", family="glm", source="omp"),
+                                model_stack.DiscoveredModel(cli="omp", model_id="canary-gateway/glm-5", provider="canary-gateway", family="glm", source="omp"),
+                            ],
+                        ),
+                    }
+                )
+                model_stack.save_catalog(codex_cat)
+                (hflow_home / "config.json").write_text(json.dumps({
+                    "model_stack": {
+                        "slots": {
+                            "omp": {
+                                "family": "glm",
+                                "include_patterns": [],
+                                "policy": "canary",
+                                "previous_stable": "stable-gateway/glm-5",
+                                "canary_model": "canary-gateway/glm-5",
+                                "canary_ratio": 0.5,
+                            }
+                        }
+                    }
+                }), encoding="utf-8")
+                native_telem: dict[str, str] = {}
+                v1_driver._interactive_runner_command("codex", "go", hflow_home, str(hflow_home), telemetry_out=native_telem)
+                self.assertEqual(native_telem["model_id"], "gpt-5.4")
+
+                # OMP canary preserves exact exhausted quota_bucket ('omp:canary-gateway')
+                omp_telem: dict[str, str] = {}
+                with patch("hflow.model_stack.random.random", side_effect=[0.1, 0.9]):
+                    v1_driver._interactive_runner_command("omp", "go", hflow_home, str(hflow_home), telemetry_out=omp_telem)
+                self.assertEqual(omp_telem["quota_bucket"], "omp:canary-gateway")
+
+                # Empty agy models stdout returns ok=False even when settings.json has a default model
+                agy_settings = hflow_home / "agy-settings.json"
+                agy_settings.write_text(json.dumps({"model": "gemini-4-neon-xhigh"}), encoding="utf-8")
+                entry = model_stack.discover_cli(
+                    "agy",
+                    which=lambda n: f"/mock/{n}",
+                    run_cmd=lambda *_a, **_k: subprocess.CompletedProcess(["agy"], 0, "", ""),
+                    agy_settings_path=agy_settings,
+                )
+                self.assertFalse(entry.ok)
+
+    def test_v1_canary_failover_preserves_incident_model_and_stable_bucket_ranking(self) -> None:
+        from hflow import model_stack, resources
+        from hflow.ledger import Ledger
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            hflow_home = root / "hflow-home"
+            hflow_home.mkdir()
+            catalog = model_stack.CatalogSnapshot(
+                clis={
+                    "omp": model_stack.CliCatalogEntry(
+                        binary="omp",
+                        ok=True,
+                        models=[
+                            model_stack.DiscoveredModel(
+                                cli="omp", model_id="stable-gateway/glm-5",
+                                provider="stable-gateway", family="glm", source="omp",
+                            ),
+                            model_stack.DiscoveredModel(
+                                cli="omp", model_id="canary-gateway/glm-5",
+                                provider="canary-gateway", family="glm", source="omp",
+                            ),
+                        ],
+                    ),
+                }
+            )
+            (hflow_home / "config.json").write_text(json.dumps({
+                "model_stack": {
+                    "slots": {
+                        "omp": {
+                            "family": "glm",
+                            "include_patterns": [],
+                            "policy": "canary",
+                            "previous_stable": "stable-gateway/glm-5",
+                            "canary_model": "canary-gateway/glm-5",
+                            "canary_ratio": 0.5,
+                        }
+                    }
+                }
+            }), encoding="utf-8")
+            with patch.dict(os.environ, {"HFLOW_HOME": str(hflow_home), "CODEX_HOME": str(hflow_home / "codex-home")}, clear=False):
+                model_stack.save_catalog(catalog)
+                omp_telem: dict[str, str] = {}
+                with patch("hflow.model_stack.random.random", return_value=0.1):
+                    cmd = v1_driver._interactive_runner_command(
+                        "omp", "go", hflow_home, str(hflow_home), telemetry_out=omp_telem,
+                    )
+                self.assertIn("canary-gateway/glm-5", cmd)
+                self.assertEqual(omp_telem["model_id"], "canary-gateway/glm-5")
+                self.assertEqual(omp_telem["quota_bucket"], "omp:canary-gateway")
+
+                # Seed initial quota incident, then run failover runtime-failure + candidate ranking.
+                # Neither step may re-sample canary (which would draw stable-gateway/glm-5 on random()=0.9).
+                with patch("hflow.model_stack.random.random", side_effect=AssertionError("must not resample canary")):
+                    v1_driver._record_v1_incident(
+                        "omp", "usage limit reached", source="quota_exhausted",
+                        failure_domain="quota_exhausted", telemetry_meta=omp_telem,
+                    )
+                    v1_driver._record_quota_runtime_failure(
+                        "omp", "usage limit reached", telemetry_meta=omp_telem,
+                    )
+                    ranked = resources.rank_failover_candidates(
+                        "omp",
+                        ["omp:stable-gateway/glm-5", "codex"],
+                        tried_runners=("omp",),
+                        tried_buckets=(omp_telem["quota_bucket"],),
+                        failed_bucket=omp_telem["quota_bucket"],
+                    )
+                self.assertEqual(ranked[0], "omp:stable-gateway/glm-5")
+
+                ledger = Ledger(db_path=hflow_home / "ledger.db")
+                omp_incidents = [inc for inc in ledger.list_incidents() if inc["runner_id"] == "omp"]
+                self.assertTrue(omp_incidents)
+                self.assertTrue(all(inc["model_id"] == "canary-gateway/glm-5" for inc in omp_incidents))
+
+                # End-to-end _failover_quota_exhausted_worker path also never re-samples canary.
+                repo = root / "repo"
+                repo.mkdir()
+                batch_dir = root / "batch"
+                batch_dir.mkdir()
+                (batch_dir / "prompt-w1.md").write_text("task", encoding="utf-8")
+                worker = {
+                    "name": "w1",
+                    "runner": "omp",
+                    "tid": "t-old",
+                    "round": 1,
+                    "worktree": str(repo),
+                    "prompt_file": str(batch_dir / "prompt-w1.md"),
+                    "telemetry_meta": dict(omp_telem),
+                }
+                state = {"batch_id": "b1", "workers": [worker], "view": "hidden"}
+                tried_runners: list[str] = []
+                tried_buckets: list[str] = []
+                with (
+                    patch("hflow.model_stack.random.random", side_effect=AssertionError("must not resample canary")),
+                    patch.object(v1_driver, "close_worker_window_and_terminal", return_value=True),
+                    patch.object(v1_driver, "place_worker_windows"),
+                    patch.object(v1_driver, "save_state"),
+                    patch.object(v1_driver, "_publish_batch_viz"),
+                    patch.object(v1_driver, "launch_hc_worker", return_value={
+                        "tid": "t-new", "hc_name": "hf-new", "pre_turn": 0,
+                        "telemetry_meta": {"cli": "codex", "binary": "codex", "model_id": "gpt-5.4", "quota_bucket": "openai"},
+                    }),
+                    patch.object(v1_driver.shutil, "which", side_effect=lambda b: f"/mock/{b}" if b == "codex" else None),
+                    redirect_stderr(StringIO()),
+                ):
+                    new_runner = v1_driver._failover_quota_exhausted_worker(
+                        repo_root=str(repo),
+                        batch_id="b1",
+                        batch_dir=batch_dir,
+                        state=state,
+                        w=worker,
+                        info={"quota_error": "usage limit reached"},
+                        isolation="shared",
+                        auto_trust=True,
+                        tried_runners=tried_runners,
+                        tried_buckets=tried_buckets,
+                        duration_secs=1.0,
+                    )
+                self.assertEqual(new_runner, "codex")
+                self.assertEqual(tried_buckets, ["omp:canary-gateway"])
+                omp_incidents_after = [inc for inc in ledger.list_incidents() if inc["runner_id"] == "omp"]
+                self.assertTrue(all(inc["model_id"] == "canary-gateway/glm-5" for inc in omp_incidents_after))
+
+                # Canary quota backoff is scoped to omp:canary-gateway/glm-5 and must NOT block
+                # the healthy stable path (omp -> stable-gateway/glm-5) for 1800s; both admission
+                # and interactive launch route around the backed-off canary to healthy stable.
+                with (
+                    patch.object(resources.shutil, "which", return_value="/mock/omp"),
+                    patch.object(resources.ResourceManager, "_probe_cli", return_value=""),
+                ):
+                    with patch("hflow.model_stack.random.random", return_value=0.9):
+                        stable_health = resources.ResourceManager(ledger).probe_runner_health("omp")
+                    self.assertTrue(stable_health.is_usable(), stable_health)
+                    with patch("hflow.model_stack.random.random", return_value=0.1):
+                        routed_health = resources.ResourceManager(ledger).probe_runner_health("omp")
+                        self.assertTrue(routed_health.is_usable(), routed_health)
+                        routed_telem: dict[str, str] = {}
+                        routed_cmd = v1_driver._interactive_runner_command(
+                            "omp", "go", hflow_home, str(hflow_home),
+                            telemetry_out=routed_telem, ledger_db=ledger.db_path,
+                        )
+                    self.assertIn("stable-gateway/glm-5", routed_cmd)
+                    self.assertNotIn("canary-gateway/glm-5", routed_cmd)
+                    self.assertEqual(routed_telem["model_id"], "stable-gateway/glm-5")
+                    self.assertEqual(routed_telem["quota_bucket"], "omp:stable-gateway")
+                    self.assertFalse(resources.ResourceManager(ledger).probe_runner_health("omp:canary-gateway/glm-5").is_usable())
+                    self.assertTrue(resources.ResourceManager(ledger).probe_runner_health("omp:stable-gateway/glm-5").is_usable())
+
+                    # Once BOTH canary and stable are backed off, slot admission, interactive, and headless launch all block.
+                    resources.ResourceManager(ledger).record_runtime_failure(
+                        "omp", "usage limit reached", binary="omp", model_id="stable-gateway/glm-5", policy="canary",
+                    )
+                    with patch("hflow.model_stack.random.random", return_value=0.9):
+                        both_blocked = resources.ResourceManager(ledger).probe_runner_health("omp")
+                        self.assertFalse(both_blocked.is_usable(), both_blocked)
+                        with self.assertRaises(ValueError):
+                            v1_driver._interactive_runner_command(
+                                "omp", "go", hflow_home, str(hflow_home), ledger_db=ledger.db_path,
+                            )
+                        with self.assertRaises(ValueError):
+                            resources.ResourceManager(ledger).build_headless_cmd("omp", "go")
+
+                    # Custom-slot explicit aliases pointing at a backed-off canonical model are also rejected.
+                    self.assertFalse(
+                        resources.ResourceManager(ledger).probe_runner_health("omp-glm:canary-gateway/glm-5").is_usable()
+                    )
+                    with self.assertRaises(ValueError):
+                        v1_driver._interactive_runner_command(
+                            "omp-glm:canary-gateway/glm-5", "go", hflow_home, str(hflow_home), ledger_db=ledger.db_path,
+                        )
+                    with self.assertRaises(ValueError):
+                        resources.ResourceManager(ledger).build_headless_cmd("omp-glm:canary-gateway/glm-5", "go")
+
+                    # Once retry_after expires on blocked models, interactive and headless launches recover automatically.
+                    from hflow.contracts import RunnerHealth
+                    past = time.time() - 10.0
+                    for mid in ("omp:canary-gateway/glm-5", "omp:stable-gateway/glm-5"):
+                        ledger.upsert_runner_health(RunnerHealth(
+                            runner_id=mid, host_id="local", status="blocked",
+                            failure_domain="quota_exhausted", reason="expired",
+                            checked_at=past - 1800.0, retry_after=past,
+                        ))
+                    with patch("hflow.model_stack.random.random", return_value=0.1):
+                        recovered_cmd = v1_driver._interactive_runner_command(
+                            "omp", "go", hflow_home, str(hflow_home), ledger_db=ledger.db_path,
+                        )
+                        recovered_headless = resources.ResourceManager(ledger).build_headless_cmd("omp", "go")
+                    self.assertIn("canary-gateway/glm-5", recovered_cmd)
+                    self.assertIn("canary-gateway/glm-5", recovered_headless)
+
+                    # normalize_runner keeps canary-configured omp-glm as its slot name (does not flatten to omp:model).
+                    (hflow_home / "config.json").write_text(json.dumps({
+                        "model_stack": {
+                            "slots": {
+                                "omp-glm": {
+                                    "cli": "omp",
+                                    "family": "glm",
+                                    "include_patterns": [],
+                                    "policy": "canary",
+                                    "previous_stable": "stable-gateway/glm-5",
+                                    "canary_model": "canary-gateway/glm-5",
+                                    "canary_ratio": 0.5,
+                                }
+                            }
+                        }
+                    }), encoding="utf-8")
+                    self.assertEqual(v1_driver.normalize_runner("omp-glm"), "omp-glm")
+
+                    # Canary backoff fallback must skip retired previous_stable and pick healthy non-retired candidate.
+                    retired_cat = model_stack.CatalogSnapshot(
+                        clis={
+                            "omp": model_stack.CliCatalogEntry(
+                                binary="omp",
+                                ok=True,
+                                models=[
+                                    model_stack.DiscoveredModel(
+                                        cli="omp", model_id="retired-gateway/glm-4",
+                                        provider="retired-gateway", family="glm", source="omp",
+                                        retirement_at="2020-01-01T00:00:00Z",
+                                    ),
+                                    model_stack.DiscoveredModel(
+                                        cli="omp", model_id="healthy-gateway/glm-5",
+                                        provider="healthy-gateway", family="glm", source="omp",
+                                    ),
+                                    model_stack.DiscoveredModel(
+                                        cli="omp", model_id="canary-gateway/glm-5",
+                                        provider="canary-gateway", family="glm", source="omp",
+                                    ),
+                                ],
+                            ),
+                        }
+                    )
+                    model_stack.save_catalog(retired_cat)
+                    (hflow_home / "config.json").write_text(json.dumps({
+                        "model_stack": {
+                            "slots": {
+                                "omp": {
+                                    "family": "glm",
+                                    "include_patterns": [],
+                                    "policy": "canary",
+                                    "previous_stable": "retired-gateway/glm-4",
+                                    "canary_model": "canary-gateway/glm-5",
+                                    "canary_ratio": 0.5,
+                                }
+                            }
+                        }
+                    }), encoding="utf-8")
+                    resources.ResourceManager(ledger).record_runtime_failure(
+                        "omp", "usage limit reached", binary="omp", model_id="canary-gateway/glm-5", policy="canary",
+                    )
+                    with patch("hflow.model_stack.random.random", return_value=0.1):
+                        non_retired_cmd = v1_driver._interactive_runner_command(
+                            "omp", "go", hflow_home, str(hflow_home), ledger_db=ledger.db_path,
+                        )
+                        non_retired_profile = resources.ResourceManager(ledger)._profile("omp")
+                    self.assertIn("healthy-gateway/glm-5", non_retired_cmd)
+                    self.assertNotIn("retired-gateway/glm-4", non_retired_cmd)
+                    self.assertEqual(non_retired_profile.model_id, "healthy-gateway/glm-5")
+
+                    # 1) Explicit alias failure writes canonical cli:model key so alias + slot both honor backoff.
+                    alias_ledger = Ledger(db_path=root / "alias-backoff.db")
+                    alias_rm = resources.ResourceManager(alias_ledger)
+                    alias_health = alias_rm.record_runtime_failure(
+                        "omp-glm:canary-gateway/glm-5", "usage limit reached",
+                    )
+                    self.assertEqual(alias_health.runner_id, "omp:canary-gateway/glm-5")
+                    with self.assertRaises(ValueError):
+                        v1_driver._interactive_runner_command(
+                            "omp-glm:canary-gateway/glm-5", "go", hflow_home, str(hflow_home),
+                            ledger_db=alias_ledger.db_path,
+                        )
+                    with self.assertRaises(ValueError):
+                        alias_rm.build_headless_cmd("omp-glm:canary-gateway/glm-5", "go")
+
+                    # 2) Remote build_headless_cmd checks target host backoff (not local expired backoff).
+                    remote_ledger = Ledger(db_path=root / "remote-backoff.db")
+                    remote_ledger.upsert_runner_health(RunnerHealth(
+                        runner_id="omp:canary-gateway/glm-5", host_id="local", status="blocked",
+                        failure_domain="quota_exhausted", reason="expired local",
+                        checked_at=past - 1800.0, retry_after=past,
+                    ))
+                    remote_rm = resources.ResourceManager(remote_ledger)
+                    remote_rm.record_runtime_failure(
+                        "omp", "usage limit reached", host_id="ubuntu",
+                        binary="omp", model_id="canary-gateway/glm-5", policy="canary",
+                    )
+                    with patch("hflow.model_stack.random.random", return_value=0.1):
+                        remote_cmd = remote_rm.build_headless_cmd("omp", "go", host_ids=("ubuntu",))
+                    self.assertIn("healthy-gateway/glm-5", remote_cmd)
+                    self.assertNotIn("canary-gateway/glm-5", remote_cmd)
+
+                    # 3) Retired previous_stable + fallback_model cannot be resurrected via static fallback.
+                    only_retired_cat = model_stack.CatalogSnapshot(
+                        clis={
+                            "omp": model_stack.CliCatalogEntry(
+                                binary="omp",
+                                ok=True,
+                                models=[
+                                    model_stack.DiscoveredModel(
+                                        cli="omp", model_id="retired-gateway/glm-4",
+                                        provider="retired-gateway", family="glm", source="omp",
+                                        retirement_at="2020-01-01T00:00:00Z",
+                                    ),
+                                    model_stack.DiscoveredModel(
+                                        cli="omp", model_id="canary-gateway/glm-5",
+                                        provider="canary-gateway", family="glm", source="omp",
+                                    ),
+                                ],
+                            ),
+                        }
+                    )
+                    model_stack.save_catalog(only_retired_cat)
+                    (hflow_home / "config.json").write_text(json.dumps({
+                        "model_stack": {
+                            "slots": {
+                                "omp": {
+                                    "family": "glm",
+                                    "include_patterns": [],
+                                    "policy": "canary",
+                                    "previous_stable": "retired-gateway/glm-4",
+                                    "fallback_model": "retired-gateway/glm-4",
+                                    "canary_model": "canary-gateway/glm-5",
+                                    "canary_ratio": 0.5,
+                                }
+                            }
+                        }
+                    }), encoding="utf-8")
+                    with patch("hflow.model_stack.random.random", return_value=0.9):
+                        resolved_retired = model_stack.ModelStack().resolve_slot("omp", refresh=False)
+                        self.assertEqual(resolved_retired.source, "unavailable")
+                        with self.assertRaises(ValueError):
+                            v1_driver._interactive_runner_command(
+                                "omp", "go", hflow_home, str(hflow_home), ledger_db=alias_ledger.db_path,
+                            )
+                        with self.assertRaises(ValueError):
+                            resources.ResourceManager(alias_ledger).build_headless_cmd("omp", "go")
+
+                    # 4) Without a catalog, canary backoff fallback still respects slot exclude_patterns.
+                    empty_cat = model_stack.CatalogSnapshot(clis={})
+                    model_stack.save_catalog(empty_cat)
+                    (hflow_home / "config.json").write_text(json.dumps({
+                        "model_stack": {
+                            "slots": {
+                                "omp": {
+                                    "family": "glm",
+                                    "include_patterns": [],
+                                    "exclude_patterns": ["excluded-gateway/*"],
+                                    "policy": "canary",
+                                    "previous_stable": "stable-gateway/glm-5",
+                                    "fallback_model": "stable-gateway/glm-5",
+                                    "canary_model": "excluded-gateway/glm-5",
+                                    "canary_ratio": 0.5,
+                                }
+                            }
+                        }
+                    }), encoding="utf-8")
+                    nocat_ledger = Ledger(db_path=root / "nocat-backoff.db")
+                    resources.ResourceManager(nocat_ledger).record_runtime_failure(
+                        "omp", "usage limit reached",
+                        binary="omp", model_id="stable-gateway/glm-5", policy="canary",
+                    )
+                    with patch("hflow.model_stack.random.random", return_value=0.9):
+                        with self.assertRaises(ValueError):
+                            v1_driver._interactive_runner_command(
+                                "omp", "go", hflow_home, str(hflow_home), ledger_db=nocat_ledger.db_path,
+                            )
+                        with self.assertRaises(ValueError):
+                            resources.ResourceManager(nocat_ledger).build_headless_cmd("omp", "go")
+
+                    # 5) Without a catalog, fixed-family canary fallback rejects unknown-family candidates.
+                    (hflow_home / "config.json").write_text(json.dumps({
+                        "model_stack": {
+                            "slots": {
+                                "omp": {
+                                    "family": "glm",
+                                    "include_patterns": [],
+                                    "policy": "canary",
+                                    "previous_stable": "stable-gateway/glm-5",
+                                    "fallback_model": "stable-gateway/glm-5",
+                                    "canary_model": "gateway/enterprise-primary",
+                                    "canary_ratio": 0.5,
+                                }
+                            }
+                        }
+                    }), encoding="utf-8")
+                    with patch("hflow.model_stack.random.random", return_value=0.9):
+                        with self.assertRaises(ValueError):
+                            v1_driver._interactive_runner_command(
+                                "omp", "go", hflow_home, str(hflow_home), ledger_db=nocat_ledger.db_path,
+                            )
+                        with self.assertRaises(ValueError):
+                            resources.ResourceManager(nocat_ledger).build_headless_cmd("omp", "go")
+
+                    # 6) OMP short-selector fallback_model is rejected when full catalog ID is retired or excluded.
+                    for retired_flag, excl in ((True, []), (False, ["gateway/*"])):
+                        short_cat = model_stack.CatalogSnapshot(
+                            clis={
+                                "omp": model_stack.CliCatalogEntry(
+                                    binary="omp",
+                                    ok=True,
+                                    models=[
+                                        model_stack.DiscoveredModel(
+                                            cli="omp", model_id="gateway/zai/glm-4",
+                                            provider="gateway", family="glm", source="omp",
+                                            retirement_at="2020-01-01T00:00:00Z" if retired_flag else "",
+                                        ),
+                                        model_stack.DiscoveredModel(
+                                            cli="omp", model_id="canary-gateway/glm-5",
+                                            provider="canary-gateway", family="glm", source="omp",
+                                        ),
+                                    ],
+                                ),
+                            }
+                        )
+                        model_stack.save_catalog(short_cat)
+                        (hflow_home / "config.json").write_text(json.dumps({
+                            "model_stack": {
+                                "slots": {
+                                    "omp": {
+                                        "family": "glm",
+                                        "include_patterns": [],
+                                        "exclude_patterns": excl,
+                                        "policy": "canary",
+                                        "previous_stable": "zai/glm-4",
+                                        "fallback_model": "zai/glm-4",
+                                        "canary_model": "canary-gateway/glm-5",
+                                        "canary_ratio": 0.5,
+                                    }
+                                }
+                            }
+                        }), encoding="utf-8")
+                        with patch("hflow.model_stack.random.random", return_value=0.9):
+                            self.assertEqual(model_stack.ModelStack().resolve_slot("omp", refresh=False).source, "unavailable")
+
+                    # 7) Default grok with retired grok-4.7@500k must NOT resurrect it in interactive/headless launch.
+                    retired_grok_cat = model_stack.CatalogSnapshot(
+                        clis={
+                            "grok": model_stack.CliCatalogEntry(
+                                binary="grok",
+                                ok=True,
+                                models=[
+                                    model_stack.DiscoveredModel(
+                                        cli="grok", model_id=model_stack.GROK_CLI_FALLBACK_MODEL,
+                                        family="grok", source="grok",
+                                        retirement_at="2020-01-01T00:00:00Z",
+                                    ),
+                                ],
+                            ),
+                        }
+                    )
+                    model_stack.save_catalog(retired_grok_cat)
+                    (hflow_home / "config.json").write_text(json.dumps({}), encoding="utf-8")
+                    self.assertEqual(model_stack.ModelStack().resolve_slot("grok", refresh=False).source, "unavailable")
+                    with self.assertRaises(ValueError):
+                        v1_driver._interactive_runner_command("grok", "go", hflow_home, str(hflow_home))
+                    with self.assertRaises(ValueError):
+                        resources.ResourceManager(nocat_ledger).build_headless_cmd("grok", "go")
+
+                    # 8) OMP short-selector fallback canonicalizes to full catalog ID and enforces split
+                    #    node-id / SSH-alias backoff in both usable_fleet_nodes and build_headless_cmd.
+                    from hflow.contracts import FleetNode
+                    split_cat = model_stack.CatalogSnapshot(
+                        clis={
+                            "omp": model_stack.CliCatalogEntry(
+                                binary="omp",
+                                ok=True,
+                                models=[
+                                    model_stack.DiscoveredModel(
+                                        cli="omp", model_id="gateway/zai/glm-4",
+                                        provider="gateway", family="glm", source="omp",
+                                    ),
+                                    model_stack.DiscoveredModel(
+                                        cli="omp", model_id="canary-gateway/glm-5",
+                                        provider="canary-gateway", family="glm", source="omp",
+                                    ),
+                                ],
+                            ),
+                        }
+                    )
+                    model_stack.save_catalog(split_cat)
+                    (hflow_home / "config.json").write_text(json.dumps({
+                        "model_stack": {
+                            "slots": {
+                                "omp": {
+                                    "family": "glm",
+                                    "include_patterns": ["*glm-5*"],
+                                    "policy": "canary",
+                                    "previous_stable": "zai/glm-4",
+                                    "fallback_model": "zai/glm-4",
+                                    "canary_model": "canary-gateway/glm-5",
+                                    "canary_ratio": 0.5,
+                                }
+                            }
+                        }
+                    }), encoding="utf-8")
+                    with patch("hflow.model_stack.random.random", return_value=0.9):
+                        resolved_short = model_stack.ModelStack().resolve_slot("omp", refresh=False)
+                        self.assertEqual(resolved_short.model_id, "gateway/zai/glm-4")
+                    split_ledger = Ledger(db_path=root / "split-node-backoff.db")
+                    split_rm = resources.ResourceManager(split_ledger)
+                    split_rm.record_runtime_failure(
+                        "omp", "usage limit reached", host_id="node-1",
+                        binary="omp", model_id="gateway/zai/glm-4", policy="canary",
+                    )
+                    split_rm.record_runtime_failure(
+                        "omp", "usage limit reached", host_id="ubuntu-alias",
+                        binary="omp", model_id="canary-gateway/glm-5", policy="canary",
+                    )
+                    split_node = FleetNode("node-1", "ubuntu-alias", is_local=False, online=True, available_clis=["omp"])
+                    with patch("hflow.model_stack.random.random", return_value=0.9):
+                        prof = split_rm._profile("omp")
+                        self.assertIsNotNone(prof)
+                        self.assertEqual(split_rm.usable_fleet_nodes(prof, [split_node]), [])
+                        with self.assertRaises(ValueError):
+                            split_rm.build_headless_cmd("omp", "go", host_ids=("node-1", "ubuntu-alias"))
+
+                    # 9) Partial-refresh OMP catalog with disabled full ID still rejects short selector.
+                    partial_cat = model_stack.CatalogSnapshot(
+                        clis={
+                            "omp": model_stack.CliCatalogEntry(
+                                binary="omp",
+                                ok=False,
+                                snapshot_unconfirmed=True,
+                                models=[
+                                    model_stack.DiscoveredModel(
+                                        cli="omp", model_id="gateway/zai/glm-4",
+                                        provider="gateway", family="glm", source="omp",
+                                    ),
+                                    model_stack.DiscoveredModel(
+                                        cli="omp", model_id="canary-gateway/glm-5",
+                                        provider="canary-gateway", family="glm", source="omp",
+                                    ),
+                                ],
+                            ),
+                        }
+                    )
+                    model_stack.save_catalog(partial_cat)
+                    (hflow_home / "config.json").write_text(json.dumps({
+                        "executors": {
+                            "omp": {"disabled_models": ["gateway/zai/glm-4"]},
+                        },
+                        "model_stack": {
+                            "slots": {
+                                "omp": {
+                                    "family": "glm",
+                                    "include_patterns": ["*glm-5*"],
+                                    "policy": "canary",
+                                    "previous_stable": "zai/glm-4",
+                                    "fallback_model": "zai/glm-4",
+                                    "canary_model": "canary-gateway/glm-5",
+                                    "canary_ratio": 0.5,
+                                }
+                            }
+                        },
+                    }), encoding="utf-8")
+                    with patch("hflow.model_stack.random.random", return_value=0.9):
+                        self.assertEqual(model_stack.ModelStack().resolve_slot("omp", refresh=False).source, "unavailable")
+                        with self.assertRaises(ValueError):
+                            v1_driver._interactive_runner_command("omp", "go", hflow_home, str(hflow_home))
+                        with self.assertRaises(ValueError):
+                            v1_driver._interactive_runner_command("omp:zai/glm-4", "go", hflow_home, str(hflow_home))
+                        with self.assertRaises(ValueError):
+                            resources.ResourceManager(split_ledger).build_headless_cmd("omp", "go")
+                        with self.assertRaises(ValueError):
+                            resources.ResourceManager(split_ledger).build_headless_cmd("omp:zai/glm-4", "go")
+
+                    # 10) Symmetric short <-> full OMP backoff keys + fresh full healthy cache cannot mask short backoff.
+                    sym_cat = model_stack.CatalogSnapshot(
+                        clis={
+                            "omp": model_stack.CliCatalogEntry(
+                                binary="omp",
+                                ok=True,
+                                models=[
+                                    model_stack.DiscoveredModel(
+                                        cli="omp", model_id="old-gateway/zai/glm-4",
+                                        provider="old-gateway", family="glm", source="omp",
+                                        retirement_at="2020-01-01T00:00:00Z",
+                                    ),
+                                    model_stack.DiscoveredModel(
+                                        cli="omp", model_id="gateway/zai/glm-4",
+                                        provider="gateway", family="glm", source="omp",
+                                    ),
+                                    model_stack.DiscoveredModel(
+                                        cli="omp", model_id="gateway/zai/glm-5",
+                                        provider="gateway", family="glm", source="omp",
+                                    ),
+                                ],
+                            ),
+                        }
+                    )
+                    model_stack.save_catalog(sym_cat)
+
+                    # 10a) Short pin skips leading retired match and binds live gateway/zai/glm-4.
+                    (hflow_home / "config.json").write_text(json.dumps({
+                        "model_stack": {
+                            "pins": {"omp": "zai/glm-4"},
+                            "slots": {"omp": {"family": "glm", "include_patterns": []}},
+                        },
+                    }), encoding="utf-8")
+                    sym_ledger = Ledger(db_path=root / "sym-omp.db")
+                    sym_rm = resources.ResourceManager(sym_ledger)
+                    self.assertEqual(model_stack.ModelStack().resolve_slot("omp", refresh=False).model_id, "gateway/zai/glm-4")
+                    pin_inter = v1_driver._interactive_runner_command("omp", "go", hflow_home, str(hflow_home), ledger_db=sym_ledger.db_path)
+                    pin_head = sym_rm.build_headless_cmd("omp", "go")
+                    self.assertIn("gateway/zai/glm-4", pin_inter)
+                    self.assertIn("gateway/zai/glm-4", pin_head)
+                    self.assertNotIn("old-gateway/zai/glm-4", pin_inter)
+
+                    # 10b) Explicit omp:zai/glm-4 failure writes canonical key AND bidirectional lookup catches legacy short key;
+                    #      fresh healthy cache on full key never masks short-key backoff during local probe.
+                    future_ts = time.time() + 1800.0
+                    sym_ledger.upsert_runner_health(RunnerHealth(
+                        runner_id="omp:gateway/zai/glm-4", host_id="local", status="healthy",
+                        checked_at=time.time(),
+                    ))
+                    sym_ledger.upsert_runner_health(RunnerHealth(
+                        runner_id="omp:zai/glm-4", host_id="local", status="blocked",
+                        failure_domain="quota_exhausted", reason="short backoff",
+                        checked_at=time.time(), retry_after=future_ts,
+                    ))
+                    self.assertFalse(sym_rm.probe_runner_health("omp:zai/glm-4").is_usable())
+                    self.assertFalse(sym_rm.probe_runner_health("omp:gateway/zai/glm-4").is_usable())
+                    with self.assertRaises(ValueError):
+                        v1_driver._interactive_runner_command("omp", "go", hflow_home, str(hflow_home), ledger_db=sym_ledger.db_path)
+                    with self.assertRaises(ValueError):
+                        sym_rm.build_headless_cmd("omp", "go")
+
+                    # Recording failure via explicit short selector canonicalizes to unique live full key.
+                    sym_rm2_ledger = Ledger(db_path=root / "sym-omp-write.db")
+                    sym_rm2 = resources.ResourceManager(sym_rm2_ledger)
+                    rec_short = sym_rm2.record_runtime_failure("omp:zai/glm-4", "usage limit reached", host_id="node-1")
+                    self.assertEqual(rec_short.runner_id, "omp:gateway/zai/glm-4")
+                    sym_node = FleetNode("node-1", "node-1", is_local=False, online=True, available_clis=["omp"])
+                    self.assertEqual(sym_rm2.usable_fleet_nodes(sym_rm2._profile("omp"), [sym_node]), [])
+
+                    # 10c) Short-selector canary_model='zai/glm-5' + previous_stable='zai/glm-4' respects canary_ratio=0.
+                    (hflow_home / "config.json").write_text(json.dumps({
+                        "model_stack": {
+                            "slots": {
+                                "omp": {
+                                    "family": "glm",
+                                    "include_patterns": [],
+                                    "policy": "canary",
+                                    "previous_stable": "zai/glm-4",
+                                    "canary_model": "zai/glm-5",
+                                    "canary_ratio": 0.0,
+                                }
+                            }
+                        },
+                    }), encoding="utf-8")
+                    ratio0_ledger = Ledger(db_path=root / "ratio0.db")
+                    ratio0_rm = resources.ResourceManager(ratio0_ledger)
+                    resolved_r0 = model_stack.ModelStack().resolve_slot("omp", refresh=False)
+                    self.assertEqual(resolved_r0.model_id, "gateway/zai/glm-4")
+                    r0_inter = v1_driver._interactive_runner_command("omp", "go", hflow_home, str(hflow_home), ledger_db=ratio0_ledger.db_path)
+                    r0_head = ratio0_rm.build_headless_cmd("omp", "go")
+                    self.assertIn("gateway/zai/glm-4", r0_inter)
+                    self.assertIn("gateway/zai/glm-4", r0_head)
+                    self.assertNotIn("gateway/zai/glm-5", r0_inter)
+                    self.assertNotIn("gateway/zai/glm-5", r0_head)
+
+                    # 11) Independent direct model zai/glm-4 backoff must NOT cross-block gateway/zai/glm-4.
+                    cross_cat = model_stack.CatalogSnapshot(
+                        clis={
+                            "omp": model_stack.CliCatalogEntry(
+                                binary="omp",
+                                ok=True,
+                                models=[
+                                    model_stack.DiscoveredModel(
+                                        cli="omp", model_id="zai/glm-4",
+                                        provider="zai", family="glm", source="omp",
+                                    ),
+                                    model_stack.DiscoveredModel(
+                                        cli="omp", model_id="gateway/zai/glm-4",
+                                        provider="gateway", family="glm", source="omp",
+                                    ),
+                                    model_stack.DiscoveredModel(
+                                        cli="omp", model_id="zai/glm-5",
+                                        provider="zai", family="glm", source="omp",
+                                    ),
+                                    model_stack.DiscoveredModel(
+                                        cli="omp", model_id="gateway/zai/glm-5",
+                                        provider="gateway", family="glm", source="omp",
+                                    ),
+                                ],
+                            ),
+                        }
+                    )
+                    model_stack.save_catalog(cross_cat)
+                    (hflow_home / "config.json").write_text(json.dumps({
+                        "model_stack": {"slots": {"omp": {"family": "glm", "include_patterns": []}}},
+                    }), encoding="utf-8")
+                    cross_ledger = Ledger(db_path=root / "cross-omp.db")
+                    cross_rm = resources.ResourceManager(cross_ledger)
+                    cross_rm.record_runtime_failure("omp:zai/glm-4", "usage limit reached")
+                    self.assertFalse(cross_rm.probe_runner_health("omp:zai/glm-4").is_usable())
+                    self.assertTrue(cross_rm.probe_runner_health("omp:gateway/zai/glm-4").is_usable())
+                    gw_inter = v1_driver._interactive_runner_command(
+                        "omp:gateway/zai/glm-4", "go", hflow_home, str(hflow_home), ledger_db=cross_ledger.db_path,
+                    )
+                    gw_head = cross_rm.build_headless_cmd("omp:gateway/zai/glm-4", "go")
+                    self.assertIn("gateway/zai/glm-4", gw_inter)
+                    self.assertIn("gateway/zai/glm-4", gw_head)
+
+                    # 12) Exact canary_model='zai/glm-5' + previous_stable='gateway/zai/glm-5' with canary_ratio=0
+                    #     keeps gateway/zai/glm-5 (does not remove it as suffix match); and exact previous_stable='zai/glm-4'
+                    #     beats gateway/zai/glm-4 during canary backoff fallback.
+                    (hflow_home / "config.json").write_text(json.dumps({
+                        "model_stack": {
+                            "slots": {
+                                "omp": {
+                                    "family": "glm",
+                                    "include_patterns": [],
+                                    "policy": "canary",
+                                    "canary_model": "zai/glm-5",
+                                    "previous_stable": "gateway/zai/glm-5",
+                                    "canary_ratio": 0.0,
+                                }
+                            }
+                        }
+                    }), encoding="utf-8")
+                    self.assertEqual(model_stack.ModelStack().resolve_slot("omp", refresh=False).model_id, "gateway/zai/glm-5")
+                    (hflow_home / "config.json").write_text(json.dumps({
+                        "model_stack": {
+                            "slots": {
+                                "omp": {
+                                    "family": "glm",
+                                    "include_patterns": [],
+                                    "policy": "canary",
+                                    "canary_model": "gateway/zai/glm-5",
+                                    "previous_stable": "zai/glm-4",
+                                    "canary_ratio": 1.0,
+                                }
+                            }
+                        }
+                    }), encoding="utf-8")
+                    exact_fb_ledger = Ledger(db_path=root / "exact-fb.db")
+                    exact_fb_rm = resources.ResourceManager(exact_fb_ledger)
+                    exact_fb_rm.record_runtime_failure(
+                        "omp", "usage limit reached",
+                        binary="omp", model_id="gateway/zai/glm-5", policy="canary",
+                    )
+                    self.assertIn("zai/glm-4", exact_fb_rm.build_headless_cmd("omp", "go"))
+                    self.assertNotIn("gateway/zai/glm-4", exact_fb_rm.build_headless_cmd("omp", "go"))
+
+                    # 13) Short pin works on custom OMP wrapper binary with custom_models (default & strict_pin).
+                    model_stack.save_catalog(model_stack.CatalogSnapshot(clis={}))
+                    for strict_flag in (False, True):
+                        (hflow_home / "config.json").write_text(json.dumps({
+                            "executors": {
+                                "omp": {
+                                    "bin": "omp-wrapper",
+                                    "custom_models": [
+                                        {
+                                            "model_id": "old-gateway/zai/glm-4",
+                                            "provider": "old-gateway",
+                                            "family": "glm",
+                                            "retirement_at": "2020-01-01T00:00:00Z",
+                                        },
+                                        {"model_id": "gateway/zai/glm-4", "provider": "gateway", "family": "glm"},
+                                        {"model_id": "gateway/zai/glm-5", "provider": "gateway", "family": "glm"},
+                                    ],
+                                }
+                            },
+                            "model_stack": {
+                                "strict_pin": strict_flag,
+                                "pins": {"omp": "zai/glm-4"},
+                                "slots": {"omp": {"family": "glm", "include_patterns": []}},
+                            },
+                        }), encoding="utf-8")
+                        self.assertEqual(model_stack.ModelStack().resolve_slot("omp", refresh=False).model_id, "gateway/zai/glm-4")
+
+                    # 14) Mixed-case legacy short key in ledger blocks lowercase full ID in catalog.
+                    mixed_cat = model_stack.CatalogSnapshot(
+                        clis={
+                            "omp": model_stack.CliCatalogEntry(
+                                binary="omp",
+                                ok=True,
+                                models=[
+                                    model_stack.DiscoveredModel(
+                                        cli="omp", model_id="gateway/zai-org/glm-5.3-flash",
+                                        provider="gateway", family="glm", source="omp",
+                                    ),
+                                ],
+                            ),
+                        }
+                    )
+                    model_stack.save_catalog(mixed_cat)
+                    (hflow_home / "config.json").write_text(json.dumps({
+                        "model_stack": {"slots": {"omp": {"family": "glm", "include_patterns": []}}},
+                    }), encoding="utf-8")
+                    mixed_ledger = Ledger(db_path=root / "mixed-case.db")
+                    mixed_ledger.upsert_runner_health(RunnerHealth(
+                        runner_id="omp:zai-org/GLM-5.3-Flash", host_id="local", status="blocked",
+                        failure_domain="quota_exhausted", reason="legacy mixed case",
+                        checked_at=time.time(), retry_after=time.time() + 1800.0,
+                    ))
+                    mixed_rm = resources.ResourceManager(mixed_ledger)
+                    with self.assertRaises(ValueError):
+                        mixed_rm.build_headless_cmd("omp:gateway/zai-org/glm-5.3-flash", "go")
+                    with self.assertRaises(ValueError):
+                        v1_driver._interactive_runner_command(
+                            "omp:gateway/zai-org/glm-5.3-flash", "go", hflow_home, str(hflow_home),
+                            ledger_db=mixed_ledger.db_path,
+                        )
+
+                    # 15) Exact-case healthy row must NEVER mask an active mixed-case backoff row.
+                    mixed_ledger.upsert_runner_health(RunnerHealth(
+                        runner_id="omp:zai-org/glm-5.3-flash", host_id="local", status="healthy",
+                        failure_domain="none", reason="older healthy cache",
+                        checked_at=time.time(), retry_after=0.0,
+                    ))
+                    masked_chk = mixed_ledger.get_runner_health("omp:zai-org/glm-5.3-flash", host_id="local")
+                    self.assertIsNotNone(masked_chk)
+                    assert masked_chk is not None
+                    self.assertEqual(masked_chk.status, "blocked")
+                    with self.assertRaises(ValueError):
+                        mixed_rm.build_headless_cmd("omp:gateway/zai-org/glm-5.3-flash", "go")
+                    # Once mixed-case backoff expires, exact-case healthy row takes over.
+                    mixed_ledger.upsert_runner_health(RunnerHealth(
+                        runner_id="omp:zai-org/GLM-5.3-Flash", host_id="local", status="blocked",
+                        failure_domain="quota_exhausted", reason="expired mixed case",
+                        checked_at=time.time() - 3600.0, retry_after=time.time() - 10.0,
+                    ))
+                    recovered_chk = mixed_ledger.get_runner_health("omp:zai-org/glm-5.3-flash", host_id="local")
+                    self.assertIsNotNone(recovered_chk)
+                    assert recovered_chk is not None
+                    self.assertEqual(recovered_chk.status, "healthy")
+                    self.assertIn(
+                        "gateway/zai-org/glm-5.3-flash",
+                        mixed_rm.build_headless_cmd("omp:gateway/zai-org/glm-5.3-flash", "go"),
+                    )
+
+                    # 16) Disabling direct `zai/glm-4` must NOT cross-contaminate `gateway/zai/glm-4` backoff.
+                    dis_direct_cat = model_stack.CatalogSnapshot(
+                        clis={
+                            "omp": model_stack.CliCatalogEntry(
+                                binary="omp",
+                                ok=True,
+                                models=[
+                                    model_stack.DiscoveredModel(
+                                        cli="omp", model_id="zai/glm-4",
+                                        provider="zai", family="glm", source="omp",
+                                    ),
+                                    model_stack.DiscoveredModel(
+                                        cli="omp", model_id="gateway/zai/glm-4",
+                                        provider="gateway", family="glm", source="omp",
+                                    ),
+                                    model_stack.DiscoveredModel(
+                                        cli="omp", model_id="gateway/zai/glm-5",
+                                        provider="gateway", family="glm", source="omp",
+                                    ),
+                                    model_stack.DiscoveredModel(
+                                        cli="omp", model_id="gateway/zai/glm-6",
+                                        provider="gateway", family="glm", source="omp",
+                                    ),
+                                ],
+                            ),
+                        }
+                    )
+                    model_stack.save_catalog(dis_direct_cat)
+                    (hflow_home / "config.json").write_text(json.dumps({
+                        "executors": {"omp": {"disabled_models": ["zai/glm-4"]}},
+                        "model_stack": {"slots": {"omp": {"family": "glm", "include_patterns": []}}},
+                    }), encoding="utf-8")
+                    st_dis = model_stack.ModelStack()
+                    self.assertEqual(
+                        v1_driver.model_backoff_keys(st_dis, "omp", "gateway/zai/glm-4"),
+                        ["omp:gateway/zai/glm-4"],
+                    )
+                    self.assertEqual(
+                        v1_driver.model_backoff_keys(st_dis, "omp", "zai/glm-4"),
+                        ["omp:zai/glm-4"],
+                    )
+                    dis_ledger = Ledger(db_path=root / "dis-direct.db")
+                    dis_ledger.upsert_runner_health(RunnerHealth(
+                        runner_id="omp:zai/glm-4", host_id="local", status="blocked",
+                        failure_domain="quota_exhausted", reason="direct quota exhausted",
+                        checked_at=time.time(), retry_after=time.time() + 1800.0,
+                    ))
+                    dis_rm = resources.ResourceManager(dis_ledger)
+                    self.assertIn("gateway/zai/glm-4", dis_rm.build_headless_cmd("omp:gateway/zai/glm-4", "go"))
+                    self.assertTrue(dis_rm.probe_runner_health("omp:gateway/zai/glm-4").is_usable())
+                    # Pinning disabled direct `zai/glm-4` must warn and fall back, never silently rewrite to gateway/zai/glm-4.
+                    (hflow_home / "config.json").write_text(json.dumps({
+                        "executors": {"omp": {"disabled_models": ["zai/glm-4"]}},
+                        "model_stack": {
+                            "pins": {"omp": "zai/glm-4"},
+                            "slots": {"omp": {"family": "glm", "include_patterns": []}},
+                        },
+                    }), encoding="utf-8")
+                    dis_pin_res = model_stack.ModelStack().resolve_slot("omp", refresh=False)
+                    self.assertFalse(dis_pin_res.pinned)
+                    self.assertEqual(dis_pin_res.model_id, "gateway/zai/glm-6")
+                    self.assertIn("disabled", dis_pin_res.warning.lower())
+
+                    # 17) Excluded direct OMP model must NEVER degrade exact canary/previous_stable selector into suffix match.
+                    (hflow_home / "config.json").write_text(json.dumps({
+                        "model_stack": {
+                            "slots": {
+                                "omp": {
+                                    "family": "glm",
+                                    "include_patterns": [],
+                                    "exclude_patterns": ["zai/*"],
+                                    "policy": "canary",
+                                    "canary_model": "zai/glm-4",
+                                    "previous_stable": "gateway/zai/glm-5",
+                                    "canary_ratio": 1.0,
+                                }
+                            }
+                        }
+                    }), encoding="utf-8")
+                    excl_canary_res = model_stack.ModelStack().resolve_slot("omp", refresh=False)
+                    self.assertNotEqual(excl_canary_res.source, "canary")
+                    self.assertEqual(excl_canary_res.model_id, "gateway/zai/glm-5")
+                    (hflow_home / "config.json").write_text(json.dumps({
+                        "model_stack": {
+                            "slots": {
+                                "omp": {
+                                    "family": "glm",
+                                    "include_patterns": [],
+                                    "exclude_patterns": ["zai/*"],
+                                    "policy": "canary",
+                                    "canary_model": "gateway/zai/glm-5",
+                                    "previous_stable": "zai/glm-4",
+                                    "canary_ratio": 1.0,
+                                }
+                            }
+                        }
+                    }), encoding="utf-8")
+                    excl_fb_ledger = Ledger(db_path=root / "excl-fb.db")
+                    excl_fb_rm = resources.ResourceManager(excl_fb_ledger)
+                    excl_fb_rm.record_runtime_failure(
+                        "omp", "usage limit reached",
+                        binary="omp", model_id="gateway/zai/glm-5", policy="canary",
+                    )
+                    excl_fb_cmd = excl_fb_rm.build_headless_cmd("omp", "go")
+                    self.assertIn("gateway/zai/glm-6", excl_fb_cmd)
+                    self.assertNotIn("gateway/zai/glm-4", excl_fb_cmd)
 
 
 if __name__ == "__main__":

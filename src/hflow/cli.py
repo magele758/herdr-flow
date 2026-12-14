@@ -14,10 +14,11 @@ import shutil
 import sqlite3
 import subprocess
 import sys
+import time
 from typing import Any
 
-from . import config_ui, delivery, graph, model_stack, repo_rules, retro, selftest, ui_verify, v1_driver, viz_tui, viz_web
-from . import agy_switch, prune
+from . import config_ui, delivery, executor_manifest, graph, model_stack, repo_rules, retro, selftest, ui_verify, v1_driver, viz_tui, viz_web
+from . import adapt_hooks, agy_switch, prune, shadow_sandbox
 from .comms import EventComms
 from .contracts import (
     AuditVerdict, BoardTask, CONTROL_PLANE_COMMANDS, DELIVERY_AUTONOMY_MODES,
@@ -27,8 +28,8 @@ from .contracts import (
     FORMATION_MODES, HFLOW_VERSION, MAX_QUOTA_FAILOVERS, NextCheckpoint, RISK_TIERS, SHORTCUT_MODES, TaskBoard,
     UI_VERIFY_BLOCK_ON, UI_VERIFY_MODES, UI_VERIFY_REVIEW_MODES, UiVerifyPolicy,
     VERDICT_DECISIONS, VERDICT_KINDS, WORKER_DATA_PLANE_COMMANDS, WORKER_VIEW_MODES,
-    WORKER_VIEW_OPTIONS, WorkerIdentity,
-    default_ledger_path, load_user_config, new_id, parse_strict_bool,
+    WORKER_VIEW_OPTIONS, WorkerIdentity, RunnerTelemetryStats,
+    default_ledger_path, hflow_home, load_user_config, new_id, parse_strict_bool,
 )
 from .executor import HerdrFleetWorkerExecutor
 from .fleet import _skip_alias, probe_fleet, sync_hflow_to_nodes
@@ -260,7 +261,10 @@ def _models_subparsers(sub) -> None:
 
     m_stats = msub.add_parser("stats", help="查看经验可靠度与失败域统计", allow_abbrev=False)
     m_stats.add_argument("--days", type=float, default=7.0, help="滚动统计天数（默认 7）")
-    m_stats.add_argument("--by", choices=("runner", "model", "family"), default="runner", help="分组维度")
+    m_stats.add_argument(
+        "--by", choices=("runner", "model", "family", "slot-model", "slot_model"),
+        default="runner", help="分组维度",
+    )
     _json_option(m_stats)
     m_stats.set_defaults(func=cmd_models)
 
@@ -268,6 +272,11 @@ def _models_subparsers(sub) -> None:
     m_doctor.add_argument("--no-refresh", action="store_true", help="使用缓存目录而不重新探测")
     _json_option(m_doctor)
     m_doctor.set_defaults(func=cmd_models)
+
+    m_diff = msub.add_parser("diff", help="检测模型目录与槽位漂移，仅给出安全迁移提示", allow_abbrev=False)
+    m_diff.add_argument("--cli", help="按 CLI 过滤漂移事件")
+    _json_option(m_diff)
+    m_diff.set_defaults(func=cmd_models)
 
 
 def _rules_and_config_subparsers(sub) -> None:
@@ -340,9 +349,18 @@ def _rules_and_config_subparsers(sub) -> None:
     c_slot.add_argument("slot")
     c_slot.add_argument("--cli")
     c_slot.add_argument("--tier", choices=tuple(model_stack.INTENT_TIERS))
-    c_slot.add_argument("--mode", choices=("pin", "native", "adaptive"))
+    c_slot.add_argument("--mode", choices=("pin", "native", "adaptive", "track_latest", "track_family", "canary"))
     c_slot.add_argument("--model")
     c_slot.add_argument("--fallback")
+    c_slot.add_argument("--lineage")
+    c_slot.add_argument("--allow-provider", action="append", default=None, metavar="PROVIDER",
+                        help="允许的 provider，可重复")
+    c_slot.add_argument("--deny-provider", action="append", default=None, metavar="PROVIDER",
+                        help="拒绝的 provider，可重复")
+    c_slot.add_argument("--include-pattern", action="append", default=None, metavar="PATTERN",
+                        help="覆盖槽位 include_patterns，可重复")
+    c_slot.add_argument("--clear-include-patterns", action="store_true",
+                        help="清除槽位 include_patterns，恢复内置通配或空列表")
     c_del_slot = csub.add_parser("delete-slot", help="删除逻辑槽位（含内置槽位禁用移除）", allow_abbrev=False)
     c_del_slot.add_argument("slot")
     c_res_slot = csub.add_parser("restore-slot", help="恢复已删除的内置逻辑槽位", allow_abbrev=False)
@@ -419,6 +437,9 @@ def _selftest_and_evolve_subparsers(sub) -> None:
     )
     st.add_argument("--live-smoke", action="store_true", help="L2 中执行 1 次真实最小 CLI 冒烟请求")
     st.add_argument("--smoke-runner", default="", metavar="RUNNER", help="指定 --live-smoke 使用的 Runner")
+    st.add_argument("--model", default="", metavar="SLUG", help="指定 L2 live-smoke 使用的模型 slug")
+    st.add_argument("--sandbox", choices=("shadow", "host"), default="shadow",
+                    help="L2 探针沙箱模式：shadow（默认隔离）| host")
     st.add_argument("--no-record", action="store_true", help="不向本地故障账本写入新事件")
     _json_option(st)
     st.set_defaults(func=cmd_selftest)
@@ -449,6 +470,30 @@ def _selftest_and_evolve_subparsers(sub) -> None:
     ev_dis.add_argument("--id", required=True, dest="incident_id", help="故障事件 ID")
     _json_option(ev_dis)
     ev_dis.set_defaults(func=cmd_evolve)
+
+
+def _executors_subparsers(sub) -> None:
+    executors = sub.add_parser("executors", help="只读查看内置与本地执行器声明式清单", allow_abbrev=False)
+    esub = executors.add_subparsers(dest="executors_action", required=True)
+    e_list = esub.add_parser("list", help="列出全部已加载执行器", allow_abbrev=False)
+    _json_option(e_list)
+    e_list.set_defaults(func=cmd_executors)
+    e_show = esub.add_parser("show", help="展示单个执行器的完整声明式清单", allow_abbrev=False)
+    e_show.add_argument("cli", help="执行器 CLI 名")
+    _json_option(e_show)
+    e_show.set_defaults(func=cmd_executors)
+    e_probe = esub.add_parser("probe", help="只读探测执行器帮助与能力（默认 shadow 沙箱）", allow_abbrev=False)
+    e_probe.add_argument("cli", help="执行器 CLI 名")
+    e_probe.add_argument("--model", default="", metavar="ID", help="记录探测关联的模型 ID，不发起可变请求")
+    e_probe.add_argument("--sandbox", choices=("shadow", "host"), default="shadow",
+                         help="探针沙箱模式：shadow（默认）| host")
+    _json_option(e_probe)
+    e_probe.set_defaults(func=cmd_executors)
+    e_events = esub.add_parser("events", help="查看执行中与任务后捕获的适配漂移事件", allow_abbrev=False)
+    e_events.add_argument("--cli", default="", help="按执行器 CLI 过滤")
+    e_events.add_argument("--limit", type=int, default=50, help="最多返回的事件条数（默认 50）")
+    _json_option(e_events)
+    e_events.set_defaults(func=cmd_executors)
 
 
 def _ui_verify_subparser(sub) -> None:
@@ -611,6 +656,7 @@ def build_parser() -> argparse.ArgumentParser:
     _data_subparsers(sub)
     _viz_subparsers(sub)
     _models_subparsers(sub)
+    _executors_subparsers(sub)
     _rules_and_config_subparsers(sub)
     _selftest_and_evolve_subparsers(sub)
     _retro_subparser(sub)
@@ -678,6 +724,27 @@ def _output(args: argparse.Namespace, data: Any, human: str | None = None) -> No
         print(json.dumps(data, ensure_ascii=False, indent=2))
     else:
         print(human)
+
+
+def _call_with_signature(fn, /, *args, **kwargs):
+    """Call `fn`, dropping kwargs the callee does not accept unless it has VAR_KEYWORD."""
+    try:
+        params = inspect.signature(fn).parameters
+    except (TypeError, ValueError):
+        return fn(*args, **kwargs)
+    var_kw = any(item.kind is inspect.Parameter.VAR_KEYWORD for item in params.values())
+    accepted = kwargs if var_kw else {key: value for key, value in kwargs.items() if key in params}
+    return fn(*args, **accepted)
+
+
+def _signature_accepts(fn, name: str) -> bool:
+    try:
+        params = inspect.signature(fn).parameters
+    except (TypeError, ValueError):
+        return True
+    if any(item.kind is inspect.Parameter.VAR_KEYWORD for item in params.values()):
+        return True
+    return name in params
 
 
 def _ui_criteria(args: argparse.Namespace) -> list[str]:
@@ -1368,6 +1435,31 @@ def cmd_status(args: argparse.Namespace) -> int:
 
 def _submit_verdict(args: argparse.Namespace, run: dict, identity: WorkerIdentity, ledger: Ledger) -> AuditVerdict:
     data = _object(_json_file(args.file)).copy()
+    live_stack = model_stack.ModelStack()
+
+    def _launched_attempt_family(attempt_id: str, attempt: dict[str, Any] | None = None) -> str:
+        if not attempt_id:
+            return ""
+        row = attempt
+        if row is None:
+            try:
+                row = ledger.get_attempt(attempt_id)
+            except Exception:
+                row = None
+        recorded = str((row or {}).get("model_family") or "").strip().lower()
+        if recorded:
+            return "unknown" if recorded == "any" else recorded
+        try:
+            spawn_fn = getattr(ledger, "latest_attempt_spawn_meta", None)
+            if callable(spawn_fn):
+                meta = spawn_fn(run["run_id"], attempt_id)
+                fam = str((meta or {}).get("model_family") or "").strip().lower()
+                if fam:
+                    return "unknown" if fam == "any" else fam
+        except Exception:
+            pass
+        return ""
+
     if identity.is_worker:
         if data.get("kind") == "ui_visual":
             raise WorkerForbidden("Worker 不可提交 ui_visual 视觉验收判决")
@@ -1377,12 +1469,24 @@ def _submit_verdict(args: argparse.Namespace, run: dict, identity: WorkerIdentit
         data["attempt_id"] = identity.attempt_id
         attempt = ledger.get_attempt(identity.attempt_id)
         runner = attempt["runner"] if attempt else identity.actor
-        data.update(auditor_runner=runner, model_family=runner_family(runner))
+        attempt_host = str((attempt or {}).get("host") or "local").strip() or "local"
+        fam = _launched_attempt_family(identity.attempt_id, attempt=attempt) or runner_family(
+            runner, stack=live_stack, ledger=ledger, host_id=attempt_host,
+        )
+        data.update(auditor_runner=runner, model_family=fam)
     data["run_id"] = run["run_id"]
     data.setdefault("task_id", identity.task_id or ExecutionSpec.from_dict(run["spec"]).task_id)
     data.setdefault("attempt_id", identity.attempt_id)
     data.setdefault("auditor_runner", identity.actor or "coordinator")
-    data.setdefault("model_family", runner_family(data["auditor_runner"]))
+    if not identity.is_worker:
+        recorded_fam = _launched_attempt_family(str(data.get("attempt_id") or ""))
+        if recorded_fam:
+            data["model_family"] = recorded_fam
+        else:
+            data.setdefault(
+                "model_family",
+                runner_family(data["auditor_runner"], stack=live_stack, ledger=ledger),
+            )
     data.setdefault("summary", "")
     data["passed"] = parse_strict_bool(data.get("passed"), field_name="passed")
     data["verify_passed"] = parse_strict_bool(data.get("verify_passed", False), field_name="verify_passed")
@@ -1825,6 +1929,116 @@ def _bundle_path() -> Path:
     raise ValueError("需要可同步的单文件 hflow，请先生成 dist/hflow")
 
 
+def _normalize_stats_group_by(group_by: str) -> str:
+    raw = str(group_by or "runner")
+    if raw in ("slot-model", "slot_model"):
+        return "slot_model"
+    return raw
+
+
+def _slot_model_stats_ready(stats: dict[str, Any]) -> bool:
+    return any("|" in str(key) for key in stats)
+
+
+def _runner_telemetry_rows(*, days: float = 7.0) -> list[Any]:
+    window_secs = max(0.0, float(days)) * 86400.0
+    current = time.time()
+    cutoff = current - window_secs
+    sql = (
+        "SELECT runner_id, cli, model_id, model_family, ok, verify_passed, "
+        "failure_domain, duration_secs, recorded_at "
+        "FROM runner_telemetry WHERE recorded_at >= ? "
+        "ORDER BY recorded_at DESC, id DESC"
+    )
+    path = default_ledger_path()
+    if not path.is_file():
+        return []
+    try:
+        ledger = Ledger()
+        all_fn = getattr(ledger, "_all", None)
+        if callable(all_fn):
+            return list(all_fn(sql, (cutoff,)))
+    except Exception:
+        pass
+    try:
+        with sqlite3.connect(str(path)) as db:
+            db.row_factory = sqlite3.Row
+            return list(db.execute(sql, (cutoff,)).fetchall())
+    except Exception:
+        return []
+
+
+def _regroup_slot_model_stats(rows: list[Any], *, max_samples_per_key: int = 50) -> dict[str, RunnerTelemetryStats]:
+    current = time.time()
+    grouped: dict[str, list[Any]] = {}
+    for row in rows:
+        model_id = str(row["model_id"] or "").strip()
+        if not model_id:
+            continue
+        runner_id = str(row["runner_id"] or "")
+        cli = str(row["cli"] or "")
+        key = f"{runner_id}|{cli}:{model_id}"
+        bucket = grouped.setdefault(key, [])
+        if len(bucket) < max_samples_per_key:
+            bucket.append(row)
+
+    stats: dict[str, RunnerTelemetryStats] = {}
+    prior_alpha = 2.0
+    prior_mean = 0.75
+    half_life_days = 3.5
+    for key, items in grouped.items():
+        total = len(items)
+        ok_count = 0
+        verify_total = 0
+        verify_pass_count = 0
+        dur_sum = 0.0
+        w_sum = 0.0
+        wy_sum = 0.0
+        domain_counts: dict[str, int] = {}
+        recent_failures = 0
+        for idx, row in enumerate(items):
+            ok = bool(row["ok"])
+            vp = row["verify_passed"]
+            if ok:
+                ok_count += 1
+            if vp is not None:
+                verify_total += 1
+                if vp:
+                    verify_pass_count += 1
+            dur_sum += float(row["duration_secs"] or 0.0)
+            age_days = max(0.0, (current - float(row["recorded_at"])) / 86400.0)
+            weight = 0.5 ** (age_days / half_life_days)
+            outcome = 1.0 if (ok and vp != 0) else (0.5 if ok else 0.0)
+            w_sum += weight
+            wy_sum += weight * outcome
+            if idx < 5 and not ok:
+                recent_failures += 1
+            dom = str(row["failure_domain"] or "").strip()
+            if dom:
+                domain_counts[dom] = domain_counts.get(dom, 0) + 1
+        reliability = (prior_alpha * prior_mean + wy_sum) / (prior_alpha + w_sum)
+        degraded = total >= 5 and reliability < 0.45 and recent_failures >= 3
+        top_domain = max(domain_counts.items(), key=lambda kv: (kv[1], kv[0]))[0] if domain_counts else ""
+        latest = items[0]
+        stats[key] = RunnerTelemetryStats(
+            key=key,
+            cli=str(latest["cli"] or ""),
+            model_id=str(latest["model_id"] or ""),
+            model_family=str(latest["model_family"] or "unknown"),
+            total=total,
+            ok_count=ok_count,
+            verify_total=verify_total,
+            verify_pass_count=verify_pass_count,
+            recent_failures=recent_failures,
+            avg_duration_secs=round(dur_sum / total, 2) if total else 0.0,
+            reliability=round(reliability, 4),
+            degraded=degraded,
+            top_failure_domain=top_domain,
+            last_recorded_at=float(latest["recorded_at"] or 0.0),
+        )
+    return stats
+
+
 def _load_optional_telemetry(*, days: float = 7.0, group_by: str = "runner") -> dict[str, Any]:
     if not default_ledger_path().is_file():
         return {}
@@ -1835,6 +2049,318 @@ def _load_optional_telemetry(*, days: float = 7.0, group_by: str = "runner") -> 
         )
     except Exception:
         return {}
+
+
+def _load_slot_model_telemetry(*, days: float = 7.0) -> dict[str, Any]:
+    stats = _load_optional_telemetry(days=days, group_by="slot_model")
+    if _slot_model_stats_ready(stats):
+        return stats
+    alias_stats = _load_optional_telemetry(days=days, group_by="slot-model")
+    if _slot_model_stats_ready(alias_stats):
+        return alias_stats
+    rows = _runner_telemetry_rows(days=days)
+    if not rows:
+        return stats or alias_stats or {}
+    try:
+        return _regroup_slot_model_stats(rows)
+    except Exception:
+        return stats or alias_stats or {}
+
+
+_DRIFT_HINTS = {
+    "new_flagship": "发现新旗舰模型。请人工评估后再 pin 或保持自适应，系统不会自动改 pin。",
+    "pin_lag": "当前 pin 落后或已不在目录。请人工核对后 unpin 或改 pin，系统不会自动改 pin。",
+    "literal_lock": "槽位 include_patterns 被字面量锁死。可切换 adaptive 或放宽通配，系统不会自动改 pin。",
+    "retiring": "模型即将或已经退役。请人工迁移，系统不会自动改 pin。",
+    "upgrade_available": "存在可升级模型。请人工确认后再迁移，系统不会自动改 pin。",
+    "hidden_default": "目录默认模型被隐藏或与解析结果不一致。请人工核对，系统不会自动改 pin。",
+}
+
+
+def _detect_model_drifts(stack: Any = None, *, cli: str | None = None) -> list[dict[str, Any]]:
+    fn = getattr(model_stack, "detect_model_drifts", None)
+    if not callable(fn):
+        return []
+    kwargs: dict[str, Any] = {}
+    if cli:
+        kwargs["cli"] = cli
+    try:
+        result = fn(stack, **kwargs) if stack is not None else (fn(**kwargs) if kwargs else fn())
+    except TypeError:
+        try:
+            result = fn()
+        except Exception:
+            return []
+    if not result:
+        return []
+    return [item for item in result if isinstance(item, dict)]
+
+
+def _drift_hints(drifts: list[dict[str, Any]]) -> list[str]:
+    hints: list[str] = []
+    seen: set[str] = set()
+    for item in drifts:
+        kind = str(item.get("kind") or "")
+        if kind in seen:
+            continue
+        seen.add(kind)
+        hints.append(_DRIFT_HINTS.get(kind, "请人工核对模型漂移，系统不会自动修改 pin。"))
+    if not hints:
+        hints.append("未检测到漂移。系统不会自动修改 pin。")
+    return hints
+
+
+def _format_drifts(drifts: list[dict[str, Any]]) -> list[str]:
+    lines = [f"[Drifts] {len(drifts)}"]
+    for item in drifts:
+        lines.append(
+            f"  [{item.get('severity') or '-'}] {item.get('kind') or '-'} "
+            f"{item.get('cli') or '-'} {item.get('slot') or '-'} "
+            f"{item.get('model_id') or '-'} -> {item.get('target_model') or '-'} "
+            f"{item.get('message') or ''}".rstrip()
+        )
+    lines.append("安全迁移提示：仅展示建议，不会自动修改 pin。")
+    for hint in _drift_hints(drifts):
+        lines.append(f"  - {hint}")
+    return lines
+
+
+def _executor_list_row(manifest: Any) -> dict[str, Any]:
+    data = executor_manifest.manifest_to_dict(manifest)
+    probes = data.get("capability_probes") if isinstance(data.get("capability_probes"), dict) else {}
+    return {
+        "cli": data.get("cli"),
+        "source": data.get("source"),
+        "bin": data.get("bin"),
+        "default_family": data.get("default_family"),
+        "quota_bucket": data.get("quota_bucket"),
+        "supports_readonly": data.get("supports_readonly"),
+        "supports_add_dir": data.get("supports_add_dir"),
+        "deprecated_flags": list(probes.get("deprecated_flags") or []),
+        "runtime_reject_flags": list(probes.get("runtime_reject_flags") or []),
+    }
+
+
+def _format_executors_list(rows: list[dict[str, Any]]) -> str:
+    lines = ["=== hflow executors list ==="]
+    for row in rows:
+        readonly = row.get("supports_readonly")
+        add_dir = row.get("supports_add_dir")
+        deprecated = ",".join(row.get("deprecated_flags") or []) or "-"
+        reject = ",".join(row.get("runtime_reject_flags") or []) or "-"
+        lines.append(
+            f"  {row.get('cli')}  source={row.get('source')}  bin={row.get('bin')}  "
+            f"family={row.get('default_family')}  quota={row.get('quota_bucket')}  "
+            f"readonly={readonly}  add-dir={add_dir}  deprecated={deprecated}  reject={reject}"
+        )
+    if len(lines) == 1:
+        lines.append("  (none)")
+    return "\n".join(lines)
+
+
+def _executor_binary_available(bin_name: str) -> bool:
+    raw = str(bin_name or "").strip()
+    if not raw:
+        return False
+    path = Path(raw).expanduser()
+    if path.is_file():
+        return True
+    return shutil.which(raw) is not None
+
+
+def _probe_result_dict(result: Any, *, cli: str, model_id: str, sandbox_mode: str) -> dict[str, Any]:
+    if hasattr(result, "to_dict") and callable(result.to_dict):
+        payload = result.to_dict()
+        if isinstance(payload, dict):
+            return payload
+    if isinstance(result, dict):
+        return dict(result)
+    return {
+        "ok": False,
+        "cli": cli,
+        "model_id": model_id,
+        "sandbox_mode": sandbox_mode,
+        "returncode": None,
+        "reason": "invalid_probe_result",
+    }
+
+
+def _format_executors_probe(payload: dict[str, Any]) -> str:
+    return (
+        f"probe cli={payload.get('cli') or '-'} sandbox={payload.get('sandbox_mode') or '-'} "
+        f"ok={payload.get('ok')} returncode={payload.get('returncode')} "
+        f"reason={payload.get('reason') or '-'}"
+    )
+
+
+def _format_executors_events(payload: dict[str, Any]) -> str:
+    lines = [f"=== hflow executors events ({payload.get('count', 0)}) ==="]
+    events = payload.get("events") or []
+    if not events:
+        lines.append("  (none)")
+        return "\n".join(lines)
+    for item in events:
+        if isinstance(item, dict):
+            kind = item.get("kind") or item.get("signal_kind") or "-"
+            cli_name = item.get("cli") or "-"
+            detail = item.get("reason") or item.get("message") or ""
+            lines.append(f"  {kind} cli={cli_name} {detail}".rstrip())
+        else:
+            lines.append(f"  {item}")
+    return "\n".join(lines)
+
+
+def _cmd_executors_probe(args: argparse.Namespace, manifests: dict[str, Any]) -> int:
+    name = executor_manifest.canonical_cli_name(args.cli)
+    manifest = manifests.get(name)
+    if manifest is None:
+        raise ValueError(f"未知执行器: {args.cli}")
+    bin_name = str(getattr(manifest, "bin", "") or name)
+    help_argv = tuple(getattr(manifest, "help_argv", ()) or ())
+    if not help_argv:
+        help_argv = ("--help",)
+    cmd = [bin_name, *[str(part) for part in help_argv]]
+    model_id = str(getattr(args, "model", "") or "").strip()
+    sandbox = str(getattr(args, "sandbox", "shadow") or "shadow").strip().lower() or "shadow"
+    if sandbox not in ("shadow", "host"):
+        sandbox = "shadow"
+    if not _executor_binary_available(bin_name):
+        payload = {
+            "ok": False,
+            "cli": name,
+            "model_id": model_id,
+            "sandbox_mode": sandbox,
+            "returncode": None,
+            "reason": "binary_missing",
+        }
+        _output(args, payload, _format_executors_probe(payload))
+        return EXIT_FAILED
+    if sandbox == "host":
+        hf_home = hflow_home()
+        before = _call_with_signature(shadow_sandbox.snapshot_all_host_cli_homes_meta, hflow_home=hf_home)
+        try:
+            proc = subprocess.run(
+                cmd,
+                env={**os.environ, "NO_UPDATE_NOTIFIER": "1", **manifest.isolation.disable_autoupdate_env},
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+                timeout=30,
+                check=False,
+            )
+            ok = proc.returncode == 0
+            payload = {
+                "ok": ok,
+                "cli": name,
+                "model_id": model_id,
+                "sandbox_mode": "host",
+                "returncode": proc.returncode,
+                "reason": "" if ok else f"exit_{proc.returncode}",
+                "stdout": proc.stdout or "",
+                "stderr": proc.stderr or "",
+            }
+        except subprocess.TimeoutExpired as exc:
+            payload = {
+                "ok": False,
+                "cli": name,
+                "model_id": model_id,
+                "sandbox_mode": "host",
+                "returncode": None,
+                "reason": "timeout",
+                "stdout": str(getattr(exc, "stdout", "") or ""),
+                "stderr": str(getattr(exc, "stderr", "") or ""),
+            }
+        except OSError as exc:
+            payload = {
+                "ok": False,
+                "cli": name,
+                "model_id": model_id,
+                "sandbox_mode": "host",
+                "returncode": None,
+                "reason": f"os_error:{exc.__class__.__name__}",
+            }
+        except (UnicodeError, ValueError) as exc:
+            payload = {
+                "ok": False,
+                "cli": name,
+                "model_id": model_id,
+                "sandbox_mode": "host",
+                "returncode": None,
+                "reason": f"probe_error:{exc.__class__.__name__}",
+            }
+        finally:
+            after = _call_with_signature(shadow_sandbox.snapshot_all_host_cli_homes_meta, hflow_home=hf_home)
+        comparison = shadow_sandbox.compare_host_cli_home_meta(before, after)
+        payload["host_untouched"] = comparison["host_untouched"]
+        if not payload["host_untouched"]:
+            reason = "host_cli_home_truncated" if comparison["truncated"] else "host_cli_home_mutated"
+            payload.update(ok=False, reason=reason)
+    else:
+        result = _call_with_signature(
+            shadow_sandbox.run_shadow_probe,
+            name,
+            cmd,
+            model_id=model_id,
+            hflow_home=hflow_home(),
+        )
+        payload = _probe_result_dict(result, cli=name, model_id=model_id, sandbox_mode="shadow")
+        payload.setdefault("cli", name)
+        payload.setdefault("model_id", model_id)
+        payload.setdefault("sandbox_mode", "shadow")
+    _output(args, payload, _format_executors_probe(payload))
+    return EXIT_OK if payload.get("ok") else EXIT_FAILED
+
+
+def cmd_executors(args: argparse.Namespace) -> int:
+    action = getattr(args, "executors_action", None)
+    if action == "events":
+        cli_filter = str(getattr(args, "cli", "") or "").strip() or None
+        try:
+            limit = int(getattr(args, "limit", 50))
+        except (TypeError, ValueError):
+            limit = 50
+        events = _call_with_signature(
+            adapt_hooks.list_adapt_events,
+            hflow_home=hflow_home(),
+            cli=cli_filter,
+            limit=limit,
+        )
+        if events is None:
+            event_rows: list[Any] = []
+        elif isinstance(events, list):
+            event_rows = events
+        else:
+            try:
+                event_rows = list(events)
+            except TypeError:
+                event_rows = []
+        payload = {
+            "ok": True,
+            "count": len(event_rows),
+            "events": event_rows,
+            "cli": cli_filter or "",
+            "limit": limit,
+        }
+        _output(args, payload, _format_executors_events(payload))
+        return EXIT_OK
+    manifests = executor_manifest.load_executor_manifests(hflow_home=hflow_home(), config=load_user_config())
+    if action == "list":
+        rows = [_executor_list_row(manifest) for manifest in manifests.values()]
+        payload = {"ok": True, "count": len(rows), "executors": rows}
+        _output(args, payload, _format_executors_list(rows))
+        return EXIT_OK
+    if action == "show":
+        name = executor_manifest.canonical_cli_name(args.cli)
+        manifest = manifests.get(name)
+        if manifest is None:
+            raise ValueError(f"未知执行器: {args.cli}")
+        payload = executor_manifest.manifest_to_dict(manifest)
+        _output(args, payload, json.dumps(payload, ensure_ascii=False, indent=2))
+        return EXIT_OK
+    if action == "probe":
+        return _cmd_executors_probe(args, manifests)
+    raise ValueError(f"未知 executors 子命令: {action}")
 
 
 def _format_models_doctor(diag: dict[str, Any]) -> str:
@@ -1888,6 +2414,86 @@ def _format_models_doctor(diag: dict[str, Any]) -> str:
         f"audit={'READY' if diag.get('heterogeneous_audit_ready') else 'LIMITED'} "
         f"({', '.join(audit_fams) or 'none'})"
     )
+    lines.append("")
+    lines.extend(_format_drifts(list(diag.get("drifts") or [])))
+    return "\n".join(lines)
+
+
+def _slot_pin_map(stack: Any) -> dict[str, str]:
+    pins: dict[str, str] = {}
+    raw_pins: Any = None
+    try:
+        ms_cfg = stack._ms_config()
+        if hasattr(ms_cfg, "get"):
+            raw_pins = ms_cfg.get("pins")
+    except Exception:
+        raw_pins = None
+    if not isinstance(raw_pins, dict):
+        try:
+            cfg = load_user_config()
+            ms_cfg = cfg.get("model_stack") if isinstance(cfg, dict) else None
+            raw_pins = ms_cfg.get("pins") if isinstance(ms_cfg, dict) else None
+        except Exception:
+            raw_pins = None
+    if isinstance(raw_pins, dict):
+        for key, value in raw_pins.items():
+            if isinstance(value, str) and value.strip():
+                pins[model_stack.canonical_slot(str(key))] = value.strip()
+    return pins
+
+
+def _slot_policy(rule: Any, *, pinned: bool) -> str:
+    if rule is not None:
+        fn = getattr(rule, "effective_policy", None)
+        if callable(fn):
+            try:
+                policy = fn(pinned=pinned)
+            except TypeError:
+                try:
+                    policy = fn()
+                except Exception:
+                    policy = ""
+            except Exception:
+                policy = ""
+            text = str(policy or "").strip()
+            if text:
+                return text
+    if pinned:
+        return "pin"
+    if rule is not None and bool(getattr(rule, "prefer_native", False)):
+        return "native"
+    if rule is not None and (
+        str(getattr(rule, "lineage", "") or "").strip()
+        or tuple(getattr(rule, "subfamilies", ()) or ())
+        or tuple(getattr(rule, "include_patterns", ()) or ())
+    ):
+        return "track_family"
+    return "track_latest"
+
+
+def _annotate_slot_policies(stack: Any, slot_dicts: list[dict[str, Any]]) -> None:
+    try:
+        rules = stack.rules()
+    except Exception:
+        rules = {}
+    pins = _slot_pin_map(stack)
+    for item in slot_dicts:
+        name = str(item.get("slot") or "")
+        rule = rules.get(name) if isinstance(rules, dict) else None
+        pinned = bool(item.get("pinned")) or bool(pins.get(name))
+        item["policy"] = _slot_policy(rule, pinned=pinned)
+        if rule is None:
+            continue
+        for field in ("lineage", "previous_stable", "canary_model"):
+            value = getattr(rule, field, None)
+            if value:
+                item[field] = value
+
+
+def _format_slot_policies(slot_dicts: list[dict[str, Any]]) -> str:
+    lines = ["[Policies]"]
+    for item in slot_dicts:
+        lines.append(f"{item.get('slot') or '-'} policy={item.get('policy') or '-'}")
     return "\n".join(lines)
 
 
@@ -1912,12 +2518,15 @@ def cmd_models(args: argparse.Namespace) -> int:
             refresh=do_refresh,
         )
         cat = stack.catalog(refresh=False)
+        slot_dicts = [s.to_dict() for s in slots]
+        _annotate_slot_policies(stack, slot_dicts)
         payload = {
             "catalog_present": cat is not None,
             "catalog_updated_at": cat.updated_at if cat is not None else "",
-            "slots": [s.to_dict() for s in slots],
+            "slots": slot_dicts,
         }
         human = model_stack.format_slots_table(slots, telemetry=telemetry, verbose=verbose, catalog=cat)
+        human = human + "\n" + _format_slot_policies(slot_dicts)
         _output(args, payload, human)
         return EXIT_OK
 
@@ -1947,6 +2556,9 @@ def cmd_models(args: argparse.Namespace) -> int:
             "diffs": diffs,
             "slots": [s.to_dict() for s in after],
         }
+        drifts = _detect_model_drifts(stack_after)
+        payload["drifts"] = drifts
+        payload["drift_count"] = len(drifts)
         lines = [f"Refreshed model catalog at {model_stack.catalog_path()} ({cat.updated_at})"]
         for k, v in cat.clis.items():
             tag = "OK" if v.ok else "SKIP"
@@ -1958,6 +2570,7 @@ def cmd_models(args: argparse.Namespace) -> int:
                 lines.append(f"  - {d['slot']}: {d['old_model'] or '(native)'} -> {d['new_model'] or '(native)'}")
         else:
             lines.append("Slot changes: (none)")
+        lines.extend(_format_drifts(drifts))
         _output(args, payload, "\n".join(lines))
         return EXIT_OK
 
@@ -1987,7 +2600,10 @@ def cmd_models(args: argparse.Namespace) -> int:
         return EXIT_OK
 
     if action == "pin":
-        res = model_stack.pin_slot(args.slot, args.model_id, force=bool(args.force))
+        try:
+            res = model_stack.pin_slot(args.slot, args.model_id, force=bool(args.force))
+        except ValueError as exc:
+            raise ValueError(f"无法将槽位 {args.slot} 固定到 {args.model_id}，{exc}") from exc
         human = f"Pinned {res['slot']} ({res['cli']}) -> {res['model_id']}"
         if res.get("warning"):
             human += f"\nWarning: {res['warning']}"
@@ -1996,24 +2612,28 @@ def cmd_models(args: argparse.Namespace) -> int:
 
     if action == "unpin":
         res = model_stack.unpin_slot(args.slot)
-        human = (
-            f"Unpinned {res['slot']} (was {res['removed']})"
-            if res.get("was_pinned")
-            else f"Slot {res['slot']} was not pinned"
-        )
+        human = f"Slot {res['slot']} was not pinned"
+        if res["was_pinned"]:
+            human = f"Unpinned {res['slot']}"
+            if res["removed"] is not None:
+                human += f" (was {res['removed']})"
         _output(args, res, human)
         return EXIT_OK
 
     if action == "stats":
         if not math.isfinite(args.days) or args.days < 0:
             raise ValueError("--days 必须为非负有限数")
-        stats = _load_optional_telemetry(days=args.days, group_by=args.by)
+        group_by = _normalize_stats_group_by(args.by)
+        if group_by == "slot_model":
+            stats = _load_slot_model_telemetry(days=args.days)
+        else:
+            stats = _load_optional_telemetry(days=args.days, group_by=args.by)
         payload = {
             "days": args.days,
-            "group_by": args.by,
+            "group_by": group_by if group_by == "slot_model" else args.by,
             "stats": {k: v.to_dict() for k, v in stats.items()},
         }
-        _output(args, payload, model_stack.format_stats_table(stats, group_by=args.by))
+        _output(args, payload, model_stack.format_stats_table(stats, group_by=group_by))
         return EXIT_OK
 
     if action == "doctor":
@@ -2027,7 +2647,27 @@ def cmd_models(args: argparse.Namespace) -> int:
             telemetry=telemetry,
             refresh=not bool(args.no_refresh),
         )
+        if "drifts" not in diag:
+            diag["drifts"] = _detect_model_drifts(stack)
         _output(args, diag, _format_models_doctor(diag))
+        return EXIT_OK
+
+    if action == "diff":
+        stack = model_stack.ModelStack()
+        cli_filter = getattr(args, "cli", None)
+        drifts = _detect_model_drifts(stack, cli=cli_filter)
+        payload = {
+            "ok": True,
+            "cli": cli_filter or "",
+            "count": len(drifts),
+            "drifts": drifts,
+            "hints": _drift_hints(drifts),
+        }
+        human_lines = ["=== hflow models diff ==="]
+        if cli_filter:
+            human_lines.append(f"CLI filter: {cli_filter}")
+        human_lines.extend(_format_drifts(drifts))
+        _output(args, payload, "\n".join(human_lines))
         return EXIT_OK
 
     raise ValueError(f"未知 models 子命令: {action}")
@@ -2119,7 +2759,7 @@ def _format_config_state(state: dict[str, Any]) -> str:
     for slot in state["slots"]:
         resolved = (slot.get("resolved") or {}).get("model_id") or "(native)"
         lines.append(f"  {slot['slot']:<14} {slot.get('cli', '')} tier={slot.get('tier', '')} "
-                     f"mode={slot['mode']} -> {resolved}")
+                     f"mode={slot['mode']} policy={slot.get('policy') or slot['mode']} -> {resolved}")
     lines.append(f"[Repo rules] {', '.join(p['pack_id'] for p in state['repo_rules']) or '(none)'}")
     ui = state.get("ui_verify") or {}
     reviewer = ui.get("reviewer") or "-"
@@ -2174,6 +2814,18 @@ def cmd_config(args: argparse.Namespace) -> int:
         mutation = "upsert_slot"
         options = {"cli": args.cli, "tier": args.tier, "mode": args.mode,
                    "model_id": args.model, "fallback_model": args.fallback}
+        if getattr(args, "lineage", None) is not None:
+            options["lineage"] = args.lineage
+        if getattr(args, "allow_provider", None) is not None:
+            options["allow_providers"] = list(args.allow_provider)
+        if getattr(args, "deny_provider", None) is not None:
+            options["deny_providers"] = list(args.deny_provider)
+        if bool(getattr(args, "clear_include_patterns", False)):
+            if getattr(args, "include_pattern", None):
+                raise ValueError("--clear-include-patterns 不能与 --include-pattern 同时使用")
+            options["clear_include_patterns"] = True
+        elif getattr(args, "include_pattern", None) is not None:
+            options["include_patterns"] = list(args.include_pattern)
         payload = {"slot": args.slot}
     elif action == "delete-slot":
         mutation, options, payload = "delete_slot", {}, {"slot": args.slot}
@@ -2262,14 +2914,36 @@ def cmd_config(args: argparse.Namespace) -> int:
 
 
 def cmd_selftest(args: argparse.Namespace) -> int:
-    report = selftest.run_selftest(
-        tier=args.tier,
-        repo_tests=bool(args.repo_tests),
-        require_clis=tuple(args.require_cli or ()),
-        live_smoke=bool(args.live_smoke),
-        smoke_runner=str(args.smoke_runner or ""),
-        record_incidents=not bool(args.no_record),
-    )
+    smoke_model = str(getattr(args, "model", "") or "").strip() or None
+    sandbox = str(getattr(args, "sandbox", "shadow") or "shadow").strip().lower() or "shadow"
+    kwargs: dict[str, Any] = {
+        "tier": args.tier,
+        "repo_tests": bool(args.repo_tests),
+        "require_clis": tuple(args.require_cli or ()),
+        "live_smoke": bool(args.live_smoke),
+        "smoke_runner": str(args.smoke_runner or ""),
+        "smoke_model": smoke_model,
+        "record_incidents": not bool(args.no_record),
+    }
+    if _signature_accepts(selftest.run_selftest, "sandbox_mode"):
+        kwargs["sandbox_mode"] = sandbox
+    elif _signature_accepts(selftest.run_selftest, "sandbox"):
+        kwargs["sandbox"] = sandbox
+
+    original_l2 = selftest.run_l2_probes
+
+    def _run_l2_with_sandbox(*call_args: Any, **call_kwargs: Any) -> Any:
+        if _signature_accepts(original_l2, "sandbox_mode"):
+            call_kwargs.setdefault("sandbox_mode", sandbox)
+        elif _signature_accepts(original_l2, "sandbox"):
+            call_kwargs.setdefault("sandbox", sandbox)
+        return original_l2(*call_args, **call_kwargs)
+
+    selftest.run_l2_probes = _run_l2_with_sandbox
+    try:
+        report = _call_with_signature(selftest.run_selftest, **kwargs)
+    finally:
+        selftest.run_l2_probes = original_l2
     _output(args, report.to_dict(), selftest.format_selftest_report(report))
     return selftest.exit_code_for_report(report)
 

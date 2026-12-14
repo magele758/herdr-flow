@@ -4,11 +4,13 @@ import os
 from pathlib import Path
 import subprocess
 from tempfile import TemporaryDirectory
+from types import SimpleNamespace
 import unittest
 from unittest.mock import Mock, patch
 
 from hflow.contracts import AuditVerdict, CloseoutPolicy, EventEmitter, ExecutionSpec, QaPolicy, VerifyResult
 from hflow import qa_closeout
+from hflow.model_stack import CatalogSnapshot, CliCatalogEntry, ModelStack, parse_model_attributes
 from hflow.qa_closeout import (
     HETEROGENEOUS_AUDIT_PAIRS, _safe_temp_dir, run_closeout, run_qa_loop, runner_family,
     select_audit_runner,
@@ -31,6 +33,90 @@ class QaLoopTests(unittest.TestCase):
         return run_qa_loop(self.spec, work_dir="/feature", primary_runner="omp",
                            run_verify_fn=self.verify, run_audit_fn=self.audit, run_fix_fn=self.fix,
                            escalate_fn=self.escalate, emitter=self.emitter, **kwargs)
+
+    def configure_model_families(self):
+        temp = TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        home_override = patch.dict(os.environ, {"HFLOW_HOME": temp.name})
+        home_override.start()
+        self.addCleanup(home_override.stop)
+        self.claude_proxy = "gateway-a/glm-5.3"
+        self.omp_openai = "openrouter/openai/gpt-5.4"
+        self.config = {"model_stack": {"pins": {"claude": self.claude_proxy, "omp": self.omp_openai}}}
+        catalog = CatalogSnapshot(clis={
+            cli: CliCatalogEntry(
+                binary=cli, ok=True, default_model=model, models=[parse_model_attributes(cli, model)],
+            )
+            for cli, model in (("claude", self.claude_proxy), ("omp", self.omp_openai))
+        })
+        self.stack = ModelStack(
+            config={"model_stack": {"pins": {"omp": self.omp_openai}}}, env={}, catalog=catalog,
+        )
+
+    def test_resolves_native_proxy_and_configured_omp_families(self):
+        self.configure_model_families()
+        self.assertEqual(runner_family("claude", stack=self.stack), "glm")
+        self.assertEqual(runner_family("omp", stack=self.stack), "openai")
+        self.assertEqual(runner_family("claude", config=self.config), "glm")
+        self.assertEqual(runner_family("omp", config=self.config), "openai")
+
+    def test_uses_static_families_without_context_and_for_explicit_models(self):
+        self.configure_model_families()
+        self.assertEqual(runner_family("claude"), "claude")
+        self.assertEqual(runner_family("omp"), "grok")
+        self.assertEqual(runner_family("claude:openrouter/anthropic/claude-sonnet", stack=self.stack), "claude")
+        self.assertEqual(runner_family("omp:gateway-a/glm-5.3", config=self.config), "glm")
+
+    def test_explicit_proxy_alias_uses_catalog_family_and_blocks_same_family_audit(self):
+        for family, primary in (("openai", "codex"), ("glm", "cursor-glm")):
+            with self.subTest(family=family, primary=primary):
+                sonnet = parse_model_attributes("claude", "sonnet", family=family)
+                catalog = CatalogSnapshot(clis={
+                    "claude": CliCatalogEntry(
+                        binary="claude", ok=True, default_model="sonnet", models=[sonnet],
+                    ),
+                })
+                stack = ModelStack(config={}, env={}, catalog=catalog)
+                self.assertEqual(runner_family("claude:sonnet", stack=stack), family)
+                self.assertEqual(runner_family("codex", stack=stack), "openai")
+                self.audit.available_runners = ["claude:sonnet"]
+                self.audit.reset_mock()
+                result = run_qa_loop(
+                    self.spec, work_dir="/feature", primary_runner=primary,
+                    run_verify_fn=self.verify, run_audit_fn=self.audit, run_fix_fn=self.fix,
+                    emitter=self.emitter, stack=stack,
+                )
+                self.audit.assert_not_called()
+                verdict = result["last_verdict"]
+                self.assertEqual(verdict["decision"], "inconclusive")
+                self.assertIn("different model family", verdict["summary"])
+                self.assertNotEqual(verdict.get("auditor_runner"), "claude:sonnet")
+
+    def test_falls_back_when_resolver_cannot_identify_family(self):
+        for resolve in (
+            Mock(side_effect=KeyError("claude")),
+            Mock(return_value=SimpleNamespace(model_family="unknown")),
+        ):
+            with self.subTest(resolve=resolve):
+                self.assertEqual(runner_family("claude", stack=SimpleNamespace(resolve_slot=resolve)), "claude")
+
+    def test_selects_auditors_by_resolved_family_across_slots_and_clis(self):
+        self.configure_model_families()
+        for key, value in (("stack", self.stack), ("config", self.config)):
+            with self.subTest(context=key):
+                context = {key: value}
+                self.assertEqual(select_audit_runner("omp", ["codex", "claude"], **context), "claude")
+                self.assertEqual(select_audit_runner("omp-glm", ["claude", "agy"], **context), "agy")
+                self.assertEqual(select_audit_runner(
+                    "claude", [f"omp:{self.claude_proxy}", "agy"], **context,
+                ), "agy")
+
+    def test_exhausted_pool_returns_primary_runner_as_sentinel(self):
+        self.configure_model_families()
+        primary = " OMP "
+        same_family = ["omp", "codex", f"omp:{self.omp_openai}"]
+        self.assertEqual(select_audit_runner(primary, same_family, stack=self.stack), primary)
+        self.assertEqual(select_audit_runner(primary, [], stack=self.stack), primary)
 
     def test_omp_defaults_to_grok_with_heterogeneous_auditor(self):
         self.assertEqual(runner_family("omp"), "grok")
@@ -79,6 +165,21 @@ class QaLoopTests(unittest.TestCase):
         self.assertTrue(self.qa()["passed"])
         self.fix.assert_called_once()
         self.audit.assert_called_once_with("/feature", "codex", depth="lightweight")
+
+    def test_same_family_audit_pool_cannot_pass_with_a_self_audit(self):
+        self.audit.available_runners = [" OMP ", "omp:openrouter/x-ai/grok-4.7"]
+        result = self.qa()
+
+        self.assertFalse(result["passed"])
+        self.audit.assert_not_called()
+        verdict = result["last_verdict"]
+        self.assertEqual(verdict["decision"], "inconclusive")
+        self.assertTrue(verdict["verify_passed"])
+        self.assertTrue(verdict["skipped_audit"])
+        self.assertEqual(verdict["auditor_runner"], "")
+        self.assertIn("different model family", verdict["summary"])
+        event = next(event for event in self.emitter.history if event["event"] == "audit_result")
+        self.assertEqual(event["decision"], "inconclusive")
 
     def test_verify_status_is_authoritative_for_all_five_states(self):
         for status in ("pass", "fail", "not_run", "timeout", "error"):
@@ -209,7 +310,7 @@ class CloseoutTests(unittest.TestCase):
         self.emitter = EventEmitter(json_mode=True, stream=self.stream)
 
     def git(self, *args, cwd=None):
-        return subprocess.run(["git", *args], cwd=cwd or self.repo, check=True,
+        return subprocess.run(["git", *args], cwd=cwd or self.repo, check=True, stdin=subprocess.DEVNULL,
                               capture_output=True, text=True).stdout.strip()
 
     def write(self, path, content, cwd=None):
@@ -375,7 +476,7 @@ class CloseoutTests(unittest.TestCase):
                 self.assertEqual(argv, ["gh", "pr", "create", "--fill", "--base", "main",
                                         "--head", "hf-feature"])
                 return gh_result
-            return subprocess.run(argv, cwd=cwd, capture_output=True, text=True)
+            return subprocess.run(argv, cwd=cwd, stdin=subprocess.DEVNULL, capture_output=True, text=True)
 
         self.write("owned/base.txt", "PR contents")
         return run_cmd, origin

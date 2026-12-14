@@ -22,7 +22,7 @@ import time
 
 if not __package__:  # Support invoking the legacy driver as a script.
     sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from hflow import contracts, model_stack
+from hflow import contracts, executor_manifest, model_stack
 from hflow.workspace_hydration import hydrate_workspace, resolve_hydration_policy
 
 
@@ -102,11 +102,17 @@ def effective_cursor_tier_models(unified: bool | None = None) -> dict[str, str]:
     use_unified = cursor_agent_is_unified() if unified is None else unified
     models = dict(CURSOR_UNIFIED_TIER_MODELS if use_unified else CURSOR_TIER_MODELS)
     try:
-        from . import model_stack
+        from hflow import model_stack
         stack = model_stack.ModelStack()
         for tier in tuple(models.keys()):
-            resolved = stack.resolve_slot(tier, refresh=False, unified_cursor=use_unified)
-            if resolved.source != "fallback" and resolved.model_id:
+            try:
+                resolved = stack.resolve_slot(tier, refresh=False, unified_cursor=use_unified)
+            except KeyError:
+                models.pop(tier, None)
+                continue
+            if resolved.source == "unavailable":
+                models[tier] = ""
+            elif resolved.source != "fallback" and resolved.model_id:
                 models[tier] = resolved.model_id
         return models
     except Exception:
@@ -136,21 +142,48 @@ def effective_cursor_tier_models(unified: bool | None = None) -> dict[str, str]:
             pass
     return models
 
+_STDLIB_SUBPROCESS_RUN = subprocess.run
+
+
+def _run_cursor_help_probe(binary: str) -> subprocess.CompletedProcess[Any]:
+    cmd: list[str] = [binary, "--help"]
+    if subprocess.run is _STDLIB_SUBPROCESS_RUN:
+        from hflow import shadow_sandbox
+
+        with tempfile.TemporaryDirectory(prefix="hflow-cursor-dialect-") as probe_dir:
+            probe_path = Path(probe_dir)
+            env = shadow_sandbox.build_shadow_env("cursor-agent", probe_path)
+            wrapped, used, _ = shadow_sandbox.wrap_sandbox_exec_cmd(
+                cmd, probe_path, allow_network=False
+            )
+            return subprocess.run(
+                wrapped if used else cmd,
+                env=env,
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.STDOUT,
+                text=True,
+                timeout=5,
+                check=False,
+            )
+    return subprocess.run(
+        cmd,
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.STDOUT,
+        text=True,
+        timeout=5,
+        check=False,
+    )
+
+
 @lru_cache(maxsize=16)
 def cursor_agent_is_unified(binary: str = "cursor-agent") -> bool:
     """Detect whether local `cursor-agent` is the unified Grok Build TUI (`--always-approve`)."""
     if not shutil.which(binary):
         return False
     try:
-        proc = subprocess.run(
-            [binary, "--help"],
-            stdin=subprocess.DEVNULL,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.STDOUT,
-            text=True,
-            timeout=5,
-            check=False,
-        )
+        proc = _run_cursor_help_probe(binary)
         out = proc.stdout or ""
         return "--always-approve" in out and "--permission-mode" in out
     except Exception:
@@ -163,10 +196,7 @@ def cursor_agent_supports_reasoning_effort(binary: str = "cursor-agent") -> bool
     if not shutil.which(binary):
         return False
     try:
-        proc = subprocess.run(
-            [binary, "--help"], stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
-            text=True, timeout=5, check=False,
-        )
+        proc = _run_cursor_help_probe(binary)
         return proc.returncode == 0 and bool(
             re.search(r"(?<![\w-])--reasoning-effort(?![\w-])", strip_ansi(proc.stdout))
         )
@@ -192,7 +222,7 @@ def resolve_cursor_model(runner: str, *, unified: bool | None = None) -> str:
     if runner.startswith("cursor:"):
         return runner.split(":", 1)[1]
     models = effective_cursor_tier_models(unified)
-    return models.get(runner, models["cursor-mid"])
+    return models[runner] if runner in models else models.get("cursor-mid", "")
 
 # Equivalent Grok 4.7 xhigh medium-tier resource pool: balanced 1:1 across grok-cli and cursor-agent
 MID_GROK_POOL: tuple[str, ...] = ("cursor-mid", "grok")
@@ -202,20 +232,221 @@ MID_BALANCED_ALIASES: frozenset[str] = frozenset(
 POOL_HISTORY_WINDOW = 20
 
 # Required CLI flags passed by hflow; probed via `<bin> --help` in `hflow doctor`.
-# Note: grok >= 1.0.92 rejects --add-dir at runtime even though --help lists it, so hflow intentionally omits it.
-CLI_FLAG_PROBES: dict[str, tuple[str, ...]] = {
-    "codex": (
-        "--no-daemon",
-        "--dangerously-bypass-approvals-and-sandbox",
-        "--dangerously-bypass-hook-trust",
-        "--add-dir",
-    ),
-    "claude": ("--dangerously-skip-permissions", "--add-dir", "--model"),
-    "agy": ("--dangerously-skip-permissions", "--mode", "--add-dir", "--model", "-i"),
-    "grok": ("--always-approve", "--permission-mode", "--sandbox", "--no-plan", "--model", "--reasoning-effort"),
-    "omp": ("--auto-approve", "--approval-mode", "--add-dir", "--model"),
-    "cursor-agent": ("--sandbox", "--trust", "--approve-mcps", "--add-dir", "--model"),
-}
+# Derived from ExecutorManifest so the exported dict stays a plain mapping for existing callers.
+# Grok rejects --add-dir at runtime (runtime_reject_flags) even when --help lists it.
+def _builtin_cli_flag_probes() -> dict[str, tuple[str, ...]]:
+    probes: dict[str, tuple[str, ...]] = {}
+    for cli, spec in executor_manifest.BUILTIN_EXECUTOR_MANIFESTS.items():
+        raw_flags = (spec.get("capability_probes") or {}).get("required_flags") or ()
+        probes[str(cli)] = tuple(str(flag) for flag in raw_flags)
+    return probes
+
+
+CLI_FLAG_PROBES: dict[str, tuple[str, ...]] = _builtin_cli_flag_probes()
+
+_EFFORT_RANK = ("ultra", "max", "xhigh", "high", "medium", "low", "minimal", "none", "off")
+_EFFORT_SUFFIX_RE = re.compile(
+    r"(?:^|[._-])(?:xhigh|extra[-_]?high|high|max|medium|med|low|minimal|none)(?=$|[._-])",
+    re.IGNORECASE,
+)
+_MODEL_EFFORT_BRACKET_RE = re.compile(r"\[([^\]]*)\]\s*$")
+_GROK_MAINLINE_LOCK = (
+    "Grok CLI is locked to the official long-context Grok mainline "
+    "and refuses cross-model or cross-channel calls"
+)
+
+
+def grok_mainline_lock_text(model: str = "") -> str:
+    """Describe the Grok CLI mainline lock without hard-coding one model id."""
+    if model:
+        return f"{_GROK_MAINLINE_LOCK}; model '{model}' is not allowed"
+    return _GROK_MAINLINE_LOCK
+
+
+def slot_pin_model(stack, slot: str) -> str:
+    """Return the configured pin for ``slot``, or ``""`` when the slot is not pinned."""
+    try:
+        section = stack._ms_config()
+    except Exception:
+        return ""
+    pins = section.get("pins") if hasattr(section, "get") else None
+    if not hasattr(pins, "get"):
+        return ""
+    canon = model_stack.canonical_slot(slot)
+    raw = pins.get(canon)
+    if not isinstance(raw, str) or not raw.strip():
+        raw = pins.get((slot or "").strip().lower())
+    return raw.strip() if isinstance(raw, str) else ""
+
+
+def model_has_effort_suffix(model_id: str) -> bool:
+    """Return True when the model leaf already encodes an effort level."""
+    leaf = (model_id or "").strip().rsplit("/", 1)[-1]
+    leaf = leaf.split("@", 1)[0]
+    bracket = _MODEL_EFFORT_BRACKET_RE.search(leaf)
+    if bracket:
+        leaf = leaf[: bracket.start()]
+    return bool(_EFFORT_SUFFIX_RE.search(leaf.lower()))
+
+
+def drop_runtime_reject_flags(argv: list[str], rejected: tuple[str, ...]) -> list[str]:
+    """Remove manifest runtime-rejected flags and a following value argument."""
+    if not argv or not rejected:
+        return list(argv)
+    names = {str(flag).split("=", 1)[0] for flag in rejected if str(flag).strip()}
+    kept: list[str] = []
+    index = 0
+    while index < len(argv):
+        arg = str(argv[index])
+        name = arg.split("=", 1)[0]
+        if name in names:
+            takes_value = "=" not in arg and index + 1 < len(argv) and not str(argv[index + 1]).startswith("-")
+            index += 2 if takes_value else 1
+            continue
+        kept.append(arg)
+        index += 1
+    return kept
+
+
+def _explicit_model_effort(model_id: str) -> str:
+    match = _MODEL_EFFORT_BRACKET_RE.search((model_id or "").strip())
+    if not match:
+        return ""
+    for item in match.group(1).split(","):
+        key, sep, val = item.partition("=")
+        if sep and key.strip().lower() == "effort" and val.strip():
+            return val.strip()
+    return ""
+
+
+def _custom_model_effort(model_id: str, custom_models) -> str:
+    target = (model_id or "").strip().lower()
+    if not target:
+        return ""
+    for raw in custom_models or []:
+        if not isinstance(raw, dict):
+            continue
+        mid = str(raw.get("model_id") or raw.get("id") or "").strip().lower()
+        effort = str(raw.get("effort") or "").strip()
+        if mid and mid == target and effort:
+            return effort
+    return ""
+
+
+def _clamp_effort(effort: str, supported) -> str:
+    cleaned = (effort or "").strip()
+    if not cleaned:
+        return ""
+    order = [str(item).strip().lower() for item in (supported or ()) if str(item).strip()]
+    if not order:
+        return cleaned
+    low = cleaned.lower()
+    if low in order:
+        return order[order.index(low)]
+    if low not in _EFFORT_RANK:
+        return order[0]
+    target = _EFFORT_RANK.index(low)
+
+    def _distance(level: str) -> int:
+        if level not in _EFFORT_RANK:
+            return 99
+        return abs(_EFFORT_RANK.index(level) - target)
+
+    return min(order, key=_distance)
+
+
+def _effort_flag_names(manifest) -> set[str]:
+    names: set[str] = set()
+    flag = str(getattr(getattr(manifest, "argv", None), "effort_flag", "") or "").strip()
+    if flag:
+        names.add(flag.split("=", 1)[0])
+    aliases = manifest.effort_map.get("aliases") if isinstance(getattr(manifest, "effort_map", None), dict) else None
+    if isinstance(aliases, dict):
+        for src, dst in aliases.items():
+            if str(src).strip():
+                names.add(str(src).split("=", 1)[0])
+            if str(dst).strip():
+                names.add(str(dst).split("=", 1)[0])
+    return names
+
+
+def _args_include_flag(args, names: set[str]) -> bool:
+    for arg in args or []:
+        if str(arg).split("=", 1)[0] in names:
+            return True
+    return False
+
+
+def manifest_effort_args(
+    cli: str,
+    model_id: str,
+    configured_args,
+    *,
+    custom_models=None,
+    config: dict | None = None,
+) -> list[str]:
+    """Emit a manifest effort flag when requested and the model id does not already encode it.
+
+    Skips models whose leaf already has an effort suffix (for example AGY ``*-low`` / ``*-xhigh``)
+    so ``--effort`` is never passed twice. An explicit bracket effort, a custom-model effort, or a
+    non-empty manifest default all count as a request.
+    """
+    manifest = executor_manifest.get_executor_manifest(cli, config=config)
+    if manifest is None:
+        return []
+    flag = str(manifest.argv.effort_flag or "").strip()
+    if not flag:
+        return []
+    if model_has_effort_suffix(model_id):
+        return []
+    if _args_include_flag(configured_args, _effort_flag_names(manifest)):
+        return []
+    effort = _explicit_model_effort(model_id) or _custom_model_effort(model_id, custom_models)
+    if not effort and isinstance(manifest.effort_map, dict):
+        effort = str(manifest.effort_map.get("default") or "").strip()
+    if not effort:
+        return []
+    supported = manifest.effort_map.get("supported_order") if isinstance(manifest.effort_map, dict) else ()
+    effort = _clamp_effort(effort, supported)
+    if not effort:
+        return []
+    resolver = getattr(executor_manifest, "resolve_effort_args", None)
+    if callable(resolver):
+        try:
+            resolved = resolver(cli, effort, supported, config=config)
+        except TypeError:
+            try:
+                resolved = resolver(cli, effort, config=config)
+            except TypeError:
+                resolved = resolver(cli, effort)
+        return [str(part) for part in resolved]
+    name = flag.split("=", 1)[0]
+    if flag.endswith("="):
+        return [f"{flag}{effort}"]
+    if "=" in flag:
+        return [flag]
+    return [name, effort]
+
+
+def manifest_headless_override(cli: str, *, readonly: bool, config: dict | None = None) -> list[str] | None:
+    """Return headless argv from a JSON executor override.
+
+    Builtin snapshots stay in place when a local file does not change headless or read-only argv.
+    A new CLI declared under ``$HFLOW_HOME/executors/*.json`` uses its manifest argv.
+    """
+    manifest = executor_manifest.get_executor_manifest(cli, config=config)
+    if manifest is None or str(manifest.source).startswith("builtin"):
+        return None
+    builtin_spec = executor_manifest.BUILTIN_EXECUTOR_MANIFESTS.get(manifest.cli)
+    if isinstance(builtin_spec, dict):
+        builtin = executor_manifest.parse_manifest_dict(builtin_spec)
+        if (
+            manifest.argv.headless == builtin.argv.headless
+            and manifest.argv.readonly == builtin.argv.readonly
+        ):
+            return None
+    spec = manifest.argv.readonly if readonly and manifest.argv.readonly else manifest.argv.headless
+    return list(spec) if spec else None
 
 # One hflow spawn batch. The herdr-flow skill uses the same ceiling.
 MAX_CONCURRENT_JOBS = 16
@@ -564,7 +795,7 @@ def _publish_viz_with_background_tab(publish, *, open_tab, **options) -> None:
     db_path = options.get("db_path")
     if effective_open and db_path is not None:
         try:
-            from .contracts import default_ledger_path
+            from hflow.contracts import default_ledger_path
 
             if Path(db_path).expanduser().resolve() != default_ledger_path().expanduser().resolve():
                 effective_open = False
@@ -597,7 +828,7 @@ def _publish_batch_viz(repo_root, batch_id, *, open_tab=False, no_viz=False) -> 
     if no_viz:
         return
     try:
-        from . import viz_auto
+        from hflow import viz_auto
 
         if viz_auto.viz_enabled():
             _publish_viz_with_background_tab(
@@ -652,56 +883,84 @@ def available_mid_pool(available_pool: tuple[str, ...] | None = None) -> list[st
 
 
 def _v1_existing_ledger():
-    """Open default Ledger ONLY if ledger.db already exists and not under unisolated mock hc_get."""
+    """Open default Ledger (initializing on fresh v1 runs), skipping unisolated mock hc_get tests."""
     try:
-        from .contracts import ENV_HFLOW_HOME, ENV_HFLOW_LEDGER_DB, default_ledger_path
-        from .ledger import Ledger
+        from hflow.contracts import ENV_HFLOW_HOME, ENV_HFLOW_LEDGER_DB, default_ledger_path
+        from hflow.ledger import Ledger
 
         if getattr(hc_get, "__module__", "") != __name__ and not (
             os.environ.get(ENV_HFLOW_LEDGER_DB) or os.environ.get(ENV_HFLOW_HOME)
         ):
             return None
         db_path = default_ledger_path()
-        if not db_path.is_file():
-            return None
+        db_path.parent.mkdir(parents=True, exist_ok=True)
         return Ledger(db_path=db_path)
     except Exception:
         return None
 
 
-def _v1_runner_model_info(runner: str) -> tuple[str, str, str]:
-    """Return `(binary, model_id, model_family)` for a v1 runner without spawning subprocesses."""
+def _v1_runner_model_info(runner: str) -> tuple[str, dict[str, str]]:
+    """Return the executable for diagnostics and the logical runner fields for telemetry."""
+    prefix, explicit, model_id = runner.partition(":")
+    slot = model_stack.canonical_slot(prefix)
+    stack = model_stack.ModelStack()
     try:
-        binary = runner_bin(runner)
+        executor = stack.runner_executor(runner)
     except Exception:
-        binary = runner.split(":", 1)[0]
-    model_id = ""
-    family = "unknown"
+        executor = None
+    cli, meta, rule = executor if executor is not None else (_resolve_runner_cli_for_prompt(runner), {}, None)
+    cli = executor_manifest.canonical_cli_name(cli)
+    binary = str(meta.get("bin") or (cli if executor is not None else prefix))
+    if runner == "mock":
+        binary = RUNNERS["mock"]["bin"]
+    unified = None
+    dialect = cli or "unknown"
+    if cli == "cursor-agent":
+        unified = cursor_agent_is_unified(binary)
+        dialect = "unified" if unified else "legacy"
+    policy = "native"
+    if explicit:
+        policy = "explicit"
+    elif rule is not None:
+        policy = rule.effective_policy(pinned=bool(slot_pin_model(stack, slot)))
+
+    model_id = model_id.strip()
+    family = model_stack.detect_model_family(model_id)
     try:
-        from . import model_stack
-        if ":" in runner:
-            model_id = runner.split(":", 1)[1].strip()
+        if not explicit and cli == "cursor-agent" and slot in CURSOR_TIER_MODELS:
+            model_id = resolve_cursor_model(slot, unified=unified)
             family = model_stack.detect_model_family(model_id)
-        elif runner in CURSOR_TIER_MODELS:
-            model_id = resolve_cursor_model(runner)
-            family = model_stack.detect_model_family(model_id)
-        else:
-            resolved = model_stack.ModelStack().resolve_slot(runner, refresh=False)
+        elif not explicit and rule is not None:
+            resolved = stack.resolve_slot(slot, refresh=False, unified_cursor=unified)
             model_id = resolved.effective_model or resolved.model_id
             family = resolved.model_family
     except Exception:
-        if ":" in runner:
-            model_id = runner.split(":", 1)[1].strip()
-    return binary, model_id, family
+        pass
+    return binary, {
+        "cli": cli, "model_id": model_id, "model_family": family,
+        "policy": policy, "dialect": dialect,
+    }
 
 
-def _record_v1_incident(runner: str, text: str, *, source: str, failure_domain: str = "") -> None:
+def _record_v1_incident(
+    runner: str,
+    text: str,
+    *,
+    source: str,
+    failure_domain: str = "",
+    telemetry_meta: dict[str, str] | None = None,
+) -> None:
     ledger = _v1_existing_ledger()
     if ledger is None:
         return
     try:
-        from . import selftest
-        binary, model_id, _ = _v1_runner_model_info(runner)
+        from hflow import selftest
+        if isinstance(telemetry_meta, dict) and telemetry_meta.get("cli"):
+            binary = str(telemetry_meta.get("binary") or telemetry_meta.get("cli") or runner)
+            model_id = str(telemetry_meta.get("model_id") or "")
+        else:
+            binary, details = _v1_runner_model_info(runner)
+            model_id = details["model_id"]
         selftest.record_incident(
             ledger,
             text=text,
@@ -717,7 +976,15 @@ def _record_v1_incident(runner: str, text: str, *, source: str, failure_domain: 
         pass
 
 
-def _record_v1_telemetry(runner: str, *, ok: bool, outcome: str, duration_secs: float) -> None:
+def _record_v1_telemetry(
+    runner: str,
+    *,
+    ok: bool,
+    outcome: str,
+    duration_secs: float,
+    scope_id: str,
+    telemetry_meta: dict[str, str] | None = None,
+) -> None:
     ledger = _v1_existing_ledger()
     if ledger is None:
         return
@@ -725,19 +992,27 @@ def _record_v1_telemetry(runner: str, *, ok: bool, outcome: str, duration_secs: 
         record_fn = getattr(ledger, "record_runner_telemetry", None)
         if not callable(record_fn):
             return
-        binary, model_id, family = _v1_runner_model_info(runner)
+        if isinstance(telemetry_meta, dict) and telemetry_meta.get("cli"):
+            details = {
+                "cli": str(telemetry_meta.get("cli") or ""),
+                "model_id": str(telemetry_meta.get("model_id") or ""),
+                "model_family": str(telemetry_meta.get("model_family") or "unknown"),
+                "policy": str(telemetry_meta.get("policy") or ""),
+                "dialect": str(telemetry_meta.get("dialect") or ""),
+            }
+        else:
+            _, details = _v1_runner_model_info(runner)
         record_fn(
             runner_id=runner,
             ok=ok,
-            cli=binary,
-            model_id=model_id,
-            model_family=family,
             formation="v1_batch",
             role="worker",
             host_id="local",
             verify_passed=None,
             failure_domain="" if ok else outcome.lower(),
             duration_secs=max(0.0, duration_secs),
+            scope_id=scope_id or model_stack.canonical_slot(runner.partition(":")[0]),
+            **details,
         )
     except Exception:
         pass
@@ -834,29 +1109,49 @@ def resolve_retry_runner(
 
 
 def _grok_lock_message(model: str) -> str:
-    return (
-        f"Grok CLI is restricted to {model_stack.GROK_CLI_FALLBACK_MODEL} "
-        f"({model_stack.GROK_CLI_DEFAULT_EFFORT}); model '{model}' is not allowed"
-    )
+    return grok_mainline_lock_text(model)
 
 
-def _grok_slot_block_reason(stack: "model_stack.ModelStack", slot: str, cli: str, rule=None) -> str:
+def runner_model_block_reason(stack, cli: str, model: str) -> str:
+    """Return a config or policy block reason for one model.
+
+    Grok CLI rejection stays on the mainline lock. ``model_stack`` still names one
+    fallback id; callers in this module do not surface that sentence.
+    """
+    grok_disallowed = getattr(stack, "is_disallowed_grok_model", model_stack.is_disallowed_grok_model)
+    if cli == "grok" and grok_disallowed(model or ""):
+        return _grok_lock_message(model)
+    reason = stack.disabled_model_reason(cli, model)
+    return reason or ""
+
+
+def _grok_slot_block_reason(
+    stack: "model_stack.ModelStack",
+    slot: str,
+    cli: str,
+    rule=None,
+    *,
+    resolved_model: str | None = None,
+    attempt_id: str | None = None,
+) -> str:
     """Return a non-empty reason when a non-explicit slot on the Grok CLI would leave the locked model."""
     if rule is None:
         rule = stack.rules().get(slot)
     if rule is not None and rule.slot != "grok":
         if rule.family not in ("", "unknown", "grok"):
-            return f"Grok CLI is restricted to {model_stack.GROK_CLI_FALLBACK_MODEL}; slot '{slot}' targets family '{rule.family}'"
-        if rule.fallback_model and model_stack.is_disallowed_grok_model(rule.fallback_model):
+            return f"{_GROK_MAINLINE_LOCK}; slot '{slot}' targets family '{rule.family}'"
+        grok_disallowed = getattr(stack, "is_disallowed_grok_model", model_stack.is_disallowed_grok_model)
+        if rule.fallback_model and grok_disallowed(rule.fallback_model):
             return _grok_lock_message(rule.fallback_model)
-    try:
-        resolved = stack.resolve_slot(slot).model_id
-    except Exception:
-        resolved = ""
+    if resolved_model is not None:
+        resolved = str(resolved_model or "").strip()
+    else:
+        try:
+            resolved = stack.resolve_slot(slot, attempt_id=attempt_id).model_id
+        except Exception:
+            resolved = ""
     resolved = resolved or model_stack.GROK_CLI_FALLBACK_MODEL
-    return stack.disabled_model_reason(cli, resolved) or (
-        _grok_lock_message(resolved) if model_stack.is_disallowed_grok_model(resolved) else ""
-    )
+    return runner_model_block_reason(stack, cli, resolved)
 
 
 def normalize_runner(raw: str) -> str:
@@ -885,18 +1180,22 @@ def normalize_runner(raw: str) -> str:
         if cli == "grok" and (grok_reason := _grok_slot_block_reason(stack, name, cli)):
             die(grok_reason)
         if name == "omp-glm" and cli == "omp":
-            resolved = stack.resolve_slot(name)
-            return f"omp:{resolved.model_id}" if resolved.model_id else name
+            _, _, slot_rule = executor
+            if model_stack.effective_canary_rule(stack, slot_rule) is not None:
+                return name
+            try:
+                model_id = resolve_runner_model(stack, name)
+            except ValueError as exc:
+                die(str(exc))
+            return f"omp:{model_id}" if model_id else name
         return name
     if cli == "cursor-agent":
         if model_stack.is_banned_cursor_model(model):
             die(f"已按规则禁用 Cursor 的 auto 与 composer 模型 ('{raw}')")
         if model.lower() in ("glm-5.3", "glm-5p3"):
             model = "glm-5.2-high"
-    if disabled_reason := stack.disabled_model_reason(cli, model):
+    if disabled_reason := runner_model_block_reason(stack, cli, model):
         die(disabled_reason)
-    if cli == "grok" and model_stack.is_disallowed_grok_model(model):
-        die(_grok_lock_message(model))
     if not model or model.startswith("-") or not re.fullmatch(r"[a-zA-Z0-9._:\[\]=,@/-]+", model):
         die(f"非法的 {cli} 模型 ID: '{raw}'")
     if model_stack._normalize_cli_name(prefix) == cli:
@@ -1030,10 +1329,15 @@ def detect_fatal_startup_error(screen_text: str) -> str | None:
 def detect_quota_exhausted_screen(screen_text: str) -> str | None:
     """Return a quota-exhaustion excerpt, or None while the agent is actively working.
 
-    Inspects the bottom 30 non-empty ANSI-stripped lines. Active working markers in
-    the bottom 16 lines (matching ``infer_screen_activity``'s mid-screen window)
-    suppress detection so a live worker is never failed over.
+    Delegates to the shared JSONL-aware, Markdown/diff-preserving screen quota detector
+    so truncated Codex tool/assistant payloads cannot trigger false positives.
     """
+    try:
+        from hflow.executor import HerdrFleetWorkerExecutor
+
+        return HerdrFleetWorkerExecutor._detect_screen_quota(screen_text)
+    except Exception:
+        pass
     tail = non_empty_tail_lines(screen_text, limit=30)
     if not tail:
         return None
@@ -1546,7 +1850,451 @@ def _ensure_claude_workspace_trusted(path_str: str) -> None:
                     pass
 
 
-def _interactive_runner_command(runner: str, prompt: str, batch_dir: Path, work_dir: str) -> list[str]:
+def _omp_slot_requires_model(cli: str, rule: model_stack.SlotRule | None, slot: str) -> bool:
+    return cli == "omp" and rule is not None and (
+        slot not in model_stack.DEFAULT_SLOT_RULES or model_stack._has_provider_policy(rule)
+    )
+
+
+def resolve_runner_model(stack, runner: str, *, unified_cursor: bool | None = None) -> str:
+    """Resolve a runner and reject unavailable or model-less governed OMP slots."""
+    raw = (runner or "").strip()
+    prefix, explicit, explicit_model = raw.partition(":")
+    slot = model_stack.canonical_slot(prefix)
+    target = raw if explicit else slot
+    resolved = stack.resolve_slot(target, unified_cursor=unified_cursor)
+    if getattr(resolved, "source", "") == "unavailable":
+        warning = str(getattr(resolved, "warning", "") or "").strip()
+        raise ValueError(warning or f"No model available for '{raw}'")
+    model_id = str(resolved.model_id or "").strip()
+    effective_id = str(resolved.effective_model or "").strip()
+    if not model_id and (executor := stack.runner_executor(raw)) is not None:
+        cli, _, rule = executor
+        if _omp_slot_requires_model(cli, rule, slot):
+            if not (getattr(resolved, "source", "") == "native" and effective_id):
+                warning = str(getattr(resolved, "warning", "") or "").strip()
+                raise ValueError(warning or f"No model available for OMP slot '{slot}'")
+    return explicit_model.strip() if explicit else model_id
+
+
+def _open_ledger_for_backoff(ledger_db: str | Path | None = None):
+    if ledger_db:
+        try:
+            from hflow.ledger import Ledger
+
+            path = Path(ledger_db).expanduser().resolve()
+            if path.is_file():
+                return Ledger(db_path=path)
+        except Exception:
+            return None
+        return None
+    try:
+        from hflow.contracts import ENV_HFLOW_HOME, ENV_HFLOW_LEDGER_DB, default_ledger_path
+        from hflow.ledger import Ledger
+
+        if getattr(hc_get, "__module__", "") != __name__ and not (
+            os.environ.get(ENV_HFLOW_LEDGER_DB) or os.environ.get(ENV_HFLOW_HOME)
+        ):
+            return None
+        db_path = default_ledger_path()
+        if not db_path.is_file():
+            return None
+        return Ledger(db_path=db_path)
+    except Exception:
+        return None
+
+
+def effective_slot_model(
+    stack: model_stack.ModelStack,
+    cli: str,
+    runner_id: str,
+    model_id: str = "",
+) -> str:
+    """Return the effective target model ID for a runner, including live settings and native defaults."""
+    mid = str(model_id or "").strip()
+    if mid:
+        return mid
+    if ":" in str(runner_id or ""):
+        return ""
+    try:
+        raw_mid, _ = stack.raw_native_default(cli)
+        if raw_mid:
+            return raw_mid
+    except Exception:
+        pass
+    try:
+        cat = stack.catalog(refresh=False)
+        if cat is not None:
+            entry = cat.cli_entry(cli)
+            if entry is None or not entry.snapshot_unconfirmed:
+                default_mid = str(cat.default_model_for(cli) or "").strip()
+                if default_mid:
+                    return default_mid
+    except Exception:
+        pass
+    return ""
+
+
+def native_default_block_reason(
+    stack: model_stack.ModelStack,
+    cli: str,
+    slot: str,
+    rule: model_stack.SlotRule | None,
+    *,
+    explicit: bool = False,
+) -> str:
+    """Validate the actual local native default model when `--model` will be omitted."""
+    native_target, native_provider = stack.raw_native_default(cli)
+    canon_cli = model_stack._normalize_cli_name(cli)
+    if canon_cli == "grok":
+        if native_target and stack.is_disallowed_grok_model(native_target):
+            return grok_mainline_lock_text(native_target)
+        if not native_target:
+            return grok_mainline_lock_text()
+    if not native_target:
+        meta = stack.executors().get(canon_cli) or {}
+        has_policy = bool(
+            meta.get("disabled_models")
+            or stack._global_exclude_patterns()
+            or stack.explicit_slot_exclude_patterns(rule)
+            or (rule is not None and model_stack._has_provider_policy(rule))
+        )
+        if has_policy:
+            return f"Cannot verify native default for '{slot}' against configured model/provider policy without --model"
+        return ""
+    if reason := runner_model_block_reason(stack, cli, native_target):
+        return reason
+    slot_excludes = stack.explicit_slot_exclude_patterns(rule)
+    if slot_excludes and (
+        any(model_stack._matches_pattern(native_target, pat) for pat in slot_excludes)
+        or (cli == "claude" and stack._claude_alias_matches_patterns(native_target, slot_excludes))
+    ):
+        return f"Native default '{native_target}' for '{slot}' is excluded by slot policy"
+    if rule is not None and model_stack._has_provider_policy(rule):
+        if not model_stack._provider_allowed(rule, native_target, native_provider):
+            return f"Native default '{native_target}' for '{slot}' is disallowed by provider policy"
+    return ""
+
+
+def model_backoff_keys(
+    stack: model_stack.ModelStack,
+    cli: str,
+    model_id: str,
+) -> list[str]:
+    """Return bidirectional canonical ``cli:model`` health keys for ``model_id`` (OMP full <-> short).
+
+    Never cross-maps a gateway model (`gateway/org/model`) to an independent direct model
+    (`org/model`) when that direct model exists explicitly in the catalog.
+    """
+    mid = str(model_id or "").strip()
+    if not mid:
+        return []
+    keys = [f"{cli}:{mid}"]
+    if cli == "claude":
+        caller_suffix_match = re.search(r"(\[\d+[km]\])$", mid, flags=re.IGNORECASE)
+        try:
+            alias_targets = model_stack.claude_alias_targets(env=getattr(stack, "_env", None))
+        except Exception:
+            alias_targets = {}
+        alias = model_stack._claude_rolling_alias(mid)
+        if alias:
+            target = str(alias_targets.get(alias) or "").strip()
+            if caller_suffix_match:
+                # Caller explicitly specified a context suffix (e.g. `opus[200k]`):
+                # check `claude:<effective_bound_with_caller_suffix>` without matching unrelated suffixes like `[1m]`.
+                if target:
+                    base_target = re.sub(r"\[\d+[km]\]$", "", target, flags=re.IGNORECASE).strip() or target
+                    eff_target = f"{base_target}{caller_suffix_match.group(1)}"
+                    eff_key = f"{cli}:{eff_target}"
+                    if eff_key not in keys:
+                        keys.append(eff_key)
+            else:
+                alias_key = f"{cli}:{alias}"
+                if alias_key not in keys:
+                    keys.append(alias_key)
+                if target:
+                    target_key = f"{cli}:{target}"
+                    if target_key not in keys:
+                        keys.append(target_key)
+        else:
+            mid_base_low = re.sub(r"\[\d+[km]\]$", "", mid, flags=re.IGNORECASE).strip().lower()
+            for alias_name, target in alias_targets.items():
+                t_raw = str(target or "").strip()
+                t_base_low = re.sub(r"\[\d+[km]\]$", "", t_raw, flags=re.IGNORECASE).strip().lower()
+                if not t_base_low or t_base_low != mid_base_low:
+                    continue
+                if caller_suffix_match:
+                    # Explicit caller suffix (e.g. `proxy/opus-x[200k]`): check `claude:<alias>[200k]`
+                    # which matches `[200k]` and unsuffixed `claude:<alias>`, never sibling `[1m]`.
+                    alias_key = f"{cli}:{alias_name}{caller_suffix_match.group(1)}"
+                else:
+                    alias_key = f"{cli}:{alias_name}"
+                if alias_key not in keys:
+                    keys.append(alias_key)
+    if cli == "omp" and "/" in mid:
+        cat_models: list[model_stack.DiscoveredModel] = []
+        try:
+            cat = stack.catalog(refresh=False)
+            entry = cat.cli_entry(cli) if cat is not None else None
+            if entry is not None and entry.models:
+                cat_models = list(entry.models)
+        except Exception:
+            cat_models = []
+        known_ids: set[str] = {m.model_id.lower() for m in cat_models}
+        known_fn = getattr(stack, "known_catalog_model_ids", None)
+        if callable(known_fn):
+            try:
+                known_ids.update(known_fn(cli))
+            except Exception:
+                pass
+        # 3-segment full ID (`gateway/org/model`) maps back to legacy 2-segment short key (`org/model`)
+        # ONLY when `org/model` is NOT itself an independent direct model in the raw/disabled catalog.
+        if mid.count("/") >= 2:
+            short_id = mid.split("/", 1)[1]
+            has_direct_entry = short_id.lower() in known_ids
+            if not has_direct_entry:
+                short_key = f"{cli}:{short_id}"
+                if short_key not in keys:
+                    keys.append(short_key)
+        # Short selector (`org/model`) maps to matching live catalog full IDs (`gateway/org/model`)
+        # only when `_find_catalog_models` expands it (exact direct match, even if disabled, never suffix-expands).
+        if cat_models:
+            now = time.time()
+            for match in model_stack._find_catalog_models(
+                cat_models, mid, cli=cli, known_model_ids=known_ids,
+            ):
+                if model_stack._is_retired_model(match, now):
+                    continue
+                full_key = f"{cli}:{match.model_id}"
+                if full_key not in keys:
+                    keys.append(full_key)
+    return keys
+
+
+def is_health_in_active_backoff(health: Any, *, now: float | None = None) -> bool:
+    """Return True when ``health`` represents an unexpired backoff or permanent block."""
+    if health is None:
+        return False
+    status = str(getattr(health, "status", "") or "").strip().lower()
+    if status == "healthy":
+        return False
+    check_now = time.time() if now is None else float(now)
+    retry_after = float(getattr(health, "retry_after", 0.0) or 0.0)
+    if retry_after > 0:
+        return check_now < retry_after
+    return status == "blocked"
+
+
+def resolve_canary_backoff_fallback(
+    stack: model_stack.ModelStack,
+    slot: str,
+    cli: str,
+    rule: model_stack.SlotRule | None,
+    resolved: model_stack.ResolvedSlot,
+    ledger: Any,
+    *,
+    host_id: str = "local",
+    host_ids: tuple[str, ...] | list[str] | None = None,
+    now: float | None = None,
+) -> tuple[model_stack.ResolvedSlot, bool]:
+    """Avoid launching a canary-slot model currently in model-scoped ledger backoff.
+
+    Returns ``(effective_resolved, all_backed_off)``. When the sampled model on an
+    active canary slot is in unexpired backoff, routes to a healthy eligible
+    alternate (filtering retired/hidden/excluded models via ``rank_candidates`` or
+    slot patterns when catalog is absent). If no healthy eligible alternate remains,
+    returns ``(resolved, True)``.
+    """
+    if rule is None or ledger is None or not hasattr(ledger, "get_runner_health"):
+        return resolved, False
+    eff_rule = model_stack.effective_canary_rule(stack, rule, resolved=resolved)
+    if eff_rule is None:
+        return resolved, False
+    rule = eff_rule
+    canary_model = str(rule.canary_model or "").strip()
+    if not canary_model:
+        return resolved, False
+    current_model = str(resolved.model_id or resolved.effective_model or "").strip()
+    if not current_model:
+        return resolved, False
+    check_now = time.time() if now is None else float(now)
+    check_hosts = tuple(dict.fromkeys(h for h in (host_ids or (host_id,)) if h)) or ("local",)
+
+    def _is_blocked(mid: str) -> bool:
+        keys = model_backoff_keys(stack, cli, mid)
+        for hk in check_hosts:
+            for key in keys:
+                try:
+                    health = ledger.get_runner_health(key, host_id=hk)
+                except Exception:
+                    continue
+                if is_health_in_active_backoff(health, now=check_now):
+                    return True
+        return False
+
+    if not _is_blocked(current_model):
+        return resolved, False
+
+    cat = stack.catalog(refresh=False)
+    entry = cat.cli_entry(cli) if cat is not None else None
+    exec_tuple = stack.runner_executor(slot)
+    meta = exec_tuple[1] if exec_tuple is not None else {}
+
+    cat_models_for_match = list(entry.models) if (entry is not None and entry.models) else []
+    known_ids_for_match: set[str] = {m.model_id.lower() for m in cat_models_for_match}
+    known_fn = getattr(stack, "known_catalog_model_ids", None)
+    if callable(known_fn):
+        try:
+            known_ids_for_match.update(known_fn(cli))
+        except Exception:
+            pass
+    if cat_models_for_match:
+        canary_ids = model_stack._selector_matching_ids(
+            cat_models_for_match, canary_model, cli=cli, known_model_ids=known_ids_for_match,
+        )
+        is_current_canary = current_model.lower() in canary_ids
+    else:
+        is_current_canary = model_stack._model_id_matches_selector(current_model, canary_model, cli=cli)
+    primary_alt = str(rule.previous_stable or "").strip() if is_current_canary else canary_model
+    candidates: list[tuple[str, Any]] = []
+    if entry is not None and entry.models:
+        ms_cfg = stack._config().get("model_stack") if isinstance(stack._config(), dict) else None
+        raw_prio = ms_cfg.get("provider_priority") if isinstance(ms_cfg, dict) else None
+        cli_prio: tuple[str, ...] = ()
+        if isinstance(raw_prio, dict):
+            p_val = raw_prio.get(cli)
+            if isinstance(p_val, (list, tuple)):
+                cli_prio = tuple(str(x) for x in p_val if str(x).strip())
+        cand_models = entry.models
+        if cli == "claude":
+            live_aliases = model_stack.claude_alias_targets(env=getattr(stack, "_env", None))
+            slot_excl = (*rule.exclude_patterns, *stack._global_exclude_patterns())
+            enriched: list[model_stack.DiscoveredModel] = []
+            for m in cand_models:
+                if stack._configured_model_disabled_reason(cli, m.model_id):
+                    continue
+                if stack._claude_alias_matches_patterns(m.model_id, slot_excl):
+                    continue
+                alias = model_stack._claude_rolling_alias(m.model_id)
+                live_target = str(live_aliases.get(alias) or "").strip() if alias else ""
+                if live_target:
+                    live_prov = model_stack._provider_domain(live_target, "")
+                    live_fam = model_stack.detect_model_family(live_target)
+                    updates: dict[str, Any] = {}
+                    if live_prov and live_prov != m.provider:
+                        updates["provider"] = live_prov
+                    if live_fam not in ("", "unknown") and live_fam != m.family:
+                        updates["family"] = live_fam
+                    if updates:
+                        m = replace(m, **updates)
+                enriched.append(m)
+            cand_models = enriched
+        ranked = model_stack.rank_candidates(
+            rule,
+            cand_models,
+            provider_priority=cli_prio,
+            global_exclude_patterns=stack._global_exclude_patterns(),
+        )
+        seen_ids: set[str] = {current_model.lower()}
+        if primary_alt:
+            alt_ids = model_stack._selector_matching_ids(
+                (m for _, m in ranked), primary_alt, cli=cli, known_model_ids=known_ids_for_match,
+            )
+            for _, m in ranked:
+                low = m.model_id.lower()
+                if low in seen_ids:
+                    continue
+                if low in alt_ids:
+                    candidates.append((m.model_id, m))
+                    seen_ids.add(low)
+        for _, m in ranked:
+            low = m.model_id.lower()
+            if low in seen_ids:
+                continue
+            candidates.append((m.model_id, m))
+            seen_ids.add(low)
+    else:
+        seen_ids = {current_model.lower()}
+        for cand in (primary_alt, str(rule.fallback_model or "").strip(), *(resolved.runners_up or ())):
+            cand_id = str(cand or "").strip()
+            if cand_id and cand_id.lower() not in seen_ids:
+                candidates.append((cand_id, None))
+                seen_ids.add(cand_id.lower())
+
+    excludes = (*rule.exclude_patterns, *stack._global_exclude_patterns())
+    for cand_id, cat_match in candidates:
+        if runner_model_block_reason(stack, cli, cand_id):
+            continue
+        if cli == "grok" and stack.is_disallowed_grok_model(cand_id):
+            continue
+        if excludes and (
+            any(model_stack._matches_pattern(cand_id, pat) for pat in excludes)
+            or (cli == "claude" and stack._claude_alias_matches_patterns(cand_id, excludes))
+        ):
+            continue
+        if rule.include_patterns and not any(model_stack._matches_pattern(cand_id, pat) for pat in rule.include_patterns):
+            continue
+        if rule.family and rule.family.lower() != "any":
+            cand_fam = stack.model_effective_family(
+                cli,
+                cand_id,
+                catalog_family=cat_match.family if cat_match is not None else "",
+                default_family="unknown",
+            )
+            if cand_fam.lower() != rule.family.lower():
+                continue
+        lineage = str(rule.lineage or "").strip().lower()
+        if lineage or model_stack._subfamily_is_locked(rule):
+            cand_attrs = cat_match if cat_match is not None else model_stack.parse_model_attributes(cli, cand_id)
+            if lineage and not model_stack._matches_lineage(cand_attrs, lineage):
+                continue
+            if model_stack._subfamily_is_locked(rule):
+                allowed_subs = {s.lower() for s in rule.subfamilies}
+                if cand_attrs.subfamily.lower() not in allowed_subs:
+                    continue
+        provider = stack.model_effective_provider(cli, cand_id, cat_match.provider if cat_match is not None else "")
+        if not model_stack._provider_allowed(rule, cand_id, provider):
+            continue
+        if _is_blocked(cand_id):
+            continue
+        fam = stack.model_effective_family(
+            cli,
+            cand_id,
+            catalog_family=cat_match.family if cat_match is not None else "",
+            default_family=rule.family or "unknown",
+        )
+        bucket = stack._quota_bucket(cli, cand_id, slot_rule=rule, executor_meta=meta, catalog=cat)
+        return (
+            model_stack.ResolvedSlot(
+                slot=resolved.slot,
+                cli=resolved.cli,
+                tier=resolved.tier,
+                model_id=cand_id,
+                effective_model=cand_id,
+                model_family=fam or resolved.model_family,
+                quota_bucket=bucket or resolved.quota_bucket,
+                source="canary_backoff_fallback",
+                score=resolved.score,
+                pinned=False,
+                warning=f"Canary model '{current_model}' is in backoff; routed to healthy '{cand_id}'.",
+                candidates_considered=resolved.candidates_considered,
+                runners_up=resolved.runners_up,
+            ),
+            False,
+        )
+    return resolved, True
+
+
+def _interactive_runner_command(
+    runner: str,
+    prompt: str,
+    batch_dir: Path,
+    work_dir: str,
+    *,
+    telemetry_out: dict[str, str] | None = None,
+    ledger_db: str | Path | None = None,
+    attempt_id: str | None = None,
+) -> list[str]:
     stack = model_stack.ModelStack()
     executor = stack.runner_executor(runner)
     if executor is None:
@@ -1554,31 +2302,221 @@ def _interactive_runner_command(runner: str, prompt: str, batch_dir: Path, work_
     cli, meta, rule = executor
     if not meta["enabled"]:
         raise ValueError(f"Executor {cli} disabled in config")
+    if extra_block := model_stack.executor_args_model_override_reason(
+        cli,
+        meta,
+        config=stack._config(),
+        hflow_home=stack._hflow_home_override(),
+    ):
+        raise ValueError(extra_block)
 
     binary = str(meta["bin"] or cli)
     prefix, explicit, model = runner.partition(":")
     slot = model_stack.canonical_slot(prefix)
+    requires_omp_model = _omp_slot_requires_model(cli, rule, slot)
     unified = cli == "cursor-agent" and cursor_agent_is_unified(binary)
-    if not explicit:
-        if rule is not None and (rule != model_stack.DEFAULT_SLOT_RULES.get(slot) or slot == "omp-glm"):
-            model = stack.resolve_slot(slot, unified_cursor=unified if cli == "cursor-agent" else None).model_id
+    has_model_flag = bool(str(meta.get("model_flag") or "").strip())
+    cat_chk = stack.catalog(refresh=False) if not explicit else None
+    if not explicit and (has_model_flag or requires_omp_model):
+        cat_entry = cat_chk.cli_entry(cli) if cat_chk is not None else None
+        if (
+            cat_entry is not None
+            and cat_entry.ok
+            and not cat_entry.snapshot_unconfirmed
+            and not cat_entry.models
+            and not cat_entry.default_model
+        ):
+            raise ValueError(f"No model available in confirmed {cli} catalog for slot '{slot}'")
+    effective_model = ""
+    resolved_family = ""
+    resolved_quota_bucket = ""
+    resolved_policy = ""
+    resolved_native_omp = False
+    if cli != "grok" and not explicit and (has_model_flag or requires_omp_model):
+        pinned = bool(slot_pin_model(stack, slot))
+        has_exec_policy = bool(meta.get("disabled_models") or stack._global_exclude_patterns())
+        governed = rule is not None and (
+            rule != model_stack.DEFAULT_SLOT_RULES.get(slot)
+            or slot == "omp-glm"
+            or pinned
+            or has_exec_policy
+        )
+        if governed or cli == "omp":
+            resolved_slot = stack.resolve_slot(
+                slot,
+                refresh=False,
+                unified_cursor=unified if cli == "cursor-agent" else None,
+                attempt_id=attempt_id,
+            )
+            if resolved_slot.source == "unavailable":
+                warning = str(getattr(resolved_slot, "warning", "") or "").strip()
+                raise ValueError(warning or f"No model available for '{slot}'")
+            if has_model_flag and rule is not None and (eff_canary_rule := model_stack.effective_canary_rule(stack, rule, resolved=resolved_slot)) is not None:
+                backoff_ledger = _open_ledger_for_backoff(ledger_db)
+                resolved_slot, all_backed_off = resolve_canary_backoff_fallback(
+                    stack, slot, cli, eff_canary_rule, resolved_slot, backoff_ledger,
+                )
+                if all_backed_off:
+                    raise ValueError(f"All canary models for slot '{slot}' are currently in backoff")
+            resolved_policy = model_stack.effective_slot_policy(stack, rule, resolved=resolved_slot)
+            resolved_model = str(resolved_slot.model_id or "").strip()
+            effective_model = str(resolved_slot.effective_model or resolved_model).strip()
+            resolved_family = str(resolved_slot.model_family or "").strip()
+            resolved_quota_bucket = str(resolved_slot.quota_bucket or "").strip()
+            resolved_native_omp = cli == "omp" and resolved_slot.source == "native" and bool(effective_model)
+            if not resolved_model and requires_omp_model and not resolved_native_omp:
+                warning = str(getattr(resolved_slot, "warning", "") or "").strip()
+                raise ValueError(warning or f"No model available for OMP slot '{slot}'")
+            if governed or requires_omp_model:
+                model = resolved_model
         elif cli == "cursor-agent":
             model = resolve_cursor_model(slot, unified=unified)
+            if slot in CURSOR_TIER_MODELS:
+                if not model:
+                    raise ValueError(f"No model available for Cursor slot '{slot}'")
+                if reason := runner_model_block_reason(stack, cli, model):
+                    raise ValueError(reason)
         elif cli == "agy":
             model = os.environ.get("HFLOW_AGY_MODEL", "")
     if cli == "grok":
         if not explicit:
-            try:
-                model = stack.resolve_slot(slot).model_id
-            except Exception:
-                model = ""
-            model = model or model_stack.GROK_CLI_FALLBACK_MODEL
-            if rule is not None and rule.slot != "grok" and (reason := _grok_slot_block_reason(stack, slot, cli, rule)):
+            grok_resolved_for_check: str | None = None
+            if has_model_flag:
+                try:
+                    resolved_grok = stack.resolve_slot(slot, attempt_id=attempt_id)
+                    if resolved_grok.source == "unavailable":
+                        warning = str(getattr(resolved_grok, "warning", "") or "").strip()
+                        raise ValueError(warning or f"No model available for '{slot}'")
+                    if rule is not None and (
+                        eff_grok_rule := model_stack.effective_canary_rule(
+                            stack, rule, resolved=resolved_grok, attempt_id=attempt_id,
+                        )
+                    ) is not None:
+                        backoff_ledger = _open_ledger_for_backoff(ledger_db)
+                        resolved_grok, all_backed_off = resolve_canary_backoff_fallback(
+                            stack, slot, cli, eff_grok_rule, resolved_grok, backoff_ledger,
+                        )
+                        if all_backed_off:
+                            raise ValueError(f"All canary models for slot '{slot}' are currently in backoff")
+                    resolved_policy = model_stack.effective_slot_policy(
+                        stack, rule, resolved=resolved_grok, attempt_id=attempt_id,
+                    )
+                    model = resolved_grok.model_id
+                    effective_model = resolved_grok.effective_model or model
+                    resolved_family = resolved_grok.model_family or resolved_family
+                    resolved_quota_bucket = resolved_grok.quota_bucket or resolved_quota_bucket
+                except ValueError:
+                    raise
+                except Exception:
+                    model = ""
+                model = model or model_stack.GROK_CLI_FALLBACK_MODEL
+                grok_resolved_for_check = model
+            else:
+                native_grok, _ = stack.raw_native_default("grok")
+                if not native_grok or stack.is_disallowed_grok_model(native_grok):
+                    raise ValueError(grok_mainline_lock_text(native_grok))
+                grok_resolved_for_check = native_grok
+            if rule is not None and rule.slot != "grok" and (
+                reason := _grok_slot_block_reason(
+                    stack,
+                    slot,
+                    cli,
+                    rule,
+                    resolved_model=grok_resolved_for_check,
+                    attempt_id=attempt_id,
+                )
+            ):
                 raise ValueError(reason)
-        if reason := stack.disabled_model_reason(cli, model):
+    if requires_omp_model:
+        model = model.strip()
+        if not has_model_flag:
+            raise ValueError(f"OMP slot '{slot}' requires a model flag")
+        if not model and not resolved_native_omp:
+            raise ValueError(f"No model available for OMP slot '{slot}'")
+    argv_model = model.strip() if has_model_flag else ""
+    if model.strip():
+        if reason := runner_model_block_reason(stack, cli, model.strip()):
             raise ValueError(reason)
-        if model_stack.is_disallowed_grok_model(model):
-            raise ValueError(_grok_lock_message(model))
+    if not argv_model:
+        # `--model` is omitted (native slot or empty `model_flag`): validate the actual native default.
+        if reason := native_default_block_reason(stack, cli, slot, rule, explicit=explicit):
+            raise ValueError(reason)
+    backoff_model = (
+        effective_slot_model(stack, cli, slot if not has_model_flag else runner, argv_model)
+        or (effective_model.strip() if argv_model else "")
+    )
+    if backoff_model:
+        backoff_ledger = _open_ledger_for_backoff(ledger_db)
+        if backoff_ledger is not None:
+            for mkey in model_backoff_keys(stack, cli, backoff_model):
+                try:
+                    model_health = backoff_ledger.get_runner_health(mkey, host_id="local")
+                except Exception:
+                    model_health = None
+                if is_health_in_active_backoff(model_health):
+                    raise ValueError(f"Model '{mkey}' is currently in backoff")
+    if telemetry_out is not None:
+        canon_cli = executor_manifest.canonical_cli_name(cli)
+        telem_model = backoff_model or (effective_model.strip() if argv_model else "")
+        if not telem_model and not explicit and cat_chk is not None:
+            telem_entry = cat_chk.cli_entry(cli)
+            if telem_entry is None or not telem_entry.snapshot_unconfirmed:
+                telem_model = str(cat_chk.default_model_for(cli) or "").strip()
+        rule_fam = (rule.family or "").strip().lower() if rule is not None else ""
+        if rule_fam == "any":
+            default_fam = "unknown"
+        else:
+            default_fam = str((rule_fam if (argv_model and rule_fam) else meta.get("default_family")) or "unknown")
+        if not argv_model:
+            telem_family = stack.native_model_family(cli, telem_model, default_family=default_fam)
+        else:
+            telem_family = stack.model_effective_family(
+                cli, telem_model, catalog_family=resolved_family, default_family=default_fam,
+            )
+        if telem_family.strip().lower() == "any":
+            telem_family = "unknown"
+        telem_policy = (
+            "explicit"
+            if explicit
+            else (
+                (resolved_policy if (argv_model or resolved_native_omp) else "")
+                or (
+                    model_stack.effective_slot_policy(
+                        stack,
+                        rule,
+                        unified_cursor=unified if cli == "cursor-agent" else None,
+                        attempt_id=attempt_id,
+                    )
+                    if rule is not None
+                    else "native"
+                )
+            )
+        )
+        telem_dialect = ("unified" if unified else "legacy") if canon_cli == "cursor-agent" else (canon_cli or "unknown")
+        telem_bucket = resolved_quota_bucket if (argv_model or resolved_native_omp) else ""
+        if not telem_bucket:
+            try:
+                telem_bucket = str(
+                    stack._quota_bucket(cli, telem_model, slot_rule=rule, executor_meta=meta, catalog=cat_chk) or ""
+                ).strip()
+            except Exception:
+                telem_bucket = ""
+        telemetry_out.update({
+            "cli": canon_cli,
+            "binary": binary,
+            "model_id": telem_model,
+            "model_family": telem_family or "unknown",
+            "policy": telem_policy,
+            "dialect": telem_dialect,
+            "quota_bucket": telem_bucket,
+        })
+    model_flag = meta["model_flag"]
+    if requires_omp_model:
+        model = model.strip()
+        if not isinstance(model_flag, str) or not model_flag.strip():
+            raise ValueError(f"OMP slot '{slot}' requires a model flag")
+        if not model and not resolved_native_omp:
+            raise ValueError(f"No model available for OMP slot '{slot}'")
     add_dir = ["--add-dir", str(batch_dir)] if meta["supports_add_dir"] else []
     prompt_args = [prompt]
     if cli == "cursor-agent":
@@ -1609,17 +2547,22 @@ def _interactive_runner_command(runner: str, prompt: str, batch_dir: Path, work_
         prompt_args = ["--", prompt]
     elif cli == "grok":
         options = ["--always-approve", "--permission-mode", "bypassPermissions", "--sandbox", "off", "--no-plan", *add_dir]
-        if not any(
-            a in ("--reasoning-effort", "--effort") or str(a).startswith(("--reasoning-effort=", "--effort="))
-            for a in meta["extra_args"]
-        ):
-            options.extend(["--reasoning-effort", model_stack.GROK_CLI_DEFAULT_EFFORT])
     else:
         options = add_dir
 
-    model_flag = meta["model_flag"]
+    config = stack._config()
+    rejected = executor_manifest.get_runtime_reject_flags(cli, config=config)
+    options = drop_runtime_reject_flags(options, rejected)
+    extra_args = drop_runtime_reject_flags(list(meta["extra_args"]), rejected)
+    effort_args = manifest_effort_args(
+        cli, model, [*options, *extra_args], custom_models=meta.get("custom_models"), config=config,
+    )
+    if extra_block := model_stack.extra_args_model_override_reason(
+        cli, [*effort_args, *extra_args], model_flag=str(meta.get("model_flag") or ""),
+    ):
+        raise ValueError(extra_block)
     model_args = [model_flag, model] if model_flag and model else []
-    return [binary, *options, *meta["extra_args"], *model_args, *prompt_args]
+    return [binary, *options, *effort_args, *extra_args, *model_args, *prompt_args]
 
 
 def launch_hc_worker(
@@ -1658,13 +2601,39 @@ def launch_hc_worker(
         + build_sync_footer(ready_file, isolation=isolation, owned_paths=owned_paths)
     )
 
+    launch_telemetry: dict[str, str] = {}
     if runner == "mock":
         mock_py = batch_dir / "_mock_worker.py"
         if not mock_py.exists():
             mock_py.write_text(MOCK_WORKER_SOURCE, encoding="utf-8")
         runner_cmd = [sys.executable, "-u", str(mock_py), job_info["prompt_file"], str(ready_file)]
     else:
-        runner_cmd = _interactive_runner_command(runner, combined_prompt, batch_dir, wt_dir)
+        launch_ledger_db = (extra_env or {}).get("HFLOW_LEDGER_DB") or None
+        launch_attempt_id_arg = (
+            str((extra_env or {}).get("HFLOW_ATTEMPT_ID") or "").strip()
+            or f"v1:{batch_id}:{name}:{ready_file.name}"
+        )
+        runner_cmd = _interactive_runner_command(
+            runner, combined_prompt, batch_dir, wt_dir,
+            telemetry_out=launch_telemetry, ledger_db=launch_ledger_db, attempt_id=launch_attempt_id_arg,
+        )
+        launch_fam = str(launch_telemetry.get("model_family") or "").strip().lower()
+        if launch_fam == "any":
+            launch_fam = "unknown"
+        if launch_fam:
+            env_prefix = [
+                *(arg for arg in env_prefix if not arg.startswith("HFLOW_MODEL_FAMILY=")),
+                f"HFLOW_MODEL_FAMILY={launch_fam}",
+            ]
+            launch_attempt_id = str((extra_env or {}).get("HFLOW_ATTEMPT_ID") or "").strip()
+            if launch_attempt_id and launch_ledger_db:
+                from hflow.ledger import Ledger, LedgerError
+
+                try:
+                    Ledger(Path(launch_ledger_db)).update_attempt(launch_attempt_id, model_family=launch_fam)
+                except LedgerError as exc:
+                    if "unknown attempt" not in str(exc).lower():
+                        raise
 
     cmd = [
         hc_bin(), "run", "--bg", "--no-notify", "--name", hc_name, "--cwd", wt_dir,
@@ -1693,11 +2662,14 @@ def launch_hc_worker(
             argv_prompt_passed=(runner != "mock"),
         )
 
-    return {
+    result_meta = {
         "tid": tid,
         "hc_name": hc_name,
         "pre_turn": initial_pre_turn,
     }
+    if launch_telemetry:
+        result_meta["telemetry_meta"] = launch_telemetry
+    return result_meta
 
 
 def close_terminal_by_id(
@@ -2139,6 +3111,53 @@ def check_settled(w: dict, batch_dir: Path) -> tuple[str | None, dict | None]:
     return None, info
 
 
+def _screen_observe_context(w: dict) -> dict[str, str]:
+    """Identity already on the worker record. No extra I/O and no trust/nudge."""
+    task = w.get("task")
+    identity = w.get("identity")
+    runner = str(w.get("runner") or getattr(task, "runner", "") or "")
+    cli = runner.split(":", 1)[0] if runner else ""
+    requested = str(w.get("requested_model") or "")
+    if not requested and ":" in runner:
+        requested = runner.split(":", 1)[1].strip()
+    attempt_id = str(
+        w.get("attempt_id")
+        or getattr(identity, "attempt_id", "")
+        or getattr(task, "attempt_id", "")
+        or ""
+    )
+    run_id = str(
+        w.get("run_id")
+        or getattr(identity, "run_id", "")
+        or getattr(task, "run_id", "")
+        or ""
+    )
+    slot = str(w.get("name") or getattr(task, "name", "") or "")
+    scope_id = str(w.get("scope_id") or getattr(task, "task_id", "") or "")
+    return {
+        "cli": cli,
+        "slot": slot,
+        "attempt_id": attempt_id,
+        "run_id": run_id,
+        "requested_model": requested,
+        "scope_id": scope_id,
+    }
+
+
+def _observe_screen_tail(w: dict, text: str) -> None:
+    """Side-channel one already-captured screen tail. Swallows every observer error."""
+    if not isinstance(text, str) or not text:
+        return
+    try:
+        from hflow import adapt_observer
+
+        adapt_observer.get_global_observer().observe_text_chunk(
+            text, source="screen", **_screen_observe_context(w),
+        )
+    except Exception:
+        return
+
+
 def wait_single_worker(
     w: dict,
     batch_dir: Path,
@@ -2217,13 +3236,21 @@ def wait_single_worker(
                     settled_screen = hc_read(tid, lines=40)
                 except Exception:
                     settled_screen = ""
+                _observe_screen_tail(w, settled_screen)
                 if settled_screen:
                     if outcome == "ERROR":
                         settled_quota = detect_quota_exhausted_screen(settled_screen)
                     else:
-                        from hflow import resources
+                        try:
+                            from hflow.executor import HerdrFleetWorkerExecutor
 
-                        settled_quota = resources.detect_quota_exhausted(settled_screen, tail_lines=30)
+                            settled_quota = HerdrFleetWorkerExecutor._detect_audit_quota(
+                                settled_screen, "", tail_lines=30, allow_top_clipped_fence=True,
+                            )
+                        except Exception:
+                            from hflow import resources
+
+                            settled_quota = resources.detect_quota_exhausted(settled_screen, tail_lines=30)
                     if settled_quota:
                         redacted = _redact_v1_quota_text(settled_quota)
                         ts_label = time.strftime("%H:%M:%S")
@@ -2238,6 +3265,7 @@ def wait_single_worker(
                             redacted,
                             source="quota_exhausted",
                             failure_domain="quota_exhausted",
+                            telemetry_meta=w.get("telemetry_meta") if isinstance(w.get("telemetry_meta"), dict) else None,
                         )
                         info_out = dict(info) if isinstance(info, dict) else {}
                         info_out["quota_error"] = redacted
@@ -2302,6 +3330,7 @@ def wait_single_worker(
                 last_quota_poll = now
                 if cached_screen is None:
                     cached_screen = hc_read(tid, lines=40)
+                    _observe_screen_tail(w, cached_screen)
                 quota_err = detect_quota_exhausted_screen(cached_screen)
                 if quota_err:
                     quota_hits += 1
@@ -2321,6 +3350,7 @@ def wait_single_worker(
                             redacted,
                             source="quota_exhausted",
                             failure_domain="quota_exhausted",
+                            telemetry_meta=w.get("telemetry_meta") if isinstance(w.get("telemetry_meta"), dict) else None,
                         )
                         info_out = dict(info) if isinstance(info, dict) else {}
                         info_out["quota_error"] = redacted
@@ -2340,6 +3370,7 @@ def wait_single_worker(
                 last_fatal_poll = now
                 if cached_screen is None:
                     cached_screen = hc_read(tid, lines=40)
+                    _observe_screen_tail(w, cached_screen)
                 fatal_err = detect_fatal_startup_error(cached_screen)
                 if fatal_err:
                     fatal_hits += 1
@@ -2354,14 +3385,23 @@ def wait_single_worker(
                             file=sys.stderr,
                             flush=True,
                         )
-                        _record_v1_incident(runner, fatal_err, source="failed_startup")
+                        _record_v1_incident(
+                            runner,
+                            fatal_err,
+                            source="failed_startup",
+                            telemetry_meta=w.get("telemetry_meta") if isinstance(w.get("telemetry_meta"), dict) else None,
+                        )
                         return "FAILED_STARTUP", info
                 else:
                     fatal_hits = 0
 
             if needs_screen_guard and (now - last_screen_poll) >= screen_poll_interval:
                 last_screen_poll = now
-                screen = cached_screen if cached_screen is not None else hc_read(tid, lines=40)
+                if cached_screen is not None:
+                    screen = cached_screen
+                else:
+                    screen = hc_read(tid, lines=40)
+                    _observe_screen_tail(w, screen)
                 act, det = infer_screen_activity(runner, screen)
                 if status_state == "done" and act != "error_prompt":
                     act, det = "idle_prompt", f"hc:{status_state}/turn={cur_turn}"
@@ -2399,7 +3439,12 @@ def wait_single_worker(
                         ):
                             if ready_file.is_file():
                                 return "READY", info
-                            _record_v1_incident(runner, screen or "ERROR", source="error_prompt")
+                            _record_v1_incident(
+                                runner,
+                                screen or "ERROR",
+                                source="error_prompt",
+                                telemetry_meta=w.get("telemetry_meta") if isinstance(w.get("telemetry_meta"), dict) else None,
+                            )
                             return "ERROR", info
 
                         if (
@@ -2457,6 +3502,7 @@ def wait_single_worker(
                                     screen or "IDLE_NO_READY",
                                     source="idle_no_ready",
                                     failure_domain="compaction_stall",
+                                    telemetry_meta=w.get("telemetry_meta") if isinstance(w.get("telemetry_meta"), dict) else None,
                                 )
                                 return "IDLE_NO_READY", info
                 else:
@@ -2627,6 +3673,7 @@ def select_v1_failover_runner(
     *,
     tried_runners=(),
     tried_buckets=(),
+    failed_bucket: str | None = None,
     available_check=None,
     health_check=None,
 ) -> str | None:
@@ -2694,6 +3741,7 @@ def select_v1_failover_runner(
         candidates,
         tried_runners=tried_runners,
         tried_buckets=tried_buckets,
+        failed_bucket=failed_bucket,
     )
     return ranked[0] if ranked else None
 
@@ -2713,7 +3761,12 @@ def _load_worker_prompt_text(w: dict, batch_dir: Path) -> str:
     return ""
 
 
-def _record_quota_runtime_failure(runner: str, text: str) -> None:
+def _record_quota_runtime_failure(
+    runner: str,
+    text: str,
+    *,
+    telemetry_meta: dict[str, str] | None = None,
+) -> None:
     """Best-effort ResourceManager backoff for a quota-exhausted v1 runner."""
     try:
         from hflow import resources
@@ -2721,7 +3774,15 @@ def _record_quota_runtime_failure(runner: str, text: str) -> None:
         ledger = _v1_existing_ledger()
         if ledger is None:
             return
-        resources.ResourceManager(ledger).record_runtime_failure(runner, text or "quota_exhausted")
+        kwargs: dict[str, Any] = {}
+        if isinstance(telemetry_meta, dict) and telemetry_meta.get("cli"):
+            kwargs["binary"] = str(telemetry_meta.get("binary") or telemetry_meta.get("cli") or "")
+            kwargs["model_id"] = str(telemetry_meta.get("model_id") or "")
+            if telemetry_meta.get("policy"):
+                kwargs["policy"] = str(telemetry_meta.get("policy") or "")
+        resources.ResourceManager(ledger).record_runtime_failure(
+            runner, text or "quota_exhausted", **kwargs,
+        )
     except Exception:
         pass
 
@@ -2751,13 +3812,16 @@ def _failover_quota_exhausted_worker(
     quota_err = ""
     if isinstance(info, dict):
         quota_err = str(info.get("quota_error") or "")
-    _record_quota_runtime_failure(old_runner, quota_err or "quota_exhausted")
+    old_meta = w.get("telemetry_meta") if isinstance(w.get("telemetry_meta"), dict) else None
+    _record_quota_runtime_failure(old_runner, quota_err or "quota_exhausted", telemetry_meta=old_meta)
     if old_runner and old_runner not in tried_runners:
         tried_runners.append(old_runner)
-    try:
-        bucket = resources.runner_quota_bucket(old_runner)
-    except Exception:
-        bucket = ""
+    bucket = str((old_meta or {}).get("quota_bucket") or "").strip()
+    if not bucket:
+        try:
+            bucket = resources.runner_quota_bucket(old_runner)
+        except Exception:
+            bucket = ""
     if bucket and bucket not in tried_buckets:
         tried_buckets.append(bucket)
     w["tried_runners"] = list(dict.fromkeys(tried_runners))
@@ -2767,6 +3831,7 @@ def _failover_quota_exhausted_worker(
         old_runner,
         tried_runners=tuple(tried_runners),
         tried_buckets=tuple(tried_buckets),
+        failed_bucket=bucket,
     )
     ts_label = time.strftime("%H:%M:%S")
     if not new_runner or new_runner == old_runner:
@@ -2825,12 +3890,14 @@ def _failover_quota_exhausted_worker(
         )
         return None
 
+    old_telemetry_meta = w.get("telemetry_meta") if isinstance(w.get("telemetry_meta"), dict) else None
     w["runner"] = new_runner
     w["tid"] = meta["tid"]
     w["hc_name"] = meta["hc_name"]
     w["prompt_file"] = str(handoff_path)
     w["round"] = next_round
     w["pre_turn"] = meta["pre_turn"]
+    w["telemetry_meta"] = meta.get("telemetry_meta")
     w["pane_id"] = None
     w["tab_id"] = None
     if new_runner not in tried_runners:
@@ -2846,6 +3913,8 @@ def _failover_quota_exhausted_worker(
         ok=False,
         outcome="QUOTA_EXHAUSTED",
         duration_secs=duration_secs,
+        scope_id=batch_id,
+        telemetry_meta=old_telemetry_meta,
     )
     print(
         f"[hflow] [{ts_label}] 额度耗尽自动补位: worker '{wname}' ({old_runner}) -> ({new_runner})",
@@ -3042,6 +4111,8 @@ def wait_batch(
                     ok=outcome in ("READY", "OK"),
                     outcome=outcome,
                     duration_secs=max(0.0, now - start_ts),
+                    scope_id=batch_id,
+                    telemetry_meta=w.get("telemetry_meta") if isinstance(w.get("telemetry_meta"), dict) else None,
                 )
 
             if wait_any and outcomes:
@@ -3136,9 +4207,9 @@ def _probe_cli_flags(binary: str, req_flags: tuple[str, ...]) -> tuple[str, bool
 
 
 def cmd_doctor(args) -> int:
-    from . import selftest
-    from .contracts import default_ledger_path
-    from .ledger import Ledger
+    from hflow import selftest
+    from hflow.contracts import default_ledger_path
+    from hflow.ledger import Ledger
 
     ledger = Ledger() if default_ledger_path().is_file() else None
     checks = selftest.run_l2_probes(ledger=ledger, record_incidents=ledger is not None)
@@ -3450,6 +4521,7 @@ def cmd_spawn(args) -> int:
                 "worktree": j["worktree"],
                 "round": 1,
                 "pre_turn": meta["pre_turn"],
+                "telemetry_meta": meta.get("telemetry_meta"),
                 "pane_id": None,
                 "tab_id": None,
             }
@@ -3646,6 +4718,7 @@ def cmd_retry(args) -> int:
         w["prompt_file"] = pfile_str
         w["round"] = lj["next_round"]
         w["pre_turn"] = meta["pre_turn"]
+        w["telemetry_meta"] = meta.get("telemetry_meta")
         w["pane_id"] = None
         w["tab_id"] = None
         retried_workers.append(w)

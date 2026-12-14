@@ -5,6 +5,7 @@ import errno
 import json
 import os
 from pathlib import Path
+import sqlite3
 import subprocess
 import sys
 from tempfile import TemporaryDirectory
@@ -196,7 +197,8 @@ ledger.reserve_quota('shared-bucket', worker, max_concurrent=2)
         env = dict(os.environ, PYTHONPATH=str(Path(__file__).resolve().parents[1] / "src"),
                    PYTHONDONTWRITEBYTECODE="1")
         processes = [subprocess.Popen([sys.executable, "-c", script, str(db_path), str(worker)], env=env,
-                                      stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+                                      stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                                      text=True)
                      for worker in range(4)]
         try:
             results = [process.communicate(timeout=20) for process in processes]
@@ -526,6 +528,110 @@ ledger.reserve_quota('shared-bucket', worker, max_concurrent=2)
         self.assertIsNone(self.ledger.get_runner_health("codex", "missing"))
         self.assertEqual(self.ledger.list_runner_health(), [degraded, remote])
         self.assertEqual(self.ledger.list_runner_health("remote"), [remote])
+
+    def test_runner_telemetry_migrates_legacy_database_and_preserves_rows(self):
+        legacy_path = self.root / "legacy.sqlite3"
+        with closing(sqlite3.connect(legacy_path)) as db, db:
+            db.execute(
+                """CREATE TABLE runner_telemetry (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    runner_id TEXT NOT NULL,
+                    cli TEXT NOT NULL DEFAULT '',
+                    model_id TEXT NOT NULL DEFAULT '',
+                    model_family TEXT NOT NULL DEFAULT 'unknown',
+                    formation TEXT NOT NULL DEFAULT '',
+                    role TEXT NOT NULL DEFAULT 'worker',
+                    host_id TEXT NOT NULL DEFAULT 'local',
+                    ok INTEGER NOT NULL,
+                    verify_passed INTEGER,
+                    failure_domain TEXT NOT NULL DEFAULT '',
+                    duration_secs REAL NOT NULL DEFAULT 0.0,
+                    recorded_at REAL NOT NULL
+                )"""
+            )
+            db.execute(
+                """INSERT INTO runner_telemetry (id, runner_id, ok, recorded_at)
+                   VALUES (47, 'legacy-slot', 1, 1000)"""
+            )
+
+        migrated = Ledger(legacy_path, self.runs_root)
+        fields = "SELECT id, runner_id, ok, policy, dialect, scope_id FROM runner_telemetry ORDER BY id"
+        legacy_row = (47, "legacy-slot", 1, "", "", "")
+        with closing(sqlite3.connect(legacy_path)) as db:
+            self.assertEqual(db.execute(fields).fetchall(), [legacy_row])
+
+        row_id = migrated.record_runner_telemetry(
+            runner_id="codex-vision", ok=False, policy="vision", dialect="codex",
+            scope_id="scope-a", recorded_at=1001,
+        )
+        self.assertGreater(row_id, legacy_row[0])
+        reopened = Ledger(legacy_path, self.runs_root)
+        with closing(sqlite3.connect(reopened.db_path)) as db:
+            self.assertEqual(db.execute(fields).fetchall(), [
+                legacy_row, (row_id, "codex-vision", 0, "vision", "codex", "scope-a"),
+            ])
+
+    def test_record_runner_telemetry_stores_optional_slot_metadata(self):
+        default_id = self.ledger.record_runner_telemetry(runner_id="codex", ok=True)
+        scoped_id = self.ledger.record_runner_telemetry(
+            runner_id="codex", ok=True, policy="balanced", dialect="codex", scope_id="scope-b",
+        )
+
+        with closing(sqlite3.connect(self.db_path)) as db:
+            rows = db.execute(
+                "SELECT id, policy, dialect, scope_id FROM runner_telemetry ORDER BY id"
+            ).fetchall()
+        self.assertEqual(rows, [(default_id, "", "", ""), (scoped_id, "balanced", "codex", "scope-b")])
+
+    def test_record_runner_telemetry_canonicalizes_cli_for_model_aggregation(self):
+        model = "openrouter/openai/gpt-5"
+        for cli in ("omp", "/opt/bin/omp", "omp-wrapper", "/opt/bin/omp-wrapper", ""):
+            self.ledger.record_runner_telemetry(
+                runner_id="omp-slot", cli=cli, model_id=model, ok=True, recorded_at=1000,
+            )
+
+        with closing(sqlite3.connect(self.db_path)) as db:
+            rows = db.execute("SELECT cli FROM runner_telemetry ORDER BY id").fetchall()
+        self.assertEqual(rows, [("omp",)] * 4 + [("",)])
+
+        grouped = self.ledger.summarize_runner_telemetry(group_by="model", now=1000)
+        self.assertEqual({key: stats.total for key, stats in grouped.items()}, {
+            f"omp:{model}": 4,
+            model: 1,
+        })
+
+    def test_summarize_runner_telemetry_groups_by_slot_cli_and_model(self):
+        model = "openrouter/openai/gpt-5"
+        other_model = "huggingface/openai/gpt-5"
+        for slot, cli, model_id, ok in (
+            ("codex", "codex", model, True),
+            ("codex", "codex", model, True),
+            ("codex-vision", "codex", model, False),
+            ("codex", "omp", model, False),
+            ("codex", "codex", other_model, True),
+            ("codex", "", model, False),
+            ("codex", "codex", "", False),
+            ("codex", "codex", "   ", False),
+        ):
+            self.ledger.record_runner_telemetry(
+                runner_id=slot, cli=cli, model_id=model_id, ok=ok, recorded_at=1000,
+            )
+
+        grouped = self.ledger.summarize_runner_telemetry(group_by="slot_model", now=1000)
+        self.assertEqual(grouped, self.ledger.summarize_runner_telemetry(group_by="slot-model", now=1000))
+        self.assertEqual({key: (stats.total, stats.ok_count) for key, stats in grouped.items()}, {
+            f"codex|codex:{model}": (2, 2),
+            f"codex-vision|codex:{model}": (1, 0),
+            f"codex|omp:{model}": (1, 0),
+            f"codex|codex:{other_model}": (1, 1),
+            f"codex|:{model}": (1, 0),
+        })
+        self.assertGreater(
+            grouped[f"codex|codex:{model}"].reliability, grouped[f"codex-vision|codex:{model}"].reliability,
+        )
+
+        model_stats = self.ledger.summarize_runner_telemetry(group_by="model", now=1000)[f"codex:{model}"]
+        self.assertEqual((model_stats.total, model_stats.ok_count), (3, 2))
 
     def test_quota_limit_idempotency_and_release(self):
         ledger = self.ledger

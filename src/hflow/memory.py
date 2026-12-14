@@ -346,6 +346,30 @@ def _string_list(value: Any) -> list[str]:
     return [item for item in value if isinstance(item, str)] if isinstance(value, list) else []
 
 
+def _defect_list(value: Any) -> list[str]:
+    if not isinstance(value, list):
+        return []
+    out: list[str] = []
+    for item in value:
+        if isinstance(item, str):
+            if item.strip():
+                out.append(item)
+        elif isinstance(item, dict):
+            sev = str(item.get("severity") or item.get("level") or "").strip()
+            loc = str(item.get("location") or item.get("file") or item.get("path") or "").strip()
+            msg = str(
+                item.get("message")
+                or item.get("summary")
+                or item.get("description")
+                or item.get("detail")
+                or item.get("title")
+                or ""
+            ).strip()
+            parts = [p for p in (f"[{sev}]" if sev else "", loc, msg) if p]
+            out.append(" ".join(parts) if parts else json.dumps(item, ensure_ascii=False, sort_keys=True))
+    return out
+
+
 def parse_strict_verdict_json(
     raw_text: str,
     *,
@@ -394,7 +418,7 @@ def parse_strict_verdict_json(
     return AuditVerdict(
         passed=passed, decision=decision,
         summary=summary if isinstance(summary, str) and summary else f"Audit decision: {decision}",
-        defects=_string_list(data.get("defects")),
+        defects=_defect_list(data.get("defects")),
         evidence_refs=_string_list(data.get("evidence_refs")),
         findings=[item for item in findings if isinstance(item, dict)] if isinstance(findings, list) else [],
         error_fingerprint=error_fingerprint if isinstance(error_fingerprint, str) else "",

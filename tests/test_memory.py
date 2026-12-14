@@ -256,6 +256,10 @@ class VerdictTests(unittest.TestCase):
         self.assertEqual(self.parse(raw, verify_passed=False).decision, "fail")
         self.assertIs(self.parse(raw, verify_passed="false").passed, False)
         self.assertEqual(self.parse('{"passed":false,"decision":false,"defects":["bug"]}').defects, ["bug"])
+        self.assertEqual(
+            self.parse('{"passed":false,"decision":false,"defects":[{"severity":"P1","file":"a.py:10","summary":"broken"}]}').defects,
+            ["[P1] a.py:10 broken"],
+        )
         self.assertEqual(self.parse('{"passed":true,"decision":true}').decision, "pass")
 
     def test_invalid_json_and_verdict_types_are_inconclusive(self):

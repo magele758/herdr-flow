@@ -8,6 +8,7 @@ import json
 import os
 from pathlib import Path, PurePosixPath
 import posixpath
+import re
 import sqlite3
 import tempfile
 import time
@@ -34,6 +35,7 @@ from .contracts import (
     sha256_bytes,
     utc_now_iso,
 )
+from .executor_manifest import BUILTIN_EXECUTOR_MANIFESTS, canonical_cli_name
 
 
 _SCHEMA = """
@@ -64,7 +66,8 @@ CREATE TABLE IF NOT EXISTS attempts (
     runner TEXT NOT NULL, role TEXT NOT NULL, host TEXT NOT NULL, work_dir TEXT NOT NULL,
     branch TEXT NOT NULL, terminal_id TEXT NOT NULL, status TEXT NOT NULL,
     subject_sha TEXT NOT NULL DEFAULT '', error TEXT NOT NULL DEFAULT '',
-    created_at TEXT NOT NULL, updated_at TEXT NOT NULL
+    created_at TEXT NOT NULL, updated_at TEXT NOT NULL,
+    model_family TEXT NOT NULL DEFAULT ''
 );
 CREATE INDEX IF NOT EXISTS attempts_by_run ON attempts(run_id, task_id);
 CREATE TABLE IF NOT EXISTS write_claims (
@@ -125,6 +128,9 @@ CREATE TABLE IF NOT EXISTS runner_telemetry (
     formation TEXT NOT NULL DEFAULT '',
     role TEXT NOT NULL DEFAULT 'worker',
     host_id TEXT NOT NULL DEFAULT 'local',
+    policy TEXT NOT NULL DEFAULT '',
+    dialect TEXT NOT NULL DEFAULT '',
+    scope_id TEXT NOT NULL DEFAULT '',
     ok INTEGER NOT NULL,
     verify_passed INTEGER,
     failure_domain TEXT NOT NULL DEFAULT '',
@@ -137,6 +143,7 @@ CREATE TABLE IF NOT EXISTS incidents (
     incident_id TEXT PRIMARY KEY,
     fingerprint TEXT NOT NULL,
     category TEXT NOT NULL,
+    failure_domain TEXT NOT NULL DEFAULT '',
     runner_id TEXT NOT NULL DEFAULT '',
     binary TEXT NOT NULL DEFAULT '',
     model_id TEXT NOT NULL DEFAULT '',
@@ -151,7 +158,7 @@ CREATE TABLE IF NOT EXISTS incidents (
     status TEXT NOT NULL DEFAULT 'open',
     resolution_hint TEXT NOT NULL DEFAULT ''
 );
-CREATE UNIQUE INDEX IF NOT EXISTS incidents_by_fp_runner ON incidents(fingerprint, runner_id, host_id);
+CREATE UNIQUE INDEX IF NOT EXISTS incidents_by_fp_runner_model ON incidents(fingerprint, runner_id, host_id, model_id);
 CREATE INDEX IF NOT EXISTS incidents_by_status ON incidents(status, last_seen_at);
 CREATE TABLE IF NOT EXISTS deliveries (
     delivery_id TEXT PRIMARY KEY,
@@ -168,6 +175,70 @@ CREATE TABLE IF NOT EXISTS deliveries (
 CREATE INDEX IF NOT EXISTS deliveries_by_run ON deliveries(run_id, updated_at DESC);
 COMMIT;
 """
+
+_RUNNER_TELEMETRY_EXTRA_COLUMNS: tuple[str, ...] = ("policy", "dialect", "scope_id")
+_ATTEMPT_EXTRA_COLUMNS: tuple[str, ...] = ("model_family",)
+_INCIDENTS_EXTRA_COLUMNS: tuple[str, ...] = ("failure_domain",)
+
+
+def _ensure_runner_telemetry_columns(db: sqlite3.Connection) -> None:
+    """Add slot-accounting columns on databases created before they existed."""
+    rows = db.execute("PRAGMA table_info(runner_telemetry)").fetchall()
+    if not rows:
+        return
+    present = {str(row[1]) for row in rows}
+    for name in _RUNNER_TELEMETRY_EXTRA_COLUMNS:
+        if name in present:
+            continue
+        try:
+            db.execute(f"ALTER TABLE runner_telemetry ADD COLUMN {name} TEXT DEFAULT ''")
+        except sqlite3.OperationalError as exc:
+            if "duplicate column" not in str(exc).lower():
+                raise
+
+
+def _ensure_attempt_columns(db: sqlite3.Connection) -> None:
+    """Add attempt launch-metadata columns on databases created before they existed."""
+    rows = db.execute("PRAGMA table_info(attempts)").fetchall()
+    if not rows:
+        return
+    present = {str(row[1]) for row in rows}
+    for name in _ATTEMPT_EXTRA_COLUMNS:
+        if name in present:
+            continue
+        try:
+            db.execute(f"ALTER TABLE attempts ADD COLUMN {name} TEXT NOT NULL DEFAULT ''")
+        except sqlite3.OperationalError as exc:
+            if "duplicate column" not in str(exc).lower():
+                raise
+
+
+def _ensure_incidents_columns(db: sqlite3.Connection) -> None:
+    """Add structured failure_domain column on incident databases created before it existed."""
+    rows = db.execute("PRAGMA table_info(incidents)").fetchall()
+    if not rows:
+        return
+    present = {str(row[1]) for row in rows}
+    for name in _INCIDENTS_EXTRA_COLUMNS:
+        if name in present:
+            continue
+        try:
+            db.execute(f"ALTER TABLE incidents ADD COLUMN {name} TEXT NOT NULL DEFAULT ''")
+        except sqlite3.OperationalError as exc:
+            if "duplicate column" not in str(exc).lower():
+                raise
+
+
+def _ensure_incidents_index(db: sqlite3.Connection) -> None:
+    """Upgrade legacy incidents unique index to include model_id so canary and stable stay separate."""
+    try:
+        db.execute("DROP INDEX IF EXISTS incidents_by_fp_runner")
+        db.execute(
+            "CREATE UNIQUE INDEX IF NOT EXISTS incidents_by_fp_runner_model "
+            "ON incidents(fingerprint, runner_id, host_id, model_id)"
+        )
+    except sqlite3.OperationalError:
+        pass
 
 
 class LedgerError(RuntimeError):
@@ -220,9 +291,18 @@ def _claim_paths_overlap(left: list[str], right: list[str]) -> bool:
 class Ledger:
     """Single-file SQLite (WAL) authoritative store with atomic file artifacts under run_dir."""
 
-    def __init__(self, db_path: Path | None = None, runs_root: Path | None = None):
+    def __init__(
+        self,
+        db_path: Path | None = None,
+        runs_root: Path | None = None,
+        *,
+        read_only: bool = False,
+    ):
+        self._read_only = bool(read_only)
         self.db_path = Path(db_path) if db_path else default_ledger_path()
         self.runs_root = Path(runs_root) if runs_root else (self.db_path.parent / "runs")
+        if self._read_only:
+            return
         self.db_path.parent.mkdir(parents=True, exist_ok=True)
         self.runs_root.mkdir(parents=True, exist_ok=True)
         with closing(self._connect()) as db:
@@ -239,8 +319,23 @@ class Ledger:
             if mode != "wal":
                 raise LedgerError(f"Database could not enter WAL mode: {self.db_path}")
             db.executescript(_SCHEMA)
+            _ensure_runner_telemetry_columns(db)
+            _ensure_attempt_columns(db)
+            _ensure_incidents_columns(db)
+            _ensure_incidents_index(db)
 
     def _connect(self) -> sqlite3.Connection:
+        if self._read_only:
+            uri = f"{self.db_path.resolve().as_uri()}?mode=ro"
+            db = sqlite3.connect(uri, uri=True, timeout=10, isolation_level=None)
+            try:
+                db.row_factory = sqlite3.Row
+                db.execute("PRAGMA busy_timeout=10000")
+                db.execute("PRAGMA query_only=ON")
+            except BaseException:
+                db.close()
+                raise
+            return db
         db = sqlite3.connect(self.db_path, timeout=10, isolation_level=None)
         try:
             db.row_factory = sqlite3.Row
@@ -254,6 +349,8 @@ class Ledger:
 
     @contextmanager
     def _write(self) -> Iterator[sqlite3.Connection]:
+        if self._read_only:
+            raise LedgerError("Ledger opened in read-only mode")
         with closing(self._connect()) as db, db:
             db.execute("BEGIN IMMEDIATE")
             yield db
@@ -420,6 +517,24 @@ class Ledger:
         rows = self._all(sql + " ORDER BY seq LIMIT ?", (*params, limit))
         return [EventEnvelope(**json.loads(row["envelope"])) for row in rows]
 
+    def latest_attempt_spawn_meta(self, run_id: str, attempt_id: str) -> dict[str, Any]:
+        """Return payload of the latest ``worker_spawned`` event for ``attempt_id`` without a 500-row cap."""
+        if not run_id or not attempt_id:
+            return {}
+        rows = self._all(
+            "SELECT envelope FROM events WHERE run_id = ? AND type = 'worker_spawned' ORDER BY seq DESC",
+            (run_id,),
+        )
+        for row in rows:
+            try:
+                env = json.loads(row["envelope"])
+            except Exception:
+                continue
+            if str(env.get("attempt_id") or "") == attempt_id:
+                payload = env.get("payload")
+                return dict(payload) if isinstance(payload, dict) else {}
+        return {}
+
     @staticmethod
     def _latest_seq(db: sqlite3.Connection, run_id: str) -> int:
         return db.execute("SELECT coalesce(max(seq), 0) FROM events WHERE run_id = ?", (run_id,)).fetchone()[0]
@@ -532,9 +647,12 @@ class Ledger:
                 return dict(row)
             now = utc_now_iso()
             record = dict(attempt_id=attempt_id, **identity, terminal_id=terminal_id, status=status,
-                          subject_sha="", error="", created_at=now, updated_at=now)
-            db.execute("""INSERT INTO attempts VALUES (:attempt_id, :run_id, :task_id, :runner, :role, :host,
-                          :work_dir, :branch, :terminal_id, :status, :subject_sha, :error, :created_at, :updated_at)""",
+                          subject_sha="", error="", created_at=now, updated_at=now, model_family="")
+            db.execute("""INSERT INTO attempts
+                          (attempt_id, run_id, task_id, runner, role, host, work_dir, branch,
+                           terminal_id, status, subject_sha, error, created_at, updated_at, model_family)
+                          VALUES (:attempt_id, :run_id, :task_id, :runner, :role, :host, :work_dir, :branch,
+                                  :terminal_id, :status, :subject_sha, :error, :created_at, :updated_at, :model_family)""",
                        record)
             return record
 
@@ -546,12 +664,14 @@ class Ledger:
         terminal_id: str | None = None,
         subject_sha: str | None = None,
         error: str | None = None,
+        model_family: str | None = None,
     ) -> None:
         with self._write() as db:
             changed = db.execute("""UPDATE attempts SET status = coalesce(?, status),
                                     terminal_id = coalesce(?, terminal_id), subject_sha = coalesce(?, subject_sha),
-                                    error = coalesce(?, error), updated_at = ? WHERE attempt_id = ?""",
-                                 (status, terminal_id, subject_sha, error, utc_now_iso(), attempt_id))
+                                    error = coalesce(?, error), model_family = coalesce(?, model_family),
+                                    updated_at = ? WHERE attempt_id = ?""",
+                                 (status, terminal_id, subject_sha, error, model_family, utc_now_iso(), attempt_id))
             if not changed.rowcount:
                 raise LedgerError(f"Unknown attempt: {attempt_id}")
 
@@ -787,8 +907,62 @@ class Ledger:
                        (health.runner_id, health.host_id, _json(health.to_dict())))
 
     def get_runner_health(self, runner_id: str, host_id: str = "local") -> RunnerHealth | None:
-        row = self._one("SELECT data FROM runner_health WHERE runner_id = ? AND host_id = ?", (runner_id, host_id))
-        return RunnerHealth(**json.loads(row["data"])) if row is not None else None
+        if ":" not in runner_id:
+            row = self._one("SELECT data FROM runner_health WHERE runner_id = ? AND host_id = ?", (runner_id, host_id))
+            return RunnerHealth(**json.loads(row["data"])) if row is not None else None
+        rows = self._all(
+            "SELECT data FROM runner_health WHERE lower(runner_id) = lower(?) AND host_id = ? ORDER BY rowid DESC",
+            (runner_id, host_id),
+        )
+        low_rid = runner_id.lower()
+        if low_rid.startswith("claude:"):
+            base_rid = re.sub(r"\[\d+[km]\]$", "", low_rid)
+            seen_raw = {item["data"] for item in rows}
+            if base_rid != low_rid:
+                # Explicit context suffix requested (e.g. `claude:proxy/opus-x[200k]`):
+                # also match unsuffixed `claude:proxy/opus-x`, but NEVER a different suffix like `[1m]`.
+                for item in self._all(
+                    "SELECT data FROM runner_health WHERE lower(runner_id) = ? AND host_id = ? ORDER BY rowid DESC",
+                    (base_rid, host_id),
+                ):
+                    if item["data"] not in seen_raw:
+                        rows.append(item)
+                        seen_raw.add(item["data"])
+            else:
+                # Unsuffixed key requested (e.g. `claude:claude-sonnet-4-6`):
+                # also match any suffixed backoff rows like `claude:claude-sonnet-4-6[1m]`.
+                escaped_base = base_rid.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+                extra = self._all(
+                    "SELECT data FROM runner_health WHERE lower(runner_id) LIKE ? ESCAPE '\\' AND host_id = ? ORDER BY rowid DESC",
+                    (f"{escaped_base}[%", host_id),
+                )
+                if extra:
+                    for item in extra:
+                        try:
+                            cand_id = str(json.loads(item["data"]).get("runner_id") or "").lower()
+                        except Exception:
+                            continue
+                        if cand_id.startswith(base_rid + "["):
+                            suffix = cand_id[len(base_rid):]
+                            if re.fullmatch(r"\[\d+[km]\]", suffix) and item["data"] not in seen_raw:
+                                rows.append(item)
+                                seen_raw.add(item["data"])
+        if not rows:
+            return None
+        now = time.time()
+        parsed = [RunnerHealth(**json.loads(item["data"])) for item in rows]
+        exact = next((h for h in parsed if h.runner_id == runner_id), None)
+        active_backoff = [
+            h for h in parsed
+            if h.status != "healthy"
+            and ((h.retry_after > 0 and now < h.retry_after) or (h.retry_after <= 0 and h.status == "blocked"))
+        ]
+        if active_backoff:
+            if exact is not None and exact in active_backoff:
+                return exact
+            active_backoff.sort(key=lambda h: float(h.checked_at or 0.0), reverse=True)
+            return active_backoff[0]
+        return exact if exact is not None else parsed[0]
 
     def list_runner_health(self, host_id: str | None = None) -> list[RunnerHealth]:
         rows = self._all("SELECT data FROM runner_health WHERE (? IS NULL OR host_id = ?) ORDER BY runner_id, host_id",
@@ -846,18 +1020,29 @@ class Ledger:
         failure_domain: str = "",
         duration_secs: float = 0.0,
         recorded_at: float | None = None,
+        policy: str = "",
+        dialect: str = "",
+        scope_id: str = "",
     ) -> int:
+        cli_name = canonical_cli_name(posixpath.basename(str(cli or "").strip().replace("\\", "/")))
+        if cli_name.endswith("-wrapper"):
+            wrapped_cli = canonical_cli_name(cli_name.removesuffix("-wrapper"))
+            if wrapped_cli in BUILTIN_EXECUTOR_MANIFESTS:
+                cli_name = wrapped_cli
         ts = time.time() if recorded_at is None else float(recorded_at)
         vp = None if verify_passed is None else (1 if verify_passed else 0)
         with self._write() as db:
+            _ensure_runner_telemetry_columns(db)
             cur = db.execute(
                 """INSERT INTO runner_telemetry
                    (runner_id, cli, model_id, model_family, formation, role, host_id,
+                    policy, dialect, scope_id,
                     ok, verify_passed, failure_domain, duration_secs, recorded_at)
-                   VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                   VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
                 (
-                    str(runner_id), str(cli), str(model_id), str(model_family or "unknown"),
+                    str(runner_id), cli_name, str(model_id), str(model_family or "unknown"),
                     str(formation), str(role), str(host_id or "local"),
+                    str(policy or ""), str(dialect or ""), str(scope_id or ""),
                     1 if ok else 0, vp, str(failure_domain), max(0.0, float(duration_secs)), ts,
                 ),
             )
@@ -871,9 +1056,10 @@ class Ledger:
         now: float | None = None,
         max_samples_per_key: int = 50,
     ) -> dict[str, RunnerTelemetryStats]:
-        """Compute exponentially decayed reliability stats grouped by runner, model, or family."""
+        """Compute exponentially decayed reliability stats grouped by runner, model, family, or slot+model."""
         current = time.time() if now is None else float(now)
         cutoff = current - max(0.0, float(window_secs))
+        group = (group_by or "runner").strip().lower().replace("-", "_")
         rows = self._all(
             """SELECT runner_id, cli, model_id, model_family, ok, verify_passed,
                       failure_domain, duration_secs, recorded_at
@@ -884,12 +1070,17 @@ class Ledger:
         )
         grouped: dict[str, list[sqlite3.Row]] = {}
         for row in rows:
-            if group_by == "model":
+            if group == "model":
                 if not row["model_id"]:
                     continue
                 key = f"{row['cli']}:{row['model_id']}" if row["cli"] else str(row["model_id"])
-            elif group_by == "family":
+            elif group == "family":
                 key = str(row["model_family"] or "unknown")
+            elif group == "slot_model":
+                model_id = str(row["model_id"] or "").strip()
+                if not model_id:
+                    continue
+                key = f"{row['runner_id']}|{row['cli']}:{model_id}"
             else:
                 key = str(row["runner_id"])
             bucket = grouped.setdefault(key, [])
@@ -953,10 +1144,11 @@ class Ledger:
         return stats
 
     def upsert_incident(self, record: dict[str, Any]) -> dict[str, Any]:
-        """Insert or increment a deduplicated (fingerprint, runner_id, host_id) incident."""
+        """Insert or increment a deduplicated (fingerprint, runner_id, host_id, model_id) incident."""
         now = utc_now_iso()
         fingerprint = str(record["fingerprint"])
         category = str(record["category"])
+        failure_domain = str(record.get("failure_domain", ""))
         runner_id = str(record.get("runner_id", ""))
         binary = str(record.get("binary", ""))
         model_id = str(record.get("model_id", ""))
@@ -970,14 +1162,14 @@ class Ledger:
         with self._write() as db:
             db.execute(
                 """INSERT INTO incidents
-                   (incident_id, fingerprint, category, runner_id, binary, model_id, host_id,
+                   (incident_id, fingerprint, category, failure_domain, runner_id, binary, model_id, host_id,
                     cli_version, run_id, formation, excerpt_redacted, count,
                     first_seen_at, last_seen_at, status, resolution_hint)
-                   VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?, 'open', ?)
-                   ON CONFLICT (fingerprint, runner_id, host_id) DO UPDATE SET
+                   VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?, 'open', ?)
+                   ON CONFLICT (fingerprint, runner_id, host_id, model_id) DO UPDATE SET
                        category = excluded.category,
+                       failure_domain = CASE WHEN excluded.failure_domain != '' THEN excluded.failure_domain ELSE incidents.failure_domain END,
                        binary = CASE WHEN excluded.binary != '' THEN excluded.binary ELSE incidents.binary END,
-                       model_id = CASE WHEN excluded.model_id != '' THEN excluded.model_id ELSE incidents.model_id END,
                        cli_version = CASE WHEN excluded.cli_version != '' THEN excluded.cli_version ELSE incidents.cli_version END,
                        run_id = CASE WHEN excluded.run_id != '' THEN excluded.run_id ELSE incidents.run_id END,
                        formation = CASE WHEN excluded.formation != '' THEN excluded.formation ELSE incidents.formation END,
@@ -987,13 +1179,13 @@ class Ledger:
                        status = CASE WHEN incidents.status = 'ignored' THEN 'ignored' ELSE 'open' END,
                        resolution_hint = CASE WHEN excluded.resolution_hint != '' THEN excluded.resolution_hint ELSE incidents.resolution_hint END""",
                 (
-                    incident_id, fingerprint, category, runner_id, binary, model_id, host_id,
+                    incident_id, fingerprint, category, failure_domain, runner_id, binary, model_id, host_id,
                     cli_version, run_id, formation, excerpt, now, now, hint,
                 ),
             )
             row = db.execute(
-                "SELECT * FROM incidents WHERE fingerprint = ? AND runner_id = ? AND host_id = ?",
-                (fingerprint, runner_id, host_id),
+                "SELECT * FROM incidents WHERE fingerprint = ? AND runner_id = ? AND host_id = ? AND model_id = ?",
+                (fingerprint, runner_id, host_id, model_id),
             ).fetchone()
             return dict(row)
 

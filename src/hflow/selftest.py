@@ -7,22 +7,24 @@ Never shells out to external `timeout`; always uses subprocess.run(..., timeout=
 from __future__ import annotations
 
 import concurrent.futures
+from contextlib import contextmanager
 from dataclasses import asdict, dataclass, field
 import hashlib
 import json
 import os
 from pathlib import Path
 import re
+import secrets
 import shutil
 import subprocess
 import sys
 import tempfile
 import threading
 import time
-from typing import Any, Callable, Sequence
+from typing import Any, Callable, Iterator, Sequence
 import urllib.request
 
-from . import formations, graph, memory, qa_closeout, resources, v1_driver, viz_tui, viz_web
+from . import executor_manifest, formations, graph, memory, qa_closeout, resources, shadow_sandbox, v1_driver, viz_tui, viz_web
 from .comms import EventComms
 from .contracts import (
     AuditVerdict,
@@ -59,7 +61,10 @@ VALID_TIERS: tuple[str, ...] = ("l0", "l1", "l2", "l3", "all-offline", "all")
 
 INCIDENT_CATEGORIES: tuple[str, ...] = (
     "cli_flag_drift",
+    "cli_flag_deprecation",
     "model_not_found",
+    "model_drift",
+    "model_retirement",
     "startup_fatal",
     "auth_or_quota",
     "compaction_stall",
@@ -67,6 +72,14 @@ INCIDENT_CATEGORIES: tuple[str, ...] = (
     "probe_timeout",
     "unknown",
 )
+
+_SMOKE_NONCE_RE = re.compile(r"HFLOW_SMOKE_[0-9a-fA-F]{8}")
+_FLAG_ALIASES: dict[str, tuple[str, ...]] = {
+    "-f": ("-f", "--force"),
+    "--force": ("--force", "-f"),
+    "-p": ("-p", "--print"),
+    "--print": ("--print", "-p"),
+}
 
 CODING_CLI_BINARIES: tuple[str, ...] = (
     "codex",
@@ -475,12 +488,41 @@ _CLASSIFY_RULES: tuple[tuple[str, re.Pattern[str]], ...] = (
         ),
     ),
     (
+        "cli_flag_deprecation",
+        re.compile(
+            r"\bcli_flag_deprecation\b|"
+            r"(?:flag|option|argument)\s+['\"`-]*[\w-]+['\"`]?\s+is\s+deprecated|"
+            r"deprecated\s+(?:flag|option|argument)|"
+            r"option\s+['\"`-]*[\w-]+['\"`]?\s+is\s+deprecated",
+            re.IGNORECASE,
+        ),
+    ),
+    (
+        "model_retirement",
+        re.compile(
+            r"\bmodel\s+retired\b|\bretired\s+model\b|"
+            r"model\s+['\"`]?[\w./:@<>-]+['\"`]?\s+(?:has\s+been\s+)?retired|"
+            r"this\s+model\s+(?:has\s+been\s+)?retired",
+            re.IGNORECASE,
+        ),
+    ),
+    (
+        "model_drift",
+        re.compile(
+            r"\bmodel\s+drift\b|\bstale\s+pin\b|\bpinned\s+model\s+(?:no\s+longer|drift)|"
+            r"catalog\s+no\s+longer\s+lists|model\s+id\s+changed",
+            re.IGNORECASE,
+        ),
+    ),
+    (
         "model_not_found",
         re.compile(
             r"(?:invalid|unknown|unsupported|retired)\s+model\b|"
             r"model\s+['\"`]?[\w./:@<>-]+['\"`]?\s+(?:not\s+found|is\s+not\s+available|does\s+not\s+exist|retired)|"
             r"--list-models\s+does\s+not\s+contain|"
-            r"plan\s+model\s+not\s+specified",
+            r"plan\s+model\s+not\s+specified|"
+            r"no\s+such\s+model|unrecognized\s+model|model\s+not\s+supported|"
+            r"not\s+available\s+in\s+your\s+plan",
             re.IGNORECASE,
         ),
     ),
@@ -489,7 +531,8 @@ _CLASSIFY_RULES: tuple[tuple[str, re.Pattern[str]], ...] = (
         re.compile(
             r"additionalDirectories\s+is\s+not\s+supported|"
             r"\b(?:unknown|unrecognized|invalid)\s+(?:option|flag|argument)s?\b|"
-            r"--help\s+is\s+missing|subcommand[s]?\s+missing|flag\s+drift",
+            r"--help\s+is\s+missing|subcommand[s]?\s+missing|flag\s+drift|"
+            r"unexpected\s+argument|invalid\s+value\s+for|unexpected\s+value",
             re.IGNORECASE,
         ),
     ),
@@ -526,9 +569,20 @@ _RESOLUTION_HINTS: dict[str, str] = {
         "Run 'hflow selftest --tier l2' to inspect exact drifted CLI flags, update "
         "CLI_FLAG_PROBES/_headless_options, and export a fixture via 'hflow evolve export-fixture'."
     ),
+    "cli_flag_deprecation": (
+        "Re-read CLI --help (stdout+stderr) via 'hflow selftest --tier l2' and record deprecation "
+        "warnings; do not update the host CLI."
+    ),
     "model_not_found": (
         "Run 'hflow models refresh' or 'hflow evolve apply' to refresh the local model catalog "
         "and roll forward to the strongest live model."
+    ),
+    "model_drift": (
+        "Run read-only 'hflow models show' and 'hflow selftest --tier l2' to compare live catalog IDs "
+        "against current pins; do not change pins automatically."
+    ),
+    "model_retirement": (
+        "Refresh the local catalog with 'hflow models refresh' and re-probe L2; do not pin or update host CLIs."
     ),
     "auth_or_quota": (
         "Check CLI login session, API key environment variables, or quota limits for this runner."
@@ -546,6 +600,10 @@ _RESOLUTION_HINTS: dict[str, str] = {
     "probe_timeout": (
         "Check network connectivity, local proxy settings, or CLI cold-start latency."
     ),
+    "sandbox_isolation": (
+        "Host CLI-home isolation was violated or unverified during probing; "
+        "run probes in default shadow sandbox mode and inspect host CLI home permissions/overrides."
+    ),
     "unknown": (
         "Inspect the redacted incident excerpt and run 'hflow selftest --tier all' for diagnostics."
     ),
@@ -553,11 +611,15 @@ _RESOLUTION_HINTS: dict[str, str] = {
 
 _CATEGORY_FIXTURE_MAP: dict[str, tuple[str, str]] = {
     "cli_flag_drift": ("cli_compat", "detect_fatal_startup_error"),
+    "cli_flag_deprecation": ("cli_compat", "classify_incident"),
     "model_not_found": ("model_not_found", "detect_fatal_startup_error"),
+    "model_drift": ("model_not_found", "classify_incident"),
+    "model_retirement": ("model_not_found", "classify_incident"),
     "compaction_stall": ("compaction_stall", "infer_screen_activity"),
     "auth_or_quota": ("auth", "record_runtime_failure"),
     "startup_fatal": ("startup_fatal", "detect_fatal_startup_error"),
     "probe_timeout": ("network", "record_runtime_failure"),
+    "sandbox_isolation": ("sandbox_isolation", "run_shadow_probe"),
     "repeated_qa_error": ("repeated_qa_error", "compute_error_fingerprint"),
     "unknown": ("unknown", "classify_incident"),
 }
@@ -566,6 +628,14 @@ _QUOTA_FAILOVER_HINT = (
     "Automatic failover switches to another healthy runner. "
     "Check the account quota and run 'hflow models show'."
 )
+
+
+_SANDBOX_ISOLATION_DOMAINS: frozenset[str] = frozenset((
+    "host_cli_home_mutated",
+    "host_cli_home_truncated",
+    "protected_host_cli_home",
+    "sandbox_exec_unused",
+))
 
 
 def classify_incident(
@@ -581,7 +651,9 @@ def classify_incident(
     quota_signal = dom == "quota_exhausted" or resources.is_quota_exhausted(redacted)
 
     category = ""
-    if quota_signal:
+    if dom in _SANDBOX_ISOLATION_DOMAINS:
+        category = "sandbox_isolation"
+    elif quota_signal:
         category = "auth_or_quota"
     elif src in ("qa_loop", "repeated_qa_error") or dom == "repeated_qa_error":
         category = "repeated_qa_error"
@@ -589,6 +661,14 @@ def classify_incident(
         category = "compaction_stall"
     elif dom == "model_not_found":
         category = "model_not_found"
+    elif dom == "model_drift":
+        category = "model_drift"
+    elif dom == "model_retirement":
+        category = "model_retirement"
+    elif dom == "cli_compat":
+        category = "cli_flag_drift"
+    elif dom == "cli_flag_deprecation":
+        category = "cli_flag_deprecation"
     elif dom == "probe_timeout":
         category = "probe_timeout"
 
@@ -599,9 +679,7 @@ def classify_incident(
                 break
 
     if not category:
-        if dom == "cli_compat":
-            category = "cli_flag_drift"
-        elif dom in ("auth", "missing_key", "rate_limit"):
+        if dom in ("auth", "missing_key", "rate_limit"):
             category = "auth_or_quota"
         elif dom in ("timeout", "network"):
             category = "probe_timeout"
@@ -611,8 +689,13 @@ def classify_incident(
             category = "unknown"
 
     base_fp = qa_closeout.compute_error_fingerprint(redacted or src or dom or "empty")
-    fingerprint = hashlib.sha256(f"{category}:{base_fp}".encode("utf-8")).hexdigest()[:16]
-    hint = _QUOTA_FAILOVER_HINT if quota_signal else _RESOLUTION_HINTS.get(category, _RESOLUTION_HINTS["unknown"])
+    fp_key = f"{category}:{dom}:{base_fp}" if dom in _SANDBOX_ISOLATION_DOMAINS else f"{category}:{base_fp}"
+    fingerprint = hashlib.sha256(fp_key.encode("utf-8")).hexdigest()[:16]
+    hint = (
+        _RESOLUTION_HINTS["sandbox_isolation"]
+        if category == "sandbox_isolation"
+        else (_QUOTA_FAILOVER_HINT if quota_signal else _RESOLUTION_HINTS.get(category, _RESOLUTION_HINTS["unknown"]))
+    )
     return category, fingerprint, hint
 
 
@@ -642,6 +725,7 @@ def record_incident(
             {
                 "fingerprint": fingerprint,
                 "category": category,
+                "failure_domain": str(failure_domain or ""),
                 "runner_id": str(runner_id or ""),
                 "binary": str(binary or ""),
                 "model_id": _redact_model_id(str(model_id or "")),
@@ -1186,6 +1270,36 @@ def _find_binary(binary: str, which_fn: Callable[[str], str | None], *, is_custo
     return None
 
 
+def _load_cli_manifest(binary: str) -> Any:
+    try:
+        return executor_manifest.get_executor_manifest(binary, config=load_user_config())
+    except Exception:
+        return None
+
+
+def _flag_advertised(flag: str, advertised: set[str]) -> bool:
+    aliases = _FLAG_ALIASES.get(flag, (flag,))
+    return any(alias in advertised for alias in aliases)
+
+
+def _missing_flags(required: Sequence[str], advertised: set[str]) -> list[str]:
+    return sorted(flag for flag in required if not _flag_advertised(flag, advertised))
+
+
+def _deprecated_flags_near_help(help_text: str, flags: Sequence[str]) -> list[str]:
+    hits: list[str] = []
+    blob = help_text or ""
+    for flag in flags:
+        if not flag:
+            continue
+        for match in re.finditer(re.escape(flag), blob):
+            window = blob[max(0, match.start() - 96) : match.end() + 96]
+            if re.search(r"deprecated", window, re.IGNORECASE):
+                hits.append(flag)
+                break
+    return hits
+
+
 def _expected_headless_flags(binary: str, *, unified_cursor: bool) -> set[str]:
     runner = _CLI_PRIMARY_RUNNER.get(binary, binary)
     supports_ro = binary in {"codex", "claude", "agy"} or (binary == "cursor-agent" and not unified_cursor)
@@ -1206,12 +1320,167 @@ def _expected_headless_flags(binary: str, *, unified_cursor: bool) -> set[str]:
     return flags
 
 
+@contextmanager
+def _l2_shadow_probe_env(binary: str, sandbox_mode: str) -> Iterator[tuple[dict[str, str] | None, Path | None]]:
+    if _normalize_sandbox_mode(sandbox_mode) != "shadow":
+        yield None, None
+        return
+    with tempfile.TemporaryDirectory(prefix=f"hflow-l2-{binary}-") as probe_dir:
+        probe_path = Path(probe_dir)
+        yield shadow_sandbox.build_shadow_env(binary, probe_path), probe_path
+
+
+def _is_real_subprocess_runner(run_cmd: Callable[..., subprocess.CompletedProcess[Any]]) -> bool:
+    return run_cmd is subprocess.run
+
+
+def _l2_kernel_write_guard_active(
+    run_cmd: Callable[..., subprocess.CompletedProcess[Any]],
+    sandbox_mode: str,
+) -> bool:
+    return (
+        _normalize_sandbox_mode(sandbox_mode) == "shadow"
+        and _is_real_subprocess_runner(run_cmd)
+        and shadow_sandbox.is_sandbox_exec_available()
+    )
+
+
+def _snapshot_all_host_cli_homes() -> dict[str, Any]:
+    snap = getattr(shadow_sandbox, "snapshot_all_host_cli_homes_meta", None)
+    if callable(snap):
+        result = snap()
+    else:
+        result = shadow_sandbox.snapshot_host_cli_home_meta(None)
+    return result if isinstance(result, dict) else {}
+
+
+def _compare_host_cli_homes(before: dict[str, Any], after: dict[str, Any]) -> dict[str, Any]:
+    compare_fn = getattr(shadow_sandbox, "compare_host_cli_home_meta", None)
+    if callable(compare_fn):
+        result = compare_fn(before, after)
+        if isinstance(result, dict):
+            truncated = bool(result.get("truncated"))
+            host_untouched = bool(result.get("host_untouched")) and not truncated
+            verified = bool(result.get("verified")) and not truncated
+            return {
+                "host_untouched": host_untouched,
+                "verified": verified,
+                "truncated": truncated,
+            }
+    truncated_fn = getattr(shadow_sandbox, "_snapshot_truncated", None)
+    if callable(truncated_fn):
+        truncated = bool(truncated_fn(before) or truncated_fn(after))
+    else:
+        truncated = bool((before or {}).get("truncated") or (after or {}).get("truncated"))
+        for snap in (before, after):
+            homes = (snap or {}).get("homes")
+            if isinstance(homes, dict) and any(
+                isinstance(item, dict) and item.get("truncated") for item in homes.values()
+            ):
+                truncated = True
+    untouched = False
+    untouched_fn = getattr(shadow_sandbox, "host_cli_home_untouched", None)
+    if callable(untouched_fn) and not truncated:
+        try:
+            untouched = bool(untouched_fn(before, after))
+        except Exception:
+            untouched = False
+    return {
+        "host_untouched": bool(untouched) and not truncated,
+        "verified": bool(untouched) and not truncated,
+        "truncated": truncated,
+    }
+
+
+def _host_cli_home_change_reason(before: dict[str, Any], after: dict[str, Any]) -> str:
+    comparison = _compare_host_cli_homes(before, after)
+    if comparison.get("truncated"):
+        return "host_cli_home_truncated"
+    if not comparison.get("host_untouched"):
+        return "host_cli_home_mutated"
+    return ""
+
+
+def _cli_name_from_cmd(cmd: Sequence[str] | None) -> str:
+    if not cmd:
+        return "cli"
+    name = Path(str(cmd[0])).name
+    if name.endswith(".exe"):
+        name = name[:-4]
+    return name or "cli"
+
+
+def _wrap_shadow_discovery_run_cmd(
+    run_cmd: Callable[..., subprocess.CompletedProcess[Any]],
+    sandbox_mode: str,
+    *,
+    kernel_enforced: bool = False,
+    bin_to_cli: Mapping[str, str] | None = None,
+    guard_state: dict[str, str] | None = None,
+) -> Callable[..., subprocess.CompletedProcess[Any]]:
+    if _normalize_sandbox_mode(sandbox_mode) != "shadow":
+        def _passthrough(cmd: Sequence[str], **kwargs: Any) -> subprocess.CompletedProcess[Any]:
+            kwargs.setdefault("stdin", subprocess.DEVNULL)
+            return run_cmd(cmd, **kwargs)
+
+        return _passthrough
+
+    def _wrapped(cmd: Sequence[str], **kwargs: Any) -> subprocess.CompletedProcess[Any]:
+        kwargs.setdefault("stdin", subprocess.DEVNULL)
+        raw_exe = str(cmd[0]).strip() if cmd else ""
+        exe_name = _cli_name_from_cmd(cmd)
+        binary = (
+            (bin_to_cli.get(raw_exe) or bin_to_cli.get(exe_name) or exe_name)
+            if bin_to_cli
+            else exe_name
+        )
+        with tempfile.TemporaryDirectory(prefix=f"hflow-l2-disc-{binary}-") as probe_dir:
+            probe_path = Path(probe_dir)
+            base_env = kwargs.get("env")
+            if kernel_enforced:
+                wrapped_cmd, used, _ = shadow_sandbox.wrap_sandbox_exec_cmd(
+                    cmd, probe_path, allow_network=True, base_env=base_env,
+                )
+                if used:
+                    kwargs["env"] = shadow_sandbox.build_shadow_discovery_env(
+                        binary, probe_path, base_env=base_env
+                    )
+                    return run_cmd(wrapped_cmd, **kwargs)
+                # Kernel write guard unavailable at wrap time (TOCTOU): fail safe to isolated
+                # shadow env + before/after host CLI home snapshots instead of running unwrapped
+                # against real HOME with zero snapshot verification.
+                if executor_manifest.canonical_cli_name(binary) == "omp":
+                    kwargs["env"] = shadow_sandbox.build_shadow_discovery_env(
+                        binary, probe_path, base_env=base_env
+                    )
+                else:
+                    kwargs["env"] = shadow_sandbox.build_shadow_env(binary, probe_path, base_env=base_env)
+                before_fb = _snapshot_all_host_cli_homes()
+                try:
+                    return run_cmd(cmd, **kwargs)
+                finally:
+                    after_fb = _snapshot_all_host_cli_homes()
+                    fb_reason = _host_cli_home_change_reason(before_fb, after_fb)
+                    if fb_reason and guard_state is not None and not guard_state.get("host_reason"):
+                        guard_state["host_reason"] = fb_reason
+            if executor_manifest.canonical_cli_name(binary) == "omp":
+                kwargs["env"] = shadow_sandbox.build_shadow_discovery_env(
+                    binary, probe_path, base_env=base_env
+                )
+            else:
+                kwargs["env"] = shadow_sandbox.build_shadow_env(binary, probe_path, base_env=base_env)
+            return run_cmd(cmd, **kwargs)
+
+    return _wrapped
+
+
 def _probe_single_cli(
     binary: str,
     bin_path: str | None,
     *,
     required: bool,
     run_cmd: Callable[..., subprocess.CompletedProcess[Any]],
+    sandbox_mode: str = "shadow",
 ) -> tuple[CheckResult, dict[str, Any]]:
     started = time.monotonic()
     meta: dict[str, Any] = {
@@ -1248,12 +1517,139 @@ def _probe_single_cli(
             meta,
         )
 
+    kernel_enforced = _l2_kernel_write_guard_active(run_cmd, sandbox_mode)
+    with _l2_shadow_probe_env(binary, sandbox_mode) as (probe_env, probe_root):
+        return _probe_single_cli_installed(
+            binary,
+            bin_path,
+            required=required,
+            run_cmd=run_cmd,
+            started=started,
+            meta=meta,
+            probe_env=probe_env,
+            probe_root=probe_root,
+            kernel_enforced=kernel_enforced,
+        )
+
+
+def _probe_single_cli_installed(
+    binary: str,
+    bin_path: str,
+    *,
+    required: bool,
+    run_cmd: Callable[..., subprocess.CompletedProcess[Any]],
+    started: float,
+    meta: dict[str, Any],
+    probe_env: dict[str, str] | None,
+    probe_root: Path | None = None,
+    kernel_enforced: bool = False,
+) -> tuple[CheckResult, dict[str, Any]]:
+    before_host = {} if kernel_enforced else _snapshot_all_host_cli_homes()
+    result: tuple[CheckResult, dict[str, Any]] | None = None
+    host_reason = ""
+    guard_state: dict[str, str] = {}
+    body_exc: Exception | None = None
     try:
-        help_proc = run_cmd(
-            [bin_path, "--help"],
+        result = _probe_single_cli_installed_body(
+            binary,
+            bin_path,
+            required=required,
+            run_cmd=run_cmd,
+            started=started,
+            meta=meta,
+            probe_env=probe_env,
+            probe_root=probe_root,
+            kernel_enforced=kernel_enforced,
+            guard_state=guard_state,
+        )
+    except Exception as exc:
+        body_exc = exc
+    finally:
+        if not kernel_enforced:
+            after_host = _snapshot_all_host_cli_homes()
+            host_reason = _host_cli_home_change_reason(before_host, after_host)
+    if not host_reason and guard_state.get("host_reason"):
+        host_reason = guard_state["host_reason"]
+    if host_reason:
+        meta["healthy"] = False
+        dur = int((time.monotonic() - started) * 1000)
+        label = "truncated" if host_reason == "host_cli_home_truncated" else "mutated"
+        return (
+            CheckResult(
+                id=f"l2.cli.{binary}",
+                tier="l2",
+                status="FAIL",
+                duration_ms=dur,
+                summary=f"{binary}: host CLI home {label} during version/help probe ({host_reason})",
+                detail=host_reason,
+                failure_domain=host_reason,
+                remediation="Re-run L2 probes in shadow mode and inspect host coding-CLI home directories.",
+            ),
+            meta,
+        )
+    if body_exc is not None:
+        if isinstance(body_exc, (OSError, UnicodeError, ValueError)):
+            meta["healthy"] = False
+            dur = int((time.monotonic() - started) * 1000)
+            return (
+                CheckResult(
+                    id=f"l2.cli.{binary}",
+                    tier="l2",
+                    status="FAIL",
+                    duration_ms=dur,
+                    summary=f"{binary}: version/help probe failed ({body_exc.__class__.__name__}: {body_exc})",
+                    detail=str(body_exc),
+                    failure_domain="cli_compat",
+                    remediation=f"Check '{binary} --help' output encoding and executable health.",
+                ),
+                meta,
+            )
+        raise body_exc
+    assert result is not None
+    return result
+
+
+def _probe_single_cli_installed_body(
+    binary: str,
+    bin_path: str,
+    *,
+    required: bool,
+    run_cmd: Callable[..., subprocess.CompletedProcess[Any]],
+    started: float,
+    meta: dict[str, Any],
+    probe_env: dict[str, str] | None,
+    probe_root: Path | None = None,
+    kernel_enforced: bool = False,
+    guard_state: dict[str, str] | None = None,
+) -> tuple[CheckResult, dict[str, Any]]:
+    def _run_probe(cmd: Sequence[str], **kwargs: Any) -> subprocess.CompletedProcess[Any]:
+        if probe_env is not None:
+            kwargs["env"] = probe_env
+        kwargs.setdefault("stdin", subprocess.DEVNULL)
+        if kernel_enforced and probe_root is not None:
+            wrapped_cmd, used, _ = shadow_sandbox.wrap_sandbox_exec_cmd(
+                cmd, probe_root, allow_network=False
+            )
+            if used:
+                return run_cmd(wrapped_cmd, **kwargs)
+            before_fb = _snapshot_all_host_cli_homes()
+            try:
+                return run_cmd(cmd, **kwargs)
+            finally:
+                after_fb = _snapshot_all_host_cli_homes()
+                fb_reason = _host_cli_home_change_reason(before_fb, after_fb)
+                if fb_reason and guard_state is not None and not guard_state.get("host_reason"):
+                    guard_state["host_reason"] = fb_reason
+        return run_cmd(cmd, **kwargs)
+
+    manifest = _load_cli_manifest(binary)
+    help_argv = list(manifest.help_argv) if manifest is not None and manifest.help_argv else ["--help"]
+    try:
+        help_proc = _run_probe(
+            [bin_path, *help_argv],
             stdin=subprocess.DEVNULL,
             stdout=subprocess.PIPE,
-            stderr=subprocess.STDOUT,
+            stderr=subprocess.PIPE,
             text=True,
             timeout=10,
             check=False,
@@ -1308,14 +1704,17 @@ def _probe_single_cli(
     advertised = set(resources._HELP_FLAGS.findall(help_text))
     unified_cursor = binary == "cursor-agent" and ("--always-approve" in advertised and "--permission-mode" in advertised)
     meta["unified_cursor"] = unified_cursor
+    if binary == "cursor-agent":
+        meta["supports_reasoning_effort"] = "--reasoning-effort" in advertised
 
     # Best-effort version probe
     try:
-        ver_proc = run_cmd(
-            [bin_path, "--version"],
+        version_argv = list(manifest.version_argv) if manifest is not None and manifest.version_argv else ["--version"]
+        ver_proc = _run_probe(
+            [bin_path, *version_argv],
             stdin=subprocess.DEVNULL,
             stdout=subprocess.PIPE,
-            stderr=subprocess.STDOUT,
+            stderr=subprocess.PIPE,
             text=True,
             timeout=5,
             check=False,
@@ -1325,21 +1724,25 @@ def _probe_single_cli(
     except Exception:
         pass
 
-    # Interactive flags
-    interactive_req = set(
-        _UNIFIED_CURSOR_INTERACTIVE_FLAGS if unified_cursor else v1_driver.CLI_FLAG_PROBES.get(binary, ())
-    )
-    missing_interactive = sorted(interactive_req - advertised)
+    # Interactive flags: prefer executor_manifest, keep unified-cursor dialect overlay.
+    if unified_cursor:
+        interactive_req = set(_UNIFIED_CURSOR_INTERACTIVE_FLAGS)
+    elif manifest is not None and manifest.capability_probes.required_flags:
+        interactive_req = set(manifest.capability_probes.required_flags)
+    else:
+        interactive_req = set(v1_driver.CLI_FLAG_PROBES.get(binary, ()))
+    missing_interactive = _missing_flags(sorted(interactive_req), advertised)
 
     # Headless flags (for codex, headless flags live on `codex exec --help`)
     headless_advertised = advertised
+    headless_help_text = help_text
     if binary == "codex":
         try:
-            exec_proc = run_cmd(
+            exec_proc = _run_probe(
                 [bin_path, "exec", "--help"],
                 stdin=subprocess.DEVNULL,
                 stdout=subprocess.PIPE,
-                stderr=subprocess.STDOUT,
+                stderr=subprocess.PIPE,
                 text=True,
                 timeout=10,
                 check=False,
@@ -1358,7 +1761,8 @@ def _probe_single_cli(
                     ),
                     meta,
                 )
-            headless_advertised = set(resources._HELP_FLAGS.findall(_combined_text(exec_proc)))
+            headless_help_text = _combined_text(exec_proc)
+            headless_advertised = set(resources._HELP_FLAGS.findall(headless_help_text))
         except subprocess.TimeoutExpired as exc:
             dur = int((time.monotonic() - started) * 1000)
             return (
@@ -1374,9 +1778,14 @@ def _probe_single_cli(
                 meta,
             )
 
-    headless_req = _expected_headless_flags(binary, unified_cursor=unified_cursor)
-    missing_headless = sorted(headless_req - headless_advertised)
-    if binary == "codex" and "--ask-for-approval" not in advertised:
+    if unified_cursor:
+        headless_req = _expected_headless_flags(binary, unified_cursor=True)
+    elif manifest is not None and manifest.capability_probes.headless_required_flags:
+        headless_req = set(manifest.capability_probes.headless_required_flags)
+    else:
+        headless_req = _expected_headless_flags(binary, unified_cursor=unified_cursor)
+    missing_headless = _missing_flags(sorted(headless_req), headless_advertised)
+    if binary == "codex" and not _flag_advertised("--ask-for-approval", advertised):
         missing_headless = sorted({*missing_headless, "--ask-for-approval"})
 
     policy_notes: list[str] = []
@@ -1416,6 +1825,25 @@ def _probe_single_cli(
     meta["healthy"] = True
     ver_tag = f" ({meta['version']})" if meta["version"] else ""
     note_tag = f" [{', '.join(policy_notes)}]" if policy_notes else ""
+    deprecated = tuple(manifest.capability_probes.deprecated_flags) if manifest is not None else ()
+    dep_hits = _deprecated_flags_near_help(help_text + "\n" + headless_help_text, deprecated)
+    if dep_hits:
+        return (
+            CheckResult(
+                id=f"l2.cli.{binary}",
+                tier="l2",
+                status="WARN",
+                duration_ms=dur,
+                summary=(
+                    f"{binary}{ver_tag}: flags verified with cli_flag_deprecation "
+                    f"({', '.join(dep_hits)}){note_tag}"
+                ),
+                detail=f"cli_flag_deprecation: {', '.join(dep_hits)} marked Deprecated near help text",
+                failure_domain="cli_flag_deprecation",
+                remediation=_RESOLUTION_HINTS["cli_flag_deprecation"],
+            ),
+            meta,
+        )
     return (
         CheckResult(
             id=f"l2.cli.{binary}",
@@ -1636,6 +2064,29 @@ def _probe_herdr_app(
         )
 
 
+def _fail_models_catalog_if_host_changed(
+    before_host: dict[str, Any],
+    after_host: dict[str, Any],
+    started: float,
+) -> list[CheckResult] | None:
+    reason = _host_cli_home_change_reason(before_host, after_host)
+    if not reason:
+        return None
+    label = "truncated" if reason == "host_cli_home_truncated" else "mutated"
+    return [
+        CheckResult(
+            id="l2.models.catalog",
+            tier="l2",
+            status="FAIL",
+            duration_ms=int((time.monotonic() - started) * 1000),
+            summary=f"Host CLI home {label} during model discovery ({reason})",
+            detail=reason,
+            failure_domain=reason,
+            remediation="Re-run model discovery in shadow mode and inspect host coding-CLI home directories.",
+        )
+    ]
+
+
 def _probe_models_with_stack(
     cli_metas: dict[str, dict[str, Any]],
     *,
@@ -1643,6 +2094,9 @@ def _probe_models_with_stack(
     record_incidents_flag: bool,
     which_fn: Callable[[str], str | None],
     run_cmd: Callable[..., subprocess.CompletedProcess[Any]],
+    sandbox_mode: str = "shadow",
+    discovered_catalog_out: dict[str, Any] | None = None,
+    bin_to_cli: Mapping[str, str] | None = None,
 ) -> list[CheckResult]:
     """Validate live model catalogs using model_stack when available."""
     results: list[CheckResult] = []
@@ -1663,37 +2117,66 @@ def _probe_models_with_stack(
     stack_cls = getattr(model_stack, "ModelStack", None)
     if not callable(discover_fn) or stack_cls is None:
         return _probe_models_fallback(
-            cli_metas, ledger=ledger, record_incidents_flag=record_incidents_flag, run_cmd=run_cmd,
+            cli_metas,
+            ledger=ledger,
+            record_incidents_flag=record_incidents_flag,
+            run_cmd=run_cmd,
+            sandbox_mode=sandbox_mode,
         )
 
+    kernel_enforced = _l2_kernel_write_guard_active(run_cmd, sandbox_mode)
+    guard_state: dict[str, str] = {}
+    discovery_run = _wrap_shadow_discovery_run_cmd(
+        run_cmd, sandbox_mode, kernel_enforced=kernel_enforced, bin_to_cli=bin_to_cli, guard_state=guard_state,
+    )
+    before_host = {} if kernel_enforced else _snapshot_all_host_cli_homes()
+    catalog = None
+    discover_error: Exception | None = None
     try:
-        catalog = discover_fn(clis=installed_clis, which=which_fn, run_cmd=run_cmd)
+        catalog = discover_fn(clis=installed_clis, which=which_fn, run_cmd=discovery_run)
+        if catalog is not None and discovered_catalog_out is not None:
+            discovered_catalog_out["catalog"] = catalog
     except TypeError:
         try:
             catalog = discover_fn(clis=installed_clis)
+            if catalog is not None and discovered_catalog_out is not None:
+                discovered_catalog_out["catalog"] = catalog
         except Exception as exc:
-            return [
-                CheckResult(
-                    id="l2.models.catalog",
-                    tier="l2",
-                    status="WARN",
-                    duration_ms=int((time.monotonic() - started) * 1000),
-                    summary=f"model_stack live discovery failed: {exc}",
-                    detail=str(exc),
-                )
-            ]
+            discover_error = exc
     except Exception as exc:
+        discover_error = exc
+    finally:
+        after_host = {} if kernel_enforced else _snapshot_all_host_cli_homes()
+    if not kernel_enforced:
+        host_fail = _fail_models_catalog_if_host_changed(before_host, after_host, started)
+        if host_fail is not None:
+            return host_fail
+    elif guard_state.get("host_reason"):
+        fb_reason = guard_state["host_reason"]
+        label = "truncated" if fb_reason == "host_cli_home_truncated" else "mutated"
+        return [
+            CheckResult(
+                id="l2.models.catalog",
+                tier="l2",
+                status="FAIL",
+                duration_ms=int((time.monotonic() - started) * 1000),
+                summary=f"host CLI home {label} during live model discovery ({fb_reason})",
+                detail=fb_reason,
+                failure_domain=fb_reason,
+                remediation="Re-run L2 model discovery in shadow mode and verify host coding-CLI directories.",
+            )
+        ]
+    if discover_error is not None:
         return [
             CheckResult(
                 id="l2.models.catalog",
                 tier="l2",
                 status="WARN",
                 duration_ms=int((time.monotonic() - started) * 1000),
-                summary=f"model_stack live discovery failed: {exc}",
-                detail=str(exc),
+                summary=f"model_stack live discovery failed: {discover_error}",
+                detail=str(discover_error),
             )
         ]
-
     try:
         stack = stack_cls(catalog=catalog)
         resolved = stack.resolve_all()
@@ -1765,6 +2248,23 @@ def _probe_models_with_stack(
                     failure_domain="model_not_found",
                 )
 
+    for cli_name in installed_clis:
+        entry = catalog_clis.get(cli_name) if isinstance(catalog_clis, dict) else None
+        if entry is None:
+            continue
+        entry_ok = entry.get("ok", True) if isinstance(entry, dict) else getattr(entry, "ok", True)
+        entry_models = entry.get("models", ()) if isinstance(entry, dict) else getattr(entry, "models", ())
+        entry_default = str(
+            (entry.get("default_model", "") if isinstance(entry, dict) else getattr(entry, "default_model", "")) or ""
+        ).strip()
+        entry_err = str(
+            (entry.get("error", "") if isinstance(entry, dict) else getattr(entry, "error", "")) or ""
+        ).strip()
+        if not entry_ok and not entry_models and entry_err:
+            pin_warnings.append(f"{cli_name} discovery failed: {entry_err}")
+        elif not entry_models and not entry_default:
+            pin_warnings.append(f"{cli_name} discovery returned 0 models")
+
     dur = int((time.monotonic() - started) * 1000)
     if missing_slots or banned_slots:
         detail_parts = []
@@ -1820,6 +2320,7 @@ def _probe_models_fallback(
     ledger: Ledger | None,
     record_incidents_flag: bool,
     run_cmd: Callable[..., subprocess.CompletedProcess[Any]],
+    sandbox_mode: str = "shadow",
 ) -> list[CheckResult]:
     """Fallback live model catalog probe when model_stack is not yet loaded."""
     cursor_meta = cli_metas.get("cursor-agent") or {}
@@ -1836,22 +2337,72 @@ def _probe_models_fallback(
 
     started = time.monotonic()
     bin_path = str(cursor_meta["path"])
+    kernel_enforced = _l2_kernel_write_guard_active(run_cmd, sandbox_mode)
+    guard_state: dict[str, str] = {}
+    discovery_run = _wrap_shadow_discovery_run_cmd(
+        run_cmd, sandbox_mode, kernel_enforced=kernel_enforced, guard_state=guard_state,
+    )
+    before_host = {} if kernel_enforced else _snapshot_all_host_cli_homes()
+    proc: subprocess.CompletedProcess[Any] | None = None
+    timeout_exc: subprocess.TimeoutExpired | None = None
+    run_exc: Exception | None = None
     try:
-        proc = run_cmd(
-            [bin_path, "--list-models"],
-            stdin=subprocess.DEVNULL,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.STDOUT,
-            text=True,
-            timeout=15,
-            check=False,
-        )
-    except subprocess.TimeoutExpired as exc:
+        try:
+            proc = discovery_run(
+                [bin_path, "--list-models"],
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.STDOUT,
+                text=True,
+                timeout=15,
+                check=False,
+            )
+        except subprocess.TimeoutExpired as exc:
+            timeout_exc = exc
+        except Exception as exc:
+            run_exc = exc
+    finally:
+        after_host = {} if kernel_enforced else _snapshot_all_host_cli_homes()
+    if not kernel_enforced:
+        host_fail = _fail_models_catalog_if_host_changed(before_host, after_host, started)
+        if host_fail is not None:
+            return host_fail
+    elif guard_state.get("host_reason"):
+        fb_reason = guard_state["host_reason"]
+        label = "truncated" if fb_reason == "host_cli_home_truncated" else "mutated"
+        return [
+            CheckResult(
+                id="l2.models.catalog",
+                tier="l2",
+                status="FAIL",
+                duration_ms=int((time.monotonic() - started) * 1000),
+                summary=f"host CLI home {label} during live model discovery ({fb_reason})",
+                detail=fb_reason,
+                failure_domain=fb_reason,
+                remediation="Re-run L2 model discovery in shadow mode and verify host coding-CLI directories.",
+            )
+        ]
+    if run_exc is not None:
+        if isinstance(run_exc, (OSError, UnicodeError, ValueError)):
+            return [
+                CheckResult(
+                    id="l2.models.catalog",
+                    tier="l2",
+                    status="FAIL",
+                    duration_ms=int((time.monotonic() - started) * 1000),
+                    summary=f"cursor-agent --list-models probe failed: {run_exc}",
+                    detail=str(run_exc),
+                    failure_domain="cli_compat",
+                    remediation="Verify cursor-agent executable and output encoding.",
+                )
+            ]
+        raise run_exc
+    if timeout_exc is not None:
         dur = int((time.monotonic() - started) * 1000)
         if record_incidents_flag and ledger is not None:
             record_incident(
                 ledger,
-                text=f"cursor-agent --list-models probe timeout: {exc}",
+                text=f"cursor-agent --list-models probe timeout: {timeout_exc}",
                 runner_id="cursor-mid",
                 binary="cursor-agent",
                 source="l2_probe",
@@ -1864,10 +2415,11 @@ def _probe_models_fallback(
                 status="FAIL",
                 duration_ms=dur,
                 summary="cursor-agent --list-models timed out",
-                detail=str(exc),
+                detail=str(timeout_exc),
                 failure_domain="probe_timeout",
             )
         ]
+    assert proc is not None
 
     if proc.returncode != 0:
         dur = int((time.monotonic() - started) * 1000)
@@ -1962,6 +2514,653 @@ def _probe_models_fallback(
     ]
 
 
+def _proc_stream_text(value: Any) -> str:
+    if isinstance(value, bytes):
+        return value.decode("utf-8", errors="replace")
+    return str(value or "")
+
+
+def _normalize_smoke_text(text: str) -> str:
+    cleaned = v1_driver.strip_ansi(text or "")
+    return re.sub(r"\s+", " ", cleaned).strip()
+
+
+def _looks_like_json_payload(text: str) -> bool:
+    stripped = (text or "").strip()
+    if not stripped:
+        return False
+    if stripped[0] in "{[":
+        return True
+    for line in stripped.splitlines():
+        item = line.strip()
+        if item[:1] in "{[":
+            return True
+    return False
+
+
+def _smoke_content_to_text(content: Any) -> str:
+    parts: list[str] = []
+    stack: list[Any] = [content]
+    while stack:
+        current = stack.pop()
+        if isinstance(current, str):
+            if current:
+                parts.append(current)
+        elif isinstance(current, list):
+            for item in reversed(current):
+                if isinstance(item, str):
+                    stack.append(item)
+                elif isinstance(item, dict):
+                    if isinstance(item.get("text"), str):
+                        stack.append(item["text"])
+                    elif "content" in item:
+                        stack.append(item.get("content"))
+        elif isinstance(current, dict):
+            if isinstance(current.get("text"), str):
+                parts.append(current["text"])
+            elif "content" in current:
+                stack.append(current.get("content"))
+            elif "message" in current:
+                stack.append(current.get("message"))
+    return "\n".join(parts)
+
+
+def _iter_json_values(text: str) -> list[Any]:
+    values: list[Any] = []
+    seen: set[str] = set()
+    candidates = [(text or "").strip()]
+    candidates.extend(line.strip() for line in (text or "").splitlines() if line.strip())
+    for raw in candidates:
+        if not raw or raw in seen or raw[0] not in "{[":
+            continue
+        seen.add(raw)
+        try:
+            parsed = json.loads(raw)
+        except (ValueError, RecursionError):
+            continue
+        if isinstance(parsed, (dict, list)):
+            values.append(parsed)
+    return values
+
+
+def _flatten_json_dicts(value: Any, out: list[dict[str, Any]]) -> None:
+    stack: list[Any] = [value]
+    while stack:
+        current = stack.pop()
+        if isinstance(current, dict):
+            out.append(current)
+        elif isinstance(current, list):
+            for item in reversed(current):
+                if isinstance(item, (dict, list)):
+                    stack.append(item)
+
+
+def _iter_json_objects(text: str) -> list[dict[str, Any]]:
+    objects: list[dict[str, Any]] = []
+    for parsed in _iter_json_values(text):
+        _flatten_json_dicts(parsed, objects)
+    return objects
+
+
+def _json_error_value_nonempty(value: Any) -> bool:
+    if value is None or value is False:
+        return False
+    if isinstance(value, str):
+        return bool(value.strip())
+    if isinstance(value, (list, tuple, dict, set)):
+        return bool(value)
+    return True
+
+
+def _json_value_is_error(value: Any) -> bool:
+    stack: list[Any] = [value]
+    while stack:
+        current = stack.pop()
+        if isinstance(current, dict):
+            if current.get("is_error") is True:
+                return True
+            if str(current.get("type") or "").strip().lower() == "error":
+                return True
+            if _json_error_value_nonempty(current.get("error")):
+                return True
+            for nested in current.values():
+                if isinstance(nested, (dict, list, tuple)):
+                    stack.append(nested)
+        elif isinstance(current, (list, tuple)):
+            for item in current:
+                if isinstance(item, (dict, list, tuple)):
+                    stack.append(item)
+    return False
+
+
+def _json_object_is_error(event: dict[str, Any]) -> bool:
+    return _json_value_is_error(event)
+
+
+def _json_stream_has_error(text: str) -> bool:
+    return any(_json_value_is_error(value) for value in _iter_json_values(text))
+
+
+def _extract_codex_jsonl_assistant(stdout: str) -> tuple[str, bool]:
+    if _json_stream_has_error(stdout):
+        return "", False
+    messages: list[str] = []
+    saw_json = False
+    for event in _iter_json_objects(stdout):
+        saw_json = True
+        if event.get("type") != "item.completed":
+            continue
+        item = event.get("item")
+        if isinstance(item, dict) and item.get("type") == "agent_message" and isinstance(item.get("text"), str):
+            messages.append(item["text"])
+    if messages:
+        return messages[-1], True
+    return "", False if saw_json or _looks_like_json_payload(stdout) else False
+
+
+def _collapse_assistant_and_result_texts(
+    assistant_texts: list[str],
+    result_texts: list[str],
+    other_texts: list[str] = (),
+) -> str:
+    asst = [part for part in assistant_texts if part]
+    res = [part for part in result_texts if part]
+    other = [part for part in other_texts if part]
+    if asst and res:
+        asst_join = "\n".join(asst).strip()
+        asst_concat = "".join(asst).strip()
+        res_last = res[-1].strip()
+        if res_last and all(r.strip() in (asst_join, asst_concat) for r in res):
+            combined = [res_last]
+        else:
+            combined = [*asst, *res]
+    else:
+        combined = [*asst, *res]
+    if other:
+        base_set = {part.strip() for part in combined if part.strip()}
+        for part in other:
+            if part.strip() not in base_set:
+                combined.append(part)
+    return "\n".join(part for part in combined if part)
+
+
+def _extract_json_assistant_channels(stdout: str) -> tuple[str, bool]:
+    if _json_stream_has_error(stdout):
+        return "", False
+    assistant_texts: list[str] = []
+    result_texts: list[str] = []
+    other_texts: list[str] = []
+    saw_channel = False
+    for event in _iter_json_objects(stdout):
+        ev_type = str(event.get("type") or "")
+        if ev_type == "assistant":
+            saw_channel = True
+            message = event.get("message")
+            txt = _smoke_content_to_text(message) or _smoke_content_to_text(event.get("content"))
+            if txt:
+                assistant_texts.append(txt)
+        if ev_type == "result":
+            saw_channel = True
+            txt = _smoke_content_to_text(event.get("result"))
+            if txt:
+                result_texts.append(txt)
+        if "structured_output" in event:
+            saw_channel = True
+            structured = event.get("structured_output")
+            if isinstance(structured, str) and structured:
+                other_texts.append(structured)
+            elif structured is not None:
+                other_texts.append(json.dumps(structured, ensure_ascii=False))
+        assistant = event.get("assistant")
+        if isinstance(assistant, dict):
+            saw_channel = True
+            txt = _smoke_content_to_text(assistant.get("message") or assistant.get("content") or assistant)
+            if txt:
+                assistant_texts.append(txt)
+    joined = _collapse_assistant_and_result_texts(assistant_texts, result_texts, other_texts)
+    if saw_channel:
+        return joined, True
+    return "", False
+
+
+def _extract_omp_jsonl_assistant(stdout: str) -> tuple[str, bool]:
+    if _json_stream_has_error(stdout):
+        return "", False
+    assistant_texts: list[str] = []
+    result_texts: list[str] = []
+    other_texts: list[str] = []
+    saw_channel = False
+    for event in _iter_json_objects(stdout):
+        ev_type = str(event.get("type") or "")
+        message = event.get("message")
+        has_assistant_msg = isinstance(message, dict) and str(message.get("role") or "") == "assistant"
+        if ev_type == "result":
+            saw_channel = True
+            res_txt = _smoke_content_to_text(event.get("result"))
+            msg_txt = _smoke_content_to_text(message.get("content")) if has_assistant_msg else ""
+            if res_txt:
+                result_texts.append(res_txt)
+            if msg_txt and msg_txt.strip() != res_txt.strip():
+                result_texts.append(msg_txt)
+        elif has_assistant_msg:
+            saw_channel = True
+            txt = _smoke_content_to_text(message.get("content"))
+            if txt:
+                assistant_texts.append(txt)
+        elif ev_type == "assistant":
+            saw_channel = True
+            txt = _smoke_content_to_text(message) or _smoke_content_to_text(event.get("content"))
+            if txt:
+                assistant_texts.append(txt)
+        if "structured_output" in event:
+            saw_channel = True
+            structured = event.get("structured_output")
+            if isinstance(structured, str) and structured:
+                other_texts.append(structured)
+            elif structured is not None:
+                other_texts.append(json.dumps(structured, ensure_ascii=False))
+    joined = _collapse_assistant_and_result_texts(assistant_texts, result_texts, other_texts)
+    if saw_channel:
+        return joined, True
+    return "", False
+
+
+_PROMPT_ECHO_RE = re.compile(
+    r"Reply with exactly the token:\s*HFLOW_SMOKE_[0-9a-fA-F]{8}",
+    re.IGNORECASE,
+)
+_ARGV_DUMP_RE = re.compile(
+    r"^(?:Usage:|argv\b|sys\.argv\b|command(?:\s+line)?:)|(?:--single=|--print=).+HFLOW_SMOKE_",
+    re.IGNORECASE,
+)
+
+
+_SMOKE_QUOTE_PAIRS: tuple[tuple[str, str], ...] = (
+    ('"', '"'),
+    ("'", "'"),
+    ("`", "`"),
+    ("“", "”"),
+    ("‘", "’"),
+)
+_PROMPT_PREFIX_RE = re.compile(r"^reply with exactly the token:?\s*", re.IGNORECASE)
+
+
+def _strip_wrapping_quotes(text: str) -> str:
+    cleaned = (text or "").strip()
+    changed = True
+    while cleaned and changed:
+        changed = False
+        for left, right in _SMOKE_QUOTE_PAIRS:
+            if len(cleaned) >= len(left) + len(right) and cleaned.startswith(left) and cleaned.endswith(right):
+                cleaned = cleaned[len(left) : len(cleaned) - len(right)].strip()
+                changed = True
+                break
+    return cleaned
+
+
+def _normalize_smoke_echo_text(text: str) -> str:
+    return _strip_wrapping_quotes(_normalize_smoke_text(text))
+
+
+def _prompt_echo_candidates(prompt: str) -> list[str]:
+    raw = (prompt or "").strip()
+    if not raw:
+        return []
+    lines = [raw]
+    lines.extend(line.strip() for line in raw.splitlines() if line.strip())
+    seen: set[str] = set()
+    out: list[str] = []
+    for item in lines:
+        if item and item not in seen:
+            seen.add(item)
+            out.append(item)
+        quoted = _strip_wrapping_quotes(item)
+        if quoted and quoted not in seen:
+            seen.add(quoted)
+            out.append(quoted)
+    return out
+
+
+def _is_prompt_echo_line(stripped: str, prompt: str) -> bool:
+    candidate = _strip_wrapping_quotes(stripped)
+    if _PROMPT_ECHO_RE.search(stripped) or _PROMPT_ECHO_RE.search(candidate):
+        return True
+    if _PROMPT_PREFIX_RE.match(candidate):
+        return True
+    norm = _normalize_smoke_echo_text(stripped)
+    for echo in _prompt_echo_candidates(prompt):
+        echo_norm = _normalize_smoke_echo_text(echo)
+        if stripped == echo or candidate == echo or norm == echo_norm:
+            return True
+        if stripped.startswith(echo) or candidate.startswith(echo) or echo.startswith(stripped) or echo_norm.startswith(norm):
+            return True
+    return False
+
+
+def _plain_stdout_is_prompt_echo(stdout: str, prompt: str) -> bool:
+    norm_out = _normalize_smoke_echo_text(stdout)
+    if not norm_out:
+        return False
+    if _PROMPT_ECHO_RE.fullmatch(norm_out):
+        return True
+    if _PROMPT_PREFIX_RE.match(norm_out):
+        return True
+    prompt_norm = _normalize_smoke_echo_text(prompt) if prompt else ""
+    if prompt_norm and (norm_out == prompt_norm or prompt_norm in norm_out):
+        return True
+    for echo in _prompt_echo_candidates(prompt):
+        echo_norm = _normalize_smoke_echo_text(echo)
+        if echo_norm and (norm_out == echo_norm or echo_norm in norm_out):
+            return True
+    return False
+
+
+def _extract_plain_smoke_text(stdout: str, stderr: str = "", *, prompt: str = "") -> tuple[str, bool]:
+    del stderr  # plaintext fallback must never treat stderr as assistant text
+    if not (stdout or "").strip():
+        return "", False
+    if _plain_stdout_is_prompt_echo(stdout, prompt):
+        return "", False
+    kept: list[str] = []
+    for line in (stdout or "").splitlines():
+        stripped = line.strip()
+        if not stripped:
+            continue
+        if _is_prompt_echo_line(stripped, prompt):
+            continue
+        if _ARGV_DUMP_RE.search(stripped):
+            continue
+        if stripped.startswith("[") and "HFLOW_SMOKE_" in stripped and "--" in stripped:
+            continue
+        kept.append(stripped)
+    leftover = "\n".join(kept)
+    if not leftover.strip():
+        return "", False
+    if _plain_stdout_is_prompt_echo(leftover, prompt):
+        return "", False
+    leftover_norm = _normalize_smoke_echo_text(leftover)
+    prompt_norm = _normalize_smoke_echo_text(prompt) if prompt else ""
+    if prompt_norm and leftover_norm and leftover_norm in prompt_norm and _normalize_smoke_echo_text(stdout) != leftover_norm:
+        # leftover is only a fragment of the original prompt (e.g. colon-wrapped nonce)
+        return "", False
+    return leftover, True
+
+
+def _resolve_smoke_envelope(cli: str, envelope: str) -> str:
+    if envelope:
+        return envelope.strip()
+    manifest = _load_cli_manifest(cli) if cli else None
+    if manifest is not None:
+        return str(manifest.output.json_envelope or "text")
+    return "text"
+
+
+def extract_assistant_smoke_text(
+    stdout: str,
+    stderr: str,
+    *,
+    cli: str = "",
+    envelope: str = "",
+    prompt: str = "",
+) -> tuple[str, bool]:
+    """Extract the final assistant smoke reply using the executor_manifest output envelope."""
+    env = _resolve_smoke_envelope(cli, envelope).lower()
+    out = stdout or ""
+    err = stderr or ""
+    if env == "codex-jsonl":
+        if _json_stream_has_error(out) or _json_stream_has_error(err):
+            return "", False
+        text, ok = _extract_codex_jsonl_assistant(out)
+        return (text, True) if ok else ("", False)
+    if env in {"claude-json", "stream-json", "json", "jsonl"}:
+        if _json_stream_has_error(out) or _json_stream_has_error(err):
+            return "", False
+        text, ok = _extract_json_assistant_channels(out)
+        if ok:
+            return text, True
+        if not _looks_like_json_payload(out):
+            return _extract_plain_smoke_text(out, err, prompt=prompt)
+        return "", False
+    if env == "omp-jsonl":
+        if _json_stream_has_error(out) or _json_stream_has_error(err):
+            return "", False
+        text, ok = _extract_omp_jsonl_assistant(out)
+        if ok:
+            return text, True
+        if not _looks_like_json_payload(out):
+            return _extract_plain_smoke_text(out, err, prompt=prompt)
+        return "", False
+    return _extract_plain_smoke_text(out, err, prompt=prompt)
+
+
+def _resolve_shadow_claude_alias(slug: str) -> str:
+    raw = str(slug or "").strip()
+    if not raw or model_stack is None:
+        return raw
+    try:
+        alias = model_stack._claude_rolling_alias(raw)
+        if not alias:
+            return raw
+        bound = str(model_stack.claude_alias_targets().get(alias) or "").strip()
+        if not bound:
+            return raw
+        suffix_match = re.search(r"(\[\d+[km]\])$", raw, flags=re.IGNORECASE)
+        if suffix_match:
+            base_bound = re.sub(r"\[\d+[km]\]$", "", bound, flags=re.IGNORECASE).strip() or bound
+            return f"{base_bound}{suffix_match.group(1)}"
+        return bound
+    except Exception:
+        return raw
+
+
+def _smoke_model_slug(smoke_model: str | None, *, cli: str = "") -> str:
+    raw = str(smoke_model or "").strip()
+    if not raw:
+        return ""
+    if ":" in raw:
+        prefix, slug = raw.split(":", 1)
+        pref_low = prefix.strip().lower()
+        if pref_low and "/" not in pref_low:
+            known_prefixes = {
+                "codex", "claude", "cursor", "cursor-agent", "grok", "omp", "agy", "mock",
+                *(k.lower() for k in v1_driver.RUNNERS),
+            }
+            if cli:
+                known_prefixes.add(cli.strip().lower())
+                known_prefixes.add(executor_manifest.canonical_cli_name(cli).lower())
+            recognized = pref_low in known_prefixes or (
+                executor_manifest.canonical_cli_name(pref_low) != pref_low
+            )
+            if not recognized and model_stack is not None:
+                try:
+                    slot_aliases = getattr(model_stack, "SLOT_ALIASES", {}) or {}
+                    if pref_low in {k.lower() for k in slot_aliases}:
+                        recognized = True
+                    elif pref_low in {k.lower() for k in model_stack.DEFAULT_SLOT_RULES}:
+                        recognized = True
+                    else:
+                        st = model_stack.ModelStack()
+                        if (
+                            pref_low in {k.lower() for k in st.executors()}
+                            or pref_low in {k.lower() for k in st.rules()}
+                            or st.runner_executor(raw) is not None
+                        ):
+                            recognized = True
+                except Exception:
+                    pass
+            if recognized:
+                return slug.strip() or raw
+    return raw
+
+
+def _override_cmd_model(cmd: Sequence[str], slug: str, model_flag: str = "--model") -> list[str]:
+    out = [str(part) for part in cmd]
+    flag = str(model_flag or "").strip()
+    if not slug or not flag:
+        return out
+    sep = out.index("--") if "--" in out else None
+    scan_end = sep if sep is not None else len(out)
+    for idx in range(scan_end):
+        token = out[idx]
+        if token == flag and idx + 1 < scan_end and not out[idx + 1].startswith("-"):
+            out[idx + 1] = slug
+            return out
+        if token.startswith(flag + "="):
+            out[idx] = f"{flag}={slug}"
+            return out
+    if sep is not None:
+        return [*out[:sep], flag, slug, *out[sep:]]
+    if out:
+        last = out[-1]
+        return [*out[:-1], flag, slug, last]
+    return [flag, slug]
+
+
+def _normalize_sandbox_mode(sandbox_mode: str | None) -> str:
+    mode = str(sandbox_mode or "shadow").strip().lower()
+    return mode if mode in {"shadow", "host"} else "shadow"
+
+
+def _smoke_model_policy_reason(
+    cli: str,
+    model_id: str,
+    *,
+    catalog: Any = None,
+) -> tuple[str, str]:
+    """Return (reason, failure_domain) when smoke_model is blocked by policy."""
+    target = str(model_id or "").strip()
+    if not target or model_stack is None:
+        return "", ""
+    canon = executor_manifest.canonical_cli_name(cli)
+    if catalog is not None and canon not in CODING_CLI_BINARIES:
+        cat_clis = getattr(catalog, "clis", None)
+        if isinstance(cat_clis, dict):
+            for cli_key, entry in cat_clis.items():
+                entry_bin = str(getattr(entry, "binary", "") or "").strip()
+                if entry_bin and (entry_bin == str(cli).strip() or Path(entry_bin).name == Path(str(cli).strip()).name):
+                    canon = executor_manifest.canonical_cli_name(cli_key)
+                    break
+    stack_cls = getattr(model_stack, "ModelStack", None)
+    reason = ""
+    stack_policy_ready = False
+    if callable(stack_cls):
+        try:
+            stack = stack_cls(catalog=catalog) if catalog is not None else stack_cls()
+        except TypeError:
+            try:
+                stack = stack_cls()
+            except Exception:
+                stack = None
+        except Exception:
+            stack = None
+        if stack is not None:
+            if canon not in CODING_CLI_BINARIES:
+                execs_fn = getattr(stack, "executors", None)
+                if callable(execs_fn):
+                    try:
+                        for cli_key, meta in (execs_fn() or {}).items():
+                            cfg_bin = str((meta or {}).get("bin") or "").strip()
+                            if cfg_bin and (cfg_bin == str(cli).strip() or Path(cfg_bin).name == Path(str(cli).strip()).name):
+                                canon = executor_manifest.canonical_cli_name(cli_key)
+                                break
+                    except Exception:
+                        pass
+            try:
+                disabled_fn = getattr(stack, "disabled_model_reason", None)
+                if callable(disabled_fn):
+                    reason = str(disabled_fn(canon or cli, target) or "")
+                    stack_policy_ready = True
+            except Exception:
+                reason = ""
+                stack_policy_ready = False
+    cursor_banned = False
+    banned_fn = getattr(model_stack, "is_banned_cursor_model", None)
+    if canon == "cursor-agent" and callable(banned_fn):
+        try:
+            cursor_banned = bool(banned_fn(target))
+        except Exception:
+            cursor_banned = False
+    grok_blocked = False
+    if stack_policy_ready and canon == "grok" and not reason:
+        # Catalog-backed ModelStack is authoritative for grok smoke models.
+        if not cursor_banned:
+            return "", ""
+    elif not stack_policy_ready:
+        grok_fn = getattr(model_stack, "is_disallowed_grok_model", None)
+        if canon == "grok" and callable(grok_fn):
+            try:
+                grok_blocked = bool(grok_fn(target))
+            except Exception:
+                grok_blocked = False
+    if not reason and cursor_banned:
+        reason = f"Cursor model '{target}' is blocked by policy (auto/composer)"
+    if not reason and grok_blocked:
+        reason = (
+            "Grok CLI requires a non-fast Grok model with at least 500k context; "
+            f"model '{target}' is not allowed"
+        )
+    if not reason:
+        return "", ""
+    domain = "model_not_found" if "not found" in reason.lower() else "policy_blocked"
+    return reason, domain
+
+
+def _assistant_matches_nonce(assistant_text: str, nonce: str) -> bool:
+    stripped = (assistant_text or "").strip()
+    if stripped == nonce:
+        return True
+    if _normalize_smoke_text(assistant_text) == nonce:
+        return True
+    lines = [line.strip() for line in (assistant_text or "").splitlines() if line.strip()]
+    return len(lines) == 1 and (lines[0] == nonce or _normalize_smoke_text(lines[0]) == nonce)
+
+
+def _sandbox_meta_text(
+    sandbox_mode: str,
+    host_untouched: bool,
+    sandbox_exec_used: bool | None = None,
+) -> str:
+    text = f"sandbox_mode={sandbox_mode}; host_untouched={str(bool(host_untouched)).lower()}"
+    if sandbox_exec_used is not None:
+        text += f"; sandbox_exec_used={str(bool(sandbox_exec_used)).lower()}"
+    return text
+
+
+def _annotate_live_smoke_result(
+    result: CheckResult,
+    *,
+    sandbox_mode: str,
+    host_untouched: bool,
+    sandbox_exec_used: bool | None = None,
+) -> CheckResult:
+    meta = _sandbox_meta_text(sandbox_mode, host_untouched, sandbox_exec_used)
+    summary = result.summary if meta in result.summary else f"{result.summary}; {meta}"
+    detail = result.detail if meta in (result.detail or "") else (f"{result.detail}; {meta}" if result.detail else meta)
+    return CheckResult(
+        id=result.id,
+        tier=result.tier,
+        status=result.status,
+        duration_ms=result.duration_ms,
+        summary=summary,
+        detail=detail,
+        failure_domain=result.failure_domain,
+        remediation=result.remediation,
+    )
+
+
+def _open_readonly_ledger() -> Ledger | None:
+    """Open the persistent ledger in strict read-only mode if it already exists on disk."""
+    from .contracts import default_ledger_path
+
+    db_path = default_ledger_path()
+    if not db_path.is_file():
+        return None
+    try:
+        return Ledger(db_path=db_path, read_only=True)
+    except Exception:
+        return None
+
+
 def _run_live_smoke(
     cli_metas: dict[str, dict[str, Any]],
     *,
@@ -1969,6 +3168,10 @@ def _run_live_smoke(
     ledger: Ledger | None,
     record_incidents_flag: bool,
     run_cmd: Callable[..., subprocess.CompletedProcess[Any]],
+    smoke_model: str | None = None,
+    sandbox_mode: str = "shadow",
+    custom_run_cmd: bool = False,
+    catalog: Any = None,
 ) -> CheckResult:
     started = time.monotonic()
     selected = smoke_runner.strip()
@@ -1978,107 +3181,616 @@ def _run_live_smoke(
             if cli_metas.get(binary, {}).get("healthy"):
                 selected = cand
                 break
+    mode = _normalize_sandbox_mode(sandbox_mode)
+    host_untouched = True
     if not selected:
-        return CheckResult(
-            id="l2.live_smoke",
-            tier="l2",
-            status="SKIP",
-            duration_ms=int((time.monotonic() - started) * 1000),
-            summary="No healthy coding CLI installed for live smoke test",
+        return _annotate_live_smoke_result(
+            CheckResult(
+                id="l2.live_smoke",
+                tier="l2",
+                status="SKIP",
+                duration_ms=int((time.monotonic() - started) * 1000),
+                summary="No healthy coding CLI installed for live smoke test",
+            ),
+            sandbox_mode=mode,
+            host_untouched=host_untouched,
         )
 
     runner_id = resources._runner_id(selected)
-    base_bin = v1_driver.RUNNERS.get(runner_id.split(":", 1)[0], {}).get("bin", runner_id.split(":", 1)[0])
+    base_slot = runner_id.split(":", 1)[0]
+    base_bin = v1_driver.RUNNERS.get(base_slot, {}).get("bin", base_slot)
+    if model_stack is not None:
+        stack_cls_probe = getattr(model_stack, "ModelStack", None)
+        if callable(stack_cls_probe):
+            try:
+                ex = stack_cls_probe().runner_executor(runner_id)
+                if ex is not None and ex[0] in cli_metas:
+                    base_bin = ex[0]
+            except Exception:
+                pass
     if not cli_metas.get(base_bin, {}).get("installed"):
-        return CheckResult(
-            id="l2.live_smoke",
-            tier="l2",
-            status="FAIL",
-            duration_ms=int((time.monotonic() - started) * 1000),
-            summary=f"Requested smoke runner '{selected}' ({base_bin}) is not installed",
-            failure_domain="missing_cli",
-        )
-
-    with tempfile.TemporaryDirectory(prefix="hflow-smoke-") as tmp_dir:
-        tmp_ledger = ledger or Ledger(db_path=Path(tmp_dir) / "smoke.db")
-        rm = ResourceManager(tmp_ledger)
-        profile = rm._profile(runner_id)
-        if profile is None:
-            return CheckResult(
+        return _annotate_live_smoke_result(
+            CheckResult(
                 id="l2.live_smoke",
                 tier="l2",
                 status="FAIL",
                 duration_ms=int((time.monotonic() - started) * 1000),
-                summary=f"Unknown smoke runner: {selected}",
-            )
-        prompt = "Reply with exactly the token: HFLOW_SMOKE_OK"
-        cmd = rm.build_headless_cmd(runner_id, prompt, readonly=profile.supports_readonly)
+                summary=f"Requested smoke runner '{selected}' ({base_bin}) is not installed",
+                failure_domain="missing_cli",
+            ),
+            sandbox_mode=mode,
+            host_untouched=host_untouched,
+        )
+
+    with tempfile.TemporaryDirectory(prefix="hflow-smoke-") as tmp_dir:
+        read_ledger: Ledger | None = ledger if ledger is not None else _open_readonly_ledger()
+        tmp_ledger = read_ledger or Ledger(db_path=Path(tmp_dir) / "smoke.db")
+        write_ledger = ledger if (ledger is not None and record_incidents_flag) else None
+        discovered_catalog = catalog
+        stack_inst = None
+        if discovered_catalog is not None and model_stack is not None:
+            stack_cls = getattr(model_stack, "ModelStack", None)
+            if callable(stack_cls):
+                try:
+                    stack_inst = stack_cls(catalog=discovered_catalog)
+                except Exception:
+                    stack_inst = None
+        cursor_meta = cli_metas.get("cursor-agent") if isinstance(cli_metas.get("cursor-agent"), dict) else None
+        unified_override = (
+            bool(cursor_meta.get("unified_cursor"))
+            if cursor_meta is not None and "unified_cursor" in cursor_meta
+            else None
+        )
+        effort_override = (
+            bool(cursor_meta.get("supports_reasoning_effort"))
+            if cursor_meta is not None and "supports_reasoning_effort" in cursor_meta
+            else None
+        )
+        rm = ResourceManager(
+            tmp_ledger,
+            model_stack_instance=stack_inst,
+            unified_cursor_override=unified_override,
+            cursor_supports_effort_override=effort_override,
+        )
+        canonical_cli = ""
+        executor = None
         try:
-            proc = run_cmd(
-                cmd,
-                cwd=tmp_dir,
-                stdin=subprocess.DEVNULL,
-                stdout=subprocess.PIPE,
-                stderr=subprocess.STDOUT,
-                text=True,
-                timeout=30,
-                check=False,
+            executor = rm._stack().runner_executor(runner_id)
+            if executor is not None:
+                canonical_cli = str(executor[0] or "").strip()
+        except Exception:
+            canonical_cli = ""
+        profile = rm._profile(runner_id)
+        if not canonical_cli and profile is not None:
+            canonical_cli = executor_manifest.canonical_cli_name(profile.binary)
+        probe_cli = canonical_cli or (profile.binary if profile is not None else "")
+        raw_model_slug = _smoke_model_slug(smoke_model, cli=probe_cli)
+        model_slug = raw_model_slug
+        if mode == "shadow" and probe_cli == "claude" and model_slug:
+            model_slug = _resolve_shadow_claude_alias(model_slug)
+        if probe_cli:
+            for policy_target in dict.fromkeys(x for x in (raw_model_slug, model_slug) if x):
+                policy_reason, policy_domain = _smoke_model_policy_reason(
+                    probe_cli,
+                    policy_target,
+                    catalog=discovered_catalog,
+                )
+                if policy_reason:
+                    return _annotate_live_smoke_result(
+                        CheckResult(
+                            id="l2.live_smoke",
+                            tier="l2",
+                            status="FAIL",
+                            duration_ms=int((time.monotonic() - started) * 1000),
+                            summary=f"Live smoke blocked for {runner_id}: {policy_reason}",
+                            detail=policy_reason,
+                            failure_domain=policy_domain or "policy_blocked",
+                        ),
+                        sandbox_mode=mode,
+                        host_untouched=host_untouched,
+                    )
+        effective_runner_id = (
+            f"{probe_cli}:{model_slug}"
+            if (model_slug and probe_cli and runner_id != "mock")
+            else runner_id
+        )
+        if profile is None and effective_runner_id != runner_id:
+            profile = rm._profile(effective_runner_id)
+        if profile is None:
+            dom_missing = "policy_blocked" if executor is not None else ""
+            msg_missing = (
+                f"Live smoke blocked for {selected}: no eligible model meets slot/executor policy"
+                if executor is not None
+                else f"Unknown smoke runner: {selected}"
             )
+            return _annotate_live_smoke_result(
+                CheckResult(
+                    id="l2.live_smoke",
+                    tier="l2",
+                    status="FAIL",
+                    duration_ms=int((time.monotonic() - started) * 1000),
+                    summary=msg_missing,
+                    failure_domain=dom_missing,
+                ),
+                sandbox_mode=mode,
+                host_untouched=host_untouched,
+            )
+        nonce = f"HFLOW_SMOKE_{secrets.token_hex(4)}"
+        prompt = f"Reply with exactly the token: {nonce}"
+        effective_profile = (
+            rm._profile(effective_runner_id)
+            if effective_runner_id != runner_id
+            else profile
+        ) or profile
+        if model_slug and runner_id != "mock":
+            chk_cli = canonical_cli or profile.binary
+            for mkey in v1_driver.model_backoff_keys(rm._stack(), chk_cli, model_slug):
+                try:
+                    mhealth = tmp_ledger.get_runner_health(mkey, host_id="local")
+                except Exception:
+                    mhealth = None
+                if v1_driver.is_health_in_active_backoff(mhealth):
+                    msg = f"Model '{mkey}' is currently in backoff"
+                    return _annotate_live_smoke_result(
+                        CheckResult(
+                            id="l2.live_smoke",
+                            tier="l2",
+                            status="FAIL",
+                            duration_ms=int((time.monotonic() - started) * 1000),
+                            summary=f"Live smoke blocked for {effective_runner_id}: {msg}",
+                            detail=msg,
+                            failure_domain="quota_exhausted",
+                        ),
+                        sandbox_mode=mode,
+                        host_untouched=host_untouched,
+                    )
+        smoke_meta: dict[str, Any] = {}
+        try:
+            cmd = rm.build_headless_cmd(
+                effective_runner_id,
+                prompt,
+                readonly=effective_profile.supports_readonly,
+                telemetry_out=smoke_meta,
+            )
+        except ValueError as exc:
+            msg = str(exc)
+            if "backoff" in msg.lower() or not model_slug or effective_runner_id == runner_id:
+                dom = "quota_exhausted" if "backoff" in msg.lower() else "policy_blocked"
+                return _annotate_live_smoke_result(
+                    CheckResult(
+                        id="l2.live_smoke",
+                        tier="l2",
+                        status="FAIL",
+                        duration_ms=int((time.monotonic() - started) * 1000),
+                        summary=f"Live smoke blocked for {effective_runner_id}: {msg}",
+                        detail=msg,
+                        failure_domain=dom,
+                    ),
+                    sandbox_mode=mode,
+                    host_untouched=host_untouched,
+                )
+            # `_smoke_model_policy_reason` already validated `model_slug`; allow caller-approved
+            # `--model` override to build base CLI flags when static slot rules reject the slug.
+            try:
+                cmd = rm.build_headless_cmd(
+                    runner_id,
+                    prompt,
+                    readonly=profile.supports_readonly,
+                    telemetry_out=smoke_meta,
+                )
+            except ValueError as exc2:
+                msg2 = str(exc2)
+                dom2 = "quota_exhausted" if "backoff" in msg2.lower() else "policy_blocked"
+                return _annotate_live_smoke_result(
+                    CheckResult(
+                        id="l2.live_smoke",
+                        tier="l2",
+                        status="FAIL",
+                        duration_ms=int((time.monotonic() - started) * 1000),
+                        summary=f"Live smoke blocked for {effective_runner_id}: {msg2}",
+                        detail=msg2,
+                        failure_domain=dom2,
+                    ),
+                    sandbox_mode=mode,
+                    host_untouched=host_untouched,
+                )
+        smoke_binary = str(smoke_meta.get("binary") or effective_profile.binary or "")
+        incident_binary = str(canonical_cli or smoke_binary or "")
+        smoke_model = str(model_slug or smoke_meta.get("model_id") or effective_profile.model_id or "")
+        smoke_policy = "explicit" if model_slug else str(smoke_meta.get("policy") or "")
+        target_cmd_model = model_slug or (smoke_model if (mode == "shadow" and runner_id != "mock") else "")
+        if mode == "shadow" and (canonical_cli or profile.binary) == "claude" and target_cmd_model and not model_slug:
+            resolved_shadow_model = _resolve_shadow_claude_alias(target_cmd_model)
+            if resolved_shadow_model != target_cmd_model:
+                policy_reason, policy_domain = _smoke_model_policy_reason(
+                    canonical_cli or profile.binary,
+                    resolved_shadow_model,
+                    catalog=discovered_catalog,
+                )
+                if policy_reason:
+                    return _annotate_live_smoke_result(
+                        CheckResult(
+                            id="l2.live_smoke",
+                            tier="l2",
+                            status="FAIL",
+                            duration_ms=int((time.monotonic() - started) * 1000),
+                            summary=f"Live smoke blocked for {runner_id}: {policy_reason}",
+                            detail=policy_reason,
+                            failure_domain=policy_domain or "policy_blocked",
+                        ),
+                        sandbox_mode=mode,
+                        host_untouched=host_untouched,
+                    )
+                for mkey in v1_driver.model_backoff_keys(rm._stack(), canonical_cli or profile.binary, resolved_shadow_model):
+                    try:
+                        mhealth = tmp_ledger.get_runner_health(mkey, host_id="local")
+                    except Exception:
+                        mhealth = None
+                    if v1_driver.is_health_in_active_backoff(mhealth):
+                        msg = f"Model '{mkey}' is currently in backoff"
+                        return _annotate_live_smoke_result(
+                            CheckResult(
+                                id="l2.live_smoke",
+                                tier="l2",
+                                status="FAIL",
+                                duration_ms=int((time.monotonic() - started) * 1000),
+                                summary=f"Live smoke blocked for {effective_runner_id}: {msg}",
+                                detail=msg,
+                                failure_domain="quota_exhausted",
+                            ),
+                            sandbox_mode=mode,
+                            host_untouched=host_untouched,
+                        )
+                target_cmd_model = resolved_shadow_model
+                smoke_model = resolved_shadow_model
+        exec_info = rm._stack().runner_executor(effective_runner_id)
+        if exec_info is not None:
+            effective_model_flag = str(exec_info[1].get("model_flag") or "").strip()
+        else:
+            manifest = _load_cli_manifest(canonical_cli or effective_profile.binary)
+            effective_model_flag = str(manifest.argv.model_flag or "").strip() if manifest is not None else "--model"
+        if runner_id != "mock" and not effective_model_flag:
+            if model_slug or ":" in runner_id:
+                req_target = model_slug or runner_id.partition(":")[2]
+                msg = (
+                    f"Cannot target requested smoke model '{req_target}' for '{runner_id}' "
+                    "because executor model_flag is empty"
+                )
+                return _annotate_live_smoke_result(
+                    CheckResult(
+                        id="l2.live_smoke",
+                        tier="l2",
+                        status="FAIL",
+                        duration_ms=int((time.monotonic() - started) * 1000),
+                        summary=f"Live smoke blocked for {effective_runner_id}: {msg}",
+                        detail=msg,
+                        failure_domain="policy_blocked",
+                    ),
+                    sandbox_mode=mode,
+                    host_untouched=host_untouched,
+                )
+            if mode == "shadow":
+                msg = (
+                    f"Cannot verify native model for '{effective_runner_id}' in isolated shadow sandbox "
+                    "when model_flag is empty (re-run with --sandbox-mode host or configure model_flag)"
+                )
+                return _annotate_live_smoke_result(
+                    CheckResult(
+                        id="l2.live_smoke",
+                        tier="l2",
+                        status="FAIL",
+                        duration_ms=int((time.monotonic() - started) * 1000),
+                        summary=f"Live smoke blocked for {effective_runner_id}: {msg}",
+                        detail=msg,
+                        failure_domain="policy_blocked",
+                    ),
+                    sandbox_mode=mode,
+                    host_untouched=host_untouched,
+                )
+        if target_cmd_model and effective_model_flag:
+            cmd = _override_cmd_model(cmd, target_cmd_model, model_flag=effective_model_flag)
+        proc: subprocess.CompletedProcess[Any]
+        sandbox_exec_used = False
+        probe_reason = ""
+        host_change_reason = ""
+        class _ShadowProbeRuntimeError(ValueError):
+            """Internal wrapper preserving original exception text from run_shadow_probe."""
+
+        try:
+            if mode == "shadow":
+                use_sandbox_exec = not custom_run_cmd
+                probe = shadow_sandbox.run_shadow_probe(
+                    canonical_cli or profile.binary,
+                    cmd,
+                    model_id=smoke_model,
+                    nonce=nonce,
+                    timeout_secs=30.0,
+                    use_sandbox_exec=use_sandbox_exec,
+                    allow_network=True,
+                    run_cmd=run_cmd if custom_run_cmd else None,
+                )
+                host_untouched = bool(probe.host_untouched)
+                sandbox_exec_used = bool(probe.sandbox_exec_used)
+                probe_reason = str(probe.reason or "")
+                raw_probe_err_reason = str(probe.details.get("probe_error_reason") or probe_reason)
+                if probe_reason in {"host_cli_home_mutated", "host_cli_home_truncated"}:
+                    host_untouched = False
+                    host_change_reason = probe_reason
+                if probe.reason == "timeout" or raw_probe_err_reason == "timeout":
+                    raise subprocess.TimeoutExpired(cmd=cmd, timeout=30)
+                if raw_probe_err_reason.startswith(("os_error:", "probe_error:")):
+                    err_detail = str(probe.details.get("error") or raw_probe_err_reason)
+                    raise _ShadowProbeRuntimeError(err_detail)
+                proc = subprocess.CompletedProcess(
+                    args=list(probe.details.get("cmd") or cmd),
+                    returncode=int(probe.returncode) if probe.returncode is not None else 1,
+                    stdout=str(probe.details.get("stdout") or ""),
+                    stderr=str(probe.details.get("stderr") or ""),
+                )
+            else:
+                before_host = _snapshot_all_host_cli_homes()
+                try:
+                    proc = run_cmd(
+                        cmd,
+                        cwd=tmp_dir,
+                        stdin=subprocess.DEVNULL,
+                        stdout=subprocess.PIPE,
+                        stderr=subprocess.PIPE,
+                        text=True,
+                        timeout=30,
+                        check=False,
+                    )
+                finally:
+                    after_host = _snapshot_all_host_cli_homes()
+                    comparison = _compare_host_cli_homes(before_host, after_host)
+                    host_untouched = bool(comparison.get("host_untouched")) and not bool(comparison.get("truncated"))
+                    host_change_reason = _host_cli_home_change_reason(before_host, after_host)
+                    if host_change_reason:
+                        host_untouched = False
+                        probe_reason = host_change_reason
         except subprocess.TimeoutExpired as exc:
             dur = int((time.monotonic() - started) * 1000)
-            if ledger is not None:
-                rm.record_runtime_failure(runner_id, f"live smoke timeout: {exc}")
-                if record_incidents_flag:
-                    record_incident(
-                        ledger,
-                        text=f"Live smoke timed out for {runner_id}: {exc}",
-                        runner_id=runner_id,
-                        binary=profile.binary,
-                        model_id=profile.model_id,
-                        source="live_smoke",
-                        failure_domain="probe_timeout",
+            if not host_untouched or probe_reason in {"host_cli_home_mutated", "host_cli_home_truncated"}:
+                host_dom = probe_reason if probe_reason in {"host_cli_home_mutated", "host_cli_home_truncated"} else "host_cli_home_mutated"
+                if write_ledger is not None:
+                    rm.record_runtime_failure(
+                        effective_runner_id,
+                        f"live smoke timeout ({host_dom}): {exc}",
+                        binary=smoke_binary,
+                        model_id=smoke_model,
+                        policy=smoke_policy or None,
+                        record_incident=False,
                     )
-            return CheckResult(
+                    record_incident(
+                        write_ledger,
+                        text=f"Live smoke for {effective_runner_id} timed out and violated host isolation ({host_dom}): {exc}",
+                        runner_id=effective_runner_id,
+                        binary=incident_binary,
+                        model_id=smoke_model,
+                        source="live_smoke",
+                        failure_domain=host_dom,
+                    )
+                return _annotate_live_smoke_result(
+                    CheckResult(
+                        id="l2.live_smoke",
+                        tier="l2",
+                        status="FAIL",
+                        duration_ms=dur,
+                        summary=f"Live smoke for {runner_id} timed out and violated host isolation ({host_dom})",
+                        detail=str(exc),
+                        failure_domain=host_dom,
+                    ),
+                    sandbox_mode=mode,
+                    host_untouched=False,
+                    sandbox_exec_used=sandbox_exec_used if mode == "shadow" else None,
+                )
+            if write_ledger is not None:
+                rm.record_runtime_failure(
+                    effective_runner_id,
+                    f"live smoke timeout: {exc}",
+                    binary=smoke_binary,
+                    model_id=smoke_model,
+                    policy=smoke_policy or None,
+                    record_incident=False,
+                )
+                record_incident(
+                    write_ledger,
+                    text=f"Live smoke timed out for {effective_runner_id}: {exc}",
+                    runner_id=effective_runner_id,
+                    binary=incident_binary,
+                    model_id=smoke_model,
+                    source="live_smoke",
+                    failure_domain="probe_timeout",
+                )
+            return _annotate_live_smoke_result(
+                CheckResult(
+                    id="l2.live_smoke",
+                    tier="l2",
+                    status="FAIL",
+                    duration_ms=dur,
+                    summary=f"Live smoke timed out for {runner_id} (30s)",
+                    detail=str(exc),
+                    failure_domain="probe_timeout",
+                ),
+                sandbox_mode=mode,
+                host_untouched=host_untouched,
+                sandbox_exec_used=sandbox_exec_used if mode == "shadow" else None,
+            )
+        except (OSError, UnicodeError, ValueError) as exc:
+            dur = int((time.monotonic() - started) * 1000)
+            err_label = str(exc) if isinstance(exc, _ShadowProbeRuntimeError) else f"{exc.__class__.__name__}: {exc}"
+            if not host_untouched or probe_reason in {"host_cli_home_mutated", "host_cli_home_truncated"}:
+                host_dom = probe_reason if probe_reason in {"host_cli_home_mutated", "host_cli_home_truncated"} else "host_cli_home_mutated"
+                if write_ledger is not None:
+                    rm.record_runtime_failure(
+                        effective_runner_id,
+                        f"live smoke error ({host_dom}): {err_label}",
+                        binary=smoke_binary,
+                        model_id=smoke_model,
+                        policy=smoke_policy or None,
+                        record_incident=False,
+                    )
+                    record_incident(
+                        write_ledger,
+                        text=f"Live smoke for {effective_runner_id} failed and violated host isolation ({host_dom}): {err_label}",
+                        runner_id=effective_runner_id,
+                        binary=incident_binary,
+                        model_id=smoke_model,
+                        source="live_smoke",
+                        failure_domain=host_dom,
+                    )
+                return _annotate_live_smoke_result(
+                    CheckResult(
+                        id="l2.live_smoke",
+                        tier="l2",
+                        status="FAIL",
+                        duration_ms=dur,
+                        summary=f"Live smoke for {runner_id} failed and violated host isolation ({host_dom})",
+                        detail=err_label,
+                        failure_domain=host_dom,
+                    ),
+                    sandbox_mode=mode,
+                    host_untouched=False,
+                    sandbox_exec_used=sandbox_exec_used if mode == "shadow" else None,
+                )
+            if write_ledger is not None:
+                rm.record_runtime_failure(
+                    effective_runner_id,
+                    f"live smoke error ({err_label})",
+                    binary=smoke_binary,
+                    model_id=smoke_model,
+                    policy=smoke_policy or None,
+                    record_incident=False,
+                )
+                record_incident(
+                    write_ledger,
+                    text=f"Live smoke for {effective_runner_id} failed ({err_label})",
+                    runner_id=effective_runner_id,
+                    binary=incident_binary,
+                    model_id=smoke_model,
+                    source="live_smoke",
+                    failure_domain="cli_compat",
+                )
+            return _annotate_live_smoke_result(
+                CheckResult(
+                    id="l2.live_smoke",
+                    tier="l2",
+                    status="FAIL",
+                    duration_ms=dur,
+                    summary=f"Live smoke for {runner_id} failed ({err_label})",
+                    detail=err_label,
+                    failure_domain="cli_compat",
+                ),
+                sandbox_mode=mode,
+                host_untouched=host_untouched,
+                sandbox_exec_used=sandbox_exec_used if mode == "shadow" else None,
+            )
+
+        stdout = _proc_stream_text(proc.stdout)
+        stderr = _proc_stream_text(proc.stderr)
+        out = _combined_text(proc)
+        dur = int((time.monotonic() - started) * 1000)
+        assistant_text, parsed_ok = extract_assistant_smoke_text(
+            stdout, stderr, cli=canonical_cli or profile.binary, prompt=prompt,
+        )
+        raw_norm = _normalize_smoke_text(out)
+        nonce_in_assistant = _assistant_matches_nonce(assistant_text, nonce)
+        nonce_in_raw = nonce in raw_norm
+        sandbox_supported = bool(shadow_sandbox.is_sandbox_exec_available())
+        sandbox_missing = (
+            mode == "shadow"
+            and not custom_run_cmd
+            and sandbox_supported
+            and not sandbox_exec_used
+        )
+        if (
+            proc.returncode == 0
+            and parsed_ok
+            and nonce_in_assistant
+            and host_untouched
+            and not sandbox_missing
+            and probe_reason not in {"protected_host_cli_home", "host_cli_home_mutated", "host_cli_home_truncated"}
+        ):
+            if write_ledger is not None and hasattr(write_ledger, "resolve_incidents_for_binary"):
+                for bin_key in dict.fromkeys(b for b in (incident_binary, smoke_binary) if b):
+                    write_ledger.resolve_incidents_for_binary(bin_key, ("cli_flag_drift", "cli_flag_deprecation"))
+            return _annotate_live_smoke_result(
+                CheckResult(
+                    id="l2.live_smoke",
+                    tier="l2",
+                    status="PASS",
+                    duration_ms=dur,
+                    summary=f"Live smoke passed for {runner_id} ({dur}ms)",
+                ),
+                sandbox_mode=mode,
+                host_untouched=host_untouched,
+                sandbox_exec_used=sandbox_exec_used if mode == "shadow" else None,
+            )
+        diag = "live_smoke"
+        if (
+            not host_untouched
+            or probe_reason in {"host_cli_home_mutated", "host_cli_home_truncated"}
+            or host_change_reason in {"host_cli_home_mutated", "host_cli_home_truncated"}
+        ):
+            if probe_reason == "host_cli_home_truncated" or host_change_reason == "host_cli_home_truncated":
+                diag = "host_cli_home_truncated"
+            else:
+                diag = "host_cli_home_mutated"
+        elif probe_reason == "protected_host_cli_home":
+            diag = "protected_host_cli_home"
+        elif sandbox_missing:
+            diag = "sandbox_exec_unused"
+        elif nonce_in_raw and not nonce_in_assistant:
+            diag = "smoke_echo_only"
+        elif not parsed_ok:
+            diag = "smoke_parse_error"
+        elif proc.returncode == 0 and not nonce_in_assistant:
+            diag = "smoke_echo_only" if nonce_in_raw else "smoke_parse_error"
+        _HOST_AND_SANDBOX_DOMAINS = {
+            "host_cli_home_mutated",
+            "host_cli_home_truncated",
+            "protected_host_cli_home",
+            "sandbox_exec_unused",
+        }
+        if write_ledger is not None:
+            health = rm.record_runtime_failure(
+                effective_runner_id,
+                out or f"exit={proc.returncode}",
+                binary=smoke_binary,
+                model_id=smoke_model,
+                policy=smoke_policy or None,
+                record_incident=False,
+            )
+            dom = diag if diag in _HOST_AND_SANDBOX_DOMAINS else (health.failure_domain or diag)
+            record_incident(
+                write_ledger,
+                text=out or f"live smoke exited {proc.returncode} without assistant nonce ({diag})",
+                runner_id=effective_runner_id,
+                binary=incident_binary,
+                model_id=smoke_model,
+                source="live_smoke",
+                failure_domain=dom,
+            )
+        return _annotate_live_smoke_result(
+            CheckResult(
                 id="l2.live_smoke",
                 tier="l2",
                 status="FAIL",
                 duration_ms=dur,
-                summary=f"Live smoke timed out for {runner_id} (30s)",
-                detail=str(exc),
-                failure_domain="probe_timeout",
-            )
-
-        out = _combined_text(proc)
-        dur = int((time.monotonic() - started) * 1000)
-        if proc.returncode == 0 and "HFLOW_SMOKE_OK" in out:
-            return CheckResult(
-                id="l2.live_smoke",
-                tier="l2",
-                status="PASS",
-                duration_ms=dur,
-                summary=f"Live smoke passed for {runner_id} ({dur}ms)",
-            )
-        if ledger is not None:
-            health = rm.record_runtime_failure(runner_id, out or f"exit={proc.returncode}")
-            dom = health.failure_domain or "live_smoke_error"
-            if record_incidents_flag:
-                record_incident(
-                    ledger,
-                    text=out or f"live smoke exited {proc.returncode} without HFLOW_SMOKE_OK",
-                    runner_id=runner_id,
-                    binary=profile.binary,
-                    model_id=profile.model_id,
-                    source="live_smoke",
-                    failure_domain=dom,
-                )
-        return CheckResult(
-            id="l2.live_smoke",
-            tier="l2",
-            status="FAIL",
-            duration_ms=dur,
-            summary=f"Live smoke failed for {runner_id} (exit={proc.returncode})",
-            detail=redact_incident_text(out),
-            failure_domain="live_smoke",
+                summary=f"Live smoke failed for {runner_id} (exit={proc.returncode}, {diag})",
+                detail=f"{diag}: {redact_incident_text(out)}",
+                failure_domain=(
+                    diag
+                    if diag in (
+                        _HOST_AND_SANDBOX_DOMAINS
+                        | {"smoke_echo_only", "smoke_parse_error", "policy_blocked", "model_not_found"}
+                    )
+                    else "live_smoke"
+                ),
+            ),
+            sandbox_mode=mode,
+            host_untouched=host_untouched,
+            sandbox_exec_used=sandbox_exec_used if mode == "shadow" else None,
         )
 
 
@@ -2088,14 +3800,17 @@ def run_l2_probes(
     require_clis: Sequence[str] = (),
     live_smoke: bool = False,
     smoke_runner: str = "",
+    smoke_model: str | None = None,
     record_incidents: bool = True,
     which: Callable[[str], str | None] | None = None,
     run_cmd: Callable[..., subprocess.CompletedProcess[Any]] | None = None,
+    sandbox_mode: str = "shadow",
 ) -> list[CheckResult]:
     """Run parallel live host, CLI adapter contract, and model catalog probes."""
     which_fn = which or shutil.which
     is_custom_which = which is not None
     run_fn = run_cmd or subprocess.run
+    mode = _normalize_sandbox_mode(sandbox_mode)
 
     require_binaries: set[str] = set()
     for name in require_clis:
@@ -2118,7 +3833,15 @@ def run_l2_probes(
         git_path = which_fn("git")
         if not git_path:
             return "FAIL", "git executable not found", "", "missing_cli", "Install git on PATH."
-        proc = run_fn([git_path, "--version"], stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, timeout=5, check=False)
+        proc = run_fn(
+            [git_path, "--version"],
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            text=True,
+            timeout=5,
+            check=False,
+        )
         if proc.returncode != 0:
             return "FAIL", f"git --version exited {proc.returncode}", _combined_text(proc), "cli_compat", ""
         return "PASS", _extract_version_line(proc) or "git available", "", "", ""
@@ -2129,6 +3852,37 @@ def run_l2_probes(
     # Parallel probes: hc, herdr-app, and each unique coding CLI binary ONCE
     cli_checks: dict[str, CheckResult] = {}
     cli_metas: dict[str, dict[str, Any]] = {}
+
+    configured_bins: dict[str, str] = {}
+    if model_stack is not None:
+        stack_cls_l2 = getattr(model_stack, "ModelStack", None)
+        if callable(stack_cls_l2):
+            try:
+                for cli_key, meta_cfg in (stack_cls_l2().executors() or {}).items():
+                    cfg_bin = str((meta_cfg or {}).get("bin") or "").strip()
+                    if cfg_bin and cfg_bin != cli_key:
+                        configured_bins[cli_key] = cfg_bin
+            except Exception:
+                pass
+
+    used_configured_bin: dict[str, bool] = {}
+
+    def _find_cli_binary(binary: str) -> str | None:
+        cfg_bin = configured_bins.get(binary)
+        if cfg_bin:
+            found_cfg = _find_binary(cfg_bin, which_fn, is_custom_which=is_custom_which)
+            if found_cfg:
+                used_configured_bin[binary] = True
+                return found_cfg
+            if not is_custom_which:
+                p = Path(cfg_bin).expanduser()
+                if p.is_file() and os.access(p, os.X_OK):
+                    used_configured_bin[binary] = True
+                    return str(p)
+            used_configured_bin[binary] = False
+            return _find_binary(binary, which_fn, is_custom_which=is_custom_which)
+        used_configured_bin[binary] = True
+        return _find_binary(binary, which_fn, is_custom_which=is_custom_which)
 
     with concurrent.futures.ThreadPoolExecutor(max_workers=8) as pool:
         hc_fut = pool.submit(
@@ -2147,9 +3901,10 @@ def run_l2_probes(
             pool.submit(
                 _probe_single_cli,
                 binary,
-                _find_binary(binary, which_fn, is_custom_which=is_custom_which),
+                _find_cli_binary(binary),
                 required=(binary in require_binaries),
                 run_cmd=run_fn,
+                sandbox_mode=mode,
             ): binary
             for binary in CODING_CLI_BINARIES
         }
@@ -2199,8 +3954,27 @@ def run_l2_probes(
                     source="l2_probe",
                     failure_domain=chk.failure_domain,
                 )
+            elif chk.status == "WARN" and chk.failure_domain == "cli_flag_deprecation":
+                record_incident(
+                    ledger,
+                    text=chk.detail or chk.summary,
+                    runner_id=_CLI_PRIMARY_RUNNER.get(binary, binary),
+                    binary=binary,
+                    cli_version=str(meta.get("version", "")),
+                    source="l2_probe",
+                    failure_domain="cli_flag_deprecation",
+                )
             elif chk.status == "PASS":
-                ledger.resolve_incidents_for_binary(binary, ("cli_flag_drift",))
+                cfg_bin_val = configured_bins.get(binary, "")
+                if cfg_bin_val:
+                    # Only auto-resolve when L2 actually probed the configured wrapper binary,
+                    # never when it fell back to a different binary on PATH.
+                    if used_configured_bin.get(binary, False):
+                        probed_path = str(meta.get("path") or "").strip()
+                        for bin_key in dict.fromkeys(b for b in (binary, cfg_bin_val, probed_path) if b):
+                            ledger.resolve_incidents_for_binary(bin_key, ("cli_flag_drift", "cli_flag_deprecation"))
+                else:
+                    ledger.resolve_incidents_for_binary(binary, ("cli_flag_drift", "cli_flag_deprecation"))
 
     if not installed_names:
         results.append(
@@ -2225,14 +3999,32 @@ def run_l2_probes(
         )
 
     # Live model catalog sanity (once per listable CLI)
+    discovered_catalog_box: dict[str, Any] = {}
+    bin_to_cli: dict[str, str] = {}
+    for cli_key, cfg_bin in configured_bins.items():
+        bin_to_cli[cfg_bin] = cli_key
+        bin_to_cli[Path(cfg_bin).name] = cli_key
+    for cli_key, meta_item in cli_metas.items():
+        resolved_path = str((meta_item or {}).get("path") or "").strip()
+        if resolved_path:
+            bin_to_cli[resolved_path] = cli_key
+            bin_to_cli[Path(resolved_path).name] = cli_key
+    discovery_which = (
+        (lambda name: _find_cli_binary(name) if name in configured_bins else which_fn(name))
+        if configured_bins
+        else which_fn
+    )
     if model_stack is not None:
         results.extend(
             _probe_models_with_stack(
                 cli_metas,
                 ledger=ledger,
                 record_incidents_flag=record_incidents,
-                which_fn=which_fn,
+                which_fn=discovery_which,
                 run_cmd=run_fn,
+                sandbox_mode=mode,
+                discovered_catalog_out=discovered_catalog_box,
+                bin_to_cli=bin_to_cli,
             )
         )
     else:
@@ -2242,6 +4034,7 @@ def run_l2_probes(
                 ledger=ledger,
                 record_incidents_flag=record_incidents,
                 run_cmd=run_fn,
+                sandbox_mode=mode,
             )
         )
 
@@ -2287,6 +4080,10 @@ def run_l2_probes(
                 ledger=ledger,
                 record_incidents_flag=record_incidents,
                 run_cmd=run_fn,
+                smoke_model=smoke_model,
+                sandbox_mode=mode,
+                custom_run_cmd=run_cmd is not None,
+                catalog=discovered_catalog_box.get("catalog"),
             )
         )
 
@@ -2308,12 +4105,24 @@ def _recommend_for_group(
     inc_id = str(primary["incident_id"])
     runner_id = str(primary.get("runner_id") or binary or "")
     cli_ver = str(primary.get("cli_version") or "")
-    priority = "high" if (category in ("cli_flag_drift", "model_not_found") or total_count >= 2) else "medium"
+    priority = "high" if (category in ("cli_flag_drift", "model_not_found", "model_retirement") or total_count >= 2) else "medium"
 
     if category == "model_not_found":
         summary = f"Model not found on {binary or runner_id} ({total_count}x): {primary.get('model_id') or primary.get('excerpt_redacted', '')[:80]}"
         action = "Refresh local model catalog and roll forward to the strongest live candidate."
         command = "hflow models refresh && hflow evolve apply"
+    elif category == "model_retirement":
+        summary = f"Retired model on {binary or runner_id} ({total_count}x): {primary.get('model_id') or primary.get('excerpt_redacted', '')[:80]}"
+        action = "Refresh the local catalog (read-only) and re-probe L2; do not pin or update host CLIs."
+        command = "hflow models refresh && hflow selftest --tier l2"
+    elif category == "model_drift":
+        summary = f"Model drift on {binary or runner_id} ({total_count}x)"
+        action = "Re-run the read-only model catalog probe and compare live IDs against current pins."
+        command = "hflow models show && hflow selftest --tier l2"
+    elif category == "cli_flag_deprecation":
+        summary = f"Deprecated CLI flag on {binary or runner_id} ({total_count}x)"
+        action = "Re-read CLI --help (stdout+stderr) and record deprecation warnings; do not update the host CLI."
+        command = "hflow selftest --tier l2"
     elif category == "cli_flag_drift":
         ver_note = f" v{cli_ver}" if cli_ver else ""
         summary = f"CLI flag drift on {binary or runner_id}{ver_note} ({total_count}x)"
@@ -2350,11 +4159,11 @@ def _recommend_for_group(
     }
 
 
-def run_l3_audit(ledger: Ledger) -> tuple[list[CheckResult], list[dict[str, Any]]]:
+def run_l3_audit(ledger: Ledger | None) -> tuple[list[CheckResult], list[dict[str, Any]]]:
     """Analyze open local incidents and telemetry to produce actionable evolution recommendations."""
     started = time.monotonic()
-    open_incidents = ledger.list_incidents(status="open", limit=200)
-    all_incidents = ledger.list_incidents(status=None, limit=200)
+    open_incidents = ledger.list_incidents(status="open", limit=200) if ledger is not None else []
+    all_incidents = ledger.list_incidents(status=None, limit=200) if ledger is not None else []
 
     grouped: dict[tuple[str, str, str], list[dict[str, Any]]] = {}
     for inc in open_incidents:
@@ -2471,6 +4280,12 @@ def run_l3_audit(ledger: Ledger) -> tuple[list[CheckResult], list[dict[str, Any]
     return checks, recommendations
 
 
+def recommend_evolutions(ledger: Ledger) -> list[dict[str, Any]]:
+    """Return actionable read-only/probe evolution recommendations from the L3 audit."""
+    _checks, recommendations = run_l3_audit(ledger)
+    return recommendations
+
+
 def export_incident_fixture(
     ledger: Ledger,
     incident_id: str,
@@ -2547,17 +4362,26 @@ def apply_local_evolution(
     passed_binaries = {
         chk.id.removeprefix("l2.cli.")
         for chk in l2_checks
-        if chk.id.startswith("l2.cli.") and chk.status == "PASS"
+        if chk.id.startswith("l2.cli.") and chk.status in ("PASS", "WARN")
     }
     models_ok = any(chk.id == "l2.models.catalog" and chk.status in ("PASS", "SKIP") for chk in l2_checks)
 
     cleared_runners: list[str] = []
     rm = ResourceManager(ledger)
+    now = time.time()
     for health in ledger.list_runner_health():
         if health.status == "healthy":
             continue
         profile = rm._profile(health.runner_id)
         if profile is None:
+            continue
+        domain = str(health.failure_domain or "").strip().lower()
+        retry_after = float(health.retry_after or 0.0)
+        retry_expired = retry_after <= now
+        # Keep quota backoff intact; only clear cli_compat / probe_timeout / expired retry_after.
+        if domain == "quota_exhausted" and not retry_expired:
+            continue
+        if not retry_expired and domain not in ("cli_compat", "probe_timeout"):
             continue
         if profile.binary in passed_binaries and (profile.binary != "cursor-agent" or models_ok):
             ledger.upsert_runner_health(
@@ -2674,10 +4498,12 @@ def run_selftest(
     require_clis: Sequence[str] = (),
     live_smoke: bool = False,
     smoke_runner: str = "",
+    smoke_model: str | None = None,
     record_incidents: bool = True,
     ledger: Ledger | None = None,
     which: Callable[[str], str | None] | None = None,
     run_cmd: Callable[..., subprocess.CompletedProcess[Any]] | None = None,
+    sandbox_mode: str = "shadow",
 ) -> SelftestReport:
     """Run staircase selftest tier(s) and return a structured SelftestReport."""
     norm_tier = (tier or "l0").strip().lower()
@@ -2705,28 +4531,59 @@ def run_selftest(
             return repo_res
         return run_builtin_l1()
 
+    def _protected_hflow_home_failure(tier_name: str) -> CheckResult | None:
+        from .contracts import default_ledger_path
+
+        db_path = default_ledger_path()
+        resolved_home = shadow_sandbox._resolved_hflow_home(None)
+        if (
+            shadow_sandbox.path_inside_protected_cli_home(resolved_home)
+            or shadow_sandbox.path_inside_protected_cli_home(db_path.parent)
+            or shadow_sandbox.path_inside_protected_cli_home(db_path)
+        ):
+            return CheckResult(
+                id=f"{tier_name}.sandbox.hflow_home",
+                tier=tier_name,
+                status="FAIL",
+                duration_ms=0,
+                summary=f"HFLOW_HOME ({resolved_home}) lies inside a protected host CLI home directory",
+                detail="protected_host_cli_home",
+                failure_domain="protected_host_cli_home",
+            )
+        return None
+
     if norm_tier == "l0":
         checks.extend(_run_l0())
     elif norm_tier == "l1":
         checks.extend(_run_l1())
     elif norm_tier == "l2":
-        active_ledger = ledger if ledger is not None else (Ledger() if record_incidents else None)
-        checks.extend(
-            run_l2_probes(
-                ledger=active_ledger,
-                require_clis=require_clis,
-                live_smoke=live_smoke,
-                smoke_runner=smoke_runner,
-                record_incidents=record_incidents,
-                which=which,
-                run_cmd=run_cmd,
+        guard_fail = _protected_hflow_home_failure("l2") if ledger is None else None
+        if guard_fail is not None:
+            checks.append(guard_fail)
+        else:
+            active_ledger = ledger if ledger is not None else (Ledger() if record_incidents else None)
+            checks.extend(
+                run_l2_probes(
+                    ledger=active_ledger,
+                    require_clis=require_clis,
+                    live_smoke=live_smoke,
+                    smoke_runner=smoke_runner,
+                    smoke_model=smoke_model,
+                    record_incidents=record_incidents,
+                    which=which,
+                    run_cmd=run_cmd,
+                    sandbox_mode=sandbox_mode,
+                )
             )
-        )
     elif norm_tier == "l3":
-        active_ledger = ledger if ledger is not None else Ledger()
-        l3_checks, recs = run_l3_audit(active_ledger)
-        checks.extend(l3_checks)
-        recommendations.extend(recs)
+        guard_fail = _protected_hflow_home_failure("l3") if (ledger is None and record_incidents) else None
+        if guard_fail is not None:
+            checks.append(guard_fail)
+        else:
+            active_ledger = ledger if ledger is not None else (Ledger() if record_incidents else _open_readonly_ledger())
+            l3_checks, recs = run_l3_audit(active_ledger)
+            checks.extend(l3_checks)
+            recommendations.extend(recs)
     elif norm_tier == "all-offline":
         l0_res = _run_l0()
         checks.extend(l0_res)
@@ -2737,21 +4594,28 @@ def run_selftest(
         checks.extend(l0_res)
         if all(c.status != "FAIL" for c in l0_res):
             checks.extend(_run_l1())
-            active_ledger = ledger if ledger is not None else Ledger()
-            checks.extend(
-                run_l2_probes(
-                    ledger=active_ledger,
-                    require_clis=require_clis,
-                    live_smoke=live_smoke,
-                    smoke_runner=smoke_runner,
-                    record_incidents=record_incidents,
-                    which=which,
-                    run_cmd=run_cmd,
+            guard_fail = _protected_hflow_home_failure("l2") if ledger is None else None
+            if guard_fail is not None:
+                checks.append(guard_fail)
+            else:
+                active_ledger = ledger if ledger is not None else (Ledger() if record_incidents else None)
+                checks.extend(
+                    run_l2_probes(
+                        ledger=active_ledger,
+                        require_clis=require_clis,
+                        live_smoke=live_smoke,
+                        smoke_runner=smoke_runner,
+                        smoke_model=smoke_model,
+                        record_incidents=record_incidents,
+                        which=which,
+                        run_cmd=run_cmd,
+                        sandbox_mode=sandbox_mode,
+                    )
                 )
-            )
-            l3_checks, recs = run_l3_audit(active_ledger)
-            checks.extend(l3_checks)
-            recommendations.extend(recs)
+                l3_ledger = active_ledger if active_ledger is not None else _open_readonly_ledger()
+                l3_checks, recs = run_l3_audit(l3_ledger)
+                checks.extend(l3_checks)
+                recommendations.extend(recs)
 
     counts = _count_checks(checks)
     duration_ms = int((time.monotonic() - started) * 1000)
@@ -2844,6 +4708,8 @@ __all__ = [
     "classify_incident",
     "exit_code_for_report",
     "export_incident_fixture",
+    "extract_assistant_smoke_text",
+    "recommend_evolutions",
     "format_doctor_report",
     "format_selftest_report",
     "record_incident",

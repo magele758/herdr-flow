@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import inspect
 import json
 import os
 from pathlib import Path
@@ -16,7 +17,7 @@ import time
 from dataclasses import replace
 from typing import Any
 
-from . import contracts, memory as memory_ops, resources, v1_driver
+from . import contracts, memory as memory_ops, model_stack, resources, v1_driver
 from .comms import EventComms
 from .contracts import (
     AuditVerdict, ENV_HFLOW_LEDGER_DB, ExecutionSpec, FleetNode, VerifyResult,
@@ -24,7 +25,7 @@ from .contracts import (
 )
 from .fleet import GitBranchHub, RemoteTmuxExecutor, select_node
 from .formations import WorkerTask
-from .ledger import Ledger
+from .ledger import Ledger, LedgerError
 from .memory import SharedMemory
 from .qa_closeout import runner_family
 from .resources import ResourceManager
@@ -122,6 +123,1050 @@ class HerdrFleetWorkerExecutor:
         return self._abort_event.is_set()
 
     @staticmethod
+    def _json_event_error_text(event: dict[str, Any]) -> str:
+        """Collect quota-relevant strings from a non-assistant JSON/JSONL event."""
+        parts: list[str] = []
+        ev_type = str(event.get("type") or "")
+        if ev_type:
+            parts.append(ev_type)
+        def _collect_error_value(val: Any, depth: int = 0) -> None:
+            if depth > 4 or val is None or isinstance(val, bool):
+                return
+            if isinstance(val, str):
+                if val.strip():
+                    parts.append(val)
+            elif isinstance(val, int):
+                parts.append(str(val))
+            elif isinstance(val, list):
+                for entry in val:
+                    _collect_error_value(entry, depth + 1)
+            elif isinstance(val, dict):
+                for k in (
+                    "error", "errors", "short_error", "message", "reason", "detail",
+                    "subtype", "code", "type", "text",
+                ):
+                    if k in val:
+                        _collect_error_value(val[k], depth + 1)
+
+        for key in ("error", "errors", "short_error", "message", "reason", "detail", "subtype", "code"):
+            if key in event:
+                _collect_error_value(event.get(key), depth=0)
+        item = event.get("item")
+        if isinstance(item, dict):
+            item_type = str(item.get("type") or "")
+            if item_type:
+                parts.append(item_type)
+            for key in ("error", "errors", "short_error", "message", "text", "reason", "code"):
+                if key in item:
+                    _collect_error_value(item.get(key), depth=0)
+        return " ".join(parts)
+
+    @staticmethod
+    def _reject_json_constant(token: str) -> Any:
+        raise ValueError(f"Non-RFC8259 JSON constant: {token}")
+
+    @staticmethod
+    def _is_errorish_json_event(event: dict[str, Any]) -> bool:
+        ev_type = str(event.get("type") or "").strip().lower()
+        item = event.get("item") if isinstance(event.get("item"), dict) else {}
+        item_type = str(item.get("type") or "").strip().lower()
+        if ev_type in {"assistant", "user", "system", "init", "thread.started", "turn.started", "item.started"}:
+            return False
+        if ev_type == "item.completed" and item_type == "agent_message":
+            return False
+        return (
+            ev_type in {"error", "turn.failed", "rate_limit", "rate_limit_event"}
+            or "rate_limit" in ev_type
+            or ev_type.endswith(".failed")
+            or ev_type.endswith("_failed")
+            or bool(event.get("is_error"))
+            or item_type in {"error", "turn.failed"}
+            or (ev_type == "result" and bool(event.get("is_error") or event.get("error") or event.get("errors")))
+            or (not ev_type and bool(event.get("error") or event.get("short_error")))
+        )
+
+    _NON_ERROR_JSONL_MARKERS = (
+        '"command_execution"',
+        '"aggregated_output"',
+        '"agent_message"',
+        '"type":"item.completed"',
+        '"type": "item.completed"',
+        '"type":"item.started"',
+        '"type": "item.started"',
+        '"type":"assistant"',
+        '"type": "assistant"',
+        '"type":"thread.started"',
+        '"type": "thread.started"',
+        '"type":"turn.started"',
+        '"type": "turn.started"',
+    )
+    _ERROR_JSONL_MARKERS = (
+        '"type":"error"',
+        '"type": "error"',
+        '"type":"turn.failed"',
+        '"type": "turn.failed"',
+        '"is_error":true',
+        '"is_error": true',
+        '"short_error"',
+    )
+
+    _JSON_OUTSIDE_STR_CHARS = frozenset('{}[]:," \t\r\n0123456789.-+eEtruefalsn')
+    _JSON_NUMBER_RE = re.compile(r"-?(?:0|[1-9][0-9]*)(?:\.[0-9]+)?(?:[eE][+-]?[0-9]+)?", re.ASCII)
+    _JSON_NUM_PREFIX_RE = re.compile(
+        r"-(?:(?:0|[1-9][0-9]*)(?:\.[0-9]*)?(?:[eE][+-]?[0-9]*)?)?"
+        r"|(?:0|[1-9][0-9]*)(?:\.[0-9]*)?(?:[eE][+-]?[0-9]*)?",
+        re.ASCII,
+    )
+    _JSON_NUM_SPAN_RE = re.compile(r"[-0-9.+eE]+", re.ASCII)
+
+    @staticmethod
+    def _scan_json_string_end(s: str, pos: int) -> int:
+        """Given s[pos] == '\"', return index just past the closing quote, or -1."""
+        n = len(s)
+        pos += 1
+        while pos < n:
+            ch = s[pos]
+            if ch == "\\":
+                pos += 2
+                continue
+            if ch == '"':
+                return pos + 1
+            pos += 1
+        return -1
+
+    @classmethod
+    def _parse_json_lines_iterative(
+        cls,
+        raw_lines: list[str],
+        start: int,
+        block_skip: list[bool] | None = None,
+        *,
+        max_keep_depth: int = 8,
+        max_lines: int | None = None,
+        unclosable_out: set[int] | None = None,
+    ) -> tuple[Any | None, int, str]:
+        """Unified strict RFC 8259 incremental line-by-line JSON parser (zero recursion, amortized O(chars)).
+
+        Validates strict RFC 8259 grammar across single-line or arbitrarily terminal-wrapped JSON
+        objects/arrays while materializing containers up to ``max_keep_depth``. On syntax error or
+        unclosed EOF, records provably failing interior opening lines in ``unclosable_out`` so
+        nested malformed streams never degrade to O(N^2).
+        """
+        n = len(raw_lines)
+        limit = n if max_lines is None else min(n, start + max_lines)
+        # Frame: [bracket_ch, container_or_None, state, pending_key, open_line_idx]
+        # States: 0=OBJ_START, 1=OBJ_KEY, 2=OBJ_COLON, 3=OBJ_VAL, 4=OBJ_NEXT, 5=ARR_START, 6=ARR_VAL, 7=ARR_NEXT
+        stack: list[list[Any]] = []
+        has_root = False
+        root_val: Any = None
+        in_str = False
+        str_escape = False
+        str_for_key = False
+        str_open_line = -1
+        str_parts: list[str] = []
+        in_num = False
+        num_parts: list[str] = []
+        pending_tok = ""
+        buf_parts: list[str] = []
+        syntax_error = False
+        collided_str_open_line: int | None = None
+        wrapped_str_closes_since_reset = 0
+        first_popped_error_child_line: int | None = None
+        first_popped_error_child_depth = -1
+        num_re = cls._JSON_NUMBER_RE
+        num_span_re = cls._JSON_NUM_SPAN_RE
+
+        def _record_popped_child(frame: list[Any], col: int) -> None:
+            nonlocal first_popped_error_child_line, first_popped_error_child_depth
+            ol = frame[4]
+            if ol > start and (not stack or stack[-1][4] != ol):
+                if col >= last_non_ws_col:
+                    fval = frame[1]
+                    has_err = False
+                    if isinstance(fval, dict):
+                        has_err = cls._is_errorish_json_event(fval)
+                    elif isinstance(fval, list):
+                        has_err = any(
+                            isinstance(el, dict) and cls._is_errorish_json_event(el)
+                            for el in fval
+                        )
+                    if has_err and (first_popped_error_child_line is None or ol < first_popped_error_child_line):
+                        first_popped_error_child_line = ol
+                        first_popped_error_child_depth = len(stack)
+                if unclosable_out is not None and col < last_non_ws_col:
+                    unclosable_out.add(ol)
+
+        def _attach(val: Any) -> bool:
+            nonlocal has_root, root_val
+            if not stack:
+                if has_root:
+                    return False
+                root_val = val
+                has_root = True
+                return True
+            top = stack[-1]
+            if top[0] == "{":
+                if top[2] != 3:
+                    return False
+                if top[1] is not None and top[3] is not None:
+                    top[1][top[3]] = val
+                top[3] = None
+                top[2] = 4
+                return True
+            if top[2] not in (5, 6):
+                return False
+            if top[1] is not None:
+                top[1].append(val)
+            top[2] = 7
+            return True
+
+        def _finish_number(tok: str) -> bool:
+            if not num_re.fullmatch(tok):
+                return False
+            if len(stack) <= max_keep_depth:
+                try:
+                    nval: Any = json.loads(tok)
+                except ValueError:
+                    # Valid RFC 8259 integer exceeding Python's int_max_str_digits (>4300 digits).
+                    nval = None
+            else:
+                nval = None
+            return _attach(nval)
+
+        idx = start
+        while idx < limit:
+            if idx > start and block_skip is not None and block_skip[idx]:
+                break
+            entered_clean = (not in_str) and (not in_num) and (not pending_tok)
+            raw_seg = raw_lines[idx].rstrip("\r\n")
+            buf_parts.append(raw_seg)
+            seg = (pending_tok + raw_seg) if pending_tok else raw_seg
+            pending_tok = ""
+            sn = len(seg)
+            last_non_ws_col = len(seg.rstrip(" \t\r\n")) - 1
+            first_non_ws_col = sn - len(seg.lstrip(" \t\r\n")) if entered_clean else -1
+            pos = 0
+
+            while pos < sn:
+                if in_str:
+                    # Continue an open double-quoted JSON string across terminal-wrapped lines.
+                    s_start = pos
+                    closed_at = -1
+                    while pos < sn:
+                        c = seg[pos]
+                        if str_escape:
+                            str_escape = False
+                            pos += 1
+                            continue
+                        if c == "\\":
+                            str_escape = True
+                            pos += 1
+                            continue
+                        if c == '"':
+                            closed_at = pos
+                            pos += 1
+                            break
+                        pos += 1
+                    if closed_at < 0:
+                        str_parts.append(seg[s_start:])
+                        break
+                    if idx > str_open_line >= start:
+                        wrapped_str_closes_since_reset += 1
+                        if collided_str_open_line is None:
+                            collided_str_open_line = str_open_line
+                    str_parts.append(seg[s_start:closed_at + 1])
+                    raw_str_tok = "".join(str_parts)
+                    str_parts.clear()
+                    in_str = False
+                    str_escape = False
+                    try:
+                        decoded_str = json.loads(raw_str_tok)
+                    except ValueError:
+                        syntax_error = True
+                        break
+                    if str_for_key:
+                        top = stack[-1]
+                        top[3] = decoded_str if top[1] is not None else None
+                        top[2] = 2
+                        str_for_key = False
+                    else:
+                        if not _attach(decoded_str if len(stack) <= max_keep_depth else None):
+                            syntax_error = True
+                            break
+                    continue
+
+                if in_num:
+                    # Continue an open wrapped number token in O(len(seg)) without prefix copying.
+                    ms = num_span_re.match(seg, pos)
+                    if ms:
+                        num_parts.append(ms.group(0))
+                        pos = ms.end()
+                        if pos == sn:
+                            if (
+                                idx + 1 < limit
+                                and (block_skip is None or not block_skip[idx + 1])
+                                and raw_lines[idx + 1]
+                                and raw_lines[idx + 1][0] in "0123456789.+-eE"
+                            ):
+                                break
+                            if idx + 1 == limit and cls._JSON_NUM_PREFIX_RE.fullmatch("".join(num_parts)):
+                                break
+                    full_num = "".join(num_parts)
+                    num_parts.clear()
+                    in_num = False
+                    if not _finish_number(full_num):
+                        syntax_error = True
+                        break
+                    continue
+
+                while pos < sn and seg[pos] in " \t\r\n":
+                    pos += 1
+                if pos >= sn:
+                    break
+                ch = seg[pos]
+                if not stack:
+                    if has_root:
+                        syntax_error = True
+                        break
+                else:
+                    top = stack[-1]
+                    st = top[2]
+                    if top[0] == "{":
+                        if st == 0:  # OBJ_START
+                            if ch == "}":
+                                col = pos
+                                pos += 1
+                                frame = stack.pop()
+                                _record_popped_child(frame, col)
+                                if not _attach(frame[1]):
+                                    syntax_error = True
+                                    break
+                                if not stack and has_root:
+                                    if col >= last_non_ws_col:
+                                        if isinstance(root_val, (dict, list)):
+                                            return root_val, idx + 1, "".join(buf_parts).strip()
+                                        syntax_error = True
+                                        break
+                                    syntax_error = True
+                                    break
+                                continue
+                            if ch != '"':
+                                syntax_error = True
+                                break
+                            k_end = cls._scan_json_string_end(seg, pos)
+                            if k_end < 0:
+                                in_str = True
+                                str_for_key = True
+                                str_open_line = idx
+                                str_escape = False
+                                str_parts = [seg[pos:]]
+                                bs = 0
+                                j = sn - 1
+                                while j > pos and seg[j] == "\\":
+                                    bs += 1
+                                    j -= 1
+                                str_escape = (bs % 2) == 1
+                                break
+                            try:
+                                key = json.loads(seg[pos:k_end])
+                            except ValueError:
+                                syntax_error = True
+                                break
+                            top[3] = key if top[1] is not None else None
+                            top[2] = 2
+                            pos = k_end
+                            continue
+                        if st == 1:  # OBJ_KEY
+                            if ch != '"':
+                                syntax_error = True
+                                break
+                            k_end = cls._scan_json_string_end(seg, pos)
+                            if k_end < 0:
+                                in_str = True
+                                str_for_key = True
+                                str_open_line = idx
+                                str_parts = [seg[pos:]]
+                                bs = 0
+                                j = sn - 1
+                                while j > pos and seg[j] == "\\":
+                                    bs += 1
+                                    j -= 1
+                                str_escape = (bs % 2) == 1
+                                break
+                            try:
+                                key = json.loads(seg[pos:k_end])
+                            except ValueError:
+                                syntax_error = True
+                                break
+                            top[3] = key if top[1] is not None else None
+                            top[2] = 2
+                            pos = k_end
+                            continue
+                        if st == 2:  # OBJ_COLON
+                            if ch != ":":
+                                syntax_error = True
+                                break
+                            pos += 1
+                            top[2] = 3
+                            continue
+                        if st == 4:  # OBJ_NEXT
+                            if ch == ",":
+                                pos += 1
+                                top[2] = 1
+                                if (
+                                    first_popped_error_child_line is not None
+                                    and len(stack) <= first_popped_error_child_depth
+                                ):
+                                    # Parent object continued to its next key: the earlier popped child
+                                    # was an embedded property value of this outer object, not a
+                                    # standalone trailing error event.
+                                    first_popped_error_child_line = None
+                                    first_popped_error_child_depth = -1
+                                continue
+                            if ch == "}":
+                                col = pos
+                                pos += 1
+                                frame = stack.pop()
+                                _record_popped_child(frame, col)
+                                if not _attach(frame[1]):
+                                    syntax_error = True
+                                    break
+                                if not stack and has_root:
+                                    if col >= last_non_ws_col:
+                                        if isinstance(root_val, (dict, list)):
+                                            return root_val, idx + 1, "".join(buf_parts).strip()
+                                        syntax_error = True
+                                        break
+                                    syntax_error = True
+                                    break
+                                continue
+                            syntax_error = True
+                            break
+                    else:  # Array frame
+                        if st == 5:  # ARR_START
+                            if ch == "]":
+                                col = pos
+                                pos += 1
+                                frame = stack.pop()
+                                _record_popped_child(frame, col)
+                                if not _attach(frame[1]):
+                                    syntax_error = True
+                                    break
+                                if not stack and has_root:
+                                    if col >= last_non_ws_col:
+                                        if isinstance(root_val, (dict, list)):
+                                            return root_val, idx + 1, "".join(buf_parts).strip()
+                                        syntax_error = True
+                                        break
+                                    syntax_error = True
+                                    break
+                                continue
+                        elif st == 7:  # ARR_NEXT
+                            if ch == ",":
+                                pos += 1
+                                top[2] = 6
+                                continue
+                            if ch == "]":
+                                col = pos
+                                pos += 1
+                                frame = stack.pop()
+                                _record_popped_child(frame, col)
+                                if not _attach(frame[1]):
+                                    syntax_error = True
+                                    break
+                                if not stack and has_root:
+                                    if col >= last_non_ws_col:
+                                        if isinstance(root_val, (dict, list)):
+                                            return root_val, idx + 1, "".join(buf_parts).strip()
+                                        syntax_error = True
+                                        break
+                                    syntax_error = True
+                                    break
+                                continue
+                            syntax_error = True
+                            break
+
+                # Parse a JSON value at seg[pos]
+                if ch == "{":
+                    keep = len(stack) < max_keep_depth
+                    frame_ol = idx if (entered_clean and (pos == first_non_ws_col or (stack and stack[-1][4] == idx))) else -1
+                    stack.append(["{", {} if keep else None, 0, None, frame_ol])
+                    pos += 1
+                    continue
+                if ch == "[":
+                    keep = len(stack) < max_keep_depth
+                    frame_ol = idx if (entered_clean and (pos == first_non_ws_col or (stack and stack[-1][4] == idx))) else -1
+                    stack.append(["[", [] if keep else None, 5, None, frame_ol])
+                    pos += 1
+                    continue
+                if ch == '"':
+                    end_s = cls._scan_json_string_end(seg, pos)
+                    if end_s < 0:
+                        in_str = True
+                        str_for_key = False
+                        str_open_line = idx
+                        str_parts = [seg[pos:]]
+                        bs = 0
+                        j = sn - 1
+                        while j > pos and seg[j] == "\\":
+                            bs += 1
+                            j -= 1
+                        str_escape = (bs % 2) == 1
+                        break
+                    try:
+                        sval = json.loads(seg[pos:end_s])
+                    except ValueError:
+                        syntax_error = True
+                        break
+                    pos = end_s
+                    if not _attach(sval if len(stack) <= max_keep_depth else None):
+                        syntax_error = True
+                        break
+                    collided_str_open_line = None
+                    wrapped_str_closes_since_reset = 0
+                    continue
+                if ch in ("t", "f", "n"):
+                    target, lit_val = (
+                        ("true", True) if ch == "t" else (("false", False) if ch == "f" else ("null", None))
+                    )
+                    tlen = len(target)
+                    if seg.startswith(target, pos):
+                        pos += tlen
+                        if not _attach(lit_val):
+                            syntax_error = True
+                            break
+                        continue
+                    rem = seg[pos:]
+                    if pos + len(rem) == sn and target.startswith(rem):
+                        pending_tok = rem
+                        break
+                    syntax_error = True
+                    break
+                if ch == "-" or ("0" <= ch <= "9"):
+                    ms = num_span_re.match(seg, pos)
+                    if not ms:
+                        syntax_error = True
+                        break
+                    if ms.end() == sn:
+                        if (
+                            idx + 1 < limit
+                            and (block_skip is None or not block_skip[idx + 1])
+                            and raw_lines[idx + 1]
+                            and raw_lines[idx + 1][0] in "0123456789.+-eE"
+                        ):
+                            in_num = True
+                            num_parts = [ms.group(0)]
+                            break
+                        if idx + 1 == limit and cls._JSON_NUM_PREFIX_RE.fullmatch(ms.group(0)):
+                            in_num = True
+                            num_parts = [ms.group(0)]
+                            break
+                    pos = ms.end()
+                    if not _finish_number(ms.group(0)):
+                        syntax_error = True
+                        break
+                    continue
+                syntax_error = True
+                break
+
+            if syntax_error:
+                break
+            idx += 1
+
+        recovery_line: int | None = None
+        used_str_recovery = False
+        if first_popped_error_child_line is not None and first_popped_error_child_line > start:
+            recovery_line = first_popped_error_child_line
+        if (
+            syntax_error
+            and collided_str_open_line is not None
+            and collided_str_open_line + 1 > start
+            and wrapped_str_closes_since_reset <= 4
+        ):
+            cand = collided_str_open_line + 1
+            if recovery_line is None or cand < recovery_line:
+                recovery_line = cand
+                used_str_recovery = True
+
+        if unclosable_out is not None and stack:
+            err_line = recovery_line if used_str_recovery else idx
+            for frame in stack:
+                ol = frame[4]
+                if start < ol < err_line:
+                    unclosable_out.add(ol)
+        if recovery_line is not None:
+            # Root object never closed while an independent child completed or a wrapped string
+            # collided with quotes on a later line: stop at the earliest recovery point so
+            # subsequent standalone 429 JSON objects are parsed cleanly.
+            prefix_count = recovery_line - start
+            return None, recovery_line, "".join(buf_parts[:prefix_count]).strip()
+        if syntax_error:
+            if idx > start and entered_clean and pos <= first_non_ws_col:
+                # Error occurred at the very start of an independent line `idx`: stop before `idx`
+                # so standalone `{`, JSONL events, or plain-text quota lines on `idx` are preserved.
+                return None, idx, "".join(buf_parts[:-1]).strip()
+            return None, idx + 1 if idx < n else idx, "".join(buf_parts).strip()
+        if in_str and str_open_line >= start and idx > str_open_line + 1:
+            # Unterminated string never closed through EOF: treat lines `start..str_open_line` as
+            # the truncated JSON fragment so subsequent plain-text diagnostics remain scannable.
+            prefix_count = (str_open_line + 1) - start
+            return None, str_open_line + 1, "".join(buf_parts[:prefix_count]).strip()
+        return None, idx, "".join(buf_parts).strip()
+
+    @classmethod
+    def _consume_json_object_lines(
+        cls,
+        raw_lines: list[str],
+        start: int,
+        block_skip: list[bool] | None = None,
+        *,
+        allow_multiline: bool = True,
+        unclosable_out: set[int] | None = None,
+    ) -> tuple[Any | None, int, str]:
+        """Consume a single-line or arbitrarily wrapped JSON object/array starting at `raw_lines[start]`.
+
+        Fast-paths single-line JSON via C ``json.loads`` and falls back to the strict iterative
+        RFC 8259 parser for deep JSON (``RecursionError``), huge integers (``>4300`` digits),
+        and terminal-wrapped multi-line events in amortized O(chars).
+        """
+        first = raw_lines[start].strip()
+        if not first or first[0] not in "{[":
+            return None, start + 1, ""
+        if len(first) >= 2 and first[-1] in "}]":
+            try:
+                parsed = json.loads(first, parse_constant=cls._reject_json_constant)
+                if isinstance(parsed, (dict, list)):
+                    return parsed, start + 1, first
+                return None, start + 1, ""
+            except RecursionError:
+                parsed_i, end_i, joined_i = cls._parse_json_lines_iterative(
+                    raw_lines, start, block_skip, max_keep_depth=8, max_lines=1,
+                )
+                if parsed_i is not None:
+                    return parsed_i, end_i, joined_i
+            except ValueError:
+                if len(first) > 4300:
+                    parsed_i, end_i, joined_i = cls._parse_json_lines_iterative(
+                        raw_lines, start, block_skip, max_keep_depth=8, max_lines=1,
+                    )
+                    if parsed_i is not None:
+                        return parsed_i, end_i, joined_i
+        if not allow_multiline:
+            return None, start + 1, ""
+        return cls._parse_json_lines_iterative(
+            raw_lines, start, block_skip, max_keep_depth=8, unclosable_out=unclosable_out,
+        )
+
+    @classmethod
+    def _prepare_quota_scan_entries(
+        cls,
+        text: str,
+        *,
+        allow_top_clipped_fence: bool = True,
+    ) -> list[tuple[str, str, str]]:
+        """Build a chronological list of `(kind, raw_line, scannable_text)` entries.
+
+        `kind` is one of:
+          - `"skipped"`: line inside a Markdown code fence or unified diff (never parsed as JSONL or quota)
+          - `"jsonl_non_error"`: non-error Codex/CLI JSONL event or top/bottom-clipped tool/assistant fragment
+          - `"jsonl_error"`: genuine JSONL error/rate-limit event
+          - `"plain"`: non-blank plaintext line outside Markdown fences and unified diffs
+
+        Preserving 1 chronological slot per non-blank event/line guarantees that trailing
+        normal JSONL events naturally age out stale earlier errors from `tail_lines` windows,
+        and computing `quota_block_skip_mask` BEFORE JSONL parsing guarantees fenced/diff JSON
+        examples can never bypass Markdown/diff protection.
+        """
+        raw_lines = [v1_driver.ANSI_STRIP_RE.sub("", ln) for ln in (text or "").splitlines()]
+        n = len(raw_lines)
+        if n == 0:
+            return []
+        block_skip = resources.quota_block_skip_mask(
+            raw_lines, allow_top_clipped_fence=allow_top_clipped_fence,
+        )
+        entries: list[tuple[str, str, str]] = []
+        idx = 0
+        unclosable_multiline: set[int] = set()
+        checked_next_jsonl: dict[int, bool] = {}
+
+        next_nonempty = [n] * n
+        nxt_ne = n
+        for i in range(n - 1, -1, -1):
+            next_nonempty[i] = nxt_ne
+            if raw_lines[i].strip():
+                nxt_ne = i
+
+        def _is_json_obj_start(line_idx: int) -> bool:
+            ls = raw_lines[line_idx].lstrip()
+            if not ls.startswith("{"):
+                return False
+            rest = ls[1:].lstrip()
+            if rest:
+                return rest.startswith(('"', "}"))
+            nxt_i = next_nonempty[line_idx]
+            if nxt_i >= n or block_skip[nxt_i]:
+                return False
+            return raw_lines[nxt_i].lstrip().startswith(('"', "}"))
+
+        # Detect top-clipped Codex non-error JSONL tail fragments whose opening `{` scrolled off the top,
+        # tolerating leading blank lines and fragments whose text happens to start with `[` (not a JSON array).
+        first_idx = next((i for i in range(n) if raw_lines[i].strip()), n)
+        if first_idx < n and not block_skip[first_idx]:
+            first_ls = raw_lines[first_idx].lstrip()
+            starts_json_obj = _is_json_obj_start(first_idx)
+            starts_valid_json_arr = False
+            if first_ls.startswith("["):
+                arr_parsed, _, _ = cls._consume_json_object_lines(
+                    raw_lines, first_idx, block_skip, unclosable_out=unclosable_multiline,
+                )
+                starts_valid_json_arr = isinstance(arr_parsed, list)
+                if not starts_valid_json_arr:
+                    unclosable_multiline.add(first_idx)
+            if not starts_json_obj and not starts_valid_json_arr:
+                explicit_non_err = (
+                    '"aggregated_output"',
+                    '"command_execution"',
+                    '"agent_message"',
+                    '"exit_code":',
+                    '"exit_code": ',
+                    '"status":"completed"',
+                    '"status": "completed"',
+                )
+                max_mlen = max(
+                    max(len(m) for m in cls._ERROR_JSONL_MARKERS),
+                    max(len(m) for m in explicit_non_err),
+                )
+                head_parts: list[str] = []
+                carry = ""
+                non_ws_tail = ""
+                open_braces = 0
+                close_braces = 0
+                has_explicit_non_err = False
+                for k in range(first_idx, n):
+                    if block_skip[k]:
+                        break
+                    seg = raw_lines[k].rstrip("\r\n")
+                    if k > first_idx and _is_json_obj_start(k):
+                        break
+                    head_parts.append(seg)
+                    window = carry + seg
+                    if any(m in window for m in cls._ERROR_JSONL_MARKERS):
+                        break
+                    if not has_explicit_non_err and any(m in window for m in explicit_non_err):
+                        has_explicit_non_err = True
+                    open_braces += seg.count("{")
+                    close_braces += seg.count("}")
+                    carry = window[-max_mlen:]
+                    seg_compact = "".join(seg.split())
+                    if seg_compact:
+                        non_ws_tail = (non_ws_tail + seg_compact)[-4:]
+                    if seg_compact.endswith("}"):
+                        ends_nested_str_obj = non_ws_tail.endswith('"}}')
+                        unbalanced_close = close_braces > open_braces
+                        has_next_jsonl = False
+                        if ends_nested_str_obj and not unbalanced_close:
+                            nxt_i = next_nonempty[k]
+                            if nxt_i < n and not block_skip[nxt_i] and _is_json_obj_start(nxt_i):
+                                if nxt_i not in checked_next_jsonl:
+                                    nxt_parsed, _, _ = cls._consume_json_object_lines(
+                                        raw_lines,
+                                        nxt_i,
+                                        block_skip,
+                                        allow_multiline=(nxt_i not in unclosable_multiline),
+                                        unclosable_out=unclosable_multiline,
+                                    )
+                                    checked_next_jsonl[nxt_i] = (
+                                        isinstance(nxt_parsed, dict)
+                                        and isinstance(nxt_parsed.get("type"), str)
+                                        and bool(nxt_parsed.get("type").strip())
+                                    )
+                                has_next_jsonl = checked_next_jsonl[nxt_i]
+                        if has_explicit_non_err or (ends_nested_str_obj and (unbalanced_close or has_next_jsonl)):
+                            entries.append(("jsonl_non_error", "".join(head_parts), ""))
+                            idx = k + 1
+                            break
+
+        while idx < n:
+            raw = raw_lines[idx]
+            if block_skip[idx]:
+                if raw.strip():
+                    entries.append(("skipped", raw, ""))
+                idx += 1
+                continue
+            line = raw.strip()
+            if not line:
+                idx += 1
+                continue
+            if line[0] in "{[":
+                sub_parsed, end_idx, joined = cls._consume_json_object_lines(
+                    raw_lines,
+                    idx,
+                    block_skip,
+                    allow_multiline=(idx not in unclosable_multiline),
+                    unclosable_out=unclosable_multiline,
+                )
+                if sub_parsed is not None:
+                    events = sub_parsed if isinstance(sub_parsed, list) else [sub_parsed]
+                    emitted_error = False
+                    saw_recovery = False
+                    for event in events:
+                        if not isinstance(event, dict):
+                            continue
+                        ev_type = str(event.get("type") or "").strip().lower()
+                        item = event.get("item") if isinstance(event.get("item"), dict) else {}
+                        item_type = str(item.get("type") or "").strip().lower()
+                        if ev_type == "assistant":
+                            saw_recovery = True
+                            continue
+                        if ev_type == "item.completed" and item_type == "agent_message":
+                            saw_recovery = True
+                            continue
+                        if ev_type in {"user", "system", "init", "thread.started", "turn.started", "item.started"}:
+                            continue
+                        errorish = cls._is_errorish_json_event(event)
+                        if not errorish:
+                            if ev_type in {"item.completed", "turn.completed", "result"}:
+                                saw_recovery = True
+                            continue
+                        err_text = cls._json_event_error_text(event)
+                        if err_text:
+                            entries.append(("jsonl_error", raw, err_text))
+                            emitted_error = True
+                    if not emitted_error:
+                        entries.append(("jsonl_recovery" if saw_recovery else "jsonl_non_error", raw, ""))
+                    idx = end_idx
+                    continue
+                has_non_err = any(m in joined for m in cls._NON_ERROR_JSONL_MARKERS)
+                has_err = any(m in joined for m in cls._ERROR_JSONL_MARKERS)
+                if has_non_err and not has_err:
+                    entries.append(("jsonl_non_error", raw, ""))
+                    idx = end_idx
+                    continue
+                if line.startswith("{") and line[1:].lstrip().startswith('"') and "}" in line:
+                    entries.append(("skipped", raw, ""))
+                    idx += 1
+                    continue
+                entries.append(("plain", raw, line))
+                idx += 1
+                continue
+            entries.append(("plain", raw, line))
+            idx += 1
+        return entries
+
+    @classmethod
+    def _jsonl_non_assistant_error_text(cls, stdout: str) -> str:
+        """Extract error/rate-limit JSONL events, skipping assistant, tool, and fenced payloads."""
+        return "\n".join(
+            scannable
+            for kind, _raw, scannable in cls._prepare_quota_scan_entries(stdout, allow_top_clipped_fence=False)
+            if kind == "jsonl_error" and scannable
+        )
+
+    @classmethod
+    def _detect_quota_in_stream(
+        cls,
+        text: str,
+        *,
+        include_plain: bool = True,
+        tail_lines: int | None = 40,
+        suppress_working_footer: bool = False,
+        allow_top_clipped_fence: bool = True,
+    ) -> str | None:
+        if not text:
+            return None
+        entries = cls._prepare_quota_scan_entries(
+            text, allow_top_clipped_fence=allow_top_clipped_fence,
+        )
+        if not entries:
+            return None
+        if suppress_working_footer:
+            recent_plain = [
+                scannable
+                for kind, _raw, scannable in entries[-16:]
+                if kind == "plain" and scannable
+            ]
+            if recent_plain:
+                bottom = "\n".join(recent_plain)
+                for pat in v1_driver.WORKING_FOOTER_PATTERNS:
+                    if pat.search(bottom):
+                        return None
+                if v1_driver.BRAILLE_ACTIVITY_RE.search(bottom):
+                    return None
+        annotated: list[tuple[str, bool, bool]] = []
+        rl_flags: list[bool] = []
+        for kind, _raw, scannable in entries:
+            if kind == "jsonl_error":
+                is_warn = bool(resources._QUOTA_WARNING_NONZERO_LEFT_RE.search(scannable))
+                annotated.append((scannable, False, is_warn))
+                rl_flags.append(bool(resources._RATE_LIMIT_EXHAUSTION_RE.search(scannable)))
+            elif kind == "plain" and include_plain:
+                is_warn = bool(resources._QUOTA_WARNING_NONZERO_LEFT_RE.search(scannable))
+                annotated.append((scannable, False, is_warn))
+                rl_flags.append(False)
+            else:
+                annotated.append(("<skipped>", True, False))
+                rl_flags.append(False)
+        if tail_lines is None:
+            recovery_positions = [i for i, (kind, _, _) in enumerate(entries) if kind == "jsonl_recovery"]
+            start_idx = recovery_positions[-5] + 1 if len(recovery_positions) >= 5 else 0
+            effective_tail = max(1, len(annotated) - start_idx)
+        else:
+            effective_tail = tail_lines
+        return resources.match_quota_annotated_window(
+            annotated,
+            include_rate_limit=False,
+            tail_lines=effective_tail,
+            rate_limit_entries=rl_flags,
+        )
+
+    @classmethod
+    def detect_headless_success_quota(cls, stdout: str, stderr: str) -> str | None:
+        """Scan JSONL-filtered stderr plus non-assistant JSONL error events in stdout after zero exit."""
+        matched = cls._detect_quota_in_stream(
+            stderr or "", include_plain=True, tail_lines=40, allow_top_clipped_fence=False,
+        )
+        if matched:
+            return matched
+        return cls._detect_quota_in_stream(
+            stdout or "", include_plain=False, tail_lines=40, allow_top_clipped_fence=False,
+        )
+
+    @classmethod
+    def _detect_audit_quota(
+        cls,
+        stdout: str,
+        stderr: str,
+        *,
+        tail_lines: int | None = 40,
+        allow_top_clipped_fence: bool = False,
+    ) -> str | None:
+        """Detect quota exhaustion from audit/worker stdout+stderr without matching JSONL tool/fenced payloads."""
+        matched = cls._detect_quota_in_stream(
+            stderr or "", include_plain=True, tail_lines=tail_lines, allow_top_clipped_fence=allow_top_clipped_fence,
+        )
+        if matched:
+            return matched
+        return cls._detect_quota_in_stream(
+            stdout or "", include_plain=True, tail_lines=tail_lines, allow_top_clipped_fence=allow_top_clipped_fence,
+        )
+
+    @classmethod
+    def _detect_screen_quota(
+        cls,
+        screen_text: str,
+        *,
+        tail_lines: int | None = 30,
+        allow_top_clipped_fence: bool = True,
+    ) -> str | None:
+        """Live screen/stream quota detector with unified Markdown/diff/JSONL filtering and working suppression."""
+        return cls._detect_quota_in_stream(
+            screen_text or "",
+            include_plain=True,
+            tail_lines=tail_lines,
+            suppress_working_footer=True,
+            allow_top_clipped_fence=allow_top_clipped_fence,
+        )
+
+    @classmethod
+    def _audit_error_excerpt(
+        cls,
+        stdout: str,
+        stderr: str,
+        returncode: int,
+        *,
+        prefix: str = "Auditor",
+        limit: int = 1200,
+        tail_lines: int = 40,
+        allow_top_clipped_fence: bool = False,
+    ) -> str:
+        """Extract a concise recent non-tool, non-fenced error excerpt from stderr/stdout."""
+        for stream in (stderr or "", stdout or ""):
+            if not stream.strip():
+                continue
+            entries = cls._prepare_quota_scan_entries(
+                stream, allow_top_clipped_fence=allow_top_clipped_fence,
+            )
+            recent = entries[-max(1, int(tail_lines)):]
+            error_events = [sc for kind, _raw, sc in recent if kind == "jsonl_error" and sc]
+            if error_events:
+                return "\n".join(error_events).strip()[-limit:]
+            plain_lines = [raw for kind, raw, sc in recent if kind == "plain" and sc]
+            plain_text = "\n".join(plain_lines).strip()
+            if plain_text:
+                return plain_text[-limit:]
+        return f"{prefix} exited {returncode}"
+
+    @staticmethod
+    def _open_markdown_fence_state(lines: list[str]) -> tuple[str, int] | None:
+        """Return `(fence_char, fence_len)` if `lines` ends inside an unclosed CommonMark fence
+        outside unified diff hunks."""
+        clean_lines = [v1_driver.ANSI_STRIP_RE.sub("", raw_ln) for raw_ln in lines]
+        in_diff_hunk = False
+        open_fence: tuple[str, int] | None = None
+        for clean_ln in clean_lines:
+            if resources._QUOTA_DIFF_START_RE.match(clean_ln):
+                in_diff_hunk = True
+                continue
+            if in_diff_hunk:
+                if not clean_ln or resources._QUOTA_DIFF_LINE_RE.match(clean_ln):
+                    continue
+                in_diff_hunk = False
+            m = resources._QUOTA_FENCE_OPEN_RE.match(clean_ln)
+            if not m:
+                continue
+            marker, rest = m.group(1), m.group(2)
+            ch, flen, is_bare = marker[0], len(marker), not rest.strip()
+            if open_fence is None:
+                open_fence = (ch, flen)
+            elif ch == open_fence[0] and flen >= open_fence[1] and is_bare:
+                open_fence = None
+        return open_fence
+
+    @classmethod
+    def _extract_complete_chunk_tail(cls, chunks: list[str], window: int = 60) -> str:
+        """Return the last `window` chunks starting on a complete line boundary and preserving open fences.
+
+        When the trailing `window` chunks contain no newline (e.g. a single >240 KB JSONL
+        tool event whose opening `{` preceded the window), walk back to that line's start so
+        the JSONL envelope remains intact. When earlier chunks are dropped, preserve any
+        unclosed Markdown code fence from the dropped prefix so long fenced blocks stay masked.
+        """
+        if len(chunks) <= window:
+            return "".join(chunks)
+        tail = "".join(chunks[-window:])
+        if "\n" in tail:
+            dropped_tail, kept = tail.split("\n", 1)
+            dropped_text = "".join(chunks[:-window]) + dropped_tail
+            open_fence = cls._open_markdown_fence_state(dropped_text.splitlines())
+            if open_fence is not None:
+                return f"{open_fence[0] * open_fence[1]}text\n{kept}"
+            return kept
+        start_idx = len(chunks) - window
+        while start_idx > 0 and "\n" not in chunks[start_idx - 1]:
+            start_idx -= 1
+        if start_idx > 0:
+            dropped_part, prefix = chunks[start_idx - 1].rsplit("\n", 1)
+            dropped_text = "".join(chunks[:start_idx - 1]) + dropped_part
+            kept = prefix + "".join(chunks[start_idx:])
+            open_fence = cls._open_markdown_fence_state(dropped_text.splitlines())
+            if open_fence is not None:
+                return f"{open_fence[0] * open_fence[1]}text\n{kept}"
+            return kept
+        return "".join(chunks)
+
+    @staticmethod
+    def _tail_clean_lines(text: str, limit: int) -> str:
+        if len(text) <= limit:
+            return text
+        sliced = text[-limit:]
+        if "\n" in sliced:
+            first_nl = sliced.find("\n")
+            head = sliced[:first_nl].lstrip()
+            if head and head[0] not in "{[" and ("{" in text or "}" in head):
+                sliced = sliced[first_nl + 1:]
+        return sliced
+
+    @staticmethod
     def _redact_quota_text(text: str) -> str:
         raw = (text or "").strip()
         if not raw:
@@ -195,6 +1240,26 @@ class HerdrFleetWorkerExecutor:
             lines.append(directive)
         return "\n\n".join(lines)
 
+    def _record_pre_spawn_family(
+        self,
+        attempt_id: str,
+        launch_telemetry: dict[str, str] | None,
+        extra_env: dict[str, str],
+    ) -> None:
+        fam = str((launch_telemetry or {}).get("model_family") or "").strip().lower()
+        if fam == "any":
+            fam = "unknown"
+        if not fam:
+            return
+        extra_env["HFLOW_MODEL_FAMILY"] = fam
+        update_fn = getattr(self.ledger, "update_attempt", None)
+        if attempt_id and callable(update_fn):
+            try:
+                update_fn(attempt_id, model_family=fam)
+            except LedgerError as exc:
+                if "unknown attempt" not in str(exc).lower():
+                    raise
+
     def spawn_worker(self, task: WorkerTask) -> dict[str, Any]:
         if self._abort_event.is_set():
             raise KeyboardInterrupt("Run aborted before spawning worker")
@@ -227,7 +1292,12 @@ class HerdrFleetWorkerExecutor:
             else:
                 if not task.readonly and task.branch:
                     prompt += "\n\nFinish by committing your changes to the current task branch."
-                command = self.resources.build_headless_cmd(task.runner, prompt, readonly=task.readonly)
+                command, launch_telemetry = self._build_headless_cmd(
+                    task.runner, prompt, readonly=task.readonly, attempt_id=identity.attempt_id,
+                )
+                if launch_telemetry:
+                    handle["telemetry_meta"] = launch_telemetry
+                self._record_pre_spawn_family(identity.attempt_id, launch_telemetry, extra_env)
                 handle["proc"] = subprocess.Popen(
                     command, cwd=handle["work_dir"], env={**os.environ, **extra_env},
                     stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
@@ -307,7 +1377,16 @@ class HerdrFleetWorkerExecutor:
         session = f"hf-{namespace}"
         if not task.readonly:
             prompt += "\n\nFinish by committing your changes on the current branch. The coordinator handles the push."
-        argv = self.resources.build_headless_cmd(task.runner, prompt, readonly=task.readonly)
+        node = task.node
+        remote_hosts = tuple(dict.fromkeys([
+            k for k in (getattr(node, "id", ""), getattr(node, "host_alias", ""), handle.get("host", "")) if k
+        ])) or (str(handle.get("host") or "local"),)
+        argv, launch_telemetry = self._build_headless_cmd(
+            task.runner, prompt, readonly=task.readonly, host_ids=remote_hosts, attempt_id=identity.attempt_id,
+        )
+        if launch_telemetry:
+            handle["telemetry_meta"] = launch_telemetry
+        self._record_pre_spawn_family(identity.attempt_id, launch_telemetry, extra_env)
         command = shlex.join(["env", *(f"{key}={value}" for key, value in extra_env.items()), *argv])
         push = ""
         if not task.readonly:
@@ -329,6 +1408,32 @@ class HerdrFleetWorkerExecutor:
         _require_ok(launch, "Launch remote worker")
         handle["ready_file"] = launch["ready_file"]
 
+    def _build_headless_cmd(
+        self,
+        runner: str,
+        prompt: str,
+        *,
+        readonly: bool = False,
+        host_ids: tuple[str, ...] | None = None,
+        attempt_id: str | None = None,
+    ) -> tuple[list[str], dict[str, str]]:
+        fn = self.resources.build_headless_cmd
+        meta: dict[str, str] = {}
+        extra_kwargs: dict[str, Any] = {}
+        try:
+            params = inspect.signature(fn).parameters
+            has_var_kw = any(item.kind is inspect.Parameter.VAR_KEYWORD for item in params.values())
+            if "telemetry_out" in params or has_var_kw:
+                extra_kwargs["telemetry_out"] = meta
+            if host_ids is not None and ("host_ids" in params or has_var_kw):
+                extra_kwargs["host_ids"] = host_ids
+            if attempt_id is not None and ("attempt_id" in params or has_var_kw):
+                extra_kwargs["attempt_id"] = attempt_id
+        except (TypeError, ValueError):
+            extra_kwargs = {}
+        cmd = fn(runner, prompt, readonly=readonly, **extra_kwargs)
+        return cmd, meta
+
     def _record_headless_incident(
         self,
         handle: dict,
@@ -340,13 +1445,20 @@ class HerdrFleetWorkerExecutor:
         try:
             from . import selftest
             task = handle["task"]
-            profile = self.resources._profile(task.runner) if self.resources is not None else None
+            launched_meta = handle.get("telemetry_meta") if isinstance(handle.get("telemetry_meta"), dict) else None
+            if launched_meta and launched_meta.get("cli"):
+                binary = str(launched_meta.get("binary") or launched_meta.get("cli") or "")
+                model_id = str(launched_meta.get("model_id") or "")
+            else:
+                profile = self.resources._profile(task.runner) if self.resources is not None else None
+                binary = profile.binary if profile is not None else ""
+                model_id = profile.model_id if profile is not None else ""
             selftest.record_incident(
                 self.ledger,
                 text=text,
                 runner_id=task.runner,
-                binary=profile.binary if profile is not None else "",
-                model_id=profile.model_id if profile is not None else "",
+                binary=binary,
+                model_id=model_id,
                 host_id=str(handle.get("host") or "local"),
                 run_id=task.run_id or self.spec.run_id or "",
                 formation=self.spec.formation,
@@ -421,6 +1533,96 @@ class HerdrFleetWorkerExecutor:
         handle["log_path"] = str(log_path)
         return handle["log_path"]
 
+    def _observer_context(self, handle: dict) -> dict[str, str]:
+        """Fields already on the handle. No catalog refresh and no extra I/O."""
+        task = handle.get("task") if isinstance(handle, dict) else None
+        identity = handle.get("identity") if isinstance(handle, dict) else None
+        runner = str(handle.get("runner") or "") if isinstance(handle, dict) else ""
+        if not runner and task is not None:
+            runner = str(getattr(task, "runner", "") or "")
+        launched_meta = (
+            handle.get("telemetry_meta")
+            if isinstance(handle, dict) and isinstance(handle.get("telemetry_meta"), dict)
+            else None
+        )
+        cli = str((launched_meta or {}).get("cli") or "").strip() or (runner.split(":", 1)[0] if runner else "")
+        requested = str(handle.get("requested_model") or "") if isinstance(handle, dict) else ""
+        if not requested and launched_meta:
+            requested = str(launched_meta.get("model_id") or "").strip()
+        if not requested and ":" in runner:
+            requested = runner.split(":", 1)[1].strip()
+        slot = str(handle.get("name") or "") if isinstance(handle, dict) else ""
+        if not slot and task is not None:
+            slot = str(getattr(task, "name", "") or "")
+        attempt_id = str(getattr(identity, "attempt_id", "") or "")
+        run_id = str(getattr(identity, "run_id", "") or "")
+        if not attempt_id and task is not None:
+            attempt_id = str(getattr(task, "attempt_id", "") or "")
+        if not run_id and task is not None:
+            run_id = str(getattr(task, "run_id", "") or "")
+        if not run_id:
+            run_id = str(getattr(getattr(self, "spec", None), "run_id", "") or "")
+        scope_id = str(getattr(task, "task_id", "") or "") if task is not None else ""
+        return {
+            "cli": cli,
+            "slot": slot,
+            "attempt_id": attempt_id,
+            "run_id": run_id,
+            "requested_model": requested,
+            "scope_id": scope_id,
+        }
+
+    def _observe_captured_output(
+        self,
+        handle: dict,
+        *,
+        stdout: str = "",
+        stderr: str = "",
+        text: str = "",
+        source: str = "screen",
+    ) -> None:
+        """Side-channel output that wait already holds. Never raises and never blocks the wait."""
+        try:
+            from . import adapt_observer
+
+            observer = adapt_observer.get_global_observer()
+            ctx = self._observer_context(handle)
+        except Exception:
+            return
+
+        def _feed_lines(blob: str, plain_source: str) -> None:
+            if not isinstance(blob, str) or not blob.strip():
+                return
+            allow_jsonl = plain_source != "screen"
+            plain: list[str] = []
+            for line in blob.splitlines():
+                stripped = line.strip()
+                if not stripped:
+                    continue
+                if allow_jsonl and stripped.startswith("{") and stripped.endswith("}"):
+                    try:
+                        observer.observe_jsonl_line(stripped, **ctx)
+                    except Exception:
+                        pass
+                else:
+                    plain.append(stripped)
+            if plain:
+                try:
+                    observer.observe_text_chunk("\n".join(plain), source=plain_source, **ctx)
+                except Exception:
+                    pass
+
+        try:
+            _feed_lines(stdout, "stdout")
+            if isinstance(stderr, str) and stderr.strip():
+                try:
+                    observer.observe_text_chunk(stderr, source="stderr", **ctx)
+                except Exception:
+                    pass
+            _feed_lines(text, source)
+        except Exception:
+            return
+
     def wait_worker(self, handle: dict) -> dict:
         if "result" in handle:
             return handle["result"]
@@ -462,11 +1664,12 @@ class HerdrFleetWorkerExecutor:
                             archived = Path(log_path).read_text(encoding="utf-8", errors="replace")
                         except OSError:
                             archived = ""
-                        tail = "\n".join(archived.splitlines()[-80:])
                         if status in ("ERROR", "FAILED_STARTUP"):
-                            matched = v1_driver.detect_quota_exhausted_screen(tail)
+                            matched = self._detect_screen_quota(archived, tail_lines=None)
                         else:
-                            matched = resources.detect_quota_exhausted(tail)
+                            matched = self._detect_audit_quota(
+                                archived, "", tail_lines=None, allow_top_clipped_fence=True,
+                            )
                         if matched:
                             redacted = self._redact_quota_text(matched)
                             details.update(
@@ -486,6 +1689,7 @@ class HerdrFleetWorkerExecutor:
                 stdout, stderr, timed_out, stalled_match = self._communicate_headless(
                     proc, timeout, stop_event=self._abort_event,
                 )
+                self._observe_captured_output(handle, stdout=stdout, stderr=stderr)
                 if self._abort_event.is_set():
                     return {
                         "done": False, "branch": handle["branch"],
@@ -494,7 +1698,7 @@ class HerdrFleetWorkerExecutor:
                 if stalled_match:
                     matched = stalled_match
                 elif timed_out:
-                    matched = resources.detect_quota_exhausted(stderr + "\n" + stdout)
+                    matched = self._detect_audit_quota(stdout, stderr)
                     if not matched:
                         self._record_headless_incident(
                             handle,
@@ -506,12 +1710,14 @@ class HerdrFleetWorkerExecutor:
                 else:
                     ok = proc.returncode == 0
                     # A zero exit with no stdout can still be a quota error printed on stderr.
+                    # Codex --json always prints JSONL on stdout, so exit 0 + nonempty stdout
+                    # must still scan stderr and non-assistant error/rate_limit events.
                     if not ok:
-                        matched = resources.detect_quota_exhausted(stderr + "\n" + stdout)
+                        matched = self._detect_audit_quota(stdout, stderr)
                     elif not stdout.strip():
-                        matched = resources.detect_quota_exhausted(stderr)
+                        matched = self._detect_audit_quota("", stderr)
                     else:
-                        matched = None
+                        matched = self.detect_headless_success_quota(stdout, stderr)
                 if matched:
                     ok = False
                     error = f"QUOTA_EXHAUSTED: {self._redact_quota_text(matched)}"
@@ -526,19 +1732,28 @@ class HerdrFleetWorkerExecutor:
                         "status": "QUOTA_EXHAUSTED",
                         "failure_domain": "quota_exhausted",
                         "error": error,
-                        "output_tail": (stdout or stderr)[-4000:],
+                        "output_tail": self._tail_clean_lines(stdout or stderr, 4000),
                     }
                 else:
                     ok = proc.returncode == 0
                     if not ok:
+                        err_excerpt = self._audit_error_excerpt(
+                            stdout, stderr, proc.returncode, prefix="Headless worker", limit=2000,
+                        )
                         self._record_headless_incident(
                             handle,
-                            (stderr or stdout or f"Headless worker exited {proc.returncode}")[-2000:],
+                            err_excerpt,
                             source="headless_exit",
                         )
                     details = {
                         "ok": ok, "status": "READY" if ok else f"EXITED({proc.returncode})",
-                        "output_tail": (stdout or stderr)[-4000:],
+                        "output_tail": (
+                            self._tail_clean_lines(stdout or stderr, 4000)
+                            if ok
+                            else self._audit_error_excerpt(
+                                stdout, stderr, proc.returncode, prefix="Headless worker", limit=4000,
+                            )
+                        ),
                     }
             if details["ok"] and not details.get("subject_sha"):
                 head = _git(handle["work_dir"], "rev-parse", "--verify", "HEAD")
@@ -597,6 +1812,7 @@ class HerdrFleetWorkerExecutor:
                     remote_output = tail_fn(handle["host"], handle["session_name"], lines=60) or ""
                 except Exception:
                     remote_output = ""
+        self._observe_captured_output(handle, text=remote_output, source="screen")
         return remote_output
 
     def _salvage_remote_partial_work(self, handle: dict) -> str:
@@ -656,9 +1872,11 @@ class HerdrFleetWorkerExecutor:
         out_chunks: list[str] = []
         err_chunks: list[str] = []
         buf_lock = threading.Lock()
-        last_activity = [time.monotonic()]
+        now0 = time.monotonic()
+        last_out_activity = [now0]
+        last_err_activity = [now0]
 
-        def _drain(pipe: Any, target: list[str]) -> None:
+        def _drain(pipe: Any, target: list[str], activity_ts: list[float]) -> None:
             if pipe is None:
                 return
             fd = None
@@ -676,13 +1894,13 @@ class HerdrFleetWorkerExecutor:
                             if tail:
                                 with buf_lock:
                                     target.append(tail)
-                                    last_activity[0] = time.monotonic()
+                                    activity_ts[0] = time.monotonic()
                             break
                         text = decoder.decode(raw, final=False)
                         if text:
                             with buf_lock:
                                 target.append(text)
-                                last_activity[0] = time.monotonic()
+                                activity_ts[0] = time.monotonic()
                 else:
                     while True:
                         chunk = pipe.readline()
@@ -690,7 +1908,7 @@ class HerdrFleetWorkerExecutor:
                             break
                         with buf_lock:
                             target.append(chunk)
-                            last_activity[0] = time.monotonic()
+                            activity_ts[0] = time.monotonic()
             except (OSError, ValueError):
                 pass
             finally:
@@ -699,8 +1917,8 @@ class HerdrFleetWorkerExecutor:
                 except OSError:
                     pass
 
-        t_out = threading.Thread(target=_drain, args=(proc.stdout, out_chunks), daemon=True)
-        t_err = threading.Thread(target=_drain, args=(proc.stderr, err_chunks), daemon=True)
+        t_out = threading.Thread(target=_drain, args=(proc.stdout, out_chunks, last_out_activity), daemon=True)
+        t_err = threading.Thread(target=_drain, args=(proc.stderr, err_chunks, last_err_activity), daemon=True)
         t_out.start()
         t_err.start()
 
@@ -709,6 +1927,10 @@ class HerdrFleetWorkerExecutor:
         last_quota_check = 0.0
         stalled_match: str | None = None
         timed_out = False
+        last_err_len = -1
+        last_out_len = -1
+        cached_err_match: str | None = None
+        cached_out_match: str | None = None
 
         aborted = False
         while True:
@@ -724,17 +1946,36 @@ class HerdrFleetWorkerExecutor:
             if (now - last_quota_check) >= 0.5:
                 last_quota_check = now
                 with buf_lock:
-                    quiet_for = now - last_activity[0]
-                    tail_text = "".join(err_chunks[-60:]) + "\n" + "".join(out_chunks[-60:])
-                if quiet_for >= 0.4 and tail_text.strip():
-                    matched = v1_driver.detect_quota_exhausted_screen(tail_text)
-                    if matched:
-                        quota_hits += 1
-                        if quota_hits >= 2:
-                            stalled_match = matched
-                            break
-                    else:
-                        quota_hits = 0
+                    err_quiet = now - last_err_activity[0]
+                    out_quiet = now - last_out_activity[0]
+                    err_len = len(err_chunks)
+                    out_len = len(out_chunks)
+                    err_full = "".join(err_chunks) if (err_quiet >= 0.4 and err_len != last_err_len) else None
+                    out_full = "".join(out_chunks) if (out_quiet >= 0.4 and out_len != last_out_len) else None
+                matched = None
+                if err_quiet >= 0.4 and err_len > 0:
+                    if err_full is not None:
+                        last_err_len = err_len
+                        cached_err_match = (
+                            HerdrFleetWorkerExecutor._detect_screen_quota(err_full, allow_top_clipped_fence=False)
+                            if err_full.strip()
+                            else None
+                        )
+                    matched = cached_err_match
+                if not matched and out_quiet >= 0.4 and out_len > 0:
+                    if out_full is not None:
+                        last_out_len = out_len
+                        cached_out_match = (
+                            HerdrFleetWorkerExecutor._detect_screen_quota(out_full, allow_top_clipped_fence=False)
+                            if out_full.strip()
+                            else None
+                        )
+                    matched = cached_out_match
+                if matched:
+                    quota_hits += 1
+                    if quota_hits >= 2:
+                        stalled_match = matched
+                        break
                 else:
                     quota_hits = 0
             sleep_for = min(0.1, max(0.0, deadline - time.monotonic()))
@@ -811,8 +2052,11 @@ class HerdrFleetWorkerExecutor:
                 diag = "\n".join(part for part in (error, remote_output) if part)
                 failed = {"ok": False, "status": "FAILED", "error": error}
                 if remote_output:
-                    failed["output_tail"] = remote_output[-4000:]
-                matched = resources.detect_quota_exhausted(diag)
+                    failed["output_tail"] = self._audit_error_excerpt(
+                        remote_output, error, 1, prefix="Remote worker", limit=4000,
+                        allow_top_clipped_fence=True,
+                    )
+                matched = self._detect_audit_quota(remote_output, error, allow_top_clipped_fence=True)
                 if matched:
                     return self._remote_quota_failure(handle, matched, diag, kill_session=False)
                 return failed
@@ -826,7 +2070,8 @@ class HerdrFleetWorkerExecutor:
                         live_tail = tail_fn(handle["host"], handle["session_name"], lines=40) or ""
                     except Exception:
                         live_tail = ""
-                live_matched = v1_driver.detect_quota_exhausted_screen(live_tail) if live_tail else None
+                self._observe_captured_output(handle, text=live_tail, source="screen")
+                live_matched = self._detect_screen_quota(live_tail) if live_tail else None
                 if live_matched:
                     live_quota_hits += 1
                     if live_quota_hits >= 2:
@@ -843,7 +2088,8 @@ class HerdrFleetWorkerExecutor:
                             live_tail = tail_fn(handle["host"], handle["session_name"], lines=40) or ""
                         except Exception:
                             live_tail = ""
-                    live_matched = v1_driver.detect_quota_exhausted_screen(live_tail) if live_tail else None
+                    self._observe_captured_output(handle, text=live_tail, source="screen")
+                    live_matched = self._detect_screen_quota(live_tail) if live_tail else None
                     if live_matched:
                         return self._remote_quota_failure(handle, live_matched, live_tail, kill_session=True)
                 return {"ok": False, "status": "TIMEOUT", "error": outcome.get("error", "")}
@@ -852,7 +2098,11 @@ class HerdrFleetWorkerExecutor:
 
         if handle["task"].readonly:
             remote_output = self._read_remote_output(handle)
-            matched = resources.detect_quota_exhausted(remote_output) if remote_output else None
+            matched = (
+                self._detect_audit_quota(remote_output, "", allow_top_clipped_fence=True)
+                if remote_output
+                else None
+            )
             if matched:
                 return self._remote_quota_failure(handle, matched, remote_output, kill_session=False)
             return {"ok": True, "status": "READY"}
@@ -865,7 +2115,11 @@ class HerdrFleetWorkerExecutor:
         remote_base_sha = str(handle.get("remote_base_sha") or "")
         if remote_base_sha and fetched.get("sha") == remote_base_sha:
             remote_output = self._read_remote_output(handle)
-            matched = resources.detect_quota_exhausted(remote_output) if remote_output else None
+            matched = (
+                self._detect_audit_quota(remote_output, "", allow_top_clipped_fence=True)
+                if remote_output
+                else None
+            )
             if matched:
                 return self._remote_quota_failure(handle, matched, remote_output, kill_session=False)
         imported = self._import_remote_ref_safely(
@@ -993,17 +2247,29 @@ class HerdrFleetWorkerExecutor:
     def run_verify(self, command: str, work_dir: str, *, subject_sha: str = "") -> VerifyResult:
         return self.resources.run_verification(command, work_dir, subject_sha=subject_sha)
 
-    def _quota_audit_verdict(self, runner: str, matched: str) -> dict[str, Any]:
+    def _quota_audit_verdict(
+        self,
+        runner: str,
+        matched: str,
+        *,
+        telemetry_meta: dict[str, str] | None = None,
+    ) -> dict[str, Any]:
         summary = f"QUOTA_EXHAUSTED: {self._redact_quota_text(matched)}"
         try:
             from . import selftest
-            profile = self.resources._profile(runner) if self.resources is not None else None
+            if isinstance(telemetry_meta, dict) and telemetry_meta.get("cli"):
+                binary = str(telemetry_meta.get("binary") or telemetry_meta.get("cli") or "")
+                model_id = str(telemetry_meta.get("model_id") or "")
+            else:
+                profile = self.resources._profile(runner) if self.resources is not None else None
+                binary = profile.binary if profile is not None else ""
+                model_id = profile.model_id if profile is not None else ""
             selftest.record_incident(
                 self.ledger,
                 text=summary,
                 runner_id=runner,
-                binary=profile.binary if profile is not None else "",
-                model_id=profile.model_id if profile is not None else "",
+                binary=binary,
+                model_id=model_id,
                 run_id=self.spec.run_id or "",
                 formation=self.spec.formation,
                 source="headless_audit",
@@ -1011,12 +2277,15 @@ class HerdrFleetWorkerExecutor:
             )
         except Exception:
             pass
-        return {
+        result: dict[str, Any] = {
             "passed": False,
             "decision": "inconclusive",
             "failure_domain": "quota_exhausted",
             "summary": summary,
         }
+        if isinstance(telemetry_meta, dict) and telemetry_meta:
+            result["telemetry_meta"] = dict(telemetry_meta)
+        return result
 
     def run_audit(
         self, work_dir: str, runner: str, *, depth: str, subject_sha: str = "",
@@ -1025,11 +2294,23 @@ class HerdrFleetWorkerExecutor:
         repo = str(Path(self.spec.repo_path).resolve())
         branch = f"hf-audit-{new_id()}"
         audit_dir = ""
+        live_stack = self.resources._stack() if self.resources is not None else model_stack.ModelStack()
         context = {
-            "auditor_runner": runner, "model_family": runner_family(runner),
+            "auditor_runner": runner, "model_family": "",
             "verify_passed": True, "subject_sha": subject_sha,
             "run_id": self.spec.run_id or "", "task_id": self.spec.task_id,
         }
+        audit_meta: dict[str, str] = {}
+
+        def _ensure_context_family() -> None:
+            if not context["model_family"]:
+                context["model_family"] = runner_family(runner, stack=live_stack, ledger=self.ledger)
+
+        def _attach_audit_meta(verdict: AuditVerdict) -> AuditVerdict:
+            if audit_meta:
+                setattr(verdict, "_telemetry_meta", dict(audit_meta))
+            return verdict
+
         try:
             base = subject_sha or memory_ops.freeze_git_snapshot(repo, work_dir)
             audit_dir = self._materialize(repo, branch, base, audit=True)
@@ -1050,12 +2331,19 @@ class HerdrFleetWorkerExecutor:
                 "do not fail solely because the read-only sandbox blocks temporary-directory writes.\n"
                 f"{audit_multi_agent}"
                 "Inspect the repository without making changes. Return only a JSON object with "
-                "boolean fields passed and decision (both equal), summary, defects and evidence_refs."
+                "boolean fields passed and decision (both equal), summary (string), "
+                "defects (array of strings), and evidence_refs (array of strings)."
             )
             identity = WorkerIdentity(
                 True, self.spec.run_id or "", self.spec.task_id, new_id("audit"), runner, "auditor",
             )
-            command = self.resources.build_headless_cmd(runner, prompt, readonly=True)
+            command, audit_meta = self._build_headless_cmd(
+                runner, prompt, readonly=True, attempt_id=identity.attempt_id,
+            )
+            if audit_meta.get("model_family"):
+                context["model_family"] = str(audit_meta["model_family"])
+            else:
+                _ensure_context_family()
             proc = subprocess.run(
                 command, cwd=audit_dir, stdin=subprocess.DEVNULL,
                 capture_output=True, text=True, errors="replace",
@@ -1067,25 +2355,31 @@ class HerdrFleetWorkerExecutor:
             if proc.returncode == 0:
                 verdict = memory_ops.parse_strict_verdict_json(self._audit_text(stdout), **context)
                 if verdict.decision in ("pass", "fail"):
-                    return verdict
+                    return _attach_audit_meta(verdict)
                 # Zero exit with unparseable verdict (e.g. CLI printed a quota error and exited 0).
-                matched = resources.detect_quota_exhausted(stderr + "\n" + stdout)
+                matched = self._detect_audit_quota(stdout, stderr)
                 if matched:
-                    return self._quota_audit_verdict(runner, matched)
-                return verdict
-            matched = resources.detect_quota_exhausted(stderr + "\n" + stdout)
+                    return self._quota_audit_verdict(runner, matched, telemetry_meta=audit_meta)
+                return _attach_audit_meta(verdict)
+            matched = self._detect_audit_quota(stdout, stderr)
             if matched:
-                return self._quota_audit_verdict(runner, matched)
-            err_msg = (stderr or stdout)[-1200:] or f"Auditor exited {proc.returncode}"
+                return self._quota_audit_verdict(runner, matched, telemetry_meta=audit_meta)
+            err_msg = self._audit_error_excerpt(stdout, stderr, proc.returncode, prefix="Auditor", limit=1200)
             try:
                 from . import selftest
-                profile = self.resources._profile(runner) if self.resources is not None else None
+                if audit_meta.get("cli"):
+                    audit_binary = str(audit_meta.get("binary") or audit_meta.get("cli") or "")
+                    audit_model = str(audit_meta.get("model_id") or "")
+                else:
+                    profile = self.resources._profile(runner) if self.resources is not None else None
+                    audit_binary = profile.binary if profile is not None else ""
+                    audit_model = profile.model_id if profile is not None else ""
                 selftest.record_incident(
                     self.ledger,
                     text=err_msg,
                     runner_id=runner,
-                    binary=profile.binary if profile is not None else "",
-                    model_id=profile.model_id if profile is not None else "",
+                    binary=audit_binary,
+                    model_id=audit_model,
                     run_id=self.spec.run_id or "",
                     formation=self.spec.formation,
                     source="headless_audit",
@@ -1094,15 +2388,26 @@ class HerdrFleetWorkerExecutor:
                 pass
             raise RuntimeError(err_msg)
         except subprocess.TimeoutExpired as exc:
+            out_raw = exc.stdout.decode("utf-8", errors="replace") if isinstance(exc.stdout, bytes) else str(exc.stdout or "")
+            err_raw = exc.stderr.decode("utf-8", errors="replace") if isinstance(exc.stderr, bytes) else str(exc.stderr or "")
+            matched = self._detect_audit_quota(out_raw, err_raw)
+            if matched:
+                return self._quota_audit_verdict(runner, matched, telemetry_meta=audit_meta)
             try:
                 from . import selftest
-                profile = self.resources._profile(runner) if self.resources is not None else None
+                if audit_meta.get("cli"):
+                    audit_binary = str(audit_meta.get("binary") or audit_meta.get("cli") or "")
+                    audit_model = str(audit_meta.get("model_id") or "")
+                else:
+                    profile = self.resources._profile(runner) if self.resources is not None else None
+                    audit_binary = profile.binary if profile is not None else ""
+                    audit_model = profile.model_id if profile is not None else ""
                 selftest.record_incident(
                     self.ledger,
                     text=f"Headless auditor timed out: {exc}",
                     runner_id=runner,
-                    binary=profile.binary if profile is not None else "",
-                    model_id=profile.model_id if profile is not None else "",
+                    binary=audit_binary,
+                    model_id=audit_model,
                     run_id=self.spec.run_id or "",
                     formation=self.spec.formation,
                     source="headless_audit",
@@ -1110,9 +2415,15 @@ class HerdrFleetWorkerExecutor:
                 )
             except Exception:
                 pass
-            return AuditVerdict(passed=False, decision="inconclusive", summary=str(exc), **context)
+            _ensure_context_family()
+            return _attach_audit_meta(
+                AuditVerdict(passed=False, decision="inconclusive", summary=str(exc), **context)
+            )
         except (OSError, RuntimeError, ValueError) as exc:
-            return AuditVerdict(passed=False, decision="inconclusive", summary=str(exc), **context)
+            _ensure_context_family()
+            return _attach_audit_meta(
+                AuditVerdict(passed=False, decision="inconclusive", summary=str(exc), **context)
+            )
         finally:
             if audit_dir:
                 self._remove_worktree(audit_dir, repo)
@@ -1125,7 +2436,7 @@ class HerdrFleetWorkerExecutor:
         for line in stdout.splitlines():
             try:
                 event = json.loads(line)
-            except ValueError:
+            except (ValueError, RecursionError):
                 continue
             if not isinstance(event, dict) or event.get("type") != "item.completed":
                 continue
@@ -1137,7 +2448,7 @@ class HerdrFleetWorkerExecutor:
     def read_checkpoint(self, path: str) -> dict | None:
         try:
             data = json.loads(Path(path).read_text(encoding="utf-8"))
-        except (FileNotFoundError, ValueError):
+        except (FileNotFoundError, ValueError, RecursionError):
             return None
         return data if isinstance(data, dict) else None
 

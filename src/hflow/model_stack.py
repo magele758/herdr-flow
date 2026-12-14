@@ -1,7 +1,6 @@
 """Declarative adaptive model discovery, ranking, pinning, and catalog persistence.
 
-Pure Python 3.10+ standard library + `.contracts` only (zero circular imports with
-`v1_driver`, `resources`, or `ledger`; zero hardcoded personal paths or private gateways).
+Uses the Python 3.10+ standard library, executor manifests, and saved capabilities.
 """
 
 from __future__ import annotations
@@ -10,15 +9,19 @@ from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import asdict, dataclass, field, replace
 from datetime import datetime, timezone
 import fnmatch
+import hashlib
 import json
+import math
 import os
 from pathlib import Path
+import random
 import re
 import shutil
 import subprocess
 import tempfile
 import time
 from typing import Any, Callable, Iterable, Mapping, Sequence
+from urllib.parse import urlsplit
 
 try:
     import tomllib  # type: ignore[import-not-found]
@@ -26,12 +29,22 @@ except ModuleNotFoundError:  # Python 3.10 fallback
     tomllib = None  # type: ignore[assignment]
 
 from .contracts import RunnerTelemetryStats, hflow_home, load_user_config, utc_now_iso
+from . import executor_manifest
+from .executor_manifest import (
+    BUILTIN_EXECUTOR_MANIFESTS,
+    canonical_cli_name,
+    detect_dialect,
+    get_isolation_spec,
+    load_executor_manifests,
+    manifest_to_executor_default,
+    parse_manifest_dict,
+)
 
-CATALOG_SCHEMA_VERSION = 1
+CATALOG_SCHEMA_VERSION = 2
 DEFAULT_CATALOG_TTL_SECS = 21600  # 6 hours
 DEFAULT_RELIABILITY_PRIOR = 0.75
 
-SUPPORTED_CLIS: tuple[str, ...] = (
+_BUILTIN_CLI_ORDER: tuple[str, ...] = (
     "cursor-agent",
     "grok",
     "omp",
@@ -39,6 +52,37 @@ SUPPORTED_CLIS: tuple[str, ...] = (
     "codex",
     "claude",
 )
+
+
+def _ordered_cli_names(names: Iterable[str]) -> tuple[str, ...]:
+    ordered = dict.fromkeys(names)
+    builtins = tuple(cli for cli in _BUILTIN_CLI_ORDER if cli in ordered)
+    return (*builtins, *(cli for cli in ordered if cli not in _BUILTIN_CLI_ORDER))
+
+
+def _build_builtin_executor_defaults() -> dict[str, dict[str, Any]]:
+    ordered = _ordered_cli_names(BUILTIN_EXECUTOR_MANIFESTS.keys())
+    return {
+        cli: manifest_to_executor_default(
+            parse_manifest_dict(BUILTIN_EXECUTOR_MANIFESTS[cli], source="builtin")
+        )
+        for cli in ordered
+    }
+
+
+_EXECUTOR_DEFAULTS: dict[str, dict[str, Any]] = _build_builtin_executor_defaults()
+SUPPORTED_CLIS: tuple[str, ...] = tuple(_EXECUTOR_DEFAULTS.keys())
+
+
+def supported_clis(
+    *,
+    hflow_home: Path | None = None,
+    config: Mapping[str, Any] | None = None,
+) -> tuple[str, ...]:
+    """Return dynamically supported CLIs from built-in and local ExecutorManifests."""
+    manifests = load_executor_manifests(hflow_home=hflow_home, config=config)
+    return _ordered_cli_names(manifests.keys())
+
 
 CLI_DEFAULT_TIMEOUTS: dict[str, float] = {
     "cursor-agent": 10.0,
@@ -107,31 +151,24 @@ FALLBACK_SLOT_MODELS: dict[str, str] = {
 }
 
 _CLI_DEFAULT_FAMILIES: dict[str, str] = {
-    "codex": "openai",
-    "claude": "claude",
-    "agy": "gemini",
-    "grok": "grok",
-    "omp": "grok",
-    "cursor-agent": "grok",
+    cli: str(meta.get("default_family") or "unknown")
+    for cli, meta in _EXECUTOR_DEFAULTS.items()
 }
 
 _CLI_DEFAULT_QUOTAS: dict[str, str] = {
-    "codex": "openai",
-    "claude": "anthropic",
-    "agy": "google-agy",
-    "grok": "xai-grok",
-    "omp": "omp",
-    "cursor-agent": "cursor",
+    cli: str(meta.get("quota_bucket") or cli)
+    for cli, meta in _EXECUTOR_DEFAULTS.items()
 }
 
-_EXECUTOR_DEFAULTS: dict[str, dict[str, Any]] = {
-    "cursor-agent": {"bin": "cursor-agent", "label": "Cursor Agent", "default_family": "grok", "quota_bucket": "cursor", "model_flag": "--model", "supports_add_dir": None, "supports_readonly": None},
-    "grok": {"bin": "grok", "label": "Grok CLI", "default_family": "grok", "quota_bucket": "xai-grok", "model_flag": "--model", "supports_add_dir": False, "supports_readonly": False},
-    "omp": {"bin": "omp", "label": "Open Model Proxy", "default_family": "grok", "quota_bucket": "omp", "model_flag": "--model", "supports_add_dir": True, "supports_readonly": False},
-    "agy": {"bin": "agy", "label": "AGY", "default_family": "gemini", "quota_bucket": "google-agy", "model_flag": "--model", "supports_add_dir": True, "supports_readonly": True},
-    "codex": {"bin": "codex", "label": "Codex", "default_family": "openai", "quota_bucket": "openai", "model_flag": "--model", "supports_add_dir": True, "supports_readonly": True},
-    "claude": {"bin": "claude", "label": "Claude Code", "default_family": "claude", "quota_bucket": "anthropic", "model_flag": "--model", "supports_add_dir": True, "supports_readonly": True},
-}
+DEFAULT_EFFORT_PREFERENCE: tuple[str, ...] = (
+    "ultra",
+    "max",
+    "xhigh",
+    "high",
+    "persistent",
+    "medium",
+    "low",
+)
 
 
 def _custom_executor_defaults(cli: str) -> dict[str, Any]:
@@ -143,14 +180,26 @@ def _custom_executor_defaults(cli: str) -> dict[str, Any]:
     }
 
 
-def executor_metadata(config: Mapping[str, Any] | None = None) -> dict[str, dict[str, Any]]:
-    """Return normalized built-in and user-configured executor metadata."""
+def executor_metadata(
+    config: Mapping[str, Any] | None = None,
+    *,
+    hflow_home: Path | None = None,
+) -> dict[str, dict[str, Any]]:
+    """Return normalized built-in, manifest-backed, and user-configured executor metadata."""
     raw = config or {}
     configured = raw.get("executors", {}) if isinstance(raw, Mapping) else {}
-    out = {
-        cli: {**_custom_executor_defaults(cli), **defaults, "builtin": True, "headless_args": None}
-        for cli, defaults in _EXECUTOR_DEFAULTS.items()
-    }
+    manifests = load_executor_manifests(hflow_home=hflow_home, config=None)
+    out: dict[str, dict[str, Any]] = {}
+    for cli in _ordered_cli_names(manifests.keys()):
+        manifest = manifests[cli]
+        is_builtin = cli in BUILTIN_EXECUTOR_MANIFESTS
+        headless = None if is_builtin else (list(manifest.argv.headless) if manifest.argv.headless else ["-p"])
+        out[cli] = {
+            **_custom_executor_defaults(cli),
+            **manifest_to_executor_default(manifest),
+            "builtin": is_builtin,
+            "headless_args": headless,
+        }
     if isinstance(configured, Mapping):
         # Apply aliases before canonical names so an editor write supersedes older aliases.
         for cli in sorted(configured, key=lambda key: str(key) == _normalize_cli_name(str(key))):
@@ -177,6 +226,8 @@ _OMP_FAMILY_QUOTAS: dict[str, str] = {
     "claude": "anthropic",
     "openai": "openai",
 }
+
+_BINDING_POLICIES = frozenset({"track_latest", "track_family", "pin", "canary", "native"})
 
 # Regex helpers
 _ANSI_RE = re.compile(r"\x1b\[[0-9;?]*[ -/]*[@-~]|\x1b\][^\x07]*(?:\x07|\x1b\\)")
@@ -205,6 +256,18 @@ _FAMILY_PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = (
     (re.compile(r"(?:^|[._-])minimax(?=$|[\d._@-])"), "minimax"),
     (re.compile(r"(?:^|[._-])muse(?=$|[\d._@-])"), "muse"),
     (re.compile(r"(?:^|[._-])composer(?=$|[\d._@-])"), "composer"),
+    (re.compile(r"(?:^|[._-])gemma(?=$|[\d._@-])"), "gemma"),
+    (re.compile(r"(?:^|[._-])phi(?=$|[\d._@-])"), "phi"),
+    (re.compile(r"(?:^|[._-])nemotron(?=$|[\d._@-])"), "nemotron"),
+    (re.compile(r"(?:^|[._-])mimo(?=$|[\d._@-])"), "mimo"),
+    (re.compile(r"(?:^|[._-])hunyuan(?=$|[\d._@-])"), "hunyuan"),
+    (re.compile(r"(?:^|[._-])step(?=$|[\d._@-])"), "step"),
+    (re.compile(r"(?:^|[._-])command(?=$|[\d._@-])"), "command"),
+    (re.compile(r"(?:^|[._-])granite(?=$|[\d._@-])"), "granite"),
+    (re.compile(r"(?:^|[._-])hermes(?=$|[\d._@-])"), "hermes"),
+    (re.compile(r"(?:^|[._-])ling(?=$|[\d._@-])"), "ling"),
+    (re.compile(r"(?:^|[._-])lfm(?=$|[\d._@-])"), "lfm"),
+    (re.compile(r"(?:^|[._-])inkling(?=$|[\d._@-])"), "inkling"),
 )
 
 _SUBFAMILY_TOKENS_BY_FAMILY: dict[str, tuple[str, ...]] = {
@@ -235,23 +298,26 @@ _VERSION_NOISE_PATTERNS: tuple[re.Pattern[str], ...] = (
     re.compile(r"(?<![a-z0-9])(?:bf16|fp16|fp8|fp4|int8|int4|nvfp4|awq|gptq)(?![a-z0-9])"),
     # Modifier tokens
     re.compile(
-        r"(?<![a-z0-9])(?:none|minimal|low|medium|med|high|xhigh|max|fast|thinking|think|"
+        r"(?<![a-z0-9])(?:none|minimal|low|medium|med|high|xhigh|max|ultra|persistent|fast|thinking|think|"
         r"build|preview|exp|experimental|beta|alpha|latest|instruct|chat|base|free|nitro|"
         r"turbo|flash|air|lite)(?![a-z0-9])"
     ),
 )
 
 _VER_DOTTED_RE = re.compile(r"(?:^|[-_a-z])v?(\d{1,2}(?:\.\d{1,2})+)(?=$|[-_a-z])")
+_VER_POINT_RE = re.compile(r"(?:^|[-_a-z])v?(\d{1,2})p(\d{1,2})(?:p(\d{1,2}))?(?=$|[-_a-z])")
 _VER_HYPHEN_RE = re.compile(
     r"(?:^|[-_])(?:opus|sonnet|haiku|fable|grok|gpt|gemini|glm|claude)[-_](\d{1,2})[-_](\d{1,2})(?=$|[-_])"
 )
 _VER_COMPACT_VXY_RE = re.compile(r"(?:^|[-_])v(\d)(\d)(?=$|[-_])")
 _VER_SINGLE_RE = re.compile(r"(?:^|[-_])(?:v|k|o|r|m)?(\d{1,2})(?=$|[-_vo])")
 _VER_GLUED_FAMILY_RE = re.compile(
-    r"(?:^|[-_])(?:qwen|llama|glm|gpt|claude|grok|gemini|kimi|deepseek|minimax|mistral)(\d{1,2})(?=$|[-_])"
+    r"(?:^|[-_])(?:qwen|llama|glm|gpt|claude|grok|gemini|kimi|deepseek|minimax|mistral|gemma|phi|step|lfm)(\d{1,2})(?=$|[-_])"
 )
 
 _EFFORT_LEAF_PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = (
+    (re.compile(r"(?:^|[._-])ultra(?=$|[._-])"), "ultra"),
+    (re.compile(r"(?:^|[._-])persistent(?=$|[._-])"), "persistent"),
     (re.compile(r"(?:^|[._-])(?:xhigh|extra[-_]?high)(?=$|[._-])"), "xhigh"),
     (re.compile(r"(?:^|[._-])high(?=$|[._-])"), "high"),
     (re.compile(r"(?:^|[._-])max(?=$|[._-])"), "max"),
@@ -262,6 +328,8 @@ _EFFORT_LEAF_PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = (
 )
 
 _EFFORT_DISPLAY_PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = (
+    (re.compile(r"\bultra\b", re.I), "ultra"),
+    (re.compile(r"\bpersistent\b", re.I), "persistent"),
     (re.compile(r"\b(?:xhigh|extra\s+high)\b", re.I), "xhigh"),
     (re.compile(r"\bhigh\b", re.I), "high"),
     (re.compile(r"\bmax\b", re.I), "max"),
@@ -274,6 +342,63 @@ _EFFORT_DISPLAY_PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = (
 # ---------------------------------------------------------------------------
 # Dataclasses
 # ---------------------------------------------------------------------------
+
+
+def _normalize_effort_label(value: Any) -> str:
+    raw = str(value or "").strip().lower()
+    if not raw:
+        return ""
+    compact = raw.replace("-", "").replace("_", "").replace(" ", "")
+    if compact in ("xhigh", "extrahigh"):
+        return "xhigh"
+    if compact == "med":
+        return "medium"
+    return raw
+
+
+def _normalize_str_tuple(
+    raw: Any,
+    *,
+    lower: bool = True,
+    effort: bool = False,
+) -> tuple[str, ...]:
+    if raw is None:
+        return ()
+    if isinstance(raw, str):
+        items: list[Any] = [part for part in raw.split(",") if part.strip()]
+    elif isinstance(raw, (list, tuple, set)):
+        items = list(raw)
+    else:
+        return ()
+    out: list[str] = []
+    seen: set[str] = set()
+    for item in items:
+        if isinstance(item, Mapping):
+            val = item.get("effort") or item.get("level") or item.get("name") or item.get("id") or ""
+        else:
+            val = item
+        text = _normalize_effort_label(val) if effort else str(val or "").strip()
+        if lower and not effort:
+            text = text.lower()
+        if not text:
+            continue
+        key = text.lower()
+        if key not in seen:
+            seen.add(key)
+            out.append(text)
+    return tuple(out)
+
+
+def _safe_opt_int(raw: Any, *, positive_only: bool = False) -> int | None:
+    if raw is None or isinstance(raw, bool):
+        return None
+    try:
+        val = int(raw)
+    except (TypeError, ValueError, OverflowError):
+        return None
+    if positive_only and val <= 0:
+        return None
+    return val
 
 
 @dataclass
@@ -294,10 +419,20 @@ class DiscoveredModel:
     is_default: bool = False
     no_zdr: bool = False
     source: str = "cli"
+    supported_efforts: tuple[str, ...] = ()
+    default_effort: str = ""
+    modalities: tuple[str, ...] = ()
+    visibility: str = "list"
+    priority: int | None = None
+    upgrade_to: str = ""
+    retirement_at: str = ""
+    max_context_tokens: int | None = None
 
     def to_dict(self) -> dict[str, Any]:
         d = asdict(self)
         d["version"] = list(self.version)
+        d["supported_efforts"] = list(self.supported_efforts)
+        d["modalities"] = list(self.modalities)
         return d
 
     @classmethod
@@ -307,8 +442,10 @@ class DiscoveredModel:
             version = tuple(int(x) for x in raw_ver)
         else:
             version = ()
-        raw_ctx = raw.get("context_tokens")
-        ctx = int(raw_ctx) if raw_ctx is not None and not isinstance(raw_ctx, bool) else None
+        ctx = _parse_context_value(raw.get("context_tokens")) or _parse_context_value(raw.get("context_window"))
+        max_ctx = _parse_context_value(raw.get("max_context_tokens")) or _parse_context_value(raw.get("max_context_window"))
+        priority = _safe_opt_int(raw.get("priority"))
+        visibility = str(raw.get("visibility") or "list").strip().lower() or "list"
         return cls(
             cli=str(raw.get("cli", "")),
             model_id=str(raw.get("model_id", "")),
@@ -324,6 +461,14 @@ class DiscoveredModel:
             is_default=bool(raw.get("is_default", False)),
             no_zdr=bool(raw.get("no_zdr", False)),
             source=str(raw.get("source", "cli") or "cli"),
+            supported_efforts=_normalize_str_tuple(raw.get("supported_efforts"), effort=True),
+            default_effort=_normalize_effort_label(raw.get("default_effort")),
+            modalities=_normalize_str_tuple(raw.get("modalities"), lower=True),
+            visibility=visibility,
+            priority=priority,
+            upgrade_to=str(raw.get("upgrade_to") or "").strip(),
+            retirement_at=str(raw.get("retirement_at") or "").strip(),
+            max_context_tokens=max_ctx,
         )
 
 
@@ -339,7 +484,7 @@ class SlotRule:
     include_patterns: tuple[str, ...] = ()
     exclude_patterns: tuple[str, ...] = DEFAULT_EXCLUDE_PATTERNS
     subfamilies: tuple[str, ...] = ()
-    effort_preference: tuple[str, ...] = ("high", "xhigh", "medium", "max", "low")
+    effort_preference: tuple[str, ...] = DEFAULT_EFFORT_PREFERENCE
     thinking_preference: str = "neutral"  # prefer | avoid | neutral
     fast_preference: str = "neutral"  # prefer | avoid | neutral
     prefer_native: bool = False
@@ -348,8 +493,39 @@ class SlotRule:
     prefer_unprefixed: bool = True
     provider_priority: tuple[str, ...] = ()
     readonly_capable: bool = False
+    policy: str = ""
+    lineage: str = ""
+    previous_stable: str = ""
+    canary_model: str = ""
+    canary_ratio: float = 0.0
+    allow_providers: tuple[str, ...] = ()
+    deny_providers: tuple[str, ...] = ()
+
+    def effective_policy(self, *, pinned: bool = False) -> str:
+        """Return the configured policy or infer it from a legacy slot rule."""
+        if canonical_slot(self.slot) == "grok" or _normalize_cli_name(self.cli) == "grok":
+            return "track_family"
+        policy = self.policy.strip().lower()
+        if policy in _BINDING_POLICIES:
+            return policy
+        if pinned:
+            return "pin"
+        if self.prefer_native:
+            return "native"
+        if self.lineage or self.subfamilies or self.include_patterns:
+            return "track_family"
+        return "track_latest"
 
     def to_dict(self) -> dict[str, Any]:
+        binding = {
+            "policy": self.policy,
+            "lineage": self.lineage,
+            "previous_stable": self.previous_stable,
+            "canary_model": self.canary_model,
+            "canary_ratio": self.canary_ratio,
+            "allow_providers": list(self.allow_providers),
+            "deny_providers": list(self.deny_providers),
+        }
         return {
             "slot": self.slot,
             "cli": self.cli,
@@ -368,10 +544,34 @@ class SlotRule:
             "prefer_unprefixed": self.prefer_unprefixed,
             "provider_priority": list(self.provider_priority),
             "readonly_capable": self.readonly_capable,
+            **binding,
+            "binding": binding,
         }
 
     @classmethod
     def from_dict(cls, raw: Mapping[str, Any], *, base: "SlotRule | None" = None) -> "SlotRule":
+        nested = raw.get("binding")
+        binding = {**raw, **nested} if isinstance(nested, Mapping) else raw
+
+        def _binding_value(key: str, default: Any) -> Any:
+            value = binding.get(key)
+            return (getattr(base, key) if base is not None else default) if value is None else value
+
+        policy = str(_binding_value("policy", "")).strip().lower()
+        try:
+            canary_ratio = float(_binding_value("canary_ratio", 0.0))
+        except (TypeError, ValueError, OverflowError):
+            canary_ratio = 0.0
+        binding_fields = {
+            "policy": policy if policy in _BINDING_POLICIES else "",
+            "lineage": str(_binding_value("lineage", "")).strip(),
+            "previous_stable": str(_binding_value("previous_stable", "")).strip(),
+            "canary_model": str(_binding_value("canary_model", "")).strip(),
+            "canary_ratio": max(0.0, min(1.0, canary_ratio)) if math.isfinite(canary_ratio) else 0.0,
+            "allow_providers": _normalize_str_tuple(_binding_value("allow_providers", ())),
+            "deny_providers": _normalize_str_tuple(_binding_value("deny_providers", ())),
+        }
+
         def _tuple_field(key: str, default: tuple[str, ...]) -> tuple[str, ...]:
             if key not in raw or raw[key] is None:
                 return default
@@ -409,6 +609,7 @@ class SlotRule:
                 prefer_unprefixed=_bool_field("prefer_unprefixed", base.prefer_unprefixed),
                 provider_priority=_tuple_field("provider_priority", base.provider_priority),
                 readonly_capable=_bool_field("readonly_capable", base.readonly_capable),
+                **binding_fields,
             )
         cli = _str_field("cli", "")
         family = _str_field("family", _CLI_DEFAULT_FAMILIES.get(cli, "unknown"))
@@ -421,7 +622,7 @@ class SlotRule:
             include_patterns=_tuple_field("include_patterns", ()),
             exclude_patterns=_tuple_field("exclude_patterns", DEFAULT_EXCLUDE_PATTERNS),
             subfamilies=_tuple_field("subfamilies", ()),
-            effort_preference=_tuple_field("effort_preference", ("high", "xhigh", "medium", "max", "low")),
+            effort_preference=_tuple_field("effort_preference", DEFAULT_EFFORT_PREFERENCE),
             thinking_preference=_str_field("thinking_preference", "neutral"),
             fast_preference=_str_field("fast_preference", "neutral"),
             prefer_native=_bool_field("prefer_native", False),
@@ -430,6 +631,7 @@ class SlotRule:
             prefer_unprefixed=_bool_field("prefer_unprefixed", True),
             provider_priority=_tuple_field("provider_priority", ()),
             readonly_capable=_bool_field("readonly_capable", False),
+            **binding_fields,
         )
 
 
@@ -488,9 +690,11 @@ class CliCatalogEntry:
     error: str = ""
     default_model: str = ""
     models: list[DiscoveredModel] = field(default_factory=list)
+    snapshot_unconfirmed: bool = False
+    warning: str = ""
 
     def to_dict(self) -> dict[str, Any]:
-        return {
+        out: dict[str, Any] = {
             "binary": self.binary,
             "version": self.version,
             "unified": self.unified,
@@ -499,7 +703,10 @@ class CliCatalogEntry:
             "error": self.error,
             "default_model": self.default_model,
             "models": [m.to_dict() for m in self.models],
+            "snapshot_unconfirmed": self.snapshot_unconfirmed,
+            "warning": self.warning,
         }
+        return out
 
     @classmethod
     def from_dict(cls, raw: Mapping[str, Any], *, cli_name: str = "") -> "CliCatalogEntry":
@@ -521,6 +728,8 @@ class CliCatalogEntry:
             error=str(raw.get("error", "")),
             default_model=str(raw.get("default_model", "")),
             models=models,
+            snapshot_unconfirmed=bool(raw.get("snapshot_unconfirmed", False)),
+            warning=str(raw.get("warning", "")),
         )
 
 
@@ -657,7 +866,7 @@ DEFAULT_SLOT_RULES: dict[str, SlotRule] = {
         tier="mid",
         family="grok",
         quota_bucket="xai-grok",
-        include_patterns=(GROK_CLI_FALLBACK_MODEL,),
+        # Candidate validation checks the family and context even for IDs without a window suffix.
         exclude_patterns=("*fast*", "*auto*", "*composer*", "*/cursor/*", "cursor/*", "*/group/*", "group/*"),
         effort_preference=(GROK_CLI_DEFAULT_EFFORT, "high", "medium", "low"),
         fast_preference="avoid",
@@ -687,7 +896,7 @@ DEFAULT_SLOT_RULES: dict[str, SlotRule] = {
         quota_bucket="cursor",
         include_patterns=("claude-*sonnet*",),
         subfamilies=("sonnet",),
-        effort_preference=("high", "xhigh", "medium", "max"),
+        effort_preference=("high", "xhigh", "max", "medium"),
         thinking_preference="prefer",
         fast_preference="avoid",
         prefer_native=False,
@@ -776,12 +985,7 @@ def _parse_iso_utc(value: str) -> float | None:
 
 
 def _normalize_cli_name(cli: str) -> str:
-    low = (cli or "").strip().lower()
-    if low in ("cursor", "cursor-agent"):
-        return "cursor-agent"
-    if low == "grok-cli":
-        return "grok"
-    return low
+    return canonical_cli_name(cli)
 
 
 def canonical_slot(slot: str) -> str:
@@ -811,17 +1015,49 @@ def _parse_context_unit(amount_str: str, unit: str) -> int | None:
     return int(round(val))
 
 
+def _parse_context_value(raw: Any) -> int | None:
+    if raw is None or isinstance(raw, bool):
+        return None
+    if isinstance(raw, (int, float)):
+        try:
+            return _safe_opt_int(round(raw), positive_only=True)
+        except (ValueError, OverflowError):
+            return None
+    text = str(raw).strip()
+    if not text:
+        return None
+    if text.isdecimal():
+        return _safe_opt_int(text, positive_only=True)
+    cm = _INLINE_CTX_RE.search(text)
+    if cm:
+        return _parse_context_unit(cm.group(1), cm.group(2))
+    return None
+
+
+_BARE_BRACKET_CTX_RE = re.compile(r"^(\d+(?:\.\d+)?)\s*([kKmM])$")
+
+
 def _parse_bracket_overrides(model_id: str) -> tuple[str, dict[str, str]]:
-    """Strip optional `[k=v,...]` overrides from model_id and return parsed key-values."""
+    """Strip optional `[k=v,...]` or `[1M]`/`[500k]` overrides from model_id and return parsed key-values."""
     overrides: dict[str, str] = {}
-    match = _BRACKET_RE.search(model_id)
-    if match:
+    matched = False
+    for match in _BRACKET_RE.finditer(model_id):
+        matched = True
         inner = match.group(1).strip()
-        if inner:
-            for item in inner.split(","):
-                k, sep, v = item.partition("=")
-                if sep and k.strip():
-                    overrides[k.strip().lower()] = v.strip().lower()
+        if not inner:
+            continue
+        for item in inner.split(","):
+            tok = item.strip()
+            if not tok:
+                continue
+            k, sep, v = tok.partition("=")
+            if sep and k.strip():
+                overrides[k.strip().lower()] = v.strip().lower()
+            else:
+                bm = _BARE_BRACKET_CTX_RE.match(tok)
+                if bm:
+                    overrides.setdefault("context", f"{bm.group(1)}{bm.group(2).lower()}")
+    if matched:
         stripped = _BRACKET_RE.sub("", model_id).strip()
         return stripped, overrides
     return model_id, overrides
@@ -844,31 +1080,75 @@ def _split_model_parts(model_id: str) -> tuple[str, str, int | None, dict[str, s
     return provider.strip(), leaf.strip(), ctx_tokens, overrides
 
 
+def _provider_domain(model_id: str, provider: str = "") -> str:
+    identifier_provider, _, _, _ = _split_model_parts(model_id)
+    return (identifier_provider or provider).split("/", 1)[0].strip().lower()
+
+
+def resolve_quota_bucket(
+    cli: str,
+    model_id: str = "",
+    *,
+    slot_rule: SlotRule | None = None,
+    executor_meta: Mapping[str, Any] | None = None,
+) -> str:
+    """Resolve a billing bucket for a launch, including the outer OMP provider."""
+    cli = _normalize_cli_name(cli)
+    meta = executor_meta or {}
+    if cli == "omp" and model_id:
+        provider = _provider_domain(model_id, str(meta.get("provider") or ""))
+        if provider:
+            return f"omp:{provider}"
+        # Keep legacy buckets for unqualified selectors without provider attribution.
+        return _OMP_FAMILY_QUOTAS.get(detect_model_family(model_id), "omp")
+    if slot_rule is not None and slot_rule.quota_bucket:
+        return slot_rule.quota_bucket
+    return str(meta.get("quota_bucket") or _CLI_DEFAULT_QUOTAS.get(cli) or cli or "default")
+
+
 def is_banned_cursor_model(model_id: str) -> bool:
     """Return True if a Cursor model ID matches policy-blocked `auto`/`composer*` patterns."""
     cleaned = strip_ansi_and_invisibles(model_id).strip().lower()
     _, leaf, _, _ = _split_model_parts(cleaned)
     leaf_low = leaf.lower()
     for pat in CURSOR_BANNED_PATTERNS:
-        if fnmatch.fnmatch(cleaned, pat) or fnmatch.fnmatch(leaf_low, pat):
+        if cleaned == pat or leaf_low == pat or fnmatch.fnmatch(cleaned, pat) or fnmatch.fnmatch(leaf_low, pat):
             return True
     return False
 
 
-def is_disallowed_grok_model(model_id: str) -> bool:
-    """Return True unless `model_id` is a non-fast, non-cursor `grok-4.7@500k` model for Grok CLI."""
+def is_disallowed_grok_model(model_id: str, *, context_tokens: int | None = None) -> bool:
+    """Check Grok CLI policy using the ID and any context window reported by the catalog."""
     cleaned = strip_ansi_and_invisibles(model_id or "").strip().lower()
     if not cleaned:
         return True
-    raw_base, _ = _parse_bracket_overrides(cleaned)
-    raw_base = raw_base.strip()
-    provider, raw_leaf = raw_base.rsplit("/", 1) if "/" in raw_base else ("", raw_base)
-    if raw_leaf != GROK_CLI_FALLBACK_MODEL:
+    if is_banned_cursor_model(cleaned):
         return True
-    provider_parts = {seg for seg in provider.split("/") if seg}
-    if provider_parts & {"cursor", "group"}:
+    provider, leaf, ctx_from_at, overrides = _split_model_parts(cleaned)
+    if _is_blocked_grok_provider(provider):
         return True
-    return False
+    if detect_model_family(cleaned) != "grok" or not re.match(r"^grok(?=$|[\d._-])", leaf):
+        return True
+    if re.search(r"(?:^|[._:-])(?:fast|auto|composer)(?=$|[\d._:-])", leaf):
+        return True
+    if _parse_bool_hint(overrides.get("fast")) is True:
+        return True
+    ctx = _parse_context_value(overrides.get("context") or overrides.get("context_window"))
+    ctx = ctx or context_tokens or ctx_from_at or _parse_context_value(leaf)
+    return ctx is None or ctx < 500_000
+
+
+def _is_blocked_grok_provider(provider: str) -> bool:
+    return any(part.strip().lower() in {"cursor", "group"} for part in provider.split("/"))
+
+
+def _is_disallowed_catalog_grok_model(model: DiscoveredModel) -> bool:
+    return (
+        model.family.strip().lower() != "grok"
+        or model.fast
+        or _is_blocked_grok_provider(model.provider)
+        or is_disallowed_grok_model(model.model_id, context_tokens=model.context_tokens)
+    )
 
 
 def detect_model_family(model_id: str) -> str:
@@ -913,7 +1193,12 @@ def extract_version(model_id: str) -> tuple[int, int, int]:
             parts[2] if len(parts) > 2 else 0,
         )
 
-    # 2. Hyphenated major-minor: claude-opus-5-5, claude-opus-4-8, grok-4-7
+    # 2. Point-letter version: 5p3, 5p3p1 (e.g. glm-5p3-max)
+    m = _VER_POINT_RE.search(cleaned)
+    if m:
+        return (int(m.group(1)), int(m.group(2)), int(m.group(3)) if m.group(3) else 0)
+
+    # 3. Hyphenated major-minor: claude-opus-5-5, claude-opus-4-8, grok-4-7
     m = _VER_HYPHEN_RE.search(cleaned)
     if m:
         return (int(m.group(1)), int(m.group(2)), 0)
@@ -1032,18 +1317,11 @@ def parse_model_attributes(
         )
 
     # Context window detection
-    context_tokens: int | None = None
-    if extra.get("context_tokens") is not None and not isinstance(extra.get("context_tokens"), bool):
-        try:
-            parsed_ctx = int(extra["context_tokens"])
-            if parsed_ctx > 0:
-                context_tokens = parsed_ctx
-        except (TypeError, ValueError):
-            pass
-    if context_tokens is None and "context" in overrides:
-        cm = _INLINE_CTX_RE.search(overrides["context"])
-        if cm:
-            context_tokens = _parse_context_unit(cm.group(1), cm.group(2))
+    context_tokens: int | None = _parse_context_value(extra.get("context_tokens"))
+    if context_tokens is None and "context_window" in extra:
+        context_tokens = _parse_context_value(extra.get("context_window"))
+    if context_tokens is None:
+        context_tokens = _parse_context_value(overrides.get("context") or overrides.get("context_window"))
     if context_tokens is None and ctx_from_at is not None:
         context_tokens = ctx_from_at
     if context_tokens is None:
@@ -1069,6 +1347,16 @@ def parse_model_attributes(
 
     provider = str(extra.get("provider") or "").strip() or provider_from_id
     source = str(extra.get("source") or "cli").strip() or "cli"
+    supported_efforts = _normalize_str_tuple(extra.get("supported_efforts"), effort=True)
+    default_effort = _normalize_effort_label(extra.get("default_effort"))
+    modalities = _normalize_str_tuple(extra.get("modalities"), lower=True)
+    visibility = str(extra.get("visibility") or "list").strip().lower() or "list"
+    priority = _safe_opt_int(extra.get("priority"))
+    upgrade_to = str(extra.get("upgrade_to") or "").strip()
+    retirement_at = str(extra.get("retirement_at") or "").strip()
+    max_context_tokens = _parse_context_value(
+        extra.get("max_context_tokens", extra.get("max_context_window"))
+    )
 
     return DiscoveredModel(
         cli=clean_cli,
@@ -1085,6 +1373,14 @@ def parse_model_attributes(
         is_default=is_default,
         no_zdr=no_zdr,
         source=source,
+        supported_efforts=supported_efforts,
+        default_effort=default_effort,
+        modalities=modalities,
+        visibility=visibility,
+        priority=priority,
+        upgrade_to=upgrade_to,
+        retirement_at=retirement_at,
+        max_context_tokens=max_context_tokens,
     )
 
 
@@ -1094,7 +1390,7 @@ def parse_model_attributes(
 
 
 def _dedupe_models(models: list[DiscoveredModel], default_model: str) -> tuple[list[DiscoveredModel], str]:
-    """Deduplicate models by model_id while preserving order and propagating is_default."""
+    """Deduplicate models by model_id while preserving order and propagating metadata."""
     by_id: dict[str, DiscoveredModel] = {}
     ordered: list[DiscoveredModel] = []
     for m in models:
@@ -1109,6 +1405,28 @@ def _dedupe_models(models: list[DiscoveredModel], default_model: str) -> tuple[l
                 existing.is_default = True
             if not existing.display_name and m.display_name:
                 existing.display_name = m.display_name
+            if not existing.effort and m.effort:
+                existing.effort = m.effort
+            if not existing.supported_efforts and m.supported_efforts:
+                existing.supported_efforts = m.supported_efforts
+            if not existing.default_effort and m.default_effort:
+                existing.default_effort = m.default_effort
+            if not existing.modalities and m.modalities:
+                existing.modalities = m.modalities
+            if existing.priority is None and m.priority is not None:
+                existing.priority = m.priority
+            if not existing.upgrade_to and m.upgrade_to:
+                existing.upgrade_to = m.upgrade_to
+            if not existing.retirement_at and m.retirement_at:
+                existing.retirement_at = m.retirement_at
+            if existing.context_tokens is None and m.context_tokens is not None:
+                existing.context_tokens = m.context_tokens
+            if m.cli == "grok" and m.fast:
+                existing.fast = True
+            if existing.max_context_tokens is None and m.max_context_tokens is not None:
+                existing.max_context_tokens = m.max_context_tokens
+            if existing.family == "unknown" and m.family != "unknown":
+                existing.family = m.family
     if default_model:
         if default_model in by_id:
             by_id[default_model].is_default = True
@@ -1127,7 +1445,7 @@ def _dedupe_models(models: list[DiscoveredModel], default_model: str) -> tuple[l
     return ordered, default_model
 
 
-def _parse_bullet_line(line: str) -> tuple[str, bool] | None:
+def _parse_bullet_line(line: str) -> tuple[str, bool, str] | None:
     """Parse `- <id>`, `* <id> (default)`, or `• <id>` bullet rows."""
     m = re.match(r"^\s*([-*•])\s+(\S+)(?:\s+(.*))?$", line)
     if not m:
@@ -1136,7 +1454,7 @@ def _parse_bullet_line(line: str) -> tuple[str, bool] | None:
     if not _VALID_ID_RE.match(token):
         return None
     is_def = marker == "*" or bool(re.search(r"\bdefault\b", tail, re.I))
-    return token, is_def
+    return token, is_def, tail.removeprefix("- ").strip()
 
 
 def parse_cursor_models(output: str, *, unified: bool = False) -> tuple[list[DiscoveredModel], str]:
@@ -1161,7 +1479,7 @@ def parse_cursor_models(output: str, *, unified: bool = False) -> tuple[list[Dis
 
         bullet = _parse_bullet_line(line)
         if bullet is not None:
-            mid, is_def = bullet
+            mid, is_def, _ = bullet
             if is_def and not default_model:
                 default_model = mid
             models.append(parse_model_attributes("cursor-agent", mid, is_default=is_def))
@@ -1203,10 +1521,10 @@ def parse_grok_models(output: str) -> tuple[list[DiscoveredModel], str]:
 
         bullet = _parse_bullet_line(line)
         if bullet is not None:
-            mid, is_def = bullet
+            mid, is_def, display = bullet
             if is_def and not default_model:
                 default_model = mid
-            models.append(parse_model_attributes("grok", mid, is_default=is_def))
+            models.append(parse_model_attributes("grok", mid, display_name=display, is_default=is_def))
             continue
 
         if " - " in line:
@@ -1262,18 +1580,24 @@ def parse_omp_models(output: str) -> tuple[list[DiscoveredModel], str]:
                     if not mid:
                         continue
                     name = str(item.get("name") or "").strip()
-                    ctx_raw = item.get("contextWindow", item.get("context_window"))
-                    ctx_tokens = (
-                        int(ctx_raw)
-                        if isinstance(ctx_raw, (int, float)) and not isinstance(ctx_raw, bool) and ctx_raw > 0
-                        else None
-                    )
+                    ctx_tokens = _parse_context_value(item.get("contextWindow") or item.get("context_window"))
+                    max_ctx_raw = item.get("maxContextWindow", item.get("max_context_window"))
+                    max_ctx_tokens = _parse_context_value(max_ctx_raw)
                     thinking_field = item.get("thinking")
                     reasoning_field = item.get("reasoning")
                     has_thinking = bool(reasoning_field) or bool(
                         _parse_bool_hint(thinking_field)
                         if _parse_bool_hint(thinking_field) is not None
                         else thinking_field
+                    )
+                    supported_efforts = (
+                        _normalize_str_tuple(thinking_field, effort=True)
+                        if isinstance(thinking_field, (list, tuple))
+                        else ()
+                    )
+                    modalities = _normalize_str_tuple(
+                        item.get("input_modalities", item.get("modalities", item.get("input"))),
+                        lower=True,
                     )
                     is_def = bool(item.get("default") or item.get("isDefault"))
                     if is_def and not default_model:
@@ -1285,7 +1609,10 @@ def parse_omp_models(output: str) -> tuple[list[DiscoveredModel], str]:
                             display_name=name,
                             provider=provider,
                             context_tokens=ctx_tokens,
+                            max_context_tokens=max_ctx_tokens,
                             thinking=has_thinking,
+                            supported_efforts=supported_efforts,
+                            modalities=modalities,
                             is_default=is_def,
                         )
                     )
@@ -1324,9 +1651,12 @@ def parse_omp_models(output: str) -> tuple[list[DiscoveredModel], str]:
                 if cm:
                     ctx_tokens = _parse_context_unit(cm.group(1), cm.group(2))
             thinking = False
+            supported_efforts: tuple[str, ...] = ()
             if len(cols) >= 4:
                 tcol = cols[3].strip().lower()
                 thinking = tcol not in ("", "-", "no", "none", "false")
+                if thinking and tcol not in ("yes", "true"):
+                    supported_efforts = _normalize_str_tuple(tcol, effort=True)
             models.append(
                 parse_model_attributes(
                     "omp",
@@ -1334,31 +1664,85 @@ def parse_omp_models(output: str) -> tuple[list[DiscoveredModel], str]:
                     provider=current_provider,
                     context_tokens=ctx_tokens,
                     thinking=thinking,
+                    supported_efforts=supported_efforts,
                 )
             )
     return _dedupe_models(models, "")
 
 
+_AGY_NOISE_PREFIXES: tuple[str, ...] = (
+    "fetching ",
+    "loading ",
+    "available models",
+    "tip:",
+    "usage:",
+    "error:",
+    "warning:",
+    "note:",
+    "you are ",
+    "please ",
+    "no models",
+    "press ",
+)
+_AGY_HEADER_TOKENS = frozenset({"id", "model", "model_id", "models", "name", "slug", "available"})
+
+
+def _looks_like_bare_model_id(token: str) -> bool:
+    """Return True when a loose whitespace/bare token resembles a model ID rather than prose."""
+    tok = (token or "").strip()
+    if not tok or not _VALID_ID_RE.match(tok):
+        return False
+    low = tok.lower()
+    if low in _AGY_HEADER_TOKENS or set(tok) <= {"-", "=", "_", "─"}:
+        return False
+    if tok.endswith((".", ":", ",")) or not tok[0].isalnum():
+        return False
+    if detect_model_family(tok) != "unknown":
+        return True
+    return any(ch in tok for ch in ("-", "_", "/", ".", ":", "@", "["))
+
+
 def parse_agy_models(output: str, *, default_model: str = "") -> tuple[list[DiscoveredModel], str]:
-    """Parse `agy models` TSV stdout (`<id>\\t<Display Name>`) and reconcile settings default."""
+    """Parse `agy models` stdout (TAB, >=2 spaces, single space, bullet, or bare IDs) and reconcile settings default."""
     models: list[DiscoveredModel] = []
     for raw_line in (output or "").splitlines():
         line = strip_ansi_and_invisibles(raw_line).strip()
         if not line:
             continue
         low = line.lower()
-        if low.startswith(("fetching ", "loading ", "available models")):
+        if low.startswith(_AGY_NOISE_PREFIXES):
             continue
-        if "\t" in line:
-            mid, display = line.split("\t", 1)
-        elif "  " in line:
-            mid, display = re.split(r"\s{2,}", line, maxsplit=1)
+        if set(line) <= {"-", "=", "_", "─", " "}:
+            continue
+
+        mid = ""
+        display = ""
+        is_def_bullet = False
+
+        if (bullet := _parse_bullet_line(line)) is not None:
+            mid, is_def_bullet, _ = bullet
+            if not _looks_like_bare_model_id(mid):
+                continue
+        elif (row := re.match(r"^(\S+)(\s+)(.+)$", line)) is not None:
+            mid, separator, display = row.groups()
+            if mid.lower() in _AGY_HEADER_TOKENS:
+                continue
+            if separator == " " and not _looks_like_bare_model_id(mid):
+                continue
+            display = display.removeprefix("- ").strip()
         else:
-            continue
-        mid = mid.strip()
-        display = display.strip()
+            if _looks_like_bare_model_id(line) or (
+                line.lower() not in _AGY_HEADER_TOKENS and re.fullmatch(r"[a-z][a-z0-9]*", line)
+            ):
+                mid = line
+            else:
+                continue
+
         if mid and _VALID_ID_RE.match(mid):
-            models.append(parse_model_attributes("agy", mid, display_name=display))
+            kwargs: dict[str, Any] = {"display_name": display}
+            if is_def_bullet:
+                kwargs["is_default"] = True
+            models.append(parse_model_attributes("agy", mid, **kwargs))
 
     resolved_default = strip_ansi_and_invisibles(default_model).strip()
     if resolved_default:
@@ -1401,86 +1785,679 @@ def _parse_codex_toml(text: str, *, force_regex: bool = False) -> tuple[str, str
     return model, effort
 
 
+def _resolve_codex_home(
+    codex_home: Path | str | None = None,
+    env: Mapping[str, str] | None = None,
+) -> Path:
+    if codex_home is not None:
+        return Path(codex_home).expanduser()
+    src_env = os.environ if env is None else env
+    raw_codex = str(src_env.get("CODEX_HOME") or "").strip()
+    if raw_codex:
+        return Path(raw_codex).expanduser()
+    if env is None or env is os.environ:
+        return Path.home() / ".codex"
+    raw_home = str(src_env.get("HOME") or "").strip()
+    if raw_home:
+        return Path(raw_home).expanduser() / ".codex"
+    return Path(os.devnull) / ".codex"
+
+
+def discover_codex_models_cache(
+    codex_home: Path | str | None = None,
+    env: Mapping[str, str] | None = None,
+    *,
+    cache_path: Path | str | None = None,
+) -> list[DiscoveredModel]:
+    """Read-only parse `${CODEX_HOME:-~/.codex}/models_cache.json` without retaining long prose."""
+    if cache_path is not None:
+        path = Path(cache_path).expanduser()
+    else:
+        path = _resolve_codex_home(codex_home=codex_home, env=env) / "models_cache.json"
+
+    try:
+        payload = json.loads(path.read_text(encoding="utf-8", errors="replace"))
+    except (OSError, ValueError):
+        return []
+
+    if isinstance(payload, Mapping):
+        raw_models = payload.get("models")
+    elif isinstance(payload, list):
+        raw_models = payload
+    else:
+        return []
+
+    if not isinstance(raw_models, list):
+        return []
+
+    models: list[DiscoveredModel] = []
+    for item in raw_models:
+        if not isinstance(item, Mapping):
+            continue
+        slug = str(item.get("slug") or "").strip()
+        if not slug:
+            continue
+        display_name = str(item.get("display_name") or "").strip()
+        visibility = str(item.get("visibility") or "list").strip().lower() or "list"
+        priority = _safe_opt_int(item.get("priority"))
+        context_window = _parse_context_value(item.get("context_window"))
+        max_context_window = _parse_context_value(item.get("max_context_window"))
+        default_effort = _normalize_effort_label(item.get("default_reasoning_level"))
+        supported_efforts = _normalize_str_tuple(
+            item.get("supported_reasoning_levels"),
+            effort=True,
+        )
+        modalities = _normalize_str_tuple(item.get("input_modalities"), lower=True)
+
+        upgrade_to = ""
+        retirement_at = ""
+        raw_upgrade = item.get("upgrade")
+        if isinstance(raw_upgrade, Mapping):
+            upgrade_to = str(raw_upgrade.get("model") or raw_upgrade.get("slug") or "").strip()
+            retirement_at = str(raw_upgrade.get("retirement_at") or "").strip()
+        elif isinstance(raw_upgrade, str) and raw_upgrade.strip():
+            upgrade_to = raw_upgrade.strip()
+        if not upgrade_to:
+            raw_uinfo = item.get("upgrade_info")
+            if isinstance(raw_uinfo, Mapping):
+                upgrade_to = str(raw_uinfo.get("model") or raw_uinfo.get("slug") or "").strip()
+                if not retirement_at:
+                    retirement_at = str(raw_uinfo.get("retirement_at") or "").strip()
+        if not retirement_at and item.get("retirement_at"):
+            retirement_at = str(item.get("retirement_at") or "").strip()
+
+        models.append(
+            parse_model_attributes(
+                "codex",
+                slug,
+                display_name=display_name,
+                effort=default_effort,
+                context_tokens=context_window,
+                max_context_tokens=max_context_window,
+                supported_efforts=supported_efforts,
+                default_effort=default_effort,
+                modalities=modalities,
+                visibility=visibility,
+                priority=priority,
+                upgrade_to=upgrade_to,
+                retirement_at=retirement_at,
+                source="models_cache",
+            )
+        )
+    deduped, _ = _dedupe_models(models, "")
+    return deduped
+
+
 def discover_codex_config(
     *,
     codex_home: Path | str | None = None,
     config_path: Path | str | None = None,
+    cache_path: Path | str | None = None,
     env: Mapping[str, str] | None = None,
+    include_cache: bool = True,
 ) -> tuple[list[DiscoveredModel], str]:
-    """Read `${CODEX_HOME:-~/.codex}/config.toml` and return discovered Codex default model."""
-    src_env = os.environ if env is None else env
+    """Read `${CODEX_HOME:-~/.codex}/config.toml` and merge with `models_cache.json` when available."""
     if config_path is not None:
         path = Path(config_path).expanduser()
-    elif codex_home is not None:
-        path = Path(codex_home).expanduser() / "config.toml"
+        resolved_cache = (
+            Path(cache_path).expanduser()
+            if cache_path is not None
+            else (
+                Path(codex_home).expanduser() / "models_cache.json"
+                if codex_home is not None
+                else path.parent / "models_cache.json"
+            )
+        )
     else:
-        raw_home = src_env.get("CODEX_HOME", "").strip()
-        base = Path(raw_home).expanduser() if raw_home else (Path.home() / ".codex")
+        base = _resolve_codex_home(codex_home=codex_home, env=env)
         path = base / "config.toml"
+        resolved_cache = Path(cache_path).expanduser() if cache_path is not None else (base / "models_cache.json")
 
+    cache_models = (
+        discover_codex_models_cache(cache_path=resolved_cache)
+        if include_cache
+        else []
+    )
+
+    config_model = ""
+    config_effort = ""
     try:
         text = path.read_text(encoding="utf-8", errors="replace")
+        config_model, config_effort = _parse_codex_toml(text)
     except OSError:
-        return [], ""
+        pass
 
-    model, effort = _parse_codex_toml(text)
-    if not model:
-        return [], ""
-    discovered = parse_model_attributes(
-        "codex",
-        model,
-        effort=effort,
-        is_default=True,
-        source="config",
+    if not cache_models:
+        if not config_model:
+            return [], ""
+        discovered = parse_model_attributes(
+            "codex",
+            config_model,
+            effort=config_effort,
+            is_default=True,
+            source="config",
+        )
+        return [discovered], config_model
+
+    merged = list(cache_models)
+    default_model = ""
+    if config_model:
+        low_cfg = config_model.lower()
+        matched = next((m for m in merged if m.model_id.lower() == low_cfg), None)
+        if matched is not None:
+            matched.is_default = True
+            matched.source = "config"
+            if config_effort:
+                matched.effort = _normalize_effort_label(config_effort)
+            default_model = matched.model_id
+        else:
+            merged.insert(
+                0,
+                parse_model_attributes(
+                    "codex",
+                    config_model,
+                    effort=config_effort,
+                    is_default=True,
+                    source="config",
+                ),
+            )
+            default_model = config_model
+    return _dedupe_models(merged, default_model)
+
+
+_CLAUDE_ALIAS_ENV_KEYS: dict[str, str] = {
+    "opus": "ANTHROPIC_DEFAULT_OPUS_MODEL",
+    "sonnet": "ANTHROPIC_DEFAULT_SONNET_MODEL",
+    "haiku": "ANTHROPIC_DEFAULT_HAIKU_MODEL",
+    "fable": "ANTHROPIC_DEFAULT_FABLE_MODEL",
+}
+_CLAUDE_EXTRA_ENV_KEYS: tuple[str, ...] = (
+    "ANTHROPIC_REASONING_MODEL",
+    "ANTHROPIC_SMALL_FAST_MODEL",
+    "CLAUDE_CODE_SUBAGENT_MODEL",
+)
+_CLAUDE_JSONL_TAIL_BYTES = 65536
+
+
+def _read_json_dict(path: Path) -> dict[str, Any]:
+    try:
+        raw = json.loads(path.read_text(encoding="utf-8", errors="replace"))
+        return raw if isinstance(raw, dict) else {}
+    except (OSError, ValueError):
+        return {}
+
+
+def _is_valid_claude_model_hint(model_id: str) -> bool:
+    cleaned = strip_ansi_and_invisibles(model_id or "").strip()
+    if not cleaned or cleaned.startswith("<") or cleaned.endswith(">"):
+        return False
+    return bool(_VALID_ID_RE.match(cleaned))
+
+
+def _claude_rolling_alias(model_id: str) -> str:
+    provider, leaf, _, _ = _split_model_parts(model_id.lower())
+    return leaf if not provider and leaf in CLAUDE_ROLLING_ALIASES else ""
+
+
+def _is_claude_proxy_url(base_url: str) -> bool:
+    if not base_url:
+        return False
+    try:
+        host = (urlsplit(base_url).hostname or "").rstrip(".")
+    except ValueError:
+        return True
+    return host != "anthropic.com" and not host.endswith(".anthropic.com")
+
+
+def _sample_claude_project_models(projects_dir: Path, *, max_files: int = 2) -> list[str]:
+    """Read-only tail sample of the newest 1-2 `~/.claude/projects/**/*.jsonl` files for `message.model`."""
+    if not projects_dir.is_dir():
+        return []
+    candidates: list[tuple[float, Path]] = []
+    try:
+        for path in projects_dir.rglob("*.jsonl"):
+            try:
+                if path.is_file():
+                    candidates.append((path.stat().st_mtime, path))
+            except OSError:
+                continue
+    except OSError:
+        return []
+    if not candidates:
+        return []
+    candidates.sort(key=lambda item: item[0], reverse=True)
+    found: list[str] = []
+    seen: set[str] = set()
+    for _, jsonl_path in candidates[: max(1, int(max_files))]:
+        try:
+            with jsonl_path.open("rb") as fh:
+                fh.seek(0, os.SEEK_END)
+                size = fh.tell()
+                start = max(0, size - _CLAUDE_JSONL_TAIL_BYTES)
+                fh.seek(start)
+                chunk = fh.read().decode("utf-8", errors="replace")
+        except OSError:
+            continue
+        lines = chunk.splitlines()
+        if start > 0 and lines:
+            lines = lines[1:]  # Drop potentially truncated leading line
+        for line in reversed(lines):
+            text = line.strip()
+            if not text or not text.startswith("{"):
+                continue
+            try:
+                obj = json.loads(text)
+            except ValueError:
+                continue
+            if not isinstance(obj, Mapping):
+                continue
+            msg = obj.get("message")
+            raw_mid = ""
+            if isinstance(msg, Mapping) and isinstance(msg.get("model"), str):
+                raw_mid = msg["model"].strip()
+            elif isinstance(obj.get("model"), str):
+                raw_mid = obj["model"].strip()
+            if raw_mid and _is_valid_claude_model_hint(raw_mid):
+                key = raw_mid.lower()
+                if key not in seen:
+                    seen.add(key)
+                    found.append(raw_mid)
+    return found
+
+
+def _read_claude_stats_cache_models(stats_path: Path) -> list[str]:
+    """Read-only extract model hints from `~/.claude/stats-cache.json`."""
+    raw = _read_json_dict(stats_path)
+    if not raw:
+        return []
+    found: list[str] = []
+    seen: set[str] = set()
+
+    def _add(mid: Any) -> None:
+        if not isinstance(mid, str):
+            return
+        text = mid.strip()
+        if text and _is_valid_claude_model_hint(text):
+            key = text.lower()
+            if key not in seen:
+                seen.add(key)
+                found.append(text)
+
+    model_usage = raw.get("modelUsage")
+    if isinstance(model_usage, Mapping):
+        for mid in model_usage.keys():
+            _add(mid)
+    daily = raw.get("dailyModelTokens")
+    if isinstance(daily, list):
+        for row in reversed(daily):
+            if isinstance(row, Mapping) and isinstance(row.get("tokensByModel"), Mapping):
+                for mid in row["tokensByModel"].keys():
+                    _add(mid)
+    raw_models = raw.get("models")
+    if isinstance(raw_models, list):
+        for item in raw_models:
+            if isinstance(item, str):
+                _add(item)
+            elif isinstance(item, Mapping):
+                _add(item.get("id") or item.get("model"))
+    return found
+
+
+def extra_args_model_override_reason(
+    cli: str,
+    args: Sequence[str] | None,
+    *,
+    model_flag: str = "",
+) -> str:
+    """Return a non-empty block reason when `extra_args`/`headless_args` tries to smuggle a model override."""
+    return executor_manifest.argv_model_override_reason(cli, args, model_flag=model_flag)
+
+
+def executor_args_model_override_reason(
+    cli: str,
+    executor_meta: Mapping[str, Any] | None,
+    *,
+    config: Mapping[str, Any] | None = None,
+    hflow_home: Path | None = None,
+) -> str:
+    """Validate executor `headless_args`, `extra_args`, and manifest argv in actual execution order."""
+    meta = executor_meta or {}
+    model_flag = str(meta.get("model_flag") or "")
+    extra = list(meta.get("extra_args") or ())
+    headless = list(meta.get("headless_args") or ())
+    candidates: list[tuple[list[str], str]] = [
+        ([*headless, *extra], "headless_args/extra_args"),
+        (extra, "extra_args"),
+    ]
+    manifest = executor_manifest.get_executor_manifest(cli, hflow_home=hflow_home, config=config)
+    if manifest is not None:
+        if manifest.argv.headless:
+            candidates.append(([*manifest.argv.headless, *extra], "argv.headless/extra_args"))
+        if manifest.argv.readonly:
+            candidates.append(([*manifest.argv.readonly, *extra], "argv.readonly/extra_args"))
+        if manifest.argv.interactive:
+            candidates.append(([*manifest.argv.interactive, *extra], "argv.interactive/extra_args"))
+        effort_flag = str(manifest.argv.effort_flag or "").strip()
+        effort_map = manifest.effort_map if isinstance(manifest.effort_map, Mapping) else {}
+        effort_default = str(effort_map.get("default") or "").strip()
+        if effort_flag:
+            candidates.append(([effort_flag, effort_default or "x"], "argv.effort_flag"))
+        cfg_flag = str(effort_map.get("config_flag") or "").strip()
+        cfg_key = str(effort_map.get("config_key") or "").strip()
+        if cfg_key and re.match(r"""^['"]?model['"]?$""", cfg_key, re.IGNORECASE):
+            return (
+                f"Executor '{executor_manifest.canonical_cli_name(cli) or cli}' effort_map.config_key "
+                "cannot override 'model'; configure model_stack pins/slots instead"
+            )
+        if cfg_flag:
+            candidates.append(([cfg_flag, f"{cfg_key or 'effort'}=x"], "effort_map.config_flag"))
+        raw_aliases = effort_map.get("aliases")
+        if isinstance(raw_aliases, Mapping):
+            for alias_target in raw_aliases.values():
+                if isinstance(alias_target, str) and alias_target.strip():
+                    candidates.append(([alias_target.strip(), "x"], "effort_map.aliases"))
+    for arg_list, label in candidates:
+        if reason := executor_manifest.argv_model_override_reason(
+            cli, arg_list, model_flag=model_flag, field_label=label,
+        ):
+            return reason
+    return ""
+
+
+def _entry_default_came_from_live_config(
+    entry: CliCatalogEntry | None,
+    cli: str,
+    *,
+    env: Mapping[str, str] | None = None,
+) -> bool:
+    """Return True when a cached Claude/Codex `default_model` originated from live config/env discovery."""
+    if entry is None:
+        return False
+    dmid = (entry.default_model or next((m.model_id for m in entry.models if m.is_default), "")).strip().lower()
+    if not dmid:
+        return False
+    valid_sources = ("config", "config_alias", "models_cache") if cli == "codex" else ("config", "config_alias")
+    for m in entry.models:
+        if m.model_id.strip().lower() == dmid and m.source in valid_sources:
+            return True
+    return False
+
+
+def claude_default_and_aliases(
+    *,
+    env: Mapping[str, str] | None = None,
+    claude_home: Path | str | None = None,
+    settings_path: Path | str | None = None,
+) -> tuple[str, dict[str, str]]:
+    """Resolve Claude's configured default model and rolling alias targets from settings + env."""
+    src_env = os.environ if env is None else env
+    if settings_path is not None:
+        primary_path = Path(settings_path).expanduser()
+        claude_dir = Path(claude_home).expanduser() if claude_home is not None else primary_path.parent
+    elif claude_home is not None:
+        claude_dir = Path(claude_home).expanduser()
+        primary_path = claude_dir / "settings.json"
+    else:
+        raw_dir = str(src_env.get("CLAUDE_CONFIG_DIR") or "").strip()
+        raw_home = str(src_env.get("HOME") or "").strip()
+        if raw_dir:
+            claude_dir = Path(raw_dir).expanduser()
+        elif env is None or env is os.environ:
+            claude_dir = Path.home() / ".claude"
+        elif raw_home:
+            claude_dir = Path(raw_home).expanduser() / ".claude"
+        else:
+            claude_dir = None
+        primary_path = (claude_dir / "settings.json") if claude_dir is not None else None
+
+    base_settings = _read_json_dict(primary_path) if primary_path is not None else {}
+    local_path = (claude_dir / "settings.local.json") if claude_dir is not None else None
+    local_settings = (
+        _read_json_dict(local_path)
+        if local_path is not None and local_path != primary_path
+        else {}
     )
-    return [discovered], model
+    base_env = base_settings.get("env") if isinstance(base_settings.get("env"), Mapping) else {}
+    local_env = local_settings.get("env") if isinstance(local_settings.get("env"), Mapping) else {}
+    merged_env: dict[str, str] = {}
+    for block in (base_env, local_env):
+        for k, v in block.items():
+            if isinstance(v, str) and v.strip():
+                merged_env[str(k)] = v.strip()
+    for key in ("ANTHROPIC_MODEL", *_CLAUDE_ALIAS_ENV_KEYS.values(), *_CLAUDE_EXTRA_ENV_KEYS):
+        val = str(src_env.get(key) or "").strip()
+        if val:
+            merged_env[key] = val
+
+    def _clean_str(val: Any) -> str:
+        return val.strip() if isinstance(val, str) and val.strip() else ""
+
+    default_model = (
+        _clean_str(src_env.get("ANTHROPIC_MODEL"))
+        or _clean_str(local_settings.get("model"))
+        or _clean_str(local_env.get("ANTHROPIC_MODEL"))
+        or _clean_str(base_settings.get("model"))
+        or _clean_str(base_env.get("ANTHROPIC_MODEL"))
+    )
+    alias_targets: dict[str, str] = {}
+    for alias, env_key in _CLAUDE_ALIAS_ENV_KEYS.items():
+        target = merged_env.get(env_key, "")
+        if target:
+            alias_targets[alias] = target
+    if merged_env.get("ANTHROPIC_SMALL_FAST_MODEL"):
+        alias_targets.setdefault("haiku", merged_env["ANTHROPIC_SMALL_FAST_MODEL"])
+    return default_model, alias_targets
+
+
+def claude_alias_targets(
+    *,
+    env: Mapping[str, str] | None = None,
+    claude_home: Path | str | None = None,
+    settings_path: Path | str | None = None,
+) -> dict[str, str]:
+    """Resolve Claude rolling alias (`sonnet`/`opus`/`haiku`) target model IDs from settings + env."""
+    _, alias_targets = claude_default_and_aliases(
+        env=env, claude_home=claude_home, settings_path=settings_path,
+    )
+    return alias_targets
 
 
 def discover_claude_config(
     *,
     claude_home: Path | str | None = None,
     settings_path: Path | str | None = None,
+    env: Mapping[str, str] | None = None,
+    include_history: bool = True,
 ) -> tuple[list[DiscoveredModel], str]:
-    """Read `~/.claude/settings.json` plus rolling Claude Code aliases."""
+    """Read-only multi-source Claude Code discovery (settings, settings.local, env, projects/*.jsonl, stats-cache)."""
+    src_env = os.environ if env is None else env
     if settings_path is not None:
-        path = Path(settings_path).expanduser()
+        primary_path = Path(settings_path).expanduser()
+        claude_dir = Path(claude_home).expanduser() if claude_home is not None else primary_path.parent
     elif claude_home is not None:
-        path = Path(claude_home).expanduser() / "settings.json"
+        claude_dir = Path(claude_home).expanduser()
+        primary_path = claude_dir / "settings.json"
     else:
-        path = Path.home() / ".claude" / "settings.json"
+        raw_dir = str(src_env.get("CLAUDE_CONFIG_DIR") or "").strip()
+        raw_home = str(src_env.get("HOME") or "").strip()
+        if raw_dir:
+            claude_dir = Path(raw_dir).expanduser()
+        elif env is None or env is os.environ:
+            claude_dir = Path.home() / ".claude"
+        elif raw_home:
+            claude_dir = Path(raw_home).expanduser() / ".claude"
+        else:
+            # Explicit env mappings without HOME/CLAUDE_CONFIG_DIR must not
+            # expand "~" against the process home and leak host Claude settings.
+            claude_dir = None
+        primary_path = (claude_dir / "settings.json") if claude_dir is not None else None
 
-    default_model = ""
-    try:
-        raw = json.loads(path.read_text(encoding="utf-8"))
-        if isinstance(raw, dict):
-            top_model = raw.get("model")
-            if isinstance(top_model, str) and top_model.strip():
-                default_model = top_model.strip()
-            else:
-                env_block = raw.get("env")
-                if isinstance(env_block, dict):
-                    env_model = env_block.get("ANTHROPIC_MODEL")
-                    if isinstance(env_model, str) and env_model.strip():
-                        default_model = env_model.strip()
-    except (OSError, ValueError):
-        pass
+    base_settings = _read_json_dict(primary_path) if primary_path is not None else {}
+    local_path = (claude_dir / "settings.local.json") if claude_dir is not None else None
+    local_settings = (
+        _read_json_dict(local_path)
+        if local_path is not None and local_path != primary_path
+        else {}
+    )
 
-    models: list[DiscoveredModel] = []
+    base_env = base_settings.get("env") if isinstance(base_settings.get("env"), Mapping) else {}
+    local_env = local_settings.get("env") if isinstance(local_settings.get("env"), Mapping) else {}
+
+    merged_env: dict[str, str] = {}
+    for block in (base_env, local_env):
+        for k, v in block.items():
+            if isinstance(v, str) and v.strip():
+                merged_env[str(k)] = v.strip()
+
+    tracked_env_keys = (
+        "ANTHROPIC_MODEL",
+        "ANTHROPIC_BASE_URL",
+        *_CLAUDE_ALIAS_ENV_KEYS.values(),
+        *_CLAUDE_EXTRA_ENV_KEYS,
+    )
+    for key in tracked_env_keys:
+        val = str(src_env.get(key) or "").strip()
+        if val:
+            merged_env[key] = val
+
+    def _clean_str(val: Any) -> str:
+        return val.strip() if isinstance(val, str) and val.strip() else ""
+
+    env_override_model = _clean_str(src_env.get("ANTHROPIC_MODEL"))
+    local_top_model = _clean_str(local_settings.get("model"))
+    local_env_model = _clean_str(local_env.get("ANTHROPIC_MODEL"))
+    base_top_model = _clean_str(base_settings.get("model"))
+    base_env_model = _clean_str(base_env.get("ANTHROPIC_MODEL"))
+    default_model = (
+        env_override_model
+        or local_top_model
+        or local_env_model
+        or base_top_model
+        or base_env_model
+    )
+
+    alias_targets: dict[str, str] = {}
+    for alias, env_key in _CLAUDE_ALIAS_ENV_KEYS.items():
+        target = merged_env.get(env_key, "")
+        if target:
+            alias_targets[alias] = target
+    if merged_env.get("ANTHROPIC_SMALL_FAST_MODEL"):
+        alias_targets.setdefault("haiku", merged_env["ANTHROPIC_SMALL_FAST_MODEL"])
+
+    session_hints = (
+        _sample_claude_project_models(claude_dir / "projects", max_files=2)
+        if include_history and claude_dir is not None
+        else []
+    )
+    stats_hints = (
+        _read_claude_stats_cache_models(claude_dir / "stats-cache.json")
+        if include_history and claude_dir is not None
+        else []
+    )
+
+    is_proxy_base_url = _is_claude_proxy_url(merged_env.get("ANTHROPIC_BASE_URL", ""))
+
+    # Determine proxy vs native family mapping for rolling aliases (prevents fake heterogeneity).
+    default_proxy_family = ""
     if default_model:
-        models.append(
-            parse_model_attributes("claude", default_model, is_default=True, source="config")
-        )
+        target = alias_targets.get(_claude_rolling_alias(default_model), default_model)
+        cand_fam = detect_model_family(target)
+        if cand_fam not in ("", "unknown", "claude"):
+            default_proxy_family = cand_fam
+    if not default_proxy_family and merged_env.get("ANTHROPIC_MODEL"):
+        cand_fam = detect_model_family(merged_env["ANTHROPIC_MODEL"])
+        if cand_fam not in ("", "unknown", "claude"):
+            default_proxy_family = cand_fam
+    if not default_proxy_family and is_proxy_base_url:
+        all_mapped_families = {detect_model_family(target) for target in alias_targets.values()}
+        if len(all_mapped_families) == 1:
+            family = next(iter(all_mapped_families))
+            if family not in ("", "unknown", "claude"):
+                default_proxy_family = family
+        if not all_mapped_families:
+            for hint_mid in (*session_hints, *stats_hints):
+                if _claude_rolling_alias(hint_mid):
+                    continue
+                hint_fam = detect_model_family(hint_mid)
+                if hint_fam != "unknown":
+                    default_proxy_family = hint_fam if hint_fam != "claude" else ""
+                    break
+
+    alias_resolved_meta: dict[str, tuple[str, str, tuple[int, ...] | None, int | None]] = {}
     for alias in CLAUDE_ROLLING_ALIASES:
-        is_def = bool(default_model and default_model.lower() == alias)
-        models.append(
-            parse_model_attributes(
-                "claude",
-                alias,
-                display_name=f"Claude {alias.title()} (alias)",
-                is_default=is_def,
-                source="alias",
+        target = alias_targets.get(alias, "")
+        if target:
+            parsed_target = parse_model_attributes("claude", target)
+            # Never borrow another alias's proxy family for an explicitly bound unrecognizable model.
+            target_fam = parsed_target.family if parsed_target.family else "unknown"
+            display = (
+                f"Claude {alias.title()} -> {target} (proxy)"
+                if target_fam != "claude"
+                else f"Claude {alias.title()} -> {target} (alias)"
             )
+            alias_resolved_meta[alias] = (target_fam, display, parsed_target.version, parsed_target.context_tokens)
+        elif default_proxy_family:
+            alias_resolved_meta[alias] = (
+                default_proxy_family,
+                f"Claude {alias.title()} ({default_proxy_family} proxy)",
+                None,
+                None,
+            )
+        else:
+            alias_resolved_meta[alias] = ("claude", f"Claude {alias.title()} (alias)", None, None)
+
+    def _parse_configured_model(model_id: str, source: str) -> DiscoveredModel:
+        is_default = model_id.lower() == default_model.lower()
+        alias = _claude_rolling_alias(model_id)
+        if not alias:
+            return parse_model_attributes("claude", model_id, is_default=is_default, source=source)
+        family, display, version, context = alias_resolved_meta[alias]
+        model = parse_model_attributes(
+            "claude", model_id, display_name=display, family=family,
+            is_default=is_default, source=source,
         )
+        bound_target = alias_targets.get(alias, "")
+        if bound_target and not model.provider:
+            bound_prov = _provider_domain(bound_target, "")
+            if bound_prov:
+                model.provider = bound_prov
+        if version and any(version):
+            model.version = version
+        if model.context_tokens is None:
+            model.context_tokens = context
+        return model
+
+    default_alias = _claude_rolling_alias(default_model) if default_model else ""
+    default_source = (
+        "config_alias"
+        if default_alias and (default_alias in alias_targets or bool(default_proxy_family))
+        else "config"
+    )
+    models = [_parse_configured_model(default_model, default_source)] if default_model else []
+
+    extra_config_models = [
+        base_top_model,
+        local_top_model,
+        *(merged_env.get(key, "") for key in tracked_env_keys if key != "ANTHROPIC_BASE_URL"),
+    ]
+    for mid in extra_config_models:
+        if _is_valid_claude_model_hint(mid) and mid.lower() not in alias_resolved_meta:
+            models.append(_parse_configured_model(mid, "config"))
+
+    for alias in CLAUDE_ROLLING_ALIASES:
+        explicitly_bound = alias in alias_targets or bool(default_proxy_family)
+        models.append(_parse_configured_model(alias, "config_alias" if explicitly_bound else "alias"))
+
+    for hint_mid in session_hints:
+        if hint_mid.lower() in alias_resolved_meta:
+            continue
+        models.append(_parse_configured_model(hint_mid, "session_log"))
+
+    for hint_mid in stats_hints:
+        if hint_mid.lower() in alias_resolved_meta:
+            continue
+        models.append(_parse_configured_model(hint_mid, "stats_cache"))
+
     return _dedupe_models(models, default_model)
 
 
@@ -1514,6 +2491,7 @@ def _exec_cli(
     args: list[str],
     *,
     timeout: float,
+    env: Mapping[str, str],
 ) -> tuple[int, str, str]:
     proc = run_cmd(
         args,
@@ -1523,15 +2501,16 @@ def _exec_cli(
         text=True,
         timeout=timeout,
         check=False,
+        env=env,
     )
     return int(getattr(proc, "returncode", 1)), _decode_stream(getattr(proc, "stdout", "")), _decode_stream(
         getattr(proc, "stderr", "")
     )
 
 
-def _probe_version(run_cmd: Callable[..., Any], binary: str) -> str:
+def _probe_version(run_cmd: Callable[..., Any], binary: str, *, env: Mapping[str, str]) -> str:
     try:
-        rc, out, err = _exec_cli(run_cmd, [binary, "--version"], timeout=5.0)
+        rc, out, err = _exec_cli(run_cmd, [binary, "--version"], timeout=5.0, env=env)
         text = strip_ansi_and_invisibles(out or err).strip()
         if rc == 0 and text:
             return text.splitlines()[0].strip()[:80]
@@ -1567,7 +2546,14 @@ def discover_cli(
         )
 
     timeout = CLI_DEFAULT_TIMEOUTS.get(norm_cli, 10.0) if timeout_secs is None else float(timeout_secs)
-    version = _probe_version(runner, binary_path)
+    probe_env = dict(os.environ if env is None else env)
+    raw_hflow_home = probe_env.get("HFLOW_HOME")
+    manifest_home = Path(raw_hflow_home).expanduser() if raw_hflow_home else None
+    isolation = get_isolation_spec(norm_cli, hflow_home=manifest_home)
+    probe_env["NO_UPDATE_NOTIFIER"] = "1"
+    if isolation is not None:
+        probe_env.update(isolation.disable_autoupdate_env)
+    version = _probe_version(runner, binary_path, env=probe_env)
 
     if norm_cli == "codex":
         models, default_model = discover_codex_config(config_path=codex_config_path, env=env)
@@ -1581,7 +2567,7 @@ def discover_cli(
         )
 
     if norm_cli == "claude":
-        models, default_model = discover_claude_config(settings_path=claude_settings_path)
+        models, default_model = discover_claude_config(settings_path=claude_settings_path, env=env)
         return CliCatalogEntry(
             binary=norm_cli,
             version=version,
@@ -1595,12 +2581,12 @@ def discover_cli(
         if norm_cli == "cursor-agent":
             unified = False
             try:
-                _, help_out, help_err = _exec_cli(runner, [binary_path, "--help"], timeout=5.0)
+                _, help_out, help_err = _exec_cli(runner, [binary_path, "--help"], timeout=5.0, env=probe_env)
                 combined_help = f"{help_out}\n{help_err}"
-                unified = "--always-approve" in combined_help and "--permission-mode" in combined_help
+                unified = detect_dialect("cursor-agent", combined_help, hflow_home=manifest_home) == "unified"
             except Exception:
                 unified = False
-            rc, out, err = _exec_cli(runner, [binary_path, "--list-models"], timeout=timeout)
+            rc, out, err = _exec_cli(runner, [binary_path, "--list-models"], timeout=timeout, env=probe_env)
             if rc != 0:
                 return CliCatalogEntry(
                     binary=norm_cli,
@@ -1611,6 +2597,15 @@ def discover_cli(
                     error=f"cursor-agent --list-models exited {rc}: {(err or out).strip()[:240]}",
                 )
             models, default_model = parse_cursor_models(out or err, unified=unified)
+            if not models and not default_model:
+                return CliCatalogEntry(
+                    binary=norm_cli,
+                    version=version,
+                    unified=unified,
+                    discovered_at=now_iso,
+                    ok=False,
+                    error="cursor-agent --list-models returned no models",
+                )
             return CliCatalogEntry(
                 binary=norm_cli,
                 version=version,
@@ -1622,7 +2617,7 @@ def discover_cli(
             )
 
         if norm_cli == "grok":
-            rc, out, err = _exec_cli(runner, [binary_path, "--list-models"], timeout=timeout)
+            rc, out, err = _exec_cli(runner, [binary_path, "--list-models"], timeout=timeout, env=probe_env)
             if rc != 0:
                 return CliCatalogEntry(
                     binary=norm_cli,
@@ -1632,6 +2627,14 @@ def discover_cli(
                     error=f"grok --list-models exited {rc}: {(err or out).strip()[:240]}",
                 )
             models, default_model = parse_grok_models(out or err)
+            if not models and not default_model:
+                return CliCatalogEntry(
+                    binary=norm_cli,
+                    version=version,
+                    discovered_at=now_iso,
+                    ok=False,
+                    error="grok --list-models returned no models",
+                )
             return CliCatalogEntry(
                 binary=norm_cli,
                 version=version,
@@ -1643,35 +2646,33 @@ def discover_cli(
 
         if norm_cli == "omp":
             # Critical: NEVER invoke `omp --list-models` (RC=2) or `omp list-models` (hangs).
-            rc, out, err = _exec_cli(runner, [binary_path, "models", "--json"], timeout=timeout)
-            models: list[DiscoveredModel] = []
-            default_model = ""
-            if rc == 0 and out.strip():
-                models, default_model = parse_omp_models(out)
-            if not models:
-                rc2, out2, err2 = _exec_cli(runner, [binary_path, "models"], timeout=timeout)
-                if rc2 == 0 and out2.strip():
-                    models, default_model = parse_omp_models(out2)
-                elif rc != 0:
+            errors = []
+            for model_args in (["models", "--json"], ["models"]):
+                rc, out, err = _exec_cli(runner, [binary_path, *model_args], timeout=timeout, env=probe_env)
+                models, default_model = parse_omp_models(out) if rc == 0 else ([], "")
+                if models:
                     return CliCatalogEntry(
                         binary=norm_cli,
                         version=version,
                         discovered_at=now_iso,
-                        ok=False,
-                        error=f"omp models --json exited {rc}: {(err or err2 or out).strip()[:240]}",
+                        ok=True,
+                        default_model=default_model,
+                        models=models,
                     )
+                status = f"exited {rc}" if rc else "returned no usable models"
+                detail = (err or out).strip()[:120]
+                errors.append(f"omp {' '.join(model_args)} {status}" + (f": {detail}" if detail else ""))
             return CliCatalogEntry(
                 binary=norm_cli,
                 version=version,
                 discovered_at=now_iso,
-                ok=True,
-                default_model=default_model,
-                models=models,
+                ok=False,
+                error="; ".join(errors),
             )
 
         if norm_cli == "agy":
             agy_timeout = max(12.0, timeout) if timeout_secs is None else timeout
-            rc, out, err = _exec_cli(runner, [binary_path, "models"], timeout=agy_timeout)
+            rc, out, err = _exec_cli(runner, [binary_path, "models"], timeout=agy_timeout, env=probe_env)
             if rc != 0:
                 return CliCatalogEntry(
                     binary=norm_cli,
@@ -1682,6 +2683,14 @@ def discover_cli(
                 )
             settings_default = _read_agy_default_model(agy_settings_path)
             models, default_model = parse_agy_models(out, default_model=settings_default)
+            if not models:
+                return CliCatalogEntry(
+                    binary=norm_cli,
+                    version=version,
+                    discovered_at=now_iso,
+                    ok=False,
+                    error="agy models returned no models",
+                )
             return CliCatalogEntry(
                 binary=norm_cli,
                 version=version,
@@ -1837,6 +2846,51 @@ def save_catalog(catalog: CatalogSnapshot, *, path: Path | None = None) -> Path:
     return _atomic_write_json(target, catalog.to_dict())
 
 
+def _merge_omp_provider_domains(
+    old_entry: CliCatalogEntry | None,
+    new_entry: CliCatalogEntry,
+) -> CliCatalogEntry:
+    """Keep cached models from OMP providers the current refresh could not confirm."""
+    if old_entry is None or not (old_entry.ok or old_entry.snapshot_unconfirmed):
+        return new_entry
+
+    old_models_by_domain = [(_provider_domain(m.model_id, m.provider), m) for m in old_entry.models]
+    new_domains = {_provider_domain(m.model_id, m.provider) for m in new_entry.models}
+    unconfirmed_domains = {domain for domain, _ in old_models_by_domain} - new_domains
+    if not unconfirmed_domains:
+        return new_entry
+    fresh_ids = {m.model_id.lower() for m in new_entry.models}
+    # A bare selector can be reported by two providers; keep the live selector authoritative.
+    preserved = [
+        m for domain, m in old_models_by_domain
+        if domain in unconfirmed_domains and m.model_id.lower() not in fresh_ids
+    ]
+
+    merged_default = new_entry.default_model
+    if not merged_default:
+        merged_default = old_entry.default_model
+    merged_models = [
+        *new_entry.models,
+        *(replace(m, is_default=False) for m in preserved),
+    ]
+    if not any(m.model_id.lower() == merged_default.lower() for m in merged_models):
+        merged_default = ""
+    deduped, resolved_default = _dedupe_models(merged_models, merged_default)
+    domain_note = ", ".join(domain or "unprefixed" for domain in sorted(unconfirmed_domains))
+    warning = (
+        f"OMP refresh returned {len(new_entry.models)} models vs {len(old_entry.models)} cached "
+        f"(unconfirmed provider domains: {domain_note}) and preserved {len(preserved)} "
+        "cached entries"
+    )
+    return replace(
+        new_entry,
+        default_model=resolved_default,
+        models=deduped,
+        snapshot_unconfirmed=True,
+        warning="; ".join(filter(None, (new_entry.warning, warning))),
+    )
+
+
 def refresh_catalog(
     clis: Iterable[str] | None = None,
     *,
@@ -1851,7 +2905,7 @@ def refresh_catalog(
     ttl_secs: int | None = None,
     config: Mapping[str, Any] | None = None,
 ) -> CatalogSnapshot:
-    """Run live CLI discovery, merge with existing catalog on partial refresh, and save atomically."""
+    """Run live CLI discovery, merge with existing catalog on partial refresh, protect OMP domains, and save atomically."""
     cfg = dict(config) if isinstance(config, Mapping) else load_user_config()
     ms_cfg = cfg.get("model_stack") if isinstance(cfg.get("model_stack"), Mapping) else {}
     effective_ttl = (
@@ -1859,6 +2913,7 @@ def refresh_catalog(
         if ttl_secs is not None
         else int(ms_cfg.get("catalog_ttl_secs", DEFAULT_CATALOG_TTL_SECS))
     )
+    existing = load_catalog(path=path)
     fresh = discover_all_clis(
         clis=clis,
         run_cmd=run_cmd,
@@ -1869,17 +2924,23 @@ def refresh_catalog(
         agy_settings_path=agy_settings_path,
         ttl_secs=effective_ttl,
     )
-    if clis is not None:
-        existing = load_catalog(path=path)
-        if existing is not None:
-            merged = dict(existing.clis)
-            merged.update(fresh.clis)
-            fresh = CatalogSnapshot(
-                schema_version=CATALOG_SCHEMA_VERSION,
-                updated_at=fresh.updated_at,
-                ttl_secs=effective_ttl,
-                clis=merged,
-            )
+    fresh_clis = dict(fresh.clis)
+    if existing is not None and "omp" in fresh_clis:
+        fresh_clis["omp"] = _merge_omp_provider_domains(
+            existing.cli_entry("omp"),
+            fresh_clis["omp"],
+        )
+    if clis is not None and existing is not None:
+        merged = dict(existing.clis)
+        merged.update(fresh_clis)
+        fresh = CatalogSnapshot(
+            schema_version=CATALOG_SCHEMA_VERSION,
+            updated_at=fresh.updated_at,
+            ttl_secs=effective_ttl,
+            clis=merged,
+        )
+    elif fresh_clis != fresh.clis:
+        fresh = replace(fresh, clis=fresh_clis)
     if save:
         save_catalog(fresh, path=path)
     return fresh
@@ -1898,10 +2959,36 @@ def _matches_pattern(model_id: str, pattern: str) -> bool:
     base_full, _ = _parse_bracket_overrides(clean_full)
     base_full = _AT_CTX_RE.sub("", base_full).strip()
     if "/" in pat:
-        return fnmatch.fnmatch(clean_full, pat) or fnmatch.fnmatch(base_full, pat)
+        return (
+            clean_full == pat
+            or base_full == pat
+            or fnmatch.fnmatch(clean_full, pat)
+            or fnmatch.fnmatch(base_full, pat)
+        )
     raw_leaf = clean_full.rsplit("/", 1)[-1]
     norm_leaf = base_full.rsplit("/", 1)[-1]
-    return fnmatch.fnmatch(raw_leaf, pat) or fnmatch.fnmatch(norm_leaf, pat)
+    return (
+        raw_leaf == pat
+        or norm_leaf == pat
+        or clean_full == pat
+        or fnmatch.fnmatch(raw_leaf, pat)
+        or fnmatch.fnmatch(norm_leaf, pat)
+    )
+
+
+def _is_explicit_include_pattern(model_id: str, patterns: Sequence[str]) -> bool:
+    """Return True when `patterns` explicitly names `model_id` without glob wildcards."""
+    if not patterns:
+        return False
+    clean_full = strip_ansi_and_invisibles(model_id).strip().lower()
+    raw_leaf = clean_full.rsplit("/", 1)[-1]
+    for raw_pat in patterns:
+        pat = (raw_pat or "").strip().lower()
+        if not pat or any(ch in pat for ch in ("*", "?")):
+            continue
+        if pat == clean_full or pat == raw_leaf:
+            return True
+    return False
 
 
 def _normalize_version_tuple(version: tuple[int, ...]) -> tuple[int, int, int]:
@@ -1912,15 +2999,24 @@ def _normalize_version_tuple(version: tuple[int, ...]) -> tuple[int, int, int]:
     )
 
 
+def _is_retired_model(model: DiscoveredModel, now: float) -> bool:
+    retirement = _parse_iso_utc(model.retirement_at) if model.retirement_at else None
+    return retirement is not None and retirement <= now
+
+
 def _lookup_model_telemetry(
     telemetry: Mapping[str, RunnerTelemetryStats] | None,
     cli: str,
     model_id: str,
+    *,
+    slot: str = "",
 ) -> RunnerTelemetryStats | None:
     if not telemetry or not model_id:
         return None
     cli_key = f"{_normalize_cli_name(cli)}:{model_id}"
-    return telemetry.get(cli_key) or telemetry.get(model_id)
+    if slot and (stat := telemetry.get(f"{slot}|{cli_key}")) is not None:
+        return stat
+    return telemetry.get(cli_key)
 
 
 def _is_stat_degraded(stat: RunnerTelemetryStats | None) -> bool:
@@ -1946,6 +3042,37 @@ def _provider_rank(
     return 1 if (not model.provider and rule.prefer_unprefixed) else 0
 
 
+def _has_provider_policy(rule: SlotRule) -> bool:
+    return bool(rule.allow_providers or rule.deny_providers)
+
+
+def _provider_allowed(rule: SlotRule, model_id: str, provider: str = "") -> bool:
+    if not _has_provider_policy(rule):
+        return True
+    domain = _provider_domain(model_id, provider)
+    allow = {value.strip().rstrip("/").lower() for value in rule.allow_providers}
+    deny = {value.strip().rstrip("/").lower() for value in rule.deny_providers}
+    if not domain:
+        return _normalize_cli_name(rule.cli) != "omp" and not allow
+    return domain not in deny and (not allow or domain in allow)
+
+
+def _subfamily_is_locked(rule: SlotRule) -> bool:
+    # Singleton legacy constraints identify a named subfamily slot. Multiple
+    # entries (e.g. AGY's Gemini variants) specify an order of preference.
+    return len(rule.subfamilies) == 1 and rule.effective_policy() != "track_latest"
+
+
+def _matches_lineage(model: DiscoveredModel, lineage: str) -> bool:
+    return (
+        lineage in (model.family.lower(), model.subfamily.lower())
+        or _matches_pattern(model.model_id, lineage)
+        or _matches_pattern(model.model_id, f"{lineage}-*")
+        or _matches_pattern(model.model_id, f"*-{lineage}")
+        or _matches_pattern(model.model_id, f"*-{lineage}-*")
+    )
+
+
 def rank_candidates(
     rule: SlotRule,
     models: Iterable[DiscoveredModel],
@@ -1953,17 +3080,31 @@ def rank_candidates(
     telemetry: Mapping[str, RunnerTelemetryStats] | None = None,
     provider_priority: Sequence[str] = (),
     global_exclude_patterns: Sequence[str] = (),
+    include_hidden: bool = False,
 ) -> list[tuple[tuple[Any, ...], DiscoveredModel]]:
     """Filter and lexicographically rank candidate models for a SlotRule (best first)."""
     excludes = (*rule.exclude_patterns, *global_exclude_patterns)
-    subfamilies_low = [s.lower() for s in rule.subfamilies]
+    subfamily_ranks = {name.lower(): len(rule.subfamilies) - i for i, name in enumerate(rule.subfamilies)}
+    locked_subfamily = _subfamily_is_locked(rule)
+    lineage = rule.lineage.strip().lower() if rule.effective_policy() in ("track_family", "canary") else ""
     efforts_low = [e.lower() for e in rule.effort_preference]
     rule_cli = _normalize_cli_name(rule.cli)
     rule_family = (rule.family or "").strip().lower()
 
+    now = time.time()
     ranked: list[tuple[tuple[Any, ...], DiscoveredModel]] = []
     for m in models:
         if rule_cli and m.cli and _normalize_cli_name(m.cli) != rule_cli:
+            continue
+        if rule_cli == "grok" and _is_disallowed_catalog_grok_model(m):
+            continue
+        if _is_retired_model(m, now):
+            continue
+        if (
+            not include_hidden
+            and (m.visibility or "list").strip().lower() == "hide"
+            and not _is_explicit_include_pattern(m.model_id, rule.include_patterns)
+        ):
             continue
         if any(_matches_pattern(m.model_id, pat) for pat in excludes):
             continue
@@ -1971,16 +3112,17 @@ def rank_candidates(
             continue
         if rule_family and rule_family != "any" and m.family.lower() != rule_family:
             continue
+        if not _provider_allowed(rule, m.model_id, m.provider):
+            continue
         if rule.include_patterns and not any(_matches_pattern(m.model_id, pat) for pat in rule.include_patterns):
             continue
-        if subfamilies_low:
-            if m.subfamily.lower() not in subfamilies_low:
-                continue
-            subfamily_rank = len(subfamilies_low) - subfamilies_low.index(m.subfamily.lower())
-        else:
-            subfamily_rank = 0
+        if lineage and not _matches_lineage(m, lineage):
+            continue
+        subfamily_rank = subfamily_ranks.get(m.subfamily.lower(), 0)
+        if locked_subfamily and not subfamily_rank:
+            continue
 
-        stat = _lookup_model_telemetry(telemetry, m.cli or rule_cli, m.model_id)
+        stat = _lookup_model_telemetry(telemetry, m.cli or rule_cli, m.model_id, slot=rule.slot)
         health_tier = 0 if _is_stat_degraded(stat) else 1
         reliability = (
             float(stat.reliability)
@@ -1989,7 +3131,7 @@ def rank_candidates(
         )
 
         ver_tuple = _normalize_version_tuple(m.version or extract_version(m.model_id))
-        effort_low = m.effort.lower()
+        effort_low = _normalize_effort_label(m.effort or m.default_effort)
         if efforts_low and effort_low in efforts_low:
             effort_rank = len(efforts_low) - efforts_low.index(effort_low)
         else:
@@ -2009,15 +3151,19 @@ def rank_candidates(
         else:
             fast_rank = 0
 
+        # Smaller vendor priority is better (e.g. 0 beats 5); unprioritized stays neutral (0, 0).
+        vendor_priority_rank = (1, -m.priority) if m.priority is not None else (0, 0)
+
         key: tuple[Any, ...] = (
             _provider_rank(m, rule, provider_priority),
             health_tier,
-            subfamily_rank,
             ver_tuple,
+            subfamily_rank,
             effort_rank,
             thinking_rank,
             fast_rank,
             round(reliability, 2),
+            vendor_priority_rank,
             int(m.context_tokens or 0),
             1 if m.is_default else 0,
             m.model_id,
@@ -2028,19 +3174,234 @@ def rank_candidates(
     return ranked
 
 
-def _catalog_contains_model(entry: CliCatalogEntry, model_id: str) -> bool:
+def _catalog_contains_model(entry: CliCatalogEntry, model_id: str, *, cli: str = "") -> bool:
     target = model_id.strip()
     if not target:
         return False
     low = target.lower()
-    if entry.default_model and entry.default_model.lower() == low:
+    if entry.models:
+        now = time.time()
+        is_omp = cli == "omp" or entry.binary == "omp"
+        for m in entry.models:
+            if _is_retired_model(m, now):
+                continue
+            if m.model_id.lower() == low:
+                return True
+            if (is_omp or m.cli == "omp") and "/" in target and m.model_id.lower().endswith("/" + low):
+                return True
+        return False
+    return bool(entry.default_model and entry.default_model.lower() == low)
+
+
+def _restored_pin_policy(ms_cfg: Mapping[str, Any], slot: str, current_policy: str) -> str:
+    """Resolve the policy restored when a slot with `policy=pin` falls back from a stale pin."""
+    restored = current_policy
+    for section in _slot_policy_sections(ms_cfg, slot):
+        if "previous_policy" in section:
+            previous = str(section["previous_policy"]).strip().lower()
+            if previous != "pin":
+                restored = previous if previous in _BINDING_POLICIES else ""
+    return restored
+
+
+def _slot_has_override_source(
+    stack: "ModelStack",
+    rule: SlotRule,
+    *,
+    unified_cursor: bool | None = None,
+) -> bool:
+    """Return True if env vars, pins, legacy config, or `policy=pin` may override ``rule``."""
+    if rule.policy == "pin":
         return True
-    for m in entry.models:
-        if m.model_id.lower() == low:
+    ms_cfg = stack._ms_config()
+    pins = ms_cfg.get("pins")
+    if isinstance(pins, Mapping):
+        for key, value in pins.items():
+            if canonical_slot(str(key)) == rule.slot and isinstance(value, str) and value.strip():
+                return True
+    env = getattr(stack, "_env", os.environ)
+    if rule.cli == "cursor-agent":
+        use_unified = bool(unified_cursor)
+        if unified_cursor is None:
+            try:
+                use_unified, _ = stack.cursor_capabilities(catalog=stack.catalog(refresh=False))
+            except Exception:
+                use_unified = False
+        env_key = "HFLOW_CURSOR_UNIFIED_MODELS_JSON" if use_unified else "HFLOW_CURSOR_MODELS_JSON"
+        if str(env.get(env_key, "") or "").strip():
             return True
-        if entry.binary == "omp" and "/" in target and m.model_id.lower().endswith("/" + low):
+        legacy_key = "cursor_unified_models" if use_unified else "cursor_models"
+        cfg = stack._config()
+        legacy_map = cfg.get(legacy_key)
+        if isinstance(legacy_map, Mapping) and any(
+            canonical_slot(str(k)) == rule.slot and isinstance(v, str) and v.strip()
+            for k, v in legacy_map.items()
+        ):
             return True
+    elif rule.cli == "agy" and str(env.get("HFLOW_AGY_MODEL", "") or "").strip():
+        return True
     return False
+
+
+def effective_canary_rule(
+    stack: "ModelStack",
+    rule: SlotRule | None,
+    *,
+    resolved: ResolvedSlot | None = None,
+    unified_cursor: bool | None = None,
+    attempt_id: str | None = None,
+) -> SlotRule | None:
+    """Return an active canary SlotRule (accounting for stale pins that restored `previous_policy`).
+
+    Returns ``None`` when the slot is actively pinned/overridden or its effective policy is not ``canary``.
+    """
+    if rule is None or not str(rule.canary_model or "").strip():
+        return None
+    if canonical_slot(rule.slot) == "grok" or _normalize_cli_name(rule.cli) == "grok":
+        return None
+    ms_cfg = stack._ms_config()
+    if resolved is not None:
+        if resolved.pinned:
+            return None
+        if rule.policy == "pin":
+            restored = _restored_pin_policy(ms_cfg, rule.slot, rule.policy)
+            if restored == "canary":
+                return replace(rule, policy="canary")
+            return None
+        return rule if rule.effective_policy(pinned=False) == "canary" else None
+    has_override = _slot_has_override_source(stack, rule, unified_cursor=unified_cursor)
+    if not has_override:
+        return rule if rule.effective_policy(pinned=False) == "canary" else None
+    if rule.policy == "pin":
+        if _restored_pin_policy(ms_cfg, rule.slot, rule.policy) != "canary":
+            return None
+    elif rule.effective_policy(pinned=False) != "canary":
+        return None
+    # Check whether a configured pin, env override, or `policy=pin` actually fell back to `canary`.
+    try:
+        probe_res = stack.resolve_slot(
+            rule.slot,
+            refresh=False,
+            unified_cursor=unified_cursor if rule.cli == "cursor-agent" else None,
+            attempt_id=attempt_id,
+        )
+    except Exception:
+        return None
+    return effective_canary_rule(
+        stack, rule, resolved=probe_res, unified_cursor=unified_cursor, attempt_id=attempt_id,
+    )
+
+
+def effective_slot_policy(
+    stack: "ModelStack",
+    rule: SlotRule | None,
+    *,
+    resolved: ResolvedSlot | None = None,
+    unified_cursor: bool | None = None,
+    attempt_id: str | None = None,
+) -> str:
+    """Return the effective binding policy for ``rule`` (accounting for pins, env overrides, and stale-pin fallbacks)."""
+    if rule is None:
+        return "native"
+    if canonical_slot(rule.slot) == "grok" or _normalize_cli_name(rule.cli) == "grok":
+        return "track_family"
+    if (
+        effective_canary_rule(
+            stack, rule, resolved=resolved, unified_cursor=unified_cursor, attempt_id=attempt_id,
+        )
+        is not None
+    ):
+        return "canary"
+    ms_cfg = stack._ms_config()
+    if resolved is not None:
+        if resolved.pinned:
+            return "pin"
+        if rule.policy == "pin":
+            restored = _restored_pin_policy(ms_cfg, rule.slot, rule.policy)
+            if restored and restored != "pin":
+                return restored
+        return rule.effective_policy(pinned=False)
+    if _slot_has_override_source(stack, rule, unified_cursor=unified_cursor):
+        try:
+            probe_res = stack.resolve_slot(
+                rule.slot,
+                refresh=False,
+                unified_cursor=unified_cursor if rule.cli == "cursor-agent" else None,
+                attempt_id=attempt_id,
+            )
+            return effective_slot_policy(
+                stack, rule, resolved=probe_res, unified_cursor=unified_cursor, attempt_id=attempt_id,
+            )
+        except Exception:
+            pass
+    return rule.effective_policy(pinned=False)
+
+
+def _selector_matching_ids(
+    models: Iterable[DiscoveredModel],
+    selector: str,
+    *,
+    cli: str = "",
+    known_model_ids: Iterable[str] | None = None,
+) -> set[str]:
+    """Return lowercase model IDs matching ``selector``; exact match beats OMP suffix match.
+
+    When ``known_model_ids`` is supplied and already contains an exact match for
+    ``selector`` (for example, a direct OMP model filtered out by exclude patterns,
+    disabled_models, or retirement), never fall back to OMP suffix matching.
+    """
+    sel = (selector or "").strip().lower()
+    if not sel:
+        return set()
+    mids = [m.model_id.lower() for m in models]
+    exact = {mid for mid in mids if mid == sel}
+    if exact:
+        return exact
+    if known_model_ids is not None and any(str(mid).strip().lower() == sel for mid in known_model_ids):
+        return set()
+    if cli == "omp" and "/" in sel:
+        return {mid for mid in mids if mid.endswith("/" + sel)}
+    return set()
+
+
+def _model_id_matches_selector(model_id: str, selector: str, *, cli: str = "") -> bool:
+    mid = (model_id or "").strip().lower()
+    sel = (selector or "").strip().lower()
+    if not mid or not sel:
+        return False
+    if mid == sel:
+        return True
+    return cli == "omp" and "/" in sel and mid.endswith("/" + sel)
+
+
+def _find_catalog_models(
+    models: Iterable[DiscoveredModel],
+    model_id: str,
+    *,
+    cli: str = "",
+    known_model_ids: Iterable[str] | None = None,
+) -> list[DiscoveredModel]:
+    target = model_id.lower()
+    model_list = list(models)
+    exact = [model for model in model_list if model.model_id.lower() == target]
+    if exact:
+        return exact
+    if known_model_ids is not None and any(str(mid).strip().lower() == target for mid in known_model_ids):
+        return []
+    if cli == "omp" and "/" in target:
+        return [model for model in model_list if model.model_id.lower().endswith("/" + target)]
+    return []
+
+
+def _find_catalog_model(
+    models: Iterable[DiscoveredModel],
+    model_id: str,
+    *,
+    cli: str = "",
+    known_model_ids: Iterable[str] | None = None,
+) -> DiscoveredModel | None:
+    matches = _find_catalog_models(models, model_id, cli=cli, known_model_ids=known_model_ids)
+    return matches[0] if matches else None
 
 
 class ModelStack:
@@ -2057,11 +3418,13 @@ class ModelStack:
         catalog_file: Path | None = None,
     ):
         self._explicit_catalog = catalog
+        self._refreshed_catalog: CatalogSnapshot | None = None
         self._explicit_config = dict(config) if config is not None else None
         self._env = os.environ if env is None else env
         self._run_cmd = run_cmd
         self._which = which
         self._catalog_file = catalog_file
+        self._canary_draws: dict[str, float] = {}
 
     def _config(self) -> dict[str, Any]:
         if self._explicit_config is not None:
@@ -2095,23 +3458,92 @@ class ModelStack:
             return ()
         return tuple(str(item).strip() for item in raw if str(item).strip())
 
+    def _grok_model_disallowed(self, model_id: str, model: DiscoveredModel | None = None) -> bool:
+        if model is None:
+            # Keep metadata for policy-rejected models available when validating a direct selection.
+            catalog = self._catalog(filter_grok=False)
+            if catalog is not None:
+                model = _find_catalog_model(catalog.models_for("grok"), model_id)
+        if model is not None:
+            return _is_disallowed_catalog_grok_model(model)
+        return is_disallowed_grok_model(model_id)
+
+    def is_disallowed_grok_model(self, model_id: str) -> bool:
+        return self._grok_model_disallowed(model_id)
+
     def disabled_model_reason(self, cli: str, model_id: str) -> str:
         target = (model_id or "").strip()
         norm_cli = _normalize_cli_name(cli)
-        if norm_cli == "grok" and is_disallowed_grok_model(target):
+        if norm_cli == "grok" and self._grok_model_disallowed(target):
             return (
-                f"Grok CLI is restricted to {GROK_CLI_FALLBACK_MODEL} ({GROK_CLI_DEFAULT_EFFORT}); "
+                "Grok CLI requires a non-fast Grok model with at least 500k context; "
                 f"model '{target}' is not allowed"
             )
+        return self._configured_model_disabled_reason(norm_cli, target)
+
+    def _claude_alias_bound_variants(self, target: str) -> list[str]:
+        """Return effective bound target variants for a Claude rolling alias (honoring caller suffix override)."""
+        alias = _claude_rolling_alias(target)
+        if not alias:
+            return []
+        bound = str(claude_alias_targets(env=self._env).get(alias) or "").strip()
+        if not bound:
+            return []
+        caller_suffix_match = re.search(r"(\[\d+[km]\])$", target, flags=re.IGNORECASE)
+        bound_base_raw = re.sub(r"\[\d+[km]\]$", "", bound, flags=re.IGNORECASE).strip() or bound
+        effective_bound = (
+            f"{bound_base_raw}{caller_suffix_match.group(1)}"
+            if caller_suffix_match
+            else bound
+        )
+        return list(dict.fromkeys([effective_bound, bound_base_raw]))
+
+    def _claude_alias_matches_patterns(self, target: str, patterns: Sequence[str]) -> bool:
+        if not patterns:
+            return False
+        for variant in self._claude_alias_bound_variants(target):
+            v_low = variant.lower()
+            for pat in patterns:
+                if v_low == pat.lower() or _matches_pattern(variant, pat):
+                    return True
+        return False
+
+    def _configured_model_disabled_reason(self, cli: str, target: str) -> str:
         if not target:
             return ""
-        meta = self.executors().get(norm_cli) or {}
+        meta = self.executors().get(cli) or {}
         disabled = {str(item).strip().lower() for item in meta.get("disabled_models", ()) if str(item).strip()}
         low = target.lower()
         if low in disabled:
-            return f"Model '{target}' is disabled for executor '{norm_cli}' in config"
+            return f"Model '{target}' is disabled for executor '{cli}' in config"
+        if cli == "claude":
+            base_low = re.sub(r"\[\d+[km]\]$", "", low)
+            if base_low and base_low != low and base_low in disabled:
+                return f"Model '{target}' is disabled for executor '{cli}' in config"
+            for variant in self._claude_alias_bound_variants(target):
+                v_low = variant.lower()
+                if v_low in disabled:
+                    return f"Model '{target}' (bound to '{variant}') is disabled for executor '{cli}' in config"
+                for pat in self._global_exclude_patterns():
+                    if v_low == pat.lower() or _matches_pattern(variant, pat):
+                        return f"Model '{target}' (bound to '{variant}') matches excluded pattern '{pat}' in config"
+        if cli == "omp" and "/" in low:
+            suffix_disabled = any(item.endswith("/" + low) for item in disabled)
+            if suffix_disabled:
+                try:
+                    entry = self.catalog(refresh=False).cli_entry(cli)
+                    live_models = entry.models if entry is not None else []
+                except Exception:
+                    live_models = []
+                now = time.time()
+                live_matches = [
+                    m for m in _find_catalog_models(live_models, target, cli=cli)
+                    if not _is_retired_model(m, now)
+                ]
+                if not live_matches:
+                    return f"Model '{target}' is disabled for executor '{cli}' in config"
         for pat in self._global_exclude_patterns():
-            if fnmatch.fnmatchcase(low, pat.lower()):
+            if low == pat.lower() or _matches_pattern(target, pat):
                 return f"Model '{target}' matches excluded pattern '{pat}' in config"
         return ""
 
@@ -2131,16 +3563,111 @@ class ModelStack:
             return cli, executors[cli], rule
         return None
 
+    def _quota_bucket(
+        self,
+        cli: str,
+        model_id: str = "",
+        *,
+        slot_rule: SlotRule | None = None,
+        executor_meta: Mapping[str, Any] | None = None,
+        catalog: CatalogSnapshot | None = None,
+    ) -> str:
+        meta = executor_meta
+        if _normalize_cli_name(cli) == "omp" and model_id and not _provider_domain(model_id):
+            cat = catalog if catalog is not None else self.catalog()
+            if cat is not None:
+                providers = {
+                    model.provider for model in cat.models_for("omp")
+                    if model.model_id.lower() == model_id.lower() and model.provider
+                }
+                if len(providers) == 1:
+                    meta = {**(meta or {}), "provider": next(iter(providers))}
+        return resolve_quota_bucket(cli, model_id, slot_rule=slot_rule, executor_meta=meta)
+
+    def cursor_capabilities(
+        self,
+        unified_cursor: bool | None = None,
+        *,
+        catalog: CatalogSnapshot | None = None,
+    ) -> tuple[bool, bool]:
+        """Return the Cursor dialect and readonly capability used for slot selection."""
+        from . import adapt_hooks
+
+        configured_home = self._env.get("HFLOW_HOME")
+        caps = adapt_hooks.load_executor_caps(Path(configured_home) if configured_home else None)
+        entry = caps.get("cursor-agent")
+        if isinstance(entry, Mapping) and (
+            entry.get("verified", True) is True and entry.get("status") in (None, "", "verified", "confirmed")
+        ):
+            dialect = entry.get("dialect")
+            if dialect in ("legacy", "unified"):
+                unified = dialect == "unified"
+                if unified_cursor is None or unified_cursor == unified:
+                    readonly = entry.get("supports_readonly")
+                    return unified, readonly if isinstance(readonly, bool) else not unified
+        cursor = catalog.cli_entry("cursor-agent") if catalog is not None else None
+        unified = bool(cursor and cursor.unified) if unified_cursor is None else bool(unified_cursor)
+        return unified, not unified
+
+    def _select_canary(self, rule: SlotRule, *, attempt_id: str | None = None) -> bool:
+        if rule.canary_ratio <= 0.0:
+            return False
+        if rule.canary_ratio >= 1.0:
+            return True
+        eff_attempt_id = str(attempt_id or self._env.get("HFLOW_ATTEMPT_ID") or "").strip()
+        if eff_attempt_id:
+            digest = hashlib.sha256(f"{eff_attempt_id}|{rule.slot}".encode()).digest()
+            return int.from_bytes(digest[:8], "big") / 2**64 < rule.canary_ratio
+        if rule.slot not in self._canary_draws:
+            self._canary_draws[rule.slot] = random.random()
+        return self._canary_draws[rule.slot] < rule.canary_ratio
+
     def catalog(self, *, refresh: bool = False) -> CatalogSnapshot | None:
+        return self._catalog(refresh=refresh)
+
+    def _base_catalog(self) -> CatalogSnapshot | None:
+        if self._explicit_catalog is not None:
+            return self._explicit_catalog
+        if self._refreshed_catalog is not None:
+            return self._refreshed_catalog
+        return load_catalog(path=self._catalog_file)
+
+    def known_catalog_model_ids(self, cli: str) -> set[str]:
+        """Return lowercase model IDs known for ``cli`` prior to disabled/exclude filtering."""
+        norm_cli = _normalize_cli_name(cli)
+        ids: set[str] = set()
+        base = self._base_catalog()
+        if base is not None:
+            for model in base.models_for(norm_cli):
+                mid = str(model.model_id or "").strip().lower()
+                if mid:
+                    ids.add(mid)
+        meta = self.executors().get(norm_cli) or {}
+        for item in meta.get("disabled_models", ()):
+            mid = str(item or "").strip().lower()
+            if mid:
+                ids.add(mid)
+        for raw in meta.get("custom_models", ()):
+            if isinstance(raw, str):
+                mid = raw.strip().lower()
+            elif isinstance(raw, Mapping):
+                mid = str(raw.get("model_id") or "").strip().lower()
+            else:
+                mid = ""
+            if mid:
+                ids.add(mid)
+        return ids
+
+    def _catalog(self, *, refresh: bool = False, filter_grok: bool = True) -> CatalogSnapshot | None:
         if refresh:
-            self._explicit_catalog = refresh_catalog(
+            self._refreshed_catalog = refresh_catalog(
                 path=self._catalog_file,
                 run_cmd=self._run_cmd,
                 which=self._which,
                 env=self._env,
                 config=self._config(),
             )
-        base = self._explicit_catalog if self._explicit_catalog is not None else load_catalog(path=self._catalog_file)
+        base = self._base_catalog()
         executors_meta = self.executors()
         if base is None:
             if not any(meta["enabled"] and meta["custom_models"] for meta in executors_meta.values()):
@@ -2161,13 +3688,16 @@ class ModelStack:
                 and global_excludes
                 and any(_matches_pattern(entry.default_model, pat) for pat in global_excludes)
             )
-            if not custom and not disabled and not default_excluded and (cli != "grok" or entry is None):
+            if (
+                not custom
+                and not disabled
+                and not default_excluded
+                and (cli not in ("grok", "claude", "codex") or entry is None)
+            ):
                 continue
             if entry is None:
                 entry = CliCatalogEntry(binary=str(meta.get("bin") or cli), ok=False)
             models = list(entry.models)
-            if cli == "grok":
-                models = [model for model in models if not is_disallowed_grok_model(model.model_id)]
             seen = {model.model_id.lower() for model in models}
             has_custom_model = False
             for raw in custom:
@@ -2176,29 +3706,302 @@ class ModelStack:
                 model_id = raw.get("model_id") if isinstance(raw, Mapping) else None
                 if not isinstance(model_id, str) or not (model_id := model_id.strip()):
                     continue
-                if cli == "grok" and is_disallowed_grok_model(model_id):
-                    continue
-                model = DiscoveredModel.from_dict({**raw, "model_id": model_id, "cli": cli, "source": "config"})
+                # User `custom_models` entries are catalog hints only — never CLI-confirmed native defaults.
+                model = DiscoveredModel.from_dict({
+                    **raw, "model_id": model_id, "cli": cli, "source": "config", "is_default": False,
+                })
                 key = model.model_id.lower()
                 if key in disabled:
                     continue
-                has_custom_model = True
                 if model.family == "unknown":
                     inferred = detect_model_family(model.model_id)
                     model.family = inferred if inferred != "unknown" else str(meta["default_family"] or "unknown")
+                if cli == "grok" and filter_grok and _is_disallowed_catalog_grok_model(model):
+                    continue
+                has_custom_model = True
                 if key not in seen:
                     models.append(model)
                     seen.add(key)
             clear_default = entry.default_model.lower() in disabled or default_excluded
-            if cli == "grok":
-                clear_default = clear_default or is_disallowed_grok_model(entry.default_model)
+            if cli == "grok" and filter_grok:
+                default = _find_catalog_model(models, entry.default_model)
+                clear_default = clear_default or (
+                    _is_disallowed_catalog_grok_model(default)
+                    if default is not None
+                    else is_disallowed_grok_model(entry.default_model)
+                )
+                models = [model for model in models if not _is_disallowed_catalog_grok_model(model)]
+            filtered_models = [model for model in models if model.model_id.lower() not in disabled]
+            effective_default = "" if clear_default else entry.default_model
+            if cli == "claude":
+                try:
+                    live_cl_default, live_cl_aliases = claude_default_and_aliases(env=self._env)
+                except Exception:
+                    live_cl_default, live_cl_aliases = "", {}
+                has_cached_config_alias = (
+                    self._explicit_catalog is None
+                    and any(m.source == "config_alias" and _claude_rolling_alias(m.model_id) for m in filtered_models)
+                )
+                live_cl_alias_map: dict[str, DiscoveredModel] = {}
+                if has_cached_config_alias:
+                    try:
+                        live_cl_models, _ = discover_claude_config(env=self._env, include_history=False)
+                        live_cl_alias_map = {
+                            alias: lm
+                            for lm in live_cl_models
+                            if (alias := _claude_rolling_alias(lm.model_id))
+                        }
+                    except Exception:
+                        live_cl_alias_map = {}
+                if live_cl_aliases or live_cl_alias_map:
+                    updated_cl: list[DiscoveredModel] = []
+                    for m in filtered_models:
+                        alias = _claude_rolling_alias(m.model_id)
+                        live_target = str(live_cl_aliases.get(alias) or "").strip() if alias else ""
+                        if live_target:
+                            live_prov = _provider_domain(live_target, "")
+                            live_fam = detect_model_family(live_target)
+                            m = replace(
+                                m,
+                                provider=live_prov,
+                                family=live_fam if live_fam not in ("", "unknown") else "unknown",
+                            )
+                        elif alias and m.source == "config_alias" and alias in live_cl_alias_map:
+                            lm = live_cl_alias_map[alias]
+                            m = replace(
+                                m,
+                                provider=lm.provider,
+                                family=lm.family,
+                                source=lm.source,
+                            )
+                        updated_cl.append(m)
+                    filtered_models = updated_cl
+                filtered_models = [
+                    m for m in filtered_models
+                    if not self._configured_model_disabled_reason("claude", m.model_id)
+                ]
+                if effective_default and self._configured_model_disabled_reason("claude", effective_default):
+                    effective_default = ""
+                    clear_default = True
+                cl_from_live = self._explicit_catalog is None and _entry_default_came_from_live_config(
+                    entry, "claude", env=self._env,
+                )
+                if cl_from_live and not live_cl_default and (effective_default or any(m.is_default for m in filtered_models)):
+                    effective_default = ""
+                    filtered_models = [replace(m, is_default=False) if m.is_default else m for m in filtered_models]
+                if (
+                    live_cl_default
+                    and (cl_from_live or not filtered_models or clear_default or not effective_default)
+                    and not self._configured_model_disabled_reason("claude", live_cl_default)
+                    and not (global_excludes and any(_matches_pattern(live_cl_default, pat) for pat in global_excludes))
+                ):
+                    effective_default = live_cl_default
+                    if not filtered_models:
+                        live_prov = self.model_effective_provider("claude", live_cl_default)
+                        live_fam = self.model_effective_family("claude", live_cl_default, default_family="claude")
+                        filtered_models.append(
+                            parse_model_attributes(
+                                "claude", live_cl_default, family=live_fam, provider=live_prov, is_default=True, source="config",
+                            )
+                        )
+            elif cli == "codex":
+                try:
+                    live_cx_models, live_cx_default = discover_codex_config(env=self._env, include_cache=False)
+                except Exception:
+                    live_cx_models, live_cx_default = [], ""
+                cx_from_live = self._explicit_catalog is None and _entry_default_came_from_live_config(
+                    entry, "codex", env=self._env,
+                )
+                if cx_from_live and not live_cx_default and (effective_default or any(m.is_default for m in filtered_models)):
+                    effective_default = ""
+                    filtered_models = [replace(m, is_default=False) if m.is_default else m for m in filtered_models]
+                if live_cx_default:
+                    live_cx_blocked = (
+                        live_cx_default.lower() in disabled
+                        or bool(global_excludes and any(_matches_pattern(live_cx_default, pat) for pat in global_excludes))
+                    )
+                    if live_cx_blocked:
+                        effective_default = ""
+                    elif cx_from_live or not filtered_models or clear_default or not effective_default:
+                        effective_default = live_cx_default
+                        if not filtered_models:
+                            live_match = _find_catalog_model(live_cx_models, live_cx_default, cli="codex")
+                            filtered_models.append(
+                                live_match
+                                if live_match is not None
+                                else parse_model_attributes("codex", live_cx_default, is_default=True, source="config")
+                            )
             entries[cli] = replace(
                 entry,
                 ok=entry.ok or has_custom_model,
-                default_model="" if clear_default else entry.default_model,
-                models=[model for model in models if model.model_id.lower() not in disabled],
+                default_model=effective_default,
+                models=filtered_models,
             )
         return replace(base, clis=entries)
+
+    def explicit_slot_exclude_patterns(self, rule: SlotRule | None) -> tuple[str, ...]:
+        """Return user-configured or custom-slot exclude patterns (excluding unmodified built-in defaults)."""
+        if rule is None:
+            return ()
+        raw_slots = self._ms_config().get("slots")
+        if isinstance(raw_slots, Mapping):
+            for raw_name, override in raw_slots.items():
+                if isinstance(override, Mapping) and canonical_slot(str(raw_name)) == rule.slot:
+                    if "exclude_patterns" in override:
+                        return tuple(rule.exclude_patterns)
+        default_rule = DEFAULT_SLOT_RULES.get(rule.slot)
+        default_excludes = (
+            set(default_rule.exclude_patterns)
+            if default_rule is not None
+            else set(DEFAULT_EXCLUDE_PATTERNS)
+        )
+        return tuple(p for p in rule.exclude_patterns if p not in default_excludes)
+
+    def raw_native_default(self, cli: str) -> tuple[str, str]:
+        """Return `(default_model_id, provider)` from live Claude settings or the unfiltered catalog.
+
+        Unlike `catalog().default_model_for(cli)` (which clears `default_model` when disabled or
+        globally excluded so catalog ranking never picks it), this preserves the actual native
+        default model a CLI will launch when `--model` is omitted.
+        """
+        canon_cli = _normalize_cli_name(cli)
+        raw_cat = self._base_catalog()
+        raw_entry = raw_cat.cli_entry(canon_cli) if raw_cat is not None else None
+        raw_models = raw_entry.models if raw_entry is not None else []
+        known_raw = {m.model_id.lower() for m in raw_models}
+        if canon_cli == "claude":
+            try:
+                cfg_default, _ = claude_default_and_aliases(env=self._env)
+                if cfg_default:
+                    match = _find_catalog_model(raw_models, cfg_default, cli=canon_cli, known_model_ids=known_raw)
+                    prov = self.model_effective_provider(
+                        canon_cli, cfg_default, match.provider if match is not None else "",
+                    )
+                    return cfg_default, prov
+                if self._explicit_catalog is None and _entry_default_came_from_live_config(
+                    raw_entry, "claude", env=self._env,
+                ):
+                    return "", ""
+            except Exception:
+                pass
+        if canon_cli == "codex":
+            try:
+                live_models, live_default = discover_codex_config(env=self._env, include_cache=False)
+                if live_default:
+                    match = _find_catalog_model(raw_models, live_default, cli=canon_cli, known_model_ids=known_raw)
+                    live_match = _find_catalog_model(live_models, live_default, cli=canon_cli)
+                    prov = (
+                        (match.provider if match is not None and match.provider else "")
+                        or (live_match.provider if live_match is not None else "")
+                    )
+                    return live_default, prov
+                if self._explicit_catalog is None and _entry_default_came_from_live_config(
+                    raw_entry, "codex", env=self._env,
+                ):
+                    return "", ""
+            except Exception:
+                pass
+        if raw_entry is not None and raw_entry.default_model and not raw_entry.snapshot_unconfirmed:
+            dmid = str(raw_entry.default_model).strip()
+            if dmid:
+                match = _find_catalog_model(raw_models, dmid, cli=canon_cli, known_model_ids=known_raw)
+                prov = self.model_effective_provider(
+                    canon_cli, dmid, match.provider if match is not None else "",
+                )
+                return dmid, prov
+        return "", ""
+
+    def native_model_family(self, cli: str, native_default: str, *, default_family: str = "unknown") -> str:
+        """Resolve the actual model family of a CLI's local native default (respecting live Claude bindings)."""
+        canon_cli = _normalize_cli_name(cli)
+        target = str(native_default or "").strip()
+        fam = ""
+        if canon_cli == "claude" and target:
+            alias = _claude_rolling_alias(target)
+            live_target = ""
+            if alias:
+                try:
+                    live_target = str(claude_alias_targets(env=self._env).get(alias) or "").strip()
+                except Exception:
+                    live_target = ""
+            if live_target:
+                cand_fam = detect_model_family(live_target)
+                return cand_fam if cand_fam not in ("", "unknown") else "unknown"
+            if not alias:
+                cand_fam = detect_model_family(target)
+                if cand_fam not in ("", "unknown"):
+                    return cand_fam
+            try:
+                live_models, _ = discover_claude_config(env=self._env, include_history=False)
+                live_match = _find_catalog_model(live_models, alias or target)
+                if live_match is not None and live_match.family not in ("", "unknown"):
+                    return live_match.family
+            except Exception:
+                pass
+            if not alias and target.lower() not in ("default", "default[]", "auto"):
+                # Explicit concrete Claude model (e.g. ANTHROPIC_MODEL=proxy/internal-prod) with
+                # unrecognized family must stay "unknown", never fall back to static "claude".
+                return "unknown"
+        if target:
+            raw_cat = self._base_catalog()
+            raw_entry = raw_cat.cli_entry(canon_cli) if raw_cat is not None else None
+            if raw_entry is not None and raw_entry.models:
+                raw_match = _find_catalog_model(raw_entry.models, target, cli=canon_cli)
+                if raw_match is not None and raw_match.family not in ("", "unknown", "any"):
+                    fam = raw_match.family
+            if not fam:
+                fam = detect_model_family(target)
+        if not fam or fam in ("unknown", "any"):
+            clean_def = str(default_family or "unknown").strip().lower()
+            fam = "unknown" if clean_def in ("", "any", "unknown") else clean_def
+        return fam
+
+    def model_effective_provider(self, cli: str, model_id: str, catalog_provider: str = "") -> str:
+        """Return the effective provider domain for `model_id`, applying live Claude alias bindings."""
+        canon_cli = _normalize_cli_name(cli)
+        target = str(model_id or "").strip()
+        if canon_cli == "claude" and target:
+            alias = _claude_rolling_alias(target)
+            if alias:
+                try:
+                    live_target = str(claude_alias_targets(env=self._env).get(alias) or "").strip()
+                except Exception:
+                    live_target = ""
+                if live_target:
+                    return _provider_domain(live_target, "")
+        return _provider_domain(target, catalog_provider)
+
+    def model_effective_family(
+        self,
+        cli: str,
+        model_id: str,
+        *,
+        catalog_family: str = "",
+        default_family: str = "unknown",
+    ) -> str:
+        """Return the effective model family for `model_id`, preferring live Claude alias bindings over stale cache."""
+        canon_cli = _normalize_cli_name(cli)
+        target = str(model_id or "").strip()
+        if canon_cli == "claude" and target:
+            alias = _claude_rolling_alias(target)
+            if alias:
+                try:
+                    live_target = str(claude_alias_targets(env=self._env).get(alias) or "").strip()
+                except Exception:
+                    live_target = ""
+                if live_target:
+                    cand_fam = detect_model_family(live_target)
+                    return cand_fam if cand_fam not in ("", "unknown") else "unknown"
+        if catalog_family and catalog_family.strip().lower() not in ("unknown", "any"):
+            return catalog_family.strip().lower()
+        if target:
+            det = detect_model_family(target)
+            if det not in ("", "unknown"):
+                return det
+            if canon_cli == "claude" and not _claude_rolling_alias(target) and target.lower() not in ("default", "default[]", "auto"):
+                return "unknown"
+        clean_def = str(default_family or "unknown").strip().lower()
+        return "unknown" if clean_def in ("", "any", "unknown") else clean_def
 
     def rules(self, *, include_disabled: bool = False) -> dict[str, SlotRule]:
         merged: dict[str, SlotRule] = dict(DEFAULT_SLOT_RULES)
@@ -2213,7 +4016,9 @@ class ModelStack:
                 base = merged.get(name)
                 payload = dict(override)
                 payload.setdefault("slot", name)
-                if isinstance(payload.get("cli"), str):
+                if name == "grok":
+                    payload["cli"] = "grok"
+                elif isinstance(payload.get("cli"), str):
                     payload["cli"] = _normalize_cli_name(payload["cli"])
                 merged[name] = SlotRule.from_dict(payload, base=base)
         if not include_disabled:
@@ -2237,26 +4042,229 @@ class ModelStack:
                     )
         return merged
 
-    def _resolve_explicit(self, raw_spec: str) -> ResolvedSlot:
+    def _hflow_home_override(self) -> Path | None:
+        configured_home = str(self._env.get("HFLOW_HOME") or "").strip()
+        return Path(configured_home).expanduser() if configured_home else None
+
+    def _resolve_flagless_native(
+        self,
+        *,
+        slot_label: str,
+        cli: str,
+        tier: str,
+        rule: SlotRule | None,
+        exec_meta: Mapping[str, Any],
+        cat: CatalogSnapshot | None,
+        cli_models: list[DiscoveredModel],
+        global_excludes: tuple[str, ...],
+        telemetry: Mapping[str, RunnerTelemetryStats] | None = None,
+        explicit_model: str = "",
+    ) -> ResolvedSlot:
+        """Resolve a non-OMP slot or explicit spec whose executor has an empty `model_flag`."""
+        known_ids = self.known_catalog_model_ids(cli) | {m.model_id.lower() for m in cli_models}
+        live_claude_aliases = claude_alias_targets(env=self._env) if cli == "claude" else {}
+
+        def _provider_ok(model_id: str, raw_provider: str = "") -> bool:
+            if rule is None or not _has_provider_policy(rule):
+                return True
+            if raw_provider:
+                return _provider_allowed(rule, model_id, raw_provider)
+            if cli == "claude":
+                alias = _claude_rolling_alias(model_id)
+                live_target = str(live_claude_aliases.get(alias) or "").strip() if alias else ""
+                if live_target:
+                    return _provider_allowed(rule, model_id, _provider_domain(live_target, ""))
+            match = _find_catalog_model(cli_models, model_id, cli=cli, known_model_ids=known_ids)
+            return _provider_allowed(rule, model_id, match.provider if match is not None else "")
+
+        raw_default_mid, raw_default_provider = self.raw_native_default(cli)
+        cat_entry_chk = cat.cli_entry(cli) if cat is not None else None
+        confirmed_cat_default = (
+            cat.default_model_for(cli)
+            if (cat is not None and (cat_entry_chk is None or not cat_entry_chk.snapshot_unconfirmed))
+            else ""
+        )
+        native_default = raw_default_mid or confirmed_cat_default
+        slot_explicit_excludes = self.explicit_slot_exclude_patterns(rule)
+        native_excludes = (*slot_explicit_excludes, *global_excludes)
+        has_policy = bool(
+            (rule is not None and _has_provider_policy(rule))
+            or global_excludes
+            or slot_explicit_excludes
+            or exec_meta.get("disabled_models")
+        )
+        rule_is_any = rule is not None and (rule.family or "").strip().lower() == "any"
+        default_fam = "unknown" if rule_is_any else str(exec_meta.get("default_family") or "unknown")
+        if default_fam.strip().lower() == "any":
+            default_fam = "unknown"
+
+        blocked_reason = executor_args_model_override_reason(
+            cli,
+            exec_meta,
+            config=self._config(),
+            hflow_home=self._hflow_home_override(),
+        )
+        if not blocked_reason and explicit_model:
+            if cli == "cursor-agent" and is_banned_cursor_model(explicit_model):
+                blocked_reason = f"Cursor model '{explicit_model}' matches blocked auto/composer policy"
+            elif disabled_explicit := self.disabled_model_reason(cli, explicit_model):
+                blocked_reason = disabled_explicit
+        if not blocked_reason:
+            if native_default:
+                if cli == "grok" and self._grok_model_disallowed(
+                    native_default, _find_catalog_model(cli_models, native_default),
+                ):
+                    blocked_reason = f"Native default '{native_default}' for '{slot_label}' is disallowed on Grok CLI"
+                elif not _provider_ok(native_default, raw_default_provider):
+                    blocked_reason = f"Native default '{native_default}' for '{slot_label}' is disallowed by provider policy"
+                elif disabled_native := self._configured_model_disabled_reason(cli, native_default):
+                    blocked_reason = disabled_native
+                elif native_excludes and (
+                    any(_matches_pattern(native_default, pat) for pat in native_excludes)
+                    or (cli == "claude" and self._claude_alias_matches_patterns(native_default, native_excludes))
+                ):
+                    blocked_reason = f"Native default '{native_default}' for '{slot_label}' is excluded by slot policy"
+            elif cli == "grok":
+                blocked_reason = f"Grok CLI native default for '{slot_label}' is undiscovered"
+            elif has_policy:
+                blocked_reason = f"Native default for '{slot_label}' is unconfirmed under active selection policy"
+
+        if blocked_reason:
+            return ResolvedSlot(
+                slot=slot_label,
+                cli=cli,
+                tier=tier,
+                model_id="",
+                effective_model="",
+                model_family=default_fam,
+                quota_bucket=self._quota_bucket(cli, "", slot_rule=rule, executor_meta=exec_meta, catalog=cat),
+                source="unavailable",
+                score=0.0,
+                pinned=False,
+                warning=blocked_reason,
+                candidates_considered=len(cli_models),
+            )
+
+        if native_default:
+            fam = self.native_model_family(cli, native_default, default_family=default_fam)
+        elif cli == "claude" and cli_models and not rule_is_any:
+            alias_fams = {
+                m.family
+                for m in cli_models
+                if m.model_id.lower() in CLAUDE_ROLLING_ALIASES and m.family not in ("", "unknown", "any")
+            }
+            fam = next(iter(alias_fams)) if len(alias_fams) == 1 else default_fam
+        else:
+            fam = default_fam
+        if fam.strip().lower() == "any":
+            fam = "unknown"
+        stat = _lookup_model_telemetry(telemetry, cli, native_default, slot=slot_label)
+        score = round(stat.reliability, 2) if (stat is not None and stat.total >= 3) else DEFAULT_RELIABILITY_PRIOR
+        warn = ""
+        if _is_stat_degraded(stat):
+            warn = f"Native default '{native_default}' for '{slot_label}' is empirically degraded"
+        return ResolvedSlot(
+            slot=slot_label,
+            cli=cli,
+            tier=tier,
+            model_id="",
+            effective_model=native_default,
+            model_family=fam,
+            quota_bucket=self._quota_bucket(cli, native_default, slot_rule=rule, executor_meta=exec_meta, catalog=cat),
+            source="native",
+            score=score,
+            pinned=False,
+            warning=warn,
+            candidates_considered=len(cli_models),
+        )
+
+    def _resolve_explicit(self, raw_spec: str, *, refresh: bool = False) -> ResolvedSlot:
         prefix, _, model = raw_spec.strip().partition(":")
         model = model.strip()
         cli = _normalize_cli_name(prefix)
-        if cli in DEFAULT_SLOT_RULES:
-            rule = DEFAULT_SLOT_RULES[cli]
-            cli = rule.cli
-            tier = rule.tier
-            quota = rule.quota_bucket
-            default_fam = rule.family
+        executor = self.runner_executor(raw_spec)
+        cli, meta, rule = executor if executor is not None else (cli, {}, None)
+        tier = rule.tier if rule is not None else "mid"
+        rule_fam = (rule.family or "").strip().lower() if rule is not None else ""
+        if rule_fam == "any":
+            default_fam = "unknown"
+        elif rule_fam and rule_fam != "unknown":
+            default_fam = rule_fam
         else:
-            tier = "mid"
-            quota = _CLI_DEFAULT_QUOTAS.get(cli, cli)
-            default_fam = _CLI_DEFAULT_FAMILIES.get(cli, "unknown")
+            default_fam = str(meta.get("default_family") or "unknown")
 
-        fam = detect_model_family(model)
-        if fam == "unknown" and cli in ("codex", "claude", "agy"):
-            fam = default_fam
-        if cli == "omp":
-            quota = _OMP_FAMILY_QUOTAS.get(fam, "omp")
+        catalog = self.catalog(refresh=refresh)
+        cli_models = catalog.models_for(cli) if catalog is not None else []
+        if executor is not None and (
+            extra_block := executor_args_model_override_reason(
+                cli,
+                meta,
+                config=self._config(),
+                hflow_home=self._hflow_home_override(),
+            )
+        ):
+            return ResolvedSlot(
+                slot=raw_spec.strip(),
+                cli=cli,
+                tier=tier,
+                model_id="",
+                effective_model="",
+                model_family="unknown" if rule_fam == "any" else str(meta.get("default_family") or "unknown"),
+                quota_bucket=self._quota_bucket(cli, "", slot_rule=rule, executor_meta=meta, catalog=catalog),
+                source="unavailable",
+                score=0.0,
+                pinned=False,
+                warning=extra_block,
+                candidates_considered=len(cli_models),
+            )
+        if executor is not None and not str(meta.get("model_flag") or "").strip():
+            if cli == "omp" and rule is not None and (rule.slot not in DEFAULT_SLOT_RULES or _has_provider_policy(rule)):
+                return ResolvedSlot(
+                    slot=raw_spec.strip(),
+                    cli=cli,
+                    tier=tier,
+                    model_id="",
+                    effective_model="",
+                    model_family="unknown" if rule_fam == "any" else str(meta.get("default_family") or "unknown"),
+                    quota_bucket=self._quota_bucket(cli, "", slot_rule=rule, executor_meta=meta, catalog=catalog),
+                    source="unavailable",
+                    score=0.0,
+                    pinned=False,
+                    warning=f"OMP slot '{rule.slot}' requires a model flag",
+                    candidates_considered=len(cli_models),
+                )
+            return self._resolve_flagless_native(
+                slot_label=raw_spec.strip(),
+                cli=cli,
+                tier=tier,
+                rule=rule,
+                exec_meta=meta,
+                cat=catalog,
+                cli_models=cli_models,
+                global_excludes=self._global_exclude_patterns(),
+                explicit_model=model,
+            )
+        match = _find_catalog_model(cli_models, model)
+        if cli == "claude" and (alias := _claude_rolling_alias(model)):
+            if match is None and alias != model.lower():
+                match = _find_catalog_model(cli_models, alias)
+            configured_models, _ = discover_claude_config(env=self._env, include_history=False)
+            live_match = _find_catalog_model(configured_models, alias)
+            live_explicit = live_match is not None and (
+                live_match.source in ("config", "config_alias")
+                or live_match.family not in ("", "unknown", "claude")
+            )
+            if live_explicit:
+                # Any live explicit local alias/proxy binding always beats stale cached catalog metadata.
+                match = live_match
+            elif match is None or match.family in ("", "unknown"):
+                match = live_match
+        fam = self.model_effective_family(
+            cli,
+            model,
+            catalog_family=match.family if match is not None else "",
+            default_family=default_fam if cli in ("codex", "claude", "agy") else "unknown",
+        )
         warning = ""
         score = 1.0
         if cli == "cursor-agent" and is_banned_cursor_model(model):
@@ -2272,7 +4280,7 @@ class ModelStack:
             model_id=model,
             effective_model=model,
             model_family=fam,
-            quota_bucket=quota,
+            quota_bucket=self._quota_bucket(cli, model, slot_rule=rule, executor_meta=meta, catalog=catalog),
             source="explicit",
             score=score,
             pinned=False,
@@ -2287,30 +4295,149 @@ class ModelStack:
         telemetry: Mapping[str, RunnerTelemetryStats] | None = None,
         refresh: bool = False,
         unified_cursor: bool | None = None,
+        attempt_id: str | None = None,
     ) -> ResolvedSlot:
         """Resolve a logical slot (or explicit `cli:model`) following full precedence rules."""
         raw = (slot or "").strip()
         if not raw:
             raise ValueError("Slot name cannot be empty")
         if ":" in raw:
-            return self._resolve_explicit(raw)
+            return self._resolve_explicit(raw, refresh=refresh)
 
         canon = canonical_slot(raw)
         all_rules = self.rules()
         if canon not in all_rules:
             raise KeyError(f"Unknown model slot: {slot!r}")
         rule = all_rules[canon]
+        if rule.cli == "grok":
+            include_patterns = rule.include_patterns
+            if rule.policy == "track_latest":
+                include_patterns = DEFAULT_SLOT_RULES["grok"].include_patterns
+            rule = replace(rule, family="grok", lineage="", subfamilies=(), include_patterns=include_patterns)
 
         cfg = self._config()
         ms_cfg = self._ms_config(cfg)
         cat = self.catalog(refresh=refresh)
+        cli_entry = cat.cli_entry(rule.cli) if cat is not None else None
+        cli_models = cli_entry.models if cli_entry is not None else []
+        global_excludes = self._global_exclude_patterns()
+        use_unified = bool(unified_cursor)
+        if rule.cli == "cursor-agent" and unified_cursor is None:
+            use_unified, _ = self.cursor_capabilities(catalog=cat)
 
-        if unified_cursor is not None:
-            use_unified = bool(unified_cursor)
-        elif cat is not None and (c_entry := cat.cli_entry("cursor-agent")) is not None:
-            use_unified = bool(c_entry.unified)
-        else:
-            use_unified = False
+        def quota_for(model_id: str) -> str:
+            return self._quota_bucket(rule.cli, model_id, slot_rule=rule, catalog=cat)
+
+        known_ids = self.known_catalog_model_ids(rule.cli) | {m.model_id.lower() for m in cli_models}
+        live_claude_aliases = claude_alias_targets(env=self._env) if rule.cli == "claude" else {}
+
+        def _claude_live_provider(model_id: str) -> str:
+            if rule.cli != "claude":
+                return ""
+            alias = _claude_rolling_alias(model_id)
+            live_target = str(live_claude_aliases.get(alias) or "").strip() if alias else ""
+            return _provider_domain(live_target, "") if live_target else ""
+
+        def provider_allowed(model_id: str) -> bool:
+            if not _has_provider_policy(rule):
+                return True
+            live_prov = _claude_live_provider(model_id)
+            if live_prov:
+                return _provider_allowed(rule, model_id, live_prov)
+            model = _find_catalog_model(cli_models, model_id, cli=rule.cli, known_model_ids=known_ids)
+            return _provider_allowed(rule, model_id, model.provider if model is not None else "")
+
+        def has_selection_policy() -> bool:
+            return bool(
+                _has_provider_policy(rule) or global_excludes
+                or self.explicit_slot_exclude_patterns(rule)
+                or (self.executors().get(rule.cli) or {}).get("disabled_models")
+            )
+
+        confirmed_empty = (
+            cli_entry is not None
+            and cli_entry.ok
+            and not cli_entry.snapshot_unconfirmed
+            and not cli_entry.models
+            and not cli_entry.default_model
+        )
+        rule_concrete_family = (
+            "unknown"
+            if (rule.family or "").strip().lower() in ("", "any", "unknown")
+            else rule.family.strip().lower()
+        )
+        exec_meta = self.executors().get(rule.cli) or {}
+        if extra_block := executor_args_model_override_reason(
+            rule.cli,
+            exec_meta,
+            config=cfg,
+            hflow_home=self._hflow_home_override(),
+        ):
+            return ResolvedSlot(
+                slot=canon,
+                cli=rule.cli,
+                tier=rule.tier,
+                model_id="",
+                effective_model="",
+                model_family=rule_concrete_family,
+                quota_bucket=quota_for(""),
+                source="unavailable",
+                score=0.0,
+                pinned=False,
+                warning=extra_block,
+                candidates_considered=len(cli_models),
+            )
+        has_model_flag = bool(str(exec_meta.get("model_flag") or "").strip())
+        if not has_model_flag:
+            if rule.cli == "omp" and (canon not in DEFAULT_SLOT_RULES or _has_provider_policy(rule)):
+                return ResolvedSlot(
+                    slot=canon,
+                    cli=rule.cli,
+                    tier=rule.tier,
+                    model_id="",
+                    effective_model="",
+                    model_family=rule_concrete_family,
+                    quota_bucket=quota_for(""),
+                    source="unavailable",
+                    score=0.0,
+                    pinned=False,
+                    warning=f"OMP slot '{canon}' requires a model flag",
+                    candidates_considered=len(cli_models),
+                )
+            return self._resolve_flagless_native(
+                slot_label=canon,
+                cli=rule.cli,
+                tier=rule.tier,
+                rule=rule,
+                exec_meta=exec_meta,
+                cat=cat,
+                cli_models=cli_models,
+                global_excludes=global_excludes,
+                telemetry=telemetry,
+            )
+        if confirmed_empty:
+            return ResolvedSlot(
+                slot=canon,
+                cli=rule.cli,
+                tier=rule.tier,
+                model_id="",
+                effective_model="",
+                model_family=rule_concrete_family,
+                quota_bucket=quota_for(""),
+                source="unavailable",
+                score=0.0,
+                pinned=False,
+                warning=f"Confirmed {rule.cli} catalog is empty for '{canon}'",
+            )
+
+        pin_excludes = (*self.explicit_slot_exclude_patterns(rule), *global_excludes)
+
+        def _excluded_by_explicit_policy(mid: str) -> bool:
+            if not pin_excludes or not mid:
+                return False
+            return any(_matches_pattern(mid, pat) for pat in pin_excludes) or (
+                rule.cli == "claude" and self._claude_alias_matches_patterns(mid, pin_excludes)
+            )
 
         # Precedence 2: Legacy env vars (`HFLOW_CURSOR_*_JSON`, `HFLOW_AGY_MODEL`)
         if rule.cli == "cursor-agent":
@@ -2323,24 +4450,34 @@ class ModelStack:
                         env_val = parsed.get(canon) or parsed.get(raw.lower())
                         if isinstance(env_val, str) and env_val.strip():
                             mid = env_val.strip()
-                            fam = detect_model_family(mid)
-                            return ResolvedSlot(
-                                slot=canon,
-                                cli=rule.cli,
-                                tier=rule.tier,
-                                model_id=mid,
-                                effective_model=mid,
-                                model_family=fam if fam != "unknown" else rule.family,
-                                quota_bucket=rule.quota_bucket,
-                                source="env",
-                                score=1.0,
-                                pinned=True,
-                            )
+                            if (
+                                not self.disabled_model_reason(rule.cli, mid)
+                                and provider_allowed(mid)
+                                and not _excluded_by_explicit_policy(mid)
+                            ):
+                                fam = detect_model_family(mid)
+                                return ResolvedSlot(
+                                    slot=canon,
+                                    cli=rule.cli,
+                                    tier=rule.tier,
+                                    model_id=mid,
+                                    effective_model=mid,
+                                    model_family=fam if fam not in ("", "unknown", "any") else rule_concrete_family,
+                                    quota_bucket=quota_for(mid),
+                                    source="env",
+                                    score=1.0,
+                                    pinned=True,
+                                )
                 except ValueError:
                     pass
         elif rule.cli == "agy":
             agy_env = str(self._env.get("HFLOW_AGY_MODEL", "")).strip()
-            if agy_env:
+            if (
+                agy_env
+                and not self.disabled_model_reason(rule.cli, agy_env)
+                and provider_allowed(agy_env)
+                and not _excluded_by_explicit_policy(agy_env)
+            ):
                 fam = detect_model_family(agy_env)
                 return ResolvedSlot(
                     slot=canon,
@@ -2348,61 +4485,107 @@ class ModelStack:
                     tier=rule.tier,
                     model_id=agy_env,
                     effective_model=agy_env,
-                    model_family=fam if fam != "unknown" else rule.family,
-                    quota_bucket=rule.quota_bucket,
+                    model_family=fam if fam not in ("", "unknown", "any") else rule_concrete_family,
+                    quota_bucket=quota_for(agy_env),
                     source="env",
                     score=1.0,
                     pinned=True,
                 )
 
         # Precedence 3: `model_stack.pins` (validated against catalog; stale pin warns & falls back unless strict_pin)
+
         pin_warning = ""
         pins = ms_cfg.get("pins")
-        raw_pin = (pins.get(canon) or pins.get(raw.lower())) if isinstance(pins, Mapping) else None
-        pin_id = raw_pin.strip() if isinstance(raw_pin, str) else ""
+        pin_id = ""
+        if isinstance(pins, Mapping):
+            for key in dict.fromkeys((canon, raw.lower(), *pins)):
+                value = pins.get(key)
+                if canonical_slot(str(key)) == canon and isinstance(value, str) and value.strip():
+                    pin_id = value.strip()
+                    break
+        policy = rule.effective_policy()
+        if not pin_id and policy == "pin":
+            pin_id = rule.previous_stable or rule.fallback_model
         if pin_id:
-            if rule.cli == "grok" and is_disallowed_grok_model(pin_id):
-                pin_warning = f"Pinned model '{pin_id}' for '{canon}' is disallowed on Grok CLI"
+            pin_matches = _find_catalog_models(cli_models, pin_id, cli=rule.cli, known_model_ids=known_ids)
+            pin_now = time.time()
+            live_pin_matches = [m for m in pin_matches if not _is_retired_model(m, pin_now)]
+            if pin_matches and not live_pin_matches:
+                pin_warning = f"Pinned model '{pin_id}' for '{canon}' is retired"
             else:
-                cli_entry = cat.cli_entry(rule.cli) if cat is not None else None
-                can_validate = cli_entry is not None and cli_entry.ok and bool(cli_entry.models)
-                if not can_validate or _catalog_contains_model(cli_entry, pin_id):
-                    fam = detect_model_family(pin_id)
-                    return ResolvedSlot(
-                        slot=canon,
-                        cli=rule.cli,
-                        tier=rule.tier,
-                        model_id=pin_id,
-                        effective_model=pin_id,
-                        model_family=fam if fam != "unknown" else rule.family,
-                        quota_bucket=rule.quota_bucket,
-                        source="pin",
-                        score=1.0,
-                        pinned=True,
-                    )
-                strict_pin = bool(ms_cfg.get("strict_pin", False))
-                if strict_pin:
-                    fam = detect_model_family(pin_id)
-                    return ResolvedSlot(
-                        slot=canon,
-                        cli=rule.cli,
-                        tier=rule.tier,
-                        model_id=pin_id,
-                        effective_model=pin_id,
-                        model_family=fam if fam != "unknown" else rule.family,
-                        quota_bucket=rule.quota_bucket,
-                        source="pin",
-                        score=0.0,
-                        pinned=True,
-                        warning=(
-                            f"Pinned model '{pin_id}' for '{canon}' is absent from {rule.cli} catalog "
-                            "(kept because strict_pin=true)"
-                        ),
-                    )
-                pin_warning = (
-                    f"Pinned model '{pin_id}' for '{canon}' is absent from {rule.cli} catalog; "
-                    "falling back to adaptive selection"
+                eligible_pin_matches = [
+                    m for m in live_pin_matches
+                    if not (rule.cli == "grok" and self._grok_model_disallowed(m.model_id, m))
+                    and _provider_allowed(rule, m.model_id, self.model_effective_provider(rule.cli, m.model_id, m.provider))
+                    and not self._configured_model_disabled_reason(rule.cli, m.model_id)
+                    and not _excluded_by_explicit_policy(m.model_id)
+                ]
+                matched_pin = (
+                    eligible_pin_matches[0]
+                    if eligible_pin_matches
+                    else (live_pin_matches[0] if live_pin_matches else None)
                 )
+                canonical_pin = matched_pin.model_id if matched_pin is not None else pin_id
+                if rule.cli == "grok" and self._grok_model_disallowed(canonical_pin, matched_pin):
+                    pin_warning = f"Pinned model '{pin_id}' for '{canon}' is disallowed on Grok CLI"
+                elif not provider_allowed(canonical_pin):
+                    pin_warning = f"Pinned model '{pin_id}' for '{canon}' is disallowed by provider policy"
+                elif disabled_reason := (
+                    self._configured_model_disabled_reason(rule.cli, pin_id)
+                    or self._configured_model_disabled_reason(rule.cli, canonical_pin)
+                ):
+                    pin_warning = f"Pinned model '{pin_id}' for '{canon}' was rejected: {disabled_reason}"
+                elif _excluded_by_explicit_policy(pin_id) or _excluded_by_explicit_policy(canonical_pin):
+                    pin_warning = f"Pinned model '{pin_id}' for '{canon}' is excluded by slot policy"
+                else:
+                    can_validate = cli_entry is not None and cli_entry.ok and bool(cli_entry.models)
+                    if not can_validate or _catalog_contains_model(cli_entry, canonical_pin, cli=rule.cli):
+                        fam = self.model_effective_family(
+                            rule.cli,
+                            canonical_pin,
+                            catalog_family=matched_pin.family if matched_pin is not None else "",
+                            default_family=rule.family,
+                        )
+                        return ResolvedSlot(
+                            slot=canon,
+                            cli=rule.cli,
+                            tier=rule.tier,
+                            model_id=canonical_pin,
+                            effective_model=canonical_pin,
+                            model_family=fam,
+                            quota_bucket=quota_for(canonical_pin),
+                            source="pin",
+                            score=1.0,
+                            pinned=True,
+                        )
+                    strict_pin = bool(ms_cfg.get("strict_pin", False))
+                    if strict_pin:
+                        fam = self.model_effective_family(rule.cli, pin_id, default_family=rule.family)
+                        return ResolvedSlot(
+                            slot=canon,
+                            cli=rule.cli,
+                            tier=rule.tier,
+                            model_id=pin_id,
+                            effective_model=pin_id,
+                            model_family=fam,
+                            quota_bucket=quota_for(pin_id),
+                            source="pin",
+                            score=0.0,
+                            pinned=True,
+                            warning=(
+                                f"Pinned model '{pin_id}' for '{canon}' is absent from {rule.cli} catalog "
+                                "(kept because strict_pin=true)"
+                            ),
+                        )
+                    pin_warning = (
+                        f"Pinned model '{pin_id}' for '{canon}' is absent from {rule.cli} catalog; "
+                        "falling back to adaptive selection"
+                    )
+        if pin_warning and rule.policy == "pin":
+            restored_policy = _restored_pin_policy(ms_cfg, canon, rule.policy)
+            if restored_policy != rule.policy:
+                rule = replace(rule, policy=restored_policy)
+            policy = rule.effective_policy()
 
         # Precedence 4: Legacy `config.json` `cursor_models` / `cursor_unified_models`
         if rule.cli == "cursor-agent":
@@ -2412,34 +4595,95 @@ class ModelStack:
                 legacy_val = legacy_map.get(canon) or legacy_map.get(raw.lower())
                 if isinstance(legacy_val, str) and legacy_val.strip():
                     mid = legacy_val.strip()
-                    fam = detect_model_family(mid)
-                    warn = pin_warning
-                    cli_entry = cat.cli_entry(rule.cli) if cat is not None else None
-                    if cli_entry is not None and cli_entry.ok and cli_entry.models and not _catalog_contains_model(cli_entry, mid):
-                        miss_msg = f"Legacy config model '{mid}' for '{canon}' is absent from {rule.cli} catalog"
-                        warn = f"{warn}; {miss_msg}" if warn else miss_msg
-                    return ResolvedSlot(
-                        slot=canon,
-                        cli=rule.cli,
-                        tier=rule.tier,
-                        model_id=mid,
-                        effective_model=mid,
-                        model_family=fam if fam != "unknown" else rule.family,
-                        quota_bucket=rule.quota_bucket,
-                        source="legacy_config",
-                        score=1.0,
-                        pinned=True,
-                        warning=warn,
-                    )
+                    if (
+                        not self.disabled_model_reason(rule.cli, mid)
+                        and provider_allowed(mid)
+                        and not _excluded_by_explicit_policy(mid)
+                    ):
+                        fam = detect_model_family(mid)
+                        warn = pin_warning
+                        if cli_entry is not None and cli_entry.ok and cli_entry.models and not _catalog_contains_model(cli_entry, mid):
+                            miss_msg = f"Legacy config model '{mid}' for '{canon}' is absent from {rule.cli} catalog"
+                            warn = f"{warn}; {miss_msg}" if warn else miss_msg
+                        return ResolvedSlot(
+                            slot=canon,
+                            cli=rule.cli,
+                            tier=rule.tier,
+                            model_id=mid,
+                            effective_model=mid,
+                            model_family=fam if fam not in ("", "unknown", "any") else rule_concrete_family,
+                            quota_bucket=quota_for(mid),
+                            source="legacy_config",
+                            score=1.0,
+                            pinned=True,
+                            warning=warn,
+                        )
 
-        # Precedence 5: `prefer_native` slots omit `--model` and track discovered native default
-        if rule.prefer_native and rule.cli != "grok":
-            cli_models = cat.models_for(rule.cli) if cat is not None else []
-            native_default = cat.default_model_for(rule.cli) if cat is not None else ""
-            fam = detect_model_family(native_default) if native_default else rule.family
-            if fam == "unknown":
-                fam = rule.family
-            stat = _lookup_model_telemetry(telemetry, rule.cli, native_default) if native_default else None
+        # Precedence 5: Native slots omit `--model` and track the discovered default.
+        use_native = policy == "native"
+        live_claude_default, _ = (
+            claude_default_and_aliases(env=self._env)
+            if (use_native and rule.cli == "claude")
+            else ("", {})
+        )
+        raw_default_mid, raw_default_provider = self.raw_native_default(rule.cli) if use_native else ("", "")
+        confirmed_cat_default = (
+            cat.default_model_for(rule.cli)
+            if (cat is not None and use_native and (cli_entry is None or not cli_entry.snapshot_unconfirmed))
+            else ""
+        )
+        native_default = raw_default_mid or live_claude_default or confirmed_cat_default
+        slot_excludes = (*rule.exclude_patterns, *global_excludes)
+        native_excludes = (*self.explicit_slot_exclude_patterns(rule), *global_excludes)
+        native_blocked_reason = ""
+        if use_native and native_default:
+            native_prov_ok = (
+                _provider_allowed(rule, native_default, raw_default_provider)
+                if raw_default_provider
+                else provider_allowed(native_default)
+            )
+            if not native_prov_ok:
+                native_blocked_reason = f"Native default '{native_default}' for '{canon}' is disallowed by provider policy"
+                use_native = False
+            elif disabled_native := self._configured_model_disabled_reason(rule.cli, native_default):
+                native_blocked_reason = disabled_native
+                use_native = False
+            elif native_excludes and (
+                any(_matches_pattern(native_default, pat) for pat in native_excludes)
+                or (rule.cli == "claude" and self._claude_alias_matches_patterns(native_default, native_excludes))
+            ):
+                native_blocked_reason = f"Native default '{native_default}' for '{canon}' is excluded by slot policy"
+                use_native = False
+        elif use_native:
+            if rule.cli == "omp" and canon not in DEFAULT_SLOT_RULES:
+                return ResolvedSlot(
+                    slot=canon,
+                    cli=rule.cli,
+                    tier=rule.tier,
+                    model_id="",
+                    effective_model="",
+                    model_family=rule_concrete_family,
+                    quota_bucket=quota_for(""),
+                    source="unavailable",
+                    score=0.0,
+                    pinned=False,
+                    warning=f"Native default for OMP slot '{canon}' is unconfirmed",
+                    candidates_considered=len(cli_models),
+                )
+            use_native = not has_selection_policy()
+        if use_native:
+            if native_default:
+                fam = self.native_model_family(rule.cli, native_default, default_family=rule_concrete_family)
+            elif rule.cli == "claude" and cli_models and (rule.family or "").strip().lower() != "any":
+                alias_fams = {
+                    m.family
+                    for m in cli_models
+                    if m.model_id.lower() in CLAUDE_ROLLING_ALIASES and m.family not in ("", "unknown", "any")
+                }
+                fam = next(iter(alias_fams)) if len(alias_fams) == 1 else rule_concrete_family
+            else:
+                fam = rule_concrete_family
+            stat = _lookup_model_telemetry(telemetry, rule.cli, native_default, slot=canon)
             score = round(stat.reliability, 2) if (stat is not None and stat.total >= 3) else DEFAULT_RELIABILITY_PRIOR
             warn = pin_warning
             if _is_stat_degraded(stat):
@@ -2452,7 +4696,7 @@ class ModelStack:
                 model_id="",
                 effective_model=native_default,
                 model_family=fam,
-                quota_bucket=rule.quota_bucket,
+                quota_bucket=quota_for(native_default),
                 source="native",
                 score=score,
                 pinned=False,
@@ -2461,71 +4705,255 @@ class ModelStack:
             )
 
         unified_cursor_mid = use_unified and rule == DEFAULT_SLOT_RULES["cursor-mid"]
-
+        raw_prio = ms_cfg.get("provider_priority")
+        cli_prio: tuple[str, ...] = ()
+        if isinstance(raw_prio, Mapping):
+            p_val = raw_prio.get(rule.cli)
+            if isinstance(p_val, (list, tuple)):
+                cli_prio = tuple(str(x) for x in p_val if str(x).strip())
         # Precedence 6: Live/cached catalog rule engine
-        if cat is not None:
-            cli_models = cat.models_for(rule.cli)
-            if cli_models:
-                raw_prio = ms_cfg.get("provider_priority")
-                cli_prio: tuple[str, ...] = ()
-                if isinstance(raw_prio, Mapping):
-                    p_val = raw_prio.get(rule.cli)
-                    if isinstance(p_val, (list, tuple)):
-                        cli_prio = tuple(str(x) for x in p_val if str(x).strip())
-                raw_gex = ms_cfg.get("global_exclude_patterns")
-                global_excludes = (
-                    tuple(str(x) for x in raw_gex if str(x).strip())
-                    if isinstance(raw_gex, (list, tuple))
-                    else ()
+        if cli_models and rule.cli == "claude":
+            eligible_cli_models: list[DiscoveredModel] = []
+            for m in cli_models:
+                if self._configured_model_disabled_reason(rule.cli, m.model_id):
+                    continue
+                if self._claude_alias_matches_patterns(m.model_id, slot_excludes):
+                    continue
+                alias = _claude_rolling_alias(m.model_id)
+                live_target = str(live_claude_aliases.get(alias) or "").strip() if alias else ""
+                if live_target:
+                    live_prov = _provider_domain(live_target, "")
+                    live_fam = detect_model_family(live_target)
+                    updates: dict[str, Any] = {}
+                    if live_prov and live_prov != m.provider:
+                        updates["provider"] = live_prov
+                    if live_fam not in ("", "unknown") and live_fam != m.family:
+                        updates["family"] = live_fam
+                    if updates:
+                        m = replace(m, **updates)
+                eligible_cli_models.append(m)
+        else:
+            eligible_cli_models = cli_models
+        ranked = rank_candidates(
+            rule,
+            eligible_cli_models,
+            telemetry=telemetry,
+            provider_priority=cli_prio,
+            global_exclude_patterns=global_excludes,
+        ) if eligible_cli_models else []
+        canary_id = rule.canary_model.lower() if policy == "canary" else ""
+        source = "catalog"
+        best_index = 0
+        if ranked and policy == "canary":
+            canary_matched = _selector_matching_ids(
+                (m for _, m in ranked), canary_id, cli=rule.cli, known_model_ids=known_ids,
+            )
+            canary_index = next(
+                (i for i, (_, model) in enumerate(ranked) if model.model_id.lower() in canary_matched),
+                None,
+            )
+            if canary_index is not None and ranked[canary_index][0][1] and self._select_canary(rule, attempt_id=attempt_id):
+                best_index, source = canary_index, "canary"
+            else:
+                if canary_matched:
+                    ranked = [
+                        item for item in ranked
+                        if item[1].model_id.lower() not in canary_matched
+                    ]
+                stable_id = rule.previous_stable.lower()
+                stable_matched = _selector_matching_ids(
+                    (m for _, m in ranked), stable_id, cli=rule.cli, known_model_ids=known_ids,
                 )
-                ranked = rank_candidates(
-                    rule,
-                    cli_models,
-                    telemetry=telemetry,
-                    provider_priority=cli_prio,
-                    global_exclude_patterns=global_excludes,
-                )
-                if ranked:
-                    best_index = 0
-                    if unified_cursor_mid:
-                        # Unified Cursor sets xHigh at launch, so the base ID carries no effort suffix.
-                        best_provider_rank = ranked[0][0][0]
-                        best_index = next((
-                            i for i, (key, model) in enumerate(ranked)
-                            if key[1] and (not cli_prio or key[0] == best_provider_rank) and not model.fast
-                            and model.model_id.rsplit("/", 1)[-1].lower() == CURSOR_MID_UNIFIED_MODEL
-                        ), 0)
-                    best_key, best = ranked.pop(best_index)
-                    warn = pin_warning
-                    if best_key[1] == 0:
-                        deg_msg = f"All matching candidates for '{canon}' are empirically degraded"
-                        warn = f"{warn}; {deg_msg}" if warn else deg_msg
-                    fam = best.family if best.family != "unknown" else rule.family
-                    return ResolvedSlot(
-                        slot=canon,
-                        cli=rule.cli,
-                        tier=rule.tier,
-                        model_id=best.model_id,
-                        effective_model=best.model_id,
-                        model_family=fam,
-                        quota_bucket=rule.quota_bucket,
-                        source="catalog",
-                        score=float(best_key[7]),
-                        pinned=False,
-                        warning=warn,
-                        candidates_considered=len(ranked) + 1,
-                        runners_up=tuple(m.model_id for _, m in ranked[:3]),
-                    )
+                best_index = next((
+                    i for i, (key, model) in enumerate(ranked)
+                    if key[1] and model.model_id.lower() in stable_matched
+                ), 0)
+        elif ranked and unified_cursor_mid:
+            # Unified Cursor sets xHigh at launch, so the base ID carries no effort suffix.
+            top_key = ranked[0][0]
+            best_index = next((
+                i for i, (key, model) in enumerate(ranked)
+                if key[1] and (not cli_prio or key[0] == top_key[0]) and key[2] == top_key[2] and not model.fast
+                and model.model_id.rsplit("/", 1)[-1].lower() == CURSOR_MID_UNIFIED_MODEL
+            ), 0)
+        if ranked:
+            best_key, best = ranked.pop(best_index)
+            warn = pin_warning
+            if best_key[1] == 0:
+                deg_msg = f"All matching candidates for '{canon}' are empirically degraded"
+                warn = f"{warn}; {deg_msg}" if warn else deg_msg
+            fam = best.family if best.family not in ("", "unknown", "any") else rule_concrete_family
+            return ResolvedSlot(
+                slot=canon,
+                cli=rule.cli,
+                tier=rule.tier,
+                model_id=best.model_id,
+                effective_model=best.model_id,
+                model_family=fam,
+                quota_bucket=quota_for(best.model_id),
+                source=source,
+                score=float(best_key[7]),
+                pinned=False,
+                warning=warn,
+                candidates_considered=len(ranked) + 1,
+                runners_up=tuple(m.model_id for _, m in ranked[:3]),
+            )
 
-        # Precedence 7: Static fallback model
-        fb = rule.fallback_model or FALLBACK_SLOT_MODELS.get(canon, "")
-        if unified_cursor_mid:
+        # Precedence 7: Active same-family fallback (never resurrect retired dead names) -> Static fallback
+        fb = rule.fallback_model
+        if not fb and (legacy_fallback := FALLBACK_SLOT_MODELS.get(canon)) and not has_selection_policy():
+            fb = legacy_fallback
+        unavailable_warning = native_blocked_reason
+        if unified_cursor_mid and (cli_entry is None or not (cli_entry.ok or cli_models)):
             fb = CURSOR_MID_UNIFIED_MODEL
-        if rule.cli == "grok" and is_disallowed_grok_model(fb):
+        elif (unified_cursor_mid or (rule.cli == "cursor-agent" and fb.lower() == CURSOR_MID_UNIFIED_MODEL)) and (
+            cli_entry is not None and (cli_entry.ok or cli_models) and not _catalog_contains_model(cli_entry, fb)
+        ):
+            unavailable_warning = f"No catalog model matches '{canon}' on Cursor"
+            fb = ""
+        if rule.cli == "grok" and self._grok_model_disallowed(fb, _find_catalog_model(cli_models, fb)):
             fb = GROK_CLI_FALLBACK_MODEL
-        fam = detect_model_family(fb) if fb else rule.family
-        if fam == "unknown":
-            fam = rule.family
+        lineage = rule.lineage.strip().lower()
+        if fb and lineage and policy in ("track_family", "canary") and not _matches_lineage(
+            parse_model_attributes(rule.cli, fb), lineage,
+        ):
+            unavailable_warning = f"Fallback model '{fb}' does not match the lineage of '{canon}'"
+            fb = ""
+        if fb and _subfamily_is_locked(rule):
+            allowed_subs = {s.lower() for s in rule.subfamilies}
+            if parse_model_attributes(rule.cli, fb).subfamily.lower() not in allowed_subs:
+                unavailable_warning = f"Fallback model '{fb}' does not match the subfamily of '{canon}'"
+                fb = ""
+        fb_matches = _find_catalog_models(cli_models, fb, cli=rule.cli, known_model_ids=known_ids) if fb else []
+        fb_now = time.time()
+        all_excludes = (*rule.exclude_patterns, *global_excludes)
+        if fb and fb_matches:
+            live_matches = [m for m in fb_matches if not _is_retired_model(m, fb_now)]
+            if not live_matches:
+                unavailable_warning = f"Fallback model '{fb}' for '{canon}' is retired"
+                fb = ""
+            else:
+                non_excluded = [
+                    m for m in live_matches
+                    if not any(_matches_pattern(name, pat) for name in (fb, m.model_id) for pat in all_excludes)
+                    and not (
+                        rule.cli == "claude"
+                        and (
+                            self._claude_alias_matches_patterns(fb, all_excludes)
+                            or self._claude_alias_matches_patterns(m.model_id, all_excludes)
+                        )
+                    )
+                ]
+                if not non_excluded:
+                    unavailable_warning = f"Fallback model '{fb}' for '{canon}' is excluded by slot policy"
+                    fb = ""
+                else:
+                    allowed = [
+                        m for m in non_excluded
+                        if _provider_allowed(rule, m.model_id, self.model_effective_provider(rule.cli, m.model_id, m.provider))
+                        and provider_allowed(fb)
+                        and not self.disabled_model_reason(rule.cli, fb)
+                        and not self.disabled_model_reason(rule.cli, m.model_id)
+                    ]
+                    if not allowed:
+                        unavailable_warning = f"Fallback model '{fb}' for '{canon}' is disallowed by slot policy"
+                        fb = ""
+                    else:
+                        fb = allowed[0].model_id
+        elif fb:
+            if not provider_allowed(fb):
+                unavailable_warning = f"Fallback model '{fb}' for '{canon}' is disallowed by provider policy"
+                fb = ""
+            elif disabled_reason := self.disabled_model_reason(rule.cli, fb):
+                unavailable_warning = f"Fallback model '{fb}' for '{canon}' was rejected: {disabled_reason}"
+                fb = ""
+            elif any(_matches_pattern(fb, pat) for pat in all_excludes) or (
+                rule.cli == "claude" and self._claude_alias_matches_patterns(fb, all_excludes)
+            ):
+                unavailable_warning = f"Fallback model '{fb}' for '{canon}' is excluded by slot policy"
+                fb = ""
+        canary_catalog_ids = (
+            (_selector_matching_ids(cli_models, canary_id, cli=rule.cli, known_model_ids=known_ids) | {canary_id})
+            if (canary_id and cli_models)
+            else ({canary_id} if canary_id else set())
+        )
+        if fb and canary_id and (
+            (fb.lower() in canary_catalog_ids)
+            if cli_models
+            else _model_id_matches_selector(fb, canary_id, cli=rule.cli)
+        ):
+            unavailable_warning = f"No stable model is available for '{canon}'"
+            fb = ""
+
+        if (
+            cli_entry is not None
+            and (cli_entry.ok or cli_entry.snapshot_unconfirmed)
+            and cli_entry.models
+            and (not fb or not _catalog_contains_model(cli_entry, fb, cli=rule.cli))
+        ):
+            same_family_rule = replace(rule, include_patterns=tuple(
+                pattern for pattern in rule.include_patterns if not _is_literal_or_version_locked_pattern(pattern)
+            ))
+            relaxed = rank_candidates(
+                same_family_rule,
+                (
+                    model for model in eligible_cli_models
+                    if model.model_id.lower() not in canary_catalog_ids
+                ),
+                telemetry=telemetry,
+                provider_priority=cli_prio,
+                global_exclude_patterns=global_excludes,
+            )
+            if relaxed:
+                best_key, best = relaxed.pop(0)
+                fb_desc = (
+                    f"Fallback model '{fb}' is absent from {rule.cli} catalog"
+                    if fb
+                    else f"No exact catalog match for '{canon}'"
+                )
+                revive_msg = (
+                    f"{fb_desc}; fell back to active {best.family or rule.family} candidate '{best.model_id}'"
+                )
+                warn = f"{pin_warning}; {revive_msg}" if pin_warning else revive_msg
+                fam = best.family if best.family not in ("", "unknown", "any") else rule_concrete_family
+                return ResolvedSlot(
+                    slot=canon,
+                    cli=rule.cli,
+                    tier=rule.tier,
+                    model_id=best.model_id,
+                    effective_model=best.model_id,
+                    model_family=fam,
+                    quota_bucket=quota_for(best.model_id),
+                    source="catalog_fallback",
+                    score=float(best_key[7]),
+                    pinned=False,
+                    warning=warn,
+                    candidates_considered=len(relaxed) + 1,
+                    runners_up=tuple(m.model_id for _, m in relaxed[:3]),
+                )
+
+        confirmed_empty = (
+            cli_entry is not None
+            and cli_entry.ok
+            and not cli_entry.snapshot_unconfirmed
+            and not cli_entry.models
+            and not cli_entry.default_model
+        )
+        if (
+            fb
+            and (has_selection_policy() or confirmed_empty)
+            and cli_entry is not None
+            and cli_entry.ok
+            and not cli_entry.snapshot_unconfirmed
+            and not _catalog_contains_model(cli_entry, fb, cli=rule.cli)
+        ):
+            unavailable_warning = f"Fallback model '{fb}' is absent from confirmed {rule.cli} catalog"
+            fb = ""
+
+        unavailable = not fb and bool(unavailable_warning or has_selection_policy() or confirmed_empty)
+        if unavailable and not unavailable_warning:
+            unavailable_warning = f"No eligible model or fallback is available for '{canon}'"
+        fam = self.model_effective_family(rule.cli, fb, default_family=rule_concrete_family) if fb else rule_concrete_family
         return ResolvedSlot(
             slot=canon,
             cli=rule.cli,
@@ -2533,11 +4961,11 @@ class ModelStack:
             model_id=fb,
             effective_model=fb,
             model_family=fam,
-            quota_bucket=rule.quota_bucket,
-            source="fallback",
+            quota_bucket=quota_for(fb),
+            source="unavailable" if unavailable else "fallback",
             score=0.0,
             pinned=False,
-            warning=pin_warning,
+            warning="; ".join(filter(None, (pin_warning, unavailable_warning))),
             candidates_considered=0,
         )
 
@@ -2563,15 +4991,11 @@ class ModelStack:
                 slot_names = [name for name, rule in all_rules.items() if rule.tier.lower() == tier_low]
             if tier_low == "audit":
                 cat = self.catalog(refresh=False)
-                is_unified = (
-                    bool(unified_cursor)
-                    if unified_cursor is not None
-                    else bool(cat and (ce := cat.cli_entry("cursor-agent")) and ce.unified)
-                )
+                unified_cursor, cursor_readonly = self.cursor_capabilities(unified_cursor, catalog=cat)
                 slot_names = [
                     s
                     for s in slot_names
-                    if all_rules[s].readonly_capable and not (is_unified and all_rules[s].cli == "cursor-agent")
+                    if all_rules[s].readonly_capable and (all_rules[s].cli != "cursor-agent" or cursor_readonly)
                 ]
         else:
             slot_names = list(all_rules.keys())
@@ -2604,6 +5028,20 @@ def _load_config_dict(path: Path) -> dict[str, Any]:
         return {}
 
 
+def _slot_policy_sections(ms_section: Mapping[str, Any], slot: str) -> Iterable[dict[str, Any]]:
+    slots = ms_section.get("slots")
+    if not isinstance(slots, Mapping):
+        return
+    for key, override in slots.items():
+        if canonical_slot(str(key)) != slot or not isinstance(override, dict):
+            continue
+        if "policy" in override:
+            yield override
+        binding = override.get("binding")
+        if isinstance(binding, dict) and "policy" in binding:
+            yield binding
+
+
 def pin_slot(
     slot: str,
     model_id: str,
@@ -2625,6 +5063,11 @@ def pin_slot(
     if canon not in rules:
         raise ValueError(f"Unknown model slot: {slot!r}. Known slots: {', '.join(rules)}")
     rule = rules[canon]
+    if canon in stack.disabled_slots():
+        raise ValueError(f"Model slot '{canon}' is disabled in config")
+    exec_meta = stack.executors().get(rule.cli) or {}
+    if not exec_meta.get("enabled", True):
+        raise ValueError(f"Executor '{rule.cli}' for slot '{canon}' is disabled in config")
 
     if rule.cli == "cursor-agent" and is_banned_cursor_model(mid) and not force:
         raise ValueError(
@@ -2633,14 +5076,17 @@ def pin_slot(
 
     cat = stack.catalog()
     warning = ""
-    if cat is not None:
-        cli_entry = cat.cli_entry(rule.cli)
-        if cli_entry is not None and cli_entry.ok and cli_entry.models:
-            if not _catalog_contains_model(cli_entry, mid):
-                msg = f"Model '{mid}' not found in {rule.cli} catalog"
-                if not force:
-                    raise ValueError(f"{msg} (pass force=True to pin anyway)")
-                warning = f"{msg} (pinned due to force=True)"
+    cli_entry = cat.cli_entry(rule.cli) if cat is not None else None
+    match = _find_catalog_model(cli_entry.models, mid) if cli_entry is not None else None
+    if not _provider_allowed(rule, mid, match.provider if match is not None else ""):
+        raise ValueError(f"Model '{mid}' for '{canon}' is disallowed by provider policy")
+    if reason := stack.disabled_model_reason(rule.cli, mid):
+        raise ValueError(reason)
+    if cli_entry is not None and cli_entry.ok and cli_entry.models and not _catalog_contains_model(cli_entry, mid):
+        msg = f"Model '{mid}' not found in {rule.cli} catalog"
+        if not force:
+            raise ValueError(f"{msg} (pass force=True to pin anyway)")
+        warning = f"{msg} (pinned due to force=True)"
 
     ms_section = cfg.get("model_stack")
     if not isinstance(ms_section, dict):
@@ -2653,6 +5099,11 @@ def pin_slot(
 
     previous = pins.get(canon)
     pins[canon] = mid
+    for section in _slot_policy_sections(ms_section, canon):
+        policy = str(section["policy"]).strip().lower()
+        if policy != "pin":
+            section["previous_policy"] = section["policy"]
+            section["policy"] = "pin"
     _atomic_write_json(cfg_path, cfg)
     return {
         "slot": canon,
@@ -2667,27 +5118,39 @@ def pin_slot(
 def unpin_slot(slot: str, *, config_path: Path | None = None) -> dict[str, Any]:
     """Atomically remove a slot pin from `$HFLOW_HOME/config.json`."""
     canon = canonical_slot(slot)
-    raw_low = (slot or "").strip().lower()
     cfg_path = user_config_path() if config_path is None else Path(config_path)
     cfg = _load_config_dict(cfg_path)
 
     removed: str | None = None
+    policy_removed = False
     ms_section = cfg.get("model_stack")
-    if isinstance(ms_section, dict) and isinstance(ms_section.get("pins"), dict):
-        pins = ms_section["pins"]
-        if canon in pins:
-            removed = str(pins.pop(canon))
-        if raw_low != canon and raw_low in pins:
-            alt = str(pins.pop(raw_low))
-            if removed is None:
-                removed = alt
-        if removed is not None:
+    if isinstance(ms_section, dict):
+        pins = ms_section.get("pins")
+        if isinstance(pins, dict):
+            for key in list(pins):
+                if canonical_slot(key) == canon:
+                    value = str(pins.pop(key))
+                    if removed is None or key == canon:
+                        removed = value
+        for section in _slot_policy_sections(ms_section, canon):
+            if str(section["policy"]).strip().lower() != "pin":
+                continue
+            if "previous_policy" in section:
+                previous = section.pop("previous_policy")
+                if str(previous).strip().lower() != "pin":
+                    section["policy"] = previous
+                else:
+                    section.pop("policy")
+            else:
+                section.pop("policy")
+            policy_removed = True
+        if removed is not None or policy_removed:
             _atomic_write_json(cfg_path, cfg)
 
     return {
         "slot": canon,
         "removed": removed,
-        "was_pinned": removed is not None,
+        "was_pinned": removed is not None or policy_removed,
         "config_path": str(cfg_path),
     }
 
@@ -2756,13 +5219,577 @@ def diff_resolutions(
     return diffs
 
 
+def _flagship_group_key(model: DiscoveredModel) -> tuple[str, str] | None:
+    fam = (model.family or "").strip().lower()
+    if not fam or fam == "unknown":
+        return None
+    sub = (model.subfamily or "").strip().lower() if fam == "claude" else ""
+    return fam, sub
+
+
+def _is_flagship_eligible(model: DiscoveredModel, *, global_excludes: Sequence[str] = ()) -> bool:
+    if (model.visibility or "list").strip().lower() == "hide":
+        return False
+    if model.no_zdr:
+        return False
+    if any(_matches_pattern(model.model_id, pat) for pat in (*DEFAULT_EXCLUDE_PATTERNS, *global_excludes)):
+        return False
+    if _normalize_cli_name(model.cli) == "grok" and _is_disallowed_catalog_grok_model(model):
+        return False
+    return True
+
+
+def _flagship_sort_key(model: DiscoveredModel) -> tuple[Any, ...]:
+    ver = _normalize_version_tuple(model.version or extract_version(model.model_id))
+    prio_rank = (1, -model.priority) if model.priority is not None else (0, 0)
+    efforts = DEFAULT_EFFORT_PREFERENCE
+    eff_low = (model.effort or model.default_effort or "").strip().lower()
+    eff_rank = (len(efforts) - efforts.index(eff_low)) if eff_low in efforts else 0
+    return (ver, prio_rank, eff_rank, int(model.context_tokens or 0), model.model_id)
+
+
+def _is_newer_flagship(candidate: DiscoveredModel, current: DiscoveredModel) -> bool:
+    if candidate.model_id.lower() == current.model_id.lower():
+        return False
+    cand_ver = _normalize_version_tuple(candidate.version or extract_version(candidate.model_id))
+    cur_ver = _normalize_version_tuple(current.version or extract_version(current.model_id))
+    if cand_ver > cur_ver:
+        return True
+    if (
+        cand_ver == cur_ver
+        and candidate.priority is not None
+        and current.priority is not None
+        and candidate.priority < current.priority
+    ):
+        return True
+    return False
+
+
+def diff_catalog(
+    old: CatalogSnapshot | None,
+    new: CatalogSnapshot | None,
+    *,
+    cli: str | None = None,
+) -> dict[str, Any]:
+    """Compare two CatalogSnapshots and report added/removed/changed models and new flagships."""
+    target_cli = _normalize_cli_name(cli) if cli else ""
+    old_clis = old.clis if old is not None else {}
+    new_clis = new.clis if new is not None else {}
+    cli_names = list(dict.fromkeys([*old_clis.keys(), *new_clis.keys()]))
+    if target_cli:
+        cli_names = [name for name in cli_names if _normalize_cli_name(name) == target_cli]
+
+    tracked_fields = (
+        "visibility",
+        "upgrade_to",
+        "retirement_at",
+        "priority",
+        "context_tokens",
+        "max_context_tokens",
+        "default_effort",
+        "supported_efforts",
+        "modalities",
+        "family",
+    )
+
+    per_cli: dict[str, dict[str, Any]] = {}
+    all_added: list[dict[str, Any]] = []
+    all_removed: list[dict[str, Any]] = []
+    all_changed: list[dict[str, Any]] = []
+    all_new_flagships: list[dict[str, Any]] = []
+    any_change = False
+
+    for cli_name in cli_names:
+        old_entry = old_clis.get(cli_name)
+        new_entry = new_clis.get(cli_name)
+        old_models = {m.model_id: m for m in (old_entry.models if old_entry is not None else ())}
+        new_models = {m.model_id: m for m in (new_entry.models if new_entry is not None else ())}
+
+        added_ids = [mid for mid in new_models if mid not in old_models]
+        removed_ids = [mid for mid in old_models if mid not in new_models]
+        changed_rows: list[dict[str, Any]] = []
+        for mid, new_m in new_models.items():
+            old_m = old_models.get(mid)
+            if old_m is None:
+                continue
+            field_diffs: dict[str, dict[str, Any]] = {}
+            for attr in tracked_fields:
+                old_val = getattr(old_m, attr)
+                new_val = getattr(new_m, attr)
+                if old_val != new_val:
+                    field_diffs[attr] = {
+                        "old": list(old_val) if isinstance(old_val, tuple) else old_val,
+                        "new": list(new_val) if isinstance(new_val, tuple) else new_val,
+                    }
+            if field_diffs:
+                row = {"cli": cli_name, "model_id": mid, "changes": field_diffs}
+                changed_rows.append(row)
+                all_changed.append(row)
+
+        old_def = old_entry.default_model if old_entry is not None else ""
+        new_def = new_entry.default_model if new_entry is not None else ""
+        default_changed = {"old": old_def, "new": new_def} if old_def != new_def else None
+
+        # Detect newly arrived flagships per family (and Claude subfamily)
+        old_best_by_group: dict[tuple[str, str], DiscoveredModel] = {}
+        for m in old_models.values():
+            if not _is_flagship_eligible(m):
+                continue
+            gkey = _flagship_group_key(m)
+            if gkey is None:
+                continue
+            prev = old_best_by_group.get(gkey)
+            if prev is None or _flagship_sort_key(m) > _flagship_sort_key(prev):
+                old_best_by_group[gkey] = m
+
+        new_best_added_by_group: dict[tuple[str, str], DiscoveredModel] = {}
+        for mid in added_ids:
+            m = new_models[mid]
+            if not _is_flagship_eligible(m):
+                continue
+            gkey = _flagship_group_key(m)
+            if gkey is None or gkey not in old_best_by_group:
+                continue
+            if not _is_newer_flagship(m, old_best_by_group[gkey]):
+                continue
+            prev = new_best_added_by_group.get(gkey)
+            if prev is None or _flagship_sort_key(m) > _flagship_sort_key(prev):
+                new_best_added_by_group[gkey] = m
+
+        cli_flagships: list[dict[str, Any]] = []
+        for gkey, new_best in new_best_added_by_group.items():
+            old_best = old_best_by_group[gkey]
+            item = {
+                "cli": cli_name,
+                "family": gkey[0],
+                "subfamily": gkey[1],
+                "model_id": new_best.model_id,
+                "previous_best": old_best.model_id,
+                "old_version": list(_normalize_version_tuple(old_best.version or extract_version(old_best.model_id))),
+                "new_version": list(_normalize_version_tuple(new_best.version or extract_version(new_best.model_id))),
+            }
+            cli_flagships.append(item)
+            all_new_flagships.append(item)
+
+        for mid in added_ids:
+            all_added.append({"cli": cli_name, "model_id": mid, "family": new_models[mid].family})
+        for mid in removed_ids:
+            all_removed.append({"cli": cli_name, "model_id": mid, "family": old_models[mid].family})
+
+        was_unconfirmed = old_entry.snapshot_unconfirmed if old_entry is not None else False
+        is_unconfirmed = new_entry.snapshot_unconfirmed if new_entry is not None else False
+        if added_ids or removed_ids or changed_rows or default_changed is not None or was_unconfirmed != is_unconfirmed:
+            any_change = True
+
+        per_cli[cli_name] = {
+            "added": added_ids,
+            "removed": removed_ids,
+            "changed": changed_rows,
+            "default_changed": default_changed,
+            "new_flagships": cli_flagships,
+            "old_count": len(old_models),
+            "new_count": len(new_models),
+            "snapshot_unconfirmed": is_unconfirmed,
+        }
+
+    return {
+        "changed": any_change,
+        "clis": per_cli,
+        "added": all_added,
+        "removed": all_removed,
+        "changed_models": all_changed,
+        "new_flagships": all_new_flagships,
+        "summary": {
+            "added": len(all_added),
+            "removed": len(all_removed),
+            "changed": len(all_changed),
+            "new_flagships": len(all_new_flagships),
+        },
+    }
+
+
+def _is_literal_or_version_locked_pattern(pattern: str) -> bool:
+    pat = strip_ansi_and_invisibles(pattern or "").strip().lower()
+    if not pat:
+        return False
+    if "*" not in pat and "?" not in pat:
+        return True
+    stripped = pat.replace("*", "").replace("?", "").strip("-_/")
+    if not stripped:
+        return False
+    return extract_version(stripped) != (0, 0, 0)
+
+
+def detect_model_drifts(
+    stack: ModelStack | None = None,
+    *,
+    cli: str | None = None,
+    now: float | None = None,
+    retiring_window_days: int = 14,
+) -> list[dict[str, Any]]:
+    """Detect model drift signals: new_flagship, pin_lag, literal_lock, retiring, upgrade_available, hidden_default."""
+    target_stack = ModelStack() if stack is None else stack
+    target_cli = _normalize_cli_name(cli) if cli else ""
+    now_ts = time.time() if now is None else float(now)
+    window_days = float(retiring_window_days)
+
+    cat = target_stack.catalog(refresh=False)
+    cfg = target_stack._config()
+    ms_cfg = target_stack._ms_config(cfg)
+    all_rules = target_stack.rules()
+    resolved_list = target_stack.resolve_all(cli=target_cli or None, refresh=False)
+    resolved_map = {r.slot: r for r in resolved_list}
+    global_excludes = target_stack._global_exclude_patterns()
+    raw_prio = ms_cfg.get("provider_priority") if isinstance(ms_cfg.get("provider_priority"), Mapping) else {}
+    raw_pins = ms_cfg.get("pins") if isinstance(ms_cfg.get("pins"), Mapping) else {}
+    strict_pin = bool(ms_cfg.get("strict_pin", False))
+
+    drifts: list[dict[str, Any]] = []
+    seen_keys: set[tuple[str, str, str, str, str]] = set()
+
+    def _add_drift(
+        kind: str,
+        *,
+        severity: str,
+        cli_name: str,
+        slot: str = "",
+        model_id: str = "",
+        target_model: str = "",
+        message: str = "",
+        details: dict[str, Any] | None = None,
+    ) -> None:
+        norm_c = _normalize_cli_name(cli_name)
+        if target_cli and norm_c != target_cli:
+            return
+        dedupe_key = (kind, norm_c, slot, model_id.lower(), target_model.lower())
+        if dedupe_key in seen_keys:
+            return
+        seen_keys.add(dedupe_key)
+        drifts.append(
+            {
+                "kind": kind,
+                "severity": severity,
+                "cli": norm_c,
+                "slot": slot,
+                "model_id": model_id,
+                "target_model": target_model,
+                "message": message,
+                "details": dict(details or {}),
+            }
+        )
+
+    # Index active models per CLI (defaults, pins, resolved slot models)
+    active_ids_by_cli: dict[str, set[str]] = {}
+    for r in resolved_list:
+        c = _normalize_cli_name(r.cli)
+        eff = (r.effective_model or r.model_id).strip()
+        if eff:
+            active_ids_by_cli.setdefault(c, set()).add(eff.lower())
+
+    def _cli_prio(cli_name: str) -> tuple[str, ...]:
+        val = raw_prio.get(cli_name) if isinstance(raw_prio, Mapping) else None
+        if isinstance(val, (list, tuple)):
+            return tuple(str(x) for x in val if str(x).strip())
+        return ()
+
+    # 1. Catalog-level checks: hidden_default, retiring, upgrade_available, native default new_flagship
+    if cat is not None:
+        for raw_cli_name, entry in cat.clis.items():
+            cli_name = _normalize_cli_name(raw_cli_name)
+            if target_cli and cli_name != target_cli:
+                continue
+            if not entry.ok and not entry.models:
+                continue
+
+            default_id = entry.default_model
+            if not default_id:
+                for m in entry.models:
+                    if m.is_default:
+                        default_id = m.model_id
+                        break
+            if default_id:
+                active_ids_by_cli.setdefault(cli_name, set()).add(default_id.lower())
+
+            # Best visible flagship per (family, claude-subfamily) in this CLI
+            best_by_group: dict[tuple[str, str], DiscoveredModel] = {}
+            for m in entry.models:
+                if _is_retired_model(m, now_ts) or not _is_flagship_eligible(m, global_excludes=global_excludes):
+                    continue
+                gkey = _flagship_group_key(m)
+                if gkey is None:
+                    continue
+                prev = best_by_group.get(gkey)
+                if prev is None or _flagship_sort_key(m) > _flagship_sort_key(prev):
+                    best_by_group[gkey] = m
+
+            by_low = {m.model_id.lower(): m for m in entry.models}
+
+            # hidden_default
+            if default_id:
+                def_model = by_low.get(default_id.lower())
+                if def_model is not None and (def_model.visibility or "list").strip().lower() == "hide":
+                    gkey = _flagship_group_key(def_model)
+                    suggested = def_model.upgrade_to or (
+                        best_by_group[gkey].model_id if gkey in best_by_group else ""
+                    )
+                    _add_drift(
+                        "hidden_default",
+                        severity="warning",
+                        cli_name=cli_name,
+                        model_id=def_model.model_id,
+                        target_model=suggested,
+                        message=(
+                            f"{cli_name} default model '{def_model.model_id}' is marked visibility='hide'"
+                        ),
+                        details={"visibility": def_model.visibility},
+                    )
+
+                # Native default new_flagship
+                if def_model is not None:
+                    gkey = _flagship_group_key(def_model)
+                    if gkey is not None and gkey in best_by_group:
+                        best_m = best_by_group[gkey]
+                        if _is_newer_flagship(best_m, def_model):
+                            native_slot = next(
+                                (
+                                    s
+                                    for s, r_obj in all_rules.items()
+                                    if _normalize_cli_name(r_obj.cli) == cli_name and r_obj.prefer_native
+                                ),
+                                "",
+                            )
+                            _add_drift(
+                                "new_flagship",
+                                severity="info",
+                                cli_name=cli_name,
+                                slot=native_slot,
+                                model_id=def_model.model_id,
+                                target_model=best_m.model_id,
+                                message=(
+                                    f"Newer {gkey[0]} flagship '{best_m.model_id}' available on {cli_name} "
+                                    f"(current default: '{def_model.model_id}')"
+                                ),
+                                details={
+                                    "family": gkey[0],
+                                    "old_version": list(_normalize_version_tuple(def_model.version or extract_version(def_model.model_id))),
+                                    "new_version": list(_normalize_version_tuple(best_m.version or extract_version(best_m.model_id))),
+                                },
+                            )
+
+            # retiring & upgrade_available across models in entry
+            active_set = active_ids_by_cli.get(cli_name, set())
+            for m in entry.models:
+                is_active = m.model_id.lower() in active_set
+                is_hidden = (m.visibility or "list").strip().lower() == "hide"
+                if m.retirement_at:
+                    ret_ts = _parse_iso_utc(m.retirement_at)
+                    if ret_ts is not None:
+                        days_remaining = (ret_ts - now_ts) / 86400.0
+                        if days_remaining <= window_days and (not is_hidden or is_active):
+                            expired = days_remaining <= 0.0
+                            _add_drift(
+                                "retiring",
+                                severity="error" if expired else "warning",
+                                cli_name=cli_name,
+                                model_id=m.model_id,
+                                target_model=m.upgrade_to,
+                                message=(
+                                    f"{cli_name} model '{m.model_id}' "
+                                    + (
+                                        f"passed retirement date ({m.retirement_at})"
+                                        if expired
+                                        else f"retires in {days_remaining:.1f}d ({m.retirement_at})"
+                                    )
+                                ),
+                                details={
+                                    "retirement_at": m.retirement_at,
+                                    "days_remaining": round(days_remaining, 2),
+                                    "expired": expired,
+                                    "active": is_active,
+                                },
+                            )
+                if m.upgrade_to and m.upgrade_to.lower() != m.model_id.lower() and (not is_hidden or is_active):
+                    _add_drift(
+                        "upgrade_available",
+                        severity="warning" if is_active else "info",
+                        cli_name=cli_name,
+                        model_id=m.model_id,
+                        target_model=m.upgrade_to,
+                        message=(
+                            f"{cli_name} model '{m.model_id}' advertises upgrade to '{m.upgrade_to}'"
+                        ),
+                        details={"active": is_active},
+                    )
+
+    # 2. Slot-level checks: literal_lock, pin_lag, and slot-level new_flagship
+    for slot_name, rule in all_rules.items():
+        cli_name = _normalize_cli_name(rule.cli)
+        if target_cli and cli_name != target_cli:
+            continue
+        res = resolved_map.get(slot_name)
+        cur_id = (res.effective_model or res.model_id) if res is not None else ""
+
+        # literal_lock: version-locked / wildcard-free include_patterns
+        if rule.include_patterns and all(_is_literal_or_version_locked_pattern(p) for p in rule.include_patterns):
+            _add_drift(
+                "literal_lock",
+                severity="warning",
+                cli_name=cli_name,
+                slot=slot_name,
+                model_id=cur_id or rule.include_patterns[0],
+                message=(
+                    f"Slot '{slot_name}' uses literal/version-locked include_patterns "
+                    f"{list(rule.include_patterns)}"
+                ),
+                details={"reason": "include_patterns", "patterns": list(rule.include_patterns)},
+            )
+
+        # literal_lock: legacy config / env overrides
+        if res is not None and res.source in ("legacy_config", "env"):
+            _add_drift(
+                "literal_lock",
+                severity="warning",
+                cli_name=cli_name,
+                slot=slot_name,
+                model_id=res.model_id,
+                message=(
+                    f"Slot '{slot_name}' is literally locked via {res.source} to '{res.model_id}'"
+                ),
+                details={"reason": res.source},
+            )
+
+        # Pin lookup
+        pin_val = ""
+        if isinstance(raw_pins, Mapping):
+            for k, v in raw_pins.items():
+                if canonical_slot(str(k)) == slot_name and isinstance(v, str) and v.strip():
+                    pin_val = v.strip()
+                    break
+
+        if pin_val and strict_pin:
+            _add_drift(
+                "literal_lock",
+                severity="warning",
+                cli_name=cli_name,
+                slot=slot_name,
+                model_id=pin_val,
+                message=f"Slot '{slot_name}' is strictly pinned (strict_pin=true) to '{pin_val}'",
+                details={"reason": "strict_pin"},
+            )
+
+        cli_entry = cat.cli_entry(cli_name) if cat is not None else None
+        if cli_entry is None or not cli_entry.ok or not cli_entry.models:
+            continue
+
+        by_low = {m.model_id.lower(): m for m in cli_entry.models}
+        ranked = rank_candidates(
+            rule,
+            cli_entry.models,
+            provider_priority=_cli_prio(cli_name),
+            global_exclude_patterns=global_excludes,
+        )
+
+        # pin_lag
+        if pin_val:
+            pin_absent = not _catalog_contains_model(cli_entry, pin_val)
+            pin_model = by_low.get(pin_val.lower())
+            pin_ver = _normalize_version_tuple(
+                pin_model.version if pin_model is not None else extract_version(pin_val)
+            )
+            pin_has_upgrade = bool(
+                pin_model is not None
+                and pin_model.upgrade_to
+                and pin_model.upgrade_to.lower() != pin_val.lower()
+            )
+            if ranked:
+                best = ranked[0][1]
+                best_ver = _normalize_version_tuple(best.version or extract_version(best.model_id))
+                better_prio = (
+                    best_ver == pin_ver
+                    and pin_model is not None
+                    and best.priority is not None
+                    and pin_model.priority is not None
+                    and best.priority < pin_model.priority
+                )
+                if pin_val.lower() != best.model_id.lower() and (
+                    pin_absent or best_ver > pin_ver or pin_has_upgrade or better_prio
+                ):
+                    _add_drift(
+                        "pin_lag",
+                        severity="error" if pin_absent else "warning",
+                        cli_name=cli_name,
+                        slot=slot_name,
+                        model_id=pin_val,
+                        target_model=best.model_id,
+                        message=(
+                            f"Pinned model '{pin_val}' on slot '{slot_name}' "
+                            + (
+                                f"is absent from {cli_name} catalog (latest: '{best.model_id}')"
+                                if pin_absent
+                                else f"lags behind newer candidate '{best.model_id}'"
+                            )
+                        ),
+                        details={
+                            "pin_absent": pin_absent,
+                            "pin_version": list(pin_ver),
+                            "best_version": list(best_ver),
+                        },
+                    )
+            elif pin_absent:
+                _add_drift(
+                    "pin_lag",
+                    severity="error",
+                    cli_name=cli_name,
+                    slot=slot_name,
+                    model_id=pin_val,
+                    target_model="",
+                    message=f"Pinned model '{pin_val}' on slot '{slot_name}' is absent from {cli_name} catalog",
+                    details={"pin_absent": True, "pin_version": list(pin_ver)},
+                )
+
+        # Slot-level new_flagship (e.g. locked slot or pin lagging behind broader same-family flagship)
+        if cur_id and not rule.prefer_native:
+            cur_model = by_low.get(cur_id.lower()) or parse_model_attributes(cli_name, cur_id)
+            broad_rule = replace(rule, include_patterns=())
+            broad_ranked = rank_candidates(
+                broad_rule,
+                cli_entry.models,
+                provider_priority=_cli_prio(cli_name),
+                global_exclude_patterns=global_excludes,
+            )
+            if broad_ranked:
+                broad_best = broad_ranked[0][1]
+                if _is_flagship_eligible(broad_best, global_excludes=global_excludes) and _is_newer_flagship(
+                    broad_best, cur_model
+                ):
+                    _add_drift(
+                        "new_flagship",
+                        severity="info",
+                        cli_name=cli_name,
+                        slot=slot_name,
+                        model_id=cur_id,
+                        target_model=broad_best.model_id,
+                        message=(
+                            f"Newer flagship '{broad_best.model_id}' available for slot '{slot_name}' "
+                            f"(currently resolved: '{cur_id}')"
+                        ),
+                        details={
+                            "family": broad_best.family,
+                            "old_version": list(_normalize_version_tuple(cur_model.version or extract_version(cur_id))),
+                            "new_version": list(_normalize_version_tuple(broad_best.version or extract_version(broad_best.model_id))),
+                        },
+                    )
+
+    return drifts
+
+
 def diagnose_stack(
     stack: ModelStack,
     *,
     telemetry: Mapping[str, RunnerTelemetryStats] | None = None,
     refresh: bool = False,
 ) -> dict[str, Any]:
-    """Inspect CLI discovery health, slot resolutions, pin warnings, and cross-family coverage."""
+    """Inspect CLI discovery health, slot resolutions, pin warnings, drifts, and cross-family coverage."""
     cat = stack.catalog(refresh=refresh)
     baseline = {r.slot: r for r in stack.resolve_all(telemetry=None, refresh=False)}
     resolved = stack.resolve_all(telemetry=telemetry, refresh=False)
@@ -2774,6 +5801,8 @@ def diagnose_stack(
             "model_count": len(entry.models),
             "default_model": entry.default_model,
             "error": entry.error,
+            "snapshot_unconfirmed": entry.snapshot_unconfirmed,
+            "warning": entry.warning,
         }
         for name, entry in (cat.clis.items() if cat is not None else ())
     }
@@ -2797,8 +5826,11 @@ def diagnose_stack(
                     }
                 )
         target_id = r.effective_model or r.model_id
-        stat = _lookup_model_telemetry(telemetry, r.cli, target_id) if target_id else None
-        if _is_stat_degraded(stat) or (telemetry and _is_stat_degraded(telemetry.get(r.slot))):
+        stat = _lookup_model_telemetry(telemetry, r.cli, target_id, slot=r.slot)
+        if stat is None and telemetry and (legacy := telemetry.get(r.slot)) is not None:
+            if legacy.model_id == target_id and _normalize_cli_name(legacy.cli) == r.cli:
+                stat = legacy
+        if _is_stat_degraded(stat):
             degraded_slots.append(r.slot)
 
     degraded_models = sorted(
@@ -2821,6 +5853,7 @@ def diagnose_stack(
             if r.model_family != "unknown" and (not cli_status or r.cli in usable_clis)
         }
     )
+    drifts = detect_model_drifts(stack)
     return {
         "catalog_present": cat is not None,
         "catalog_updated_at": cat.updated_at if cat is not None else "",
@@ -2831,6 +5864,7 @@ def diagnose_stack(
         "pin_warnings": pin_warnings,
         "degraded_slots": degraded_slots,
         "degraded_models": degraded_models,
+        "drifts": drifts,
         "race_families": race_families,
         "audit_families": audit_families,
         "heterogeneous_race_ready": len(race_families) >= 2,
@@ -2866,9 +5900,7 @@ def format_slots_table(
     rows: list[list[str]] = []
     for s in slots:
         display_model = s.effective_model or s.model_id or "(native)"
-        stat = _lookup_model_telemetry(telemetry, s.cli, s.effective_model or s.model_id)
-        if stat is None and telemetry:
-            stat = telemetry.get(s.slot)
+        stat = _lookup_model_telemetry(telemetry, s.cli, s.effective_model or s.model_id, slot=s.slot)
         if stat is not None and stat.total > 0:
             rel_txt = f"{stat.reliability:.2f} (n={stat.total})"
             if _is_stat_degraded(stat):
@@ -2993,6 +6025,7 @@ __all__ = [
     "CLI_DEFAULT_TIMEOUTS",
     "CURSOR_BANNED_PATTERNS",
     "DEFAULT_CATALOG_TTL_SECS",
+    "DEFAULT_EFFORT_PREFERENCE",
     "DEFAULT_EXCLUDE_PATTERNS",
     "DEFAULT_RELIABILITY_PRIOR",
     "DEFAULT_SLOT_RULES",
@@ -3010,13 +6043,17 @@ __all__ = [
     "SlotRule",
     "canonical_slot",
     "catalog_path",
+    "detect_model_drifts",
     "detect_model_family",
     "diagnose_stack",
+    "diff_catalog",
     "diff_resolutions",
     "discover_all_clis",
     "discover_claude_config",
     "discover_cli",
     "discover_codex_config",
+    "discover_codex_models_cache",
+    "executor_metadata",
     "extract_version",
     "format_catalog_table",
     "format_slots_table",
@@ -3033,8 +6070,10 @@ __all__ = [
     "pin_slot",
     "rank_candidates",
     "refresh_catalog",
+    "resolve_quota_bucket",
     "save_catalog",
     "strip_ansi_and_invisibles",
+    "supported_clis",
     "unpin_slot",
     "user_config_path",
 ]

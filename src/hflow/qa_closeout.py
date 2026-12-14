@@ -10,7 +10,7 @@ import shutil
 import subprocess
 import tempfile
 import time
-from typing import Any
+from typing import Any, Mapping
 
 try:
     from . import repo_rules
@@ -18,14 +18,14 @@ try:
         VERIFY_STATUSES, VERDICT_DECISIONS, AuditVerdict, CloseoutResult, EventEmitter,
         ExecutionSpec, VerifyResult,
     )
-    from .model_stack import detect_model_family
+    from .model_stack import CatalogSnapshot, ModelStack, detect_model_family
 except ImportError:
     import repo_rules
     from contracts import (
         VERIFY_STATUSES, VERDICT_DECISIONS, AuditVerdict, CloseoutResult, EventEmitter,
         ExecutionSpec, VerifyResult,
     )
-    from model_stack import detect_model_family
+    from model_stack import CatalogSnapshot, ModelStack, detect_model_family
 
 
 HETEROGENEOUS_AUDIT_PAIRS = {
@@ -47,7 +47,7 @@ _FIX_ALTERNATIVES = {"grok": "cursor-mid", "cursor-mid": "grok",
                      "codex": "claude", "claude": "codex"}
 
 
-def runner_family(runner: str) -> str:
+def _static_runner_family(runner: str) -> str:
     raw = (runner or "").strip()
     name, _, model = raw.lower().partition(":")
     if model:
@@ -68,20 +68,173 @@ def runner_family(runner: str) -> str:
     return detected if detected != "unknown" else name
 
 
-def select_audit_runner(primary_runner: str, available: list[str] | None = None) -> str:
-    primary = primary_runner.lower()
-    family = runner_family(primary)
+def _family_stack(stack: Any, config: Mapping[str, Any] | None) -> Any:
+    if stack is not None:
+        return stack
+    if config is None:
+        return None
+    return ModelStack(config=dict(config), catalog=CatalogSnapshot())
+
+
+def _resolved_model_family(
+    runner: str,
+    *,
+    stack: Any = None,
+    config: Mapping[str, Any] | None = None,
+    ledger: Any = None,
+    host_id: str = "local",
+) -> str:
+    """Family of a bare slot after ModelStack resolution. Empty when unresolved."""
+    active = _family_stack(stack, config)
+    if active is None:
+        return ""
+    resolve = getattr(active, "resolve_slot", None)
+    if not callable(resolve):
+        return ""
+    raw = (runner or "").strip()
+    ex = None
+    runner_exec = getattr(active, "runner_executor", None)
+    if callable(runner_exec):
+        try:
+            ex = runner_exec(raw)
+        except Exception:
+            ex = None
+        if ex is not None and not str(ex[1].get("model_flag") or "").strip():
+            raw_native_fn = getattr(active, "raw_native_default", None)
+            native_fam_fn = getattr(active, "native_model_family", None)
+            if callable(raw_native_fn) and callable(native_fam_fn):
+                try:
+                    native_mid, _ = raw_native_fn(ex[0])
+                    rule_fam = (ex[2].family or "").strip().lower() if ex[2] is not None else ""
+                    default_fam = (
+                        "unknown"
+                        if rule_fam == "any"
+                        else str(ex[1].get("default_family") or "unknown")
+                    )
+                    fam = str(
+                        native_fam_fn(
+                            ex[0],
+                            native_mid,
+                            default_family=default_fam,
+                        )
+                        or ""
+                    ).strip().lower()
+                    if fam:
+                        return fam
+                except Exception:
+                    pass
+    try:
+        resolved = resolve(raw)
+    except Exception:
+        return ""
+    if ledger is not None and ":" not in raw and ex is not None and ex[2] is not None:
+        try:
+            from . import model_stack, v1_driver
+            eff_canary = model_stack.effective_canary_rule(active, ex[2], resolved=resolved)
+            if eff_canary is not None:
+                resolved, _ = v1_driver.resolve_canary_backoff_fallback(
+                    active, ex[2].slot, ex[0], eff_canary, resolved, ledger, host_id=host_id or "local",
+                )
+        except Exception:
+            pass
+    family = str(getattr(resolved, "model_family", "") or "").strip().lower()
+    if not family:
+        return ""
+    if family in ("unknown", "any"):
+        # Preserve explicit "unknown" from live Claude proxy aliases or `family="any"` slots instead of static CLI fallback.
+        if (
+            str(getattr(resolved, "cli", "") or "").strip().lower() == "claude"
+            or (ex is not None and ex[2] is not None and (ex[2].family or "").strip().lower() == "any")
+        ):
+            return "unknown"
+        return ""
+    return family
+
+
+class _ExplicitAliasStack:
+    """Resolve explicit ``cli:model`` ids against the live stack.
+
+    Bare slots still raise so callers keep the static family table unless they
+    passed their own ``ModelStack``.
+    """
+
+    def __init__(self) -> None:
+        self._stack: ModelStack | None = None
+
+    def resolve_slot(self, runner: str, **_kwargs: Any):
+        raw = (runner or "").strip()
+        if ":" not in raw:
+            raise KeyError(raw)
+        if self._stack is None:
+            self._stack = ModelStack()
+        return self._stack.resolve_slot(raw, refresh=False)
+
+
+def _audit_resolution_stack(stack: Any, config: Mapping[str, Any] | None) -> Any:
+    active = _family_stack(stack, config)
+    if active is not None:
+        return active
+    return _ExplicitAliasStack()
+
+
+def runner_family(
+    runner: str,
+    *,
+    stack: Any = None,
+    config: Mapping[str, Any] | None = None,
+    ledger: Any = None,
+    host_id: str = "local",
+) -> str:
+    """Return the model family for a runner.
+
+    Bare slots use ``stack`` or ``config`` via ``ModelStack.resolve_slot`` when
+    one is supplied, and otherwise keep the historical static table. An explicit
+    ``cli:model`` id such as ``claude:sonnet`` uses the same resolver so a catalog
+    proxy binding (openai, glm, ...) wins over the static leaf name.
+    """
+    raw = (runner or "").strip()
+    _name, sep, model = raw.partition(":")
+    if sep and model.strip():
+        active = _family_stack(stack, config)
+        if active is None:
+            active = ModelStack()
+        resolved = _resolved_model_family(raw, stack=active, ledger=ledger, host_id=host_id)
+        if resolved:
+            return resolved
+        return _static_runner_family(raw)
+    resolved = _resolved_model_family(raw, stack=stack, config=config, ledger=ledger, host_id=host_id)
+    if resolved:
+        return resolved
+    return _static_runner_family(raw)
+
+
+def select_audit_runner(
+    primary_runner: str,
+    available: list[str] | None = None,
+    *,
+    stack: Any = None,
+    config: Mapping[str, Any] | None = None,
+) -> str:
+    primary = primary_runner.strip().lower()
+    active = _family_stack(stack, config)
+
+    def family_of(candidate: str) -> str:
+        return runner_family(candidate, stack=active)
+
+    family = family_of(primary_runner)
     preferred = HETEROGENEOUS_AUDIT_PAIRS.get(primary)
     if preferred is None:
         preferred = {"openai": "claude", "claude": "codex", "gemini": "codex",
                      "glm": "grok", "grok": "agy"}.get(family, "codex")
-    pool = available if available is not None else [preferred, *HETEROGENEOUS_AUDIT_PAIRS]
-    if preferred in pool and runner_family(preferred) != family:
+    pool = list(available) if available is not None else [preferred, *HETEROGENEOUS_AUDIT_PAIRS]
+    if preferred in pool and preferred != primary and family_of(preferred) != family:
         return preferred
-    return next(
-        (runner for runner in pool if runner_family(runner) != family),
-        next((runner for runner in pool if runner.lower() != primary), primary_runner),
-    )
+    for candidate in pool:
+        if candidate.strip().lower() != primary and family_of(candidate) != family:
+            return candidate
+    # Every candidate shares the primary family. Returning another slot would
+    # claim a heterogeneous audit that never happened.
+    return primary_runner
 
 
 _ANSI = re.compile(r"\x1b\[[0-?]*[ -/]*[@-~]")
@@ -223,6 +376,7 @@ def run_qa_loop(
     run_verify_fn, run_audit_fn, run_fix_fn, escalate_fn=None,
     emitter: EventEmitter | None = None, now_fn=time.monotonic, cost_fn=None,
     require_verify: bool = False, ledger: Any = None,
+    stack: Any = None, config: Mapping[str, Any] | None = None,
 ) -> dict:
     """Gate and repair a workspace.
 
@@ -233,6 +387,7 @@ def run_qa_loop(
     are counted as incremental charges. Budgets are checked around callbacks.
     """
     emitter = emitter if emitter is not None else EventEmitter()
+    audit_stack = _audit_resolution_stack(stack, config)
     policy = spec.qa_policy
     tier = _qa_risk(spec)
     has_verify_command = bool(spec.verify_command.strip())
@@ -315,10 +470,17 @@ def run_qa_loop(
 
         if verification_ok and not skip_audit:
             available = getattr(run_audit_fn, "available_runners", None)
-            auditor = select_audit_runner(primary_runner, available)
+            auditor = select_audit_runner(primary_runner, available, stack=audit_stack)
             depth = "strict" if tier in ("high", "critical") else "lightweight"
-            audited = run_audit_fn(work_dir, auditor, depth=depth)
-            verdict = _audit_verdict(audited, auditor, verify_passed, tail)
+            if available is not None and auditor == primary_runner:
+                audited = None
+                verdict = AuditVerdict(
+                    False, verify_passed, "", "QA requires an available auditor from a different model family",
+                    verify_output_tail=tail, skipped_audit=True, decision="inconclusive",
+                )
+            else:
+                audited = run_audit_fn(work_dir, auditor, depth=depth)
+                verdict = _audit_verdict(audited, auditor, verify_passed, tail)
             if not verdict.passed and not verdict.defects:
                 verdict.defects = [verdict.summary]
             emitter.emit("audit_result", round=round_idx, depth=depth, **verdict.to_dict())
