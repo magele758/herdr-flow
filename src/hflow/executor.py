@@ -272,24 +272,27 @@ class HerdrFleetWorkerExecutor:
         collided_str_open_line: int | None = None
         wrapped_str_closes_since_reset = 0
         first_popped_error_child_line: int | None = None
+        first_popped_error_child_depth = -1
         num_re = cls._JSON_NUMBER_RE
         num_span_re = cls._JSON_NUM_SPAN_RE
 
         def _record_popped_child(frame: list[Any], col: int) -> None:
-            nonlocal first_popped_error_child_line
+            nonlocal first_popped_error_child_line, first_popped_error_child_depth
             ol = frame[4]
             if ol > start and (not stack or stack[-1][4] != ol):
-                fval = frame[1]
-                has_err = False
-                if isinstance(fval, dict):
-                    has_err = cls._is_errorish_json_event(fval)
-                elif isinstance(fval, list):
-                    has_err = any(
-                        isinstance(el, dict) and cls._is_errorish_json_event(el)
-                        for el in fval
-                    )
-                if has_err and (first_popped_error_child_line is None or ol < first_popped_error_child_line):
-                    first_popped_error_child_line = ol
+                if col >= last_non_ws_col:
+                    fval = frame[1]
+                    has_err = False
+                    if isinstance(fval, dict):
+                        has_err = cls._is_errorish_json_event(fval)
+                    elif isinstance(fval, list):
+                        has_err = any(
+                            isinstance(el, dict) and cls._is_errorish_json_event(el)
+                            for el in fval
+                        )
+                    if has_err and (first_popped_error_child_line is None or ol < first_popped_error_child_line):
+                        first_popped_error_child_line = ol
+                        first_popped_error_child_depth = len(stack)
                 if unclosable_out is not None and col < last_non_ws_col:
                     unclosable_out.add(ol)
 
@@ -510,6 +513,15 @@ class HerdrFleetWorkerExecutor:
                             if ch == ",":
                                 pos += 1
                                 top[2] = 1
+                                if (
+                                    first_popped_error_child_line is not None
+                                    and len(stack) <= first_popped_error_child_depth
+                                ):
+                                    # Parent object continued to its next key: the earlier popped child
+                                    # was an embedded property value of this outer object, not a
+                                    # standalone trailing error event.
+                                    first_popped_error_child_line = None
+                                    first_popped_error_child_depth = -1
                                 continue
                             if ch == "}":
                                 col = pos

@@ -3865,16 +3865,23 @@ def run_l2_probes(
             except Exception:
                 pass
 
+    used_configured_bin: dict[str, bool] = {}
+
     def _find_cli_binary(binary: str) -> str | None:
         cfg_bin = configured_bins.get(binary)
         if cfg_bin:
             found_cfg = _find_binary(cfg_bin, which_fn, is_custom_which=is_custom_which)
             if found_cfg:
+                used_configured_bin[binary] = True
                 return found_cfg
             if not is_custom_which:
                 p = Path(cfg_bin).expanduser()
                 if p.is_file() and os.access(p, os.X_OK):
+                    used_configured_bin[binary] = True
                     return str(p)
+            used_configured_bin[binary] = False
+            return _find_binary(binary, which_fn, is_custom_which=is_custom_which)
+        used_configured_bin[binary] = True
         return _find_binary(binary, which_fn, is_custom_which=is_custom_which)
 
     with concurrent.futures.ThreadPoolExecutor(max_workers=8) as pool:
@@ -3959,8 +3966,15 @@ def run_l2_probes(
                 )
             elif chk.status == "PASS":
                 cfg_bin_val = configured_bins.get(binary, "")
-                for bin_key in dict.fromkeys(b for b in (binary, cfg_bin_val) if b):
-                    ledger.resolve_incidents_for_binary(bin_key, ("cli_flag_drift", "cli_flag_deprecation"))
+                if cfg_bin_val:
+                    # Only auto-resolve when L2 actually probed the configured wrapper binary,
+                    # never when it fell back to a different binary on PATH.
+                    if used_configured_bin.get(binary, False):
+                        probed_path = str(meta.get("path") or "").strip()
+                        for bin_key in dict.fromkeys(b for b in (binary, cfg_bin_val, probed_path) if b):
+                            ledger.resolve_incidents_for_binary(bin_key, ("cli_flag_drift", "cli_flag_deprecation"))
+                else:
+                    ledger.resolve_incidents_for_binary(binary, ("cli_flag_drift", "cli_flag_deprecation"))
 
     if not installed_names:
         results.append(

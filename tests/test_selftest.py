@@ -9053,6 +9053,97 @@ class HerdrAppModProbeTests(unittest.TestCase):
                 wrap_ledger.resolve_incidents_for_binary("codex", ("cli_flag_drift", "cli_flag_deprecation"))
                 self.assertEqual(wrap_ledger.list_incidents(status="open"), [])
 
+            # (x) vrd-f90f46b0228e regressions (both P1s):
+            # 1) Embedded `metadata` containing `{"error":"previous command exited 1"}` (with comma
+            #    on same line OR next line) before closed multi-line `aggregated_output` + EOF
+            #    mid-literal/number must NOT rewind and expose inner `insufficient_quota`.
+            for meta_sep in (",", "\n,"):
+                for eof_tail in ('"exit_code":n', '"exit_code":-', '"exit_code":12.'):
+                    err_meta_eof = (
+                        '{"type":"item.completed","item":{"id":"1","type":"command_execution","metadata":\n'
+                        '{"error":"previous command exited 1"}' + meta_sep + '\n'
+                        '"aggregated_output":"line1\n'
+                        'insufficient_quota\n'
+                        'line2",' + eof_tail
+                    )
+                    self.assertIsNone(
+                        HerdrFleetWorkerExecutor._detect_audit_quota(err_meta_eof, ""),
+                        msg=f"err-meta:{meta_sep!r}:{eof_tail}",
+                    )
+                    self.assertIsNone(
+                        HerdrFleetWorkerExecutor.detect_headless_success_quota("", err_meta_eof),
+                        msg=f"err-meta:{meta_sep!r}:{eof_tail}",
+                    )
+
+            # 2) Real `run_l2_probes` auto-resolution with configured wrapper `/opt/custom/my-codex`:
+            #    - When `/opt/custom/my-codex` is missing and L2 only probes PATH `/usr/local/bin/codex`,
+            #      PASS must NOT resolve open incidents under `/opt/custom/my-codex` (or `codex`).
+            #    - When `/opt/custom/my-codex` IS found and probed by L2, PASS resolves both.
+            l2_wrap_ledger = _IncLedger(wrap_hf / "inc-l2-wrap.db", wrap_hf / "l2-runs")
+            sf_mod.record_incident(
+                l2_wrap_ledger,
+                text="flag drift on wrapper",
+                runner_id="codex",
+                binary="/opt/custom/my-codex",
+                source="l2_probe",
+                failure_domain="cli_compat",
+            )
+            sf_mod.record_incident(
+                l2_wrap_ledger,
+                text="deprecated flag on wrapper",
+                runner_id="codex",
+                binary="/opt/custom/my-codex",
+                source="l2_probe",
+                failure_domain="cli_flag_deprecation",
+            )
+
+            def _l2_fake_run(cmd, **kw):
+                argv0 = str(cmd[0]) if cmd else ""
+                if argv0.endswith("git"):
+                    return subprocess.CompletedProcess(cmd, 0, "git version 2.45.0\n", "")
+                if argv0.endswith("codex"):
+                    return subprocess.CompletedProcess(
+                        cmd, 0,
+                        (
+                            "codex 1.0.0\n"
+                            "Usage: codex exec --no-daemon --dangerously-bypass-approvals-and-sandbox "
+                            "--dangerously-bypass-hook-trust --ask-for-approval never --add-dir DIR "
+                            "--sandbox read-only --json --model MODEL --skip-git-repo-check\n"
+                        ),
+                        "",
+                    )
+                return subprocess.CompletedProcess(cmd, 0, "ok 1.0.0\n", "")
+
+            with (
+                mock.patch.object(Path, "home", return_value=probe_fake_home),
+                mock.patch.dict(os.environ, {"HFLOW_HOME": str(wrap_hf)}, clear=False),
+            ):
+                # Fallback only: `/opt/custom/my-codex` missing, only PATH `/usr/local/bin/codex` found.
+                fb_checks = sf_mod.run_l2_probes(
+                    ledger=l2_wrap_ledger,
+                    record_incidents=True,
+                    which=lambda name: "/usr/local/bin/codex" if name == "codex" else ("/usr/bin/git" if name == "git" else None),
+                    run_cmd=_l2_fake_run,
+                    sandbox_mode="host",
+                )
+                fb_codex = next(c for c in fb_checks if c.id == "l2.cli.codex")
+                self.assertEqual(fb_codex.status, "PASS", fb_codex)
+                still_open = [i for i in l2_wrap_ledger.list_incidents(status="open") if i.get("binary") == "/opt/custom/my-codex"]
+                self.assertEqual(len(still_open), 2, still_open)
+
+                # Now configured wrapper IS available and probed -> both resolve cleanly.
+                wr_checks = sf_mod.run_l2_probes(
+                    ledger=l2_wrap_ledger,
+                    record_incidents=True,
+                    which=lambda name: "/opt/custom/my-codex" if name == "/opt/custom/my-codex" else ("/usr/bin/git" if name == "git" else None),
+                    run_cmd=_l2_fake_run,
+                    sandbox_mode="host",
+                )
+                wr_codex = next(c for c in wr_checks if c.id == "l2.cli.codex")
+                self.assertEqual(wr_codex.status, "PASS", wr_codex)
+                after_wrapper_open = [i for i in l2_wrap_ledger.list_incidents(status="open") if i.get("binary") == "/opt/custom/my-codex"]
+                self.assertEqual(after_wrapper_open, [], after_wrapper_open)
+
 
 if __name__ == "__main__":
     unittest.main()
