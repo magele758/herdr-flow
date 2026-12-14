@@ -1,6 +1,7 @@
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing
 from dataclasses import replace
+from datetime import datetime, timedelta, timezone
 import errno
 import json
 import os
@@ -20,6 +21,7 @@ from hflow.contracts import (
     AuditVerdict,
     BoardTask,
     Briefing,
+    DeliveryResult,
     ExecutionSpec,
     NextCheckpoint,
     QuotaBucket,
@@ -667,6 +669,293 @@ ledger.reserve_quota('shared-bucket', worker, max_concurrent=2)
         self.assertFalse(self.ledger.is_event_acked(other_run, "mention", "alice"))
         with self.assertRaises(LedgerError):
             self.ledger.ack_event(self.run_id, "missing", "alice")
+
+
+class LedgerDeliveryLifecycleTests(unittest.TestCase):
+    def setUp(self):
+        directory = TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        self.root = Path(directory.name)
+        self.db_path = self.root / "db" / "ledger.sqlite3"
+        self.runs_root = self.root / "hflow" / "runs"
+        self.ledger = Ledger(self.db_path, self.runs_root)
+        self.now = datetime(2026, 12, 14, 12, 0, 0, tzinfo=timezone.utc)
+
+    def _iso(self, dt):
+        return dt.astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+    def _put(self, delivery_id, *, status="pending", run_id="run-1", updated_at=None,
+             created_at=None, summary="", ok=False, extra=None):
+        stamp = updated_at or self._iso(self.now)
+        record = DeliveryResult(
+            delivery_id=delivery_id,
+            run_id=run_id,
+            repo_path="/repo",
+            subject_sha="abc",
+            status=status,
+            ok=ok,
+            summary=summary,
+            created_at=created_at or stamp,
+            updated_at=stamp,
+        )
+        saved = self.ledger.upsert_delivery(record)
+        if extra:
+            saved.update(extra)
+            saved["updated_at"] = stamp
+            saved["created_at"] = created_at or stamp
+            saved["status"] = status
+            self.ledger.upsert_delivery(saved)
+        self._force_row(delivery_id, status=status, updated_at=stamp, created_at=created_at or stamp,
+                        json_status=status)
+        return self.ledger.get_delivery(delivery_id)
+
+    def _force_row(self, delivery_id, *, status=None, updated_at=None, created_at=None,
+                   json_status=None, raw_data=None, sql_updated_at=None):
+        with closing(sqlite3.connect(self.db_path)) as db, db:
+            row = db.execute(
+                "SELECT status, data, created_at, updated_at FROM deliveries WHERE delivery_id = ?",
+                (delivery_id,),
+            ).fetchone()
+            self.assertIsNotNone(row)
+            data = json.loads(row[1]) if raw_data is None else None
+            if raw_data is not None:
+                encoded = raw_data
+            else:
+                if json_status is not None:
+                    data["status"] = json_status
+                if updated_at is not None:
+                    data["updated_at"] = updated_at
+                if created_at is not None:
+                    data["created_at"] = created_at
+                encoded = json.dumps(data, ensure_ascii=False, sort_keys=True)
+            db.execute(
+                """UPDATE deliveries SET status = coalesce(?, status), data = ?,
+                          created_at = coalesce(?, created_at), updated_at = coalesce(?, updated_at)
+                   WHERE delivery_id = ?""",
+                (status, encoded, created_at, sql_updated_at or updated_at, delivery_id),
+            )
+
+    def _sql_row(self, delivery_id):
+        with closing(sqlite3.connect(self.db_path)) as db:
+            db.row_factory = sqlite3.Row
+            row = db.execute(
+                "SELECT delivery_id, status, data, created_at, updated_at FROM deliveries WHERE delivery_id = ?",
+                (delivery_id,),
+            ).fetchone()
+        self.assertIsNotNone(row)
+        payload = json.loads(row["data"])
+        return row, payload
+
+    def _assert_sql_json(self, delivery_id, status, *, ok=None):
+        row, payload = self._sql_row(delivery_id)
+        self.assertEqual(row["status"], status)
+        self.assertEqual(payload["status"], status)
+        self.assertEqual(row["updated_at"], payload["updated_at"])
+        if ok is not None:
+            self.assertEqual(payload["ok"], ok)
+        loaded = self.ledger.get_delivery(delivery_id)
+        self.assertEqual(loaded["status"], status)
+        return payload
+
+    def test_list_deliveries_backwards_compatible_order_and_limit(self):
+        first = self._put("dlv-a", status="pending", updated_at="2026-12-14T10:00:00Z")
+        second = self._put("dlv-b", status="judging", updated_at="2026-12-14T11:00:00Z")
+        third = self._put("dlv-c", status="delivered", updated_at="2026-12-14T11:00:00Z", ok=True)
+        other = self._put("dlv-d", status="failed", run_id="run-2", updated_at="2026-12-14T12:00:00Z")
+        listed = self.ledger.list_deliveries()
+        self.assertEqual([item["delivery_id"] for item in listed], ["dlv-d", "dlv-c", "dlv-b", "dlv-a"])
+        self.assertEqual(self.ledger.list_deliveries(run_id="run-1"), [third, second, first])
+        self.assertEqual(self.ledger.list_deliveries(run_id="run-2"), [other])
+        self.assertEqual(self.ledger.list_deliveries(limit=1), [other])
+        self.assertEqual(self.ledger.list_deliveries(run_id="missing"), [])
+        self.assertEqual(self.ledger.list_deliveries(status="", statuses=None), listed)
+
+    def test_list_deliveries_case_insensitive_csv_and_statuses(self):
+        pending = self._put("dlv-p", status="pending", updated_at="2026-12-14T09:00:00Z")
+        judging = self._put("dlv-j", status="Judging", updated_at="2026-12-14T10:00:00Z")
+        self._force_row("dlv-j", status="Judging", json_status="Judging")
+        failed = self._put("dlv-f", status="FAILED", updated_at="2026-12-14T11:00:00Z")
+        self._force_row("dlv-f", status="FAILED", json_status="FAILED")
+        delivered = self._put("dlv-ok", status="delivered", updated_at="2026-12-14T12:00:00Z", ok=True)
+
+        csv_listed = self.ledger.list_deliveries(status="  JUDGING, failed , judging ")
+        self.assertEqual([item["delivery_id"] for item in csv_listed], ["dlv-f", "dlv-j"])
+        seq_listed = self.ledger.list_deliveries(statuses=["Pending", "DELIVERED", "pending"])
+        self.assertEqual([item["delivery_id"] for item in seq_listed], ["dlv-ok", "dlv-p"])
+        tuple_listed = self.ledger.list_deliveries(statuses=("failed", "Judging"))
+        self.assertEqual([item["delivery_id"] for item in tuple_listed], ["dlv-f", "dlv-j"])
+        set_listed = self.ledger.list_deliveries(statuses={"FAILED"})
+        self.assertEqual([item["delivery_id"] for item in set_listed], ["dlv-f"])
+        union = self.ledger.list_deliveries(status="pending", statuses=["FAILED", "pending"])
+        self.assertEqual([item["delivery_id"] for item in union], ["dlv-f", "dlv-p"])
+        self.assertEqual(self.ledger.list_deliveries(status="cancelled"), [])
+        self.assertEqual(self.ledger.list_deliveries(run_id="run-1", status="judging"), [judging])
+        self.assertEqual({pending["delivery_id"], judging["delivery_id"], failed["delivery_id"],
+                          delivered["delivery_id"]},
+                         {item["delivery_id"] for item in self.ledger.list_deliveries()})
+
+    def test_reap_stale_deliveries_fails_stale_judging_atomically(self):
+        stale = self._put("dlv-stale", status="judging", updated_at="2026-12-14T10:00:00Z",
+                          summary="waiting")
+        fresh = self._put("dlv-fresh", status="judging", updated_at="2026-12-14T11:50:00Z")
+        delivered = self._put("dlv-ok", status="delivered", updated_at="2026-12-14T09:00:00Z", ok=True)
+        pending = self._put("dlv-p", status="pending", updated_at="2026-12-14T09:00:00Z")
+
+        reaped = self.ledger.reap_stale_deliveries(max_judging_age_secs=900, now=self.now)
+        self.assertEqual([item["delivery_id"] for item in reaped], ["dlv-stale"])
+        payload = self._assert_sql_json("dlv-stale", "failed", ok=False)
+        self.assertIn("auto-reaped", payload["summary"])
+        self.assertTrue(payload["step_logs"])
+        self.assertEqual(payload["step_logs"][-1]["step"], "reap_stale_judging")
+        self.assertEqual(payload["step_logs"][-1]["previous_status"], "judging")
+        self.assertGreaterEqual(payload["step_logs"][-1]["stale_age_secs"], 900)
+        self._assert_sql_json("dlv-fresh", "judging")
+        self._assert_sql_json("dlv-ok", "delivered", ok=True)
+        self._assert_sql_json("dlv-p", "pending")
+        self.assertEqual(self.ledger.get_delivery("dlv-fresh")["updated_at"], fresh["updated_at"])
+        self.assertEqual(self.ledger.get_delivery("dlv-ok")["status"], delivered["status"])
+        self.assertEqual(self.ledger.get_delivery("dlv-p")["status"], pending["status"])
+        self.assertEqual(stale["status"], "judging")
+
+    def test_reap_stale_deliveries_matches_sql_or_json_judging_and_bad_timestamps(self):
+        self._put("dlv-json", status="pending", updated_at="2026-12-14T10:00:00Z")
+        self._force_row("dlv-json", status="pending", json_status="judging",
+                        updated_at="2026-12-14T10:00:00Z")
+        self._put("dlv-sql", status="judging", updated_at="2026-12-14T10:00:00Z")
+        self._force_row("dlv-sql", status="judging", json_status="pending",
+                        updated_at="2026-12-14T10:00:00Z")
+        self._put("dlv-protect", status="judging", updated_at="2026-12-14T10:00:00Z")
+        self._force_row("dlv-protect", status="judging", json_status="delivered",
+                        updated_at="2026-12-14T10:00:00Z")
+        self._put("dlv-bad", status="judging", updated_at="not-a-timestamp")
+        self._force_row("dlv-bad", status="judging", json_status="judging",
+                        updated_at="not-a-timestamp", sql_updated_at="also-bad")
+        self._put("dlv-empty-ts", status="judging", updated_at="")
+        self._force_row("dlv-empty-ts", status="judging", json_status="judging",
+                        updated_at="", sql_updated_at="")
+
+        reaped_ids = {item["delivery_id"] for item in self.ledger.reap_stale_deliveries(
+            max_judging_age_secs=900, now=self.now,
+        )}
+        self.assertEqual(reaped_ids, {"dlv-json", "dlv-sql", "dlv-bad", "dlv-empty-ts"})
+        for delivery_id in reaped_ids:
+            self._assert_sql_json(delivery_id, "failed", ok=False)
+        self.assertNotIn("dlv-protect", reaped_ids)
+        row, payload = self._sql_row("dlv-protect")
+        self.assertEqual(row["status"], "judging")
+        self.assertEqual(payload["status"], "delivered")
+        self.assertEqual(self.ledger.get_delivery("dlv-protect")["status"], "delivered")
+
+    def test_dismiss_delivery_cancels_atomically_and_rejects_delivered(self):
+        pending = self._put("dlv-p", status="pending", summary="needs review")
+        delivered = self._put("dlv-ok", status="delivered", ok=True, summary="shipped")
+        self.assertIsNone(self.ledger.dismiss_delivery("missing", reason="gone", now=self.now))
+
+        dismissed = self.ledger.dismiss_delivery("dlv-p", reason="operator cancel", now=self.now)
+        self.assertEqual(dismissed["status"], "cancelled")
+        payload = self._assert_sql_json("dlv-p", "cancelled", ok=False)
+        self.assertIn("operator cancel", payload["summary"])
+        self.assertEqual(payload["step_logs"][-1]["step"], "dismissed")
+        self.assertEqual(payload["step_logs"][-1]["previous_status"], "pending")
+        self.assertEqual(payload["step_logs"][-1]["reason"], "operator cancel")
+        self.assertEqual(pending["status"], "pending")
+
+        with self.assertRaises(ValueError):
+            self.ledger.dismiss_delivery("dlv-ok", reason="nope", now=self.now)
+        self._assert_sql_json("dlv-ok", "delivered", ok=True)
+        self.assertEqual(self.ledger.get_delivery("dlv-ok")["summary"], delivered["summary"])
+
+        self._put("dlv-sql-ok", status="pending")
+        self._force_row("dlv-sql-ok", status="delivered", json_status="pending")
+        with self.assertRaises(ValueError):
+            self.ledger.dismiss_delivery("dlv-sql-ok", now=self.now)
+        row, payload = self._sql_row("dlv-sql-ok")
+        self.assertEqual(row["status"], "delivered")
+        self.assertEqual(payload["status"], "pending")
+
+        self._put("dlv-json-ok", status="pending")
+        self._force_row("dlv-json-ok", status="pending", json_status="delivered")
+        with self.assertRaises(ValueError):
+            self.ledger.dismiss_delivery("dlv-json-ok", now=self.now)
+        row, payload = self._sql_row("dlv-json-ok")
+        self.assertEqual(row["status"], "pending")
+        self.assertEqual(payload["status"], "delivered")
+
+    def test_dismiss_delivery_is_safe_when_called_twice_on_cancelled(self):
+        self._put("dlv-c", status="needs_human", summary="ask")
+        first = self.ledger.dismiss_delivery("dlv-c", reason="first", now=self.now)
+        second = self.ledger.dismiss_delivery(
+            "dlv-c", reason="second", now=self.now + timedelta(minutes=5),
+        )
+        self.assertEqual(first["status"], "cancelled")
+        self.assertEqual(second["status"], "cancelled")
+        payload = self._assert_sql_json("dlv-c", "cancelled", ok=False)
+        self.assertEqual(payload["status"], "cancelled")
+        self.assertTrue(all(entry.get("step") == "dismissed" for entry in payload["step_logs"]))
+
+    def test_dismiss_stale_deliveries_filters_age_skips_delivered_and_supports_dry_run(self):
+        old_human = self._put("dlv-old", status="needs_human", updated_at="2026-12-14T08:00:00Z")
+        recent = self._put("dlv-new", status="needs_human", updated_at="2026-12-14T11:30:00Z")
+        judging = self._put("dlv-j", status="judging", updated_at="2026-12-14T07:00:00Z")
+        delivered = self._put("dlv-ok", status="delivered", updated_at="2026-12-14T06:00:00Z", ok=True)
+        pending = self._put("dlv-p", status="pending", updated_at="2026-12-14T08:30:00Z")
+
+        planned = self.ledger.dismiss_stale_deliveries(
+            statuses=("needs_human", "judging", "pending", "needs_fix", "delivered", "DELIVERED"),
+            older_than_secs=3600,
+            reason="cleanup",
+            now=self.now,
+            dry_run=True,
+        )
+        self.assertEqual({item["delivery_id"] for item in planned}, {"dlv-old", "dlv-j", "dlv-p"})
+        self._assert_sql_json("dlv-old", "needs_human")
+        self._assert_sql_json("dlv-j", "judging")
+        self._assert_sql_json("dlv-p", "pending")
+        self._assert_sql_json("dlv-new", "needs_human")
+        self._assert_sql_json("dlv-ok", "delivered", ok=True)
+
+        dismissed = self.ledger.dismiss_stale_deliveries(
+            statuses=["Needs_Human", "JUDGING", "pending", "delivered"],
+            older_than_secs=3600,
+            reason="cleanup",
+            now=self.now,
+        )
+        self.assertEqual({item["delivery_id"] for item in dismissed}, {"dlv-old", "dlv-j", "dlv-p"})
+        for delivery_id in ("dlv-old", "dlv-j", "dlv-p"):
+            payload = self._assert_sql_json(delivery_id, "cancelled", ok=False)
+            self.assertIn("cleanup", payload["summary"])
+        self._assert_sql_json("dlv-new", "needs_human")
+        self._assert_sql_json("dlv-ok", "delivered", ok=True)
+        self.assertEqual(old_human["status"], "needs_human")
+        self.assertEqual(recent["status"], "needs_human")
+        self.assertEqual(judging["status"], "judging")
+        self.assertEqual(delivered["status"], "delivered")
+        self.assertEqual(pending["status"], "pending")
+
+        only_delivered = self.ledger.dismiss_stale_deliveries(
+            statuses=("delivered", "DELIVERED"), older_than_secs=0, now=self.now,
+        )
+        self.assertEqual(only_delivered, [])
+        self._assert_sql_json("dlv-ok", "delivered", ok=True)
+
+    def test_dismiss_stale_deliveries_age_boundary_and_unparseable_timestamps(self):
+        exact = self._put("dlv-exact", status="pending", updated_at="2026-12-14T11:00:00Z")
+        younger = self._put("dlv-young", status="pending", updated_at="2026-12-14T11:00:01Z")
+        broken = self._put("dlv-broken", status="pending", updated_at="bogus")
+        self._force_row("dlv-broken", status="pending", json_status="pending",
+                        updated_at="bogus", sql_updated_at="bogus")
+        matched = self.ledger.dismiss_stale_deliveries(
+            statuses=("pending",), older_than_secs=3600, now=self.now, dry_run=True,
+        )
+        ids = {item["delivery_id"] for item in matched}
+        self.assertIn("dlv-exact", ids)
+        self.assertNotIn("dlv-young", ids)
+        self.assertIn("dlv-broken", ids)
+        self.assertEqual(exact["updated_at"], "2026-12-14T11:00:00Z")
+        self.assertEqual(younger["updated_at"], "2026-12-14T11:00:01Z")
+        self._assert_sql_json("dlv-exact", "pending")
+        self._assert_sql_json("dlv-young", "pending")
+        self._assert_sql_json("dlv-broken", "pending")
 
 
 if __name__ == "__main__":

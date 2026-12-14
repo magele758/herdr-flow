@@ -799,7 +799,7 @@ def _edit_delivery(action: str, payload: Mapping[str, Any], cfg: dict[str, Any])
         return
     _check_fields(payload, {
         "autonomy", "default_target", "judge_slot", "dual_for_high_risk",
-        "min_confidence", "max_fix_rounds", "ci_timeout_secs",
+        "min_confidence", "max_fix_rounds", "ci_timeout_secs", "judge_timeout_secs",
         "notify_inbox", "notify_on_delivered",
     })
     if not payload:
@@ -841,6 +841,11 @@ def _edit_delivery(action: str, payload: Mapping[str, Any], cfg: dict[str, Any])
         if isinstance(raw, bool) or not isinstance(raw, int) or not 30 <= raw <= 7200:
             raise ValueError("ci_timeout_secs must be an integer between 30 and 7200")
         changes["ci_timeout_secs"] = raw
+    if "judge_timeout_secs" in payload:
+        raw = payload["judge_timeout_secs"]
+        if isinstance(raw, bool) or not isinstance(raw, int) or not 30 <= raw <= 1800:
+            raise ValueError("judge_timeout_secs must be an integer between 30 and 1800")
+        changes["judge_timeout_secs"] = raw
     for key in ("dual_for_high_risk", "notify_inbox", "notify_on_delivered"):
         if key in payload:
             changes[key] = contracts.parse_strict_bool(payload[key], field_name=key)
@@ -1154,13 +1159,14 @@ function deliverySettings(){
   const confidence=input(d.min_confidence??0.8,{type:'number',min:'0',max:'1',step:'0.01',required:true});
   const rounds=input(d.max_fix_rounds??2,{type:'number',min:'0',max:'10',step:'1',required:true});
   const timeout=input(d.ci_timeout_secs??900,{type:'number',min:'30',max:'7200',step:'1',required:true});
+  const judgeTimeout=input(d.judge_timeout_secs??300,{type:'number',min:'30',max:'1800',step:'1',required:true});
   const dual=checkbox(d.dual_for_high_risk!==false),inbox=checkbox(d.notify_inbox!==false),notify=checkbox(Boolean(d.notify_on_delivered));
   const f=el('form'),submit=el('button','保存','primary');submit.type='submit';
   f.onsubmit=e=>{e.preventDefault();try{
     const values={autonomy:autonomy.value,default_target:target.value,judge_slot:slot.value,
       min_confidence:confidence.valueAsNumber,max_fix_rounds:rounds.valueAsNumber,
-      ci_timeout_secs:timeout.valueAsNumber,dual_for_high_risk:dual.checked,
-      notify_inbox:inbox.checked,notify_on_delivered:notify.checked};
+      ci_timeout_secs:timeout.valueAsNumber,judge_timeout_secs:judgeTimeout.valueAsNumber,
+      dual_for_high_risk:dual.checked,notify_inbox:inbox.checked,notify_on_delivered:notify.checked};
     const changes=Object.fromEntries(Object.entries(values).filter(([key,value])=>value!==d[key]));
     if(Object.keys(changes).length)mutate('set_delivery',changes);
   }catch(err){notice(err.message,true)}};
@@ -1169,6 +1175,7 @@ function deliverySettings(){
     append(f,append(el('div',null,'fields'),
       field('自主级别',autonomy),field('默认落地目标',target),field('裁判槽位',slot),
       field('最低置信度',confidence),field('最大修复轮次',rounds),field('CI 超时（秒）',timeout),
+      field('裁判超时（秒）',judgeTimeout),
       field('高风险双裁判',dual),field('Inbox 升级通知',inbox),field('交付成功也通知',notify)),
       box(submit,button('恢复默认',()=>mutate('reset_delivery')))));
 }
