@@ -799,7 +799,7 @@ def _edit_delivery(action: str, payload: Mapping[str, Any], cfg: dict[str, Any])
         return
     _check_fields(payload, {
         "autonomy", "default_target", "judge_slot", "dual_for_high_risk",
-        "min_confidence", "max_fix_rounds", "ci_timeout_secs",
+        "min_confidence", "max_fix_rounds", "ci_timeout_secs", "judge_timeout_secs",
         "notify_inbox", "notify_on_delivered",
     })
     if not payload:
@@ -841,6 +841,11 @@ def _edit_delivery(action: str, payload: Mapping[str, Any], cfg: dict[str, Any])
         if isinstance(raw, bool) or not isinstance(raw, int) or not 30 <= raw <= 7200:
             raise ValueError("ci_timeout_secs must be an integer between 30 and 7200")
         changes["ci_timeout_secs"] = raw
+    if "judge_timeout_secs" in payload:
+        raw = payload["judge_timeout_secs"]
+        if isinstance(raw, bool) or not isinstance(raw, int) or not 30 <= raw <= 1800:
+            raise ValueError("judge_timeout_secs must be an integer between 30 and 1800")
+        changes["judge_timeout_secs"] = raw
     for key in ("dual_for_high_risk", "notify_inbox", "notify_on_delivered"):
         if key in payload:
             changes[key] = contracts.parse_strict_bool(payload[key], field_name=key)

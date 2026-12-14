@@ -82,7 +82,7 @@ DELIVERY_SHIP_MODES: tuple[str, ...] = ("shell", "agent")
 DELIVERY_DECISIONS: tuple[str, ...] = ("ship", "fix", "ask_human", "abort")
 DELIVERY_STATUSES: tuple[str, ...] = (
     "pending", "judging", "closing_out", "pr_waiting", "shipping", "post_verifying",
-    "delivered", "needs_fix", "needs_human", "aborted", "failed",
+    "delivered", "needs_fix", "needs_human", "aborted", "cancelled", "failed",
 )
 DEFAULT_DELIVERY_AUTONOMY = "manual"
 DEFAULT_DELIVERY_TARGET = "pr_auto_merge"
@@ -90,6 +90,8 @@ DEFAULT_DELIVERY_JUDGE_SLOT = "high"
 DEFAULT_DELIVERY_MIN_CONFIDENCE = 0.80
 DEFAULT_DELIVERY_MAX_FIX_ROUNDS = 2
 DEFAULT_DELIVERY_CI_TIMEOUT_SECS = 900
+DEFAULT_DELIVERY_JUDGE_TIMEOUT_SECS = 300
+DEFAULT_DELIVERY_STALE_JUDGING_SECS = 900
 
 RUN_STATUSES: tuple[str, ...] = (
     "planned",
@@ -247,6 +249,7 @@ ENV_HFLOW_VIEW = "HFLOW_VIEW"
 ENV_HFLOW_DELIVERY = "HFLOW_DELIVERY"
 ENV_HFLOW_DELIVERY_TARGET = "HFLOW_DELIVERY_TARGET"
 ENV_HFLOW_DELIVERY_INBOX = "HFLOW_DELIVERY_INBOX"
+ENV_HFLOW_DELIVERY_JUDGE_TIMEOUT = "HFLOW_DELIVERY_JUDGE_TIMEOUT_SECS"
 ENV_HFLOW_UI_VERIFY = "HFLOW_UI_VERIFY"
 ENV_HFLOW_UI_VERIFY_REVIEWER = "HFLOW_UI_VERIFY_REVIEWER"
 ENV_HFLOW_UI_VERIFY_MODEL = "HFLOW_UI_VERIFY_MODEL"
@@ -426,6 +429,15 @@ def delivery_config(config: dict[str, Any] | None = None) -> dict[str, Any]:
         data.get("ci_timeout_secs", data.get("ciTimeoutSecs", DEFAULT_DELIVERY_CI_TIMEOUT_SECS)),
         low=30, high=7200, fallback=DEFAULT_DELIVERY_CI_TIMEOUT_SECS,
     )
+    judge_timeout_secs = _clamp_int(
+        data.get("judge_timeout_secs", data.get("judgeTimeoutSecs", DEFAULT_DELIVERY_JUDGE_TIMEOUT_SECS)),
+        low=30, high=1800, fallback=DEFAULT_DELIVERY_JUDGE_TIMEOUT_SECS,
+    )
+    env_judge_timeout = os.environ.get(ENV_HFLOW_DELIVERY_JUDGE_TIMEOUT)
+    if env_judge_timeout is not None and env_judge_timeout.strip():
+        judge_timeout_secs = _clamp_int(
+            env_judge_timeout.strip(), low=30, high=1800, fallback=judge_timeout_secs,
+        )
     notify_inbox = bool(data.get("notify_inbox", data.get("notifyInbox", True)))
     env_inbox = os.environ.get(ENV_HFLOW_DELIVERY_INBOX)
     if env_inbox is not None and env_inbox.strip():
@@ -443,6 +455,7 @@ def delivery_config(config: dict[str, Any] | None = None) -> dict[str, Any]:
         "min_confidence": min_confidence,
         "max_fix_rounds": max_fix_rounds,
         "ci_timeout_secs": ci_timeout_secs,
+        "judge_timeout_secs": judge_timeout_secs,
         "notify_inbox": notify_inbox,
         "notify_on_delivered": notify_on_delivered,
     }
@@ -709,6 +722,7 @@ class DeliveryPolicy:
     min_confidence: float | None = None
     max_fix_rounds: int | None = None
     ci_timeout_secs: int | None = None
+    judge_timeout_secs: int | None = None
     ship_mode: str = "shell"  # shell | agent
     ship_steps: list[str] = field(default_factory=list)
     ship_instructions: str = ""
@@ -797,6 +811,20 @@ class DeliveryPolicy:
             ci_timeout_secs = _clamp_int(raw_ci, low=30, high=7200, fallback=DEFAULT_DELIVERY_CI_TIMEOUT_SECS)
             explicit.add("ci_timeout_secs")
 
+        raw_judge_timeout = data.get(
+            "judgeTimeoutSecs",
+            data.get(
+                "judge_timeout_secs",
+                judge_obj.get("timeout_secs", judge_obj.get("timeoutSecs")),
+            ),
+        )
+        judge_timeout_secs: int | None = None
+        if raw_judge_timeout is not None and not isinstance(raw_judge_timeout, bool):
+            judge_timeout_secs = _clamp_int(
+                raw_judge_timeout, low=30, high=1800, fallback=DEFAULT_DELIVERY_JUDGE_TIMEOUT_SECS,
+            )
+            explicit.add("judge_timeout_secs")
+
         ship_mode = str(data.get("shipMode", data.get("ship_mode", "shell")) or "shell").strip().lower()
         if ship_mode not in DELIVERY_SHIP_MODES:
             ship_mode = "shell"
@@ -846,6 +874,7 @@ class DeliveryPolicy:
             min_confidence=min_confidence,
             max_fix_rounds=max_fix_rounds,
             ci_timeout_secs=ci_timeout_secs,
+            judge_timeout_secs=judge_timeout_secs,
             ship_mode=ship_mode,
             ship_steps=ship_steps,
             ship_instructions=ship_instructions,
@@ -881,6 +910,7 @@ class DeliveryPolicy:
             "min_confidence": cfg["min_confidence"] if self.min_confidence is None else self.min_confidence,
             "max_fix_rounds": cfg["max_fix_rounds"] if self.max_fix_rounds is None else self.max_fix_rounds,
             "ci_timeout_secs": cfg["ci_timeout_secs"] if self.ci_timeout_secs is None else self.ci_timeout_secs,
+            "judge_timeout_secs": cfg["judge_timeout_secs"] if self.judge_timeout_secs is None else self.judge_timeout_secs,
             "ship_mode": self.ship_mode if self.ship_mode in DELIVERY_SHIP_MODES else "shell",
             "ship_steps": list(self.ship_steps),
             "ship_instructions": self.ship_instructions,

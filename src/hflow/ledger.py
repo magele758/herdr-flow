@@ -1266,15 +1266,167 @@ class Ledger:
         )
         return json.loads(row["data"]) if row is not None else None
 
-    def list_deliveries(self, *, run_id: str = "", limit: int = 50) -> list[dict[str, Any]]:
+    def list_deliveries(
+        self,
+        *,
+        run_id: str = "",
+        status: str = "",
+        statuses: list[str] | tuple[str, ...] | set[str] | None = None,
+        limit: int = 50,
+    ) -> list[dict[str, Any]]:
+        clauses: list[str] = []
+        params: list[Any] = []
         if run_id:
-            rows = self._all(
-                "SELECT data FROM deliveries WHERE run_id = ? ORDER BY updated_at DESC, rowid DESC LIMIT ?",
-                (run_id, max(1, int(limit))),
-            )
-        else:
-            rows = self._all(
-                "SELECT data FROM deliveries ORDER BY updated_at DESC, rowid DESC LIMIT ?",
-                (max(1, int(limit))),
-            )
+            clauses.append("run_id = ?")
+            params.append(run_id)
+        wanted: list[str] = []
+        if status and str(status).strip():
+            wanted.extend(s.strip().lower() for s in str(status).split(",") if s.strip())
+        if statuses:
+            wanted.extend(str(s).strip().lower() for s in statuses if str(s).strip())
+        wanted = list(dict.fromkeys(wanted))
+        if wanted:
+            placeholders = ", ".join("?" for _ in wanted)
+            clauses.append(f"LOWER(status) IN ({placeholders})")
+            params.extend(wanted)
+        where = f"WHERE {' AND '.join(clauses)}" if clauses else ""
+        params.append(max(1, int(limit)))
+        rows = self._all(
+            f"SELECT data FROM deliveries {where} ORDER BY updated_at DESC, rowid DESC LIMIT ?",
+            tuple(params),
+        )
         return [json.loads(row["data"]) for row in rows]
+
+    @staticmethod
+    def _parse_iso_utc(raw: str) -> datetime | None:
+        text = str(raw or "").strip()
+        if not text:
+            return None
+        try:
+            dt = datetime.fromisoformat(text.replace("Z", "+00:00"))
+        except ValueError:
+            return None
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=timezone.utc)
+        return dt.astimezone(timezone.utc)
+
+    def reap_stale_deliveries(
+        self,
+        *,
+        max_judging_age_secs: int = 900,
+        now: datetime | None = None,
+    ) -> list[dict[str, Any]]:
+        """Transition orphaned `judging` deliveries older than `max_judging_age_secs` to `failed`."""
+        ref_now = (now.astimezone(timezone.utc) if now is not None and now.tzinfo else (now.replace(tzinfo=timezone.utc) if now is not None else datetime.now(timezone.utc)))
+        now_iso = ref_now.strftime("%Y-%m-%dT%H:%M:%SZ")
+        threshold = max(1, int(max_judging_age_secs))
+        reaped: list[dict[str, Any]] = []
+        with self._write() as db:
+            rows = db.execute(
+                "SELECT delivery_id, data, updated_at FROM deliveries WHERE status = 'judging' ORDER BY updated_at ASC"
+            ).fetchall()
+            for row in rows:
+                try:
+                    data = json.loads(row["data"])
+                except ValueError:
+                    continue
+                ts = self._parse_iso_utc(str(data.get("updated_at") or row["updated_at"] or ""))
+                age_secs = (ref_now - ts).total_seconds() if ts is not None else float(threshold + 1)
+                if age_secs < threshold:
+                    continue
+                data["status"] = "failed"
+                data["ok"] = False
+                data["updated_at"] = now_iso
+                data["summary"] = "Release Judge stalled in judging state (auto-reaped after stale timeout)"
+                logs = list(data.get("step_logs") or [])
+                logs.append({
+                    "step": "reap_stale_judging",
+                    "previous_status": "judging",
+                    "stale_age_secs": int(age_secs),
+                    "at": now_iso,
+                })
+                data["step_logs"] = logs
+                encoded = json.dumps(data, ensure_ascii=False, sort_keys=True)
+                db.execute(
+                    "UPDATE deliveries SET status = 'failed', data = ?, updated_at = ? WHERE delivery_id = ?",
+                    (encoded, now_iso, row["delivery_id"]),
+                )
+                reaped.append(data)
+        return reaped
+
+    def dismiss_delivery(
+        self,
+        delivery_id: str,
+        *,
+        reason: str = "",
+        now: datetime | None = None,
+    ) -> dict[str, Any] | None:
+        """Mark a non-delivered delivery record as `cancelled` atomically."""
+        ref_now = (now.astimezone(timezone.utc) if now is not None and now.tzinfo else (now.replace(tzinfo=timezone.utc) if now is not None else datetime.now(timezone.utc)))
+        now_iso = ref_now.strftime("%Y-%m-%dT%H:%M:%SZ")
+        clean_reason = str(reason or "").strip()
+        with self._write() as db:
+            row = db.execute("SELECT status, data FROM deliveries WHERE delivery_id = ?", (delivery_id,)).fetchone()
+            if row is None:
+                return None
+            data = json.loads(row["data"])
+            prev_status = str(data.get("status") or row["status"] or "")
+            if prev_status == "delivered":
+                raise ValueError(f"Delivery {delivery_id} is already delivered and cannot be dismissed")
+            data["status"] = "cancelled"
+            data["ok"] = False
+            data["updated_at"] = now_iso
+            old_summary = str(data.get("summary") or "").strip()
+            if clean_reason:
+                data["summary"] = f"Dismissed: {clean_reason}" + (f" (was: {old_summary})" if old_summary else "")
+            elif old_summary:
+                data["summary"] = f"Dismissed (was: {old_summary})"
+            else:
+                data["summary"] = "Dismissed"
+            logs = list(data.get("step_logs") or [])
+            logs.append({
+                "step": "dismissed",
+                "previous_status": prev_status,
+                "reason": clean_reason,
+                "at": now_iso,
+            })
+            data["step_logs"] = logs
+            encoded = json.dumps(data, ensure_ascii=False, sort_keys=True)
+            db.execute(
+                "UPDATE deliveries SET status = 'cancelled', data = ?, updated_at = ? WHERE delivery_id = ?",
+                (encoded, now_iso, delivery_id),
+            )
+            return data
+
+    def dismiss_stale_deliveries(
+        self,
+        *,
+        statuses: tuple[str, ...] | list[str] = ("needs_human", "judging", "pending", "needs_fix"),
+        older_than_secs: int | float = 0,
+        reason: str = "",
+        now: datetime | None = None,
+        dry_run: bool = False,
+    ) -> list[dict[str, Any]]:
+        """Batch-dismiss non-delivered records matching status and minimum age."""
+        ref_now = (now.astimezone(timezone.utc) if now is not None and now.tzinfo else (now.replace(tzinfo=timezone.utc) if now is not None else datetime.now(timezone.utc)))
+        allowed = [str(s).strip().lower() for s in statuses if str(s).strip() and str(s).strip().lower() != "delivered"]
+        if not allowed:
+            return []
+        min_age = max(0.0, float(older_than_secs))
+        candidates = self.list_deliveries(statuses=allowed, limit=1000)
+        matched: list[dict[str, Any]] = []
+        for rec in candidates:
+            if min_age > 0:
+                ts = self._parse_iso_utc(str(rec.get("updated_at") or rec.get("created_at") or ""))
+                age = (ref_now - ts).total_seconds() if ts is not None else min_age
+                if age < min_age:
+                    continue
+            matched.append(rec)
+        if dry_run:
+            return matched
+        out: list[dict[str, Any]] = []
+        for rec in matched:
+            updated = self.dismiss_delivery(str(rec.get("delivery_id") or ""), reason=reason, now=ref_now)
+            if updated is not None:
+                out.append(updated)
+        return out
