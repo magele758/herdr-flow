@@ -665,6 +665,8 @@ def classify_incident(
         category = "model_drift"
     elif dom == "model_retirement":
         category = "model_retirement"
+    elif dom == "cli_compat":
+        category = "cli_flag_drift"
     elif dom == "cli_flag_deprecation":
         category = "cli_flag_deprecation"
     elif dom == "probe_timeout":
@@ -677,9 +679,7 @@ def classify_incident(
                 break
 
     if not category:
-        if dom == "cli_compat":
-            category = "cli_flag_drift"
-        elif dom in ("auth", "missing_key", "rate_limit"):
+        if dom in ("auth", "missing_key", "rate_limit"):
             category = "auth_or_quota"
         elif dom in ("timeout", "network"):
             category = "probe_timeout"

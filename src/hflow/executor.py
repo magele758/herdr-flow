@@ -188,6 +188,11 @@ class HerdrFleetWorkerExecutor:
 
     _JSON_OUTSIDE_STR_CHARS = frozenset('{}[]:," \t\r\n0123456789.-+eEtruefalsn')
     _JSON_NUMBER_RE = re.compile(r"-?(?:0|[1-9][0-9]*)(?:\.[0-9]+)?(?:[eE][+-]?[0-9]+)?", re.ASCII)
+    _JSON_NUM_PREFIX_RE = re.compile(
+        r"-(?:(?:0|[1-9][0-9]*)(?:\.[0-9]*)?(?:[eE][+-]?[0-9]*)?)?"
+        r"|(?:0|[1-9][0-9]*)(?:\.[0-9]*)?(?:[eE][+-]?[0-9]*)?",
+        re.ASCII,
+    )
     _JSON_NUM_SPAN_RE = re.compile(r"[-0-9.+eE]+", re.ASCII)
 
     @staticmethod
@@ -351,14 +356,16 @@ class HerdrFleetWorkerExecutor:
                     if ms:
                         num_parts.append(ms.group(0))
                         pos = ms.end()
-                        if (
-                            pos == sn
-                            and idx + 1 < limit
-                            and (block_skip is None or not block_skip[idx + 1])
-                            and raw_lines[idx + 1]
-                            and raw_lines[idx + 1][0] in "0123456789.+-eE"
-                        ):
-                            break
+                        if pos == sn:
+                            if (
+                                idx + 1 < limit
+                                and (block_skip is None or not block_skip[idx + 1])
+                                and raw_lines[idx + 1]
+                                and raw_lines[idx + 1][0] in "0123456789.+-eE"
+                            ):
+                                break
+                            if idx + 1 == limit and cls._JSON_NUM_PREFIX_RE.fullmatch("".join(num_parts)):
+                                break
                     full_num = "".join(num_parts)
                     num_parts.clear()
                     in_num = False
@@ -596,7 +603,7 @@ class HerdrFleetWorkerExecutor:
                             break
                         continue
                     rem = seg[pos:]
-                    if pos + len(rem) == sn and target.startswith(rem) and idx + 1 < limit:
+                    if pos + len(rem) == sn and target.startswith(rem):
                         pending_tok = rem
                         break
                     syntax_error = True
@@ -606,16 +613,20 @@ class HerdrFleetWorkerExecutor:
                     if not ms:
                         syntax_error = True
                         break
-                    if (
-                        ms.end() == sn
-                        and idx + 1 < limit
-                        and (block_skip is None or not block_skip[idx + 1])
-                        and raw_lines[idx + 1]
-                        and raw_lines[idx + 1][0] in "0123456789.+-eE"
-                    ):
-                        in_num = True
-                        num_parts = [ms.group(0)]
-                        break
+                    if ms.end() == sn:
+                        if (
+                            idx + 1 < limit
+                            and (block_skip is None or not block_skip[idx + 1])
+                            and raw_lines[idx + 1]
+                            and raw_lines[idx + 1][0] in "0123456789.+-eE"
+                        ):
+                            in_num = True
+                            num_parts = [ms.group(0)]
+                            break
+                        if idx + 1 == limit and cls._JSON_NUM_PREFIX_RE.fullmatch(ms.group(0)):
+                            in_num = True
+                            num_parts = [ms.group(0)]
+                            break
                     pos = ms.end()
                     if not _finish_number(ms.group(0)):
                         syntax_error = True
@@ -629,6 +640,7 @@ class HerdrFleetWorkerExecutor:
             idx += 1
 
         recovery_line: int | None = None
+        used_str_recovery = False
         if first_popped_child_line is not None and first_popped_child_line > start:
             recovery_line = first_popped_child_line
         if (
@@ -640,9 +652,10 @@ class HerdrFleetWorkerExecutor:
             cand = collided_str_open_line + 1
             if recovery_line is None or cand < recovery_line:
                 recovery_line = cand
+                used_str_recovery = True
 
         if unclosable_out is not None and stack:
-            err_line = recovery_line if recovery_line is not None else idx
+            err_line = recovery_line if used_str_recovery else idx
             for frame in stack:
                 ol = frame[4]
                 if start < ol < err_line:
@@ -740,7 +753,7 @@ class HerdrFleetWorkerExecutor:
         entries: list[tuple[str, str, str]] = []
         idx = 0
         unclosable_multiline: set[int] = set()
-        checked_next_jsonl: set[int] = set()
+        checked_next_jsonl: dict[int, bool] = {}
 
         next_nonempty = [n] * n
         nxt_ne = n
@@ -791,8 +804,7 @@ class HerdrFleetWorkerExecutor:
                 )
                 head_parts: list[str] = []
                 carry = ""
-                effective_tail = ""
-                pending_ws = ""
+                non_ws_tail = ""
                 open_braces = 0
                 close_braces = 0
                 has_explicit_non_err = False
@@ -811,42 +823,30 @@ class HerdrFleetWorkerExecutor:
                     open_braces += seg.count("{")
                     close_braces += seg.count("}")
                     carry = window[-max_mlen:]
-                    seg_r = seg.rstrip()
-                    if seg_r:
-                        effective_tail = (effective_tail + pending_ws + seg_r)[-4:]
-                        pending_ws = seg[len(seg_r):][:4]
-                    elif seg:
-                        pending_ws = (pending_ws + seg)[:4]
-                    if seg_r.endswith("}"):
-                        ends_nested_str_obj = effective_tail.endswith('"}}')
+                    seg_compact = "".join(seg.split())
+                    if seg_compact:
+                        non_ws_tail = (non_ws_tail + seg_compact)[-4:]
+                    if seg_compact.endswith("}"):
+                        ends_nested_str_obj = non_ws_tail.endswith('"}}')
                         unbalanced_close = close_braces > open_braces
                         has_next_jsonl = False
                         if ends_nested_str_obj and not unbalanced_close:
                             nxt_i = next_nonempty[k]
-                            if nxt_i < n and not block_skip[nxt_i]:
-                                nxt_ls = raw_lines[nxt_i].lstrip()
-                                if nxt_ls.startswith("{"):
-                                    nxt_rest = nxt_ls[1:].lstrip()
-                                    if nxt_rest:
-                                        if nxt_rest.startswith('"type"') and nxt_rest[6:].lstrip().startswith(":"):
-                                            has_next_jsonl = True
-                                    else:
-                                        nxt2 = next_nonempty[nxt_i]
-                                        if nxt2 < n and not block_skip[nxt2]:
-                                            ls2 = raw_lines[nxt2].lstrip()
-                                            if ls2.startswith('"type"') and ls2[6:].lstrip().startswith(":"):
-                                                has_next_jsonl = True
-                                    if not has_next_jsonl and _is_json_obj_start(nxt_i) and nxt_i not in checked_next_jsonl:
-                                        checked_next_jsonl.add(nxt_i)
-                                        nxt_parsed, _, _ = cls._consume_json_object_lines(
-                                            raw_lines,
-                                            nxt_i,
-                                            block_skip,
-                                            allow_multiline=(nxt_i not in unclosable_multiline),
-                                            unclosable_out=unclosable_multiline,
-                                        )
-                                        if isinstance(nxt_parsed, dict) and isinstance(nxt_parsed.get("type"), str):
-                                            has_next_jsonl = True
+                            if nxt_i < n and not block_skip[nxt_i] and _is_json_obj_start(nxt_i):
+                                if nxt_i not in checked_next_jsonl:
+                                    nxt_parsed, _, _ = cls._consume_json_object_lines(
+                                        raw_lines,
+                                        nxt_i,
+                                        block_skip,
+                                        allow_multiline=(nxt_i not in unclosable_multiline),
+                                        unclosable_out=unclosable_multiline,
+                                    )
+                                    checked_next_jsonl[nxt_i] = (
+                                        isinstance(nxt_parsed, dict)
+                                        and isinstance(nxt_parsed.get("type"), str)
+                                        and bool(nxt_parsed.get("type").strip())
+                                    )
+                                has_next_jsonl = checked_next_jsonl[nxt_i]
                         if has_explicit_non_err or (ends_nested_str_obj and (unbalanced_close or has_next_jsonl)):
                             entries.append(("jsonl_non_error", "".join(head_parts), ""))
                             idx = k + 1

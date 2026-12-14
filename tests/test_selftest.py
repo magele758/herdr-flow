@@ -8883,6 +8883,98 @@ class HerdrAppModProbeTests(unittest.TestCase):
                 for i in sh_incs
             ), sh_incs)
 
+            # (v) vrd-55329478f094 regressions (all 4 P1s):
+            # 1) Repeated `[\n{},\n` truncated at EOF must scale strictly O(N), not O(N^2).
+            rep_nested = "[\n{},\n" * 800
+            t_rep = time.monotonic()
+            self.assertIsNone(HerdrFleetWorkerExecutor.detect_headless_success_quota(rep_nested, ""))
+            self.assertIsNone(HerdrFleetWorkerExecutor._detect_audit_quota(rep_nested, ""))
+            self.assertLess(time.monotonic() - t_rep, 0.5)
+
+            # 2) EOF mid-literal (`"exit_code":n`) or mid-number (`"exit_code":-` / `12.`) after a
+            #    closed multi-line `aggregated_output` must NOT set syntax_error or rewind.
+            for eof_tail in ('"exit_code":n', '"exit_code":-', '"exit_code":12.'):
+                eof_mid_tok = (
+                    '{"type":"item.completed","item":{"id":"1","type":"command_execution",'
+                    '"aggregated_output":"line1\n'
+                    'insufficient_quota\n'
+                    'line2",' + eof_tail
+                )
+                self.assertIsNone(
+                    HerdrFleetWorkerExecutor.detect_headless_success_quota("", eof_mid_tok),
+                    msg=eof_tail,
+                )
+                self.assertIsNone(
+                    HerdrFleetWorkerExecutor._detect_audit_quota(eof_mid_tok, ""),
+                    msg=eof_tail,
+                )
+                self.assertIsNone(
+                    HerdrFleetWorkerExecutor._detect_quota_in_stream(eof_mid_tok),
+                    msg=eof_tail,
+                )
+
+            # 3) Top-clipped fragment with balanced braces (`{a {b` -> 2 `{` vs 2 `}` so
+            #    `unbalanced_close` is False) + indented multiline `"\n }\n }` followed by:
+            #    (a) valid bare `{` multiline `turn.started` -> suppresses inner `insufficient_quota`;
+            #    (b) invalid bare `{` `"type": invalid` -> must NOT swallow preceding plain quota error!
+            balanced_indented_valid = (
+                '{a {b\n'
+                'insufficient_quota\n'
+                '  "\n'
+                '  }\n'
+                '  }\n'
+                '{\n'
+                '  "type": "turn.started"\n'
+                '}\n'
+            )
+            self.assertIsNone(HerdrFleetWorkerExecutor._detect_audit_quota(balanced_indented_valid, ""))
+            self.assertIsNone(HerdrFleetWorkerExecutor.detect_headless_success_quota(balanced_indented_valid, ""))
+
+            balanced_indented_invalid_next = (
+                '{a {b\n'
+                'insufficient_quota\n'
+                '  "\n'
+                '  }\n'
+                '  }\n'
+                '{\n'
+                '  "type": invalid\n'
+                '}\n'
+            )
+            self.assertTrue(HerdrFleetWorkerExecutor._detect_audit_quota(balanced_indented_invalid_next, ""))
+            self.assertTrue(HerdrFleetWorkerExecutor.detect_headless_success_quota("", balanced_indented_invalid_next))
+            self.assertTrue(HerdrFleetWorkerExecutor._detect_quota_in_stream(balanced_indented_invalid_next))
+
+            # 4) Explicit `cli_compat` in `_run_live_smoke` classifies PermissionError(EPERM) and
+            #    OSError(ETIMEDOUT) consistently as `category="cli_flag_drift"` in BOTH shadow & host.
+            import errno as _errno
+            for mode_name in ("shadow", "host"):
+                for exc_name, exc_inst in (
+                    ("eperm", PermissionError(_errno.EPERM, "Operation not permitted")),
+                    ("etimedout", OSError(_errno.ETIMEDOUT, "Operation timed out")),
+                ):
+                    mode_ledger = _IncLedger(
+                        Path(td) / f"inc-{mode_name}-{exc_name}.db",
+                        Path(td) / f"runs-{mode_name}-{exc_name}",
+                    )
+                    with mock.patch.object(Path, "home", return_value=probe_fake_home):
+                        r_os = sf_mod._run_live_smoke(
+                            smoke_cli_metas,
+                            smoke_runner="codex",
+                            ledger=mode_ledger,
+                            record_incidents_flag=True,
+                            run_cmd=lambda *_a, _e=exc_inst, **_k: (_ for _ in ()).throw(_e),
+                            sandbox_mode=mode_name,
+                            custom_run_cmd=True,
+                        )
+                    self.assertEqual(r_os.status, "FAIL", msg=f"{mode_name}:{exc_name}")
+                    self.assertEqual(r_os.failure_domain, "cli_compat", msg=f"{mode_name}:{exc_name}")
+                    os_incs = mode_ledger.list_incidents(status=None)
+                    self.assertTrue(any(
+                        i.get("category") == "cli_flag_drift"
+                        and i.get("failure_domain") == "cli_compat"
+                        for i in os_incs
+                    ), msg=f"{mode_name}:{exc_name} -> {os_incs}")
+
 
 if __name__ == "__main__":
     unittest.main()
