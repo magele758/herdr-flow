@@ -3,11 +3,16 @@
 Deletion is limited to UI scratch, expired or over-budget media, and direct
 children of the scan roots whose names use an hflow temp prefix. Symbolic
 links are never followed and never treated as something to remove.
+
+Apply mode also reaps deliveries stuck in ``judging`` past the stale
+threshold by marking them ``failed``. It does not delete delivery rows or
+verdicts. Dry-run only reports those rows.
 """
 
 from __future__ import annotations
 
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, field
+from datetime import datetime, timezone
 import json
 import os
 from pathlib import Path
@@ -19,7 +24,13 @@ import tempfile
 import time
 from typing import Any, Callable, NamedTuple
 
-from .contracts import ENV_HFLOW_LEDGER_DB, hflow_home, utc_now_iso
+from .contracts import (
+    DEFAULT_DELIVERY_STALE_JUDGING_SECS,
+    ENV_HFLOW_LEDGER_DB,
+    delivery_config,
+    hflow_home,
+    utc_now_iso,
+)
 
 
 # Longer prefixes first so classification matches the most specific rule.
@@ -93,6 +104,10 @@ class PruneReport:
     skipped_active_runs: list[str]
     errors: list[str]
     summary: str
+    # Judging deliveries older than the stale threshold. Dry-run only reports
+    # them. Apply records the ids moved to ``failed`` in ``reaped_delivery_ids``.
+    stale_deliveries: list[dict[str, Any]] = field(default_factory=list)
+    reaped_delivery_ids: list[str] = field(default_factory=list)
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
@@ -1227,6 +1242,216 @@ def _apply_run_items(items: list[PruneItem]) -> tuple[int, int, list[str]]:
     return deleted, reclaimed, errors
 
 
+def stale_judging_max_age_secs() -> int:
+    """Stale ``judging`` cutoff: ``max(DEFAULT_DELIVERY_STALE_JUDGING_SECS, 3 * judge_timeout)``."""
+    floor = int(DEFAULT_DELIVERY_STALE_JUDGING_SECS)
+    try:
+        timeout = int(delivery_config().get("judge_timeout_secs") or 0)
+    except (TypeError, ValueError, OSError, AttributeError):
+        timeout = 0
+    if timeout < 0:
+        timeout = 0
+    return max(floor, 3 * timeout)
+
+
+def _parse_iso_utc(raw: str) -> datetime | None:
+    """UTC parse matching ``Ledger.reap_stale_deliveries``."""
+    text = str(raw or "").strip()
+    if not text:
+        return None
+    try:
+        stamped = datetime.fromisoformat(text.replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    if stamped.tzinfo is None:
+        stamped = stamped.replace(tzinfo=timezone.utc)
+    return stamped.astimezone(timezone.utc)
+
+
+def _bind_ledger_clock() -> None:
+    """Let ``Ledger.reap_stale_deliveries`` run.
+
+    That method references ``datetime`` and ``timezone`` as module globals.
+    Bind them here so prune can call it without editing the ledger module.
+    """
+    from . import ledger as ledger_mod
+    ledger_mod.datetime = datetime
+    ledger_mod.timezone = timezone
+
+
+def _stale_delivery_summaries(
+    records: list[dict[str, Any]],
+    *,
+    max_age_secs: int,
+    now: datetime,
+) -> list[dict[str, Any]]:
+    """Summaries for ``judging`` rows at least ``max_age_secs`` old. Does not write."""
+    threshold = max(1, int(max_age_secs))
+    summaries: list[dict[str, Any]] = []
+    for record in records:
+        if not isinstance(record, dict):
+            continue
+        if str(record.get("status") or "").strip().lower() != "judging":
+            continue
+        updated_at = str(record.get("updated_at") or "")
+        stamped = _parse_iso_utc(updated_at)
+        age = (now - stamped).total_seconds() if stamped is not None else float(threshold + 1)
+        if age < threshold:
+            continue
+        summaries.append({
+            "delivery_id": str(record.get("delivery_id") or ""),
+            "run_id": str(record.get("run_id") or ""),
+            "repo_path": str(record.get("repo_path") or ""),
+            "updated_at": updated_at,
+            "age_secs": int(age),
+        })
+    summaries.sort(key=lambda item: (item["updated_at"], item["delivery_id"], item["run_id"]))
+    return summaries
+
+
+def _unique_ids(ids: list[str]) -> list[str]:
+    seen: set[str] = set()
+    ordered: list[str] = []
+    for delivery_id in ids:
+        if delivery_id and delivery_id not in seen:
+            seen.add(delivery_id)
+            ordered.append(delivery_id)
+    return ordered
+
+
+def _delivery_record_from_row(row: sqlite3.Row) -> dict[str, Any]:
+    data: dict[str, Any] = {}
+    try:
+        parsed = json.loads(row["data"])
+        if isinstance(parsed, dict):
+            data = parsed
+    except (TypeError, ValueError):
+        data = {}
+    data["delivery_id"] = str(data.get("delivery_id") or row["delivery_id"] or "")
+    data["run_id"] = str(data.get("run_id") or row["run_id"] or "")
+    data["repo_path"] = str(data.get("repo_path") or row["repo_path"] or "")
+    # Column status is what ``reap_stale_deliveries`` selects on.
+    data["status"] = str(row["status"] or data.get("status") or "")
+    data["updated_at"] = str(data.get("updated_at") or row["updated_at"] or "")
+    return data
+
+
+def _scan_db_deliveries(
+    db_path: Path,
+    *,
+    max_age_secs: int,
+    now: datetime,
+) -> tuple[list[dict[str, Any]], list[str]]:
+    """Read stale judging deliveries from a copied ledger. The original is not opened for write."""
+    if db_path.is_symlink() or not db_path.exists():
+        return [], []
+    if not db_path.is_file():
+        return [], [f"delivery scan failed: {db_path}: not a file"]
+    scratch = Path(tempfile.mkdtemp(prefix="hflow-prune-delivery-"))
+    connection: sqlite3.Connection | None = None
+    try:
+        target = scratch / "ledger.db"
+        shutil.copyfile(db_path, target)
+        for suffix in ("-wal", "-shm"):
+            extra = Path(str(db_path) + suffix)
+            if extra.is_symlink():
+                return [], [f"skip symlink: {extra}"]
+            if extra.is_file():
+                shutil.copyfile(extra, scratch / f"ledger.db{suffix}")
+        uri = f"{target.resolve().as_uri()}?mode=ro"
+        connection = sqlite3.connect(uri, uri=True, timeout=5)
+        connection.row_factory = sqlite3.Row
+        names = {
+            str(row[0])
+            for row in connection.execute("SELECT name FROM sqlite_master WHERE type='table'")
+        }
+        if "deliveries" not in names:
+            return [], []
+        rows = connection.execute(
+            "SELECT delivery_id, run_id, repo_path, status, data, updated_at "
+            "FROM deliveries WHERE status = 'judging'"
+        ).fetchall()
+        records = [_delivery_record_from_row(row) for row in rows]
+        return _stale_delivery_summaries(records, max_age_secs=max_age_secs, now=now), []
+    except (OSError, sqlite3.Error) as exc:
+        return [], [f"delivery scan failed: {db_path}: {exc}"]
+    finally:
+        if connection is not None:
+            connection.close()
+        shutil.rmtree(scratch, ignore_errors=True)
+
+
+def _reap_ids(reaped: Any) -> list[str]:
+    ids: list[str] = []
+    for item in reaped or []:
+        if isinstance(item, dict):
+            delivery_id = str(item.get("delivery_id") or "").strip()
+            if delivery_id:
+                ids.append(delivery_id)
+    return ids
+
+
+def _reap_db_deliveries(db_path: Path, *, max_age_secs: int) -> tuple[list[str], list[str]]:
+    """Open one existing ledger and reap. Caller must already know it has stale rows."""
+    if db_path.is_symlink() or not db_path.is_file():
+        return [], []
+    try:
+        _bind_ledger_clock()
+        from .ledger import Ledger
+        writable = Ledger(db_path, db_path.parent / "runs")
+        reaped = writable.reap_stale_deliveries(max_judging_age_secs=max_age_secs)
+    except Exception as exc:
+        return [], [f"reap stale deliveries failed: {db_path}: {exc}"]
+    return _reap_ids(reaped), []
+
+
+def _collect_stale_deliveries(
+    db_paths: list[Path],
+    *,
+    injected: Any,
+    apply: bool,
+) -> tuple[list[dict[str, Any]], list[str], list[str]]:
+    """Plan stale judging deliveries. Writes only when ``apply`` is true and a stale row exists."""
+    threshold = stale_judging_max_age_secs()
+    now = datetime.now(timezone.utc)
+    errors: list[str] = []
+    if injected is not None:
+        if not hasattr(injected, "list_deliveries"):
+            return [], [], []
+        try:
+            records = injected.list_deliveries(status="judging", limit=1_000_000)
+        except Exception as exc:
+            return [], [], [f"delivery scan failed: {exc}"]
+        stale = _stale_delivery_summaries(
+            [item for item in records or [] if isinstance(item, dict)],
+            max_age_secs=threshold,
+            now=now,
+        )
+        if not apply or not stale:
+            return stale, [], []
+        if not hasattr(injected, "reap_stale_deliveries"):
+            return stale, [], ["reap stale deliveries failed: ledger cannot reap"]
+        try:
+            _bind_ledger_clock()
+            reaped = injected.reap_stale_deliveries(max_judging_age_secs=threshold)
+        except Exception as exc:
+            return stale, [], [f"reap stale deliveries failed: {exc}"]
+        return stale, _unique_ids(_reap_ids(reaped)), []
+
+    stale_all: list[dict[str, Any]] = []
+    reaped_ids: list[str] = []
+    for db_path in db_paths:
+        found, scan_errors = _scan_db_deliveries(db_path, max_age_secs=threshold, now=now)
+        errors.extend(scan_errors)
+        stale_all.extend(found)
+        if apply and found:
+            ids, reap_errors = _reap_db_deliveries(db_path, max_age_secs=threshold)
+            errors.extend(reap_errors)
+            reaped_ids.extend(ids)
+    stale_all.sort(key=lambda item: (item["updated_at"], item["delivery_id"], item["run_id"]))
+    return stale_all, _unique_ids(reaped_ids), errors
+
+
 def _empty_report(summary: str, *, dry_run: bool, errors: list[str] | None = None) -> PruneReport:
     report_errors = list(errors or [])
     return PruneReport(
@@ -1393,6 +1618,13 @@ def _collect(
     else:
         reclaimed = sum(max(0, item.size_bytes) for item in items)
 
+    stale_deliveries, reaped_delivery_ids, delivery_errors = _collect_stale_deliveries(
+        db_paths,
+        injected=ledger,
+        apply=apply,
+    )
+    errors.extend(delivery_errors)
+
     return PruneReport(
         dry_run=not apply,
         ok=not _failure(errors),
@@ -1402,6 +1634,8 @@ def _collect(
         skipped_active_runs=active_ids,
         errors=errors,
         summary="prune apply" if apply else "prune dry-run",
+        stale_deliveries=stale_deliveries,
+        reaped_delivery_ids=reaped_delivery_ids,
     )
 
 
@@ -1411,7 +1645,10 @@ def plan_prune(
     ledger: Any = None,
     list_terminals_fn: Callable[[], list[dict[str, Any]]] | None = None,
 ) -> PruneReport:
-    """Plan scratch, media, temp, and orphan-terminal cleanup without deleting anything."""
+    """Plan scratch, media, temp, and orphan-terminal cleanup without deleting anything.
+
+    Stale ``judging`` deliveries are listed on the report and left unchanged.
+    """
     chosen = policy if isinstance(policy, PrunePolicy) else PrunePolicy()
     report = _collect(chosen, ledger=ledger, apply=False, list_terminals_fn=list_terminals_fn)
     report.dry_run = True
@@ -1430,10 +1667,12 @@ def run_prune(
     list_terminals_fn: Callable[[], list[dict[str, Any]]] | None = None,
     close_terminal_fn: Callable[[str], bool] | None = None,
 ) -> PruneReport:
-    """Execute ``plan_prune``. Only ``apply=True`` deletes files or closes orphan terminals.
+    """Execute ``plan_prune``. Only ``apply=True`` deletes files, closes orphan terminals, or reaps.
 
-    ``PrunePolicy.dry_run`` is retained for callers, but a false value does not
-    delete on its own. The default ``apply=False`` is always a dry run.
+    Reaping marks stale ``judging`` deliveries ``failed``. It does not delete
+    delivery rows or verdicts. ``PrunePolicy.dry_run`` is retained for callers,
+    but a false value does not delete or reap on its own. The default
+    ``apply=False`` is always a dry run.
     """
     chosen = policy if isinstance(policy, PrunePolicy) else PrunePolicy()
     deleting = bool(apply)
@@ -1454,4 +1693,37 @@ def run_prune(
     if not deleting:
         report.deleted_count = 0
         report.reclaimed_bytes = sum(max(0, item.size_bytes) for item in report.items)
+        report.reaped_delivery_ids = []
     return report
+
+
+def format_prune_report(report: PruneReport) -> str:
+    """Human-readable prune plan. Stale judging lines appear only when the list is non-empty."""
+    total_mb = report.reclaimed_bytes / (1024 * 1024)
+    mode = "dry-run" if report.dry_run else "apply"
+    lines = [f"PRUNE [{mode}] {len(report.items)} item(s) to reclaim, {total_mb:.2f} MB"]
+    for item in report.items:
+        if item.kind == "orphan_terminal":
+            lines.append(f"  {item.kind:<16} {item.path}  (run={item.run_id})")
+        else:
+            lines.append(f"  {item.kind:<16} {item.size_bytes / (1024 * 1024):8.2f} MB  {item.path}")
+    if report.stale_deliveries:
+        lines.append(f"stale judging deliveries: {len(report.stale_deliveries)}")
+        for row in report.stale_deliveries:
+            if not isinstance(row, dict):
+                continue
+            lines.append(
+                "  stale_delivery   "
+                f"{row.get('delivery_id') or ''}  "
+                f"run={row.get('run_id') or ''}  "
+                f"repo={row.get('repo_path') or ''}  "
+                f"age={row.get('age_secs')}s  "
+                f"updated={row.get('updated_at') or ''}"
+            )
+        if report.reaped_delivery_ids:
+            lines.append("reaped deliveries: " + ", ".join(report.reaped_delivery_ids))
+    if report.skipped_active_runs:
+        lines.append("skipped active runs: " + ", ".join(report.skipped_active_runs))
+    if report.errors:
+        lines.extend(f"  error: {err}" for err in report.errors)
+    return "\n".join(lines)

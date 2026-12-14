@@ -2,23 +2,27 @@
 
 from __future__ import annotations
 
+from datetime import datetime, timedelta, timezone
 import json
 import os
 from pathlib import Path
+import sqlite3
 import tempfile
 import time
 import unittest
 from unittest.mock import patch
 
-from hflow.contracts import ExecutionSpec
+from hflow.contracts import AuditVerdict, DeliveryResult, ExecutionSpec
 from hflow.ledger import Ledger
 from hflow.prune import (
     PrunePolicy,
     _default_tmp_dirs,
     cleanup_orphaned_tmp,
     cleanup_run_ui_scratch,
+    format_prune_report,
     plan_prune,
     run_prune,
+    stale_judging_max_age_secs,
 )
 
 
@@ -47,6 +51,42 @@ def _write(path: Path, payload: bytes) -> Path:
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_bytes(payload)
     return path
+
+
+def _iso_ago(seconds: float) -> str:
+    stamp = datetime.now(timezone.utc) - timedelta(seconds=seconds)
+    return stamp.strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def _set_delivery_updated_at(ledger: Ledger, delivery_id: str, updated_at: str) -> None:
+    connection = sqlite3.connect(ledger.db_path)
+    try:
+        connection.row_factory = sqlite3.Row
+        row = connection.execute(
+            "SELECT data FROM deliveries WHERE delivery_id = ?",
+            (delivery_id,),
+        ).fetchone()
+        data = json.loads(row["data"])
+        data["updated_at"] = updated_at
+        connection.execute(
+            "UPDATE deliveries SET updated_at = ?, data = ? WHERE delivery_id = ?",
+            (updated_at, json.dumps(data, ensure_ascii=False, sort_keys=True), delivery_id),
+        )
+        connection.commit()
+    finally:
+        connection.close()
+
+
+def _delivery_snapshot(ledger: Ledger) -> list[tuple[str, str, str, str]]:
+    connection = sqlite3.connect(ledger.db_path)
+    try:
+        connection.row_factory = sqlite3.Row
+        rows = connection.execute(
+            "SELECT delivery_id, status, updated_at, data FROM deliveries ORDER BY delivery_id"
+        ).fetchall()
+        return [(row["delivery_id"], row["status"], row["updated_at"], row["data"]) for row in rows]
+    finally:
+        connection.close()
 
 
 class PruneEngineTests(unittest.TestCase):
@@ -867,6 +907,269 @@ class PruneEngineTests(unittest.TestCase):
             self.assertTrue(applied.ok, applied.errors)
             self.assertEqual(sorted(closed), ["t-crashed", "t-done"])
             self.assertEqual(applied.deleted_count, 2)
+
+    def test_stale_judging_threshold_is_max_of_floor_and_triple_timeout(self) -> None:
+        with patch("hflow.prune.delivery_config", return_value={"judge_timeout_secs": 300}):
+            self.assertEqual(stale_judging_max_age_secs(), 900)
+        with patch("hflow.prune.delivery_config", return_value={"judge_timeout_secs": 400}):
+            self.assertEqual(stale_judging_max_age_secs(), 1200)
+        with patch("hflow.prune.delivery_config", side_effect=OSError("unavailable")):
+            self.assertEqual(stale_judging_max_age_secs(), 900)
+
+    def test_dry_run_detects_stale_judging_deliveries_without_mutating(self) -> None:
+        runs = self.root / "runs"
+        ledger = Ledger(self.root / "ledger.db", runs)
+        spec = ExecutionSpec("task", "project", "/repo", "title", "desc", request_id="req-stale")
+        ledger.create_run(spec, run_id="run-stale", base_sha="abc", resolved_mode="solo")
+        ledger.update_run_status("run-stale", "completed")
+        verdict = AuditVerdict(
+            True, True, "mock", "kept", run_id="run-stale", verdict_id="vrd-keep",
+        )
+        verdict_path = ledger.save_verdict(verdict)
+        verdict_bytes = verdict_path.read_bytes()
+        embedded = {"verdict_id": "vrd-keep", "decision": "pass"}
+        ledger.upsert_delivery(DeliveryResult(
+            delivery_id="dlv-stale",
+            run_id="run-stale",
+            repo_path="/repo/stale",
+            status="judging",
+            verdict=embedded,
+        ))
+        ledger.upsert_delivery(DeliveryResult(
+            delivery_id="dlv-fresh",
+            run_id="run-stale",
+            repo_path="/repo/fresh",
+            status="judging",
+        ))
+        ledger.upsert_delivery(DeliveryResult(
+            delivery_id="dlv-delivered",
+            run_id="run-stale",
+            repo_path="/repo/delivered",
+            status="delivered",
+            ok=True,
+            verdict=embedded,
+        ))
+        ledger.upsert_delivery(DeliveryResult(
+            delivery_id="dlv-broken",
+            run_id="run-stale",
+            repo_path="/repo/broken",
+            status="judging",
+        ))
+        _set_delivery_updated_at(ledger, "dlv-stale", _iso_ago(48 * 3600))
+        _set_delivery_updated_at(ledger, "dlv-delivered", _iso_ago(48 * 3600))
+        _set_delivery_updated_at(ledger, "dlv-broken", "not-a-timestamp")
+        before = _delivery_snapshot(ledger)
+        policy = PrunePolicy(
+            runs_dir=runs,
+            tmp_dirs=[self.root / "empty-tmp"],
+            include_tmp=False,
+            include_media=False,
+            include_scratch=False,
+            include_terminals=False,
+        )
+        planned = plan_prune(policy, ledger=ledger)
+        preview = run_prune(policy, ledger=ledger, apply=False)
+        self.assertEqual(_delivery_snapshot(ledger), before)
+        self.assertEqual(verdict_path.read_bytes(), verdict_bytes)
+        self.assertEqual(ledger.get_verdict("vrd-keep").verdict_id, "vrd-keep")
+        for report in (planned, preview):
+            self.assertTrue(report.ok, report.errors)
+            self.assertEqual(report.reaped_delivery_ids, [])
+            found = {row["delivery_id"] for row in report.stale_deliveries}
+            self.assertEqual(found, {"dlv-stale", "dlv-broken"})
+            stale = next(row for row in report.stale_deliveries if row["delivery_id"] == "dlv-stale")
+            self.assertEqual(stale["run_id"], "run-stale")
+            self.assertEqual(stale["repo_path"], "/repo/stale")
+            self.assertGreaterEqual(stale["age_secs"], 900)
+            self.assertIn("dlv-stale", format_prune_report(report))
+            self.assertIn("stale judging deliveries:", format_prune_report(report))
+            self.assertNotIn("reaped deliveries:", format_prune_report(report))
+            payload = report.to_dict()
+            self.assertEqual(payload["stale_deliveries"], report.stale_deliveries)
+            self.assertEqual(payload["reaped_delivery_ids"], [])
+            self.assertIn("items", payload)
+            self.assertIn("skipped_active_runs", payload)
+        self.assertEqual(preview.summary, "prune dry-run")
+        self.assertEqual(planned.summary, "prune plan")
+        empty = run_prune(PrunePolicy(
+            runs_dir=self.root / "empty-home" / "runs",
+            tmp_dirs=[self.root / "empty-home" / "tmp"],
+            include_tmp=False,
+            include_media=False,
+            include_scratch=False,
+            include_terminals=False,
+        ), apply=False)
+        self.assertEqual(empty.stale_deliveries, [])
+        self.assertEqual(empty.reaped_delivery_ids, [])
+        self.assertNotIn("stale judging", format_prune_report(empty))
+        self.assertEqual(empty.summary, "prune dry-run")
+
+    def test_apply_reaps_stale_judging_and_leaves_fresh_and_delivered(self) -> None:
+        runs = self.root / "runs"
+        ledger = Ledger(self.root / "ledger.db", runs)
+        spec = ExecutionSpec("task", "project", "/repo", "title", "desc", request_id="req-reap")
+        ledger.create_run(spec, run_id="run-reap", base_sha="abc", resolved_mode="solo")
+        ledger.update_run_status("run-reap", "completed")
+        verdict_path = ledger.save_verdict(AuditVerdict(
+            True, True, "mock", "kept", run_id="run-reap", verdict_id="vrd-reap",
+        ))
+        verdict_bytes = verdict_path.read_bytes()
+        embedded = {"verdict_id": "vrd-reap", "decision": "pass", "summary": "keep me"}
+        ledger.upsert_delivery(DeliveryResult(
+            delivery_id="dlv-stale",
+            run_id="run-reap",
+            repo_path="/repo/stale",
+            status="judging",
+            verdict=embedded,
+        ))
+        ledger.upsert_delivery(DeliveryResult(
+            delivery_id="dlv-fresh",
+            run_id="run-reap",
+            repo_path="/repo/fresh",
+            status="judging",
+        ))
+        ledger.upsert_delivery(DeliveryResult(
+            delivery_id="dlv-delivered",
+            run_id="run-reap",
+            repo_path="/repo/delivered",
+            status="delivered",
+            ok=True,
+            verdict=embedded,
+        ))
+        _set_delivery_updated_at(ledger, "dlv-stale", _iso_ago(48 * 3600))
+        _set_delivery_updated_at(ledger, "dlv-delivered", _iso_ago(48 * 3600))
+        fresh_before = ledger.get_delivery("dlv-fresh")
+        delivered_before = ledger.get_delivery("dlv-delivered")
+        policy = PrunePolicy(
+            runs_dir=runs,
+            tmp_dirs=[self.root / "empty-tmp"],
+            include_tmp=False,
+            include_media=False,
+            include_scratch=False,
+            include_terminals=False,
+            keep_verdicts=False,
+        )
+        applied = run_prune(policy, ledger=ledger, apply=True)
+        self.assertTrue(applied.ok, applied.errors)
+        self.assertEqual(applied.summary, "prune apply")
+        self.assertEqual(applied.reaped_delivery_ids, ["dlv-stale"])
+        self.assertEqual(
+            [row["delivery_id"] for row in applied.stale_deliveries],
+            ["dlv-stale"],
+        )
+        text = format_prune_report(applied)
+        self.assertIn("stale judging deliveries: 1", text)
+        self.assertIn("dlv-stale", text)
+        self.assertIn("reaped deliveries: dlv-stale", text)
+        stale = ledger.get_delivery("dlv-stale")
+        self.assertEqual(stale["status"], "failed")
+        self.assertEqual(stale["verdict"], embedded)
+        self.assertFalse(stale["ok"])
+        self.assertTrue(any(
+            entry.get("step") == "reap_stale_judging" for entry in stale["step_logs"]
+        ))
+        self.assertEqual(ledger.get_delivery("dlv-fresh"), fresh_before)
+        self.assertEqual(ledger.get_delivery("dlv-delivered")["status"], "delivered")
+        self.assertEqual(ledger.get_delivery("dlv-delivered")["verdict"], delivered_before["verdict"])
+        self.assertEqual(len(_delivery_snapshot(ledger)), 3)
+        self.assertEqual(verdict_path.read_bytes(), verdict_bytes)
+        self.assertEqual(ledger.get_verdict("vrd-reap").summary, "kept")
+        connection = sqlite3.connect(ledger.db_path)
+        try:
+            count = connection.execute("SELECT COUNT(*) FROM verdicts").fetchone()[0]
+        finally:
+            connection.close()
+        self.assertEqual(count, 1)
+
+    def test_apply_uses_triple_judge_timeout_when_it_exceeds_the_floor(self) -> None:
+        runs = self.root / "runs"
+        ledger = Ledger(self.root / "ledger.db", runs)
+        ledger.upsert_delivery(DeliveryResult(
+            delivery_id="dlv-mid",
+            run_id="run-mid",
+            repo_path="/repo/mid",
+            status="judging",
+        ))
+        ledger.upsert_delivery(DeliveryResult(
+            delivery_id="dlv-old",
+            run_id="run-old",
+            repo_path="/repo/old",
+            status="judging",
+        ))
+        _set_delivery_updated_at(ledger, "dlv-mid", _iso_ago(1000))
+        _set_delivery_updated_at(ledger, "dlv-old", _iso_ago(1500))
+        policy = PrunePolicy(
+            runs_dir=runs,
+            tmp_dirs=[self.root / "empty-tmp"],
+            include_tmp=False,
+            include_media=False,
+            include_scratch=False,
+            include_terminals=False,
+        )
+        with patch("hflow.prune.delivery_config", return_value={"judge_timeout_secs": 400}):
+            preview = run_prune(policy, ledger=ledger, apply=False)
+            self.assertEqual(
+                [row["delivery_id"] for row in preview.stale_deliveries],
+                ["dlv-old"],
+            )
+            self.assertEqual(ledger.get_delivery("dlv-mid")["status"], "judging")
+            self.assertEqual(ledger.get_delivery("dlv-old")["status"], "judging")
+            applied = run_prune(policy, ledger=ledger, apply=True)
+        self.assertEqual(applied.reaped_delivery_ids, ["dlv-old"])
+        self.assertEqual(ledger.get_delivery("dlv-mid")["status"], "judging")
+        self.assertEqual(ledger.get_delivery("dlv-old")["status"], "failed")
+
+    def test_disk_ledger_dry_run_is_read_only_and_apply_reaps(self) -> None:
+        home = self.root / "home"
+        db = home / "ledger.db"
+        runs = home / "runs"
+        ledger = Ledger(db, runs)
+        ledger.upsert_delivery(DeliveryResult(
+            delivery_id="dlv-disk",
+            run_id="run-disk",
+            repo_path="/repo/disk",
+            status="judging",
+            verdict={"verdict_id": "vrd-disk"},
+        ))
+        ledger.upsert_delivery(DeliveryResult(
+            delivery_id="dlv-disk-fresh",
+            run_id="run-disk",
+            repo_path="/repo/disk-fresh",
+            status="judging",
+        ))
+        _set_delivery_updated_at(ledger, "dlv-disk", _iso_ago(48 * 3600))
+        before = _delivery_snapshot(ledger)
+        db_before = db.read_bytes()
+        wal = Path(str(db) + "-wal")
+        shm = Path(str(db) + "-shm")
+        wal_before = wal.read_bytes() if wal.exists() else None
+        shm_before = shm.read_bytes() if shm.exists() else None
+        policy = PrunePolicy(
+            tmp_dirs=[self.root / "empty-tmp"],
+            include_tmp=False,
+            include_media=False,
+            include_scratch=False,
+            include_terminals=False,
+        )
+        with patch.dict(os.environ, {"HFLOW_LEDGER_DB": str(db), "HFLOW_HOME": str(home)}), \
+                patch("hflow.prune.hflow_home", return_value=home):
+            planned = plan_prune(policy)
+            self.assertEqual(db.read_bytes(), db_before)
+            self.assertEqual(wal.read_bytes() if wal.exists() else None, wal_before)
+            self.assertEqual(shm.read_bytes() if shm.exists() else None, shm_before)
+            self.assertEqual(_delivery_snapshot(ledger), before)
+            self.assertEqual(
+                [row["delivery_id"] for row in planned.stale_deliveries],
+                ["dlv-disk"],
+            )
+            self.assertEqual(planned.reaped_delivery_ids, [])
+            applied = run_prune(policy, apply=True)
+        self.assertTrue(applied.ok, applied.errors)
+        self.assertEqual(applied.reaped_delivery_ids, ["dlv-disk"])
+        self.assertEqual(ledger.get_delivery("dlv-disk")["status"], "failed")
+        self.assertEqual(ledger.get_delivery("dlv-disk")["verdict"], {"verdict_id": "vrd-disk"})
+        self.assertEqual(ledger.get_delivery("dlv-disk-fresh")["status"], "judging")
+        self.assertEqual(len(_delivery_snapshot(ledger)), 2)
 
 
 if __name__ == "__main__":
