@@ -449,14 +449,84 @@ def _collect_tree_meta(
     return entries, truncated
 
 
-def _snapshot_single_cli_home(cli: str, home: Path) -> dict[str, Any]:
+_CLI_TO_HOME_ENV_VARS: dict[str, tuple[str, ...]] = {
+    "codex": ("CODEX_HOME",),
+    "claude": ("CLAUDE_CONFIG_DIR",),
+    "cursor-agent": ("CURSOR_CONFIG_DIR",),
+    "grok": ("GROK_HOME",),
+    "omp": ("OMP_HOME", "OMP_CODING_AGENT_DIR"),
+    "agy": ("GEMINI_HOME",),
+}
+
+
+def _protected_home_env_vars(*, hflow_home: Path | None = None) -> list[str]:
+    env_vars = list(_CLI_HOME_ENV_VARS)
+    try:
+        manifests = executor_manifest.load_executor_manifests(hflow_home=hflow_home)
+    except Exception:
+        manifests = {}
+    for manifest in manifests.values():
+        he = str(getattr(getattr(manifest, "isolation", None), "home_env", "") or "").strip()
+        if he and "\x00" not in he and he.upper() != "HOME" and he not in env_vars:
+            env_vars.append(he)
+    return env_vars
+
+
+def _snapshot_env_cli_path(env_var: str, raw_val: str) -> dict[str, Any]:
+    if "\x00" in raw_val:
+        return {
+            "cli": "",
+            "env_var": env_var,
+            "cli_home": "",
+            "cli_home_meta": {"exists": False},
+            "entries": {},
+            "extra": {},
+            "truncated": True,
+        }
+    env_path = Path(raw_val).expanduser()
+    entries, truncated = _collect_tree_meta(env_path, real_home=env_path)
+    return {
+        "cli": "",
+        "env_var": env_var,
+        "cli_home": str(env_path),
+        "cli_home_meta": _stat_meta(env_path),
+        "entries": entries,
+        "extra": {},
+        "truncated": bool(truncated),
+    }
+
+
+def _snapshot_single_cli_home(
+    cli: str,
+    home: Path,
+    *,
+    base_env: Mapping[str, str] | None = None,
+) -> dict[str, Any]:
+    norm = _canonical_cli(cli)
     cli_home = _host_cli_home_path(cli, home)
     entries, truncated = _collect_tree_meta(cli_home, real_home=home)
     extra: dict[str, Any] = {}
-    if _canonical_cli(cli) == "claude":
+    if norm == "claude":
         extra[".claude.json"] = _stat_meta(home / ".claude.json")
+    src_env = os.environ if base_env is None else base_env
+    env_vars = list(_CLI_TO_HOME_ENV_VARS.get(norm, ()))
+    try:
+        spec = executor_manifest.get_isolation_spec(norm or cli)
+    except Exception:
+        spec = None
+    if spec is not None and spec.home_env and spec.home_env.upper() != "HOME":
+        if spec.home_env not in env_vars:
+            env_vars.append(spec.home_env)
+    for var in env_vars:
+        raw_val = str(src_env.get(var) or "").strip()
+        if not raw_val:
+            continue
+        env_snap = _snapshot_env_cli_path(var, raw_val)
+        extra[f"env:{var}"] = env_snap
+        if env_snap.get("truncated"):
+            truncated = True
     return {
-        "cli": _canonical_cli(cli),
+        "cli": norm,
         "cli_home": str(cli_home),
         "cli_home_meta": _stat_meta(cli_home),
         "entries": entries,
@@ -465,13 +535,26 @@ def _snapshot_single_cli_home(cli: str, home: Path) -> dict[str, Any]:
     }
 
 
-def _snapshot_all_host_cli_homes_meta(home: Path) -> dict[str, Any]:
+def _snapshot_all_host_cli_homes_meta(
+    home: Path,
+    *,
+    base_env: Mapping[str, str] | None = None,
+) -> dict[str, Any]:
     homes: dict[str, Any] = {}
     truncated = False
     for name in _PROTECTED_CLI_NAMES:
-        snap = _snapshot_single_cli_home(name, home)
+        snap = _snapshot_single_cli_home(name, home, base_env=base_env)
         homes[name] = snap
         if snap.get("truncated"):
+            truncated = True
+    src_env = os.environ if base_env is None else base_env
+    for var in _protected_home_env_vars():
+        raw_val = str(src_env.get(var) or "").strip()
+        if not raw_val:
+            continue
+        env_snap = _snapshot_env_cli_path(var, raw_val)
+        homes[f"env:{var}"] = env_snap
+        if env_snap.get("truncated"):
             truncated = True
     return {
         "cli": "",
@@ -482,17 +565,26 @@ def _snapshot_all_host_cli_homes_meta(home: Path) -> dict[str, Any]:
     }
 
 
-def snapshot_host_cli_home_meta(cli: str | None = None, *, real_home: Path | None = None) -> dict[str, Any]:
+def snapshot_host_cli_home_meta(
+    cli: str | None = None,
+    *,
+    real_home: Path | None = None,
+    base_env: Mapping[str, str] | None = None,
+) -> dict[str, Any]:
     """Collect host CLI-home metadata only (existence, mtime_ns, ino, size). Never reads credentials."""
     home = Path(real_home).expanduser() if real_home is not None else Path.home()
     if cli is None or str(cli).strip() == "":
-        return _snapshot_all_host_cli_homes_meta(home)
-    return _snapshot_single_cli_home(cli, home)
+        return _snapshot_all_host_cli_homes_meta(home, base_env=base_env)
+    return _snapshot_single_cli_home(cli, home, base_env=base_env)
 
 
-def snapshot_all_host_cli_homes_meta(*, real_home: Path | None = None) -> dict[str, Any]:
-    """Snapshot all protected host CLI homes. Alias of snapshot_host_cli_home_meta(None)."""
-    return snapshot_host_cli_home_meta(None, real_home=real_home)
+def snapshot_all_host_cli_homes_meta(
+    *,
+    real_home: Path | None = None,
+    base_env: Mapping[str, str] | None = None,
+) -> dict[str, Any]:
+    """Snapshot all protected host CLI homes (including env-overridden homes like CODEX_HOME)."""
+    return snapshot_host_cli_home_meta(None, real_home=real_home, base_env=base_env)
 
 
 def _resolved_path(path: Path) -> Path:
@@ -538,10 +630,14 @@ def path_inside_protected_cli_home(
     home = _resolved_path(Path(real_home) if real_home is not None else Path.home())
     protected_roots: list[Path] = [_resolved_path(home / marker) for marker in _PROTECTED_CLI_HOME_MARKERS]
     src_env = os.environ if base_env is None else base_env
-    for var in _CLI_HOME_ENV_VARS:
+    for var in _protected_home_env_vars():
         raw_val = str(src_env.get(var) or "").strip()
-        if raw_val:
+        if not raw_val or "\x00" in raw_val:
+            continue
+        try:
             protected_roots.append(_resolved_path(Path(raw_val)))
+        except (OSError, ValueError):
+            continue
     return any(_path_is_same_or_inside(target, protected) for protected in protected_roots)
 
 
@@ -583,13 +679,13 @@ def build_sandbox_exec_profile(
         denied_paths.add(str(host_cli))
         lines.append(f'(deny file-write* (subpath "{_sbpl_quote(str(host_cli))}"))')
     src_env = os.environ if base_env is None else base_env
-    for var in _CLI_HOME_ENV_VARS:
+    for var in _protected_home_env_vars():
         raw_val = str(src_env.get(var) or "").strip()
-        if not raw_val:
+        if not raw_val or "\x00" in raw_val:
             continue
         try:
             ext_path = Path(raw_val).expanduser().resolve()
-        except OSError:
+        except (OSError, ValueError):
             continue
         ext_str = str(ext_path)
         if ext_str in denied_paths:
@@ -620,6 +716,11 @@ def _snapshot_truncated(snapshot: Mapping[str, Any] | None) -> bool:
     homes = snapshot.get("homes")
     if isinstance(homes, Mapping):
         for nested in homes.values():
+            if isinstance(nested, Mapping) and _snapshot_truncated(nested):
+                return True
+    extra = snapshot.get("extra")
+    if isinstance(extra, Mapping):
+        for nested in extra.values():
             if isinstance(nested, Mapping) and _snapshot_truncated(nested):
                 return True
     return False
@@ -734,7 +835,11 @@ def run_shadow_probe(
         before: dict[str, Any] = (
             {"scope": "all", "verification": "sandbox_exec_kernel", "truncated": False}
             if kernel_enforced
-            else snapshot_host_cli_home_meta(None)
+            else (
+                snapshot_host_cli_home_meta(None, base_env=base_env)
+                if base_env is not None
+                else snapshot_host_cli_home_meta(None)
+            )
         )
 
         runner = run_cmd or subprocess.run
@@ -779,7 +884,11 @@ def run_shadow_probe(
             after = dict(before)
             comparison = {"host_untouched": True, "verified": True, "truncated": False}
         else:
-            after = snapshot_host_cli_home_meta(None)
+            after = (
+                snapshot_host_cli_home_meta(None, base_env=base_env)
+                if base_env is not None
+                else snapshot_host_cli_home_meta(None)
+            )
             comparison = compare_host_cli_home_meta(before, after)
         host_untouched = bool(comparison["host_untouched"])
         raw = f"{stdout}\n{stderr}"

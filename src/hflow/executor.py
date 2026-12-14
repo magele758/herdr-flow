@@ -233,12 +233,14 @@ class HerdrFleetWorkerExecutor:
         in_str = False
         str_escape = False
         str_for_key = False
+        str_open_line = -1
         str_parts: list[str] = []
         in_num = False
         num_parts: list[str] = []
         pending_tok = ""
         buf_parts: list[str] = []
         syntax_error = False
+        unterminated_str_break_line: int | None = None
         first_popped_child_line: int | None = None
         num_re = cls._JSON_NUMBER_RE
         num_span_re = cls._JSON_NUM_SPAN_RE
@@ -285,6 +287,7 @@ class HerdrFleetWorkerExecutor:
             if idx > start and block_skip is not None and block_skip[idx]:
                 break
             entered_clean = (not in_str) and (not in_num) and (not pending_tok)
+            wrapped_str_open_line_on_idx = -1
             raw_seg = raw_lines[idx].rstrip("\r\n")
             buf_parts.append(raw_seg)
             seg = (pending_tok + raw_seg) if pending_tok else raw_seg
@@ -317,6 +320,8 @@ class HerdrFleetWorkerExecutor:
                     if closed_at < 0:
                         str_parts.append(seg[s_start:])
                         break
+                    if idx > str_open_line >= start:
+                        wrapped_str_open_line_on_idx = str_open_line
                     str_parts.append(seg[s_start:closed_at + 1])
                     raw_str_tok = "".join(str_parts)
                     str_parts.clear()
@@ -403,6 +408,7 @@ class HerdrFleetWorkerExecutor:
                             if k_end < 0:
                                 in_str = True
                                 str_for_key = True
+                                str_open_line = idx
                                 str_escape = False
                                 str_parts = [seg[pos:]]
                                 bs = 0
@@ -429,6 +435,7 @@ class HerdrFleetWorkerExecutor:
                             if k_end < 0:
                                 in_str = True
                                 str_for_key = True
+                                str_open_line = idx
                                 str_parts = [seg[pos:]]
                                 bs = 0
                                 j = sn - 1
@@ -554,6 +561,7 @@ class HerdrFleetWorkerExecutor:
                     if end_s < 0:
                         in_str = True
                         str_for_key = False
+                        str_open_line = idx
                         str_parts = [seg[pos:]]
                         bs = 0
                         j = sn - 1
@@ -613,6 +621,8 @@ class HerdrFleetWorkerExecutor:
                 break
 
             if syntax_error:
+                if wrapped_str_open_line_on_idx >= start:
+                    unterminated_str_break_line = wrapped_str_open_line_on_idx + 1
                 break
             idx += 1
 
@@ -628,16 +638,22 @@ class HerdrFleetWorkerExecutor:
             # are parsed even if a subsequent log/event line triggered syntax_error.
             prefix_count = first_popped_child_line - start
             return None, first_popped_child_line, "".join(buf_parts[:prefix_count]).strip()
+        if unterminated_str_break_line is not None and unterminated_str_break_line > start:
+            # String opened on `str_open_line` was truncated mid-string and collided with a quote
+            # inside a subsequent independent JSON object: resume right after `str_open_line`.
+            prefix_count = unterminated_str_break_line - start
+            return None, unterminated_str_break_line, "".join(buf_parts[:prefix_count]).strip()
         if syntax_error:
             if idx > start and entered_clean and pos <= first_non_ws_col:
                 # Error occurred at the very start of an independent line `idx`: stop before `idx`
                 # so standalone `{`, JSONL events, or plain-text quota lines on `idx` are preserved.
                 return None, idx, "".join(buf_parts[:-1]).strip()
             return None, idx + 1 if idx < n else idx, "".join(buf_parts).strip()
-        if in_str and idx > start + 1:
-            # Unterminated string never closed through EOF: only treat line `start` as the
-            # truncated JSON fragment so subsequent plain-text diagnostics remain scannable.
-            return None, start + 1, raw_lines[start].strip()
+        if in_str and str_open_line >= start and idx > str_open_line + 1:
+            # Unterminated string never closed through EOF: treat lines `start..str_open_line` as
+            # the truncated JSON fragment so subsequent plain-text diagnostics remain scannable.
+            prefix_count = (str_open_line + 1) - start
+            return None, str_open_line + 1, "".join(buf_parts[:prefix_count]).strip()
         return None, idx, "".join(buf_parts).strip()
 
     @classmethod

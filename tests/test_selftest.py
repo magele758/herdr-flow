@@ -8531,6 +8531,81 @@ class HerdrAppModProbeTests(unittest.TestCase):
                 self.assertEqual(ls_chk.status, "FAIL", msg=type(exc_obj).__name__)
                 self.assertEqual(ls_chk.failure_domain, "host_cli_home_truncated", msg=type(exc_obj).__name__)
 
+            # (s) vrd-a15e4a2c32fb regressions (both P1s):
+            # 1) command_execution truncated INSIDE unterminated aggregated_output string followed by
+            #    formatted 429 (space-before-colon OR typeless error) + trailing plain log OR JSONL.
+            for label, err_obj in (
+                (
+                    "space-colon",
+                    '{\n  "type" : "error",\n  "message": "HTTP 429 Too Many Requests"\n}\n',
+                ),
+                (
+                    "typeless",
+                    '{\n  "error": {"message": "HTTP 429 Too Many Requests"}\n}\n',
+                ),
+                (
+                    "brace-key",
+                    '{\n  "}": "x",\n  "type": "error",\n  "message": "HTTP 429 Too Many Requests"\n}\n',
+                ),
+            ):
+                for tail_name, tail_line in (
+                    ("plain", "plain trailing diagnostic\n"),
+                    ("jsonl", '{"type":"turn.started"}\n'),
+                ):
+                    unterm_blob = (
+                        '{"type":"item.completed","item":{"type":"command_execution","aggregated_output":"partial...\n'
+                        + err_obj
+                        + tail_line
+                    )
+                    self.assertTrue(
+                        HerdrFleetWorkerExecutor.detect_headless_success_quota(unterm_blob, ""),
+                        msg=f"{label}:{tail_name}",
+                    )
+                    self.assertTrue(
+                        HerdrFleetWorkerExecutor._detect_audit_quota(unterm_blob, ""),
+                        msg=f"{label}:{tail_name}",
+                    )
+
+            # 2) Explicit host `executors probe` and `live-smoke` detect mutations inside env-overridden
+            #    CLI homes such as `CODEX_HOME`.
+            custom_codex_home = Path(td) / "custom-codex-home"
+            custom_codex_home.mkdir(parents=True, exist_ok=True)
+            def _mutate_codex_home(cmd, **kw):
+                (custom_codex_home / "mutated.txt").write_text("changed", encoding="utf-8")
+                return subprocess.CompletedProcess(cmd, 0, "ok\n", "")
+            with (
+                mock.patch.object(Path, "home", return_value=probe_fake_home),
+                mock.patch.dict(os.environ, {"CODEX_HOME": str(custom_codex_home)}, clear=False),
+                mock.patch.object(cli_mod, "_executor_binary_available", return_value=True),
+                mock.patch.object(cli_mod.subprocess, "run", side_effect=_mutate_codex_home),
+                mock.patch.object(cli_mod, "_output") as out_mock2,
+            ):
+                rc_ch = cli_mod._cmd_executors_probe(host_probe_args, manifests_map)
+            self.assertNotEqual(rc_ch, 0)
+            ch_payload = out_mock2.call_args[0][1]
+            self.assertFalse(ch_payload.get("ok"))
+            self.assertFalse(ch_payload.get("host_untouched"))
+            self.assertEqual(ch_payload.get("reason"), "host_cli_home_mutated")
+
+            def _mutate_codex_home_smoke(cmd, **kw):
+                (custom_codex_home / "smoke-mutated.txt").write_text("changed", encoding="utf-8")
+                return subprocess.CompletedProcess(cmd, 0, "ok\n", "")
+            with (
+                mock.patch.object(Path, "home", return_value=probe_fake_home),
+                mock.patch.dict(os.environ, {"CODEX_HOME": str(custom_codex_home)}, clear=False),
+            ):
+                ch_smoke = sf_mod._run_live_smoke(
+                    smoke_cli_metas,
+                    smoke_runner="codex",
+                    ledger=None,
+                    record_incidents_flag=False,
+                    run_cmd=_mutate_codex_home_smoke,
+                    sandbox_mode="host",
+                    custom_run_cmd=True,
+                )
+            self.assertEqual(ch_smoke.status, "FAIL")
+            self.assertEqual(ch_smoke.failure_domain, "host_cli_home_mutated")
+
 
 if __name__ == "__main__":
     unittest.main()

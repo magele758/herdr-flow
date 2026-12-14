@@ -3658,6 +3658,12 @@ def _run_live_smoke(
             diag = "smoke_parse_error"
         elif proc.returncode == 0 and not nonce_in_assistant:
             diag = "smoke_echo_only" if nonce_in_raw else "smoke_parse_error"
+        _HOST_AND_SANDBOX_DOMAINS = {
+            "host_cli_home_mutated",
+            "host_cli_home_truncated",
+            "protected_host_cli_home",
+            "sandbox_exec_unused",
+        }
         if write_ledger is not None:
             health = rm.record_runtime_failure(
                 effective_runner_id,
@@ -3666,7 +3672,7 @@ def _run_live_smoke(
                 model_id=smoke_model,
                 policy=smoke_policy or None,
             )
-            dom = health.failure_domain or diag
+            dom = diag if diag in _HOST_AND_SANDBOX_DOMAINS else (health.failure_domain or diag)
             record_incident(
                 write_ledger,
                 text=out or f"live smoke exited {proc.returncode} without assistant nonce ({diag})",
@@ -3684,7 +3690,14 @@ def _run_live_smoke(
                 duration_ms=dur,
                 summary=f"Live smoke failed for {runner_id} (exit={proc.returncode}, {diag})",
                 detail=f"{diag}: {redact_incident_text(out)}",
-                failure_domain=diag if diag in {"smoke_echo_only", "smoke_parse_error", "policy_blocked", "model_not_found"} else "live_smoke",
+                failure_domain=(
+                    diag
+                    if diag in (
+                        _HOST_AND_SANDBOX_DOMAINS
+                        | {"smoke_echo_only", "smoke_parse_error", "policy_blocked", "model_not_found"}
+                    )
+                    else "live_smoke"
+                ),
             ),
             sandbox_mode=mode,
             host_untouched=host_untouched,
