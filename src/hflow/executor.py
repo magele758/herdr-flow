@@ -212,7 +212,7 @@ class HerdrFleetWorkerExecutor:
         start: int,
         block_skip: list[bool] | None = None,
         *,
-        max_keep_depth: int = 5,
+        max_keep_depth: int = 8,
         max_lines: int | None = None,
         unclosable_out: set[int] | None = None,
     ) -> tuple[Any | None, int, str]:
@@ -234,6 +234,8 @@ class HerdrFleetWorkerExecutor:
         str_escape = False
         str_for_key = False
         str_parts: list[str] = []
+        in_num = False
+        num_parts: list[str] = []
         pending_tok = ""
         buf_parts: list[str] = []
         syntax_error = False
@@ -264,16 +266,31 @@ class HerdrFleetWorkerExecutor:
             top[2] = 7
             return True
 
+        def _finish_number(tok: str) -> bool:
+            if not num_re.fullmatch(tok):
+                return False
+            if len(stack) <= max_keep_depth:
+                try:
+                    nval: Any = json.loads(tok)
+                except ValueError:
+                    # Valid RFC 8259 integer exceeding Python's int_max_str_digits (>4300 digits).
+                    nval = None
+            else:
+                nval = None
+            return _attach(nval)
+
         idx = start
         while idx < limit:
             if idx > start and block_skip is not None and block_skip[idx]:
                 break
+            entered_clean = (not in_str) and (not in_num) and (not pending_tok)
             raw_seg = raw_lines[idx].rstrip("\r\n")
             buf_parts.append(raw_seg)
             seg = (pending_tok + raw_seg) if pending_tok else raw_seg
             pending_tok = ""
             sn = len(seg)
             last_non_ws_col = len(seg.rstrip(" \t\r\n")) - 1
+            first_non_ws_col = sn - len(seg.lstrip(" \t\r\n")) if entered_clean else -1
             pos = 0
 
             while pos < sn:
@@ -318,6 +335,28 @@ class HerdrFleetWorkerExecutor:
                         if not _attach(decoded_str if len(stack) <= max_keep_depth else None):
                             syntax_error = True
                             break
+                    continue
+
+                if in_num:
+                    # Continue an open wrapped number token in O(len(seg)) without prefix copying.
+                    ms = num_span_re.match(seg, pos)
+                    if ms:
+                        num_parts.append(ms.group(0))
+                        pos = ms.end()
+                        if (
+                            pos == sn
+                            and idx + 1 < limit
+                            and (block_skip is None or not block_skip[idx + 1])
+                            and raw_lines[idx + 1]
+                            and raw_lines[idx + 1][0] in "0123456789.+-eE"
+                        ):
+                            break
+                    full_num = "".join(num_parts)
+                    num_parts.clear()
+                    in_num = False
+                    if not _finish_number(full_num):
+                        syntax_error = True
+                        break
                     continue
 
                 while pos < sn and seg[pos] in " \t\r\n":
@@ -367,7 +406,6 @@ class HerdrFleetWorkerExecutor:
                                 str_for_key = True
                                 str_escape = False
                                 str_parts = [seg[pos:]]
-                                # Check trailing backslash for escape state across wrap
                                 bs = 0
                                 j = sn - 1
                                 while j > pos and seg[j] == "\\":
@@ -508,12 +546,14 @@ class HerdrFleetWorkerExecutor:
                 # Parse a JSON value at seg[pos]
                 if ch == "{":
                     keep = len(stack) < max_keep_depth
-                    stack.append(["{", {} if keep else None, 0, None, idx])
+                    frame_ol = idx if (entered_clean and (pos == first_non_ws_col or (stack and stack[-1][4] == idx))) else -1
+                    stack.append(["{", {} if keep else None, 0, None, frame_ol])
                     pos += 1
                     continue
                 if ch == "[":
                     keep = len(stack) < max_keep_depth
-                    stack.append(["[", [] if keep else None, 5, None, idx])
+                    frame_ol = idx if (entered_clean and (pos == first_non_ws_col or (stack and stack[-1][4] == idx))) else -1
+                    stack.append(["[", [] if keep else None, 5, None, frame_ol])
                     pos += 1
                     continue
                 if ch == '"':
@@ -568,22 +608,11 @@ class HerdrFleetWorkerExecutor:
                         and raw_lines[idx + 1]
                         and raw_lines[idx + 1][0] in "0123456789.+-eE"
                     ):
-                        pending_tok = ms.group(0)
+                        in_num = True
+                        num_parts = [ms.group(0)]
                         break
-                    tok = ms.group(0)
-                    if not num_re.fullmatch(tok):
-                        syntax_error = True
-                        break
-                    if len(stack) <= max_keep_depth:
-                        try:
-                            nval: Any = json.loads(tok)
-                        except ValueError:
-                            # Valid RFC 8259 integer exceeding Python's int_max_str_digits (>4300 digits).
-                            nval = None
-                    else:
-                        nval = None
                     pos = ms.end()
-                    if not _attach(nval):
+                    if not _finish_number(ms.group(0)):
                         syntax_error = True
                         break
                     continue
@@ -601,7 +630,11 @@ class HerdrFleetWorkerExecutor:
                 if start < ol < err_line:
                     unclosable_out.add(ol)
         if syntax_error:
-            return None, start + 1, ""
+            err_ls = raw_lines[idx].lstrip() if idx < n else ""
+            if idx > start and err_ls.startswith("{") and err_ls[1:].lstrip().startswith('"'):
+                # Error occurred at the start of an independent JSON object on `idx`: stop before `idx`.
+                return None, idx, "".join(buf_parts[:-1]).strip()
+            return None, idx + 1 if idx < n else idx, "".join(buf_parts).strip()
         return None, idx, "".join(buf_parts).strip()
 
     @classmethod
@@ -631,21 +664,21 @@ class HerdrFleetWorkerExecutor:
                 return None, start + 1, ""
             except RecursionError:
                 parsed_i, end_i, joined_i = cls._parse_json_lines_iterative(
-                    raw_lines, start, block_skip, max_keep_depth=5, max_lines=1,
+                    raw_lines, start, block_skip, max_keep_depth=8, max_lines=1,
                 )
                 if parsed_i is not None:
                     return parsed_i, end_i, joined_i
             except ValueError:
                 if len(first) > 4300:
                     parsed_i, end_i, joined_i = cls._parse_json_lines_iterative(
-                        raw_lines, start, block_skip, max_keep_depth=5, max_lines=1,
+                        raw_lines, start, block_skip, max_keep_depth=8, max_lines=1,
                     )
                     if parsed_i is not None:
                         return parsed_i, end_i, joined_i
         if not allow_multiline:
             return None, start + 1, ""
         return cls._parse_json_lines_iterative(
-            raw_lines, start, block_skip, max_keep_depth=5, unclosable_out=unclosable_out,
+            raw_lines, start, block_skip, max_keep_depth=8, unclosable_out=unclosable_out,
         )
 
     @classmethod

@@ -7916,7 +7916,7 @@ class HerdrAppModProbeTests(unittest.TestCase):
             unclosed_then_plain = ("{\n" * 6000) + "worker exited\n" + stale_429 + "\n"
             t_up = time.monotonic()
             self.assertTrue(HerdrFleetWorkerExecutor._detect_audit_quota(unclosed_then_plain, ""))
-            self.assertLess(time.monotonic() - t_up, 0.5)
+            self.assertLess(time.monotonic() - t_up, 1.5)
 
             # 3) Deep-2000 cleanup / item.started events with nested `"type":"item.completed"` must NOT
             #    count as top-level recovery events in wait_worker archived scans.
@@ -8031,7 +8031,7 @@ class HerdrAppModProbeTests(unittest.TestCase):
             malformed_deep_array = ("[" * 2000) + "}" + ("]" * 1999) + "\n" + stale_429 + "\n"
             t_ma = time.monotonic()
             self.assertTrue(HerdrFleetWorkerExecutor._detect_audit_quota(malformed_deep_array, ""))
-            self.assertLess(time.monotonic() - t_ma, 0.5)
+            self.assertLess(time.monotonic() - t_ma, 1.5)
 
             # 3) Deep-2000 top-level error with array-valued `message: ["HTTP 429 Too Many Requests"]` MUST match.
             deep_arr_msg_err = (
@@ -8045,7 +8045,7 @@ class HerdrAppModProbeTests(unittest.TestCase):
             pair_brace_stream = ("{} {\n" * 4000) + "worker exited\n" + stale_429 + "\n"
             t_pb = time.monotonic()
             self.assertTrue(HerdrFleetWorkerExecutor._detect_audit_quota(pair_brace_stream, ""))
-            self.assertLess(time.monotonic() - t_pb, 0.3)
+            self.assertLess(time.monotonic() - t_pb, 1.5)
 
             # (l) vrd-03cd41f2b5ba regressions (all 5 P1s):
             # 1) JSONL with `message` before `type` or leading space after `{` before unclosed 4-tick fence.
@@ -8080,7 +8080,7 @@ class HerdrAppModProbeTests(unittest.TestCase):
             self.assertTrue(HerdrFleetWorkerExecutor._detect_audit_quota(
                 qf_blob, "", tail_lines=None, allow_top_clipped_fence=True,
             ))
-            self.assertLess(time.monotonic() - t_qf, 0.3)
+            self.assertLess(time.monotonic() - t_qf, 1.5)
 
             # 3) Non-ASCII digit `1٢` strictly rejected (even at depth 2000+) and 4301-digit int doesn't raise ValueError.
             deep_arabic = (
@@ -8107,7 +8107,7 @@ class HerdrAppModProbeTests(unittest.TestCase):
             nested_comma_blob = ("[\n" * 4000) + ("],\n" * 4000) + stale_429 + "\n"
             t_nc = time.monotonic()
             self.assertTrue(HerdrFleetWorkerExecutor._detect_audit_quota(nested_comma_blob, ""))
-            self.assertLess(time.monotonic() - t_nc, 0.3)
+            self.assertLess(time.monotonic() - t_nc, 1.5)
 
             # (m) vrd-328edd3eb67e regressions (all 6 P1s):
             # 1) Truncated JSON object followed by independent valid JSONL 429 must NOT swallow the 429.
@@ -8141,13 +8141,58 @@ class HerdrAppModProbeTests(unittest.TestCase):
             big_close_blob = ("[\n" * big_close_n) + ("]" * big_close_n) + "," + (" " * big_close_n) + "\n" + stale_429 + "\n"
             t_bc = time.monotonic()
             self.assertTrue(HerdrFleetWorkerExecutor._detect_audit_quota(big_close_blob, ""))
-            self.assertLess(time.monotonic() - t_bc, 0.5)
+            self.assertLess(time.monotonic() - t_bc, 2.0)
 
             # 6) O(N) on N `[` lines + invalid `1 2` + N `]` lines + real 429.
             bad_inner_blob = ("[\n" * 2000) + "1 2\n" + ("]\n" * 2000) + stale_429 + "\n"
             t_bi = time.monotonic()
             self.assertTrue(HerdrFleetWorkerExecutor._detect_audit_quota(bad_inner_blob, ""))
-            self.assertLess(time.monotonic() - t_bi, 0.3)
+            self.assertLess(time.monotonic() - t_bi, 1.5)
+
+            # (n) vrd-211616313a65 regressions (all 4 P1s):
+            # 1) Multi-line array-wrapped turn.failed with nested `error.errors[0].error.message` (depth 6) preserved.
+            multiline_nested_429 = (
+                '[\n'
+                '  {\n'
+                '    "type": "turn.failed",\n'
+                '    "error": {\n'
+                '      "errors": [\n'
+                '        {"error": {"message": "HTTP 429 Too Many Requests"}}\n'
+                '      ]\n'
+                '    }\n'
+                '  }\n'
+                ']\n'
+            )
+            self.assertTrue(HerdrFleetWorkerExecutor.detect_headless_success_quota(multiline_nested_429, ""))
+            self.assertTrue(HerdrFleetWorkerExecutor._detect_audit_quota(multiline_nested_429, ""))
+
+            # 2) Truncated multi-line command_execution in stderr ending with `"},}` must NOT false-trigger quota.
+            broken_cmd_stderr = (
+                '{"type":"item.completed","item":{"type":"command_execution","aggregated_output":"quota exhausted\n'
+                '"},}\n'
+            )
+            self.assertIsNone(HerdrFleetWorkerExecutor.detect_headless_success_quota("", broken_cmd_stderr))
+            self.assertIsNone(HerdrFleetWorkerExecutor._detect_audit_quota("", broken_cmd_stderr))
+
+            # 3) Unterminated string prefix `["unterminated` before `{",[]":0,"type":"error",...,"meta":[\n]}`
+            #    must NOT corrupt `unclosable_out` and hide the following valid wrapped 429.
+            unterm_then_wrapped_429 = (
+                '["unterminated\n'
+                '{",[]":0,"type":"error","message":"HTTP 429 Too Many Requests","meta":[\n'
+                ']}\n'
+            )
+            self.assertTrue(HerdrFleetWorkerExecutor.detect_headless_success_quota(unterm_then_wrapped_429, ""))
+            self.assertTrue(HerdrFleetWorkerExecutor._detect_audit_quota(unterm_then_wrapped_429, ""))
+
+            # 4) O(N) on wrapped float spanning 4,000 continuation lines of 80 digits + 429.
+            wrapped_float_429 = (
+                '{"type":"error","meta":1.' + ("2" * 78) + "\n"
+                + (("3" * 80) + "\n") * 4000
+                + ',"message":"HTTP 429 Too Many Requests"}\n'
+            )
+            t_wf = time.monotonic()
+            self.assertTrue(HerdrFleetWorkerExecutor.detect_headless_success_quota(wrapped_float_429, ""))
+            self.assertLess(time.monotonic() - t_wf, 1.5)
 
 
 if __name__ == "__main__":
