@@ -181,10 +181,11 @@ def quota_block_skip_mask(
 ) -> list[bool]:
     """Return a per-line boolean mask marking Markdown fenced code blocks and unified diffs.
 
-    Unified diff hunks (`@@ ... @@` / `diff --git` followed by diff lines) are masked first
-    so fenced code markers inside a diff hunk never terminate the hunk or pair with outside fences.
-    When `allow_top_clipped_fence=False` (complete process stdout/stderr starting at byte 0),
-    an unclosed bare fence after preamble prose opens a fenced block through EOF per CommonMark.
+    Unified diff hunks AND contiguous headerless diff runs are masked BEFORE Markdown fence
+    scanning so indented/prefixed fence lines inside diffs never open a Markdown fence across
+    the rest of the stream or terminate diff tracking. When `allow_top_clipped_fence=False`
+    (complete process stdout/stderr starting at byte 0), an unclosed bare fence after preamble
+    prose opens a fenced block through EOF per CommonMark.
     """
     total = len(raw_lines)
     diff_skip = [False] * total
@@ -200,6 +201,49 @@ def quota_block_skip_mask(
                 continue
             in_diff_hunk = False
 
+    # Mark contiguous headerless diff runs before fence parsing so single-space indented
+    # fence lines inside a headerless diff cannot open a real Markdown fence.
+    _diff_real_minus_re = re.compile(r"^-(?:\S| {2,}|\t)")
+    idx = 0
+    while idx < total:
+        if diff_skip[idx] or not (
+            raw_lines[idx].startswith((" ", "+", "-", "\\ No newline"))
+        ):
+            idx += 1
+            continue
+        run_start = idx
+        has_plus = False
+        has_minus = False
+        has_real_minus = False
+        change_positions: list[int] = []
+        while idx < total and not diff_skip[idx] and (
+            not raw_lines[idx] or raw_lines[idx].startswith((" ", "+", "-", "\\ No newline"))
+        ):
+            ln = raw_lines[idx]
+            if _QUOTA_DIFF_CHANGE_RE.match(ln):
+                change_positions.append(idx)
+                if ln.startswith("+"):
+                    has_plus = True
+                elif ln.startswith("-"):
+                    has_minus = True
+                    if _diff_real_minus_re.match(ln):
+                        has_real_minus = True
+            idx += 1
+        if not change_positions:
+            continue
+        first_chg, last_chg = change_positions[0], change_positions[-1]
+        is_deletion_hunk = has_real_minus or len(change_positions) >= 2
+        for pos in range(run_start, idx):
+            ln = raw_lines[pos]
+            if not ln:
+                continue
+            if ln.startswith(("+", "-", "\\ No newline")):
+                diff_skip[pos] = True
+            elif has_plus or is_deletion_hunk or (has_minus and first_chg <= pos <= last_chg) or (
+                ln.startswith(" ") and not ln.startswith("  ")
+            ):
+                diff_skip[pos] = True
+
     skip_idx = list(diff_skip)
     fences: list[tuple[int, str, int, bool]] = []
     for idx, raw_ln in enumerate(raw_lines):
@@ -210,17 +254,37 @@ def quota_block_skip_mask(
             marker, rest = m.group(1), m.group(2)
             fences.append((idx, marker[0], len(marker), not rest.strip()))
 
-    def _scan_fences(start_line: int) -> tuple[list[tuple[int, int]], tuple[int, str, int, bool] | None, int | None]:
+    def _scan_fences(
+        start_line: int,
+    ) -> tuple[list[tuple[int, int]], tuple[int, str, int, bool] | None, int | None, int | None]:
         spans: list[tuple[int, int]] = []
         open_fence: tuple[int, str, int, bool] | None = None
         longer_close: int | None = None
-        for f_idx, ch, flen, is_bare in fences:
+        clipped_before_lang: int | None = None
+        for pos_f, (f_idx, ch, flen, is_bare) in enumerate(fences):
             if f_idx < start_line:
                 continue
             if open_fence is None:
                 open_fence = (f_idx, ch, flen, is_bare)
                 continue
             o_idx, o_ch, o_len, o_bare = open_fence
+            if (
+                allow_top_clipped_fence
+                and not spans
+                and o_bare
+                and not is_bare
+                and ch == o_ch
+                and flen >= o_len
+                and any(raw_lines[i].strip() and not diff_skip[i] for i in range(start_line, o_idx))
+                and any(
+                    c_ch == ch and c_len >= flen and c_bare
+                    for _c_idx, c_ch, c_len, c_bare in fences[pos_f + 1:]
+                )
+            ):
+                # Bare fence with content above followed by a complete same-length language-tagged block
+                # in a scrolled capture -> the leading bare fence closed a scrolled-off block above.
+                clipped_before_lang = o_idx
+                break
             if ch == o_ch and flen >= o_len and is_bare:
                 if allow_top_clipped_fence and flen > o_len and longer_close is None and any(
                     raw_lines[i].strip() and not diff_skip[i] for i in range(start_line, o_idx)
@@ -228,11 +292,16 @@ def quota_block_skip_mask(
                     longer_close = f_idx
                 spans.append((o_idx, f_idx))
                 open_fence = None
-        return spans, open_fence, longer_close
+        return spans, open_fence, longer_close, clipped_before_lang
 
     scan_from = 0
     while scan_from < total:
-        spans, open_fence, longer_close = _scan_fences(scan_from)
+        spans, open_fence, longer_close, clipped_before_lang = _scan_fences(scan_from)
+        if clipped_before_lang is not None:
+            for i in range(scan_from, clipped_before_lang + 1):
+                skip_idx[i] = True
+            scan_from = clipped_before_lang + 1
+            continue
         if longer_close is not None:
             for i in range(scan_from, longer_close + 1):
                 skip_idx[i] = True
@@ -256,49 +325,6 @@ def quota_block_skip_mask(
             for i in range(open_fence[0], total):
                 skip_idx[i] = True
         break
-
-    # Mark contiguous headerless diff runs (contiguous lines starting with ' ', '+', '-', or '\ No newline'
-    # containing diff changes), skipping already-masked Markdown fences and diff hunks.
-    _diff_real_minus_re = re.compile(r"^-(?:\S| {2,}|\t)")
-    idx = 0
-    while idx < total:
-        if skip_idx[idx] or not (
-            raw_lines[idx].startswith((" ", "+", "-", "\\ No newline"))
-        ):
-            idx += 1
-            continue
-        run_start = idx
-        has_plus = False
-        has_minus = False
-        has_real_minus = False
-        change_positions: list[int] = []
-        while idx < total and not skip_idx[idx] and (
-            not raw_lines[idx] or raw_lines[idx].startswith((" ", "+", "-", "\\ No newline"))
-        ):
-            ln = raw_lines[idx]
-            if _QUOTA_DIFF_CHANGE_RE.match(ln):
-                change_positions.append(idx)
-                if ln.startswith("+"):
-                    has_plus = True
-                elif ln.startswith("-"):
-                    has_minus = True
-                    if _diff_real_minus_re.match(ln):
-                        has_real_minus = True
-            idx += 1
-        if not change_positions:
-            continue
-        first_chg, last_chg = change_positions[0], change_positions[-1]
-        is_deletion_hunk = has_real_minus or len(change_positions) >= 2
-        for pos in range(run_start, idx):
-            ln = raw_lines[pos]
-            if not ln:
-                continue
-            if ln.startswith(("+", "-", "\\ No newline")):
-                skip_idx[pos] = True
-            elif has_plus or is_deletion_hunk or (has_minus and first_chg <= pos <= last_chg) or (
-                ln.startswith(" ") and not ln.startswith("  ")
-            ):
-                skip_idx[pos] = True
     return skip_idx
 
 
@@ -675,7 +701,7 @@ class ResourceManager:
             add_dir = cli == "cursor-agent" and not unified_cursor
         has_model_flag = bool(str(meta.get("model_flag") or "").strip())
         effective_model = ""
-        if has_model_flag and (self.auto_adapt or configured_slot or has_pin or provider_governed or has_exec_policy) and not explicit and rule is not None:
+        if cli != "grok" and has_model_flag and (self.auto_adapt or configured_slot or has_pin or provider_governed or has_exec_policy) and not explicit and rule is not None:
             try:
                 resolved = stack.resolve_slot(
                     base,
@@ -733,6 +759,9 @@ class ResourceManager:
                     if resolved_out is not None:
                         resolved_out.append(resolved_grok)
                     resolved_model = resolved_grok.model_id
+                    effective_model = resolved_grok.effective_model or resolved_model
+                    if resolved_grok.model_family:
+                        family = "unknown" if resolved_grok.model_family.strip().lower() == "any" else resolved_grok.model_family
                 except Exception:
                     resolved_model = ""
                 model = resolved_model or default_model or model_stack.GROK_CLI_FALLBACK_MODEL

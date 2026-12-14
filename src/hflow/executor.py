@@ -129,34 +129,36 @@ class HerdrFleetWorkerExecutor:
         ev_type = str(event.get("type") or "")
         if ev_type:
             parts.append(ev_type)
-        def _append_scalar(val: Any) -> None:
-            if isinstance(val, str) and val.strip():
-                parts.append(val)
-            elif isinstance(val, int) and not isinstance(val, bool):
+        def _collect_error_value(val: Any, depth: int = 0) -> None:
+            if depth > 4 or val is None or isinstance(val, bool):
+                return
+            if isinstance(val, str):
+                if val.strip():
+                    parts.append(val)
+            elif isinstance(val, int):
                 parts.append(str(val))
+            elif isinstance(val, list):
+                for entry in val:
+                    _collect_error_value(entry, depth + 1)
+            elif isinstance(val, dict):
+                for k in (
+                    "error", "errors", "short_error", "message", "reason", "detail",
+                    "subtype", "code", "type", "text",
+                ):
+                    if k in val:
+                        _collect_error_value(val[k], depth + 1)
 
-        for key in ("error", "short_error", "message", "reason", "detail", "subtype", "code"):
-            val = event.get(key)
-            if isinstance(val, dict):
-                for nested_key in ("message", "error", "short_error", "type", "code", "reason", "detail"):
-                    _append_scalar(val.get(nested_key))
-            else:
-                _append_scalar(val)
-        errs = event.get("errors")
-        if isinstance(errs, list):
-            for entry in errs:
-                if isinstance(entry, dict):
-                    for nested_key in ("message", "error", "short_error", "type", "code", "reason", "detail"):
-                        _append_scalar(entry.get(nested_key))
-                else:
-                    _append_scalar(entry)
+        for key in ("error", "errors", "short_error", "message", "reason", "detail", "subtype", "code"):
+            if key in event:
+                _collect_error_value(event.get(key), depth=0)
         item = event.get("item")
         if isinstance(item, dict):
             item_type = str(item.get("type") or "")
             if item_type:
                 parts.append(item_type)
-            for key in ("error", "message", "text", "reason", "code"):
-                _append_scalar(item.get(key))
+            for key in ("error", "errors", "short_error", "message", "text", "reason", "code"):
+                if key in item:
+                    _collect_error_value(item.get(key), depth=0)
         return " ".join(parts)
 
     _NON_ERROR_JSONL_MARKERS = (
@@ -185,8 +187,12 @@ class HerdrFleetWorkerExecutor:
     )
 
     @staticmethod
-    def _consume_json_object_lines(raw_lines: list[str], start: int) -> tuple[Any | None, int, str]:
-        """Consume a single-line or arbitrarily wrapped JSON object/array starting at `raw_lines[start]`."""
+    def _consume_json_object_lines(
+        raw_lines: list[str],
+        start: int,
+        block_skip: list[bool] | None = None,
+    ) -> tuple[Any | None, int, str]:
+        """Consume a single-line or arbitrarily wrapped JSON object/array starting at `raw_lines[start]` in O(chars)."""
         n = len(raw_lines)
         first = raw_lines[start].strip()
         if not first or first[0] not in "{[":
@@ -201,6 +207,8 @@ class HerdrFleetWorkerExecutor:
         escape = False
         idx = start
         while idx < n:
+            if idx > start and block_skip is not None and block_skip[idx]:
+                break
             seg = raw_lines[idx].rstrip("\r\n")
             if idx > start and not in_str and depth == 0 and seg.lstrip().startswith(("{", "[")):
                 break
@@ -271,10 +279,7 @@ class HerdrFleetWorkerExecutor:
             starts_json_obj = first_ls.startswith("{")
             starts_valid_json_arr = False
             if first_ls.startswith("["):
-                scan_end = first_idx + 1
-                while scan_end < n and not block_skip[scan_end]:
-                    scan_end += 1
-                arr_parsed, _, _ = cls._consume_json_object_lines(raw_lines[first_idx:scan_end], 0)
+                arr_parsed, _, _ = cls._consume_json_object_lines(raw_lines, first_idx, block_skip)
                 starts_valid_json_arr = isinstance(arr_parsed, list)
             if not starts_json_obj and not starts_valid_json_arr:
                 head_parts: list[str] = []
@@ -282,8 +287,10 @@ class HerdrFleetWorkerExecutor:
                     if block_skip[k]:
                         break
                     seg = raw_lines[k].rstrip("\r\n")
-                    if k > first_idx and seg.lstrip().startswith("{"):
-                        break
+                    if k > first_idx:
+                        seg_ls = seg.lstrip()
+                        if seg_ls.startswith("{") and seg_ls[1:].lstrip().startswith('"'):
+                            break
                     head_parts.append(seg)
                     if seg.rstrip().endswith("}"):
                         joined_head = "".join(head_parts)
@@ -328,12 +335,7 @@ class HerdrFleetWorkerExecutor:
                 idx += 1
                 continue
             if line[0] in "{[":
-                # Limit wrapped JSON consumption to contiguous non-skipped lines.
-                scan_end = idx + 1
-                while scan_end < n and not block_skip[scan_end]:
-                    scan_end += 1
-                sub_parsed, sub_rel_end, joined = cls._consume_json_object_lines(raw_lines[idx:scan_end], 0)
-                end_idx = idx + sub_rel_end
+                sub_parsed, end_idx, joined = cls._consume_json_object_lines(raw_lines, idx, block_skip)
                 if sub_parsed is not None:
                     events = sub_parsed if isinstance(sub_parsed, list) else [sub_parsed]
                     emitted_error = False
@@ -1086,11 +1088,10 @@ class HerdrFleetWorkerExecutor:
                             archived = Path(log_path).read_text(encoding="utf-8", errors="replace")
                         except OSError:
                             archived = ""
-                        tail = "\n".join(archived.splitlines()[-80:])
                         if status in ("ERROR", "FAILED_STARTUP"):
-                            matched = self._detect_screen_quota(tail)
+                            matched = self._detect_screen_quota(archived)
                         else:
-                            matched = self._detect_audit_quota(tail, "", allow_top_clipped_fence=True)
+                            matched = self._detect_audit_quota(archived, "", allow_top_clipped_fence=True)
                         if matched:
                             redacted = self._redact_quota_text(matched)
                             details.update(

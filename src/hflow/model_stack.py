@@ -3257,6 +3257,8 @@ def effective_canary_rule(
     """
     if rule is None or not str(rule.canary_model or "").strip():
         return None
+    if canonical_slot(rule.slot) == "grok" or _normalize_cli_name(rule.cli) == "grok":
+        return None
     ms_cfg = stack._ms_config()
     if resolved is not None:
         if resolved.pinned:
@@ -3312,6 +3314,8 @@ def effective_slot_policy(
     if resolved is not None:
         if resolved.pinned:
             return "pin"
+        if canonical_slot(rule.slot) == "grok" or _normalize_cli_name(rule.cli) == "grok":
+            return "track_family"
         if rule.policy == "pin":
             restored = _restored_pin_policy(ms_cfg, rule.slot, rule.policy)
             if restored and restored != "pin":
@@ -3323,8 +3327,11 @@ def effective_slot_policy(
                 rule.slot,
                 refresh=False,
                 unified_cursor=unified_cursor if rule.cli == "cursor-agent" else None,
+                attempt_id=attempt_id,
             )
-            return effective_slot_policy(stack, rule, resolved=probe_res, unified_cursor=unified_cursor)
+            return effective_slot_policy(
+                stack, rule, resolved=probe_res, unified_cursor=unified_cursor, attempt_id=attempt_id,
+            )
         except Exception:
             pass
     return rule.effective_policy(pinned=False)

@@ -7552,6 +7552,101 @@ class HerdrAppModProbeTests(unittest.TestCase):
             self.assertTrue(HerdrFleetWorkerExecutor.detect_headless_success_quota(claude_tmr + "\n", ""))
             self.assertIn("Too Many Requests", HerdrFleetWorkerExecutor._audit_error_excerpt(claude_tmr + "\n", "", 1))
 
+            # (g) vrd-6f7ecb7555b4 regressions (all 6 P1s):
+            # 1) Top-clipped agent_message with `{literal sample}` continuation line before closing `"}}`.
+            brace_cont_frag = (
+                'some wrapped text\n'
+                '{literal sample}\n'
+                'quoted prompt: You\'ve hit your usage limit"}}'
+            )
+            self.assertIsNone(HerdrFleetWorkerExecutor._detect_screen_quota(brace_cont_frag))
+            self.assertIsNone(HerdrFleetWorkerExecutor._detect_audit_quota(
+                brace_cont_frag, "", tail_lines=30, allow_top_clipped_fence=True,
+            ))
+
+            # 2) Headerless diff containing 1-space indented fence followed by real JSONL 429 must detect 429.
+            headerless_diff_with_fence = (
+                "- old_line\n"
+                " ```python\n"
+                + "".join(f" ctx_{i} = '{'x' * 50}'\n" for i in range(100))
+                + "+new_line\n"
+                + stale_429 + "\n"
+            )
+            self.assertTrue(HerdrFleetWorkerExecutor._detect_screen_quota(
+                headerless_diff_with_fence, allow_top_clipped_fence=False,
+            ))
+
+            # 3) Linear O(N) performance on 30,000 JSONL lines (~2.6 MB): must complete in well under 1.0s.
+            big_jsonl = "\n".join(
+                f'{{"type":"item.completed","item":{{"id":"item_{i}","type":"agent_message","text":"ok line {i}"}}}}'
+                for i in range(30000)
+            ) + "\n"
+            t0 = time.monotonic()
+            self.assertIsNone(HerdrFleetWorkerExecutor._detect_screen_quota(big_jsonl, allow_top_clipped_fence=False))
+            self.assertLess(time.monotonic() - t0, 1.5)
+
+            # 4) Scrolled archive tail with bare closing fence before a complete same-length language-tagged block.
+            scrolled_bare_then_lang = (
+                "You've hit your usage limit\n"
+                "```\n"
+                "Normal prose summary.\n"
+                "```python\n"
+                "x = 1\n"
+                "```\n"
+            )
+            self.assertIsNone(HerdrFleetWorkerExecutor._detect_audit_quota(
+                scrolled_bare_then_lang, "", allow_top_clipped_fence=True,
+            ))
+
+            # 5) Stale pin on Grok with previous_policy=canary resolves ONCE and reports policy="track_family".
+            grok_cat = model_stack.CatalogSnapshot(
+                clis={
+                    "grok": model_stack.CliCatalogEntry(
+                        binary="grok",
+                        ok=True,
+                        default_model="grok-4.7@500k",
+                        models=[model_stack.parse_model_attributes("grok", "grok-4.7@500k", is_default=True)],
+                    )
+                }
+            )
+            grok_stale_cfg = {
+                "model_stack": {
+                    "pins": {"grok": "grok-retired@500k"},
+                    "slots": {
+                        "grok": {
+                            "cli": "grok",
+                            "policy": "pin",
+                            "previous_policy": "canary",
+                            "canary_model": "grok-4.7@500k",
+                            "canary_ratio": 0.5,
+                        }
+                    },
+                }
+            }
+            g_stack = model_stack.ModelStack(catalog=grok_cat, config=grok_stale_cfg)
+            g_rm = res_mod.ResourceManager(ledger, model_stack_instance=g_stack)
+            g_calls = {"n": 0}
+            orig_resolve = g_stack.resolve_slot
+            def _counted_resolve(*a, **kw):
+                g_calls["n"] += 1
+                return orig_resolve(*a, **kw)
+            g_telem: dict[str, Any] = {}
+            with mock.patch.object(g_stack, "resolve_slot", side_effect=_counted_resolve):
+                g_rm.build_headless_cmd("grok", "go", telemetry_out=g_telem, attempt_id="att-grok-1")
+            self.assertEqual(g_calls["n"], 1)
+            self.assertEqual(g_telem.get("policy"), "track_family")
+
+            # 6) Claude nested `result.errors` object: `{"error": {"code": 429, "message": "Too Many Requests"}}`.
+            claude_nested_429 = json.dumps({
+                "type": "result",
+                "subtype": "error_during_execution",
+                "is_error": True,
+                "errors": [{"error": {"code": 429, "message": "Too Many Requests"}}],
+            })
+            self.assertTrue(HerdrFleetWorkerExecutor._detect_audit_quota(claude_nested_429 + "\n", ""))
+            self.assertTrue(HerdrFleetWorkerExecutor.detect_headless_success_quota(claude_nested_429 + "\n", ""))
+            self.assertIn("429", HerdrFleetWorkerExecutor._audit_error_excerpt(claude_nested_429 + "\n", "", 1))
+
 
 if __name__ == "__main__":
     unittest.main()

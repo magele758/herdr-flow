@@ -2321,7 +2321,7 @@ def _interactive_runner_command(
     resolved_quota_bucket = ""
     resolved_policy = ""
     resolved_native_omp = False
-    if not explicit and (has_model_flag or requires_omp_model):
+    if cli != "grok" and not explicit and (has_model_flag or requires_omp_model):
         pinned = bool(slot_pin_model(stack, slot))
         has_exec_policy = bool(meta.get("disabled_models") or stack._global_exclude_patterns())
         governed = rule is not None and (
