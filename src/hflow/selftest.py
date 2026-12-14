@@ -3395,6 +3395,7 @@ def _run_live_smoke(
                     host_untouched=host_untouched,
                 )
         smoke_binary = str(smoke_meta.get("binary") or effective_profile.binary or "")
+        incident_binary = str(canonical_cli or smoke_binary or "")
         smoke_model = str(model_slug or smoke_meta.get("model_id") or effective_profile.model_id or "")
         smoke_policy = "explicit" if model_slug else str(smoke_meta.get("policy") or "")
         target_cmd_model = model_slug or (smoke_model if (mode == "shadow" and runner_id != "mock") else "")
@@ -3558,12 +3559,13 @@ def _run_live_smoke(
                         binary=smoke_binary,
                         model_id=smoke_model,
                         policy=smoke_policy or None,
+                        record_incident=False,
                     )
                     record_incident(
                         write_ledger,
                         text=f"Live smoke for {effective_runner_id} timed out and violated host isolation ({host_dom}): {exc}",
                         runner_id=effective_runner_id,
-                        binary=smoke_binary,
+                        binary=incident_binary,
                         model_id=smoke_model,
                         source="live_smoke",
                         failure_domain=host_dom,
@@ -3589,12 +3591,13 @@ def _run_live_smoke(
                     binary=smoke_binary,
                     model_id=smoke_model,
                     policy=smoke_policy or None,
+                    record_incident=False,
                 )
                 record_incident(
                     write_ledger,
                     text=f"Live smoke timed out for {effective_runner_id}: {exc}",
                     runner_id=effective_runner_id,
-                    binary=smoke_binary,
+                    binary=incident_binary,
                     model_id=smoke_model,
                     source="live_smoke",
                     failure_domain="probe_timeout",
@@ -3625,12 +3628,13 @@ def _run_live_smoke(
                         binary=smoke_binary,
                         model_id=smoke_model,
                         policy=smoke_policy or None,
+                        record_incident=False,
                     )
                     record_incident(
                         write_ledger,
                         text=f"Live smoke for {effective_runner_id} failed and violated host isolation ({host_dom}): {err_label}",
                         runner_id=effective_runner_id,
-                        binary=smoke_binary,
+                        binary=incident_binary,
                         model_id=smoke_model,
                         source="live_smoke",
                         failure_domain=host_dom,
@@ -3656,12 +3660,13 @@ def _run_live_smoke(
                     binary=smoke_binary,
                     model_id=smoke_model,
                     policy=smoke_policy or None,
+                    record_incident=False,
                 )
                 record_incident(
                     write_ledger,
                     text=f"Live smoke for {effective_runner_id} failed ({err_label})",
                     runner_id=effective_runner_id,
-                    binary=smoke_binary,
+                    binary=incident_binary,
                     model_id=smoke_model,
                     source="live_smoke",
                     failure_domain="cli_compat",
@@ -3706,6 +3711,9 @@ def _run_live_smoke(
             and not sandbox_missing
             and probe_reason not in {"protected_host_cli_home", "host_cli_home_mutated", "host_cli_home_truncated"}
         ):
+            if write_ledger is not None and hasattr(write_ledger, "resolve_incidents_for_binary"):
+                for bin_key in dict.fromkeys(b for b in (incident_binary, smoke_binary) if b):
+                    write_ledger.resolve_incidents_for_binary(bin_key, ("cli_flag_drift", "cli_flag_deprecation"))
             return _annotate_live_smoke_result(
                 CheckResult(
                     id="l2.live_smoke",
@@ -3751,13 +3759,14 @@ def _run_live_smoke(
                 binary=smoke_binary,
                 model_id=smoke_model,
                 policy=smoke_policy or None,
+                record_incident=False,
             )
             dom = diag if diag in _HOST_AND_SANDBOX_DOMAINS else (health.failure_domain or diag)
             record_incident(
                 write_ledger,
                 text=out or f"live smoke exited {proc.returncode} without assistant nonce ({diag})",
                 runner_id=effective_runner_id,
-                binary=smoke_binary,
+                binary=incident_binary,
                 model_id=smoke_model,
                 source="live_smoke",
                 failure_domain=dom,
@@ -3949,7 +3958,9 @@ def run_l2_probes(
                     failure_domain="cli_flag_deprecation",
                 )
             elif chk.status == "PASS":
-                ledger.resolve_incidents_for_binary(binary, ("cli_flag_drift", "cli_flag_deprecation"))
+                cfg_bin_val = configured_bins.get(binary, "")
+                for bin_key in dict.fromkeys(b for b in (binary, cfg_bin_val) if b):
+                    ledger.resolve_incidents_for_binary(bin_key, ("cli_flag_drift", "cli_flag_deprecation"))
 
     if not installed_names:
         results.append(

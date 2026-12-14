@@ -161,6 +161,30 @@ class HerdrFleetWorkerExecutor:
                     _collect_error_value(item.get(key), depth=0)
         return " ".join(parts)
 
+    @staticmethod
+    def _reject_json_constant(token: str) -> Any:
+        raise ValueError(f"Non-RFC8259 JSON constant: {token}")
+
+    @staticmethod
+    def _is_errorish_json_event(event: dict[str, Any]) -> bool:
+        ev_type = str(event.get("type") or "").strip().lower()
+        item = event.get("item") if isinstance(event.get("item"), dict) else {}
+        item_type = str(item.get("type") or "").strip().lower()
+        if ev_type in {"assistant", "user", "system", "init", "thread.started", "turn.started", "item.started"}:
+            return False
+        if ev_type == "item.completed" and item_type == "agent_message":
+            return False
+        return (
+            ev_type in {"error", "turn.failed", "rate_limit", "rate_limit_event"}
+            or "rate_limit" in ev_type
+            or ev_type.endswith(".failed")
+            or ev_type.endswith("_failed")
+            or bool(event.get("is_error"))
+            or item_type in {"error", "turn.failed"}
+            or (ev_type == "result" and bool(event.get("is_error") or event.get("error") or event.get("errors")))
+            or (not ev_type and bool(event.get("error") or event.get("short_error")))
+        )
+
     _NON_ERROR_JSONL_MARKERS = (
         '"command_execution"',
         '"aggregated_output"',
@@ -247,9 +271,27 @@ class HerdrFleetWorkerExecutor:
         syntax_error = False
         collided_str_open_line: int | None = None
         wrapped_str_closes_since_reset = 0
-        first_popped_child_line: int | None = None
+        first_popped_error_child_line: int | None = None
         num_re = cls._JSON_NUMBER_RE
         num_span_re = cls._JSON_NUM_SPAN_RE
+
+        def _record_popped_child(frame: list[Any], col: int) -> None:
+            nonlocal first_popped_error_child_line
+            ol = frame[4]
+            if ol > start and (not stack or stack[-1][4] != ol):
+                fval = frame[1]
+                has_err = False
+                if isinstance(fval, dict):
+                    has_err = cls._is_errorish_json_event(fval)
+                elif isinstance(fval, list):
+                    has_err = any(
+                        isinstance(el, dict) and cls._is_errorish_json_event(el)
+                        for el in fval
+                    )
+                if has_err and (first_popped_error_child_line is None or ol < first_popped_error_child_line):
+                    first_popped_error_child_line = ol
+                if unclosable_out is not None and col < last_non_ws_col:
+                    unclosable_out.add(ol)
 
         def _attach(val: Any) -> bool:
             nonlocal has_root, root_val
@@ -392,12 +434,7 @@ class HerdrFleetWorkerExecutor:
                                 col = pos
                                 pos += 1
                                 frame = stack.pop()
-                                ol = frame[4]
-                                if ol > start and (not stack or stack[-1][4] != ol):
-                                    if first_popped_child_line is None or ol < first_popped_child_line:
-                                        first_popped_child_line = ol
-                                    if unclosable_out is not None and col < last_non_ws_col:
-                                        unclosable_out.add(ol)
+                                _record_popped_child(frame, col)
                                 if not _attach(frame[1]):
                                     syntax_error = True
                                     break
@@ -478,12 +515,7 @@ class HerdrFleetWorkerExecutor:
                                 col = pos
                                 pos += 1
                                 frame = stack.pop()
-                                ol = frame[4]
-                                if ol > start and (not stack or stack[-1][4] != ol):
-                                    if first_popped_child_line is None or ol < first_popped_child_line:
-                                        first_popped_child_line = ol
-                                    if unclosable_out is not None and col < last_non_ws_col:
-                                        unclosable_out.add(ol)
+                                _record_popped_child(frame, col)
                                 if not _attach(frame[1]):
                                     syntax_error = True
                                     break
@@ -504,12 +536,7 @@ class HerdrFleetWorkerExecutor:
                                 col = pos
                                 pos += 1
                                 frame = stack.pop()
-                                ol = frame[4]
-                                if ol > start and (not stack or stack[-1][4] != ol):
-                                    if first_popped_child_line is None or ol < first_popped_child_line:
-                                        first_popped_child_line = ol
-                                    if unclosable_out is not None and col < last_non_ws_col:
-                                        unclosable_out.add(ol)
+                                _record_popped_child(frame, col)
                                 if not _attach(frame[1]):
                                     syntax_error = True
                                     break
@@ -531,12 +558,7 @@ class HerdrFleetWorkerExecutor:
                                 col = pos
                                 pos += 1
                                 frame = stack.pop()
-                                ol = frame[4]
-                                if ol > start and (not stack or stack[-1][4] != ol):
-                                    if first_popped_child_line is None or ol < first_popped_child_line:
-                                        first_popped_child_line = ol
-                                    if unclosable_out is not None and col < last_non_ws_col:
-                                        unclosable_out.add(ol)
+                                _record_popped_child(frame, col)
                                 if not _attach(frame[1]):
                                     syntax_error = True
                                     break
@@ -641,8 +663,8 @@ class HerdrFleetWorkerExecutor:
 
         recovery_line: int | None = None
         used_str_recovery = False
-        if first_popped_child_line is not None and first_popped_child_line > start:
-            recovery_line = first_popped_child_line
+        if first_popped_error_child_line is not None and first_popped_error_child_line > start:
+            recovery_line = first_popped_error_child_line
         if (
             syntax_error
             and collided_str_open_line is not None
@@ -700,7 +722,7 @@ class HerdrFleetWorkerExecutor:
             return None, start + 1, ""
         if len(first) >= 2 and first[-1] in "}]":
             try:
-                parsed = json.loads(first)
+                parsed = json.loads(first, parse_constant=cls._reject_json_constant)
                 if isinstance(parsed, (dict, list)):
                     return parsed, start + 1, first
                 return None, start + 1, ""
@@ -889,16 +911,7 @@ class HerdrFleetWorkerExecutor:
                             continue
                         if ev_type in {"user", "system", "init", "thread.started", "turn.started", "item.started"}:
                             continue
-                        errorish = (
-                            ev_type in {"error", "turn.failed", "rate_limit", "rate_limit_event"}
-                            or "rate_limit" in ev_type
-                            or ev_type.endswith(".failed")
-                            or ev_type.endswith("_failed")
-                            or bool(event.get("is_error"))
-                            or item_type in {"error", "turn.failed"}
-                            or (ev_type == "result" and bool(event.get("is_error") or event.get("error") or event.get("errors")))
-                            or (not ev_type and bool(event.get("error") or event.get("short_error")))
-                        )
+                        errorish = cls._is_errorish_json_event(event)
                         if not errorish:
                             if ev_type in {"item.completed", "turn.completed", "result"}:
                                 saw_recovery = True

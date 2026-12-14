@@ -8975,6 +8975,84 @@ class HerdrAppModProbeTests(unittest.TestCase):
                         for i in os_incs
                     ), msg=f"{mode_name}:{exc_name} -> {os_incs}")
 
+            # (w) vrd-0c131845f349 regressions (all 3 P1s):
+            # 1) Standalone popped non-error child (`"metadata":\n{"foo":"bar"},`) before a closed
+            #    multi-line `aggregated_output` + EOF mid-literal/number must NOT rewind and expose
+            #    inner `insufficient_quota`.
+            for eof_tail in ('"exit_code":n', '"exit_code":-', '"exit_code":12.'):
+                meta_eof_blob = (
+                    '{"type":"item.completed","item":{"id":"1","type":"command_execution","metadata":\n'
+                    '{"foo":"bar"},\n'
+                    '"aggregated_output":"line1\n'
+                    'insufficient_quota\n'
+                    'line2",' + eof_tail
+                )
+                self.assertIsNone(
+                    HerdrFleetWorkerExecutor._detect_audit_quota(meta_eof_blob, ""),
+                    msg=f"meta-eof:{eof_tail}",
+                )
+                self.assertIsNone(
+                    HerdrFleetWorkerExecutor.detect_headless_success_quota("", meta_eof_blob),
+                    msg=f"meta-eof:{eof_tail}",
+                )
+
+            # 2) Non-RFC-8259 single-line JSON (`NaN`/`Infinity`) must be rejected by the single-line
+            #    fast path just like the iterative parser, so it cannot act as a top-clipped boundary.
+            for bad_const in ("NaN", "Infinity", "-Infinity"):
+                nan_next_blob = (
+                    '{a {b\n'
+                    'insufficient_quota\n'
+                    '  "\n'
+                    '  }\n'
+                    '  }\n'
+                    f'{{"type":"turn.started","n":{bad_const}}}\n'
+                )
+                self.assertTrue(
+                    HerdrFleetWorkerExecutor._detect_audit_quota(nan_next_blob, ""),
+                    msg=f"const:{bad_const}",
+                )
+                self.assertTrue(
+                    HerdrFleetWorkerExecutor.detect_headless_success_quota("", nan_next_blob),
+                    msg=f"const:{bad_const}",
+                )
+
+            # 3) Live smoke EPERM/ETIMEDOUT with custom wrapper binary (`/opt/custom/my-codex`) AND
+            #    default binary records ONLY canonical `cli_flag_drift` (no stray `startup_fatal` /
+            #    `probe_timeout` duplicate from `record_runtime_failure`), and L2 / live-smoke PASS
+            #    auto-resolves ALL open incidents cleanly.
+            wrap_hf = Path(td) / "wrap-hflow"
+            wrap_hf.mkdir(parents=True, exist_ok=True)
+            (wrap_hf / "config.json").write_text(
+                json.dumps({"executors": {"codex": {"bin": "/opt/custom/my-codex"}}}),
+                encoding="utf-8",
+            )
+            wrap_ledger = _IncLedger(wrap_hf / "inc-wrap.db", wrap_hf / "runs")
+            with (
+                mock.patch.object(Path, "home", return_value=probe_fake_home),
+                mock.patch.dict(os.environ, {"HFLOW_HOME": str(wrap_hf)}, clear=False),
+            ):
+                for exc_inst in (
+                    PermissionError(_errno.EPERM, "Operation not permitted"),
+                    OSError(_errno.ETIMEDOUT, "Operation timed out"),
+                ):
+                    sf_mod._run_live_smoke(
+                        smoke_cli_metas,
+                        smoke_runner="codex",
+                        ledger=wrap_ledger,
+                        record_incidents_flag=True,
+                        run_cmd=lambda *_a, _e=exc_inst, **_k: (_ for _ in ()).throw(_e),
+                        sandbox_mode="shadow",
+                        custom_run_cmd=True,
+                    )
+                open_before = wrap_ledger.list_incidents(status="open")
+                self.assertTrue(open_before)
+                self.assertTrue(
+                    all(i.get("category") == "cli_flag_drift" and i.get("binary") == "codex" for i in open_before),
+                    open_before,
+                )
+                wrap_ledger.resolve_incidents_for_binary("codex", ("cli_flag_drift", "cli_flag_deprecation"))
+                self.assertEqual(wrap_ledger.list_incidents(status="open"), [])
+
 
 if __name__ == "__main__":
     unittest.main()

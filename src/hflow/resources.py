@@ -1386,6 +1386,7 @@ class ResourceManager:
         binary: str | None = None,
         model_id: str | None = None,
         policy: str | None = None,
+        record_incident: bool = True,
     ) -> RunnerHealth:
         """Classify a runtime failure and persist its host-specific backoff."""
         runner_id = _runner_id(runner_id)
@@ -1407,20 +1408,21 @@ class ResourceManager:
                 break
         if health is None:
             health = self._store_failure(health_key, reason, host_id, "", "degraded", 30)
-        try:
-            from . import selftest
-            selftest.record_incident(
-                self.ledger,
-                text=reason,
-                runner_id=runner_id,
-                binary=resolved_binary,
-                model_id=resolved_model,
-                host_id=host_id,
-                source="runtime_failure",
-                failure_domain=health.failure_domain,
-            )
-        except Exception:
-            pass
+        if record_incident:
+            try:
+                from . import selftest
+                selftest.record_incident(
+                    self.ledger,
+                    text=reason,
+                    runner_id=runner_id,
+                    binary=resolved_binary,
+                    model_id=resolved_model,
+                    host_id=host_id,
+                    source="runtime_failure",
+                    failure_domain=health.failure_domain,
+                )
+            except Exception:
+                pass
         return health
 
     def _probe_profile_health(self, profile: RunnerProfile) -> RunnerHealth:
