@@ -8194,6 +8194,83 @@ class HerdrAppModProbeTests(unittest.TestCase):
             self.assertTrue(HerdrFleetWorkerExecutor.detect_headless_success_quota(wrapped_float_429, ""))
             self.assertLess(time.monotonic() - t_wf, 1.5)
 
+            # (o) vrd-b45d3ac43d05 regressions (both P1s):
+            # 1) Truncated command_execution missing closing `}}` followed by standalone `{` pretty-printed
+            #    JSON 429 OR independent plain-text quota error must preserve and detect the quota error.
+            trunc_cmd_then_pretty_429 = (
+                '{"type":"item.completed","item":{"type":"command_execution","aggregated_output":"ok"\n'
+                '{\n'
+                '  "type": "error",\n'
+                '  "message": "HTTP 429 Too Many Requests"\n'
+                '}\n'
+            )
+            self.assertTrue(HerdrFleetWorkerExecutor.detect_headless_success_quota(trunc_cmd_then_pretty_429, ""))
+            self.assertTrue(HerdrFleetWorkerExecutor._detect_audit_quota(trunc_cmd_then_pretty_429, ""))
+
+            trunc_cmd_then_plain_quota = (
+                '{"type":"item.completed","item":{"type":"command_execution","aggregated_output":"ok"\n'
+                "Error: You've hit your usage limit\n"
+            )
+            self.assertTrue(HerdrFleetWorkerExecutor._detect_audit_quota(trunc_cmd_then_plain_quota, ""))
+
+            # 2) macOS L2 shadow TOCTOU: if initial `is_sandbox_exec_available()` succeeds but
+            #    `wrap_sandbox_exec_cmd()` fails at wrap time, discovery must NOT keep real HOME
+            #    and MUST fall back to before/after host CLI home snapshots (failing on mutation).
+            from hflow import selftest as sf_mod
+            snap_calls = {"n": 0}
+            seen_envs: list[dict[str, str]] = []
+            def _toctou_snap():
+                snap_calls["n"] += 1
+                # Odd = before, Even = after (simulate mutation on after!)
+                return {
+                    "truncated": False,
+                    "homes": {"cursor-agent": {"exists": True, "mtime_ns": snap_calls["n"], "truncated": False}},
+                }
+            def _toctou_discover(clis=None, which=None, run_cmd=None):
+                res = run_cmd(["/usr/local/bin/cursor-agent", "--list-models"])
+                return model_stack.CatalogSnapshot()
+            real_home_str = str(Path.home())
+            def _fake_real_run(cmd, **kwargs):
+                seen_envs.append(dict(kwargs.get("env") or {}))
+                return subprocess.CompletedProcess(cmd, 0, "grok-4.7@500k\n", "")
+            with (
+                mock.patch.object(sf_mod, "_is_real_subprocess_runner", return_value=True),
+                mock.patch.object(shadow_sandbox, "is_sandbox_exec_available", side_effect=[True, False, False, False]),
+                mock.patch.object(sf_mod, "_snapshot_all_host_cli_homes", side_effect=_toctou_snap),
+                mock.patch.object(model_stack, "discover_all_clis", side_effect=_toctou_discover),
+            ):
+                toctou_checks = sf_mod._probe_models_with_stack(
+                    {"cursor-agent": {"installed": True, "path": "/usr/local/bin/cursor-agent", "healthy": True}},
+                    ledger=None,
+                    record_incidents_flag=False,
+                    run_cmd=_fake_real_run,
+                    which_fn=lambda name: f"/usr/local/bin/{name}" if name == "cursor-agent" else None,
+                    sandbox_mode="shadow",
+                )
+            self.assertGreaterEqual(snap_calls["n"], 2)
+            self.assertEqual(len(seen_envs), 1)
+            self.assertNotEqual(seen_envs[0].get("HOME"), real_home_str)
+            self.assertEqual(toctou_checks[0].status, "FAIL")
+            self.assertEqual(toctou_checks[0].failure_domain, "host_cli_home_mutated")
+
+            snap_calls["n"] = 0
+            with (
+                mock.patch.object(sf_mod, "_is_real_subprocess_runner", return_value=True),
+                mock.patch.object(shadow_sandbox, "is_sandbox_exec_available", side_effect=[True, False, False, False]),
+                mock.patch.object(sf_mod, "_snapshot_all_host_cli_homes", side_effect=_toctou_snap),
+            ):
+                cli_chk, cli_meta = sf_mod._probe_single_cli(
+                    "cursor-agent",
+                    "/usr/local/bin/cursor-agent",
+                    required=False,
+                    run_cmd=lambda cmd, **kw: subprocess.CompletedProcess(cmd, 0, "cursor-agent 1.0\n", ""),
+                    sandbox_mode="shadow",
+                )
+            self.assertGreaterEqual(snap_calls["n"], 2)
+            self.assertEqual(cli_chk.status, "FAIL")
+            self.assertEqual(cli_chk.failure_domain, "host_cli_home_mutated")
+            self.assertFalse(cli_meta["healthy"])
+
 
 if __name__ == "__main__":
     unittest.main()

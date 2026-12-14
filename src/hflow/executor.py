@@ -630,9 +630,9 @@ class HerdrFleetWorkerExecutor:
                 if start < ol < err_line:
                     unclosable_out.add(ol)
         if syntax_error:
-            err_ls = raw_lines[idx].lstrip() if idx < n else ""
-            if idx > start and err_ls.startswith("{") and err_ls[1:].lstrip().startswith('"'):
-                # Error occurred at the start of an independent JSON object on `idx`: stop before `idx`.
+            if idx > start and entered_clean and pos <= first_non_ws_col:
+                # Error occurred at the very start of an independent line `idx`: stop before `idx`
+                # so standalone `{`, JSONL events, or plain-text quota lines on `idx` are preserved.
                 return None, idx, "".join(buf_parts[:-1]).strip()
             return None, idx + 1 if idx < n else idx, "".join(buf_parts).strip()
         return None, idx, "".join(buf_parts).strip()

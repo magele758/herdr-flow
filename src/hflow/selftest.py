@@ -1395,6 +1395,7 @@ def _wrap_shadow_discovery_run_cmd(
     *,
     kernel_enforced: bool = False,
     bin_to_cli: Mapping[str, str] | None = None,
+    guard_state: dict[str, str] | None = None,
 ) -> Callable[..., subprocess.CompletedProcess[Any]]:
     if _normalize_sandbox_mode(sandbox_mode) != "shadow":
         def _passthrough(cmd: Sequence[str], **kwargs: Any) -> subprocess.CompletedProcess[Any]:
@@ -1416,13 +1417,31 @@ def _wrap_shadow_discovery_run_cmd(
             probe_path = Path(probe_dir)
             base_env = kwargs.get("env")
             if kernel_enforced:
-                kwargs["env"] = shadow_sandbox.build_shadow_discovery_env(
-                    binary, probe_path, base_env=base_env
-                )
                 wrapped_cmd, used, _ = shadow_sandbox.wrap_sandbox_exec_cmd(
                     cmd, probe_path, allow_network=True
                 )
-                return run_cmd(wrapped_cmd if used else cmd, **kwargs)
+                if used:
+                    kwargs["env"] = shadow_sandbox.build_shadow_discovery_env(
+                        binary, probe_path, base_env=base_env
+                    )
+                    return run_cmd(wrapped_cmd, **kwargs)
+                # Kernel write guard unavailable at wrap time (TOCTOU): fail safe to isolated
+                # shadow env + before/after host CLI home snapshots instead of running unwrapped
+                # against real HOME with zero snapshot verification.
+                if executor_manifest.canonical_cli_name(binary) == "omp":
+                    kwargs["env"] = shadow_sandbox.build_shadow_discovery_env(
+                        binary, probe_path, base_env=base_env
+                    )
+                else:
+                    kwargs["env"] = shadow_sandbox.build_shadow_env(binary, probe_path, base_env=base_env)
+                before_fb = _snapshot_all_host_cli_homes()
+                try:
+                    return run_cmd(cmd, **kwargs)
+                finally:
+                    after_fb = _snapshot_all_host_cli_homes()
+                    fb_reason = _host_cli_home_change_reason(before_fb, after_fb)
+                    if fb_reason and guard_state is not None and not guard_state.get("host_reason"):
+                        guard_state["host_reason"] = fb_reason
             if executor_manifest.canonical_cli_name(binary) == "omp":
                 kwargs["env"] = shadow_sandbox.build_shadow_discovery_env(
                     binary, probe_path, base_env=base_env
@@ -1507,6 +1526,7 @@ def _probe_single_cli_installed(
     before_host = {} if kernel_enforced else _snapshot_all_host_cli_homes()
     result: tuple[CheckResult, dict[str, Any]] | None = None
     host_reason = ""
+    guard_state: dict[str, str] = {}
     try:
         result = _probe_single_cli_installed_body(
             binary,
@@ -1518,11 +1538,14 @@ def _probe_single_cli_installed(
             probe_env=probe_env,
             probe_root=probe_root,
             kernel_enforced=kernel_enforced,
+            guard_state=guard_state,
         )
     finally:
         if not kernel_enforced:
             after_host = _snapshot_all_host_cli_homes()
             host_reason = _host_cli_home_change_reason(before_host, after_host)
+    if not host_reason and guard_state.get("host_reason"):
+        host_reason = guard_state["host_reason"]
     if host_reason:
         meta["healthy"] = False
         dur = int((time.monotonic() - started) * 1000)
@@ -1555,19 +1578,27 @@ def _probe_single_cli_installed_body(
     probe_env: dict[str, str] | None,
     probe_root: Path | None = None,
     kernel_enforced: bool = False,
+    guard_state: dict[str, str] | None = None,
 ) -> tuple[CheckResult, dict[str, Any]]:
     def _run_probe(cmd: Sequence[str], **kwargs: Any) -> subprocess.CompletedProcess[Any]:
         if probe_env is not None:
             kwargs["env"] = probe_env
         kwargs.setdefault("stdin", subprocess.DEVNULL)
-        effective_cmd: Sequence[str] = cmd
         if kernel_enforced and probe_root is not None:
             wrapped_cmd, used, _ = shadow_sandbox.wrap_sandbox_exec_cmd(
                 cmd, probe_root, allow_network=False
             )
             if used:
-                effective_cmd = wrapped_cmd
-        return run_cmd(effective_cmd, **kwargs)
+                return run_cmd(wrapped_cmd, **kwargs)
+            before_fb = _snapshot_all_host_cli_homes()
+            try:
+                return run_cmd(cmd, **kwargs)
+            finally:
+                after_fb = _snapshot_all_host_cli_homes()
+                fb_reason = _host_cli_home_change_reason(before_fb, after_fb)
+                if fb_reason and guard_state is not None and not guard_state.get("host_reason"):
+                    guard_state["host_reason"] = fb_reason
+        return run_cmd(cmd, **kwargs)
 
     manifest = _load_cli_manifest(binary)
     help_argv = list(manifest.help_argv) if manifest is not None and manifest.help_argv else ["--help"]
@@ -2052,8 +2083,9 @@ def _probe_models_with_stack(
         )
 
     kernel_enforced = _l2_kernel_write_guard_active(run_cmd, sandbox_mode)
+    guard_state: dict[str, str] = {}
     discovery_run = _wrap_shadow_discovery_run_cmd(
-        run_cmd, sandbox_mode, kernel_enforced=kernel_enforced, bin_to_cli=bin_to_cli,
+        run_cmd, sandbox_mode, kernel_enforced=kernel_enforced, bin_to_cli=bin_to_cli, guard_state=guard_state,
     )
     before_host = {} if kernel_enforced else _snapshot_all_host_cli_homes()
     catalog = None
@@ -2077,6 +2109,21 @@ def _probe_models_with_stack(
         host_fail = _fail_models_catalog_if_host_changed(before_host, after_host, started)
         if host_fail is not None:
             return host_fail
+    elif guard_state.get("host_reason"):
+        fb_reason = guard_state["host_reason"]
+        label = "truncated" if fb_reason == "host_cli_home_truncated" else "mutated"
+        return [
+            CheckResult(
+                id="l2.models.catalog",
+                tier="l2",
+                status="FAIL",
+                duration_ms=int((time.monotonic() - started) * 1000),
+                summary=f"host CLI home {label} during live model discovery ({fb_reason})",
+                detail=fb_reason,
+                failure_domain=fb_reason,
+                remediation="Re-run L2 model discovery in shadow mode and verify host coding-CLI directories.",
+            )
+        ]
     if discover_error is not None:
         return [
             CheckResult(
@@ -2249,8 +2296,9 @@ def _probe_models_fallback(
     started = time.monotonic()
     bin_path = str(cursor_meta["path"])
     kernel_enforced = _l2_kernel_write_guard_active(run_cmd, sandbox_mode)
+    guard_state: dict[str, str] = {}
     discovery_run = _wrap_shadow_discovery_run_cmd(
-        run_cmd, sandbox_mode, kernel_enforced=kernel_enforced
+        run_cmd, sandbox_mode, kernel_enforced=kernel_enforced, guard_state=guard_state,
     )
     before_host = {} if kernel_enforced else _snapshot_all_host_cli_homes()
     proc: subprocess.CompletedProcess[Any] | None = None
@@ -2274,6 +2322,21 @@ def _probe_models_fallback(
         host_fail = _fail_models_catalog_if_host_changed(before_host, after_host, started)
         if host_fail is not None:
             return host_fail
+    elif guard_state.get("host_reason"):
+        fb_reason = guard_state["host_reason"]
+        label = "truncated" if fb_reason == "host_cli_home_truncated" else "mutated"
+        return [
+            CheckResult(
+                id="l2.models.catalog",
+                tier="l2",
+                status="FAIL",
+                duration_ms=int((time.monotonic() - started) * 1000),
+                summary=f"host CLI home {label} during live model discovery ({fb_reason})",
+                detail=fb_reason,
+                failure_domain=fb_reason,
+                remediation="Re-run L2 model discovery in shadow mode and verify host coding-CLI directories.",
+            )
+        ]
     if timeout_exc is not None:
         dur = int((time.monotonic() - started) * 1000)
         if record_incidents_flag and ledger is not None:
