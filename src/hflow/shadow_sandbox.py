@@ -129,8 +129,18 @@ _PROTECTED_SHADOW_ENV_VARS: frozenset[str] = frozenset((
     "XDG_DATA_HOME",
     "XDG_STATE_HOME",
     "XDG_CACHE_HOME",
+    "XDG_RUNTIME_DIR",
+    "XDG_CONFIG_DIRS",
+    "XDG_DATA_DIRS",
     *_CLI_HOME_ENV_VARS,
 ))
+
+
+def _is_blocked_shadow_env_entry(key: str, value: str, blocked_keys: set[str] | frozenset[str]) -> bool:
+    if not key or "\x00" in key or "\x00" in value:
+        return True
+    ku = key.upper()
+    return ku in blocked_keys or ku.startswith("XDG_")
 
 
 def build_shadow_env(
@@ -149,6 +159,8 @@ def build_shadow_env(
     env["XDG_DATA_HOME"] = str(layout["xdg_data"])
     env["XDG_STATE_HOME"] = str(layout["xdg_state"])
     env["XDG_CACHE_HOME"] = str(layout["xdg_cache"])
+    for xdg_extra in ("XDG_RUNTIME_DIR", "XDG_CONFIG_DIRS", "XDG_DATA_DIRS"):
+        env.pop(xdg_extra, None)
     if hflow_home is not None:
         env["HFLOW_HOME"] = str(Path(hflow_home).expanduser())
     else:
@@ -164,8 +176,9 @@ def build_shadow_env(
         blocked_keys = _PROTECTED_SHADOW_ENV_VARS | ({home_env.upper()} if home_env else set())
         for key, value in dict(spec.disable_autoupdate_env or {}).items():
             k = str(key or "").strip()
-            if k and k.upper() not in blocked_keys:
-                env[k] = str(value)
+            v = "" if value is None else str(value)
+            if not _is_blocked_shadow_env_entry(k, v, blocked_keys):
+                env[k] = v
         if home_env and home_env.upper() != "HOME":
             env[home_env] = str(layout["cli_home"])
     if norm == "omp":
@@ -222,12 +235,15 @@ def build_shadow_discovery_env(
         blocked_keys = _PROTECTED_SHADOW_ENV_VARS | ({home_env.upper()} if home_env else set())
         for key, value in dict(spec.disable_autoupdate_env or {}).items():
             k = str(key or "").strip()
-            if k and k.upper() not in blocked_keys:
-                env[k] = str(value)
+            v = "" if value is None else str(value)
+            if not _is_blocked_shadow_env_entry(k, v, blocked_keys):
+                env[k] = v
     if norm == "omp":
         dst_agent = prepare_omp_shadow_agent_dir(Path(probe_root))
         for var in _CLI_HOME_ENV_VARS:
             env.pop(var, None)
+        for xdg_extra in ("XDG_RUNTIME_DIR", "XDG_CONFIG_DIRS", "XDG_DATA_DIRS"):
+            env.pop(xdg_extra, None)
         env["HOME"] = str(layout["root"])
         env["XDG_CONFIG_HOME"] = str(layout["xdg_config"])
         env["XDG_DATA_HOME"] = str(layout["xdg_data"])
@@ -742,6 +758,9 @@ def run_shadow_probe(
             returncode = None
         except OSError as exc:
             reason = f"os_error:{exc.__class__.__name__}"
+            returncode = None
+        except (UnicodeError, ValueError) as exc:
+            reason = f"probe_error:{exc.__class__.__name__}"
             returncode = None
 
         assistant_text = ""

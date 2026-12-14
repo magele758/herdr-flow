@@ -380,7 +380,7 @@ class HerdrFleetWorkerExecutor:
                                 frame = stack.pop()
                                 ol = frame[4]
                                 if ol > start and (not stack or stack[-1][4] != ol):
-                                    if first_popped_child_line is None:
+                                    if first_popped_child_line is None or ol < first_popped_child_line:
                                         first_popped_child_line = ol
                                     if unclosable_out is not None and col < last_non_ws_col:
                                         unclosable_out.add(ol)
@@ -464,7 +464,7 @@ class HerdrFleetWorkerExecutor:
                                 frame = stack.pop()
                                 ol = frame[4]
                                 if ol > start and (not stack or stack[-1][4] != ol):
-                                    if first_popped_child_line is None:
+                                    if first_popped_child_line is None or ol < first_popped_child_line:
                                         first_popped_child_line = ol
                                     if unclosable_out is not None and col < last_non_ws_col:
                                         unclosable_out.add(ol)
@@ -490,7 +490,7 @@ class HerdrFleetWorkerExecutor:
                                 frame = stack.pop()
                                 ol = frame[4]
                                 if ol > start and (not stack or stack[-1][4] != ol):
-                                    if first_popped_child_line is None:
+                                    if first_popped_child_line is None or ol < first_popped_child_line:
                                         first_popped_child_line = ol
                                     if unclosable_out is not None and col < last_non_ws_col:
                                         unclosable_out.add(ol)
@@ -517,7 +517,7 @@ class HerdrFleetWorkerExecutor:
                                 frame = stack.pop()
                                 ol = frame[4]
                                 if ol > start and (not stack or stack[-1][4] != ol):
-                                    if first_popped_child_line is None:
+                                    if first_popped_child_line is None or ol < first_popped_child_line:
                                         first_popped_child_line = ol
                                     if unclosable_out is not None and col < last_non_ws_col:
                                         unclosable_out.add(ol)

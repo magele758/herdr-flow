@@ -1567,7 +1567,7 @@ def _probe_single_cli_installed(
             meta,
         )
     if body_exc is not None:
-        if isinstance(body_exc, (OSError, UnicodeError)):
+        if isinstance(body_exc, (OSError, UnicodeError, ValueError)):
             meta["healthy"] = False
             dur = int((time.monotonic() - started) * 1000)
             return (
@@ -2338,7 +2338,7 @@ def _probe_models_fallback(
             )
         except subprocess.TimeoutExpired as exc:
             timeout_exc = exc
-        except (OSError, UnicodeError) as exc:
+        except Exception as exc:
             run_exc = exc
     finally:
         after_host = {} if kernel_enforced else _snapshot_all_host_cli_homes()
@@ -2362,18 +2362,20 @@ def _probe_models_fallback(
             )
         ]
     if run_exc is not None:
-        return [
-            CheckResult(
-                id="l2.models.catalog",
-                tier="l2",
-                status="FAIL",
-                duration_ms=int((time.monotonic() - started) * 1000),
-                summary=f"cursor-agent --list-models probe failed: {run_exc}",
-                detail=str(run_exc),
-                failure_domain="cli_compat",
-                remediation="Verify cursor-agent executable and output encoding.",
-            )
-        ]
+        if isinstance(run_exc, (OSError, UnicodeError, ValueError)):
+            return [
+                CheckResult(
+                    id="l2.models.catalog",
+                    tier="l2",
+                    status="FAIL",
+                    duration_ms=int((time.monotonic() - started) * 1000),
+                    summary=f"cursor-agent --list-models probe failed: {run_exc}",
+                    detail=str(run_exc),
+                    failure_domain="cli_compat",
+                    remediation="Verify cursor-agent executable and output encoding.",
+                )
+            ]
+        raise run_exc
     if timeout_exc is not None:
         dur = int((time.monotonic() - started) * 1000)
         if record_incidents_flag and ledger is not None:

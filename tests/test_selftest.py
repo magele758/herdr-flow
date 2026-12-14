@@ -8363,6 +8363,84 @@ class HerdrAppModProbeTests(unittest.TestCase):
             self.assertEqual(uni_chk.failure_domain, "host_cli_home_mutated")
             self.assertFalse(uni_meta["healthy"])
 
+            # (q) vrd-eba3c88a7711 regressions (all 4 P1s):
+            # 1) Truncated command_execution followed by pretty-printed 429 whose `error.details` array
+            #    contains standalone-line child objects must recover at the OUTERMOST 429 object line.
+            trunc_then_nested_details_429 = (
+                '{"type":"item.completed","item":{"type":"command_execution","aggregated_output":\n'
+                '{\n'
+                '  "type": "error",\n'
+                '  "error": {\n'
+                '    "details": [\n'
+                '      {\n'
+                '        "reason": "RATE_LIMIT"\n'
+                '      }\n'
+                '    ],\n'
+                '    "message": "HTTP 429 Too Many Requests"\n'
+                '  }\n'
+                '}\n'
+            )
+            self.assertTrue(HerdrFleetWorkerExecutor.detect_headless_success_quota(trunc_then_nested_details_429, ""))
+            self.assertTrue(HerdrFleetWorkerExecutor._detect_audit_quota(trunc_then_nested_details_429, ""))
+
+            # 2) XDG_RUNTIME_DIR / XDG_CONFIG_DIRS / XDG_DATA_DIRS & NUL values blocked in manifest AND shadow envs.
+            for xdg_key in ("XDG_RUNTIME_DIR", "XDG_CONFIG_DIRS", "XDG_DATA_DIRS"):
+                xm = {"cli": "cursor-agent", "isolation": {"disable_autoupdate_env": {xdg_key: "/outside/xdg"}}}
+                self.assertTrue(any("disable_autoupdate_env" in e for e in em_mod.validate_manifest_dict(xm)), msg=xdg_key)
+            nul_m = {"cli": "cursor-agent", "isolation": {"disable_autoupdate_env": {"SAFE_K": "bad\x00val"}}}
+            self.assertTrue(any("NUL" in e for e in em_mod.validate_manifest_dict(nul_m)))
+            xdg_iso = em_mod.IsolationSpec(
+                home_env="CURSOR_CONFIG_DIR",
+                disable_autoupdate_env={
+                    "XDG_RUNTIME_DIR": "/outside/rt",
+                    "XDG_CONFIG_DIRS": "/outside/cfg",
+                    "XDG_DATA_DIRS": "/outside/data",
+                    "NUL_KEY": "a\x00b",
+                },
+            )
+            with mock.patch.object(em_mod, "get_isolation_spec", return_value=xdg_iso):
+                s_env2 = shadow_sandbox.build_shadow_env("cursor-agent", iso_probe_dir, base_env={"HOME": "/host"})
+                d_env2 = shadow_sandbox.build_shadow_discovery_env("cursor-agent", iso_probe_dir, base_env={"HOME": "/host"})
+            for bad_k in ("XDG_RUNTIME_DIR", "XDG_CONFIG_DIRS", "XDG_DATA_DIRS", "NUL_KEY"):
+                self.assertNotIn(bad_k, s_env2)
+                self.assertNotIn(bad_k, d_env2)
+
+            # 3) `_probe_models_fallback` encountering ValueError preserves `host_cli_home_truncated` FAIL.
+            with (
+                mock.patch.object(sf_mod, "_is_real_subprocess_runner", return_value=True),
+                mock.patch.object(shadow_sandbox, "is_sandbox_exec_available", side_effect=[True, False]),
+                mock.patch.object(sf_mod, "_snapshot_all_host_cli_homes", return_value=trunc_snap),
+            ):
+                fb_val_checks = sf_mod._probe_models_fallback(
+                    {"cursor-agent": {"installed": True, "path": "/usr/local/bin/cursor-agent", "healthy": True}},
+                    ledger=None,
+                    record_incidents_flag=False,
+                    run_cmd=mock.MagicMock(side_effect=ValueError("embedded null byte")),
+                    sandbox_mode="shadow",
+                )
+            self.assertEqual(fb_val_checks[0].status, "FAIL")
+            self.assertEqual(fb_val_checks[0].failure_domain, "host_cli_home_truncated")
+
+            # 4) `run_shadow_probe` without kernel sandbox encountering `UnicodeDecodeError` still runs
+            #    after-snapshot and returns `host_cli_home_truncated` instead of raising.
+            with (
+                mock.patch.object(Path, "home", return_value=probe_fake_home),
+                mock.patch.object(shadow_sandbox, "snapshot_host_cli_home_meta", return_value=trunc_snap),
+            ):
+                sp_uni = shadow_sandbox.run_shadow_probe(
+                    "codex",
+                    ["codex", "exec", "hi"],
+                    model_id="gpt-6.2-sol",
+                    nonce="NONCE-UNI",
+                    hflow_home=probe_home,
+                    use_sandbox_exec=False,
+                    run_cmd=mock.MagicMock(side_effect=UnicodeDecodeError("utf-8", b"\xff", 0, 1, "bad")),
+                )
+            self.assertFalse(sp_uni.ok)
+            self.assertFalse(sp_uni.host_untouched)
+            self.assertEqual(sp_uni.reason, "host_cli_home_truncated")
+            self.assertFalse(Path(sp_uni.probe_root).exists())
+
 
 if __name__ == "__main__":
     unittest.main()

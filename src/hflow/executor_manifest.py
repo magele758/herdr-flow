@@ -760,6 +760,7 @@ def _validate_isolation(
     protected_env = {
         "HOME", "TMPDIR", "HFLOW_HOME",
         "XDG_CONFIG_HOME", "XDG_DATA_HOME", "XDG_STATE_HOME", "XDG_CACHE_HOME",
+        "XDG_RUNTIME_DIR", "XDG_CONFIG_DIRS", "XDG_DATA_DIRS",
         "CODEX_HOME", "CLAUDE_CONFIG_DIR", "CURSOR_CONFIG_DIR",
         "GROK_HOME", "OMP_HOME", "OMP_CODING_AGENT_DIR", "GEMINI_HOME",
     }
@@ -768,9 +769,15 @@ def _validate_isolation(
         protected_env.add(home_env_key)
     disable_env = isolation.get("disable_autoupdate_env")
     if isinstance(disable_env, Mapping):
-        for k in disable_env:
+        for k, v in disable_env.items():
             key_str = str(k or "").strip()
-            if key_str.upper() in protected_env:
+            val_str = "" if v is None else str(v)
+            key_upper = key_str.upper()
+            if "\x00" in key_str or "\x00" in val_str:
+                errors.append(
+                    f"Env entry {key_str!r} in isolation.disable_autoupdate_env may not contain NUL bytes"
+                )
+            elif key_upper in protected_env or key_upper.startswith("XDG_"):
                 errors.append(
                     f"Env key {key_str!r} in isolation.disable_autoupdate_env may not override protected shadow path variables"
                 )
