@@ -287,7 +287,7 @@ Post-parse runtime identity validation (missing `HFLOW_RUN_ID`/`HFLOW_TASK_ID`/`
 - **Quota-exhaustion failover**: When a child coding agent runs out of quota or credits (startup or mid-run), hflow detects it, backs the runner off for 30 minutes (`quota_exhausted`), and switches to another healthy runner — ranking cross-bucket candidates first (same tier, then adjacent tiers) and falling back to same-bucket slots only when no cross-bucket candidate is available — preserving strict cross-family heterogeneity and existing workspace progress (best-effort salvage on remote nodes), and emitting a redacted `runner.failover` event (v1 batches also check recorded runner health/backoff in `ledger.db`). Bounded by `qaPolicy.maxQuotaFailovers` (default `2`, clamped `0–8`); disable per run with `--no-quota-failover` (v3) or `--no-auto-failover` (legacy v1), cap with `--max-quota-failovers N`.
 - **Run-scoped plan-first closeout**: In v3, `closeoutPolicy.mode` defaults to `manual`, so **`hflow closeout --run "$RUN_ID"`** (with a non-empty `--run`) runs in plan-only mode — checking target branch, verified `HEAD`, write scope, Repo Rules (invoking configured `closeout`-stage checks with `HFLOW_RULE_APPLY=0`; hook side effects depend on the hook), UI gate status, and cleanup targets without mutating Git branches, commits, or PRs. Explicit **`--apply`** lands changes (`git merge --ff` locally, which fast-forwards when possible or creates a merge commit when histories diverge, aborting cleanly on conflict; `gh pr create` on `--protected` repos). Commit trailers (`Task-ID`, `Formation`, `Verify-Digest`) are stamped on staged-changes commits created by closeout (not on Git-generated merge commits).
 - **When closeout applies without `--apply`**: Unscoped legacy `hflow closeout` (without `--run`) retains `apply=True`; during formation execution, passing `--auto-closeout`, orchestration `--protected`, a v2 spec, or a non-empty `closeoutPolicy` without `"mode": "manual"` can also enable automatic landing.
-- **Autonomous delivery**: With manual closeout and delivery set to `judge` or `strict`, passing verification, QA, and any configured UI gate can hand the run to the [Release Judge](#delivery). `hflow deliver --run "$RUN_ID"` also exposes plan, approval, and resume for delivery.
+- **Autonomous delivery**: With manual closeout and delivery set to `judge` or `strict`, passing verification, QA, and any configured UI gate can hand the run to the [Release Judge](#delivery). `hflow deliver --run "$RUN_ID"` exposes plan, approval, and resume, plus listing, status, and dismissal of non-delivered records. The judge timeout defaults to 300 seconds.
 
 <a id="surfaces"></a>
 
@@ -360,7 +360,7 @@ hflow models pin cursor-high "$MODEL_ID"
 
 ### Autonomous delivery & Release Judge (`hflow deliver`)
 
-Use `hflow deliver --run "$RUN_ID" [--plan|--approve|--resume]` to preview, approve, or continue delivery. `--resume` uses the latest delivery record for that run by default and accepts an optional delivery ID. Combine it with `--approve` to resume an escalated delivery after human approval.
+Use `hflow deliver --run "$RUN_ID" [--plan|--approve|--resume]` to preview, approve, or continue delivery. `--resume` uses the latest delivery record for that run by default and accepts an optional delivery ID. Combine it with `--approve` to resume an escalated delivery after human approval. `--list` prints delivery records, and `--status` prints the selected record (`--run` or `--delivery-id`). `--dismiss <DELIVERY_ID>` and `--dismiss-stale` retire records without shipping.
 
 | Autonomy tier | Behavior |
 | :--- | :--- |
@@ -369,13 +369,22 @@ Use `hflow deliver --run "$RUN_ID" [--plan|--approve|--resume]` to preview, appr
 | `strict` | Request dual review at every risk tier, preferring distinct model families. |
 
 - Deterministic Python guardrails apply hard gates, isolate unrelated dirty WIP, enforce a default confidence floor of `0.8`, and scan ship commands and added diff lines for forbidden patterns. When two verdicts are available, both judges must agree to ship.
+- **Judge timeout.** Each headless Release Judge call uses `delivery.judge_timeout_secs`, default **300 seconds**, clamped to `30–1800`. `hflow config set-delivery --judge-timeout` stores that value. `HFLOW_DELIVERY_JUDGE_TIMEOUT_SECS` overrides the stored value. `hflow deliver --judge-timeout` sets the timeout for that invocation.
+- **Invalid `--model` retry and heterogeneous failover.** If the judge CLI's stderr reports an invalid or unrecognized `--model` selection (including an `agy` model the CLI rejects), hflow strips `--model` and retries that invocation once. Invocation failures — timeout, auth, invalid model, quota, or crash — fail over across the remaining healthy heterogeneous candidates. A genuine parsed verdict (`ship`, `fix`, `ask_human`, or `abort`) is kept and is not failed over. When dual review is required, the two judges run in parallel.
+- **No zombie `judging` rows.** The delivery row is `judging` while the judge runs. An interrupt or exception converges that row to `failed` instead of leaving it in `judging`. `hflow deliver` and `hflow prune` also reap `judging` rows older than **900 seconds** into `failed`. `hflow prune` lists those rows in its plan and reaps them with `--apply`.
+- **Dismiss without shipping.** `--dismiss <DELIVERY_ID>` marks a non-`delivered` record `cancelled` and stores `--reason` when given. A `delivered` record cannot be dismissed. `--dismiss-stale` batch-cancels `needs_human`, `judging`, `pending`, and `needs_fix` records. `--older-than-hours N` sets the minimum age (omit it to match any age). `--plan` previews the match and writes nothing.
 - The six targets are `local_commit`, `local_merge`, `push_branch`, `open_pr`, `pr_auto_merge`, and `custom_ship`. For PR auto-merge, expected CI checks get up to **45 seconds** to register. Polling and GitHub CLI calls share one exact CI deadline (**900 seconds** by default).
 - Repository delivery rules specify `ship_steps`, `post_ship_verify`, and `rollback_command` for custom release workflows. A `needs_human` result pauses delivery and, when notifications are enabled, sends a Plannotator Inbox escalation card with a `:::question` block.
 - Set machine defaults with `hflow config set-delivery` and initialize repository policy with `hflow rules init-delivery`. Override autonomy or target for an orchestration run with `--delivery` and `--delivery-target`.
 
 ```bash
 R="$RUN_ID"
+hflow config set-delivery --judge-timeout 300
 hflow deliver --run "$R" --plan
+hflow deliver --list
+hflow deliver --status --run "$R"
+hflow deliver --dismiss-stale --plan --older-than-hours 24 --reason "abandoned"
+hflow deliver --dismiss "$DELIVERY_ID" --reason "superseded"
 ```
 
 ### Private Repo Rules engine
@@ -557,7 +566,7 @@ hflow ui --run "$RUN_ID"
 | Orchestrate | `hflow decompose` | Contract-first DAG shard orchestration shortcut |
 | Orchestrate | `hflow audit` | Frozen-SHA isolated read-only audit shortcut |
 | Orchestrate | `hflow closeout` | Plan-first Git closeout when `--run` is set; mutates Git/PR only with `--apply` |
-| Orchestrate | `hflow deliver` | Run-scoped Release Judge and delivery (`--plan`, `--approve`, `--resume [DELIVERY_ID]`) |
+| Orchestrate | `hflow deliver` | Run-scoped Release Judge and delivery (`--plan`, `--approve`, `--resume [DELIVERY_ID]`, `--list`, `--status`, `--dismiss <DELIVERY_ID>`, `--dismiss-stale`, `--plan`, `--older-than-hours`, `--reason`, `--judge-timeout`) |
 | Data plane | `hflow mention` | Send a durable `@mention` inside the run |
 | Data plane | `hflow note` | `add` · `next` (publish immutable `Next` checkpoint) |
 | Data plane | `hflow wait` | Wait for run events (`--for`, `--quorum`, `--heterogeneous`) or legacy v1 `--batch` |
@@ -575,7 +584,7 @@ hflow ui --run "$RUN_ID"
 | Models & rules | `hflow cursor-models` | List model IDs available to `cursor-agent` |
 | Models & rules | `hflow agy-switch` | Official `agy` OAuth account switch (`logout` / `login --no-browser` / `usage`) + graceful in-place reload of eligible local shell-hosted Herdr `agy` terminals (`agy -r <uuid>` / `agy -c`; `--dry-run`, `--reload-only`, `--include-working`, `--continue-only`, `--no-reload`, `-f`, `--json`) |
 | Verify & evolve | `hflow ui-verify` | UI / workflow video verification (`--ui-criteria` functional acceptance, `--ui-dual-review`, `--reviewer`, `--review-mode`; auto VLM chain `agy` → `codex` → `grok`); subcommands `show`, `waive` |
-| Verify & evolve | `hflow prune` | Plan-first cleanup for UI capture scratch, expired media, orphaned temp dirs, and managed worker terminals. Tune with `--days`, `--max-mb`, `--tmp-hours`, `--no-tmp`, `--no-media`, `--no-scratch`, and `--no-terminals`. Use `--apply` to delete, preserving verdicts. |
+| Verify & evolve | `hflow prune` | Plan-first cleanup for UI capture scratch, expired media, orphaned temp dirs, and managed worker terminals. Tune with `--days`, `--max-mb`, `--tmp-hours`, `--no-tmp`, `--no-media`, `--no-scratch`, and `--no-terminals`. Use `--apply` to delete, preserving verdicts. The same plan lists stale `judging` deliveries (older than 900 seconds); `--apply` reaps them to `failed`. |
 | Verify & evolve | `hflow doctor` | Live host, Herdr, CLI, and model-stack diagnostics |
 | Verify & evolve | `hflow selftest` | `--tier l0\|l1\|l2\|l3\|all-offline\|all`, `--repo-tests`, `--live-smoke`, `--smoke-runner`, `--model`, `--sandbox shadow\|host`, `--no-record` |
 | Verify & evolve | `hflow evolve` | `status` · `recommend` · `apply` · `export-fixture` · `dismiss` |
@@ -610,6 +619,7 @@ The global flag `-C <repo>` switches working directory before execution. Shared 
 | `HFLOW_DELIVERY` | Override the local delivery autonomy default (`manual`, `judge`, or `strict`) |
 | `HFLOW_DELIVERY_TARGET` | Override the local default with any of the six delivery targets |
 | `HFLOW_DELIVERY_INBOX` | Set to `0` or `1` to disable or enable delivery escalation in the Plannotator Inbox (enabled by default) |
+| `HFLOW_DELIVERY_JUDGE_TIMEOUT_SECS` | Override `delivery.judge_timeout_secs` for the Release Judge (default `300`, clamped `30–1800`) |
 | `HFLOW_DISABLE_ADAPT_HOOKS` | Set to `1` to disable post-task and post-run executor adaptation hooks |
 | `HFLOW_GIT_HUB_HOST` / `HFLOW_GIT_HUB_BASE` | Optional SSH bare-repo Git hub for multi-machine fleets (falls back to `origin` when unset) |
 | `HFLOW_WORKSPACE_HYDRATION` | `auto` (default), `cow`, `symlink`, `copy`, or `off`. `auto` copy-on-writes gitignored dependencies and build artifacts into isolated worktrees and verification clones; non-CoW filesystems symlink dependencies and bounded-copy artifacts. `off` disables hydration. Optional `.hflow/hydrate.json` sets repository defaults (includes, excludes, fallback limits); this variable overrides the file's mode |
@@ -658,6 +668,7 @@ Personal hosts, custom models, slot pins, worker view, delivery, and UI-verify d
     "min_confidence": 0.8,
     "max_fix_rounds": 2,
     "ci_timeout_secs": 900,
+    "judge_timeout_secs": 300,
     "notify_inbox": true,
     "notify_on_delivered": false
   },
@@ -788,7 +799,7 @@ Makefile                  test-l0 · test-l1 · test · test-l2 · build · inst
 - **Heterogeneity is a feature.** Candidates and auditors come from different model families by default so one vendor's blind spot does not ship as your bug.
 - **Strategy stays outside the CLI.** Five atomic formations compose into any multi-wave program without a brittle pipeline DSL to outgrow.
 - **Least privilege for workers.** The CLI airlock is an explicit 7-command allowlist enforced before argument parsing for control-plane commands.
-- **Plan-first landing.** Run-scoped closeout and `hflow deliver` default to `manual`. Explicit `--apply` lands a closeout plan. Opt-in autonomous delivery uses a Release Judge governed by deterministic gates and escalates unresolved decisions to a human.
+- **Plan-first landing.** Run-scoped closeout and `hflow deliver` default to `manual`. Explicit `--apply` lands a closeout plan. Opt-in autonomous delivery uses a Release Judge (default 300-second timeout, one invalid-`--model` retry, heterogeneous failover on invocation errors only, parallel dual review, and no leftover `judging` rows) governed by deterministic gates and escalates unresolved decisions to a human.
 - **Privacy by construction.** Hosts, model pins, and private repo rules stay in `$HFLOW_HOME`; the L0 suite scans the entire repository for leaks.
 
 ## License
