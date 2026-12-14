@@ -21,7 +21,8 @@ from . import config_ui, delivery, executor_manifest, graph, model_stack, repo_r
 from . import adapt_hooks, agy_switch, prune, shadow_sandbox
 from .comms import EventComms
 from .contracts import (
-    AuditVerdict, BoardTask, CONTROL_PLANE_COMMANDS, DELIVERY_AUTONOMY_MODES,
+    AuditVerdict, BoardTask, CONTROL_PLANE_COMMANDS, DEFAULT_DELIVERY_JUDGE_TIMEOUT_SECS,
+    DEFAULT_DELIVERY_STALE_JUDGING_SECS, DELIVERY_AUTONOMY_MODES,
     DELIVERY_AUTONOMY_OPTIONS, DELIVERY_SHIP_MODES, DELIVERY_TARGETS, DeliveryPolicy,
     EventEmitter, ExecutionSpec,
     EXIT_CONFLICT, EXIT_FAILED, EXIT_FORBIDDEN, EXIT_INVALID_INPUT, EXIT_OK, EXIT_TIMEOUT,
@@ -29,7 +30,7 @@ from .contracts import (
     UI_VERIFY_BLOCK_ON, UI_VERIFY_MODES, UI_VERIFY_REVIEW_MODES, UiVerifyPolicy,
     VERDICT_DECISIONS, VERDICT_KINDS, WORKER_DATA_PLANE_COMMANDS, WORKER_VIEW_MODES,
     WORKER_VIEW_OPTIONS, WorkerIdentity, RunnerTelemetryStats,
-    default_ledger_path, hflow_home, load_user_config, new_id, parse_strict_bool,
+    default_ledger_path, delivery_config, hflow_home, load_user_config, new_id, parse_strict_bool,
 )
 from .executor import HerdrFleetWorkerExecutor
 from .fleet import _skip_alias, probe_fleet, sync_hflow_to_nodes
@@ -42,6 +43,20 @@ from .resources import ResourceManager
 
 class WorkerForbidden(Exception):
     pass
+
+
+class _FlaggedStringAction(argparse.Action):
+    """Record a string option while marking that the flag was explicitly supplied."""
+
+    def __call__(
+        self,
+        parser: argparse.ArgumentParser,
+        namespace: argparse.Namespace,
+        values: Any,
+        option_string: str | None = None,
+    ) -> None:
+        setattr(namespace, self.dest, values)
+        setattr(namespace, f"_{self.dest}_set", True)
 
 
 def check_worker_guard(
@@ -392,6 +407,10 @@ def _rules_and_config_subparsers(sub) -> None:
     c_delivery.add_argument("--min-confidence", type=float)
     c_delivery.add_argument("--max-fix-rounds", type=int)
     c_delivery.add_argument("--ci-timeout", type=int)
+    c_delivery.add_argument(
+        "--judge-timeout", type=int, default=None,
+        help="Release Judge 无头裁判超时秒数（30-1800）",
+    )
     c_delivery.add_argument("--reset", action="store_true", help="删除本机 delivery 覆盖，恢复内置默认")
     c_delivery.set_defaults(dual_for_high_risk=None, notify_inbox=None, notify_on_delivered=None)
     dual_risk = c_delivery.add_mutually_exclusive_group()
@@ -674,6 +693,10 @@ def build_parser() -> argparse.ArgumentParser:
         deliver_cmd.add_argument(f"--{option}")
     deliver_cmd.add_argument("--autonomy", choices=DELIVERY_AUTONOMY_OPTIONS)
     deliver_cmd.add_argument("--delivery-target", choices=DELIVERY_TARGETS)
+    deliver_cmd.add_argument(
+        "--judge-timeout", type=int, default=None,
+        help="覆盖本次 Release Judge 超时秒数（30-1800）",
+    )
     deliver_cmd.add_argument("--plan", action="store_true", help="只计划，不改 git 或远端")
     deliver_cmd.add_argument(
         "--resume", nargs="?", const="__latest__", default="", metavar="DELIVERY_ID",
@@ -681,6 +704,18 @@ def build_parser() -> argparse.ArgumentParser:
     )
     deliver_cmd.add_argument("--approve", action="store_true", help="人工已批准，跳过裁判阻断")
     deliver_cmd.add_argument("--no-inbox", action="store_true", help="本次不发送 Inbox 升级卡片")
+    deliver_cmd.add_argument("--list", action="store_true", help="列出 delivery 记录并自动收敛过期 judging 状态")
+    deliver_cmd.add_argument("--status", default="", help="配合 --list / --dismiss-stale 按状态筛选，支持逗号分隔")
+    deliver_cmd.add_argument(
+        "--dismiss", default="", metavar="DELIVERY_ID", action=_FlaggedStringAction,
+        help="将指定未完成 delivery 标记为 cancelled",
+    )
+    deliver_cmd.add_argument("--dismiss-stale", action="store_true", help="批量归档未完成的历史 delivery（配合 --plan 预览）")
+    deliver_cmd.add_argument(
+        "--older-than-hours", type=float, default=0.0,
+        help="配合 --dismiss-stale 仅处理超过指定小时数的记录",
+    )
+    deliver_cmd.add_argument("--reason", default="", help="配合 --dismiss / --dismiss-stale 记录原因")
     _json_option(deliver_cmd, events=True)
     deliver_cmd.set_defaults(func=cmd_deliver, required_run=False)
     _prune_subparser(sub)
@@ -1808,8 +1843,119 @@ def _format_delivery_result(result: Any) -> str:
     return "\n".join(lines)
 
 
+def _validate_judge_timeout(value: int | None) -> int | None:
+    if value is None:
+        return None
+    if isinstance(value, bool) or not isinstance(value, int) or not 30 <= value <= 1800:
+        raise ValueError(f"--judge-timeout 必须是 30 到 1800 之间的整数（收到 {value}）")
+    return value
+
+
+def _format_delivery_table(items: list[dict[str, Any]]) -> list[str]:
+    header = f"{'DELIVERY_ID':<20} {'RUN_ID':<18} {'STATUS':<12} {'TARGET':<15} {'UPDATED_AT':<20} SUMMARY"
+    lines = [header]
+    for item in items:
+        dlv_id = str(item.get("delivery_id") or "-")
+        run_id = str(item.get("run_id") or "-")
+        status = str(item.get("status") or "-")
+        target = str(item.get("target") or "-")
+        updated = str(item.get("updated_at") or item.get("created_at") or "-")
+        summary = str(item.get("summary") or "").replace("\n", " ").strip()
+        if len(summary) > 80:
+            summary = summary[:77] + "..."
+        lines.append(f"{dlv_id:<20} {run_id:<18} {status:<12} {target:<15} {updated:<20} {summary}".rstrip())
+    return lines
+
+
+def _format_delivery_list(items: list[dict[str, Any]], reaped: list[dict[str, Any]]) -> str:
+    lines: list[str] = []
+    if reaped:
+        ids = ", ".join(str(item.get("delivery_id") or "") for item in reaped)
+        lines.append(f"Reaped {len(reaped)} stale judging delivery(s): {ids}")
+    if not items:
+        lines.append("(no deliveries)")
+        return "\n".join(lines)
+    lines.extend(_format_delivery_table(items))
+    return "\n".join(lines)
+
+
+def _format_dismiss_stale(items: list[dict[str, Any]], *, plan_only: bool) -> str:
+    if not items:
+        return "[DRY-RUN] No matching deliveries to dismiss." if plan_only else "No matching deliveries dismissed."
+    prefix = (
+        f"[DRY-RUN] Would dismiss {len(items)} delivery(s):"
+        if plan_only else f"Dismissed {len(items)} delivery(s):"
+    )
+    return "\n".join([prefix, *_format_delivery_table(items)])
+
+
 def cmd_deliver(args: argparse.Namespace) -> int:
     emitter = EventEmitter(json_mode=args.json_events, run_id=args.run or "")
+    judge_timeout = _validate_judge_timeout(getattr(args, "judge_timeout", None))
+    has_list = bool(getattr(args, "list", False))
+    has_dismiss = bool(getattr(args, "_dismiss_set", False)) or bool(getattr(args, "dismiss", ""))
+    has_dismiss_stale = bool(getattr(args, "dismiss_stale", False))
+    if sum((has_list, has_dismiss, has_dismiss_stale)) > 1:
+        raise ValueError("--list、--dismiss 与 --dismiss-stale 不能同时使用")
+
+    if has_list:
+        ledger = Ledger()
+        stale_secs = max(DEFAULT_DELIVERY_STALE_JUDGING_SECS, 3 * int(delivery_config()["judge_timeout_secs"]))
+        reaped = ledger.reap_stale_deliveries(max_judging_age_secs=stale_secs)
+        items = ledger.list_deliveries(
+            run_id=str(args.run or "").strip(),
+            status=str(getattr(args, "status", "") or "").strip(),
+        )
+        payload = {"deliveries": items, "reaped_judging": reaped}
+        if not args.json_events:
+            _output(args, payload, _format_delivery_list(items, reaped))
+        else:
+            emitter.emit("result", **payload)
+        return EXIT_OK
+
+    if has_dismiss:
+        delivery_id = str(getattr(args, "dismiss", "") or "").strip()
+        if not delivery_id:
+            raise ValueError("请指定有效的 --dismiss DELIVERY_ID")
+        ledger = Ledger()
+        updated = ledger.dismiss_delivery(delivery_id, reason=str(getattr(args, "reason", "") or ""))
+        if updated is None:
+            raise ValueError(f"未找到 delivery 记录: {delivery_id}")
+        human = (
+            f"DELIVERY [{updated.get('status', 'cancelled')}] "
+            f"{updated.get('delivery_id', delivery_id)} {updated.get('summary') or ''}"
+        ).rstrip()
+        if not args.json_events:
+            _output(args, updated, human)
+        else:
+            emitter.emit("result", **updated)
+        return EXIT_OK
+
+    if has_dismiss_stale:
+        hours = float(getattr(args, "older_than_hours", 0.0))
+        if not math.isfinite(hours) or hours < 0:
+            raise ValueError("--older-than-hours 必须是非负数")
+        raw_status = str(getattr(args, "status", "") or "").strip()
+        parsed_statuses = tuple(s.strip().lower() for s in raw_status.split(",") if s.strip()) if raw_status else ()
+        statuses = parsed_statuses or ("needs_human", "judging", "pending", "needs_fix")
+        ledger = Ledger()
+        items = ledger.dismiss_stale_deliveries(
+            statuses=statuses,
+            older_than_secs=int(hours * 3600),
+            reason=str(getattr(args, "reason", "") or ""),
+            dry_run=bool(args.plan),
+        )
+        payload = {
+            "plan_only": bool(args.plan),
+            "count": len(items),
+            "deliveries": items,
+        }
+        if not args.json_events:
+            _output(args, payload, _format_dismiss_stale(items, plan_only=bool(args.plan)))
+        else:
+            emitter.emit("result", **payload)
+        return EXIT_OK
+
     work_dir, branch, target_branch = args.work_dir, args.branch, args.target
     ledger: Ledger | None = None
     run: dict | None = None
@@ -1860,6 +2006,7 @@ def cmd_deliver(args: argparse.Namespace) -> int:
         target=args.delivery_target,
         target_branch=args.target or None,
         notify_inbox=False if args.no_inbox else None,
+        judge_timeout_secs=judge_timeout,
     ))
     ui_gate = _closeout_ui_gate(args, spec, ledger, run)
     result = delivery.deliver_run(
@@ -2780,7 +2927,8 @@ def _format_config_state(state: dict[str, Any]) -> str:
         f"judge_slot={delivery_state.get('judge_slot', 'high')} "
         f"dual_high_risk={delivery_state.get('dual_for_high_risk', True)} "
         f"min_confidence={delivery_state.get('min_confidence', 0.8)} "
-        f"inbox={delivery_state.get('notify_inbox', True)}"
+        f"inbox={delivery_state.get('notify_inbox', True)} "
+        f"judge_timeout={delivery_state.get('judge_timeout_secs', DEFAULT_DELIVERY_JUDGE_TIMEOUT_SECS)}s"
     )
     return "\n".join(lines)
 
@@ -2878,6 +3026,7 @@ def cmd_config(args: argparse.Namespace) -> int:
                 "min_confidence": args.min_confidence,
                 "max_fix_rounds": args.max_fix_rounds,
                 "ci_timeout_secs": args.ci_timeout,
+                "judge_timeout_secs": args.judge_timeout,
                 "dual_for_high_risk": args.dual_for_high_risk,
                 "notify_inbox": args.notify_inbox,
                 "notify_on_delivered": args.notify_on_delivered,
@@ -2892,8 +3041,9 @@ def cmd_config(args: argparse.Namespace) -> int:
         if not provided:
             raise ValueError(
                 "请指定 --autonomy、--default-target、--judge-slot、--min-confidence、"
-                "--max-fix-rounds、--ci-timeout、--dual-high-risk、--inbox、--notify-delivered 或 --reset"
+                "--max-fix-rounds、--ci-timeout、--judge-timeout、--dual-high-risk、--inbox、--notify-delivered 或 --reset"
             )
+        _validate_judge_timeout(args.judge_timeout)
         reply = config_ui.apply_config_mutation("set_delivery", provided)
         _output(args, reply, "Saved set_delivery")
         return EXIT_OK

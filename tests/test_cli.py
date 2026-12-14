@@ -1,6 +1,7 @@
 """CLI contract and production executor tests using temporary local state."""
 
 from contextlib import redirect_stderr, redirect_stdout
+from datetime import datetime, timedelta, timezone
 from io import StringIO
 import json
 import os
@@ -11,7 +12,7 @@ import tempfile
 import unittest
 from unittest.mock import Mock, patch
 
-from hflow import cli, model_stack, selftest
+from hflow import cli, ledger as ledger_mod, model_stack, selftest
 from hflow.shadow_sandbox import ShadowProbeResult
 from hflow.contracts import (
     AuditVerdict, CloseoutResult, CONTROL_PLANE_COMMANDS, DeliveryResult, ExecutionSpec, EXIT_COMPAT_ERROR,
@@ -889,6 +890,218 @@ class CliTests(unittest.TestCase):
         self.assertIn("HFLOW_WORKER=1", err)
         blocked.assert_not_called()
 
+    def _ensure_ledger_datetime(self):
+        # Wave 0 stub in src/hflow/ledger.py omitted `from datetime import datetime, timezone`
+        # (fixed by sibling shard `ledger_delivery_tests`); no-op once merged.
+        if not hasattr(ledger_mod, "datetime"):
+            p1 = patch.object(ledger_mod, "datetime", datetime, create=True)
+            p2 = patch.object(ledger_mod, "timezone", timezone, create=True)
+            p1.start()
+            p2.start()
+            self.addCleanup(p1.stop)
+            self.addCleanup(p2.stop)
+
+    def _backdate_delivery(self, delivery_id: str, age_secs: int) -> str:
+        ts = (datetime.now(timezone.utc) - timedelta(seconds=age_secs)).strftime("%Y-%m-%dT%H:%M:%SZ")
+        rec = self.ledger.get_delivery(delivery_id)
+        assert rec is not None
+        rec["updated_at"] = ts
+        encoded = json.dumps(rec, ensure_ascii=False, sort_keys=True)
+        with self.ledger._write() as db:
+            db.execute(
+                "UPDATE deliveries SET data = ?, updated_at = ? WHERE delivery_id = ?",
+                (encoded, ts, delivery_id),
+            )
+        return ts
+
+    def test_deliver_judge_timeout_flag_and_validation(self):
+        delivered = DeliveryResult(delivery_id="dlv-jt", run_id="run-1", status="planned", ok=True, summary="plan ok")
+        with patch.object(cli.delivery, "deliver_run", return_value=delivered) as run:
+            data = self.invoke("deliver", "--run", "run-1", "--judge-timeout", "240", "--plan")
+            spec = run.call_args.args[0]
+            kwargs = run.call_args.kwargs
+        self.assertEqual(data["status"], "planned")
+        self.assertEqual(spec.delivery.judge_timeout_secs, 240)
+        self.assertIn("judge_timeout_secs", spec.delivery.explicit_fields())
+        self.assertTrue(kwargs["plan_only"])
+
+        with patch.object(cli.delivery, "deliver_run", return_value=delivered) as run_bounds:
+            self.invoke("deliver", "--run", "run-1", "--judge-timeout", "30", "--plan")
+            self.assertEqual(run_bounds.call_args.args[0].delivery.judge_timeout_secs, 30)
+            self.invoke("deliver", "--run", "run-1", "--judge-timeout", "1800", "--plan")
+            self.assertEqual(run_bounds.call_args.args[0].delivery.judge_timeout_secs, 1800)
+            self.invoke("deliver", "--run", "run-1", "--plan")
+            self.assertIsNone(run_bounds.call_args.args[0].delivery.judge_timeout_secs)
+
+        with patch.object(cli.delivery, "deliver_run") as skipped:
+            for bad in ("5", "29", "1801", "-10"):
+                with self.subTest(bad=bad):
+                    code, _, err = self.call("deliver", "--judge-timeout", bad, "--plan")
+                    self.assertEqual(code, EXIT_INVALID_INPUT)
+                    self.assertIn("--judge-timeout", err)
+            skipped.assert_not_called()
+
+    def test_deliver_list_reaps_stale_judging_and_filters(self):
+        self._ensure_ledger_datetime()
+        self.rules_home()
+        self.ledger.upsert_delivery(DeliveryResult(
+            delivery_id="dlv-stale", run_id="run-1", status="judging", target="pr_auto_merge", summary="very old",
+        ))
+        self.ledger.upsert_delivery(DeliveryResult(
+            delivery_id="dlv-mid", run_id="run-1", status="judging", target="pr_auto_merge", summary="medium old",
+        ))
+        self.ledger.upsert_delivery(DeliveryResult(
+            delivery_id="dlv-fresh", run_id="run-1", status="judging", target="open_pr", summary="active",
+        ))
+        self.ledger.upsert_delivery(DeliveryResult(
+            delivery_id="dlv-human", run_id="run-2", status="needs_human", target="open_pr", summary="ask user",
+        ))
+        self.ledger.upsert_delivery(DeliveryResult(
+            delivery_id="dlv-done", run_id="run-1", status="delivered", ok=True, target="pr_auto_merge", summary="landed",
+        ))
+        self._backdate_delivery("dlv-stale", 2000)
+        self._backdate_delivery("dlv-mid", 1200)
+
+        # judge_timeout=600 -> stale judging threshold max(900, 3 * 600) = 1800s.
+        self.invoke("config", "set-delivery", "--judge-timeout", "600")
+        first = self.invoke("deliver", "--list")
+        self.assertEqual([item["delivery_id"] for item in first["reaped_judging"]], ["dlv-stale"])
+        by_id = {item["delivery_id"]: item for item in first["deliveries"]}
+        self.assertEqual(by_id["dlv-stale"]["status"], "failed")
+        self.assertEqual(by_id["dlv-mid"]["status"], "judging")
+        self.assertEqual(by_id["dlv-fresh"]["status"], "judging")
+
+        # Default judge_timeout=300 -> threshold max(900, 3 * 300) = 900s reaps dlv-mid (1200s).
+        self.invoke("config", "set-delivery", "--reset")
+        second = self.invoke("deliver", "--list")
+        self.assertEqual([item["delivery_id"] for item in second["reaped_judging"]], ["dlv-mid"])
+        self.assertEqual(self.ledger.get_delivery("dlv-mid")["status"], "failed")
+        self.assertEqual(self.ledger.get_delivery("dlv-fresh")["status"], "judging")
+
+        # Filter by comma-separated --status and by --run.
+        filtered_status = self.invoke("deliver", "--list", "--status", "needs_human,failed")
+        self.assertEqual(
+            {item["delivery_id"] for item in filtered_status["deliveries"]},
+            {"dlv-human", "dlv-stale", "dlv-mid"},
+        )
+        filtered_run = self.invoke("deliver", "--list", "--run", "run-2")
+        self.assertEqual([item["delivery_id"] for item in filtered_run["deliveries"]], ["dlv-human"])
+
+        # Human-readable tabular text output.
+        code, out, err = self.call("deliver", "--list")
+        self.assertEqual(code, EXIT_OK, err)
+        self.assertIn("DELIVERY_ID", out)
+        self.assertIn("dlv-human", out)
+        self.assertIn("dlv-done", out)
+        code, empty_out, err = self.call("deliver", "--list", "--run", "run-nonexistent")
+        self.assertEqual(code, EXIT_OK, err)
+        self.assertIn("(no deliveries)", empty_out)
+
+    def test_deliver_dismiss_single(self):
+        self._ensure_ledger_datetime()
+        self.ledger.upsert_delivery(DeliveryResult(
+            delivery_id="dlv-open", run_id="run-1", status="needs_human", summary="blocked on review",
+        ))
+        self.ledger.upsert_delivery(DeliveryResult(
+            delivery_id="dlv-text", run_id="run-1", status="pending", summary="queued",
+        ))
+        self.ledger.upsert_delivery(DeliveryResult(
+            delivery_id="dlv-done", run_id="run-1", status="delivered", ok=True, summary="shipped",
+        ))
+
+        dismissed = self.invoke("deliver", "--dismiss", "dlv-open", "--reason", "superseded by PR #9")
+        self.assertEqual(dismissed["delivery_id"], "dlv-open")
+        self.assertEqual(dismissed["status"], "cancelled")
+        self.assertFalse(dismissed["ok"])
+        self.assertIn("superseded by PR #9", dismissed["summary"])
+        stored = self.ledger.get_delivery("dlv-open")
+        self.assertEqual(stored["status"], "cancelled")
+        self.assertEqual(stored["step_logs"][-1]["step"], "dismissed")
+
+        code, out, err = self.call("deliver", "--dismiss", "dlv-text", "--reason", "manual cleanup")
+        self.assertEqual(code, EXIT_OK, err)
+        self.assertIn("DELIVERY [cancelled] dlv-text", out)
+        self.assertEqual(self.ledger.get_delivery("dlv-text")["status"], "cancelled")
+
+        # Missing ID, empty/blank ID, and already delivered all return EXIT_INVALID_INPUT.
+        with patch.object(cli.delivery, "deliver_run") as never_run:
+            self.assertEqual(self.call("deliver", "--dismiss", "dlv-missing")[0], EXIT_INVALID_INPUT)
+            self.assertEqual(self.call("deliver", "--dismiss", "")[0], EXIT_INVALID_INPUT)
+            self.assertEqual(self.call("deliver", "--dismiss", "   ")[0], EXIT_INVALID_INPUT)
+            code, _, err = self.call("deliver", "--dismiss", "dlv-done", "--reason", "should fail")
+            self.assertEqual(code, EXIT_INVALID_INPUT)
+            self.assertIn("already delivered", err)
+            never_run.assert_not_called()
+        self.assertEqual(self.ledger.get_delivery("dlv-done")["status"], "delivered")
+
+    def test_deliver_dismiss_stale_plan_execute_and_guards(self):
+        self._ensure_ledger_datetime()
+        self.ledger.upsert_delivery(DeliveryResult(
+            delivery_id="dlv-old-human", run_id="run-1", status="needs_human", summary="old ask",
+        ))
+        self.ledger.upsert_delivery(DeliveryResult(
+            delivery_id="dlv-old-judging", run_id="run-1", status="judging", summary="old judge",
+        ))
+        self.ledger.upsert_delivery(DeliveryResult(
+            delivery_id="dlv-new-human", run_id="run-1", status="needs_human", summary="recent ask",
+        ))
+        self.ledger.upsert_delivery(DeliveryResult(
+            delivery_id="dlv-old-failed", run_id="run-1", status="failed", summary="old failure",
+        ))
+        self.ledger.upsert_delivery(DeliveryResult(
+            delivery_id="dlv-old-done", run_id="run-1", status="delivered", ok=True, summary="shipped",
+        ))
+        for dlv_id in ("dlv-old-human", "dlv-old-judging", "dlv-old-failed", "dlv-old-done"):
+            self._backdate_delivery(dlv_id, 7200)
+
+        # --dismiss-stale --plan previews without modifying ledger.
+        preview = self.invoke("deliver", "--dismiss-stale", "--plan")
+        self.assertTrue(preview["plan_only"])
+        self.assertEqual(preview["count"], 3)
+        self.assertEqual(
+            {item["delivery_id"] for item in preview["deliveries"]},
+            {"dlv-old-human", "dlv-old-judging", "dlv-new-human"},
+        )
+        self.assertEqual(self.ledger.get_delivery("dlv-old-human")["status"], "needs_human")
+        code, plan_out, err = self.call("deliver", "--dismiss-stale", "--plan")
+        self.assertEqual(code, EXIT_OK, err)
+        self.assertIn("[DRY-RUN]", plan_out)
+
+        # --dismiss-stale --older-than-hours 1 --reason ... dismisses only records older than 1h.
+        applied = self.invoke("deliver", "--dismiss-stale", "--older-than-hours", "1", "--reason", "stale sweep")
+        self.assertFalse(applied["plan_only"])
+        self.assertEqual(applied["count"], 2)
+        self.assertEqual(
+            {item["delivery_id"] for item in applied["deliveries"]},
+            {"dlv-old-human", "dlv-old-judging"},
+        )
+        self.assertEqual(self.ledger.get_delivery("dlv-old-human")["status"], "cancelled")
+        self.assertIn("stale sweep", self.ledger.get_delivery("dlv-old-human")["summary"])
+        self.assertEqual(self.ledger.get_delivery("dlv-old-judging")["status"], "cancelled")
+        self.assertEqual(self.ledger.get_delivery("dlv-new-human")["status"], "needs_human")
+        self.assertEqual(self.ledger.get_delivery("dlv-old-failed")["status"], "failed")
+        self.assertEqual(self.ledger.get_delivery("dlv-old-done")["status"], "delivered")
+
+        # Custom --status CSV with --dismiss-stale.
+        failed_sweep = self.invoke("deliver", "--dismiss-stale", "--status", "failed", "--reason", "clear failed")
+        self.assertEqual(failed_sweep["count"], 1)
+        self.assertEqual(self.ledger.get_delivery("dlv-old-failed")["status"], "cancelled")
+
+        # Invalid --older-than-hours and conflicting modes return EXIT_INVALID_INPUT.
+        self.assertEqual(self.call("deliver", "--dismiss-stale", "--older-than-hours", "-1")[0], EXIT_INVALID_INPUT)
+        self.assertEqual(self.call("deliver", "--list", "--dismiss-stale")[0], EXIT_INVALID_INPUT)
+        self.assertEqual(self.call("deliver", "--list", "--dismiss", "dlv-new-human")[0], EXIT_INVALID_INPUT)
+        self.assertEqual(self.call("deliver", "--dismiss", "dlv-new-human", "--dismiss-stale")[0], EXIT_INVALID_INPUT)
+
+        # Worker airlock blocks management modes too.
+        for blocked in (
+            ("deliver", "--list"),
+            ("deliver", "--dismiss", "dlv-new-human"),
+            ("deliver", "--dismiss-stale", "--plan"),
+        ):
+            with self.subTest(blocked=blocked):
+                self.assertEqual(self.call(*blocked, worker=True)[0], EXIT_FORBIDDEN)
+
     def test_config_set_delivery_show_and_reset(self):
         home = self.rules_home()
         state = self.invoke(
@@ -921,8 +1134,17 @@ class CliTests(unittest.TestCase):
         self.assertEqual(self.call("config", "set-delivery", "--autonomy", "auto")[0], 2)
         self.assertEqual(self.call("config", "set-delivery", "--min-confidence", "2")[0], EXIT_INVALID_INPUT)
         self.assertEqual(self.call("config", "set-delivery", "--ci-timeout", "10")[0], EXIT_INVALID_INPUT)
+        self.assertEqual(self.call("config", "set-delivery", "--judge-timeout", "10")[0], EXIT_INVALID_INPUT)
+        self.assertEqual(self.call("config", "set-delivery", "--judge-timeout", "1801")[0], EXIT_INVALID_INPUT)
         self.assertEqual(self.call("config", "set-delivery", "--max-fix-rounds", "11")[0], EXIT_INVALID_INPUT)
         self.assertEqual(self.call("config", "set-delivery", "--judge-slot", "not-a-slot")[0], EXIT_INVALID_INPUT)
+        jt_state = self.invoke("config", "set-delivery", "--judge-timeout", "360")["state"]["delivery"]
+        self.assertEqual(jt_state["judge_timeout_secs"], 360)
+        saved = json.loads((home / "config.json").read_text(encoding="utf-8"))
+        self.assertEqual(saved["delivery"]["judge_timeout_secs"], 360)
+        code, jt_out, err = self.call("config", "show")
+        self.assertEqual(code, EXIT_OK, err)
+        self.assertIn("judge_timeout=360s", jt_out)
         self.invoke("config", "set-delivery", "--reset")
         saved = json.loads((home / "config.json").read_text(encoding="utf-8"))
         self.assertNotIn("delivery", saved)
@@ -932,6 +1154,7 @@ class CliTests(unittest.TestCase):
             "dual_high_risk=True min_confidence=0.8 inbox=True",
             out,
         )
+        self.assertIn("judge_timeout=300s", out)
 
     def test_rules_init_delivery(self):
         home = self.rules_home()
