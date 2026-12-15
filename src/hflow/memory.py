@@ -19,6 +19,7 @@ import shutil
 import stat
 import subprocess
 from tempfile import TemporaryDirectory
+import threading
 import time
 from typing import Any
 
@@ -289,6 +290,9 @@ def freeze_git_snapshot(repo_path: str, source_dir: str | None = None, *, includ
     return snapshot
 
 
+_WORKTREE_ADD_LOCK = threading.Lock()
+
+
 def materialize_worktree(
     repo_path: str,
     branch: str,
@@ -308,7 +312,8 @@ def materialize_worktree(
     if not commit.startswith(base_sha.lower()):
         raise RuntimeError(f"Worktree base did not resolve to the requested commit: {base_sha!r}")
 
-    _git(repo, "worktree", "add", "-B", branch, str(destination), commit)
+    with _WORKTREE_ADD_LOCK:
+        _git(repo, "worktree", "add", "-B", branch, str(destination), commit)
     if symlink_node_modules and hydration_mode != "off":
         hydrate_workspace(
             source_dir or repo,
