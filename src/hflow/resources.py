@@ -2,6 +2,9 @@
 
 from __future__ import annotations
 
+from collections import deque
+from collections.abc import Iterable
+from concurrent.futures import ThreadPoolExecutor
 import os
 from pathlib import Path
 import platform
@@ -563,6 +566,30 @@ def runner_quota_bucket(runner_id: str, profiles: dict[str, RunnerProfile] | Non
     cli = rule.cli if rule is not None else base
     model = explicit_model if sep or rule is None else rule.fallback_model
     return model_stack.resolve_quota_bucket(cli, model, slot_rule=None if sep else rule)
+
+
+def spread_runners_by_bucket(
+    candidates: Iterable[str], profiles: dict[str, RunnerProfile] | None = None,
+) -> list[str]:
+    """Round-robin quota buckets in first-seen order, retaining the first spelling of each runner."""
+    buckets: dict[str, deque[str]] = {}
+    seen: set[str] = set()
+    for candidate in candidates:
+        runner_id = _runner_id(candidate)
+        if not runner_id or runner_id in seen:
+            continue
+        seen.add(runner_id)
+        bucket = runner_quota_bucket(runner_id, profiles)
+        buckets.setdefault(bucket, deque()).append(candidate)
+
+    remaining = deque(buckets.values())
+    ordered: list[str] = []
+    while remaining:
+        bucket_runners = remaining.popleft()
+        ordered.append(bucket_runners.popleft())
+        if bucket_runners:
+            remaining.append(bucket_runners)
+    return ordered
 
 
 def rank_failover_candidates(
@@ -1558,20 +1585,25 @@ class ResourceManager:
     ) -> list[RunnerProfile]:
         ids = self._runner_ids() if candidates is None else dict.fromkeys(map(_runner_id, candidates))
         excluded = exclude_families or set()
-        healthy = []
-        for runner_id in ids:
+
+        def admit(runner_id: str) -> RunnerProfile | None:
             profile = self._profile(runner_id)
             if profile is None or profile.model_family in excluded:
-                continue
+                return None
             if require_readonly and not profile.supports_readonly:
-                continue
+                return None
             if fleet_nodes is None:
                 usable = self._probe_profile_health(profile).is_usable()
             else:
                 usable = self._fleet_usable(profile, fleet_nodes)
-            if usable:
-                healthy.append(profile)
-        return healthy
+            return profile if usable else None
+
+        if len(ids) <= 1:
+            profiles = [admit(runner_id) for runner_id in ids]
+        else:
+            with ThreadPoolExecutor(max_workers=min(len(ids), 16)) as pool:
+                profiles = list(pool.map(admit, ids))
+        return [profile for profile in profiles if profile is not None]
 
     def select_failover_runner(
         self,
