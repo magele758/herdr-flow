@@ -1566,7 +1566,9 @@ class ExecutorTests(unittest.TestCase):
             self.assertEqual(launch.call_args.kwargs["extra_env"], {
                 "HFLOW_WORKER": "1", "HFLOW_RUN_ID": "r", "HFLOW_TASK_ID": "t", "HFLOW_ATTEMPT_ID": "a-2",
                 "HFLOW_ACTOR": "job-2", "HFLOW_ROLE": "worker", "HFLOW_LEDGER_DB": str(self.ledger.db_path.resolve()),
+                "HFLOW_PROFILE": self.spec.effective_profile(),
             })
+            self.assertEqual(launch.call_args.kwargs["profile"], self.spec.effective_profile())
             self.assertIs(place.call_args_list[0].args[0], place.call_args_list[1].args[0])
             self.assertTrue(place.call_args.kwargs["is_retry"])
             with patch("hflow.executor.subprocess.run", return_value=Mock(returncode=0)) as send:
@@ -1633,6 +1635,49 @@ class ExecutorTests(unittest.TestCase):
             verdict = self.executor.run_audit(str(self.repo), "mock", depth="strict", subject_sha=self.base)
         self.assertFalse(verdict.passed)
         self.assertEqual(verdict.decision, "inconclusive")
+
+    def test_turbo_profile_reaches_env_prompt_and_every_audit_depth(self):
+        class _LegacySpec:
+            pass
+
+        original = self.executor.spec
+        self.executor.spec = _LegacySpec()
+        try:
+            fallback = self.executor._worker_env(self.executor._identity(self.task(self.repo)))
+        finally:
+            self.executor.spec = original
+        self.assertEqual(fallback["HFLOW_PROFILE"], "balanced")
+
+        self.spec.profile = "turbo"
+        task = self.task(self.repo, runner="codex", readonly=True, name="turbo-job")
+        with patch("hflow.v1_driver.build_native_multi_agent_directive", return_value="DIRECTIVE") as directive:
+            prompt = self.executor._prompt(task)
+        self.assertEqual(directive.call_args.kwargs["profile"], "turbo")
+        self.assertIn("DIRECTIVE", prompt)
+        self.assertEqual(self.executor._worker_env(self.executor._identity(task))["HFLOW_PROFILE"], "turbo")
+
+        command = [sys.executable, "-c", "print('{\"passed\":true,\"decision\":true,\"summary\":\"ok\"}')"]
+        seen: list[str] = []
+
+        def fake_directive(_runner, **kwargs):
+            seen.append(str(kwargs.get("profile") or ""))
+            return ""
+
+        with patch.object(self.executor.resources, "build_headless_cmd", return_value=command), \
+                patch("hflow.v1_driver.build_native_multi_agent_directive", side_effect=fake_directive):
+            for depth in ("lightweight", "strict", "deep"):
+                verdict = self.executor.run_audit(str(self.repo), "codex", depth=depth, subject_sha=self.base)
+                self.assertTrue(verdict.passed, verdict.summary)
+        self.assertEqual(seen, ["turbo", "turbo", "turbo"])
+
+        self.spec.profile = "balanced"
+        seen.clear()
+        with patch.object(self.executor.resources, "build_headless_cmd", return_value=command), \
+                patch("hflow.v1_driver.build_native_multi_agent_directive", side_effect=fake_directive):
+            self.executor.run_audit(str(self.repo), "codex", depth="lightweight", subject_sha=self.base)
+            self.executor.run_audit(str(self.repo), "codex", depth="strict", subject_sha=self.base)
+            self.executor.run_audit(str(self.repo), "codex", depth="deep", subject_sha=self.base)
+        self.assertEqual(seen, ["balanced"])
 
     def _herdr_handle(self):
         task = self.task(self.repo)
