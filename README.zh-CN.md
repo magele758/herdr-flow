@@ -350,6 +350,14 @@ MODEL_ID=$(hflow models list --cli cursor-agent --family claude --json \
 hflow models pin cursor-high "$MODEL_ID"
 ```
 
+### Turbo Execution Profile（本地全速执行档）
+
+默认执行档仍是 `balanced`。切到本地全速 Turbo 用下列任一方式：`--turbo`、`--profile turbo`（`--profile` 取值 `auto`、`balanced`、`turbo`）、`HFLOW_PROFILE=turbo`、`HFLOW_TURBO=1`（`true` / `yes` / `on` / `turbo` 同样打开；`0` / `false` / `no` / `off` / `balanced` 回到均衡档；两者同时设置时合法的 `HFLOW_PROFILE` 优先），或 `hflow config set-profile turbo`（把 `execution_profile` 写入 `$HFLOW_HOME/config.json`）。spec 可写 `"profile": "turbo"`，或在 `profile` 为 `auto` 时写 `"turbo": true`。`--max-concurrent` 只覆盖这一次的并发上限，且不能超出当前档的钳制。
+
+Turbo 把本机并发上限放开到 **64**，默认本机并发 **32**（`turbo.local_max_concurrent`，可在 1–64 内配置）。同时打开并行健康探针、并行 worktree 建树水合（`parallel_worktree_prep`，默认开）、并行赛马的验证与审计，以及并行 QA（`parallel_qa`，默认开，verify 与 audit 一起跑）。失败分片默认做 **2** 路异构竞速修补（`speculative_repair` 默认开，`speculative_repair_runners` 默认 2，钳制 2–4）。赛马默认候选数为 5，仍落在既有 **2–16** 路范围内。Worker 内部原生多 Agent 升到 **4–8** 路全开，包含 `simple` 与全深度审计；`HFLOW_INTERNAL_MULTI_AGENT=0` 仍可关闭该注入。未开 Turbo 时，均衡口径不变：单机默认 **16** 路、钳制 **1–32**，拆片仍按 **4–16** / **6–16**。
+
+硬护栏不可配置：`local_only` 恒为真，Turbo 严格在本机执行，不会自动溢出到远端 SSH 主机，除非该次调用显式传入 `--host`。`allow_fast_models` 恒为假，Turbo 绝不启用 `*-fast` 或 `build-fast` 模型（non-fast 硬护栏）。
+
 ### 非侵入 6-CLI 自适应执行器与影子沙箱（`hflow executors`）
 
 六款外部 Coding CLI 会随上游版本持续演进参数、模型目录与错误输出；`hflow` 将适配层沉淀为声明式清单与零侵入观测闭环：
@@ -615,7 +623,7 @@ hflow ui --run "$RUN_ID"
 | v1 兼容 | `hflow close` | 关闭 v1 批次并清理终端与 worktree |
 | 元信息 | `hflow version` | 打印 `hflow 3.0.0`（支持 `--json`） |
 
-全局参数：`-C <repo>` 切换目标仓库目录。`run` 与五个队形快捷命令共享常用参数：`--spec-file`、`--target-sha`、`--from-next`、`--mainline-verdict`、`--subtasks-file`、`--isolation auto|shared|worktree`、`--complexity simple|medium|complex`、`--risk-tier`、`--max-fix-rounds`、`--max-pair-cycles`、`--post-mode`、`--allow-same-family`、`--skip-audit`、`--dry-run`、`--auto-closeout`、`--auto-push`、`--protected`、`--no-viz`、`--view auto|hidden|split|tabs`、`--delivery auto|manual|judge|strict`、`--delivery-target`、`--ui-verify`、`--ui-verify-mode`、`--ui-url`、`--ui-reviewer`、`--ui-criteria`（可重复）、`--ui-dual-review`、`--no-quota-failover`、`--max-quota-failovers N`、`--json`、`--json-events`。旧版 v1 批次用 `--no-auto-failover` 关闭自动故障转移。
+全局参数：`-C <repo>` 切换目标仓库目录。`run` 与五个队形快捷命令共享常用参数：`--spec-file`、`--target-sha`、`--from-next`、`--mainline-verdict`、`--subtasks-file`、`--isolation auto|shared|worktree`、`--complexity simple|medium|complex`、`--risk-tier`、`--max-fix-rounds`、`--max-pair-cycles`、`--post-mode`、`--allow-same-family`、`--skip-audit`、`--dry-run`、`--auto-closeout`、`--auto-push`、`--protected`、`--no-viz`、`--view auto|hidden|split|tabs`、`--delivery auto|manual|judge|strict`、`--delivery-target`、`--ui-verify`、`--ui-verify-mode`、`--ui-url`、`--ui-reviewer`、`--ui-criteria`（可重复）、`--ui-dual-review`、`--no-quota-failover`、`--max-quota-failovers N`、`--json`、`--json-events`。旧版 v1 批次用 `--no-auto-failover` 关闭自动故障转移。本地全速运行使用 Turbo Execution Profile 旗标 `--turbo`、`--profile auto|balanced|turbo` 与 `--max-concurrent`（见上文「Turbo Execution Profile」）。
 
 </details>
 
@@ -629,6 +637,8 @@ hflow ui --run "$RUN_ID"
 | `HFLOW_HOME` | 状态、账本、模型目录、规则与可视化缓存根目录（默认 `~/.herdr/hflow`） |
 | `HFLOW_LEDGER_DB` | 覆盖 SQLite 账本路径（默认 `$HFLOW_HOME/ledger.db`） |
 | `HFLOW_MAX_CONCURRENT_JOBS` | 默认单机并发上限（默认 `16`，钳制在 `1–32`） |
+| `HFLOW_PROFILE` | 执行档覆盖：`balanced`（默认）或 `turbo`。设为已知档名时优先于 `HFLOW_TURBO` |
+| `HFLOW_TURBO` | 设为 `1`（`true`/`yes`/`on`/`turbo`）即选择 Turbo Execution Profile；`0`（`false`/`no`/`off`/`balanced`）保持均衡档 |
 | `HFLOW_VIEW` | 覆盖本机默认 Worker 视图模式（`hidden`、`split` 或 `tabs`；默认 `hidden` 不抢焦点） |
 | `HFLOW_INTERNAL_MULTI_AGENT` | 设为 `0`（`false`/`off`/`no`）关闭注入给非 `simple` 任务的宿主原生内部多 Agent 并行协作指令 |
 | `HFLOW_DELIVERY` | 覆盖自主交付级别（`manual`、`judge` 或 `strict`；默认 `manual`） |
