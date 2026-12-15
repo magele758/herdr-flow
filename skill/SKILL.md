@@ -50,7 +50,7 @@ description: >-
 | L2 共享记忆 | DAG 任务板管理依赖，写范围 Claim 防冲突；`Next` 保存接力状态；带 SHA-256 的 Manifest 描述产物；Verdict 绑定冻结的 `subject_sha`，用于可追溯验收。 |
 | L3 运行资源 | Runner/主机探针、配额与故障域退避；本机 Herdr 与远端 SSH/tmux 共用调度约束。验收以测试和评审证据为准，启动或就绪信号只用来追踪进度。 |
 
-`HFLOW_WORKER=1` 时，仅在简报要求时使用下列数据面。自动绑定自身 `HFLOW_RUN_ID` / `HFLOW_TASK_ID` / `HFLOW_ATTEMPT_ID`，严禁伪造身份或跨 run 操作；缺绑定就停下报告。对非 `simple` 复杂度的任务，`hflow` 会按目标 CLI（`codex` / `claude` / `agy` / `cursor-agent` / `grok` / `omp`）自动注入 `[内部多 Agent 并行协作指令]`，引导 Worker 在跨文件调研、多模块实现或只读深审时主动开启宿主原生多 Agent / subagent 并行提效（可用 `HFLOW_INTERNAL_MULTI_AGENT=0` 关闭），但严禁递归派发 Herdr Flow；简报另有禁令时从严。
+`HFLOW_WORKER=1` 时，仅在简报要求时使用下列数据面。自动绑定自身 `HFLOW_RUN_ID` / `HFLOW_TASK_ID` / `HFLOW_ATTEMPT_ID`，严禁伪造身份或跨 run 操作；缺绑定就停下报告。对非 `simple` 复杂度的任务，`hflow` 会按目标 CLI（`codex` / `claude` / `agy` / `cursor-agent` / `grok` / `omp`）自动注入 `[内部多 Agent 并行协作指令]`，引导 Worker 在跨文件调研、多模块实现或只读深审时主动开启宿主原生多 Agent / subagent 并行提效（可用 `HFLOW_INTERNAL_MULTI_AGENT=0` 关闭），但严禁递归派发 Herdr Flow；简报另有禁令时从严。全速 Turbo 档（见第 4 节）会把该注入升级为 **4–8** 路全开，并覆盖 `simple` 任务与全深度审计。
 
 - **受控数据面**：`hflow mention`、`hflow note add`、`hflow note next`、`hflow wait --for ...`、`hflow artifact add`、`hflow artifact list`、`hflow verdict submit`、`hflow verdict show`、`hflow board show`、`hflow status`。
 - **禁用控制面**：`spawn`、`run`、`race`、`relay`、`pair`、`decompose`、`audit`、`retry`、`fix`、`merge`、`close`、`closeout`、`deliver`、`sync-nodes`、`nodes`、`doctor`、`cursor-models`、`tail`、`verify`、`switch`、`resume`、`graph`、`watch`、`ui`、`models`、`rules`、`config`、`selftest`、`evolve`、`retro`、`ui-verify`、`prune`、`agy-switch`、`executors`。
@@ -178,6 +178,27 @@ hflow ui-verify --repo . --video ./artifacts/trial.webm --telemetry ./artifacts/
 - **一键复盘与自动修复**：用 `hflow retro`（一键复盘执行模式与失败聚类）、`hflow retro --review`（自动调 `agy` 只读审查根因）与 `hflow retro --fix [--apply]`（隔离 worktree 内自动用 `agy` 修复并过 L0+打包硬验收，显式 `--apply` 才合入并安装）。
 
 使用显式 Cursor 模型档位，避免 `auto`、`default` 与 `composer*`，并优先使用非加速基础额度槽位（`cursor-mid` 排在首位以优先消耗 Cursor 基础用量）；`grok` CLI 固定锁死其默认长上下文主力模型与 `xhigh` 推理档，严禁让 `grok` 跨模调用其它模型。统一版 Grok Build 的 `cursor-agent` 由兼容探针自动识别，匹配其启动参数；不要手工照搬旧 Cursor 参数（如 `--add-dir`）。
+
+### 本地全速 Turbo 模式
+
+默认执行档是 `balanced`。需要本机去串行、把内外两层并行拉满时，切到全速 Turbo。下列触发方式任一即可：
+
+- 单次旗标：`--turbo`，或 `--profile turbo`。`--profile` 取值 `auto`、`balanced`、`turbo`；`auto` 跟随本机默认档。`ExecutionSpec` 也可写 `"profile": "turbo"`，或在 `profile` 为 `auto` 时写 `"turbo": true`。
+- 环境变量：`HFLOW_PROFILE=turbo`，或 `HFLOW_TURBO=1`（`true` / `yes` / `on` / `turbo` 同样打开；`0` / `false` / `no` / `off` / `balanced` 关回均衡档）。两者同时设置时，合法的 `HFLOW_PROFILE` 优先。
+- 本机默认：`hflow config set-profile turbo`（把 `execution_profile` 写入 `$HFLOW_HOME/config.json`；同一命令可切回 `balanced`）。
+- 单次并发上限：`--max-concurrent` 只覆盖这一次，仍受当前档的钳制。
+
+Turbo 相对均衡档只做增量，不改既有拆片口径（`decompose` 仍优先 **6–16** 路、总体 **4–16** 路、最多 16 路分片；`race` 仍是 **2–16** 路）：
+
+- 本机并发上限放开到 **64**，Turbo 默认本机并发 **32**（`turbo.local_max_concurrent`，可在 1–64 内配置）。均衡档默认 **16**、按主机钳制 **1–32** 的口径保持不变。
+- 并行健康探针、并行 worktree 建树水合（`parallel_worktree_prep`，默认开）、并行赛马的验证与审计，以及并行 QA（`parallel_qa`，默认开：verify 与 audit 一起跑）。
+- 失败分片默认 **2** 路异构竞速修补（`speculative_repair` 默认开，`speculative_repair_runners` 默认 2，可配 2–4）。赛马默认候选数为 5，仍落在既有 **2–16** 路范围内。
+- Worker 内部原生多 Agent 升级为 **4–8** 路全开，含 `simple` 任务与全深度审计，不再只覆盖非 `simple`。`HFLOW_INTERNAL_MULTI_AGENT=0` 仍可关闭注入。严禁递归派发 Herdr Flow。
+
+硬边界（配置无法关掉）：
+
+- `local_only` 恒为真。Turbo 严格本地执行，不会自动把任务溢出到远端 SSH 主机；只有该次调用显式传入 `--host` 时才跨机。
+- `allow_fast_models` 恒为假。Turbo 绝不启用 `*-fast` / `build-fast` 模型（non-fast 硬护栏）。
 
 ## 5. 手工 `spawn`：v1 兼容闭环
 

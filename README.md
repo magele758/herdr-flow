@@ -350,6 +350,14 @@ MODEL_ID=$(hflow models list --cli cursor-agent --family claude --json \
 hflow models pin cursor-high "$MODEL_ID"
 ```
 
+### Turbo Execution Profile
+
+`balanced` stays the default execution profile. Switch to local full-speed Turbo with any of `--turbo`, `--profile turbo` (`--profile` accepts `auto`, `balanced`, or `turbo`), `HFLOW_PROFILE=turbo`, `HFLOW_TURBO=1` (`true` / `yes` / `on` / `turbo` also enable it; `0` / `false` / `no` / `off` / `balanced` select balanced; a valid `HFLOW_PROFILE` wins when both are set), or `hflow config set-profile turbo` (persists `execution_profile` in `$HFLOW_HOME/config.json`). A spec may set `"profile": "turbo"`, or `"turbo": true` when `profile` is `auto`. `--max-concurrent` overrides the cap for that invocation only and cannot exceed the active profile clamp.
+
+Turbo raises the local concurrency ceiling to **64** and defaults the local cap to **32** (`turbo.local_max_concurrent`, configurable from 1 to 64). It runs health probes in parallel, hydrates worktrees in parallel (`parallel_worktree_prep`, default on), runs race verification and audit in parallel, and runs QA verify+audit in parallel (`parallel_qa`, default on). A failed shard gets a **2**-way heterogeneous speculative repair (`speculative_repair` default on, `speculative_repair_runners` default 2, clamp 2–4). Race candidates default to 5 and stay inside the existing **2–16** band. Inside each worker, native multi-agent fan-out opens to **4–8** ways, including `simple` tasks and full-depth audits. `HFLOW_INTERNAL_MULTI_AGENT=0` still disables that guidance. Balanced planning is unchanged when Turbo is off: default **16**, per-host clamp **1–32**, shard bands **4–16** and **6–16**.
+
+Hard guards are not configurable: `local_only` is always true, so Turbo stays on this machine and does not auto-spill to remote SSH hosts unless that invocation explicitly passes `--host`. `allow_fast_models` is always false, so Turbo never enables `*-fast` or `build-fast` models (non-fast guard).
+
 ### Adaptive executors & the shadow sandbox
 
 - Declarative `ExecutorManifest` specs describe all six CLIs (`codex`, `claude`, `cursor-agent`, `grok`, `omp`, and `agy`). Validated local overrides in `$HFLOW_HOME/executors/*.json` can adapt to CLI changes. Use `hflow executors list` for the registry, `hflow executors show codex` for a manifest, and `hflow executors probe codex` for a read-only probe. `hflow executors events` shows observed executor drift and `hflow models diff` reports model catalog and slot drift.
@@ -599,7 +607,7 @@ hflow ui --run "$RUN_ID"
 | Legacy v1 | `hflow close` | Close a v1 batch and clean up terminals/worktrees |
 | Meta | `hflow version` | Print `hflow 3.0.0` (`--json` supported) |
 
-The global flag `-C <repo>` switches working directory before execution. Shared orchestration flags include `--spec-file`, `--target-sha`, `--from-next`, `--mainline-verdict`, `--subtasks-file`, `--isolation auto|shared|worktree`, `--complexity simple|medium|complex`, `--risk-tier`, `--max-fix-rounds`, `--max-pair-cycles`, `--post-mode`, `--allow-same-family`, `--skip-audit`, `--dry-run`, `--auto-closeout`, `--auto-push`, `--protected`, `--no-viz`, `--view hidden|split|tabs`, `--delivery manual|judge|strict`, `--delivery-target`, `--ui-verify`, `--ui-verify-mode`, `--ui-url`, `--ui-reviewer`, `--ui-criteria` (repeatable), `--ui-dual-review`, `--no-quota-failover`, `--max-quota-failovers N`, `--json`, and `--json-events`. Both `--view` and `--delivery` also accept `auto` to use configured defaults. Legacy v1 batches disable automatic failover with `--no-auto-failover`.
+The global flag `-C <repo>` switches working directory before execution. Shared orchestration flags include `--spec-file`, `--target-sha`, `--from-next`, `--mainline-verdict`, `--subtasks-file`, `--isolation auto|shared|worktree`, `--complexity simple|medium|complex`, `--risk-tier`, `--max-fix-rounds`, `--max-pair-cycles`, `--post-mode`, `--allow-same-family`, `--skip-audit`, `--dry-run`, `--auto-closeout`, `--auto-push`, `--protected`, `--no-viz`, `--view hidden|split|tabs`, `--delivery manual|judge|strict`, `--delivery-target`, `--ui-verify`, `--ui-verify-mode`, `--ui-url`, `--ui-reviewer`, `--ui-criteria` (repeatable), `--ui-dual-review`, `--no-quota-failover`, `--max-quota-failovers N`, `--json`, and `--json-events`. Both `--view` and `--delivery` also accept `auto` to use configured defaults. Legacy v1 batches disable automatic failover with `--no-auto-failover`. Local full-speed runs use the Turbo Execution Profile flags `--turbo`, `--profile auto|balanced|turbo`, and `--max-concurrent` (see [Turbo Execution Profile](#turbo-execution-profile)).
 
 </details>
 
@@ -613,6 +621,8 @@ The global flag `-C <repo>` switches working directory before execution. Shared 
 | `HFLOW_HOME` | Root for state, ledger, catalog, rules, and viz cache (default `~/.herdr/hflow`) |
 | `HFLOW_LEDGER_DB` | Override SQLite ledger path (default `$HFLOW_HOME/ledger.db`) |
 | `HFLOW_MAX_CONCURRENT_JOBS` | Default per-host concurrency cap (default `16`, clamped `1–32`) |
+| `HFLOW_PROFILE` | Execution profile override: `balanced` (default) or `turbo`. A known value wins over `HFLOW_TURBO` |
+| `HFLOW_TURBO` | Set to `1` (`true`/`yes`/`on`/`turbo`) to select the Turbo Execution Profile; `0` (`false`/`no`/`off`/`balanced`) keeps balanced |
 | `HFLOW_VIZ` | Set to `0` (`false`/`off`/`no`) to disable automatic viz cache publishing and background Herdr tab |
 | `HFLOW_VIEW` | Override the local worker view default (`hidden`, `split`, or `tabs`) |
 | `HFLOW_INTERNAL_MULTI_AGENT` | Set to `0` to omit native multi-agent guidance from worker briefings |
