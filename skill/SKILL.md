@@ -190,9 +190,9 @@ hflow ui-verify --repo . --video ./artifacts/trial.webm --telemetry ./artifacts/
 
 Turbo 相对均衡档只做增量，不改既有拆片口径（`decompose` 仍优先 **6–16** 路、总体 **4–16** 路、最多 16 路分片；`race` 仍是 **2–16** 路）：
 
-- 本机并发上限放开到 **64**，Turbo 默认本机并发 **32**（`turbo.local_max_concurrent`，可在 1–64 内配置）。均衡档默认 **16**、按主机钳制 **1–32** 的口径保持不变。
+- 本机并发上限放开到 **64**（`1–64`），Turbo 默认本机并发 **32**（`turbo.local_max_concurrent`，可在 1–64 内配置）。均衡档默认 **16** 的口径保持不变。
 - 并行健康探针、并行 worktree 建树水合（`parallel_worktree_prep`，默认开）、并行赛马的验证与审计，以及并行 QA（`parallel_qa`，默认开：verify 与 audit 一起跑）。
-- 失败分片默认 **2** 路异构竞速修补（`speculative_repair` 默认开，`speculative_repair_runners` 默认 2，可配 2–4）。赛马默认候选数为 5，仍落在既有 **2–16** 路范围内。
+- 失败分片默认 **2** 路异构竞速修补（`speculative_repair` 默认开，`speculative_repair_runners` 默认 2，可配 2–4）。赛马默认候选数为 **5**（可配 `2–64`）。
 - Worker 内部原生多 Agent 升级为 **4–8** 路全开，含 `simple` 任务与全深度审计，不再只覆盖非 `simple`。`HFLOW_INTERNAL_MULTI_AGENT=0` 仍可关闭注入。严禁递归派发 Herdr Flow。
 
 硬边界（配置无法关掉）：

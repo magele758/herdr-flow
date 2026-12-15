@@ -2706,14 +2706,19 @@ class FormationOrchestrator:
         def audit(_work_dir: str, _runner: str, *, depth: str) -> AuditVerdict:
             active_fam = self._attempt_family(active)
             runner = self._different_runner(active.task.runner, reviewers, family=active_fam)
+            audit_verification = (
+                VerifyResult("qa", "", active.sha, "not_run")
+                if (self._is_turbo() and self._turbo_cfg().get("parallel_qa", True))
+                else verification
+            )
             if not runner:
                 return AuditVerdict(
-                    False, verification.passed, "", "QA requires an available auditor from a different model family",
+                    False, audit_verification.passed, "", "QA requires an available auditor from a different model family",
                     decision="inconclusive", subject_sha=active.sha,
                 )
             qa_audit_exclude = {active_fam} if active_fam and active_fam not in ("", "unknown", "mock") else set()
             return self._run_audit(
-                active, runner, kind="qa", mode=self.mode, verification=verification, depth=depth,
+                active, runner, kind="qa", mode=self.mode, verification=audit_verification, depth=depth,
                 exclude_families=qa_audit_exclude,
             )[0]
 
