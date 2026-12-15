@@ -184,6 +184,24 @@ class SkillRulesTests(unittest.TestCase):
         self.assertIn("hflow executors", skill)
         self.assertIn("hflow models diff", skill)
 
+    def test_turbo_profile_and_guardrails_documented(self):
+        # Turbo stays local and never turns on fast models. Wording differs
+        # between the skill manual and the shorter AGENTS rule.
+        local_only = re.compile(
+            r"Turbo 严格本地执行，(?:不会自动把任务溢出到远端|不自动跨机)"
+        )
+        fast_guard = re.compile(
+            r"`allow_fast_models` 恒(?:为)?假.{0,80}?绝不启用 `?\*-fast.{0,40}?build-fast"
+            r".{0,40}?non-fast 硬护栏"
+        )
+        for path, doc in self.docs.items():
+            with self.subTest(path=path):
+                self.assertIn("--turbo", doc)
+                self.assertIn("hflow config set-profile", doc)
+                self.assertIn("`local_only`", doc)
+                self.assertRegex(doc, local_only)
+                self.assertRegex(doc, fast_guard)
+
 
 if __name__ == "__main__":
     unittest.main()

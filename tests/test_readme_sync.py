@@ -130,6 +130,7 @@ class ReadmeSyncTests(unittest.TestCase):
             "hflow deliver", "Release Judge", "hflow executors", "hflow models diff",
             "--sandbox", "FIRST_COMPLETED", "HFlow Workers", "hflow config set-delivery",
             "hflow rules init-delivery", "hflow config set-view",
+            "hflow config set-profile", "--turbo",
         )
         for filename, readme in self.readmes.items():
             for capability in capabilities:
