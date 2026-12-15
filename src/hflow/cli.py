@@ -24,13 +24,13 @@ from .contracts import (
     AuditVerdict, BoardTask, CONTROL_PLANE_COMMANDS, DEFAULT_DELIVERY_JUDGE_TIMEOUT_SECS,
     DEFAULT_DELIVERY_STALE_JUDGING_SECS, DELIVERY_AUTONOMY_MODES,
     DELIVERY_AUTONOMY_OPTIONS, DELIVERY_SHIP_MODES, DELIVERY_TARGETS, DeliveryPolicy,
-    EventEmitter, ExecutionSpec,
+    EventEmitter, ExecutionSpec, EXECUTION_PROFILE_OPTIONS, EXECUTION_PROFILES,
     EXIT_CONFLICT, EXIT_FAILED, EXIT_FORBIDDEN, EXIT_INVALID_INPUT, EXIT_OK, EXIT_TIMEOUT,
-    FORMATION_MODES, HFLOW_VERSION, MAX_QUOTA_FAILOVERS, NextCheckpoint, RISK_TIERS, SHORTCUT_MODES, TaskBoard,
+    FORMATION_MODES, HFLOW_VERSION, MAX_CONCURRENT_JOBS, MAX_QUOTA_FAILOVERS, NextCheckpoint, RISK_TIERS, SHORTCUT_MODES, TaskBoard,
     UI_VERIFY_BLOCK_ON, UI_VERIFY_MODES, UI_VERIFY_REVIEW_MODES, UiVerifyPolicy,
     VERDICT_DECISIONS, VERDICT_KINDS, WORKER_DATA_PLANE_COMMANDS, WORKER_VIEW_MODES,
     WORKER_VIEW_OPTIONS, WorkerIdentity, RunnerTelemetryStats,
-    default_ledger_path, delivery_config, hflow_home, load_user_config, new_id, parse_strict_bool,
+    default_ledger_path, delivery_config, execution_profile_config, hflow_home, load_user_config, new_id, parse_strict_bool,
 )
 from .executor import HerdrFleetWorkerExecutor
 from .fleet import _skip_alias, probe_fleet, sync_hflow_to_nodes
@@ -139,6 +139,18 @@ def _run_options(parser: argparse.ArgumentParser, mode: str | None) -> None:
     parser.add_argument("--ui-reviewer", help="覆盖 uiVerify 审查槽位，不传则保留 spec")
     parser.add_argument("--ui-criteria", action="append", default=None, help="追加一条界面验收标准，可重复")
     parser.add_argument("--ui-dual-review", action="store_true", help="启用第二审查员复核关键帧")
+    parser.add_argument(
+        "--profile", choices=EXECUTION_PROFILE_OPTIONS, default=None,
+        help="覆盖本次执行档位：auto | balanced | turbo",
+    )
+    parser.add_argument(
+        "--turbo", action="store_true",
+        help="快捷启用本地全速 Turbo（等价 --profile turbo；不能与 --profile balanced 同用）",
+    )
+    parser.add_argument(
+        "--max-concurrent", type=int, default=None,
+        help=f"单次覆盖本机并发上限，夹紧到 1..{MAX_CONCURRENT_JOBS}",
+    )
     _json_option(parser, events=True)
     parser.set_defaults(func=cmd_run, mode=mode)
 
@@ -400,6 +412,21 @@ def _rules_and_config_subparsers(sub) -> None:
     c_view.add_argument("view", nargs="?", choices=WORKER_VIEW_MODES)
     c_view.add_argument("--reset", action="store_true")
     _json_option(c_view)
+    c_profile = csub.add_parser(
+        "set-profile", help="设置本机执行档位（balanced/turbo）与本地 Turbo 参数", allow_abbrev=False,
+    )
+    c_profile.add_argument("profile", nargs="?", choices=EXECUTION_PROFILES)
+    c_profile.add_argument("--local-max-concurrent", type=int, help="Turbo 本机并发上限（1–64）")
+    c_profile.add_argument("--race-candidates", type=int, help="赛马默认路数（2–64）")
+    c_profile.add_argument(
+        "--speculative-repair", action=argparse.BooleanOptionalAction, default=None,
+        help="失败后是否启动竞速修补",
+    )
+    c_profile.add_argument(
+        "--parallel-qa", action=argparse.BooleanOptionalAction, default=None,
+        help="是否并行执行 QA",
+    )
+    c_profile.add_argument("--reset", action="store_true", help="删除本机执行档位覆盖，恢复内置默认")
     c_delivery = csub.add_parser("set-delivery", help="设置本机自主交付与 Release Judge 默认策略", allow_abbrev=False)
     c_delivery.add_argument("--autonomy", choices=DELIVERY_AUTONOMY_MODES)
     c_delivery.add_argument("--default-target", choices=DELIVERY_TARGETS)
@@ -422,7 +449,7 @@ def _rules_and_config_subparsers(sub) -> None:
     delivered_note = c_delivery.add_mutually_exclusive_group()
     delivered_note.add_argument("--notify-delivered", dest="notify_on_delivered", action="store_const", const=True)
     delivered_note.add_argument("--no-notify-delivered", dest="notify_on_delivered", action="store_const", const=False)
-    for parser in (c_show, c_exec, c_add, c_remove, c_slot, c_del_slot, c_res_slot, c_ui_verify, c_delivery):
+    for parser in (c_show, c_exec, c_add, c_remove, c_slot, c_del_slot, c_res_slot, c_ui_verify, c_profile, c_delivery):
         _json_option(parser)
     c_ui.set_defaults(json=False)
 
@@ -857,6 +884,13 @@ def _run_spec(args: argparse.Namespace) -> ExecutionSpec:
         raw["dryRun"] = True
     if args.allow_same_family:
         raw["allowSameFamilyRace"] = True
+    profile_arg = getattr(args, "profile", None)
+    if getattr(args, "turbo", False) and profile_arg == "balanced":
+        raise ValueError("--turbo 与 --profile balanced 不能同时使用")
+    if getattr(args, "turbo", False):
+        raw["profile"] = "turbo"
+    elif profile_arg is not None:
+        raw["profile"] = profile_arg
 
     qa = dict(raw.get("qaPolicy") or raw.get("qa_policy") or {})
     if args.risk_tier is not None:
@@ -910,6 +944,20 @@ def _run_spec(args: argparse.Namespace) -> ExecutionSpec:
         target=getattr(args, "delivery_target", None),
     ))
     spec, _ = repo_rules.enrich_execution_spec(spec)
+    max_concurrent = getattr(args, "max_concurrent", None)
+    if max_concurrent is not None:
+        clamped = max(1, min(MAX_CONCURRENT_JOBS, int(max_concurrent)))
+        limits = dict(spec.fleet.machine_concurrency)
+        limits["local"] = clamped
+        spec = replace(
+            spec,
+            fleet=replace(
+                spec.fleet,
+                default_max_concurrent=clamped,
+                machine_concurrency=limits,
+                local_max_concurrent_override=clamped,
+            ),
+        )
     return spec
 
 
@@ -956,7 +1004,10 @@ def cmd_run(args: argparse.Namespace) -> int:
         comms = EventComms(ledger, emitter)
         memory = SharedMemory(ledger, comms)
         resources = ResourceManager(ledger, auto_adapt=True)
-        nodes = probe_fleet(include_local=True) if spec.fleet.target_host != "local" else []
+        # Local and Turbo-auto stays on this machine: skip the SSH fleet probe.
+        host = str(spec.fleet.target_host or "")
+        skip_probe = host == "local" or (spec.is_turbo() and host in ("", "auto"))
+        nodes = [] if skip_probe else probe_fleet(include_local=True)
         services = dict(ledger=ledger, comms=comms, memory=memory, resources=resources, fleet_nodes=nodes)
         executor = HerdrFleetWorkerExecutor(spec, view=spec.view, **services)
         orchestrator = FormationOrchestrator(
@@ -2920,6 +2971,21 @@ def _format_config_state(state: dict[str, Any]) -> str:
     if wv.get("env_override"):
         view_line += f" (env override: {wv['env_override']})"
     lines.append(view_line)
+    profile_state = state.get("execution_profile")
+    if not isinstance(profile_state, dict):
+        profile_state = execution_profile_config()
+    profile_line = (
+        f"[Execution profile] profile={profile_state.get('profile', 'balanced')} "
+        f"local_max_concurrent={profile_state.get('local_max_concurrent', 32)} "
+        f"race_candidates={profile_state.get('race_candidates', 5)} "
+        f"speculative_repair={str(bool(profile_state.get('speculative_repair', True))).lower()} "
+        f"parallel_qa={str(bool(profile_state.get('parallel_qa', True))).lower()} "
+        f"local_only={str(bool(profile_state.get('local_only', True))).lower()} "
+        f"allow_fast_models={str(bool(profile_state.get('allow_fast_models', False))).lower()}"
+    )
+    if profile_state.get("env_override"):
+        profile_line += f" (env override: {profile_state['env_override']})"
+    lines.append(profile_line)
     delivery_state = state.get("delivery") or {}
     lines.append(
         f"[Delivery] autonomy={delivery_state.get('autonomy', 'manual')} "
@@ -3016,6 +3082,30 @@ def cmd_config(args: argparse.Namespace) -> int:
             raise ValueError("请指定视图模式 hidden、split、tabs，或使用 --reset")
         reply = config_ui.apply_config_mutation("set_worker_view", {"default_view": args.view})
         _output(args, reply, "Saved set_worker_view")
+        return EXIT_OK
+    elif action == "set-profile":
+        provided = {
+            key: value for key, value in {
+                "profile": args.profile,
+                "local_max_concurrent": args.local_max_concurrent,
+                "race_candidates": args.race_candidates,
+                "speculative_repair": args.speculative_repair,
+                "parallel_qa": args.parallel_qa,
+            }.items() if value is not None
+        }
+        if args.reset and provided:
+            raise ValueError("--reset 不能与其它 profile 选项同时使用")
+        if args.reset:
+            reply = config_ui.apply_config_mutation("reset_execution_profile", {})
+            _output(args, reply, "Saved reset_execution_profile")
+            return EXIT_OK
+        if not provided:
+            raise ValueError(
+                "请指定 profile（balanced|turbo）、--local-max-concurrent、--race-candidates、"
+                "--speculative-repair、--parallel-qa 或 --reset"
+            )
+        reply = config_ui.apply_config_mutation("set_execution_profile", provided)
+        _output(args, reply, "Saved set_execution_profile")
         return EXIT_OK
     elif action == "set-delivery":
         provided = {

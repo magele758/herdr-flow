@@ -2,6 +2,7 @@
 
 import argparse
 import ast
+import json
 from pathlib import Path
 import re
 import sys
@@ -39,6 +40,14 @@ class ReadmeSyncTests(unittest.TestCase):
         next_heading = rf"^#{{1,{level}}}[ \t]"
         return re.split(next_heading, readme[start.end():], maxsplit=1, flags=re.MULTILINE)[0]
 
+    def _details(self, filename, summary):
+        sections = re.findall(
+            rf"<summary><strong>{re.escape(summary)}</strong></summary>(.*?)</details>",
+            self.readmes[filename], re.DOTALL,
+        )
+        self.assertEqual(len(sections), 1, f"{filename} needs one details section for {summary!r}")
+        return sections[0]
+
     def _assert_documented(self, where, items, text):
         missing = sorted(item for item in items if item not in text)
         if missing:
@@ -51,12 +60,14 @@ class ReadmeSyncTests(unittest.TestCase):
             f"{filename} must document {expected} {inventory} (found counts {counts})",
         )
 
-    def test_all_cli_subcommands_documented_in_both_readmes(self):
-        parser = cli.build_parser()
-        subparsers = next(
-            action for action in parser._actions if isinstance(action, argparse._SubParsersAction)
+    def _cli_choices(self, parser):
+        return next(
+            action.choices for action in parser._actions
+            if isinstance(action, argparse._SubParsersAction)
         )
-        top_cmds = subparsers.choices
+
+    def test_all_cli_subcommands_documented_in_both_readmes(self):
+        top_cmds = self._cli_choices(cli.build_parser())
         for filename, heading, label in (
             ("README.md", "## Reference", r"All ([0-9]+) CLI commands"),
             ("README.zh-CN.md", "## 参考手册", r"全部 ([0-9]+) 个 CLI 命令"),
@@ -73,6 +84,106 @@ class ReadmeSyncTests(unittest.TestCase):
                 self._assert_documented(
                     filename, (f"`hflow {cmd}`" for cmd in top_cmds), self.readmes[filename],
                 )
+
+    def test_config_cli_inventory_and_settings_card(self):
+        commands = self._cli_choices(self._cli_choices(cli.build_parser())["config"])
+        for filename, reference, platform, count_pattern, card in (
+            (
+                "README.md", "## Reference", "### Adaptive model stack & visual Config Center",
+                r"([0-9]+) config CLI subcommands", "Execution Profile (Balanced / Turbo)",
+            ),
+            (
+                "README.zh-CN.md", "## 参考手册", "### 自适应模型栈与可视化配置中心",
+                r"([0-9]+) 个 CLI 子命令", "执行性能档位（Balanced / Turbo）",
+            ),
+        ):
+            with self.subTest(readme=filename):
+                rows = re.findall(
+                    r"^\|[^|\n]*\|\s*`hflow config`\s*\|([^|\n]+)\|$",
+                    self._section(filename, reference), re.MULTILINE,
+                )
+                self.assertEqual(len(rows), 1, f"{filename} needs one Reference row for hflow config")
+                documented = re.findall(r"`([a-z][a-z-]*)`", rows[0])
+                self.assertCountEqual(documented, commands, f"{filename} Reference hflow config subcommands")
+                self._assert_inventory_count(filename, count_pattern, len(commands), "config CLI subcommands")
+                config_center = self._section(filename, platform)
+                self.assertRegex(config_center, count_pattern, f"{filename} Config Center count")
+                self._assert_documented(f"{filename} Config Center", (card,), config_center)
+
+    def test_turbo_profile_flags_and_environment(self):
+        flags = ("--turbo", "--profile", "--max-concurrent")
+        env_vars = (contracts.ENV_HFLOW_PROFILE, contracts.ENV_HFLOW_TURBO)
+        for filename, reference, turbo, env_summary, audit_depth in (
+            (
+                "README.md", "## Reference", "### Turbo Execution Profile",
+                "Environment variables", "all audit depths",
+            ),
+            (
+                "README.zh-CN.md", "## 参考手册", "### Turbo Execution Profile（本地全速执行档）",
+                "环境变量", "全深度审计",
+            ),
+        ):
+            with self.subTest(readme=filename):
+                for heading, tokens in ((reference, flags), (turbo, (*flags, *env_vars, "hflow config set-profile turbo"))):
+                    section = self._section(filename, heading)
+                    for token in tokens:
+                        pattern = rf"(?<![\w-]){re.escape(token)}(?![\w-])"
+                        self.assertIsNotNone(
+                            re.search(pattern, section, re.ASCII), f"{filename} {heading} is missing {token!r}",
+                        )
+                env_section = self._details(filename, env_summary)
+                for variable in (*env_vars, "HFLOW_INTERNAL_MULTI_AGENT"):
+                    self.assertRegex(env_section, rf"(?m)^\| `{variable}` \|", f"{filename} environment row")
+                multi_agent = re.search(r"(?m)^\| `HFLOW_INTERNAL_MULTI_AGENT` \|[^\n]+", env_section)
+                self._assert_documented(
+                    f"{filename} HFLOW_INTERNAL_MULTI_AGENT row", ("Turbo", "`simple`", audit_depth),
+                    multi_agent.group(),
+                )
+
+    def test_decompose_local_ceiling_and_parallel_defaults(self):
+        balanced_default = contracts.DEFAULT_MAX_CONCURRENT_JOBS
+        turbo_default = contracts.TURBO_DEFAULT_MAX_CONCURRENT_JOBS
+        concurrency_range = f"{contracts.MIN_CONCURRENT_JOBS}–{contracts.MAX_CONCURRENT_JOBS}"
+        for filename, summary_pattern, parallel_label in (
+            (
+                "README.md", r"up to ([0-9]+) concurrent jobs per host", "Parallel implementation",
+            ),
+            (
+                "README.zh-CN.md", r"单机最高\s*([0-9]+)\s*路", "并行施工",
+            ),
+        ):
+            with self.subTest(readme=filename):
+                self._assert_inventory_count(filename, summary_pattern, contracts.MAX_CONCURRENT_JOBS, "jobs per host")
+                self.assertRegex(
+                    self.readmes[filename], rf"(?m)^<summary><strong>decompose[^\n]+{summary_pattern}",
+                    f"{filename} decompose summary must document the per-host ceiling",
+                )
+                parallel = re.search(rf"(?m)^\| \*\*{parallel_label}\*\* \|[^\n]+", self.readmes[filename])
+                self.assertIsNotNone(parallel, f"{filename} is missing its parallel implementation row")
+                self._assert_documented(
+                    f"{filename} parallel implementation row",
+                    (f"**{balanced_default}**", f"**{turbo_default}**", f"**{concurrency_range}**"),
+                    parallel.group(),
+                )
+
+    def test_machine_local_execution_profile_schema(self):
+        turbo_defaults = contracts.execution_profile_config(config={})
+        # The profile selector and immutable guards are not editable Turbo fields.
+        for key in ("profile", "local_only", "allow_fast_models"):
+            del turbo_defaults[key]
+        for filename, summary in (
+            ("README.md", "Machine-local <code>$HFLOW_HOME/config.json</code> schema"),
+            ("README.zh-CN.md", "本机 <code>$HFLOW_HOME/config.json</code> 配置结构"),
+        ):
+            with self.subTest(readme=filename):
+                blocks = re.findall(r"```json\n(.*?)\n```", self._details(filename, summary), re.DOTALL)
+                self.assertEqual(len(blocks), 1, f"{filename} needs one machine-local configuration example")
+                config = json.loads(blocks[0])
+                self.assertEqual(
+                    config.get("execution_profile"), contracts.DEFAULT_EXECUTION_PROFILE,
+                    f"{filename} config.json execution_profile default",
+                )
+                self.assertEqual(config.get("turbo"), turbo_defaults, f"{filename} config.json turbo defaults")
 
     def test_worker_airlock_control_plane_commands_documented(self):
         for filename, heading in (

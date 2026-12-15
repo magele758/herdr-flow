@@ -535,14 +535,21 @@ def build_native_multi_agent_directive(
     complexity: str = "medium",
     role: str = "worker",
     owned_paths: list[str] | tuple[str, ...] | None = None,
+    profile: str = "balanced",
 ) -> str:
-    """Build runner-aware instructions encouraging internal multi-agent fan-out when worthwhile."""
+    """Build runner-aware instructions encouraging internal multi-agent fan-out when worthwhile.
+
+    ``profile='balanced'`` (default) keeps the historical wording, including the simple-task
+    skip and the 2–4 restraint. ``profile='turbo'`` injects a 4–8 way full-speed fan-out for
+    every non-mock task, including simple ones.
+    """
     if os.environ.get("HFLOW_INTERNAL_MULTI_AGENT", "").strip().lower() in ("0", "false", "off", "no"):
         return ""
     cli = _resolve_runner_cli_for_prompt(runner)
     if not cli or cli == "mock":
         return ""
-    if (complexity or "").strip().lower() == "simple":
+    turbo = str(profile or "").strip().lower() == "turbo"
+    if not turbo and (complexity or "").strip().lower() == "simple":
         return ""
 
     hint = _CLI_MULTI_AGENT_HINTS.get(
@@ -550,6 +557,14 @@ def build_native_multi_agent_directive(
         "若当前 Agent 运行时内置多 Agent / subagent 并行工具，请主动拆分独立子代理并发推进",
     )
     if readonly:
+        if turbo:
+            return (
+                f"{NATIVE_MULTI_AGENT_HEADER}\n"
+                f"- 当前为 TURBO 全速并行模式，任务为只读核查/调研（角色: {role}）。不要单线程串行通读：{hint}，"
+                "按模块或核查维度（架构、边界条件、安全/回归、测试覆盖、调用链）并发派发 4–8 个只读子 Agent 分维度并发深审，"
+                "再由你统一交叉核验并汇总结论。\n"
+                "- 所有子 Agent 必须保持严格只读（禁止修改仓库文件），且仅限使用当前 CLI 原生多 Agent 能力，严禁递归调用外层 hflow 控制面命令。"
+            )
         return (
             f"{NATIVE_MULTI_AGENT_HEADER}\n"
             f"- 当前任务为只读核查/调研（角色: {role}）。如涉及多文件、跨模块或复杂架构/回归排查，不要单线程串行通读：{hint}，"
@@ -573,13 +588,23 @@ def build_native_multi_agent_directive(
             f"为并行写入的子 Agent 划分互不重叠的文件边界{scope_note}，"
             "全部完成后由你统一整合、跑绿验收命令后再执行 git add / git commit。"
         )
+    redline = "仅限使用当前 CLI 自身内置的多 Agent / subagent 工具，严禁递归调用外层 hflow 控制面命令。"
+    if turbo:
+        return (
+            f"{NATIVE_MULTI_AGENT_HEADER}\n"
+            "- 当前为 TURBO 全速并行模式：不要因任务看起来简单而退回单线程。\n"
+            f"- 为充分发挥编码潜能，无论复杂度，都不要单线程串行硬扛：{hint}，"
+            "激进拆出 4–8 个原生子 Agent 并行推进（并行探索代码与调用链、按不重叠文件并行编辑、并行编写并运行单测、并行交叉核查边界条件），"
+            "再由你作为 Lead 统一汇总、集成并跑终验。\n"
+            f"- 边界红线：{boundary}{redline}"
+        )
     return (
         f"{NATIVE_MULTI_AGENT_HEADER}\n"
         f"- 为充分发挥编码潜能，若本任务涉及跨多文件调研、多子模块实现、代码与测试并行推进或复杂问题定位，不要单线程串行硬扛：{hint}，"
         "主动拆出 2–4 个职责清晰的子 Agent 并行推进，再由你作为 Lead 统一汇总、集成并跑终验。\n"
         "- 推荐分工：1) 只读调研子 Agent 并行摸清依赖、调用链与测试基线；2) 实现/测试子 Agent 按不重叠文件并行施工；3) 核验子 Agent 复查边界条件与回归风险。\n"
         "- 克制原则：若任务仅需修改 1–2 个小文件且上下文清晰，直接原地快速完成，不必为并行而强拆。\n"
-        f"- 边界红线：{boundary}仅限使用当前 CLI 自身内置的多 Agent / subagent 工具，严禁递归调用外层 hflow 控制面命令。"
+        f"- 边界红线：{boundary}{redline}"
     )
 
 MOCK_WORKER_SOURCE = '''import os
@@ -2575,6 +2600,7 @@ def launch_hc_worker(
     auto_trust: bool = True,
     extra_env: dict[str, str] | None = None,
     inject_multi_agent: bool = True,
+    profile: str = "balanced",
 ) -> dict:
     name = job_info["name"]
     runner = job_info["runner"]
@@ -2591,6 +2617,7 @@ def launch_hc_worker(
     if inject_multi_agent and runner != "mock" and NATIVE_MULTI_AGENT_HEADER not in prompt_text:
         directive = build_native_multi_agent_directive(
             runner, isolation=isolation, readonly=False, owned_paths=owned_paths,
+            profile=profile,
         )
         if directive:
             multi_agent_block = f"\n\n{directive}"

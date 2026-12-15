@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from concurrent.futures import ThreadPoolExecutor
 import hashlib
 import os
 from pathlib import Path
@@ -16,14 +17,14 @@ try:
     from . import repo_rules
     from .contracts import (
         VERIFY_STATUSES, VERDICT_DECISIONS, AuditVerdict, CloseoutResult, EventEmitter,
-        ExecutionSpec, VerifyResult,
+        ExecutionSpec, VerifyResult, execution_profile_config,
     )
     from .model_stack import CatalogSnapshot, ModelStack, detect_model_family
 except ImportError:
     import repo_rules
     from contracts import (
         VERIFY_STATUSES, VERDICT_DECISIONS, AuditVerdict, CloseoutResult, EventEmitter,
-        ExecutionSpec, VerifyResult,
+        ExecutionSpec, VerifyResult, execution_profile_config,
     )
     from model_stack import CatalogSnapshot, ModelStack, detect_model_family
 
@@ -392,6 +393,11 @@ def run_qa_loop(
     tier = _qa_risk(spec)
     has_verify_command = bool(spec.verify_command.strip())
     skip_audit = tier == "trivial" or policy.skip_audit
+    turbo_parallel_qa = bool(
+        getattr(spec, "is_turbo", lambda: False)()
+        and execution_profile_config().get("parallel_qa", True)
+    )
+    turbo_audit_requested = turbo_parallel_qa and has_verify_command and not skip_audit
     max_rounds = min(policy.max_fix_rounds, 3) if tier == "trivial" else policy.max_fix_rounds
     current_mode = spec.formation
     escalation_notes = []
@@ -422,6 +428,20 @@ def run_qa_loop(
                 "escalations": escalation_notes, "last_verdict": verdict.to_dict(),
                 "circuit_breaker": breaker}
 
+    def verify_round():
+        raw = None
+        try:
+            raw = run_verify_fn(spec.verify_command, work_dir)
+            status, output = _verify_result(raw)
+        except subprocess.TimeoutExpired as exc:
+            status = "timeout"
+            output = "\n".join(_output_text(part) for part in (exc.stdout, exc.stderr) if part) or str(exc)
+        except subprocess.CalledProcessError as exc:
+            status, output = "fail", _verify_result(exc)[1] or str(exc)
+        except Exception as exc:
+            status, output = "error", str(exc)
+        return raw, status, output
+
     while round_idx < max_rounds:
         breaker = check_budget()
         if breaker:
@@ -429,19 +449,38 @@ def run_qa_loop(
         round_idx += 1
         emitter.emit("qa_round_start", round=round_idx, max_rounds=max_rounds,
                      runner=primary_runner, mode=current_mode, risk_tier=tier)
-        verify_raw = None
+        verify_raw = audited = None
         status, output = "not_run", ""
-        if has_verify_command:
-            try:
-                verify_raw = run_verify_fn(spec.verify_command, work_dir)
-                status, output = _verify_result(verify_raw)
-            except subprocess.TimeoutExpired as exc:
-                status = "timeout"
-                output = "\n".join(_output_text(part) for part in (exc.stdout, exc.stderr) if part) or str(exc)
-            except subprocess.CalledProcessError as exc:
-                status, output = "fail", _verify_result(exc)[1] or str(exc)
-            except Exception as exc:
-                status, output = "error", str(exc)
+        depth = "strict" if tier in ("high", "critical") else "lightweight"
+        auditor = None
+        if turbo_audit_requested:
+            available = getattr(run_audit_fn, "available_runners", None)
+            auditor = select_audit_runner(primary_runner, available, stack=audit_stack)
+            if available is not None and auditor == primary_runner:
+                auditor = None
+            if auditor is not None:
+                with ThreadPoolExecutor(max_workers=2) as pool:
+                    verify_future = pool.submit(verify_round)
+                    audit_future = pool.submit(run_audit_fn, work_dir, auditor, depth=depth)
+                    verify_raw, status, output = verify_future.result()
+                    try:
+                        audited = audit_future.result()
+                    except (subprocess.TimeoutExpired, subprocess.CalledProcessError) as exc:
+                        timed_out = isinstance(exc, subprocess.TimeoutExpired)
+                        audit_output = "\n".join(
+                            _output_text(part) for part in (exc.stdout, exc.stderr) if part
+                        ) or str(exc)
+                        audited = {
+                            "decision": "inconclusive" if timed_out else "fail",
+                            "defects": [audit_output],
+                            "summary": "Audit timed out" if timed_out else "Audit command failed",
+                        }
+                    except Exception as exc:
+                        audited = {"decision": "inconclusive", "summary": f"Audit could not complete: {exc}"}
+            else:
+                verify_raw, status, output = verify_round()
+        elif has_verify_command:
+            verify_raw, status, output = verify_round()
         verify_passed = status == "pass"
         verification_ok = verify_passed or (not has_verify_command and not require_verify)
         tail = output[-4000:]
@@ -464,27 +503,37 @@ def run_qa_loop(
         )
         if require_verify and not has_verify_command:
             return finish(False)
-        breaker = check_budget(verify_raw)
-        if breaker:
-            break
+        if not turbo_audit_requested:
+            breaker = check_budget(verify_raw)
+            if breaker:
+                break
 
-        if verification_ok and not skip_audit:
-            available = getattr(run_audit_fn, "available_runners", None)
-            auditor = select_audit_runner(primary_runner, available, stack=audit_stack)
-            depth = "strict" if tier in ("high", "critical") else "lightweight"
-            if available is not None and auditor == primary_runner:
-                audited = None
+        if turbo_audit_requested or (verification_ok and not skip_audit):
+            if not turbo_audit_requested:
+                available = getattr(run_audit_fn, "available_runners", None)
+                auditor = select_audit_runner(primary_runner, available, stack=audit_stack)
+                if available is not None and auditor == primary_runner:
+                    auditor = None
+                if auditor is not None:
+                    audited = run_audit_fn(work_dir, auditor, depth=depth)
+            if auditor is None:
                 verdict = AuditVerdict(
                     False, verify_passed, "", "QA requires an available auditor from a different model family",
                     verify_output_tail=tail, skipped_audit=True, decision="inconclusive",
                 )
             else:
-                audited = run_audit_fn(work_dir, auditor, depth=depth)
                 verdict = _audit_verdict(audited, auditor, verify_passed, tail)
             if not verdict.passed and not verdict.defects:
                 verdict.defects = [verdict.summary]
+            if not verification_ok:
+                if verdict.passed:
+                    verdict.passed, verdict.decision, verdict.summary = False, "fail", summary
+                verdict.defects = list(dict.fromkeys([*verdict.defects, summary, *([tail] if tail else [])]))
             emitter.emit("audit_result", round=round_idx, depth=depth, **verdict.to_dict())
-            breaker = check_budget(audited)
+            # The concurrent checks have both finished; account for both before allowing a fix.
+            verify_breaker = check_budget(verify_raw) if turbo_audit_requested else None
+            audit_breaker = check_budget(audited)
+            breaker = verify_breaker or audit_breaker
             if breaker:
                 break
 

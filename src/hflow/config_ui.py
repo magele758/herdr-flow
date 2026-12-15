@@ -1,4 +1,4 @@
-"""Loopback configuration center UI and API for Herdr Flow executors, models, slots, and repo rules.
+"""Loopback configuration center UI and API for Herdr Flow executors, models, slots, repo rules, and execution profiles.
 
 Pure Python 3.10+ standard library only. Persists executor and model configurations
 into `$HFLOW_HOME/config.json` without editing source code.
@@ -29,6 +29,21 @@ _MODEL_ID = re.compile(r"[\w./:@=,\[\]-]{1,512}\Z")
 _BOOL_FIELDS = {"enabled", "supports_add_dir", "supports_readonly"}
 _ARG_FIELDS = {"extra_args", "headless_args"}
 _TEXT_FIELDS = {"bin", "label", "model_flag", "default_family", "quota_bucket"}
+_EXECUTION_PROFILE_FIELDS = {
+    "profile",
+    "local_max_concurrent",
+    "race_candidates",
+    "speculative_repair",
+    "speculative_repair_runners",
+    "parallel_qa",
+    "parallel_worktree_prep",
+}
+_EXECUTION_PROFILE_INTS = {
+    "local_max_concurrent": (1, 64),
+    "race_candidates": (2, 64),
+    "speculative_repair_runners": (2, 4),
+}
+_PROFILE_LOCK_KEYS = {"allow_fast_models", "local_only"}
 # ponytail: one process-wide edit lock; use a shared file lock if other writers need coordination.
 _EDIT_LOCK = threading.Lock()
 
@@ -187,6 +202,41 @@ def _zombie_disabled_models(cli: str, meta: Mapping[str, Any], catalog: Any) -> 
     return zombies
 
 
+def _execution_profile_env_override() -> str:
+    """Return the profile forced by HFLOW_TURBO / HFLOW_PROFILE, else '' (profile wins)."""
+    forced = ""
+    raw_turbo = os.environ.get(contracts.ENV_HFLOW_TURBO)
+    if raw_turbo is not None and raw_turbo.strip():
+        norm = raw_turbo.strip().lower()
+        if norm in {"1", "true", "yes", "on", "turbo"}:
+            forced = "turbo"
+        elif norm in {"0", "false", "no", "off", "balanced"}:
+            forced = "balanced"
+    raw_profile = os.environ.get(contracts.ENV_HFLOW_PROFILE)
+    if raw_profile is not None and raw_profile.strip():
+        norm = raw_profile.strip().lower()
+        if norm in contracts.EXECUTION_PROFILES:
+            forced = norm
+    return forced
+
+
+def _execution_profile_state(cfg: Mapping[str, Any]) -> dict[str, Any]:
+    resolved = contracts.execution_profile_config(dict(cfg))
+    return {
+        "profile": resolved["profile"],
+        "local_max_concurrent": resolved["local_max_concurrent"],
+        "race_candidates": resolved["race_candidates"],
+        "speculative_repair": resolved["speculative_repair"],
+        "speculative_repair_runners": resolved["speculative_repair_runners"],
+        "parallel_qa": resolved["parallel_qa"],
+        "parallel_worktree_prep": resolved["parallel_worktree_prep"],
+        "local_only": True,
+        "allow_fast_models": False,
+        "options": list(contracts.EXECUTION_PROFILES),
+        "env_override": _execution_profile_env_override(),
+    }
+
+
 def _state(cfg_file: Path, cfg: dict[str, Any], rules_home: Path | None, *, refresh: bool = False) -> dict[str, Any]:
     catalog_file = cfg_file.with_name("model-catalog.json")
     metadata = model_stack.executor_metadata(cfg)
@@ -291,6 +341,7 @@ def _state(cfg_file: Path, cfg: dict[str, Any], rules_home: Path | None, *, refr
             "targets": list(contracts.DELIVERY_TARGETS),
             "judge_slot_options": ["high", *reviewer_options[1:]],
         },
+        "execution_profile": _execution_profile_state(cfg),
         "drifts": _detect_drifts(active_stack),
         "adapt_events": _adapt_events(cfg_file),
         "zombie_disabled_models": [item for executor in executors for item in executor["zombie_disabled_models"]],
@@ -853,6 +904,62 @@ def _edit_delivery(action: str, payload: Mapping[str, Any], cfg: dict[str, Any])
     cfg["delivery"] = {**(existing if isinstance(existing, dict) else {}), **changes}
 
 
+def _stored_execution_profile_name(cfg: Mapping[str, Any]) -> str:
+    raw = cfg.get("execution_profile", cfg.get("profile", contracts.DEFAULT_EXECUTION_PROFILE))
+    if isinstance(raw, dict):
+        raw = raw.get("profile", raw.get("mode", contracts.DEFAULT_EXECUTION_PROFILE))
+    text = str(raw or contracts.DEFAULT_EXECUTION_PROFILE).strip().lower()
+    if text not in contracts.EXECUTION_PROFILES:
+        return contracts.DEFAULT_EXECUTION_PROFILE
+    return text
+
+
+def _without_profile_locks(value: Any) -> dict[str, Any]:
+    if not isinstance(value, dict):
+        return {}
+    return {key: item for key, item in value.items() if key not in _PROFILE_LOCK_KEYS}
+
+
+def _edit_execution_profile(action: str, payload: Mapping[str, Any], cfg: dict[str, Any]) -> None:
+    if action == "reset_execution_profile":
+        _check_fields(payload, set())
+        cfg.pop("execution_profile", None)
+        cfg.pop("profile", None)
+        cfg.pop("turbo", None)
+        return
+    _check_fields(payload, set(_EXECUTION_PROFILE_FIELDS))
+    if not payload:
+        raise ValueError("set_execution_profile requires at least one field")
+    changes: dict[str, Any] = {}
+    if "profile" in payload:
+        value = _text(payload, "profile").lower()
+        if value not in contracts.EXECUTION_PROFILES:
+            raise ValueError(f"Invalid profile: {value!r}")
+        changes["profile"] = value
+    for key, (low, high) in _EXECUTION_PROFILE_INTS.items():
+        if key not in payload:
+            continue
+        raw = payload[key]
+        if isinstance(raw, bool) or not isinstance(raw, int) or not low <= raw <= high:
+            raise ValueError(f"{key} must be an integer between {low} and {high}")
+        changes[key] = raw
+    for key in ("speculative_repair", "parallel_qa", "parallel_worktree_prep"):
+        if key in payload:
+            changes[key] = contracts.parse_strict_bool(payload[key], field_name=key)
+    execution_profile = _without_profile_locks(cfg.get("execution_profile"))
+    execution_profile.pop("mode", None)
+    execution_profile["profile"] = changes.get("profile", _stored_execution_profile_name(cfg))
+    turbo = _without_profile_locks(cfg.get("turbo"))
+    for key, value in changes.items():
+        if key == "profile":
+            continue
+        execution_profile[key] = value
+        turbo[key] = value
+    cfg["execution_profile"] = execution_profile
+    cfg["turbo"] = turbo
+    cfg.pop("profile", None)
+
+
 def apply_config_mutation(
     action: str,
     payload: Mapping[str, Any],
@@ -880,6 +987,8 @@ def apply_config_mutation(
                 _edit_worker_view(action, payload, cfg)
             elif action in {"set_delivery", "reset_delivery"}:
                 _edit_delivery(action, payload, cfg)
+            elif action in {"set_execution_profile", "reset_execution_profile"}:
+                _edit_execution_profile(action, payload, cfg)
             else:
                 raise ValueError(f"Unknown config action: {action}")
             state = _state(cfg_file, cfg, rules_home)
@@ -1179,6 +1288,39 @@ function deliverySettings(){
       field('高风险双裁判',dual),field('Inbox 升级通知',inbox),field('交付成功也通知',notify)),
       box(submit,button('恢复默认',()=>mutate('reset_delivery')))));
 }
+function executionProfile(){
+  const ep=state.execution_profile||{profile:'balanced',options:['balanced','turbo'],local_max_concurrent:32,
+    race_candidates:5,speculative_repair:true,speculative_repair_runners:2,parallel_qa:true,
+    parallel_worktree_prep:true,local_only:true,allow_fast_models:false,env_override:''};
+  const labels={balanced:'Balanced（均衡）',turbo:'Turbo（加速）'};
+  const values=(ep.options&&ep.options.length)?ep.options:['balanced','turbo'];
+  const choices=values.map(v=>[v,labels[v]||v]);
+  const current=choices.some(x=>x[0]===ep.profile)?ep.profile:values[0];
+  const profile=select(current,choices);
+  const localMax=input(ep.local_max_concurrent??32,{type:'number',min:'1',max:'64',step:'1',required:true});
+  const race=input(ep.race_candidates??5,{type:'number',min:'2',max:'64',step:'1',required:true});
+  const runners=input(ep.speculative_repair_runners??2,{type:'number',min:'2',max:'4',step:'1',required:true});
+  const repair=checkbox(ep.speculative_repair!==false),qa=checkbox(ep.parallel_qa!==false),
+    prep=checkbox(ep.parallel_worktree_prep!==false);
+  const f=el('form'),submit=el('button','保存','primary');submit.type='submit';
+  f.onsubmit=e=>{e.preventDefault();try{
+    const values={profile:profile.value,local_max_concurrent:localMax.valueAsNumber,race_candidates:race.valueAsNumber,
+      speculative_repair_runners:runners.valueAsNumber,speculative_repair:repair.checked,parallel_qa:qa.checked,
+      parallel_worktree_prep:prep.checked};
+    const changes=Object.fromEntries(Object.entries(values).filter(([key,value])=>value!==ep[key]));
+    if(Object.keys(changes).length)mutate('set_execution_profile',changes);
+  }catch(err){notice(err.message,true)}};
+  const override=ep.env_override?('环境变量覆盖：'+ep.env_override+'（HFLOW_PROFILE / HFLOW_TURBO）。'):'';
+  return append(el('article'),el('h3','执行性能档位（Balanced / Turbo）'),
+    el('small',override+'Turbo 严格本机执行，不自动跨机、不切 fast 模型。'),
+    box(badge('local_only 固定开启',ep.local_only!==false),badge('allow_fast_models 固定关闭',ep.allow_fast_models===false)),
+    box(button('切换 Balanced',()=>mutate('set_execution_profile',{profile:'balanced'}),current==='balanced'?'primary':''),
+      button('切换 Turbo',()=>mutate('set_execution_profile',{profile:'turbo'}),current==='turbo'?'primary':'')),
+    append(f,append(el('div',null,'fields'),
+      field('执行档位',profile),field('本机最大并发',localMax),field('赛马默认路数',race),
+      field('失败后竞速修补',repair),field('竞速修补路数',runners),field('并行 QA',qa),field('并行准备工作区',prep)),
+      box(submit,button('恢复默认',()=>mutate('reset_execution_profile')))));
+}
 function driftBanner(){
   const drifts=state.drifts||[];
   const card=el('article');card.id='drift-banner';
@@ -1212,7 +1354,7 @@ function render(){
     const controls=box(el('h2','编码代理'),button('刷新模型目录',()=>mutate('refresh_catalog')),
       button(creating?'取消新增':'新增执行器',()=>{creating=!creating;render()},'primary'));
     append(grid,...(state.executors||[]).map(executor));
-    content.replaceChildren(...[banner,adapt,controls,workerView(),deliverySettings(),creating?append(el('article'),executorForm()):null,grid].filter(Boolean));
+    content.replaceChildren(...[banner,adapt,controls,executionProfile(),workerView(),deliverySettings(),creating?append(el('article'),executorForm()):null,grid].filter(Boolean));
   }else if(tab===1){
     append(grid,...(state.slots||[]).map(slotForm),creating?slotForm({},(state.slots||[]).length):null);
     const restored=deletedBuiltins();

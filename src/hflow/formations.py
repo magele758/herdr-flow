@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections import deque
 from concurrent.futures import FIRST_COMPLETED, Future, ThreadPoolExecutor, wait as wait_futures
 from dataclasses import dataclass, field, replace
 import inspect
@@ -14,7 +15,7 @@ import signal
 import subprocess
 import sys
 from tempfile import TemporaryDirectory
-from threading import Lock, Thread, current_thread, main_thread
+from threading import Event, Lock, Thread, current_thread, main_thread
 import time
 from typing import Any, Protocol
 
@@ -38,8 +39,9 @@ except ImportError:  # flat import / single-file embed
 from .comms import EventComms
 from .contracts import (
     AuditVerdict, BoardTask, Briefing, DEFAULT_MAX_CONCURRENT_JOBS, DeliveryPolicy, EventEmitter,
-    ExecutionSpec, FleetNode, NextCheckpoint, RunnerProfile, VerifyResult, WriteClaim,
-    new_id, resolve_machine_concurrency_limit, utc_now_iso,
+    ExecutionSpec, FleetNode, MAX_CONCURRENT_JOBS, NextCheckpoint, RunnerProfile,
+    TURBO_DEFAULT_RACE_CANDIDATES, TURBO_SPECULATIVE_REPAIR_RUNNERS, VerifyResult, WriteClaim,
+    execution_profile_config, new_id, resolve_effective_concurrency_limit, utc_now_iso,
 )
 from .delivery import DeliveryEngine, format_escalation_report
 from .executor_manifest import canonical_cli_name
@@ -175,6 +177,12 @@ class _Attempt:
     failover_count: int = 0
     telemetry_meta: dict[str, str] = field(default_factory=dict)
     telemetry_override: bool = False
+    cancel_requested: Event | None = None
+    checked_at: int = 0
+    cleanup_lock: Any = field(default_factory=Lock, repr=False, compare=False)
+
+    def cancelled(self) -> bool:
+        return self.cancel_requested is not None and self.cancel_requested.is_set()
 
 
 class _RunEvents:
@@ -435,6 +443,15 @@ class FormationOrchestrator:
         self._run_events = _RunEvents(self)
         self._profiles: dict[str, RunnerProfile] = {}
 
+    def _profile(self) -> str:
+        return self.spec.effective_profile()
+
+    def _is_turbo(self) -> bool:
+        return self.spec.is_turbo()
+
+    def _turbo_cfg(self) -> dict[str, Any]:
+        return execution_profile_config()
+
     def _bind_services(self) -> None:
         self.ledger = self.ledger or Ledger()
         if self.comms is None or self.comms.ledger is not self.ledger:
@@ -521,11 +538,45 @@ class FormationOrchestrator:
                     return rule_fam
         return runner_family(runner)
 
+    def _interleave_quota_buckets(self, runners: list[str]) -> list[str]:
+        buckets: dict[str, deque[str]] = {}
+        for runner in runners:
+            bucket = resources_module.runner_quota_bucket(runner, self._profiles)
+            buckets.setdefault(bucket, deque()).append(runner)
+        remaining = deque(buckets.values())
+        ordered = []
+        while remaining:
+            bucket = remaining.popleft()
+            ordered.append(bucket.popleft())
+            if bucket:
+                remaining.append(bucket)
+        return ordered
+
+    @staticmethod
+    def _fast_model(model: str, *, stack: model_stack.ModelStack | None = None, cli: str = "") -> bool:
+        models = [model]
+        if cli == "claude" and stack is not None:
+            models.extend(stack._claude_alias_bound_variants(model))
+        return any(
+            re.search(r"(?:^|[-_.:])fast(?:$|[-_.:@\[])", item.rsplit("/", 1)[-1].strip().lower())
+            for item in models
+        )
+
     def _candidate_ids(self, *, readonly: bool = False) -> list[str]:
         mock = self._mock_runners()
         requested = [self.spec.fleet.pinned_runner, *self.spec.runners]
+        turbo = self._is_turbo()
         if mock is not None:
-            return list(dict.fromkeys([*(runner for runner in requested if runner in mock), *mock]))
+            candidates = list(dict.fromkeys([*(runner for runner in requested if runner in mock), *mock]))
+            if not turbo:
+                return candidates
+            disabled = model_stack.ModelStack().disabled_slots()
+            return self._interleave_quota_buckets([
+                runner for runner in candidates
+                if model_stack.canonical_slot(runner.partition(":")[0]) not in disabled
+                and not self._fast_model(runner.partition(":")[2] or runner)
+                and not (runner in self._profiles and self._fast_model(self._profiles[runner].model_id))
+            ])
 
         explicit_mock = any(_runner_id(r) == "mock" for r in requested if r)
         stack = model_stack.ModelStack()
@@ -550,8 +601,11 @@ class FormationOrchestrator:
         ordered = [*def_ids, *req_ids, *builtin_ids] if (readonly and mode != "audit") else [*req_ids, *def_ids, *builtin_ids]
         ids = list(dict.fromkeys(ordered))
         candidates = []
+        target_nodes = self._target_fleet_nodes(shared_local_only=readonly) if turbo else self.fleet_nodes
         for runner in ids:
             base, explicit, model = runner.partition(":")
+            if turbo and (model_stack.canonical_slot(base) in disabled or self._fast_model(model or base)):
+                continue
             if base == "mock":
                 if explicit_mock and not readonly:
                     candidates.append("mock")
@@ -562,6 +616,17 @@ class FormationOrchestrator:
             cli, meta, rule = executor
             if not meta["enabled"]:
                 continue
+            if turbo:
+                native = not meta.get("model_flag") or (
+                    not explicit and (rule is None or rule.effective_policy() == "native")
+                )
+                if native and self._fast_model(stack.raw_native_default(cli)[0], stack=stack, cli=cli):
+                    continue
+                models = (model,)
+                if not explicit and rule is not None:
+                    models = (rule.fallback_model, rule.canary_model, rule.previous_stable)
+                if any(self._fast_model(model_id, stack=stack, cli=cli) for model_id in models):
+                    continue
             if explicit and stack.disabled_model_reason(cli, model):
                 continue
             binary = str(meta["bin"] or cli)
@@ -571,27 +636,47 @@ class FormationOrchestrator:
                     ro = (not v1_driver.cursor_agent_is_unified(binary)) if cli == "cursor-agent" else bool(rule and rule.readonly_capable)
                 if not ro:
                     continue
-            if self.fleet_nodes and any(
+            if any(
                 node.online and binary in node.available_clis and (
-                    self.spec.fleet.target_host == "auto"
+                    turbo or self.spec.fleet.target_host == "auto"
                     or self.spec.fleet.target_host == "local" and node.is_local
                     or self.spec.fleet.target_host in (node.id, node.host_alias)
-                ) for node in self.fleet_nodes
+                ) for node in target_nodes
             ):
                 candidates.append(runner)
             elif (not self.fleet_nodes or readonly) and shutil.which(binary):
                 candidates.append(runner)
-        return candidates
+        return self._interleave_quota_buckets(candidates) if turbo else candidates
 
     def _target_fleet_nodes(self, *, shared_local_only: bool = False) -> list[FleetNode]:
         if not self.fleet_nodes:
             return []
         target = "local" if shared_local_only else self.spec.fleet.target_host
+        if self._is_turbo() and target in ("", "auto"):
+            return [node for node in self.fleet_nodes if node.is_local]
         if target in ("", "auto"):
             return list(self.fleet_nodes)
         if target == "local":
             return [node for node in self.fleet_nodes if node.is_local]
         return [node for node in self.fleet_nodes if target in (node.id, node.host_alias)]
+
+    def _machine_limit(self, host: str, *, local: bool = False) -> int:
+        fleet = self.spec.fleet
+        return resolve_effective_concurrency_limit(
+            host,
+            profile=self._profile(),
+            machine_limits=fleet.machine_concurrency,
+            default_limit=fleet.default_max_concurrent,
+            local_limit_override=fleet.local_max_concurrent_override,
+            is_local=local,
+        )
+
+    def _fleet_limits(self, nodes: list[FleetNode]) -> dict[str, int]:
+        limits = self.spec.fleet.machine_concurrency
+        if not self._is_turbo() and self.spec.fleet.local_max_concurrent_override is None:
+            return limits
+        return {**limits, **{node.host_alias: self._machine_limit(node.host_alias, local=True)
+                            for node in nodes if node.is_local}}
 
     def _runners(self, *, preview: bool = False, readonly: bool = False) -> list[str]:
         candidates = self._candidate_ids(readonly=readonly)
@@ -602,18 +687,32 @@ class FormationOrchestrator:
             candidates, require_readonly=readonly,
             fleet_nodes=target_nodes,
         )
+        if self._is_turbo():
+            stack = model_stack.ModelStack()
+            eligible_profiles = []
+            for profile in profiles:
+                executor = None
+                if model_stack._claude_rolling_alias(profile.model_id):
+                    executor = stack.runner_executor(profile.id)
+                cli = executor[0] if executor is not None else ""
+                if not self._fast_model(profile.model_id, stack=stack, cli=cli):
+                    eligible_profiles.append(profile)
+            profiles = eligible_profiles
         self._profiles.update((profile.id, profile) for profile in profiles)
-        return [profile.id for profile in profiles]
+        runners = [profile.id for profile in profiles]
+        return self._interleave_quota_buckets(runners) if self._is_turbo() else runners
 
     def _race_runners(self, pool: list[str], *, preview: bool = False) -> list[str]:
         requested = self.spec.runners
         if requested:
             requested_ids = {*requested, *map(_runner_id, requested)}
             pool = [runner for runner in pool if runner in requested_ids]
-        desired = len(self.spec.hypotheses) or (len(self.spec.runners) if self.spec.runners else 3)
-        count = max(2, min(DEFAULT_MAX_CONCURRENT_JOBS, desired))
+        turbo = self._is_turbo()
+        default_count = self._turbo_cfg().get("race_candidates", TURBO_DEFAULT_RACE_CANDIDATES) if turbo else 3
+        desired = len(self.spec.hypotheses) or len(requested) or default_count
+        count = max(2, min(MAX_CONCURRENT_JOBS if turbo else DEFAULT_MAX_CONCURRENT_JOBS, desired))
         allow_same = self.spec.allow_same_family_race
-        if not preview and not self.fleet_nodes and getattr(self.executor, "available_runners", None) is None:
+        if not turbo and not preview and not self.fleet_nodes and getattr(self.executor, "available_runners", None) is None:
             if len(pool) < 2:
                 return []
             profiles = self.resources.select_race_runners(pool, count=count, allow_same_family=allow_same)
@@ -654,6 +753,7 @@ class FormationOrchestrator:
     def _isolation(self, mode: str) -> str:
         if mode in ("race", "relay", "pair", "audit"):
             return "worktree"
+        # Auto decompose already resolves to worktree, including the Turbo streaming DAG.
         return "shared" if self.spec.isolation == "shared" else "worktree"
 
     def _board_tasks(self) -> list[BoardTask]:
@@ -746,6 +846,7 @@ class FormationOrchestrator:
         preview = {
             "ok": True, "status": "planned", "dry_run": True, "mode": mode,
             "formation": mode, "resolved_mode": mode,
+            "profile": self._profile(), "turbo": self._is_turbo(),
             "reason": reason, "base_sha": base_sha, "runners": pool, "candidate_runners": pool,
             "audit_runners": reviewers, "roles": list(_ROLES.get(mode, [])),
             "isolation": self._isolation(mode), "verify_command": self.spec.verify_command,
@@ -846,8 +947,24 @@ class FormationOrchestrator:
         aborted = False
         aborted_cleaned = False
         try:
-            pool = self._runners()
-            reviewers = self._runners(readonly=True)
+            if self._is_turbo():
+                preflight = ThreadPoolExecutor(max_workers=2)
+                futures = []
+                try:
+                    futures.append(preflight.submit(self._runners))
+                    futures.append(preflight.submit(self._runners, readonly=True))
+                    pool, reviewers = (future.result() for future in futures)
+                except KeyboardInterrupt:
+                    self._abort_pool(preflight, futures)
+                    raise
+                except BaseException:
+                    preflight.shutdown(cancel_futures=True)
+                    raise
+                else:
+                    preflight.shutdown()
+            else:
+                pool = self._runners()
+                reviewers = self._runners(readonly=True)
             self._active_pool = list(pool)
             self._active_reviewers = list(reviewers)
             blockers = self._blockers(self.mode, pool, reviewers, preview=False)
@@ -969,6 +1086,10 @@ class FormationOrchestrator:
             pass
 
     def _cleanup_attempt_worker(self, attempt: _Attempt, *, prune_empty_worktree: bool = False) -> bool:
+        with attempt.cleanup_lock:
+            return self._cleanup_attempt_handle(attempt, prune_empty_worktree=prune_empty_worktree)
+
+    def _cleanup_attempt_handle(self, attempt: _Attempt, *, prune_empty_worktree: bool) -> bool:
         if attempt.handle is None:
             return True
         handle = attempt.handle
@@ -1078,6 +1199,29 @@ class FormationOrchestrator:
         )
         return str(work_dir), branch
 
+    def _prepare_worktrees_parallel(
+        self, names: list[str], base_sha: str, source_dir: str,
+    ) -> list[tuple[str, str] | Exception]:
+        """Materialize independent worktrees, preserving input order and individual failures."""
+        def prepare(name: str) -> tuple[str, str] | Exception:
+            try:
+                return self._worktree(name, base_sha, source_dir)
+            except (OSError, RuntimeError, ValueError) as exc:
+                return exc
+
+        if len(names) <= 1:
+            return [prepare(name) for name in names]
+        workers = ThreadPoolExecutor(max_workers=min(len(names), MAX_CONCURRENT_JOBS))
+        try:
+            futures = [workers.submit(prepare, name) for name in names]
+            return [future.result() for future in futures]
+        except KeyboardInterrupt:
+            self._request_executor_abort()
+            raise
+        finally:
+            # Worktree creation cannot be interrupted. Join before executor cleanup scans its paths.
+            workers.shutdown(cancel_futures=True)
+
     def _prepare(
         self, name: str, runner: str, *, mode: str, base_sha: str, work_dir: str,
         branch: str | None = None, role: str = "worker", task_id: str | None = None,
@@ -1114,7 +1258,7 @@ class FormationOrchestrator:
                 else target_nodes
             )
             limit_kwargs = {
-                "machine_limits": self.spec.fleet.machine_concurrency,
+                "machine_limits": self._fleet_limits(eligible_nodes),
                 "default_limit": self.spec.fleet.default_max_concurrent,
                 "planned_jobs": planned_jobs,
             }
@@ -1547,9 +1691,12 @@ class FormationOrchestrator:
     def _complete(self, attempt: _Attempt, *, status: str | None = None) -> None:
         status = status or ("failed" if attempt.error else "completed")
         ok = status == "completed"
-        self.ledger.update_attempt(
-            attempt.task.attempt_id, status=status, subject_sha=attempt.sha, error=attempt.error,
-        )
+        with attempt.cleanup_lock:
+            if attempt.cancelled():
+                return
+            self.ledger.update_attempt(
+                attempt.task.attempt_id, status=status, subject_sha=attempt.sha, error=attempt.error,
+            )
         failure_domain = "quota_exhausted" if (not ok and self._quota_failure_reason(attempt)) else ""
         requested_model, provider_model = self._record_attempt_telemetry(
             attempt, ok=ok, verify_passed=attempt.verify_passed, failure_domain=failure_domain,
@@ -1786,7 +1933,7 @@ class FormationOrchestrator:
                             eligible_nodes,
                             preferred_host=hosts,
                             required_cli=profile.binary,
-                            machine_limits=self.spec.fleet.machine_concurrency,
+                            machine_limits=self._fleet_limits(eligible_nodes),
                             default_limit=self.spec.fleet.default_max_concurrent,
                         ) is not None
                     else:
@@ -1861,10 +2008,20 @@ class FormationOrchestrator:
     ) -> _Attempt:
         claim = None
         try:
+            if attempt.cancelled():
+                return attempt
             if not attempt.task.readonly:
                 claim = self._claim(attempt)
+            if attempt.cancelled():
+                return attempt
             self._spawn(attempt)
-            self._worker_result(attempt, self.executor.wait_worker(attempt.handle))
+            handle = attempt.handle
+            if attempt.cancelled():
+                return attempt
+            raw = self.executor.wait_worker(handle)
+            if attempt.cancelled():
+                return attempt
+            self._worker_result(attempt, raw)
             if not attempt.error:
                 if relay:
                     attempt.result["handoff"] = self._read_handoff(attempt)
@@ -1873,7 +2030,9 @@ class FormationOrchestrator:
             attempt.error = str(exc) or type(exc).__name__
         finally:
             teardown_ok = True
-            if attempt.error:
+            if attempt.cancelled():
+                teardown_ok = self._cleanup_attempt_worker(attempt)
+            elif attempt.error:
                 is_quota = preserve_worktree_on_quota and self._quota_failure_reason(attempt) is not None
                 teardown_ok = self._cleanup_attempt_worker(attempt, prune_empty_worktree=not is_quota)
                 attempt.teardown_failed = not teardown_ok
@@ -1881,7 +2040,8 @@ class FormationOrchestrator:
             # keep the claim active to prevent concurrent writes by a replacement runner.
             if claim is not None and teardown_ok:
                 self.ledger.release_claim(claim.claim_id)
-            self._complete(attempt)
+            if not attempt.cancelled():
+                self._complete(attempt)
         return attempt
 
     def _run_worker_with_failover(
@@ -2056,6 +2216,8 @@ class FormationOrchestrator:
                 result.status, result.output_tail = "error", "Verification returned a different subject SHA"
         else:
             result = VerifyResult(check_id, command, sha, status, output_tail=output[-4000:])
+        if attempt.cancelled():
+            return result
         if result.passed and self._repo_rules:
             try:
                 rules = repo_rules.evaluate_repo_rules(
@@ -2546,14 +2708,19 @@ class FormationOrchestrator:
         def audit(_work_dir: str, _runner: str, *, depth: str) -> AuditVerdict:
             active_fam = self._attempt_family(active)
             runner = self._different_runner(active.task.runner, reviewers, family=active_fam)
+            audit_verification = (
+                VerifyResult("qa", "", active.sha, "not_run")
+                if (self._is_turbo() and self._turbo_cfg().get("parallel_qa", True))
+                else verification
+            )
             if not runner:
                 return AuditVerdict(
-                    False, verification.passed, "", "QA requires an available auditor from a different model family",
+                    False, audit_verification.passed, "", "QA requires an available auditor from a different model family",
                     decision="inconclusive", subject_sha=active.sha,
                 )
             qa_audit_exclude = {active_fam} if active_fam and active_fam not in ("", "unknown", "mock") else set()
             return self._run_audit(
-                active, runner, kind="qa", mode=self.mode, verification=verification, depth=depth,
+                active, runner, kind="qa", mode=self.mode, verification=audit_verification, depth=depth,
                 exclude_families=qa_audit_exclude,
             )[0]
 
@@ -2916,16 +3083,21 @@ class FormationOrchestrator:
         runners = self._race_runners(pool)
         if len(runners) < 2:
             raise RuntimeError("Fewer than two eligible race runners remain available")
+        turbo = self._turbo_cfg() if self._is_turbo() else {}
+        names = [f"candidate-{index}" for index in range(1, len(runners) + 1)]
+        prepared = self._prepare_worktrees_parallel(names, self.base_sha, self.repo) if turbo.get("parallel_worktree_prep") else []
         attempts = []
-        for index, runner in enumerate(runners, 1):
-            name = f"candidate-{index}"
+        for index, (name, runner) in enumerate(zip(names, runners), 1):
             hypothesis = self.spec.hypotheses[index - 1] if index <= len(self.spec.hypotheses) else ""
             if isinstance(hypothesis, dict):
                 hypothesis = (
                     hypothesis.get("hypothesis") or hypothesis.get("description") or hypothesis.get("title")
                     or hypothesis.get("name") or json.dumps(hypothesis, ensure_ascii=False)
                 )
-            work_dir, branch = self._worktree(name, self.base_sha, self.repo)
+            worktree = prepared[index - 1] if prepared else self._worktree(name, self.base_sha, self.repo)
+            if isinstance(worktree, Exception):
+                raise worktree
+            work_dir, branch = worktree
             attempts.append(self._prepare(
                 name, runner, mode="race", base_sha=self.base_sha, work_dir=work_dir, branch=branch,
                 role="candidate", hypothesis=str(hypothesis or _HYPOTHESES[(index - 1) % len(_HYPOTHESES)]),
@@ -2989,35 +3161,51 @@ class FormationOrchestrator:
         else:
             workers.shutdown(wait=True)
 
-        candidates = []
-        qualified = []
-        for attempt in deliveries:
+        def evaluate_candidate(attempt: _Attempt) -> tuple[dict[str, Any], AuditVerdict | None]:
             task = attempt.task
             candidate = {
                 "name": task.name, "runner": task.runner, "attempt_id": task.attempt_id,
                 "hypothesis": task.hypothesis, "branch": task.branch, "subject_sha": attempt.sha,
                 "verified": False, "audit": None, "error": attempt.error,
             }
-            candidates.append(candidate)
             if attempt.error:
-                continue
+                return candidate, None
             verification = self._verify(attempt, self.spec.verify_command, check_id="candidate")
             candidate.update(verified=verification.passed, verification=verification.to_dict())
             if verification.status not in ("pass", "not_run"):
-                continue
+                return candidate, None
             cand_fam = self._attempt_family(attempt)
             audit_runner = self._different_runner(task.runner, reviewers, family=cand_fam)
             if not audit_runner:
                 candidate["error"] = "No available read-only auditor from a different model family"
-                continue
+                return candidate, None
             cand_exclude = {cand_fam} if cand_fam and cand_fam not in ("", "unknown", "mock") else set()
             verdict, path = self._run_audit(
                 attempt, audit_runner, kind="candidate", mode="race", verification=verification,
                 exclude_families=cand_exclude,
             )
             candidate.update(audit=verdict.to_dict(), verdict_path=str(path))
-            if verification.passed and verdict.passed:
-                qualified.append((attempt, verdict))
+            return candidate, verdict if verification.passed and verdict.passed else None
+
+        if len(deliveries) > 1 and turbo.get("parallel_qa"):
+            evaluators = ThreadPoolExecutor(max_workers=len(deliveries))
+            evaluation_futures = []
+            try:
+                for delivery in deliveries:
+                    evaluation_futures.append(evaluators.submit(evaluate_candidate, delivery))
+                evaluations = [future.result() for future in evaluation_futures]
+            except KeyboardInterrupt:
+                self._abort_pool(evaluators, evaluation_futures)
+                raise
+            except BaseException:
+                evaluators.shutdown(cancel_futures=True)
+                raise
+            else:
+                evaluators.shutdown()
+        else:
+            evaluations = [evaluate_candidate(delivery) for delivery in deliveries]
+        candidates = [candidate for candidate, _ in evaluations]
+        qualified = [(attempt, verdict) for attempt, (_, verdict) in zip(deliveries, evaluations) if verdict is not None]
 
         context = {"candidates": candidates, "winner": None}
         if not qualified:
@@ -3832,6 +4020,7 @@ class FormationOrchestrator:
     ) -> dict[str, Any]:
         context = dict(context or {})
         shared = self._isolation("decompose") == "shared"
+        turbo = self._turbo_cfg() if self._is_turbo() else {}
         board = self.memory.create_board(self.run_id, self._board_tasks(), check_overlap=shared)
         integration_dir, branch, sha = self.repo, None, self.base_sha
         if source is not None:
@@ -3939,11 +4128,12 @@ class FormationOrchestrator:
 
         def start(
             task: BoardTask,
-            index: int,
             wave_sha: str,
             planned_jobs: dict[str, int] | None = None,
             *,
             force_isolated: bool = False,
+            prepared_worktree: tuple[str, str] | None = None,
+            fixed_runner: bool = False,
         ) -> _Attempt:
             nonlocal dispatch_seq
             with self._failover_lock:
@@ -3955,6 +4145,8 @@ class FormationOrchestrator:
                 if runner not in pool:
                     raise ValueError(f"Runner {task.runner_hint!r} is unavailable for shard {task.id}")
                 if self.spec.qa_policy.enable_quota_failover and _runner_id(runner) in exhausted_runners:
+                    if fixed_runner:
+                        raise RuntimeError(f"Runner {runner!r} exhausted quota before repair of shard {task.id}")
                     replacement = self._pick_failover_runner(
                         runner, pool, tried_runners={_runner_id(runner)}, tried_buckets=set(),
                         allow_same_bucket_fallback=True,
@@ -3983,7 +4175,7 @@ class FormationOrchestrator:
             work_dir, shard_branch = (
                 (integration_dir, branch)
                 if use_shared_dir
-                else self._worktree(task.id, wave_sha, integration_dir)
+                else prepared_worktree or self._worktree(task.id, wave_sha, integration_dir)
             )
             dependencies = [
                 dict(handoffs[dependency])
@@ -4002,7 +4194,7 @@ class FormationOrchestrator:
             return attempt
 
         def check_shard(task: BoardTask, attempt: _Attempt, shared_sha: str, *, use_shared_clone: bool = False) -> None:
-            if attempt.error or not task.required_checks:
+            if attempt.error or attempt.cancelled() or not task.required_checks:
                 return
             with TemporaryDirectory(prefix="hflow-shard-check-") as root:
                 checked = attempt
@@ -4012,30 +4204,37 @@ class FormationOrchestrator:
                     )
                     checked = replace(attempt, task=replace(attempt.task, work_dir=work_dir))
                 for index, command in enumerate(task.required_checks, 1):
+                    if attempt.cancelled():
+                        return
                     check = self._verify(checked, command, check_id=f"shard-{index}")
                     if not check.passed:
-                        attempt.error = check.output_tail or f"Shard check failed: {command} ({check.status})"
-                        self.ledger.update_attempt(attempt.task.attempt_id, status="failed", error=attempt.error)
+                        with attempt.cleanup_lock:
+                            if not attempt.cancelled():
+                                attempt.error = check.output_tail or f"Shard check failed: {command} ({check.status})"
+                                self.ledger.update_attempt(attempt.task.attempt_id, status="failed", error=attempt.error)
                         break
 
         def _wave_budget() -> int:
-            limits = self.spec.fleet.machine_concurrency
-            default_lim = self.spec.fleet.default_max_concurrent
             if self.fleet_nodes:
                 if shared:
-                    return max(1, resolve_machine_concurrency_limit("local", limits, default_lim))
+                    return self._machine_limit("local")
                 target = (self.spec.fleet.target_host or "auto").strip()
-                if target.lower() not in ("auto",):
-                    return max(1, resolve_machine_concurrency_limit(target, limits, default_lim))
-                online_nodes = [n for n in self.fleet_nodes if n.online]
+                if target.lower() != "auto":
+                    if turbo or self.spec.fleet.local_max_concurrent_override is not None:
+                        node = next(iter(self._target_fleet_nodes()), None)
+                        if node is not None:
+                            return self._machine_limit(node.host_alias, local=node.is_local)
+                    return self._machine_limit(target)
+                nodes = self._target_fleet_nodes() if turbo else self.fleet_nodes
+                online_nodes = [n for n in nodes if n.online]
                 if online_nodes:
                     total = sum(
-                        max(0, resolve_machine_concurrency_limit(n.host_alias, limits, default_lim) - n.active_jobs)
+                        max(0, self._machine_limit(n.host_alias, local=n.is_local) - n.active_jobs)
                         for n in online_nodes
                     )
                     if total > 0:
                         return total
-            return max(1, resolve_machine_concurrency_limit("local", limits, default_lim))
+            return self._machine_limit("local")
 
         errors: dict[str, str] = {}
         accepted: list[str] = []
@@ -4045,6 +4244,22 @@ class FormationOrchestrator:
             # verify/merge/accept it (or launch an isolated retry concurrently) and immediately
             # unlock downstream dependents without waiting for unrelated slow siblings.
             def run_isolated_shard(shard_task: BoardTask, shard_attempt: _Attempt) -> _Attempt:
+                if shard_attempt.cancel_requested is not None:
+                    # Keep the repair runners fixed so quota failover cannot converge on one family.
+                    self._run_worker(shard_attempt, preserve_worktree_on_quota=True)
+                    check_shard(shard_task, shard_attempt, "")
+                    shard_attempt.checked_at = time.monotonic_ns()
+                    reason = self._quota_failure_reason(shard_attempt) if shard_attempt.error else None
+                    if reason and not shard_attempt.cancelled():
+                        node = shard_attempt.task.node
+                        self._record_quota_exhaustion(
+                            shard_attempt.task.runner, reason,
+                            host_id=(node.id or node.host_alias) if node else "local",
+                            telemetry_meta=self._attempt_telemetry_meta(shard_attempt),
+                        )
+                    if shard_attempt.error:
+                        self._cleanup_attempt_worker(shard_attempt, prune_empty_worktree=not shard_attempt.cancelled())
+                    return shard_attempt
                 done_attempt = self._run_worker_with_failover(
                     shard_attempt,
                     pool=pool,
@@ -4059,12 +4274,18 @@ class FormationOrchestrator:
                 return done_attempt
 
             pool_workers = max(1, _wave_budget())
+            repair_limit = min(
+                pool_workers, turbo.get("speculative_repair_runners", TURBO_SPECULATIVE_REPAIR_RUNNERS),
+            )
             workers = ThreadPoolExecutor(max_workers=pool_workers)
             in_flight: dict[Future[Any], tuple[BoardTask, _Attempt, str, str, bool]] = {}
             dispatched_ids: set[str] = set()
             retried_ids: set[str] = set()
             first_errors: dict[str, str] = {}
             active_hosts: dict[str, int] = {}
+            pending_repairs: deque[tuple[BoardTask, _Attempt, list[str]]] = deque()
+            repair_groups: dict[str, list[_Attempt]] = {}
+            discarded: list[Future[Any]] = []
 
             def _submit_shard(
                 shard_task: BoardTask,
@@ -4074,41 +4295,160 @@ class FormationOrchestrator:
             ) -> None:
                 host_key = shard_attempt.task.node.host_alias if shard_attempt.task.node is not None else "local"
                 runner_key = _runner_id(shard_attempt.task.runner)
-                active_hosts[host_key] = active_hosts.get(host_key, 0) + 1
-                active_runner_counts[runner_key] = active_runner_counts.get(runner_key, 0) + 1
                 fut = workers.submit(run_isolated_shard, shard_task, shard_attempt)
                 in_flight[fut] = (shard_task, shard_attempt, host_key, runner_key, is_retry)
+                active_hosts[host_key] = active_hosts.get(host_key, 0) + 1
+                active_runner_counts[runner_key] = active_runner_counts.get(runner_key, 0) + 1
 
-            def _fill_ready_slots() -> None:
-                cap = max(1, _wave_budget())
-                runnable = [t for t in self.memory.runnable_tasks(self.run_id) if t.id not in dispatched_ids]
-                for index, task in enumerate(runnable):
-                    if len(in_flight) >= cap:
+            def _release_shard(fut: Future[Any]) -> tuple[BoardTask, _Attempt, bool]:
+                task, attempt, host_key, runner_key, is_retry = in_flight.pop(fut)
+                active_hosts[host_key] -= 1
+                active_runner_counts[runner_key] -= 1
+                return task, attempt, is_retry
+
+            def _prepare_retry(
+                task: BoardTask, failed: _Attempt, runner: str,
+                planned_jobs: dict[str, int], worktree: tuple[str, str] | None = None,
+                *, fixed_runner: bool = False,
+            ) -> _Attempt:
+                retry = start(
+                    replace(task, runner_hint=runner), sha, planned_jobs=planned_jobs,
+                    prepared_worktree=worktree, force_isolated=True, fixed_runner=fixed_runner,
+                )
+                retry.task.feedback_text = failed.error
+                return retry
+
+            def _repair_runners(failed: _Attempt) -> list[str]:
+                runner = failed.task.runner
+                selected = [runner]
+                if not turbo.get("speculative_repair") or repair_limit < 2:
+                    return selected
+                family = self._attempt_family(failed)
+                if family in ("", "unknown", "any", "mock"):
+                    return selected
+                families = {family, self._family(runner)}
+                with self._failover_lock:
+                    exhausted_buckets = set(self._exhausted_buckets)
+                eligible = [
+                    candidate for candidate in pool
+                    if resources_module.runner_quota_bucket(candidate, self._profiles) not in exhausted_buckets
+                ]
+                buckets: set[str] = set()
+                while len(selected) < repair_limit:
+                    alternative = self._pick_failover_runner(
+                        runner, eligible, tried_runners=set(selected), tried_buckets=buckets,
+                        require_known_family=True, exclude_families=families,
+                    )
+                    if alternative is None:
                         break
-                    try:
-                        attempt = start(task, index, sha, planned_jobs=dict(active_hosts))
-                    except (OSError, RuntimeError, ValueError) as exc:
-                        if in_flight and "No eligible fleet node" in str(exc):
-                            # Remaining runnable tasks retry automatically as soon as a slot frees.
+                    selected.append(alternative)
+                    families.add(self._family(alternative))
+                    buckets.add(resources_module.runner_quota_bucket(alternative, self._profiles))
+                return selected
+
+            def _launch_repairs() -> None:
+                while pending_repairs:
+                    task, failed, runners = pending_repairs[0]
+                    if len(runners) > pool_workers - len(in_flight):
+                        return
+                    pending_repairs.popleft()
+                    prepared = (
+                        self._prepare_worktrees_parallel([task.id] * len(runners), sha, integration_dir)
+                        if turbo.get("parallel_worktree_prep") else [None] * len(runners)
+                    )
+                    planned = dict(active_hosts)
+                    retries: list[_Attempt] = []
+                    prep_error = failed.error
+                    for runner, worktree in zip(runners, prepared):
+                        try:
+                            if isinstance(worktree, Exception):
+                                raise worktree
+                            retry = _prepare_retry(task, failed, runner, planned, worktree, fixed_runner=True)
+                        except (OSError, RuntimeError, ValueError) as exc:
+                            prep_error = str(exc)
                             continue
-                        dispatched_ids.add(task.id)
-                        errors[task.id] = str(exc)
+                        node = retry.task.node
+                        host = node.host_alias if node is not None else "local"
+                        planned[host] = planned.get(host, 0) + 1
+                        retries.append(retry)
+                    if not retries:
+                        errors[task.id] = prep_error
                         self._board_status(task.id, "failed")
                         continue
-                    dispatched_ids.add(task.id)
-                    _submit_shard(task, attempt, is_retry=False)
+                    if len(retries) > 1:
+                        repair_groups[task.id] = retries
+                        for retry in retries:
+                            retry.cancel_requested = Event()
+                        self._event("speculative.started", task_id=task.id, runners=[a.task.runner for a in retries])
+                    for retry in retries:
+                        _submit_shard(task, retry, is_retry=True)
+
+            def _fill_ready_slots() -> None:
+                _launch_repairs()
+                if pending_repairs:
+                    return  # Reserve free slots so the repair group can start together.
+                cap = min(pool_workers, _wave_budget()) if turbo else _wave_budget()
+                runnable = deque(t for t in self.memory.runnable_tasks(self.run_id) if t.id not in dispatched_ids)
+                while runnable and len(in_flight) < cap:
+                    batch = [runnable.popleft() for _ in range(min(len(runnable), cap - len(in_flight)))]
+                    prepared = (
+                        self._prepare_worktrees_parallel([task.id for task in batch], sha, integration_dir)
+                        if len(batch) > 1 and turbo.get("parallel_worktree_prep") else [None] * len(batch)
+                    )
+                    for task, worktree in zip(batch, prepared):
+                        try:
+                            if isinstance(worktree, Exception):
+                                raise worktree
+                            attempt = start(task, sha, planned_jobs=dict(active_hosts), prepared_worktree=worktree)
+                        except (OSError, RuntimeError, ValueError) as exc:
+                            if in_flight and "No eligible fleet node" in str(exc):
+                                # Remaining runnable tasks retry automatically as soon as a slot frees.
+                                continue
+                            dispatched_ids.add(task.id)
+                            errors[task.id] = str(exc)
+                            self._board_status(task.id, "failed")
+                            continue
+                        dispatched_ids.add(task.id)
+                        _submit_shard(task, attempt)
+
+            def _cancel_repairs(siblings: list[_Attempt]) -> None:
+                for sibling in siblings:
+                    future = next((fut for fut, entry in in_flight.items() if entry[1] is sibling), None)
+                    if future is None:
+                        continue
+                    _release_shard(future)
+                    if not future.done():
+                        assert sibling.cancel_requested is not None
+                        sibling.cancel_requested.set()
+                        future.cancel()
+                        discarded.append(future)
+                        with sibling.cleanup_lock:
+                            self.ledger.update_attempt(
+                                sibling.task.attempt_id, status="cancelled", error="speculative_repair_lost",
+                            )
+                for sibling in siblings:
+                    self._cleanup_attempt_worker(sibling)
 
             try:
                 _fill_ready_slots()
                 while in_flight:
                     done_futs, _ = wait_futures(list(in_flight.keys()), return_when=FIRST_COMPLETED)
-                    ordered_done = sorted(done_futs, key=lambda f: in_flight[f][0].id)
+                    ordered_done = sorted(done_futs, key=lambda f: (in_flight[f][0].id, in_flight[f][1].checked_at))
                     for fut in ordered_done:
-                        task, orig_attempt, host_key, runner_key, is_retry = in_flight.pop(fut)
-                        active_hosts[host_key] = max(0, active_hosts.get(host_key, 1) - 1)
-                        active_runner_counts[runner_key] = max(0, active_runner_counts.get(runner_key, 1) - 1)
+                        if fut not in in_flight:  # A winner may have retired another completed future.
+                            continue
+                        task, orig_attempt, is_retry = _release_shard(fut)
+                        speculative = orig_attempt.cancel_requested is not None
                         try:
-                            attempt = fut.result()
+                            try:
+                                attempt = fut.result()
+                            except (OSError, RuntimeError, ValueError) as exc:
+                                if not speculative:
+                                    raise
+                                attempt = orig_attempt
+                                attempt.error = str(exc) or type(exc).__name__
+                                self.ledger.update_attempt(attempt.task.attempt_id, status="failed", error=attempt.error)
+                                self._cleanup_attempt_worker(attempt)
                             if (
                                 not is_retry
                                 and attempt.error
@@ -4118,43 +4458,67 @@ class FormationOrchestrator:
                             ):
                                 retried_ids.add(task.id)
                                 first_errors[task.id] = attempt.error
-                                retry_attempt = start(
-                                    replace(task, runner_hint=attempt.task.runner),
-                                    0,
-                                    sha,
-                                    planned_jobs=dict(active_hosts),
-                                    force_isolated=True,
-                                )
-                                retry_attempt.task.feedback_text = attempt.error
+                                runners = _repair_runners(attempt)
+                                if len(runners) > 1:
+                                    pending_repairs.append((task, attempt, runners))
+                                    continue
+                                retry_attempt = _prepare_retry(task, attempt, attempt.task.runner, dict(active_hosts))
                                 _submit_shard(task, retry_attempt, is_retry=True)
                                 continue
                             if is_retry and attempt.error:
+                                failed_repairs = [attempt]
+                                if speculative:
+                                    if any(entry[0].id == task.id for entry in in_flight.values()):
+                                        continue
+                                    failed_repairs.extend(
+                                        repair for repair in repair_groups.pop(task.id) if repair is not attempt
+                                    )
                                 first_err = first_errors.get(task.id, "")
-                                if first_err and compute_error_fingerprint(attempt.error) == compute_error_fingerprint(first_err):
+                                fingerprint = compute_error_fingerprint(first_err) if first_err else ""
+                                repeated_failure = next((
+                                    retry for retry in failed_repairs
+                                    if compute_error_fingerprint(retry.error) == fingerprint
+                                ), None) if fingerprint else None
+                                if repeated_failure is not None:
                                     self._worker_event(
-                                        "escalation.triggered", attempt, next_mode="pair",
+                                        "escalation.triggered", repeated_failure, next_mode="pair",
                                         reason="same_shard_failure_after_retry",
-                                        error_fingerprint=compute_error_fingerprint(attempt.error),
+                                        error_fingerprint=fingerprint,
                                     )
                             if attempt.error:
                                 raise RuntimeError(attempt.error)
-                            pre_merge_sha = sha
-                            self._merge_shard(attempt, integration_dir)
-                            sha = self._snapshot(integration_dir, fallback=sha)
-                            changed_files = _shard_changed_files(integration_dir, pre_merge_sha, sha)
-                            records[task.id].accepted_sha = attempt.sha
-                            handoffs[task.id] = _build_dependency_handoff(task, attempt, changed_files)
-                            self._board_status(task.id, "accepted", accepted_sha=attempt.sha)
-                            accepted.append(task.id)
+                            siblings: list[_Attempt] = []
+                            if speculative:
+                                siblings = [repair for repair in repair_groups.pop(task.id) if repair is not attempt]
+                                loser_runners = [sibling.task.runner for sibling in siblings]
+                                self._event(
+                                    "speculative.won", task_id=task.id,
+                                    winner_runner=attempt.task.runner, loser_runner=loser_runners[0],
+                                    loser_runners=loser_runners,
+                                )
+                            try:
+                                pre_merge_sha = sha
+                                self._merge_shard(attempt, integration_dir)
+                                sha = self._snapshot(integration_dir, fallback=sha)
+                                changed_files = _shard_changed_files(integration_dir, pre_merge_sha, sha)
+                                records[task.id].accepted_sha = attempt.sha
+                                handoffs[task.id] = _build_dependency_handoff(task, attempt, changed_files)
+                                accepted_fields = {"active_attempt_id": attempt.task.attempt_id} if speculative else {}
+                                self._board_status(task.id, "accepted", accepted_sha=attempt.sha, **accepted_fields)
+                                accepted.append(task.id)
+                            finally:
+                                if speculative:
+                                    _cancel_repairs(siblings)
+                                    self._cleanup_attempt_worker(attempt)
                         except (OSError, RuntimeError, ValueError) as exc:
                             errors[task.id] = str(exc)
                             self._board_status(task.id, "failed")
                     _fill_ready_slots()
             except BaseException:
-                self._abort_pool(workers, list(in_flight.keys()))
+                self._abort_pool(workers, [*in_flight, *discarded])
                 raise
             else:
-                workers.shutdown(wait=True)
+                workers.shutdown(wait=all(future.done() for future in discarded))
         else:
             # Shared-workspace mode: run wave workers concurrently, pin shared_sha, then run
             # shard checks and isolated auto-escalation retries in parallel across failed shards.
@@ -4164,9 +4528,9 @@ class FormationOrchestrator:
                 planned_jobs: dict[str, int] = {}
                 jobs = []
                 wave_runners: list[str] = []
-                for index, task in enumerate(ready):
+                for task in ready:
                     try:
-                        attempt = start(task, index, sha, planned_jobs=planned_jobs)
+                        attempt = start(task, sha, planned_jobs=planned_jobs)
                         host_key = attempt.task.node.host_alias if attempt.task.node is not None else "local"
                         planned_jobs[host_key] = planned_jobs.get(host_key, 0) + 1
                         r_key = _runner_id(attempt.task.runner)
@@ -4265,7 +4629,6 @@ class FormationOrchestrator:
                         wave_modified = True
                         retry = start(
                             replace(task, runner_hint=attempt.task.runner),
-                            0,
                             shared_sha or sha,
                             force_isolated=True,
                         )

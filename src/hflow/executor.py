@@ -20,7 +20,7 @@ from typing import Any
 from . import contracts, memory as memory_ops, model_stack, resources, v1_driver
 from .comms import EventComms
 from .contracts import (
-    AuditVerdict, ENV_HFLOW_LEDGER_DB, ExecutionSpec, FleetNode, VerifyResult,
+    AuditVerdict, ENV_HFLOW_LEDGER_DB, ENV_HFLOW_PROFILE, ExecutionSpec, FleetNode, VerifyResult,
     WorkerIdentity, new_id,
 )
 from .fleet import GitBranchHub, RemoteTmuxExecutor, select_node
@@ -1201,10 +1201,16 @@ class HerdrFleetWorkerExecutor:
             actor=task.name, role=task.role,
         )
 
+    def _execution_profile(self) -> str:
+        raw = getattr(self.spec, "effective_profile", lambda: "balanced")()
+        text = str(raw or "").strip().lower()
+        return text or "balanced"
+
     def _worker_env(self, identity: WorkerIdentity) -> dict[str, str]:
         return {
             **identity.to_env_dict(),
             ENV_HFLOW_LEDGER_DB: str(self.ledger.db_path.resolve()),
+            ENV_HFLOW_PROFILE: self._execution_profile(),
         }
 
     def _prompt(self, task: WorkerTask) -> str:
@@ -1228,6 +1234,7 @@ class HerdrFleetWorkerExecutor:
             isolation = "worktree" if task.branch else "shared"
         if task.readonly:
             isolation = "shared"
+        profile = self._execution_profile()
         directive = v1_driver.build_native_multi_agent_directive(
             task.runner,
             isolation=isolation,
@@ -1235,6 +1242,7 @@ class HerdrFleetWorkerExecutor:
             complexity=self.spec.complexity,
             role=task.role,
             owned_paths=task.paths,
+            profile=profile,
         )
         if directive:
             lines.append(directive)
@@ -1333,9 +1341,10 @@ class HerdrFleetWorkerExecutor:
             owned_paths=task.paths, prompt_file=str(prompt_file), batch_dir=batch_dir,
             ready_file=ready,
         )
+        profile = self._execution_profile()
         handle.update(v1_driver.launch_hc_worker(
             handle, new_id("batch"), batch_dir, prompt, ready, isolation,
-            extra_env=extra_env, inject_multi_agent=False,
+            extra_env=extra_env, inject_multi_agent=False, profile=profile,
         ))
         resolved_view = contracts.resolve_worker_view(self.view)
         with self._lock:
@@ -2316,9 +2325,12 @@ class HerdrFleetWorkerExecutor:
             audit_dir = self._materialize(repo, branch, base, audit=True)
             context["subject_sha"] = _git_output(audit_dir, "rev-parse", "--verify", "HEAD")
             audit_multi_agent = ""
-            if depth == "deep":
+            profile = self._execution_profile()
+            # balanced: deep audits only. turbo: every depth, still read-only.
+            if profile == "turbo" or depth == "deep":
                 directive = v1_driver.build_native_multi_agent_directive(
                     runner, readonly=True, complexity="complex", role="auditor",
+                    profile="turbo" if profile == "turbo" else profile,
                 )
                 if directive:
                     audit_multi_agent = f"\n{directive}\n"

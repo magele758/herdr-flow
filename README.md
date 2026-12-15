@@ -45,7 +45,7 @@ One agent grades its own homework. Ad-hoc terminals give you colliding diffs, fo
 | **Model & CLI diversity** | 1 CLI, 1 family | Manual switching | Vendor-locked pool | **6 coding CLIs** (`codex`, `claude`, `cursor-agent`, `grok`, `omp`, `agy`) — true cross-family racing & blind auditing |
 | **Exploring approaches** | One guess at a time | N windows, manual diffing | Flat queue | `race`: **2–16** heterogeneous candidates from one frozen SHA → `Best` / `unique_pass` / `no_best` |
 | **Who judges the work** | The author | Whoever reads scrollback | Same model family | Hard `verifyCommand` first, then an independent read-only auditor from a **different model family** |
-| **Parallel implementation** | — | Merge collisions | Soft prompt boundaries | Contract-first DAG with `FIRST_COMPLETED` worktree merges and automatic upstream handoffs. Concurrent retries, shared-mode checks, quota-balanced runner reuse across **4–16** parallel shards, and native multi-agent guidance for non-simple work. |
+| **Parallel implementation** | — | Merge collisions | Soft prompt boundaries | Contract-first DAG with `FIRST_COMPLETED` worktree merges and automatic upstream handoffs. Quota-balanced runner reuse across **4–16** parallel shards. The per-host limit defaults to **16**, or **32** locally under Turbo, and is clamped to **1–64**. Native multi-agent guidance also covers `simple` tasks and all audit depths in Turbo. |
 | **Recovering from stalls** | Retry and hope | Restart from scratch | Global retries | Same-error fingerprinting emits `escalation.triggered`; coordinator pivots **only the stuck shard** to `pair` or `race` |
 | **Session & quota limits** | Start over | Copy-paste summaries | Ephemeral state | Quota/credit exhaustion is detected at startup and mid-run (`quota_exhausted`) and the shard automatically fails over to another healthy runner (ranking **different quota buckets** first — same tier, then adjacent tiers — before same-bucket fallback; strict cross-family heterogeneity kept, workspace progress preserved); `relay` publishes immutable `Next` checkpoints (single-consumer CAS) and `hflow run --from-next` resumes cleanly |
 | **Authoritative state** | Chat context | Terminal screen | Proprietary cloud | **19 tables** in one SQLite WAL ledger (events, boards, claims, checkpoints, SHA-256 manifests, verdicts, telemetry, deliveries) |
@@ -188,12 +188,12 @@ Choose by the **primary deliverable**. Only these five have dedicated top-level 
 </details>
 
 <details>
-<summary><strong>decompose</strong> — contract-first DAG with streaming worktree merges</summary>
+<summary><strong>decompose</strong> — contract-first DAG with streaming worktree merges (up to 64 concurrent jobs per host)</summary>
 
 - Tasks declare `depends_on`, `allowed_paths`, `runner_hint`, `required_checks`, and `priority`. In `worktree` mode, an event-driven DAG scheduler uses `FIRST_COMPLETED`. Each shard merges as soon as it passes its `required_checks`, freeing its downstream dependents to start while unrelated siblings keep running.
 - Downstream briefings include each merged upstream shard's SHA and available `changed_files`, registered `artifacts`, and excerpts from `hflow note add` notes. Briefings also include sibling write-scope boundaries.
-- The scheduler reuses runners across concurrent shards, balancing in-flight load across runners and quota buckets. Plan for **4–16** parallel shards on medium-to-large work, preferably **6–16** where scopes and capacity permit. Concurrency defaults to **16** shards per host and is clamped to **1–32** via `HFLOW_MAX_CONCURRENT_JOBS`, `default_max_concurrent`, or per-host `machine_concurrency`. With `--host auto` and `worktree`, fleet capacity sums available slots across online hosts.
-- For non-`simple` tasks, worker briefings include CLI-specific guidance to use host-native multi-agent or subagent capabilities where available. Set `HFLOW_INTERNAL_MULTI_AGENT=0` to disable the guidance.
+- The scheduler reuses runners across concurrent shards, balancing in-flight load across runners and quota buckets. Plan for **4–16** parallel shards on medium-to-large work, preferably **6–16** where scopes and capacity permit. Concurrency defaults to **16** shards per host (or **32** locally under Turbo) and is clamped to **1–64** via `HFLOW_MAX_CONCURRENT_JOBS`, `default_max_concurrent`, or per-host `machine_concurrency`. With `--host auto` and `worktree`, fleet capacity sums available slots across online hosts.
+- In Balanced, worker briefings for non-`simple` tasks include CLI-specific guidance to use host-native multi-agent or subagent capabilities where available. Turbo extends that guidance to `simple` tasks and all audit depths. Set `HFLOW_INTERNAL_MULTI_AGENT=0` to disable the guidance in either profile.
 - In `shared` mode, workers write to disjoint paths in the integration checkout. Each wave snapshots the combined tree before running per-shard checks concurrently in verification clones. Failed checks leave the shared edits in place. With `qaPolicy.enableAutoEscalation` (default `true`), eligible failed shards get one same-runner retry with error feedback. These isolated retries also run concurrently in both modes. A repeated error fingerprint emits `escalation.triggered` (`next_mode=pair`) so the coordinator can pivot just that shard.
 - Isolated worktrees and shard verification clones hydrate gitignored dependencies (including monorepo `node_modules`) and build artifacts (`dist/`, `build/`, `out/`, `.next/`, `*.tsbuildinfo`) via copy-on-write (APFS clonefile or Linux reflink). Filesystems without copy-on-write symlink dependencies and use bounded copies for artifacts. Hydrated paths stay gitignored. Configure hydration with `HFLOW_WORKSPACE_HYDRATION=auto|cow|symlink|copy|off` or `.hflow/hydrate.json`.
 
@@ -335,7 +335,7 @@ Specs typically target **logical slots** (and also accept explicit `cli:model` I
 
 - **Live discovery + Bayesian telemetry**: Concurrently discovers models across installed CLIs (`$HFLOW_HOME/model-catalog.json`, 6 h TTL) and computes exponentially decayed empirical reliability (7-day window, 3.5-day half-life, prior `0.75`), automatically demoting degrading models while preserving cross-family heterogeneity and tracking quota buckets.
 - **Pinning & custom extensions**: Pin any slot (`model_stack.pins`), or define custom executors, models, slots, and tier pools without touching source code.
-- **Visual Local Config Center** opens via `hflow config`, `hflow config ui`, or `/config` in `hflow ui`. Its four tabs cover *Executors & Models* (including Worker View and Delivery settings), *Logical Slots & Tier Pools*, read-only *Repo Rules Plugins*, and *Visual Verify*. The UI and [CLI config commands](#reference) save machine-local settings atomically to `$HFLOW_HOME/config.json`.
+- **Visual Local Config Center** opens via `hflow config`, `hflow config ui`, or `/config` in `hflow ui`. Its four tabs cover *Executors & Models*, *Logical Slots & Tier Pools*, read-only *Repo Rules Plugins*, and *Visual Verify*. The *Executors & Models* tab includes Execution Profile (Balanced / Turbo), Worker View, and Delivery settings. The UI and the [12 config CLI subcommands](#reference) share the machine-local `$HFLOW_HOME/config.json`. Updates are atomic.
 - **Seamless AGY account switch & local Herdr reload (`hflow agy-switch`)**: Runs the official OAuth account switch (`agy logout` / `agy login --no-browser` / `agy usage`, never touching Keychain), then after successful login gracefully batch-quits and reloads eligible local shell-hosted Herdr `agy` terminals in place (`agy -r <uuid>` when the live process conversation UUID is detected to prevent same-directory multi-tab collisions, falling back to `agy -c`). Safe defaults skip `working`, `blocked`, `hf-*`, self, and remote terminals; tune with `--dry-run`, `--reload-only`, `--include-working`, `--continue-only`, `--no-reload`, `-f`, and `--json`, or add the optional `~/.zshrc` thin wrapper `agy-switch() { hflow agy-switch "$@"; }`.
 
 ```bash
@@ -349,6 +349,14 @@ MODEL_ID=$(hflow models list --cli cursor-agent --family claude --json \
   | python3 -c 'import json,sys; ms=json.load(sys.stdin)["models"]; assert ms; print(ms[0]["model_id"])')
 hflow models pin cursor-high "$MODEL_ID"
 ```
+
+### Turbo Execution Profile
+
+The default execution profile is `balanced`. Switch to Turbo with `--turbo`, `--profile turbo`, `HFLOW_PROFILE=turbo`, `HFLOW_TURBO=1`, or `hflow config set-profile turbo`. `--profile` accepts `auto`, `balanced`, or `turbo`. For `HFLOW_TURBO`, `true` / `yes` / `on` / `turbo` also enable Turbo, and `0` / `false` / `no` / `off` / `balanced` select Balanced. A valid `HFLOW_PROFILE` wins when both variables are set. `hflow config set-profile` saves `execution_profile` in `$HFLOW_HOME/config.json`. A spec may set `"profile": "turbo"`, or `"turbo": true` when `profile` is `auto`. For `decompose`, `--max-concurrent` overrides the local shard limit for that invocation, including values below the Turbo default. For example, `--turbo --max-concurrent 9` caps local concurrency at 9.
+
+The local concurrency cap is clamped to **1–64**. Turbo raises the local cap to at least `turbo.local_max_concurrent` by default (**32**, configurable from 1 to 64). It runs health probes in parallel, hydrates worktrees in parallel (`parallel_worktree_prep`, default on), runs race verification and audit in parallel, and runs QA verify+audit in parallel (`parallel_qa`, default on). In worktree mode, eligible failed shards race repairs from different model families (`speculative_repair` default on, `speculative_repair_runners` default 2, configurable 2–4). Available slots and eligible families bound the fan-out. Race candidates default to **5** (configurable `2–64`). Inside each worker, native multi-agent fan-out opens to **4–8** ways, including `simple` tasks and full-depth audits. `HFLOW_INTERNAL_MULTI_AGENT=0` disables that guidance. The Balanced profile defaults to **16** concurrent jobs per host, with **4–16** shards recommended (**6–16** preferred) and **2–16** race candidates.
+
+Hard guards are not configurable: `local_only` is always true, so Turbo stays on this machine and does not auto-spill to remote SSH hosts unless that invocation explicitly passes `--host`. `allow_fast_models` is always false, so Turbo never enables `*-fast` or `build-fast` models (non-fast guard).
 
 ### Adaptive executors & the shadow sandbox
 
@@ -579,7 +587,7 @@ hflow ui --run "$RUN_ID"
 | Observe | `hflow ui` | Loopback web UI (`127.0.0.1`, SVG + SSE + `/config` + video inspector) |
 | Models & rules | `hflow models` | `show` · `refresh` · `list` · `pin` · `unpin` · `stats` · `doctor` · `diff` |
 | Models & rules | `hflow executors` | `list` · `show` · `probe` · `events` |
-| Models & rules | `hflow config` | Visual Config Center (`ui` by default), `show`, `set-executor`, `add-model`, `remove-model`, `set-slot`, `delete-slot`, `restore-slot`, `set-ui-verify`, `set-view`, `set-delivery` |
+| Models & rules | `hflow config` | Visual Config Center (`ui` by default), `show`, `set-executor`, `add-model`, `remove-model`, `set-slot`, `delete-slot`, `restore-slot`, `set-ui-verify`, `set-view`, `set-profile`, `set-delivery` |
 | Models & rules | `hflow rules` | `list` · `match` · `show` · `check` · `init` · `init-delivery` |
 | Models & rules | `hflow cursor-models` | List model IDs available to `cursor-agent` |
 | Models & rules | `hflow agy-switch` | Official `agy` OAuth account switch (`logout` / `login --no-browser` / `usage`) + graceful in-place reload of eligible local shell-hosted Herdr `agy` terminals (`agy -r <uuid>` / `agy -c`; `--dry-run`, `--reload-only`, `--include-working`, `--continue-only`, `--no-reload`, `-f`, `--json`) |
@@ -599,7 +607,7 @@ hflow ui --run "$RUN_ID"
 | Legacy v1 | `hflow close` | Close a v1 batch and clean up terminals/worktrees |
 | Meta | `hflow version` | Print `hflow 3.0.0` (`--json` supported) |
 
-The global flag `-C <repo>` switches working directory before execution. Shared orchestration flags include `--spec-file`, `--target-sha`, `--from-next`, `--mainline-verdict`, `--subtasks-file`, `--isolation auto|shared|worktree`, `--complexity simple|medium|complex`, `--risk-tier`, `--max-fix-rounds`, `--max-pair-cycles`, `--post-mode`, `--allow-same-family`, `--skip-audit`, `--dry-run`, `--auto-closeout`, `--auto-push`, `--protected`, `--no-viz`, `--view hidden|split|tabs`, `--delivery manual|judge|strict`, `--delivery-target`, `--ui-verify`, `--ui-verify-mode`, `--ui-url`, `--ui-reviewer`, `--ui-criteria` (repeatable), `--ui-dual-review`, `--no-quota-failover`, `--max-quota-failovers N`, `--json`, and `--json-events`. Both `--view` and `--delivery` also accept `auto` to use configured defaults. Legacy v1 batches disable automatic failover with `--no-auto-failover`.
+The global flag `-C <repo>` switches working directory before execution. Shared orchestration flags include `--spec-file`, `--target-sha`, `--from-next`, `--mainline-verdict`, `--subtasks-file`, `--isolation auto|shared|worktree`, `--complexity simple|medium|complex`, `--risk-tier`, `--max-fix-rounds`, `--max-pair-cycles`, `--post-mode`, `--allow-same-family`, `--skip-audit`, `--dry-run`, `--auto-closeout`, `--auto-push`, `--protected`, `--no-viz`, `--view hidden|split|tabs`, `--delivery manual|judge|strict`, `--delivery-target`, `--ui-verify`, `--ui-verify-mode`, `--ui-url`, `--ui-reviewer`, `--ui-criteria` (repeatable), `--ui-dual-review`, `--no-quota-failover`, `--max-quota-failovers N`, `--json`, and `--json-events`. Both `--view` and `--delivery` also accept `auto` to use configured defaults. Legacy v1 batches disable automatic failover with `--no-auto-failover`. Local full-speed runs use the Turbo Execution Profile flags `--turbo`, `--profile auto|balanced|turbo`, and `--max-concurrent` (see [Turbo Execution Profile](#turbo-execution-profile)).
 
 </details>
 
@@ -612,10 +620,12 @@ The global flag `-C <repo>` switches working directory before execution. Shared 
 | :--- | :--- |
 | `HFLOW_HOME` | Root for state, ledger, catalog, rules, and viz cache (default `~/.herdr/hflow`) |
 | `HFLOW_LEDGER_DB` | Override SQLite ledger path (default `$HFLOW_HOME/ledger.db`) |
-| `HFLOW_MAX_CONCURRENT_JOBS` | Default per-host concurrency cap (default `16`, clamped `1–32`) |
+| `HFLOW_MAX_CONCURRENT_JOBS` | Default per-host concurrency cap (default `16`, clamped `1–64`) |
+| `HFLOW_PROFILE` | Execution profile override: `balanced` (default) or `turbo`. A known value wins over `HFLOW_TURBO` |
+| `HFLOW_TURBO` | Set to `1` (`true`/`yes`/`on`/`turbo`) to select the Turbo Execution Profile; `0` (`false`/`no`/`off`/`balanced`) keeps balanced |
 | `HFLOW_VIZ` | Set to `0` (`false`/`off`/`no`) to disable automatic viz cache publishing and background Herdr tab |
 | `HFLOW_VIEW` | Override the local worker view default (`hidden`, `split`, or `tabs`) |
-| `HFLOW_INTERNAL_MULTI_AGENT` | Set to `0` to omit native multi-agent guidance from worker briefings |
+| `HFLOW_INTERNAL_MULTI_AGENT` | Set to `0` (`false`/`off`/`no`) to disable native multi-agent guidance in worker briefings for either profile, including Turbo's `simple` tasks and all audit depths |
 | `HFLOW_DELIVERY` | Override the local delivery autonomy default (`manual`, `judge`, or `strict`) |
 | `HFLOW_DELIVERY_TARGET` | Override the local default with any of the six delivery targets |
 | `HFLOW_DELIVERY_INBOX` | Set to `0` or `1` to disable or enable delivery escalation in the Plannotator Inbox (enabled by default) |
@@ -646,11 +656,20 @@ The global flag `-C <repo>` switches working directory before execution. Shared 
 <details>
 <summary><strong>Machine-local <code>$HFLOW_HOME/config.json</code> schema</strong></summary>
 
-Personal hosts, custom models, slot pins, worker view, delivery, and UI-verify defaults live in the machine-local `$HFLOW_HOME/config.json`. Every field is optional. `hflow config` edits this file atomically.
+Personal hosts, custom models, slot pins, execution profile, Turbo settings, worker view, delivery, and UI-verify defaults live in the machine-local `$HFLOW_HOME/config.json`. Every field is optional. `hflow config` edits this file atomically.
 
 ```json
 {
   "default_max_concurrent": 16,
+  "execution_profile": "balanced",
+  "turbo": {
+    "local_max_concurrent": 32,
+    "race_candidates": 5,
+    "speculative_repair": true,
+    "speculative_repair_runners": 2,
+    "parallel_qa": true,
+    "parallel_worktree_prep": true
+  },
   "machine_concurrency": { "local": 12, "build-box": 8 },
   "auto_sync_nodes": false,
   "auto_sync_hosts": ["build-box"],
