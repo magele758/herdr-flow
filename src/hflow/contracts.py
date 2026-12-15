@@ -148,6 +148,8 @@ EVENT_TYPES: tuple[str, ...] = (
     "delivery.failed",
     "escalation.triggered",
     "runner.failover",
+    "speculative.started",
+    "speculative.won",
     "run.paused",
     "run.finished",
     # OPC OS v2.0 compatible aliases (emitted in NDJSON projection)
@@ -233,7 +235,14 @@ MAX_QUOTA_FAILOVERS = 8
 DEFAULT_QUOTA_EXHAUSTED_BACKOFF_SECS = 1800
 DEFAULT_MAX_CONCURRENT_JOBS = 16
 MIN_CONCURRENT_JOBS = 1
-MAX_CONCURRENT_JOBS = 32
+MAX_CONCURRENT_JOBS = 64
+EXECUTION_PROFILES: tuple[str, ...] = ("balanced", "turbo")
+EXECUTION_PROFILE_OPTIONS: tuple[str, ...] = ("auto", "balanced", "turbo")
+DEFAULT_EXECUTION_PROFILE = "balanced"
+TURBO_DEFAULT_MAX_CONCURRENT_JOBS = 32
+TURBO_DEFAULT_RACE_CANDIDATES = 5
+TURBO_SPECULATIVE_REPAIR_RUNNERS = 2
+TURBO_INTERNAL_MULTI_AGENT_RANGE: tuple[int, int] = (4, 8)
 DEFAULT_GIT_HUB_HOST = ""
 DEFAULT_GIT_HUB_BASE = "~/hflow-git-hub"
 
@@ -245,6 +254,8 @@ DEFAULT_WORKER_VIEW = "hidden"
 ENV_HFLOW_GIT_HUB_HOST = "HFLOW_GIT_HUB_HOST"
 ENV_HFLOW_GIT_HUB_BASE = "HFLOW_GIT_HUB_BASE"
 ENV_HFLOW_MAX_CONCURRENT = "HFLOW_MAX_CONCURRENT_JOBS"
+ENV_HFLOW_PROFILE = "HFLOW_PROFILE"
+ENV_HFLOW_TURBO = "HFLOW_TURBO"
 ENV_HFLOW_VIEW = "HFLOW_VIEW"
 ENV_HFLOW_DELIVERY = "HFLOW_DELIVERY"
 ENV_HFLOW_DELIVERY_TARGET = "HFLOW_DELIVERY_TARGET"
@@ -387,6 +398,119 @@ def resolve_worker_view(requested: str | None = None, *, config: dict[str, Any] 
         if norm in WORKER_VIEW_MODES:
             return norm
     return default_worker_view(config=config)
+
+
+def execution_profile_config(config: dict[str, Any] | None = None) -> dict[str, Any]:
+    """Read validated machine-local execution profile (`balanced` | `turbo`) and Turbo tuning.
+
+    Hard safety invariants enforced regardless of config:
+    - ``local_only`` is always ``True`` (Turbo never auto-spills to remote SSH hosts).
+    - ``allow_fast_models`` is always ``False`` (Turbo never enables ``*-fast`` / ``build-fast`` models).
+    """
+    cfg = config if isinstance(config, dict) else load_user_config()
+    raw_profile = cfg.get("execution_profile", cfg.get("profile", DEFAULT_EXECUTION_PROFILE))
+    turbo_data: dict[str, Any] = {}
+    if isinstance(raw_profile, dict):
+        turbo_data.update(raw_profile)
+        raw_profile = raw_profile.get("profile", raw_profile.get("mode", DEFAULT_EXECUTION_PROFILE))
+    if isinstance(cfg.get("turbo"), dict):
+        turbo_data.update(cfg["turbo"])
+
+    profile = str(raw_profile or DEFAULT_EXECUTION_PROFILE).strip().lower()
+    if profile not in EXECUTION_PROFILES:
+        profile = DEFAULT_EXECUTION_PROFILE
+
+    env_turbo = os.environ.get(ENV_HFLOW_TURBO)
+    if env_turbo is not None and env_turbo.strip():
+        norm_t = env_turbo.strip().lower()
+        if norm_t in ("1", "true", "yes", "on", "turbo"):
+            profile = "turbo"
+        elif norm_t in ("0", "false", "no", "off", "balanced"):
+            profile = "balanced"
+
+    env_profile = os.environ.get(ENV_HFLOW_PROFILE)
+    if env_profile is not None and env_profile.strip():
+        norm_p = env_profile.strip().lower()
+        if norm_p in EXECUTION_PROFILES:
+            profile = norm_p
+
+    local_max_concurrent = _clamp_int(
+        turbo_data.get("local_max_concurrent", turbo_data.get("localMaxConcurrent", TURBO_DEFAULT_MAX_CONCURRENT_JOBS)),
+        low=MIN_CONCURRENT_JOBS,
+        high=MAX_CONCURRENT_JOBS,
+        fallback=TURBO_DEFAULT_MAX_CONCURRENT_JOBS,
+    )
+    race_candidates = _clamp_int(
+        turbo_data.get("race_candidates", turbo_data.get("raceCandidates", TURBO_DEFAULT_RACE_CANDIDATES)),
+        low=2,
+        high=MAX_CONCURRENT_JOBS,
+        fallback=TURBO_DEFAULT_RACE_CANDIDATES,
+    )
+    speculative_repair = bool(
+        turbo_data.get("speculative_repair", turbo_data.get("speculativeRepair", True))
+    )
+    speculative_repair_runners = _clamp_int(
+        turbo_data.get(
+            "speculative_repair_runners",
+            turbo_data.get("speculativeRepairRunners", TURBO_SPECULATIVE_REPAIR_RUNNERS),
+        ),
+        low=2,
+        high=4,
+        fallback=TURBO_SPECULATIVE_REPAIR_RUNNERS,
+    )
+    parallel_qa = bool(turbo_data.get("parallel_qa", turbo_data.get("parallelQa", True)))
+    parallel_worktree_prep = bool(
+        turbo_data.get("parallel_worktree_prep", turbo_data.get("parallelWorktreePrep", True))
+    )
+    return {
+        "profile": profile,
+        "local_max_concurrent": local_max_concurrent,
+        "race_candidates": race_candidates,
+        "speculative_repair": speculative_repair,
+        "speculative_repair_runners": speculative_repair_runners,
+        "parallel_qa": parallel_qa,
+        "parallel_worktree_prep": parallel_worktree_prep,
+        "local_only": True,
+        "allow_fast_models": False,
+    }
+
+
+def default_execution_profile(config: dict[str, Any] | None = None) -> str:
+    """Resolve effective default execution profile (`balanced` | `turbo`)."""
+    return execution_profile_config(config=config)["profile"]
+
+
+def resolve_execution_profile(
+    requested: str | None = None,
+    *,
+    turbo: bool | None = None,
+    config: dict[str, Any] | None = None,
+) -> str:
+    """Resolve an execution profile request (`auto` | `balanced` | `turbo`) plus optional --turbo flag."""
+    if turbo is True:
+        return "turbo"
+    if isinstance(requested, str):
+        norm = requested.strip().lower()
+        if norm in EXECUTION_PROFILES:
+            return norm
+    return default_execution_profile(config=config)
+
+
+def resolve_effective_concurrency_limit(
+    host_alias: str,
+    *,
+    profile: str = DEFAULT_EXECUTION_PROFILE,
+    machine_limits: dict[str, int] | None = None,
+    default_limit: int | None = None,
+    config: dict[str, Any] | None = None,
+) -> int:
+    """Resolve per-machine concurrency limit, lifting the local cap when running in `turbo` profile."""
+    base = resolve_machine_concurrency_limit(host_alias, machine_limits, default_limit)
+    key = (host_alias or "local").strip().lower() or "local"
+    if str(profile or "").strip().lower() == "turbo" and key in ("local", "auto"):
+        turbo_cap = execution_profile_config(config=config)["local_max_concurrent"]
+        return _clamp_concurrency(max(base, turbo_cap), turbo_cap)
+    return base
 
 
 def delivery_config(config: dict[str, Any] | None = None) -> dict[str, Any]:
@@ -1362,6 +1486,7 @@ class ExecutionSpec:
     from_next: str | None = None
     isolation: str = "auto"  # auto | shared | worktree
     view: str = "auto"  # auto | hidden | split | tabs
+    profile: str = "auto"  # auto | balanced | turbo
     paths: list[str] = field(default_factory=list)
     hypotheses: list[dict[str, Any]] = field(default_factory=list)
     criteria: list[str] = field(default_factory=list)
@@ -1404,6 +1529,13 @@ class ExecutionSpec:
         raw_view = str(raw.get("view", raw.get("workerView", raw.get("worker_view", "auto"))) or "auto").strip().lower()
         if raw_view not in WORKER_VIEW_OPTIONS:
             raw_view = "auto"
+        raw_profile = str(
+            raw.get("profile", raw.get("executionProfile", raw.get("execution_profile", "auto"))) or "auto"
+        ).strip().lower()
+        if raw_profile not in EXECUTION_PROFILE_OPTIONS:
+            raw_profile = "auto"
+        if raw_profile == "auto" and bool(raw.get("turbo", False)):
+            raw_profile = "turbo"
         return cls(
             task_id=str(raw.get("taskId", raw.get("task_id", f"task-{int(time.time())}"))),
             project=str(raw.get("project", "default")),
@@ -1430,6 +1562,7 @@ class ExecutionSpec:
             from_next=raw.get("fromNext", raw.get("from_next")),
             isolation=str(raw.get("isolation", "auto") or "auto"),
             view=raw_view,
+            profile=raw_profile,
             paths=list(raw_paths),
             hypotheses=list(raw.get("hypotheses") or []),
             criteria=list(raw.get("criteria") or []),
@@ -1443,8 +1576,16 @@ class ExecutionSpec:
             allow_same_family_race=bool(raw.get("allowSameFamilyRace", raw.get("allow_same_family_race", False))),
         )
 
+    def effective_profile(self, config: dict[str, Any] | None = None) -> str:
+        return resolve_execution_profile(self.profile, config=config)
+
+    def is_turbo(self, config: dict[str, Any] | None = None) -> bool:
+        return self.effective_profile(config=config) == "turbo"
+
     def to_dict(self) -> dict[str, Any]:
         data = asdict(self)
+        if self.profile == "auto":
+            data.pop("profile", None)
         if self.ui_verify.is_default():
             data.pop("ui_verify", None)
         else:

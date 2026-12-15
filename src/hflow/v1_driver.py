@@ -535,6 +535,7 @@ def build_native_multi_agent_directive(
     complexity: str = "medium",
     role: str = "worker",
     owned_paths: list[str] | tuple[str, ...] | None = None,
+    profile: str = "balanced",
 ) -> str:
     """Build runner-aware instructions encouraging internal multi-agent fan-out when worthwhile."""
     if os.environ.get("HFLOW_INTERNAL_MULTI_AGENT", "").strip().lower() in ("0", "false", "off", "no"):
@@ -2575,6 +2576,7 @@ def launch_hc_worker(
     auto_trust: bool = True,
     extra_env: dict[str, str] | None = None,
     inject_multi_agent: bool = True,
+    profile: str = "balanced",
 ) -> dict:
     name = job_info["name"]
     runner = job_info["runner"]
