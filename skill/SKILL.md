@@ -186,13 +186,13 @@ hflow ui-verify --repo . --video ./artifacts/trial.webm --telemetry ./artifacts/
 - 单次旗标：`--turbo`，或 `--profile turbo`。`--profile` 取值 `auto`、`balanced`、`turbo`；`auto` 跟随本机默认档。`ExecutionSpec` 也可写 `"profile": "turbo"`，或在 `profile` 为 `auto` 时写 `"turbo": true`。
 - 环境变量：`HFLOW_PROFILE=turbo`，或 `HFLOW_TURBO=1`（`true` / `yes` / `on` / `turbo` 同样打开；`0` / `false` / `no` / `off` / `balanced` 关回均衡档）。两者同时设置时，合法的 `HFLOW_PROFILE` 优先。
 - 本机默认：`hflow config set-profile turbo`（把 `execution_profile` 写入 `$HFLOW_HOME/config.json`；同一命令可切回 `balanced`）。
-- 单次并发上限：`--max-concurrent` 只覆盖这一次，仍受当前档的钳制。
+- `decompose` 可用 `--max-concurrent` 覆盖当次本机分片并发上限，取值钳制在 1–64，允许低于 Turbo 默认值。
 
 Turbo 相对均衡档只做增量，不改既有拆片口径（`decompose` 仍优先 **6–16** 路、总体 **4–16** 路、最多 16 路分片；`race` 仍是 **2–16** 路）：
 
 - 本机并发上限放开到 **64**（`1–64`），Turbo 默认本机并发 **32**（`turbo.local_max_concurrent`，可在 1–64 内配置）。均衡档默认 **16** 的口径保持不变。
 - 并行健康探针、并行 worktree 建树水合（`parallel_worktree_prep`，默认开）、并行赛马的验证与审计，以及并行 QA（`parallel_qa`，默认开：verify 与 audit 一起跑）。
-- 失败分片默认 **2** 路异构竞速修补（`speculative_repair` 默认开，`speculative_repair_runners` 默认 2，可配 2–4）。赛马默认候选数为 **5**（可配 `2–64`）。
+- worktree 模式下，符合条件的失败分片默认 **2** 路异构竞速修补（`speculative_repair` 默认开，`speculative_repair_runners` 默认 2，可配 2–4）。实际路数受并发槽位和符合条件的模型族数量限制。赛马默认候选数为 **5**（可配 `2–64`）。
 - Worker 内部原生多 Agent 升级为 **4–8** 路全开，含 `simple` 任务与全深度审计，不再只覆盖非 `simple`。`HFLOW_INTERNAL_MULTI_AGENT=0` 仍可关闭注入。严禁递归派发 Herdr Flow。
 
 硬边界（配置无法关掉）：

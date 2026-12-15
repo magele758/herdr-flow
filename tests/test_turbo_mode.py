@@ -1,6 +1,6 @@
 """Offline Turbo profile contracts across the scheduler and its entry points."""
 
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import ThreadPoolExecutor, wait as wait_futures
 from contextlib import redirect_stderr, redirect_stdout
 import io
 import json
@@ -366,6 +366,16 @@ def offline_runner(runner, family, *, model=None):
     )
 
 
+def wait_for_repair_completions(futures, completion_events, **kwargs):
+    completed, pending = wait_futures(futures, **kwargs)
+    for future in completed:
+        if not future.cancelled() and future.exception() is None:
+            task = future.result().task
+            if task.feedback_text and task.runner in completion_events:
+                completion_events[task.runner].set()
+    return completed, pending
+
+
 class TurboFormationTests(GitTestCase):
     def setUp(self):
         super().setUp()
@@ -541,10 +551,65 @@ class TurboFormationTests(GitTestCase):
                             else ["worker_spawned"] * 2 + ["worker_completed"] * 2)
                 self.assertEqual(activity, expected)
 
+    def test_decompose_cli_limit_serializes_turbo_shards_on_a_named_local_node(self):
+        self.write_config({"machine_concurrency": {"local1": 24}})
+        local = FleetNode("local1", "local1", online=True, is_local=True, available_clis=["codex"])
+        self.worker.available_runners = [offline_runner("codex", "openai")]
+        subtasks = self.root / "subtasks.json"
+        subtasks.write_text(json.dumps([
+            {"id": "a", "paths": ["a.txt"]}, {"id": "b", "paths": ["b.txt"]},
+        ]), encoding="utf-8")
+        args = cli.build_parser().parse_args([
+            "decompose", "--repo", str(self.repo), "--isolation", "worktree", "--skip-audit",
+            "--verify", "offline-check", "--subtasks-file", str(subtasks), "--turbo", "--max-concurrent", "0",
+        ])
+        spec = ExecutionSpec.from_dict(cli._run_spec(args).to_dict())
+        run = FormationOrchestrator(
+            spec, self.worker, emitter=self.events, fleet_nodes=[local], ledger=self.ledger,
+            comms=self.comms, resources=self.manager, no_viz=True,
+        )
+        result = run.execute()
+        self.assertTrue(result["ok"], result)
+        activity = [event["event"] for event in self.events.history
+                    if event["run_id"] == run.run_id and event["event"] in ("worker_spawned", "worker_completed")]
+        self.assertEqual(activity, ["worker_spawned", "worker_completed"] * 2)
+
     def test_turbo_decompose_speculative_winner_cancels_slow_repair_and_merges_once(self):
-        self.write_config({"turbo": {"local_max_concurrent": 2}})
-        repairs_overlap = threading.Barrier(2, timeout=8)
-        cancel_slow = threading.Event()
+        self.assert_speculative_winner({}, {"codex", "claude"})
+
+    def test_turbo_decompose_speculative_winner_with_three_or_four_runners(self):
+        for runners, failed_runner in (({"codex", "claude", "agy"}, None),
+                                       ({"codex", "claude", "agy", "grok"}, "grok")):
+            with self.subTest(fanout=len(runners)):
+                self.assert_speculative_winner({"speculative_repair_runners": len(runners)}, runners, failed_runner)
+
+    def test_turbo_decompose_repair_fanout_respects_available_slots_and_distinct_families(self):
+        with self.subTest(capacity=2):
+            self.assert_speculative_winner(
+                {"speculative_repair_runners": 4, "local_max_concurrent": 2}, {"codex", "claude"},
+            )
+        with self.subTest(families=3):
+            self.assert_speculative_winner(
+                {"speculative_repair_runners": 4}, {"codex", "claude", "agy"},
+                runner_families=(("codex", "openai"), ("claude", "claude"),
+                                 ("agy", "gemini"), ("codex:stable", "openai")),
+            )
+
+    def assert_speculative_winner(self, settings, expected_runners, failed_runner=None, *, runner_families=None):
+        self.write_config({"turbo": {"local_max_concurrent": 4, **settings}})
+        self.worker.available_runners = [
+            offline_runner(runner, family) for runner, family in (runner_families or (
+                ("codex", "openai"), ("claude", "claude"), ("agy", "gemini"), ("grok", "grok"),
+            ))
+        ]
+        self.worker.spawns.clear()
+        self.worker.merges.clear()
+        winner = "claude"
+        live_losers = expected_runners - {winner, failed_runner}
+        repairs_overlap = threading.Barrier(len(expected_runners), timeout=8)
+        cancelled = {runner: threading.Event() for runner in live_losers}
+        finished = {runner: threading.Event() for runner in live_losers}
+        earlier_failure = threading.Event()
         run = self.orchestrator("decompose", fleet={"default_max_concurrent": 1},
                                 qa_policy={"skip_audit": True, "enable_auto_escalation": True},
                                 subtasks=[{"id": "shard", "runner": "codex", "paths": ["shard.txt"]}])
@@ -554,59 +619,130 @@ class TurboFormationTests(GitTestCase):
             if not task.feedback_text:
                 return {"returncode": 1, "error": "first shard failure"}
             self.assertEqual(task.feedback_text, "first shard failure")
+            launches = self.ledger.list_events(run.run_id, event_types=["speculative.started"])
+            self.assertEqual(len(launches), 1)
+            self.assertCountEqual(launches[0].payload["runners"], expected_runners)
             repairs_overlap.wait()
-            if task.runner == "codex":
-                self.assertTrue(cancel_slow.wait(timeout=15), "the losing repair was not cancelled")
+            if task.runner == failed_runner:
+                return {"returncode": 1, "error": "repair failed before the winner"}
+            if task.runner == winner:
+                if failed_runner is not None:
+                    self.assertTrue(earlier_failure.wait(timeout=10), "the earlier repair did not fail")
+            else:
+                self.assertTrue(cancelled[task.runner].wait(timeout=15), f"{task.runner} was not cancelled")
                 return {"returncode": 1, "error": "slow worker stopped"}
 
         def cleanup(handle, **kwargs):
             task = handle["task"]
-            if task.runner == "codex" and task.feedback_text:
-                cancel_slow.set()
+            if task.feedback_text and task.runner in cancelled:
+                cancelled[task.runner].set()
             return cleanup_worker(handle, **kwargs)
+
+        def wait_for_repairs(futures, **kwargs):
+            return wait_for_repair_completions(futures, {failed_runner: earlier_failure}, **kwargs)
 
         self.worker.on_wait = wait
         repair_worker = run._run_worker
-        slow_finished = threading.Event()
 
         def run_worker(attempt, **kwargs):
             try:
                 return repair_worker(attempt, **kwargs)
             finally:
-                if attempt.task.runner == "codex" and attempt.task.feedback_text:
-                    slow_finished.set()
+                if attempt.task.feedback_text and attempt.task.runner in finished:
+                    finished[attempt.task.runner].set()
 
-        with patch.object(self.worker, "cleanup_worker", side_effect=cleanup), \
+        with patch("hflow.formations.wait_futures", side_effect=wait_for_repairs), \
+                patch.object(self.worker, "cleanup_worker", side_effect=cleanup), \
                 patch.object(run, "_run_worker", side_effect=run_worker):
             try:
                 result = run.execute()
                 self.assertTrue(result["ok"], result)
-                self.assertTrue(cancel_slow.is_set())
+                self.assertTrue(all(event.is_set() for event in cancelled.values()))
             finally:
-                # The scheduler can return while the losing thread is releasing its write claim.
-                cancel_slow.set()
-                if any(task.runner == "codex" and task.feedback_text for task in self.worker.spawns):
-                    self.assertTrue(slow_finished.wait(timeout=10))
+                # The scheduler can return while losing threads are releasing their write claims.
+                for event in cancelled.values():
+                    event.set()
+                for task in self.worker.spawns:
+                    if task.feedback_text and task.runner in finished:
+                        self.assertTrue(finished[task.runner].wait(timeout=10))
 
-        original, slow, fast = sorted(self.worker.spawns, key=lambda task: (
-            bool(task.feedback_text), task.runner != "codex",
-        ))
-        self.assertEqual([original.runner, slow.runner, fast.runner], ["codex", "codex", "claude"])
-        self.assertEqual([branch for branch, _ in self.worker.merges], [fast.branch])
+        original, *repairs = self.worker.spawns
+        self.assertEqual(original.runner, "codex")
+        self.assertCountEqual([task.runner for task in repairs], expected_runners)
+        accepted = next(task for task in repairs if task.runner == winner)
+        self.assertEqual([branch for branch, _ in self.worker.merges], [accepted.branch])
         self.assertEqual(self.ledger.get_attempt(original.attempt_id)["status"], "failed")
-        cancelled = self.ledger.get_attempt(slow.attempt_id)
-        self.assertEqual(cancelled["status"], "cancelled")
-        self.assertEqual(cancelled["error"], "speculative_repair_lost")
-        self.assertEqual(self.ledger.get_attempt(fast.attempt_id)["status"], "completed")
+        for task in repairs:
+            row = self.ledger.get_attempt(task.attempt_id)
+            if task.runner == winner:
+                self.assertEqual(row["status"], "completed")
+            elif task.runner == failed_runner:
+                self.assertEqual(row["status"], "failed")
+            else:
+                self.assertEqual(row["status"], "cancelled")
+                self.assertEqual(row["error"], "speculative_repair_lost")
         board = self.ledger.get_board(run.run_id)
         self.assertEqual(board.tasks[0].status, "accepted")
-        self.assertEqual(board.tasks[0].active_attempt_id, fast.attempt_id)
+        self.assertEqual(board.tasks[0].active_attempt_id, accepted.attempt_id)
         events = self.ledger.list_events(run.run_id, event_types=["speculative.started", "speculative.won"])
         self.assertEqual([event.type for event in events], ["speculative.started", "speculative.won"])
         self.assertEqual([event.payload["task_id"] for event in events], ["shard", "shard"])
-        self.assertEqual(events[0].payload["runners"], ["codex", "claude"])
-        self.assertEqual(events[1].payload["winner_runner"], "claude")
+        self.assertEqual(events[1].payload["winner_runner"], winner)
         self.assertEqual(events[1].payload["loser_runner"], "codex")
+        self.assertCountEqual(events[1].payload["loser_runners"], expected_runners - {winner})
+
+    def test_turbo_decompose_retries_once_when_only_one_repair_fits(self):
+        self.write_config({"turbo": {"local_max_concurrent": 1, "speculative_repair_runners": 4}})
+        run = self.orchestrator("decompose", fleet={"default_max_concurrent": 1},
+                                qa_policy={"skip_audit": True, "enable_auto_escalation": True},
+                                subtasks=[{"id": "shard", "runner": "codex", "paths": ["shard.txt"]}])
+        self.worker.on_wait = lambda task, _: None if task.feedback_text else {
+            "returncode": 1, "error": "first shard failure",
+        }
+        result = run.execute()
+        self.assertTrue(result["ok"], result)
+        self.assertEqual([task.runner for task in self.worker.spawns], ["codex", "codex"])
+        self.assertEqual(self.worker.spawns[1].feedback_text, "first shard failure")
+        self.assertEqual(self.ledger.list_events(run.run_id, event_types=["speculative.started"]), [])
+
+    def test_turbo_decompose_uses_all_repair_failures_to_detect_repeated_error(self):
+        self.write_config({"turbo": {"local_max_concurrent": 4, "speculative_repair_runners": 4}})
+        self.worker.available_runners.extend([offline_runner("agy", "gemini"), offline_runner("grok", "grok")])
+        run = self.orchestrator("decompose", fleet={"default_max_concurrent": 1},
+                                qa_policy={"skip_audit": True, "enable_auto_escalation": True},
+                                subtasks=[{"id": "shard", "runner": "codex", "paths": ["shard.txt"]}])
+        order = ("claude", "codex", "agy", "grok")
+        finished = {runner: threading.Event() for runner in order[:-1]}
+        predecessor = dict(zip(order[1:], order[:-1]))
+        original_error = "first shard failure"
+
+        def wait(task, _):
+            if not task.feedback_text:
+                return {"returncode": 1, "error": original_error}
+            launches = self.ledger.list_events(run.run_id, event_types=["speculative.started"])
+            self.assertEqual(len(launches), 1)
+            self.assertCountEqual(launches[0].payload["runners"], order)
+            previous = predecessor.get(task.runner)
+            if previous is not None:
+                self.assertTrue(finished[previous].wait(timeout=8), f"{previous} did not fail before {task.runner}")
+            error = original_error if task.runner == "codex" else f"different error from {task.runner}"
+            return {"returncode": 1, "error": error}
+
+        def wait_for_repairs(futures, **kwargs):
+            return wait_for_repair_completions(futures, finished, **kwargs)
+
+        self.worker.on_wait = wait
+        with patch("hflow.formations.wait_futures", side_effect=wait_for_repairs):
+            result = run.execute()
+        self.assertFalse(result["ok"], result)
+        self.assertCountEqual([task.runner for task in self.worker.spawns], ["codex", *order])
+        self.assertTrue(all(self.ledger.get_attempt(task.attempt_id)["status"] == "failed"
+                            for task in self.worker.spawns))
+        self.assertEqual(self.ledger.get_board(run.run_id).tasks[0].status, "failed")
+        self.assertEqual(self.worker.merges, [])
+        events = self.ledger.list_events(run.run_id, event_types=["escalation.triggered", "speculative.won"])
+        self.assertEqual([event.type for event in events], ["escalation.triggered"])
+        self.assertEqual(events[0].payload["reason"], "same_shard_failure_after_retry")
 
 
 class TurboCliTests(OfflineTestCase):
@@ -615,7 +751,7 @@ class TurboCliTests(OfflineTestCase):
 
     def test_run_flags_parse_profile_and_per_invocation_limit(self):
         parser = cli.build_parser()
-        self.write_config({"execution_profile": "turbo"})
+        self.write_config({"execution_profile": "turbo", "machine_concurrency": {"local1": 24, "remote1": 7}})
         for flags, requested, effective, limit in (
             (["--turbo", "--max-concurrent", "99"], "turbo", "turbo", 64),
             (["--profile", "turbo", "--max-concurrent", "9"], "turbo", "turbo", 9),
@@ -628,7 +764,14 @@ class TurboCliTests(OfflineTestCase):
                 self.assertEqual(spec.effective_profile(), effective)
                 self.assertEqual(spec.fleet.default_max_concurrent, limit)
                 self.assertEqual(spec.fleet.machine_concurrency["local"], limit)
-        self.assertEqual(cli._run_spec(parser.parse_args(self.run_args())).fleet.default_max_concurrent, 16)
+                run = FormationOrchestrator(ExecutionSpec.from_dict(spec.to_dict()), None)
+                self.assertEqual(run._machine_limit("local"), limit)
+                self.assertEqual(run._machine_limit("auto"), limit)
+                self.assertEqual(run._machine_limit("local1", local=True), limit)
+                self.assertEqual(run._machine_limit("remote1"), 7)
+        default_spec = cli._run_spec(parser.parse_args(self.run_args()))
+        self.assertEqual(default_spec.fleet.default_max_concurrent, 16)
+        self.assertEqual(FormationOrchestrator(default_spec, None)._machine_limit("local"), 32)
 
     def test_turbo_and_balanced_flags_conflict_before_dispatch(self):
         stderr = io.StringIO()
@@ -711,7 +854,7 @@ class TurboConfigUiTests(OfflineTestCase):
         bootstrap = html.split('<script id="bootstrap" type="application/json">', 1)[1].split("</script>", 1)[0]
         self.assertEqual(json.loads(bootstrap)["state"]["execution_profile"], effective)
         for label in (
-            "执行性能档位（Balanced / Turbo）", "本机最大并发", "失败双路竞速修补", "并行准备工作区",
+            "执行性能档位（Balanced / Turbo）", "本机最大并发", "失败后竞速修补", "竞速修补路数", "并行准备工作区",
             "local_only 固定开启", "allow_fast_models 固定关闭", "set_execution_profile", "reset_execution_profile",
         ):
             self.assertIn(label, html)

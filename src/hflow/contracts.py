@@ -502,12 +502,20 @@ def resolve_effective_concurrency_limit(
     profile: str = DEFAULT_EXECUTION_PROFILE,
     machine_limits: dict[str, int] | None = None,
     default_limit: int | None = None,
+    local_limit_override: int | None = None,
+    is_local: bool = False,
     config: dict[str, Any] | None = None,
 ) -> int:
-    """Resolve per-machine concurrency limit, lifting the local cap when running in `turbo` profile."""
-    base = resolve_machine_concurrency_limit(host_alias, machine_limits, default_limit)
+    """Resolve a host's limit, applying any explicit local override before the Turbo default."""
     key = (host_alias or "local").strip().lower() or "local"
-    if str(profile or "").strip().lower() == "turbo" and key in ("local", "auto"):
+    local_key = key in ("local", "auto")
+    local_host = is_local or local_key
+    base = resolve_machine_concurrency_limit(host_alias, machine_limits, default_limit)
+    if local_host and local_limit_override is not None:
+        return _clamp_concurrency(local_limit_override, base)
+    if local_host and str(profile or "").strip().lower() == "turbo":
+        if not local_key:
+            base = max(base, resolve_machine_concurrency_limit("local", machine_limits, default_limit))
         turbo_cap = execution_profile_config(config=config)["local_max_concurrent"]
         return _clamp_concurrency(max(base, turbo_cap), turbo_cap)
     return base
@@ -1152,6 +1160,7 @@ class FleetConfig:
     pinned_runner: str | None = None
     default_max_concurrent: int = field(default_factory=default_max_concurrent_jobs)
     machine_concurrency: dict[str, int] = field(default_factory=default_machine_concurrency)
+    local_max_concurrent_override: int | None = None
 
     @classmethod
     def from_dict(cls, raw: dict[str, Any] | None) -> "FleetConfig":
@@ -1162,6 +1171,7 @@ class FleetConfig:
         max_default = default_max_concurrent_jobs()
         raw_max = data.get("defaultMaxConcurrent", data.get("default_max_concurrent", max_default))
         raw_machine_limits = data.get("machineConcurrency", data.get("machine_concurrency"))
+        raw_override = data.get("localMaxConcurrentOverride", data.get("local_max_concurrent_override"))
         merged_limits = default_machine_concurrency()
         if isinstance(raw_machine_limits, dict):
             merged_limits.update(normalize_machine_concurrency(raw_machine_limits))
@@ -1174,10 +1184,17 @@ class FleetConfig:
             pinned_runner=data.get("pinnedRunner", data.get("pinned_runner")),
             default_max_concurrent=_clamp_concurrency(raw_max, max_default),
             machine_concurrency=merged_limits,
+            local_max_concurrent_override=(
+                _clamp_concurrency(raw_override)
+                if isinstance(raw_override, int) and not isinstance(raw_override, bool) else None
+            ),
         )
 
     def to_dict(self) -> dict[str, Any]:
-        return asdict(self)
+        data = asdict(self)
+        if self.local_max_concurrent_override is None:
+            data.pop("local_max_concurrent_override")
+        return data
 
 
 @dataclass
@@ -1584,6 +1601,7 @@ class ExecutionSpec:
 
     def to_dict(self) -> dict[str, Any]:
         data = asdict(self)
+        data["fleet"] = self.fleet.to_dict()
         if self.profile == "auto":
             data.pop("profile", None)
         if self.ui_verify.is_default():

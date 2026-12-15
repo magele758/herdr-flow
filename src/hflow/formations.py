@@ -662,16 +662,18 @@ class FormationOrchestrator:
 
     def _machine_limit(self, host: str, *, local: bool = False) -> int:
         fleet = self.spec.fleet
-        kwargs = {"machine_limits": fleet.machine_concurrency, "default_limit": fleet.default_max_concurrent}
-        profile = self._profile()
-        limit = resolve_effective_concurrency_limit(host, profile=profile, **kwargs)
-        if local and host not in ("local", "auto") and profile == "turbo":
-            limit = max(limit, resolve_effective_concurrency_limit("local", profile=profile, **kwargs))
-        return limit
+        return resolve_effective_concurrency_limit(
+            host,
+            profile=self._profile(),
+            machine_limits=fleet.machine_concurrency,
+            default_limit=fleet.default_max_concurrent,
+            local_limit_override=fleet.local_max_concurrent_override,
+            is_local=local,
+        )
 
     def _fleet_limits(self, nodes: list[FleetNode]) -> dict[str, int]:
         limits = self.spec.fleet.machine_concurrency
-        if not self._is_turbo():
+        if not self._is_turbo() and self.spec.fleet.local_max_concurrent_override is None:
             return limits
         return {**limits, **{node.host_alias: self._machine_limit(node.host_alias, local=True)
                             for node in nodes if node.is_local}}
@@ -4218,7 +4220,7 @@ class FormationOrchestrator:
                     return self._machine_limit("local")
                 target = (self.spec.fleet.target_host or "auto").strip()
                 if target.lower() != "auto":
-                    if turbo:
+                    if turbo or self.spec.fleet.local_max_concurrent_override is not None:
                         node = next(iter(self._target_fleet_nodes()), None)
                         if node is not None:
                             return self._machine_limit(node.host_alias, local=node.is_local)
@@ -4243,7 +4245,7 @@ class FormationOrchestrator:
             # unlock downstream dependents without waiting for unrelated slow siblings.
             def run_isolated_shard(shard_task: BoardTask, shard_attempt: _Attempt) -> _Attempt:
                 if shard_attempt.cancel_requested is not None:
-                    # Keep the two repair runners fixed so quota failover cannot converge on one family.
+                    # Keep the repair runners fixed so quota failover cannot converge on one family.
                     self._run_worker(shard_attempt, preserve_worktree_on_quota=True)
                     check_shard(shard_task, shard_attempt, "")
                     shard_attempt.checked_at = time.monotonic_ns()
@@ -4272,15 +4274,17 @@ class FormationOrchestrator:
                 return done_attempt
 
             pool_workers = max(1, _wave_budget())
+            repair_limit = min(
+                pool_workers, turbo.get("speculative_repair_runners", TURBO_SPECULATIVE_REPAIR_RUNNERS),
+            )
             workers = ThreadPoolExecutor(max_workers=pool_workers)
             in_flight: dict[Future[Any], tuple[BoardTask, _Attempt, str, str, bool]] = {}
             dispatched_ids: set[str] = set()
             retried_ids: set[str] = set()
             first_errors: dict[str, str] = {}
             active_hosts: dict[str, int] = {}
-            pending_repairs: deque[tuple[BoardTask, _Attempt, str]] = deque()
-            repair_pairs: dict[str, list[_Attempt]] = {}
-            repair_failures: dict[str, _Attempt] = {}
+            pending_repairs: deque[tuple[BoardTask, _Attempt, list[str]]] = deque()
+            repair_groups: dict[str, list[_Attempt]] = {}
             discarded: list[Future[Any]] = []
 
             def _submit_shard(
@@ -4314,10 +4318,40 @@ class FormationOrchestrator:
                 retry.task.feedback_text = failed.error
                 return retry
 
+            def _repair_runners(failed: _Attempt) -> list[str]:
+                runner = failed.task.runner
+                selected = [runner]
+                if not turbo.get("speculative_repair") or repair_limit < 2:
+                    return selected
+                family = self._attempt_family(failed)
+                if family in ("", "unknown", "any", "mock"):
+                    return selected
+                families = {family, self._family(runner)}
+                with self._failover_lock:
+                    exhausted_buckets = set(self._exhausted_buckets)
+                eligible = [
+                    candidate for candidate in pool
+                    if resources_module.runner_quota_bucket(candidate, self._profiles) not in exhausted_buckets
+                ]
+                buckets: set[str] = set()
+                while len(selected) < repair_limit:
+                    alternative = self._pick_failover_runner(
+                        runner, eligible, tried_runners=set(selected), tried_buckets=buckets,
+                        require_known_family=True, exclude_families=families,
+                    )
+                    if alternative is None:
+                        break
+                    selected.append(alternative)
+                    families.add(self._family(alternative))
+                    buckets.add(resources_module.runner_quota_bucket(alternative, self._profiles))
+                return selected
+
             def _launch_repairs() -> None:
-                while pending_repairs and pool_workers - len(in_flight) >= TURBO_SPECULATIVE_REPAIR_RUNNERS:
-                    task, failed, alt = pending_repairs.popleft()
-                    runners = [failed.task.runner, alt]
+                while pending_repairs:
+                    task, failed, runners = pending_repairs[0]
+                    if len(runners) > pool_workers - len(in_flight):
+                        return
+                    pending_repairs.popleft()
                     prepared = (
                         self._prepare_worktrees_parallel([task.id] * len(runners), sha, integration_dir)
                         if turbo.get("parallel_worktree_prep") else [None] * len(runners)
@@ -4341,8 +4375,8 @@ class FormationOrchestrator:
                         errors[task.id] = prep_error
                         self._board_status(task.id, "failed")
                         continue
-                    if len(retries) == TURBO_SPECULATIVE_REPAIR_RUNNERS:
-                        repair_pairs[task.id] = retries
+                    if len(retries) > 1:
+                        repair_groups[task.id] = retries
                         for retry in retries:
                             retry.cancel_requested = Event()
                         self._event("speculative.started", task_id=task.id, runners=[a.task.runner for a in retries])
@@ -4352,7 +4386,7 @@ class FormationOrchestrator:
             def _fill_ready_slots() -> None:
                 _launch_repairs()
                 if pending_repairs:
-                    return  # Reserve the next free slot so the repair pair can start together.
+                    return  # Reserve free slots so the repair group can start together.
                 cap = min(pool_workers, _wave_budget()) if turbo else _wave_budget()
                 runnable = deque(t for t in self.memory.runnable_tasks(self.run_id) if t.id not in dispatched_ids)
                 while runnable and len(in_flight) < cap:
@@ -4377,20 +4411,23 @@ class FormationOrchestrator:
                         dispatched_ids.add(task.id)
                         _submit_shard(task, attempt)
 
-            def _cancel_repair(sibling: _Attempt) -> None:
-                sibling_fut = next((future for future, entry in in_flight.items() if entry[1] is sibling), None)
-                if sibling_fut is not None:
-                    _release_shard(sibling_fut)
-                    if not sibling_fut.done():
+            def _cancel_repairs(siblings: list[_Attempt]) -> None:
+                for sibling in siblings:
+                    future = next((fut for fut, entry in in_flight.items() if entry[1] is sibling), None)
+                    if future is None:
+                        continue
+                    _release_shard(future)
+                    if not future.done():
                         assert sibling.cancel_requested is not None
                         sibling.cancel_requested.set()
-                        sibling_fut.cancel()
-                        discarded.append(sibling_fut)
+                        future.cancel()
+                        discarded.append(future)
                         with sibling.cleanup_lock:
                             self.ledger.update_attempt(
                                 sibling.task.attempt_id, status="cancelled", error="speculative_repair_lost",
                             )
-                self._cleanup_attempt_worker(sibling)
+                for sibling in siblings:
+                    self._cleanup_attempt_worker(sibling)
 
             try:
                 _fill_ready_slots()
@@ -4421,37 +4458,26 @@ class FormationOrchestrator:
                             ):
                                 retried_ids.add(task.id)
                                 first_errors[task.id] = attempt.error
-                                alt = None
-                                if turbo.get("speculative_repair") and pool_workers >= TURBO_SPECULATIVE_REPAIR_RUNNERS:
-                                    family = self._attempt_family(attempt)
-                                    if family not in ("", "unknown", "any", "mock"):
-                                        with self._failover_lock:
-                                            exhausted_buckets = set(self._exhausted_buckets)
-                                        eligible = [
-                                            runner for runner in pool
-                                            if resources_module.runner_quota_bucket(runner, self._profiles) not in exhausted_buckets
-                                        ]
-                                        alt = self._pick_failover_runner(
-                                            attempt.task.runner, eligible, require_known_family=True,
-                                            exclude_families={family, self._family(attempt.task.runner)},
-                                        )
-                                if alt:
-                                    pending_repairs.append((task, attempt, alt))
+                                runners = _repair_runners(attempt)
+                                if len(runners) > 1:
+                                    pending_repairs.append((task, attempt, runners))
                                     continue
                                 retry_attempt = _prepare_retry(task, attempt, attempt.task.runner, dict(active_hosts))
                                 _submit_shard(task, retry_attempt, is_retry=True)
                                 continue
                             if is_retry and attempt.error:
+                                failed_repairs = [attempt]
+                                if speculative:
+                                    if any(entry[0].id == task.id for entry in in_flight.values()):
+                                        continue
+                                    failed_repairs.extend(
+                                        repair for repair in repair_groups.pop(task.id) if repair is not attempt
+                                    )
                                 first_err = first_errors.get(task.id, "")
-                                failed_repair = repair_failures.pop(task.id, None) if speculative else None
-                                if speculative and failed_repair is None:
-                                    repair_failures[task.id] = attempt
-                                    continue
-                                repair_pairs.pop(task.id, None)
                                 fingerprint = compute_error_fingerprint(first_err) if first_err else ""
                                 repeated_failure = next((
-                                    retry for retry in (attempt, failed_repair)
-                                    if retry is not None and compute_error_fingerprint(retry.error) == fingerprint
+                                    retry for retry in failed_repairs
+                                    if compute_error_fingerprint(retry.error) == fingerprint
                                 ), None) if fingerprint else None
                                 if repeated_failure is not None:
                                     self._worker_event(
@@ -4461,13 +4487,14 @@ class FormationOrchestrator:
                                     )
                             if attempt.error:
                                 raise RuntimeError(attempt.error)
-                            sibling = None
+                            siblings: list[_Attempt] = []
                             if speculative:
-                                sibling = next(a for a in repair_pairs.pop(task.id) if a is not attempt)
-                                repair_failures.pop(task.id, None)
+                                siblings = [repair for repair in repair_groups.pop(task.id) if repair is not attempt]
+                                loser_runners = [sibling.task.runner for sibling in siblings]
                                 self._event(
                                     "speculative.won", task_id=task.id,
-                                    winner_runner=attempt.task.runner, loser_runner=sibling.task.runner,
+                                    winner_runner=attempt.task.runner, loser_runner=loser_runners[0],
+                                    loser_runners=loser_runners,
                                 )
                             try:
                                 pre_merge_sha = sha
@@ -4480,8 +4507,8 @@ class FormationOrchestrator:
                                 self._board_status(task.id, "accepted", accepted_sha=attempt.sha, **accepted_fields)
                                 accepted.append(task.id)
                             finally:
-                                if sibling is not None:
-                                    _cancel_repair(sibling)
+                                if speculative:
+                                    _cancel_repairs(siblings)
                                     self._cleanup_attempt_worker(attempt)
                         except (OSError, RuntimeError, ValueError) as exc:
                             errors[task.id] = str(exc)

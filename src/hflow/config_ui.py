@@ -1318,7 +1318,7 @@ function executionProfile(){
       button('切换 Turbo',()=>mutate('set_execution_profile',{profile:'turbo'}),current==='turbo'?'primary':'')),
     append(f,append(el('div',null,'fields'),
       field('执行档位',profile),field('本机最大并发',localMax),field('赛马默认路数',race),
-      field('失败双路竞速修补',repair),field('竞速修补路数',runners),field('并行 QA',qa),field('并行准备工作区',prep)),
+      field('失败后竞速修补',repair),field('竞速修补路数',runners),field('并行 QA',qa),field('并行准备工作区',prep)),
       box(submit,button('恢复默认',()=>mutate('reset_execution_profile')))));
 }
 function driftBanner(){

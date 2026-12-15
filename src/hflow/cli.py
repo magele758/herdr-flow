@@ -420,7 +420,7 @@ def _rules_and_config_subparsers(sub) -> None:
     c_profile.add_argument("--race-candidates", type=int, help="赛马默认路数（2–64）")
     c_profile.add_argument(
         "--speculative-repair", action=argparse.BooleanOptionalAction, default=None,
-        help="失败后是否启动双路竞速修补",
+        help="失败后是否启动竞速修补",
     )
     c_profile.add_argument(
         "--parallel-qa", action=argparse.BooleanOptionalAction, default=None,
@@ -951,7 +951,12 @@ def _run_spec(args: argparse.Namespace) -> ExecutionSpec:
         limits["local"] = clamped
         spec = replace(
             spec,
-            fleet=replace(spec.fleet, default_max_concurrent=clamped, machine_concurrency=limits),
+            fleet=replace(
+                spec.fleet,
+                default_max_concurrent=clamped,
+                machine_concurrency=limits,
+                local_max_concurrent_override=clamped,
+            ),
         )
     return spec
 
