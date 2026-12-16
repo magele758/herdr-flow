@@ -604,27 +604,16 @@ def _stale_literal_lock(patterns: Any, *anchors: str) -> bool:
     return bool(locked) and all(item.lower() in locked for item in items)
 
 
-def _highest_tier_by_slot(tiers: Mapping[str, Any]) -> dict[str, str]:
-    """Map each canonical slot to its highest pool among high > mid > low."""
-    found: dict[str, str] = {}
-    for tier_name in ("low", "mid", "high"):
-        for item in tiers.get(tier_name) or ():
-            canon = model_stack.canonical_slot(str(item))
-            if canon:
-                found[canon] = tier_name
-    return found
-
-
 def _sync_existing_slot_tiers(cfg: dict[str, Any], ms: Mapping[str, Any]) -> None:
-    """Write the effective high/mid/low tier onto slot dicts that already exist.
-
-    ``ModelStack.tiers()`` is the source of truth (defaults merged with overrides).
-    Missing slot entries stay absent so ``set_tiers`` does not invent config keys.
-    """
+    """Persist explicit execution tiers while preserving slot fallback tiers."""
     raw_slots = ms.get("slots")
     if not isinstance(raw_slots, dict):
         return
-    effective = _highest_tier_by_slot(model_stack.ModelStack(config=cfg).tiers())
+    configured = model_stack.ModelStack(config=cfg).configured_tiers()
+    effective: dict[str, str] = {}
+    for tier_name in ("high", "mid", "low"):
+        for name in configured.get(tier_name, ()):
+            effective.setdefault(name, tier_name)
     for key, entry in raw_slots.items():
         if not isinstance(entry, dict):
             continue
@@ -648,6 +637,9 @@ def _edit_slots(action: str, payload: Mapping[str, Any], cfg: dict[str, Any]) ->
             chosen = [_id({"slot": s}, "slot") for s in _string_list(names, tier)]
             if any(s not in rules for s in chosen) or len(set(chosen)) != len(chosen):
                 raise ValueError(f"{tier} contains unknown or duplicate slots")
+            for existing in list(target):
+                if existing != tier and existing.strip().lower() == tier:
+                    del target[existing]
             target[tier] = chosen
         _sync_existing_slot_tiers(cfg, ms)
         return
@@ -1268,7 +1260,15 @@ function deletedBuiltins(){
 function tiers(){
   const inputs=tierNames.map(t=>input((state.tiers?.[t]||[]).join(', ')));
   return append(el('article'),el('h3','四档候选池'),el('small','填写槽位 ID，以逗号分隔。靠前的槽位优先。'),
-    form(tierNames.map((t,i)=>field(t,inputs[i])),'保存档位池',()=>mutate('set_tiers',{tiers:Object.fromEntries(tierNames.map((t,i)=>[t,inputs[i].value.split(',').map(s=>s.trim()).filter(Boolean)]))})));
+    form(tierNames.map((t,i)=>field(t,inputs[i])),'保存档位池',()=>{
+      const changed={};
+      for(const [i,tier] of tierNames.entries()){
+        const names=splitList(inputs[i].value);
+        if(JSON.stringify(names)!==JSON.stringify(state.tiers?.[tier]||[]))changed[tier]=names;
+      }
+      if(Object.keys(changed).length)mutate('set_tiers',{tiers:changed});
+      else notice('档位池未更改');
+    }));
 }
 function rule(pack){
   const pretty=value=>JSON.stringify(value,null,2);

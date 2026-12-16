@@ -5,7 +5,7 @@ from __future__ import annotations
 
 import argparse
 from concurrent.futures import ThreadPoolExecutor, as_completed
-from contextlib import redirect_stderr, redirect_stdout
+from contextlib import contextmanager, redirect_stderr, redirect_stdout
 import io
 import json
 import os
@@ -13,10 +13,12 @@ from pathlib import Path
 import re
 import subprocess
 import sys
+from tempfile import TemporaryDirectory
 import time
 import traceback
 from typing import Any
 import unittest
+from unittest.mock import patch
 
 ROOT = Path(__file__).resolve().parent.parent
 
@@ -92,6 +94,17 @@ _RAN_RE = re.compile(r"Ran\s+(\d+)\s+test")
 _COUNT_RE = re.compile(r"\b(failures|errors|skipped)=(\d+)\b")
 
 
+@contextmanager
+def _isolated_test_environment():
+    # The checks can run inside an active worker. A ledger override takes
+    # precedence over HFLOW_HOME, and inherited session IDs can reach live panes.
+    with TemporaryDirectory(prefix="hflow-check-") as test_home:
+        env = {key: value for key, value in os.environ.items() if not key.startswith(("HFLOW_", "HC_"))}
+        env["HFLOW_HOME"] = test_home
+        with patch.dict(os.environ, env, clear=True):
+            yield
+
+
 def _ensure_paths() -> None:
     for p in (str(ROOT / "src"), str(ROOT)):
         if p not in sys.path:
@@ -147,8 +160,6 @@ def _run_target_subprocess(target: str, *, fail_fast: bool = False) -> dict[str,
     existing_pp = env.get("PYTHONPATH", "")
     src_path = str(ROOT / "src")
     env["PYTHONPATH"] = f"{src_path}:{existing_pp}" if existing_pp else src_path
-    env.pop("HFLOW_WORKER", None)
-
     cmd = [sys.executable, "-m", "unittest"]
     if fail_fast:
         cmd.append("-f")
@@ -254,7 +265,6 @@ def run_build_verify() -> dict[str, Any]:
         if clean_env:
             env.pop("PYTHONPATH", None)
             env.pop("PYTHONHOME", None)
-            env.pop("HFLOW_WORKER", None)
         proc = subprocess.run(
             cmd,
             cwd=str(ROOT),
@@ -342,21 +352,22 @@ def main(argv: list[str] | None = None) -> int:
     tiers_out: dict[str, dict[str, Any]] = {}
     overall_ok = True
 
-    for t in tiers_to_run:
-        default_jobs = 1 if t == "l0" else min(4, os.cpu_count() or 2)
-        jobs = args.jobs if args.jobs is not None else default_jobs
-        res = run_tier(t, jobs=jobs, fail_fast=args.fail_fast)
-        tiers_out[t] = res
-        if not res["ok"]:
-            overall_ok = False
-            if args.fail_fast or args.tier == "all":
-                break
-
     build_verify_out: dict[str, Any] | None = None
-    if args.build_verify and (overall_ok or not args.fail_fast):
-        build_verify_out = run_build_verify()
-        if not build_verify_out["ok"]:
-            overall_ok = False
+    with _isolated_test_environment():
+        for t in tiers_to_run:
+            default_jobs = 1 if t == "l0" else min(4, os.cpu_count() or 2)
+            jobs = args.jobs if args.jobs is not None else default_jobs
+            res = run_tier(t, jobs=jobs, fail_fast=args.fail_fast)
+            tiers_out[t] = res
+            if not res["ok"]:
+                overall_ok = False
+                if args.fail_fast or args.tier == "all":
+                    break
+
+        if args.build_verify and (overall_ok or not args.fail_fast):
+            build_verify_out = run_build_verify()
+            if not build_verify_out["ok"]:
+                overall_ok = False
 
     summary = {
         "ok": overall_ok,

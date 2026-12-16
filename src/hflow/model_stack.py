@@ -4029,33 +4029,34 @@ class ModelStack:
     def effective_slot_tier(self, slot: str, *, default: str = "") -> str:
         """Return the slot's configured intent tier or its slot rule's tier."""
         canon = canonical_slot(slot)
+        configured_tiers = self.configured_tiers(include_disabled=True)
+        for tier_name in ("high", "mid", "low"):
+            if canon in configured_tiers.get(tier_name, ()):
+                return tier_name
         rule = self.rules(include_disabled=True).get(canon)
-        base_tier = (rule.tier if rule is not None else "") or default or "mid"
+        return (rule.tier if rule is not None else "") or default or "mid"
+
+    def configured_tiers(self, *, include_disabled: bool = False) -> dict[str, tuple[str, ...]]:
+        """Return explicitly configured pools with normalized tier and slot names."""
         raw_tiers = self._ms_config().get("tiers")
-        if isinstance(raw_tiers, Mapping):
-            for tier_name in ("high", "mid", "low"):
-                members = raw_tiers.get(tier_name)
-                if isinstance(members, (list, tuple)) and any(
-                    canon == canonical_slot(str(item)) for item in members if str(item).strip()
-                ):
-                    return tier_name
-        return base_tier
+        if not isinstance(raw_tiers, Mapping):
+            return {}
+        disabled = set() if include_disabled else self.disabled_slots()
+        return {
+            str(tier_name).strip().lower(): tuple(
+                canon for slot in slots
+                if str(slot).strip() and (canon := canonical_slot(str(slot))) not in disabled
+            )
+            for tier_name, slots in raw_tiers.items() if isinstance(slots, (list, tuple))
+        }
 
     def tiers(self) -> dict[str, tuple[str, ...]]:
         disabled = self.disabled_slots()
-        merged = {
-            tier_name: tuple(s for s in slots if s not in disabled)
-            for tier_name, slots in INTENT_TIERS.items()
+        merged = {**INTENT_TIERS, **self.configured_tiers(include_disabled=True)}
+        return {
+            tier_name: tuple(slot for slot in slots if slot not in disabled)
+            for tier_name, slots in merged.items()
         }
-        raw_tiers = self._ms_config().get("tiers")
-        if isinstance(raw_tiers, Mapping):
-            for tier_name, slots in raw_tiers.items():
-                if isinstance(slots, (list, tuple)):
-                    merged[str(tier_name).strip().lower()] = tuple(
-                        canon for s in slots
-                        if str(s).strip() and (canon := canonical_slot(str(s))) not in disabled
-                    )
-        return merged
 
     def _hflow_home_override(self) -> Path | None:
         configured_home = str(self._env.get("HFLOW_HOME") or "").strip()

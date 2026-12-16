@@ -596,7 +596,9 @@ class FormationOrchestrator:
             return bool(stat.get("degraded", False))
         return bool(getattr(stat, "degraded", False))
 
-    def _place_degraded_runners(self, runners: list[str], *, turbo: bool) -> list[str]:
+    def _place_degraded_runners(
+        self, runners: list[str], *, turbo: bool, telemetry: dict[str, Any] | None = None,
+    ) -> list[str]:
         """Keep healthy runners ahead of empirical degraded ones.
 
         Empty telemetry or an all-healthy pool keeps the previous order, including Turbo
@@ -607,12 +609,11 @@ class FormationOrchestrator:
         """
         if not runners:
             return runners
-        telemetry = self._quality_telemetry()
+        if telemetry is None:
+            telemetry = self._quality_telemetry()
         if not telemetry:
             return self._interleave_quota_buckets(runners) if turbo else runners
         stack = model_stack.ModelStack()
-        if not any(self._runner_is_degraded(runner, telemetry, stack) for runner in runners):
-            return self._interleave_quota_buckets(runners) if turbo else runners
         explicit = self._explicit_runner_ids()
         front: list[str] = []
         back: list[str] = []
@@ -794,14 +795,15 @@ class FormationOrchestrator:
             requested_ids = {*requested, *map(_runner_id, requested)}
             pool = [runner for runner in pool if runner in requested_ids]
         else:
+            telemetry = self._quality_telemetry()
             pool = resources_module.filter_quality_runners(
-                pool, profiles=self._profiles, telemetry=self._quality_telemetry(),
+                pool, profiles=self._profiles, telemetry=telemetry,
                 min_reliability=min_reliability, min_samples=DEFAULT_MIN_RELIABILITY_SAMPLES,
                 allow_low_tier=False, explicit_runners=(), min_count=2,
                 min_families=0 if allow_same else 2, family_fn=self._family,
             )
             if turbo:
-                pool = self._interleave_quota_buckets(pool)
+                pool = self._place_degraded_runners(pool, turbo=True, telemetry=telemetry)
         default_count = qcfg.get("race_candidates", TURBO_DEFAULT_RACE_CANDIDATES) if turbo else 3
         desired = len(self.spec.hypotheses) or len(requested) or default_count
         count = max(2, min(MAX_CONCURRENT_JOBS if turbo else DEFAULT_MAX_CONCURRENT_JOBS, desired))
@@ -3213,14 +3215,15 @@ class FormationOrchestrator:
         runners = self._race_runners(pool)
         if len(runners) < 2:
             raise RuntimeError("Fewer than two eligible race runners remain available")
+        telemetry = self._quality_telemetry()
         failover_pool = resources_module.filter_quality_runners(
-            pool, profiles=self._profiles, telemetry=self._quality_telemetry(),
+            pool, profiles=self._profiles, telemetry=telemetry,
             min_reliability=min_quality_reliability, min_samples=DEFAULT_MIN_RELIABILITY_SAMPLES,
             allow_low_tier=False, explicit_runners=self.spec.runners, min_count=2,
             min_families=0 if self.spec.allow_same_family_race else 2, family_fn=self._family,
         )
         if self._is_turbo():
-            failover_pool = self._interleave_quota_buckets(failover_pool)
+            failover_pool = self._place_degraded_runners(failover_pool, turbo=True, telemetry=telemetry)
         turbo = qcfg if self._is_turbo() else {}
         names = [f"candidate-{index}" for index in range(1, len(runners) + 1)]
         prepared = self._prepare_worktrees_parallel(names, self.base_sha, self.repo) if turbo.get("parallel_worktree_prep") else []

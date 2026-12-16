@@ -334,7 +334,7 @@ hflow ui --run "$RUN_ID"                       # 127.0.0.1 交互式 SVG + SSE
 
 - **实时发现 + 贝叶斯经验可靠度**：并发探测本机已安装 CLI 的模型目录（`$HFLOW_HOME/model-catalog.json`，TTL 6 小时），基于 7 天滚动窗口做指数衰减评分（半衰期 3.5 天、先验 `0.75`），自动下调退化模型顺位，同时维持跨族异构覆盖并标注配额桶。
 - **槽位固定与零改源码扩展**：支持固定槽位（`model_stack.pins`），也支持自由新增执行器、模型、槽位与档位池；显式 `model_stack.tiers` 成员归属（按 `high` > `mid` > `low` 优先，忽略 `audit`）决定各槽位的生效档位，并优先于 `model_stack.slots.<slot>.tier`。
-- **本机可视化配置中心（`hflow config`，亦集成于 `hflow ui` 的 `/config`）**提供 **4 个标签页**。「执行器与可用模型」包含执行性能档位（Balanced / Turbo）、Worker 默认视图 `hidden|split|tabs` 与自主交付配置，同时展示执行器清单来源与弃用/拒收旗标。其余三页为「逻辑槽位与档位池」（按生效档位展示槽位，保存档位池时自动同步已有 `model_stack.slots` 条目的 `tier`，不新建槽位条目）、「仓库 Rules 插件（只读）」和「视觉验证」。各页顶部均附只读「模型漂移」与「适配事件」横幅。界面与[完整 12 个 CLI 子命令](#参考手册)共用本机 `$HFLOW_HOME/config.json`，更新以原子方式写入。
+- **本机可视化配置中心（`hflow config`、`hflow config ui` 或 `hflow ui` 的 `/config`）**提供 **4 个标签页**。「执行器与可用模型」包含执行性能档位（Balanced / Turbo）、Worker 默认视图 `hidden|split|tabs` 与自主交付配置，同时展示执行器清单来源与弃用/拒收旗标。其余三页为「逻辑槽位与档位池」、「仓库 Rules 插件（只读）」和「视觉验证」。「逻辑槽位与档位池」展示生效档位并保存已编辑的档位池。保存时按 `high`、`mid`、`low` 的优先顺序，为显式池中的已有 `model_stack.slots` 条目同步 `tier`，池外槽位沿用配置的回退档位。各页顶部均附只读「模型漂移」与「适配事件」横幅。界面与[完整 12 个 CLI 子命令](#参考手册)共用本机 `$HFLOW_HOME/config.json`，更新以原子方式写入。
 - **无感切换 AGY 账号与本机 Herdr 批量重载（`hflow agy-switch`）**：仅调用官方 OAuth 切号流程（`agy logout` / `agy login --no-browser` / `agy usage`，绝不触碰 Keychain），登录成功后对符合条件的本机 Shell 托管 Herdr `agy` 终端执行优雅批量退出与原地重载（检测到进程会话 UUID 时以 `agy -r <uuid>` 精准恢复以防同目录多标签页串会话，否则回退 `agy -c`）。默认安全跳过 `working`、`blocked`、`hf-*`、当前终端自身与远端会话；支持 `--dry-run`、`--reload-only`、`--include-working`、`--continue-only`、`--no-reload`、`-f`、`--json`，也可在 `~/.zshrc` 添加可选薄封装 `agy-switch() { hflow agy-switch "$@"; }`。
 
 ```bash
@@ -476,6 +476,8 @@ hflow ui-verify --repo . --video ./artifacts/trial.webm --context "排查主按�
 | **L1** | `make test-l1`（`scripts/check.py --tier l1 --jobs 4`）：并行集成测试（五队形、收尾、Fleet、Herdr Mod、Web/PTY）。`make ci` 与 `make release` 额外执行 `--build-verify`；`make build` / `make install` 跑的是 `scripts/build.py --verify` | `hflow selftest --tier l1`：5 项临时沙箱端到端闭环（WAL 账本、CAS、图谱、回环 Web、Worker 退出码 `3`） | 阻断构建与发布 |
 | **L2** | `make test-l2`（从源码运行 `hflow selftest --tier l2`） | `hflow selftest --tier l2 [--require-cli ...] [--live-smoke] [--smoke-runner ...] [--model ...] [--sandbox shadow\|host] [--no-record]`：默认在 `--sandbox shadow`（macOS `sandbox-exec` + `$HFLOW_HOME/sandbox/<probe_id>/` 影子主目录）下并行只读探测 `hc`、`herdr-app`、6 款 CLI（零修改 6 个宿主 CLI 主目录）、实时模型目录与异构覆盖；L2 `PASS` 后自动按 `incidents.failure_domain` 销账已恢复故障 | 当全部失败均为 L2 且包含 `cli_compat` 或 `model_not_found` 时退出码 **`5`**（含非 L2 失败则退出 `1`） |
 | **L3** | — | `hflow selftest --tier l3` · `hflow evolve status\|recommend\|apply\|export-fixture\|dismiss` | 脱敏故障审计、本机安全自愈、过隐私门禁的 L0 回归夹具导出 |
+
+`scripts/check.py` 在临时 `HFLOW_HOME` 下运行仓库测试与构建验证，并在本次运行中清除继承的 hflow Worker、账本和 Herdr 会话环境变量。
 
 ### 无守护进程 SSH + tmux 集群、OPC OS 与单文件分发
 

@@ -1180,10 +1180,17 @@ class TestModelStackResolutionAndTelemetry(ModelStackBaseTestCase):
                 self.assertEqual(stack.resolve_slot("cursor-mid").tier, "high")
 
     def test_high_membership_wins_when_slot_is_in_multiple_tiers(self) -> None:
-        config = {"model_stack": {"tiers": {"mid": ["cursor-mid"], "high": ["", " Cursor-Agent "]}}}
+        config = {"model_stack": {"tiers": {"mid": ["cursor-mid"], " High ": ["", " Cursor-Agent "]}}}
         stack = ms.ModelStack(catalog=self._build_full_catalog(), config=config, env={})
+        self.assertEqual(stack.tiers()["high"], ("cursor-mid",))
         self.assertEqual(stack.effective_slot_tier("cursor-mid"), "high")
         self.assertEqual(stack.resolve_slot("cursor").tier, "high")
+
+    def test_explicit_tier_uses_same_normalized_override_as_tier_pool(self) -> None:
+        config = {"model_stack": {"tiers": {"high": ["cursor-mid"], " High ": ["codex"]}}}
+        stack = ms.ModelStack(catalog=self._build_full_catalog(), config=config, env={})
+        self.assertEqual(stack.tiers()["high"], ("codex",))
+        self.assertEqual(stack.effective_slot_tier("cursor-mid"), "mid")
 
     def test_slot_tier_override_survives_without_explicit_membership(self) -> None:
         config = {"model_stack": {"slots": {"claude": {"tier": "low"}}}}

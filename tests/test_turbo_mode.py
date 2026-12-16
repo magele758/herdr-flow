@@ -246,6 +246,20 @@ class RunnerSelectionTests(OfflineTestCase):
         run._profiles.update(profiles)
         self.assertEqual(run._interleave_quota_buckets(candidates), tier_order)
 
+    def test_turbo_race_spreads_degraded_admissions_after_healthy_runners(self):
+        self.write_config({"turbo": {"min_quality_reliability": 0.1}})
+        run = FormationOrchestrator(self.spec(profile="turbo", formation="race"), None)
+        run._profiles.update({
+            "cursor-mid": offline_runner("cursor-mid", "grok", tier="high"),
+            "cursor-high": offline_runner("cursor-high", "claude", tier="high"),
+            "grok": offline_runner("grok", "grok", tier="mid"),
+            "agy": offline_runner("agy", "gemini", tier="mid"),
+        })
+        telemetry = {"cursor-high": {"total": 6, "reliability": 0.4, "degraded": True}}
+        with patch.object(run, "_quality_telemetry", return_value=telemetry):
+            selected = run._race_runners(list(run._profiles))
+        self.assertEqual(selected, ["cursor-mid", "agy", "cursor-high"])
+
     def test_quality_admission_explicit_override_and_graceful_degradation(self):
         profiles = {
             "codex": offline_runner("codex", "openai", tier="high"),

@@ -722,6 +722,40 @@ class ConfigUiTests(unittest.TestCase):
         self.assertEqual(viewed["grok"]["tier"], "mid")
         self.assertIn("cursor-mid", state["tiers"]["high"])
 
+    def test_set_tiers_syncs_explicit_pools_without_overwriting_slot_fallbacks(self):
+        self.config_path.write_text(json.dumps({
+            "model_stack": {
+                "slots": {"claude": {"tier": "mid"}, "cursor-mid": {"cli": "cursor-agent"}},
+            },
+        }), encoding="utf-8")
+
+        state = self.mutate("set_tiers", tiers={"audit": ["claude"]})
+        slots = json.loads(self.config_path.read_text(encoding="utf-8"))["model_stack"]["slots"]
+        self.assertEqual(slots["claude"]["tier"], "mid")
+        self.assertNotIn("tier", slots["cursor-mid"])
+        self.assertEqual(self.indexed(state, "slots", "slot")["claude"]["tier"], "mid")
+
+        state = self.mutate("set_tiers", tiers={"low": ["claude"]})
+        self.assertIn("claude", state["tiers"]["high"])
+        slots = json.loads(self.config_path.read_text(encoding="utf-8"))["model_stack"]["slots"]
+        self.assertEqual(slots["claude"]["tier"], "low")
+        self.assertEqual(self.indexed(state, "slots", "slot")["claude"]["resolved"]["tier"], "low")
+
+    def test_set_tiers_replaces_legacy_pool_key_and_syncs_remaining_membership(self):
+        self.config_path.write_text(json.dumps({
+            "model_stack": {
+                "tiers": {"high": ["grok"], " HIGH ": ["cursor-mid"], "mid": ["cursor-mid"]},
+                "slots": {"cursor-mid": {"tier": "high"}},
+            },
+        }), encoding="utf-8")
+
+        state = self.mutate("set_tiers", tiers={"high": []})
+        stored = json.loads(self.config_path.read_text(encoding="utf-8"))["model_stack"]
+        self.assertEqual(stored["tiers"], {"high": [], "mid": ["cursor-mid"]})
+        self.assertEqual(state["tiers"]["high"], [])
+        self.assertEqual(stored["slots"]["cursor-mid"]["tier"], "mid")
+        self.assertEqual(self.indexed(state, "slots", "slot")["cursor-mid"]["tier"], "mid")
+
 
 if __name__ == "__main__":
     unittest.main()

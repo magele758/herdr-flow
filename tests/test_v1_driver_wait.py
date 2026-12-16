@@ -33,7 +33,19 @@ class FakeClock:
         self.now += max(0.05, float(secs))
 
 
-class V1DriverWaitTests(unittest.TestCase):
+class IsolatedV1TestCase(unittest.TestCase):
+    def setUp(self) -> None:
+        root = tempfile.TemporaryDirectory(prefix="hflow-v1-test-")
+        self.addCleanup(root.cleanup)
+        # A worker can inherit a ledger override that takes precedence over HFLOW_HOME.
+        env = {key: value for key, value in os.environ.items() if not key.startswith(("HFLOW_", "HC_"))}
+        env.update(HOME=root.name, HFLOW_HOME=str(Path(root.name) / "hflow"))
+        env_patch = patch.dict(os.environ, env, clear=True)
+        env_patch.start()
+        self.addCleanup(env_patch.stop)
+
+
+class V1DriverWaitTests(IsolatedV1TestCase):
     def _worker(self, name: str = "w1", runner: str = "claude", pre_turn: int = 1) -> dict:
         return {
             "name": name,
@@ -1690,7 +1702,7 @@ class V1DriverWaitTests(unittest.TestCase):
         self.assertEqual(data_res.stdout.strip(), "payload")
 
 
-class ManifestDriverWiringTests(unittest.TestCase):
+class ManifestDriverWiringTests(IsolatedV1TestCase):
     def test_cli_flag_probes_are_derived_from_executor_manifest(self) -> None:
         from hflow import executor_manifest
 
