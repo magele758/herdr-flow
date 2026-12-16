@@ -558,13 +558,7 @@ def _runner_tier(
     base = rid.partition(":")[0]
     default = _BUILTINS[base][0] if base in _BUILTINS else "mid"
     stack = stack if stack is not None else model_stack.ModelStack()
-    try:
-        return stack.effective_slot_tier(base, default=default)
-    except Exception:
-        rule = _runner_slot_rule(base, stack)
-        if rule is not None and rule.tier:
-            return rule.tier
-        return default
+    return stack.effective_slot_tier(base, default=default)
 
 
 def _tier_rank(tier: str) -> int:
@@ -609,6 +603,20 @@ def runner_reliability_info(
         runner_id, telemetry, profiles=profiles, stack=stack,
     )
     return samples, reliability
+
+
+def runner_is_degraded(
+    runner_id: str,
+    telemetry: Mapping[str, RunnerTelemetryStats | Mapping[str, Any]] | None = None,
+    *,
+    profiles: dict[str, RunnerProfile] | None = None,
+    stack: model_stack.ModelStack | None = None,
+) -> bool:
+    """Return whether empirical telemetry marks a runner or its resolved model degraded."""
+    _, _, degraded = _runner_telemetry_metrics(
+        runner_id, telemetry, profiles=profiles, stack=stack,
+    )
+    return degraded
 
 
 def _runner_telemetry_stat(
@@ -747,20 +755,13 @@ def spread_runners_by_bucket(
     """Round-robin quota buckets in first-seen order, within each tier by default."""
     tier_buckets: dict[int, dict[str, deque[str]]] = {}
     seen: set[str] = set()
+    resolved_stack = stack if stack is not None else (model_stack.ModelStack() if preserve_tier_order else None)
     for candidate in candidates:
         runner_id = _runner_id(candidate)
         if not runner_id or runner_id in seen:
             continue
         seen.add(runner_id)
-        if preserve_tier_order:
-            tier = (
-                runner_tier(runner_id, profiles, stack=stack)
-                if stack is not None
-                else runner_tier(runner_id, profiles)
-            )
-            rank = _tier_rank(tier)
-        else:
-            rank = 0
+        rank = _tier_rank(runner_tier(runner_id, profiles, stack=resolved_stack)) if preserve_tier_order else 0
         buckets = tier_buckets.setdefault(rank, {})
         bucket = runner_quota_bucket(runner_id, profiles)
         buckets.setdefault(bucket, deque()).append(candidate)
@@ -805,14 +806,25 @@ def rank_failover_candidates(
     tried_set = {_runner_id(r) for r in tried_runners if r} | {failed_id}
     get_bucket = bucket_fn or (lambda r: runner_quota_bucket(r, profiles))
 
+    failover_stack = model_stack.ModelStack() if tier_fn is None else None
+
     def failover_tier(rid: str) -> str:
-        # Preserve v1 built-in tier alignment when called without resolved profiles
-        # (callers with resolved profiles or custom tier_fn get ModelStack tiers).
+        # Preserve v1 built-in tier alignment unless a profile tier or explicit
+        # model_stack.tiers membership overrides it.
         profile = profiles.get(rid) if profiles else None
-        builtin = _BUILTINS.get(rid.partition(":")[0])
-        if builtin is not None and (profile is None or not profile.tier):
+        if profile is not None and profile.tier:
+            return profile.tier
+        base = rid.partition(":")[0]
+        canon = model_stack.canonical_slot(base)
+        if failover_stack is not None:
+            configured = failover_stack.configured_tiers(include_disabled=True)
+            if any(canon in configured.get(t, ()) for t in ("high", "mid", "low")):
+                builtin_default = _BUILTINS[base][0] if base in _BUILTINS else "mid"
+                return failover_stack.effective_slot_tier(base, default=builtin_default)
+        builtin = _BUILTINS.get(base)
+        if builtin is not None:
             return builtin[0]
-        return runner_tier(rid, profiles)
+        return runner_tier(rid, profiles, stack=failover_stack)
 
     get_tier = tier_fn or failover_tier
     get_family = family_fn or (lambda rid: _runner_family(rid, profiles))

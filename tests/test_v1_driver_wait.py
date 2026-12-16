@@ -1141,19 +1141,34 @@ class V1DriverWaitTests(IsolatedV1TestCase):
                 self.assertEqual(rc, 1)
 
     def test_flock_lock_failure_does_not_write_outer_sentinel_ledger(self) -> None:
+        import fcntl
+
         with tempfile.TemporaryDirectory() as td:
             outer = Path(td) / "sentinel-home"
             outer.mkdir()
             sentinel = outer / "ledger.db"
             Ledger(db_path=sentinel)
-            before = self._telemetry_rows(sentinel)
+            work_root = Path(td) / "isolated-run"
+            work_root.mkdir()
             with patch.dict(
                 os.environ,
                 {"HFLOW_HOME": str(outer), "HFLOW_LEDGER_DB": str(sentinel)},
                 clear=False,
             ):
-                self.test_v1_batch_state_lock_fails_closed_on_flock_error()
-            self.assertEqual(before, [])
+                with patch.dict(os.environ, self._isolated_home_env(work_root)):
+                    repo, _branch, _worktree = self._write_quota_batch(work_root)
+                    with (
+                        patch.object(fcntl, "flock", side_effect=OSError("lock unavailable")),
+                        patch.object(v1_driver, "wait_single_worker", return_value=("QUOTA_EXHAUSTED", {"quota_error": "quota exhausted"})),
+                        patch.object(v1_driver, "select_v1_failover_runner", side_effect=AssertionError("must not fail over without lock")),
+                        patch.object(v1_driver, "launch_hc_worker", side_effect=AssertionError("must not launch without lock")),
+                        patch.object(v1_driver, "scoped_dirty_count", return_value=0),
+                        patch.object(v1_driver, "print_review_report", side_effect=self._review_rc),
+                        patch.object(v1_driver, "_publish_batch_viz"),
+                        redirect_stderr(StringIO()),
+                    ):
+                        rc = v1_driver.wait_batch(str(repo), "q1", timeout=30, heartbeat_sec=0, max_failovers=1)
+                    self.assertEqual(rc, 1)
             self.assertEqual(self._telemetry_rows(sentinel), [])
 
     def test_mocked_wait_skips_ledger_unless_env_pins_it(self) -> None:

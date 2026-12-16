@@ -2202,6 +2202,58 @@ class FormationTests(unittest.TestCase):
                     self.assertEqual(picked[0], "cursor-mid")
                     self.assertLess(picked.index("cursor-mid"), picked.index("cursor-high") if "cursor-high" in picked else len(picked))
 
+    def test_decompose_honors_explicit_degraded_runner_and_ignores_failed_prepare(self):
+        self._high_tier_home()
+        self._seed_degraded_ledger()
+        self.executor.available_runners = None
+        present = {"codex", "claude", "agy", "cursor-agent", "grok", "omp"}
+
+        def usable(profile):
+            return RunnerHealth(profile.id, status="healthy")
+
+        subtasks = [{"id": f"s{i}", "paths": [f"s{i}.txt"]} for i in range(1, 3)]
+        with patch("hflow.formations.shutil.which", side_effect=lambda binary: f"/bin/{binary}" if binary in present else None), \
+                patch("hflow.v1_driver.cursor_agent_is_unified", return_value=False), \
+                patch("hflow.resources.ResourceManager._probe_profile_health", lambda _self, profile: usable(profile)):
+            spec = self.spec(
+                "decompose",
+                runners=["cursor-high", "codex"],
+                subtasks=subtasks,
+                qa_policy=QaPolicy(skip_audit=True),
+            )
+            orch = self.orchestrator(spec)
+            orch.no_viz = True
+            result = orch.execute()
+            self.assertEqual(result["status"], "awaiting_closeout", result)
+            picked = [
+                row["runner"] for row in self.ledger.list_attempts(result["run_id"])
+                if row["task_id"] in {"s1", "s2"}
+            ]
+            # cursor-high is degraded in telemetry, but explicitly requested first in spec.runners
+            self.assertEqual(picked[0], "cursor-high")
+
+            # A failed _prepare must not increment assigned_runner_counts and bias later shards.
+            seq_tasks = [
+                {"id": "w1", "paths": ["w1.txt"]},
+                {"id": "w2", "paths": ["w2.txt"], "depends_on": ["w1"]},
+            ]
+            spec2 = self.spec("decompose", subtasks=seq_tasks, qa_policy=QaPolicy(skip_audit=True))
+            orch2 = self.orchestrator(spec2)
+            orch2.no_viz = True
+            orig_prepare = orch2._prepare
+            failed_once = {"done": False}
+
+            def flaky_prepare(*args, **kwargs):
+                if not failed_once["done"]:
+                    failed_once["done"] = True
+                    raise RuntimeError("transient prepare failure")
+                return orig_prepare(*args, **kwargs)
+
+            with patch.object(orch2, "_prepare", side_effect=flaky_prepare):
+                res2 = orch2.execute()
+            self.assertEqual(res2["status"], "failed")
+            self.assertEqual(self.ledger.list_attempts(res2["run_id"]), [])
+
 
 class AdaptHookWiringTests(unittest.TestCase):
     setUp = FormationTests.setUp

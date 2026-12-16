@@ -638,6 +638,28 @@ class TierAndSpreadTests(ResourceTestCase):
             )
         self.assertEqual([p.id for p in selected], ["cursor-mid", "agy"])
 
+    def test_runner_is_degraded_and_failover_tier_honors_configured_high_pool(self):
+        from hflow.resources import rank_failover_candidates, runner_is_degraded
+
+        self.assertTrue(runner_is_degraded("codex", {"codex": {"degraded": True}}))
+        self.assertFalse(runner_is_degraded("codex", {"codex": {"degraded": False}}))
+        self.assertFalse(runner_is_degraded("codex", {}))
+
+        self._write_config({
+            "model_stack": {
+                "tiers": {"high": ["cursor-mid", "codex", "agy"]},
+                "slots": {"cursor-mid": {"tier": "mid"}},
+            },
+        })
+        ranked = rank_failover_candidates(
+            "codex",
+            ["grok", "cursor-mid"],
+            profiles=None,
+            bucket_fn=lambda r: {"codex": "openai", "grok": "magpie", "cursor-mid": "cursor"}[r],
+            family_fn=lambda r: {"codex": "openai", "grok": "grok", "cursor-mid": "grok"}[r],
+        )
+        self.assertEqual(ranked, ["cursor-mid", "grok"])
+
 
 class VerificationTests(ResourceTestCase):
     def test_blank_verification_does_not_execute_and_is_persisted(self):

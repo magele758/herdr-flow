@@ -604,22 +604,34 @@ def _stale_literal_lock(patterns: Any, *anchors: str) -> bool:
     return bool(locked) and all(item.lower() in locked for item in items)
 
 
-def _sync_existing_slot_tiers(cfg: dict[str, Any], ms: Mapping[str, Any]) -> None:
-    """Persist explicit execution tiers while preserving slot fallback tiers."""
+def _sync_existing_slot_tiers(
+    cfg: dict[str, Any],
+    ms: Mapping[str, Any],
+    *,
+    prev_pool_slots: set[str] | frozenset[str] = frozenset(),
+) -> None:
+    """Persist explicit execution tiers and clear stale synced tiers on pool removal."""
     raw_slots = ms.get("slots")
     if not isinstance(raw_slots, dict):
         return
-    configured = model_stack.ModelStack(config=cfg).configured_tiers()
-    effective: dict[str, str] = {}
-    for tier_name in ("high", "mid", "low"):
-        for name in configured.get(tier_name, ()):
-            effective.setdefault(name, tier_name)
+    stack = model_stack.ModelStack(config=cfg)
+    configured = stack.configured_tiers(include_disabled=True)
+    in_configured = {
+        name for tier_name in ("high", "mid", "low")
+        for name in configured.get(tier_name, ())
+    }
     for key, entry in raw_slots.items():
         if not isinstance(entry, dict):
             continue
-        tier = effective.get(model_stack.canonical_slot(str(key)))
-        if tier:
-            entry["tier"] = tier
+        canon = model_stack.canonical_slot(str(key))
+        if canon in in_configured:
+            entry["tier"] = stack.effective_slot_tier(canon)
+        elif canon in prev_pool_slots:
+            default_rule = model_stack.DEFAULT_SLOT_RULES.get(canon)
+            if default_rule is not None:
+                entry["tier"] = default_rule.tier
+            else:
+                entry.pop("tier", None)
 
 
 def _edit_slots(action: str, payload: Mapping[str, Any], cfg: dict[str, Any]) -> None:
@@ -632,6 +644,11 @@ def _edit_slots(action: str, payload: Mapping[str, Any], cfg: dict[str, Any]) ->
         if not isinstance(choices, Mapping) or not choices:
             raise ValueError("tiers must be a non-empty object")
         _check_fields(choices, set(model_stack.INTENT_TIERS))
+        prev_configured = stack.configured_tiers(include_disabled=True)
+        prev_pool_slots = {
+            name for tier_name in ("high", "mid", "low")
+            for name in prev_configured.get(tier_name, ())
+        }
         target = _section(ms, "tiers")
         for tier, names in choices.items():
             chosen = [_id({"slot": s}, "slot") for s in _string_list(names, tier)]
@@ -641,7 +658,7 @@ def _edit_slots(action: str, payload: Mapping[str, Any], cfg: dict[str, Any]) ->
                 if existing != tier and existing.strip().lower() == tier:
                     del target[existing]
             target[tier] = chosen
-        _sync_existing_slot_tiers(cfg, ms)
+        _sync_existing_slot_tiers(cfg, ms, prev_pool_slots=prev_pool_slots)
         return
     name = _id(payload, "slot")
     slots, pins = _section(ms, "slots"), _section(ms, "pins")

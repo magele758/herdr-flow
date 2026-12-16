@@ -162,7 +162,7 @@ Choose by the **primary deliverable**. Only these five have dedicated top-level 
 <details>
 <summary><strong>race</strong> — parallel heterogeneous exploration, verification-first selection</summary>
 
-- Spawns **2–16** candidates (default **3**) from one frozen `base_sha`, each in its own isolated git worktree. Default keeps one candidate per real model family; `--allow-same-family` relaxes candidate deduplication (cross-family auditing still applies).
+- Spawns **2–16** candidates (default **3**) from one frozen `base_sha`, each in its own isolated git worktree. Default keeps one candidate per real model family, honors effective `model_stack.tiers` slot priority, and ranks healthy runners ahead of empirically degraded ones in both Balanced and Turbo profiles unless explicitly requested; `--allow-same-family` relaxes candidate deduplication (cross-family auditing still applies).
 - Every candidate runs the same hard `verifyCommand`, then a cross-family read-only auditor scores eligible candidates. Qualifying requires **both** a passing hard verification (`verification.passed`) and a passing audit verdict.
 - Outcomes: `Best` (2+ qualified candidates, ranked by score), `unique_pass` (1 qualified candidate), or `no_best` (0 qualified). When ranked, a coordinator note records the runner-up's runner, hypothesis, summary, branch, and `git diff <base> <sha>` command.
 - Chain directly on the winner with `--post-mode audit` (extra independent audit that prefers a family different from the candidate auditor, reusing it only if no other healthy family is available) or `--subtasks-file` (decompose from the winning workspace).
@@ -587,7 +587,7 @@ hflow ui --run "$RUN_ID"
 | Data plane | `hflow artifact` | `add` · `list` SHA-256 artifact manifests |
 | Data plane | `hflow verdict` | `submit` · `show` · `compare` (`compare` is coordinator-only; takes `--audit` & `--against`) |
 | Data plane | `hflow board` | `show` · `apply` (`apply` is coordinator-only) |
-| Data plane | `hflow status` | Inspect bound run, `--runs`, or legacy v1 `--batch` |
+| Data plane | `hflow status` | Inspect bound run, `--runs`, or legacy v1 `--batch` (displays live resolved Cursor slot models) |
 | Observe | `hflow graph` | Render snapshot (`unicode`, `ascii`, `mermaid`, `json`, `html`) |
 | Observe | `hflow watch` | Interactive alternate-screen terminal observer |
 | Observe | `hflow ui` | Loopback web UI (`127.0.0.1`, SVG + SSE + `/config` + video inspector) |

@@ -559,8 +559,12 @@ class FormationOrchestrator:
                     return rule_fam
         return runner_family(runner)
 
-    def _interleave_quota_buckets(self, runners: list[str]) -> list[str]:
-        return resources_module.spread_runners_by_bucket(runners, self._profiles, preserve_tier_order=True)
+    def _interleave_quota_buckets(
+        self, runners: list[str], *, stack: model_stack.ModelStack | None = None,
+    ) -> list[str]:
+        return resources_module.spread_runners_by_bucket(
+            runners, self._profiles, preserve_tier_order=True, stack=stack,
+        )
 
     def _quality_telemetry(self) -> dict[str, Any]:
         if self.resources is not None:
@@ -587,14 +591,9 @@ class FormationOrchestrator:
         telemetry: dict[str, Any],
         stack: model_stack.ModelStack,
     ) -> bool:
-        stat = resources_module._runner_telemetry_stat(
-            runner, telemetry, self._profiles.get(runner) or self._profiles.get(_runner_id(runner)), stack,
+        return resources_module.runner_is_degraded(
+            runner, telemetry, profiles=self._profiles, stack=stack,
         )
-        if stat is None:
-            return False
-        if isinstance(stat, Mapping):
-            return bool(stat.get("degraded", False))
-        return bool(getattr(stat, "degraded", False))
 
     def _place_degraded_runners(
         self, runners: list[str], *, turbo: bool, telemetry: dict[str, Any] | None = None,
@@ -611,9 +610,9 @@ class FormationOrchestrator:
             return runners
         if telemetry is None:
             telemetry = self._quality_telemetry()
-        if not telemetry:
-            return self._interleave_quota_buckets(runners) if turbo else runners
         stack = model_stack.ModelStack()
+        if not telemetry:
+            return self._interleave_quota_buckets(runners, stack=stack) if turbo else runners
         explicit = self._explicit_runner_ids()
         front: list[str] = []
         back: list[str] = []
@@ -625,9 +624,9 @@ class FormationOrchestrator:
                 back.append(runner)
         if not turbo:
             return front + back
-        ordered = self._interleave_quota_buckets(front)
+        ordered = self._interleave_quota_buckets(front, stack=stack)
         if back:
-            ordered.extend(self._interleave_quota_buckets(back))
+            ordered.extend(self._interleave_quota_buckets(back, stack=stack))
         return ordered
 
     def _runner_quality_rank(self, runner: str, telemetry: dict[str, Any]) -> tuple[int, float]:
@@ -4190,15 +4189,17 @@ class FormationOrchestrator:
         handoffs: dict[str, dict[str, Any]] = {}
         active_runner_counts: dict[str, int] = {}
         assigned_runner_counts: dict[str, int] = {}
-        dispatch_seq = 0
         decompose_telemetry = self._quality_telemetry()
         decompose_stack = model_stack.ModelStack() if decompose_telemetry else None
+        decompose_explicit = self._explicit_runner_ids()
         degraded_cache: dict[str, bool] = {}
 
         def is_degraded(runner: str) -> bool:
             if not decompose_telemetry or decompose_stack is None:
                 return False
             rid = _runner_id(runner)
+            if runner in decompose_explicit or rid in decompose_explicit:
+                return False
             cached = degraded_cache.get(rid)
             if cached is not None:
                 return cached
@@ -4278,33 +4279,28 @@ class FormationOrchestrator:
                 ]
             return ["并发协作：完工前可用 `hflow note add` 记录关键接口或变更摘要供下游分片直接衔接。"]
 
-        def _pick_balanced_runner(candidates: list[str], seq: int) -> str:
-            # ``seq`` is retained for callers. Waves rotate through assigned_runner_counts;
-            # equal assignment counts keep configured priority (item index), and degraded
-            # runners lose to any healthy candidate even when their quota bucket is idle.
-            del seq
+        def _pick_balanced_runner(candidates: list[str]) -> str:
+            # Waves rotate through assigned_runner_counts; equal assignment counts keep
+            # configured priority (item index), and non-explicit degraded runners lose
+            # to healthy candidates even when their quota bucket is idle.
             if len(candidates) <= 1:
-                chosen = candidates[0]
-            else:
-                bucket_counts: dict[str, int] = {}
-                for r_key, cnt in active_runner_counts.items():
-                    if cnt > 0:
-                        b_key = resources_module.runner_quota_bucket(r_key, self._profiles)
-                        if b_key:
-                            bucket_counts[b_key] = bucket_counts.get(b_key, 0) + cnt
-                chosen = min(
-                    enumerate(candidates),
-                    key=lambda item: (
-                        1 if is_degraded(item[1]) else 0,
-                        active_runner_counts.get(_runner_id(item[1]), 0),
-                        bucket_counts.get(resources_module.runner_quota_bucket(item[1], self._profiles), 0),
-                        assigned_runner_counts.get(_runner_id(item[1]), 0),
-                        item[0],
-                    ),
-                )[1]
-            rid = _runner_id(chosen)
-            assigned_runner_counts[rid] = assigned_runner_counts.get(rid, 0) + 1
-            return chosen
+                return candidates[0]
+            bucket_counts: dict[str, int] = {}
+            for r_key, cnt in active_runner_counts.items():
+                if cnt > 0:
+                    b_key = resources_module.runner_quota_bucket(r_key, self._profiles)
+                    if b_key:
+                        bucket_counts[b_key] = bucket_counts.get(b_key, 0) + cnt
+            return min(
+                enumerate(candidates),
+                key=lambda item: (
+                    1 if is_degraded(item[1]) else 0,
+                    active_runner_counts.get(_runner_id(item[1]), 0),
+                    bucket_counts.get(resources_module.runner_quota_bucket(item[1], self._profiles), 0),
+                    assigned_runner_counts.get(_runner_id(item[1]), 0),
+                    item[0],
+                ),
+            )[1]
 
         def start(
             task: BoardTask,
@@ -4315,7 +4311,6 @@ class FormationOrchestrator:
             prepared_worktree: tuple[str, str] | None = None,
             fixed_runner: bool = False,
         ) -> _Attempt:
-            nonlocal dispatch_seq
             with self._failover_lock:
                 exhausted_runners = set(self._exhausted_runners)
                 exhausted_buckets = set(self._exhausted_buckets)
@@ -4347,10 +4342,9 @@ class FormationOrchestrator:
                         r for r in healthy_pool
                         if resources_module.runner_quota_bucket(r, self._profiles) not in exhausted_buckets
                     ] or healthy_pool
-                    runner = _pick_balanced_runner(fresh_pool, dispatch_seq)
+                    runner = _pick_balanced_runner(fresh_pool)
                 else:
-                    runner = _pick_balanced_runner(pool, dispatch_seq)
-            dispatch_seq += 1
+                    runner = _pick_balanced_runner(pool)
             use_shared_dir = shared and not force_isolated
             work_dir, shard_branch = (
                 (integration_dir, branch)
@@ -4370,6 +4364,8 @@ class FormationOrchestrator:
                 planned_jobs=planned_jobs,
                 extra_constraints=_peer_collab_constraints(task),
             )
+            rid = _runner_id(runner)
+            assigned_runner_counts[rid] = assigned_runner_counts.get(rid, 0) + 1
             self._board_status(task.id, "running", active_attempt_id=attempt.task.attempt_id)
             return attempt
 

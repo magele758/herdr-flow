@@ -4029,12 +4029,17 @@ class ModelStack:
     def effective_slot_tier(self, slot: str, *, default: str = "") -> str:
         """Return the slot's configured intent tier or its slot rule's tier."""
         canon = canonical_slot(slot)
-        configured_tiers = self.configured_tiers(include_disabled=True)
-        for tier_name in ("high", "mid", "low"):
-            if canon in configured_tiers.get(tier_name, ()):
-                return tier_name
         rule = self.rules(include_disabled=True).get(canon)
-        return (rule.tier if rule is not None else "") or default or "mid"
+        base_tier = (rule.tier if rule is not None else "") or default or "mid"
+        configured_tiers = self.configured_tiers(include_disabled=True)
+        if any(canon in configured_tiers.get(tier_name, ()) for tier_name in ("high", "mid", "low")):
+            for tier_name in ("high", "mid", "low"):
+                if tier_name in configured_tiers:
+                    if canon in configured_tiers[tier_name]:
+                        return tier_name
+                elif base_tier == tier_name and canon in INTENT_TIERS.get(tier_name, ()):
+                    return tier_name
+        return base_tier
 
     def configured_tiers(self, *, include_disabled: bool = False) -> dict[str, tuple[str, ...]]:
         """Return explicitly configured pools with normalized tier and slot names."""
@@ -4203,7 +4208,7 @@ class ModelStack:
         tier = (
             self.effective_slot_tier(prefix, default=rule.tier)
             if rule is not None
-            else self.effective_slot_tier(raw_spec)
+            else self.effective_slot_tier(prefix)
         )
         rule_fam = (rule.family or "").strip().lower() if rule is not None else ""
         if rule_fam == "any":

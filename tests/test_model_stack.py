@@ -1209,6 +1209,40 @@ class TestModelStackResolutionAndTelemetry(ModelStackBaseTestCase):
         self.assertEqual(stack.effective_slot_tier("cursor-mid"), "low")
         self.assertEqual(stack.resolve_slot("cursor-mid").tier, "low")
 
+    def test_partial_mid_tier_save_does_not_demote_builtin_high_slot(self) -> None:
+        config = {
+            "model_stack": {
+                "tiers": {"mid": ["cursor-mid", "grok", "agy"]},
+            }
+        }
+        stack = ms.ModelStack(catalog=self._build_full_catalog(), config=config, env={})
+        self.assertEqual(stack.effective_slot_tier("agy"), "high")
+        self.assertEqual(stack.resolve_slot("agy").tier, "high")
+        self.assertEqual(stack.effective_slot_tier("cursor-mid"), "mid")
+
+        # Explicitly saving 'high' without agy while keeping agy in 'mid' DOES demote agy.
+        explicit_demote = {
+            "model_stack": {
+                "tiers": {
+                    "high": ["cursor-mid", "codex"],
+                    "mid": ["agy", "grok"],
+                },
+            }
+        }
+        demote_stack = ms.ModelStack(catalog=self._build_full_catalog(), config=explicit_demote, env={})
+        self.assertEqual(demote_stack.effective_slot_tier("agy"), "mid")
+        self.assertEqual(demote_stack.effective_slot_tier("cursor-mid"), "high")
+
+    def test_explicit_model_spec_strips_suffix_for_effective_tier(self) -> None:
+        config = {
+            "model_stack": {
+                "tiers": {"high": ["custom-slot"]},
+            }
+        }
+        stack = ms.ModelStack(catalog=self._build_full_catalog(), config=config, env={})
+        resolved = stack._resolve_explicit("custom-slot:some-model")
+        self.assertEqual(resolved.tier, "high")
+
     def test_unified_cursor_mid_keeps_health_and_provider_priority(self) -> None:
         model_id = "grok-4.7@500k"
         snap = self._build_full_catalog(
