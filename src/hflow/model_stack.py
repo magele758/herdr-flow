@@ -4026,6 +4026,21 @@ class ModelStack:
                 merged.pop(disabled, None)
         return merged
 
+    def effective_slot_tier(self, slot: str, *, default: str = "") -> str:
+        """Return the slot's configured intent tier or its slot rule's tier."""
+        canon = canonical_slot(slot)
+        rule = self.rules(include_disabled=True).get(canon)
+        base_tier = (rule.tier if rule is not None else "") or default or "mid"
+        raw_tiers = self._ms_config().get("tiers")
+        if isinstance(raw_tiers, Mapping):
+            for tier_name in ("high", "mid", "low"):
+                members = raw_tiers.get(tier_name)
+                if isinstance(members, (list, tuple)) and any(
+                    canon == canonical_slot(str(item)) for item in members if str(item).strip()
+                ):
+                    return tier_name
+        return base_tier
+
     def tiers(self) -> dict[str, tuple[str, ...]]:
         disabled = self.disabled_slots()
         merged = {
@@ -4184,7 +4199,11 @@ class ModelStack:
         cli = _normalize_cli_name(prefix)
         executor = self.runner_executor(raw_spec)
         cli, meta, rule = executor if executor is not None else (cli, {}, None)
-        tier = rule.tier if rule is not None else "mid"
+        tier = (
+            self.effective_slot_tier(prefix, default=rule.tier)
+            if rule is not None
+            else self.effective_slot_tier(raw_spec)
+        )
         rule_fam = (rule.family or "").strip().lower() if rule is not None else ""
         if rule_fam == "any":
             default_fam = "unknown"
@@ -4309,6 +4328,7 @@ class ModelStack:
         if canon not in all_rules:
             raise KeyError(f"Unknown model slot: {slot!r}")
         rule = all_rules[canon]
+        tier = self.effective_slot_tier(canon, default=rule.tier)
         if rule.cli == "grok":
             include_patterns = rule.include_patterns
             if rule.policy == "track_latest":
@@ -4376,7 +4396,7 @@ class ModelStack:
             return ResolvedSlot(
                 slot=canon,
                 cli=rule.cli,
-                tier=rule.tier,
+                tier=tier,
                 model_id="",
                 effective_model="",
                 model_family=rule_concrete_family,
@@ -4393,7 +4413,7 @@ class ModelStack:
                 return ResolvedSlot(
                     slot=canon,
                     cli=rule.cli,
-                    tier=rule.tier,
+                    tier=tier,
                     model_id="",
                     effective_model="",
                     model_family=rule_concrete_family,
@@ -4407,7 +4427,7 @@ class ModelStack:
             return self._resolve_flagless_native(
                 slot_label=canon,
                 cli=rule.cli,
-                tier=rule.tier,
+                tier=tier,
                 rule=rule,
                 exec_meta=exec_meta,
                 cat=cat,
@@ -4419,7 +4439,7 @@ class ModelStack:
             return ResolvedSlot(
                 slot=canon,
                 cli=rule.cli,
-                tier=rule.tier,
+                tier=tier,
                 model_id="",
                 effective_model="",
                 model_family=rule_concrete_family,
@@ -4459,7 +4479,7 @@ class ModelStack:
                                 return ResolvedSlot(
                                     slot=canon,
                                     cli=rule.cli,
-                                    tier=rule.tier,
+                                    tier=tier,
                                     model_id=mid,
                                     effective_model=mid,
                                     model_family=fam if fam not in ("", "unknown", "any") else rule_concrete_family,
@@ -4482,7 +4502,7 @@ class ModelStack:
                 return ResolvedSlot(
                     slot=canon,
                     cli=rule.cli,
-                    tier=rule.tier,
+                    tier=tier,
                     model_id=agy_env,
                     effective_model=agy_env,
                     model_family=fam if fam not in ("", "unknown", "any") else rule_concrete_family,
@@ -4549,7 +4569,7 @@ class ModelStack:
                         return ResolvedSlot(
                             slot=canon,
                             cli=rule.cli,
-                            tier=rule.tier,
+                            tier=tier,
                             model_id=canonical_pin,
                             effective_model=canonical_pin,
                             model_family=fam,
@@ -4564,7 +4584,7 @@ class ModelStack:
                         return ResolvedSlot(
                             slot=canon,
                             cli=rule.cli,
-                            tier=rule.tier,
+                            tier=tier,
                             model_id=pin_id,
                             effective_model=pin_id,
                             model_family=fam,
@@ -4608,7 +4628,7 @@ class ModelStack:
                         return ResolvedSlot(
                             slot=canon,
                             cli=rule.cli,
-                            tier=rule.tier,
+                            tier=tier,
                             model_id=mid,
                             effective_model=mid,
                             model_family=fam if fam not in ("", "unknown", "any") else rule_concrete_family,
@@ -4659,7 +4679,7 @@ class ModelStack:
                 return ResolvedSlot(
                     slot=canon,
                     cli=rule.cli,
-                    tier=rule.tier,
+                    tier=tier,
                     model_id="",
                     effective_model="",
                     model_family=rule_concrete_family,
@@ -4692,7 +4712,7 @@ class ModelStack:
             return ResolvedSlot(
                 slot=canon,
                 cli=rule.cli,
-                tier=rule.tier,
+                tier=tier,
                 model_id="",
                 effective_model=native_default,
                 model_family=fam,
@@ -4786,7 +4806,7 @@ class ModelStack:
             return ResolvedSlot(
                 slot=canon,
                 cli=rule.cli,
-                tier=rule.tier,
+                tier=tier,
                 model_id=best.model_id,
                 effective_model=best.model_id,
                 model_family=fam,
@@ -4919,7 +4939,7 @@ class ModelStack:
                 return ResolvedSlot(
                     slot=canon,
                     cli=rule.cli,
-                    tier=rule.tier,
+                    tier=tier,
                     model_id=best.model_id,
                     effective_model=best.model_id,
                     model_family=fam,
@@ -4957,7 +4977,7 @@ class ModelStack:
         return ResolvedSlot(
             slot=canon,
             cli=rule.cli,
-            tier=rule.tier,
+            tier=tier,
             model_id=fb,
             effective_model=fb,
             model_family=fam,
