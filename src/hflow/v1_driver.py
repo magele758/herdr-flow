@@ -224,6 +224,23 @@ def resolve_cursor_model(runner: str, *, unified: bool | None = None) -> str:
     models = effective_cursor_tier_models(unified)
     return models[runner] if runner in models else models.get("cursor-mid", "")
 
+
+_CURSOR_STATUS_RUNNERS = ("cursor-mid", "cursor-low")
+
+
+def _runner_status_tier(name: str, tier: str, cursor_models: dict[str, str]) -> str:
+    """Show the resolved Cursor tier model in status text instead of a hardcoded label."""
+    if name not in _CURSOR_STATUS_RUNNERS:
+        return tier
+    model = str(cursor_models.get(name) or "").strip()
+    if not model:
+        return tier
+    head, sep, _tail = tier.partition("(")
+    if sep:
+        return f"{head.rstrip()} ({model})"
+    return f"{tier} ({model})"
+
+
 # Equivalent Grok 4.7 xhigh medium-tier resource pool: balanced 1:1 across grok-cli and cursor-agent
 MID_GROK_POOL: tuple[str, ...] = ("cursor-mid", "grok")
 MID_BALANCED_ALIASES: frozenset[str] = frozenset(
@@ -907,15 +924,30 @@ def available_mid_pool(available_pool: tuple[str, ...] | None = None) -> list[st
     ]
 
 
+def _v1_skip_default_ledger() -> bool:
+    """Skip the real ledger when a unit test mocked worker entrypoints and did not pin a DB.
+
+    ``hc_get`` and ``wait_single_worker`` live in this module. A replacement whose
+    ``__module__`` differs is a mock. Tests that set ``HFLOW_LEDGER_DB`` or ``HFLOW_HOME``
+    still open that explicit database.
+    """
+    from hflow.contracts import ENV_HFLOW_HOME, ENV_HFLOW_LEDGER_DB
+
+    if os.environ.get(ENV_HFLOW_LEDGER_DB) or os.environ.get(ENV_HFLOW_HOME):
+        return False
+    return (
+        getattr(hc_get, "__module__", "") != __name__
+        or getattr(wait_single_worker, "__module__", "") != __name__
+    )
+
+
 def _v1_existing_ledger():
-    """Open default Ledger (initializing on fresh v1 runs), skipping unisolated mock hc_get tests."""
+    """Open default Ledger (initializing on fresh v1 runs), skipping unisolated mock tests."""
     try:
-        from hflow.contracts import ENV_HFLOW_HOME, ENV_HFLOW_LEDGER_DB, default_ledger_path
+        from hflow.contracts import default_ledger_path
         from hflow.ledger import Ledger
 
-        if getattr(hc_get, "__module__", "") != __name__ and not (
-            os.environ.get(ENV_HFLOW_LEDGER_DB) or os.environ.get(ENV_HFLOW_HOME)
-        ):
+        if _v1_skip_default_ledger():
             return None
         db_path = default_ledger_path()
         db_path.parent.mkdir(parents=True, exist_ok=True)
@@ -1919,12 +1951,10 @@ def _open_ledger_for_backoff(ledger_db: str | Path | None = None):
             return None
         return None
     try:
-        from hflow.contracts import ENV_HFLOW_HOME, ENV_HFLOW_LEDGER_DB, default_ledger_path
+        from hflow.contracts import default_ledger_path
         from hflow.ledger import Ledger
 
-        if getattr(hc_get, "__module__", "") != __name__ and not (
-            os.environ.get(ENV_HFLOW_LEDGER_DB) or os.environ.get(ENV_HFLOW_HOME)
-        ):
+        if _v1_skip_default_ledger():
             return None
         db_path = default_ledger_path()
         if not db_path.is_file():
@@ -4377,14 +4407,20 @@ def cmd_status(args) -> int:
         except json.JSONDecodeError:
             pass
 
+    cursor_models = effective_cursor_tier_models()
     print("Runners:")
     for name, meta in RUNNERS.items():
         if name == "mock":
             continue
         p = shutil.which(meta["bin"])
         mark = "OK" if p else "MISS"
-        print(f"  [{mark}] {name:<12} ({meta['tier']}) -> {p or '未安装'}")
-    print("  [TIP] 中坚均衡池: mid / grok-auto (自动 1:1 均衡分配 grok [grok-4.7-build-fast@500k] 与 cursor-mid [grok-4.7-xhigh / @500k])")
+        tier_label = _runner_status_tier(name, str(meta.get("tier") or ""), cursor_models)
+        print(f"  [{mark}] {name:<12} ({tier_label}) -> {p or '未安装'}")
+    mid_model = str(cursor_models.get("cursor-mid") or "").strip() or "grok-4.7-xhigh"
+    print(
+        "  [TIP] 中坚均衡池: mid / grok-auto "
+        f"(自动 1:1 均衡分配 grok [grok-4.7-build-fast@500k] 与 cursor-mid [{mid_model}])"
+    )
     mid_hist = load_mid_pool_history()
     if mid_hist:
         g_cnt = mid_hist.count("grok")

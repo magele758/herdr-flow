@@ -12,7 +12,7 @@ import tempfile
 import threading
 import time
 import unittest
-from contextlib import closing, redirect_stderr
+from contextlib import closing, redirect_stderr, redirect_stdout
 from dataclasses import replace
 from io import StringIO
 from pathlib import Path
@@ -395,13 +395,13 @@ class V1DriverWaitTests(unittest.TestCase):
         self.assertEqual(v1_driver.MID_GROK_POOL, ("cursor-mid", "grok"))
         self.assertEqual(v1_driver.CURSOR_TIER_MODELS["cursor-mid"], "grok-4.7-xhigh")
         self.assertEqual(v1_driver.CURSOR_UNIFIED_TIER_MODELS["cursor-mid"], "grok-4.7@500k")
-        with tempfile.TemporaryDirectory() as td, patch.dict("os.environ", {"HFLOW_HOME": td}):
+        with tempfile.TemporaryDirectory() as td, patch.dict("os.environ", {"HFLOW_HOME": td, "HFLOW_LEDGER_DB": ""}):
             with patch.object(v1_driver, "effective_cursor_tier_models", wraps=v1_driver.effective_cursor_tier_models):
                 self.assertEqual(v1_driver.resolve_cursor_model("cursor-mid", unified=False), "grok-4.7-xhigh")
                 self.assertEqual(v1_driver.resolve_cursor_model("cursor-mid", unified=True), "grok-4.7@500k")
 
     def test_normalize_runner_supports_omp_glm_codex_and_grok_explicit_models(self) -> None:
-        with tempfile.TemporaryDirectory() as td, patch.dict("os.environ", {"HFLOW_HOME": td}):
+        with tempfile.TemporaryDirectory() as td, patch.dict("os.environ", {"HFLOW_HOME": td, "HFLOW_LEDGER_DB": ""}):
             self.assertEqual(v1_driver.normalize_runner("omp-glm"), "omp:zai-org/GLM-5.3")
             self.assertEqual(v1_driver.normalize_runner("codex:gpt-5.4"), "codex:gpt-5.4")
             self.assertEqual(v1_driver.normalize_runner("grok:grok-4.7@500k"), "grok:grok-4.7@500k")
@@ -412,14 +412,14 @@ class V1DriverWaitTests(unittest.TestCase):
             self.assertEqual(v1_driver.runner_bin("grok:grok-4.7@500k"), "grok")
 
     def test_interactive_agy_prompt_is_attached_to_i_flag(self) -> None:
-        with tempfile.TemporaryDirectory() as td, patch.dict("os.environ", {"HFLOW_HOME": td}):
+        with tempfile.TemporaryDirectory() as td, patch.dict("os.environ", {"HFLOW_HOME": td, "HFLOW_LEDGER_DB": ""}):
             cmd = v1_driver._interactive_runner_command("agy", "--leading-dash-task", Path(td), td)
             self.assertEqual(cmd[-1], "-i=--leading-dash-task")
             self.assertNotIn("-i", cmd)
             self.assertNotIn("--leading-dash-task", cmd)
 
     def test_interactive_grok_command_is_locked_to_model_and_effort(self) -> None:
-        with tempfile.TemporaryDirectory() as td, patch.dict("os.environ", {"HFLOW_HOME": td}):
+        with tempfile.TemporaryDirectory() as td, patch.dict("os.environ", {"HFLOW_HOME": td, "HFLOW_LEDGER_DB": ""}):
             for runner in ("grok", "grok:grok-4.7@500k"):
                 with self.subTest(runner=runner):
                     cmd = v1_driver._interactive_runner_command(runner, "go", Path(td), td)
@@ -435,7 +435,7 @@ class V1DriverWaitTests(unittest.TestCase):
         )
         for policy in policies:
             with self.subTest(policy=sorted(policy)), tempfile.TemporaryDirectory() as td, patch.dict(
-                os.environ, {"HFLOW_HOME": td},
+                os.environ, {"HFLOW_HOME": td, "HFLOW_LEDGER_DB": ""},
             ):
                 config = {"model_stack": {"slots": {"omp": policy}}}
                 (Path(td) / "config.json").write_text(json.dumps(config), encoding="utf-8")
@@ -461,7 +461,7 @@ class V1DriverWaitTests(unittest.TestCase):
                     run_cmd.assert_not_called()
 
     def test_default_omp_command_still_builds_without_provider_policy(self) -> None:
-        with tempfile.TemporaryDirectory() as td, patch.dict(os.environ, {"HFLOW_HOME": td}):
+        with tempfile.TemporaryDirectory() as td, patch.dict(os.environ, {"HFLOW_HOME": td, "HFLOW_LEDGER_DB": ""}):
             cmd = v1_driver._interactive_runner_command("omp", "go", Path(td), td)
             self.assertEqual(cmd[0], "omp")
             self.assertIn("--auto-approve", cmd)
@@ -505,7 +505,7 @@ class V1DriverWaitTests(unittest.TestCase):
                     run_cmd.assert_not_called()
 
     def test_custom_omp_slot_requires_model_flag(self) -> None:
-        with tempfile.TemporaryDirectory() as td, patch.dict(os.environ, {"HFLOW_HOME": td}):
+        with tempfile.TemporaryDirectory() as td, patch.dict(os.environ, {"HFLOW_HOME": td, "HFLOW_LEDGER_DB": ""}):
             config = {
                 "executors": {"omp": {"model_flag": ""}},
                 "model_stack": {"slots": {"omp-custom": {
@@ -524,7 +524,7 @@ class V1DriverWaitTests(unittest.TestCase):
         )
         self.addCleanup(v1_driver.cursor_agent_is_unified.cache_clear)
         self.addCleanup(v1_driver.cursor_agent_supports_reasoning_effort.cache_clear)
-        with tempfile.TemporaryDirectory() as td, patch.dict("os.environ", {"HFLOW_HOME": td}):
+        with tempfile.TemporaryDirectory() as td, patch.dict("os.environ", {"HFLOW_HOME": td, "HFLOW_LEDGER_DB": ""}):
             config = Path(td) / "config.json"
             config.write_text('{"executors": {"cursor-agent": {"bin": "cursor-wrapper"}}}', encoding="utf-8")
             for help_option, supported in cases:
@@ -946,7 +946,7 @@ class V1DriverWaitTests(unittest.TestCase):
 
         with (
             tempfile.TemporaryDirectory() as iso_home,
-            patch.dict(os.environ, {"HFLOW_HOME": iso_home}, clear=False),
+            patch.dict(os.environ, {"HFLOW_HOME": iso_home, "HFLOW_LEDGER_DB": ""}, clear=False),
             patch.object(v1_driver, "runner_bin", side_effect=fake_bin),
             patch.object(v1_driver.shutil, "which", side_effect=fake_which),
         ):
@@ -1018,7 +1018,7 @@ class V1DriverWaitTests(unittest.TestCase):
     def test_wait_batch_persists_failover_cap_and_redacts_handoff_prompt(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)
-            with patch.dict(os.environ, {"HOME": str(root)}):
+            with patch.dict(os.environ, self._isolated_home_env(root)):
                 repo, _branch, _worktree = self._write_quota_batch(root)
 
                 def fake_wait(w, *args, **kwargs):
@@ -1113,7 +1113,7 @@ class V1DriverWaitTests(unittest.TestCase):
 
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)
-            with patch.dict(os.environ, {"HOME": str(root)}):
+            with patch.dict(os.environ, self._isolated_home_env(root)):
                 repo, _branch, _worktree = self._write_quota_batch(root)
                 with (
                     patch.object(fcntl, "flock", side_effect=OSError("lock unavailable")),
@@ -1127,6 +1127,67 @@ class V1DriverWaitTests(unittest.TestCase):
                 ):
                     rc = v1_driver.wait_batch(str(repo), "q1", timeout=30, heartbeat_sec=0, max_failovers=1)
                 self.assertEqual(rc, 1)
+
+    def test_flock_lock_failure_does_not_write_outer_sentinel_ledger(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            outer = Path(td) / "sentinel-home"
+            outer.mkdir()
+            sentinel = outer / "ledger.db"
+            Ledger(db_path=sentinel)
+            before = self._telemetry_rows(sentinel)
+            with patch.dict(
+                os.environ,
+                {"HFLOW_HOME": str(outer), "HFLOW_LEDGER_DB": str(sentinel)},
+                clear=False,
+            ):
+                self.test_v1_batch_state_lock_fails_closed_on_flock_error()
+            self.assertEqual(before, [])
+            self.assertEqual(self._telemetry_rows(sentinel), [])
+
+    def test_mocked_wait_skips_ledger_unless_env_pins_it(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            pinned = Path(td) / "pinned-home"
+            with patch.dict(os.environ, {}, clear=False):
+                os.environ.pop("HFLOW_HOME", None)
+                os.environ.pop("HFLOW_LEDGER_DB", None)
+                with patch.object(v1_driver, "wait_single_worker", return_value=("READY", {})):
+                    self.assertIsNone(v1_driver._v1_existing_ledger())
+            with (
+                patch.dict(os.environ, {"HFLOW_HOME": str(pinned), "HFLOW_LEDGER_DB": ""}, clear=False),
+                patch.object(v1_driver, "wait_single_worker", return_value=("READY", {})),
+            ):
+                ledger = v1_driver._v1_existing_ledger()
+            self.assertIsNotNone(ledger)
+            self.assertEqual(Path(ledger.db_path).resolve(), (pinned / "ledger.db").resolve())
+
+    def test_cmd_status_prints_resolved_cursor_tier_models(self) -> None:
+        buf = StringIO()
+        models = {
+            "cursor-high": "claude-opus-5-5-high",
+            "cursor-mid": "grok-4.7@500k",
+            "cursor-sonnet": "claude-sonnet-5-5-high",
+            "cursor-low": "grok-4.7-medium",
+            "cursor-glm": "glm-5.2-high",
+        }
+        failed = subprocess.CompletedProcess([], 1, "", "")
+        with (
+            patch.dict(os.environ, {"HC_TERMINAL_ID": ""}, clear=False),
+            patch.object(v1_driver, "effective_cursor_tier_models", return_value=models),
+            patch.object(v1_driver, "herdr_app_ls", return_value=None),
+            patch.object(v1_driver, "run_cmd", return_value=failed),
+            patch.object(v1_driver.shutil, "which", return_value=None),
+            redirect_stdout(buf),
+        ):
+            rc = v1_driver.cmd_status(type("Args", (), {"batch": None})())
+        self.assertEqual(rc, 0)
+        text = buf.getvalue()
+        self.assertIn("cursor-mid", text)
+        self.assertIn("grok-4.7@500k", text)
+        self.assertIn("cursor-low", text)
+        self.assertIn("grok-4.7-medium)", text)
+        self.assertNotIn("grok-4.7-medium-fast", text)
+        self.assertNotIn("grok-4.7-xhigh / @500k", text)
+        self.assertEqual(v1_driver.CURSOR_TIER_MODELS["cursor-low"], "grok-4.7-medium-fast")
 
     def test_v1_expired_blocked_backoff_becomes_eligible_again(self) -> None:
         from hflow.contracts import RunnerHealth
@@ -1154,7 +1215,7 @@ class V1DriverWaitTests(unittest.TestCase):
     def test_v1_overlapping_wait_batch_calls_enforce_single_failover_cap(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)
-            with patch.dict(os.environ, {"HOME": str(root)}):
+            with patch.dict(os.environ, self._isolated_home_env(root)):
                 repo, _branch, _worktree = self._write_quota_batch(root)
                 barrier = threading.Barrier(2)
                 launches: list[str] = []
@@ -1192,6 +1253,20 @@ class V1DriverWaitTests(unittest.TestCase):
                 self.assertEqual(launches, ["grok"])
                 _, state = v1_driver.load_state(str(repo), "q1")
                 self.assertEqual(state["workers"][0]["failover_count"], 1)
+
+    def _isolated_home_env(self, root: Path | str, *, hflow_home: Path | str | None = None) -> dict[str, str]:
+        """Pin HOME and HFLOW_HOME under the temp root and clear any outer ledger path."""
+        root_text = str(root)
+        home = str(hflow_home) if hflow_home is not None else str(Path(root_text) / ".herdr" / "hflow")
+        return {"HOME": root_text, "HFLOW_HOME": home, "HFLOW_LEDGER_DB": ""}
+
+    def _telemetry_rows(self, db_path: Path) -> list[tuple]:
+        if not db_path.is_file():
+            return []
+        with closing(sqlite3.connect(db_path)) as db:
+            return db.execute(
+                "SELECT runner_id, failure_domain, scope_id FROM runner_telemetry ORDER BY id",
+            ).fetchall()
 
     def _write_quota_batch(self, root: Path, *, runner: str = "cursor-mid") -> tuple[Path, str, str]:
         repo = root / "repo"
@@ -1240,7 +1315,7 @@ class V1DriverWaitTests(unittest.TestCase):
         model = "gateway-a/gpt-fixture"
         for outcome in ("READY", "ERROR", "QUOTA_EXHAUSTED"):
             with self.subTest(outcome=outcome), tempfile.TemporaryDirectory() as td, patch.dict(
-                os.environ, {"HOME": td, "HFLOW_HOME": td},
+                os.environ, self._isolated_home_env(td, hflow_home=td),
             ):
                 root = Path(td)
                 (root / "config.json").write_text(json.dumps({
@@ -1294,7 +1369,7 @@ class V1DriverWaitTests(unittest.TestCase):
     def test_wait_batch_replaces_quota_exhausted_worker(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)
-            env = patch.dict(os.environ, {"HOME": str(root)}, clear=False)
+            env = patch.dict(os.environ, self._isolated_home_env(root), clear=False)
             env.start()
             self.addCleanup(env.stop)
             repo, branch, worktree = self._write_quota_batch(root)
@@ -1374,7 +1449,7 @@ class V1DriverWaitTests(unittest.TestCase):
     def test_wait_batch_stops_at_max_failovers_and_opt_out(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)
-            with patch.dict(os.environ, {"HOME": str(root)}):
+            with patch.dict(os.environ, self._isolated_home_env(root)):
                 repo, branch, worktree = self._write_quota_batch(root)
                 seen: list[str] = []
 
@@ -1556,7 +1631,9 @@ class V1DriverWaitTests(unittest.TestCase):
         from hflow.ledger import Ledger
         from hflow.resources import ResourceManager
 
-        with tempfile.TemporaryDirectory() as td:
+        with tempfile.TemporaryDirectory() as td, patch.dict(
+            os.environ, {"HFLOW_PROFILE": "balanced"}, clear=False,
+        ):
             ledger = Ledger(db_path=Path(td) / "ledger.db")
             rm = ResourceManager(ledger)
             spec_med = ExecutionSpec(
@@ -1623,7 +1700,7 @@ class ManifestDriverWiringTests(unittest.TestCase):
             self.assertEqual(v1_driver.CLI_FLAG_PROBES[cli], expected)
 
     def test_pins_reach_interactive_commands_for_default_slots(self) -> None:
-        with tempfile.TemporaryDirectory() as td, patch.dict(os.environ, {"HFLOW_HOME": td}, clear=False):
+        with tempfile.TemporaryDirectory() as td, patch.dict(os.environ, {"HFLOW_HOME": td, "HFLOW_LEDGER_DB": ""}, clear=False):
             Path(td, "config.json").write_text(json.dumps({
                 "model_stack": {"pins": {"codex": "gpt-pin-model", "cursor-mid": "grok-4.7-pin"}},
             }), encoding="utf-8")
@@ -1634,7 +1711,7 @@ class ManifestDriverWiringTests(unittest.TestCase):
             self.assertEqual(cursor[cursor.index("--model") + 1], "grok-4.7-pin")
 
     def test_grok_interactive_strips_runtime_rejected_add_dir_and_emits_effort_once(self) -> None:
-        with tempfile.TemporaryDirectory() as td, patch.dict(os.environ, {"HFLOW_HOME": td}, clear=False):
+        with tempfile.TemporaryDirectory() as td, patch.dict(os.environ, {"HFLOW_HOME": td, "HFLOW_LEDGER_DB": ""}, clear=False):
             Path(td, "config.json").write_text(json.dumps({
                 "executors": {"grok": {"supports_add_dir": True}},
             }), encoding="utf-8")
@@ -1645,7 +1722,7 @@ class ManifestDriverWiringTests(unittest.TestCase):
             self.assertEqual(cmd[cmd.index("--model") + 1], "grok-4.7@500k")
 
     def test_agy_effort_suffix_is_not_passed_again(self) -> None:
-        with tempfile.TemporaryDirectory() as td, patch.dict(os.environ, {"HFLOW_HOME": td}, clear=False):
+        with tempfile.TemporaryDirectory() as td, patch.dict(os.environ, {"HFLOW_HOME": td, "HFLOW_LEDGER_DB": ""}, clear=False):
             Path(td, "config.json").write_text(json.dumps({
                 "executors": {"agy": {"custom_models": [
                     {"model_id": "gemini-plain", "effort": "high"},
@@ -1666,7 +1743,7 @@ class ManifestDriverWiringTests(unittest.TestCase):
         self.assertIn("cross-model", message)
         self.assertIn("cross-channel", message)
         self.assertNotIn("4.7@500k", message)
-        with tempfile.TemporaryDirectory() as td, patch.dict(os.environ, {"HFLOW_HOME": td}, clear=False):
+        with tempfile.TemporaryDirectory() as td, patch.dict(os.environ, {"HFLOW_HOME": td, "HFLOW_LEDGER_DB": ""}, clear=False):
             with self.assertRaises(ValueError) as raised:
                 v1_driver._interactive_runner_command("grok:kimi-k3-1", "go", Path(td), td)
         self.assertNotIn("4.7@500k", str(raised.exception))
@@ -1676,7 +1753,12 @@ class ManifestDriverWiringTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as td:
             hflow_home = Path(td) / "fresh-hflow-home"
             self.assertFalse((hflow_home / "ledger.db").exists())
-            with patch.dict(os.environ, {"HFLOW_HOME": str(hflow_home), "CODEX_HOME": str(hflow_home / "codex-home")}, clear=False):
+            with patch.dict(os.environ, {
+                    "HFLOW_HOME": str(hflow_home),
+                    "HFLOW_LEDGER_DB": "",
+                    "HFLOW_ATTEMPT_ID": "",
+                    "CODEX_HOME": str(hflow_home / "codex-home"),
+                }, clear=False):
                 v1_driver._record_v1_telemetry(
                     "codex", ok=True, outcome="done", duration_secs=1.5, scope_id="batch-fresh",
                 )
@@ -1702,7 +1784,7 @@ class ManifestDriverWiringTests(unittest.TestCase):
                 "assert not mod.__package__\n"
                 "mod._record_v1_telemetry('codex', ok=True, outcome='done', duration_secs=1.0, scope_id='b1')\n"
             )
-            env = {**os.environ, "HFLOW_HOME": str(hflow_home), "PYTHONDONTWRITEBYTECODE": "1"}
+            env = {**os.environ, "HFLOW_HOME": str(hflow_home), "HFLOW_LEDGER_DB": "", "PYTHONDONTWRITEBYTECODE": "1"}
             proc = subprocess.run(
                 [sys.executable, "-c", code],
                 env=env, stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=15, check=False,
@@ -1721,7 +1803,7 @@ class ManifestDriverWiringTests(unittest.TestCase):
             (hflow_home / "config.json").write_text(json.dumps({
                 "model_stack": {"pins": {"cursor-mid": "grok-audit@500k"}},
             }), encoding="utf-8")
-            env = {**os.environ, "HFLOW_HOME": str(hflow_home), "PYTHONDONTWRITEBYTECODE": "1"}
+            env = {**os.environ, "HFLOW_HOME": str(hflow_home), "HFLOW_LEDGER_DB": "", "PYTHONDONTWRITEBYTECODE": "1"}
             code = (
                 "import importlib.util\n"
                 f"spec = importlib.util.spec_from_file_location('v1_script', {str(Path(v1_driver.__file__).resolve())!r})\n"
@@ -1768,7 +1850,12 @@ class ManifestDriverWiringTests(unittest.TestCase):
                     }
                 }
             }), encoding="utf-8")
-            with patch.dict(os.environ, {"HFLOW_HOME": str(hflow_home), "CODEX_HOME": str(hflow_home / "codex-home")}, clear=False):
+            with patch.dict(os.environ, {
+                    "HFLOW_HOME": str(hflow_home),
+                    "HFLOW_LEDGER_DB": "",
+                    "HFLOW_ATTEMPT_ID": "",
+                    "CODEX_HOME": str(hflow_home / "codex-home"),
+                }, clear=False):
                 model_stack.save_catalog(catalog)
                 launch_telem: dict[str, str] = {}
                 with patch("hflow.model_stack.random.random", side_effect=[0.1, 0.9]):
@@ -1894,7 +1981,12 @@ class ManifestDriverWiringTests(unittest.TestCase):
                     }
                 }
             }), encoding="utf-8")
-            with patch.dict(os.environ, {"HFLOW_HOME": str(hflow_home), "CODEX_HOME": str(hflow_home / "codex-home")}, clear=False):
+            with patch.dict(os.environ, {
+                    "HFLOW_HOME": str(hflow_home),
+                    "HFLOW_LEDGER_DB": "",
+                    "HFLOW_ATTEMPT_ID": "",
+                    "CODEX_HOME": str(hflow_home / "codex-home"),
+                }, clear=False):
                 model_stack.save_catalog(catalog)
                 omp_telem: dict[str, str] = {}
                 with patch("hflow.model_stack.random.random", return_value=0.1):
