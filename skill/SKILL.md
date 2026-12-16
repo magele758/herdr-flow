@@ -193,6 +193,7 @@ Turbo 相对均衡档只做增量，不改既有拆片口径（`decompose` 仍�
 - 本机并发上限放开到 **64**（`1–64`），Turbo 默认本机并发 **32**（`turbo.local_max_concurrent`，可在 1–64 内配置）。均衡档默认 **16** 的口径保持不变。
 - 并行健康探针、并行 worktree 建树水合（`parallel_worktree_prep`，默认开）、并行赛马的验证与审计，以及并行 QA（`parallel_qa`，默认开：verify 与 audit 一起跑）。
 - worktree 模式下，符合条件的失败分片默认 **2** 路异构竞速修补（`speculative_repair` 默认开，`speculative_repair_runners` 默认 2，可配 2–4）。实际路数受并发槽位和符合条件的模型族数量限制。赛马默认候选数为 **5**（可配 `2–64`）。
+- **Quality-First Gates**：配额桶铺开时保持档位顺序（`high → mid → low → other`），低档不会插到高/中档前面。赛马与投机修补默认排除 `low` 档，以及可靠度 `< 0.65`（`n >= 3`）的 Runner；显式 runners 可覆盖，候选不足时优雅回退。默认修补模式 `quality_gated`：异构严格审计，仅当通过、0 缺陷且分数 `>= 0.85` 时提前胜出并取消兄弟，否则留到全部结束后选最高分；同时发出 `speculative.audited` 与 `speculative.rejected`。`best_of_all` 等全部修补候选结束再合入最高分。赛马与修补最低质量分为 `0.70`（`min_race_quality_score`）。分片 `required_checks` 为空时回退到 `verify_command`。失败 Runner 属于低档或不可靠时换成更强模型。`hflow config set-profile` 另接受 `--speculative-repair-mode`、`--speculative-repair-min-score`、`--min-race-quality-score`、`--min-quality-reliability`。
 - Worker 内部原生多 Agent 升级为 **4–8** 路全开，含 `simple` 任务与全深度审计，不再只覆盖非 `simple`。`HFLOW_INTERNAL_MULTI_AGENT=0` 仍可关闭注入。严禁递归派发 Herdr Flow。
 
 硬边界（配置无法关掉）：
