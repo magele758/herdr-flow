@@ -684,5 +684,44 @@ class ConfigUiTests(unittest.TestCase):
                 self.assertEqual(self.config_path.read_bytes(), before)
 
 
+    def test_set_tiers_syncs_existing_slot_tier_and_snapshot(self):
+        self.config_path.write_text(json.dumps({
+            "model_stack": {"tiers": {"high": ["cursor-mid", "codex"]}},
+        }), encoding="utf-8")
+        state = config_ui.get_config_state(**self.options)
+        self.assertEqual(self.indexed(state, "slots", "slot")["cursor-mid"]["tier"], "high")
+        self.assertNotIn("slots", json.loads(self.config_path.read_text(encoding="utf-8"))["model_stack"])
+
+        self.config_path.write_text(json.dumps({
+            "model_stack": {
+                "slots": {
+                    "cursor-mid": {"tier": "mid", "fallback_model": "keep-me"},
+                    "cursor": {"tier": "low", "cli": "cursor-agent"},
+                    "grok": {"tier": "low"},
+                    "notes": "skip",
+                },
+            },
+        }), encoding="utf-8")
+        state = self.mutate("set_tiers", tiers={
+            "high": ["cursor-mid", "codex"],
+            "mid": ["cursor-mid", "grok"],
+            "low": ["cursor-mid", "omp"],
+        })
+        stored = json.loads(self.config_path.read_text(encoding="utf-8"))
+        slots = stored["model_stack"]["slots"]
+        self.assertEqual(slots["cursor-mid"]["tier"], "high")
+        self.assertEqual(slots["cursor-mid"]["fallback_model"], "keep-me")
+        self.assertEqual(slots["cursor"]["tier"], "high")
+        self.assertEqual(slots["cursor"]["cli"], "cursor-agent")
+        self.assertEqual(slots["grok"]["tier"], "mid")
+        self.assertEqual(slots["notes"], "skip")
+        self.assertNotIn("codex", slots)
+        self.assertNotIn("omp", slots)
+        viewed = self.indexed(state, "slots", "slot")
+        self.assertEqual(viewed["cursor-mid"]["tier"], "high")
+        self.assertEqual(viewed["grok"]["tier"], "mid")
+        self.assertIn("cursor-mid", state["tiers"]["high"])
+
+
 if __name__ == "__main__":
     unittest.main()

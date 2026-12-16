@@ -309,7 +309,9 @@ def _state(cfg_file: Path, cfg: dict[str, Any], rules_home: Path | None, *, refr
             "allow_providers": allow_providers,
             "deny_providers": deny_providers,
         }
-        slots.append({**rule.to_dict(), "slot": name, "builtin": name in model_stack.DEFAULT_SLOT_RULES,
+        slots.append({**rule.to_dict(), "slot": name,
+                      "tier": stack.effective_slot_tier(name, default=rule.tier),
+                      "builtin": name in model_stack.DEFAULT_SLOT_RULES,
                       "customized": bool(name in customized_slots or pin),
                       "mode": "pin" if pin else "native" if rule.prefer_native else "adaptive",
                       "policy": policy, "lineage": lineage, "previous_stable": previous_stable,
@@ -602,9 +604,38 @@ def _stale_literal_lock(patterns: Any, *anchors: str) -> bool:
     return bool(locked) and all(item.lower() in locked for item in items)
 
 
+def _highest_tier_by_slot(tiers: Mapping[str, Any]) -> dict[str, str]:
+    """Map each canonical slot to its highest pool among high > mid > low."""
+    found: dict[str, str] = {}
+    for tier_name in ("low", "mid", "high"):
+        for item in tiers.get(tier_name) or ():
+            canon = model_stack.canonical_slot(str(item))
+            if canon:
+                found[canon] = tier_name
+    return found
+
+
+def _sync_existing_slot_tiers(cfg: dict[str, Any], ms: Mapping[str, Any]) -> None:
+    """Write the effective high/mid/low tier onto slot dicts that already exist.
+
+    ``ModelStack.tiers()`` is the source of truth (defaults merged with overrides).
+    Missing slot entries stay absent so ``set_tiers`` does not invent config keys.
+    """
+    raw_slots = ms.get("slots")
+    if not isinstance(raw_slots, dict):
+        return
+    effective = _highest_tier_by_slot(model_stack.ModelStack(config=cfg).tiers())
+    for key, entry in raw_slots.items():
+        if not isinstance(entry, dict):
+            continue
+        tier = effective.get(model_stack.canonical_slot(str(key)))
+        if tier:
+            entry["tier"] = tier
+
+
 def _edit_slots(action: str, payload: Mapping[str, Any], cfg: dict[str, Any]) -> None:
     stack = model_stack.ModelStack(config=cfg)
-    rules, tiers = stack.rules(), stack.tiers()
+    rules = stack.rules()
     ms = _section(cfg, "model_stack")
     if action == "set_tiers":
         _check_fields(payload, {"tiers"})
@@ -614,10 +645,11 @@ def _edit_slots(action: str, payload: Mapping[str, Any], cfg: dict[str, Any]) ->
         _check_fields(choices, set(model_stack.INTENT_TIERS))
         target = _section(ms, "tiers")
         for tier, names in choices.items():
-            slots = [_id({"slot": s}, "slot") for s in _string_list(names, tier)]
-            if any(s not in rules for s in slots) or len(set(slots)) != len(slots):
+            chosen = [_id({"slot": s}, "slot") for s in _string_list(names, tier)]
+            if any(s not in rules for s in chosen) or len(set(chosen)) != len(chosen):
                 raise ValueError(f"{tier} contains unknown or duplicate slots")
-            target[tier] = slots
+            target[tier] = chosen
+        _sync_existing_slot_tiers(cfg, ms)
         return
     name = _id(payload, "slot")
     slots, pins = _section(ms, "slots"), _section(ms, "pins")
