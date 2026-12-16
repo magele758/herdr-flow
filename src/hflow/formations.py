@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from collections import deque
+from collections.abc import Mapping
 from concurrent.futures import CancelledError, FIRST_COMPLETED, Future, ThreadPoolExecutor, wait as wait_futures
 from contextlib import nullcontext
 from dataclasses import dataclass, field, replace
@@ -571,6 +572,63 @@ class FormationOrchestrator:
                 pass
         return {}
 
+    def _explicit_runner_ids(self) -> set[str]:
+        explicit: set[str] = set()
+        for item in (self.spec.fleet.pinned_runner, *self.spec.runners):
+            if not item:
+                continue
+            explicit.add(item)
+            explicit.add(_runner_id(item))
+        return explicit
+
+    def _runner_is_degraded(
+        self,
+        runner: str,
+        telemetry: dict[str, Any],
+        stack: model_stack.ModelStack,
+    ) -> bool:
+        stat = resources_module._runner_telemetry_stat(
+            runner, telemetry, self._profiles.get(runner) or self._profiles.get(_runner_id(runner)), stack,
+        )
+        if stat is None:
+            return False
+        if isinstance(stat, Mapping):
+            return bool(stat.get("degraded", False))
+        return bool(getattr(stat, "degraded", False))
+
+    def _place_degraded_runners(self, runners: list[str], *, turbo: bool) -> list[str]:
+        """Keep healthy runners ahead of empirical degraded ones.
+
+        Empty telemetry or an all-healthy pool keeps the previous order, including Turbo
+        quota interleave. Explicitly requested runners stay in the non-degraded group so
+        a pinned slot is not silently moved. Turbo interleaves each group separately:
+        a degraded high-tier slot such as ``cursor-high`` cannot round-robin ahead of a
+        healthy slot such as ``cursor-mid`` in the same quota bucket.
+        """
+        if not runners:
+            return runners
+        telemetry = self._quality_telemetry()
+        if not telemetry:
+            return self._interleave_quota_buckets(runners) if turbo else runners
+        stack = model_stack.ModelStack()
+        if not any(self._runner_is_degraded(runner, telemetry, stack) for runner in runners):
+            return self._interleave_quota_buckets(runners) if turbo else runners
+        explicit = self._explicit_runner_ids()
+        front: list[str] = []
+        back: list[str] = []
+        for runner in runners:
+            pinned = runner in explicit or _runner_id(runner) in explicit
+            if pinned or not self._runner_is_degraded(runner, telemetry, stack):
+                front.append(runner)
+            else:
+                back.append(runner)
+        if not turbo:
+            return front + back
+        ordered = self._interleave_quota_buckets(front)
+        if back:
+            ordered.extend(self._interleave_quota_buckets(back))
+        return ordered
+
     def _runner_quality_rank(self, runner: str, telemetry: dict[str, Any]) -> tuple[int, float]:
         tier = resources_module.runner_tier(runner, self._profiles)
         _, reliability = resources_module.runner_reliability_info(runner, telemetry, profiles=self._profiles)
@@ -724,7 +782,7 @@ class FormationOrchestrator:
             profiles = eligible_profiles
         self._profiles.update((profile.id, profile) for profile in profiles)
         runners = [profile.id for profile in profiles]
-        return self._interleave_quota_buckets(runners) if self._is_turbo() else runners
+        return self._place_degraded_runners(runners, turbo=self._is_turbo())
 
     def _race_runners(self, pool: list[str], *, preview: bool = False) -> list[str]:
         requested = self.spec.runners
@@ -4128,7 +4186,22 @@ class FormationOrchestrator:
         records = {task.id: task for task in board.tasks}
         handoffs: dict[str, dict[str, Any]] = {}
         active_runner_counts: dict[str, int] = {}
+        assigned_runner_counts: dict[str, int] = {}
         dispatch_seq = 0
+        decompose_telemetry = self._quality_telemetry()
+        decompose_stack = model_stack.ModelStack() if decompose_telemetry else None
+        degraded_cache: dict[str, bool] = {}
+
+        def is_degraded(runner: str) -> bool:
+            if not decompose_telemetry or decompose_stack is None:
+                return False
+            rid = _runner_id(runner)
+            cached = degraded_cache.get(rid)
+            if cached is not None:
+                return cached
+            flag = self._runner_is_degraded(runner, decompose_telemetry, decompose_stack)
+            degraded_cache[rid] = flag
+            return flag
 
         def _shard_changed_files(work_dir: str, old_sha: str, new_sha: str) -> list[str]:
             if not old_sha or not new_sha or old_sha == new_sha or not _is_repository(work_dir):
@@ -4203,23 +4276,32 @@ class FormationOrchestrator:
             return ["并发协作：完工前可用 `hflow note add` 记录关键接口或变更摘要供下游分片直接衔接。"]
 
         def _pick_balanced_runner(candidates: list[str], seq: int) -> str:
+            # ``seq`` is retained for callers. Waves rotate through assigned_runner_counts;
+            # equal assignment counts keep configured priority (item index), and degraded
+            # runners lose to any healthy candidate even when their quota bucket is idle.
+            del seq
             if len(candidates) <= 1:
-                return candidates[0]
-            bucket_counts: dict[str, int] = {}
-            for r_key, cnt in active_runner_counts.items():
-                if cnt > 0:
-                    b_key = resources_module.runner_quota_bucket(r_key, self._profiles)
-                    if b_key:
-                        bucket_counts[b_key] = bucket_counts.get(b_key, 0) + cnt
-            total = len(candidates)
-            return min(
-                enumerate(candidates),
-                key=lambda item: (
-                    active_runner_counts.get(_runner_id(item[1]), 0),
-                    bucket_counts.get(resources_module.runner_quota_bucket(item[1], self._profiles), 0),
-                    (item[0] - seq) % total,
-                ),
-            )[1]
+                chosen = candidates[0]
+            else:
+                bucket_counts: dict[str, int] = {}
+                for r_key, cnt in active_runner_counts.items():
+                    if cnt > 0:
+                        b_key = resources_module.runner_quota_bucket(r_key, self._profiles)
+                        if b_key:
+                            bucket_counts[b_key] = bucket_counts.get(b_key, 0) + cnt
+                chosen = min(
+                    enumerate(candidates),
+                    key=lambda item: (
+                        1 if is_degraded(item[1]) else 0,
+                        active_runner_counts.get(_runner_id(item[1]), 0),
+                        bucket_counts.get(resources_module.runner_quota_bucket(item[1], self._profiles), 0),
+                        assigned_runner_counts.get(_runner_id(item[1]), 0),
+                        item[0],
+                    ),
+                )[1]
+            rid = _runner_id(chosen)
+            assigned_runner_counts[rid] = assigned_runner_counts.get(rid, 0) + 1
+            return chosen
 
         def start(
             task: BoardTask,
