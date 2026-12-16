@@ -2342,9 +2342,20 @@ class HerdrFleetWorkerExecutor:
                 "Note: Automated test verification already ran and passed outside this read-only audit sandbox; "
                 "do not fail solely because the read-only sandbox blocks temporary-directory writes.\n"
                 f"{audit_multi_agent}"
+                "Evaluate strictly across four quality dimensions:\n"
+                "- Correctness (正确性: meets requirements and contracts without bugs).\n"
+                "- Code & architecture cleanliness (代码与架构整洁度: clean, maintainable, idiomatic).\n"
+                "- Edge cases & regression protection (边界条件与回归防护: boundary handling and no regressions).\n"
+                "- Test rigor (测试严谨度: thorough tests; strictly forbid weakening/deleting tests "
+                "or taking speculative shortcuts/workarounds).\n"
                 "Inspect the repository without making changes. Return only a JSON object with "
-                "boolean fields passed and decision (both equal), summary (string), "
-                "defects (array of strings), and evidence_refs (array of strings)."
+                "boolean fields passed and decision (both equal), score (number, float from 0.0 to 1.0, "
+                "also written 0.0..1.0), summary (string), defects (array of strings), and evidence_refs "
+                "(array of strings). "
+                "Score bands: >= 0.85 means a clean, high-quality implementation; "
+                "0.70-0.84 means acceptable/usable with noticeable imperfections; "
+                "< 0.70 means hacky/superficial, poor structure, weakened tests, or missed edge cases "
+                "and must also set passed=false and decision=false."
             )
             identity = WorkerIdentity(
                 True, self.spec.run_id or "", self.spec.task_id, new_id("audit"), runner, "auditor",
