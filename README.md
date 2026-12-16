@@ -356,6 +356,10 @@ The default execution profile is `balanced`. Switch to Turbo with `--turbo`, `--
 
 The local concurrency cap is clamped to **1–64**. Turbo raises the local cap to at least `turbo.local_max_concurrent` by default (**32**, configurable from 1 to 64). It runs health probes in parallel, hydrates worktrees in parallel (`parallel_worktree_prep`, default on), runs race verification and audit in parallel, and runs QA verify+audit in parallel (`parallel_qa`, default on). In worktree mode, eligible failed shards race repairs from different model families (`speculative_repair` default on, `speculative_repair_runners` default 2, configurable 2–4). Available slots and eligible families bound the fan-out. Race candidates default to **5** (configurable `2–64`). Inside each worker, native multi-agent fan-out opens to **4–8** ways, including `simple` tasks and full-depth audits. `HFLOW_INTERNAL_MULTI_AGENT=0` disables that guidance. The Balanced profile defaults to **16** concurrent jobs per host, with **4–16** shards recommended (**6–16** preferred) and **2–16** race candidates.
 
+**Quality-First Gates** keep speed from outrunning quality. Turbo spreads runners across quota buckets while preserving tier order (`high` → `mid` → `low` → `other`), so low-tier slots (`omp`, Claude/GLM, `cursor-low`) cannot jump ahead of high or mid slots. Race and speculative repair exclude `low`-tier runners and low-reliability runners (sample count `n >= 3` and reliability `< min_quality_reliability`, default **0.65**) unless the invocation names explicit runners; if the filter would leave too few candidates, admission falls back gracefully and still prefers the stronger remaining pool. Race and repair candidates must reach `min_race_quality_score` (default **0.70**).
+
+Speculative repair defaults to `speculative_repair_mode` `quality_gated`. When a healthy read-only auditor from a different model family is available, each repair candidate gets a heterogeneous strict audit. A candidate early-wins and cancels its siblings only when it passes with **0 defects** and a score `>= speculative_repair_min_score` (default **0.85**). Otherwise passing candidates are held until siblings finish, and the highest-scoring pass is selected. The run emits `speculative.audited` and `speculative.rejected`. Mode `best_of_all` waits for every repair candidate and merges the highest-scoring winner. When a shard's `required_checks` is empty, repair falls back to the run `verify_command`. If the failed runner is low-tier or unreliable, repair replaces it with a stronger model. `hflow config set-profile` also accepts `--speculative-repair-mode` (`quality_gated`|`best_of_all`), `--speculative-repair-min-score`, `--min-race-quality-score`, and `--min-quality-reliability`.
+
 Hard guards are not configurable: `local_only` is always true, so Turbo stays on this machine and does not auto-spill to remote SSH hosts unless that invocation explicitly passes `--host`. `allow_fast_models` is always false, so Turbo never enables `*-fast` or `build-fast` models (non-fast guard).
 
 ### Adaptive executors & the shadow sandbox
@@ -667,6 +671,10 @@ Personal hosts, custom models, slot pins, execution profile, Turbo settings, wor
     "race_candidates": 5,
     "speculative_repair": true,
     "speculative_repair_runners": 2,
+    "speculative_repair_mode": "quality_gated",
+    "speculative_repair_min_score": 0.85,
+    "min_race_quality_score": 0.7,
+    "min_quality_reliability": 0.65,
     "parallel_qa": true,
     "parallel_worktree_prep": true
   },

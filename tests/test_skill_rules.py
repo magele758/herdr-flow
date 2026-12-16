@@ -202,6 +202,23 @@ class SkillRulesTests(unittest.TestCase):
                 self.assertRegex(doc, local_only)
                 self.assertRegex(doc, fast_guard)
 
+    def test_quality_first_gates_documented(self):
+        # Both the skill manual and the shorter AGENTS rule must name the
+        # quality-first modes, the default score thresholds, and the events.
+        tokens = (
+            "quality_gated",
+            "best_of_all",
+            "0.85",
+            "0.70",
+            "0.65",
+            "speculative.audited",
+            "speculative.rejected",
+        )
+        for path, doc in self.docs.items():
+            for token in tokens:
+                with self.subTest(path=path, token=token):
+                    self.assertIn(token, doc, f"{path} missing {token}")
+
 
 if __name__ == "__main__":
     unittest.main()

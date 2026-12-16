@@ -149,6 +149,8 @@ EVENT_TYPES: tuple[str, ...] = (
     "escalation.triggered",
     "runner.failover",
     "speculative.started",
+    "speculative.audited",
+    "speculative.rejected",
     "speculative.won",
     "run.paused",
     "run.finished",
@@ -243,6 +245,12 @@ TURBO_DEFAULT_MAX_CONCURRENT_JOBS = 32
 TURBO_DEFAULT_RACE_CANDIDATES = 5
 TURBO_SPECULATIVE_REPAIR_RUNNERS = 2
 TURBO_INTERNAL_MULTI_AGENT_RANGE: tuple[int, int] = (4, 8)
+SPECULATIVE_REPAIR_MODES: tuple[str, ...] = ("quality_gated", "best_of_all")
+DEFAULT_SPECULATIVE_REPAIR_MODE = "quality_gated"
+DEFAULT_SPECULATIVE_REPAIR_MIN_SCORE = 0.85
+DEFAULT_MIN_RACE_QUALITY_SCORE = 0.70
+DEFAULT_MIN_QUALITY_RELIABILITY = 0.65
+DEFAULT_MIN_RELIABILITY_SAMPLES = 3
 DEFAULT_GIT_HUB_HOST = ""
 DEFAULT_GIT_HUB_BASE = "~/hflow-git-hub"
 
@@ -458,6 +466,44 @@ def execution_profile_config(config: dict[str, Any] | None = None) -> dict[str, 
         high=4,
         fallback=TURBO_SPECULATIVE_REPAIR_RUNNERS,
     )
+    raw_repair_mode = turbo_data.get(
+        "speculative_repair_mode",
+        turbo_data.get("speculativeRepairMode", DEFAULT_SPECULATIVE_REPAIR_MODE),
+    )
+    speculative_repair_mode = (
+        str(raw_repair_mode).strip().lower()
+        if isinstance(raw_repair_mode, str) and raw_repair_mode.strip()
+        else DEFAULT_SPECULATIVE_REPAIR_MODE
+    )
+    if speculative_repair_mode not in SPECULATIVE_REPAIR_MODES:
+        speculative_repair_mode = DEFAULT_SPECULATIVE_REPAIR_MODE
+    speculative_repair_min_score = _clamp_float(
+        turbo_data.get(
+            "speculative_repair_min_score",
+            turbo_data.get("speculativeRepairMinScore", DEFAULT_SPECULATIVE_REPAIR_MIN_SCORE),
+        ),
+        low=0.0,
+        high=1.0,
+        fallback=DEFAULT_SPECULATIVE_REPAIR_MIN_SCORE,
+    )
+    min_race_quality_score = _clamp_float(
+        turbo_data.get(
+            "min_race_quality_score",
+            turbo_data.get("minRaceQualityScore", DEFAULT_MIN_RACE_QUALITY_SCORE),
+        ),
+        low=0.0,
+        high=1.0,
+        fallback=DEFAULT_MIN_RACE_QUALITY_SCORE,
+    )
+    min_quality_reliability = _clamp_float(
+        turbo_data.get(
+            "min_quality_reliability",
+            turbo_data.get("minQualityReliability", DEFAULT_MIN_QUALITY_RELIABILITY),
+        ),
+        low=0.0,
+        high=1.0,
+        fallback=DEFAULT_MIN_QUALITY_RELIABILITY,
+    )
     parallel_qa = bool(turbo_data.get("parallel_qa", turbo_data.get("parallelQa", True)))
     parallel_worktree_prep = bool(
         turbo_data.get("parallel_worktree_prep", turbo_data.get("parallelWorktreePrep", True))
@@ -468,6 +514,10 @@ def execution_profile_config(config: dict[str, Any] | None = None) -> dict[str, 
         "race_candidates": race_candidates,
         "speculative_repair": speculative_repair,
         "speculative_repair_runners": speculative_repair_runners,
+        "speculative_repair_mode": speculative_repair_mode,
+        "speculative_repair_min_score": speculative_repair_min_score,
+        "min_race_quality_score": min_race_quality_score,
+        "min_quality_reliability": min_quality_reliability,
         "parallel_qa": parallel_qa,
         "parallel_worktree_prep": parallel_worktree_prep,
         "local_only": True,
@@ -626,9 +676,9 @@ def _clamp_float(value: Any, *, low: float, high: float, fallback: float) -> flo
         return fallback
     try:
         parsed = float(value)
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         return fallback
-    if parsed != parsed:  # NaN
+    if parsed != parsed or parsed == float("inf") or parsed == float("-inf"):  # NaN / Inf
         return fallback
     return max(low, min(high, parsed))
 

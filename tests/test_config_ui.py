@@ -616,6 +616,73 @@ class ConfigUiTests(unittest.TestCase):
         self.assertIn("previous_stable", html)
         self.assertIn("僵尸禁用模型", html)
 
+    def test_set_execution_profile_persists_and_validates_quality_gates(self):
+        profile = config_ui.get_config_state(**self.options)["execution_profile"]
+        self.assertEqual(profile["speculative_repair_mode"], "quality_gated")
+        self.assertEqual(profile["speculative_repair_modes"], ["quality_gated", "best_of_all"])
+        self.assertEqual(profile["speculative_repair_min_score"], 0.85)
+        self.assertEqual(profile["min_race_quality_score"], 0.70)
+        self.assertEqual(profile["min_quality_reliability"], 0.65)
+        self.assertTrue(profile["local_only"])
+        self.assertFalse(profile["allow_fast_models"])
+
+        state = self.mutate(
+            "set_execution_profile",
+            speculative_repair_mode="best_of_all",
+            speculative_repair_min_score=0.91,
+            min_race_quality_score=0.72,
+            min_quality_reliability=0.66,
+        )
+        profile = state["execution_profile"]
+        self.assertEqual(profile["speculative_repair_mode"], "best_of_all")
+        self.assertEqual(profile["speculative_repair_min_score"], 0.91)
+        self.assertEqual(profile["min_race_quality_score"], 0.72)
+        self.assertEqual(profile["min_quality_reliability"], 0.66)
+        self.assertTrue(profile["local_only"])
+        self.assertFalse(profile["allow_fast_models"])
+        saved = json.loads(self.config_path.read_text(encoding="utf-8"))
+        for bucket in ("execution_profile", "turbo"):
+            self.assertEqual(saved[bucket]["speculative_repair_mode"], "best_of_all")
+            self.assertEqual(saved[bucket]["speculative_repair_min_score"], 0.91)
+            self.assertEqual(saved[bucket]["min_race_quality_score"], 0.72)
+            self.assertEqual(saved[bucket]["min_quality_reliability"], 0.66)
+            self.assertNotIn("local_only", saved[bucket])
+            self.assertNotIn("allow_fast_models", saved[bucket])
+
+        state = self.mutate(
+            "set_execution_profile",
+            speculative_repair_mode="QUALITY_GATED",
+            speculative_repair_min_score=0,
+            min_race_quality_score=1,
+            min_quality_reliability=1.0,
+        )
+        profile = state["execution_profile"]
+        self.assertEqual(profile["speculative_repair_mode"], "quality_gated")
+        self.assertEqual(profile["speculative_repair_min_score"], 0.0)
+        self.assertEqual(profile["min_race_quality_score"], 1.0)
+        self.assertEqual(profile["min_quality_reliability"], 1.0)
+
+        before = self.config_path.read_bytes()
+        invalid = (
+            ({"speculative_repair_mode": "race"}, "Invalid speculative_repair_mode"),
+            ({"speculative_repair_mode": ""}, "cannot be empty"),
+            ({"speculative_repair_min_score": -0.01}, "speculative_repair_min_score"),
+            ({"speculative_repair_min_score": 1.01}, "speculative_repair_min_score"),
+            ({"speculative_repair_min_score": True}, "speculative_repair_min_score"),
+            ({"speculative_repair_min_score": "0.9"}, "speculative_repair_min_score"),
+            ({"min_race_quality_score": float("nan")}, "min_race_quality_score"),
+            ({"min_race_quality_score": float("inf")}, "min_race_quality_score"),
+            ({"min_quality_reliability": -1}, "min_quality_reliability"),
+            ({"min_quality_reliability": 2}, "min_quality_reliability"),
+            ({"local_only": False}, "Unexpected mutation fields"),
+            ({"allow_fast_models": True}, "Unexpected mutation fields"),
+        )
+        for payload, error in invalid:
+            with self.subTest(payload=payload):
+                with self.assertRaisesRegex(ValueError, error):
+                    config_ui.apply_config_mutation("set_execution_profile", payload, **self.options)
+                self.assertEqual(self.config_path.read_bytes(), before)
+
 
 if __name__ == "__main__":
     unittest.main()

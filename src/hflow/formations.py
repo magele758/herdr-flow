@@ -3,10 +3,12 @@
 from __future__ import annotations
 
 from collections import deque
-from concurrent.futures import FIRST_COMPLETED, Future, ThreadPoolExecutor, wait as wait_futures
+from concurrent.futures import CancelledError, FIRST_COMPLETED, Future, ThreadPoolExecutor, wait as wait_futures
+from contextlib import nullcontext
 from dataclasses import dataclass, field, replace
 import inspect
 import json
+import math
 import os
 from pathlib import Path
 import re
@@ -38,8 +40,10 @@ except ImportError:  # flat import / single-file embed
         prune = None
 from .comms import EventComms
 from .contracts import (
-    AuditVerdict, BoardTask, Briefing, DEFAULT_MAX_CONCURRENT_JOBS, DeliveryPolicy, EventEmitter,
-    ExecutionSpec, FleetNode, MAX_CONCURRENT_JOBS, NextCheckpoint, RunnerProfile,
+    AuditVerdict, BoardTask, Briefing, DEFAULT_MAX_CONCURRENT_JOBS, DEFAULT_MIN_QUALITY_RELIABILITY,
+    DEFAULT_MIN_RACE_QUALITY_SCORE, DEFAULT_MIN_RELIABILITY_SAMPLES, DEFAULT_SPECULATIVE_REPAIR_MIN_SCORE,
+    DEFAULT_SPECULATIVE_REPAIR_MODE, DeliveryPolicy, EventEmitter, ExecutionSpec, FleetNode,
+    MAX_CONCURRENT_JOBS, NextCheckpoint, RunnerProfile,
     TURBO_DEFAULT_RACE_CANDIDATES, TURBO_SPECULATIVE_REPAIR_RUNNERS, VerifyResult, WriteClaim,
     execution_profile_config, new_id, resolve_effective_concurrency_limit, utc_now_iso,
 )
@@ -55,6 +59,21 @@ from .resources import ResourceManager, _BUILTINS, _runner_id
 from .workspace_hydration import hydrate_workspace, resolve_hydration_policy
 
 
+_RUNNER_TIER_RANK = {"high": 0, "mid": 1, "low": 2}
+
+
+def _valid_score(score: Any) -> tuple[bool, float | None]:
+    if score is None:
+        return True, None
+    if isinstance(score, bool) or not isinstance(score, (int, float)):
+        return False, None
+    try:
+        value = float(score)
+    except (TypeError, ValueError, OverflowError):
+        return False, None
+    if not math.isfinite(value):
+        return False, None
+    return True, value
 _INTENT = {
     "audit": (
         "审计|盲审|独立核实|复核|核查|争议|比对判决",
@@ -180,6 +199,7 @@ class _Attempt:
     cancel_requested: Event | None = None
     checked_at: int = 0
     cleanup_lock: Any = field(default_factory=Lock, repr=False, compare=False)
+    audit_verdict: AuditVerdict | None = None
 
     def cancelled(self) -> bool:
         return self.cancel_requested is not None and self.cancel_requested.is_set()
@@ -539,18 +559,22 @@ class FormationOrchestrator:
         return runner_family(runner)
 
     def _interleave_quota_buckets(self, runners: list[str]) -> list[str]:
-        buckets: dict[str, deque[str]] = {}
-        for runner in runners:
-            bucket = resources_module.runner_quota_bucket(runner, self._profiles)
-            buckets.setdefault(bucket, deque()).append(runner)
-        remaining = deque(buckets.values())
-        ordered = []
-        while remaining:
-            bucket = remaining.popleft()
-            ordered.append(bucket.popleft())
-            if bucket:
-                remaining.append(bucket)
-        return ordered
+        return resources_module.spread_runners_by_bucket(runners, self._profiles, preserve_tier_order=True)
+
+    def _quality_telemetry(self) -> dict[str, Any]:
+        if self.resources is not None:
+            try:
+                telemetry = self.resources._model_telemetry(include_runners=True)
+                if isinstance(telemetry, dict):
+                    return telemetry
+            except Exception:
+                pass
+        return {}
+
+    def _runner_quality_rank(self, runner: str, telemetry: dict[str, Any]) -> tuple[int, float]:
+        tier = resources_module.runner_tier(runner, self._profiles)
+        _, reliability = resources_module.runner_reliability_info(runner, telemetry, profiles=self._profiles)
+        return _RUNNER_TIER_RANK.get(tier, 3), -round(reliability, 4)
 
     @staticmethod
     def _fast_model(model: str, *, stack: model_stack.ModelStack | None = None, cli: str = "") -> bool:
@@ -704,24 +728,39 @@ class FormationOrchestrator:
 
     def _race_runners(self, pool: list[str], *, preview: bool = False) -> list[str]:
         requested = self.spec.runners
+        qcfg = self._turbo_cfg()
+        min_reliability = qcfg.get("min_quality_reliability", DEFAULT_MIN_QUALITY_RELIABILITY)
+        allow_same = self.spec.allow_same_family_race
+        turbo = self._is_turbo()
         if requested:
             requested_ids = {*requested, *map(_runner_id, requested)}
             pool = [runner for runner in pool if runner in requested_ids]
-        turbo = self._is_turbo()
-        default_count = self._turbo_cfg().get("race_candidates", TURBO_DEFAULT_RACE_CANDIDATES) if turbo else 3
+        else:
+            pool = resources_module.filter_quality_runners(
+                pool, profiles=self._profiles, telemetry=self._quality_telemetry(),
+                min_reliability=min_reliability, min_samples=DEFAULT_MIN_RELIABILITY_SAMPLES,
+                allow_low_tier=False, explicit_runners=(), min_count=2,
+                min_families=0 if allow_same else 2, family_fn=self._family,
+            )
+            if turbo:
+                pool = self._interleave_quota_buckets(pool)
+        default_count = qcfg.get("race_candidates", TURBO_DEFAULT_RACE_CANDIDATES) if turbo else 3
         desired = len(self.spec.hypotheses) or len(requested) or default_count
         count = max(2, min(MAX_CONCURRENT_JOBS if turbo else DEFAULT_MAX_CONCURRENT_JOBS, desired))
-        allow_same = self.spec.allow_same_family_race
-        if not turbo and not preview and not self.fleet_nodes and getattr(self.executor, "available_runners", None) is None:
+        if (self.resources is not None and not turbo and not preview and not self.fleet_nodes
+                and getattr(self.executor, "available_runners", None) is None):
             if len(pool) < 2:
                 return []
-            profiles = self.resources.select_race_runners(pool, count=count, allow_same_family=allow_same)
+            profiles = self.resources.select_race_runners(
+                pool, count=count, allow_same_family=allow_same, min_reliability=min_reliability,
+                exclude_low_tier=not bool(requested), explicit_runners=requested,
+            )
             self._profiles.update((profile.id, profile) for profile in profiles)
             return [profile.id for profile in profiles]
         selected, fallback = [], []
-        families = {"", "unknown", "mock"}
+        families = {"", "unknown", "any", "mock"}
         for runner in pool:
-            family = self._family(runner)
+            family = self._family(runner).strip().lower()
             if family in families:
                 fallback.append(runner)
             else:
@@ -2352,9 +2391,21 @@ class FormationOrchestrator:
 
     def _headless_audit(self, attempt: _Attempt, *, depth: str) -> Any:
         try:
+            audit_kwargs: dict[str, Any] = {
+                "depth": depth, "subject_sha": attempt.sha,
+                "criteria": list(self.spec.criteria), "readonly": True,
+            }
+            if attempt.cancel_requested is not None:
+                try:
+                    params = inspect.signature(self.executor.run_audit).parameters
+                    if "cancel_event" in params or any(
+                        p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values()
+                    ):
+                        audit_kwargs["cancel_event"] = attempt.cancel_requested
+                except (TypeError, ValueError):
+                    pass
             raw = self.executor.run_audit(
-                attempt.task.work_dir, attempt.task.runner, depth=depth, subject_sha=attempt.sha,
-                criteria=list(self.spec.criteria), readonly=True,
+                attempt.task.work_dir, attempt.task.runner, **audit_kwargs,
             )
             meta = None
             if isinstance(raw, dict) and isinstance(raw.get("telemetry_meta"), dict):
@@ -2384,21 +2435,28 @@ class FormationOrchestrator:
         verification: VerifyResult | None = None, depth: str = "strict",
         exclude_families: set[str] | tuple[str, ...] = (),
     ) -> tuple[AuditVerdict, Path]:
+        if source.cancelled():
+            raise CancelledError()
         with TemporaryDirectory(prefix="hflow-audit-") as root:
             work_dir = self._review_workspace(
                 source.task.work_dir, source.sha, root,
                 hydrate=bool(verification is None and self.spec.verify_command),
             )
+            if source.cancelled():
+                raise CancelledError()
             attempt = self._prepare(
                 f"{source.task.name}-{kind}", runner, mode=mode, base_sha=source.sha, work_dir=work_dir,
                 task_id=source.task.task_id, role="auditor", readonly=True, objective="独立核实指定快照是否满足验收标准。",
             )
             attempt.sha = source.sha
+            attempt.cancel_requested = source.cancel_requested
             attempt_status = "completed"
             attempt_error = ""
             try:
                 if verification is None:
                     verification = self._verify(attempt, self.spec.verify_command)
+                if source.cancelled():
+                    raise CancelledError()
                 raw = self._headless_audit(attempt, depth=depth)
                 failover_round = 0
                 max_failovers = max(0, int(self.spec.qa_policy.max_quota_failovers))
@@ -2411,6 +2469,8 @@ class FormationOrchestrator:
                 else:
                     excluded = {src_family} if src_family and src_family not in ("", "unknown", "mock") else set()
                 while True:
+                    if source.cancelled():
+                        raise CancelledError()
                     quota_reason = self._quota_failure_reason(raw)
                     if not quota_reason:
                         break
@@ -2463,6 +2523,7 @@ class FormationOrchestrator:
                         objective="独立核实指定快照是否满足验收标准。",
                     )
                     attempt.sha = source.sha
+                    attempt.cancel_requested = source.cancel_requested
                     self._emit_failover(
                         task_id=source.task.task_id,
                         task_name=old_attempt.task.name,
@@ -2475,12 +2536,20 @@ class FormationOrchestrator:
                         max_failovers=max_failovers,
                         from_bucket=from_bucket,
                     )
+                    if source.cancelled():
+                        raise CancelledError()
                     raw = self._headless_audit(attempt, depth=depth)
-                return self._submit_audit(
-                    attempt, verification, raw, kind,
-                    exclude_families=excluded,
-                    primary_family="" if exclude_families else src_family,
-                )
+                with source.cleanup_lock if source.cancel_requested is not None else nullcontext():
+                    if source.cancelled():
+                        raise CancelledError()
+                    return self._submit_audit(
+                        attempt, verification, raw, kind,
+                        exclude_families=excluded,
+                        primary_family="" if exclude_families else src_family,
+                    )
+            except CancelledError:
+                attempt_status, attempt_error = "cancelled", "speculative_source_cancelled"
+                raise
             finally:
                 self.ledger.update_attempt(
                     attempt.task.attempt_id, status=attempt_status, subject_sha=attempt.sha, error=attempt_error,
@@ -3080,10 +3149,21 @@ class FormationOrchestrator:
         return self._qa_closeout(attempt, reviewers)
 
     def _run_race(self, pool: list[str], reviewers: list[str]) -> dict[str, Any]:
+        qcfg = self._turbo_cfg()
+        min_race_quality_score = float(qcfg.get("min_race_quality_score", DEFAULT_MIN_RACE_QUALITY_SCORE))
+        min_quality_reliability = float(qcfg.get("min_quality_reliability", DEFAULT_MIN_QUALITY_RELIABILITY))
         runners = self._race_runners(pool)
         if len(runners) < 2:
             raise RuntimeError("Fewer than two eligible race runners remain available")
-        turbo = self._turbo_cfg() if self._is_turbo() else {}
+        failover_pool = resources_module.filter_quality_runners(
+            pool, profiles=self._profiles, telemetry=self._quality_telemetry(),
+            min_reliability=min_quality_reliability, min_samples=DEFAULT_MIN_RELIABILITY_SAMPLES,
+            allow_low_tier=False, explicit_runners=self.spec.runners, min_count=2,
+            min_families=0 if self.spec.allow_same_family_race else 2, family_fn=self._family,
+        )
+        if self._is_turbo():
+            failover_pool = self._interleave_quota_buckets(failover_pool)
+        turbo = qcfg if self._is_turbo() else {}
         names = [f"candidate-{index}" for index in range(1, len(runners) + 1)]
         prepared = self._prepare_worktrees_parallel(names, self.base_sha, self.repo) if turbo.get("parallel_worktree_prep") else []
         attempts = []
@@ -3129,7 +3209,7 @@ class FormationOrchestrator:
                     combined_tried = set(tried_runners) | {_runner_id(r) for r in other_runners}
                     chosen = self._pick_failover_runner(
                         failed_runner,
-                        pool,
+                        failover_pool,
                         tried_runners=combined_tried,
                         tried_buckets=tried_buckets,
                         failed_bucket=failed_bucket,
@@ -3145,7 +3225,7 @@ class FormationOrchestrator:
 
             return self._run_worker_with_failover(
                 attempt,
-                pool=pool,
+                pool=failover_pool,
                 mode="race",
                 pick_runner_fn=pick_race_replacement,
             )
@@ -3185,6 +3265,15 @@ class FormationOrchestrator:
                 exclude_families=cand_exclude,
             )
             candidate.update(audit=verdict.to_dict(), verdict_path=str(path))
+            score_ok, score_val = _valid_score(verdict.score)
+            if verification.passed and verdict.passed and not score_ok:
+                candidate["error"] = f"Invalid audit quality score: {verdict.score!r}"
+                return candidate, None
+            if verification.passed and verdict.passed and score_val is not None and score_val < min_race_quality_score:
+                candidate["error"] = (
+                    f"Audit quality score below minimum threshold ({score_val:.2f} < {min_race_quality_score:.2f})"
+                )
+                return candidate, None
             return candidate, verdict if verification.passed and verdict.passed else None
 
         if len(deliveries) > 1 and turbo.get("parallel_qa"):
@@ -3214,7 +3303,13 @@ class FormationOrchestrator:
             self._event("selection.decided", outcome="no_best", candidates=candidates)
             return {**context, "ok": False, "passed": False, "outcome": "no_best", "reason": "No race candidate passed both verification and audit."}
 
-        qualified.sort(key=lambda item: (-(item[1].score or 0.0), item[0].task.name))
+        telemetry = self._quality_telemetry()
+        qualified.sort(key=lambda item: (
+            -(float(item[1].score) if item[1].score is not None else -1.0),
+            len(item[1].defects or []),
+            *self._runner_quality_rank(item[0].task.runner, telemetry),
+            item[0].task.name,
+        ))
         strict_race = not self.spec.allow_same_family_race
         if strict_race:
             deduped_qualified: list[tuple[_Attempt, AuditVerdict]] = []
@@ -4193,9 +4288,16 @@ class FormationOrchestrator:
             self._board_status(task.id, "running", active_attempt_id=attempt.task.attempt_id)
             return attempt
 
-        def check_shard(task: BoardTask, attempt: _Attempt, shared_sha: str, *, use_shared_clone: bool = False) -> None:
-            if attempt.error or attempt.cancelled() or not task.required_checks:
-                return
+        def check_shard(
+            task: BoardTask, attempt: _Attempt, shared_sha: str, *,
+            use_shared_clone: bool = False, fallback_verify: bool = False,
+        ) -> VerifyResult | None:
+            commands = task.required_checks
+            if not commands and fallback_verify and self.spec.verify_command.strip():
+                commands = [self.spec.verify_command]
+            if attempt.error or attempt.cancelled() or not commands:
+                return None
+            check = None
             with TemporaryDirectory(prefix="hflow-shard-check-") as root:
                 checked = attempt
                 if use_shared_clone:
@@ -4203,9 +4305,9 @@ class FormationOrchestrator:
                         attempt.task.work_dir, shared_sha, root, symlink_node_modules=True,
                     )
                     checked = replace(attempt, task=replace(attempt.task, work_dir=work_dir))
-                for index, command in enumerate(task.required_checks, 1):
+                for index, command in enumerate(commands, 1):
                     if attempt.cancelled():
-                        return
+                        break
                     check = self._verify(checked, command, check_id=f"shard-{index}")
                     if not check.passed:
                         with attempt.cleanup_lock:
@@ -4213,6 +4315,7 @@ class FormationOrchestrator:
                                 attempt.error = check.output_tail or f"Shard check failed: {command} ({check.status})"
                                 self.ledger.update_attempt(attempt.task.attempt_id, status="failed", error=attempt.error)
                         break
+            return check
 
         def _wave_budget() -> int:
             if self.fleet_nodes:
@@ -4240,6 +4343,49 @@ class FormationOrchestrator:
         accepted: list[str] = []
 
         if not shared:
+            min_quality_reliability = turbo.get("min_quality_reliability", DEFAULT_MIN_QUALITY_RELIABILITY)
+            min_race_quality_score = float(turbo.get("min_race_quality_score", DEFAULT_MIN_RACE_QUALITY_SCORE))
+            speculative_repair_min_score = turbo.get("speculative_repair_min_score", DEFAULT_SPECULATIVE_REPAIR_MIN_SCORE)
+            speculative_repair_mode = turbo.get("speculative_repair_mode", DEFAULT_SPECULATIVE_REPAIR_MODE)
+
+            def audit_repair(attempt: _Attempt, verification: VerifyResult | None) -> None:
+                family = self._attempt_family(attempt)
+                auditor = self._different_runner(attempt.task.runner, reviewers, family=family)
+                if not auditor or attempt.cancelled():
+                    return
+                try:
+                    verdict, _ = self._run_audit(
+                        attempt, auditor, kind="candidate", mode="decompose", depth="strict",
+                        verification=verification, exclude_families={family},
+                    )
+                except CancelledError:
+                    if not attempt.cancelled():
+                        raise
+                    return
+                with attempt.cleanup_lock:
+                    if attempt.cancelled():
+                        return
+                    attempt.audit_verdict = verdict
+                    payload = dict(
+                        task_id=attempt.task.task_id, runner=attempt.task.runner,
+                        attempt_id=attempt.task.attempt_id, passed=verdict.passed, score=verdict.score,
+                        defects_count=len(verdict.defects or []),
+                    )
+                    self._event("speculative.audited", auditor_runner=verdict.auditor_runner or auditor, **payload)
+                    score_ok, score_val = _valid_score(verdict.score)
+                    if not verdict.passed:
+                        attempt.error = f"Speculative repair audit failed: {verdict.summary or verdict.decision}"
+                    elif not score_ok:
+                        attempt.error = f"Speculative repair audit returned invalid quality score: {verdict.score!r}"
+                    elif score_val is not None and score_val < min_race_quality_score:
+                        attempt.error = (
+                            f"Speculative repair audit quality score below minimum threshold "
+                            f"({score_val:.2f} < {min_race_quality_score:.2f})"
+                        )
+                    if attempt.error:
+                        self.ledger.update_attempt(attempt.task.attempt_id, status="failed", error=attempt.error)
+                        self._event("speculative.rejected", reason=attempt.error, **payload)
+
             # Event-driven streaming DAG pipeline: as soon as any isolated shard finishes,
             # verify/merge/accept it (or launch an isolated retry concurrently) and immediately
             # unlock downstream dependents without waiting for unrelated slow siblings.
@@ -4247,8 +4393,6 @@ class FormationOrchestrator:
                 if shard_attempt.cancel_requested is not None:
                     # Keep the repair runners fixed so quota failover cannot converge on one family.
                     self._run_worker(shard_attempt, preserve_worktree_on_quota=True)
-                    check_shard(shard_task, shard_attempt, "")
-                    shard_attempt.checked_at = time.monotonic_ns()
                     reason = self._quota_failure_reason(shard_attempt) if shard_attempt.error else None
                     if reason and not shard_attempt.cancelled():
                         node = shard_attempt.task.node
@@ -4257,6 +4401,10 @@ class FormationOrchestrator:
                             host_id=(node.id or node.host_alias) if node else "local",
                             telemetry_meta=self._attempt_telemetry_meta(shard_attempt),
                         )
+                    shard_verify = check_shard(shard_task, shard_attempt, "", fallback_verify=True)
+                    if not shard_attempt.error and not shard_attempt.cancelled() and not self.spec.qa_policy.skip_audit:
+                        audit_repair(shard_attempt, shard_verify)
+                    shard_attempt.checked_at = time.monotonic_ns()
                     if shard_attempt.error:
                         self._cleanup_attempt_worker(shard_attempt, prune_empty_worktree=not shard_attempt.cancelled())
                     return shard_attempt
@@ -4269,7 +4417,10 @@ class FormationOrchestrator:
                         tid, "running", active_attempt_id=rep.task.attempt_id,
                     ),
                 )
-                check_shard(shard_task, done_attempt, "", use_shared_clone=False)
+                check_shard(
+                    shard_task, done_attempt, "", use_shared_clone=False,
+                    fallback_verify=bool(done_attempt.task.feedback_text),
+                )
                 self._cleanup_attempt_worker(done_attempt, prune_empty_worktree=bool(done_attempt.error))
                 return done_attempt
 
@@ -4285,7 +4436,8 @@ class FormationOrchestrator:
             active_hosts: dict[str, int] = {}
             pending_repairs: deque[tuple[BoardTask, _Attempt, list[str]]] = deque()
             repair_groups: dict[str, list[_Attempt]] = {}
-            discarded: list[Future[Any]] = []
+            qualified_repairs: dict[str, list[_Attempt]] = {}
+            discarded: dict[str, Future[Any]] = {}
 
             def _submit_shard(
                 shard_task: BoardTask,
@@ -4311,8 +4463,11 @@ class FormationOrchestrator:
                 planned_jobs: dict[str, int], worktree: tuple[str, str] | None = None,
                 *, fixed_runner: bool = False,
             ) -> _Attempt:
+                checks = task.required_checks
+                if not checks and self.spec.verify_command.strip():
+                    checks = [self.spec.verify_command]
                 retry = start(
-                    replace(task, runner_hint=runner), sha, planned_jobs=planned_jobs,
+                    replace(task, runner_hint=runner, required_checks=checks), sha, planned_jobs=planned_jobs,
                     prepared_worktree=worktree, force_isolated=True, fixed_runner=fixed_runner,
                 )
                 retry.task.feedback_text = failed.error
@@ -4320,30 +4475,58 @@ class FormationOrchestrator:
 
             def _repair_runners(failed: _Attempt) -> list[str]:
                 runner = failed.task.runner
-                selected = [runner]
-                if not turbo.get("speculative_repair") or repair_limit < 2:
-                    return selected
-                family = self._attempt_family(failed)
-                if family in ("", "unknown", "any", "mock"):
-                    return selected
-                families = {family, self._family(runner)}
+                if not turbo.get("speculative_repair") or repair_limit < 2 or _runner_id(runner) == "mock":
+                    return [runner]
+                unknown_families = {"", "unknown", "any", "mock"}
+                family = self._attempt_family(failed).strip().lower()
+                telemetry = self._quality_telemetry()
                 with self._failover_lock:
+                    exhausted_runners = set(self._exhausted_runners)
                     exhausted_buckets = set(self._exhausted_buckets)
+                runner_buckets = {
+                    candidate: resources_module.runner_quota_bucket(candidate, self._profiles) for candidate in pool
+                }
                 eligible = [
                     candidate for candidate in pool
-                    if resources_module.runner_quota_bucket(candidate, self._profiles) not in exhausted_buckets
+                    if _runner_id(candidate) not in exhausted_runners and runner_buckets[candidate] not in exhausted_buckets
                 ]
-                buckets: set[str] = set()
+                quality_options = dict(
+                    profiles=self._profiles, telemetry=telemetry, min_reliability=min_quality_reliability,
+                    min_samples=DEFAULT_MIN_RELIABILITY_SAMPLES, allow_low_tier=False, family_fn=self._family,
+                )
+                candidates = resources_module.filter_quality_runners(
+                    eligible, min_count=2, min_families=2, **quality_options,
+                )
+                samples, reliability = resources_module.runner_reliability_info(
+                    runner, telemetry, profiles=self._profiles,
+                )
+                failed_qualified = (
+                    family not in unknown_families and resources_module.runner_tier(runner, self._profiles) != "low"
+                    and not (samples >= DEFAULT_MIN_RELIABILITY_SAMPLES and reliability < min_quality_reliability)
+                )
+                selected = [runner]
+                families = {family, self._family(runner).strip().lower()}
+                buckets = {runner_buckets.get(runner) or resources_module.runner_quota_bucket(runner, self._profiles)}
+                if not failed_qualified:
+                    replacements = [candidate for candidate in eligible if _runner_id(candidate) != _runner_id(runner)]
+                    strict = resources_module.filter_quality_runners(replacements, **quality_options)
+                    strict_families = {self._family(candidate).strip().lower() for candidate in strict}
+                    if len(strict_families - unknown_families) >= 2:
+                        candidates = strict
+                        selected, families, buckets = [], set(), set()
+                candidate_families = {candidate: self._family(candidate).strip().lower() for candidate in candidates}
                 while len(selected) < repair_limit:
-                    alternative = self._pick_failover_runner(
-                        runner, eligible, tried_runners=set(selected), tried_buckets=buckets,
-                        require_known_family=True, exclude_families=families,
+                    alternative = min(
+                        (candidate for candidate in candidates if candidate not in selected
+                         and candidate_families[candidate] not in families | unknown_families),
+                        key=lambda candidate: runner_buckets[candidate] in buckets,
+                        default=None,
                     )
                     if alternative is None:
                         break
                     selected.append(alternative)
-                    families.add(self._family(alternative))
-                    buckets.add(resources_module.runner_quota_bucket(alternative, self._profiles))
+                    families.add(candidate_families[alternative])
+                    buckets.add(runner_buckets[alternative])
                 return selected
 
             def _launch_repairs() -> None:
@@ -4363,8 +4546,12 @@ class FormationOrchestrator:
                         try:
                             if isinstance(worktree, Exception):
                                 raise worktree
+                            if worktree is None:
+                                worktree = self._worktree(task.id, sha, integration_dir)
                             retry = _prepare_retry(task, failed, runner, planned, worktree, fixed_runner=True)
                         except (OSError, RuntimeError, ValueError) as exc:
+                            if isinstance(worktree, tuple):
+                                _remove_repair_worktree(worktree[0])
                             prep_error = str(exc)
                             continue
                         node = retry.task.node
@@ -4375,11 +4562,10 @@ class FormationOrchestrator:
                         errors[task.id] = prep_error
                         self._board_status(task.id, "failed")
                         continue
-                    if len(retries) > 1:
-                        repair_groups[task.id] = retries
-                        for retry in retries:
-                            retry.cancel_requested = Event()
-                        self._event("speculative.started", task_id=task.id, runners=[a.task.runner for a in retries])
+                    repair_groups[task.id] = retries
+                    for retry in retries:
+                        retry.cancel_requested = Event()
+                    self._event("speculative.started", task_id=task.id, runners=[a.task.runner for a in retries])
                     for retry in retries:
                         _submit_shard(task, retry, is_retry=True)
 
@@ -4411,23 +4597,81 @@ class FormationOrchestrator:
                         dispatched_ids.add(task.id)
                         _submit_shard(task, attempt)
 
-            def _cancel_repairs(siblings: list[_Attempt]) -> None:
+            def _remove_repair_worktree(work_dir: str) -> None:
+                remove_worktree = getattr(self.executor, "_remove_worktree", None)
+                try:
+                    if callable(remove_worktree):
+                        remove_worktree(work_dir, self.repo)
+                    elif _is_repository(work_dir):
+                        _git(self.repo, "worktree", "remove", "--force", "--", work_dir)
+                except (OSError, RuntimeError, subprocess.SubprocessError):
+                    pass
+
+            def _cleanup_repair(attempt: _Attempt) -> None:
+                if self._cleanup_attempt_worker(attempt):
+                    _remove_repair_worktree(attempt.task.work_dir)
+
+            def _retire_repairs(siblings: list[_Attempt], *, reason: str = "speculative_repair_lost") -> None:
+                futures = {id(entry[1]): future for future, entry in in_flight.items()}
                 for sibling in siblings:
-                    future = next((fut for fut, entry in in_flight.items() if entry[1] is sibling), None)
-                    if future is None:
+                    attempt_id = sibling.task.attempt_id
+                    if attempt_id in discarded:
                         continue
-                    _release_shard(future)
-                    if not future.done():
-                        assert sibling.cancel_requested is not None
-                        sibling.cancel_requested.set()
-                        future.cancel()
-                        discarded.append(future)
+                    future = futures.get(id(sibling))
+                    if future is None:
+                        _cleanup_repair(sibling)
+                        continue
+                    try:
                         with sibling.cleanup_lock:
-                            self.ledger.update_attempt(
-                                sibling.task.attempt_id, status="cancelled", error="speculative_repair_lost",
-                            )
-                for sibling in siblings:
-                    self._cleanup_attempt_worker(sibling)
+                            if not future.done():
+                                assert sibling.cancel_requested is not None
+                                sibling.cancel_requested.set()
+                                discarded[attempt_id] = future
+                                self.ledger.update_attempt(attempt_id, status="cancelled", error=reason)
+                    finally:
+                        _release_shard(future)
+                        if attempt_id in discarded:
+                            future.cancel()
+                            try:
+                                self._cleanup_attempt_worker(sibling, prune_empty_worktree=False)
+                            finally:
+                                # A running verification or audit may still need the worktree.
+                                future.add_done_callback(lambda _, attempt=sibling: _cleanup_repair(attempt))
+                        else:
+                            _cleanup_repair(sibling)
+
+            def _is_early_eligible(attempt: _Attempt) -> bool:
+                verdict = attempt.audit_verdict
+                if verdict is None or not verdict.passed or verdict.defects:
+                    return False
+                score_ok, score_val = _valid_score(verdict.score)
+                return score_ok and score_val is not None and score_val >= speculative_repair_min_score
+
+            def _repair_selection_mode(passing: list[_Attempt], live_siblings: bool) -> str:
+                if not passing:
+                    return ""
+                if speculative_repair_mode == "best_of_all":
+                    return "" if live_siblings else "best_of_all"
+                if self.spec.qa_policy.skip_audit:
+                    return "skip_audit"
+                if not live_siblings:
+                    return "quality_gated_best"
+                if any(_is_early_eligible(attempt) for attempt in passing):
+                    return "quality_gated_early"
+                return ""
+
+            def _best_repair(passing: list[_Attempt]) -> _Attempt:
+                telemetry = self._quality_telemetry()
+
+                def rank(attempt: _Attempt) -> tuple[float, int, int, float, int]:
+                    verdict = attempt.audit_verdict
+                    score_ok, score_val = _valid_score(verdict.score) if verdict is not None else (True, None)
+                    score = score_val if (score_ok and score_val is not None) else -1.0
+                    defects = len(verdict.defects or []) if verdict is not None else 0
+                    tier_rank, neg_rel = self._runner_quality_rank(attempt.task.runner, telemetry)
+                    return (-score, defects, tier_rank, neg_rel, attempt.checked_at)
+
+                return min(passing, key=rank)
 
             try:
                 _fill_ready_slots()
@@ -4465,14 +4709,35 @@ class FormationOrchestrator:
                                 retry_attempt = _prepare_retry(task, attempt, attempt.task.runner, dict(active_hosts))
                                 _submit_shard(task, retry_attempt, is_retry=True)
                                 continue
-                            if is_retry and attempt.error:
-                                failed_repairs = [attempt]
-                                if speculative:
-                                    if any(entry[0].id == task.id for entry in in_flight.values()):
-                                        continue
-                                    failed_repairs.extend(
-                                        repair for repair in repair_groups.pop(task.id) if repair is not attempt
+                            repair_siblings: list[_Attempt] = []
+                            failed_repairs = [attempt]
+                            selection_mode = ""
+                            if speculative:
+                                passing = qualified_repairs.setdefault(task.id, [])
+                                if not attempt.error:
+                                    passing.append(attempt)
+                                live_siblings = [f for f, entry in in_flight.items() if entry[0].id == task.id]
+                                # Consider siblings that have already finished before making an early selection.
+                                if any(f.done() for f in live_siblings):
+                                    continue
+                                selection_mode = _repair_selection_mode(passing, bool(live_siblings))
+                                if live_siblings and not selection_mode:
+                                    continue
+                                group = repair_groups[task.id]
+                                if selection_mode:
+                                    pool_for_pick = (
+                                        [candidate for candidate in passing if _is_early_eligible(candidate)]
+                                        if selection_mode == "quality_gated_early"
+                                        else passing
                                     )
+                                    attempt = _best_repair(pool_for_pick)
+                                    repair_siblings = [repair for repair in group if repair is not attempt]
+                                else:
+                                    failed_repairs = group
+                                    _retire_repairs(group)
+                                    repair_groups.pop(task.id)
+                                    qualified_repairs.pop(task.id)
+                            if is_retry and attempt.error:
                                 first_err = first_errors.get(task.id, "")
                                 fingerprint = compute_error_fingerprint(first_err) if first_err else ""
                                 repeated_failure = next((
@@ -4487,16 +4752,9 @@ class FormationOrchestrator:
                                     )
                             if attempt.error:
                                 raise RuntimeError(attempt.error)
-                            siblings: list[_Attempt] = []
-                            if speculative:
-                                siblings = [repair for repair in repair_groups.pop(task.id) if repair is not attempt]
-                                loser_runners = [sibling.task.runner for sibling in siblings]
-                                self._event(
-                                    "speculative.won", task_id=task.id,
-                                    winner_runner=attempt.task.runner, loser_runner=loser_runners[0],
-                                    loser_runners=loser_runners,
-                                )
                             try:
+                                if repair_siblings:
+                                    _retire_repairs(repair_siblings)
                                 pre_merge_sha = sha
                                 self._merge_shard(attempt, integration_dir)
                                 sha = self._snapshot(integration_dir, fallback=sha)
@@ -4506,19 +4764,38 @@ class FormationOrchestrator:
                                 accepted_fields = {"active_attempt_id": attempt.task.attempt_id} if speculative else {}
                                 self._board_status(task.id, "accepted", accepted_sha=attempt.sha, **accepted_fields)
                                 accepted.append(task.id)
+                                if speculative:
+                                    loser_runners = [sibling.task.runner for sibling in repair_siblings]
+                                    verdict = attempt.audit_verdict
+                                    self._event(
+                                        "speculative.won", task_id=task.id, winner_runner=attempt.task.runner,
+                                        loser_runner=next(iter(loser_runners), None), loser_runners=loser_runners,
+                                        winner_score=verdict.score if verdict is not None else None,
+                                        selection_mode=selection_mode,
+                                    )
                             finally:
                                 if speculative:
-                                    _cancel_repairs(siblings)
                                     self._cleanup_attempt_worker(attempt)
+                            if speculative:
+                                repair_groups.pop(task.id)
+                                qualified_repairs.pop(task.id)
                         except (OSError, RuntimeError, ValueError) as exc:
+                            if task.id in repair_groups:
+                                _retire_repairs(repair_groups[task.id])
+                                repair_groups.pop(task.id)
+                                qualified_repairs.pop(task.id, None)
                             errors[task.id] = str(exc)
                             self._board_status(task.id, "failed")
                     _fill_ready_slots()
             except BaseException:
-                self._abort_pool(workers, [*in_flight, *discarded])
+                try:
+                    for group in repair_groups.values():
+                        _retire_repairs(group, reason="interrupted")
+                finally:
+                    self._abort_pool(workers, [*in_flight, *discarded.values()])
                 raise
             else:
-                workers.shutdown(wait=all(future.done() for future in discarded))
+                workers.shutdown(wait=all(future.done() for future in discarded.values()))
         else:
             # Shared-workspace mode: run wave workers concurrently, pin shared_sha, then run
             # shard checks and isolated auto-escalation retries in parallel across failed shards.
@@ -4646,7 +4923,10 @@ class FormationOrchestrator:
                                 tid, "running", active_attempt_id=rep.task.attempt_id,
                             ),
                         )
-                        check_shard(r_task, done_retry, done_retry.sha, use_shared_clone=False)
+                        check_shard(
+                            r_task, done_retry, done_retry.sha,
+                            use_shared_clone=False, fallback_verify=True,
+                        )
                         self._cleanup_attempt_worker(done_retry, prune_empty_worktree=bool(done_retry.error))
                         return done_retry
 

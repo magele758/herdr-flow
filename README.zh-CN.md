@@ -356,6 +356,10 @@ hflow models pin cursor-high "$MODEL_ID"
 
 单机并发上限钳制在 **1–64**。Turbo 默认将本机并发上限提升至至少 `turbo.local_max_concurrent`（默认 **32**，可在 1–64 内配置）。同时打开并行健康探针、并行 worktree 建树水合（`parallel_worktree_prep`，默认开）、并行赛马的验证与审计，以及并行 QA（`parallel_qa`，默认开，verify 与 audit 一起跑）。worktree 模式下，符合条件的失败分片由不同模型族竞速修补（`speculative_repair` 默认开，`speculative_repair_runners` 默认 2，可配 2–4）。实际修补路数受可用并发槽位和符合条件的模型族数量限制。赛马默认候选数为 **5**（可配 `2–64`）。Worker 内部原生多 Agent 升到 **4–8** 路全开，包含 `simple` 与全深度审计。`HFLOW_INTERNAL_MULTI_AGENT=0` 仍可关闭该注入。均衡档默认是单机 **16** 路，拆片按 **4–16** / **6–16**、赛马 **2–16**。
 
+**Quality-First Gates（质量优先门禁）**在拉满并发时仍按质量准入。Turbo 在配额桶之间铺开候选时保持档位顺序（`high` → `mid` → `low` → `other`），因此低档槽位（`omp`、Claude/GLM、`cursor-low`）不会插到高档或中档前面。赛马与投机修补默认排除 `low` 档，以及低可靠度 Runner（样本数 `n >= 3` 且可靠度 `< min_quality_reliability`，默认 **0.65**）；显式指定 runners 可以覆盖该过滤。若过滤后候选不足，则优雅回退，仍优先留下更强的剩余池。赛马与修补的最低质量分为 `min_race_quality_score`（默认 **0.70**）。
+
+投机修补默认 `speculative_repair_mode` 为 `quality_gated`。当存在不同模型族的健康只读审计员时，每个修补候选都要经过异构严格审计。只有验收通过、**0 个缺陷**且分数 `>= speculative_repair_min_score`（默认 **0.85**）时才提前胜出并取消兄弟候选；否则把已通过的候选先留住，等兄弟跑完再选最高分。运行会发出 `speculative.audited` 与 `speculative.rejected`。`best_of_all` 会等全部修补候选结束，再合入分数最高的胜者。分片 `required_checks` 为空时，修补回退到本次运行的 `verify_command`。失败 Runner 属于低档或不可靠时，修补会换成更强模型。`hflow config set-profile` 另接受 `--speculative-repair-mode`（`quality_gated` 或 `best_of_all`）、`--speculative-repair-min-score`、`--min-race-quality-score` 与 `--min-quality-reliability`。
+
 硬护栏不可配置：`local_only` 恒为真，Turbo 严格在本机执行，不会自动溢出到远端 SSH 主机，除非该次调用显式传入 `--host`。`allow_fast_models` 恒为假，Turbo 绝不启用 `*-fast` 或 `build-fast` 模型（non-fast 硬护栏）。
 
 ### 非侵入 6-CLI 自适应执行器与影子沙箱（`hflow executors`）
@@ -683,6 +687,10 @@ hflow ui --run "$RUN_ID"
     "race_candidates": 5,
     "speculative_repair": true,
     "speculative_repair_runners": 2,
+    "speculative_repair_mode": "quality_gated",
+    "speculative_repair_min_score": 0.85,
+    "min_race_quality_score": 0.7,
+    "min_quality_reliability": 0.65,
     "parallel_qa": true,
     "parallel_worktree_prep": true
   },
