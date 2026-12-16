@@ -309,7 +309,9 @@ def _state(cfg_file: Path, cfg: dict[str, Any], rules_home: Path | None, *, refr
             "allow_providers": allow_providers,
             "deny_providers": deny_providers,
         }
-        slots.append({**rule.to_dict(), "slot": name, "builtin": name in model_stack.DEFAULT_SLOT_RULES,
+        slots.append({**rule.to_dict(), "slot": name,
+                      "tier": stack.effective_slot_tier(name, default=rule.tier),
+                      "builtin": name in model_stack.DEFAULT_SLOT_RULES,
                       "customized": bool(name in customized_slots or pin),
                       "mode": "pin" if pin else "native" if rule.prefer_native else "adaptive",
                       "policy": policy, "lineage": lineage, "previous_stable": previous_stable,
@@ -602,9 +604,50 @@ def _stale_literal_lock(patterns: Any, *anchors: str) -> bool:
     return bool(locked) and all(item.lower() in locked for item in items)
 
 
+def _sync_existing_slot_tiers(
+    cfg: dict[str, Any],
+    ms: Mapping[str, Any],
+    *,
+    prev_pool_slots: set[str] | frozenset[str] = frozenset(),
+) -> None:
+    """Persist explicit execution tiers and clear stale synced tiers on pool removal."""
+    raw_slots = ms.get("slots")
+    if not isinstance(raw_slots, dict):
+        return
+    stack = model_stack.ModelStack(config=cfg)
+    configured = stack.configured_tiers(include_disabled=True)
+    in_configured = {
+        name for tier_name in ("high", "mid", "low")
+        for name in configured.get(tier_name, ())
+    }
+    for key, entry in raw_slots.items():
+        if not isinstance(entry, dict):
+            continue
+        canon = model_stack.canonical_slot(str(key))
+        current_tier = str(entry.get("tier") or "").strip().lower()
+        if canon in in_configured:
+            entry["tier"] = stack.effective_slot_tier(canon)
+        elif current_tier in configured and canon not in configured[current_tier]:
+            eff = stack.effective_slot_tier(canon)
+            if eff != current_tier:
+                entry["tier"] = eff
+            elif canon in prev_pool_slots:
+                default_rule = model_stack.DEFAULT_SLOT_RULES.get(canon)
+                if default_rule is not None:
+                    entry["tier"] = default_rule.tier
+                else:
+                    entry.pop("tier", None)
+        elif canon in prev_pool_slots:
+            default_rule = model_stack.DEFAULT_SLOT_RULES.get(canon)
+            if default_rule is not None:
+                entry["tier"] = default_rule.tier
+            else:
+                entry.pop("tier", None)
+
+
 def _edit_slots(action: str, payload: Mapping[str, Any], cfg: dict[str, Any]) -> None:
     stack = model_stack.ModelStack(config=cfg)
-    rules, tiers = stack.rules(), stack.tiers()
+    rules = stack.rules()
     ms = _section(cfg, "model_stack")
     if action == "set_tiers":
         _check_fields(payload, {"tiers"})
@@ -612,12 +655,21 @@ def _edit_slots(action: str, payload: Mapping[str, Any], cfg: dict[str, Any]) ->
         if not isinstance(choices, Mapping) or not choices:
             raise ValueError("tiers must be a non-empty object")
         _check_fields(choices, set(model_stack.INTENT_TIERS))
+        prev_configured = stack.configured_tiers(include_disabled=True)
+        prev_pool_slots = {
+            name for tier_name in ("high", "mid", "low")
+            for name in prev_configured.get(tier_name, ())
+        }
         target = _section(ms, "tiers")
         for tier, names in choices.items():
-            slots = [_id({"slot": s}, "slot") for s in _string_list(names, tier)]
-            if any(s not in rules for s in slots) or len(set(slots)) != len(slots):
+            chosen = [_id({"slot": s}, "slot") for s in _string_list(names, tier)]
+            if any(s not in rules for s in chosen) or len(set(chosen)) != len(chosen):
                 raise ValueError(f"{tier} contains unknown or duplicate slots")
-            target[tier] = slots
+            for existing in list(target):
+                if existing != tier and existing.strip().lower() == tier:
+                    del target[existing]
+            target[tier] = chosen
+        _sync_existing_slot_tiers(cfg, ms, prev_pool_slots=prev_pool_slots)
         return
     name = _id(payload, "slot")
     slots, pins = _section(ms, "slots"), _section(ms, "pins")
@@ -1236,7 +1288,15 @@ function deletedBuiltins(){
 function tiers(){
   const inputs=tierNames.map(t=>input((state.tiers?.[t]||[]).join(', ')));
   return append(el('article'),el('h3','四档候选池'),el('small','填写槽位 ID，以逗号分隔。靠前的槽位优先。'),
-    form(tierNames.map((t,i)=>field(t,inputs[i])),'保存档位池',()=>mutate('set_tiers',{tiers:Object.fromEntries(tierNames.map((t,i)=>[t,inputs[i].value.split(',').map(s=>s.trim()).filter(Boolean)]))})));
+    form(tierNames.map((t,i)=>field(t,inputs[i])),'保存档位池',()=>{
+      const changed={};
+      for(const [i,tier] of tierNames.entries()){
+        const names=splitList(inputs[i].value);
+        if(JSON.stringify(names)!==JSON.stringify(state.tiers?.[tier]||[]))changed[tier]=names;
+      }
+      if(Object.keys(changed).length)mutate('set_tiers',{tiers:changed});
+      else notice('档位池未更改');
+    }));
 }
 function rule(pack){
   const pretty=value=>JSON.stringify(value,null,2);

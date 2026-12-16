@@ -7,8 +7,13 @@ import tempfile
 import unittest
 from unittest.mock import patch
 
-from hflow.contracts import FleetNode, RunnerHealth, RunnerTelemetryStats
-from hflow.resources import ResourceManager
+from hflow.contracts import FleetNode, RunnerHealth, RunnerProfile, RunnerTelemetryStats
+from hflow.resources import (
+    ResourceManager,
+    filter_quality_runners,
+    runner_tier,
+    spread_runners_by_bucket,
+)
 from hflow import v1_driver
 
 
@@ -440,6 +445,253 @@ class RunnerSelectionTests(ResourceTestCase):
             nodes.append(FleetNode("another", "another", online=True, available_clis=["agy"]))
             self.assertEqual([p.id for p in resources.healthy_runners(["agy"], fleet_nodes=nodes)], ["agy"])
             self.assertEqual(resources.healthy_runners(["agy"], fleet_nodes=[]), [])
+
+
+class TierAndSpreadTests(ResourceTestCase):
+    def _write_config(self, payload: dict) -> None:
+        (Path(os.environ["HFLOW_HOME"]) / "config.json").write_text(
+            json.dumps(payload),
+            encoding="utf-8",
+        )
+
+    def test_effective_slot_tier_promotes_cursor_mid_across_profile_spread_and_selection(self):
+        self._write_config({
+            "model_stack": {
+                "tiers": {"high": ["cursor-mid", "codex", "agy", "cursor-high"]},
+                "slots": {"cursor-mid": {"tier": "mid"}},
+            },
+        })
+
+        self.assertEqual(runner_tier("cursor-mid"), "high")
+        self.assertEqual(runner_tier("cursor"), "high")
+        self.assertEqual(runner_tier("cursor-mid:custom"), "high")
+
+        low_profiles = {
+            "cursor-mid": RunnerProfile(
+                id="cursor-mid",
+                adapter="headless",
+                binary="cursor-agent",
+                model_id="grok-4.7-xhigh",
+                model_family="grok",
+                tier="low",
+                quota_bucket="cursor",
+            ),
+        }
+        self.assertEqual(runner_tier("cursor-mid", low_profiles), "low")
+
+        blank_tier_profiles = {
+            "cursor-mid": RunnerProfile(
+                id="cursor-mid",
+                adapter="headless",
+                binary="cursor-agent",
+                model_id="grok-4.7-xhigh",
+                model_family="grok",
+                tier="",
+                quota_bucket="cursor",
+            ),
+        }
+        self.assertEqual(runner_tier("cursor-mid", blank_tier_profiles), "high")
+
+        profile = self.resources._profile("cursor-mid")
+        self.assertIsNotNone(profile)
+        self.assertEqual(profile.tier, "high")
+
+        high_candidates = ["cursor-mid", "codex", "agy", "cursor-high"]
+        self.assertEqual(
+            spread_runners_by_bucket(high_candidates, preserve_tier_order=True),
+            high_candidates,
+        )
+        resolved_profiles = {rid: self.resources._profile(rid) for rid in high_candidates}
+        self.assertTrue(all(p is not None for p in resolved_profiles.values()))
+        self.assertEqual(
+            spread_runners_by_bucket(
+                high_candidates,
+                profiles=resolved_profiles,
+                preserve_tier_order=True,
+            ),
+            high_candidates,
+        )
+
+        mixed_candidates = ["grok", "cursor-mid", "codex", "agy", "cursor-high"]
+        expected_mixed = ["cursor-mid", "codex", "agy", "cursor-high", "grok"]
+        self.assertEqual(
+            spread_runners_by_bucket(mixed_candidates, preserve_tier_order=True),
+            expected_mixed,
+        )
+        grok_profile = self.resources._profile("grok")
+        self.assertIsNotNone(grok_profile)
+        self.assertEqual(
+            spread_runners_by_bucket(
+                mixed_candidates,
+                profiles={**resolved_profiles, "grok": grok_profile},
+                preserve_tier_order=True,
+            ),
+            expected_mixed,
+        )
+
+        quality_ranked = filter_quality_runners(mixed_candidates, allow_low_tier=False)
+        self.assertEqual(quality_ranked[:4], high_candidates)
+        self.assertEqual(quality_ranked[-1], "grok")
+
+        self.seed_healthy("grok", "cursor-mid", "codex", "agy", "cursor-high")
+        self.assertEqual(
+            [
+                p.id
+                for p in self.resources.select_race_runners(
+                    ["grok", "cursor-mid", "codex"],
+                    count=3,
+                    exclude_low_tier=True,
+                )
+            ],
+            ["cursor-mid", "codex"],
+        )
+        self.assertEqual(
+            [
+                p.id
+                for p in self.resources.select_race_runners(
+                    ["grok", "cursor-mid", "codex"],
+                    count=3,
+                    allow_same_family=True,
+                    exclude_low_tier=True,
+                )
+            ],
+            ["cursor-mid", "codex", "grok"],
+        )
+
+    def test_slot_tier_override_without_tiers_section_remains_effective(self):
+        self._write_config({
+            "model_stack": {
+                "slots": {"claude": {"tier": "low"}},
+            },
+        })
+
+        self.assertEqual(runner_tier("claude"), "low")
+        self.assertEqual(runner_tier("claude:sonnet"), "low")
+
+        profile = self.resources._profile("claude")
+        self.assertIsNotNone(profile)
+        self.assertEqual(profile.tier, "low")
+
+        self.assertEqual(
+            spread_runners_by_bucket(["claude", "codex", "grok"], preserve_tier_order=True),
+            ["codex", "grok", "claude"],
+        )
+        self.assertEqual(
+            filter_quality_runners(["claude", "codex", "agy"], allow_low_tier=False),
+            ["codex", "agy"],
+        )
+
+    def test_filter_quality_runners_ranks_degraded_after_non_degraded_within_tier(self):
+        stats_telemetry = {
+            "codex": RunnerTelemetryStats("codex", total=6, reliability=0.95, degraded=True),
+            "agy": RunnerTelemetryStats("agy", total=6, reliability=0.75, degraded=False),
+            "grok": RunnerTelemetryStats("grok", total=6, reliability=0.99, degraded=False),
+        }
+        self.assertEqual(
+            filter_quality_runners(["codex", "agy", "grok"], telemetry=stats_telemetry),
+            ["agy", "codex", "grok"],
+        )
+
+        dict_telemetry = {
+            "codex": {"total": 5, "reliability": 0.40, "degraded": True},
+            "agy": {"total": 3, "reliability": 0.35, "degraded": False},
+            "grok": {"total": 3, "reliability": 0.60, "degraded": False},
+        }
+        self.assertEqual(
+            filter_quality_runners(
+                ["codex", "agy", "grok"],
+                telemetry=dict_telemetry,
+                min_count=2,
+                min_families=2,
+            ),
+            ["agy", "codex", "grok"],
+        )
+
+        self._write_config({
+            "model_stack": {
+                "tiers": {"high": ["codex", "cursor-mid", "agy"]},
+                "slots": {"cursor-mid": {"tier": "mid"}},
+            },
+        })
+        codex_degraded = {
+            "codex": RunnerTelemetryStats("codex", total=6, reliability=0.95, degraded=True),
+        }
+        self.assertEqual(
+            filter_quality_runners(
+                ["codex", "cursor-mid", "agy", "grok"],
+                telemetry=codex_degraded,
+            ),
+            ["cursor-mid", "agy", "codex", "grok"],
+        )
+
+        self.seed_healthy("codex", "cursor-mid", "agy", "grok")
+        with patch.object(
+            self.ledger,
+            "summarize_runner_telemetry",
+            create=True,
+            side_effect=lambda *, group_by="runner": codex_degraded if group_by == "runner" else {},
+        ):
+            selected = self.resources.select_race_runners(
+                ["codex", "cursor-mid", "agy", "grok"],
+                count=2,
+                exclude_low_tier=True,
+            )
+        self.assertEqual([p.id for p in selected], ["cursor-mid", "agy"])
+
+    def test_runner_is_degraded_and_failover_tier_honors_configured_high_pool(self):
+        from hflow.resources import rank_failover_candidates, runner_is_degraded
+
+        self.assertTrue(runner_is_degraded("codex", {"codex": {"degraded": True}}))
+        self.assertFalse(runner_is_degraded("codex", {"codex": {"degraded": False}}))
+        self.assertFalse(runner_is_degraded("codex", {}))
+
+        self._write_config({
+            "model_stack": {
+                "tiers": {"high": ["cursor-mid", "codex", "agy"]},
+                "slots": {"cursor-mid": {"tier": "mid"}},
+            },
+        })
+        ranked = rank_failover_candidates(
+            "codex",
+            ["grok", "cursor-mid"],
+            profiles=None,
+            bucket_fn=lambda r: {"codex": "openai", "grok": "magpie", "cursor-mid": "cursor"}[r],
+            family_fn=lambda r: {"codex": "openai", "grok": "grok", "cursor-mid": "grok"}[r],
+        )
+        self.assertEqual(ranked, ["cursor-mid", "grok"])
+
+        # Explicit slot:model inherits the slot's configured effective high tier.
+        explicit_prof = self.resources._profile("cursor-mid:grok-4.7-xhigh")
+        self.assertIsNotNone(explicit_prof)
+        self.assertEqual(explicit_prof.tier, "high")
+
+        # select_failover_runner and select_race_runners prefer healthy mid grok over degraded high cursor-high.
+        self.seed_healthy("agy", "cursor-high", "grok", "codex")
+        degraded_ch = {
+            "cursor-high": RunnerTelemetryStats("cursor-high", total=6, reliability=0.25, degraded=True),
+            "grok": RunnerTelemetryStats("grok", total=6, reliability=0.95, degraded=False),
+            "codex": RunnerTelemetryStats("codex", total=6, reliability=0.90, degraded=False),
+        }
+        with patch.object(
+            self.ledger,
+            "summarize_runner_telemetry",
+            create=True,
+            side_effect=lambda *, group_by="runner": degraded_ch if group_by == "runner" else {},
+        ):
+            picked = self.resources.select_failover_runner(
+                "agy",
+                ["grok", "cursor-high"],
+                exclude_families={"gemini"},
+            )
+            self.assertIsNotNone(picked)
+            self.assertEqual(picked.id, "grok")
+            race_selected = self.resources.select_race_runners(
+                ["cursor-high", "grok", "codex"],
+                count=2,
+                min_reliability=0.65,
+                exclude_low_tier=True,
+            )
+            self.assertEqual([p.id for p in race_selected], ["codex", "grok"])
 
 
 class VerificationTests(ResourceTestCase):

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from collections import deque
+from collections.abc import Mapping
 from concurrent.futures import CancelledError, FIRST_COMPLETED, Future, ThreadPoolExecutor, wait as wait_futures
 from contextlib import nullcontext
 from dataclasses import dataclass, field, replace
@@ -558,8 +559,12 @@ class FormationOrchestrator:
                     return rule_fam
         return runner_family(runner)
 
-    def _interleave_quota_buckets(self, runners: list[str]) -> list[str]:
-        return resources_module.spread_runners_by_bucket(runners, self._profiles, preserve_tier_order=True)
+    def _interleave_quota_buckets(
+        self, runners: list[str], *, stack: model_stack.ModelStack | None = None,
+    ) -> list[str]:
+        return resources_module.spread_runners_by_bucket(
+            runners, self._profiles, preserve_tier_order=True, stack=stack,
+        )
 
     def _quality_telemetry(self) -> dict[str, Any]:
         if self.resources is not None:
@@ -570,6 +575,59 @@ class FormationOrchestrator:
             except Exception:
                 pass
         return {}
+
+    def _explicit_runner_ids(self) -> set[str]:
+        explicit: set[str] = set()
+        for item in (self.spec.fleet.pinned_runner, *self.spec.runners):
+            if not item:
+                continue
+            explicit.add(item)
+            explicit.add(_runner_id(item))
+        return explicit
+
+    def _runner_is_degraded(
+        self,
+        runner: str,
+        telemetry: dict[str, Any],
+        stack: model_stack.ModelStack,
+    ) -> bool:
+        return resources_module.runner_is_degraded(
+            runner, telemetry, profiles=self._profiles, stack=stack,
+        )
+
+    def _place_degraded_runners(
+        self, runners: list[str], *, turbo: bool, telemetry: dict[str, Any] | None = None,
+    ) -> list[str]:
+        """Keep healthy runners ahead of empirical degraded ones.
+
+        Empty telemetry or an all-healthy pool keeps the previous order, including Turbo
+        quota interleave. Explicitly requested runners stay in the non-degraded group so
+        a pinned slot is not silently moved. Turbo interleaves each group separately:
+        a degraded high-tier slot such as ``cursor-high`` cannot round-robin ahead of a
+        healthy slot such as ``cursor-mid`` in the same quota bucket.
+        """
+        if not runners:
+            return runners
+        if telemetry is None:
+            telemetry = self._quality_telemetry()
+        stack = model_stack.ModelStack()
+        if not telemetry:
+            return self._interleave_quota_buckets(runners, stack=stack) if turbo else runners
+        explicit = self._explicit_runner_ids()
+        front: list[str] = []
+        back: list[str] = []
+        for runner in runners:
+            pinned = runner in explicit or _runner_id(runner) in explicit
+            if pinned or not self._runner_is_degraded(runner, telemetry, stack):
+                front.append(runner)
+            else:
+                back.append(runner)
+        if not turbo:
+            return front + back
+        ordered = self._interleave_quota_buckets(front, stack=stack)
+        if back:
+            ordered.extend(self._interleave_quota_buckets(back, stack=stack))
+        return ordered
 
     def _runner_quality_rank(self, runner: str, telemetry: dict[str, Any]) -> tuple[int, float]:
         tier = resources_module.runner_tier(runner, self._profiles)
@@ -724,7 +782,7 @@ class FormationOrchestrator:
             profiles = eligible_profiles
         self._profiles.update((profile.id, profile) for profile in profiles)
         runners = [profile.id for profile in profiles]
-        return self._interleave_quota_buckets(runners) if self._is_turbo() else runners
+        return self._place_degraded_runners(runners, turbo=self._is_turbo())
 
     def _race_runners(self, pool: list[str], *, preview: bool = False) -> list[str]:
         requested = self.spec.runners
@@ -736,14 +794,15 @@ class FormationOrchestrator:
             requested_ids = {*requested, *map(_runner_id, requested)}
             pool = [runner for runner in pool if runner in requested_ids]
         else:
+            telemetry = self._quality_telemetry()
             pool = resources_module.filter_quality_runners(
-                pool, profiles=self._profiles, telemetry=self._quality_telemetry(),
+                pool, profiles=self._profiles, telemetry=telemetry,
                 min_reliability=min_reliability, min_samples=DEFAULT_MIN_RELIABILITY_SAMPLES,
                 allow_low_tier=False, explicit_runners=(), min_count=2,
                 min_families=0 if allow_same else 2, family_fn=self._family,
             )
             if turbo:
-                pool = self._interleave_quota_buckets(pool)
+                pool = self._place_degraded_runners(pool, turbo=True, telemetry=telemetry)
         default_count = qcfg.get("race_candidates", TURBO_DEFAULT_RACE_CANDIDATES) if turbo else 3
         desired = len(self.spec.hypotheses) or len(requested) or default_count
         count = max(2, min(MAX_CONCURRENT_JOBS if turbo else DEFAULT_MAX_CONCURRENT_JOBS, desired))
@@ -3155,14 +3214,15 @@ class FormationOrchestrator:
         runners = self._race_runners(pool)
         if len(runners) < 2:
             raise RuntimeError("Fewer than two eligible race runners remain available")
+        telemetry = self._quality_telemetry()
         failover_pool = resources_module.filter_quality_runners(
-            pool, profiles=self._profiles, telemetry=self._quality_telemetry(),
+            pool, profiles=self._profiles, telemetry=telemetry,
             min_reliability=min_quality_reliability, min_samples=DEFAULT_MIN_RELIABILITY_SAMPLES,
             allow_low_tier=False, explicit_runners=self.spec.runners, min_count=2,
             min_families=0 if self.spec.allow_same_family_race else 2, family_fn=self._family,
         )
         if self._is_turbo():
-            failover_pool = self._interleave_quota_buckets(failover_pool)
+            failover_pool = self._place_degraded_runners(failover_pool, turbo=True, telemetry=telemetry)
         turbo = qcfg if self._is_turbo() else {}
         names = [f"candidate-{index}" for index in range(1, len(runners) + 1)]
         prepared = self._prepare_worktrees_parallel(names, self.base_sha, self.repo) if turbo.get("parallel_worktree_prep") else []
@@ -4128,7 +4188,24 @@ class FormationOrchestrator:
         records = {task.id: task for task in board.tasks}
         handoffs: dict[str, dict[str, Any]] = {}
         active_runner_counts: dict[str, int] = {}
-        dispatch_seq = 0
+        assigned_runner_counts: dict[str, int] = {}
+        decompose_telemetry = self._quality_telemetry()
+        decompose_stack = model_stack.ModelStack() if decompose_telemetry else None
+        decompose_explicit = self._explicit_runner_ids()
+        degraded_cache: dict[str, bool] = {}
+
+        def is_degraded(runner: str) -> bool:
+            if not decompose_telemetry or decompose_stack is None:
+                return False
+            rid = _runner_id(runner)
+            if runner in decompose_explicit or rid in decompose_explicit:
+                return False
+            cached = degraded_cache.get(rid)
+            if cached is not None:
+                return cached
+            flag = self._runner_is_degraded(runner, decompose_telemetry, decompose_stack)
+            degraded_cache[rid] = flag
+            return flag
 
         def _shard_changed_files(work_dir: str, old_sha: str, new_sha: str) -> list[str]:
             if not old_sha or not new_sha or old_sha == new_sha or not _is_repository(work_dir):
@@ -4202,7 +4279,10 @@ class FormationOrchestrator:
                 ]
             return ["并发协作：完工前可用 `hflow note add` 记录关键接口或变更摘要供下游分片直接衔接。"]
 
-        def _pick_balanced_runner(candidates: list[str], seq: int) -> str:
+        def _pick_balanced_runner(candidates: list[str]) -> str:
+            # Waves rotate through assigned_runner_counts; equal assignment counts keep
+            # configured priority (item index), and non-explicit degraded runners lose
+            # to healthy candidates even when their quota bucket is idle.
             if len(candidates) <= 1:
                 return candidates[0]
             bucket_counts: dict[str, int] = {}
@@ -4211,13 +4291,14 @@ class FormationOrchestrator:
                     b_key = resources_module.runner_quota_bucket(r_key, self._profiles)
                     if b_key:
                         bucket_counts[b_key] = bucket_counts.get(b_key, 0) + cnt
-            total = len(candidates)
             return min(
                 enumerate(candidates),
                 key=lambda item: (
+                    1 if is_degraded(item[1]) else 0,
                     active_runner_counts.get(_runner_id(item[1]), 0),
                     bucket_counts.get(resources_module.runner_quota_bucket(item[1], self._profiles), 0),
-                    (item[0] - seq) % total,
+                    assigned_runner_counts.get(_runner_id(item[1]), 0),
+                    item[0],
                 ),
             )[1]
 
@@ -4230,7 +4311,6 @@ class FormationOrchestrator:
             prepared_worktree: tuple[str, str] | None = None,
             fixed_runner: bool = False,
         ) -> _Attempt:
-            nonlocal dispatch_seq
             with self._failover_lock:
                 exhausted_runners = set(self._exhausted_runners)
                 exhausted_buckets = set(self._exhausted_buckets)
@@ -4262,10 +4342,9 @@ class FormationOrchestrator:
                         r for r in healthy_pool
                         if resources_module.runner_quota_bucket(r, self._profiles) not in exhausted_buckets
                     ] or healthy_pool
-                    runner = _pick_balanced_runner(fresh_pool, dispatch_seq)
+                    runner = _pick_balanced_runner(fresh_pool)
                 else:
-                    runner = _pick_balanced_runner(pool, dispatch_seq)
-            dispatch_seq += 1
+                    runner = _pick_balanced_runner(pool)
             use_shared_dir = shared and not force_isolated
             work_dir, shard_branch = (
                 (integration_dir, branch)
@@ -4285,6 +4364,8 @@ class FormationOrchestrator:
                 planned_jobs=planned_jobs,
                 extra_constraints=_peer_collab_constraints(task),
             )
+            rid = _runner_id(runner)
+            assigned_runner_counts[rid] = assigned_runner_counts.get(rid, 0) + 1
             self._board_status(task.id, "running", active_attempt_id=attempt.task.attempt_id)
             return attempt
 

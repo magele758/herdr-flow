@@ -246,6 +246,20 @@ class RunnerSelectionTests(OfflineTestCase):
         run._profiles.update(profiles)
         self.assertEqual(run._interleave_quota_buckets(candidates), tier_order)
 
+    def test_turbo_race_spreads_degraded_admissions_after_healthy_runners(self):
+        self.write_config({"turbo": {"min_quality_reliability": 0.1}})
+        run = FormationOrchestrator(self.spec(profile="turbo", formation="race"), None)
+        run._profiles.update({
+            "cursor-mid": offline_runner("cursor-mid", "grok", tier="high"),
+            "cursor-high": offline_runner("cursor-high", "claude", tier="high"),
+            "grok": offline_runner("grok", "grok", tier="mid"),
+            "agy": offline_runner("agy", "gemini", tier="mid"),
+        })
+        telemetry = {"cursor-high": {"total": 6, "reliability": 0.4, "degraded": True}}
+        with patch.object(run, "_quality_telemetry", return_value=telemetry):
+            selected = run._race_runners(list(run._profiles))
+        self.assertEqual(selected, ["cursor-mid", "agy", "cursor-high"])
+
     def test_quality_admission_explicit_override_and_graceful_degradation(self):
         profiles = {
             "codex": offline_runner("codex", "openai", tier="high"),
@@ -288,6 +302,44 @@ class RunnerSelectionTests(OfflineTestCase):
                                             resources=manager)
                 run._profiles.update(profiles)
                 self.assertEqual(run._race_runners(pool), formation_selected)
+
+    def test_interleave_quota_buckets_promotes_high_tier_cursor_mid_over_slot_mid_tier(self):
+        self.write_config({
+            "model_stack": {
+                "tiers": {"high": ["cursor-mid", "codex", "agy", "cursor-high", "claude"]},
+                "slots": {"cursor-mid": {"tier": "mid"}},
+            }
+        })
+        stack = ModelStack()
+        self.assertEqual(stack.rules()["cursor-mid"].tier, "mid")
+        self.assertEqual(stack.effective_slot_tier("cursor-mid"), "high")
+        self.assertEqual(resources.runner_tier("cursor-mid"), "high")
+
+        candidates = ["cursor-mid", "codex", "agy", "cursor-high", "claude", "grok", "cursor-sonnet", "omp"]
+        expected = ["cursor-mid", "codex", "agy", "claude", "cursor-high", "grok", "cursor-sonnet", "omp"]
+
+        run = FormationOrchestrator(self.spec(profile="turbo", formation="decompose"), None)
+        self.assertEqual(run._profiles, {})
+        empty_profile_order = run._interleave_quota_buckets(candidates)
+        self.assertEqual(empty_profile_order, expected)
+        self.assertEqual(empty_profile_order[0], "cursor-mid")
+        self.assertLess(empty_profile_order.index("cursor-mid"), empty_profile_order.index("cursor-high"))
+
+        ledger = Ledger(self.root / "ledger.db")
+        manager = resources.ResourceManager(ledger, model_stack_instance=ModelStack(catalog=CatalogSnapshot()))
+        with patch.object(v1_driver, "cursor_agent_is_unified", return_value=False):
+            resolved_profiles = {runner: manager._profile(runner) for runner in candidates}
+        self.assertTrue(all(profile is not None for profile in resolved_profiles.values()))
+        self.assertEqual(resolved_profiles["cursor-mid"].tier, "high")
+        self.assertEqual(resolved_profiles["cursor-high"].tier, "high")
+        self.assertEqual(resolved_profiles["cursor-mid"].quota_bucket, "cursor")
+        self.assertEqual(resolved_profiles["cursor-high"].quota_bucket, "cursor")
+
+        run._profiles.update(resolved_profiles)
+        populated_order = run._interleave_quota_buckets(candidates)
+        self.assertEqual(populated_order, expected)
+        self.assertEqual(populated_order[0], "cursor-mid")
+        self.assertLess(populated_order.index("cursor-mid"), populated_order.index("cursor-high"))
 
 
 class GitTestCase(OfflineTestCase):
@@ -1337,6 +1389,146 @@ class TurboFormationTests(GitTestCase):
         events = self.ledger.list_events(run.run_id, event_types=["escalation.triggered", "speculative.won"])
         self.assertEqual([event.type for event in events], ["escalation.triggered"])
         self.assertEqual(events[0].payload["reason"], "same_shard_failure_after_retry")
+
+    def _write_cursor_mid_high_tier_config(self, *, high_tier=None, disabled_slots=None):
+        model_stack_cfg = {
+            "tiers": {"high": list(high_tier or ["cursor-mid", "codex", "agy", "cursor-high", "claude"])},
+            "slots": {"cursor-mid": {"tier": "mid"}},
+        }
+        if disabled_slots:
+            model_stack_cfg["disabled_slots"] = list(disabled_slots)
+        self.write_config({"model_stack": model_stack_cfg})
+
+    def _seed_degraded_high_tier_telemetry(self):
+        degraded_slots = ("cursor-high", "claude")
+        healthy_slots = ("cursor-mid", "codex", "agy", "cursor-sonnet", "grok", "omp", "omp-glm", "cursor-glm")
+        with patch.object(v1_driver, "cursor_agent_is_unified", return_value=False):
+            for slot in degraded_slots:
+                runner_id = resources._runner_id(slot)
+                profile = self.manager._profile(runner_id)
+                self.assertIsNotNone(profile, slot)
+                for _ in range(6):
+                    self.ledger.record_runner_telemetry(
+                        runner_id=profile.id, ok=False, cli=profile.binary,
+                        model_id=profile.model_id, model_family=profile.model_family,
+                        failure_domain="runtime",
+                    )
+            for slot in healthy_slots:
+                runner_id = resources._runner_id(slot)
+                profile = self.manager._profile(runner_id)
+                self.assertIsNotNone(profile, slot)
+                # Give mid-tier same-family grok higher empirical reliability than cursor-mid so
+                # race proves cursor-mid wins via effective high-tier promotion, not reliability alone.
+                successes = 12 if slot == "grok" else 6
+                for _ in range(successes):
+                    self.ledger.record_runner_telemetry(
+                        runner_id=profile.id, ok=True, cli=profile.binary,
+                        model_id=profile.model_id, model_family=profile.model_family,
+                    )
+
+    def test_turbo_runners_keep_cursor_mid_first_and_demote_degraded_behind_healthy(self):
+        self._write_cursor_mid_high_tier_config()
+        self._seed_degraded_high_tier_telemetry()
+        self.worker.available_runners = None
+        present = {"cursor-agent", "codex", "claude", "agy", "grok", "omp"}
+        degraded = {"cursor-high", "claude"}
+
+        with patch("hflow.formations.shutil.which", side_effect=lambda cmd: f"/fake/{cmd}" if cmd in present else None), \
+                patch.object(v1_driver, "cursor_agent_is_unified", return_value=False):
+            with self.subTest(order="cursor_mid_first"):
+                run = self.orchestrator("decompose", complexity="complex")
+                ordered = run._runners()
+                self.assertEqual(run._profiles["cursor-mid"].tier, "high")
+                self.assertEqual(ordered[0], "cursor-mid")
+                self.assertEqual(set(ordered[-2:]), degraded)
+                self.assertTrue(degraded.isdisjoint(ordered[:-2]))
+                self.assertEqual(ordered[:3], ["cursor-mid", "codex", "agy"])
+
+            with self.subTest(order="degraded_cursor_high_listed_first_in_same_bucket"):
+                self._write_cursor_mid_high_tier_config(
+                    high_tier=["cursor-high", "codex", "agy", "cursor-mid", "claude"],
+                )
+                run = self.orchestrator("decompose", complexity="complex")
+                ordered = run._runners()
+                self.assertEqual(run._profiles["cursor-mid"].tier, "high")
+                self.assertEqual(run._profiles["cursor-mid"].quota_bucket, "cursor")
+                self.assertEqual(run._profiles["cursor-high"].quota_bucket, "cursor")
+                self.assertEqual(set(ordered[-2:]), degraded)
+                self.assertTrue(degraded.isdisjoint(ordered[:-2]))
+                self.assertEqual(ordered[:3], ["codex", "agy", "cursor-mid"])
+                self.assertLess(ordered.index("cursor-mid"), ordered.index("cursor-high"))
+                self.assertLess(ordered.index("cursor-mid"), ordered.index("claude"))
+
+    def test_turbo_decompose_picks_cursor_mid_first_and_wraps_healthy_without_degraded(self):
+        self._write_cursor_mid_high_tier_config()
+        self._seed_degraded_high_tier_telemetry()
+        self.worker.available_runners = None
+        # 5 CLIs yield 6 healthy runners + 2 degraded (cursor-high, claude) across 8 concurrent shards,
+        # forcing healthy runners to wrap around while degraded runners stay at 0 shards.
+        present = {"cursor-agent", "codex", "claude", "agy", "grok"}
+        subtasks = [{"id": f"s{index}", "paths": [f"s{index}.txt"]} for index in range(1, 9)]
+        shard_ids = {task["id"] for task in subtasks}
+        degraded = {"cursor-high", "claude"}
+
+        with patch("hflow.formations.shutil.which", side_effect=lambda cmd: f"/fake/{cmd}" if cmd in present else None), \
+                patch.object(v1_driver, "cursor_agent_is_unified", return_value=False):
+            for complexity in ("medium", "complex"):
+                with self.subTest(complexity=complexity):
+                    run = self.orchestrator(
+                        "decompose", complexity=complexity, subtasks=subtasks,
+                        fleet={"local_max_concurrent_override": 8},
+                    )
+                    result = run.execute()
+                    self.assertTrue(result["ok"], result)
+                    self.assertEqual(run._profiles["cursor-mid"].tier, "high")
+                    self.assertEqual(len(run._active_pool), 8)
+                    self.assertEqual(run._active_pool[0], "cursor-mid")
+                    self.assertEqual(set(run._active_pool[-2:]), degraded)
+                    picked = [
+                        row["runner"] for row in self.ledger.list_attempts(result["run_id"])
+                        if row["task_id"] in shard_ids
+                    ]
+                    self.assertEqual(len(picked), 8)
+                    self.assertEqual(picked[0], "cursor-mid")
+                    self.assertTrue(degraded.isdisjoint(picked), picked)
+                    self.assertEqual(set(picked), set(run._active_pool[:-2]))
+                    self.assertGreaterEqual(max(picked.count(runner) for runner in set(picked)), 2)
+
+    def test_turbo_race_selects_high_tier_cursor_mid_and_excludes_degraded_runners(self):
+        self._write_cursor_mid_high_tier_config()
+        self._seed_degraded_high_tier_telemetry()
+        self.worker.available_runners = None
+        present = {"cursor-agent", "codex", "claude", "agy", "grok", "omp"}
+        degraded = {"cursor-high", "claude"}
+
+        with patch("hflow.formations.shutil.which", side_effect=lambda cmd: f"/fake/{cmd}" if cmd in present else None), \
+                patch.object(v1_driver, "cursor_agent_is_unified", return_value=False):
+            probe_run = self.orchestrator("race")
+            pool = probe_run._runners()
+            self.assertEqual(probe_run._profiles["cursor-mid"].tier, "high")
+            self.assertEqual(probe_run._race_runners(pool), ["cursor-mid", "codex", "agy", "cursor-sonnet"])
+
+            run = self.orchestrator("race")
+            result = run.execute()
+            self.assertTrue(result["ok"], result)
+            self.assertEqual(result["outcome"], "Best")
+            picked = [
+                row["runner"] for row in self.ledger.list_attempts(result["run_id"])
+                if row["role"] == "candidate"
+            ]
+            self.assertEqual(picked, ["cursor-mid", "codex", "agy", "cursor-sonnet"])
+            self.assertEqual([candidate["runner"] for candidate in result["candidates"]], picked)
+            self.assertEqual(picked[0], "cursor-mid")
+            self.assertEqual([run._family(runner) for runner in picked], ["grok", "openai", "gemini", "claude"])
+            self.assertTrue(degraded.isdisjoint(picked))
+            self.assertEqual(len(self.worker.audits), len(picked))
+            self.assertTrue(degraded.isdisjoint(auditor for _, auditor, *_ in self.worker.audits))
+
+            # Even without a healthy mid-tier claude substitute, degraded high-tier claude/cursor-high stay excluded.
+            self._write_cursor_mid_high_tier_config(disabled_slots=["cursor-sonnet"])
+            strict_run = self.orchestrator("race")
+            strict_pool = strict_run._runners()
+            self.assertEqual(strict_run._race_runners(strict_pool), ["cursor-mid", "codex", "agy"])
 
 
 class TurboCliTests(OfflineTestCase):

@@ -532,9 +532,14 @@ _TIER_INDEX = {"high": 0, "mid": 1, "low": 2}
 _UNKNOWN_FAMILIES = {"", "unknown", "any", "mock"}
 
 
-def runner_tier(runner_id: str, profiles: dict[str, RunnerProfile] | None = None) -> str:
+def runner_tier(
+    runner_id: str,
+    profiles: dict[str, RunnerProfile] | None = None,
+    *,
+    stack: model_stack.ModelStack | None = None,
+) -> str:
     """Return the logical tier (``high``/``mid``/``low``) for a runner slot."""
-    return _runner_tier(_runner_id(runner_id), profiles)
+    return _runner_tier(_runner_id(runner_id), profiles, stack)
 
 
 def _runner_slot_rule(base: str, stack: model_stack.ModelStack | None) -> model_stack.SlotRule | None:
@@ -551,14 +556,39 @@ def _runner_tier(
     if profiles and rid in profiles and profiles[rid].tier:
         return profiles[rid].tier
     base = rid.partition(":")[0]
-    rule = _runner_slot_rule(base, stack)
-    if rule is not None and rule.tier:
-        return rule.tier
-    return _BUILTINS[base][0] if base in _BUILTINS else "mid"
+    default = _BUILTINS[base][0] if base in _BUILTINS else "mid"
+    stack = stack if stack is not None else model_stack.ModelStack()
+    return stack.effective_slot_tier(base, default=default)
 
 
 def _tier_rank(tier: str) -> int:
     return _TIER_INDEX.get(tier, len(_TIER_INDEX))
+
+
+def _runner_telemetry_metrics(
+    runner_id: str,
+    telemetry: Mapping[str, RunnerTelemetryStats | Mapping[str, Any]] | None = None,
+    *,
+    profiles: dict[str, RunnerProfile] | None = None,
+    stack: model_stack.ModelStack | None = None,
+) -> tuple[int, float, bool]:
+    """Return ``(samples, reliability, degraded)`` for a runner, preferring model telemetry."""
+    profile = profiles.get(_runner_id(runner_id)) if profiles else None
+    stat = _runner_telemetry_stat(runner_id, telemetry, profile, stack)
+    prior = model_stack.DEFAULT_RELIABILITY_PRIOR
+    if isinstance(stat, Mapping):
+        return (
+            int(stat.get("total", stat.get("samples", 0))),
+            float(stat.get("reliability", prior)),
+            bool(stat.get("degraded", False)),
+        )
+    if stat is not None:
+        return (
+            int(getattr(stat, "total", getattr(stat, "samples", 0))),
+            float(getattr(stat, "reliability", prior)),
+            bool(getattr(stat, "degraded", False)),
+        )
+    return 0, prior, False
 
 
 def runner_reliability_info(
@@ -569,14 +599,24 @@ def runner_reliability_info(
     stack: model_stack.ModelStack | None = None,
 ) -> tuple[int, float]:
     """Return sample count and reliability, preferring telemetry for the runner's model."""
-    profile = profiles.get(_runner_id(runner_id)) if profiles else None
-    stat = _runner_telemetry_stat(runner_id, telemetry, profile, stack)
-    prior = model_stack.DEFAULT_RELIABILITY_PRIOR
-    if isinstance(stat, Mapping):
-        return int(stat.get("total", stat.get("samples", 0))), float(stat.get("reliability", prior))
-    if stat is not None:
-        return int(stat.total), float(stat.reliability)
-    return 0, prior
+    samples, reliability, _ = _runner_telemetry_metrics(
+        runner_id, telemetry, profiles=profiles, stack=stack,
+    )
+    return samples, reliability
+
+
+def runner_is_degraded(
+    runner_id: str,
+    telemetry: Mapping[str, RunnerTelemetryStats | Mapping[str, Any]] | None = None,
+    *,
+    profiles: dict[str, RunnerProfile] | None = None,
+    stack: model_stack.ModelStack | None = None,
+) -> bool:
+    """Return whether empirical telemetry marks a runner or its resolved model degraded."""
+    _, _, degraded = _runner_telemetry_metrics(
+        runner_id, telemetry, profiles=profiles, stack=stack,
+    )
+    return degraded
 
 
 def _runner_telemetry_stat(
@@ -646,9 +686,9 @@ def filter_quality_runners(
     stack = stack if stack is not None else model_stack.ModelStack()
     get_tier = tier_fn or (lambda rid: _runner_tier(rid, profiles, stack))
     get_family = family_fn or (lambda rid: _runner_family(rid, profiles, stack=stack))
-    strict: list[tuple[tuple[int, float, int], str, str]] = []
-    relaxed_reliability = []
-    all_candidates = []
+    strict: list[tuple[tuple[int, int, float, int], str, str]] = []
+    relaxed_reliability: list[tuple[tuple[int, int, float, int], str, str]] = []
+    all_candidates: list[tuple[tuple[int, int, float, int], str, str]] = []
     seen: set[str] = set()
     for index, candidate in enumerate(candidates):
         rid = _runner_id(candidate)
@@ -656,8 +696,10 @@ def filter_quality_runners(
             continue
         seen.add(rid)
         tier = get_tier(rid)
-        samples, reliability = runner_reliability_info(candidate, telemetry, profiles=profiles, stack=stack)
-        entry = ((_tier_rank(tier), -round(reliability, 4), index), candidate, rid)
+        samples, reliability, degraded = _runner_telemetry_metrics(
+            candidate, telemetry, profiles=profiles, stack=stack,
+        )
+        entry = ((_tier_rank(tier), 1 if degraded else 0, -round(reliability, 4), index), candidate, rid)
         all_candidates.append(entry)
         explicit = rid in explicit_ids
         if explicit or allow_low_tier or tier != "low":
@@ -665,7 +707,7 @@ def filter_quality_runners(
             if explicit or not (samples >= min_samples and reliability < min_reliability):
                 strict.append(entry)
 
-    def meets_minima(entries: list[tuple[tuple[int, float, int], str, str]]) -> bool:
+    def meets_minima(entries: list[tuple[tuple[int, int, float, int], str, str]]) -> bool:
         if len(entries) < min_count:
             return False
         if min_families <= 0:
@@ -708,16 +750,18 @@ def spread_runners_by_bucket(
     profiles: dict[str, RunnerProfile] | None = None,
     *,
     preserve_tier_order: bool = True,
+    stack: model_stack.ModelStack | None = None,
 ) -> list[str]:
     """Round-robin quota buckets in first-seen order, within each tier by default."""
     tier_buckets: dict[int, dict[str, deque[str]]] = {}
     seen: set[str] = set()
+    resolved_stack = stack if stack is not None else (model_stack.ModelStack() if preserve_tier_order else None)
     for candidate in candidates:
         runner_id = _runner_id(candidate)
         if not runner_id or runner_id in seen:
             continue
         seen.add(runner_id)
-        rank = _tier_rank(runner_tier(runner_id, profiles)) if preserve_tier_order else 0
+        rank = _tier_rank(runner_tier(runner_id, profiles, stack=resolved_stack)) if preserve_tier_order else 0
         buckets = tier_buckets.setdefault(rank, {})
         bucket = runner_quota_bucket(runner_id, profiles)
         buckets.setdefault(bucket, deque()).append(candidate)
@@ -762,14 +806,25 @@ def rank_failover_candidates(
     tried_set = {_runner_id(r) for r in tried_runners if r} | {failed_id}
     get_bucket = bucket_fn or (lambda r: runner_quota_bucket(r, profiles))
 
+    failover_stack = model_stack.ModelStack() if tier_fn is None else None
+
     def failover_tier(rid: str) -> str:
-        # Preserve v1 built-in tier alignment when called without resolved profiles
-        # (callers with resolved profiles or custom tier_fn get ModelStack tiers).
+        # Preserve v1 built-in tier alignment unless a profile tier or explicit
+        # model_stack.tiers membership overrides it.
         profile = profiles.get(rid) if profiles else None
-        builtin = _BUILTINS.get(rid.partition(":")[0])
-        if builtin is not None and (profile is None or not profile.tier):
+        if profile is not None and profile.tier:
+            return profile.tier
+        base = rid.partition(":")[0]
+        canon = model_stack.canonical_slot(base)
+        if failover_stack is not None:
+            configured = failover_stack.configured_tiers(include_disabled=True)
+            if any(canon in configured.get(t, ()) for t in ("high", "mid", "low")):
+                builtin_default = _BUILTINS[base][0] if base in _BUILTINS else "mid"
+                return failover_stack.effective_slot_tier(base, default=builtin_default)
+        builtin = _BUILTINS.get(base)
+        if builtin is not None:
             return builtin[0]
-        return runner_tier(rid, profiles)
+        return runner_tier(rid, profiles, stack=failover_stack)
 
     get_tier = tier_fn or failover_tier
     get_family = family_fn or (lambda rid: _runner_family(rid, profiles))
@@ -896,8 +951,6 @@ class ResourceManager:
         prior = model_stack.DEFAULT_RELIABILITY_PRIOR
         if quality_gate:
             stat = _runner_telemetry_stat(profile.id, telemetry, profile, stack)
-            if isinstance(stat, Mapping):
-                return (int(bool(stat.get("degraded"))), -round(float(stat.get("reliability", prior)), 4), index)
         else:
             executor = stack.runner_executor(profile.id)
             cli = executor[0] if executor is not None else profile.binary
@@ -911,8 +964,12 @@ class ResourceManager:
                 stat = telemetry.get(profile.id)
         if stat is None:
             return (0, -prior, index)
-        degraded = bool(getattr(stat, "degraded", False))
-        reliability = float(getattr(stat, "reliability", prior))
+        if isinstance(stat, Mapping):
+            degraded = bool(stat.get("degraded", False))
+            reliability = float(stat.get("reliability", prior))
+        else:
+            degraded = bool(getattr(stat, "degraded", False))
+            reliability = float(getattr(stat, "reliability", prior))
         return (1 if degraded else 0, -round(reliability, 4), index)
 
     def _profile(self, runner_id: str) -> RunnerProfile | None:
@@ -969,6 +1026,7 @@ class ResourceManager:
         has_exec_policy = bool(meta.get("disabled_models") or stack._global_exclude_patterns())
         if configured_slot and not explicit:
             tier, default_model, family = rule.tier, rule.fallback_model, rule.family
+        tier = stack.effective_slot_tier(base, default=tier)
         if family in ("", "unknown", "any"):
             family = (
                 "unknown"
@@ -1793,6 +1851,13 @@ class ResourceManager:
             allow_same_bucket_fallback=allow_same_bucket_fallback,
             require_known_family=require_known_family,
         )
+        if len(ranked) > 1:
+            telemetry = self._model_telemetry(include_runners=True)
+            if telemetry:
+                stack = self._stack()
+                ranked.sort(
+                    key=lambda rid: 1 if runner_is_degraded(rid, telemetry, profiles=by_id, stack=stack) else 0
+                )
         return by_id.get(ranked[0]) if ranked else None
 
     def select_heterogeneous_runner(
@@ -1867,8 +1932,10 @@ class ResourceManager:
             index, profile = item
             if quality_gate:
                 tier = _tier_rank(_runner_tier(profile.id, profiles, self._stack()))
-                return (tier, *self._telemetry_rank_key(profile, index, telemetry, quality_gate=True))
-            return (0, *self._telemetry_rank_key(profile, index, telemetry))
+                degraded, neg_rel, idx = self._telemetry_rank_key(profile, index, telemetry, quality_gate=True)
+                return (degraded, tier, neg_rel, idx)
+            degraded, neg_rel, idx = self._telemetry_rank_key(profile, index, telemetry)
+            return (degraded, 0, neg_rel, idx)
 
         unknown_families = _UNKNOWN_FAMILIES if quality_gate else {"unknown"}
         seen_families: set[str] = set()

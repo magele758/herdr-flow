@@ -684,5 +684,116 @@ class ConfigUiTests(unittest.TestCase):
                 self.assertEqual(self.config_path.read_bytes(), before)
 
 
+    def test_set_tiers_syncs_existing_slot_tier_and_snapshot(self):
+        self.config_path.write_text(json.dumps({
+            "model_stack": {"tiers": {"high": ["cursor-mid", "codex"]}},
+        }), encoding="utf-8")
+        state = config_ui.get_config_state(**self.options)
+        self.assertEqual(self.indexed(state, "slots", "slot")["cursor-mid"]["tier"], "high")
+        self.assertNotIn("slots", json.loads(self.config_path.read_text(encoding="utf-8"))["model_stack"])
+
+        self.config_path.write_text(json.dumps({
+            "model_stack": {
+                "slots": {
+                    "cursor-mid": {"tier": "mid", "fallback_model": "keep-me"},
+                    "cursor": {"tier": "low", "cli": "cursor-agent"},
+                    "grok": {"tier": "low"},
+                    "notes": "skip",
+                },
+            },
+        }), encoding="utf-8")
+        state = self.mutate("set_tiers", tiers={
+            "high": ["cursor-mid", "codex"],
+            "mid": ["cursor-mid", "grok"],
+            "low": ["cursor-mid", "omp"],
+        })
+        stored = json.loads(self.config_path.read_text(encoding="utf-8"))
+        slots = stored["model_stack"]["slots"]
+        self.assertEqual(slots["cursor-mid"]["tier"], "high")
+        self.assertEqual(slots["cursor-mid"]["fallback_model"], "keep-me")
+        self.assertEqual(slots["cursor"]["tier"], "high")
+        self.assertEqual(slots["cursor"]["cli"], "cursor-agent")
+        self.assertEqual(slots["grok"]["tier"], "mid")
+        self.assertEqual(slots["notes"], "skip")
+        self.assertNotIn("codex", slots)
+        self.assertNotIn("omp", slots)
+        viewed = self.indexed(state, "slots", "slot")
+        self.assertEqual(viewed["cursor-mid"]["tier"], "high")
+        self.assertEqual(viewed["grok"]["tier"], "mid")
+        self.assertIn("cursor-mid", state["tiers"]["high"])
+
+    def test_set_tiers_syncs_explicit_pools_without_overwriting_slot_fallbacks(self):
+        self.config_path.write_text(json.dumps({
+            "model_stack": {
+                "slots": {"claude": {"tier": "mid"}, "cursor-mid": {"cli": "cursor-agent"}},
+            },
+        }), encoding="utf-8")
+
+        state = self.mutate("set_tiers", tiers={"audit": ["claude"]})
+        slots = json.loads(self.config_path.read_text(encoding="utf-8"))["model_stack"]["slots"]
+        self.assertEqual(slots["claude"]["tier"], "mid")
+        self.assertNotIn("tier", slots["cursor-mid"])
+        self.assertEqual(self.indexed(state, "slots", "slot")["claude"]["tier"], "mid")
+
+        state = self.mutate("set_tiers", tiers={"low": ["claude"]})
+        self.assertIn("claude", state["tiers"]["high"])
+        slots = json.loads(self.config_path.read_text(encoding="utf-8"))["model_stack"]["slots"]
+        self.assertEqual(slots["claude"]["tier"], "low")
+        self.assertEqual(self.indexed(state, "slots", "slot")["claude"]["resolved"]["tier"], "low")
+
+    def test_set_tiers_replaces_legacy_pool_key_and_syncs_remaining_membership(self):
+        self.config_path.write_text(json.dumps({
+            "model_stack": {
+                "tiers": {"high": ["grok"], " HIGH ": ["cursor-mid"], "mid": ["cursor-mid"]},
+                "slots": {"cursor-mid": {"tier": "high"}},
+            },
+        }), encoding="utf-8")
+
+        state = self.mutate("set_tiers", tiers={"high": []})
+        stored = json.loads(self.config_path.read_text(encoding="utf-8"))["model_stack"]
+        self.assertEqual(stored["tiers"], {"high": [], "mid": ["cursor-mid"]})
+        self.assertEqual(state["tiers"]["high"], [])
+        self.assertEqual(stored["slots"]["cursor-mid"]["tier"], "mid")
+        self.assertEqual(self.indexed(state, "slots", "slot")["cursor-mid"]["tier"], "mid")
+
+    def test_set_tiers_partial_mid_save_preserves_builtin_high_agy(self):
+        self.config_path.write_text(json.dumps({
+            "model_stack": {
+                "slots": {"agy": {"tier": "high"}},
+            },
+        }), encoding="utf-8")
+
+        state = self.mutate("set_tiers", tiers={"mid": ["cursor-mid", "grok", "agy"]})
+        stored = json.loads(self.config_path.read_text(encoding="utf-8"))["model_stack"]
+        self.assertEqual(stored["slots"]["agy"]["tier"], "high")
+        self.assertEqual(self.indexed(state, "slots", "slot")["agy"]["tier"], "high")
+
+    def test_set_tiers_partial_high_removal_demotes_agy_to_default_mid(self):
+        self.config_path.write_text(json.dumps({
+            "model_stack": {
+                "slots": {"agy": {"tier": "high"}},
+            },
+        }), encoding="utf-8")
+
+        state = self.mutate("set_tiers", tiers={"high": ["codex", "claude", "cursor-high"]})
+        stored = json.loads(self.config_path.read_text(encoding="utf-8"))["model_stack"]
+        self.assertEqual(stored["slots"]["agy"]["tier"], "mid")
+        self.assertEqual(self.indexed(state, "slots", "slot")["agy"]["tier"], "mid")
+
+    def test_set_tiers_removing_slot_from_all_pools_restores_default_tier(self):
+        self.config_path.write_text(json.dumps({
+            "model_stack": {
+                "tiers": {"high": ["cursor-mid", "codex"], "mid": ["grok"], "low": ["omp"]},
+                "slots": {"cursor-mid": {"tier": "high", "fallback_model": "grok-4.7-xhigh"}},
+            },
+        }), encoding="utf-8")
+
+        state = self.mutate("set_tiers", tiers={"high": ["codex"], "mid": ["grok"], "low": ["omp"]})
+        stored = json.loads(self.config_path.read_text(encoding="utf-8"))["model_stack"]
+        self.assertEqual(stored["slots"]["cursor-mid"]["tier"], "mid")
+        self.assertEqual(stored["slots"]["cursor-mid"]["fallback_model"], "grok-4.7-xhigh")
+        self.assertEqual(self.indexed(state, "slots", "slot")["cursor-mid"]["tier"], "mid")
+
+
 if __name__ == "__main__":
     unittest.main()

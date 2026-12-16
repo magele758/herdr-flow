@@ -1165,6 +1165,84 @@ class TestModelStackResolutionAndTelemetry(ModelStackBaseTestCase):
         self.assertEqual(agy_mid.model_id, "")
         self.assertEqual(agy_mid.effective_model, "gemini-4-carbon-high")
 
+    def test_explicit_tier_membership_overrides_slot_rule(self) -> None:
+        config = {
+            "model_stack": {
+                "slots": {"cursor-mid": {"tier": "mid"}},
+                "tiers": {"high": ["cursor-mid"]},
+            }
+        }
+        for catalog in (ms.CatalogSnapshot(), self._build_full_catalog()):
+            with self.subTest(has_cursor_catalog=bool(catalog.clis)):
+                stack = ms.ModelStack(catalog=catalog, config=config, env={})
+                self.assertEqual(stack.rules()["cursor-mid"].tier, "mid")
+                self.assertEqual(stack.effective_slot_tier("cursor-mid"), "high")
+                self.assertEqual(stack.resolve_slot("cursor-mid").tier, "high")
+
+    def test_high_membership_wins_when_slot_is_in_multiple_tiers(self) -> None:
+        config = {"model_stack": {"tiers": {"mid": ["cursor-mid"], " High ": ["", " Cursor-Agent "]}}}
+        stack = ms.ModelStack(catalog=self._build_full_catalog(), config=config, env={})
+        self.assertEqual(stack.tiers()["high"], ("cursor-mid",))
+        self.assertEqual(stack.effective_slot_tier("cursor-mid"), "high")
+        self.assertEqual(stack.resolve_slot("cursor").tier, "high")
+
+    def test_explicit_tier_uses_same_normalized_override_as_tier_pool(self) -> None:
+        config = {"model_stack": {"tiers": {"high": ["cursor-mid"], " High ": ["codex"]}}}
+        stack = ms.ModelStack(catalog=self._build_full_catalog(), config=config, env={})
+        self.assertEqual(stack.tiers()["high"], ("codex",))
+        self.assertEqual(stack.effective_slot_tier("cursor-mid"), "mid")
+
+    def test_slot_tier_override_survives_without_explicit_membership(self) -> None:
+        config = {"model_stack": {"slots": {"claude": {"tier": "low"}}}}
+        stack = ms.ModelStack(catalog=self._build_full_catalog(), config=config, env={})
+        self.assertEqual(stack.effective_slot_tier("claude"), "low")
+        self.assertEqual(stack.resolve_slot("claude").tier, "low")
+
+    def test_audit_membership_preserves_slot_rule_tier(self) -> None:
+        config = {
+            "model_stack": {
+                "slots": {"cursor-mid": {"tier": "low"}},
+                "tiers": {"audit": ["cursor-mid"]},
+            }
+        }
+        stack = ms.ModelStack(catalog=self._build_full_catalog(), config=config, env={})
+        self.assertEqual(stack.effective_slot_tier("cursor-mid"), "low")
+        self.assertEqual(stack.resolve_slot("cursor-mid").tier, "low")
+
+    def test_partial_mid_tier_save_does_not_demote_builtin_high_slot(self) -> None:
+        config = {
+            "model_stack": {
+                "tiers": {"mid": ["cursor-mid", "grok", "agy"]},
+            }
+        }
+        stack = ms.ModelStack(catalog=self._build_full_catalog(), config=config, env={})
+        self.assertEqual(stack.effective_slot_tier("agy"), "high")
+        self.assertEqual(stack.resolve_slot("agy").tier, "high")
+        self.assertEqual(stack.effective_slot_tier("cursor-mid"), "mid")
+
+        # Explicitly saving 'high' without agy while keeping agy in 'mid' DOES demote agy.
+        explicit_demote = {
+            "model_stack": {
+                "tiers": {
+                    "high": ["cursor-mid", "codex"],
+                    "mid": ["agy", "grok"],
+                },
+            }
+        }
+        demote_stack = ms.ModelStack(catalog=self._build_full_catalog(), config=explicit_demote, env={})
+        self.assertEqual(demote_stack.effective_slot_tier("agy"), "mid")
+        self.assertEqual(demote_stack.effective_slot_tier("cursor-mid"), "high")
+
+    def test_explicit_model_spec_strips_suffix_for_effective_tier(self) -> None:
+        config = {
+            "model_stack": {
+                "tiers": {"high": ["custom-slot"]},
+            }
+        }
+        stack = ms.ModelStack(catalog=self._build_full_catalog(), config=config, env={})
+        resolved = stack._resolve_explicit("custom-slot:some-model")
+        self.assertEqual(resolved.tier, "high")
+
     def test_unified_cursor_mid_keeps_health_and_provider_priority(self) -> None:
         model_id = "grok-4.7@500k"
         snap = self._build_full_catalog(

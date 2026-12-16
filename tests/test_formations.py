@@ -16,7 +16,7 @@ from hflow import adapt_hooks, adapt_observer, model_stack, v1_driver
 from hflow.comms import EventComms
 from hflow.contracts import (
     AuditVerdict, CloseoutPolicy, DeliveryPolicy, DeliveryResult, EventEmitter, ExecutionSpec,
-    QaPolicy, RunnerProfile, VerifyResult,
+    QaPolicy, RunnerHealth, RunnerProfile, RunnerTelemetryStats, VerifyResult,
 )
 from hflow.executor import HerdrFleetWorkerExecutor
 from hflow.formations import FormationOrchestrator, WorkerTask, _Attempt, _HYPOTHESES, resolve_formation
@@ -2062,6 +2062,201 @@ class FormationTests(unittest.TestCase):
             ).execute()
         self.assertTrue(recovered["ok"], recovered)
         self.assertEqual(self.ledger.list_active_claims(workspace=ws), [])
+
+    def _high_tier_home(self) -> None:
+        home = Path(os.environ["HFLOW_HOME"])
+        home.mkdir(parents=True, exist_ok=True)
+        (home / "config.json").write_text(json.dumps({
+            "default_max_concurrent": 8,
+            "model_stack": {
+                "tiers": {"high": ["cursor-mid", "codex", "agy", "cursor-high"]},
+            },
+        }), encoding="utf-8")
+
+    def _degraded_stats(self) -> dict[str, RunnerTelemetryStats]:
+        return {
+            "cursor-high": RunnerTelemetryStats(
+                key="cursor-high", total=8, ok_count=1, recent_failures=4, reliability=0.12, degraded=True,
+            ),
+            "claude": RunnerTelemetryStats(
+                key="claude", total=8, ok_count=0, recent_failures=5, reliability=0.0, degraded=True,
+            ),
+            "cursor-mid": RunnerTelemetryStats(
+                key="cursor-mid", total=8, ok_count=8, recent_failures=0, reliability=0.95, degraded=False,
+            ),
+        }
+
+    def _seed_degraded_ledger(self) -> None:
+        for _ in range(6):
+            self.ledger.record_runner_telemetry(
+                runner_id="claude", ok=False, cli="claude", failure_domain="runtime",
+            )
+            self.ledger.record_runner_telemetry(
+                runner_id="cursor-high", ok=False, cli="cursor-agent",
+                model_id="claude-opus-5-5-high", model_family="claude", failure_domain="runtime",
+            )
+        for _ in range(6):
+            self.ledger.record_runner_telemetry(
+                runner_id="cursor-mid", ok=True, cli="cursor-agent",
+                model_id="grok-4.7-xhigh", model_family="grok",
+            )
+            self.ledger.record_runner_telemetry(
+                runner_id="codex", ok=True, cli="codex", model_family="openai",
+            )
+            self.ledger.record_runner_telemetry(
+                runner_id="agy", ok=True, cli="agy", model_family="gemini",
+            )
+
+    def test_turbo_interleave_keeps_degraded_cursor_high_behind_healthy_cursor_mid(self):
+        profiles = [
+            RunnerProfile("cursor-high", "cursor-agent", "cursor-agent", "claude-opus-5-5-high", "claude", tier="high", quota_bucket="cursor"),
+            RunnerProfile("codex", "codex", "codex", "gpt", "openai", tier="high", quota_bucket="openai"),
+            RunnerProfile("cursor-mid", "cursor-agent", "cursor-agent", "grok-4.7-xhigh", "grok", tier="high", quota_bucket="cursor"),
+            RunnerProfile("claude", "claude", "claude", "", "claude", tier="high", quota_bucket="anthropic"),
+        ]
+        self.executor.available_runners = None
+
+        def healthy(_candidates, **_kwargs):
+            return list(profiles)
+
+        for profile in ("balanced", "turbo"):
+            with self.subTest(profile=profile, telemetry="empty"):
+                orch = self.orchestrator(self.spec("decompose", profile=profile))
+                orch.resources.healthy_runners = healthy
+                orch._quality_telemetry = lambda: {}
+                ordered = orch._runners()
+                if profile == "balanced":
+                    self.assertEqual(ordered, [item.id for item in profiles])
+                else:
+                    self.assertEqual(ordered, ["cursor-high", "codex", "claude", "cursor-mid"])
+            with self.subTest(profile=profile, telemetry="degraded"):
+                orch = self.orchestrator(self.spec("decompose", profile=profile))
+                orch.resources.healthy_runners = healthy
+                orch._quality_telemetry = lambda: self._degraded_stats()
+                ordered = orch._runners()
+                self.assertLess(ordered.index("cursor-mid"), ordered.index("cursor-high"))
+                self.assertLess(ordered.index("codex"), ordered.index("cursor-high"))
+                self.assertLess(ordered.index("cursor-mid"), ordered.index("claude"))
+                self.assertEqual(ordered[:2], ["codex", "cursor-mid"])
+
+    def test_decompose_picks_healthy_cursor_mid_ahead_of_degraded_runners(self):
+        self._high_tier_home()
+        self._seed_degraded_ledger()
+        self.executor.available_runners = None
+        present = {"codex", "claude", "agy", "cursor-agent", "grok", "omp"}
+        subtasks = [{"id": f"s{i}", "paths": [f"s{i}.txt"]} for i in range(1, 9)]
+        degraded = {"cursor-high", "claude"}
+
+        def usable(profile):
+            return RunnerHealth(profile.id, status="healthy")
+
+        with patch("hflow.formations.shutil.which", side_effect=lambda binary: f"/bin/{binary}" if binary in present else None), \
+                patch("hflow.v1_driver.cursor_agent_is_unified", return_value=False), \
+                patch("hflow.resources.ResourceManager._probe_profile_health", lambda _self, profile: usable(profile)):
+            for profile in ("balanced", "turbo"):
+                for complexity in ("complex", "medium"):
+                    with self.subTest(profile=profile, complexity=complexity):
+                        spec = self.spec(
+                            "decompose", profile=profile, complexity=complexity, subtasks=subtasks,
+                        )
+                        spec = replace(spec, fleet=replace(spec.fleet, local_max_concurrent_override=8))
+                        orch = self.orchestrator(spec)
+                        orch.no_viz = True
+                        ordered = orch._runners()
+                        self.assertIn("cursor-mid", ordered)
+                        self.assertLess(ordered.index("cursor-mid"), ordered.index("cursor-high"))
+                        result = orch.execute()
+                        self.assertEqual(result["status"], "awaiting_closeout", result)
+                        picked = [
+                            row["runner"] for row in self.ledger.list_attempts(result["run_id"])
+                            if row["task_id"] in {f"s{i}" for i in range(1, 9)}
+                        ]
+                        self.assertEqual(picked[0], "cursor-mid")
+                        self.assertGreaterEqual(len(picked), 8)
+                        self.assertTrue(degraded.isdisjoint(picked[:8]))
+
+    def test_race_admits_healthy_high_tier_cursor_mid(self):
+        self._high_tier_home()
+        self._seed_degraded_ledger()
+        self.executor.available_runners = None
+        present = {"codex", "claude", "agy", "cursor-agent", "grok", "omp"}
+
+        def usable(profile):
+            return RunnerHealth(profile.id, status="healthy")
+
+        with patch("hflow.formations.shutil.which", side_effect=lambda binary: f"/bin/{binary}" if binary in present else None), \
+                patch("hflow.v1_driver.cursor_agent_is_unified", return_value=False), \
+                patch("hflow.resources.ResourceManager._probe_profile_health", lambda _self, profile: usable(profile)):
+            for profile in ("balanced", "turbo"):
+                with self.subTest(profile=profile):
+                    spec = self.spec("race", profile=profile)
+                    orch = self.orchestrator(spec)
+                    orch.no_viz = True
+                    result = orch.execute()
+                    self.assertTrue(result.get("ok") or result.get("status") == "awaiting_closeout", result)
+                    picked = [
+                        row["runner"] for row in self.ledger.list_attempts(result["run_id"])
+                        if row["role"] == "candidate"
+                    ]
+                    self.assertIn("cursor-mid", picked)
+                    self.assertEqual(picked[0], "cursor-mid")
+                    self.assertLess(picked.index("cursor-mid"), picked.index("cursor-high") if "cursor-high" in picked else len(picked))
+
+    def test_decompose_honors_explicit_degraded_runner_and_ignores_failed_prepare(self):
+        self._high_tier_home()
+        self._seed_degraded_ledger()
+        self.executor.available_runners = None
+        present = {"codex", "claude", "agy", "cursor-agent", "grok", "omp"}
+
+        def usable(profile):
+            return RunnerHealth(profile.id, status="healthy")
+
+        subtasks = [{"id": f"s{i}", "paths": [f"s{i}.txt"]} for i in range(1, 3)]
+        with patch("hflow.formations.shutil.which", side_effect=lambda binary: f"/bin/{binary}" if binary in present else None), \
+                patch("hflow.v1_driver.cursor_agent_is_unified", return_value=False), \
+                patch("hflow.resources.ResourceManager._probe_profile_health", lambda _self, profile: usable(profile)):
+            spec = self.spec(
+                "decompose",
+                runners=["cursor-high", "codex"],
+                subtasks=subtasks,
+                qa_policy=QaPolicy(skip_audit=True),
+            )
+            orch = self.orchestrator(spec)
+            orch.no_viz = True
+            result = orch.execute()
+            self.assertEqual(result["status"], "awaiting_closeout", result)
+            picked = [
+                row["runner"] for row in self.ledger.list_attempts(result["run_id"])
+                if row["task_id"] in {"s1", "s2"}
+            ]
+            # cursor-high is degraded in telemetry, but explicitly requested first in spec.runners
+            self.assertEqual(picked[0], "cursor-high")
+
+            # A failed _prepare must not increment assigned_runner_counts and bias later shards.
+            seq_tasks = [
+                {"id": "w1", "paths": ["w1.txt"]},
+                {"id": "w2", "paths": ["w2.txt"]},
+            ]
+            spec2 = self.spec("decompose", subtasks=seq_tasks, qa_policy=QaPolicy(skip_audit=True))
+            spec2 = replace(spec2, fleet=replace(spec2.fleet, local_max_concurrent_override=1))
+            orch2 = self.orchestrator(spec2)
+            orch2.no_viz = True
+            orig_prepare = orch2._prepare
+            prepared_runners: list[str] = []
+            failed_once = {"done": False}
+
+            def flaky_prepare(name, runner, *args, **kwargs):
+                prepared_runners.append(runner)
+                if not failed_once["done"]:
+                    failed_once["done"] = True
+                    raise RuntimeError("transient prepare failure")
+                return orig_prepare(name, runner, *args, **kwargs)
+
+            with patch.object(orch2, "_prepare", side_effect=flaky_prepare):
+                res2 = orch2.execute()
+            self.assertEqual(res2["status"], "failed")
+            # Because w1 failed inside _prepare, w2 must STILL pick the #1 runner (cursor-mid), not skip it.
+            self.assertEqual(prepared_runners, ["cursor-mid", "cursor-mid"])
 
 
 class AdaptHookWiringTests(unittest.TestCase):

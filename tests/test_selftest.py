@@ -50,7 +50,9 @@ def _isolated_cli_home():
         for marker in _PROTECTED_HOME_MARKERS:
             (fake_home / marker).mkdir()
         (fake_home / ".claude.json").write_text("{}", encoding="utf-8")
-        with mock.patch.object(Path, "home", return_value=fake_home):
+        with mock.patch.dict(os.environ), mock.patch.object(Path, "home", return_value=fake_home):
+            # A worker's ledger path takes precedence over each fixture's HFLOW_HOME.
+            os.environ.pop("HFLOW_LEDGER_DB", None)
             yield fake_home
 
 
@@ -1380,7 +1382,9 @@ class L2ProbesAndL3EvolutionTests(unittest.TestCase):
             wrapped = selftest._wrap_shadow_discovery_run_cmd(
                 fake_disc_run, "shadow", kernel_enforced=kernel_flag, bin_to_cli={"/opt/bin/team-agent": "omp", "team-agent": "omp"},
             )
-            with mock.patch.object(selftest.shadow_sandbox, "wrap_sandbox_exec_cmd", side_effect=lambda c, *_a, **_k: (list(c), False, "")):
+            with _isolated_cli_home(), mock.patch.object(
+                selftest.shadow_sandbox, "wrap_sandbox_exec_cmd", side_effect=lambda c, *_a, **_k: (list(c), False, ""),
+            ):
                 wrapped(["/opt/bin/team-agent", "models", "--json"])
             self.assertIn("OMP_CODING_AGENT_DIR", captured_env, f"kernel_enforced={kernel_flag}")
 
@@ -7113,7 +7117,7 @@ class HerdrAppModProbeTests(unittest.TestCase):
         from hflow.ledger import Ledger
         import tempfile
 
-        with tempfile.TemporaryDirectory() as td:
+        with tempfile.TemporaryDirectory() as td, _isolated_cli_home():
             root = Path(td)
             ledger = Ledger(db_path=root / "remote-jsonl.db")
             spec = ExecutionSpec(
@@ -7429,7 +7433,7 @@ class HerdrAppModProbeTests(unittest.TestCase):
                 mock.patch.dict(os.environ, {"HFLOW_HOME": str(hflow_v1), "HFLOW_ATTEMPT_ID": ""}, clear=False),
                 mock.patch("hflow.model_stack.random.random", side_effect=AssertionError("must not call random.random")),
                 mock.patch.object(v1_driver, "run_cmd", side_effect=_capture_hc),
-                mock.patch.object(v1_driver, "hc_read", return_value=""),
+                mock.patch.object(v1_driver, "hc_get", return_value={"status": {"state": "working"}}),
             ):
                 job = {"name": "w1", "runner": "omp", "worktree": str(root), "owned_paths": []}
                 rf = hflow_v1 / "ready-w1-r1"
