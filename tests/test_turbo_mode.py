@@ -410,6 +410,59 @@ class TurboExecutorTests(GitTestCase):
         self.assertLess(time.monotonic() - started, 5.0)
         self.assertEqual(self.executor._worktrees, {})
 
+    def test_run_audit_stops_descendant_holding_pipe_on_cancel_and_handles_invalid_scores(self):
+        from concurrent.futures import CancelledError
+        from hflow.formations import _valid_score
+
+        self.assertEqual(_valid_score(10**400), (False, None))
+        self.assertEqual(_valid_score("0.9"), (False, None))
+        self.assertEqual(_valid_score(True), (False, None))
+        self.assertEqual(_valid_score(None), (True, None))
+        self.assertEqual(_valid_score(9), (True, 9.0))
+
+        for bad_score in ('"bad"', "true", str(10**400)):
+            with self.subTest(bad_score=bad_score):
+                raw = f'{{"passed": true, "decision": true, "score": {bad_score}, "summary": "malformed"}}'
+                verdict = memory.parse_strict_verdict_json(
+                    raw, auditor_runner="codex", model_family="openai", verify_passed=True,
+                    subject_sha=self.base, run_id="r", task_id="t", attempt_id="a",
+                )
+                self.assertFalse(verdict.passed)
+                self.assertEqual(verdict.decision, "inconclusive")
+
+        # Leader exits quickly after spawning a sleeping child that inherits stdout.
+        cancel_event = threading.Event()
+        child_script = (
+            "import subprocess, sys, time; "
+            "subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(30)']); "
+            "time.sleep(0.05)"
+        )
+        command = [sys.executable, "-c", child_script]
+        timer = threading.Timer(0.2, cancel_event.set)
+        timer.start()
+        self.addCleanup(timer.cancel)
+        with patch.object(self.executor, "_build_headless_cmd", return_value=(command, {"model_family": "openai"})):
+            started = time.monotonic()
+            with self.assertRaises(CancelledError):
+                self.executor.run_audit(
+                    str(self.repo), "codex", depth="strict", subject_sha=self.base, cancel_event=cancel_event,
+                )
+        self.assertLess(time.monotonic() - started, 5.0)
+
+        # Concurrent _remove_worktree calls on the same worktree only remove it once.
+        wt = self.executor._materialize(str(self.repo), "hf-atomic-rm", self.base, audit=True)
+        barrier = threading.Barrier(2, timeout=5)
+
+        def remove_same():
+            barrier.wait()
+            self.executor._remove_worktree(wt, str(self.repo))
+
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            futs = [pool.submit(remove_same), pool.submit(remove_same)]
+            for fut in futs:
+                fut.result(timeout=10)
+        self.assertNotIn(wt, self.executor._worktrees)
+
     def test_audit_prompt_requires_four_quality_dimensions_and_numeric_score(self):
         for score in (0.92, 1.25):
             with self.subTest(score=score):

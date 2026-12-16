@@ -407,6 +407,15 @@ def parse_strict_verdict_json(
             raise ValueError("passed and decision must be JSON booleans")
         if data["passed"] != data["decision"]:
             raise ValueError("decision must explicitly agree with passed")
+        score = data.get("score")
+        if score is not None:
+            if type(score) not in (float, int):
+                raise ValueError("score must be a finite JSON number")
+            try:
+                if not math.isfinite(float(score)):
+                    raise ValueError("score must be a finite JSON number")
+            except OverflowError as exc:
+                raise ValueError("score out of float range") from exc
     except (ValueError, RecursionError):
         return AuditVerdict(
             passed=False, decision="inconclusive", summary="Invalid or unparseable auditor output", **context,
@@ -415,9 +424,6 @@ def parse_strict_verdict_json(
     passed = data["passed"] and verify_passed is True
     decision = "pass" if passed else "fail"
     summary = data.get("summary")
-    score = data.get("score")
-    if type(score) not in (float, int):
-        score = None
     findings = data.get("findings")
     error_fingerprint = data.get("error_fingerprint")
     return AuditVerdict(

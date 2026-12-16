@@ -67,7 +67,10 @@ def _valid_score(score: Any) -> tuple[bool, float | None]:
         return True, None
     if isinstance(score, bool) or not isinstance(score, (int, float)):
         return False, None
-    value = float(score)
+    try:
+        value = float(score)
+    except (TypeError, ValueError, OverflowError):
+        return False, None
     if not math.isfinite(value):
         return False, None
     return True, value
@@ -4920,7 +4923,10 @@ class FormationOrchestrator:
                                 tid, "running", active_attempt_id=rep.task.attempt_id,
                             ),
                         )
-                        check_shard(r_task, done_retry, done_retry.sha, use_shared_clone=False)
+                        check_shard(
+                            r_task, done_retry, done_retry.sha,
+                            use_shared_clone=False, fallback_verify=True,
+                        )
                         self._cleanup_attempt_worker(done_retry, prune_empty_worktree=bool(done_retry.error))
                         return done_retry
 

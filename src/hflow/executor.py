@@ -32,6 +32,7 @@ from .qa_closeout import runner_family
 from .resources import ResourceManager
 
 _REAL_TIME_SLEEP = time.sleep
+_REAL_POPEN = subprocess.Popen
 
 
 def _wait_or_sleep(stop_event: threading.Event | None, seconds: float) -> bool:
@@ -2391,20 +2392,24 @@ class HerdrFleetWorkerExecutor:
                     start_new_session=True,
                 )
                 deadline = time.monotonic() + timeout_secs
-                while True:
-                    if cancel_event.is_set():
-                        self._stop_process(popen)
-                        raise CancelledError()
-                    remaining = deadline - time.monotonic()
-                    if remaining <= 0:
-                        self._stop_process(popen)
-                        raise subprocess.TimeoutExpired(command, timeout_secs)
-                    try:
-                        stdout, stderr = popen.communicate(timeout=min(0.2, remaining))
-                        returncode = popen.returncode
-                        break
-                    except subprocess.TimeoutExpired:
-                        continue
+                try:
+                    while True:
+                        if cancel_event.is_set():
+                            self._stop_process(popen)
+                            raise CancelledError()
+                        remaining = deadline - time.monotonic()
+                        if remaining <= 0:
+                            self._stop_process(popen)
+                            raise subprocess.TimeoutExpired(command, timeout_secs)
+                        try:
+                            stdout, stderr = popen.communicate(timeout=min(0.2, remaining))
+                            returncode = popen.returncode
+                            break
+                        except subprocess.TimeoutExpired:
+                            continue
+                except BaseException:
+                    self._stop_process(popen)
+                    raise
             stdout = stdout or ""
             stderr = stderr or ""
             if returncode == 0:
@@ -2524,23 +2529,45 @@ class HerdrFleetWorkerExecutor:
 
     @staticmethod
     def _stop_process(proc: subprocess.Popen) -> None:
+        pid = getattr(proc, "pid", None)
+        if isinstance(pid, int) and pid > 0 and (isinstance(proc, _REAL_POPEN) or proc.poll() is None):
+            try:
+                os.killpg(pid, signal.SIGKILL)
+            except (ProcessLookupError, PermissionError, OSError):
+                pass
         if proc.poll() is None:
             try:
-                os.killpg(proc.pid, signal.SIGKILL)
-            except ProcessLookupError:
+                proc.kill()
+            except OSError:
                 pass
-        proc.communicate()
+        try:
+            proc.communicate(timeout=2)
+        except TypeError:
+            proc.communicate()
+        except subprocess.TimeoutExpired:
+            for pipe in (getattr(proc, "stdout", None), getattr(proc, "stderr", None)):
+                if pipe is not None:
+                    try:
+                        pipe.close()
+                    except OSError:
+                        pass
 
     def _remove_worktree(self, path: str, repo: str) -> None:
         with self._lock:
-            tracked = path in self._worktrees
-        if tracked:
+            if path not in self._worktrees:
+                return
+            saved_repo = self._worktrees.pop(path)
+            saved_meta = self._worktree_meta.pop(path, None)
+        try:
             registered = _git_output(repo, "worktree", "list", "--porcelain", "-z").split("\0")
             if f"worktree {path}" in registered:
                 _git_output(repo, "worktree", "remove", "--force", "--", path)
+        except BaseException:
             with self._lock:
-                self._worktrees.pop(path, None)
-                self._worktree_meta.pop(path, None)
+                self._worktrees.setdefault(path, saved_repo)
+                if saved_meta is not None:
+                    self._worktree_meta.setdefault(path, saved_meta)
+            raise
 
     def _is_unmodified_worktree(self, path: str, base_sha: str) -> bool:
         if not base_sha or not Path(path).is_dir():
