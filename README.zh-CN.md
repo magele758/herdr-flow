@@ -192,7 +192,7 @@ Pipe
 
 - **事件驱动 `FIRST_COMPLETED` 流式 DAG 流水线**：子任务声明 `depends_on`、`allowed_paths`、`runner_hint`、`required_checks` 与 `priority`。在 `worktree` 模式下，上游分片一完工并通过 `required_checks` 即合入集成工作树、标记 `accepted` 并**立刻解锁下游就绪分片**，无需等待同批最慢分片；失败分片的隔离重试与 `shared` 模式下的分片自检/重试亦并发执行。
 - **自动上游交接与防踩踏协作边界**：上游分片验收合入后，调度器自动将其已合入 SHA、`changed_files`、已登记 `artifacts` 与最近 2 条 `hflow note add` 交接笔记注入下游简报；同时自动注入同 run 兄弟分片的 `allowed_paths` 写边界以防跨分片踩踏，并引导 Worker 完工前写简短交接笔记。
-- **跨配额桶负载均衡多路复用与宽并行**：调度按活跃并发数与配额桶动态均衡分配 Runner（高吞吐槽位跨多路并发复用），中大型多模块任务推荐拆为 **6–16** 路（总体 **4–16** 路）；单机默认 **16** 路并发（Turbo 档本地默认 **32** 路），可通过 `HFLOW_MAX_CONCURRENT_JOBS`、`default_max_concurrent` 或按主机 `machine_concurrency` 调整，单机钳制在 **1–64**；配合 Fleet `--host auto` 与 `worktree` 时，自动累加所有在线主机的剩余槽位。
+- **跨配额桶负载均衡多路复用与宽并行**：调度按活跃并发数与配额桶动态均衡分配 Runner（高吞吐槽位跨多路并发复用，均衡分配将健康 Runner 排在经验降级 Runner 之前，同负载时按 `model_stack.tiers` 配置顺位择优），中大型多模块任务推荐拆为 **6–16** 路（总体 **4–16** 路）；单机默认 **16** 路并发（Turbo 档本地默认 **32** 路），可通过 `HFLOW_MAX_CONCURRENT_JOBS`、`default_max_concurrent` 或按主机 `machine_concurrency` 调整，单机钳制在 **1–64**；配合 Fleet `--host auto` 与 `worktree` 时，自动累加所有在线主机的剩余槽位。
 - **宿主原生内部多 Agent 并行协作**：均衡档对非 `simple` 的非 mock 任务注入适配各 CLI 的内部多 Agent 指令。Turbo 同时覆盖 `simple` 任务和全深度审计。两个档位均可通过 `HFLOW_INTERNAL_MULTI_AGENT=0` 关闭注入。
 - **隔离语义差异**：`worktree` 模式下各分片隔离施工，只有验收通过的分片才会并入集成工作树；`shared` 模式在校验并行写路径互斥后直接写入集成工作区（并在分片自检前对整棵脏树打快照，不会自动回滚失败分片的改动）。隔离 worktree 与分片验收克隆会用写时复制水合被 git 忽略的依赖（含 monorepo `node_modules`）和编译产物（`dist/`、`build/`、`out/`、`.next/`、`*.tsbuildinfo`）：macOS 为 APFS clonefile，Linux 为 reflink。没有写时复制的文件系统上，依赖回退为符号链接，产物回退为有界复制。水合路径保持被忽略，因此后续写入留在工作区且 `git status` 干净。用 `HFLOW_WORKSPACE_HYDRATION=auto|cow|symlink|copy|off` 或可选的 `.hflow/hydrate.json` 控制。
 - 启用 `qaPolicy.enableAutoEscalation`（默认 `true`）时，失败分片会并发发起一次同 Runner 隔离重试（携带错误反馈）；若重试再次命中**相同错误指纹**，则发出 `escalation.triggered`（`next_mode=pair`），由外层主控只对这一片局部变阵。
@@ -330,11 +330,11 @@ hflow ui --run "$RUN_ID"                       # 127.0.0.1 交互式 SVG + SSE
 | `high` 高难攻坚 | `codex` · `claude` · `agy` · `cursor-high` | 核心状态机、架构设计、疑难故障、高风险审计 |
 | `mid` 中坚主力 | `cursor-mid` · `grok` · `agy` · `cursor-sonnet` | 独立 Feature、集成接线、日常 Review |
 | `low` 轻量快跑 | `omp` · `omp-glm` · `cursor-low` · `cursor-glm` | 单测、文档、样板与胶水代码 |
-| `audit` 审计池 | `cursor-mid` · `codex` · `claude` · `cursor-high` · `cursor-sonnet` | 跨模型族独立只读判决 |
+| `audit` 审计池 | `cursor-mid` · `codex` · `claude` · `agy` · `cursor-high` · `cursor-sonnet` | 跨模型族独立只读判决 |
 
 - **实时发现 + 贝叶斯经验可靠度**：并发探测本机已安装 CLI 的模型目录（`$HFLOW_HOME/model-catalog.json`，TTL 6 小时），基于 7 天滚动窗口做指数衰减评分（半衰期 3.5 天、先验 `0.75`），自动下调退化模型顺位，同时维持跨族异构覆盖并标注配额桶。
-- **槽位固定与零改源码扩展**：支持固定槽位（`model_stack.pins`），也支持自由新增执行器、模型、槽位与档位池。
-- **本机可视化配置中心（`hflow config`，亦集成于 `hflow ui` 的 `/config`）**提供 **4 个标签页**。「执行器与可用模型」包含执行性能档位（Balanced / Turbo）、Worker 默认视图 `hidden|split|tabs` 与自主交付配置，同时展示执行器清单来源与弃用/拒收旗标。其余三页为「逻辑槽位与档位池」「仓库 Rules 插件（只读）」和「视觉验证」。各页顶部均附只读「模型漂移」与「适配事件」横幅。界面与[完整 12 个 CLI 子命令](#参考手册)共用本机 `$HFLOW_HOME/config.json`，更新以原子方式写入。
+- **槽位固定与零改源码扩展**：支持固定槽位（`model_stack.pins`），也支持自由新增执行器、模型、槽位与档位池；显式 `model_stack.tiers` 成员归属（按 `high` > `mid` > `low` 优先，忽略 `audit`）决定各槽位的生效档位，并优先于 `model_stack.slots.<slot>.tier`。
+- **本机可视化配置中心（`hflow config`，亦集成于 `hflow ui` 的 `/config`）**提供 **4 个标签页**。「执行器与可用模型」包含执行性能档位（Balanced / Turbo）、Worker 默认视图 `hidden|split|tabs` 与自主交付配置，同时展示执行器清单来源与弃用/拒收旗标。其余三页为「逻辑槽位与档位池」（按生效档位展示槽位，保存档位池时自动同步已有 `model_stack.slots` 条目的 `tier`，不新建槽位条目）、「仓库 Rules 插件（只读）」和「视觉验证」。各页顶部均附只读「模型漂移」与「适配事件」横幅。界面与[完整 12 个 CLI 子命令](#参考手册)共用本机 `$HFLOW_HOME/config.json`，更新以原子方式写入。
 - **无感切换 AGY 账号与本机 Herdr 批量重载（`hflow agy-switch`）**：仅调用官方 OAuth 切号流程（`agy logout` / `agy login --no-browser` / `agy usage`，绝不触碰 Keychain），登录成功后对符合条件的本机 Shell 托管 Herdr `agy` 终端执行优雅批量退出与原地重载（检测到进程会话 UUID 时以 `agy -r <uuid>` 精准恢复以防同目录多标签页串会话，否则回退 `agy -c`）。默认安全跳过 `working`、`blocked`、`hf-*`、当前终端自身与远端会话；支持 `--dry-run`、`--reload-only`、`--include-working`、`--continue-only`、`--no-reload`、`-f`、`--json`，也可在 `~/.zshrc` 添加可选薄封装 `agy-switch() { hflow agy-switch "$@"; }`。
 
 ```bash
@@ -356,7 +356,7 @@ hflow models pin cursor-high "$MODEL_ID"
 
 单机并发上限钳制在 **1–64**。Turbo 默认将本机并发上限提升至至少 `turbo.local_max_concurrent`（默认 **32**，可在 1–64 内配置）。同时打开并行健康探针、并行 worktree 建树水合（`parallel_worktree_prep`，默认开）、并行赛马的验证与审计，以及并行 QA（`parallel_qa`，默认开，verify 与 audit 一起跑）。worktree 模式下，符合条件的失败分片由不同模型族竞速修补（`speculative_repair` 默认开，`speculative_repair_runners` 默认 2，可配 2–4）。实际修补路数受可用并发槽位和符合条件的模型族数量限制。赛马默认候选数为 **5**（可配 `2–64`）。Worker 内部原生多 Agent 升到 **4–8** 路全开，包含 `simple` 与全深度审计。`HFLOW_INTERNAL_MULTI_AGENT=0` 仍可关闭该注入。均衡档默认是单机 **16** 路，拆片按 **4–16** / **6–16**、赛马 **2–16**。
 
-**Quality-First Gates（质量优先门禁）**在拉满并发时仍按质量准入。Turbo 在配额桶之间铺开候选时保持档位顺序（`high` → `mid` → `low` → `other`），因此低档槽位（`omp`、Claude/GLM、`cursor-low`）不会插到高档或中档前面。赛马与投机修补默认排除 `low` 档，以及低可靠度 Runner（样本数 `n >= 3` 且可靠度 `< min_quality_reliability`，默认 **0.65**）；显式指定 runners 可以覆盖该过滤。若过滤后候选不足，则优雅回退，仍优先留下更强的剩余池。赛马与修补的最低质量分为 `min_race_quality_score`（默认 **0.70**）。
+**Quality-First Gates（质量优先门禁）**在拉满并发时仍按质量准入。Turbo 在配额桶之间铺开候选时按各槽位的生效档位（`model_stack.tiers` 按 `high` > `mid` > `low` 优先于 `slots.<slot>.tier`）保持档位顺序（`high` → `mid` → `low` → `other`），因此低档槽位（`omp`、`omp-glm`、`cursor-low`、`cursor-glm`）不会插到高档或中档前面；未显式指定的经验降级 Runner 也会下沉到健康 Runner 之后（Turbo 下在独立尾部组内交错铺开，`decompose` 均衡分配中排在健康槽位之后，质量门禁准入中同档位亦排在健康槽位之后），避免降级槽位抢跑健康候选。赛马与投机修补默认排除 `low` 档，以及低可靠度 Runner（样本数 `n >= 3` 且可靠度 `< min_quality_reliability`，默认 **0.65**）；显式指定 runners 可以覆盖该过滤。若过滤后候选不足，则优雅回退，仍优先留下更强的剩余池。赛马与修补的最低质量分为 `min_race_quality_score`（默认 **0.70**）。
 
 投机修补默认 `speculative_repair_mode` 为 `quality_gated`。当存在不同模型族的健康只读审计员时，每个修补候选都要经过异构严格审计。只有验收通过、**0 个缺陷**且分数 `>= speculative_repair_min_score`（默认 **0.85**）时才提前胜出并取消兄弟候选；否则把已通过的候选先留住，等兄弟跑完再选最高分。运行会发出 `speculative.audited` 与 `speculative.rejected`。`best_of_all` 会等全部修补候选结束，再合入分数最高的胜者。分片 `required_checks` 为空时，修补回退到本次运行的 `verify_command`。失败 Runner 属于低档或不可靠时，修补会换成更强模型。`hflow config set-profile` 另接受 `--speculative-repair-mode`（`quality_gated` 或 `best_of_all`）、`--speculative-repair-min-score`、`--min-race-quality-score` 与 `--min-quality-reliability`。
 
