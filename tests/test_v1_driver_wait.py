@@ -196,6 +196,112 @@ class V1DriverWaitTests(unittest.TestCase):
             # Idle timer was reset during working (20s..80s); second done only lasted 15s < 30s
             self.assertEqual(sends, [])
 
+    def test_wait_single_worker_splash_without_turn_fails_fast(self) -> None:
+        splash = (
+            "Cursor Agent\n"
+            "v2026.12.15-99da7c2\n"
+            "Tip: Cursor CLI is now Grok Build! Run `cursor-agent update` to switch.\n"
+            "你是外层主控指派的 Feature Lead Worker\n"
+        )
+        self.assertEqual(v1_driver.infer_screen_activity("cursor-sonnet", splash), ("unknown", "live"))
+        with tempfile.TemporaryDirectory() as td:
+            batch_dir = Path(td)
+            w = self._worker(runner="cursor-sonnet", pre_turn=0)
+            clock = FakeClock()
+            info = {"state": "running", "turn": 0, "status": None}
+
+            def fake_run_cmd(cmd, **kwargs):
+                return subprocess.CompletedProcess(cmd, 0, "", "")
+
+            with (
+                patch.object(v1_driver.time, "time", side_effect=clock.time),
+                patch.object(v1_driver.time, "sleep", side_effect=clock.sleep),
+                patch.object(v1_driver, "hc_get", return_value=info),
+                patch.object(v1_driver, "hc_read", return_value=splash),
+                patch.object(v1_driver, "run_cmd", side_effect=fake_run_cmd),
+                patch.object(v1_driver, "_record_v1_incident"),
+            ):
+                outcome, returned = v1_driver.wait_single_worker(
+                    w,
+                    batch_dir,
+                    deadline=clock.now + 3600.0,
+                    auto_trust=False,
+                    auto_nudge=True,
+                )
+
+            self.assertEqual(outcome, "FAILED_STARTUP")
+            self.assertIn("no working marker", (returned or {}).get("startup_error", ""))
+            self.assertLess(clock.now - 1000.0, v1_driver.STARTUP_NO_TURN_SEC + 20.0)
+            self.assertGreaterEqual(clock.now - 1000.0, v1_driver.STARTUP_NO_TURN_SEC)
+
+    def test_wait_single_worker_working_screen_is_not_a_startup_stall(self) -> None:
+        working = "Thinking about the diff\n⠋ Thinking\n"
+        with tempfile.TemporaryDirectory() as td:
+            batch_dir = Path(td)
+            w = self._worker(runner="cursor-sonnet", pre_turn=0)
+            clock = FakeClock()
+            info = {"state": "running", "turn": 0, "status": None}
+
+            def fake_run_cmd(cmd, **kwargs):
+                return subprocess.CompletedProcess(cmd, 0, "", "")
+
+            with (
+                patch.object(v1_driver.time, "time", side_effect=clock.time),
+                patch.object(v1_driver.time, "sleep", side_effect=clock.sleep),
+                patch.object(v1_driver, "hc_get", return_value=info),
+                patch.object(v1_driver, "hc_read", return_value=working),
+                patch.object(v1_driver, "run_cmd", side_effect=fake_run_cmd),
+                patch.object(v1_driver, "_record_v1_incident"),
+            ):
+                outcome, _ = v1_driver.wait_single_worker(
+                    w,
+                    batch_dir,
+                    deadline=clock.now + v1_driver.STARTUP_NO_TURN_SEC + 30.0,
+                    auto_trust=False,
+                    auto_nudge=False,
+                    idle_nudge_sec=0,
+                    idle_settle_sec=0,
+                )
+
+            self.assertEqual(outcome, "TIMEOUT")
+
+    def test_wait_single_worker_midrun_silent_output_after_working_is_not_startup_stall(self) -> None:
+        working = "Thinking about the diff\n⠋ Thinking\n"
+        silent_build = "Compiling 42 modules...\n"
+        with tempfile.TemporaryDirectory() as td:
+            batch_dir = Path(td)
+            w = self._worker(runner="cursor-mid", pre_turn=0)
+            clock = FakeClock()
+            info = {"state": "running", "turn": 0, "status": None}
+            polls = {"n": 0}
+
+            def fake_hc_read(tid, lines=40):
+                polls["n"] += 1
+                return working if polls["n"] <= 2 else silent_build
+
+            def fake_run_cmd(cmd, **kwargs):
+                return subprocess.CompletedProcess(cmd, 0, "", "")
+
+            with (
+                patch.object(v1_driver.time, "time", side_effect=clock.time),
+                patch.object(v1_driver.time, "sleep", side_effect=clock.sleep),
+                patch.object(v1_driver, "hc_get", return_value=info),
+                patch.object(v1_driver, "hc_read", side_effect=fake_hc_read),
+                patch.object(v1_driver, "run_cmd", side_effect=fake_run_cmd),
+                patch.object(v1_driver, "_record_v1_incident"),
+            ):
+                outcome, _ = v1_driver.wait_single_worker(
+                    w,
+                    batch_dir,
+                    deadline=clock.now + v1_driver.STARTUP_NO_TURN_SEC + 40.0,
+                    auto_trust=False,
+                    auto_nudge=False,
+                    idle_nudge_sec=0,
+                    idle_settle_sec=0,
+                )
+
+            self.assertEqual(outcome, "TIMEOUT")
+
     def test_wait_single_worker_idle_nudge_zero_still_settles(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             batch_dir = Path(td)

@@ -1259,6 +1259,11 @@ DEFAULT_HEARTBEAT_SEC = 30
 DEFAULT_IDLE_NUDGE_SEC = 30
 DEFAULT_IDLE_SETTLE_SEC = 45
 DEFAULT_WAIT_TIMEOUT_SEC = 1200
+# cursor-agent has no hc status hook. A splash screen filled by the launch
+# prompt classifies as unknown, so the idle-prompt settle never starts and the
+# worker sits until max_duration_secs (default 3600). Fail once the turn
+# counter has not moved and no working marker has appeared.
+STARTUP_NO_TURN_SEC = 120
 
 WORKING_FOOTER_PATTERNS = (
     re.compile(r"ctrl\+c\s+to\s+(?:stop|cancel|interrupt)", re.I),
@@ -3213,6 +3218,8 @@ def wait_single_worker(
     last_digest: str | None = None
     last_change_ts = start_ts
     idle_since: float | None = None
+    no_turn_since: float | None = None
+    seen_working = False
     nudge_sent = False
     nudge_ts = 0.0
     positive_idles = [v for v in (idle_nudge_sec, idle_settle_sec) if v > 0]
@@ -3324,6 +3331,8 @@ def wait_single_worker(
             if status_state == "working":
                 quota_hits = 0
                 idle_since = None
+                no_turn_since = None
+                seen_working = True
                 last_change_ts = now
                 record_progress("WORKING", f"hc:{status_state}")
             elif status_state is not None and not (
@@ -3435,6 +3444,7 @@ def wait_single_worker(
                 elif status_state == "idle" and act == "unknown":
                     act, det = "idle_prompt", f"hc:{status_state}/turn={cur_turn}"
                 dig = screen_digest(screen)
+                screen_changed = last_digest is not None and dig != last_digest
                 if last_digest is None or dig != last_digest:
                     last_digest = dig
                     last_change_ts = now
@@ -3444,6 +3454,8 @@ def wait_single_worker(
                 if act == "working":
                     quota_hits = 0
                     idle_since = None
+                    no_turn_since = None
+                    seen_working = True
                     last_change_ts = now
                     record_progress("WORKING", det, 0.0)
                 elif act in ("idle_prompt", "error_prompt"):
@@ -3534,8 +3546,45 @@ def wait_single_worker(
                                 return "IDLE_NO_READY", info
                 else:
                     # Unknown/mid-output (e.g. silent shell build running): never false-trigger idle
+                    # or startup stall once a turn/working state has started. A turn that never starts,
+                    # with a static screen and no working marker, is parked on the splash screen.
                     idle_since = None
-                    record_progress("LIVE", det, 0.0)
+                    if (
+                        not seen_working
+                        and cur_turn == pre_turn
+                        and status_state != "working"
+                        and not ready_file.is_file()
+                    ):
+                        if no_turn_since is None or screen_changed:
+                            no_turn_since = now
+                        stalled_for = now - no_turn_since
+                        record_progress("STARTUP_NO_TURN", det, stalled_for)
+                        if stalled_for >= STARTUP_NO_TURN_SEC:
+                            if ready_file.is_file():
+                                return "READY", info
+                            detail = (
+                                f"turn still {cur_turn} with no working marker "
+                                f"for {int(stalled_for)}s"
+                            )
+                            ts_label = time.strftime("%H:%M:%S")
+                            print(
+                                f"[hflow] [{ts_label}] FAIL-FAST worker '{wname}' ({tid}, {runner}) "
+                                f"启动后无回合: {detail}",
+                                file=sys.stderr,
+                                flush=True,
+                            )
+                            _record_v1_incident(
+                                runner,
+                                detail,
+                                source="failed_startup",
+                                telemetry_meta=w.get("telemetry_meta") if isinstance(w.get("telemetry_meta"), dict) else None,
+                            )
+                            info_out = dict(info) if isinstance(info, dict) else {}
+                            info_out["startup_error"] = detail
+                            return "FAILED_STARTUP", info_out
+                    else:
+                        no_turn_since = None
+                        record_progress("LIVE", det, 0.0)
 
         remaining = deadline - time.time()
         if remaining <= 0:
