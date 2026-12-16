@@ -624,8 +624,19 @@ def _sync_existing_slot_tiers(
         if not isinstance(entry, dict):
             continue
         canon = model_stack.canonical_slot(str(key))
+        current_tier = str(entry.get("tier") or "").strip().lower()
         if canon in in_configured:
             entry["tier"] = stack.effective_slot_tier(canon)
+        elif current_tier in configured and canon not in configured[current_tier]:
+            eff = stack.effective_slot_tier(canon)
+            if eff != current_tier:
+                entry["tier"] = eff
+            elif canon in prev_pool_slots:
+                default_rule = model_stack.DEFAULT_SLOT_RULES.get(canon)
+                if default_rule is not None:
+                    entry["tier"] = default_rule.tier
+                else:
+                    entry.pop("tier", None)
         elif canon in prev_pool_slots:
             default_rule = model_stack.DEFAULT_SLOT_RULES.get(canon)
             if default_rule is not None:

@@ -768,6 +768,18 @@ class ConfigUiTests(unittest.TestCase):
         self.assertEqual(stored["slots"]["agy"]["tier"], "high")
         self.assertEqual(self.indexed(state, "slots", "slot")["agy"]["tier"], "high")
 
+    def test_set_tiers_partial_high_removal_demotes_agy_to_default_mid(self):
+        self.config_path.write_text(json.dumps({
+            "model_stack": {
+                "slots": {"agy": {"tier": "high"}},
+            },
+        }), encoding="utf-8")
+
+        state = self.mutate("set_tiers", tiers={"high": ["codex", "claude", "cursor-high"]})
+        stored = json.loads(self.config_path.read_text(encoding="utf-8"))["model_stack"]
+        self.assertEqual(stored["slots"]["agy"]["tier"], "mid")
+        self.assertEqual(self.indexed(state, "slots", "slot")["agy"]["tier"], "mid")
+
     def test_set_tiers_removing_slot_from_all_pools_restores_default_tier(self):
         self.config_path.write_text(json.dumps({
             "model_stack": {

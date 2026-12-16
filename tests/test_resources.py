@@ -660,6 +660,39 @@ class TierAndSpreadTests(ResourceTestCase):
         )
         self.assertEqual(ranked, ["cursor-mid", "grok"])
 
+        # Explicit slot:model inherits the slot's configured effective high tier.
+        explicit_prof = self.resources._profile("cursor-mid:grok-4.7-xhigh")
+        self.assertIsNotNone(explicit_prof)
+        self.assertEqual(explicit_prof.tier, "high")
+
+        # select_failover_runner and select_race_runners prefer healthy mid grok over degraded high cursor-high.
+        self.seed_healthy("agy", "cursor-high", "grok", "codex")
+        degraded_ch = {
+            "cursor-high": RunnerTelemetryStats("cursor-high", total=6, reliability=0.25, degraded=True),
+            "grok": RunnerTelemetryStats("grok", total=6, reliability=0.95, degraded=False),
+            "codex": RunnerTelemetryStats("codex", total=6, reliability=0.90, degraded=False),
+        }
+        with patch.object(
+            self.ledger,
+            "summarize_runner_telemetry",
+            create=True,
+            side_effect=lambda *, group_by="runner": degraded_ch if group_by == "runner" else {},
+        ):
+            picked = self.resources.select_failover_runner(
+                "agy",
+                ["grok", "cursor-high"],
+                exclude_families={"gemini"},
+            )
+            self.assertIsNotNone(picked)
+            self.assertEqual(picked.id, "grok")
+            race_selected = self.resources.select_race_runners(
+                ["cursor-high", "grok", "codex"],
+                count=2,
+                min_reliability=0.65,
+                exclude_low_tier=True,
+            )
+            self.assertEqual([p.id for p in race_selected], ["codex", "grok"])
+
 
 class VerificationTests(ResourceTestCase):
     def test_blank_verification_does_not_execute_and_is_persisted(self):

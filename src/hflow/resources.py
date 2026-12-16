@@ -1026,8 +1026,7 @@ class ResourceManager:
         has_exec_policy = bool(meta.get("disabled_models") or stack._global_exclude_patterns())
         if configured_slot and not explicit:
             tier, default_model, family = rule.tier, rule.fallback_model, rule.family
-        if not explicit:
-            tier = stack.effective_slot_tier(base, default=tier)
+        tier = stack.effective_slot_tier(base, default=tier)
         if family in ("", "unknown", "any"):
             family = (
                 "unknown"
@@ -1852,6 +1851,13 @@ class ResourceManager:
             allow_same_bucket_fallback=allow_same_bucket_fallback,
             require_known_family=require_known_family,
         )
+        if len(ranked) > 1:
+            telemetry = self._model_telemetry(include_runners=True)
+            if telemetry:
+                stack = self._stack()
+                ranked.sort(
+                    key=lambda rid: 1 if runner_is_degraded(rid, telemetry, profiles=by_id, stack=stack) else 0
+                )
         return by_id.get(ranked[0]) if ranked else None
 
     def select_heterogeneous_runner(
@@ -1926,8 +1932,10 @@ class ResourceManager:
             index, profile = item
             if quality_gate:
                 tier = _tier_rank(_runner_tier(profile.id, profiles, self._stack()))
-                return (tier, *self._telemetry_rank_key(profile, index, telemetry, quality_gate=True))
-            return (0, *self._telemetry_rank_key(profile, index, telemetry))
+                degraded, neg_rel, idx = self._telemetry_rank_key(profile, index, telemetry, quality_gate=True)
+                return (degraded, tier, neg_rel, idx)
+            degraded, neg_rel, idx = self._telemetry_rank_key(profile, index, telemetry)
+            return (degraded, 0, neg_rel, idx)
 
         unknown_families = _UNKNOWN_FAMILIES if quality_gate else {"unknown"}
         seen_families: set[str] = set()

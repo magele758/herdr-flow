@@ -314,6 +314,37 @@ class V1DriverWaitTests(IsolatedV1TestCase):
 
             self.assertEqual(outcome, "TIMEOUT")
 
+    def test_wait_single_worker_empty_screen_does_not_false_trigger_startup_stall(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            batch_dir = Path(td)
+            w = self._worker(runner="omp", pre_turn=0)
+            clock = FakeClock()
+            info = {"state": "running", "turn": 0, "status": None}
+
+            def fake_run_cmd(cmd, **kwargs):
+                return subprocess.CompletedProcess(cmd, 0, "", "")
+
+            with (
+                patch.object(v1_driver.time, "time", side_effect=clock.time),
+                patch.object(v1_driver.time, "sleep", side_effect=clock.sleep),
+                patch.object(v1_driver, "hc_get", return_value=info),
+                patch.object(v1_driver, "hc_read", return_value="   \n\n"),
+                patch.object(v1_driver, "run_cmd", side_effect=fake_run_cmd),
+                patch.object(v1_driver, "_record_v1_incident") as rec_inc,
+            ):
+                outcome, _ = v1_driver.wait_single_worker(
+                    w,
+                    batch_dir,
+                    deadline=clock.now + v1_driver.STARTUP_NO_TURN_SEC + 30.0,
+                    auto_trust=False,
+                    auto_nudge=False,
+                    idle_nudge_sec=0,
+                    idle_settle_sec=0,
+                )
+
+            self.assertEqual(outcome, "TIMEOUT")
+            rec_inc.assert_not_called()
+
     def test_wait_single_worker_idle_nudge_zero_still_settles(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             batch_dir = Path(td)

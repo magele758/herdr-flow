@@ -2235,24 +2235,28 @@ class FormationTests(unittest.TestCase):
             # A failed _prepare must not increment assigned_runner_counts and bias later shards.
             seq_tasks = [
                 {"id": "w1", "paths": ["w1.txt"]},
-                {"id": "w2", "paths": ["w2.txt"], "depends_on": ["w1"]},
+                {"id": "w2", "paths": ["w2.txt"]},
             ]
             spec2 = self.spec("decompose", subtasks=seq_tasks, qa_policy=QaPolicy(skip_audit=True))
+            spec2 = replace(spec2, fleet=replace(spec2.fleet, local_max_concurrent_override=1))
             orch2 = self.orchestrator(spec2)
             orch2.no_viz = True
             orig_prepare = orch2._prepare
+            prepared_runners: list[str] = []
             failed_once = {"done": False}
 
-            def flaky_prepare(*args, **kwargs):
+            def flaky_prepare(name, runner, *args, **kwargs):
+                prepared_runners.append(runner)
                 if not failed_once["done"]:
                     failed_once["done"] = True
                     raise RuntimeError("transient prepare failure")
-                return orig_prepare(*args, **kwargs)
+                return orig_prepare(name, runner, *args, **kwargs)
 
             with patch.object(orch2, "_prepare", side_effect=flaky_prepare):
                 res2 = orch2.execute()
             self.assertEqual(res2["status"], "failed")
-            self.assertEqual(self.ledger.list_attempts(res2["run_id"]), [])
+            # Because w1 failed inside _prepare, w2 must STILL pick the #1 runner (cursor-mid), not skip it.
+            self.assertEqual(prepared_runners, ["cursor-mid", "cursor-mid"])
 
 
 class AdaptHookWiringTests(unittest.TestCase):

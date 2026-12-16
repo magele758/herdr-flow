@@ -4032,12 +4032,18 @@ class ModelStack:
         rule = self.rules(include_disabled=True).get(canon)
         base_tier = (rule.tier if rule is not None else "") or default or "mid"
         configured_tiers = self.configured_tiers(include_disabled=True)
-        if any(canon in configured_tiers.get(tier_name, ()) for tier_name in ("high", "mid", "low")):
+        in_configured = any(
+            canon in configured_tiers.get(tier_name, ()) for tier_name in ("high", "mid", "low")
+        )
+        removed_from_base = base_tier in configured_tiers and canon not in configured_tiers[base_tier]
+        if in_configured or removed_from_base:
             for tier_name in ("high", "mid", "low"):
                 if tier_name in configured_tiers:
                     if canon in configured_tiers[tier_name]:
                         return tier_name
-                elif base_tier == tier_name and canon in INTENT_TIERS.get(tier_name, ()):
+                elif canon in INTENT_TIERS.get(tier_name, ()) and (
+                    base_tier == tier_name or removed_from_base
+                ):
                     return tier_name
         return base_tier
 

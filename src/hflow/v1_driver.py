@@ -3583,6 +3583,7 @@ def wait_single_worker(
                         not seen_working
                         and cur_turn == pre_turn
                         and status_state != "working"
+                        and bool((screen or "").strip())
                         and not ready_file.is_file()
                     ):
                         if no_turn_since is None or screen_changed:
