@@ -434,6 +434,76 @@ class CliTests(unittest.TestCase):
             noisy = self.invoke("config", "show")["worker_view"]
             self.assertEqual((noisy["default_view"], noisy["env_override"]), ("hidden", ""))
 
+    def test_config_set_profile_parses_quality_gates_and_formats_them(self):
+        home = self.rules_home()
+        code, out, err = self.call("config", "show")
+        self.assertEqual(code, EXIT_OK, err)
+        self.assertIn("speculative_repair_mode=quality_gated", out)
+        self.assertIn("speculative_repair_min_score=0.85", out)
+        self.assertIn("min_race_quality_score=0.7", out)
+        self.assertIn("min_quality_reliability=0.65", out)
+        self.assertIn("local_only=true", out)
+        self.assertIn("allow_fast_models=false", out)
+
+        state = self.invoke(
+            "config", "set-profile", "turbo",
+            "--speculative-repair-mode", "best_of_all",
+            "--speculative-repair-min-score", "0.91",
+            "--min-race-quality-score", "0.72",
+            "--min-quality-reliability", "0.66",
+        )["state"]["execution_profile"]
+        self.assertEqual(state["profile"], "turbo")
+        self.assertEqual(state["speculative_repair_mode"], "best_of_all")
+        self.assertEqual(state["speculative_repair_min_score"], 0.91)
+        self.assertEqual(state["min_race_quality_score"], 0.72)
+        self.assertEqual(state["min_quality_reliability"], 0.66)
+        self.assertTrue(state["local_only"])
+        self.assertFalse(state["allow_fast_models"])
+        saved = json.loads((home / "config.json").read_text(encoding="utf-8"))
+        for bucket in ("execution_profile", "turbo"):
+            self.assertEqual(saved[bucket]["speculative_repair_mode"], "best_of_all")
+            self.assertEqual(saved[bucket]["speculative_repair_min_score"], 0.91)
+            self.assertEqual(saved[bucket]["min_race_quality_score"], 0.72)
+            self.assertEqual(saved[bucket]["min_quality_reliability"], 0.66)
+        shown = self.invoke("config", "show")
+        formatted = cli._format_config_state(shown)
+        for token in (
+            "speculative_repair_mode=best_of_all",
+            f"speculative_repair_min_score={state['speculative_repair_min_score']}",
+            f"min_race_quality_score={state['min_race_quality_score']}",
+            f"min_quality_reliability={state['min_quality_reliability']}",
+            "local_only=true",
+            "allow_fast_models=false",
+        ):
+            self.assertIn(token, formatted)
+        code, out, err = self.call("config", "show")
+        self.assertEqual(code, EXIT_OK, err)
+        self.assertIn(formatted.split("[Execution profile] ", 1)[1], out)
+
+        before = (home / "config.json").read_bytes()
+        self.assertEqual(self.call(
+            "config", "set-profile", "--speculative-repair-mode", "race",
+        )[0], 2)
+        self.assertEqual(self.call(
+            "config", "set-profile", "--speculative-repair-min-score", "1.5",
+        )[0], EXIT_INVALID_INPUT)
+        self.assertEqual(self.call(
+            "config", "set-profile", "--min-race-quality-score", "-0.1",
+        )[0], EXIT_INVALID_INPUT)
+        self.assertEqual(self.call(
+            "config", "set-profile", "--min-quality-reliability", "2",
+        )[0], EXIT_INVALID_INPUT)
+        self.assertEqual((home / "config.json").read_bytes(), before)
+
+        kept = self.invoke(
+            "config", "set-profile", "--speculative-repair-mode", "quality_gated",
+        )["state"]["execution_profile"]
+        self.assertEqual(kept["profile"], "turbo")
+        self.assertEqual(kept["speculative_repair_mode"], "quality_gated")
+        self.assertEqual(kept["speculative_repair_min_score"], 0.91)
+        self.assertEqual(kept["min_race_quality_score"], 0.72)
+        self.assertEqual(kept["min_quality_reliability"], 0.66)
+
     def test_v1_commands_dispatch_with_compatible_arguments(self):
         cases = [
             ("spawn", ("--batch", "b", "-j", "worker", "codex", "prompt.md"), "job", [["worker", "codex", "prompt.md"]]),
