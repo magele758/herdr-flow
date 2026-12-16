@@ -25,6 +25,8 @@ from .contracts import (
     DEFAULT_DELIVERY_STALE_JUDGING_SECS, DELIVERY_AUTONOMY_MODES,
     DELIVERY_AUTONOMY_OPTIONS, DELIVERY_SHIP_MODES, DELIVERY_TARGETS, DeliveryPolicy,
     EventEmitter, ExecutionSpec, EXECUTION_PROFILE_OPTIONS, EXECUTION_PROFILES,
+    DEFAULT_MIN_QUALITY_RELIABILITY, DEFAULT_MIN_RACE_QUALITY_SCORE,
+    DEFAULT_SPECULATIVE_REPAIR_MIN_SCORE, DEFAULT_SPECULATIVE_REPAIR_MODE, SPECULATIVE_REPAIR_MODES,
     EXIT_CONFLICT, EXIT_FAILED, EXIT_FORBIDDEN, EXIT_INVALID_INPUT, EXIT_OK, EXIT_TIMEOUT,
     FORMATION_MODES, HFLOW_VERSION, MAX_CONCURRENT_JOBS, MAX_QUOTA_FAILOVERS, NextCheckpoint, RISK_TIERS, SHORTCUT_MODES, TaskBoard,
     UI_VERIFY_BLOCK_ON, UI_VERIFY_MODES, UI_VERIFY_REVIEW_MODES, UiVerifyPolicy,
@@ -425,6 +427,22 @@ def _rules_and_config_subparsers(sub) -> None:
     c_profile.add_argument(
         "--parallel-qa", action=argparse.BooleanOptionalAction, default=None,
         help="是否并行执行 QA",
+    )
+    c_profile.add_argument(
+        "--speculative-repair-mode", choices=SPECULATIVE_REPAIR_MODES,
+        help="竞速修补择优模式（quality_gated / best_of_all）",
+    )
+    c_profile.add_argument(
+        "--speculative-repair-min-score", type=float,
+        help="quality_gated 提前胜出的最低审计分（0.0–1.0）",
+    )
+    c_profile.add_argument(
+        "--min-race-quality-score", type=float,
+        help="赛马质量门槛（0.0–1.0）",
+    )
+    c_profile.add_argument(
+        "--min-quality-reliability", type=float,
+        help="runner 可靠度门槛（样本不少于 3 时低于该值默认不入场，0.0–1.0）",
     )
     c_profile.add_argument("--reset", action="store_true", help="删除本机执行档位覆盖，恢复内置默认")
     c_delivery = csub.add_parser("set-delivery", help="设置本机自主交付与 Release Judge 默认策略", allow_abbrev=False)
@@ -2979,6 +2997,10 @@ def _format_config_state(state: dict[str, Any]) -> str:
         f"local_max_concurrent={profile_state.get('local_max_concurrent', 32)} "
         f"race_candidates={profile_state.get('race_candidates', 5)} "
         f"speculative_repair={str(bool(profile_state.get('speculative_repair', True))).lower()} "
+        f"speculative_repair_mode={profile_state.get('speculative_repair_mode', DEFAULT_SPECULATIVE_REPAIR_MODE)} "
+        f"speculative_repair_min_score={profile_state.get('speculative_repair_min_score', DEFAULT_SPECULATIVE_REPAIR_MIN_SCORE)} "
+        f"min_race_quality_score={profile_state.get('min_race_quality_score', DEFAULT_MIN_RACE_QUALITY_SCORE)} "
+        f"min_quality_reliability={profile_state.get('min_quality_reliability', DEFAULT_MIN_QUALITY_RELIABILITY)} "
         f"parallel_qa={str(bool(profile_state.get('parallel_qa', True))).lower()} "
         f"local_only={str(bool(profile_state.get('local_only', True))).lower()} "
         f"allow_fast_models={str(bool(profile_state.get('allow_fast_models', False))).lower()}"
@@ -3090,6 +3112,10 @@ def cmd_config(args: argparse.Namespace) -> int:
                 "local_max_concurrent": args.local_max_concurrent,
                 "race_candidates": args.race_candidates,
                 "speculative_repair": args.speculative_repair,
+                "speculative_repair_mode": args.speculative_repair_mode,
+                "speculative_repair_min_score": args.speculative_repair_min_score,
+                "min_race_quality_score": args.min_race_quality_score,
+                "min_quality_reliability": args.min_quality_reliability,
                 "parallel_qa": args.parallel_qa,
             }.items() if value is not None
         }
@@ -3102,7 +3128,8 @@ def cmd_config(args: argparse.Namespace) -> int:
         if not provided:
             raise ValueError(
                 "请指定 profile（balanced|turbo）、--local-max-concurrent、--race-candidates、"
-                "--speculative-repair、--parallel-qa 或 --reset"
+                "--speculative-repair、--speculative-repair-mode、--speculative-repair-min-score、"
+                "--min-race-quality-score、--min-quality-reliability、--parallel-qa 或 --reset"
             )
         reply = config_ui.apply_config_mutation("set_execution_profile", provided)
         _output(args, reply, "Saved set_execution_profile")
