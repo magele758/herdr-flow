@@ -249,3 +249,23 @@ class ReadmeSyncTests(unittest.TestCase):
                     self.assertIsNotNone(
                         re.search(pattern, readme, re.ASCII), f"{filename} is missing {capability!r}",
                     )
+
+    def test_quality_first_gates_documented_in_both_readmes(self):
+        tokens = (
+            "quality_gated",
+            "best_of_all",
+            "--speculative-repair-mode",
+            "--speculative-repair-min-score",
+            "--min-race-quality-score",
+            "--min-quality-reliability",
+            "speculative.audited",
+            "speculative.rejected",
+        )
+        for filename, readme in self.readmes.items():
+            for token in tokens:
+                with self.subTest(readme=filename, token=token):
+                    pattern = rf"(?<![\w-]){re.escape(token)}(?![\w-])"
+                    self.assertIsNotNone(
+                        re.search(pattern, readme, re.ASCII),
+                        f"{filename} is missing {token!r}",
+                    )
