@@ -25,6 +25,7 @@ from hflow.contracts import (
     FleetNode,
     RunnerHealth,
     RunnerProfile,
+    VerifyResult,
     WorkerIdentity,
     execution_profile_config,
     resolve_effective_concurrency_limit,
@@ -193,6 +194,71 @@ class RunnerSelectionTests(OfflineTestCase):
             "claude:sonnet",
         ], profiles), [" Codex ", "claude", "agy", "codex:stable", "Claude:sonnet", "codex:next"])
 
+    def test_quota_bucket_spread_preserves_tiers_and_uses_model_stack_overrides(self):
+        self.assertEqual(resources.runner_tier("claude"), "high")
+        self.write_config({"model_stack": {"slots": {"claude": {"tier": "low"}}}})
+        profiles = {
+            "claude": offline_runner("claude", "claude", tier=""),
+            "codex": offline_runner("codex", "openai", tier="high"),
+            "codex:second": offline_runner("codex:second", "openai", tier="high"),
+            "agy": offline_runner("agy", "gemini", tier="high"),
+            "grok": offline_runner("grok", "grok", tier="mid"),
+            "omp": offline_runner("omp", "glm", tier="low"),
+        }
+        candidates = list(profiles)
+        tier_order = ["codex", "agy", "codex:second", "grok", "claude", "omp"]
+        self.assertEqual(resources.runner_tier("claude", profiles), "low")
+        self.assertEqual(resources.runner_tier("Claude:sonnet", profiles), "low")
+        self.assertEqual(resources.spread_runners_by_bucket(candidates, profiles, preserve_tier_order=True), tier_order)
+        self.assertEqual(resources.spread_runners_by_bucket(candidates, profiles, preserve_tier_order=False),
+                         ["claude", "codex", "agy", "grok", "omp", "codex:second"])
+        run = FormationOrchestrator(self.spec(profile="turbo", formation="race"), None)
+        run._profiles.update(profiles)
+        self.assertEqual(run._interleave_quota_buckets(candidates), tier_order)
+
+    def test_quality_admission_explicit_override_and_graceful_degradation(self):
+        profiles = {
+            "codex": offline_runner("codex", "openai", tier="high"),
+            "codex:second": offline_runner("codex:second", "openai", tier="high"),
+            "agy": offline_runner("agy", "gemini", tier="high"),
+            "grok": offline_runner("grok", "grok", tier="mid"),
+            "omp": offline_runner("omp", "glm", tier="low"),
+        }
+        telemetry = {
+            "codex": {"total": 3, "reliability": 0.65},
+            "agy": {"total": 2, "reliability": 0.20},
+            "grok": {"total": 3, "reliability": 0.64},
+            "omp": {"total": 5, "reliability": 0.98},
+        }
+        manager = resources.ResourceManager(Mock(), model_stack_instance=ModelStack(catalog=CatalogSnapshot()))
+        mixed = ["omp", "grok", "agy", "codex"]
+        for name, pool, explicit, admitted, selected, formation_selected in (
+            ("strict", mixed, [], ["codex", "agy"], ["codex", "agy"], ["codex", "agy"]),
+            ("explicit", mixed, ["omp", "grok"], ["codex", "agy", "grok", "omp"],
+             ["codex", "agy", "grok", "omp"], ["omp", "grok"]),
+            ("relax reliability", ["omp", "grok", "codex", "codex:second"], [],
+             ["codex:second", "codex", "grok"], ["codex:second", "grok"], ["codex:second", "grok"]),
+            ("relax tier", ["omp", "codex", "codex:second"], [],
+             ["codex:second", "codex", "omp"], ["codex:second", "omp"], ["codex:second", "omp"]),
+            ("one family", ["codex", "codex:second"], [], ["codex:second", "codex"], [], []),
+            ("one runner", ["codex"], [], ["codex"], [], []),
+        ):
+            with self.subTest(name=name), \
+                    patch.object(manager, "healthy_runners", return_value=[profiles[runner] for runner in pool]), \
+                    patch.object(manager, "_model_telemetry", return_value=telemetry):
+                self.assertEqual(resources.filter_quality_runners(
+                    pool, profiles=profiles, telemetry=telemetry, min_count=2, min_families=2,
+                    explicit_runners=explicit,
+                ), admitted)
+                race_profiles = manager.select_race_runners(
+                    pool, count=5, min_reliability=0.65, exclude_low_tier=True, explicit_runners=explicit,
+                )
+                self.assertEqual([profile.id for profile in race_profiles], selected)
+                run = FormationOrchestrator(self.spec(profile="turbo", formation="race", runners=explicit), None,
+                                            resources=manager)
+                run._profiles.update(profiles)
+                self.assertEqual(run._race_runners(pool), formation_selected)
+
 
 class GitTestCase(OfflineTestCase):
     def setUp(self):
@@ -297,6 +363,25 @@ class TurboExecutorTests(GitTestCase):
                         else:
                             self.assertNotIn(v1_driver.NATIVE_MULTI_AGENT_HEADER, prompt)
 
+    def test_audit_prompt_requires_four_quality_dimensions_and_numeric_score(self):
+        for score in (0.92, 1.25):
+            with self.subTest(score=score):
+                response = json.dumps({"passed": True, "decision": True, "summary": "reviewed", "score": score})
+                command = [sys.executable, "-c", f"print({response!r})"]
+                with patch.object(self.executor, "_build_headless_cmd",
+                                  return_value=(command, {"model_family": "openai"})) as build:
+                    verdict = self.executor.run_audit(str(self.repo), "codex", depth="strict", subject_sha=self.base)
+                self.assertTrue(verdict.passed, verdict.summary)
+                self.assertEqual(verdict.score, score)
+                prompt = build.call_args.args[1]
+                for rubric in (
+                    "four quality dimensions", "Correctness", "Code & architecture cleanliness",
+                    "Edge cases & regression protection", "Test rigor", "forbid weakening/deleting tests",
+                    "score (number, float from 0.0 to 1.0", "0.0..1.0", ">= 0.85", "0.70-0.84", "< 0.70",
+                    "passed=false and decision=false",
+                ):
+                    self.assertIn(rubric, prompt)
+
 
 class TurboQaTests(OfflineTestCase):
     def run_qa(self, profile, verify, audit, fix, **overrides):
@@ -359,10 +444,10 @@ class TurboQaTests(OfflineTestCase):
                 fix.assert_not_called()
 
 
-def offline_runner(runner, family, *, model=None):
+def offline_runner(runner, family, *, model=None, tier="mid"):
     return RunnerProfile(
         runner, "headless", runner.partition(":")[0], model or family, family,
-        quota_bucket=family, supports_readonly=True,
+        quota_bucket=family, supports_readonly=True, tier=tier,
     )
 
 
@@ -512,6 +597,43 @@ class TurboFormationTests(GitTestCase):
         self.assertLess(prepared_order.index(candidates[1]["branch"]), prepared_order.index(candidates[0]["branch"]))
         self.assertTrue(all(candidate["verified"] and candidate["audit"]["passed"] for candidate in candidates))
 
+    def test_race_eliminates_below_minimum_and_ranks_by_score_defects_tier_and_reliability(self):
+        self.write_config({"turbo": {"min_race_quality_score": 0.74}})
+        candidates = [
+            ("codex", "openai", "high", 0.81, 0.88, ["minor"]),
+            ("agy", "gemini", "high", 0.88, 0.88, ["minor"]),
+            ("claude", "claude", "high", 0.96, 0.87, []),
+            ("cursor-high", "deepseek", "high", 0.97, 0.88, ["minor", "another"]),
+            ("grok", "grok", "mid", 0.98, 0.88, ["minor"]),
+            ("omp", "glm", "low", 0.99, 0.73, []),
+        ]
+        self.worker.available_runners = [
+            offline_runner(runner, family, tier=tier) for runner, family, tier, *_ in candidates
+        ]
+        telemetry = {runner: {"total": 3, "reliability": reliability}
+                     for runner, _, _, reliability, _, _ in candidates}
+        verdicts = {f"candidate-{index}.txt": {"passed": True, "decision": "pass", "summary": "reviewed",
+                                                "score": score, "defects": defects}
+                    for index, (*_, score, defects) in enumerate(candidates, 1)}
+
+        def audit(work_dir, _runner, _sha):
+            return next((verdict for path, verdict in verdicts.items() if (Path(work_dir) / path).is_file()), None)
+
+        self.worker.on_audit = audit
+        run = self.orchestrator("race", runners=[runner for runner, *_ in candidates])
+        with patch.object(self.manager, "_model_telemetry", return_value=telemetry):
+            result = run.execute()
+        self.assertTrue(result["ok"], result)
+        self.assertEqual(result["winner"]["runner"], "agy")
+        self.assertEqual(result["winner"]["verified_candidates"], 5)
+        self.assertEqual([candidate["runner"] for candidate in result["candidates"]],
+                         [runner for runner, *_ in candidates])
+        self.assertEqual([candidate["audit"]["score"] for candidate in result["candidates"]],
+                         [score for *_, score, _ in candidates])
+        for candidate in result["candidates"]:
+            self.assertTrue(candidate["verified"] and candidate["audit"]["passed"], candidate)
+        self.assertEqual(result["candidates"][-1]["error"], "Audit quality score below minimum threshold (0.73 < 0.74)")
+
     def test_turbo_race_default_is_bounded_by_healthy_distinct_families(self):
         profiles = [
             offline_runner("codex", "openai"), offline_runner("codex:second", "openai"),
@@ -594,6 +716,215 @@ class TurboFormationTests(GitTestCase):
                 runner_families=(("codex", "openai"), ("claude", "claude"),
                                  ("agy", "gemini"), ("codex:stable", "openai")),
             )
+
+    def test_speculative_audit_rejects_failed_verdict_or_below_minimum_score(self):
+        for passed, score, reason in (
+            (False, 0.93, "Speculative repair audit failed"),
+            (True, 0.69, "Speculative repair audit quality score below minimum threshold (0.69 < 0.70)"),
+        ):
+            with self.subTest(passed=passed, score=score):
+                self.assert_speculative_quality_selection(
+                    fast_score=score, fast_passes=passed, slow_score=0.94, winner="codex",
+                    selection_mode="quality_gated_best", rejection=reason,
+                )
+
+    def test_quality_gated_buffers_passing_repair_until_higher_score_arrives(self):
+        self.assert_speculative_quality_selection(
+            fast_score=0.78, slow_score=0.92, winner="codex", selection_mode="quality_gated_best",
+        )
+
+    def test_quality_gated_merges_buffered_repair_if_sibling_fails(self):
+        self.assert_speculative_quality_selection(
+            fast_score=0.78, slow_score=None, winner="claude", selection_mode="quality_gated_best",
+        )
+
+    def test_quality_gated_early_win_cancels_slow_sibling(self):
+        self.assert_speculative_quality_selection(
+            fast_score=0.90, slow_score=0.95, winner="claude", selection_mode="quality_gated_early",
+        )
+
+    def test_best_of_all_waits_even_after_a_high_scoring_repair(self):
+        self.write_config({"turbo": {"speculative_repair_mode": "best_of_all"}})
+        self.assert_speculative_quality_selection(
+            fast_score=0.90, slow_score=0.95, winner="codex", selection_mode="best_of_all",
+        )
+
+    def test_speculative_repairs_replace_weak_runners_and_require_fallback_check(self):
+        self.write_config({"turbo": {"speculative_repair_mode": "best_of_all", "speculative_repair_runners": 4}})
+        profiles = {
+            "codex": offline_runner("codex", "openai", tier="high"),
+            "agy": offline_runner("agy", "gemini", tier="high"),
+            "claude": offline_runner("claude", "claude", tier="high"),
+            "grok": offline_runner("grok", "grok", tier="low"),
+            "omp": offline_runner("omp", "glm", tier="low"),
+        }
+        telemetry = {"codex": {"total": 3, "reliability": 0.65}, "agy": {"total": 2, "reliability": 0.20},
+                     "claude": {"total": 3, "reliability": 0.64}, "grok": {"total": 3, "reliability": 0.99},
+                     "omp": {"total": 3, "reliability": 0.98}}
+        for failed, pool, selected, winner in (
+            ("omp", list(profiles), ["codex", "agy"], "agy"),
+            ("claude", list(profiles), ["codex", "agy"], "agy"),
+            ("omp", ["codex", "claude", "omp"], ["omp", "codex", "claude"], "claude"),
+        ):
+            with self.subTest(failed=failed, pool=pool):
+                self.worker.available_runners = [profiles[runner] for runner in pool]
+                self.worker.spawns.clear()
+                self.worker.merges.clear()
+                self.worker.verifications.clear()
+                self.worker.on_wait = lambda task, _: None if task.feedback_text else {
+                    "returncode": 1, "error": "original shard failed",
+                }
+
+                def verify(command, work_dir, subject_sha):
+                    if any(task.feedback_text and task.runner == "codex" and task.work_dir == work_dir
+                           for task in self.worker.spawns):
+                        return VerifyResult("fake", command, subject_sha, "fail", exit_code=1,
+                                            output_tail="fallback hard check failed")
+                    return None
+
+                self.worker.on_verify = verify
+                run = self.orchestrator(
+                    "decompose", fleet={"default_max_concurrent": 1}, verify_command="offline-fallback",
+                    qa_policy={"skip_audit": True, "enable_auto_escalation": True},
+                    subtasks=[{"id": "shard", "runner": failed, "paths": ["shard.txt"], "required_checks": []}],
+                )
+                with patch.object(self.manager, "_model_telemetry", return_value=telemetry):
+                    result = run.execute()
+                self.assertTrue(result["ok"], result)
+                original, *attempts = self.worker.spawns
+                self.assertEqual(original.runner, failed)
+                repairs = {task.runner: task for task in attempts}
+                self.assertCountEqual([task.runner for task in attempts], selected)
+                self.assertEqual(len({profiles[runner].model_family for runner in repairs}), len(selected))
+                events = self.ledger.list_events(run.run_id, event_types=["speculative.started"])
+                self.assertEqual([event.payload["runners"] for event in events], [selected])
+                repair_paths = {task.work_dir for task in repairs.values()}
+                self.assertCountEqual([(command, path) for command, path, _ in self.worker.verifications
+                                       if path in repair_paths], [("offline-fallback", path) for path in repair_paths])
+                rejected = self.ledger.get_attempt(repairs["codex"].attempt_id)
+                self.assertEqual((rejected["status"], rejected["error"]), ("failed", "fallback hard check failed"))
+                self.assertEqual([branch for branch, _ in self.worker.merges], [repairs[winner].branch])
+
+    def assert_speculative_quality_selection(self, *, fast_score, slow_score, winner, selection_mode,
+                                             fast_passes=True, rejection=""):
+        fast, slow = "claude", "codex"
+        early = selection_mode == "quality_gated_early"
+        self.worker.available_runners = [
+            offline_runner(slow, "openai", tier="high"), offline_runner(fast, "claude", tier="mid"),
+        ]
+        self.worker.spawns.clear()
+        self.worker.merges.clear()
+        self.worker.verifications.clear()
+        self.worker.audits.clear()
+        run = self.orchestrator(
+            "decompose", fleet={"default_max_concurrent": 1}, qa_policy={"enable_auto_escalation": True},
+            subtasks=[{"id": "shard", "runner": slow, "paths": ["shard.txt"], "required_checks": ["offline-check"]}],
+        )
+        slow_started = threading.Event()
+        release_slow = threading.Event()
+        slow_cancelled = threading.Event()
+        slow_future = None
+        cleanup_worker = self.worker.cleanup_worker
+
+        def wait_worker(task, _round):
+            if not task.feedback_text:
+                return {"returncode": 1, "error": "original shard failed"}
+            if task.runner == slow:
+                slow_started.set()
+                self.assertTrue(release_slow.wait(timeout=10), "slow repair was never released")
+                if slow_cancelled.is_set() or slow_score is None:
+                    return {"returncode": 1, "error": "slow repair stopped"}
+            else:
+                self.assertTrue(slow_started.wait(timeout=10), "slow repair did not launch")
+            (Path(task.work_dir) / "shard.txt").write_text(task.runner, encoding="utf-8")
+            self.git("add", "shard.txt", cwd=task.work_dir)
+            self.git("commit", "-qm", task.runner, cwd=task.work_dir)
+            return {"returncode": 0}
+
+        def audit(work_dir, runner, subject_sha):
+            # Identify the repair by its pinned check. The final integration audit is separate.
+            repair = next((task for task in self.worker.spawns if task.feedback_text
+                           and ("offline-check", task.work_dir, subject_sha) in self.worker.verifications), None)
+            if repair is None:
+                return None
+            self.assertEqual(runner, slow if repair.runner == fast else fast)
+            self.assertEqual(self.git("rev-parse", "HEAD", cwd=work_dir), subject_sha)
+            passed, score = (fast_passes, fast_score) if repair.runner == fast else (True, slow_score)
+            return {"passed": passed, "decision": "pass" if passed else "fail", "summary": "offline repair audit",
+                    "score": score, "defects": []}
+
+        def cleanup(handle, **kwargs):
+            task = handle["task"]
+            if task.feedback_text and task.runner == slow and not release_slow.is_set():
+                slow_cancelled.set()
+                release_slow.set()
+            return cleanup_worker(handle, **kwargs)
+
+        def scheduler_wait(futures, **kwargs):
+            nonlocal slow_future
+            if slow_future is not None:
+                self.assertFalse(early, "scheduler waited for slow repair after an early win")
+                self.assertFalse(slow_cancelled.is_set())
+                self.assertEqual(self.worker.merges, [])
+                self.assertEqual(self.ledger.list_events(run.run_id, event_types=["speculative.won"]), [])
+                release_slow.set()
+            done, pending = wait_futures(futures, timeout=10, **kwargs)
+            self.assertTrue(done, "repair scheduler timed out")
+            for future in done:
+                task = future.result().task
+                if task.feedback_text and task.runner == fast:
+                    self.assertEqual(len(pending), 1)
+                    slow_future = next(iter(pending))
+            return done, pending
+
+        self.worker.on_wait = wait_worker
+        self.worker.on_audit = audit
+        with patch("hflow.formations.wait_futures", side_effect=scheduler_wait), \
+                patch.object(self.worker, "cleanup_worker", side_effect=cleanup):
+            try:
+                result = run.execute()
+            finally:
+                release_slow.set()
+                if slow_future is not None:
+                    slow_future.result(timeout=10)
+
+        self.assertTrue(result["ok"], result)
+        self.assertEqual(slow_cancelled.is_set(), early)
+        repairs = {task.runner: task for task in self.worker.spawns if task.feedback_text}
+        self.assertEqual(set(repairs), {fast, slow})
+        self.assertEqual([branch for branch, _ in self.worker.merges], [repairs[winner].branch])
+        self.assertEqual(self.git("show", f"{result['subject_sha']}:shard.txt", cwd=result["work_dir"]), winner)
+        self.assertEqual(self.ledger.get_board(run.run_id).tasks[0].active_attempt_id, repairs[winner].attempt_id)
+        fast_row = self.ledger.get_attempt(repairs[fast].attempt_id)
+        slow_row = self.ledger.get_attempt(repairs[slow].attempt_id)
+        self.assertEqual(fast_row["status"], "failed" if rejection else "completed")
+        if early:
+            self.assertEqual((slow_row["status"], slow_row["error"]), ("cancelled", "speculative_repair_lost"))
+        else:
+            self.assertEqual(slow_row["status"], "failed" if slow_score is None else "completed")
+
+        events = self.ledger.list_events(run.run_id, event_types=[
+            "speculative.audited", "speculative.rejected", "speculative.won",
+        ])
+        expected_types = ["speculative.audited"]
+        if rejection:
+            expected_types.append("speculative.rejected")
+        if not early and slow_score is not None:
+            expected_types.append("speculative.audited")
+        self.assertEqual([event.type for event in events], [*expected_types, "speculative.won"])
+        if rejection:
+            self.assertIn(rejection, events[1].payload["reason"])
+            self.assertEqual(events[1].payload["attempt_id"], repairs[fast].attempt_id)
+        audited = [event.payload for event in events if event.type == "speculative.audited"]
+        self.assertEqual([(entry["runner"], entry["auditor_runner"], entry["passed"], entry["score"],
+                           entry["defects_count"]) for entry in audited],
+                         [(fast, slow, fast_passes, fast_score, 0)] +
+                         ([(slow, fast, True, slow_score, 0)] if len(audited) == 2 else []))
+        self.assertEqual([(runner, depth, readonly) for _, runner, depth, _, _, readonly in self.worker.audits
+                          if depth == "strict"], [(entry["auditor_runner"], "strict", True) for entry in audited])
+        selected = events[-1].payload
+        self.assertEqual((selected["winner_runner"], selected["winner_score"], selected["selection_mode"]),
+                         (winner, fast_score if winner == fast else slow_score, selection_mode))
 
     def assert_speculative_winner(self, settings, expected_runners, failed_runner=None, *, runner_families=None):
         self.write_config({"turbo": {"local_max_concurrent": 4, **settings}})
@@ -817,6 +1148,28 @@ class TurboCliTests(OfflineTestCase):
         config = json.loads((self.hflow_home / "config.json").read_text(encoding="utf-8"))
         self.assertEqual(config, {"default_view": "tabs"})
 
+    def test_config_cli_round_trips_quality_gate_flags(self):
+        expected = {
+            "speculative_repair_mode": "best_of_all",
+            "speculative_repair_min_score": 0.91,
+            "min_race_quality_score": 0.72,
+            "min_quality_reliability": 0.0,
+        }
+        with patch.object(config_ui.shutil, "which", return_value=None):
+            with redirect_stdout(io.StringIO()):
+                self.assertEqual(cli.main([
+                    "config", "set-profile", "turbo", "--speculative-repair-mode", "best_of_all",
+                    "--speculative-repair-min-score", "0.91", "--min-race-quality-score", "0.72",
+                    "--min-quality-reliability", "0.0",
+                ]), cli.EXIT_OK)
+            with redirect_stdout(io.StringIO()) as output:
+                self.assertEqual(cli.main(["config", "show"]), cli.EXIT_OK)
+        effective = execution_profile_config()
+        self.assertEqual({key: effective[key] for key in expected}, expected)
+        self.assertIn("[Execution profile]", output.getvalue())
+        for key, value in expected.items():
+            self.assertIn(f"{key}={value}", output.getvalue().split())
+
 
 class TurboConfigUiTests(OfflineTestCase):
     def setUp(self):
@@ -834,6 +1187,8 @@ class TurboConfigUiTests(OfflineTestCase):
         updated = {
             "profile": "turbo", "local_max_concurrent": 64, "race_candidates": 7,
             "speculative_repair_runners": 3, "speculative_repair": False,
+            "speculative_repair_mode": "best_of_all", "speculative_repair_min_score": 0.91,
+            "min_race_quality_score": 0.72, "min_quality_reliability": 0.66,
             "parallel_qa": False, "parallel_worktree_prep": False,
         }
         reply = self.mutate("set_execution_profile", updated)
@@ -841,6 +1196,7 @@ class TurboConfigUiTests(OfflineTestCase):
         effective = reply["state"]["execution_profile"]
         self.assertEqual(effective, {
             **updated, "options": ["balanced", "turbo"], "env_override": "",
+            "speculative_repair_modes": ["quality_gated", "best_of_all"],
             "local_only": True, "allow_fast_models": False,
         })
         persisted = json.loads(self.config_file.read_text(encoding="utf-8"))["turbo"]
@@ -850,11 +1206,17 @@ class TurboConfigUiTests(OfflineTestCase):
             state = config_ui.get_config_state(config_path=self.config_file, rules_home=self.root)
         self.assertEqual(state["execution_profile"], {**effective, "profile": "balanced", "env_override": "balanced"})
 
-        html = config_ui.render_config_html(initial_state=reply["state"])
-        bootstrap = html.split('<script id="bootstrap" type="application/json">', 1)[1].split("</script>", 1)[0]
-        self.assertEqual(json.loads(bootstrap)["state"]["execution_profile"], effective)
+        token = "</script><script>unexpected</script>"
+        html = config_ui.render_config_html(initial_state=reply["state"], api_token=token)
+        script = html.split('<script id="bootstrap" type="application/json">', 1)[1]
+        bootstrap, closing_tag, rest = script.partition("</script>")
+        self.assertEqual(closing_tag, "</script>")
+        self.assertTrue(rest.lstrip().startswith("<script>"))
+        self.assertEqual(json.loads(bootstrap), {"state": reply["state"], "token": token})
         for label in (
             "执行性能档位（Balanced / Turbo）", "本机最大并发", "失败后竞速修补", "竞速修补路数", "并行准备工作区",
+            "竞速修补胜出策略", "修补提前胜出最低分", "赛马/修补最低合格分", "竞速准入最低可靠度",
+            "质量优先门禁：低档/低可靠度不入竞速、异构审计达标才胜出",
             "local_only 固定开启", "allow_fast_models 固定关闭", "set_execution_profile", "reset_execution_profile",
         ):
             self.assertIn(label, html)
@@ -868,6 +1230,7 @@ class TurboConfigUiTests(OfflineTestCase):
             ("set", "local_max_concurrent", 65), ("set", "local_max_concurrent", True),
             ("set", "race_candidates", 1), ("set", "race_candidates", 65),
             ("set", "speculative_repair_runners", 5), ("set", "parallel_qa", "maybe"),
+            ("set", "speculative_repair_mode", "fastest"),
             ("reset", "local_only", False), ("reset", "allow_fast_models", True),
         ):
             with self.subTest(action=action, field=field, value=value):
@@ -875,6 +1238,16 @@ class TurboConfigUiTests(OfflineTestCase):
                 with self.assertRaisesRegex(ValueError, error):
                     self.mutate(f"{action}_execution_profile", {field: value})
                 self.assertEqual(self.config_file.read_bytes(), initial)
+
+    def test_quality_gate_thresholds_reject_nonfinite_out_of_range_and_boolean_values(self):
+        self.write_config({"execution_profile": "turbo"})
+        initial = self.config_file.read_bytes()
+        for field in ("speculative_repair_min_score", "min_race_quality_score", "min_quality_reliability"):
+            for value in (float("nan"), float("inf"), float("-inf"), -0.01, 1.01, True, False):
+                with self.subTest(field=field, value=value):
+                    with self.assertRaisesRegex(ValueError, field):
+                        self.mutate("set_execution_profile", {field: value})
+                    self.assertEqual(self.config_file.read_bytes(), initial)
 
 
 if __name__ == "__main__":
