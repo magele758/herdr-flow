@@ -763,7 +763,8 @@ def rank_failover_candidates(
     get_bucket = bucket_fn or (lambda r: runner_quota_bucket(r, profiles))
 
     def failover_tier(rid: str) -> str:
-        # The v1 failover pool uses built-in tiers when it has no resolved profiles.
+        # Preserve v1 built-in tier alignment when called without resolved profiles
+        # (callers with resolved profiles or custom tier_fn get ModelStack tiers).
         profile = profiles.get(rid) if profiles else None
         builtin = _BUILTINS.get(rid.partition(":")[0])
         if builtin is not None and (profile is None or not profile.tier):

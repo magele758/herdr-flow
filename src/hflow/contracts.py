@@ -676,7 +676,7 @@ def _clamp_float(value: Any, *, low: float, high: float, fallback: float) -> flo
         return fallback
     try:
         parsed = float(value)
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         return fallback
     if parsed != parsed or parsed == float("inf") or parsed == float("-inf"):  # NaN / Inf
         return fallback

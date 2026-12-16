@@ -149,6 +149,36 @@ class ProfileContractTests(OfflineTestCase):
         self.assertEqual(resolve_effective_concurrency_limit("local", profile="balanced"), 16)
         self.assertEqual(resolve_effective_concurrency_limit("local", profile="turbo"), 64)
 
+    def test_execution_profile_quality_gate_camel_case_clamping_and_overflow_fallback(self):
+        cfg = execution_profile_config(config={
+            "execution_profile": {
+                "profile": "turbo",
+                "speculativeRepairMode": "best_of_all",
+                "speculativeRepairMinScore": 1.75,
+                "minRaceQualityScore": -0.25,
+                "minQualityReliability": 0.735,
+            }
+        })
+        self.assertEqual(cfg["speculative_repair_mode"], "best_of_all")
+        self.assertEqual(cfg["speculative_repair_min_score"], 1.0)
+        self.assertEqual(cfg["min_race_quality_score"], 0.0)
+        self.assertEqual(cfg["min_quality_reliability"], 0.735)
+
+        for bad in (float("nan"), float("inf"), float("-inf"), True, False, "not-a-float", 10**400):
+            with self.subTest(bad=bad):
+                fallback_cfg = execution_profile_config(config={
+                    "turbo": {
+                        "speculative_repair_mode": "invalid_mode",
+                        "speculative_repair_min_score": bad,
+                        "min_race_quality_score": bad,
+                        "min_quality_reliability": bad,
+                    }
+                })
+                self.assertEqual(fallback_cfg["speculative_repair_mode"], "quality_gated")
+                self.assertEqual(fallback_cfg["speculative_repair_min_score"], 0.85)
+                self.assertEqual(fallback_cfg["min_race_quality_score"], 0.70)
+                self.assertEqual(fallback_cfg["min_quality_reliability"], 0.65)
+
 
 class RunnerSelectionTests(OfflineTestCase):
     def test_health_probes_overlap_and_keep_input_order(self):
@@ -362,6 +392,23 @@ class TurboExecutorTests(GitTestCase):
                             self.assertIn("2–4 个只读子 Agent", prompt)
                         else:
                             self.assertNotIn(v1_driver.NATIVE_MULTI_AGENT_HEADER, prompt)
+
+    def test_run_audit_stops_subprocess_when_cancel_event_is_set(self):
+        from concurrent.futures import CancelledError
+
+        cancel_event = threading.Event()
+        command = [sys.executable, "-c", "import time; time.sleep(30)"]
+        timer = threading.Timer(0.15, cancel_event.set)
+        timer.start()
+        self.addCleanup(timer.cancel)
+        with patch.object(self.executor, "_build_headless_cmd", return_value=(command, {"model_family": "openai"})):
+            started = time.monotonic()
+            with self.assertRaises(CancelledError):
+                self.executor.run_audit(
+                    str(self.repo), "codex", depth="strict", subject_sha=self.base, cancel_event=cancel_event,
+                )
+        self.assertLess(time.monotonic() - started, 5.0)
+        self.assertEqual(self.executor._worktrees, {})
 
     def test_audit_prompt_requires_four_quality_dimensions_and_numeric_score(self):
         for score in (0.92, 1.25):
@@ -926,6 +973,169 @@ class TurboFormationTests(GitTestCase):
         self.assertEqual((selected["winner_runner"], selected["winner_score"], selected["selection_mode"]),
                          (winner, fast_score if winner == fast else slow_score, selection_mode))
 
+    def test_quality_gated_early_win_ignores_higher_scoring_defective_candidate(self):
+        self.write_config({"turbo": {"local_max_concurrent": 4, "speculative_repair_runners": 3}})
+        self.worker.available_runners = [
+            offline_runner("codex", "openai", tier="high"),
+            offline_runner("claude", "claude", tier="high"),
+            offline_runner("agy", "gemini", tier="high"),
+        ]
+        slow_started = threading.Event()
+        slow_cancelled = threading.Event()
+        defective_done = threading.Event()
+        release_slow = threading.Event()
+        slow_future = None
+        run = self.orchestrator(
+            "decompose", fleet={"default_max_concurrent": 1},
+            qa_policy={"skip_audit": False, "enable_auto_escalation": True},
+            subtasks=[{"id": "shard", "runner": "codex", "paths": ["shard.txt"], "required_checks": ["offline-check"]}],
+        )
+        cleanup_worker = self.worker.cleanup_worker
+
+        def wait_worker(task, _):
+            if not task.feedback_text:
+                return {"returncode": 1, "error": "original failure"}
+            if task.runner == "agy":
+                slow_started.set()
+                self.assertTrue(release_slow.wait(timeout=10))
+                return {"returncode": 1, "error": "cancelled"}
+            self.assertTrue(slow_started.wait(timeout=10))
+            if task.runner == "claude":
+                self.assertTrue(defective_done.wait(timeout=10))
+            (Path(task.work_dir) / "shard.txt").write_text(task.runner, encoding="utf-8")
+            self.git("add", "shard.txt", cwd=task.work_dir)
+            self.git("commit", "-qm", task.runner, cwd=task.work_dir)
+            return {"returncode": 0}
+
+        def audit(work_dir, _runner, subject_sha):
+            repair = next((t for t in self.worker.spawns if t.feedback_text
+                           and ("offline-check", t.work_dir, subject_sha) in self.worker.verifications), None)
+            if repair is None:
+                return None
+            if repair.runner == "codex":
+                return {"passed": True, "decision": "pass", "score": 0.94, "defects": ["missing edge guard"], "summary": "defect"}
+            return {"passed": True, "decision": "pass", "score": 0.90, "defects": [], "summary": "clean"}
+
+        def cleanup(handle, **kwargs):
+            task = handle["task"]
+            if task.feedback_text and task.runner == "agy" and not release_slow.is_set():
+                slow_cancelled.set()
+                release_slow.set()
+            return cleanup_worker(handle, **kwargs)
+
+        def scheduler_wait(futures, **kwargs):
+            nonlocal slow_future
+            done, pending = wait_futures(futures, timeout=10, **kwargs)
+            for fut in done:
+                task = fut.result().task
+                if task.feedback_text and task.runner == "codex":
+                    defective_done.set()
+                if task.feedback_text and task.runner == "claude":
+                    slow_future = next((f for f in pending), slow_future)
+            return done, pending
+
+        self.worker.on_wait = wait_worker
+        self.worker.on_audit = audit
+        with patch("hflow.formations.wait_futures", side_effect=scheduler_wait), \
+                patch.object(self.worker, "cleanup_worker", side_effect=cleanup):
+            try:
+                result = run.execute()
+            finally:
+                release_slow.set()
+                if slow_future is not None:
+                    slow_future.result(timeout=10)
+        self.assertTrue(result["ok"], result)
+        self.assertTrue(slow_cancelled.is_set())
+        won = self.ledger.list_events(run.run_id, event_types=["speculative.won"])
+        self.assertEqual(len(won), 1)
+        self.assertEqual(won[0].payload["winner_runner"], "claude")
+        self.assertEqual(won[0].payload["winner_score"], 0.90)
+        self.assertEqual(won[0].payload["selection_mode"], "quality_gated_early")
+
+    def test_retire_repairs_tolerates_worktree_removal_error(self):
+        self.write_config({"turbo": {"local_max_concurrent": 4, "speculative_repair_runners": 2}})
+        self.worker.available_runners = [
+            offline_runner("codex", "openai", tier="high"),
+            offline_runner("claude", "claude", tier="high"),
+        ]
+        removed = []
+
+        def flaky_remove(path, repo):
+            removed.append(path)
+            raise RuntimeError("simulated git worktree remove failure")
+
+        self.worker._remove_worktree = flaky_remove
+        run = self.orchestrator(
+            "decompose", fleet={"default_max_concurrent": 1},
+            qa_policy={"skip_audit": True, "enable_auto_escalation": True},
+            subtasks=[{"id": "shard", "runner": "codex", "paths": ["shard.txt"]}],
+        )
+        slow_cancelled = threading.Event()
+        cleanup_worker = self.worker.cleanup_worker
+
+        def wait_worker(task, _):
+            if not task.feedback_text:
+                return {"returncode": 1, "error": "boom"}
+            if task.runner == "codex":
+                slow_cancelled.wait(timeout=10)
+                return {"returncode": 1, "error": "stopped"}
+            return {"returncode": 0}
+
+        def cleanup(handle, **kwargs):
+            if handle["task"].feedback_text and handle["task"].runner == "codex":
+                slow_cancelled.set()
+            return cleanup_worker(handle, **kwargs)
+
+        self.worker.on_wait = wait_worker
+        with patch.object(self.worker, "cleanup_worker", side_effect=cleanup):
+            try:
+                result = run.execute()
+            finally:
+                slow_cancelled.set()
+        self.assertTrue(result["ok"], result)
+        self.assertTrue(removed)
+
+    def test_single_runner_retry_fallback_enforces_verify_command_when_required_checks_empty(self):
+        self.write_config({"turbo": {"local_max_concurrent": 1, "speculative_repair_runners": 2}})
+        self.worker.available_runners = [
+            offline_runner("codex", "openai", tier="high"),
+            offline_runner("claude", "claude", tier="high"),
+        ]
+        run = self.orchestrator(
+            "decompose", fleet={"default_max_concurrent": 1},
+            verify_command="offline-check",
+            qa_policy={"skip_audit": True, "enable_auto_escalation": True},
+            subtasks=[{"id": "shard", "runner": "codex", "paths": ["shard.txt"], "required_checks": []}],
+        )
+        self.worker.on_wait = lambda task, _: None if task.feedback_text else {"returncode": 1, "error": "first fail"}
+        result = run.execute()
+        self.assertTrue(result["ok"], result)
+        retry_task = next(t for t in self.worker.spawns if t.feedback_text)
+        self.assertTrue(any(cmd == "offline-check" and wd == retry_task.work_dir for cmd, wd, _ in self.worker.verifications))
+
+    def test_race_quota_failover_respects_quality_admission_pool(self):
+        self.write_config({"turbo": {"race_candidates": 2, "min_quality_reliability": 0.65}})
+        self.worker.available_runners = [
+            offline_runner("codex", "openai", tier="high"),
+            offline_runner("agy", "gemini", tier="high"),
+            offline_runner("omp", "glm", tier="low"),
+            offline_runner("grok", "grok", tier="mid"),
+        ]
+        run = self.orchestrator("race", qa_policy={"skip_audit": False, "enable_quota_failover": True})
+
+        def wait_worker(task, _):
+            if task.runner == "codex":
+                return {"returncode": 1, "error": "You have reached your usage limit (quota_exhausted)"}
+            return {"returncode": 0}
+
+        self.worker.on_wait = wait_worker
+        self.worker.on_audit = lambda *_: {"passed": True, "decision": "pass", "score": 0.90, "summary": "ok"}
+        result = run.execute()
+        self.assertTrue(result["ok"], result)
+        spawned_runners = [task.runner for task in self.worker.spawns]
+        self.assertIn("grok", spawned_runners)
+        self.assertNotIn("omp", spawned_runners)
+
     def assert_speculative_winner(self, settings, expected_runners, failed_runner=None, *, runner_families=None):
         self.write_config({"turbo": {"local_max_concurrent": 4, **settings}})
         self.worker.available_runners = [
@@ -1217,6 +1427,7 @@ class TurboConfigUiTests(OfflineTestCase):
             "执行性能档位（Balanced / Turbo）", "本机最大并发", "失败后竞速修补", "竞速修补路数", "并行准备工作区",
             "竞速修补胜出策略", "修补提前胜出最低分", "赛马/修补最低合格分", "竞速准入最低可靠度",
             "质量优先门禁：低档/低可靠度不入竞速、异构审计达标才胜出",
+            "step:'any'",
             "local_only 固定开启", "allow_fast_models 固定关闭", "set_execution_profile", "reset_execution_profile",
         ):
             self.assertIn(label, html)

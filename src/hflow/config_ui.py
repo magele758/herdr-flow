@@ -1340,9 +1340,9 @@ function executionProfile(){
   const localMax=input(ep.local_max_concurrent??32,{type:'number',min:'1',max:'64',step:'1',required:true});
   const race=input(ep.race_candidates??5,{type:'number',min:'2',max:'64',step:'1',required:true});
   const runners=input(ep.speculative_repair_runners??2,{type:'number',min:'2',max:'4',step:'1',required:true});
-  const repairMinScore=input(ep.speculative_repair_min_score??0.85,{type:'number',min:'0',max:'1',step:'0.01',required:true});
-  const raceMinScore=input(ep.min_race_quality_score??0.70,{type:'number',min:'0',max:'1',step:'0.01',required:true});
-  const minReliability=input(ep.min_quality_reliability??0.65,{type:'number',min:'0',max:'1',step:'0.01',required:true});
+  const repairMinScore=input(ep.speculative_repair_min_score??0.85,{type:'number',min:'0',max:'1',step:'any',required:true});
+  const raceMinScore=input(ep.min_race_quality_score??0.70,{type:'number',min:'0',max:'1',step:'any',required:true});
+  const minReliability=input(ep.min_quality_reliability??0.65,{type:'number',min:'0',max:'1',step:'any',required:true});
   const repair=checkbox(ep.speculative_repair!==false),qa=checkbox(ep.parallel_qa!==false),
     prep=checkbox(ep.parallel_worktree_prep!==false);
   const f=el('form'),submit=el('button','保存','primary');submit.type='submit';

@@ -14,6 +14,7 @@ import subprocess
 import tempfile
 import threading
 import time
+from concurrent.futures import CancelledError
 from dataclasses import replace
 from typing import Any
 
@@ -2299,6 +2300,7 @@ class HerdrFleetWorkerExecutor:
     def run_audit(
         self, work_dir: str, runner: str, *, depth: str, subject_sha: str = "",
         criteria: list[str] | None = None, readonly: bool = True,
+        cancel_event: threading.Event | None = None,
     ) -> AuditVerdict | dict:
         repo = str(Path(self.spec.repo_path).resolve())
         branch = f"hf-audit-{new_id()}"
@@ -2367,15 +2369,45 @@ class HerdrFleetWorkerExecutor:
                 context["model_family"] = str(audit_meta["model_family"])
             else:
                 _ensure_context_family()
-            proc = subprocess.run(
-                command, cwd=audit_dir, stdin=subprocess.DEVNULL,
-                capture_output=True, text=True, errors="replace",
-                env={**os.environ, **self._worker_env(identity)},
-                timeout=max(1, min(900, self.spec.qa_policy.max_duration_secs)),
-            )
-            stdout = proc.stdout or ""
-            stderr = proc.stderr or ""
-            if proc.returncode == 0:
+            if cancel_event is not None and cancel_event.is_set():
+                raise CancelledError()
+            timeout_secs = max(1, min(900, self.spec.qa_policy.max_duration_secs))
+            run_env = {**os.environ, **self._worker_env(identity)}
+            if cancel_event is None:
+                proc = subprocess.run(
+                    command, cwd=audit_dir, stdin=subprocess.DEVNULL,
+                    capture_output=True, text=True, errors="replace",
+                    env=run_env,
+                    timeout=timeout_secs,
+                )
+                stdout = proc.stdout or ""
+                stderr = proc.stderr or ""
+                returncode = proc.returncode
+            else:
+                popen = subprocess.Popen(
+                    command, cwd=audit_dir, stdin=subprocess.DEVNULL,
+                    stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                    text=True, errors="replace", env=run_env,
+                    start_new_session=True,
+                )
+                deadline = time.monotonic() + timeout_secs
+                while True:
+                    if cancel_event.is_set():
+                        self._stop_process(popen)
+                        raise CancelledError()
+                    remaining = deadline - time.monotonic()
+                    if remaining <= 0:
+                        self._stop_process(popen)
+                        raise subprocess.TimeoutExpired(command, timeout_secs)
+                    try:
+                        stdout, stderr = popen.communicate(timeout=min(0.2, remaining))
+                        returncode = popen.returncode
+                        break
+                    except subprocess.TimeoutExpired:
+                        continue
+            stdout = stdout or ""
+            stderr = stderr or ""
+            if returncode == 0:
                 verdict = memory_ops.parse_strict_verdict_json(self._audit_text(stdout), **context)
                 if verdict.decision in ("pass", "fail"):
                     return _attach_audit_meta(verdict)
@@ -2387,7 +2419,7 @@ class HerdrFleetWorkerExecutor:
             matched = self._detect_audit_quota(stdout, stderr)
             if matched:
                 return self._quota_audit_verdict(runner, matched, telemetry_meta=audit_meta)
-            err_msg = self._audit_error_excerpt(stdout, stderr, proc.returncode, prefix="Auditor", limit=1200)
+            err_msg = self._audit_error_excerpt(stdout, stderr, returncode, prefix="Auditor", limit=1200)
             try:
                 from . import selftest
                 if audit_meta.get("cli"):
@@ -2500,12 +2532,15 @@ class HerdrFleetWorkerExecutor:
         proc.communicate()
 
     def _remove_worktree(self, path: str, repo: str) -> None:
-        if path in self._worktrees:
+        with self._lock:
+            tracked = path in self._worktrees
+        if tracked:
             registered = _git_output(repo, "worktree", "list", "--porcelain", "-z").split("\0")
             if f"worktree {path}" in registered:
                 _git_output(repo, "worktree", "remove", "--force", "--", path)
-            self._worktrees.pop(path, None)
-            self._worktree_meta.pop(path, None)
+            with self._lock:
+                self._worktrees.pop(path, None)
+                self._worktree_meta.pop(path, None)
 
     def _is_unmodified_worktree(self, path: str, base_sha: str) -> bool:
         if not base_sha or not Path(path).is_dir():
