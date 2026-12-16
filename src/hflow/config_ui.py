@@ -7,6 +7,7 @@ into `$HFLOW_HOME/config.json` without editing source code.
 from __future__ import annotations
 
 import json
+import math
 import os
 import re
 import secrets
@@ -35,6 +36,10 @@ _EXECUTION_PROFILE_FIELDS = {
     "race_candidates",
     "speculative_repair",
     "speculative_repair_runners",
+    "speculative_repair_mode",
+    "speculative_repair_min_score",
+    "min_race_quality_score",
+    "min_quality_reliability",
     "parallel_qa",
     "parallel_worktree_prep",
 }
@@ -42,6 +47,11 @@ _EXECUTION_PROFILE_INTS = {
     "local_max_concurrent": (1, 64),
     "race_candidates": (2, 64),
     "speculative_repair_runners": (2, 4),
+}
+_EXECUTION_PROFILE_FLOATS = {
+    "speculative_repair_min_score": (0.0, 1.0),
+    "min_race_quality_score": (0.0, 1.0),
+    "min_quality_reliability": (0.0, 1.0),
 }
 _PROFILE_LOCK_KEYS = {"allow_fast_models", "local_only"}
 # ponytail: one process-wide edit lock; use a shared file lock if other writers need coordination.
@@ -228,6 +238,11 @@ def _execution_profile_state(cfg: Mapping[str, Any]) -> dict[str, Any]:
         "race_candidates": resolved["race_candidates"],
         "speculative_repair": resolved["speculative_repair"],
         "speculative_repair_runners": resolved["speculative_repair_runners"],
+        "speculative_repair_mode": resolved["speculative_repair_mode"],
+        "speculative_repair_modes": list(contracts.SPECULATIVE_REPAIR_MODES),
+        "speculative_repair_min_score": resolved["speculative_repair_min_score"],
+        "min_race_quality_score": resolved["min_race_quality_score"],
+        "min_quality_reliability": resolved["min_quality_reliability"],
         "parallel_qa": resolved["parallel_qa"],
         "parallel_worktree_prep": resolved["parallel_worktree_prep"],
         "local_only": True,
@@ -936,6 +951,11 @@ def _edit_execution_profile(action: str, payload: Mapping[str, Any], cfg: dict[s
         if value not in contracts.EXECUTION_PROFILES:
             raise ValueError(f"Invalid profile: {value!r}")
         changes["profile"] = value
+    if "speculative_repair_mode" in payload:
+        value = _text(payload, "speculative_repair_mode").lower()
+        if value not in contracts.SPECULATIVE_REPAIR_MODES:
+            raise ValueError(f"Invalid speculative_repair_mode: {value!r}")
+        changes["speculative_repair_mode"] = value
     for key, (low, high) in _EXECUTION_PROFILE_INTS.items():
         if key not in payload:
             continue
@@ -943,6 +963,19 @@ def _edit_execution_profile(action: str, payload: Mapping[str, Any], cfg: dict[s
         if isinstance(raw, bool) or not isinstance(raw, int) or not low <= raw <= high:
             raise ValueError(f"{key} must be an integer between {low} and {high}")
         changes[key] = raw
+    for key, (low, high) in _EXECUTION_PROFILE_FLOATS.items():
+        if key not in payload:
+            continue
+        raw = payload[key]
+        if isinstance(raw, bool) or not isinstance(raw, (int, float)):
+            raise ValueError(f"{key} must be a number between {low} and {high}")
+        try:
+            number = float(raw)
+        except OverflowError as exc:
+            raise ValueError(f"{key} must be a number between {low} and {high}") from exc
+        if not math.isfinite(number) or not low <= number <= high:
+            raise ValueError(f"{key} must be a number between {low} and {high}")
+        changes[key] = number
     for key in ("speculative_repair", "parallel_qa", "parallel_worktree_prep"):
         if key in payload:
             changes[key] = contracts.parse_strict_bool(payload[key], field_name=key)
@@ -1290,35 +1323,49 @@ function deliverySettings(){
 }
 function executionProfile(){
   const ep=state.execution_profile||{profile:'balanced',options:['balanced','turbo'],local_max_concurrent:32,
-    race_candidates:5,speculative_repair:true,speculative_repair_runners:2,parallel_qa:true,
-    parallel_worktree_prep:true,local_only:true,allow_fast_models:false,env_override:''};
+    race_candidates:5,speculative_repair:true,speculative_repair_runners:2,
+    speculative_repair_mode:'quality_gated',speculative_repair_modes:['quality_gated','best_of_all'],
+    speculative_repair_min_score:0.85,min_race_quality_score:0.70,min_quality_reliability:0.65,
+    parallel_qa:true,parallel_worktree_prep:true,local_only:true,allow_fast_models:false,env_override:''};
   const labels={balanced:'Balanced（均衡）',turbo:'Turbo（加速）'};
   const values=(ep.options&&ep.options.length)?ep.options:['balanced','turbo'];
   const choices=values.map(v=>[v,labels[v]||v]);
   const current=choices.some(x=>x[0]===ep.profile)?ep.profile:values[0];
   const profile=select(current,choices);
+  const repairModeLabels={quality_gated:'质量门禁优先（quality_gated）',best_of_all:'全跑择优（best_of_all）'};
+  const repairModes=(ep.speculative_repair_modes&&ep.speculative_repair_modes.length)?ep.speculative_repair_modes:['quality_gated','best_of_all'];
+  const repairModeChoices=repairModes.map(v=>[v,repairModeLabels[v]||v]);
+  const currentRepairMode=repairModeChoices.some(x=>x[0]===ep.speculative_repair_mode)?ep.speculative_repair_mode:repairModes[0];
+  const repairMode=select(currentRepairMode,repairModeChoices);
   const localMax=input(ep.local_max_concurrent??32,{type:'number',min:'1',max:'64',step:'1',required:true});
   const race=input(ep.race_candidates??5,{type:'number',min:'2',max:'64',step:'1',required:true});
   const runners=input(ep.speculative_repair_runners??2,{type:'number',min:'2',max:'4',step:'1',required:true});
+  const repairMinScore=input(ep.speculative_repair_min_score??0.85,{type:'number',min:'0',max:'1',step:'0.01',required:true});
+  const raceMinScore=input(ep.min_race_quality_score??0.70,{type:'number',min:'0',max:'1',step:'0.01',required:true});
+  const minReliability=input(ep.min_quality_reliability??0.65,{type:'number',min:'0',max:'1',step:'0.01',required:true});
   const repair=checkbox(ep.speculative_repair!==false),qa=checkbox(ep.parallel_qa!==false),
     prep=checkbox(ep.parallel_worktree_prep!==false);
   const f=el('form'),submit=el('button','保存','primary');submit.type='submit';
   f.onsubmit=e=>{e.preventDefault();try{
     const values={profile:profile.value,local_max_concurrent:localMax.valueAsNumber,race_candidates:race.valueAsNumber,
-      speculative_repair_runners:runners.valueAsNumber,speculative_repair:repair.checked,parallel_qa:qa.checked,
+      speculative_repair_runners:runners.valueAsNumber,speculative_repair_mode:repairMode.value,
+      speculative_repair_min_score:repairMinScore.valueAsNumber,min_race_quality_score:raceMinScore.valueAsNumber,
+      min_quality_reliability:minReliability.valueAsNumber,speculative_repair:repair.checked,parallel_qa:qa.checked,
       parallel_worktree_prep:prep.checked};
     const changes=Object.fromEntries(Object.entries(values).filter(([key,value])=>value!==ep[key]));
     if(Object.keys(changes).length)mutate('set_execution_profile',changes);
   }catch(err){notice(err.message,true)}};
   const override=ep.env_override?('环境变量覆盖：'+ep.env_override+'（HFLOW_PROFILE / HFLOW_TURBO）。'):'';
   return append(el('article'),el('h3','执行性能档位（Balanced / Turbo）'),
-    el('small',override+'Turbo 严格本机执行，不自动跨机、不切 fast 模型。'),
+    el('small',override+'Turbo 严格本机执行，不自动跨机、不切 fast 模型。质量优先门禁：低档/低可靠度不入竞速、异构审计达标才胜出。'),
     box(badge('local_only 固定开启',ep.local_only!==false),badge('allow_fast_models 固定关闭',ep.allow_fast_models===false)),
     box(button('切换 Balanced',()=>mutate('set_execution_profile',{profile:'balanced'}),current==='balanced'?'primary':''),
       button('切换 Turbo',()=>mutate('set_execution_profile',{profile:'turbo'}),current==='turbo'?'primary':'')),
     append(f,append(el('div',null,'fields'),
       field('执行档位',profile),field('本机最大并发',localMax),field('赛马默认路数',race),
-      field('失败后竞速修补',repair),field('竞速修补路数',runners),field('并行 QA',qa),field('并行准备工作区',prep)),
+      field('失败后竞速修补',repair),field('竞速修补路数',runners),field('竞速修补胜出策略',repairMode),
+      field('修补提前胜出最低分',repairMinScore),field('赛马/修补最低合格分',raceMinScore),field('竞速准入最低可靠度',minReliability),
+      field('并行 QA',qa),field('并行准备工作区',prep)),
       box(submit,button('恢复默认',()=>mutate('reset_execution_profile')))));
 }
 function driftBanner(){
