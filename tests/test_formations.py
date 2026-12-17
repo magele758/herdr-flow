@@ -1185,6 +1185,33 @@ class FormationTests(unittest.TestCase):
         self.assertTrue(multi_res["ok"], multi_res)
         self.assertEqual([call[0] for call in multi_exec.verifications], [suite, targeted_ab, targeted_b, suite])
 
+        # Changing the pytest suite directory must reject stale fail-first targets from the old directory,
+        # while shrinking unittest retries with PYTHONPATH expansion must continue to match.
+        from hflow.formations import _command_matches_previous_fail_first
+        from hflow.compute_pool import build_rerun_command
+
+        prev_old_dir = VerifyResult(
+            "default-fail-first",
+            "pytest -q -- tests_old/test_a.py::test_x",
+            "aaa",
+            "fail",
+            exit_code=1,
+            failed_targets=["tests_old/test_a.py::test_x"],
+        )
+        new_targeted = build_rerun_command("pytest -q tests_new", prev_old_dir.failed_targets)
+        self.assertFalse(_command_matches_previous_fail_first("pytest -q tests_new", prev_old_dir, new_targeted))
+        old_targeted = build_rerun_command("pytest -q tests_old", prev_old_dir.failed_targets)
+        self.assertTrue(_command_matches_previous_fail_first("pytest -q tests_old", prev_old_dir, old_targeted))
+
+        ut_cmd = "python3 -m unittest discover -s tests"
+        ut_prev_cmd = build_rerun_command(ut_cmd, ["test_a.A.test_a", "test_a.A.test_b"])
+        ut_prev = VerifyResult(
+            "default-fail-first", ut_prev_cmd, "aaa", "fail", exit_code=1,
+            failed_targets=["test_a.A.test_b"],
+        )
+        ut_next = build_rerun_command(ut_cmd, ut_prev.failed_targets)
+        self.assertTrue(_command_matches_previous_fail_first(ut_cmd, ut_prev, ut_next))
+
     def test_pair_remote_outage_does_not_penalize_the_driver(self):
         def verify(command, _cwd, sha):
             return VerifyResult(

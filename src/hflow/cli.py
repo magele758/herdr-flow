@@ -2425,12 +2425,15 @@ def cmd_compute(args: argparse.Namespace) -> int:
         env_key = ""
         local_env_key = ""
         cwd_key = ""
+        eligible_hosts: set[str] | None = None
         cached_result: ComputeRunResult | None = None
         if use_cache:
             from .resources import (
                 _clean_git_tree_sha,
+                _pool_eligible_remote_hosts,
                 _verify_cache_cwd_key,
                 _verify_cache_env_key,
+                _verify_cache_hit_valid,
                 _verify_cache_store_env_key,
             )
             import platform as _platform
@@ -2443,11 +2446,17 @@ def cmd_compute(args: argparse.Namespace) -> int:
                 )
                 cmd_hash = hashlib.sha256(command.strip().encode("utf-8")).hexdigest()
                 local_env_key = _verify_cache_env_key(fingerprint)
+                eligible_hosts = (
+                    _pool_eligible_remote_hosts(pool, cfg)
+                    if host.lower() == "auto"
+                    else None
+                )
                 env_key = (
                     local_env_key
                     if host.lower() == "local"
                     else _verify_cache_env_key(
-                        fingerprint, remote_host=host, required_capabilities=required, pool_cfg=cfg,
+                        fingerprint, remote_host=host, required_capabilities=required,
+                        pool_cfg=cfg, fleet_hosts=eligible_hosts,
                     )
                 )
                 cwd_key = _verify_cache_cwd_key(repo)
@@ -2455,7 +2464,9 @@ def cmd_compute(args: argparse.Namespace) -> int:
                 hit = cache_ledger.get_verify_cache(
                     tree_sha=tree_sha, cmd_hash=cmd_hash, env_key=env_key, cwd_key=cwd_key,
                 )
-                if hit is not None and getattr(hit, "status", "") == "pass":
+                if _verify_cache_hit_valid(
+                    hit, offload=(host.lower() != "local"), preferred_host=host, eligible_hosts=eligible_hosts,
+                ):
                     cached_result = ComputeRunResult(
                         ok=True,
                         status="pass",
@@ -2494,6 +2505,7 @@ def cmd_compute(args: argparse.Namespace) -> int:
                 fingerprint=fingerprint,
                 required_capabilities=required,
                 pool_cfg=cfg,
+                fleet_hosts=eligible_hosts,
             )
             if store_env_key:
                 verified = VerifyResult(

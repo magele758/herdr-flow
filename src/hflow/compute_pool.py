@@ -406,13 +406,66 @@ def _independent_check(words: Sequence[str]) -> bool:
     )
 
 
-def _committed_init_has_load_tests(work_dir: str, revision: str, init_files: Sequence[str]) -> bool:
-    """Return True if any committed __init__.py mentions load_tests, or if Git cannot verify."""
-    if not init_files:
+def targets_within_command_scope(command: str, targets: Sequence[str]) -> bool:
+    """True when fail-first targets belong to ``command``'s path selectors (if any)."""
+    if not targets:
         return False
+    words_list = _simple_commands(command)
+    if len(words_list) != 1:
+        return True
+    test = _test_command(words_list[0])
+    if test is None or test.kind == "unittest" or not test.selectors:
+        return True
+    norm_selectors = []
+    for sel in test.selectors:
+        clean = sel.strip().lstrip("./").rstrip("/")
+        if not clean or clean == ".":
+            return True
+        norm_selectors.append(clean)
+    for target in targets:
+        raw = str(target or "").strip()
+        if test.kind == "pytest":
+            path_part = raw.split("::", 1)[0]
+        elif test.kind == "playwright":
+            path_part, colon, line = raw.rpartition(":")
+            path_part = path_part if (colon and line.isdigit()) else raw
+        else:
+            path_part = raw
+        norm_target = path_part.replace("\\", "/").lstrip("./")
+        if not any(norm_target == sel or norm_target.startswith(sel + "/") for sel in norm_selectors):
+            return False
+    return True
+
+
+def _committed_init_has_load_tests(
+    work_dir: str,
+    revision: str,
+    init_files: Sequence[str],
+    *,
+    dir_prefixes: Sequence[str] = (),
+) -> bool:
+    """Return True if committed unittest tree has symlinked package/init files or load_tests hooks."""
     rev = (_git_text(work_dir, "rev-parse", "--verify", "--end-of-options", f"{revision or 'HEAD'}^{{commit}}") or "").strip()
     if not rev:
         return True
+    # Unittest follows symlinks when loading packages/initializers, so refuse sharding if any
+    # committed symlink lives inside the discovered unittest directories.
+    tree_text = _git_text(work_dir, "ls-tree", "-r", "-z", "--end-of-options", rev)
+    if tree_text is None:
+        return True
+    prefixes = [p.strip("/") for p in dir_prefixes]
+    for record in tree_text.split("\0"):
+        if not record:
+            continue
+        meta, sep, rel = record.partition("\t")
+        if not sep or not rel:
+            continue
+        if meta.split(" ", 1)[0] != "120000":
+            continue
+        if not prefixes or any(not p or rel == p or rel.startswith(p + "/") for p in prefixes):
+            return True
+    if not init_files:
+        return False
     try:
         proc = subprocess.run(
             ["git", "-C", work_dir, "grep", "-q", "-w", "load_tests", rev, "--", *init_files],
@@ -506,6 +559,7 @@ def _discover_check_from_tree(
     pattern = scope.get("--pattern", "test*.py")
     candidates: set[str] = set()
     init_files: set[str] = set()
+    dir_prefixes: list[str] = []
     selectors = list(test.selectors) if test.selectors else [start_rel or "."]
     for selector in selectors:
         sel_rel = _rel_posix(selector)
@@ -519,6 +573,7 @@ def _discover_check_from_tree(
             else:
                 return None
         elif sel_rel in dirs:
+            dir_prefixes.append(sel_rel)
             for rel_file in norm_present:
                 if not _under_dir(rel_file, sel_rel):
                     continue
@@ -530,8 +585,10 @@ def _discover_check_from_tree(
                     candidates.add(rel_file)
         else:
             return None
-    if test.kind == "unittest" and init_files:
-        if _committed_init_has_load_tests(work_dir or str(root), subject_sha or "HEAD", sorted(init_files)):
+    if test.kind == "unittest":
+        if _committed_init_has_load_tests(
+            work_dir or str(root), subject_sha or "HEAD", sorted(init_files), dir_prefixes=dir_prefixes,
+        ):
             return None
     targets = tuple(sorted(candidates))
     if test.kind == "vitest":

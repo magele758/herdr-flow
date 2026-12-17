@@ -2376,4 +2376,46 @@ class CleanTreeAndVerifyOffloadTests(ResourceTestCase):
         self.assertFalse(m2.cached)
         self.assertEqual(len(mixed_pool.commands), 2)
 
+        # Changing the available auto fleet must invalidate an auto pass from a different fleet.
+        pool_a = _FakePool(
+            [ComputeNodeStatus(host_alias="fleet-a", online=True, max_slots=1)],
+            self._pass_result(host="fleet-a"),
+        )
+        pool_b = _FakePool(
+            [ComputeNodeStatus(host_alias="fleet-b", online=True, max_slots=1)],
+            self._pass_result(host="fleet-b"),
+        )
+        auto_a = resources.run_verification(
+            "pytest -q auto-fleet", str(self.repo), subject_sha=sha2, verify_host="auto", compute_pool=pool_a,
+        )
+        auto_b = resources.run_verification(
+            "pytest -q auto-fleet", str(self.repo), subject_sha=sha2, verify_host="auto", compute_pool=pool_b,
+        )
+        self.assertFalse(auto_a.cached)
+        self.assertFalse(auto_b.cached)
+        self.assertEqual(auto_b.host, "fleet-b")
+
+        # Historical commit remote env error must NOT silently fall back to controller HEAD worktree.
+        env_err = ComputeRunResult(
+            ok=False, status="error", host="builder", failure_domain="remote_env_error", output_tail="ssh down",
+        )
+        hist_pool = _FakePool([ComputeNodeStatus(host_alias="builder", online=True, max_slots=1)], env_err)
+        with patch("hflow.resources.subprocess.run", wraps=subprocess.run) as run_spy:
+            hist_res = resources.run_verification(
+                "pytest -q hist", str(self.repo), subject_sha=sha1, verify_host="builder", compute_pool=hist_pool,
+            )
+        self.assertFalse(hist_res.passed)
+        self.assertEqual(hist_res.failure_domain, "remote_env_error")
+        self.assertFalse(any(call.args and call.args[0] and call.args[0][0] == "/bin/sh" for call in run_spy.call_args_list))
+
+        # Subject ref is pinned once to an immutable commit SHA before offloading.
+        pin_pool = _FakePool(
+            [ComputeNodeStatus(host_alias="builder", online=True, max_slots=1)],
+            self._pass_result(host="builder"),
+        )
+        resources.run_verification(
+            "pytest -q pin-ref", str(self.repo), subject_sha="HEAD", verify_host="builder", compute_pool=pin_pool,
+        )
+        self.assertEqual(pin_pool.commands[0][2]["subject_sha"], sha2)
+
 

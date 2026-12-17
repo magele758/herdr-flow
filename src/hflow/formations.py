@@ -40,7 +40,7 @@ except ImportError:  # flat import / single-file embed
     except ImportError:
         prune = None
 from .comms import EventComms
-from .compute_pool import ComputePool, build_rerun_command
+from .compute_pool import ComputePool, build_rerun_command, targets_within_command_scope
 from .contracts import (
     AuditVerdict, BoardTask, Briefing, DEFAULT_MAX_CONCURRENT_JOBS, DEFAULT_MIN_QUALITY_RELIABILITY,
     DEFAULT_MIN_RACE_QUALITY_SCORE, DEFAULT_MIN_RELIABILITY_SAMPLES, DEFAULT_SPECULATIVE_REPAIR_MIN_SCORE,
@@ -272,11 +272,19 @@ def _is_stale_fail_first_result(result: VerifyResult | None) -> bool:
 def _command_matches_previous_fail_first(command: str, previous: VerifyResult, targeted: str) -> bool:
     """True when ``previous`` came from ``command`` (or from a prior fail-first rerun of ``command``)."""
     prev_cmd = (previous.command or "").strip()
-    if not prev_cmd or prev_cmd in {command.strip(), targeted}:
+    if not prev_cmd or prev_cmd == command.strip():
         return True
-    if (previous.check_id or "").endswith("-fail-first"):
-        return build_rerun_command(prev_cmd, previous.failed_targets) == targeted
-    return False
+    if not (previous.check_id or "").endswith("-fail-first"):
+        return False
+    if not targets_within_command_scope(command, previous.failed_targets):
+        return False
+    if prev_cmd == targeted:
+        return True
+    if " -- " in targeted:
+        if " -- " not in prev_cmd:
+            return False
+        return prev_cmd.partition(" -- ")[0] == targeted.partition(" -- ")[0]
+    return build_rerun_command(prev_cmd, previous.failed_targets) == targeted
 
 
 def _fail_first_feedback(feedback: str, verification: VerifyResult | None) -> str:

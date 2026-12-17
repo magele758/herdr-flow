@@ -976,6 +976,20 @@ class WorkspaceTransferTests(OfflinePoolTests):
             [],
         )
 
+        # A symlinked __init__.py in the committed unittest tree must also disable sharding.
+        (self.work_dir / "hook_target.py").write_text("def load_tests(loader, tests, pattern): return tests\n", encoding="utf-8")
+        (pkg / "__init__.py").unlink()
+        os.symlink("../../hook_target.py", pkg / "__init__.py")
+        self.git("add", "hook_target.py", "nested/suite/__init__.py")
+        sha_sym = self.snapshot("nested suite with symlinked __init__.py")
+        present_sym = committed_paths(str(nested_dir), sha_sym)
+        self.assertEqual(
+            build_sharded_commands(
+                str(nested_dir), "python3 -m unittest discover -s suite", 2, present=present_sym, subject_sha=sha_sym,
+            ),
+            [],
+        )
+
         # When committed_paths returns None (ls-tree failure), remote sharding must NOT fall back to disk discovery.
         pool = self.make_pool(
             [node("n1", ncpu=4), node("n2", ncpu=4)],

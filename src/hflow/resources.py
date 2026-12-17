@@ -896,12 +896,43 @@ def _verify_cache_cwd_key(work_dir: str) -> str:
     return hashlib.sha256(str(Path(work_dir).resolve()).encode("utf-8")).hexdigest()
 
 
+def _pool_eligible_remote_hosts(
+    pool: Any = None,
+    pool_cfg: Mapping[str, Any] | None = None,
+) -> set[str] | None:
+    """Return known eligible remote host aliases (lowercased) when available, else None."""
+    if pool is not None:
+        list_nodes = getattr(pool, "list_nodes", None)
+        if callable(list_nodes):
+            try:
+                nodes = list_nodes()
+            except Exception:
+                nodes = None
+            if isinstance(nodes, (list, tuple)):
+                names = {
+                    str(getattr(node, "host_alias", "")).strip().lower()
+                    for node in nodes
+                    if isinstance(getattr(node, "host_alias", None), str)
+                    and getattr(node, "host_alias", "").strip()
+                    and str(getattr(node, "host_alias", "")).strip().lower() != "local"
+                    and getattr(node, "online", True)
+                }
+                if names:
+                    return names
+    if isinstance(pool_cfg, Mapping):
+        raw_hosts = [str(h).strip().lower() for h in (pool_cfg.get("hosts") or ()) if str(h).strip()]
+        if raw_hosts:
+            return {h for h in raw_hosts if h != "local"}
+    return None
+
+
 def _verify_cache_env_key(
     fingerprint: str,
     *,
     remote_host: str = "",
     required_capabilities: Sequence[str] = (),
     pool_cfg: Mapping[str, Any] | None = None,
+    fleet_hosts: Iterable[str] | None = None,
 ) -> str:
     """Scope verify_cache by execution target so local and remote never cross."""
     target = str(remote_host or "").strip().lower()
@@ -909,12 +940,38 @@ def _verify_cache_env_key(
         return hashlib.sha256(fingerprint.encode("utf-8")).hexdigest()
     caps = ",".join(sorted({str(c).strip().lower() for c in required_capabilities if str(c).strip()}))
     pool_sig = ""
-    if target == "auto" and isinstance(pool_cfg, Mapping):
-        hosts = ",".join(sorted({str(h).strip().lower() for h in (pool_cfg.get("hosts") or ()) if str(h).strip()}))
-        excludes = ",".join(sorted({str(h).strip().lower() for h in (pool_cfg.get("exclude_hosts") or ()) if str(h).strip()}))
-        if hosts or excludes:
-            pool_sig = f"\0pool:{hosts}\0excl:{excludes}"
-    return hashlib.sha256(f"{fingerprint}\0remote:{target}\0{caps}{pool_sig}".encode("utf-8")).hexdigest()
+    if target == "auto":
+        if fleet_hosts:
+            pool_sig = "\0fleet:" + ",".join(sorted({str(h).strip().lower() for h in fleet_hosts if str(h).strip()}))
+        elif isinstance(pool_cfg, Mapping):
+            hosts = ",".join(sorted({str(h).strip().lower() for h in (pool_cfg.get("hosts") or ()) if str(h).strip()}))
+            excludes = ",".join(sorted({str(h).strip().lower() for h in (pool_cfg.get("exclude_hosts") or ()) if str(h).strip()}))
+            if hosts or excludes:
+                pool_sig = f"\0pool:{hosts}\0excl:{excludes}"
+    return hashlib.sha256(f"{fingerprint}\0v2\0remote:{target}\0{caps}{pool_sig}".encode("utf-8")).hexdigest()
+
+
+def _verify_cache_hit_valid(
+    cached: Any,
+    *,
+    offload: bool,
+    preferred_host: str,
+    eligible_hosts: set[str] | None = None,
+) -> bool:
+    """Validate cached verify row against target scope, rejecting mixed or foreign-fleet rows."""
+    if cached is None or getattr(cached, "status", "") != "pass":
+        return False
+    hosts = [item.strip().lower() for item in (getattr(cached, "host", "") or "local").split(",") if item.strip()]
+    if not offload:
+        return hosts == ["local"]
+    if not hosts or "local" in hosts:
+        return False
+    req = (preferred_host or "auto").strip().lower() or "auto"
+    if req != "auto":
+        return all(host == req for host in hosts)
+    if eligible_hosts is not None:
+        return all(host in eligible_hosts for host in hosts)
+    return True
 
 
 def _verify_cache_store_env_key(
@@ -925,6 +982,7 @@ def _verify_cache_store_env_key(
     fingerprint: str,
     required_capabilities: Sequence[str] = (),
     pool_cfg: Mapping[str, Any] | None = None,
+    fleet_hosts: Iterable[str] | None = None,
 ) -> str:
     """Return the cache env_key matching where verification actually ran, or '' to skip caching."""
     hosts = [item.strip().lower() for item in (result_host or "local").split(",") if item.strip()]
@@ -936,7 +994,8 @@ def _verify_cache_store_env_key(
     req = (requested_host or "auto").strip().lower() or "auto"
     if req == "auto":
         return _verify_cache_env_key(
-            fingerprint, remote_host="auto", required_capabilities=required_capabilities, pool_cfg=pool_cfg,
+            fingerprint, remote_host="auto", required_capabilities=required_capabilities,
+            pool_cfg=pool_cfg, fleet_hosts=fleet_hosts,
         )
     if all(host == req for host in hosts):
         return _verify_cache_env_key(
@@ -951,41 +1010,65 @@ def _verify_cache_store_env_key(
     return ""
 
 
-def _clean_git_tree_sha(work_dir: str, subject_sha: str = "") -> str:
-    """Return the verified commit's tree SHA (HEAD^{tree} only when worktree is clean)."""
+def _clean_git_tree_sha(
+    work_dir: str,
+    subject_sha: str = "",
+    *,
+    _resolved: dict[str, str] | None = None,
+) -> str:
+    """Return the verified commit's tree SHA (HEAD^{tree} only when worktree is clean).
+
+    When ``_resolved`` is supplied, also populates ``commit`` and ``head`` from the same
+    atomic ``git rev-parse`` invocation so moving refs cannot drift before remote checkout.
+    """
     subject = (subject_sha or "").strip()
     if subject and subject.lower() != "head":
-        if remote_checkout_ignores_dirty_edits(work_dir, subject):
+        if subject.startswith("-") or remote_checkout_ignores_dirty_edits(work_dir, subject):
             return ""
         try:
-            tree = subprocess.run(
-                ["git", "-C", work_dir, "rev-parse", "--verify", "--end-of-options", f"{subject}^{{tree}}"],
+            proc = subprocess.run(
+                [
+                    "git", "-C", work_dir, "rev-parse",
+                    f"{subject}^{{commit}}", f"{subject}^{{tree}}", "HEAD^{commit}",
+                ],
                 stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
                 timeout=30, check=False,
             )
         except (OSError, subprocess.SubprocessError):
             return ""
-        if tree.returncode != 0:
+        if proc.returncode != 0:
             return ""
-        sha = (tree.stdout or b"").decode("utf-8", errors="replace").strip().lower()
-        return sha if re.fullmatch(r"[0-9a-f]{40,64}", sha) else ""
+        lines = [line.strip().lower() for line in (proc.stdout or b"").decode("utf-8", errors="replace").splitlines() if line.strip()]
+        if len(lines) != 3 or not all(re.fullmatch(r"[0-9a-f]{40,64}", line) for line in lines):
+            return ""
+        commit_sha, tree_sha, head_sha = lines
+        if _resolved is not None:
+            _resolved["commit"] = commit_sha
+            _resolved["head"] = head_sha
+        return tree_sha
     try:
         status = subprocess.run(
             ["git", "-C", work_dir, "status", "--porcelain"],
             stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
             timeout=30, check=False,
         )
-        tree = subprocess.run(
-            ["git", "-C", work_dir, "rev-parse", "--verify", "HEAD^{tree}"],
+        proc = subprocess.run(
+            ["git", "-C", work_dir, "rev-parse", "HEAD^{commit}", "HEAD^{tree}"],
             stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
             timeout=30, check=False,
         )
     except (OSError, subprocess.SubprocessError):
         return ""
-    if status.returncode != 0 or tree.returncode != 0 or (status.stdout or b"").strip():
+    if status.returncode != 0 or proc.returncode != 0 or (status.stdout or b"").strip():
         return ""
-    sha = (tree.stdout or b"").decode("utf-8", errors="replace").strip().lower()
-    return sha if re.fullmatch(r"[0-9a-f]{40,64}", sha) else ""
+    lines = [line.strip().lower() for line in (proc.stdout or b"").decode("utf-8", errors="replace").splitlines() if line.strip()]
+    if len(lines) != 2 or not all(re.fullmatch(r"[0-9a-f]{40,64}", line) for line in lines):
+        return ""
+    head_sha, tree_sha = lines
+    if _resolved is not None:
+        _resolved["commit"] = head_sha
+        _resolved["head"] = head_sha
+    return tree_sha
 
 
 def _remote_free_slots(pool: Any) -> int:
@@ -2286,12 +2369,16 @@ class ResourceManager:
         cache_capable = cache_ok and (callable(ledger_get) or callable(ledger_put))
         # Skip git unless cache or offload needs a tree SHA. Local callers patch
         # subprocess.run and time.monotonic with exact call counts.
+        resolved_git: dict[str, str] = {}
         if offload:
-            tree_sha = _clean_git_tree_sha(work_dir, subject_sha)
+            tree_sha = _clean_git_tree_sha(work_dir, subject_sha, _resolved=resolved_git)
         elif cache_capable:
             tree_sha = _clean_git_tree_sha(work_dir)
         else:
             tree_sha = ""
+        resolved_commit = resolved_git.get("commit", "")
+        head_commit = resolved_git.get("head", "")
+        effective_subject = resolved_commit or subject_sha
         # Dirty HEAD and non-git trees have no clean SHA. A remote checkout of HEAD would
         # ignore those edits and can report a false pass, even for an explicit host.
         if offload and not tree_sha:
@@ -2301,12 +2388,18 @@ class ResourceManager:
         local_env_key = ""
         cwd_key = ""
         preferred = "auto" if resolved_host.lower() in ("", "auto") else resolved_host
+        eligible_hosts = (
+            _pool_eligible_remote_hosts(compute_pool, cfg)
+            if (offload and preferred.lower() == "auto")
+            else None
+        )
         if cache_capable:
             cmd_hash = hashlib.sha256(command.strip().encode("utf-8")).hexdigest()
             local_env_key = _verify_cache_env_key(fingerprint)
             if offload:
                 env_key = _verify_cache_env_key(
-                    fingerprint, remote_host=preferred, required_capabilities=required_capabilities, pool_cfg=cfg,
+                    fingerprint, remote_host=preferred, required_capabilities=required_capabilities,
+                    pool_cfg=cfg, fleet_hosts=eligible_hosts,
                 )
             else:
                 env_key = local_env_key
@@ -2315,7 +2408,9 @@ class ResourceManager:
                 cached = ledger_get(
                     tree_sha=tree_sha, cmd_hash=cmd_hash, env_key=env_key, cwd_key=cwd_key,
                 )
-                if cached is not None and getattr(cached, "status", "") == "pass":
+                if _verify_cache_hit_valid(
+                    cached, offload=offload, preferred_host=preferred, eligible_hosts=eligible_hosts,
+                ):
                     cached.cached = True
                     cached.subject_sha = subject_sha
                     if run_id:
@@ -2326,16 +2421,20 @@ class ResourceManager:
             pool = compute_pool if compute_pool is not None else self._shared_compute_pool()
             shard_on = bool(cfg.get("shard_verify", True)) if shard is None else bool(shard)
             force_shard = shard is True
+            # Never fall back to controller worktree (HEAD) when verifying a distinct historical commit.
+            is_historical = bool(resolved_commit and head_commit and resolved_commit != head_commit)
+            allow_local_fallback = bool(cfg.get("fallback_local", True)) and not is_historical
             remote = self._offload_verification(
                 pool, command, work_dir,
-                subject_sha=subject_sha, check_id=check_id, timeout_secs=timeout_secs,
+                subject_sha=effective_subject, check_id=check_id, timeout_secs=timeout_secs,
                 log_dir=log_dir, preferred_host=preferred,
                 required_capabilities=required_capabilities, shard_on=shard_on,
-                allow_fallback_local=bool(cfg.get("fallback_local", True)),
+                allow_fallback_local=allow_local_fallback,
                 max_shards=max_shards,
                 force_shard=force_shard,
             )
             if remote is not None:
+                remote.subject_sha = subject_sha
                 result = remote
             else:
                 result = self._execute_local_verification(
@@ -2353,18 +2452,14 @@ class ResourceManager:
                 fingerprint=fingerprint,
                 required_capabilities=required_capabilities,
                 pool_cfg=cfg,
+                fleet_hosts=eligible_hosts,
             )
             if cache_capable
             else ""
         )
         if store_env_key:
-            store_tree_sha = tree_sha
-            # If remote execution of a non-HEAD subject_sha fell back locally, local verified HEAD,
-            # not subject_sha — resolve HEAD's clean tree SHA so we never poison subject_sha or HEAD.
-            if offload and (result.host or "local") == "local" and subject_sha and subject_sha.strip().lower() != "head":
-                store_tree_sha = _clean_git_tree_sha(work_dir)
             self._remember_verify_cache(
-                result, tree_sha=store_tree_sha, cmd_hash=cmd_hash, env_key=store_env_key, cwd_key=cwd_key,
+                result, tree_sha=tree_sha, cmd_hash=cmd_hash, env_key=store_env_key, cwd_key=cwd_key,
                 cfg=cfg, work_dir=work_dir, use_cache=use_cache,
             )
         if run_id:
