@@ -446,7 +446,7 @@ flowchart LR
   - `--video`（直接审查已有 `.mp4`/`.webm`，可选 `--telemetry` 与 `--context`）。
 - **功能验收标准**：重复传入 `--ui-criteria "<标准>"`（`run` 与各队形快捷命令同样支持），审查模型会逐条返回 `criteria_results`——`pass`、`fail` 或 `unverified`，附证据与时间戳，而不只是泛化的视觉缺陷。`--ui-dual-review` 启用第二审查员复核关键帧。自动 VLM 链为 `agy`（Gemini 族，原生视频）→ `codex` → `grok`（仅关键帧图像）；可用 `--reviewer` 与 `--review-mode auto|hybrid|video|keyframes` 覆盖。
 - **远程录屏 + 本机评审（`--ui-host`）**：支持通过 `--ui-host auto|local|<ssh>`（或 `run` / 五队形的 `--ui-host` 与环境变量 `HFLOW_UI_HOST`）将 Playwright / 自定义录制卸载到远程计算节点并安全回传录制产物，多模态 VLM 评审始终在本机运行以保凭据不出本机（详见下方「[远程计算池与多机验证](#compute-pool)」）。
-- **维护清理（`hflow prune`）**：计划优先的磁盘与终端回收，覆盖 UI 草稿、过期或超额录像、已结束或失联 run 的孤儿 Worker 终端以及遗留的 `hflow-*` 临时目录；同时规划并回收账本中过期僵尸 `judging` 交付（默认阈值 `max(900 秒, 3 × 裁判超时)`）。未传 `--apply` 时只打印 dry-run 计划；用 `--days`（默认 `7`）、`--max-mb`（默认 `500`）、`--tmp-hours`（默认 `24`）调整，并以 `--no-tmp`、`--no-media`、`--no-scratch`、`--no-terminals` 跳过对应类别。`--apply` 才把过期 `judging` 标为 `failed`。JSON 判决、交付行与活跃 run 会被保留，且从不跟随符号链接。
+- **维护清理（`hflow prune`）**：计划优先的磁盘与终端回收，覆盖 UI 草稿、过期或超额录像媒体、遗留的 `hflow-*` 临时目录、已结束或失联 run 的孤儿活跃 `hf-*` Worker 终端、已结束的 `hf-*` Herdr 终端（通过 `hc rm` 清理，默认开启），以及账本中过期僵尸 `judging` 交付（阈值 `max(900 秒, 3 × 裁判超时)`）。未传 `--apply` 时只打印 dry-run 计划；用 `--days`（默认 `7`）、`--max-mb`（默认 `500`）、`--tmp-hours`（默认 `24`）调整，并以 `--no-scratch`、`--no-media`、`--no-tmp`、`--no-terminals`（仅跳过孤儿活跃 `hf-*` Worker 终端）、`--no-finished-terminals`（跳过已结束 Herdr 终端）跳过对应类别；`--all-finished-terminals`（与 `--no-finished-terminals` 互斥）额外纳入非 `hf-*` 的已结束 Herdr 终端。仅在显式传 `--apply` 时执行删除/回收并把过期 `judging` 标为 `failed`。全程保留 JSON 判决、交付行、活跃 run（孤儿活跃终端保护 `running`/`paused`，其余类别含已结束终端清理另保护 `awaiting_closeout` 及持有活跃 `ui-verify/.active.pid` 锁的 run）与调用方自身终端（`HC_TERMINAL_ID`）；`hc rm` 不杀活面板，且从不跟随符号链接。
 - **门禁策略与收尾衔接**：支持 `on_fail`（`block` | `once` | `warn`）、`block_on`（`p0` | `p1` | `never`）、`on_inconclusive`（`warn` | `block`）及 CLI `--required`（使 `not_run`/`skipped_unavailable` 以退出码 `1` 失败）。采集退出码与收尾门禁相互独立：例如采集报错若写入了 `inconclusive` 判决，在默认策略下仍可阻断 `closeout --apply`；缺少必需证据或过期的 `waive` 同样阻断。独立调用 `hflow ui-verify --run "$RUN_ID"` 时，请将 `--repo` 指向交付 worktree（或直接在队形 spec 中启用集成 `uiVerify`），确保判决 `subject_sha` 与收尾核对的 worktree `HEAD` 一致。
 - **可回放证据与可审计放行**：`hflow ui-verify show --run "$RUN_ID" --open` 启动启用媒体回放的 `hflow ui`，在图中选中带 `ui_visual` 判决的节点即可在检查器中播放 SHA-256 校验的 HTTP 206 `<video controls>`（超限视频或 `keyframes` 模式可能只发布关键帧）并按时间戳跳转缺陷；人工放行通过 `hflow ui-verify waive --run "$RUN_ID" --reason "已核实录屏符合预期"` 记录。
 - **安全边界**：内置 `--url` 录制默认将目标 URL 与经 Playwright 路由的 HTTP(S) 子请求限定在回环地址（远端需显式 `--allow-remote`；该拦截基于路由过滤而非浏览器级全网隔离，Service Worker 仍启用）。自定义 `--command` 以 Shell 命令执行。自动脱敏覆盖文本遥测、日志与判决，录像和关键帧作为常规媒体产物发布（`O_NOFOLLOW`、SHA-256 校验）。自动化试跑遵循 [`skill/SKILL.md`](skill/SKILL.md) 护栏：停在不可逆提交、扣费、登录墙与验证码之前。
@@ -475,7 +475,7 @@ hflow ui-verify --repo . --video ./artifacts/trial.webm --context "排查主按�
 | :--- | :--- | :--- | :--- |
 | **L0** | `make test-l0`（`scripts/check.py --tier l0`）：精选快速单测/契约目标、全仓隐私扫描、仅标准库 AST 检查、打包模块完整性、故障夹具回放（加 `--fail-fast` 可按目标早停） | `hflow selftest --tier l0`：7 项极速内置离线契约与脱敏器自检（`< 0.4 秒`）；`--repo-tests` 委托 `scripts/check.py` | 提交与派发前快速失败 |
 | **L1** | `make test-l1`（`scripts/check.py --tier l1 --jobs 4`）：并行集成测试（五队形、收尾、Fleet、Herdr Mod、Web/PTY）。`make ci` 与 `make release` 额外执行 `--build-verify`；`make build` / `make install` 跑的是 `scripts/build.py --verify` | `hflow selftest --tier l1`：5 项临时沙箱端到端闭环（WAL 账本、CAS、图谱、回环 Web、Worker 退出码 `3`） | 阻断构建与发布 |
-| **L2** | `make test-l2`（从源码运行 `hflow selftest --tier l2`） | `hflow selftest --tier l2 [--require-cli ...] [--live-smoke] [--smoke-runner ...] [--model ...] [--sandbox shadow\|host] [--no-record]`：默认在 `--sandbox shadow`（macOS `sandbox-exec` + `$HFLOW_HOME/sandbox/<probe_id>/` 影子主目录）下并行只读探测 `hc`、`herdr-app`、6 款 CLI（零修改 6 个宿主 CLI 主目录）、实时模型目录与异构覆盖；L2 `PASS` 后自动按 `incidents.failure_domain` 销账已恢复故障 | 当全部失败均为 L2 且包含 `cli_compat` 或 `model_not_found` 时退出码 **`5`**（含非 L2 失败则退出 `1`） |
+| **L2** | `make test-l2`（从源码运行 `hflow selftest --tier l2`） | `hflow selftest --tier l2 [--require-cli ...] [--live-smoke] [--smoke-runner ...] [--model ...] [--sandbox shadow\|host] [--no-record]`：默认在 `--sandbox shadow`（macOS `sandbox-exec` + `$HFLOW_HOME/sandbox/<probe_id>/` 影子主目录）下并行只读探测 `hc`、`herdr-app`、6 款 CLI（零修改 6 个宿主 CLI 主目录）、实时模型目录与异构覆盖，并内置只读 `l2.core.shell_hygiene` 检查（仅报 `WARN` 从不 `FAIL`，进程表与 Herdr 终端列表均不可用时返回 `SKIP`；当孤儿 `zsh`（`ppid=1`，`>= 15`）、总 `zsh`（`>= 60`）、`gitstatusd`（`>= 12`）或已结束 Herdr 终端（`>= 25`）达阈时发出 `WARN`，提示在 `~/.zshrc` 检测到 `$HC_TERMINAL_ID` 时跳过 Powerlevel10k/`gitstatusd` 等重型提示并懒加载 shell 管理器，以及先用 `hflow prune` 预览、再用 `hflow prune [--all-finished-terminals] --apply` 清理已结束终端）；L2 `PASS` 后自动按 `incidents.failure_domain` 销账已恢复故障 | 当全部失败均为 L2 且包含 `cli_compat` 或 `model_not_found` 时退出码 **`5`**（含非 L2 失败则退出 `1`；仅 `WARN` 仍退出 `0`） |
 | **L3** | — | `hflow selftest --tier l3` · `hflow evolve status\|recommend\|apply\|export-fixture\|dismiss` | 脱敏故障审计、本机安全自愈、过隐私门禁的 L0 回归夹具导出 |
 
 `scripts/check.py` 在临时 `HFLOW_HOME` 下运行仓库测试与构建验证，并在本次运行中清除继承的 hflow Worker、账本和 Herdr 会话环境变量。
@@ -594,9 +594,10 @@ hflow models diff
 # UI 录像门禁：功能验收标准与双轨审查
 hflow ui-verify --run "$RUN_ID" --ui-criteria "主操作可成功完成" --ui-dual-review
 
-# 磁盘回收（未传 --apply 仅 dry-run；保留 JSON 判决与活跃 run）
+# 磁盘与终端回收（未传 --apply 仅 dry-run；默认清理已结束 hf-* Herdr 终端，保留 JSON 判决、活跃 run 与当前终端）
 hflow prune
 hflow prune --days 7 --max-mb 500 --apply
+hflow prune --all-finished-terminals --apply # 额外清理非 hf-* 已结束 Herdr 终端（hc rm，不杀活面板）
 
 # AGY 官方 OAuth 切号 + 本机 Herdr agy 标签页优雅原地重载
 hflow agy-switch --dry-run
@@ -642,8 +643,8 @@ hflow ui --run "$RUN_ID"
 | 模型与规则 | `hflow agy-switch` | 官方 `agy` OAuth 切号（`logout` / `login --no-browser` / `usage`）+ 本机 Shell 托管 Herdr `agy` 终端优雅原地重载（`agy -r <uuid>` / `agy -c`；`--dry-run`、`--reload-only`、`--include-working`、`--continue-only`、`--no-reload`、`-f`、`--json`） |
 | 验证与演进 | `hflow verify` | 独立验测入口，支持干净树 `verify_cache`、远程计算池卸载（`--host auto\|local\|<ssh>`）、测试自动分片（`--shards [auto\|N\|1]`）与 `--no-cache` |
 | 验证与演进 | `hflow ui-verify` | UI / 工作流录像验证（`--ui-criteria` 功能验收、`--ui-dual-review`、`--reviewer`、`--review-mode`、`--ui-host auto\|local\|<ssh>` 远程录屏 + 本机评审；自动 VLM 链 `agy` → `codex` → `grok`）；子命令 `show`、`waive` |
-| 验证与演进 | `hflow prune` | 计划优先的磁盘与孤儿终端回收：UI 草稿、过期录像、孤儿 Worker 终端与遗留临时目录，并规划/回收过期僵尸 `judging` 交付（`--days`、`--max-mb`、`--tmp-hours`、`--no-tmp` / `--no-media` / `--no-scratch` / `--no-terminals`；`--apply` 才删除或回收；保留判决与交付行） |
-| 验证与演进 | `hflow doctor` | 本机主机、Herdr、CLI 与模型栈实时体检 |
+| 验证与演进 | `hflow prune` | 计划优先的磁盘与终端回收：UI 草稿、过期/超额录像媒体、遗留 `hflow-*` 临时目录、已结束/失联 run 的孤儿活跃 `hf-*` Worker 终端与已结束 `hf-*` Herdr 终端（`hc rm`，不杀活面板），并规划/回收过期僵尸 `judging` 交付（阈值 `max(900 秒, 3 × 裁判超时)`）。支持 `--days`（默认 `7`）、`--max-mb`（默认 `500`）、`--tmp-hours`（默认 `24`）、`--no-scratch` / `--no-media` / `--no-tmp` / `--no-terminals`（仅跳过孤儿活跃终端） / `--no-finished-terminals`（跳过已结束终端），以及与 `--no-finished-terminals` 互斥的 `--all-finished-terminals`（额外纳入非 `hf-*` 已结束终端）；`--apply` 才执行删除/回收并将过期 `judging` 标为 `failed`；保留 JSON 判决、交付行、活跃 run（孤儿活跃终端保护 `running`/`paused`，其余类别含已结束终端另保护 `awaiting_closeout` 与活跃 `ui-verify/.active.pid` 锁）与调用方自身终端（`HC_TERMINAL_ID`），且不跟随符号链接 |
+| 验证与演进 | `hflow doctor` | 本机主机、Herdr、CLI 与模型栈实时体检，含只读 `l2.core.shell_hygiene` 检查（针对孤儿 `zsh` `ppid=1`、总 `zsh`、`gitstatusd` 风暴与已结束 Herdr 终端堆积仅报 `WARN` 从不 `FAIL`，`WARN` 时文本输出打印 `fix:` 修复建议；`--json` 在 `hc` 计数可用时附带顶层 `finished_hc_terminals` 字段） |
 | 验证与演进 | `hflow selftest` | `--tier l0\|l1\|l2\|l3\|all-offline\|all`、`--repo-tests`、`--require-cli`、`--live-smoke`、`--smoke-runner`、`--model`、`--sandbox shadow\|host`（默认 `shadow`）、`--no-record` |
 | 验证与演进 | `hflow evolve` | `status` · `recommend` · `apply` · `export-fixture` · `dismiss` |
 | 验证与演进 | `hflow retro` | 一键复盘分析；`--review`、`--fix`、`--fix --apply` |
@@ -853,7 +854,7 @@ src/hflow/                # 33 个纯标准库模块，单文件打包至 ~/.loc
   repo_rules.py           私有仓库规则引擎（5 个生命周期阶段与自主交付规则）
   ui_verify.py            UI / 工作流录屏、Stage 0 预检与媒体门禁
   ui_review.py            隔离只读多模态录像审查
-  prune.py                计划优先的磁盘与终端回收：UI 草稿、过期录像、孤儿终端与临时目录
+  prune.py                计划优先的磁盘与终端回收：UI 草稿、过期录像、孤儿活跃与已结束 Herdr 终端（hc rm）及临时目录
   agy_discovery.py        本机 Herdr agy 终端发现、会话 UUID 识别与重载规划
   agy_switch.py           官方 agy OAuth 切号与并发优雅重载 Herdr 终端
   graph.py                只读 GraphSnapshot v1 投影与跨波 Pipe 血缘推导
