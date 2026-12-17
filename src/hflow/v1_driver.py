@@ -4322,6 +4322,7 @@ def cmd_doctor(args) -> int:
     checks = selftest.run_l2_probes(ledger=ledger, record_incidents=ledger is not None)
     counts = {"PASS": 0, "WARN": 0, "FAIL": 0, "SKIP": 0}
     live_hf = 0
+    finished_hc = None
     for chk in checks:
         counts[chk.status] = counts.get(chk.status, 0) + 1
         if chk.id == "l2.core.hc" and "live_hf_terminals=" in chk.detail:
@@ -4329,20 +4330,21 @@ def cmd_doctor(args) -> int:
                 live_hf = int(chk.detail.split("live_hf_terminals=", 1)[1].split()[0])
             except ValueError:
                 pass
+        if chk.id == "l2.core.shell_hygiene":
+            match = re.search(r"(?<!\S)finished_hc=([0-9]+)(?!\S)", chk.detail)
+            if match:
+                finished_hc = int(match.group(1))
     ok = counts["FAIL"] == 0
     if getattr(args, "json", False):
-        print(
-            json.dumps(
-                {
-                    "ok": ok,
-                    "counts": counts,
-                    "live_hf_terminals": live_hf,
-                    "checks": [c.to_dict() for c in checks],
-                },
-                ensure_ascii=False,
-                indent=2,
-            )
-        )
+        report = {
+            "ok": ok,
+            "counts": counts,
+            "live_hf_terminals": live_hf,
+            "checks": [c.to_dict() for c in checks],
+        }
+        if finished_hc is not None:
+            report["finished_hc_terminals"] = finished_hc
+        print(json.dumps(report, ensure_ascii=False, indent=2))
     else:
         print(selftest.format_doctor_report(checks))
     return 0 if ok else 1
