@@ -48,7 +48,7 @@ One agent grades its own homework. Ad-hoc terminals give you colliding diffs, fo
 | **Parallel implementation** | — | Merge collisions | Soft prompt boundaries | Contract-first DAG with `FIRST_COMPLETED` worktree merges and automatic upstream handoffs. Quota-balanced runner reuse across **4–16** parallel shards. The per-host limit defaults to **16**, or **32** locally under Turbo, and is clamped to **1–64**. Native multi-agent guidance also covers `simple` tasks and all audit depths in Turbo. |
 | **Recovering from stalls** | Retry and hope | Restart from scratch | Global retries | Same-error fingerprinting emits `escalation.triggered`; coordinator pivots **only the stuck shard** to `pair` or `race` |
 | **Session & quota limits** | Start over | Copy-paste summaries | Ephemeral state | Quota/credit exhaustion is detected at startup and mid-run (`quota_exhausted`) and the shard automatically fails over to another healthy runner (ranking **different quota buckets** first — same tier, then adjacent tiers — before same-bucket fallback; strict cross-family heterogeneity kept, workspace progress preserved); `relay` publishes immutable `Next` checkpoints (single-consumer CAS) and `hflow run --from-next` resumes cleanly |
-| **Authoritative state** | Chat context | Terminal screen | Proprietary cloud | **19 tables** in one SQLite WAL ledger (events, boards, claims, checkpoints, SHA-256 manifests, verdicts, telemetry, deliveries) |
+| **Authoritative state** | Chat context | Terminal screen | Proprietary cloud | **20 tables** in one SQLite WAL ledger (events, boards, claims, checkpoints, SHA-256 manifests, verify cache, verdicts, telemetry, deliveries) |
 | **Worker CLI boundary** | Full CLI access | Unbounded recursion | Prompt-only guardrails | `HFLOW_WORKER=1` CLI airlock: **7-command data plane**, control-plane commands rejected **pre-argparse** with exit `3` |
 | **Landing changes** | Manual | Manual | Often auto-commits | Plan-first `hflow closeout` and opt-in autonomous `hflow deliver` with a Release Judge and deterministic release gates |
 
@@ -242,7 +242,7 @@ flowchart TB
 
     subgraph SB["Unified 3-Layer Substrate · Pure Python 3.10+ Stdlib"]
         L1["L1 Event Comms<br/>Briefings · @mention · cursor/quorum wait · merge/PR notices"]
-        L2["L2 Shared Memory<br/>SQLite WAL (19 tables) · DAG board · claims · Next · SHA-256 manifests · verdicts · deliveries"]
+        L2["L2 Shared Memory<br/>SQLite WAL (20 tables) · DAG board · claims · Next · SHA-256 manifests · verify cache · verdicts · deliveries"]
         L3["L3 Compute Resources<br/>Runner probes · failure-domain backoff · Herdr split grid · headless · SSH + tmux"]
     end
 
@@ -261,16 +261,16 @@ flowchart TB
 | Layer | Engineering guarantees |
 | :--- | :--- |
 | **L1 Event Comms** | SQLite-first durable event log — terminal scrollback is never state. Structured `Briefing` delivery, bounded `@mention` messaging (up to 50/attempt, 8,000 chars) with advisory `hc send --if idle` wakeups, `wait --for` with cursor / quorum / `--heterogeneous` filtering, plus `merge.announced` and `pr.opened` announcements. |
-| **L2 Shared Memory** | Authoritative SQLite WAL (`PRAGMA journal_mode=WAL`, `BEGIN IMMEDIATE`) across **19 tables** (`runs`, `events`, `boards`, `board_tasks`, `attempts`, `write_claims`, `briefings`, `notes`, `next_checkpoints`, `manifests`, `verify_results`, `verdicts`, `runner_health`, `quota_buckets`, `quota_leases`, `event_acks`, `runner_telemetry`, `incidents`, `deliveries`). Symlink-safe SHA-256 Artifact Manifests (`O_NOFOLLOW`, 100 MiB cap) and leased Write Claims. |
+| **L2 Shared Memory** | Authoritative SQLite WAL (`PRAGMA journal_mode=WAL`, `BEGIN IMMEDIATE`) across **20 tables** (`runs`, `events`, `boards`, `board_tasks`, `attempts`, `write_claims`, `briefings`, `notes`, `next_checkpoints`, `manifests`, `verify_results`, `verify_cache`, `verdicts`, `runner_health`, `quota_buckets`, `quota_leases`, `event_acks`, `runner_telemetry`, `incidents`, `deliveries`). Symlink-safe SHA-256 Artifact Manifests (`O_NOFOLLOW`, 100 MiB cap) and leased Write Claims. |
 | **L3 Compute Resources** | Live `--help` / catalog probes (300 s TTL) with host-specific failure-domain backoff (`cli_compat` / `missing_key` / `quota_exhausted`: blocked 1,800 s; `auth`: blocked 900 s; `rate_limit`: degraded 180 s; `network`: degraded 30 s). Runtime quota/credit exhaustion (`QUOTA_EXHAUSTED`) is detected fast — at startup and mid-run — then the exhausted runner enters the 30-min `quota_exhausted` backoff and the worker automatically fails over (redacted `runner.failover` event) to a healthy replacement, ranking cross-bucket candidates ahead of same-bucket candidates (same tier first, then adjacent tiers within each group), continuing in the same workspace (with best-effort remote partial-work salvage) and preserving strict cross-family heterogeneity. Herdr multi-column split grid (`4` rows/column), headless process groups, remote SSH + tmux placement, and `SIGTERM`-safe teardown of process groups, panes, and aborted worktrees. |
 
 ### The Worker CLI Airlock (`HFLOW_WORKER=1`)
 
 The airlock enforces **hflow CLI access control** via environment-bound identity — it prevents workers from recursively dispatching Herdr Flow or mutating coordinator state through `hflow` (it is a CLI guard, not an OS-level shell sandbox or cryptographic identity system). v3 worker launches inject `HFLOW_WORKER=1` plus required `HFLOW_RUN_ID`, `HFLOW_TASK_ID`, and `HFLOW_ATTEMPT_ID` (`HFLOW_ACTOR` defaults to `HFLOW_TASK_ID` when unset; `HFLOW_ROLE` is optional; legacy v1 `spawn` sets `HFLOW_WORKER=1` without v3 binding variables).
 
-| 34 blocked control-plane names (rejected **pre-argparse**, exit `3`) | Exhaustive 7-command Worker data-plane allowlist |
+| 35 blocked control-plane names (rejected **pre-argparse**, exit `3`) | Exhaustive 7-command Worker data-plane allowlist |
 | :--- | :--- |
-| `agy-switch`, `audit`, `close`, `closeout`, `config`, `cursor-models`, `decompose`, `deliver`, `doctor`, `evolve`, `executors`, `fix`, `graph`, `merge`, `models`, `nodes`, `pair`, `prune`, `race`, `relay`, `resume`, `retro`, `retry`, `rules`, `run`, `selftest`, `spawn`, `switch`, `sync-nodes`, `tail`, `ui`, `ui-verify`, `verify`, `watch`. The subcommands **`board apply`** and **`verdict compare`** are also blocked. | • `hflow mention <target> --text ...` — message a participant in the bound run<br/>• `hflow note add` / `hflow note next` — record progress or publish a `Next` checkpoint<br/>• `hflow wait --for <type>` — wait for bound-run events (`--batch` rejected, exit `3`)<br/>• `hflow artifact add` / `hflow artifact list` — register or list SHA-256 manifests<br/>• `hflow verdict submit` / `hflow verdict show` — submit/view verdicts (`ui_visual` blocked, exit `3`)<br/>• `hflow board show` — inspect the bound run's DAG task board<br/>• `hflow status` — inspect the bound run only (`--batch` ignored, foreign `--run` rejected with exit `3`) |
+| `agy-switch`, `audit`, `close`, `closeout`, `compute`, `config`, `cursor-models`, `decompose`, `deliver`, `doctor`, `evolve`, `executors`, `fix`, `graph`, `merge`, `models`, `nodes`, `pair`, `prune`, `race`, `relay`, `resume`, `retro`, `retry`, `rules`, `run`, `selftest`, `spawn`, `switch`, `sync-nodes`, `tail`, `ui`, `ui-verify`, `verify`, `watch`. The subcommands **`board apply`** and **`verdict compare`** are also blocked. | • `hflow mention <target> --text ...` — message a participant in the bound run<br/>• `hflow note add` / `hflow note next` — record progress or publish a `Next` checkpoint<br/>• `hflow wait --for <type>` — wait for bound-run events (`--batch` rejected, exit `3`)<br/>• `hflow artifact add` / `hflow artifact list` — register or list SHA-256 manifests<br/>• `hflow verdict submit` / `hflow verdict show` — submit/view verdicts (`ui_visual` blocked, exit `3`)<br/>• `hflow board show` — inspect the bound run's DAG task board<br/>• `hflow status` — inspect the bound run only (`--batch` ignored, foreign `--run` rejected with exit `3`) |
 
 Post-parse runtime identity validation (missing `HFLOW_RUN_ID`/`HFLOW_TASK_ID`/`HFLOW_ATTEMPT_ID`, cross-run `--run`, `wait --batch`, or `verdict submit` with `kind="ui_visual"`) also exits `3` (`EXIT_FORBIDDEN`).
 
@@ -283,7 +283,7 @@ Post-parse runtime identity validation (missing `HFLOW_RUN_ID`/`HFLOW_TASK_ID`/`
 
 ### Verification-first QA & closeout semantics
 
-- **Verification before opinion**: Whenever `verifyCommand` is configured, it runs before any audit (`race` candidates require `verification.passed` to qualify; QA or standalone `audit` with an omitted command can still invoke a read-only auditor). Failures enter a bounded repair loop (`max_fix_rounds` default `10`, clamped `1–20`; `trivial` tier default `3`) with same-error fingerprinting, duration/cost circuit breakers for `high`/`critical` tiers, and `switch_runner` / `escalate_formation` signals.
+- **Verification before opinion**: Whenever `verifyCommand` is configured, it runs before any audit (`race` candidates require `verification.passed` to qualify; QA or standalone `audit` with an omitted command can still invoke a read-only auditor). Failures enter a bounded repair loop (`max_fix_rounds` default `10`, clamped `1–20`; `trivial` tier default `3`) with same-error fingerprinting, duration/cost circuit breakers for `high`/`critical` tiers, and `switch_runner` / `escalate_formation` signals. Clean committed trees reuse passing results via SQLite `verify_cache`, retries prioritize up to 16 extracted `[Fail-First Targets]` before rerunning the full suite, and remote infrastructure failures (`remote_env_error`) are isolated from code failures without triggering worker retries or reliability penalties (see [Remote Compute Pool](#compute-pool)).
 - **Quota-exhaustion failover**: When a child coding agent runs out of quota or credits (startup or mid-run), hflow detects it, backs the runner off for 30 minutes (`quota_exhausted`), and switches to another healthy runner — ranking cross-bucket candidates first (same tier, then adjacent tiers) and falling back to same-bucket slots only when no cross-bucket candidate is available — preserving strict cross-family heterogeneity and existing workspace progress (best-effort salvage on remote nodes), and emitting a redacted `runner.failover` event (v1 batches also check recorded runner health/backoff in `ledger.db`). Bounded by `qaPolicy.maxQuotaFailovers` (default `2`, clamped `0–8`); disable per run with `--no-quota-failover` (v3) or `--no-auto-failover` (legacy v1), cap with `--max-quota-failovers N`.
 - **Run-scoped plan-first closeout**: In v3, `closeoutPolicy.mode` defaults to `manual`, so **`hflow closeout --run "$RUN_ID"`** (with a non-empty `--run`) runs in plan-only mode — checking target branch, verified `HEAD`, write scope, Repo Rules (invoking configured `closeout`-stage checks with `HFLOW_RULE_APPLY=0`; hook side effects depend on the hook), UI gate status, and cleanup targets without mutating Git branches, commits, or PRs. Explicit **`--apply`** lands changes (`git merge --ff` locally, which fast-forwards when possible or creates a merge commit when histories diverge, aborting cleanly on conflict; `gh pr create` on `--protected` repos). Commit trailers (`Task-ID`, `Formation`, `Verify-Digest`) are stamped on staged-changes commits created by closeout (not on Git-generated merge commits).
 - **When closeout applies without `--apply`**: Unscoped legacy `hflow closeout` (without `--run`) retains `apply=True`; during formation execution, passing `--auto-closeout`, orchestration `--protected`, a v2 spec, or a non-empty `closeoutPolicy` without `"mode": "manual"` can also enable automatic landing.
@@ -335,7 +335,7 @@ Specs typically target **logical slots** (and also accept explicit `cli:model` I
 
 - **Live discovery + Bayesian telemetry**: Concurrently discovers models across installed CLIs (`$HFLOW_HOME/model-catalog.json`, 6 h TTL) and computes exponentially decayed empirical reliability (7-day window, 3.5-day half-life, prior `0.75`), automatically demoting degrading models while preserving cross-family heterogeneity and tracking quota buckets.
 - **Pinning & custom extensions**: Pin any slot (`model_stack.pins`), or define custom executors, models, slots, and tier pools without touching source code. Explicit `model_stack.tiers` membership (`high` > `mid` > `low`, ignoring `audit`) determines each slot's effective tier, taking precedence over `model_stack.slots.<slot>.tier`.
-- **Visual Local Config Center** opens via `hflow config`, `hflow config ui`, or `/config` in `hflow ui`. Its four tabs cover *Executors & Models*, *Logical Slots & Tier Pools*, read-only *Repo Rules Plugins*, and *Visual Verify*. The *Executors & Models* tab includes Execution Profile (Balanced / Turbo), Worker View, and Delivery settings. *Logical Slots & Tier Pools* displays effective slot tiers and saves edited pools. The save syncs `tier` on existing `model_stack.slots` entries according to their effective `high` / `mid` / `low` pool tier, restores the slot's default tier if it is removed from every explicit pool, and leaves unrelated slots on their configured fallback tier. The UI and the [12 config CLI subcommands](#reference) share the machine-local `$HFLOW_HOME/config.json`. Updates are atomic.
+- **Visual Local Config Center** opens via `hflow config`, `hflow config ui`, or `/config` in `hflow ui`. Its four tabs cover *Executors & Models*, *Logical Slots & Tier Pools*, read-only *Repo Rules Plugins*, and *Visual Verify*. The *Executors & Models* tab includes Execution Profile (Balanced / Turbo), Worker View, Delivery, and Compute Pool settings. *Logical Slots & Tier Pools* displays effective slot tiers and saves edited pools. The save syncs `tier` on existing `model_stack.slots` entries according to their effective `high` / `mid` / `low` pool tier, restores the slot's default tier if it is removed from every explicit pool, and leaves unrelated slots on their configured fallback tier. The UI and the [13 config CLI subcommands](#reference) share the machine-local `$HFLOW_HOME/config.json`. Updates are atomic.
 - **Seamless AGY account switch & local Herdr reload (`hflow agy-switch`)**: Runs the official OAuth account switch (`agy logout` / `agy login --no-browser` / `agy usage`, never touching Keychain), then after successful login gracefully batch-quits and reloads eligible local shell-hosted Herdr `agy` terminals in place (`agy -r <uuid>` when the live process conversation UUID is detected to prevent same-directory multi-tab collisions, falling back to `agy -c`). Safe defaults skip `working`, `blocked`, `hf-*`, self, and remote terminals; tune with `--dry-run`, `--reload-only`, `--include-working`, `--continue-only`, `--no-reload`, `-f`, and `--json`, or add the optional `~/.zshrc` thin wrapper `agy-switch() { hflow agy-switch "$@"; }`.
 
 ```bash
@@ -360,7 +360,7 @@ The local concurrency cap is clamped to **1–64**. Turbo raises the local cap t
 
 Speculative repair defaults to `speculative_repair_mode` `quality_gated`. When a healthy read-only auditor from a different model family is available, each repair candidate gets a heterogeneous strict audit. A candidate early-wins and cancels its siblings only when it passes with **0 defects** and a score `>= speculative_repair_min_score` (default **0.85**). Otherwise passing candidates are held until siblings finish, and the highest-scoring pass is selected. The run emits `speculative.audited` and `speculative.rejected`. Mode `best_of_all` waits for every repair candidate and merges the highest-scoring winner. When a shard's `required_checks` is empty, repair falls back to the run `verify_command`. If the failed runner is low-tier or unreliable, repair replaces it with a stronger model. `hflow config set-profile` also accepts `--speculative-repair-mode` (`quality_gated`|`best_of_all`), `--speculative-repair-min-score`, `--min-race-quality-score`, and `--min-quality-reliability`.
 
-Hard guards are not configurable: `local_only` is always true, so Turbo stays on this machine and does not auto-spill to remote SSH hosts unless that invocation explicitly passes `--host`. `allow_fast_models` is always false, so Turbo never enables `*-fast` or `build-fast` models (non-fast guard).
+Hard guards are not configurable: `local_only` is always true, so Turbo stays on this machine and does not auto-spill to remote SSH hosts unless that invocation explicitly passes `--host` (`local_only` governs coding-agent dispatch, while an opt-in [Compute Pool](#compute-pool) can still offload verification and UI capture without moving AI CLIs off the local host). `allow_fast_models` is always false, so Turbo never enables `*-fast` or `build-fast` models (non-fast guard).
 
 ### Adaptive executors & the shadow sandbox
 
@@ -436,6 +436,7 @@ flowchart LR
   - `--command` (runs a shell command with `$HFLOW_UI_VERIFY_DIR` set; your test/workflow harness must write `.mp4`/`.webm` and optional `telemetry.json` into `$HFLOW_UI_VERIFY_DIR`).
   - `--video` (reviews an existing `.mp4`/`.webm` with optional `--telemetry` and `--context`).
 - **Functional acceptance criteria**: Repeat `--ui-criteria "<criterion>"` (also on `run` and the formation shortcuts) so the reviewer returns a per-criterion `criteria_results` item — `pass`, `fail`, or `unverified` — with evidence and a timestamp, not just generic visual defects. `--ui-dual-review` adds a second reviewer over the keyframes. The automatic VLM chain is `agy` (Gemini family, native video) → `codex` → `grok` (image-only keyframes); override with `--reviewer` and `--review-mode auto|hybrid|video|keyframes`.
+- **Remote capture, local review (`--ui-host`)**: Pass `--ui-host auto|local|<ssh>` (or configure `HFLOW_UI_HOST` / `compute_pool.ui_host`) to capture recordings on a remote [Compute Pool](#compute-pool) host, stream validated media back via tar-over-SSH, and still run VLM review locally so model credentials stay on this machine.
 - **Maintenance (`hflow prune`)**: Plan-first disk GC for UI scratch, expired or over-budget recordings, and orphaned `hflow-*` temp dirs. It prints a dry-run plan until you pass `--apply`; tune with `--days` (default `7`), `--max-mb` (default `500`), `--tmp-hours` (default `24`), and skip classes with `--no-tmp`, `--no-media`, `--no-scratch`. JSON verdicts and active runs are preserved, and symlinks are never followed.
 - **Policy controls & closeout gating**: Configure `on_fail` (`block` | `once` | `warn`), `block_on` (`p0` | `p1` | `never`), and `on_inconclusive` (`warn` | `block`), or pass `--required` on CLI (makes `not_run`/`skipped_unavailable` exit `1`). Note that capture exit status and the closeout gate are distinct: a non-blocking capture error can still publish an `inconclusive` verdict that blocks `closeout --apply` (unless `block_on="never"`), and missing required evidence or stale waivers also block. When invoking standalone `hflow ui-verify --run "$RUN_ID"`, pass `--repo` pointing at the run's delivery worktree (or use integrated `uiVerify` inside the formation) so the verdict's `subject_sha` matches the worktree `HEAD` checked by closeout.
 - **Evidence playback & auditable waivers**: `hflow ui-verify show --run "$RUN_ID" --open` starts `hflow ui` with media playback enabled — select the node carrying the `ui_visual` verdict to play its SHA-256-verified HTTP 206 `<video controls>` (when video is published; oversized videos or `keyframes` mode may publish keyframes only) and jump to timestamped findings. Record a human override via `hflow ui-verify waive --run "$RUN_ID" --reason "Confirmed expected layout"`.
@@ -470,12 +471,33 @@ hflow ui-verify --repo . --video ./artifacts/trial.webm --context "Check whether
 
 `scripts/check.py` runs repository checks and build verification with a temporary `HFLOW_HOME` and clears inherited hflow worker, ledger, and Herdr session variables for the duration of the run.
 
+<a id="compute-pool"></a>
+
+### Remote Compute Pool & multi-host verification (`hflow compute`)
+
+- **Opt-in offload, local AI workers**: Disabled by default (`compute_pool.enabled: false`, `mode: "off"`). Coding-agent CLIs and API credentials remain on the local host (including under Turbo's `local_only` guard), while heavy builds, test suites, and UI capture can be offloaded to remote Linux or Windows/WSL2 SSH hosts via `hflow compute list|doctor|run|enable|disable|clear-cache`, `hflow config set-compute`, the visual Config Center, or `HFLOW_COMPUTE_POOL` / `HFLOW_VERIFY_HOST` / `HFLOW_UI_HOST`.
+- **Windows/WSL2 auto-detection & stdin-streamed sync**: When a POSIX SSH probe fails with exit `!= 255` (or `host_wsl_distros` is configured for a host), `fleet.py` auto-detects Windows/WSL2 via `wsl -l -q` (skipping utility distros such as `docker-desktop`), wraps remote commands with base64 process substitution to preserve SSH `stdin`, and reuses SSH `ControlMaster` connections. `hflow sync-nodes` streams the single-file `hflow` binary over SSH `stdin` directly into WSL2 without requiring `scp`.
+- **Shared multi-host verification & test sharding**: Formations share one `ComputePool` instance per run across warm persistent slots (`~/.hflow-compute/<repo-slug>/slot-<N>`), incremental `git bundle` sync over SSH `stdin`, capability routing (`python3`, `node`, `docker`, `playwright`, `ffmpeg`, `xvfb`, `gui`, `gpu`, `wsl`, OS/arch), and per-node circuit breakers. Standalone `hflow verify` and `hflow compute run` support `--host auto|local|<ssh>` and `--shards [auto|N|1]`, automatically sharding `unittest`, `pytest`, `jest`, `vitest`, `playwright`, and chained lint/typecheck commands when `>= 2` remote slots are free.
+- **Clean-tree `verify_cache`**: Passing verification results are cached in SQLite (`verify_cache`) keyed by clean Git tree SHA (`HEAD^{tree}` with clean `git status --porcelain`), command hash, and local environment fingerprint (default 24 h TTL / `86400s`). Dirty working trees and `--no-cache` bypass the cache; failures and `remote_env_error` are never cached. Clear entries anytime with `hflow compute clear-cache [--repo PATH]`.
+- **Fail-first rerun**: On verification failure, `hflow` extracts up to 16 failing targets (`unittest`, `pytest`, `playwright`, `jest`, `vitest`) into `[Fail-First Targets]` feedback and reruns those targeted failures first on retry before executing the full suite.
+- **`remote_env_error` isolation**: Remote transport drops, exit codes `255`/`126`/`127`, sync errors, and disk/WSL/shell environment errors classify as `failure_domain="remote_env_error"`, trip the node's circuit (`circuit_cooldown_secs`, default `300s`), fail over to another eligible node, and fall back locally when `fallback_local=true`. When `fallback_local=false` or unrecoverable, formations isolate `remote_env_error` from code failures — no worker retry, speculative repair, or escalation loop, no runner reliability penalty, and never cached.
+- **`--ui-host` remote UI capture with local review**: `hflow ui-verify --ui-host auto|local|<ssh>` (as well as `--ui-host` on `hflow run` and formations, or `HFLOW_UI_HOST`) captures recordings remotely, streams only validated regular files (`recording.*`, `telemetry.json`, `keyframes/*`, `<= 100 MiB`, no symlinks) back via tar-over-SSH, and always runs VLM review **locally** so model credentials stay on this machine (falling back to local capture if `fallback_local=true`).
+
+```bash
+hflow compute list                                        # Inspect pool hosts, slots & capabilities
+hflow compute doctor                                      # Probe SSH / WSL2 reachability & tools
+hflow compute enable --mode auto --hosts linux-host,win-wsl
+hflow verify --host auto --shards auto -- python3 -m unittest discover -s tests
+hflow ui-verify --repo . --url http://127.0.0.1:3000 --ui-host auto
+hflow compute clear-cache --repo .
+```
+
 ### Daemonless SSH + tmux fleet, OPC OS & single-file build
 
-- **SSH + tmux Fleet**: `hflow nodes` probes local and `~/.ssh/config` hosts (respecting `ssh_skip_patterns`). Dispatch with `--host auto|local|<alias>`, tune per-host caps via `machine_concurrency`, optionally set a bare-repo SSH Git hub (`git_hub_host` / `git_hub_base`), and distribute the verified single-file binary via `hflow sync-nodes` (or `make release` / `auto_sync_nodes`). `sync_skip_patterns` filters default sync targets, while explicit `--hosts` and configured `auto_sync_hosts` bypass `sync_skip_patterns`.
+- **SSH + tmux Fleet**: `hflow nodes` probes local and `~/.ssh/config` hosts (respecting `ssh_skip_patterns`). Dispatch with `--host auto|local|<alias>`, tune per-host caps via `machine_concurrency`, optionally set a bare-repo SSH Git hub (`git_hub_host` / `git_hub_base`), and distribute the verified single-file binary via `hflow sync-nodes` (or `make release` / `auto_sync_nodes`). `sync_skip_patterns` filters default sync targets, while explicit `--hosts` and configured `auto_sync_hosts` bypass `sync_skip_patterns`. When a POSIX SSH probe fails with exit `!= 255` (or `host_wsl_distros` is set), `fleet.py` auto-detects Windows/WSL2 hosts and `hflow sync-nodes` streams `hflow` over SSH `stdin` directly into WSL2 without `scp`.
 - **Remote CoW cache**: After a Linux SSH worktree checkout succeeds, `hflow` best-effort hydrates gitignored `node_modules`, `dist`, `build`, and `out` entries from `~/.hflow-worktrees/<slug>/.warm-cache` (repository root and one directory down) with `cp -a --reflink=always`. If reflink is unsupported, dependencies fall back to a symlink and build artifacts fall back to a bounded copy or are skipped. Hydration never prints and never fails worktree creation. `HFLOW_WORKSPACE_HYDRATION=off` disables it.
 - **OPC OS & v1 compatibility**: Stream structured NDJSON lifecycle events via `--json-events`. v2 `ExecutionSpec` (`repoPath`, `verifyCommand`, `qaPolicy`, `closeoutPolicy`) and legacy v1 `spawn` batches remain supported.
-- [`scripts/build.py`](scripts/build.py) packs all **32 pure-stdlib modules** into one self-contained executable (`dist/hflow` → `~/.local/bin/hflow`, ~2.6 MB). Installation includes an embedded SHA-256 build manifest (`hflow --build-info`), atomic swap with an `hflow.prev` backup, Skill/Rules sync, and installation of both Herdr mods, validated with `herdr-app check` when available.
+- [`scripts/build.py`](scripts/build.py) packs all **33 pure-stdlib modules** into one self-contained executable (`dist/hflow` → `~/.local/bin/hflow`, ~2.6 MB). Installation includes an embedded SHA-256 build manifest (`hflow --build-info`), atomic swap with an `hflow.prev` backup, Skill/Rules sync, and installation of both Herdr mods, validated with `herdr-app check` when available.
 
 <a id="quick-start"></a>
 
@@ -569,7 +591,7 @@ hflow ui --run "$RUN_ID"
 ## Reference
 
 <details>
-<summary><strong>All 39 CLI commands</strong></summary>
+<summary><strong>All 41 CLI commands</strong></summary>
 
 | Group | Command | Purpose |
 | :--- | :--- | :--- |
@@ -593,11 +615,12 @@ hflow ui --run "$RUN_ID"
 | Observe | `hflow ui` | Loopback web UI (`127.0.0.1`, SVG + SSE + `/config` + video inspector) |
 | Models & rules | `hflow models` | `show` · `refresh` · `list` · `pin` · `unpin` · `stats` · `doctor` · `diff` |
 | Models & rules | `hflow executors` | `list` · `show` · `probe` · `events` |
-| Models & rules | `hflow config` | Visual Config Center (`ui` by default), `show`, `set-executor`, `add-model`, `remove-model`, `set-slot`, `delete-slot`, `restore-slot`, `set-ui-verify`, `set-view`, `set-profile`, `set-delivery` |
+| Models & rules | `hflow config` | Visual Config Center (`ui` by default), `show`, `set-executor`, `add-model`, `remove-model`, `set-slot`, `delete-slot`, `restore-slot`, `set-ui-verify`, `set-view`, `set-profile`, `set-delivery`, `set-compute` |
 | Models & rules | `hflow rules` | `list` · `match` · `show` · `check` · `init` · `init-delivery` |
 | Models & rules | `hflow cursor-models` | List model IDs available to `cursor-agent` |
 | Models & rules | `hflow agy-switch` | Official `agy` OAuth account switch (`logout` / `login --no-browser` / `usage`) + graceful in-place reload of eligible local shell-hosted Herdr `agy` terminals (`agy -r <uuid>` / `agy -c`; `--dry-run`, `--reload-only`, `--include-working`, `--continue-only`, `--no-reload`, `-f`, `--json`) |
-| Verify & evolve | `hflow ui-verify` | UI / workflow video verification (`--ui-criteria` functional acceptance, `--ui-dual-review`, `--reviewer`, `--review-mode`; auto VLM chain `agy` → `codex` → `grok`); subcommands `show`, `waive` |
+| Verify & evolve | `hflow verify` | Standalone verification runner with clean-tree `verify_cache`, remote compute-pool offload (`--host auto\|local\|<ssh>`), optional test sharding (`--shards [auto\|N\|1]`), and `--no-cache` |
+| Verify & evolve | `hflow ui-verify` | UI / workflow video verification (`--ui-criteria` functional acceptance, `--ui-dual-review`, `--reviewer`, `--review-mode`, `--ui-host auto\|local\|<ssh>` remote capture with local review; auto VLM chain `agy` → `codex` → `grok`); subcommands `show`, `waive` |
 | Verify & evolve | `hflow prune` | Plan-first cleanup for UI capture scratch, expired media, orphaned temp dirs, and managed worker terminals. Tune with `--days`, `--max-mb`, `--tmp-hours`, `--no-tmp`, `--no-media`, `--no-scratch`, and `--no-terminals`. Use `--apply` to delete, preserving verdicts. The same plan lists stale `judging` deliveries (older than 900 seconds); `--apply` reaps them to `failed`. |
 | Verify & evolve | `hflow doctor` | Live host, Herdr, CLI, and model-stack diagnostics |
 | Verify & evolve | `hflow selftest` | `--tier l0\|l1\|l2\|l3\|all-offline\|all`, `--repo-tests`, `--live-smoke`, `--smoke-runner`, `--model`, `--sandbox shadow\|host`, `--no-record` |
@@ -605,6 +628,7 @@ hflow ui --run "$RUN_ID"
 | Verify & evolve | `hflow retro` | Postmortem analytics; `--review`, `--fix`, `--fix --apply` |
 | Fleet | `hflow nodes` | Probe local and configured SSH hosts |
 | Fleet | `hflow sync-nodes` | Sync verified single-file `hflow` binary to managed SSH hosts |
+| Fleet | `hflow compute` | `list` · `doctor` · `run` · `enable` · `disable` · `clear-cache` — remote compute pool node discovery, capability probing, sharded execution, config toggling, and `verify_cache` clearing |
 | Legacy v1 | `hflow spawn` | Launch a v1 batch (`shared` or `worktree`, up to 16 jobs; includes 120 s fail-fast startup splash-stall detection) |
 | Legacy v1 | `hflow tail` | Live status and terminal tail for v1 batch workers |
 | Legacy v1 | `hflow retry` | Restart a failed v1 worker with same or alternate runner |
@@ -613,7 +637,7 @@ hflow ui --run "$RUN_ID"
 | Legacy v1 | `hflow close` | Close a v1 batch and clean up terminals/worktrees |
 | Meta | `hflow version` | Print `hflow 3.0.0` (`--json` supported) |
 
-The global flag `-C <repo>` switches working directory before execution. Shared orchestration flags include `--spec-file`, `--target-sha`, `--from-next`, `--mainline-verdict`, `--subtasks-file`, `--isolation auto|shared|worktree`, `--complexity simple|medium|complex`, `--risk-tier`, `--max-fix-rounds`, `--max-pair-cycles`, `--post-mode`, `--allow-same-family`, `--skip-audit`, `--dry-run`, `--auto-closeout`, `--auto-push`, `--protected`, `--no-viz`, `--view hidden|split|tabs`, `--delivery manual|judge|strict`, `--delivery-target`, `--ui-verify`, `--ui-verify-mode`, `--ui-url`, `--ui-reviewer`, `--ui-criteria` (repeatable), `--ui-dual-review`, `--no-quota-failover`, `--max-quota-failovers N`, `--json`, and `--json-events`. Both `--view` and `--delivery` also accept `auto` to use configured defaults. Legacy v1 batches disable automatic failover with `--no-auto-failover`. Local full-speed runs use the Turbo Execution Profile flags `--turbo`, `--profile auto|balanced|turbo`, and `--max-concurrent` (see [Turbo Execution Profile](#turbo-execution-profile)).
+The global flag `-C <repo>` switches working directory before execution. Shared orchestration flags include `--spec-file`, `--target-sha`, `--from-next`, `--mainline-verdict`, `--subtasks-file`, `--isolation auto|shared|worktree`, `--complexity simple|medium|complex`, `--risk-tier`, `--max-fix-rounds`, `--max-pair-cycles`, `--post-mode`, `--allow-same-family`, `--skip-audit`, `--dry-run`, `--auto-closeout`, `--auto-push`, `--protected`, `--no-viz`, `--view hidden|split|tabs`, `--delivery manual|judge|strict`, `--delivery-target`, `--ui-verify`, `--ui-verify-mode`, `--ui-url`, `--ui-host auto|local|<ssh>`, `--ui-reviewer`, `--ui-criteria` (repeatable), `--ui-dual-review`, `--no-quota-failover`, `--max-quota-failovers N`, `--json`, and `--json-events`. Both `--view` and `--delivery` also accept `auto` to use configured defaults. Legacy v1 batches disable automatic failover with `--no-auto-failover`. Local full-speed runs use the Turbo Execution Profile flags `--turbo`, `--profile auto|balanced|turbo`, and `--max-concurrent` (see [Turbo Execution Profile](#turbo-execution-profile)).
 
 </details>
 
@@ -638,6 +662,9 @@ The global flag `-C <repo>` switches working directory before execution. Shared 
 | `HFLOW_DELIVERY_JUDGE_TIMEOUT_SECS` | Override `delivery.judge_timeout_secs` for the Release Judge (default `300`, clamped `30–1800`) |
 | `HFLOW_DISABLE_ADAPT_HOOKS` | Set to `1` to disable post-task and post-run executor adaptation hooks |
 | `HFLOW_GIT_HUB_HOST` / `HFLOW_GIT_HUB_BASE` | Optional SSH bare-repo Git hub for multi-machine fleets (falls back to `origin` when unset) |
+| `HFLOW_COMPUTE_POOL` | `off` / `auto` / `remote` (or `0`/`1`/`true`/`false`/`yes`/`no`); overrides `compute_pool.enabled` and `compute_pool.mode` (default: off) |
+| `HFLOW_VERIFY_HOST` | `auto`, `local`, or an SSH host alias; overrides `compute_pool.verify_host` (a non-`local` value auto-enables the pool in `auto` mode) |
+| `HFLOW_UI_HOST` | `auto`, `local`, or an SSH host alias; overrides `compute_pool.ui_host` for remote UI capture |
 | `HFLOW_WORKSPACE_HYDRATION` | `auto` (default), `cow`, `symlink`, `copy`, or `off`. `auto` copy-on-writes gitignored dependencies and build artifacts into isolated worktrees and verification clones; non-CoW filesystems symlink dependencies and bounded-copy artifacts. `off` disables hydration. Optional `.hflow/hydrate.json` sets repository defaults (includes, excludes, fallback limits); this variable overrides the file's mode |
 | `HFLOW_UI_VERIFY` | Override `ui_verify.mode` (`off`, `auto`, or `always`) |
 | `HFLOW_UI_VERIFY_REVIEWER` / `HFLOW_UI_VERIFY_MODEL` / `HFLOW_UI_VERIFY_EFFORT` | Override the UI-verify multimodal reviewer, model, or effort |
@@ -662,7 +689,7 @@ The global flag `-C <repo>` switches working directory before execution. Shared 
 <details>
 <summary><strong>Machine-local <code>$HFLOW_HOME/config.json</code> schema</strong></summary>
 
-Personal hosts, custom models, slot pins, execution profile, Turbo settings, worker view, delivery, and UI-verify defaults live in the machine-local `$HFLOW_HOME/config.json`. Every field is optional. `hflow config` edits this file atomically.
+Personal hosts, custom models, slot pins, execution profile, Turbo settings, worker view, delivery, UI-verify, and compute-pool defaults live in the machine-local `$HFLOW_HOME/config.json`. Every field is optional. `hflow config` edits this file atomically.
 
 ```json
 {
@@ -720,6 +747,24 @@ Personal hosts, custom models, slot pins, execution profile, Turbo settings, wor
     "review_mode": "auto",
     "max_duration_secs": 20,
     "block_on": "p0"
+  },
+  "compute_pool": {
+    "enabled": false,
+    "mode": "off",
+    "hosts": [],
+    "exclude_hosts": [],
+    "max_slots": {},
+    "host_wsl_distros": {},
+    "verify_host": "",
+    "ui_host": "auto",
+    "min_free_mem_mb": 1024,
+    "min_free_disk_mb": 5120,
+    "fallback_local": true,
+    "verify_cache_enabled": true,
+    "verify_cache_ttl_secs": 86400,
+    "remote_timeout_secs": 600,
+    "circuit_cooldown_secs": 300,
+    "shard_verify": true
   }
 }
 ```
@@ -765,7 +810,7 @@ The worker view reader accepts `worker_view` as an alias for `default_view`. `hf
 <summary><strong>Repository layout &amp; Makefile targets</strong></summary>
 
 ```text
-src/hflow/                # 32 pure-stdlib modules bundled into ~/.local/bin/hflow
+src/hflow/                # 33 pure-stdlib modules bundled into ~/.local/bin/hflow
   __init__.py             package entry & version metadata
   contracts.py            frozen v3 dataclasses, exit codes, GraphSnapshot v1, user config
   executor_manifest.py    six CLI manifests & validated local overrides
@@ -775,12 +820,13 @@ src/hflow/                # 32 pure-stdlib modules bundled into ~/.local/bin/hfl
   adapt_hooks.py          post-task/run adaptation, events & CLI health updates
   repo_rules.py           private per-repo rules engine (5 lifecycle stages)
   v1_driver.py            Herdr terminal launcher, wait guard & v1 batch compatibility
-  ledger.py               SQLite WAL store (19 tables), telemetry & redacted incident ledger
+  ledger.py               SQLite WAL store (20 tables), telemetry & redacted incident ledger
   comms.py                L1 event comms: briefings, mentions, cursor/quorum wait
   memory.py               L2 shared memory: DAG board, claims, Next, manifests, verdicts
   resources.py            L3 compute: runner probes, failure-domain backoff, verify
   shadow_sandbox.py       isolated CLI homes, macOS write guard & probe evidence
-  fleet.py                SSH + tmux fleet & optional Git branch hub
+  fleet.py                SSH + tmux fleet, Windows/WSL2 auto-detection & optional Git branch hub
+  compute_pool.py         remote compute pool, WSL2/SSH offload, test sharding & fail-first rerun
   qa_closeout.py          verification-first QA loop & plan-first git closeout
   ui_review.py            isolated read-only multimodal video review
   ui_verify.py            UI / workflow capture, Stage 0 preflight & media gate
