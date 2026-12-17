@@ -2,7 +2,8 @@
 
 from __future__ import annotations
 
-from contextlib import contextmanager
+from contextlib import contextmanager, redirect_stdout
+from io import StringIO
 import json
 import os
 from pathlib import Path
@@ -201,6 +202,199 @@ class BuiltinOfflineSelftestTests(unittest.TestCase):
             ):
                 self.assertIn(req, by_id)
                 self.assertEqual(by_id[req].status, "PASS", f"{req} failed: {by_id[req]}")
+
+
+class ShellHygieneTests(unittest.TestCase):
+    @staticmethod
+    def _probe(ps_output: str, terminals: object) -> selftest.CheckResult:
+        def fake_run(command, **_kwargs):
+            if command == ["ps", "-eo", "pid=,ppid=,comm="]:
+                return _proc(ps_output)
+            if command == ["hc", "ls", "--all", "--json"]:
+                return _proc(json.dumps(terminals))
+            raise AssertionError(f"Unexpected command: {command}")
+
+        return selftest._probe_shell_hygiene("hc", run_cmd=fake_run, is_posix=True)
+
+    def test_pass_counts_login_shells_daemons_and_only_finished_terminals(self) -> None:
+        ps_output = (
+            " 10 1 -zsh\n"
+            " 11 10 /bin/zsh\n"
+            " 12 10 /opt/test dir/gitstatusd-platform\n"
+            " 13 1 zsh-helper\n"
+            " nope 1 zsh\n"
+            " 14 nope zsh\n"
+            " 15 1\n"
+        )
+        terminals = [
+            {"name": "hf-complete", "state": "finished"},
+            {"name": "user-terminal", "state": "finished"},
+            {"state": "finished"},
+            {"name": "hf-active", "state": "running"},
+            {"name": "unrelated"},
+            None,
+        ]
+        expected_detail = "total_zsh=2 orphan_zsh=1 gitstatusd=1 finished_hc=3 finished_hf=1"
+        for payload in (terminals, {"terminals": terminals}):
+            with self.subTest(payload=type(payload).__name__):
+                check = self._probe(ps_output, payload)
+                self.assertEqual(check.id, "l2.core.shell_hygiene")
+                self.assertEqual(check.tier, "l2")
+                self.assertEqual(check.status, "PASS")
+                self.assertEqual(check.detail, expected_detail)
+
+    def test_each_warning_threshold_is_inclusive(self) -> None:
+        cases = (
+            ("orphan_zsh", 15, lambda pid: f"{pid} 1 zsh"),
+            ("total_zsh", 60, lambda pid: f"{pid} 2 zsh"),
+            ("gitstatusd", 12, lambda pid: f"{pid} 2 gitstatusd"),
+            ("finished_hc", 25, None),
+        )
+        for metric, limit, process in cases:
+            for count, status in ((limit - 1, "PASS"), (limit, "WARN")):
+                with self.subTest(metric=metric, count=count):
+                    ps_output = "1 0 init\n"
+                    terminals = []
+                    if process is None:
+                        terminals = [{"name": f"terminal-{i}", "state": "finished"} for i in range(count)]
+                    else:
+                        ps_output += "\n".join(process(pid) for pid in range(10, count + 10))
+                    check = self._probe(ps_output, terminals)
+                    self.assertEqual(check.status, status)
+                    self.assertIn(f"{metric}={count}", check.detail.split())
+                    if status == "WARN":
+                        self.assertEqual(check.failure_domain, "shell_hygiene")
+                        if process is None:
+                            self.assertIn("hflow prune --apply", check.remediation)
+                        else:
+                            self.assertIn("$HC_TERMINAL_ID", check.remediation)
+                            self.assertIn("gitstatusd", check.remediation)
+                            self.assertIn("~/.zshrc", check.remediation)
+
+    def test_shell_storm_and_combined_warning_render_in_doctor_report(self) -> None:
+        ps_output = "\n".join(
+            [f"{pid} 1 zsh" for pid in range(10, 25)]
+            + [f"{pid} 2 gitstatusd-platform" for pid in range(25, 37)]
+        )
+        for finished_count in (0, 25):
+            with self.subTest(finished_count=finished_count):
+                terminals = [{"name": f"hf-{i}", "state": "finished"} for i in range(finished_count)]
+                check = self._probe(ps_output, terminals)
+                self.assertEqual(check.status, "WARN")
+                self.assertEqual(
+                    check.detail,
+                    f"total_zsh=15 orphan_zsh=15 gitstatusd=12 finished_hc={finished_count} finished_hf={finished_count}",
+                )
+                self.assertIn("$HC_TERMINAL_ID", check.remediation)
+                self.assertEqual("hflow prune --apply" in check.remediation, finished_count == 25)
+                report = selftest.format_doctor_report([check])
+                self.assertIn("[WARN] l2.core.shell_hygiene", report)
+                self.assertIn(check.summary, report)
+                self.assertIn(check.remediation, report)
+
+    def test_both_commands_are_read_only_and_time_bounded(self) -> None:
+        run = mock.Mock(side_effect=[_proc("1 0 init"), _proc("[]")])
+        check = selftest._probe_shell_hygiene("hc", run_cmd=run, is_posix=True)
+        self.assertEqual(check.status, "PASS")
+        options = dict(
+            stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+            text=True, timeout=5, check=False,
+        )
+        self.assertCountEqual(run.call_args_list, [
+            mock.call(["ps", "-eo", "pid=,ppid=,comm="], **options),
+            mock.call(["hc", "ls", "--all", "--json"], **options),
+        ])
+
+    def test_non_posix_skips_ps_and_can_still_count_finished_terminals(self) -> None:
+        run = mock.Mock(return_value=_proc('{"terminals":[{"name":"hf-demo","state":"finished"}]}'))
+        check = selftest._probe_shell_hygiene(None, run_cmd=run, is_posix=False)
+        self.assertEqual(check.status, "SKIP")
+        run.assert_not_called()
+
+        check = selftest._probe_shell_hygiene("hc", run_cmd=run, is_posix=False)
+        self.assertEqual(check.status, "PASS")
+        self.assertEqual(check.detail, "finished_hc=1 finished_hf=1")
+        self.assertEqual(run.call_count, 1)
+        self.assertEqual(run.call_args.args[0], ["hc", "ls", "--all", "--json"])
+
+    def test_unavailable_process_and_terminal_probes_skip(self) -> None:
+        failures = (
+            OSError("unavailable"), subprocess.TimeoutExpired("probe", 5),
+            subprocess.CalledProcessError(1, "probe"), _proc(returncode=1),
+            KeyError("unsupported command"), AssertionError("unexpected command"), object(),
+        )
+        for failure in failures:
+            with self.subTest(failure=failure):
+                run = mock.Mock(side_effect=[failure, failure])
+                check = selftest._probe_shell_hygiene("hc", run_cmd=run, is_posix=True)
+                self.assertEqual(check.id, "l2.core.shell_hygiene")
+                self.assertEqual(check.status, "SKIP")
+                self.assertNotIn("total_zsh=", check.detail)
+                self.assertNotIn("finished_hc=", check.detail)
+
+    def test_one_failed_probe_preserves_available_counts(self) -> None:
+        cases = (
+            (_proc("unexpected output"), _proc("[]"), "finished_hc=0 finished_hf=0"),
+            (_proc("10 1 /bin/zsh"), _proc("not JSON"), "total_zsh=1 orphan_zsh=1 gitstatusd=0"),
+        )
+        for ps_result, hc_result, expected_detail in cases:
+            with self.subTest(expected_detail=expected_detail):
+                run = mock.Mock(side_effect=[ps_result, hc_result])
+                check = selftest._probe_shell_hygiene("hc", run_cmd=run, is_posix=True)
+                self.assertEqual(check.status, "PASS")
+                self.assertEqual(check.detail, expected_detail)
+
+    def test_l2_selftest_exposes_warning_with_success_exit(self) -> None:
+        terminals = [{"name": f"hf-{i}", "state": "finished"} for i in range(25)]
+        responses = {
+            ("git", "--version"): "git version 2.45.0",
+            ("hc", "--version"): "hc 1.0.0",
+            ("hc", "--help"): "run ls get read send keys kill rm keep",
+            ("hc", "ls", "--json"): "[]",
+            ("hc", "ls", "--all", "--json"): json.dumps(terminals),
+            ("ps", "-eo", "pid=,ppid=,comm="): "1 0 init",
+        }
+
+        def fake_run(command, **_kwargs):
+            return _proc(responses[tuple(command)])
+
+        with _isolated_cli_home() as home, mock.patch.dict(
+            os.environ, {"HFLOW_HOME": str(home / "hflow")},
+        ), mock.patch.object(selftest, "model_stack", None):
+            report = selftest.run_selftest(
+                "l2", record_incidents=False, run_cmd=fake_run,
+                which=lambda name: name if name in ("git", "hc") else None,
+            )
+        check = next(check for check in report.to_dict()["checks"] if check["id"] == "l2.core.shell_hygiene")
+        self.assertEqual(check["status"], "WARN")
+        self.assertIn("finished_hc=25", check["detail"])
+        self.assertTrue(report.ok)
+        self.assertEqual(selftest.exit_code_for_report(report), EXIT_OK)
+
+    def test_doctor_json_has_numeric_finished_count_only_when_available(self) -> None:
+        for count in (25, 0, None):
+            with self.subTest(count=count):
+                check = selftest.CheckResult(
+                    id="l2.core.shell_hygiene", tier="l2", status="WARN" if count == 25 else "PASS",
+                    duration_ms=1, summary="Shell hygiene", detail=(
+                        "total_zsh=5 orphan_zsh=1 gitstatusd=0"
+                        if count is None else f"finished_hc={count} finished_hf=0"
+                    ),
+                )
+                output = StringIO()
+                with _isolated_cli_home() as home, mock.patch.dict(
+                    os.environ, {"HFLOW_WORKER": "0", "HFLOW_HOME": str(home / "hflow")},
+                ), mock.patch.object(selftest, "run_l2_probes", return_value=[check]), redirect_stdout(output):
+                    self.assertEqual(cli.main(["doctor", "--json"]), EXIT_OK)
+                report = json.loads(output.getvalue())
+                self.assertTrue(report["ok"])
+                self.assertEqual(report["checks"], [check.to_dict()])
+                self.assertEqual(report["counts"]["WARN"], int(count == 25))
+                if count is None:
+                    self.assertNotIn("finished_hc_terminals", report)
+                else:
+                    self.assertEqual(report["finished_hc_terminals"], count)
+                    self.assertIs(type(report["finished_hc_terminals"]), int)
 
 
 class L2ProbesAndL3EvolutionTests(unittest.TestCase):
@@ -1683,6 +1877,8 @@ class HerdrAppModProbeTests(unittest.TestCase):
                 return f"/fake/bin/{name}" if name in ("git", "omp") else None
 
             def fake_run(cmd, **_kw):
+                if cmd == ["ps", "-eo", "pid=,ppid=,comm="]:
+                    return _proc("1 0 init\n")
                 joined = " ".join(str(x) for x in cmd)
                 if "--version" in cmd:
                     return _proc("1.0.0\n")
