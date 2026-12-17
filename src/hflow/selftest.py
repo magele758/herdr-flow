@@ -59,6 +59,11 @@ except ImportError:
 
 VALID_TIERS: tuple[str, ...] = ("l0", "l1", "l2", "l3", "all-offline", "all")
 
+SHELL_ORPHAN_ZSH_WARN_THRESHOLD = 15
+SHELL_TOTAL_ZSH_WARN_THRESHOLD = 60
+SHELL_GITSTATUSD_WARN_THRESHOLD = 12
+HC_FINISHED_TERMINALS_WARN_THRESHOLD = 25
+
 INCIDENT_CATEGORIES: tuple[str, ...] = (
     "cli_flag_drift",
     "cli_flag_deprecation",
@@ -1952,6 +1957,133 @@ def _probe_hc(
             summary=f"hc execution failed: {exc}",
             failure_domain="cli_compat",
         )
+
+
+def _probe_shell_hygiene(
+    hc_path: str | None,
+    *,
+    run_cmd: Callable[..., subprocess.CompletedProcess[Any]],
+    is_posix: bool | None = None,
+    inventory_fn: Callable[[], Any] | None = None,
+) -> CheckResult:
+    """Count shell processes and finished Herdr terminals without modifying either.
+
+    Finished terminals come from Herdr's on-disk inventory for the session
+    ``hc rm`` would use (``HC_SOCKET`` when set, otherwise ``HC_SESSION``).
+    The probe does not execute ``hc ls`` and does not start Herdr core.
+    A readable inventory is counted even when ``hc`` is not on ``PATH``.
+    ``inventory_fn`` overrides that read in tests. A missing inventory counts
+    as zero terminals; an unreadable or invalid one omits the terminal counts.
+    """
+    started = time.monotonic()
+    counts: dict[str, int] = {}
+
+    def capture(cmd: list[str]) -> str | None:
+        try:
+            proc = run_cmd(
+                cmd,
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.STDOUT,
+                text=True,
+                timeout=5,
+                check=False,
+            )
+        except (OSError, subprocess.SubprocessError, UnicodeError, KeyError, AssertionError):
+            # Injected runners may reject commands their fixtures do not cover.
+            return None
+        if getattr(proc, "returncode", None) != 0:
+            return None
+        stdout = getattr(proc, "stdout", None)
+        return stdout if isinstance(stdout, str) else None
+
+    if is_posix is None:
+        is_posix = os.name == "posix"
+    process_table = capture(["ps", "-eo", "pid=,ppid=,comm="]) if is_posix else None
+    if process_table is not None:
+        total_zsh = orphan_zsh = gitstatusd = 0
+        has_process_rows = False
+        for row in process_table.splitlines():
+            columns = row.strip().split(maxsplit=2)
+            if len(columns) != 3:
+                continue
+            pid, ppid, comm = columns
+            try:
+                parent_pid = int(ppid)
+                if int(pid) < 0 or parent_pid < 0:
+                    continue
+            except ValueError:
+                continue
+            has_process_rows = True
+            name = os.path.basename(comm).lstrip("-")
+            if name == "zsh":
+                total_zsh += 1
+                orphan_zsh += int(parent_pid == 1)
+            elif name.startswith("gitstatusd"):
+                gitstatusd += 1
+        if has_process_rows or not process_table.strip():
+            counts.update(total_zsh=total_zsh, orphan_zsh=orphan_zsh, gitstatusd=gitstatusd)
+
+    # ``hc_path`` is only the discovered binary. Inventory stays available when it is missing.
+    _ = hc_path
+    try:
+        if inventory_fn is not None:
+            terminals = inventory_fn()
+        else:
+            from .prune import read_terminal_inventory
+            terminals = read_terminal_inventory()
+    except (OSError, ValueError, TypeError, RecursionError, json.JSONDecodeError):
+        terminals = None
+    if isinstance(terminals, dict):
+        terminals = terminals.get("terminals")
+    if isinstance(terminals, list):
+        finished = [
+            row for row in terminals
+            if isinstance(row, dict) and str(row.get("state") or "").strip().lower() == "finished"
+        ]
+        counts.update(
+            finished_hc=len(finished),
+            finished_hf=sum(str(row.get("name") or "").strip().startswith("hf-") for row in finished),
+        )
+
+    warnings = [
+        f"{label} ({counts[key]})"
+        for key, label, threshold in (
+            ("orphan_zsh", "orphaned zsh", SHELL_ORPHAN_ZSH_WARN_THRESHOLD),
+            ("total_zsh", "total zsh", SHELL_TOTAL_ZSH_WARN_THRESHOLD),
+            ("gitstatusd", "gitstatusd", SHELL_GITSTATUSD_WARN_THRESHOLD),
+        )
+        if counts.get(key, 0) >= threshold
+    ]
+    remedies = []
+    if warnings:
+        remedies.append(
+            "In ~/.zshrc, skip heavy prompts such as Powerlevel10k (gitstatusd) when "
+            "$HC_TERMINAL_ID is set and lazy-load shell managers."
+        )
+    if counts.get("finished_hc", 0) >= HC_FINISHED_TERMINALS_WARN_THRESHOLD:
+        warnings.append(f"finished Herdr terminals ({counts['finished_hc']})")
+        remedies.append(
+            "Preview cleanup with `hflow prune`, then run `hflow prune --apply` for finished hf-* terminals. "
+            "Use `hflow prune --all-finished-terminals --apply` to include other finished terminals."
+        )
+
+    if warnings:
+        status, summary = "WARN", "High counts for " + ", ".join(warnings)
+    elif counts:
+        status, summary = "PASS", "Available counts below shell hygiene thresholds"
+    else:
+        status, summary = "SKIP", "Neither the process table nor the Herdr terminal list is available"
+    return CheckResult(
+        id="l2.core.shell_hygiene",
+        tier="l2",
+        status=status,
+        duration_ms=int((time.monotonic() - started) * 1000),
+        summary=summary,
+        detail=" ".join(f"{key}={count}" for key, count in counts.items()),
+        failure_domain="shell_hygiene" if warnings else "",
+        remediation=" ".join(remedies),
+    )
 
 
 _HERDR_BUNDLED_MODS = ("hflow-graph", "hflow-workers")
@@ -3849,7 +3981,7 @@ def run_l2_probes(
     results.append(_timed_check("l2.core.python", "l2", _chk_python))
     results.append(_timed_check("l2.core.git", "l2", _chk_git))
 
-    # Parallel probes: hc, herdr-app, and each unique coding CLI binary ONCE
+    # Parallel probes: hc, herdr-app, shell hygiene, and each unique coding CLI binary once.
     cli_checks: dict[str, CheckResult] = {}
     cli_metas: dict[str, dict[str, Any]] = {}
 
@@ -3884,10 +4016,11 @@ def run_l2_probes(
         used_configured_bin[binary] = True
         return _find_binary(binary, which_fn, is_custom_which=is_custom_which)
 
+    hc_path = _find_binary("hc", which_fn, is_custom_which=is_custom_which)
     with concurrent.futures.ThreadPoolExecutor(max_workers=8) as pool:
         hc_fut = pool.submit(
             _probe_hc,
-            _find_binary("hc", which_fn, is_custom_which=is_custom_which),
+            hc_path,
             required=("hc" in require_binaries),
             run_cmd=run_fn,
         )
@@ -3897,6 +4030,7 @@ def run_l2_probes(
             required=("herdr-app" in require_binaries),
             run_cmd=run_fn,
         )
+        shell_hygiene_fut = pool.submit(_probe_shell_hygiene, hc_path, run_cmd=run_fn)
         cli_futs = {
             pool.submit(
                 _probe_single_cli,
@@ -3910,6 +4044,7 @@ def run_l2_probes(
         }
         hc_res = hc_fut.result()
         app_res = app_fut.result()
+        shell_hygiene_res = shell_hygiene_fut.result()
         for fut in concurrent.futures.as_completed(cli_futs):
             binary = cli_futs[fut]
             chk, meta = fut.result()
@@ -3918,6 +4053,7 @@ def run_l2_probes(
 
     results.append(hc_res)
     results.append(app_res)
+    results.append(shell_hygiene_res)
 
     # Record/auto-resolve incidents for hc, herdr-app, and coding CLIs
     if record_incidents and ledger is not None:
@@ -4686,6 +4822,8 @@ def format_doctor_report(checks: Sequence[CheckResult]) -> str:
     for chk in checks:
         tag = {"PASS": "OK", "WARN": "WARN", "FAIL": "ERR", "SKIP": "SKIP"}.get(chk.status, chk.status)
         lines.append(f"  [{tag:<4}] {chk.id:<26} -> {chk.summary}")
+        if chk.id == "l2.core.shell_hygiene" and chk.status == "WARN" and chk.remediation:
+            lines.append(f"         fix: {chk.remediation}")
         if chk.id == "l2.core.hc" and "live_hf_terminals=" in chk.detail:
             try:
                 live_hf = int(chk.detail.split("live_hf_terminals=", 1)[1].split()[0])

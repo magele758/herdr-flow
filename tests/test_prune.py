@@ -3,10 +3,12 @@
 from __future__ import annotations
 
 from datetime import datetime, timedelta, timezone
+import inspect
 import json
 import os
 from pathlib import Path
 import sqlite3
+import subprocess
 import tempfile
 import time
 import unittest
@@ -16,7 +18,14 @@ from hflow.contracts import AuditVerdict, DeliveryResult, ExecutionSpec
 from hflow.ledger import Ledger
 from hflow.prune import (
     PrunePolicy,
+    _collect,
+    _default_list_all_terminals,
+    _default_rm_terminal,
     _default_tmp_dirs,
+    _normalize_terminal_inventory,
+    _scan_finished_terminals,
+    _scan_orphan_terminals,
+    read_terminal_inventory,
     cleanup_orphaned_tmp,
     cleanup_run_ui_scratch,
     format_prune_report,
@@ -77,6 +86,26 @@ def _set_delivery_updated_at(ledger: Ledger, delivery_id: str, updated_at: str) 
         connection.close()
 
 
+def _term(tid: str, *, name: str = "hf-worker", state: str = "finished", **extra) -> dict:
+    record = {"address": tid, "name": name, "state": state}
+    record.update(extra)
+    return record
+
+
+def _isolated_policy(root: Path, **overrides) -> PrunePolicy:
+    policy = PrunePolicy(
+        runs_dir=root / "runs",
+        tmp_dirs=[root / "no-tmp"],
+        include_tmp=False,
+        include_media=False,
+        include_scratch=False,
+        include_terminals=False,
+    )
+    for key, value in overrides.items():
+        setattr(policy, key, value)
+    return policy
+
+
 def _delivery_snapshot(ledger: Ledger) -> list[tuple[str, str, str, str]]:
     connection = sqlite3.connect(ledger.db_path)
     try:
@@ -94,6 +123,31 @@ class PruneEngineTests(unittest.TestCase):
         directory = tempfile.TemporaryDirectory()
         self.addCleanup(directory.cleanup)
         self.root = Path(directory.name)
+        # Keep discovery, removal, and legacy-batch scans off the host.
+        self._hc_live_patch = patch("hflow.prune._default_list_live_terminals", return_value=[])
+        self._hc_list_patch = patch("hflow.prune._default_list_all_terminals", return_value=[])
+        self._hc_rm_patch = patch("hflow.prune._default_rm_terminal", return_value=False)
+        self._home_patch = patch(
+            "hflow.prune.hflow_home", return_value=self.root / "isolated-hflow-home",
+        )
+        self._legacy_home_patch = patch(
+            "hflow.prune._default_hflow_home", return_value=self.root / "isolated-hflow-home",
+        )
+        self._hc_live_patch.start()
+        self._hc_list_patch.start()
+        self._hc_rm_patch.start()
+        self._home_patch.start()
+        self._legacy_home_patch.start()
+        self.addCleanup(self._stop_hc_patches)
+        self.addCleanup(self._home_patch.stop)
+        self.addCleanup(self._legacy_home_patch.stop)
+
+    def _stop_hc_patches(self) -> None:
+        for item in (self._hc_live_patch, self._hc_list_patch, self._hc_rm_patch):
+            try:
+                item.stop()
+            except RuntimeError:
+                pass
 
     def test_policy_and_report_contracts_round_trip(self) -> None:
         policy = PrunePolicy(runs_dir=self.root / "runs", tmp_dirs=[self.root / "tmp"])
@@ -1170,6 +1224,959 @@ class PruneEngineTests(unittest.TestCase):
         self.assertEqual(ledger.get_delivery("dlv-disk")["verdict"], {"verdict_id": "vrd-disk"})
         self.assertEqual(ledger.get_delivery("dlv-disk-fresh")["status"], "judging")
         self.assertEqual(len(_delivery_snapshot(ledger)), 2)
+
+    def test_finished_terminal_policy_and_hc_helpers(self) -> None:
+        policy = PrunePolicy()
+        self.assertTrue(policy.include_finished_terminals)
+        self.assertFalse(policy.include_all_finished_terminals)
+        data = policy.to_dict()
+        self.assertTrue(data["include_finished_terminals"])
+        self.assertFalse(data["include_all_finished_terminals"])
+        for fn in (plan_prune, run_prune, _collect):
+            params = inspect.signature(fn).parameters
+            self.assertIn("list_all_terminals_fn", params)
+            self.assertIn("rm_terminal_fn", params)
+            self.assertIsNone(params["list_all_terminals_fn"].default)
+            self.assertIsNone(params["rm_terminal_fn"].default)
+
+        self._stop_hc_patches()
+        try:
+            state = self.root / "xdg" / "herdr-core" / "default"
+            state.mkdir(parents=True)
+            inventory = {
+                "terminals": {
+                    "1": {"address": "t-1", "state": "finished", "name": "hf-1"},
+                }
+            }
+            (state / "terminals.json").write_text(json.dumps(inventory), encoding="utf-8")
+            with patch.dict(os.environ, {"HC_TERMINAL_ID": "t-self", "XDG_STATE_HOME": str(self.root / "xdg"), "HC_SESSION": "default"}):
+                with patch("hflow.prune.subprocess.run") as run:
+                    listed = _default_list_all_terminals()
+                    run.assert_not_called()
+                self.assertEqual(listed, [{"address": "t-1", "state": "finished", "name": "hf-1", "id": "t-1"}])
+                self.assertFalse((state / "start.lock").exists())
+
+                missing = self.root / "empty-state"
+                with patch.dict(os.environ, {"XDG_STATE_HOME": str(missing), "HC_SESSION": "default"}):
+                    self.assertEqual(_default_list_all_terminals(), [])
+
+                (state / "terminals.json").write_text("{", encoding="utf-8")
+                with self.assertRaises(ValueError):
+                    _default_list_all_terminals()
+                link = state / "linked.json"
+                link.symlink_to(state / "terminals.json")
+                (state / "terminals.json").unlink()
+                (state / "terminals.json").symlink_to(link)
+                with self.assertRaises(OSError):
+                    _default_list_all_terminals()
+
+                calls: list[tuple[list, dict]] = []
+
+                def fake_run(args, **kwargs):
+                    calls.append((list(args), kwargs))
+                    return subprocess.CompletedProcess(args, 0, stdout="", stderr="")
+
+                with patch("hflow.prune.subprocess.run", side_effect=fake_run):
+                    self.assertTrue(_default_rm_terminal("t-1"))
+                self.assertEqual(calls[0][0][1:], ["rm", "t-1"])
+                self.assertEqual(calls[0][1]["timeout"], 5)
+                self.assertIs(calls[0][1]["stdin"], subprocess.DEVNULL)
+                with patch("hflow.prune.subprocess.run", side_effect=OSError("missing")):
+                    self.assertFalse(_default_rm_terminal("t-1"))
+                with patch("hflow.prune.subprocess.run", side_effect=subprocess.TimeoutExpired("hc", 5)):
+                    self.assertFalse(_default_rm_terminal("t-1"))
+                with patch("hflow.prune.subprocess.run", return_value=subprocess.CompletedProcess(
+                    [], 2, stdout="", stderr="Error: terminal not found",
+                )):
+                    self.assertTrue(_default_rm_terminal("t-missing"))
+                with patch("hflow.prune.subprocess.run", return_value=subprocess.CompletedProcess(
+                    [], 2, stdout="no such terminal", stderr="",
+                )):
+                    self.assertTrue(_default_rm_terminal("t-gone"))
+                with patch("hflow.prune.subprocess.run", return_value=subprocess.CompletedProcess(
+                    [], 2, stdout="", stderr="IPC socket not found",
+                )):
+                    self.assertFalse(_default_rm_terminal("t-socket"))
+                with patch("hflow.prune.subprocess.run", return_value=subprocess.CompletedProcess(
+                    [], 2, stdout="", stderr="hc daemon socket unreachable",
+                )):
+                    self.assertFalse(_default_rm_terminal("t-daemon"))
+                with patch("hflow.prune.subprocess.run", return_value=subprocess.CompletedProcess(
+                    [], 2, stdout="", stderr="permission denied",
+                )):
+                    self.assertFalse(_default_rm_terminal("t-denied"))
+                with patch("hflow.prune.subprocess.run") as run:
+                    self.assertFalse(_default_rm_terminal(""))
+                    self.assertFalse(_default_rm_terminal("t-self"))
+                    run.assert_not_called()
+        finally:
+            self._hc_live_patch.start()
+            self._hc_list_patch.start()
+            self._hc_rm_patch.start()
+
+    def test_scan_finished_terminals_selects_only_safe_targets(self) -> None:
+        now = 1_800_000_000.0
+
+        class LedgerView:
+            def list_runs(self, limit=None):
+                return [
+                    {"run_id": "run-live", "status": "running"},
+                    {"run_id": "run-old", "status": "completed"},
+                ]
+
+            def list_attempts(self, run_id):
+                if run_id == "run-live":
+                    return [
+                        {"host": "local", "terminal_id": "t-ledger-live"},
+                        {"terminal_id": "t-blank-host"},
+                        {"host": "remote", "terminal_id": "t-remote"},
+                        "skip-me",
+                    ]
+                if run_id == "run-old":
+                    return [
+                        {"host": "local", "terminal_id": "t-ledger-old"},
+                        {"host": "remote", "terminal_id": "t-remote-old"},
+                    ]
+                raise RuntimeError(f"attempts failed: {run_id}")
+
+        class NoLimit:
+            def list_runs(self):
+                return []
+
+            def list_attempts(self, run_id):
+                return []
+
+        terminals = [
+            _term("t-age", finished_ms=int((now - 12.5) * 1000)),
+            _term("t-age", name="hf-age-dup"),
+            {"id": "t-str", "name": "hf-str", "state": "Finished", "finished_ms": str(int((now - 2) * 1000))},
+            _term("t-bad", finished_ms="nope"),
+            _term("t-future", finished_ms=(now + 30) * 1000),
+            _term("t-bool", finished_ms=True),
+            _term("t-zero", finished_ms=0),
+            _term("t-live", state="live"),
+            _term("t-exited", state="exited"),
+            _term("t-both", state="live"),
+            _term("t-both", name="hf-both"),
+            {"address": "t-dup", "id": "alias-dup", "name": "hf-dup", "state": "finished"},
+            {"id": "alias-dup", "name": "hf-dup-2", "state": "finished"},
+            _term("t-active", command="env HFLOW_RUN_ID=run-live codex"),
+            _term("t-argv", argv=["sh", "-c", "HFLOW_RUN_ID=run-live", "true"]),
+            _term("t-ledger-live"),
+            _term("t-blank-host"),
+            _term("t-ledger-old", command="HFLOW_RUN_ID=run-cmd echo"),
+            _term("t-remote"),
+            _term("t-remote-old"),
+            {"address": "vps/t-ledger-live", "name": "hf-qualified-live", "state": "finished"},
+            {"address": "vps/t-unknown", "name": "hf-qualified-unknown", "state": "finished"},
+            {"address": "vps/t-remote-old", "name": "hf-qualified-old", "state": "finished"},
+            _term("t-caller", name="hf-caller"),
+            {"address": "t-caller", "id": "t-caller-alias", "name": "hf-alias", "state": "finished"},
+            _term("t-caller-alias", name="hf-alias-2"),
+            _term("t-shell", name="zsh", command="zsh"),
+            _term("t-notes", name="notes", command="HFLOW_RUN_ID=run-old vim"),
+            _term("t-active-shell", name="zsh", command="HFLOW_RUN_ID=run-live zsh"),
+            "not-a-dict",
+        ]
+        with patch.dict(os.environ, {"HC_TERMINAL_ID": "t-caller"}):
+            items, errors = _scan_finished_terminals(
+                LedgerView(),
+                {"run-live"},
+                list_all_terminals_fn=lambda: terminals,
+                now=now,
+            )
+        self.assertEqual(errors, [])
+        by_id = {item.path: item for item in items}
+        self.assertEqual(
+            sorted(by_id),
+            [
+                "t-age", "t-bad", "t-bool", "t-both", "t-dup", "t-future",
+                "t-ledger-old", "t-remote-old", "t-str", "t-zero", "vps/t-remote-old",
+            ],
+        )
+        self.assertEqual(len(items), len(by_id))
+        self.assertAlmostEqual(by_id["t-age"].age_secs, 12.5, places=3)
+        self.assertAlmostEqual(by_id["t-str"].age_secs, 2.0, places=3)
+        self.assertEqual(by_id["t-bad"].age_secs, 0.0)
+        self.assertEqual(by_id["t-future"].age_secs, 0.0)
+        self.assertEqual(by_id["t-bool"].age_secs, 0.0)
+        self.assertAlmostEqual(by_id["t-zero"].age_secs, now, places=3)
+        self.assertEqual(by_id["t-ledger-old"].run_id, "run-cmd")
+        self.assertEqual(by_id["t-ledger-old"].reason, "finished_hf_terminal")
+        self.assertNotIn("t-remote", by_id)
+        self.assertNotIn("vps/t-ledger-live", by_id)
+        self.assertNotIn("vps/t-unknown", by_id)
+        self.assertEqual(by_id["t-remote-old"].run_id, "run-old")
+        self.assertEqual(by_id["vps/t-remote-old"].run_id, "run-old")
+        self.assertEqual(by_id["t-age"].kind, "finished_terminal")
+        self.assertEqual(by_id["t-age"].size_bytes, 0)
+        self.assertNotIn("t-shell", by_id)
+        self.assertNotIn("t-notes", by_id)
+        self.assertNotIn("t-caller-alias", by_id)
+
+        with patch.dict(os.environ, {"HC_TERMINAL_ID": "t-caller"}):
+            all_items, all_errors = _scan_finished_terminals(
+                LedgerView(),
+                {"run-live"},
+                include_all=True,
+                list_all_terminals_fn=lambda: terminals,
+                now=now,
+            )
+        self.assertEqual(all_errors, [])
+        all_by_id = {item.path: item for item in all_items}
+        self.assertEqual(all_by_id["t-shell"].reason, "finished_terminal")
+        self.assertEqual(all_by_id["t-shell"].run_id, "")
+        self.assertEqual(all_by_id["t-notes"].reason, "finished_terminal")
+        self.assertEqual(all_by_id["t-notes"].run_id, "run-old")
+        self.assertNotIn("t-active-shell", all_by_id)
+        self.assertNotIn("t-active", all_by_id)
+        self.assertNotIn("vps/t-ledger-live", all_by_id)
+        self.assertNotIn("vps/t-unknown", all_by_id)
+        self.assertNotIn("t-remote", all_by_id)
+        self.assertEqual(all_by_id["t-age"].reason, "finished_hf_terminal")
+
+        called: list[int] = []
+
+        class Boom:
+            def list_runs(self, limit=None):
+                raise RuntimeError("db down")
+
+        blocked, blocked_errors = _scan_finished_terminals(
+            Boom(),
+            set(),
+            list_all_terminals_fn=lambda: called.append(1) or terminals,
+        )
+        self.assertEqual(blocked, [])
+        self.assertEqual(called, [])
+        self.assertTrue(any("list_runs failed" in err for err in blocked_errors))
+
+        def explode():
+            raise RuntimeError("hc down")
+
+        failed, fail_errors = _scan_finished_terminals(None, set(), list_all_terminals_fn=explode)
+        self.assertEqual(failed, [])
+        self.assertTrue(any("list terminals failed" in err for err in fail_errors))
+
+        empty, empty_errors = _scan_finished_terminals(
+            NoLimit(), set(), list_all_terminals_fn=lambda: None, now=now,
+        )
+        self.assertEqual(empty, [])
+        self.assertEqual(empty_errors, [])
+
+    def test_prune_finished_terminals_plans_and_removes_with_hc_rm(self) -> None:
+        home = self.root / "fin-home"
+        runs = home / "runs"
+        ledger = Ledger(home / "ledger.db", runs)
+        spec = ExecutionSpec("task", "project", "/repo", "title", "desc")
+
+        ledger.create_run(spec, run_id="run-live", base_sha="a", resolved_mode="decompose")
+        ledger.update_run_status("run-live", "running")
+        ledger.register_attempt(
+            "run-live", "t1", "att-live", runner="codex", host="local",
+            work_dir="/repo", terminal_id="t-live-fin", status="running",
+        )
+        _write(runs / "run-live" / "coordinator.pid", json.dumps({"pid": os.getpid(), "run_id": "run-live"}).encode())
+
+        ledger.create_run(spec, run_id="run-paused", base_sha="a", resolved_mode="decompose")
+        ledger.update_run_status("run-paused", "paused")
+
+        ledger.create_run(spec, run_id="run-wait", base_sha="a", resolved_mode="decompose")
+        ledger.update_run_status("run-wait", "awaiting_closeout")
+
+        ledger.create_run(spec, run_id="run-done", base_sha="a", resolved_mode="decompose")
+        ledger.update_run_status("run-done", "completed")
+        ledger.register_attempt(
+            "run-done", "t1", "att-done", runner="codex", host="local",
+            work_dir="/repo", terminal_id="t-done-ledger", status="completed",
+        )
+
+        ledger.create_run(spec, run_id="run-crashed", base_sha="a", resolved_mode="decompose")
+        ledger.update_run_status("run-crashed", "running")
+        _write(
+            runs / "run-crashed" / "coordinator.pid",
+            json.dumps({"pid": 999999, "run_id": "run-crashed"}).encode(),
+        )
+
+        age_ms = int((time.time() - 30) * 1000)
+        terminals = [
+            _term("t-live-fin", command="HFLOW_RUN_ID=run-live codex"),
+            _term("t-paused", argv=["HFLOW_RUN_ID=run-paused"]),
+            _term("t-wait", command="HFLOW_RUN_ID=run-wait codex"),
+            _term("t-done", command="HFLOW_RUN_ID=run-done codex", finished_ms=age_ms),
+            _term("t-done-ledger"),
+            _term("t-crashed", command="HFLOW_RUN_ID=run-crashed codex"),
+            _term("t-missing", command="HFLOW_RUN_ID=run-missing codex"),
+            _term("t-anon"),
+            _term("t-dup"),
+            {"id": "t-dup", "name": "hf-dup", "state": "finished"},
+            _term("t-shell", name="zsh", command="zsh"),
+            _term("t-live-state", state="live", command="HFLOW_RUN_ID=run-done codex"),
+            _term("t-caller", command="HFLOW_RUN_ID=run-done codex"),
+        ]
+        removed: list[str] = []
+        closed: list[str] = []
+
+        def rm(tid: str) -> bool:
+            removed.append(tid)
+            return True
+
+        def close(tid: str) -> bool:
+            closed.append(tid)
+            return True
+
+        def refuse_rm(tid: str) -> bool:
+            raise AssertionError(tid)
+
+        policy = _isolated_policy(home)
+        with patch.dict(os.environ, {"HC_TERMINAL_ID": "t-caller", "HFLOW_LEDGER_DB": str(home / "ledger.db")}), \
+                patch("hflow.prune.hflow_home", return_value=home), \
+                patch("hflow.prune._default_list_all_terminals", side_effect=AssertionError("host hc")):
+            planned = plan_prune(
+                policy,
+                ledger=ledger,
+                list_terminals_fn=lambda: terminals,
+                rm_terminal_fn=refuse_rm,
+            )
+        self.assertTrue(planned.ok, planned.errors)
+        self.assertEqual(planned.summary, "prune plan")
+        self.assertTrue(planned.dry_run)
+        self.assertEqual(planned.deleted_count, 0)
+        self.assertEqual(removed, [])
+        selected = [item for item in planned.items if item.kind == "finished_terminal"]
+        self.assertEqual(
+            [item.path for item in selected],
+            ["t-done", "t-done-ledger", "t-crashed", "t-missing", "t-anon", "t-dup"],
+        )
+        done = next(item for item in selected if item.path == "t-done")
+        self.assertEqual(done.reason, "finished_hf_terminal")
+        self.assertEqual(done.run_id, "run-done")
+        self.assertGreaterEqual(done.age_secs, 29)
+        self.assertLess(done.age_secs, 35)
+        self.assertEqual(done.size_bytes, 0)
+        ledger_item = next(item for item in selected if item.path == "t-done-ledger")
+        self.assertEqual(ledger_item.run_id, "run-done")
+        anon = next(item for item in selected if item.path == "t-anon")
+        self.assertEqual(anon.run_id, "")
+        self.assertIn("run-live", planned.skipped_active_runs)
+        self.assertIn("run-paused", planned.skipped_active_runs)
+        self.assertIn("run-wait", planned.skipped_active_runs)
+        self.assertNotIn("run-crashed", planned.skipped_active_runs)
+        self.assertNotIn("run-done", planned.skipped_active_runs)
+        text = format_prune_report(planned)
+        self.assertIn("  finished_terminal  t-done  finished_hf_terminal  (run=run-done)", text)
+        self.assertIn("  finished_terminal  t-anon  finished_hf_terminal", text)
+        self.assertNotIn("t-anon  finished_hf_terminal  (run=", text)
+
+        with patch.dict(os.environ, {"HC_TERMINAL_ID": "t-caller"}), \
+                patch("hflow.prune.hflow_home", return_value=home):
+            preview = run_prune(
+                policy, ledger=ledger, apply=False,
+                list_all_terminals_fn=lambda: terminals,
+                rm_terminal_fn=rm,
+                close_terminal_fn=close,
+            )
+            self.assertEqual(removed, [])
+            self.assertEqual(closed, [])
+            self.assertEqual(preview.deleted_count, 0)
+            self.assertEqual(preview.summary, "prune dry-run")
+            self.assertTrue(preview.dry_run)
+
+            applied = run_prune(
+                policy, ledger=ledger, apply=True,
+                list_all_terminals_fn=lambda: terminals,
+                rm_terminal_fn=rm,
+                close_terminal_fn=close,
+            )
+        self.assertTrue(applied.ok, applied.errors)
+        self.assertEqual(applied.summary, "prune apply")
+        self.assertFalse(applied.dry_run)
+        self.assertEqual(removed, ["t-done", "t-done-ledger", "t-crashed", "t-missing", "t-anon", "t-dup"])
+        self.assertEqual(closed, [])
+        self.assertEqual(applied.deleted_count, 6)
+        self.assertEqual(applied.reclaimed_bytes, 0)
+
+        explicit = plan_prune(
+            policy,
+            ledger=ledger,
+            list_terminals_fn=lambda: [_term("t-from-live")],
+            list_all_terminals_fn=lambda: [_term("t-from-all")],
+        )
+        self.assertEqual(
+            [item.path for item in explicit.items if item.kind == "finished_terminal"],
+            ["t-from-all"],
+        )
+
+    def test_finished_terminal_flags_and_rm_errors(self) -> None:
+        home = self.root / "flag-home"
+        runs = home / "runs"
+        ledger = Ledger(home / "ledger.db", runs)
+        spec = ExecutionSpec("task", "project", "/repo", "title", "desc")
+        ledger.create_run(spec, run_id="run-live", base_sha="a", resolved_mode="solo")
+        ledger.update_run_status("run-live", "running")
+        _write(runs / "run-live" / "coordinator.pid", json.dumps({"pid": os.getpid(), "run_id": "run-live"}).encode())
+        terminals = [
+            _term("t-old", command="HFLOW_RUN_ID=run-old codex"),
+            _term("t-live", command="HFLOW_RUN_ID=run-live codex"),
+            _term("t-shell", name="zsh"),
+            _term("t-caller", name="dev"),
+        ]
+        calls: list[int] = []
+
+        def spy():
+            calls.append(1)
+            return terminals
+
+        off = _isolated_policy(home, include_finished_terminals=False, include_all_finished_terminals=False)
+        with patch.dict(os.environ, {"HC_TERMINAL_ID": "t-caller"}), \
+                patch("hflow.prune.hflow_home", return_value=home):
+            skipped = plan_prune(off, ledger=ledger, list_all_terminals_fn=spy)
+        self.assertEqual(calls, [])
+        self.assertFalse(any(item.kind == "finished_terminal" for item in skipped.items))
+
+        only_all = _isolated_policy(
+            home, include_finished_terminals=False, include_all_finished_terminals=True,
+        )
+        with patch.dict(os.environ, {"HC_TERMINAL_ID": "t-caller"}), \
+                patch("hflow.prune.hflow_home", return_value=home):
+            widened = plan_prune(only_all, ledger=ledger, list_all_terminals_fn=lambda: terminals)
+        widened_items = {item.path: item for item in widened.items if item.kind == "finished_terminal"}
+        self.assertEqual(set(widened_items), {"t-old", "t-shell"})
+        self.assertEqual(widened_items["t-old"].reason, "finished_hf_terminal")
+        self.assertEqual(widened_items["t-old"].run_id, "run-old")
+        self.assertEqual(widened_items["t-shell"].reason, "finished_terminal")
+        self.assertNotIn("t-live", widened_items)
+        self.assertNotIn("t-caller", widened_items)
+
+        calls.clear()
+        removed: list[str] = []
+
+        def rm(tid: str) -> bool:
+            removed.append(tid)
+            if tid == "t-bad":
+                return False
+            if tid == "t-boom":
+                raise RuntimeError("rm exploded")
+            return True
+
+        failing = [
+            _term("t-ok"),
+            _term("t-bad"),
+            _term("t-boom"),
+        ]
+        with patch.dict(os.environ, {"HC_TERMINAL_ID": "t-caller"}), \
+                patch("hflow.prune.hflow_home", return_value=home):
+            applied = run_prune(
+                _isolated_policy(home),
+                ledger=ledger,
+                apply=True,
+                list_all_terminals_fn=lambda: failing,
+                rm_terminal_fn=rm,
+                close_terminal_fn=lambda tid: calls.append(tid) or True,
+            )
+        self.assertEqual(removed, ["t-ok", "t-bad", "t-boom"])
+        self.assertEqual(calls, [])
+        self.assertEqual(applied.deleted_count, 1)
+        self.assertFalse(applied.ok)
+        self.assertIn("remove finished terminal failed: t-bad", applied.errors)
+        self.assertTrue(any("t-boom: rm exploded" in err for err in applied.errors))
+        self.assertEqual(applied.summary, "prune apply")
+
+    def test_failed_inventory_is_not_an_empty_plan(self) -> None:
+        self._stop_hc_patches()
+        try:
+            state = self.root / "xdg-bad" / "herdr-core" / "default"
+            state.mkdir(parents=True)
+            (state / "terminals.json").write_text("{", encoding="utf-8")
+            policy = _isolated_policy(self.root / "inv-home")
+            with patch.dict(os.environ, {
+                "XDG_STATE_HOME": str(self.root / "xdg-bad"),
+                "HC_SESSION": "default",
+            }), patch("hflow.prune.hflow_home", return_value=self.root / "inv-home"), \
+                    patch("hflow.prune.subprocess.run", side_effect=AssertionError("hc must not run")):
+                report = plan_prune(policy)
+            self.assertFalse(report.ok)
+            self.assertTrue(any("list terminals failed" in err for err in report.errors))
+            self.assertFalse(any(item.kind == "finished_terminal" for item in report.items))
+        finally:
+            self._hc_live_patch.start()
+            self._hc_list_patch.start()
+            self._hc_rm_patch.start()
+
+    def test_open_batch_and_ui_lock_and_foreign_ledger_keep_finished_terminals(self) -> None:
+        home = self.root / "guard-home"
+        runs = home / "runs"
+        ledger = Ledger(home / "ledger.db", runs)
+        spec = ExecutionSpec("task", "project", "/repo", "title", "desc")
+        ledger.create_run(spec, run_id="run-done", base_sha="a", resolved_mode="solo")
+        ledger.update_run_status("run-done", "completed")
+        _write(
+            home / "repo-aaaaaaaa" / "batch-open" / "state.json",
+            json.dumps({"closed": False, "workers": [{"name": "w", "tid": "t-batch"}]}).encode(),
+        )
+        _write(
+            home / "repo-aaaaaaaa" / "batch-closed" / "state.json",
+            json.dumps({"closed": True, "workers": [{"name": "w", "tid": "t-closed"}]}).encode(),
+        )
+        scratch = runs / "run-done" / "ui-verify"
+        _write(scratch / ".active.pid", f"{os.getpid()}\n".encode())
+        other = self.root / "other-ledger"
+        foreign = Ledger(other / "ledger.db", other / "runs")
+        foreign.create_run(spec, run_id="run-foreign", base_sha="a", resolved_mode="solo")
+        foreign.update_run_status("run-foreign", "running")
+        foreign_db = str(other / "ledger.db")
+        terminals = [
+            _term("t-batch"),
+            _term("t-closed"),
+            _term("t-locked", command="HFLOW_RUN_ID=run-done codex"),
+            _term("t-foreign", command=f"HFLOW_LEDGER_DB={foreign_db} HFLOW_RUN_ID=run-foreign"),
+            _term("t-free"),
+        ]
+        removed: list[str] = []
+        policy = _isolated_policy(home, include_scratch=False)
+        with patch.dict(os.environ, {"HC_TERMINAL_ID": ""}), \
+                patch("hflow.prune.hflow_home", return_value=home):
+            planned = plan_prune(
+                policy, ledger=ledger, list_all_terminals_fn=lambda: terminals,
+                rm_terminal_fn=lambda tid: removed.append(tid) or True,
+            )
+            self.assertEqual(removed, [])
+            selected = [item.path for item in planned.items if item.kind == "finished_terminal"]
+            self.assertEqual(selected, ["t-closed", "t-free"])
+            self.assertIn("run-done", planned.skipped_active_runs)
+            applied = run_prune(
+                policy, ledger=ledger, apply=True,
+                list_all_terminals_fn=lambda: terminals,
+                rm_terminal_fn=lambda tid: removed.append(tid) or True,
+            )
+        self.assertEqual(removed, ["t-closed", "t-free"])
+        self.assertTrue((scratch / ".active.pid").is_file())
+        self.assertTrue(applied.ok, applied.errors)
+
+        bad = self.root / "bad-ledger"
+        bad.mkdir()
+        blocked, errors = _scan_finished_terminals(
+            None,
+            set(),
+            list_all_terminals_fn=lambda: [
+                _term("t-bad", command=f"HFLOW_LEDGER_DB={bad} HFLOW_RUN_ID=run-x"),
+                _term("t-ok"),
+            ],
+            known_db_paths=set(),
+        )
+        self.assertEqual([item.path for item in blocked], ["t-ok"])
+        self.assertTrue(any("ledger open failed" in err for err in errors))
+
+    def test_active_owner_wins_and_recheck_skips_a_run_that_becomes_active(self) -> None:
+        class Shared:
+            def list_runs(self, limit=None):
+                return [
+                    {"run_id": "run-old", "status": "completed"},
+                    {"run_id": "run-new", "status": "running"},
+                ]
+
+            def list_attempts(self, run_id):
+                return [{"host": "local" if run_id == "run-new" else "remote", "terminal_id": "t-shared"}]
+
+        class SharedReverse(Shared):
+            def list_runs(self, limit=None):
+                return list(reversed(Shared.list_runs(self)))
+
+        for view in (Shared(), SharedReverse()):
+            items, errors = _scan_finished_terminals(
+                view, {"run-new"}, list_all_terminals_fn=lambda: [_term("t-shared")],
+            )
+            self.assertEqual(errors, [])
+            self.assertEqual(items, [])
+
+        home = self.root / "recheck-home"
+        runs = home / "runs"
+        ledger = Ledger(home / "ledger.db", runs)
+        spec = ExecutionSpec("task", "project", "/repo", "title", "desc")
+        ledger.create_run(spec, run_id="run-done", base_sha="a", resolved_mode="solo")
+        ledger.update_run_status("run-done", "completed")
+        removed: list[str] = []
+
+        def lister() -> list[dict]:
+            ledger.update_run_status("run-done", "running")
+            _write(
+                runs / "run-done" / "coordinator.pid",
+                json.dumps({"pid": os.getpid(), "run_id": "run-done"}).encode(),
+            )
+            return [_term("t-done", command="HFLOW_RUN_ID=run-done codex")]
+
+        policy = _isolated_policy(home)
+        with patch("hflow.prune.hflow_home", return_value=home):
+            raced = run_prune(
+                policy, ledger=ledger, apply=True,
+                list_all_terminals_fn=lister,
+                rm_terminal_fn=lambda tid: removed.append(tid) or True,
+            )
+        self.assertEqual(removed, [])
+        self.assertFalse(any(item.path == "t-done" for item in raced.items))
+        self.assertTrue(raced.ok, raced.errors)
+
+        ledger.update_run_status("run-done", "completed")
+        from hflow import prune as prune_mod
+        real_reload = prune_mod._reload_active_runs
+        seen = {"n": 0}
+
+        def reload_then_activate(*args, **kwargs):
+            seen["n"] += 1
+            if seen["n"] == 2:
+                ledger.update_run_status("run-done", "running")
+            return real_reload(*args, **kwargs)
+
+        with patch("hflow.prune.hflow_home", return_value=home), \
+                patch("hflow.prune._reload_active_runs", side_effect=reload_then_activate):
+            late = run_prune(
+                policy, ledger=ledger, apply=True,
+                list_all_terminals_fn=lambda: [_term("t-late", command="HFLOW_RUN_ID=run-done codex")],
+                rm_terminal_fn=lambda tid: removed.append(tid) or True,
+            )
+        self.assertEqual(removed, [])
+        self.assertTrue(any(item.path == "t-late" for item in late.items))
+        self.assertTrue(any("skip active finished terminal: t-late" in err for err in late.errors))
+        self.assertFalse(late.ok)
+
+    def test_sqlite_snapshot_reloads_when_a_run_becomes_active(self) -> None:
+        home = self.root / "snap-home"
+        runs = home / "runs"
+        ledger = Ledger(home / "ledger.db", runs)
+        spec = ExecutionSpec("task", "project", "/repo", "title", "desc")
+        ledger.create_run(spec, run_id="run-done", base_sha="a", resolved_mode="solo")
+        ledger.update_run_status("run-done", "completed")
+        removed: list[str] = []
+
+        def lister() -> list[dict]:
+            ledger.update_run_status("run-done", "running")
+            _write(
+                runs / "run-done" / "coordinator.pid",
+                json.dumps({"pid": os.getpid(), "run_id": "run-done"}).encode(),
+            )
+            return [_term("t-done", command="HFLOW_RUN_ID=run-done codex")]
+
+        with patch("hflow.prune.hflow_home", return_value=home):
+            raced = run_prune(
+                _isolated_policy(home),
+                apply=True,
+                list_all_terminals_fn=lister,
+                rm_terminal_fn=lambda tid: removed.append(tid) or True,
+            )
+        self.assertEqual(removed, [])
+        self.assertFalse(any(item.path == "t-done" for item in raced.items))
+        self.assertTrue(raced.ok, raced.errors)
+
+    def test_active_alias_space_path_socket_and_default_home(self) -> None:
+        class AliasLedger:
+            def list_runs(self, limit=None):
+                return [
+                    {"run_id": "run-old", "status": "completed"},
+                    {"run_id": "run-live", "status": "running"},
+                ]
+
+            def list_attempts(self, run_id):
+                if run_id == "run-old":
+                    return [{"host": "remote", "terminal_id": "vps/t-shared"}]
+                return [{"host": "local", "terminal_id": "t-shared"}]
+
+        masked, errors = _scan_finished_terminals(
+            AliasLedger(),
+            {"run-live"},
+            list_all_terminals_fn=lambda: [{
+                "address": "vps/t-shared",
+                "id": "t-shared",
+                "name": "hf-shared",
+                "state": "finished",
+            }],
+        )
+        self.assertEqual(errors, [])
+        self.assertEqual(masked, [])
+
+        class StaleAttempt:
+            def list_runs(self, limit=None):
+                return [
+                    {"run_id": "run-live", "status": "running"},
+                    {"run_id": "run-old", "status": "completed"},
+                ]
+
+            def list_attempts(self, run_id):
+                if run_id == "run-old":
+                    return [{"terminal_id": "t-live"}]
+                return []
+
+        live, live_errors = _scan_orphan_terminals(
+            StaleAttempt(),
+            {"run-live"},
+            list_terminals_fn=lambda: [{
+                "address": "t-live",
+                "name": "hf-worker",
+                "state": "live",
+                "argv": ["HFLOW_RUN_ID=run-live", "codex"],
+            }],
+        )
+        self.assertEqual(live_errors, [])
+        self.assertEqual(live, [])
+
+        space = self.root / "ledger dir"
+        foreign = Ledger(space / "ledger.db", space / "runs")
+        spec = ExecutionSpec("task", "project", "/repo", "title", "desc")
+        foreign.create_run(spec, run_id="run-foreign", base_sha="a", resolved_mode="solo")
+        foreign.update_run_status("run-foreign", "running")
+        db_path = str(space / "ledger.db")
+        kept, path_errors = _scan_finished_terminals(
+            None,
+            set(),
+            list_all_terminals_fn=lambda: [
+                _term("t-space", argv=[f"HFLOW_LEDGER_DB={db_path}", "HFLOW_RUN_ID=run-foreign"]),
+            ],
+            known_db_paths=set(),
+        )
+        self.assertEqual(path_errors, [])
+        self.assertEqual(kept, [])
+
+        default_home = self.root / "default-home"
+        override = self.root / "override-home"
+        _write(
+            default_home / "repo-aaaaaaaa" / "batch-open" / "state.json",
+            json.dumps({"closed": False, "workers": [{"tid": "t-batch"}]}).encode(),
+        )
+        with patch("hflow.prune.hflow_home", return_value=override), \
+                patch("hflow.prune._default_hflow_home", return_value=default_home):
+            planned = plan_prune(
+                _isolated_policy(self.root / "batch-runs"),
+                list_all_terminals_fn=lambda: [_term("t-batch"), _term("t-free")],
+            )
+        selected = [item.path for item in planned.items if item.kind == "finished_terminal"]
+        self.assertEqual(selected, ["t-free"])
+        self.assertTrue(planned.ok, planned.errors)
+
+        session_a = self.root / "xdg" / "herdr-core" / "default"
+        session_b = self.root / "xdg" / "herdr-core" / "other"
+        session_a.mkdir(parents=True)
+        session_b.mkdir()
+        (session_a / "terminals.json").write_text(
+            json.dumps({"terminals": {"1": {"address": "t-a", "name": "hf-a", "state": "finished"}}}),
+            encoding="utf-8",
+        )
+        (session_b / "terminals.json").write_text(
+            json.dumps({"terminals": {"1": {"address": "t-b", "name": "hf-b", "state": "finished"}}}),
+            encoding="utf-8",
+        )
+        (session_b / "other.sock").write_bytes(b"")
+        with patch.dict(os.environ, {
+            "XDG_STATE_HOME": str(self.root / "xdg"),
+            "HC_SESSION": "default",
+            "HC_SOCKET": str(session_b / "other.sock"),
+        }):
+            listed = read_terminal_inventory()
+        self.assertEqual([row["address"] for row in listed], ["t-b"])
+        self.assertFalse((session_a / "start.lock").exists())
+        self.assertFalse((session_b / "start.lock").exists())
+
+        for payload in ({"version": 1}, {"terminals": {"t": "nope"}}, {"terminals": [1]}, [1]):
+            with self.assertRaises(ValueError):
+                _normalize_terminal_inventory(payload)
+        self.assertEqual(_normalize_terminal_inventory({"terminals": {}}), [])
+        self.assertEqual(_normalize_terminal_inventory([]), [])
+
+    def test_host_scoped_matching_order_independence_new_ledger_and_per_item_recheck(self) -> None:
+        from hflow.prune import _scan_orphan_terminals
+
+        # 1) Host-scoped matching: completed remote attempt must NOT kill unrelated live local worker,
+        #    and completed local attempt must NOT prove ownership for machine-qualified finished terminal.
+        class HostScopedLedger:
+            def list_runs(self, limit=None):
+                return [
+                    {"run_id": "run-remote-done", "status": "completed"},
+                    {"run_id": "run-local-done", "status": "completed"},
+                ]
+
+            def list_attempts(self, run_id):
+                if run_id == "run-remote-done":
+                    return [{"host": "builder", "terminal_id": "t-same"}]
+                return [{"host": "local", "terminal_id": "t-loc"}]
+
+        orphans, o_errs = _scan_orphan_terminals(
+            HostScopedLedger(),
+            set(),
+            list_terminals_fn=lambda: [
+                {"address": "t-same", "name": "hf-unrelated-local", "state": "live", "command": "codex"},
+            ],
+        )
+        self.assertEqual(o_errs, [])
+        self.assertEqual(orphans, [])
+
+        finished_remote, f_errs = _scan_finished_terminals(
+            HostScopedLedger(),
+            set(),
+            list_all_terminals_fn=lambda: [
+                {"address": "builder/t-loc", "id": "t-loc", "name": "hf-remote", "state": "finished"},
+            ],
+        )
+        self.assertEqual(f_errs, [])
+        self.assertEqual(finished_remote, [])
+
+        # 2) Foreign-ledger protection must be independent of inventory row order.
+        foreign_dir = self.root / "order-foreign"
+        foreign_ledger = Ledger(foreign_dir / "ledger.db", foreign_dir / "runs")
+        spec = ExecutionSpec("task", "project", "/repo", "title", "desc")
+        foreign_ledger.create_run(spec, run_id="run-foreign-live", base_sha="a", resolved_mode="solo")
+        foreign_ledger.update_run_status("run-foreign-live", "running")
+        foreign_db = str(foreign_dir / "ledger.db")
+        row_a = _term("t-owned-by-foreign", command="HFLOW_RUN_ID=run-foreign-live codex")
+        row_b = _term("t-mentions-db", command=f"HFLOW_LEDGER_DB={foreign_db} HFLOW_RUN_ID=run-other")
+        for ordered in ([row_a, row_b], [row_b, row_a]):
+            found, errs = _scan_finished_terminals(
+                None, set(), list_all_terminals_fn=lambda rows=ordered: rows, known_db_paths=set(),
+            )
+            self.assertEqual(errs, [])
+            self.assertEqual([item.path for item in found], ["t-mentions-db"])
+
+        # 3) Configured ledger absent at startup but created during discovery must be reloaded on recheck.
+        late_home = self.root / "late-ledger-home"
+        late_runs = late_home / "runs"
+        late_runs.mkdir(parents=True, exist_ok=True)
+        created_flag = {"done": False}
+        removed_late: list[str] = []
+
+        def discover_and_create_ledger() -> list[dict]:
+            if not created_flag["done"]:
+                created_flag["done"] = True
+                new_ledger = Ledger(late_home / "ledger.db", late_runs)
+                new_ledger.create_run(spec, run_id="run-new-active", base_sha="a", resolved_mode="solo")
+                new_ledger.update_run_status("run-new-active", "running")
+                _write(
+                    late_runs / "run-new-active" / "coordinator.pid",
+                    json.dumps({"pid": os.getpid(), "run_id": "run-new-active"}).encode(),
+                )
+            return [_term("t-new-active", command="HFLOW_RUN_ID=run-new-active codex")]
+
+        with patch("hflow.prune.hflow_home", return_value=late_home), \
+                patch.dict(os.environ, {"HC_TERMINAL_ID": "", "HFLOW_LEDGER_DB": ""}):
+            res_new = run_prune(
+                _isolated_policy(late_home),
+                apply=True,
+                list_all_terminals_fn=discover_and_create_ledger,
+                rm_terminal_fn=lambda tid: removed_late.append(tid) or True,
+            )
+        self.assertEqual(removed_late, [])
+        self.assertFalse(any(item.path == "t-new-active" for item in res_new.items))
+        self.assertTrue(res_new.ok, res_new.errors)
+
+        # 4) Per-item apply recheck: if removing item 1 activates item 2's owner, item 2 must be skipped.
+        race_home = self.root / "per-item-home"
+        race_runs = race_home / "runs"
+        race_ledger = Ledger(race_home / "ledger.db", race_runs)
+        race_ledger.create_run(spec, run_id="run-1", base_sha="a", resolved_mode="solo")
+        race_ledger.update_run_status("run-1", "completed")
+        race_ledger.create_run(spec, run_id="run-2", base_sha="a", resolved_mode="solo")
+        race_ledger.update_run_status("run-2", "completed")
+        removed_pair: list[str] = []
+
+        def rm_and_activate_second(tid: str) -> bool:
+            removed_pair.append(tid)
+            if tid == "t-first":
+                race_ledger.update_run_status("run-2", "running")
+                _write(
+                    race_runs / "run-2" / "coordinator.pid",
+                    json.dumps({"pid": os.getpid(), "run_id": "run-2"}).encode(),
+                )
+            return True
+
+        pair_terms = [
+            _term("t-first", command="HFLOW_RUN_ID=run-1 codex"),
+            _term("t-second", command="HFLOW_RUN_ID=run-2 codex"),
+        ]
+        with patch("hflow.prune.hflow_home", return_value=race_home), \
+                patch.dict(os.environ, {"HC_TERMINAL_ID": "", "HFLOW_LEDGER_DB": ""}):
+            res_pair = run_prune(
+                _isolated_policy(race_home),
+                ledger=race_ledger,
+                apply=True,
+                list_all_terminals_fn=lambda: pair_terms,
+                rm_terminal_fn=rm_and_activate_second,
+            )
+        self.assertEqual(removed_pair, ["t-first"])
+        self.assertTrue(any("skip active finished terminal: t-second" in err for err in res_pair.errors))
+        self.assertFalse(res_pair.ok)
+
+        # 5) local/t-loc is qualified and must NOT match unqualified local attempt t-loc;
+        #    alpha/t-q with host="remote" must NOT match beta/t-q.
+        class QualifiedHostLedger:
+            def list_runs(self, limit=None):
+                return [{"run_id": "run-done", "status": "completed"}]
+
+            def list_attempts(self, run_id):
+                return [
+                    {"host": "local", "terminal_id": "t-loc"},
+                    {"host": "remote", "terminal_id": "alpha/t-q"},
+                ]
+
+        qual_items, qual_errs = _scan_finished_terminals(
+            QualifiedHostLedger(),
+            set(),
+            list_all_terminals_fn=lambda: [
+                {"address": "local/t-loc", "id": "t-loc", "name": "hf-qloc", "state": "finished"},
+                {"address": "beta/t-q", "id": "t-q", "name": "hf-beta", "state": "finished"},
+                {"address": "alpha/t-q", "id": "t-q", "name": "hf-alpha", "state": "finished"},
+            ],
+        )
+        self.assertEqual(qual_errs, [])
+        self.assertEqual([item.path for item in qual_items], ["alpha/t-q"])
+
+        # 6) Two foreign ledgers: attempt in ledger A + active status in ledger B must protect in both orders.
+        f1_dir = self.root / "two-foreign-a"
+        f2_dir = self.root / "two-foreign-b"
+        f1 = Ledger(f1_dir / "ledger.db", f1_dir / "runs")
+        f2 = Ledger(f2_dir / "ledger.db", f2_dir / "runs")
+        f1.create_run(spec, run_id="run-shared-f", base_sha="a", resolved_mode="solo")
+        f1.update_run_status("run-shared-f", "completed")
+        f1.register_attempt("run-shared-f", "t1", "att-1", runner="codex", host="local", work_dir="/repo", terminal_id="t-two-f", status="completed")
+        f2.create_run(spec, run_id="run-shared-f", base_sha="a", resolved_mode="solo")
+        f2.update_run_status("run-shared-f", "running")
+        r_f1 = _term("t-ref-f1", state="live", command=f"HFLOW_LEDGER_DB={f1_dir / 'ledger.db'}")
+        r_f2 = _term("t-ref-f2", state="live", command=f"HFLOW_LEDGER_DB={f2_dir / 'ledger.db'}")
+        r_target = _term("t-two-f")
+        for rows in ([r_f1, r_f2, r_target], [r_f2, r_f1, r_target], [r_target, r_f1, r_f2]):
+            found_two, errs_two = _scan_finished_terminals(
+                None, set(), list_all_terminals_fn=lambda r=rows: r, known_db_paths=set(),
+            )
+            self.assertEqual(errs_two, [])
+            self.assertEqual(found_two, [])
+
+        # 7) Removing the sole terminal referencing a foreign ledger must NOT forget that foreign ledger
+        #    on the next per-item recheck when the second terminal's owner becomes active in it.
+        rem_home = self.root / "rem-foreign-home"
+        rem_foreign_dir = self.root / "rem-foreign-db"
+        rem_foreign = Ledger(rem_foreign_dir / "ledger.db", rem_foreign_dir / "runs")
+        rem_foreign.create_run(spec, run_id="run-f-a", base_sha="a", resolved_mode="solo")
+        rem_foreign.update_run_status("run-f-a", "completed")
+        rem_foreign.create_run(spec, run_id="run-f-b", base_sha="a", resolved_mode="solo")
+        rem_foreign.update_run_status("run-f-b", "completed")
+        live_inv = [
+            _term("t-f-first", command=f"HFLOW_LEDGER_DB={rem_foreign_dir / 'ledger.db'} HFLOW_RUN_ID=run-f-a"),
+            _term("t-f-second", command="HFLOW_RUN_ID=run-f-b"),
+        ]
+        removed_rem: list[str] = []
+
+        def rm_and_drop_ref(tid: str) -> bool:
+            removed_rem.append(tid)
+            live_inv[:] = [row for row in live_inv if row["address"] != tid]
+            if tid == "t-f-first":
+                rem_foreign.update_run_status("run-f-b", "running")
+            return True
+
+        with patch("hflow.prune.hflow_home", return_value=rem_home), \
+                patch.dict(os.environ, {"HC_TERMINAL_ID": "", "HFLOW_LEDGER_DB": ""}):
+            res_rem = run_prune(
+                _isolated_policy(rem_home),
+                apply=True,
+                list_all_terminals_fn=lambda: list(live_inv),
+                rm_terminal_fn=rm_and_drop_ref,
+            )
+        self.assertEqual(removed_rem, ["t-f-first"])
+        self.assertTrue(any("skip active finished terminal: t-f-second" in err for err in res_rem.errors))
+        self.assertFalse(res_rem.ok)
 
 
 if __name__ == "__main__":

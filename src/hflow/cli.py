@@ -641,6 +641,17 @@ def _prune_subparser(sub) -> None:
     prune_cmd.add_argument("--no-media", action="store_true", help="不回收录像媒体")
     prune_cmd.add_argument("--no-scratch", action="store_true", help="不回收 run 的 ui-verify 草稿")
     prune_cmd.add_argument("--no-terminals", action="store_true", help="不回收已结束或失联 run 的孤儿 worker 终端")
+    finished_scope = prune_cmd.add_mutually_exclusive_group()
+    finished_scope.add_argument(
+        "--no-finished-terminals",
+        action="store_true",
+        help="跳过已结束的 hf-* Herdr 终端清理（不调用 hc rm）",
+    )
+    finished_scope.add_argument(
+        "--all-finished-terminals",
+        action="store_true",
+        help="额外清理非 hf-* 的已结束 Herdr 终端（默认只清理已结束的 hf-*）",
+    )
     _json_option(prune_cmd)
     prune_cmd.set_defaults(func=cmd_prune)
 
@@ -1992,21 +2003,11 @@ def cmd_prune(args: argparse.Namespace) -> int:
         include_scratch=not args.no_scratch,
         include_terminals=not args.no_terminals,
         dry_run=not args.apply,
+        include_finished_terminals=not args.no_finished_terminals,
+        include_all_finished_terminals=bool(args.all_finished_terminals),
     )
     report = prune.run_prune(policy, apply=bool(args.apply))
-    total_mb = report.reclaimed_bytes / (1024 * 1024)
-    mode = "dry-run" if report.dry_run else "apply"
-    lines = [f"PRUNE [{mode}] {len(report.items)} item(s) to reclaim, {total_mb:.2f} MB"]
-    for item in report.items:
-        if item.kind == "orphan_terminal":
-            lines.append(f"  {item.kind:<16} {item.path}  (run={item.run_id})")
-        else:
-            lines.append(f"  {item.kind:<16} {item.size_bytes / (1024 * 1024):8.2f} MB  {item.path}")
-    if report.skipped_active_runs:
-        lines.append("skipped active runs: " + ", ".join(report.skipped_active_runs))
-    if report.errors:
-        lines.extend(f"  error: {err}" for err in report.errors)
-    _output(args, report.to_dict(), "\n".join(lines))
+    _output(args, report.to_dict(), prune.format_prune_report(report))
     return EXIT_OK if report.ok else EXIT_FAILED
 
 

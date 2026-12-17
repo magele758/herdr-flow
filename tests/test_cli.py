@@ -616,6 +616,114 @@ class CliTests(unittest.TestCase):
         run.assert_not_called()
         self.assertTrue((probe / "keep.txt").is_file())
 
+    def test_prune_finished_terminal_flags_and_report(self):
+        items = [
+            cli.prune.PruneItem("orphan_terminal", "t-orphan", 0, 0.0, "", run_id="run-old"),
+            cli.prune.PruneItem(
+                "finished_terminal", "t-done", 0, 0.0, "finished_hf_terminal", run_id="run-done",
+            ),
+            cli.prune.PruneItem("ui_scratch", "ui-scratch", 4096, 0.0, ""),
+        ]
+        stale = [{
+            "delivery_id": "dlv-stale",
+            "run_id": "run-1",
+            "repo_path": "repo",
+            "age_secs": 90,
+            "updated_at": "2026-01-02T03:04:05Z",
+        }]
+        report = cli.prune.PruneReport(
+            True, True, items, 4096, 0, ["run-live"], [], "prune dry-run",
+            stale_deliveries=stale,
+        )
+        needles = (
+            "PRUNE [dry-run]",
+            "finished_terminal",
+            "t-done",
+            "finished_hf_terminal",
+            "(run=run-done)",
+            "orphan_terminal",
+            "(run=run-old)",
+            "stale judging deliveries:",
+            "dlv-stale",
+            "skipped active runs: run-live",
+            "ui_scratch",
+            "MB",
+        )
+        with patch.object(cli.prune, "run_prune", return_value=report) as run:
+            code, out, err = self.call("prune")
+            self.assertEqual(code, EXIT_OK, err)
+            for needle in needles:
+                self.assertIn(needle, out, out)
+            policy = run.call_args.args[0]
+            self.assertEqual(
+                (
+                    policy.include_finished_terminals,
+                    policy.include_all_finished_terminals,
+                    policy.include_terminals,
+                    policy.dry_run,
+                ),
+                (True, False, True, True),
+            )
+            self.assertFalse(run.call_args.kwargs["apply"])
+
+            planned = self.invoke("prune")
+            self.assertTrue(any(
+                item["kind"] == "finished_terminal" and item["path"] == "t-done"
+                for item in planned["items"]
+            ))
+            self.assertTrue(any(
+                row.get("delivery_id") == "dlv-stale" for row in planned["stale_deliveries"]
+            ))
+            policy = run.call_args.args[0]
+            self.assertEqual(
+                (policy.include_finished_terminals, policy.include_all_finished_terminals),
+                (True, False),
+            )
+
+            code, _, err = self.call("prune", "--no-finished-terminals")
+            self.assertEqual(code, EXIT_OK, err)
+            policy = run.call_args.args[0]
+            self.assertEqual(
+                (
+                    policy.include_finished_terminals,
+                    policy.include_all_finished_terminals,
+                    policy.include_terminals,
+                ),
+                (False, False, True),
+            )
+
+            code, _, err = self.call("prune", "--all-finished-terminals")
+            self.assertEqual(code, EXIT_OK, err)
+            policy = run.call_args.args[0]
+            self.assertEqual(
+                (policy.include_finished_terminals, policy.include_all_finished_terminals),
+                (True, True),
+            )
+
+            code, _, err = self.call("prune", "--no-terminals")
+            self.assertEqual(code, EXIT_OK, err)
+            policy = run.call_args.args[0]
+            self.assertEqual(
+                (policy.include_terminals, policy.include_finished_terminals),
+                (False, True),
+            )
+
+            code, _, err = self.call("prune", "--all-finished-terminals", "--apply")
+            self.assertEqual(code, EXIT_OK, err)
+            policy = run.call_args.args[0]
+            self.assertFalse(policy.dry_run)
+            self.assertTrue(policy.include_all_finished_terminals)
+            self.assertTrue(run.call_args.kwargs["apply"])
+
+        with patch.object(cli.prune, "run_prune") as blocked:
+            for args in (
+                ("prune", "--no-finished-terminals", "--all-finished-terminals"),
+                ("prune", "--all-finished-terminals", "--no-finished-terminals"),
+            ):
+                code, _, err = self.call(*args)
+                self.assertEqual(code, EXIT_INVALID_INPUT, err)
+            blocked.assert_not_called()
+
     def test_nodes_and_sync_select_hosts_without_executing_an_external_cli(self):
         local = FleetNode("local", "local", is_local=True, online=True)
         nodes = [FleetNode("a", "a", online=True), FleetNode("b", "b", online=True)]
