@@ -1982,22 +1982,36 @@ class CleanTreeAndVerifyOffloadTests(ResourceTestCase):
         resources = ResourceManager(ledger)
         pool = _FakePool(
             [ComputeNodeStatus(host_alias="builder", online=True, max_slots=2)],
-            self._pass_result(),
+            self._pass_result(host="builder"),
         )
         with patch("hflow.resources._clean_git_tree_sha", return_value="c" * 40), \
                 patch("hflow.resources.subprocess.run",
                       return_value=subprocess.CompletedProcess([], 0, b"ok\n")) as run:
-            resources.run_verification("pytest -q", "/work", subject_sha="s1", run_id="run")
-            cached = resources.run_verification(
+            local_first = resources.run_verification("pytest -q", "/work", subject_sha="s1", run_id="run")
+            # A local pass must NOT satisfy an explicit remote host request.
+            remote_first = resources.run_verification(
                 "pytest -q", "/work", subject_sha="s2", run_id="run",
                 verify_host="builder", compute_pool=pool,
             )
+            # Repeating the same remote host on the same clean tree hits cache without dispatching again.
+            remote_cached = resources.run_verification(
+                "pytest -q", "/work", subject_sha="s3", run_id="run",
+                verify_host="builder", compute_pool=pool,
+            )
+            # Different target host must NOT reuse builder's cached pass.
+            other_host = resources.run_verification(
+                "pytest -q", "/work", subject_sha="s4", run_id="run",
+                verify_host="other", compute_pool=pool,
+            )
         run.assert_called_once()
+        self.assertFalse(local_first.cached)
+        self.assertFalse(remote_first.cached)
+        self.assertTrue(remote_cached.cached)
+        self.assertEqual(remote_cached.subject_sha, "s3")
+        self.assertFalse(other_host.cached)
         self.assertEqual(pool.commands, [])
-        self.assertEqual(pool.shards, [])
-        self.assertTrue(cached.cached)
-        self.assertEqual(cached.subject_sha, "s2")
-        self.assertEqual([item[3].subject_sha for item in ledger.saved_checks], ["s1", "s2"])
+        self.assertEqual(len(pool.shards), 2)
+        self.assertEqual([item[3].subject_sha for item in ledger.saved_checks], ["s1", "s2", "s3", "s4"])
 
     def test_remote_pass_log_shard_and_single_slot_routing(self):
         two = [
@@ -2083,17 +2097,23 @@ class CleanTreeAndVerifyOffloadTests(ResourceTestCase):
             first = resources.run_verification(
                 "pytest -q", "/work", subject_sha="s1", verify_host="builder", compute_pool=pool,
             )
-            second = resources.run_verification(
-                "pytest -q", "/work", subject_sha="s2", verify_host="builder", compute_pool=pool,
+            # Fallback ran locally, so a subsequent local request hits the local cache...
+            local_hit = resources.run_verification(
+                "pytest -q", "/work", subject_sha="s2", verify_host="local", compute_pool=pool,
+            )
+            # ...while an explicit remote request must NOT falsely claim builder passed.
+            remote_retry = resources.run_verification(
+                "pytest -q", "/work", subject_sha="s3", verify_host="builder", compute_pool=pool,
             )
         self.assertEqual(first.host, "local")
         self.assertEqual(first.output_tail, "local-ok\n")
         self.assertTrue(first.passed)
         self.assertFalse(first.cached)
-        self.assertTrue(second.cached)
-        self.assertEqual(second.subject_sha, "s2")
-        self.assertEqual(len(pool.shards), 1)
-        local.assert_called_once()
+        self.assertTrue(local_hit.cached)
+        self.assertEqual(local_hit.subject_sha, "s2")
+        self.assertFalse(remote_retry.cached)
+        self.assertEqual(len(pool.shards), 2)
+        self.assertEqual(local.call_count, 2)
 
         broken = _FakePool([ComputeNodeStatus(host_alias="builder", online=True, max_slots=1)], OSError("ssh down"))
         with patch("hflow.resources._clean_git_tree_sha", return_value="e" * 40), \
@@ -2270,5 +2290,22 @@ class CleanTreeAndVerifyOffloadTests(ResourceTestCase):
         self.assertEqual(result.host, "local")
         self.assertEqual(result.output_tail, "local suite\n")
         self.assertEqual(len(pool.shards), 1)
+
+    def test_explicit_shard_true_passes_force_shard_even_when_config_disabled(self):
+        self._write_pool(enabled=True, shard_verify=False, verify_cache_enabled=False)
+        pool = _FakePool(
+            [ComputeNodeStatus(host_alias="linux-a", online=True, max_slots=2)],
+            self._pass_result(host="linux-a"),
+        )
+        with patch("hflow.resources._clean_git_tree_sha", return_value="f" * 40), \
+                patch("hflow.resources.subprocess.run") as local:
+            result = self.resources.run_verification(
+                "pytest -q", "/work", subject_sha="abc", shard=True, max_shards=2, compute_pool=pool,
+            )
+        local.assert_not_called()
+        self.assertTrue(result.passed)
+        self.assertEqual(len(pool.shards), 1)
+        self.assertTrue(pool.shards[0][2].get("force_shard"))
+        self.assertEqual(pool.shards[0][2].get("max_shards"), 2)
 
 

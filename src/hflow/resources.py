@@ -6,6 +6,7 @@ from collections import deque
 from collections.abc import Callable, Iterable, Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor
 import hashlib
+import inspect
 import os
 from pathlib import Path
 import platform
@@ -893,6 +894,20 @@ def _write_verify_log(log_dir: Path, output: bytes) -> str:
 def _verify_cache_cwd_key(work_dir: str) -> str:
     """Stable cache dimension for the directory the command actually runs in."""
     return hashlib.sha256(str(Path(work_dir).resolve()).encode("utf-8")).hexdigest()
+
+
+def _verify_cache_env_key(
+    fingerprint: str,
+    *,
+    remote_host: str = "",
+    required_capabilities: Sequence[str] = (),
+) -> str:
+    """Scope verify_cache by execution target so local and remote never cross."""
+    target = str(remote_host or "").strip().lower()
+    if not target or target == "local":
+        return hashlib.sha256(fingerprint.encode("utf-8")).hexdigest()
+    caps = ",".join(sorted({str(c).strip().lower() for c in required_capabilities if str(c).strip()}))
+    return hashlib.sha256(f"{fingerprint}\0remote:{target}\0{caps}".encode("utf-8")).hexdigest()
 
 
 def _clean_git_tree_sha(work_dir: str) -> str:
@@ -2099,6 +2114,7 @@ class ResourceManager:
         shard_on: bool,
         allow_fallback_local: bool = True,
         max_shards: int | None = None,
+        force_shard: bool = False,
     ) -> VerifyResult | None:
         """Dispatch to the pool. None means the caller should run the local shell."""
         kwargs = dict(
@@ -2114,6 +2130,15 @@ class ResourceManager:
                 shard_kwargs = dict(kwargs)
                 if max_shards is not None:
                     shard_kwargs["max_shards"] = max_shards
+                if force_shard:
+                    try:
+                        params = inspect.signature(pool.run_sharded_verification).parameters
+                        if "force_shard" in params or any(
+                            p.kind is inspect.Parameter.VAR_KEYWORD for p in params.values()
+                        ):
+                            shard_kwargs["force_shard"] = True
+                    except (TypeError, ValueError):
+                        pass
                 run = pool.run_sharded_verification(command, work_dir, **shard_kwargs)
             else:
                 run = pool.run_command(command, work_dir, **kwargs)
@@ -2211,10 +2236,18 @@ class ResourceManager:
             offload = False
         cmd_hash = ""
         env_key = ""
+        local_env_key = ""
         cwd_key = ""
+        preferred = "auto" if resolved_host.lower() in ("", "auto") else resolved_host
         if cache_capable:
             cmd_hash = hashlib.sha256(command.strip().encode("utf-8")).hexdigest()
-            env_key = hashlib.sha256(fingerprint.encode("utf-8")).hexdigest()
+            local_env_key = _verify_cache_env_key(fingerprint)
+            if offload:
+                env_key = _verify_cache_env_key(
+                    fingerprint, remote_host=preferred, required_capabilities=required_capabilities,
+                )
+            else:
+                env_key = local_env_key
             cwd_key = _verify_cache_cwd_key(work_dir)
             if tree_sha and callable(ledger_get):
                 cached = ledger_get(
@@ -2229,8 +2262,8 @@ class ResourceManager:
 
         if offload:
             pool = compute_pool if compute_pool is not None else self._shared_compute_pool()
-            preferred = "auto" if resolved_host.lower() in ("", "auto") else resolved_host
             shard_on = bool(cfg.get("shard_verify", True)) if shard is None else bool(shard)
+            force_shard = shard is True
             remote = self._offload_verification(
                 pool, command, work_dir,
                 subject_sha=subject_sha, check_id=check_id, timeout_secs=timeout_secs,
@@ -2238,6 +2271,7 @@ class ResourceManager:
                 required_capabilities=required_capabilities, shard_on=shard_on,
                 allow_fallback_local=bool(cfg.get("fallback_local", True)),
                 max_shards=max_shards,
+                force_shard=force_shard,
             )
             if remote is not None:
                 result = remote
@@ -2249,8 +2283,9 @@ class ResourceManager:
             result = self._execute_local_verification(
                 result, command, work_dir, timeout_secs, log_dir,
             )
+        store_env_key = local_env_key if (result.host or "local") == "local" else env_key
         self._remember_verify_cache(
-            result, tree_sha=tree_sha, cmd_hash=cmd_hash, env_key=env_key, cwd_key=cwd_key,
+            result, tree_sha=tree_sha, cmd_hash=cmd_hash, env_key=store_env_key, cwd_key=cwd_key,
             cfg=cfg, work_dir=work_dir, use_cache=use_cache,
         )
         if run_id:

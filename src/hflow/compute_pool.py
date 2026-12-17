@@ -10,6 +10,10 @@ from __future__ import annotations
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import asdict, dataclass
 from fnmatch import fnmatchcase
+try:
+    import fcntl
+except ImportError:  # pragma: no cover - non-POSIX fallback
+    fcntl = None  # type: ignore[assignment]
 import hashlib
 import io
 import json
@@ -37,6 +41,7 @@ from .contracts import (
     UiVerifyPolicy,
     VerifyResult,
     compute_pool_config,
+    hflow_home,
 )
 
 RunCmd = Callable[..., Any]
@@ -400,14 +405,122 @@ def _independent_check(words: Sequence[str]) -> bool:
     )
 
 
-def _discover_checks(work_dir: str, command: str) -> list[_ShardCheck]:
+def _discover_check_from_tree(root: Path, test: _TestCommand, present: set[str]) -> _ShardCheck | None:
+    """Discover shardable test targets directly from committed Git paths (``present``)."""
+    if test.kind == "unittest" and test.scope is None:
+        return None
+    unsafe_options = {
+        "pytest": {"-k", "-m", "-c", "-o", "--rootdir", "--pyargs"},
+        "jest": {"-t", "-c", "--testNamePattern", "--config", "--selectProjects"},
+        "vitest": {"-t", "-c", "--testNamePattern", "--config", "--root", "--dir", "--project"},
+        "playwright": {"-g", "-c", "--grep", "--grep-invert", "--project", "--config"},
+    }
+    if any(option.partition("=")[0] in unsafe_options.get(test.kind, ()) for option in test.options):
+        return None
+    norm_present = {p.lstrip("./") for p in present if p and not p.startswith("/")}
+    dirs: set[str] = {""}
+    for rel in norm_present:
+        parts = Path(rel).parts[:-1]
+        for idx in range(1, len(parts) + 1):
+            dirs.add("/".join(parts[:idx]))
+
+    def _rel_posix(raw_path: str) -> str | None:
+        candidate = _workspace_path(root, raw_path)
+        if candidate is None:
+            return None
+        try:
+            rel = candidate.relative_to(root).as_posix()
+        except ValueError:
+            return None
+        return "" if rel == "." else rel.strip("/")
+
+    scope = test.scope or {}
+    start_name = scope.get("--start-directory", ".")
+    start_rel = _rel_posix(start_name)
+    default_top_rel = start_rel
+    if (test.kind == "unittest" and (start_rel is None or start_rel not in dirs)
+            and re.fullmatch(r"[A-Za-z_]\w*(?:\.[A-Za-z_]\w*)+", start_name)):
+        start_rel = _rel_posix(start_name.replace(".", "/"))
+        default_top_rel = ""
+    if start_rel is None or start_rel not in dirs:
+        return None
+    top_rel = _rel_posix(scope["--top-level-directory"]) if "--top-level-directory" in scope else default_top_rel
+    if top_rel is None:
+        return None
+    if top_rel and start_rel != top_rel and not start_rel.startswith(top_rel + "/"):
+        return None
+    if test.kind == "unittest" and top_rel != start_rel:
+        init_file = f"{start_rel}/__init__.py" if start_rel else "__init__.py"
+        if init_file not in norm_present:
+            return None
+
+    def _under_dir(rel_file: str, base_dir: str) -> bool:
+        if not base_dir:
+            return True
+        return rel_file.startswith(base_dir + "/")
+
+    def _pkg_valid(rel_file: str, base_dir: str) -> bool:
+        if test.kind != "unittest":
+            return True
+        sub = rel_file[len(base_dir) + 1:] if base_dir else rel_file
+        parent_parts = Path(sub).parts[:-1]
+        prefix = base_dir
+        for part in parent_parts:
+            if part in _SKIP_DIRS or part.startswith("."):
+                return False
+            prefix = f"{prefix}/{part}" if prefix else part
+            if f"{prefix}/__init__.py" not in norm_present:
+                return False
+        return True
+
+    def _skip_dir_in_path(rel_file: str, base_dir: str) -> bool:
+        sub = rel_file[len(base_dir) + 1:] if base_dir else rel_file
+        return any(part in _SKIP_DIRS or part.startswith(".") for part in Path(sub).parts[:-1])
+
+    pattern = scope.get("--pattern", "test*.py")
+    candidates: set[str] = set()
+    selectors = list(test.selectors) if test.selectors else [start_rel or "."]
+    for selector in selectors:
+        sel_rel = _rel_posix(selector)
+        if sel_rel is None:
+            return None
+        if sel_rel in norm_present:
+            suffix = Path(sel_rel).suffix
+            if ((test.kind == "pytest" and suffix == ".py")
+                    or (test.kind not in {"pytest", "unittest"} and re.fullmatch(r"\.[cm]?[jt]sx?", suffix))):
+                candidates.add(sel_rel)
+            else:
+                return None
+        elif sel_rel in dirs:
+            for rel_file in norm_present:
+                if not _under_dir(rel_file, sel_rel):
+                    continue
+                if _skip_dir_in_path(rel_file, sel_rel) or not _pkg_valid(rel_file, sel_rel):
+                    continue
+                if _test_file(Path(rel_file), test.kind, pattern):
+                    candidates.add(rel_file)
+        else:
+            return None
+    targets = tuple(sorted(candidates))
+    if test.kind == "vitest":
+        filters = [target.casefold() for target in targets]
+        if any(a in b for i, a in enumerate(filters) for j, b in enumerate(filters) if i != j):
+            return None
+    python_path = top_rel if test.kind == "unittest" and top_rel else ""
+    return _ShardCheck(test, targets, python_path) if targets else None
+
+
+def _discover_checks(work_dir: str, command: str, *, present: set[str] | None = None) -> list[_ShardCheck]:
     root = Path(work_dir).resolve()
     words_list = _simple_commands(command)
     checks: list[_ShardCheck] = []
     try:
         for words in words_list:
             test = _test_command(words)
-            check = _discover_check(root, test) if test else None
+            if test:
+                check = _discover_check_from_tree(root, test, present) if present is not None else _discover_check(root, test)
+            else:
+                check = None
             if check:
                 checks.append(check)
             elif len(words_list) > 1 and (test or _independent_check(words)):
@@ -473,10 +586,23 @@ def remote_checkout_ignores_dirty_edits(work_dir: str, subject_sha: str) -> bool
 def committed_paths(work_dir: str, subject_sha: str) -> set[str] | None:
     """Paths in the commit that a remote checkout will contain, or None if Git cannot answer."""
     revision = (subject_sha or "HEAD").strip() or "HEAD"
-    text = _git_text(work_dir, "ls-tree", "-r", "--name-only", "--end-of-options", revision)
+    text = _git_text(work_dir, "ls-tree", "-r", "-z", "--name-only", "--end-of-options", revision)
     if text is None:
         return None
-    return {line.strip() for line in text.splitlines() if line.strip()}
+    prefix = (_git_text(work_dir, "rev-parse", "--show-prefix") or "").strip().strip("/")
+    paths: set[str] = set()
+    for raw in text.split("\0"):
+        if not raw:
+            continue
+        if prefix:
+            if not raw.startswith(prefix + "/"):
+                continue
+            rel = raw[len(prefix) + 1:]
+        else:
+            rel = raw
+        if rel:
+            paths.add(rel)
+    return paths
 
 
 def _checks_present_at(checks: list[_ShardCheck], present: set[str] | None) -> list[_ShardCheck]:
@@ -488,8 +614,10 @@ def _checks_present_at(checks: list[_ShardCheck], present: set[str] | None) -> l
             limited.append(check)
             continue
         targets = tuple(target for target in check.targets if target in present)
-        if targets:
-            limited.append(_ShardCheck(check.test, targets, check.python_path))
+        if not targets:
+            # Never silently drop a check from a command chain.
+            return []
+        limited.append(_ShardCheck(check.test, targets, check.python_path))
     return limited
 
 
@@ -503,7 +631,7 @@ def build_sharded_commands(
     """Split a shardable test command into balanced (shard_id, command) pairs."""
     if shard_count < 1:
         return []
-    checks = _checks_present_at(_discover_checks(work_dir, command), present)
+    checks = _checks_present_at(_discover_checks(work_dir, command, present=present), present)
     if not checks:
         return []
     count = min(shard_count, sum(len(check.targets) for check in checks))
@@ -757,6 +885,7 @@ class ComputePool:
         self._slots_cv = threading.Condition(self._lock)
         self._probe_lock = threading.Lock()
         self._active: dict[str, set[int]] = {}
+        self._slot_locks: dict[tuple[str, int], Any] = {}
         self._circuit: dict[str, tuple[float, str]] = {}
         self._warm: set[tuple[str, str, int]] = set()
 
@@ -912,6 +1041,73 @@ class ComputePool:
             caps.add("wsl")
         return caps
 
+    @staticmethod
+    def _slot_lock_path(host_alias: str, slot: int) -> Path:
+        safe_host = re.sub(r"[^A-Za-z0-9._-]+", "-", (host_alias or "remote").strip()).strip("-.") or "remote"
+        return hflow_home() / "compute-slots" / f"{safe_host}__slot-{slot}.lock"
+
+    def _try_acquire_slot_lock(self, host_alias: str, slot: int) -> Any:
+        """Acquire a non-blocking cross-process/cross-instance lock for (host, slot).
+
+        Returns an open file handle when locked, ``True`` when OS flock is unavailable,
+        or ``None`` when another process or ComputePool instance currently holds the slot.
+        """
+        if fcntl is None:
+            return True
+        path = self._slot_lock_path(host_alias, slot)
+        try:
+            path.parent.mkdir(parents=True, exist_ok=True)
+            handle = path.open("a+", encoding="utf-8")
+        except OSError:
+            return True
+        try:
+            fcntl.flock(handle.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+            return handle
+        except BlockingIOError:
+            try:
+                handle.close()
+            except OSError:
+                pass
+            return None
+        except OSError:
+            try:
+                handle.close()
+            except OSError:
+                pass
+            return True
+
+    @staticmethod
+    def _release_slot_lock(handle: Any) -> None:
+        if handle is None or isinstance(handle, bool):
+            return
+        try:
+            if fcntl is not None:
+                fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
+        except OSError:
+            pass
+        try:
+            handle.close()
+        except OSError:
+            pass
+
+    def _slot_contention_locked(
+        self, preferred: str, required: Sequence[str], excluded: Sequence[str],
+    ) -> bool:
+        """Caller holds ``self._lock``. True when any eligible node is only full."""
+        if preferred.lower() == "local":
+            return False
+        required_caps = {cap.lower() for cap in required}
+        now = time.time()
+        for node in self._statuses_locked():
+            if self._issues(node, now) != ["slots_full"]:
+                continue
+            if self._matches(excluded, node.host_alias):
+                continue
+            if not required_caps.issubset(self._node_caps(node)):
+                continue
+            return True
+        return False
+
     def _slot_contention(
         self, preferred: str, required: Sequence[str], excluded: Sequence[str],
     ) -> bool:
@@ -919,20 +1115,40 @@ class ComputePool:
         if preferred.lower() == "local":
             return False
         self.list_nodes()
-        required_caps = {cap.lower() for cap in required}
-        now = time.time()
         with self._lock:
-            for node in self._statuses_locked():
-                if self._issues(node, now) != ["slots_full"]:
+            return self._slot_contention_locked(preferred, required, excluded)
+
+    def _reserve_locked(
+        self, preferred: str, capabilities: Sequence[str], excluded: Sequence[str], slug: str,
+        *, prefer_gui: bool = False,
+    ) -> tuple[tuple[ComputeNodeStatus, int] | None, bool]:
+        """Atomically try to reserve a free slot across threads & processes.
+
+        Returns ``(lease, contended)`` where ``contended`` is True when at least one
+        eligible healthy node exists whose slots are currently occupied (in-process or
+        by another ComputePool instance / process).
+        """
+        ranked = self._ranked_locked(preferred, capabilities, excluded, slug, prefer_gui=prefer_gui)
+        contended = False
+        for node in ranked:
+            slots = self._active.setdefault(node.host_alias, set())
+            ordered_slots = sorted(
+                (idx for idx in range(node.max_slots) if idx not in slots),
+                key=lambda idx: ((node.host_alias, slug, idx) not in self._warm, idx),
+            )
+            for slot in ordered_slots:
+                lock_handle = self._try_acquire_slot_lock(node.host_alias, slot)
+                if lock_handle is None:
+                    contended = True
                     continue
-                if self._matches(excluded, node.host_alias):
-                    continue
-                if not required_caps.issubset(self._node_caps(node)):
-                    continue
-                if preferred.lower() not in {"", "auto"} and node.host_alias.lower() != preferred.lower():
-                    continue
-                return True
-        return False
+                slots.add(slot)
+                self._slot_locks[(node.host_alias, slot)] = lock_handle
+                return (node, slot), False
+            if ordered_slots:
+                contended = True
+        if not contended:
+            contended = self._slot_contention_locked(preferred, capabilities, excluded)
+        return None, contended
 
     def _reserve(
         self, preferred: str, capabilities: Sequence[str], excluded: Sequence[str], slug: str,
@@ -942,21 +1158,14 @@ class ComputePool:
             return None
         self.list_nodes()
         with self._lock:
-            ranked = self._ranked_locked(preferred, capabilities, excluded, slug, prefer_gui=prefer_gui)
-            if not ranked:
-                return None
-            node = ranked[0]
-            slots = self._active.setdefault(node.host_alias, set())
-            slot = min(
-                (idx for idx in range(node.max_slots) if idx not in slots),
-                key=lambda idx: ((node.host_alias, slug, idx) not in self._warm, idx),
-            )
-            slots.add(slot)
-            return node, slot
+            lease, _ = self._reserve_locked(preferred, capabilities, excluded, slug, prefer_gui=prefer_gui)
+            return lease
 
     def _release(self, node: ComputeNodeStatus, slot: int) -> None:
         with self._lock:
-            self._active[node.host_alias].remove(slot)
+            self._active.get(node.host_alias, set()).discard(slot)
+            lock_handle = self._slot_locks.pop((node.host_alias, slot), None)
+            self._release_slot_lock(lock_handle)
             self._slots_cv.notify_all()
 
     def _trip(self, node: ComputeNodeStatus, error: str) -> None:
@@ -1191,16 +1400,19 @@ git -C {slot_path} clean -ffdx -e node_modules/ -e .venv/ -e target/ -e .pytest_
         attempted: list[str] = []
         last: ComputeRunResult | None = None
         deadline = started + max(0, timeout)
+        if preferred_host.lower() != "local":
+            self.list_nodes()
         while True:
-            lease = self._reserve(preferred_host, required_capabilities, attempted, slug)
-            if lease is None:
-                if (time.monotonic() >= deadline or not self._slot_contention(
-                    preferred_host, required_capabilities, attempted,
-                )):
-                    break
-                with self._slots_cv:
-                    self._slots_cv.wait(timeout=min(0.05, max(0.0, deadline - time.monotonic())))
-                continue
+            if preferred_host.lower() == "local":
+                break
+            with self._slots_cv:
+                lease, contended = self._reserve_locked(preferred_host, required_capabilities, attempted, slug)
+                if lease is None:
+                    remaining_wait = deadline - time.monotonic()
+                    if not contended or remaining_wait <= 0:
+                        break
+                    self._slots_cv.wait(timeout=min(0.05, remaining_wait))
+                    continue
             node, slot = lease
             attempted.append(node.host_alias)
             try:
@@ -1233,6 +1445,7 @@ git -C {slot_path} clean -ffdx -e node_modules/ -e .venv/ -e target/ -e .pytest_
         preferred_host: str = "auto",
         required_capabilities: Sequence[str] = (),
         max_shards: int = 0,
+        force_shard: bool = False,
         timeout_secs: int | None = None,
         fallback_local: bool | None = None,
         check_id: str = "default",
@@ -1241,7 +1454,7 @@ git -C {slot_path} clean -ffdx -e node_modules/ -e .venv/ -e target/ -e .pytest_
         options = dict(subject_sha=subject_sha, preferred_host=preferred_host,
                        required_capabilities=required_capabilities, timeout_secs=timeout_secs,
                        fallback_local=fallback_local)
-        if max_shards == 1 or not self.config["shard_verify"] or preferred_host.lower() == "local":
+        if max_shards == 1 or (not force_shard and not self.config["shard_verify"]) or preferred_host.lower() == "local":
             return self.run_command(command, work_dir, check_id=check_id, **options)
         if preferred_host.lower() != "local" and remote_checkout_ignores_dirty_edits(work_dir, subject_sha):
             return self.run_command(command, work_dir, check_id=check_id, **options)
@@ -1355,7 +1568,11 @@ exec tar -czf - -- "$@"
         try:
             sync = self.sync_workspace(node, work_dir, subject_sha=subject_sha, slot=slot)
             if not sync["ok"]:
-                capture.update(reason="workspace_sync_failed", output_tail=str(sync.get("error", ""))[-_TAIL_LIMIT:])
+                capture.update(
+                    reason="workspace_sync_failed",
+                    failure_domain="remote_env_error",
+                    output_tail=str(sync.get("error", ""))[-_TAIL_LIMIT:],
+                )
                 self._trip(node, capture["output_tail"])
                 return capture
 

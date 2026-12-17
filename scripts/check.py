@@ -46,6 +46,7 @@ TIERS: dict[str, tuple[str, ...]] = {
         "tests.test_viz_tui.WatchTests",
         "tests.test_viz_web.HtmlTests",
         "tests.test_fleet.PerMachineConcurrencyTests",
+        "tests.test_fleet.ProbeAndCapabilitiesTests",
         "tests.test_compute_pool",
         "tests.test_fleet.SshControlAndWslWrapTests",
         "tests.test_fleet.ProbeNodeWslFallbackTests",

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import hashlib
 import inspect
 import json
 import math
@@ -22,7 +23,7 @@ from . import config_ui, delivery, executor_manifest, graph, model_stack, repo_r
 from . import adapt_hooks, agy_switch, prune, shadow_sandbox
 from .comms import EventComms
 from .contracts import (
-    AuditVerdict, BoardTask, COMPUTE_POOL_MODES, CONTROL_PLANE_COMMANDS, DEFAULT_DELIVERY_JUDGE_TIMEOUT_SECS,
+    AuditVerdict, BoardTask, COMPUTE_POOL_MODES, CONTROL_PLANE_COMMANDS, ComputeRunResult, DEFAULT_DELIVERY_JUDGE_TIMEOUT_SECS,
     DEFAULT_DELIVERY_STALE_JUDGING_SECS, DELIVERY_AUTONOMY_MODES,
     DELIVERY_AUTONOMY_OPTIONS, DELIVERY_SHIP_MODES, DELIVERY_TARGETS, DeliveryPolicy,
     EventEmitter, ExecutionSpec, EXECUTION_PROFILE_OPTIONS, EXECUTION_PROFILES,
@@ -31,7 +32,7 @@ from .contracts import (
     EXIT_CONFLICT, EXIT_FAILED, EXIT_FORBIDDEN, EXIT_INVALID_INPUT, EXIT_OK, EXIT_TIMEOUT,
     FORMATION_MODES, HFLOW_VERSION, MAX_CONCURRENT_JOBS, MAX_QUOTA_FAILOVERS, NextCheckpoint, RISK_TIERS, SHORTCUT_MODES, TaskBoard,
     UI_VERIFY_BLOCK_ON, UI_VERIFY_MODES, UI_VERIFY_REVIEW_MODES, UiVerifyPolicy,
-    VERDICT_DECISIONS, VERDICT_KINDS, WORKER_DATA_PLANE_COMMANDS, WORKER_VIEW_MODES,
+    VERDICT_DECISIONS, VERDICT_KINDS, VerifyResult, WORKER_DATA_PLANE_COMMANDS, WORKER_VIEW_MODES,
     WORKER_VIEW_OPTIONS, WorkerIdentity, RunnerTelemetryStats,
     compute_pool_config, default_ledger_path, delivery_config, execution_profile_config, hflow_home, load_user_config,
     new_id, parse_strict_bool,
@@ -2416,15 +2417,100 @@ def cmd_compute(args: argparse.Namespace) -> int:
         }
         if args.timeout is not None:
             options["timeout_secs"] = args.timeout
-        if limit is None or limit == 1:
+        cfg = compute_pool_config()
+        use_cache = (not bool(args.no_cache)) and bool(cfg.get("verify_cache_enabled", True))
+        cache_ledger: Ledger | None = None
+        tree_sha = ""
+        cmd_hash = ""
+        env_key = ""
+        local_env_key = ""
+        cwd_key = ""
+        cached_result: ComputeRunResult | None = None
+        if use_cache:
+            from .resources import _clean_git_tree_sha, _verify_cache_cwd_key, _verify_cache_env_key
+            import platform as _platform
+
+            tree_sha = _clean_git_tree_sha(repo)
+            if tree_sha:
+                fingerprint = (
+                    f"Python {_platform.python_version()} / "
+                    f"{_platform.system()} {_platform.release()} {_platform.machine()}"
+                )
+                cmd_hash = hashlib.sha256(command.strip().encode("utf-8")).hexdigest()
+                local_env_key = _verify_cache_env_key(fingerprint)
+                env_key = (
+                    local_env_key
+                    if host.lower() == "local"
+                    else _verify_cache_env_key(fingerprint, remote_host=host, required_capabilities=required)
+                )
+                cwd_key = _verify_cache_cwd_key(repo)
+                cache_ledger = Ledger()
+                hit = cache_ledger.get_verify_cache(
+                    tree_sha=tree_sha, cmd_hash=cmd_hash, env_key=env_key, cwd_key=cwd_key,
+                )
+                if hit is not None and getattr(hit, "status", "") == "pass":
+                    cached_result = ComputeRunResult(
+                        ok=True,
+                        status="pass",
+                        exit_code=hit.exit_code if hit.exit_code is not None else 0,
+                        host=hit.host or host,
+                        duration_ms=hit.duration_ms,
+                        output=hit.output_tail,
+                        output_tail=hit.output_tail,
+                        failure_domain="",
+                        env_fingerprint=hit.env_fingerprint,
+                        failed_targets=list(hit.failed_targets or []),
+                        cached=True,
+                    )
+        if cached_result is not None:
+            result = cached_result
+        elif limit is None or limit == 1:
             result = pool.run_command(command, repo, **options)
         else:
-            result = pool.run_sharded_verification(command, repo, max_shards=limit, **options)
+            shard_opts = dict(options)
+            shard_opts["max_shards"] = limit
+            try:
+                import inspect as _inspect
+                params = _inspect.signature(pool.run_sharded_verification).parameters
+                if "force_shard" in params or any(
+                    p.kind is _inspect.Parameter.VAR_KEYWORD for p in params.values()
+                ):
+                    shard_opts["force_shard"] = True
+            except (TypeError, ValueError):
+                pass
+            result = pool.run_sharded_verification(command, repo, **shard_opts)
+        if cached_result is None and use_cache and tree_sha and cache_ledger is not None and result.ok and result.status == "pass":
+            store_env_key = local_env_key if (result.host or "local") == "local" else env_key
+            verified = VerifyResult(
+                check_id="compute-run",
+                command=command,
+                subject_sha=_git_head(repo),
+                status=result.status,
+                exit_code=result.exit_code,
+                duration_ms=result.duration_ms,
+                output_tail=result.output_tail,
+                env_fingerprint=result.env_fingerprint,
+                host=result.host,
+                cached=result.cached,
+                failure_domain=result.failure_domain,
+                failed_targets=list(result.failed_targets),
+            )
+            cache_ledger.put_verify_cache(
+                tree_sha=tree_sha,
+                cmd_hash=cmd_hash,
+                env_key=store_env_key,
+                cwd_key=cwd_key,
+                result=verified,
+                ttl_secs=int(cfg.get("verify_cache_ttl_secs", 86400)),
+                repo_path=repo,
+            )
         payload = result.to_dict()
         payload["cache_bypassed"] = bool(args.no_cache)
         payload["shards"] = "auto" if limit == 0 else limit
         human = f"{result.status} host={result.host or '-'} exit={result.exit_code} {result.duration_ms}ms"
-        if args.no_cache:
+        if result.cached:
+            human += " cache=hit"
+        elif args.no_cache:
             human += " cache=bypassed"
         if not result.ok and result.output_tail:
             human += "\n" + result.output_tail

@@ -590,7 +590,8 @@ class CaptureTests(unittest.TestCase):
 
     def test_remote_capture_skips_dirty_workspace_without_subject_sha(self) -> None:
         pool = _RemoteCapturePool({"ok": True})
-        with patch("hflow.ui_verify._worktree_is_dirty", return_value=True):
+        with patch("hflow.ui_verify._worktree_is_dirty", return_value=True), \
+                patch("hflow.compute_pool.remote_checkout_ignores_dirty_edits", return_value=False):
             result = ui_verify._capture_remote(
                 UiVerifyPolicy(capture_host="win-fleet"), work_dir=str(self.out),
                 output_dir=self.out / "dirty", subject_sha="", preferred_host="win-fleet",
@@ -598,6 +599,32 @@ class CaptureTests(unittest.TestCase):
             )
         self.assertIsNone(result)
         self.assertEqual(pool.calls, [])
+
+    def test_remote_capture_skips_dirty_workspace_even_with_subject_sha(self) -> None:
+        pool = _RemoteCapturePool({"ok": True})
+        with patch("hflow.compute_pool.remote_checkout_ignores_dirty_edits", return_value=True):
+            result = ui_verify._capture_remote(
+                UiVerifyPolicy(capture_host="win-fleet"), work_dir=str(self.out),
+                output_dir=self.out / "dirty-head", subject_sha="deadbeef" * 5, preferred_host="win-fleet",
+                env=None, compute_pool=pool,
+            )
+        self.assertIsNone(result)
+        self.assertEqual(pool.calls, [])
+
+    def test_remote_capture_workspace_sync_failed_falls_back_locally(self) -> None:
+        pool = _RemoteCapturePool({
+            "ok": False, "host": "win-fleet", "reason": "workspace_sync_failed",
+            "failure_domain": "remote_env_error", "output_tail": "ssh closed",
+        })
+        with patch("hflow.compute_pool.remote_checkout_ignores_dirty_edits", return_value=False), \
+                patch("hflow.ui_verify.compute_pool_config", return_value={"enabled": True, "fallback_local": True}):
+            result = ui_verify._capture_remote(
+                UiVerifyPolicy(capture_host="win-fleet"), work_dir=str(self.out),
+                output_dir=self.out / "sync-fail", subject_sha="abc", preferred_host="win-fleet",
+                env=None, compute_pool=pool,
+            )
+        self.assertIsNone(result)
+        self.assertEqual(len(pool.calls), 1)
 
     def test_localhost_is_not_rejected_as_remote(self) -> None:
         policy = UiVerifyPolicy(base_url="http://localhost:9")

@@ -19,6 +19,7 @@ from hflow.compute_pool import (
     ComputePool,
     build_rerun_command,
     build_sharded_commands,
+    committed_paths,
     discover_shardable_targets,
     extract_failed_targets,
 )
@@ -51,6 +52,7 @@ class OfflinePoolTests(unittest.TestCase):
         self.addCleanup(config_env.stop)
         for key in ("HFLOW_COMPUTE_POOL", "HFLOW_VERIFY_HOST", "HFLOW_UI_HOST"):
             os.environ.pop(key, None)
+        os.environ["HFLOW_HOME"] = str(self.root / "hflow-home")
 
     def make_pool(self, nodes, run_cmd=None, **config):
         return ComputePool(
@@ -739,6 +741,150 @@ class WorkspaceTransferTests(OfflinePoolTests):
             pool.select_node(required_capabilities=["darwin", "gui"]).host_alias,
             "mac-box",
         )
+
+    def test_committed_tree_discovery_handles_quoted_paths_and_never_drops_empty_chain(self):
+        # Commit two pytest files including one with spaces/unicode (which git quotes without -z),
+        # and leave an untracked/ignored test file on disk that must not be sharded from disk.
+        (self.work_dir / "tests").mkdir(exist_ok=True)
+        (self.work_dir / "tests" / "test_alpha.py").write_text("def test_a(): pass\n", encoding="utf-8")
+        (self.work_dir / "tests" / "test_space 日本.py").write_text("def test_u(): pass\n", encoding="utf-8")
+        self.git("add", "tests")
+        sha = self.snapshot("add quoted test path")
+        # Create an untracked file in a separate dir that does not exist in HEAD.
+        (self.work_dir / "extra").mkdir(exist_ok=True)
+        (self.work_dir / "extra" / "test_untracked.py").write_text("def test_x(): pass\n", encoding="utf-8")
+
+        present = committed_paths(str(self.work_dir), sha)
+        self.assertIsNotNone(present)
+        self.assertIn("tests/test_alpha.py", present)
+        self.assertIn("tests/test_space 日本.py", present)
+        self.assertNotIn("extra/test_untracked.py", present)
+
+        shards = build_sharded_commands(str(self.work_dir), "pytest -q tests", 2, present=present)
+        self.assertEqual(len(shards), 2)
+        joined = " ".join(cmd for _, cmd in shards)
+        self.assertIn("tests/test_alpha.py", joined)
+        self.assertIn("tests/test_space 日本.py", joined)
+
+        # If a chained command has one check with zero committed files, sharding must never
+        # silently drop that check (nor inject untracked files from disk).
+        chained = build_sharded_commands(
+            str(self.work_dir), "pytest -q tests && pytest -q extra", 2, present=present,
+        )
+        chained_text = " ; ".join(cmd for _, cmd in chained)
+        self.assertNotIn("extra/test_untracked.py", chained_text)
+        if chained:
+            self.assertIn("pytest -q extra", chained_text)
+
+    def test_cross_instance_slot_lock_serializes_same_host_slot(self):
+        sha = self.snapshot("cross instance lock subject")
+        single = node("solo-box", ncpu=4)
+        entered = threading.Event()
+        release = threading.Event()
+        active = {"count": 0, "peak": 0}
+        guard = threading.Lock()
+
+        def run(argv, **kwargs):
+            if argv[0] == "ssh" and "sleep-marker" in argv[-1]:
+                with guard:
+                    active["count"] += 1
+                    active["peak"] = max(active["peak"], active["count"])
+                entered.set()
+                release.wait(timeout=5)
+                with guard:
+                    active["count"] -= 1
+                return completed(stdout="ok\n", stderr="__HFLOW_CMD_DONE__:0\n")
+            return self.run_through_local_shell(argv, **kwargs)
+
+        pool_a = self.make_pool([single], Mock(side_effect=run), max_slots={"solo-box": 1})
+        pool_b = self.make_pool([single], Mock(side_effect=run), max_slots={"solo-box": 1})
+
+        with ThreadPoolExecutor(max_workers=2) as ex:
+            fut_a = ex.submit(
+                pool_a.run_command, "echo sleep-marker", str(self.work_dir),
+                subject_sha=sha, preferred_host="solo-box", timeout_secs=5,
+            )
+            self.assertTrue(entered.wait(timeout=5))
+            fut_b = ex.submit(
+                pool_b.run_command, "echo sleep-marker", str(self.work_dir),
+                subject_sha=sha, preferred_host="solo-box", timeout_secs=5,
+            )
+            time.sleep(0.15)
+            self.assertFalse(fut_b.done(), "second ComputePool instance must wait on cross-process flock")
+            release.set()
+            res_a = fut_a.result(timeout=5)
+            res_b = fut_b.result(timeout=5)
+
+        self.assertTrue(res_a.ok, res_a)
+        self.assertTrue(res_b.ok, res_b)
+        self.assertEqual(active["peak"], 1)
+
+    def test_named_host_contention_waits_for_slot_release(self):
+        sha = self.snapshot("named host contention")
+        busy = node("box-a", ncpu=4)
+        entered = threading.Event()
+        release = threading.Event()
+
+        def run(argv, **kwargs):
+            if argv[0] == "ssh" and "hold-slot" in argv[-1]:
+                entered.set()
+                release.wait(timeout=5)
+                return completed(stdout="first\n", stderr="__HFLOW_CMD_DONE__:0\n")
+            return self.run_through_local_shell(argv, **kwargs)
+
+        pool = self.make_pool([busy], Mock(side_effect=run), max_slots={"box-a": 1})
+        with ThreadPoolExecutor(max_workers=2) as ex:
+            first = ex.submit(
+                pool.run_command, "echo hold-slot", str(self.work_dir),
+                subject_sha=sha, preferred_host="box-a", timeout_secs=5,
+            )
+            self.assertTrue(entered.wait(timeout=5))
+            second = ex.submit(
+                pool.run_command, "echo second-run", str(self.work_dir),
+                subject_sha=sha, preferred_host="box-a", timeout_secs=5,
+            )
+            time.sleep(0.12)
+            self.assertFalse(second.done())
+            release.set()
+            res1 = first.result(timeout=5)
+            res2 = second.result(timeout=5)
+        self.assertTrue(res1.ok, res1)
+        self.assertTrue(res2.ok, res2)
+
+    def test_force_shard_overrides_disabled_shard_verify_config(self):
+        (self.work_dir / "tests").mkdir(exist_ok=True)
+        (self.work_dir / "tests" / "test_one.py").write_text("import unittest\nclass A(unittest.TestCase):\n def test_1(self): pass\n", encoding="utf-8")
+        (self.work_dir / "tests" / "test_two.py").write_text("import unittest\nclass B(unittest.TestCase):\n def test_2(self): pass\n", encoding="utf-8")
+        self.git("add", "tests")
+        sha = self.snapshot("two unittest files")
+        pool = self.make_pool(
+            [node("n1", ncpu=4), node("n2", ncpu=4)],
+            Mock(side_effect=self.run_through_local_shell),
+            shard_verify=False,
+        )
+        default_res = pool.run_sharded_verification(
+            "python3 -m unittest discover -s tests", str(self.work_dir), subject_sha=sha,
+        )
+        self.assertTrue(default_res.ok, default_res)
+        self.assertEqual(default_res.shard_results, [])
+
+        forced_res = pool.run_sharded_verification(
+            "python3 -m unittest discover -s tests", str(self.work_dir), subject_sha=sha, force_shard=True,
+        )
+        self.assertTrue(forced_res.ok, forced_res)
+        self.assertEqual(len(forced_res.shard_results), 2)
+
+    def test_remote_ui_capture_sync_failure_sets_remote_env_error_domain(self):
+        sha = self.snapshot("sync failure capture")
+        pool = self.make_pool([self.host], Mock(side_effect=self.run_through_local_shell))
+        with patch.object(pool, "sync_workspace", return_value={"ok": False, "error": "ssh bundle transfer failed"}):
+            result = pool.run_remote_ui_capture(
+                UiVerifyPolicy(record_command="true"), work_dir=str(self.work_dir),
+                output_dir=self.root / "artifacts", subject_sha=sha,
+            )
+        self.assertFalse(result["ok"])
+        self.assertEqual(result["reason"], "workspace_sync_failed")
+        self.assertEqual(result["failure_domain"], "remote_env_error")
 
 
 if __name__ == "__main__":

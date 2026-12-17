@@ -1676,6 +1676,37 @@ class CliTests(unittest.TestCase):
         self.assertIn("compute", err)
         pool_cls.assert_not_called()
 
+    def test_compute_run_caches_clean_repo_and_respects_no_cache_and_force_shard(self):
+        git_repo = self.root / "clean-repo"
+        git_repo.mkdir()
+        subprocess.run(["git", "init", "-q"], cwd=git_repo, check=True)
+        subprocess.run(["git", "config", "user.email", "test@example.com"], cwd=git_repo, check=True)
+        subprocess.run(["git", "config", "user.name", "Test User"], cwd=git_repo, check=True)
+        (git_repo / "README.md").write_text("clean\n", encoding="utf-8")
+        subprocess.run(["git", "add", "README.md"], cwd=git_repo, check=True)
+        subprocess.run(["git", "commit", "-qm", "init"], cwd=git_repo, check=True)
+
+        passed = ComputeRunResult(ok=True, status="pass", exit_code=0, host="builder", duration_ms=12, output_tail="ok")
+        with patch.object(cli, "ComputePool") as pool_cls:
+            pool = pool_cls.return_value
+            pool.run_command.return_value = passed
+            first = self.invoke("compute", "run", "--repo", str(git_repo), "--host", "builder", "--command", "pytest -q")
+            second = self.invoke("compute", "run", "--repo", str(git_repo), "--host", "builder", "--command", "pytest -q")
+            bypassed = self.invoke(
+                "compute", "run", "--repo", str(git_repo), "--host", "builder", "--no-cache", "--command", "pytest -q",
+            )
+            pool.run_sharded_verification.return_value = passed
+            self.invoke(
+                "compute", "run", "--repo", str(git_repo), "--host", "builder", "--no-cache", "--shards", "2",
+                "--command", "pytest -q",
+            )
+        self.assertFalse(first["cached"])
+        self.assertTrue(second["cached"])
+        self.assertFalse(bypassed["cached"])
+        self.assertTrue(bypassed["cache_bypassed"])
+        self.assertEqual(pool.run_command.call_count, 2)
+        self.assertTrue(pool.run_sharded_verification.call_args.kwargs.get("force_shard"))
+
     def test_compute_enable_disable_clear_cache_and_config_set_compute(self):
         home = self.rules_home()
         home.mkdir(parents=True, exist_ok=True)

@@ -246,6 +246,29 @@ def _verification_from_checkpoint(checkpoint: NextCheckpoint | None) -> VerifyRe
     )
 
 
+_STALE_FAIL_FIRST_RE = re.compile(
+    r"AttributeError:\s+.*has no attribute|"
+    r"ModuleNotFoundError:|"
+    r"ImportError:\s+Failed to import test module|"
+    r"ERROR:\s+file or directory not found:|"
+    r"\bcollected 0 items\b|"
+    r"\bno tests ran\b|"
+    r"\bNo tests found\b|"
+    r"test file .* does not exist",
+    re.IGNORECASE,
+)
+
+
+def _is_stale_fail_first_result(result: VerifyResult | None) -> bool:
+    """True when a targeted fail-first rerun failed because a selector was renamed/deleted."""
+    if result is None or result.status != "fail":
+        return False
+    if result.exit_code in (4, 5):
+        return True
+    tail = result.output_tail or ""
+    return bool(_STALE_FAIL_FIRST_RE.search(tail))
+
+
 def _fail_first_feedback(feedback: str, verification: VerifyResult | None) -> str:
     if verification is None or verification.status != "fail" or not verification.failed_targets:
         return feedback
@@ -2352,6 +2375,9 @@ class FormationOrchestrator:
     ) -> VerifyResult | None:
         if previous is None or previous.status != "fail" or not previous.failed_targets:
             return None
+        prev_cmd = (previous.command or "").strip()
+        if prev_cmd and prev_cmd != command.strip():
+            return None
         targeted = build_rerun_command(command, previous.failed_targets)
         if not targeted or targeted == command or attempt.cancelled():
             return None
@@ -2364,7 +2390,8 @@ class FormationOrchestrator:
         if previous is not None:
             rerun = self._rerun_failed_targets(attempt, command, previous, check_id=check_id, deadline=deadline)
             if rerun is not None and (not rerun.passed or attempt.cancelled()):
-                return rerun
+                if attempt.cancelled() or not _is_stale_fail_first_result(rerun):
+                    return rerun
         task = attempt.task
         sha = attempt.sha
         if command.strip():

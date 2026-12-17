@@ -1043,6 +1043,59 @@ class FormationTests(unittest.TestCase):
                     if target_passes:
                         self.assertEqual(suite_shas[1], target_sha)
 
+    def test_stale_fail_first_selector_falls_through_to_full_suite_and_ignores_changed_command(self):
+        suite = "pytest -q tests"
+        target = "tests/test_widget.py::test_deleted_name"
+        targeted = f"pytest -q -- {target}"
+        executor = FakeExecutor(self.root, self.ledger)
+        suites = 0
+        deliveries = 0
+
+        def verify(command, _cwd, sha):
+            nonlocal suites
+            if command == suite:
+                suites += 1
+                if suites == 1:
+                    return VerifyResult(
+                        "fake", command, sha, "fail", exit_code=1, output_tail="AssertionError",
+                        failure_domain="verify_fail", failed_targets=[target],
+                    )
+                return VerifyResult("fake", command, sha, "pass", exit_code=0)
+            if command == targeted:
+                return VerifyResult(
+                    "fake", command, sha, "fail", exit_code=4,
+                    output_tail="ERROR: file or directory not found: tests/test_widget.py::test_deleted_name",
+                    failure_domain="verify_fail",
+                )
+            return VerifyResult("fake", command, sha, "pass", exit_code=0)
+
+        def deliver(task, _round_idx):
+            nonlocal deliveries
+            deliveries += 1
+            (Path(task.work_dir) / "fix.txt").write_text(f"d{deliveries}\n", encoding="utf-8")
+            git(task.work_dir, "add", "--", "fix.txt")
+            git(task.work_dir, "commit", "-qm", f"delivery {deliveries}")
+            return {"returncode": 0}
+
+        executor.on_verify = verify
+        executor.on_wait = deliver
+        spec = self.spec(
+            "solo", isolation="worktree", profile="balanced", task_id="stale-fail-first",
+            verify_command=suite, qa_policy=QaPolicy(skip_audit=True, max_fix_rounds=2),
+        )
+        result = self.orchestrator(spec, executor=executor).execute()
+        self.assertTrue(result["ok"], result)
+        self.assertEqual([call[0] for call in executor.verifications], [suite, targeted, suite])
+
+        # Also confirm _rerun_failed_targets skips stale targets when the verify command changed.
+        orch = self.orchestrator(spec, executor=executor)
+        prev = VerifyResult(
+            "fake", "pytest -q old_suite", "aaa", "fail", exit_code=1,
+            failure_domain="verify_fail", failed_targets=[target],
+        )
+        dummy = type("Attempt", (), {"cancelled": lambda self: False})()
+        self.assertIsNone(orch._rerun_failed_targets(dummy, suite, prev, check_id="default"))
+
     def test_pair_remote_outage_does_not_penalize_the_driver(self):
         def verify(command, _cwd, sha):
             return VerifyResult(

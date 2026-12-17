@@ -1761,11 +1761,15 @@ def _capture_remote(
     env: dict[str, str] | None,
     compute_pool: Any = None,
 ) -> UiCaptureResult | None:
-    if policy.video_path.strip() or (not subject_sha and _worktree_is_dirty(work_dir)):
+    if policy.video_path.strip():
+        return None
+    from .compute_pool import ComputePool, remote_checkout_ignores_dirty_edits
+
+    if remote_checkout_ignores_dirty_edits(work_dir, subject_sha) or (
+        not subject_sha and _worktree_is_dirty(work_dir)
+    ):
         return None
     if compute_pool is None:
-        from .compute_pool import ComputePool
-
         compute_pool = ComputePool()
     out = _prepare_output_dir(output_dir)
     response = compute_pool.run_remote_ui_capture(
@@ -1809,8 +1813,16 @@ def _capture_remote(
         return result
     pool_cfg = compute_pool_config()
     reason = str(response.get("reason") or "")
+    failure_domain = str(response.get("failure_domain") or "")
     if pool_cfg.get("fallback_local", True) and (
-        reason in {"remote_env_error", "record_command_missing", "no_capable_node", "no_eligible_compute_node"}
+        failure_domain == "remote_env_error"
+        or reason in {
+            "remote_env_error",
+            "workspace_sync_failed",
+            "record_command_missing",
+            "no_capable_node",
+            "no_eligible_compute_node",
+        }
         or reason.startswith("remote_env_error:")
     ):
         return None
