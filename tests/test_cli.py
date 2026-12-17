@@ -15,9 +15,9 @@ from unittest.mock import Mock, patch
 from hflow import cli, ledger as ledger_mod, model_stack, selftest
 from hflow.shadow_sandbox import ShadowProbeResult
 from hflow.contracts import (
-    AuditVerdict, CloseoutResult, CONTROL_PLANE_COMMANDS, DeliveryResult, ExecutionSpec, EXIT_COMPAT_ERROR,
-    EXIT_CONFLICT, EXIT_FAILED, EXIT_FORBIDDEN, EXIT_INVALID_INPUT, EXIT_OK, EXIT_TIMEOUT, FleetNode,
-    HFLOW_VERSION, MAX_QUOTA_FAILOVERS, SHORTCUT_MODES, WorkerIdentity,
+    AuditVerdict, CloseoutResult, ComputeNodeStatus, ComputeRunResult, CONTROL_PLANE_COMMANDS, DeliveryResult,
+    ExecutionSpec, EXIT_COMPAT_ERROR, EXIT_CONFLICT, EXIT_FAILED, EXIT_FORBIDDEN, EXIT_INVALID_INPUT, EXIT_OK,
+    EXIT_TIMEOUT, FleetNode, HFLOW_VERSION, MAX_QUOTA_FAILOVERS, SHORTCUT_MODES, VerifyResult, WorkerIdentity,
 )
 from hflow.executor import HerdrFleetWorkerExecutor
 from hflow.formations import WorkerTask
@@ -1580,6 +1580,237 @@ class CliTests(unittest.TestCase):
         adaptive_slot = next(item for item in adaptive["slots"] if item["slot"] == "my-slot")
         self.assertEqual(adaptive_slot["mode"], "adaptive")
         self.assertNotEqual(adaptive_slot.get("include_patterns"), ["my-model"])
+
+    def test_compute_list_doctor_run_and_worker_airlock(self):
+        home = self.rules_home()
+        home.mkdir(parents=True, exist_ok=True)
+        (home / "config.json").write_text(json.dumps({"compute_pool": {"exclude_hosts": ["gpu-*"]}}), encoding="utf-8")
+        node = ComputeNodeStatus(
+            host_alias="builder", online=True, os="linux", arch="x86_64", wsl_distro="Ubuntu-24.04",
+            capabilities=["python3", "node", "docker", "gpu", "wsl"], max_slots=4, active_slots=1,
+            mem_free_mb=8192, disk_free_mb=100000, ncpu=8,
+        )
+        passed = ComputeRunResult(ok=True, status="pass", exit_code=0, host="builder", duration_ms=15, output_tail="ok")
+        failed = ComputeRunResult(ok=False, status="fail", exit_code=1, host="builder", output_tail="FAIL test")
+        with patch.object(cli, "ComputePool") as pool_cls:
+            pool = pool_cls.return_value
+            pool.list_nodes.return_value = [node]
+            listed = self.invoke("compute", "list")
+            code, out, err = self.call("compute", "list")
+            self.assertEqual(code, EXIT_OK, err)
+            pool.doctor.return_value = {
+                "ok": True, "ready": 1, "total": 1, "summary": "1/1 compute nodes ready",
+                "nodes": [{**node.to_dict(), "issues": [], "ready": True}],
+            }
+            report = self.invoke("compute", "doctor")
+            doctor_code, doctor_out, doctor_err = self.call("compute", "doctor")
+            pool.run_command.return_value = passed
+            ran = self.invoke(
+                "compute", "run", "--repo", str(self.workspace), "--host", "builder",
+                "--require", "python3,gpu", "--timeout", "30", "--no-cache", "--command", "pytest -q",
+            )
+            pool.run_sharded_verification.return_value = failed
+            shard_code, shard_out, shard_err = self.call(
+                "compute", "run", "--repo", str(self.workspace), "--shards", "auto", "--", "python3", "-m", "unittest",
+            )
+            pool.run_sharded_verification.return_value = passed
+            self.invoke("compute", "run", "--repo", str(self.workspace), "--shards", "3", "--command", "pytest -q")
+            pool.run_command.return_value = ComputeRunResult(ok=False, status="timeout", host="builder")
+            timeout_code, _, timeout_err = self.call(
+                "compute", "run", "--repo", str(self.workspace), "--shards", "1", "--command", "pytest -q",
+            )
+        self.assertEqual([row["host_alias"] for row in listed["nodes"]], ["builder", "gpu-*"])
+        self.assertEqual(listed["nodes"][0]["arch"], "x86_64")
+        self.assertEqual(listed["nodes"][0]["wsl_distro"], "Ubuntu-24.04")
+        self.assertEqual(listed["nodes"][0]["capabilities"], ["python3", "node", "docker", "gpu", "wsl"])
+        self.assertFalse(listed["nodes"][0]["excluded"])
+        self.assertTrue(listed["nodes"][1]["excluded"])
+        self.assertIn("online", out)
+        self.assertIn("arch=x86_64", out)
+        self.assertIn("wsl=Ubuntu-24.04", out)
+        self.assertIn("slots=1/4", out)
+        self.assertIn("caps=python3,node,docker,gpu,wsl", out)
+        self.assertIn("gpu-* excluded", out)
+        self.assertEqual(report["summary"], "1/1 compute nodes ready")
+        self.assertEqual(doctor_code, EXIT_OK, doctor_err)
+        self.assertIn("python3=yes", doctor_out)
+        self.assertIn("node=yes", doctor_out)
+        self.assertIn("docker=yes", doctor_out)
+        self.assertIn("playwright=no", doctor_out)
+        self.assertIn("ffmpeg=no", doctor_out)
+        self.assertIn("gui=no", doctor_out)
+        self.assertIn("gpu=yes", doctor_out)
+        self.assertIn("wsl=yes", doctor_out)
+        self.assertIn("mem=8192", doctor_out)
+        self.assertIn("disk=100000", doctor_out)
+        self.assertIn("slots=4", doctor_out)
+        self.assertTrue(ran["ok"])
+        self.assertTrue(ran["cache_bypassed"])
+        self.assertIsNone(ran["shards"])
+        command_call = pool.run_command.call_args_list[0]
+        self.assertEqual(command_call.args, ("pytest -q", str(self.workspace.resolve())))
+        self.assertEqual(command_call.kwargs["preferred_host"], "builder")
+        self.assertEqual(command_call.kwargs["required_capabilities"], ["python3", "gpu"])
+        self.assertEqual(command_call.kwargs["timeout_secs"], 30)
+        self.assertEqual(shard_code, EXIT_FAILED, shard_err)
+        self.assertIn("FAIL test", shard_out)
+        self.assertEqual(pool.run_sharded_verification.call_args_list[0].kwargs["max_shards"], 0)
+        self.assertEqual(pool.run_sharded_verification.call_args_list[0].args[0], "python3 -m unittest")
+        self.assertEqual(pool.run_sharded_verification.call_args_list[1].kwargs["max_shards"], 3)
+        self.assertEqual(timeout_code, EXIT_TIMEOUT, timeout_err)
+        self.assertEqual(pool.run_command.call_args.kwargs["preferred_host"], "auto")
+        self.assertEqual(self.call("compute", "run", "--repo", str(self.root / "missing"), "--command", "true")[0], EXIT_INVALID_INPUT)
+        self.assertEqual(self.call("compute", "run", "--repo", str(self.workspace), "--shards", "0", "--command", "true")[0], EXIT_INVALID_INPUT)
+        self.assertEqual(self.call("compute", "run", "--repo", str(self.workspace), "--timeout", "0", "--command", "true")[0], EXIT_INVALID_INPUT)
+        with patch.object(cli, "ComputePool") as pool_cls:
+            code, out, err = self.call("compute", "doctor", "--json", worker=True)
+        self.assertEqual((code, out), (EXIT_FORBIDDEN, ""))
+        self.assertIn("HFLOW_WORKER=1", err)
+        self.assertIn("compute", err)
+        pool_cls.assert_not_called()
+
+    def test_compute_enable_disable_clear_cache_and_config_set_compute(self):
+        home = self.rules_home()
+        home.mkdir(parents=True, exist_ok=True)
+        (home / "config.json").write_text(json.dumps({
+            "compute_pool": {"host_wsl_distros": {"win": "Ubuntu-24.04"}, "hosts": ["old"], "mode": "off"},
+        }), encoding="utf-8")
+        state = self.invoke(
+            "config", "set-compute", "--enable", "--mode", "remote", "--hosts", "alpha, beta",
+            "--exclude", "gpu-*", "--max-slots", "alpha=3,beta=1", "--ui-host", "alpha",
+            "--verify-host", "local", "--shard-verify", "--no-cache", "--no-fallback-local",
+        )["state"]["compute_pool"]
+        self.assertTrue(state["enabled"])
+        self.assertEqual(state["mode"], "remote")
+        self.assertEqual(state["hosts"], ["alpha", "beta"])
+        self.assertEqual(state["exclude_hosts"], ["gpu-*"])
+        self.assertEqual(state["max_slots"], {"alpha": 3, "beta": 1})
+        self.assertEqual(state["ui_host"], "alpha")
+        self.assertEqual(state["verify_host"], "local")
+        self.assertTrue(state["shard_verify"])
+        self.assertFalse(state["verify_cache_enabled"])
+        self.assertFalse(state["fallback_local"])
+        stored = json.loads((home / "config.json").read_text(encoding="utf-8"))["compute_pool"]
+        self.assertEqual(stored["host_wsl_distros"], {"win": "Ubuntu-24.04"})
+        self.assertEqual(stored["hosts"], ["alpha", "beta"])
+        disabled = self.invoke("compute", "disable")["state"]["compute_pool"]
+        self.assertFalse(disabled["enabled"])
+        self.assertEqual(disabled["mode"], "off")
+        self.assertEqual(disabled["hosts"], ["alpha", "beta"])
+        code, out, err = self.call("compute", "enable", "--mode", "auto", "--hosts", "alpha")
+        self.assertEqual(code, EXIT_OK, err)
+        self.assertIn("enabled=true", out)
+        self.assertIn("mode=auto", out)
+        enabled = json.loads((home / "config.json").read_text(encoding="utf-8"))["compute_pool"]
+        self.assertTrue(enabled["enabled"])
+        self.assertEqual(enabled["mode"], "auto")
+        self.assertEqual(enabled["host_wsl_distros"]["win"], "Ubuntu-24.04")
+        shown, show_err = self.call("config", "show")[1:]
+        self.assertIn("[Compute pool] enabled=true mode=auto hosts=alpha", shown)
+        self.assertEqual(show_err, "")
+        self.assertEqual(self.call("config", "set-compute")[0], EXIT_INVALID_INPUT)
+        self.assertEqual(self.call("config", "set-compute", "--enable", "--disable")[0], 2)
+        self.assertEqual(self.call("config", "set-compute", "--enable", "--mode", "off")[0], EXIT_INVALID_INPUT)
+        self.assertEqual(self.call("config", "set-compute", "--max-slots", "alpha")[0], EXIT_INVALID_INPUT)
+        self.assertEqual(self.call("config", "set-compute", "--ui-host", "bad host")[0], EXIT_INVALID_INPUT)
+        self.assertEqual(self.call("compute", "enable", "--mode", "off")[0], 2)
+        repo = str(self.workspace.resolve())
+        other = str((self.root / "other").resolve())
+        sample = VerifyResult("default", "pytest -q", "a" * 40, "pass", exit_code=0)
+        self.ledger.put_verify_cache(tree_sha="b" * 40, cmd_hash="c" * 64, env_key="d" * 64, result=sample, repo_path=repo)
+        self.ledger.put_verify_cache(tree_sha="e" * 40, cmd_hash="f" * 64, env_key="1" * 64, result=sample, repo_path=other)
+        cleared = self.invoke("compute", "clear-cache", "--repo", str(self.workspace))
+        self.assertEqual(cleared["deleted"], 1)
+        self.assertEqual(cleared["repo"], repo)
+        self.assertEqual(cleared["count"], 1)
+        code, out, err = self.call("compute", "clear-cache")
+        self.assertEqual(code, EXIT_OK, err)
+        self.assertIn("cleared 1 verify_cache entries", out)
+        self.assertEqual(self.ledger.verify_cache_stats()["count"], 0)
+
+    def test_verify_flags_forward_to_resource_manager(self):
+        passed = VerifyResult("default", "pytest -q", "abc", "pass", exit_code=0, host="builder")
+        with patch.object(cli, "ResourceManager") as manager:
+            manager.return_value.run_verification.return_value = passed
+            payload = self.invoke(
+                "verify", "--repo", str(self.workspace), "--host", "builder", "--no-cache",
+                "--shards", "4", "--command", "pytest -q",
+            )
+            code, out, err = self.call(
+                "verify", "--repo", str(self.workspace), "--json", "--shards", "1", "--", "python3", "-m", "unittest",
+            )
+            self.assertEqual(code, EXIT_OK, err)
+            self.assertEqual(json.loads(out)["status"], "pass")
+            self.invoke("verify", "--repo", str(self.workspace), "--shards", "auto", "--command", "npm test")
+            plain = self.invoke("verify", "--repo", str(self.workspace), "--command", "npm test")
+        self.assertEqual(payload["status"], "pass")
+        self.assertEqual(payload["host"], "builder")
+        first = manager.return_value.run_verification.call_args_list[0]
+        self.assertEqual(first.args, ("pytest -q", str(self.workspace.resolve())))
+        self.assertEqual(first.kwargs["verify_host"], "builder")
+        self.assertFalse(first.kwargs["use_cache"])
+        self.assertTrue(first.kwargs["shard"])
+        second = manager.return_value.run_verification.call_args_list[1]
+        self.assertEqual(second.args[0], "python3 -m unittest")
+        self.assertFalse(second.kwargs["shard"])
+        self.assertTrue(second.kwargs["use_cache"])
+        third = manager.return_value.run_verification.call_args_list[2]
+        self.assertTrue(third.kwargs["shard"])
+        self.assertNotIn("shard", manager.return_value.run_verification.call_args_list[3].kwargs)
+        self.assertTrue(plain["passed"])
+        self.assertEqual(self.call("verify", "--repo", str(self.workspace))[0], EXIT_INVALID_INPUT)
+        manager.return_value.run_verification.return_value = VerifyResult(
+            "default", "pytest -q", "abc", "fail", exit_code=1, host="local",
+        )
+        with patch.object(cli, "ResourceManager", manager):
+            self.assertEqual(self.call("verify", "--repo", str(self.workspace), "--command", "pytest -q")[0], EXIT_FAILED)
+        with patch.object(cli, "ResourceManager") as blocked:
+            code, out, err = self.call("verify", "--command", "pytest -q", worker=True)
+        self.assertEqual(code, EXIT_FORBIDDEN)
+        self.assertEqual(out, "")
+        self.assertIn("HFLOW_WORKER=1", err)
+        blocked.assert_not_called()
+
+    def test_ui_host_sets_capture_host_for_formations_and_ui_verify(self):
+        for mode in ("run", "race", "relay", "pair", "decompose", "audit"):
+            argv = [mode, "--ui-host", "win-box", "--repo", str(self.workspace), "--dry-run", "--host", "local"]
+            argv.extend(["--prompt", "检查界面"] if mode == "run" else ["检查界面"])
+            spec = cli._run_spec(cli.build_parser().parse_args(argv))
+            self.assertEqual(spec.ui_verify.capture_host, "win-box", mode)
+            self.assertIn("capture_host", spec.ui_verify.explicit_fields())
+        policy = cli._ui_cli_policy(
+            cli.UiVerifyPolicy(),
+            cli.build_parser().parse_args(["ui-verify", "--repo", str(self.workspace), "--ui-host", "LOCAL"]),
+        )
+        self.assertEqual(policy.capture_host, "local")
+        self.assertIn("capture_host", policy.explicit_fields())
+        self.assertEqual(policy.mode, "auto")
+        from hflow import ui_verify
+        captured = ui_verify.UiVerifyRunResult(status="pass", decision="pass", blocked=False, summary="ok")
+        with patch.object(cli.ui_verify, "run_ui_verification", return_value=captured) as run:
+            code, out, err = self.call(
+                "ui-verify", "--repo", str(self.workspace), "--ui-host", "builder", "--skip-review",
+            )
+        self.assertEqual(code, EXIT_OK, err)
+        self.assertEqual(run.call_args.args[0].ui_verify.capture_host, "builder")
+        self.assertIn("capture_host", run.call_args.args[0].ui_verify.explicit_fields())
+        self.assertEqual(self.call("race", "--ui-host", "bad host", "--dry-run", "--host", "local", "检查")[0], EXIT_INVALID_INPUT)
+
+    def test_nodes_text_shows_wsl_arch_and_capabilities(self):
+        node = FleetNode(
+            "win", "win", online=True, executor_kind="ssh_wsl", arch="x86_64", wsl_distro="Ubuntu-24.04",
+            capabilities=["python3", "wsl", "gui"], available_clis=["codex"], active_jobs=1, max_concurrent=4,
+        )
+        with patch.object(cli, "probe_fleet", return_value=[node]):
+            code, out, err = self.call("nodes")
+            payload = self.invoke("nodes")
+        self.assertEqual(code, EXIT_OK, err)
+        self.assertIn("win 在线 ssh_wsl wsl=Ubuntu-24.04 arch=x86_64 active=1/4 codex caps=python3,wsl,gui", out)
+        self.assertEqual(payload["nodes"][0]["executor_kind"], "ssh_wsl")
+        self.assertEqual(payload["nodes"][0]["arch"], "x86_64")
+        self.assertEqual(payload["nodes"][0]["wsl_distro"], "Ubuntu-24.04")
+        self.assertEqual(payload["nodes"][0]["capabilities"], ["python3", "wsl", "gui"])
+        self.assertEqual(payload["nodes"][0]["available_clis"], ["codex"])
 
 
 class ExecutorTests(unittest.TestCase):

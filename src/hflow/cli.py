@@ -10,6 +10,7 @@ import os
 from dataclasses import fields, replace
 from pathlib import Path
 import re
+import shlex
 import shutil
 import sqlite3
 import subprocess
@@ -21,7 +22,7 @@ from . import config_ui, delivery, executor_manifest, graph, model_stack, repo_r
 from . import adapt_hooks, agy_switch, prune, shadow_sandbox
 from .comms import EventComms
 from .contracts import (
-    AuditVerdict, BoardTask, CONTROL_PLANE_COMMANDS, DEFAULT_DELIVERY_JUDGE_TIMEOUT_SECS,
+    AuditVerdict, BoardTask, COMPUTE_POOL_MODES, CONTROL_PLANE_COMMANDS, DEFAULT_DELIVERY_JUDGE_TIMEOUT_SECS,
     DEFAULT_DELIVERY_STALE_JUDGING_SECS, DELIVERY_AUTONOMY_MODES,
     DELIVERY_AUTONOMY_OPTIONS, DELIVERY_SHIP_MODES, DELIVERY_TARGETS, DeliveryPolicy,
     EventEmitter, ExecutionSpec, EXECUTION_PROFILE_OPTIONS, EXECUTION_PROFILES,
@@ -32,9 +33,11 @@ from .contracts import (
     UI_VERIFY_BLOCK_ON, UI_VERIFY_MODES, UI_VERIFY_REVIEW_MODES, UiVerifyPolicy,
     VERDICT_DECISIONS, VERDICT_KINDS, WORKER_DATA_PLANE_COMMANDS, WORKER_VIEW_MODES,
     WORKER_VIEW_OPTIONS, WorkerIdentity, RunnerTelemetryStats,
-    default_ledger_path, delivery_config, execution_profile_config, hflow_home, load_user_config, new_id, parse_strict_bool,
+    compute_pool_config, default_ledger_path, delivery_config, execution_profile_config, hflow_home, load_user_config,
+    new_id, parse_strict_bool,
 )
 from .executor import HerdrFleetWorkerExecutor
+from .compute_pool import ComputePool
 from .fleet import _skip_alias, probe_fleet, sync_hflow_to_nodes
 from .formations import FormationOrchestrator
 from .ledger import Ledger, LedgerConflictError, LedgerError
@@ -141,6 +144,10 @@ def _run_options(parser: argparse.ArgumentParser, mode: str | None) -> None:
     parser.add_argument("--ui-reviewer", help="覆盖 uiVerify 审查槽位，不传则保留 spec")
     parser.add_argument("--ui-criteria", action="append", default=None, help="追加一条界面验收标准，可重复")
     parser.add_argument("--ui-dual-review", action="store_true", help="启用第二审查员复核关键帧")
+    parser.add_argument(
+        "--ui-host", default=None,
+        help="界面录像捕获主机：auto | local | <ssh 别名>，写入 uiVerify.captureHost",
+    )
     parser.add_argument(
         "--profile", choices=EXECUTION_PROFILE_OPTIONS, default=None,
         help="覆盖本次执行档位：auto | balanced | turbo",
@@ -457,6 +464,22 @@ def _rules_and_config_subparsers(sub) -> None:
         help="Release Judge 无头裁判超时秒数（30-1800）",
     )
     c_delivery.add_argument("--reset", action="store_true", help="删除本机 delivery 覆盖，恢复内置默认")
+    c_compute = csub.add_parser("set-compute", help="设置本机远程计算池", allow_abbrev=False)
+    compute_switch = c_compute.add_mutually_exclusive_group()
+    compute_switch.add_argument("--enable", action="store_true", help="启用计算池")
+    compute_switch.add_argument("--disable", action="store_true", help="关闭计算池")
+    c_compute.add_argument("--mode", choices=COMPUTE_POOL_MODES, help="off | auto | remote")
+    c_compute.add_argument("--hosts", help="允许的主机别名或通配，逗号分隔")
+    c_compute.add_argument("--exclude", help="排除的主机别名或通配，逗号分隔")
+    c_compute.add_argument("--max-slots", help="每台主机槽位上限，形如 host=N,...")
+    c_compute.add_argument("--ui-host", help="界面捕获主机：auto | local | <别名>")
+    c_compute.add_argument("--verify-host", help="验证主机：auto | local | <别名>，空字符串表示清除")
+    c_compute.add_argument("--shard-verify", action=argparse.BooleanOptionalAction, default=None, help="是否分片验证")
+    c_compute.add_argument("--cache", action=argparse.BooleanOptionalAction, default=None, help="是否启用验证缓存")
+    c_compute.add_argument(
+        "--fallback-local", action=argparse.BooleanOptionalAction, default=None,
+        help="远端不可用时是否回退本机",
+    )
     c_delivery.set_defaults(dual_for_high_risk=None, notify_inbox=None, notify_on_delivered=None)
     dual_risk = c_delivery.add_mutually_exclusive_group()
     dual_risk.add_argument("--dual-high-risk", dest="dual_for_high_risk", action="store_const", const=True)
@@ -467,7 +490,9 @@ def _rules_and_config_subparsers(sub) -> None:
     delivered_note = c_delivery.add_mutually_exclusive_group()
     delivered_note.add_argument("--notify-delivered", dest="notify_on_delivered", action="store_const", const=True)
     delivered_note.add_argument("--no-notify-delivered", dest="notify_on_delivered", action="store_const", const=False)
-    for parser in (c_show, c_exec, c_add, c_remove, c_slot, c_del_slot, c_res_slot, c_ui_verify, c_profile, c_delivery):
+    for parser in (
+        c_show, c_exec, c_add, c_remove, c_slot, c_del_slot, c_res_slot, c_ui_verify, c_profile, c_delivery, c_compute,
+    ):
         _json_option(parser)
     c_ui.set_defaults(json=False)
 
@@ -579,6 +604,10 @@ def _ui_verify_subparser(sub) -> None:
     ui.add_argument("--allow-remote", action="store_true")
     ui.add_argument("--skip-review", action="store_true")
     ui.add_argument("--required", action="store_true")
+    ui.add_argument(
+        "--ui-host", default=None,
+        help="界面录像捕获主机：auto | local | <ssh 别名>，写入 policy.capture_host",
+    )
     _json_option(ui)
     ui.set_defaults(func=cmd_ui_verify, ui_verify_action="run", required_run=False)
     actions = ui.add_subparsers(dest="ui_verify_action", required=False)
@@ -775,6 +804,8 @@ def build_parser() -> argparse.ArgumentParser:
     sync.add_argument("--hosts", nargs="+")
     _json_option(sync)
     sync.set_defaults(func=cmd_sync_nodes)
+    _compute_subparser(sub)
+    _verify_subparser(sub)
     version = sub.add_parser("version", help="显示 hflow 版本")
     _json_option(version)
     version.set_defaults(func=cmd_version)
@@ -797,6 +828,166 @@ def _object(data: Any) -> dict:
 
 def _csv(values: list[str] | None) -> list[str]:
     return [value.strip() for raw in values or [] for value in raw.split(",") if value.strip()]
+
+
+_COMPUTE_TOOLS = ("python3", "node", "docker", "playwright", "ffmpeg", "gui", "gpu", "wsl")
+_COMPUTE_HOST = re.compile(r"[A-Za-z0-9_*:?][A-Za-z0-9_*.:?@-]{0,127}\Z")
+
+
+def _compute_subparser(sub) -> None:
+    compute = sub.add_parser("compute", help="管理远程计算池：列出、体检、执行、开关与清理缓存", allow_abbrev=False)
+    actions = compute.add_subparsers(dest="compute_action", required=True)
+    listing = actions.add_parser("list", help="列出计算池节点及在线、架构、WSL、槽位与能力", allow_abbrev=False)
+    _json_option(listing)
+    doctor = actions.add_parser("doctor", help="探测计算节点工具链、空闲资源与就绪问题", allow_abbrev=False)
+    _json_option(doctor)
+    run = actions.add_parser("run", help="在计算池上执行命令；--shards>1 或 auto 时分片", allow_abbrev=False)
+    run.add_argument("--repo", required=True, help="要同步并执行的仓库目录")
+    run.add_argument("--host", default="auto", help="auto | local | <ssh 别名>")
+    run.add_argument("--require", default="", help="所需能力，逗号分隔")
+    run.add_argument("--shards", nargs="?", const="auto", default=None, help="分片数，或 auto")
+    run.add_argument("--no-cache", action="store_true", help="本次结果不标记为可缓存")
+    run.add_argument("--timeout", type=int, help="命令超时秒数")
+    run.add_argument("--command", help="要执行的命令字符串")
+    run.add_argument("command_args", nargs="*", help="放在 -- 之后的命令参数")
+    _json_option(run)
+    enable = actions.add_parser("enable", help="启用计算池并写入 $HFLOW_HOME/config.json", allow_abbrev=False)
+    enable.add_argument("--hosts", help="允许的主机，逗号分隔")
+    enable.add_argument("--exclude", help="排除的主机，逗号分隔")
+    enable.add_argument("--mode", choices=("auto", "remote"))
+    enable.add_argument("--ui-host", help="界面捕获主机：auto | local | <别名>")
+    enable.add_argument("--verify-host", help="验证主机：auto | local | <别名>")
+    enable.add_argument("--max-slots", help="host=N,... 槽位上限")
+    _json_option(enable)
+    disable = actions.add_parser("disable", help="关闭计算池并写回 config.json", allow_abbrev=False)
+    _json_option(disable)
+    clear = actions.add_parser("clear-cache", help="清理账本中的 verify_cache", allow_abbrev=False)
+    clear.add_argument("--repo", help="只删除该仓库路径的缓存；省略则清空全部")
+    _json_option(clear)
+    for parser in (listing, doctor, run, enable, disable, clear):
+        parser.set_defaults(func=cmd_compute)
+
+
+def _verify_subparser(sub) -> None:
+    verify = sub.add_parser("verify", help="在本机或计算池上执行验证命令", allow_abbrev=False)
+    verify.add_argument("--repo", default=".", help="验证工作目录，默认当前目录")
+    verify.add_argument("--host", default="", help="转发为 verify_host：auto | local | <别名>")
+    verify.add_argument("--no-cache", action="store_true", help="不读取验证缓存")
+    verify.add_argument("--shards", nargs="?", const="auto", default=None, help="分片验证；1 表示关闭，auto 或 N>1 表示开启")
+    verify.add_argument("--command", help="验证命令字符串")
+    verify.add_argument("command_args", nargs="*", help="放在 -- 之后的命令参数")
+    _json_option(verify)
+    verify.set_defaults(func=cmd_verify)
+
+
+def _normalize_compute_endpoint(value: str, flag: str, *, allow_empty: bool = False) -> str:
+    text = str(value).strip()
+    if not text:
+        if allow_empty:
+            return ""
+        raise ValueError(f"{flag} 不能为空")
+    lowered = text.lower()
+    if lowered in {"auto", "local"}:
+        return lowered
+    if not _COMPUTE_HOST.fullmatch(text):
+        raise ValueError(f"无效的 {flag}: {value!r}")
+    return text
+
+
+def _optional_host_csv(value: str | None) -> list[str] | None:
+    if value is None:
+        return None
+    return list(dict.fromkeys(part.strip() for part in value.split(",") if part.strip()))
+
+
+def _parse_max_slots_arg(value: str | None) -> dict[str, int] | None:
+    if value is None:
+        return None
+    slots: dict[str, int] = {}
+    parts = [part.strip() for part in value.split(",") if part.strip()]
+    if not parts:
+        raise ValueError("--max-slots 至少需要一项 host=N")
+    for part in parts:
+        host, separator, raw = part.partition("=")
+        host = host.strip()
+        if not separator or not host or not raw.strip().isdigit():
+            raise ValueError(f"无效的 --max-slots: {part}（需要 host=N）")
+        number = int(raw)
+        if not 1 <= number <= MAX_CONCURRENT_JOBS:
+            raise ValueError(f"--max-slots 的 N 必须是 1–{MAX_CONCURRENT_JOBS} 的整数")
+        slots[host] = number
+    return slots
+
+
+def _shard_limit(raw: str | None) -> int | None:
+    """None 表示沿用调用方默认；0 表示 auto；正整数为分片上限。"""
+    if raw is None:
+        return None
+    text = str(raw).strip().lower()
+    if text in {"auto", ""}:
+        return 0
+    if not text.isdigit():
+        raise ValueError("--shards 必须是 1–64 的整数或 auto")
+    count = int(text)
+    if not 1 <= count <= 64:
+        raise ValueError("--shards 必须是 1–64 的整数或 auto")
+    return count
+
+
+def _command_text(args: argparse.Namespace) -> str:
+    explicit = str(getattr(args, "command", None) or "").strip()
+    tail = [str(part) for part in (getattr(args, "command_args", None) or []) if str(part) != "--"]
+    if explicit and tail:
+        raise ValueError("请只使用 --command 或 -- <command> 其中一种")
+    if explicit:
+        return explicit
+    if tail:
+        return shlex.join(tail)
+    raise ValueError("请指定要执行的命令（--command 或 -- <command...>）")
+
+
+def _compute_settings_payload(args: argparse.Namespace, *, enabled: bool | None = None) -> dict[str, Any]:
+    payload: dict[str, Any] = {}
+    if enabled is not None:
+        payload["enabled"] = enabled
+    elif getattr(args, "enable", False):
+        payload["enabled"] = True
+    elif getattr(args, "disable", False):
+        payload["enabled"] = False
+    mode = getattr(args, "mode", None)
+    if mode:
+        payload["mode"] = mode
+    hosts = _optional_host_csv(getattr(args, "hosts", None))
+    if hosts is not None:
+        payload["hosts"] = hosts
+    exclude = _optional_host_csv(getattr(args, "exclude", None))
+    if exclude is not None:
+        payload["exclude_hosts"] = exclude
+    slots = _parse_max_slots_arg(getattr(args, "max_slots", None))
+    if slots is not None:
+        payload["max_slots"] = slots
+    ui_host = getattr(args, "ui_host", None)
+    if ui_host is not None:
+        payload["ui_host"] = _normalize_compute_endpoint(ui_host, "--ui-host")
+    verify_host = getattr(args, "verify_host", None)
+    if verify_host is not None:
+        payload["verify_host"] = _normalize_compute_endpoint(verify_host, "--verify-host", allow_empty=True)
+    if getattr(args, "shard_verify", None) is not None:
+        payload["shard_verify"] = bool(args.shard_verify)
+    if getattr(args, "cache", None) is not None:
+        payload["verify_cache_enabled"] = bool(args.cache)
+    if getattr(args, "fallback_local", None) is not None:
+        payload["fallback_local"] = bool(args.fallback_local)
+    if not payload:
+        raise ValueError(
+            "请指定 --enable/--disable、--mode、--hosts、--exclude、--max-slots、"
+            "--ui-host、--verify-host、--shard-verify、--cache 或 --fallback-local"
+        )
+    return payload
+
+
+def _save_compute_settings(payload: dict[str, Any]) -> dict[str, Any]:
+    return config_ui.apply_config_mutation("set_compute_pool", payload)
 
 
 def _output(args: argparse.Namespace, data: Any, human: str | None = None) -> None:
@@ -839,7 +1030,8 @@ def _apply_run_ui_flags(raw: dict, args: argparse.Namespace) -> None:
     reviewer = getattr(args, "ui_reviewer", None)
     criteria = _ui_criteria(args)
     dual = bool(getattr(args, "ui_dual_review", False))
-    if command is None and mode is None and url is None and reviewer is None and not criteria and not dual:
+    ui_host = getattr(args, "ui_host", None)
+    if command is None and mode is None and url is None and reviewer is None and not criteria and not dual and ui_host is None:
         return
     existing = raw.get("uiVerify", raw.get("ui_verify"))
     if isinstance(existing, dict):
@@ -868,6 +1060,8 @@ def _apply_run_ui_flags(raw: dict, args: argparse.Namespace) -> None:
         merged["acceptanceCriteria"] = criteria
     if dual:
         merged["dualReview"] = True
+    if ui_host is not None:
+        merged["captureHost"] = _normalize_compute_endpoint(ui_host, "--ui-host")
     if mode is not None:
         merged["mode"] = mode
         merged["enabled"] = False if mode == "off" else True if mode == "always" else None
@@ -1399,12 +1593,19 @@ def _ui_cli_policy(base: UiVerifyPolicy, args: argparse.Namespace) -> UiVerifyPo
         updates["acceptance_criteria"] = criteria
     if getattr(args, "ui_dual_review", False):
         updates["dual_review"] = True
+    ui_host = getattr(args, "ui_host", None)
+    if ui_host is not None:
+        updates["capture_host"] = _normalize_compute_endpoint(ui_host, "--ui-host")
     if any(key in updates for key in ("record_command", "base_url", "dev_server_command", "video_path", "scenario")) or updates.get("required"):
         updates["mode"] = "always"
         updates["enabled"] = True
     if not updates:
         return base
-    return replace(base, **updates).carry_explicit_fields(base.explicit_fields())
+    policy = replace(base, **updates)
+    explicit = set(base.explicit_fields())
+    if "capture_host" in updates:
+        explicit.add("capture_host")
+    return policy.carry_explicit_fields(explicit)
 
 
 def _ui_verify_exit(result: Any, *, required: bool) -> int:
@@ -2095,14 +2296,175 @@ def cmd_deliver(args: argparse.Namespace) -> int:
     return EXIT_OK if result.ok else EXIT_FAILED
 
 
+def _format_fleet_node(node) -> str:
+    clis = ", ".join(node.available_clis)
+    caps = [cap for cap in node.capabilities if cap in _COMPUTE_TOOLS or cap == "xvfb"]
+    line = (
+        f"{node.host_alias} {'在线' if node.online else '离线'} {node.executor_kind} "
+        f"wsl={node.wsl_distro or '-'} arch={node.arch or '-'} "
+        f"active={node.active_jobs}/{node.max_concurrent or '?'}"
+    )
+    if clis:
+        line += f" {clis}"
+    if caps:
+        line += " caps=" + ",".join(caps)
+    return line.rstrip()
+
+
 def cmd_nodes(args: argparse.Namespace) -> int:
     nodes = probe_fleet(include_local=True)
-    _output(args, {"nodes": [node.to_dict() for node in nodes]}, "\n".join(
-        f"{node.host_alias} {'在线' if node.online else '离线'} {node.executor_kind} "
-        f"active={node.active_jobs}/{node.max_concurrent or '?'} {', '.join(node.available_clis)}".rstrip()
-        for node in nodes
-    ))
+    _output(args, {"nodes": [node.to_dict() for node in nodes]}, "\n".join(_format_fleet_node(node) for node in nodes))
     return EXIT_OK
+
+
+def _format_compute_node(row: dict[str, Any]) -> str:
+    caps = ",".join(str(cap) for cap in row.get("capabilities") or []) or "-"
+    state = "excluded" if row.get("excluded") else ("online" if row.get("online") else "offline")
+    return (
+        f"{row.get('host_alias')} {state} os={row.get('os') or '-'} arch={row.get('arch') or '-'} "
+        f"wsl={row.get('wsl_distro') or '-'} slots={row.get('active_slots', 0)}/{row.get('max_slots', 0)} "
+        f"caps={caps}"
+    )
+
+
+def _compute_list_rows(nodes) -> list[dict[str, Any]]:
+    cfg = compute_pool_config()
+    rows: list[dict[str, Any]] = []
+    seen: set[str] = set()
+    for node in nodes:
+        row = node.to_dict()
+        row["excluded"] = bool(row.get("excluded"))
+        rows.append(row)
+        seen.add(str(row.get("host_alias") or "").lower())
+    slot_caps = cfg.get("max_slots") if isinstance(cfg.get("max_slots"), dict) else {}
+    for pattern in cfg.get("exclude_hosts") or []:
+        if str(pattern).lower() in seen:
+            continue
+        rows.append({
+            "host_alias": pattern,
+            "online": False,
+            "os": "",
+            "arch": "",
+            "wsl_distro": "",
+            "ncpu": None,
+            "mem_free_mb": None,
+            "disk_free_mb": None,
+            "load1": None,
+            "gpus": [],
+            "capabilities": [],
+            "max_slots": int(slot_caps.get(pattern, 0) or 0),
+            "active_slots": 0,
+            "excluded": True,
+            "circuit_open_until": 0.0,
+            "last_error": "",
+        })
+        seen.add(str(pattern).lower())
+    return rows
+
+
+def _format_compute_doctor(report: dict[str, Any]) -> str:
+    lines = [str(report.get("summary") or "")]
+    for row in report.get("nodes") or []:
+        caps = {str(cap).lower() for cap in row.get("capabilities") or []}
+        tools = " ".join(f"{name}={'yes' if name in caps else 'no'}" for name in _COMPUTE_TOOLS)
+        issues = ",".join(str(item) for item in (row.get("issues") or [])) or "-"
+        lines.append(
+            f"{row.get('host_alias')} {'ready' if row.get('ready') else 'not-ready'} "
+            f"mem={row.get('mem_free_mb')} disk={row.get('disk_free_mb')} "
+            f"slots={row.get('max_slots')} issues={issues} {tools}"
+        )
+    return "\n".join(line for line in lines if line)
+
+
+def _repo_dir(path: str) -> str:
+    repo = Path(path).expanduser().resolve()
+    if not repo.is_dir():
+        raise ValueError(f"仓库目录不存在: {path}")
+    return str(repo)
+
+
+def _compute_run_status(status: str) -> int:
+    if status == "pass":
+        return EXIT_OK
+    if status == "timeout":
+        return EXIT_TIMEOUT
+    return EXIT_FAILED
+
+
+def cmd_compute(args: argparse.Namespace) -> int:
+    action = args.compute_action
+    if action == "list":
+        rows = _compute_list_rows(ComputePool().list_nodes())
+        _output(args, {"nodes": rows}, "\n".join(_format_compute_node(row) for row in rows) or "(no compute nodes)")
+        return EXIT_OK
+    if action == "doctor":
+        report = ComputePool().doctor()
+        _output(args, report, _format_compute_doctor(report))
+        return EXIT_OK if report.get("ok") else EXIT_FAILED
+    if action == "run":
+        if args.timeout is not None and args.timeout <= 0:
+            raise ValueError("--timeout 必须是正整数")
+        repo = _repo_dir(args.repo)
+        command = _command_text(args)
+        host = _normalize_compute_endpoint(args.host or "auto", "--host")
+        required = _optional_host_csv(args.require) or []
+        limit = _shard_limit(args.shards)
+        pool = ComputePool()
+        options: dict[str, Any] = {
+            "preferred_host": host,
+            "required_capabilities": required,
+        }
+        if args.timeout is not None:
+            options["timeout_secs"] = args.timeout
+        if limit is None or limit == 1:
+            result = pool.run_command(command, repo, **options)
+        else:
+            result = pool.run_sharded_verification(command, repo, max_shards=limit, **options)
+        payload = result.to_dict()
+        payload["cache_bypassed"] = bool(args.no_cache)
+        payload["shards"] = "auto" if limit == 0 else limit
+        human = f"{result.status} host={result.host or '-'} exit={result.exit_code} {result.duration_ms}ms"
+        if args.no_cache:
+            human += " cache=bypassed"
+        if not result.ok and result.output_tail:
+            human += "\n" + result.output_tail
+        _output(args, payload, human)
+        return _compute_run_status(result.status)
+    if action == "enable":
+        reply = _save_compute_settings(_compute_settings_payload(args, enabled=True))
+        pool = (reply.get("state") or {}).get("compute_pool") or {}
+        _output(args, reply, f"Saved compute_pool enabled=true mode={pool.get('mode', 'auto')}")
+        return EXIT_OK
+    if action == "disable":
+        reply = _save_compute_settings({"enabled": False})
+        _output(args, reply, "Saved compute_pool enabled=false mode=off")
+        return EXIT_OK
+    if action == "clear-cache":
+        repo = str(Path(args.repo).expanduser().resolve()) if args.repo else ""
+        ledger = Ledger()
+        deleted = int(ledger.clear_verify_cache(repo_path=repo) or 0)
+        payload = {"deleted": deleted, "repo": repo, **ledger.verify_cache_stats()}
+        _output(args, payload, f"cleared {deleted} verify_cache entries")
+        return EXIT_OK
+    raise ValueError(f"未知 compute 子命令: {action}")
+
+
+def cmd_verify(args: argparse.Namespace) -> int:
+    work = _repo_dir(args.repo)
+    command = _command_text(args)
+    host = _normalize_compute_endpoint(args.host, "--host", allow_empty=True) if args.host else ""
+    limit = _shard_limit(args.shards)
+    kwargs: dict[str, Any] = {
+        "subject_sha": _git_head(work),
+        "verify_host": host,
+        "use_cache": not bool(args.no_cache),
+    }
+    if limit is not None:
+        kwargs["shard"] = limit != 1
+    result = ResourceManager(Ledger()).run_verification(command, work, **kwargs)
+    human = f"{result.status} host={result.host} exit={result.exit_code}"
+    _output(args, result.to_dict(), human)
+    return _compute_run_status(result.status)
 
 
 def cmd_sync_nodes(args: argparse.Namespace) -> int:
@@ -3018,6 +3380,16 @@ def _format_config_state(state: dict[str, Any]) -> str:
         f"inbox={delivery_state.get('notify_inbox', True)} "
         f"judge_timeout={delivery_state.get('judge_timeout_secs', DEFAULT_DELIVERY_JUDGE_TIMEOUT_SECS)}s"
     )
+    pool = state.get("compute_pool") or {}
+    hosts = ",".join(pool.get("hosts") or []) or "-"
+    lines.append(
+        f"[Compute pool] enabled={str(bool(pool.get('enabled', False))).lower()} "
+        f"mode={pool.get('mode', 'off')} hosts={hosts} "
+        f"ui_host={pool.get('ui_host') or 'auto'} verify_host={pool.get('verify_host') or '-'} "
+        f"shard_verify={str(bool(pool.get('shard_verify', True))).lower()} "
+        f"cache={str(bool(pool.get('verify_cache_enabled', True))).lower()} "
+        f"fallback_local={str(bool(pool.get('fallback_local', True))).lower()}"
+    )
     return "\n".join(lines)
 
 
@@ -3163,6 +3535,10 @@ def cmd_config(args: argparse.Namespace) -> int:
         _validate_judge_timeout(args.judge_timeout)
         reply = config_ui.apply_config_mutation("set_delivery", provided)
         _output(args, reply, "Saved set_delivery")
+        return EXIT_OK
+    elif action == "set-compute":
+        reply = _save_compute_settings(_compute_settings_payload(args))
+        _output(args, reply, "Saved set_compute_pool")
         return EXIT_OK
     else:
         raise ValueError(f"未知 config 子命令: {action}")
