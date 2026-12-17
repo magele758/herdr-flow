@@ -646,10 +646,13 @@ def _scan_orphan_terminals(
         for attempt in attempts or []:
             if not isinstance(attempt, dict):
                 continue
+            host = str(attempt.get("host") or "local").strip().lower() or "local"
             tid = str(attempt.get("terminal_id") or "").strip()
-            for key in _lookup_keys(tid):
-                if key not in active_tids:
-                    tid_to_run[key] = run_id
+            # Orphan kill only targets local terminals; remote attempts must never prove local ownership.
+            if not tid or host != "local" or _is_machine_qualified(tid):
+                continue
+            if tid not in active_tids:
+                tid_to_run[tid] = run_id
 
     if not tid_to_run and list_terminals_fn is None:
         return [], []
@@ -672,6 +675,9 @@ def _scan_orphan_terminals(
         name = str(term.get("name") or "").strip()
         if not tid or tid == caller_tid or tid in seen_tids or not name.startswith("hf-"):
             continue
+        idents = _terminal_idents(term)
+        if any(_is_machine_qualified(ident) for ident in idents):
+            continue
         command_text = _terminal_command_text(term)
         cmd_run_ids = [
             match.group(1).strip()
@@ -680,12 +686,12 @@ def _scan_orphan_terminals(
         ]
         if any(run_id in active_set for run_id in cmd_run_ids):
             continue
-        ident_keys = [key for ident in _terminal_idents(term) for key in _lookup_keys(ident)]
+        ident_keys = [key for ident in idents for key in _lookup_keys(ident)]
         if any(key in active_tids for key in ident_keys):
             continue
         owner_run_id = next((run_id for run_id in cmd_run_ids if run_id in known_inactive), "")
         if not owner_run_id:
-            owner_run_id = next((tid_to_run[key] for key in ident_keys if key in tid_to_run), "")
+            owner_run_id = next((tid_to_run[ident] for ident in idents if ident in tid_to_run), "")
         if not owner_run_id:
             continue
         seen_tids.add(tid)
@@ -814,16 +820,55 @@ def _lookup_keys(ident: str) -> list[str]:
     return keys
 
 
+def _terminal_host_and_bare(ident: str, *, default_host: str = "local") -> tuple[str, str]:
+    """Split ``ident`` into ``(normalized_host, bare_id)`` preserving host identity."""
+    text = str(ident or "").strip()
+    fallback_host = str(default_host or "local").strip().lower() or "local"
+    if not text:
+        return fallback_host, ""
+    if "/" in text:
+        host, bare = text.rsplit("/", 1)
+        host = host.strip().lower() or fallback_host
+        return host, bare.strip()
+    if "\\" in text:
+        host, bare = text.rsplit("\\", 1)
+        host = host.strip().lower() or fallback_host
+        return host, bare.strip()
+    if "@" in text and ":" in text.split("@", 1)[1]:
+        left, bare = text.rsplit(":", 1)
+        host = left.split("@", 1)[1].strip().lower() or fallback_host
+        return host, bare.strip()
+    if _is_machine_qualified(text) and text.count(":") == 1:
+        host, bare = text.split(":", 1)
+        return host.strip().lower() or fallback_host, bare.strip()
+    return fallback_host, text
+
+
+def _attempt_host_keys(attempt: dict[str, Any]) -> list[tuple[str, str]]:
+    """Host-scoped ``(host, bare_tid)`` keys for an attempt."""
+    tid = str(attempt.get("terminal_id") or "").strip()
+    if not tid:
+        return []
+    raw_host = str(attempt.get("host") or "local").strip().lower() or "local"
+    qual_host, bare = _terminal_host_and_bare(tid, default_host=raw_host)
+    if not bare:
+        return []
+    keys: list[tuple[str, str]] = [(qual_host, bare)]
+    if raw_host != "local" and (raw_host, bare) not in keys:
+        keys.append((raw_host, bare))
+    return keys
+
+
 def _remember_terminal_owner(
-    mapping: dict[str, str],
-    tid: str,
+    mapping: dict[Any, str],
+    key: Any,
     run_id: str,
     active_set: set[str],
 ) -> None:
     """Keep an active run's claim when an inactive attempt names the same terminal."""
-    current = mapping.get(tid)
+    current = mapping.get(key)
     if current is None or current == run_id or (run_id in active_set and current not in active_set):
-        mapping[tid] = run_id
+        mapping[key] = run_id
 
 
 def _run_proven_inactive(run_id: str, active_set: set[str], known_runs: set[str]) -> bool:
@@ -868,12 +913,13 @@ def _ledger_tid_to_run(
     ledger: Any,
     active_set: set[str],
     known_runs: set[str] | None = None,
-) -> tuple[dict[str, str], list[str]]:
-    """Map attempt terminal ids to run ids. An active owner is never replaced."""
+    active_alias_owners: dict[str, str] | None = None,
+) -> tuple[dict[tuple[str, str], str], list[str]]:
+    """Map host-scoped ``(host, bare_tid)`` keys to run ids; active runs also populate alias guards."""
     runs, errors = _ledger_runs(ledger)
     if errors:
         return {}, errors
-    mapping: dict[str, str] = {}
+    mapping: dict[tuple[str, str], str] = {}
     if not hasattr(ledger, "list_attempts"):
         for run in runs:
             if isinstance(run, dict):
@@ -897,8 +943,13 @@ def _ledger_tid_to_run(
             if not isinstance(attempt, dict):
                 continue
             tid = str(attempt.get("terminal_id") or "").strip()
-            if tid:
-                _remember_terminal_owner(mapping, tid, run_id, active_set)
+            if not tid:
+                continue
+            for host_key in _attempt_host_keys(attempt):
+                _remember_terminal_owner(mapping, host_key, run_id, active_set)
+            if run_id in active_set and active_alias_owners is not None:
+                for alias in _lookup_keys(tid):
+                    active_alias_owners.setdefault(alias, run_id)
     return mapping, []
 
 
@@ -906,8 +957,9 @@ def _merge_ledger_ownership(
     view: Any,
     active_set: set[str],
     active_ids: list[str] | None,
-    mapping: dict[str, str],
+    mapping: dict[tuple[str, str], str],
     known_runs: set[str],
+    active_alias_owners: dict[str, str] | None = None,
 ) -> None:
     runs, _errors = _ledger_runs(view)
     for run in runs:
@@ -922,9 +974,9 @@ def _merge_ledger_ownership(
             active_set.add(run_id)
             if active_ids is not None:
                 active_ids.append(run_id)
-    extra, _map_errors = _ledger_tid_to_run(view, active_set, None)
-    for tid, run_id in extra.items():
-        _remember_terminal_owner(mapping, tid, run_id, active_set)
+    extra, _map_errors = _ledger_tid_to_run(view, active_set, None, active_alias_owners)
+    for host_key, run_id in extra.items():
+        _remember_terminal_owner(mapping, host_key, run_id, active_set)
 
 
 def _unquote_assignment(value: str) -> str:
@@ -992,9 +1044,10 @@ def _bind_foreign_ledgers(
     cache: dict[str, Any],
     active_set: set[str],
     active_ids: list[str] | None,
-    mapping: dict[str, str],
+    mapping: dict[tuple[str, str], str],
     known_runs: set[str],
     errors: list[str],
+    active_alias_owners: dict[str, str] | None = None,
 ) -> bool:
     """Load ledgers named by the terminal. False when one cannot be read."""
     readable = True
@@ -1007,7 +1060,9 @@ def _bind_foreign_ledgers(
             readable = False
             continue
         if isinstance(cached, _LedgerView):
-            _merge_ledger_ownership(cached, active_set, active_ids, mapping, known_runs)
+            _merge_ledger_ownership(
+                cached, active_set, active_ids, mapping, known_runs, active_alias_owners,
+            )
             continue
         path = Path(key)
         if path.is_symlink():
@@ -1024,7 +1079,9 @@ def _bind_foreign_ledgers(
         if not isinstance(view, _LedgerView):
             view = _LedgerView([], {})
         cache[key] = view
-        _merge_ledger_ownership(view, active_set, active_ids, mapping, known_runs)
+        _merge_ledger_ownership(
+            view, active_set, active_ids, mapping, known_runs, active_alias_owners,
+        )
     return readable
 
 
@@ -1170,14 +1227,35 @@ def _reload_active_runs(
     return True
 
 
-def _owner_run_ids(idents: list[str], mapping: dict[str, str]) -> list[str]:
-    """Every run that owns any alias. The first hit must not hide an active one."""
+def _owner_run_ids(
+    idents: list[str],
+    mapping: dict[tuple[str, str], str],
+    active_alias_owners: dict[str, str] | None = None,
+) -> list[str]:
+    """Host-scoped owners for ``idents``, plus conservative active-run alias guards."""
     owners: list[str] = []
+    # Determine the terminal's host scope: if any identifier is machine-qualified, its bare id
+    # belongs to that remote host and must NEVER be matched against completed local attempts.
+    qualified_hosts: list[str] = []
     for ident in idents:
-        for key in _lookup_keys(ident):
-            owner = mapping.get(key, "")
+        if _is_machine_qualified(ident):
+            host, _bare = _terminal_host_and_bare(ident)
+            if host and host not in qualified_hosts:
+                qualified_hosts.append(host)
+    default_host = qualified_hosts[0] if qualified_hosts else "local"
+    for ident in idents:
+        host, bare = _terminal_host_and_bare(ident, default_host=default_host)
+        if bare:
+            owner = mapping.get((host, bare), "")
+            if not owner:
+                owner = mapping.get(("remote", bare), "")
             if owner and owner not in owners:
                 owners.append(owner)
+        if active_alias_owners:
+            for alias in _lookup_keys(ident):
+                active_owner = active_alias_owners.get(alias, "")
+                if active_owner and active_owner not in owners:
+                    owners.append(active_owner)
     return owners
 
 
@@ -1227,18 +1305,35 @@ def _scan_finished_terminals(
         return [], errors
 
     known_runs.clear()
-    tid_to_run, remap_errors = _ledger_tid_to_run(ledger, active_set, known_runs)
+    active_alias_owners: dict[str, str] = {}
+    tid_to_run, remap_errors = _ledger_tid_to_run(ledger, active_set, known_runs, active_alias_owners)
     if remap_errors:
         return [], errors + remap_errors
     batch_tids = protected_tids or set()
     consulted = set(known_db_paths or ())
     ledger_cache: dict[str, Any] = {}
 
+    # Pass 1: discover and merge ALL foreign ledgers referenced anywhere in the inventory before
+    # classifying any terminal, so ownership protection never depends on inventory row order.
+    raw_terms = [term for term in (terminals or []) if isinstance(term, dict)]
+    unreadable_ledgers: set[str] = set()
+    for term in raw_terms:
+        term_db_paths = _ledger_db_paths_from_term(term)
+        if not term_db_paths:
+            continue
+        if not _bind_foreign_ledgers(
+            term_db_paths, consulted, ledger_cache, active_set, active_ids,
+            tid_to_run, known_runs, errors, active_alias_owners,
+        ):
+            for raw_path in term_db_paths:
+                key = _path_key(Path(raw_path))
+                if ledger_cache.get(key) is False:
+                    unreadable_ledgers.add(key)
+
+    # Pass 2: classify finished candidates against the complete merged ownership snapshot.
     items: list[PruneItem] = []
     seen_tids: set[str] = set()
-    for term in terminals or []:
-        if not isinstance(term, dict):
-            continue
+    for term in raw_terms:
         if str(term.get("state") or "").strip().lower() != "finished":
             continue
         idents = _terminal_idents(term)
@@ -1254,21 +1349,19 @@ def _scan_finished_terminals(
         is_hf = name.startswith("hf-")
         if not is_hf and not include_all:
             continue
-        command_text = _terminal_command_text(term)
-        if not _bind_foreign_ledgers(
-            _ledger_db_paths_from_term(term), consulted, ledger_cache, active_set, active_ids,
-            tid_to_run, known_runs, errors,
-        ):
+        term_db_paths = _ledger_db_paths_from_term(term)
+        if any(_path_key(Path(raw_path)) in unreadable_ledgers for raw_path in term_db_paths):
             continue
         if any(key in batch_tids for key in ident_keys):
             continue
+        command_text = _terminal_command_text(term)
         cmd_ids: list[str] = []
         for match in _HFLOW_RUN_ID_RE.finditer(command_text):
             cmd_run_id = match.group(1).strip()
             if cmd_run_id and cmd_run_id not in cmd_ids:
                 cmd_ids.append(cmd_run_id)
         owners = list(cmd_ids)
-        for run_id in _owner_run_ids(idents, tid_to_run):
+        for run_id in _owner_run_ids(idents, tid_to_run, active_alias_owners):
             if run_id not in owners:
                 owners.append(run_id)
         if any(run_id in active_set for run_id in owners):
@@ -1695,7 +1788,11 @@ def _combine_ledger_views(views: list[_LedgerView]) -> _LedgerView:
 
 
 def _open_ledgers(db_paths: list[Path], ledger: Any) -> tuple[Any, list[str], bool]:
-    """Open every ledger. A missing file is fine; one unreadable file blocks prune."""
+    """Open every ledger. A missing file is fine; one unreadable file blocks prune.
+
+    Always records every configured ``db_paths`` entry in ``sources`` so later
+    ``reload_from_disk()`` calls discover configured ledgers created after startup.
+    """
     if ledger is not None:
         return ledger, [], False
     loaded: list[tuple[Path, _LedgerView]] = []
@@ -1707,9 +1804,11 @@ def _open_ledgers(db_paths: list[Path], ledger: Any) -> tuple[Any, list[str], bo
             return None, errors, True
         if isinstance(view, _LedgerView):
             loaded.append((db_path, view))
+    sources = tuple(_path_key(path) for path in db_paths)
     if not loaded:
-        return None, errors, False
-    sources = tuple(_path_key(path) for path, _view in loaded)
+        if not sources:
+            return None, errors, False
+        return _LedgerView([], {}, sources=sources), errors, False
     if len(loaded) == 1:
         chosen = loaded[0][1]
     else:
@@ -2392,54 +2491,50 @@ def _collect(
         finished_items = [item for item in items if item.kind == "finished_terminal"]
         if finished_items:
             remover = rm_terminal_fn or _default_rm_terminal
-            removable = _reload_active_runs(opened, runs_dirs, active_set, active_ids, errors)
-            still_paths: set[str] = set()
-            if not removable:
-                errors.append("finished terminal ownership recheck failed")
-            else:
+            # Re-verify ownership immediately before EACH individual removal so a run becoming
+            # active between removals (or in a newly-created ledger) is never stripped of its terminal.
+            for item in finished_items:
+                if not _reload_active_runs(opened, runs_dirs, active_set, active_ids, errors):
+                    errors.append("finished terminal ownership recheck failed")
+                    break
                 fresh_batches, batch_blocked_now = _open_batch_terminal_ids(errors)
                 if batch_blocked_now:
-                    removable = False
+                    break
+                still_items, still_errors = _scan_finished_terminals(
+                    opened,
+                    active_set,
+                    include_all=bool(policy.include_all_finished_terminals),
+                    list_all_terminals_fn=all_lister,
+                    now=time.time(),
+                    protected_tids=fresh_batches,
+                    ownership_blocked=False,
+                    known_db_paths=known_db_paths,
+                    active_ids=active_ids,
+                    refresh_active=refresh_active,
+                )
+                errors.extend(still_errors)
+                fatal = [
+                    err for err in still_errors
+                    if err.startswith((
+                        "list terminals failed",
+                        "ledger list_runs failed",
+                        "finished terminal ownership recheck failed",
+                    ))
+                ]
+                if fatal:
+                    break
+                if item.path not in {cand.path for cand in still_items}:
+                    errors.append(f"skip active finished terminal: {item.path}")
+                    continue
+                try:
+                    removed = remover(item.path)
+                except Exception as exc:
+                    errors.append(f"remove finished terminal failed: {item.path}: {exc}")
+                    continue
+                if removed is False:
+                    errors.append(f"remove finished terminal failed: {item.path}")
                 else:
-                    still_items, still_errors = _scan_finished_terminals(
-                        opened,
-                        active_set,
-                        include_all=bool(policy.include_all_finished_terminals),
-                        list_all_terminals_fn=all_lister,
-                        now=time.time(),
-                        protected_tids=fresh_batches,
-                        ownership_blocked=False,
-                        known_db_paths=known_db_paths,
-                        active_ids=active_ids,
-                        refresh_active=refresh_active,
-                    )
-                    errors.extend(still_errors)
-                    fatal = [
-                        err for err in still_errors
-                        if err.startswith((
-                            "list terminals failed",
-                            "ledger list_runs failed",
-                            "finished terminal ownership recheck failed",
-                        ))
-                    ]
-                    if fatal:
-                        removable = False
-                    else:
-                        still_paths = {item.path for item in still_items}
-            if removable:
-                for item in finished_items:
-                    if item.path not in still_paths:
-                        errors.append(f"skip active finished terminal: {item.path}")
-                        continue
-                    try:
-                        removed = remover(item.path)
-                    except Exception as exc:
-                        errors.append(f"remove finished terminal failed: {item.path}: {exc}")
-                        continue
-                    if removed is False:
-                        errors.append(f"remove finished terminal failed: {item.path}")
-                    else:
-                        deleted += 1
+                    deleted += 1
     else:
         reclaimed = sum(max(0, item.size_bytes) for item in items)
 

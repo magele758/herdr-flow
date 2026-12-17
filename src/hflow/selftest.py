@@ -2037,10 +2037,13 @@ def _probe_shell_hygiene(
     if isinstance(terminals, dict):
         terminals = terminals.get("terminals")
     if isinstance(terminals, list):
-        finished = [row for row in terminals if isinstance(row, dict) and row.get("state") == "finished"]
+        finished = [
+            row for row in terminals
+            if isinstance(row, dict) and str(row.get("state") or "").strip().lower() == "finished"
+        ]
         counts.update(
             finished_hc=len(finished),
-            finished_hf=sum(str(row.get("name")).startswith("hf-") for row in finished),
+            finished_hf=sum(str(row.get("name") or "").strip().startswith("hf-") for row in finished),
         )
 
     warnings = [

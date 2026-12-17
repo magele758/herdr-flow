@@ -1979,6 +1979,127 @@ class PruneEngineTests(unittest.TestCase):
         self.assertEqual(_normalize_terminal_inventory({"terminals": {}}), [])
         self.assertEqual(_normalize_terminal_inventory([]), [])
 
+    def test_host_scoped_matching_order_independence_new_ledger_and_per_item_recheck(self) -> None:
+        from hflow.prune import _scan_orphan_terminals
+
+        # 1) Host-scoped matching: completed remote attempt must NOT kill unrelated live local worker,
+        #    and completed local attempt must NOT prove ownership for machine-qualified finished terminal.
+        class HostScopedLedger:
+            def list_runs(self, limit=None):
+                return [
+                    {"run_id": "run-remote-done", "status": "completed"},
+                    {"run_id": "run-local-done", "status": "completed"},
+                ]
+
+            def list_attempts(self, run_id):
+                if run_id == "run-remote-done":
+                    return [{"host": "builder", "terminal_id": "t-same"}]
+                return [{"host": "local", "terminal_id": "t-loc"}]
+
+        orphans, o_errs = _scan_orphan_terminals(
+            HostScopedLedger(),
+            set(),
+            list_terminals_fn=lambda: [
+                {"address": "t-same", "name": "hf-unrelated-local", "state": "live", "command": "codex"},
+            ],
+        )
+        self.assertEqual(o_errs, [])
+        self.assertEqual(orphans, [])
+
+        finished_remote, f_errs = _scan_finished_terminals(
+            HostScopedLedger(),
+            set(),
+            list_all_terminals_fn=lambda: [
+                {"address": "builder/t-loc", "id": "t-loc", "name": "hf-remote", "state": "finished"},
+            ],
+        )
+        self.assertEqual(f_errs, [])
+        self.assertEqual(finished_remote, [])
+
+        # 2) Foreign-ledger protection must be independent of inventory row order.
+        foreign_dir = self.root / "order-foreign"
+        foreign_ledger = Ledger(foreign_dir / "ledger.db", foreign_dir / "runs")
+        spec = ExecutionSpec("task", "project", "/repo", "title", "desc")
+        foreign_ledger.create_run(spec, run_id="run-foreign-live", base_sha="a", resolved_mode="solo")
+        foreign_ledger.update_run_status("run-foreign-live", "running")
+        foreign_db = str(foreign_dir / "ledger.db")
+        row_a = _term("t-owned-by-foreign", command="HFLOW_RUN_ID=run-foreign-live codex")
+        row_b = _term("t-mentions-db", command=f"HFLOW_LEDGER_DB={foreign_db} HFLOW_RUN_ID=run-other")
+        for ordered in ([row_a, row_b], [row_b, row_a]):
+            found, errs = _scan_finished_terminals(
+                None, set(), list_all_terminals_fn=lambda rows=ordered: rows, known_db_paths=set(),
+            )
+            self.assertEqual(errs, [])
+            self.assertEqual([item.path for item in found], ["t-mentions-db"])
+
+        # 3) Configured ledger absent at startup but created during discovery must be reloaded on recheck.
+        late_home = self.root / "late-ledger-home"
+        late_runs = late_home / "runs"
+        late_runs.mkdir(parents=True, exist_ok=True)
+        created_flag = {"done": False}
+        removed_late: list[str] = []
+
+        def discover_and_create_ledger() -> list[dict]:
+            if not created_flag["done"]:
+                created_flag["done"] = True
+                new_ledger = Ledger(late_home / "ledger.db", late_runs)
+                new_ledger.create_run(spec, run_id="run-new-active", base_sha="a", resolved_mode="solo")
+                new_ledger.update_run_status("run-new-active", "running")
+                _write(
+                    late_runs / "run-new-active" / "coordinator.pid",
+                    json.dumps({"pid": os.getpid(), "run_id": "run-new-active"}).encode(),
+                )
+            return [_term("t-new-active", command="HFLOW_RUN_ID=run-new-active codex")]
+
+        with patch("hflow.prune.hflow_home", return_value=late_home), \
+                patch.dict(os.environ, {"HC_TERMINAL_ID": "", "HFLOW_LEDGER_DB": ""}):
+            res_new = run_prune(
+                _isolated_policy(late_home),
+                apply=True,
+                list_all_terminals_fn=discover_and_create_ledger,
+                rm_terminal_fn=lambda tid: removed_late.append(tid) or True,
+            )
+        self.assertEqual(removed_late, [])
+        self.assertFalse(any(item.path == "t-new-active" for item in res_new.items))
+        self.assertTrue(res_new.ok, res_new.errors)
+
+        # 4) Per-item apply recheck: if removing item 1 activates item 2's owner, item 2 must be skipped.
+        race_home = self.root / "per-item-home"
+        race_runs = race_home / "runs"
+        race_ledger = Ledger(race_home / "ledger.db", race_runs)
+        race_ledger.create_run(spec, run_id="run-1", base_sha="a", resolved_mode="solo")
+        race_ledger.update_run_status("run-1", "completed")
+        race_ledger.create_run(spec, run_id="run-2", base_sha="a", resolved_mode="solo")
+        race_ledger.update_run_status("run-2", "completed")
+        removed_pair: list[str] = []
+
+        def rm_and_activate_second(tid: str) -> bool:
+            removed_pair.append(tid)
+            if tid == "t-first":
+                race_ledger.update_run_status("run-2", "running")
+                _write(
+                    race_runs / "run-2" / "coordinator.pid",
+                    json.dumps({"pid": os.getpid(), "run_id": "run-2"}).encode(),
+                )
+            return True
+
+        pair_terms = [
+            _term("t-first", command="HFLOW_RUN_ID=run-1 codex"),
+            _term("t-second", command="HFLOW_RUN_ID=run-2 codex"),
+        ]
+        with patch("hflow.prune.hflow_home", return_value=race_home), \
+                patch.dict(os.environ, {"HC_TERMINAL_ID": "", "HFLOW_LEDGER_DB": ""}):
+            res_pair = run_prune(
+                _isolated_policy(race_home),
+                ledger=race_ledger,
+                apply=True,
+                list_all_terminals_fn=lambda: pair_terms,
+                rm_terminal_fn=rm_and_activate_second,
+            )
+        self.assertEqual(removed_pair, ["t-first"])
+        self.assertTrue(any("skip active finished terminal: t-second" in err for err in res_pair.errors))
+        self.assertFalse(res_pair.ok)
+
 
 if __name__ == "__main__":
     unittest.main()

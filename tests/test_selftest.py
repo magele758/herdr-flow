@@ -341,6 +341,18 @@ class ShellHygieneTests(unittest.TestCase):
         self.assertEqual(check.detail, "finished_hc=1 finished_hf=1")
         run.assert_not_called()
 
+    def test_shell_hygiene_counts_finished_state_case_insensitively(self) -> None:
+        terminals = [
+            {"name": f"hf-{i}", "state": "Finished" if i % 2 == 0 else " FINISHED "}
+            for i in range(selftest.HC_FINISHED_TERMINALS_WARN_THRESHOLD)
+        ]
+        check = self._probe("1 0 init", terminals)
+        self.assertEqual(check.status, "WARN")
+        self.assertEqual(
+            check.detail,
+            f"total_zsh=0 orphan_zsh=0 gitstatusd=0 finished_hc={len(terminals)} finished_hf={len(terminals)}",
+        )
+
     def test_unavailable_process_and_terminal_probes_skip(self) -> None:
         failures = (
             OSError("unavailable"), subprocess.TimeoutExpired("probe", 5),
