@@ -2090,6 +2090,7 @@ class ResourceManager:
         preferred_host: str,
         required_capabilities: Sequence[str],
         shard_on: bool,
+        allow_fallback_local: bool = True,
     ) -> VerifyResult | None:
         """Dispatch to the pool. None means the caller should run the local shell."""
         kwargs = dict(
@@ -2105,10 +2106,21 @@ class ResourceManager:
                 run = pool.run_sharded_verification(command, work_dir, **kwargs)
             else:
                 run = pool.run_command(command, work_dir, **kwargs)
-        except (OSError, subprocess.SubprocessError):
-            return None
+        except (OSError, subprocess.SubprocessError) as exc:
+            if allow_fallback_local:
+                return None
+            return VerifyResult(
+                check_id=check_id,
+                command=command,
+                subject_sha=subject_sha,
+                status="error",
+                output_tail=f"{type(exc).__name__}: {exc}"[-4000:],
+                host=preferred_host or "remote",
+                failure_domain="remote_env_error",
+            )
         if getattr(run, "failure_domain", "") == "remote_env_error":
-            return None
+            if allow_fallback_local:
+                return None
         result = pool.to_verify_result(
             run, check_id=check_id, command=command, subject_sha=subject_sha,
         )
@@ -2195,6 +2207,7 @@ class ResourceManager:
                 subject_sha=subject_sha, check_id=check_id, timeout_secs=timeout_secs,
                 log_dir=log_dir, preferred_host=preferred,
                 required_capabilities=required_capabilities, shard_on=shard_on,
+                allow_fallback_local=bool(cfg.get("fallback_local", True)),
             )
             if remote is not None:
                 result = remote

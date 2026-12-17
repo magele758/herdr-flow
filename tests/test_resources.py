@@ -2199,3 +2199,23 @@ class CleanTreeAndVerifyOffloadTests(ResourceTestCase):
         self.assertEqual(sentinel.commands, [])
         local.assert_not_called()
 
+    def test_remote_env_error_respects_fallback_local_false(self):
+        self._write_pool(enabled=True, fallback_local=False, verify_cache_enabled=False)
+        node = [ComputeNodeStatus(host_alias="linux-a", online=True, max_slots=1)]
+        env_err = ComputeRunResult(
+            ok=False, status="error", host="linux-a",
+            failure_domain="remote_env_error", output_tail="ssh down",
+        )
+        pool = _FakePool(node, env_err)
+        with patch("hflow.resources._clean_git_tree_sha", return_value="e" * 40), \
+                patch("hflow.resources.subprocess.run") as local:
+            result = self.resources.run_verification(
+                "pytest -q", "/work", subject_sha="abc", compute_pool=pool,
+            )
+        local.assert_not_called()
+        self.assertFalse(result.passed)
+        self.assertEqual(result.status, "error")
+        self.assertEqual(result.failure_domain, "remote_env_error")
+        self.assertEqual(result.host, "linux-a")
+
+

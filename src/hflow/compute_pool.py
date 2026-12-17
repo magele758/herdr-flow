@@ -798,6 +798,17 @@ class ComputePool:
         for node in self._statuses_locked():
             alias = node.host_alias
             caps = {cap.lower() for cap in node.capabilities}
+            if node.os:
+                os_low = node.os.strip().lower()
+                caps.add(os_low)
+                if os_low == "darwin":
+                    caps.add("macos")
+                elif os_low == "macos":
+                    caps.add("darwin")
+            if node.arch:
+                caps.add(node.arch.strip().lower())
+            if node.wsl_distro:
+                caps.add("wsl")
             if (self._issues(node, now) or self._matches(excluded, alias)
                     or not required_caps.issubset(caps)):
                 continue

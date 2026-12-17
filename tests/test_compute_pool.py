@@ -609,6 +609,31 @@ class WorkspaceTransferTests(OfflinePoolTests):
         self.assertTrue(result.get("reason"), result)
         run.assert_not_called()
 
+    def test_select_node_matches_os_arch_and_macos_capability_aliases(self):
+        linux_host = FleetNode(
+            id="lin-box", host_alias="lin-box", os="linux", arch="x86_64",
+            online=True, ncpu=8, mem_free_mb=8192, disk_free_mb=40000,
+            capabilities=["python3", "playwright"],
+        )
+        mac_host = FleetNode(
+            id="mac-box", host_alias="mac-box", os="darwin", arch="arm64",
+            online=True, ncpu=8, mem_free_mb=4096, disk_free_mb=40000,
+            capabilities=["python3", "gui"],
+        )
+        pool = self.make_pool([linux_host, mac_host], Mock())
+        self.assertEqual(
+            pool.select_node(required_capabilities=["linux", "x86_64", "playwright"]).host_alias,
+            "lin-box",
+        )
+        self.assertEqual(
+            pool.select_node(required_capabilities=["macos", "arm64", "gui"]).host_alias,
+            "mac-box",
+        )
+        self.assertEqual(
+            pool.select_node(required_capabilities=["darwin", "gui"]).host_alias,
+            "mac-box",
+        )
+
 
 if __name__ == "__main__":
     unittest.main()
