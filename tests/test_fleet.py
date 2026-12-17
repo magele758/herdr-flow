@@ -1,15 +1,31 @@
+import base64
 import hashlib
 import json
 import os
 from pathlib import Path
+import shlex
 import shutil
+import stat
 import subprocess
 import tempfile
 import unittest
 from unittest.mock import Mock, patch
 
 from hflow.contracts import FleetNode
-from hflow.fleet import GitBranchHub, RemoteTmuxExecutor, sync_hflow_to_nodes
+from hflow.fleet import (
+    PROBE_SCRIPT,
+    SSH_BASE_OPTS,
+    GitBranchHub,
+    RemoteTmuxExecutor,
+    _parse_probe_output,
+    _parse_wsl_distro_list,
+    compute_capabilities_from_probe,
+    probe_node,
+    ssh_argv_for_node,
+    ssh_control_opts,
+    sync_hflow_to_nodes,
+    wrap_remote_command,
+)
 
 
 BASE_SHA = "a" * 40
@@ -647,6 +663,815 @@ class PerMachineConcurrencyTests(unittest.TestCase):
             with patch.dict(os.environ, env, clear=True):
                 cfg = FleetConfig.from_dict({})
         self.assertEqual(cfg.default_max_concurrent, 16)
+
+
+def _write_exec(path: Path, body: str) -> Path:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(body, encoding="utf-8")
+    path.chmod(0o755)
+    return path
+
+
+class ProbeAndCapabilitiesTests(unittest.TestCase):
+    def test_probe_script_syntax_and_path_and_nvm_resolution(self):
+        self.assertIn('export PATH="$HOME/.local/bin:/opt/homebrew/bin:/usr/local/bin:$PATH"', PROBE_SCRIPT)
+        self.assertIn("_nvm_dir/versions/node", PROBE_SCRIPT)
+        checked = subprocess.run(
+            ["sh", "-n", "-c", PROBE_SCRIPT],
+            capture_output=True,
+            text=True,
+            timeout=10,
+        )
+        self.assertEqual(checked.returncode, 0, checked.stderr)
+
+    @unittest.skipUnless(shutil.which("sh"), "POSIX sh required")
+    def test_probe_script_executes_with_fake_tools_and_picks_latest_nvm_node(self):
+        with tempfile.TemporaryDirectory(prefix="fleet-probe-") as directory:
+            home = Path(directory) / "home"
+            workdir = Path(directory) / "work"
+            home.mkdir()
+            workdir.mkdir()
+
+            local_bin = home / ".local" / "bin"
+            _write_exec(local_bin / "python3", '#!/bin/sh\nprintf "Python 3.12.7\\n"\n')
+            _write_exec(local_bin / "docker", "#!/bin/sh\nexit 0\n")
+            _write_exec(local_bin / "ffmpeg", "#!/bin/sh\nexit 0\n")
+            _write_exec(local_bin / "xvfb-run", "#!/bin/sh\nexit 0\n")
+
+            # v8.9.0 would sort above v22.5.0 lexicographically; numeric sort must pick v22.5.0
+            # and skip an empty/broken higher-version directory without bin/.
+            for ver in ("v8.9.0", "v18.1.0", "v22.5.0"):
+                _write_exec(
+                    home / ".nvm" / "versions" / "node" / ver / "bin" / "node",
+                    f'#!/bin/sh\nprintf "{ver}\\n"\n',
+                )
+            (home / ".nvm" / "versions" / "node" / "v99.0.0").mkdir(parents=True)
+
+            (home / ".hflow-tools" / "pw").mkdir(parents=True)
+            (home / "hflow-git-hub").mkdir(parents=True)
+
+            env = {
+                "HOME": str(home),
+                "PATH": "/usr/bin:/bin:/usr/sbin:/sbin",
+            }
+            res = subprocess.run(
+                ["sh", "-c", PROBE_SCRIPT],
+                cwd=str(workdir),
+                env=env,
+                capture_output=True,
+                text=True,
+                timeout=15,
+            )
+            self.assertEqual(res.returncode, 0, res.stderr)
+            parsed = _parse_probe_output(res.stdout)
+            self.assertTrue(parsed["ok"])
+            self.assertTrue(parsed["arch"])
+            self.assertIsInstance(parsed["disk_mb"], int)
+            self.assertGreaterEqual(parsed["disk_mb"], 0)
+            self.assertEqual(parsed["py3"], "3.12.7")
+            self.assertEqual(parsed["node"], "v22.5.0")
+            self.assertTrue(parsed["docker"])
+            self.assertTrue(parsed["ffmpeg"])
+            self.assertTrue(parsed["xvfb"])
+            self.assertTrue(parsed["playwright"])
+            self.assertTrue(parsed["git_hub"])
+
+            caps = compute_capabilities_from_probe(parsed)
+            for tag in ("python3", "node", "docker", "playwright", "xvfb", "ffmpeg"):
+                self.assertIn(tag, caps)
+
+            # Broken python3 shim (e.g. non-zero CLT stub) must NOT produce PY3 or python3 capability.
+            broken_home = Path(directory) / "broken-home"
+            broken_bin = broken_home / ".local" / "bin"
+            _write_exec(broken_bin / "python3", '#!/bin/sh\nprintf "xcode-select: note: missing tools\\n" >&2\nexit 1\n')
+            res_broken = subprocess.run(
+                ["sh", "-c", PROBE_SCRIPT],
+                cwd=str(workdir),
+                env={"HOME": str(broken_home), "PATH": f"{broken_bin}:/usr/bin:/bin:/usr/sbin:/sbin"},
+                capture_output=True,
+                text=True,
+                timeout=15,
+            )
+            self.assertEqual(res_broken.returncode, 0, res_broken.stderr)
+            broken_parsed = _parse_probe_output(res_broken.stdout)
+            self.assertEqual(broken_parsed["py3"], "")
+            self.assertNotIn("python3", compute_capabilities_from_probe(broken_parsed))
+
+    @unittest.skipUnless(shutil.which("sh"), "POSIX sh required")
+    def test_probe_script_playwright_marker_directories(self):
+        global_pw = shutil.which("playwright", path="/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin")
+        with tempfile.TemporaryDirectory(prefix="fleet-pw-") as directory:
+            base = Path(directory)
+            if global_pw is None:
+                empty_home = base / "empty-home"
+                empty_work = base / "empty-work"
+                empty_home.mkdir()
+                empty_work.mkdir()
+                res = subprocess.run(
+                    ["sh", "-c", PROBE_SCRIPT],
+                    cwd=str(empty_work),
+                    env={"HOME": str(empty_home), "PATH": "/usr/bin:/bin:/usr/sbin:/sbin"},
+                    capture_output=True,
+                    text=True,
+                    timeout=15,
+                )
+                self.assertEqual(res.returncode, 0, res.stderr)
+                self.assertFalse(_parse_probe_output(res.stdout)["playwright"])
+
+            markers = (
+                ("hflow_tools_pw", True, Path(".hflow-tools") / "pw"),
+                ("cache_ms_playwright", True, Path(".cache") / "ms-playwright"),
+                ("macos_cache_ms_playwright", True, Path("Library") / "Caches" / "ms-playwright"),
+                ("cwd_node_modules_playwright", False, Path("node_modules") / "playwright"),
+                ("cwd_node_modules_playwright_core", False, Path("node_modules") / "playwright-core"),
+            )
+            for label, in_home, rel_path in markers:
+                with self.subTest(marker=label):
+                    home = base / f"home-{label}"
+                    work = base / f"work-{label}"
+                    home.mkdir()
+                    work.mkdir()
+                    ((home if in_home else work) / rel_path).mkdir(parents=True)
+                    res = subprocess.run(
+                        ["sh", "-c", PROBE_SCRIPT],
+                        cwd=str(work),
+                        env={"HOME": str(home), "PATH": "/usr/bin:/bin:/usr/sbin:/sbin"},
+                        capture_output=True,
+                        text=True,
+                        timeout=15,
+                    )
+                    self.assertEqual(res.returncode, 0, res.stderr)
+                    parsed = _parse_probe_output(res.stdout)
+                    self.assertTrue(parsed["playwright"])
+                    self.assertIn("playwright", compute_capabilities_from_probe(parsed))
+
+    def test_parse_probe_output_all_fields_and_py3_formats(self):
+        sample = "\n".join(
+            [
+                "noise line without equals",
+                "OS=Linux",
+                "ARCH=x86_64",
+                "NCPU=16",
+                "LOAD1=1.25 0.90 0.80",
+                "MEM_MB=32768",
+                "DISK_MB=120450",
+                "PY3=3.12.3",
+                "NODE=v22.5.0",
+                "DOCKER=yes",
+                "PLAYWRIGHT=yes",
+                "XVFB=1",
+                "FFMPEG=true",
+                "GUI=no",
+                "HC=no",
+                "GPU=Example GPU 4090, 12, 22000",
+                "GPU=Example GPU A100, bad_util, 40000",
+                "CLI=codex",
+                "CLI=claude",
+                "CLI=codex",
+                "CLI=unknown-tool",
+                "TMUX=hf-task-1",
+                "TMUX=hf-task-1",
+                "TMUX=other-session",
+                "GIT_HUB=yes",
+                "PROBE_OK=1",
+            ]
+        )
+        parsed = _parse_probe_output(sample)
+        self.assertEqual(parsed["os"], "linux")
+        self.assertEqual(parsed["arch"], "x86_64")
+        self.assertEqual(parsed["ncpu"], 16)
+        self.assertAlmostEqual(parsed["load1"], 1.25)
+        self.assertEqual(parsed["mem"], 32768)
+        self.assertEqual(parsed["disk_mb"], 120450)
+        self.assertEqual(parsed["py3"], "3.12.3")
+        self.assertEqual(parsed["node"], "v22.5.0")
+        self.assertTrue(parsed["docker"])
+        self.assertTrue(parsed["playwright"])
+        self.assertTrue(parsed["xvfb"])
+        self.assertTrue(parsed["ffmpeg"])
+        self.assertFalse(parsed["gui"])
+        self.assertFalse(parsed["hc"])
+        self.assertEqual(
+            parsed["gpus"],
+            [
+                {"name": "Example GPU 4090", "utilPct": 12, "memoryMb": 22000},
+                {"name": "Example GPU A100", "utilPct": None, "memoryMb": 40000},
+            ],
+        )
+        self.assertEqual(parsed["clis"], ["codex", "claude"])
+        self.assertEqual(parsed["tmux"], ["hf-task-1"])
+        self.assertTrue(parsed["git_hub"])
+        self.assertTrue(parsed["ok"])
+
+        # PY3 prefixed with "Python " is normalized to bare version.
+        prefixed = _parse_probe_output("PY3=Python 3.12.3\nDISK_MB=not-a-num\nNCPU=bad\nPROBE_OK=0\n")
+        self.assertEqual(prefixed["py3"], "3.12.3")
+        self.assertIsNone(prefixed["disk_mb"])
+        self.assertIsNone(prefixed["ncpu"])
+        self.assertFalse(prefixed["ok"])
+
+    def test_compute_capabilities_from_probe_tags_fallbacks_and_negatives(self):
+        full = compute_capabilities_from_probe(
+            {
+                "os": "linux",
+                "py3": "3.12.3",
+                "node": "v22.5.0",
+                "docker": True,
+                "playwright": "yes",
+                "xvfb": "1",
+                "ffmpeg": "true",
+                "gui": True,
+                "gpus": [{"name": "Example GPU", "utilPct": 5}],
+                "wsl_distro": "Ubuntu-24.04",
+            }
+        )
+        self.assertEqual(
+            full,
+            ["python3", "node", "docker", "playwright", "xvfb", "ffmpeg", "gui", "gpu", "wsl"],
+        )
+
+        # Darwin/macOS fallback when "gui" key is absent vs explicitly False.
+        self.assertEqual(compute_capabilities_from_probe({"os": "darwin"}), ["gui"])
+        self.assertEqual(compute_capabilities_from_probe({"os": "macos"}), ["gui"])
+        self.assertEqual(compute_capabilities_from_probe({"os": "darwin", "gui": False}), [])
+        self.assertEqual(compute_capabilities_from_probe({"os": "linux"}), [])
+
+        # WSL via boolean flag without wsl_distro.
+        self.assertEqual(compute_capabilities_from_probe({"wsl": True}), ["wsl"])
+
+        # Negative / empty / sentinel values emit nothing.
+        empty = compute_capabilities_from_probe(
+            {
+                "os": "linux",
+                "py3": "unknown",
+                "node": "none",
+                "docker": "no",
+                "playwright": False,
+                "xvfb": "0",
+                "ffmpeg": "",
+                "gui": "false",
+                "gpus": [],
+                "wsl": False,
+                "wsl_distro": "   ",
+            }
+        )
+        self.assertEqual(empty, [])
+        self.assertEqual(compute_capabilities_from_probe({"py3": "no", "node": "0"}), [])
+        self.assertEqual(compute_capabilities_from_probe(None), [])  # type: ignore[arg-type]
+
+
+class SshControlAndWslWrapTests(unittest.TestCase):
+    def test_ssh_base_opts_unchanged(self):
+        self.assertEqual(
+            SSH_BASE_OPTS,
+            (
+                "-o",
+                "BatchMode=yes",
+                "-o",
+                "ConnectTimeout=5",
+                "-o",
+                "StrictHostKeyChecking=accept-new",
+            ),
+        )
+
+    def test_ssh_control_opts_enable_disable_and_private_dir(self):
+        self.assertEqual(ssh_control_opts(False), [])
+
+        for disabled in ("0", "false", "off", "no", "OFF", "False"):
+            with self.subTest(env_flag=disabled):
+                with patch.dict(os.environ, {"HFLOW_SSH_CONTROL_MASTER": disabled}):
+                    self.assertEqual(ssh_control_opts(True), [])
+
+        with tempfile.TemporaryDirectory(dir="/tmp", prefix="hfcm-") as ctrl_dir:
+            target = Path(ctrl_dir) / "sock"
+            target.mkdir(mode=0o755)
+            target.chmod(0o755)
+            env = {k: v for k, v in os.environ.items() if k != "HFLOW_SSH_CONTROL_MASTER"}
+            env["HFLOW_SSH_CONTROL_DIR"] = str(target)
+            with patch.dict(os.environ, env, clear=True):
+                opts = ssh_control_opts(True)
+            self.assertEqual(opts[:4], ["-o", "ControlMaster=auto", "-o", "ControlPersist=120"])
+            self.assertEqual(opts[4], "-o")
+            self.assertEqual(opts[5], f"ControlPath={target / '%C'}")
+            mode = stat.S_IMODE(os.lstat(target).st_mode)
+            self.assertEqual(mode, 0o700)
+
+            # Default path (no HFLOW_SSH_CONTROL_DIR override) also yields a 0700 private ControlPath.
+            env_default = {
+                k: v
+                for k, v in os.environ.items()
+                if k not in ("HFLOW_SSH_CONTROL_MASTER", "HFLOW_SSH_CONTROL_DIR")
+            }
+            with patch.dict(os.environ, env_default, clear=True):
+                default_opts = ssh_control_opts(True)
+            self.assertEqual(default_opts[:4], ["-o", "ControlMaster=auto", "-o", "ControlPersist=120"])
+            self.assertTrue(default_opts[5].startswith("ControlPath=") and default_opts[5].endswith("/%C"))
+            default_dir = Path(default_opts[5].removeprefix("ControlPath=")).parent
+            self.assertEqual(stat.S_IMODE(os.lstat(default_dir).st_mode), 0o700)
+
+            # Symlink override must be rejected (never placed into ControlPath).
+            link = Path(ctrl_dir) / "sym"
+            link.symlink_to(target)
+            env["HFLOW_SSH_CONTROL_DIR"] = str(link)
+            with patch.dict(os.environ, env, clear=True):
+                fallback_opts = ssh_control_opts(True)
+            self.assertTrue(fallback_opts)
+            self.assertNotIn(str(link), fallback_opts[-1])
+            fallback_dir = Path(fallback_opts[-1].removeprefix("ControlPath=")).parent
+            self.assertEqual(stat.S_IMODE(os.lstat(fallback_dir).st_mode), 0o700)
+
+            # Paths with spaces, %, or >45 UTF-8 bytes must be skipped in favor of a safe ControlPath.
+            for unsafe_dir in (
+                str(Path(ctrl_dir) / "has space"),
+                str(Path(ctrl_dir) / "pct%dir"),
+                "/tmp/" + "x" * 60,
+            ):
+                with self.subTest(unsafe_dir=unsafe_dir):
+                    env["HFLOW_SSH_CONTROL_DIR"] = unsafe_dir
+                    with patch.dict(os.environ, env, clear=True):
+                        safe_opts = ssh_control_opts(True)
+                    self.assertTrue(safe_opts)
+                    self.assertNotIn(unsafe_dir, safe_opts[-1])
+                    cp_dir = safe_opts[-1].removeprefix("ControlPath=").removesuffix("/%C")
+                    self.assertLessEqual(len(os.fsencode(cp_dir)), 45)
+
+    def test_wrap_remote_command_passthrough_quoting_and_distro_validation(self):
+        raw = "echo 'hi' && printf \"%s\\n\" \"$HOME\""
+        self.assertEqual(wrap_remote_command(raw), raw)
+        self.assertEqual(wrap_remote_command(raw, wsl_distro=""), raw)
+        self.assertEqual(wrap_remote_command(raw, wsl_distro="   "), raw)
+
+        complex_cmd = (
+            "set -eu\n"
+            "val='a \"b\" $HOME %PATH% `uname` | ; & ^ !'\n"
+            'printf "%s\\n" "$val"\n'
+        )
+        wrapped = wrap_remote_command(complex_cmd, wsl_distro="Ubuntu-24.04")
+        prefix = 'wsl -d Ubuntu-24.04 -- bash -c "'
+        self.assertTrue(wrapped.startswith(prefix), wrapped)
+        self.assertTrue(wrapped.endswith('"'), wrapped)
+        inner_arg = wrapped[len(prefix) : -1]
+        self.assertTrue(inner_arg.startswith("bash <(echo "))
+        self.assertTrue(inner_arg.endswith(" | base64 -d)"))
+        for forbidden in ("%", "$", "'", '"', "`", "\n", "\r", ";"):
+            self.assertNotIn(forbidden, inner_arg)
+        b64 = inner_arg[len("bash <(echo ") : -len(" | base64 -d)")]
+        self.assertEqual(base64.b64decode(b64).decode("utf-8"), complex_cmd)
+
+        for bad_distro in ("Ubuntu; id", "Ubuntu 24", "../evil", "$(id)", "a&b", "a|b", "-leading-dash"):
+            with self.subTest(bad_distro=bad_distro):
+                with self.assertRaises(ValueError):
+                    wrap_remote_command("echo ok", wsl_distro=bad_distro)
+
+    @unittest.skipUnless(shutil.which("bash") and shutil.which("sh"), "bash and sh required")
+    def test_wrap_remote_command_executes_multiline_script_with_binary_stdin_and_exit_code(self):
+        with tempfile.TemporaryDirectory(prefix="fleet-wrap-") as directory:
+            out_file = Path(directory) / "stdin.bin"
+            script = "\n".join(
+                [
+                    "set -e",
+                    f"cat > {shlex.quote(str(out_file))}",
+                    "msg='quoted \"$HOME\" | pipe'",
+                    'printf "%s\\n" "$msg" | tr "a-z" "A-Z"',
+                    "exit 37",
+                ]
+            )
+            wrapped = wrap_remote_command(script, wsl_distro="Ubuntu-24.04")
+            prefix = "wsl -d Ubuntu-24.04 -- "
+            self.assertTrue(wrapped.startswith(prefix))
+            unwrapped = wrapped[len(prefix) :]
+            payload = b"\x00\x01hello binary\nline 2 \xff\xfe\n"
+            res = subprocess.run(
+                ["sh", "-c", unwrapped],
+                input=payload,
+                capture_output=True,
+                timeout=10,
+            )
+            self.assertEqual(res.returncode, 37, res.stderr)
+            self.assertEqual(out_file.read_bytes(), payload)
+            self.assertEqual(res.stdout.decode("utf-8").strip(), 'QUOTED "$HOME" | PIPE')
+
+    def test_ssh_argv_for_node_builds_exact_argv(self):
+        self.assertEqual(
+            ssh_argv_for_node("linux-node", "echo ok"),
+            ["ssh", *SSH_BASE_OPTS, "--", "linux-node", "echo ok"],
+        )
+
+        wrapped = wrap_remote_command("echo ok", wsl_distro="Ubuntu-24.04")
+        self.assertEqual(
+            ssh_argv_for_node("win-node", "echo ok", wsl_distro="Ubuntu-24.04"),
+            ["ssh", *SSH_BASE_OPTS, "--", "win-node", wrapped],
+        )
+
+        with tempfile.TemporaryDirectory(dir="/tmp", prefix="hfcm-") as ctrl_dir:
+            env = {k: v for k, v in os.environ.items() if k != "HFLOW_SSH_CONTROL_MASTER"}
+            env["HFLOW_SSH_CONTROL_DIR"] = ctrl_dir
+            with patch.dict(os.environ, env, clear=True):
+                expected_cm = ssh_control_opts(True)
+                self.assertTrue(expected_cm)
+                argv = ssh_argv_for_node(
+                    "win-node",
+                    "echo ok",
+                    wsl_distro="Ubuntu-24.04",
+                    control_master=True,
+                )
+            self.assertEqual(argv, ["ssh", *SSH_BASE_OPTS, *expected_cm, "--", "win-node", wrapped])
+
+        with patch.dict(os.environ, {"HFLOW_SSH_CONTROL_MASTER": "0"}):
+            self.assertEqual(
+                ssh_argv_for_node("linux-node", "echo ok", control_master=True),
+                ["ssh", *SSH_BASE_OPTS, "--", "linux-node", "echo ok"],
+            )
+
+
+class ProbeNodeWslFallbackTests(unittest.TestCase):
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory(prefix="fleet-hflow-home-")
+        self.addCleanup(temp.cleanup)
+        self.hflow_home = Path(temp.name)
+        patcher = patch.dict(os.environ, {"HFLOW_HOME": str(self.hflow_home)})
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+    def _sample_probe_stdout(self, *, os_name="Linux", arch="x86_64", hc="no", gui="no", gpu=False):
+        lines = [
+            f"OS={os_name}",
+            f"ARCH={arch}",
+            "NCPU=8",
+            "LOAD1=0.40",
+            "MEM_MB=16384",
+            "DISK_MB=95000",
+            "PY3=3.12.4",
+            "NODE=v22.5.0",
+            "DOCKER=yes",
+            "PLAYWRIGHT=yes",
+            "XVFB=yes",
+            "FFMPEG=yes",
+            f"GUI={gui}",
+            f"HC={hc}",
+            "CLI=codex",
+            "TMUX=hf-job-1",
+            "GIT_HUB=yes",
+            "PROBE_OK=1",
+        ]
+        if gpu:
+            lines.insert(-1, "GPU=Example RTX GPU, 15, 16384")
+        return "\n".join(lines) + "\n"
+
+    def test_probe_node_posix_success_linux_and_local_darwin(self):
+        run_linux = Mock(return_value=proc(0, stdout=self._sample_probe_stdout()))
+        node = probe_node("linux-node", hostname="linux-node.example.test", run_cmd=run_linux)
+        self.assertEqual(run_linux.call_count, 1)
+        self.assertTrue(node.online)
+        self.assertEqual(node.os, "linux")
+        self.assertEqual(node.arch, "x86_64")
+        self.assertEqual(node.disk_free_mb, 95000)
+        self.assertEqual(node.wsl_distro, "")
+        self.assertEqual(node.executor_kind, "ssh_tmux")
+        self.assertEqual(node.active_jobs, 1)
+        self.assertTrue(node.git_hub_ready)
+        self.assertEqual(
+            node.capabilities,
+            ["python3", "node", "docker", "playwright", "xvfb", "ffmpeg"],
+        )
+
+        run_local = Mock(
+            return_value=proc(0, stdout=self._sample_probe_stdout(os_name="Darwin", arch="arm64", hc="yes", gui="yes"))
+        )
+        local = probe_node("local", is_local=True, run_cmd=run_local)
+        self.assertEqual(run_local.call_args.args[0][:2], ["bash", "-c"])
+        self.assertTrue(local.online)
+        self.assertEqual(local.os, "darwin")
+        self.assertEqual(local.arch, "arm64")
+        self.assertEqual(local.executor_kind, "herdr")
+        self.assertEqual(local.wsl_distro, "")
+        self.assertIn("gui", local.capabilities)
+
+    def test_probe_node_windows_wsl_fallback_parses_utf16le_and_skips_utility_distros(self):
+        # Windows `wsl -l -q` emits UTF-16LE with BOM and NUL bytes; utility distros must be skipped.
+        raw_utf16_str = (
+            "\ufeffdocker-desktop\r\n"
+            "docker-desktop-data\r\n"
+            "rancher-desktop\r\n"
+            "* Ubuntu-24.04\r\n"
+            "ExampleLinux\r\n"
+        ).encode("utf-16-le").decode("utf-8", errors="replace")
+        self.assertEqual(_parse_wsl_distro_list(raw_utf16_str), ["Ubuntu-24.04", "ExampleLinux"])
+
+        wsl_probe_out = self._sample_probe_stdout(os_name="Linux", arch="x86_64", gpu=True)
+        run = Mock(
+            side_effect=[
+                proc(1, stderr="'set' is not recognized as an internal or external command"),
+                proc(0, stdout=raw_utf16_str),
+                proc(0, stdout=wsl_probe_out),
+            ]
+        )
+        node = probe_node("win-node", hostname="win-node.example.test", run_cmd=run)
+        self.assertEqual(run.call_count, 3)
+        self.assertEqual(run.call_args_list[1].args[0], ["ssh", *SSH_BASE_OPTS, "--", "win-node", "wsl -l -q"])
+        wsl_probe_argv = run.call_args_list[2].args[0]
+        self.assertEqual(wsl_probe_argv[:-1], ["ssh", *SSH_BASE_OPTS, "--", "win-node"])
+        self.assertTrue(wsl_probe_argv[-1].startswith('wsl -d Ubuntu-24.04 -- bash -c "bash <(echo '))
+
+        self.assertTrue(node.online)
+        self.assertEqual(node.os, "linux")
+        self.assertEqual(node.executor_kind, "ssh_wsl")
+        self.assertEqual(node.wsl_distro, "Ubuntu-24.04")
+        self.assertEqual(node.arch, "x86_64")
+        self.assertEqual(node.disk_free_mb, 95000)
+        self.assertEqual(node.gpus, [{"name": "Example RTX GPU", "utilPct": 15, "memoryMb": 16384}])
+        self.assertIn("gpu", node.capabilities)
+        self.assertIn("wsl", node.capabilities)
+
+    def test_probe_node_configured_host_wsl_distros_skips_posix_and_list_probes(self):
+        (self.hflow_home / "config.json").write_text(
+            json.dumps({"compute_pool": {"host_wsl_distros": {"wsl-box": "ExampleLinux"}}}),
+            encoding="utf-8",
+        )
+        run = Mock(return_value=proc(0, stdout=self._sample_probe_stdout(arch="x86_64")))
+        node = probe_node("wsl-box", hostname="wsl-box.example.test", run_cmd=run)
+        self.assertEqual(run.call_count, 1)
+        argv = run.call_args.args[0]
+        self.assertEqual(argv[:-1], ["ssh", *SSH_BASE_OPTS, "--", "wsl-box"])
+        self.assertTrue(argv[-1].startswith('wsl -d ExampleLinux -- bash -c "bash <(echo '))
+        self.assertTrue(node.online)
+        self.assertEqual(node.os, "linux")
+        self.assertEqual(node.executor_kind, "ssh_wsl")
+        self.assertEqual(node.wsl_distro, "ExampleLinux")
+        self.assertIn("wsl", node.capabilities)
+
+    def test_probe_node_ssh_255_returns_offline_without_wsl_fallback(self):
+        run = Mock(return_value=proc(255, stderr="ssh: connect to host win-node: Connection timed out"))
+        node = probe_node("win-node", run_cmd=run)
+        self.assertEqual(run.call_count, 1)
+        self.assertFalse(node.online)
+        self.assertEqual(node.wsl_distro, "")
+        self.assertEqual(node.executor_kind, "ssh_tmux")
+
+
+class RemoteTmuxExecutorWslTests(unittest.TestCase):
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory(prefix="fleet-wsl-")
+        self.addCleanup(temp.cleanup)
+        self.root = Path(temp.name)
+        self.home = self.root / "home"
+        self.home.mkdir()
+        self.work = self.home / "work dir"
+        self.work.mkdir()
+        self.ready = self.work / "ready"
+        self.hflow_home = self.root / "hflow-home"
+        self.hflow_home.mkdir()
+        patcher = patch.dict(os.environ, {"HFLOW_HOME": str(self.hflow_home)})
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+        _write_exec(
+            self.home / "tmux",
+            "#!/bin/sh\n"
+            'case "$1" in\n'
+            '  new-session)\n'
+            '    cd "$6" || exit 1\n'
+            '    shift 6\n'
+            '    if [ ! -f "$HOME/running" ]; then\n'
+            '      "$@"\n'
+            '    fi\n'
+            '    exit 0;;\n'
+            '  has-session)\n'
+            '    [ "$3" = "=hf-wsl" ] && [ -f "$HOME/running" ];;\n'
+            '  send-keys)\n'
+            '    printf "%s\\n" "$*" >> "$HOME/send.log"\n'
+            '    exit 0;;\n'
+            '  kill-session)\n'
+            '    printf "%s\\n" "$*" >> "$HOME/kill.log"\n'
+            '    exit 0;;\n'
+            '  capture-pane)\n'
+            '    printf "pane output\\n"\n'
+            '    exit 0;;\n'
+            'esac\n',
+        )
+
+    def _make_wsl_runner(self, expected_host: str, expected_distro: str):
+        recorded: list[list[str]] = []
+
+        def run_wsl_ssh(argv, timeout=None):
+            recorded.append(list(argv))
+            self.assertEqual(argv[0], "ssh")
+            self.assertEqual(argv[-2], expected_host)
+            prefix = f"wsl -d {expected_distro} -- "
+            self.assertTrue(argv[-1].startswith(prefix), argv[-1])
+            unwrapped = argv[-1][len(prefix) :]
+            return shell(
+                unwrapped,
+                self.home,
+                timeout or 15,
+                {"PATH": f"{self.home}{os.pathsep}{os.environ['PATH']}"},
+            )
+
+        return Mock(side_effect=run_wsl_ssh), recorded
+
+    @unittest.skipUnless(shutil.which("bash") and shutil.which("sh"), "bash and sh required")
+    def test_wsl_distro_explicit_arg_end_to_end_lifecycle(self):
+        run, recorded = self._make_wsl_runner("win-node", "Ubuntu-24.04")
+        executor = RemoteTmuxExecutor(run_cmd=run)
+
+        launch = executor.spawn(
+            "win-node",
+            "hf-wsl",
+            "~/work dir",
+            "printf 'wsl worker line\\n'; touch wsl-ran",
+            str(self.ready),
+            attempt_id="att-wsl-1",
+            wsl_distro="Ubuntu-24.04",
+        )
+        self.assertTrue(launch["ok"], launch)
+        self.assertTrue((self.work / "wsl-ran").exists())
+
+        poll = executor.poll("win-node", "hf-wsl", launch["ready_file"], "att-wsl-1", wsl_distro="Ubuntu-24.04")
+        self.assertEqual((poll["status"], poll["ok"], poll["exit_code"]), ("completed", True, 0))
+        self.assertEqual(executor.status("win-node", "hf-wsl", str(self.ready), wsl_distro="Ubuntu-24.04"), "READY")
+
+        log_text = executor.read_log("win-node", "hf-wsl", launch["ready_file"], lines=20, wsl_distro="Ubuntu-24.04")
+        self.assertIn("wsl worker line", log_text)
+
+        self.assertTrue(executor.send("win-node", "hf-wsl", "continue", wsl_distro="Ubuntu-24.04"))
+        send_log = (self.home / "send.log").read_text(encoding="utf-8")
+        self.assertIn("continue", send_log)
+        self.assertIn("Enter", send_log)
+
+        self.assertTrue(executor.kill("win-node", "hf-wsl", wsl_distro="Ubuntu-24.04"))
+        self.assertIn("=hf-wsl", (self.home / "kill.log").read_text(encoding="utf-8"))
+        self.assertGreaterEqual(len(recorded), 6)
+
+    @unittest.skipUnless(shutil.which("bash") and shutil.which("sh"), "bash and sh required")
+    def test_wsl_distro_from_constructor_dict_and_config(self):
+        # 1) Constructor wsl_distros dict
+        run_dict, recorded_dict = self._make_wsl_runner("win-node", "ExampleLinux")
+        exec_dict = RemoteTmuxExecutor(run_cmd=run_dict, wsl_distros={"win-node": "ExampleLinux"})
+        launch = exec_dict.spawn("win-node", "hf-wsl", "~/work dir", "printf 'from dict\\n'", str(self.ready))
+        self.assertTrue(launch["ok"], launch)
+        self.assertEqual(exec_dict.status("win-node", "hf-wsl", str(self.ready)), "READY")
+        self.assertIn("from dict", exec_dict.read_log("win-node", "hf-wsl", launch["done_file"]))
+        self.assertTrue(exec_dict.send("win-node", "hf-wsl", "ping"))
+        self.assertTrue(exec_dict.kill("win-node", "hf-wsl"))
+        self.assertTrue(all(argv[-1].startswith("wsl -d ExampleLinux -- ") for argv in recorded_dict))
+
+        # 2) Config compute_pool.host_wsl_distros
+        (self.hflow_home / "config.json").write_text(
+            json.dumps({"compute_pool": {"host_wsl_distros": {"wsl-box": "Ubuntu-24.04"}}}),
+            encoding="utf-8",
+        )
+        run_cfg, recorded_cfg = self._make_wsl_runner("wsl-box", "Ubuntu-24.04")
+        exec_cfg = RemoteTmuxExecutor(run_cmd=run_cfg)
+        launch_cfg = exec_cfg.spawn("wsl-box", "hf-wsl", "~/work dir", "printf 'from cfg\\n'", str(self.ready))
+        self.assertTrue(launch_cfg["ok"], launch_cfg)
+        self.assertEqual(exec_cfg.poll("wsl-box", "hf-wsl", launch_cfg["done_file"])["status"], "completed")
+        self.assertEqual(exec_cfg.status("wsl-box", "hf-wsl", str(self.ready)), "READY")
+        self.assertIn("from cfg", exec_cfg.read_log("wsl-box", "hf-wsl", launch_cfg["done_file"]))
+        self.assertTrue(exec_cfg.send("wsl-box", "hf-wsl", "hello"))
+        self.assertTrue(exec_cfg.kill("wsl-box", "hf-wsl"))
+        self.assertTrue(all(argv[-1].startswith("wsl -d Ubuntu-24.04 -- ") for argv in recorded_cfg))
+
+
+class SyncFleetPathAndWslTests(unittest.TestCase):
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory(prefix="fleet-sync-ext-")
+        self.addCleanup(temp.cleanup)
+        self.root = Path(temp.name)
+        self.remote_home = self.root / "remote-home"
+        self.remote_bin = self.remote_home / ".local" / "bin"
+        self.remote_bin.mkdir(parents=True)
+        self.target = self.remote_bin / "hflow"
+        self.old = b'#!/bin/sh\nprintf "hflow 2.0.0\\n"\n'
+        self.target.write_bytes(self.old)
+        self.target.chmod(0o755)
+
+    @unittest.skipUnless(shutil.which("sh"), "POSIX sh required")
+    def test_macos_path_prepend_resolves_local_bin_python3(self):
+        # Default PATH points to a failing legacy python3; real python3 exists ONLY in $HOME/.local/bin.
+        fallback_bin = self.root / "legacy-bin"
+        _write_exec(fallback_bin / "python3", "#!/bin/sh\nprintf 'legacy python3 failed\\n' >&2\nexit 99\n")
+        _write_exec(self.remote_bin / "python3", '#!/bin/sh\nprintf "hflow 3.0.0-py312\\n"\n')
+
+        source = self.root / "hflow-src"
+        source.write_bytes(b'#!/bin/sh\n[ "$1" = "--version" ] || exit 5\nexec python3 -c "pass"\n')
+
+        install_scripts: list[str] = []
+
+        def remote_run(argv, timeout=None):
+            if argv[0] == "ssh":
+                install_scripts.append(argv[-1])
+                return shell(
+                    argv[-1],
+                    self.remote_home,
+                    timeout or 30,
+                    {"PATH": f"{fallback_bin}:/usr/bin:/bin"},
+                )
+            self.assertEqual(argv[0], "scp")
+            _, _, filename = argv[-1].rpartition("/")
+            shutil.copyfile(argv[-2], self.remote_bin / filename)
+            return proc()
+
+        node = FleetNode("mac-node", "mac-node", os="darwin", online=True)
+        result = sync_hflow_to_nodes(str(source), [node], run_cmd=Mock(side_effect=remote_run))["mac-node"]
+        self.assertTrue(result["ok"], result)
+        self.assertEqual(result["status"], "synced")
+        self.assertEqual(result["remote_version"], "hflow 3.0.0-py312")
+        self.assertTrue(
+            any('export PATH="$HOME/.local/bin:/opt/homebrew/bin:/usr/local/bin:$PATH"' in s for s in install_scripts)
+        )
+        self.assertEqual(self.target.read_bytes(), source.read_bytes())
+
+    @unittest.skipUnless(shutil.which("bash") and shutil.which("sh"), "bash and sh required")
+    def test_wsl2_stdin_streamed_sync_installs_verifies_and_never_uses_scp(self):
+        source = self.root / "hflow-wsl-src"
+        source.write_bytes(b'#!/bin/sh\n[ "$1" = "--version" ] || exit 5\nprintf "hflow 3.0.0\\n"\n')
+        expected_sha = hashlib.sha256(source.read_bytes()).hexdigest()
+
+        calls: list[tuple[list[str], bytes | None]] = []
+
+        def wsl_run(argv, timeout=None, input=None):
+            calls.append((list(argv), input))
+            self.assertEqual(argv[0], "ssh", f"scp must never be called for WSL2: {argv}")
+            self.assertEqual(argv[-2], "win-node")
+            prefix = "wsl -d Ubuntu-24.04 -- "
+            self.assertTrue(argv[-1].startswith(prefix), argv[-1])
+            unwrapped = argv[-1][len(prefix) :]
+            env = {**os.environ, "HOME": str(self.remote_home)}
+            if input is not None:
+                return subprocess.run(["sh", "-c", unwrapped], input=input, env=env, capture_output=True, timeout=timeout or 30)
+            return subprocess.run(["sh", "-c", unwrapped], env=env, capture_output=True, text=True, timeout=timeout or 30)
+
+        win_node = FleetNode("win-node", "win-node", online=True, executor_kind="ssh_wsl", wsl_distro="Ubuntu-24.04")
+        result = sync_hflow_to_nodes(str(source), [win_node], run_cmd=Mock(side_effect=wsl_run))["win-node"]
+
+        self.assertTrue(result["ok"], result)
+        self.assertEqual(result["status"], "synced")
+        self.assertEqual(result["sha256"], expected_sha)
+        self.assertEqual(result["remote_sha256"], expected_sha)
+        self.assertEqual(result["remote_version"], "hflow 3.0.0")
+        self.assertEqual(result["error"], "")
+        self.assertEqual(Path(result["rollback_path"]).read_bytes(), self.old)
+        self.assertEqual(self.target.read_bytes(), source.read_bytes())
+        self.assertEqual(set(p.name for p in self.remote_bin.iterdir()), {"hflow", "hflow.prev"})
+
+        self.assertTrue(all(argv[0] == "ssh" for argv, _ in calls))
+        streamed = [payload for _, payload in calls if payload is not None]
+        self.assertEqual(streamed, [source.read_bytes()])
+
+    @unittest.skipUnless(shutil.which("bash") and shutil.which("sh"), "bash and sh required")
+    def test_wsl2_checksum_mismatch_and_failed_version_check_rollback_and_cleanup(self):
+        source = self.root / "hflow-wsl-src"
+        source.write_bytes(b'#!/bin/sh\n[ "$1" = "--version" ] || exit 5\nprintf "hflow 3.0.0\\n"\n')
+        win_node = FleetNode("win-node", "win-node", online=True, executor_kind="ssh_wsl", wsl_distro="Ubuntu-24.04")
+
+        corrupt_stream = True
+        calls: list[list[str]] = []
+
+        def wsl_run(argv, timeout=None, input=None):
+            calls.append(list(argv))
+            self.assertEqual(argv[0], "ssh")
+            prefix = "wsl -d Ubuntu-24.04 -- "
+            self.assertTrue(argv[-1].startswith(prefix), argv[-1])
+            unwrapped = argv[-1][len(prefix) :]
+            env = {**os.environ, "HOME": str(self.remote_home)}
+            if input is not None:
+                data = b"corrupted wsl stream" if corrupt_stream else input
+                return subprocess.run(["sh", "-c", unwrapped], input=data, env=env, capture_output=True, timeout=timeout or 30)
+            return subprocess.run(["sh", "-c", unwrapped], env=env, capture_output=True, text=True, timeout=timeout or 30)
+
+        # 1) Checksum mismatch preserves existing binary and removes staging file.
+        mismatch = sync_hflow_to_nodes(str(source), [win_node], run_cmd=Mock(side_effect=wsl_run))["win-node"]
+        self.assertFalse(mismatch["ok"])
+        self.assertEqual(mismatch["status"], "checksum_mismatch")
+        self.assertNotEqual(mismatch["remote_sha256"], mismatch["sha256"])
+        self.assertEqual(self.target.read_bytes(), self.old)
+        self.assertEqual(set(self.remote_bin.iterdir()), {self.target})
+        self.assertEqual(len(calls), 3)  # stream upload + install + WSL cleanup
+        self.assertTrue(all(argv[0] == "ssh" for argv in calls))
+
+        # 2) Failed --version check restores previous binary and cleans staging/lock.
+        corrupt_stream = False
+        calls.clear()
+        source.write_bytes(b"#!/bin/sh\nprintf 'wsl version failed\\n' >&2\nexit 33\n")
+        failed = sync_hflow_to_nodes(str(source), [win_node], run_cmd=Mock(side_effect=wsl_run))["win-node"]
+        self.assertFalse(failed["ok"])
+        self.assertEqual(failed["status"], "failed")
+        self.assertIn("wsl version failed", failed["error"])
+        self.assertEqual(failed["remote_sha256"], failed["sha256"])
+        self.assertEqual(self.target.read_bytes(), self.old)
+        self.assertEqual(Path(failed["rollback_path"]).read_bytes(), self.old)
+        self.assertEqual(set(p.name for p in self.remote_bin.iterdir()), {"hflow", "hflow.prev"})
+        self.assertEqual(len(calls), 3)  # stream upload + install (rollback) + WSL cleanup
+        self.assertTrue(all(argv[0] == "ssh" for argv in calls))
+
+        # 3) Timeout or SSH 255 on initial WSL2 connect reports offline without running cleanup SSH.
+        for response in (subprocess.TimeoutExpired("ssh", 60), proc(255, stderr="connection refused")):
+            with self.subTest(response=response):
+                unreachable = Mock(side_effect=[response])
+                offline_res = sync_hflow_to_nodes(str(source), [win_node], run_cmd=unreachable)["win-node"]
+                self.assertFalse(offline_res["ok"])
+                self.assertEqual(offline_res["status"], "offline")
+                self.assertEqual(unreachable.call_count, 1)
 
 
 if __name__ == "__main__":

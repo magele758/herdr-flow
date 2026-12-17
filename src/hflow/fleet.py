@@ -7,6 +7,7 @@ flat module so the same source can be embedded into ``~/.local/bin/hflow``.
 from __future__ import annotations
 
 from concurrent.futures import ThreadPoolExecutor
+import base64
 import fnmatch
 import json
 import os
@@ -15,7 +16,9 @@ import posixpath
 import re
 import shlex
 import socket
+import stat
 import subprocess
+import tempfile
 from typing import Any, Callable, Sequence
 
 try:
@@ -59,19 +62,45 @@ KNOWN_CLIS: tuple[str, ...] = ("codex", "claude", "agy", "grok", "omp", "cursor-
 
 _SLUG_UNSAFE = re.compile(r"[^A-Za-z0-9._-]+")
 _SAFE_PIECE = re.compile(r"^[A-Za-z0-9._-]+$")
+_SAFE_WSL_DISTRO = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]*$")
 _SAFE_HUB_BASE = re.compile(r"^~(?:/[A-Za-z0-9._-]+)+$|^/(?:[A-Za-z0-9._-]+/?)+$")
 _OBJECT_ID = re.compile(r"(?:[0-9a-f]{40}|[0-9a-f]{64})", re.IGNORECASE)
 _ATTEMPT_REFS = "refs/hflow/attempts/"
+_WSL_UTILITY_DISTROS: frozenset[str] = frozenset({
+    "docker-desktop",
+    "docker-desktop-data",
+    "rancher-desktop",
+    "rancher-desktop-data",
+})
+_SSH_CONTROL_DISABLED: frozenset[str] = frozenset({"0", "false", "no", "off"})
+
+_REMOTE_PATH_PREPEND = r"""export PATH="$HOME/.local/bin:/opt/homebrew/bin:/usr/local/bin:$PATH"
+_nvm_dir="${NVM_DIR:-$HOME/.nvm}"
+if [ -d "$_nvm_dir/versions/node" ]; then
+  _nvm_ver=$(
+    for _d in "$_nvm_dir"/versions/node/*; do
+      [ -d "$_d/bin" ] || continue
+      basename "$_d"
+    done 2>/dev/null \
+    | awk '{ orig=$0; sub(/^v/, "", $0); split($0, a, "."); if (a[1] ~ /^[0-9]+$/) printf "%06d.%06d.%06d %s\n", a[1]+0, a[2]+0, a[3]+0, orig }' \
+    | LC_ALL=C sort | tail -n 1 | awk '{print $2}'
+  )
+  if [ -n "$_nvm_ver" ] && [ -d "$_nvm_dir/versions/node/$_nvm_ver/bin" ]; then
+    export PATH="$_nvm_dir/versions/node/$_nvm_ver/bin:$PATH"
+  fi
+fi
+"""
 
 RunCmd = Callable[..., Any]
 
-_PROBE_TEMPLATE = r"""set +e
-os=$(uname -s 2>/dev/null || echo unknown)
+_PROBE_TEMPLATE = "set +e\n" + _REMOTE_PATH_PREPEND + r"""os=$(uname -s 2>/dev/null || echo unknown)
 printf '%s\n' "OS=$os"
+arch=$(uname -m 2>/dev/null || echo unknown)
+printf '%s\n' "ARCH=$arch"
 if [ "$os" = "Darwin" ]; then
   printf '%s\n' "NCPU=$(sysctl -n hw.ncpu 2>/dev/null)"
   printf '%s\n' "LOAD1=$(sysctl -n vm.loadavg 2>/dev/null | awk '{gsub(/[{}]/, "", $0); print $1}')"
-  pages=$(vm_stat 2>/dev/null | awk '/Pages free/ {gsub(/\./, "", $3); print $3}')
+  pages=$(vm_stat 2>/dev/null | awk '/Pages (free|inactive|speculative):/ {gsub(/\./, "", $NF); sum += $NF} END {if (sum > 0) print sum}')
   psize=$(sysctl -n hw.pagesize 2>/dev/null || echo 4096)
   if [ -n "$pages" ] && [ -n "$psize" ]; then
     printf '%s\n' "MEM_MB=$((pages * psize / 1024 / 1024))"
@@ -80,6 +109,44 @@ else
   printf '%s\n' "NCPU=$(nproc 2>/dev/null || getconf _NPROCESSORS_ONLN 2>/dev/null)"
   printf '%s\n' "LOAD1=$(awk '{print $1}' /proc/loadavg 2>/dev/null)"
   printf '%s\n' "MEM_MB=$(awk '/MemAvailable:/ {printf "%d", $2/1024}' /proc/meminfo 2>/dev/null)"
+fi
+disk_mb=$(df -Pm / 2>/dev/null | awk 'NR==2 {print $(NF-2)}')
+[ -n "$disk_mb" ] && printf '%s\n' "DISK_MB=$disk_mb"
+if command -v python3 >/dev/null 2>&1; then
+  if py3_out=$(python3 --version 2>&1); then
+    py3_ver=$(printf '%s\n' "$py3_out" | awk 'NR==1 && $1 == "Python" && $2 ~ /^[0-9]/ {print $2}')
+    [ -n "$py3_ver" ] && printf '%s\n' "PY3=$py3_ver"
+  fi
+fi
+if command -v node >/dev/null 2>&1; then
+  if node_out=$(node -v 2>/dev/null); then
+    node_ver=$(printf '%s\n' "$node_out" | awk 'NR==1 && $1 ~ /^v?[0-9]/ {print $1}')
+    [ -n "$node_ver" ] && printf '%s\n' "NODE=$node_ver"
+  fi
+fi
+if command -v docker >/dev/null 2>&1; then printf '%s\n' "DOCKER=yes"; else printf '%s\n' "DOCKER=no"; fi
+pw=no
+if command -v playwright >/dev/null 2>&1 \
+  || [ -d "$HOME/.hflow-tools/pw/node_modules/playwright" ] \
+  || [ -d "$HOME/.hflow-tools/pw/node_modules/playwright-core" ] \
+  || [ -d "$HOME/.hflow-tools/pw" ] \
+  || [ -d "$HOME/.cache/ms-playwright" ] \
+  || [ -d "$HOME/Library/Caches/ms-playwright" ] \
+  || [ -d "node_modules/playwright" ] \
+  || [ -d "node_modules/playwright-core" ]; then
+  pw=yes
+fi
+printf '%s\n' "PLAYWRIGHT=$pw"
+if command -v xvfb-run >/dev/null 2>&1 || command -v Xvfb >/dev/null 2>&1; then
+  printf '%s\n' "XVFB=yes"
+else
+  printf '%s\n' "XVFB=no"
+fi
+if command -v ffmpeg >/dev/null 2>&1; then printf '%s\n' "FFMPEG=yes"; else printf '%s\n' "FFMPEG=no"; fi
+if [ "$os" = "Darwin" ] || [ -n "${DISPLAY:-}" ] || [ -n "${WAYLAND_DISPLAY:-}" ]; then
+  printf '%s\n' "GUI=yes"
+else
+  printf '%s\n' "GUI=no"
 fi
 if command -v hc >/dev/null 2>&1; then printf '%s\n' "HC=yes"; else printf '%s\n' "HC=no"; fi
 if command -v nvidia-smi >/dev/null 2>&1; then
@@ -127,7 +194,19 @@ def _probe_script_for(git_hub_base: str | None = None) -> str:
 PROBE_SCRIPT = _probe_script_for("~/hflow-git-hub")
 
 
-def _default_run_cmd(argv: Sequence[str], timeout: int | None = None) -> subprocess.CompletedProcess[str]:
+def _default_run_cmd(
+    argv: Sequence[str],
+    timeout: int | None = None,
+    *,
+    input: bytes | None = None,
+) -> subprocess.CompletedProcess[Any]:
+    if input is not None:
+        return subprocess.run(
+            list(argv),
+            capture_output=True,
+            input=input,
+            timeout=timeout,
+        )
     return subprocess.run(
         list(argv),
         capture_output=True,
@@ -138,8 +217,21 @@ def _default_run_cmd(argv: Sequence[str], timeout: int | None = None) -> subproc
     )
 
 
-def _call(run_cmd: RunCmd | None, argv: Sequence[str], timeout: int | None) -> Any:
+def _call(
+    run_cmd: RunCmd | None,
+    argv: Sequence[str],
+    timeout: int | None,
+    *,
+    input: bytes | None = None,
+) -> Any:
     fn = run_cmd or _default_run_cmd
+    if input is not None:
+        try:
+            return fn(list(argv), timeout=timeout, input=input)
+        except TypeError as exc:
+            if "timeout" not in str(exc):
+                raise
+            return fn(list(argv), input=input)
     try:
         return fn(list(argv), timeout=timeout)
     except TypeError as exc:
@@ -150,9 +242,11 @@ def _call(run_cmd: RunCmd | None, argv: Sequence[str], timeout: int | None) -> A
 
 def _proc_fields(proc: Any) -> tuple[int, str, str]:
     code = int(getattr(proc, "returncode", 1) if proc is not None else 1)
-    stdout = getattr(proc, "stdout", "") if proc is not None else ""
-    stderr = getattr(proc, "stderr", "") if proc is not None else ""
-    return code, stdout or "", stderr or ""
+    raw_out = getattr(proc, "stdout", "") if proc is not None else ""
+    raw_err = getattr(proc, "stderr", "") if proc is not None else ""
+    stdout = raw_out.decode("utf-8", errors="replace") if isinstance(raw_out, (bytes, bytearray)) else (raw_out or "")
+    stderr = raw_err.decode("utf-8", errors="replace") if isinstance(raw_err, (bytes, bytearray)) else (raw_err or "")
+    return code, stdout, stderr
 
 
 def _command_error(proc: Any, message: str) -> str:
@@ -160,8 +254,101 @@ def _command_error(proc: Any, message: str) -> str:
     return stderr.strip() or (stdout.strip() if code else "") or message
 
 
-def _ssh_argv(host: str, remote_cmd: str) -> list[str]:
-    return ["ssh", *SSH_BASE_OPTS, "--", host, remote_cmd]
+def _ensure_private_control_dir(candidate: Path) -> Path | None:
+    """Create or verify a user-private 0700 directory for SSH ControlMaster sockets."""
+    try:
+        if candidate.is_symlink():
+            return None
+        candidate.mkdir(mode=0o700, parents=True, exist_ok=True)
+        st = os.lstat(candidate)
+        if not stat.S_ISDIR(st.st_mode):
+            return None
+        getuid = getattr(os, "getuid", None)
+        if getuid is not None and st.st_uid != getuid():
+            return None
+        if st.st_mode & 0o077:
+            os.chmod(candidate, 0o700)
+        return candidate
+    except OSError:
+        return None
+
+
+def ssh_control_opts(enable_control_master: bool = True) -> list[str]:
+    """Return safe SSH ControlMaster/ControlPersist options, or [] when disabled."""
+    if not enable_control_master or os.name == "nt":
+        return []
+    env_flag = os.environ.get("HFLOW_SSH_CONTROL_MASTER", "").strip().lower()
+    if env_flag in _SSH_CONTROL_DISABLED:
+        return []
+    uid = os.getuid() if hasattr(os, "getuid") else 0
+    override = os.environ.get("HFLOW_SSH_CONTROL_DIR", "").strip()
+    candidates: list[Path] = []
+    if override:
+        candidates.append(Path(override).expanduser())
+    tmp_dir = Path(tempfile.gettempdir()) / f"hflow-cm-{uid}"
+    candidates.append(tmp_dir)
+    posix_tmp = Path("/tmp") / f"hflow-cm-{uid}"
+    if posix_tmp != tmp_dir:
+        candidates.append(posix_tmp)
+    candidates.append(Path.home() / ".ssh" / "hflow-cm")
+    # Keep ControlPath byte length <= 45 B so macOS 104-byte sun_path fits `/%C` (41 B) + OpenSSH's 17 B bind suffix + NUL.
+    for candidate in candidates:
+        path_str = str(candidate)
+        if not path_str or "%" in path_str or any(ch.isspace() for ch in path_str):
+            continue
+        if len(os.fsencode(candidate)) > 45:
+            continue
+        ready = _ensure_private_control_dir(candidate)
+        if ready is not None:
+            return [
+                "-o",
+                "ControlMaster=auto",
+                "-o",
+                "ControlPersist=120",
+                "-o",
+                f"ControlPath={ready / '%C'}",
+            ]
+    return []
+
+
+def wrap_remote_command(remote_cmd: str, *, wsl_distro: str = "") -> str:
+    """Wrap a POSIX command for WSL2 via base64 so Windows cmd.exe/PowerShell never breaks quoting.
+
+    Uses Bash process substitution (``bash <(echo <b64> | base64 -d)``) rather than
+    piping into bash so SSH stdin (fd 0) remains intact for binary/bundle streaming.
+    """
+    distro = (wsl_distro or "").strip()
+    if not distro:
+        return remote_cmd
+    if not _SAFE_WSL_DISTRO.fullmatch(distro):
+        raise ValueError(f"unsafe wsl_distro name: {wsl_distro!r}")
+    encoded = base64.b64encode(remote_cmd.encode("utf-8")).decode("ascii")
+    return f'wsl -d {distro} -- bash -c "bash <(echo {encoded} | base64 -d)"'
+
+
+def ssh_argv_for_node(
+    host: str,
+    remote_cmd: str,
+    *,
+    wsl_distro: str = "",
+    control_master: bool = False,
+) -> list[str]:
+    """Build SSH argv for a POSIX or Windows/WSL2 node, optionally enabling ControlMaster."""
+    opts: list[str] = list(SSH_BASE_OPTS)
+    if control_master:
+        opts.extend(ssh_control_opts(True))
+    wrapped = wrap_remote_command(remote_cmd, wsl_distro=wsl_distro)
+    return ["ssh", *opts, "--", host, wrapped]
+
+
+def _ssh_argv(
+    host: str,
+    remote_cmd: str,
+    *,
+    wsl_distro: str = "",
+    control_master: bool = False,
+) -> list[str]:
+    return ssh_argv_for_node(host, remote_cmd, wsl_distro=wsl_distro, control_master=control_master)
 
 
 _HYDRATION_MODES = frozenset({"auto", "cow", "symlink", "copy", "off"})
@@ -320,6 +507,22 @@ def _split_key(tokens: list[str]) -> tuple[str, list[str]]:
     return head.lower(), tokens[1:]
 
 
+def _load_user_config() -> dict[str, Any]:
+    try:
+        from .contracts import load_user_config
+    except ImportError:
+        from contracts import load_user_config
+    return load_user_config()
+
+
+def _load_compute_pool_config() -> dict[str, Any]:
+    try:
+        from .contracts import compute_pool_config
+    except ImportError:
+        from contracts import compute_pool_config
+    return compute_pool_config()
+
+
 def parse_ssh_config(
     config_path: str | None = None,
     skip_patterns: Sequence[str] | None = None,
@@ -333,9 +536,7 @@ def parse_ssh_config(
     """
     path = os.path.expanduser(config_path or "~/.ssh/config")
     if skip_patterns is None:
-        from .contracts import load_user_config
-
-        extra = load_user_config().get("ssh_skip_patterns")
+        extra = _load_user_config().get("ssh_skip_patterns")
         user_patterns = tuple(str(p).strip() for p in extra if isinstance(p, str) and p.strip()) if isinstance(extra, list) else ()
         patterns = (*DEFAULT_SKIP_PATTERNS, *user_patterns)
     else:
@@ -412,12 +613,69 @@ def _parse_gpu_line(line: str) -> dict[str, Any]:
     return gpu
 
 
+def _truthy_probe_flag(value: Any) -> bool:
+    if isinstance(value, bool):
+        return value
+    if isinstance(value, (int, float)):
+        return bool(value)
+    if isinstance(value, str):
+        return value.strip().lower() in {"yes", "1", "true"}
+    return bool(value)
+
+
+def _has_version_string(value: Any) -> bool:
+    if not isinstance(value, str):
+        return bool(value)
+    cleaned = value.strip().lower()
+    return bool(cleaned) and cleaned not in {"no", "none", "false", "0", "unknown"}
+
+
+def compute_capabilities_from_probe(parsed: dict[str, Any]) -> list[str]:
+    """Derive normalized compute capability tags from parsed probe metadata."""
+    if not isinstance(parsed, dict):
+        return []
+    caps: list[str] = []
+    if _has_version_string(parsed.get("py3")):
+        caps.append("python3")
+    if _has_version_string(parsed.get("node")):
+        caps.append("node")
+    if _truthy_probe_flag(parsed.get("docker")):
+        caps.append("docker")
+    if _truthy_probe_flag(parsed.get("playwright")):
+        caps.append("playwright")
+    if _truthy_probe_flag(parsed.get("xvfb")):
+        caps.append("xvfb")
+    if _truthy_probe_flag(parsed.get("ffmpeg")):
+        caps.append("ffmpeg")
+    if "gui" in parsed:
+        has_gui = _truthy_probe_flag(parsed.get("gui"))
+    else:
+        has_gui = str(parsed.get("os", "")).strip().lower() in {"darwin", "macos"}
+    if has_gui:
+        caps.append("gui")
+    gpus = parsed.get("gpus")
+    if isinstance(gpus, (list, tuple)) and len(gpus) > 0:
+        caps.append("gpu")
+    if _truthy_probe_flag(parsed.get("wsl")) or bool(str(parsed.get("wsl_distro") or "").strip()):
+        caps.append("wsl")
+    return caps
+
+
 def _parse_probe_output(stdout: str) -> dict[str, Any]:
     parsed: dict[str, Any] = {
         "os": "linux",
+        "arch": "",
         "ncpu": None,
         "load1": None,
         "mem": None,
+        "disk_mb": None,
+        "py3": "",
+        "node": "",
+        "docker": False,
+        "playwright": False,
+        "xvfb": False,
+        "ffmpeg": False,
+        "gui": False,
         "hc": False,
         "gpus": [],
         "clis": [],
@@ -434,6 +692,8 @@ def _parse_probe_output(stdout: str) -> dict[str, Any]:
         value = value.strip()
         if key == "OS" and value:
             parsed["os"] = value.lower()
+        elif key == "ARCH" and value:
+            parsed["arch"] = value
         elif key == "NCPU" and value:
             try:
                 parsed["ncpu"] = int(float(value))
@@ -449,6 +709,26 @@ def _parse_probe_output(stdout: str) -> dict[str, Any]:
                 parsed["mem"] = int(float(value))
             except ValueError:
                 pass
+        elif key == "DISK_MB" and value:
+            try:
+                parsed["disk_mb"] = int(float(value))
+            except ValueError:
+                pass
+        elif key == "PY3" and value:
+            cleaned = value[7:].strip() if value.lower().startswith("python ") else value
+            parsed["py3"] = cleaned
+        elif key == "NODE" and value:
+            parsed["node"] = value
+        elif key == "DOCKER":
+            parsed["docker"] = value.lower() in {"yes", "1", "true"}
+        elif key == "PLAYWRIGHT":
+            parsed["playwright"] = value.lower() in {"yes", "1", "true"}
+        elif key == "XVFB":
+            parsed["xvfb"] = value.lower() in {"yes", "1", "true"}
+        elif key == "FFMPEG":
+            parsed["ffmpeg"] = value.lower() in {"yes", "1", "true"}
+        elif key == "GUI":
+            parsed["gui"] = value.lower() in {"yes", "1", "true"}
         elif key == "HC":
             parsed["hc"] = value.lower() in {"yes", "1", "true"}
         elif key == "GPU" and value:
@@ -464,7 +744,46 @@ def _parse_probe_output(stdout: str) -> dict[str, Any]:
     return parsed
 
 
-def _executor_kind(is_local: bool, os_name: str, hc_available: bool) -> str:
+def _parse_wsl_distro_list(stdout: str) -> list[str]:
+    """Parse ``wsl -l -q`` output (handling Windows UTF-16LE NUL bytes/BOM) into usable Linux distros."""
+    cleaned = stdout.replace("\x00", "").replace("\ufeff", "").replace("\ufffd", "").replace("\r", "")
+    distros: list[str] = []
+    for raw in cleaned.splitlines():
+        name = raw.strip().lstrip("*").strip()
+        if not name or not _SAFE_WSL_DISTRO.fullmatch(name):
+            continue
+        if name.lower() in _WSL_UTILITY_DISTROS:
+            continue
+        if name not in distros:
+            distros.append(name)
+    return distros
+
+
+def _configured_wsl_distro(host_alias: str, hostname: str | None = None) -> str:
+    try:
+        cfg = _load_compute_pool_config()
+    except Exception:
+        return ""
+    distros = cfg.get("host_wsl_distros")
+    if not isinstance(distros, dict) or not distros:
+        return ""
+    for candidate in (host_alias, hostname or ""):
+        cand = candidate.strip()
+        if not cand:
+            continue
+        direct = distros.get(cand)
+        if isinstance(direct, str) and direct.strip():
+            return direct.strip()
+        lowered = cand.lower()
+        for key, val in distros.items():
+            if isinstance(key, str) and key.strip().lower() == lowered and isinstance(val, str) and val.strip():
+                return val.strip()
+    return ""
+
+
+def _executor_kind(is_local: bool, os_name: str, hc_available: bool, wsl_distro: str = "") -> str:
+    if wsl_distro:
+        return "ssh_wsl"
     if is_local and os_name.lower() in {"darwin", "macos"} and hc_available:
         return "herdr"
     return "ssh_tmux"
@@ -482,6 +801,82 @@ def _offline_node(host_alias: str, hostname: str | None, is_local: bool) -> Flee
     )
 
 
+def _node_from_probe(
+    fallback: FleetNode,
+    hostname: str | None,
+    is_local: bool,
+    parsed: dict[str, Any],
+    *,
+    wsl_distro: str = "",
+) -> FleetNode:
+    os_name = "linux" if wsl_distro else str(parsed["os"] or "linux")
+    caps_input = {**parsed, "wsl": bool(wsl_distro), "wsl_distro": wsl_distro}
+    return FleetNode(
+        id=fallback.id,
+        host_alias=fallback.host_alias,
+        hostname=hostname,
+        os=os_name,
+        is_local=is_local,
+        online=True,
+        executor_kind=_executor_kind(is_local, os_name, bool(parsed["hc"]), wsl_distro=wsl_distro),
+        load1=parsed["load1"],
+        ncpu=parsed["ncpu"],
+        mem_free_mb=parsed["mem"],
+        gpus=list(parsed["gpus"]),
+        available_clis=list(parsed["clis"]),
+        active_jobs=len(parsed["tmux"]),
+        git_hub_ready=bool(parsed["git_hub"]),
+        max_concurrent=resolve_machine_concurrency_limit(fallback.host_alias),
+        arch=str(parsed.get("arch") or ""),
+        disk_free_mb=parsed.get("disk_mb"),
+        wsl_distro=wsl_distro,
+        capabilities=compute_capabilities_from_probe(caps_input),
+    )
+
+
+def _probe_wsl_node(
+    host_alias: str,
+    fallback: FleetNode,
+    hostname: str | None,
+    probe_script: str,
+    *,
+    distro: str = "",
+    timeout: int = 6,
+    run_cmd: RunCmd | None = None,
+) -> FleetNode | None:
+    explicit = (distro or "").strip()
+    if explicit:
+        candidates = [explicit]
+    else:
+        try:
+            list_proc = _call(run_cmd, _ssh_argv(host_alias, "wsl -l -q"), timeout)
+        except (OSError, subprocess.SubprocessError, TimeoutError, Exception):
+            return None
+        if list_proc is None:
+            return None
+        list_code, list_out, _ = _proc_fields(list_proc)
+        if list_code != 0:
+            return None
+        candidates = _parse_wsl_distro_list(list_out)[:3]
+    for target_distro in candidates:
+        if not _SAFE_WSL_DISTRO.fullmatch(target_distro):
+            continue
+        try:
+            argv = ssh_argv_for_node(host_alias, probe_script, wsl_distro=target_distro)
+            proc = _call(run_cmd, argv, timeout)
+        except (OSError, subprocess.SubprocessError, TimeoutError, ValueError, Exception):
+            return None
+        if proc is None:
+            return None
+        code, stdout, _ = _proc_fields(proc)
+        if code == 255:
+            return None
+        parsed = _parse_probe_output(stdout)
+        if parsed["ok"] or (code == 0 and "OS=" in stdout):
+            return _node_from_probe(fallback, hostname, False, parsed, wsl_distro=target_distro)
+    return None
+
+
 def probe_node(
     host_alias: str,
     *,
@@ -489,13 +884,28 @@ def probe_node(
     is_local: bool = False,
     timeout: int = 6,
     run_cmd: RunCmd | None = None,
+    wsl_distro: str = "",
 ) -> FleetNode:
-    """Probe one node with a single shell command (direct locally, SSH remotely)."""
+    """Probe one node with a single shell command (direct locally, SSH or SSH+WSL2 remotely)."""
     fallback = _offline_node(host_alias, hostname, is_local)
     fallback.max_concurrent = resolve_machine_concurrency_limit(fallback.host_alias)
     probe_script = _probe_script_for(default_git_hub_base())
-    local_script = 'export PATH="$HOME/.local/bin:/opt/homebrew/bin:/usr/local/bin:$PATH"\n' + probe_script
-    argv = ["bash", "-c", local_script] if is_local else _ssh_argv(host_alias, probe_script)
+
+    if not is_local:
+        configured_distro = (wsl_distro or "").strip() or _configured_wsl_distro(host_alias, hostname)
+        if configured_distro:
+            wsl_node = _probe_wsl_node(
+                host_alias,
+                fallback,
+                hostname,
+                probe_script,
+                distro=configured_distro,
+                timeout=timeout,
+                run_cmd=run_cmd,
+            )
+            return wsl_node if wsl_node is not None else fallback
+
+    argv = ["bash", "-c", probe_script] if is_local else _ssh_argv(host_alias, probe_script)
     try:
         proc = _call(run_cmd, argv, timeout)
     except (OSError, subprocess.SubprocessError, TimeoutError):
@@ -506,28 +916,22 @@ def probe_node(
         return fallback
     code, stdout, _stderr = _proc_fields(proc)
     parsed = _parse_probe_output(stdout)
-    if not parsed["ok"] and code != 0:
+    probe_valid = bool(parsed["ok"]) or (code == 0 and "OS=" in stdout)
+    if not probe_valid:
+        # Windows OpenSSH rejects POSIX shell probes with non-255 exit codes; fall back to WSL2.
+        if not is_local and code != 255:
+            wsl_node = _probe_wsl_node(
+                host_alias,
+                fallback,
+                hostname,
+                probe_script,
+                timeout=timeout,
+                run_cmd=run_cmd,
+            )
+            if wsl_node is not None:
+                return wsl_node
         return fallback
-    if not parsed["ok"] and "OS=" not in stdout:
-        return fallback
-    os_name = str(parsed["os"] or "linux")
-    return FleetNode(
-        id=fallback.id,
-        host_alias=fallback.host_alias,
-        hostname=hostname,
-        os=os_name,
-        is_local=is_local,
-        online=True,
-        executor_kind=_executor_kind(is_local, os_name, bool(parsed["hc"])),
-        load1=parsed["load1"],
-        ncpu=parsed["ncpu"],
-        mem_free_mb=parsed["mem"],
-        gpus=list(parsed["gpus"]),
-        available_clis=list(parsed["clis"]),
-        active_jobs=len(parsed["tmux"]),
-        git_hub_ready=bool(parsed["git_hub"]),
-        max_concurrent=resolve_machine_concurrency_limit(fallback.host_alias),
-    )
+    return _node_from_probe(fallback, hostname, is_local, parsed)
 
 
 def probe_fleet(
@@ -983,18 +1387,43 @@ class GitBranchHub:
 
 
 class RemoteTmuxExecutor:
-    """SSH + detached tmux sessions with one result file per launch."""
+    """SSH + detached tmux sessions with one result file per launch (supports POSIX and WSL2 nodes)."""
 
-    def __init__(self, run_cmd: RunCmd | None = None):
+    _PATH_SUFFIX = 'export PATH="$PATH:$HOME/.local/bin:/opt/homebrew/bin:/usr/local/bin"'
+
+    def __init__(self, run_cmd: RunCmd | None = None, wsl_distros: dict[str, str] | None = None):
         self._run_cmd = run_cmd
         self._launches: dict[tuple[str, str, str], tuple[str, str]] = {}
+        self._wsl_distros: dict[str, str] = {
+            str(k).strip(): str(v).strip()
+            for k, v in (wsl_distros or {}).items()
+            if str(k).strip() and str(v).strip()
+        }
 
     def _run(self, argv: Sequence[str], timeout: int) -> Any:
         return _call(self._run_cmd, argv, timeout)
 
+    def _resolve_wsl_distro(self, host: str, wsl_distro: str = "") -> str:
+        explicit = (wsl_distro or "").strip()
+        if explicit:
+            if _SAFE_WSL_DISTRO.fullmatch(explicit):
+                self._wsl_distros[host] = explicit
+            return explicit
+        if host in self._wsl_distros:
+            return self._wsl_distros[host]
+        lowered = host.lower()
+        for key, val in self._wsl_distros.items():
+            if key.lower() == lowered:
+                return val
+        return _configured_wsl_distro(host)
+
+    def _ssh(self, host: str, remote_cmd: str, *, wsl_distro: str = "") -> list[str]:
+        distro = self._resolve_wsl_distro(host, wsl_distro)
+        return ssh_argv_for_node(host, remote_cmd, wsl_distro=distro)
+
     def spawn(
         self, host: str, session_name: str, work_dir: str, command: str, ready_file: str,
-        attempt_id: str = "", push_command: str = "",
+        attempt_id: str = "", push_command: str = "", *, wsl_distro: str = "",
     ) -> dict[str, Any]:
         """Run the command, then run the optional push only after runner success."""
         launch_id = new_id()
@@ -1023,6 +1452,7 @@ class RemoteTmuxExecutor:
         inner = "\n".join(
             [
                 "set +e",
+                self._PATH_SUFFIX,
                 'tmp_log=$(mktemp "${TMPDIR:-/tmp}/hflow-log.XXXXXX" 2>/dev/null || printf /dev/null)',
                 f'bash -e -o pipefail -c {shlex.quote(command)} 2>&1 | tee "$tmp_log"',
                 'rc=${PIPESTATUS[0]}',
@@ -1044,13 +1474,14 @@ class RemoteTmuxExecutor:
         )
         work_path = work_dir if work_dir.startswith(("/", "~/")) else f"~/{work_dir}"
         remote = (
+            f"{self._PATH_SUFFIX} && "
             f"mkdir -p -- {_remote_path(posixpath.dirname(done_file))} && "
             "tmux new-session -d -s "
             f"{shlex.quote(session_name)} -c {_remote_path(work_path)} "
             f"bash -lc {shlex.quote(inner)}"
         )
         try:
-            proc = self._run(_ssh_argv(host, remote), timeout=20)
+            proc = self._run(self._ssh(host, remote, wsl_distro=wsl_distro), timeout=20)
         except Exception as exc:
             return {**result, "error": str(exc) or "ssh failed"}
         if _proc_fields(proc)[0]:
@@ -1060,6 +1491,7 @@ class RemoteTmuxExecutor:
 
     def poll(
         self, host: str, session_name: str, ready_file: str, attempt_id: str = "",
+        *, wsl_distro: str = "",
     ) -> dict[str, Any]:
         """Poll the returned result file, or the original path on the spawning instance."""
         done_file, known_attempt = self._launches.get((host, session_name, ready_file), (ready_file, ""))
@@ -1074,6 +1506,7 @@ class RemoteTmuxExecutor:
         session_q = shlex.quote(f"={session_name}")
         script = "\n".join(
             [
+                self._PATH_SUFFIX,
                 f"marker={marker}",
                 'if [ -f "$marker" ]; then',
                 '  cat -- "$marker"',
@@ -1087,7 +1520,7 @@ class RemoteTmuxExecutor:
             ]
         )
         try:
-            proc = self._run(_ssh_argv(host, script), timeout=12)
+            proc = self._run(self._ssh(host, script, wsl_distro=wsl_distro), timeout=12)
         except Exception as exc:
             return {**result, "error": str(exc) or "ssh failed"}
         code, stdout, _ = _proc_fields(proc)
@@ -1123,18 +1556,18 @@ class RemoteTmuxExecutor:
             "error": "" if ok else "remote command or push failed",
         }
 
-    def status(self, host: str, session_name: str, ready_file: str) -> str:
-        outcome = self.poll(host, session_name, ready_file)
+    def status(self, host: str, session_name: str, ready_file: str, *, wsl_distro: str = "") -> str:
+        outcome = self.poll(host, session_name, ready_file, wsl_distro=wsl_distro)
         return {
             "completed": "READY", "running": "WORKING",
             "failed": "EXITED", "ssh_unreachable": "SSH_UNREACHABLE",
         }[outcome["status"]]
 
-    def tail(self, host: str, session_name: str, lines: int = 40) -> str:
+    def tail(self, host: str, session_name: str, lines: int = 40, *, wsl_distro: str = "") -> str:
         count = max(1, int(lines))
-        remote = f"tmux capture-pane -pJt {shlex.quote(session_name)} -S -{count}"
+        remote = f"{self._PATH_SUFFIX} && tmux capture-pane -pJt {shlex.quote(session_name)} -S -{count}"
         try:
-            proc = self._run(_ssh_argv(host, remote), timeout=12)
+            proc = self._run(self._ssh(host, remote, wsl_distro=wsl_distro), timeout=12)
         except (OSError, subprocess.SubprocessError, TimeoutError, Exception):
             return ""
         if proc is None:
@@ -1142,7 +1575,9 @@ class RemoteTmuxExecutor:
         _code, stdout, _stderr = _proc_fields(proc)
         return stdout
 
-    def read_log(self, host: str, session_name: str, ready_file: str, *, lines: int = 80) -> str:
+    def read_log(
+        self, host: str, session_name: str, ready_file: str, *, lines: int = 80, wsl_distro: str = "",
+    ) -> str:
         """Read the persisted output log file written by `spawn()` (available even after tmux exits)."""
         done_file, _ = self._launches.get((host, session_name, ready_file), (ready_file, ""))
         if not done_file:
@@ -1154,7 +1589,7 @@ class RemoteTmuxExecutor:
         count = max(1, int(lines))
         remote = f'if [ -f {log_path} ]; then tail -n {count} -- {log_path}; fi'
         try:
-            proc = self._run(_ssh_argv(host, remote), timeout=12)
+            proc = self._run(self._ssh(host, remote, wsl_distro=wsl_distro), timeout=12)
         except (OSError, subprocess.SubprocessError, TimeoutError, Exception):
             return ""
         if proc is None:
@@ -1170,6 +1605,7 @@ class RemoteTmuxExecutor:
         remote_branch: str,
         *,
         base_sha: str = "",
+        wsl_distro: str = "",
     ) -> dict[str, Any]:
         """Best-effort commit & push of partial remote work before quota failover tears down the checkout."""
         if not work_dir or not clone_url or not remote_branch:
@@ -1180,6 +1616,7 @@ class RemoteTmuxExecutor:
         excludes = ". ':(exclude)done-*.json' ':(exclude)done-*.json.log' ':(exclude)done-*.json.*' ':(exclude)ready'"
         script = "\n".join(
             [
+                self._PATH_SUFFIX,
                 f"cd -- {_remote_path(work_path)} || exit 1",
                 f'dirty=$(git status --porcelain --untracked-files=all -- {excludes} 2>/dev/null || true)',
                 'if [ -n "$dirty" ]; then',
@@ -1199,7 +1636,7 @@ class RemoteTmuxExecutor:
             ]
         )
         try:
-            proc = self._run(_ssh_argv(host, script), timeout=30)
+            proc = self._run(self._ssh(host, script, wsl_distro=wsl_distro), timeout=30)
         except (OSError, subprocess.SubprocessError, TimeoutError, Exception) as exc:
             return {"ok": False, "salvaged": False, "error": str(exc) or "ssh failed"}
         if proc is None:
@@ -1211,14 +1648,15 @@ class RemoteTmuxExecutor:
         token = lines[-1] if lines else ""
         return {"ok": True, "salvaged": token == "HFLOW_SALVAGED", "error": ""}
 
-    def send(self, host: str, session_name: str, text: str) -> bool:
+    def send(self, host: str, session_name: str, text: str, *, wsl_distro: str = "") -> bool:
         session_q = shlex.quote(session_name)
         remote = (
+            f"{self._PATH_SUFFIX} && "
             f"tmux send-keys -t {session_q} -l -- {shlex.quote(text)} && "
             f"tmux send-keys -t {session_q} Enter"
         )
         try:
-            proc = self._run(_ssh_argv(host, remote), timeout=12)
+            proc = self._run(self._ssh(host, remote, wsl_distro=wsl_distro), timeout=12)
         except (OSError, subprocess.SubprocessError, TimeoutError, Exception):
             return False
         if proc is None:
@@ -1226,9 +1664,10 @@ class RemoteTmuxExecutor:
         code, _stdout, _stderr = _proc_fields(proc)
         return code == 0
 
-    def kill(self, host: str, session_name: str) -> bool:
+    def kill(self, host: str, session_name: str, *, wsl_distro: str = "") -> bool:
         session_q = shlex.quote(f"={session_name}")
         remote = (
+            f"{self._PATH_SUFFIX}; "
             f"err=$(tmux kill-session -t {session_q} 2>&1); rc=$?; "
             'if [ "$rc" -eq 0 ]; then exit 0; fi; '
             'case "$err" in '
@@ -1238,7 +1677,7 @@ class RemoteTmuxExecutor:
             "esac"
         )
         try:
-            proc = self._run(_ssh_argv(host, remote), timeout=12)
+            proc = self._run(self._ssh(host, remote, wsl_distro=wsl_distro), timeout=12)
         except (OSError, subprocess.SubprocessError, TimeoutError, Exception):
             return False
         if proc is None:
@@ -1304,11 +1743,12 @@ def sync_hflow_to_nodes(
     nodes: list[FleetNode],
     run_cmd: RunCmd | None = None,
 ) -> dict[str, dict[str, Any]]:
-    """Stage and verify a single-file hflow installation on each remote node."""
+    """Stage and verify a single-file hflow installation on each remote node (POSIX and WSL2)."""
     summary: dict[str, dict[str, Any]] = {}
     source = Path(hflow_bin).expanduser().absolute()
     sha = ""
     source_error = ""
+    source_bytes: bytes | None = None
     try:
         sha = sha256_file(source)
     except OSError as exc:
@@ -1318,6 +1758,7 @@ def sync_hflow_to_nodes(
         if node.is_local:
             continue
         host = node.host_alias
+        wsl_distro = (node.wsl_distro or "").strip()
         result = {
             "ok": False, "status": "failed", "sha256": sha, "remote_sha256": "",
             "remote_version": "", "rollback_path": "", "error": "",
@@ -1331,31 +1772,54 @@ def sync_hflow_to_nodes(
             continue
         stage = f".hflow-{new_id()}.tmp"
         uploaded = False
+        connected = False
         try:
-            proc = _call(run_cmd, _ssh_argv(host, 'mkdir -p "$HOME/.local/bin"'), 20)
-            code, _, _ = _proc_fields(proc)
-            if code:
-                if proc is None or code == 255:
-                    result["status"] = "offline"
-                result["error"] = _command_error(proc, "remote mkdir failed")
-                continue
+            if wsl_distro:
+                if source_bytes is None:
+                    source_bytes = source.read_bytes()
+                stream_cmd = f'mkdir -p "$HOME/.local/bin" && cat > "$HOME/.local/bin/{stage}"'
+                stream_argv = ssh_argv_for_node(host, stream_cmd, wsl_distro=wsl_distro)
+                proc = _call(run_cmd, stream_argv, 60, input=source_bytes)
+                code, _, _ = _proc_fields(proc)
+                if proc is not None and code != 255:
+                    connected = True
+                    uploaded = True  # Remote shell was reached; a failed stream may leave a partial file.
+                if code:
+                    if proc is None or code == 255:
+                        result["status"] = "offline"
+                    result["error"] = _command_error(proc, "wsl stdin upload failed")
+                    continue
+            else:
+                proc = _call(run_cmd, _ssh_argv(host, 'mkdir -p "$HOME/.local/bin"'), 20)
+                code, _, _ = _proc_fields(proc)
+                if code:
+                    if proc is None or code == 255:
+                        result["status"] = "offline"
+                    result["error"] = _command_error(proc, "remote mkdir failed")
+                    continue
+                connected = True
 
-            uploaded = True  # A failed upload can still leave a partial file.
-            proc = _call(run_cmd, _scp_argv(str(source), f"{host}:~/.local/bin/{stage}"), 60)
-            code, _, _ = _proc_fields(proc)
-            if code:
-                if code == 255:
-                    result["status"] = "offline"
-                result["error"] = _command_error(proc, "scp failed")
-                continue
+                uploaded = True  # A failed upload can still leave a partial file.
+                proc = _call(run_cmd, _scp_argv(str(source), f"{host}:~/.local/bin/{stage}"), 60)
+                code, _, _ = _proc_fields(proc)
+                if code:
+                    if code == 255:
+                        result["status"] = "offline"
+                    result["error"] = _command_error(proc, "scp failed")
+                    continue
 
             install = (
+                'export PATH="$HOME/.local/bin:/opt/homebrew/bin:/usr/local/bin:$PATH"\n'
                 'dir="$HOME/.local/bin"\n'
                 f'stage="$dir/{stage}"\n'
                 f"expected={sha}\n"
                 + _INSTALL_HFLOW
             )
-            proc = _call(run_cmd, _ssh_argv(host, f"sh -c {shlex.quote(install)}"), 30)
+            if wsl_distro:
+                install_argv = ssh_argv_for_node(host, install, wsl_distro=wsl_distro)
+            else:
+                install_argv = _ssh_argv(host, f"sh -c {shlex.quote(install)}")
+            proc = _call(run_cmd, install_argv, 30)
             code, stdout, _ = _proc_fields(proc)
             for line in stdout.splitlines():
                 key, _, value = line.partition("=")
@@ -1375,7 +1839,7 @@ def sync_hflow_to_nodes(
                 continue
             result.update(ok=True, status="synced")
         except (TimeoutError, subprocess.TimeoutExpired) as exc:
-            if not uploaded:
+            if not connected:
                 result["status"] = "offline"
             result["error"] = str(exc) or "sync timed out"
         except Exception as exc:
@@ -1383,7 +1847,12 @@ def sync_hflow_to_nodes(
         finally:
             if uploaded and not result["ok"]:
                 try:
-                    _call(run_cmd, _ssh_argv(host, f'rm -f -- "$HOME/.local/bin/{stage}"'), 10)
+                    cleanup_argv = ssh_argv_for_node(
+                        host,
+                        f'rm -f -- "$HOME/.local/bin/{stage}"',
+                        wsl_distro=wsl_distro,
+                    )
+                    _call(run_cmd, cleanup_argv, 10)
                 except Exception:
                     pass
     return summary
