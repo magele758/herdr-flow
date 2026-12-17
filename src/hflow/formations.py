@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from collections import deque
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from concurrent.futures import CancelledError, FIRST_COMPLETED, Future, ThreadPoolExecutor, wait as wait_futures
 from contextlib import nullcontext
 from dataclasses import dataclass, field, replace
@@ -40,13 +40,14 @@ except ImportError:  # flat import / single-file embed
     except ImportError:
         prune = None
 from .comms import EventComms
+from .compute_pool import ComputePool, build_rerun_command, targets_within_command_scope
 from .contracts import (
     AuditVerdict, BoardTask, Briefing, DEFAULT_MAX_CONCURRENT_JOBS, DEFAULT_MIN_QUALITY_RELIABILITY,
     DEFAULT_MIN_RACE_QUALITY_SCORE, DEFAULT_MIN_RELIABILITY_SAMPLES, DEFAULT_SPECULATIVE_REPAIR_MIN_SCORE,
     DEFAULT_SPECULATIVE_REPAIR_MODE, DeliveryPolicy, EventEmitter, ExecutionSpec, FleetNode,
     MAX_CONCURRENT_JOBS, NextCheckpoint, RunnerProfile,
     TURBO_DEFAULT_RACE_CANDIDATES, TURBO_SPECULATIVE_REPAIR_RUNNERS, VerifyResult, WriteClaim,
-    execution_profile_config, new_id, resolve_effective_concurrency_limit, utc_now_iso,
+    compute_pool_config, execution_profile_config, new_id, resolve_effective_concurrency_limit, utc_now_iso,
 )
 from .delivery import DeliveryEngine, format_escalation_report
 from .executor_manifest import canonical_cli_name
@@ -54,7 +55,7 @@ from .fleet import select_node
 from .ledger import Ledger, LedgerConflictError
 from .memory import SharedMemory, compare_verdicts, parse_strict_verdict_json, validate_board_dag
 from .qa_closeout import (
-    _verify_result, compute_error_fingerprint, run_closeout, run_qa_loop, runner_family,
+    _qa_risk, _verify_result, compute_error_fingerprint, run_closeout, run_qa_loop, runner_family,
 )
 from .resources import ResourceManager, _BUILTINS, _runner_id
 from .workspace_hydration import hydrate_workspace, resolve_hydration_policy
@@ -201,6 +202,8 @@ class _Attempt:
     checked_at: int = 0
     cleanup_lock: Any = field(default_factory=Lock, repr=False, compare=False)
     audit_verdict: AuditVerdict | None = None
+    verification: VerifyResult | None = None
+    previous_verification: VerifyResult | None = None
 
     def cancelled(self) -> bool:
         return self.cancel_requested is not None and self.cancel_requested.is_set()
@@ -209,11 +212,98 @@ class _Attempt:
 class _RunEvents:
     """Bridge QA and closeout's emitter interface to both run event stores."""
 
-    def __init__(self, orchestrator: FormationOrchestrator):
+    def __init__(
+        self, orchestrator: FormationOrchestrator,
+        on_verify_result: Callable[[dict[str, Any]], None] | None = None,
+    ):
         self.orchestrator = orchestrator
+        self.on_verify_result = on_verify_result
 
     def emit(self, event_type: str, **payload: Any) -> None:
         self.orchestrator._event(event_type, **payload)
+        if event_type == "verify_result" and self.on_verify_result is not None:
+            self.on_verify_result(payload)
+
+
+class _RemoteVerificationStopped(Exception):
+    """Exit QA after verification and before it schedules a code fix."""
+
+    def __init__(self, round_idx: int):
+        super().__init__(round_idx)
+        self.round_idx = round_idx
+
+
+def _verification_from_checkpoint(checkpoint: NextCheckpoint | None) -> VerifyResult | None:
+    """Restore a failed verification so a resumed relay still fail-first reruns."""
+    if checkpoint is None or checkpoint.verify_passed:
+        return None
+    targets = [str(item) for item in (checkpoint.verify_failed_targets or []) if str(item).strip()]
+    if checkpoint.verify_status != "fail" or not targets:
+        return None
+    return VerifyResult(
+        "relay-resume", checkpoint.verify_command or "", checkpoint.snapshot_sha, "fail",
+        failure_domain="verify_fail", failed_targets=targets,
+    )
+
+
+_STALE_FAIL_FIRST_RE = re.compile(
+    r"AttributeError:\s+.*has no attribute|"
+    r"ModuleNotFoundError:|"
+    r"ImportError:\s+Failed to import test module|"
+    r"ERROR:\s+file or directory not found:|"
+    r"\bcollected 0 items\b|"
+    r"\bno tests ran\b|"
+    r"\bNo tests found\b|"
+    r"test file .* does not exist",
+    re.IGNORECASE,
+)
+
+
+def _is_stale_fail_first_result(result: VerifyResult | None) -> bool:
+    """True when a targeted fail-first rerun failed because a selector was renamed/deleted."""
+    if result is None or result.status != "fail":
+        return False
+    if result.exit_code in (4, 5):
+        return True
+    tail = result.output_tail or ""
+    return bool(_STALE_FAIL_FIRST_RE.search(tail))
+
+
+def _command_matches_previous_fail_first(command: str, previous: VerifyResult, targeted: str) -> bool:
+    """True when ``previous`` came from ``command`` (or from a prior fail-first rerun of ``command``)."""
+    prev_cmd = (previous.command or "").strip()
+    if not prev_cmd or prev_cmd == command.strip():
+        return True
+    if not (previous.check_id or "").endswith("-fail-first"):
+        return False
+    if not targets_within_command_scope(command, previous.failed_targets):
+        return False
+    if prev_cmd == targeted:
+        return True
+    if " -- " in targeted:
+        if " -- " not in prev_cmd:
+            return False
+        return prev_cmd.partition(" -- ")[0] == targeted.partition(" -- ")[0]
+    return build_rerun_command(prev_cmd, previous.failed_targets) == targeted
+
+
+def _fail_first_feedback(feedback: str, verification: VerifyResult | None) -> str:
+    if verification is None or verification.status != "fail" or not verification.failed_targets:
+        return feedback
+    targets = list(dict.fromkeys(verification.failed_targets))[:16]
+    return f"{feedback}\n\n[Fail-First Targets]\n" + "\n".join(f"- {target}" for target in targets)
+
+
+def _remote_verify_failure(result: VerifyResult) -> dict[str, Any]:
+    return {
+        "ok": False, "passed": False, "reason": "remote_env_error",
+        "failure_domain": "remote_env_error", "verification": result.to_dict(),
+    }
+
+
+def _remote_verify_message(result: VerifyResult) -> str:
+    host = f" ({result.host})" if result.host else ""
+    return f"Remote verification infrastructure error{host}: {result.output_tail or result.failure_domain}"
 
 
 def _git(work_dir: str, *args: str) -> subprocess.CompletedProcess[str]:
@@ -450,6 +540,7 @@ class FormationOrchestrator:
         self.delivery_engine = delivery_engine
         self.emitter = emitter or getattr(self.comms, "emitter", None) or EventEmitter()
         self.fleet_nodes = fleet_nodes if fleet_nodes is not None else getattr(executor, "fleet_nodes", [])
+        self._compute_pool: ComputePool | None = None
         self.repo = str(Path(spec.repo_path).expanduser().resolve())
         self.run_id = ""
         self.base_sha = ""
@@ -1011,6 +1102,9 @@ class FormationOrchestrator:
         if self.spec.dry_run:
             return self.plan_preview()
         self._bind_services()
+        pool_config = compute_pool_config()
+        # Compute discovery includes hosts that are ineligible for coding workers.
+        self._compute_pool = ComputePool(config={"compute_pool": pool_config}) if pool_config["enabled"] else None
         self.mode, reason = resolve_formation(self.spec)
         self.base_sha = self._fixed_base()
         record = self.ledger.create_run(
@@ -1786,19 +1880,28 @@ class FormationOrchestrator:
             pass
         return requested_model, provider_model
 
-    def _complete(self, attempt: _Attempt, *, status: str | None = None) -> None:
+    def _complete(
+        self, attempt: _Attempt, *, status: str | None = None, failure_domain: str | None = None,
+    ) -> None:
         status = status or ("failed" if attempt.error else "completed")
         ok = status == "completed"
+        infra = failure_domain == "remote_env_error"
         with attempt.cleanup_lock:
             if attempt.cancelled():
                 return
             self.ledger.update_attempt(
                 attempt.task.attempt_id, status=status, subject_sha=attempt.sha, error=attempt.error,
             )
-        failure_domain = "quota_exhausted" if (not ok and self._quota_failure_reason(attempt)) else ""
-        requested_model, provider_model = self._record_attempt_telemetry(
-            attempt, ok=ok, verify_passed=attempt.verify_passed, failure_domain=failure_domain,
-        )
+        if infra:
+            # An infrastructure outage is not a driver failure and must not lower reliability.
+            requested_model, provider_model = "", ""
+        else:
+            domain = failure_domain or ""
+            if not domain and not ok and self._quota_failure_reason(attempt):
+                domain = "quota_exhausted"
+            requested_model, provider_model = self._record_attempt_telemetry(
+                attempt, ok=ok, verify_passed=attempt.verify_passed, failure_domain=domain,
+            )
         payload = {"ok": ok, "passed": ok, "status": status, "error": attempt.error}
         if requested_model:
             payload["requested_model"] = requested_model
@@ -2284,19 +2387,51 @@ class FormationOrchestrator:
         attempt.failover_count = max(attempt.failover_count, failover_round)
         return attempt
 
+    def _rerun_failed_targets(
+        self, attempt: _Attempt, command: str, previous: VerifyResult | None, *,
+        check_id: str, deadline: float | None = None,
+    ) -> VerifyResult | None:
+        if previous is None or previous.status != "fail" or not previous.failed_targets:
+            return None
+        targeted = build_rerun_command(command, previous.failed_targets)
+        if not targeted or targeted == command or attempt.cancelled():
+            return None
+        if not _command_matches_previous_fail_first(command, previous, targeted):
+            return None
+        base_check_id = check_id.removesuffix("-fail-first") or "default"
+        return self._verify(attempt, targeted, check_id=f"{base_check_id}-fail-first", deadline=deadline, targeted=True)
+
     def _verify(
         self, attempt: _Attempt, command: str, *, check_id: str = "default", deadline: float | None = None,
+        previous: VerifyResult | None = None, targeted: bool = False,
     ) -> VerifyResult:
+        if previous is not None:
+            rerun = self._rerun_failed_targets(attempt, command, previous, check_id=check_id, deadline=deadline)
+            if rerun is not None and (not rerun.passed or attempt.cancelled()):
+                if attempt.cancelled() or not _is_stale_fail_first_result(rerun):
+                    return rerun
         task = attempt.task
         sha = attempt.sha
         if command.strip():
             try:
+                run_verify = self.executor.run_verify
+                verify_kwargs: dict[str, Any] = {"subject_sha": sha}
+                if self._compute_pool is not None:
+                    parameters = inspect.signature(run_verify).parameters
+                    accepts_kwargs = any(p.kind is inspect.Parameter.VAR_KEYWORD for p in parameters.values())
+                    if "compute_pool" not in parameters and not accepts_kwargs:
+                        run_verify = self.resources.run_verification
+                        accepts_kwargs = True
+                    verify_kwargs["compute_pool"] = self._compute_pool
+                    if (targeted or check_id == "candidate" or check_id.startswith("shard-")) and (
+                        accepts_kwargs or "shard" in parameters
+                    ):
+                        # The formation already schedules these checks independently across the pool.
+                        verify_kwargs["shard"] = False
                 if deadline is None:
-                    raw = self.executor.run_verify(command, task.work_dir, subject_sha=sha)
+                    raw = run_verify(command, task.work_dir, **verify_kwargs)
                 else:
-                    raw = self._before_deadline(
-                        deadline, self.executor.run_verify, command, task.work_dir, subject_sha=sha,
-                    )
+                    raw = self._before_deadline(deadline, run_verify, command, task.work_dir, **verify_kwargs)
                 status, output = _verify_result(raw)
             except subprocess.TimeoutExpired as exc:
                 raw, status, output = None, "timeout", str(exc)
@@ -2316,7 +2451,7 @@ class FormationOrchestrator:
             result = VerifyResult(check_id, command, sha, status, output_tail=output[-4000:])
         if attempt.cancelled():
             return result
-        if result.passed and self._repo_rules:
+        if result.passed and self._repo_rules and not targeted:
             try:
                 rules = repo_rules.evaluate_repo_rules(
                     self.repo, stage="qa" if check_id == "qa" else "verify", work_dir=task.work_dir,
@@ -2330,13 +2465,13 @@ class FormationOrchestrator:
                 result.status = "fail"
                 result.output_tail = "\n".join(filter(None, [result.output_tail, failure]))[-4000:]
         self.ledger.save_verify_result(self.run_id, task.task_id, task.attempt_id, result)
-        if result.status != "not_run":
-            attempt.verify_passed = result.passed
+        if result.status != "not_run" and (not targeted or not result.passed):
+            attempt.verify_passed = None if result.failure_domain == "remote_env_error" else result.passed
             self._record_attempt_telemetry(
                 attempt,
                 ok=not attempt.error,
-                verify_passed=result.passed,
-                failure_domain="" if result.passed else f"verify_{result.status}",
+                verify_passed=attempt.verify_passed,
+                failure_domain="" if result.passed else result.failure_domain or f"verify_{result.status}",
             )
         self._worker_event("verify.finished", attempt, verify=result.to_dict(), passed=result.passed)
         return result
@@ -2516,6 +2651,13 @@ class FormationOrchestrator:
                     verification = self._verify(attempt, self.spec.verify_command)
                 if source.cancelled():
                     raise CancelledError()
+                if verification.failure_domain == "remote_env_error":
+                    source.verification = verification
+                    attempt_status, attempt_error = "failed", _remote_verify_message(verification)
+                    return self._submit_audit(
+                        attempt, verification,
+                        {"passed": False, "decision": "inconclusive", "summary": attempt_error}, kind,
+                    )
                 raw = self._headless_audit(attempt, depth=depth)
                 failover_round = 0
                 max_failovers = max(0, int(self.spec.qa_policy.max_quota_failovers))
@@ -2637,6 +2779,8 @@ class FormationOrchestrator:
             "ok": passed, "passed": passed, "audit": verdict.to_dict(), "comparison": comparison,
             "verdict_path": str(path), "subject_sha": source.sha,
         }
+        if source.verification is not None:
+            return {**result, **_remote_verify_failure(source.verification)}
         policy = self.spec.ui_verify
         if passed and (policy.has_capture_target() or policy.effective_mode() == "always"):
             ui_payload = self._ui_verify_once(source)
@@ -2644,7 +2788,10 @@ class FormationOrchestrator:
                 result["ui_verify"] = ui_payload
                 result["subject_sha"] = source.sha
                 if ui_payload.get("blocked") and policy.on_fail != "warn":
-                    result.update(ok=False, passed=False, reason="ui_verify_failed")
+                    reason = ui_payload.get("failure_domain") or "ui_verify_failed"
+                    result.update(ok=False, passed=False, reason=reason)
+                    if reason == "remote_env_error":
+                        result.update(failure_domain=reason, verification=ui_payload["verification"])
         return result
 
     def _closeout_workspace(self, attempt: _Attempt) -> _Attempt:
@@ -2712,6 +2859,7 @@ class FormationOrchestrator:
             task_id=attempt.task.task_id or self.spec.task_id,
             attempt_id=attempt.task.attempt_id,
             resources=self.resources,
+            compute_pool=self._compute_pool,
         )
 
     def _dispatch_ui_fix_once(self, attempt: _Attempt, defects: list[str], feedback: str) -> bool:
@@ -2782,6 +2930,7 @@ class FormationOrchestrator:
         self._emit_ui_verify(attempt, result)
         policy = self.spec.ui_verify
         unit_failed = False
+        unit_infra = None
         has_p0_failure = (
             getattr(result, "decision", "") == "fail"
             and bool(getattr(result, "blocking_p0", None))
@@ -2793,6 +2942,8 @@ class FormationOrchestrator:
             if fixed and str(self.spec.verify_command or "").strip():
                 verified = self._verify(attempt, self.spec.verify_command, check_id="ui_recheck")
                 unit_failed = verified.status not in ("pass", "not_run")
+                if verified.failure_domain == "remote_env_error":
+                    unit_infra = verified
             if fixed and not unit_failed:
                 recheck_spec = replace(self.spec, ui_verify=replace(policy, on_fail="block"))
                 recheck = self._invoke_ui_verify(attempt, recheck_spec)
@@ -2807,6 +2958,8 @@ class FormationOrchestrator:
             data["status"] = "fail"
             data["decision"] = "fail"
             data["reason"] = data.get("reason") or "unit_verify_failed"
+        if unit_infra is not None:
+            data.update(reason="remote_env_error", failure_domain="remote_env_error", verification=unit_infra.to_dict())
         return data
 
     def _qa_closeout(
@@ -2822,16 +2975,23 @@ class FormationOrchestrator:
         context = dict(context or {})
         active = attempt
         verification = VerifyResult("qa", "", active.sha, "not_run")
+        previous_verification = None
         qa_spec = replace(self.spec, formation=self.mode)
         max_failovers = max(0, int(self.spec.qa_policy.max_quota_failovers))
         qa_failovers = max(0, int(attempt.failover_count))
+        qa_escalations = []
         qa_exclude = {f for f in exclude_families if f and f not in ("", "unknown", "mock")}
         qa_require_known = bool(require_known_family) or (not self.spec.qa_policy.skip_audit)
 
         def verify(command: str, _work_dir: str) -> VerifyResult:
-            nonlocal verification
-            verification = self._verify(active, command, check_id="qa")
+            nonlocal verification, previous_verification
+            verification = self._verify(active, command, check_id="qa", previous=previous_verification)
+            previous_verification = None
             return verification
+
+        def stop_on_infrastructure_failure(payload: dict[str, Any]) -> None:
+            if verification.failure_domain == "remote_env_error":
+                raise _RemoteVerificationStopped(payload["round"])
 
         def audit(_work_dir: str, _runner: str, *, depth: str) -> AuditVerdict:
             active_fam = self._attempt_family(active)
@@ -2853,7 +3013,9 @@ class FormationOrchestrator:
             )[0]
 
         def fix(round_idx: int, defects: list[str], feedback: str, runner: str) -> dict[str, Any]:
-            nonlocal active, verification, qa_failovers
+            nonlocal active, verification, previous_verification, qa_failovers
+            feedback = _fail_first_feedback(feedback, verification)
+            previous_verification = verification
             pool = self._failover_pool()
             with self._failover_lock:
                 exhausted = set(self._exhausted_runners)
@@ -3045,6 +3207,8 @@ class FormationOrchestrator:
             nonlocal qa_failovers
             self._event("escalation.triggered", **action)
             next_runner = action.get("next_runner")
+            destination = next_runner or action["next_mode"]
+            qa_escalations.append(f"Round {action['round']}: {action['reason']} → {destination}")
             if not next_runner:
                 return {"applied": False}
             with self._failover_lock:
@@ -3077,11 +3241,29 @@ class FormationOrchestrator:
             # Formation escalation is an explicit continuation. The QA loop can switch a runner in place.
             return {"applied": bool(next_runner in self._runners())}
 
-        qa = run_qa_loop(
-            qa_spec, work_dir=attempt.task.work_dir, primary_runner=attempt.task.runner,
-            run_verify_fn=verify, run_audit_fn=audit, run_fix_fn=fix, escalate_fn=escalate,
-            emitter=self._run_events, ledger=self.ledger,
-        )
+        try:
+            qa = run_qa_loop(
+                qa_spec, work_dir=attempt.task.work_dir, primary_runner=attempt.task.runner,
+                run_verify_fn=verify, run_audit_fn=audit, run_fix_fn=fix, escalate_fn=escalate,
+                emitter=_RunEvents(self, stop_on_infrastructure_failure), ledger=self.ledger,
+            )
+        except _RemoteVerificationStopped as exc:
+            round_idx = exc.round_idx
+            max_rounds = qa_spec.qa_policy.max_fix_rounds
+            if _qa_risk(qa_spec) == "trivial":
+                max_rounds = min(max_rounds, 3)
+            verdict = AuditVerdict(
+                False, False, "", _remote_verify_message(verification),
+                decision="inconclusive", skipped_audit=True, verify_output_tail=verification.output_tail,
+                subject_sha=active.sha,
+            ).to_dict()
+            qa = {
+                "passed": False, "round": round_idx, "max_rounds": max_rounds, "escalations": qa_escalations,
+                "last_verdict": verdict, "circuit_breaker": "remote_env_error",
+            }
+            self._event("qa_exhausted", round=round_idx, max_rounds=max_rounds,
+                        circuit_breaker="remote_env_error", **verdict)
+            return {**context, "qa": qa, "subject_sha": active.sha, **_remote_verify_failure(verification)}
         context.update(qa=qa, subject_sha=active.sha, passed=qa["passed"])
         if not qa["passed"] or active.error:
             return {**context, "ok": False, "passed": False, "reason": active.error or "qa_failed"}
@@ -3091,6 +3273,9 @@ class FormationOrchestrator:
         if ui_payload is not None:
             context["ui_verify"] = ui_payload
             if ui_payload.get("blocked") and self.spec.ui_verify.on_fail != "warn":
+                if ui_payload.get("failure_domain") == "remote_env_error":
+                    return {**context, "ok": False, "passed": False, "reason": "remote_env_error",
+                            "failure_domain": "remote_env_error", "verification": ui_payload["verification"]}
                 return {
                     **context, "ok": False, "passed": False, "reason": "ui_verify_failed",
                     "ui_verify": ui_payload, "qa": qa, "subject_sha": active.sha,
@@ -3169,6 +3354,8 @@ class FormationOrchestrator:
                 fix(fix_round + 1, instructions, "\n".join(instructions), active.task.runner)
                 if self.spec.verify_command.strip():
                     verify(self.spec.verify_command, active.task.work_dir)
+                    if verification.failure_domain == "remote_env_error":
+                        return {**context, "subject_sha": active.sha, **_remote_verify_failure(verification)}
                 active = self._closeout_workspace(active)
                 fix_round += 1
                 continue
@@ -3312,6 +3499,10 @@ class FormationOrchestrator:
                 return candidate, None
             verification = self._verify(attempt, self.spec.verify_command, check_id="candidate")
             candidate.update(verified=verification.passed, verification=verification.to_dict())
+            if verification.failure_domain == "remote_env_error":
+                candidate["error"] = _remote_verify_message(verification)
+                attempt.verification = verification
+                return candidate, None
             if verification.status not in ("pass", "not_run"):
                 return candidate, None
             cand_fam = self._attempt_family(attempt)
@@ -3361,6 +3552,9 @@ class FormationOrchestrator:
             for delivery in deliveries:
                 self._cleanup_attempt_worker(delivery, prune_empty_worktree=bool(delivery.error))
             self._event("selection.decided", outcome="no_best", candidates=candidates)
+            infra = next((a.verification for a in deliveries if a.verification is not None), None)
+            if infra is not None:
+                return {**context, "outcome": "no_best", **_remote_verify_failure(infra)}
             return {**context, "ok": False, "passed": False, "outcome": "no_best", "reason": "No race candidate passed both verification and audit."}
 
         telemetry = self._quality_telemetry()
@@ -3424,6 +3618,8 @@ class FormationOrchestrator:
                 return {**context, "ok": False, "passed": False, "reason": "post_audit_unavailable"}
             independent, path = self._run_audit(winner, runner, kind="independent_audit", mode="audit")
             context.update(post_audit=independent.to_dict(), verdict_path=str(path))
+            if winner.verification is not None:
+                return {**context, **_remote_verify_failure(winner.verification)}
             if not independent.passed or not independent.verify_passed:
                 return {**context, "ok": False, "passed": False, "reason": "post_audit_failed"}
         race_exclude: set[str] = set()
@@ -3506,6 +3702,7 @@ class FormationOrchestrator:
             failures.append(verification.output_tail or f"Verification: {verification.status}")
         if not done and not remaining and not instructions.strip():
             instructions = default_instructions
+        instructions = _fail_first_feedback(instructions, verification)
         passing_tests = _strings(raw.get("passing_tests"))
         if verification.passed and verification.command not in passing_tests:
             passing_tests.append(verification.command)
@@ -3517,6 +3714,8 @@ class FormationOrchestrator:
             passing_tests=passing_tests, failed_dead_ends=failures, remaining=remaining,
             next_instructions=instructions, evidence_refs=_strings(raw.get("evidence_refs")),
             verify_passed=verification.passed, done=done,
+            verify_command=verification.command, verify_status=verification.status,
+            verify_failed_targets=list(verification.failed_targets),
         )
         path, checkpoint = self.memory.publish_next(checkpoint, actor="coordinator")
         self._worker_event(
@@ -3532,10 +3731,13 @@ class FormationOrchestrator:
         source_dir = self.repo
         pool = self._failover_pool()
         active_runner = runner
+        verification = None
         for turn in range(1, self.spec.max_relays + 1):
             attempt_id = new_id("att")
             if next_id:
                 previous = self.memory.resume_from_next(next_id, attempt_id)
+                if verification is None:
+                    verification = _verification_from_checkpoint(previous)
             base_sha = previous.snapshot_sha if previous else self.base_sha
             round_idx = (previous.round + 1) if previous else 1
             name = f"relay-{round_idx}"
@@ -3549,7 +3751,10 @@ class FormationOrchestrator:
                 return {"ok": False, "passed": False, "reason": attempt.error, "previous_checkpoint_id": next_id}
             active_runner = attempt.task.runner
             raw = attempt.result["handoff"]
-            verification = self._verify(attempt, self.spec.verify_command, check_id="relay")
+            verification = self._verify(attempt, self.spec.verify_command, check_id="relay", previous=verification)
+            if verification.failure_domain == "remote_env_error":
+                return {"previous_checkpoint_id": next_id, "subject_sha": attempt.sha,
+                        **_remote_verify_failure(verification)}
             previous = self._checkpoint(
                 attempt, raw, verification, previous=previous, round_idx=round_idx,
                 default_instructions="继续处理剩余任务，并在确认完成后提交结构化交接。",
@@ -3961,7 +4166,11 @@ class FormationOrchestrator:
                             )
                             verification = self._verify(
                                 reviewer, self.spec.verify_command, check_id=f"pair-{turns}", deadline=deadline,
+                                previous=verification,
                             )
+                            if verification.failure_domain == "remote_env_error":
+                                reason = "remote_env_error"
+                                break
                             raw = self._navigator_response(navigator, driver, deadline, turns)
                             if raw is None:
                                 reviewer = replace(reviewer, handle=None, telemetry_meta={}, telemetry_override=False)
@@ -4078,6 +4287,7 @@ class FormationOrchestrator:
                         feedback = "\n".join(dict.fromkeys([
                             verdict.summary, *defects, *([verification.output_tail] if not verification.passed else []),
                         ]))
+                        feedback = _fail_first_feedback(feedback, verification)
                         self.comms.send_mention(
                             self.run_id, actor="navigator", to="driver", text=feedback,
                             task_id=driver.task.task_id, attempt_id=navigator.task.attempt_id,
@@ -4117,10 +4327,18 @@ class FormationOrchestrator:
             if claim is not None and not keep_claim_for_timeout and not driver.teardown_failed:
                 self.ledger.release_claim(claim.claim_id)
             driver.failover_count = max(driver.failover_count, driver_failover_round)
-            self._complete(driver, status="completed" if consensual else "blocked")
+            if reason == "remote_env_error":
+                driver.verify_passed = None
+            self._complete(
+                driver, status="completed" if consensual else "blocked",
+                failure_domain="remote_env_error" if reason == "remote_env_error" else None,
+            )
             if not consensual and driver.handle is not None:
                 self._cleanup_attempt_worker(driver)
 
+        if reason == "remote_env_error":
+            return {"status": "blocked", "pair_turns": turns, "subject_sha": driver.sha,
+                    **_remote_verify_failure(verification)}
         if consensual:
             nav_fam = self._attempt_family(navigator)
             pair_exclude = {nav_fam} if nav_fam and nav_fam not in ("", "unknown", "mock") else set()
@@ -4371,7 +4589,7 @@ class FormationOrchestrator:
 
         def check_shard(
             task: BoardTask, attempt: _Attempt, shared_sha: str, *,
-            use_shared_clone: bool = False, fallback_verify: bool = False,
+            use_shared_clone: bool = False, fallback_verify: bool = False, previous: VerifyResult | None = None,
         ) -> VerifyResult | None:
             commands = task.required_checks
             if not commands and fallback_verify and self.spec.verify_command.strip():
@@ -4386,16 +4604,43 @@ class FormationOrchestrator:
                         attempt.task.work_dir, shared_sha, root, symlink_node_modules=True,
                     )
                     checked = replace(attempt, task=replace(attempt.task, work_dir=work_dir))
-                for index, command in enumerate(commands, 1):
-                    if attempt.cancelled():
-                        break
-                    check = self._verify(checked, command, check_id=f"shard-{index}")
-                    if not check.passed:
-                        with attempt.cleanup_lock:
-                            if not attempt.cancelled():
-                                attempt.error = check.output_tail or f"Shard check failed: {command} ({check.status})"
-                                self.ledger.update_attempt(attempt.task.attempt_id, status="failed", error=attempt.error)
-                        break
+                if previous is not None:
+                    prev_base_id = (previous.check_id or "").removesuffix("-fail-first")
+                    matched: tuple[str, str] | None = None
+                    for index, cmd in enumerate(commands, 1):
+                        targeted = build_rerun_command(cmd, previous.failed_targets)
+                        if not targeted or targeted == cmd:
+                            continue
+                        if not _command_matches_previous_fail_first(cmd, previous, targeted):
+                            continue
+                        if prev_base_id == f"shard-{index}":
+                            matched = (cmd, prev_base_id)
+                            break
+                        if matched is None:
+                            matched = (cmd, f"shard-{index}")
+                    if matched is not None:
+                        prev_base, base_id = matched
+                        check = self._rerun_failed_targets(
+                            checked, prev_base, previous, check_id=base_id,
+                        )
+                        if check is not None and not attempt.cancelled() and _is_stale_fail_first_result(check):
+                            check = None
+                if check is None or check.passed:
+                    for index, command in enumerate(commands, 1):
+                        if attempt.cancelled():
+                            break
+                        check = self._verify(checked, command, check_id=f"shard-{index}")
+                        if not check.passed:
+                            break
+                with attempt.cleanup_lock:
+                    if check is not None and not attempt.cancelled():
+                        attempt.verification = check
+                        if not check.passed:
+                            if check.failure_domain == "remote_env_error":
+                                attempt.error = _remote_verify_message(check)
+                            else:
+                                attempt.error = check.output_tail or f"Shard check failed: {check.command} ({check.status})"
+                            self.ledger.update_attempt(attempt.task.attempt_id, status="failed", error=attempt.error)
             return check
 
         def _wave_budget() -> int:
@@ -4421,7 +4666,11 @@ class FormationOrchestrator:
             return self._machine_limit("local")
 
         errors: dict[str, str] = {}
+        infrastructure_failures: dict[str, dict[str, Any]] = {}
         accepted: list[str] = []
+
+        def infrastructure_failure(attempt: _Attempt) -> bool:
+            return attempt.verification is not None and attempt.verification.failure_domain == "remote_env_error"
 
         if not shared:
             min_quality_reliability = turbo.get("min_quality_reliability", DEFAULT_MIN_QUALITY_RELIABILITY)
@@ -4482,7 +4731,9 @@ class FormationOrchestrator:
                             host_id=(node.id or node.host_alias) if node else "local",
                             telemetry_meta=self._attempt_telemetry_meta(shard_attempt),
                         )
-                    shard_verify = check_shard(shard_task, shard_attempt, "", fallback_verify=True)
+                    shard_verify = check_shard(
+                        shard_task, shard_attempt, "", fallback_verify=True, previous=shard_attempt.previous_verification,
+                    )
                     if not shard_attempt.error and not shard_attempt.cancelled() and not self.spec.qa_policy.skip_audit:
                         audit_repair(shard_attempt, shard_verify)
                     shard_attempt.checked_at = time.monotonic_ns()
@@ -4501,6 +4752,7 @@ class FormationOrchestrator:
                 check_shard(
                     shard_task, done_attempt, "", use_shared_clone=False,
                     fallback_verify=bool(done_attempt.task.feedback_text),
+                    previous=shard_attempt.previous_verification,
                 )
                 self._cleanup_attempt_worker(done_attempt, prune_empty_worktree=bool(done_attempt.error))
                 return done_attempt
@@ -4551,7 +4803,8 @@ class FormationOrchestrator:
                     replace(task, runner_hint=runner, required_checks=checks), sha, planned_jobs=planned_jobs,
                     prepared_worktree=worktree, force_isolated=True, fixed_runner=fixed_runner,
                 )
-                retry.task.feedback_text = failed.error
+                retry.task.feedback_text = _fail_first_feedback(failed.error, failed.verification)
+                retry.previous_verification = failed.verification
                 return retry
 
             def _repair_runners(failed: _Attempt) -> list[str]:
@@ -4763,6 +5016,7 @@ class FormationOrchestrator:
                         if fut not in in_flight:  # A winner may have retired another completed future.
                             continue
                         task, orig_attempt, is_retry = _release_shard(fut)
+                        attempt = orig_attempt
                         speculative = orig_attempt.cancel_requested is not None
                         try:
                             try:
@@ -4779,6 +5033,7 @@ class FormationOrchestrator:
                                 and attempt.error
                                 and task.id not in retried_ids
                                 and self.spec.qa_policy.enable_auto_escalation
+                                and not infrastructure_failure(attempt)
                                 and not self._quota_failure_reason(attempt)
                             ):
                                 retried_ids.add(task.id)
@@ -4815,6 +5070,7 @@ class FormationOrchestrator:
                                     repair_siblings = [repair for repair in group if repair is not attempt]
                                 else:
                                     failed_repairs = group
+                                    attempt = next((item for item in group if infrastructure_failure(item)), attempt)
                                     _retire_repairs(group)
                                     repair_groups.pop(task.id)
                                     qualified_repairs.pop(task.id)
@@ -4823,7 +5079,7 @@ class FormationOrchestrator:
                                 fingerprint = compute_error_fingerprint(first_err) if first_err else ""
                                 repeated_failure = next((
                                     retry for retry in failed_repairs
-                                    if compute_error_fingerprint(retry.error) == fingerprint
+                                    if not infrastructure_failure(retry) and compute_error_fingerprint(retry.error) == fingerprint
                                 ), None) if fingerprint else None
                                 if repeated_failure is not None:
                                     self._worker_event(
@@ -4866,6 +5122,8 @@ class FormationOrchestrator:
                                 repair_groups.pop(task.id)
                                 qualified_repairs.pop(task.id, None)
                             errors[task.id] = str(exc)
+                            if infrastructure_failure(attempt):
+                                infrastructure_failures[task.id] = attempt.verification.to_dict()
                             self._board_status(task.id, "failed")
                     _fill_ready_slots()
             except BaseException:
@@ -4981,6 +5239,7 @@ class FormationOrchestrator:
                         and attempt is not None
                         and attempt.error
                         and self.spec.qa_policy.enable_auto_escalation
+                        and not infrastructure_failure(attempt)
                         and not self._quota_failure_reason(attempt)
                     ):
                         first_error = attempt.error
@@ -4990,7 +5249,8 @@ class FormationOrchestrator:
                             shared_sha or sha,
                             force_isolated=True,
                         )
-                        retry.task.feedback_text = first_error
+                        retry.task.feedback_text = _fail_first_feedback(first_error, attempt.verification)
+                        retry.previous_verification = attempt.verification
                         retry_specs.append((task, retry, first_error))
 
                 if retry_specs:
@@ -5007,6 +5267,7 @@ class FormationOrchestrator:
                         check_shard(
                             r_task, done_retry, done_retry.sha,
                             use_shared_clone=False, fallback_verify=True,
+                            previous=r_attempt.previous_verification,
                         )
                         self._cleanup_attempt_worker(done_retry, prune_empty_worktree=bool(done_retry.error))
                         return done_retry
@@ -5045,7 +5306,8 @@ class FormationOrchestrator:
                             assert retry_done is not None
                             attempt = retry_done
                             from_retry = True
-                            if attempt.error and compute_error_fingerprint(attempt.error) == compute_error_fingerprint(first_error):
+                            if (attempt.error and not infrastructure_failure(attempt)
+                                    and compute_error_fingerprint(attempt.error) == compute_error_fingerprint(first_error)):
                                 self._worker_event(
                                     "escalation.triggered", attempt, next_mode="pair",
                                     reason="same_shard_failure_after_retry",
@@ -5065,6 +5327,8 @@ class FormationOrchestrator:
                         accepted.append(task.id)
                     except (OSError, RuntimeError, ValueError) as exc:
                         errors[task.id] = str(exc)
+                        if attempt is not None and infrastructure_failure(attempt):
+                            infrastructure_failures[task.id] = attempt.verification.to_dict()
                         self._board_status(task.id, "failed")
                 sha = self._snapshot(integration_dir, fallback=sha) if wave_modified else (shared_sha or sha)
 
@@ -5073,6 +5337,9 @@ class FormationOrchestrator:
         for task_id in blocked:
             self._board_status(task_id, "blocked")
         context.update(tasks=self.ledger.get_board(self.run_id).to_dict()["tasks"], failed_tasks=errors, blocked_tasks=blocked)
+        if infrastructure_failures:
+            return {**context, "ok": False, "passed": False, "reason": "remote_env_error", "subject_sha": sha,
+                    "failure_domain": "remote_env_error", "infrastructure_failures": infrastructure_failures}
         if errors or blocked:
             return {**context, "ok": False, "passed": False, "reason": "shards_failed", "subject_sha": sha}
 

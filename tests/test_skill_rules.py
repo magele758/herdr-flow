@@ -183,6 +183,14 @@ class SkillRulesTests(unittest.TestCase):
         skill = self.docs["skill/SKILL.md"]
         self.assertIn("hflow executors", skill)
         self.assertIn("hflow models diff", skill)
+        for path, doc in self.docs.items():
+            with self.subTest(path=path):
+                self.assertIn("SQLite", doc)
+                self.assertIn("src/hflow/ledger.py", doc)
+                self.assertIn("MODULES", doc)
+                self.assertIn("scripts/build.py", doc)
+                self.assertIn("Herdr Mod", doc)
+                self.assertIn("mods/", doc)
 
     def test_turbo_profile_and_guardrails_documented(self):
         # Turbo stays local and never turns on fast models. Wording differs

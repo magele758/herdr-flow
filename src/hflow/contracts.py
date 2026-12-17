@@ -210,6 +210,7 @@ CONTROL_PLANE_COMMANDS: frozenset[str] = frozenset({
     "prune",
     "agy-switch",
     "executors",
+    "compute",
 })
 
 WORKER_DATA_PLANE_COMMANDS: frozenset[str] = frozenset({
@@ -273,6 +274,16 @@ ENV_HFLOW_UI_VERIFY = "HFLOW_UI_VERIFY"
 ENV_HFLOW_UI_VERIFY_REVIEWER = "HFLOW_UI_VERIFY_REVIEWER"
 ENV_HFLOW_UI_VERIFY_MODEL = "HFLOW_UI_VERIFY_MODEL"
 ENV_HFLOW_UI_VERIFY_EFFORT = "HFLOW_UI_VERIFY_EFFORT"
+ENV_HFLOW_COMPUTE_POOL = "HFLOW_COMPUTE_POOL"
+ENV_HFLOW_VERIFY_HOST = "HFLOW_VERIFY_HOST"
+ENV_HFLOW_UI_HOST = "HFLOW_UI_HOST"
+
+COMPUTE_POOL_MODES: tuple[str, ...] = ("off", "auto", "remote")
+DEFAULT_COMPUTE_MIN_FREE_MEM_MB = 1024
+DEFAULT_COMPUTE_MIN_FREE_DISK_MB = 5120
+DEFAULT_VERIFY_CACHE_TTL_SECS = 86400
+DEFAULT_COMPUTE_CIRCUIT_COOLDOWN_SECS = 300
+DEFAULT_COMPUTE_REMOTE_TIMEOUT_SECS = 600
 
 # Bound Worker session environment variable names
 ENV_HFLOW_HOME = "HFLOW_HOME"
@@ -733,6 +744,122 @@ def ui_verify_config(config: dict[str, Any] | None = None) -> dict[str, Any]:
         "block_on": block_on,
         "dual_review": bool(data.get("dual_review", data.get("dualReview", False))),
         "cleanup_raw_capture": bool(data.get("cleanup_raw_capture", data.get("cleanupRawCapture", True))),
+    }
+
+
+def compute_pool_config(config: dict[str, Any] | None = None) -> dict[str, Any]:
+    """Read validated machine-local remote compute pool settings with env overrides."""
+    cfg = config if isinstance(config, dict) else load_user_config()
+    raw = cfg.get("compute_pool")
+    data = raw if isinstance(raw, dict) else {}
+
+    enabled = bool(data.get("enabled", False))
+    raw_mode = str(data.get("mode", "") or "").strip().lower()
+    if raw_mode not in COMPUTE_POOL_MODES:
+        raw_mode = "auto" if enabled else "off"
+
+    env_pool = os.environ.get(ENV_HFLOW_COMPUTE_POOL)
+    if env_pool is not None and env_pool.strip():
+        norm = env_pool.strip().lower()
+        if norm in ("0", "false", "no", "off"):
+            enabled = False
+            raw_mode = "off"
+        elif norm in ("1", "true", "yes", "auto"):
+            enabled = True
+            raw_mode = "auto"
+        elif norm == "remote":
+            enabled = True
+            raw_mode = "remote"
+    elif raw_mode == "off":
+        enabled = False
+    else:
+        enabled = True
+
+    def _clean_str_list(val: Any) -> list[str]:
+        if isinstance(val, str):
+            items = [part.strip() for part in val.split(",") if part.strip()]
+        elif isinstance(val, (list, tuple, set)):
+            items = [str(part).strip() for part in val if str(part).strip()]
+        else:
+            items = []
+        return list(dict.fromkeys(items))
+
+    hosts = _clean_str_list(data.get("hosts", []))
+    exclude_hosts = _clean_str_list(data.get("exclude_hosts", data.get("excludeHosts", [])))
+
+    raw_slots = data.get("max_slots", data.get("maxSlots", {}))
+    max_slots: dict[str, int] = {}
+    if isinstance(raw_slots, dict):
+        for host_key, slot_val in raw_slots.items():
+            alias = str(host_key).strip()
+            if not alias:
+                continue
+            max_slots[alias] = _clamp_int(slot_val, low=1, high=MAX_CONCURRENT_JOBS, fallback=2)
+
+    raw_wsl = data.get("host_wsl_distros", data.get("hostWslDistros", {}))
+    host_wsl_distros: dict[str, str] = {}
+    if isinstance(raw_wsl, dict):
+        for host_key, distro_val in raw_wsl.items():
+            alias = str(host_key).strip()
+            distro = str(distro_val).strip()
+            if alias and distro:
+                host_wsl_distros[alias] = distro
+
+    verify_host = str(data.get("verify_host", data.get("verifyHost", "")) or "").strip()
+    env_verify_host = os.environ.get(ENV_HFLOW_VERIFY_HOST)
+    if env_verify_host is not None and env_verify_host.strip():
+        verify_host = env_verify_host.strip()
+        if verify_host.lower() != "local" and not enabled:
+            enabled = True
+            raw_mode = "auto"
+
+    ui_host = str(data.get("ui_host", data.get("uiHost", "auto")) or "auto").strip()
+    env_ui_host = os.environ.get(ENV_HFLOW_UI_HOST)
+    if env_ui_host is not None and env_ui_host.strip():
+        ui_host = env_ui_host.strip()
+
+    return {
+        "enabled": enabled,
+        "mode": raw_mode,
+        "hosts": hosts,
+        "exclude_hosts": exclude_hosts,
+        "max_slots": max_slots,
+        "host_wsl_distros": host_wsl_distros,
+        "verify_host": verify_host,
+        "ui_host": ui_host,
+        "min_free_mem_mb": _clamp_int(
+            data.get("min_free_mem_mb", data.get("minFreeMemMb", DEFAULT_COMPUTE_MIN_FREE_MEM_MB)),
+            low=128,
+            high=1024 * 1024,
+            fallback=DEFAULT_COMPUTE_MIN_FREE_MEM_MB,
+        ),
+        "min_free_disk_mb": _clamp_int(
+            data.get("min_free_disk_mb", data.get("minFreeDiskMb", DEFAULT_COMPUTE_MIN_FREE_DISK_MB)),
+            low=256,
+            high=1024 * 1024 * 10,
+            fallback=DEFAULT_COMPUTE_MIN_FREE_DISK_MB,
+        ),
+        "fallback_local": bool(data.get("fallback_local", data.get("fallbackLocal", True))),
+        "verify_cache_enabled": bool(data.get("verify_cache_enabled", data.get("verifyCacheEnabled", True))),
+        "verify_cache_ttl_secs": _clamp_int(
+            data.get("verify_cache_ttl_secs", data.get("verifyCacheTtlSecs", DEFAULT_VERIFY_CACHE_TTL_SECS)),
+            low=60,
+            high=86400 * 30,
+            fallback=DEFAULT_VERIFY_CACHE_TTL_SECS,
+        ),
+        "remote_timeout_secs": _clamp_int(
+            data.get("remote_timeout_secs", data.get("remoteTimeoutSecs", DEFAULT_COMPUTE_REMOTE_TIMEOUT_SECS)),
+            low=15,
+            high=7200,
+            fallback=DEFAULT_COMPUTE_REMOTE_TIMEOUT_SECS,
+        ),
+        "circuit_cooldown_secs": _clamp_int(
+            data.get("circuit_cooldown_secs", data.get("circuitCooldownSecs", DEFAULT_COMPUTE_CIRCUIT_COOLDOWN_SECS)),
+            low=10,
+            high=3600,
+            fallback=DEFAULT_COMPUTE_CIRCUIT_COOLDOWN_SECS,
+        ),
+        "shard_verify": bool(data.get("shard_verify", data.get("shardVerify", True))),
     }
 
 
@@ -1281,6 +1408,7 @@ class UiVerifyPolicy:
     dual_review: bool = False
     cleanup_raw_capture: bool = True
     keep_raw_alt_video: bool = False
+    capture_host: str = ""  # "" | local | auto | <ssh_alias>
 
     @classmethod
     def from_dict(cls, raw: dict[str, Any] | bool | str | None) -> "UiVerifyPolicy":
@@ -1423,6 +1551,9 @@ class UiVerifyPolicy:
             keep_raw_alt_video=bool(
                 data.get("keepRawAltVideo", data.get("keep_raw_alt_video", False))
             ),
+            capture_host=str(
+                data.get("captureHost", data.get("capture_host", data.get("uiHost", data.get("ui_host", "")))) or ""
+            ).strip(),
         )
         if "_explicit_fields" in data and isinstance(data.get("_explicit_fields"), (list, tuple, set, frozenset)):
             explicit = {str(item) for item in data["_explicit_fields"] if str(item)}
@@ -1440,6 +1571,8 @@ class UiVerifyPolicy:
                 explicit.add("cleanup_raw_capture")
             if any(key in data for key in ("vlmTimeoutSecs", "vlm_timeout_secs")):
                 explicit.add("vlm_timeout_secs")
+            if any(key in data for key in ("captureHost", "capture_host", "uiHost", "ui_host")):
+                explicit.add("capture_host")
         if explicit:
             policy._explicit_fields = frozenset(explicit)
         return policy
@@ -1761,6 +1894,9 @@ class NextCheckpoint:
     evidence_refs: list[str] = field(default_factory=list)
     verify_passed: bool = False
     done: bool = False
+    verify_command: str = ""
+    verify_status: str = ""
+    verify_failed_targets: list[str] = field(default_factory=list)
     created_at: str = field(default_factory=utc_now_iso)
     schema_version: int = SCHEMA_VERSION
 
@@ -1789,6 +1925,9 @@ class NextCheckpoint:
             evidence_refs=list(raw.get("evidence_refs") or []),
             verify_passed=bool(raw.get("verify_passed", False)),
             done=bool(raw.get("done", False)),
+            verify_command=str(raw.get("verify_command") or ""),
+            verify_status=str(raw.get("verify_status") or ""),
+            verify_failed_targets=[str(item) for item in (raw.get("verify_failed_targets") or []) if str(item).strip()],
             created_at=str(raw.get("created_at") or utc_now_iso()),
         )
 
@@ -1916,6 +2055,10 @@ class VerifyResult:
     log_ref: str = ""
     env_fingerprint: str = ""
     started_at: str = field(default_factory=utc_now_iso)
+    host: str = "local"
+    cached: bool = False
+    failure_domain: str = ""  # "" | verify_fail | remote_env_error | timeout
+    failed_targets: list[str] = field(default_factory=list)
 
     @property
     def passed(self) -> bool:
@@ -2068,7 +2211,7 @@ class FleetNode:
     os: str = "linux"
     is_local: bool = False
     online: bool = False
-    executor_kind: str = "ssh_tmux"  # herdr | ssh_tmux
+    executor_kind: str = "ssh_tmux"  # herdr | ssh_tmux | ssh_wsl
     load1: float | None = None
     ncpu: int | None = None
     mem_free_mb: int | None = None
@@ -2077,6 +2220,53 @@ class FleetNode:
     active_jobs: int = 0
     git_hub_ready: bool = False
     max_concurrent: int | None = None
+    arch: str = ""
+    disk_free_mb: int | None = None
+    wsl_distro: str = ""
+    capabilities: list[str] = field(default_factory=list)
+
+    def to_dict(self) -> dict[str, Any]:
+        return asdict(self)
+
+
+@dataclass
+class ComputeNodeStatus:
+    host_alias: str
+    online: bool = False
+    os: str = "linux"
+    arch: str = ""
+    wsl_distro: str = ""
+    ncpu: int | None = None
+    mem_free_mb: int | None = None
+    disk_free_mb: int | None = None
+    load1: float | None = None
+    gpus: list[dict[str, Any]] = field(default_factory=list)
+    capabilities: list[str] = field(default_factory=list)
+    max_slots: int = 2
+    active_slots: int = 0
+    excluded: bool = False
+    circuit_open_until: float = 0.0
+    last_error: str = ""
+
+    def to_dict(self) -> dict[str, Any]:
+        return asdict(self)
+
+
+@dataclass
+class ComputeRunResult:
+    ok: bool
+    status: str  # pass | fail | timeout | error
+    exit_code: int | None = None
+    host: str = "local"
+    slot: int = 0
+    duration_ms: int = 0
+    output: str = ""
+    output_tail: str = ""
+    failure_domain: str = ""  # "" | verify_fail | remote_env_error | timeout
+    env_fingerprint: str = ""
+    failed_targets: list[str] = field(default_factory=list)
+    cached: bool = False
+    shard_results: list[dict[str, Any]] = field(default_factory=list)
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)

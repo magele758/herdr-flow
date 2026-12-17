@@ -26,6 +26,11 @@ from .contracts import hflow_home
 
 
 _ID = re.compile(r"[a-z0-9][a-z0-9_.-]{0,63}\Z", re.ASCII)
+_COMPUTE_HOST = re.compile(r"[A-Za-z0-9_*:?][A-Za-z0-9_*.:?@-]{0,127}\Z")
+_COMPUTE_POOL_FIELDS = {
+    "enabled", "mode", "hosts", "exclude_hosts", "max_slots", "ui_host", "verify_host",
+    "shard_verify", "verify_cache_enabled", "fallback_local",
+}
 _MODEL_ID = re.compile(r"[\w./:@=,\[\]-]{1,512}\Z")
 _BOOL_FIELDS = {"enabled", "supports_add_dir", "supports_readonly"}
 _ARG_FIELDS = {"extra_args", "headless_args"}
@@ -359,6 +364,10 @@ def _state(cfg_file: Path, cfg: dict[str, Any], rules_home: Path | None, *, refr
             "judge_slot_options": ["high", *reviewer_options[1:]],
         },
         "execution_profile": _execution_profile_state(cfg),
+        "compute_pool": {
+            **contracts.compute_pool_config(cfg),
+            "modes": list(contracts.COMPUTE_POOL_MODES),
+        },
         "drifts": _detect_drifts(active_stack),
         "adapt_events": _adapt_events(cfg_file),
         "zombie_disabled_models": [item for executor in executors for item in executor["zombie_disabled_models"]],
@@ -1045,6 +1054,123 @@ def _edit_execution_profile(action: str, payload: Mapping[str, Any], cfg: dict[s
     cfg.pop("profile", None)
 
 
+def _compute_host_list(value: Any, key: str) -> list[str]:
+    if isinstance(value, str):
+        items = [part.strip() for part in value.split(",") if part.strip()]
+    elif isinstance(value, list):
+        items = []
+        for item in value:
+            if not isinstance(item, str) or not item.isprintable():
+                raise ValueError(f"{key} must be a list of printable host patterns")
+            text = item.strip()
+            if text:
+                items.append(text)
+    else:
+        raise ValueError(f"{key} must be a list of host patterns")
+    out: list[str] = []
+    for item in items:
+        if not _COMPUTE_HOST.fullmatch(item):
+            raise ValueError(f"Invalid {key}: {item!r}")
+        if item not in out:
+            out.append(item)
+    return out
+
+
+def _compute_endpoint(value: Any, key: str, *, allow_empty: bool) -> str:
+    if not isinstance(value, str) or (value and not value.isprintable()):
+        raise ValueError(f"{key} must be a printable string")
+    text = value.strip()
+    if not text:
+        if allow_empty:
+            return ""
+        raise ValueError(f"{key} cannot be empty")
+    lowered = text.lower()
+    if lowered in {"auto", "local"}:
+        return lowered
+    if not _COMPUTE_HOST.fullmatch(text):
+        raise ValueError(f"Invalid {key}: {text!r}")
+    return text
+
+
+def _compute_max_slots(value: Any) -> dict[str, int]:
+    if isinstance(value, str):
+        mapping: dict[str, Any] = {}
+        for part in (piece.strip() for piece in value.split(",")):
+            if not part:
+                continue
+            host, separator, raw = part.partition("=")
+            if not separator:
+                raise ValueError("max_slots must be host=N pairs")
+            try:
+                mapping[host.strip()] = int(raw.strip())
+            except ValueError as exc:
+                raise ValueError("max_slots values must be integers") from exc
+        value = mapping
+    if not isinstance(value, dict):
+        raise ValueError("max_slots must be an object of host=N")
+    slots: dict[str, int] = {}
+    for raw_host, raw_slots in value.items():
+        if not isinstance(raw_host, str) or not _COMPUTE_HOST.fullmatch(raw_host.strip()):
+            raise ValueError(f"Invalid max_slots host: {raw_host!r}")
+        if isinstance(raw_slots, bool) or not isinstance(raw_slots, int):
+            raise ValueError("max_slots values must be integers")
+        if not 1 <= raw_slots <= contracts.MAX_CONCURRENT_JOBS:
+            raise ValueError(f"max_slots must be an integer between 1 and {contracts.MAX_CONCURRENT_JOBS}")
+        slots[raw_host.strip()] = raw_slots
+    return slots
+
+
+def _edit_compute_pool(action: str, payload: Mapping[str, Any], cfg: dict[str, Any]) -> None:
+    if action != "set_compute_pool":
+        raise ValueError(f"Unknown config action: {action}")
+    _check_fields(payload, set(_COMPUTE_POOL_FIELDS))
+    if not payload:
+        raise ValueError("set_compute_pool requires at least one field")
+    changes: dict[str, Any] = {}
+    if "enabled" in payload:
+        changes["enabled"] = contracts.parse_strict_bool(payload["enabled"], field_name="enabled")
+    if "mode" in payload:
+        mode = _text(payload, "mode").lower()
+        if mode not in contracts.COMPUTE_POOL_MODES:
+            raise ValueError(f"Invalid mode: {mode!r}")
+        changes["mode"] = mode
+    if "hosts" in payload:
+        changes["hosts"] = _compute_host_list(payload.get("hosts"), "hosts")
+    if "exclude_hosts" in payload:
+        changes["exclude_hosts"] = _compute_host_list(payload.get("exclude_hosts"), "exclude_hosts")
+    if "max_slots" in payload:
+        changes["max_slots"] = _compute_max_slots(payload.get("max_slots"))
+    if "ui_host" in payload:
+        changes["ui_host"] = _compute_endpoint(payload.get("ui_host"), "ui_host", allow_empty=False)
+    if "verify_host" in payload:
+        changes["verify_host"] = _compute_endpoint(payload.get("verify_host"), "verify_host", allow_empty=True)
+    for key in ("shard_verify", "verify_cache_enabled", "fallback_local"):
+        if key in payload:
+            changes[key] = contracts.parse_strict_bool(payload[key], field_name=key)
+    enabled = changes.get("enabled")
+    mode = changes.get("mode")
+    if "enabled" in changes and "mode" in changes:
+        if enabled and mode == "off":
+            raise ValueError("enabled true cannot be combined with mode off")
+        if not enabled and mode in {"auto", "remote"}:
+            raise ValueError("enabled false cannot be combined with mode auto or remote")
+    existing = cfg.get("compute_pool")
+    stored = dict(existing) if isinstance(existing, dict) else {}
+    if "enabled" in changes and "mode" not in changes:
+        if enabled:
+            current = str(stored.get("mode") or "").strip().lower()
+            if current not in {"auto", "remote"}:
+                changes["mode"] = "auto"
+        else:
+            changes["mode"] = "off"
+    elif "mode" in changes and "enabled" not in changes:
+        changes["enabled"] = mode != "off"
+    # A disabled pool must not keep dispatching ordinary verification to a stale host.
+    if changes.get("enabled") is False and "verify_host" not in changes:
+        changes["verify_host"] = ""
+    cfg["compute_pool"] = {**stored, **changes}
+
+
 def apply_config_mutation(
     action: str,
     payload: Mapping[str, Any],
@@ -1074,6 +1200,8 @@ def apply_config_mutation(
                 _edit_delivery(action, payload, cfg)
             elif action in {"set_execution_profile", "reset_execution_profile"}:
                 _edit_execution_profile(action, payload, cfg)
+            elif action == "set_compute_pool":
+                _edit_compute_pool(action, payload, cfg)
             else:
                 raise ValueError(f"Unknown config action: {action}")
             state = _state(cfg_file, cfg, rules_home)
@@ -1332,6 +1460,44 @@ function uiVerify(){
     field('双轨复核（视频+关键帧）',dualReview),field('发布后清理原始抓拍',cleanupRaw)),
     box(submit,button('恢复默认',()=>mutate('reset_ui_verify')))));
 }
+function computePool(){
+  const pool=state.compute_pool||{};
+  const modes=(pool.modes&&pool.modes.length)?pool.modes:['off','auto','remote'];
+  const modeValue=modes.includes(pool.mode)?pool.mode:'off';
+  const enabled=checkbox(pool.enabled), mode=select(modeValue,modes.map(v=>[v,v]));
+  const hosts=input((pool.hosts||[]).join(', ')), exclude=input((pool.exclude_hosts||[]).join(', '));
+  const slots=input(Object.entries(pool.max_slots||{}).map(([k,v])=>k+'='+v).join(', '));
+  const uiHost=input(pool.ui_host||'auto'), verifyHost=input(pool.verify_host||'');
+  const shard=checkbox(pool.shard_verify!==false), cache=checkbox(pool.verify_cache_enabled!==false),
+    fallback=checkbox(pool.fallback_local!==false);
+  return append(el('article'),el('h3','计算池'),el('small','写入 $HFLOW_HOME/config.json 的 compute_pool。'),
+    form([field('启用',enabled),field('模式',mode),field('主机',hosts),field('排除',exclude),
+      field('槽位上限 host=N',slots),field('界面主机',uiHost),field('验证主机',verifyHost),
+      field('分片验证',shard),field('验证缓存',cache),field('失败回退本机',fallback)],'保存计算池',()=>{
+      const slotMap={};
+      for(const part of splitList(slots.value)){
+        const eq=part.indexOf('=');
+        if(eq<=0)throw Error('槽位须为 host=N');
+        const n=Number(part.slice(eq+1));
+        if(!Number.isInteger(n))throw Error('槽位须为整数');
+        slotMap[part.slice(0,eq)]=n;
+      }
+      const values={enabled:enabled.checked,mode:mode.value,hosts:splitList(hosts.value),
+        exclude_hosts:splitList(exclude.value),max_slots:slotMap,ui_host:uiHost.value.trim()||'auto',
+        verify_host:verifyHost.value.trim(),shard_verify:shard.checked,
+        verify_cache_enabled:cache.checked,fallback_local:fallback.checked};
+      const current={enabled:Boolean(pool.enabled),mode:pool.mode||'off',hosts:pool.hosts||[],
+        exclude_hosts:pool.exclude_hosts||[],max_slots:pool.max_slots||{},ui_host:pool.ui_host||'auto',
+        verify_host:pool.verify_host||'',shard_verify:pool.shard_verify!==false,
+        verify_cache_enabled:pool.verify_cache_enabled!==false,fallback_local:pool.fallback_local!==false};
+      const changes={};
+      for(const [key,value] of Object.entries(values)){
+        if(JSON.stringify(value)!==JSON.stringify(current[key]))changes[key]=value;
+      }
+      if(Object.keys(changes).length)mutate('set_compute_pool',changes);
+      else notice('计算池未更改');
+    }));
+}
 function workerView(){
   const wv=state.worker_view||{default_view:'hidden',options:['hidden','split','tabs'],env_override:''};
   const labels={hidden:'hidden (默认 · 不抢焦点)',split:'split (原位分屏)',tabs:'tabs (多标签页)'};
@@ -1461,7 +1627,7 @@ function render(){
     const controls=box(el('h2','编码代理'),button('刷新模型目录',()=>mutate('refresh_catalog')),
       button(creating?'取消新增':'新增执行器',()=>{creating=!creating;render()},'primary'));
     append(grid,...(state.executors||[]).map(executor));
-    content.replaceChildren(...[banner,adapt,controls,executionProfile(),workerView(),deliverySettings(),creating?append(el('article'),executorForm()):null,grid].filter(Boolean));
+    content.replaceChildren(...[banner,adapt,controls,executionProfile(),workerView(),deliverySettings(),computePool(),creating?append(el('article'),executorForm()):null,grid].filter(Boolean));
   }else if(tab===1){
     append(grid,...(state.slots||[]).map(slotForm),creating?slotForm({},(state.slots||[]).length):null);
     const restored=deletedBuiltins();

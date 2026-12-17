@@ -16,6 +16,7 @@ import time
 from typing import Any, Callable, Iterator
 
 from .contracts import (
+    DEFAULT_VERIFY_CACHE_TTL_SECS,
     ArtifactEntry,
     ArtifactManifest,
     AuditVerdict,
@@ -100,6 +101,19 @@ CREATE TABLE IF NOT EXISTS verify_results (
     subject_sha TEXT NOT NULL, data TEXT NOT NULL
 );
 CREATE INDEX IF NOT EXISTS verify_results_by_run ON verify_results(run_id, subject_sha);
+CREATE TABLE IF NOT EXISTS verify_cache (
+    cache_key TEXT PRIMARY KEY,
+    tree_sha TEXT NOT NULL,
+    cmd_hash TEXT NOT NULL,
+    env_key TEXT NOT NULL,
+    repo_path TEXT NOT NULL DEFAULT '',
+    host TEXT NOT NULL DEFAULT 'local',
+    status TEXT NOT NULL,
+    data TEXT NOT NULL,
+    created_at REAL NOT NULL,
+    expires_at REAL NOT NULL
+);
+CREATE INDEX IF NOT EXISTS verify_cache_by_tree ON verify_cache(tree_sha, cmd_hash);
 CREATE TABLE IF NOT EXISTS verdicts (
     verdict_id TEXT PRIMARY KEY, run_id TEXT NOT NULL REFERENCES runs(run_id),
     subject_sha TEXT NOT NULL, kind TEXT NOT NULL, path TEXT NOT NULL, data TEXT NOT NULL
@@ -252,6 +266,18 @@ class LedgerConflictError(LedgerError):
 
 def _json(data: Any) -> str:
     return json.dumps(data, ensure_ascii=False, sort_keys=True, separators=(",", ":"), allow_nan=False)
+
+
+def _verify_result_json(result: VerifyResult) -> str:
+    data = result.to_dict()
+    del data["passed"]
+    return _json(data)
+
+
+def _verify_cache_key(tree_sha: str, cmd_hash: str, env_key: str, cwd_key: str = "") -> str:
+    """Digest every cache dimension, including the resolved working directory."""
+    material = "\0".join((tree_sha, cmd_hash, env_key, cwd_key))
+    return sha256_bytes(material.encode("utf-8"))
 
 
 def _path_component(value: str) -> str:
@@ -859,17 +885,91 @@ class Ledger:
         return manifests
 
     def save_verify_result(self, run_id: str, task_id: str, attempt_id: str, result: VerifyResult) -> None:
-        data = result.to_dict()
-        del data["passed"]
         with self._write() as db:
             self._require_run(db, run_id)
             db.execute("INSERT INTO verify_results VALUES (?, ?, ?, ?, ?)",
-                       (run_id, task_id, attempt_id, result.subject_sha, _json(data)))
+                       (run_id, task_id, attempt_id, result.subject_sha, _verify_result_json(result)))
 
     def list_verify_results(self, run_id: str, *, subject_sha: str | None = None) -> list[VerifyResult]:
         rows = self._all("""SELECT data FROM verify_results WHERE run_id = ?
                             AND (? IS NULL OR subject_sha = ?) ORDER BY rowid""", (run_id, subject_sha, subject_sha))
         return [VerifyResult(**json.loads(row["data"])) for row in rows]
+
+    def get_verify_cache(
+        self,
+        *,
+        tree_sha: str,
+        cmd_hash: str,
+        env_key: str,
+        cwd_key: str = "",
+        now: float | None = None,
+    ) -> VerifyResult | None:
+        """Read an active result without changing the cache."""
+        now = time.time() if now is None else now
+        # Compare the components as well as their concatenated digest to avoid false hits.
+        row = self._one(
+            """SELECT data FROM verify_cache WHERE cache_key = ? AND tree_sha = ?
+               AND cmd_hash = ? AND env_key = ? AND expires_at > ?""",
+            (_verify_cache_key(tree_sha, cmd_hash, env_key, cwd_key), tree_sha, cmd_hash, env_key, now),
+        )
+        if row is None:
+            return None
+        data = json.loads(row["data"])
+        data["cached"] = True
+        return VerifyResult(**data)
+
+    def put_verify_cache(
+        self,
+        *,
+        tree_sha: str,
+        cmd_hash: str,
+        env_key: str,
+        result: VerifyResult,
+        ttl_secs: int = DEFAULT_VERIFY_CACHE_TTL_SECS,
+        repo_path: str = "",
+        cwd_key: str = "",
+        now: float | None = None,
+    ) -> None:
+        """Store a passing result and refresh its TTL on replacement."""
+        if not result.passed or result.failure_domain in ("remote_env_error", "error", "timeout"):
+            return
+        now = time.time() if now is None else now
+        key = _verify_cache_key(tree_sha, cmd_hash, env_key, cwd_key)
+        data = _verify_result_json(result)
+        with self._write() as db:
+            db.execute(
+                """INSERT INTO verify_cache (cache_key, tree_sha, cmd_hash, env_key, repo_path,
+                                             host, status, data, created_at, expires_at)
+                   VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                   ON CONFLICT (cache_key) DO UPDATE SET
+                       tree_sha = excluded.tree_sha, cmd_hash = excluded.cmd_hash,
+                       env_key = excluded.env_key, repo_path = excluded.repo_path,
+                       host = excluded.host, status = excluded.status, data = excluded.data,
+                       created_at = excluded.created_at, expires_at = excluded.expires_at""",
+                (key, tree_sha, cmd_hash, env_key, repo_path, result.host,
+                 result.status, data, now, now + ttl_secs),
+            )
+
+    def clear_verify_cache(self, *, repo_path: str = "") -> int:
+        """Delete matching repository entries, or the whole cache when no path is given."""
+        with self._write() as db:
+            if repo_path:
+                return db.execute("DELETE FROM verify_cache WHERE repo_path = ?", (repo_path,)).rowcount
+            return db.execute("DELETE FROM verify_cache").rowcount
+
+    def prune_expired_verify_cache(self, *, now: float | None = None) -> int:
+        now = time.time() if now is None else now
+        with self._write() as db:
+            return db.execute("DELETE FROM verify_cache WHERE expires_at <= ?", (now,)).rowcount
+
+    def verify_cache_stats(self) -> dict[str, Any]:
+        row = self._one(
+            "SELECT COUNT(*) AS count, COUNT(CASE WHEN expires_at > ? THEN 1 END) AS active_count FROM verify_cache",
+            (time.time(),),
+        )
+        assert row is not None
+        return {"count": row["count"], "active_count": row["active_count"],
+                "expired_count": row["count"] - row["active_count"]}
 
     def save_verdict(self, verdict: AuditVerdict) -> Path:
         path = self.run_dir(verdict.run_id) / "verdicts" / f"{_path_component(verdict.verdict_id)}.json"

@@ -794,6 +794,92 @@ class ConfigUiTests(unittest.TestCase):
         self.assertEqual(stored["slots"]["cursor-mid"]["fallback_model"], "grok-4.7-xhigh")
         self.assertEqual(self.indexed(state, "slots", "slot")["cursor-mid"]["tier"], "mid")
 
+    def test_compute_pool_state_mutation_validation_and_html(self):
+        fresh = config_ui.get_config_state(**self.options)["compute_pool"]
+        self.assertFalse(fresh["enabled"])
+        self.assertEqual(fresh["mode"], "off")
+        self.assertEqual(fresh["hosts"], [])
+        self.assertEqual(fresh["exclude_hosts"], [])
+        self.assertEqual(fresh["max_slots"], {})
+        self.assertEqual(fresh["ui_host"], "auto")
+        self.assertEqual(fresh["verify_host"], "")
+        self.assertTrue(fresh["shard_verify"])
+        self.assertTrue(fresh["verify_cache_enabled"])
+        self.assertTrue(fresh["fallback_local"])
+        self.assertEqual(fresh["modes"], ["off", "auto", "remote"])
+        self.assertFalse(self.config_path.exists())
+
+        state = self.mutate(
+            "set_compute_pool", enabled=True, mode="remote", hosts=["alpha", "beta", "alpha"],
+            exclude_hosts="gpu-*", max_slots={"alpha": 3, "beta": 1}, ui_host="alpha", verify_host="Local",
+            shard_verify=True, verify_cache_enabled=False, fallback_local=False,
+        )["compute_pool"]
+        self.assertTrue(state["enabled"])
+        self.assertEqual(state["mode"], "remote")
+        self.assertEqual(state["hosts"], ["alpha", "beta"])
+        self.assertEqual(state["exclude_hosts"], ["gpu-*"])
+        self.assertEqual(state["max_slots"], {"alpha": 3, "beta": 1})
+        self.assertEqual((state["ui_host"], state["verify_host"]), ("alpha", "local"))
+        self.assertFalse(state["verify_cache_enabled"])
+        self.assertFalse(state["fallback_local"])
+        stored = json.loads(self.config_path.read_text(encoding="utf-8"))["compute_pool"]
+        self.assertEqual(stored["hosts"], ["alpha", "beta"])
+        self.assertFalse(stored["verify_cache_enabled"])
+
+        raw = json.loads(self.config_path.read_text(encoding="utf-8"))
+        raw["compute_pool"]["host_wsl_distros"] = {"alpha": "Ubuntu-24.04"}
+        raw["compute_pool"]["min_free_mem_mb"] = 2048
+        self.config_path.write_text(json.dumps(raw), encoding="utf-8")
+        self.mutate("set_compute_pool", hosts=["alpha"])
+        stored = json.loads(self.config_path.read_text(encoding="utf-8"))["compute_pool"]
+        self.assertEqual(stored["host_wsl_distros"], {"alpha": "Ubuntu-24.04"})
+        self.assertEqual(stored["min_free_mem_mb"], 2048)
+        self.assertEqual(stored["mode"], "remote")
+        self.assertEqual(stored["max_slots"], {"alpha": 3, "beta": 1})
+
+        disabled = self.mutate("set_compute_pool", enabled=False)["compute_pool"]
+        self.assertFalse(disabled["enabled"])
+        self.assertEqual(disabled["mode"], "off")
+        self.assertEqual(json.loads(self.config_path.read_text(encoding="utf-8"))["compute_pool"]["hosts"], ["alpha"])
+        enabled = self.mutate("set_compute_pool", mode="auto")["compute_pool"]
+        self.assertTrue(enabled["enabled"])
+        self.assertEqual(enabled["mode"], "auto")
+
+        for payload, error in (
+            ({}, "at least one field"),
+            ({"mode": "sometimes"}, "Invalid mode"),
+            ({"enabled": True, "mode": "off"}, "cannot be combined"),
+            ({"enabled": False, "mode": "remote"}, "cannot be combined"),
+            ({"hosts": ["bad host"]}, "Invalid hosts"),
+            ({"ui_host": ""}, "cannot be empty"),
+            ({"max_slots": {"alpha": 0}}, "between 1"),
+            ({"max_slots": {"alpha": True}}, "integers"),
+            ({"verify_cache_enabled": "no"}, "boolean"),
+            ({"extra": True}, "Unexpected"),
+        ):
+            before = self.config_path.read_bytes()
+            with self.subTest(payload=payload), self.assertRaisesRegex(ValueError, error):
+                self.mutate("set_compute_pool", **payload)
+            self.assertEqual(self.config_path.read_bytes(), before)
+
+        self.mutate("set_compute_pool", verify_host="")
+        self.assertEqual(json.loads(self.config_path.read_text(encoding="utf-8"))["compute_pool"]["verify_host"], "")
+        with patch.dict(os.environ, {"HFLOW_COMPUTE_POOL": "off"}):
+            overridden = config_ui.get_config_state(**self.options)["compute_pool"]
+        self.assertFalse(overridden["enabled"])
+        self.assertEqual(overridden["mode"], "off")
+        self.assertTrue(json.loads(self.config_path.read_text(encoding="utf-8"))["compute_pool"]["enabled"])
+
+        html = config_ui.render_config_html(initial_state=config_ui.get_config_state(**self.options))
+        self.assertIn("function computePool()", html)
+        self.assertIn("computePool()", html)
+        self.assertIn("mutate('set_compute_pool',changes)", html)
+        self.assertIn("计算池", html)
+        self.assertIn("const tabs=['执行器与可用模型','逻辑槽位与档位池','仓库 Rules 插件','视觉验证'];", html)
+        bootstrap = json.loads(html.split('<script id="bootstrap" type="application/json">', 1)[1].split("</script>", 1)[0])
+        self.assertIn("compute_pool", bootstrap["state"])
+        self.assertEqual(bootstrap["state"]["compute_pool"]["hosts"], ["alpha"])
+
 
 if __name__ == "__main__":
     unittest.main()

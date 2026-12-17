@@ -1,6 +1,7 @@
 """Formation-level tests through real persistence and temporary Git repositories."""
 
 from dataclasses import replace
+import inspect
 import io
 import json
 import os
@@ -12,11 +13,12 @@ import time
 import unittest
 from unittest.mock import patch
 
-from hflow import adapt_hooks, adapt_observer, model_stack, v1_driver
+from hflow import adapt_hooks, adapt_observer, model_stack, ui_verify, v1_driver
 from hflow.comms import EventComms
+from hflow.compute_pool import ComputePool
 from hflow.contracts import (
-    AuditVerdict, CloseoutPolicy, DeliveryPolicy, DeliveryResult, EventEmitter, ExecutionSpec,
-    QaPolicy, RunnerHealth, RunnerProfile, RunnerTelemetryStats, VerifyResult,
+    AuditVerdict, CloseoutPolicy, ComputeRunResult, DeliveryPolicy, DeliveryResult, EventEmitter,
+    ExecutionSpec, FleetNode, QaPolicy, RunnerHealth, RunnerProfile, RunnerTelemetryStats, VerifyResult,
 )
 from hflow.executor import HerdrFleetWorkerExecutor
 from hflow.formations import FormationOrchestrator, WorkerTask, _Attempt, _HYPOTHESES, resolve_formation
@@ -333,6 +335,10 @@ class FormationTests(unittest.TestCase):
             "ANTHROPIC_DEFAULT_SONNET_MODEL": "",
             "ANTHROPIC_DEFAULT_OPUS_MODEL": "",
             "ANTHROPIC_DEFAULT_HAIKU_MODEL": "",
+            "HFLOW_COMPUTE_POOL": "",
+            "HFLOW_VERIFY_HOST": "",
+            "HFLOW_UI_HOST": "",
+            "HFLOW_UI_VERIFY": "",
         }
         env_patch = patch.dict(os.environ, env_updates)
         env_patch.start()
@@ -370,6 +376,11 @@ class FormationTests(unittest.TestCase):
 
     def events(self, result, kind=None):
         return self.ledger.list_events(result["run_id"], event_types=[kind] if kind else None)
+
+    def use_compute_pool(self, **settings):
+        config = {"enabled": True, "fallback_local": False, "shard_verify": False, **settings}
+        config_path = Path(os.environ["HFLOW_HOME"]) / "config.json"
+        config_path.write_text(json.dumps({"compute_pool": config}), encoding="utf-8")
 
     def test_preview_is_pure_and_reports_admission_blockers(self):
         self.executor.available_runners = ["codex", "codex:gpt-5"]
@@ -517,6 +528,37 @@ class FormationTests(unittest.TestCase):
         self.assertEqual(len(self.executor.audits), 1)
         self.assertIn("No horizontal comparison", result["winner"]["reason"])
 
+    def test_race_reuses_winner_verification_cache_in_qa(self):
+        self.use_compute_pool()
+        aliases = ("verify-a", "verify-b")
+        nodes = [
+            FleetNode(id=alias, host_alias=alias, online=True, ncpu=2,
+                      mem_free_mb=16384, disk_free_mb=65536)
+            for alias in aliases
+        ]
+        barrier = threading.Barrier(2, timeout=5)
+
+        def remote_check(_pool, _command, _timeout, _env, _start, *, node, slot, **_kwargs):
+            barrier.wait()
+            return ComputeRunResult(ok=True, status="pass", host=node.host_alias, slot=slot)
+
+        spec = self.spec("race", runners=["codex", "claude"], profile="turbo")
+        with patch("hflow.compute_pool.fleet.probe_fleet", return_value=nodes), \
+                patch.object(ComputePool, "sync_workspace", return_value={"ok": True, "remote_dir": "~/work"}), \
+                patch.object(ComputePool, "_execute", autospec=True, side_effect=remote_check) as remote:
+            result = self.orchestrator(spec).execute()
+
+        self.assertTrue(result["ok"], result)
+        self.assertEqual(remote.call_count, 2)
+        self.assertIs(remote.call_args_list[0].args[0], remote.call_args_list[1].args[0])
+        self.assertCountEqual([call.kwargs["node"].host_alias for call in remote.call_args_list], aliases)
+        winner_sha = result["winner"]["subject_sha"]
+        winner_checks = self.ledger.list_verify_results(result["run_id"], subject_sha=winner_sha)
+        self.assertEqual([(check.check_id, check.cached) for check in winner_checks], [
+            ("candidate", False), ("qa", True),
+        ])
+        self.assertEqual(winner_checks[0].host, winner_checks[1].host)
+
     def test_race_all_red_and_no_check_are_never_best(self):
         for command, expected_audits in [("check", 0), ("", 2)]:
             with self.subTest(command=command):
@@ -632,6 +674,43 @@ class FormationTests(unittest.TestCase):
         with self.assertRaisesRegex(LedgerConflictError, "already consumed"):
             self.orchestrator(spec, executor=next_exec, ledger=next_ledger).execute()
         self.assertEqual(len(next_exec.spawns), 1)
+
+    def test_relay_resume_restores_failed_targets_for_fail_first(self):
+        suite = "pytest -q tests"
+        target = "tests/test_widget.py::test_behavior"
+        targeted = f"pytest -q -- {target}"
+        seen = []
+
+        def verify(command, _cwd, sha):
+            seen.append(command)
+            if command == suite and seen.count(suite) == 1:
+                return VerifyResult(
+                    "fake", command, sha, "fail", exit_code=1, output_tail="AssertionError",
+                    failure_domain="verify_fail", failed_targets=[target],
+                )
+            return VerifyResult("fake", command, sha, "pass", exit_code=0)
+
+        self.executor.on_verify = verify
+        self.executor.on_wait = lambda _task, _round: {"returncode": 0, "remaining": ["ship"]}
+        first = self.orchestrator(self.spec("relay", max_relays=1, verify_command=suite)).execute()
+        self.assertEqual(first["status"], "paused", first)
+        checkpoint = self.ledger.get_next_checkpoint(first["next_checkpoint_id"])
+        self.assertEqual(checkpoint.verify_failed_targets, [target])
+        self.assertEqual(checkpoint.verify_status, "fail")
+        self.assertIn("[Fail-First Targets]", checkpoint.next_instructions)
+        self.assertIn(target, checkpoint.next_instructions)
+
+        seen.clear()
+        next_ledger = Ledger(self.db)
+        next_exec = FakeExecutor(self.root, next_ledger)
+        next_exec.on_verify = verify
+        next_exec.on_wait = lambda _task, _round: {"returncode": 0, "done": True, "completed": ["ship"]}
+        second = self.orchestrator(
+            self.spec("auto", from_next=first["next_checkpoint_id"], verify_command=suite),
+            executor=next_exec, ledger=next_ledger,
+        ).execute()
+        self.assertEqual(second["status"], "awaiting_closeout", second)
+        self.assertEqual(seen[0], targeted)
 
     def test_relay_handoff_priority_and_strict_completion(self):
         def handoff(task, _round):
@@ -856,6 +935,329 @@ class FormationTests(unittest.TestCase):
         self.assertEqual(sum(t.name == "a" for t in self.executor.spawns), 2)
         self.assertEqual(sum(t.name == "b" for t in self.executor.spawns), 2)
         self.assertEqual({part["status"] for part in result["tasks"]}, {"accepted"})
+
+    def test_decompose_shares_compute_slots_across_checks_qa_and_ui(self):
+        self.use_compute_pool(verify_cache_enabled=False)
+        aliases = ("verify-a", "verify-b", "verify-c")
+        nodes = [
+            FleetNode(id=alias, host_alias=alias, online=True, ncpu=2,
+                      mem_free_mb=16384, disk_free_mb=65536)
+            for alias in aliases
+        ]
+        barrier = threading.Barrier(len(aliases), timeout=5)
+        ui_checks = []
+
+        def remote_check(_pool, command, _timeout, _env, _start, *, node, slot, **_kwargs):
+            if command != "check":
+                barrier.wait()
+            return ComputeRunResult(ok=True, status="pass", host=node.host_alias, slot=slot)
+
+        production = ui_verify.run_ui_verification
+
+        def verify_ui(*args, **kwargs):
+            bound = inspect.signature(production).bind_partial(*args, **kwargs)
+            ui_checks.append((bound.arguments["compute_pool"], bound.arguments["subject_sha"]))
+            return ui_verify.UiVerifyRunResult()
+
+        subtasks = [{"id": name, "paths": [f"{name}.txt"], "required_checks": [f"check {name}"]}
+                    for name in ("a", "b", "c")]
+        spec = self.spec("decompose", subtasks=subtasks)
+        with patch("hflow.compute_pool.fleet.probe_fleet", return_value=nodes) as probe, \
+                patch.object(ComputePool, "sync_workspace", return_value={"ok": True, "remote_dir": "~/work"}), \
+                patch.object(ComputePool, "_execute", autospec=True, side_effect=remote_check) as remote, \
+                patch.object(ui_verify, "run_ui_verification", verify_ui):
+            result = self.orchestrator(spec).execute()
+
+        self.assertEqual(result["status"], "awaiting_closeout", result)
+        self.assertEqual({part["status"] for part in result["tasks"]}, {"accepted"})
+        self.assertEqual(remote.call_count, 4)
+        shard_hosts = [call.kwargs["node"].host_alias for call in remote.call_args_list[:3]]
+        self.assertCountEqual(shard_hosts, aliases)
+        self.assertEqual(remote.call_args.args[1], "check")
+        pool = remote.call_args.args[0]
+        self.assertTrue(all(call.args[0] is pool for call in remote.call_args_list))
+        self.assertEqual(ui_checks, [(pool, result["subject_sha"])])
+        self.assertTrue(all(node.active_slots == 0 for node in pool.list_nodes()))
+        probe.assert_called_once_with(include_local=False)
+        self.assertEqual(self.executor.verifications, [])
+
+    def test_repair_feedback_targets_and_reruns_fail_first_before_the_full_suite(self):
+        suite = "pytest -q tests"
+        smoke = "pytest -q smoke"
+        target = "tests/test_widget.py::test_behavior"
+        targeted = f"pytest -q -- {target}"
+        cases = (("solo", "worktree"), ("decompose", "worktree"), ("decompose", "shared"))
+        for mode, isolation in cases:
+            for target_passes in (False, True):
+                with self.subTest(mode=mode, isolation=isolation, target_passes=target_passes):
+                    executor = FakeExecutor(self.root, self.ledger)
+                    suites = 0
+                    deliveries = 0
+
+                    def verify(command, _cwd, sha):
+                        nonlocal suites
+                        if command == suite:
+                            suites += 1
+                        if (command == suite and suites == 1) or (command == targeted and not target_passes):
+                            return VerifyResult(
+                                "fake", command, sha, "fail", exit_code=1, output_tail="AssertionError",
+                                failure_domain="verify_fail", failed_targets=[target],
+                            )
+                        return VerifyResult("fake", command, sha, "pass", exit_code=0)
+
+                    def deliver(task, _round_idx):
+                        nonlocal deliveries
+                        deliveries += 1
+                        filename = f"{task.name}.txt"
+                        (Path(task.work_dir) / filename).write_text(
+                            f"{task.attempt_id}:{deliveries}\n", encoding="utf-8",
+                        )
+                        git(task.work_dir, "add", "--", filename)
+                        git(task.work_dir, "commit", "-qm", f"delivery {deliveries}")
+                        return {"returncode": 0}
+
+                    executor.on_verify = verify
+                    executor.on_wait = deliver
+                    is_shard = mode == "decompose"
+                    spec = self.spec(
+                        mode, isolation=isolation, profile="balanced", task_id=f"{mode}-{isolation}-{target_passes}",
+                        verify_command="check" if is_shard else suite,
+                        subtasks=[{
+                            "id": "fixable", "paths": ["fixable.txt"], "required_checks": [smoke, suite],
+                        }] if is_shard else [],
+                        qa_policy=QaPolicy(skip_audit=True, max_fix_rounds=2),
+                    )
+                    result = self.orchestrator(spec, executor=executor).execute()
+
+                    self.assertEqual(result["ok"], target_passes, result)
+                    expected_commands = ([smoke] if is_shard else []) + [suite, targeted]
+                    if target_passes:
+                        expected_commands.extend([smoke, suite, "check"] if is_shard else [suite])
+                    self.assertEqual([call[0] for call in executor.verifications], expected_commands)
+                    feedback = executor.spawns[1].feedback_text if is_shard else executor.messages[0][2]
+                    self.assertIn("[Fail-First Targets]", feedback)
+                    self.assertIn(target, feedback)
+                    suite_shas = [sha for command, _work_dir, sha in executor.verifications if command == suite]
+                    target_sha = next(sha for command, _work_dir, sha in executor.verifications if command == targeted)
+                    self.assertNotEqual(suite_shas[0], target_sha)
+                    if target_passes:
+                        self.assertEqual(suite_shas[1], target_sha)
+
+    def test_stale_fail_first_selector_falls_through_to_full_suite_and_ignores_changed_command(self):
+        suite = "pytest -q tests"
+        target = "tests/test_widget.py::test_deleted_name"
+        targeted = f"pytest -q -- {target}"
+        executor = FakeExecutor(self.root, self.ledger)
+        suites = 0
+        deliveries = 0
+
+        def verify(command, _cwd, sha):
+            nonlocal suites
+            if command == suite:
+                suites += 1
+                if suites == 1:
+                    return VerifyResult(
+                        "fake", command, sha, "fail", exit_code=1, output_tail="AssertionError",
+                        failure_domain="verify_fail", failed_targets=[target],
+                    )
+                return VerifyResult("fake", command, sha, "pass", exit_code=0)
+            if command == targeted:
+                return VerifyResult(
+                    "fake", command, sha, "fail", exit_code=4,
+                    output_tail="ERROR: file or directory not found: tests/test_widget.py::test_deleted_name",
+                    failure_domain="verify_fail",
+                )
+            return VerifyResult("fake", command, sha, "pass", exit_code=0)
+
+        def deliver(task, _round_idx):
+            nonlocal deliveries
+            deliveries += 1
+            (Path(task.work_dir) / "fix.txt").write_text(f"d{deliveries}\n", encoding="utf-8")
+            git(task.work_dir, "add", "--", "fix.txt")
+            git(task.work_dir, "commit", "-qm", f"delivery {deliveries}")
+            return {"returncode": 0}
+
+        executor.on_verify = verify
+        executor.on_wait = deliver
+        spec = self.spec(
+            "solo", isolation="worktree", profile="balanced", task_id="stale-fail-first",
+            verify_command=suite, qa_policy=QaPolicy(skip_audit=True, max_fix_rounds=2),
+        )
+        result = self.orchestrator(spec, executor=executor).execute()
+        self.assertTrue(result["ok"], result)
+        self.assertEqual([call[0] for call in executor.verifications], [suite, targeted, suite])
+
+        # Also confirm _rerun_failed_targets skips stale targets when the verify command changed,
+        # while allowing multi-round shrinking fail-first retries on the same configured suite.
+        orch = self.orchestrator(spec, executor=executor)
+        prev_changed = VerifyResult(
+            "default", "pytest -q old_suite", "aaa", "fail", exit_code=1,
+            failure_domain="verify_fail", failed_targets=[target],
+        )
+        dummy = type("Attempt", (), {"cancelled": lambda self: False})()
+        self.assertIsNone(orch._rerun_failed_targets(dummy, suite, prev_changed, check_id="default"))
+
+        # Decompose repair: stale deleted selector must fall through to full suite and pass.
+        dec_exec = FakeExecutor(self.root, self.ledger)
+        dec_suites = 0
+        dec_deliveries = 0
+
+        def dec_verify(command, _cwd, sha):
+            nonlocal dec_suites
+            if command == suite:
+                dec_suites += 1
+                if dec_suites == 1:
+                    return VerifyResult(
+                        "shard-1", command, sha, "fail", exit_code=1, output_tail="AssertionError",
+                        failure_domain="verify_fail", failed_targets=[target],
+                    )
+                return VerifyResult("shard-1", command, sha, "pass", exit_code=0)
+            if command == targeted:
+                return VerifyResult(
+                    "shard-1-fail-first", command, sha, "fail", exit_code=4,
+                    output_tail="ERROR: file or directory not found: tests/test_widget.py::test_deleted_name",
+                    failure_domain="verify_fail",
+                )
+            return VerifyResult("fake", command, sha, "pass", exit_code=0)
+
+        def dec_deliver(task, _round_idx):
+            nonlocal dec_deliveries
+            dec_deliveries += 1
+            (Path(task.work_dir) / "fix.txt").write_text(f"d{dec_deliveries}\n", encoding="utf-8")
+            git(task.work_dir, "add", "--", "fix.txt")
+            git(task.work_dir, "commit", "-qm", f"dec delivery {dec_deliveries}")
+            return {"returncode": 0}
+
+        dec_exec.on_verify = dec_verify
+        dec_exec.on_wait = dec_deliver
+        dec_spec = self.spec(
+            "decompose", isolation="worktree", profile="balanced", task_id="stale-fail-first-decompose",
+            verify_command="check",
+            subtasks=[{"id": "s1", "paths": ["fix.txt"], "required_checks": [suite]}],
+            qa_policy=QaPolicy(skip_audit=True, max_fix_rounds=2),
+        )
+        dec_res = self.orchestrator(dec_spec, executor=dec_exec).execute()
+        self.assertTrue(dec_res["ok"], dec_res)
+        self.assertEqual([call[0] for call in dec_exec.verifications], [suite, targeted, suite, "check"])
+
+        # Multi-round shrinking fail-first targets (round 1 fails [a, b] -> round 2 targeted [a, b] fails [b]
+        # -> round 3 still runs targeted [b] before full suite!).
+        t_a = "tests/test_widget.py::test_a"
+        t_b = "tests/test_widget.py::test_b"
+        targeted_ab = f"pytest -q -- {t_a} {t_b}"
+        targeted_b = f"pytest -q -- {t_b}"
+        multi_exec = FakeExecutor(self.root, self.ledger)
+        multi_suites = 0
+        multi_deliveries = 0
+
+        def multi_verify(command, _cwd, sha):
+            nonlocal multi_suites
+            if command == suite:
+                multi_suites += 1
+                if multi_suites == 1:
+                    return VerifyResult(
+                        "default", command, sha, "fail", exit_code=1, output_tail="AssertionError",
+                        failure_domain="verify_fail", failed_targets=[t_a, t_b],
+                    )
+                return VerifyResult("default", command, sha, "pass", exit_code=0)
+            if command == targeted_ab:
+                return VerifyResult(
+                    "default-fail-first", command, sha, "fail", exit_code=1, output_tail="AssertionError",
+                    failure_domain="verify_fail", failed_targets=[t_b],
+                )
+            return VerifyResult("default-fail-first", command, sha, "pass", exit_code=0)
+
+        def multi_deliver(task, _round_idx):
+            nonlocal multi_deliveries
+            multi_deliveries += 1
+            (Path(task.work_dir) / "fix.txt").write_text(f"m{multi_deliveries}\n", encoding="utf-8")
+            git(task.work_dir, "add", "--", "fix.txt")
+            git(task.work_dir, "commit", "-qm", f"multi delivery {multi_deliveries}")
+            return {"returncode": 0}
+
+        multi_exec.on_verify = multi_verify
+        multi_exec.on_wait = multi_deliver
+        multi_spec = self.spec(
+            "solo", isolation="worktree", profile="balanced", task_id="multi-round-fail-first",
+            verify_command=suite, qa_policy=QaPolicy(skip_audit=True, max_fix_rounds=3),
+        )
+        multi_res = self.orchestrator(multi_spec, executor=multi_exec).execute()
+        self.assertTrue(multi_res["ok"], multi_res)
+        self.assertEqual([call[0] for call in multi_exec.verifications], [suite, targeted_ab, targeted_b, suite])
+
+        # Changing the pytest suite directory must reject stale fail-first targets from the old directory,
+        # while shrinking unittest retries with PYTHONPATH expansion must continue to match.
+        from hflow.formations import _command_matches_previous_fail_first
+        from hflow.compute_pool import build_rerun_command
+
+        prev_old_dir = VerifyResult(
+            "default-fail-first",
+            "pytest -q -- tests_old/test_a.py::test_x",
+            "aaa",
+            "fail",
+            exit_code=1,
+            failed_targets=["tests_old/test_a.py::test_x"],
+        )
+        new_targeted = build_rerun_command("pytest -q tests_new", prev_old_dir.failed_targets)
+        self.assertFalse(_command_matches_previous_fail_first("pytest -q tests_new", prev_old_dir, new_targeted))
+        old_targeted = build_rerun_command("pytest -q tests_old", prev_old_dir.failed_targets)
+        self.assertTrue(_command_matches_previous_fail_first("pytest -q tests_old", prev_old_dir, old_targeted))
+        # Leading dot/parent dirs must not collapse to 'tests', and exact node selectors must still match.
+        from hflow.compute_pool import targets_within_command_scope
+        self.assertFalse(targets_within_command_scope("pytest -q .tests", ["tests/test_a.py::test_x"]))
+        self.assertFalse(targets_within_command_scope("pytest -q ../tests", ["tests/test_a.py::test_x"]))
+        self.assertTrue(targets_within_command_scope("pytest -q tests/test_a.py::test_x", ["tests/test_a.py::test_x"]))
+        self.assertTrue(targets_within_command_scope("pytest -q tests/test_a.py::test_x", ["tests/test_a.py::test_x[p1]"]))
+        self.assertFalse(targets_within_command_scope("pytest -q tests/test_a.py::test_x", ["tests/test_a.py::test_y"]))
+
+        ut_cmd = "python3 -m unittest discover -s tests"
+        ut_prev_cmd = build_rerun_command(ut_cmd, ["test_a.A.test_a", "test_a.A.test_b"])
+        ut_prev = VerifyResult(
+            "default-fail-first", ut_prev_cmd, "aaa", "fail", exit_code=1,
+            failed_targets=["test_a.A.test_b"],
+        )
+        ut_next = build_rerun_command(ut_cmd, ut_prev.failed_targets)
+        self.assertTrue(_command_matches_previous_fail_first(ut_cmd, ut_prev, ut_next))
+
+    def test_pair_remote_outage_does_not_penalize_the_driver(self):
+        def verify(command, _cwd, sha):
+            return VerifyResult(
+                "pair", command, sha, "error", failure_domain="remote_env_error", output_tail="ssh down",
+            )
+
+        self.executor.on_verify = verify
+        result = self.orchestrator(self.spec("pair", max_pair_cycles=2)).execute()
+        self.assertEqual(result.get("failure_domain"), "remote_env_error", result)
+        rows = self.ledger._all("SELECT role, ok, failure_domain FROM runner_telemetry", ())
+        self.assertFalse([dict(row) for row in rows if not row["ok"]])
+
+    def test_remote_environment_error_stops_code_repair(self):
+        self.use_compute_pool()
+        for mode, isolation in (("solo", "worktree"), ("decompose", "worktree"), ("decompose", "shared")):
+            with self.subTest(mode=mode, isolation=isolation):
+                executor = FakeExecutor(self.root, self.ledger)
+                spec = self.spec(
+                    mode, isolation=isolation, profile="balanced", task_id=f"blocked-{mode}-{isolation}",
+                    subtasks=[{
+                        "id": "broken-host", "paths": ["broken-host.txt"], "required_checks": ["check"],
+                    }] if mode == "decompose" else [],
+                )
+                with patch("hflow.compute_pool.fleet.probe_fleet", return_value=[]):
+                    result = self.orchestrator(spec, executor=executor).execute()
+
+                self.assertFalse(result["ok"], result)
+                self.assertEqual(result["failure_domain"], "remote_env_error")
+                self.assertEqual(len(executor.spawns), 1)
+                self.assertEqual(executor.messages, [])
+                self.assertEqual(executor.verifications, [])
+                checks = self.ledger.list_verify_results(result["run_id"])
+                self.assertEqual([(check.status, check.failure_domain) for check in checks], [
+                    ("error", "remote_env_error"),
+                ])
+                reason = result["reason"] if mode == "solo" else result["failed_tasks"]["broken-host"]
+                self.assertRegex(reason, r"(?i)remote_env_error|infrastructure")
+                self.assertEqual(self.events(result, "qa_fix_dispatched"), [])
+                self.assertEqual(self.events(result, "closeout_started"), [])
 
     def test_decompose_runner_selection_spreads_across_buckets_and_waves(self):
         self.executor.available_runners = ["cursor-mid", "cursor-sonnet", "grok"]

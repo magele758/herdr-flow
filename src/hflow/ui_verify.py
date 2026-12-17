@@ -31,6 +31,7 @@ from .contracts import (
     UiVerifyGateResult,
     UiVerifyPolicy,
     VerifyResult,
+    compute_pool_config,
     new_id,
     ui_verify_config,
 )
@@ -1720,6 +1721,135 @@ def _capture_mode_b(
         _shutdown_group(server, force=False)
 
 
+
+def _resolve_ui_capture_host(policy: UiVerifyPolicy) -> str:
+    requested = str(policy.capture_host or "").strip()
+    if requested:
+        if requested.lower() == "local":
+            return "local"
+        if requested.lower() != "auto":
+            return requested
+    pool_cfg = compute_pool_config()
+    ui_host = str(pool_cfg.get("ui_host", "") or "").strip()
+    if pool_cfg.get("enabled") and ui_host and ui_host.lower() != "local":
+        return ui_host
+    return "local"
+
+
+def _worktree_is_dirty(work_dir: str) -> bool:
+    try:
+        result = subprocess.run(
+            ["git", "status", "--porcelain", "--untracked-files=normal"],
+            cwd=work_dir,
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
+            check=False,
+        )
+    except OSError:
+        return True
+    return result.returncode != 0 or bool(result.stdout.strip())
+
+
+def _capture_remote(
+    policy: UiVerifyPolicy,
+    *,
+    work_dir: str,
+    output_dir: str | Path,
+    subject_sha: str,
+    preferred_host: str,
+    env: dict[str, str] | None,
+    compute_pool: Any = None,
+) -> UiCaptureResult | None:
+    if policy.video_path.strip():
+        return None
+    from .compute_pool import ComputePool, remote_checkout_ignores_dirty_edits
+
+    if remote_checkout_ignores_dirty_edits(work_dir, subject_sha) or (
+        not subject_sha and _worktree_is_dirty(work_dir)
+    ):
+        return None
+    if compute_pool is None:
+        compute_pool = ComputePool()
+    out = _prepare_output_dir(output_dir)
+    response = compute_pool.run_remote_ui_capture(
+        policy,
+        work_dir=work_dir,
+        output_dir=out,
+        subject_sha=subject_sha,
+        preferred_host=preferred_host,
+        env=env,
+    )
+    if not isinstance(response, dict):
+        return None
+    if response.get("ok"):
+        video = str(response.get("video_path") or "")
+        frames = [str(path) for path in response.get("keyframe_paths", []) if path]
+        valid_video = bool(
+            video and Path(video).is_file() and not Path(video).is_symlink()
+            and _is_under(Path(video).resolve(), out.resolve())
+        )
+        valid_frames = [
+            path for path in frames
+            if Path(path).is_file() and not Path(path).is_symlink()
+            and _is_under(Path(path).resolve(), out.resolve())
+        ]
+        if not valid_video and not valid_frames:
+            return None
+        telemetry = response.get("telemetry")
+        result = _with_output_dir(UiCaptureResult(
+            status="captured",
+            mode_used="remote",
+            runner_used="remote",
+            video_path=video if valid_video else "",
+            keyframe_paths=valid_frames,
+            telemetry=dict(telemetry) if isinstance(telemetry, dict) else {},
+            output_tail=redact_text(str(response.get("output_tail") or "")),
+        ), out)
+        result.telemetry["capture_host"] = str(response.get("host") or preferred_host)
+        result.telemetry["remote"] = True
+        if valid_video:
+            _postprocess(result, out, policy, cwd=work_dir, env=_child_env(env, HFLOW_UI_VERIFY_DIR=str(out)))
+        return result
+    pool_cfg = compute_pool_config()
+    reason = str(response.get("reason") or "")
+    failure_domain = str(response.get("failure_domain") or "")
+    if pool_cfg.get("fallback_local", True) and (
+        failure_domain == "remote_env_error"
+        or reason in {
+            "remote_env_error",
+            "workspace_sync_failed",
+            "record_command_missing",
+            "no_capable_node",
+            "no_eligible_compute_node",
+        }
+        or reason.startswith("remote_env_error:")
+    ):
+        return None
+    return _with_output_dir(UiCaptureResult(
+        status="capture_error",
+        reason=reason or "remote_capture_failed",
+        mode_used="remote",
+        runner_used="remote",
+        output_tail=redact_text(str(response.get("output_tail") or "")),
+    ), out)
+
+
+def merge_ui_verify_policy(
+    policy: UiVerifyPolicy,
+    machine_config: dict[str, Any] | None = None,
+) -> UiVerifyPolicy:
+    """Apply a machine-level capture host only when the policy did not specify one."""
+    if policy.capture_host.strip() or "capture_host" in policy.explicit_fields():
+        return policy
+    config = machine_config if isinstance(machine_config, dict) else {}
+    pool = config.get("compute_pool") if isinstance(config.get("compute_pool"), dict) else config
+    host = str(pool.get("ui_host", pool.get("uiHost", "")) or "").strip()
+    if pool.get("enabled") and host and host.lower() != "local":
+        return replace(policy, capture_host=host)
+    return policy
+
+
 def _capture_existing_video(
     policy: UiVerifyPolicy,
     *,
@@ -1777,6 +1907,7 @@ def capture_ui(
     output_dir: str | Path = "",
     subject_sha: str = "",
     env: dict[str, str] | None = None,
+    compute_pool: Any = None,
 ) -> UiCaptureResult:
     """Capture UI video/keyframes/telemetry via stdlib subprocesses."""
     try:
@@ -1787,10 +1918,25 @@ def capture_ui(
             return UiCaptureResult(status="not_run", reason=reason, mode_used="none")
         if policy.video_path.strip():
             result = _capture_existing_video(policy, work_dir=work_dir, output_dir=output_dir, env=env)
-        elif policy.record_command.strip():
-            result = _capture_mode_a(policy, work_dir=work_dir, output_dir=output_dir, env=env)
         else:
-            result = _capture_mode_b(policy, work_dir=work_dir, output_dir=output_dir, env=env)
+            host = _resolve_ui_capture_host(policy)
+            remote = None
+            if host.lower() != "local":
+                remote = _capture_remote(
+                    policy,
+                    work_dir=work_dir,
+                    output_dir=output_dir,
+                    subject_sha=subject_sha,
+                    preferred_host=host,
+                    env=env,
+                    compute_pool=compute_pool,
+                )
+            if remote is not None:
+                result = remote
+            elif policy.record_command.strip():
+                result = _capture_mode_a(policy, work_dir=work_dir, output_dir=output_dir, env=env)
+            else:
+                result = _capture_mode_b(policy, work_dir=work_dir, output_dir=output_dir, env=env)
         if subject_sha and isinstance(result.telemetry, dict):
             result.telemetry.setdefault("subject_sha", subject_sha)
         return result
@@ -2289,10 +2435,12 @@ def run_ui_verification(
     git_name_only: Callable[[str, str], list[str] | None] | None = None,
     changed_files: list[str] | None = None,
     skip_review: bool = False,
+    compute_pool: Any = None,
 ) -> UiVerifyRunResult:
     """Classify, capture, review, and optionally publish without letting capture errors escape."""
     cfg = ui_verify_config()
     policy = _coerce_spec(spec_or_policy)[0]
+    policy = merge_ui_verify_policy(policy, {"compute_pool": compute_pool_config()})
     defaults = UiVerifyPolicy()
     explicit = policy.explicit_fields()
     updates: dict[str, Any] = {}
@@ -2376,6 +2524,7 @@ def run_ui_verification(
                 work_dir=work_dir,
                 output_dir=output_dir,
                 subject_sha=subject_sha,
+                compute_pool=compute_pool,
             )
         except Exception as exc:
             capture = UiCaptureResult(status="capture_error", reason="internal_error", output_tail=redact_text(str(exc)))
