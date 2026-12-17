@@ -3,8 +3,9 @@
 from __future__ import annotations
 
 from collections import deque
-from collections.abc import Callable, Iterable, Mapping
+from collections.abc import Callable, Iterable, Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor
+import hashlib
 import os
 from pathlib import Path
 import platform
@@ -16,6 +17,7 @@ import time
 from typing import TYPE_CHECKING, Any
 
 from . import executor_manifest, model_stack, v1_driver
+from .compute_pool import ComputePool, extract_failed_targets
 from .contracts import (
     DEFAULT_MIN_QUALITY_RELIABILITY,
     DEFAULT_MIN_RELIABILITY_SAMPLES,
@@ -25,6 +27,7 @@ from .contracts import (
     RunnerProfile,
     RunnerTelemetryStats,
     VerifyResult,
+    compute_pool_config,
 )
 
 if TYPE_CHECKING:
@@ -885,6 +888,53 @@ def _write_verify_log(log_dir: Path, output: bytes) -> str:
     finally:
         temporary.unlink(missing_ok=True)
     return str(path)
+
+
+def _clean_git_tree_sha(work_dir: str) -> str:
+    """Return HEAD^{tree} only when the worktree has zero dirty or untracked files."""
+    try:
+        status = subprocess.run(
+            ["git", "-C", work_dir, "status", "--porcelain"],
+            stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+            timeout=30, check=False,
+        )
+        tree = subprocess.run(
+            ["git", "-C", work_dir, "rev-parse", "--verify", "HEAD^{tree}"],
+            stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+            timeout=30, check=False,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return ""
+    if status.returncode != 0 or tree.returncode != 0 or (status.stdout or b"").strip():
+        return ""
+    sha = (tree.stdout or b"").decode("utf-8", errors="replace").strip().lower()
+    return sha if re.fullmatch(r"[0-9a-f]{40,64}", sha) else ""
+
+
+def _remote_free_slots(pool: Any) -> int:
+    """Count free remote slots. One host with several slots is enough to shard."""
+    list_nodes = getattr(pool, "list_nodes", None)
+    if not callable(list_nodes):
+        return 0
+    try:
+        nodes = list_nodes()
+    except Exception:
+        return 0
+    if not isinstance(nodes, (list, tuple)):
+        return 0
+    total = 0
+    for node in nodes:
+        if getattr(node, "online", True) is False:
+            continue
+        if str(getattr(node, "host_alias", "") or "").lower() == "local":
+            continue
+        try:
+            free = int(getattr(node, "max_slots", 1)) - int(getattr(node, "active_slots", 0))
+        except (TypeError, ValueError):
+            continue
+        if free > 0:
+            total += free
+    return total
 
 
 class ResourceManager:
@@ -1951,6 +2001,126 @@ class ResourceManager:
         selected = (unique + fallback if allow_same_family else unique)[:count]
         return selected if len(selected) >= 2 else []
 
+    def _shared_compute_pool(self) -> ComputePool:
+        """Reuse one pool so concurrent verifies share slots, affinity, and circuits."""
+        pool = getattr(self, "_compute_pool", None)
+        if pool is None:
+            pool = ComputePool()
+            self._compute_pool = pool
+        return pool
+
+    def _remember_verify_cache(
+        self,
+        result: VerifyResult,
+        *,
+        tree_sha: str,
+        cmd_hash: str,
+        env_key: str,
+        cfg: Mapping[str, Any],
+        work_dir: str,
+        use_cache: bool,
+    ) -> None:
+        if not (use_cache and cfg.get("verify_cache_enabled") and tree_sha and result.passed):
+            return
+        put = getattr(self.ledger, "put_verify_cache", None)
+        if not callable(put):
+            return
+        put(
+            tree_sha=tree_sha,
+            cmd_hash=cmd_hash,
+            env_key=env_key,
+            result=result,
+            ttl_secs=int(cfg.get("verify_cache_ttl_secs") or 86400),
+            repo_path=work_dir,
+        )
+
+    def _execute_local_verification(
+        self,
+        result: VerifyResult,
+        command: str,
+        work_dir: str,
+        timeout_secs: int,
+        log_dir: Path | None,
+    ) -> VerifyResult:
+        """Run the historical local `/bin/sh -c` verifier."""
+        result.host = "local"
+        started = time.monotonic()
+        try:
+            proc = subprocess.run(
+                ["/bin/sh", "-c", command], cwd=work_dir, timeout=timeout_secs,
+                stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+            )
+            result.exit_code = proc.returncode
+            result.status = "pass" if proc.returncode == 0 else "fail"
+            output = _process_output(proc)
+        except subprocess.TimeoutExpired as exc:
+            result.status = "timeout"
+            output = _process_output(exc) or _output_bytes(str(exc))
+        except Exception as exc:
+            result.status = "error"
+            output = _output_bytes(f"{type(exc).__name__}: {exc}")
+        result.duration_ms = int((time.monotonic() - started) * 1000)
+        observed = result.status
+        if log_dir is not None:
+            try:
+                result.log_ref = _write_verify_log(log_dir, output)
+            except OSError as exc:
+                result.status = "error"
+                output += _output_bytes(f"\nCould not save verification log: {exc}")
+        text = output.decode("utf-8", errors="replace")
+        result.output_tail = text[-4000:]
+        if observed == "timeout":
+            result.failure_domain = "timeout"
+            result.failed_targets = extract_failed_targets(text)
+        elif observed == "fail":
+            result.failure_domain = "verify_fail"
+            result.failed_targets = extract_failed_targets(text)
+        return result
+
+    def _offload_verification(
+        self,
+        pool: Any,
+        command: str,
+        work_dir: str,
+        *,
+        subject_sha: str,
+        check_id: str,
+        timeout_secs: int,
+        log_dir: Path | None,
+        preferred_host: str,
+        required_capabilities: Sequence[str],
+        shard_on: bool,
+    ) -> VerifyResult | None:
+        """Dispatch to the pool. None means the caller should run the local shell."""
+        kwargs = dict(
+            subject_sha=subject_sha,
+            preferred_host=preferred_host,
+            required_capabilities=required_capabilities,
+            timeout_secs=timeout_secs,
+            fallback_local=False,
+            check_id=check_id,
+        )
+        try:
+            if shard_on and _remote_free_slots(pool) >= 2:
+                run = pool.run_sharded_verification(command, work_dir, **kwargs)
+            else:
+                run = pool.run_command(command, work_dir, **kwargs)
+        except (OSError, subprocess.SubprocessError):
+            return None
+        if getattr(run, "failure_domain", "") == "remote_env_error":
+            return None
+        result = pool.to_verify_result(
+            run, check_id=check_id, command=command, subject_sha=subject_sha,
+        )
+        if log_dir is not None:
+            payload = getattr(run, "output", "") or getattr(run, "output_tail", "") or result.output_tail
+            try:
+                result.log_ref = _write_verify_log(log_dir, _output_bytes(payload))
+            except OSError as exc:
+                result.status = "error"
+                result.output_tail = (result.output_tail + f"\nCould not save verification log: {exc}")[-4000:]
+        return result
+
     def run_verification(
         self,
         command: str,
@@ -1963,39 +2133,83 @@ class ResourceManager:
         check_id: str = "default",
         timeout_secs: int = 600,
         log_dir: Path | None = None,
+        verify_host: str = "",
+        use_cache: bool = True,
+        shard: bool | None = None,
+        required_capabilities: Sequence[str] = (),
+        compute_pool: Any = None,
     ) -> VerifyResult:
-        """Execute verification and record its status, output and environment."""
-        result = VerifyResult(
-            check_id, command, subject_sha, status="not_run",
-            env_fingerprint=f"Python {platform.python_version()} / "
-                            f"{platform.system()} {platform.release()} {platform.machine()}",
+        """Execute verification locally or on the compute pool and record the result."""
+        fingerprint = (
+            f"Python {platform.python_version()} / "
+            f"{platform.system()} {platform.release()} {platform.machine()}"
         )
-        if command.strip():
-            started = time.monotonic()
-            try:
-                proc = subprocess.run(
-                    ["/bin/sh", "-c", command], cwd=work_dir, timeout=timeout_secs,
-                    stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+        result = VerifyResult(
+            check_id, command, subject_sha, status="not_run", env_fingerprint=fingerprint,
+        )
+        if not command.strip():
+            if run_id:
+                self.ledger.save_verify_result(run_id, task_id, attempt_id, result)
+            return result
+
+        cfg = compute_pool_config()
+        caller_host = str(verify_host or "").strip()
+        configured_host = str(cfg.get("verify_host") or "").strip()
+        resolved_host = caller_host or configured_host
+        if resolved_host.lower() == "local":
+            offload = False
+        elif resolved_host:
+            offload = True
+        else:
+            offload = bool(cfg.get("enabled")) and str(cfg.get("mode") or "") != "off"
+        caller_forced_remote = bool(caller_host) and caller_host.lower() != "local"
+        cache_ok = bool(use_cache and cfg.get("verify_cache_enabled"))
+        ledger_get = getattr(self.ledger, "get_verify_cache", None)
+        ledger_put = getattr(self.ledger, "put_verify_cache", None)
+        cache_capable = cache_ok and (callable(ledger_get) or callable(ledger_put))
+        # Skip git unless cache or offload needs a clean-tree SHA. Local callers patch
+        # subprocess.run and time.monotonic with exact call counts.
+        tree_sha = _clean_git_tree_sha(work_dir) if (offload or cache_capable) else ""
+        if offload and not tree_sha and not caller_forced_remote:
+            offload = False
+        cmd_hash = ""
+        env_key = ""
+        if cache_capable:
+            cmd_hash = hashlib.sha256(command.strip().encode("utf-8")).hexdigest()
+            env_key = hashlib.sha256(fingerprint.encode("utf-8")).hexdigest()
+            if tree_sha and callable(ledger_get):
+                cached = ledger_get(tree_sha=tree_sha, cmd_hash=cmd_hash, env_key=env_key)
+                if cached is not None and getattr(cached, "status", "") == "pass":
+                    cached.cached = True
+                    cached.subject_sha = subject_sha
+                    if run_id:
+                        self.ledger.save_verify_result(run_id, task_id, attempt_id, cached)
+                    return cached
+
+        if offload:
+            pool = compute_pool if compute_pool is not None else self._shared_compute_pool()
+            preferred = "auto" if resolved_host.lower() in ("", "auto") else resolved_host
+            shard_on = bool(cfg.get("shard_verify", True)) if shard is None else bool(shard)
+            remote = self._offload_verification(
+                pool, command, work_dir,
+                subject_sha=subject_sha, check_id=check_id, timeout_secs=timeout_secs,
+                log_dir=log_dir, preferred_host=preferred,
+                required_capabilities=required_capabilities, shard_on=shard_on,
+            )
+            if remote is not None:
+                result = remote
+            else:
+                result = self._execute_local_verification(
+                    result, command, work_dir, timeout_secs, log_dir,
                 )
-                result.exit_code = proc.returncode
-                result.status = "pass" if proc.returncode == 0 else "fail"
-                output = _process_output(proc)
-            except subprocess.TimeoutExpired as exc:
-                result.status = "timeout"
-                output = _process_output(exc) or _output_bytes(str(exc))
-            except Exception as exc:
-                result.status = "error"
-                output = _output_bytes(f"{type(exc).__name__}: {exc}")
-            result.duration_ms = int((time.monotonic() - started) * 1000)
-
-            if log_dir is not None:
-                try:
-                    result.log_ref = _write_verify_log(log_dir, output)
-                except OSError as exc:
-                    result.status = "error"
-                    output += _output_bytes(f"\nCould not save verification log: {exc}")
-            result.output_tail = output.decode("utf-8", errors="replace")[-4000:]
-
+        else:
+            result = self._execute_local_verification(
+                result, command, work_dir, timeout_secs, log_dir,
+            )
+        self._remember_verify_cache(
+            result, tree_sha=tree_sha, cmd_hash=cmd_hash, env_key=env_key,
+            cfg=cfg, work_dir=work_dir, use_cache=use_cache,
+        )
         if run_id:
             self.ledger.save_verify_result(run_id, task_id, attempt_id, result)
         return result

@@ -7,9 +7,17 @@ import tempfile
 import unittest
 from unittest.mock import patch
 
-from hflow.contracts import FleetNode, RunnerHealth, RunnerProfile, RunnerTelemetryStats
+from hflow.contracts import (
+    ComputeNodeStatus,
+    ComputeRunResult,
+    FleetNode,
+    RunnerHealth,
+    RunnerProfile,
+    RunnerTelemetryStats,
+)
 from hflow.resources import (
     ResourceManager,
+    _clean_git_tree_sha,
     filter_quality_runners,
     runner_tier,
     spread_runners_by_bucket,
@@ -62,6 +70,9 @@ class ResourceTestCase(unittest.TestCase):
             "ANTHROPIC_REASONING_MODEL",
             "ANTHROPIC_SMALL_FAST_MODEL",
             "CLAUDE_CODE_SUBAGENT_MODEL",
+            "HFLOW_COMPUTE_POOL",
+            "HFLOW_VERIFY_HOST",
+            "HFLOW_UI_HOST",
         ):
             os.environ.pop(key, None)
         self.resources = ResourceManager(self.ledger)
@@ -1705,4 +1716,486 @@ class ManifestResourceWiringTests(ResourceTestCase):
                 v1_driver._interactive_runner_command("agy", "go", Path(os.environ["HFLOW_HOME"]), os.environ["HFLOW_HOME"])
             with self.assertRaises(ValueError):
                 v1_driver._interactive_runner_command("grok", "go", Path(os.environ["HFLOW_HOME"]), os.environ["HFLOW_HOME"])
+
+
+class _MemoryCache(FakeLedger):
+    def __init__(self):
+        super().__init__()
+        self.rows = {}
+        self.puts = []
+
+    def get_verify_cache(self, *, tree_sha, cmd_hash, env_key, now=None):
+        found = self.rows.get((tree_sha, cmd_hash, env_key))
+        if found is None:
+            return None
+        from dataclasses import replace
+        return replace(found, cached=True)
+
+    def put_verify_cache(self, *, tree_sha, cmd_hash, env_key, result, ttl_secs=86400, repo_path="", now=None):
+        self.puts.append({
+            "tree_sha": tree_sha, "cmd_hash": cmd_hash, "env_key": env_key,
+            "result": result, "ttl_secs": ttl_secs, "repo_path": repo_path,
+        })
+        if result.passed and result.failure_domain not in ("remote_env_error", "error", "timeout"):
+            self.rows[(tree_sha, cmd_hash, env_key)] = result
+
+
+class _FakePool:
+    def __init__(self, nodes, result):
+        self.nodes = list(nodes)
+        self.result = result
+        self.commands = []
+        self.shards = []
+
+    def list_nodes(self, refresh=False):
+        return list(self.nodes)
+
+    def _dispatch(self, sink, command, work_dir, kwargs):
+        sink.append((command, work_dir, kwargs))
+        if isinstance(self.result, BaseException):
+            raise self.result
+        return self.result
+
+    def run_command(self, command, work_dir, **kwargs):
+        return self._dispatch(self.commands, command, work_dir, kwargs)
+
+    def run_sharded_verification(self, command, work_dir, **kwargs):
+        return self._dispatch(self.shards, command, work_dir, kwargs)
+
+    def to_verify_result(self, run, *, check_id, command, subject_sha):
+        from hflow.compute_pool import ComputePool
+        return ComputePool.to_verify_result(
+            self, run, check_id=check_id, command=command, subject_sha=subject_sha,
+        )
+
+
+class CleanTreeAndVerifyOffloadTests(ResourceTestCase):
+    def setUp(self):
+        super().setUp()
+        repo = tempfile.TemporaryDirectory()
+        self.addCleanup(repo.cleanup)
+        self.repo = Path(repo.name)
+        self._git("init", "-q")
+        self._git("config", "user.email", "verify@example.com")
+        self._git("config", "user.name", "verify")
+        (self.repo / "README").write_text("one\n", encoding="utf-8")
+        self._git("add", "README")
+        self._git("commit", "-q", "-m", "init")
+
+    def _git(self, *args):
+        return subprocess.run(
+            ["git", "-C", str(self.repo), *args], check=True, capture_output=True, text=True,
+        )
+
+    def _write_pool(self, **pool):
+        path = Path(os.environ["HFLOW_HOME"]) / "config.json"
+        path.write_text(json.dumps({"compute_pool": pool}), encoding="utf-8")
+
+    def _real_ledger(self):
+        from hflow.contracts import ExecutionSpec
+        from hflow.ledger import Ledger
+
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        root = Path(directory.name)
+        ledger = Ledger(root / "ledger.db", root / "runs")
+        spec = ExecutionSpec(
+            "task-1", "project", str(root), "title", "desc", request_id=f"req-{id(directory)}",
+        )
+        ledger.create_run(spec, run_id="run-verify", base_sha="abc", resolved_mode="decompose")
+        return ledger
+
+    def _pass_result(self, host="linux-a", output="remote-full"):
+        return ComputeRunResult(
+            ok=True, status="pass", exit_code=0, host=host, duration_ms=15,
+            output=output, output_tail="remote-tail", env_fingerprint="remote-py",
+        )
+
+    def test_clean_tree_sha_rejects_dirty_untracked_and_missing_paths(self):
+        expected = self._git("rev-parse", "--verify", "HEAD^{tree}").stdout.strip()
+        self.assertEqual(_clean_git_tree_sha(str(self.repo)), expected)
+        self.assertEqual(len(expected), 40)
+
+        (self.repo / "README").write_text("two\n", encoding="utf-8")
+        self.assertEqual(_clean_git_tree_sha(str(self.repo)), "")
+        (self.repo / "README").write_text("one\n", encoding="utf-8")
+        self.assertEqual(_clean_git_tree_sha(str(self.repo)), expected)
+
+        (self.repo / "extra.txt").write_text("x\n", encoding="utf-8")
+        self.assertEqual(_clean_git_tree_sha(str(self.repo)), "")
+        (self.repo / "extra.txt").unlink()
+        self.assertEqual(_clean_git_tree_sha(str(self.repo)), expected)
+        self.assertEqual(_clean_git_tree_sha(str(self.repo / "missing")), "")
+
+    def test_clean_tree_cache_hits_misses_and_skips_dirty_or_failed_runs(self):
+        import hashlib
+        import platform
+        from contextlib import closing
+
+        self._write_pool(verify_cache_ttl_secs=120)
+        ledger = self._real_ledger()
+        resources = ResourceManager(ledger)
+        shell_calls = []
+        original = subprocess.run
+
+        def side_effect(argv, *args, **kwargs):
+            if argv and argv[0] == "git":
+                return original(argv, *args, **kwargs)
+            shell_calls.append(argv)
+            code = kwargs.pop("returncode", 0)
+            return subprocess.CompletedProcess(argv, code, b"verified\n")
+
+        tree = _clean_git_tree_sha(str(self.repo))
+        cmd_hash = hashlib.sha256(b"pytest -q").hexdigest()
+        fingerprint = (
+            f"Python {platform.python_version()} / "
+            f"{platform.system()} {platform.release()} {platform.machine()}"
+        )
+        env_key = hashlib.sha256(fingerprint.encode("utf-8")).hexdigest()
+        with patch("hflow.resources.subprocess.run", side_effect=side_effect):
+            first = resources.run_verification(
+                "pytest -q", str(self.repo), subject_sha="s1", run_id="run-verify",
+                task_id="task", attempt_id="a1", check_id="unit",
+            )
+            with closing(ledger._connect()) as db:
+                deltas = [row["ttl"] for row in db.execute(
+                    "SELECT expires_at - created_at AS ttl FROM verify_cache",
+                )]
+            self.assertEqual(deltas, [120])
+            second = resources.run_verification(
+                "pytest -q", str(self.repo), subject_sha="s2", run_id="run-verify",
+                task_id="task", attempt_id="a2",
+            )
+            (self.repo / "README").write_text("dirty\n", encoding="utf-8")
+            dirty = resources.run_verification(
+                "pytest -q", str(self.repo), subject_sha="s3", run_id="run-verify",
+            )
+            dirty_again = resources.run_verification(
+                "pytest -q", str(self.repo), subject_sha="s4", run_id="run-verify",
+            )
+            (self.repo / "README").write_text("one\n", encoding="utf-8")
+            other = resources.run_verification(
+                "pytest -q tests", str(self.repo), subject_sha="s5", run_id="run-verify",
+            )
+            forced = resources.run_verification(
+                "pytest -q", str(self.repo), subject_sha="s6", run_id="run-verify", use_cache=False,
+            )
+
+        self.assertTrue(first.passed)
+        self.assertFalse(first.cached)
+        self.assertEqual(first.output_tail, "verified\n")
+        stored = ledger.get_verify_cache(tree_sha=tree, cmd_hash=cmd_hash, env_key=env_key)
+        self.assertIsNotNone(stored)
+        self.assertTrue(stored.cached)
+        self.assertTrue(second.cached)
+        self.assertEqual(second.subject_sha, "s2")
+        self.assertEqual(second.output_tail, "verified\n")
+        self.assertFalse(dirty.cached)
+        self.assertFalse(dirty_again.cached)
+        self.assertFalse(other.cached)
+        self.assertFalse(forced.cached)
+        self.assertEqual(len(shell_calls), 5)
+        saved = ledger.list_verify_results("run-verify")
+        self.assertEqual([item.subject_sha for item in saved], ["s1", "s2", "s3", "s4", "s5", "s6"])
+        self.assertTrue(saved[1].cached)
+        self.assertFalse(saved[0].cached)
+
+    def test_failed_result_is_not_reused(self):
+        ledger = self._real_ledger()
+        resources = ResourceManager(ledger)
+        calls = []
+        original = subprocess.run
+
+        def side_effect(argv, *args, **kwargs):
+            if argv and argv[0] == "git":
+                return original(argv, *args, **kwargs)
+            calls.append(argv)
+            return subprocess.CompletedProcess(argv, 1, b"FAIL: test_old (pkg.test_widget.WidgetTests)\n")
+
+        with patch("hflow.resources.subprocess.run", side_effect=side_effect):
+            first = resources.run_verification("pytest -q", str(self.repo), subject_sha="s1", run_id="run-verify")
+            second = resources.run_verification("pytest -q", str(self.repo), subject_sha="s2", run_id="run-verify")
+        self.assertEqual(first.failure_domain, "verify_fail")
+        self.assertEqual(first.failed_targets, ["pkg.test_widget.WidgetTests.test_old"])
+        self.assertFalse(second.cached)
+        self.assertEqual(len(calls), 2)
+        self.assertEqual(ledger.verify_cache_stats()["count"], 0)
+
+    def test_blank_command_skips_git_even_when_ledger_can_cache(self):
+        resources = ResourceManager(_MemoryCache())
+        with patch("hflow.resources.subprocess.run") as run:
+            result = resources.run_verification(" \n\t ", str(self.repo), subject_sha="abc", run_id="run-verify")
+        run.assert_not_called()
+        self.assertEqual(result.status, "not_run")
+        self.assertEqual(result.duration_ms, 0)
+
+    def test_disabled_cache_runs_every_time(self):
+        self._write_pool(verify_cache_enabled=False)
+        resources = ResourceManager(_MemoryCache())
+        with patch("hflow.resources.subprocess.run", return_value=subprocess.CompletedProcess([], 0, b"ok\n")) as run:
+            resources.run_verification("pytest -q", str(self.repo), subject_sha="s1")
+            resources.run_verification("pytest -q", str(self.repo), subject_sha="s2")
+        self.assertEqual(run.call_count, 2)
+
+    def test_local_failure_extracts_targets_and_timeout_domain(self):
+        output = b"FAIL: test_old (pkg.test_widget.WidgetTests)\n"
+        with patch("hflow.resources.subprocess.run", return_value=subprocess.CompletedProcess([], 1, output)):
+            failed = self.resources.run_verification("pytest -q", "/work", subject_sha="abc")
+        self.assertEqual(failed.status, "fail")
+        self.assertEqual(failed.host, "local")
+        self.assertEqual(failed.failure_domain, "verify_fail")
+        self.assertEqual(failed.failed_targets, ["pkg.test_widget.WidgetTests.test_old"])
+
+        timeout = subprocess.TimeoutExpired(["/bin/sh"], 1, output=output)
+        with patch("hflow.resources.subprocess.run", side_effect=timeout):
+            timed = self.resources.run_verification("pytest -q", "/work", subject_sha="abc")
+        self.assertEqual(timed.status, "timeout")
+        self.assertEqual(timed.failure_domain, "timeout")
+        self.assertEqual(timed.host, "local")
+        self.assertEqual(timed.failed_targets, ["pkg.test_widget.WidgetTests.test_old"])
+
+    def test_failing_cache_row_is_not_a_hit(self):
+        from hflow.contracts import VerifyResult
+
+        class FailCache(_MemoryCache):
+            def get_verify_cache(self, *, tree_sha, cmd_hash, env_key, now=None):
+                return VerifyResult("old", "pytest -q", "old", "fail", exit_code=1)
+
+        resources = ResourceManager(FailCache())
+        with patch("hflow.resources._clean_git_tree_sha", return_value="c" * 40), \
+                patch("hflow.resources.subprocess.run",
+                      return_value=subprocess.CompletedProcess([], 0, b"ok\n")) as run:
+            result = resources.run_verification("pytest -q", "/work", subject_sha="now")
+        run.assert_called_once()
+        self.assertTrue(result.passed)
+        self.assertFalse(result.cached)
+        self.assertEqual(len(resources.ledger.puts), 1)
+        self.assertEqual(resources.ledger.puts[0]["tree_sha"], "c" * 40)
+        self.assertEqual(resources.ledger.puts[0]["repo_path"], "/work")
+
+    def test_cache_hit_skips_explicit_remote_host(self):
+        ledger = _MemoryCache()
+        resources = ResourceManager(ledger)
+        pool = _FakePool(
+            [ComputeNodeStatus(host_alias="builder", online=True, max_slots=2)],
+            self._pass_result(),
+        )
+        with patch("hflow.resources._clean_git_tree_sha", return_value="c" * 40), \
+                patch("hflow.resources.subprocess.run",
+                      return_value=subprocess.CompletedProcess([], 0, b"ok\n")) as run:
+            resources.run_verification("pytest -q", "/work", subject_sha="s1", run_id="run")
+            cached = resources.run_verification(
+                "pytest -q", "/work", subject_sha="s2", run_id="run",
+                verify_host="builder", compute_pool=pool,
+            )
+        run.assert_called_once()
+        self.assertEqual(pool.commands, [])
+        self.assertEqual(pool.shards, [])
+        self.assertTrue(cached.cached)
+        self.assertEqual(cached.subject_sha, "s2")
+        self.assertEqual([item[3].subject_sha for item in ledger.saved_checks], ["s1", "s2"])
+
+    def test_remote_pass_log_shard_and_single_slot_routing(self):
+        two = [
+            ComputeNodeStatus(host_alias="linux-a", online=True, max_slots=1),
+            ComputeNodeStatus(host_alias="linux-b", online=True, max_slots=1),
+        ]
+        wide = [ComputeNodeStatus(host_alias="linux-a", online=True, max_slots=4)]
+        one = [ComputeNodeStatus(host_alias="linux-a", online=True, max_slots=1, active_slots=0)]
+        busy = [
+            ComputeNodeStatus(host_alias="down", online=False, max_slots=4),
+            ComputeNodeStatus(host_alias="local", online=True, max_slots=8),
+            ComputeNodeStatus(host_alias="linux-a", online=True, max_slots=1),
+        ]
+        cases = (
+            ("shard-two", two, None, "shards"),
+            ("shard-wide", wide, None, "shards"),
+            ("one-slot", one, None, "commands"),
+            ("shard-off", two, False, "commands"),
+            ("busy", busy, None, "commands"),
+        )
+        for name, nodes, shard, sink_name in cases:
+            with self.subTest(name=name):
+                pool = _FakePool(nodes, self._pass_result())
+                with tempfile.TemporaryDirectory() as root, \
+                        patch("hflow.resources._clean_git_tree_sha", return_value="a" * 40), \
+                        patch("hflow.resources.subprocess.run") as local:
+                    result = self.resources.run_verification(
+                        "pytest -q", "/work", subject_sha="abc", check_id="unit", timeout_secs=42,
+                        verify_host="builder", required_capabilities=("gpu",), shard=shard,
+                        compute_pool=pool, log_dir=Path(root),
+                    )
+                    log = Path(result.log_ref)
+                    self.assertEqual(log.read_text(encoding="utf-8"), "remote-full")
+                local.assert_not_called()
+                sink = pool.shards if sink_name == "shards" else pool.commands
+                other = pool.commands if sink_name == "shards" else pool.shards
+                self.assertEqual(other, [])
+                self.assertEqual(len(sink), 1)
+                _command, work_dir, kwargs = sink[0]
+                self.assertEqual(work_dir, "/work")
+                self.assertEqual(kwargs["preferred_host"], "builder")
+                self.assertEqual(kwargs["required_capabilities"], ("gpu",))
+                self.assertEqual(kwargs["timeout_secs"], 42)
+                self.assertEqual(kwargs["check_id"], "unit")
+                self.assertEqual(kwargs["subject_sha"], "abc")
+                self.assertIs(kwargs["fallback_local"], False)
+                self.assertEqual(result.host, "linux-a")
+                self.assertTrue(result.passed)
+                self.assertFalse(result.cached)
+
+    def test_remote_verify_fail_does_not_fall_back(self):
+        failed = ComputeRunResult(
+            ok=False, status="fail", exit_code=1, host="linux-a", failure_domain="verify_fail",
+            output="FAILED tests/test_api.py::test_post\n",
+            output_tail="FAILED tests/test_api.py::test_post\n",
+            failed_targets=["tests/test_api.py::test_post"],
+        )
+        pool = _FakePool([ComputeNodeStatus(host_alias="linux-a", online=True, max_slots=1)], failed)
+        with patch("hflow.resources._clean_git_tree_sha", return_value="a" * 40), \
+                patch("hflow.resources.subprocess.run") as local:
+            result = self.resources.run_verification(
+                "pytest -q", "/work", subject_sha="abc", verify_host="builder", compute_pool=pool,
+            )
+        local.assert_not_called()
+        self.assertEqual(pool.shards, [])
+        self.assertEqual(len(pool.commands), 1)
+        self.assertEqual(result.status, "fail")
+        self.assertEqual(result.failure_domain, "verify_fail")
+        self.assertEqual(result.host, "linux-a")
+        self.assertEqual(result.failed_targets, ["tests/test_api.py::test_post"])
+
+    def test_remote_env_error_and_oserror_fall_back_then_cache(self):
+        ledger = _MemoryCache()
+        resources = ResourceManager(ledger)
+        env_error = ComputeRunResult(
+            ok=False, status="error", host="linux-a", failure_domain="remote_env_error",
+            output="ssh failed", output_tail="ssh failed",
+        )
+        pool = _FakePool([ComputeNodeStatus(host_alias="builder", online=True, max_slots=2)], env_error)
+        with patch("hflow.resources._clean_git_tree_sha", return_value="b" * 40), \
+                patch("hflow.resources.subprocess.run",
+                      return_value=subprocess.CompletedProcess([], 0, b"local-ok\n")) as local:
+            first = resources.run_verification(
+                "pytest -q", "/work", subject_sha="s1", verify_host="builder", compute_pool=pool,
+            )
+            second = resources.run_verification(
+                "pytest -q", "/work", subject_sha="s2", verify_host="builder", compute_pool=pool,
+            )
+        self.assertEqual(first.host, "local")
+        self.assertEqual(first.output_tail, "local-ok\n")
+        self.assertTrue(first.passed)
+        self.assertFalse(first.cached)
+        self.assertTrue(second.cached)
+        self.assertEqual(second.subject_sha, "s2")
+        self.assertEqual(len(pool.shards), 1)
+        local.assert_called_once()
+
+        broken = _FakePool([ComputeNodeStatus(host_alias="builder", online=True, max_slots=1)], OSError("ssh down"))
+        with patch("hflow.resources._clean_git_tree_sha", return_value="e" * 40), \
+                patch("hflow.resources.subprocess.run",
+                      return_value=subprocess.CompletedProcess([], 0, b"again\n")) as local:
+            recovered = self.resources.run_verification(
+                "pytest -q", "/work", subject_sha="abc", verify_host="auto", compute_pool=broken,
+            )
+        self.assertEqual(recovered.host, "local")
+        self.assertEqual(recovered.output_tail, "again\n")
+        self.assertEqual(len(broken.commands), 1)
+        local.assert_called_once()
+
+    def test_dirty_tree_stays_local_unless_caller_forces_a_host(self):
+        pool = _FakePool(
+            [ComputeNodeStatus(host_alias="builder", online=True, max_slots=2)],
+            self._pass_result(),
+        )
+        self._write_pool(enabled=True, mode="auto")
+        with patch("hflow.resources._clean_git_tree_sha", return_value=""), \
+                patch("hflow.resources.subprocess.run",
+                      return_value=subprocess.CompletedProcess([], 0, b"local\n")) as local:
+            dirty = self.resources.run_verification(
+                "pytest -q", "/work", subject_sha="abc", compute_pool=pool,
+            )
+        local.assert_called_once()
+        self.assertEqual(pool.commands, [])
+        self.assertEqual(pool.shards, [])
+        self.assertEqual(dirty.host, "local")
+
+        pool = _FakePool(
+            [ComputeNodeStatus(host_alias="builder", online=True, max_slots=1)],
+            self._pass_result(host="builder"),
+        )
+        with patch("hflow.resources._clean_git_tree_sha", return_value=""), \
+                patch("hflow.resources.subprocess.run") as local:
+            forced = self.resources.run_verification(
+                "pytest -q", "/work", subject_sha="abc", verify_host="builder", compute_pool=pool,
+            )
+        local.assert_not_called()
+        self.assertEqual(forced.host, "builder")
+        self.assertEqual(pool.commands[0][2]["preferred_host"], "builder")
+
+    def test_host_selection_follows_argument_config_and_mode(self):
+        node = [ComputeNodeStatus(host_alias="builder", online=True, max_slots=1)]
+        self._write_pool(enabled=True, mode="auto")
+        pool = _FakePool(node, self._pass_result())
+        with patch("hflow.resources._clean_git_tree_sha", return_value="a" * 40), \
+                patch("hflow.resources.subprocess.run") as local:
+            auto = self.resources.run_verification(
+                "pytest -q", "/work", subject_sha="abc", compute_pool=pool,
+            )
+        local.assert_not_called()
+        self.assertEqual(pool.commands[0][2]["preferred_host"], "auto")
+        self.assertEqual(auto.host, "linux-a")
+
+        pool = _FakePool(node, self._pass_result())
+        with patch("hflow.resources._clean_git_tree_sha", return_value="a" * 40), \
+                patch("hflow.resources.subprocess.run",
+                      return_value=subprocess.CompletedProcess([], 0, b"local\n")) as local:
+            local_only = self.resources.run_verification(
+                "pytest -q", "/work", subject_sha="abc", verify_host="local", compute_pool=pool,
+            )
+        self.assertEqual(pool.commands, [])
+        self.assertEqual(local_only.host, "local")
+        local.assert_called_once()
+
+        self._write_pool(enabled=False, verify_host="builder")
+        pool = _FakePool(node, self._pass_result(host="builder"))
+        with patch("hflow.resources._clean_git_tree_sha", return_value="a" * 40), \
+                patch("hflow.resources.subprocess.run") as local:
+            configured = self.resources.run_verification(
+                "pytest -q", "/work", subject_sha="abc", compute_pool=pool,
+            )
+        local.assert_not_called()
+        self.assertEqual(configured.host, "builder")
+        self.assertEqual(pool.commands[0][2]["preferred_host"], "builder")
+
+        pool = _FakePool(node, self._pass_result())
+        forced_off = {
+            "enabled": True, "mode": "off", "verify_host": "", "verify_cache_enabled": False,
+            "verify_cache_ttl_secs": 86400, "shard_verify": True,
+        }
+        with patch("hflow.resources.compute_pool_config", return_value=forced_off), \
+                patch("hflow.resources._clean_git_tree_sha", return_value="a" * 40), \
+                patch("hflow.resources.subprocess.run",
+                      return_value=subprocess.CompletedProcess([], 0, b"local\n")) as local:
+            stayed = self.resources.run_verification(
+                "pytest -q", "/work", subject_sha="abc", compute_pool=pool,
+            )
+        self.assertEqual(pool.commands, [])
+        self.assertEqual(stayed.host, "local")
+        local.assert_called_once()
+
+    def test_manager_reuses_one_compute_pool(self):
+        sentinel = _FakePool(
+            [ComputeNodeStatus(host_alias="linux-a", online=True, max_slots=2)],
+            self._pass_result(),
+        )
+        with patch("hflow.resources.ComputePool", return_value=sentinel) as ctor, \
+                patch("hflow.resources._clean_git_tree_sha", return_value="d" * 40), \
+                patch("hflow.resources.subprocess.run") as local:
+            self.resources.run_verification("pytest -q", "/work", subject_sha="s1", verify_host="auto")
+            self.resources.run_verification("pytest -q", "/work", subject_sha="s2", verify_host="auto")
+        self.assertEqual(ctor.call_count, 1)
+        self.assertEqual(len(sentinel.shards), 2)
+        self.assertEqual(sentinel.commands, [])
+        local.assert_not_called()
 
