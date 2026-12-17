@@ -1202,6 +1202,13 @@ class FormationTests(unittest.TestCase):
         self.assertFalse(_command_matches_previous_fail_first("pytest -q tests_new", prev_old_dir, new_targeted))
         old_targeted = build_rerun_command("pytest -q tests_old", prev_old_dir.failed_targets)
         self.assertTrue(_command_matches_previous_fail_first("pytest -q tests_old", prev_old_dir, old_targeted))
+        # Leading dot/parent dirs must not collapse to 'tests', and exact node selectors must still match.
+        from hflow.compute_pool import targets_within_command_scope
+        self.assertFalse(targets_within_command_scope("pytest -q .tests", ["tests/test_a.py::test_x"]))
+        self.assertFalse(targets_within_command_scope("pytest -q ../tests", ["tests/test_a.py::test_x"]))
+        self.assertTrue(targets_within_command_scope("pytest -q tests/test_a.py::test_x", ["tests/test_a.py::test_x"]))
+        self.assertTrue(targets_within_command_scope("pytest -q tests/test_a.py::test_x", ["tests/test_a.py::test_x[p1]"]))
+        self.assertFalse(targets_within_command_scope("pytest -q tests/test_a.py::test_x", ["tests/test_a.py::test_y"]))
 
         ut_cmd = "python3 -m unittest discover -s tests"
         ut_prev_cmd = build_rerun_command(ut_cmd, ["test_a.A.test_a", "test_a.A.test_b"])

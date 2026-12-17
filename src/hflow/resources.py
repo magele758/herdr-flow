@@ -909,7 +909,7 @@ def _pool_eligible_remote_hosts(
             except Exception:
                 nodes = None
             if isinstance(nodes, (list, tuple)):
-                names = {
+                return {
                     str(getattr(node, "host_alias", "")).strip().lower()
                     for node in nodes
                     if isinstance(getattr(node, "host_alias", None), str)
@@ -917,8 +917,6 @@ def _pool_eligible_remote_hosts(
                     and str(getattr(node, "host_alias", "")).strip().lower() != "local"
                     and getattr(node, "online", True)
                 }
-                if names:
-                    return names
     if isinstance(pool_cfg, Mapping):
         raw_hosts = [str(h).strip().lower() for h in (pool_cfg.get("hosts") or ()) if str(h).strip()]
         if raw_hosts:
@@ -941,7 +939,7 @@ def _verify_cache_env_key(
     caps = ",".join(sorted({str(c).strip().lower() for c in required_capabilities if str(c).strip()}))
     pool_sig = ""
     if target == "auto":
-        if fleet_hosts:
+        if fleet_hosts is not None:
             pool_sig = "\0fleet:" + ",".join(sorted({str(h).strip().lower() for h in fleet_hosts if str(h).strip()}))
         elif isinstance(pool_cfg, Mapping):
             hosts = ",".join(sorted({str(h).strip().lower() for h in (pool_cfg.get("hosts") or ()) if str(h).strip()}))
@@ -1026,22 +1024,30 @@ def _clean_git_tree_sha(
         if subject.startswith("-") or remote_checkout_ignores_dirty_edits(work_dir, subject):
             return ""
         try:
-            proc = subprocess.run(
-                [
-                    "git", "-C", work_dir, "rev-parse",
-                    f"{subject}^{{commit}}", f"{subject}^{{tree}}", "HEAD^{commit}",
-                ],
+            # Resolve the mutable ref ONCE to an immutable commit SHA, then derive its tree from that SHA.
+            commit_proc = subprocess.run(
+                ["git", "-C", work_dir, "rev-parse", "--verify", "--end-of-options", f"{subject}^{{commit}}"],
+                stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                timeout=30, check=False,
+            )
+            if commit_proc.returncode != 0:
+                return ""
+            commit_sha = (commit_proc.stdout or b"").decode("utf-8", errors="replace").strip().lower()
+            if not re.fullmatch(r"[0-9a-f]{40,64}", commit_sha):
+                return ""
+            tree_proc = subprocess.run(
+                ["git", "-C", work_dir, "rev-parse", f"{commit_sha}^{{tree}}", "HEAD^{commit}"],
                 stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
                 timeout=30, check=False,
             )
         except (OSError, subprocess.SubprocessError):
             return ""
-        if proc.returncode != 0:
+        if tree_proc.returncode != 0:
             return ""
-        lines = [line.strip().lower() for line in (proc.stdout or b"").decode("utf-8", errors="replace").splitlines() if line.strip()]
-        if len(lines) != 3 or not all(re.fullmatch(r"[0-9a-f]{40,64}", line) for line in lines):
+        lines = [line.strip().lower() for line in (tree_proc.stdout or b"").decode("utf-8", errors="replace").splitlines() if line.strip()]
+        if len(lines) != 2 or not all(re.fullmatch(r"[0-9a-f]{40,64}", line) for line in lines):
             return ""
-        commit_sha, tree_sha, head_sha = lines
+        tree_sha, head_sha = lines
         if _resolved is not None:
             _resolved["commit"] = commit_sha
             _resolved["head"] = head_sha
@@ -1052,19 +1058,28 @@ def _clean_git_tree_sha(
             stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
             timeout=30, check=False,
         )
-        proc = subprocess.run(
-            ["git", "-C", work_dir, "rev-parse", "HEAD^{commit}", "HEAD^{tree}"],
+        head_proc = subprocess.run(
+            ["git", "-C", work_dir, "rev-parse", "--verify", "HEAD^{commit}"],
+            stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+            timeout=30, check=False,
+        )
+        if status.returncode != 0 or head_proc.returncode != 0 or (status.stdout or b"").strip():
+            return ""
+        head_sha = (head_proc.stdout or b"").decode("utf-8", errors="replace").strip().lower()
+        if not re.fullmatch(r"[0-9a-f]{40,64}", head_sha):
+            return ""
+        tree_proc = subprocess.run(
+            ["git", "-C", work_dir, "rev-parse", "--verify", f"{head_sha}^{{tree}}"],
             stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
             timeout=30, check=False,
         )
     except (OSError, subprocess.SubprocessError):
         return ""
-    if status.returncode != 0 or proc.returncode != 0 or (status.stdout or b"").strip():
+    if tree_proc.returncode != 0:
         return ""
-    lines = [line.strip().lower() for line in (proc.stdout or b"").decode("utf-8", errors="replace").splitlines() if line.strip()]
-    if len(lines) != 2 or not all(re.fullmatch(r"[0-9a-f]{40,64}", line) for line in lines):
+    tree_sha = (tree_proc.stdout or b"").decode("utf-8", errors="replace").strip().lower()
+    if not re.fullmatch(r"[0-9a-f]{40,64}", tree_sha):
         return ""
-    head_sha, tree_sha = lines
     if _resolved is not None:
         _resolved["commit"] = head_sha
         _resolved["head"] = head_sha
@@ -2388,8 +2403,9 @@ class ResourceManager:
         local_env_key = ""
         cwd_key = ""
         preferred = "auto" if resolved_host.lower() in ("", "auto") else resolved_host
+        pool = (compute_pool if compute_pool is not None else self._shared_compute_pool()) if offload else None
         eligible_hosts = (
-            _pool_eligible_remote_hosts(compute_pool, cfg)
+            _pool_eligible_remote_hosts(pool, cfg)
             if (offload and preferred.lower() == "auto")
             else None
         )
@@ -2417,8 +2433,9 @@ class ResourceManager:
                         self.ledger.save_verify_result(run_id, task_id, attempt_id, cached)
                     return cached
 
+        store_tree_sha = tree_sha
         if offload:
-            pool = compute_pool if compute_pool is not None else self._shared_compute_pool()
+            assert pool is not None
             shard_on = bool(cfg.get("shard_verify", True)) if shard is None else bool(shard)
             force_shard = shard is True
             # Never fall back to controller worktree (HEAD) when verifying a distinct historical commit.
@@ -2437,9 +2454,14 @@ class ResourceManager:
                 remote.subject_sha = subject_sha
                 result = remote
             else:
+                # Re-check current controller worktree tree SHA right before local fallback so a
+                # concurrent HEAD move during remote execution cannot poison the old tree's cache.
+                fallback_tree_before = _clean_git_tree_sha(work_dir) if cache_capable else ""
                 result = self._execute_local_verification(
                     result, command, work_dir, timeout_secs, log_dir,
                 )
+                fallback_tree_after = _clean_git_tree_sha(work_dir) if (cache_capable and fallback_tree_before) else ""
+                store_tree_sha = fallback_tree_before if (fallback_tree_before and fallback_tree_before == fallback_tree_after) else ""
         else:
             result = self._execute_local_verification(
                 result, command, work_dir, timeout_secs, log_dir,
@@ -2457,9 +2479,9 @@ class ResourceManager:
             if cache_capable
             else ""
         )
-        if store_env_key:
+        if store_env_key and store_tree_sha:
             self._remember_verify_cache(
-                result, tree_sha=tree_sha, cmd_hash=cmd_hash, env_key=store_env_key, cwd_key=cwd_key,
+                result, tree_sha=store_tree_sha, cmd_hash=cmd_hash, env_key=store_env_key, cwd_key=cwd_key,
                 cfg=cfg, work_dir=work_dir, use_cache=use_cache,
             )
         if run_id:

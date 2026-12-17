@@ -406,8 +406,18 @@ def _independent_check(words: Sequence[str]) -> bool:
     )
 
 
+def _norm_rel_selector(path: str) -> str:
+    """Normalize leading './' segments without corrupting hidden names (.tests) or '..'."""
+    text = str(path or "").strip().replace("\\", "/")
+    while text.startswith("./"):
+        text = text[2:]
+    while len(text) > 1 and text.endswith("/"):
+        text = text[:-1]
+    return text
+
+
 def targets_within_command_scope(command: str, targets: Sequence[str]) -> bool:
-    """True when fail-first targets belong to ``command``'s path selectors (if any)."""
+    """True when fail-first targets belong to ``command``'s path/node selectors (if any)."""
     if not targets:
         return False
     words_list = _simple_commands(command)
@@ -416,24 +426,46 @@ def targets_within_command_scope(command: str, targets: Sequence[str]) -> bool:
     test = _test_command(words_list[0])
     if test is None or test.kind == "unittest" or not test.selectors:
         return True
-    norm_selectors = []
+    norm_selectors: list[tuple[str, str]] = []
     for sel in test.selectors:
-        clean = sel.strip().lstrip("./").rstrip("/")
+        raw_sel = str(sel or "").strip()
+        if test.kind == "pytest" and "::" in raw_sel:
+            file_part, node_part = raw_sel.split("::", 1)
+            norm_selectors.append((_norm_rel_selector(file_part), node_part))
+            continue
+        clean = _norm_rel_selector(raw_sel)
         if not clean or clean == ".":
             return True
-        norm_selectors.append(clean)
+        norm_selectors.append((clean, ""))
     for target in targets:
         raw = str(target or "").strip()
         if test.kind == "pytest":
-            path_part = raw.split("::", 1)[0]
-        elif test.kind == "playwright":
-            path_part, colon, line = raw.rpartition(":")
-            path_part = path_part if (colon and line.isdigit()) else raw
+            path_part, has_node, target_node = raw.partition("::")
+            norm_target = _norm_rel_selector(path_part)
+            matched = False
+            for sel_path, sel_node in norm_selectors:
+                if sel_node:
+                    if norm_target == sel_path and has_node and (
+                        target_node == sel_node
+                        or target_node.startswith(sel_node + "::")
+                        or target_node.startswith(sel_node + "[")
+                    ):
+                        matched = True
+                        break
+                elif norm_target == sel_path or norm_target.startswith(sel_path + "/"):
+                    matched = True
+                    break
+            if not matched:
+                return False
         else:
-            path_part = raw
-        norm_target = path_part.replace("\\", "/").lstrip("./")
-        if not any(norm_target == sel or norm_target.startswith(sel + "/") for sel in norm_selectors):
-            return False
+            if test.kind == "playwright":
+                path_part, colon, line = raw.rpartition(":")
+                path_part = path_part if (colon and line.isdigit()) else raw
+            else:
+                path_part = raw
+            norm_target = _norm_rel_selector(path_part)
+            if not any(norm_target == sel_path or norm_target.startswith(sel_path + "/") for sel_path, _ in norm_selectors):
+                return False
     return True
 
 

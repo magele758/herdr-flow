@@ -2438,7 +2438,10 @@ def cmd_compute(args: argparse.Namespace) -> int:
             )
             import platform as _platform
 
-            tree_sha = _clean_git_tree_sha(repo)
+            resolved_git: dict[str, str] = {}
+            tree_sha = _clean_git_tree_sha(repo, _resolved=resolved_git)
+            if resolved_git.get("commit"):
+                options["subject_sha"] = resolved_git["commit"]
             if tree_sha:
                 fingerprint = (
                     f"Python {_platform.python_version()} / "
