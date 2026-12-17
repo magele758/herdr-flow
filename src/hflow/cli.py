@@ -2427,7 +2427,12 @@ def cmd_compute(args: argparse.Namespace) -> int:
         cwd_key = ""
         cached_result: ComputeRunResult | None = None
         if use_cache:
-            from .resources import _clean_git_tree_sha, _verify_cache_cwd_key, _verify_cache_env_key
+            from .resources import (
+                _clean_git_tree_sha,
+                _verify_cache_cwd_key,
+                _verify_cache_env_key,
+                _verify_cache_store_env_key,
+            )
             import platform as _platform
 
             tree_sha = _clean_git_tree_sha(repo)
@@ -2441,7 +2446,9 @@ def cmd_compute(args: argparse.Namespace) -> int:
                 env_key = (
                     local_env_key
                     if host.lower() == "local"
-                    else _verify_cache_env_key(fingerprint, remote_host=host, required_capabilities=required)
+                    else _verify_cache_env_key(
+                        fingerprint, remote_host=host, required_capabilities=required, pool_cfg=cfg,
+                    )
                 )
                 cwd_key = _verify_cache_cwd_key(repo)
                 cache_ledger = Ledger()
@@ -2480,30 +2487,38 @@ def cmd_compute(args: argparse.Namespace) -> int:
                 pass
             result = pool.run_sharded_verification(command, repo, **shard_opts)
         if cached_result is None and use_cache and tree_sha and cache_ledger is not None and result.ok and result.status == "pass":
-            store_env_key = local_env_key if (result.host or "local") == "local" else env_key
-            verified = VerifyResult(
-                check_id="compute-run",
-                command=command,
-                subject_sha=_git_head(repo),
-                status=result.status,
-                exit_code=result.exit_code,
-                duration_ms=result.duration_ms,
-                output_tail=result.output_tail,
-                env_fingerprint=result.env_fingerprint,
-                host=result.host,
-                cached=result.cached,
-                failure_domain=result.failure_domain,
-                failed_targets=list(result.failed_targets),
+            store_env_key = _verify_cache_store_env_key(
+                result.host,
+                local_env_key=local_env_key,
+                requested_host=host,
+                fingerprint=fingerprint,
+                required_capabilities=required,
+                pool_cfg=cfg,
             )
-            cache_ledger.put_verify_cache(
-                tree_sha=tree_sha,
-                cmd_hash=cmd_hash,
-                env_key=store_env_key,
-                cwd_key=cwd_key,
-                result=verified,
-                ttl_secs=int(cfg.get("verify_cache_ttl_secs", 86400)),
-                repo_path=repo,
-            )
+            if store_env_key:
+                verified = VerifyResult(
+                    check_id="compute-run",
+                    command=command,
+                    subject_sha=_git_head(repo),
+                    status=result.status,
+                    exit_code=result.exit_code,
+                    duration_ms=result.duration_ms,
+                    output_tail=result.output_tail,
+                    env_fingerprint=result.env_fingerprint,
+                    host=result.host,
+                    cached=result.cached,
+                    failure_domain=result.failure_domain,
+                    failed_targets=list(result.failed_targets),
+                )
+                cache_ledger.put_verify_cache(
+                    tree_sha=tree_sha,
+                    cmd_hash=cmd_hash,
+                    env_key=store_env_key,
+                    cwd_key=cwd_key,
+                    result=verified,
+                    ttl_secs=int(cfg.get("verify_cache_ttl_secs", 86400)),
+                    repo_path=repo,
+                )
         payload = result.to_dict()
         payload["cache_bypassed"] = bool(args.no_cache)
         payload["shards"] = "auto" if limit == 0 else limit

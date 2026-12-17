@@ -2308,4 +2308,72 @@ class CleanTreeAndVerifyOffloadTests(ResourceTestCase):
         self.assertTrue(pool.shards[0][2].get("force_shard"))
         self.assertEqual(pool.shards[0][2].get("max_shards"), 2)
 
+    def test_remote_cache_isolates_subject_commits_failover_hosts_and_mixed_results(self):
+        # Commit 1 vs Commit 2 in real git repo: remote verification of Commit 1 must never satisfy HEAD (Commit 2).
+        sha1 = subprocess.run(
+            ["git", "-C", str(self.repo), "rev-parse", "HEAD"],
+            check=True, capture_output=True, text=True,
+        ).stdout.strip()
+        (self.repo / "README").write_text("two\n", encoding="utf-8")
+        self._git("add", "README")
+        self._git("commit", "-qm", "second commit")
+        sha2 = subprocess.run(
+            ["git", "-C", str(self.repo), "rev-parse", "HEAD"],
+            check=True, capture_output=True, text=True,
+        ).stdout.strip()
+
+        ledger = self._real_ledger()
+        resources = ResourceManager(ledger)
+        pool = _FakePool(
+            [ComputeNodeStatus(host_alias="builder", online=True, max_slots=1)],
+            self._pass_result(host="builder"),
+        )
+        old_pass = resources.run_verification(
+            "pytest -q", str(self.repo), subject_sha=sha1, verify_host="builder", compute_pool=pool,
+        )
+        head_run = resources.run_verification(
+            "pytest -q", str(self.repo), subject_sha=sha2, verify_host="builder", compute_pool=pool,
+        )
+        head_cached = resources.run_verification(
+            "pytest -q", str(self.repo), subject_sha=sha2, verify_host="builder", compute_pool=pool,
+        )
+        self.assertFalse(old_pass.cached)
+        self.assertFalse(head_run.cached)
+        self.assertTrue(head_cached.cached)
+        self.assertEqual(len(pool.commands), 2)
+
+        # Failover host ("backup") must NOT satisfy a subsequent explicit request for "builder".
+        failover_pool = _FakePool(
+            [ComputeNodeStatus(host_alias="backup", online=True, max_slots=1)],
+            self._pass_result(host="backup"),
+        )
+        first_failover = resources.run_verification(
+            "pytest -q other", str(self.repo), subject_sha=sha2, verify_host="builder", compute_pool=failover_pool,
+        )
+        second_builder = resources.run_verification(
+            "pytest -q other", str(self.repo), subject_sha=sha2, verify_host="builder", compute_pool=failover_pool,
+        )
+        backup_hit = resources.run_verification(
+            "pytest -q other", str(self.repo), subject_sha=sha2, verify_host="backup", compute_pool=failover_pool,
+        )
+        self.assertFalse(first_failover.cached)
+        self.assertFalse(second_builder.cached)
+        self.assertTrue(backup_hit.cached)
+        self.assertEqual(len(failover_pool.commands), 2)
+
+        # Mixed local + remote execution must NOT be stored as remote cache evidence.
+        mixed_pool = _FakePool(
+            [ComputeNodeStatus(host_alias="builder", online=True, max_slots=1)],
+            self._pass_result(host="local,builder"),
+        )
+        m1 = resources.run_verification(
+            "pytest -q mixed", str(self.repo), subject_sha=sha2, verify_host="builder", compute_pool=mixed_pool,
+        )
+        m2 = resources.run_verification(
+            "pytest -q mixed", str(self.repo), subject_sha=sha2, verify_host="builder", compute_pool=mixed_pool,
+        )
+        self.assertFalse(m1.cached)
+        self.assertFalse(m2.cached)
+        self.assertEqual(len(mixed_pool.commands), 2)
+
 

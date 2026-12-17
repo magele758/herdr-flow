@@ -601,15 +601,55 @@ class CaptureTests(unittest.TestCase):
         self.assertEqual(pool.calls, [])
 
     def test_remote_capture_skips_dirty_workspace_even_with_subject_sha(self) -> None:
-        pool = _RemoteCapturePool({"ok": True})
-        with patch("hflow.compute_pool.remote_checkout_ignores_dirty_edits", return_value=True):
-            result = ui_verify._capture_remote(
-                UiVerifyPolicy(capture_host="win-fleet"), work_dir=str(self.out),
-                output_dir=self.out / "dirty-head", subject_sha="deadbeef" * 5, preferred_host="win-fleet",
-                env=None, compute_pool=pool,
-            )
-        self.assertIsNone(result)
-        self.assertEqual(pool.calls, [])
+        repo = self.out / "dirty-git-repo"
+        repo.mkdir()
+        subprocess.run(["git", "init", "-q"], cwd=repo, check=True)
+        subprocess.run(["git", "config", "user.email", "test@example.com"], cwd=repo, check=True)
+        subprocess.run(["git", "config", "user.name", "Test User"], cwd=repo, check=True)
+        (repo / "app.txt").write_text("v1\n", encoding="utf-8")
+        subprocess.run(["git", "add", "app.txt"], cwd=repo, check=True)
+        subprocess.run(["git", "commit", "-qm", "c1"], cwd=repo, check=True)
+        older_sha = subprocess.run(
+            ["git", "rev-parse", "HEAD"], cwd=repo, check=True, capture_output=True, text=True,
+        ).stdout.strip()
+        (repo / "app.txt").write_text("v2\n", encoding="utf-8")
+        subprocess.run(["git", "add", "app.txt"], cwd=repo, check=True)
+        subprocess.run(["git", "commit", "-qm", "c2"], cwd=repo, check=True)
+        head_full = subprocess.run(
+            ["git", "rev-parse", "HEAD"], cwd=repo, check=True, capture_output=True, text=True,
+        ).stdout.strip()
+        head_short = head_full[:7]
+        branch = subprocess.run(
+            ["git", "rev-parse", "--abbrev-ref", "HEAD"], cwd=repo, check=True, capture_output=True, text=True,
+        ).stdout.strip()
+        # Dirty the working tree with an uncommitted edit.
+        (repo / "app.txt").write_text("dirty edit\n", encoding="utf-8")
+
+        for ref in ("", "HEAD", head_full, head_short, branch):
+            with self.subTest(ref=ref):
+                pool = _RemoteCapturePool({"ok": True})
+                result = ui_verify._capture_remote(
+                    UiVerifyPolicy(capture_host="win-fleet"), work_dir=str(repo),
+                    output_dir=self.out / f"dirty-{ref or 'empty'}", subject_sha=ref, preferred_host="win-fleet",
+                    env=None, compute_pool=pool,
+                )
+                self.assertIsNone(result)
+                self.assertEqual(pool.calls, [])
+
+        # Explicit older commit (not HEAD) is still allowed to capture remotely.
+        old_out = self.out / "older-commit"
+        old_out.mkdir(parents=True, exist_ok=True)
+        frame = old_out / "frame.png"
+        frame.write_bytes(b"png")
+        pool_old = _RemoteCapturePool({"ok": True, "host": "win-fleet", "keyframe_paths": [str(frame)]})
+        allowed = ui_verify._capture_remote(
+            UiVerifyPolicy(capture_host="win-fleet"), work_dir=str(repo),
+            output_dir=old_out, subject_sha=older_sha, preferred_host="win-fleet",
+            env=None, compute_pool=pool_old,
+        )
+        self.assertIsNotNone(allowed)
+        self.assertEqual(allowed.status, "captured")
+        self.assertEqual(len(pool_old.calls), 1)
 
     def test_remote_capture_workspace_sync_failed_falls_back_locally(self) -> None:
         pool = _RemoteCapturePool({

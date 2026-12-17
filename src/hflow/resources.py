@@ -18,7 +18,7 @@ import time
 from typing import TYPE_CHECKING, Any
 
 from . import executor_manifest, model_stack, v1_driver
-from .compute_pool import ComputePool, extract_failed_targets
+from .compute_pool import ComputePool, extract_failed_targets, remote_checkout_ignores_dirty_edits
 from .contracts import (
     DEFAULT_MIN_QUALITY_RELIABILITY,
     DEFAULT_MIN_RELIABILITY_SAMPLES,
@@ -901,17 +901,74 @@ def _verify_cache_env_key(
     *,
     remote_host: str = "",
     required_capabilities: Sequence[str] = (),
+    pool_cfg: Mapping[str, Any] | None = None,
 ) -> str:
     """Scope verify_cache by execution target so local and remote never cross."""
     target = str(remote_host or "").strip().lower()
     if not target or target == "local":
         return hashlib.sha256(fingerprint.encode("utf-8")).hexdigest()
     caps = ",".join(sorted({str(c).strip().lower() for c in required_capabilities if str(c).strip()}))
-    return hashlib.sha256(f"{fingerprint}\0remote:{target}\0{caps}".encode("utf-8")).hexdigest()
+    pool_sig = ""
+    if target == "auto" and isinstance(pool_cfg, Mapping):
+        hosts = ",".join(sorted({str(h).strip().lower() for h in (pool_cfg.get("hosts") or ()) if str(h).strip()}))
+        excludes = ",".join(sorted({str(h).strip().lower() for h in (pool_cfg.get("exclude_hosts") or ()) if str(h).strip()}))
+        if hosts or excludes:
+            pool_sig = f"\0pool:{hosts}\0excl:{excludes}"
+    return hashlib.sha256(f"{fingerprint}\0remote:{target}\0{caps}{pool_sig}".encode("utf-8")).hexdigest()
 
 
-def _clean_git_tree_sha(work_dir: str) -> str:
-    """Return HEAD^{tree} only when the worktree has zero dirty or untracked files."""
+def _verify_cache_store_env_key(
+    result_host: str,
+    *,
+    local_env_key: str,
+    requested_host: str,
+    fingerprint: str,
+    required_capabilities: Sequence[str] = (),
+    pool_cfg: Mapping[str, Any] | None = None,
+) -> str:
+    """Return the cache env_key matching where verification actually ran, or '' to skip caching."""
+    hosts = [item.strip().lower() for item in (result_host or "local").split(",") if item.strip()]
+    if not hosts or hosts == ["local"]:
+        return local_env_key
+    if "local" in hosts:
+        # Mixed local + remote shard execution must not be cached as remote or pure-local evidence.
+        return ""
+    req = (requested_host or "auto").strip().lower() or "auto"
+    if req == "auto":
+        return _verify_cache_env_key(
+            fingerprint, remote_host="auto", required_capabilities=required_capabilities, pool_cfg=pool_cfg,
+        )
+    if all(host == req for host in hosts):
+        return _verify_cache_env_key(
+            fingerprint, remote_host=req, required_capabilities=required_capabilities, pool_cfg=pool_cfg,
+        )
+    # Failover ran on a different single remote host: credit that actual host, never the requested one.
+    unique = list(dict.fromkeys(hosts))
+    if len(unique) == 1:
+        return _verify_cache_env_key(
+            fingerprint, remote_host=unique[0], required_capabilities=required_capabilities, pool_cfg=pool_cfg,
+        )
+    return ""
+
+
+def _clean_git_tree_sha(work_dir: str, subject_sha: str = "") -> str:
+    """Return the verified commit's tree SHA (HEAD^{tree} only when worktree is clean)."""
+    subject = (subject_sha or "").strip()
+    if subject and subject.lower() != "head":
+        if remote_checkout_ignores_dirty_edits(work_dir, subject):
+            return ""
+        try:
+            tree = subprocess.run(
+                ["git", "-C", work_dir, "rev-parse", "--verify", "--end-of-options", f"{subject}^{{tree}}"],
+                stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                timeout=30, check=False,
+            )
+        except (OSError, subprocess.SubprocessError):
+            return ""
+        if tree.returncode != 0:
+            return ""
+        sha = (tree.stdout or b"").decode("utf-8", errors="replace").strip().lower()
+        return sha if re.fullmatch(r"[0-9a-f]{40,64}", sha) else ""
     try:
         status = subprocess.run(
             ["git", "-C", work_dir, "status", "--porcelain"],
@@ -2227,10 +2284,15 @@ class ResourceManager:
         ledger_get = getattr(self.ledger, "get_verify_cache", None)
         ledger_put = getattr(self.ledger, "put_verify_cache", None)
         cache_capable = cache_ok and (callable(ledger_get) or callable(ledger_put))
-        # Skip git unless cache or offload needs a clean-tree SHA. Local callers patch
+        # Skip git unless cache or offload needs a tree SHA. Local callers patch
         # subprocess.run and time.monotonic with exact call counts.
-        tree_sha = _clean_git_tree_sha(work_dir) if (offload or cache_capable) else ""
-        # Dirty and non-git trees have no clean SHA. A remote checkout of HEAD would
+        if offload:
+            tree_sha = _clean_git_tree_sha(work_dir, subject_sha)
+        elif cache_capable:
+            tree_sha = _clean_git_tree_sha(work_dir)
+        else:
+            tree_sha = ""
+        # Dirty HEAD and non-git trees have no clean SHA. A remote checkout of HEAD would
         # ignore those edits and can report a false pass, even for an explicit host.
         if offload and not tree_sha:
             offload = False
@@ -2244,7 +2306,7 @@ class ResourceManager:
             local_env_key = _verify_cache_env_key(fingerprint)
             if offload:
                 env_key = _verify_cache_env_key(
-                    fingerprint, remote_host=preferred, required_capabilities=required_capabilities,
+                    fingerprint, remote_host=preferred, required_capabilities=required_capabilities, pool_cfg=cfg,
                 )
             else:
                 env_key = local_env_key
@@ -2283,11 +2345,28 @@ class ResourceManager:
             result = self._execute_local_verification(
                 result, command, work_dir, timeout_secs, log_dir,
             )
-        store_env_key = local_env_key if (result.host or "local") == "local" else env_key
-        self._remember_verify_cache(
-            result, tree_sha=tree_sha, cmd_hash=cmd_hash, env_key=store_env_key, cwd_key=cwd_key,
-            cfg=cfg, work_dir=work_dir, use_cache=use_cache,
+        store_env_key = (
+            _verify_cache_store_env_key(
+                result.host,
+                local_env_key=local_env_key,
+                requested_host=preferred if offload else "local",
+                fingerprint=fingerprint,
+                required_capabilities=required_capabilities,
+                pool_cfg=cfg,
+            )
+            if cache_capable
+            else ""
         )
+        if store_env_key:
+            store_tree_sha = tree_sha
+            # If remote execution of a non-HEAD subject_sha fell back locally, local verified HEAD,
+            # not subject_sha — resolve HEAD's clean tree SHA so we never poison subject_sha or HEAD.
+            if offload and (result.host or "local") == "local" and subject_sha and subject_sha.strip().lower() != "head":
+                store_tree_sha = _clean_git_tree_sha(work_dir)
+            self._remember_verify_cache(
+                result, tree_sha=store_tree_sha, cmd_hash=cmd_hash, env_key=store_env_key, cwd_key=cwd_key,
+                cfg=cfg, work_dir=work_dir, use_cache=use_cache,
+            )
         if run_id:
             self.ledger.save_verify_result(run_id, task_id, attempt_id, result)
         return result

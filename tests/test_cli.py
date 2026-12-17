@@ -1707,6 +1707,17 @@ class CliTests(unittest.TestCase):
         self.assertEqual(pool.run_command.call_count, 2)
         self.assertTrue(pool.run_sharded_verification.call_args.kwargs.get("force_shard"))
 
+        # Mixed local+remote shard pass must NOT be cached as remote evidence.
+        mixed = ComputeRunResult(ok=True, status="pass", exit_code=0, host="local,builder", duration_ms=10, output_tail="ok")
+        with patch.object(cli, "ComputePool") as pool_cls:
+            pool = pool_cls.return_value
+            pool.run_command.return_value = mixed
+            m1 = self.invoke("compute", "run", "--repo", str(git_repo), "--host", "builder", "--command", "pytest -q mixed")
+            m2 = self.invoke("compute", "run", "--repo", str(git_repo), "--host", "builder", "--command", "pytest -q mixed")
+        self.assertFalse(m1["cached"])
+        self.assertFalse(m2["cached"])
+        self.assertEqual(pool.run_command.call_count, 2)
+
     def test_compute_enable_disable_clear_cache_and_config_set_compute(self):
         home = self.rules_home()
         home.mkdir(parents=True, exist_ok=True)

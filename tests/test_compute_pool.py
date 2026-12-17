@@ -886,6 +886,108 @@ class WorkspaceTransferTests(OfflinePoolTests):
         self.assertEqual(result["reason"], "workspace_sync_failed")
         self.assertEqual(result["failure_domain"], "remote_env_error")
 
+    def test_cross_process_slot_lock_and_fail_closed_and_distinct_lock_names(self):
+        import sys
+
+        sha = self.snapshot("cross process flock subject")
+        single = node("ci", ncpu=4)
+        # Distinct aliases that sanitize to the same prefix must map to different lock files.
+        self.assertNotEqual(
+            ComputePool._slot_lock_path("ci", 0),
+            ComputePool._slot_lock_path("ci---", 0),
+        )
+
+        # Fail closed when opening the lock file raises OSError (never silently allow concurrent use).
+        pool_err = self.make_pool([single], Mock(side_effect=self.run_through_local_shell), max_slots={"ci": 1})
+        with patch.object(Path, "open", side_effect=PermissionError("ro")):
+            handle, state = pool_err._try_acquire_slot_lock("ci", 0)
+        self.assertIsNone(handle)
+        self.assertEqual(state, "error")
+
+        # Real cross-process OS flock exclusion using a separate Python subprocess.
+        lock_path = ComputePool._slot_lock_path("ci", 0)
+        lock_path.parent.mkdir(parents=True, exist_ok=True)
+        holder_code = (
+            "import fcntl, sys, time\n"
+            "f = open(sys.argv[1], 'a+')\n"
+            "fcntl.flock(f.fileno(), fcntl.LOCK_EX)\n"
+            "sys.stdout.write('LOCKED\\n')\n"
+            "sys.stdout.flush()\n"
+            "sys.stdin.read()\n"
+            "fcntl.flock(f.fileno(), fcntl.LOCK_UN)\n"
+            "f.close()\n"
+        )
+        holder = subprocess.Popen(
+            [sys.executable, "-c", holder_code, str(lock_path)],
+            stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+        )
+        try:
+            self.assertEqual(holder.stdout.readline().strip(), "LOCKED")
+            pool = self.make_pool([single], Mock(side_effect=self.run_through_local_shell), max_slots={"ci": 1})
+            with ThreadPoolExecutor(max_workers=1) as ex:
+                fut = ex.submit(
+                    pool.run_command, "echo after-unlock", str(self.work_dir),
+                    subject_sha=sha, preferred_host="ci", timeout_secs=5,
+                )
+                time.sleep(0.18)
+                self.assertFalse(fut.done(), "ComputePool must wait while another OS process holds flock")
+                holder.stdin.close()
+                holder.wait(timeout=5)
+                res = fut.result(timeout=5)
+            self.assertTrue(res.ok, res)
+            self.assertIn("after-unlock", res.output)
+        finally:
+            if holder.poll() is None:
+                holder.kill()
+                holder.wait(timeout=5)
+            for stream in (holder.stdin, holder.stdout, holder.stderr):
+                if stream is not None and not stream.closed:
+                    stream.close()
+
+    def test_nested_workdir_committed_discovery_load_tests_hook_and_ls_tree_failure(self):
+        pkg = self.work_dir / "nested" / "suite"
+        pkg.mkdir(parents=True, exist_ok=True)
+        (pkg / "__init__.py").write_text("", encoding="utf-8")
+        (pkg / "test_a.py").write_text("import unittest\nclass A(unittest.TestCase):\n def test_a(self): pass\n", encoding="utf-8")
+        (pkg / "test_b.py").write_text("import unittest\nclass B(unittest.TestCase):\n def test_b(self): pass\n", encoding="utf-8")
+        self.git("add", "nested")
+        sha = self.snapshot("nested suite without load_tests")
+
+        # Running from a nested subdirectory must NOT double-strip the subdirectory prefix.
+        nested_dir = self.work_dir / "nested"
+        present = committed_paths(str(nested_dir), sha)
+        self.assertIsNotNone(present)
+        self.assertIn("suite/test_a.py", present)
+        self.assertIn("suite/test_b.py", present)
+        shards = build_sharded_commands(
+            str(nested_dir), "python3 -m unittest discover -s suite", 2, present=present, subject_sha=sha,
+        )
+        self.assertEqual(len(shards), 2)
+
+        # Adding a unittest load_tests hook in committed __init__.py must disable sharding.
+        (pkg / "__init__.py").write_text("def load_tests(loader, standard_tests, pattern): return standard_tests\n", encoding="utf-8")
+        self.git("add", "nested/suite/__init__.py")
+        sha_hook = self.snapshot("nested suite with load_tests hook")
+        present_hook = committed_paths(str(nested_dir), sha_hook)
+        self.assertEqual(
+            build_sharded_commands(
+                str(nested_dir), "python3 -m unittest discover -s suite", 2, present=present_hook, subject_sha=sha_hook,
+            ),
+            [],
+        )
+
+        # When committed_paths returns None (ls-tree failure), remote sharding must NOT fall back to disk discovery.
+        pool = self.make_pool(
+            [node("n1", ncpu=4), node("n2", ncpu=4)],
+            Mock(side_effect=self.run_through_local_shell),
+        )
+        with patch("hflow.compute_pool.committed_paths", return_value=None):
+            res = pool.run_sharded_verification(
+                "python3 -m unittest discover -s suite", str(nested_dir), subject_sha=sha, force_shard=True,
+            )
+        self.assertTrue(res.ok, res)
+        self.assertEqual(res.shard_results, [])
+
 
 if __name__ == "__main__":
     unittest.main()

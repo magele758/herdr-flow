@@ -1087,14 +1087,103 @@ class FormationTests(unittest.TestCase):
         self.assertTrue(result["ok"], result)
         self.assertEqual([call[0] for call in executor.verifications], [suite, targeted, suite])
 
-        # Also confirm _rerun_failed_targets skips stale targets when the verify command changed.
+        # Also confirm _rerun_failed_targets skips stale targets when the verify command changed,
+        # while allowing multi-round shrinking fail-first retries on the same configured suite.
         orch = self.orchestrator(spec, executor=executor)
-        prev = VerifyResult(
-            "fake", "pytest -q old_suite", "aaa", "fail", exit_code=1,
+        prev_changed = VerifyResult(
+            "default", "pytest -q old_suite", "aaa", "fail", exit_code=1,
             failure_domain="verify_fail", failed_targets=[target],
         )
         dummy = type("Attempt", (), {"cancelled": lambda self: False})()
-        self.assertIsNone(orch._rerun_failed_targets(dummy, suite, prev, check_id="default"))
+        self.assertIsNone(orch._rerun_failed_targets(dummy, suite, prev_changed, check_id="default"))
+
+        # Decompose repair: stale deleted selector must fall through to full suite and pass.
+        dec_exec = FakeExecutor(self.root, self.ledger)
+        dec_suites = 0
+        dec_deliveries = 0
+
+        def dec_verify(command, _cwd, sha):
+            nonlocal dec_suites
+            if command == suite:
+                dec_suites += 1
+                if dec_suites == 1:
+                    return VerifyResult(
+                        "shard-1", command, sha, "fail", exit_code=1, output_tail="AssertionError",
+                        failure_domain="verify_fail", failed_targets=[target],
+                    )
+                return VerifyResult("shard-1", command, sha, "pass", exit_code=0)
+            if command == targeted:
+                return VerifyResult(
+                    "shard-1-fail-first", command, sha, "fail", exit_code=4,
+                    output_tail="ERROR: file or directory not found: tests/test_widget.py::test_deleted_name",
+                    failure_domain="verify_fail",
+                )
+            return VerifyResult("fake", command, sha, "pass", exit_code=0)
+
+        def dec_deliver(task, _round_idx):
+            nonlocal dec_deliveries
+            dec_deliveries += 1
+            (Path(task.work_dir) / "fix.txt").write_text(f"d{dec_deliveries}\n", encoding="utf-8")
+            git(task.work_dir, "add", "--", "fix.txt")
+            git(task.work_dir, "commit", "-qm", f"dec delivery {dec_deliveries}")
+            return {"returncode": 0}
+
+        dec_exec.on_verify = dec_verify
+        dec_exec.on_wait = dec_deliver
+        dec_spec = self.spec(
+            "decompose", isolation="worktree", profile="balanced", task_id="stale-fail-first-decompose",
+            verify_command="check",
+            subtasks=[{"id": "s1", "paths": ["fix.txt"], "required_checks": [suite]}],
+            qa_policy=QaPolicy(skip_audit=True, max_fix_rounds=2),
+        )
+        dec_res = self.orchestrator(dec_spec, executor=dec_exec).execute()
+        self.assertTrue(dec_res["ok"], dec_res)
+        self.assertEqual([call[0] for call in dec_exec.verifications], [suite, targeted, suite, "check"])
+
+        # Multi-round shrinking fail-first targets (round 1 fails [a, b] -> round 2 targeted [a, b] fails [b]
+        # -> round 3 still runs targeted [b] before full suite!).
+        t_a = "tests/test_widget.py::test_a"
+        t_b = "tests/test_widget.py::test_b"
+        targeted_ab = f"pytest -q -- {t_a} {t_b}"
+        targeted_b = f"pytest -q -- {t_b}"
+        multi_exec = FakeExecutor(self.root, self.ledger)
+        multi_suites = 0
+        multi_deliveries = 0
+
+        def multi_verify(command, _cwd, sha):
+            nonlocal multi_suites
+            if command == suite:
+                multi_suites += 1
+                if multi_suites == 1:
+                    return VerifyResult(
+                        "default", command, sha, "fail", exit_code=1, output_tail="AssertionError",
+                        failure_domain="verify_fail", failed_targets=[t_a, t_b],
+                    )
+                return VerifyResult("default", command, sha, "pass", exit_code=0)
+            if command == targeted_ab:
+                return VerifyResult(
+                    "default-fail-first", command, sha, "fail", exit_code=1, output_tail="AssertionError",
+                    failure_domain="verify_fail", failed_targets=[t_b],
+                )
+            return VerifyResult("default-fail-first", command, sha, "pass", exit_code=0)
+
+        def multi_deliver(task, _round_idx):
+            nonlocal multi_deliveries
+            multi_deliveries += 1
+            (Path(task.work_dir) / "fix.txt").write_text(f"m{multi_deliveries}\n", encoding="utf-8")
+            git(task.work_dir, "add", "--", "fix.txt")
+            git(task.work_dir, "commit", "-qm", f"multi delivery {multi_deliveries}")
+            return {"returncode": 0}
+
+        multi_exec.on_verify = multi_verify
+        multi_exec.on_wait = multi_deliver
+        multi_spec = self.spec(
+            "solo", isolation="worktree", profile="balanced", task_id="multi-round-fail-first",
+            verify_command=suite, qa_policy=QaPolicy(skip_audit=True, max_fix_rounds=3),
+        )
+        multi_res = self.orchestrator(multi_spec, executor=multi_exec).execute()
+        self.assertTrue(multi_res["ok"], multi_res)
+        self.assertEqual([call[0] for call in multi_exec.verifications], [suite, targeted_ab, targeted_b, suite])
 
     def test_pair_remote_outage_does_not_penalize_the_driver(self):
         def verify(command, _cwd, sha):

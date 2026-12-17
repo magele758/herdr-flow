@@ -269,6 +269,16 @@ def _is_stale_fail_first_result(result: VerifyResult | None) -> bool:
     return bool(_STALE_FAIL_FIRST_RE.search(tail))
 
 
+def _command_matches_previous_fail_first(command: str, previous: VerifyResult, targeted: str) -> bool:
+    """True when ``previous`` came from ``command`` (or from a prior fail-first rerun of ``command``)."""
+    prev_cmd = (previous.command or "").strip()
+    if not prev_cmd or prev_cmd in {command.strip(), targeted}:
+        return True
+    if (previous.check_id or "").endswith("-fail-first"):
+        return build_rerun_command(prev_cmd, previous.failed_targets) == targeted
+    return False
+
+
 def _fail_first_feedback(feedback: str, verification: VerifyResult | None) -> str:
     if verification is None or verification.status != "fail" or not verification.failed_targets:
         return feedback
@@ -2375,13 +2385,13 @@ class FormationOrchestrator:
     ) -> VerifyResult | None:
         if previous is None or previous.status != "fail" or not previous.failed_targets:
             return None
-        prev_cmd = (previous.command or "").strip()
-        if prev_cmd and prev_cmd != command.strip():
-            return None
         targeted = build_rerun_command(command, previous.failed_targets)
         if not targeted or targeted == command or attempt.cancelled():
             return None
-        return self._verify(attempt, targeted, check_id=f"{check_id}-fail-first", deadline=deadline, targeted=True)
+        if not _command_matches_previous_fail_first(command, previous, targeted):
+            return None
+        base_check_id = check_id.removesuffix("-fail-first") or "default"
+        return self._verify(attempt, targeted, check_id=f"{base_check_id}-fail-first", deadline=deadline, targeted=True)
 
     def _verify(
         self, attempt: _Attempt, command: str, *, check_id: str = "default", deadline: float | None = None,
@@ -4586,8 +4596,27 @@ class FormationOrchestrator:
                         attempt.task.work_dir, shared_sha, root, symlink_node_modules=True,
                     )
                     checked = replace(attempt, task=replace(attempt.task, work_dir=work_dir))
-                if previous is not None and previous.command in commands:
-                    check = self._rerun_failed_targets(checked, previous.command, previous, check_id=previous.check_id)
+                if previous is not None:
+                    prev_base_id = (previous.check_id or "").removesuffix("-fail-first")
+                    matched: tuple[str, str] | None = None
+                    for index, cmd in enumerate(commands, 1):
+                        targeted = build_rerun_command(cmd, previous.failed_targets)
+                        if not targeted or targeted == cmd:
+                            continue
+                        if not _command_matches_previous_fail_first(cmd, previous, targeted):
+                            continue
+                        if prev_base_id == f"shard-{index}":
+                            matched = (cmd, prev_base_id)
+                            break
+                        if matched is None:
+                            matched = (cmd, f"shard-{index}")
+                    if matched is not None:
+                        prev_base, base_id = matched
+                        check = self._rerun_failed_targets(
+                            checked, prev_base, previous, check_id=base_id,
+                        )
+                        if check is not None and not attempt.cancelled() and _is_stale_fail_first_result(check):
+                            check = None
                 if check is None or check.passed:
                     for index, command in enumerate(commands, 1):
                         if attempt.cancelled():

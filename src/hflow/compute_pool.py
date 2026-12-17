@@ -9,6 +9,7 @@ from __future__ import annotations
 
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import asdict, dataclass
+import errno
 from fnmatch import fnmatchcase
 try:
     import fcntl
@@ -405,7 +406,32 @@ def _independent_check(words: Sequence[str]) -> bool:
     )
 
 
-def _discover_check_from_tree(root: Path, test: _TestCommand, present: set[str]) -> _ShardCheck | None:
+def _committed_init_has_load_tests(work_dir: str, revision: str, init_files: Sequence[str]) -> bool:
+    """Return True if any committed __init__.py mentions load_tests, or if Git cannot verify."""
+    if not init_files:
+        return False
+    rev = (_git_text(work_dir, "rev-parse", "--verify", "--end-of-options", f"{revision or 'HEAD'}^{{commit}}") or "").strip()
+    if not rev:
+        return True
+    try:
+        proc = subprocess.run(
+            ["git", "-C", work_dir, "grep", "-q", "-w", "load_tests", rev, "--", *init_files],
+            stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+            timeout=30, check=False,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return True
+    return proc.returncode != 1
+
+
+def _discover_check_from_tree(
+    root: Path,
+    test: _TestCommand,
+    present: set[str],
+    *,
+    work_dir: str = "",
+    subject_sha: str = "",
+) -> _ShardCheck | None:
     """Discover shardable test targets directly from committed Git paths (``present``)."""
     if test.kind == "unittest" and test.scope is None:
         return None
@@ -479,6 +505,7 @@ def _discover_check_from_tree(root: Path, test: _TestCommand, present: set[str])
 
     pattern = scope.get("--pattern", "test*.py")
     candidates: set[str] = set()
+    init_files: set[str] = set()
     selectors = list(test.selectors) if test.selectors else [start_rel or "."]
     for selector in selectors:
         sel_rel = _rel_posix(selector)
@@ -497,9 +524,14 @@ def _discover_check_from_tree(root: Path, test: _TestCommand, present: set[str])
                     continue
                 if _skip_dir_in_path(rel_file, sel_rel) or not _pkg_valid(rel_file, sel_rel):
                     continue
+                if test.kind == "unittest" and Path(rel_file).name == "__init__.py":
+                    init_files.add(rel_file)
                 if _test_file(Path(rel_file), test.kind, pattern):
                     candidates.add(rel_file)
         else:
+            return None
+    if test.kind == "unittest" and init_files:
+        if _committed_init_has_load_tests(work_dir or str(root), subject_sha or "HEAD", sorted(init_files)):
             return None
     targets = tuple(sorted(candidates))
     if test.kind == "vitest":
@@ -510,7 +542,13 @@ def _discover_check_from_tree(root: Path, test: _TestCommand, present: set[str])
     return _ShardCheck(test, targets, python_path) if targets else None
 
 
-def _discover_checks(work_dir: str, command: str, *, present: set[str] | None = None) -> list[_ShardCheck]:
+def _discover_checks(
+    work_dir: str,
+    command: str,
+    *,
+    present: set[str] | None = None,
+    subject_sha: str = "",
+) -> list[_ShardCheck]:
     root = Path(work_dir).resolve()
     words_list = _simple_commands(command)
     checks: list[_ShardCheck] = []
@@ -518,7 +556,11 @@ def _discover_checks(work_dir: str, command: str, *, present: set[str] | None = 
         for words in words_list:
             test = _test_command(words)
             if test:
-                check = _discover_check_from_tree(root, test, present) if present is not None else _discover_check(root, test)
+                check = (
+                    _discover_check_from_tree(root, test, present, work_dir=work_dir, subject_sha=subject_sha)
+                    if present is not None
+                    else _discover_check(root, test)
+                )
             else:
                 check = None
             if check:
@@ -576,32 +618,38 @@ def remote_checkout_ignores_dirty_edits(work_dir: str, subject_sha: str) -> bool
     """Remote HEAD checkouts do not contain uncommitted edits in ``work_dir``."""
     if not worktree_has_uncommitted_edits(work_dir):
         return False
-    subject = (subject_sha or "").strip().lower()
-    if subject in {"", "head"}:
+    subject = (subject_sha or "").strip()
+    if not subject or subject.lower() == "head":
         return True
     head = (_git_text(work_dir, "rev-parse", "--verify", "HEAD^{commit}") or "").strip().lower()
-    return bool(head) and subject == head
+    if not head:
+        return False
+    resolved = (
+        _git_text(work_dir, "rev-parse", "--verify", "--end-of-options", f"{subject}^{{commit}}")
+        or ""
+    ).strip().lower()
+    return bool(resolved) and resolved == head
 
 
 def committed_paths(work_dir: str, subject_sha: str) -> set[str] | None:
-    """Paths in the commit that a remote checkout will contain, or None if Git cannot answer."""
+    """Regular-file paths in the commit relative to ``work_dir``, or None if Git cannot answer."""
     revision = (subject_sha or "HEAD").strip() or "HEAD"
-    text = _git_text(work_dir, "ls-tree", "-r", "-z", "--name-only", "--end-of-options", revision)
+    # Without --full-tree, git -C work_dir ls-tree already outputs paths relative to work_dir.
+    text = _git_text(work_dir, "ls-tree", "-r", "-z", "--end-of-options", revision)
     if text is None:
         return None
-    prefix = (_git_text(work_dir, "rev-parse", "--show-prefix") or "").strip().strip("/")
     paths: set[str] = set()
-    for raw in text.split("\0"):
-        if not raw:
+    for record in text.split("\0"):
+        if not record:
             continue
-        if prefix:
-            if not raw.startswith(prefix + "/"):
-                continue
-            rel = raw[len(prefix) + 1:]
-        else:
-            rel = raw
-        if rel:
-            paths.add(rel)
+        meta, sep, rel = record.partition("\t")
+        if not sep or not rel:
+            continue
+        mode = meta.split(" ", 1)[0]
+        # Skip symlinks (120000) and submodules/gitlinks (160000).
+        if mode not in {"100644", "100755"}:
+            continue
+        paths.add(rel)
     return paths
 
 
@@ -627,11 +675,15 @@ def build_sharded_commands(
     shard_count: int,
     *,
     present: set[str] | None = None,
+    subject_sha: str = "",
 ) -> list[tuple[str, str]]:
     """Split a shardable test command into balanced (shard_id, command) pairs."""
     if shard_count < 1:
         return []
-    checks = _checks_present_at(_discover_checks(work_dir, command, present=present), present)
+    checks = _checks_present_at(
+        _discover_checks(work_dir, command, present=present, subject_sha=subject_sha),
+        present,
+    )
     if not checks:
         return []
     count = min(shard_count, sum(len(check.targets) for check in checks))
@@ -1043,38 +1095,44 @@ class ComputePool:
 
     @staticmethod
     def _slot_lock_path(host_alias: str, slot: int) -> Path:
-        safe_host = re.sub(r"[^A-Za-z0-9._-]+", "-", (host_alias or "remote").strip()).strip("-.") or "remote"
-        return hflow_home() / "compute-slots" / f"{safe_host}__slot-{slot}.lock"
+        raw = (host_alias or "remote").strip().lower()
+        safe_host = re.sub(r"[^A-Za-z0-9._-]+", "-", raw).strip("-.") or "remote"
+        digest = hashlib.sha256(raw.encode("utf-8")).hexdigest()[:12]
+        return hflow_home() / "compute-slots" / f"{safe_host}-{digest}__slot-{slot}.lock"
 
-    def _try_acquire_slot_lock(self, host_alias: str, slot: int) -> Any:
+    def _try_acquire_slot_lock(self, host_alias: str, slot: int) -> tuple[Any, str]:
         """Acquire a non-blocking cross-process/cross-instance lock for (host, slot).
 
-        Returns an open file handle when locked, ``True`` when OS flock is unavailable,
-        or ``None`` when another process or ComputePool instance currently holds the slot.
+        Returns ``(handle, state)`` where ``state`` is ``"acquired"``, ``"busy"``
+        (held by another caller), or ``"error"`` (cannot safely acquire lock; fail closed).
         """
         if fcntl is None:
-            return True
+            return True, "acquired"
         path = self._slot_lock_path(host_alias, slot)
         try:
             path.parent.mkdir(parents=True, exist_ok=True)
             handle = path.open("a+", encoding="utf-8")
         except OSError:
-            return True
+            return None, "error"
         try:
             fcntl.flock(handle.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
-            return handle
+            return handle, "acquired"
         except BlockingIOError:
             try:
                 handle.close()
             except OSError:
                 pass
-            return None
-        except OSError:
+            return None, "busy"
+        except OSError as exc:
             try:
                 handle.close()
             except OSError:
                 pass
-            return True
+            if exc.errno in {errno.EAGAIN, errno.EWOULDBLOCK}:
+                return None, "busy"
+            if exc.errno in {errno.ENOSYS, errno.EOPNOTSUPP}:
+                return True, "acquired"
+            return None, "error"
 
     @staticmethod
     def _release_slot_lock(handle: Any) -> None:
@@ -1137,15 +1195,15 @@ class ComputePool:
                 key=lambda idx: ((node.host_alias, slug, idx) not in self._warm, idx),
             )
             for slot in ordered_slots:
-                lock_handle = self._try_acquire_slot_lock(node.host_alias, slot)
-                if lock_handle is None:
+                lock_handle, lock_state = self._try_acquire_slot_lock(node.host_alias, slot)
+                if lock_state == "busy":
                     contended = True
+                    continue
+                if lock_state != "acquired":
                     continue
                 slots.add(slot)
                 self._slot_locks[(node.host_alias, slot)] = lock_handle
                 return (node, slot), False
-            if ordered_slots:
-                contended = True
         if not contended:
             contended = self._slot_contention_locked(preferred, capabilities, excluded)
         return None, contended
@@ -1463,8 +1521,19 @@ git -C {slot_path} clean -ffdx -e node_modules/ -e .venv/ -e target/ -e .pytest_
             nodes = self._ranked_locked(preferred_host, required_capabilities, (), "")
             capacity = sum(node.max_slots - node.active_slots for node in nodes)
         count = min(capacity, max_shards) if max_shards > 0 else capacity
-        present = committed_paths(work_dir, subject_sha or "HEAD") if preferred_host.lower() != "local" else None
-        shards = build_sharded_commands(work_dir, command, count, present=present) if count > 1 else []
+        if preferred_host.lower() != "local":
+            present = committed_paths(work_dir, subject_sha or "HEAD")
+            if present is None and _git_text(work_dir, "rev-parse", "--show-toplevel"):
+                return self.run_command(command, work_dir, check_id=check_id, **options)
+        else:
+            present = None
+        shards = (
+            build_sharded_commands(
+                work_dir, command, count, present=present, subject_sha=subject_sha or "HEAD",
+            )
+            if count > 1
+            else []
+        )
         if len(shards) < 2:
             return self.run_command(command, work_dir, check_id=check_id, **options)
         if not subject_sha:
