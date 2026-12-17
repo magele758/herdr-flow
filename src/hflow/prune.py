@@ -34,7 +34,7 @@ import sqlite3
 import subprocess
 import tempfile
 import time
-from typing import Any, Callable, NamedTuple
+from typing import Any, Callable, Iterable, NamedTuple
 
 from .contracts import (
     DEFAULT_DELIVERY_STALE_JUDGING_SECS,
@@ -844,19 +844,20 @@ def _terminal_host_and_bare(ident: str, *, default_host: str = "local") -> tuple
     return fallback_host, text
 
 
-def _attempt_host_keys(attempt: dict[str, Any]) -> list[tuple[str, str]]:
-    """Host-scoped ``(host, bare_tid)`` keys for an attempt."""
+def _attempt_host_keys(attempt: dict[str, Any]) -> list[tuple[str, str, bool]]:
+    """Host-scoped ``(host, bare_tid, qualified)`` keys for an attempt."""
     tid = str(attempt.get("terminal_id") or "").strip()
     if not tid:
         return []
     raw_host = str(attempt.get("host") or "local").strip().lower() or "local"
-    qual_host, bare = _terminal_host_and_bare(tid, default_host=raw_host)
-    if not bare:
-        return []
-    keys: list[tuple[str, str]] = [(qual_host, bare)]
-    if raw_host != "local" and (raw_host, bare) not in keys:
-        keys.append((raw_host, bare))
-    return keys
+    if _is_machine_qualified(tid):
+        qual_host, bare = _terminal_host_and_bare(tid, default_host=raw_host)
+        return [(qual_host, bare, True)] if bare else []
+    if raw_host == "local":
+        return [("local", tid, False)]
+    if raw_host == "remote":
+        return [("remote", tid, False)]
+    return [(raw_host, tid, True)]
 
 
 def _remember_terminal_owner(
@@ -914,12 +915,12 @@ def _ledger_tid_to_run(
     active_set: set[str],
     known_runs: set[str] | None = None,
     active_alias_owners: dict[str, str] | None = None,
-) -> tuple[dict[tuple[str, str], str], list[str]]:
-    """Map host-scoped ``(host, bare_tid)`` keys to run ids; active runs also populate alias guards."""
+) -> tuple[dict[tuple[str, str, bool], str], list[str]]:
+    """Map host-scoped ``(host, bare_tid, qualified)`` keys to run ids; active runs also populate alias guards."""
     runs, errors = _ledger_runs(ledger)
     if errors:
         return {}, errors
-    mapping: dict[tuple[str, str], str] = {}
+    mapping: dict[tuple[str, str, bool], str] = {}
     if not hasattr(ledger, "list_attempts"):
         for run in runs:
             if isinstance(run, dict):
@@ -953,14 +954,13 @@ def _ledger_tid_to_run(
     return mapping, []
 
 
-def _merge_ledger_ownership(
+def _merge_ledger_runs(
     view: Any,
     active_set: set[str],
     active_ids: list[str] | None,
-    mapping: dict[tuple[str, str], str],
     known_runs: set[str],
-    active_alias_owners: dict[str, str] | None = None,
 ) -> None:
+    """Merge run statuses from ``view`` into ``known_runs`` / ``active_set`` before indexing attempts."""
     runs, _errors = _ledger_runs(view)
     for run in runs:
         if not isinstance(run, dict):
@@ -974,6 +974,17 @@ def _merge_ledger_ownership(
             active_set.add(run_id)
             if active_ids is not None:
                 active_ids.append(run_id)
+
+
+def _merge_ledger_ownership(
+    view: Any,
+    active_set: set[str],
+    active_ids: list[str] | None,
+    mapping: dict[tuple[str, str, bool], str],
+    known_runs: set[str],
+    active_alias_owners: dict[str, str] | None = None,
+) -> None:
+    _merge_ledger_runs(view, active_set, active_ids, known_runs)
     extra, _map_errors = _ledger_tid_to_run(view, active_set, None, active_alias_owners)
     for host_key, run_id in extra.items():
         _remember_terminal_owner(mapping, host_key, run_id, active_set)
@@ -1038,51 +1049,65 @@ def _ledger_db_paths_from_term(term: dict[str, Any]) -> list[str]:
     return found
 
 
+def _load_foreign_ledger_views(
+    paths: Iterable[str],
+    known_db_paths: set[str],
+    cache: dict[str, Any],
+    errors: list[str],
+) -> tuple[list[_LedgerView], set[str]]:
+    """Read-only load foreign ledgers without indexing attempts yet; returns ``(views, unreadable_keys)``."""
+    views: list[_LedgerView] = []
+    unreadable: set[str] = set()
+    for raw in paths:
+        key = _path_key(Path(raw))
+        if key in known_db_paths:
+            continue
+        if key in cache:
+            cached = cache[key]
+            if cached is False:
+                unreadable.add(key)
+            elif isinstance(cached, _LedgerView):
+                views.append(cached)
+            continue
+        path = Path(key)
+        if path.is_symlink():
+            errors.append(f"skip symlink: {path}")
+            cache[key] = False
+            unreadable.add(key)
+            continue
+        view, view_errors, blocked = _read_only_ledger(path)
+        if blocked:
+            errors.extend(view_errors)
+            cache[key] = False
+            unreadable.add(key)
+            continue
+        if not isinstance(view, _LedgerView):
+            view = _LedgerView([], {})
+        cache[key] = view
+        views.append(view)
+    return views, unreadable
+
+
 def _bind_foreign_ledgers(
     paths: list[str],
     known_db_paths: set[str],
     cache: dict[str, Any],
     active_set: set[str],
     active_ids: list[str] | None,
-    mapping: dict[tuple[str, str], str],
+    mapping: dict[tuple[str, str, bool], str],
     known_runs: set[str],
     errors: list[str],
     active_alias_owners: dict[str, str] | None = None,
 ) -> bool:
     """Load ledgers named by the terminal. False when one cannot be read."""
-    readable = True
-    for raw in paths:
-        key = _path_key(Path(raw))
-        if key in known_db_paths:
-            continue
-        cached = cache.get(key)
-        if cached is False:
-            readable = False
-            continue
-        if isinstance(cached, _LedgerView):
-            _merge_ledger_ownership(
-                cached, active_set, active_ids, mapping, known_runs, active_alias_owners,
-            )
-            continue
-        path = Path(key)
-        if path.is_symlink():
-            errors.append(f"skip symlink: {path}")
-            cache[key] = False
-            readable = False
-            continue
-        view, view_errors, blocked = _read_only_ledger(path)
-        if blocked:
-            errors.extend(view_errors)
-            cache[key] = False
-            readable = False
-            continue
-        if not isinstance(view, _LedgerView):
-            view = _LedgerView([], {})
-        cache[key] = view
-        _merge_ledger_ownership(
-            view, active_set, active_ids, mapping, known_runs, active_alias_owners,
-        )
-    return readable
+    views, unreadable = _load_foreign_ledger_views(paths, known_db_paths, cache, errors)
+    for view in views:
+        _merge_ledger_runs(view, active_set, active_ids, known_runs)
+    for view in views:
+        extra, _map_errors = _ledger_tid_to_run(view, active_set, None, active_alias_owners)
+        for host_key, run_id in extra.items():
+            _remember_terminal_owner(mapping, host_key, run_id, active_set)
+    return not unreadable
 
 
 def _default_hflow_home() -> Path:
@@ -1229,26 +1254,27 @@ def _reload_active_runs(
 
 def _owner_run_ids(
     idents: list[str],
-    mapping: dict[tuple[str, str], str],
+    mapping: dict[tuple[str, str, bool], str],
     active_alias_owners: dict[str, str] | None = None,
 ) -> list[str]:
     """Host-scoped owners for ``idents``, plus conservative active-run alias guards."""
     owners: list[str] = []
-    # Determine the terminal's host scope: if any identifier is machine-qualified, its bare id
-    # belongs to that remote host and must NEVER be matched against completed local attempts.
+    # If any identifier is machine-qualified (including ``local/t7``), it is qualified and
+    # must NEVER match an unqualified local attempt ``("local", bare, False)``.
     qualified_hosts: list[str] = []
     for ident in idents:
         if _is_machine_qualified(ident):
             host, _bare = _terminal_host_and_bare(ident)
             if host and host not in qualified_hosts:
                 qualified_hosts.append(host)
+    is_qualified = bool(qualified_hosts)
     default_host = qualified_hosts[0] if qualified_hosts else "local"
     for ident in idents:
         host, bare = _terminal_host_and_bare(ident, default_host=default_host)
         if bare:
-            owner = mapping.get((host, bare), "")
+            owner = mapping.get((host, bare, is_qualified), "")
             if not owner:
-                owner = mapping.get(("remote", bare), "")
+                owner = mapping.get(("remote", bare, False), "")
             if owner and owner not in owners:
                 owners.append(owner)
         if active_alias_owners:
@@ -1271,6 +1297,7 @@ def _scan_finished_terminals(
     known_db_paths: set[str] | None = None,
     active_ids: list[str] | None = None,
     refresh_active: Callable[[], bool] | None = None,
+    remembered_foreign_dbs: set[str] | None = None,
 ) -> tuple[list[PruneItem], list[str]]:
     """Plan ``hc rm`` for finished Herdr terminals.
 
@@ -1306,51 +1333,82 @@ def _scan_finished_terminals(
 
     known_runs.clear()
     active_alias_owners: dict[str, str] = {}
-    tid_to_run, remap_errors = _ledger_tid_to_run(ledger, active_set, known_runs, active_alias_owners)
-    if remap_errors:
-        return [], errors + remap_errors
     batch_tids = protected_tids or set()
     consulted = set(known_db_paths or ())
     ledger_cache: dict[str, Any] = {}
 
-    # Pass 1: discover and merge ALL foreign ledgers referenced anywhere in the inventory before
-    # classifying any terminal, so ownership protection never depends on inventory row order.
+    # Pass 1A: discover EVERY foreign ledger path (remembered from earlier scans plus current inventory)
+    # and load all views + merge ALL run statuses BEFORE indexing any attempts (100% order-independent).
     raw_terms = [term for term in (terminals or []) if isinstance(term, dict)]
-    unreadable_ledgers: set[str] = set()
+    foreign_paths: list[str] = []
+    seen_foreign_keys: set[str] = set()
+    for prev_key in sorted(remembered_foreign_dbs or ()):
+        if prev_key not in seen_foreign_keys:
+            seen_foreign_keys.add(prev_key)
+            foreign_paths.append(prev_key)
     for term in raw_terms:
-        term_db_paths = _ledger_db_paths_from_term(term)
-        if not term_db_paths:
-            continue
-        if not _bind_foreign_ledgers(
-            term_db_paths, consulted, ledger_cache, active_set, active_ids,
-            tid_to_run, known_runs, errors, active_alias_owners,
-        ):
-            for raw_path in term_db_paths:
-                key = _path_key(Path(raw_path))
-                if ledger_cache.get(key) is False:
-                    unreadable_ledgers.add(key)
+        for raw_path in _ledger_db_paths_from_term(term):
+            key = _path_key(Path(raw_path))
+            if remembered_foreign_dbs is not None and key not in consulted:
+                remembered_foreign_dbs.add(key)
+            if key not in seen_foreign_keys:
+                seen_foreign_keys.add(key)
+                foreign_paths.append(raw_path)
+
+    primary_runs, primary_run_errors = _ledger_runs(ledger)
+    if primary_run_errors:
+        return [], errors + primary_run_errors
+    for run in primary_runs:
+        if isinstance(run, dict):
+            run_id = str(run.get("run_id") or "").strip()
+            if run_id:
+                known_runs.add(run_id)
+
+    foreign_views, unreadable_ledgers = _load_foreign_ledger_views(
+        foreign_paths, consulted, ledger_cache, errors,
+    )
+    for view in foreign_views:
+        _merge_ledger_runs(view, active_set, active_ids, known_runs)
+
+    # Pass 1B: now that ``active_set`` and ``known_runs`` are complete across all ledgers,
+    # index attempts from primary + every foreign ledger commutatively.
+    tid_to_run, remap_errors = _ledger_tid_to_run(ledger, active_set, known_runs, active_alias_owners)
+    if remap_errors:
+        return [], errors + remap_errors
+    for view in foreign_views:
+        extra, _map_errors = _ledger_tid_to_run(view, active_set, None, active_alias_owners)
+        for host_key, run_id in extra.items():
+            _remember_terminal_owner(tid_to_run, host_key, run_id, active_set)
 
     # Pass 2: classify finished candidates against the complete merged ownership snapshot.
+    unreadable_remembered = bool(remembered_foreign_dbs and (unreadable_ledgers & remembered_foreign_dbs))
     items: list[PruneItem] = []
-    seen_tids: set[str] = set()
+    seen_tids: set[tuple[str, str]] = set()
     for term in raw_terms:
         if str(term.get("state") or "").strip().lower() != "finished":
             continue
         idents = _terminal_idents(term)
         ident_keys = [key for ident in idents for key in _lookup_keys(ident)]
+        q_hosts = [
+            _terminal_host_and_bare(ident)[0]
+            for ident in idents
+            if _is_machine_qualified(ident)
+        ]
+        term_host = q_hosts[0] if q_hosts else "local"
+        scoped_idents = [(term_host, ident) for ident in idents]
         if not idents or (caller_keys and any(key in caller_keys for key in ident_keys)):
             if idents and caller_tid:
-                seen_tids.update(idents)
+                seen_tids.update(scoped_idents)
             continue
-        if any(ident in seen_tids for ident in idents):
+        if any(scoped in seen_tids for scoped in scoped_idents):
             continue
-        seen_tids.update(idents)
+        seen_tids.update(scoped_idents)
         name = str(term.get("name") or "").strip()
         is_hf = name.startswith("hf-")
         if not is_hf and not include_all:
             continue
         term_db_paths = _ledger_db_paths_from_term(term)
-        if any(_path_key(Path(raw_path)) in unreadable_ledgers for raw_path in term_db_paths):
+        if unreadable_remembered or any(_path_key(Path(raw_path)) in unreadable_ledgers for raw_path in term_db_paths):
             continue
         if any(key in batch_tids for key in ident_keys):
             continue
@@ -2443,6 +2501,7 @@ def _collect(
     batch_tids: set[str] = set()
     batch_blocked = False
     known_db_paths = {_path_key(path) for path in db_paths}
+    remembered_foreign_dbs: set[str] = set()
     all_lister = list_all_terminals_fn
     if policy.include_finished_terminals or policy.include_all_finished_terminals:
         batch_tids, batch_blocked = _open_batch_terminal_ids(errors)
@@ -2464,6 +2523,7 @@ def _collect(
             known_db_paths=known_db_paths,
             active_ids=active_ids,
             refresh_active=refresh_active,
+            remembered_foreign_dbs=remembered_foreign_dbs,
         )
         errors.extend(fin_errors)
         items.extend(fin_items)
@@ -2511,6 +2571,7 @@ def _collect(
                     known_db_paths=known_db_paths,
                     active_ids=active_ids,
                     refresh_active=refresh_active,
+                    remembered_foreign_dbs=remembered_foreign_dbs,
                 )
                 errors.extend(still_errors)
                 fatal = [

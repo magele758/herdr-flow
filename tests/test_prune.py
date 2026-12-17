@@ -2100,6 +2100,84 @@ class PruneEngineTests(unittest.TestCase):
         self.assertTrue(any("skip active finished terminal: t-second" in err for err in res_pair.errors))
         self.assertFalse(res_pair.ok)
 
+        # 5) local/t-loc is qualified and must NOT match unqualified local attempt t-loc;
+        #    alpha/t-q with host="remote" must NOT match beta/t-q.
+        class QualifiedHostLedger:
+            def list_runs(self, limit=None):
+                return [{"run_id": "run-done", "status": "completed"}]
+
+            def list_attempts(self, run_id):
+                return [
+                    {"host": "local", "terminal_id": "t-loc"},
+                    {"host": "remote", "terminal_id": "alpha/t-q"},
+                ]
+
+        qual_items, qual_errs = _scan_finished_terminals(
+            QualifiedHostLedger(),
+            set(),
+            list_all_terminals_fn=lambda: [
+                {"address": "local/t-loc", "id": "t-loc", "name": "hf-qloc", "state": "finished"},
+                {"address": "beta/t-q", "id": "t-q", "name": "hf-beta", "state": "finished"},
+                {"address": "alpha/t-q", "id": "t-q", "name": "hf-alpha", "state": "finished"},
+            ],
+        )
+        self.assertEqual(qual_errs, [])
+        self.assertEqual([item.path for item in qual_items], ["alpha/t-q"])
+
+        # 6) Two foreign ledgers: attempt in ledger A + active status in ledger B must protect in both orders.
+        f1_dir = self.root / "two-foreign-a"
+        f2_dir = self.root / "two-foreign-b"
+        f1 = Ledger(f1_dir / "ledger.db", f1_dir / "runs")
+        f2 = Ledger(f2_dir / "ledger.db", f2_dir / "runs")
+        f1.create_run(spec, run_id="run-shared-f", base_sha="a", resolved_mode="solo")
+        f1.update_run_status("run-shared-f", "completed")
+        f1.register_attempt("run-shared-f", "t1", "att-1", runner="codex", host="local", work_dir="/repo", terminal_id="t-two-f", status="completed")
+        f2.create_run(spec, run_id="run-shared-f", base_sha="a", resolved_mode="solo")
+        f2.update_run_status("run-shared-f", "running")
+        r_f1 = _term("t-ref-f1", state="live", command=f"HFLOW_LEDGER_DB={f1_dir / 'ledger.db'}")
+        r_f2 = _term("t-ref-f2", state="live", command=f"HFLOW_LEDGER_DB={f2_dir / 'ledger.db'}")
+        r_target = _term("t-two-f")
+        for rows in ([r_f1, r_f2, r_target], [r_f2, r_f1, r_target], [r_target, r_f1, r_f2]):
+            found_two, errs_two = _scan_finished_terminals(
+                None, set(), list_all_terminals_fn=lambda r=rows: r, known_db_paths=set(),
+            )
+            self.assertEqual(errs_two, [])
+            self.assertEqual(found_two, [])
+
+        # 7) Removing the sole terminal referencing a foreign ledger must NOT forget that foreign ledger
+        #    on the next per-item recheck when the second terminal's owner becomes active in it.
+        rem_home = self.root / "rem-foreign-home"
+        rem_foreign_dir = self.root / "rem-foreign-db"
+        rem_foreign = Ledger(rem_foreign_dir / "ledger.db", rem_foreign_dir / "runs")
+        rem_foreign.create_run(spec, run_id="run-f-a", base_sha="a", resolved_mode="solo")
+        rem_foreign.update_run_status("run-f-a", "completed")
+        rem_foreign.create_run(spec, run_id="run-f-b", base_sha="a", resolved_mode="solo")
+        rem_foreign.update_run_status("run-f-b", "completed")
+        live_inv = [
+            _term("t-f-first", command=f"HFLOW_LEDGER_DB={rem_foreign_dir / 'ledger.db'} HFLOW_RUN_ID=run-f-a"),
+            _term("t-f-second", command="HFLOW_RUN_ID=run-f-b"),
+        ]
+        removed_rem: list[str] = []
+
+        def rm_and_drop_ref(tid: str) -> bool:
+            removed_rem.append(tid)
+            live_inv[:] = [row for row in live_inv if row["address"] != tid]
+            if tid == "t-f-first":
+                rem_foreign.update_run_status("run-f-b", "running")
+            return True
+
+        with patch("hflow.prune.hflow_home", return_value=rem_home), \
+                patch.dict(os.environ, {"HC_TERMINAL_ID": "", "HFLOW_LEDGER_DB": ""}):
+            res_rem = run_prune(
+                _isolated_policy(rem_home),
+                apply=True,
+                list_all_terminals_fn=lambda: list(live_inv),
+                rm_terminal_fn=rm_and_drop_ref,
+            )
+        self.assertEqual(removed_rem, ["t-f-first"])
+        self.assertTrue(any("skip active finished terminal: t-f-second" in err for err in res_rem.errors))
+        self.assertFalse(res_rem.ok)
+
 
 if __name__ == "__main__":
     unittest.main()
