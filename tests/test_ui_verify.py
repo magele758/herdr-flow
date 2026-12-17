@@ -35,6 +35,16 @@ from hflow.ui_verify import (
 )
 
 
+class _RemoteCapturePool:
+    def __init__(self, result: dict[str, object]) -> None:
+        self.result = result
+        self.calls: list[dict[str, object]] = []
+
+    def run_remote_ui_capture(self, policy, **kwargs):
+        self.calls.append({"policy": policy, **kwargs})
+        return self.result
+
+
 def _ui_cfg(**overrides: object) -> dict[str, object]:
     cfg: dict[str, object] = {
         "mode": "auto",
@@ -514,6 +524,80 @@ class CaptureTests(unittest.TestCase):
                 self.assertEqual(result.status, "capture_error")
                 self.assertEqual(result.reason, "bad_scenario")
                 popen.assert_not_called()
+
+    def test_remote_capture_is_returned_for_local_review(self) -> None:
+        output = self.out / "remote"
+        output.mkdir()
+        video = output / "recording.webm"
+        video.write_bytes(b"remote-video")
+        frame = output / "keyframes" / "kf-01.png"
+        frame.parent.mkdir()
+        frame.write_bytes(b"remote-frame")
+        pool = _RemoteCapturePool({
+            "ok": True, "host": "win-fleet", "video_path": str(video),
+            "keyframe_paths": [str(frame)], "telemetry": {"console_errors": []},
+        })
+        policy = UiVerifyPolicy(capture_host="win-fleet", base_url="http://localhost:3000")
+        with patch("hflow.ui_verify._postprocess") as postprocess:
+            result = capture_ui(policy, work_dir=str(self.out), output_dir=output,
+                                subject_sha="a" * 40, compute_pool=pool)
+        self.assertEqual(result.status, "captured")
+        self.assertEqual(result.video_path, str(video))
+        self.assertEqual(result.keyframe_paths, [str(frame)])
+        self.assertEqual(result.telemetry["capture_host"], "win-fleet")
+        self.assertEqual(result.telemetry["remote"], True)
+        self.assertEqual(pool.calls[0]["preferred_host"], "win-fleet")
+        postprocess.assert_called_once()
+        self.assertTrue(Path(result.video_path).is_file())
+        self.assertTrue(Path(result.keyframe_paths[0]).is_file())
+
+    def test_capture_host_local_bypasses_remote_pool(self) -> None:
+        local = UiCaptureResult(status="captured", video_path="local.webm")
+        policy = UiVerifyPolicy(capture_host="local", record_command="record")
+        with patch("hflow.ui_verify._capture_mode_a", return_value=local) as capture, \
+                patch("hflow.ui_verify._capture_remote") as remote:
+            result = capture_ui(policy, work_dir=str(self.out), output_dir=self.out / "local")
+        self.assertIs(result, local)
+        capture.assert_called_once()
+        remote.assert_not_called()
+
+    def test_remote_unavailable_falls_back_to_local_capture(self) -> None:
+        policy = UiVerifyPolicy(capture_host="win-fleet", record_command="record")
+        pool = _RemoteCapturePool({"ok": False, "reason": "no_capable_node"})
+        local = UiCaptureResult(status="captured", mode_used="mode_a")
+        with patch("hflow.ui_verify.compute_pool_config", return_value={"fallback_local": True}), \
+                patch("hflow.ui_verify._capture_mode_a", return_value=local) as capture:
+            result = capture_ui(policy, work_dir=str(self.out), output_dir=self.out / "fallback",
+                                subject_sha="a" * 40, compute_pool=pool)
+        self.assertIs(result, local)
+        capture.assert_called_once()
+
+    def test_capture_host_resolution_and_policy_merge(self) -> None:
+        with patch("hflow.ui_verify.compute_pool_config", return_value={"enabled": True, "ui_host": "win-fleet"}):
+            self.assertEqual(ui_verify._resolve_ui_capture_host(UiVerifyPolicy()), "win-fleet")
+            self.assertEqual(ui_verify._resolve_ui_capture_host(UiVerifyPolicy(capture_host="auto")), "win-fleet")
+            self.assertEqual(ui_verify._resolve_ui_capture_host(UiVerifyPolicy(capture_host="local")), "local")
+        with patch("hflow.ui_verify.compute_pool_config", return_value={"enabled": False, "ui_host": "win-fleet"}):
+            self.assertEqual(ui_verify._resolve_ui_capture_host(UiVerifyPolicy()), "local")
+        merged = ui_verify.merge_ui_verify_policy(
+            UiVerifyPolicy(), {"compute_pool": {"enabled": True, "ui_host": "win-fleet"}}
+        )
+        self.assertEqual(merged.capture_host, "win-fleet")
+        explicit = ui_verify.merge_ui_verify_policy(
+            UiVerifyPolicy(capture_host="local"), {"compute_pool": {"enabled": True, "ui_host": "win-fleet"}}
+        )
+        self.assertEqual(explicit.capture_host, "local")
+
+    def test_remote_capture_skips_dirty_workspace_without_subject_sha(self) -> None:
+        pool = _RemoteCapturePool({"ok": True})
+        with patch("hflow.ui_verify._worktree_is_dirty", return_value=True):
+            result = ui_verify._capture_remote(
+                UiVerifyPolicy(capture_host="win-fleet"), work_dir=str(self.out),
+                output_dir=self.out / "dirty", subject_sha="", preferred_host="win-fleet",
+                env=None, compute_pool=pool,
+            )
+        self.assertIsNone(result)
+        self.assertEqual(pool.calls, [])
 
     def test_localhost_is_not_rejected_as_remote(self) -> None:
         policy = UiVerifyPolicy(base_url="http://localhost:9")
