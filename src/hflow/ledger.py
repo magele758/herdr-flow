@@ -6,6 +6,7 @@ from contextlib import closing, contextmanager
 from dataclasses import replace
 from datetime import datetime, timezone
 import json
+import math
 import os
 from pathlib import Path, PurePosixPath
 import posixpath
@@ -33,6 +34,7 @@ from .contracts import (
     VerifyResult,
     WriteClaim,
     default_ledger_path,
+    hflow_home,
     new_id,
     sha256_bytes,
     utc_now_iso,
@@ -150,7 +152,14 @@ CREATE TABLE IF NOT EXISTS runner_telemetry (
     verify_passed INTEGER,
     failure_domain TEXT NOT NULL DEFAULT '',
     duration_secs REAL NOT NULL DEFAULT 0.0,
-    recorded_at REAL NOT NULL
+    recorded_at REAL NOT NULL,
+    input_tokens INTEGER,
+    output_tokens INTEGER,
+    cache_read_tokens INTEGER,
+    cache_write_tokens INTEGER,
+    cost_usd_micros INTEGER,
+    usage_source TEXT,
+    run_id TEXT
 );
 CREATE INDEX IF NOT EXISTS telemetry_by_runner_time ON runner_telemetry(runner_id, recorded_at DESC);
 CREATE INDEX IF NOT EXISTS telemetry_by_model_time ON runner_telemetry(cli, model_id, recorded_at DESC);
@@ -192,12 +201,22 @@ COMMIT;
 """
 
 _RUNNER_TELEMETRY_EXTRA_COLUMNS: tuple[str, ...] = ("policy", "dialect", "scope_id")
+_RUNNER_TELEMETRY_USAGE_COLUMNS: dict[str, str] = {
+    "input_tokens": "INTEGER",
+    "output_tokens": "INTEGER",
+    "cache_read_tokens": "INTEGER",
+    "cache_write_tokens": "INTEGER",
+    "cost_usd_micros": "INTEGER",
+    "usage_source": "TEXT",
+    "run_id": "TEXT",
+}
 _ATTEMPT_EXTRA_COLUMNS: tuple[str, ...] = ("model_family",)
 _INCIDENTS_EXTRA_COLUMNS: tuple[str, ...] = ("failure_domain",)
 
 
+
 def _ensure_runner_telemetry_columns(db: sqlite3.Connection) -> None:
-    """Add slot-accounting columns on databases created before they existed."""
+    """Add slot-accounting and CLI-usage columns on databases created before they existed."""
     rows = db.execute("PRAGMA table_info(runner_telemetry)").fetchall()
     if not rows:
         return
@@ -207,6 +226,14 @@ def _ensure_runner_telemetry_columns(db: sqlite3.Connection) -> None:
             continue
         try:
             db.execute(f"ALTER TABLE runner_telemetry ADD COLUMN {name} TEXT DEFAULT ''")
+        except sqlite3.OperationalError as exc:
+            if "duplicate column" not in str(exc).lower():
+                raise
+    for name, ddl in _RUNNER_TELEMETRY_USAGE_COLUMNS.items():
+        if name in present:
+            continue
+        try:
+            db.execute(f"ALTER TABLE runner_telemetry ADD COLUMN {name} {ddl}")
         except sqlite3.OperationalError as exc:
             if "duplicate column" not in str(exc).lower():
                 raise
@@ -254,6 +281,151 @@ def _ensure_incidents_index(db: sqlite3.Connection) -> None:
         )
     except sqlite3.OperationalError:
         pass
+
+
+def _optional_int(value: Any) -> int | None:
+    if value is None or isinstance(value, bool):
+        return None
+    try:
+        return int(value)
+    except (TypeError, ValueError):
+        return None
+
+
+_USAGE_TOKEN_FIELDS: dict[str, tuple[str, ...]] = {
+    "input_tokens": ("input_tokens", "prompt_tokens", "inputTokens", "promptTokens"),
+    "output_tokens": ("output_tokens", "completion_tokens", "outputTokens", "completionTokens"),
+    "cache_read_tokens": (
+        "cache_read_tokens", "cache_read_input_tokens", "cached_input_tokens",
+        "cacheReadTokens", "cachedInputTokens",
+    ),
+    "cache_write_tokens": (
+        "cache_write_tokens", "cache_creation_input_tokens", "cacheWriteTokens",
+        "cacheCreationInputTokens",
+    ),
+}
+_USAGE_COST_FIELDS = ("cost_usd", "total_cost_usd", "actual_cost_usd")
+
+
+def _usd_to_micros(value: Any) -> int | None:
+    if value is None or isinstance(value, bool):
+        return None
+    try:
+        number = float(value)
+    except (TypeError, ValueError):
+        return None
+    if not math.isfinite(number) or number < 0:
+        return None
+    return int(round(number * 1_000_000))
+
+
+def _first_present(mapping: dict[str, Any], names: tuple[str, ...]) -> Any:
+    for name in names:
+        if name in mapping and mapping[name] is not None:
+            return mapping[name]
+    return None
+
+
+def _usage_from_object(usage: dict[str, Any]) -> dict[str, int | None] | None:
+    parsed = {name: _optional_int(_first_present(usage, aliases)) for name, aliases in _USAGE_TOKEN_FIELDS.items()}
+    if "cost_usd_micros" in usage and usage["cost_usd_micros"] is not None:
+        cost = _optional_int(usage["cost_usd_micros"])
+    else:
+        cost = _usd_to_micros(_first_present(usage, _USAGE_COST_FIELDS))
+    if all(value is None for value in parsed.values()) and cost is None:
+        return None
+    parsed["cost_usd_micros"] = cost
+    return parsed
+
+
+def _iter_usage_pairs(node: Any, depth: int = 0) -> Iterator[tuple[dict[str, Any], dict[str, Any]]]:
+    if depth > 8:
+        return
+    if isinstance(node, dict):
+        usage = node.get("usage")
+        if isinstance(usage, dict):
+            yield node, usage
+        for value in node.values():
+            if isinstance(value, (dict, list)):
+                yield from _iter_usage_pairs(value, depth + 1)
+    elif isinstance(node, list):
+        for item in node:
+            yield from _iter_usage_pairs(item, depth + 1)
+
+
+def _loads_json_object(text: str) -> Any:
+    try:
+        return json.loads(text)
+    except (ValueError, TypeError):
+        return None
+
+
+def parse_cli_usage_from_jsonl(text: str) -> dict[str, Any]:
+    """Sum public CLI usage objects. Missing usage is recorded as absent, never estimated."""
+    empty = {
+        "input_tokens": None,
+        "output_tokens": None,
+        "cache_read_tokens": None,
+        "cache_write_tokens": None,
+        "cost_usd_micros": None,
+        "usage_source": "absent",
+    }
+    blob = text or ""
+    documents: list[Any] = []
+    for line in blob.splitlines():
+        stripped = line.strip()
+        if not stripped:
+            continue
+        parsed = _loads_json_object(stripped)
+        if parsed is not None:
+            documents.append(parsed)
+    if not documents:
+        whole = _loads_json_object(blob.strip())
+        if whole is not None:
+            documents.append(whole)
+    totals = {name: 0 for name in (*_USAGE_TOKEN_FIELDS, "cost_usd_micros")}
+    seen: set[int] = set()
+    found = False
+    found_cost = False
+    for document in documents:
+        for parent, usage in _iter_usage_pairs(document):
+            if id(usage) in seen:
+                continue
+            seen.add(id(usage))
+            parsed = _usage_from_object(usage)
+            if parsed is None:
+                continue
+            found = True
+            for name in _USAGE_TOKEN_FIELDS:
+                value = parsed[name]
+                if value is not None:
+                    totals[name] += value
+            cost = parsed["cost_usd_micros"]
+            if cost is None:
+                cost = _usd_to_micros(_first_present(parent, _USAGE_COST_FIELDS))
+            if cost is not None:
+                totals["cost_usd_micros"] += cost
+                found_cost = True
+    if not found:
+        return empty
+    return {
+        "input_tokens": totals["input_tokens"],
+        "output_tokens": totals["output_tokens"],
+        "cache_read_tokens": totals["cache_read_tokens"],
+        "cache_write_tokens": totals["cache_write_tokens"],
+        "cost_usd_micros": totals["cost_usd_micros"] if found_cost else None,
+        "usage_source": "cli_json",
+    }
+
+
+from .model_stack import (
+    HarnessMigrationBlocked,
+    adapt_events_path,
+    append_harness_edit,
+    guard_cross_model_migration,
+    has_observed_sim_evidence,
+    sim_log_path,
+)
 
 
 class LedgerError(RuntimeError):
@@ -1124,6 +1296,13 @@ class Ledger:
         policy: str = "",
         dialect: str = "",
         scope_id: str = "",
+        input_tokens: int | None = None,
+        output_tokens: int | None = None,
+        cache_read_tokens: int | None = None,
+        cache_write_tokens: int | None = None,
+        cost_usd_micros: int | None = None,
+        usage_source: str | None = None,
+        run_id: str | None = None,
     ) -> int:
         cli_name = canonical_cli_name(posixpath.basename(str(cli or "").strip().replace("\\", "/")))
         if cli_name.endswith("-wrapper"):
@@ -1138,13 +1317,20 @@ class Ledger:
                 """INSERT INTO runner_telemetry
                    (runner_id, cli, model_id, model_family, formation, role, host_id,
                     policy, dialect, scope_id,
-                    ok, verify_passed, failure_domain, duration_secs, recorded_at)
-                   VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                    ok, verify_passed, failure_domain, duration_secs, recorded_at,
+                    input_tokens, output_tokens, cache_read_tokens, cache_write_tokens,
+                    cost_usd_micros, usage_source, run_id)
+                   VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
                 (
                     str(runner_id), cli_name, str(model_id), str(model_family or "unknown"),
                     str(formation), str(role), str(host_id or "local"),
                     str(policy or ""), str(dialect or ""), str(scope_id or ""),
                     1 if ok else 0, vp, str(failure_domain), max(0.0, float(duration_secs)), ts,
+                    _optional_int(input_tokens), _optional_int(output_tokens),
+                    _optional_int(cache_read_tokens), _optional_int(cache_write_tokens),
+                    _optional_int(cost_usd_micros),
+                    None if usage_source is None else str(usage_source),
+                    None if run_id is None else str(run_id),
                 ),
             )
             return int(cur.lastrowid or 0)
@@ -1163,7 +1349,9 @@ class Ledger:
         group = (group_by or "runner").strip().lower().replace("-", "_")
         rows = self._all(
             """SELECT runner_id, cli, model_id, model_family, ok, verify_passed,
-                      failure_domain, duration_secs, recorded_at
+                      failure_domain, duration_secs, recorded_at,
+                      input_tokens, output_tokens, cache_read_tokens, cache_write_tokens,
+                      cost_usd_micros, usage_source
                FROM runner_telemetry
                WHERE recorded_at >= ?
                ORDER BY recorded_at DESC, id DESC""",
@@ -1202,6 +1390,14 @@ class Ledger:
             wy_sum = 0.0
             domain_counts: dict[str, int] = {}
             recent_failures = 0
+            token_sums = {
+                "input_tokens": 0,
+                "output_tokens": 0,
+                "cache_read_tokens": 0,
+                "cache_write_tokens": 0,
+                "cost_usd_micros": 0,
+            }
+            parsed_usage_samples = 0
             for idx, row in enumerate(items):
                 ok = bool(row["ok"])
                 vp = row["verify_passed"]
@@ -1222,6 +1418,12 @@ class Ledger:
                 dom = str(row["failure_domain"] or "").strip()
                 if dom:
                     domain_counts[dom] = domain_counts.get(dom, 0) + 1
+                if str(row["usage_source"] or "") == "cli_json":
+                    parsed_usage_samples += 1
+                    for name in token_sums:
+                        value = row[name]
+                        if value is not None:
+                            token_sums[name] += int(value)
             reliability = (prior_alpha * prior_mean + wy_sum) / (prior_alpha + w_sum)
             degraded = total >= 5 and reliability < 0.45 and recent_failures >= 3
             top_domain = max(domain_counts.items(), key=lambda kv: (kv[1], kv[0]))[0] if domain_counts else ""
@@ -1241,8 +1443,26 @@ class Ledger:
                 degraded=degraded,
                 top_failure_domain=top_domain,
                 last_recorded_at=float(latest["recorded_at"]),
+                input_tokens=token_sums["input_tokens"],
+                output_tokens=token_sums["output_tokens"],
+                cache_read_tokens=token_sums["cache_read_tokens"],
+                cache_write_tokens=token_sums["cache_write_tokens"],
+                cost_usd_micros=token_sums["cost_usd_micros"],
+                parsed_usage_samples=parsed_usage_samples,
             )
         return stats
+
+    def sum_run_cost_usd(self, run_id: str) -> float | None:
+        """Sum CLI-reported dollars for one run. Absent or missing samples do not count."""
+        row = self._one(
+            """SELECT COUNT(cost_usd_micros) AS samples, COALESCE(SUM(cost_usd_micros), 0) AS micros
+               FROM runner_telemetry
+               WHERE run_id = ? AND usage_source = 'cli_json' AND cost_usd_micros IS NOT NULL""",
+            (str(run_id),),
+        )
+        if row is None or int(row["samples"] or 0) == 0:
+            return None
+        return int(row["micros"]) / 1_000_000
 
     def upsert_incident(self, record: dict[str, Any]) -> dict[str, Any]:
         """Insert or increment a deduplicated (fingerprint, runner_id, host_id, model_id) incident."""

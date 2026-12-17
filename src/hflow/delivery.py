@@ -341,6 +341,26 @@ def _scan_forbidden(
     return destructive, _dedupe_strs(matches)
 
 
+def _safety_failed(gate_entry: Any) -> bool:
+    if isinstance(gate_entry, dict):
+        return str(gate_entry.get("safety_status") or "").strip().lower() == "fail"
+    return str(getattr(gate_entry, "safety_status", "") or "").strip().lower() == "fail"
+
+
+def hard_gate_blockers(gates: dict[str, Any] | None) -> list[str]:
+    """Names of verify / safety / rules gates that already failed."""
+    if not isinstance(gates, dict):
+        return []
+    blocked: list[str] = []
+    for name in ("verify", "safety", "rules"):
+        entry = gates.get(name)
+        if entry is None:
+            continue
+        if _gate_failed(entry) or _safety_failed(entry):
+            blocked.append("safety" if _safety_failed(entry) and name != "rules" else name)
+    return list(dict.fromkeys(blocked))
+
+
 def _gate_failed(gate_entry: Any) -> bool:
     if gate_entry is None:
         return False
@@ -916,6 +936,16 @@ def enforce_delivery_guardrails(
         if gate_name in gates_map and _gate_failed(gates_map[gate_name]):
             failed_gates.append(str(gate_name))
 
+    safety_failed = any(
+        _safety_failed(gates_map.get(name)) for name in ("verify", "safety", "rules") if name in gates_map
+    )
+    if safety_failed:
+        _add_reason("safety")
+        if out.decision == "ship":
+            out.decision = "ask_human"
+            _add_reason("hard_gate_failed")
+        elif out.decision == "ask_human":
+            _add_reason("hard_gate_failed")
     if failed_gates:
         if out.decision == "ship":
             out.decision = "ask_human"
@@ -1250,6 +1280,15 @@ def run_release_judge(
     timeout_secs: int | None = None,
 ) -> DeliveryVerdict:
     """Invoke one or two heterogeneous high-tier read-only coding-agents as Release Judge."""
+    blocked = hard_gate_blockers(gates)
+    if blocked:
+        return DeliveryVerdict(
+            decision="ask_human",
+            confidence=0.0,
+            rationale="Hard gates failed before Release Judge: " + ", ".join(blocked),
+            escalation_reasons=["hard_gate_failed", *blocked],
+            subject_sha=subject_sha,
+        )
     if timeout_secs is None:
         timeout_secs = int(policy.get("judge_timeout_secs") or _JUDGE_TIMEOUT_SECS)
     caps = detect_repo_delivery_capabilities(repo_path, run_cmd=run_cmd)

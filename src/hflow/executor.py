@@ -2255,8 +2255,13 @@ class HerdrFleetWorkerExecutor:
             _git_output(work_dir, "merge", "--abort")
         return {"ok": result.returncode == 0, "stderr": result.stderr.strip()}
 
-    def run_verify(self, command: str, work_dir: str, *, subject_sha: str = "") -> VerifyResult:
-        return self.resources.run_verification(command, work_dir, subject_sha=subject_sha)
+    def run_verify(
+        self, command: str, work_dir: str, *, subject_sha: str = "",
+        use_cache: bool = True, log_dir: Path | None = None,
+    ) -> VerifyResult:
+        return self.resources.run_verification(
+            command, work_dir, subject_sha=subject_sha, use_cache=use_cache, log_dir=log_dir,
+        )
 
     def _quota_audit_verdict(
         self,

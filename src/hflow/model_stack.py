@@ -28,7 +28,7 @@ try:
 except ModuleNotFoundError:  # Python 3.10 fallback
     tomllib = None  # type: ignore[assignment]
 
-from .contracts import RunnerTelemetryStats, hflow_home, load_user_config, utc_now_iso
+from .contracts import RunnerTelemetryStats, hflow_home, load_user_config, new_id, utc_now_iso
 from . import executor_manifest
 from .executor_manifest import (
     BUILTIN_EXECUTOR_MANIFESTS,
@@ -5074,6 +5074,152 @@ def _slot_policy_sections(ms_section: Mapping[str, Any], slot: str) -> Iterable[
             yield binding
 
 
+_SIM_STATUSES = ("proposed", "observed", "rejected")
+_SIM_CONTEXT_FIELDS = ("model_family", "cli", "bench_or_verify_cmd", "subject_repo")
+
+
+def sim_log_path(home: Path | None = None) -> Path:
+    base = Path(home) if home is not None else hflow_home()
+    return base / "adapt" / "sim.jsonl"
+
+
+def adapt_events_path(home: Path | None = None) -> Path:
+    return sim_log_path(home).with_name("events.jsonl")
+
+
+def _normalize_sim_record(record: dict[str, Any]) -> dict[str, Any]:
+    status = str(record.get("status") or "proposed").strip().lower()
+    if status not in _SIM_STATUSES:
+        raise ValueError(f"Invalid harness edit status: {status!r}")
+    context_raw = record.get("eval_context") if isinstance(record.get("eval_context"), dict) else {}
+    context = {name: str(context_raw.get(name) or "") for name in _SIM_CONTEXT_FIELDS}
+    edit_id = str(record.get("edit_id") or "").strip() or new_id("edit")
+    return {
+        "edit_id": edit_id,
+        "problem_cluster": str(record.get("problem_cluster") or ""),
+        "predicted_outcome": str(record.get("predicted_outcome") or ""),
+        "observed_outcome": str(record.get("observed_outcome") or ""),
+        "eval_context": context,
+        "diff_ref": str(record.get("diff_ref") or ""),
+        "status": status,
+    }
+
+
+def _append_jsonl(path: Path, payload: dict[str, Any]) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    line = json.dumps(payload, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
+    with path.open("a", encoding="utf-8") as handle:
+        handle.write(line + "\n")
+
+
+def append_harness_edit(record: dict[str, Any], *, home: Path | None = None) -> dict[str, Any]:
+    """Append one SIM quadruplet to ``$HFLOW_HOME/adapt/sim.jsonl``."""
+    stored = _normalize_sim_record(dict(record))
+    _append_jsonl(sim_log_path(home), stored)
+    return stored
+
+
+def _iter_sim_records(home: Path | None = None):
+    path = sim_log_path(home)
+    if not path.is_file():
+        return
+    try:
+        text = path.read_text(encoding="utf-8")
+    except OSError:
+        return
+    for line in text.splitlines():
+        stripped = line.strip()
+        if not stripped:
+            continue
+        try:
+            parsed = json.loads(stripped)
+        except ValueError:
+            continue
+        if isinstance(parsed, dict):
+            yield parsed
+
+
+def has_observed_sim_evidence(
+    model_family: str,
+    *,
+    home: Path | None = None,
+    problem_cluster: str = "",
+) -> bool:
+    """True when an observed SIM row exists for this model family."""
+    family = str(model_family or "").strip().lower()
+    if not family:
+        return False
+    cluster = str(problem_cluster or "").strip()
+    for row in _iter_sim_records(home):
+        if str(row.get("status") or "").strip().lower() != "observed":
+            continue
+        if cluster and str(row.get("problem_cluster") or "") != cluster:
+            continue
+        context = row.get("eval_context") if isinstance(row.get("eval_context"), dict) else {}
+        if str(context.get("model_family") or "").strip().lower() == family:
+            return True
+    return False
+
+
+class HarnessMigrationBlocked(ValueError):
+    """Cross-model harness edit rejected because the target family has no observed SIM evidence."""
+
+    def __init__(self, message: str, event: dict[str, Any]):
+        super().__init__(message)
+        self.event = event
+        self.exit_code = 1
+
+
+def guard_cross_model_migration(
+    *,
+    source_model_family: str,
+    target_model_family: str,
+    home: Path | None = None,
+    cli: str = "",
+    slot: str = "",
+    model_id: str = "",
+    subject_repo: str = "",
+    bench_or_verify_cmd: str = "",
+) -> None:
+    """Reject a cross-family apply until the target family has an observed SIM row."""
+    source = str(source_model_family or "").strip().lower()
+    target = str(target_model_family or "").strip().lower()
+    if not source or source == target:
+        return
+    if has_observed_sim_evidence(target, home=home):
+        return
+    event = {
+        "type": "harness_edit.blocked",
+        "reason": "missing_observed_sim_evidence",
+        "source_model_family": source,
+        "target_model_family": target,
+        "cli": cli,
+        "slot": slot,
+        "model_id": model_id,
+    }
+    append_harness_edit(
+        {
+            "problem_cluster": "cross_model_migration",
+            "predicted_outcome": f"transfer {source} -> {target}",
+            "observed_outcome": "",
+            "eval_context": {
+                "model_family": target,
+                "cli": cli,
+                "bench_or_verify_cmd": bench_or_verify_cmd,
+                "subject_repo": subject_repo,
+            },
+            "diff_ref": slot or model_id,
+            "status": "rejected",
+        },
+        home=home,
+    )
+    _append_jsonl(adapt_events_path(home), event)
+    raise HarnessMigrationBlocked(
+        f"Cross-model migration {source} -> {target} blocked: no observed SIM evidence for {target}",
+        event,
+    )
+
+
 def pin_slot(
     slot: str,
     model_id: str,
@@ -5081,12 +5227,23 @@ def pin_slot(
     force: bool = False,
     catalog: CatalogSnapshot | None = None,
     config_path: Path | None = None,
+    source_model_family: str = "",
+    sim_home: Path | None = None,
 ) -> dict[str, Any]:
     """Atomically pin a logical slot to a specific model_id in `$HFLOW_HOME/config.json`."""
     canon = canonical_slot(slot)
     mid = strip_ansi_and_invisibles(model_id).strip()
     if not mid:
         raise ValueError("model_id must be non-empty")
+    if str(source_model_family or "").strip():
+        guard_cross_model_migration(
+            source_model_family=source_model_family,
+            target_model_family=detect_model_family(mid),
+            home=sim_home,
+            cli="",
+            slot=canon,
+            model_id=mid,
+        )
 
     cfg_path = user_config_path() if config_path is None else Path(config_path)
     cfg = _load_config_dict(cfg_path)

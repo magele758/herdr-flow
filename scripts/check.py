@@ -33,6 +33,7 @@ TIERS: dict[str, tuple[str, ...]] = {
         "tests.test_viz_auto",
         "tests.test_graph",
         "tests.test_ledger",
+        "tests.test_p0_batch2_controls",
         "tests.test_viz_wiring",
         "tests.test_bundler_and_opc.OpcContractTests",
         "tests.test_cli.CliTests",
@@ -100,12 +101,28 @@ _RAN_RE = re.compile(r"Ran\s+(\d+)\s+test")
 _COUNT_RE = re.compile(r"\b(failures|errors|skipped)=(\d+)\b")
 
 
+def _hosted_cli_override(key: str) -> bool:
+    """Worker sessions export Claude/Codex routing vars that must not leak into tests."""
+    if key in {
+        "ANTHROPIC_MODEL",
+        "ANTHROPIC_BASE_URL",
+        "ANTHROPIC_AUTH_TOKEN",
+        "ANTHROPIC_REASONING_MODEL",
+        "CLAUDE_CODE_SUBAGENT_MODEL",
+    }:
+        return True
+    return key.startswith("ANTHROPIC_DEFAULT_")
+
+
 @contextmanager
 def _isolated_test_environment():
     # The checks can run inside an active worker. A ledger override takes
     # precedence over HFLOW_HOME, and inherited session IDs can reach live panes.
     with TemporaryDirectory(prefix="hflow-check-") as test_home:
-        env = {key: value for key, value in os.environ.items() if not key.startswith(("HFLOW_", "HC_"))}
+        env = {
+            key: value for key, value in os.environ.items()
+            if not key.startswith(("HFLOW_", "HC_")) and not _hosted_cli_override(key)
+        }
         env["HFLOW_HOME"] = test_home
         with patch.dict(os.environ, env, clear=True):
             yield

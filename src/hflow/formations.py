@@ -610,6 +610,36 @@ class FormationOrchestrator:
                 self._profiles[profile.id] = profile
         return list(dict.fromkeys(p.id if isinstance(p, RunnerProfile) else p for p in available))
 
+    def _runner_cli(self, runner: str) -> str:
+        profile = self._profiles.get(runner) or self._profiles.get(_runner_id(runner))
+        if profile is not None and profile.binary:
+            return str(profile.binary)
+        launched = ""
+        return launched or _runner_id(runner).partition(":")[0]
+
+    def _prefix_affinity_runner(self, pool: list[str], anchor: str, *, current: str = "") -> str:
+        """Prefer the checkpoint runner, then the same CLI and model family."""
+        if anchor and anchor in pool:
+            return anchor
+        ranked = resources_module.rank_prefix_affinity(
+            list(pool),
+            prefer_cli=self._runner_cli(anchor),
+            prefer_family=self._family(anchor),
+            cli_fn=self._runner_cli,
+            family_fn=self._family,
+            profiles=self._profiles,
+        )
+        if ranked and resources_module.prefix_affinity_rank(
+            self._runner_cli(ranked[0]),
+            self._family(ranked[0]),
+            prefer_cli=self._runner_cli(anchor),
+            prefer_family=self._family(anchor),
+        ) == 0:
+            return ranked[0]
+        if current in pool:
+            return current
+        return ranked[0] if ranked else current
+
     def _family(self, runner: str) -> str:
         profile = self._profiles.get(runner)
         if profile is not None:
@@ -1871,6 +1901,8 @@ class FormationOrchestrator:
                 "failure_domain": dom,
                 "duration_secs": duration_secs,
             }
+            usage = self._supported_telemetry_metadata(record_fn, self._cli_usage_for_attempt(attempt))
+            record_kwargs.update(usage)
             metadata = {"policy": policy, "dialect": dialect, "scope_id": scope_id}
             if provider_model:
                 metadata["provider_reported_model"] = provider_model
@@ -2085,6 +2117,8 @@ class FormationOrchestrator:
         allow_same_bucket_fallback: bool = True,
         require_known_family: bool = False,
         shared_local_only: bool = False,
+        prefer_cli: str = "",
+        prefer_family: str = "",
     ) -> str | None:
         with self._failover_lock:
             exhausted_runners = set(self._exhausted_runners)
@@ -2109,6 +2143,9 @@ class FormationOrchestrator:
             family_fn=self._family,
             allow_same_bucket_fallback=allow_same_bucket_fallback,
             require_known_family=require_known_family,
+            prefer_cli=prefer_cli,
+            prefer_family=prefer_family,
+            cli_fn=self._runner_cli,
         )
         use_live_probe = (
             self.resources is not None
@@ -2311,6 +2348,8 @@ class FormationOrchestrator:
                 else:
                     replacement_runner = pick_runner_fn(from_runner, seen_runners, seen_buckets)
             else:
+                affinity_mode = str(mode or self.mode or self.spec.formation or "")
+                use_prefix = affinity_mode not in ("race", "audit") and not exclude_families
                 replacement_runner = self._pick_failover_runner(
                     from_runner,
                     pool,
@@ -2322,6 +2361,8 @@ class FormationOrchestrator:
                     allow_same_bucket_fallback=True,
                     require_known_family=require_known_family,
                     shared_local_only=bool(shared and attempt.task.branch is None),
+                    prefer_cli=self._runner_cli(from_runner) if use_prefix else "",
+                    prefer_family=self._family(from_runner) if use_prefix else "",
                 )
             if not replacement_runner:
                 attempt.error = (
@@ -2404,6 +2445,7 @@ class FormationOrchestrator:
     def _verify(
         self, attempt: _Attempt, command: str, *, check_id: str = "default", deadline: float | None = None,
         previous: VerifyResult | None = None, targeted: bool = False,
+        use_cache: bool = True, log_dir: Any = None,
     ) -> VerifyResult:
         if previous is not None:
             rerun = self._rerun_failed_targets(attempt, command, previous, check_id=check_id, deadline=deadline)
@@ -2416,6 +2458,10 @@ class FormationOrchestrator:
             try:
                 run_verify = self.executor.run_verify
                 verify_kwargs: dict[str, Any] = {"subject_sha": sha}
+                if not use_cache:
+                    verify_kwargs["use_cache"] = False
+                if log_dir is not None:
+                    verify_kwargs["log_dir"] = log_dir
                 if self._compute_pool is not None:
                     parameters = inspect.signature(run_verify).parameters
                     accepts_kwargs = any(p.kind is inspect.Parameter.VAR_KEYWORD for p in parameters.values())
@@ -2428,6 +2474,14 @@ class FormationOrchestrator:
                     ):
                         # The formation already schedules these checks independently across the pool.
                         verify_kwargs["shard"] = False
+                try:
+                    accepted = inspect.signature(run_verify).parameters
+                except (TypeError, ValueError):
+                    accepted = None
+                if accepted is not None and not any(
+                    item.kind is inspect.Parameter.VAR_KEYWORD for item in accepted.values()
+                ):
+                    verify_kwargs = {key: value for key, value in verify_kwargs.items() if key in accepted}
                 if deadline is None:
                     raw = run_verify(command, task.work_dir, **verify_kwargs)
                 else:
@@ -2475,6 +2529,33 @@ class FormationOrchestrator:
             )
         self._worker_event("verify.finished", attempt, verify=result.to_dict(), passed=result.passed)
         return result
+
+    def _cli_usage_for_attempt(self, attempt: _Attempt) -> dict[str, Any]:
+        from .ledger import parse_cli_usage_from_jsonl
+
+        chunks: list[str] = []
+        handle = attempt.handle if isinstance(attempt.handle, dict) else {}
+        log_path = str(handle.get("log_path") or "")
+        if log_path:
+            try:
+                chunks.append(Path(log_path).read_text(encoding="utf-8", errors="replace"))
+            except OSError:
+                pass
+        result = attempt.result if isinstance(getattr(attempt, "result", None), dict) else {}
+        for key in ("stdout", "output", "log", "jsonl"):
+            blob = result.get(key)
+            if isinstance(blob, str) and blob.strip():
+                chunks.append(blob)
+        parsed = parse_cli_usage_from_jsonl("\n".join(chunks))
+        return {
+            "input_tokens": parsed["input_tokens"],
+            "output_tokens": parsed["output_tokens"],
+            "cache_read_tokens": parsed["cache_read_tokens"],
+            "cache_write_tokens": parsed["cache_write_tokens"],
+            "cost_usd_micros": parsed["cost_usd_micros"],
+            "usage_source": parsed["usage_source"],
+            "run_id": self.run_id or "",
+        }
 
     def _attempt_family(self, attempt: _Attempt) -> str:
         """Return the actual launched model family for ``attempt``, falling back to configured slot family."""
@@ -2983,9 +3064,13 @@ class FormationOrchestrator:
         qa_exclude = {f for f in exclude_families if f and f not in ("", "unknown", "mock")}
         qa_require_known = bool(require_known_family) or (not self.spec.qa_policy.skip_audit)
 
-        def verify(command: str, _work_dir: str) -> VerifyResult:
+        def verify(command: str, _work_dir: str, **verify_kwargs: Any) -> VerifyResult:
             nonlocal verification, previous_verification
-            verification = self._verify(active, command, check_id="qa", previous=previous_verification)
+            verification = self._verify(
+                active, command, check_id="qa", previous=previous_verification,
+                use_cache=bool(verify_kwargs.get("use_cache", True)),
+                log_dir=verify_kwargs.get("evidence_dir") or verify_kwargs.get("log_dir"),
+            )
             previous_verification = None
             return verification
 
@@ -3242,10 +3327,21 @@ class FormationOrchestrator:
             return {"applied": bool(next_runner in self._runners())}
 
         try:
+            def _parsed_run_cost() -> float:
+                cost_of = getattr(self.ledger, "sum_run_cost_usd", None)
+                if not callable(cost_of) or not self.run_id:
+                    return 0.0
+                try:
+                    total = cost_of(self.run_id)
+                except Exception:
+                    return 0.0
+                return 0.0 if total is None else float(total)
+
             qa = run_qa_loop(
                 qa_spec, work_dir=attempt.task.work_dir, primary_runner=attempt.task.runner,
                 run_verify_fn=verify, run_audit_fn=audit, run_fix_fn=fix, escalate_fn=escalate,
                 emitter=_RunEvents(self, stop_on_infrastructure_failure), ledger=self.ledger,
+                cost_fn=_parsed_run_cost,
             )
         except _RemoteVerificationStopped as exc:
             round_idx = exc.round_idx
@@ -3738,6 +3834,10 @@ class FormationOrchestrator:
                 previous = self.memory.resume_from_next(next_id, attempt_id)
                 if verification is None:
                     verification = _verification_from_checkpoint(previous)
+                if turn == 1 and self.spec.from_next and previous is not None and previous.runner:
+                    active_runner = self._prefix_affinity_runner(
+                        pool, previous.runner, current=active_runner,
+                    )
             base_sha = previous.snapshot_sha if previous else self.base_sha
             round_idx = (previous.round + 1) if previous else 1
             name = f"relay-{round_idx}"
