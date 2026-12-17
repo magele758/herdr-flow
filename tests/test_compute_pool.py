@@ -6,6 +6,7 @@ import os
 from pathlib import Path
 import shlex
 import shutil
+import time
 import signal
 import subprocess
 import tarfile
@@ -424,6 +425,111 @@ class RoutingTests(OfflinePoolTests):
         helper.assert_called_once_with("wsl-fixture", "exec /bin/sh -s", wsl_distro="ExampleLinux", control_master=True)
         self.assertEqual(run.call_args.args[0], ssh_argv)
         self.assertIn(command.encode(), run.call_args.kwargs["input"])
+
+
+    def _git(self, *args):
+        return subprocess.run(
+            ["git", "-C", str(self.root), *args], check=True, capture_output=True, text=True,
+        )
+
+    def _init_repo(self):
+        self._git("init", "-q")
+        self._git("config", "user.email", "pool@example.com")
+        self._git("config", "user.name", "pool")
+
+    def test_dirty_head_is_not_reported_as_a_remote_pass(self):
+        self._init_repo()
+        (self.root / "README.md").write_text("one\n", encoding="utf-8")
+        self._git("add", "README.md")
+        self._git("commit", "-qm", "init")
+        (self.root / "NEW.txt").write_text("dirty\n", encoding="utf-8")
+        calls = []
+
+        def run(argv, **kwargs):
+            calls.append(argv)
+            return completed()
+
+        pool = self.make_pool([node("builder")], self.without_git_repo(run))
+        refused = pool.run_command("test -f NEW.txt", str(self.root), fallback_local=False)
+        self.assertFalse(refused.ok)
+        self.assertEqual(refused.failure_domain, "dirty_worktree")
+        self.assertEqual(calls, [])
+        local = pool.run_command("test -f NEW.txt", str(self.root), fallback_local=True)
+        self.assertTrue(local.ok, local)
+        self.assertEqual(local.host, "local")
+        self.assertTrue(calls)
+        self.assertNotEqual(calls[0][0], "ssh")
+
+    def test_remote_shards_skip_paths_absent_from_the_checkout(self):
+        self._init_repo()
+        self.make_test_files("tests/test_a.py", "tests/test_c.py")
+        self._git("add", "tests")
+        self._git("commit", "-qm", "base")
+        old = self._git("rev-parse", "HEAD").stdout.strip()
+        self.make_test_files("tests/test_b.py")
+        self._git("add", "tests/test_b.py")
+        self._git("commit", "-qm", "add b")
+        recorded = []
+
+        def run_command(command, _work_dir, **_kwargs):
+            recorded.append(command)
+            return ComputeRunResult(ok=True, status="pass", host="builder")
+
+        pool = self.make_pool([node("fast"), node("slow")], max_slots={"fast": 1, "slow": 1})
+        with patch.object(pool, "run_command", side_effect=run_command):
+            pool.run_sharded_verification("pytest -q tests", str(self.root), subject_sha=old, max_shards=2)
+        self.assertGreaterEqual(len(recorded), 2)
+        self.assertTrue(any("test_a.py" in command for command in recorded))
+        self.assertFalse(any("test_b.py" in command for command in recorded))
+
+    def test_remote_env_error_outranks_a_failing_shard(self):
+        self.make_test_files("tests/test_a.py", "tests/test_b.py")
+
+        def run_command(command, _work_dir, **_kwargs):
+            if "test_a.py" in command:
+                return ComputeRunResult(
+                    ok=False, status="fail", host="fast", failure_domain="verify_fail",
+                    failed_targets=["tests/test_a.py::test_one"],
+                )
+            return ComputeRunResult(
+                ok=False, status="error", host="slow", failure_domain="remote_env_error",
+                output_tail="ssh down",
+            )
+
+        pool = self.make_pool([node("fast"), node("slow")], max_slots={"fast": 1, "slow": 1})
+        with patch.object(pool, "run_command", side_effect=run_command):
+            result = pool.run_sharded_verification("pytest -q tests", str(self.root), max_shards=2)
+        self.assertFalse(result.ok)
+        self.assertEqual(result.status, "error")
+        self.assertEqual(result.failure_domain, "remote_env_error")
+
+    def test_busy_slot_waits_instead_of_remote_env_error(self):
+        started = threading.Event()
+        release = threading.Event()
+
+        def run(_argv, **_kwargs):
+            started.set()
+            if not release.wait(5):
+                raise TimeoutError("holder was not released")
+            return completed()
+
+        pool = self.make_pool([node("only")], self.without_git_repo(run), max_slots={"only": 1})
+        with patch.object(pool, "sync_workspace", return_value={"ok": True, "remote_dir": "~/workspace"}), \
+                ThreadPoolExecutor(max_workers=2) as callers:
+            first = callers.submit(
+                pool.run_command, "true", str(self.root), fallback_local=False, timeout_secs=3,
+            )
+            self.assertTrue(started.wait(5))
+            second = callers.submit(
+                pool.run_command, "true", str(self.root), fallback_local=False, timeout_secs=3,
+            )
+            time.sleep(0.2)
+            self.assertFalse(second.done())
+            release.set()
+            self.assertTrue(first.result(timeout=5).ok)
+            waited = second.result(timeout=5)
+        self.assertTrue(waited.ok, waited)
+        self.assertNotEqual(waited.failure_domain, "remote_env_error")
 
 
 @unittest.skipUnless(shutil.which("git") and shutil.which("sh"), "requires Git and a shell")

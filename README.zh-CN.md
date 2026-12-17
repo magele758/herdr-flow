@@ -488,17 +488,20 @@ hflow ui-verify --repo . --video ./artifacts/trial.webm --context "排查主按�
 
 - **显式开启、AI Worker 留在本机**：计算池默认关闭（`enabled: false`、`mode: "off"`）。保留 coding-agent CLI 与模型凭据在本机（含 Turbo 的 `local_only` 硬护栏），通过 `hflow compute list|doctor|run|enable|disable|clear-cache`、`hflow config set-compute`、可视化配置中心或 `HFLOW_COMPUTE_POOL` / `HFLOW_VERIFY_HOST` / `HFLOW_UI_HOST` 将重构建、验测、分片测试与 UI 录制卸载到远程计算节点。
 - **Windows/WSL2 自动探测与 stdin 流式同步**：POSIX SSH 探测非 `255` 失败（或配置了 `host_wsl_distros`）时，`fleet.py` 通过 `wsl -l -q` 自动探测 WSL2 Linux 发行版（过滤 `docker-desktop` 等工具发行版），采用 base64 进程替换包装远程命令以保留 SSH `stdin`，并复用 SSH `ControlMaster`；`hflow sync-nodes` 针对 WSL2 节点直接经 SSH `stdin` 流式写入 `~/.local/bin/hflow`，无需 `scp`。
-- **多机共享验证与测试分片**：各队形在单次 run 内共享同一个 `ComputePool`，复用持久化 warm slot（`~/.hflow-compute/<repo-slug>/slot-<N>`）、SSH `stdin` 增量 `git bundle` 同步、能力路由（`python3`、`node`、`docker`、`playwright`、`ffmpeg`、`xvfb`、`gui`、`gpu`、`wsl` 及 OS/架构）与节点级熔断器。`hflow verify` / `hflow compute run` 支持 `--host auto|local|<ssh>` 与 `--shards [auto|N|1]`，当空余远程槽位 `>= 2` 时自动分片执行 `unittest`、`pytest`、`jest`、`vitest`、`playwright` 及 `&&` 串联的 lint/typecheck 命令。
-- **干净树 `verify_cache`**：落盘 SQLite `verify_cache` 表，按干净 Git 树 SHA（`HEAD^{tree}` 且 `git status --porcelain` 为空）、命令哈希与本机环境指纹为键缓存通过结果（默认 TTL 24 小时 / `86400s`）。脏工作区或 `--no-cache` 跳过缓存；失败与 `remote_env_error` 永不入缓存；可用 `hflow compute clear-cache [--repo PATH]` 清理。
-- **失败目标优先复测（Fail-First Rerun）**：从失败输出中自动提取最多 16 个失败目标（`unittest`、`pytest`、`playwright`、`jest`、`vitest`），写入 `[Fail-First Targets]` 反馈并在重试时先定向复测失败目标，通过后再跑全量验证。
-- **`remote_env_error` 隔离**：远端传输中断、退出码 `255`/`126`/`127`、同步失败及磁盘/WSL/shell 环境报错自动归类为 `failure_domain="remote_env_error"`，触发节点熔断（`circuit_cooldown_secs`，默认 `300s`）并切换其他可用节点，全部失败且 `fallback_local=true` 时回退本机；若 `fallback_local=false` 或不可恢复，则与代码失败严格隔离（不触发 Worker 重试、投机修补或升级循环，不扣减 Runner 可靠度，不写入缓存）。
+- **多机共享验证与测试分片**：各队形在单次 run 内共享同一个 `ComputePool`，复用持久化 warm slot（`~/.hflow-compute/<repo-slug>/slot-<N>`）、SSH `stdin` 增量 `git bundle` 同步、能力路由（`python3`、`node`、`docker`、`playwright`、`ffmpeg`、`xvfb`、`gui`、`gpu`、`wsl` 及 OS/架构）与节点级熔断器。`hflow verify` / `hflow compute run` 支持 `--host auto|local|<ssh>` 与 `--shards [auto|N|1]`（`N>1` 是数值上限，`auto` 用空闲槽位，`1` 关闭分片）。空余远程槽位 `>= 2` 时分片执行 `unittest`、`pytest`、`jest`、`vitest`、`playwright` 及 `&&` 串联的 lint/typecheck 命令。`hflow compute run` 必填 `--repo`，另接受 `--require`、`--timeout`、`--no-cache`，以及 `--command` 或 `-- <command>`（命令中的字面量 `--` 会保留，例如 `git log -- README.md`）。脏工作区不会被报告成已提交 `HEAD` 的远程通过：验测改为在脏树上本机执行；`compute run` 在 `fallback_local` 为真时本机执行，为假时返回错误。远程分片发现只包含即将检出的提交里存在的路径。暂时占满的槽位会等待，不会被当成 `remote_env_error`。
+- **干净树 `verify_cache`**：落盘 SQLite `verify_cache` 表，按干净 Git 树 SHA（`HEAD^{tree}` 且 `git status --porcelain` 为空）、命令哈希、解析后的工作目录与本机环境指纹为键缓存通过结果（默认 TTL 24 小时 / `86400s`）。脏工作区或 `--no-cache` 跳过缓存；失败与 `remote_env_error` 永不入缓存；同一命令换目录不会复用另一目录的命中。可用 `hflow compute clear-cache [--repo PATH]` 清理。
+- **失败目标优先复测（Fail-First Rerun）**：从失败输出中自动提取最多 16 个失败目标（`unittest`、`pytest`、`playwright`、`jest`、`vitest`），写入 `[Fail-First Targets]` 反馈并在重试时先定向复测失败目标，通过后再跑全量验证。用 `--from-next` 恢复暂停的接力时会保留上一次验测结果，恢复后的第一次检查会先重跑失败目标。
+- **`remote_env_error` 隔离**：远端传输中断、退出码 `255`/`126`/`127`、同步失败及磁盘/WSL/shell 环境报错自动归类为 `failure_domain="remote_env_error"`，触发节点熔断（`circuit_cooldown_secs`，默认 `300s`）并切换其他可用节点，全部失败且 `fallback_local=true` 时回退本机。失败分片不会掩盖另一分片的 `remote_env_error`。若 `fallback_local=false` 或不可恢复，则与代码失败严格隔离（不触发 Worker 重试、投机修补或升级循环，不扣减 Runner 可靠度——结对验测中断也不会把 Driver 记成可靠度失败，不写入缓存）。`hflow compute disable` 与 `hflow config set-compute --disable` 会写入 `enabled=false`、`mode=off` 并清空 `verify_host`，普通验测因此留在本机。
 - **`--ui-host` 远程 UI 录制 + 本机评审**：`hflow ui-verify --ui-host auto|local|<ssh>`（以及 `run`/五队形 `--ui-host` 或 `HFLOW_UI_HOST`）将 Playwright/自定义录制命令卸载到远程节点，仅通过 SSH tar 流回传经过校验的常规文件（`recording.*`、`telemetry.json`、`keyframes/*`，无符号链接，总计 `<= 100 MiB`），VLM 视觉评审始终在**本机**运行以保凭据不出本机（`fallback_local=true` 时失败自动回退本机录制）。
 
 ```bash
 hflow compute list                                        # 查看计算池节点、架构、WSL 与能力标签
 hflow compute doctor                                      # 探测远程工具链、空闲资源与就绪状态
-hflow compute enable --mode auto --hosts linux-host,win-wsl
-hflow verify --host auto --shards auto -- python3 -m unittest discover -s tests
+hflow compute enable --mode auto --hosts linux-host,win-wsl --exclude gpu-* --max-slots linux-host=3 --ui-host linux-host --verify-host local
+hflow compute run --repo . --host auto --require python3,docker --timeout 600 --no-cache -- python3 -m pytest -q
+hflow verify --host auto --shards 4 -- python3 -m unittest discover -s tests
+hflow config set-compute --enable --mode remote --hosts alpha,beta --exclude gpu-* --max-slots alpha=3 --ui-host alpha --verify-host local --shard-verify --cache --fallback-local
+hflow compute disable                                     # enabled=false、mode=off，并清空 verify_host
 hflow ui-verify --repo . --url http://127.0.0.1:3000 --ui-host auto
 hflow compute clear-cache --repo .                        # 清理当前仓库的 verify_cache 缓存
 ```
@@ -646,7 +649,7 @@ hflow ui --run "$RUN_ID"
 | 验证与演进 | `hflow retro` | 一键复盘分析；`--review`、`--fix`、`--fix --apply` |
 | 多机集群 | `hflow nodes` | 探测本机与已配置 SSH 主机 |
 | 多机集群 | `hflow sync-nodes` | 将已验证单文件 `hflow` 同步至纳管 SSH 主机 |
-| 多机集群 | `hflow compute` | `list` · `doctor` · `run` · `enable` · `disable` · `clear-cache`，管理远程计算池节点探测、能力路由、分片执行、开关配置与 `verify_cache` 清理 |
+| 多机集群 | `hflow compute` | `list` · `doctor` · `run --repo --host --require --shards --timeout --no-cache -- <command>` · `enable` · `disable` · `clear-cache`，管理远程计算池节点探测、能力路由、分片执行、开关配置与 `verify_cache` 清理 |
 | v1 兼容 | `hflow spawn` | 拉起 v1 Worker 批次（`shared` 或 `worktree`，上限 16 路；含 120 秒启动卡死快速失败检测） |
 | v1 兼容 | `hflow tail` | 查看 v1 批次 Worker 实时状态与终端尾部 |
 | v1 兼容 | `hflow retry` | 原地重跑失败的 v1 Worker（保持或切换 Runner） |

@@ -18,6 +18,7 @@ from hflow.contracts import (
 from hflow.resources import (
     ResourceManager,
     _clean_git_tree_sha,
+    _verify_cache_cwd_key,
     filter_quality_runners,
     runner_tier,
     spread_runners_by_bucket,
@@ -1724,20 +1725,20 @@ class _MemoryCache(FakeLedger):
         self.rows = {}
         self.puts = []
 
-    def get_verify_cache(self, *, tree_sha, cmd_hash, env_key, now=None):
-        found = self.rows.get((tree_sha, cmd_hash, env_key))
+    def get_verify_cache(self, *, tree_sha, cmd_hash, env_key, cwd_key="", now=None):
+        found = self.rows.get((tree_sha, cmd_hash, env_key, cwd_key))
         if found is None:
             return None
         from dataclasses import replace
         return replace(found, cached=True)
 
-    def put_verify_cache(self, *, tree_sha, cmd_hash, env_key, result, ttl_secs=86400, repo_path="", now=None):
+    def put_verify_cache(self, *, tree_sha, cmd_hash, env_key, result, ttl_secs=86400, repo_path="", cwd_key="", now=None):
         self.puts.append({
-            "tree_sha": tree_sha, "cmd_hash": cmd_hash, "env_key": env_key,
+            "tree_sha": tree_sha, "cmd_hash": cmd_hash, "env_key": env_key, "cwd_key": cwd_key,
             "result": result, "ttl_secs": ttl_secs, "repo_path": repo_path,
         })
         if result.passed and result.failure_domain not in ("remote_env_error", "error", "timeout"):
-            self.rows[(tree_sha, cmd_hash, env_key)] = result
+            self.rows[(tree_sha, cmd_hash, env_key, cwd_key)] = result
 
 
 class _FakePool:
@@ -1884,7 +1885,10 @@ class CleanTreeAndVerifyOffloadTests(ResourceTestCase):
         self.assertTrue(first.passed)
         self.assertFalse(first.cached)
         self.assertEqual(first.output_tail, "verified\n")
-        stored = ledger.get_verify_cache(tree_sha=tree, cmd_hash=cmd_hash, env_key=env_key)
+        stored = ledger.get_verify_cache(
+            tree_sha=tree, cmd_hash=cmd_hash, env_key=env_key,
+            cwd_key=_verify_cache_cwd_key(str(self.repo)),
+        )
         self.assertIsNotNone(stored)
         self.assertTrue(stored.cached)
         self.assertTrue(second.cached)
@@ -1958,7 +1962,7 @@ class CleanTreeAndVerifyOffloadTests(ResourceTestCase):
         from hflow.contracts import VerifyResult
 
         class FailCache(_MemoryCache):
-            def get_verify_cache(self, *, tree_sha, cmd_hash, env_key, now=None):
+            def get_verify_cache(self, *, tree_sha, cmd_hash, env_key, cwd_key="", now=None):
                 return VerifyResult("old", "pytest -q", "old", "fail", exit_code=1)
 
         resources = ResourceManager(FailCache())
@@ -2103,7 +2107,7 @@ class CleanTreeAndVerifyOffloadTests(ResourceTestCase):
         self.assertEqual(len(broken.commands), 1)
         local.assert_called_once()
 
-    def test_dirty_tree_stays_local_unless_caller_forces_a_host(self):
+    def test_dirty_tree_stays_local_even_when_caller_sets_a_host(self):
         pool = _FakePool(
             [ComputeNodeStatus(host_alias="builder", online=True, max_slots=2)],
             self._pass_result(),
@@ -2125,13 +2129,15 @@ class CleanTreeAndVerifyOffloadTests(ResourceTestCase):
             self._pass_result(host="builder"),
         )
         with patch("hflow.resources._clean_git_tree_sha", return_value=""), \
-                patch("hflow.resources.subprocess.run") as local:
+                patch("hflow.resources.subprocess.run",
+                      return_value=subprocess.CompletedProcess([], 0, b"local dirty\n")) as local:
             forced = self.resources.run_verification(
                 "pytest -q", "/work", subject_sha="abc", verify_host="builder", compute_pool=pool,
             )
-        local.assert_not_called()
-        self.assertEqual(forced.host, "builder")
-        self.assertEqual(pool.commands[0][2]["preferred_host"], "builder")
+        local.assert_called_once()
+        self.assertEqual(pool.commands, [])
+        self.assertEqual(forced.host, "local")
+        self.assertEqual(forced.output_tail, "local dirty\n")
 
     def test_host_selection_follows_argument_config_and_mode(self):
         node = [ComputeNodeStatus(host_alias="builder", online=True, max_slots=1)]
@@ -2160,13 +2166,15 @@ class CleanTreeAndVerifyOffloadTests(ResourceTestCase):
         self._write_pool(enabled=False, verify_host="builder")
         pool = _FakePool(node, self._pass_result(host="builder"))
         with patch("hflow.resources._clean_git_tree_sha", return_value="a" * 40), \
-                patch("hflow.resources.subprocess.run") as local:
+                patch("hflow.resources.subprocess.run",
+                      return_value=subprocess.CompletedProcess([], 0, b"stayed local\n")) as local:
             configured = self.resources.run_verification(
                 "pytest -q", "/work", subject_sha="abc", compute_pool=pool,
             )
-        local.assert_not_called()
-        self.assertEqual(configured.host, "builder")
-        self.assertEqual(pool.commands[0][2]["preferred_host"], "builder")
+        local.assert_called_once()
+        self.assertEqual(pool.commands, [])
+        self.assertEqual(configured.host, "local")
+        self.assertEqual(configured.output_tail, "stayed local\n")
 
         pool = _FakePool(node, self._pass_result())
         forced_off = {
@@ -2217,5 +2225,50 @@ class CleanTreeAndVerifyOffloadTests(ResourceTestCase):
         self.assertEqual(result.status, "error")
         self.assertEqual(result.failure_domain, "remote_env_error")
         self.assertEqual(result.host, "linux-a")
+
+    def test_verify_cache_key_includes_working_directory(self):
+        nested = self.repo / "pkg"
+        nested.mkdir()
+        (nested / "keep.txt").write_text("k\n", encoding="utf-8")
+        self._git("add", "pkg/keep.txt")
+        self._git("commit", "-qm", "track pkg")
+        resources = ResourceManager(self._real_ledger())
+        root = resources.run_verification("test -f README", str(self.repo), subject_sha="s1")
+        child = resources.run_verification("test -f README", str(nested), subject_sha="s2")
+        again = resources.run_verification("test -f README", str(self.repo), subject_sha="s3", use_cache=False)
+        self.assertTrue(root.passed)
+        self.assertFalse(root.cached)
+        self.assertFalse(child.passed)
+        self.assertFalse(child.cached)
+        self.assertTrue(again.passed)
+        self.assertFalse(again.cached)
+
+    def test_failing_shard_does_not_mask_remote_env_error(self):
+        self._write_pool(enabled=True, fallback_local=True, verify_cache_enabled=False, shard_verify=True)
+        masked = ComputeRunResult(
+            ok=False, status="fail", host="linux-a", failure_domain="verify_fail",
+            failed_targets=["tests/test_a.py::test_one"],
+            shard_results=[
+                {"status": "fail", "failure_domain": "verify_fail"},
+                {"status": "error", "failure_domain": "remote_env_error"},
+            ],
+        )
+        pool = _FakePool(
+            [
+                ComputeNodeStatus(host_alias="linux-a", online=True, max_slots=2),
+                ComputeNodeStatus(host_alias="linux-b", online=True, max_slots=2),
+            ],
+            masked,
+        )
+        with patch("hflow.resources._clean_git_tree_sha", return_value="e" * 40), \
+                patch("hflow.resources.subprocess.run",
+                      return_value=subprocess.CompletedProcess([], 0, b"local suite\n")) as local:
+            result = self.resources.run_verification(
+                "pytest -q", "/work", subject_sha="abc", shard=True, compute_pool=pool,
+            )
+        local.assert_called_once()
+        self.assertEqual(result.host, "local")
+        self.assertEqual(result.output_tail, "local suite\n")
+        self.assertEqual(len(pool.shards), 1)
 
 

@@ -38,7 +38,7 @@ description: >-
 1. **读实产、不盲猜**：核对本波实际产出的冻结 `SHA`、导出符号、文件路径与硬验证日志，绝不凭印象写下一波简报。
 2. **动态定下波队形**：正常推进用 `decompose` 吃满横向并发；路线分歧切 `race`；单点卡壳局部切 `pair`；高风险合入前挂 `audit`；需要暂停交接落 `relay`。
 3. **一行同步用户**：波次切换时向用户输出一行「本波结论 → 下波队形 + 理由｜Runner｜隔离/只读｜验收命令」（缺验收口径、异族降级或高风险合入时先确认）。
-4. **终波按交付档位收尾**：全量验测与必要盲审通过后，先 Review 差异和写边界，再跑硬验收及 `hflow rules check --repo <path> --stage closeout|release`。Release Judge 档位为 `judge` / `strict`（`hflow config set-delivery` 或 `--delivery`）时运行 `hflow deliver --run "$R"`，由异构高档 Release Judge 评估门禁并按仓库交付标准直接落地（PR + CI 自动合入 / 分支推送 / 仓库 ship 步骤），不要把成果只留在本地。仅 `manual` 或 `needs_human`（硬门禁失败需豁免、产品取舍含糊、破坏性或生产动作、耦合的脏 WIP、Judge 分歧或低置信）才暂停：输出终端升级报告并发送 Plannotator Inbox escalation 决策卡，然后 `hflow deliver --run "$R" --approve` 或 `--resume`；只看计划用 `hflow deliver --run "$R" --plan`。没有专属 `delivery` 规则包时按默认上限（例如 `pr_auto_merge`）执行，并请用户确认后用 `hflow rules init-delivery` 保存落地标准。用户可见功能、CLI 命令或 flag、队形或配置项一旦新增或变更，须在 closeout/交付前同步更新仓库 README（双语并存时同时更新 `README.md` 与 `README.zh-CN.md`），确保其中的 CLI、功能与数量描述与已交付代码一致。
+4. **终波按交付档位收尾**：全量验测与必要盲审通过后，先 Review 差异和写边界，再跑硬验收及 `hflow rules check --repo <path> --stage closeout|release`。Release Judge 档位为 `judge` / `strict`（`hflow config set-delivery` 或 `--delivery`）时运行 `hflow deliver --run "$R"`，由异构高档 Release Judge 评估门禁并按仓库交付标准直接落地（PR + CI 自动合入 / 分支推送 / 仓库 ship 步骤），不要把成果只留在本地。仅 `manual` 或 `needs_human`（硬门禁失败需豁免、产品取舍含糊、破坏性或生产动作、耦合的脏 WIP、Judge 分歧或低置信）才暂停：输出终端升级报告并发送 Plannotator Inbox escalation 决策卡，然后 `hflow deliver --run "$R" --approve` 或 `--resume`；只看计划用 `hflow deliver --run "$R" --plan`。没有专属 `delivery` 规则包时按默认上限（例如 `pr_auto_merge`）执行，并请用户确认后用 `hflow rules init-delivery` 保存落地标准。用户可见功能、CLI 命令或 flag、队形或配置项一旦新增或变更，须在 closeout/交付前同步更新仓库 README（双语并存时同时更新 `README.md` 与 `README.zh-CN.md`），确保其中的 CLI、功能与数量描述与已交付代码一致。变更 SQLite 表（`src/hflow/ledger.py`）、打包模块清单（`scripts/build.py` 的 `MODULES`）或 `mods/` 下的 Herdr Mod 时，同样须在 closeout/交付前同步 `README.md` 与 `README.zh-CN.md` 中的表名、模块数与 Mod 路径及数量。
 
 写范围不重叠才用 `shared`，重叠写入或同题赛马用 `worktree`；审计用冻结快照只读。隔离 worktree 与分片验收克隆会自动水合被 git 忽略的依赖和编译产物（见第 7 节）；`HFLOW_WORKSPACE_HYDRATION=off` 可关闭。简报必须给出输入、允许路径、验收命令和完成证据。
 
@@ -107,7 +107,7 @@ hflow audit --spec-file audit.json
 
 主控先看 diff、允许路径和失败日志，再跑硬验收及匹配的仓库规则（`hflow rules check --repo <path> --stage closeout|release`）。按风险使用独立审计和有界返修，默认最多 10 轮；持续同错则重新评估 Runner 或队形，仍有阻断项就保留现场。
 
-用户可见功能、CLI 命令或 flag、队形或配置项一旦新增或变更，须在 closeout/交付前同步更新仓库 README（双语并存时同时更新 `README.md` 与 `README.zh-CN.md`），确保其中的 CLI、功能与数量描述与已交付代码一致。
+用户可见功能、CLI 命令或 flag、队形或配置项一旦新增或变更，须在 closeout/交付前同步更新仓库 README（双语并存时同时更新 `README.md` 与 `README.zh-CN.md`），确保其中的 CLI、功能与数量描述与已交付代码一致。变更 SQLite 表（`src/hflow/ledger.py`）、打包模块清单（`scripts/build.py` 的 `MODULES`）或 `mods/` 下的 Herdr Mod 时，同样须在 closeout/交付前同步 `README.md` 与 `README.zh-CN.md` 中的表名、模块数与 Mod 路径及数量。
 
 自主交付由 Release Judge 档位控制：`manual`（停在人工确认）、`judge`（异构高档 Judge 评估门禁后按仓库标准落地）、`strict`（更严：分歧或低置信即升级）。本机默认用 `hflow config set-delivery` 配置，单次可用 `--delivery` 覆盖。`judge` / `strict` 开启时，验收通过后运行 `hflow deliver --run "$R"`，由异构高档 Release Judge 评估门禁并直接落到仓库交付标准（PR + CI 自动合入 / 分支推送 / 仓库 ship 步骤），不要把成果只留在本地。只预览计划用 `hflow deliver --run "$R" --plan`。
 

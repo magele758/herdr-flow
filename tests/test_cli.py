@@ -1619,6 +1619,12 @@ class CliTests(unittest.TestCase):
             timeout_code, _, timeout_err = self.call(
                 "compute", "run", "--repo", str(self.workspace), "--shards", "1", "--command", "pytest -q",
             )
+            pool.run_command.return_value = passed
+            dashed_code, dashed_out, dashed_err = self.call(
+                "compute", "run", "--repo", str(self.workspace), "--json", "--",
+                "git", "log", "--", "README.md",
+            )
+            self.assertEqual(dashed_code, EXIT_OK, dashed_err or dashed_out)
         self.assertEqual([row["host_alias"] for row in listed["nodes"]], ["builder", "gpu-*"])
         self.assertEqual(listed["nodes"][0]["arch"], "x86_64")
         self.assertEqual(listed["nodes"][0]["wsl_distro"], "Ubuntu-24.04")
@@ -1658,7 +1664,8 @@ class CliTests(unittest.TestCase):
         self.assertEqual(pool.run_sharded_verification.call_args_list[0].args[0], "python3 -m unittest")
         self.assertEqual(pool.run_sharded_verification.call_args_list[1].kwargs["max_shards"], 3)
         self.assertEqual(timeout_code, EXIT_TIMEOUT, timeout_err)
-        self.assertEqual(pool.run_command.call_args.kwargs["preferred_host"], "auto")
+        self.assertEqual(pool.run_command.call_args_list[-1].args[0], "git log -- README.md")
+        self.assertEqual(pool.run_command.call_args_list[-2].kwargs["preferred_host"], "auto")
         self.assertEqual(self.call("compute", "run", "--repo", str(self.root / "missing"), "--command", "true")[0], EXIT_INVALID_INPUT)
         self.assertEqual(self.call("compute", "run", "--repo", str(self.workspace), "--shards", "0", "--command", "true")[0], EXIT_INVALID_INPUT)
         self.assertEqual(self.call("compute", "run", "--repo", str(self.workspace), "--timeout", "0", "--command", "true")[0], EXIT_INVALID_INPUT)
@@ -1697,6 +1704,7 @@ class CliTests(unittest.TestCase):
         self.assertFalse(disabled["enabled"])
         self.assertEqual(disabled["mode"], "off")
         self.assertEqual(disabled["hosts"], ["alpha", "beta"])
+        self.assertEqual(disabled["verify_host"], "")
         code, out, err = self.call("compute", "enable", "--mode", "auto", "--hosts", "alpha")
         self.assertEqual(code, EXIT_OK, err)
         self.assertIn("enabled=true", out)
@@ -1743,6 +1751,10 @@ class CliTests(unittest.TestCase):
             self.assertEqual(json.loads(out)["status"], "pass")
             self.invoke("verify", "--repo", str(self.workspace), "--shards", "auto", "--command", "npm test")
             plain = self.invoke("verify", "--repo", str(self.workspace), "--command", "npm test")
+            dashed_code, dashed_out, dashed_err = self.call(
+                "verify", "--repo", str(self.workspace), "--json", "--", "git", "log", "--", "README.md",
+            )
+            self.assertEqual(dashed_code, EXIT_OK, dashed_err or dashed_out)
         self.assertEqual(payload["status"], "pass")
         self.assertEqual(payload["host"], "builder")
         first = manager.return_value.run_verification.call_args_list[0]
@@ -1750,13 +1762,20 @@ class CliTests(unittest.TestCase):
         self.assertEqual(first.kwargs["verify_host"], "builder")
         self.assertFalse(first.kwargs["use_cache"])
         self.assertTrue(first.kwargs["shard"])
+        self.assertEqual(first.kwargs["max_shards"], 4)
         second = manager.return_value.run_verification.call_args_list[1]
         self.assertEqual(second.args[0], "python3 -m unittest")
         self.assertFalse(second.kwargs["shard"])
         self.assertTrue(second.kwargs["use_cache"])
         third = manager.return_value.run_verification.call_args_list[2]
         self.assertTrue(third.kwargs["shard"])
+        self.assertEqual(third.kwargs["max_shards"], 0)
         self.assertNotIn("shard", manager.return_value.run_verification.call_args_list[3].kwargs)
+        self.assertNotIn("max_shards", manager.return_value.run_verification.call_args_list[3].kwargs)
+        self.assertEqual(
+            manager.return_value.run_verification.call_args_list[4].args[0],
+            "git log -- README.md",
+        )
         self.assertTrue(plain["passed"])
         self.assertEqual(self.call("verify", "--repo", str(self.workspace))[0], EXIT_INVALID_INPUT)
         manager.return_value.run_verification.return_value = VerifyResult(

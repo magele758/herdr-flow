@@ -1165,6 +1165,9 @@ def _edit_compute_pool(action: str, payload: Mapping[str, Any], cfg: dict[str, A
             changes["mode"] = "off"
     elif "mode" in changes and "enabled" not in changes:
         changes["enabled"] = mode != "off"
+    # A disabled pool must not keep dispatching ordinary verification to a stale host.
+    if changes.get("enabled") is False and "verify_host" not in changes:
+        changes["verify_host"] = ""
     cfg["compute_pool"] = {**stored, **changes}
 
 

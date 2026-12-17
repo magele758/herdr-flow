@@ -514,7 +514,7 @@ ledger.reserve_quota('shared-bucket', worker, max_concurrent=2)
         self.assertEqual(reopened.list_verify_results(self.run_id, subject_sha="legacy"), [legacy])
 
     def test_verify_cache_hit_and_miss_across_all_key_dimensions(self):
-        key = {"tree_sha": "tree", "cmd_hash": "command", "env_key": "environment"}
+        key = {"tree_sha": "tree", "cmd_hash": "command", "env_key": "environment", "cwd_key": "workdir"}
         result = VerifyResult("unit", "tests", "commit", "pass", exit_code=0, host="wsl2",
                               env_fingerprint="fingerprint", output_tail="通过")
         self.assertIsNone(self.ledger.get_verify_cache(**key, now=1))

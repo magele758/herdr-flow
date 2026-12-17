@@ -274,8 +274,10 @@ def _verify_result_json(result: VerifyResult) -> str:
     return _json(data)
 
 
-def _verify_cache_key(tree_sha: str, cmd_hash: str, env_key: str) -> str:
-    return sha256_bytes((tree_sha + cmd_hash + env_key).encode("utf-8"))
+def _verify_cache_key(tree_sha: str, cmd_hash: str, env_key: str, cwd_key: str = "") -> str:
+    """Digest every cache dimension, including the resolved working directory."""
+    material = "\0".join((tree_sha, cmd_hash, env_key, cwd_key))
+    return sha256_bytes(material.encode("utf-8"))
 
 
 def _path_component(value: str) -> str:
@@ -899,6 +901,7 @@ class Ledger:
         tree_sha: str,
         cmd_hash: str,
         env_key: str,
+        cwd_key: str = "",
         now: float | None = None,
     ) -> VerifyResult | None:
         """Read an active result without changing the cache."""
@@ -907,7 +910,7 @@ class Ledger:
         row = self._one(
             """SELECT data FROM verify_cache WHERE cache_key = ? AND tree_sha = ?
                AND cmd_hash = ? AND env_key = ? AND expires_at > ?""",
-            (_verify_cache_key(tree_sha, cmd_hash, env_key), tree_sha, cmd_hash, env_key, now),
+            (_verify_cache_key(tree_sha, cmd_hash, env_key, cwd_key), tree_sha, cmd_hash, env_key, now),
         )
         if row is None:
             return None
@@ -924,13 +927,14 @@ class Ledger:
         result: VerifyResult,
         ttl_secs: int = DEFAULT_VERIFY_CACHE_TTL_SECS,
         repo_path: str = "",
+        cwd_key: str = "",
         now: float | None = None,
     ) -> None:
         """Store a passing result and refresh its TTL on replacement."""
         if not result.passed or result.failure_domain in ("remote_env_error", "error", "timeout"):
             return
         now = time.time() if now is None else now
-        key = _verify_cache_key(tree_sha, cmd_hash, env_key)
+        key = _verify_cache_key(tree_sha, cmd_hash, env_key, cwd_key)
         data = _verify_result_json(result)
         with self._write() as db:
             db.execute(

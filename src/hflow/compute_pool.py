@@ -429,15 +429,83 @@ def discover_shardable_targets(work_dir: str, command: str) -> tuple[str, list[s
     return kind, [target for check in checks for target in check.targets]
 
 
+def _git_text(work_dir: str, *args: str) -> str | None:
+    try:
+        proc = subprocess.run(
+            ["git", "-C", work_dir, *args],
+            stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+            timeout=30, check=False,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return None
+    if proc.returncode != 0:
+        return None
+    return (proc.stdout or b"").decode("utf-8", errors="replace")
+
+
+def worktree_has_uncommitted_edits(work_dir: str) -> bool:
+    """True when ``work_dir`` is inside a Git worktree that ``status`` reports as dirty."""
+    top = _git_text(work_dir, "rev-parse", "--show-toplevel")
+    if not top:
+        return False
+    try:
+        root = Path(top.strip()).resolve()
+        work = Path(work_dir).resolve()
+        if root != work and root not in work.parents:
+            return False
+    except OSError:
+        return False
+    status = _git_text(work_dir, "status", "--porcelain", "--untracked-files=normal")
+    return bool(status and status.strip())
+
+
+def remote_checkout_ignores_dirty_edits(work_dir: str, subject_sha: str) -> bool:
+    """Remote HEAD checkouts do not contain uncommitted edits in ``work_dir``."""
+    if not worktree_has_uncommitted_edits(work_dir):
+        return False
+    subject = (subject_sha or "").strip().lower()
+    if subject in {"", "head"}:
+        return True
+    head = (_git_text(work_dir, "rev-parse", "--verify", "HEAD^{commit}") or "").strip().lower()
+    return bool(head) and subject == head
+
+
+def committed_paths(work_dir: str, subject_sha: str) -> set[str] | None:
+    """Paths in the commit that a remote checkout will contain, or None if Git cannot answer."""
+    revision = (subject_sha or "HEAD").strip() or "HEAD"
+    text = _git_text(work_dir, "ls-tree", "-r", "--name-only", "--end-of-options", revision)
+    if text is None:
+        return None
+    return {line.strip() for line in text.splitlines() if line.strip()}
+
+
+def _checks_present_at(checks: list[_ShardCheck], present: set[str] | None) -> list[_ShardCheck]:
+    if present is None:
+        return checks
+    limited: list[_ShardCheck] = []
+    for check in checks:
+        if check.test is None:
+            limited.append(check)
+            continue
+        targets = tuple(target for target in check.targets if target in present)
+        if targets:
+            limited.append(_ShardCheck(check.test, targets, check.python_path))
+    return limited
+
+
 def build_sharded_commands(
     work_dir: str,
     command: str,
     shard_count: int,
+    *,
+    present: set[str] | None = None,
 ) -> list[tuple[str, str]]:
     """Split a shardable test command into balanced (shard_id, command) pairs."""
     if shard_count < 1:
         return []
-    checks = _discover_checks(work_dir, command)
+    checks = _checks_present_at(_discover_checks(work_dir, command), present)
+    if not checks:
+        return []
     count = min(shard_count, sum(len(check.targets) for check in checks))
     shards: list[list[str]] = [[] for _ in range(count)]
     offset = 0
@@ -686,6 +754,7 @@ class ComputePool:
         self._injected_nodes = nodes is not None
         self._run_cmd = run_cmd
         self._lock = threading.Lock()
+        self._slots_cv = threading.Condition(self._lock)
         self._probe_lock = threading.Lock()
         self._active: dict[str, set[int]] = {}
         self._circuit: dict[str, tuple[float, str]] = {}
@@ -797,18 +866,7 @@ class ComputePool:
         ranked = []
         for node in self._statuses_locked():
             alias = node.host_alias
-            caps = {cap.lower() for cap in node.capabilities}
-            if node.os:
-                os_low = node.os.strip().lower()
-                caps.add(os_low)
-                if os_low == "darwin":
-                    caps.add("macos")
-                elif os_low == "macos":
-                    caps.add("darwin")
-            if node.arch:
-                caps.add(node.arch.strip().lower())
-            if node.wsl_distro:
-                caps.add("wsl")
+            caps = self._node_caps(node)
             if (self._issues(node, now) or self._matches(excluded, alias)
                     or not required_caps.issubset(caps)):
                 continue
@@ -838,6 +896,44 @@ class ComputePool:
             ranked = self._ranked_locked(preferred_host, required_capabilities, exclude_hosts, repo_slug)
             return ranked[0] if ranked else None
 
+    @staticmethod
+    def _node_caps(node: ComputeNodeStatus) -> set[str]:
+        caps = {cap.lower() for cap in node.capabilities}
+        if node.os:
+            os_low = node.os.strip().lower()
+            caps.add(os_low)
+            if os_low == "darwin":
+                caps.add("macos")
+            elif os_low == "macos":
+                caps.add("darwin")
+        if node.arch:
+            caps.add(node.arch.strip().lower())
+        if node.wsl_distro:
+            caps.add("wsl")
+        return caps
+
+    def _slot_contention(
+        self, preferred: str, required: Sequence[str], excluded: Sequence[str],
+    ) -> bool:
+        """True when a healthy node is only temporarily out of free slots."""
+        if preferred.lower() == "local":
+            return False
+        self.list_nodes()
+        required_caps = {cap.lower() for cap in required}
+        now = time.time()
+        with self._lock:
+            for node in self._statuses_locked():
+                if self._issues(node, now) != ["slots_full"]:
+                    continue
+                if self._matches(excluded, node.host_alias):
+                    continue
+                if not required_caps.issubset(self._node_caps(node)):
+                    continue
+                if preferred.lower() not in {"", "auto"} and node.host_alias.lower() != preferred.lower():
+                    continue
+                return True
+        return False
+
     def _reserve(
         self, preferred: str, capabilities: Sequence[str], excluded: Sequence[str], slug: str,
         *, prefer_gui: bool = False,
@@ -861,6 +957,7 @@ class ComputePool:
     def _release(self, node: ComputeNodeStatus, slot: int) -> None:
         with self._lock:
             self._active[node.host_alias].remove(slot)
+            self._slots_cv.notify_all()
 
     def _trip(self, node: ComputeNodeStatus, error: str) -> None:
         with self._lock:
@@ -1082,10 +1179,28 @@ git -C {slot_path} clean -ffdx -e node_modules/ -e .venv/ -e target/ -e .pytest_
         allow_local = self.config["fallback_local"] if fallback_local is None else fallback_local
         if preferred_host.lower() == "local":
             return self._execute(command, timeout, env, started, work_dir=work_dir)
+        if preferred_host.lower() != "local" and remote_checkout_ignores_dirty_edits(work_dir, subject_sha):
+            if allow_local:
+                return self._execute(command, timeout, env, started, work_dir=work_dir)
+            return ComputeRunResult(
+                ok=False, status="error", host="", failure_domain="dirty_worktree",
+                duration_ms=round((time.monotonic() - started) * 1000),
+                output_tail="dirty worktree was not synced; a remote HEAD checkout would ignore uncommitted edits",
+            )
         slug = self._work_slug(work_dir)
         attempted: list[str] = []
         last: ComputeRunResult | None = None
-        while (lease := self._reserve(preferred_host, required_capabilities, attempted, slug)) is not None:
+        deadline = started + max(0, timeout)
+        while True:
+            lease = self._reserve(preferred_host, required_capabilities, attempted, slug)
+            if lease is None:
+                if (time.monotonic() >= deadline or not self._slot_contention(
+                    preferred_host, required_capabilities, attempted,
+                )):
+                    break
+                with self._slots_cv:
+                    self._slots_cv.wait(timeout=min(0.05, max(0.0, deadline - time.monotonic())))
+                continue
             node, slot = lease
             attempted.append(node.host_alias)
             try:
@@ -1128,12 +1243,15 @@ git -C {slot_path} clean -ffdx -e node_modules/ -e .venv/ -e target/ -e .pytest_
                        fallback_local=fallback_local)
         if max_shards == 1 or not self.config["shard_verify"] or preferred_host.lower() == "local":
             return self.run_command(command, work_dir, check_id=check_id, **options)
+        if preferred_host.lower() != "local" and remote_checkout_ignores_dirty_edits(work_dir, subject_sha):
+            return self.run_command(command, work_dir, check_id=check_id, **options)
         self.list_nodes()
         with self._lock:
             nodes = self._ranked_locked(preferred_host, required_capabilities, (), "")
             capacity = sum(node.max_slots - node.active_slots for node in nodes)
         count = min(capacity, max_shards) if max_shards > 0 else capacity
-        shards = build_sharded_commands(work_dir, command, count) if count > 1 else []
+        present = committed_paths(work_dir, subject_sha or "HEAD") if preferred_host.lower() != "local" else None
+        shards = build_sharded_commands(work_dir, command, count, present=present) if count > 1 else []
         if len(shards) < 2:
             return self.run_command(command, work_dir, check_id=check_id, **options)
         if not subject_sha:
@@ -1149,8 +1267,10 @@ git -C {slot_path} clean -ffdx -e node_modules/ -e .venv/ -e target/ -e .pytest_
         started = time.monotonic()
         with ThreadPoolExecutor(max_workers=len(shards)) as executor:
             results = list(executor.map(run_shard, shards))
-        failure = next((run for status in ("fail", "timeout", "error") for run in results
-                        if run.status == status), None)
+        failure = next((run for run in results if run.failure_domain == "remote_env_error"), None)
+        if failure is None:
+            failure = next((run for status in ("timeout", "error", "fail") for run in results
+                            if run.status == status), None)
         output = "\n".join(
             f"[{shard_id} @ {run.host}] {run.status}\n{run.output or run.output_tail}"
             for (shard_id, _), run in zip(shards, results)

@@ -2423,6 +2423,7 @@ def run_ui_verification(
     git_name_only: Callable[[str, str], list[str] | None] | None = None,
     changed_files: list[str] | None = None,
     skip_review: bool = False,
+    compute_pool: Any = None,
 ) -> UiVerifyRunResult:
     """Classify, capture, review, and optionally publish without letting capture errors escape."""
     cfg = ui_verify_config()
@@ -2511,6 +2512,7 @@ def run_ui_verification(
                 work_dir=work_dir,
                 output_dir=output_dir,
                 subject_sha=subject_sha,
+                compute_pool=compute_pool,
             )
         except Exception as exc:
             capture = UiCaptureResult(status="capture_error", reason="internal_error", output_tail=redact_text(str(exc)))

@@ -2052,5 +2052,15 @@ class ExistingVideoReviewTests(unittest.TestCase):
         self.assertEqual(pub3["verdict"].findings[0]["video_dropped"], "")
 
 
+class RunUiVerificationPoolTests(unittest.TestCase):
+    def test_run_ui_verification_forwards_the_shared_pool(self):
+        pool = object()
+        decision = ui_verify.UiTaskDecision(should_run=True, status="run", reason="ui", is_ui_task=True)
+        with patch.object(ui_verify, "classify_ui_task", return_value=decision), \
+                patch.object(ui_verify, "capture_ui", return_value=UiCaptureResult(status="not_run")) as capture:
+            run_ui_verification(UiVerifyPolicy(mode="on"), compute_pool=pool, skip_review=True)
+        self.assertIs(capture.call_args.kwargs["compute_pool"], pool)
+
+
 if __name__ == "__main__":
     unittest.main()

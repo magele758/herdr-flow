@@ -936,7 +936,7 @@ def _shard_limit(raw: str | None) -> int | None:
 
 def _command_text(args: argparse.Namespace) -> str:
     explicit = str(getattr(args, "command", None) or "").strip()
-    tail = [str(part) for part in (getattr(args, "command_args", None) or []) if str(part) != "--"]
+    tail = [str(part) for part in (getattr(args, "command_args", None) or [])]
     if explicit and tail:
         raise ValueError("请只使用 --command 或 -- <command> 其中一种")
     if explicit:
@@ -2461,6 +2461,8 @@ def cmd_verify(args: argparse.Namespace) -> int:
     }
     if limit is not None:
         kwargs["shard"] = limit != 1
+        if limit != 1:
+            kwargs["max_shards"] = limit
     result = ResourceManager(Ledger()).run_verification(command, work, **kwargs)
     human = f"{result.status} host={result.host} exit={result.exit_code}"
     _output(args, result.to_dict(), human)

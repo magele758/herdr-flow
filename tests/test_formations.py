@@ -1,6 +1,7 @@
 """Formation-level tests through real persistence and temporary Git repositories."""
 
 from dataclasses import replace
+import inspect
 import io
 import json
 import os
@@ -674,6 +675,43 @@ class FormationTests(unittest.TestCase):
             self.orchestrator(spec, executor=next_exec, ledger=next_ledger).execute()
         self.assertEqual(len(next_exec.spawns), 1)
 
+    def test_relay_resume_restores_failed_targets_for_fail_first(self):
+        suite = "pytest -q tests"
+        target = "tests/test_widget.py::test_behavior"
+        targeted = f"pytest -q -- {target}"
+        seen = []
+
+        def verify(command, _cwd, sha):
+            seen.append(command)
+            if command == suite and seen.count(suite) == 1:
+                return VerifyResult(
+                    "fake", command, sha, "fail", exit_code=1, output_tail="AssertionError",
+                    failure_domain="verify_fail", failed_targets=[target],
+                )
+            return VerifyResult("fake", command, sha, "pass", exit_code=0)
+
+        self.executor.on_verify = verify
+        self.executor.on_wait = lambda _task, _round: {"returncode": 0, "remaining": ["ship"]}
+        first = self.orchestrator(self.spec("relay", max_relays=1, verify_command=suite)).execute()
+        self.assertEqual(first["status"], "paused", first)
+        checkpoint = self.ledger.get_next_checkpoint(first["next_checkpoint_id"])
+        self.assertEqual(checkpoint.verify_failed_targets, [target])
+        self.assertEqual(checkpoint.verify_status, "fail")
+        self.assertIn("[Fail-First Targets]", checkpoint.next_instructions)
+        self.assertIn(target, checkpoint.next_instructions)
+
+        seen.clear()
+        next_ledger = Ledger(self.db)
+        next_exec = FakeExecutor(self.root, next_ledger)
+        next_exec.on_verify = verify
+        next_exec.on_wait = lambda _task, _round: {"returncode": 0, "done": True, "completed": ["ship"]}
+        second = self.orchestrator(
+            self.spec("auto", from_next=first["next_checkpoint_id"], verify_command=suite),
+            executor=next_exec, ledger=next_ledger,
+        ).execute()
+        self.assertEqual(second["status"], "awaiting_closeout", second)
+        self.assertEqual(seen[0], targeted)
+
     def test_relay_handoff_priority_and_strict_completion(self):
         def handoff(task, _round):
             file = Path(task.work_dir) / ".hflow" / "next.json"
@@ -914,8 +952,11 @@ class FormationTests(unittest.TestCase):
                 barrier.wait()
             return ComputeRunResult(ok=True, status="pass", host=node.host_alias, slot=slot)
 
-        def verify_ui(_spec, *, compute_pool, subject_sha, **_kwargs):
-            ui_checks.append((compute_pool, subject_sha))
+        production = ui_verify.run_ui_verification
+
+        def verify_ui(*args, **kwargs):
+            bound = inspect.signature(production).bind_partial(*args, **kwargs)
+            ui_checks.append((bound.arguments["compute_pool"], bound.arguments["subject_sha"]))
             return ui_verify.UiVerifyRunResult()
 
         subtasks = [{"id": name, "paths": [f"{name}.txt"], "required_checks": [f"check {name}"]}
@@ -1001,6 +1042,18 @@ class FormationTests(unittest.TestCase):
                     self.assertNotEqual(suite_shas[0], target_sha)
                     if target_passes:
                         self.assertEqual(suite_shas[1], target_sha)
+
+    def test_pair_remote_outage_does_not_penalize_the_driver(self):
+        def verify(command, _cwd, sha):
+            return VerifyResult(
+                "pair", command, sha, "error", failure_domain="remote_env_error", output_tail="ssh down",
+            )
+
+        self.executor.on_verify = verify
+        result = self.orchestrator(self.spec("pair", max_pair_cycles=2)).execute()
+        self.assertEqual(result.get("failure_domain"), "remote_env_error", result)
+        rows = self.ledger._all("SELECT role, ok, failure_domain FROM runner_telemetry", ())
+        self.assertFalse([dict(row) for row in rows if not row["ok"]])
 
     def test_remote_environment_error_stops_code_repair(self):
         self.use_compute_pool()

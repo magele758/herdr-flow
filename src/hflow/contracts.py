@@ -1894,6 +1894,9 @@ class NextCheckpoint:
     evidence_refs: list[str] = field(default_factory=list)
     verify_passed: bool = False
     done: bool = False
+    verify_command: str = ""
+    verify_status: str = ""
+    verify_failed_targets: list[str] = field(default_factory=list)
     created_at: str = field(default_factory=utc_now_iso)
     schema_version: int = SCHEMA_VERSION
 
@@ -1922,6 +1925,9 @@ class NextCheckpoint:
             evidence_refs=list(raw.get("evidence_refs") or []),
             verify_passed=bool(raw.get("verify_passed", False)),
             done=bool(raw.get("done", False)),
+            verify_command=str(raw.get("verify_command") or ""),
+            verify_status=str(raw.get("verify_status") or ""),
+            verify_failed_targets=[str(item) for item in (raw.get("verify_failed_targets") or []) if str(item).strip()],
             created_at=str(raw.get("created_at") or utc_now_iso()),
         )
 

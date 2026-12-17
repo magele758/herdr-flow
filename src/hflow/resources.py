@@ -890,6 +890,11 @@ def _write_verify_log(log_dir: Path, output: bytes) -> str:
     return str(path)
 
 
+def _verify_cache_cwd_key(work_dir: str) -> str:
+    """Stable cache dimension for the directory the command actually runs in."""
+    return hashlib.sha256(str(Path(work_dir).resolve()).encode("utf-8")).hexdigest()
+
+
 def _clean_git_tree_sha(work_dir: str) -> str:
     """Return HEAD^{tree} only when the worktree has zero dirty or untracked files."""
     try:
@@ -2016,6 +2021,7 @@ class ResourceManager:
         tree_sha: str,
         cmd_hash: str,
         env_key: str,
+        cwd_key: str,
         cfg: Mapping[str, Any],
         work_dir: str,
         use_cache: bool,
@@ -2029,6 +2035,7 @@ class ResourceManager:
             tree_sha=tree_sha,
             cmd_hash=cmd_hash,
             env_key=env_key,
+            cwd_key=cwd_key,
             result=result,
             ttl_secs=int(cfg.get("verify_cache_ttl_secs") or 86400),
             repo_path=work_dir,
@@ -2091,6 +2098,7 @@ class ResourceManager:
         required_capabilities: Sequence[str],
         shard_on: bool,
         allow_fallback_local: bool = True,
+        max_shards: int | None = None,
     ) -> VerifyResult | None:
         """Dispatch to the pool. None means the caller should run the local shell."""
         kwargs = dict(
@@ -2103,7 +2111,10 @@ class ResourceManager:
         )
         try:
             if shard_on and _remote_free_slots(pool) >= 2:
-                run = pool.run_sharded_verification(command, work_dir, **kwargs)
+                shard_kwargs = dict(kwargs)
+                if max_shards is not None:
+                    shard_kwargs["max_shards"] = max_shards
+                run = pool.run_sharded_verification(command, work_dir, **shard_kwargs)
             else:
                 run = pool.run_command(command, work_dir, **kwargs)
         except (OSError, subprocess.SubprocessError) as exc:
@@ -2118,9 +2129,17 @@ class ResourceManager:
                 host=preferred_host or "remote",
                 failure_domain="remote_env_error",
             )
-        if getattr(run, "failure_domain", "") == "remote_env_error":
+        shard_rows = getattr(run, "shard_results", None) or []
+        shard_infra = any(
+            isinstance(row, dict) and row.get("failure_domain") == "remote_env_error" for row in shard_rows
+        )
+        if getattr(run, "failure_domain", "") == "remote_env_error" or shard_infra:
             if allow_fallback_local:
                 return None
+            if shard_infra and getattr(run, "failure_domain", "") != "remote_env_error":
+                run.failure_domain = "remote_env_error"
+                run.status = "error"
+                run.ok = False
         result = pool.to_verify_result(
             run, check_id=check_id, command=command, subject_sha=subject_sha,
         )
@@ -2148,6 +2167,7 @@ class ResourceManager:
         verify_host: str = "",
         use_cache: bool = True,
         shard: bool | None = None,
+        max_shards: int | None = None,
         required_capabilities: Sequence[str] = (),
         compute_pool: Any = None,
     ) -> VerifyResult:
@@ -2165,16 +2185,19 @@ class ResourceManager:
             return result
 
         cfg = compute_pool_config()
+        pool_on = bool(cfg.get("enabled")) and str(cfg.get("mode") or "") != "off"
         caller_host = str(verify_host or "").strip()
-        configured_host = str(cfg.get("verify_host") or "").strip()
+        # A disabled pool must ignore a leftover nonlocal verify_host.
+        configured_host = str(cfg.get("verify_host") or "").strip() if pool_on else ""
         resolved_host = caller_host or configured_host
         if resolved_host.lower() == "local":
             offload = False
         elif resolved_host:
+            # Explicit --host, including auto, is a caller request. auto is not a
+            # leftover verify_host from a disabled pool.
             offload = True
         else:
-            offload = bool(cfg.get("enabled")) and str(cfg.get("mode") or "") != "off"
-        caller_forced_remote = bool(caller_host) and caller_host.lower() != "local"
+            offload = pool_on
         cache_ok = bool(use_cache and cfg.get("verify_cache_enabled"))
         ledger_get = getattr(self.ledger, "get_verify_cache", None)
         ledger_put = getattr(self.ledger, "put_verify_cache", None)
@@ -2182,15 +2205,21 @@ class ResourceManager:
         # Skip git unless cache or offload needs a clean-tree SHA. Local callers patch
         # subprocess.run and time.monotonic with exact call counts.
         tree_sha = _clean_git_tree_sha(work_dir) if (offload or cache_capable) else ""
-        if offload and not tree_sha and not caller_forced_remote:
+        # Dirty and non-git trees have no clean SHA. A remote checkout of HEAD would
+        # ignore those edits and can report a false pass, even for an explicit host.
+        if offload and not tree_sha:
             offload = False
         cmd_hash = ""
         env_key = ""
+        cwd_key = ""
         if cache_capable:
             cmd_hash = hashlib.sha256(command.strip().encode("utf-8")).hexdigest()
             env_key = hashlib.sha256(fingerprint.encode("utf-8")).hexdigest()
+            cwd_key = _verify_cache_cwd_key(work_dir)
             if tree_sha and callable(ledger_get):
-                cached = ledger_get(tree_sha=tree_sha, cmd_hash=cmd_hash, env_key=env_key)
+                cached = ledger_get(
+                    tree_sha=tree_sha, cmd_hash=cmd_hash, env_key=env_key, cwd_key=cwd_key,
+                )
                 if cached is not None and getattr(cached, "status", "") == "pass":
                     cached.cached = True
                     cached.subject_sha = subject_sha
@@ -2208,6 +2237,7 @@ class ResourceManager:
                 log_dir=log_dir, preferred_host=preferred,
                 required_capabilities=required_capabilities, shard_on=shard_on,
                 allow_fallback_local=bool(cfg.get("fallback_local", True)),
+                max_shards=max_shards,
             )
             if remote is not None:
                 result = remote
@@ -2220,7 +2250,7 @@ class ResourceManager:
                 result, command, work_dir, timeout_secs, log_dir,
             )
         self._remember_verify_cache(
-            result, tree_sha=tree_sha, cmd_hash=cmd_hash, env_key=env_key,
+            result, tree_sha=tree_sha, cmd_hash=cmd_hash, env_key=env_key, cwd_key=cwd_key,
             cfg=cfg, work_dir=work_dir, use_cache=use_cache,
         )
         if run_id:

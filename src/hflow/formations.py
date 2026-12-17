@@ -233,6 +233,19 @@ class _RemoteVerificationStopped(Exception):
         self.round_idx = round_idx
 
 
+def _verification_from_checkpoint(checkpoint: NextCheckpoint | None) -> VerifyResult | None:
+    """Restore a failed verification so a resumed relay still fail-first reruns."""
+    if checkpoint is None or checkpoint.verify_passed:
+        return None
+    targets = [str(item) for item in (checkpoint.verify_failed_targets or []) if str(item).strip()]
+    if checkpoint.verify_status != "fail" or not targets:
+        return None
+    return VerifyResult(
+        "relay-resume", checkpoint.verify_command or "", checkpoint.snapshot_sha, "fail",
+        failure_domain="verify_fail", failed_targets=targets,
+    )
+
+
 def _fail_first_feedback(feedback: str, verification: VerifyResult | None) -> str:
     if verification is None or verification.status != "fail" or not verification.failed_targets:
         return feedback
@@ -1826,19 +1839,28 @@ class FormationOrchestrator:
             pass
         return requested_model, provider_model
 
-    def _complete(self, attempt: _Attempt, *, status: str | None = None) -> None:
+    def _complete(
+        self, attempt: _Attempt, *, status: str | None = None, failure_domain: str | None = None,
+    ) -> None:
         status = status or ("failed" if attempt.error else "completed")
         ok = status == "completed"
+        infra = failure_domain == "remote_env_error"
         with attempt.cleanup_lock:
             if attempt.cancelled():
                 return
             self.ledger.update_attempt(
                 attempt.task.attempt_id, status=status, subject_sha=attempt.sha, error=attempt.error,
             )
-        failure_domain = "quota_exhausted" if (not ok and self._quota_failure_reason(attempt)) else ""
-        requested_model, provider_model = self._record_attempt_telemetry(
-            attempt, ok=ok, verify_passed=attempt.verify_passed, failure_domain=failure_domain,
-        )
+        if infra:
+            # An infrastructure outage is not a driver failure and must not lower reliability.
+            requested_model, provider_model = "", ""
+        else:
+            domain = failure_domain or ""
+            if not domain and not ok and self._quota_failure_reason(attempt):
+                domain = "quota_exhausted"
+            requested_model, provider_model = self._record_attempt_telemetry(
+                attempt, ok=ok, verify_passed=attempt.verify_passed, failure_domain=domain,
+            )
         payload = {"ok": ok, "passed": ok, "status": status, "error": attempt.error}
         if requested_model:
             payload["requested_model"] = requested_model
@@ -2779,9 +2801,6 @@ class FormationOrchestrator:
         run_dir = None
         if self.ledger is not None and self.run_id:
             run_dir = self.ledger.run_dir(self.run_id)
-        capture_options = {}
-        if self._compute_pool is not None and "compute_pool" in inspect.signature(ui_verify.run_ui_verification).parameters:
-            capture_options["compute_pool"] = self._compute_pool
         return ui_verify.run_ui_verification(
             active_spec,
             work_dir=attempt.task.work_dir,
@@ -2795,7 +2814,7 @@ class FormationOrchestrator:
             task_id=attempt.task.task_id or self.spec.task_id,
             attempt_id=attempt.task.attempt_id,
             resources=self.resources,
-            **capture_options,
+            compute_pool=self._compute_pool,
         )
 
     def _dispatch_ui_fix_once(self, attempt: _Attempt, defects: list[str], feedback: str) -> bool:
@@ -3650,6 +3669,8 @@ class FormationOrchestrator:
             passing_tests=passing_tests, failed_dead_ends=failures, remaining=remaining,
             next_instructions=instructions, evidence_refs=_strings(raw.get("evidence_refs")),
             verify_passed=verification.passed, done=done,
+            verify_command=verification.command, verify_status=verification.status,
+            verify_failed_targets=list(verification.failed_targets),
         )
         path, checkpoint = self.memory.publish_next(checkpoint, actor="coordinator")
         self._worker_event(
@@ -3670,6 +3691,8 @@ class FormationOrchestrator:
             attempt_id = new_id("att")
             if next_id:
                 previous = self.memory.resume_from_next(next_id, attempt_id)
+                if verification is None:
+                    verification = _verification_from_checkpoint(previous)
             base_sha = previous.snapshot_sha if previous else self.base_sha
             round_idx = (previous.round + 1) if previous else 1
             name = f"relay-{round_idx}"
@@ -4259,7 +4282,12 @@ class FormationOrchestrator:
             if claim is not None and not keep_claim_for_timeout and not driver.teardown_failed:
                 self.ledger.release_claim(claim.claim_id)
             driver.failover_count = max(driver.failover_count, driver_failover_round)
-            self._complete(driver, status="completed" if consensual else "blocked")
+            if reason == "remote_env_error":
+                driver.verify_passed = None
+            self._complete(
+                driver, status="completed" if consensual else "blocked",
+                failure_domain="remote_env_error" if reason == "remote_env_error" else None,
+            )
             if not consensual and driver.handle is not None:
                 self._cleanup_attempt_worker(driver)
 
