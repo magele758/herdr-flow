@@ -315,8 +315,22 @@ class ShellHygieneTests(unittest.TestCase):
 
     def test_non_posix_skips_ps_and_can_still_count_finished_terminals(self) -> None:
         run = mock.Mock()
-        check = selftest._probe_shell_hygiene(None, run_cmd=run, is_posix=False)
+
+        def unreadable():
+            raise OSError("inventory unreadable")
+
+        check = selftest._probe_shell_hygiene(
+            None, run_cmd=run, is_posix=False, inventory_fn=unreadable,
+        )
         self.assertEqual(check.status, "SKIP")
+        run.assert_not_called()
+
+        check = selftest._probe_shell_hygiene(
+            None, run_cmd=run, is_posix=False,
+            inventory_fn=lambda: [{"name": "hf-demo", "state": "finished"}],
+        )
+        self.assertEqual(check.status, "PASS")
+        self.assertEqual(check.detail, "finished_hc=1 finished_hf=1")
         run.assert_not_called()
 
         check = selftest._probe_shell_hygiene(

@@ -13,10 +13,12 @@ uses ``hc kill`` or pane close. By default only finished ``hf-*`` terminals
 whose run is not active are removed. ``include_all_finished_terminals`` also
 removes other finished terminals. The caller's ``HC_TERMINAL_ID`` is kept.
 Listing reads Herdr's on-disk ``terminals.json`` and does not start the core.
-Open legacy spawn batches, live ``ui-verify`` locks, machine-qualified
-addresses, and terminals bound to another ledger stay unless that ledger
-shows the owning run is inactive or gone. Ownership is checked again
-immediately before ``hc rm``.
+``HC_SOCKET`` selects that session directory when set; otherwise
+``HC_SESSION`` does. Open legacy spawn batches stay, including batches under
+the default home when ``HFLOW_HOME`` points elsewhere. Live ``ui-verify``
+locks, machine-qualified addresses, and terminals bound to another ledger
+stay unless every owning run is inactive or gone. Any active alias keeps the
+terminal. Ownership is re-read from SQLite immediately before ``hc rm``.
 """
 
 from __future__ import annotations
@@ -489,7 +491,22 @@ def _herdr_session_name() -> str:
 
 
 def herdr_state_dir() -> Path:
-    """Session state directory. Does not create it and does not start Herdr core."""
+    """Session state directory. Does not create it and does not start Herdr core.
+
+    ``hc rm`` inherits ``HC_SOCKET``. When that variable is set, the inventory
+    is the ``terminals.json`` beside that socket so planning and removal use
+    one session. Otherwise ``HC_SESSION`` selects the state directory.
+    """
+    socket = os.environ.get("HC_SOCKET", "").strip()
+    if socket:
+        path = Path(socket).expanduser()
+        if not path.is_absolute():
+            raise OSError("HC_SOCKET must be an absolute path")
+        if path.is_symlink() or path.parent.is_symlink():
+            raise OSError("refuse symlink HC_SOCKET")
+        if not path.name or path.parent == path:
+            raise OSError("HC_SOCKET has no session directory")
+        return path.parent
     session = _herdr_session_name()
     if os.name == "nt":
         local = os.environ.get("LOCALAPPDATA", "").strip()
@@ -502,17 +519,13 @@ def herdr_state_dir() -> Path:
     return base / "herdr-core" / session
 
 
-def _normalize_terminal_inventory(payload: Any) -> list[dict[str, Any]]:
-    """Return terminal records from a ``terminals.json`` document or ``hc`` list."""
-    if isinstance(payload, dict):
-        body = payload.get("terminals", payload) if "terminals" in payload else payload
-    else:
-        body = payload
+def _terminal_rows(body: Any) -> list[dict[str, Any]]:
+    """Return terminal objects. A non-object entry is an error, not an empty list."""
     rows: list[dict[str, Any]] = []
     if isinstance(body, dict):
         for key, value in body.items():
             if not isinstance(value, dict):
-                continue
+                raise ValueError("terminal inventory entry is not an object")
             row = dict(value)
             if not str(row.get("address") or "").strip():
                 row["address"] = str(key)
@@ -521,7 +534,24 @@ def _normalize_terminal_inventory(payload: Any) -> list[dict[str, Any]]:
             rows.append(row)
         return rows
     if isinstance(body, list):
-        return [dict(item) for item in body if isinstance(item, dict)]
+        for item in body:
+            if not isinstance(item, dict):
+                raise ValueError("terminal inventory entry is not an object")
+            rows.append(dict(item))
+        return rows
+    raise ValueError("terminal inventory has no terminal list")
+
+
+def _normalize_terminal_inventory(payload: Any) -> list[dict[str, Any]]:
+    """Return terminal records from a ``terminals.json`` document.
+
+    ``{"terminals": {}}``, ``{}``, and ``[]`` are empty inventories. A dict
+    that is not a terminal map, or a collection containing a non-object, raises.
+    """
+    if isinstance(payload, dict) and "terminals" in payload:
+        return _terminal_rows(payload.get("terminals"))
+    if isinstance(payload, (dict, list)):
+        return _terminal_rows(payload)
     raise ValueError("terminal inventory has no terminal list")
 
 
@@ -608,17 +638,18 @@ def _scan_orphan_terminals(
                 if not isinstance(attempt, dict):
                     continue
                 tid = str(attempt.get("terminal_id") or "").strip()
-                if tid:
-                    active_tids.add(tid)
-                    tid_to_run.pop(tid, None)
+                for key in _lookup_keys(tid):
+                    active_tids.add(key)
+                    tid_to_run.pop(key, None)
             continue
         known_inactive.add(run_id)
         for attempt in attempts or []:
             if not isinstance(attempt, dict):
                 continue
             tid = str(attempt.get("terminal_id") or "").strip()
-            if tid and tid not in active_tids:
-                tid_to_run[tid] = run_id
+            for key in _lookup_keys(tid):
+                if key not in active_tids:
+                    tid_to_run[key] = run_id
 
     if not tid_to_run and list_terminals_fn is None:
         return [], []
@@ -641,18 +672,20 @@ def _scan_orphan_terminals(
         name = str(term.get("name") or "").strip()
         if not tid or tid == caller_tid or tid in seen_tids or not name.startswith("hf-"):
             continue
-        cmd = str(term.get("command") or "")
-        match = _HFLOW_RUN_ID_RE.search(cmd)
-        cmd_run_id = match.group(1).strip() if match else ""
-        if cmd_run_id and cmd_run_id in active_set:
+        command_text = _terminal_command_text(term)
+        cmd_run_ids = [
+            match.group(1).strip()
+            for match in _HFLOW_RUN_ID_RE.finditer(command_text)
+            if match.group(1).strip()
+        ]
+        if any(run_id in active_set for run_id in cmd_run_ids):
             continue
-        if any(key in active_tids for key in _lookup_keys(tid)):
+        ident_keys = [key for ident in _terminal_idents(term) for key in _lookup_keys(ident)]
+        if any(key in active_tids for key in ident_keys):
             continue
-        owner_run_id = ""
-        if cmd_run_id and cmd_run_id in known_inactive:
-            owner_run_id = cmd_run_id
-        elif tid in tid_to_run:
-            owner_run_id = tid_to_run[tid]
+        owner_run_id = next((run_id for run_id in cmd_run_ids if run_id in known_inactive), "")
+        if not owner_run_id:
+            owner_run_id = next((tid_to_run[key] for key in ident_keys if key in tid_to_run), "")
         if not owner_run_id:
             continue
         seen_tids.add(tid)
@@ -894,8 +927,67 @@ def _merge_ledger_ownership(
         _remember_terminal_owner(mapping, tid, run_id, active_set)
 
 
+def _unquote_assignment(value: str) -> str:
+    text = str(value or "").strip()
+    if len(text) >= 2 and text[0] == text[-1] and text[0] in "\"'":
+        return text[1:-1].strip()
+    return text
+
+
+def _ledger_paths_in_text(text: str) -> list[str]:
+    """Ledger paths inside a free-form command string. Quoted values keep spaces."""
+    found: list[str] = []
+    for match in _HFLOW_LEDGER_DB_RE.finditer(text or ""):
+        raw = _unquote_assignment(next((group for group in match.groups() if group is not None), ""))
+        if raw and raw not in found:
+            found.append(raw)
+    return found
+
+
+def _ledger_db_paths_from_term(term: dict[str, Any]) -> list[str]:
+    """Ledger paths from argv elements and env values, without splitting on spaces.
+
+    Worker launch stores ``HFLOW_LEDGER_DB=<path>`` as one argv element. A path
+    that contains spaces is that whole element, not the first token.
+    """
+    found: list[str] = []
+
+    def add(value: object) -> None:
+        text = _unquote_assignment(str(value or ""))
+        if text and text not in found:
+            found.append(text)
+
+    def from_argv_element(text: str) -> None:
+        if text.startswith("HFLOW_LEDGER_DB="):
+            add(text.split("=", 1)[1])
+            return
+        for item in _ledger_paths_in_text(text):
+            add(item)
+
+    for key in ("argv", "env", "restart_env", "command"):
+        raw = term.get(key)
+        if isinstance(raw, dict):
+            if "HFLOW_LEDGER_DB" in raw:
+                add(raw.get("HFLOW_LEDGER_DB"))
+            for name, value in raw.items():
+                from_argv_element(str(name))
+                if isinstance(value, str) and not str(name).startswith("HFLOW_LEDGER_DB"):
+                    from_argv_element(value)
+        elif isinstance(raw, (list, tuple)):
+            for part in raw:
+                from_argv_element(str(part))
+        elif isinstance(raw, str):
+            stripped = raw.strip()
+            if stripped.startswith("HFLOW_LEDGER_DB=") and not any(ch.isspace() for ch in stripped.split("=", 1)[1]):
+                add(stripped.split("=", 1)[1])
+            else:
+                for item in _ledger_paths_in_text(stripped):
+                    add(item)
+    return found
+
+
 def _bind_foreign_ledgers(
-    text: str,
+    paths: list[str],
     known_db_paths: set[str],
     cache: dict[str, Any],
     active_set: set[str],
@@ -906,10 +998,7 @@ def _bind_foreign_ledgers(
 ) -> bool:
     """Load ledgers named by the terminal. False when one cannot be read."""
     readable = True
-    for match in _HFLOW_LEDGER_DB_RE.finditer(text or ""):
-        raw = next((group for group in match.groups() if group is not None), "").strip()
-        if not raw:
-            continue
+    for raw in paths:
         key = _path_key(Path(raw))
         if key in known_db_paths:
             continue
@@ -939,13 +1028,27 @@ def _bind_foreign_ledgers(
     return readable
 
 
-def _open_batch_terminal_ids(errors: list[str]) -> tuple[set[str], bool]:
-    """Terminal ids owned by open legacy spawn batches.
+def _default_hflow_home() -> Path:
+    """Legacy batch root. Spawn state ignores ``HFLOW_HOME`` and uses this path."""
+    return (Path.home() / ".herdr" / "hflow").resolve()
 
-    The second value is True when ownership could not be read safely.
-    """
+
+def _batch_state_roots() -> list[Path]:
+    """Default home plus ``HFLOW_HOME`` when they differ."""
+    roots: list[Path] = []
+    seen: set[str] = set()
+    for candidate in (_default_hflow_home(), hflow_home()):
+        key = _path_key(candidate)
+        if key in seen:
+            continue
+        seen.add(key)
+        roots.append(candidate)
+    return roots
+
+
+def _open_batch_root(root: Path, errors: list[str]) -> tuple[set[str], bool]:
+    """Terminal ids in one batch root. The second value means the root is unreadable."""
     protected: set[str] = set()
-    root = hflow_home()
     if root.is_symlink():
         errors.append("batch state root is a symlink")
         return set(), True
@@ -996,6 +1099,22 @@ def _open_batch_terminal_ids(errors: list[str]) -> tuple[set[str], bool]:
     return protected, blocked
 
 
+def _open_batch_terminal_ids(errors: list[str]) -> tuple[set[str], bool]:
+    """Terminal ids owned by open legacy spawn batches.
+
+    Batches written under the default home stay protected when ``HFLOW_HOME``
+    points somewhere else. The second value is True when ownership could not
+    be read safely.
+    """
+    protected: set[str] = set()
+    blocked = False
+    for root in _batch_state_roots():
+        tids, root_blocked = _open_batch_root(root, errors)
+        protected.update(tids)
+        blocked = blocked or root_blocked
+    return protected, blocked
+
+
 def _protect_live_ui_locks(
     runs_dirs: list[Path],
     active_set: set[str],
@@ -1025,7 +1144,18 @@ def _reload_active_runs(
     active_ids: list[str],
     errors: list[str],
 ) -> bool:
-    """Re-read active runs and ui-verify locks. False when the ledger cannot be trusted."""
+    """Re-read active runs and ui-verify locks. False when the ledger cannot be trusted.
+
+    A file-backed snapshot is loaded again here. Reusing the rows captured
+    before terminal discovery would miss a run that became active while the
+    inventory was being read.
+    """
+    reloader = getattr(ledger, "reload_from_disk", None)
+    if callable(reloader):
+        reload_errors, reload_blocked = reloader()
+        errors.extend(reload_errors)
+        if reload_blocked:
+            return False
     ids, _worktrees, refresh_errors, blocked = _active_runs(ledger, runs_dirs=runs_dirs)
     errors.extend(refresh_errors)
     if blocked:
@@ -1040,13 +1170,15 @@ def _reload_active_runs(
     return True
 
 
-def _owner_run_id(idents: list[str], mapping: dict[str, str]) -> str:
+def _owner_run_ids(idents: list[str], mapping: dict[str, str]) -> list[str]:
+    """Every run that owns any alias. The first hit must not hide an active one."""
+    owners: list[str] = []
     for ident in idents:
         for key in _lookup_keys(ident):
             owner = mapping.get(key, "")
-            if owner:
-                return owner
-    return ""
+            if owner and owner not in owners:
+                owners.append(owner)
+    return owners
 
 
 def _scan_finished_terminals(
@@ -1124,20 +1256,27 @@ def _scan_finished_terminals(
             continue
         command_text = _terminal_command_text(term)
         if not _bind_foreign_ledgers(
-            command_text, consulted, ledger_cache, active_set, active_ids,
+            _ledger_db_paths_from_term(term), consulted, ledger_cache, active_set, active_ids,
             tid_to_run, known_runs, errors,
         ):
             continue
         if any(key in batch_tids for key in ident_keys):
             continue
-        match = _HFLOW_RUN_ID_RE.search(command_text)
-        cmd_run_id = match.group(1).strip() if match else ""
-        ledger_run_id = _owner_run_id(idents, tid_to_run)
-        if (cmd_run_id and cmd_run_id in active_set) or (ledger_run_id and ledger_run_id in active_set):
+        cmd_ids: list[str] = []
+        for match in _HFLOW_RUN_ID_RE.finditer(command_text):
+            cmd_run_id = match.group(1).strip()
+            if cmd_run_id and cmd_run_id not in cmd_ids:
+                cmd_ids.append(cmd_run_id)
+        owners = list(cmd_ids)
+        for run_id in _owner_run_ids(idents, tid_to_run):
+            if run_id not in owners:
+                owners.append(run_id)
+        if any(run_id in active_set for run_id in owners):
             continue
         if any(_is_machine_qualified(ident) for ident in idents):
-            owners = [run_id for run_id in (cmd_run_id, ledger_run_id) if run_id]
-            if not any(_run_proven_inactive(run_id, active_set, known_runs) for run_id in owners):
+            if not owners or not all(
+                _run_proven_inactive(run_id, active_set, known_runs) for run_id in owners
+            ):
                 continue
         items.append(PruneItem(
             kind="finished_terminal",
@@ -1145,7 +1284,7 @@ def _scan_finished_terminals(
             size_bytes=0,
             age_secs=_finished_age_secs(term.get("finished_ms"), moment),
             reason="finished_hf_terminal" if is_hf else "finished_terminal",
-            run_id=cmd_run_id or ledger_run_id,
+            run_id=cmd_ids[0] if cmd_ids else (owners[0] if owners else ""),
         ))
     return items, errors
 
@@ -1400,11 +1539,21 @@ def _resolve_layout(policy: PrunePolicy) -> tuple[list[Path], list[Path]]:
 
 
 class _LedgerView:
-    """In-memory run index loaded from a read-only SQLite snapshot."""
+    """In-memory run index loaded from a read-only SQLite snapshot.
 
-    def __init__(self, runs: list[dict[str, Any]], attempts: dict[str, list[dict[str, Any]]]) -> None:
+    ``sources`` are the database paths to read again before removal. An empty
+    tuple means the view is already live (an injected ledger) or has no file.
+    """
+
+    def __init__(
+        self,
+        runs: list[dict[str, Any]],
+        attempts: dict[str, list[dict[str, Any]]],
+        sources: tuple[str, ...] = (),
+    ) -> None:
         self._runs = runs
         self._attempts = attempts
+        self.sources = sources
 
     def list_runs(self, limit: int | None = None, **_kwargs: Any) -> list[dict[str, Any]]:
         if limit is None:
@@ -1413,6 +1562,28 @@ class _LedgerView:
 
     def list_attempts(self, run_id: str, **_kwargs: Any) -> list[dict[str, Any]]:
         return list(self._attempts.get(run_id, []))
+
+    def reload_from_disk(self) -> tuple[list[str], bool]:
+        """Replace this snapshot with a new read of ``sources``. Does not write."""
+        if not self.sources:
+            return [], False
+        loaded: list[_LedgerView] = []
+        errors: list[str] = []
+        for raw in self.sources:
+            view, open_errors, blocked = _read_only_ledger(Path(raw))
+            errors.extend(open_errors)
+            if blocked:
+                return errors, True
+            if isinstance(view, _LedgerView):
+                loaded.append(view)
+        if not loaded:
+            self._runs = []
+            self._attempts = {}
+            return errors, False
+        merged = loaded[0] if len(loaded) == 1 else _combine_ledger_views(loaded)
+        self._runs = list(merged._runs)
+        self._attempts = {key: list(value) for key, value in merged._attempts.items()}
+        return errors, False
 
 
 def _read_only_ledger(db_path: Path) -> tuple[Any, list[str], bool]:
@@ -1527,7 +1698,7 @@ def _open_ledgers(db_paths: list[Path], ledger: Any) -> tuple[Any, list[str], bo
     """Open every ledger. A missing file is fine; one unreadable file blocks prune."""
     if ledger is not None:
         return ledger, [], False
-    views: list[_LedgerView] = []
+    loaded: list[tuple[Path, _LedgerView]] = []
     errors: list[str] = []
     for db_path in db_paths:
         view, open_errors, blocked = _read_only_ledger(db_path)
@@ -1535,12 +1706,16 @@ def _open_ledgers(db_paths: list[Path], ledger: Any) -> tuple[Any, list[str], bo
         if blocked:
             return None, errors, True
         if isinstance(view, _LedgerView):
-            views.append(view)
-    if not views:
+            loaded.append((db_path, view))
+    if not loaded:
         return None, errors, False
-    if len(views) == 1:
-        return views[0], errors, False
-    return _combine_ledger_views(views), errors, False
+    sources = tuple(_path_key(path) for path, _view in loaded)
+    if len(loaded) == 1:
+        chosen = loaded[0][1]
+    else:
+        chosen = _combine_ledger_views([view for _path, view in loaded])
+    chosen.sources = sources
+    return chosen, errors, False
 
 
 def _ledger_files(db_path: Path) -> list[Path]:
@@ -2236,6 +2411,7 @@ def _collect(
                         ownership_blocked=False,
                         known_db_paths=known_db_paths,
                         active_ids=active_ids,
+                        refresh_active=refresh_active,
                     )
                     errors.extend(still_errors)
                     fatal = [

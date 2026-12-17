@@ -22,7 +22,10 @@ from hflow.prune import (
     _default_list_all_terminals,
     _default_rm_terminal,
     _default_tmp_dirs,
+    _normalize_terminal_inventory,
     _scan_finished_terminals,
+    _scan_orphan_terminals,
+    read_terminal_inventory,
     cleanup_orphaned_tmp,
     cleanup_run_ui_scratch,
     format_prune_report,
@@ -127,12 +130,17 @@ class PruneEngineTests(unittest.TestCase):
         self._home_patch = patch(
             "hflow.prune.hflow_home", return_value=self.root / "isolated-hflow-home",
         )
+        self._legacy_home_patch = patch(
+            "hflow.prune._default_hflow_home", return_value=self.root / "isolated-hflow-home",
+        )
         self._hc_live_patch.start()
         self._hc_list_patch.start()
         self._hc_rm_patch.start()
         self._home_patch.start()
+        self._legacy_home_patch.start()
         self.addCleanup(self._stop_hc_patches)
         self.addCleanup(self._home_patch.stop)
+        self.addCleanup(self._legacy_home_patch.stop)
 
     def _stop_hc_patches(self) -> None:
         for item in (self._hc_live_patch, self._hc_list_patch, self._hc_rm_patch):
@@ -1238,7 +1246,6 @@ class PruneEngineTests(unittest.TestCase):
             inventory = {
                 "terminals": {
                     "1": {"address": "t-1", "state": "finished", "name": "hf-1"},
-                    "skip": "nope",
                 }
             }
             (state / "terminals.json").write_text(json.dumps(inventory), encoding="utf-8")
@@ -1830,6 +1837,147 @@ class PruneEngineTests(unittest.TestCase):
         self.assertTrue(any(item.path == "t-late" for item in late.items))
         self.assertTrue(any("skip active finished terminal: t-late" in err for err in late.errors))
         self.assertFalse(late.ok)
+
+    def test_sqlite_snapshot_reloads_when_a_run_becomes_active(self) -> None:
+        home = self.root / "snap-home"
+        runs = home / "runs"
+        ledger = Ledger(home / "ledger.db", runs)
+        spec = ExecutionSpec("task", "project", "/repo", "title", "desc")
+        ledger.create_run(spec, run_id="run-done", base_sha="a", resolved_mode="solo")
+        ledger.update_run_status("run-done", "completed")
+        removed: list[str] = []
+
+        def lister() -> list[dict]:
+            ledger.update_run_status("run-done", "running")
+            _write(
+                runs / "run-done" / "coordinator.pid",
+                json.dumps({"pid": os.getpid(), "run_id": "run-done"}).encode(),
+            )
+            return [_term("t-done", command="HFLOW_RUN_ID=run-done codex")]
+
+        with patch("hflow.prune.hflow_home", return_value=home):
+            raced = run_prune(
+                _isolated_policy(home),
+                apply=True,
+                list_all_terminals_fn=lister,
+                rm_terminal_fn=lambda tid: removed.append(tid) or True,
+            )
+        self.assertEqual(removed, [])
+        self.assertFalse(any(item.path == "t-done" for item in raced.items))
+        self.assertTrue(raced.ok, raced.errors)
+
+    def test_active_alias_space_path_socket_and_default_home(self) -> None:
+        class AliasLedger:
+            def list_runs(self, limit=None):
+                return [
+                    {"run_id": "run-old", "status": "completed"},
+                    {"run_id": "run-live", "status": "running"},
+                ]
+
+            def list_attempts(self, run_id):
+                if run_id == "run-old":
+                    return [{"host": "remote", "terminal_id": "vps/t-shared"}]
+                return [{"host": "local", "terminal_id": "t-shared"}]
+
+        masked, errors = _scan_finished_terminals(
+            AliasLedger(),
+            {"run-live"},
+            list_all_terminals_fn=lambda: [{
+                "address": "vps/t-shared",
+                "id": "t-shared",
+                "name": "hf-shared",
+                "state": "finished",
+            }],
+        )
+        self.assertEqual(errors, [])
+        self.assertEqual(masked, [])
+
+        class StaleAttempt:
+            def list_runs(self, limit=None):
+                return [
+                    {"run_id": "run-live", "status": "running"},
+                    {"run_id": "run-old", "status": "completed"},
+                ]
+
+            def list_attempts(self, run_id):
+                if run_id == "run-old":
+                    return [{"terminal_id": "t-live"}]
+                return []
+
+        live, live_errors = _scan_orphan_terminals(
+            StaleAttempt(),
+            {"run-live"},
+            list_terminals_fn=lambda: [{
+                "address": "t-live",
+                "name": "hf-worker",
+                "state": "live",
+                "argv": ["HFLOW_RUN_ID=run-live", "codex"],
+            }],
+        )
+        self.assertEqual(live_errors, [])
+        self.assertEqual(live, [])
+
+        space = self.root / "ledger dir"
+        foreign = Ledger(space / "ledger.db", space / "runs")
+        spec = ExecutionSpec("task", "project", "/repo", "title", "desc")
+        foreign.create_run(spec, run_id="run-foreign", base_sha="a", resolved_mode="solo")
+        foreign.update_run_status("run-foreign", "running")
+        db_path = str(space / "ledger.db")
+        kept, path_errors = _scan_finished_terminals(
+            None,
+            set(),
+            list_all_terminals_fn=lambda: [
+                _term("t-space", argv=[f"HFLOW_LEDGER_DB={db_path}", "HFLOW_RUN_ID=run-foreign"]),
+            ],
+            known_db_paths=set(),
+        )
+        self.assertEqual(path_errors, [])
+        self.assertEqual(kept, [])
+
+        default_home = self.root / "default-home"
+        override = self.root / "override-home"
+        _write(
+            default_home / "repo-aaaaaaaa" / "batch-open" / "state.json",
+            json.dumps({"closed": False, "workers": [{"tid": "t-batch"}]}).encode(),
+        )
+        with patch("hflow.prune.hflow_home", return_value=override), \
+                patch("hflow.prune._default_hflow_home", return_value=default_home):
+            planned = plan_prune(
+                _isolated_policy(self.root / "batch-runs"),
+                list_all_terminals_fn=lambda: [_term("t-batch"), _term("t-free")],
+            )
+        selected = [item.path for item in planned.items if item.kind == "finished_terminal"]
+        self.assertEqual(selected, ["t-free"])
+        self.assertTrue(planned.ok, planned.errors)
+
+        session_a = self.root / "xdg" / "herdr-core" / "default"
+        session_b = self.root / "xdg" / "herdr-core" / "other"
+        session_a.mkdir(parents=True)
+        session_b.mkdir()
+        (session_a / "terminals.json").write_text(
+            json.dumps({"terminals": {"1": {"address": "t-a", "name": "hf-a", "state": "finished"}}}),
+            encoding="utf-8",
+        )
+        (session_b / "terminals.json").write_text(
+            json.dumps({"terminals": {"1": {"address": "t-b", "name": "hf-b", "state": "finished"}}}),
+            encoding="utf-8",
+        )
+        (session_b / "other.sock").write_bytes(b"")
+        with patch.dict(os.environ, {
+            "XDG_STATE_HOME": str(self.root / "xdg"),
+            "HC_SESSION": "default",
+            "HC_SOCKET": str(session_b / "other.sock"),
+        }):
+            listed = read_terminal_inventory()
+        self.assertEqual([row["address"] for row in listed], ["t-b"])
+        self.assertFalse((session_a / "start.lock").exists())
+        self.assertFalse((session_b / "start.lock").exists())
+
+        for payload in ({"version": 1}, {"terminals": {"t": "nope"}}, {"terminals": [1]}, [1]):
+            with self.assertRaises(ValueError):
+                _normalize_terminal_inventory(payload)
+        self.assertEqual(_normalize_terminal_inventory({"terminals": {}}), [])
+        self.assertEqual(_normalize_terminal_inventory([]), [])
 
 
 if __name__ == "__main__":

@@ -1968,10 +1968,12 @@ def _probe_shell_hygiene(
 ) -> CheckResult:
     """Count shell processes and finished Herdr terminals without modifying either.
 
-    Finished terminals come from Herdr's on-disk inventory. The probe does not
-    execute ``hc ls`` and does not start Herdr core or take its start lock.
+    Finished terminals come from Herdr's on-disk inventory for the session
+    ``hc rm`` would use (``HC_SOCKET`` when set, otherwise ``HC_SESSION``).
+    The probe does not execute ``hc ls`` and does not start Herdr core.
+    A readable inventory is counted even when ``hc`` is not on ``PATH``.
     ``inventory_fn`` overrides that read in tests. A missing inventory counts
-    as zero terminals; an unreadable one omits the terminal counts.
+    as zero terminals; an unreadable or invalid one omits the terminal counts.
     """
     started = time.monotonic()
     counts: dict[str, int] = {}
@@ -2022,23 +2024,24 @@ def _probe_shell_hygiene(
         if has_process_rows or not process_table.strip():
             counts.update(total_zsh=total_zsh, orphan_zsh=orphan_zsh, gitstatusd=gitstatusd)
 
-    if hc_path:
-        try:
-            if inventory_fn is not None:
-                terminals = inventory_fn()
-            else:
-                from .prune import read_terminal_inventory
-                terminals = read_terminal_inventory()
-        except (OSError, ValueError, TypeError, RecursionError, json.JSONDecodeError):
-            terminals = None
-        if isinstance(terminals, dict):
-            terminals = terminals.get("terminals")
-        if isinstance(terminals, list):
-            finished = [row for row in terminals if isinstance(row, dict) and row.get("state") == "finished"]
-            counts.update(
-                finished_hc=len(finished),
-                finished_hf=sum(str(row.get("name")).startswith("hf-") for row in finished),
-            )
+    # ``hc_path`` is only the discovered binary. Inventory stays available when it is missing.
+    _ = hc_path
+    try:
+        if inventory_fn is not None:
+            terminals = inventory_fn()
+        else:
+            from .prune import read_terminal_inventory
+            terminals = read_terminal_inventory()
+    except (OSError, ValueError, TypeError, RecursionError, json.JSONDecodeError):
+        terminals = None
+    if isinstance(terminals, dict):
+        terminals = terminals.get("terminals")
+    if isinstance(terminals, list):
+        finished = [row for row in terminals if isinstance(row, dict) and row.get("state") == "finished"]
+        counts.update(
+            finished_hc=len(finished),
+            finished_hf=sum(str(row.get("name")).startswith("hf-") for row in finished),
+        )
 
     warnings = [
         f"{label} ({counts[key]})"
