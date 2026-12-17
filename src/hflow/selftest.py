@@ -1964,8 +1964,15 @@ def _probe_shell_hygiene(
     *,
     run_cmd: Callable[..., subprocess.CompletedProcess[Any]],
     is_posix: bool | None = None,
+    inventory_fn: Callable[[], Any] | None = None,
 ) -> CheckResult:
-    """Count shell processes and finished Herdr terminals without modifying either."""
+    """Count shell processes and finished Herdr terminals without modifying either.
+
+    Finished terminals come from Herdr's on-disk inventory. The probe does not
+    execute ``hc ls`` and does not start Herdr core or take its start lock.
+    ``inventory_fn`` overrides that read in tests. A missing inventory counts
+    as zero terminals; an unreadable one omits the terminal counts.
+    """
     started = time.monotonic()
     counts: dict[str, int] = {}
 
@@ -2015,11 +2022,14 @@ def _probe_shell_hygiene(
         if has_process_rows or not process_table.strip():
             counts.update(total_zsh=total_zsh, orphan_zsh=orphan_zsh, gitstatusd=gitstatusd)
 
-    terminal_output = capture([hc_path, "ls", "--all", "--json"]) if hc_path else None
-    if terminal_output is not None:
+    if hc_path:
         try:
-            terminals = json.loads(terminal_output)
-        except (ValueError, RecursionError):
+            if inventory_fn is not None:
+                terminals = inventory_fn()
+            else:
+                from .prune import read_terminal_inventory
+                terminals = read_terminal_inventory()
+        except (OSError, ValueError, TypeError, RecursionError, json.JSONDecodeError):
             terminals = None
         if isinstance(terminals, dict):
             terminals = terminals.get("terminals")

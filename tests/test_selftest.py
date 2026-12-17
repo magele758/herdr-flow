@@ -210,11 +210,16 @@ class ShellHygieneTests(unittest.TestCase):
         def fake_run(command, **_kwargs):
             if command == ["ps", "-eo", "pid=,ppid=,comm="]:
                 return _proc(ps_output)
-            if command == ["hc", "ls", "--all", "--json"]:
-                return _proc(json.dumps(terminals))
             raise AssertionError(f"Unexpected command: {command}")
 
-        return selftest._probe_shell_hygiene("hc", run_cmd=fake_run, is_posix=True)
+        def inventory():
+            if isinstance(terminals, str):
+                return json.loads(terminals)
+            return terminals
+
+        return selftest._probe_shell_hygiene(
+            "hc", run_cmd=fake_run, is_posix=True, inventory_fn=inventory,
+        )
 
     def test_pass_counts_login_shells_daemons_and_only_finished_terminals(self) -> None:
         ps_output = (
@@ -293,29 +298,34 @@ class ShellHygieneTests(unittest.TestCase):
                 self.assertIn(check.remediation, report)
 
     def test_both_commands_are_read_only_and_time_bounded(self) -> None:
-        run = mock.Mock(side_effect=[_proc("1 0 init"), _proc("[]")])
-        check = selftest._probe_shell_hygiene("hc", run_cmd=run, is_posix=True)
+        run = mock.Mock(return_value=_proc("1 0 init"))
+        check = selftest._probe_shell_hygiene(
+            "hc", run_cmd=run, is_posix=True, inventory_fn=lambda: [],
+        )
         self.assertEqual(check.status, "PASS")
+        self.assertEqual(check.detail, "total_zsh=0 orphan_zsh=0 gitstatusd=0 finished_hc=0 finished_hf=0")
         options = dict(
             stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
             text=True, timeout=5, check=False,
         )
         self.assertCountEqual(run.call_args_list, [
             mock.call(["ps", "-eo", "pid=,ppid=,comm="], **options),
-            mock.call(["hc", "ls", "--all", "--json"], **options),
         ])
+        self.assertNotIn("hc", [call.args[0][0] for call in run.call_args_list])
 
     def test_non_posix_skips_ps_and_can_still_count_finished_terminals(self) -> None:
-        run = mock.Mock(return_value=_proc('{"terminals":[{"name":"hf-demo","state":"finished"}]}'))
+        run = mock.Mock()
         check = selftest._probe_shell_hygiene(None, run_cmd=run, is_posix=False)
         self.assertEqual(check.status, "SKIP")
         run.assert_not_called()
 
-        check = selftest._probe_shell_hygiene("hc", run_cmd=run, is_posix=False)
+        check = selftest._probe_shell_hygiene(
+            "hc", run_cmd=run, is_posix=False,
+            inventory_fn=lambda: {"terminals": [{"name": "hf-demo", "state": "finished"}]},
+        )
         self.assertEqual(check.status, "PASS")
         self.assertEqual(check.detail, "finished_hc=1 finished_hf=1")
-        self.assertEqual(run.call_count, 1)
-        self.assertEqual(run.call_args.args[0], ["hc", "ls", "--all", "--json"])
+        run.assert_not_called()
 
     def test_unavailable_process_and_terminal_probes_skip(self) -> None:
         failures = (
@@ -325,8 +335,14 @@ class ShellHygieneTests(unittest.TestCase):
         )
         for failure in failures:
             with self.subTest(failure=failure):
-                run = mock.Mock(side_effect=[failure, failure])
-                check = selftest._probe_shell_hygiene("hc", run_cmd=run, is_posix=True)
+                run = mock.Mock(side_effect=[failure])
+
+                def explode():
+                    raise OSError("inventory unreadable")
+
+                check = selftest._probe_shell_hygiene(
+                    "hc", run_cmd=run, is_posix=True, inventory_fn=explode,
+                )
                 self.assertEqual(check.id, "l2.core.shell_hygiene")
                 self.assertEqual(check.status, "SKIP")
                 self.assertNotIn("total_zsh=", check.detail)
@@ -334,13 +350,21 @@ class ShellHygieneTests(unittest.TestCase):
 
     def test_one_failed_probe_preserves_available_counts(self) -> None:
         cases = (
-            (_proc("unexpected output"), _proc("[]"), "finished_hc=0 finished_hf=0"),
-            (_proc("10 1 /bin/zsh"), _proc("not JSON"), "total_zsh=1 orphan_zsh=1 gitstatusd=0"),
+            (_proc("unexpected output"), [], "finished_hc=0 finished_hf=0"),
+            (_proc("10 1 /bin/zsh"), None, "total_zsh=1 orphan_zsh=1 gitstatusd=0"),
         )
-        for ps_result, hc_result, expected_detail in cases:
+        for ps_result, inventory, expected_detail in cases:
             with self.subTest(expected_detail=expected_detail):
-                run = mock.Mock(side_effect=[ps_result, hc_result])
-                check = selftest._probe_shell_hygiene("hc", run_cmd=run, is_posix=True)
+                run = mock.Mock(return_value=ps_result)
+
+                def inventory_fn(payload=inventory):
+                    if payload is None:
+                        raise ValueError("not JSON")
+                    return payload
+
+                check = selftest._probe_shell_hygiene(
+                    "hc", run_cmd=run, is_posix=True, inventory_fn=inventory_fn,
+                )
                 self.assertEqual(check.status, "PASS")
                 self.assertEqual(check.detail, expected_detail)
 
@@ -360,7 +384,9 @@ class ShellHygieneTests(unittest.TestCase):
 
         with _isolated_cli_home() as home, mock.patch.dict(
             os.environ, {"HFLOW_HOME": str(home / "hflow")},
-        ), mock.patch.object(selftest, "model_stack", None):
+        ), mock.patch.object(selftest, "model_stack", None), mock.patch(
+            "hflow.prune.read_terminal_inventory", return_value=terminals,
+        ):
             report = selftest.run_selftest(
                 "l2", record_incidents=False, run_cmd=fake_run,
                 which=lambda name: name if name in ("git", "hc") else None,
