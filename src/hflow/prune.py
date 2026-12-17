@@ -7,6 +7,11 @@ links are never followed and never treated as something to remove.
 Apply mode also reaps deliveries stuck in ``judging`` past the stale
 threshold by marking them ``failed``. It does not delete delivery rows or
 verdicts. Dry-run only reports those rows.
+
+Apply mode also removes finished Herdr terminals with ``hc rm``. It never
+uses ``hc kill`` or pane close. By default only finished ``hf-*`` terminals
+whose run is not active are removed. ``include_all_finished_terminals`` also
+removes other finished terminals. The caller's ``HC_TERMINAL_ID`` is kept.
 """
 
 from __future__ import annotations
@@ -70,6 +75,8 @@ class PrunePolicy:
     dry_run: bool = True
     runs_dir: Path | None = None
     tmp_dirs: list[Path] | None = None
+    include_finished_terminals: bool = True
+    include_all_finished_terminals: bool = False
 
     def to_dict(self) -> dict[str, Any]:
         data = asdict(self)
@@ -581,6 +588,219 @@ def _scan_orphan_terminals(
             run_id=owner_run_id,
         ))
     return items, []
+
+
+def _default_list_all_terminals() -> list[dict[str, Any]]:
+    """Return every Herdr terminal from ``hc ls --all --json``, or ``[]`` on failure."""
+    try:
+        from . import v1_driver
+        hc = v1_driver.hc_bin()
+    except Exception:
+        hc = "hc"
+    try:
+        proc = subprocess.run(
+            [hc, "ls", "--all", "--json"],
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            text=True,
+            errors="replace",
+            timeout=5,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return []
+    if proc.returncode != 0 or not (proc.stdout or "").strip():
+        return []
+    try:
+        payload = json.loads(proc.stdout)
+    except ValueError:
+        return []
+    terminals = payload.get("terminals") if isinstance(payload, dict) else payload
+    return [item for item in terminals if isinstance(item, dict)] if isinstance(terminals, list) else []
+
+
+_HC_RM_ABSENT_RE = re.compile(
+    r"not\s+found|no\s+such|unknown\s+terminal|does\s+not\s+exist|already\s+(?:removed|absent|gone)",
+    re.IGNORECASE,
+)
+
+
+def _default_rm_terminal(tid: str) -> bool:
+    """Remove one terminal with ``hc rm``.
+
+    True when the command exits 0 or the terminal is already absent.
+    The caller's ``HC_TERMINAL_ID`` is never removed.
+    """
+    tid = str(tid or "").strip()
+    if not tid:
+        return False
+    caller_tid = os.environ.get("HC_TERMINAL_ID", "").strip()
+    if caller_tid and tid == caller_tid:
+        return False
+    try:
+        from . import v1_driver
+        hc = v1_driver.hc_bin()
+    except Exception:
+        hc = "hc"
+    try:
+        proc = subprocess.run(
+            [hc, "rm", tid],
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            text=True,
+            errors="replace",
+            timeout=5,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return False
+    if proc.returncode == 0:
+        return True
+    combined = f"{proc.stderr or ''}\n{proc.stdout or ''}"
+    return bool(_HC_RM_ABSENT_RE.search(combined))
+
+
+def _terminal_idents(term: dict[str, Any]) -> list[str]:
+    found: list[str] = []
+    for key in ("address", "id", "tid"):
+        value = str(term.get(key) or "").strip()
+        if value and value not in found:
+            found.append(value)
+    return found
+
+
+def _terminal_command_text(term: dict[str, Any]) -> str:
+    chunks: list[str] = []
+    for key in ("command", "argv"):
+        raw = term.get(key)
+        if isinstance(raw, (list, tuple)):
+            chunks.extend(str(part) for part in raw)
+        elif raw is not None:
+            chunks.append(str(raw))
+    return "\n".join(chunks)
+
+
+def _finished_age_secs(raw: Any, now: float) -> float:
+    """Age from numeric ``finished_ms`` epoch milliseconds, else ``0.0``."""
+    if isinstance(raw, bool) or raw is None:
+        return 0.0
+    try:
+        if isinstance(raw, str):
+            text = raw.strip()
+            if not text:
+                return 0.0
+            millis = float(text)
+        elif isinstance(raw, (int, float)):
+            millis = float(raw)
+        else:
+            return 0.0
+    except (TypeError, ValueError):
+        return 0.0
+    if millis != millis or millis in (float("inf"), float("-inf")):
+        return 0.0
+    return max(0.0, float(now) - (millis / 1000.0))
+
+
+def _ledger_tid_to_run(ledger: Any) -> tuple[dict[str, str], list[str]]:
+    """Map local attempt terminal ids to run ids. A missing ledger is not an error."""
+    if ledger is None or not hasattr(ledger, "list_runs"):
+        return {}, []
+    try:
+        try:
+            runs = ledger.list_runs(limit=1_000_000)
+        except TypeError:
+            runs = ledger.list_runs()
+    except Exception as exc:
+        return {}, [f"ledger list_runs failed during finished terminal scan: {exc}"]
+    mapping: dict[str, str] = {}
+    if not hasattr(ledger, "list_attempts"):
+        return mapping, []
+    for run in runs or []:
+        if not isinstance(run, dict):
+            continue
+        run_id = str(run.get("run_id") or "").strip()
+        if not run_id:
+            continue
+        try:
+            attempts = ledger.list_attempts(run_id)
+        except Exception:
+            continue
+        for attempt in attempts or []:
+            if not isinstance(attempt, dict):
+                continue
+            host = str(attempt.get("host") or "local").strip() or "local"
+            tid = str(attempt.get("terminal_id") or "").strip()
+            if tid and host == "local":
+                mapping[tid] = run_id
+    return mapping, []
+
+
+def _scan_finished_terminals(
+    ledger: Any,
+    active_set: set[str],
+    *,
+    include_all: bool = False,
+    list_all_terminals_fn: Callable[[], list[dict[str, Any]]] | None = None,
+    now: float | None = None,
+) -> tuple[list[PruneItem], list[str]]:
+    """Plan ``hc rm`` for finished Herdr terminals.
+
+    Only ``state == finished`` is eligible. Live terminals and the
+    ``HC_TERMINAL_ID`` caller are skipped. Identifiers in ``address``, ``id``,
+    and ``tid`` are de-duplicated. Default scope is finished ``hf-*`` terminals
+    that are not owned by ``active_set`` (command/argv ``HFLOW_RUN_ID`` or a
+    local ledger attempt). Finished ``hf-*`` terminals whose run is inactive or
+    gone from the ledger are eligible. ``include_all`` also selects other
+    finished terminals, still protecting any terminal whose run is active.
+    """
+    tid_to_run, errors = _ledger_tid_to_run(ledger)
+    if errors:
+        return [], errors
+
+    moment = time.time() if now is None else float(now)
+    caller_tid = os.environ.get("HC_TERMINAL_ID", "").strip()
+    fetcher = list_all_terminals_fn or _default_list_all_terminals
+    try:
+        terminals = fetcher()
+    except Exception as exc:
+        errors.append(f"list terminals failed: {exc}")
+        return [], errors
+
+    items: list[PruneItem] = []
+    seen_tids: set[str] = set()
+    for term in terminals or []:
+        if not isinstance(term, dict):
+            continue
+        if str(term.get("state") or "").strip().lower() != "finished":
+            continue
+        idents = _terminal_idents(term)
+        if not idents or any(ident == caller_tid for ident in idents):
+            if idents and caller_tid:
+                seen_tids.update(idents)
+            continue
+        if any(ident in seen_tids for ident in idents):
+            continue
+        seen_tids.update(idents)
+        name = str(term.get("name") or "").strip()
+        is_hf = name.startswith("hf-")
+        if not is_hf and not include_all:
+            continue
+        match = _HFLOW_RUN_ID_RE.search(_terminal_command_text(term))
+        cmd_run_id = match.group(1).strip() if match else ""
+        ledger_run_id = ""
+        for ident in idents:
+            ledger_run_id = tid_to_run.get(ident, "")
+            if ledger_run_id:
+                break
+        if (cmd_run_id and cmd_run_id in active_set) or (ledger_run_id and ledger_run_id in active_set):
+            continue
+        items.append(PruneItem(
+            kind="finished_terminal",
+            path=idents[0],
+            size_bytes=0,
+            age_secs=_finished_age_secs(term.get("finished_ms"), moment),
+            reason="finished_hf_terminal" if is_hf else "finished_terminal",
+            run_id=cmd_run_id or ledger_run_id,
+        ))
+    return items, errors
 
 
 def _has_live_pid_lock(scratch: Path) -> bool:
@@ -1473,6 +1693,8 @@ def _collect(
     apply: bool,
     list_terminals_fn: Callable[[], list[dict[str, Any]]] | None = None,
     close_terminal_fn: Callable[[str], bool] | None = None,
+    list_all_terminals_fn: Callable[[], list[dict[str, Any]]] | None = None,
+    rm_terminal_fn: Callable[[str], bool] | None = None,
 ) -> PruneReport:
     runs_dirs, db_paths = _resolve_layout(policy)
     errors: list[str] = []
@@ -1595,6 +1817,21 @@ def _collect(
         errors.extend(term_errors)
         items.extend(term_items)
 
+    if policy.include_finished_terminals or policy.include_all_finished_terminals:
+        # Tests that inject only the live lister must not fall through to host `hc`.
+        all_lister = list_all_terminals_fn
+        if all_lister is None and list_terminals_fn is not None:
+            all_lister = list_terminals_fn
+        fin_items, fin_errors = _scan_finished_terminals(
+            opened,
+            active_set,
+            include_all=bool(policy.include_all_finished_terminals),
+            list_all_terminals_fn=all_lister,
+            now=now,
+        )
+        errors.extend(fin_errors)
+        items.extend(fin_items)
+
     deleted = 0
     if apply:
         deleted, reclaimed, apply_errors = _apply_run_items(items)
@@ -1615,6 +1852,19 @@ def _collect(
                 errors.append(f"close orphan terminal failed: {item.path}")
             else:
                 deleted += 1
+        finished_items = [item for item in items if item.kind == "finished_terminal"]
+        if finished_items:
+            remover = rm_terminal_fn or _default_rm_terminal
+            for item in finished_items:
+                try:
+                    removed = remover(item.path)
+                except Exception as exc:
+                    errors.append(f"remove finished terminal failed: {item.path}: {exc}")
+                    continue
+                if removed is False:
+                    errors.append(f"remove finished terminal failed: {item.path}")
+                else:
+                    deleted += 1
     else:
         reclaimed = sum(max(0, item.size_bytes) for item in items)
 
@@ -1644,13 +1894,23 @@ def plan_prune(
     *,
     ledger: Any = None,
     list_terminals_fn: Callable[[], list[dict[str, Any]]] | None = None,
+    list_all_terminals_fn: Callable[[], list[dict[str, Any]]] | None = None,
+    rm_terminal_fn: Callable[[str], bool] | None = None,
 ) -> PruneReport:
-    """Plan scratch, media, temp, and orphan-terminal cleanup without deleting anything.
+    """Plan scratch, media, temp, orphan-terminal, and finished-terminal cleanup.
 
-    Stale ``judging`` deliveries are listed on the report and left unchanged.
+    Nothing is deleted. Stale ``judging`` deliveries are listed and left unchanged.
+    ``rm_terminal_fn`` is accepted for parity with ``run_prune`` and is not called.
     """
     chosen = policy if isinstance(policy, PrunePolicy) else PrunePolicy()
-    report = _collect(chosen, ledger=ledger, apply=False, list_terminals_fn=list_terminals_fn)
+    report = _collect(
+        chosen,
+        ledger=ledger,
+        apply=False,
+        list_terminals_fn=list_terminals_fn,
+        list_all_terminals_fn=list_all_terminals_fn,
+        rm_terminal_fn=rm_terminal_fn,
+    )
     report.dry_run = True
     report.deleted_count = 0
     report.reclaimed_bytes = sum(max(0, item.size_bytes) for item in report.items)
@@ -1666,13 +1926,16 @@ def run_prune(
     apply: bool = False,
     list_terminals_fn: Callable[[], list[dict[str, Any]]] | None = None,
     close_terminal_fn: Callable[[str], bool] | None = None,
+    list_all_terminals_fn: Callable[[], list[dict[str, Any]]] | None = None,
+    rm_terminal_fn: Callable[[str], bool] | None = None,
 ) -> PruneReport:
-    """Execute ``plan_prune``. Only ``apply=True`` deletes files, closes orphan terminals, or reaps.
+    """Execute ``plan_prune``. Only ``apply=True`` deletes files, closes orphan terminals, removes finished terminals, or reaps.
 
-    Reaping marks stale ``judging`` deliveries ``failed``. It does not delete
-    delivery rows or verdicts. ``PrunePolicy.dry_run`` is retained for callers,
-    but a false value does not delete or reap on its own. The default
-    ``apply=False`` is always a dry run.
+    Finished terminals are removed with ``hc rm`` (or ``rm_terminal_fn``), never
+    ``hc kill`` or pane close. Reaping marks stale ``judging`` deliveries
+    ``failed``. It does not delete delivery rows or verdicts.
+    ``PrunePolicy.dry_run`` is retained for callers, but a false value does not
+    delete or reap on its own. The default ``apply=False`` is always a dry run.
     """
     chosen = policy if isinstance(policy, PrunePolicy) else PrunePolicy()
     deleting = bool(apply)
@@ -1682,6 +1945,8 @@ def run_prune(
         apply=deleting,
         list_terminals_fn=list_terminals_fn,
         close_terminal_fn=close_terminal_fn,
+        list_all_terminals_fn=list_all_terminals_fn,
+        rm_terminal_fn=rm_terminal_fn,
     )
     if report.summary == "prune blocked":
         report.dry_run = True
@@ -1705,6 +1970,10 @@ def format_prune_report(report: PruneReport) -> str:
     for item in report.items:
         if item.kind == "orphan_terminal":
             lines.append(f"  {item.kind:<16} {item.path}  (run={item.run_id})")
+        elif item.kind == "finished_terminal":
+            detail = f"  {item.reason}" if item.reason else ""
+            run = f"  (run={item.run_id})" if item.run_id else ""
+            lines.append(f"  {item.kind:<18} {item.path}{detail}{run}")
         else:
             lines.append(f"  {item.kind:<16} {item.size_bytes / (1024 * 1024):8.2f} MB  {item.path}")
     if report.stale_deliveries:

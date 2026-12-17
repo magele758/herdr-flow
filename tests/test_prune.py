@@ -3,10 +3,12 @@
 from __future__ import annotations
 
 from datetime import datetime, timedelta, timezone
+import inspect
 import json
 import os
 from pathlib import Path
 import sqlite3
+import subprocess
 import tempfile
 import time
 import unittest
@@ -16,7 +18,11 @@ from hflow.contracts import AuditVerdict, DeliveryResult, ExecutionSpec
 from hflow.ledger import Ledger
 from hflow.prune import (
     PrunePolicy,
+    _collect,
+    _default_list_all_terminals,
+    _default_rm_terminal,
     _default_tmp_dirs,
+    _scan_finished_terminals,
     cleanup_orphaned_tmp,
     cleanup_run_ui_scratch,
     format_prune_report,
@@ -77,6 +83,26 @@ def _set_delivery_updated_at(ledger: Ledger, delivery_id: str, updated_at: str) 
         connection.close()
 
 
+def _term(tid: str, *, name: str = "hf-worker", state: str = "finished", **extra) -> dict:
+    record = {"address": tid, "name": name, "state": state}
+    record.update(extra)
+    return record
+
+
+def _isolated_policy(root: Path, **overrides) -> PrunePolicy:
+    policy = PrunePolicy(
+        runs_dir=root / "runs",
+        tmp_dirs=[root / "no-tmp"],
+        include_tmp=False,
+        include_media=False,
+        include_scratch=False,
+        include_terminals=False,
+    )
+    for key, value in overrides.items():
+        setattr(policy, key, value)
+    return policy
+
+
 def _delivery_snapshot(ledger: Ledger) -> list[tuple[str, str, str, str]]:
     connection = sqlite3.connect(ledger.db_path)
     try:
@@ -94,6 +120,19 @@ class PruneEngineTests(unittest.TestCase):
         directory = tempfile.TemporaryDirectory()
         self.addCleanup(directory.cleanup)
         self.root = Path(directory.name)
+        # Finished-terminal discovery shells out to `hc`. Keep this suite off the host binary.
+        self._hc_list_patch = patch("hflow.prune._default_list_all_terminals", return_value=[])
+        self._hc_rm_patch = patch("hflow.prune._default_rm_terminal", return_value=False)
+        self._hc_list_patch.start()
+        self._hc_rm_patch.start()
+        self.addCleanup(self._stop_hc_patches)
+
+    def _stop_hc_patches(self) -> None:
+        for item in (self._hc_list_patch, self._hc_rm_patch):
+            try:
+                item.stop()
+            except RuntimeError:
+                pass
 
     def test_policy_and_report_contracts_round_trip(self) -> None:
         policy = PrunePolicy(runs_dir=self.root / "runs", tmp_dirs=[self.root / "tmp"])
@@ -1170,6 +1209,436 @@ class PruneEngineTests(unittest.TestCase):
         self.assertEqual(ledger.get_delivery("dlv-disk")["verdict"], {"verdict_id": "vrd-disk"})
         self.assertEqual(ledger.get_delivery("dlv-disk-fresh")["status"], "judging")
         self.assertEqual(len(_delivery_snapshot(ledger)), 2)
+
+    def test_finished_terminal_policy_and_hc_helpers(self) -> None:
+        policy = PrunePolicy()
+        self.assertTrue(policy.include_finished_terminals)
+        self.assertFalse(policy.include_all_finished_terminals)
+        data = policy.to_dict()
+        self.assertTrue(data["include_finished_terminals"])
+        self.assertFalse(data["include_all_finished_terminals"])
+        for fn in (plan_prune, run_prune, _collect):
+            params = inspect.signature(fn).parameters
+            self.assertIn("list_all_terminals_fn", params)
+            self.assertIn("rm_terminal_fn", params)
+            self.assertIsNone(params["list_all_terminals_fn"].default)
+            self.assertIsNone(params["rm_terminal_fn"].default)
+
+        self._stop_hc_patches()
+        try:
+            with patch.dict(os.environ, {"HC_TERMINAL_ID": "t-self"}):
+                calls: list[tuple[list, dict]] = []
+
+                def fake_run(args, **kwargs):
+                    calls.append((list(args), kwargs))
+                    if args[1] == "ls":
+                        return subprocess.CompletedProcess(
+                            args, 0,
+                            stdout='[{"id": "t-1", "state": "finished"}, "skip", 3]',
+                            stderr="",
+                        )
+                    return subprocess.CompletedProcess(args, 0, stdout="", stderr="")
+
+                with patch("hflow.prune.subprocess.run", side_effect=fake_run):
+                    listed = _default_list_all_terminals()
+                    self.assertEqual(listed, [{"id": "t-1", "state": "finished"}])
+                    self.assertTrue(_default_rm_terminal("t-1"))
+                self.assertEqual(calls[0][0][1:], ["ls", "--all", "--json"])
+                self.assertEqual(calls[1][0][1:], ["rm", "t-1"])
+                for _args, kwargs in calls:
+                    self.assertEqual(kwargs["timeout"], 5)
+                    self.assertIs(kwargs["stdin"], subprocess.DEVNULL)
+
+                with patch("hflow.prune.subprocess.run", return_value=subprocess.CompletedProcess(
+                    [], 0, stdout="{", stderr="",
+                )):
+                    self.assertEqual(_default_list_all_terminals(), [])
+                with patch("hflow.prune.subprocess.run", return_value=subprocess.CompletedProcess(
+                    [], 1, stdout='{"terminals": [{"id": "t-2"}]}', stderr="boom",
+                )):
+                    self.assertEqual(_default_list_all_terminals(), [])
+                with patch("hflow.prune.subprocess.run", return_value=subprocess.CompletedProcess(
+                    [], 0, stdout="{}", stderr="",
+                )):
+                    self.assertEqual(_default_list_all_terminals(), [])
+                with patch("hflow.prune.subprocess.run", side_effect=OSError("missing")):
+                    self.assertEqual(_default_list_all_terminals(), [])
+                    self.assertFalse(_default_rm_terminal("t-1"))
+                with patch("hflow.prune.subprocess.run", side_effect=subprocess.TimeoutExpired("hc", 5)):
+                    self.assertEqual(_default_list_all_terminals(), [])
+                    self.assertFalse(_default_rm_terminal("t-1"))
+                with patch("hflow.prune.subprocess.run", return_value=subprocess.CompletedProcess(
+                    [], 2, stdout="", stderr="Error: terminal not found",
+                )):
+                    self.assertTrue(_default_rm_terminal("t-missing"))
+                with patch("hflow.prune.subprocess.run", return_value=subprocess.CompletedProcess(
+                    [], 2, stdout="no such terminal", stderr="",
+                )):
+                    self.assertTrue(_default_rm_terminal("t-gone"))
+                with patch("hflow.prune.subprocess.run", return_value=subprocess.CompletedProcess(
+                    [], 2, stdout="", stderr="permission denied",
+                )):
+                    self.assertFalse(_default_rm_terminal("t-denied"))
+                with patch("hflow.prune.subprocess.run") as run:
+                    self.assertFalse(_default_rm_terminal(""))
+                    self.assertFalse(_default_rm_terminal("t-self"))
+                    run.assert_not_called()
+        finally:
+            self._hc_list_patch.start()
+            self._hc_rm_patch.start()
+
+    def test_scan_finished_terminals_selects_only_safe_targets(self) -> None:
+        now = 1_800_000_000.0
+
+        class LedgerView:
+            def list_runs(self, limit=None):
+                return [
+                    {"run_id": "run-live", "status": "running"},
+                    {"run_id": "run-old", "status": "completed"},
+                ]
+
+            def list_attempts(self, run_id):
+                if run_id == "run-live":
+                    return [
+                        {"host": "local", "terminal_id": "t-ledger-live"},
+                        {"terminal_id": "t-blank-host"},
+                        {"host": "remote", "terminal_id": "t-remote"},
+                        "skip-me",
+                    ]
+                if run_id == "run-old":
+                    return [{"host": "local", "terminal_id": "t-ledger-old"}]
+                raise RuntimeError(f"attempts failed: {run_id}")
+
+        class NoLimit:
+            def list_runs(self):
+                return []
+
+            def list_attempts(self, run_id):
+                return []
+
+        terminals = [
+            _term("t-age", finished_ms=int((now - 12.5) * 1000)),
+            _term("t-age", name="hf-age-dup"),
+            {"id": "t-str", "name": "hf-str", "state": "Finished", "finished_ms": str(int((now - 2) * 1000))},
+            _term("t-bad", finished_ms="nope"),
+            _term("t-future", finished_ms=(now + 30) * 1000),
+            _term("t-bool", finished_ms=True),
+            _term("t-zero", finished_ms=0),
+            _term("t-live", state="live"),
+            _term("t-exited", state="exited"),
+            _term("t-both", state="live"),
+            _term("t-both", name="hf-both"),
+            {"address": "t-dup", "id": "alias-dup", "name": "hf-dup", "state": "finished"},
+            {"id": "alias-dup", "name": "hf-dup-2", "state": "finished"},
+            _term("t-active", command="env HFLOW_RUN_ID=run-live codex"),
+            _term("t-argv", argv=["sh", "-c", "HFLOW_RUN_ID=run-live", "true"]),
+            _term("t-ledger-live"),
+            _term("t-blank-host"),
+            _term("t-ledger-old", command="HFLOW_RUN_ID=run-cmd echo"),
+            _term("t-remote"),
+            _term("t-caller", name="hf-caller"),
+            {"address": "t-caller", "id": "t-caller-alias", "name": "hf-alias", "state": "finished"},
+            _term("t-caller-alias", name="hf-alias-2"),
+            _term("t-shell", name="zsh", command="zsh"),
+            _term("t-notes", name="notes", command="HFLOW_RUN_ID=run-old vim"),
+            _term("t-active-shell", name="zsh", command="HFLOW_RUN_ID=run-live zsh"),
+            "not-a-dict",
+        ]
+        with patch.dict(os.environ, {"HC_TERMINAL_ID": "t-caller"}):
+            items, errors = _scan_finished_terminals(
+                LedgerView(),
+                {"run-live"},
+                list_all_terminals_fn=lambda: terminals,
+                now=now,
+            )
+        self.assertEqual(errors, [])
+        by_id = {item.path: item for item in items}
+        self.assertEqual(
+            sorted(by_id),
+            [
+                "t-age", "t-bad", "t-bool", "t-both", "t-dup", "t-future",
+                "t-ledger-old", "t-remote", "t-str", "t-zero",
+            ],
+        )
+        self.assertEqual(len(items), len(by_id))
+        self.assertAlmostEqual(by_id["t-age"].age_secs, 12.5, places=3)
+        self.assertAlmostEqual(by_id["t-str"].age_secs, 2.0, places=3)
+        self.assertEqual(by_id["t-bad"].age_secs, 0.0)
+        self.assertEqual(by_id["t-future"].age_secs, 0.0)
+        self.assertEqual(by_id["t-bool"].age_secs, 0.0)
+        self.assertAlmostEqual(by_id["t-zero"].age_secs, now, places=3)
+        self.assertEqual(by_id["t-ledger-old"].run_id, "run-cmd")
+        self.assertEqual(by_id["t-ledger-old"].reason, "finished_hf_terminal")
+        self.assertEqual(by_id["t-remote"].run_id, "")
+        self.assertEqual(by_id["t-age"].kind, "finished_terminal")
+        self.assertEqual(by_id["t-age"].size_bytes, 0)
+        self.assertNotIn("t-shell", by_id)
+        self.assertNotIn("t-notes", by_id)
+        self.assertNotIn("t-caller-alias", by_id)
+
+        with patch.dict(os.environ, {"HC_TERMINAL_ID": "t-caller"}):
+            all_items, all_errors = _scan_finished_terminals(
+                LedgerView(),
+                {"run-live"},
+                include_all=True,
+                list_all_terminals_fn=lambda: terminals,
+                now=now,
+            )
+        self.assertEqual(all_errors, [])
+        all_by_id = {item.path: item for item in all_items}
+        self.assertEqual(all_by_id["t-shell"].reason, "finished_terminal")
+        self.assertEqual(all_by_id["t-shell"].run_id, "")
+        self.assertEqual(all_by_id["t-notes"].reason, "finished_terminal")
+        self.assertEqual(all_by_id["t-notes"].run_id, "run-old")
+        self.assertNotIn("t-active-shell", all_by_id)
+        self.assertNotIn("t-active", all_by_id)
+        self.assertEqual(all_by_id["t-age"].reason, "finished_hf_terminal")
+
+        called: list[int] = []
+
+        class Boom:
+            def list_runs(self, limit=None):
+                raise RuntimeError("db down")
+
+        blocked, blocked_errors = _scan_finished_terminals(
+            Boom(),
+            set(),
+            list_all_terminals_fn=lambda: called.append(1) or terminals,
+        )
+        self.assertEqual(blocked, [])
+        self.assertEqual(called, [])
+        self.assertTrue(any("list_runs failed" in err for err in blocked_errors))
+
+        def explode():
+            raise RuntimeError("hc down")
+
+        failed, fail_errors = _scan_finished_terminals(None, set(), list_all_terminals_fn=explode)
+        self.assertEqual(failed, [])
+        self.assertTrue(any("list terminals failed" in err for err in fail_errors))
+
+        empty, empty_errors = _scan_finished_terminals(
+            NoLimit(), set(), list_all_terminals_fn=lambda: None, now=now,
+        )
+        self.assertEqual(empty, [])
+        self.assertEqual(empty_errors, [])
+
+    def test_prune_finished_terminals_plans_and_removes_with_hc_rm(self) -> None:
+        home = self.root / "fin-home"
+        runs = home / "runs"
+        ledger = Ledger(home / "ledger.db", runs)
+        spec = ExecutionSpec("task", "project", "/repo", "title", "desc")
+
+        ledger.create_run(spec, run_id="run-live", base_sha="a", resolved_mode="decompose")
+        ledger.update_run_status("run-live", "running")
+        ledger.register_attempt(
+            "run-live", "t1", "att-live", runner="codex", host="local",
+            work_dir="/repo", terminal_id="t-live-fin", status="running",
+        )
+        _write(runs / "run-live" / "coordinator.pid", json.dumps({"pid": os.getpid(), "run_id": "run-live"}).encode())
+
+        ledger.create_run(spec, run_id="run-paused", base_sha="a", resolved_mode="decompose")
+        ledger.update_run_status("run-paused", "paused")
+
+        ledger.create_run(spec, run_id="run-wait", base_sha="a", resolved_mode="decompose")
+        ledger.update_run_status("run-wait", "awaiting_closeout")
+
+        ledger.create_run(spec, run_id="run-done", base_sha="a", resolved_mode="decompose")
+        ledger.update_run_status("run-done", "completed")
+        ledger.register_attempt(
+            "run-done", "t1", "att-done", runner="codex", host="local",
+            work_dir="/repo", terminal_id="t-done-ledger", status="completed",
+        )
+
+        ledger.create_run(spec, run_id="run-crashed", base_sha="a", resolved_mode="decompose")
+        ledger.update_run_status("run-crashed", "running")
+        _write(
+            runs / "run-crashed" / "coordinator.pid",
+            json.dumps({"pid": 999999, "run_id": "run-crashed"}).encode(),
+        )
+
+        age_ms = int((time.time() - 30) * 1000)
+        terminals = [
+            _term("t-live-fin", command="HFLOW_RUN_ID=run-live codex"),
+            _term("t-paused", argv=["HFLOW_RUN_ID=run-paused"]),
+            _term("t-wait", command="HFLOW_RUN_ID=run-wait codex"),
+            _term("t-done", command="HFLOW_RUN_ID=run-done codex", finished_ms=age_ms),
+            _term("t-done-ledger"),
+            _term("t-crashed", command="HFLOW_RUN_ID=run-crashed codex"),
+            _term("t-missing", command="HFLOW_RUN_ID=run-missing codex"),
+            _term("t-anon"),
+            _term("t-dup"),
+            {"id": "t-dup", "name": "hf-dup", "state": "finished"},
+            _term("t-shell", name="zsh", command="zsh"),
+            _term("t-live-state", state="live", command="HFLOW_RUN_ID=run-done codex"),
+            _term("t-caller", command="HFLOW_RUN_ID=run-done codex"),
+        ]
+        removed: list[str] = []
+        closed: list[str] = []
+
+        def rm(tid: str) -> bool:
+            removed.append(tid)
+            return True
+
+        def close(tid: str) -> bool:
+            closed.append(tid)
+            return True
+
+        def refuse_rm(tid: str) -> bool:
+            raise AssertionError(tid)
+
+        policy = _isolated_policy(home)
+        with patch.dict(os.environ, {"HC_TERMINAL_ID": "t-caller", "HFLOW_LEDGER_DB": str(home / "ledger.db")}), \
+                patch("hflow.prune.hflow_home", return_value=home), \
+                patch("hflow.prune._default_list_all_terminals", side_effect=AssertionError("host hc")):
+            planned = plan_prune(
+                policy,
+                ledger=ledger,
+                list_terminals_fn=lambda: terminals,
+                rm_terminal_fn=refuse_rm,
+            )
+        self.assertTrue(planned.ok, planned.errors)
+        self.assertEqual(planned.summary, "prune plan")
+        self.assertTrue(planned.dry_run)
+        self.assertEqual(planned.deleted_count, 0)
+        self.assertEqual(removed, [])
+        selected = [item for item in planned.items if item.kind == "finished_terminal"]
+        self.assertEqual(
+            [item.path for item in selected],
+            ["t-done", "t-done-ledger", "t-crashed", "t-missing", "t-anon", "t-dup"],
+        )
+        done = next(item for item in selected if item.path == "t-done")
+        self.assertEqual(done.reason, "finished_hf_terminal")
+        self.assertEqual(done.run_id, "run-done")
+        self.assertGreaterEqual(done.age_secs, 29)
+        self.assertLess(done.age_secs, 35)
+        self.assertEqual(done.size_bytes, 0)
+        ledger_item = next(item for item in selected if item.path == "t-done-ledger")
+        self.assertEqual(ledger_item.run_id, "run-done")
+        anon = next(item for item in selected if item.path == "t-anon")
+        self.assertEqual(anon.run_id, "")
+        self.assertIn("run-live", planned.skipped_active_runs)
+        self.assertIn("run-paused", planned.skipped_active_runs)
+        self.assertIn("run-wait", planned.skipped_active_runs)
+        self.assertNotIn("run-crashed", planned.skipped_active_runs)
+        self.assertNotIn("run-done", planned.skipped_active_runs)
+        text = format_prune_report(planned)
+        self.assertIn("  finished_terminal  t-done  finished_hf_terminal  (run=run-done)", text)
+        self.assertIn("  finished_terminal  t-anon  finished_hf_terminal", text)
+        self.assertNotIn("t-anon  finished_hf_terminal  (run=", text)
+
+        with patch.dict(os.environ, {"HC_TERMINAL_ID": "t-caller"}), \
+                patch("hflow.prune.hflow_home", return_value=home):
+            preview = run_prune(
+                policy, ledger=ledger, apply=False,
+                list_all_terminals_fn=lambda: terminals,
+                rm_terminal_fn=rm,
+                close_terminal_fn=close,
+            )
+            self.assertEqual(removed, [])
+            self.assertEqual(closed, [])
+            self.assertEqual(preview.deleted_count, 0)
+            self.assertEqual(preview.summary, "prune dry-run")
+            self.assertTrue(preview.dry_run)
+
+            applied = run_prune(
+                policy, ledger=ledger, apply=True,
+                list_all_terminals_fn=lambda: terminals,
+                rm_terminal_fn=rm,
+                close_terminal_fn=close,
+            )
+        self.assertTrue(applied.ok, applied.errors)
+        self.assertEqual(applied.summary, "prune apply")
+        self.assertFalse(applied.dry_run)
+        self.assertEqual(removed, ["t-done", "t-done-ledger", "t-crashed", "t-missing", "t-anon", "t-dup"])
+        self.assertEqual(closed, [])
+        self.assertEqual(applied.deleted_count, 6)
+        self.assertEqual(applied.reclaimed_bytes, 0)
+
+        explicit = plan_prune(
+            policy,
+            ledger=ledger,
+            list_terminals_fn=lambda: [_term("t-from-live")],
+            list_all_terminals_fn=lambda: [_term("t-from-all")],
+        )
+        self.assertEqual(
+            [item.path for item in explicit.items if item.kind == "finished_terminal"],
+            ["t-from-all"],
+        )
+
+    def test_finished_terminal_flags_and_rm_errors(self) -> None:
+        home = self.root / "flag-home"
+        runs = home / "runs"
+        ledger = Ledger(home / "ledger.db", runs)
+        spec = ExecutionSpec("task", "project", "/repo", "title", "desc")
+        ledger.create_run(spec, run_id="run-live", base_sha="a", resolved_mode="solo")
+        ledger.update_run_status("run-live", "running")
+        _write(runs / "run-live" / "coordinator.pid", json.dumps({"pid": os.getpid(), "run_id": "run-live"}).encode())
+        terminals = [
+            _term("t-old", command="HFLOW_RUN_ID=run-old codex"),
+            _term("t-live", command="HFLOW_RUN_ID=run-live codex"),
+            _term("t-shell", name="zsh"),
+            _term("t-caller", name="dev"),
+        ]
+        calls: list[int] = []
+
+        def spy():
+            calls.append(1)
+            return terminals
+
+        off = _isolated_policy(home, include_finished_terminals=False, include_all_finished_terminals=False)
+        with patch.dict(os.environ, {"HC_TERMINAL_ID": "t-caller"}), \
+                patch("hflow.prune.hflow_home", return_value=home):
+            skipped = plan_prune(off, ledger=ledger, list_all_terminals_fn=spy)
+        self.assertEqual(calls, [])
+        self.assertFalse(any(item.kind == "finished_terminal" for item in skipped.items))
+
+        only_all = _isolated_policy(
+            home, include_finished_terminals=False, include_all_finished_terminals=True,
+        )
+        with patch.dict(os.environ, {"HC_TERMINAL_ID": "t-caller"}), \
+                patch("hflow.prune.hflow_home", return_value=home):
+            widened = plan_prune(only_all, ledger=ledger, list_all_terminals_fn=lambda: terminals)
+        widened_items = {item.path: item for item in widened.items if item.kind == "finished_terminal"}
+        self.assertEqual(set(widened_items), {"t-old", "t-shell"})
+        self.assertEqual(widened_items["t-old"].reason, "finished_hf_terminal")
+        self.assertEqual(widened_items["t-old"].run_id, "run-old")
+        self.assertEqual(widened_items["t-shell"].reason, "finished_terminal")
+        self.assertNotIn("t-live", widened_items)
+        self.assertNotIn("t-caller", widened_items)
+
+        calls.clear()
+        removed: list[str] = []
+
+        def rm(tid: str) -> bool:
+            removed.append(tid)
+            if tid == "t-bad":
+                return False
+            if tid == "t-boom":
+                raise RuntimeError("rm exploded")
+            return True
+
+        failing = [
+            _term("t-ok"),
+            _term("t-bad"),
+            _term("t-boom"),
+        ]
+        with patch.dict(os.environ, {"HC_TERMINAL_ID": "t-caller"}), \
+                patch("hflow.prune.hflow_home", return_value=home):
+            applied = run_prune(
+                _isolated_policy(home),
+                ledger=ledger,
+                apply=True,
+                list_all_terminals_fn=lambda: failing,
+                rm_terminal_fn=rm,
+                close_terminal_fn=lambda tid: calls.append(tid) or True,
+            )
+        self.assertEqual(removed, ["t-ok", "t-bad", "t-boom"])
+        self.assertEqual(calls, [])
+        self.assertEqual(applied.deleted_count, 1)
+        self.assertFalse(applied.ok)
+        self.assertIn("remove finished terminal failed: t-bad", applied.errors)
+        self.assertTrue(any("t-boom: rm exploded" in err for err in applied.errors))
+        self.assertEqual(applied.summary, "prune apply")
 
 
 if __name__ == "__main__":
