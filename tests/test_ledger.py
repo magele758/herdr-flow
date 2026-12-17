@@ -70,9 +70,11 @@ class LedgerTests(unittest.TestCase):
                 with self.subTest(pragma=pragma):
                     self.assertEqual(db.execute(f"PRAGMA {pragma}").fetchone()[0], expected)
             tables = {row[0] for row in db.execute("SELECT name FROM sqlite_master WHERE type = 'table'")}
+            verify_cache_index = [row["name"] for row in db.execute("PRAGMA index_info(verify_cache_by_tree)")]
         self.assertLessEqual({"runs", "events", "boards", "board_tasks", "attempts", "write_claims", "notes",
-                              "next_checkpoints", "manifests", "verify_results", "verdicts", "runner_health",
+                              "next_checkpoints", "manifests", "verify_results", "verify_cache", "verdicts", "runner_health",
                               "quota_leases", "event_acks"}, tables)
+        self.assertEqual(verify_cache_index, ["tree_sha", "cmd_hash"])
 
     def test_run_request_id_and_immutable_snapshot(self):
         snapshot = self.run_dir / "run.json"
@@ -492,6 +494,97 @@ ledger.reserve_quota('shared-bucket', worker, max_concurrent=2)
         self.assertTrue(self.ledger.list_verify_results(self.run_id, subject_sha="second")[0].passed)
         with self.assertRaises(LedgerError):
             self.ledger.save_verify_result("missing", "build", "attempt", failed)
+
+    def test_verification_history_reads_legacy_results_and_roundtrips_new_fields(self):
+        legacy = VerifyResult("unit", "tests", "legacy", "pass", exit_code=0,
+                              started_at="2026-12-01T00:00:00Z")
+        data = legacy.to_dict()
+        for field in ("passed", "host", "cached", "failure_domain", "failed_targets"):
+            del data[field]
+        with closing(self.ledger._connect()) as db, db:
+            db.execute("INSERT INTO verify_results VALUES (?, ?, ?, ?, ?)",
+                       (self.run_id, "build", "legacy-attempt", legacy.subject_sha, json.dumps(data)))
+
+        current = replace(legacy, subject_sha="current", status="fail", exit_code=1, host="wsl2",
+                          cached=True, failure_domain="verify_fail", failed_targets=["unit", "smoke"])
+        self.ledger.save_verify_result(self.run_id, "build", "current-attempt", current)
+
+        reopened = self.reopen()
+        self.assertEqual(reopened.list_verify_results(self.run_id), [legacy, current])
+        self.assertEqual(reopened.list_verify_results(self.run_id, subject_sha="legacy"), [legacy])
+
+    def test_verify_cache_hit_and_miss_across_all_key_dimensions(self):
+        key = {"tree_sha": "tree", "cmd_hash": "command", "env_key": "environment"}
+        result = VerifyResult("unit", "tests", "commit", "pass", exit_code=0, host="wsl2",
+                              env_fingerprint="fingerprint", output_tail="通过")
+        self.assertIsNone(self.ledger.get_verify_cache(**key, now=1))
+        self.ledger.put_verify_cache(**key, result=result, now=1)
+
+        reopened = self.reopen()
+        self.assertEqual(reopened.get_verify_cache(**key, now=2), replace(result, cached=True))
+        self.assertFalse(result.cached)
+        for dimension in key:
+            with self.subTest(dimension=dimension):
+                changed_key = dict(key, **{dimension: "different"})
+                self.assertIsNone(reopened.get_verify_cache(**changed_key, now=2))
+
+    def test_verify_cache_expires_at_ttl_boundary_and_refreshes_on_put(self):
+        key = {"tree_sha": "tree", "cmd_hash": "command", "env_key": "environment"}
+        result = VerifyResult("unit", "tests", "commit", "pass", exit_code=0)
+        self.ledger.put_verify_cache(**key, result=result, now=0)
+        self.assertEqual(self.ledger.get_verify_cache(**key, now=86_399.5), replace(result, cached=True))
+        self.assertIsNone(self.ledger.get_verify_cache(**key, now=86_400))
+
+        self.ledger.put_verify_cache(**key, result=result, ttl_secs=5, now=100_000)
+        refreshed = replace(result, duration_ms=25)
+        self.ledger.put_verify_cache(**key, result=refreshed, ttl_secs=5, now=100_004)
+        self.assertEqual(self.ledger.get_verify_cache(**key, now=100_005), replace(refreshed, cached=True))
+        self.assertIsNone(self.ledger.get_verify_cache(**key, now=100_009))
+
+    def test_verify_cache_rejects_unsuccessful_and_remote_environment_results(self):
+        result = VerifyResult("unit", "tests", "commit", "pass", exit_code=0)
+        rejected = [(status, "") for status in ("fail", "not_run", "remote_env_error", "error", "timeout")]
+        rejected.append(("pass", "remote_env_error"))
+        for status, failure_domain in rejected:
+            with self.subTest(status=status, failure_domain=failure_domain):
+                failed = replace(result, status=status, failure_domain=failure_domain)
+                self.ledger.put_verify_cache(tree_sha="tree", cmd_hash="command", env_key="environment",
+                                             result=failed, now=1)
+                self.assertIsNone(self.ledger.get_verify_cache(tree_sha="tree", cmd_hash="command",
+                                                               env_key="environment", now=2))
+        self.assertEqual(self.ledger.verify_cache_stats()["count"], 0)
+
+    def test_verify_cache_clears_by_repository_or_globally(self):
+        result = VerifyResult("unit", "tests", "commit", "pass", exit_code=0)
+        for tree_sha, repo_path in (("first", "/repo"), ("second", "/repo"),
+                                    ("other", "/repo-other"), ("unscoped", "")):
+            self.ledger.put_verify_cache(tree_sha=tree_sha, cmd_hash="command", env_key="environment",
+                                         result=result, repo_path=repo_path, now=1)
+
+        self.assertEqual(self.ledger.clear_verify_cache(repo_path="/missing"), 0)
+        self.assertEqual(self.ledger.clear_verify_cache(repo_path="/repo"), 2)
+        self.assertIsNone(self.ledger.get_verify_cache(tree_sha="first", cmd_hash="command",
+                                                       env_key="environment", now=2))
+        self.assertEqual(self.ledger.get_verify_cache(tree_sha="other", cmd_hash="command",
+                                                      env_key="environment", now=2), replace(result, cached=True))
+        self.assertEqual(self.ledger.clear_verify_cache(), 2)
+        self.assertEqual(self.ledger.clear_verify_cache(), 0)
+
+    def test_verify_cache_stats_and_prune_agree_at_expiration_boundary(self):
+        empty = {"count": 0, "active_count": 0, "expired_count": 0}
+        self.assertEqual(self.ledger.verify_cache_stats(), empty)
+        result = VerifyResult("unit", "tests", "commit", "pass", exit_code=0)
+        for ttl in (5, 10, 15):
+            self.ledger.put_verify_cache(tree_sha=f"tree-{ttl}", cmd_hash="command", env_key="environment",
+                                         result=result, ttl_secs=ttl, now=100)
+
+        with patch("hflow.ledger.time.time", return_value=110):
+            self.assertEqual(self.ledger.verify_cache_stats(), {"count": 3, "active_count": 1, "expired_count": 2})
+            self.assertEqual(self.ledger.prune_expired_verify_cache(now=110), 2)
+            self.assertEqual(self.ledger.prune_expired_verify_cache(), 0)
+            self.assertEqual(self.ledger.verify_cache_stats(), {"count": 1, "active_count": 1, "expired_count": 0})
+            self.assertEqual(self.ledger.get_verify_cache(tree_sha="tree-15", cmd_hash="command",
+                                                          env_key="environment"), replace(result, cached=True))
 
     def test_verdict_roundtrip_filter_and_conflict(self):
         verdict = AuditVerdict(True, True, "runner", "Looks good", run_id=self.run_id, task_id="build",
