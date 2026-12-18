@@ -35,7 +35,7 @@ import time
 from typing import Any, Callable, NamedTuple, Sequence
 import uuid
 
-from . import fleet
+from . import fleet, sre_bridge
 from .contracts import (
     ComputeNodeStatus,
     ComputeRunResult,
@@ -45,6 +45,7 @@ from .contracts import (
     compute_pool_config,
     hflow_home,
 )
+from .sre_bridge import SreReporter
 
 RunCmd = Callable[..., Any]
 
@@ -1103,17 +1104,20 @@ class ComputePool:
         config: dict[str, Any] | None = None,
         nodes: list[FleetNode] | None = None,
         run_cmd: RunCmd | None = None,
+        sre_reporter: SreReporter | None = None,
     ) -> None:
         self.config = compute_pool_config(config)
         self._nodes = list(nodes) if nodes is not None else None
         self._injected_nodes = nodes is not None
         self._run_cmd = run_cmd
+        self._sre_reporter = sre_reporter if sre_reporter is not None else sre_bridge.get_default_reporter()
         self._lock = threading.Lock()
         self._slots_cv = threading.Condition(self._lock)
         self._probe_lock = threading.Lock()
         self._active: dict[str, set[int]] = {}
         self._slot_locks: dict[tuple[str, int], Any] = {}
         self._circuit: dict[str, tuple[float, str]] = {}
+        self._tripped_hosts: set[str] = set()
         self._warm: set[tuple[str, str, int]] = set()
 
     def _call(
@@ -1208,7 +1212,7 @@ class ComputePool:
             issues.append("slots_full")
         return issues
 
-    def doctor(self) -> dict[str, Any]:
+    def doctor(self, *, notify_sre: bool | None = None) -> dict[str, Any]:
         """Probe configured compute nodes and report toolchains, capacity, and readiness."""
         nodes = self.list_nodes(refresh=True)
         now = time.time()
@@ -1217,8 +1221,33 @@ class ComputePool:
             issues = self._issues(node, now)
             rows.append({**node.to_dict(), "issues": issues, "ready": not issues})
         ready = sum(row["ready"] for row in rows)
-        return {"ok": bool(ready), "nodes": rows, "ready": ready, "total": len(rows),
-                "summary": f"{ready}/{len(rows)} compute nodes ready"}
+        report: dict[str, Any] = {
+            "ok": bool(ready),
+            "nodes": rows,
+            "ready": ready,
+            "total": len(rows),
+            "summary": f"{ready}/{len(rows)} compute nodes ready",
+        }
+        should_notify = notify_sre is True
+        if notify_sre is None:
+            try:
+                should_notify = bool(self._sre_reporter.current_config().get("notify_on_doctor"))
+            except Exception:
+                should_notify = False
+        if should_notify:
+            alerts: list[dict[str, Any]] = []
+            try:
+                results = self._sre_reporter.report_doctor_issues(rows, force=bool(notify_sre))
+                if results:
+                    alerts = [
+                        result.to_dict() if hasattr(result, "to_dict") else dict(result)
+                        for result in results
+                    ]
+            except Exception:
+                alerts = []
+            if notify_sre is True or alerts:
+                report["sre_alerts"] = alerts
+        return report
 
     def _ranked_locked(
         self, preferred_host: str, required: Sequence[str], excluded: Sequence[str], repo_slug: str,
@@ -1410,9 +1439,60 @@ class ComputePool:
             self._release_slot_lock(lock_handle)
             self._slots_cv.notify_all()
 
-    def _trip(self, node: ComputeNodeStatus, error: str) -> None:
+    def _trip(
+        self,
+        node: ComputeNodeStatus,
+        error: str,
+        *,
+        repo_slug: str = "",
+        slot: int | None = None,
+    ) -> None:
+        alias = node.host_alias
+        error_text = str(error or "")
+        cooldown_secs = int(self.config["circuit_cooldown_secs"])
         with self._lock:
-            self._circuit[node.host_alias] = (time.time() + self.config["circuit_cooldown_secs"], error[-512:])
+            now = time.time()
+            prev_until, _ = self._circuit.get(alias, (0.0, ""))
+            opened_now = prev_until <= now
+            self._circuit[alias] = (now + cooldown_secs, error_text[-512:])
+            self._tripped_hosts.add(alias)
+        if opened_now:
+            try:
+                self._sre_reporter.report_circuit_opened(
+                    alias,
+                    error_text,
+                    cooldown_secs=cooldown_secs,
+                    failure_domain="remote_env_error",
+                    repo_slug=repo_slug,
+                    slot=slot,
+                )
+            except Exception:
+                pass
+
+    def _mark_recovered(
+        self,
+        node: ComputeNodeStatus,
+        *,
+        repo_slug: str = "",
+        slot: int | None = None,
+    ) -> None:
+        alias = node.host_alias
+        with self._lock:
+            if alias not in self._tripped_hosts:
+                return
+            until, _ = self._circuit.get(alias, (0.0, ""))
+            if until > time.time():
+                return
+            self._tripped_hosts.discard(alias)
+            self._circuit.pop(alias, None)
+        try:
+            self._sre_reporter.report_circuit_recovered(
+                alias,
+                repo_slug=repo_slug,
+                slot=slot,
+            )
+        except Exception:
+            pass
 
     def _git(self, work_dir: str, *args: str, timeout: int) -> Any:
         return self._call(["git", *args], timeout, cwd=work_dir)
@@ -1658,19 +1738,27 @@ git -C {slot_path} clean -ffdx -e node_modules/ -e .venv/ -e target/ -e .pytest_
                     continue
             node, slot = lease
             attempted.append(node.host_alias)
+            recovered = False
+            effective_slug = slug
             try:
                 sync = self.sync_workspace(node, work_dir, subject_sha=subject_sha, slot=slot)
                 if sync["ok"]:
+                    effective_slug = str(sync.get("repo_slug") or slug)
                     last = self._execute(command, timeout, env, started, work_dir=self._remote_cwd(sync),
                                          node=node, slot=slot, stop_event=stop_event)
                 else:
                     last = self._result(None, str(sync.get("error") or "workspace sync failed"),
                                         started, node=node, slot=slot)
                 if last.failure_domain != "remote_env_error":
-                    return last
-                self._trip(node, last.output_tail)
+                    recovered = last.ok
+                else:
+                    self._trip(node, last.output_tail, repo_slug=effective_slug, slot=slot)
             finally:
                 self._release(node, slot)
+            if last.failure_domain != "remote_env_error":
+                if recovered:
+                    self._mark_recovered(node, repo_slug=effective_slug, slot=slot)
+                return last
         if allow_local:
             return self._execute(command, timeout, env, started, work_dir=work_dir, stop_event=stop_event)
         if last is not None:
@@ -1825,13 +1913,15 @@ exec tar -czf - -- "$@"
         preferred = "auto" if prefer_gui else preferred_host
         if self.select_node(preferred_host=preferred, required_capabilities=capabilities) is None:
             return capture
-        lease = self._reserve(preferred, capabilities, (), self._work_slug(work_dir), prefer_gui=prefer_gui)
+        slug = self._work_slug(work_dir)
+        lease = self._reserve(preferred, capabilities, (), slug, prefer_gui=prefer_gui)
         if lease is None:
             return capture
         node, slot = lease
         capture["host"] = node.host_alias
         remote_out = _remote_path(f"~/.hflow-compute/.capture-{uuid.uuid4().hex}")
         cleanup = False
+        effective_slug = slug
         try:
             sync = self.sync_workspace(node, work_dir, subject_sha=subject_sha, slot=slot)
             if not sync["ok"]:
@@ -1840,59 +1930,56 @@ exec tar -czf - -- "$@"
                     failure_domain="remote_env_error",
                     output_tail=str(sync.get("error", ""))[-_TAIL_LIMIT:],
                 )
-                self._trip(node, capture["output_tail"])
-                return capture
-
-            prelude = f'export HFLOW_UI_VERIFY_DIR={remote_out}\nmkdir -m 700 "$HFLOW_UI_VERIFY_DIR" || exit 126\n'
-            child_env = {key: value for key, value in (env or {}).items() if key != "HFLOW_UI_VERIFY_DIR"}
-            if custom:
-                command = policy.record_command
-                timeout = max(5, min(1800, policy.record_timeout_secs))
+                self._trip(node, capture["output_tail"], repo_slug=effective_slug, slot=slot)
             else:
-                command = shlex.join([
-                    "python3", "-I", "-c", _CAPTURE_MODE_B, json.dumps(asdict(policy)),
-                    sync.get("subject_sha", subject_sha), _CAPTURE_MARKER,
-                ])
-                timeout = (max(5, min(600, policy.scenario_timeout_secs))
-                           + max(5, min(300, policy.ready_timeout_secs)) + 90)
-            cleanup = True
-            run = self._execute(command, timeout, child_env, time.monotonic(),
-                                work_dir=self._remote_cwd(sync), node=node, slot=slot, prelude=prelude)
-            from .ui_verify import _load_telemetry, redact_text
+                effective_slug = str(sync.get("repo_slug") or slug)
+                prelude = f'export HFLOW_UI_VERIFY_DIR={remote_out}\nmkdir -m 700 "$HFLOW_UI_VERIFY_DIR" || exit 126\n'
+                child_env = {key: value for key, value in (env or {}).items() if key != "HFLOW_UI_VERIFY_DIR"}
+                if custom:
+                    command = policy.record_command
+                    timeout = max(5, min(1800, policy.record_timeout_secs))
+                else:
+                    command = shlex.join([
+                        "python3", "-I", "-c", _CAPTURE_MODE_B, json.dumps(asdict(policy)),
+                        sync.get("subject_sha", subject_sha), _CAPTURE_MARKER,
+                    ])
+                    timeout = (max(5, min(600, policy.scenario_timeout_secs))
+                               + max(5, min(300, policy.ready_timeout_secs)) + 90)
+                cleanup = True
+                run = self._execute(command, timeout, child_env, time.monotonic(),
+                                    work_dir=self._remote_cwd(sync), node=node, slot=slot, prelude=prelude)
+                from .ui_verify import _load_telemetry, redact_text
 
-            stdout, metadata = (run.output, "") if custom else _tagged(run.output, _CAPTURE_MARKER)
-            capture.update(exit_code=run.exit_code, output_tail=redact_text(stdout, limit=_TAIL_LIMIT))
-            if run.failure_domain == "remote_env_error":
-                self._trip(node, capture["output_tail"])
-                capture["reason"] = "record_command_missing" if run.exit_code == 127 else "remote_env_error"
-                return capture
-
-            details = json.loads(metadata) if metadata else {}
-            if not isinstance(details, dict):
-                raise ValueError("invalid capture status")
-            video, frames, telemetry_path = _unpack_capture(self._capture_archive(node, remote_out), output)
-            telemetry = details.get("telemetry", {})
-            if not isinstance(telemetry, dict):
-                telemetry = {}
-            if telemetry_path and Path(telemetry_path).stat().st_size <= 2 * 1024 * 1024:
-                telemetry = {**_load_telemetry(Path(telemetry_path)), **telemetry}
-            capture.update(video_path=video, keyframe_paths=frames,
-                           telemetry_path=telemetry_path, telemetry=telemetry)
-            if run.status == "timeout":
-                capture["reason"] = "timeout"
-            elif not run.ok:
-                fallback_reason = {2: "assertion_failed", 3: "page_crash"}.get(run.exit_code, "command_failed")
-                capture["reason"] = details.get("reason") or fallback_reason
-            elif not video and not frames:
-                capture["reason"] = "no_media"
-            else:
-                capture.update(ok=True, reason="")
-            return capture
+                stdout, metadata = (run.output, "") if custom else _tagged(run.output, _CAPTURE_MARKER)
+                capture.update(exit_code=run.exit_code, output_tail=redact_text(stdout, limit=_TAIL_LIMIT))
+                if run.failure_domain == "remote_env_error":
+                    self._trip(node, capture["output_tail"], repo_slug=effective_slug, slot=slot)
+                    capture["reason"] = "record_command_missing" if run.exit_code == 127 else "remote_env_error"
+                else:
+                    details = json.loads(metadata) if metadata else {}
+                    if not isinstance(details, dict):
+                        raise ValueError("invalid capture status")
+                    video, frames, telemetry_path = _unpack_capture(self._capture_archive(node, remote_out), output)
+                    telemetry = details.get("telemetry", {})
+                    if not isinstance(telemetry, dict):
+                        telemetry = {}
+                    if telemetry_path and Path(telemetry_path).stat().st_size <= 2 * 1024 * 1024:
+                        telemetry = {**_load_telemetry(Path(telemetry_path)), **telemetry}
+                    capture.update(video_path=video, keyframe_paths=frames,
+                                   telemetry_path=telemetry_path, telemetry=telemetry)
+                    if run.status == "timeout":
+                        capture["reason"] = "timeout"
+                    elif not run.ok:
+                        fallback_reason = {2: "assertion_failed", 3: "page_crash"}.get(run.exit_code, "command_failed")
+                        capture["reason"] = details.get("reason") or fallback_reason
+                    elif not video and not frames:
+                        capture["reason"] = "no_media"
+                    else:
+                        capture.update(ok=True, reason="")
         except (OSError, ValueError, subprocess.SubprocessError, tarfile.TarError) as exc:
             capture["reason"] = "capture_artifact_error"
             detail = type(exc).__name__ if isinstance(exc, subprocess.TimeoutExpired) else str(exc)
             capture["output_tail"] = _output(capture["output_tail"], detail)[-_TAIL_LIMIT:]
-            return capture
         finally:
             try:
                 if cleanup:
@@ -1901,6 +1988,9 @@ exec tar -czf - -- "$@"
                 pass
             finally:
                 self._release(node, slot)
+        if capture["ok"]:
+            self._mark_recovered(node, repo_slug=effective_slug, slot=slot)
+        return capture
 
     def to_verify_result(self, run: ComputeRunResult, *, check_id: str, command: str, subject_sha: str) -> VerifyResult:
         """Convert ComputeRunResult to a VerifyResult record."""
