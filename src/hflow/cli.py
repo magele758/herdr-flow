@@ -19,8 +19,14 @@ import sys
 import time
 from typing import Any
 
+_RESOLVED_CLI_ENTRY = (
+    str(Path(sys.argv[0]).expanduser().resolve())
+    if sys.argv and sys.argv[0] and sys.argv[0] != "-c" and Path(sys.argv[0]).expanduser().is_file()
+    else ""
+)
+
 from . import config_ui, delivery, executor_manifest, graph, model_stack, repo_rules, retro, selftest, ui_verify, v1_driver, viz_tui, viz_web
-from . import adapt_hooks, agy_switch, prune, shadow_sandbox
+from . import adapt_hooks, agy_switch, prune, shadow_sandbox, worktree_gc
 from .comms import EventComms
 from .contracts import (
     AuditVerdict, BoardTask, COMPUTE_POOL_MODES, CONTROL_PLANE_COMMANDS, ComputeRunResult, DEFAULT_DELIVERY_JUDGE_TIMEOUT_SECS,
@@ -45,6 +51,10 @@ from .ledger import Ledger, LedgerConflictError, LedgerError
 from .memory import SharedMemory, validate_board_dag
 from .qa_closeout import run_closeout, runner_family
 from .resources import ResourceManager
+
+
+def _ledger() -> Ledger:
+    return Ledger()
 
 
 class WorkerForbidden(Exception):
@@ -784,6 +794,15 @@ def build_parser() -> argparse.ArgumentParser:
         closeout.add_argument(f"--{option}", action="store_true")
     _json_option(closeout, events=True)
     closeout.set_defaults(func=cmd_closeout)
+
+    stop_cmd = sub.add_parser("stop", help="停止单个 v3 run 并安全回收资源", allow_abbrev=False)
+    stop_cmd.add_argument("--run", required=True, metavar="ID")
+    stop_cmd.add_argument("--apply", action="store_true", help="执行停止与资源回收；默认仅预览")
+    stop_cmd.add_argument("--discard-unmerged", action="store_true", help="明确允许丢弃 worktree 中独有提交")
+    stop_cmd.add_argument("--keep-git", action="store_true", help="跳过 Git worktree/branch 回收")
+    stop_cmd.add_argument("--reason", default="stopped_by_operator")
+    stop_cmd.add_argument("--json", action="store_true")
+    stop_cmd.set_defaults(func=cmd_stop)
 
     deliver_cmd = sub.add_parser("deliver", help="按 Release Judge 与仓库落地标准自主交付", allow_abbrev=False)
     for option in ("run", "repo", "work-dir", "branch", "target", "delivery-id"):
@@ -2047,6 +2066,38 @@ def cmd_agy_switch(args: argparse.Namespace) -> int:
     report = agy_switch.run_agy_switch(options)
     _output(args, report.to_dict(), report.summary or agy_switch.format_switch_report(report))
     return EXIT_OK if report.ok else EXIT_FAILED
+
+
+def cmd_stop(args: argparse.Namespace) -> int:
+    ledger = _ledger()
+    operation = worktree_gc.execute_stop_run if args.apply else worktree_gc.plan_stop_run
+    report = operation(
+        ledger, args.run, discard_unmerged=args.discard_unmerged, keep_git=args.keep_git, reason=args.reason,
+    )
+    payload = report.to_dict()
+    if args.json:
+        print(json.dumps(payload, ensure_ascii=False))
+    else:
+        state = f"{report.previous_status or '?'} → {report.new_status or report.previous_status or '?'}"
+        terminal_ids = report.closed_terminals if args.apply else report.planned_terminals
+        terminal_action = "closed" if args.apply else "planned"
+        lines = [f"STOP [{ 'apply' if args.apply else 'plan' }] {args.run}: {state}"]
+        lines.append(f"  terminals {terminal_action}: {len(terminal_ids)}")
+        lines.extend(f"    {tid}" for tid in terminal_ids)
+        plans = report.git_gc.plans
+        if plans:
+            for plan in plans:
+                disposition = "discard" if plan.action == "remove" and plan.unique_commits else "keep" if plan.action == "keep" else plan.action
+                commits = ", ".join(plan.unique_commits) or "none"
+                lines.append(f"  git {disposition}: {plan.worktree_path} (unique commits: {commits})")
+                if plan.reason:
+                    lines.append(f"    reason: {plan.reason}")
+        elif args.keep_git:
+            lines.append("  git: kept (--keep-git)")
+        lines.extend(f"  refused: {error}" for error in report.errors)
+        lines.extend(f"  note: {note}" for note in report.notes)
+        print("\n".join(lines))
+    return EXIT_OK if report.ok else EXIT_INVALID_INPUT
 
 
 def cmd_closeout(args: argparse.Namespace) -> int:
@@ -3891,8 +3942,32 @@ def cmd_version(args: argparse.Namespace) -> int:
 
 
 def main(argv: list[str] | None = None) -> int:
-    argv = list(sys.argv[1:] if argv is None else argv)
+    top_level_cli = argv is None
+    raw_argv = list(sys.argv[1:] if argv is None else argv)
     identity = WorkerIdentity.from_env()
+    if raw_argv[:1] == [worktree_gc.WATCHDOG_INTERNAL_FLAG]:
+        if identity.is_worker:
+            print(
+                "错误：HFLOW_WORKER=1 严禁执行控制面命令 "
+                f"`{worktree_gc.WATCHDOG_INTERNAL_FLAG}`（仅外层主控允许调度和收尾）。",
+                file=sys.stderr,
+            )
+            return EXIT_FORBIDDEN
+        watchdog = argparse.ArgumentParser(prog="hflow __hflow_watchdog", allow_abbrev=False)
+        watchdog.add_argument("--pipe-fd", required=True, type=int)
+        watchdog.add_argument("--run-id", required=True)
+        watchdog.add_argument("--ledger-db", required=True)
+        watchdog.add_argument("--run-dir", required=True)
+        watchdog.add_argument("--caller-tid", default="")
+        try:
+            args = watchdog.parse_args(raw_argv[1:])
+        except SystemExit as exc:
+            return int(exc.code)
+        return worktree_gc.run_watchdog_loop(
+            pipe_fd=args.pipe_fd, run_id=args.run_id, ledger_db=args.ledger_db,
+            run_dir=args.run_dir, caller_tid=args.caller_tid,
+        )
+    argv = raw_argv
     # Recognize forbidden commands even when their arguments are missing or invalid.
     if identity.is_worker:
         command = _command_tokens(argv)
@@ -3914,6 +3989,14 @@ def main(argv: list[str] | None = None) -> int:
 
     original_cwd = None
     try:
+        global _RESOLVED_CLI_ENTRY
+        if sys.argv and sys.argv[0] and sys.argv[0] != "-c":
+            try:
+                cand = Path(sys.argv[0]).expanduser()
+                if cand.is_file():
+                    _RESOLVED_CLI_ENTRY = str(cand.resolve())
+            except OSError:
+                pass
         if identity.is_worker:
             if not all((identity.run_id, identity.task_id, identity.attempt_id, identity.actor)):
                 raise WorkerForbidden("缺少 Worker 所属的 run、task、attempt 或 actor")
@@ -3935,6 +4018,27 @@ def main(argv: list[str] | None = None) -> int:
         if isinstance(exc, LedgerConflictError):
             return EXIT_CONFLICT
         return EXIT_INVALID_INPUT if isinstance(exc, (ValueError, TypeError, FileNotFoundError)) else EXIT_FAILED
+    except KeyboardInterrupt:
+        import signal
+        try:
+            sys.stdout.flush()
+            sys.stderr.flush()
+        except OSError:
+            pass
+        signum = getattr(signal, "SIGINT", None)
+        code = 128 + int(signum) if signum is not None else 130
+        if top_level_cli:
+            import threading
+            current = threading.current_thread()
+            if any(thread is not current and thread.is_alive() and not thread.daemon
+                   for thread in threading.enumerate()):
+                if original_cwd is not None:
+                    try:
+                        os.chdir(original_cwd)
+                    except OSError:
+                        pass
+                os._exit(code)
+        return code
     finally:
         if original_cwd is not None:
             os.chdir(original_cwd)

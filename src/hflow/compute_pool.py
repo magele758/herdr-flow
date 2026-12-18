@@ -25,6 +25,7 @@ import platform
 import re
 import shlex
 import shutil
+import signal
 import subprocess
 import sys
 import tarfile
@@ -897,6 +898,91 @@ raise SystemExit(0 if result.status == "captured" else 1)
 """
 
 
+def _kill_pgroup(proc: subprocess.Popen) -> None:
+    if proc.poll() is not None:
+        return
+    try:
+        os.killpg(proc.pid, signal.SIGKILL)
+    except (ProcessLookupError, PermissionError, OSError):
+        try:
+            proc.kill()
+        except (ProcessLookupError, PermissionError, OSError):
+            return
+    try:
+        proc.wait(timeout=1)
+    except subprocess.TimeoutExpired:
+        pass
+
+
+def _popen_interruptible(
+    argv: Sequence[str],
+    timeout: float,
+    *,
+    cwd: str | None,
+    env: dict[str, str] | None,
+    input: bytes | None,
+    stdin: Any,
+    stdout: Any,
+    stop_event: threading.Event | None,
+) -> subprocess.CompletedProcess:
+    """Run ``argv`` in its own session and SIGKILL the group when stop or timeout hits."""
+    if stop_event is not None and stop_event.is_set():
+        raise OSError("aborted")
+    proc = subprocess.Popen(
+        list(argv),
+        cwd=cwd,
+        env=env,
+        stdin=subprocess.PIPE if input is not None else (stdin if stdin is not None else subprocess.DEVNULL),
+        stdout=stdout if stdout is not None else subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        start_new_session=True,
+    )
+    holder: dict[str, Any] = {}
+
+    def _communicate() -> None:
+        try:
+            holder["result"] = proc.communicate(input=input)
+        except Exception as exc:
+            holder["error"] = exc
+
+    thread = threading.Thread(target=_communicate, daemon=True)
+    thread.start()
+    deadline = time.monotonic() + max(0.0, float(timeout))
+    aborted = False
+    timed_out = False
+    try:
+        while thread.is_alive():
+            if stop_event is not None and stop_event.is_set():
+                aborted = True
+                break
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                timed_out = True
+                break
+            if stop_event is not None:
+                if stop_event.wait(min(0.1, remaining)):
+                    aborted = True
+                    break
+            else:
+                time.sleep(min(0.1, remaining))
+        if aborted or timed_out:
+            _kill_pgroup(proc)
+    except BaseException:
+        _kill_pgroup(proc)
+        raise
+    finally:
+        thread.join(1.0)
+    if "error" in holder:
+        raise holder["error"]
+    out, err = holder.get("result", (None, None))
+    if timed_out and not aborted:
+        raise subprocess.TimeoutExpired(list(argv), timeout, output=out, stderr=err)
+    if aborted:
+        raise OSError("aborted")
+    code = proc.returncode if proc.returncode is not None else proc.wait(timeout=1)
+    return subprocess.CompletedProcess(list(argv), int(code), out, err)
+
+
 def _text(data: str | bytes | None) -> str:
     return data.decode("utf-8", "replace") if isinstance(data, bytes) else data or ""
 
@@ -1034,11 +1120,19 @@ class ComputePool:
         self, argv: Sequence[str], timeout: int, *, cwd: str | None = None,
         env: dict[str, str] | None = None, input: bytes | None = None,
         stdin: Any = None, stdout: Any = None,
+        stop_event: threading.Event | None = None,
     ) -> Any:
+        if stop_event is not None and stop_event.is_set():
+            raise OSError("aborted")
         if self._run_cmd is not None:
             kwargs = {"cwd": cwd, "env": env, "input": input}
             return self._run_cmd(list(argv), timeout=timeout,
                                  **{key: value for key, value in kwargs.items() if value is not None})
+        if stop_event is not None:
+            return _popen_interruptible(
+                argv, timeout, cwd=cwd, env=env, input=input, stdin=stdin, stdout=stdout,
+                stop_event=stop_event,
+            )
         return subprocess.run(
             list(argv), timeout=timeout, cwd=cwd, env=env, input=input,
             stdin=stdin if stdin is not None else (None if input is not None else subprocess.DEVNULL),
@@ -1053,7 +1147,8 @@ class ComputePool:
             raise OSError("WSL SSH transport is unavailable")
         else:
             argv = ["ssh", *fleet.SSH_BASE_OPTS, "--", node.host_alias, script]
-        return self._call(argv, timeout, **kwargs)
+        stop_event = kwargs.pop("stop_event", None)
+        return self._call(argv, timeout, stop_event=stop_event, **kwargs)
 
     @staticmethod
     def _matches(patterns: Sequence[str], *names: str) -> bool:
@@ -1491,19 +1586,19 @@ git -C {slot_path} clean -ffdx -e node_modules/ -e .venv/ -e target/ -e .pytest_
     def _execute(
         self, command: str, timeout: int, env: dict[str, str] | None, started: float, *,
         work_dir: str, node: ComputeNodeStatus | None = None, slot: int = 0,
-        prelude: str = "",
+        prelude: str = "", stop_event: threading.Event | None = None,
     ) -> ComputeRunResult:
         argv = _supervised(command, timeout, env, remote=node is not None)
         try:
             if node is None:
-                proc = self._call(argv, timeout + 10, cwd=work_dir)
+                proc = self._call(argv, timeout + 10, cwd=work_dir, stop_event=stop_event)
             else:
                 script = f"set -e\n{_REMOTE_PATH_SETUP}cd {work_dir} || exit 126\n{prelude}exec {shlex.join(argv)}"
                 # Windows OpenSSH launches commands through a shell with a smaller argument limit.
                 if node.wsl_distro:
-                    proc = self._ssh(node, "exec /bin/sh -s", timeout + 10, input=script.encode())
+                    proc = self._ssh(node, "exec /bin/sh -s", timeout + 10, input=script.encode(), stop_event=stop_event)
                 else:
-                    proc = self._ssh(node, script, timeout + 10)
+                    proc = self._ssh(node, script, timeout + 10, stop_event=stop_event)
         except subprocess.TimeoutExpired as exc:
             output = _output(_text(exc.stdout), _text(exc.stderr))
             reason = "remote SSH command timed out" if node else "local command timed out"
@@ -1528,16 +1623,17 @@ git -C {slot_path} clean -ffdx -e node_modules/ -e .venv/ -e target/ -e .pytest_
         env: dict[str, str] | None = None,
         fallback_local: bool | None = None,
         check_id: str = "default",
+        stop_event: threading.Event | None = None,
     ) -> ComputeRunResult:
         """Run a verification/build command on a remote compute slot with failover and optional local fallback."""
         started = time.monotonic()
         timeout = timeout_secs if timeout_secs is not None else self.config["remote_timeout_secs"]
         allow_local = self.config["fallback_local"] if fallback_local is None else fallback_local
         if preferred_host.lower() == "local":
-            return self._execute(command, timeout, env, started, work_dir=work_dir)
+            return self._execute(command, timeout, env, started, work_dir=work_dir, stop_event=stop_event)
         if preferred_host.lower() != "local" and remote_checkout_ignores_dirty_edits(work_dir, subject_sha):
             if allow_local:
-                return self._execute(command, timeout, env, started, work_dir=work_dir)
+                return self._execute(command, timeout, env, started, work_dir=work_dir, stop_event=stop_event)
             return ComputeRunResult(
                 ok=False, status="error", host="", failure_domain="dirty_worktree",
                 duration_ms=round((time.monotonic() - started) * 1000),
@@ -1566,7 +1662,7 @@ git -C {slot_path} clean -ffdx -e node_modules/ -e .venv/ -e target/ -e .pytest_
                 sync = self.sync_workspace(node, work_dir, subject_sha=subject_sha, slot=slot)
                 if sync["ok"]:
                     last = self._execute(command, timeout, env, started, work_dir=self._remote_cwd(sync),
-                                         node=node, slot=slot)
+                                         node=node, slot=slot, stop_event=stop_event)
                 else:
                     last = self._result(None, str(sync.get("error") or "workspace sync failed"),
                                         started, node=node, slot=slot)
@@ -1576,7 +1672,7 @@ git -C {slot_path} clean -ffdx -e node_modules/ -e .venv/ -e target/ -e .pytest_
             finally:
                 self._release(node, slot)
         if allow_local:
-            return self._execute(command, timeout, env, started, work_dir=work_dir)
+            return self._execute(command, timeout, env, started, work_dir=work_dir, stop_event=stop_event)
         if last is not None:
             return last
         return ComputeRunResult(ok=False, status="error", host="", failure_domain="remote_env_error",
@@ -1596,11 +1692,12 @@ git -C {slot_path} clean -ffdx -e node_modules/ -e .venv/ -e target/ -e .pytest_
         timeout_secs: int | None = None,
         fallback_local: bool | None = None,
         check_id: str = "default",
+        stop_event: threading.Event | None = None,
     ) -> ComputeRunResult:
         """Distribute a shardable test suite across multiple healthy remote compute slots."""
         options = dict(subject_sha=subject_sha, preferred_host=preferred_host,
                        required_capabilities=required_capabilities, timeout_secs=timeout_secs,
-                       fallback_local=fallback_local)
+                       fallback_local=fallback_local, stop_event=stop_event)
         if max_shards == 1 or (not force_shard and not self.config["shard_verify"]) or preferred_host.lower() == "local":
             return self.run_command(command, work_dir, check_id=check_id, **options)
         if preferred_host.lower() != "local" and remote_checkout_ignores_dirty_edits(work_dir, subject_sha):
@@ -1632,12 +1729,24 @@ git -C {slot_path} clean -ffdx -e node_modules/ -e .venv/ -e target/ -e .pytest_
                 pass
 
         def run_shard(shard: tuple[str, str]) -> ComputeRunResult:
+            if stop_event is not None and stop_event.is_set():
+                raise OSError("aborted")
             shard_id, shard_command = shard
-            return self.run_command(shard_command, work_dir, check_id=f"{check_id}:{shard_id}", **options)
+            return self.run_command(
+                shard_command, work_dir, check_id=f"{check_id}:{shard_id}", **options,
+            )
 
         started = time.monotonic()
-        with ThreadPoolExecutor(max_workers=len(shards)) as executor:
+        executor = ThreadPoolExecutor(max_workers=len(shards))
+        try:
             results = list(executor.map(run_shard, shards))
+        except BaseException:
+            if stop_event is not None:
+                stop_event.set()
+            executor.shutdown(wait=False, cancel_futures=True)
+            raise
+        else:
+            executor.shutdown(wait=True)
         failure = next((run for run in results if run.failure_domain == "remote_env_error"), None)
         if failure is None:
             failure = next((run for status in ("timeout", "error", "fail") for run in results

@@ -3118,13 +3118,22 @@ class AdaptHookWiringTests(unittest.TestCase):
             )
             real_rm = resources_mod.ResourceManager(audit_ledger)
             real_exec = HerdrFleetWorkerExecutor(audit_spec, ledger=audit_ledger, resources=real_rm)
-            quota_proc = subprocess.CompletedProcess(["omp"], 1, "", "Usage limit reached")
-            real_subproc_run = subprocess.run
+            real_subproc_popen = subprocess.Popen
 
-            def selective_run(cmd, *args, **kwargs):
+            class _QuotaAuditPopen:
+                pid = 0
+                returncode = 1
+
+                def poll(self):
+                    return 1
+
+                def communicate(self, timeout=None):
+                    return "", "Usage limit reached"
+
+            def selective_popen(cmd, *args, **kwargs):
                 if isinstance(cmd, list) and cmd and cmd[0] == "omp":
-                    return quota_proc
-                return real_subproc_run(cmd, *args, **kwargs)
+                    return _QuotaAuditPopen()
+                return real_subproc_popen(cmd, *args, **kwargs)
 
             with (
                 patch.object(
@@ -3132,7 +3141,7 @@ class AdaptHookWiringTests(unittest.TestCase):
                     "_select_canary",
                     side_effect=[True, AssertionError("must not resample")],
                 ),
-                patch("hflow.executor.subprocess.run", side_effect=selective_run),
+                patch("hflow.executor.subprocess.Popen", side_effect=selective_popen),
             ):
                 verdict_dict = real_exec.run_audit(str(self.repo), "omp", depth="strict", subject_sha=self.base)
             self.assertIsInstance(verdict_dict, dict)
@@ -3198,10 +3207,10 @@ class AdaptHookWiringTests(unittest.TestCase):
             timeout_exec = HerdrFleetWorkerExecutor(audit_spec, ledger=timeout_ledger, resources=timeout_rm)
             noisy_stdout = "\n".join(f"normal progress line {i}" for i in range(60))
 
-            def timeout_quota_run(cmd, *args, **kwargs):
+            def timeout_quota_popen(cmd, *args, **kwargs):
                 if isinstance(cmd, list) and cmd and cmd[0] == "omp":
                     raise subprocess.TimeoutExpired(cmd, 30, output=noisy_stdout, stderr="Usage limit reached")
-                return real_subproc_run(cmd, *args, **kwargs)
+                return real_subproc_popen(cmd, *args, **kwargs)
 
             with (
                 patch.object(
@@ -3209,7 +3218,7 @@ class AdaptHookWiringTests(unittest.TestCase):
                     "_select_canary",
                     side_effect=[True, AssertionError("must not resample")],
                 ),
-                patch("hflow.executor.subprocess.run", side_effect=timeout_quota_run),
+                patch("hflow.executor.subprocess.Popen", side_effect=timeout_quota_popen),
             ):
                 timeout_verdict = timeout_exec.run_audit(str(self.repo), "omp", depth="strict", subject_sha=self.base)
             self.assertIsInstance(timeout_verdict, dict)

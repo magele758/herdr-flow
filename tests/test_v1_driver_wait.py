@@ -2946,5 +2946,238 @@ class ManifestDriverWiringTests(IsolatedV1TestCase):
                     self.assertNotIn("gateway/zai/glm-4", excl_fb_cmd)
 
 
+class V1AbortAndTerminalAbsenceTests(IsolatedV1TestCase):
+    def test_run_cmd_timeout_returns_124_instead_of_hanging(self) -> None:
+        import sys
+
+        res = v1_driver.run_cmd(
+            [sys.executable, "-c", "import time; time.sleep(5)"],
+            timeout=0.2,
+        )
+        self.assertEqual(res.returncode, 124)
+        self.assertEqual(res.stdout, "")
+        self.assertEqual(res.stderr, "timeout")
+
+    def test_hc_get_not_found_json_is_absent_and_generic_not_found_is_not(self) -> None:
+        tid = "t-json"
+        payload = json.dumps({"error": {"kind": "not_found", "message": f'no terminal "{tid}"'}})
+        cases = (
+            subprocess.CompletedProcess([], 1, "", payload),
+            subprocess.CompletedProcess([], 1, payload, ""),
+        )
+        for proc in cases:
+            with self.subTest(stdout=bool(proc.stdout)), patch.object(v1_driver, "run_cmd", return_value=proc):
+                self.assertTrue(v1_driver._hc_terminal_confirmed_gone(tid))
+                self.assertTrue(v1_driver._hc_terminal_is_absent(tid))
+
+        finished = subprocess.CompletedProcess([], 0, '{"state": "finished"}', "")
+        with patch.object(v1_driver, "run_cmd", return_value=finished):
+            self.assertTrue(v1_driver._hc_terminal_confirmed_gone(tid))
+            self.assertFalse(v1_driver._hc_terminal_is_absent(tid))
+
+        for stderr in ("config path not found", "service unavailable", "not found"):
+            proc = subprocess.CompletedProcess([], 1, "", stderr)
+            with self.subTest(stderr=stderr), patch.object(v1_driver, "run_cmd", return_value=proc):
+                self.assertFalse(v1_driver._hc_terminal_confirmed_gone(tid))
+                self.assertFalse(v1_driver._hc_terminal_is_absent(tid))
+
+        plain = subprocess.CompletedProcess([], 1, "", "unknown terminal")
+        with patch.object(v1_driver, "run_cmd", return_value=plain):
+            self.assertTrue(v1_driver._hc_terminal_is_absent("t-plain"))
+
+    def test_close_refuses_caller_before_any_herdr_app_call(self) -> None:
+        state = {"view": "split", "caller_terminal": "t-caller", "caller_tab": "tb", "caller_pane": "p-caller"}
+        worker = {"tid": "t-caller", "pane_id": "p-worker", "tab_id": "tb-worker"}
+        with (
+            patch.object(v1_driver, "herdr_app_ls") as app_ls,
+            patch.object(v1_driver, "herdr_app_do") as app_do,
+            patch.object(v1_driver, "run_cmd") as run_cmd,
+        ):
+            self.assertFalse(v1_driver.close_worker_window_and_terminal(state, worker))
+        app_ls.assert_not_called()
+        app_do.assert_not_called()
+        run_cmd.assert_not_called()
+
+    def test_on_terminal_created_fires_before_settle_and_stop_skips_launch(self) -> None:
+        order: list[str] = []
+        stdout = json.dumps({"address": "t-new", "first_message": {"sent": True}})
+
+        def fake_run(cmd, **_kwargs):
+            return subprocess.CompletedProcess(cmd, 0, stdout, "")
+
+        def on_created(tid: str) -> None:
+            order.append(f"created:{tid}")
+
+        def settle(**_kwargs):
+            order.append("settle")
+
+        with tempfile.TemporaryDirectory() as td:
+            job = {"name": "feat", "runner": "codex", "worktree": td, "prompt_file": str(Path(td) / "p.md")}
+            with (
+                patch.object(v1_driver, "_interactive_runner_command", return_value=["true"]),
+                patch.object(v1_driver, "run_cmd", side_effect=fake_run),
+                patch.object(v1_driver, "hc_get", return_value={"turn": 0, "state": "running"}),
+                patch.object(v1_driver, "settle_startup_trust_and_prompt", side_effect=settle),
+            ):
+                meta = v1_driver.launch_hc_worker(
+                    job, "batch123", Path(td), "go", Path(td) / "ready", "shared",
+                    on_terminal_created=on_created,
+                )
+            self.assertEqual(meta["tid"], "t-new")
+            self.assertEqual(order, ["created:t-new", "settle"])
+
+            stop = threading.Event()
+            stop.set()
+            with (
+                patch.object(v1_driver, "_interactive_runner_command", return_value=["true"]),
+                patch.object(v1_driver, "run_cmd") as run_cmd,
+            ):
+                with self.assertRaises(RuntimeError):
+                    v1_driver.launch_hc_worker(
+                        job, "batch123", Path(td), "go", Path(td) / "ready", "shared",
+                        stop_event=stop,
+                    )
+            run_cmd.assert_not_called()
+
+    def test_stop_event_interrupts_settle_and_wait_single_worker(self) -> None:
+        stop = threading.Event()
+
+        def arm() -> None:
+            time.sleep(0.05)
+            stop.set()
+
+        threading.Thread(target=arm, daemon=True).start()
+        with (
+            patch.object(v1_driver, "hc_get", return_value={"state": "running", "status": {"state": "idle"}, "turn": 0}),
+            patch.object(v1_driver, "hc_read", return_value=""),
+            patch.object(v1_driver, "run_cmd", return_value=subprocess.CompletedProcess([], 0, "", "")),
+        ):
+            started = time.monotonic()
+            v1_driver.settle_startup_trust_and_prompt(
+                "t-settle", "w", "prompt", True, auto_trust=False, stop_event=stop,
+            )
+        self.assertLess(time.monotonic() - started, 0.5)
+
+        class _Hang:
+            def __init__(self) -> None:
+                self.pid = 43210
+                self.returncode = None
+                self.killed = False
+
+            def poll(self):
+                return self.returncode
+
+            def wait(self, timeout=None):
+                if not self.killed:
+                    raise subprocess.TimeoutExpired("hc", timeout or 0.2)
+                self.returncode = -15
+                return self.returncode
+
+            def send_signal(self, _sig: int) -> None:
+                self.killed = True
+                self.returncode = -15
+
+        hang = _Hang()
+        spawned: dict[str, object] = {}
+
+        def fake_popen(args, **kwargs):
+            spawned["args"] = list(args)
+            spawned["kwargs"] = kwargs
+            return hang
+
+        def fake_killpg(pid, sig):
+            self.assertEqual(pid, hang.pid)
+            hang.killed = True
+            hang.returncode = -int(sig)
+
+        wait_stop = threading.Event()
+
+        def arm_wait() -> None:
+            time.sleep(0.05)
+            wait_stop.set()
+
+        threading.Thread(target=arm_wait, daemon=True).start()
+        info = {"state": "running", "turn": 2, "status": {"state": "working"}}
+        with tempfile.TemporaryDirectory() as td:
+            with (
+                patch.object(v1_driver, "hc_get", return_value=info),
+                patch.object(v1_driver, "hc_read", return_value=""),
+                patch.object(v1_driver, "run_cmd", return_value=subprocess.CompletedProcess([], 0, "", "")),
+                patch.object(v1_driver.subprocess, "Popen", side_effect=fake_popen),
+                patch.object(v1_driver.os, "killpg", side_effect=fake_killpg),
+            ):
+                started = time.monotonic()
+                outcome, _info = v1_driver.wait_single_worker(
+                    {"name": "w1", "runner": "codex", "tid": "t99", "round": 1, "pre_turn": 1},
+                    Path(td),
+                    deadline=time.time() + 30,
+                    auto_trust=False,
+                    stop_event=wait_stop,
+                )
+        self.assertEqual(outcome, "CANCELLED")
+        self.assertLess(time.monotonic() - started, 1.0)
+        args = spawned["args"]
+        self.assertIsInstance(args, list)
+        assert isinstance(args, list)
+        self.assertEqual(args[args.index("--timeout") + 1], "1")
+        self.assertTrue(spawned["kwargs"].get("start_new_session"))
+        self.assertTrue(hang.killed)
+
+    def test_execute_local_verification_kills_process_group_on_stop(self) -> None:
+        import shlex
+        import sys
+
+        from hflow.contracts import VerifyResult
+        from hflow.resources import ResourceManager
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            marker = root / "pids"
+            script = root / "sleeper.py"
+            script.write_text(
+                "import os, pathlib, subprocess, sys, time\n"
+                "child = subprocess.Popen(['sleep', '40'])\n"
+                "pathlib.Path(sys.argv[1]).write_text(f'{os.getpid()}\\n{child.pid}\\n')\n"
+                "time.sleep(40)\n",
+                encoding="utf-8",
+            )
+            command = " ".join([
+                shlex.quote(sys.executable), shlex.quote(str(script)), shlex.quote(str(marker)),
+            ])
+            stop = threading.Event()
+
+            def watch() -> None:
+                for _ in range(200):
+                    if marker.is_file():
+                        stop.set()
+                        return
+                    time.sleep(0.02)
+
+            threading.Thread(target=watch, daemon=True).start()
+            result = VerifyResult("abort", command, "abc", status="not_run")
+            started = time.monotonic()
+            ResourceManager._execute_local_verification(
+                object(), result, command, str(root), 12, None, stop_event=stop,
+            )
+            elapsed = time.monotonic() - started
+            self.assertEqual(result.failure_domain, "aborted")
+            self.assertEqual(result.status, "error")
+            self.assertLess(elapsed, 4.0)
+            pids = [int(line) for line in marker.read_text(encoding="utf-8").split() if line.strip()]
+            self.assertGreaterEqual(len(pids), 2)
+            for pid in pids:
+                gone = False
+                for _ in range(30):
+                    try:
+                        os.kill(pid, 0)
+                    except ProcessLookupError:
+                        gone = True
+                        break
+                    except PermissionError:
+                        break
+                    time.sleep(0.05)
+                self.assertTrue(gone, f"pid {pid} still alive")
+
+
 if __name__ == "__main__":
     unittest.main()

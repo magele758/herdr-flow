@@ -8,6 +8,12 @@ Apply mode also reaps deliveries stuck in ``judging`` past the stale
 threshold by marking them ``failed``. It does not delete delivery rows or
 verdicts. Dry-run only reports those rows.
 
+A non-probe temp directory that contains a git worktree is never removed by
+blind ``rmtree``. When temp cleanup is enabled, inactive and dead-coordinator
+runs get a safe git worktree plan (``discard_unmerged`` stays false). Apply
+removes only the planned checkouts, prunes stale registrations, and then
+cancels dead-coordinator ``running``/``paused`` runs.
+
 Apply mode also removes finished Herdr terminals with ``hc rm``. It never
 uses ``hc kill`` or pane close. By default only finished ``hf-*`` terminals
 whose run is not active are removed. ``include_all_finished_terminals`` also
@@ -31,6 +37,7 @@ from pathlib import Path
 import re
 import shutil
 import sqlite3
+import stat
 import subprocess
 import tempfile
 import time
@@ -122,6 +129,8 @@ class PruneReport:
     # them. Apply records the ids moved to ``failed`` in ``reaped_delivery_ids``.
     stale_deliveries: list[dict[str, Any]] = field(default_factory=list)
     reaped_delivery_ids: list[str] = field(default_factory=list)
+    # Dead-coordinator runs moved to ``cancelled`` on apply. Empty on dry-run.
+    reconciled_runs: list[str] = field(default_factory=list)
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
@@ -166,30 +175,60 @@ def _default_tmp_dirs() -> list[Path]:
     return _dedupe_dirs([Path(tempfile.gettempdir()), Path("/tmp")])
 
 
-def _broad_temp_root(path: Path) -> bool:
-    """Temp roots are scan boundaries, not active worktrees."""
-    try:
-        resolved = path.expanduser().resolve(strict=False)
-    except OSError:
-        return False
-    broad = {
+def _broad_temp_roots() -> set[Path]:
+    return {
         Path("/tmp").resolve(),
         Path("/var/tmp").resolve(),
         Path("/private/tmp").resolve(),
         Path(tempfile.gettempdir()).resolve(),
     }
-    return resolved in broad
 
 
-def _protected_path(path: Path) -> bool:
+def _broad_temp_root(path: Path, *, broad: set[Path] | None = None) -> bool:
+    """Temp roots are scan boundaries, not active worktrees."""
+    try:
+        resolved = path.expanduser().resolve(strict=False)
+    except OSError:
+        return False
+    return resolved in (_broad_temp_roots() if broad is None else broad)
+
+
+def _protected_path(path: Path, *, broad: set[Path] | None = None) -> bool:
     """Reject filesystem roots and temp roots so one broad path cannot shield every child."""
-    if _broad_temp_root(path):
+    if _broad_temp_root(path, broad=broad):
         return False
     try:
         resolved = path.expanduser().resolve(strict=False)
     except OSError:
         resolved = path.expanduser()
     return resolved.is_absolute() and len(resolved.parts) > 2
+
+
+def _build_protected_index(protected: list[Path]) -> tuple[set[Path], set[Path]]:
+    """Precompute exact protected paths and their ancestor sets for O(depth) overlap checks."""
+    broad = _broad_temp_roots()
+    exact: set[Path] = set()
+    ancestors: set[Path] = set()
+    for item in protected:
+        if not _protected_path(item, broad=broad):
+            continue
+        for key in _overlap_keys(item):
+            exact.add(key)
+            ancestors.add(key)
+            ancestors.update(key.parents)
+    return exact, ancestors
+
+
+def _overlaps_indexed(path: Path, exact: set[Path], ancestors: set[Path]) -> bool:
+    if path.is_symlink() or not exact:
+        return False
+    for current in _overlap_keys(path):
+        if current in ancestors:
+            return True
+        for parent in current.parents:
+            if parent in exact:
+                return True
+    return False
 
 
 def _identity(path: Path) -> Path:
@@ -326,6 +365,44 @@ def _newest_mtime(path: Path) -> float:
     return newest
 
 
+def _scan_tree_once(path: Path) -> tuple[Path | None, float, int]:
+    """Return ``(symlink, newest_mtime, size)`` from a single non-following walk."""
+    info = path.lstat()
+    newest = info.st_mtime
+    if stat.S_ISLNK(info.st_mode):
+        return path, newest, 0
+    if stat.S_ISREG(info.st_mode):
+        return None, newest, info.st_size
+    if not stat.S_ISDIR(info.st_mode):
+        return None, newest, 0
+    total = 0
+    for dirpath, dirnames, filenames in os.walk(path, followlinks=False):
+        base = Path(dirpath)
+        kept: list[str] = []
+        for name in dirnames:
+            child = base / name
+            try:
+                child_info = child.lstat()
+            except OSError:
+                continue
+            if stat.S_ISLNK(child_info.st_mode):
+                return child, newest, total
+            newest = max(newest, child_info.st_mtime)
+            kept.append(name)
+        dirnames[:] = kept
+        for name in filenames:
+            child = base / name
+            try:
+                child_info = child.lstat()
+            except OSError:
+                continue
+            if stat.S_ISLNK(child_info.st_mode):
+                return child, newest, total
+            newest = max(newest, child_info.st_mtime)
+            total += child_info.st_size
+    return None, newest, total
+
+
 def _tree_size(path: Path) -> int:
     if path.is_symlink():
         return 0
@@ -447,34 +524,31 @@ def _pid_is_alive(pid: int) -> bool:
         return False
 
 
-def _dead_coordinator_run(runs_dirs: list[Path], run_id: str) -> bool:
-    """Return True only when a non-symlink ``coordinator.pid`` exists and its local PID is dead."""
-    if not run_id:
+def _dead_coordinator_run(
+    runs_dirs: list[Path],
+    run_id: str,
+    *,
+    updated_at: str = "",
+    grace_secs: float | None = None,
+) -> bool:
+    """Return True when ``worktree_gc.coordinator_liveness`` reports ``dead``.
+
+    Lock files and ``coordinator.pid`` win. A ``running`` or ``paused`` run with
+    neither, whose ``updated_at`` is older than the grace window, is dead. A
+    fresh run with no pid file stays protected (liveness ``unknown``).
+    """
+    if not run_id or not runs_dirs:
         return False
-    for runs_dir in runs_dirs:
-        if runs_dir.is_symlink():
-            continue
-        run_dir = _safe_run_dir(runs_dir, run_id)
-        if run_dir is None:
-            continue
-        pid_file = run_dir / "coordinator.pid"
-        if pid_file.is_symlink() or not pid_file.is_file():
-            continue
-        try:
-            raw = pid_file.read_text(encoding="utf-8", errors="replace").strip()
-            if not raw:
-                continue
-            try:
-                data = json.loads(raw)
-                pid = int(data.get("pid") or 0) if isinstance(data, dict) else int(data)
-            except (ValueError, TypeError):
-                pid = int(raw.splitlines()[0].strip())
-            if pid <= 0:
-                continue
-            return not _pid_is_alive(pid)
-        except (OSError, ValueError):
-            continue
-    return False
+    from . import worktree_gc
+
+    kwargs: dict[str, Any] = {"updated_at": updated_at}
+    if grace_secs is not None:
+        kwargs["grace_secs"] = grace_secs
+    try:
+        state = worktree_gc.coordinator_liveness(runs_dirs, run_id, **kwargs)
+    except (OSError, ValueError, TypeError):
+        return False
+    return state == "dead"
 
 
 _HFLOW_RUN_ID_RE = re.compile(r"\bHFLOW_RUN_ID=([^\s'\"]+)")
@@ -654,7 +728,10 @@ def _scan_orphan_terminals(
             if tid not in active_tids:
                 tid_to_run[tid] = run_id
 
-    if not tid_to_run and list_terminals_fn is None:
+    # An empty ``attempts.terminal_id`` still owns a live terminal when the
+    # process command carries ``HFLOW_RUN_ID=<run_id>`` (typical after SIGKILL
+    # before the attempt row was updated). Scan those inactive runs too.
+    if not tid_to_run and not known_inactive and list_terminals_fn is None:
         return [], []
 
     caller_tid = os.environ.get("HC_TERMINAL_ID", "").strip()
@@ -1543,12 +1620,15 @@ def cleanup_orphaned_tmp(
     root is eligible. Active paths, live worktrees they reference, symlinks,
     and entries newer than ``max_age_hours`` stay. ``hflow-ui-probe-*`` and
     ``hflow-ui-pub-*`` follow the same age rule, including ``max_age_hours == 0``,
-    and are not given extra retention. A non-probe directory that contains a
-    git worktree referenced by ``active_paths`` is skipped even when it is old.
+    and are not given extra retention. Any non-probe directory that contains a
+    git worktree is skipped (``reason=git_worktree``) before symlink, mtime, or
+    size walks, so a hydrated checkout is never blind-deleted. Active paths are
+    still reported as ``active`` or ``active_worktree``.
     """
     age_limit = _nonnegative(max_age_hours)
     scan_dirs = _default_tmp_dirs() if tmp_dirs is None else _dedupe_dirs(list(tmp_dirs))
     protected = [Path(path) for path in (active_paths or ()) if str(path).strip()]
+    protected_exact, protected_ancestors = _build_protected_index(protected)
     removed: list[str] = []
     skipped: list[dict[str, str]] = []
     errors: list[str] = []
@@ -1583,23 +1663,30 @@ def cleanup_orphaned_tmp(
             if not child.is_dir() and not child.is_file():
                 skipped.append({"path": str(child), "reason": "unsupported"})
                 continue
-            if _overlaps(child, protected):
+            if _overlaps_indexed(child, protected_exact, protected_ancestors):
                 reason = "active"
                 if not _is_probe_or_pub(child.name) and child.is_dir() and _contains_git_worktree(child):
                     reason = "active_worktree"
                 skipped.append({"path": str(child), "reason": reason})
                 continue
-            link = _find_symlink(child)
-            if link is not None:
-                errors.append(f"skip symlink: {link}")
-                skipped.append({"path": str(child), "reason": "symlink"})
+            # Refuse before any content walk. Hydrated worktrees contain
+            # node_modules symlinks and tens of thousands of files.
+            if (
+                not _is_probe_or_pub(child.name)
+                and child.is_dir()
+                and _contains_git_worktree(child)
+            ):
+                skipped.append({"path": str(child), "reason": "git_worktree"})
                 continue
             try:
-                newest = _newest_mtime(child)
-                size = _tree_size(child)
+                link, newest, size = _scan_tree_once(child)
             except OSError as exc:
                 errors.append(f"stat failed: {child}: {exc}")
                 skipped.append({"path": str(child), "reason": "stat"})
+                continue
+            if link is not None:
+                errors.append(f"skip symlink: {link}")
+                skipped.append({"path": str(child), "reason": "symlink"})
                 continue
             age_secs = max(0.0, now - newest)
             # max_age_hours == 0 cleans every eligible entry, including probe/pub.
@@ -1765,29 +1852,42 @@ def _read_only_ledger(db_path: Path) -> tuple[Any, list[str], bool]:
         uri = f"{target.resolve().as_uri()}?mode=ro"
         connection = sqlite3.connect(uri, uri=True, timeout=5)
         connection.row_factory = sqlite3.Row
-        run_rows = connection.execute("SELECT run_id, status, summary FROM runs").fetchall()
+        run_cols = {
+            str(row["name"])
+            for row in connection.execute("PRAGMA table_info(runs)").fetchall()
+        }
+        run_wanted = ["run_id", "status", "summary"]
+        for extra_col in ("repo_path", "base_sha", "target_ref", "updated_at"):
+            if extra_col in run_cols:
+                run_wanted.append(extra_col)
+        run_rows = connection.execute(
+            f"SELECT {', '.join(run_wanted)} FROM runs"
+        ).fetchall()
         att_cols = {
             str(r["name"])
             for r in connection.execute("PRAGMA table_info(attempts)").fetchall()
         }
         wanted_cols = ["run_id", "work_dir"]
-        for extra_col in ("terminal_id", "host", "status"):
+        for extra_col in ("terminal_id", "host", "status", "branch"):
             if extra_col in att_cols:
                 wanted_cols.append(extra_col)
         attempt_rows = connection.execute(f"SELECT {', '.join(wanted_cols)} FROM attempts").fetchall()
-        runs = [
-            {
+        runs = []
+        for row in run_rows:
+            record = {
                 "run_id": str(row["run_id"] or ""),
                 "status": str(row["status"] or ""),
                 "summary": str(row["summary"] or ""),
             }
-            for row in run_rows
-        ]
+            for extra_col in ("repo_path", "base_sha", "target_ref", "updated_at"):
+                if extra_col in run_cols:
+                    record[extra_col] = str(row[extra_col] or "")
+            runs.append(record)
         attempts: dict[str, list[dict[str, Any]]] = {}
         for row in attempt_rows:
             run_id = str(row["run_id"] or "")
             rec: dict[str, Any] = {"work_dir": str(row["work_dir"] or "")}
-            for extra_col in ("terminal_id", "host", "status"):
+            for extra_col in ("terminal_id", "host", "status", "branch"):
                 if extra_col in att_cols:
                     rec[extra_col] = str(row[extra_col] or "")
             attempts.setdefault(run_id, []).append(rec)
@@ -1923,7 +2023,11 @@ def _active_runs(
         run_id = str(run.get("run_id") or "").strip()
         if status not in ACTIVE_RUN_STATUSES or not run_id:
             continue
-        if status == "running" and runs_dirs and _dead_coordinator_run(runs_dirs, run_id):
+        if status in ("running", "paused") and runs_dirs and _dead_coordinator_run(
+            runs_dirs,
+            run_id,
+            updated_at=str(run.get("updated_at") or ""),
+        ):
             continue
         active_ids.append(run_id)
         worktrees.extend(_summary_work_dirs(run.get("summary")))
@@ -2365,6 +2469,314 @@ def _empty_report(summary: str, *, dry_run: bool, errors: list[str] | None = Non
     )
 
 
+def _list_ledger_runs(ledger: Any) -> tuple[list[dict[str, Any]], str]:
+    if ledger is None or not hasattr(ledger, "list_runs"):
+        return [], ""
+    try:
+        try:
+            runs = ledger.list_runs(limit=1_000_000)
+        except TypeError:
+            runs = ledger.list_runs()
+    except Exception as exc:
+        return [], str(exc)
+    return [run for run in runs or [] if isinstance(run, dict)], ""
+
+
+def _attempt_rows(ledger: Any, run_id: str) -> list[dict[str, Any]]:
+    if ledger is None or not hasattr(ledger, "list_attempts"):
+        return []
+    try:
+        rows = ledger.list_attempts(run_id)
+    except Exception:
+        return []
+    return [row for row in rows or [] if isinstance(row, dict)]
+
+
+def _gc_path(value: str) -> str:
+    """Canonicalize a checkout path without following a symlink at the leaf.
+
+    Git reports macOS temp worktrees under ``/private/var`` even when the
+    ledger stored ``/var``. Resolving a non-symlink path lets ``plan_run_git_gc``
+    match that registration. A symlink leaf stays unresolved so it remains unsafe.
+    """
+    text = str(value or "").strip()
+    if not text:
+        return ""
+    path = Path(text).expanduser()
+    if path.is_symlink():
+        try:
+            return str(path.absolute())
+        except OSError:
+            return text
+    try:
+        return str(path.resolve(strict=False))
+    except OSError:
+        return str(path)
+
+
+def _run_target_branch(run: dict[str, Any]) -> str:
+    spec = run.get("spec")
+    if isinstance(spec, dict):
+        branch = str(spec.get("target_branch") or "").strip()
+        if branch:
+            return branch
+    target = str(run.get("target_ref") or "").strip()
+    return target or "main"
+
+
+def _repo_git_snapshot(repo_path: str) -> tuple[set[str], set[str]] | None:
+    """Capture a repo's live worktree paths and managed branch refs once per prune pass."""
+    repo = Path(repo_path)
+    if not repo.is_dir() or repo.is_symlink():
+        return None
+    try:
+        wt_res = subprocess.run(
+            ["git", "-C", repo_path, "worktree", "list", "--porcelain"],
+            stdin=subprocess.DEVNULL, capture_output=True, text=True, errors="replace", timeout=10,
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+    if wt_res.returncode != 0:
+        return None
+    registered: set[str] = set()
+    branches: set[str] = set()
+    main_roots = {repo_path, _gc_path(repo_path)}
+    for line in (wt_res.stdout or "").splitlines():
+        if line.startswith("worktree "):
+            raw = line[len("worktree "):].strip()
+            norm = _gc_path(raw) if raw else ""
+            if raw and raw not in main_roots and norm not in main_roots:
+                registered.add(raw)
+                registered.add(norm)
+        elif line.startswith("branch refs/heads/"):
+            name = line[len("branch refs/heads/"):].strip()
+            if name.startswith(("hf-", "opc/")):
+                branches.add(name)
+    try:
+        ref_res = subprocess.run(
+            ["git", "-C", repo_path, "for-each-ref", "--format=%(refname:short)", "refs/heads/hf-*", "refs/heads/opc/*"],
+            stdin=subprocess.DEVNULL, capture_output=True, text=True, errors="replace", timeout=10,
+        )
+        if ref_res.returncode == 0:
+            for line in (ref_res.stdout or "").splitlines():
+                name = line.strip()
+                if name:
+                    branches.add(name)
+    except (OSError, subprocess.TimeoutExpired):
+        pass
+    return registered, branches
+
+
+def _plan_inactive_git_gc(
+    ledger: Any,
+    *,
+    active_ids: set[str],
+    protected: set[str],
+    errors: list[str],
+) -> tuple[list[PruneItem], list[Any], list[str]]:
+    """Plan safe git worktree removal for inactive and dead-coordinator runs.
+
+    ``awaiting_closeout`` and live ``running``/``paused`` runs stay in
+    ``active_ids`` and are not candidates. ``discard_unmerged`` is false, so a
+    checkout with unique commits or dirty tracked changes is kept. A missing
+    repository is skipped and does not fail the rest of prune.
+    """
+    from . import worktree_gc
+
+    runs, list_error = _list_ledger_runs(ledger)
+    if list_error:
+        errors.append(f"git gc plan failed: {list_error}")
+        return [], [], []
+    items: list[PruneItem] = []
+    plans: list[Any] = []
+    repos: list[str] = []
+    seen_repo: set[str] = set()
+    active_paths = {_gc_path(path) for path in protected if str(path).strip()}
+    repo_snapshots: dict[str, tuple[set[str], set[str]] | None] = {}
+    candidates: list[tuple[str, str, list[dict[str, Any]], str, str, list[tuple[str, str]] | None]] = []
+    for run in runs:
+        run_id = str(run.get("run_id") or "").strip()
+        status = str(run.get("status") or "").strip().lower()
+        if not run_id or run_id in active_ids or status == "awaiting_closeout":
+            continue
+        repo = str(run.get("repo_path") or "").strip()
+        if not repo:
+            continue
+        gc_repo = _gc_path(repo)
+        if gc_repo not in repo_snapshots:
+            repo_snapshots[gc_repo] = _repo_git_snapshot(gc_repo)
+        snapshot = repo_snapshots[gc_repo]
+        if snapshot is None:
+            continue
+        if gc_repo not in seen_repo:
+            seen_repo.add(gc_repo)
+            repos.append(gc_repo)
+        summary = _summary_dict(run.get("summary"))
+        extra: list[tuple[str, str]] = []
+        work_dir = summary.get("work_dir")
+        if isinstance(work_dir, str) and work_dir.strip():
+            branch = str(summary.get("work_branch") or summary.get("branch") or "")
+            extra.append((_gc_path(work_dir), branch))
+        attempts: list[dict[str, Any]] = []
+        for row in _attempt_rows(ledger, run_id):
+            copied = dict(row)
+            if str(copied.get("work_dir") or "").strip():
+                copied["work_dir"] = _gc_path(str(copied["work_dir"]))
+            attempts.append(copied)
+        registered_paths, managed_branches = snapshot
+        has_candidate = any(
+            (
+                br.startswith(("hf-", "opc/"))
+                and (
+                    br in managed_branches
+                    or (wd and wd != gc_repo and (wd in registered_paths or os.path.lexists(wd)))
+                )
+            )
+            for wd, br in (
+                *extra,
+                *((str(a.get("work_dir") or ""), str(a.get("branch") or "")) for a in attempts),
+            )
+        )
+        if not has_candidate:
+            continue
+        candidates.append((
+            run_id, gc_repo, attempts, _run_target_branch(run), str(run.get("base_sha") or ""), extra or None,
+        ))
+
+    def _plan_one(
+        entry: tuple[str, str, list[dict[str, Any]], str, str, list[tuple[str, str]] | None],
+    ) -> tuple[str, list[Any]]:
+        run_id, gc_repo, attempts, target_branch, base_sha, extra = entry
+        try:
+            return run_id, worktree_gc.plan_run_git_gc(
+                gc_repo,
+                attempts,
+                run_id=run_id,
+                target_branch=target_branch,
+                base_sha=base_sha,
+                discard_unmerged=False,
+                active_paths=active_paths,
+                extra_worktrees=extra,
+            )
+        except OSError:
+            return run_id, []
+
+    if len(candidates) <= 1:
+        planned_batches = [_plan_one(entry) for entry in candidates]
+    else:
+        from concurrent.futures import ThreadPoolExecutor
+
+        with ThreadPoolExecutor(max_workers=min(8, len(candidates))) as pool:
+            planned_batches = list(pool.map(_plan_one, candidates))
+    for run_id, run_plans in planned_batches:
+        for plan in run_plans:
+            if plan.action not in ("remove", "prune_stale"):
+                continue
+            items.append(PruneItem(
+                kind="git_worktree",
+                path=str(plan.worktree_path),
+                size_bytes=0,
+                age_secs=0.0,
+                reason=str(plan.reason or plan.action),
+                run_id=run_id,
+            ))
+            plans.append(plan)
+    return items, plans, repos
+
+
+def _apply_git_gc(plans: list[Any], repos: list[str], errors: list[str]) -> int:
+    """Remove planned worktrees, delete merged branches, and prune stale registrations."""
+    from . import worktree_gc
+
+    removed: set[str] = set()
+    if plans:
+        report = worktree_gc.apply_run_git_gc(plans)
+        errors.extend(str(item) for item in report.errors)
+        removed.update(str(path) for path in report.removed_worktrees)
+        removed.update(str(path) for path in report.pruned_registrations)
+    for repo in repos:
+        try:
+            stale = worktree_gc.prune_stale_registrations(repo)
+        except OSError as exc:
+            errors.append(f"git worktree prune failed: {repo}: {exc}")
+            continue
+        removed.update(str(path) for path in stale)
+    return len(removed)
+
+
+def _dead_run_ids(ledger: Any, runs_dirs: list[Path]) -> list[str]:
+    runs, _error = _list_ledger_runs(ledger)
+    found: list[str] = []
+    for run in runs:
+        status = str(run.get("status") or "").strip().lower()
+        run_id = str(run.get("run_id") or "").strip()
+        if status not in ("running", "paused") or not run_id:
+            continue
+        if _dead_coordinator_run(
+            runs_dirs,
+            run_id,
+            updated_at=str(run.get("updated_at") or ""),
+        ):
+            found.append(run_id)
+    return found
+
+
+def _reconcile_dead_coordinator_runs(
+    *,
+    opened: Any,
+    writable: Any,
+    db_paths: list[Path],
+    runs_dirs: list[Path],
+    close_terminals: bool,
+    close_terminal_fn: Callable[[str], bool] | None,
+    list_terminals_fn: Callable[[], list[dict[str, Any]]] | None,
+    errors: list[str],
+    failed_terminal_runs: set[str] | None = None,
+) -> list[str]:
+    """Cancel dead-coordinator runs on a writable ledger. No-op when none are dead."""
+    if not _dead_run_ids(opened if opened is not None else writable, runs_dirs):
+        return []
+    from . import worktree_gc
+
+    targets: list[Any] = []
+    if writable is not None and hasattr(writable, "cancel_run"):
+        targets.append(writable)
+    else:
+        from .ledger import Ledger
+
+        for db_path in db_paths:
+            if db_path.is_symlink() or not db_path.is_file():
+                continue
+            try:
+                targets.append(Ledger(db_path, db_path.parent / "runs"))
+            except Exception as exc:
+                errors.append(f"reconcile dead runs failed: {db_path}: {exc}")
+    reconciled: list[str] = []
+    for target in targets:
+        try:
+            report = worktree_gc.reconcile_dead_runs(
+                target,
+                runs_dirs,
+                apply=True,
+                close_terminals=close_terminals,
+                close_terminal_fn=close_terminal_fn if close_terminals else None,
+                list_terminals_fn=list_terminals_fn,
+            )
+        except Exception as exc:
+            errors.append(f"reconcile dead runs failed: {exc}")
+            continue
+        errors.extend(str(item) for item in report.get("errors") or [])
+        if failed_terminal_runs is not None:
+            for failed_rid in report.get("failed_terminal_runs") or []:
+                if failed_rid:
+                    failed_terminal_runs.add(str(failed_rid))
+        for run_id in report.get("reconciled_runs") or []:
+            text = str(run_id)
+            if text and text not in reconciled:
+                reconciled.append(text)
+    return reconciled
+
+
 def _collect(
     policy: PrunePolicy,
     *,
@@ -2454,6 +2866,8 @@ def _collect(
         if _protected_path(work):
             protected.add(str(work))
 
+    git_plans: list[Any] = []
+    git_repos: list[str] = []
     if policy.include_tmp:
         tmp_result = cleanup_orphaned_tmp(
             tmp_dirs=policy.tmp_dirs,
@@ -2472,6 +2886,13 @@ def _collect(
                     reason=str(raw.get("reason") or "orphaned_tmp"),
                     run_id=str(raw.get("run_id") or ""),
                 ))
+        git_items, git_plans, git_repos = _plan_inactive_git_gc(
+            opened,
+            active_ids=active_set,
+            protected=protected,
+            errors=errors,
+        )
+        items.extend(git_items)
 
     if policy.include_terminals:
         # awaiting_closeout runs no longer have active coding-agent workers; only live running/paused
@@ -2529,25 +2950,58 @@ def _collect(
         items.extend(fin_items)
 
     deleted = 0
+    reconciled_runs: list[str] = []
     if apply:
         deleted, reclaimed, apply_errors = _apply_run_items(items)
         errors.extend(apply_errors)
         tmp_items = [item for item in items if item.kind == "tmp"]
         deleted += len(tmp_items)
         reclaimed += sum(max(0, item.size_bytes) for item in tmp_items)
-        closer = close_terminal_fn or _default_close_terminal
+        raw_closer = close_terminal_fn or _default_close_terminal
+        closed_ids: set[str] = set()
+
+        def close_once(tid: str) -> bool:
+            if tid in closed_ids:
+                return True
+            closed_now = raw_closer(tid)
+            if closed_now is False:
+                return False
+            closed_ids.add(tid)
+            return True
+
+        failed_terminal_runs: set[str] = set()
         for item in items:
             if item.kind != "orphan_terminal":
                 continue
             try:
-                closed = closer(item.path)
+                closed = close_once(item.path)
             except Exception as exc:
                 errors.append(f"close orphan terminal failed: {item.path}: {exc}")
+                if item.run_id:
+                    failed_terminal_runs.add(item.run_id)
                 continue
             if closed is False:
                 errors.append(f"close orphan terminal failed: {item.path}")
+                if item.run_id:
+                    failed_terminal_runs.add(item.run_id)
             else:
                 deleted += 1
+        reconciled_runs = _reconcile_dead_coordinator_runs(
+            opened=opened,
+            writable=ledger,
+            db_paths=db_paths,
+            runs_dirs=runs_dirs,
+            close_terminals=bool(policy.include_terminals),
+            close_terminal_fn=close_once,
+            list_terminals_fn=list_terminals_fn,
+            errors=errors,
+            failed_terminal_runs=failed_terminal_runs,
+        )
+        safe_git_plans = [
+            plan for plan in git_plans
+            if not (getattr(plan, "run_id", "") and getattr(plan, "run_id", "") in failed_terminal_runs)
+        ]
+        deleted += _apply_git_gc(safe_git_plans, git_repos, errors)
         finished_items = [item for item in items if item.kind == "finished_terminal"]
         if finished_items:
             remover = rm_terminal_fn or _default_rm_terminal
@@ -2617,6 +3071,7 @@ def _collect(
         summary="prune apply" if apply else "prune dry-run",
         stale_deliveries=stale_deliveries,
         reaped_delivery_ids=reaped_delivery_ids,
+        reconciled_runs=reconciled_runs,
     )
 
 
@@ -2705,6 +3160,10 @@ def format_prune_report(report: PruneReport) -> str:
             detail = f"  {item.reason}" if item.reason else ""
             run = f"  (run={item.run_id})" if item.run_id else ""
             lines.append(f"  {item.kind:<18} {item.path}{detail}{run}")
+        elif item.kind == "git_worktree":
+            lines.append(
+                f"  {item.kind:<16} {item.path}  (run={item.run_id}, {item.reason})"
+            )
         else:
             lines.append(f"  {item.kind:<16} {item.size_bytes / (1024 * 1024):8.2f} MB  {item.path}")
     if report.stale_deliveries:
@@ -2724,6 +3183,8 @@ def format_prune_report(report: PruneReport) -> str:
             lines.append("reaped deliveries: " + ", ".join(report.reaped_delivery_ids))
     if report.skipped_active_runs:
         lines.append("skipped active runs: " + ", ".join(report.skipped_active_runs))
+    if report.reconciled_runs:
+        lines.append("reconciled dead runs: " + ", ".join(report.reconciled_runs))
     if report.errors:
         lines.extend(f"  error: {err}" for err in report.errors)
     return "\n".join(lines)
