@@ -91,6 +91,23 @@ class ExecutorManifestTests(unittest.TestCase):
         output = executor_manifest.get_output_spec("codex", **options)
         self.assertEqual(output.json_envelope, "codex-jsonl")
         self.assertIn("turn_context.model", output.model_fields)
+        omp = executor_manifest.get_executor_manifest("omp", **options)
+        omp_sources = {
+            (source.kind, source.path, source.parser, source.cost, source.role)
+            for source in omp.discovery_sources
+        }
+        self.assertIn(
+            ("file", "$HOME/.omp/agent/models.db", "omp_models_db_watermark", "local", "fingerprint"),
+            omp_sources,
+        )
+        self.assertIn(
+            ("file", "$HOME/.omp/agent/models.yml", "omp_models_yml", "local", "fingerprint"),
+            omp_sources,
+        )
+        self.assertIn(
+            ("config", "$HOME/.omp/agent/config.yml", "omp_config_yml", "local", "default"),
+            omp_sources,
+        )
         self.assertEqual(executor_manifest.get_headless_required_flags("unknown", **options), ())
         self.assertEqual(executor_manifest.get_forbidden_argv("unknown", **options), ())
         self.assertIsNone(executor_manifest.get_isolation_spec("unknown", **options))

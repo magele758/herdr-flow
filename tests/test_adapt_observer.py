@@ -594,6 +594,253 @@ class AdaptFingerprintTests(unittest.TestCase):
         self.assertRegex(snapshot["fingerprint"], r"^[0-9a-f]{64}$")
         self.assertEqual({path.name: path.read_bytes() for path in db.parent.iterdir()}, original)
 
+    def test_omp_yml_custom_models_skip_unauthoritative_db_rows(self) -> None:
+        agent = self.home / ".omp" / "agent"
+        agent.mkdir(parents=True)
+        db = agent / "models.db"
+        with closing(sqlite3.connect(db)) as conn:
+            conn.execute(
+                "CREATE TABLE model_cache (provider_id TEXT, authoritative INTEGER, models_hash TEXT, timestamp INTEGER)"
+            )
+            conn.executemany("INSERT INTO model_cache VALUES (?, ?, ?, ?)", [
+                ("ollama", 0, "builtin-hash", 1),
+                ("huggingface", 1, "", 2),
+                ("openrouter", 1, "hash-live", 3),
+            ])
+            conn.commit()
+        models_yml = "\n".join([
+            "providers:",
+            "  openrouter:",
+            "    apiKey: fixture-private-value",
+            "    baseUrl: https://example.test/v1",
+            "    models:",
+            "      - id: example-a",
+            "        name: Example A",
+            "        contextWindow: 128000",
+            "        reasoning: true",
+            "        thinkingLevelMap:",
+            "          low: low",
+            "          high: high",
+            "          off: null",
+            "      - id: openrouter/example-b",
+            "        contextWindow: 8192",
+            "  huggingface:",
+            "    models:",
+            "      - id: example-c",
+            "        thinking:",
+            "          - medium",
+            "",
+        ])
+        (agent / "models.yml").write_text(models_yml, encoding="utf-8")
+        (agent / "config.yml").write_text(
+            "modelRoles:\n  default: openrouter/example-a # selected\n",
+            encoding="utf-8",
+        )
+        original = adapt_hooks.collect_cli_fingerprint("omp", env=self.env)
+        self.assertNotEqual(original["status"], "snapshot_unconfirmed")
+        self.assertFalse(original["complete"])
+        expected = [
+            {
+                "model_id": "openrouter/example-a", "context_tokens": 128000,
+                "supported_efforts": ["high", "low"],
+            },
+            {"model_id": "openrouter/example-b", "context_tokens": 8192},
+            {"model_id": "huggingface/example-c", "supported_efforts": ["medium"]},
+        ]
+        self.assertEqual(original["entries"], adapt_hooks._canonical_entries(expected))
+        self.assertEqual(original["fingerprint"], adapt_hooks._digest({
+            "models": original["entries"],
+            "watermarks": [{
+                "provider_id": "openrouter", "authoritative": True, "models_hash": "hash-live",
+            }],
+            "default_model": "openrouter/example-a",
+        }))
+        rendered = json.dumps(original)
+        self.assertNotIn("fixture-private-value", rendered)
+        self.assertNotIn("example.test", rendered)
+        self.assertNotIn("builtin-hash", rendered)
+
+        with closing(sqlite3.connect(db)) as conn:
+            conn.execute("UPDATE model_cache SET timestamp = 99")
+            conn.commit()
+        self.assertEqual(adapt_hooks.collect_cli_fingerprint("omp", env=self.env)["fingerprint"], original["fingerprint"])
+        first = adapt_hooks.run_post_task_check("omp", hflow_home=self.hflow_home, env=self.env)
+        self.assertTrue(first["changed"])
+
+        (agent / "models.yml").write_text(
+            models_yml + "      - id: example-d\n        contextWindow: 4096\n",
+            encoding="utf-8",
+        )
+        added = adapt_hooks.run_post_task_check("omp", hflow_home=self.hflow_home, env=self.env)
+        self.assertTrue(added["changed"])
+        self.assertIn(
+            ("model_added", "huggingface/example-d"),
+            [(event["kind"], event["model_id"]) for event in added["events"]],
+        )
+        persisted = json.dumps(adapt_hooks.list_adapt_events(hflow_home=self.hflow_home))
+        self.assertNotIn("fixture-private-value", persisted)
+        self.assertNotIn("example.test", persisted)
+
+    def test_omp_home_overrides_select_agent_dir(self) -> None:
+        ignored = self.home / ".omp" / "agent"
+        ignored.mkdir(parents=True)
+        (ignored / "models.yml").write_text(
+            "providers:\n  openrouter:\n    models:\n      - id: example-ignored\n",
+            encoding="utf-8",
+        )
+        omp_home = self.home / "omp-home"
+        agent = omp_home / "agent"
+        agent.mkdir(parents=True)
+        (agent / "config.yml").write_text(
+            "modelRoles:\n  default: huggingface/example-home\n",
+            encoding="utf-8",
+        )
+        env = {**self.env, "OMP_HOME": str(omp_home)}
+        via_home = adapt_hooks.collect_cli_fingerprint("omp", env=env)
+        self.assertEqual(via_home["entries"], adapt_hooks._canonical_entries([
+            {"model_id": "huggingface/example-home"},
+        ]))
+        coding = self.home / "coding-agent"
+        coding.mkdir()
+        (coding / "models.json").write_text(json.dumps({
+            "providers": {"openrouter": {"apiKey": "fixture-private-value", "models": [
+                {"id": "example-coding", "contextWindow": 1024},
+            ]}},
+        }), encoding="utf-8")
+        via_coding = adapt_hooks.collect_cli_fingerprint("omp", env={**env, "OMP_CODING_AGENT_DIR": str(coding)})
+        self.assertEqual(via_coding["entries"], adapt_hooks._canonical_entries([
+            {"model_id": "openrouter/example-coding", "context_tokens": 1024},
+        ]))
+        self.assertNotIn("fixture-private-value", json.dumps(via_coding))
+        self.assertNotEqual(via_coding["scope_id"], via_home["scope_id"])
+        self.assertNotIn("example-ignored", json.dumps(via_coding))
+
+    def test_grok_dict_cache_projects_info_efforts_and_hidden(self) -> None:
+        directory = self.home / "grok-dict"
+        directory.mkdir()
+        cache = directory / "models_cache.json"
+        payload = {
+            "models": {
+                "grok-example": {"info": {
+                    "context_window": 256000,
+                    "reasoning_efforts": [{"id": "high"}, {"id": "low"}],
+                    "hidden": False,
+                }},
+                "grok-secret": {"info": {
+                    "id": "grok-secret", "hidden": True, "credentials": "fixture-private-value",
+                }},
+            },
+            "identity": "fixture-account",
+        }
+        cache.write_text(json.dumps(payload), encoding="utf-8")
+        result = adapt_hooks.collect_cli_fingerprint("grok", env={**self.env, "GROK_HOME": str(directory)})
+        self.assertNotEqual(result["status"], "snapshot_unconfirmed")
+        self.assertEqual(result["fingerprint"], adapt_hooks.compute_semantic_fingerprint([
+            {
+                "model_id": "grok-example", "context_tokens": 256000,
+                "supported_efforts": ["high", "low"],
+            },
+            {"model_id": "grok-secret", "visibility": "hide"},
+        ]))
+        rendered = json.dumps(result)
+        self.assertNotIn("fixture-private-value", rendered)
+        self.assertNotIn("fixture-account", rendered)
+
+    def test_cursor_model_id_and_selection_history_drop_placeholders(self) -> None:
+        directory = self.home / "cursor-real"
+        directory.mkdir()
+        cache = directory / "cli-config.json"
+        payload = {
+            "selectedModel": {"modelId": "openrouter/model-a"},
+            "model": {"displayModelId": "huggingface/model-b"},
+            "modelSelectionHistory": [
+                "auto", "huggingface/model-c", {"modelId": "openrouter/model-d"}, "default",
+            ],
+            "credentials": "fixture-private-value",
+        }
+        cache.write_text(json.dumps(payload), encoding="utf-8")
+        result = adapt_hooks.collect_cli_fingerprint(
+            "cursor-agent", env={**self.env, "CURSOR_CONFIG_DIR": str(directory)},
+        )
+        self.assertNotEqual(result["status"], "snapshot_unconfirmed")
+        self.assertEqual(result["fingerprint"], adapt_hooks.compute_semantic_fingerprint([
+            {"model_id": model} for model in (
+                "openrouter/model-a", "huggingface/model-b", "huggingface/model-c", "openrouter/model-d",
+            )
+        ]))
+        self.assertNotIn("fixture-private-value", json.dumps(result))
+        self.assertNotIn('"auto"', json.dumps(result["entries"]))
+
+    def test_agy_settings_model_is_fingerprinted(self) -> None:
+        directory = self.home / ".gemini" / "antigravity-cli"
+        directory.mkdir(parents=True)
+        (directory / "settings.json").write_text(json.dumps({
+            "model": "gemini-example-xhigh", "apiKey": "fixture-private-value",
+        }), encoding="utf-8")
+        result = adapt_hooks.collect_cli_fingerprint("agy", env=self.env)
+        self.assertNotEqual(result["status"], "snapshot_unconfirmed")
+        self.assertFalse(result["complete"])
+        self.assertEqual(result["fingerprint"], adapt_hooks.compute_semantic_fingerprint([
+            {"model_id": "gemini-example-xhigh"},
+        ]))
+        self.assertNotIn("fixture-private-value", json.dumps(result))
+        (directory / "settings.json").write_text(json.dumps({"model": "Gemini Example (High)"}), encoding="utf-8")
+        labeled = adapt_hooks.collect_cli_fingerprint("agy", env=self.env)
+        self.assertEqual(labeled["fingerprint"], adapt_hooks.compute_semantic_fingerprint([
+            {"model_id": "Gemini-Example-High"},
+        ]))
+
+    def test_omp_same_indent_model_list(self) -> None:
+        agent = self.home / ".omp" / "agent"
+        agent.mkdir(parents=True)
+        (agent / "models.yml").write_text(
+            "providers:\n"
+            "  openrouter:\n"
+            "    apiKey: fixture-private-value\n"
+            "    models:\n"
+            "    - id: example-same\n"
+            "      contextWindow: 2048\n"
+            "  huggingface:\n"
+            "    models:\n"
+            "    - id: example-next\n",
+            encoding="utf-8",
+        )
+        result = adapt_hooks.collect_cli_fingerprint("omp", env=self.env)
+        self.assertEqual(result["entries"], adapt_hooks._canonical_entries([
+            {"model_id": "openrouter/example-same", "context_tokens": 2048},
+            {"model_id": "huggingface/example-next"},
+        ]))
+        self.assertNotIn("fixture-private-value", json.dumps(result))
+
+    def test_claude_metadata_tail_keeps_settings_and_stats(self) -> None:
+        directory = self.home / "claude-meta"
+        projects = directory / "projects" / "fixture"
+        projects.mkdir(parents=True)
+        (directory / "settings.json").write_text(json.dumps({
+            "model": "claude-example-a", "env": {"ANTHROPIC_API_KEY": "fixture-private-value"},
+        }), encoding="utf-8")
+        (directory / "stats-cache.json").write_text(json.dumps({
+            "modelUsage": {"huggingface/model-b": {"inputTokens": 4}},
+        }), encoding="utf-8")
+        session = projects / "latest.jsonl"
+        session.write_text("\n".join([
+            json.dumps({"type": "api-request", "id": "req-example"}),
+            json.dumps({"type": "cost-state", "cost": 0}),
+            json.dumps({"type": "last-prompt", "prompt": "fixture-prose"}),
+            "",
+        ]), encoding="utf-8")
+        env = {**self.env, "CLAUDE_CONFIG_DIR": str(directory)}
+        result = adapt_hooks.collect_cli_fingerprint("claude", env=env)
+        self.assertNotEqual(result["status"], "snapshot_unconfirmed")
+        self.assertEqual(result["fingerprint"], adapt_hooks.compute_semantic_fingerprint([
+            {"model_id": "claude-example-a"}, {"model_id": "huggingface/model-b"},
+        ]))
+        rendered = json.dumps(result)
+        self.assertNotIn("fixture-private-value", rendered)
+        self.assertNotIn("fixture-prose", rendered)
+        session.write_text("\n", encoding="utf-8")
+        self.assertEqual(adapt_hooks.collect_cli_fingerprint("claude", env=env)["status"], "snapshot_unconfirmed")
+
 
 class AdaptSchedulingTests(unittest.TestCase):
     def setUp(self) -> None:
@@ -998,6 +1245,26 @@ class AdaptSchedulingTests(unittest.TestCase):
             env={"CODEX_HOME": str(self.hflow_home / "missing-codex")},
         )
         self.assertEqual(res["events"], [])
+
+    def test_executor_stdout_plain_text_is_screen_and_json_stays_jsonl(self) -> None:
+        from hflow.executor import HerdrFleetWorkerExecutor
+
+        observer = adapt_observer.get_global_observer()
+        observer.drain()
+        exe = HerdrFleetWorkerExecutor.__new__(HerdrFleetWorkerExecutor)
+        exe.spec = type("Spec", (), {"run_id": "run-out"})()
+        handle = {"runner": "codex", "name": "shard-out"}
+        exe._observe_captured_output(
+            handle,
+            stdout=(
+                '{"type": "error", "code": "model_not_found"}\n'
+                "Tip: Cursor CLI is now Grok Build\n"
+            ),
+        )
+        drained = [event for event in observer.drain() if event.run_id == "run-out"]
+        self.assertTrue(any(event.source == "jsonl" and event.signal_kind == "model_missing" for event in drained))
+        self.assertTrue(any(event.source == "screen" and event.signal_kind == "dialect_banner" for event in drained))
+        self.assertFalse(any(event.source == "stdout" for event in drained))
 
 
 if __name__ == "__main__":

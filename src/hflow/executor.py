@@ -1601,16 +1601,15 @@ class HerdrFleetWorkerExecutor:
         except Exception:
             return
 
-        def _feed_lines(blob: str, plain_source: str) -> None:
+        def _feed_lines(blob: str, plain_source: str, *, parse_jsonl: bool) -> None:
             if not isinstance(blob, str) or not blob.strip():
                 return
-            allow_jsonl = plain_source != "screen"
             plain: list[str] = []
             for line in blob.splitlines():
                 stripped = line.strip()
                 if not stripped:
                     continue
-                if allow_jsonl and stripped.startswith("{") and stripped.endswith("}"):
+                if parse_jsonl and stripped.startswith("{") and stripped.endswith("}"):
                     try:
                         observer.observe_jsonl_line(stripped, **ctx)
                     except Exception:
@@ -1624,13 +1623,13 @@ class HerdrFleetWorkerExecutor:
                     pass
 
         try:
-            _feed_lines(stdout, "stdout")
+            _feed_lines(stdout, "screen", parse_jsonl=True)
             if isinstance(stderr, str) and stderr.strip():
                 try:
                     observer.observe_text_chunk(stderr, source="stderr", **ctx)
                 except Exception:
                     pass
-            _feed_lines(text, source)
+            _feed_lines(text, source, parse_jsonl=source != "screen")
         except Exception:
             return
 
