@@ -1253,11 +1253,49 @@ class FormationOrchestrator:
         self._signal_executor_abort()
         raise KeyboardInterrupt(f"Interrupted by signal {signum}")
 
+    def _watchdog_command(self, r_fd: int, run_dir: Path) -> tuple[list[str], dict[str, str]] | None:
+        args = [
+            worktree_gc.WATCHDOG_INTERNAL_FLAG,
+            "--pipe-fd", str(r_fd), "--run-id", self.run_id,
+            "--ledger-db", str(self.ledger.db_path), "--run-dir", str(run_dir),
+            "--caller-tid", os.environ.get("HC_TERMINAL_ID", ""),
+        ]
+        env = dict(os.environ)
+        bundled = getattr(sys.modules.get("hflow"), "HFLOW_BUILD_MANIFEST", None) is not None
+        cli_mod = sys.modules.get("hflow.cli")
+        resolved_entry = str(getattr(cli_mod, "_RESOLVED_CLI_ENTRY", "") or "").strip()
+        raw_argv0 = str(sys.argv[0] or "").strip() if sys.argv else ""
+        candidates: list[Path] = []
+        for raw in (resolved_entry, raw_argv0):
+            if raw and raw != "-c":
+                try:
+                    p = Path(raw).expanduser()
+                    if p.is_file():
+                        candidates.append(p.resolve())
+                except OSError:
+                    continue
+        if bundled:
+            if not candidates:
+                return None
+            return [sys.executable, str(candidates[0]), *args], env
+        # Source checkout: running hflow/cli.py directly breaks relative imports; use -m hflow.cli.
+        for candidate in candidates:
+            if not (candidate.name == "cli.py" and candidate.parent.name == "hflow"):
+                return [sys.executable, str(candidate), *args], env
+        pkg_root = Path(__file__).resolve().parents[1]
+        if not (pkg_root / "hflow" / "cli.py").is_file():
+            return None
+        existing = env.get("PYTHONPATH", "")
+        parts = [p for p in existing.split(os.pathsep) if p]
+        if str(pkg_root) not in parts:
+            parts.insert(0, str(pkg_root))
+        env["PYTHONPATH"] = os.pathsep.join(parts)
+        return [sys.executable, "-m", "hflow.cli", *args], env
+
     def _start_watchdog(self, run_dir: Path) -> tuple[int | None, subprocess.Popen | None]:
         if (
             not self._is_herdr_executor()
             or os.environ.get("HFLOW_DISABLE_WATCHDOG") == "1"
-            or not Path(sys.argv[0]).is_file()
         ):
             return None, None
         try:
@@ -1266,11 +1304,13 @@ class FormationOrchestrator:
             return None, None
         watchdog = None
         try:
+            launch = self._watchdog_command(r_fd, run_dir)
+            if launch is None:
+                return None, None
+            cmd, env = launch
             watchdog = subprocess.Popen(
-                [sys.executable, sys.argv[0], worktree_gc.WATCHDOG_INTERNAL_FLAG,
-                 "--pipe-fd", str(r_fd), "--run-id", self.run_id,
-                 "--ledger-db", str(self.ledger.db_path), "--run-dir", str(run_dir),
-                 "--caller-tid", os.environ.get("HC_TERMINAL_ID", "")],
+                cmd,
+                env=env,
                 start_new_session=True, pass_fds=(r_fd,), stdin=subprocess.DEVNULL,
                 stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
             )
@@ -1342,10 +1382,16 @@ class FormationOrchestrator:
             return
         try:
             path.parent.mkdir(parents=True, exist_ok=True)
-            payload = json.dumps(
-                {"pid": os.getpid(), "run_id": self.run_id, "started_at": utc_now_iso()},
-                ensure_ascii=False,
-            )
+            pid = os.getpid()
+            record: dict[str, Any] = {
+                "pid": pid,
+                "run_id": self.run_id,
+                "started_at": utc_now_iso(),
+            }
+            lstart = worktree_gc.process_start_time(pid)
+            if lstart:
+                record["lstart"] = lstart
+            payload = json.dumps(record, ensure_ascii=False)
             path.write_text(payload + "\n", encoding="utf-8")
         except OSError:
             pass
@@ -1466,23 +1512,19 @@ class FormationOrchestrator:
                     pass
 
     def _close_ledger_workers(self) -> None:
-        """Close live local terminals that the in-memory executor sweep missed."""
+        """Close live local terminals for this run that the in-memory executor sweep missed."""
         if prune is None:
             return
         try:
             attempts = [row for row in self.ledger.list_attempts(self.run_id) if worktree_gc._local_host(row)]
-            ids = {str(row.get("terminal_id") or "").strip() for row in attempts} - {""}
-            if not ids:
-                return
             errors: list[str] = []
-            inventory = [
-                row for row in worktree_gc._inventory(errors)
-                if ids.intersection(prune._terminal_idents(row))
-            ]
-            live_ids = {tid for row in inventory for tid in prune._terminal_idents(row)}
-            attempts = [row for row in attempts if str(row.get("terminal_id") or "").strip() in live_ids]
+            inventory = worktree_gc._inventory(errors)
+            if not errors:
+                live_ids = {tid for row in inventory for tid in prune._terminal_idents(row)}
+                attempts = [row for row in attempts if str(row.get("terminal_id") or "").strip() in live_ids]
             terminals = worktree_gc._terminal_ids(self.run_id, attempts, inventory)
-            worktree_gc._close_terminals(terminals, worktree_gc._watchdog_close, errors)
+            if terminals:
+                worktree_gc._close_terminals(terminals, worktree_gc._watchdog_close, errors)
         except Exception:
             pass
 

@@ -2481,6 +2481,47 @@ class PruneRealGitTests(_IsolatedPruneCase):
         self.assertFalse(any(item.path == str(waiting) for item in applied.items))
         self.assertEqual((dirty / ".gitignore").read_text(encoding="utf-8"), "node_modules\nlocal edit\n")
 
+    def test_prune_no_terminals_skips_terminal_kill_and_failed_close_defers_git_gc(self) -> None:
+        wt_no_term = self.worktree("hf-dead-noterm")
+        self.make_run("run-dead-noterm", "running", wt_no_term, "hf-dead-noterm")
+        self.ledger.update_attempt("att-run-dead-noterm", terminal_id="t-noterm")
+        _write(
+            self.runs / "run-dead-noterm" / "coordinator.pid",
+            json.dumps({"pid": 999999, "run_id": "run-dead-noterm"}).encode("utf-8"),
+        )
+        closed: list[str] = []
+        policy_no_term = self.policy()
+        policy_no_term.include_terminals = False
+        applied_no_term = run_prune(
+            policy_no_term,
+            apply=True,
+            list_terminals_fn=lambda: [_term("t-noterm", state="live", command="HFLOW_RUN_ID=run-dead-noterm grok")],
+            close_terminal_fn=lambda tid: closed.append(tid) or True,
+        )
+        self.assertTrue(applied_no_term.ok, applied_no_term.errors)
+        self.assertEqual(closed, [])
+        self.assertEqual(self.ledger.get_run("run-dead-noterm")["status"], "cancelled")
+
+        # When closing an orphan terminal fails, git GC for that run must be deferred.
+        wt_fail = self.worktree("hf-dead-failclose")
+        self.make_run("run-dead-failclose", "running", wt_fail, "hf-dead-failclose")
+        self.ledger.update_attempt("att-run-dead-failclose", terminal_id="t-stuck")
+        _write(
+            self.runs / "run-dead-failclose" / "coordinator.pid",
+            json.dumps({"pid": 999999, "run_id": "run-dead-failclose"}).encode("utf-8"),
+        )
+        policy_with_term = self.policy()
+        policy_with_term.include_terminals = True
+        applied_fail = run_prune(
+            policy_with_term,
+            apply=True,
+            list_terminals_fn=lambda: [_term("t-stuck", state="live", command="HFLOW_RUN_ID=run-dead-failclose grok")],
+            close_terminal_fn=lambda _tid: False,
+        )
+        self.assertFalse(applied_fail.ok)
+        self.assertTrue(wt_fail.is_dir())
+        self.assertIn("hf-dead-failclose", self.branches())
+
 
 if __name__ == "__main__":
     unittest.main()

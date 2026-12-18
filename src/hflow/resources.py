@@ -935,26 +935,34 @@ def _run_abortable_shell(
     deadline = time.monotonic() + max(0.0, float(timeout_secs))
     aborted = False
     timed_out = False
-    while proc.poll() is None:
-        if stop_event is not None and stop_event.is_set():
-            aborted = True
-            break
-        remaining = deadline - time.monotonic()
-        if remaining <= 0:
-            timed_out = True
-            break
-        slice_s = min(0.15, remaining)
-        if stop_event is not None:
-            if stop_event.wait(slice_s):
+    try:
+        while proc.poll() is None:
+            if stop_event is not None and stop_event.is_set():
                 aborted = True
                 break
-        elif slice_s:
-            time.sleep(slice_s)
-    if aborted or timed_out:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                timed_out = True
+                break
+            slice_s = min(0.15, remaining)
+            if stop_event is not None:
+                if stop_event.wait(slice_s):
+                    aborted = True
+                    break
+            elif slice_s:
+                time.sleep(slice_s)
+        if aborted or timed_out:
+            _kill_process_group(proc)
+    except BaseException:
         _kill_process_group(proc)
-    reader.join(1.0)
-    if proc.stdout is not None:
-        proc.stdout.close()
+        raise
+    finally:
+        reader.join(1.0)
+        if proc.stdout is not None:
+            try:
+                proc.stdout.close()
+            except OSError:
+                pass
     output = holder.get("out", b"")
     if aborted:
         result.status = "error"

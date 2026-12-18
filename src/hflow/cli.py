@@ -19,6 +19,12 @@ import sys
 import time
 from typing import Any
 
+_RESOLVED_CLI_ENTRY = (
+    str(Path(sys.argv[0]).expanduser().resolve())
+    if sys.argv and sys.argv[0] and sys.argv[0] != "-c" and Path(sys.argv[0]).expanduser().is_file()
+    else ""
+)
+
 from . import config_ui, delivery, executor_manifest, graph, model_stack, repo_rules, retro, selftest, ui_verify, v1_driver, viz_tui, viz_web
 from . import adapt_hooks, agy_switch, prune, shadow_sandbox, worktree_gc
 from .comms import EventComms
@@ -3917,6 +3923,14 @@ def main(argv: list[str] | None = None) -> int:
 
     original_cwd = None
     try:
+        global _RESOLVED_CLI_ENTRY
+        if sys.argv and sys.argv[0] and sys.argv[0] != "-c":
+            try:
+                cand = Path(sys.argv[0]).expanduser()
+                if cand.is_file():
+                    _RESOLVED_CLI_ENTRY = str(cand.resolve())
+            except OSError:
+                pass
         if identity.is_worker:
             if not all((identity.run_id, identity.task_id, identity.attempt_id, identity.actor)):
                 raise WorkerForbidden("缺少 Worker 所属的 run、task、attempt 或 actor")
@@ -3952,6 +3966,11 @@ def main(argv: list[str] | None = None) -> int:
             current = threading.current_thread()
             if any(thread is not current and thread.is_alive() and not thread.daemon
                    for thread in threading.enumerate()):
+                if original_cwd is not None:
+                    try:
+                        os.chdir(original_cwd)
+                    except OSError:
+                        pass
                 os._exit(code)
         return code
     finally:

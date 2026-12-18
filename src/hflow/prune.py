@@ -2537,9 +2537,10 @@ def _plan_inactive_git_gc(
             if str(copied.get("work_dir") or "").strip():
                 copied["work_dir"] = _gc_path(str(copied["work_dir"]))
             attempts.append(copied)
+        gc_repo = _gc_path(repo)
         try:
             run_plans = worktree_gc.plan_run_git_gc(
-                _gc_path(repo),
+                gc_repo,
                 attempts,
                 run_id=run_id,
                 target_branch=_run_target_branch(run),
@@ -2550,9 +2551,9 @@ def _plan_inactive_git_gc(
             )
         except OSError:
             continue
-        if repo not in seen_repo:
-            seen_repo.add(repo)
-            repos.append(repo)
+        if gc_repo not in seen_repo:
+            seen_repo.add(gc_repo)
+            repos.append(gc_repo)
         for plan in run_plans:
             if plan.action not in ("remove", "prune_stale"):
                 continue
@@ -2611,9 +2612,11 @@ def _reconcile_dead_coordinator_runs(
     writable: Any,
     db_paths: list[Path],
     runs_dirs: list[Path],
+    close_terminals: bool,
     close_terminal_fn: Callable[[str], bool] | None,
     list_terminals_fn: Callable[[], list[dict[str, Any]]] | None,
     errors: list[str],
+    failed_terminal_runs: set[str] | None = None,
 ) -> list[str]:
     """Cancel dead-coordinator runs on a writable ledger. No-op when none are dead."""
     if not _dead_run_ids(opened if opened is not None else writable, runs_dirs):
@@ -2640,13 +2643,18 @@ def _reconcile_dead_coordinator_runs(
                 target,
                 runs_dirs,
                 apply=True,
-                close_terminal_fn=close_terminal_fn,
+                close_terminals=close_terminals,
+                close_terminal_fn=close_terminal_fn if close_terminals else None,
                 list_terminals_fn=list_terminals_fn,
             )
         except Exception as exc:
             errors.append(f"reconcile dead runs failed: {exc}")
             continue
         errors.extend(str(item) for item in report.get("errors") or [])
+        if failed_terminal_runs is not None:
+            for failed_rid in report.get("failed_terminal_runs") or []:
+                if failed_rid:
+                    failed_terminal_runs.add(str(failed_rid))
         for run_id in report.get("reconciled_runs") or []:
             text = str(run_id)
             if text and text not in reconciled:
@@ -2846,6 +2854,7 @@ def _collect(
             closed_ids.add(tid)
             return True
 
+        failed_terminal_runs: set[str] = set()
         for item in items:
             if item.kind != "orphan_terminal":
                 continue
@@ -2853,21 +2862,31 @@ def _collect(
                 closed = close_once(item.path)
             except Exception as exc:
                 errors.append(f"close orphan terminal failed: {item.path}: {exc}")
+                if item.run_id:
+                    failed_terminal_runs.add(item.run_id)
                 continue
             if closed is False:
                 errors.append(f"close orphan terminal failed: {item.path}")
+                if item.run_id:
+                    failed_terminal_runs.add(item.run_id)
             else:
                 deleted += 1
-        deleted += _apply_git_gc(git_plans, git_repos, errors)
         reconciled_runs = _reconcile_dead_coordinator_runs(
             opened=opened,
             writable=ledger,
             db_paths=db_paths,
             runs_dirs=runs_dirs,
+            close_terminals=bool(policy.include_terminals),
             close_terminal_fn=close_once,
             list_terminals_fn=list_terminals_fn,
             errors=errors,
+            failed_terminal_runs=failed_terminal_runs,
         )
+        safe_git_plans = [
+            plan for plan in git_plans
+            if not (getattr(plan, "run_id", "") and getattr(plan, "run_id", "") in failed_terminal_runs)
+        ]
+        deleted += _apply_git_gc(safe_git_plans, git_repos, errors)
         finished_items = [item for item in items if item.kind == "finished_terminal"]
         if finished_items:
             remover = rm_terminal_fn or _default_rm_terminal

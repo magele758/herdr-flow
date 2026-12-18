@@ -205,20 +205,26 @@ def _pid_liveness(pid: int) -> str:
     return "live"
 
 
+def _lock_liveness(lock: Path) -> str:
+    if fcntl is None or lock.is_symlink() or not lock.is_file():
+        return ""
+    try:
+        handle = _take_lock(lock)
+    except FileNotFoundError:
+        return ""
+    except OSError as exc:
+        return "live" if exc.errno in (errno.EWOULDBLOCK, errno.EAGAIN) else "unknown"
+    release_coordinator_lock(handle)
+    return "dead"
+
+
 def _directory_liveness(directory: Path, run_id: str) -> str:
     if not _safe_path(directory):
         return "unknown"
     lock = directory / "coordinator.lock"
-    if fcntl is not None and not lock.is_symlink() and lock.is_file():
-        try:
-            handle = _take_lock(lock)
-        except FileNotFoundError:
-            pass
-        except OSError as exc:
-            return "live" if exc.errno in (errno.EWOULDBLOCK, errno.EAGAIN) else "unknown"
-        else:
-            release_coordinator_lock(handle)
-            return "dead"
+    lock_state = _lock_liveness(lock)
+    if lock_state:
+        return lock_state
     pid_path = directory / "coordinator.pid"
     if os.path.lexists(pid_path):
         return _pid_liveness(_pid_file(pid_path, run_id))
@@ -660,6 +666,53 @@ def _cleanup_locks(directories: list[Path], run_id: str) -> Iterator[list[Path] 
             release_coordinator_lock(handle, directory)
 
 
+def process_start_time(pid: int) -> str:
+    """Best-effort OS start timestamp for PID reuse protection."""
+    if pid <= 0:
+        return ""
+    try:
+        proc = subprocess.run(
+            ["ps", "-p", str(pid), "-o", "lstart="],
+            stdin=subprocess.DEVNULL, capture_output=True, text=True, errors="replace", timeout=2.0,
+        )
+        if proc.returncode == 0:
+            return " ".join(proc.stdout.strip().split())
+    except (OSError, subprocess.TimeoutExpired):
+        pass
+    return ""
+
+
+def _read_pid_record(path: Path, run_id: str) -> dict[str, Any] | None:
+    if not _safe_path(path) or not path.is_file():
+        return None
+    try:
+        raw = path.read_text(encoding="utf-8", errors="replace").strip()
+    except OSError:
+        return None
+    if not raw:
+        return None
+    try:
+        data = json.loads(raw)
+    except ValueError:
+        return None
+    if not isinstance(data, dict):
+        return None
+    if run_id and data.get("run_id") and str(data.get("run_id")) != run_id:
+        return None
+    return data
+
+
+def _resolve_gc_path(raw: str | Path) -> Path:
+    """Resolve macOS /var or /tmp parent symlinks while rejecting direct leaf symlinks."""
+    path = Path(raw).expanduser()
+    if path.is_symlink():
+        return path
+    try:
+        return path.resolve()
+    except OSError:
+        return path.absolute()
+
+
 def reconcile_dead_runs(
     ledger: Any,
     runs_dirs: list[Path],
@@ -667,12 +720,20 @@ def reconcile_dead_runs(
     repo_path: str | Path | None = None,
     apply: bool = True,
     grace_secs: float = DEFAULT_LIVENESS_GRACE_SECS,
+    close_terminals: bool = True,
     close_terminal_fn: Callable[[str], bool] | None = None,
     list_terminals_fn: Callable[[], list[dict[str, Any]]] | None = None,
 ) -> dict[str, Any]:
     """Detect dead-coordinator runs, close leaked live hf-* terminals, and mark ledger cancelled."""
     reconciled, closed, errors = [], [], []
-    report = {"ok": True, "reconciled_runs": reconciled, "closed_terminals": closed, "errors": errors}
+    failed_runs: list[str] = []
+    report = {
+        "ok": True,
+        "reconciled_runs": reconciled,
+        "closed_terminals": closed,
+        "failed_terminal_runs": failed_runs,
+        "errors": errors,
+    }
     repo = Path(repo_path).resolve() if repo_path is not None else None
     try:
         runs = ledger.list_runs(limit=2**63 - 1)
@@ -702,10 +763,14 @@ def reconcile_dead_runs(
                 latest = ledger.get_run(run_id)
                 if not latest or latest["status"] not in ("running", "paused"):
                     continue
-                if inventory is None:
-                    inventory = _inventory(errors, list_terminals_fn)
-                terminals = _terminal_ids(run_id, ledger.list_attempts(run_id), inventory)
-                closed.extend(_close_terminals(terminals, close_terminal_fn, errors))
+                if close_terminals:
+                    if inventory is None:
+                        inventory = _inventory(errors, list_terminals_fn)
+                    terminals = _terminal_ids(run_id, ledger.list_attempts(run_id), inventory)
+                    before_errs = len(errors)
+                    closed.extend(_close_terminals(terminals, close_terminal_fn, errors))
+                    if len(errors) > before_errs:
+                        failed_runs.append(run_id)
                 result = ledger.cancel_run(run_id, reason="dead_coordinator")
                 if not result["ok"]:
                     errors.append(f"{run_id}: {result['reason']}")
@@ -750,7 +815,12 @@ def _stop_context(
     return run, directories
 
 
-def _process_matches_run(pid: int, run_id: str) -> bool:
+_HFLOW_CMDLINE_RE = re.compile(r"(?:^|[/\s'\"])hflow(?:\.py|\.cli|\b)")
+
+
+def _process_matches_run(
+    pid: int, run_id: str, directories: list[Path] | None = None,
+) -> bool:
     if pid <= 1 or pid == os.getpid() or not run_id or _pid_liveness(pid) != "live":
         return False
     cmdline = ""
@@ -770,9 +840,34 @@ def _process_matches_run(pid: int, run_id: str) -> bool:
                 cmdline = command.stdout
         except (OSError, subprocess.TimeoutExpired):
             return False
-    return bool(cmdline) and bool(re.search(
-        rf"(?<![\w.-]){re.escape(run_id)}(?![\w.-])", cmdline,
-    ))
+    if not cmdline:
+        return False
+    if re.search(rf"(?<![\w.-]){re.escape(run_id)}(?![\w.-])", cmdline):
+        return True
+    # Real v3 coordinator invocations generate run_id dynamically after launch, so run_id
+    # is absent from argv. Verify via active exclusive coordinator.lock + matching
+    # coordinator.pid (and optional lstart) + hflow coordinator cmdline.
+    if directories and _HFLOW_CMDLINE_RE.search(cmdline):
+        current_lstart = process_start_time(pid)
+        for directory in directories:
+            if not _safe_path(directory):
+                continue
+            if _lock_liveness(directory / "coordinator.lock") != "live":
+                continue
+            record = _read_pid_record(directory / "coordinator.pid", run_id)
+            if not record:
+                continue
+            try:
+                rec_pid = int(record.get("pid") or 0)
+            except (TypeError, ValueError):
+                continue
+            if rec_pid != pid:
+                continue
+            recorded_lstart = str(record.get("lstart") or "").strip()
+            if recorded_lstart and current_lstart and recorded_lstart != current_lstart:
+                continue
+            return True
+    return False
 
 
 def _stop_coordinator(
@@ -782,7 +877,8 @@ def _stop_coordinator(
     if report.coordinator_liveness != "live":
         return True
     if report.previous_status != "cancelled":
-        if not _process_matches_run(pid, run_id):
+        matched = _process_matches_run(pid, run_id, directories) if directories else _process_matches_run(pid, run_id)
+        if not matched:
             _stop_refusal(report, "coordinator_pid_unverified")
             return False
         try:
@@ -815,7 +911,7 @@ def _stop_git_plans(
     repo_path = run.get("repo_path")
     if not repo_path:
         return []
-    repo = Path(repo_path).absolute()
+    repo = _resolve_gc_path(repo_path)
     if not repo.is_dir():
         return []
     probe = _git(repo, "rev-parse", "--git-dir")
@@ -824,8 +920,15 @@ def _stop_git_plans(
     summary = run.get("summary") or {}
     work_dir = summary.get("work_dir")
     work_branch = summary.get("work_branch") or summary.get("branch") or ""
-    extra = [(work_dir, work_branch)] if isinstance(work_dir, str) and work_dir else []
-    active = set()
+    extra = [(str(_resolve_gc_path(work_dir)), work_branch)] if isinstance(work_dir, str) and work_dir else []
+    normalized_attempts: list[dict[str, Any]] = []
+    for row in attempts:
+        copied = dict(row)
+        raw_wd = copied.get("work_dir")
+        if isinstance(raw_wd, str) and raw_wd.strip():
+            copied["work_dir"] = str(_resolve_gc_path(raw_wd))
+        normalized_attempts.append(copied)
+    active: set[str] = set()
     for other in ledger.list_runs(limit=2**63 - 1):
         if other["run_id"] == run["run_id"] or other["status"] not in {
             "planned", "running", "paused", "awaiting_closeout", "blocked",
@@ -833,14 +936,14 @@ def _stop_git_plans(
             continue
         other_dir = (other.get("summary") or {}).get("work_dir")
         if isinstance(other_dir, str) and other_dir:
-            active.add(other_dir)
+            active.add(str(_resolve_gc_path(other_dir)))
         active.update(
-            item["work_dir"] for item in ledger.list_attempts(other["run_id"])
+            str(_resolve_gc_path(item["work_dir"])) for item in ledger.list_attempts(other["run_id"])
             if item.get("work_dir") and _local_host(item)
         )
     target = (run.get("spec") or {}).get("target_branch") or run.get("target_ref") or "main"
     return plan_run_git_gc(
-        repo, attempts, run_id=run["run_id"], target_branch=target, base_sha=run.get("base_sha") or "",
+        repo, normalized_attempts, run_id=run["run_id"], target_branch=target, base_sha=run.get("base_sha") or "",
         discard_unmerged=discard_unmerged, active_paths=tuple(active), extra_worktrees=extra,
     )
 
@@ -857,7 +960,7 @@ def plan_stop_run(
     """Build a dry-run stop plan for a v3 run without mutating state."""
     report = StopRunReport(run_id=run_id)
     try:
-        run, _directories = _stop_context(ledger, run_id, runs_dirs, report)
+        run, directories = _stop_context(ledger, run_id, runs_dirs, report)
         if run is None:
             return report
         attempts = ledger.list_attempts(run_id)
@@ -868,8 +971,14 @@ def plan_stop_run(
                 plan.worktree_path for plan in report.git_gc.plans if plan.action == "keep"
             ]
         report.notes.append(f"Cancel with reason {reason}")
-        if report.coordinator_liveness == "live" and not _process_matches_run(report.coordinator_pid, run_id):
-            _stop_refusal(report, "coordinator_pid_unverified")
+        if report.coordinator_liveness == "live":
+            matched = (
+                _process_matches_run(report.coordinator_pid, run_id, directories)
+                if directories
+                else _process_matches_run(report.coordinator_pid, run_id)
+            )
+            if not matched:
+                _stop_refusal(report, "coordinator_pid_unverified")
     except Exception as exc:
         _stop_refusal(report, "stop_plan_failed", str(exc))
     report.ok = not report.errors

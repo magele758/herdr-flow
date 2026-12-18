@@ -628,6 +628,65 @@ class CoordinatorSubprocessTests(TemporaryWorkspace):
         self.assertEqual(self.ledger.get_run(self.run_id)["status"], "running")
         self.assertTrue((self.run_dir / "coordinator.pid").exists())
 
+    def test_stop_verifies_live_hflow_coordinator_by_lock_and_lstart_without_run_id_in_argv(self):
+        import time
+
+        script = self.root / "hflow.py"
+        ready = self.root / "lock-ready"
+        # Deliberately keep run_id OUT of argv by reading it from env instead.
+        script.write_text(
+            "import json, os, signal, sys, time\n"
+            "from pathlib import Path\n"
+            "sys.path.insert(0, sys.argv[1])\n"
+            "from hflow import worktree_gc as gc\n"
+            "run_dir = Path(os.environ['TEST_RUN_DIR'])\n"
+            "run_id = os.environ['TEST_RUN_ID']\n"
+            "lock = gc.acquire_coordinator_lock(run_dir)\n"
+            "assert lock is not None\n"
+            "rec = {'pid': os.getpid(), 'run_id': run_id, 'lstart': gc.process_start_time(os.getpid())}\n"
+            "(run_dir / 'coordinator.pid').write_text(json.dumps(rec), encoding='utf-8')\n"
+            "Path(os.environ['TEST_READY']).write_text('ok', encoding='utf-8')\n"
+            "def stop(_sig, _frame):\n"
+            "    gc.release_coordinator_lock(lock, run_dir)\n"
+            "    (run_dir / 'coordinator.pid').unlink(missing_ok=True)\n"
+            "    raise SystemExit(0)\n"
+            "signal.signal(signal.SIGTERM, stop)\n"
+            "while True:\n"
+            "    time.sleep(0.1)\n",
+            encoding="utf-8",
+        )
+        env = {
+            **os.environ,
+            "TEST_RUN_DIR": str(self.run_dir),
+            "TEST_RUN_ID": self.run_id,
+            "TEST_READY": str(ready),
+        }
+        proc = subprocess.Popen(
+            [sys.executable, str(script), str(Path(__file__).resolve().parents[1] / "src")],
+            env=env, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+        )
+        self.addCleanup(lambda: (proc.kill(), proc.wait(timeout=5)) if proc.poll() is None else None)
+        deadline = time.monotonic() + 5.0
+        while not ready.exists() and time.monotonic() < deadline:
+            time.sleep(0.05)
+        self.assertTrue(ready.exists())
+        preview = gc.plan_stop_run(self.ledger, self.run_id, runs_dirs=[self.runs], keep_git=True)
+        self.assertTrue(preview.ok, preview.errors)
+        reaper = Thread(target=proc.wait, kwargs={"timeout": 6}, daemon=True)
+        reaper.start()
+        try:
+            result = gc.execute_stop_run(
+                self.ledger, self.run_id, runs_dirs=[self.runs], keep_git=True,
+                list_terminals_fn=list, signal_wait_secs=4,
+            )
+        finally:
+            if proc.poll() is None:
+                proc.kill()
+            reaper.join(timeout=7)
+        self.assertTrue(result.ok, result.errors)
+        self.assertTrue(result.signalled_coordinator)
+        self.assertEqual(self.ledger.get_run(self.run_id)["status"], "cancelled")
+
 
 if __name__ == "__main__":
     unittest.main()

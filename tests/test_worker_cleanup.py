@@ -1092,6 +1092,71 @@ class WorkerLogArchiveTests(unittest.TestCase):
         self.assertEqual(cleaned_tids, ["t-late-leak"])
         self.assertEqual(self.executor._workers, [])
 
+    def test_watchdog_command_and_inventory_abort_and_verify_keyboard_interrupt(self):
+        import sys
+        import time
+        from hflow import resources, worktree_gc
+
+        spec = ExecutionSpec("audit-regress", "demo", str(self.root), "Audit", "desc", formation="solo")
+        orch = FormationOrchestrator(
+            spec, self.executor, emitter=EventEmitter(json_mode=True, stream=io.StringIO()),
+            ledger=self.ledger, comms=EventComms(self.ledger, EventEmitter(json_mode=True, stream=io.StringIO())),
+            memory=SharedMemory(self.ledger, EventComms(self.ledger, EventEmitter(json_mode=True, stream=io.StringIO()))),
+            resources=ResourceManager(self.ledger),
+        )
+        orch.run_id = self.ledger.create_run(spec, base_sha="a" * 40, resolved_mode="solo")["run_id"]
+        src_cli = str(Path(cli.__file__).resolve())
+        with patch.object(sys, "argv", [src_cli, "run"]), \
+                patch.object(cli, "_RESOLVED_CLI_ENTRY", src_cli):
+            launch = orch._watchdog_command(9, self.root / "runs" / orch.run_id)
+        self.assertIsNotNone(launch)
+        cmd, env = launch
+        self.assertEqual(cmd[:3], [sys.executable, "-m", "hflow.cli"])
+        self.assertIn(worktree_gc.WATCHDOG_INTERNAL_FLAG, cmd)
+        self.assertIn(str(Path(src_cli).parents[1]), env.get("PYTHONPATH", "").split(os.pathsep))
+
+        # _close_ledger_workers must still catch HFLOW_RUN_ID terminals when attempts have empty terminal_id.
+        closed: list[str] = []
+        fake_inv = [{"address": "t-inv-only", "state": "live", "command": f"env HFLOW_RUN_ID={orch.run_id} grok"}]
+        with patch.object(worktree_gc, "_inventory", return_value=fake_inv), \
+                patch.object(worktree_gc, "_close_terminals", side_effect=lambda tids, _fn, _errs: closed.extend(tids) or tids):
+            orch._close_ledger_workers()
+        self.assertEqual(closed, ["t-inv-only"])
+
+        # Main-thread KeyboardInterrupt during _run_abortable_shell must kill the child process group.
+        marker = self.root / "shell-pgid"
+        killed_pids: list[int] = []
+
+        def interrupt_on_wait(_timeout):
+            deadline = time.monotonic() + 3.0
+            while not marker.exists() and time.monotonic() < deadline:
+                time.sleep(0.02)
+            raise KeyboardInterrupt("simulated SIGTERM")
+
+        fake_stop = type("Stop", (), {"is_set": lambda self: False, "wait": lambda self, t: interrupt_on_wait(t)})()
+        res = VerifyResult("check", "sleep 30", "", "fail")
+        with self.assertRaises(KeyboardInterrupt):
+            resources._run_abortable_shell(
+                res,
+                f"echo $$ > {marker}; exec sleep 30",
+                str(self.root),
+                30,
+                fake_stop,
+                lambda p: killed_pids.append(p.pid),
+            )
+        self.assertTrue(killed_pids)
+        pid = killed_pids[0]
+        deadline = time.monotonic() + 2.0
+        alive = True
+        while time.monotonic() < deadline:
+            try:
+                os.kill(pid, 0)
+            except ProcessLookupError:
+                alive = False
+                break
+            time.sleep(0.02)
+        self.assertFalse(alive, f"verification process group {pid} leaked after KeyboardInterrupt")
+
 
 if __name__ == "__main__":
     unittest.main()

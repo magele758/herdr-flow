@@ -950,23 +950,28 @@ def _popen_interruptible(
     deadline = time.monotonic() + max(0.0, float(timeout))
     aborted = False
     timed_out = False
-    while thread.is_alive():
-        if stop_event is not None and stop_event.is_set():
-            aborted = True
-            break
-        remaining = deadline - time.monotonic()
-        if remaining <= 0:
-            timed_out = True
-            break
-        if stop_event is not None:
-            if stop_event.wait(min(0.1, remaining)):
+    try:
+        while thread.is_alive():
+            if stop_event is not None and stop_event.is_set():
                 aborted = True
                 break
-        else:
-            time.sleep(min(0.1, remaining))
-    if aborted or timed_out:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                timed_out = True
+                break
+            if stop_event is not None:
+                if stop_event.wait(min(0.1, remaining)):
+                    aborted = True
+                    break
+            else:
+                time.sleep(min(0.1, remaining))
+        if aborted or timed_out:
+            _kill_pgroup(proc)
+    except BaseException:
         _kill_pgroup(proc)
-    thread.join(1.0)
+        raise
+    finally:
+        thread.join(1.0)
     if "error" in holder:
         raise holder["error"]
     out, err = holder.get("result", (None, None))
