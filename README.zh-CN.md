@@ -487,6 +487,7 @@ hflow ui-verify --repo . --video ./artifacts/trial.webm --context "排查主按�
 当本机需要保留所有 Coding Agent 与认证凭据、同时把重编译、测试套件或浏览器录屏卸载到更空闲的 Linux / Windows WSL2 机器时，可按需开启远程计算池：
 
 - **显式开启、AI Worker 留在本机**：计算池默认关闭（`enabled: false`、`mode: "off"`）。保留 coding-agent CLI 与模型凭据在本机（含 Turbo 的 `local_only` 硬护栏），通过 `hflow compute list|doctor|run|enable|disable|clear-cache`、`hflow config set-compute`、可视化配置中心或 `HFLOW_COMPUTE_POOL` / `HFLOW_VERIFY_HOST` / `HFLOW_UI_HOST` 将重构建、验测、分片测试与 UI 录制卸载到远程计算节点。
+- **可选 SRE 告警 Webhook 桥接**：使用 `hflow config set-sre` 配置，通过 `hflow compute doctor --notify-sre` 检查并上报节点故障，或用 `hflow compute test-sre` 发送测试告警。`HFLOW_SRE_WEBHOOK_URL`、`HFLOW_SRE_TOKEN_ENV` 与 `HFLOW_SRE_TOKEN_FILE` 配置端点及令牌来源；令牌环境变量默认名为 `AEGIS_WEBHOOK_TOKEN`。令牌绝不写入 `config.json`（需要时使用权限为 0600 的令牌文件）。桥接以 best-effort 方式向 `POST /webhooks/alert` 上报计算池熔断器 CLOSED→OPEN 边沿、恢复事件，以及 `doctor --notify-sre` 发现的真实故障节点（过滤 `slots_full`）；绝不上报普通代码测试失败（`verify_fail`），远端 Webhook 不可达也不会阻塞本机任务。
 - **Windows/WSL2 自动探测与 stdin 流式同步**：POSIX SSH 探测非 `255` 失败（或配置了 `host_wsl_distros`）时，`fleet.py` 通过 `wsl -l -q` 自动探测 WSL2 Linux 发行版（过滤 `docker-desktop` 等工具发行版），采用 base64 进程替换包装远程命令以保留 SSH `stdin`，并复用 SSH `ControlMaster`；`hflow sync-nodes` 针对 WSL2 节点直接经 SSH `stdin` 流式写入 `~/.local/bin/hflow`，无需 `scp`。
 - **多机共享验证与测试分片**：各队形在单次 run 内共享同一个 `ComputePool`，复用持久化 warm slot（`~/.hflow-compute/<repo-slug>/slot-<N>`，带跨进程槽位文件锁）、SSH `stdin` 增量 `git bundle` 同步、能力路由（`python3`、`node`、`docker`、`playwright`、`ffmpeg`、`xvfb`、`gui`、`gpu`、`wsl` 及 OS/架构）与节点级熔断器。`hflow verify` / `hflow compute run` 支持 `--host auto|local|<ssh>` 与 `--shards [auto|N|1]`（`N>1` 是数值上限，`auto` 用空闲槽位，`1` 关闭分片；显式 `--shards auto|N` 会覆盖配置中已保存的 `shard_verify: false`）。空余远程槽位 `>= 2` 时分片执行 `unittest`、`pytest`、`jest`、`vitest`、`playwright` 及 `&&` 串联的 lint/typecheck 命令。`hflow compute run` 必填 `--repo`，另接受 `--require`、`--timeout`、`--no-cache`（跳过 `verify_cache` 读写），以及 `--command` 或 `-- <command>`（命令中的字面量 `--` 会保留，例如 `git log -- README.md`）。`hflow config set-compute` 同时支持关闭开关 `--no-shard-verify`、`--no-cache`、`--no-fallback-local` 以及 `--verify-host ""` 清空固定验测主机。脏工作区不会被报告成已提交 `HEAD` 的远程通过：验测改为在脏树上本机执行；`compute run` 在 `fallback_local` 为真时本机执行，为假时返回错误。远程分片直接基于目标提交的 Git 树（`git ls-tree -r -z`）发现目标，确保仅存在于目标提交的测试与含特殊字符的路径都不会漏跑。暂时占满的槽位会等待，不会被当成 `remote_env_error`。
 - **干净树 `verify_cache`**：落盘 SQLite `verify_cache` 表，按干净 Git 树 SHA（`HEAD^{tree}` 且 `git status --porcelain` 为空）、命令哈希、解析后的工作目录与按执行目标隔离的环境指纹（本机与远程主机/能力标签互不串用，默认 TTL 24 小时 / `86400s`）缓存通过结果。脏工作区或 `--no-cache` 跳过缓存；失败与 `remote_env_error` 永不入缓存；同一命令换目录不会复用另一目录的命中。可用 `hflow compute clear-cache [--repo PATH]` 清理。
@@ -497,6 +498,9 @@ hflow ui-verify --repo . --video ./artifacts/trial.webm --context "排查主按�
 ```bash
 hflow compute list                                        # 查看计算池节点、架构、WSL 与能力标签
 hflow compute doctor                                      # 探测远程工具链、空闲资源与就绪状态
+hflow config set-sre                                      # 配置可选 SRE Webhook；令牌不写入 config.json
+hflow compute doctor --notify-sre                         # 尽力上报真实节点故障
+hflow compute test-sre                                     # 发送测试告警
 hflow compute enable --mode auto --hosts linux-host,win-wsl --exclude gpu-* --max-slots linux-host=3 --ui-host linux-host --verify-host local
 hflow compute run --repo . --host auto --require python3,docker --timeout 600 --no-cache -- python3 -m pytest -q
 hflow verify --host auto --shards 4 -- python3 -m unittest discover -s tests
@@ -656,7 +660,7 @@ hflow ui --run "$RUN_ID"
 | 验证与演进 | `hflow retro` | 一键复盘分析；`--review`、`--fix`、`--fix --apply` |
 | 多机集群 | `hflow nodes` | 探测本机与已配置 SSH 主机 |
 | 多机集群 | `hflow sync-nodes` | 将已验证单文件 `hflow` 同步至纳管 SSH 主机 |
-| 多机集群 | `hflow compute` | `list` · `doctor` · `run --repo --host --require --shards --timeout --no-cache -- <command>` · `enable` · `disable` · `clear-cache`，管理远程计算池节点探测、能力路由、分片执行、开关配置与 `verify_cache` 清理 |
+| 多机集群 | `hflow compute` | `list` · `doctor [--notify-sre]` · `run --repo --host --require --shards --timeout --no-cache -- <command>` · `test-sre` · `enable` · `disable` · `clear-cache`，管理远程计算池节点探测、能力路由、分片执行、可选 SRE 告警测试/上报、开关配置与 `verify_cache` 清理 |
 | v1 兼容 | `hflow spawn` | 拉起 v1 Worker 批次（`shared` 或 `worktree`，上限 16 路；含 120 秒启动卡死快速失败检测） |
 | v1 兼容 | `hflow tail` | 查看 v1 批次 Worker 实时状态与终端尾部 |
 | v1 兼容 | `hflow retry` | 原地重跑失败的 v1 Worker（保持或切换 Runner） |
@@ -694,6 +698,9 @@ hflow ui --run "$RUN_ID"
 | `HFLOW_COMPUTE_POOL` | `off` / `auto` / `remote`（或 `0`/`1`/`true`/`false`/`yes`/`no`）；覆盖 `compute_pool.enabled` 与 `compute_pool.mode`（默认关闭） |
 | `HFLOW_VERIFY_HOST` | `auto`、`local` 或 SSH 主机别名；覆盖 `compute_pool.verify_host`（非 `local` 值会在计算池未开启时自动以 `auto` 模式启用） |
 | `HFLOW_UI_HOST` | `auto`、`local` 或 SSH 主机别名；覆盖 `compute_pool.ui_host`，指定远程 UI 录制节点 |
+| `HFLOW_SRE_WEBHOOK_URL` | 可选 AegisFleet 告警端点；SRE 告警通过 `POST /webhooks/alert` 上报 |
+| `HFLOW_SRE_TOKEN_ENV` | 读取 SRE Bearer 令牌的环境变量名（默认：`AEGIS_WEBHOOK_TOKEN`） |
+| `HFLOW_SRE_TOKEN_FILE` | 可选令牌文件路径；令牌内容绝不写入 `config.json` |
 | `HFLOW_WORKSPACE_HYDRATION` | `auto`（默认）、`cow`、`symlink`、`copy` 或 `off`。`auto` 把被忽略的依赖和构建产物以写时复制水合进隔离 worktree 与验收克隆；非 CoW 文件系统上依赖用符号链接、产物做有界复制。`off` 关闭水合。可选 `.hflow/hydrate.json` 提供仓库默认（包含、排除与回退上限）；本变量覆盖文件中的模式 |
 | `HFLOW_UI_VERIFY` | 覆盖 `ui_verify.mode`（`off`、`auto` 或 `always`） |
 | `HFLOW_UI_VERIFY_REVIEWER` / `HFLOW_UI_VERIFY_MODEL` / `HFLOW_UI_VERIFY_EFFORT` | 覆盖 UI-verify 多模态审查者、模型或推理档 |
