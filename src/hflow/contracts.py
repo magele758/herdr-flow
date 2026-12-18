@@ -13,8 +13,8 @@ from pathlib import Path
 import re
 import sys
 import time
-from typing import Any, Callable
-from urllib.parse import parse_qsl, urlsplit
+from typing import Any, Callable, Mapping, Sequence
+from urllib.parse import urlsplit
 import uuid
 
 HFLOW_VERSION = "3.0.0"
@@ -296,28 +296,7 @@ DEFAULT_SRE_WEBHOOK_TIMEOUT_SECS = 5
 _SRE_TOKEN_ENV_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
 _SRE_NODE_KEY_RE = re.compile(r"^[A-Za-z0-9._@-]{1,128}$")
 _SRE_NODE_VALUE_RE = re.compile(r"^[A-Za-z0-9._@:/-]{1,192}$")
-_SRE_URL_SENSITIVE_QUERY_KEYS: frozenset[str] = frozenset({
-    "token",
-    "api_key",
-    "apikey",
-    "key",
-    "secret",
-    "password",
-    "passwd",
-    "pwd",
-    "auth",
-    "authorization",
-    "access_token",
-    "sig",
-    "signature",
-    "bearer",
-    "credential",
-    "credentials",
-})
-_SRE_URL_CAMEL_BOUNDARY_RE = re.compile(r"([a-z0-9])([A-Z])")
-_SRE_URL_SENSITIVE_QUERY_SPLIT_RE = re.compile(r"[^a-z0-9]+")
-_SRE_URL_BEARER_VALUE_RE = re.compile(r"^bearer\s+", re.IGNORECASE)
-_SRE_URL_SENSITIVE_VALUE_RE = re.compile(r"\b(?:sk-|ghp_)[A-Za-z0-9_-]{8,}", re.IGNORECASE)
+_SRE_NODE_SEGMENT_RE = re.compile(r"^[A-Za-z0-9._@-]+$")
 
 # Bound Worker session environment variable names
 ENV_HFLOW_HOME = "HFLOW_HOME"
@@ -923,20 +902,26 @@ def validate_sre_node_target(raw: Any) -> str:
     target = raw.strip(" ")
     if (
         not target
+        or len(target) > 192
         or ".." in target
-        or "//" in target
-        or target[0] in "/:"
-        or target[-1] in "/:"
         or not _SRE_NODE_VALUE_RE.fullmatch(target)
     ):
         raise ValueError("Invalid SRE node_map target")
     if target.startswith("host:"):
         tail = target[len("host:"):]
-        if not tail or tail[0] in "/:" or tail[-1] in "/:":
+        parts = tail.split("/")
+        if len(parts) != 3 or any(
+            not part
+            or part == "."
+            or ":" in part
+            or ".." in part
+            or not _SRE_NODE_SEGMENT_RE.fullmatch(part)
+            for part in parts
+        ):
             raise ValueError("Invalid SRE node_map target")
-        leaf = tail.rsplit("/", 1)[-1]
-        if not leaf or leaf[0] in "/:" or leaf[-1] in "/:":
-            raise ValueError("Invalid SRE node_map target")
+        return target
+    if target == "." or ":" in target or "/" in target or not _SRE_NODE_SEGMENT_RE.fullmatch(target):
+        raise ValueError("Invalid SRE node_map target")
     return target
 
 
@@ -949,27 +934,8 @@ def is_valid_sre_node_target(value: Any) -> bool:
     return True
 
 
-def _is_sensitive_sre_query_param(key: str, value: str) -> bool:
-    raw_key = key.strip()
-    norm = raw_key.lower().replace("-", "_")
-    if norm in _SRE_URL_SENSITIVE_QUERY_KEYS:
-        return True
-    camel_norm = _SRE_URL_CAMEL_BOUNDARY_RE.sub(r"\1_\2", raw_key).lower().replace("-", "_")
-    if camel_norm in _SRE_URL_SENSITIVE_QUERY_KEYS:
-        return True
-    parts = [part for part in _SRE_URL_SENSITIVE_QUERY_SPLIT_RE.split(camel_norm) if part]
-    if any(part in _SRE_URL_SENSITIVE_QUERY_KEYS for part in parts):
-        return True
-    val_norm = value.strip()
-    if val_norm.lower().startswith("bearer ") or _SRE_URL_BEARER_VALUE_RE.match(val_norm):
-        return True
-    if _SRE_URL_SENSITIVE_VALUE_RE.search(val_norm):
-        return True
-    return False
-
-
 def validate_sre_webhook_url(raw: Any, *, allow_empty: bool = False) -> str:
-    """Validate an SRE alert webhook URL (http/https only, no embedded credentials)."""
+    """Validate an SRE alert webhook URL (http/https only, no query parameters, fragments, or embedded credentials)."""
     text = str(raw or "").strip(" ")
     if not text:
         if allow_empty:
@@ -997,13 +963,8 @@ def validate_sre_webhook_url(raw: Any, *, allow_empty: bool = False) -> str:
         raise ValueError("SRE webhook url must not contain embedded userinfo/credentials")
     if parsed.fragment or "#" in text:
         raise ValueError("SRE webhook url must not contain a fragment or embedded credentials")
-    if parsed.query:
-        for segment in parsed.query.split(";"):
-            if not segment:
-                continue
-            for key, value in parse_qsl(segment, keep_blank_values=True):
-                if _is_sensitive_sre_query_param(key, value):
-                    raise ValueError("SRE webhook url must not contain credentials in query parameters")
+    if parsed.query or "?" in text:
+        raise ValueError("SRE webhook url must not contain query parameters or embedded credentials")
     return text
 
 
@@ -1092,6 +1053,36 @@ def sre_webhook_config(config: dict[str, Any] | None = None) -> dict[str, Any]:
         "node_map": node_map,
         "notify_on_doctor": notify_on_doctor,
     }
+
+
+def strip_sre_token_env(
+    env: Mapping[str, str] | None = None,
+    *,
+    extra_token_envs: Sequence[str] = (),
+) -> dict[str, str]:
+    """Return a copy of `env` (or `os.environ`) with SRE webhook token env vars stripped."""
+    source: Mapping[str, str] = os.environ if env is None else env
+    cleaned = dict(source)
+    names: set[str] = {DEFAULT_SRE_TOKEN_ENV}
+    try:
+        active = sre_webhook_config().get("token_env")
+    except Exception:
+        active = None
+    if isinstance(active, str) and active.strip():
+        names.add(active.strip())
+    raw_os = os.environ.get(ENV_HFLOW_SRE_TOKEN_ENV)
+    if isinstance(raw_os, str) and raw_os.strip():
+        names.add(raw_os.strip())
+    if env is not None:
+        raw_src = source.get(ENV_HFLOW_SRE_TOKEN_ENV)
+        if isinstance(raw_src, str) and raw_src.strip():
+            names.add(raw_src.strip())
+    for name in extra_token_envs or ():
+        if isinstance(name, str) and name.strip():
+            names.add(name.strip())
+    for name in names:
+        cleaned.pop(name, None)
+    return cleaned
 
 
 def resolve_machine_concurrency_limit(
