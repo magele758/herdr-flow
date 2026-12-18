@@ -1606,14 +1606,20 @@ function driftBanner(){
   card.append(list);
   return card;
 }
+function adaptEventText(ev){
+  const when=ev.created_at||ev.ts||ev.time||'';
+  const kind=ev.kind||ev.signal_kind||ev.type||ev.event||'';
+  const flags=Array.isArray(ev.flags)?ev.flags.filter(Boolean).join(','):'';
+  return [when, ev.cli||'', ev.slot?('slot '+ev.slot):'', kind, ev.model_id?('model '+ev.model_id):'', ev.status||'', ev.detail||ev.reason||ev.message||'', flags?('flags '+flags):''].filter(Boolean).join(' ');
+}
 function adaptBanner(){
   const events=state.adapt_events||[];
   const card=el('article');card.id='adapt-banner';
-  append(card,el('h3','适配事件（只读）'),el('small','最近捕获的执行器适配与漂移事件。'));
+  append(card,el('h3','适配事件（只读）'),el('small','最近捕获的执行器适配与漂移事件（created_at、cli、slot、kind、model_id、status、detail/reason）。'));
   if(!events.length){card.append(el('p','暂无适配事件。','muted'));return card}
   const list=el('div');
   for(const ev of events){
-    list.append(el('div',(ev.ts||ev.time||'')+' '+(ev.cli||'')+' '+(ev.kind||ev.type||ev.event||'')+' '+(ev.message||ev.detail||''),'row'));
+    list.append(el('div',adaptEventText(ev),'row'));
   }
   card.append(list);
   return card;

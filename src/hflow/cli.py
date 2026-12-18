@@ -266,17 +266,24 @@ def _models_subparsers(sub) -> None:
     models = sub.add_parser("models", help="查看、刷新、固定或诊断自适应模型栈", allow_abbrev=False)
     models.add_argument("--cli", dest="show_cli", help="按 CLI 过滤")
     models.add_argument("--tier", dest="show_tier", choices=("high", "mid", "low", "audit"), help="按档位过滤")
-    models.add_argument("--refresh", dest="show_refresh", action="store_true", help="先刷新本地模型目录")
+    models.add_argument(
+        "--refresh", dest="show_refresh", action="store_true",
+        help="先完整探测并刷新本地模型目录（不走 TTL/mtime 增量刷新）",
+    )
     models.add_argument("--verbose", dest="show_verbose", action="store_true", help="显示候选数、候补模型与目录元数据")
     models.add_argument("--json", dest="show_json", action="store_true", help="输出 JSON")
     models.set_defaults(func=cmd_models)
 
     msub = models.add_subparsers(dest="models_action")
 
-    m_show = msub.add_parser("show", help="展示全部逻辑槽位的实时解析结果", allow_abbrev=False)
+    m_show = msub.add_parser(
+        "show",
+        help="展示全部逻辑槽位的实时解析结果；目录 TTL 过期或源文件 mtime 变化时自动刷新过期 CLI",
+        allow_abbrev=False,
+    )
     m_show.add_argument("--cli", help="按 CLI 过滤")
     m_show.add_argument("--tier", choices=("high", "mid", "low", "audit"), help="按档位过滤")
-    m_show.add_argument("--refresh", action="store_true", help="先刷新本地模型目录")
+    m_show.add_argument("--refresh", action="store_true", help="先完整探测并刷新本地模型目录（不走 TTL/mtime 增量刷新）")
     m_show.add_argument("--verbose", action="store_true", help="显示候选数、候补模型与告警")
     _json_option(m_show)
     m_show.set_defaults(func=cmd_models)
@@ -320,7 +327,11 @@ def _models_subparsers(sub) -> None:
     _json_option(m_doctor)
     m_doctor.set_defaults(func=cmd_models)
 
-    m_diff = msub.add_parser("diff", help="检测模型目录与槽位漂移，仅给出安全迁移提示", allow_abbrev=False)
+    m_diff = msub.add_parser(
+        "diff",
+        help="检测模型目录与槽位漂移；先按 TTL/mtime 自动刷新过期目录，仅给出安全迁移提示",
+        allow_abbrev=False,
+    )
     m_diff.add_argument("--cli", help="按 CLI 过滤漂移事件")
     _json_option(m_diff)
     m_diff.set_defaults(func=cmd_models)
@@ -2941,6 +2952,32 @@ def _format_executors_probe(payload: dict[str, Any]) -> str:
     )
 
 
+def _format_adapt_event(item: dict[str, Any]) -> str:
+    """Render one adapt event using the fields actually stored in events.jsonl."""
+    when = str(item.get("created_at") or item.get("ts") or item.get("time") or "").strip()
+    kind = str(item.get("kind") or item.get("signal_kind") or item.get("type") or item.get("event") or "-").strip() or "-"
+    cli_name = str(item.get("cli") or "-").strip() or "-"
+    bits = [when, kind, f"cli={cli_name}"]
+    slot = str(item.get("slot") or "").strip()
+    if slot:
+        bits.append(f"slot={slot}")
+    model_id = str(item.get("model_id") or "").strip()
+    if model_id:
+        bits.append(f"model={model_id}")
+    status = str(item.get("status") or "").strip()
+    if status:
+        bits.append(f"status={status}")
+    detail = str(item.get("detail") or item.get("reason") or item.get("message") or "").strip()
+    if detail:
+        bits.append(detail)
+    flags = item.get("flags")
+    if isinstance(flags, list):
+        shown = [str(flag).strip() for flag in flags if str(flag).strip()]
+        if shown:
+            bits.append("flags=" + ",".join(shown))
+    return "  " + " ".join(bit for bit in bits if bit)
+
+
 def _format_executors_events(payload: dict[str, Any]) -> str:
     lines = [f"=== hflow executors events ({payload.get('count', 0)}) ==="]
     events = payload.get("events") or []
@@ -2949,10 +2986,7 @@ def _format_executors_events(payload: dict[str, Any]) -> str:
         return "\n".join(lines)
     for item in events:
         if isinstance(item, dict):
-            kind = item.get("kind") or item.get("signal_kind") or "-"
-            cli_name = item.get("cli") or "-"
-            detail = item.get("reason") or item.get("message") or ""
-            lines.append(f"  {kind} cli={cli_name} {detail}".rstrip())
+            lines.append(_format_adapt_event(item))
         else:
             lines.append(f"  {item}")
     return "\n".join(lines)
@@ -3238,6 +3272,28 @@ def _annotate_slot_policies(stack: Any, slot_dicts: list[dict[str, Any]]) -> Non
                 item[field] = value
 
 
+def _models_stale_auto_refresh_enabled() -> bool:
+    """Workers must not probe CLIs. Explicit full refresh is a separate path."""
+    return not bool(os.environ.get("HFLOW_WORKER"))
+
+
+def _models_reader(*, full_refresh: bool = False) -> tuple[model_stack.ModelStack, list[str]]:
+    """Load a show/diff stack, refreshing only TTL- or mtime-stale catalog CLIs."""
+    enabled = _models_stale_auto_refresh_enabled() and not full_refresh
+    stale: list[str] = []
+    if enabled:
+        catalog = model_stack.load_catalog()
+        if catalog is not None:
+            stale = [str(name) for name in model_stack.stale_catalog_clis(catalog) if str(name).strip()]
+    return model_stack.ModelStack(auto_refresh_stale=enabled), stale
+
+
+def _format_stale_catalog_note(stale: list[str]) -> str:
+    if not stale:
+        return ""
+    return "Stale catalog entries: " + ", ".join(stale) + " (auto-refresh attempted)"
+
+
 def _format_slot_policies(slot_dicts: list[dict[str, Any]]) -> str:
     lines = ["[Policies]"]
     for item in slot_dicts:
@@ -3254,7 +3310,7 @@ def cmd_models(args: argparse.Namespace) -> int:
         tier_filter = getattr(args, "tier", None) or getattr(args, "show_tier", None)
         do_refresh = bool(getattr(args, "refresh", False) or getattr(args, "show_refresh", False))
         verbose = bool(getattr(args, "verbose", False) or getattr(args, "show_verbose", False))
-        stack = model_stack.ModelStack()
+        stack, stale = _models_reader(full_refresh=do_refresh)
         telemetry = {
             **_load_optional_telemetry(group_by="runner"),
             **_load_optional_telemetry(group_by="model"),
@@ -3271,10 +3327,15 @@ def cmd_models(args: argparse.Namespace) -> int:
         payload = {
             "catalog_present": cat is not None,
             "catalog_updated_at": cat.updated_at if cat is not None else "",
+            "stale_auto_refresh": not do_refresh and _models_stale_auto_refresh_enabled(),
+            "stale_clis": stale,
             "slots": slot_dicts,
         }
         human = model_stack.format_slots_table(slots, telemetry=telemetry, verbose=verbose, catalog=cat)
         human = human + "\n" + _format_slot_policies(slot_dicts)
+        note = _format_stale_catalog_note(stale)
+        if note:
+            human = human + "\n" + note
         _output(args, payload, human)
         return EXIT_OK
 
@@ -3401,7 +3462,7 @@ def cmd_models(args: argparse.Namespace) -> int:
         return EXIT_OK
 
     if action == "diff":
-        stack = model_stack.ModelStack()
+        stack, stale = _models_reader()
         cli_filter = getattr(args, "cli", None)
         drifts = _detect_model_drifts(stack, cli=cli_filter)
         payload = {
@@ -3410,10 +3471,15 @@ def cmd_models(args: argparse.Namespace) -> int:
             "count": len(drifts),
             "drifts": drifts,
             "hints": _drift_hints(drifts),
+            "stale_auto_refresh": _models_stale_auto_refresh_enabled(),
+            "stale_clis": stale,
         }
         human_lines = ["=== hflow models diff ==="]
         if cli_filter:
             human_lines.append(f"CLI filter: {cli_filter}")
+        note = _format_stale_catalog_note(stale)
+        if note:
+            human_lines.append(note)
         human_lines.extend(_format_drifts(drifts))
         _output(args, payload, "\n".join(human_lines))
         return EXIT_OK
