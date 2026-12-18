@@ -25,7 +25,7 @@ _RESOLVED_CLI_ENTRY = (
     else ""
 )
 
-from . import config_ui, delivery, executor_manifest, graph, model_stack, repo_rules, retro, selftest, ui_verify, v1_driver, viz_tui, viz_web
+from . import config_ui, delivery, executor_manifest, graph, model_stack, repo_rules, retro, selftest, sre_bridge, ui_verify, v1_driver, viz_tui, viz_web
 from . import adapt_hooks, agy_switch, prune, shadow_sandbox, worktree_gc
 from .comms import EventComms
 from .contracts import (
@@ -41,7 +41,7 @@ from .contracts import (
     VERDICT_DECISIONS, VERDICT_KINDS, VerifyResult, WORKER_DATA_PLANE_COMMANDS, WORKER_VIEW_MODES,
     WORKER_VIEW_OPTIONS, WorkerIdentity, RunnerTelemetryStats,
     compute_pool_config, default_ledger_path, delivery_config, execution_profile_config, hflow_home, load_user_config,
-    new_id, parse_strict_bool,
+    new_id, parse_strict_bool, sre_webhook_config,
 )
 from .executor import HerdrFleetWorkerExecutor
 from .compute_pool import ComputePool
@@ -501,8 +501,29 @@ def _rules_and_config_subparsers(sub) -> None:
     delivered_note = c_delivery.add_mutually_exclusive_group()
     delivered_note.add_argument("--notify-delivered", dest="notify_on_delivered", action="store_const", const=True)
     delivered_note.add_argument("--no-notify-delivered", dest="notify_on_delivered", action="store_const", const=False)
+    c_sre = csub.add_parser("set-sre", help="设置可选 SRE 告警 Webhook（令牌不写入 config.json）", allow_abbrev=False)
+    sre_switch = c_sre.add_mutually_exclusive_group()
+    sre_switch.add_argument("--enable", action="store_true", help="启用 SRE Webhook")
+    sre_switch.add_argument("--disable", action="store_true", help="关闭 SRE Webhook")
+    c_sre.add_argument("--url", help="告警 Webhook URL（http/https，不得内嵌凭据）")
+    c_sre.add_argument("--token-env", help="存放 Bearer 令牌的环境变量名")
+    c_sre.add_argument("--token-file", help="权限 0600 的令牌文件路径；内容不会写入 config.json")
+    c_sre.add_argument("--timeout", type=int, help="请求超时秒数，1–30")
+    c_sre.add_argument(
+        "--node-map", action="append", default=None, metavar="ALIAS=TARGET",
+        help="节点别名映射，逗号分隔 alias=target，可重复；在现有映射上合并",
+    )
+    c_sre.add_argument("--clear-node-map", action="store_true", help="先清空节点映射，再合并本次 --node-map")
+    notify = c_sre.add_mutually_exclusive_group()
+    notify.add_argument("--notify-on-doctor", dest="notify_on_doctor", action="store_const", const=True,
+                        help="doctor 发现真实故障时上报")
+    notify.add_argument("--no-notify-on-doctor", dest="notify_on_doctor", action="store_const", const=False,
+                        help="关闭 doctor 自动上报")
+    c_sre.add_argument("--reset", action="store_true", help="删除本机 sre_webhook 配置")
+    c_sre.set_defaults(notify_on_doctor=None)
     for parser in (
-        c_show, c_exec, c_add, c_remove, c_slot, c_del_slot, c_res_slot, c_ui_verify, c_profile, c_delivery, c_compute,
+        c_show, c_exec, c_add, c_remove, c_slot, c_del_slot, c_res_slot, c_ui_verify, c_profile, c_delivery,
+        c_compute, c_sre,
     ):
         _json_option(parser)
     c_ui.set_defaults(json=False)
@@ -871,6 +892,7 @@ def _compute_subparser(sub) -> None:
     listing = actions.add_parser("list", help="列出计算池节点及在线、架构、WSL、槽位与能力", allow_abbrev=False)
     _json_option(listing)
     doctor = actions.add_parser("doctor", help="探测计算节点工具链、空闲资源与就绪问题", allow_abbrev=False)
+    doctor.add_argument("--notify-sre", action="store_true", help="将真实故障节点尽力上报到 SRE Webhook")
     _json_option(doctor)
     run = actions.add_parser("run", help="在计算池上执行命令；--shards>1 或 auto 时分片", allow_abbrev=False)
     run.add_argument("--repo", required=True, help="要同步并执行的仓库目录")
@@ -895,7 +917,10 @@ def _compute_subparser(sub) -> None:
     clear = actions.add_parser("clear-cache", help="清理账本中的 verify_cache", allow_abbrev=False)
     clear.add_argument("--repo", help="只删除该仓库路径的缓存；省略则清空全部")
     _json_option(clear)
-    for parser in (listing, doctor, run, enable, disable, clear):
+    test_sre = actions.add_parser("test-sre", help="向 SRE Webhook 发送一条连通性测试告警", allow_abbrev=False)
+    test_sre.add_argument("--host", default="", help="主机别名，默认 local")
+    _json_option(test_sre)
+    for parser in (listing, doctor, run, enable, disable, clear, test_sre):
         parser.set_defaults(func=cmd_compute)
 
 
@@ -1026,6 +1051,124 @@ def _output(args: argparse.Namespace, data: Any, human: str | None = None) -> No
         print(json.dumps(data, ensure_ascii=False, indent=2))
     else:
         print(human)
+
+
+_SRE_SECRET_KEYS = frozenset({"token", "webhook_token", "secret", "password", "bearer", "authorization"})
+
+
+def _parse_sre_node_map_updates(raw_items: list[str] | None, *, clear: bool) -> dict[str, str] | None:
+    """Merge alias=target pairs onto the current map, or onto {} when clearing."""
+    if not raw_items and not clear:
+        return None
+    merged: dict[str, str] = {}
+    if not clear:
+        current = sre_webhook_config().get("node_map") or {}
+        if isinstance(current, dict):
+            merged = {str(key): str(value) for key, value in current.items()}
+    for raw in raw_items or []:
+        items = [part.strip() for part in str(raw).split(",") if part.strip()]
+        if not items:
+            raise ValueError("--node-map 需要非空的 alias=target 项")
+        for item in items:
+            if "=" not in item:
+                raise ValueError(f"--node-map 项必须包含 '=': {item!r}")
+            alias, _, target = item.partition("=")
+            alias, target = alias.strip(), target.strip()
+            if not alias or not target:
+                raise ValueError(f"--node-map 项的键和值都不能为空: {item!r}")
+            merged[alias] = target
+    return merged
+
+
+def _sre_public_summary(source: dict[str, Any] | None = None) -> dict[str, Any]:
+    if source is None:
+        cfg = sre_webhook_config()
+        source = {**cfg, "token_configured": bool(sre_bridge.resolve_sre_token(cfg))}
+    summary = {
+        key: value for key, value in source.items()
+        if str(key).strip().lower() not in _SRE_SECRET_KEYS
+    }
+    if "token_configured" not in summary:
+        cfg = sre_webhook_config()
+        summary["token_configured"] = bool(sre_bridge.resolve_sre_token(cfg))
+    return summary
+
+
+def _sre_secret_texts() -> list[str]:
+    token = sre_bridge.resolve_sre_token(sre_webhook_config())
+    text = token.strip() if isinstance(token, str) else ""
+    return [text] if len(text) >= 4 else []
+
+
+def _emit_redacted(args: argparse.Namespace, data: Any, human: str | None) -> None:
+    if args.json or human is None:
+        rendered = json.dumps(data, ensure_ascii=False, indent=2)
+    else:
+        rendered = human
+    for secret in _sre_secret_texts():
+        rendered = rendered.replace(secret, "[REDACTED]")
+    print(rendered)
+
+
+def _format_sre_webhook(summary: dict[str, Any]) -> str:
+    node_map = summary.get("node_map") or {}
+    if isinstance(node_map, dict) and node_map:
+        mapped = ",".join(f"{key}={value}" for key, value in node_map.items())
+    else:
+        mapped = "-"
+    return (
+        "sre_webhook "
+        f"enabled={str(bool(summary.get('enabled'))).lower()} "
+        f"url={summary.get('url') or '-'} "
+        f"token_env={summary.get('token_env') or '-'} "
+        f"token_file={summary.get('token_file') or '-'} "
+        f"token_configured={str(bool(summary.get('token_configured'))).lower()} "
+        f"timeout={summary.get('timeout_secs')}s "
+        f"notify_on_doctor={str(bool(summary.get('notify_on_doctor'))).lower()} "
+        f"node_map={mapped}"
+    )
+
+
+def _sre_settings_payload(args: argparse.Namespace) -> dict[str, Any]:
+    payload: dict[str, Any] = {}
+    if getattr(args, "enable", False):
+        payload["enabled"] = True
+    elif getattr(args, "disable", False):
+        payload["enabled"] = False
+    if getattr(args, "url", None) is not None:
+        payload["url"] = args.url
+    if getattr(args, "token_env", None) is not None:
+        payload["token_env"] = args.token_env
+    if getattr(args, "token_file", None) is not None:
+        payload["token_file"] = args.token_file
+    if getattr(args, "timeout", None) is not None:
+        payload["timeout_secs"] = args.timeout
+    node_map = _parse_sre_node_map_updates(
+        getattr(args, "node_map", None), clear=bool(getattr(args, "clear_node_map", False)),
+    )
+    if node_map is not None:
+        payload["node_map"] = node_map
+    notify = getattr(args, "notify_on_doctor", None)
+    if notify is not None:
+        payload["notify_on_doctor"] = notify
+    return payload
+
+
+def _cmd_config_set_sre(args: argparse.Namespace) -> int:
+    payload = _sre_settings_payload(args)
+    if args.reset and payload:
+        raise ValueError("--reset 不能与其它 SRE 选项同时使用")
+    if args.reset:
+        reply = config_ui.apply_config_mutation("reset_sre_webhook", {})
+    elif payload:
+        reply = config_ui.apply_config_mutation("set_sre_webhook", payload)
+    else:
+        summary = _sre_public_summary()
+        _emit_redacted(args, summary, _format_sre_webhook(summary))
+        return EXIT_OK
+    summary = _sre_public_summary((reply.get("state") or {}).get("sre_webhook"))
+    _emit_redacted(args, reply, "Saved " + _format_sre_webhook(summary))
+    return EXIT_OK
 
 
 def _call_with_signature(fn, /, *args, **kwargs):
@@ -2426,7 +2569,24 @@ def _format_compute_doctor(report: dict[str, Any]) -> str:
             f"mem={row.get('mem_free_mb')} disk={row.get('disk_free_mb')} "
             f"slots={row.get('max_slots')} issues={issues} {tools}"
         )
+    if "sre_alerts" in report:
+        lines.append(_format_sre_alert_line(report.get("sre_alerts")))
     return "\n".join(line for line in lines if line)
+
+
+def _format_sre_alert_line(alerts: Any) -> str:
+    sent = skipped = failed = 0
+    for item in alerts if isinstance(alerts, list) else []:
+        if not isinstance(item, dict):
+            failed += 1
+            continue
+        if item.get("skipped"):
+            skipped += 1
+        elif item.get("ok"):
+            sent += 1
+        else:
+            failed += 1
+    return f"sre_alerts sent={sent} skipped={skipped} failed={failed}"
 
 
 def _repo_dir(path: str) -> str:
@@ -2451,8 +2611,8 @@ def cmd_compute(args: argparse.Namespace) -> int:
         _output(args, {"nodes": rows}, "\n".join(_format_compute_node(row) for row in rows) or "(no compute nodes)")
         return EXIT_OK
     if action == "doctor":
-        report = ComputePool().doctor()
-        _output(args, report, _format_compute_doctor(report))
+        report = ComputePool().doctor(notify_sre=True if getattr(args, "notify_sre", False) else None)
+        _emit_redacted(args, report, _format_compute_doctor(report))
         return EXIT_OK if report.get("ok") else EXIT_FAILED
     if action == "run":
         if args.timeout is not None and args.timeout <= 0:
@@ -2614,6 +2774,23 @@ def cmd_compute(args: argparse.Namespace) -> int:
         payload = {"deleted": deleted, "repo": repo, **ledger.verify_cache_stats()}
         _output(args, payload, f"cleared {deleted} verify_cache entries")
         return EXIT_OK
+    if action == "test-sre":
+        result = sre_bridge.SreReporter().send_test_alert(host_alias=str(getattr(args, "host", "") or "local"))
+        payload = {
+            key: result.to_dict().get(key)
+            for key in ("ok", "skipped", "status_code", "event_id", "reason", "error")
+        }
+        human = (
+            f"sre test ok={str(bool(payload.get('ok'))).lower()} "
+            f"skipped={str(bool(payload.get('skipped'))).lower()} "
+            f"status={payload.get('status_code')} "
+            f"event_id={payload.get('event_id') or '-'} "
+            f"reason={payload.get('reason') or '-'}"
+        )
+        if payload.get("error"):
+            human += f" error={payload['error']}"
+        _emit_redacted(args, payload, human)
+        return EXIT_OK if result.ok else EXIT_FAILED
     raise ValueError(f"未知 compute 子命令: {action}")
 
 
@@ -3710,6 +3887,8 @@ def cmd_config(args: argparse.Namespace) -> int:
         reply = _save_compute_settings(_compute_settings_payload(args))
         _output(args, reply, "Saved set_compute_pool")
         return EXIT_OK
+    elif action == "set-sre":
+        return _cmd_config_set_sre(args)
     else:
         raise ValueError(f"未知 config 子命令: {action}")
     payload.update((key, value) for key, value in options.items() if value is not None)
