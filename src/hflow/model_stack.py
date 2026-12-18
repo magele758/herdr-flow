@@ -692,6 +692,7 @@ class CliCatalogEntry:
     models: list[DiscoveredModel] = field(default_factory=list)
     snapshot_unconfirmed: bool = False
     warning: str = ""
+    source_mtimes: dict[str, int] = field(default_factory=dict)
 
     def to_dict(self) -> dict[str, Any]:
         out: dict[str, Any] = {
@@ -706,6 +707,8 @@ class CliCatalogEntry:
             "snapshot_unconfirmed": self.snapshot_unconfirmed,
             "warning": self.warning,
         }
+        if self.source_mtimes:
+            out["source_mtimes"] = {str(key): int(value) for key, value in self.source_mtimes.items()}
         return out
 
     @classmethod
@@ -719,6 +722,14 @@ class CliCatalogEntry:
                     if not m.cli and cli_name:
                         m.cli = cli_name
                     models.append(m)
+        source_mtimes: dict[str, int] = {}
+        raw_mtimes = raw.get("source_mtimes") or {}
+        if isinstance(raw_mtimes, Mapping):
+            for key, value in raw_mtimes.items():
+                try:
+                    source_mtimes[str(key)] = int(value)
+                except (TypeError, ValueError):
+                    continue
         return cls(
             binary=str(raw.get("binary", cli_name)),
             version=str(raw.get("version", "")),
@@ -730,6 +741,7 @@ class CliCatalogEntry:
             models=models,
             snapshot_unconfirmed=bool(raw.get("snapshot_unconfirmed", False)),
             warning=str(raw.get("warning", "")),
+            source_mtimes=source_mtimes,
         )
 
 
@@ -2519,6 +2531,192 @@ def _probe_version(run_cmd: Callable[..., Any], binary: str, *, env: Mapping[str
     return ""
 
 
+def _resolve_omp_agent_dir(
+    omp_home: Path | str | None = None,
+    *,
+    env: Mapping[str, str] | None = None,
+) -> Path | None:
+    """Resolve the OMP agent directory. An explicit env with no home hints returns None."""
+    if omp_home is not None:
+        return Path(omp_home).expanduser() / "agent"
+    src_env = os.environ if env is None else env
+    coding = str(src_env.get("OMP_CODING_AGENT_DIR") or "").strip()
+    if coding:
+        return Path(coding).expanduser()
+    raw_omp = str(src_env.get("OMP_HOME") or "").strip()
+    if raw_omp:
+        return Path(raw_omp).expanduser() / "agent"
+    if env is None or env is os.environ:
+        return Path.home() / ".omp" / "agent"
+    raw_home = str(src_env.get("HOME") or "").strip()
+    if raw_home:
+        return Path(raw_home).expanduser() / ".omp" / "agent"
+    return None
+
+
+def _yaml_scalar(value: str) -> str:
+    text = (value or "").strip()
+    if not text:
+        return ""
+    if text[0] in {"'", '"'}:
+        quote = text[0]
+        end = text.find(quote, 1)
+        if end > 0:
+            return text[1:end].strip()
+    return text.split("#", 1)[0].strip()
+
+
+def _parse_omp_config_default_model(text: str) -> str:
+    """Read `modelRoles.default` from an OMP agent config document (JSON or a small YAML subset)."""
+    raw = text or ""
+    stripped = raw.strip()
+    if stripped.startswith("{"):
+        try:
+            payload = json.loads(stripped)
+        except ValueError:
+            payload = None
+        if isinstance(payload, dict):
+            roles = payload.get("modelRoles", payload.get("model_roles"))
+            if isinstance(roles, Mapping):
+                default = roles.get("default")
+                if isinstance(default, str) and default.strip():
+                    return default.strip()
+            for key in ("defaultModel", "default_model", "model"):
+                value = payload.get(key)
+                if isinstance(value, str) and value.strip():
+                    return value.strip()
+            return ""
+
+    top_level: dict[str, str] = {}
+    in_roles = False
+    roles_indent = -1
+    for line in raw.splitlines():
+        if not line.strip() or line.lstrip().startswith("#"):
+            continue
+        indent = len(line) - len(line.lstrip(" \t"))
+        content = line.strip()
+        if indent == 0:
+            in_roles = False
+            header, _, inline = content.partition(":")
+            key = header.strip()
+            if key in {"modelRoles", "model_roles"} and not _yaml_scalar(inline):
+                in_roles = True
+                roles_indent = 0
+                continue
+            if key in {"defaultModel", "default_model"}:
+                scalar = _yaml_scalar(inline)
+                if scalar and scalar not in {"|", ">", "|-", ">-", "|+", ">+"}:
+                    top_level[key] = scalar
+            continue
+        if not in_roles or indent <= roles_indent:
+            in_roles = False
+            continue
+        header, sep, inline = content.partition(":")
+        if sep and header.strip() == "default":
+            scalar = _yaml_scalar(inline)
+            if scalar and scalar not in {"|", ">", "|-", ">-", "|+", ">+"}:
+                return scalar
+    return top_level.get("defaultModel") or top_level.get("default_model") or ""
+
+
+def _read_omp_default_model(
+    config_path: Path | str | None = None,
+    *,
+    env: Mapping[str, str] | None = None,
+) -> str:
+    """Return the OMP `modelRoles.default` from an explicit file or the agent config directory."""
+    candidates: list[Path] = []
+    if config_path is not None:
+        candidates.append(Path(config_path).expanduser())
+    else:
+        agent = _resolve_omp_agent_dir(env=env)
+        if agent is None:
+            return ""
+        candidates.extend(agent / name for name in ("config.yml", "config.yaml", "config.json"))
+    for path in candidates:
+        try:
+            text = path.read_text(encoding="utf-8")
+        except OSError:
+            continue
+        found = _parse_omp_config_default_model(text)
+        if found:
+            return found
+    return ""
+
+
+_CLI_SOURCE_LAYOUT: dict[str, tuple[str, str, tuple[str, ...]]] = {
+    "codex": ("CODEX_HOME", ".codex", ("models_cache.json", "config.toml")),
+    "claude": ("CLAUDE_CONFIG_DIR", ".claude", ("settings.json", "settings.local.json")),
+    "agy": ("", ".gemini/antigravity-cli", ("settings.json",)),
+    "grok": ("GROK_HOME", ".grok", ("models_cache.json",)),
+    "cursor-agent": ("CURSOR_CONFIG_DIR", ".cursor", ("cli-config.json",)),
+}
+_OMP_SOURCE_NAMES = (
+    "models.yml", "models.yaml", "models.json",
+    "config.yml", "config.yaml", "config.json",
+)
+
+
+def _configured_cli_home(
+    env: Mapping[str, str] | None,
+    override_key: str,
+    default_rel: str,
+) -> Path | None:
+    src_env = os.environ if env is None else env
+    if override_key:
+        raw = str(src_env.get(override_key) or "").strip()
+        if raw:
+            return Path(raw).expanduser()
+    if env is None or env is os.environ:
+        return Path.home() / default_rel
+    raw_home = str(src_env.get("HOME") or "").strip()
+    if raw_home:
+        return Path(raw_home).expanduser() / default_rel
+    return None
+
+
+def _cli_local_source_paths(cli: str, *, env: Mapping[str, str] | None = None) -> tuple[Path, ...]:
+    """Declarative local config/cache files whose mtimes invalidate a CLI catalog entry."""
+    norm = _normalize_cli_name(cli)
+    if norm == "omp":
+        agent = _resolve_omp_agent_dir(env=env)
+        if agent is None:
+            return ()
+        return tuple(agent / name for name in _OMP_SOURCE_NAMES)
+    layout = _CLI_SOURCE_LAYOUT.get(norm)
+    if layout is None:
+        return ()
+    override_key, default_rel, filenames = layout
+    root = _configured_cli_home(env, override_key, default_rel)
+    if root is None:
+        return ()
+    return tuple(root / name for name in filenames)
+
+
+def _snapshot_cli_source_mtimes(cli: str, *, env: Mapping[str, str] | None = None) -> dict[str, int]:
+    stamps: dict[str, int] = {}
+    for path in _cli_local_source_paths(cli, env=env):
+        try:
+            stamps[str(path)] = int(path.stat().st_mtime_ns)
+        except OSError:
+            continue
+    return stamps
+
+
+def _worker_env_set(env: Mapping[str, str] | None) -> bool:
+    src_env = os.environ if env is None else env
+    return bool(str(src_env.get("HFLOW_WORKER") or "").strip())
+
+
+def _stamp_discovery(entry: CliCatalogEntry, *, env: Mapping[str, str] | None) -> CliCatalogEntry:
+    """Record discovery time after CLI probes so touched files are not immediately stale."""
+    return replace(
+        entry,
+        discovered_at=utc_now_iso(),
+        source_mtimes=_snapshot_cli_source_mtimes(entry.binary, env=env),
+    )
+
+
 def discover_cli(
     cli: str,
     *,
@@ -2528,6 +2726,7 @@ def discover_cli(
     codex_config_path: Path | str | None = None,
     claude_settings_path: Path | str | None = None,
     agy_settings_path: Path | str | None = None,
+    omp_config_path: Path | str | None = None,
     timeout_secs: float | None = None,
 ) -> CliCatalogEntry:
     """Discover installed models and native default for a single CLI."""
@@ -2537,13 +2736,16 @@ def discover_cli(
     binary_path = resolver(norm_cli)
     now_iso = utc_now_iso()
 
+    def _finish(entry: CliCatalogEntry) -> CliCatalogEntry:
+        return _stamp_discovery(entry, env=env)
+
     if not binary_path:
-        return CliCatalogEntry(
+        return _finish(CliCatalogEntry(
             binary=norm_cli,
             discovered_at=now_iso,
             ok=False,
             error=f"Executable not found: {norm_cli}",
-        )
+        ))
 
     timeout = CLI_DEFAULT_TIMEOUTS.get(norm_cli, 10.0) if timeout_secs is None else float(timeout_secs)
     probe_env = dict(os.environ if env is None else env)
@@ -2557,25 +2759,25 @@ def discover_cli(
 
     if norm_cli == "codex":
         models, default_model = discover_codex_config(config_path=codex_config_path, env=env)
-        return CliCatalogEntry(
+        return _finish(CliCatalogEntry(
             binary=norm_cli,
             version=version,
             discovered_at=now_iso,
             ok=True,
             default_model=default_model,
             models=models,
-        )
+        ))
 
     if norm_cli == "claude":
         models, default_model = discover_claude_config(settings_path=claude_settings_path, env=env)
-        return CliCatalogEntry(
+        return _finish(CliCatalogEntry(
             binary=norm_cli,
             version=version,
             discovered_at=now_iso,
             ok=True,
             default_model=default_model,
             models=models,
-        )
+        ))
 
     try:
         if norm_cli == "cursor-agent":
@@ -2588,25 +2790,25 @@ def discover_cli(
                 unified = False
             rc, out, err = _exec_cli(runner, [binary_path, "--list-models"], timeout=timeout, env=probe_env)
             if rc != 0:
-                return CliCatalogEntry(
+                return _finish(CliCatalogEntry(
                     binary=norm_cli,
                     version=version,
                     unified=unified,
                     discovered_at=now_iso,
                     ok=False,
                     error=f"cursor-agent --list-models exited {rc}: {(err or out).strip()[:240]}",
-                )
+                ))
             models, default_model = parse_cursor_models(out or err, unified=unified)
             if not models and not default_model:
-                return CliCatalogEntry(
+                return _finish(CliCatalogEntry(
                     binary=norm_cli,
                     version=version,
                     unified=unified,
                     discovered_at=now_iso,
                     ok=False,
                     error="cursor-agent --list-models returned no models",
-                )
-            return CliCatalogEntry(
+                ))
+            return _finish(CliCatalogEntry(
                 binary=norm_cli,
                 version=version,
                 unified=unified,
@@ -2614,35 +2816,35 @@ def discover_cli(
                 ok=True,
                 default_model=default_model,
                 models=models,
-            )
+            ))
 
         if norm_cli == "grok":
             rc, out, err = _exec_cli(runner, [binary_path, "--list-models"], timeout=timeout, env=probe_env)
             if rc != 0:
-                return CliCatalogEntry(
+                return _finish(CliCatalogEntry(
                     binary=norm_cli,
                     version=version,
                     discovered_at=now_iso,
                     ok=False,
                     error=f"grok --list-models exited {rc}: {(err or out).strip()[:240]}",
-                )
+                ))
             models, default_model = parse_grok_models(out or err)
             if not models and not default_model:
-                return CliCatalogEntry(
+                return _finish(CliCatalogEntry(
                     binary=norm_cli,
                     version=version,
                     discovered_at=now_iso,
                     ok=False,
                     error="grok --list-models returned no models",
-                )
-            return CliCatalogEntry(
+                ))
+            return _finish(CliCatalogEntry(
                 binary=norm_cli,
                 version=version,
                 discovered_at=now_iso,
                 ok=True,
                 default_model=default_model,
                 models=models,
-            )
+            ))
 
         if norm_cli == "omp":
             # Critical: NEVER invoke `omp --list-models` (RC=2) or `omp list-models` (hangs).
@@ -2651,78 +2853,81 @@ def discover_cli(
                 rc, out, err = _exec_cli(runner, [binary_path, *model_args], timeout=timeout, env=probe_env)
                 models, default_model = parse_omp_models(out) if rc == 0 else ([], "")
                 if models:
-                    return CliCatalogEntry(
+                    if not default_model:
+                        cfg_default = _read_omp_default_model(omp_config_path, env=env)
+                        models, default_model = _dedupe_models(models, cfg_default)
+                    return _finish(CliCatalogEntry(
                         binary=norm_cli,
                         version=version,
                         discovered_at=now_iso,
                         ok=True,
                         default_model=default_model,
                         models=models,
-                    )
+                    ))
                 status = f"exited {rc}" if rc else "returned no usable models"
                 detail = (err or out).strip()[:120]
                 errors.append(f"omp {' '.join(model_args)} {status}" + (f": {detail}" if detail else ""))
-            return CliCatalogEntry(
+            return _finish(CliCatalogEntry(
                 binary=norm_cli,
                 version=version,
                 discovered_at=now_iso,
                 ok=False,
                 error="; ".join(errors),
-            )
+            ))
 
         if norm_cli == "agy":
             agy_timeout = max(12.0, timeout) if timeout_secs is None else timeout
             rc, out, err = _exec_cli(runner, [binary_path, "models"], timeout=agy_timeout, env=probe_env)
             if rc != 0:
-                return CliCatalogEntry(
+                return _finish(CliCatalogEntry(
                     binary=norm_cli,
                     version=version,
                     discovered_at=now_iso,
                     ok=False,
                     error=f"agy models exited {rc}: {(err or out).strip()[:240]}",
-                )
+                ))
             settings_default = _read_agy_default_model(agy_settings_path)
             models, default_model = parse_agy_models(out, default_model=settings_default)
             if not models:
-                return CliCatalogEntry(
+                return _finish(CliCatalogEntry(
                     binary=norm_cli,
                     version=version,
                     discovered_at=now_iso,
                     ok=False,
                     error="agy models returned no models",
-                )
-            return CliCatalogEntry(
+                ))
+            return _finish(CliCatalogEntry(
                 binary=norm_cli,
                 version=version,
                 discovered_at=now_iso,
                 ok=True,
                 default_model=default_model,
                 models=models,
-            )
+            ))
 
-        return CliCatalogEntry(
+        return _finish(CliCatalogEntry(
             binary=norm_cli,
             version=version,
             discovered_at=now_iso,
             ok=False,
             error=f"Unsupported CLI for model discovery: {norm_cli}",
-        )
+        ))
     except subprocess.TimeoutExpired as exc:
-        return CliCatalogEntry(
+        return _finish(CliCatalogEntry(
             binary=norm_cli,
             version=version,
             discovered_at=now_iso,
             ok=False,
             error=f"{norm_cli} model discovery timed out after {exc.timeout}s",
-        )
+        ))
     except OSError as exc:
-        return CliCatalogEntry(
+        return _finish(CliCatalogEntry(
             binary=norm_cli,
             version=version,
             discovered_at=now_iso,
             ok=False,
             error=f"{norm_cli} discovery failed: {exc}",
-        )
+        ))
 
 
 def discover_all_clis(
@@ -2734,6 +2939,7 @@ def discover_all_clis(
     codex_config_path: Path | str | None = None,
     claude_settings_path: Path | str | None = None,
     agy_settings_path: Path | str | None = None,
+    omp_config_path: Path | str | None = None,
     ttl_secs: int = DEFAULT_CATALOG_TTL_SECS,
     max_workers: int = 6,
 ) -> CatalogSnapshot:
@@ -2757,6 +2963,7 @@ def discover_all_clis(
                     codex_config_path=codex_config_path,
                     claude_settings_path=claude_settings_path,
                     agy_settings_path=agy_settings_path,
+                    omp_config_path=omp_config_path,
                 ): cli_name
                 for cli_name in targets
             }
@@ -2902,6 +3109,7 @@ def refresh_catalog(
     codex_config_path: Path | str | None = None,
     claude_settings_path: Path | str | None = None,
     agy_settings_path: Path | str | None = None,
+    omp_config_path: Path | str | None = None,
     ttl_secs: int | None = None,
     config: Mapping[str, Any] | None = None,
 ) -> CatalogSnapshot:
@@ -2922,8 +3130,10 @@ def refresh_catalog(
         codex_config_path=codex_config_path,
         claude_settings_path=claude_settings_path,
         agy_settings_path=agy_settings_path,
+        omp_config_path=omp_config_path,
         ttl_secs=effective_ttl,
     )
+    discovered_cursor = fresh.cli_entry("cursor-agent")
     fresh_clis = dict(fresh.clis)
     if existing is not None and "omp" in fresh_clis:
         fresh_clis["omp"] = _merge_omp_provider_domains(
@@ -2943,7 +3153,103 @@ def refresh_catalog(
         fresh = replace(fresh, clis=fresh_clis)
     if save:
         save_catalog(fresh, path=path)
+    if discovered_cursor is not None and discovered_cursor.ok:
+        _persist_cursor_dialect_caps(discovered_cursor, catalog_file=path, env=env)
     return fresh
+
+
+def _persist_cursor_dialect_caps(
+    entry: CliCatalogEntry,
+    *,
+    catalog_file: Path | None,
+    env: Mapping[str, str] | None,
+) -> None:
+    """Merge a verified Cursor dialect into the catalog home's adapt/caps.json."""
+    if _worker_env_set(env):
+        return
+    target = catalog_path() if catalog_file is None else Path(catalog_file)
+    try:
+        from . import adapt_hooks
+
+        home = target.parent
+        current = adapt_hooks.load_executor_caps(home)
+        if not isinstance(current, dict):
+            current = {}
+        previous = current.get("cursor-agent")
+        merged = dict(previous) if isinstance(previous, Mapping) else {}
+        merged.update({
+            "status": "verified",
+            "verified": True,
+            "dialect": "unified" if entry.unified else "legacy",
+        })
+        current = dict(current)
+        current["cursor-agent"] = merged
+        adapt_hooks.save_executor_caps(current, home)
+    except OSError:
+        return
+
+
+def stale_catalog_clis(
+    catalog: CatalogSnapshot,
+    *,
+    clis: Sequence[str] | None = None,
+    env: Mapping[str, str] | None = None,
+    now: float | None = None,
+) -> list[str]:
+    """Return CLI names whose catalog entries are past TTL or newer than their source files."""
+    if clis is not None:
+        targets = list(dict.fromkeys(_normalize_cli_name(item) for item in clis if str(item).strip()))
+    else:
+        targets = list(catalog.clis.keys())
+    if catalog.is_expired(now=now):
+        return targets
+    stale: list[str] = []
+    for cli in targets:
+        entry = catalog.clis.get(cli)
+        if entry is None:
+            continue
+        current = _snapshot_cli_source_mtimes(cli, env=env)
+        if entry.source_mtimes:
+            if current != {str(key): int(value) for key, value in entry.source_mtimes.items()}:
+                stale.append(cli)
+            continue
+        entry_ts = _parse_iso_utc(entry.discovered_at or catalog.updated_at)
+        if entry_ts is None:
+            continue
+        limit = int(entry_ts)
+        for mtime_ns in current.values():
+            if int(mtime_ns // 1_000_000_000) > limit:
+                stale.append(cli)
+                break
+    return stale
+
+
+def load_or_refresh_catalog(
+    *,
+    clis: Iterable[str] | None = None,
+    path: Path | None = None,
+    env: Mapping[str, str] | None = None,
+    config: Mapping[str, Any] | None = None,
+    refresh_if_missing: bool = False,
+    allow_refresh: bool = True,
+    now: float | None = None,
+    **refresh_kwargs: Any,
+) -> CatalogSnapshot | None:
+    """Load the on-disk catalog and refresh only the CLIs whose TTL or source mtimes are stale."""
+    catalog = load_catalog(path=path)
+    if not allow_refresh or _worker_env_set(env):
+        return catalog
+    if catalog is None:
+        if not refresh_if_missing:
+            return None
+        return refresh_catalog(clis=clis, path=path, env=env, config=config, **refresh_kwargs)
+    stale = stale_catalog_clis(catalog, clis=None if clis is None else tuple(clis), env=env, now=now)
+    if not stale:
+        return catalog
+    try:
+        return refresh_catalog(clis=stale, path=path, env=env, config=config, **refresh_kwargs)
+    except Exception:
+        return catalog
 
 
 # ---------------------------------------------------------------------------
@@ -3416,6 +3722,7 @@ class ModelStack:
         run_cmd: Callable[..., Any] | None = None,
         which: Callable[[str], str | None] | None = None,
         catalog_file: Path | None = None,
+        auto_refresh_stale: bool = False,
     ):
         self._explicit_catalog = catalog
         self._refreshed_catalog: CatalogSnapshot | None = None
@@ -3424,6 +3731,9 @@ class ModelStack:
         self._run_cmd = run_cmd
         self._which = which
         self._catalog_file = catalog_file
+        self._auto_refresh_stale = bool(auto_refresh_stale)
+        self._stale_refresh_sig: tuple[int, int] | None = None
+        self._stale_refresh_failed = False
         self._canary_draws: dict[str, float] = {}
 
     def _config(self) -> dict[str, Any]:
@@ -3625,12 +3935,52 @@ class ModelStack:
     def catalog(self, *, refresh: bool = False) -> CatalogSnapshot | None:
         return self._catalog(refresh=refresh)
 
+    def _catalog_disk_signature(self) -> tuple[int, int] | None:
+        path = catalog_path() if self._catalog_file is None else Path(self._catalog_file)
+        try:
+            stat = path.stat()
+        except OSError:
+            return None
+        return (int(stat.st_mtime_ns), int(stat.st_size))
+
     def _base_catalog(self) -> CatalogSnapshot | None:
         if self._explicit_catalog is not None:
             return self._explicit_catalog
-        if self._refreshed_catalog is not None:
+        if not self._auto_refresh_stale:
+            if self._refreshed_catalog is not None:
+                return self._refreshed_catalog
+            return load_catalog(path=self._catalog_file)
+        # A one-shot cache hides later save_catalog writes (tests and other processes).
+        # Re-read when the file changes, and skip repeat CLI probes only after a failed refresh.
+        disk_sig = self._catalog_disk_signature()
+        if (
+            self._stale_refresh_failed
+            and disk_sig == self._stale_refresh_sig
+            and self._refreshed_catalog is not None
+        ):
             return self._refreshed_catalog
-        return load_catalog(path=self._catalog_file)
+        loaded = load_or_refresh_catalog(
+            path=self._catalog_file,
+            env=self._env,
+            config=self._config(),
+            refresh_if_missing=False,
+            run_cmd=self._run_cmd,
+            which=self._which,
+        )
+        after = self._catalog_disk_signature()
+        if loaded is None:
+            self._stale_refresh_failed = False
+        elif after == disk_sig:
+            try:
+                still_stale = bool(stale_catalog_clis(loaded, env=self._env))
+            except Exception:
+                still_stale = False
+            self._stale_refresh_failed = still_stale
+        else:
+            self._stale_refresh_failed = False
+        self._stale_refresh_sig = after
+        self._refreshed_catalog = loaded
+        return loaded
 
     def known_catalog_model_ids(self, cli: str) -> set[str]:
         """Return lowercase model IDs known for ``cli`` prior to disabled/exclude filtering."""
@@ -3688,14 +4038,24 @@ class ModelStack:
                 and global_excludes
                 and any(_matches_pattern(entry.default_model, pat) for pat in global_excludes)
             )
+            live_omp_possible = (
+                cli == "omp"
+                and self._explicit_catalog is None
+                and _resolve_omp_agent_dir(env=self._env) is not None
+            )
             if (
                 not custom
                 and not disabled
                 and not default_excluded
+                and not global_excludes
+                and not live_omp_possible
                 and (cli not in ("grok", "claude", "codex") or entry is None)
             ):
                 continue
+            synthesized = entry is None
             if entry is None:
+                if not custom and not disabled and not live_omp_possible:
+                    continue
                 entry = CliCatalogEntry(binary=str(meta.get("bin") or cli), ok=False)
             models = list(entry.models)
             seen = {model.model_id.lower() for model in models}
@@ -3731,7 +4091,14 @@ class ModelStack:
                     else is_disallowed_grok_model(entry.default_model)
                 )
                 models = [model for model in models if not _is_disallowed_catalog_grok_model(model)]
-            filtered_models = [model for model in models if model.model_id.lower() not in disabled]
+            filtered_models = [
+                model for model in models
+                if model.model_id.lower() not in disabled
+                and not (
+                    global_excludes
+                    and any(_matches_pattern(model.model_id, pat) for pat in global_excludes)
+                )
+            ]
             effective_default = "" if clear_default else entry.default_model
             if cli == "claude":
                 try:
@@ -3831,6 +4198,39 @@ class ModelStack:
                                 if live_match is not None
                                 else parse_model_attributes("codex", live_cx_default, is_default=True, source="config")
                             )
+            elif live_omp_possible:
+                try:
+                    live_omp_default = _read_omp_default_model(env=self._env)
+                except Exception:
+                    live_omp_default = ""
+                if live_omp_default:
+                    live_omp_blocked = (
+                        live_omp_default.lower() in disabled
+                        or bool(self._configured_model_disabled_reason("omp", live_omp_default))
+                        or bool(
+                            global_excludes
+                            and any(_matches_pattern(live_omp_default, pat) for pat in global_excludes)
+                        )
+                    )
+                    if live_omp_blocked:
+                        effective_default = ""
+                    elif not filtered_models or clear_default or not effective_default:
+                        effective_default = live_omp_default
+                        if not filtered_models:
+                            filtered_models.append(
+                                parse_model_attributes(
+                                    "omp", live_omp_default, is_default=True, source="config",
+                                )
+                            )
+            if (
+                synthesized
+                and not custom
+                and not disabled
+                and not has_custom_model
+                and not filtered_models
+                and not effective_default
+            ):
+                continue
             entries[cli] = replace(
                 entry,
                 ok=entry.ok or has_custom_model,
@@ -3901,6 +4301,25 @@ class ModelStack:
                     return "", ""
             except Exception:
                 pass
+        if canon_cli == "omp":
+            unconfirmed = raw_entry is not None and raw_entry.snapshot_unconfirmed
+            if (
+                not unconfirmed
+                and self._explicit_catalog is None
+                and _resolve_omp_agent_dir(env=self._env) is not None
+            ):
+                try:
+                    live_default = _read_omp_default_model(env=self._env)
+                except Exception:
+                    live_default = ""
+                if live_default:
+                    match = _find_catalog_model(
+                        raw_models, live_default, cli=canon_cli, known_model_ids=known_raw,
+                    )
+                    prov = self.model_effective_provider(
+                        canon_cli, live_default, match.provider if match is not None else "",
+                    )
+                    return live_default, prov
         if raw_entry is not None and raw_entry.default_model and not raw_entry.snapshot_unconfirmed:
             dmid = str(raw_entry.default_model).strip()
             if dmid:
@@ -5723,7 +6142,7 @@ def detect_model_drifts(
 
         # pin_lag
         if pin_val:
-            pin_absent = not _catalog_contains_model(cli_entry, pin_val)
+            pin_absent = not _catalog_contains_model(cli_entry, pin_val, cli=cli_name)
             pin_model = by_low.get(pin_val.lower())
             pin_ver = _normalize_version_tuple(
                 pin_model.version if pin_model is not None else extract_version(pin_val)
@@ -6094,6 +6513,7 @@ __all__ = [
     "is_disallowed_grok_model",
     "list_catalog_models",
     "load_catalog",
+    "load_or_refresh_catalog",
     "parse_agy_models",
     "parse_cursor_models",
     "parse_grok_models",
@@ -6104,6 +6524,7 @@ __all__ = [
     "refresh_catalog",
     "resolve_quota_bucket",
     "save_catalog",
+    "stale_catalog_clis",
     "strip_ansi_and_invisibles",
     "supported_clis",
     "unpin_slot",

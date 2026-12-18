@@ -1128,7 +1128,11 @@ class ResourceManager:
         self.ledger = ledger
         self.health_ttl_secs = health_ttl_secs
         self.auto_adapt = auto_adapt
-        self._model_stack = model_stack_instance if model_stack_instance is not None else model_stack.ModelStack()
+        self._model_stack = (
+            model_stack_instance
+            if model_stack_instance is not None
+            else model_stack.ModelStack(auto_refresh_stale=not bool(os.environ.get("HFLOW_WORKER")))
+        )
         self._unified_cursor_override = unified_cursor_override
         self._cursor_supports_effort_override = cursor_supports_effort_override
 
