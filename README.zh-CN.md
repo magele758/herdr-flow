@@ -333,14 +333,15 @@ hflow ui --run "$RUN_ID"                       # 127.0.0.1 交互式 SVG + SSE
 | `audit` 审计池 | `cursor-mid` · `codex` · `claude` · `agy` · `cursor-high` · `cursor-sonnet` | 跨模型族独立只读判决 |
 
 - **实时发现 + 贝叶斯经验可靠度**：并发探测本机已安装 CLI 的模型目录（`$HFLOW_HOME/model-catalog.json`，TTL 6 小时），基于 7 天滚动窗口做指数衰减评分（半衰期 3.5 天、先验 `0.75`），自动下调退化模型顺位，同时维持跨族异构覆盖并标注配额桶。
+- **`show` / `diff` 过期目录自动刷新**：`hflow models show` 与 `hflow models diff` 会读取该目录，并只刷新 TTL 已过期或已记录 `source_mtimes` 与本机 CLI 配置/缓存文件不一致的 CLI。目录文件不存在时不探测。刷新失败则保留上一份快照；同一次命令不会对这份未变化的目录文件再次探测，下一次 `hflow models show` 或 `diff` 会重试。`HFLOW_WORKER=1` 不探测。`hflow models show --refresh`、`hflow models list --refresh` 与 `hflow models refresh` 仍会完整探测。解析结果会去掉匹配 `model_stack.global_exclude_patterns` 的模型。目录已经落盘时，OMP 原生默认模型只读叠加 `modelRoles.default`（来自 `OMP_CODING_AGENT_DIR`、`$OMP_HOME/agent` 或 `~/.omp/agent` 的 `config.yml` / `config.yaml` / `config.json`），绝不写入 `~/.omp`。`cursor-agent` 刷新成功后，除非 `HFLOW_WORKER=1`，会把 `{status: verified, verified: true, dialect: unified|legacy}` 写入 `$HFLOW_HOME/adapt/caps.json`。`show`、`diff` 与这次刷新都不会改写 pin。
 - **槽位固定与零改源码扩展**：支持固定槽位（`model_stack.pins`），也支持自由新增执行器、模型、槽位与档位池；显式 `model_stack.tiers` 成员归属（按 `high` > `mid` > `low` 优先，忽略 `audit`）决定各槽位的生效档位，并优先于 `model_stack.slots.<slot>.tier`。
 - **本机可视化配置中心（`hflow config`、`hflow config ui` 或 `hflow ui` 的 `/config`）**提供 **4 个标签页**。「执行器与可用模型」包含执行性能档位（Balanced / Turbo）、Worker 默认视图 `hidden|split|tabs`、自主交付配置与计算池（Compute Pool）设置卡片，同时展示执行器清单来源与弃用/拒收旗标。其余三页为「逻辑槽位与档位池」、「仓库 Rules 插件（只读）」和「视觉验证」。「逻辑槽位与档位池」展示生效档位并保存已编辑的档位池。保存时按生效 `high` / `mid` / `low` 档位同步已有 `model_stack.slots` 条目的 `tier`；若槽位从全部显式池移除，则自动恢复其默认档位；未涉及槽位沿用自身配置档位。各页顶部均附只读「模型漂移」与「适配事件」横幅。界面与[完整 13 个 CLI 子命令](#参考手册)共用本机 `$HFLOW_HOME/config.json`，更新以原子方式写入。
 - **无感切换 AGY 账号与本机 Herdr 批量重载（`hflow agy-switch`）**：仅调用官方 OAuth 切号流程（`agy logout` / `agy login --no-browser` / `agy usage`，绝不触碰 Keychain），登录成功后对符合条件的本机 Shell 托管 Herdr `agy` 终端执行优雅批量退出与原地重载（检测到进程会话 UUID 时以 `agy -r <uuid>` 精准恢复以防同目录多标签页串会话，否则回退 `agy -c`）。默认安全跳过 `working`、`blocked`、`hf-*`、当前终端自身与远端会话；支持 `--dry-run`、`--reload-only`、`--include-working`、`--continue-only`、`--no-reload`、`-f`、`--json`，也可在 `~/.zshrc` 添加可选薄封装 `agy-switch() { hflow agy-switch "$@"; }`。
 
 ```bash
-hflow models show --verbose                 # 查看槽位实时解析、来源与可靠度
+hflow models show --verbose                 # 查看槽位实时解析；TTL 过期或源文件 mtime 变化时自动刷新
 hflow models refresh                        # 并发刷新全部已安装 CLI 的模型目录
-hflow models diff                           # 检测模型目录与槽位漂移（只读迁移提示，不改 pin）
+hflow models diff                           # 只读检测漂移（同样先自动刷新过期目录，不改 pin）
 hflow models doctor                         # 诊断跨模型族覆盖与退化槽位
 hflow config                                # 打开 127.0.0.1 可视化配置中心
 
@@ -369,7 +370,7 @@ hflow models pin cursor-high "$MODEL_ID"
 - **声明式 `ExecutorManifest` 注册表与安全本机覆盖**：内置 6 款 CLI（`codex`、`claude`、`cursor-agent`、`grok`、`omp`、`agy`）的探测、模型发现、调用参数、错误正则与隔离策略清单，支持在 `$HFLOW_HOME/executors/*.json` 放置本机 JSON 覆盖并经严格 schema 校验。
 - **严格非侵入承诺**：绝不自动升级宿主 CLI（清单校验显式拒绝 `update` / `upgrade` / `self-update` 等词元，且自动注入禁用自动更新环境变量）；绝不写入 6 个宿主 CLI 主目录（`~/.codex`、`~/.grok`、`~/.cursor`、`~/.claude` 及 `~/.claude.json`、`~/.gemini`、`~/.omp`）及其环境覆盖目录。
 - **影子主目录沙箱（`shadow_sandbox`）**：通过 macOS `sandbox-exec` 配合临时 `$HFLOW_HOME/sandbox/<probe_id>/` 影子主目录隔离只读探针写入（非 macOS 或未启用内核沙箱时，自动对宿主 CLI 主目录做前后元数据快照校验零修改，篡改或截断即失败）。`hflow selftest --tier l2`（含 `--live-smoke`）与 `hflow executors probe` 默认均在 `--sandbox shadow` 下运行（支持 `--sandbox shadow|host`）。
-- **零额外 Token 非阻塞被动观测（`adapt_observer` + `adapt_hooks`）**：常规任务运行期间通过有界内存队列被动旁路解析 JSONL / stderr / 屏幕输出，零额外 Token、零阻塞自动捕获 `cli_flag_deprecation`、模型服务变更、退役提示与错误信号，经任务后/运行后本地钩子将脱敏漂移事件落盘到 `$HFLOW_HOME/adapt/events.jsonl`（设置 `HFLOW_DISABLE_ADAPT_HOOKS=1` 可关闭）；结合 `hflow executors list|show|probe|events` 与 `hflow models diff` 随时审计而不静默改写用户 `pin`。
+- **零额外 Token 非阻塞被动观测（`adapt_observer` + `adapt_hooks`）**：常规任务运行期间通过有界内存队列被动旁路解析 JSONL / stderr / 屏幕输出，零额外 Token、零阻塞自动捕获 `cli_flag_deprecation`、模型服务变更、退役提示与错误信号，经任务后/运行后本地钩子将脱敏漂移事件落盘到 `$HFLOW_HOME/adapt/events.jsonl`（设置 `HFLOW_DISABLE_ADAPT_HOOKS=1` 可关闭）。`hflow executors events` 与配置中心「适配事件」横幅展示每条事件的 `created_at`、`cli`、`slot`、`kind`（或 `signal_kind`）、`model_id`、`status`，以及 `detail` / `reason` / `message`（有 `flags` 时一并显示）。结合 `hflow executors list|show|probe|events` 与 `hflow models diff` 随时审计而不静默改写用户 `pin`。
 - **故障域账本与自动销账**：SQLite `incidents` 表记录结构化 `failure_domain` 字段（如 `cli_compat`、`cli_flag_deprecation`、`probe_timeout` 等）；对应 CLI 的 L2 探针（含 `--live-smoke` 与模型目录探针）通过（`PASS`）后自动销账已恢复的开放故障。
 
 ```bash
@@ -635,7 +636,7 @@ hflow ui --run "$RUN_ID"
 | 可视化观测 | `hflow graph` | 导出快照（`unicode`、`ascii`、`mermaid`、`json`、`html`） |
 | 可视化观测 | `hflow watch` | 交互式备用屏终端观察器 |
 | 可视化观测 | `hflow ui` | 本机回环 Web UI（`127.0.0.1`，SVG + SSE + `/config` + 视频检查器） |
-| 模型与规则 | `hflow models` | `show` · `refresh` · `list` · `pin` · `unpin` · `stats` · `doctor` · `diff` |
+| 模型与规则 | `hflow models` | `show` · `refresh` · `list` · `pin` · `unpin` · `stats` · `doctor` · `diff`（`show` / `diff` 会自动刷新超过 6 小时 TTL 或源文件 mtime 已变化的条目） |
 | 模型与规则 | `hflow executors` | `list` · `show` · `probe`（默认 `--sandbox shadow`，支持 `--model`）· `events`（6-CLI 声明式清单、只读探针与漂移事件） |
 | 模型与规则 | `hflow config` | `ui`（默认可视化配置中心）· `show` · `set-executor` · `add-model` · `remove-model` · `set-slot` · `delete-slot` · `restore-slot` · `set-ui-verify` · `set-view` · `set-profile` · `set-delivery` · `set-compute` |
 | 模型与规则 | `hflow rules` | `list` · `match` · `show` · `check` · `init` · `init-delivery` |

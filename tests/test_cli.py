@@ -9,6 +9,7 @@ from pathlib import Path
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 from unittest.mock import Mock, patch
 
@@ -1439,6 +1440,119 @@ class CliTests(unittest.TestCase):
             self.assertEqual(code, EXIT_OK, err)
             self.assertIn("[Drifts]", out)
             self.assertIn("不会自动修改 pin", out)
+
+    def test_models_show_and_diff_auto_refresh_stale_source_mtimes(self):
+        home = self.root / "hflow-stale-refresh"
+        isolated = self.root / "isolated-home"
+        codex_home = isolated / "codex"
+        codex_home.mkdir(parents=True)
+        config = codex_home / "config.toml"
+        config.write_text('model = "old"\n', encoding="utf-8")
+        catalog = model_stack.CatalogSnapshot(
+            ttl_secs=21600,
+            clis={
+                "codex": model_stack.CliCatalogEntry(
+                    binary="codex",
+                    ok=True,
+                    default_model="old-model",
+                    models=[model_stack.parse_model_attributes("codex", "old-model")],
+                    source_mtimes={str(config): config.stat().st_mtime_ns},
+                ),
+            },
+        )
+        refreshed = model_stack.CatalogSnapshot(
+            updated_at="2026-12-18T03:04:05Z",
+            clis={
+                "codex": model_stack.CliCatalogEntry(
+                    binary="codex",
+                    ok=True,
+                    default_model="new-model",
+                    models=[model_stack.parse_model_attributes("codex", "new-model", is_default=True)],
+                    source_mtimes={str(config): config.stat().st_mtime_ns},
+                ),
+            },
+        )
+        env = {
+            "HFLOW_HOME": str(home),
+            "HOME": str(isolated),
+            "CODEX_HOME": str(codex_home),
+            "OMP_HOME": str(isolated / "omp"),
+        }
+        with patch.dict(os.environ, env):
+            model_stack.save_catalog(catalog)
+            stamp = catalog.updated_at
+            with patch.object(model_stack, "refresh_catalog", return_value=refreshed) as refresh:
+                fresh = self.invoke("models", "show", "--cli", "codex")
+            refresh.assert_not_called()
+            self.assertTrue(fresh["stale_auto_refresh"])
+            self.assertEqual(fresh["stale_clis"], [])
+            self.assertEqual(fresh["catalog_updated_at"], stamp)
+
+            with patch.object(model_stack, "refresh_catalog", return_value=refreshed) as refresh:
+                forced = self.invoke("models", "show", "--cli", "codex", "--refresh")
+            self.assertTrue(refresh.called)
+            self.assertFalse(forced["stale_auto_refresh"])
+            self.assertEqual(forced["stale_clis"], [])
+
+            config.write_text('model = "new"\n', encoding="utf-8")
+            os.utime(config, ns=(time.time_ns(), time.time_ns()))
+            with patch.object(model_stack, "refresh_catalog", return_value=refreshed) as refresh:
+                shown = self.invoke("models", "show", "--cli", "codex")
+                code, out, err = self.call("models", "show", "--cli", "codex")
+            self.assertEqual(code, EXIT_OK, err)
+            self.assertTrue(refresh.called)
+            self.assertTrue(all(call.kwargs.get("clis") == ["codex"] for call in refresh.call_args_list))
+            self.assertEqual(shown["stale_clis"], ["codex"])
+            self.assertTrue(shown["stale_auto_refresh"])
+            self.assertEqual(shown["catalog_updated_at"], "2026-12-18T03:04:05Z")
+            self.assertIn("Stale catalog entries: codex (auto-refresh attempted)", out)
+
+            with patch.object(model_stack, "refresh_catalog", side_effect=RuntimeError("refresh failed")):
+                kept = self.invoke("models", "show", "--cli", "codex")
+            self.assertEqual(kept["stale_clis"], ["codex"])
+            self.assertEqual(kept["catalog_updated_at"], stamp)
+
+            with patch.object(model_stack, "refresh_catalog", return_value=refreshed) as refresh:
+                diff = self.invoke("models", "diff", "--cli", "codex")
+                code, diff_out, err = self.call("models", "diff", "--cli", "codex")
+            self.assertEqual(code, EXIT_OK, err)
+            self.assertTrue(refresh.called)
+            self.assertTrue(all(call.kwargs.get("clis") == ["codex"] for call in refresh.call_args_list))
+            self.assertTrue(diff["stale_auto_refresh"])
+            self.assertEqual(diff["stale_clis"], ["codex"])
+            self.assertIn("Stale catalog entries: codex (auto-refresh attempted)", diff_out)
+            self.assertIn("不会自动修改 pin", diff_out)
+
+    def test_executors_events_text_shows_adapt_fields(self):
+        home = self.root / "hflow-adapt-events"
+        adapt = home / "adapt"
+        adapt.mkdir(parents=True)
+        (adapt / "events.jsonl").write_text(
+            json.dumps({
+                "cli": "codex",
+                "slot": "codex",
+                "kind": "model_added",
+                "signal_kind": "model_added",
+                "model_id": "gpt-test",
+                "status": "candidate",
+                "created_at": "2026-12-18T00:00:00Z",
+                "reason": "catalog changed",
+                "flags": ["--model"],
+            }) + "\n"
+            + json.dumps({
+                "cli": "omp",
+                "signal_kind": "flag_deprecation",
+                "detail": "removed --add-dir",
+            }) + "\n",
+            encoding="utf-8",
+        )
+        with patch.dict(os.environ, {"HFLOW_HOME": str(home)}):
+            payload = self.invoke("executors", "events")
+            code, out, err = self.call("executors", "events")
+        self.assertEqual(code, EXIT_OK, err)
+        self.assertEqual(payload["count"], 2)
+        self.assertIn("2026-12-18T00:00:00Z model_added cli=codex slot=codex model=gpt-test status=candidate catalog changed flags=--model", out)
+        self.assertIn("flag_deprecation cli=omp removed --add-dir", out)
 
     def test_selftest_model_flag_forwards_smoke_model(self):
         hflow_home = self.root / "hflow-selftest-model"
