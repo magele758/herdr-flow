@@ -268,9 +268,9 @@ flowchart TB
 
 The airlock enforces **hflow CLI access control** via environment-bound identity — it prevents workers from recursively dispatching Herdr Flow or mutating coordinator state through `hflow` (it is a CLI guard, not an OS-level shell sandbox or cryptographic identity system). v3 worker launches inject `HFLOW_WORKER=1` plus required `HFLOW_RUN_ID`, `HFLOW_TASK_ID`, and `HFLOW_ATTEMPT_ID` (`HFLOW_ACTOR` defaults to `HFLOW_TASK_ID` when unset; `HFLOW_ROLE` is optional; legacy v1 `spawn` sets `HFLOW_WORKER=1` without v3 binding variables).
 
-| 35 blocked control-plane names (rejected **pre-argparse**, exit `3`) | Exhaustive 7-command Worker data-plane allowlist |
+| 36 blocked control-plane names (rejected **pre-argparse**, exit `3`) | Exhaustive 7-command Worker data-plane allowlist |
 | :--- | :--- |
-| `agy-switch`, `audit`, `close`, `closeout`, `compute`, `config`, `cursor-models`, `decompose`, `deliver`, `doctor`, `evolve`, `executors`, `fix`, `graph`, `merge`, `models`, `nodes`, `pair`, `prune`, `race`, `relay`, `resume`, `retro`, `retry`, `rules`, `run`, `selftest`, `spawn`, `switch`, `sync-nodes`, `tail`, `ui`, `ui-verify`, `verify`, `watch`. The subcommands **`board apply`** and **`verdict compare`** are also blocked. | • `hflow mention <target> --text ...` — message a participant in the bound run<br/>• `hflow note add` / `hflow note next` — record progress or publish a `Next` checkpoint<br/>• `hflow wait --for <type>` — wait for bound-run events (`--batch` rejected, exit `3`)<br/>• `hflow artifact add` / `hflow artifact list` — register or list SHA-256 manifests<br/>• `hflow verdict submit` / `hflow verdict show` — submit/view verdicts (`ui_visual` blocked, exit `3`)<br/>• `hflow board show` — inspect the bound run's DAG task board<br/>• `hflow status` — inspect the bound run only (`--batch` ignored, foreign `--run` rejected with exit `3`) |
+| `agy-switch`, `audit`, `close`, `closeout`, `compute`, `config`, `cursor-models`, `decompose`, `deliver`, `doctor`, `evolve`, `executors`, `fix`, `graph`, `merge`, `models`, `nodes`, `pair`, `prune`, `race`, `relay`, `resume`, `retro`, `retry`, `rules`, `run`, `selftest`, `spawn`, `stop`, `switch`, `sync-nodes`, `tail`, `ui`, `ui-verify`, `verify`, `watch`. The subcommands **`board apply`** and **`verdict compare`** are also blocked. | • `hflow mention <target> --text ...` — message a participant in the bound run<br/>• `hflow note add` / `hflow note next` — record progress or publish a `Next` checkpoint<br/>• `hflow wait --for <type>` — wait for bound-run events (`--batch` rejected, exit `3`)<br/>• `hflow artifact add` / `hflow artifact list` — register or list SHA-256 manifests<br/>• `hflow verdict submit` / `hflow verdict show` — submit/view verdicts (`ui_visual` blocked, exit `3`)<br/>• `hflow board show` — inspect the bound run's DAG task board<br/>• `hflow status` — inspect the bound run only (`--batch` ignored, foreign `--run` rejected with exit `3`) |
 
 Post-parse runtime identity validation (missing `HFLOW_RUN_ID`/`HFLOW_TASK_ID`/`HFLOW_ATTEMPT_ID`, cross-run `--run`, `wait --batch`, or `verdict submit` with `kind="ui_visual"`) also exits `3` (`EXIT_FORBIDDEN`).
 
@@ -581,6 +581,12 @@ hflow prune
 hflow prune --days 7 --max-mb 500 --apply
 hflow prune --all-finished-terminals --apply   # Opt into non-hf-* finished Herdr terminals too
 
+# Stop a v3 run (plan first; explicit apply; add --discard-unmerged only to permit dropping unique commits)
+hflow stop --run "$RUN_ID"
+hflow stop --run "$RUN_ID" --apply
+hflow stop --run "$RUN_ID" --apply --discard-unmerged
+
+
 # AGY official OAuth switch + graceful in-place reload of eligible local Herdr agy tabs
 hflow agy-switch --dry-run
 hflow agy-switch                           # Official logout/login/usage, then reload eligible tabs
@@ -595,7 +601,7 @@ hflow ui --run "$RUN_ID"
 ## Reference
 
 <details>
-<summary><strong>All 41 CLI commands</strong></summary>
+<summary><strong>All 42 CLI commands</strong></summary>
 
 | Group | Command | Purpose |
 | :--- | :--- | :--- |
@@ -605,7 +611,8 @@ hflow ui --run "$RUN_ID"
 | Orchestrate | `hflow pair` | Driver + Navigator `@mention` pairing shortcut |
 | Orchestrate | `hflow decompose` | Contract-first DAG shard orchestration shortcut |
 | Orchestrate | `hflow audit` | Frozen-SHA isolated read-only audit shortcut |
-| Orchestrate | `hflow closeout` | Plan-first Git closeout when `--run` is set; mutates Git/PR only with `--apply` |
+| Orchestrate | `hflow closeout` | v3 run-scoped plan-first Git closeout; only `--apply` mutates Git/PR |
+| Orchestrate | `hflow stop` | Plan-first v3 run stop (`--run`); `--apply` requests stop and safe cleanup, `--discard-unmerged` explicitly permits dropping unique commits, `--keep-git` skips Git cleanup |
 | Orchestrate | `hflow deliver` | Run-scoped Release Judge and delivery (`--plan`, `--approve`, `--resume [DELIVERY_ID]`, `--list`, `--status`, `--dismiss <DELIVERY_ID>`, `--dismiss-stale`, `--plan`, `--older-than-hours`, `--reason`, `--judge-timeout`) |
 | Data plane | `hflow mention` | Send a durable `@mention` inside the run |
 | Data plane | `hflow note` | `add` · `next` (publish immutable `Next` checkpoint) |
@@ -625,7 +632,7 @@ hflow ui --run "$RUN_ID"
 | Models & rules | `hflow agy-switch` | Official `agy` OAuth account switch (`logout` / `login --no-browser` / `usage`) + graceful in-place reload of eligible local shell-hosted Herdr `agy` terminals (`agy -r <uuid>` / `agy -c`; `--dry-run`, `--reload-only`, `--include-working`, `--continue-only`, `--no-reload`, `-f`, `--json`) |
 | Verify & evolve | `hflow verify` | Standalone verification runner with clean-tree `verify_cache`, remote compute-pool offload (`--host auto\|local\|<ssh>`), optional test sharding (`--shards [auto\|N\|1]`), and `--no-cache` |
 | Verify & evolve | `hflow ui-verify` | UI / workflow video verification (`--ui-criteria` functional acceptance, `--ui-dual-review`, `--reviewer`, `--review-mode`, `--ui-host auto\|local\|<ssh>` remote capture with local review; auto VLM chain `agy` → `codex` → `grok`); subcommands `show`, `waive` |
-| Verify & evolve | `hflow prune` | Plan-first dry-run cleanup for UI scratch, expired/over-budget media, orphaned `hflow-*` temp dirs, orphan live `hf-*` worker terminals from inactive/dead runs, finished `hf-*` Herdr terminals (removed via `hc rm`, never killing live panes), and stale `judging` deliveries (at least `max(900 s, 3 × judge timeout)` old). Tune with `--days` (default `7`), `--max-mb` (default `500`), `--tmp-hours` (default `24`), `--no-scratch`, `--no-media`, `--no-tmp`, `--no-terminals` (orphan live worker terminals only), `--no-finished-terminals` (finished Herdr terminals), and `--all-finished-terminals` (opts into non-`hf-*` finished Herdr terminals; mutually exclusive with `--no-finished-terminals`). `--apply` executes deletion/reaping and marks stale `judging` deliveries `failed`, while preserving JSON verdicts, delivery rows, active runs (`running`/`paused` for orphan live worker terminals; also `awaiting_closeout` and live `ui-verify/.active.pid` locks for other classes), and the caller's own terminal (`HC_TERMINAL_ID`) without following symlinks. Finished-terminal discovery reads on-disk `terminals.json` (no core start); open legacy batches stay, and machine-qualified or other-ledger terminals are removed only when that ledger shows the owning run is inactive or gone. A failed inventory is an error. Ownership is re-read from SQLite immediately before `hc rm`. `HC_SOCKET` selects that session when set, and open legacy batches in the default home stay protected when `HFLOW_HOME` is set. |
+| Verify & evolve | `hflow prune` | Plan-first cleanup for UI scratch, expired/over-budget media, orphaned `hflow-*` temp dirs, orphan live `hf-*` worker terminals from inactive/dead runs, finished `hf-*` Herdr terminals (removed via `hc rm`, never killing live panes), stale `judging` deliveries (at least `max(900 s, 3 × judge timeout)` old), and safe Git worktree/branch GC limited to `hf-` worktrees and `opc/` / `hf-` branches. GC checks coordinator liveness and reconciles dead-coordinator runs; unique commits are preserved unless explicitly discarded by `hflow stop --apply --discard-unmerged`. Tune with `--days` (default `7`), `--max-mb` (default `500`), `--tmp-hours` (default `24`), `--no-scratch`, `--no-media`, `--no-tmp`, `--no-terminals` (orphan live worker terminals only), `--no-finished-terminals` (finished Herdr terminals), and `--all-finished-terminals` (opts into non-`hf-*` finished Herdr terminals; mutually exclusive with `--no-finished-terminals`). `--apply` executes deletion/reaping and marks stale `judging` deliveries `failed`, while preserving JSON verdicts, delivery rows, active runs (`running`/`paused` for orphan live worker terminals; also `awaiting_closeout` and live `ui-verify/.active.pid` locks for other classes), and the caller's own terminal (`HC_TERMINAL_ID`) without following symlinks. Finished-terminal discovery reads on-disk `terminals.json` (no core start); open legacy batches stay, and machine-qualified or other-ledger terminals are removed only when that ledger shows the owning run is inactive or gone. A failed inventory is an error. Ownership is re-read from SQLite immediately before `hc rm`. `HC_SOCKET` selects that session when set, and open legacy batches in the default home stay protected when `HFLOW_HOME` is set. |
 | Verify & evolve | `hflow doctor` | Live host, Herdr, CLI, and model-stack diagnostics, including the read-only `WARN`-only `l2.core.shell_hygiene` check (orphaned `zsh` `ppid=1`, total `zsh`, `gitstatusd` storms, and finished Herdr terminals; prints a `fix:` remediation line on `WARN`, and `--json` includes top-level `finished_hc_terminals` when the on-disk Herdr terminal inventory for the `HC_SOCKET` session (otherwise `HC_SESSION`) can be read, including when `hc` is not on `PATH`; this check does not start Herdr core) |
 | Verify & evolve | `hflow selftest` | `--tier l0\|l1\|l2\|l3\|all-offline\|all`, `--repo-tests`, `--require-cli`, `--live-smoke`, `--smoke-runner`, `--model`, `--sandbox shadow\|host`, `--no-record` |
 | Verify & evolve | `hflow evolve` | `status` · `recommend` · `apply` · `export-fixture` · `dismiss` |
@@ -638,7 +645,7 @@ hflow ui --run "$RUN_ID"
 | Legacy v1 | `hflow retry` | Restart a failed v1 worker with same or alternate runner |
 | Legacy v1 | `hflow fix` | Send review findings back into an active v1 worker session |
 | Legacy v1 | `hflow merge` | Merge a v1 worktree batch |
-| Legacy v1 | `hflow close` | Close a v1 batch and clean up terminals/worktrees |
+| Legacy v1 | `hflow close` | Close a v1 batch (`--batch` only) and clean up terminals/worktrees |
 | Meta | `hflow version` | Print `hflow 3.0.0` (`--json` supported) |
 
 The global flag `-C <repo>` switches working directory before execution. Shared orchestration flags include `--spec-file`, `--target-sha`, `--from-next`, `--mainline-verdict`, `--subtasks-file`, `--isolation auto|shared|worktree`, `--complexity simple|medium|complex`, `--risk-tier`, `--max-fix-rounds`, `--max-pair-cycles`, `--post-mode`, `--allow-same-family`, `--skip-audit`, `--dry-run`, `--auto-closeout`, `--auto-push`, `--protected`, `--no-viz`, `--view hidden|split|tabs`, `--delivery manual|judge|strict`, `--delivery-target`, `--ui-verify`, `--ui-verify-mode`, `--ui-url`, `--ui-host auto|local|<ssh>`, `--ui-reviewer`, `--ui-criteria` (repeatable), `--ui-dual-review`, `--no-quota-failover`, `--max-quota-failovers N`, `--json`, and `--json-events`. Both `--view` and `--delivery` also accept `auto` to use configured defaults. Legacy v1 batches disable automatic failover with `--no-auto-failover`. Local full-speed runs use the Turbo Execution Profile flags `--turbo`, `--profile auto|balanced|turbo`, and `--max-concurrent` (see [Turbo Execution Profile](#turbo-execution-profile)).
@@ -665,6 +672,8 @@ The global flag `-C <repo>` switches working directory before execution. Shared 
 | `HFLOW_DELIVERY_INBOX` | Set to `0` or `1` to disable or enable delivery escalation in the Plannotator Inbox (enabled by default) |
 | `HFLOW_DELIVERY_JUDGE_TIMEOUT_SECS` | Override `delivery.judge_timeout_secs` for the Release Judge (default `300`, clamped `30–1800`) |
 | `HFLOW_DISABLE_ADAPT_HOOKS` | Set to `1` to disable post-task and post-run executor adaptation hooks |
+| `HFLOW_DISABLE_WATCHDOG` | Set to `1` to disable the background SIGKILL watchdog used by `hflow stop` |
+
 | `HFLOW_GIT_HUB_HOST` / `HFLOW_GIT_HUB_BASE` | Optional SSH bare-repo Git hub for multi-machine fleets (falls back to `origin` when unset) |
 | `HFLOW_COMPUTE_POOL` | `off` / `auto` / `remote` (or `0`/`1`/`true`/`false`/`yes`/`no`); overrides `compute_pool.enabled` and `compute_pool.mode` (default: off) |
 | `HFLOW_VERIFY_HOST` | `auto`, `local`, or an SSH host alias; overrides `compute_pool.verify_host` (a non-`local` value auto-enables the pool in `auto` mode) |

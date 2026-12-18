@@ -49,7 +49,7 @@
 | **局部卡死破局** | 盲目重试 | 整批推倒重来 | 全局重跑 | 同错指纹触发 `escalation.triggered`，主控**只把卡住的分片**切为 `pair` 或 `race` 攻坚 |
 | **会话与配额上限** | 从头再来 | 手动复制粘贴摘要 | 状态易失 | 启动期与运行中即时识别配额/额度耗尽（`quota_exhausted`），自动切换到另一健康 Runner（**跨配额桶**优先于同桶，桶外先同档位再相邻档位，仅无跨桶候选时回退同桶；保持严格跨模型族异构与工作区进度）；`relay` 发布不可变 `Next` 检查点（单次消费 CAS），`hflow run --from-next` 无缝续跑 |
 | **权威状态存储** | 对话上下文 | 终端屏幕 | 私有云端状态 | **20 张表的 SQLite WAL 账本**（事件、任务板、Claim、检查点、SHA-256 Manifest、验测缓存、判决、遥测、故障域与交付记录） |
-| **Worker CLI 边界** | 无限制调用 | 可能递归派工 | 软性提示词 | `HFLOW_WORKER=1` CLI 气闸：**仅 7 条数据面命令**，**35 个控制面命令**在**参数解析前**即以退出码 `3` 拦截 |
+| **Worker CLI 边界** | 无限制调用 | 可能递归派工 | 软性提示词 | `HFLOW_WORKER=1` CLI 气闸：**仅 7 条数据面命令**，**36 个控制面命令**在**参数解析前**即以退出码 `3` 拦截 |
 | **合入落地** | 手工 | 手工 | 往往自动提交 | v3 默认 `manual` 收尾：`hflow closeout --run "$RUN_ID"` 先看计划，`--apply` 才落地；启用 `judge` / `strict` 时可经 `hflow deliver` 由异构高档 Release Judge + Python 确定性安全护栏自主落地，撞红线发 Inbox 决策卡升级人工 |
 
 <a id="sixty-seconds"></a>
@@ -268,9 +268,9 @@ flowchart TB
 
 气闸通过环境变量绑定的身份实施 **`hflow` CLI 访问控制**——防止 Worker 经由 `hflow` 递归派工或篡改主控状态（它属于 CLI 控制面守卫，而非操作系统级 Shell 沙箱或密码学身份认证）。v3 Worker 启动时注入 `HFLOW_WORKER=1` 与必需的 `HFLOW_RUN_ID`、`HFLOW_TASK_ID`、`HFLOW_ATTEMPT_ID`（`HFLOW_ACTOR` 未设时默认回退 `HFLOW_TASK_ID`，`HFLOW_ROLE` 可选；旧版 v1 `spawn` 仅设置 `HFLOW_WORKER=1` 而不注入 v3 绑定变量）。
 
-| 控制面禁用名单（共 35 个 `CONTROL_PLANE_COMMANDS`，**参数解析前**直接拒绝，退出码 `3`） | 完整 7 条 Worker 数据面许可名单 |
+| 控制面禁用名单（共 36 个 `CONTROL_PLANE_COMMANDS`，**参数解析前**直接拒绝，退出码 `3`） | 完整 7 条 Worker 数据面许可名单 |
 | :--- | :--- |
-| `run`、`race`、`relay`、`pair`、`decompose`、`audit`、`spawn`、`retry`、`fix`、`merge`、`close`、`closeout`、`deliver`、`prune`、`agy-switch`、`tail`、`doctor`、`cursor-models`、`graph`、`watch`、`ui`、`models`、`executors`、`rules`、`config`、`selftest`、`evolve`、`retro`、`ui-verify`、`nodes`、`sync-nodes`、`compute`、`verify`、保留名 `switch`/`resume`，以及 **`board apply`** 和 **`verdict compare`** | • `hflow mention <target> --text ...` —— 给绑定 run 的参与者发消息<br/>• `hflow note add` / `hflow note next` —— 记录进展或发布 `Next` 检查点<br/>• `hflow wait --for <type>` —— 等待绑定 run 事件（禁止 `--batch`，退出码 `3`）<br/>• `hflow artifact add` / `hflow artifact list` —— 登记或查看 SHA-256 Manifest<br/>• `hflow verdict submit` / `hflow verdict show` —— 提交或查看判决（禁止提交 `ui_visual`，退出码 `3`）<br/>• `hflow board show` —— 只读查看绑定 run 的 DAG 任务板<br/>• `hflow status` —— 仅查看绑定 run（Worker 路径忽略 `--batch`，跨 run `--run` 返回退出码 `3`） |
+| `run`、`race`、`relay`、`pair`、`decompose`、`audit`、`spawn`、`retry`、`fix`、`merge`、`close`、`closeout`、`stop`、`deliver`、`prune`、`agy-switch`、`tail`、`doctor`、`cursor-models`、`graph`、`watch`、`ui`、`models`、`executors`、`rules`、`config`、`selftest`、`evolve`、`retro`、`ui-verify`、`nodes`、`sync-nodes`、`compute`、`verify`、保留名 `switch`/`resume`，以及 **`board apply`** 和 **`verdict compare`** | • `hflow mention <target> --text ...` —— 给绑定 run 的参与者发消息<br/>• `hflow note add` / `hflow note next` —— 记录进展或发布 `Next` 检查点<br/>• `hflow wait --for <type>` —— 等待绑定 run 事件（禁止 `--batch`，退出码 `3`）<br/>• `hflow artifact add` / `hflow artifact list` —— 登记或查看 SHA-256 Manifest<br/>• `hflow verdict submit` / `hflow verdict show` —— 提交或查看判决（禁止提交 `ui_visual`，退出码 `3`）<br/>• `hflow board show` —— 只读查看绑定 run 的 DAG 任务板<br/>• `hflow status` —— 仅查看绑定 run（Worker 路径忽略 `--batch`，跨 run `--run` 返回退出码 `3`） |
 
 参数解析后的运行时身份校验（缺少 `HFLOW_RUN_ID`/`HFLOW_TASK_ID`/`HFLOW_ATTEMPT_ID`、跨 run 指定 `--run`、`wait --batch` 或提交 `ui_visual` 判决）同样返回退出码 `3`（`EXIT_FORBIDDEN`）。
 
@@ -599,6 +599,11 @@ hflow prune
 hflow prune --days 7 --max-mb 500 --apply
 hflow prune --all-finished-terminals --apply # 额外清理非 hf-* 已结束 Herdr 终端（hc rm，不杀活面板）
 
+# 停止 v3 run（先出计划；--apply 才执行；仅在明确允许丢弃独有提交时加 --discard-unmerged）
+hflow stop --run "$RUN_ID"
+hflow stop --run "$RUN_ID" --apply
+hflow stop --run "$RUN_ID" --apply --discard-unmerged
+
 # AGY 官方 OAuth 切号 + 本机 Herdr agy 标签页优雅原地重载
 hflow agy-switch --dry-run
 hflow agy-switch                           # 官方 logout/login/usage，随后重载符合条件的标签页
@@ -613,7 +618,7 @@ hflow ui --run "$RUN_ID"
 ## 参考手册
 
 <details>
-<summary><strong>全部 41 个 CLI 命令</strong></summary>
+<summary><strong>全部 42 个 CLI 命令</strong></summary>
 
 | 分组 | 命令 | 用途 |
 | :--- | :--- | :--- |
@@ -623,7 +628,8 @@ hflow ui --run "$RUN_ID"
 | 编排调度 | `hflow pair` | Driver + Navigator `@mention` 结对快捷命令 |
 | 编排调度 | `hflow decompose` | 契约优先流式 DAG 分片拆解快捷命令 |
 | 编排调度 | `hflow audit` | 冻结 SHA 隔离只读盲审快捷命令 |
-| 编排调度 | `hflow closeout` | 带 `--run` 时计划优先收尾；仅加 `--apply` 改动 Git / PR |
+| 编排调度 | `hflow closeout` | v3 按 run 计划优先收尾；仅加 `--apply` 改动 Git / PR |
+| 编排调度 | `hflow stop` | v3 按 run 先出停止计划；`--apply` 才请求停止与安全回收，`--discard-unmerged` 显式允许丢弃独有提交，`--keep-git` 跳过 Git 回收 |
 | 编排调度 | `hflow deliver` | 自主交付与异构高档 Release Judge（`--plan`、`--approve`、`--resume`、`--autonomy`、`--delivery-target`、`--no-inbox`、`--judge-timeout`、`--list`、`--status`、`--dismiss`、`--dismiss-stale`、`--older-than-hours`、`--reason`） |
 | 数据面 | `hflow mention` | 在绑定 run 内发送持久化 `@mention` |
 | 数据面 | `hflow note` | `add` · `next`（发布不可变 `Next` 检查点） |
@@ -643,7 +649,7 @@ hflow ui --run "$RUN_ID"
 | 模型与规则 | `hflow agy-switch` | 官方 `agy` OAuth 切号（`logout` / `login --no-browser` / `usage`）+ 本机 Shell 托管 Herdr `agy` 终端优雅原地重载（`agy -r <uuid>` / `agy -c`；`--dry-run`、`--reload-only`、`--include-working`、`--continue-only`、`--no-reload`、`-f`、`--json`） |
 | 验证与演进 | `hflow verify` | 独立验测入口，支持干净树 `verify_cache`、远程计算池卸载（`--host auto\|local\|<ssh>`）、测试自动分片（`--shards [auto\|N\|1]`）与 `--no-cache` |
 | 验证与演进 | `hflow ui-verify` | UI / 工作流录像验证（`--ui-criteria` 功能验收、`--ui-dual-review`、`--reviewer`、`--review-mode`、`--ui-host auto\|local\|<ssh>` 远程录屏 + 本机评审；自动 VLM 链 `agy` → `codex` → `grok`）；子命令 `show`、`waive` |
-| 验证与演进 | `hflow prune` | 计划优先的磁盘与终端回收：UI 草稿、过期/超额录像媒体、遗留 `hflow-*` 临时目录、已结束/失联 run 的孤儿活跃 `hf-*` Worker 终端与已结束 `hf-*` Herdr 终端（`hc rm`，不杀活面板），并规划/回收过期僵尸 `judging` 交付（阈值 `max(900 秒, 3 × 裁判超时)`）。支持 `--days`（默认 `7`）、`--max-mb`（默认 `500`）、`--tmp-hours`（默认 `24`）、`--no-scratch` / `--no-media` / `--no-tmp` / `--no-terminals`（仅跳过孤儿活跃终端） / `--no-finished-terminals`（跳过已结束终端），以及与 `--no-finished-terminals` 互斥的 `--all-finished-terminals`（额外纳入非 `hf-*` 已结束终端）；`--apply` 才执行删除/回收并将过期 `judging` 标为 `failed`；保留 JSON 判决、交付行、活跃 run（孤儿活跃终端保护 `running`/`paused`，其余类别含已结束终端另保护 `awaiting_closeout` 与活跃 `ui-verify/.active.pid` 锁）与调用方自身终端（`HC_TERMINAL_ID`），且不跟随符号链接。已结束终端清单只读 `terminals.json`（不启动 core）；未关闭的 legacy 批次会保留，机器限定地址或其它账本上的终端仅在该账本证明 run 已非活跃或已不存在时才移除。清单读取失败是错误。删除前会重读 SQLite。`HC_SOCKET` 决定会话；`HFLOW_HOME` 不会挡住默认家目录中未关闭的 legacy 批次 |
+| 验证与演进 | `hflow prune` | 计划优先的磁盘与终端回收：UI 草稿、过期/超额录像媒体、遗留 `hflow-*` 临时目录、已结束/失联 run 的孤儿活跃 `hf-*` Worker 终端与已结束 `hf-*` Herdr 终端（`hc rm`，不杀活面板），并规划/回收过期僵尸 `judging` 交付（阈值 `max(900 秒, 3 × 裁判超时)`）。支持 `--days`（默认 `7`）、`--max-mb`（默认 `500`）、`--tmp-hours`（默认 `24`）、`--no-scratch` / `--no-media` / `--no-tmp` / `--no-terminals`（仅跳过孤儿活跃终端） / `--no-finished-terminals`（跳过已结束终端），以及与 `--no-finished-terminals` 互斥的 `--all-finished-terminals`（额外纳入非 `hf-*` 已结束终端）；`--apply` 才执行删除/回收并将过期 `judging` 标为 `failed`；Git worktree/分支 GC 先出计划，仅处理 `hf-` worktree 与 `opc/`、`hf-` 分支；执行前检查协调器活性并对协调器已死亡的 run 做 reconciliation。回收保留含独有提交的分支；只有 `hflow stop --apply --discard-unmerged` 才显式允许丢弃这些提交；保留 JSON 判决、交付行、活跃 run（孤儿活跃终端保护 `running`/`paused`，其余类别含已结束终端另保护 `awaiting_closeout` 与活跃 `ui-verify/.active.pid` 锁）与调用方自身终端（`HC_TERMINAL_ID`），且不跟随符号链接。已结束终端清单只读 `terminals.json`（不启动 core）；未关闭的 legacy 批次会保留，机器限定地址或其它账本上的终端仅在该账本证明 run 已非活跃或已不存在时才移除。清单读取失败是错误。删除前会重读 SQLite。`HC_SOCKET` 决定会话；`HFLOW_HOME` 不会挡住默认家目录中未关闭的 legacy 批次 |
 | 验证与演进 | `hflow doctor` | 本机主机、Herdr、CLI 与模型栈实时体检，含只读 `l2.core.shell_hygiene` 检查（针对孤儿 `zsh` `ppid=1`、总 `zsh`、`gitstatusd` 风暴与已结束 Herdr 终端堆积仅报 `WARN` 从不 `FAIL`，`WARN` 时文本输出打印 `fix:` 修复建议；`--json` 在磁盘上的 Herdr 终端清单可读时附带顶层 `finished_hc_terminals` 字段（含 `hc` 不在 PATH；会话由 `HC_SOCKET` 决定，否则为 `HC_SESSION`；该检查不启动 Herdr core）） |
 | 验证与演进 | `hflow selftest` | `--tier l0\|l1\|l2\|l3\|all-offline\|all`、`--repo-tests`、`--require-cli`、`--live-smoke`、`--smoke-runner`、`--model`、`--sandbox shadow\|host`（默认 `shadow`）、`--no-record` |
 | 验证与演进 | `hflow evolve` | `status` · `recommend` · `apply` · `export-fixture` · `dismiss` |
@@ -656,7 +662,7 @@ hflow ui --run "$RUN_ID"
 | v1 兼容 | `hflow retry` | 原地重跑失败的 v1 Worker（保持或切换 Runner） |
 | v1 兼容 | `hflow fix` | 向活跃 v1 Worker 原会话发回 Review 返修意见 |
 | v1 兼容 | `hflow merge` | 合并 v1 worktree 批次 |
-| v1 兼容 | `hflow close` | 关闭 v1 批次并清理终端与 worktree |
+| v1 兼容 | `hflow close` | 仅通过 `--batch` 关闭 v1 批次并清理终端与 worktree |
 | 元信息 | `hflow version` | 打印 `hflow 3.0.0`（支持 `--json`） |
 
 全局参数：`-C <repo>` 切换目标仓库目录。`run` 与五个队形快捷命令共享常用参数：`--spec-file`、`--target-sha`、`--from-next`、`--mainline-verdict`、`--subtasks-file`、`--isolation auto|shared|worktree`、`--complexity simple|medium|complex`、`--risk-tier`、`--max-fix-rounds`、`--max-pair-cycles`、`--post-mode`、`--allow-same-family`、`--skip-audit`、`--dry-run`、`--auto-closeout`、`--auto-push`、`--protected`、`--no-viz`、`--view auto|hidden|split|tabs`、`--delivery auto|manual|judge|strict`、`--delivery-target`、`--ui-verify`、`--ui-verify-mode`、`--ui-url`、`--ui-reviewer`、`--ui-criteria`（可重复）、`--ui-dual-review`、`--ui-host auto|local|<ssh>`、`--no-quota-failover`、`--max-quota-failovers N`、`--json`、`--json-events`。旧版 v1 批次用 `--no-auto-failover` 关闭自动故障转移。本地全速运行使用 Turbo Execution Profile 旗标 `--turbo`、`--profile auto|balanced|turbo` 与 `--max-concurrent`（见上文「Turbo Execution Profile」）。
@@ -682,6 +688,7 @@ hflow ui --run "$RUN_ID"
 | `HFLOW_DELIVERY_INBOX` | 设为 `0`/`false`/`no`/`off` 或 `1`/`true`/`yes`/`on` 覆盖 `delivery.notify_inbox`（`needs_human` 时是否发 Plannotator Inbox 决策卡，默认 `true`） |
 | `HFLOW_DELIVERY_JUDGE_TIMEOUT_SECS` | 覆盖 Release Judge 无头裁判超时秒数（默认 `300`，钳制 `30–1800`） |
 | `HFLOW_DISABLE_ADAPT_HOOKS` | 设为 `1` 关闭任务后 / 运行后本地执行器适配钩子与漂移事件落盘 |
+| `HFLOW_DISABLE_WATCHDOG` | 设为 `1` 禁用 `hflow stop` 使用的后台 SIGKILL 看门狗 |
 | `HFLOW_VIZ` | 设为 `0`（`false`/`off`/`no`）关闭自动图谱发布与 Herdr 后台开页 |
 | `HFLOW_GIT_HUB_HOST` / `HFLOW_GIT_HUB_BASE` | 多机集群可选 SSH 裸仓 Git Hub（未设时按需回退 `origin`） |
 | `HFLOW_COMPUTE_POOL` | `off` / `auto` / `remote`（或 `0`/`1`/`true`/`false`/`yes`/`no`）；覆盖 `compute_pool.enabled` 与 `compute_pool.mode`（默认关闭） |
@@ -864,7 +871,7 @@ src/hflow/                # 34 个纯标准库模块，单文件打包至 ~/.loc
   viz_web.py              本机回环 HTTP + SSE Web UI、录像播放与离线导出
   retro.py                一键复盘、Worker 日志归档与隔离自修复
   selftest.py             L0–L3 阶梯自检、隐私脱敏与本地自进化引擎
-  cli.py                  统一 CLI 入口（41 条命令）与 HFLOW_WORKER=1 气闸
+  cli.py                  统一 CLI 入口（42 条命令）与 HFLOW_WORKER=1 气闸
 mods/hflow-graph/         Herdr Desktop GPUI 图谱 Mod（gpui-kit JS 贝塞尔 DAG）
 mods/hflow-workers/       Herdr Desktop GPUI 浮层 Mod（隐藏 Worker 列表、终端聚焦与 2×2 实况墙）
 skill/SKILL.md            主控操作手册（队形、多 Wave、自主交付与 UI 验证闭环）

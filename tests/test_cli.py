@@ -189,6 +189,89 @@ class CliTests(unittest.TestCase):
         self.assertEqual(code, EXIT_FORBIDDEN)
         ledger.assert_not_called()
 
+    def test_stop_cli_validation_and_worker_airlock(self):
+        self.assertEqual(self.call("stop")[0], 2)
+        self.assertEqual(self.call("stop", "--run", "unknown")[0], EXIT_INVALID_INPUT)
+        self.ledger.update_run_status("run-1", "completed")
+        self.assertEqual(self.call("stop", "--run", "run-1")[0], EXIT_INVALID_INPUT)
+        with patch.object(cli, "Ledger") as ledger, patch.object(cli.v1_driver, "setup_env") as setup:
+            code, out, err = self.call("stop", "--run", "run-1", worker=True)
+        self.assertEqual(code, EXIT_FORBIDDEN)
+        self.assertEqual(out, "")
+        self.assertIn("HFLOW_WORKER=1", err)
+        ledger.assert_not_called()
+        setup.assert_not_called()
+        self.assertIn("stop", CONTROL_PLANE_COMMANDS)
+
+    def test_stop_dry_run_preserves_ledger_and_only_plans_selected_run(self):
+        from hflow import worktree_gc
+
+        before = {run_id: self.ledger.get_run(run_id) for run_id in ("run-1", "run-2")}
+        with patch.object(worktree_gc, "plan_stop_run", wraps=worktree_gc.plan_stop_run) as plan, \
+                patch.object(worktree_gc, "execute_stop_run") as execute:
+            data = self.invoke("stop", "--run", "run-1")
+        self.assertTrue(data["ok"])
+        self.assertTrue(data["dry_run"])
+        plan.assert_called_once()
+        self.assertEqual(plan.call_args.args[1], "run-1")
+        execute.assert_not_called()
+        self.assertEqual({run_id: self.ledger.get_run(run_id) for run_id in before}, before)
+
+    def test_stop_apply_cancels_only_selected_and_closes_selected_terminals(self):
+        from hflow import worktree_gc
+
+        closed = []
+        terminals = [
+            {"id": "term-one", "command": "hflow run HFLOW_RUN_ID=run-1", "state": "live"},
+            {"id": "term-two", "command": "hflow run HFLOW_RUN_ID=run-2", "state": "live"},
+        ]
+        with patch.object(worktree_gc, "_process_matches_run", return_value=False), \
+                patch.object(worktree_gc, "_stop_git_plans", return_value=[]), \
+                patch.object(worktree_gc, "_inventory", side_effect=lambda errors, fetch=None: terminals), \
+                patch.object(worktree_gc, "_close_terminals", side_effect=lambda ids, close, errors: closed.extend(ids) or ids):
+            data = self.invoke("stop", "--run", "run-1", "--apply")
+        self.assertTrue(data["ok"])
+        self.assertEqual(self.ledger.get_run("run-1")["status"], "cancelled")
+        self.assertEqual(self.ledger.get_run("run-2")["status"], "planned")
+        self.assertEqual(closed, ["term-one"])
+        self.assertEqual(data["closed_terminals"], ["term-one"])
+
+    def test_stop_gc_flags_and_watchdog_private_dispatch(self):
+        from hflow import worktree_gc
+
+        for flags, expected in [
+            (("--discard-unmerged",), True),
+            (("--keep-git",), False),
+        ]:
+            with self.subTest(flags=flags), patch.object(worktree_gc, "_process_matches_run", return_value=False), \
+                    patch.object(worktree_gc, "_stop_git_plans", return_value=[]) as git_plans, \
+                    patch.object(worktree_gc, "_inventory", return_value=[]), \
+                    patch.object(worktree_gc, "apply_run_git_gc", wraps=worktree_gc.apply_run_git_gc) as apply_gc:
+                self.ledger.update_run_status("run-1", "planned")
+                self.invoke("stop", "--run", "run-1", "--apply", *flags)
+                if expected:
+                    git_plans.assert_called_once()
+                    self.assertTrue(git_plans.call_args.args[3])
+                    apply_gc.assert_called_once()
+                else:
+                    git_plans.assert_not_called()
+                    apply_gc.assert_not_called()
+
+        parser = cli.build_parser()
+        public_choices = set(parser._subparsers._group_actions[0].choices)
+        self.assertNotIn(worktree_gc.WATCHDOG_INTERNAL_FLAG, public_choices)
+        with patch.object(worktree_gc, "run_watchdog_loop", return_value=EXIT_OK) as watchdog:
+            code = cli.main([
+                worktree_gc.WATCHDOG_INTERNAL_FLAG,
+                "--pipe-fd", "17",
+                "--run-id", "run-1",
+                "--ledger-db", str(self.root / "ledger.db"),
+                "--run-dir", str(self.root / "runs" / "run-1"),
+                "--caller-tid", "term-caller",
+            ])
+        self.assertEqual(code, EXIT_OK)
+        watchdog.assert_called_once()
+
     def test_wait_timeout_and_match(self):
         timed_out = self.invoke("wait", "--run", "run-1", "--for", "mention", "--timeout", "0", status=EXIT_TIMEOUT)
         self.assertEqual(timed_out["status"], "timeout")

@@ -188,6 +188,7 @@ CONTROL_PLANE_COMMANDS: frozenset[str] = frozenset({
     "merge",
     "close",
     "closeout",
+    "stop",
     "deliver",
     "sync-nodes",
     "nodes",
@@ -277,6 +278,7 @@ ENV_HFLOW_UI_VERIFY_EFFORT = "HFLOW_UI_VERIFY_EFFORT"
 ENV_HFLOW_COMPUTE_POOL = "HFLOW_COMPUTE_POOL"
 ENV_HFLOW_VERIFY_HOST = "HFLOW_VERIFY_HOST"
 ENV_HFLOW_UI_HOST = "HFLOW_UI_HOST"
+ENV_HFLOW_DISABLE_WATCHDOG = "HFLOW_DISABLE_WATCHDOG"
 
 COMPUTE_POOL_MODES: tuple[str, ...] = ("off", "auto", "remote")
 DEFAULT_COMPUTE_MIN_FREE_MEM_MB = 1024
