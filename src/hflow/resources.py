@@ -783,6 +783,61 @@ def spread_runners_by_bucket(
     return ordered
 
 
+def _profile_cli(runner_id: str, profiles: dict[str, RunnerProfile] | None) -> str:
+    profile = profiles.get(runner_id) if profiles else None
+    if profile is None and profiles:
+        profile = profiles.get(runner_id.partition(":")[0])
+    if profile is not None and profile.binary:
+        return str(profile.binary)
+    return runner_id.partition(":")[0]
+
+
+def prefix_affinity_rank(cli: str, family: str, *, prefer_cli: str = "", prefer_family: str = "") -> int:
+    """0 is the closest prefix. Empty preferences do not change order."""
+    want_cli = prefer_cli.strip().lower()
+    want_family = prefer_family.strip().lower()
+    if not want_cli and not want_family:
+        return 0
+    cli_match = bool(want_cli) and cli.strip().lower() == want_cli
+    family_match = bool(want_family) and family.strip().lower() == want_family
+    if want_cli and want_family:
+        if cli_match and family_match:
+            return 0
+        if cli_match or family_match:
+            return 1
+        return 2
+    return 0 if (cli_match or family_match) else 1
+
+
+def rank_prefix_affinity(
+    candidates: list[str],
+    *,
+    prefer_cli: str = "",
+    prefer_family: str = "",
+    cli_fn: Any = None,
+    family_fn: Any = None,
+    profiles: dict[str, RunnerProfile] | None = None,
+) -> list[str]:
+    """Stable reorder that prefers the same CLI and model family."""
+    get_cli = cli_fn or (lambda rid: _profile_cli(_runner_id(rid), profiles))
+    get_family = family_fn or (lambda rid: _runner_family(_runner_id(rid), profiles))
+
+    def sort_key(item: tuple[int, str]) -> tuple[int, int]:
+        idx, runner = item
+        rid = _runner_id(runner)
+        return (
+            prefix_affinity_rank(
+                str(get_cli(rid) or ""),
+                str(get_family(rid) or ""),
+                prefer_cli=prefer_cli,
+                prefer_family=prefer_family,
+            ),
+            idx,
+        )
+
+    return [runner for _, runner in sorted(enumerate(candidates), key=sort_key)]
+
+
 def rank_failover_candidates(
     failed_runner: str,
     candidates: list[str],
@@ -797,6 +852,9 @@ def rank_failover_candidates(
     bucket_fn: Any = None,
     allow_same_bucket_fallback: bool = True,
     require_known_family: bool = False,
+    prefer_cli: str = "",
+    prefer_family: str = "",
+    cli_fn: Any = None,
 ) -> list[str]:
     """Rank healthy replacement runners after quota exhaustion.
 
@@ -806,7 +864,9 @@ def rank_failover_candidates(
       2. Prefer runners in a **different quota bucket** than ``failed_runner`` and
          ``tried_buckets`` (avoiding sibling slots that share the exhausted account).
       3. Prefer the same tier (``high``/``mid``/``low``), then adjacent tiers.
-      4. Preserve the input candidate order (pool / empirical reliability order).
+      4. When ``prefer_cli`` / ``prefer_family`` are set, prefer that same prefix.
+      5. Preserve the input candidate order (pool / empirical reliability order).
+    ``exclude_families`` remains a hard drop and is never overridden by prefix affinity.
     """
     failed_id = _runner_id(failed_runner)
     tried_set = {_runner_id(r) for r in tried_runners if r} | {failed_id}
@@ -834,6 +894,7 @@ def rank_failover_candidates(
 
     get_tier = tier_fn or failover_tier
     get_family = family_fn or (lambda rid: _runner_family(rid, profiles))
+    get_cli = cli_fn or (lambda rid: _profile_cli(rid, profiles))
     resolved_failed_bucket = (
         str(failed_bucket).strip()
         if failed_bucket is not None
@@ -864,7 +925,13 @@ def rank_failover_candidates(
         if same_bucket and not allow_same_bucket_fallback:
             continue
         tier_dist = abs(_TIER_INDEX.get(get_tier(rid), 1) - failed_tier_idx)
-        scored.append(((same_bucket, tier_dist, idx), raw))
+        affinity = prefix_affinity_rank(
+            str(get_cli(rid) or ""),
+            str(fam or ""),
+            prefer_cli=prefer_cli,
+            prefer_family=prefer_family,
+        )
+        scored.append(((same_bucket, tier_dist, affinity, idx), raw))
     scored.sort(key=lambda item: item[0])
     return [raw for _, raw in scored]
 
@@ -1231,7 +1298,11 @@ class ResourceManager:
         self.ledger = ledger
         self.health_ttl_secs = health_ttl_secs
         self.auto_adapt = auto_adapt
-        self._model_stack = model_stack_instance if model_stack_instance is not None else model_stack.ModelStack()
+        self._model_stack = (
+            model_stack_instance
+            if model_stack_instance is not None
+            else model_stack.ModelStack(auto_refresh_stale=not bool(os.environ.get("HFLOW_WORKER")))
+        )
         self._unified_cursor_override = unified_cursor_override
         self._cursor_supports_effort_override = cursor_supports_effort_override
 

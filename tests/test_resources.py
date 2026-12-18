@@ -2419,3 +2419,14 @@ class CleanTreeAndVerifyOffloadTests(ResourceTestCase):
         self.assertEqual(pin_pool.commands[0][2]["subject_sha"], sha2)
 
 
+class StaleCatalogRefreshWiringTests(ResourceTestCase):
+    def test_default_stack_auto_refreshes_only_outside_worker(self):
+        with patch.dict(os.environ, {}, clear=False):
+            os.environ.pop("HFLOW_WORKER", None)
+            outside = ResourceManager(self.ledger)
+            self.assertTrue(outside._stack()._auto_refresh_stale)
+        with patch.dict(os.environ, {"HFLOW_WORKER": "1"}):
+            inside = ResourceManager(self.ledger)
+            self.assertFalse(inside._stack()._auto_refresh_stale)
+
+

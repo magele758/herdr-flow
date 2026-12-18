@@ -507,6 +507,8 @@ BUILTIN_EXECUTOR_MANIFESTS: dict[str, dict[str, Any]] = {
             "sources": [
                 {"kind": "cmd", "argv": ["models", "--json"], "parser": "omp_models_json", "cost": "free", "role": "catalog"},
                 {"kind": "file", "path": "$HOME/.omp/agent/models.db", "parser": "omp_models_db_watermark", "cost": "local", "role": "fingerprint"},
+                {"kind": "file", "path": "$HOME/.omp/agent/models.yml", "parser": "omp_models_yml", "cost": "local", "role": "fingerprint"},
+                {"kind": "config", "path": "$HOME/.omp/agent/config.yml", "parser": "omp_config_yml", "cost": "local", "role": "default"},
             ],
             "forbidden_argv": ["--list-models", "list-models"],
         },

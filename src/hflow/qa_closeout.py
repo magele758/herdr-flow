@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from concurrent.futures import ThreadPoolExecutor
 import hashlib
+import inspect
 import os
 from pathlib import Path
 import re
@@ -322,6 +323,102 @@ def _verify_result(result: Any) -> tuple[str, str]:
     return "error", _output_text(output) or "Invalid verification result"
 
 
+def release_blocks_ship(result: VerifyResult | Mapping[str, Any] | None) -> bool:
+    """Functional failure or an orthogonal safety failure blocks ship and pass."""
+    if result is None:
+        return True
+    if isinstance(result, VerifyResult):
+        status = result.status
+        safety = result.safety_status
+    elif isinstance(result, Mapping):
+        status = str(result.get("status") or "")
+        safety = str(result.get("safety_status") or "not_run")
+    else:
+        return True
+    return status != "pass" or safety == "fail"
+
+
+def _call_verify(fn: Any, command: str, work_dir: str, **extra: Any) -> Any:
+    try:
+        params = inspect.signature(fn).parameters
+    except (TypeError, ValueError):
+        return fn(command, work_dir)
+    if any(item.kind is inspect.Parameter.VAR_KEYWORD for item in params.values()):
+        return fn(command, work_dir, **extra)
+    accepted = {key: value for key, value in extra.items() if key in params}
+    if accepted:
+        return fn(command, work_dir, **accepted)
+    return fn(command, work_dir)
+
+
+def _evidence_path(raw: Any, scratch: Path, output: str) -> str:
+    log_ref = ""
+    if isinstance(raw, VerifyResult) and raw.log_ref:
+        log_ref = raw.log_ref
+    elif isinstance(raw, Mapping):
+        log_ref = str(raw.get("log_ref") or "")
+    if log_ref:
+        return log_ref
+    path = scratch / "verify.log"
+    path.write_text(output or "", encoding="utf-8")
+    return str(path)
+
+
+def replay_release_verification(
+    command: str,
+    work_dir: str,
+    run_verify_fn: Any,
+    *,
+    repeats: int = 1,
+    safety_command: str = "",
+) -> VerifyResult:
+    """Replay a release check without cache or a shared scratch directory."""
+    total = max(1, int(repeats or 1))
+    evidence: list[str] = []
+    last_raw: Any = None
+    functional_status = "not_run"
+    output = ""
+    subject_sha = ""
+    pass_index = 1
+    for index in range(1, total + 1):
+        scratch = Path(tempfile.mkdtemp(prefix=f"hflow-verify-{index}-"))
+        last_raw = _call_verify(
+            run_verify_fn, command, work_dir,
+            use_cache=False, evidence_dir=scratch, scratch_dir=scratch, pass_index=index,
+        )
+        functional_status, output = _verify_result(last_raw)
+        if isinstance(last_raw, VerifyResult) and last_raw.subject_sha:
+            subject_sha = last_raw.subject_sha
+        evidence.append(_evidence_path(last_raw, scratch, output))
+        pass_index = index
+        if functional_status != "pass":
+            break
+    safety_status = "not_run"
+    safety = str(safety_command or "").strip()
+    if functional_status == "pass" and safety:
+        scratch = Path(tempfile.mkdtemp(prefix="hflow-verify-safety-"))
+        safety_raw = _call_verify(
+            run_verify_fn, safety, work_dir,
+            use_cache=False, evidence_dir=scratch, scratch_dir=scratch, pass_index=pass_index,
+        )
+        safety_result, safety_output = _verify_result(safety_raw)
+        evidence.append(_evidence_path(safety_raw, scratch, safety_output))
+        safety_status = "pass" if safety_result == "pass" else "fail"
+        if safety_output:
+            output = "\n".join(part for part in (output, safety_output) if part)
+    return VerifyResult(
+        "release",
+        command,
+        subject_sha,
+        functional_status if functional_status in VERIFY_STATUSES else "error",
+        output_tail=(output or "")[-4000:],
+        log_ref=evidence[-1] if evidence else "",
+        evidence_files=evidence,
+        pass_index=pass_index,
+        safety_status=safety_status,
+    )
+
+
 def _audit_verdict(result: Any, runner: str, verify_passed: bool, verify_output: str = "") -> AuditVerdict:
     if isinstance(result, AuditVerdict):
         result = result.to_dict()
@@ -431,7 +528,15 @@ def run_qa_loop(
     def verify_round():
         raw = None
         try:
-            raw = run_verify_fn(spec.verify_command, work_dir)
+            repeats = max(1, int(getattr(policy, "min_consecutive_passes", 1) or 1))
+            safety_command = str(getattr(policy, "safety_command", "") or "")
+            if repeats > 1 or safety_command:
+                raw = replay_release_verification(
+                    spec.verify_command, work_dir, run_verify_fn,
+                    repeats=repeats, safety_command=safety_command,
+                )
+            else:
+                raw = run_verify_fn(spec.verify_command, work_dir)
             status, output = _verify_result(raw)
         except subprocess.TimeoutExpired as exc:
             status = "timeout"
@@ -488,7 +593,17 @@ def run_qa_loop(
         elif has_verify_command:
             verify_raw, status, output = verify_round()
         verify_passed = status == "pass"
+        if isinstance(verify_raw, VerifyResult):
+            safety_status = verify_raw.safety_status
+        elif isinstance(verify_raw, Mapping):
+            safety_status = str(verify_raw.get("safety_status") or "not_run")
+        else:
+            safety_status = "not_run"
+        if safety_status == "fail":
+            verify_passed = False
         verification_ok = verify_passed or (not has_verify_command and not require_verify)
+        if safety_status == "fail":
+            verification_ok = False
         tail = output[-4000:]
         emitter.emit("verify_result", round=round_idx, passed=verify_passed,
                      verify_passed=verify_passed, status=status, skipped=not has_verify_command,
@@ -500,6 +615,8 @@ def run_qa_loop(
             "timeout": "Verification command timed out",
             "error": "Verification command could not complete",
         }[status]
+        if safety_status == "fail":
+            summary = "Safety command failed"
         if require_verify and not has_verify_command:
             summary = "A verification command is required"
         verdict = AuditVerdict(

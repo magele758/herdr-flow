@@ -4576,8 +4576,34 @@ def apply_local_evolution(
     *,
     which: Callable[[str], str | None] | None = None,
     run_cmd: Callable[..., subprocess.CompletedProcess[Any]] | None = None,
+    source_model_family: str = "",
+    target_model_family: str = "",
+    sim_home: Path | None = None,
 ) -> dict[str, Any]:
     """Perform safe local-only remediation: refresh model catalog, re-probe L2, clear recovered health."""
+    if str(source_model_family or "").strip():
+        from .ledger import HarnessMigrationBlocked, guard_cross_model_migration
+
+        try:
+            guard_cross_model_migration(
+                source_model_family=source_model_family,
+                target_model_family=target_model_family,
+                home=sim_home,
+            )
+        except HarnessMigrationBlocked as exc:
+            return {
+                "ok": False,
+                "exit_code": exc.exit_code,
+                "blocked": True,
+                "event": exc.event.get("type", "harness_edit.blocked"),
+                "error": str(exc),
+                "catalog_refreshed": False,
+                "catalog_error": "",
+                "resolved_incidents": 0,
+                "remaining_open_incidents": len(ledger.list_incidents(status="open", limit=500)),
+                "cleared_runners": [],
+                "l2_counts": {"PASS": 0, "WARN": 0, "FAIL": 0, "SKIP": 0},
+            }
     open_before = len(ledger.list_incidents(status="open", limit=500))
     catalog_refreshed = False
     catalog_error = ""
@@ -4641,8 +4667,11 @@ def apply_local_evolution(
 
     open_after = len(ledger.list_incidents(status="open", limit=500))
     l2_counts = _count_checks(l2_checks)
+    ok = l2_counts["FAIL"] == 0
     return {
-        "ok": l2_counts["FAIL"] == 0,
+        "ok": ok,
+        "exit_code": 0 if ok else 1,
+        "blocked": False,
         "catalog_refreshed": catalog_refreshed,
         "catalog_error": catalog_error,
         "resolved_incidents": max(0, open_before - open_after),

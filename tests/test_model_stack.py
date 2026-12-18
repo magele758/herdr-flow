@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import ast
 from dataclasses import replace
+from datetime import datetime, timezone
 import io
 import json
 import os
@@ -865,6 +866,8 @@ class TestParsersAndDiscovery(ModelStackBaseTestCase):
                     "HOME": str(self.tmp_path), "HFLOW_HOME": str(manifest_dir.parent),
                     **dict.fromkeys(expected, "0"),
                 }
+                if cli == "grok":
+                    caller_env["GROK_HOME"] = str(self.tmp_path / "host-grok")
                 original_env = caller_env.copy()
                 run = Mock(return_value=FakeProc(stdout="probe output"))
 
@@ -879,6 +882,8 @@ class TestParsersAndDiscovery(ModelStackBaseTestCase):
                     child_env = call.kwargs["env"]
                     self.assertEqual(child_env["HOME"], caller_env["HOME"])
                     self.assertEqual({key: child_env[key] for key in expected}, expected)
+                    if cli == "grok":
+                        self.assertEqual(child_env.get("GROK_HOME"), caller_env["GROK_HOME"])
                 self.assertEqual(caller_env, original_env)
 
     def test_discover_cli_handles_timeout_and_missing_binary(self) -> None:
@@ -891,7 +896,10 @@ class TestParsersAndDiscovery(ModelStackBaseTestCase):
                 return FakeProc(0, "agy 1.5.23")
             raise subprocess.TimeoutExpired(cmd=args, timeout=kwargs.get("timeout", 12))
 
-        timed_out = ms.discover_cli("agy", run_cmd=timeout_run, which=lambda n: f"/mock/bin/{n}")
+        timed_out = ms.discover_cli(
+            "agy", run_cmd=timeout_run, which=lambda n: f"/mock/bin/{n}",
+            env={"HOME": str(self.tmp_path / "home"), "HFLOW_HOME": str(self.tmp_path / "hflow-home")},
+        )
         self.assertFalse(timed_out.ok)
         self.assertIn("timed out", timed_out.error.lower())
 
@@ -1065,6 +1073,7 @@ class TestCatalogPersistenceAndTTL(ModelStackBaseTestCase):
             clis=["grok"],
             run_cmd=fake_grok_run,
             which=lambda n: f"/mock/bin/{n}",
+            env={"HOME": str(self.tmp_path / "home"), "HFLOW_HOME": os.environ["HFLOW_HOME"]},
         )
         self.assertEqual(refreshed.default_model_for("grok"), "grok-4.8")
         self.assertIn("cursor-agent", refreshed.clis)
@@ -1737,7 +1746,10 @@ gpt-8 - GPT 8 (1M context)
                 return FakeProc(0, SYNTHETIC_OMP_TEXT)
             return FakeProc(2, "", "unexpected")
 
-        entry = ms.discover_cli("omp", run_cmd=fake_run, which=lambda n: f"/mock/bin/{n}")
+        entry = ms.discover_cli(
+            "omp", run_cmd=fake_run, which=lambda n: f"/mock/bin/{n}",
+            env={"HOME": str(self.tmp_path / "home"), "HFLOW_HOME": str(self.tmp_path / "hflow-home")},
+        )
         self.assertTrue(entry.ok)
         self.assertTrue(any(m.model_id == "huggingface/zai-org/GLM-5.3" for m in entry.models))
         for args in calls:
@@ -2313,7 +2325,14 @@ class TestCatalogDrift(ModelStackBaseTestCase):
             stack = ms.ModelStack(catalog=stale_catalog, config={}, env=env)
             resolved = stack.resolve_slot("claude:sonnet", refresh=False)
             self.assertEqual(resolved.model_family, "openai")
-            with patch.dict(os.environ, env, clear=False):
+            # Process alias overrides must not hide the fixture settings binding.
+            isolated_env = {
+                **env,
+                "ANTHROPIC_MODEL": "",
+                "ANTHROPIC_BASE_URL": "",
+                **{key: "" for key in (*ms._CLAUDE_ALIAS_ENV_KEYS.values(), *ms._CLAUDE_EXTRA_ENV_KEYS)},
+            }
+            with patch.dict(os.environ, isolated_env, clear=False):
                 self.assertEqual(qa_closeout.runner_family("claude:sonnet", config={}), "openai")
                 chosen = qa_closeout.select_audit_runner("codex", ["claude:sonnet", "grok"], config={})
                 self.assertEqual(chosen, "grok")
@@ -2388,6 +2407,700 @@ class TestCatalogDrift(ModelStackBaseTestCase):
             with self.assertRaises(ValueError) as raised:
                 ms.pin_slot("omp", "blocked/glm-5", catalog=omp_catalog, config_path=cfg_path)
             self.assertIn("disabled", str(raised.exception).lower())
+
+
+class TestOmpDefaultStaleRefreshAndCaps(ModelStackBaseTestCase):
+    _OMP_YAML = """\
+modelRoles:
+  slow: proxy/grok/grok-4.7-build-fast@500k
+  default: "gateway/openai/gpt-6.3-astra" # selected role
+model:
+  loopGuard:
+    enabled: false
+"""
+
+    def test_parse_omp_config_default_model_yaml_json_and_nested_model_block(self) -> None:
+        self.assertEqual(ms._parse_omp_config_default_model(self._OMP_YAML), "gateway/openai/gpt-6.3-astra")
+        nested_only = "model:\n  loopGuard:\n    enabled: false\n"
+        self.assertEqual(ms._parse_omp_config_default_model(nested_only), "")
+        fallback = "defaultModel: openrouter/vendor/gpt-6.2-sol\nmodel:\n  loopGuard:\n    enabled: false\n"
+        self.assertEqual(ms._parse_omp_config_default_model(fallback), "openrouter/vendor/gpt-6.2-sol")
+        payload = {
+            "modelRoles": {"default": "gateway/openai/gpt-6.3-astra"},
+            "model": {"loopGuard": {"enabled": False}},
+        }
+        self.assertEqual(ms._parse_omp_config_default_model(json.dumps(payload)), "gateway/openai/gpt-6.3-astra")
+        scalar_model = {"model": "openrouter/vendor/gpt-6.1-sol"}
+        self.assertEqual(ms._parse_omp_config_default_model(json.dumps(scalar_model)), "openrouter/vendor/gpt-6.1-sol")
+
+    def test_read_omp_default_model_uses_agent_dir_and_isolated_env(self) -> None:
+        self.assertEqual(ms._read_omp_default_model(env={}), "")
+        self.assertIsNone(ms._resolve_omp_agent_dir(env={}))
+        agent = self.tmp_path / "omp-home" / "agent"
+        agent.mkdir(parents=True)
+        (agent / "config.yml").write_text(self._OMP_YAML, encoding="utf-8")
+        env = {"OMP_HOME": str(self.tmp_path / "omp-home"), "HOME": str(self.tmp_path)}
+        self.assertEqual(ms._read_omp_default_model(env=env), "gateway/openai/gpt-6.3-astra")
+        explicit = self.tmp_path / "other.json"
+        explicit.write_text(json.dumps({"defaultModel": "huggingface/vendor/glm-5.3"}), encoding="utf-8")
+        self.assertEqual(ms._read_omp_default_model(explicit, env={}), "huggingface/vendor/glm-5.3")
+
+    def test_discover_cli_omp_reads_model_roles_default_and_source_mtimes(self) -> None:
+        agent = self.tmp_path / "omp-home" / "agent"
+        agent.mkdir(parents=True)
+        config = agent / "config.yml"
+        models_file = agent / "models.yml"
+        config.write_text(self._OMP_YAML, encoding="utf-8")
+        models_file.write_text("models: []\n", encoding="utf-8")
+        (agent / "models.db").write_bytes(b"db")
+        env = {"OMP_HOME": str(self.tmp_path / "omp-home"), "HOME": str(self.tmp_path)}
+
+        def fake_run(args, **kwargs):
+            self.assertEqual(kwargs["stdin"], subprocess.DEVNULL)
+            if args[1:] == ["--version"]:
+                return FakeProc(0, "omp 1.0.0")
+            self.assertEqual(args[1:], ["models", "--json"])
+            return FakeProc(0, json.dumps({"models": [
+                {"selector": "gateway/openai/gpt-6.3-astra"},
+                {"selector": "openrouter/vendor/gpt-6.2-sol"},
+            ]}))
+
+        entry = ms.discover_cli("omp", run_cmd=fake_run, which=lambda name: name, env=env)
+        self.assertTrue(entry.ok)
+        self.assertEqual(entry.default_model, "gateway/openai/gpt-6.3-astra")
+        self.assertTrue(any(model.model_id == entry.default_model and model.is_default for model in entry.models))
+        self.assertEqual(set(entry.source_mtimes), {str(config), str(models_file)})
+        self.assertTrue(all(isinstance(value, int) and value > 0 for value in entry.source_mtimes.values()))
+        self.assertNotIn(str(agent / "models.db"), entry.source_mtimes)
+
+    def test_stale_catalog_refresh_respects_ttl_mtime_worker_and_errors(self) -> None:
+        path = self.tmp_path / "model-catalog.json"
+        env = {
+            "HOME": str(self.tmp_path),
+            "OMP_HOME": str(self.tmp_path / "omp-home"),
+            "CODEX_HOME": str(self.tmp_path / "codex-home"),
+        }
+        agent = Path(env["OMP_HOME"]) / "agent"
+        agent.mkdir(parents=True)
+        models_file = agent / "models.yml"
+        models_file.write_text("models: []\n", encoding="utf-8")
+        codex_home = Path(env["CODEX_HOME"])
+        codex_home.mkdir()
+        codex_file = codex_home / "config.toml"
+        codex_file.write_text('model = "gpt-6.2-sol"\n', encoding="utf-8")
+
+        self.assertIsNone(ms.load_or_refresh_catalog(
+            path=path, env=env, refresh_if_missing=False,
+            run_cmd=lambda *args, **kwargs: (_ for _ in ()).throw(AssertionError("refresh")),
+        ))
+
+        omp_mtime = models_file.stat().st_mtime_ns
+        codex_mtime = codex_file.stat().st_mtime_ns
+        fresh = ms.CatalogSnapshot(
+            updated_at=ms.utc_now_iso(),
+            ttl_secs=21600,
+            clis={
+                "omp": ms.CliCatalogEntry(
+                    binary="omp", ok=True, discovered_at=ms.utc_now_iso(),
+                    source_mtimes={str(models_file): omp_mtime},
+                ),
+                "codex": ms.CliCatalogEntry(
+                    binary="codex", ok=True, discovered_at=ms.utc_now_iso(),
+                    source_mtimes={str(codex_file): codex_mtime},
+                ),
+            },
+        )
+        ms.save_catalog(fresh, path=path)
+        calls: list[list[str] | None] = []
+
+        def fake_refresh(*args, **kwargs):
+            calls.append(list(kwargs.get("clis") or []))
+            if kwargs.get("clis") == ["boom"]:
+                raise RuntimeError("refresh failed")
+            updated = ms.CatalogSnapshot(clis={"omp": ms.CliCatalogEntry(binary="omp", ok=True, default_model="refreshed")})
+            return updated
+
+        with patch.object(ms, "refresh_catalog", side_effect=fake_refresh):
+            self.assertEqual(ms.load_or_refresh_catalog(path=path, env=env), ms.load_catalog(path=path))
+            self.assertEqual(calls, [])
+
+            old_stamp = "2000-01-01T00:00:00Z"
+            expired = replace(
+                fresh,
+                updated_at=old_stamp,
+                ttl_secs=60,
+                clis={
+                    name: replace(entry, discovered_at=old_stamp)
+                    for name, entry in fresh.clis.items()
+                },
+            )
+            ms.save_catalog(expired, path=path)
+            ms.load_or_refresh_catalog(path=path, env=env, now=time.time())
+            self.assertEqual(calls[-1], ["omp", "codex"])
+
+            calls.clear()
+            worker_env = {**env, "HFLOW_WORKER": "1"}
+            self.assertEqual(
+                ms.load_or_refresh_catalog(path=path, env=worker_env).updated_at,
+                "2000-01-01T00:00:00Z",
+            )
+            self.assertEqual(calls, [])
+
+            models_file.write_text("models: [changed]\n", encoding="utf-8")
+            os.utime(models_file, ns=(time.time_ns(), time.time_ns()))
+            current = ms.CatalogSnapshot(
+                updated_at=ms.utc_now_iso(),
+                ttl_secs=21600,
+                clis={
+                    "omp": ms.CliCatalogEntry(
+                        binary="omp", ok=True, discovered_at=ms.utc_now_iso(),
+                        source_mtimes={str(models_file): omp_mtime},
+                    ),
+                    "codex": ms.CliCatalogEntry(
+                        binary="codex", ok=True, discovered_at=ms.utc_now_iso(),
+                        source_mtimes={str(codex_file): codex_file.stat().st_mtime_ns},
+                    ),
+                },
+            )
+            ms.save_catalog(current, path=path)
+            refreshed = ms.load_or_refresh_catalog(path=path, env=env)
+            self.assertEqual(calls[-1], ["omp"])
+            self.assertEqual(refreshed.default_model_for("omp"), "refreshed")
+
+            ms.save_catalog(current, path=path)
+            calls.clear()
+
+            def boom(*args, **kwargs):
+                raise RuntimeError("refresh failed")
+
+        with patch.object(ms, "refresh_catalog", side_effect=boom):
+            kept = ms.load_or_refresh_catalog(path=path, env=env)
+        self.assertEqual(kept.cli_entry("omp").source_mtimes[str(models_file)], omp_mtime)
+
+    def test_catalog_filters_omp_models_matching_global_excludes(self) -> None:
+        kept = "openrouter/vendor/gpt-6.2-sol"
+        dropped = "gateway/vendor/gpt-6.3-astra"
+        catalog = ms.CatalogSnapshot(clis={"omp": ms.CliCatalogEntry(
+            binary="omp", ok=True, default_model=dropped,
+            models=[
+                ms.parse_model_attributes("omp", dropped, is_default=True),
+                ms.parse_model_attributes("omp", kept),
+            ],
+        )})
+        stack = ms.ModelStack(
+            catalog=catalog,
+            config={"model_stack": {"global_exclude_patterns": ["gateway/vendor/*"]}},
+            env={},
+        )
+        visible = stack.catalog()
+        self.assertEqual([model.model_id for model in visible.models_for("omp")], [kept])
+        self.assertEqual(visible.default_model_for("omp"), "")
+
+    def test_live_omp_default_overlays_unpinned_catalog_and_skips_unconfirmed(self) -> None:
+        agent = self.tmp_path / "omp-home" / "agent"
+        agent.mkdir(parents=True)
+        (agent / "config.yml").write_text(self._OMP_YAML, encoding="utf-8")
+        env = {"OMP_HOME": str(self.tmp_path / "omp-home"), "HOME": str(self.tmp_path)}
+        path = self.tmp_path / "model-catalog.json"
+        ms.save_catalog(ms.CatalogSnapshot(clis={
+            "codex": ms.CliCatalogEntry(binary="codex", ok=True, models=[
+                ms.parse_model_attributes("codex", "gpt-6.2-sol"),
+            ]),
+        }), path=path)
+        stack = ms.ModelStack(catalog_file=path, config={}, env=env)
+        self.assertEqual(stack.raw_native_default("omp")[0], "gateway/openai/gpt-6.3-astra")
+        self.assertEqual(stack.catalog().default_model_for("omp"), "gateway/openai/gpt-6.3-astra")
+        self.assertIsNone(ms.ModelStack(config={}, env=env).catalog())
+
+        unconfirmed = ms.CatalogSnapshot(clis={"omp": ms.CliCatalogEntry(
+            binary="omp", ok=False, snapshot_unconfirmed=True, default_model="openrouter/vendor/gpt-6.2-sol",
+            models=[ms.parse_model_attributes("omp", "openrouter/vendor/gpt-6.2-sol", is_default=True)],
+        )})
+        path = self.tmp_path / "model-catalog.json"
+        ms.save_catalog(unconfirmed, path=path)
+        loaded = ms.ModelStack(catalog_file=path, config={}, env=env)
+        self.assertEqual(loaded.raw_native_default("omp"), ("", ""))
+
+    def test_refresh_catalog_persists_cursor_dialect_caps_outside_worker(self) -> None:
+        path = self.tmp_path / "isolated-home" / "model-catalog.json"
+
+        def fake_run(args, **kwargs):
+            self.assertEqual(kwargs["stdin"], subprocess.DEVNULL)
+            flag = args[1]
+            if flag == "--version":
+                return FakeProc(0, "cursor-agent 1.0.0")
+            if flag == "--help":
+                return FakeProc(0, "--always-approve --permission-mode\n")
+            if flag == "--list-models":
+                return FakeProc(0, SYNTHETIC_CURSOR_UNIFIED)
+            return FakeProc(1, "", "unexpected")
+
+        env = {"HOME": str(self.tmp_path), "HFLOW_HOME": str(path.parent)}
+        ms.refresh_catalog(
+            clis=["cursor-agent"], path=path, run_cmd=fake_run, which=lambda name: name, env=env,
+        )
+        caps = json.loads((path.parent / "adapt" / "caps.json").read_text(encoding="utf-8"))
+        self.assertEqual(caps["cursor-agent"]["dialect"], "unified")
+        self.assertEqual(caps["cursor-agent"]["status"], "verified")
+        self.assertTrue(caps["cursor-agent"]["verified"])
+
+        caps_path = path.parent / "adapt" / "caps.json"
+        caps_path.unlink()
+        ms.refresh_catalog(
+            clis=["cursor-agent"], path=path, run_cmd=fake_run, which=lambda name: name,
+            env={**env, "HFLOW_WORKER": "1"},
+        )
+        self.assertFalse(caps_path.exists())
+
+    def test_refresh_keeps_usable_grok_entry_when_probe_exits_nonzero(self) -> None:
+        path = self.tmp_path / "model-catalog.json"
+        old_stamp = "2000-01-01T00:00:00Z"
+        old = ms.CatalogSnapshot(
+            updated_at=old_stamp,
+            ttl_secs=60,
+            clis={"grok": ms.CliCatalogEntry(
+                binary="grok",
+                ok=True,
+                default_model="grok-5",
+                discovered_at=old_stamp,
+                models=[ms.parse_model_attributes("grok", "grok-5", is_default=True)],
+            )},
+        )
+        ms.save_catalog(old, path=path)
+
+        def fake_run(args, **kwargs):
+            self.assertEqual(kwargs["stdin"], subprocess.DEVNULL)
+            if args[1:] == ["--version"]:
+                return FakeProc(0, "grok 1.0.0")
+            return FakeProc(1, "", "probe failed")
+
+        env = {"HOME": str(self.tmp_path / "home"), "HFLOW_HOME": str(path.parent)}
+        refreshed = ms.refresh_catalog(
+            clis=["grok"], path=path, run_cmd=fake_run, which=lambda name: "grok", env=env,
+        )
+        entry = refreshed.cli_entry("grok")
+        self.assertEqual(entry.default_model, "grok-5")
+        self.assertEqual([model.model_id for model in entry.models], ["grok-5"])
+        self.assertIn("probe failed", entry.error)
+        self.assertTrue(entry.snapshot_unconfirmed)
+        self.assertEqual(entry.discovered_at, old_stamp)
+        disk = ms.load_catalog(path=path)
+        self.assertEqual(disk.default_model_for("grok"), "grok-5")
+        self.assertEqual(entry.warning.count("probe failed"), 1)
+
+    def test_partial_refresh_does_not_extend_other_cli_ttl(self) -> None:
+        path = self.tmp_path / "model-catalog.json"
+        old_stamp = "2000-01-01T00:00:00Z"
+        t0 = datetime(2000, 1, 1, tzinfo=timezone.utc).timestamp()
+        catalog = ms.CatalogSnapshot(
+            updated_at=old_stamp,
+            ttl_secs=60,
+            clis={
+                "grok": ms.CliCatalogEntry(
+                    binary="grok", ok=True, default_model="grok-5", discovered_at=old_stamp,
+                    models=[ms.parse_model_attributes("grok", "grok-5", is_default=True)],
+                ),
+                "codex": ms.CliCatalogEntry(
+                    binary="codex", ok=True, default_model="gpt-6.2-sol", discovered_at=old_stamp,
+                    models=[ms.parse_model_attributes("codex", "gpt-6.2-sol", is_default=True)],
+                ),
+            },
+        )
+        ms.save_catalog(catalog, path=path)
+        env = {"HOME": str(self.tmp_path / "home"), "HFLOW_HOME": str(path.parent)}
+        self.assertEqual(ms.stale_catalog_clis(catalog, env=env, now=t0 + 30), [])
+
+        def fake_run(args, **kwargs):
+            if args[1:] == ["--version"]:
+                return FakeProc(0, "codex 1.0.0")
+            return FakeProc(1, "", "unused")
+
+        refreshed = ms.refresh_catalog(
+            clis=["codex"], path=path, run_cmd=fake_run, which=lambda name: name, env=env,
+            codex_config_path=self.tmp_path / "missing-codex.toml",
+            config={"model_stack": {"catalog_ttl_secs": 60}},
+        )
+        self.assertEqual(refreshed.ttl_secs, 60)
+        self.assertEqual(refreshed.cli_entry("grok").discovered_at, old_stamp)
+        self.assertNotEqual(refreshed.cli_entry("codex").discovered_at, old_stamp)
+        stale = ms.stale_catalog_clis(ms.load_catalog(path=path), env=env, now=t0 + 65)
+        self.assertIn("grok", stale)
+        self.assertNotIn("codex", stale)
+
+    def test_discover_cli_preserves_host_auth_env_and_injects_autoupdate_guards(self) -> None:
+        host_grok = self.tmp_path / "host-grok"
+        host_cursor = self.tmp_path / "host-cursor"
+        host_grok.mkdir()
+        host_cursor.mkdir()
+        seen: dict[str, dict[str, str]] = {}
+
+        def fake_run(args, **kwargs):
+            child = kwargs.get("env") or {}
+            binary = Path(str(args[0])).name
+            seen[binary] = {k: str(v) for k, v in child.items()}
+            if args[1:] == ["--version"]:
+                return FakeProc(0, f"{binary} 1.0.0")
+            if binary == "cursor-agent" and args[1:] == ["--help"]:
+                return FakeProc(0, "--print --trust --mode", "")
+            if binary == "cursor-agent":
+                return FakeProc(0, SYNTHETIC_CURSOR_LEGACY)
+            return FakeProc(0, "Default model: grok-5\n- grok-5\n")
+
+        env = {
+            "HOME": str(self.tmp_path / "home"),
+            "HFLOW_HOME": str(self.tmp_path / "hflow-home"),
+            "GROK_HOME": str(host_grok),
+            "CURSOR_CONFIG_DIR": str(host_cursor),
+        }
+        grok_entry = ms.discover_cli("grok", run_cmd=fake_run, which=lambda name: name, env=env)
+        cursor_entry = ms.discover_cli("cursor-agent", run_cmd=fake_run, which=lambda name: name, env=env)
+        self.assertTrue(grok_entry.ok)
+        self.assertTrue(cursor_entry.ok)
+        self.assertEqual(seen["grok"].get("GROK_HOME"), str(host_grok))
+        self.assertEqual(seen["grok"].get("NO_UPDATE_NOTIFIER"), "1")
+        self.assertEqual(seen["grok"].get("GROK_DISABLE_AUTOUPDATER"), "1")
+        self.assertEqual(seen["cursor-agent"].get("CURSOR_CONFIG_DIR"), str(host_cursor))
+        self.assertEqual(seen["cursor-agent"].get("NO_UPDATE_NOTIFIER"), "1")
+
+    def test_cursor_help_timeout_does_not_verify_legacy_dialect(self) -> None:
+        path = self.tmp_path / "cursor-home" / "model-catalog.json"
+        path.parent.mkdir(parents=True)
+        caps_path = path.parent / "adapt" / "caps.json"
+        caps_path.parent.mkdir(parents=True)
+        caps_path.write_text(json.dumps({
+            "cursor-agent": {"status": "verified", "verified": True, "dialect": "unified"},
+        }), encoding="utf-8")
+
+        def fake_run(args, **kwargs):
+            flag = args[1]
+            if flag == "--version":
+                return FakeProc(0, "cursor-agent 1.0.0")
+            if flag == "--help":
+                raise subprocess.TimeoutExpired(cmd=args, timeout=kwargs.get("timeout", 5))
+            if flag == "--list-models":
+                return FakeProc(0, "claude-opus-5-5-high - Claude Opus\n")
+            return FakeProc(1, "", "unexpected")
+
+        env = {"HOME": str(self.tmp_path / "home"), "HFLOW_HOME": str(path.parent)}
+        ms.refresh_catalog(
+            clis=["cursor-agent"], path=path, run_cmd=fake_run, which=lambda name: name, env=env,
+        )
+        caps = json.loads(caps_path.read_text(encoding="utf-8"))
+        self.assertEqual(caps["cursor-agent"]["dialect"], "unified")
+        self.assertEqual(caps["cursor-agent"]["status"], "verified")
+        stack = ms.ModelStack(catalog_file=path, config={}, env=env, auto_refresh_stale=False)
+        unified, _readonly = stack.cursor_capabilities()
+        self.assertTrue(unified)
+
+        caps_path.unlink()
+        ms.refresh_catalog(
+            clis=["cursor-agent"], path=path, run_cmd=fake_run, which=lambda name: name, env=env,
+        )
+        self.assertFalse(caps_path.exists())
+
+    def test_auto_refresh_probes_failed_grok_once_per_show(self) -> None:
+        path = self.tmp_path / "model-catalog.json"
+        old_stamp = "2000-01-01T00:00:00Z"
+        ms.save_catalog(ms.CatalogSnapshot(
+            updated_at=old_stamp,
+            ttl_secs=60,
+            clis={"grok": ms.CliCatalogEntry(
+                binary="grok", ok=True, default_model="grok-5", discovered_at=old_stamp,
+                models=[ms.parse_model_attributes("grok", "grok-5", is_default=True)],
+            )},
+        ), path=path)
+        calls: list[list[str]] = []
+
+        def fake_run(args, **kwargs):
+            calls.append(list(args[1:]))
+            if args[1:] == ["--version"]:
+                return FakeProc(0, "grok 1.0.0")
+            return FakeProc(1, "", "probe failed")
+
+        env = {"HOME": str(self.tmp_path / "home"), "HFLOW_HOME": str(path.parent)}
+        stack = ms.ModelStack(
+            catalog_file=path,
+            env=env,
+            config={"model_stack": {"catalog_ttl_secs": 60}},
+            run_cmd=fake_run,
+            which=lambda name: "grok" if name == "grok" else None,
+            auto_refresh_stale=True,
+        )
+        stack.resolve_all()
+        stack.catalog()
+        stack.resolve_all()
+        self.assertEqual(calls.count(["--list-models"]), 1)
+        entry = ms.load_catalog(path=path).cli_entry("grok")
+        self.assertEqual(entry.default_model, "grok-5")
+        self.assertEqual(entry.discovered_at, old_stamp)
+        self.assertEqual(entry.warning.count("probe failed"), 1)
+
+    def test_refresh_applies_configured_ttl_over_stored_snapshot(self) -> None:
+        path = self.tmp_path / "model-catalog.json"
+        ms.save_catalog(ms.CatalogSnapshot(
+            updated_at="2000-01-01T00:00:00Z",
+            ttl_secs=60,
+            clis={"codex": ms.CliCatalogEntry(binary="codex", ok=True, default_model="gpt-6.2-sol")},
+        ), path=path)
+
+        def fake_run(args, **kwargs):
+            if args[1:] == ["--version"]:
+                return FakeProc(0, "codex 1.0.0")
+            return FakeProc(1, "", "unused")
+
+        env = {"HOME": str(self.tmp_path / "home"), "HFLOW_HOME": str(path.parent)}
+        refreshed = ms.refresh_catalog(
+            clis=["codex"], path=path, run_cmd=fake_run, which=lambda name: name, env=env,
+            codex_config_path=self.tmp_path / "missing-codex.toml",
+            config={"model_stack": {"catalog_ttl_secs": 300}},
+        )
+        self.assertEqual(refreshed.ttl_secs, 300)
+        self.assertEqual(ms.load_catalog(path=path).ttl_secs, 300)
+
+    def test_cursor_empty_help_does_not_verify_legacy_dialect(self) -> None:
+        path = self.tmp_path / "cursor-empty-help" / "model-catalog.json"
+        path.parent.mkdir(parents=True)
+        caps_path = path.parent / "adapt" / "caps.json"
+        caps_path.parent.mkdir(parents=True)
+        caps_path.write_text(json.dumps({
+            "cursor-agent": {"status": "verified", "verified": True, "dialect": "unified"},
+        }), encoding="utf-8")
+
+        def fake_run(args, **kwargs):
+            flag = args[1]
+            if flag == "--version":
+                return FakeProc(0, "cursor-agent 1.0.0")
+            if flag == "--help":
+                return FakeProc(0, "", "")
+            if flag == "--list-models":
+                return FakeProc(0, SYNTHETIC_CURSOR_LEGACY)
+            return FakeProc(1, "", "unexpected")
+
+        env = {"HOME": str(self.tmp_path / "home"), "HFLOW_HOME": str(path.parent)}
+        refreshed = ms.refresh_catalog(
+            clis=["cursor-agent"], path=path, run_cmd=fake_run, which=lambda name: name, env=env,
+        )
+        self.assertTrue(refreshed.cli_entry("cursor-agent").ok)
+        caps = json.loads(caps_path.read_text(encoding="utf-8"))
+        self.assertEqual(caps["cursor-agent"]["dialect"], "unified")
+        stack = ms.ModelStack(catalog_file=path, config={}, env=env, auto_refresh_stale=False)
+        unified, _readonly = stack.cursor_capabilities()
+        self.assertTrue(unified)
+
+        caps_path.unlink()
+        ms.refresh_catalog(
+            clis=["cursor-agent"], path=path, run_cmd=fake_run, which=lambda name: name, env=env,
+        )
+        self.assertFalse(caps_path.exists())
+
+    def test_failed_refresh_keeps_previous_clock_without_discovered_at(self) -> None:
+        path = self.tmp_path / "model-catalog.json"
+        old_stamp = "2000-01-01T00:00:00Z"
+        t0 = datetime(2000, 1, 1, tzinfo=timezone.utc).timestamp()
+        env = {"HOME": str(self.tmp_path / "home"), "HFLOW_HOME": str(self.tmp_path / "hflow-home")}
+        cases = {
+            "grok": (
+                ms.CliCatalogEntry(
+                    binary="grok", ok=True, default_model="grok-5", discovered_at="",
+                    models=[ms.parse_model_attributes("grok", "grok-5", is_default=True)],
+                ),
+                ["--list-models"],
+            ),
+            "omp": (
+                ms.CliCatalogEntry(
+                    binary="omp", ok=True, default_model="provider-a/glm-5.3", discovered_at="",
+                    models=[ms.parse_model_attributes("omp", "provider-a/glm-5.3", is_default=True)],
+                ),
+                ["models"],
+            ),
+        }
+        for cli_name, (cached, probe_tail) in cases.items():
+            with self.subTest(cli=cli_name):
+                ms.save_catalog(ms.CatalogSnapshot(
+                    updated_at=old_stamp, ttl_secs=60, clis={cli_name: cached},
+                ), path=path)
+                calls: list[list[str]] = []
+
+                def fake_run(args, **kwargs):
+                    calls.append(list(args[1:]))
+                    if args[1:] == ["--version"]:
+                        return FakeProc(0, f"{cli_name} 1.0.0")
+                    return FakeProc(1, "", "probe failed")
+
+                common = dict(
+                    catalog_file=path,
+                    env=env,
+                    config={"model_stack": {"catalog_ttl_secs": 60}},
+                    run_cmd=fake_run,
+                    which=lambda name, expected=cli_name: expected if name == expected else None,
+                    auto_refresh_stale=True,
+                )
+                ms.ModelStack(**common).resolve_all()
+                entry = ms.load_catalog(path=path).cli_entry(cli_name)
+                self.assertEqual(entry.discovered_at, old_stamp)
+                self.assertFalse(entry.ok)
+                self.assertEqual(entry.default_model, cached.default_model)
+                self.assertIn(
+                    cli_name,
+                    ms.stale_catalog_clis(ms.load_catalog(path=path), env=env, now=t0 + 65),
+                )
+                ms.ModelStack(**common).resolve_all()
+                self.assertEqual(calls.count(probe_tail), 2)
+
+    def test_cursor_auth_prompt_does_not_verify_legacy_dialect(self) -> None:
+        path = self.tmp_path / "cursor-auth" / "model-catalog.json"
+        path.parent.mkdir(parents=True)
+        caps_path = path.parent / "adapt" / "caps.json"
+        caps_path.parent.mkdir(parents=True)
+        caps_path.write_text(json.dumps({
+            "cursor-agent": {"status": "verified", "verified": True, "dialect": "unified"},
+        }), encoding="utf-8")
+
+        def fake_run(args, **kwargs):
+            flag = args[1]
+            if flag == "--version":
+                return FakeProc(0, "cursor-agent 1.0.0")
+            if flag == "--help":
+                return FakeProc(0, "Authentication required. Please sign in.", "")
+            if flag == "--list-models":
+                return FakeProc(0, SYNTHETIC_CURSOR_LEGACY)
+            return FakeProc(1, "", "unexpected")
+
+        env = {"HOME": str(self.tmp_path / "home"), "HFLOW_HOME": str(path.parent)}
+        refreshed = ms.refresh_catalog(
+            clis=["cursor-agent"], path=path, run_cmd=fake_run, which=lambda name: name, env=env,
+        )
+        self.assertTrue(refreshed.cli_entry("cursor-agent").ok)
+        self.assertFalse(getattr(refreshed.cli_entry("cursor-agent"), "dialect_verified", False))
+        caps = json.loads(caps_path.read_text(encoding="utf-8"))
+        self.assertEqual(caps["cursor-agent"]["dialect"], "unified")
+        stack = ms.ModelStack(catalog_file=path, config={}, env=env, auto_refresh_stale=False)
+        unified, _readonly = stack.cursor_capabilities()
+        self.assertTrue(unified)
+
+        caps_path.unlink()
+        ms.refresh_catalog(
+            clis=["cursor-agent"], path=path, run_cmd=fake_run, which=lambda name: name, env=env,
+        )
+        self.assertFalse(caps_path.exists())
+
+    def test_failed_refresh_stays_stale_when_clock_is_invalid_or_ttl_grows(self) -> None:
+        path = self.tmp_path / "model-catalog.json"
+        env = {"HOME": str(self.tmp_path / "home"), "HFLOW_HOME": str(self.tmp_path / "hflow-home")}
+        recent = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(time.time() - 30))
+        cases = {
+            "invalid-clock": ("not-a-time", "", 60),
+            "longer-ttl": (recent, recent, 3600),
+        }
+        for name, (discovered_at, updated_at, ttl) in cases.items():
+            with self.subTest(name=name):
+                ms.save_catalog(ms.CatalogSnapshot(
+                    updated_at=updated_at,
+                    ttl_secs=1,
+                    clis={"grok": ms.CliCatalogEntry(
+                        binary="grok", ok=True, default_model="grok-5", discovered_at=discovered_at,
+                        models=[ms.parse_model_attributes("grok", "grok-5", is_default=True)],
+                    )},
+                ), path=path)
+                calls: list[list[str]] = []
+
+                def fake_run(args, **kwargs):
+                    calls.append(list(args[1:]))
+                    if args[1:] == ["--version"]:
+                        return FakeProc(0, "grok 1.0.0")
+                    return FakeProc(1, "", "probe failed")
+
+                common = dict(
+                    catalog_file=path,
+                    env=env,
+                    config={"model_stack": {"catalog_ttl_secs": ttl}},
+                    run_cmd=fake_run,
+                    which=lambda item: "grok" if item == "grok" else None,
+                    auto_refresh_stale=True,
+                )
+                ms.ModelStack(**common).resolve_all()
+                saved = ms.load_catalog(path=path)
+                entry = saved.cli_entry("grok")
+                parsed = ms._parse_iso_utc(entry.discovered_at)
+                self.assertIsNotNone(parsed)
+                self.assertGreater(time.time() - parsed, saved.ttl_secs)
+                self.assertIn("grok", ms.stale_catalog_clis(saved, env=env))
+                ms.ModelStack(**common).resolve_all()
+                self.assertEqual(calls.count(["--list-models"]), 2)
+
+    def test_cursor_login_prompt_does_not_verify_legacy_dialect(self) -> None:
+        path = self.tmp_path / "cursor-login" / "model-catalog.json"
+        path.parent.mkdir(parents=True)
+        caps_path = path.parent / "adapt" / "caps.json"
+        caps_path.parent.mkdir(parents=True)
+        caps_path.write_text(json.dumps({
+            "cursor-agent": {"status": "verified", "verified": True, "dialect": "unified"},
+        }), encoding="utf-8")
+
+        def fake_run(args, **kwargs):
+            flag = args[1]
+            if flag == "--version":
+                return FakeProc(0, "cursor-agent 1.0.0")
+            if flag == "--help":
+                return FakeProc(0, "Authentication required. Run cursor-agent --login", "")
+            if flag == "--list-models":
+                return FakeProc(0, SYNTHETIC_CURSOR_LEGACY)
+            return FakeProc(1, "", "unexpected")
+
+        env = {"HOME": str(self.tmp_path / "home"), "HFLOW_HOME": str(path.parent)}
+        refreshed = ms.refresh_catalog(
+            clis=["cursor-agent"], path=path, run_cmd=fake_run, which=lambda name: name, env=env,
+        )
+        entry = refreshed.cli_entry("cursor-agent")
+        self.assertTrue(entry.ok)
+        self.assertFalse(entry.unified)
+        self.assertFalse(getattr(entry, "dialect_verified", False))
+        caps = json.loads(caps_path.read_text(encoding="utf-8"))
+        self.assertEqual(caps["cursor-agent"]["dialect"], "unified")
+        stack = ms.ModelStack(catalog_file=path, config={}, env=env, auto_refresh_stale=False)
+        unified, _readonly = stack.cursor_capabilities()
+        self.assertTrue(unified)
+
+        caps_path.unlink()
+        ms.refresh_catalog(
+            clis=["cursor-agent"], path=path, run_cmd=fake_run, which=lambda name: name, env=env,
+        )
+        self.assertFalse(caps_path.exists())
+
+    def test_cursor_shared_flags_do_not_verify_legacy_dialect(self) -> None:
+        path = self.tmp_path / "cursor-shared-flags" / "model-catalog.json"
+        path.parent.mkdir(parents=True)
+        caps_path = path.parent / "adapt" / "caps.json"
+        caps_path.parent.mkdir(parents=True)
+        caps_path.write_text(json.dumps({
+            "cursor-agent": {"status": "verified", "verified": True, "dialect": "unified"},
+        }), encoding="utf-8")
+
+        def fake_run(args, **kwargs):
+            flag = args[1]
+            if flag == "--version":
+                return FakeProc(0, "cursor-agent 1.0.0")
+            if flag == "--help":
+                return FakeProc(0, "--permission-mode --model", "")
+            if flag == "--list-models":
+                return FakeProc(0, SYNTHETIC_CURSOR_LEGACY)
+            return FakeProc(1, "", "unexpected")
+
+        env = {"HOME": str(self.tmp_path / "home"), "HFLOW_HOME": str(path.parent)}
+        refreshed = ms.refresh_catalog(
+            clis=["cursor-agent"], path=path, run_cmd=fake_run, which=lambda name: name, env=env,
+        )
+        entry = refreshed.cli_entry("cursor-agent")
+        self.assertTrue(entry.ok)
+        self.assertFalse(getattr(entry, "dialect_verified", False))
+        caps = json.loads(caps_path.read_text(encoding="utf-8"))
+        self.assertEqual(caps["cursor-agent"]["dialect"], "unified")
+
+        caps_path.unlink()
+        ms.refresh_catalog(
+            clis=["cursor-agent"], path=path, run_cmd=fake_run, which=lambda name: name, env=env,
+        )
+        self.assertFalse(caps_path.exists())
 
 
 if __name__ == "__main__":
