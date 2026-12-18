@@ -13,6 +13,7 @@ from dataclasses import dataclass
 from datetime import datetime, timezone
 import errno
 from http.client import HTTPException
+import ipaddress
 import json
 import os
 from pathlib import Path
@@ -24,7 +25,7 @@ import threading
 import time
 from typing import Any, Callable, Mapping, Sequence
 from urllib.error import HTTPError
-from urllib.request import HTTPRedirectHandler, Request, build_opener
+from urllib.request import HTTPRedirectHandler, ProxyHandler, Request, build_opener, getproxies, proxy_bypass
 
 from .contracts import DEFAULT_SRE_TOKEN_ENV, new_id, sre_webhook_config, utc_now_iso
 
@@ -323,6 +324,105 @@ class _NoRedirects(HTTPRedirectHandler):
         return None
 
 
+def _split_host_port(hostport: str) -> tuple[str, str]:
+    text = str(hostport or "").strip()
+    if not text:
+        return "", ""
+    if text.startswith("["):
+        end = text.find("]")
+        if end == -1:
+            return text.strip("[]"), ""
+        host = text[1:end]
+        rest = text[end + 1:]
+        return host, rest[1:] if rest.startswith(":") else ""
+    if text.count(":") == 1:
+        host, port = text.split(":", 1)
+        return host, port
+    return text, ""
+
+
+def _matches_no_proxy_entry(req_host: str, req_port: str, entry: str) -> bool:
+    token = entry.strip()
+    if not token:
+        return False
+    if token == "*":
+        return True
+    if "/" in token:
+        try:
+            addr = ipaddress.ip_address(req_host)
+            net = ipaddress.ip_network(token, strict=False)
+            return addr in net
+        except ValueError:
+            return False
+    entry_host, entry_port = _split_host_port(token)
+    if entry_port and req_port and entry_port != req_port:
+        return False
+    if entry_port and not req_port:
+        return False
+    target = entry_host.lower().rstrip(".")
+    host_l = req_host.lower().rstrip(".")
+    if not target:
+        return False
+    if target.startswith("."):
+        return host_l == target[1:] or host_l.endswith(target)
+    return host_l == target or host_l.endswith("." + target)
+
+
+def _proxies_from_env(env: Mapping[str, str]) -> dict[str, str]:
+    proxies: dict[str, str] = {}
+    for key, value in env.items():
+        name = key.lower()
+        if not name.endswith("_proxy"):
+            continue
+        scheme = name[:-6]
+        if not scheme:
+            continue
+        cleaned = str(value or "").strip()
+        if cleaned:
+            proxies[scheme] = cleaned
+        elif scheme in proxies:
+            del proxies[scheme]
+    return proxies
+
+
+def _should_bypass_proxy(
+    hostport: str,
+    *,
+    env: Mapping[str, str] | None = None,
+    extra_no_proxy: str = "",
+) -> bool:
+    req_host, req_port = _split_host_port(hostport)
+    if not req_host:
+        return False
+    parts: list[str] = []
+    source = env if env is not None else os.environ
+    for raw in (source.get("NO_PROXY"), source.get("no_proxy"), extra_no_proxy):
+        if raw:
+            parts.extend(str(raw).split(","))
+    if any(_matches_no_proxy_entry(req_host, req_port, item) for item in parts):
+        return True
+    if env is None and proxy_bypass(hostport):
+        return True
+    return False
+
+
+class _CidrAwareProxyHandler(ProxyHandler):
+    """ProxyHandler that honors IPv4/IPv6 CIDR entries in NO_PROXY and system exceptions."""
+
+    def __init__(self, *, env: Mapping[str, str] | None = None) -> None:
+        self._env = env
+        proxies = _proxies_from_env(env) if env is not None else getproxies()
+        self._extra_no_proxy = str(proxies.get("no") or "")
+        super().__init__({k: v for k, v in proxies.items() if k != "no"})
+
+    def proxy_open(self, req, proxy, type):
+        if req.host and _should_bypass_proxy(
+            req.host, env=self._env, extra_no_proxy=self._extra_no_proxy,
+        ):
+            return None
+        return super().proxy_open(req, proxy, type)
+
+
 class SreReporter:
     """Thread-safe, best-effort, edge-triggered SRE alert webhook reporter."""
 
@@ -335,8 +435,8 @@ class SreReporter:
         max_queue_size: int = DEFAULT_MAX_QUEUE_SIZE,
     ) -> None:
         self._explicit_config = dict(config) if config is not None else None
-        self._opener = opener if opener is not None else build_opener(_NoRedirects()).open
         self._env = env
+        self._opener = opener if opener is not None else self._default_open
         self._max_queue_size = max(1, int(max_queue_size))
         self._lock = threading.Lock()
         self._queue_cv = threading.Condition(self._lock)
@@ -346,6 +446,10 @@ class SreReporter:
         self._worker_thread: threading.Thread | None = None
         self._key_tail: dict[tuple[str, str], threading.Event] = {}
         self._stats = {"sent": 0, "failed": 0, "suppressed": 0}
+
+    def _default_open(self, request: Request, *, timeout: float) -> Any:
+        opener = build_opener(_CidrAwareProxyHandler(env=self._env), _NoRedirects())
+        return opener.open(request, timeout=timeout)
 
     def current_config(self) -> dict[str, Any]:
         if self._explicit_config is not None:

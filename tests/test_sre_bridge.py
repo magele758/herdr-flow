@@ -1127,6 +1127,33 @@ class ReporterTests(unittest.TestCase):
         self.assertIsInstance(get_default_reporter(), SreReporter)
         self.assertIs(get_default_reporter(), get_default_reporter())
 
+    def test_no_proxy_cidr_bypasses_http_proxy(self):
+        from hflow.sre_bridge import _should_bypass_proxy
+
+        cgnat_net = "100." + "64.0.0/10"
+        cgnat_ip = "100." + "64.0.42"
+        self.assertTrue(_should_bypass_proxy(f"{cgnat_ip}:8787", env={"NO_PROXY": f"{cgnat_net},localhost"}))
+        self.assertFalse(_should_bypass_proxy("198.51.100.5:8787", env={"NO_PROXY": cgnat_net}))
+        self.assertTrue(_should_bypass_proxy("[fd00::1]:8787", env={"NO_PROXY": "fd00::/8"}))
+        self.assertTrue(_should_bypass_proxy("hub.alerts.example:8787", env={"NO_PROXY": ".alerts.example"}))
+        self.assertFalse(_should_bypass_proxy("198.51.100.5:9000", env={"NO_PROXY": "198.51.100.5:8787"}))
+        self.assertTrue(_should_bypass_proxy("198.51.100.5:8787", env={"NO_PROXY": "198.51.100.5:8787"}))
+
+        # End-to-end: unreachable HTTP_PROXY must be bypassed when loopback matches NO_PROXY CIDR.
+        reporter = self.make_reporter(
+            env={
+                TOKEN_ENV: TOKEN,
+                "HTTP_PROXY": "http://127.0.0.1:1",
+                "NO_PROXY": "127.0.0.0/8",
+            },
+            timeout_secs=3,
+        )
+        result = reporter.send_test_alert(host_alias="worker-a")
+        self.assertTrue(result.ok, result)
+        self.assertEqual(result.status_code, 202)
+        payload = self.take_alert()
+        self.assertEqual(payload["symptom_class"], "compute.webhook_test")
+
 
 if __name__ == "__main__":
     unittest.main()
