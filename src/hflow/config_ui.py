@@ -19,7 +19,7 @@ import webbrowser
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any, Mapping
-from urllib.parse import urlsplit
+from urllib.parse import parse_qsl, urlsplit
 
 from . import contracts, executor_manifest, model_stack, repo_rules, sre_bridge
 from .contracts import hflow_home
@@ -32,8 +32,11 @@ _COMPUTE_POOL_FIELDS = {
     "shard_verify", "verify_cache_enabled", "fallback_local",
 }
 _SRE_WEBHOOK_FIELDS = ('enabled', 'url', 'token_env', 'token_file', 'timeout_secs', 'node_map', 'notify_on_doctor')
-_SRE_NODE_KEY = re.compile(r"[A-Za-z0-9._@-]{1,128}\Z")
 _SRE_SECRET_KEYS = frozenset({"token", "webhook_token", "secret", "password", "bearer", "authorization"})
+_URL_TEXT_RE = re.compile(r"[A-Za-z][A-Za-z0-9+.-]*://[^\s\"'<>]+")
+_QUERY_SECRET_RE = re.compile(
+    r"(?i)(^|[?&;])((?:access_)?token|api[_-]?key|apikey|key|secret|password|passwd|pwd|auth|authorization)=[^&\s#]+"
+)
 _MODEL_ID = re.compile(r"[\w./:@=,\[\]-]{1,512}\Z")
 _BOOL_FIELDS = {"enabled", "supports_add_dir", "supports_readonly"}
 _ARG_FIELDS = {"extra_args", "headless_args"}
@@ -1191,6 +1194,65 @@ def _sre_token_file(value: Any) -> str:
     return value.strip()
 
 
+def _cut_untrusted(text: str, needle: str) -> str:
+    """Remove a submitted secret without eating a longer public word such as userinfo."""
+    if len(needle) < 4 or needle not in text:
+        return text
+    if any(mark in needle for mark in ("://", "/", "?", "=", "@")):
+        return text.replace(needle, "")
+    return re.sub(rf"(?<![A-Za-z0-9_]){re.escape(needle)}(?![A-Za-z0-9_])", "", text)
+
+
+def _redact_config_error(message: str, raw_url: Any = None) -> str:
+    """Drop submitted webhook URLs and query credentials from a public error string."""
+    text = str(message or "")
+    needles: list[str] = []
+    if isinstance(raw_url, str) and raw_url:
+        needles.append(raw_url)
+        stripped = raw_url.strip()
+        if stripped and stripped != raw_url:
+            needles.append(stripped)
+        try:
+            parsed = urlsplit(stripped)
+        except ValueError:
+            parsed = None
+        if parsed is not None:
+            for part in (parsed.username, parsed.password):
+                if part:
+                    needles.append(part)
+            if parsed.query:
+                needles.append(parsed.query)
+                for segment in parsed.query.split(";"):
+                    for _key, value in parse_qsl(segment, keep_blank_values=True):
+                        if value:
+                            needles.append(value)
+    for needle in sorted(set(needles), key=len, reverse=True):
+        text = _cut_untrusted(text, needle)
+    text = _URL_TEXT_RE.sub("", text)
+    text = _QUERY_SECRET_RE.sub(lambda match: match.group(1), text)
+    collapsed = " ".join(text.split())
+    return collapsed or "Invalid configuration"
+
+
+def _sre_enabled_without_usable_url(
+    changes: Mapping[str, Any],
+    stored: Mapping[str, Any],
+    candidate_cfg: Mapping[str, Any],
+) -> bool:
+    """Reject enable only when the edited URL and HFLOW_SRE_WEBHOOK_URL are both empty."""
+    if "url" in changes:
+        direct = changes.get("url")
+    else:
+        direct = stored.get("url")
+    direct_text = direct.strip() if isinstance(direct, str) else ""
+    try:
+        resolved_raw = contracts.sre_webhook_config(dict(candidate_cfg)).get("url")
+    except (TypeError, ValueError):
+        resolved_raw = ""
+    resolved = resolved_raw.strip() if isinstance(resolved_raw, str) else ""
+    return not direct_text and not resolved
+
+
 def _sre_node_map(value: Any) -> dict[str, str]:
     if not isinstance(value, dict):
         raise ValueError("node_map must be an object of strings")
@@ -1198,9 +1260,11 @@ def _sre_node_map(value: Any) -> dict[str, str]:
     for raw_key, raw_value in value.items():
         if not isinstance(raw_key, str) or not isinstance(raw_value, str):
             raise ValueError("node_map keys and values must be strings")
-        key, target = raw_key.strip(), raw_value.strip()
-        if not _SRE_NODE_KEY.fullmatch(key) or not _SRE_NODE_KEY.fullmatch(target):
-            raise ValueError(f"Invalid node_map entry: {raw_key!r} -> {raw_value!r}")
+        try:
+            key = contracts.validate_sre_node_key(raw_key)
+            target = contracts.validate_sre_node_target(raw_value)
+        except ValueError:
+            raise ValueError("Invalid node_map entry") from None
         mapped[key] = target
     return mapped
 
@@ -1219,7 +1283,11 @@ def _edit_sre_webhook(action: str, payload: Mapping[str, Any], cfg: dict[str, An
     if "enabled" in payload:
         changes["enabled"] = contracts.parse_strict_bool(payload["enabled"], field_name="enabled")
     if "url" in payload:
-        changes["url"] = contracts.validate_sre_webhook_url(payload.get("url"), allow_empty=True)
+        raw_url = payload.get("url")
+        try:
+            changes["url"] = contracts.validate_sre_webhook_url(raw_url, allow_empty=True)
+        except ValueError as exc:
+            raise ValueError(_redact_config_error(str(exc), raw_url)) from None
     if "token_env" in payload:
         changes["token_env"] = contracts.validate_sre_token_env(payload.get("token_env"))
     if "token_file" in payload:
@@ -1238,9 +1306,9 @@ def _edit_sre_webhook(action: str, payload: Mapping[str, Any], cfg: dict[str, An
     existing = cfg.get("sre_webhook")
     stored = _without_sre_secrets(existing) if isinstance(existing, dict) else {}
     merged = {**stored, **changes}
-    final_url = merged.get("url")
-    final_url = final_url.strip() if isinstance(final_url, str) else ""
-    if merged.get("enabled") is True and not final_url:
+    if merged.get("enabled") is True and _sre_enabled_without_usable_url(
+        changes, stored, {**cfg, "sre_webhook": merged},
+    ):
         raise ValueError("SRE webhook enabled requires a non-empty url")
     cfg["sre_webhook"] = merged
 
@@ -1862,7 +1930,7 @@ class _ConfigHandler(BaseHTTPRequestHandler):
             try:
                 self._handle(mutation=mutation)
             except (ValueError, RecursionError) as exc:
-                self._error(400, str(exc))
+                self._error(400, _redact_config_error(str(exc)))
             except (BrokenPipeError, ConnectionResetError, TimeoutError):
                 return
             except OSError as exc:
