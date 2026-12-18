@@ -14,7 +14,7 @@ import subprocess
 import tempfile
 import threading
 import time
-from concurrent.futures import CancelledError
+from concurrent.futures import CancelledError, ThreadPoolExecutor, as_completed
 from dataclasses import replace
 from typing import Any
 
@@ -33,6 +33,7 @@ from .resources import ResourceManager
 
 _REAL_TIME_SLEEP = time.sleep
 _REAL_POPEN = subprocess.Popen
+_FAST_ABORT_CLOSE_WORKERS = 8
 
 
 def _wait_or_sleep(stop_event: threading.Event | None, seconds: float) -> bool:
@@ -113,16 +114,48 @@ class HerdrFleetWorkerExecutor:
         self._lock = threading.RLock()
         self._state_cv = threading.Condition(self._lock)
         self._ui_lock = threading.RLock()
+        self._procs_lock = threading.Lock()
+        self._active_procs: dict[int, Any] = {}
         self._abort_event = threading.Event()
 
-    def request_abort(self) -> None:
-        """Signal all in-flight worker waits/spawns to abort immediately."""
+    def signal_abort(self) -> None:
+        """Set the abort flag only. Safe inside an OS signal handler (no locks)."""
         self._abort_event.set()
+
+    def request_abort(self) -> None:
+        """Signal all in-flight worker waits/spawns to abort and kill live subprocesses."""
+        self.signal_abort()
+        self._kill_active_procs()
         with self._state_cv:
             self._state_cv.notify_all()
 
     def is_aborted(self) -> bool:
         return self._abort_event.is_set()
+
+    def _track_proc(self, proc: Any) -> None:
+        if proc is None:
+            return
+        with self._procs_lock:
+            self._active_procs[id(proc)] = proc
+
+    def _untrack_proc(self, proc: Any) -> None:
+        if proc is None:
+            return
+        with self._procs_lock:
+            self._active_procs.pop(id(proc), None)
+
+    def _kill_active_procs(self) -> None:
+        """Best-effort SIGKILL of every tracked verify/audit/headless process group."""
+        with self._procs_lock:
+            procs = list(self._active_procs.values())
+        for proc in procs:
+            pid = getattr(proc, "pid", None)
+            if not isinstance(pid, int) or pid <= 0:
+                continue
+            try:
+                os.killpg(pid, signal.SIGKILL)
+            except (ProcessLookupError, PermissionError, OSError):
+                pass
 
     @staticmethod
     def _json_event_error_text(event: dict[str, Any]) -> str:
@@ -1308,11 +1341,13 @@ class HerdrFleetWorkerExecutor:
                 if launch_telemetry:
                     handle["telemetry_meta"] = launch_telemetry
                 self._record_pre_spawn_family(identity.attempt_id, launch_telemetry, extra_env)
-                handle["proc"] = subprocess.Popen(
+                proc = subprocess.Popen(
                     command, cwd=handle["work_dir"], env={**os.environ, **extra_env},
                     stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
                     text=True, errors="replace", start_new_session=True,
                 )
+                handle["proc"] = proc
+                self._track_proc(proc)
         finally:
             with self._state_cv:
                 handle.pop("_spawning", None)
@@ -1344,9 +1379,25 @@ class HerdrFleetWorkerExecutor:
             ready_file=ready,
         )
         profile = self._execution_profile()
+
+        def _on_terminal_created(tid: str) -> None:
+            # Persist the terminal id before settle_startup_trust_and_prompt() so an
+            # abort during trust/prompt still has a resource id to kill.
+            text = str(tid or "")
+            with self._lock:
+                handle["tid"] = text
+            attempt_id = str(getattr(identity, "attempt_id", "") or "")
+            update_fn = getattr(self.ledger, "update_attempt", None)
+            if text and attempt_id and callable(update_fn):
+                try:
+                    update_fn(attempt_id, terminal_id=text)
+                except Exception:
+                    pass
+
         handle.update(v1_driver.launch_hc_worker(
             handle, new_id("batch"), batch_dir, prompt, ready, isolation,
             extra_env=extra_env, inject_multi_agent=False, profile=profile,
+            stop_event=self._abort_event, on_terminal_created=_on_terminal_created,
         ))
         resolved_view = contracts.resolve_worker_view(self.view)
         with self._lock:
@@ -1356,8 +1407,14 @@ class HerdrFleetWorkerExecutor:
             })
             workers = group["workers"]
             workers.append(handle)
-            # Keep the group out of the worker record to avoid a recursive handle.
-            v1_driver.place_worker_windows(group, [handle], is_retry=len(workers) > 1)
+            is_retry = len(workers) > 1
+        # Never hold self._lock across UI placement. Skip it entirely once abort is set.
+        if self._abort_event.is_set():
+            return
+        with self._ui_lock:
+            if self._abort_event.is_set():
+                return
+            v1_driver.place_worker_windows(group, [handle], is_retry=is_retry)
 
     def _spawn_remote(self, handle: dict, prompt: str, extra_env: dict[str, str]) -> None:
         task, identity = handle["task"], handle["identity"]
@@ -1646,7 +1703,9 @@ class HerdrFleetWorkerExecutor:
                     handle, handle["batch_dir"], time.time() + timeout,
                     auto_trust=True, auto_nudge=True, stop_event=self._abort_event,
                 )
-                if status == "QUOTA_EXHAUSTED":
+                if status == "CANCELLED" or self._abort_event.is_set():
+                    details = {"ok": False, "status": "CANCELLED"}
+                elif status == "QUOTA_EXHAUSTED":
                     quota_err = self._redact_quota_text(str((info or {}).get("quota_error") or "quota exhausted"))
                     details = {
                         "ok": False,
@@ -1697,9 +1756,12 @@ class HerdrFleetWorkerExecutor:
                             )
             else:
                 proc = handle["proc"]
-                stdout, stderr, timed_out, stalled_match = self._communicate_headless(
-                    proc, timeout, stop_event=self._abort_event,
-                )
+                try:
+                    stdout, stderr, timed_out, stalled_match = self._communicate_headless(
+                        proc, timeout, stop_event=self._abort_event,
+                    )
+                finally:
+                    self._untrack_proc(proc)
                 self._observe_captured_output(handle, stdout=stdout, stderr=stderr)
                 if self._abort_event.is_set():
                     return {
@@ -2203,12 +2265,17 @@ class HerdrFleetWorkerExecutor:
                 else {}
             )
             try:
-                v1_driver.close_worker_window_and_terminal(group, handle)
+                closed = v1_driver.close_worker_window_and_terminal(group, handle)
             except Exception:
-                pass
+                closed = None
+            # A failed close leaves the dead terminal id in place and does not spawn a replacement.
+            if closed is False:
+                return handle
+            handle["_killed_tid"] = tid
             handle.pop("tid", None)
         if handle.get("proc") is not None:
             self._stop_process(handle["proc"])
+            self._untrack_proc(handle.get("proc"))
         elif handle.get("session_name"):
             self.remote_tmux.kill(handle["host"], handle["session_name"])
         task = replace(
@@ -2256,7 +2323,20 @@ class HerdrFleetWorkerExecutor:
         return {"ok": result.returncode == 0, "stderr": result.stderr.strip()}
 
     def run_verify(self, command: str, work_dir: str, *, subject_sha: str = "") -> VerifyResult:
-        return self.resources.run_verification(command, work_dir, subject_sha=subject_sha)
+        tracked: list[subprocess.Popen] = []
+
+        def _on_proc(proc: subprocess.Popen) -> None:
+            tracked.append(proc)
+            self._track_proc(proc)
+
+        try:
+            return self.resources.run_verification(
+                command, work_dir, subject_sha=subject_sha,
+                stop_event=self._abort_event, on_proc=_on_proc,
+            )
+        finally:
+            for proc in tracked:
+                self._untrack_proc(proc)
 
     def _quota_audit_verdict(
         self,
@@ -2370,46 +2450,46 @@ class HerdrFleetWorkerExecutor:
                 context["model_family"] = str(audit_meta["model_family"])
             else:
                 _ensure_context_family()
-            if cancel_event is not None and cancel_event.is_set():
+            if self._abort_event.is_set() or (cancel_event is not None and cancel_event.is_set()):
                 raise CancelledError()
             timeout_secs = max(1, min(900, self.spec.qa_policy.max_duration_secs))
             run_env = {**os.environ, **self._worker_env(identity)}
-            if cancel_event is None:
-                proc = subprocess.run(
-                    command, cwd=audit_dir, stdin=subprocess.DEVNULL,
-                    capture_output=True, text=True, errors="replace",
-                    env=run_env,
-                    timeout=timeout_secs,
-                )
-                stdout = proc.stdout or ""
-                stderr = proc.stderr or ""
-                returncode = proc.returncode
-            else:
-                popen = subprocess.Popen(
-                    command, cwd=audit_dir, stdin=subprocess.DEVNULL,
-                    stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-                    text=True, errors="replace", env=run_env,
-                    start_new_session=True,
-                )
-                deadline = time.monotonic() + timeout_secs
-                try:
-                    while True:
-                        if cancel_event.is_set():
-                            self._stop_process(popen)
-                            raise CancelledError()
-                        remaining = deadline - time.monotonic()
-                        if remaining <= 0:
-                            self._stop_process(popen)
-                            raise subprocess.TimeoutExpired(command, timeout_secs)
-                        try:
-                            stdout, stderr = popen.communicate(timeout=min(0.2, remaining))
-                            returncode = popen.returncode
-                            break
-                        except subprocess.TimeoutExpired:
-                            continue
-                except BaseException:
-                    self._stop_process(popen)
-                    raise
+            # Always a session-leader Popen so abort/cancel can SIGKILL the group.
+            # Never block in subprocess.run(..., timeout=900).
+            popen = subprocess.Popen(
+                command, cwd=audit_dir, stdin=subprocess.DEVNULL,
+                stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                text=True, errors="replace", env=run_env,
+                start_new_session=True,
+            )
+            self._track_proc(popen)
+            deadline = time.monotonic() + timeout_secs
+            stdout = ""
+            stderr = ""
+            returncode = 1
+            try:
+                while True:
+                    if self._abort_event.is_set() or (cancel_event is not None and cancel_event.is_set()):
+                        self._stop_process(popen)
+                        raise CancelledError()
+                    remaining = deadline - time.monotonic()
+                    if remaining <= 0:
+                        out, err = self._kill_popen_output(popen)
+                        raise subprocess.TimeoutExpired(command, timeout_secs, output=out, stderr=err)
+                    try:
+                        stdout, stderr = popen.communicate(timeout=min(0.2, remaining))
+                        returncode = popen.returncode
+                    except subprocess.TimeoutExpired:
+                        continue
+                    if self._abort_event.is_set() or (cancel_event is not None and cancel_event.is_set()):
+                        self._stop_process(popen)
+                        raise CancelledError()
+                    break
+            except BaseException:
+                self._stop_process(popen)
+                raise
+            finally:
+                self._untrack_proc(popen)
             stdout = stdout or ""
             stderr = stderr or ""
             if returncode == 0:
@@ -2529,6 +2609,11 @@ class HerdrFleetWorkerExecutor:
 
     @staticmethod
     def _stop_process(proc: subprocess.Popen) -> None:
+        HerdrFleetWorkerExecutor._kill_popen_output(proc)
+
+    @staticmethod
+    def _kill_popen_output(proc: subprocess.Popen) -> tuple[str, str]:
+        """SIGKILL a session leader and return any output still readable after the kill."""
         pid = getattr(proc, "pid", None)
         if isinstance(pid, int) and pid > 0 and (isinstance(proc, _REAL_POPEN) or proc.poll() is None):
             try:
@@ -2541,9 +2626,9 @@ class HerdrFleetWorkerExecutor:
             except OSError:
                 pass
         try:
-            proc.communicate(timeout=2)
+            out, err = proc.communicate(timeout=2)
         except TypeError:
-            proc.communicate()
+            out, err = proc.communicate()
         except subprocess.TimeoutExpired:
             for pipe in (getattr(proc, "stdout", None), getattr(proc, "stderr", None)):
                 if pipe is not None:
@@ -2551,6 +2636,8 @@ class HerdrFleetWorkerExecutor:
                         pipe.close()
                     except OSError:
                         pass
+            return "", ""
+        return out or "", err or ""
 
     def _remove_worktree(self, path: str, repo: str) -> None:
         with self._lock:
@@ -2613,21 +2700,135 @@ class HerdrFleetWorkerExecutor:
                 errors.append(str(exc))
         return errors
 
-    def _cleanup_worker(self, handle: dict) -> None:
-        if handle.get("tid"):
-            identity, task = handle["identity"], handle["task"]
+    @staticmethod
+    def _spawning_without_resource(handle: dict) -> bool:
+        """True while launch has not yet published a terminal, process, or remote session."""
+        return bool(
+            handle.get("_spawning")
+            and not handle.get("tid")
+            and handle.get("proc") is None
+            and not handle.get("session_name")
+        )
+
+    def _handle_has_unkilled_resource(self, handle: dict) -> bool:
+        tid = str(handle.get("tid") or "").strip()
+        if tid and handle.get("_killed_tid") != tid:
+            return True
+        proc = handle.get("proc")
+        if proc is not None:
+            running = True
+            poll = getattr(proc, "poll", None)
+            if callable(poll):
+                try:
+                    running = poll() is None
+                except Exception:
+                    running = True
+            if running:
+                return True
+        if handle.get("session_name") and not handle.get("remote_session_killed"):
+            return True
+        return False
+
+    def _worker_group(self, handle: dict) -> dict:
+        identity, task = handle.get("identity"), handle.get("task")
+        if identity is None or task is None:
+            return {}
+        return self._groups.get((identity.run_id, task.role), {})
+
+    def _worker_needs_app_ls(self, handle: dict) -> bool:
+        tid = str(handle.get("tid") or "").strip()
+        if not tid or handle.get("_killed_tid") == tid:
+            return False
+        group = self._worker_group(handle)
+        if group.get("view") == "hidden" and not handle.get("pane_id") and not handle.get("tab_id"):
+            return False
+        return True
+
+    def _claim_cleanup_handles(self) -> list[dict]:
+        """Select workers to stop. Caller holds ``_state_cv``.
+
+        Still-spawning handles with no resource id stay in ``_workers`` so their
+        batch directory is not deleted out from under ``launch_hc_worker``.
+        """
+        claimed: list[dict] = []
+        for handle in reversed(self._workers):
+            if handle.get("_cleaning"):
+                continue
+            if self._spawning_without_resource(handle):
+                continue
+            if not handle.get("_spawning"):
+                # A fresh sweep may close the same terminal again. The spawning race
+                # keeps ``_killed_tid`` so the in-flight launch and this sweep do not double-kill.
+                handle.pop("_killed_tid", None)
+            handle["_cleaning"] = True
+            claimed.append(handle)
+        return claimed
+
+    def _release_cleaning(self, handle: dict, *, remove: bool) -> None:
+        """Clear ``_cleaning``. Drop the handle only after a clean stop."""
+        try:
+            with self._state_cv:
+                handle.pop("_cleaning", None)
+                if remove and handle in self._workers:
+                    self._workers.remove(handle)
+                self._state_cv.notify_all()
+        except BaseException:
+            handle.pop("_cleaning", None)
+            try:
+                self._state_cv.notify_all()
+            except BaseException:
+                pass
+
+    def _close_tracked_terminal(
+        self,
+        handle: dict,
+        *,
+        fast_abort: bool = False,
+        ls_data: dict | None = None,
+        ls_fetched: bool = False,
+    ) -> None:
+        tid = str(handle.get("tid") or "").strip()
+        if not tid or handle.get("_killed_tid") == tid:
+            return
+        identity, task = handle.get("identity"), handle.get("task")
+        if identity is None or task is None:
+            group: dict = {}
+        else:
             group = self._groups.get((identity.run_id, task.role), {})
+        if not fast_abort:
             self._archive_worker_log(handle)
+        if fast_abort:
+            if ls_fetched:
+                closed = v1_driver.close_worker_window_and_terminal(
+                    group, handle, ls_data if ls_data is not None else {},
+                )
+            else:
+                closed = v1_driver.close_worker_window_and_terminal(group, handle)
+        else:
             with self._ui_lock:
                 closed = v1_driver.close_worker_window_and_terminal(group, handle)
-            if closed is False:
-                raise RuntimeError(f"Failed to stop Herdr worker terminal {handle['tid']}")
-            with self._lock:
-                workers = group.get("workers")
-                if isinstance(workers, list) and handle in workers:
-                    workers.remove(handle)
+        if closed is False:
+            raise RuntimeError(f"Failed to stop Herdr worker terminal {tid}")
+        handle["_killed_tid"] = tid
+        with self._lock:
+            workers = group.get("workers")
+            if isinstance(workers, list) and handle in workers:
+                workers.remove(handle)
+
+    def _cleanup_worker(
+        self,
+        handle: dict,
+        *,
+        fast_abort: bool = False,
+        ls_data: dict | None = None,
+        ls_fetched: bool = False,
+    ) -> None:
+        self._close_tracked_terminal(
+            handle, fast_abort=fast_abort, ls_data=ls_data, ls_fetched=ls_fetched,
+        )
         if handle.get("proc") is not None:
             self._stop_process(handle["proc"])
+            self._untrack_proc(handle.get("proc"))
         if namespace := handle.get("remote_namespace"):
             if (session := handle.get("session_name")) and not handle.get("remote_session_killed"):
                 if self.remote_tmux.kill(handle["host"], session) is False:
@@ -2648,6 +2849,35 @@ class HerdrFleetWorkerExecutor:
             if not cleaned["ok"]:
                 raise RuntimeError("; ".join(cleaned["errors"]))
 
+    def _run_tracked_cleanup(
+        self,
+        handle: dict,
+        *,
+        fast_abort: bool = False,
+        ls_data: dict | None = None,
+        ls_fetched: bool = False,
+    ) -> str | None:
+        """Stop one claimed worker. An interrupt never drops it from ``_workers``."""
+        failed = False
+        interrupted = False
+        error: str | None = None
+        try:
+            self._cleanup_worker(
+                handle, fast_abort=fast_abort, ls_data=ls_data, ls_fetched=ls_fetched,
+            )
+        except (OSError, RuntimeError, subprocess.SubprocessError) as exc:
+            failed = True
+            error = str(exc)
+        except BaseException as exc:
+            if not isinstance(exc, Exception):
+                interrupted = True
+            raise
+        finally:
+            # Keep the handle tracked while stopping (and if stopping failed) so concurrent
+            # temp-dir sweeps never delete its scratch directory out from under it.
+            self._release_cleaning(handle, remove=not failed and not interrupted)
+        return error
+
     def cleanup_worker(self, handle: dict, *, prune_empty_worktree: bool = False) -> dict:
         """Close a single spawned worker's terminal/pane/process without touching preserved worktrees."""
         errors = []
@@ -2655,21 +2885,26 @@ class HerdrFleetWorkerExecutor:
             while handle in self._workers and (handle.get("_spawning") or handle.get("_cleaning")):
                 self._state_cv.wait()
             tracked = handle in self._workers
+            live = self._handle_has_unkilled_resource(handle)
             if tracked:
                 handle["_cleaning"] = True
         if tracked:
             try:
+                error = self._run_tracked_cleanup(handle)
+            except BaseException:
+                raise
+            if error:
+                errors.append(error)
+        elif live:
+            # Already dropped from the roster, but the terminal/process/session is still live.
+            try:
                 self._cleanup_worker(handle)
             except (OSError, RuntimeError, subprocess.SubprocessError) as exc:
                 errors.append(str(exc))
-            finally:
-                with self._state_cv:
-                    handle.pop("_cleaning", None)
-                    # Keep handle tracked while stopping (and if stopping failed) so concurrent
-                    # temp-dir sweeps never delete its scratch directory out from under it.
-                    if not errors and handle in self._workers:
-                        self._workers.remove(handle)
-                    self._state_cv.notify_all()
+            except BaseException as exc:
+                if not isinstance(exc, Exception):
+                    raise
+                raise
         if not errors and prune_empty_worktree and handle.get("work_dir"):
             try:
                 self._prune_empty_worktree(str(handle["work_dir"]))
@@ -2678,37 +2913,76 @@ class HerdrFleetWorkerExecutor:
         errors.extend(self._cleanup_temp_dirs())
         return {"ok": not errors, "errors": errors}
 
-    def cleanup_workers(self, *, prune_empty_worktrees: bool = False, wait_timeout: float | None = None) -> dict:
+    def cleanup_workers(
+        self,
+        *,
+        prune_empty_worktrees: bool = False,
+        wait_timeout: float | None = None,
+        fast_abort: bool = False,
+    ) -> dict:
         """Close all live worker terminals/panes/processes while preserving worktrees with commits/edits."""
-        errors = []
-        if wait_timeout is None and self._abort_event.is_set():
-            wait_timeout = 2.0
-        wait_deadline = (time.monotonic() + max(0.0, float(wait_timeout))) if wait_timeout is not None else None
+        errors: list[str] = []
+        if fast_abort:
+            self._kill_active_procs()
         with self._state_cv:
-            while any(h.get("_spawning") or h.get("_cleaning") for h in self._workers):
-                if wait_deadline is not None:
-                    remaining = wait_deadline - time.monotonic()
-                    if remaining <= 0:
-                        break
-                    self._state_cv.wait(timeout=remaining)
-                else:
-                    self._state_cv.wait()
-            handles = [h for h in reversed(self._workers) if not h.get("_cleaning")]
-            for h in handles:
-                h["_cleaning"] = True
-        for handle in handles:
-            handle_failed = False
+            if not fast_abort:
+                if wait_timeout is None and self._abort_event.is_set():
+                    wait_timeout = 2.0
+                wait_deadline = (
+                    (time.monotonic() + max(0.0, float(wait_timeout))) if wait_timeout is not None else None
+                )
+                while any(h.get("_spawning") or h.get("_cleaning") for h in self._workers):
+                    if wait_deadline is not None:
+                        remaining = wait_deadline - time.monotonic()
+                        if remaining <= 0:
+                            break
+                        self._state_cv.wait(timeout=remaining)
+                    else:
+                        self._state_cv.wait()
+            handles = self._claim_cleanup_handles()
+        ls_data: dict | None = None
+        ls_fetched = False
+        if fast_abort and any(self._worker_needs_app_ls(handle) for handle in handles):
+            ls_fetched = True
             try:
-                self._cleanup_worker(handle)
-            except (OSError, RuntimeError, subprocess.SubprocessError) as exc:
-                handle_failed = True
-                errors.append(str(exc))
-            finally:
-                with self._state_cv:
-                    handle.pop("_cleaning", None)
-                    if not handle_failed and handle in self._workers:
-                        self._workers.remove(handle)
-                    self._state_cv.notify_all()
+                ls_data = v1_driver.herdr_app_ls()
+            except Exception:
+                ls_data = None
+            if ls_data is None:
+                ls_data = {}
+        if fast_abort and len(handles) > 1:
+            workers = max(1, min(_FAST_ABORT_CLOSE_WORKERS, len(handles)))
+            with ThreadPoolExecutor(max_workers=workers) as pool:
+                futures = [
+                    pool.submit(
+                        self._run_tracked_cleanup,
+                        handle,
+                        fast_abort=True,
+                        ls_data=ls_data,
+                        ls_fetched=ls_fetched,
+                    )
+                    for handle in handles
+                ]
+                for future in as_completed(futures):
+                    try:
+                        error = future.result()
+                    except Exception as exc:
+                        errors.append(f"{type(exc).__name__}: {exc}")
+                        continue
+                    if error:
+                        errors.append(error)
+        else:
+            for index, handle in enumerate(handles):
+                try:
+                    error = self._run_tracked_cleanup(
+                        handle, fast_abort=fast_abort, ls_data=ls_data, ls_fetched=ls_fetched,
+                    )
+                except BaseException:
+                    for pending in handles[index + 1:]:
+                        self._release_cleaning(pending, remove=False)
+                    raise
+                if error:
+                    errors.append(error)
         if prune_empty_worktrees:
             with self._lock:
                 paths = list(self._worktrees.keys())
@@ -2720,15 +2994,49 @@ class HerdrFleetWorkerExecutor:
         errors.extend(self._cleanup_temp_dirs())
         return {"ok": not errors, "errors": errors}
 
-    def cleanup(self) -> dict:
-        worker_cleanup = self.cleanup_workers(prune_empty_worktrees=False)
-        errors = list(worker_cleanup.get("errors") or [])
+    def _fast_abort_prune_worktrees(self) -> list[str]:
+        """Prune empty/clean ancestor checkouts. Keep dirty trees and unique commits."""
+        from . import worktree_gc
+
+        errors: list[str] = []
         with self._lock:
-            worktrees = list(self._worktrees.items())
-        for path, repo in worktrees:
-            try:
-                self._remove_worktree(path, repo)
-            except (OSError, RuntimeError, subprocess.SubprocessError) as exc:
-                errors.append(str(exc))
+            meta_items = list(self._worktree_meta.items())
+        target = str(getattr(self.spec, "target_branch", "") or "main")
+        run_id = str(self.spec.run_id or "")
+        removed: list[str] = []
+        for path, (repo, branch, base) in meta_items:
+            plans = worktree_gc.plan_run_git_gc(
+                repo,
+                [{"work_dir": path, "branch": branch, "host": "local"}],
+                run_id=run_id,
+                target_branch=target,
+                base_sha=str(base or ""),
+                discard_unmerged=False,
+            )
+            report = worktree_gc.apply_run_git_gc(plans)
+            errors.extend(report.errors)
+            removed_set = set(report.removed_worktrees)
+            if path in removed_set or str(Path(path)) in removed_set:
+                removed.append(path)
+        if removed:
+            with self._lock:
+                for path in removed:
+                    self._worktrees.pop(path, None)
+                    self._worktree_meta.pop(path, None)
+        return errors
+
+    def cleanup(self, *, fast_abort: bool = False) -> dict:
+        worker_cleanup = self.cleanup_workers(prune_empty_worktrees=False, fast_abort=fast_abort)
+        errors = list(worker_cleanup.get("errors") or [])
+        if fast_abort:
+            errors.extend(self._fast_abort_prune_worktrees())
+        else:
+            with self._lock:
+                worktrees = list(self._worktrees.items())
+            for path, repo in worktrees:
+                try:
+                    self._remove_worktree(path, repo)
+                except (OSError, RuntimeError, subprocess.SubprocessError) as exc:
+                    errors.append(str(exc))
         errors.extend(self._cleanup_temp_dirs())
         return {"ok": not errors, "errors": errors}

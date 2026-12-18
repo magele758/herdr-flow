@@ -30,6 +30,7 @@ from . import (
     ui_verify,
     v1_driver,
     viz_auto,
+    worktree_gc,
 )
 
 try:
@@ -204,6 +205,7 @@ class _Attempt:
     audit_verdict: AuditVerdict | None = None
     verification: VerifyResult | None = None
     previous_verification: VerifyResult | None = None
+    fix_handle: Any = None
 
     def cancelled(self) -> bool:
         return self.cancel_requested is not None and self.cancel_requested.is_set()
@@ -545,6 +547,8 @@ class FormationOrchestrator:
         self.run_id = ""
         self.base_sha = ""
         self.mode = ""
+        self._abort_signum: int | None = None
+        self._aborting = False
         self._event_lock = Lock()
         self._failover_lock = Lock()
         self._exhausted_runners: set[str] = set()
@@ -585,7 +589,7 @@ class FormationOrchestrator:
             self.emitter.emit(event.type, seq=event.seq, event_id=event.event_id, actor=actor, **payload)
 
     def _publish_viz(self, *, open_tab: bool = False) -> None:
-        if self.no_viz or self.ledger is None:
+        if self.no_viz or self.ledger is None or self._is_executor_aborted():
             return
         try:
             if viz_auto.viz_enabled():
@@ -1122,86 +1126,219 @@ class FormationOrchestrator:
         self.comms._emit(event)
         self._event("formation_resolved", mode=self.mode, formation=self.mode, resolved_mode=self.mode,
                     reason=reason, base_sha=self.base_sha)
-        self.ledger.update_run_status(self.run_id, "running")
-        self._write_coordinator_pid()
-        self._publish_viz(open_tab=True)
+        pid_path = self._coordinator_pid_path()
+        run_dir = pid_path.parent if pid_path is not None else None
+        coordinator_lock = None
+        watchdog_fd = None
+        watchdog = None
+        terminal_status_written = False
         prev_signals: dict[int, Any] = {}
-        if current_thread() is main_thread():
-            def _on_abort_signal(signum: int, _frame: Any) -> None:
-                self._request_executor_abort()
-                raise KeyboardInterrupt(f"Interrupted by signal {signum}")
 
-            trapped = [signal.SIGTERM]
-            if hasattr(signal, "SIGHUP"):
-                trapped.append(signal.SIGHUP)
-            for sig in trapped:
-                prev_signals[sig] = signal.signal(sig, _on_abort_signal)
-        aborted = False
-        aborted_cleaned = False
-        try:
-            if self._is_turbo():
-                preflight = ThreadPoolExecutor(max_workers=2)
-                futures = []
+        def release_coordinator() -> None:
+            nonlocal watchdog_fd, coordinator_lock
+            if watchdog_fd is not None:
                 try:
-                    futures.append(preflight.submit(self._runners))
-                    futures.append(preflight.submit(self._runners, readonly=True))
-                    pool, reviewers = (future.result() for future in futures)
-                except KeyboardInterrupt:
-                    self._abort_pool(preflight, futures)
-                    raise
-                except BaseException:
-                    preflight.shutdown(cancel_futures=True)
-                    raise
-                else:
-                    preflight.shutdown()
-            else:
-                pool = self._runners()
-                reviewers = self._runners(readonly=True)
-            self._active_pool = list(pool)
-            self._active_reviewers = list(reviewers)
-            blockers = self._blockers(self.mode, pool, reviewers, preview=False)
-            if blockers:
-                raise ValueError(" ".join(blockers))
-            if self.mode == "audit":
-                result = self._run_audit_only(reviewers, self._audit_primary(self._primary(pool)))
-            elif self.mode == "race":
-                result = self._run_race(pool, reviewers)
-            elif self.mode == "relay":
-                result = self._run_relay(self._primary(pool), reviewers)
-            elif self.mode == "pair":
-                result = self._run_pair(self._primary(pool), reviewers)
-            elif self.mode == "decompose":
-                result = self._run_decompose(pool, reviewers)
-            elif self.mode == "solo":
-                result = self._run_solo(self._primary(pool), reviewers)
-            else:
-                raise ValueError(f"Unknown formation: {self.mode}")
-        except KeyboardInterrupt:
-            aborted = True
-            self._request_executor_abort()
-            # Kill worker terminals FIRST while the SIGTERM/SIGHUP grace window is fresh,
-            # before slower ledger/viz updates run.
+                    if terminal_status_written:
+                        os.write(watchdog_fd, b"OK\n")
+                except OSError:
+                    pass
+                finally:
+                    os.close(watchdog_fd)
+                    watchdog_fd = None
+            if coordinator_lock is not None:
+                self._remove_coordinator_pid()
+                worktree_gc.release_coordinator_lock(coordinator_lock, run_dir)
+                coordinator_lock = None
+
+        try:
+            if run_dir is not None:
+                coordinator_lock = worktree_gc.acquire_coordinator_lock(run_dir)
+                if coordinator_lock is None:
+                    raise RuntimeError(f"Cannot acquire coordinator lock for {self.run_id}")
+                self._write_coordinator_pid()
+            if current_thread() is main_thread():
+                for sig in (signal.SIGTERM, signal.SIGINT, getattr(signal, "SIGHUP", None)):
+                    if sig is not None:
+                        prev_signals[sig] = signal.signal(sig, self._on_abort_signal)
+            if run_dir is not None:
+                watchdog_fd, watchdog = self._start_watchdog(run_dir)
+            if self._is_herdr_executor():
+                # Don't hold up dispatch on a slow Herdr core or ledger.
+                reconcile = Thread(target=self._reconcile_dead_runs_on_startup, daemon=True)
+                reconcile.start()
+                reconcile.join(timeout=0.2)
+            self.ledger.update_run_status(self.run_id, "running")
+            self._publish_viz(open_tab=True)
+            try:
+                result = self._dispatch_formation()
+            except Exception as exc:
+                self._cleanup_all_workers()
+                self._finish({"ok": False, "passed": False, "status": "failed", "reason": str(exc)})
+                terminal_status_written = True
+                raise
+            if self._is_executor_aborted():
+                raise KeyboardInterrupt("Executor aborted")
+            self._cleanup_all_workers()
+            result = self._finish(result)
+            terminal_status_written = True
+            return result
+        except (KeyboardInterrupt, SystemExit):
+            self._aborting = True
+            self._signal_executor_abort()
             self._cleanup_aborted_run()
-            aborted_cleaned = True
-            self._mark_aborted_attempts_and_claims()
-            self._finish({"ok": False, "passed": False, "status": "cancelled", "reason": "interrupted"})
-            raise
-        except Exception as exc:
-            self._finish({"ok": False, "passed": False, "status": "failed", "reason": str(exc)})
+            terminal_status_written = self._cancel_interrupted_run()
+            release_coordinator()
+            self._cleanup_aborted_scratch()
             raise
         finally:
-            for sig, prev in prev_signals.items():
-                signal.signal(sig, prev)
-            self._remove_coordinator_pid()
-            if aborted:
-                if not aborted_cleaned:
-                    self._cleanup_aborted_run()
-            else:
-                self._cleanup_all_workers()
-        return self._finish(result)
+            release_coordinator()
+            try:
+                if watchdog is not None:
+                    watchdog.wait(timeout=0.1)
+            except (OSError, subprocess.TimeoutExpired):
+                pass
+            finally:
+                for sig, prev in prev_signals.items():
+                    signal.signal(sig, prev)
 
-    def _request_executor_abort(self) -> None:
-        abort_fn = getattr(self.executor, "request_abort", None)
+    def _dispatch_formation(self) -> dict[str, Any]:
+        if self._is_turbo():
+            preflight = ThreadPoolExecutor(max_workers=2)
+            futures = []
+            try:
+                futures.append(preflight.submit(self._runners))
+                futures.append(preflight.submit(self._runners, readonly=True))
+                pool, reviewers = (future.result() for future in futures)
+            except KeyboardInterrupt:
+                self._abort_pool(preflight, futures)
+                raise
+            except BaseException:
+                preflight.shutdown(cancel_futures=True)
+                raise
+            else:
+                preflight.shutdown()
+        else:
+            pool = self._runners()
+            reviewers = self._runners(readonly=True)
+        self._active_pool = list(pool)
+        self._active_reviewers = list(reviewers)
+        blockers = self._blockers(self.mode, pool, reviewers, preview=False)
+        if blockers:
+            raise ValueError(" ".join(blockers))
+        if self.mode == "audit":
+            result = self._run_audit_only(reviewers, self._audit_primary(self._primary(pool)))
+        elif self.mode == "race":
+            result = self._run_race(pool, reviewers)
+        elif self.mode == "relay":
+            result = self._run_relay(self._primary(pool), reviewers)
+        elif self.mode == "pair":
+            result = self._run_pair(self._primary(pool), reviewers)
+        elif self.mode == "decompose":
+            result = self._run_decompose(pool, reviewers)
+        elif self.mode == "solo":
+            result = self._run_solo(self._primary(pool), reviewers)
+        else:
+            raise ValueError(f"Unknown formation: {self.mode}")
+        return result
+
+    def _is_herdr_executor(self) -> bool:
+        from .executor import HerdrFleetWorkerExecutor
+
+        return isinstance(self.executor, HerdrFleetWorkerExecutor)
+
+    def _on_abort_signal(self, signum: int, _frame: Any) -> None:
+        if self._abort_signum is not None or self._aborting:
+            return
+        self._abort_signum = signum
+        self._signal_executor_abort()
+        raise KeyboardInterrupt(f"Interrupted by signal {signum}")
+
+    def _watchdog_command(self, r_fd: int, run_dir: Path) -> tuple[list[str], dict[str, str]] | None:
+        args = [
+            worktree_gc.WATCHDOG_INTERNAL_FLAG,
+            "--pipe-fd", str(r_fd), "--run-id", self.run_id,
+            "--ledger-db", str(self.ledger.db_path), "--run-dir", str(run_dir),
+            "--caller-tid", os.environ.get("HC_TERMINAL_ID", ""),
+        ]
+        env = dict(os.environ)
+        bundled = getattr(sys.modules.get("hflow"), "HFLOW_BUILD_MANIFEST", None) is not None
+        cli_mod = sys.modules.get("hflow.cli")
+        resolved_entry = str(getattr(cli_mod, "_RESOLVED_CLI_ENTRY", "") or "").strip()
+        raw_argv0 = str(sys.argv[0] or "").strip() if sys.argv else ""
+        candidates: list[Path] = []
+        for raw in (resolved_entry, raw_argv0):
+            if raw and raw != "-c":
+                try:
+                    p = Path(raw).expanduser()
+                    if p.is_file():
+                        candidates.append(p.resolve())
+                except OSError:
+                    continue
+        if bundled:
+            if not candidates:
+                return None
+            return [sys.executable, str(candidates[0]), *args], env
+        # Source checkout: running hflow/cli.py directly breaks relative imports; use -m hflow.cli.
+        for candidate in candidates:
+            if not (candidate.name == "cli.py" and candidate.parent.name == "hflow"):
+                return [sys.executable, str(candidate), *args], env
+        pkg_root = Path(__file__).resolve().parents[1]
+        if not (pkg_root / "hflow" / "cli.py").is_file():
+            return None
+        existing = env.get("PYTHONPATH", "")
+        parts = [p for p in existing.split(os.pathsep) if p]
+        if str(pkg_root) not in parts:
+            parts.insert(0, str(pkg_root))
+        env["PYTHONPATH"] = os.pathsep.join(parts)
+        return [sys.executable, "-m", "hflow.cli", *args], env
+
+    def _start_watchdog(self, run_dir: Path) -> tuple[int | None, subprocess.Popen | None]:
+        if (
+            not self._is_herdr_executor()
+            or os.environ.get("HFLOW_DISABLE_WATCHDOG") == "1"
+        ):
+            return None, None
+        try:
+            r_fd, w_fd = os.pipe()
+        except OSError:
+            return None, None
+        watchdog = None
+        try:
+            launch = self._watchdog_command(r_fd, run_dir)
+            if launch is None:
+                return None, None
+            cmd, env = launch
+            watchdog = subprocess.Popen(
+                cmd,
+                env=env,
+                start_new_session=True, pass_fds=(r_fd,), stdin=subprocess.DEVNULL,
+                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+            )
+        except OSError:
+            return None, None
+        finally:
+            os.close(r_fd)
+            if watchdog is None:
+                os.close(w_fd)
+        return w_fd, watchdog
+
+    def _reconcile_dead_runs_on_startup(self) -> None:
+        try:
+            if (
+                self._is_herdr_executor()
+                and callable(getattr(self.ledger, "list_runs", None))
+                and Path(self.repo).is_dir()
+            ):
+                worktree_gc.reconcile_dead_runs(
+                    self.ledger, [self.ledger.runs_root], repo_path=self.repo, apply=True,
+                )
+        except Exception:
+            pass
+
+    def _signal_executor_abort(self) -> None:
+        abort_fn = getattr(self.executor, "signal_abort", None)
+        if not callable(abort_fn):
+            abort_fn = getattr(self.executor, "request_abort", None)
         if callable(abort_fn):
             try:
                 abort_fn()
@@ -1209,16 +1346,18 @@ class FormationOrchestrator:
                 pass
 
     def _is_executor_aborted(self) -> bool:
+        if self._aborting or self._abort_signum is not None:
+            return True
         aborted_fn = getattr(self.executor, "is_aborted", None)
         if callable(aborted_fn):
             try:
-                return bool(aborted_fn())
+                return aborted_fn() is True
             except Exception:
                 return False
         return False
 
     def _abort_pool(self, workers: ThreadPoolExecutor, futures: list[Future[Any]], *, timeout: float = 0.5) -> None:
-        self._request_executor_abort()
+        self._signal_executor_abort()
         workers.shutdown(wait=False, cancel_futures=True)
         if futures:
             try:
@@ -1243,10 +1382,16 @@ class FormationOrchestrator:
             return
         try:
             path.parent.mkdir(parents=True, exist_ok=True)
-            payload = json.dumps(
-                {"pid": os.getpid(), "run_id": self.run_id, "started_at": utc_now_iso()},
-                ensure_ascii=False,
-            )
+            pid = os.getpid()
+            record: dict[str, Any] = {
+                "pid": pid,
+                "run_id": self.run_id,
+                "started_at": utc_now_iso(),
+            }
+            lstart = worktree_gc.process_start_time(pid)
+            if lstart:
+                record["lstart"] = lstart
+            payload = json.dumps(record, ensure_ascii=False)
             path.write_text(payload + "\n", encoding="utf-8")
         except OSError:
             pass
@@ -1277,7 +1422,29 @@ class FormationOrchestrator:
         except Exception:
             pass
 
+    def _cancel_interrupted_run(self) -> bool:
+        summary = {
+            "ok": False, "passed": False, "status": "cancelled", "reason": "interrupted",
+            "run_id": self.run_id, "mode": self.mode, "formation": self.mode, "base_sha": self.base_sha,
+        }
+        cancel_run = getattr(self.ledger, "cancel_run", None)
+        if callable(cancel_run):
+            try:
+                cancelled = cancel_run(self.run_id, reason="interrupted", summary_extra=summary)
+                return bool(cancelled.get("ok") or cancelled.get("reason") == "already_completed")
+            except Exception:
+                pass
+        self._mark_aborted_attempts_and_claims()
+        try:
+            self.ledger.update_run_status(self.run_id, "cancelled", summary=summary)
+        except Exception:
+            return False
+        return True
+
     def _cleanup_attempt_worker(self, attempt: _Attempt, *, prune_empty_worktree: bool = False) -> bool:
+        if self._abort_signum is not None and self._is_herdr_executor():
+            # The coordinator owns the fast sweep, including handles already being closed.
+            return attempt.handle is None
         with attempt.cleanup_lock:
             return self._cleanup_attempt_handle(attempt, prune_empty_worktree=prune_empty_worktree)
 
@@ -1286,24 +1453,29 @@ class FormationOrchestrator:
             return True
         handle = attempt.handle
         self._capture_handle_telemetry(attempt, handle)
-        attempt.handle = None
         cleanup_one = getattr(self.executor, "cleanup_worker", None)
-        if not callable(cleanup_one):
-            return True
-        try:
-            res = cleanup_one(handle, prune_empty_worktree=prune_empty_worktree)
-        except TypeError:
+        if callable(cleanup_one):
             try:
-                res = cleanup_one(handle)
+                res = cleanup_one(handle, prune_empty_worktree=prune_empty_worktree)
+            except TypeError:
+                try:
+                    res = cleanup_one(handle)
+                except Exception:
+                    return False
             except Exception:
-                attempt.handle = handle
                 return False
-        except Exception:
-            attempt.handle = handle
-            return False
-        if isinstance(res, dict) and res.get("ok") is False:
-            attempt.handle = handle
-            return False
+            if isinstance(res, dict) and res.get("ok") is False:
+                return False
+        attempt.handle = None
+        if not attempt.task.readonly and not attempt.error:
+            if self._is_herdr_executor():
+                # send_fix can restart from the task and identity without contacting a closed terminal.
+                if isinstance(handle, dict) and handle.get("identity") is not None:
+                    attempt.fix_handle = {
+                        "task": attempt.task, "identity": handle["identity"], "round": handle.get("round"),
+                    }
+            else:
+                attempt.fix_handle = handle
         return True
 
     def _cleanup_all_workers(self) -> None:
@@ -1321,17 +1493,59 @@ class FormationOrchestrator:
             pass
 
     def _cleanup_aborted_run(self) -> None:
-        try:
-            cleanup_full = getattr(self.executor, "cleanup", None)
-            if callable(cleanup_full):
+        cleanup_workers = getattr(self.executor, "cleanup_workers", None)
+        cleaned = False
+        if callable(cleanup_workers):
+            try:
+                cleanup_workers(fast_abort=True)
+                cleaned = True
+            except Exception:
+                pass
+        if self._is_herdr_executor():
+            self._close_ledger_workers()
+        elif not cleaned:
+            legacy_cleanup = getattr(self.executor, "cleanup", None) or cleanup_workers
+            if callable(legacy_cleanup):
                 try:
-                    cleanup_full()
-                    return
+                    legacy_cleanup()
                 except Exception:
                     pass
-            self._cleanup_all_workers()
-        finally:
-            self._cleanup_ui_scratch()
+
+    def _close_ledger_workers(self) -> None:
+        """Close live local terminals for this run that the in-memory executor sweep missed."""
+        if prune is None:
+            return
+        try:
+            attempts = [row for row in self.ledger.list_attempts(self.run_id) if worktree_gc._local_host(row)]
+            errors: list[str] = []
+            inventory = worktree_gc._inventory(errors)
+            if not errors:
+                live_ids = {tid for row in inventory for tid in prune._terminal_idents(row)}
+                attempts = [row for row in attempts if str(row.get("terminal_id") or "").strip() in live_ids]
+            terminals = worktree_gc._terminal_ids(self.run_id, attempts, inventory)
+            if terminals:
+                worktree_gc._close_terminals(terminals, worktree_gc._watchdog_close, errors)
+        except Exception:
+            pass
+
+    def _cleanup_aborted_scratch(self) -> None:
+        self._cleanup_ui_scratch()
+
+        def gc() -> None:
+            try:
+                plans = worktree_gc.plan_run_git_gc(
+                    self.repo, self.ledger.list_attempts(self.run_id), run_id=self.run_id,
+                    target_branch=self.spec.target_branch or "HEAD", base_sha=self.base_sha,
+                    discard_unmerged=False,
+                )
+                worktree_gc.apply_run_git_gc(plans)
+            except Exception:
+                pass
+
+        # Git can take longer than the remaining signal grace period.
+        cleanup = Thread(target=gc, daemon=True)
+        cleanup.start()
+        cleanup.join(timeout=0.2)
 
     def _cleanup_ui_scratch(self) -> None:
         """Drop this run's ui-verify scratch. Artifacts and symlinks stay untouched."""
@@ -1404,15 +1618,20 @@ class FormationOrchestrator:
         if len(names) <= 1:
             return [prepare(name) for name in names]
         workers = ThreadPoolExecutor(max_workers=min(len(names), MAX_CONCURRENT_JOBS))
+        futures: list[Future[Any]] = []
         try:
-            futures = [workers.submit(prepare, name) for name in names]
-            return [future.result() for future in futures]
+            for name in names:
+                futures.append(workers.submit(prepare, name))
+            prepared = [future.result() for future in futures]
         except KeyboardInterrupt:
-            self._request_executor_abort()
+            self._abort_pool(workers, futures, timeout=0.2)
             raise
-        finally:
-            # Worktree creation cannot be interrupted. Join before executor cleanup scans its paths.
+        except BaseException:
             workers.shutdown(cancel_futures=True)
+            raise
+        else:
+            workers.shutdown()
+        return prepared
 
     def _prepare(
         self, name: str, runner: str, *, mode: str, base_sha: str, work_dir: str,
@@ -1887,7 +2106,7 @@ class FormationOrchestrator:
         ok = status == "completed"
         infra = failure_domain == "remote_env_error"
         with attempt.cleanup_lock:
-            if attempt.cancelled():
+            if attempt.cancelled() or self._is_executor_aborted():
                 return
             self.ledger.update_attempt(
                 attempt.task.attempt_id, status=status, subject_sha=attempt.sha, error=attempt.error,
@@ -1907,11 +2126,16 @@ class FormationOrchestrator:
             payload["requested_model"] = requested_model
         if provider_model:
             payload["provider_reported_model"] = provider_model
+        if self._is_executor_aborted():
+            return
         self._worker_event("job.finished", attempt, **payload)
+        if self._is_executor_aborted():
+            return
         self._worker_event("worker_completed", attempt, **payload)
-        if ok:
+        if ok and not self._is_executor_aborted():
             self._worker_event("delivery.ready", attempt)
-        self._schedule_post_task_adapt(attempt)
+        if not self._is_executor_aborted():
+            self._schedule_post_task_adapt(attempt)
 
     def _failover_pool(self, pool: list[str] | None = None) -> list[str]:
         if pool:
@@ -2206,21 +2430,39 @@ class FormationOrchestrator:
         shared: bool = False,
         relay: bool = False,
         preserve_worktree_on_quota: bool = False,
+        keep_worker_open: bool = False,
+        fix: tuple[int, list[str], str] | None = None,
     ) -> _Attempt:
         claim = None
+        interrupted = False
         try:
-            if attempt.cancelled():
+            if attempt.cancelled() or self._is_executor_aborted():
                 return attempt
             if not attempt.task.readonly:
                 claim = self._claim(attempt)
-            if attempt.cancelled():
+            if attempt.cancelled() or self._is_executor_aborted():
                 return attempt
-            self._spawn(attempt)
+            if fix is None:
+                self._spawn(attempt)
+            else:
+                previous_handle = attempt.handle if attempt.handle is not None else attempt.fix_handle
+                attempt.fix_handle = None
+                attempt.task.round_idx, attempt.task.defects, attempt.task.feedback_text = fix
+                attempt.result = {}
+                attempt.error = ""
+                self.ledger.update_attempt(attempt.task.attempt_id, status="running")
+                handle = self.executor.send_fix(previous_handle, *fix)
+                if handle is False:
+                    raise RuntimeError("Could not dispatch a worker fix")
+                attempt.handle = previous_handle if handle is True or handle is None else handle
+                if attempt.handle is not previous_handle:
+                    attempt.telemetry_meta = {}
+                    self._record_spawn(attempt)
             handle = attempt.handle
-            if attempt.cancelled():
+            if attempt.cancelled() or self._is_executor_aborted():
                 return attempt
             raw = self.executor.wait_worker(handle)
-            if attempt.cancelled():
+            if attempt.cancelled() or self._is_executor_aborted():
                 return attempt
             self._worker_result(attempt, raw)
             if not attempt.error:
@@ -2229,19 +2471,25 @@ class FormationOrchestrator:
                 attempt.sha = self._capture(attempt, shared=shared)
         except Exception as exc:
             attempt.error = str(exc) or type(exc).__name__
+        except BaseException:
+            interrupted = True
+            raise
         finally:
+            cancelled = interrupted or attempt.cancelled() or self._is_executor_aborted()
             teardown_ok = True
-            if attempt.cancelled():
-                teardown_ok = self._cleanup_attempt_worker(attempt)
-            elif attempt.error:
-                is_quota = preserve_worktree_on_quota and self._quota_failure_reason(attempt) is not None
-                teardown_ok = self._cleanup_attempt_worker(attempt, prune_empty_worktree=not is_quota)
+            if not keep_worker_open or cancelled or attempt.error:
+                prune_empty = (
+                    bool(attempt.error) and not cancelled and fix is None
+                    and not (preserve_worktree_on_quota and self._quota_failure_reason(attempt))
+                )
+                teardown_ok = self._cleanup_attempt_worker(attempt, prune_empty_worktree=prune_empty)
                 attempt.teardown_failed = not teardown_ok
-            # Tear down the failed worker BEFORE releasing its write claim; if teardown fails,
-            # keep the claim active to prevent concurrent writes by a replacement runner.
+                if not cancelled and not teardown_ok and not attempt.error:
+                    attempt.error = "Could not close worker before verification"
+            # Keep the claim active if a failed close could leave concurrent writers.
             if claim is not None and teardown_ok:
                 self.ledger.release_claim(claim.claim_id)
-            if not attempt.cancelled():
+            if not cancelled:
                 self._complete(attempt)
         return attempt
 
@@ -2269,7 +2517,7 @@ class FormationOrchestrator:
         self._run_worker(attempt, shared=shared, relay=relay, preserve_worktree_on_quota=True)
 
         while True:
-            if self._is_executor_aborted():
+            if attempt.cancelled() or self._is_executor_aborted():
                 break
             quota_reason = self._quota_failure_reason(attempt) if attempt.error else None
             if not quota_reason:
@@ -2328,6 +2576,8 @@ class FormationOrchestrator:
                     f"Runner '{from_runner}' exhausted quota ({redacted_reason}) "
                     "and no healthy replacement runner is available"
                 )
+                break
+            if attempt.cancelled() or self._is_executor_aborted():
                 break
             failover_round += 1
             seen_runners.add(_runner_id(replacement_runner))
@@ -2865,40 +3115,19 @@ class FormationOrchestrator:
     def _dispatch_ui_fix_once(self, attempt: _Attempt, defects: list[str], feedback: str) -> bool:
         """One targeted worker fix. Does not escalate and does not loop."""
         current = int(attempt.task.round_idx or 0)
-        if isinstance(attempt.handle, dict):
+        previous_handle = attempt.handle if attempt.handle is not None else attempt.fix_handle
+        if isinstance(previous_handle, dict):
             try:
-                current = max(current, int(attempt.handle.get("round") or 0))
+                current = max(current, int(previous_handle.get("round") or 0))
             except (TypeError, ValueError):
                 pass
         round_idx = current + 1
         attempt.task.round_idx = round_idx
         attempt.task.defects = list(defects)
         attempt.task.feedback_text = feedback
-        send_fix = getattr(self.executor, "send_fix", None)
-        if attempt.handle is not None and callable(send_fix):
-            claim = self._claim(attempt)
-            try:
-                old_handle = attempt.handle
-                handle = send_fix(attempt.handle, round_idx, list(defects), feedback)
-                if handle is False:
-                    attempt.error = "Could not dispatch a UI fix"
-                    return False
-                if handle is not None and handle is not True:
-                    attempt.handle = handle
-                    if handle is not old_handle:
-                        attempt.telemetry_meta = {}
-                        self._record_spawn(attempt)
-                self._worker_result(attempt, self.executor.wait_worker(attempt.handle))
-                if not attempt.error:
-                    attempt.sha = self._capture(attempt)
-                self._complete(attempt)
-                return not attempt.error
-            except (OSError, RuntimeError) as exc:
-                attempt.error = str(exc)
-                self._complete(attempt)
-                return False
-            finally:
-                self.ledger.release_claim(claim.claim_id)
+        if previous_handle is not None and callable(getattr(self.executor, "send_fix", None)):
+            self._run_worker(attempt, fix=(round_idx, list(defects), feedback))
+            return not attempt.error and not self._is_executor_aborted()
         if not callable(getattr(self.executor, "spawn_worker", None)):
             return False
         task = attempt.task
@@ -2916,6 +3145,7 @@ class FormationOrchestrator:
             spawned, pool=self._failover_pool(), mode=self.mode or self.spec.formation or "solo",
         )
         attempt.handle = spawned.handle
+        attempt.fix_handle = spawned.fix_handle
         attempt.result = spawned.result
         attempt.sha = spawned.sha or attempt.sha
         attempt.error = spawned.error
@@ -3020,8 +3250,9 @@ class FormationOrchestrator:
             with self._failover_lock:
                 exhausted = set(self._exhausted_runners)
             swapped_from = ""
+            can_send_fix = active.handle is not None or active.fix_handle is not None
             if _runner_id(runner) in exhausted:
-                if active.handle is not None and _runner_id(active.task.runner) not in exhausted:
+                if can_send_fix and _runner_id(active.task.runner) not in exhausted:
                     runner = active.task.runner
                 elif self.spec.qa_policy.enable_quota_failover and qa_failovers < max_failovers:
                     replacement = self._pick_failover_runner(
@@ -3051,7 +3282,7 @@ class FormationOrchestrator:
                         "failure_domain": "quota_exhausted",
                         "error": active.error or f"Runner '{runner}' exhausted quota and failover limit reached",
                     }
-            if active.handle is None or runner != active.task.runner:
+            if not can_send_fix or runner != active.task.runner:
                 task = active.task
                 old_attempt_id = task.attempt_id
                 old_name = task.name
@@ -3084,39 +3315,8 @@ class FormationOrchestrator:
                 )
                 qa_failovers = max(qa_failovers, active.failover_count)
             else:
-                claim = self._claim(active)
-                dispatched_failed = False
-                quota_reason = None
-                try:
-                    old_handle = active.handle
-                    handle = self.executor.send_fix(active.handle, round_idx, defects, feedback)
-                    if handle is False:
-                        active.error = "Could not dispatch a QA fix"
-                        dispatched_failed = True
-                    else:
-                        if handle is not None and handle is not True:
-                            active.handle = handle
-                            if handle is not old_handle:
-                                active.telemetry_meta = {}
-                                self._record_spawn(active)
-                        self._worker_result(active, self.executor.wait_worker(active.handle))
-                        if not active.error:
-                            active.sha = self._capture(active)
-                        self._complete(active)
-                except (OSError, RuntimeError) as exc:
-                    active.error = str(exc)
-                    self._complete(active)
-                finally:
-                    teardown_ok = True
-                    if active.error:
-                        quota_reason = self._quota_failure_reason(active)
-                        if quota_reason:
-                            teardown_ok = self._cleanup_attempt_worker(active, prune_empty_worktree=False)
-                            active.teardown_failed = not teardown_ok
-                    if teardown_ok:
-                        self.ledger.release_claim(claim.claim_id)
-                if dispatched_failed:
-                    return {"ok": False}
+                self._run_worker(active, fix=(round_idx, defects, feedback), preserve_worktree_on_quota=True)
+                quota_reason = self._quota_failure_reason(active) if active.error else None
                 if quota_reason:
                     host_id = (active.task.node.id or active.task.node.host_alias) if active.task.node else "local"
                     launched_meta = self._attempt_telemetry_meta(active)
@@ -3201,6 +3401,10 @@ class FormationOrchestrator:
                                 "and no healthy replacement runner is available"
                             )
             verification = VerifyResult("qa", "", active.sha, "not_run")
+            if active.teardown_failed and not self._quota_failure_reason(active):
+                raise RuntimeError(active.error)
+            if active.error and not self._quota_failure_reason(active):
+                return {"ok": False, "error": active.error}
             return active.result
 
         def escalate(action: dict[str, Any]) -> dict[str, Any]:
@@ -3843,6 +4047,7 @@ class FormationOrchestrator:
         defects: list[str] = []
         turns = 0
         consensual = False
+        pair_interrupted = False
         claim = self._claim(driver, max(3600, self.spec.pair_timeout_secs))
         driver_failover_round = 0
         nav_failovers = 0
@@ -4312,29 +4517,37 @@ class FormationOrchestrator:
                         previous_error = fingerprint
                 except TimeoutError:
                     reason = "pair_timeout"
+                except (KeyboardInterrupt, SystemExit):
+                    pair_interrupted = True
+                    raise
                 finally:
-                    nav_status = "failed" if navigator.teardown_failed else ("completed" if navigator.sha else "blocked")
-                    self._complete(navigator, status=nav_status)
                     if not navigator.teardown_failed:
-                        self._cleanup_attempt_worker(navigator)
+                        navigator.teardown_failed = not self._cleanup_attempt_worker(navigator)
+                    if not pair_interrupted:
+                        nav_status = "failed" if navigator.teardown_failed else ("completed" if navigator.sha else "blocked")
+                        self._complete(navigator, status=nav_status)
+                    if consensual and navigator.teardown_failed:
+                        consensual = False
+                        reason = "navigator_teardown_failed"
         finally:
             # Keep the claim on timeout only while a spawned Driver may still be active in work_dir,
-            # or if teardown of a non-consensual Driver failed.
+            # or if teardown of the Driver failed.
             keep_claim_for_timeout = reason == "pair_timeout" and driver_may_be_active
-            if not consensual and not keep_claim_for_timeout and driver.handle is not None:
-                if not self._cleanup_attempt_worker(driver):
-                    driver.teardown_failed = True
+            if not self._cleanup_attempt_worker(driver):
+                driver.teardown_failed = True
+                if consensual:
+                    consensual = False
+                    reason = "driver_teardown_failed"
             if claim is not None and not keep_claim_for_timeout and not driver.teardown_failed:
                 self.ledger.release_claim(claim.claim_id)
             driver.failover_count = max(driver.failover_count, driver_failover_round)
             if reason == "remote_env_error":
                 driver.verify_passed = None
-            self._complete(
-                driver, status="completed" if consensual else "blocked",
-                failure_domain="remote_env_error" if reason == "remote_env_error" else None,
-            )
-            if not consensual and driver.handle is not None:
-                self._cleanup_attempt_worker(driver)
+            if not pair_interrupted:
+                self._complete(
+                    driver, status="completed" if consensual else "blocked",
+                    failure_domain="remote_env_error" if reason == "remote_env_error" else None,
+                )
 
         if reason == "remote_env_error":
             return {"status": "blocked", "pair_turns": turns, "subject_sha": driver.sha,
@@ -4594,7 +4807,7 @@ class FormationOrchestrator:
             commands = task.required_checks
             if not commands and fallback_verify and self.spec.verify_command.strip():
                 commands = [self.spec.verify_command]
-            if attempt.error or attempt.cancelled() or not commands:
+            if attempt.error or attempt.cancelled() or self._is_executor_aborted() or not commands:
                 return None
             check = None
             with TemporaryDirectory(prefix="hflow-shard-check-") as root:
@@ -4618,7 +4831,7 @@ class FormationOrchestrator:
                             break
                         if matched is None:
                             matched = (cmd, f"shard-{index}")
-                    if matched is not None:
+                    if matched is not None and not attempt.cancelled() and not self._is_executor_aborted():
                         prev_base, base_id = matched
                         check = self._rerun_failed_targets(
                             checked, prev_base, previous, check_id=base_id,
@@ -4627,13 +4840,13 @@ class FormationOrchestrator:
                             check = None
                 if check is None or check.passed:
                     for index, command in enumerate(commands, 1):
-                        if attempt.cancelled():
+                        if attempt.cancelled() or self._is_executor_aborted():
                             break
                         check = self._verify(checked, command, check_id=f"shard-{index}")
                         if not check.passed:
                             break
                 with attempt.cleanup_lock:
-                    if check is not None and not attempt.cancelled():
+                    if check is not None and not attempt.cancelled() and not self._is_executor_aborted():
                         attempt.verification = check
                         if not check.passed:
                             if check.failure_domain == "remote_env_error":
@@ -4724,7 +4937,7 @@ class FormationOrchestrator:
                     # Keep the repair runners fixed so quota failover cannot converge on one family.
                     self._run_worker(shard_attempt, preserve_worktree_on_quota=True)
                     reason = self._quota_failure_reason(shard_attempt) if shard_attempt.error else None
-                    if reason and not shard_attempt.cancelled():
+                    if reason and not shard_attempt.cancelled() and not self._is_executor_aborted():
                         node = shard_attempt.task.node
                         self._record_quota_exhaustion(
                             shard_attempt.task.runner, reason,
@@ -4734,7 +4947,10 @@ class FormationOrchestrator:
                     shard_verify = check_shard(
                         shard_task, shard_attempt, "", fallback_verify=True, previous=shard_attempt.previous_verification,
                     )
-                    if not shard_attempt.error and not shard_attempt.cancelled() and not self.spec.qa_policy.skip_audit:
+                    if (
+                        not shard_attempt.error and not shard_attempt.cancelled()
+                        and not self._is_executor_aborted() and not self.spec.qa_policy.skip_audit
+                    ):
                         audit_repair(shard_attempt, shard_verify)
                     shard_attempt.checked_at = time.monotonic_ns()
                     if shard_attempt.error:
@@ -5126,10 +5342,11 @@ class FormationOrchestrator:
                                 infrastructure_failures[task.id] = attempt.verification.to_dict()
                             self._board_status(task.id, "failed")
                     _fill_ready_slots()
-            except BaseException:
+            except BaseException as exc:
                 try:
-                    for group in repair_groups.values():
-                        _retire_repairs(group, reason="interrupted")
+                    if not isinstance(exc, (KeyboardInterrupt, SystemExit)) and not self._is_executor_aborted():
+                        for group in repair_groups.values():
+                            _retire_repairs(group, reason="interrupted")
                 finally:
                     self._abort_pool(workers, [*in_flight, *discarded.values()])
                 raise

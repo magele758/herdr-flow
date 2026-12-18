@@ -12,8 +12,10 @@ from pathlib import Path
 import platform
 import re
 import shutil
+import signal
 import subprocess
 import tempfile
+import threading
 import time
 from typing import TYPE_CHECKING, Any
 
@@ -873,6 +875,107 @@ def _output_bytes(value: bytes | str | None) -> bytes:
 
 def _process_output(proc: subprocess.CompletedProcess | subprocess.TimeoutExpired) -> bytes:
     return _output_bytes(proc.stdout) + _output_bytes(proc.stderr)
+
+
+def _kill_process_group(proc: subprocess.Popen) -> None:
+    """SIGKILL the whole session started with ``start_new_session=True``."""
+    if proc.poll() is None:
+        try:
+            os.killpg(proc.pid, signal.SIGKILL)
+        except (ProcessLookupError, PermissionError, OSError):
+            try:
+                proc.kill()
+            except (ProcessLookupError, PermissionError, OSError):
+                return
+    else:
+        try:
+            os.killpg(proc.pid, signal.SIGKILL)
+        except (ProcessLookupError, PermissionError, OSError):
+            pass
+    try:
+        proc.wait(timeout=1)
+    except subprocess.TimeoutExpired:
+        pass
+
+
+def _run_abortable_shell(
+    result: VerifyResult,
+    command: str,
+    work_dir: str,
+    timeout_secs: int,
+    stop_event: threading.Event | None,
+    on_proc: Callable[[subprocess.Popen], None] | None,
+) -> bytes:
+    """Run a local shell in its own session and kill the group on abort or timeout."""
+    proc = subprocess.Popen(
+        ["/bin/sh", "-c", command],
+        cwd=work_dir,
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.STDOUT,
+        start_new_session=True,
+    )
+    try:
+        if on_proc is not None:
+            on_proc(proc)
+    except BaseException:
+        _kill_process_group(proc)
+        raise
+    holder: dict[str, bytes] = {}
+
+    def _read() -> None:
+        try:
+            data = proc.stdout.read() if proc.stdout is not None else b""
+        except Exception:
+            data = b""
+        holder["out"] = data or b""
+
+    reader = threading.Thread(target=_read, daemon=True)
+    reader.start()
+    deadline = time.monotonic() + max(0.0, float(timeout_secs))
+    aborted = False
+    timed_out = False
+    try:
+        while proc.poll() is None:
+            if stop_event is not None and stop_event.is_set():
+                aborted = True
+                break
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                timed_out = True
+                break
+            slice_s = min(0.15, remaining)
+            if stop_event is not None:
+                if stop_event.wait(slice_s):
+                    aborted = True
+                    break
+            elif slice_s:
+                time.sleep(slice_s)
+        if aborted or timed_out:
+            _kill_process_group(proc)
+    except BaseException:
+        _kill_process_group(proc)
+        raise
+    finally:
+        reader.join(1.0)
+        if proc.stdout is not None:
+            try:
+                proc.stdout.close()
+            except OSError:
+                pass
+    output = holder.get("out", b"")
+    if aborted:
+        result.status = "error"
+        result.exit_code = None
+        result.failure_domain = "aborted"
+    elif timed_out:
+        result.status = "timeout"
+        result.exit_code = None
+    else:
+        code = proc.returncode if proc.returncode is not None else proc.wait(timeout=1)
+        result.exit_code = code
+        result.status = "pass" if code == 0 else "fail"
+    return output
 
 
 def _write_verify_log(log_dir: Path, output: bytes) -> str:
@@ -2029,8 +2132,14 @@ class ResourceManager:
         if len(ids) <= 1:
             profiles = [admit(runner_id) for runner_id in ids]
         else:
-            with ThreadPoolExecutor(max_workers=min(len(ids), 16)) as pool:
+            pool = ThreadPoolExecutor(max_workers=min(len(ids), 16))
+            try:
                 profiles = list(pool.map(admit, ids))
+            except BaseException:
+                pool.shutdown(wait=False, cancel_futures=True)
+                raise
+            else:
+                pool.shutdown(wait=True)
         return [profile for profile in profiles if profile is not None]
 
     def select_failover_runner(
@@ -2218,18 +2327,25 @@ class ResourceManager:
         work_dir: str,
         timeout_secs: int,
         log_dir: Path | None,
+        stop_event: threading.Event | None = None,
+        on_proc: Callable[[subprocess.Popen], None] | None = None,
     ) -> VerifyResult:
         """Run the historical local `/bin/sh -c` verifier."""
         result.host = "local"
         started = time.monotonic()
         try:
-            proc = subprocess.run(
-                ["/bin/sh", "-c", command], cwd=work_dir, timeout=timeout_secs,
-                stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
-            )
-            result.exit_code = proc.returncode
-            result.status = "pass" if proc.returncode == 0 else "fail"
-            output = _process_output(proc)
+            if stop_event is None and on_proc is None:
+                proc = subprocess.run(
+                    ["/bin/sh", "-c", command], cwd=work_dir, timeout=timeout_secs,
+                    stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                )
+                result.exit_code = proc.returncode
+                result.status = "pass" if proc.returncode == 0 else "fail"
+                output = _process_output(proc)
+            else:
+                output = _run_abortable_shell(
+                    result, command, work_dir, timeout_secs, stop_event, on_proc,
+                )
         except subprocess.TimeoutExpired as exc:
             result.status = "timeout"
             output = _process_output(exc) or _output_bytes(str(exc))
@@ -2350,6 +2466,8 @@ class ResourceManager:
         max_shards: int | None = None,
         required_capabilities: Sequence[str] = (),
         compute_pool: Any = None,
+        stop_event: threading.Event | None = None,
+        on_proc: Callable[[subprocess.Popen], None] | None = None,
     ) -> VerifyResult:
         """Execute verification locally or on the compute pool and record the result."""
         fingerprint = (
@@ -2459,12 +2577,14 @@ class ResourceManager:
                 fallback_tree_before = _clean_git_tree_sha(work_dir) if cache_capable else ""
                 result = self._execute_local_verification(
                     result, command, work_dir, timeout_secs, log_dir,
+                    stop_event=stop_event, on_proc=on_proc,
                 )
                 fallback_tree_after = _clean_git_tree_sha(work_dir) if (cache_capable and fallback_tree_before) else ""
                 store_tree_sha = fallback_tree_before if (fallback_tree_before and fallback_tree_before == fallback_tree_after) else ""
         else:
             result = self._execute_local_verification(
                 result, command, work_dir, timeout_secs, log_dir,
+                stop_event=stop_event, on_proc=on_proc,
             )
         store_env_key = (
             _verify_cache_store_env_key(

@@ -63,6 +63,9 @@ SHELL_ORPHAN_ZSH_WARN_THRESHOLD = 15
 SHELL_TOTAL_ZSH_WARN_THRESHOLD = 60
 SHELL_GITSTATUSD_WARN_THRESHOLD = 12
 HC_FINISHED_TERMINALS_WARN_THRESHOLD = 25
+_ORPHAN_RUN_STATUSES = frozenset({
+    "completed", "cancelled", "failed", "done", "error", "aborted",
+})
 
 INCIDENT_CATEGORIES: tuple[str, ...] = (
     "cli_flag_drift",
@@ -1959,6 +1962,87 @@ def _probe_hc(
         )
 
 
+def _orphan_live_hf(terminals: list[Any]) -> tuple[int, list[str]]:
+    """Count live ``hf-*`` terminals owned by a dead coordinator or a finished run.
+
+    ``reconcile_dead_runs(..., apply=False)`` is read-only. A missing ledger or
+    any lookup error yields no warning rather than a failed doctor check.
+    """
+    if not terminals:
+        return 0, []
+    try:
+        from .contracts import default_ledger_path
+        from .ledger import Ledger
+        from .prune import _HFLOW_RUN_ID_RE, _lookup_keys, _terminal_command_text, _terminal_idents
+        from . import worktree_gc
+
+        db_path = default_ledger_path()
+        if db_path.is_symlink() or not db_path.is_file():
+            return 0, []
+        runs_root = db_path.parent / "runs"
+        ledger = Ledger(db_path, runs_root, read_only=True)
+        dead = {
+            str(run_id)
+            for run_id in (
+                worktree_gc.reconcile_dead_runs(
+                    ledger, [runs_root], apply=False,
+                ).get("reconciled_runs") or []
+            )
+            if str(run_id)
+        }
+        runs = ledger.list_runs(limit=2**63 - 1)
+    except Exception:
+        return 0, []
+
+    finished: set[str] = set()
+    tid_owner: dict[str, str] = {}
+    for run in runs or []:
+        if not isinstance(run, dict):
+            continue
+        run_id = str(run.get("run_id") or "").strip()
+        if not run_id:
+            continue
+        if str(run.get("status") or "").strip().lower() in _ORPHAN_RUN_STATUSES:
+            finished.add(run_id)
+        try:
+            attempts = ledger.list_attempts(run_id)
+        except Exception:
+            continue
+        for attempt in attempts or []:
+            if not isinstance(attempt, dict):
+                continue
+            tid = str(attempt.get("terminal_id") or "").strip()
+            if tid and tid not in tid_owner:
+                tid_owner[tid] = run_id
+
+    owned: list[str] = []
+    count = 0
+    for term in terminals:
+        if not isinstance(term, dict):
+            continue
+        owners = [
+            match.group(1).strip()
+            for match in _HFLOW_RUN_ID_RE.finditer(_terminal_command_text(term))
+            if match.group(1).strip()
+        ]
+        owner = next((run_id for run_id in owners if run_id in dead or run_id in finished), "")
+        if not owner:
+            for ident in _terminal_idents(term):
+                for key in _lookup_keys(ident):
+                    candidate = tid_owner.get(key, "")
+                    if candidate and (candidate in dead or candidate in finished):
+                        owner = candidate
+                        break
+                if owner:
+                    break
+        if not owner:
+            continue
+        count += 1
+        if owner not in owned:
+            owned.append(owner)
+    return count, owned
+
+
 def _probe_shell_hygiene(
     hc_path: str | None,
     *,
@@ -2046,6 +2130,20 @@ def _probe_shell_hygiene(
             finished_hf=sum(str(row.get("name") or "").strip().startswith("hf-") for row in finished),
         )
 
+    orphan_live = 0
+    orphan_runs: list[str] = []
+    if isinstance(terminals, list):
+        live_hf = [
+            row for row in terminals
+            if isinstance(row, dict)
+            and str(row.get("state") or "").strip().lower() == "live"
+            and str(row.get("name") or "").strip().startswith("hf-")
+        ]
+        if live_hf:
+            orphan_live, orphan_runs = _orphan_live_hf(live_hf)
+            if orphan_live:
+                counts["orphan_live_hf"] = orphan_live
+
     warnings = [
         f"{label} ({counts[key]})"
         for key, label, threshold in (
@@ -2066,6 +2164,13 @@ def _probe_shell_hygiene(
         remedies.append(
             "Preview cleanup with `hflow prune`, then run `hflow prune --apply` for finished hf-* terminals. "
             "Use `hflow prune --all-finished-terminals --apply` to include other finished terminals."
+        )
+    if orphan_live:
+        warnings.append(f"orphaned live hf-* terminals ({orphan_live})")
+        named = ", ".join(orphan_runs) if orphan_runs else "<id>"
+        remedies.append(
+            "hflow prune --apply / hflow stop --run <id> --apply"
+            f" ({orphan_live} orphaned live hf-* terminal(s): {named})"
         )
 
     if warnings:

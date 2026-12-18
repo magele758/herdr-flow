@@ -40,6 +40,7 @@ MODULES = (
     "ui_verify",
     "delivery",
     "prune",
+    "worktree_gc",
     "agy_discovery",
     "agy_switch",
     "graph",

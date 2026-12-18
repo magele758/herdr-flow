@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import argparse
 import concurrent.futures
+from collections.abc import Callable
 from contextlib import contextmanager
 import fnmatch
 from functools import lru_cache
@@ -14,6 +15,7 @@ import os
 from pathlib import Path
 import re
 import shutil
+import signal
 import subprocess
 import sys
 import tempfile
@@ -700,16 +702,23 @@ def die(msg: str, code: int = 1) -> None:
     sys.exit(code)
 
 
-def run_cmd(args, cwd=None, input_data=None, binary=False):
+def run_cmd(args, cwd=None, input_data=None, binary=False, timeout=None):
     try:
         io_kwargs = {"input": input_data} if input_data is not None else {"stdin": subprocess.DEVNULL}
+        run_kwargs = {"timeout": timeout} if timeout is not None else {}
         return subprocess.run(
             args,
             cwd=str(cwd) if cwd else None,
             capture_output=True,
             text=not binary,
             **io_kwargs,
+            **run_kwargs,
         )
+    except subprocess.TimeoutExpired:
+        # Timed calls must return instead of hanging the caller. 124 matches GNU timeout.
+        empty = b"" if binary else ""
+        timed = b"timeout" if binary else "timeout"
+        return subprocess.CompletedProcess(args, 124, empty, timed)
     except PermissionError as exc:
         die(
             f"权限受限，无法执行 {args[0]}（{exc}）。"
@@ -1544,15 +1553,48 @@ def detect_trust_prompt(screen_text: str) -> str | None:
     return "enter"
 
 
+def _abort_sleep(seconds: float, stop_event: threading.Event | None) -> bool:
+    """Block up to ``seconds``. Return True when ``stop_event`` is set."""
+    delay = max(0.0, float(seconds))
+    if stop_event is not None:
+        if stop_event.is_set():
+            return True
+        return bool(stop_event.wait(delay))
+    if delay:
+        time.sleep(delay)
+    return False
+
+
+def _terminate_process_group(proc: subprocess.Popen, sig: int) -> None:
+    """Signal the child's process group. ``start_new_session`` makes pid the pgid."""
+    if proc.poll() is not None:
+        return
+    try:
+        os.killpg(proc.pid, sig)
+    except (ProcessLookupError, PermissionError, OSError):
+        try:
+            proc.send_signal(sig)
+        except (ProcessLookupError, PermissionError, OSError):
+            return
+    try:
+        proc.wait(timeout=0.2)
+    except subprocess.TimeoutExpired:
+        if sig != signal.SIGKILL:
+            _terminate_process_group(proc, signal.SIGKILL)
+
+
 def maybe_auto_confirm_trust(
-    tid: str, worker_name: str, auto_trust: bool = True
+    tid: str,
+    worker_name: str,
+    auto_trust: bool = True,
+    stop_event: threading.Event | None = None,
 ) -> bool:
     """Auto-confirm directory trust / folder permission dialogs via hc keys."""
-    if not auto_trust:
+    if not auto_trust or (stop_event is not None and stop_event.is_set()):
         return False
     screen = hc_read(tid, lines=45)
     action = detect_trust_prompt(screen)
-    if not action:
+    if not action or (stop_event is not None and stop_event.is_set()):
         return False
     keys = (
         ["down", "enter"]
@@ -1560,12 +1602,12 @@ def maybe_auto_confirm_trust(
         else (["y", "enter"] if action == "y_enter" else ["enter"])
     )
     res = run_cmd([hc_bin(), "keys", tid, *keys])
-    if res.returncode == 0:
+    if res is not None and getattr(res, "returncode", 1) == 0:
         print(
             f"[hflow] 已自动授权 worker '{worker_name}' ({tid}) 的目录信任/权限确认弹窗（keys={' '.join(keys)}）。",
             file=sys.stderr,
         )
-        time.sleep(1.0)
+        _abort_sleep(1.0, stop_event)
         return True
     return False
 
@@ -1577,11 +1619,14 @@ def settle_startup_trust_and_prompt(
     first_msg_sent: bool | None,
     auto_trust: bool = True,
     argv_prompt_passed: bool = True,
+    stop_event: threading.Event | None = None,
 ) -> None:
     """Handle startup folder-trust dialogs and ensure initial prompt is delivered without duplicates."""
     confirmed_any = False
     deadline = time.time() + 10.0
     while time.time() < deadline:
+        if stop_event is not None and stop_event.is_set():
+            return
         info = hc_get(tid) or {}
         if info.get("state") == "finished":
             return
@@ -1589,22 +1634,28 @@ def settle_startup_trust_and_prompt(
         st = status_obj.get("state")
         if st == "working":
             return
-        if auto_trust and maybe_auto_confirm_trust(tid, worker_name, auto_trust=True):
+        if auto_trust and maybe_auto_confirm_trust(tid, worker_name, auto_trust=True, stop_event=stop_event):
             confirmed_any = True
-            # Give argv-launched CLIs time to pick up their initial prompt after trust confirmation
-            time.sleep(2.2)
+            # Give argv-launched CLIs time to pick up their initial prompt after trust confirmation.
+            if _abort_sleep(2.2, stop_event):
+                return
             continue
         if st == "idle" and (info.get("turn") or 0) > 0:
             return
         if st == "idle" and not confirmed_any and first_msg_sent is not False:
-            time.sleep(0.8)
-            if auto_trust and maybe_auto_confirm_trust(tid, worker_name, auto_trust=True):
+            if _abort_sleep(0.8, stop_event):
+                return
+            if auto_trust and maybe_auto_confirm_trust(tid, worker_name, auto_trust=True, stop_event=stop_event):
                 confirmed_any = True
-                time.sleep(2.2)
+                if _abort_sleep(2.2, stop_event):
+                    return
                 continue
             return
-        time.sleep(0.6)
+        if _abort_sleep(0.6, stop_event):
+            return
 
+    if stop_event is not None and stop_event.is_set():
+        return
     # Only resend via hc send if template launch explicitly failed (first_msg_sent is False)
     # OR trust dialog interrupted startup AND worker is still idle at turn 0 after grace wait
     if first_msg_sent is False or (confirmed_any and not argv_prompt_passed):
@@ -2636,6 +2687,9 @@ def launch_hc_worker(
     extra_env: dict[str, str] | None = None,
     inject_multi_agent: bool = True,
     profile: str = "balanced",
+    *,
+    stop_event: threading.Event | None = None,
+    on_terminal_created: Callable[[str], None] | None = None,
 ) -> dict:
     name = job_info["name"]
     runner = job_info["runner"]
@@ -2702,6 +2756,8 @@ def launch_hc_worker(
         "--json", "--", *env_prefix, *runner_cmd,
     ]
 
+    if stop_event is not None and stop_event.is_set():
+        raise RuntimeError(f"aborted before launching worker '{name}'")
     res = run_cmd(cmd)
     if res.returncode != 0:
         raise RuntimeError(
@@ -2709,6 +2765,10 @@ def launch_hc_worker(
         )
     data = json.loads(res.stdout)
     tid = data["address"]
+    if on_terminal_created is not None:
+        on_terminal_created(str(tid))
+    if stop_event is not None and stop_event.is_set():
+        return {"tid": tid, "hc_name": hc_name, "pre_turn": 0}
     # Capture initial pre_turn BEFORE settle wait so fast workers finishing turn 1 are not missed
     init_info = hc_get(tid) or {}
     initial_pre_turn = init_info.get("turn", 0) or 0
@@ -2722,6 +2782,7 @@ def launch_hc_worker(
             first_msg_sent=fm.get("sent") if isinstance(fm, dict) else None,
             auto_trust=auto_trust,
             argv_prompt_passed=(runner != "mock"),
+            stop_event=stop_event,
         )
 
     result_meta = {
@@ -2771,43 +2832,102 @@ def close_terminal_by_id(
     return True
 
 
+# Herdr's real absence text. Generic "not found" (config path, service) must not match.
 _HC_TERMINAL_ABSENT_RE = re.compile(
-    r"not\s+found|no\s+such|unknown\s+terminal|does\s+not\s+exist",
+    r"unknown\s+terminal|terminal\s+not\s+found|no\s+terminal\s+(?:[\"'][^\"']+[\"']|\S+)",
     re.IGNORECASE,
 )
+_HC_GET_TIMEOUT_SEC = 2.0
+
+
+def _hc_text(value: object) -> str:
+    if isinstance(value, bytes):
+        return value.decode("utf-8", "replace")
+    return value if isinstance(value, str) else ""
+
+
+def _parse_hc_json_blob(text: str) -> dict | None:
+    raw = text.strip()
+    if not raw:
+        return None
+    candidates = [raw]
+    start = raw.find("{")
+    end = raw.rfind("}")
+    if start >= 0 and end > start:
+        candidates.append(raw[start:end + 1])
+    for blob in candidates:
+        try:
+            data = json.loads(blob)
+        except json.JSONDecodeError:
+            continue
+        if isinstance(data, dict):
+            return data
+    return None
+
+
+def _hc_error_kind(data: dict | None) -> str:
+    if not isinstance(data, dict):
+        return ""
+    err = data.get("error")
+    if isinstance(err, dict):
+        return str(err.get("kind") or "")
+    return str(data.get("kind") or "")
+
+
+def _hc_terminal_probe(tid: str) -> tuple[bool, bool]:
+    """Return ``(confirmed_gone, is_absent)`` from one bounded ``hc get``."""
+    res = run_cmd([hc_bin(), "get", tid, "--json"], timeout=_HC_GET_TIMEOUT_SEC)
+    if res is None:
+        return False, False
+    stdout = _hc_text(getattr(res, "stdout", "") or "")
+    stderr = _hc_text(getattr(res, "stderr", "") or "")
+    data = _parse_hc_json_blob(stdout) or _parse_hc_json_blob(stderr)
+    combined = f"{stderr}\n{stdout}"
+    absent = _hc_error_kind(data) == "not_found" or bool(_HC_TERMINAL_ABSENT_RE.search(combined))
+    if absent:
+        return True, True
+    if isinstance(data, dict) and data.get("state") == "finished":
+        return True, False
+    return False, False
+
+
+def _hc_terminal_is_absent(tid: str) -> bool:
+    """True only when Herdr reports the terminal id itself is missing."""
+    return _hc_terminal_probe(tid)[1]
 
 
 def _hc_terminal_confirmed_gone(tid: str) -> bool:
     """Confirm a Herdr terminal is genuinely finished or absent (never trusting unparseable/errored hc get)."""
-    res = run_cmd([hc_bin(), "get", tid, "--json"])
-    if res.returncode == 0:
-        if not (res.stdout or "").strip():
-            return False
-        try:
-            data = json.loads(res.stdout)
-        except json.JSONDecodeError:
-            return False
-        return isinstance(data, dict) and data.get("state") == "finished"
-    combined = f"{res.stderr or ''}\n{res.stdout or ''}"
-    return bool(_HC_TERMINAL_ABSENT_RE.search(combined))
+    return _hc_terminal_probe(tid)[0]
+
+
+def _run_hc_argv(argv: list[str], timeout: float | None):
+    """Call ``run_cmd`` positionally unless the caller asked for a bounded timeout."""
+    if timeout is None:
+        return run_cmd(argv)
+    return run_cmd(argv, timeout=timeout)
 
 
 def close_worker_window_and_terminal(
-    state: dict, w: dict, ls_data: dict | None = None
+    state: dict, w: dict, ls_data: dict | None = None, *, timeout: float | None = None,
 ) -> bool:
     """Close a single worker's Herdr pane/tab (never touching caller's) and kill/rm its hc terminal.
 
-    Returns False if ``hc kill`` / ``hc rm`` failed and the terminal cannot be confirmed gone/finished.
+    Returns False if the target is the caller terminal, or if ``hc kill`` / ``hc rm`` failed and the
+    terminal cannot be confirmed gone/finished.
     """
     caller_tab = state.get("caller_tab")
     caller_pane = state.get("caller_pane")
     caller_tid = state.get("caller_terminal") or os.environ.get("HC_TERMINAL_ID", "").strip() or None
     tid = w.get("tid")
+    # Caller protection runs before any Herdr.app lookup or pane/tab close.
+    if tid and caller_tid and tid == caller_tid:
+        return False
 
     if state.get("view") == "hidden" and not w.get("pane_id") and not w.get("tab_id"):
         if tid and (not caller_tid or tid != caller_tid):
-            kill_res = run_cmd([hc_bin(), "kill", tid])
-            rm_res = run_cmd([hc_bin(), "rm", tid])
+            kill_res = _run_hc_argv([hc_bin(), "kill", tid], timeout)
+            rm_res = _run_hc_argv([hc_bin(), "rm", tid], timeout)
             if (kill_res is not None and getattr(kill_res, "returncode", 0) != 0) or (
                 rm_res is not None and getattr(rm_res, "returncode", 0) != 0
             ):
@@ -2850,8 +2970,8 @@ def close_worker_window_and_terminal(
                 herdr_app_do("pane.close", {"pane": pane_id})
 
     if tid and (not caller_tid or tid != caller_tid):
-        kill_res = run_cmd([hc_bin(), "kill", tid])
-        rm_res = run_cmd([hc_bin(), "rm", tid])
+        kill_res = _run_hc_argv([hc_bin(), "kill", tid], timeout)
+        rm_res = _run_hc_argv([hc_bin(), "rm", tid], timeout)
         if (kill_res is not None and getattr(kill_res, "returncode", 0) != 0) or (
             rm_res is not None and getattr(rm_res, "returncode", 0) != 0
         ):
@@ -3220,6 +3340,38 @@ def _observe_screen_tail(w: dict, text: str) -> None:
         return
 
 
+def _hc_wait_slice(tid: str, slice_sec: int, stop_event: threading.Event | None) -> None:
+    """Wait on one hc terminal. A stop event caps the slice at 1s and kills the process group."""
+    if stop_event is None:
+        run_cmd([hc_bin(), "wait", tid, "--timeout", str(slice_sec), "--json"])
+        return
+    if stop_event.is_set():
+        return
+    capped = 1
+    proc = subprocess.Popen(
+        [hc_bin(), "wait", tid, "--timeout", str(capped), "--json"],
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+        start_new_session=True,
+    )
+    try:
+        deadline = time.monotonic() + capped + 0.5
+        while proc.poll() is None:
+            if stop_event.is_set():
+                _terminate_process_group(proc, signal.SIGTERM)
+                return
+            if time.monotonic() >= deadline:
+                _terminate_process_group(proc, signal.SIGKILL)
+                return
+            if stop_event.wait(0.1):
+                _terminate_process_group(proc, signal.SIGTERM)
+                return
+    finally:
+        if proc.poll() is None:
+            _terminate_process_group(proc, signal.SIGKILL)
+
+
 def wait_single_worker(
     w: dict,
     batch_dir: Path,
@@ -3276,7 +3428,7 @@ def wait_single_worker(
         if outcome == "BLOCKED":
             record_progress("BLOCKED", "awaiting_confirm")
             if auto_trust and trust_attempts < 5:
-                if maybe_auto_confirm_trust(tid, wname, auto_trust=True):
+                if maybe_auto_confirm_trust(tid, wname, auto_trust=True, stop_event=stop_event):
                     trust_attempts += 1
                     blocked_since = None
                     continue
@@ -3379,7 +3531,7 @@ def wait_single_worker(
                 and cur_turn == pre_turn
                 and status_state != "working"
             ):
-                if maybe_auto_confirm_trust(tid, wname, auto_trust=True):
+                if maybe_auto_confirm_trust(tid, wname, auto_trust=True, stop_event=stop_event):
                     trust_attempts += 1
                     last_change_ts = time.time()
                     continue
@@ -3634,7 +3786,7 @@ def wait_single_worker(
             if status_state is not None and status_state not in ("idle", "done"):
                 slice_cap = 2 if (stop_event is not None or cur_turn == pre_turn) else 3
                 slice_sec = max(1, min(slice_cap, int(remaining)))
-                run_cmd([hc_bin(), "wait", tid, "--timeout", str(slice_sec), "--json"])
+                _hc_wait_slice(tid, slice_sec, stop_event)
             else:
                 base_sleep = 1.5 if cur_turn == pre_turn else 2.0
                 wait_dur = min(base_sleep, screen_poll_interval, remaining)

@@ -7,6 +7,7 @@ import inspect
 import json
 import os
 from pathlib import Path
+import shutil
 import sqlite3
 import subprocess
 import tempfile
@@ -275,7 +276,6 @@ class PruneEngineTests(unittest.TestCase):
             "hflow-ui-probe-old",
             "hflow-ui-pub-old",
             "hflow-ui-old",
-            "hflow-orphan-work",
         })
         skipped = {Path(item["path"]).name: item["reason"] for item in preview["skipped"]}
         self.assertEqual(skipped["hflow-ui-fresh"], "fresh")
@@ -283,6 +283,7 @@ class PruneEngineTests(unittest.TestCase):
         self.assertEqual(skipped["hflow-link"], "symlink")
         self.assertEqual(skipped["hflow-live-work"], "active_worktree")
         self.assertEqual(skipped["hflow-ui-probe-active"], "active")
+        self.assertEqual(skipped["hflow-orphan-work"], "git_worktree")
         self.assertTrue(probe.is_dir())
         self.assertTrue(secret.is_file())
 
@@ -297,7 +298,8 @@ class PruneEngineTests(unittest.TestCase):
         self.assertFalse(probe.exists())
         self.assertFalse(pub.exists())
         self.assertFalse(ui_old.exists())
-        self.assertFalse(orphan.exists())
+        self.assertTrue(orphan.is_dir())
+        self.assertTrue((orphan / "main.txt").is_file())
         self.assertTrue(ui_fresh.is_dir())
         self.assertTrue(probe_fresh.is_dir())
         self.assertTrue(unrelated.is_dir())
@@ -717,7 +719,16 @@ class PruneEngineTests(unittest.TestCase):
         self.assertIn("run-wait", report.skipped_active_runs)
         self.assertTrue((shard / "main.txt").is_file())
         self.assertTrue((integration / "main.txt").is_file())
-        self.assertFalse(orphan.exists())
+        self.assertTrue(orphan.is_dir())
+        self.assertTrue((orphan / "main.txt").is_file())
+        direct = cleanup_orphaned_tmp(
+            tmp_dirs=[scan],
+            max_age_hours=1,
+            dry_run=True,
+            active_paths={str(shard), str(integration)},
+        )
+        reasons = {Path(item["path"]).name: item["reason"] for item in direct["skipped"]}
+        self.assertEqual(reasons.get("hflow-orphan-work"), "git_worktree")
 
     def test_ledger_override_is_read_without_writing_and_protects_its_runs(self) -> None:
         home = self.root / "home"
@@ -2177,6 +2188,339 @@ class PruneEngineTests(unittest.TestCase):
         self.assertEqual(removed_rem, ["t-f-first"])
         self.assertTrue(any("skip active finished terminal: t-f-second" in err for err in res_rem.errors))
         self.assertFalse(res_rem.ok)
+
+
+def _unused_pid() -> int:
+    for pid in (999_999, 2_000_000_001, 2_147_483_646):
+        try:
+            os.kill(pid, 0)
+        except ProcessLookupError:
+            return pid
+        except PermissionError:
+            continue
+    raise AssertionError("no unused pid for a dead coordinator")
+
+
+class _IsolatedPruneCase(unittest.TestCase):
+    def setUp(self) -> None:
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        self.root = Path(directory.name)
+        self._hc_live_patch = patch("hflow.prune._default_list_live_terminals", return_value=[])
+        self._hc_list_patch = patch("hflow.prune._default_list_all_terminals", return_value=[])
+        self._hc_rm_patch = patch("hflow.prune._default_rm_terminal", return_value=False)
+        self._home_patch = patch(
+            "hflow.prune.hflow_home", return_value=self.root / "isolated-hflow-home",
+        )
+        for item in (self._hc_live_patch, self._hc_list_patch, self._hc_rm_patch, self._home_patch):
+            item.start()
+            self.addCleanup(item.stop)
+
+
+class PruneGitAndReconcileTests(_IsolatedPruneCase):
+    def test_running_without_pid_past_grace_is_dead_and_fresh_stays_active(self) -> None:
+        from hflow.prune import _active_runs, _dead_coordinator_run
+
+        runs = self.root / "runs"
+        ledger = Ledger(self.root / "ledger.db", runs)
+        spec = ExecutionSpec("task", "project", "/repo", "title", "desc", request_id="req-grace")
+        ledger.create_run(spec, run_id="run-fresh", base_sha="abc", resolved_mode="solo")
+        ledger.update_run_status("run-fresh", "running")
+        fresh_at = str(ledger.get_run("run-fresh")["updated_at"])
+        self.assertFalse(_dead_coordinator_run([runs], "run-fresh", updated_at=fresh_at))
+        active, _work, errors, blocked = _active_runs(ledger, runs_dirs=[runs])
+        self.assertEqual(errors, [])
+        self.assertFalse(blocked)
+        self.assertIn("run-fresh", active)
+
+        stale_at = _iso_ago(3600)
+        connection = sqlite3.connect(ledger.db_path)
+        try:
+            connection.execute(
+                "UPDATE runs SET updated_at = ? WHERE run_id = ?",
+                (stale_at, "run-fresh"),
+            )
+            connection.commit()
+        finally:
+            connection.close()
+        self.assertTrue(_dead_coordinator_run([runs], "run-fresh", updated_at=stale_at))
+        active, _work, errors, blocked = _active_runs(ledger, runs_dirs=[runs])
+        self.assertEqual(errors, [])
+        self.assertFalse(blocked)
+        self.assertNotIn("run-fresh", active)
+
+    def test_short_circuit_matches_run_id_when_terminal_id_was_never_stored(self) -> None:
+        runs = self.root / "runs"
+        ledger = Ledger(self.root / "ledger.db", runs)
+        spec = ExecutionSpec("task", "project", "/repo", "title", "desc", request_id="req-sigkill")
+        ledger.create_run(spec, run_id="run-sigkill", base_sha="abc", resolved_mode="decompose")
+        ledger.update_run_status("run-sigkill", "running")
+        ledger.register_attempt(
+            "run-sigkill", "task", "att-sigkill", runner="codex",
+            host="local", work_dir="/repo", terminal_id="", status="running",
+        )
+        _write(
+            runs / "run-sigkill" / "coordinator.pid",
+            json.dumps({"pid": _unused_pid(), "run_id": "run-sigkill"}).encode("utf-8"),
+        )
+        terminals = [{
+            "address": "t-env-only",
+            "name": "hf-sigkill",
+            "state": "live",
+            "command": "HFLOW_WORKER=1 HFLOW_RUN_ID=run-sigkill codex",
+        }]
+        with patch("hflow.prune._default_list_live_terminals", return_value=terminals):
+            found, errors = _scan_orphan_terminals(ledger, set())
+            self.assertEqual(errors, [])
+            self.assertEqual([item.path for item in found], ["t-env-only"])
+            self.assertEqual(found[0].run_id, "run-sigkill")
+            planned = plan_prune(PrunePolicy(
+                runs_dir=runs,
+                tmp_dirs=[self.root / "empty-tmp"],
+                include_tmp=False,
+                include_media=False,
+                include_scratch=False,
+            ))
+        self.assertEqual(
+            [item.path for item in planned.items if item.kind == "orphan_terminal"],
+            ["t-env-only"],
+        )
+        self.assertNotIn("run-sigkill", planned.skipped_active_runs)
+
+    def test_apply_cancels_dead_coordinator_run(self) -> None:
+        runs = self.root / "runs"
+        ledger = Ledger(self.root / "ledger.db", runs)
+        spec = ExecutionSpec("task", "project", "/repo", "title", "desc")
+        ledger.create_run(spec, run_id="run-dead", base_sha="abc", resolved_mode="solo")
+        ledger.update_run_status("run-dead", "running")
+        ledger.create_run(spec, run_id="run-live", base_sha="abc", resolved_mode="solo")
+        ledger.update_run_status("run-live", "running")
+        pid_path = runs / "run-dead" / "coordinator.pid"
+        _write(pid_path, json.dumps({"pid": _unused_pid(), "run_id": "run-dead"}).encode("utf-8"))
+        _write(
+            runs / "run-live" / "coordinator.pid",
+            json.dumps({"pid": os.getpid(), "run_id": "run-live"}).encode("utf-8"),
+        )
+        closed: list[str] = []
+        report = run_prune(PrunePolicy(
+            runs_dir=runs,
+            tmp_dirs=[self.root / "empty-tmp"],
+            include_tmp=False,
+            include_media=False,
+            include_scratch=False,
+            include_terminals=False,
+        ), apply=True, close_terminal_fn=lambda tid: closed.append(tid) or True)
+        self.assertTrue(report.ok, report.errors)
+        self.assertEqual(ledger.get_run("run-dead")["status"], "cancelled")
+        self.assertEqual(ledger.get_run("run-live")["status"], "running")
+        self.assertEqual(report.reconciled_runs, ["run-dead"])
+        self.assertIn("reconciled dead runs: run-dead", format_prune_report(report))
+        self.assertFalse(pid_path.exists())
+        self.assertEqual(closed, [])
+
+    def test_doctor_warns_for_live_hf_owned_by_dead_or_finished_runs(self) -> None:
+        from hflow import selftest
+
+        home = self.root / "doctor-home"
+        runs = home / "runs"
+        db = home / "ledger.db"
+        ledger = Ledger(db, runs)
+        spec = ExecutionSpec("task", "project", "/repo", "title", "desc")
+        ledger.create_run(spec, run_id="run-dead", base_sha="abc", resolved_mode="solo")
+        ledger.update_run_status("run-dead", "running")
+        _write(
+            runs / "run-dead" / "coordinator.pid",
+            json.dumps({"pid": _unused_pid(), "run_id": "run-dead"}).encode("utf-8"),
+        )
+        ledger.create_run(spec, run_id="run-done", base_sha="abc", resolved_mode="solo")
+        ledger.update_run_status("run-done", "cancelled")
+        before = ledger.get_run("run-dead")["status"]
+        terminals = [
+            {"name": "hf-dead", "state": "live", "address": "t-dead", "command": "HFLOW_RUN_ID=run-dead codex"},
+            {"name": "hf-done", "state": "live", "address": "t-done", "command": "HFLOW_RUN_ID=run-done codex"},
+            {"name": "hf-live", "state": "live", "address": "t-live", "command": "HFLOW_RUN_ID=run-still-alive codex"},
+            {"name": "zsh", "state": "live", "command": "zsh"},
+        ]
+        with patch.dict(os.environ, {"HFLOW_LEDGER_DB": str(db), "HFLOW_HOME": str(home)}):
+            check = selftest._probe_shell_hygiene(
+                None,
+                run_cmd=lambda *_args, **_kwargs: None,
+                is_posix=False,
+                inventory_fn=lambda: terminals,
+            )
+        self.assertEqual(check.status, "WARN")
+        self.assertNotEqual(check.status, "FAIL")
+        self.assertIn("orphaned live hf-* terminals (2)", check.summary)
+        self.assertIn("orphan_live_hf=2", check.detail)
+        self.assertIn("hflow prune --apply", check.remediation)
+        self.assertIn("hflow stop --run <id> --apply", check.remediation)
+        self.assertEqual(ledger.get_run("run-dead")["status"], before)
+        self.assertEqual(ledger.get_run("run-done")["status"], "cancelled")
+
+
+@unittest.skipUnless(shutil.which("git"), "requires Git")
+class PruneRealGitTests(_IsolatedPruneCase):
+    def setUp(self) -> None:
+        super().setUp()
+        # Git records macOS temp checkouts under /private/var. Match that spelling
+        # so worktree registration and prune planning see one path.
+        self.root = self.root.resolve()
+        self.repo = self.root / "repo"
+        self.repo.mkdir()
+        self.git_env = {key: value for key, value in os.environ.items() if not key.startswith("GIT_")}
+        self.git_env.update(GIT_CONFIG_NOSYSTEM="1", GIT_CONFIG_GLOBAL=os.devnull)
+        env = patch.dict(os.environ, self.git_env, clear=True)
+        env.start()
+        self.addCleanup(env.stop)
+        self.git("init", "-q", "-b", "main")
+        self.git("config", "user.name", "HFlow Test")
+        self.git("config", "user.email", "hflow@example.invalid")
+        self.git("config", "commit.gpgsign", "false")
+        (self.repo / ".gitignore").write_text("node_modules\n", encoding="utf-8")
+        self.git("add", ".gitignore")
+        self.git("commit", "-qm", "Base")
+        self.base_sha = self.git("rev-parse", "HEAD")
+        self.runs = self.root / "runs"
+        self.ledger = Ledger(self.root / "ledger.db", self.runs)
+
+    def git(self, *args: str, cwd: Path | None = None) -> str:
+        return subprocess.run(
+            ["git", "-C", str(cwd or self.repo), *args],
+            check=True,
+            capture_output=True,
+            text=True,
+            timeout=20,
+            env=self.git_env,
+        ).stdout.strip()
+
+    def worktree(self, branch: str) -> Path:
+        path = self.root / "checkouts" / branch.replace("/", "-")
+        path.parent.mkdir(parents=True, exist_ok=True)
+        self.git("worktree", "add", "-qb", branch, str(path))
+        return path
+
+    def branches(self) -> set[str]:
+        return set(self.git("for-each-ref", "--format=%(refname:short)", "refs/heads").splitlines())
+
+    def make_run(self, run_id: str, status: str, work: Path, branch: str) -> None:
+        spec = ExecutionSpec(
+            "task", "project", str(self.repo), "title", "desc",
+            request_id=f"req-{run_id}", target_branch="main",
+        )
+        self.ledger.create_run(
+            spec, run_id=run_id, base_sha=self.base_sha, target_ref="main", resolved_mode="decompose",
+        )
+        self.ledger.update_run_status(run_id, status)
+        self.ledger.register_attempt(
+            run_id, "task", f"att-{run_id}", runner="codex", host="local",
+            work_dir=str(work), branch=branch, status="running",
+        )
+
+    def policy(self) -> PrunePolicy:
+        return PrunePolicy(
+            runs_dir=self.runs,
+            tmp_dirs=[self.root / "empty-tmp"],
+            include_media=False,
+            include_scratch=False,
+            include_terminals=False,
+            include_tmp=True,
+        )
+
+    @unittest.skipUnless(os.name == "posix", "requires symlinks")
+    def test_dead_run_clean_worktree_is_removed_and_hydration_target_survives(self) -> None:
+        path = self.worktree("hf-dead")
+        cache = self.root / "dependency-cache"
+        cache.mkdir()
+        (cache / "keep").write_text("dependency", encoding="utf-8")
+        (path / "node_modules").symlink_to(cache, target_is_directory=True)
+        self.make_run("run-dead", "running", path, "hf-dead")
+        _write(
+            self.runs / "run-dead" / "coordinator.pid",
+            json.dumps({"pid": _unused_pid(), "run_id": "run-dead"}).encode("utf-8"),
+        )
+        planned = plan_prune(self.policy())
+        self.assertTrue(planned.dry_run)
+        self.assertTrue(path.is_dir())
+        self.assertTrue(any(
+            item.kind == "git_worktree" and item.run_id == "run-dead" and item.path == str(path)
+            for item in planned.items
+        ))
+        self.assertEqual(self.ledger.get_run("run-dead")["status"], "running")
+
+        applied = run_prune(self.policy(), apply=True)
+        self.assertTrue(applied.ok, applied.errors)
+        self.assertFalse(path.exists())
+        self.assertNotIn("hf-dead", self.branches())
+        self.assertNotIn(str(path), self.git("worktree", "list", "--porcelain"))
+        self.assertEqual((cache / "keep").read_text(encoding="utf-8"), "dependency")
+        self.assertEqual(self.ledger.get_run("run-dead")["status"], "cancelled")
+        self.assertIn("run-dead", applied.reconciled_runs)
+        self.assertFalse((self.runs / "run-dead" / "coordinator.pid").exists())
+
+    def test_unique_commit_and_dirty_tracked_file_and_awaiting_closeout_stay(self) -> None:
+        unique = self.worktree("hf-unique")
+        self.git("commit", "--allow-empty", "-qm", "Unique", cwd=unique)
+        dirty = self.worktree("hf-dirty")
+        (dirty / ".gitignore").write_text("node_modules\nlocal edit\n", encoding="utf-8")
+        waiting = self.worktree("hf-wait")
+        self.make_run("run-unique", "completed", unique, "hf-unique")
+        self.make_run("run-dirty", "completed", dirty, "hf-dirty")
+        self.make_run("run-wait", "awaiting_closeout", waiting, "hf-wait")
+
+        applied = run_prune(self.policy(), apply=True)
+        self.assertTrue(applied.ok, applied.errors)
+        self.assertTrue(unique.is_dir())
+        self.assertTrue(dirty.is_dir())
+        self.assertTrue(waiting.is_dir())
+        self.assertIn("hf-unique", self.branches())
+        self.assertIn("hf-dirty", self.branches())
+        self.assertIn("hf-wait", self.branches())
+        self.assertIn("run-wait", applied.skipped_active_runs)
+        self.assertFalse(any(item.path == str(unique) for item in applied.items))
+        self.assertFalse(any(item.path == str(dirty) for item in applied.items))
+        self.assertFalse(any(item.path == str(waiting) for item in applied.items))
+        self.assertEqual((dirty / ".gitignore").read_text(encoding="utf-8"), "node_modules\nlocal edit\n")
+
+    def test_prune_no_terminals_skips_terminal_kill_and_failed_close_defers_git_gc(self) -> None:
+        wt_no_term = self.worktree("hf-dead-noterm")
+        self.make_run("run-dead-noterm", "running", wt_no_term, "hf-dead-noterm")
+        self.ledger.update_attempt("att-run-dead-noterm", terminal_id="t-noterm")
+        _write(
+            self.runs / "run-dead-noterm" / "coordinator.pid",
+            json.dumps({"pid": 999999, "run_id": "run-dead-noterm"}).encode("utf-8"),
+        )
+        closed: list[str] = []
+        policy_no_term = self.policy()
+        policy_no_term.include_terminals = False
+        applied_no_term = run_prune(
+            policy_no_term,
+            apply=True,
+            list_terminals_fn=lambda: [_term("t-noterm", state="live", command="HFLOW_RUN_ID=run-dead-noterm grok")],
+            close_terminal_fn=lambda tid: closed.append(tid) or True,
+        )
+        self.assertTrue(applied_no_term.ok, applied_no_term.errors)
+        self.assertEqual(closed, [])
+        self.assertEqual(self.ledger.get_run("run-dead-noterm")["status"], "cancelled")
+
+        # When closing an orphan terminal fails, git GC for that run must be deferred.
+        wt_fail = self.worktree("hf-dead-failclose")
+        self.make_run("run-dead-failclose", "running", wt_fail, "hf-dead-failclose")
+        self.ledger.update_attempt("att-run-dead-failclose", terminal_id="t-stuck")
+        _write(
+            self.runs / "run-dead-failclose" / "coordinator.pid",
+            json.dumps({"pid": 999999, "run_id": "run-dead-failclose"}).encode("utf-8"),
+        )
+        policy_with_term = self.policy()
+        policy_with_term.include_terminals = True
+        applied_fail = run_prune(
+            policy_with_term,
+            apply=True,
+            list_terminals_fn=lambda: [_term("t-stuck", state="live", command="HFLOW_RUN_ID=run-dead-failclose grok")],
+            close_terminal_fn=lambda _tid: False,
+        )
+        self.assertFalse(applied_fail.ok)
+        self.assertTrue(wt_fail.is_dir())
+        self.assertIn("hf-dead-failclose", self.branches())
 
 
 if __name__ == "__main__":
