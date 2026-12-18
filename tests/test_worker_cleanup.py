@@ -2,20 +2,25 @@
 
 from __future__ import annotations
 
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
 import io
 import json
 import os
 from pathlib import Path
+import signal
 import subprocess
+import sys
 import tempfile
+from threading import Barrier, Event
+import time
 import unittest
 from unittest.mock import patch
 
-from hflow import cli, v1_driver
+from hflow import cli, prune, v1_driver, worktree_gc
 from hflow.comms import EventComms
 from hflow.contracts import (
-    CloseoutPolicy, CloseoutResult, EventEmitter, ExecutionSpec, QaPolicy, VerifyResult, WorkerIdentity,
+    CloseoutPolicy, CloseoutResult, EventEmitter, ExecutionSpec, QaPolicy, VerifyResult, WorkerIdentity, WriteClaim,
 )
 from hflow.executor import HerdrFleetWorkerExecutor
 from hflow.formations import FormationOrchestrator, WorkerTask
@@ -48,6 +53,7 @@ class TrackingExecutor:
     def __init__(self, root: Path):
         self.root = root
         self.spawns: list[WorkerTask] = []
+        self.live_tids: set[str] = set()
         self.cleaned_handles: list[tuple[str, bool]] = []
         self.cleanup_workers_calls: list[bool] = []
         self.cleanup_calls = 0
@@ -65,7 +71,12 @@ class TrackingExecutor:
 
     def spawn_worker(self, task: WorkerTask):
         self.spawns.append(task)
-        return {"task": task, "name": task.name, "work_dir": task.work_dir, "tid": f"t-{len(self.spawns)}"}
+        tid = f"t-{len(self.spawns)}"
+        self.live_tids.add(tid)
+        return {"task": task, "name": task.name, "work_dir": task.work_dir, "tid": tid}
+
+    def is_aborted(self):
+        return self.abort_requested
 
     def wait_worker(self, handle):
         task = handle["task"]
@@ -105,14 +116,17 @@ class TrackingExecutor:
         return json.loads(Path(path).read_text(encoding="utf-8"))
 
     def cleanup_worker(self, handle, *, prune_empty_worktree=False):
+        self.live_tids.discard(handle["tid"])
         self.cleaned_handles.append((handle["name"], prune_empty_worktree))
         return {"ok": True, "errors": []}
 
     def cleanup_workers(self, *, prune_empty_worktrees=False):
+        self.live_tids.clear()
         self.cleanup_workers_calls.append(prune_empty_worktrees)
         return {"ok": True, "errors": []}
 
     def cleanup(self):
+        self.live_tids.clear()
         self.cleanup_calls += 1
         return {"ok": True, "errors": []}
 
@@ -131,14 +145,16 @@ class WorkerCleanupLifecycleTests(unittest.TestCase):
         self.ledger = Ledger(self.root / "ledger.db", runs_root=self.root / "runs")
         self.executor = TrackingExecutor(self.root)
 
-    def _orchestrator(self, spec: ExecutionSpec) -> FormationOrchestrator:
+    def _orchestrator(
+        self, spec: ExecutionSpec, executor: TrackingExecutor | HerdrFleetWorkerExecutor | None = None,
+    ) -> FormationOrchestrator:
         emitter = EventEmitter(json_mode=True, stream=io.StringIO())
         comms = EventComms(self.ledger, emitter)
         memory = SharedMemory(self.ledger, comms)
         resources = ResourceManager(self.ledger)
         return FormationOrchestrator(
-            spec, self.executor, emitter=emitter,
-            ledger=self.ledger, comms=comms, memory=memory, resources=resources,
+            spec, self.executor if executor is None else executor, emitter=emitter,
+            ledger=self.ledger, comms=comms, memory=memory, resources=resources, no_viz=True,
         )
 
     def test_manual_closeout_closes_worker_terminals_without_deleting_worktrees(self):
@@ -149,10 +165,24 @@ class WorkerCleanupLifecycleTests(unittest.TestCase):
             closeout_policy=CloseoutPolicy(mode="manual"),
             target_branch="main",
         )
-        result = self._orchestrator(spec).execute()
+        status_at_write: dict[str, tuple[bool, str]] = {}
+        update_run_status = self.ledger.update_run_status
+
+        def update_with_coordinator_state(run_id, status, **kwargs):
+            status_at_write[status] = (
+                (self.ledger.run_dir(run_id) / "coordinator.pid").is_file(),
+                worktree_gc.coordinator_liveness([self.ledger.runs_root], run_id),
+            )
+            update_run_status(run_id, status, **kwargs)
+
+        with patch.object(self.ledger, "update_run_status", side_effect=update_with_coordinator_state):
+            result = self._orchestrator(spec).execute()
         self.assertEqual(result["status"], "awaiting_closeout")
         self.assertEqual(self.executor.cleanup_calls, 0)
         self.assertEqual(self.executor.cleanup_workers_calls, [True])
+        self.assertEqual(status_at_write["running"], (True, "live"))
+        self.assertEqual(status_at_write["awaiting_closeout"], (True, "live"))
+        self.assertFalse((self.ledger.run_dir(result["run_id"]) / "coordinator.pid").exists())
 
     def test_race_no_best_and_failed_candidate_clean_up_all_worker_terminals(self):
         def on_wait(task: WorkerTask):
@@ -178,6 +208,79 @@ class WorkerCleanupLifecycleTests(unittest.TestCase):
         self.assertEqual(cleaned_map.get("candidate-3"), True)
         self.assertEqual(cleaned_map.get("candidate-1"), False)
         self.assertEqual(cleaned_map.get("candidate-2"), False)
+
+    def test_one_shot_worker_closes_while_shard_check_is_still_blocked(self):
+        spec = ExecutionSpec(
+            "decompose-early-close", "demo", str(self.repo), "Early close", "desc",
+            formation="decompose", isolation="worktree", runners=["codex"],
+            qa_policy=QaPolicy(skip_audit=True), target_branch="main",
+            subtasks=[{
+                "id": "s1", "title": "S1", "description": "d1", "allowed_paths": ["s1.txt"],
+                "required_checks": ["shard-check"], "runner_hint": "codex",
+            }],
+        )
+        check_started = Barrier(2, timeout=10)
+        release_check = Event()
+
+        def verify_in_dir(command, work_dir, *, subject_sha=""):
+            if command == "shard-check":
+                check_started.wait()
+                if not release_check.wait(timeout=10):
+                    raise RuntimeError("Timed out waiting to release the shard check")
+            return VerifyResult("test", command, subject_sha, "pass", exit_code=0)
+
+        def observe_worker_during_check():
+            check_started.wait()
+            try:
+                [task] = self.executor.spawns
+                self.assertEqual(self.executor.live_tids, set())
+                self.assertEqual(self.executor.cleaned_handles, [("s1", False)])
+                attempt = self.ledger.get_attempt(task.attempt_id)
+                self.assertEqual(attempt["status"], "completed")
+                worktree = Path(task.work_dir)
+                self.assertEqual(_git(worktree, "rev-parse", "HEAD"), attempt["subject_sha"])
+                self.assertEqual(_git(self.repo, "rev-parse", task.branch), attempt["subject_sha"])
+                self.assertEqual(_git(worktree, "show", f"{attempt['subject_sha']}:s1.txt"), "s1")
+            finally:
+                release_check.set()
+
+        self.executor.run_verify = verify_in_dir
+        with ThreadPoolExecutor(max_workers=1) as observer:
+            observation = observer.submit(observe_worker_during_check)
+            result = self._orchestrator(spec).execute()
+            observation.result()
+        self.assertTrue(result["ok"], result)
+
+    def test_interrupted_worker_closes_without_success_events(self):
+        spec = ExecutionSpec("worker-interrupted", "demo", str(self.repo), "Interrupt", "desc", formation="solo")
+
+        for interruption in (KeyboardInterrupt, SystemExit, None):
+            with self.subTest(interruption=interruption):
+                executor = TrackingExecutor(self.root)
+                orch = self._orchestrator(spec, executor)
+                orch.run_id = self.ledger.create_run(spec, base_sha=self.base)["run_id"]
+                attempt = orch._prepare("worker", "codex", mode="solo", base_sha=self.base, work_dir=str(self.repo))
+
+                def interrupt_wait(_task):
+                    if interruption is not None:
+                        raise interruption()
+                    executor.request_abort()
+                    return {"returncode": 0}
+
+                executor.on_wait = interrupt_wait
+                if interruption is None:
+                    orch._run_worker(attempt)
+                else:
+                    with self.assertRaises(interruption):
+                        orch._run_worker(attempt)
+                self.assertEqual(executor.live_tids, set())
+                self.assertEqual(len(executor.cleaned_handles), 1)
+                self.assertIsNone(attempt.handle)
+                self.assertEqual(self.ledger.list_active_claims(orch.run_id), [])
+                events = self.ledger.list_events(
+                    orch.run_id, event_types=["job.finished", "worker_completed", "delivery.ready"],
+                )
+                self.assertFalse([event for event in events if event.payload.get("ok") or event.type == "delivery.ready"])
 
     def test_unhandled_exception_still_runs_cleanup_workers(self):
         def boom(_task: WorkerTask):
@@ -342,6 +445,87 @@ class WorkerCleanupLifecycleTests(unittest.TestCase):
         self.assertEqual(len(runs), 1)
         self.assertEqual(runs[0]["status"], "cancelled")
 
+    @unittest.skipUnless(os.name == "posix", "requires POSIX signals and coordinator locks")
+    def test_duplicate_sigterm_does_not_interrupt_fast_abort(self):
+        spec = ExecutionSpec("sigterm-fast", "demo", str(self.repo), "Fast abort", "desc", formation="solo")
+        executor = HerdrFleetWorkerExecutor(spec, ledger=self.ledger)
+        orch = self._orchestrator(spec, executor)
+        child = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(60)"], start_new_session=True)
+        self.addCleanup(child.wait, timeout=5)
+        self.addCleanup(lambda: child.kill() if child.poll() is None else None)
+        executor._track_proc(child)
+        live_tids = {"t-tracked", "t-ledger", "t-caller", "t-remote"}
+        abort_steps: list[str] = []
+        timings: list[float] = []
+        cancel_run = self.ledger.cancel_run
+
+        def interrupt_after_workers_start(*_args):
+            for tid in sorted(live_tids):
+                self.ledger.register_attempt(
+                    orch.run_id, spec.task_id, f"att-{tid}", runner="codex", terminal_id=tid,
+                    host="remote" if tid == "t-remote" else "local",
+                )
+            self.ledger.acquire_claim(WriteClaim(
+                "claim-sigterm", orch.run_id, spec.task_id, "att-t-ledger", str(self.repo),
+                ["README.md"], lease_expires_at=time.time() + 60,
+            ))
+            executor._workers.append({"tid": "t-tracked"})
+            timings.append(time.monotonic())
+            signal.raise_signal(signal.SIGTERM)
+
+        def close_tracked_terminal(_group, handle, *_args):
+            self.assertTrue(executor.is_aborted())
+            live_tids.remove(handle["tid"])
+            signal.raise_signal(signal.SIGTERM)
+            abort_steps.append("duplicate_ignored")
+            return True
+
+        def close_ledger_terminal(tid, **_kwargs):
+            live_tids.discard(tid)
+            return True
+
+        def cancel_after_workers_stop(run_id, **kwargs):
+            self.assertEqual(live_tids, {"t-caller", "t-remote"})
+            self.assertEqual(self.ledger.get_run(run_id)["status"], "running")
+            self.assertEqual(len(self.ledger.list_active_claims(run_id)), 1)
+            self.assertTrue((self.ledger.run_dir(run_id) / "coordinator.pid").is_file())
+            self.assertEqual(worktree_gc.coordinator_liveness([self.ledger.runs_root], run_id), "live")
+            result = cancel_run(run_id, **kwargs)
+            timings.append(time.monotonic())
+            abort_steps.append("cancelled")
+            return result
+
+        with patch.dict(os.environ, {"HFLOW_DISABLE_WATCHDOG": "1", "HC_TERMINAL_ID": "t-caller"}), \
+                patch.object(orch, "_reconcile_dead_runs_on_startup"), \
+                patch.object(orch, "_runners", return_value=["codex"]), \
+                patch.object(orch, "_run_solo", side_effect=interrupt_after_workers_start), \
+                patch.object(orch, "_schedule_post_run_adapt") as adapt, \
+                patch.object(self.ledger, "cancel_run", side_effect=cancel_after_workers_stop), \
+                patch.object(executor, "cleanup_workers", wraps=executor.cleanup_workers) as cleanup, \
+                patch.object(v1_driver, "herdr_app_ls", return_value={}), \
+                patch.object(v1_driver, "close_worker_window_and_terminal", side_effect=close_tracked_terminal), \
+                patch.object(worktree_gc, "_watchdog_close", side_effect=close_ledger_terminal), \
+                patch.object(prune, "read_terminal_inventory", side_effect=lambda: [
+                    {"id": tid, "state": "live"} for tid in sorted(live_tids)
+                ]):
+            with self.assertRaises(KeyboardInterrupt):
+                orch.execute()
+
+        self.assertTrue(cleanup.call_args.kwargs.get("fast_abort"))
+        adapt.assert_not_called()
+        self.assertEqual(child.wait(timeout=3), -signal.SIGKILL)
+        self.assertEqual(abort_steps, ["duplicate_ignored", "cancelled"])
+        self.assertLess(timings[1] - timings[0], 3.0, "signal grace period expired before ledger cancellation")
+        run = self.ledger.get_run(orch.run_id)
+        self.assertEqual((run["status"], run["summary"]["reason"]), ("cancelled", "interrupted"))
+        self.assertEqual(self.ledger.list_active_claims(orch.run_id), [])
+        self.assertTrue(all(att["status"] == "cancelled" for att in self.ledger.list_attempts(orch.run_id)))
+        run_dir = self.ledger.run_dir(orch.run_id)
+        self.assertFalse((run_dir / "coordinator.pid").exists())
+        lock = worktree_gc.acquire_coordinator_lock(run_dir)
+        self.assertIsNotNone(lock)
+        worktree_gc.release_coordinator_lock(lock, run_dir)
+
     def test_sighup_during_parallel_decompose_unblocks_threadpool_and_cleans_workers_fast(self):
         import signal as _signal
         import threading as _threading
@@ -404,6 +588,103 @@ class WorkerCleanupLifecycleTests(unittest.TestCase):
         self.assertEqual(self.ledger.list_active_claims(run_id), [])
         for att in self.ledger.list_attempts(run_id):
             self.assertNotEqual(att["status"], "running")
+
+    def test_pair_reuses_terminals_across_turns_and_closes_them_before_final_qa(self):
+        spec = ExecutionSpec(
+            "pair-cleanup", "demo", str(self.repo), "Pair cleanup", "desc",
+            formation="pair", verify_command="check", runners=["codex"], max_pair_cycles=2,
+            qa_policy=QaPolicy(skip_audit=True), closeout_policy=CloseoutPolicy(mode="manual"),
+            target_branch="main",
+        )
+        review_subjects: list[str] = []
+        continued_tids: list[str] = []
+        verify_tids: list[set[str]] = []
+
+        def send_fix(handle, round_idx, _defects, _feedback):
+            continued_tids.append(handle["tid"])
+            handle["round"] = round_idx
+            return handle
+
+        def send_message(handle, text):
+            continued_tids.append(handle["tid"])
+            handle["subject_sha"] = text.split()[2]
+            return True
+
+        def wait_for_turn(handle):
+            task = handle["task"]
+            if task.readonly:
+                subject_sha = handle["subject_sha"]
+                review_subjects.append(subject_sha)
+                passed = len(review_subjects) == 2
+                return {
+                    "subject_sha": subject_sha, "passed": passed, "decision": "pass" if passed else "fail",
+                    "defects": [] if passed else ["Adjust the first draft"],
+                }
+            worktree = Path(task.work_dir)
+            (worktree / "driver.txt").write_text(f"Turn {handle.get('round', 1)}\n", encoding="utf-8")
+            _git(worktree, "add", "--", "driver.txt")
+            _git(worktree, "commit", "-qm", "Driver revision")
+            return {"returncode": 0}
+
+        def verify(command, _work_dir, *, subject_sha=""):
+            verify_tids.append(set(self.executor.live_tids))
+            return VerifyResult("test", command, subject_sha, "pass", exit_code=0)
+
+        self.executor.send_message = send_message
+        self.executor.wait_worker = wait_for_turn
+        self.executor.send_fix = send_fix
+        self.executor.run_verify = verify
+        result = self._orchestrator(spec).execute()
+
+        self.assertEqual(result["status"], "awaiting_closeout", result)
+        self.assertEqual(result["pair_turns"], 2)
+        self.assertEqual([task.role for task in self.executor.spawns], ["driver", "navigator"])
+        self.assertEqual(len(set(review_subjects)), 2)
+        self.assertEqual(continued_tids, ["t-2", "t-1", "t-2"])
+        self.assertEqual(verify_tids, [{"t-1", "t-2"}, {"t-1", "t-2"}, set()])
+        self.assertCountEqual(self.executor.cleaned_handles, [("driver", False), ("navigator", False)])
+
+    @unittest.skipUnless(os.name == "posix", "requires POSIX coordinator locks")
+    def test_startup_reconciliation_cancels_only_dead_run_in_this_repo(self):
+        spec = ExecutionSpec("startup-reap", "demo", str(self.repo), "Startup reap", "desc", formation="solo")
+        executor = HerdrFleetWorkerExecutor(spec, ledger=self.ledger)
+        orch = self._orchestrator(spec, executor)
+        self.ledger.create_run(spec, run_id="run-dead", base_sha=self.base)
+        self.ledger.update_run_status("run-dead", "running")
+        (self.ledger.run_dir("run-dead") / "coordinator.lock").touch()
+        self.ledger.register_attempt("run-dead", spec.task_id, "att-dead", runner="codex", terminal_id="t-ledger")
+
+        other_spec = replace(spec, repo_path=str(self.root / "other-repo"))
+        self.ledger.create_run(other_spec, run_id="run-other", base_sha=self.base)
+        self.ledger.update_run_status("run-other", "running")
+        (self.ledger.run_dir("run-other") / "coordinator.lock").touch()
+        inventory = [
+            {"id": "t-untracked", "state": "live", "command": "env HFLOW_RUN_ID=run-dead codex"},
+            {"id": "t-other", "state": "live", "command": "env HFLOW_RUN_ID=run-other codex"},
+            {"id": "t-caller", "state": "live", "command": "env HFLOW_RUN_ID=run-dead codex"},
+        ]
+        finished_reconciling = Event()
+        reconcile = orch._reconcile_dead_runs_on_startup
+
+        def reconcile_for_test():
+            try:
+                reconcile()
+            finally:
+                finished_reconciling.set()
+
+        with patch.dict(os.environ, {"HFLOW_DISABLE_WATCHDOG": "1", "HC_TERMINAL_ID": "t-caller"}), \
+                patch.object(prune, "read_terminal_inventory", return_value=inventory), \
+                patch.object(orch, "_reconcile_dead_runs_on_startup", side_effect=reconcile_for_test), \
+                patch.object(orch, "_runners", return_value=["codex"]), \
+                patch.object(orch, "_run_solo", return_value={"ok": True}), \
+                patch.object(v1_driver, "close_terminal_by_id", return_value=True) as close_terminal:
+            self.assertTrue(orch.execute()["ok"])
+            self.assertTrue(finished_reconciling.wait(timeout=5), "startup reconciliation never finished")
+
+        self.assertCountEqual([call.args[0] for call in close_terminal.call_args_list], ["t-ledger", "t-untracked"])
+        self.assertEqual(self.ledger.get_run("run-dead")["status"], "cancelled")
+        self.assertEqual(self.ledger.get_attempt("att-dead")["status"], "cancelled")
+        self.assertEqual(self.ledger.get_run("run-other")["status"], "running")
 
     def test_shared_decompose_shard_check_symlinks_ignored_node_modules(self):
         (self.repo / ".gitignore").write_text("node_modules/\n", encoding="utf-8")
