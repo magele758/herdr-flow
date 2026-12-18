@@ -17,6 +17,7 @@ from hflow.contracts import (
     is_valid_sre_node_key,
     is_valid_sre_node_target,
     sre_webhook_config,
+    strip_sre_token_env,
     validate_sre_node_key,
     validate_sre_node_target,
     validate_sre_token_env,
@@ -99,71 +100,40 @@ class SreWebhookUrlTests(unittest.TestCase):
                 with self.assertRaisesRegex(ValueError, fragment):
                     validate_sre_webhook_url(raw)
 
-    def test_accepts_benign_query_parameters(self) -> None:
-        cases = (
-            _query_url("source=hflow&env=prod&design=v2&author=ops"),
-            _query_url("channel=compute&signal=open&flag"),
-            _query_url("tag=a;b&empty="),
-            _query_url("source=task-12345678"),
-            _query_url("designAuthor=ops"),
-        )
-        for raw in cases:
-            with self.subTest(raw=raw):
-                self.assertEqual(validate_sre_webhook_url(raw), raw)
-
-    def test_rejects_sensitive_query_parameters_and_values(self) -> None:
-        sensitive_names = (
-            "token",
-            "TOKEN",
-            "api_key",
-            "apikey",
-            "api-key",
-            "x-api-key",
-            "key",
-            "secret",
-            "webhook_secret",
-            "webhook_token",
-            "password",
-            "passwd",
-            "pwd",
-            "auth",
-            "authorization",
-            "access_token",
-            "access-token",
-            "accessToken",
-            "webhookSecret",
-            "sig",
-            "signature",
-            "bearer",
-            "credential",
-            "credentials",
-        )
+    def test_rejects_all_query_strings(self) -> None:
         marker = "zv9q7"
-        queries = [f"{name}={marker}" for name in sensitive_names]
-        queries.extend([
-            "token=",
-            "token",
+        queries = [
+            "source=hflow",
+            "source=hflow&env=prod&design=v2&author=ops",
+            "channel=compute&signal=open&flag",
+            "tag=a;b&empty=",
+            f"jwt={marker}",
+            f"client_assertion={marker}",
+            f"sessionid={marker}",
+            f"token={marker}",
+            f"api_key={marker}",
             f"a=1&token={marker}",
             f"a=1;token={marker}",
-            f"a=1;api-key={marker}",
             f"%74oken={marker}",
-            f"a=1&%74oken={marker}",
-            f"a=1;%74oken={marker}",
             f"x=Bearer%20{marker}99",
             f"x=Bearer+{marker}99",
             "x=" + "sk" + "-" + marker + "12345",
             "x=" + "SK" + "-" + marker + "12345",
             "x=" + "ghp" + "_" + marker + "12345",
-        ])
-        for query in queries:
-            raw = _query_url(query)
-            with self.subTest(query=query):
-                with self.assertRaisesRegex(ValueError, "credentials in query parameters") as ctx:
+        ]
+        cases = [(_query_url(q), q) for q in queries]
+        cases.append((_url(_HTTPS) + "?", ""))
+        for raw, query in cases:
+            with self.subTest(raw=raw):
+                with self.assertRaisesRegex(ValueError, "query parameters") as ctx:
                     validate_sre_webhook_url(raw)
                 msg = str(ctx.exception)
+                self.assertIn("credentials", msg)
                 self.assertNotIn(raw, msg)
                 self.assertNotIn(marker, msg)
                 self.assertNotIn(_HOST, msg)
+                if query:
+                    self.assertNotIn(query, msg)
 
     def test_rejects_fragments(self) -> None:
         marker = "frag987"
@@ -192,6 +162,8 @@ class SreWebhookUrlTests(unittest.TestCase):
             (_HTTPS + "///hook?" + "api_key" + "=" + secret, (secret, "api_key")),
             (_url(_HTTPS, host=host, userinfo="u" + ":" + secret), (secret, host)),
             (_query_url("token" + "=" + secret, host=host), (secret, host)),
+            (_query_url("source=" + secret, host=host), (secret, host, "source")),
+            (_url(_HTTPS, host=host) + "?", (host,)),
             (_query_url("x=" + "sk" + "-" + secret, host=host), (secret, host, "sk" + "-")),
             (_url(_HTTPS, host=host) + "#" + secret, (secret, host)),
             (_url(_HTTPS, host=host, path="/a " + secret), (secret, host)),
@@ -241,7 +213,7 @@ class SreNodeMapValidationTests(unittest.TestCase):
     def test_validate_and_check_node_targets(self) -> None:
         valid = (
             "win-gpu-node-4090",
-            "host:win-gpu-node-4090",
+            "host:host/prod/gpu-4090",
             "host:host/tailscale-linux-nodes/linux-node-ubuntu1",
             " box-2 ",
             "node.b@dc",
@@ -258,10 +230,25 @@ class SreNodeMapValidationTests(unittest.TestCase):
             None,
             123,
             "b" * 193,
+            ".",
             "..",
             "a..b",
             "host:host/../a",
+            "host:./prod/gpu-4090",
+            "host:host/./gpu-4090",
+            "host:host/prod/.",
             "host:",
+            "host:gpu-4090",
+            "host:win-gpu-node-4090",
+            "host:host/gpu-4090",
+            "host:a/b/c/d",
+            "host:host:x/prod/gpu-4090",
+            "host:host/prod:1/gpu-4090",
+            "host:host/prod/gpu:1",
+            "other:host/prod/gpu-4090",
+            "a/b",
+            "a/b/c",
+            "a:b",
             "host:host/scope/",
             "host:/scope/name",
             "host::name",
@@ -412,14 +399,14 @@ class SreWebhookConfigTests(unittest.TestCase):
     def test_node_map_drops_illegal_keys_and_values(self) -> None:
         max_valid_target = "b" * 192
         aegis_full_ref = "host:host/tailscale-linux-nodes/linux-node-ubuntu1"
-        aegis_short_ref = "host:win-gpu-node-4090"
+        aegis_prod_ref = "host:host/prod/gpu-4090"
         raw_map = {
             "gpu-1": "node-a",
             " node.b ": " box-2 ",
             "ok@box": "dest-1",
             "a_b": "c-d",
             "ubuntu-1": aegis_full_ref,
-            "win-gpu": aegis_short_ref,
+            "win-gpu": aegis_prod_ref,
             "max-target": max_valid_target,
             "bad key": "node-c",
             "bad/key": "node-d",
@@ -431,7 +418,15 @@ class SreWebhookConfigTests(unittest.TestCase):
             "a" * 129: "node-h",
             "node-i": "b" * 193,
             "dot-target": "host:host/../escape",
+            "dot-only": ".",
+            "dot-seg": "host:./prod/gpu-4090",
             "empty-host-ref": "host:",
+            "short-host-ref": "host:gpu-4090",
+            "short-win-ref": "host:win-gpu-node-4090",
+            "two-part-host-ref": "host:host/gpu-4090",
+            "four-part-host-ref": "host:a/b/c/d",
+            "plain-slash": "a/b",
+            "plain-colon": "a:b",
             "trailing-host-ref": "host:host/scope/",
             "leading-slash": "/leading",
             "trailing-slash": "trailing/",
@@ -447,7 +442,7 @@ class SreWebhookConfigTests(unittest.TestCase):
             "ok@box": "dest-1",
             "a_b": "c-d",
             "ubuntu-1": aegis_full_ref,
-            "win-gpu": aegis_short_ref,
+            "win-gpu": aegis_prod_ref,
             "max-target": max_valid_target,
         })
         self.assertEqual(sre_webhook_config({"sre_webhook": {"node_map": ["gpu-1"]}})["node_map"], {})
@@ -458,6 +453,9 @@ class SreWebhookConfigTests(unittest.TestCase):
         self.assertFalse(sre_webhook_config({"sre_webhook": {"enabled": True, "url": "   "}})["enabled"])
         for bad_url in (
             "file://" + _HOST + "/hook",
+            _query_url("source=hflow"),
+            _query_url("jwt=v1"),
+            _url(_HTTPS) + "?",
             _query_url("token" + "=v1"),
             _query_url("a=1;" + "api_key" + "=v1"),
             _url(_HTTPS) + "#section",
@@ -510,6 +508,9 @@ class SreWebhookConfigTests(unittest.TestCase):
         self.assertFalse(skipped["enabled"])
 
         for bad_env_url in (
+            _query_url("source=hflow"),
+            _query_url("jwt=v1"),
+            _url(_HTTPS) + "?",
             _query_url("token" + "=v1"),
             _query_url("a=1;" + "secret" + "=v1"),
             _url(_HTTPS) + "#frag",
@@ -545,6 +546,100 @@ class SreWebhookConfigTests(unittest.TestCase):
         self.assertEqual(camel_env["token_file"], "camel.token")
 
 
+class StripSreTokenEnvTests(unittest.TestCase):
+    def setUp(self) -> None:
+        env = patch.dict(os.environ, {}, clear=False)
+        env.start()
+        self.addCleanup(env.stop)
+        for key in (*_SRE_ENV_KEYS, DEFAULT_SRE_TOKEN_ENV):
+            os.environ.pop(key, None)
+        cfg_patch = patch("hflow.contracts.load_user_config", return_value={})
+        cfg_patch.start()
+        self.addCleanup(cfg_patch.stop)
+
+    def test_strips_default_token_env_from_os_environ_without_mutating(self) -> None:
+        os.environ[DEFAULT_SRE_TOKEN_ENV] = "default-tok-val"
+        os.environ["HFLOW_STRIP_TEST_KEEP"] = "keep-val"
+        cleaned = strip_sre_token_env()
+        self.assertNotIn(DEFAULT_SRE_TOKEN_ENV, cleaned)
+        self.assertEqual(cleaned.get("HFLOW_STRIP_TEST_KEEP"), "keep-val")
+        self.assertEqual(os.environ.get(DEFAULT_SRE_TOKEN_ENV), "default-tok-val")
+
+    def test_explicit_env_dict_is_copied_without_mutating_caller(self) -> None:
+        caller = {DEFAULT_SRE_TOKEN_ENV: "default-tok-val", "KEEP_KEY": "ok"}
+        cleaned = strip_sre_token_env(caller)
+        self.assertEqual(cleaned, {"KEEP_KEY": "ok"})
+        self.assertEqual(caller, {DEFAULT_SRE_TOKEN_ENV: "default-tok-val", "KEEP_KEY": "ok"})
+
+    def test_strips_active_config_token_env(self) -> None:
+        with patch(
+            "hflow.contracts.load_user_config",
+            return_value={"sre_webhook": {"token_env": "CUSTOM_SRE_TOKEN"}},
+        ):
+            cleaned = strip_sre_token_env({
+                DEFAULT_SRE_TOKEN_ENV: "def-val",
+                "CUSTOM_SRE_TOKEN": "cfg-val",
+                "KEEP_KEY": "ok",
+            })
+        self.assertEqual(cleaned, {"KEEP_KEY": "ok"})
+
+    def test_strips_raw_env_token_env_even_invalid_or_padded_and_from_passed_env(self) -> None:
+        os.environ[ENV_HFLOW_SRE_TOKEN_ENV] = "  1BAD-RAW-TOKEN  "
+        os.environ["1BAD-RAW-TOKEN"] = "os-raw-val"
+        os.environ[DEFAULT_SRE_TOKEN_ENV] = "os-def-val"
+
+        from_os = strip_sre_token_env()
+        self.assertNotIn("1BAD-RAW-TOKEN", from_os)
+        self.assertNotIn(DEFAULT_SRE_TOKEN_ENV, from_os)
+        self.assertEqual(os.environ.get("1BAD-RAW-TOKEN"), "os-raw-val")
+
+        passed = {
+            ENV_HFLOW_SRE_TOKEN_ENV: "  2PASSED-RAW-TOKEN  ",
+            "1BAD-RAW-TOKEN": "raw-val",
+            "2PASSED-RAW-TOKEN": "passed-raw-val",
+            DEFAULT_SRE_TOKEN_ENV: "def-val",
+            "KEEP_KEY": "ok",
+        }
+        cleaned = strip_sre_token_env(passed)
+        self.assertNotIn("1BAD-RAW-TOKEN", cleaned)
+        self.assertNotIn("2PASSED-RAW-TOKEN", cleaned)
+        self.assertNotIn(DEFAULT_SRE_TOKEN_ENV, cleaned)
+        self.assertEqual(cleaned.get("KEEP_KEY"), "ok")
+        self.assertIn("2PASSED-RAW-TOKEN", passed)
+
+    def test_strips_extra_token_envs_trimming_and_ignoring_blank(self) -> None:
+        cleaned = strip_sre_token_env(
+            {
+                DEFAULT_SRE_TOKEN_ENV: "def-val",
+                "EXTRA_ONE": "v1",
+                "EXTRA_TWO": "v2",
+                "KEEP_KEY": "ok",
+            },
+            extra_token_envs=("  EXTRA_ONE  ", "", "   ", "EXTRA_TWO"),
+        )
+        self.assertEqual(cleaned, {"KEEP_KEY": "ok"})
+
+    def test_handles_sre_webhook_config_exception_gracefully(self) -> None:
+        os.environ[ENV_HFLOW_SRE_TOKEN_ENV] = "RAW_OS_TOKEN"
+        with patch("hflow.contracts.sre_webhook_config", side_effect=RuntimeError("boom")):
+            cleaned = strip_sre_token_env(
+                {
+                    DEFAULT_SRE_TOKEN_ENV: "def-val",
+                    "RAW_OS_TOKEN": "raw-os-val",
+                    ENV_HFLOW_SRE_TOKEN_ENV: "RAW_PASSED_TOKEN",
+                    "RAW_PASSED_TOKEN": "raw-passed-val",
+                    "EXTRA_TOKEN": "extra-val",
+                    "KEEP_KEY": "ok",
+                },
+                extra_token_envs=(" EXTRA_TOKEN ",),
+            )
+        self.assertNotIn(DEFAULT_SRE_TOKEN_ENV, cleaned)
+        self.assertNotIn("RAW_OS_TOKEN", cleaned)
+        self.assertNotIn("RAW_PASSED_TOKEN", cleaned)
+        self.assertNotIn("EXTRA_TOKEN", cleaned)
+        self.assertEqual(cleaned.get("KEEP_KEY"), "ok")
+
+
 class SreBundleOrderTests(unittest.TestCase):
     def test_sre_bridge_is_before_compute_pool(self) -> None:
         spec = importlib.util.spec_from_file_location("hflow_build_script_sre_contracts", BUILD_SCRIPT)
@@ -553,8 +648,12 @@ class SreBundleOrderTests(unittest.TestCase):
         module = importlib.util.module_from_spec(spec)
         spec.loader.exec_module(module)
         modules = tuple(module.MODULES)
+        self.assertIn("contracts", modules)
+        self.assertIn("resources", modules)
         self.assertIn("sre_bridge", modules)
         self.assertIn("compute_pool", modules)
+        self.assertLess(modules.index("contracts"), modules.index("resources"))
+        self.assertLess(modules.index("contracts"), modules.index("compute_pool"))
         self.assertLess(modules.index("sre_bridge"), modules.index("compute_pool"))
 
 

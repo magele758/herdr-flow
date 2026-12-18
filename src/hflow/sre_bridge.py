@@ -76,8 +76,6 @@ class SreAlertResult:
 
 @dataclass(frozen=True)
 class _QueuedAlert:
-    cfg: Mapping[str, Any]
-    token: str
     key: tuple[str, str]
     host_alias: str
     symptom_class: str
@@ -90,6 +88,8 @@ class _QueuedAlert:
     clear_open_on_failure: bool
     prev_done: threading.Event | None
     done: threading.Event
+    cfg: Mapping[str, Any] | None = None
+    token: str = ""
 
 
 def _darwin_acl_funcs() -> tuple[Any, Any, Any] | None:
@@ -202,9 +202,22 @@ def map_sre_target(host_alias: str, node_map: Mapping[str, str] | None = None) -
     alias = (host_alias or "unknown").strip() or "unknown"
     mapped = str((node_map or {}).get(alias) or "").strip() or alias
     if mapped.startswith("host:"):
-        rest = mapped[len("host:"):].strip().rstrip("/")
-        tail = rest.rsplit("/", 1)[-1].strip() if rest else ""
-        return (tail or alias), mapped
+        parts = mapped[len("host:"):].split("/")
+        if (
+            len(parts) == 3
+            and all(
+                part
+                and part != "."
+                and ":" not in part
+                and ".." not in part
+                and not any(ch.isspace() for ch in part)
+                for part in parts
+            )
+        ):
+            return parts[2], mapped
+        return alias, alias
+    if ":" in mapped or "/" in mapped:
+        return alias, alias
     return mapped, mapped
 
 
@@ -384,18 +397,26 @@ class SreReporter:
             try:
                 if item.prev_done is not None:
                     item.prev_done.wait()
-                result = self._post(
-                    item.cfg,
-                    item.token,
-                    host_alias=item.host_alias,
-                    symptom_class=item.symptom_class,
-                    event_id=item.event_id,
-                    summary=item.summary,
-                    status=item.status,
-                    severity=item.severity,
-                    labels=item.labels,
-                    metrics=item.metrics,
-                )
+                cfg = item.cfg
+                token: str | SreAlertResult = item.token
+                if cfg is None:
+                    cfg = self.current_config()
+                    token = self._token_for(cfg)
+                if isinstance(token, SreAlertResult):
+                    result = token
+                else:
+                    result = self._post(
+                        cfg,
+                        token,
+                        host_alias=item.host_alias,
+                        symptom_class=item.symptom_class,
+                        event_id=item.event_id,
+                        summary=item.summary,
+                        status=item.status,
+                        severity=item.severity,
+                        labels=item.labels,
+                        metrics=item.metrics,
+                    )
             except Exception:
                 with self._lock:
                     self._stats["failed"] += 1
@@ -502,10 +523,14 @@ class SreReporter:
         slot: int | None = None,
         async_send: bool = False,
     ) -> SreAlertResult:
-        cfg = self.current_config()
-        token = self._token_for(cfg)
-        if isinstance(token, SreAlertResult):
-            return token
+        cfg: dict[str, Any] | None = None
+        token: str = ""
+        if not async_send:
+            cfg = self.current_config()
+            resolved = self._token_for(cfg)
+            if isinstance(resolved, SreAlertResult):
+                return resolved
+            token = resolved
 
         key = ((host_alias or "").strip() or "unknown", _CIRCUIT_SYMPTOM)
         labels = {"failure_domain": failure_domain, "repo_slug": repo_slug}
@@ -536,8 +561,6 @@ class SreReporter:
                 done = threading.Event()
                 self._key_tail[key] = done
                 self._queue.append(_QueuedAlert(
-                    cfg=cfg,
-                    token=token,
                     key=key,
                     host_alias=host_alias,
                     symptom_class=_CIRCUIT_SYMPTOM,
@@ -560,6 +583,7 @@ class SreReporter:
             done = threading.Event()
             self._key_tail[key] = done
 
+        assert cfg is not None
         result: SreAlertResult | None = None
         try:
             if prev_done is not None:
@@ -595,23 +619,23 @@ class SreReporter:
         async_send: bool = False,
     ) -> SreAlertResult:
         key = ((host_alias or "").strip() or "unknown", _CIRCUIT_SYMPTOM)
-        with self._lock:
-            if key not in self._open_events:
-                return SreAlertResult(ok=True, skipped=True, reason="not_open")
-
-        cfg = self.current_config()
-        token = self._token_for(cfg)
+        cfg: dict[str, Any] | None = None
+        token: str | SreAlertResult = ""
+        if not async_send:
+            with self._lock:
+                if key not in self._open_events:
+                    return SreAlertResult(ok=True, skipped=True, reason="not_open")
+            cfg = self.current_config()
+            token = self._token_for(cfg)
 
         labels = {"repo_slug": repo_slug}
         if slot is not None:
             labels["slot"] = str(slot)
 
         with self._queue_cv:
-            event_id = self._open_events.pop(key, None)
+            event_id = self._open_events.get(key)
             if event_id is None:
                 return SreAlertResult(ok=True, skipped=True, reason="not_open")
-            if isinstance(token, SreAlertResult):
-                return token
 
             if async_send:
                 if len(self._queue) >= self._max_queue_size:
@@ -623,12 +647,11 @@ class SreReporter:
                         error="SRE alert queue full",
                         reason="queue_full",
                     )
+                self._open_events.pop(key, None)
                 prev_done = self._key_tail.get(key)
                 done = threading.Event()
                 self._key_tail[key] = done
                 self._queue.append(_QueuedAlert(
-                    cfg=cfg,
-                    token=token,
                     key=key,
                     host_alias=host_alias,
                     symptom_class=_CIRCUIT_SYMPTOM,
@@ -646,10 +669,15 @@ class SreReporter:
                 self._queue_cv.notify_all()
                 return SreAlertResult(ok=True, skipped=False, status_code=0, event_id=event_id, reason="queued")
 
+            self._open_events.pop(key, None)
+            if isinstance(token, SreAlertResult):
+                return token
+
             prev_done = self._key_tail.get(key)
             done = threading.Event()
             self._key_tail[key] = done
 
+        assert cfg is not None
         try:
             if prev_done is not None:
                 prev_done.wait()

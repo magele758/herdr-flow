@@ -228,13 +228,29 @@ class PayloadTests(unittest.TestCase):
             ("linux-node-ubuntu1", "host:host/tailscale-linux-nodes/linux-node-ubuntu1"),
         )
         self.assertEqual(
-            map_sre_target("gpu1", {"gpu1": "host:win-gpu-node-4090"}),
-            ("win-gpu-node-4090", "host:win-gpu-node-4090"),
+            map_sre_target("gpu1", {"gpu1": "host:host/prod/gpu-4090"}),
+            ("gpu-4090", "host:host/prod/gpu-4090"),
         )
         self.assertEqual(map_sre_target(""), ("unknown", "unknown"))
         self.assertEqual(map_sre_target("   "), ("unknown", "unknown"))
-        self.assertEqual(map_sre_target("u1", {"u1": "host:"}), ("u1", "host:"))
-        self.assertEqual(map_sre_target("u1", {"u1": "host:///"}), ("u1", "host:///"))
+        malformed_refs = (
+            "host:gpu-4090",
+            "host:win-gpu-node-4090",
+            "host:host/gpu-4090",
+            "host:a/b/c/d",
+            "host:",
+            "host:///",
+            "host:host//a",
+            "host:host/../a",
+            "host:host/./a",
+            "host:host/scope/a:b",
+            "host: host/scope/a",
+            "other:a/b/c",
+            "a/b",
+        )
+        for bad_ref in malformed_refs:
+            with self.subTest(bad_ref=bad_ref):
+                self.assertEqual(map_sre_target("u1", {"u1": bad_ref}), ("u1", "u1"))
 
     def test_payload_preserves_full_scoped_target_ref_and_tail_host_name(self):
         target = "host:host/tailscale-linux-nodes/linux-node-ubuntu1"
@@ -721,7 +737,7 @@ class ReporterTests(unittest.TestCase):
         self.assertEqual(self.take_alert()["host_name"], "worker-4")
         self.assertEqual(reporter.stats(), {"sent": 4, "failed": 1, "suppressed": 0})
 
-        # max_queue_size <= 0 clamps to 1, and recovery on queue_full still clears the open edge.
+        # max_queue_size <= 0 clamps to 1, and recovery on queue_full preserves open state for retry.
         clamped = SreReporter(
             {"url": self.url, "enabled": True, "token_env": TOKEN_ENV, "timeout_secs": 5},
             env={TOKEN_ENV: TOKEN},
@@ -740,12 +756,225 @@ class ReporterTests(unittest.TestCase):
             self.assertFalse(overflow_rec.skipped)
             self.assertEqual(overflow_rec.event_id, a1.event_id)
             self.assertEqual(overflow_rec.reason, "queue_full")
-            self.assertEqual(clamped.report_circuit_recovered("worker-a").reason, "not_open")
+            dup_open = clamped.report_circuit_opened("worker-a", "still down", async_send=True)
+            self.assertEqual(
+                dup_open,
+                SreAlertResult(ok=True, skipped=True, event_id=a1.event_id, reason="already_open"),
+            )
         finally:
             release2.set()
         self.assertTrue(clamped.flush(timeout=2.0))
         self.assertEqual(self.take_alert()["labels"]["event_id"], a2.event_id)
-        self.assertEqual(clamped.stats(), {"sent": 2, "failed": 1, "suppressed": 0})
+        retry_rec = clamped.report_circuit_recovered("worker-a", async_send=True)
+        self.assertTrue(retry_rec.ok and not retry_rec.skipped and retry_rec.reason == "queued")
+        self.assertEqual(retry_rec.event_id, a1.event_id)
+        self.assertTrue(clamped.flush(timeout=2.0))
+        resolved = self.take_alert()
+        self.assertEqual((resolved["status"], resolved["labels"]["event_id"]), ("resolved", a1.event_id))
+        self.assertEqual(clamped.report_circuit_recovered("worker-a").reason, "not_open")
+        self.assertEqual(clamped.stats(), {"sent": 3, "failed": 1, "suppressed": 1})
+
+    def test_async_recovery_queue_full_preserves_open_state_until_retry(self):
+        reporter = SreReporter(
+            {"url": self.url, "enabled": True, "token_env": TOKEN_ENV, "timeout_secs": 5},
+            env={TOKEN_ENV: TOKEN},
+            max_queue_size=1,
+        )
+        release = threading.Event()
+        self.server.responses.put((202, b"", release))
+        try:
+            firing_1 = reporter.report_circuit_opened("worker-a", "outage 1", async_send=True)
+            self.assertTrue(firing_1.ok and firing_1.reason == "queued")
+            first = self.take_alert()
+            self.assertEqual((first["status"], first["labels"]["event_id"]), ("firing", firing_1.event_id))
+
+            # Fill the 1-slot queue while worker-a's firing alert is still in flight.
+            filler = reporter.report_circuit_opened("worker-b", "outage b", async_send=True)
+            self.assertTrue(filler.ok and filler.reason == "queued")
+
+            # Recovery hits queue_full and must keep worker-a open under firing_1.event_id.
+            overflow_rec = reporter.report_circuit_recovered("worker-a", async_send=True)
+            self.assertFalse(overflow_rec.ok)
+            self.assertFalse(overflow_rec.skipped)
+            self.assertEqual(overflow_rec.event_id, firing_1.event_id)
+            self.assertEqual(overflow_rec.reason, "queue_full")
+
+            # Subsequent open must be suppressed as already_open (no orphan firing_2).
+            dup_open = reporter.report_circuit_opened("worker-a", "outage 2", async_send=True)
+            self.assertEqual(
+                dup_open,
+                SreAlertResult(ok=True, skipped=True, event_id=firing_1.event_id, reason="already_open"),
+            )
+        finally:
+            release.set()
+
+        self.assertTrue(reporter.flush(timeout=2.0))
+        second = self.take_alert()
+        self.assertEqual((second["host_name"], second["labels"]["event_id"]), ("worker-b", filler.event_id))
+        self.assertTrue(self.server.requests.empty())
+
+        # Retrying recovery after the queue drains sends resolved with firing_1's event_id.
+        retry_rec = reporter.report_circuit_recovered("worker-a", async_send=True)
+        self.assertTrue(retry_rec.ok and not retry_rec.skipped and retry_rec.reason == "queued")
+        self.assertEqual(retry_rec.event_id, firing_1.event_id)
+        self.assertTrue(reporter.flush(timeout=2.0))
+        resolved = self.take_alert()
+        self.assertEqual((resolved["status"], resolved["labels"]["event_id"]), ("resolved", firing_1.event_id))
+        self.assertTrue(self.server.requests.empty())
+
+        # Subsequent recovery reports not_open now that resolved was dispatched.
+        self.assertEqual(reporter.report_circuit_recovered("worker-a", async_send=True).reason, "not_open")
+        self.assertEqual(reporter.report_circuit_recovered("worker-a").reason, "not_open")
+        self.assertEqual(reporter.stats(), {"sent": 3, "failed": 1, "suppressed": 1})
+
+    def test_async_open_and_recover_do_zero_io_when_config_or_token_read_blocks(self):
+        caller_tid = threading.get_ident()
+
+        # Subtest 1: blocking resolve_sre_token must not block async open/recover caller thread.
+        with self.subTest(blocked_call="resolve_sre_token"):
+            reporter = self.make_reporter(timeout_secs=5)
+            entered = threading.Event()
+            release = threading.Event()
+            call_tids: list[int] = []
+            real_resolve = resolve_sre_token
+
+            def blocking_resolve(*args, **kwargs):
+                call_tids.append(threading.get_ident())
+                entered.set()
+                release.wait(5)
+                return real_resolve(*args, **kwargs)
+
+            with patch("hflow.sre_bridge.resolve_sre_token", side_effect=blocking_resolve):
+                try:
+                    t0 = time.monotonic()
+                    opened = reporter.report_circuit_opened("worker-a", "outage 1", async_send=True)
+                    self.assertLess(time.monotonic() - t0, 0.2)
+                    self.assertTrue(opened.ok and not opened.skipped and opened.reason == "queued")
+                    self.assertTrue(entered.wait(2.0))
+
+                    t1 = time.monotonic()
+                    recovered = reporter.report_circuit_recovered("worker-a", async_send=True)
+                    self.assertLess(time.monotonic() - t1, 0.2)
+                    self.assertTrue(recovered.ok and not recovered.skipped and recovered.reason == "queued")
+                    self.assertEqual(recovered.event_id, opened.event_id)
+                    self.assertTrue(self.server.requests.empty())
+                finally:
+                    release.set()
+                self.assertTrue(reporter.flush(timeout=3.0))
+
+            self.assertEqual(len(call_tids), 2)
+            self.assertNotIn(caller_tid, call_tids)
+            first = self.take_alert()
+            second = self.take_alert()
+            self.assertTrue(self.server.requests.empty())
+            self.assertEqual(
+                [
+                    (first["status"], first["labels"]["event_id"]),
+                    (second["status"], second["labels"]["event_id"]),
+                ],
+                [
+                    ("firing", opened.event_id),
+                    ("resolved", opened.event_id),
+                ],
+            )
+            self.assertEqual(reporter.stats(), {"sent": 2, "failed": 0, "suppressed": 0})
+
+        # Subtest 2: blocking current_config must not block async open/recover caller thread.
+        with self.subTest(blocked_call="current_config"):
+            reporter = self.make_reporter(timeout_secs=5)
+            entered = threading.Event()
+            release = threading.Event()
+            call_tids = []
+            real_current_config = reporter.current_config
+
+            def blocking_config():
+                call_tids.append(threading.get_ident())
+                entered.set()
+                release.wait(5)
+                return real_current_config()
+
+            with patch.object(reporter, "current_config", side_effect=blocking_config):
+                try:
+                    t0 = time.monotonic()
+                    opened = reporter.report_circuit_opened("worker-a", "outage 1", async_send=True)
+                    self.assertLess(time.monotonic() - t0, 0.2)
+                    self.assertTrue(opened.ok and not opened.skipped and opened.reason == "queued")
+                    self.assertTrue(entered.wait(2.0))
+
+                    t1 = time.monotonic()
+                    recovered = reporter.report_circuit_recovered("worker-a", async_send=True)
+                    self.assertLess(time.monotonic() - t1, 0.2)
+                    self.assertTrue(recovered.ok and not recovered.skipped and recovered.reason == "queued")
+                    self.assertEqual(recovered.event_id, opened.event_id)
+                    self.assertTrue(self.server.requests.empty())
+                finally:
+                    release.set()
+                self.assertTrue(reporter.flush(timeout=3.0))
+
+            self.assertEqual(len(call_tids), 2)
+            self.assertNotIn(caller_tid, call_tids)
+            first = self.take_alert()
+            second = self.take_alert()
+            self.assertTrue(self.server.requests.empty())
+            self.assertEqual(
+                [
+                    (first["status"], first["labels"]["event_id"]),
+                    (second["status"], second["labels"]["event_id"]),
+                ],
+                [
+                    ("firing", opened.event_id),
+                    ("resolved", opened.event_id),
+                ],
+            )
+            self.assertEqual(reporter.stats(), {"sent": 2, "failed": 0, "suppressed": 0})
+
+    def test_async_disabled_or_missing_token_clears_open_state_without_failing(self):
+        # Case 1: enabled=False
+        with self.subTest(case="disabled"):
+            reporter = self.make_reporter(enabled=False)
+            t0 = time.monotonic()
+            queued = reporter.report_circuit_opened("worker-a", "outage 1", async_send=True)
+            self.assertLess(time.monotonic() - t0, 0.2)
+            self.assertTrue(queued.ok and not queued.skipped and queued.reason == "queued")
+            self.assertTrue(reporter.flush(timeout=2.0))
+            self.assertTrue(self.server.requests.empty())
+            self.assertEqual(reporter.stats(), {"sent": 0, "failed": 0, "suppressed": 0})
+            self.assertEqual(reporter.report_circuit_recovered("worker-a").reason, "not_open")
+            self.assertEqual(reporter.report_circuit_recovered("worker-a", async_send=True).reason, "not_open")
+
+            # Re-enabling allows opening cleanly without stale open state.
+            reporter._explicit_config["enabled"] = True
+            reopened = reporter.report_circuit_opened("worker-a", "outage 2", async_send=True)
+            self.assertTrue(reopened.ok and not reopened.skipped and reopened.reason == "queued")
+            self.assertNotEqual(reopened.event_id, queued.event_id)
+            self.assertTrue(reporter.flush(timeout=2.0))
+            sent = self.take_alert()
+            self.assertEqual((sent["status"], sent["labels"]["event_id"]), ("firing", reopened.event_id))
+            self.assertEqual(reporter.stats(), {"sent": 1, "failed": 0, "suppressed": 0})
+
+        # Case 2: empty env={} (missing token)
+        with self.subTest(case="missing_token"):
+            mutable_env: dict[str, str] = {}
+            reporter = self.make_reporter(env=mutable_env)
+            t0 = time.monotonic()
+            queued = reporter.report_circuit_opened("worker-a", "outage 1", async_send=True)
+            self.assertLess(time.monotonic() - t0, 0.2)
+            self.assertTrue(queued.ok and not queued.skipped and queued.reason == "queued")
+            self.assertTrue(reporter.flush(timeout=2.0))
+            self.assertTrue(self.server.requests.empty())
+            self.assertEqual(reporter.stats(), {"sent": 0, "failed": 0, "suppressed": 0})
+            self.assertEqual(reporter.report_circuit_recovered("worker-a").reason, "not_open")
+            self.assertEqual(reporter.report_circuit_recovered("worker-a", async_send=True).reason, "not_open")
+
+            # Providing token allows opening cleanly without stale open state.
+            mutable_env[TOKEN_ENV] = TOKEN
+            reopened = reporter.report_circuit_opened("worker-a", "outage 2", async_send=True)
+            self.assertTrue(reopened.ok and not reopened.skipped and reopened.reason == "queued")
+            self.assertNotEqual(reopened.event_id, queued.event_id)
+            self.assertTrue(reporter.flush(timeout=2.0))
+            sent = self.take_alert()
+            self.assertEqual((sent["status"], sent["labels"]["event_id"]), ("firing", reopened.event_id))
+            self.assertEqual(reporter.stats(), {"sent": 1, "failed": 0, "suppressed": 0})
 
     def test_mixed_async_open_and_sync_recover_preserves_order(self):
         reporter = self.make_reporter(timeout_secs=5)
