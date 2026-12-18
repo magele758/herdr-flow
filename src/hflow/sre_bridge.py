@@ -7,28 +7,43 @@ an external SRE control plane with bounded requests and no secrets in config.jso
 
 from __future__ import annotations
 
+from collections import deque
+import ctypes
 from dataclasses import dataclass
 from datetime import datetime, timezone
+import errno
 from http.client import HTTPException
 import json
 import os
 from pathlib import Path
 import re
 import stat
+import sys
 from sys import float_info
 import threading
+import time
 from typing import Any, Callable, Mapping, Sequence
 from urllib.error import HTTPError
 from urllib.request import HTTPRedirectHandler, Request, build_opener
-from weakref import WeakValueDictionary
 
 from .contracts import DEFAULT_SRE_TOKEN_ENV, new_id, sre_webhook_config, utc_now_iso
 
 MAX_SUMMARY_CHARS = 320
 MAX_PAYLOAD_BYTES = 8192
+DEFAULT_MAX_QUEUE_SIZE = 128
 NON_ALERT_DOCTOR_ISSUES: frozenset[str] = frozenset({"slots_full"})
 _CIRCUIT_SYMPTOM = "compute.remote_env_error"
 _REDACTED = "[REDACTED]"
+_WORKER_IDLE_TIMEOUT_SECS = 30.0
+_DARWIN_ACL_TYPE_EXTENDED = 0x00000100
+_DARWIN_ACL_FIRST_ENTRY = 0
+_XATTR_UNSUPPORTED_ERRNOS: frozenset[int] = frozenset(
+    code
+    for name in ("ENOTSUP", "EOPNOTSUPP", "ENOSYS", "ENODATA")
+    if (code := getattr(errno, name, None)) is not None
+)
+_DARWIN_ACL_LOCK = threading.Lock()
+_DARWIN_ACL_FUNCS: tuple[Any, Any, Any] | None | bool = None
 _ENV_KEY = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
 _BARE_BEARER = re.compile(r"\b(Bearer\s+)[^\s,;\"'<>]+", re.IGNORECASE)
 _API_KEY = re.compile(r"\b(?:sk-|ghp_)[A-Za-z0-9_-]+", re.IGNORECASE)
@@ -59,6 +74,84 @@ class SreAlertResult:
         }
 
 
+@dataclass(frozen=True)
+class _QueuedAlert:
+    cfg: Mapping[str, Any]
+    token: str
+    key: tuple[str, str]
+    host_alias: str
+    symptom_class: str
+    event_id: str
+    summary: str
+    status: str
+    severity: str
+    labels: Mapping[str, Any] | None
+    metrics: Mapping[str, Any] | None
+    clear_open_on_failure: bool
+    prev_done: threading.Event | None
+    done: threading.Event
+
+
+def _darwin_acl_funcs() -> tuple[Any, Any, Any] | None:
+    global _DARWIN_ACL_FUNCS
+    if _DARWIN_ACL_FUNCS is False:
+        return None
+    if _DARWIN_ACL_FUNCS is not None:
+        return _DARWIN_ACL_FUNCS
+    with _DARWIN_ACL_LOCK:
+        if _DARWIN_ACL_FUNCS is False:
+            return None
+        if _DARWIN_ACL_FUNCS is not None:
+            return _DARWIN_ACL_FUNCS
+        try:
+            lib = ctypes.CDLL("/usr/lib/libSystem.B.dylib")
+            acl_get_fd_np = lib.acl_get_fd_np
+            acl_get_fd_np.argtypes = [ctypes.c_int, ctypes.c_int]
+            acl_get_fd_np.restype = ctypes.c_void_p
+
+            acl_get_entry = lib.acl_get_entry
+            acl_get_entry.argtypes = [ctypes.c_void_p, ctypes.c_int, ctypes.POINTER(ctypes.c_void_p)]
+            acl_get_entry.restype = ctypes.c_int
+
+            acl_free = lib.acl_free
+            acl_free.argtypes = [ctypes.c_void_p]
+            acl_free.restype = ctypes.c_int
+        except (OSError, AttributeError):
+            _DARWIN_ACL_FUNCS = False
+            return None
+        _DARWIN_ACL_FUNCS = (acl_get_fd_np, acl_get_entry, acl_free)
+        return _DARWIN_ACL_FUNCS
+
+
+def _fd_has_extended_acl(fd: int) -> bool:
+    listxattr = getattr(os, "listxattr", None)
+    if listxattr is not None:
+        try:
+            attrs = listxattr(fd)
+        except OSError as exc:
+            if exc.errno not in _XATTR_UNSUPPORTED_ERRNOS:
+                return True
+            attrs = ()
+        for attr in attrs:
+            name = attr.decode("utf-8", "ignore") if isinstance(attr, bytes) else str(attr)
+            if name == "com.apple.system.Security":
+                return True
+
+    if sys.platform == "darwin":
+        funcs = _darwin_acl_funcs()
+        if funcs is not None:
+            acl_get_fd_np, acl_get_entry, acl_free = funcs
+            acl = acl_get_fd_np(fd, _DARWIN_ACL_TYPE_EXTENDED)
+            if acl:
+                try:
+                    entry = ctypes.c_void_p()
+                    if acl_get_entry(acl, _DARWIN_ACL_FIRST_ENTRY, ctypes.byref(entry)) == 0:
+                        return True
+                finally:
+                    acl_free(acl)
+    return False
+
+
 def resolve_sre_token(cfg: Mapping[str, Any] | None = None, *, env: Mapping[str, str] | None = None) -> str:
     """Read the Bearer token from the environment or a private regular file."""
     cfg = cfg if cfg is not None else sre_webhook_config()
@@ -76,6 +169,8 @@ def resolve_sre_token(cfg: Mapping[str, Any] | None = None, *, env: Mapping[str,
         try:
             mode = os.fstat(fd).st_mode
             if not stat.S_ISREG(mode) or (os.name == "posix" and mode & 0o077):
+                return ""
+            if _fd_has_extended_acl(fd):
                 return ""
             with os.fdopen(fd, encoding="utf-8-sig", closefd=False) as stream:
                 lines = [line for line in map(str.strip, stream) if line and not line.startswith("#")]
@@ -106,7 +201,11 @@ def map_sre_target(host_alias: str, node_map: Mapping[str, str] | None = None) -
     """Map an SSH host alias to a canonical (host_name, target_ref) pair."""
     alias = (host_alias or "unknown").strip() or "unknown"
     mapped = str((node_map or {}).get(alias) or "").strip() or alias
-    return mapped, f"host:{mapped}"
+    if mapped.startswith("host:"):
+        rest = mapped[len("host:"):].strip().rstrip("/")
+        tail = rest.rsplit("/", 1)[-1].strip() if rest else ""
+        return (tail or alias), mapped
+    return mapped, mapped
 
 
 def sanitize_summary(text: str, *, max_chars: int = MAX_SUMMARY_CHARS) -> str:
@@ -220,13 +319,19 @@ class SreReporter:
         *,
         opener: Callable[..., Any] | None = None,
         env: Mapping[str, str] | None = None,
+        max_queue_size: int = DEFAULT_MAX_QUEUE_SIZE,
     ) -> None:
         self._explicit_config = dict(config) if config is not None else None
         self._opener = opener if opener is not None else build_opener(_NoRedirects()).open
         self._env = env
+        self._max_queue_size = max(1, int(max_queue_size))
         self._lock = threading.Lock()
+        self._queue_cv = threading.Condition(self._lock)
         self._open_events: dict[tuple[str, str], str] = {}
-        self._edge_locks = WeakValueDictionary()
+        self._queue: deque[_QueuedAlert] = deque()
+        self._in_flight_async: int = 0
+        self._worker_thread: threading.Thread | None = None
+        self._key_tail: dict[tuple[str, str], threading.Event] = {}
         self._stats = {"sent": 0, "failed": 0, "suppressed": 0}
 
     def current_config(self) -> dict[str, Any]:
@@ -238,13 +343,75 @@ class SreReporter:
         with self._lock:
             return self._stats.copy()
 
-    def _edge_lock(self, key: tuple[str, str]):
-        # Serialize an individual circuit's transitions without holding the shared state lock over HTTP.
-        with self._lock:
-            lock = self._edge_locks.get(key)
-            if lock is None:
-                lock = self._edge_locks[key] = threading.Lock()
-            return lock
+    def flush(self, timeout: float = 5.0) -> bool:
+        """Wait until all queued and in-flight async alerts finish, or until timeout."""
+        deadline = time.monotonic() + max(0.0, float(timeout))
+        with self._queue_cv:
+            while self._queue or self._in_flight_async > 0:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    return False
+                self._queue_cv.wait(timeout=remaining)
+            return True
+
+    def _ensure_worker_locked(self) -> None:
+        if self._worker_thread is None or not self._worker_thread.is_alive():
+            thread = threading.Thread(
+                target=self._worker_loop,
+                name="hflow-sre-reporter",
+                daemon=True,
+            )
+            self._worker_thread = thread
+            thread.start()
+
+    def _worker_loop(self) -> None:
+        current = threading.current_thread()
+        while True:
+            with self._queue_cv:
+                if not self._queue:
+                    deadline = time.monotonic() + _WORKER_IDLE_TIMEOUT_SECS
+                    while not self._queue:
+                        remaining = deadline - time.monotonic()
+                        if remaining <= 0:
+                            if self._worker_thread is current:
+                                self._worker_thread = None
+                            return
+                        self._queue_cv.wait(timeout=remaining)
+                item = self._queue.popleft()
+                self._in_flight_async += 1
+
+            result: SreAlertResult | None = None
+            try:
+                if item.prev_done is not None:
+                    item.prev_done.wait()
+                result = self._post(
+                    item.cfg,
+                    item.token,
+                    host_alias=item.host_alias,
+                    symptom_class=item.symptom_class,
+                    event_id=item.event_id,
+                    summary=item.summary,
+                    status=item.status,
+                    severity=item.severity,
+                    labels=item.labels,
+                    metrics=item.metrics,
+                )
+            except Exception:
+                with self._lock:
+                    self._stats["failed"] += 1
+            finally:
+                try:
+                    with self._queue_cv:
+                        if item.clear_open_on_failure and (result is None or not result.ok):
+                            if self._open_events.get(item.key) == item.event_id:
+                                del self._open_events[item.key]
+                        if self._key_tail.get(item.key) is item.done:
+                            del self._key_tail[item.key]
+                        item.done.set()
+                        self._in_flight_async -= 1
+                        self._queue_cv.notify_all()
+                finally:
+                    item.done.set()
 
     def _token_for(self, cfg: Mapping[str, Any]) -> str | SreAlertResult:
         if not cfg["enabled"] or not cfg["url"]:
@@ -272,9 +439,9 @@ class SreReporter:
         try:
             if not token.isascii() or not token.isprintable() or " " in token:
                 raise ValueError("Invalid Bearer token")
-            host_name, _ = map_sre_target(host_alias, cfg["node_map"])
-            safe_alias = host_alias.strip().replace(token, _REDACTED)
-            safe_host = host_name.replace(token, _REDACTED)
+            _, target_ref = map_sre_target(host_alias, cfg["node_map"])
+            safe_alias = (host_alias or "").strip().replace(token, _REDACTED)
+            safe_target = target_ref.replace(token, _REDACTED)
             safe_labels = {
                 key: str(value).replace(token, _REDACTED) for key, value in (labels or {}).items()
             }
@@ -285,7 +452,7 @@ class SreReporter:
                 summary=summary.replace(token, _REDACTED),
                 status=status,
                 severity=severity,
-                node_map={safe_alias or "unknown": safe_host},
+                node_map={safe_alias or "unknown": safe_target},
                 labels=safe_labels,
                 metrics=metrics,
             )
@@ -333,31 +500,91 @@ class SreReporter:
         failure_domain: str = "remote_env_error",
         repo_slug: str = "",
         slot: int | None = None,
+        async_send: bool = False,
     ) -> SreAlertResult:
         cfg = self.current_config()
         token = self._token_for(cfg)
         if isinstance(token, SreAlertResult):
             return token
 
-        key = (host_alias.strip() or "unknown", _CIRCUIT_SYMPTOM)
-        with self._edge_lock(key):
-            with self._lock:
-                existing_id = self._open_events.get(key)
-                if existing_id:
-                    self._stats["suppressed"] += 1
-                    return SreAlertResult(ok=True, skipped=True, event_id=existing_id, reason="already_open")
+        key = ((host_alias or "").strip() or "unknown", _CIRCUIT_SYMPTOM)
+        labels = {"failure_domain": failure_domain, "repo_slug": repo_slug}
+        if slot is not None:
+            labels["slot"] = str(slot)
+        summary = str(error or "")
+        metrics = {"cooldown_secs": cooldown_secs}
 
-            labels = {"failure_domain": failure_domain, "repo_slug": repo_slug}
-            if slot is not None:
-                labels["slot"] = str(slot)
+        with self._queue_cv:
+            existing_id = self._open_events.get(key)
+            if existing_id:
+                self._stats["suppressed"] += 1
+                return SreAlertResult(ok=True, skipped=True, event_id=existing_id, reason="already_open")
+
+            event_id = new_id("hf-sre")
+            if async_send:
+                if len(self._queue) >= self._max_queue_size:
+                    self._stats["failed"] += 1
+                    return SreAlertResult(
+                        ok=False,
+                        skipped=False,
+                        event_id=event_id,
+                        error="SRE alert queue full",
+                        reason="queue_full",
+                    )
+                self._open_events[key] = event_id
+                prev_done = self._key_tail.get(key)
+                done = threading.Event()
+                self._key_tail[key] = done
+                self._queue.append(_QueuedAlert(
+                    cfg=cfg,
+                    token=token,
+                    key=key,
+                    host_alias=host_alias,
+                    symptom_class=_CIRCUIT_SYMPTOM,
+                    event_id=event_id,
+                    summary=summary,
+                    status="firing",
+                    severity="warning",
+                    labels=labels,
+                    metrics=metrics,
+                    clear_open_on_failure=True,
+                    prev_done=prev_done,
+                    done=done,
+                ))
+                self._ensure_worker_locked()
+                self._queue_cv.notify_all()
+                return SreAlertResult(ok=True, skipped=False, status_code=0, event_id=event_id, reason="queued")
+
+            self._open_events[key] = event_id
+            prev_done = self._key_tail.get(key)
+            done = threading.Event()
+            self._key_tail[key] = done
+
+        result: SreAlertResult | None = None
+        try:
+            if prev_done is not None:
+                prev_done.wait()
             result = self._post(
-                cfg, token, host_alias=host_alias, symptom_class=_CIRCUIT_SYMPTOM,
-                summary=str(error or ""), labels=labels, metrics={"cooldown_secs": cooldown_secs},
+                cfg,
+                token,
+                host_alias=host_alias,
+                symptom_class=_CIRCUIT_SYMPTOM,
+                event_id=event_id,
+                summary=summary,
+                labels=labels,
+                metrics=metrics,
             )
-            if result.ok:
-                with self._lock:
-                    self._open_events[key] = result.event_id
             return result
+        finally:
+            try:
+                with self._lock:
+                    if result is None or not result.ok:
+                        if self._open_events.get(key) == event_id:
+                            del self._open_events[key]
+                    if self._key_tail.get(key) is done:
+                        del self._key_tail[key]
+            finally:
+                done.set()
 
     def report_circuit_recovered(
         self,
@@ -365,32 +592,85 @@ class SreReporter:
         *,
         repo_slug: str = "",
         slot: int | None = None,
+        async_send: bool = False,
     ) -> SreAlertResult:
-        key = (host_alias.strip() or "unknown", _CIRCUIT_SYMPTOM)
-        with self._edge_lock(key):
-            with self._lock:
-                event_id = self._open_events.get(key)
-            if event_id is None:
+        key = ((host_alias or "").strip() or "unknown", _CIRCUIT_SYMPTOM)
+        with self._lock:
+            if key not in self._open_events:
                 return SreAlertResult(ok=True, skipped=True, reason="not_open")
 
-            try:
-                cfg = self.current_config()
-                token = self._token_for(cfg)
-                if isinstance(token, SreAlertResult):
-                    return token
+        cfg = self.current_config()
+        token = self._token_for(cfg)
 
-                labels = {"repo_slug": repo_slug}
-                if slot is not None:
-                    labels["slot"] = str(slot)
-                return self._post(
-                    cfg, token, host_alias=host_alias, symptom_class=_CIRCUIT_SYMPTOM,
-                    status="resolved", severity="info", summary="Compute circuit recovered",
-                    event_id=event_id, labels=labels,
-                )
-            finally:
-                # Local recovery ends this edge even if its best-effort delivery fails.
+        labels = {"repo_slug": repo_slug}
+        if slot is not None:
+            labels["slot"] = str(slot)
+
+        with self._queue_cv:
+            event_id = self._open_events.pop(key, None)
+            if event_id is None:
+                return SreAlertResult(ok=True, skipped=True, reason="not_open")
+            if isinstance(token, SreAlertResult):
+                return token
+
+            if async_send:
+                if len(self._queue) >= self._max_queue_size:
+                    self._stats["failed"] += 1
+                    return SreAlertResult(
+                        ok=False,
+                        skipped=False,
+                        event_id=event_id,
+                        error="SRE alert queue full",
+                        reason="queue_full",
+                    )
+                prev_done = self._key_tail.get(key)
+                done = threading.Event()
+                self._key_tail[key] = done
+                self._queue.append(_QueuedAlert(
+                    cfg=cfg,
+                    token=token,
+                    key=key,
+                    host_alias=host_alias,
+                    symptom_class=_CIRCUIT_SYMPTOM,
+                    event_id=event_id,
+                    summary="Compute circuit recovered",
+                    status="resolved",
+                    severity="info",
+                    labels=labels,
+                    metrics=None,
+                    clear_open_on_failure=False,
+                    prev_done=prev_done,
+                    done=done,
+                ))
+                self._ensure_worker_locked()
+                self._queue_cv.notify_all()
+                return SreAlertResult(ok=True, skipped=False, status_code=0, event_id=event_id, reason="queued")
+
+            prev_done = self._key_tail.get(key)
+            done = threading.Event()
+            self._key_tail[key] = done
+
+        try:
+            if prev_done is not None:
+                prev_done.wait()
+            return self._post(
+                cfg,
+                token,
+                host_alias=host_alias,
+                symptom_class=_CIRCUIT_SYMPTOM,
+                status="resolved",
+                severity="info",
+                summary="Compute circuit recovered",
+                event_id=event_id,
+                labels=labels,
+            )
+        finally:
+            try:
                 with self._lock:
-                    del self._open_events[key]
+                    if self._key_tail.get(key) is done:
+                        del self._key_tail[key]
+            finally:
+                done.set()
 
     def report_doctor_issues(
         self,
@@ -407,18 +687,24 @@ class SreReporter:
         for row in rows:
             if row.get("ready"):
                 continue
-            issues = row.get("issues") or ()
-            if not set(issues).difference(NON_ALERT_DOCTOR_ISSUES):
+            raw_issues = row.get("issues") or ()
+            actionable = [
+                text
+                for issue in raw_issues
+                if (text := ("" if issue is None else str(issue).strip()))
+                and text not in NON_ALERT_DOCTOR_ISSUES
+            ]
+            if not actionable:
                 continue
             if isinstance(token, SreAlertResult):
                 results.append(token)
                 continue
-            issue_text = ",".join(issues)
+            issue_text = ",".join(actionable)
             results.append(self._post(
                 cfg, token, host_alias=str(row.get("host_alias") or "unknown"),
                 symptom_class="compute.doctor_unhealthy",
                 summary=f"Compute doctor found issues: {issue_text}",
-                labels={"issues": issue_text}, metrics={"issue_count": len(issues)},
+                labels={"issues": issue_text}, metrics={"issue_count": len(actionable)},
             ))
         return results
 

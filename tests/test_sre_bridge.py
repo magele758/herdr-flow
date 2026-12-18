@@ -2,24 +2,30 @@
 
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone
+import errno
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 import os
 from pathlib import Path
 from queue import Empty, Queue
+import subprocess
+import sys
 import tempfile
 import threading
+import time
 import unittest
 from unittest.mock import patch
 from urllib.parse import urlunsplit
 
 from hflow.sre_bridge import (
+    DEFAULT_MAX_QUEUE_SIZE,
     MAX_PAYLOAD_BYTES,
     MAX_SUMMARY_CHARS,
     SreAlertResult,
     SreReporter,
     build_alert_payload,
     get_default_reporter,
+    map_sre_target,
     resolve_sre_token,
     sanitize_summary,
 )
@@ -73,6 +79,55 @@ class TokenTests(unittest.TestCase):
         self.path.chmod(0o600)
         self.assertEqual(resolve_sre_token(self.config, env={}), "")
 
+    def test_rejects_extended_acl_xattr_and_allows_benign_or_unsupported_xattrs(self):
+        self.write_token_file("private-token")
+        for attrs in (["com.apple.system.Security"], [b"com.apple.system.Security"]):
+            with self.subTest(attrs=attrs), patch.object(os, "listxattr", return_value=attrs, create=True):
+                self.assertEqual(resolve_sre_token(self.config, env={}), "")
+
+        with patch.object(os, "listxattr", return_value=["user.other"], create=True):
+            self.assertEqual(resolve_sre_token(self.config, env={}), "private-token")
+
+        unsupported = [
+            code
+            for name in ("ENOTSUP", "EOPNOTSUPP", "ENOSYS", "ENODATA")
+            if (code := getattr(errno, name, None)) is not None
+        ]
+        for code in unsupported:
+            with self.subTest(errno=code), patch.object(
+                os, "listxattr", side_effect=OSError(code, "unsupported"), create=True,
+            ):
+                self.assertEqual(resolve_sre_token(self.config, env={}), "private-token")
+
+        with patch.object(os, "listxattr", side_effect=OSError(errno.EACCES, "denied"), create=True):
+            self.assertEqual(resolve_sre_token(self.config, env={}), "")
+
+    @unittest.skipUnless(sys.platform == "darwin", "requires macOS extended ACL support")
+    def test_rejects_real_macos_extended_acl_on_mode_0600_file(self):
+        self.write_token_file("private-token")
+        self.assertEqual(resolve_sre_token(self.config, env={}), "private-token")
+        add_acl = subprocess.run(
+            ["chmod", "+a", "everyone allow read", str(self.path)],
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        if add_acl.returncode != 0:
+            self.skipTest(f"temp filesystem does not support chmod +a ACLs: {add_acl.stderr.strip()}")
+        try:
+            self.assertEqual(os.stat(self.path).st_mode & 0o777, 0o600)
+            self.assertEqual(resolve_sre_token(self.config, env={}), "")
+        finally:
+            subprocess.run(
+                ["chmod", "-N", str(self.path)],
+                stdin=subprocess.DEVNULL,
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+        self.assertEqual(resolve_sre_token(self.config, env={}), "private-token")
+
 
 class PayloadTests(unittest.TestCase):
     def test_summary_normalizes_redacts_and_truncates(self):
@@ -115,7 +170,7 @@ class PayloadTests(unittest.TestCase):
         self.assertEqual(payload["status"], "resolved")
         self.assertEqual(payload["severity"], "info")
         self.assertEqual(payload["plane"], "host")
-        self.assertEqual(payload["target_ref"], "host:edge-a")
+        self.assertEqual(payload["target_ref"], "edge-a")
         self.assertEqual(payload["host_name"], "edge-a")
         self.assertEqual(payload["symptom_class"], "compute.remote_env_error")
         self.assertEqual(payload["raw_summary"], "remote transport restored")
@@ -163,6 +218,34 @@ class PayloadTests(unittest.TestCase):
         self.assertEqual(payload["labels"]["event_id"], "hf-sre-123456789abc")
         encoded = json.dumps(payload).encode("utf-8")
         self.assertLessEqual(len(encoded), MAX_PAYLOAD_BYTES)
+
+    def test_map_sre_target_handles_plain_and_scoped_aegisfleet_refs(self):
+        self.assertEqual(map_sre_target("worker-a"), ("worker-a", "worker-a"))
+        self.assertEqual(map_sre_target("worker-a", {"worker-a": "edge-a"}), ("edge-a", "edge-a"))
+        self.assertEqual(map_sre_target(" worker-a ", {"worker-a": " edge-a "}), ("edge-a", "edge-a"))
+        self.assertEqual(
+            map_sre_target("u1", {"u1": "host:host/tailscale-linux-nodes/linux-node-ubuntu1"}),
+            ("linux-node-ubuntu1", "host:host/tailscale-linux-nodes/linux-node-ubuntu1"),
+        )
+        self.assertEqual(
+            map_sre_target("gpu1", {"gpu1": "host:win-gpu-node-4090"}),
+            ("win-gpu-node-4090", "host:win-gpu-node-4090"),
+        )
+        self.assertEqual(map_sre_target(""), ("unknown", "unknown"))
+        self.assertEqual(map_sre_target("   "), ("unknown", "unknown"))
+        self.assertEqual(map_sre_target("u1", {"u1": "host:"}), ("u1", "host:"))
+        self.assertEqual(map_sre_target("u1", {"u1": "host:///"}), ("u1", "host:///"))
+
+    def test_payload_preserves_full_scoped_target_ref_and_tail_host_name(self):
+        target = "host:host/tailscale-linux-nodes/linux-node-ubuntu1"
+        payload = build_alert_payload(
+            host_alias="u1",
+            symptom_class="compute.remote_env_error",
+            node_map={"u1": target},
+        )
+        self.assertEqual(payload["host_name"], "linux-node-ubuntu1")
+        self.assertEqual(payload["target_ref"], target)
+        self.assertEqual(payload["labels"]["node_alias"], "u1")
 
 
 class WebhookHandler(BaseHTTPRequestHandler):
@@ -261,7 +344,7 @@ class ReporterTests(unittest.TestCase):
         self.assertEqual(first["status"], "firing")
         self.assertEqual(first["severity"], "warning")
         self.assertEqual(first["symptom_class"], "compute.remote_env_error")
-        self.assertEqual(first["target_ref"], "host:edge-a")
+        self.assertEqual(first["target_ref"], "edge-a")
         self.assertEqual(first["labels"]["event_id"], opened.event_id)
         duplicate = reporter.report_circuit_opened(" worker-a ", "still failing", slot=3)
         self.assertEqual(
@@ -411,12 +494,386 @@ class ReporterTests(unittest.TestCase):
             self.assertEqual(payload["severity"], "warning")
             self.assertEqual(payload["metrics"]["issue_count"], len(payload["labels"]["issues"].split(",")))
         self.assertEqual(first["host_name"], "edge-a")
-        self.assertIn("offline", first["labels"]["issues"].split(","))
+        self.assertEqual(first["labels"]["issues"], "offline")
+        self.assertEqual(first["metrics"]["issue_count"], 1)
+        self.assertNotIn("slots_full", first["raw_summary"])
+        self.assertNotIn("slots_full", first["labels"]["issues"])
         self.assertEqual(second["labels"]["issues"], "insufficient_memory,missing_capabilities")
         self.assertTrue(self.server.requests.empty())
         enabled = self.make_reporter(notify_on_doctor=True)
         self.assertTrue(enabled.report_doctor_issues(rows[-1:])[0].ok)
         self.assertEqual(self.take_alert()["host_name"], "worker-b")
+
+    def test_doctor_strips_repeated_slots_full_from_mixed_issues(self):
+        rows = [
+            {
+                "host_alias": "worker-a",
+                "ready": False,
+                "issues": ["slots_full", "insufficient_memory", "slots_full", "insufficient_disk"],
+            },
+        ]
+        reporter = self.make_reporter(notify_on_doctor=True)
+        results = reporter.report_doctor_issues(rows)
+        self.assertEqual(len(results), 1)
+        self.assertTrue(results[0].ok)
+        payload = self.take_alert()
+        self.assertEqual(payload["labels"]["issues"], "insufficient_memory,insufficient_disk")
+        self.assertEqual(payload["metrics"]["issue_count"], 2)
+        self.assertNotIn("slots_full", payload["raw_summary"])
+        self.assertNotIn("slots_full", payload["labels"]["issues"])
+        self.assertTrue(self.server.requests.empty())
+
+    def test_reporter_preserves_full_scoped_target_ref_and_redacts_token(self):
+        scoped_target = "host:host/tailscale-linux-nodes/linux-node-ubuntu1"
+        reporter = self.make_reporter(
+            node_map={
+                "u1": scoped_target,
+                "secret-host": f"host:host/scope/node-{TOKEN}",
+            },
+        )
+        opened = reporter.report_circuit_opened("u1", "SSH failed")
+        self.assertTrue(opened.ok)
+        payload = self.take_alert()
+        self.assertEqual(payload["host_name"], "linux-node-ubuntu1")
+        self.assertEqual(payload["target_ref"], scoped_target)
+
+        leaked_target = reporter.report_circuit_opened("secret-host", "SSH failed")
+        self.assertTrue(leaked_target.ok)
+        redacted = self.take_alert()
+        self.assertEqual(redacted["host_name"], "node-[REDACTED]")
+        self.assertEqual(redacted["target_ref"], "host:host/scope/node-[REDACTED]")
+
+    def test_sync_only_reporter_does_not_spawn_worker_thread(self):
+        reporter = self.make_reporter()
+        self.assertEqual(reporter._max_queue_size, DEFAULT_MAX_QUEUE_SIZE)
+        self.assertTrue(reporter.report_circuit_opened("worker-a", "SSH failed").ok)
+        self.take_alert()
+        self.assertTrue(reporter.report_circuit_recovered("worker-a").ok)
+        self.take_alert()
+        self.assertIsNone(reporter._worker_thread)
+        self.assertTrue(reporter.flush(timeout=0.0))
+
+    def test_async_dispatch_is_non_blocking_and_flushes_on_completion(self):
+        reporter = self.make_reporter(timeout_secs=5)
+        release = threading.Event()
+        self.server.responses.put((202, b"", release))
+        try:
+            start = time.monotonic()
+            result = reporter.report_circuit_opened("worker-a", "SSH failed", async_send=True)
+            elapsed = time.monotonic() - start
+            self.assertLess(elapsed, 0.2)
+            self.assertTrue(result.ok)
+            self.assertFalse(result.skipped)
+            self.assertEqual(result.status_code, 0)
+            self.assertEqual(result.reason, "queued")
+            self.assertRegex(result.event_id, r"^hf-sre-[0-9a-f]{12}$")
+
+            alert = self.take_alert()
+            self.assertEqual(alert["status"], "firing")
+            self.assertEqual(alert["labels"]["event_id"], result.event_id)
+            self.assertFalse(reporter.flush(timeout=0.05))
+        finally:
+            release.set()
+        self.assertTrue(reporter.flush(timeout=2.0))
+        self.assertEqual(reporter.stats(), {"sent": 1, "failed": 0, "suppressed": 0})
+
+    def test_async_preserves_strict_order_firing_resolved_firing(self):
+        reporter = self.make_reporter(timeout_secs=5)
+        release = threading.Event()
+        self.server.responses.put((202, b"", release))
+        try:
+            r1 = reporter.report_circuit_opened("worker-a", "outage 1", async_send=True)
+            r2 = reporter.report_circuit_recovered("worker-a", async_send=True)
+            r3 = reporter.report_circuit_opened("worker-a", "outage 2", async_send=True)
+
+            self.assertTrue(r1.ok and not r1.skipped and r1.reason == "queued")
+            self.assertTrue(r2.ok and not r2.skipped and r2.reason == "queued")
+            self.assertTrue(r3.ok and not r3.skipped and r3.reason == "queued")
+            self.assertEqual(r2.event_id, r1.event_id)
+            self.assertNotEqual(r3.event_id, r1.event_id)
+
+            first = self.take_alert()
+            self.assertTrue(self.server.requests.empty())
+        finally:
+            release.set()
+
+        self.assertTrue(reporter.flush(timeout=3.0))
+        second = self.take_alert()
+        third = self.take_alert()
+        self.assertTrue(self.server.requests.empty())
+        self.assertEqual(
+            [
+                (first["status"], first["labels"]["event_id"]),
+                (second["status"], second["labels"]["event_id"]),
+                (third["status"], third["labels"]["event_id"]),
+            ],
+            [
+                ("firing", r1.event_id),
+                ("resolved", r1.event_id),
+                ("firing", r3.event_id),
+            ],
+        )
+        self.assertEqual(reporter.stats(), {"sent": 3, "failed": 0, "suppressed": 0})
+
+    def test_async_duplicate_open_is_suppressed_with_same_event_id(self):
+        reporter = self.make_reporter(timeout_secs=5)
+        release = threading.Event()
+        self.server.responses.put((202, b"", release))
+        try:
+            first = reporter.report_circuit_opened("worker-a", "outage 1", async_send=True)
+            duplicate = reporter.report_circuit_opened(" worker-a ", "still failing", async_send=True)
+            self.assertEqual(
+                duplicate,
+                SreAlertResult(ok=True, skipped=True, event_id=first.event_id, reason="already_open"),
+            )
+            self.take_alert()
+        finally:
+            release.set()
+        self.assertTrue(reporter.flush(timeout=2.0))
+        self.assertTrue(self.server.requests.empty())
+        self.assertEqual(reporter.stats(), {"sent": 1, "failed": 0, "suppressed": 1})
+
+    def test_async_http_failure_rolls_back_only_matching_event_id(self):
+        # Case 1: failed firing alert clears open edge so a later open can retry.
+        reporter = self.make_reporter()
+        self.server.responses.put((500, b"", None))
+        failed = reporter.report_circuit_opened("worker-a", "outage 1", async_send=True)
+        self.assertTrue(failed.ok and failed.reason == "queued")
+        self.assertTrue(reporter.flush(timeout=2.0))
+        self.assertEqual(self.take_alert()["labels"]["event_id"], failed.event_id)
+        self.assertEqual(reporter.report_circuit_recovered("worker-a").reason, "not_open")
+        retry = reporter.report_circuit_opened("worker-a", "retry", async_send=True)
+        self.assertTrue(retry.ok and retry.reason == "queued")
+        self.assertNotEqual(retry.event_id, failed.event_id)
+        self.assertTrue(reporter.flush(timeout=2.0))
+        self.assertEqual(self.take_alert()["labels"]["event_id"], retry.event_id)
+        self.assertEqual(reporter.stats(), {"sent": 1, "failed": 1, "suppressed": 0})
+
+        # Case 2: failed E1 must NOT clobber newer E2 after recover + reopen while E1 was in flight.
+        reporter2 = self.make_reporter(timeout_secs=5)
+        release = threading.Event()
+        self.server.responses.put((500, b"", release))
+        try:
+            e1 = reporter2.report_circuit_opened("worker-a", "outage 1", async_send=True)
+            first = self.take_alert()
+            self.assertEqual(first["labels"]["event_id"], e1.event_id)
+            rec = reporter2.report_circuit_recovered("worker-a", async_send=True)
+            e2 = reporter2.report_circuit_opened("worker-a", "outage 2", async_send=True)
+            self.assertEqual(rec.event_id, e1.event_id)
+            self.assertNotEqual(e2.event_id, e1.event_id)
+        finally:
+            release.set()
+        self.assertTrue(reporter2.flush(timeout=3.0))
+        second = self.take_alert()
+        third = self.take_alert()
+        self.assertEqual((second["status"], second["labels"]["event_id"]), ("resolved", e1.event_id))
+        self.assertEqual((third["status"], third["labels"]["event_id"]), ("firing", e2.event_id))
+
+        dup = reporter2.report_circuit_opened("worker-a", "still down")
+        self.assertEqual(dup, SreAlertResult(ok=True, skipped=True, event_id=e2.event_id, reason="already_open"))
+        rec2 = reporter2.report_circuit_recovered("worker-a")
+        self.assertTrue(rec2.ok)
+        self.assertEqual(rec2.event_id, e2.event_id)
+        fourth = self.take_alert()
+        self.assertEqual((fourth["status"], fourth["labels"]["event_id"]), ("resolved", e2.event_id))
+        self.assertEqual(reporter2.stats(), {"sent": 3, "failed": 1, "suppressed": 1})
+
+    def test_async_bounded_queue_rejects_overflow_without_sticking_open_state(self):
+        reporter = SreReporter(
+            {
+                "url": self.url,
+                "enabled": True,
+                "token_env": TOKEN_ENV,
+                "timeout_secs": 5,
+            },
+            env={TOKEN_ENV: TOKEN},
+            max_queue_size=2,
+        )
+        release = threading.Event()
+        self.server.responses.put((202, b"", release))
+        try:
+            r1 = reporter.report_circuit_opened("worker-1", "err 1", async_send=True)
+            self.assertTrue(r1.ok and r1.reason == "queued")
+            # Wait until worker pops worker-1 and blocks in HTTP handler.
+            self.assertEqual(self.take_alert()["host_name"], "worker-1")
+
+            r2 = reporter.report_circuit_opened("worker-2", "err 2", async_send=True)
+            r3 = reporter.report_circuit_opened("worker-3", "err 3", async_send=True)
+            r4 = reporter.report_circuit_opened("worker-4", "err 4", async_send=True)
+            self.assertTrue(r2.ok and r2.reason == "queued")
+            self.assertTrue(r3.ok and r3.reason == "queued")
+            self.assertFalse(r4.ok)
+            self.assertFalse(r4.skipped)
+            self.assertEqual(r4.reason, "queue_full")
+            self.assertEqual(r4.error, "SRE alert queue full")
+            self.assertEqual(reporter.report_circuit_recovered("worker-4").reason, "not_open")
+        finally:
+            release.set()
+
+        self.assertTrue(reporter.flush(timeout=3.0))
+        self.assertEqual(
+            [self.take_alert()["host_name"], self.take_alert()["host_name"]],
+            ["worker-2", "worker-3"],
+        )
+        retry = reporter.report_circuit_opened("worker-4", "err 4 retry", async_send=True)
+        self.assertTrue(retry.ok and retry.reason == "queued")
+        self.assertTrue(reporter.flush(timeout=2.0))
+        self.assertEqual(self.take_alert()["host_name"], "worker-4")
+        self.assertEqual(reporter.stats(), {"sent": 4, "failed": 1, "suppressed": 0})
+
+        # max_queue_size <= 0 clamps to 1, and recovery on queue_full still clears the open edge.
+        clamped = SreReporter(
+            {"url": self.url, "enabled": True, "token_env": TOKEN_ENV, "timeout_secs": 5},
+            env={TOKEN_ENV: TOKEN},
+            max_queue_size=0,
+        )
+        self.assertEqual(clamped._max_queue_size, 1)
+        release2 = threading.Event()
+        self.server.responses.put((202, b"", release2))
+        try:
+            a1 = clamped.report_circuit_opened("worker-a", "err 1", async_send=True)
+            self.assertEqual(self.take_alert()["labels"]["event_id"], a1.event_id)
+            a2 = clamped.report_circuit_opened("worker-b", "err 2", async_send=True)
+            self.assertTrue(a2.ok and a2.reason == "queued")
+            overflow_rec = clamped.report_circuit_recovered("worker-a", async_send=True)
+            self.assertFalse(overflow_rec.ok)
+            self.assertFalse(overflow_rec.skipped)
+            self.assertEqual(overflow_rec.event_id, a1.event_id)
+            self.assertEqual(overflow_rec.reason, "queue_full")
+            self.assertEqual(clamped.report_circuit_recovered("worker-a").reason, "not_open")
+        finally:
+            release2.set()
+        self.assertTrue(clamped.flush(timeout=2.0))
+        self.assertEqual(self.take_alert()["labels"]["event_id"], a2.event_id)
+        self.assertEqual(clamped.stats(), {"sent": 2, "failed": 1, "suppressed": 0})
+
+    def test_mixed_async_open_and_sync_recover_preserves_order(self):
+        reporter = self.make_reporter(timeout_secs=5)
+        release = threading.Event()
+        self.server.responses.put((202, b"", release))
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            opened = reporter.report_circuit_opened("worker-a", "outage 1", async_send=True)
+            try:
+                first = self.take_alert()
+                self.assertEqual((first["status"], first["labels"]["event_id"]), ("firing", opened.event_id))
+                rec_fut = pool.submit(reporter.report_circuit_recovered, "worker-a")
+                deadline = time.monotonic() + 2.0
+                while time.monotonic() < deadline:
+                    with reporter._lock:
+                        if ("worker-a", "compute.remote_env_error") not in reporter._open_events:
+                            break
+                    time.sleep(0.005)
+                self.assertFalse(rec_fut.done())
+                self.assertTrue(self.server.requests.empty())
+            finally:
+                release.set()
+            recovered = rec_fut.result(timeout=3)
+        self.assertTrue(reporter.flush(timeout=2.0))
+        self.assertTrue(recovered.ok)
+        self.assertEqual(recovered.event_id, opened.event_id)
+        second = self.take_alert()
+        self.assertEqual((second["status"], second["labels"]["event_id"]), ("resolved", opened.event_id))
+        self.assertTrue(self.server.requests.empty())
+        self.assertEqual(reporter.stats(), {"sent": 2, "failed": 0, "suppressed": 0})
+
+    def test_concurrent_sync_recover_and_reopen_preserve_strict_wire_order(self):
+        reporter = self.make_reporter(timeout_secs=5)
+        release = threading.Event()
+        self.server.responses.put((202, b"", release))
+        key = ("worker-a", "compute.remote_env_error")
+        with ThreadPoolExecutor(max_workers=3) as pool:
+            first_fut = pool.submit(reporter.report_circuit_opened, "worker-a", "outage 1")
+            try:
+                first = self.take_alert()
+                e1 = first["labels"]["event_id"]
+
+                rec_fut = pool.submit(reporter.report_circuit_recovered, "worker-a")
+                deadline = time.monotonic() + 2.0
+                while time.monotonic() < deadline:
+                    with reporter._lock:
+                        if key not in reporter._open_events:
+                            break
+                    time.sleep(0.005)
+                with reporter._lock:
+                    self.assertNotIn(key, reporter._open_events)
+
+                reopen_fut = pool.submit(reporter.report_circuit_opened, "worker-a", "outage 2")
+                deadline = time.monotonic() + 2.0
+                while time.monotonic() < deadline:
+                    with reporter._lock:
+                        if key in reporter._open_events:
+                            break
+                    time.sleep(0.005)
+                with reporter._lock:
+                    e2 = reporter._open_events.get(key)
+                self.assertIsNotNone(e2)
+                self.assertNotEqual(e2, e1)
+                self.assertFalse(first_fut.done())
+                self.assertFalse(rec_fut.done())
+                self.assertFalse(reopen_fut.done())
+                self.assertTrue(self.server.requests.empty())
+            finally:
+                release.set()
+
+            r1 = first_fut.result(timeout=3)
+            r2 = rec_fut.result(timeout=3)
+            r3 = reopen_fut.result(timeout=3)
+
+        self.assertTrue(r1.ok and not r1.skipped)
+        self.assertTrue(r2.ok and not r2.skipped)
+        self.assertTrue(r3.ok and not r3.skipped)
+        self.assertEqual(r1.event_id, e1)
+        self.assertEqual(r2.event_id, e1)
+        self.assertEqual(r3.event_id, e2)
+        second = self.take_alert()
+        third = self.take_alert()
+        self.assertTrue(self.server.requests.empty())
+        self.assertEqual(
+            [
+                (first["status"], first["labels"]["event_id"]),
+                (second["status"], second["labels"]["event_id"]),
+                (third["status"], third["labels"]["event_id"]),
+            ],
+            [
+                ("firing", e1),
+                ("resolved", e1),
+                ("firing", e2),
+            ],
+        )
+        self.assertEqual(reporter.stats(), {"sent": 3, "failed": 0, "suppressed": 0})
+
+    def test_async_worker_survives_unexpected_opener_exception(self):
+        calls = {"count": 0}
+
+        class _OkResponse:
+            status = 202
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *args):
+                return False
+
+        def flaky_opener(_request, *, timeout):
+            calls["count"] += 1
+            if calls["count"] == 1:
+                raise RuntimeError("unexpected opener crash")
+            return _OkResponse()
+
+        reporter = SreReporter(
+            {"enabled": True, "url": self.url, "token_env": TOKEN_ENV},
+            opener=flaky_opener,
+            env={TOKEN_ENV: TOKEN},
+        )
+        first = reporter.report_circuit_opened("worker-a", "err 1", async_send=True)
+        self.assertTrue(first.ok and first.reason == "queued")
+        self.assertTrue(reporter.flush(timeout=2.0))
+        self.assertEqual(reporter.report_circuit_recovered("worker-a").reason, "not_open")
+
+        second = reporter.report_circuit_opened("worker-a", "err 2", async_send=True)
+        self.assertTrue(second.ok and second.reason == "queued")
+        self.assertTrue(reporter.flush(timeout=2.0))
+        self.assertEqual(reporter.stats(), {"sent": 1, "failed": 1, "suppressed": 0})
 
     def test_connectivity_alert_is_resolved_info_and_ignores_open_state(self):
         reporter = self.make_reporter()
