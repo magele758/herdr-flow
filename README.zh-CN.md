@@ -334,7 +334,7 @@ hflow ui --run "$RUN_ID"                       # 127.0.0.1 交互式 SVG + SSE
 
 - **实时发现 + 贝叶斯经验可靠度**：并发探测本机已安装 CLI 的模型目录（`$HFLOW_HOME/model-catalog.json`，TTL 6 小时），基于 7 天滚动窗口做指数衰减评分（半衰期 3.5 天、先验 `0.75`），自动下调退化模型顺位，同时维持跨族异构覆盖并标注配额桶。
 - **槽位固定与零改源码扩展**：支持固定槽位（`model_stack.pins`），也支持自由新增执行器、模型、槽位与档位池；显式 `model_stack.tiers` 成员归属（按 `high` > `mid` > `low` 优先，忽略 `audit`）决定各槽位的生效档位，并优先于 `model_stack.slots.<slot>.tier`。
-- **本机可视化配置中心（`hflow config`、`hflow config ui` 或 `hflow ui` 的 `/config`）**提供 **4 个标签页**。「执行器与可用模型」包含执行性能档位（Balanced / Turbo）、Worker 默认视图 `hidden|split|tabs`、自主交付配置与计算池（Compute Pool）设置卡片，同时展示执行器清单来源与弃用/拒收旗标。其余三页为「逻辑槽位与档位池」、「仓库 Rules 插件（只读）」和「视觉验证」。「逻辑槽位与档位池」展示生效档位并保存已编辑的档位池。保存时按生效 `high` / `mid` / `low` 档位同步已有 `model_stack.slots` 条目的 `tier`；若槽位从全部显式池移除，则自动恢复其默认档位；未涉及槽位沿用自身配置档位。各页顶部均附只读「模型漂移」与「适配事件」横幅。界面与[完整 13 个 CLI 子命令](#参考手册)共用本机 `$HFLOW_HOME/config.json`，更新以原子方式写入。
+- **本机可视化配置中心（`hflow config`、`hflow config ui` 或 `hflow ui` 的 `/config`）**提供 **4 个标签页**。「执行器与可用模型」包含执行性能档位（Balanced / Turbo）、Worker 默认视图 `hidden|split|tabs`、自主交付配置与计算池（Compute Pool）设置卡片，同时展示执行器清单来源与弃用/拒收旗标。其余三页为「逻辑槽位与档位池」、「仓库 Rules 插件（只读）」和「视觉验证」。「逻辑槽位与档位池」展示生效档位并保存已编辑的档位池。保存时按生效 `high` / `mid` / `low` 档位同步已有 `model_stack.slots` 条目的 `tier`；若槽位从全部显式池移除，则自动恢复其默认档位；未涉及槽位沿用自身配置档位。各页顶部均附只读「模型漂移」与「适配事件」横幅。界面与[完整 14 个 CLI 子命令](#参考手册)共用本机 `$HFLOW_HOME/config.json`，更新以原子方式写入。
 - **无感切换 AGY 账号与本机 Herdr 批量重载（`hflow agy-switch`）**：仅调用官方 OAuth 切号流程（`agy logout` / `agy login --no-browser` / `agy usage`，绝不触碰 Keychain），登录成功后对符合条件的本机 Shell 托管 Herdr `agy` 终端执行优雅批量退出与原地重载（检测到进程会话 UUID 时以 `agy -r <uuid>` 精准恢复以防同目录多标签页串会话，否则回退 `agy -c`）。默认安全跳过 `working`、`blocked`、`hf-*`、当前终端自身与远端会话；支持 `--dry-run`、`--reload-only`、`--include-working`、`--continue-only`、`--no-reload`、`-f`、`--json`，也可在 `~/.zshrc` 添加可选薄封装 `agy-switch() { hflow agy-switch "$@"; }`。
 
 ```bash
@@ -647,7 +647,7 @@ hflow ui --run "$RUN_ID"
 | 可视化观测 | `hflow ui` | 本机回环 Web UI（`127.0.0.1`，SVG + SSE + `/config` + 视频检查器） |
 | 模型与规则 | `hflow models` | `show` · `refresh` · `list` · `pin` · `unpin` · `stats` · `doctor` · `diff` |
 | 模型与规则 | `hflow executors` | `list` · `show` · `probe`（默认 `--sandbox shadow`，支持 `--model`）· `events`（6-CLI 声明式清单、只读探针与漂移事件） |
-| 模型与规则 | `hflow config` | `ui`（默认可视化配置中心）· `show` · `set-executor` · `add-model` · `remove-model` · `set-slot` · `delete-slot` · `restore-slot` · `set-ui-verify` · `set-view` · `set-profile` · `set-delivery` · `set-compute` |
+| 模型与规则 | `hflow config` | `ui`（默认可视化配置中心）· `show` · `set-executor` · `add-model` · `remove-model` · `set-slot` · `delete-slot` · `restore-slot` · `set-ui-verify` · `set-view` · `set-profile` · `set-delivery` · `set-compute` · `set-sre` |
 | 模型与规则 | `hflow rules` | `list` · `match` · `show` · `check` · `init` · `init-delivery` |
 | 模型与规则 | `hflow cursor-models` | 列出 `cursor-agent` 本机可用模型 ID |
 | 模型与规则 | `hflow agy-switch` | 官方 `agy` OAuth 切号（`logout` / `login --no-browser` / `usage`）+ 本机 Shell 托管 Herdr `agy` 终端优雅原地重载（`agy -r <uuid>` / `agy -c`；`--dry-run`、`--reload-only`、`--include-working`、`--continue-only`、`--no-reload`、`-f`、`--json`） |
