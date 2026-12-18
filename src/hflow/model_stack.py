@@ -2526,8 +2526,6 @@ def _probe_version(run_cmd: Callable[..., Any], binary: str, *, env: Mapping[str
         text = strip_ansi_and_invisibles(out or err).strip()
         if rc == 0 and text:
             return text.splitlines()[0].strip()[:80]
-    except _CatalogProbeUnprotected:
-        raise
     except Exception:
         pass
     return ""
@@ -2619,46 +2617,6 @@ def _parse_omp_config_default_model(text: str) -> str:
             if scalar and scalar not in {"|", ">", "|-", ">-", "|+", ">+"}:
                 return scalar
     return top_level.get("defaultModel") or top_level.get("default_model") or ""
-
-
-_OMP_AGENT_FILES = (
-    "models.yml", "models.yaml", "models.json",
-    "config.yml", "config.yaml", "config.json",
-    "agent.db",
-)
-
-
-def _seed_omp_probe_agent(host_env: Mapping[str, str], probe_env: Mapping[str, str]) -> None:
-    """Copy the host OMP agent config into the shadow dir the probe actually reads."""
-    destinations: list[Path] = []
-    for key in ("OMP_CODING_AGENT_DIR",):
-        raw = str(probe_env.get(key) or "").strip()
-        if raw:
-            destinations.append(Path(raw).expanduser())
-    raw_home = str(probe_env.get("OMP_HOME") or "").strip()
-    if raw_home:
-        destinations.append(Path(raw_home).expanduser() / "agent")
-    src = _resolve_omp_agent_dir(env=host_env)
-    if src is None or not src.is_dir():
-        return
-    try:
-        src_resolved = src.resolve()
-    except OSError:
-        src_resolved = src
-    for dst in destinations:
-        try:
-            if dst.resolve() == src_resolved:
-                continue
-        except OSError:
-            pass
-        dst.mkdir(parents=True, exist_ok=True)
-        for name in _OMP_AGENT_FILES:
-            file = src / name
-            try:
-                if file.is_file() and file.stat().st_size <= 50 * 1024 * 1024:
-                    shutil.copy2(file, dst / name)
-            except OSError:
-                continue
 
 
 def _read_omp_default_model(
@@ -2828,108 +2786,6 @@ def _anchor_entry_ttl(entry: CliCatalogEntry, previous_updated_at: str) -> CliCa
     return replace(entry, discovered_at=previous_updated_at)
 
 
-def _catalog_probe_env(cli: str, host_env: Mapping[str, str], probe_root: Path) -> dict[str, str]:
-    """Shadow CLI homes so catalog probes cannot inherit or write the host config directory."""
-    from . import shadow_sandbox
-
-    raw_home = str(host_env.get("HFLOW_HOME") or "").strip()
-    hflow_home = Path(raw_home).expanduser() if raw_home else None
-    probed = shadow_sandbox.build_shadow_env(cli, probe_root, base_env=host_env, hflow_home=hflow_home)
-    probed["NO_UPDATE_NOTIFIER"] = "1"
-    return probed
-
-
-def _snapshot_catalog_probe_host(cli: str, host_env: Mapping[str, str]) -> dict[str, Any] | None:
-    """Snapshot the host CLI home a probe must not modify. Empty caller envs do not walk the login home."""
-    from . import shadow_sandbox
-
-    if host_env is os.environ:
-        real_home: Path | None = Path.home()
-    else:
-        raw_home = str(host_env.get("HOME") or "").strip()
-        real_home = Path(raw_home).expanduser() if raw_home else None
-    if real_home is None:
-        real_home = Path(tempfile.gettempdir()) / "hflow-catalog-probe-anchor"
-    raw_hf = str(host_env.get("HFLOW_HOME") or "").strip()
-    hflow_home = Path(raw_hf).expanduser() if raw_hf else None
-    try:
-        return shadow_sandbox.snapshot_host_cli_home_meta(
-            cli,
-            real_home=real_home,
-            base_env=host_env,
-            hflow_home=hflow_home,
-        )
-    except Exception:
-        return None
-
-
-_VOLATILE_PROBE_PARTS = frozenset({
-    "logs", "sessions", "cache", "caches", "tmp", "temp", "memtrace", "process-records",
-})
-_VOLATILE_PROBE_SUFFIXES = (
-    ".lock", ".jsonl", ".db-shm", ".db-wal", ".db-journal",
-)
-_VOLATILE_PROBE_NAMES = frozenset({"experiments_remote.json"})
-
-
-def _volatile_probe_rel(path: str) -> bool:
-    """Ignore live CLI logs, sessions, traces, and sqlite sidecars updated by a concurrent host process."""
-    parts = [part for part in str(path).split("/") if part]
-    if not parts:
-        return False
-    if any(part in _VOLATILE_PROBE_PARTS for part in parts):
-        return True
-    name = parts[-1]
-    return name in _VOLATILE_PROBE_NAMES or name.endswith(_VOLATILE_PROBE_SUFFIXES)
-
-
-def _classify_probe_diff(
-    before: Mapping[str, Any],
-    after: Mapping[str, Any],
-) -> tuple[bool, bool, list[tuple[str, str]]]:
-    """Split a snapshot diff into noise and observed durable writes.
-
-    A truncated walk omits files. A path missing from either side is an observation gap,
-    not evidence of a write. Only metadata that both snapshots recorded can change.
-    """
-    volatile = False
-    changes: list[tuple[str, str]] = []
-    truncated = bool(before.get("truncated")) or bool(after.get("truncated"))
-    home = str(before.get("cli_home") or after.get("cli_home") or "")
-    b_entries = before.get("entries") if isinstance(before.get("entries"), Mapping) else {}
-    a_entries = after.get("entries") if isinstance(after.get("entries"), Mapping) else {}
-    keys = set(b_entries) & set(a_entries) if truncated else set(b_entries) | set(a_entries)
-    for key in keys:
-        if b_entries.get(key) == a_entries.get(key):
-            continue
-        if _volatile_probe_rel(str(key)):
-            volatile = True
-            continue
-        if home:
-            changes.append((home, str(key)))
-    b_extra = before.get("extra") if isinstance(before.get("extra"), Mapping) else {}
-    a_extra = after.get("extra") if isinstance(after.get("extra"), Mapping) else {}
-    extra_keys = set(b_extra) & set(a_extra) if truncated else set(b_extra) | set(a_extra)
-    for key in extra_keys:
-        bv = b_extra.get(key)
-        av = a_extra.get(key)
-        if isinstance(bv, Mapping) and isinstance(av, Mapping) and ("entries" in bv or "entries" in av):
-            nested_volatile, _nested_durable, nested_changes = _classify_probe_diff(
-                bv if isinstance(bv, Mapping) else {},
-                av if isinstance(av, Mapping) else {},
-            )
-            volatile = volatile or nested_volatile
-            changes.extend(nested_changes)
-            continue
-        if bv == av or _volatile_probe_rel(str(key)):
-            if bv != av:
-                volatile = True
-            continue
-        if home:
-            changes.append((home, str(key)))
-    return volatile, bool(changes), changes
-
-
 def _iso_utc_from_timestamp(when: float) -> str:
     return time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(when))
 
@@ -2962,106 +2818,20 @@ def _rewind_failed_probe_clock(
     return replace(entry, discovered_at=stamp, source_mtimes=dict(old_entry.source_mtimes))
 
 
-_HOST_BACKUP_MAX_FILES = 400
-_HOST_BACKUP_MAX_BYTES = 8 * 1024 * 1024
-
-
-def _host_snapshot_roots(snapshot: Mapping[str, Any] | None) -> list[Path]:
-    """Return host CLI directories recorded in a probe snapshot."""
-    if not isinstance(snapshot, Mapping):
-        return []
-    roots: list[Path] = []
-
-    def _add(raw: object) -> None:
-        text = str(raw or "").strip()
-        if not text:
-            return
-        path = Path(text)
-        if path not in roots:
-            roots.append(path)
-
-    _add(snapshot.get("cli_home"))
-    extra = snapshot.get("extra")
-    if isinstance(extra, Mapping):
-        for value in extra.values():
-            if isinstance(value, Mapping):
-                _add(value.get("cli_home"))
-    return roots
-
-
-def _backup_host_roots(roots: Sequence[Path], backup_dir: Path) -> bool:
-    """Copy a small host tree so a probe can roll back writes. Oversized trees are not marked complete."""
-    count = 0
-    total = 0
-    for index, root in enumerate(roots):
-        if not root.exists() or not root.is_dir():
-            continue
-        for current, _dirnames, filenames in os.walk(root, followlinks=False):
-            for name in filenames:
-                src = Path(current) / name
-                try:
-                    if src.is_symlink() or not src.is_file():
-                        continue
-                    size = src.stat().st_size
-                except OSError:
-                    continue
-                count += 1
-                total += size
-                if count > _HOST_BACKUP_MAX_FILES or total > _HOST_BACKUP_MAX_BYTES:
-                    return False
-                rel = src.relative_to(root)
-                dest = backup_dir / str(index) / rel
-                dest.parent.mkdir(parents=True, exist_ok=True)
-                shutil.copy2(src, dest)
-    backup_dir.mkdir(parents=True, exist_ok=True)
-    (backup_dir / ".complete").write_text("ok", encoding="utf-8")
-    return True
-
-
-def _restore_host_roots(
-    roots: Sequence[Path],
-    backup_dir: Path,
-    changes: Sequence[tuple[str, str]],
-) -> None:
-    """Roll back only the observed durable paths. Unrelated files stay as the host left them."""
-    if not (backup_dir / ".complete").is_file():
-        return
-    root_index = {str(path): index for index, path in enumerate(roots)}
-    for home, rel_text in changes:
-        index = root_index.get(str(home))
-        if index is None or _volatile_probe_rel(rel_text):
-            continue
-        root = roots[index]
-        rel = Path(rel_text)
-        saved = backup_dir / str(index) / rel
-        dest = root / rel
-        if saved.is_file():
-            dest.parent.mkdir(parents=True, exist_ok=True)
-            shutil.copy2(saved, dest)
-            continue
-        if dest.is_symlink() or not dest.is_file():
-            continue
-        dest.unlink(missing_ok=True)
-
-
-class _CatalogProbeUnprotected(Exception):
-    """Raised when a probe without a backup would run outside sandbox-exec."""
-
-
-def _durable_host_changes(
-    before: Mapping[str, Any] | None,
-    after: Mapping[str, Any] | None,
-) -> list[tuple[str, str]]:
-    """Observed durable host paths. Truncation hides files outside both snapshots."""
-    if before is None or after is None:
-        return []
-    from . import shadow_sandbox
-
-    comparison = shadow_sandbox.compare_host_cli_home_meta(before, after)
-    if comparison.get("host_untouched"):
-        return []
-    _volatile, _durable, changes = _classify_probe_diff(before, after)
-    return changes
+def _build_discovery_probe_env(
+    norm_cli: str,
+    host_env: Mapping[str, str],
+    *,
+    manifest_home: Path | None = None,
+) -> dict[str, str]:
+    """Build non-intrusive discovery env preserving host auth while suppressing CLI auto-updates."""
+    probe_env = dict(host_env)
+    probe_env["NO_UPDATE_NOTIFIER"] = "1"
+    manifest = executor_manifest.get_executor_manifest(norm_cli, hflow_home=manifest_home)
+    if manifest is not None:
+        for env_k, env_v in dict(manifest.isolation.disable_autoupdate_env or {}).items():
+            probe_env[str(env_k)] = str(env_v)
+    return probe_env
 
 
 def discover_cli(
@@ -3095,59 +2865,19 @@ def discover_cli(
             error=f"Executable not found: {norm_cli}",
         ))
 
-    probe_root = Path(tempfile.mkdtemp(prefix="hflow-catalog-probe-"))
-    backup_dir = probe_root / "host-backup"
-    roots: list[Path] = []
-    backed_up = False
-    try:
-        before = _snapshot_catalog_probe_host(norm_cli, host_env)
-        roots = _host_snapshot_roots(before)
-        backed_up = _backup_host_roots(roots, backup_dir)
-        mutated = False
-        unprotected = False
-        entry: CliCatalogEntry | None = None
-        try:
-            entry = _discover_cli_probed(
-                norm_cli,
-                runner=runner,
-                binary_path=binary_path,
-                host_env=host_env,
-                probe_root=probe_root,
-                now_iso=now_iso,
-                finish=_finish,
-                codex_config_path=codex_config_path,
-                claude_settings_path=claude_settings_path,
-                agy_settings_path=agy_settings_path,
-                omp_config_path=omp_config_path,
-                timeout_secs=timeout_secs,
-                require_isolation=not backed_up,
-            )
-        except _CatalogProbeUnprotected:
-            unprotected = True
-        finally:
-            after = _snapshot_catalog_probe_host(norm_cli, host_env)
-            changes = _durable_host_changes(before, after)
-            mutated = bool(changes)
-            if mutated and backed_up:
-                _restore_host_roots(roots, backup_dir, changes)
-        if unprotected:
-            return _finish(CliCatalogEntry(
-                binary=norm_cli,
-                discovered_at=now_iso,
-                ok=False,
-                error=f"{norm_cli} probe skipped; host CLI home is too large to restore",
-            ))
-        if mutated:
-            return _finish(CliCatalogEntry(
-                binary=norm_cli,
-                discovered_at=now_iso,
-                ok=False,
-                error=f"{norm_cli} probe changed the host CLI home",
-            ))
-        assert entry is not None
-        return entry
-    finally:
-        shutil.rmtree(probe_root, ignore_errors=True)
+    return _discover_cli_probed(
+        norm_cli,
+        runner=runner,
+        binary_path=binary_path,
+        host_env=host_env,
+        now_iso=now_iso,
+        finish=_finish,
+        codex_config_path=codex_config_path,
+        claude_settings_path=claude_settings_path,
+        agy_settings_path=agy_settings_path,
+        omp_config_path=omp_config_path,
+        timeout_secs=timeout_secs,
+    )
 
 
 def _discover_cli_probed(
@@ -3156,7 +2886,6 @@ def _discover_cli_probed(
     runner: Callable[..., Any],
     binary_path: str,
     host_env: Mapping[str, str],
-    probe_root: Path,
     now_iso: str,
     finish: Callable[[CliCatalogEntry], CliCatalogEntry],
     codex_config_path: Path | str | None,
@@ -3164,33 +2893,13 @@ def _discover_cli_probed(
     agy_settings_path: Path | str | None,
     omp_config_path: Path | str | None,
     timeout_secs: float | None,
-    require_isolation: bool = False,
 ) -> CliCatalogEntry:
-    """Run one CLI probe inside a shadow home and record whether its dialect was actually detected."""
+    """Run one CLI discovery probe with anti-auto-update env and record whether Cursor dialect was verified."""
     timeout = CLI_DEFAULT_TIMEOUTS.get(norm_cli, 10.0) if timeout_secs is None else float(timeout_secs)
-
-    def _invoke(args: Sequence[str], **kwargs: Any) -> Any:
-        argv = [str(part) for part in args]
-        wrapped = False
-        if runner is subprocess.run:
-            from . import shadow_sandbox
-
-            raw_hf = str(host_env.get("HFLOW_HOME") or "").strip()
-            argv, wrapped, _profile = shadow_sandbox.wrap_sandbox_exec_cmd(
-                argv,
-                probe_root,
-                allow_network=True,
-                base_env=host_env,
-                hflow_home=Path(raw_hf).expanduser() if raw_hf else None,
-            )
-        if require_isolation and not wrapped:
-            raise _CatalogProbeUnprotected()
-        return runner(argv, **kwargs)
-
-    probe_env = _catalog_probe_env(norm_cli, host_env, probe_root)
     raw_hflow_home = str(host_env.get("HFLOW_HOME") or "").strip()
     manifest_home = Path(raw_hflow_home).expanduser() if raw_hflow_home else None
-    version = _probe_version(_invoke, binary_path, env=probe_env)
+    probe_env = _build_discovery_probe_env(norm_cli, host_env, manifest_home=manifest_home)
+    version = _probe_version(runner, binary_path, env=probe_env)
 
     if norm_cli == "codex":
         models, default_model = discover_codex_config(config_path=codex_config_path, env=host_env)
@@ -3219,7 +2928,7 @@ def _discover_cli_probed(
             unified = False
             dialect_verified = False
             try:
-                help_rc, help_out, help_err = _exec_cli(_invoke, [binary_path, "--help"], timeout=5.0, env=probe_env)
+                help_rc, help_out, help_err = _exec_cli(runner, [binary_path, "--help"], timeout=5.0, env=probe_env)
                 combined_help = f"{help_out}\n{help_err}".strip()
                 # Empty help matches the legacy detector because it requires no flags.
                 if help_rc == 0 and combined_help:
@@ -3259,7 +2968,7 @@ def _discover_cli_probed(
             except Exception:
                 unified = False
                 dialect_verified = False
-            rc, out, err = _exec_cli(_invoke, [binary_path, "--list-models"], timeout=timeout, env=probe_env)
+            rc, out, err = _exec_cli(runner, [binary_path, "--list-models"], timeout=timeout, env=probe_env)
             if rc != 0:
                 return finish(CliCatalogEntry(
                     binary=norm_cli,
@@ -3292,7 +3001,7 @@ def _discover_cli_probed(
             return entry
 
         if norm_cli == "grok":
-            rc, out, err = _exec_cli(_invoke, [binary_path, "--list-models"], timeout=timeout, env=probe_env)
+            rc, out, err = _exec_cli(runner, [binary_path, "--list-models"], timeout=timeout, env=probe_env)
             if rc != 0:
                 return finish(CliCatalogEntry(
                     binary=norm_cli,
@@ -3321,11 +3030,10 @@ def _discover_cli_probed(
 
         if norm_cli == "omp":
             # Critical: NEVER invoke `omp --list-models` (RC=2) or `omp list-models` (hangs).
-            _seed_omp_probe_agent(host_env, probe_env)
             cfg_default = _read_omp_default_model(omp_config_path, env=host_env)
             errors = []
             for model_args in (["models", "--json"], ["models"]):
-                rc, out, err = _exec_cli(_invoke, [binary_path, *model_args], timeout=timeout, env=probe_env)
+                rc, out, err = _exec_cli(runner, [binary_path, *model_args], timeout=timeout, env=probe_env)
                 models, default_model = parse_omp_models(out) if rc == 0 else ([], "")
                 if models:
                     if not default_model:
@@ -3353,7 +3061,7 @@ def _discover_cli_probed(
 
         if norm_cli == "agy":
             agy_timeout = max(12.0, timeout) if timeout_secs is None else timeout
-            rc, out, err = _exec_cli(_invoke, [binary_path, "models"], timeout=agy_timeout, env=probe_env)
+            rc, out, err = _exec_cli(runner, [binary_path, "models"], timeout=agy_timeout, env=probe_env)
             if rc != 0:
                 return finish(CliCatalogEntry(
                     binary=norm_cli,
