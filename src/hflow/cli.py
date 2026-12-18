@@ -769,8 +769,15 @@ def _agy_switch_subparser(sub) -> None:
     parser.set_defaults(func=cmd_agy_switch)
 
 
+class _RedactingArgumentParser(argparse.ArgumentParser):
+    """Keep argparse errors from echoing webhook URLs or embedded credentials."""
+
+    def error(self, message: str) -> None:
+        super().error(config_ui._redact_config_error(message))
+
+
 def build_parser() -> argparse.ArgumentParser:
-    parser = argparse.ArgumentParser(
+    parser = _RedactingArgumentParser(
         prog="hflow", description=f"Herdr Flow v{HFLOW_VERSION}", allow_abbrev=False,
     )
     parser.add_argument("-C", "--cwd", help="切换目标仓库目录")

@@ -35,7 +35,10 @@ _SRE_WEBHOOK_FIELDS = ('enabled', 'url', 'token_env', 'token_file', 'timeout_sec
 _SRE_SECRET_KEYS = frozenset({"token", "webhook_token", "secret", "password", "bearer", "authorization"})
 _URL_TEXT_RE = re.compile(r"[A-Za-z][A-Za-z0-9+.-]*://[^\s\"'<>]+")
 _QUERY_SECRET_RE = re.compile(
-    r"(?i)(^|[?&;])((?:access_)?token|api[_-]?key|apikey|key|secret|password|passwd|pwd|auth|authorization)=[^&\s#]+"
+    r"(?i)(^|[?&;])("
+    r"(?:access_)?token|api[_-]?key|apikey|client_assertion|session[_-]?id|"
+    r"signature|password|passwd|authorization|credential|secret|jwt|auth|pwd|sig|key"
+    r")=[^&\s#]+"
 )
 _MODEL_ID = re.compile(r"[\w./:@=,\[\]-]{1,512}\Z")
 _BOOL_FIELDS = {"enabled", "supports_add_dir", "supports_readonly"}
@@ -1203,29 +1206,54 @@ def _cut_untrusted(text: str, needle: str) -> str:
     return re.sub(rf"(?<![A-Za-z0-9_]){re.escape(needle)}(?![A-Za-z0-9_])", "", text)
 
 
-def _redact_config_error(message: str, raw_url: Any = None) -> str:
+def _secret_needles(raw: str, *, always_include: bool = False) -> list[str]:
+    """Collect a submitted string's URL, userinfo, and query secrets for redaction."""
+    needles: list[str] = []
+    variants = [raw]
+    stripped = raw.strip()
+    if stripped and stripped != raw:
+        variants.append(stripped)
+    urls: list[str] = []
+    for variant in variants:
+        urls.extend(_URL_TEXT_RE.findall(variant))
+        if always_include or "://" in variant:
+            urls.append(variant)
+    seen: set[str] = set()
+    for url in urls:
+        if not url or url in seen:
+            continue
+        seen.add(url)
+        needles.append(url)
+        try:
+            parsed = urlsplit(url.strip())
+        except ValueError:
+            continue
+        netloc = parsed.netloc
+        if "@" in netloc:
+            userinfo = netloc.rsplit("@", 1)[0]
+            if userinfo:
+                needles.append(userinfo)
+        for part in (parsed.username, parsed.password):
+            if part:
+                needles.append(part)
+        if parsed.query:
+            needles.append(parsed.query)
+            for segment in parsed.query.split(";"):
+                for _key, value in parse_qsl(segment, keep_blank_values=True):
+                    if value:
+                        needles.append(value)
+    return needles
+
+
+def _redact_config_error(message: str, raw_url: Any = None, *, extra_values: Any = ()) -> str:
     """Drop submitted webhook URLs and query credentials from a public error string."""
     text = str(message or "")
     needles: list[str] = []
     if isinstance(raw_url, str) and raw_url:
-        needles.append(raw_url)
-        stripped = raw_url.strip()
-        if stripped and stripped != raw_url:
-            needles.append(stripped)
-        try:
-            parsed = urlsplit(stripped)
-        except ValueError:
-            parsed = None
-        if parsed is not None:
-            for part in (parsed.username, parsed.password):
-                if part:
-                    needles.append(part)
-            if parsed.query:
-                needles.append(parsed.query)
-                for segment in parsed.query.split(";"):
-                    for _key, value in parse_qsl(segment, keep_blank_values=True):
-                        if value:
-                            needles.append(value)
+        needles.extend(_secret_needles(raw_url, always_include=True))
+    for value in extra_values or ():
+        if isinstance(value, str) and value:
+            needles.extend(_secret_needles(value))
     for needle in sorted(set(needles), key=len, reverse=True):
         text = _cut_untrusted(text, needle)
     text = _URL_TEXT_RE.sub("", text)
@@ -1239,18 +1267,24 @@ def _sre_enabled_without_usable_url(
     stored: Mapping[str, Any],
     candidate_cfg: Mapping[str, Any],
 ) -> bool:
-    """Reject enable only when the edited URL and HFLOW_SRE_WEBHOOK_URL are both empty."""
+    """Reject enable when the direct URL is missing or invalid and no env URL resolves."""
     if "url" in changes:
         direct = changes.get("url")
     else:
         direct = stored.get("url")
     direct_text = direct.strip() if isinstance(direct, str) else ""
+    direct_valid = False
+    if direct_text:
+        try:
+            direct_valid = bool(contracts.validate_sre_webhook_url(direct_text))
+        except ValueError:
+            direct_valid = False
     try:
         resolved_raw = contracts.sre_webhook_config(dict(candidate_cfg)).get("url")
     except (TypeError, ValueError):
         resolved_raw = ""
     resolved = resolved_raw.strip() if isinstance(resolved_raw, str) else ""
-    return not direct_text and not resolved
+    return not direct_valid and not resolved
 
 
 def _sre_node_map(value: Any) -> dict[str, str]:
@@ -1279,37 +1313,54 @@ def _edit_sre_webhook(action: str, payload: Mapping[str, Any], cfg: dict[str, An
     _check_fields(payload, set(_SRE_WEBHOOK_FIELDS))
     if not payload:
         raise ValueError("set_sre_webhook requires at least one field")
-    changes: dict[str, Any] = {}
-    if "enabled" in payload:
-        changes["enabled"] = contracts.parse_strict_bool(payload["enabled"], field_name="enabled")
-    if "url" in payload:
-        raw_url = payload.get("url")
-        try:
-            changes["url"] = contracts.validate_sre_webhook_url(raw_url, allow_empty=True)
-        except ValueError as exc:
-            raise ValueError(_redact_config_error(str(exc), raw_url)) from None
-    if "token_env" in payload:
-        changes["token_env"] = contracts.validate_sre_token_env(payload.get("token_env"))
-    if "token_file" in payload:
-        changes["token_file"] = _sre_token_file(payload.get("token_file"))
-    if "timeout_secs" in payload:
-        timeout = payload.get("timeout_secs")
-        if isinstance(timeout, bool) or not isinstance(timeout, int) or not 1 <= timeout <= 30:
-            raise ValueError("timeout_secs must be an integer between 1 and 30")
-        changes["timeout_secs"] = timeout
-    if "node_map" in payload:
-        changes["node_map"] = _sre_node_map(payload.get("node_map"))
-    if "notify_on_doctor" in payload:
-        changes["notify_on_doctor"] = contracts.parse_strict_bool(
-            payload.get("notify_on_doctor"), field_name="notify_on_doctor",
-        )
-    existing = cfg.get("sre_webhook")
-    stored = _without_sre_secrets(existing) if isinstance(existing, dict) else {}
-    merged = {**stored, **changes}
-    if merged.get("enabled") is True and _sre_enabled_without_usable_url(
-        changes, stored, {**cfg, "sre_webhook": merged},
-    ):
-        raise ValueError("SRE webhook enabled requires a non-empty url")
+    stored: Mapping[str, Any] = {}
+    try:
+        changes: dict[str, Any] = {}
+        if "enabled" in payload:
+            changes["enabled"] = contracts.parse_strict_bool(payload["enabled"], field_name="enabled")
+        if "url" in payload:
+            changes["url"] = contracts.validate_sre_webhook_url(payload.get("url"), allow_empty=True)
+        if "token_env" in payload:
+            changes["token_env"] = contracts.validate_sre_token_env(payload.get("token_env"))
+        if "token_file" in payload:
+            changes["token_file"] = _sre_token_file(payload.get("token_file"))
+        if "timeout_secs" in payload:
+            timeout = payload.get("timeout_secs")
+            if isinstance(timeout, bool) or not isinstance(timeout, int) or not 1 <= timeout <= 30:
+                raise ValueError("timeout_secs must be an integer between 1 and 30")
+            changes["timeout_secs"] = timeout
+        if "node_map" in payload:
+            changes["node_map"] = _sre_node_map(payload.get("node_map"))
+        if "notify_on_doctor" in payload:
+            changes["notify_on_doctor"] = contracts.parse_strict_bool(
+                payload.get("notify_on_doctor"), field_name="notify_on_doctor",
+            )
+        existing = cfg.get("sre_webhook")
+        stored = _without_sre_secrets(existing) if isinstance(existing, dict) else {}
+        merged = {**stored, **changes}
+        stored_url = stored.get("url")
+        if (
+            merged.get("enabled") is True
+            and "url" not in changes
+            and isinstance(stored_url, str)
+            and stored_url != ""
+        ):
+            try:
+                contracts.validate_sre_webhook_url(stored_url)
+            except ValueError:
+                raise ValueError("SRE webhook enabled requires a valid non-empty url") from None
+        if merged.get("enabled") is True and _sre_enabled_without_usable_url(
+            changes, stored, {**cfg, "sre_webhook": merged},
+        ):
+            raise ValueError("SRE webhook enabled requires a non-empty url")
+    except ValueError as exc:
+        extra_values = [value for value in payload.values() if isinstance(value, str)]
+        stored_url = stored.get("url")
+        if isinstance(stored_url, str) and stored_url:
+            extra_values.append(stored_url)
+        raise ValueError(_redact_config_error(
+            str(exc), payload.get("url"), extra_values=extra_values,
+        )) from None
     cfg["sre_webhook"] = merged
 
 

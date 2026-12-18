@@ -8,7 +8,7 @@ from pathlib import Path
 from unittest.mock import patch
 from urllib.parse import urlunsplit
 
-from hflow import config_ui, contracts
+from hflow import config_ui, contracts, viz_web
 
 
 _URL = "https://alerts.example.com/hook"
@@ -137,6 +137,8 @@ class ConfigUiSreTests(unittest.TestCase):
             ({"node_map": {"gpu-1": "host:"}}, "Invalid node_map"),
             ({"node_map": {"gpu-1": "host:host/../a"}}, "Invalid node_map"),
             ({"node_map": {"gpu-1": "host:host//a"}}, "Invalid node_map"),
+            ({"node_map": {"a": "host:short"}}, "Invalid node_map"),
+            ({"node_map": {"a": "host:NAME"}}, "Invalid node_map"),
             ({"notify_on_doctor": "yes"}, "boolean"),
             ({"extra": True}, "Unexpected"),
         )
@@ -252,8 +254,8 @@ class ConfigUiSreTests(unittest.TestCase):
 
     def test_node_map_accepts_hostname_and_scoped_host_ref(self):
         short_host = "win-gpu-node-4090"
-        scoped = "host:host/tailscale-linux-nodes/linux-node-ubuntu1"
-        padded = " host:win-gpu-node-4090 "
+        scoped = "host:host/fleet/NAME"
+        padded = " host:host/fleet/padded "
         state = self.mutate(
             "set_sre_webhook",
             url=_URL,
@@ -265,6 +267,14 @@ class ConfigUiSreTests(unittest.TestCase):
             "edge": scoped,
             "pad": padded.strip(),
         })
+
+    def test_short_host_name_refs_are_rejected(self):
+        self.mutate("set_sre_webhook", url=_URL, enabled=True, node_map={"gpu-1": "node-a"})
+        before = self.config_path.read_bytes()
+        for target in ("host:short", "host:NAME", "host:win-gpu-node-4090"):
+            with self.subTest(target=target), self.assertRaisesRegex(ValueError, "Invalid node_map"):
+                self.mutate("set_sre_webhook", node_map={"a": target})
+            self.assertEqual(self.config_path.read_bytes(), before)
 
     def test_credential_urls_are_not_echoed(self):
         secret = "sre" + "querysecret"
@@ -319,3 +329,103 @@ class ConfigUiSreTests(unittest.TestCase):
                     self.assertFalse(self.config_path.exists())
             server.shutdown()
             thread.join(3)
+
+    def test_persisted_invalid_url_cannot_be_reenabled(self):
+        user = "legacy" + "user"
+        secret = "legacy" + "secret"
+        raw = "https://" + user + ":" + secret + "@alerts.example.com/hook"
+        self.config_path.write_text(json.dumps({
+            "sre_webhook": {"url": raw, "enabled": False},
+        }), encoding="utf-8")
+        before = self.config_path.read_bytes()
+        with self.assertRaises(ValueError) as caught:
+            self.mutate("set_sre_webhook", enabled=True)
+        message = str(caught.exception)
+        self.assertIn("valid non-empty url", message)
+        for needle in (user, secret, raw, "https://"):
+            self.assertNotIn(needle, message)
+        self.assertEqual(self.config_path.read_bytes(), before)
+        stored = json.loads(self.config_path.read_text(encoding="utf-8"))["sre_webhook"]
+        self.assertFalse(stored["enabled"])
+
+        os.environ[contracts.ENV_HFLOW_SRE_WEBHOOK_URL] = "https://alerts.example.com/from-env"
+        with self.assertRaises(ValueError) as caught:
+            self.mutate("set_sre_webhook", enabled=True)
+        message = str(caught.exception)
+        self.assertIn("valid non-empty url", message)
+        for needle in (user, secret, raw):
+            self.assertNotIn(needle, message)
+        self.assertEqual(self.config_path.read_bytes(), before)
+
+    def test_credential_url_in_enabled_is_not_echoed(self):
+        user = "embed" + "user"
+        password = "embed" + "pass"
+        query_value = "embed" + "qval"
+        raw = "https://" + user + ":" + password + "@alerts.example.com/hook?" + "jwt" + "=" + query_value
+        with self.assertRaises(ValueError) as caught:
+            config_ui.apply_config_mutation(
+                "set_sre_webhook",
+                {"enabled": raw, "url": raw},
+                **self.options,
+            )
+        message = str(caught.exception)
+        for needle in (user, password, query_value, raw, "https://"):
+            self.assertNotIn(needle, message)
+        self.assertFalse(self.config_path.exists())
+
+        previous_home = os.environ.get("HFLOW_HOME")
+        os.environ["HFLOW_HOME"] = str(self.home)
+
+        def restore_home() -> None:
+            if previous_home is None:
+                os.environ.pop("HFLOW_HOME", None)
+            else:
+                os.environ["HFLOW_HOME"] = previous_home
+
+        self.addCleanup(restore_home)
+        with viz_web.create_viz_server(
+            db_path=self.home / "ledger.db", config_enabled=True, focus_enabled=False,
+        ) as server:
+            thread = threading.Thread(
+                target=server.serve_forever, kwargs={"poll_interval": 0.01}, daemon=True,
+            )
+            thread.start()
+            body = json.dumps({
+                "action": "set_sre_webhook",
+                "payload": {"enabled": raw, "url": raw},
+            }).encode()
+            conn = http.client.HTTPConnection("127.0.0.1", server.server_port, timeout=3)
+            try:
+                conn.putrequest("POST", "/api/config", skip_host=True)
+                conn.putheader("Host", f"127.0.0.1:{server.server_port}")
+                conn.putheader("Origin", server.origin)
+                conn.putheader("X-Hflow-Token", server.token)
+                conn.putheader("Content-Type", "application/json")
+                conn.putheader("Content-Length", str(len(body)))
+                conn.endheaders(body)
+                response = conn.getresponse()
+                status, payload = response.status, response.read().decode("utf-8")
+            finally:
+                conn.close()
+            server.shutdown()
+            thread.join(3)
+        self.assertEqual(status, 400)
+        for needle in (user, password, query_value, raw, "https://"):
+            self.assertNotIn(needle, payload)
+        self.assertFalse(self.config_path.exists())
+
+    def test_redact_scrubs_extended_query_secrets(self):
+        secret = "redact" + "secret"
+        query_value = "redact" + "qval"
+        message = "prefix?" + "&".join((
+            "jwt=" + query_value,
+            "client_assertion=" + secret,
+            "session_id=" + query_value,
+            "session-id=" + query_value,
+            "signature=" + secret,
+            "sig=" + secret,
+            "credential=" + secret,
+        ))
+        redacted = config_ui._redact_config_error(message)
+        self.assertNotIn(secret, redacted)
+        self.assertNotIn(query_value, redacted)

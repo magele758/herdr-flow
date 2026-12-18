@@ -2,6 +2,7 @@
 
 from contextlib import redirect_stderr, redirect_stdout
 from io import BytesIO, StringIO
+import argparse
 import json
 import os
 from pathlib import Path
@@ -228,7 +229,7 @@ class CliSreTests(unittest.TestCase):
 
     def test_node_map_accepts_hostname_and_scoped_host_ref(self):
         short_host = "win-gpu-node-4090"
-        scoped = "host:host/tailscale-linux-nodes/linux-node-ubuntu1"
+        scoped = "host:host/fleet/NAME"
         webhook = self.invoke(
             "config", "set-sre", "--url", _URL,
             "--node-map", f"gpu-1={short_host},edge={scoped}",
@@ -263,6 +264,40 @@ class CliSreTests(unittest.TestCase):
                         self.assertNotIn(secret, rendered)
                         self.assertNotIn(query, rendered)
         self.assertFalse(self.config_path.exists())
+
+    def test_positional_credential_url_is_not_echoed(self):
+        user = "wf" + "user"
+        password = "wf" + "pass"
+        query_value = "wf" + "qval"
+        raw = "https://" + user + ":" + password + "@alerts.example.test/hook?" + "credential" + "=" + query_value
+        code, out, err = self.call("config", "set-sre", raw)
+        blob = out + err
+        self.assertNotEqual(code, 0)
+        for needle in (user, password, query_value, raw, "https://"):
+            self.assertNotIn(needle, blob)
+        self.assertFalse(self.config_path.exists())
+
+    def test_short_host_name_refs_are_rejected(self):
+        self.invoke("config", "set-sre", "--url", _URL, "--node-map", "gpu-1=node-a")
+        for target in ("host:short", "host:NAME"):
+            with self.subTest(target=target):
+                code, out, err = self.call("config", "set-sre", "--node-map", "a=" + target)
+                self.assertEqual(code, EXIT_INVALID_INPUT, err or out)
+                self.assertEqual(self.stored()["sre_webhook"]["node_map"], {"gpu-1": "node-a"})
+
+    def test_v1_subcommands_inherit_redacting_parser(self):
+        parser = cli.build_parser()
+        self.assertIsInstance(parser, cli._RedactingArgumentParser)
+        subparsers = [action for action in parser._actions if isinstance(action, argparse._SubParsersAction)]
+        self.assertEqual(len(subparsers), 1)
+        choices = subparsers[0].choices
+        for name in ("doctor", "spawn", "config"):
+            self.assertIsInstance(choices[name], cli._RedactingArgumentParser)
+        config_subs = [
+            action for action in choices["config"]._actions
+            if isinstance(action, argparse._SubParsersAction)
+        ]
+        self.assertIsInstance(config_subs[0].choices["set-sre"], cli._RedactingArgumentParser)
 
     def test_doctor_notify_sre_keeps_ok_exit_and_hides_token(self):
         os.environ["AEGIS_WEBHOOK_TOKEN"] = _SECRET
