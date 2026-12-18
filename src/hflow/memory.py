@@ -248,7 +248,12 @@ def _git_result(cwd: Path, *args: str, env: dict[str, str] | None = None) -> sub
         return subprocess.run(
             ["git", *args], cwd=cwd, env=_git_env() if env is None else env,
             stdin=subprocess.DEVNULL, capture_output=True, text=True, errors="surrogateescape", check=False,
+            timeout=120,
         )
+    except subprocess.TimeoutExpired as exc:
+        stdout = exc.stdout if isinstance(exc.stdout, str) else ""
+        stderr = exc.stderr if isinstance(exc.stderr, str) else ""
+        return subprocess.CompletedProcess(["git", *args], 124, stdout, stderr or "timeout")
     except OSError as exc:
         raise RuntimeError(f"Could not run git {args[0]} in {cwd}: {exc}") from exc
 
