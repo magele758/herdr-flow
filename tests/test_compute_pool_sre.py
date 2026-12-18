@@ -225,6 +225,84 @@ class ComputePoolSreTests(unittest.TestCase):
             self.assert_no_more_alerts()
             self.assertEqual(reporter.stats(), {"sent": 1, "failed": 0, "suppressed": 1})
 
+    def test_token_resolution_does_not_block_failure_fallback_or_slot_release(self) -> None:
+        reporter = self.make_reporter(timeout_secs=5)
+        pool = self.make_pool([make_node("bad")], without_git_repo(
+            lambda argv, **_kwargs: completed(255, stderr="ssh: Connection refused")
+            if argv[0] == "ssh" else completed(stdout="local fallback passed")
+        ), sre_reporter=reporter, fallback_local=True)
+        entered, release = threading.Event(), threading.Event()
+
+        def blocked_token(*_args, **_kwargs):
+            entered.set()
+            if not release.wait(3):
+                raise TimeoutError("token resolution gate timed out")
+            return TOKEN
+
+        with patch("hflow.sre_bridge.resolve_sre_token", side_effect=blocked_token), \
+                patch.object(pool, "sync_workspace", return_value={"ok": True, "remote_dir": "~/workspace"}), \
+                ThreadPoolExecutor(max_workers=2) as executor:
+            try:
+                run = executor.submit(pool.run_command, "pytest -q", str(self.root))
+                self.assertTrue(entered.wait(1))
+                result = run.result(timeout=0.2)
+                self.assertTrue(result.ok, result)
+                self.assertEqual(pool.list_nodes()[0].active_slots, 0)
+            finally:
+                release.set()
+
+    def test_blocked_reporter_does_not_hold_pool_lock(self) -> None:
+        reporter = Mock()
+        entered, release = threading.Event(), threading.Event()
+        reporter.report_circuit_opened.side_effect = lambda *_args, **_kwargs: (
+            entered.set(), release.wait(3)
+        )
+        pool = self.make_pool([make_node("bad")], sre_reporter=reporter)
+        node = pool.list_nodes()[0]
+
+        with ThreadPoolExecutor(max_workers=2) as executor:
+            try:
+                trip = executor.submit(pool._trip, node, "connection refused")
+                self.assertTrue(entered.wait(1))
+                def inspect_pool():
+                    with pool._lock:
+                        return "bad" in pool._tripped_hosts
+
+                inspect = executor.submit(inspect_pool)
+                self.assertTrue(inspect.result(timeout=0.2))
+                self.assertIn("bad", pool._tripped_hosts)
+            finally:
+                release.set()
+            trip.result(timeout=1)
+
+    def test_token_resolution_does_not_block_successful_recovery(self) -> None:
+        reporter = self.make_reporter(timeout_secs=5)
+        pool = self.make_pool([make_node("bad")], without_git_repo(
+            lambda _argv, **_kwargs: completed(stdout="remote passed")
+        ), sre_reporter=reporter, circuit_cooldown_secs=0)
+        node = pool.list_nodes()[0]
+        with patch("hflow.compute_pool.time.time", return_value=1000.0):
+            pool._trip(node, "first outage")
+        self.assertTrue(reporter.flush(timeout=2))
+        entered, release = threading.Event(), threading.Event()
+
+        def blocked_token(*_args, **_kwargs):
+            entered.set()
+            if not release.wait(3):
+                raise TimeoutError("token resolution gate timed out")
+            return TOKEN
+
+        with patch("hflow.sre_bridge.resolve_sre_token", side_effect=blocked_token), \
+                patch.object(pool, "sync_workspace", return_value={"ok": True, "remote_dir": "~/workspace"}), \
+                ThreadPoolExecutor(max_workers=2) as executor:
+            try:
+                run = executor.submit(pool.run_command, "pytest -q", str(self.root))
+                self.assertTrue(entered.wait(1))
+                result = run.result(timeout=0.2)
+                self.assertTrue(result.ok, result)
+            finally:
+                release.set()
+
     def test_slow_webhook_does_not_delay_slot_release_or_local_fallback(self) -> None:
         reporter = self.make_reporter(timeout_secs=5)
         release_response = threading.Event()

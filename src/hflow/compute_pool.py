@@ -7,6 +7,7 @@ warm persistent workspace slots, capability routing, circuit breaking, and local
 
 from __future__ import annotations
 
+from collections import deque
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import asdict, dataclass
 import errno
@@ -37,7 +38,6 @@ import uuid
 
 from . import fleet, sre_bridge
 from .contracts import (
-    DEFAULT_SRE_TOKEN_ENV,
     ComputeNodeStatus,
     ComputeRunResult,
     FleetNode,
@@ -45,7 +45,7 @@ from .contracts import (
     VerifyResult,
     compute_pool_config,
     hflow_home,
-    sre_webhook_config,
+    strip_sre_token_env,
 )
 from .sre_bridge import SreReporter
 
@@ -1115,6 +1115,8 @@ class ComputePool:
         self._sre_reporter = sre_reporter if sre_reporter is not None else sre_bridge.get_default_reporter()
         # Allow the slot release and the resulting breaker transition to share a critical section.
         self._lock = threading.RLock()
+        self._pending_sre_events: deque[tuple[Any, ...]] = deque()
+        self._sre_dispatch_lock = threading.Lock()
         self._slots_cv = threading.Condition(self._lock)
         self._probe_lock = threading.Lock()
         self._active: dict[str, set[int]] = {}
@@ -1442,6 +1444,70 @@ class ComputePool:
             self._release_slot_lock(lock_handle)
             self._slots_cv.notify_all()
 
+    def _trip_locked(
+        self,
+        node: ComputeNodeStatus,
+        error: str,
+        *,
+        repo_slug: str = "",
+        slot: int | None = None,
+    ) -> bool:
+        alias = node.host_alias
+        error_text = str(error or "")
+        cooldown_secs = int(self.config["circuit_cooldown_secs"])
+        now = time.time()
+        prev_until, _ = self._circuit.get(alias, (0.0, ""))
+        opened_now = prev_until <= now
+        self._circuit[alias] = (now + cooldown_secs, error_text[-512:])
+        self._tripped_hosts.add(alias)
+        if not opened_now:
+            return False
+        self._pending_sre_events.append((
+            "opened", alias, error_text, cooldown_secs, repo_slug, slot,
+        ))
+        return True
+
+    def _mark_recovered_locked(
+        self,
+        node: ComputeNodeStatus,
+        *,
+        repo_slug: str = "",
+        slot: int | None = None,
+    ) -> bool:
+        alias = node.host_alias
+        if alias not in self._tripped_hosts:
+            return False
+        until, _ = self._circuit.get(alias, (0.0, ""))
+        if until > time.time():
+            return False
+        self._tripped_hosts.discard(alias)
+        self._circuit.pop(alias, None)
+        self._pending_sre_events.append(("recovered", alias, repo_slug, slot))
+        return True
+
+    def _drain_sre_events(self) -> None:
+        with self._sre_dispatch_lock:
+            while True:
+                with self._lock:
+                    if not self._pending_sre_events:
+                        return
+                    event = self._pending_sre_events.popleft()
+                try:
+                    if event[0] == "opened":
+                        _, alias, error, cooldown_secs, repo_slug, slot = event
+                        self._sre_reporter.report_circuit_opened(
+                            alias, error, cooldown_secs=cooldown_secs,
+                            failure_domain="remote_env_error", repo_slug=repo_slug,
+                            slot=slot, async_send=True,
+                        )
+                    else:
+                        _, alias, repo_slug, slot = event
+                        self._sre_reporter.report_circuit_recovered(
+                            alias, repo_slug=repo_slug, slot=slot, async_send=True,
+                        )
+                except Exception:
+                    pass
+
     def _trip(
         self,
         node: ComputeNodeStatus,
@@ -1450,31 +1516,9 @@ class ComputePool:
         repo_slug: str = "",
         slot: int | None = None,
     ) -> None:
-        alias = node.host_alias
-        error_text = str(error or "")
-        cooldown_secs = int(self.config["circuit_cooldown_secs"])
         with self._lock:
-            now = time.time()
-            prev_until, _ = self._circuit.get(alias, (0.0, ""))
-            opened_now = prev_until <= now
-            self._circuit[alias] = (now + cooldown_secs, error_text[-512:])
-            self._tripped_hosts.add(alias)
-            if not opened_now:
-                return
-            # Keep the pool state change and the ordered enqueue together. The reporter
-            # performs the HTTP request on its background worker.
-            try:
-                self._sre_reporter.report_circuit_opened(
-                    alias,
-                    error_text,
-                    cooldown_secs=cooldown_secs,
-                    failure_domain="remote_env_error",
-                    repo_slug=repo_slug,
-                    slot=slot,
-                    async_send=True,
-                )
-            except Exception:
-                pass
+            self._trip_locked(node, error, repo_slug=repo_slug, slot=slot)
+        self._drain_sre_events()
 
     def _mark_recovered(
         self,
@@ -1483,24 +1527,9 @@ class ComputePool:
         repo_slug: str = "",
         slot: int | None = None,
     ) -> None:
-        alias = node.host_alias
         with self._lock:
-            if alias not in self._tripped_hosts:
-                return
-            until, _ = self._circuit.get(alias, (0.0, ""))
-            if until > time.time():
-                return
-            self._tripped_hosts.discard(alias)
-            self._circuit.pop(alias, None)
-            try:
-                self._sre_reporter.report_circuit_recovered(
-                    alias,
-                    repo_slug=repo_slug,
-                    slot=slot,
-                    async_send=True,
-                )
-            except Exception:
-                pass
+            self._mark_recovered_locked(node, repo_slug=repo_slug, slot=slot)
+        self._drain_sre_events()
 
     def _git(self, work_dir: str, *args: str, timeout: int) -> Any:
         return self._call(["git", *args], timeout, cwd=work_dir)
@@ -1691,16 +1720,15 @@ git -C {slot_path} clean -ffdx -e node_modules/ -e .venv/ -e target/ -e .pytest_
         completion = ""
         try:
             if node is None:
-                local_env = dict(os.environ)
-                local_env.pop(sre_webhook_config()["token_env"], None)
-                local_env.pop(DEFAULT_SRE_TOKEN_ENV, None)
+                extra_token_envs: tuple[str, ...] = ()
                 if self._sre_reporter is not sre_bridge.get_default_reporter():
                     try:
                         reporter_token_env = self._sre_reporter.current_config().get("token_env")
                     except Exception:
                         reporter_token_env = None
                     if isinstance(reporter_token_env, str):
-                        local_env.pop(reporter_token_env, None)
+                        extra_token_envs = (reporter_token_env,)
+                local_env = strip_sre_token_env(os.environ, extra_token_envs=extra_token_envs)
                 # The supervisor applies the caller's explicit overrides to its child.
                 proc = self._call(argv, timeout + 10, cwd=work_dir, env=local_env, stop_event=stop_event)
             else:
@@ -1790,9 +1818,10 @@ git -C {slot_path} clean -ffdx -e node_modules/ -e .venv/ -e target/ -e .pytest_
                         last = self._aborted_result(started, node=node, slot=slot)
                     elif last is not None:
                         if last.failure_domain == "remote_env_error":
-                            self._trip(node, last.output_tail, repo_slug=effective_slug, slot=slot)
+                            self._trip_locked(node, last.output_tail, repo_slug=effective_slug, slot=slot)
                         elif last.ok:
-                            self._mark_recovered(node, repo_slug=effective_slug, slot=slot)
+                            self._mark_recovered_locked(node, repo_slug=effective_slug, slot=slot)
+                self._drain_sre_events()
             if last.failure_domain != "remote_env_error":
                 return last
         if stop_event is not None and stop_event.is_set():
@@ -2030,9 +2059,10 @@ exec tar -czf - -- "$@"
                 with self._lock:
                     self._release(node, slot)
                     if trip_error is not None:
-                        self._trip(node, trip_error, repo_slug=effective_slug, slot=slot)
+                        self._trip_locked(node, trip_error, repo_slug=effective_slug, slot=slot)
                     elif capture["ok"]:
-                        self._mark_recovered(node, repo_slug=effective_slug, slot=slot)
+                        self._mark_recovered_locked(node, repo_slug=effective_slug, slot=slot)
+                self._drain_sre_events()
         return capture
 
     def to_verify_result(self, run: ComputeRunResult, *, check_id: str, command: str, subject_sha: str) -> VerifyResult:
