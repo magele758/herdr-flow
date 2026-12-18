@@ -2850,7 +2850,7 @@ model:
         agent = self.tmp_path / "host-agent"
         agent.mkdir()
         (agent / "models.yml").write_text("providers:\n  - custom\n", encoding="utf-8")
-        (agent / "config.yml").write_text("modelRoles:\n  default: custom/vendor/model-x\n", encoding="utf-8")
+        (agent / "config.yml").write_text("modelRoles:\n  default: gateway/vendor/model-x\n", encoding="utf-8")
         seen: dict[str, object] = {}
 
         def fake_run(args, **kwargs):
@@ -2862,7 +2862,7 @@ model:
             if not seen["copied"]:
                 return FakeProc(1, "", "missing agent config")
             if args[1:] == ["models", "--json"]:
-                return FakeProc(0, json.dumps({"models": [{"selector": "custom/vendor/model-x"}]}))
+                return FakeProc(0, json.dumps({"models": [{"selector": "gateway/vendor/model-x"}]}))
             return FakeProc(1, "", "table failed")
 
         env = {
@@ -2874,7 +2874,7 @@ model:
         self.assertNotEqual(seen.get("coding"), str(agent))
         self.assertTrue(seen.get("copied"))
         self.assertTrue(entry.ok)
-        self.assertEqual([model.model_id for model in entry.models], ["custom/vendor/model-x"])
+        self.assertEqual([model.model_id for model in entry.models], ["gateway/vendor/model-x"])
         self.assertEqual((agent / "models.yml").read_text(encoding="utf-8"), "providers:\n  - custom\n")
 
     def test_grok_probe_rejects_config_write_even_with_log_noise(self) -> None:
