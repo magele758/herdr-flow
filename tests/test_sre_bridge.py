@@ -11,6 +11,7 @@ import tempfile
 import threading
 import unittest
 from unittest.mock import patch
+from urllib.parse import urlunsplit
 
 from hflow.sre_bridge import (
     MAX_PAYLOAD_BYTES,
@@ -75,10 +76,12 @@ class TokenTests(unittest.TestCase):
 
 class PayloadTests(unittest.TestCase):
     def test_summary_normalizes_redacts_and_truncates(self):
+        userinfo = "private-user:private-pass"
+        url = urlunsplit(("https", f"{userinfo}@example.test", "/api", "", ""))
         text = (
             "  transport\t failed\n Bearer bearer-value sk-keyvalue123 ghp_githubvalor456 "
             "token=query-value password=pass-value password=\"private phrase\" "
-            "https://private-user:private-pass@example.test/api  "
+            f"{url}  "
         )
         summary = sanitize_summary(text)
         self.assertTrue(summary.startswith("transport failed "))
