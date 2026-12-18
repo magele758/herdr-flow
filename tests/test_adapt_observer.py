@@ -1225,15 +1225,15 @@ class AdaptSchedulingTests(unittest.TestCase):
     def test_executor_screen_json_line_does_not_masquerade_as_jsonl(self) -> None:
         from hflow.executor import HerdrFleetWorkerExecutor
 
-        observer = adapt_observer.get_global_observer()
-        observer.drain()
+        observer = adapt_observer.InFlightObserver()
         exe = HerdrFleetWorkerExecutor.__new__(HerdrFleetWorkerExecutor)
         handle = {"run_id": "run-scr", "task_id": "t1", "attempt_id": "att-1", "runner": "codex", "cli": "codex"}
-        exe._observe_captured_output(
-            handle,
-            text='{"type": "error", "message": "model_not_found: fake-from-assistant-prose"}\n',
-            source="screen",
-        )
+        with patch.object(adapt_observer, "get_global_observer", return_value=observer):
+            exe._observe_captured_output(
+                handle,
+                text='{"type": "error", "message": "model_not_found: fake-from-assistant-prose"}\n',
+                source="screen",
+            )
         drained = [e for e in observer.drain() if e.run_id == "run-scr"]
         self.assertTrue(all(e.source != "jsonl" for e in drained))
         res = adapt_hooks.run_post_task_check(
@@ -1249,18 +1249,22 @@ class AdaptSchedulingTests(unittest.TestCase):
     def test_executor_stdout_plain_text_is_screen_and_json_stays_jsonl(self) -> None:
         from hflow.executor import HerdrFleetWorkerExecutor
 
-        observer = adapt_observer.get_global_observer()
-        observer.drain()
+        observer = adapt_observer.InFlightObserver()
         exe = HerdrFleetWorkerExecutor.__new__(HerdrFleetWorkerExecutor)
         exe.spec = type("Spec", (), {"run_id": "run-out"})()
-        handle = {"runner": "codex", "name": "shard-out"}
-        exe._observe_captured_output(
-            handle,
-            stdout=(
-                '{"type": "error", "code": "model_not_found"}\n'
-                "Tip: Cursor CLI is now Grok Build\n"
-            ),
-        )
+        handle = {
+            "runner": "codex",
+            "name": "shard-out",
+            "identity": type("Identity", (), {"run_id": "run-out", "attempt_id": "att-stdout-screen"})(),
+        }
+        with patch.object(adapt_observer, "get_global_observer", return_value=observer):
+            exe._observe_captured_output(
+                handle,
+                stdout=(
+                    '{"type": "error", "code": "model_not_found"}\n'
+                    "Tip: Cursor CLI is now Grok Build\n"
+                ),
+            )
         drained = [event for event in observer.drain() if event.run_id == "run-out"]
         self.assertTrue(any(event.source == "jsonl" and event.signal_kind == "model_missing" for event in drained))
         self.assertTrue(any(event.source == "screen" and event.signal_kind == "dialect_banner" for event in drained))
