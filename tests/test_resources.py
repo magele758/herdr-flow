@@ -743,28 +743,42 @@ class VerificationTests(ResourceTestCase):
         self.assertEqual(self.ledger.saved_checks, [("run", "task", "attempt", result)])
 
     def test_local_subprocess_strips_default_and_custom_sre_token_env(self):
+        import threading
         from hflow.contracts import DEFAULT_SRE_TOKEN_ENV
 
         custom = "CUSTOM_SRE_TOKEN"
-        for stop_event in (None,):
-            with self.subTest(stop_event=stop_event is not None), \
-                    patch.dict(os.environ, {DEFAULT_SRE_TOKEN_ENV: "default-secret", custom: "custom-secret"}), \
-                    patch("hflow.resources.subprocess.run",
-                          return_value=subprocess.CompletedProcess([], 0, b"ok")) as run, \
-                    patch.object(self.resources, "_sre_token_env", return_value=custom):
-                base = self.resources.run_verification("", "/work", subject_sha="abc")
-                if stop_event is not None:
-                    stop_event.clear()
-                result = self.resources._execute_local_verification(
-                    base, "check", "/work", 5, None, stop_event=stop_event,
-                )
-                env = (run.call_args.kwargs["env"] if stop_event is None
-                       else None)
-                if env is not None:
-                    self.assertNotIn(DEFAULT_SRE_TOKEN_ENV, env)
-                    self.assertNotIn(custom, env)
-                else:
-                    self.assertTrue(result.passed)
+        pool = type("Pool", (), {
+            "_sre_reporter": type("Reporter", (), {"current_config": lambda self: {"token_env": custom}})(),
+        })()
+        with patch.dict(os.environ, {DEFAULT_SRE_TOKEN_ENV: "default-secret", custom: "custom-secret"}), \
+                patch("hflow.resources.compute_pool_config", return_value={"enabled": False, "mode": "off"}), \
+                patch("hflow.resources.subprocess.run",
+                      return_value=subprocess.CompletedProcess([], 0, b"ok")) as run:
+            result = self.resources.run_verification(
+                "check", "/work", subject_sha="abc", verify_host="local", compute_pool=pool,
+            )
+        self.assertTrue(result.passed)
+        env = run.call_args.kwargs["env"]
+        self.assertNotIn(DEFAULT_SRE_TOKEN_ENV, env)
+        self.assertNotIn(custom, env)
+
+        broken_pool = type("BrokenPool", (), {
+            "_sre_reporter": type("BrokenReporter", (), {
+                "current_config": lambda self: (_ for _ in ()).throw(RuntimeError("boom")),
+            })(),
+        })()
+        with patch.dict(os.environ, {DEFAULT_SRE_TOKEN_ENV: "default-secret"}), \
+                patch("hflow.resources.compute_pool_config", return_value={"enabled": False, "mode": "off"}), \
+                patch("hflow.resources.subprocess.Popen") as popen:
+            popen.return_value.poll.return_value = 0
+            popen.return_value.returncode = 0
+            popen.return_value.stdout.read.return_value = b""
+            res_abortable = self.resources.run_verification(
+                "check", "/work", subject_sha="abc", verify_host="local",
+                compute_pool=broken_pool, stop_event=threading.Event(),
+            )
+        self.assertTrue(res_abortable.passed)
+        self.assertNotIn(DEFAULT_SRE_TOKEN_ENV, popen.call_args.kwargs["env"])
 
 
     def test_abortable_local_subprocess_uses_popen(self):
@@ -2139,15 +2153,18 @@ class CleanTreeAndVerifyOffloadTests(ResourceTestCase):
         event = threading.Event()
         with patch.dict(os.environ, {DEFAULT_SRE_TOKEN_ENV: "default-secret", custom: "custom-secret"}), \
                 patch("hflow.resources._clean_git_tree_sha", return_value="a" * 40), \
-                patch("hflow.resources.compute_pool_config", return_value={"enabled": True, "mode": "remote"}), \
+                patch("hflow.resources.compute_pool_config",
+                      return_value={"enabled": True, "mode": "remote", "fallback_local": True, "verify_cache_enabled": False}), \
                 patch("hflow.resources.subprocess.Popen") as popen:
-            popen.return_value.poll.return_value = None
+            popen.return_value.poll.return_value = 0
             popen.return_value.returncode = 0
-            popen.return_value.stdout.read.return_value = b""
-            result = self.resources._execute_local_verification(
-                self.resources.run_verification("", "/work", subject_sha="abc"),
-                "pytest -q", "/work", 5, None, stop_event=event, token_env_pool=pool,
+            popen.return_value.stdout.read.return_value = b"ok\n"
+            result = self.resources.run_verification(
+                "pytest -q", "/work", subject_sha="abc", verify_host="builder",
+                compute_pool=pool, stop_event=event,
             )
+        self.assertTrue(result.passed)
+        self.assertEqual(result.host, "local")
         env = popen.call_args.kwargs["env"]
         self.assertNotIn(DEFAULT_SRE_TOKEN_ENV, env)
         self.assertNotIn(custom, env)
@@ -2316,17 +2333,25 @@ class CleanTreeAndVerifyOffloadTests(ResourceTestCase):
     def test_preaborted_offload_skips_pool_and_local_fallback(self):
         import threading
 
-        pool = _FakePool([], self._pass_result())
+        class FailingProbePool(_FakePool):
+            def list_nodes(self, refresh: bool = False):
+                raise AssertionError("pre-aborted verification must not probe pool nodes")
+
+        ledger = _MemoryCache()
+        resources = ResourceManager(ledger)
+        pool = FailingProbePool([], self._pass_result())
         stop_event = threading.Event()
         stop_event.set()
         with patch("hflow.resources._clean_git_tree_sha", return_value="a" * 40), \
-                patch("hflow.resources.subprocess.run") as local:
-            result = self.resources.run_verification(
-                "pytest -q", "/work", subject_sha="abc", verify_host="builder",
+                patch("hflow.resources.subprocess.run") as local, \
+                patch.object(ledger, "get_verify_cache", side_effect=AssertionError("must not hit cache when aborted")):
+            result = resources.run_verification(
+                "pytest -q", "/work", subject_sha="abc", verify_host="auto",
                 compute_pool=pool, stop_event=stop_event,
             )
         self.assertEqual((pool.commands, pool.shards), ([], []))
         local.assert_not_called()
+        self.assertEqual(result.status, "error")
         self.assertEqual(result.failure_domain, "aborted")
 
     def test_offload_abort_is_forwarded_and_skips_local_fallback(self):

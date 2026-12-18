@@ -2404,7 +2404,10 @@ class ResourceManager:
         current_config = getattr(reporter, "current_config", None)
         if not callable(current_config):
             return None
-        config = current_config()
+        try:
+            config = current_config()
+        except Exception:
+            return None
         return config.get("token_env") if isinstance(config, Mapping) else None
 
     def _local_sre_token_env(self, pool: Any = None) -> dict[str, str]:
@@ -2629,6 +2632,19 @@ class ResourceManager:
             offload = True
         else:
             offload = pool_on
+        if stop_event is not None and stop_event.is_set():
+            result.host = (resolved_host or "remote") if offload else "local"
+            result.status = "error"
+            result.output_tail = "verification aborted"
+            result.failure_domain = "aborted"
+            if log_dir is not None:
+                try:
+                    result.log_ref = _write_verify_log(log_dir, _output_bytes(result.output_tail))
+                except OSError as exc:
+                    result.output_tail = (result.output_tail + f"\nCould not save verification log: {exc}")[-4000:]
+            if run_id:
+                self.ledger.save_verify_result(run_id, task_id, attempt_id, result)
+            return result
         cache_ok = bool(use_cache and cfg.get("verify_cache_enabled"))
         ledger_get = getattr(self.ledger, "get_verify_cache", None)
         ledger_put = getattr(self.ledger, "put_verify_cache", None)
@@ -2720,6 +2736,7 @@ class ResourceManager:
             result = self._execute_local_verification(
                 result, command, work_dir, timeout_secs, log_dir,
                 stop_event=stop_event, on_proc=on_proc,
+                token_env_pool=compute_pool,
             )
         store_env_key = (
             _verify_cache_store_env_key(
