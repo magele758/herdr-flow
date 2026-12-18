@@ -2,23 +2,26 @@
 
 from __future__ import annotations
 
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import ThreadPoolExecutor, TimeoutError as FutureTimeout
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import io
 import json
 import os
 from pathlib import Path
 from queue import Empty, Queue
+import shlex
 import subprocess
+import sys
 import tarfile
 import tempfile
 import threading
+import time
 import unittest
 from unittest.mock import Mock, patch
 
 from hflow import sre_bridge
 from hflow.compute_pool import ComputePool
-from hflow.contracts import FleetNode, UiVerifyPolicy
+from hflow.contracts import DEFAULT_SRE_TOKEN_ENV, FleetNode, UiVerifyPolicy
 from hflow.sre_bridge import SreAlertResult, SreReporter
 
 
@@ -59,7 +62,13 @@ class _WebhookHandler(BaseHTTPRequestHandler):
             status = self.server.statuses.get_nowait()
         except Empty:
             status = 202
+        try:
+            response_gate = self.server.response_gates.get_nowait()
+        except Empty:
+            response_gate = None
         self.server.requests.put((self.path, dict(self.headers), body))
+        if response_gate is not None:
+            response_gate.wait(timeout=5)
         self.send_response(status)
         self.end_headers()
 
@@ -90,6 +99,7 @@ class ComputePoolSreTests(unittest.TestCase):
         self.server = ThreadingHTTPServer(("127.0.0.1", 0), _WebhookHandler)
         self.server.requests = Queue()
         self.server.statuses = Queue()
+        self.server.response_gates = Queue()
         self.addCleanup(self.server.server_close)
         thread = threading.Thread(
             target=self.server.serve_forever,
@@ -103,7 +113,7 @@ class ComputePoolSreTests(unittest.TestCase):
         self.url = f"http://{host}:{port}/webhooks/alert"
 
     def make_reporter(self, *, env: dict[str, str] | None = None, **config) -> SreReporter:
-        return SreReporter(
+        reporter = SreReporter(
             {
                 "enabled": True,
                 "url": self.url,
@@ -113,6 +123,8 @@ class ComputePoolSreTests(unittest.TestCase):
             },
             env={TOKEN_ENV: TOKEN} if env is None else env,
         )
+        self.addCleanup(reporter.flush)
+        return reporter
 
     def make_pool(self, nodes, run_cmd=None, *, sre_reporter=None, **config) -> ComputePool:
         return ComputePool(
@@ -141,9 +153,8 @@ class ComputePoolSreTests(unittest.TestCase):
         pool_custom = self.make_pool([make_node("worker-a")], sre_reporter=custom)
         self.assertIs(pool_custom._sre_reporter, custom)
 
-    def test_closed_to_open_edge_reports_once_with_metadata_and_without_holding_lock(self) -> None:
+    def test_closed_to_open_edge_queues_once_with_metadata(self) -> None:
         reporter = self.make_reporter()
-        lock_free_during_report = []
 
         def run(argv, **_kwargs):
             host = argv[-2]
@@ -157,16 +168,7 @@ class ComputePoolSreTests(unittest.TestCase):
             sre_reporter=reporter,
             circuit_cooldown_secs=120,
         )
-        orig_open = reporter.report_circuit_opened
-
-        def wrapped_open(*args, **kwargs):
-            acquired = pool._lock.acquire(blocking=False)
-            if acquired:
-                pool._lock.release()
-            lock_free_during_report.append(acquired)
-            return orig_open(*args, **kwargs)
-
-        with patch.object(reporter, "report_circuit_opened", side_effect=wrapped_open), \
+        with patch.object(reporter, "report_circuit_opened", wraps=reporter.report_circuit_opened) as opened, \
                 patch.object(pool, "sync_workspace", return_value={
                     "ok": True, "remote_dir": "~/workspace", "repo_slug": "demo-repo-1234",
                 }):
@@ -174,7 +176,8 @@ class ComputePoolSreTests(unittest.TestCase):
 
         self.assertTrue(result.ok, result)
         self.assertEqual(result.host, "good")
-        self.assertEqual(lock_free_during_report, [True])
+        self.assertEqual(opened.call_count, 1)
+        self.assertIs(opened.call_args.kwargs.get("async_send"), True)
         self.assertIn("bad", pool._tripped_hosts)
         self.assertNotIn("good", pool._tripped_hosts)
 
@@ -183,7 +186,7 @@ class ComputePoolSreTests(unittest.TestCase):
         self.assertEqual(payload["severity"], "warning")
         self.assertEqual(payload["symptom_class"], "compute.remote_env_error")
         self.assertEqual(payload["host_name"], "edge-bad")
-        self.assertEqual(payload["target_ref"], "host:edge-bad")
+        self.assertEqual(payload["target_ref"], "edge-bad")
         self.assertIn("Connection refused", payload["raw_summary"])
         self.assertEqual(payload["labels"]["failure_domain"], "remote_env_error")
         self.assertEqual(payload["labels"]["repo_slug"], "demo-repo-1234")
@@ -218,8 +221,38 @@ class ComputePoolSreTests(unittest.TestCase):
             with patch("hflow.compute_pool.time.time", return_value=1400.0):
                 pool._trip(status, "still unreachable", repo_slug="demo", slot=0)
             self.assertEqual(spy.call_count, 2)
+            self.assertTrue(reporter.flush(timeout=2))
             self.assert_no_more_alerts()
             self.assertEqual(reporter.stats(), {"sent": 1, "failed": 0, "suppressed": 1})
+
+    def test_slow_webhook_does_not_delay_slot_release_or_local_fallback(self) -> None:
+        reporter = self.make_reporter(timeout_secs=5)
+        release_response = threading.Event()
+        self.server.response_gates.put(release_response)
+
+        def run(argv, **_kwargs):
+            if argv[0] == "ssh":
+                return completed(255, stderr="ssh: Connection refused")
+            return completed(stdout="local fallback passed")
+
+        pool = self.make_pool(
+            [make_node("bad")], without_git_repo(run), sre_reporter=reporter, fallback_local=True,
+        )
+        with patch.object(pool, "sync_workspace", return_value={"ok": True, "remote_dir": "~/workspace"}), \
+                ThreadPoolExecutor(max_workers=1) as executor:
+            try:
+                started = time.monotonic()
+                result = executor.submit(pool.run_command, "pytest -q", str(self.root)).result(timeout=0.5)
+                self.assertLess(time.monotonic() - started, 0.5)
+                self.assertTrue(result.ok, result)
+                self.assertEqual(result.host, "local")
+                self.assertIn("local fallback passed", result.output_tail)
+                self.assertEqual(self.take_alert()["status"], "firing")
+                self.assertFalse(reporter.flush(timeout=0))
+                self.assertEqual(pool.list_nodes()[0].active_slots, 0)
+            finally:
+                release_response.set()
+        self.assertTrue(reporter.flush(timeout=2))
 
     def test_concurrent_trips_only_emit_one_open_edge(self) -> None:
         reporter = self.make_reporter()
@@ -244,7 +277,6 @@ class ComputePoolSreTests(unittest.TestCase):
     def test_recovery_after_cooldown_sends_resolved_and_allows_future_reopen(self) -> None:
         reporter = self.make_reporter()
         mode = {"state": "env_error"}
-        lock_free_on_recover = []
 
         def run(_argv, **_kwargs):
             if mode["state"] == "env_error":
@@ -259,17 +291,8 @@ class ComputePoolSreTests(unittest.TestCase):
             sre_reporter=reporter,
             circuit_cooldown_secs=60,
         )
-        orig_recover = reporter.report_circuit_recovered
-
-        def wrapped_recover(*args, **kwargs):
-            acquired = pool._lock.acquire(blocking=False)
-            if acquired:
-                pool._lock.release()
-            lock_free_on_recover.append(acquired)
-            return orig_recover(*args, **kwargs)
-
         sync_ok = {"ok": True, "remote_dir": "~/workspace", "repo_slug": "app-slug"}
-        with patch.object(reporter, "report_circuit_recovered", side_effect=wrapped_recover) as recover_spy, \
+        with patch.object(reporter, "report_circuit_recovered", wraps=reporter.report_circuit_recovered) as recover_spy, \
                 patch.object(pool, "sync_workspace", return_value=sync_ok):
             # 1) Initial remote_env_error opens circuit and sends firing alert.
             with patch("hflow.compute_pool.time.time", return_value=2000.0):
@@ -298,8 +321,8 @@ class ComputePoolSreTests(unittest.TestCase):
                 ok1 = pool.run_command("pytest -q", str(self.root))
             self.assertTrue(ok1.ok)
             self.assertNotIn("flaky", pool._tripped_hosts)
-            self.assertEqual(lock_free_on_recover, [True])
             self.assertEqual(recover_spy.call_count, 1)
+            self.assertIs(recover_spy.call_args.kwargs.get("async_send"), True)
             resolved = self.take_alert()
             self.assertEqual(resolved["status"], "resolved")
             self.assertEqual(resolved["severity"], "info")
@@ -327,6 +350,139 @@ class ComputePoolSreTests(unittest.TestCase):
             self.assertEqual(reopened["status"], "firing")
             self.assertNotEqual(reopened["labels"]["event_id"], event_id)
             self.assert_no_more_alerts()
+
+    def test_recovery_and_immediate_reopen_queue_in_transition_order(self) -> None:
+        reporter = self.make_reporter(timeout_secs=5)
+        pool = self.make_pool([make_node("bad")], sre_reporter=reporter, circuit_cooldown_secs=60)
+        status = pool.list_nodes()[0]
+        release_response = threading.Event()
+        self.server.response_gates.put(release_response)
+        recovery_entered = threading.Event()
+        proceed_with_recovery = threading.Event()
+        reopen_entered = threading.Event()
+        report_recovery = reporter.report_circuit_recovered
+
+        def pause_recovery(*args, **kwargs):
+            recovery_entered.set()
+            if not proceed_with_recovery.wait(timeout=5):
+                raise TimeoutError("test timed out before allowing recovery enqueue")
+            return report_recovery(*args, **kwargs)
+
+        def reopen():
+            reopen_entered.set()
+            pool._trip(status, "second outage")
+
+        with ThreadPoolExecutor(max_workers=2) as executor:
+            try:
+                with patch("hflow.compute_pool.time.time", return_value=1000.0):
+                    executor.submit(pool._trip, status, "first outage").result(timeout=0.5)
+                first = self.take_alert()
+                with patch("hflow.compute_pool.time.time", return_value=1061.0), \
+                        patch.object(reporter, "report_circuit_recovered", side_effect=pause_recovery):
+                    try:
+                        recovery = executor.submit(pool._mark_recovered, status)
+                        self.assertTrue(recovery_entered.wait(timeout=2))
+                        retrip = executor.submit(reopen)
+                        self.assertTrue(reopen_entered.wait(timeout=2))
+                        # Keep recovery between its local transition and reporter enqueue.
+                        with self.assertRaises(FutureTimeout):
+                            retrip.result(timeout=0.1)
+                    finally:
+                        proceed_with_recovery.set()
+                    recovery.result(timeout=0.5)
+                    retrip.result(timeout=0.5)
+                    self.assertIn("bad", pool._tripped_hosts)
+                    self.assertGreater(pool.list_nodes()[0].circuit_open_until, 1061.0)
+                self.assert_no_more_alerts()
+            finally:
+                release_response.set()
+
+        self.assertTrue(reporter.flush(timeout=2))
+        resolved, reopened = self.take_alert(), self.take_alert()
+        self.assertEqual([a["status"] for a in (first, resolved, reopened)], ["firing", "resolved", "firing"])
+        self.assertEqual(first["labels"]["event_id"], resolved["labels"]["event_id"])
+        self.assertNotEqual(first["labels"]["event_id"], reopened["labels"]["event_id"])
+        self.assertIn("first outage", first["raw_summary"])
+        self.assertIn("second outage", reopened["raw_summary"])
+        self.assertEqual(reporter.stats(), {"sent": 3, "failed": 0, "suppressed": 0})
+        self.assert_no_more_alerts()
+
+    def test_local_subprocess_strips_ambient_sre_tokens_and_preserves_explicit_env(self) -> None:
+        other_env = "TEST_COMPUTE_POOL_NON_SECRET"
+        keys = (DEFAULT_SRE_TOKEN_ENV, TOKEN_ENV, other_env)
+        script = "import json, os, sys; print(json.dumps([os.environ.get(name) for name in sys.argv[1:]]))"
+        command = shlex.join([sys.executable, "-c", script, *keys])
+        ambient = {
+            DEFAULT_SRE_TOKEN_ENV: "default-host-token",
+            TOKEN_ENV: "custom-host-token",
+            other_env: "inherited-setting",
+        }
+        for reporter in (None, self.make_reporter()):
+            pool = self.make_pool([], sre_reporter=reporter)
+            host_env = {**ambient, "HFLOW_SRE_TOKEN_ENV": TOKEN_ENV} if reporter is None else ambient
+            with patch.dict(os.environ, host_env):
+                for overrides, expected in (
+                    (None, [None, None, "inherited-setting"]),
+                    ({DEFAULT_SRE_TOKEN_ENV: "explicit-default"}, ["explicit-default", None, "inherited-setting"]),
+                    ({TOKEN_ENV: "explicit-custom"}, [None, "explicit-custom", "inherited-setting"]),
+                ):
+                    with self.subTest(injected_reporter=reporter is not None, overrides=overrides):
+                        result = pool.run_command(command, str(self.root), preferred_host="local", env=overrides)
+                        self.assertTrue(result.ok, result)
+                        self.assertEqual(json.loads(result.output), expected)
+                self.assertEqual(os.environ[DEFAULT_SRE_TOKEN_ENV], ambient[DEFAULT_SRE_TOKEN_ENV])
+                self.assertEqual(os.environ[TOKEN_ENV], ambient[TOKEN_ENV])
+
+    def test_cancelled_remote_command_does_not_trip_or_fail_over(self) -> None:
+        reporter = self.make_reporter()
+        for raises in (True, False):
+            with self.subTest(raises=raises):
+                stop_event = threading.Event()
+                attempts = []
+
+                def run(argv, **_kwargs):
+                    attempts.append(argv[-2] if argv[0] == "ssh" else "local")
+                    stop_event.set()
+                    if raises:
+                        raise OSError("aborted")
+                    return completed(255, stderr="ssh: Connection closed")
+
+                pool = self.make_pool(
+                    [make_node("bad"), make_node("good")], without_git_repo(run),
+                    sre_reporter=reporter, fallback_local=True,
+                )
+                with patch.object(pool, "sync_workspace", return_value={"ok": True, "remote_dir": "~/workspace"}), \
+                        patch.object(pool, "_trip", wraps=pool._trip) as trip:
+                    result = pool.run_command("pytest -q", str(self.root), preferred_host="bad", stop_event=stop_event)
+
+                self.assertFalse(result.ok)
+                self.assertEqual(result.failure_domain, "aborted")
+                self.assertEqual(attempts, ["bad"])
+                self.assertEqual(pool._tripped_hosts, set())
+                self.assertTrue(all(node.active_slots == 0 for node in pool.list_nodes()))
+                trip.assert_not_called()
+                self.assertTrue(reporter.flush(timeout=2))
+                self.assert_no_more_alerts()
+
+    def test_cancellation_during_shard_planning_returns_an_aborted_result(self) -> None:
+        stop_event = threading.Event()
+        pool = self.make_pool([make_node("a"), make_node("b")])
+
+        def plan_shards(*_args, **_kwargs):
+            stop_event.set()
+            return [("shard-1", "pytest tests/test_a.py"), ("shard-2", "pytest tests/test_b.py")]
+
+        with patch("hflow.compute_pool.build_sharded_commands", side_effect=plan_shards), \
+                patch.object(pool, "sync_workspace") as sync, patch.object(pool, "_trip") as trip:
+            result = pool.run_sharded_verification(
+                "pytest tests", str(self.root), subject_sha="a" * 40, force_shard=True, stop_event=stop_event,
+            )
+
+        self.assertFalse(result.ok)
+        self.assertEqual(result.failure_domain, "aborted")
+        self.assertEqual([shard["failure_domain"] for shard in result.shard_results], ["aborted", "aborted"])
+        sync.assert_not_called()
+        trip.assert_not_called()
 
     def test_verify_fail_and_dirty_worktree_never_report_sre(self) -> None:
         reporter = self.make_reporter()
@@ -448,7 +604,9 @@ class ComputePoolSreTests(unittest.TestCase):
         self.assertEqual(forced_doc["sre_alerts"], [])
 
     def test_remote_ui_capture_trips_with_slug_and_slot_and_recovers(self) -> None:
-        reporter = self.make_reporter()
+        reporter = self.make_reporter(timeout_secs=5)
+        release_response = threading.Event()
+        self.server.response_gates.put(release_response)
         archive = io.BytesIO()
         with tarfile.open(fileobj=archive, mode="w:gz") as bundle:
             info = tarfile.TarInfo("recording.webm")
@@ -467,39 +625,44 @@ class ComputePoolSreTests(unittest.TestCase):
             sre_reporter=reporter,
             circuit_cooldown_secs=60,
         )
-        with patch.object(pool, "_work_slug", return_value="ui-repo-slug"):
-            # Sync failure in UI capture trips circuit and reports firing alert with repo_slug & slot.
-            with patch.object(pool, "sync_workspace", return_value={"ok": False, "error": "disk full"}), \
-                    patch("hflow.compute_pool.time.time", return_value=3000.0):
-                failed = pool.run_remote_ui_capture(
-                    UiVerifyPolicy(record_command="true"),
-                    work_dir=str(self.root),
-                    output_dir=self.root / "out1",
-                )
-            self.assertFalse(failed["ok"])
-            self.assertEqual(failed["failure_domain"], "remote_env_error")
-            opened = self.take_alert()
-            self.assertEqual(opened["status"], "firing")
-            self.assertEqual(opened["host_name"], "edge-bad")
-            self.assertEqual(opened["labels"]["repo_slug"], "ui-repo-slug")
-            self.assertEqual(opened["labels"]["slot"], "0")
+        policy = UiVerifyPolicy(record_command="true")
+        with patch.object(pool, "_work_slug", return_value="ui-repo-slug"), \
+                ThreadPoolExecutor(max_workers=1) as executor:
+            try:
+                with patch.object(pool, "sync_workspace", return_value={"ok": False, "error": "disk full"}), \
+                        patch("hflow.compute_pool.time.time", return_value=3000.0):
+                    failed = executor.submit(
+                        pool.run_remote_ui_capture, policy, work_dir=str(self.root), output_dir=self.root / "out1",
+                    ).result(timeout=0.5)
+                self.assertFalse(failed["ok"])
+                self.assertEqual(failed["failure_domain"], "remote_env_error")
+                self.assertEqual(pool.list_nodes()[0].active_slots, 0)
+                opened = self.take_alert()
+                self.assertEqual(opened["status"], "firing")
+                self.assertEqual(opened["host_name"], "edge-bad")
+                self.assertEqual(opened["labels"]["repo_slug"], "ui-repo-slug")
+                self.assertEqual(opened["labels"]["slot"], "0")
 
-            # After cooldown, a passing UI capture emits resolved with matching event_id.
-            with patch.object(pool, "sync_workspace", return_value={
-                "ok": True, "remote_dir": "~/workspace", "repo_slug": "ui-repo-slug",
-            }), patch("hflow.compute_pool.time.time", return_value=3061.0):
-                passed = pool.run_remote_ui_capture(
-                    UiVerifyPolicy(record_command="true"),
-                    work_dir=str(self.root),
-                    output_dir=self.root / "out2",
-                )
-            self.assertTrue(passed["ok"], passed)
-            resolved = self.take_alert()
-            self.assertEqual(resolved["status"], "resolved")
-            self.assertEqual(resolved["labels"]["event_id"], opened["labels"]["event_id"])
-            self.assertEqual(resolved["labels"]["repo_slug"], "ui-repo-slug")
-            self.assertEqual(resolved["labels"]["slot"], "0")
-            self.assert_no_more_alerts()
+                # Exercise recovery while the first alert is still waiting for a response.
+                with patch.object(pool, "sync_workspace", return_value={
+                    "ok": True, "remote_dir": "~/workspace", "repo_slug": "ui-repo-slug",
+                }), patch("hflow.compute_pool.time.time", return_value=3061.0):
+                    passed = executor.submit(
+                        pool.run_remote_ui_capture, policy, work_dir=str(self.root), output_dir=self.root / "out2",
+                    ).result(timeout=0.5)
+                self.assertTrue(passed["ok"], passed)
+                self.assertEqual(pool.list_nodes()[0].active_slots, 0)
+                self.assertFalse(reporter.flush(timeout=0))
+            finally:
+                release_response.set()
+
+        self.assertTrue(reporter.flush(timeout=2))
+        resolved = self.take_alert()
+        self.assertEqual(resolved["status"], "resolved")
+        self.assertEqual(resolved["labels"]["event_id"], opened["labels"]["event_id"])
+        self.assertEqual(resolved["labels"]["repo_slug"], "ui-repo-slug")
+        self.assertEqual(resolved["labels"]["slot"], "0")
+        self.assert_no_more_alerts()
 
     def test_doctor_notify_sre_reports_only_non_slots_full_issues_and_preserves_ok(self) -> None:
         reporter = self.make_reporter(notify_on_doctor=False)

@@ -37,6 +37,7 @@ import uuid
 
 from . import fleet, sre_bridge
 from .contracts import (
+    DEFAULT_SRE_TOKEN_ENV,
     ComputeNodeStatus,
     ComputeRunResult,
     FleetNode,
@@ -44,6 +45,7 @@ from .contracts import (
     VerifyResult,
     compute_pool_config,
     hflow_home,
+    sre_webhook_config,
 )
 from .sre_bridge import SreReporter
 
@@ -1111,7 +1113,8 @@ class ComputePool:
         self._injected_nodes = nodes is not None
         self._run_cmd = run_cmd
         self._sre_reporter = sre_reporter if sre_reporter is not None else sre_bridge.get_default_reporter()
-        self._lock = threading.Lock()
+        # Allow the slot release and the resulting breaker transition to share a critical section.
+        self._lock = threading.RLock()
         self._slots_cv = threading.Condition(self._lock)
         self._probe_lock = threading.Lock()
         self._active: dict[str, set[int]] = {}
@@ -1456,7 +1459,10 @@ class ComputePool:
             opened_now = prev_until <= now
             self._circuit[alias] = (now + cooldown_secs, error_text[-512:])
             self._tripped_hosts.add(alias)
-        if opened_now:
+            if not opened_now:
+                return
+            # Keep the pool state change and the ordered enqueue together. The reporter
+            # performs the HTTP request on its background worker.
             try:
                 self._sre_reporter.report_circuit_opened(
                     alias,
@@ -1465,6 +1471,7 @@ class ComputePool:
                     failure_domain="remote_env_error",
                     repo_slug=repo_slug,
                     slot=slot,
+                    async_send=True,
                 )
             except Exception:
                 pass
@@ -1485,14 +1492,15 @@ class ComputePool:
                 return
             self._tripped_hosts.discard(alias)
             self._circuit.pop(alias, None)
-        try:
-            self._sre_reporter.report_circuit_recovered(
-                alias,
-                repo_slug=repo_slug,
-                slot=slot,
-            )
-        except Exception:
-            pass
+            try:
+                self._sre_reporter.report_circuit_recovered(
+                    alias,
+                    repo_slug=repo_slug,
+                    slot=slot,
+                    async_send=True,
+                )
+            except Exception:
+                pass
 
     def _git(self, work_dir: str, *args: str, timeout: int) -> Any:
         return self._call(["git", *args], timeout, cwd=work_dir)
@@ -1663,15 +1671,38 @@ git -C {slot_path} clean -ffdx -e node_modules/ -e .venv/ -e target/ -e .pytest_
             failed_targets=targets if status == "fail" else [],
         )
 
+    @staticmethod
+    def _aborted_result(
+        started: float, *, node: ComputeNodeStatus | None = None, slot: int = 0,
+    ) -> ComputeRunResult:
+        return ComputeRunResult(
+            ok=False, status="error", host=node.host_alias if node else "", slot=slot,
+            duration_ms=round((time.monotonic() - started) * 1000),
+            output="verification aborted", output_tail="verification aborted",
+            failure_domain="aborted", env_fingerprint=_fingerprint(node),
+        )
+
     def _execute(
         self, command: str, timeout: int, env: dict[str, str] | None, started: float, *,
         work_dir: str, node: ComputeNodeStatus | None = None, slot: int = 0,
         prelude: str = "", stop_event: threading.Event | None = None,
     ) -> ComputeRunResult:
         argv = _supervised(command, timeout, env, remote=node is not None)
+        completion = ""
         try:
             if node is None:
-                proc = self._call(argv, timeout + 10, cwd=work_dir, stop_event=stop_event)
+                local_env = dict(os.environ)
+                local_env.pop(sre_webhook_config()["token_env"], None)
+                local_env.pop(DEFAULT_SRE_TOKEN_ENV, None)
+                if self._sre_reporter is not sre_bridge.get_default_reporter():
+                    try:
+                        reporter_token_env = self._sre_reporter.current_config().get("token_env")
+                    except Exception:
+                        reporter_token_env = None
+                    if isinstance(reporter_token_env, str):
+                        local_env.pop(reporter_token_env, None)
+                # The supervisor applies the caller's explicit overrides to its child.
+                proc = self._call(argv, timeout + 10, cwd=work_dir, env=local_env, stop_event=stop_event)
             else:
                 script = f"set -e\n{_REMOTE_PATH_SETUP}cd {work_dir} || exit 126\n{prelude}exec {shlex.join(argv)}"
                 # Windows OpenSSH launches commands through a shell with a smaller argument limit.
@@ -1680,15 +1711,19 @@ git -C {slot_path} clean -ffdx -e node_modules/ -e .venv/ -e target/ -e .pytest_
                 else:
                     proc = self._ssh(node, script, timeout + 10, stop_event=stop_event)
         except subprocess.TimeoutExpired as exc:
-            output = _output(_text(exc.stdout), _text(exc.stderr))
+            code = None
             reason = "remote SSH command timed out" if node else "local command timed out"
-            return self._result(None, _output(output, reason), started, node=node, slot=slot,
-                                completion="" if node else "timeout")
+            output = _output(_output(_text(exc.stdout), _text(exc.stderr)), reason)
+            completion = "" if node else "timeout"
         except OSError as exc:
-            return self._result(None, str(exc), started, node=node, slot=slot)
-        code, stdout, stderr = _fields(proc)
-        stderr, completion = _tagged(stderr, _COMMAND_MARKER)
-        return self._result(code, _output(stdout, stderr), started, node=node, slot=slot,
+            code, output = None, str(exc)
+        else:
+            code, stdout, stderr = _fields(proc)
+            stderr, completion = _tagged(stderr, _COMMAND_MARKER)
+            output = _output(stdout, stderr)
+        if stop_event is not None and stop_event.is_set():
+            return self._aborted_result(started, node=node, slot=slot)
+        return self._result(code, output, started, node=node, slot=slot,
                             completion=completion, require_completion=self._run_cmd is None)
 
     def run_command(
@@ -1711,7 +1746,9 @@ git -C {slot_path} clean -ffdx -e node_modules/ -e .venv/ -e target/ -e .pytest_
         allow_local = self.config["fallback_local"] if fallback_local is None else fallback_local
         if preferred_host.lower() == "local":
             return self._execute(command, timeout, env, started, work_dir=work_dir, stop_event=stop_event)
-        if preferred_host.lower() != "local" and remote_checkout_ignores_dirty_edits(work_dir, subject_sha):
+        if stop_event is not None and stop_event.is_set():
+            return self._aborted_result(started)
+        if remote_checkout_ignores_dirty_edits(work_dir, subject_sha):
             if allow_local:
                 return self._execute(command, timeout, env, started, work_dir=work_dir, stop_event=stop_event)
             return ComputeRunResult(
@@ -1723,11 +1760,8 @@ git -C {slot_path} clean -ffdx -e node_modules/ -e .venv/ -e target/ -e .pytest_
         attempted: list[str] = []
         last: ComputeRunResult | None = None
         deadline = started + max(0, timeout)
-        if preferred_host.lower() != "local":
-            self.list_nodes()
-        while True:
-            if preferred_host.lower() == "local":
-                break
+        self.list_nodes()
+        while stop_event is None or not stop_event.is_set():
             with self._slots_cv:
                 lease, contended = self._reserve_locked(preferred_host, required_capabilities, attempted, slug)
                 if lease is None:
@@ -1738,7 +1772,7 @@ git -C {slot_path} clean -ffdx -e node_modules/ -e .venv/ -e target/ -e .pytest_
                     continue
             node, slot = lease
             attempted.append(node.host_alias)
-            recovered = False
+            last = None
             effective_slug = slug
             try:
                 sync = self.sync_workspace(node, work_dir, subject_sha=subject_sha, slot=slot)
@@ -1749,16 +1783,20 @@ git -C {slot_path} clean -ffdx -e node_modules/ -e .venv/ -e target/ -e .pytest_
                 else:
                     last = self._result(None, str(sync.get("error") or "workspace sync failed"),
                                         started, node=node, slot=slot)
-                if last.failure_domain != "remote_env_error":
-                    recovered = last.ok
-                else:
-                    self._trip(node, last.output_tail, repo_slug=effective_slug, slot=slot)
             finally:
-                self._release(node, slot)
+                with self._lock:
+                    self._release(node, slot)
+                    if stop_event is not None and stop_event.is_set():
+                        last = self._aborted_result(started, node=node, slot=slot)
+                    elif last is not None:
+                        if last.failure_domain == "remote_env_error":
+                            self._trip(node, last.output_tail, repo_slug=effective_slug, slot=slot)
+                        elif last.ok:
+                            self._mark_recovered(node, repo_slug=effective_slug, slot=slot)
             if last.failure_domain != "remote_env_error":
-                if recovered:
-                    self._mark_recovered(node, repo_slug=effective_slug, slot=slot)
                 return last
+        if stop_event is not None and stop_event.is_set():
+            return self._aborted_result(started)
         if allow_local:
             return self._execute(command, timeout, env, started, work_dir=work_dir, stop_event=stop_event)
         if last is not None:
@@ -1783,6 +1821,8 @@ git -C {slot_path} clean -ffdx -e node_modules/ -e .venv/ -e target/ -e .pytest_
         stop_event: threading.Event | None = None,
     ) -> ComputeRunResult:
         """Distribute a shardable test suite across multiple healthy remote compute slots."""
+        if stop_event is not None and stop_event.is_set():
+            return self._aborted_result(time.monotonic())
         options = dict(subject_sha=subject_sha, preferred_host=preferred_host,
                        required_capabilities=required_capabilities, timeout_secs=timeout_secs,
                        fallback_local=fallback_local, stop_event=stop_event)
@@ -1817,8 +1857,6 @@ git -C {slot_path} clean -ffdx -e node_modules/ -e .venv/ -e target/ -e .pytest_
                 pass
 
         def run_shard(shard: tuple[str, str]) -> ComputeRunResult:
-            if stop_event is not None and stop_event.is_set():
-                raise OSError("aborted")
             shard_id, shard_command = shard
             return self.run_command(
                 shard_command, work_dir, check_id=f"{check_id}:{shard_id}", **options,
@@ -1835,7 +1873,8 @@ git -C {slot_path} clean -ffdx -e node_modules/ -e .venv/ -e target/ -e .pytest_
             raise
         else:
             executor.shutdown(wait=True)
-        failure = next((run for run in results if run.failure_domain == "remote_env_error"), None)
+        failure = next((run for domain in ("aborted", "remote_env_error") for run in results
+                        if run.failure_domain == domain), None)
         if failure is None:
             failure = next((run for status in ("timeout", "error", "fail") for run in results
                             if run.status == status), None)
@@ -1921,6 +1960,7 @@ exec tar -czf - -- "$@"
         capture["host"] = node.host_alias
         remote_out = _remote_path(f"~/.hflow-compute/.capture-{uuid.uuid4().hex}")
         cleanup = False
+        trip_error: str | None = None
         effective_slug = slug
         try:
             sync = self.sync_workspace(node, work_dir, subject_sha=subject_sha, slot=slot)
@@ -1930,7 +1970,7 @@ exec tar -czf - -- "$@"
                     failure_domain="remote_env_error",
                     output_tail=str(sync.get("error", ""))[-_TAIL_LIMIT:],
                 )
-                self._trip(node, capture["output_tail"], repo_slug=effective_slug, slot=slot)
+                trip_error = capture["output_tail"]
             else:
                 effective_slug = str(sync.get("repo_slug") or slug)
                 prelude = f'export HFLOW_UI_VERIFY_DIR={remote_out}\nmkdir -m 700 "$HFLOW_UI_VERIFY_DIR" || exit 126\n'
@@ -1953,7 +1993,7 @@ exec tar -czf - -- "$@"
                 stdout, metadata = (run.output, "") if custom else _tagged(run.output, _CAPTURE_MARKER)
                 capture.update(exit_code=run.exit_code, output_tail=redact_text(stdout, limit=_TAIL_LIMIT))
                 if run.failure_domain == "remote_env_error":
-                    self._trip(node, capture["output_tail"], repo_slug=effective_slug, slot=slot)
+                    trip_error = capture["output_tail"]
                     capture["reason"] = "record_command_missing" if run.exit_code == 127 else "remote_env_error"
                 else:
                     details = json.loads(metadata) if metadata else {}
@@ -1987,9 +2027,12 @@ exec tar -czf - -- "$@"
             except (OSError, subprocess.SubprocessError):
                 pass
             finally:
-                self._release(node, slot)
-        if capture["ok"]:
-            self._mark_recovered(node, repo_slug=effective_slug, slot=slot)
+                with self._lock:
+                    self._release(node, slot)
+                    if trip_error is not None:
+                        self._trip(node, trip_error, repo_slug=effective_slug, slot=slot)
+                    elif capture["ok"]:
+                        self._mark_recovered(node, repo_slug=effective_slug, slot=slot)
         return capture
 
     def to_verify_result(self, run: ComputeRunResult, *, check_id: str, command: str, subject_sha: str) -> VerifyResult:
