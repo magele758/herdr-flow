@@ -1459,7 +1459,8 @@ class L2ProbesAndL3EvolutionTests(unittest.TestCase):
             self.skipTest("model_stack not available")
         catalog = {
             "schema_version": 1,
-            "updated_at": "2026-12-13T00:00:00Z",
+            # ResourceManager refreshes catalogs past TTL before the smoke policy gate.
+            "updated_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
             "ttl_secs": 86400,
             "clis": {
                 "grok": {
