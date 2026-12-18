@@ -269,3 +269,11 @@ class ReadmeSyncTests(unittest.TestCase):
                         re.search(pattern, readme, re.ASCII),
                         f"{filename} is missing {token!r}",
                     )
+
+    def test_sre_webhook_notify_on_doctor_key_is_synced(self):
+        wrong = "compute_pool.notify_on_doctor"
+        right = "sre_webhook.notify_on_doctor"
+        for filename, readme in self.readmes.items():
+            with self.subTest(readme=filename):
+                self.assertNotIn(wrong, readme, f"{filename} must not document {wrong}")
+                self.assertIn(right, readme, f"{filename} must document {right}")
