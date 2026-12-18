@@ -10,9 +10,11 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import re
 import sys
 import time
 from typing import Any, Callable
+from urllib.parse import urlsplit
 import uuid
 
 HFLOW_VERSION = "3.0.0"
@@ -278,6 +280,9 @@ ENV_HFLOW_UI_VERIFY_EFFORT = "HFLOW_UI_VERIFY_EFFORT"
 ENV_HFLOW_COMPUTE_POOL = "HFLOW_COMPUTE_POOL"
 ENV_HFLOW_VERIFY_HOST = "HFLOW_VERIFY_HOST"
 ENV_HFLOW_UI_HOST = "HFLOW_UI_HOST"
+ENV_HFLOW_SRE_WEBHOOK_URL = "HFLOW_SRE_WEBHOOK_URL"
+ENV_HFLOW_SRE_TOKEN_ENV = "HFLOW_SRE_TOKEN_ENV"
+ENV_HFLOW_SRE_TOKEN_FILE = "HFLOW_SRE_TOKEN_FILE"
 ENV_HFLOW_DISABLE_WATCHDOG = "HFLOW_DISABLE_WATCHDOG"
 
 COMPUTE_POOL_MODES: tuple[str, ...] = ("off", "auto", "remote")
@@ -286,6 +291,10 @@ DEFAULT_COMPUTE_MIN_FREE_DISK_MB = 5120
 DEFAULT_VERIFY_CACHE_TTL_SECS = 86400
 DEFAULT_COMPUTE_CIRCUIT_COOLDOWN_SECS = 300
 DEFAULT_COMPUTE_REMOTE_TIMEOUT_SECS = 600
+DEFAULT_SRE_TOKEN_ENV = "AEGIS_WEBHOOK_TOKEN"
+DEFAULT_SRE_WEBHOOK_TIMEOUT_SECS = 5
+_SRE_TOKEN_ENV_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
+_SRE_NODE_KEY_RE = re.compile(r"^[A-Za-z0-9._@-]{1,128}$")
 
 # Bound Worker session environment variable names
 ENV_HFLOW_HOME = "HFLOW_HOME"
@@ -862,6 +871,110 @@ def compute_pool_config(config: dict[str, Any] | None = None) -> dict[str, Any]:
             fallback=DEFAULT_COMPUTE_CIRCUIT_COOLDOWN_SECS,
         ),
         "shard_verify": bool(data.get("shard_verify", data.get("shardVerify", True))),
+    }
+
+
+def validate_sre_webhook_url(raw: Any, *, allow_empty: bool = False) -> str:
+    """Validate an SRE alert webhook URL (http/https only, no embedded credentials)."""
+    text = str(raw or "").strip()
+    if not text:
+        if allow_empty:
+            return ""
+        raise ValueError("SRE webhook url cannot be empty")
+    if any(ch.isspace() or ord(ch) < 32 for ch in text):
+        raise ValueError("SRE webhook url must not contain whitespace or control characters")
+    parsed = urlsplit(text)
+    if parsed.scheme.lower() not in ("http", "https"):
+        raise ValueError(f"SRE webhook url must use http or https scheme: {text!r}")
+    if not parsed.hostname:
+        raise ValueError(f"SRE webhook url must include a hostname: {text!r}")
+    if parsed.username is not None or parsed.password is not None:
+        raise ValueError("SRE webhook url must not contain embedded userinfo/credentials")
+    return text
+
+
+def validate_sre_token_env(raw: Any) -> str:
+    """Validate the environment variable name holding the SRE webhook Bearer token."""
+    text = str(raw or "").strip()
+    if not text or not _SRE_TOKEN_ENV_RE.fullmatch(text):
+        raise ValueError(f"Invalid SRE token env var name: {raw!r}")
+    return text
+
+
+def sre_webhook_config(config: dict[str, Any] | None = None) -> dict[str, Any]:
+    """Read validated machine-local SRE webhook settings (secret-free) with env overrides."""
+    cfg = config if isinstance(config, dict) else load_user_config()
+    raw = cfg.get("sre_webhook")
+    data = raw if isinstance(raw, dict) else {}
+
+    url = ""
+    raw_url = str(data.get("url", "") or "").strip()
+    if raw_url:
+        try:
+            url = validate_sre_webhook_url(raw_url)
+        except ValueError:
+            url = ""
+
+    explicit_enabled = "enabled" in data
+    enabled = bool(data.get("enabled", False))
+
+    env_url = os.environ.get(ENV_HFLOW_SRE_WEBHOOK_URL)
+    if env_url is not None and env_url.strip():
+        try:
+            url = validate_sre_webhook_url(env_url.strip())
+            if not explicit_enabled:
+                enabled = True
+        except ValueError:
+            pass
+
+    token_env = DEFAULT_SRE_TOKEN_ENV
+    raw_token_env = str(data.get("token_env", data.get("tokenEnv", "")) or "").strip()
+    if raw_token_env:
+        try:
+            token_env = validate_sre_token_env(raw_token_env)
+        except ValueError:
+            token_env = DEFAULT_SRE_TOKEN_ENV
+    env_token_env = os.environ.get(ENV_HFLOW_SRE_TOKEN_ENV)
+    if env_token_env is not None and env_token_env.strip():
+        try:
+            token_env = validate_sre_token_env(env_token_env.strip())
+        except ValueError:
+            pass
+
+    token_file = str(data.get("token_file", data.get("tokenFile", "")) or "").strip()
+    env_token_file = os.environ.get(ENV_HFLOW_SRE_TOKEN_FILE)
+    if env_token_file is not None and env_token_file.strip():
+        token_file = env_token_file.strip()
+
+    timeout_secs = _clamp_int(
+        data.get("timeout_secs", data.get("timeoutSecs", DEFAULT_SRE_WEBHOOK_TIMEOUT_SECS)),
+        low=1,
+        high=30,
+        fallback=DEFAULT_SRE_WEBHOOK_TIMEOUT_SECS,
+    )
+
+    raw_map = data.get("node_map", data.get("nodeMap", {}))
+    node_map: dict[str, str] = {}
+    if isinstance(raw_map, dict):
+        for k, v in raw_map.items():
+            alias = str(k).strip()
+            target = str(v).strip()
+            if alias and target and _SRE_NODE_KEY_RE.fullmatch(alias) and _SRE_NODE_KEY_RE.fullmatch(target):
+                node_map[alias] = target
+
+    notify_on_doctor = bool(data.get("notify_on_doctor", data.get("notifyOnDoctor", False)))
+
+    if not url:
+        enabled = False
+
+    return {
+        "enabled": enabled,
+        "url": url,
+        "token_env": token_env,
+        "token_file": token_file,
+        "timeout_secs": timeout_secs,
+        "node_map": node_map,
+        "notify_on_doctor": notify_on_doctor,
     }
 
 
