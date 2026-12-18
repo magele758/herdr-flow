@@ -115,7 +115,7 @@ class HerdrFleetWorkerExecutor:
         self._state_cv = threading.Condition(self._lock)
         self._ui_lock = threading.RLock()
         self._procs_lock = threading.Lock()
-        self._active_procs: set[subprocess.Popen] = set()
+        self._active_procs: dict[int, Any] = {}
         self._abort_event = threading.Event()
 
     def signal_abort(self) -> None:
@@ -132,20 +132,22 @@ class HerdrFleetWorkerExecutor:
     def is_aborted(self) -> bool:
         return self._abort_event.is_set()
 
-    def _track_proc(self, proc: subprocess.Popen) -> None:
-        with self._procs_lock:
-            self._active_procs.add(proc)
-
-    def _untrack_proc(self, proc: subprocess.Popen | None) -> None:
+    def _track_proc(self, proc: Any) -> None:
         if proc is None:
             return
         with self._procs_lock:
-            self._active_procs.discard(proc)
+            self._active_procs[id(proc)] = proc
+
+    def _untrack_proc(self, proc: Any) -> None:
+        if proc is None:
+            return
+        with self._procs_lock:
+            self._active_procs.pop(id(proc), None)
 
     def _kill_active_procs(self) -> None:
         """Best-effort SIGKILL of every tracked verify/audit/headless process group."""
         with self._procs_lock:
-            procs = list(self._active_procs)
+            procs = list(self._active_procs.values())
         for proc in procs:
             pid = getattr(proc, "pid", None)
             if not isinstance(pid, int) or pid <= 0:
