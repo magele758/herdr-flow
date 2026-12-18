@@ -6,9 +6,25 @@ Pure Python 3.10+ stdlib only.
 
 from __future__ import annotations
 
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager
 from dataclasses import asdict, dataclass, field
+from datetime import datetime, timezone
+import errno
+import json
+import os
 from pathlib import Path
-from typing import Any, Callable
+import re
+import signal
+import stat
+import subprocess
+import time
+from typing import Any, Callable, Iterator
+
+try:
+    import fcntl
+except ImportError:  # Non-POSIX platforms fall back to PID records.
+    fcntl = None
 
 MANAGED_BRANCH_PREFIXES: tuple[str, ...] = ("hf-", "opc/")
 DEFAULT_LIVENESS_GRACE_SECS: float = 900.0
@@ -26,9 +42,12 @@ class WorktreeGcPlan:
     unique_commits: list[str] = field(default_factory=list)
     dirty: bool = False
     discard_unmerged: bool = False
+    _git_refs: tuple[str, str] = field(default=("main", ""), init=False, repr=False, compare=False)
 
     def to_dict(self) -> dict[str, Any]:
-        return asdict(self)
+        data = asdict(self)
+        del data["_git_refs"]
+        return data
 
 
 @dataclass
@@ -70,6 +89,7 @@ class StopRunReport:
     git_gc: WorktreeGcReport = field(default_factory=WorktreeGcReport)
     errors: list[str] = field(default_factory=list)
     notes: list[str] = field(default_factory=list)
+    reason: str = ""
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -86,17 +106,123 @@ class StopRunReport:
             "git_gc": self.git_gc.to_dict(),
             "errors": list(self.errors),
             "notes": list(self.notes),
+            "reason": self.reason,
         }
+
+
+def _safe_path(path: Path) -> bool:
+    return path.is_absolute() and ".." not in path.parts and not any(
+        part.is_symlink() for part in (path, *path.parents)
+    )
+
+
+def _coordinator_dir(path: Path | str) -> Path:
+    path = Path(path).absolute()
+    # Normalize configured ancestry such as macOS /var, while rejecting
+    # symlinks in the run entry or its containing runs root.
+    if not path.is_symlink() and not path.parent.is_symlink() and ".." not in path.parts:
+        return path.resolve()
+    return path
+
+
+def _open_regular(path: Path, flags: int) -> int:
+    fd = os.open(path, flags | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0), 0o600)
+    if not stat.S_ISREG(os.fstat(fd).st_mode):
+        os.close(fd)
+        raise OSError(f"Not a regular file: {path}")
+    return fd
+
+
+def _take_lock(path: Path, *, create: bool = False) -> int:
+    fd = _open_regular(path, os.O_RDWR | os.O_CREAT if create else os.O_RDONLY)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        if not os.path.samestat(os.fstat(fd), path.lstat()):
+            raise BlockingIOError(errno.EAGAIN, "Coordinator lock was replaced", path)
+    except BaseException:
+        os.close(fd)
+        raise
+    return fd
 
 
 def acquire_coordinator_lock(run_dir: Path | str) -> Any:
     """Acquire a non-blocking advisory lock on ``<run_dir>/coordinator.lock``."""
-    return None
+    directory = _coordinator_dir(run_dir)
+    if fcntl is None or not _safe_path(directory):
+        return None
+    try:
+        directory.mkdir(parents=True, exist_ok=True)
+        return _take_lock(directory / "coordinator.lock", create=True)
+    except OSError:
+        return None
 
 
 def release_coordinator_lock(lock_handle: Any, run_dir: Path | str | None = None) -> None:
     """Release an acquired coordinator lock handle."""
-    return None
+    if lock_handle is None:
+        return
+    try:
+        if run_dir is not None:
+            path = _coordinator_dir(run_dir) / "coordinator.lock"
+            if _safe_path(path) and os.path.samestat(path.lstat(), os.fstat(lock_handle)):
+                path.unlink()
+    except OSError:
+        pass
+    finally:
+        os.close(lock_handle)
+
+
+def _run_directories(runs_dirs: list[Path], run_id: str) -> list[Path]:
+    if not run_id or run_id in (".", "..") or any(c in run_id for c in "/\\\0"):
+        return []
+    return list(dict.fromkeys(_coordinator_dir(Path(root) / run_id) for root in runs_dirs))
+
+
+def _pid_file(path: Path, run_id: str) -> int:
+    try:
+        with os.fdopen(_open_regular(path, os.O_RDONLY), encoding="utf-8") as handle:
+            raw = json.load(handle)
+        if isinstance(raw, dict):
+            if raw.get("run_id") not in (None, "", run_id):
+                return 0
+            raw = raw.get("pid")
+        return int(raw) if type(raw) in (int, str) and 0 < int(raw) <= 2**31 - 1 else 0
+    except (OSError, ValueError, TypeError):
+        return 0
+
+
+def _pid_liveness(pid: int) -> str:
+    if not pid or os.name != "posix":
+        return "unknown"
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return "dead"
+    except PermissionError:
+        return "live"
+    except OSError:
+        return "unknown"
+    return "live"
+
+
+def _directory_liveness(directory: Path, run_id: str) -> str:
+    if not _safe_path(directory):
+        return "unknown"
+    lock = directory / "coordinator.lock"
+    if fcntl is not None and not lock.is_symlink() and lock.is_file():
+        try:
+            handle = _take_lock(lock)
+        except FileNotFoundError:
+            pass
+        except OSError as exc:
+            return "live" if exc.errno in (errno.EWOULDBLOCK, errno.EAGAIN) else "unknown"
+        else:
+            release_coordinator_lock(handle)
+            return "dead"
+    pid_path = directory / "coordinator.pid"
+    if os.path.lexists(pid_path):
+        return _pid_liveness(_pid_file(pid_path, run_id))
+    return "unknown" if os.path.lexists(lock) else ""
 
 
 def coordinator_liveness(
@@ -108,7 +234,107 @@ def coordinator_liveness(
     grace_secs: float = DEFAULT_LIVENESS_GRACE_SECS,
 ) -> str:
     """Return ``'live'``, ``'dead'``, or ``'unknown'`` for a run's coordinator."""
-    return "unknown"
+    states = {_directory_liveness(path, run_id) for path in _run_directories(runs_dirs, run_id)}
+    for state in ("live", "unknown", "dead"):
+        if state in states:
+            return state
+    try:
+        updated = datetime.fromisoformat(updated_at.replace("Z", "+00:00"))
+        if updated.tzinfo is None:
+            updated = updated.replace(tzinfo=timezone.utc)
+        age = (time.time() if now is None else now) - updated.timestamp()
+    except (AttributeError, ValueError, OverflowError, OSError):
+        return "unknown"
+    return "dead" if age > grace_secs else "unknown"
+
+
+@dataclass(frozen=True)
+class _Registration:
+    path: Path
+    branch: str
+    locked: bool
+    prunable: bool
+
+
+def _git(repo: Path, *args: str) -> subprocess.CompletedProcess[str]:
+    env = os.environ.copy()
+    for name in ("GIT_DIR", "GIT_WORK_TREE", "GIT_COMMON_DIR", "GIT_INDEX_FILE", "GIT_NAMESPACE", "GIT_PREFIX"):
+        env.pop(name, None)
+    env.update(GIT_OPTIONAL_LOCKS="0", LC_ALL="C")
+    try:
+        return subprocess.run(
+            ["git", "-C", str(repo), *args], capture_output=True, text=True,
+            errors="surrogateescape", stdin=subprocess.DEVNULL, timeout=30, env=env,
+        )
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        return subprocess.CompletedProcess(args, 1, "", str(exc))
+
+
+def _registrations(repo: Path) -> list[_Registration]:
+    result = _git(repo, "worktree", "list", "--porcelain", "-z")
+    if result.returncode:
+        raise OSError(result.stderr.strip() or f"Cannot list worktrees: {repo}")
+    registrations = []
+    for record in result.stdout.split("\0\0"):
+        fields = dict(line.partition(" ")[::2] for line in record.split("\0") if line)
+        if "worktree" in fields:
+            registrations.append(_Registration(
+                Path(fields["worktree"]), fields.get("branch", "").removeprefix("refs/heads/"),
+                "locked" in fields, "prunable" in fields,
+            ))
+    return registrations
+
+
+def _managed(branch: str) -> bool:
+    return branch.startswith(MANAGED_BRANCH_PREFIXES)
+
+
+def _tree_path(repo: Path, value: str) -> Path:
+    path = Path(value)
+    return path if path.is_absolute() else repo / path
+
+
+def _overlaps(path: Path, other: Path) -> bool:
+    return path.is_relative_to(other) or other.is_relative_to(path)
+
+
+def _git_oid(repo: Path, ref: str) -> str:
+    if not ref:
+        return ""
+    result = _git(repo, "rev-parse", "--verify", "--end-of-options", f"{ref}^{{commit}}")
+    return result.stdout.strip() if result.returncode == 0 else ""
+
+
+def _git_target(repo: Path, target: str) -> tuple[str, str]:
+    local_ref = f"refs/heads/{target}" if not target.startswith("refs/") else target
+    if local_ref.startswith("refs/heads/"):
+        oid = _git_oid(repo, local_ref)
+        if oid:
+            return local_ref, oid
+    return target, _git_oid(repo, target)
+
+
+def _unique_commits(repo: Path, branch: str, target_oid: str, base_oid: str) -> list[str] | None:
+    if target_oid:
+        merged = _git(repo, "merge-base", "--is-ancestor", branch, target_oid).returncode
+        if merged == 0:
+            return []
+        if merged != 1:
+            return None
+    excluded = list(dict.fromkeys(oid for oid in (target_oid, base_oid) if oid))
+    if not excluded:
+        return None
+    commits = _git(repo, "rev-list", branch, "--not", *excluded)
+    return commits.stdout.splitlines() if commits.returncode == 0 else None
+
+
+def _worktree_parent_cleanup(path: Path) -> None:
+    parent = path.parent
+    if parent.name.startswith("hflow-") and _safe_path(parent):
+        try:
+            parent.rmdir()
+        except OSError:
+            pass
 
 
 def plan_run_git_gc(
@@ -123,7 +349,87 @@ def plan_run_git_gc(
     extra_worktrees: list[tuple[str, str]] | None = None,
 ) -> list[WorktreeGcPlan]:
     """Plan safe git worktree & managed branch cleanup without mutating git state."""
-    return []
+    repo = Path(repo).absolute()
+    candidates = dict.fromkeys(
+        (str(attempt.get("work_dir") or ""), str(attempt.get("branch") or ""))
+        for attempt in attempts if _local_host(attempt) and attempt.get("work_dir")
+    )
+    candidates.update(dict.fromkeys(extra_worktrees or ()))
+    if not candidates:
+        return []
+
+    plans = []
+    registrations = _registrations(repo) if _safe_path(repo) else []
+    main = registrations[0].path if registrations else repo
+    by_path = {entry.path: entry for entry in registrations[1:]}
+    active = tuple(_tree_path(repo, str(path)).resolve() for path in active_paths if path)
+    target_ref, target_oid = _git_target(repo, target_branch) if registrations else ("", "")
+    base_oid = _git_oid(repo, base_sha) if registrations else ""
+    seen = set()
+    for raw_path, raw_branch in candidates:
+        if not raw_path:
+            continue
+        path = _tree_path(repo, raw_path)
+        registration = by_path.get(path)
+        branch = raw_branch.removeprefix("refs/heads/") or (registration.branch if registration else "")
+        if (path, branch) in seen:
+            continue
+        seen.add((path, branch))
+        plan = WorktreeGcPlan(str(repo), str(path), branch, run_id, discard_unmerged=discard_unmerged)
+        plans.append(plan)
+        if not _safe_path(repo) or not _safe_path(path):
+            plan.reason = "unsafe_path"
+        elif path in (main, repo) or main.is_relative_to(path) or repo.is_relative_to(path):
+            plan.reason = "main_worktree"
+        elif any(_overlaps(path, protected) for protected in active):
+            plan.reason = "active_path"
+        elif not _managed(branch):
+            plan.reason = "unmanaged_branch"
+        elif registration and registration.branch != branch:
+            plan.reason = "branch_mismatch"
+        elif registration and registration.locked:
+            plan.reason = "locked_worktree"
+        elif path.exists() and (not registration or not path.is_dir()):
+            plan.reason = "unregistered_worktree"
+        elif not registration and any(entry.branch == branch for entry in registrations):
+            plan.reason = "branch_checked_out"
+        else:
+            _plan_managed_worktree(plan, path, repo, registration, target_ref, target_oid, base_oid)
+    return plans
+
+
+def _plan_managed_worktree(
+    plan: WorktreeGcPlan,
+    path: Path,
+    repo: Path,
+    registration: _Registration | None,
+    target_ref: str,
+    target_oid: str,
+    base_oid: str,
+) -> None:
+    branch_oid = _git_oid(repo, f"refs/heads/{plan.branch}")
+    if not branch_oid:
+        plan.reason = "branch_not_found"
+        return
+    if path.exists():
+        top = _git(path, "rev-parse", "--show-toplevel")
+        if top.returncode or Path(top.stdout.removesuffix("\n")) != path:
+            plan.reason = "unregistered_worktree"
+            return
+        status = _git(path, "status", "--porcelain", "--untracked-files=all")
+        if status.returncode:
+            plan.reason = "status_unavailable"
+            return
+        plan.dirty = bool(status.stdout)
+
+    unique = _unique_commits(repo, branch_oid, target_oid, base_oid)
+    plan.unique_commits = unique or []
+    if plan.discard_unmerged or (not plan.dirty and unique == []):
+        plan.action = "prune_stale" if registration and not path.exists() else "remove"
+        plan.reason = "discard_unmerged" if plan.discard_unmerged else "no_unmerged_commits"
+        plan._git_refs = (target_ref, base_oid)
+    else:
+        plan.reason = "dirty_worktree" if plan.dirty else "unmerged_commits" if unique else "unknown_git_history"
 
 
 def apply_run_git_gc(
@@ -132,7 +438,66 @@ def apply_run_git_gc(
     prune_registrations: bool = True,
 ) -> WorktreeGcReport:
     """Execute planned worktree removals, safe branch deletions, and stale registration prune."""
-    return WorktreeGcReport(dry_run=False, ok=True, plans=list(plans))
+    report = WorktreeGcReport(dry_run=False, plans=list(plans))
+    for plan in plans:
+        if plan.action not in ("remove", "prune_stale") or (
+            plan.action == "prune_stale" and not prune_registrations
+        ):
+            report.kept_paths.append(plan.worktree_path)
+            continue
+        try:
+            _apply_git_plan(plan, report)
+        except (OSError, ValueError) as exc:
+            report.errors.append(str(exc))
+    report.ok = not report.errors
+    return report
+
+
+def _apply_git_plan(plan: WorktreeGcPlan, report: WorktreeGcReport) -> None:
+    repo, path = Path(plan.repo_path), Path(plan.worktree_path)
+    target, base = plan._git_refs
+    current, = plan_run_git_gc(
+        repo, [], target_branch=target, base_sha=base, discard_unmerged=plan.discard_unmerged,
+        extra_worktrees=[(str(path), plan.branch)],
+        active_paths=tuple(p.worktree_path for p in report.plans if p.reason == "active_path"),
+    )
+    if current.action != plan.action:
+        report.kept_paths.append(str(path))
+        if current.reason != "branch_not_found":
+            raise OSError(f"{path}: worktree changed since planning ({current.reason})")
+        return
+
+    registrations = _registrations(repo)
+    present = path.exists()
+    if any(entry.path == path for entry in registrations[1:]):
+        args = ["--force"] if plan.discard_unmerged else []
+        result = _git(repo, "worktree", "remove", *args, "--", str(path))
+        if result.returncode:
+            report.kept_paths.append(str(path))
+            raise OSError(f"{path}: {result.stderr.strip() or 'git worktree remove failed'}")
+        paths = report.removed_worktrees if present else report.pruned_registrations
+        paths.append(str(path))
+    _worktree_parent_cleanup(path)
+    ref = f"refs/heads/{plan.branch}"
+    oid = _git_oid(repo, ref)
+    if not oid:
+        return
+    args = []
+    if not plan.discard_unmerged:
+        target_ref, target_oid = _git_target(repo, target)
+        if _unique_commits(repo, oid, target_oid, base) != []:
+            raise OSError(f"{plan.branch}: branch gained unmerged commits during cleanup")
+        if target_ref.startswith("refs/heads/") and target_oid:
+            args = ["-c", f"branch.{plan.branch}.remote=.", "-c", f"branch.{plan.branch}.merge={target_ref}"]
+    result = _git(repo, *args, "branch", "-D" if plan.discard_unmerged else "-d", "--", plan.branch)
+    if result.returncode and not plan.discard_unmerged and "not fully merged" in result.stderr:
+        # Git -d cannot use a detached base commit as the merge reference.
+        # Use our verified OID and check again for linked worktree ownership.
+        if not any(entry.branch == plan.branch for entry in _registrations(repo)):
+            result = _git(repo, "update-ref", "-d", ref, oid)
+    if result.returncode:
+        raise OSError(f"{plan.branch}: {result.stderr.strip() or 'git branch deletion failed'}")
+    report.removed_branches.append(plan.branch)
 
 
 def prune_stale_registrations(
@@ -141,7 +506,158 @@ def prune_stale_registrations(
     allowed_prefixes: tuple[str, ...] = MANAGED_BRANCH_PREFIXES,
 ) -> list[str]:
     """Safely prune stale git worktree registrations whose directories are already missing."""
-    return []
+    repo = Path(repo).absolute()
+    if not _safe_path(repo):
+        return []
+    try:
+        registrations = _registrations(repo)[1:]
+    except OSError:
+        return []
+    missing = [entry for entry in registrations if not os.path.lexists(entry.path)]
+    eligible = [
+        entry for entry in missing if not entry.locked and _safe_path(entry.path)
+        and (entry.path.parent.name.startswith("hflow-")
+             or (_managed(entry.branch) and entry.branch.startswith(allowed_prefixes)))
+    ]
+    if not eligible:
+        return []
+    # Bulk prune is global. Limit it to repositories where every prunable row
+    # belongs to this sweep, otherwise remove just the approved registrations.
+    if set(eligible) == {entry for entry in registrations if entry.prunable}:
+        preview = _git(repo, "worktree", "prune", "--dry-run", "--verbose", "--expire", "now")
+        if preview.returncode == 0 and len(preview.stderr.splitlines()) == len(eligible):
+            _git(repo, "worktree", "prune", "--expire", "now")
+    try:
+        remaining = {entry.path for entry in _registrations(repo)[1:]}
+    except OSError:
+        return []
+    removed = []
+    for entry in eligible:
+        if entry.path in remaining:
+            if not _safe_path(entry.path) or os.path.lexists(entry.path):
+                continue
+            if _git(repo, "worktree", "remove", "--", str(entry.path)).returncode:
+                continue
+        removed.append(str(entry.path))
+        _worktree_parent_cleanup(entry.path)
+    return removed
+
+
+_TERMINAL_RUN_ID = re.compile(r"""(?:^|[\s'"])HFLOW_RUN_ID=(?:'([^']*)'|"([^"]*)"|([^\s'"]+))""")
+
+
+def _local_host(record: dict[str, Any]) -> bool:
+    return str(record.get("host") or "").strip().lower() in ("", "local")
+
+
+def _terminal_ids(
+    run_id: str,
+    attempts: list[dict[str, Any]],
+    inventory: list[dict[str, Any]],
+    caller_tid: str = "",
+    *,
+    live_only: bool = True,
+) -> list[str]:
+    from .prune import _is_machine_qualified, _lookup_keys, _terminal_command_text, _terminal_idents
+
+    caller = set(_lookup_keys(caller_tid) + _lookup_keys(os.environ.get("HC_TERMINAL_ID", "")))
+    ledger_ids = {
+        str(attempt.get("terminal_id") or "").strip()
+        for attempt in attempts if _local_host(attempt)
+    }
+    planned = {}
+    excluded = set(caller)
+    for terminal in inventory:
+        ids = _terminal_idents(terminal)
+        if not ids:
+            continue
+        owners = {next(value for value in match.groups() if value is not None)
+                  for match in _TERMINAL_RUN_ID.finditer(_terminal_command_text(terminal))}
+        if not _local_host(terminal) or any(_is_machine_qualified(tid) for tid in ids):
+            excluded.update(ids)
+        elif caller.intersection(ids) or owners - {run_id}:
+            excluded.update(ids)
+        elif live_only and str(terminal.get("state") or "live").lower().strip() != "live":
+            excluded.update(ids)
+        elif owners or ledger_ids.intersection(ids):
+            planned[ids[0]] = ids
+    for tid in ledger_ids:
+        if tid and not _is_machine_qualified(tid) and not any(tid in ids for ids in planned.values()):
+            planned[tid] = [tid]
+    return sorted(tid for tid, ids in planned.items() if not excluded.intersection(ids)
+                  and not tid.startswith("-") and not any(char.isspace() for char in tid))
+
+
+def _inventory(
+    errors: list[str],
+    fetch: Callable[[], list[dict[str, Any]]] | None = None,
+) -> list[dict[str, Any]]:
+    from .prune import _default_list_live_terminals
+
+    try:
+        return [row for row in (fetch or _default_list_live_terminals)() if isinstance(row, dict)]
+    except Exception as exc:
+        errors.append(f"Cannot list terminals: {exc}")
+        return []
+
+
+def _close_terminals(
+    terminals: list[str],
+    close: Callable[[str], bool] | None,
+    errors: list[str],
+) -> list[str]:
+    if not terminals:
+        return []
+    if close is None:
+        from .v1_driver import close_terminal_by_id
+        close = close_terminal_by_id
+
+    def cleanup(tid: str) -> tuple[bool, str]:
+        try:
+            return bool(close(tid)), ""
+        except Exception as exc:
+            return False, f" ({exc})"
+
+    closed = []
+    with ThreadPoolExecutor(max_workers=min(16, len(terminals))) as pool:
+        for tid, (ok, detail) in zip(terminals, pool.map(cleanup, terminals)):
+            if ok:
+                closed.append(tid)
+            else:
+                errors.append(f"Cannot close terminal {tid}{detail}")
+    return closed
+
+
+def _unlink_pid(directory: Path, errors: list[str]) -> None:
+    path = directory / "coordinator.pid"
+    if _safe_path(path):
+        try:
+            path.unlink(missing_ok=True)
+        except OSError as exc:
+            errors.append(f"Cannot remove {path}: {exc}")
+
+
+@contextmanager
+def _cleanup_locks(directories: list[Path], run_id: str) -> Iterator[list[Path] | None]:
+    """Hold known run directories against coordinator/watchdog races during cleanup."""
+    held = []
+    directories = [path for path in directories if _safe_path(path) and path.is_dir()]
+    try:
+        if fcntl is not None:
+            for directory in sorted(directories):
+                legacy = not os.path.lexists(directory / "coordinator.lock")
+                handle = acquire_coordinator_lock(directory)
+                if handle is None:
+                    yield None
+                    return
+                held.append((handle, directory))
+                if legacy and _pid_liveness(_pid_file(directory / "coordinator.pid", run_id)) == "live":
+                    yield None
+                    return
+        yield directories
+    finally:
+        for handle, directory in reversed(held):
+            release_coordinator_lock(handle, directory)
 
 
 def reconcile_dead_runs(
@@ -155,12 +671,163 @@ def reconcile_dead_runs(
     list_terminals_fn: Callable[[], list[dict[str, Any]]] | None = None,
 ) -> dict[str, Any]:
     """Detect dead-coordinator runs, close leaked live hf-* terminals, and mark ledger cancelled."""
-    return {
-        "ok": True,
-        "reconciled_runs": [],
-        "closed_terminals": [],
-        "errors": [],
-    }
+    reconciled, closed, errors = [], [], []
+    report = {"ok": True, "reconciled_runs": reconciled, "closed_terminals": closed, "errors": errors}
+    repo = Path(repo_path).resolve() if repo_path is not None else None
+    try:
+        runs = ledger.list_runs(limit=2**63 - 1)
+    except Exception as exc:
+        errors.append(f"Cannot list runs: {exc}")
+        report["ok"] = False
+        return report
+
+    inventory = None
+    for run in runs:
+        if run["status"] not in ("running", "paused"):
+            continue
+        if repo is not None and Path(run["repo_path"]).resolve() != repo:
+            continue
+        run_id = run["run_id"]
+        if coordinator_liveness(
+            runs_dirs, run_id, updated_at=run.get("updated_at", ""), grace_secs=grace_secs,
+        ) != "dead":
+            continue
+        if not apply:
+            reconciled.append(run_id)
+            continue
+        with _cleanup_locks(_run_directories(runs_dirs, run_id), run_id) as locked:
+            if locked is None:
+                continue
+            try:
+                latest = ledger.get_run(run_id)
+                if not latest or latest["status"] not in ("running", "paused"):
+                    continue
+                if inventory is None:
+                    inventory = _inventory(errors, list_terminals_fn)
+                terminals = _terminal_ids(run_id, ledger.list_attempts(run_id), inventory)
+                closed.extend(_close_terminals(terminals, close_terminal_fn, errors))
+                result = ledger.cancel_run(run_id, reason="dead_coordinator")
+                if not result["ok"]:
+                    errors.append(f"{run_id}: {result['reason']}")
+                    continue
+                reconciled.append(run_id)
+                for directory in locked:
+                    _unlink_pid(directory, errors)
+            except Exception as exc:
+                errors.append(f"Cannot reconcile {run_id}: {exc}")
+    report["ok"] = not errors
+    return report
+
+
+def _stop_refusal(report: StopRunReport, reason: str, error: str = "") -> None:
+    report.ok = False
+    report.reason = reason
+    report.errors.append(error or reason)
+
+
+def _stop_context(
+    ledger: Any, run_id: str, runs_dirs: list[Path] | None, report: StopRunReport,
+) -> tuple[dict[str, Any] | None, list[Path]]:
+    run = ledger.get_run(run_id)
+    if run is None:
+        _stop_refusal(report, "not_found")
+        return None, []
+    report.previous_status = report.new_status = run["status"]
+    if run["status"] == "completed":
+        _stop_refusal(report, "already_completed")
+        return None, []
+    roots = runs_dirs if runs_dirs is not None else [Path(ledger.run_dir(run_id)).parent]
+    directories = _run_directories(roots, run_id)
+    report.coordinator_liveness = coordinator_liveness(roots, run_id, updated_at=run.get("updated_at", ""))
+    # Prefer the PID in the directory with a live lock or PID over a stale copy.
+    pids = [
+        _pid_file(directory / "coordinator.pid", run_id)
+        for directory in directories if _safe_path(directory)
+        and (report.coordinator_liveness != "live" or _directory_liveness(directory, run_id) == "live")
+    ]
+    unique = {pid for pid in pids if pid}
+    report.coordinator_pid = unique.pop() if len(unique) == 1 else 0
+    return run, directories
+
+
+def _process_matches_run(pid: int, run_id: str) -> bool:
+    if pid <= 1 or pid == os.getpid() or not run_id or _pid_liveness(pid) != "live":
+        return False
+    try:
+        command = subprocess.run(
+            ["ps", "-ww", "-p", str(pid), "-o", "command="],
+            stdin=subprocess.DEVNULL, capture_output=True, text=True, errors="replace", timeout=2.0,
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        return False
+    return command.returncode == 0 and bool(re.search(
+        rf"(?<![\w.-]){re.escape(run_id)}(?![\w.-])", command.stdout,
+    ))
+
+
+def _stop_coordinator(
+    ledger: Any, run_id: str, directories: list[Path], report: StopRunReport, wait_secs: float,
+) -> bool:
+    pid = report.coordinator_pid
+    if report.coordinator_liveness != "live":
+        return True
+    if report.previous_status != "cancelled":
+        if not _process_matches_run(pid, run_id):
+            _stop_refusal(report, "coordinator_pid_unverified")
+            return False
+        try:
+            os.kill(pid, signal.SIGTERM)
+            report.signalled_coordinator = True
+        except ProcessLookupError:
+            pass
+        except OSError as exc:
+            _stop_refusal(report, "coordinator_signal_failed", str(exc))
+            return False
+
+    deadline = time.monotonic() + max(0.0, wait_secs)
+    while True:
+        latest = ledger.get_run(run_id)
+        if latest:
+            report.new_status = latest["status"]
+        live_marker = any(_directory_liveness(path, run_id) == "live" for path in directories)
+        if not live_marker and (_pid_liveness(pid) == "dead" or report.new_status == "cancelled"):
+            return True
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            _stop_refusal(report, "coordinator_stop_timeout")
+            return False
+        time.sleep(min(0.05, remaining))
+
+
+def _stop_git_plans(
+    ledger: Any, run: dict[str, Any], attempts: list[dict[str, Any]], discard_unmerged: bool,
+) -> list[WorktreeGcPlan]:
+    repo_path = run.get("repo_path")
+    if not repo_path:
+        return []
+    repo = Path(repo_path).absolute()
+    summary = run.get("summary") or {}
+    work_dir = summary.get("work_dir")
+    work_branch = summary.get("work_branch") or summary.get("branch") or ""
+    extra = [(work_dir, work_branch)] if isinstance(work_dir, str) and work_dir else []
+    active = set()
+    for other in ledger.list_runs(limit=2**63 - 1):
+        if other["run_id"] == run["run_id"] or other["status"] not in {
+            "planned", "running", "paused", "awaiting_closeout", "blocked",
+        }:
+            continue
+        other_dir = (other.get("summary") or {}).get("work_dir")
+        if isinstance(other_dir, str) and other_dir:
+            active.add(other_dir)
+        active.update(
+            item["work_dir"] for item in ledger.list_attempts(other["run_id"])
+            if item.get("work_dir") and _local_host(item)
+        )
+    target = (run.get("spec") or {}).get("target_branch") or run.get("target_ref") or "main"
+    return plan_run_git_gc(
+        repo, attempts, run_id=run["run_id"], target_branch=target, base_sha=run.get("base_sha") or "",
+        discard_unmerged=discard_unmerged, active_paths=tuple(active), extra_worktrees=extra,
+    )
 
 
 def plan_stop_run(
@@ -173,7 +840,25 @@ def plan_stop_run(
     reason: str = "stopped_by_operator",
 ) -> StopRunReport:
     """Build a dry-run stop plan for a v3 run without mutating state."""
-    return StopRunReport(run_id=run_id, dry_run=True, ok=True)
+    report = StopRunReport(run_id=run_id)
+    try:
+        run, _directories = _stop_context(ledger, run_id, runs_dirs, report)
+        if run is None:
+            return report
+        attempts = ledger.list_attempts(run_id)
+        report.planned_terminals = _terminal_ids(run_id, attempts, _inventory(report.errors))
+        if not keep_git:
+            report.git_gc.plans = _stop_git_plans(ledger, run, attempts, discard_unmerged)
+            report.git_gc.kept_paths = [
+                plan.worktree_path for plan in report.git_gc.plans if plan.action == "keep"
+            ]
+        report.notes.append(f"Cancel with reason {reason}")
+        if report.coordinator_liveness == "live" and not _process_matches_run(report.coordinator_pid, run_id):
+            _stop_refusal(report, "coordinator_pid_unverified")
+    except Exception as exc:
+        _stop_refusal(report, "stop_plan_failed", str(exc))
+    report.ok = not report.errors
+    return report
 
 
 def execute_stop_run(
@@ -189,7 +874,66 @@ def execute_stop_run(
     signal_wait_secs: float = 10.0,
 ) -> StopRunReport:
     """Stop a v3 run (live, dead-coordinator, or awaiting_closeout), close terminals, cancel ledger, and run safe git GC."""
-    return StopRunReport(run_id=run_id, dry_run=False, ok=True)
+    report = StopRunReport(run_id=run_id, dry_run=False)
+    try:
+        run, directories = _stop_context(ledger, run_id, runs_dirs, report)
+        if run is None or not _stop_coordinator(ledger, run_id, directories, report, signal_wait_secs):
+            return report
+        with _cleanup_locks(directories, run_id) as locked:
+            if locked is None:
+                _stop_refusal(report, "coordinator_lock_unavailable")
+                return report
+            latest = ledger.get_run(run_id)
+            if latest is None or latest["status"] == "completed":
+                _stop_refusal(report, "already_completed" if latest else "not_found")
+                return report
+            attempts = ledger.list_attempts(run_id)
+            inventory = _inventory(report.errors, list_terminals_fn)
+            report.planned_terminals = _terminal_ids(run_id, attempts, inventory)
+            report.closed_terminals = _close_terminals(report.planned_terminals, close_terminal_fn, report.errors)
+            terminal_cleanup_failed = bool(report.errors)
+            result = ledger.cancel_run(run_id, reason=reason)
+            if not result["ok"]:
+                _stop_refusal(report, result["reason"])
+                return report
+            report.new_status = "cancelled"
+            report.reason = result.get("reason", reason)
+            for directory in locked:
+                _unlink_pid(directory, report.errors)
+            if not keep_git and terminal_cleanup_failed:
+                report.notes.append("Git cleanup deferred because terminal cleanup failed")
+            elif not keep_git:
+                plans = _stop_git_plans(ledger, latest, attempts, discard_unmerged)
+                report.git_gc = apply_run_git_gc(plans)
+                report.errors.extend(report.git_gc.errors)
+    except Exception as exc:
+        _stop_refusal(report, "stop_failed", str(exc))
+    report.ok = not report.errors
+    return report
+
+
+def _watchdog_close(tid: str) -> bool:
+    from .v1_driver import hc_bin
+
+    for action in ("kill", "rm"):
+        try:
+            result = subprocess.run(
+                [hc_bin(), action, tid], capture_output=True, text=True, timeout=2.0,
+                stdin=subprocess.DEVNULL,
+            )
+        except (OSError, subprocess.TimeoutExpired):
+            if action == "rm":
+                return False
+    if result.returncode == 0:
+        return True
+    for stream in (result.stderr, result.stdout):
+        try:
+            error = json.loads(stream).get("error", {})
+            if error.get("kind") == "not_found":
+                return True
+        except (ValueError, AttributeError):
+            pass
+    return False
 
 
 def run_watchdog_loop(
@@ -201,4 +945,53 @@ def run_watchdog_loop(
     caller_tid: str = "",
 ) -> int:
     """Wait on coordinator pipe EOF; on unexpected coordinator death (SIGKILL), reap terminals and cancel run."""
-    return 0
+    from .ledger import Ledger
+    from .prune import read_terminal_inventory
+
+    try:
+        while True:
+            data = os.read(pipe_fd, 64)
+            if data.startswith(b"OK"):
+                return 0
+            if not data:
+                break
+    except OSError:
+        return 1
+    finally:
+        try:
+            os.close(pipe_fd)
+        except OSError:
+            pass
+
+    directory = _coordinator_dir(run_dir)
+    if not _safe_path(directory) or not directory.is_dir() or not ledger_db:
+        return 1
+    lock = None
+    if fcntl is not None:
+        # Kernel descriptor close order may make EOF observable before flock release.
+        deadline = time.monotonic() + 0.5
+        while lock is None:
+            lock = acquire_coordinator_lock(directory)
+            if lock is None:
+                if time.monotonic() >= deadline:
+                    return 0 if _directory_liveness(directory, run_id) == "live" else 1
+                time.sleep(0.02)
+    elif _directory_liveness(directory, run_id) == "live":
+        return 1
+    try:
+        ledger = Ledger(ledger_db)
+        run = ledger.get_run(run_id)
+        if not run:
+            return 1
+        if run["status"] == "completed":
+            return 0
+        errors: list[str] = []
+        inventory = _inventory(errors, read_terminal_inventory)
+        terminals = _terminal_ids(run_id, ledger.list_attempts(run_id), inventory, caller_tid, live_only=False)
+        _close_terminals(terminals, _watchdog_close, errors)
+        result = ledger.cancel_run(run_id, reason="coordinator_sigkill")
+        if result["ok"]:
+            _unlink_pid(directory, errors)
+        return 0 if result["ok"] and not errors else 1
+    finally:
+        release_coordinator_lock(lock)
