@@ -2806,8 +2806,12 @@ def _entry_past_ttl(
     limit = float(catalog.ttl_secs)
     if limit <= 0:
         return True
-    ts = _parse_iso_utc(entry.discovered_at) if entry is not None and entry.discovered_at else None
-    if ts is None:
+    raw_discovered = str(entry.discovered_at or "").strip() if entry is not None else ""
+    if raw_discovered:
+        ts = _parse_iso_utc(raw_discovered)
+        if ts is None:
+            return True
+    else:
         ts = _parse_iso_utc(catalog.updated_at)
     if ts is None:
         return True
@@ -2909,15 +2913,35 @@ def _classify_probe_diff(before: Mapping[str, Any], after: Mapping[str, Any]) ->
     return volatile, durable
 
 
+def _iso_utc_from_timestamp(when: float) -> str:
+    return time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(when))
+
+
 def _rewind_failed_probe_clock(
     entry: CliCatalogEntry,
     old_entry: CliCatalogEntry | None,
     previous_updated_at: str,
+    *,
+    ttl_secs: float,
+    now: float | None = None,
 ) -> CliCatalogEntry:
-    """Keep a failed probe on the previous expiry clock so the next show or diff retries."""
+    """Keep a failed probe expired under the TTL this refresh writes."""
     if old_entry is None:
         return entry
-    stamp = str(old_entry.discovered_at or "").strip() or str(previous_updated_at or "").strip()
+    current = time.time() if now is None else float(now)
+    limit = float(ttl_secs)
+    stamp = ""
+    stamp_ts: float | None = None
+    for raw in (old_entry.discovered_at, previous_updated_at):
+        text = str(raw or "").strip()
+        parsed = _parse_iso_utc(text)
+        if parsed is None:
+            continue
+        stamp = text
+        stamp_ts = parsed
+        break
+    if limit <= 0 or stamp_ts is None or (current - stamp_ts) <= limit:
+        stamp = _iso_utc_from_timestamp(current - max(limit, 0) - 1)
     return replace(entry, discovered_at=stamp, source_mtimes=dict(old_entry.source_mtimes))
 
 
@@ -3009,6 +3033,15 @@ def _restore_host_roots(roots: Sequence[Path], backup_dir: Path) -> None:
                 path.unlink(missing_ok=True)
 
 
+def _catalog_probe_uses_sandbox(runner: Callable[..., Any]) -> bool:
+    """True only when this probe will actually be wrapped by macOS sandbox-exec."""
+    if runner is not subprocess.run:
+        return False
+    from . import shadow_sandbox
+
+    return bool(shadow_sandbox.is_sandbox_exec_available())
+
+
 def _probe_mutated_host(before: Mapping[str, Any] | None, after: Mapping[str, Any] | None) -> bool:
     """True when a verified snapshot shows a durable host write. Log noise does not hide it."""
     if before is None or after is None:
@@ -3061,22 +3094,35 @@ def discover_cli(
         before = _snapshot_catalog_probe_host(norm_cli, host_env)
         roots = _host_snapshot_roots(before)
         backed_up = _backup_host_roots(roots, backup_dir)
-        entry = _discover_cli_probed(
-            norm_cli,
-            runner=runner,
-            binary_path=binary_path,
-            host_env=host_env,
-            probe_root=probe_root,
-            now_iso=now_iso,
-            finish=_finish,
-            codex_config_path=codex_config_path,
-            claude_settings_path=claude_settings_path,
-            agy_settings_path=agy_settings_path,
-            omp_config_path=omp_config_path,
-            timeout_secs=timeout_secs,
-        )
-        after = _snapshot_catalog_probe_host(norm_cli, host_env)
-        if _probe_mutated_host(before, after):
+        if not backed_up and not _catalog_probe_uses_sandbox(runner):
+            return _finish(CliCatalogEntry(
+                binary=norm_cli,
+                discovered_at=now_iso,
+                ok=False,
+                error=f"{norm_cli} probe skipped; host CLI home is too large to restore",
+            ))
+        mutated = False
+        try:
+            entry = _discover_cli_probed(
+                norm_cli,
+                runner=runner,
+                binary_path=binary_path,
+                host_env=host_env,
+                probe_root=probe_root,
+                now_iso=now_iso,
+                finish=_finish,
+                codex_config_path=codex_config_path,
+                claude_settings_path=claude_settings_path,
+                agy_settings_path=agy_settings_path,
+                omp_config_path=omp_config_path,
+                timeout_secs=timeout_secs,
+            )
+        finally:
+            after = _snapshot_catalog_probe_host(norm_cli, host_env)
+            mutated = _probe_mutated_host(before, after)
+            if mutated and backed_up:
+                _restore_host_roots(roots, backup_dir)
+        if mutated:
             return _finish(CliCatalogEntry(
                 binary=norm_cli,
                 discovered_at=now_iso,
@@ -3085,8 +3131,6 @@ def discover_cli(
             ))
         return entry
     finally:
-        if backed_up:
-            _restore_host_roots(roots, backup_dir)
         shutil.rmtree(probe_root, ignore_errors=True)
 
 
@@ -3164,12 +3208,19 @@ def _discover_cli_probed(
                         combined_help,
                         hflow_home=manifest_home,
                     )
-                    # Legacy's detector requires no flags, so an auth prompt must not count.
-                    has_cli_flag = bool(re.search(r"(?:^|\s)(?:--?[A-Za-z][A-Za-z0-9_-]*)", combined_help))
+                    # Legacy's detector matches any text. Require a manifest flag, not "--login".
+                    help_flags = set(re.findall(
+                        r"(?<![\w-])(--[\w][\w-]*|-[a-zA-Z])(?![\w-])",
+                        combined_help,
+                    ))
+                    required_flags = set(executor_manifest.get_required_interactive_flags(
+                        "cursor-agent",
+                        hflow_home=manifest_home,
+                    ))
                     if dialect == "unified":
                         unified = True
                         dialect_verified = True
-                    elif dialect == "legacy" and has_cli_flag:
+                    elif dialect == "legacy" and help_flags & required_flags:
                         unified = False
                         dialect_verified = True
             except Exception:
@@ -3547,7 +3598,12 @@ def refresh_catalog(
             ):
                 new_entry = replace(new_entry, unified=old_entry.unified)
             if old_entry is not None and not new_entry.ok:
-                new_entry = _rewind_failed_probe_clock(new_entry, old_entry, existing.updated_at)
+                new_entry = _rewind_failed_probe_clock(
+                    new_entry,
+                    old_entry,
+                    existing.updated_at,
+                    ttl_secs=effective_ttl,
+                )
             fresh_clis[cli_name] = new_entry
     elif "omp" in fresh_clis and fresh_clis["omp"].ok:
         fresh_clis["omp"] = _merge_omp_provider_domains(None, fresh_clis["omp"])
