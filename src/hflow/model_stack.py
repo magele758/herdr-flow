@@ -2526,6 +2526,8 @@ def _probe_version(run_cmd: Callable[..., Any], binary: str, *, env: Mapping[str
         text = strip_ansi_and_invisibles(out or err).strip()
         if rc == 0 and text:
             return text.splitlines()[0].strip()[:80]
+    except _CatalogProbeUnprotected:
+        raise
     except Exception:
         pass
     return ""
@@ -2881,36 +2883,51 @@ def _volatile_probe_rel(path: str) -> bool:
     return name in _VOLATILE_PROBE_NAMES or name.endswith(_VOLATILE_PROBE_SUFFIXES)
 
 
-def _classify_probe_diff(before: Mapping[str, Any], after: Mapping[str, Any]) -> tuple[bool, bool]:
-    """Split a snapshot diff into concurrent runtime noise and a durable host write."""
+def _classify_probe_diff(
+    before: Mapping[str, Any],
+    after: Mapping[str, Any],
+) -> tuple[bool, bool, list[tuple[str, str]]]:
+    """Split a snapshot diff into noise and observed durable writes.
+
+    A truncated walk omits files. A path missing from either side is an observation gap,
+    not evidence of a write. Only metadata that both snapshots recorded can change.
+    """
     volatile = False
-    durable = False
+    changes: list[tuple[str, str]] = []
+    truncated = bool(before.get("truncated")) or bool(after.get("truncated"))
+    home = str(before.get("cli_home") or after.get("cli_home") or "")
     b_entries = before.get("entries") if isinstance(before.get("entries"), Mapping) else {}
     a_entries = after.get("entries") if isinstance(after.get("entries"), Mapping) else {}
-    for key in set(b_entries) | set(a_entries):
+    keys = set(b_entries) & set(a_entries) if truncated else set(b_entries) | set(a_entries)
+    for key in keys:
         if b_entries.get(key) == a_entries.get(key):
             continue
         if _volatile_probe_rel(str(key)):
             volatile = True
-        else:
-            durable = True
+            continue
+        if home:
+            changes.append((home, str(key)))
     b_extra = before.get("extra") if isinstance(before.get("extra"), Mapping) else {}
     a_extra = after.get("extra") if isinstance(after.get("extra"), Mapping) else {}
-    for key in set(b_extra) | set(a_extra):
+    extra_keys = set(b_extra) & set(a_extra) if truncated else set(b_extra) | set(a_extra)
+    for key in extra_keys:
         bv = b_extra.get(key)
         av = a_extra.get(key)
         if isinstance(bv, Mapping) and isinstance(av, Mapping) and ("entries" in bv or "entries" in av):
-            nested_volatile, nested_durable = _classify_probe_diff(bv, av)
+            nested_volatile, _nested_durable, nested_changes = _classify_probe_diff(
+                bv if isinstance(bv, Mapping) else {},
+                av if isinstance(av, Mapping) else {},
+            )
             volatile = volatile or nested_volatile
-            durable = durable or nested_durable
+            changes.extend(nested_changes)
             continue
-        if bv == av:
+        if bv == av or _volatile_probe_rel(str(key)):
+            if bv != av:
+                volatile = True
             continue
-        if _volatile_probe_rel(str(key)):
-            volatile = True
-        else:
-            durable = True
-    return volatile, durable
+        if home:
+            changes.append((home, str(key)))
+    return volatile, bool(changes), changes
 
 
 def _iso_utc_from_timestamp(when: float) -> str:
@@ -3001,57 +3018,50 @@ def _backup_host_roots(roots: Sequence[Path], backup_dir: Path) -> bool:
     return True
 
 
-def _restore_host_roots(roots: Sequence[Path], backup_dir: Path) -> None:
-    """Roll back durable host writes. Concurrent logs and new session files stay in place."""
+def _restore_host_roots(
+    roots: Sequence[Path],
+    backup_dir: Path,
+    changes: Sequence[tuple[str, str]],
+) -> None:
+    """Roll back only the observed durable paths. Unrelated files stay as the host left them."""
     if not (backup_dir / ".complete").is_file():
         return
-    for index, root in enumerate(roots):
-        saved = backup_dir / str(index)
-        saved_files: set[Path] = set()
-        if saved.is_dir():
-            for current, _dirnames, filenames in os.walk(saved, followlinks=False):
-                for name in filenames:
-                    src = Path(current) / name
-                    if name == ".complete":
-                        continue
-                    rel = src.relative_to(saved)
-                    if _volatile_probe_rel(rel.as_posix()):
-                        continue
-                    saved_files.add(rel)
-                    dest = root / rel
-                    dest.parent.mkdir(parents=True, exist_ok=True)
-                    shutil.copy2(src, dest)
-        if not root.is_dir():
+    root_index = {str(path): index for index, path in enumerate(roots)}
+    for home, rel_text in changes:
+        index = root_index.get(str(home))
+        if index is None or _volatile_probe_rel(rel_text):
             continue
-        for current, _dirnames, filenames in os.walk(root, followlinks=False):
-            for name in filenames:
-                path = Path(current) / name
-                try:
-                    rel = path.relative_to(root)
-                except ValueError:
-                    continue
-                if rel in saved_files or path.is_symlink() or not path.is_file():
-                    continue
-                if _volatile_probe_rel(rel.as_posix()):
-                    continue
-                path.unlink(missing_ok=True)
+        root = roots[index]
+        rel = Path(rel_text)
+        saved = backup_dir / str(index) / rel
+        dest = root / rel
+        if saved.is_file():
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(saved, dest)
+            continue
+        if dest.is_symlink() or not dest.is_file():
+            continue
+        dest.unlink(missing_ok=True)
 
 
 class _CatalogProbeUnprotected(Exception):
     """Raised when a probe without a backup would run outside sandbox-exec."""
 
 
-def _probe_mutated_host(before: Mapping[str, Any] | None, after: Mapping[str, Any] | None) -> bool:
-    """True when the snapshot diff shows a durable host write, even if the walk was truncated."""
+def _durable_host_changes(
+    before: Mapping[str, Any] | None,
+    after: Mapping[str, Any] | None,
+) -> list[tuple[str, str]]:
+    """Observed durable host paths. Truncation hides files outside both snapshots."""
     if before is None or after is None:
-        return False
+        return []
     from . import shadow_sandbox
 
     comparison = shadow_sandbox.compare_host_cli_home_meta(before, after)
     if comparison.get("host_untouched"):
-        return False
-    _volatile, durable = _classify_probe_diff(before, after)
-    return bool(durable)
+        return []
+    _volatile, _durable, changes = _classify_probe_diff(before, after)
+    return changes
 
 
 def discover_cli(
@@ -3116,9 +3126,10 @@ def discover_cli(
             unprotected = True
         finally:
             after = _snapshot_catalog_probe_host(norm_cli, host_env)
-            mutated = _probe_mutated_host(before, after)
+            changes = _durable_host_changes(before, after)
+            mutated = bool(changes)
             if mutated and backed_up:
-                _restore_host_roots(roots, backup_dir)
+                _restore_host_roots(roots, backup_dir, changes)
         if unprotected:
             return _finish(CliCatalogEntry(
                 binary=norm_cli,

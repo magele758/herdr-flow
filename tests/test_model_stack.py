@@ -3268,37 +3268,54 @@ model:
     def test_backup_limit_does_not_run_when_sandbox_wrap_fails(self) -> None:
         from hflow import shadow_sandbox
 
-        host_grok = self.tmp_path / "host-grok"
-        host_grok.mkdir()
-        config_path = host_grok / "config.json"
-        config_path.write_text("original\n", encoding="utf-8")
         calls: list[list[str]] = []
 
         def fake_subprocess(args, **kwargs):
             argv = [str(part) for part in args]
             calls.append(argv)
             if argv[-1] == "--version":
-                return FakeProc(0, "grok 1.0.0")
+                return FakeProc(0, "1.0.0")
             return FakeProc(0, "Default model: grok-5\n- grok-5\n")
 
         def wrap(argv, *_args, **_kwargs):
             return list(argv), False, ""
 
-        env = {
-            "HOME": str(self.tmp_path / "home"),
-            "HFLOW_HOME": str(self.tmp_path / "hflow-home"),
-            "GROK_HOME": str(host_grok),
+        homes = {
+            "grok": ("GROK_HOME", self.tmp_path / "host-grok"),
+            "codex": ("CODEX_HOME", self.tmp_path / "host-codex"),
+            "claude": ("CLAUDE_CONFIG_DIR", self.tmp_path / "host-claude"),
         }
+        for _env_name, home in homes.values():
+            home.mkdir()
+            (home / "config.json").write_text("original\n", encoding="utf-8")
         with (
             patch.object(ms, "_HOST_BACKUP_MAX_FILES", 0),
             patch.object(ms.subprocess, "run", fake_subprocess),
+            patch.object(shadow_sandbox, "is_sandbox_exec_available", lambda: True),
             patch.object(shadow_sandbox, "wrap_sandbox_exec_cmd", wrap),
         ):
-            entry = ms.discover_cli("grok", which=lambda name: "grok", env=env)
-        self.assertFalse(entry.ok)
-        self.assertIn("too large to restore", entry.error)
-        self.assertFalse(any("grok" in part for argv in calls for part in argv))
-        self.assertEqual(config_path.read_text(encoding="utf-8"), "original\n")
+            for cli, (env_name, home) in homes.items():
+                with self.subTest(cli=cli):
+                    calls.clear()
+                    env = {
+                        "HOME": str(self.tmp_path / "home"),
+                        "HFLOW_HOME": str(self.tmp_path / "hflow-home"),
+                        env_name: str(home),
+                    }
+                    entry = ms.discover_cli(cli, which=lambda name, expected=cli: expected, env=env)
+                    self.assertFalse(entry.ok)
+                    self.assertIn("too large to restore", entry.error)
+                    self.assertEqual(calls, [])
+                    self.assertEqual((home / "config.json").read_text(encoding="utf-8"), "original\n")
+                    path = self.tmp_path / "hflow-home" / f"{cli}-catalog.json"
+                    refreshed = ms.refresh_catalog(
+                        clis=[cli],
+                        path=path,
+                        which=lambda name, expected=cli: expected,
+                        env=env,
+                    )
+                    self.assertIn("too large to restore", refreshed.cli_entry(cli).error)
+                    self.assertEqual(calls, [])
 
     def test_refresh_reports_cli_skipped_over_backup_limit(self) -> None:
         host_grok = self.tmp_path / "host-grok"
@@ -3372,6 +3389,82 @@ model:
             clis=["cursor-agent"], path=path, run_cmd=fake_run, which=lambda name: name, env=env,
         )
         self.assertFalse(caps_path.exists())
+
+    def test_config_rollback_keeps_unrelated_settings_edits(self) -> None:
+        host_grok = self.tmp_path / "host-grok"
+        host_grok.mkdir()
+        config_path = host_grok / "config.json"
+        settings_path = host_grok / "settings.json"
+        created = host_grok / "settings-new.json"
+        config_path.write_text("original\n", encoding="utf-8")
+        settings_path.write_text("settings-original\n", encoding="utf-8")
+
+        def fake_run(args, **kwargs):
+            if args[1:] == ["--version"]:
+                return FakeProc(0, "grok 1.0.0")
+            config_path.write_text('{"changed": true}\n', encoding="utf-8")
+            return FakeProc(0, "Default model: grok-5\n- grok-5\n")
+
+        original = ms._durable_host_changes
+
+        def changes_after_concurrent_edit(before, after):
+            settings_path.write_text("concurrent-edit\n", encoding="utf-8")
+            created.write_text("created\n", encoding="utf-8")
+            return original(before, after)
+
+        env = {
+            "HOME": str(self.tmp_path / "home"),
+            "HFLOW_HOME": str(self.tmp_path / "hflow-home"),
+            "GROK_HOME": str(host_grok),
+        }
+        with patch.object(ms, "_durable_host_changes", changes_after_concurrent_edit):
+            entry = ms.discover_cli("grok", run_cmd=fake_run, which=lambda name: "grok", env=env)
+        self.assertFalse(entry.ok)
+        self.assertIn("host CLI home", entry.error)
+        self.assertEqual(config_path.read_text(encoding="utf-8"), "original\n")
+        self.assertEqual(settings_path.read_text(encoding="utf-8"), "concurrent-edit\n")
+        self.assertEqual(created.read_text(encoding="utf-8"), "created\n")
+
+    def test_truncated_walker_does_not_treat_displaced_settings_as_a_write(self) -> None:
+        from hflow import shadow_sandbox
+
+        host_grok = self.tmp_path / "host-grok"
+        host_grok.mkdir()
+        (host_grok / "mmm.txt").write_text("mmm\n", encoding="utf-8")
+        settings_path = host_grok / "settings.json"
+        outside_path = host_grok / "zzz.txt"
+        settings_path.write_text("keep\n", encoding="utf-8")
+        outside_path.write_text("outside\n", encoding="utf-8")
+
+        def fake_run(args, **kwargs):
+            if args[1:] == ["--version"]:
+                return FakeProc(0, "grok 1.0.0")
+            (host_grok / "aaa-log.jsonl").write_text("log\n", encoding="utf-8")
+            outside_path.write_text("outside-edited\n", encoding="utf-8")
+            return FakeProc(0, "Default model: grok-5\n- grok-5\n")
+
+        env = {
+            "HOME": str(self.tmp_path / "home"),
+            "HFLOW_HOME": str(self.tmp_path / "hflow-home"),
+            "GROK_HOME": str(host_grok),
+        }
+        with patch.object(shadow_sandbox, "_SNAPSHOT_MAX_ENTRIES", 2):
+            before_entries, before_truncated = shadow_sandbox._collect_tree_meta(
+                host_grok, real_home=host_grok,
+            )
+            self.assertTrue(before_truncated)
+            self.assertIn("settings.json", before_entries)
+            entry = ms.discover_cli("grok", run_cmd=fake_run, which=lambda name: "grok", env=env)
+            after_entries, after_truncated = shadow_sandbox._collect_tree_meta(
+                host_grok, real_home=host_grok,
+            )
+        self.assertTrue(after_truncated)
+        self.assertNotIn("settings.json", after_entries)
+        self.assertIn("aaa-log.jsonl", after_entries)
+        self.assertTrue(entry.ok)
+        self.assertEqual(settings_path.read_text(encoding="utf-8"), "keep\n")
+        self.assertEqual(outside_path.read_text(encoding="utf-8"), "outside-edited\n")
+        self.assertEqual((host_grok / "aaa-log.jsonl").read_text(encoding="utf-8"), "log\n")
 
 
 if __name__ == "__main__":

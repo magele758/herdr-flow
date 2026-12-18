@@ -407,10 +407,14 @@ def _collect_tree_meta(
     root: Path,
     *,
     real_home: Path,
-    max_depth: int = _SNAPSHOT_MAX_DEPTH,
-    max_entries: int = _SNAPSHOT_MAX_ENTRIES,
+    max_depth: int | None = None,
+    max_entries: int | None = None,
 ) -> tuple[dict[str, Any], bool]:
     """Walk a directory tree and record metadata only. Never reads file contents."""
+    if max_depth is None:
+        max_depth = _SNAPSHOT_MAX_DEPTH
+    if max_entries is None:
+        max_entries = _SNAPSHOT_MAX_ENTRIES
     entries: dict[str, Any] = {}
     count = 0
     truncated = False
