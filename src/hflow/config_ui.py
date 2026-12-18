@@ -1,4 +1,4 @@
-"""Loopback configuration center UI and API for Herdr Flow executors, models, slots, repo rules, and execution profiles.
+"""Loopback configuration center UI and API for Herdr Flow executors, models, slots, repo rules, execution profiles, and SRE webhooks.
 
 Pure Python 3.10+ standard library only. Persists executor and model configurations
 into `$HFLOW_HOME/config.json` without editing source code.
@@ -21,7 +21,7 @@ from pathlib import Path
 from typing import Any, Mapping
 from urllib.parse import urlsplit
 
-from . import contracts, executor_manifest, model_stack, repo_rules
+from . import contracts, executor_manifest, model_stack, repo_rules, sre_bridge
 from .contracts import hflow_home
 
 
@@ -31,6 +31,9 @@ _COMPUTE_POOL_FIELDS = {
     "enabled", "mode", "hosts", "exclude_hosts", "max_slots", "ui_host", "verify_host",
     "shard_verify", "verify_cache_enabled", "fallback_local",
 }
+_SRE_WEBHOOK_FIELDS = ('enabled', 'url', 'token_env', 'token_file', 'timeout_secs', 'node_map', 'notify_on_doctor')
+_SRE_NODE_KEY = re.compile(r"[A-Za-z0-9._@-]{1,128}\Z")
+_SRE_SECRET_KEYS = frozenset({"token", "webhook_token", "secret", "password", "bearer", "authorization"})
 _MODEL_ID = re.compile(r"[\w./:@=,\[\]-]{1,512}\Z")
 _BOOL_FIELDS = {"enabled", "supports_add_dir", "supports_readonly"}
 _ARG_FIELDS = {"extra_args", "headless_args"}
@@ -339,6 +342,7 @@ def _state(cfg_file: Path, cfg: dict[str, Any], rules_home: Path | None, *, refr
     reviewer_options.extend(cli for cli, meta in metadata.items() if meta["enabled"] and cli not in rules)
     env_view = (os.environ.get(contracts.ENV_HFLOW_VIEW) or "").strip().lower()
     configured_view = cfg.get("default_view")
+    sre_cfg = contracts.sre_webhook_config(cfg)
     return {
         "config_path": str(cfg_file), "executors": executors, "slots": slots,
         "deleted_builtin_slots": deleted_builtins,
@@ -367,6 +371,10 @@ def _state(cfg_file: Path, cfg: dict[str, Any], rules_home: Path | None, *, refr
         "compute_pool": {
             **contracts.compute_pool_config(cfg),
             "modes": list(contracts.COMPUTE_POOL_MODES),
+        },
+        "sre_webhook": {
+            **sre_cfg,
+            "token_configured": bool(sre_bridge.resolve_sre_token(sre_cfg)),
         },
         "drifts": _detect_drifts(active_stack),
         "adapt_events": _adapt_events(cfg_file),
@@ -1171,6 +1179,72 @@ def _edit_compute_pool(action: str, payload: Mapping[str, Any], cfg: dict[str, A
     cfg["compute_pool"] = {**stored, **changes}
 
 
+def _without_sre_secrets(value: Mapping[str, Any]) -> dict[str, Any]:
+    return {key: item for key, item in value.items() if str(key).strip().lower() not in _SRE_SECRET_KEYS}
+
+
+def _sre_token_file(value: Any) -> str:
+    if not isinstance(value, str):
+        raise ValueError("token_file must be a string")
+    if "\n" in value or "\r" in value or "\x00" in value:
+        raise ValueError("token_file must not contain newlines or NUL")
+    return value.strip()
+
+
+def _sre_node_map(value: Any) -> dict[str, str]:
+    if not isinstance(value, dict):
+        raise ValueError("node_map must be an object of strings")
+    mapped: dict[str, str] = {}
+    for raw_key, raw_value in value.items():
+        if not isinstance(raw_key, str) or not isinstance(raw_value, str):
+            raise ValueError("node_map keys and values must be strings")
+        key, target = raw_key.strip(), raw_value.strip()
+        if not _SRE_NODE_KEY.fullmatch(key) or not _SRE_NODE_KEY.fullmatch(target):
+            raise ValueError(f"Invalid node_map entry: {raw_key!r} -> {raw_value!r}")
+        mapped[key] = target
+    return mapped
+
+
+def _edit_sre_webhook(action: str, payload: Mapping[str, Any], cfg: dict[str, Any]) -> None:
+    if action == "reset_sre_webhook":
+        _check_fields(payload, set())
+        cfg.pop("sre_webhook", None)
+        return
+    if action != "set_sre_webhook":
+        raise ValueError(f"Unknown config action: {action}")
+    _check_fields(payload, set(_SRE_WEBHOOK_FIELDS))
+    if not payload:
+        raise ValueError("set_sre_webhook requires at least one field")
+    changes: dict[str, Any] = {}
+    if "enabled" in payload:
+        changes["enabled"] = contracts.parse_strict_bool(payload["enabled"], field_name="enabled")
+    if "url" in payload:
+        changes["url"] = contracts.validate_sre_webhook_url(payload.get("url"), allow_empty=True)
+    if "token_env" in payload:
+        changes["token_env"] = contracts.validate_sre_token_env(payload.get("token_env"))
+    if "token_file" in payload:
+        changes["token_file"] = _sre_token_file(payload.get("token_file"))
+    if "timeout_secs" in payload:
+        timeout = payload.get("timeout_secs")
+        if isinstance(timeout, bool) or not isinstance(timeout, int) or not 1 <= timeout <= 30:
+            raise ValueError("timeout_secs must be an integer between 1 and 30")
+        changes["timeout_secs"] = timeout
+    if "node_map" in payload:
+        changes["node_map"] = _sre_node_map(payload.get("node_map"))
+    if "notify_on_doctor" in payload:
+        changes["notify_on_doctor"] = contracts.parse_strict_bool(
+            payload.get("notify_on_doctor"), field_name="notify_on_doctor",
+        )
+    existing = cfg.get("sre_webhook")
+    stored = _without_sre_secrets(existing) if isinstance(existing, dict) else {}
+    merged = {**stored, **changes}
+    final_url = merged.get("url")
+    final_url = final_url.strip() if isinstance(final_url, str) else ""
+    if merged.get("enabled") is True and not final_url:
+        raise ValueError("SRE webhook enabled requires a non-empty url")
+    cfg["sre_webhook"] = merged
+
+
 def apply_config_mutation(
     action: str,
     payload: Mapping[str, Any],
@@ -1202,6 +1276,8 @@ def apply_config_mutation(
                 _edit_execution_profile(action, payload, cfg)
             elif action == "set_compute_pool":
                 _edit_compute_pool(action, payload, cfg)
+            elif action in {"set_sre_webhook", "reset_sre_webhook"}:
+                _edit_sre_webhook(action, payload, cfg)
             else:
                 raise ValueError(f"Unknown config action: {action}")
             state = _state(cfg_file, cfg, rules_home)
@@ -1498,6 +1574,40 @@ function computePool(){
       else notice('计算池未更改');
     }));
 }
+function sreWebhook(){
+  const sre=state.sre_webhook||{};
+  const enabled=checkbox(sre.enabled),url=input(sre.url||''),tokenEnv=input(sre.token_env||'');
+  const tokenFile=input(sre.token_file||''),timeout=input(sre.timeout_secs??5,{type:'number',min:'1',max:'30',step:'1',required:true});
+  const nodeMap=input(Object.entries(sre.node_map||{}).map(([k,v])=>k+'='+v).join(', '));
+  const notify=checkbox(sre.notify_on_doctor),configured=Boolean(sre.token_configured);
+  const f=el('form'),submit=el('button','保存 SRE Webhook','primary');submit.type='submit';
+  f.onsubmit=e=>{e.preventDefault();try{
+    const map={};
+    for(const part of splitList(nodeMap.value)){
+      const eq=part.indexOf('=');
+      if(eq<=0)throw Error('Node Map 须为 alias=target');
+      map[part.slice(0,eq).trim()]=part.slice(eq+1).trim();
+    }
+    const values={enabled:enabled.checked,url:url.value.trim(),token_env:tokenEnv.value.trim(),
+      token_file:tokenFile.value.trim(),timeout_secs:timeout.valueAsNumber,node_map:map,notify_on_doctor:notify.checked};
+    if(values.enabled&&!values.url)throw Error('启用时必须填写 Webhook URL');
+    if(!values.token_env)throw Error('Token Env 不能为空');
+    const current={enabled:Boolean(sre.enabled),url:sre.url||'',token_env:sre.token_env||'',token_file:sre.token_file||'',
+      timeout_secs:sre.timeout_secs??5,node_map:sre.node_map||{},notify_on_doctor:Boolean(sre.notify_on_doctor)};
+    const changes={};
+    for(const [key,value] of Object.entries(values)){
+      if(JSON.stringify(value)!==JSON.stringify(current[key]))changes[key]=value;
+    }
+    if(Object.keys(changes).length)mutate('set_sre_webhook',changes);
+    else notice('SRE Webhook 未更改');
+  }catch(err){notice(err.message,true)}};
+  return append(el('article'),box(el('h3','SRE Webhook'),badge(configured?'Token 已配置':'Token 未配置',configured)),
+    el('small','写入 $HFLOW_HOME/config.json 的 sre_webhook。Token 只读环境变量或文件，不写入配置。'),
+    append(f,append(el('div',null,'fields'),
+      field('启用',enabled),field('Webhook URL',url),field('Token Env 名',tokenEnv),field('Token 文件路径',tokenFile),
+      field('超时（秒）',timeout),field('Node Map alias=target',nodeMap),field('Notify on Doctor',notify)),
+      box(submit,button('重置 SRE Webhook',()=>mutate('reset_sre_webhook')))));
+}
 function workerView(){
   const wv=state.worker_view||{default_view:'hidden',options:['hidden','split','tabs'],env_override:''};
   const labels={hidden:'hidden (默认 · 不抢焦点)',split:'split (原位分屏)',tabs:'tabs (多标签页)'};
@@ -1627,7 +1737,7 @@ function render(){
     const controls=box(el('h2','编码代理'),button('刷新模型目录',()=>mutate('refresh_catalog')),
       button(creating?'取消新增':'新增执行器',()=>{creating=!creating;render()},'primary'));
     append(grid,...(state.executors||[]).map(executor));
-    content.replaceChildren(...[banner,adapt,controls,executionProfile(),workerView(),deliverySettings(),computePool(),creating?append(el('article'),executorForm()):null,grid].filter(Boolean));
+    content.replaceChildren(...[banner,adapt,controls,executionProfile(),workerView(),deliverySettings(),computePool(),sreWebhook(),creating?append(el('article'),executorForm()):null,grid].filter(Boolean));
   }else if(tab===1){
     append(grid,...(state.slots||[]).map(slotForm),creating?slotForm({},(state.slots||[]).length):null);
     const restored=deletedBuiltins();
