@@ -71,7 +71,8 @@ class ExecutorAbortTests(unittest.TestCase):
         self.tmp.cleanup()
 
     def _reap_tracked(self) -> None:
-        procs = list(getattr(self.executor, "_active_procs", ()))
+        tracked = getattr(self.executor, "_active_procs", ())
+        procs = list(tracked.values()) if isinstance(tracked, dict) else list(tracked)
         for proc in procs:
             if getattr(proc, "poll", lambda: 0)() is None:
                 self.executor._stop_process(proc)
@@ -405,7 +406,7 @@ class ExecutorAbortTests(unittest.TestCase):
             )
             kwargs["on_proc"](proc)
             seen["proc"] = proc
-            self.assertIn(proc, self.executor._active_procs)
+            self.assertIn(proc, self.executor._active_procs.values())
             self.executor.request_abort()
             proc.wait(timeout=2)
             return VerifyResult("default", "true", self.base, status="error", failure_domain="aborted")
@@ -414,7 +415,7 @@ class ExecutorAbortTests(unittest.TestCase):
             result = self.executor.run_verify("true", str(self.repo), subject_sha=self.base)
         proc = seen["proc"]
         self.assertEqual(result.status, "error")
-        self.assertNotIn(proc, self.executor._active_procs)
+        self.assertNotIn(proc, self.executor._active_procs.values())
         self.assertIsNotNone(proc.poll())
 
     def test_run_audit_always_uses_popen_and_abort_cancels(self) -> None:
@@ -442,7 +443,7 @@ class ExecutorAbortTests(unittest.TestCase):
             with self.assertRaises(CancelledError):
                 self.executor.run_audit(str(self.repo), "codex", depth="strict", subject_sha=self.base)
         self.assertLess(time.monotonic() - started, 5)
-        self.assertEqual(self.executor._active_procs, set())
+        self.assertEqual(self.executor._active_procs, {})
         self.assertEqual(self.executor._worktrees, {})
 
     def test_send_fix_does_not_replace_terminal_when_close_fails(self) -> None:
@@ -469,7 +470,7 @@ class ExecutorAbortTests(unittest.TestCase):
                 patch.object(self.executor, "_build_headless_cmd", return_value=(command, {})):
             handle = self.executor.spawn_worker(self._task())
         proc = handle["proc"]
-        self.assertIn(proc, self.executor._active_procs)
+        self.assertIn(proc, self.executor._active_procs.values())
         self.executor.request_abort()
         proc.wait(timeout=2)
         self.assertIsNotNone(proc.poll())
