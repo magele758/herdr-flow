@@ -688,7 +688,7 @@ hflow ui --run "$RUN_ID"
 | `HFLOW_DELIVERY_INBOX` | 设为 `0`/`false`/`no`/`off` 或 `1`/`true`/`yes`/`on` 覆盖 `delivery.notify_inbox`（`needs_human` 时是否发 Plannotator Inbox 决策卡，默认 `true`） |
 | `HFLOW_DELIVERY_JUDGE_TIMEOUT_SECS` | 覆盖 Release Judge 无头裁判超时秒数（默认 `300`，钳制 `30–1800`） |
 | `HFLOW_DISABLE_ADAPT_HOOKS` | 设为 `1` 关闭任务后 / 运行后本地执行器适配钩子与漂移事件落盘 |
-| `HFLOW_DISABLE_WATCHDOG` | 设为 `1` 禁用 `hflow stop` 使用的后台 SIGKILL 看门狗 |
+| `HFLOW_DISABLE_WATCHDOG` | 设为 `1` 可禁用后台协调器看门狗；协调器被 SIGKILL 时，该看门狗会回收 run 终端并取消该 run |
 | `HFLOW_VIZ` | 设为 `0`（`false`/`off`/`no`）关闭自动图谱发布与 Herdr 后台开页 |
 | `HFLOW_GIT_HUB_HOST` / `HFLOW_GIT_HUB_BASE` | 多机集群可选 SSH 裸仓 Git Hub（未设时按需回退 `origin`） |
 | `HFLOW_COMPUTE_POOL` | `off` / `auto` / `remote`（或 `0`/`1`/`true`/`false`/`yes`/`no`）；覆盖 `compute_pool.enabled` 与 `compute_pool.mode`（默认关闭） |

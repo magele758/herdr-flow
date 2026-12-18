@@ -586,7 +586,6 @@ hflow stop --run "$RUN_ID"
 hflow stop --run "$RUN_ID" --apply
 hflow stop --run "$RUN_ID" --apply --discard-unmerged
 
-
 # AGY official OAuth switch + graceful in-place reload of eligible local Herdr agy tabs
 hflow agy-switch --dry-run
 hflow agy-switch                           # Official logout/login/usage, then reload eligible tabs
@@ -672,8 +671,7 @@ The global flag `-C <repo>` switches working directory before execution. Shared 
 | `HFLOW_DELIVERY_INBOX` | Set to `0` or `1` to disable or enable delivery escalation in the Plannotator Inbox (enabled by default) |
 | `HFLOW_DELIVERY_JUDGE_TIMEOUT_SECS` | Override `delivery.judge_timeout_secs` for the Release Judge (default `300`, clamped `30–1800`) |
 | `HFLOW_DISABLE_ADAPT_HOOKS` | Set to `1` to disable post-task and post-run executor adaptation hooks |
-| `HFLOW_DISABLE_WATCHDOG` | Set to `1` to disable the background SIGKILL watchdog used by `hflow stop` |
-
+| `HFLOW_DISABLE_WATCHDOG` | Set to `1` to disable the background coordinator watchdog that reaps run terminals and cancels the run if the coordinator is SIGKILLed |
 | `HFLOW_GIT_HUB_HOST` / `HFLOW_GIT_HUB_BASE` | Optional SSH bare-repo Git hub for multi-machine fleets (falls back to `origin` when unset) |
 | `HFLOW_COMPUTE_POOL` | `off` / `auto` / `remote` (or `0`/`1`/`true`/`false`/`yes`/`no`); overrides `compute_pool.enabled` and `compute_pool.mode` (default: off) |
 | `HFLOW_VERIFY_HOST` | `auto`, `local`, or an SSH host alias; overrides `compute_pool.verify_host` (a non-`local` value auto-enables the pool in `auto` mode) |

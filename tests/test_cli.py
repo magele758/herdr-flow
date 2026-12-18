@@ -272,6 +272,40 @@ class CliTests(unittest.TestCase):
         self.assertEqual(code, EXIT_OK)
         watchdog.assert_called_once()
 
+    def test_worker_airlock_blocks_internal_watchdog(self):
+        from hflow import worktree_gc
+
+        with patch.dict(os.environ, {
+            "HFLOW_WORKER": "1",
+            "HFLOW_RUN_ID": "run-1",
+            "HFLOW_TASK_ID": "task-1",
+            "HFLOW_ATTEMPT_ID": "attempt-1",
+        }), patch.object(worktree_gc, "run_watchdog_loop", return_value=EXIT_OK) as watchdog:
+            stdout, stderr = StringIO(), StringIO()
+            with redirect_stdout(stdout), redirect_stderr(stderr):
+                code = cli.main([
+                    "__hflow_watchdog",
+                    "--pipe-fd", "17",
+                    "--run-id", "run-1",
+                    "--ledger-db", str(self.root / "ledger.db"),
+                    "--run-dir", str(self.root / "runs" / "run-1"),
+                    "--caller-tid", "term-caller",
+                ])
+        self.assertEqual(code, EXIT_FORBIDDEN)
+        self.assertEqual(stdout.getvalue(), "")
+        self.assertIn("HFLOW_WORKER=1", stderr.getvalue())
+        watchdog.assert_not_called()
+
+    def test_keyboard_interrupt_returns_130_without_traceback(self):
+        stdout, stderr = StringIO(), StringIO()
+        with patch.object(cli, "cmd_version", side_effect=KeyboardInterrupt), \
+                redirect_stdout(stdout), redirect_stderr(stderr):
+            code = cli.main(argv=["version"])
+        self.assertEqual(code, 130)
+        combined = stdout.getvalue() + stderr.getvalue()
+        self.assertNotIn("Traceback", combined)
+        self.assertNotIn("KeyboardInterrupt", combined)
+
     def test_wait_timeout_and_match(self):
         timed_out = self.invoke("wait", "--run", "run-1", "--for", "mention", "--timeout", "0", status=EXIT_TIMEOUT)
         self.assertEqual(timed_out["status"], "timeout")

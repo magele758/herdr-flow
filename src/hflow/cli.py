@@ -3872,7 +3872,15 @@ def cmd_version(args: argparse.Namespace) -> int:
 def main(argv: list[str] | None = None) -> int:
     top_level_cli = argv is None
     raw_argv = list(sys.argv[1:] if argv is None else argv)
-    if raw_argv[:1] == ["__hflow_watchdog"]:
+    identity = WorkerIdentity.from_env()
+    if raw_argv[:1] == [worktree_gc.WATCHDOG_INTERNAL_FLAG]:
+        if identity.is_worker:
+            print(
+                "错误：HFLOW_WORKER=1 严禁执行控制面命令 "
+                f"`{worktree_gc.WATCHDOG_INTERNAL_FLAG}`（仅外层主控允许调度和收尾）。",
+                file=sys.stderr,
+            )
+            return EXIT_FORBIDDEN
         watchdog = argparse.ArgumentParser(prog="hflow __hflow_watchdog", allow_abbrev=False)
         watchdog.add_argument("--pipe-fd", required=True, type=int)
         watchdog.add_argument("--run-id", required=True)
@@ -3888,7 +3896,6 @@ def main(argv: list[str] | None = None) -> int:
             run_dir=args.run_dir, caller_tid=args.caller_tid,
         )
     argv = raw_argv
-    identity = WorkerIdentity.from_env()
     # Recognize forbidden commands even when their arguments are missing or invalid.
     if identity.is_worker:
         command = _command_tokens(argv)
