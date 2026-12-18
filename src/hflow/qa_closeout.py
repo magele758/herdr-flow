@@ -564,7 +564,8 @@ def run_qa_loop(
             if available is not None and auditor == primary_runner:
                 auditor = None
             if auditor is not None:
-                with ThreadPoolExecutor(max_workers=2) as pool:
+                pool = ThreadPoolExecutor(max_workers=2)
+                try:
                     verify_future = pool.submit(verify_round)
                     audit_future = pool.submit(run_audit_fn, work_dir, auditor, depth=depth)
                     verify_raw, status, output = verify_future.result()
@@ -582,6 +583,11 @@ def run_qa_loop(
                         }
                     except Exception as exc:
                         audited = {"decision": "inconclusive", "summary": f"Audit could not complete: {exc}"}
+                except BaseException:
+                    pool.shutdown(wait=False, cancel_futures=True)
+                    raise
+                else:
+                    pool.shutdown(wait=True)
             else:
                 verify_raw, status, output = verify_round()
         elif has_verify_command:

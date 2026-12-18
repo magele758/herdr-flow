@@ -6,10 +6,20 @@ import json
 import os
 import sqlite3
 import subprocess
+import sys
 import tempfile
 import unittest
 from contextlib import closing
 from pathlib import Path
+
+# Plain `python3 -m unittest tests/test_p0_batch2_controls.py` has no PYTHONPATH.
+_ROOT = Path(__file__).resolve().parents[1]
+try:
+    import hflow  # noqa: F401
+except ModuleNotFoundError as exc:
+    if exc.name != "hflow":
+        raise
+    sys.path.insert(0, str(_ROOT / "src"))
 
 from hflow.contracts import ExecutionSpec, QaPolicy, RunnerProfile, VerifyResult
 from hflow.delivery import run_release_judge

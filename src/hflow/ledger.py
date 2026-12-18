@@ -633,6 +633,58 @@ class Ledger:
             if not changed.rowcount:
                 raise LedgerError(f"Unknown run: {run_id}")
 
+    def cancel_run(
+        self,
+        run_id: str,
+        *,
+        reason: str = "interrupted",
+        summary_extra: dict[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        """Atomically cancel a run and release the resources tracked in its ledger."""
+        with self._write() as db:
+            run = db.execute("SELECT status, summary FROM runs WHERE run_id = ?", (run_id,)).fetchone()
+            if run is None:
+                return {"ok": False, "reason": "not_found"}
+            if run["status"] == "completed":
+                return {"ok": False, "reason": "already_completed"}
+
+            now = utc_now_iso()
+            summary = json.loads(run["summary"])
+            if run["status"] == "cancelled":
+                reason = str(summary.get("reason") or reason)
+            else:
+                summary.update(summary_extra or {})
+                summary["reason"] = reason
+                db.execute(
+                    "UPDATE runs SET status = 'cancelled', summary = ?, updated_at = ? WHERE run_id = ?",
+                    (_json(summary), now, run_id),
+                )
+            db.execute(
+                "UPDATE attempts SET status = 'cancelled', error = ?, updated_at = ?"
+                " WHERE run_id = ? AND status = 'running'",
+                (reason, now, run_id),
+            )
+            db.execute("UPDATE write_claims SET active = 0 WHERE run_id = ? AND active = 1", (run_id,))
+            db.execute(
+                "DELETE FROM quota_leases WHERE attempt_id IN (SELECT attempt_id FROM attempts WHERE run_id = ?)",
+                (run_id,),
+            )
+
+            board = self._load_board(db, run_id)
+            pending = [task for task in board.tasks if task.status in ("running", "queued")] if board else []
+            if pending:
+                for task in pending:
+                    task.status = "cancelled"
+                db.executemany(
+                    "UPDATE board_tasks SET data = ? WHERE run_id = ? AND task_id = ?",
+                    ((_json(task.to_dict()), run_id, task.id) for task in pending),
+                )
+                board.revision += 1
+                db.execute("UPDATE boards SET revision = ? WHERE run_id = ?", (board.revision, run_id))
+                self._project_board(board)
+
+            return {"ok": True, "status": "cancelled", "reason": reason}
+
     def append_event(
         self,
         run_id: str,
