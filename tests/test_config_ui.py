@@ -18,6 +18,11 @@ class ConfigUiTests(unittest.TestCase):
         self.config_path = self.home / "config.json"
         self.catalog_path = self.home / "model-catalog.json"
         self.options = {"config_path": self.config_path, "rules_home": self.home}
+        # Ambient pool overrides must not leak into assertions about an absent config file.
+        for key in ("HFLOW_VERIFY_HOST", "HFLOW_COMPUTE_POOL", "HFLOW_UI_HOST"):
+            previous = os.environ.pop(key, None)
+            if previous is not None:
+                self.addCleanup(os.environ.__setitem__, key, previous)
 
     def mutate(self, action, **payload):
         reply = config_ui.apply_config_mutation(action, payload, **self.options)
@@ -611,6 +616,12 @@ class ConfigUiTests(unittest.TestCase):
         self.assertTrue(any(item.get("model_id") == "retired-codex-model" for item in zombies))
         html = config_ui.render_config_html(initial_state=latest, api_token="tok")
         self.assertIn("适配事件（只读）", html)
+        self.assertIn("function adaptEventText", html)
+        self.assertIn("ev.created_at", html)
+        self.assertIn("ev.model_id", html)
+        self.assertIn("ev.signal_kind", html)
+        self.assertIn("ev.status", html)
+        self.assertIn("ev.detail||ev.reason||ev.message", html)
         self.assertIn("Provider 开关", html)
         self.assertIn("allow_providers", html)
         self.assertIn("previous_stable", html)
