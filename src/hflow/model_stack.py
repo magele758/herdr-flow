@@ -2717,6 +2717,172 @@ def _stamp_discovery(entry: CliCatalogEntry, *, env: Mapping[str, str] | None) -
     )
 
 
+def _catalog_entry_usable(entry: CliCatalogEntry | None) -> bool:
+    """True when a saved entry still has a model list worth keeping over a failed probe."""
+    if entry is None:
+        return False
+    return bool(entry.ok or entry.models or entry.default_model)
+
+
+def _keep_cached_models_on_probe_failure(
+    old_entry: CliCatalogEntry,
+    new_entry: CliCatalogEntry,
+) -> CliCatalogEntry:
+    """Keep a usable model list when a probe exits non-zero instead of saving an empty failure."""
+    cached_ids = [model.model_id for model in old_entry.models if model.model_id]
+    if old_entry.default_model and old_entry.default_model not in cached_ids:
+        cached_ids.append(old_entry.default_model)
+    note = "probe failed; preserved cached models"
+    if cached_ids:
+        shown = ", ".join(cached_ids[:8])
+        note = f"{note}: {shown}"
+    kept = replace(
+        new_entry,
+        default_model=new_entry.default_model or old_entry.default_model,
+        models=list(old_entry.models),
+        snapshot_unconfirmed=True,
+        warning="; ".join(part for part in (new_entry.warning, old_entry.warning, note) if part),
+        discovered_at=old_entry.discovered_at or new_entry.discovered_at,
+        source_mtimes=dict(old_entry.source_mtimes),
+        unified=old_entry.unified,
+        version=new_entry.version or old_entry.version,
+    )
+    return kept
+
+
+def _catalog_any_entry_expired(catalog: CatalogSnapshot, now: float | None = None) -> bool:
+    """True when any CLI entry is past its own TTL. An empty catalog uses the snapshot clock."""
+    if not catalog.clis:
+        return catalog.is_expired(now=now)
+    return any(_entry_past_ttl(catalog, entry, now) for entry in catalog.clis.values())
+
+
+def _entry_past_ttl(
+    catalog: CatalogSnapshot,
+    entry: CliCatalogEntry | None,
+    now: float | None,
+) -> bool:
+    """Expire one CLI entry on its own discovery time, not the snapshot write time."""
+    limit = float(catalog.ttl_secs)
+    if limit <= 0:
+        return True
+    ts = _parse_iso_utc(entry.discovered_at) if entry is not None and entry.discovered_at else None
+    if ts is None:
+        ts = _parse_iso_utc(catalog.updated_at)
+    if ts is None:
+        return True
+    current = time.time() if now is None else float(now)
+    return (current - ts) > limit
+
+
+def _anchor_entry_ttl(entry: CliCatalogEntry, previous_updated_at: str) -> CliCatalogEntry:
+    """Keep an untouched entry's TTL anchor when a sibling refresh rewrites the snapshot."""
+    if str(entry.discovered_at or "").strip() or not str(previous_updated_at or "").strip():
+        return entry
+    return replace(entry, discovered_at=previous_updated_at)
+
+
+def _catalog_probe_env(cli: str, host_env: Mapping[str, str], probe_root: Path) -> dict[str, str]:
+    """Shadow CLI homes so catalog probes cannot inherit or write the host config directory."""
+    from . import shadow_sandbox
+
+    raw_home = str(host_env.get("HFLOW_HOME") or "").strip()
+    hflow_home = Path(raw_home).expanduser() if raw_home else None
+    probed = shadow_sandbox.build_shadow_env(cli, probe_root, base_env=host_env, hflow_home=hflow_home)
+    probed["NO_UPDATE_NOTIFIER"] = "1"
+    return probed
+
+
+def _snapshot_catalog_probe_host(cli: str, host_env: Mapping[str, str]) -> dict[str, Any] | None:
+    """Snapshot the host CLI home a probe must not modify. Empty caller envs do not walk the login home."""
+    from . import shadow_sandbox
+
+    if host_env is os.environ:
+        real_home: Path | None = Path.home()
+    else:
+        raw_home = str(host_env.get("HOME") or "").strip()
+        real_home = Path(raw_home).expanduser() if raw_home else None
+    if real_home is None:
+        real_home = Path(tempfile.gettempdir()) / "hflow-catalog-probe-anchor"
+    raw_hf = str(host_env.get("HFLOW_HOME") or "").strip()
+    hflow_home = Path(raw_hf).expanduser() if raw_hf else None
+    try:
+        return shadow_sandbox.snapshot_host_cli_home_meta(
+            cli,
+            real_home=real_home,
+            base_env=host_env,
+            hflow_home=hflow_home,
+        )
+    except Exception:
+        return None
+
+
+_VOLATILE_PROBE_PARTS = frozenset({
+    "logs", "sessions", "cache", "caches", "tmp", "temp", "memtrace", "process-records",
+})
+_VOLATILE_PROBE_SUFFIXES = (
+    ".lock", ".jsonl", ".db-shm", ".db-wal", ".db-journal",
+)
+_VOLATILE_PROBE_NAMES = frozenset({"experiments_remote.json"})
+
+
+def _volatile_probe_rel(path: str) -> bool:
+    """Ignore live CLI logs, sessions, traces, and sqlite sidecars updated by a concurrent host process."""
+    parts = [part for part in str(path).split("/") if part]
+    if not parts:
+        return False
+    if any(part in _VOLATILE_PROBE_PARTS for part in parts):
+        return True
+    name = parts[-1]
+    return name in _VOLATILE_PROBE_NAMES or name.endswith(_VOLATILE_PROBE_SUFFIXES)
+
+
+def _classify_probe_diff(before: Mapping[str, Any], after: Mapping[str, Any]) -> tuple[bool, bool]:
+    """Split a snapshot diff into concurrent runtime noise and a durable host write."""
+    volatile = False
+    durable = False
+    b_entries = before.get("entries") if isinstance(before.get("entries"), Mapping) else {}
+    a_entries = after.get("entries") if isinstance(after.get("entries"), Mapping) else {}
+    for key in set(b_entries) | set(a_entries):
+        if b_entries.get(key) == a_entries.get(key):
+            continue
+        if _volatile_probe_rel(str(key)):
+            volatile = True
+        else:
+            durable = True
+    b_extra = before.get("extra") if isinstance(before.get("extra"), Mapping) else {}
+    a_extra = after.get("extra") if isinstance(after.get("extra"), Mapping) else {}
+    for key in set(b_extra) | set(a_extra):
+        bv = b_extra.get(key)
+        av = a_extra.get(key)
+        if isinstance(bv, Mapping) and isinstance(av, Mapping) and ("entries" in bv or "entries" in av):
+            nested_volatile, nested_durable = _classify_probe_diff(bv, av)
+            volatile = volatile or nested_volatile
+            durable = durable or nested_durable
+            continue
+        if bv == av:
+            continue
+        if _volatile_probe_rel(str(key)):
+            volatile = True
+        else:
+            durable = True
+    return volatile, durable
+
+
+def _probe_mutated_host(before: Mapping[str, Any] | None, after: Mapping[str, Any] | None) -> bool:
+    """True when a quiet host home gained a durable write. Concurrent runtime noise is not a probe write."""
+    if before is None or after is None:
+        return False
+    from . import shadow_sandbox
+
+    comparison = shadow_sandbox.compare_host_cli_home_meta(before, after)
+    if not comparison.get("verified") or comparison.get("host_untouched"):
+        return False
+    volatile, durable = _classify_probe_diff(before, after)
+    # A live CLI keeps rewriting logs. Those windows cannot be blamed on the shadowed probe.
+    return bool(durable and not volatile)
+
+
 def discover_cli(
     cli: str,
     *,
@@ -2730,6 +2896,7 @@ def discover_cli(
     timeout_secs: float | None = None,
 ) -> CliCatalogEntry:
     """Discover installed models and native default for a single CLI."""
+    host_env = os.environ if env is None else env
     norm_cli = _normalize_cli_name(cli)
     runner = subprocess.run if run_cmd is None else run_cmd
     resolver = shutil.which if which is None else which
@@ -2737,7 +2904,7 @@ def discover_cli(
     now_iso = utc_now_iso()
 
     def _finish(entry: CliCatalogEntry) -> CliCatalogEntry:
-        return _stamp_discovery(entry, env=env)
+        return _stamp_discovery(entry, env=host_env)
 
     if not binary_path:
         return _finish(CliCatalogEntry(
@@ -2747,19 +2914,61 @@ def discover_cli(
             error=f"Executable not found: {norm_cli}",
         ))
 
+    probe_root = Path(tempfile.mkdtemp(prefix="hflow-catalog-probe-"))
+    try:
+        before = _snapshot_catalog_probe_host(norm_cli, host_env)
+        entry = _discover_cli_probed(
+            norm_cli,
+            runner=runner,
+            binary_path=binary_path,
+            host_env=host_env,
+            probe_root=probe_root,
+            now_iso=now_iso,
+            finish=_finish,
+            codex_config_path=codex_config_path,
+            claude_settings_path=claude_settings_path,
+            agy_settings_path=agy_settings_path,
+            omp_config_path=omp_config_path,
+            timeout_secs=timeout_secs,
+        )
+        after = _snapshot_catalog_probe_host(norm_cli, host_env)
+        if _probe_mutated_host(before, after):
+            return _finish(CliCatalogEntry(
+                binary=norm_cli,
+                discovered_at=now_iso,
+                ok=False,
+                error=f"{norm_cli} probe changed the host CLI home",
+            ))
+        return entry
+    finally:
+        shutil.rmtree(probe_root, ignore_errors=True)
+
+
+def _discover_cli_probed(
+    norm_cli: str,
+    *,
+    runner: Callable[..., Any],
+    binary_path: str,
+    host_env: Mapping[str, str],
+    probe_root: Path,
+    now_iso: str,
+    finish: Callable[[CliCatalogEntry], CliCatalogEntry],
+    codex_config_path: Path | str | None,
+    claude_settings_path: Path | str | None,
+    agy_settings_path: Path | str | None,
+    omp_config_path: Path | str | None,
+    timeout_secs: float | None,
+) -> CliCatalogEntry:
+    """Run one CLI probe inside a shadow home and record whether its dialect was actually detected."""
     timeout = CLI_DEFAULT_TIMEOUTS.get(norm_cli, 10.0) if timeout_secs is None else float(timeout_secs)
-    probe_env = dict(os.environ if env is None else env)
-    raw_hflow_home = probe_env.get("HFLOW_HOME")
+    probe_env = _catalog_probe_env(norm_cli, host_env, probe_root)
+    raw_hflow_home = str(host_env.get("HFLOW_HOME") or "").strip()
     manifest_home = Path(raw_hflow_home).expanduser() if raw_hflow_home else None
-    isolation = get_isolation_spec(norm_cli, hflow_home=manifest_home)
-    probe_env["NO_UPDATE_NOTIFIER"] = "1"
-    if isolation is not None:
-        probe_env.update(isolation.disable_autoupdate_env)
     version = _probe_version(runner, binary_path, env=probe_env)
 
     if norm_cli == "codex":
-        models, default_model = discover_codex_config(config_path=codex_config_path, env=env)
-        return _finish(CliCatalogEntry(
+        models, default_model = discover_codex_config(config_path=codex_config_path, env=host_env)
+        return finish(CliCatalogEntry(
             binary=norm_cli,
             version=version,
             discovered_at=now_iso,
@@ -2769,8 +2978,8 @@ def discover_cli(
         ))
 
     if norm_cli == "claude":
-        models, default_model = discover_claude_config(settings_path=claude_settings_path, env=env)
-        return _finish(CliCatalogEntry(
+        models, default_model = discover_claude_config(settings_path=claude_settings_path, env=host_env)
+        return finish(CliCatalogEntry(
             binary=norm_cli,
             version=version,
             discovered_at=now_iso,
@@ -2782,15 +2991,24 @@ def discover_cli(
     try:
         if norm_cli == "cursor-agent":
             unified = False
+            dialect_verified = False
             try:
-                _, help_out, help_err = _exec_cli(runner, [binary_path, "--help"], timeout=5.0, env=probe_env)
-                combined_help = f"{help_out}\n{help_err}"
-                unified = detect_dialect("cursor-agent", combined_help, hflow_home=manifest_home) == "unified"
+                help_rc, help_out, help_err = _exec_cli(runner, [binary_path, "--help"], timeout=5.0, env=probe_env)
+                if help_rc == 0:
+                    dialect = detect_dialect(
+                        "cursor-agent",
+                        f"{help_out}\n{help_err}",
+                        hflow_home=manifest_home,
+                    )
+                    if dialect in {"unified", "legacy"}:
+                        unified = dialect == "unified"
+                        dialect_verified = True
             except Exception:
                 unified = False
+                dialect_verified = False
             rc, out, err = _exec_cli(runner, [binary_path, "--list-models"], timeout=timeout, env=probe_env)
             if rc != 0:
-                return _finish(CliCatalogEntry(
+                return finish(CliCatalogEntry(
                     binary=norm_cli,
                     version=version,
                     unified=unified,
@@ -2800,7 +3018,7 @@ def discover_cli(
                 ))
             models, default_model = parse_cursor_models(out or err, unified=unified)
             if not models and not default_model:
-                return _finish(CliCatalogEntry(
+                return finish(CliCatalogEntry(
                     binary=norm_cli,
                     version=version,
                     unified=unified,
@@ -2808,7 +3026,7 @@ def discover_cli(
                     ok=False,
                     error="cursor-agent --list-models returned no models",
                 ))
-            return _finish(CliCatalogEntry(
+            entry = finish(CliCatalogEntry(
                 binary=norm_cli,
                 version=version,
                 unified=unified,
@@ -2817,11 +3035,13 @@ def discover_cli(
                 default_model=default_model,
                 models=models,
             ))
+            entry.dialect_verified = dialect_verified
+            return entry
 
         if norm_cli == "grok":
             rc, out, err = _exec_cli(runner, [binary_path, "--list-models"], timeout=timeout, env=probe_env)
             if rc != 0:
-                return _finish(CliCatalogEntry(
+                return finish(CliCatalogEntry(
                     binary=norm_cli,
                     version=version,
                     discovered_at=now_iso,
@@ -2830,14 +3050,14 @@ def discover_cli(
                 ))
             models, default_model = parse_grok_models(out or err)
             if not models and not default_model:
-                return _finish(CliCatalogEntry(
+                return finish(CliCatalogEntry(
                     binary=norm_cli,
                     version=version,
                     discovered_at=now_iso,
                     ok=False,
                     error="grok --list-models returned no models",
                 ))
-            return _finish(CliCatalogEntry(
+            return finish(CliCatalogEntry(
                 binary=norm_cli,
                 version=version,
                 discovered_at=now_iso,
@@ -2854,9 +3074,9 @@ def discover_cli(
                 models, default_model = parse_omp_models(out) if rc == 0 else ([], "")
                 if models:
                     if not default_model:
-                        cfg_default = _read_omp_default_model(omp_config_path, env=env)
+                        cfg_default = _read_omp_default_model(omp_config_path, env=host_env)
                         models, default_model = _dedupe_models(models, cfg_default)
-                    return _finish(CliCatalogEntry(
+                    return finish(CliCatalogEntry(
                         binary=norm_cli,
                         version=version,
                         discovered_at=now_iso,
@@ -2867,7 +3087,7 @@ def discover_cli(
                 status = f"exited {rc}" if rc else "returned no usable models"
                 detail = (err or out).strip()[:120]
                 errors.append(f"omp {' '.join(model_args)} {status}" + (f": {detail}" if detail else ""))
-            return _finish(CliCatalogEntry(
+            return finish(CliCatalogEntry(
                 binary=norm_cli,
                 version=version,
                 discovered_at=now_iso,
@@ -2879,7 +3099,7 @@ def discover_cli(
             agy_timeout = max(12.0, timeout) if timeout_secs is None else timeout
             rc, out, err = _exec_cli(runner, [binary_path, "models"], timeout=agy_timeout, env=probe_env)
             if rc != 0:
-                return _finish(CliCatalogEntry(
+                return finish(CliCatalogEntry(
                     binary=norm_cli,
                     version=version,
                     discovered_at=now_iso,
@@ -2889,14 +3109,14 @@ def discover_cli(
             settings_default = _read_agy_default_model(agy_settings_path)
             models, default_model = parse_agy_models(out, default_model=settings_default)
             if not models:
-                return _finish(CliCatalogEntry(
+                return finish(CliCatalogEntry(
                     binary=norm_cli,
                     version=version,
                     discovered_at=now_iso,
                     ok=False,
                     error="agy models returned no models",
                 ))
-            return _finish(CliCatalogEntry(
+            return finish(CliCatalogEntry(
                 binary=norm_cli,
                 version=version,
                 discovered_at=now_iso,
@@ -2905,7 +3125,7 @@ def discover_cli(
                 models=models,
             ))
 
-        return _finish(CliCatalogEntry(
+        return finish(CliCatalogEntry(
             binary=norm_cli,
             version=version,
             discovered_at=now_iso,
@@ -2913,7 +3133,7 @@ def discover_cli(
             error=f"Unsupported CLI for model discovery: {norm_cli}",
         ))
     except subprocess.TimeoutExpired as exc:
-        return _finish(CliCatalogEntry(
+        return finish(CliCatalogEntry(
             binary=norm_cli,
             version=version,
             discovered_at=now_iso,
@@ -2921,7 +3141,7 @@ def discover_cli(
             error=f"{norm_cli} model discovery timed out after {exc.timeout}s",
         ))
     except OSError as exc:
-        return _finish(CliCatalogEntry(
+        return finish(CliCatalogEntry(
             binary=norm_cli,
             version=version,
             discovered_at=now_iso,
@@ -3116,12 +3336,13 @@ def refresh_catalog(
     """Run live CLI discovery, merge with existing catalog on partial refresh, protect OMP domains, and save atomically."""
     cfg = dict(config) if isinstance(config, Mapping) else load_user_config()
     ms_cfg = cfg.get("model_stack") if isinstance(cfg.get("model_stack"), Mapping) else {}
-    effective_ttl = (
-        int(ttl_secs)
-        if ttl_secs is not None
-        else int(ms_cfg.get("catalog_ttl_secs", DEFAULT_CATALOG_TTL_SECS))
-    )
     existing = load_catalog(path=path)
+    if ttl_secs is not None:
+        effective_ttl = int(ttl_secs)
+    elif existing is not None and int(existing.ttl_secs or 0) > 0:
+        effective_ttl = int(existing.ttl_secs)
+    else:
+        effective_ttl = int(ms_cfg.get("catalog_ttl_secs", DEFAULT_CATALOG_TTL_SECS))
     fresh = discover_all_clis(
         clis=clis,
         run_cmd=run_cmd,
@@ -3134,14 +3355,41 @@ def refresh_catalog(
         ttl_secs=effective_ttl,
     )
     discovered_cursor = fresh.cli_entry("cursor-agent")
+    cursor_dialect_verified = bool(
+        discovered_cursor is not None
+        and discovered_cursor.ok
+        and getattr(discovered_cursor, "dialect_verified", False)
+    )
     fresh_clis = dict(fresh.clis)
-    if existing is not None and "omp" in fresh_clis:
-        fresh_clis["omp"] = _merge_omp_provider_domains(
-            existing.cli_entry("omp"),
-            fresh_clis["omp"],
-        )
+    if existing is not None:
+        for cli_name, new_entry in list(fresh_clis.items()):
+            old_entry = existing.cli_entry(cli_name)
+            if cli_name == "omp":
+                fresh_clis[cli_name] = _merge_omp_provider_domains(old_entry, new_entry)
+                continue
+            if old_entry is not None and not new_entry.ok and _catalog_entry_usable(old_entry):
+                fresh_clis[cli_name] = _keep_cached_models_on_probe_failure(old_entry, new_entry)
+                continue
+            if (
+                cli_name == "cursor-agent"
+                and new_entry.ok
+                and not cursor_dialect_verified
+                and old_entry is not None
+            ):
+                fresh_clis[cli_name] = replace(new_entry, unified=old_entry.unified)
+    elif "omp" in fresh_clis and fresh_clis["omp"].ok:
+        fresh_clis["omp"] = _merge_omp_provider_domains(None, fresh_clis["omp"])
+    changed = existing is None or any(
+        existing.cli_entry(name) is not entry for name, entry in fresh_clis.items()
+    )
+    if existing is not None and not changed:
+        return existing
     if clis is not None and existing is not None:
-        merged = dict(existing.clis)
+        merged: dict[str, CliCatalogEntry] = {}
+        for name, entry in existing.clis.items():
+            if name in fresh_clis:
+                continue
+            merged[name] = _anchor_entry_ttl(entry, existing.updated_at)
         merged.update(fresh_clis)
         fresh = CatalogSnapshot(
             schema_version=CATALOG_SCHEMA_VERSION,
@@ -3149,11 +3397,11 @@ def refresh_catalog(
             ttl_secs=effective_ttl,
             clis=merged,
         )
-    elif fresh_clis != fresh.clis:
+    elif fresh_clis != dict(fresh.clis):
         fresh = replace(fresh, clis=fresh_clis)
     if save:
         save_catalog(fresh, path=path)
-    if discovered_cursor is not None and discovered_cursor.ok:
+    if cursor_dialect_verified and discovered_cursor is not None:
         _persist_cursor_dialect_caps(discovered_cursor, catalog_file=path, env=env)
     return fresh
 
@@ -3201,12 +3449,13 @@ def stale_catalog_clis(
         targets = list(dict.fromkeys(_normalize_cli_name(item) for item in clis if str(item).strip()))
     else:
         targets = list(catalog.clis.keys())
-    if catalog.is_expired(now=now):
-        return targets
     stale: list[str] = []
     for cli in targets:
         entry = catalog.clis.get(cli)
         if entry is None:
+            continue
+        if _entry_past_ttl(catalog, entry, now):
+            stale.append(cli)
             continue
         current = _snapshot_cli_source_mtimes(cli, env=env)
         if entry.source_mtimes:
@@ -6308,7 +6557,7 @@ def diagnose_stack(
     return {
         "catalog_present": cat is not None,
         "catalog_updated_at": cat.updated_at if cat is not None else "",
-        "catalog_expired": cat.is_expired() if cat is not None else True,
+        "catalog_expired": _catalog_any_entry_expired(cat) if cat is not None else True,
         "clis": cli_status,
         "slots": [r.to_dict() for r in resolved],
         "adapted_slots": adapted_slots,
@@ -6364,7 +6613,7 @@ def format_slots_table(
     if verbose:
         if catalog is not None:
             age = int(catalog.age_secs()) if catalog.updated_at_epoch() is not None else -1
-            status = "expired" if catalog.is_expired() else "fresh"
+            status = "expired" if _catalog_any_entry_expired(catalog) else "fresh"
             out.append(
                 f"\nCatalog: updated_at={catalog.updated_at or 'unknown'} "
                 f"age={age}s ttl={catalog.ttl_secs}s ({status})"

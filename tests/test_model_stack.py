@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import ast
 from dataclasses import replace
+from datetime import datetime, timezone
 import io
 import json
 import os
@@ -261,7 +262,7 @@ class TestModuleHygieneAndDataclasses(ModelStackBaseTestCase):
     def test_stdlib_and_contracts_only_no_circular_imports(self) -> None:
         src_path = Path(ms.__file__).resolve()
         tree = ast.parse(src_path.read_text(encoding="utf-8"))
-        allowed_internal = {"adapt_hooks", "contracts", "executor_manifest"}
+        allowed_internal = {"adapt_hooks", "contracts", "executor_manifest", "shadow_sandbox"}
         local_modules = {path.stem for path in src_path.parent.glob("*.py")}
         for node in ast.walk(tree):
             if isinstance(node, ast.ImportFrom) and (node.level or node.module == "hflow"):
@@ -277,8 +278,8 @@ class TestModuleHygieneAndDataclasses(ModelStackBaseTestCase):
             for module in modules:
                 self.assertIn(module, allowed_internal, f"Unexpected internal import: {module}")
 
-                if module == "adapt_hooks":
-                    self.assertNotIn(node, tree.body, "Import adapt_hooks lazily to avoid a cycle")
+                if module in {"adapt_hooks", "shadow_sandbox"}:
+                    self.assertNotIn(node, tree.body, f"Import {module} lazily to avoid a cycle")
 
         manifest_path = Path(executor_manifest.__file__)
         for node in ast.walk(ast.parse(manifest_path.read_text(encoding="utf-8"))):
@@ -865,6 +866,8 @@ class TestParsersAndDiscovery(ModelStackBaseTestCase):
                     "HOME": str(self.tmp_path), "HFLOW_HOME": str(manifest_dir.parent),
                     **dict.fromkeys(expected, "0"),
                 }
+                if cli == "grok":
+                    caller_env["GROK_HOME"] = str(self.tmp_path / "host-grok")
                 original_env = caller_env.copy()
                 run = Mock(return_value=FakeProc(stdout="probe output"))
 
@@ -877,8 +880,10 @@ class TestParsersAndDiscovery(ModelStackBaseTestCase):
                 for call in run.call_args_list:
                     self.assertEqual(call.kwargs["stdin"], subprocess.DEVNULL)
                     child_env = call.kwargs["env"]
-                    self.assertEqual(child_env["HOME"], caller_env["HOME"])
+                    self.assertNotEqual(child_env["HOME"], caller_env["HOME"])
                     self.assertEqual({key: child_env[key] for key in expected}, expected)
+                    if cli == "grok":
+                        self.assertNotEqual(child_env.get("GROK_HOME"), caller_env["GROK_HOME"])
                 self.assertEqual(caller_env, original_env)
 
     def test_discover_cli_handles_timeout_and_missing_binary(self) -> None:
@@ -2512,7 +2517,16 @@ model:
             self.assertEqual(ms.load_or_refresh_catalog(path=path, env=env), ms.load_catalog(path=path))
             self.assertEqual(calls, [])
 
-            expired = replace(fresh, updated_at="2000-01-01T00:00:00Z", ttl_secs=60)
+            old_stamp = "2000-01-01T00:00:00Z"
+            expired = replace(
+                fresh,
+                updated_at=old_stamp,
+                ttl_secs=60,
+                clis={
+                    name: replace(entry, discovered_at=old_stamp)
+                    for name, entry in fresh.clis.items()
+                },
+            )
             ms.save_catalog(expired, path=path)
             ms.load_or_refresh_catalog(path=path, env=env, now=time.time())
             self.assertEqual(calls[-1], ["omp", "codex"])
@@ -2628,6 +2642,139 @@ model:
         ms.refresh_catalog(
             clis=["cursor-agent"], path=path, run_cmd=fake_run, which=lambda name: name,
             env={**env, "HFLOW_WORKER": "1"},
+        )
+        self.assertFalse(caps_path.exists())
+
+    def test_refresh_keeps_usable_grok_entry_when_probe_exits_nonzero(self) -> None:
+        path = self.tmp_path / "model-catalog.json"
+        old_stamp = "2000-01-01T00:00:00Z"
+        old = ms.CatalogSnapshot(
+            updated_at=old_stamp,
+            ttl_secs=60,
+            clis={"grok": ms.CliCatalogEntry(
+                binary="grok",
+                ok=True,
+                default_model="grok-5",
+                discovered_at=old_stamp,
+                models=[ms.parse_model_attributes("grok", "grok-5", is_default=True)],
+            )},
+        )
+        ms.save_catalog(old, path=path)
+
+        def fake_run(args, **kwargs):
+            self.assertEqual(kwargs["stdin"], subprocess.DEVNULL)
+            if args[1:] == ["--version"]:
+                return FakeProc(0, "grok 1.0.0")
+            return FakeProc(1, "", "probe failed")
+
+        env = {"HOME": str(self.tmp_path / "home"), "HFLOW_HOME": str(path.parent)}
+        refreshed = ms.refresh_catalog(
+            clis=["grok"], path=path, run_cmd=fake_run, which=lambda name: "grok", env=env,
+        )
+        entry = refreshed.cli_entry("grok")
+        self.assertEqual(entry.default_model, "grok-5")
+        self.assertEqual([model.model_id for model in entry.models], ["grok-5"])
+        self.assertIn("probe failed", entry.error)
+        self.assertTrue(entry.snapshot_unconfirmed)
+        self.assertEqual(entry.discovered_at, old_stamp)
+        disk = ms.load_catalog(path=path)
+        self.assertEqual(disk.default_model_for("grok"), "grok-5")
+        self.assertEqual(disk.ttl_secs, 60)
+
+    def test_partial_refresh_does_not_extend_other_cli_ttl(self) -> None:
+        path = self.tmp_path / "model-catalog.json"
+        old_stamp = "2000-01-01T00:00:00Z"
+        t0 = datetime(2000, 1, 1, tzinfo=timezone.utc).timestamp()
+        catalog = ms.CatalogSnapshot(
+            updated_at=old_stamp,
+            ttl_secs=60,
+            clis={
+                "grok": ms.CliCatalogEntry(
+                    binary="grok", ok=True, default_model="grok-5", discovered_at=old_stamp,
+                    models=[ms.parse_model_attributes("grok", "grok-5", is_default=True)],
+                ),
+                "codex": ms.CliCatalogEntry(
+                    binary="codex", ok=True, default_model="gpt-6.2-sol", discovered_at=old_stamp,
+                    models=[ms.parse_model_attributes("codex", "gpt-6.2-sol", is_default=True)],
+                ),
+            },
+        )
+        ms.save_catalog(catalog, path=path)
+        env = {"HOME": str(self.tmp_path / "home"), "HFLOW_HOME": str(path.parent)}
+        self.assertEqual(ms.stale_catalog_clis(catalog, env=env, now=t0 + 30), [])
+
+        def fake_run(args, **kwargs):
+            if args[1:] == ["--version"]:
+                return FakeProc(0, "codex 1.0.0")
+            return FakeProc(1, "", "unused")
+
+        refreshed = ms.refresh_catalog(
+            clis=["codex"], path=path, run_cmd=fake_run, which=lambda name: name, env=env,
+            codex_config_path=self.tmp_path / "missing-codex.toml",
+        )
+        self.assertEqual(refreshed.cli_entry("grok").discovered_at, old_stamp)
+        self.assertNotEqual(refreshed.cli_entry("codex").discovered_at, old_stamp)
+        stale = ms.stale_catalog_clis(ms.load_catalog(path=path), env=env, now=t0 + 65)
+        self.assertIn("grok", stale)
+        self.assertNotIn("codex", stale)
+
+    def test_grok_probe_shadows_host_home_and_rejects_host_writes(self) -> None:
+        host_grok = self.tmp_path / "host-grok"
+        host_grok.mkdir()
+        seen: dict[str, str] = {}
+
+        def fake_run(args, **kwargs):
+            child = kwargs.get("env") or {}
+            seen["GROK_HOME"] = str(child.get("GROK_HOME") or "")
+            if args[1:] == ["--version"]:
+                return FakeProc(0, "grok 1.0.0")
+            (host_grok / "mutated").write_text("x", encoding="utf-8")
+            return FakeProc(0, "Default model: grok-5\n- grok-5\n")
+
+        env = {
+            "HOME": str(self.tmp_path / "home"),
+            "HFLOW_HOME": str(self.tmp_path / "hflow-home"),
+            "GROK_HOME": str(host_grok),
+        }
+        entry = ms.discover_cli("grok", run_cmd=fake_run, which=lambda name: "grok", env=env)
+        self.assertNotEqual(seen.get("GROK_HOME"), str(host_grok))
+        self.assertNotIn(str(host_grok), seen.get("GROK_HOME", ""))
+        self.assertFalse(entry.ok)
+        self.assertIn("host CLI home", entry.error)
+
+    def test_cursor_help_timeout_does_not_verify_legacy_dialect(self) -> None:
+        path = self.tmp_path / "cursor-home" / "model-catalog.json"
+        path.parent.mkdir(parents=True)
+        caps_path = path.parent / "adapt" / "caps.json"
+        caps_path.parent.mkdir(parents=True)
+        caps_path.write_text(json.dumps({
+            "cursor-agent": {"status": "verified", "verified": True, "dialect": "unified"},
+        }), encoding="utf-8")
+
+        def fake_run(args, **kwargs):
+            flag = args[1]
+            if flag == "--version":
+                return FakeProc(0, "cursor-agent 1.0.0")
+            if flag == "--help":
+                raise subprocess.TimeoutExpired(cmd=args, timeout=kwargs.get("timeout", 5))
+            if flag == "--list-models":
+                return FakeProc(0, "claude-opus-5-5-high - Claude Opus\n")
+            return FakeProc(1, "", "unexpected")
+
+        env = {"HOME": str(self.tmp_path / "home"), "HFLOW_HOME": str(path.parent)}
+        ms.refresh_catalog(
+            clis=["cursor-agent"], path=path, run_cmd=fake_run, which=lambda name: name, env=env,
+        )
+        caps = json.loads(caps_path.read_text(encoding="utf-8"))
+        self.assertEqual(caps["cursor-agent"]["dialect"], "unified")
+        self.assertEqual(caps["cursor-agent"]["status"], "verified")
+        stack = ms.ModelStack(catalog_file=path, config={}, env=env, auto_refresh_stale=False)
+        unified, _readonly = stack.cursor_capabilities()
+        self.assertTrue(unified)
+
+        caps_path.unlink()
+        ms.refresh_catalog(
+            clis=["cursor-agent"], path=path, run_cmd=fake_run, which=lambda name: name, env=env,
         )
         self.assertFalse(caps_path.exists())
 
