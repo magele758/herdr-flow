@@ -753,15 +753,25 @@ def _stop_context(
 def _process_matches_run(pid: int, run_id: str) -> bool:
     if pid <= 1 or pid == os.getpid() or not run_id or _pid_liveness(pid) != "live":
         return False
+    cmdline = ""
+    proc_cmdline = Path(f"/proc/{pid}/cmdline")
     try:
-        command = subprocess.run(
-            ["ps", "-ww", "-p", str(pid), "-o", "command="],
-            stdin=subprocess.DEVNULL, capture_output=True, text=True, errors="replace", timeout=2.0,
-        )
-    except (OSError, subprocess.TimeoutExpired):
-        return False
-    return command.returncode == 0 and bool(re.search(
-        rf"(?<![\w.-]){re.escape(run_id)}(?![\w.-])", command.stdout,
+        if proc_cmdline.is_file():
+            cmdline = proc_cmdline.read_bytes().replace(b"\x00", b" ").decode("utf-8", errors="replace")
+    except OSError:
+        cmdline = ""
+    if not cmdline:
+        try:
+            command = subprocess.run(
+                ["ps", "-ww", "-p", str(pid), "-o", "args="],
+                stdin=subprocess.DEVNULL, capture_output=True, text=True, errors="replace", timeout=2.0,
+            )
+            if command.returncode == 0:
+                cmdline = command.stdout
+        except (OSError, subprocess.TimeoutExpired):
+            return False
+    return bool(cmdline) and bool(re.search(
+        rf"(?<![\w.-]){re.escape(run_id)}(?![\w.-])", cmdline,
     ))
 
 
@@ -806,6 +816,11 @@ def _stop_git_plans(
     if not repo_path:
         return []
     repo = Path(repo_path).absolute()
+    if not repo.is_dir():
+        return []
+    probe = _git(repo, "rev-parse", "--git-dir")
+    if probe.returncode != 0:
+        return []
     summary = run.get("summary") or {}
     work_dir = summary.get("work_dir")
     work_branch = summary.get("work_branch") or summary.get("branch") or ""
