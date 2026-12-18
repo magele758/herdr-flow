@@ -2523,5 +2523,175 @@ class PruneRealGitTests(_IsolatedPruneCase):
         self.assertIn("hf-dead-failclose", self.branches())
 
 
+class PruneRuleEvidenceAndAuditTmpTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self._tmp = tempfile.TemporaryDirectory()
+        self.root = Path(self._tmp.name).resolve()
+        self.runs = self.root / "runs"
+        self.runs.mkdir()
+        self.evidence = self.root / "rule-evidence"
+
+    def tearDown(self) -> None:
+        self._tmp.cleanup()
+
+    def test_cli_prune_rule_evidence_flags(self) -> None:
+        from hflow import cli
+
+        parser = cli.build_parser()
+        args = parser.parse_args([
+            "prune",
+            "--rule-evidence-days", "3.5",
+            "--rule-evidence-max-mb", "256",
+            "--no-rule-evidence",
+        ])
+        self.assertEqual(args.rule_evidence_days, 3.5)
+        self.assertEqual(args.rule_evidence_max_mb, 256.0)
+        self.assertTrue(args.no_rule_evidence)
+
+    def test_contains_git_worktree_skips_heavy_dirs_and_respects_depth(self) -> None:
+        from hflow.prune import _contains_git_worktree
+
+        d = self.root / "hflow-hydrated"
+        _write(d / "node_modules" / "pkg" / ".git" / "HEAD", b"ref: refs/heads/main\n")
+        _write(d / "target" / "debug" / ".git" / "HEAD", b"ref: refs/heads/main\n")
+        self.assertFalse(_contains_git_worktree(d))
+
+        _write(d / "worktree" / ".git", b"gitdir: /tmp/fake\n")
+        self.assertTrue(_contains_git_worktree(d))
+
+    def test_orphaned_audit_tmp_with_git_and_internal_symlinks_is_reclaimed_safely(self) -> None:
+        scan = self.root / "scan"
+        scan.mkdir()
+        outside = self.root / "outside"
+        secret = _write(outside / "secret.txt", b"keep-me")
+
+        audit_old = scan / "hflow-audit-old1"
+        _write(audit_old / "subject" / ".git" / "HEAD", b"ref: refs/heads/main\n")
+        _write(audit_old / "subject" / "target" / "blob.bin", b"x" * 4096)
+        (audit_old / "subject" / "node_modules" / ".bin").mkdir(parents=True)
+        (audit_old / "subject" / "node_modules" / ".bin" / "ext-link").symlink_to(secret)
+        _backdate(audit_old, hours=48)
+
+        audit_fresh = scan / "hflow-audit-fresh1"
+        _write(audit_fresh / "subject" / ".git" / "HEAD", b"ref: refs/heads/main\n")
+
+        audit_active = scan / "hflow-audit-active1"
+        _write(audit_active / "subject" / ".git" / "HEAD", b"ref: refs/heads/main\n")
+        _backdate(audit_active, hours=48)
+
+        audit_link = scan / "hflow-audit-symlink1"
+        audit_link.symlink_to(outside, target_is_directory=True)
+
+        preview = cleanup_orphaned_tmp(
+            tmp_dirs=[scan],
+            max_age_hours=24,
+            dry_run=True,
+            active_paths={str(audit_active)},
+        )
+        self.assertTrue(preview["ok"], preview["errors"])
+        self.assertEqual([Path(p).name for p in preview["removed"]], ["hflow-audit-old1"])
+        self.assertEqual(preview["items"][0]["reason"], "orphaned_audit_tmp")
+        skipped = {Path(item["path"]).name: item["reason"] for item in preview["skipped"]}
+        self.assertEqual(skipped["hflow-audit-fresh1"], "fresh")
+        self.assertEqual(skipped["hflow-audit-active1"], "active_worktree")
+        self.assertEqual(skipped["hflow-audit-symlink1"], "symlink")
+
+        applied = cleanup_orphaned_tmp(
+            tmp_dirs=[scan],
+            max_age_hours=24,
+            dry_run=False,
+            active_paths={str(audit_active)},
+        )
+        self.assertTrue(applied["ok"], applied["errors"])
+        self.assertFalse(audit_old.exists())
+        self.assertTrue(audit_fresh.is_dir())
+        self.assertTrue(audit_active.is_dir())
+        self.assertTrue(audit_link.is_symlink())
+        self.assertEqual(secret.read_bytes(), b"keep-me")
+
+    def test_rule_evidence_scratch_age_budget_and_active_protection(self) -> None:
+        from hflow.ledger import Ledger
+
+        ledger = Ledger(self.root / "ledger.db", self.runs)
+        spec = ExecutionSpec("task", "project", str(self.root), "title", "desc", request_id="req-a")
+        ledger.create_run(spec, run_id="run-active", base_sha="abc", resolved_mode="decompose")
+        ledger.update_run_status("run-active", "running")
+        _write(
+            self.runs / "run-active" / "coordinator.pid",
+            json.dumps({"pid": os.getpid(), "run_id": "run-active"}).encode("utf-8"),
+        )
+
+        pack = self.evidence / "ppeng-agent-core"
+        # 1. Active run evidence (even with old settings-pinned) must stay untouched.
+        active_entry = pack / "run-active"
+        _write(active_entry / "settings-pinned" / "runtime.sqlite", b"a" * 2048)
+        _backdate(active_entry, hours=240)
+
+        # 2. Expired entry (>7 days) should be evicted as a whole (no duplicate scratch item).
+        expired_entry = pack / "deadbeef01"
+        _write(expired_entry / "settings-pinned" / "runtime.sqlite", b"b" * 2048)
+        _write(expired_entry / "report.json", b"{}")
+        _backdate(expired_entry, hours=240)
+
+        # 3. Recent entry with stale (>1h) settings-pinned & baseline-* scratch: scratch reclaimed, report kept.
+        recent_entry = pack / "recent02"
+        _write(recent_entry / "report.json", b"r" * 200)
+        _write(recent_entry / "settings-pinned" / "runtime.sqlite", b"s" * 4096)
+        _write(recent_entry / "baseline-1234567890ab" / "dist.js", b"d" * 1024)
+        _backdate(recent_entry / "settings-pinned", hours=2)
+        _backdate(recent_entry / "baseline-1234567890ab", hours=2)
+
+        # 4. Over-budget older recent entry (exceeds 1 KB budget once newest entry is kept).
+        older_recent = pack / "older03"
+        _write(older_recent / "report.json", b"o" * 1500)
+        _backdate(older_recent, hours=12)
+
+        policy = PrunePolicy(
+            runs_dir=self.runs,
+            include_tmp=False,
+            include_media=False,
+            include_scratch=False,
+            include_terminals=False,
+            include_finished_terminals=False,
+            include_rule_evidence=True,
+            rule_evidence_max_age_days=7.0,
+            rule_evidence_max_total_mb=1024.0 / (1024 * 1024),  # 1024 bytes budget
+        )
+        plan = plan_prune(policy, ledger=ledger)
+        self.assertTrue(plan.ok, plan.errors)
+        by_path = {Path(i.path): i for i in plan.items}
+        self.assertIn(expired_entry, by_path)
+        self.assertEqual(by_path[expired_entry].reason, "rule_evidence_expired")
+        self.assertNotIn(expired_entry / "settings-pinned", by_path)
+        self.assertIn(older_recent, by_path)
+        self.assertEqual(by_path[older_recent].reason, "rule_evidence_over_budget")
+        self.assertIn(recent_entry / "settings-pinned", by_path)
+        self.assertEqual(by_path[recent_entry / "settings-pinned"].kind, "rule_evidence_scratch")
+        self.assertIn(recent_entry / "baseline-1234567890ab", by_path)
+        self.assertNotIn(active_entry, by_path)
+        self.assertNotIn(active_entry / "settings-pinned", by_path)
+
+        # Disabled flag skips all rule_evidence items.
+        disabled = PrunePolicy(
+            runs_dir=self.runs,
+            include_tmp=False,
+            include_media=False,
+            include_scratch=False,
+            include_terminals=False,
+            include_finished_terminals=False,
+            include_rule_evidence=False,
+        )
+        self.assertEqual(plan_prune(disabled, ledger=ledger).items, [])
+
+        applied = run_prune(policy, ledger=ledger, apply=True)
+        self.assertTrue(applied.ok, applied.errors)
+        self.assertFalse(expired_entry.exists())
+        self.assertFalse(older_recent.exists())
+        self.assertFalse((recent_entry / "settings-pinned").exists())
+        self.assertFalse((recent_entry / "baseline-1234567890ab").exists())
+        self.assertTrue((recent_entry / "report.json").is_file())
+        self.assertTrue((active_entry / "settings-pinned" / "runtime.sqlite").is_file())
+
+
 if __name__ == "__main__":
     unittest.main()

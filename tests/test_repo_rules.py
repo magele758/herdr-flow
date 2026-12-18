@@ -383,6 +383,29 @@ printf '{"summary":"shell ran"}'
         with self.assertRaisesRegex(ValueError, "rule evidence key"):
             self.evaluate(run_id="../elsewhere")
 
+    def test_hook_receives_auto_cleaned_scratch_dir(self):
+        pack = self.make_pack("scratch")
+        self.script(
+            pack,
+            """
+import json, os, sys
+from pathlib import Path
+
+ctx = json.loads(sys.stdin.read())
+scratch = Path(os.environ["HFLOW_RULE_SCRATCH_DIR"])
+assert str(scratch) == ctx["scratch_dir"]
+assert scratch.is_dir()
+(scratch / "temp.bin").write_bytes(b"ephemeral")
+(Path(os.environ["HFLOW_RULE_ARTIFACT_DIR"]) / "scratch_path.txt").write_text(str(scratch), encoding="utf-8")
+print(json.dumps({"status": "pass", "passed": True, "summary": "ok"}))
+""",
+        )
+        report = self.evaluate(target_sha="abc123")
+        self.assertTrue(report.passed, report.summary)
+        evidence_file = self.home / "rule-evidence" / "scratch" / "abc123" / "verify" / "scratch_path.txt"
+        scratch_path = Path(evidence_file.read_text(encoding="utf-8").strip())
+        self.assertFalse(scratch_path.exists())
+
     def test_failed_commands_and_hook_exit_status_cannot_be_overridden(self):
         pack = self.make_pack(
             "fail", stages={"verify": {"commands": ['printf "diagnostic" >&2; exit 7', 'printf "ran next"']}},

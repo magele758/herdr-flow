@@ -657,10 +657,27 @@ def _prune_subparser(sub) -> None:
     prune_cmd.add_argument("--days", type=float, default=7.0, help="媒体保留天数，默认 7")
     prune_cmd.add_argument("--max-mb", type=float, default=500.0, help="媒体总量上限（MB），默认 500")
     prune_cmd.add_argument("--tmp-hours", type=float, default=24.0, help="临时目录最大年龄（小时），默认 24")
+    prune_cmd.add_argument(
+        "--rule-evidence-days",
+        type=float,
+        default=7.0,
+        help="规则评估产物（rule-evidence）保留天数，默认 7",
+    )
+    prune_cmd.add_argument(
+        "--rule-evidence-max-mb",
+        type=float,
+        default=1024.0,
+        help="规则评估产物（rule-evidence）总量上限（MB），默认 1024",
+    )
     prune_cmd.add_argument("--apply", action="store_true", help="执行删除；省略时只打印 dry-run 计划")
     prune_cmd.add_argument("--no-tmp", action="store_true", help="不扫描临时目录")
     prune_cmd.add_argument("--no-media", action="store_true", help="不回收录像媒体")
     prune_cmd.add_argument("--no-scratch", action="store_true", help="不回收 run 的 ui-verify 草稿")
+    prune_cmd.add_argument(
+        "--no-rule-evidence",
+        action="store_true",
+        help="不回收 rule-evidence 规则评估产物与临时快照",
+    )
     prune_cmd.add_argument("--no-terminals", action="store_true", help="不回收已结束或失联 run 的孤儿 worker 终端")
     finished_scope = prune_cmd.add_mutually_exclusive_group()
     finished_scope.add_argument(
@@ -2021,7 +2038,13 @@ def _run_ui_cleanup(ledger: Ledger, run_id: str):
 
 
 def cmd_prune(args: argparse.Namespace) -> int:
-    for name, value in (("--days", args.days), ("--max-mb", args.max_mb), ("--tmp-hours", args.tmp_hours)):
+    for name, value in (
+        ("--days", args.days),
+        ("--max-mb", args.max_mb),
+        ("--tmp-hours", args.tmp_hours),
+        ("--rule-evidence-days", args.rule_evidence_days),
+        ("--rule-evidence-max-mb", args.rule_evidence_max_mb),
+    ):
         if not math.isfinite(value) or value < 0:
             raise ValueError(f"{name} 必须为非负有限数")
     policy = prune.PrunePolicy(
@@ -2035,6 +2058,9 @@ def cmd_prune(args: argparse.Namespace) -> int:
         dry_run=not args.apply,
         include_finished_terminals=not args.no_finished_terminals,
         include_all_finished_terminals=bool(args.all_finished_terminals),
+        include_rule_evidence=not args.no_rule_evidence,
+        rule_evidence_max_age_days=args.rule_evidence_days,
+        rule_evidence_max_total_mb=args.rule_evidence_max_mb,
     )
     report = prune.run_prune(policy, apply=bool(args.apply))
     _output(args, report.to_dict(), prune.format_prune_report(report))

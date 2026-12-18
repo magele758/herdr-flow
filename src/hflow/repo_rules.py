@@ -646,7 +646,7 @@ def _run_check(
     env = dict(os.environ, HFLOW_HOME=context["home"])
     for field_name in (
         "pack_id", "stage", "repo_root", "work_dir", "target_sha", "base_sha",
-        "apply", "produce", "artifact_dir", "result_file",
+        "apply", "produce", "artifact_dir", "scratch_dir", "result_file",
     ):
         value = context[field_name]
         env[f"HFLOW_RULE_{field_name.upper()}"] = str(int(value)) if isinstance(value, bool) else value
@@ -727,6 +727,9 @@ def _evaluate_pack(
         context = dict(context, pack_id=pack.pack_id, artifact_dir=str(evidence))
         with tempfile.TemporaryDirectory(prefix="hflow-rule-") as tmp:
             result_dir = Path(tmp).resolve()
+            scratch_dir = result_dir / "scratch"
+            scratch_dir.mkdir(parents=True, exist_ok=True)
+            context = dict(context, scratch_dir=str(scratch_dir))
             command_logs = []
             for index, command in enumerate(commands, 1):
                 local = dict(context, result_file=str(result_dir / f"command-{index}.json"))
