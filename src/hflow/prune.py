@@ -63,6 +63,20 @@ SAFE_TMP_PREFIXES: tuple[str, ...] = (
     "hflow-",
 )
 PROBE_PUB_PREFIXES: tuple[str, ...] = ("hflow-ui-probe-", "hflow-ui-pub-")
+EPHEMERAL_AUDIT_PREFIXES: tuple[str, ...] = ("hflow-audit-",)
+_HEAVY_NON_GIT_DIRS: frozenset[str] = frozenset({
+    "node_modules",
+    "target",
+    ".venv",
+    "venv",
+    "__pycache__",
+    ".next",
+    "dist",
+    "build",
+    ".git",
+})
+RULE_EVIDENCE_SCRATCH_NAMES: frozenset[str] = frozenset({"settings-pinned"})
+RULE_EVIDENCE_SCRATCH_PREFIXES: tuple[str, ...] = ("baseline-",)
 MEDIA_SUFFIXES: frozenset[str] = frozenset({".mp4", ".webm"})
 PROTECTED_JSON_NAMES: frozenset[str] = frozenset({
     "review.json",
@@ -91,6 +105,9 @@ class PrunePolicy:
     tmp_dirs: list[Path] | None = None
     include_finished_terminals: bool = True
     include_all_finished_terminals: bool = False
+    include_rule_evidence: bool = True
+    rule_evidence_max_age_days: float = 7.0
+    rule_evidence_max_total_mb: float = 1024.0
 
     def to_dict(self) -> dict[str, Any]:
         data = asdict(self)
@@ -308,24 +325,147 @@ def _find_symlink(path: Path) -> Path | None:
     return None
 
 
-def _contains_git_worktree(path: Path) -> bool:
-    """True when ``path`` is or contains a checkout without following links."""
+def _is_ephemeral_audit(name: str) -> bool:
+    return name.startswith(EPHEMERAL_AUDIT_PREFIXES)
+
+
+def _contains_git_worktree(path: Path, *, max_depth: int = 3) -> bool:
+    """True when ``path`` is or contains a checkout within ``max_depth`` without following links.
+
+    Skips heavy build/dependency directories (``node_modules``, ``target``, etc.) so
+    hydrated checkouts are detected in milliseconds instead of walking tens of thousands
+    of files.
+    """
     if path.is_symlink() or not path.is_dir():
         return False
     if _has_git_marker(path):
         return True
+    if max_depth <= 0:
+        return False
+    base_depth = len(path.parts)
     for dirpath, dirnames, _filenames in os.walk(path, followlinks=False):
         base = Path(dirpath)
+        depth = len(base.parts) - base_depth
+        if depth >= max_depth:
+            dirnames[:] = []
+            continue
         kept: list[str] = []
         for name in dirnames:
+            if name in _HEAVY_NON_GIT_DIRS:
+                continue
             child = base / name
             if child.is_symlink():
                 continue
             if _has_git_marker(child):
                 return True
-            kept.append(name)
+            if depth + 1 < max_depth:
+                kept.append(name)
         dirnames[:] = kept
     return False
+
+
+def _ephemeral_newest_mtime(path: Path, *, max_depth: int = 2) -> float:
+    """Fast mtime bound for ephemeral audit snapshots without walking ``node_modules``."""
+    newest = path.lstat().st_mtime
+    if path.is_symlink() or not path.is_dir():
+        return newest
+    base_depth = len(path.parts)
+    for dirpath, dirnames, filenames in os.walk(path, followlinks=False):
+        base = Path(dirpath)
+        depth = len(base.parts) - base_depth
+        kept: list[str] = []
+        for name in dirnames:
+            child = base / name
+            try:
+                child_info = child.lstat()
+            except OSError:
+                continue
+            newest = max(newest, child_info.st_mtime)
+            if stat.S_ISLNK(child_info.st_mode):
+                continue
+            if depth < max_depth and name not in _HEAVY_NON_GIT_DIRS:
+                kept.append(name)
+        dirnames[:] = kept
+        for name in filenames:
+            child = base / name
+            try:
+                newest = max(newest, child.lstat().st_mtime)
+            except OSError:
+                pass
+    return newest
+
+
+def _ephemeral_tree_size(path: Path) -> int:
+    """Sum regular-file sizes inside ``path`` without following or failing on internal symlinks."""
+    info = path.lstat()
+    if stat.S_ISLNK(info.st_mode):
+        return 0
+    if stat.S_ISREG(info.st_mode):
+        return info.st_size
+    if not stat.S_ISDIR(info.st_mode):
+        return 0
+    total = 0
+    for dirpath, dirnames, filenames in os.walk(path, followlinks=False):
+        base = Path(dirpath)
+        kept: list[str] = []
+        for name in dirnames:
+            child = base / name
+            try:
+                if not child.is_symlink():
+                    kept.append(name)
+            except OSError:
+                pass
+        dirnames[:] = kept
+        for name in filenames:
+            child = base / name
+            try:
+                cinfo = child.lstat()
+            except OSError:
+                continue
+            if stat.S_ISREG(cinfo.st_mode):
+                total += cinfo.st_size
+    return total
+
+
+def _delete_ephemeral_tree(path: Path) -> None:
+    """Remove an ephemeral tree without following symlinks (internal symlinks are unlinked)."""
+    if path.is_symlink():
+        raise OSError(f"skip symlink: {path}")
+    if path.is_file():
+        path.unlink()
+        return
+    if not path.is_dir():
+        return
+    for dirpath, dirnames, filenames in os.walk(path, topdown=False, followlinks=False):
+        base = Path(dirpath)
+        for name in filenames:
+            child = base / name
+            try:
+                child.unlink()
+            except PermissionError:
+                os.chmod(base, 0o700)
+                if not child.is_symlink():
+                    os.chmod(child, 0o600)
+                child.unlink()
+        for name in dirnames:
+            child = base / name
+            try:
+                if child.is_symlink():
+                    child.unlink()
+                else:
+                    child.rmdir()
+            except PermissionError:
+                os.chmod(base, 0o700)
+                if child.is_symlink():
+                    child.unlink()
+                else:
+                    os.chmod(child, 0o700)
+                    child.rmdir()
+    try:
+        path.rmdir()
+    except PermissionError:
+        os.chmod(path, 0o700)
+        path.rmdir()
 
 
 def _has_git_marker(path: Path) -> bool:
@@ -1669,6 +1809,43 @@ def cleanup_orphaned_tmp(
                     reason = "active_worktree"
                 skipped.append({"path": str(child), "reason": reason})
                 continue
+            if _is_ephemeral_audit(child.name) and child.is_dir():
+                try:
+                    newest = _ephemeral_newest_mtime(child)
+                except OSError as exc:
+                    errors.append(f"stat failed: {child}: {exc}")
+                    skipped.append({"path": str(child), "reason": "stat"})
+                    continue
+                age_secs = max(0.0, now - newest)
+                if age_limit > 0 and (age_secs / 3600.0) < age_limit:
+                    skipped.append({"path": str(child), "reason": "fresh"})
+                    continue
+                try:
+                    size = _ephemeral_tree_size(child)
+                except OSError as exc:
+                    errors.append(f"stat failed: {child}: {exc}")
+                    skipped.append({"path": str(child), "reason": "stat"})
+                    continue
+                item = PruneItem(
+                    kind="tmp",
+                    path=str(child),
+                    size_bytes=size,
+                    age_secs=age_secs,
+                    reason="orphaned_audit_tmp",
+                )
+                if not dry_run:
+                    try:
+                        _delete_ephemeral_tree(child)
+                        if child.exists():
+                            raise OSError("path still exists")
+                    except OSError as exc:
+                        errors.append(f"delete failed: {child}: {exc}")
+                        skipped.append({"path": str(child), "reason": "delete"})
+                        continue
+                removed.append(str(child))
+                reclaimed += size
+                items.append(item.to_dict())
+                continue
             # Refuse before any content walk. Hydrated worktrees contain
             # node_modules symlinks and tens of thousands of files.
             if (
@@ -2191,6 +2368,143 @@ def _media_item(item: _Media, now: float, reason: str) -> PruneItem:
     )
 
 
+def _is_rule_evidence_scratch(name: str) -> bool:
+    return name in RULE_EVIDENCE_SCRATCH_NAMES or name.startswith(RULE_EVIDENCE_SCRATCH_PREFIXES)
+
+
+def _scan_rule_evidence(
+    evidence_roots: list[Path],
+    *,
+    active_set: set[str],
+    policy: PrunePolicy,
+    now: float,
+    errors: list[str],
+) -> list[PruneItem]:
+    """Plan cleanup for ``rule-evidence/<pack>/<entry>`` and ephemeral rule scratch subdirs.
+
+    Protects entries whose directory name matches an active run id, never follows symlinks,
+    reclaims stale ``settings-pinned`` / ``baseline-*`` scratch subdirs even on retained entries,
+    and enforces ``rule_evidence_max_age_days`` + ``rule_evidence_max_total_mb`` (oldest-first).
+    """
+    max_age_secs = _nonnegative(policy.rule_evidence_max_age_days) * 86400.0
+    budget_bytes = int(_nonnegative(policy.rule_evidence_max_total_mb) * 1024 * 1024)
+    tmp_hours = _nonnegative(policy.tmp_max_age_hours)
+    scratch_grace_secs = 0.0 if tmp_hours == 0.0 else min(tmp_hours, 1.0) * 3600.0
+
+    # Collect inactive candidate entries: (path, entry_name, mtime, total_size, scratch_items)
+    retained_candidates: list[tuple[Path, str, float, int, list[PruneItem]]] = []
+    expired_items: list[PruneItem] = []
+
+    for root in evidence_roots:
+        if root.is_symlink():
+            errors.append(f"skip symlink: {root}")
+            continue
+        if not root.is_dir():
+            continue
+        try:
+            packs = sorted(root.iterdir(), key=lambda p: p.name)
+        except OSError as exc:
+            errors.append(f"scan failed: {root}: {exc}")
+            continue
+        for pack_dir in packs:
+            if pack_dir.is_symlink():
+                errors.append(f"skip symlink: {pack_dir}")
+                continue
+            if not pack_dir.is_dir():
+                continue
+            try:
+                entries = sorted(pack_dir.iterdir(), key=lambda p: p.name)
+            except OSError as exc:
+                errors.append(f"scan failed: {pack_dir}: {exc}")
+                continue
+            for entry in entries:
+                if entry.is_symlink():
+                    errors.append(f"skip symlink: {entry}")
+                    continue
+                if entry.name in active_set:
+                    continue
+                if not entry.is_dir() and not entry.is_file():
+                    continue
+                try:
+                    newest = _ephemeral_newest_mtime(entry, max_depth=2)
+                    entry_size = _ephemeral_tree_size(entry)
+                except OSError as exc:
+                    errors.append(f"stat failed: {entry}: {exc}")
+                    continue
+                age_secs = max(0.0, now - newest)
+                if age_secs > max_age_secs or max_age_secs == 0.0:
+                    expired_items.append(PruneItem(
+                        kind="rule_evidence",
+                        path=str(entry),
+                        size_bytes=entry_size,
+                        age_secs=age_secs,
+                        reason="rule_evidence_expired",
+                        run_id=entry.name if entry.name.startswith("run-") else "",
+                    ))
+                    continue
+
+                scratch_items: list[PruneItem] = []
+                scratch_bytes = 0
+                if entry.is_dir():
+                    try:
+                        children = sorted(entry.iterdir(), key=lambda p: p.name)
+                    except OSError as exc:
+                        errors.append(f"scan failed: {entry}: {exc}")
+                        children = []
+                    for child in children:
+                        if not _is_rule_evidence_scratch(child.name):
+                            continue
+                        if child.is_symlink():
+                            errors.append(f"skip symlink: {child}")
+                            continue
+                        try:
+                            s_mtime = _ephemeral_newest_mtime(child, max_depth=2)
+                            s_age = max(0.0, now - s_mtime)
+                            if scratch_grace_secs > 0.0 and s_age < scratch_grace_secs:
+                                continue
+                            s_size = _ephemeral_tree_size(child)
+                        except OSError as exc:
+                            errors.append(f"stat failed: {child}: {exc}")
+                            continue
+                        scratch_bytes += s_size
+                        scratch_items.append(PruneItem(
+                            kind="rule_evidence_scratch",
+                            path=str(child),
+                            size_bytes=s_size,
+                            age_secs=s_age,
+                            reason="rule_evidence_scratch",
+                            run_id=entry.name if entry.name.startswith("run-") else "",
+                        ))
+
+                retained_candidates.append((
+                    entry,
+                    entry.name,
+                    newest,
+                    max(0, entry_size - scratch_bytes),
+                    scratch_items,
+                ))
+
+    # Enforce budget oldest-first (matching _select_media): newest retained entries stay within budget.
+    retained_candidates.sort(key=lambda row: (row[2], str(row[0])))
+    total_retained = sum(row[3] for row in retained_candidates)
+    chosen: list[PruneItem] = list(expired_items)
+    for entry, entry_name, newest, net_size, scratch_items in retained_candidates:
+        if total_retained > budget_bytes:
+            full_size = net_size + sum(item.size_bytes for item in scratch_items)
+            chosen.append(PruneItem(
+                kind="rule_evidence",
+                path=str(entry),
+                size_bytes=full_size,
+                age_secs=max(0.0, now - newest),
+                reason="rule_evidence_over_budget",
+                run_id=entry_name if entry_name.startswith("run-") else "",
+            ))
+            total_retained -= net_size
+        else:
+            chosen.extend(scratch_items)
+    return chosen
+
+
 def _apply_run_items(items: list[PruneItem]) -> tuple[int, int, list[str]]:
     deleted = 0
     reclaimed = 0
@@ -2230,6 +2544,23 @@ def _apply_run_items(items: list[PruneItem]) -> tuple[int, int, list[str]]:
                 path.unlink()
                 note_dir = _note_dir(path)
                 notes.setdefault(note_dir, []).append(path.name)
+            elif item.kind in ("rule_evidence", "rule_evidence_scratch"):
+                expected_ancestors = 3 if item.kind == "rule_evidence_scratch" else 2
+                cur = path
+                for _ in range(expected_ancestors):
+                    if cur.is_symlink():
+                        raise OSError(f"skip symlink: {cur}")
+                    cur = cur.parent
+                if cur.name != "rule-evidence" or cur.is_symlink():
+                    raise OSError("refused path outside rule-evidence")
+                if not path.exists():
+                    continue
+                if path.is_file():
+                    path.unlink()
+                else:
+                    _delete_ephemeral_tree(path)
+                if path.exists():
+                    raise OSError("directory still exists")
             else:
                 continue
         except OSError as exc:
@@ -2849,6 +3180,16 @@ def _collect(
                 ))
     if policy.include_media:
         items.extend(_select_media(media, policy, now))
+
+    if policy.include_rule_evidence:
+        evidence_roots = _dedupe_dirs([db_path.parent / "rule-evidence" for db_path in db_paths])
+        items.extend(_scan_rule_evidence(
+            evidence_roots,
+            active_set=active_set,
+            policy=policy,
+            now=now,
+            errors=errors,
+        ))
 
     protected: set[str] = set()
     for db_path in db_paths:
