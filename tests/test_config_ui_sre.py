@@ -1,9 +1,12 @@
+import http.client
 import json
 import os
 import tempfile
+import threading
 import unittest
 from pathlib import Path
 from unittest.mock import patch
+from urllib.parse import urlunsplit
 
 from hflow import config_ui, contracts
 
@@ -131,6 +134,9 @@ class ConfigUiSreTests(unittest.TestCase):
             ({"node_map": {"gpu-1": 1}}, "must be strings"),
             ({"node_map": {"bad host": "node-a"}}, "Invalid node_map"),
             ({"node_map": {"gpu-1": "bad host"}}, "Invalid node_map"),
+            ({"node_map": {"gpu-1": "host:"}}, "Invalid node_map"),
+            ({"node_map": {"gpu-1": "host:host/../a"}}, "Invalid node_map"),
+            ({"node_map": {"gpu-1": "host:host//a"}}, "Invalid node_map"),
             ({"notify_on_doctor": "yes"}, "boolean"),
             ({"extra": True}, "Unexpected"),
         )
@@ -224,3 +230,92 @@ class ConfigUiSreTests(unittest.TestCase):
         self.assertFalse(card["token_configured"])
         self.assertNotIn("token", card)
         self.assertNotIn(_SECRET, html)
+
+    def test_env_url_allows_disable_then_enable(self):
+        env_url = "https://alerts.example.com/from-env"
+        os.environ[contracts.ENV_HFLOW_SRE_WEBHOOK_URL] = env_url
+        disabled = self.mutate("set_sre_webhook", enabled=False)["sre_webhook"]
+        self.assertFalse(disabled["enabled"])
+        enabled = self.mutate("set_sre_webhook", enabled=True)["sre_webhook"]
+        self.assertTrue(enabled["enabled"])
+        self.assertEqual(enabled["url"], env_url)
+        stored = json.loads(self.config_path.read_text(encoding="utf-8"))["sre_webhook"]
+        self.assertTrue(stored["enabled"])
+        self.assertFalse(str(stored.get("url") or "").strip())
+
+        cleared = self.mutate("set_sre_webhook", enabled=True, url="")["sre_webhook"]
+        self.assertTrue(cleared["enabled"])
+        self.assertEqual(cleared["url"], env_url)
+        stored = json.loads(self.config_path.read_text(encoding="utf-8"))["sre_webhook"]
+        self.assertEqual(stored.get("url"), "")
+        self.assertTrue(stored["enabled"])
+
+    def test_node_map_accepts_hostname_and_scoped_host_ref(self):
+        short_host = "win-gpu-node-4090"
+        scoped = "host:host/tailscale-linux-nodes/linux-node-ubuntu1"
+        padded = " host:win-gpu-node-4090 "
+        state = self.mutate(
+            "set_sre_webhook",
+            url=_URL,
+            enabled=True,
+            node_map={"gpu-1": short_host, "edge": scoped, "pad": padded},
+        )["sre_webhook"]
+        self.assertEqual(state["node_map"], {
+            "gpu-1": short_host,
+            "edge": scoped,
+            "pad": padded.strip(),
+        })
+
+    def test_credential_urls_are_not_echoed(self):
+        secret = "sre" + "querysecret"
+        query = "token" + "=" + secret
+        query_url = urlunsplit(("https", "alerts.example.com", "/hook", query, ""))
+        scheme_url = urlunsplit(("ftp", "alerts.example.com", "/hook", "", ""))
+        for raw, reason in ((query_url, "credentials"), (scheme_url, "http or https")):
+            with self.subTest(reason=reason):
+                with self.assertRaises(ValueError) as caught:
+                    self.mutate("set_sre_webhook", enabled=True, url=raw)
+                message = str(caught.exception)
+                self.assertIn(reason, message)
+                self.assertNotIn(raw, message)
+                self.assertNotIn(secret, message)
+                self.assertNotIn(query, message)
+                self.assertFalse(self.config_path.exists())
+
+    def test_http_error_json_omits_credential_url(self):
+        secret = "sre" + "querysecret"
+        query = "token" + "=" + secret
+        query_url = urlunsplit(("https", "alerts.example.com", "/hook", query, ""))
+        scheme_url = urlunsplit(("ftp", "alerts.example.com", "/hook", "", ""))
+        with config_ui.create_config_server(**self.options) as server:
+            thread = threading.Thread(
+                target=server.serve_forever, kwargs={"poll_interval": 0.01}, daemon=True,
+            )
+            thread.start()
+            for raw, reason in ((query_url, "credentials"), (scheme_url, "http or https")):
+                body = json.dumps({
+                    "action": "set_sre_webhook",
+                    "payload": {"enabled": True, "url": raw},
+                }).encode()
+                conn = http.client.HTTPConnection("127.0.0.1", server.server_port, timeout=3)
+                try:
+                    conn.putrequest("POST", "/api/config", skip_host=True)
+                    conn.putheader("Host", f"127.0.0.1:{server.server_port}")
+                    conn.putheader("Origin", server.origin)
+                    conn.putheader("X-Hflow-Token", server.token)
+                    conn.putheader("Content-Type", "application/json")
+                    conn.putheader("Content-Length", str(len(body)))
+                    conn.endheaders(body)
+                    response = conn.getresponse()
+                    status, payload = response.status, response.read().decode("utf-8")
+                finally:
+                    conn.close()
+                with self.subTest(reason=reason):
+                    self.assertEqual(status, 400)
+                    self.assertNotIn(raw, payload)
+                    self.assertNotIn(secret, payload)
+                    self.assertNotIn(query, payload)
+                    self.assertIn(reason, json.loads(payload)["error"])
+                    self.assertFalse(self.config_path.exists())
+            server.shutdown()
+            thread.join(3)

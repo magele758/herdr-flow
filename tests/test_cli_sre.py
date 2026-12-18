@@ -198,14 +198,70 @@ class CliSreTests(unittest.TestCase):
             with self.subTest(args=args):
                 code, out, err = self.call(*args)
                 self.assertEqual(code, EXIT_INVALID_INPUT, err or out)
+                blob = out + err
                 self.assertNotIn(_SECRET, out)
                 self.assertNotIn(_SECRET, err)
-                self.assertNotIn(userinfo, out + err)
+                self.assertNotIn(userinfo, blob)
+                self.assertNotIn(bad_url, blob)
+                for arg in args:
+                    if isinstance(arg, str) and "://" in arg:
+                        self.assertNotIn(arg, blob)
         self.assertEqual(self.call("config", "set-sre", "--enable", "--disable")[0], EXIT_INVALID_INPUT)
         self.assertEqual(
             self.call("config", "set-sre", "--notify-on-doctor", "--no-notify-on-doctor")[0],
             EXIT_INVALID_INPUT,
         )
+        self.assertFalse(self.config_path.exists())
+
+    def test_env_url_disable_then_enable(self):
+        env_url = "https://alerts.example.test/from-env"
+        os.environ["HFLOW_SRE_WEBHOOK_URL"] = env_url
+        disabled = self.invoke("config", "set-sre", "--disable")
+        self.assertFalse(disabled["state"]["sre_webhook"]["enabled"])
+        enabled = self.invoke("config", "set-sre", "--enable")
+        webhook = enabled["state"]["sre_webhook"]
+        self.assertTrue(webhook["enabled"])
+        self.assertEqual(webhook["url"], env_url)
+        stored = self.stored()["sre_webhook"]
+        self.assertTrue(stored["enabled"])
+        self.assertFalse(str(stored.get("url") or "").strip())
+
+    def test_node_map_accepts_hostname_and_scoped_host_ref(self):
+        short_host = "win-gpu-node-4090"
+        scoped = "host:host/tailscale-linux-nodes/linux-node-ubuntu1"
+        webhook = self.invoke(
+            "config", "set-sre", "--url", _URL,
+            "--node-map", f"gpu-1={short_host},edge={scoped}",
+        )["state"]["sre_webhook"]
+        self.assertEqual(webhook["node_map"], {"gpu-1": short_host, "edge": scoped})
+        illegal = "host:host/../a"
+        code, out, err = self.call("config", "set-sre", "--node-map", "gpu-1=" + illegal)
+        self.assertEqual(code, EXIT_INVALID_INPUT, err or out)
+        self.assertNotIn(illegal, out + err)
+        self.assertEqual(
+            self.stored()["sre_webhook"]["node_map"],
+            {"gpu-1": short_host, "edge": scoped},
+        )
+
+    def test_credential_query_and_bad_scheme_urls_are_not_echoed(self):
+        secret = "sre" + "querysecret"
+        query = "token" + "=" + secret
+        query_url = urlunsplit(("https", "alerts.example.test", "/hook", query, ""))
+        scheme_url = urlunsplit(("ftp", "alerts.example.test", "/hook", "", ""))
+        for raw in (query_url, scheme_url):
+            for extra in ((), ("--json",)):
+                with self.subTest(raw=raw, extra=extra):
+                    code, out, err = self.call("config", "set-sre", "--enable", "--url", raw, *extra)
+                    blob = out + err
+                    self.assertEqual(code, EXIT_INVALID_INPUT, blob)
+                    self.assertNotIn(raw, blob)
+                    self.assertNotIn(secret, blob)
+                    self.assertNotIn(query, blob)
+                    if extra == ("--json",) and out.strip():
+                        rendered = json.dumps(json.loads(out), ensure_ascii=False)
+                        self.assertNotIn(raw, rendered)
+                        self.assertNotIn(secret, rendered)
+                        self.assertNotIn(query, rendered)
         self.assertFalse(self.config_path.exists())
 
     def test_doctor_notify_sre_keeps_ok_exit_and_hides_token(self):

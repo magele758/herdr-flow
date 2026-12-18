@@ -1183,6 +1183,13 @@ def _sre_settings_payload(args: argparse.Namespace) -> dict[str, Any]:
 
 
 def _cmd_config_set_sre(args: argparse.Namespace) -> int:
+    try:
+        return _apply_sre_settings(args)
+    except ValueError as exc:
+        raise ValueError(config_ui._redact_config_error(str(exc), getattr(args, "url", None))) from None
+
+
+def _apply_sre_settings(args: argparse.Namespace) -> int:
     payload = _sre_settings_payload(args)
     if args.reset and payload:
         raise ValueError("--reset 不能与其它 SRE 选项同时使用")
