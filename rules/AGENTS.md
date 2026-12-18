@@ -9,11 +9,12 @@
 简报声明全速 Turbo 档时，宿主原生多 Agent 按 **4–8** 路全开，含 `simple` 任务与全深度审计。Worker 仍不得递归派发 Herdr Flow，也不得因此改走控制面。
 
 - **受控数据面**：`hflow mention`、`hflow note add`、`hflow note next`、`hflow wait --for ...`、`hflow artifact add`、`hflow artifact list`、`hflow verdict submit`、`hflow verdict show`、`hflow board show`、`hflow status`。
-- **禁用控制面**：`spawn`、`run`、`race`、`relay`、`pair`、`decompose`、`audit`、`retry`、`fix`、`merge`、`close`、`closeout`、`deliver`、`sync-nodes`、`nodes`、`doctor`、`cursor-models`、`tail`、`verify`、`switch`、`resume`、`graph`、`watch`、`ui`、`models`、`rules`、`config`、`selftest`、`evolve`、`retro`、`ui-verify`、`prune`、`agy-switch`、`executors`、`compute`。
+- **禁用控制面**：`spawn`、`run`、`race`、`relay`、`pair`、`decompose`、`audit`、`retry`、`fix`、`merge`、`close`、`closeout`、`deliver`、`sync-nodes`、`nodes`、`doctor`、`cursor-models`、`tail`、`verify`、`switch`、`resume`、`graph`、`watch`、`ui`、`models`、`rules`、`config`、`selftest`、`evolve`、`retro`、`ui-verify`、`prune`、`agy-switch`、`executors`、`compute`、`stop`。
 - **禁用数据面子操作**：`board apply`、`verdict compare`；不得用 v1 的批次 `wait` / `status` 访问其它任务。上列数据面是完整许可名单，未列的命令或变体不得调用。v3 的权限拒绝退出码为 `3`；不要把旧版解析失败当成权限保护。
 
 ## 主控（`HFLOW_WORKER != 1`）：3 秒队形分流
 
+v3 `closeout` 始终要求非空 `--run` 并先出计划，只有显式 `--apply` 才执行 Git/PR 修改；旧版 `close` 仅接受 v1 `--batch`，v3 用 `hflow stop --run <id> [--apply]` 按 run 预览或执行停止。Git worktree/分支 GC 仅处理 `hf-` worktree 与 `opc/`、`hf-` 分支；执行前检查协调器活性并对死亡协调器做 run reconciliation。GC 保留指向唯一提交的分支/提交，只有 stop 显式给出 discard flag 才允许丢弃。
 先服从用户显式指定的队形或顺序（如「先赛马再审计」「你自己直接改」）。`auto` 让主控按下表自动选模，不是第六个快捷命令。未指定时按主要交付目标选：
 
 | 队形 | 任务信号 |
