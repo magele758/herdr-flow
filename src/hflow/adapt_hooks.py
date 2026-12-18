@@ -1266,6 +1266,17 @@ def _schedule(key: tuple[str, str], job_id: tuple[str, ...], check: _Check) -> b
         return True
 
 
+def wait_for_idle(timeout_secs: float = 30.0) -> None:
+    """Wait until background adapt checks release the adapt directory. Does not create files."""
+    deadline = time.monotonic() + max(0.0, float(timeout_secs))
+    with _INFLIGHT_CHANGED:
+        while _INFLIGHT:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                return
+            _INFLIGHT_CHANGED.wait(remaining)
+
+
 def flush_pending_checks(timeout_secs: float = 0.25) -> None:
     """Wait briefly for checks and hand off unfinished task and run checks."""
     deadline = time.monotonic() + max(0.0, timeout_secs)

@@ -4,12 +4,37 @@ from __future__ import annotations
 
 from contextlib import contextmanager, redirect_stdout
 from io import StringIO
+import errno
 import json
 import os
 from pathlib import Path
 import re
 import subprocess
-from tempfile import TemporaryDirectory
+from tempfile import TemporaryDirectory as _StdTemporaryDirectory
+
+
+class TemporaryDirectory(_StdTemporaryDirectory):
+    """Delete the temp tree only after background adapt checks release it."""
+
+    def cleanup(self) -> None:
+        try:
+            from hflow import adapt_hooks
+
+            adapt_hooks.wait_for_idle(30.0)
+        except Exception:
+            pass
+        last_error: OSError | None = None
+        for _ in range(8):
+            try:
+                super().cleanup()
+                return
+            except OSError as exc:
+                if exc.errno != errno.ENOTEMPTY:
+                    raise
+                last_error = exc
+                time.sleep(0.05)
+        if last_error is not None:
+            raise last_error
 from types import SimpleNamespace
 import time
 import unittest
@@ -43,6 +68,29 @@ def _cmd_nonce(cmd: object) -> str:
 _PROTECTED_HOME_MARKERS = (".codex", ".grok", ".cursor", ".claude", ".gemini", ".omp")
 
 
+def _fresh_grok_catalog() -> dict[str, object]:
+    """Eligible grok catalog so smoke and profile checks do not read the host home."""
+    return {
+        "schema_version": 1,
+        "updated_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+        "ttl_secs": 86400,
+        "clis": {
+            "grok": {
+                "binary": "grok",
+                "ok": True,
+                "default_model": "grok-5",
+                "models": [{
+                    "cli": "grok",
+                    "model_id": "grok-5",
+                    "family": "grok",
+                    "display_name": "Grok 5 (600K context)",
+                    "context_tokens": 600000,
+                }],
+            }
+        },
+    }
+
+
 @contextmanager
 def _isolated_cli_home():
     with TemporaryDirectory() as tmp:
@@ -55,6 +103,47 @@ def _isolated_cli_home():
             # A worker's ledger path takes precedence over each fixture's HFLOW_HOME.
             os.environ.pop("HFLOW_LEDGER_DB", None)
             yield fake_home
+
+
+class AdaptDirectoryCleanupTests(unittest.TestCase):
+    def test_temp_home_cleanup_waits_for_adapt_writer(self) -> None:
+        import threading
+
+        from hflow import adapt_hooks
+
+        started = threading.Event()
+        release = threading.Event()
+
+        def writer(cli: str, **kwargs: object) -> dict[str, object]:
+            directory = Path(str(kwargs["hflow_home"])) / "adapt"
+            directory.mkdir(parents=True, exist_ok=True)
+            started.set()
+            deadline = time.monotonic() + 3
+            while not release.is_set() and time.monotonic() < deadline:
+                temporary = directory / ".caps.json.race"
+                temporary.write_text("{}\n", encoding="utf-8")
+                os.replace(temporary, directory / "caps.json")
+            return {}
+
+        home: Path | None = None
+        try:
+            with TemporaryDirectory() as tmp:
+                home = Path(tmp) / "hflow-home"
+                home.mkdir()
+                self.assertTrue(adapt_hooks.schedule_post_task_check(
+                    "grok",
+                    attempt_id="race",
+                    run_id="race",
+                    hflow_home=home,
+                    runner_fn=writer,
+                ))
+                self.assertTrue(started.wait(2))
+                threading.Thread(target=lambda: (time.sleep(0.2), release.set()), daemon=True).start()
+        finally:
+            release.set()
+        self.assertIsNotNone(home)
+        assert home is not None
+        self.assertFalse(home.exists())
 
 
 class RedactionAndClassificationTests(unittest.TestCase):
@@ -1128,13 +1217,16 @@ class L2ProbesAndL3EvolutionTests(unittest.TestCase):
         def fake_compare(_before, _after):
             return {"host_untouched": False, "verified": False, "truncated": True}
 
-        with mock.patch.object(selftest.shadow_sandbox, "snapshot_all_host_cli_homes_meta", side_effect=fake_snap), mock.patch.object(
+        with TemporaryDirectory() as tmp, mock.patch.dict(os.environ, {"HFLOW_HOME": tmp}), mock.patch.object(
+            selftest.shadow_sandbox, "snapshot_all_host_cli_homes_meta", side_effect=fake_snap,
+        ), mock.patch.object(
             selftest.shadow_sandbox, "snapshot_host_cli_home_meta", side_effect=fake_snap,
         ), mock.patch.object(
             selftest.shadow_sandbox, "compare_host_cli_home_meta", side_effect=fake_compare,
         ), mock.patch.object(
             selftest.shadow_sandbox, "host_cli_home_untouched", return_value=False,
         ):
+            Path(tmp, "model-catalog.json").write_text(json.dumps(_fresh_grok_catalog()), encoding="utf-8")
             result = selftest._run_live_smoke(
                 {"grok": {"healthy": True, "installed": True}},
                 smoke_runner="grok",
@@ -1800,7 +1892,12 @@ class IncidentFixtureReplayTests(unittest.TestCase):
                         health = rm.record_runtime_failure(str(data.get("runner_id") or "grok"), excerpt)
                         self.assertEqual(health.failure_domain, str(data["expected_runtime_domain"]))
                     if data.get("binary") == "grok" and expected_cat == "cli_flag_drift":
-                        profile = rm._profile("grok")
+                        with TemporaryDirectory() as grok_home:
+                            Path(grok_home, "model-catalog.json").write_text(
+                                json.dumps(_fresh_grok_catalog()), encoding="utf-8",
+                            )
+                            with mock.patch.dict(os.environ, {"HFLOW_HOME": grok_home}):
+                                profile = resources.ResourceManager(ledger)._profile("grok")
                         self.assertIsNotNone(profile)
                         assert profile is not None
                         self.assertFalse(profile.supports_add_dir, "grok must keep supports_add_dir=False")
