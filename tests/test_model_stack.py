@@ -896,7 +896,10 @@ class TestParsersAndDiscovery(ModelStackBaseTestCase):
                 return FakeProc(0, "agy 1.5.23")
             raise subprocess.TimeoutExpired(cmd=args, timeout=kwargs.get("timeout", 12))
 
-        timed_out = ms.discover_cli("agy", run_cmd=timeout_run, which=lambda n: f"/mock/bin/{n}")
+        timed_out = ms.discover_cli(
+            "agy", run_cmd=timeout_run, which=lambda n: f"/mock/bin/{n}",
+            env={"HOME": str(self.tmp_path / "home"), "HFLOW_HOME": str(self.tmp_path / "hflow-home")},
+        )
         self.assertFalse(timed_out.ok)
         self.assertIn("timed out", timed_out.error.lower())
 
@@ -1070,6 +1073,7 @@ class TestCatalogPersistenceAndTTL(ModelStackBaseTestCase):
             clis=["grok"],
             run_cmd=fake_grok_run,
             which=lambda n: f"/mock/bin/{n}",
+            env={"HOME": str(self.tmp_path / "home"), "HFLOW_HOME": os.environ["HFLOW_HOME"]},
         )
         self.assertEqual(refreshed.default_model_for("grok"), "grok-4.8")
         self.assertIn("cursor-agent", refreshed.clis)
@@ -1742,7 +1746,10 @@ gpt-8 - GPT 8 (1M context)
                 return FakeProc(0, SYNTHETIC_OMP_TEXT)
             return FakeProc(2, "", "unexpected")
 
-        entry = ms.discover_cli("omp", run_cmd=fake_run, which=lambda n: f"/mock/bin/{n}")
+        entry = ms.discover_cli(
+            "omp", run_cmd=fake_run, which=lambda n: f"/mock/bin/{n}",
+            env={"HOME": str(self.tmp_path / "home"), "HFLOW_HOME": str(self.tmp_path / "hflow-home")},
+        )
         self.assertTrue(entry.ok)
         self.assertTrue(any(m.model_id == "huggingface/zai-org/GLM-5.3" for m in entry.models))
         for args in calls:
@@ -2679,7 +2686,7 @@ model:
         self.assertEqual(entry.discovered_at, old_stamp)
         disk = ms.load_catalog(path=path)
         self.assertEqual(disk.default_model_for("grok"), "grok-5")
-        self.assertEqual(disk.ttl_secs, 60)
+        self.assertEqual(entry.warning.count("probe failed"), 1)
 
     def test_partial_refresh_does_not_extend_other_cli_ttl(self) -> None:
         path = self.tmp_path / "model-catalog.json"
@@ -2711,7 +2718,9 @@ model:
         refreshed = ms.refresh_catalog(
             clis=["codex"], path=path, run_cmd=fake_run, which=lambda name: name, env=env,
             codex_config_path=self.tmp_path / "missing-codex.toml",
+            config={"model_stack": {"catalog_ttl_secs": 60}},
         )
+        self.assertEqual(refreshed.ttl_secs, 60)
         self.assertEqual(refreshed.cli_entry("grok").discovered_at, old_stamp)
         self.assertNotEqual(refreshed.cli_entry("codex").discovered_at, old_stamp)
         stale = ms.stale_catalog_clis(ms.load_catalog(path=path), env=env, now=t0 + 65)
@@ -2768,6 +2777,154 @@ model:
         caps = json.loads(caps_path.read_text(encoding="utf-8"))
         self.assertEqual(caps["cursor-agent"]["dialect"], "unified")
         self.assertEqual(caps["cursor-agent"]["status"], "verified")
+        stack = ms.ModelStack(catalog_file=path, config={}, env=env, auto_refresh_stale=False)
+        unified, _readonly = stack.cursor_capabilities()
+        self.assertTrue(unified)
+
+        caps_path.unlink()
+        ms.refresh_catalog(
+            clis=["cursor-agent"], path=path, run_cmd=fake_run, which=lambda name: name, env=env,
+        )
+        self.assertFalse(caps_path.exists())
+
+    def test_auto_refresh_probes_failed_grok_once_per_show(self) -> None:
+        path = self.tmp_path / "model-catalog.json"
+        old_stamp = "2000-01-01T00:00:00Z"
+        ms.save_catalog(ms.CatalogSnapshot(
+            updated_at=old_stamp,
+            ttl_secs=60,
+            clis={"grok": ms.CliCatalogEntry(
+                binary="grok", ok=True, default_model="grok-5", discovered_at=old_stamp,
+                models=[ms.parse_model_attributes("grok", "grok-5", is_default=True)],
+            )},
+        ), path=path)
+        calls: list[list[str]] = []
+
+        def fake_run(args, **kwargs):
+            calls.append(list(args[1:]))
+            if args[1:] == ["--version"]:
+                return FakeProc(0, "grok 1.0.0")
+            return FakeProc(1, "", "probe failed")
+
+        env = {"HOME": str(self.tmp_path / "home"), "HFLOW_HOME": str(path.parent)}
+        stack = ms.ModelStack(
+            catalog_file=path,
+            env=env,
+            config={"model_stack": {"catalog_ttl_secs": 60}},
+            run_cmd=fake_run,
+            which=lambda name: "grok" if name == "grok" else None,
+            auto_refresh_stale=True,
+        )
+        stack.resolve_all()
+        stack.catalog()
+        stack.resolve_all()
+        self.assertEqual(calls.count(["--list-models"]), 1)
+        entry = ms.load_catalog(path=path).cli_entry("grok")
+        self.assertEqual(entry.default_model, "grok-5")
+        self.assertEqual(entry.discovered_at, old_stamp)
+        self.assertEqual(entry.warning.count("probe failed"), 1)
+
+    def test_refresh_applies_configured_ttl_over_stored_snapshot(self) -> None:
+        path = self.tmp_path / "model-catalog.json"
+        ms.save_catalog(ms.CatalogSnapshot(
+            updated_at="2000-01-01T00:00:00Z",
+            ttl_secs=60,
+            clis={"codex": ms.CliCatalogEntry(binary="codex", ok=True, default_model="gpt-6.2-sol")},
+        ), path=path)
+
+        def fake_run(args, **kwargs):
+            if args[1:] == ["--version"]:
+                return FakeProc(0, "codex 1.0.0")
+            return FakeProc(1, "", "unused")
+
+        env = {"HOME": str(self.tmp_path / "home"), "HFLOW_HOME": str(path.parent)}
+        refreshed = ms.refresh_catalog(
+            clis=["codex"], path=path, run_cmd=fake_run, which=lambda name: name, env=env,
+            codex_config_path=self.tmp_path / "missing-codex.toml",
+            config={"model_stack": {"catalog_ttl_secs": 300}},
+        )
+        self.assertEqual(refreshed.ttl_secs, 300)
+        self.assertEqual(ms.load_catalog(path=path).ttl_secs, 300)
+
+    def test_omp_probe_copies_agent_config_into_shadow(self) -> None:
+        agent = self.tmp_path / "host-agent"
+        agent.mkdir()
+        (agent / "models.yml").write_text("providers:\n  - custom\n", encoding="utf-8")
+        (agent / "config.yml").write_text("modelRoles:\n  default: custom/vendor/model-x\n", encoding="utf-8")
+        seen: dict[str, object] = {}
+
+        def fake_run(args, **kwargs):
+            coding = Path(str((kwargs.get("env") or {}).get("OMP_CODING_AGENT_DIR") or ""))
+            seen["coding"] = str(coding)
+            seen["copied"] = (coding / "models.yml").is_file() and (coding / "config.yml").is_file()
+            if args[1:] == ["--version"]:
+                return FakeProc(0, "omp 1.0.0")
+            if not seen["copied"]:
+                return FakeProc(1, "", "missing agent config")
+            if args[1:] == ["models", "--json"]:
+                return FakeProc(0, json.dumps({"models": [{"selector": "custom/vendor/model-x"}]}))
+            return FakeProc(1, "", "table failed")
+
+        env = {
+            "HOME": str(self.tmp_path / "home"),
+            "HFLOW_HOME": str(self.tmp_path / "hflow-home"),
+            "OMP_CODING_AGENT_DIR": str(agent),
+        }
+        entry = ms.discover_cli("omp", run_cmd=fake_run, which=lambda name: "omp", env=env)
+        self.assertNotEqual(seen.get("coding"), str(agent))
+        self.assertTrue(seen.get("copied"))
+        self.assertTrue(entry.ok)
+        self.assertEqual([model.model_id for model in entry.models], ["custom/vendor/model-x"])
+        self.assertEqual((agent / "models.yml").read_text(encoding="utf-8"), "providers:\n  - custom\n")
+
+    def test_grok_probe_rejects_config_write_even_with_log_noise(self) -> None:
+        host_grok = self.tmp_path / "host-grok"
+        (host_grok / "logs").mkdir(parents=True)
+        (host_grok / "logs" / "unified.jsonl").write_text("old\n", encoding="utf-8")
+        (host_grok / "config.json").write_text("{}\n", encoding="utf-8")
+
+        def fake_run(args, **kwargs):
+            if args[1:] == ["--version"]:
+                return FakeProc(0, "grok 1.0.0")
+            (host_grok / "logs" / "unified.jsonl").write_text("old\nnew\n", encoding="utf-8")
+            (host_grok / "config.json").write_text('{"changed": true}\n', encoding="utf-8")
+            return FakeProc(0, "Default model: grok-5\n- grok-5\n")
+
+        env = {
+            "HOME": str(self.tmp_path / "home"),
+            "HFLOW_HOME": str(self.tmp_path / "hflow-home"),
+            "GROK_HOME": str(host_grok),
+        }
+        entry = ms.discover_cli("grok", run_cmd=fake_run, which=lambda name: "grok", env=env)
+        self.assertFalse(entry.ok)
+        self.assertIn("host CLI home", entry.error)
+
+    def test_cursor_empty_help_does_not_verify_legacy_dialect(self) -> None:
+        path = self.tmp_path / "cursor-empty-help" / "model-catalog.json"
+        path.parent.mkdir(parents=True)
+        caps_path = path.parent / "adapt" / "caps.json"
+        caps_path.parent.mkdir(parents=True)
+        caps_path.write_text(json.dumps({
+            "cursor-agent": {"status": "verified", "verified": True, "dialect": "unified"},
+        }), encoding="utf-8")
+
+        def fake_run(args, **kwargs):
+            flag = args[1]
+            if flag == "--version":
+                return FakeProc(0, "cursor-agent 1.0.0")
+            if flag == "--help":
+                return FakeProc(0, "", "")
+            if flag == "--list-models":
+                return FakeProc(0, SYNTHETIC_CURSOR_LEGACY)
+            return FakeProc(1, "", "unexpected")
+
+        env = {"HOME": str(self.tmp_path / "home"), "HFLOW_HOME": str(path.parent)}
+        refreshed = ms.refresh_catalog(
+            clis=["cursor-agent"], path=path, run_cmd=fake_run, which=lambda name: name, env=env,
+        )
+        self.assertTrue(refreshed.cli_entry("cursor-agent").ok)
+        caps = json.loads(caps_path.read_text(encoding="utf-8"))
+        self.assertEqual(caps["cursor-agent"]["dialect"], "unified")
         stack = ms.ModelStack(catalog_file=path, config={}, env=env, auto_refresh_stale=False)
         unified, _readonly = stack.cursor_capabilities()
         self.assertTrue(unified)

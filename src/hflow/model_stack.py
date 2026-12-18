@@ -2619,6 +2619,46 @@ def _parse_omp_config_default_model(text: str) -> str:
     return top_level.get("defaultModel") or top_level.get("default_model") or ""
 
 
+_OMP_AGENT_FILES = (
+    "models.yml", "models.yaml", "models.json",
+    "config.yml", "config.yaml", "config.json",
+    "agent.db",
+)
+
+
+def _seed_omp_probe_agent(host_env: Mapping[str, str], probe_env: Mapping[str, str]) -> None:
+    """Copy the host OMP agent config into the shadow dir the probe actually reads."""
+    destinations: list[Path] = []
+    for key in ("OMP_CODING_AGENT_DIR",):
+        raw = str(probe_env.get(key) or "").strip()
+        if raw:
+            destinations.append(Path(raw).expanduser())
+    raw_home = str(probe_env.get("OMP_HOME") or "").strip()
+    if raw_home:
+        destinations.append(Path(raw_home).expanduser() / "agent")
+    src = _resolve_omp_agent_dir(env=host_env)
+    if src is None or not src.is_dir():
+        return
+    try:
+        src_resolved = src.resolve()
+    except OSError:
+        src_resolved = src
+    for dst in destinations:
+        try:
+            if dst.resolve() == src_resolved:
+                continue
+        except OSError:
+            pass
+        dst.mkdir(parents=True, exist_ok=True)
+        for name in _OMP_AGENT_FILES:
+            file = src / name
+            try:
+                if file.is_file() and file.stat().st_size <= 50 * 1024 * 1024:
+                    shutil.copy2(file, dst / name)
+            except OSError:
+                continue
+
+
 def _read_omp_default_model(
     config_path: Path | str | None = None,
     *,
@@ -2741,7 +2781,7 @@ def _keep_cached_models_on_probe_failure(
         default_model=new_entry.default_model or old_entry.default_model,
         models=list(old_entry.models),
         snapshot_unconfirmed=True,
-        warning="; ".join(part for part in (new_entry.warning, old_entry.warning, note) if part),
+        warning="; ".join(part for part in (new_entry.warning, note) if part),
         discovered_at=old_entry.discovered_at or new_entry.discovered_at,
         source_mtimes=dict(old_entry.source_mtimes),
         unified=old_entry.unified,
@@ -2870,7 +2910,7 @@ def _classify_probe_diff(before: Mapping[str, Any], after: Mapping[str, Any]) ->
 
 
 def _probe_mutated_host(before: Mapping[str, Any] | None, after: Mapping[str, Any] | None) -> bool:
-    """True when a quiet host home gained a durable write. Concurrent runtime noise is not a probe write."""
+    """True when a verified snapshot shows a durable host write. Log noise does not hide it."""
     if before is None or after is None:
         return False
     from . import shadow_sandbox
@@ -2878,9 +2918,8 @@ def _probe_mutated_host(before: Mapping[str, Any] | None, after: Mapping[str, An
     comparison = shadow_sandbox.compare_host_cli_home_meta(before, after)
     if not comparison.get("verified") or comparison.get("host_untouched"):
         return False
-    volatile, durable = _classify_probe_diff(before, after)
-    # A live CLI keeps rewriting logs. Those windows cannot be blamed on the shadowed probe.
-    return bool(durable and not volatile)
+    _volatile, durable = _classify_probe_diff(before, after)
+    return bool(durable)
 
 
 def discover_cli(
@@ -2994,10 +3033,12 @@ def _discover_cli_probed(
             dialect_verified = False
             try:
                 help_rc, help_out, help_err = _exec_cli(runner, [binary_path, "--help"], timeout=5.0, env=probe_env)
-                if help_rc == 0:
+                combined_help = f"{help_out}\n{help_err}".strip()
+                # Empty help matches the legacy detector because it requires no flags.
+                if help_rc == 0 and combined_help:
                     dialect = detect_dialect(
                         "cursor-agent",
-                        f"{help_out}\n{help_err}",
+                        combined_help,
                         hflow_home=manifest_home,
                     )
                     if dialect in {"unified", "legacy"}:
@@ -3068,13 +3109,15 @@ def _discover_cli_probed(
 
         if norm_cli == "omp":
             # Critical: NEVER invoke `omp --list-models` (RC=2) or `omp list-models` (hangs).
+            _seed_omp_probe_agent(host_env, probe_env)
+            cfg_default = _read_omp_default_model(omp_config_path, env=host_env)
             errors = []
             for model_args in (["models", "--json"], ["models"]):
                 rc, out, err = _exec_cli(runner, [binary_path, *model_args], timeout=timeout, env=probe_env)
                 models, default_model = parse_omp_models(out) if rc == 0 else ([], "")
                 if models:
                     if not default_model:
-                        cfg_default = _read_omp_default_model(omp_config_path, env=host_env)
+                        default_model = cfg_default
                         models, default_model = _dedupe_models(models, cfg_default)
                     return finish(CliCatalogEntry(
                         binary=norm_cli,
@@ -3092,6 +3135,7 @@ def _discover_cli_probed(
                 version=version,
                 discovered_at=now_iso,
                 ok=False,
+                default_model=cfg_default,
                 error="; ".join(errors),
             ))
 
@@ -3337,12 +3381,11 @@ def refresh_catalog(
     cfg = dict(config) if isinstance(config, Mapping) else load_user_config()
     ms_cfg = cfg.get("model_stack") if isinstance(cfg.get("model_stack"), Mapping) else {}
     existing = load_catalog(path=path)
-    if ttl_secs is not None:
-        effective_ttl = int(ttl_secs)
-    elif existing is not None and int(existing.ttl_secs or 0) > 0:
-        effective_ttl = int(existing.ttl_secs)
-    else:
-        effective_ttl = int(ms_cfg.get("catalog_ttl_secs", DEFAULT_CATALOG_TTL_SECS))
+    effective_ttl = (
+        int(ttl_secs)
+        if ttl_secs is not None
+        else int(ms_cfg.get("catalog_ttl_secs", DEFAULT_CATALOG_TTL_SECS))
+    )
     fresh = discover_all_clis(
         clis=clis,
         run_cmd=run_cmd,
@@ -4219,14 +4262,14 @@ class ModelStack:
         after = self._catalog_disk_signature()
         if loaded is None:
             self._stale_refresh_failed = False
-        elif after == disk_sig:
+        else:
             try:
                 still_stale = bool(stale_catalog_clis(loaded, env=self._env))
             except Exception:
                 still_stale = False
+            # A failed fallback keeps the old discovery time and still rewrites the file.
+            # That signature change must not schedule another probe in this command.
             self._stale_refresh_failed = still_stale
-        else:
-            self._stale_refresh_failed = False
         self._stale_refresh_sig = after
         self._refreshed_catalog = loaded
         return loaded
