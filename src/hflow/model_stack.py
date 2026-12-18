@@ -3002,7 +3002,7 @@ def _backup_host_roots(roots: Sequence[Path], backup_dir: Path) -> bool:
 
 
 def _restore_host_roots(roots: Sequence[Path], backup_dir: Path) -> None:
-    """Put a completed host backup back, including deleting files the probe created."""
+    """Roll back durable host writes. Concurrent logs and new session files stay in place."""
     if not (backup_dir / ".complete").is_file():
         return
     for index, root in enumerate(roots):
@@ -3015,6 +3015,8 @@ def _restore_host_roots(roots: Sequence[Path], backup_dir: Path) -> None:
                     if name == ".complete":
                         continue
                     rel = src.relative_to(saved)
+                    if _volatile_probe_rel(rel.as_posix()):
+                        continue
                     saved_files.add(rel)
                     dest = root / rel
                     dest.parent.mkdir(parents=True, exist_ok=True)
@@ -3030,26 +3032,23 @@ def _restore_host_roots(roots: Sequence[Path], backup_dir: Path) -> None:
                     continue
                 if rel in saved_files or path.is_symlink() or not path.is_file():
                     continue
+                if _volatile_probe_rel(rel.as_posix()):
+                    continue
                 path.unlink(missing_ok=True)
 
 
-def _catalog_probe_uses_sandbox(runner: Callable[..., Any]) -> bool:
-    """True only when this probe will actually be wrapped by macOS sandbox-exec."""
-    if runner is not subprocess.run:
-        return False
-    from . import shadow_sandbox
-
-    return bool(shadow_sandbox.is_sandbox_exec_available())
+class _CatalogProbeUnprotected(Exception):
+    """Raised when a probe without a backup would run outside sandbox-exec."""
 
 
 def _probe_mutated_host(before: Mapping[str, Any] | None, after: Mapping[str, Any] | None) -> bool:
-    """True when a verified snapshot shows a durable host write. Log noise does not hide it."""
+    """True when the snapshot diff shows a durable host write, even if the walk was truncated."""
     if before is None or after is None:
         return False
     from . import shadow_sandbox
 
     comparison = shadow_sandbox.compare_host_cli_home_meta(before, after)
-    if not comparison.get("verified") or comparison.get("host_untouched"):
+    if comparison.get("host_untouched"):
         return False
     _volatile, durable = _classify_probe_diff(before, after)
     return bool(durable)
@@ -3094,14 +3093,9 @@ def discover_cli(
         before = _snapshot_catalog_probe_host(norm_cli, host_env)
         roots = _host_snapshot_roots(before)
         backed_up = _backup_host_roots(roots, backup_dir)
-        if not backed_up and not _catalog_probe_uses_sandbox(runner):
-            return _finish(CliCatalogEntry(
-                binary=norm_cli,
-                discovered_at=now_iso,
-                ok=False,
-                error=f"{norm_cli} probe skipped; host CLI home is too large to restore",
-            ))
         mutated = False
+        unprotected = False
+        entry: CliCatalogEntry | None = None
         try:
             entry = _discover_cli_probed(
                 norm_cli,
@@ -3116,12 +3110,22 @@ def discover_cli(
                 agy_settings_path=agy_settings_path,
                 omp_config_path=omp_config_path,
                 timeout_secs=timeout_secs,
+                require_isolation=not backed_up,
             )
+        except _CatalogProbeUnprotected:
+            unprotected = True
         finally:
             after = _snapshot_catalog_probe_host(norm_cli, host_env)
             mutated = _probe_mutated_host(before, after)
             if mutated and backed_up:
                 _restore_host_roots(roots, backup_dir)
+        if unprotected:
+            return _finish(CliCatalogEntry(
+                binary=norm_cli,
+                discovered_at=now_iso,
+                ok=False,
+                error=f"{norm_cli} probe skipped; host CLI home is too large to restore",
+            ))
         if mutated:
             return _finish(CliCatalogEntry(
                 binary=norm_cli,
@@ -3129,6 +3133,7 @@ def discover_cli(
                 ok=False,
                 error=f"{norm_cli} probe changed the host CLI home",
             ))
+        assert entry is not None
         return entry
     finally:
         shutil.rmtree(probe_root, ignore_errors=True)
@@ -3148,23 +3153,27 @@ def _discover_cli_probed(
     agy_settings_path: Path | str | None,
     omp_config_path: Path | str | None,
     timeout_secs: float | None,
+    require_isolation: bool = False,
 ) -> CliCatalogEntry:
     """Run one CLI probe inside a shadow home and record whether its dialect was actually detected."""
     timeout = CLI_DEFAULT_TIMEOUTS.get(norm_cli, 10.0) if timeout_secs is None else float(timeout_secs)
 
     def _invoke(args: Sequence[str], **kwargs: Any) -> Any:
         argv = [str(part) for part in args]
+        wrapped = False
         if runner is subprocess.run:
             from . import shadow_sandbox
 
             raw_hf = str(host_env.get("HFLOW_HOME") or "").strip()
-            argv, _wrapped, _profile = shadow_sandbox.wrap_sandbox_exec_cmd(
+            argv, wrapped, _profile = shadow_sandbox.wrap_sandbox_exec_cmd(
                 argv,
                 probe_root,
                 allow_network=True,
                 base_env=host_env,
                 hflow_home=Path(raw_hf).expanduser() if raw_hf else None,
             )
+        if require_isolation and not wrapped:
+            raise _CatalogProbeUnprotected()
         return runner(argv, **kwargs)
 
     probe_env = _catalog_probe_env(norm_cli, host_env, probe_root)
@@ -3208,19 +3217,32 @@ def _discover_cli_probed(
                         combined_help,
                         hflow_home=manifest_home,
                     )
-                    # Legacy's detector matches any text. Require a manifest flag, not "--login".
+                    # Legacy matches any text. Shared flags such as --model do not identify it.
                     help_flags = set(re.findall(
                         r"(?<![\w-])(--[\w][\w-]*|-[a-zA-Z])(?![\w-])",
                         combined_help,
                     ))
+                    manifest = executor_manifest.get_executor_manifest(
+                        "cursor-agent",
+                        hflow_home=manifest_home,
+                    )
+                    unified_flags: set[str] = set()
+                    if manifest is not None:
+                        for detector in manifest.capability_probes.dialect_detectors:
+                            if detector.get("name") == "unified":
+                                unified_flags.update(str(flag) for flag in detector.get("all_flags") or ())
                     required_flags = set(executor_manifest.get_required_interactive_flags(
                         "cursor-agent",
                         hflow_home=manifest_home,
                     ))
+                    legacy_flags = {
+                        flag for flag in required_flags
+                        if flag != "--model" and flag not in unified_flags
+                    }
                     if dialect == "unified":
                         unified = True
                         dialect_verified = True
-                    elif dialect == "legacy" and help_flags & required_flags:
+                    elif dialect == "legacy" and help_flags & legacy_flags:
                         unified = False
                         dialect_verified = True
             except Exception:
