@@ -500,7 +500,7 @@ hflow compute clear-cache --repo .
 - **SSH + tmux Fleet**: `hflow nodes` probes local and `~/.ssh/config` hosts (respecting `ssh_skip_patterns`). Dispatch with `--host auto|local|<alias>`, tune per-host caps via `machine_concurrency`, optionally set a bare-repo SSH Git hub (`git_hub_host` / `git_hub_base`), and distribute the verified single-file binary via `hflow sync-nodes` (or `make release` / `auto_sync_nodes`). `sync_skip_patterns` filters default sync targets, while explicit `--hosts` and configured `auto_sync_hosts` bypass `sync_skip_patterns`. When a POSIX SSH probe fails with exit `!= 255` (or `host_wsl_distros` is set), `fleet.py` auto-detects Windows/WSL2 hosts and `hflow sync-nodes` streams `hflow` over SSH `stdin` directly into WSL2 without `scp`.
 - **Remote CoW cache**: After a Linux SSH worktree checkout succeeds, `hflow` best-effort hydrates gitignored `node_modules`, `dist`, `build`, and `out` entries from `~/.hflow-worktrees/<slug>/.warm-cache` (repository root and one directory down) with `cp -a --reflink=always`. If reflink is unsupported, dependencies fall back to a symlink and build artifacts fall back to a bounded copy or are skipped. Hydration never prints and never fails worktree creation. `HFLOW_WORKSPACE_HYDRATION=off` disables it.
 - **OPC OS & v1 compatibility**: Stream structured NDJSON lifecycle events via `--json-events`. v2 `ExecutionSpec` (`repoPath`, `verifyCommand`, `qaPolicy`, `closeoutPolicy`) and legacy v1 `spawn` batches remain supported.
-- [`scripts/build.py`](scripts/build.py) packs all **33 pure-stdlib modules** into one self-contained executable (`dist/hflow` → `~/.local/bin/hflow`, ~2.6 MB). Installation includes an embedded SHA-256 build manifest (`hflow --build-info`), atomic swap with an `hflow.prev` backup, Skill/Rules sync, and installation of both Herdr mods, validated with `herdr-app check` when available.
+- [`scripts/build.py`](scripts/build.py) packs all **34 pure-stdlib modules** into one self-contained executable (`dist/hflow` → `~/.local/bin/hflow`, ~2.6 MB). Installation includes an embedded SHA-256 build manifest (`hflow --build-info`), atomic swap with an `hflow.prev` backup, Skill/Rules sync, and installation of both Herdr mods, validated with `herdr-app check` when available.
 
 <a id="quick-start"></a>
 
@@ -814,7 +814,7 @@ The worker view reader accepts `worker_view` as an alias for `default_view`. `hf
 <summary><strong>Repository layout &amp; Makefile targets</strong></summary>
 
 ```text
-src/hflow/                # 33 pure-stdlib modules bundled into ~/.local/bin/hflow
+src/hflow/                # 34 pure-stdlib modules bundled into ~/.local/bin/hflow
   __init__.py             package entry & version metadata
   contracts.py            frozen v3 dataclasses, exit codes, GraphSnapshot v1, user config
   executor_manifest.py    six CLI manifests & validated local overrides
@@ -836,6 +836,7 @@ src/hflow/                # 33 pure-stdlib modules bundled into ~/.local/bin/hfl
   ui_verify.py            UI / workflow capture, Stage 0 preflight & media gate
   delivery.py             Release Judge, deterministic guardrails & delivery lifecycle
   prune.py                plan-first cleanup for UI media, scratch, temp dirs, orphan live & finished Herdr terminals (hc rm)
+  worktree_gc.py          coordinator liveness, safe git worktree/branch GC, dead-run reconciliation, v3 stop, and SIGKILL watchdog
   agy_discovery.py        local Herdr agy terminal discovery, conversation UUID detection & reload planning
   agy_switch.py           official agy OAuth switch & concurrent graceful Herdr terminal reload
   graph.py                read-only GraphSnapshot v1 projector & automatic Pipe lineage
