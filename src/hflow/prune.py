@@ -175,30 +175,60 @@ def _default_tmp_dirs() -> list[Path]:
     return _dedupe_dirs([Path(tempfile.gettempdir()), Path("/tmp")])
 
 
-def _broad_temp_root(path: Path) -> bool:
-    """Temp roots are scan boundaries, not active worktrees."""
-    try:
-        resolved = path.expanduser().resolve(strict=False)
-    except OSError:
-        return False
-    broad = {
+def _broad_temp_roots() -> set[Path]:
+    return {
         Path("/tmp").resolve(),
         Path("/var/tmp").resolve(),
         Path("/private/tmp").resolve(),
         Path(tempfile.gettempdir()).resolve(),
     }
-    return resolved in broad
 
 
-def _protected_path(path: Path) -> bool:
+def _broad_temp_root(path: Path, *, broad: set[Path] | None = None) -> bool:
+    """Temp roots are scan boundaries, not active worktrees."""
+    try:
+        resolved = path.expanduser().resolve(strict=False)
+    except OSError:
+        return False
+    return resolved in (_broad_temp_roots() if broad is None else broad)
+
+
+def _protected_path(path: Path, *, broad: set[Path] | None = None) -> bool:
     """Reject filesystem roots and temp roots so one broad path cannot shield every child."""
-    if _broad_temp_root(path):
+    if _broad_temp_root(path, broad=broad):
         return False
     try:
         resolved = path.expanduser().resolve(strict=False)
     except OSError:
         resolved = path.expanduser()
     return resolved.is_absolute() and len(resolved.parts) > 2
+
+
+def _build_protected_index(protected: list[Path]) -> tuple[set[Path], set[Path]]:
+    """Precompute exact protected paths and their ancestor sets for O(depth) overlap checks."""
+    broad = _broad_temp_roots()
+    exact: set[Path] = set()
+    ancestors: set[Path] = set()
+    for item in protected:
+        if not _protected_path(item, broad=broad):
+            continue
+        for key in _overlap_keys(item):
+            exact.add(key)
+            ancestors.add(key)
+            ancestors.update(key.parents)
+    return exact, ancestors
+
+
+def _overlaps_indexed(path: Path, exact: set[Path], ancestors: set[Path]) -> bool:
+    if path.is_symlink() or not exact:
+        return False
+    for current in _overlap_keys(path):
+        if current in ancestors:
+            return True
+        for parent in current.parents:
+            if parent in exact:
+                return True
+    return False
 
 
 def _identity(path: Path) -> Path:
@@ -1598,6 +1628,7 @@ def cleanup_orphaned_tmp(
     age_limit = _nonnegative(max_age_hours)
     scan_dirs = _default_tmp_dirs() if tmp_dirs is None else _dedupe_dirs(list(tmp_dirs))
     protected = [Path(path) for path in (active_paths or ()) if str(path).strip()]
+    protected_exact, protected_ancestors = _build_protected_index(protected)
     removed: list[str] = []
     skipped: list[dict[str, str]] = []
     errors: list[str] = []
@@ -1632,7 +1663,7 @@ def cleanup_orphaned_tmp(
             if not child.is_dir() and not child.is_file():
                 skipped.append({"path": str(child), "reason": "unsupported"})
                 continue
-            if _overlaps(child, protected):
+            if _overlaps_indexed(child, protected_exact, protected_ancestors):
                 reason = "active"
                 if not _is_probe_or_pub(child.name) and child.is_dir() and _contains_git_worktree(child):
                     reason = "active_worktree"
@@ -2493,6 +2524,49 @@ def _run_target_branch(run: dict[str, Any]) -> str:
     return target or "main"
 
 
+def _repo_git_snapshot(repo_path: str) -> tuple[set[str], set[str]] | None:
+    """Capture a repo's live worktree paths and managed branch refs once per prune pass."""
+    repo = Path(repo_path)
+    if not repo.is_dir() or repo.is_symlink():
+        return None
+    try:
+        wt_res = subprocess.run(
+            ["git", "-C", repo_path, "worktree", "list", "--porcelain"],
+            stdin=subprocess.DEVNULL, capture_output=True, text=True, errors="replace", timeout=10,
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+    if wt_res.returncode != 0:
+        return None
+    registered: set[str] = set()
+    branches: set[str] = set()
+    main_roots = {repo_path, _gc_path(repo_path)}
+    for line in (wt_res.stdout or "").splitlines():
+        if line.startswith("worktree "):
+            raw = line[len("worktree "):].strip()
+            norm = _gc_path(raw) if raw else ""
+            if raw and raw not in main_roots and norm not in main_roots:
+                registered.add(raw)
+                registered.add(norm)
+        elif line.startswith("branch refs/heads/"):
+            name = line[len("branch refs/heads/"):].strip()
+            if name.startswith(("hf-", "opc/")):
+                branches.add(name)
+    try:
+        ref_res = subprocess.run(
+            ["git", "-C", repo_path, "for-each-ref", "--format=%(refname:short)", "refs/heads/hf-*", "refs/heads/opc/*"],
+            stdin=subprocess.DEVNULL, capture_output=True, text=True, errors="replace", timeout=10,
+        )
+        if ref_res.returncode == 0:
+            for line in (ref_res.stdout or "").splitlines():
+                name = line.strip()
+                if name:
+                    branches.add(name)
+    except (OSError, subprocess.TimeoutExpired):
+        pass
+    return registered, branches
+
+
 def _plan_inactive_git_gc(
     ledger: Any,
     *,
@@ -2517,6 +2591,9 @@ def _plan_inactive_git_gc(
     plans: list[Any] = []
     repos: list[str] = []
     seen_repo: set[str] = set()
+    active_paths = {_gc_path(path) for path in protected if str(path).strip()}
+    repo_snapshots: dict[str, tuple[set[str], set[str]] | None] = {}
+    candidates: list[tuple[str, str, list[dict[str, Any]], str, str, list[tuple[str, str]] | None]] = []
     for run in runs:
         run_id = str(run.get("run_id") or "").strip()
         status = str(run.get("status") or "").strip().lower()
@@ -2525,6 +2602,15 @@ def _plan_inactive_git_gc(
         repo = str(run.get("repo_path") or "").strip()
         if not repo:
             continue
+        gc_repo = _gc_path(repo)
+        if gc_repo not in repo_snapshots:
+            repo_snapshots[gc_repo] = _repo_git_snapshot(gc_repo)
+        snapshot = repo_snapshots[gc_repo]
+        if snapshot is None:
+            continue
+        if gc_repo not in seen_repo:
+            seen_repo.add(gc_repo)
+            repos.append(gc_repo)
         summary = _summary_dict(run.get("summary"))
         extra: list[tuple[str, str]] = []
         work_dir = summary.get("work_dir")
@@ -2537,23 +2623,52 @@ def _plan_inactive_git_gc(
             if str(copied.get("work_dir") or "").strip():
                 copied["work_dir"] = _gc_path(str(copied["work_dir"]))
             attempts.append(copied)
-        gc_repo = _gc_path(repo)
+        registered_paths, managed_branches = snapshot
+        has_candidate = any(
+            (
+                br.startswith(("hf-", "opc/"))
+                and (
+                    br in managed_branches
+                    or (wd and wd != gc_repo and (wd in registered_paths or os.path.lexists(wd)))
+                )
+            )
+            for wd, br in (
+                *extra,
+                *((str(a.get("work_dir") or ""), str(a.get("branch") or "")) for a in attempts),
+            )
+        )
+        if not has_candidate:
+            continue
+        candidates.append((
+            run_id, gc_repo, attempts, _run_target_branch(run), str(run.get("base_sha") or ""), extra or None,
+        ))
+
+    def _plan_one(
+        entry: tuple[str, str, list[dict[str, Any]], str, str, list[tuple[str, str]] | None],
+    ) -> tuple[str, list[Any]]:
+        run_id, gc_repo, attempts, target_branch, base_sha, extra = entry
         try:
-            run_plans = worktree_gc.plan_run_git_gc(
+            return run_id, worktree_gc.plan_run_git_gc(
                 gc_repo,
                 attempts,
                 run_id=run_id,
-                target_branch=_run_target_branch(run),
-                base_sha=str(run.get("base_sha") or ""),
+                target_branch=target_branch,
+                base_sha=base_sha,
                 discard_unmerged=False,
-                active_paths={_gc_path(path) for path in protected if str(path).strip()},
-                extra_worktrees=extra or None,
+                active_paths=active_paths,
+                extra_worktrees=extra,
             )
         except OSError:
-            continue
-        if gc_repo not in seen_repo:
-            seen_repo.add(gc_repo)
-            repos.append(gc_repo)
+            return run_id, []
+
+    if len(candidates) <= 1:
+        planned_batches = [_plan_one(entry) for entry in candidates]
+    else:
+        from concurrent.futures import ThreadPoolExecutor
+
+        with ThreadPoolExecutor(max_workers=min(8, len(candidates))) as pool:
+            planned_batches = list(pool.map(_plan_one, candidates))
+    for run_id, run_plans in planned_batches:
         for plan in run_plans:
             if plan.action not in ("remove", "prune_stale"):
                 continue

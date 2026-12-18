@@ -2487,7 +2487,7 @@ class PruneRealGitTests(_IsolatedPruneCase):
         self.ledger.update_attempt("att-run-dead-noterm", terminal_id="t-noterm")
         _write(
             self.runs / "run-dead-noterm" / "coordinator.pid",
-            json.dumps({"pid": 999999, "run_id": "run-dead-noterm"}).encode("utf-8"),
+            json.dumps({"pid": _unused_pid(), "run_id": "run-dead-noterm"}).encode("utf-8"),
         )
         closed: list[str] = []
         policy_no_term = self.policy()
@@ -2508,7 +2508,7 @@ class PruneRealGitTests(_IsolatedPruneCase):
         self.ledger.update_attempt("att-run-dead-failclose", terminal_id="t-stuck")
         _write(
             self.runs / "run-dead-failclose" / "coordinator.pid",
-            json.dumps({"pid": 999999, "run_id": "run-dead-failclose"}).encode("utf-8"),
+            json.dumps({"pid": _unused_pid(), "run_id": "run-dead-failclose"}).encode("utf-8"),
         )
         policy_with_term = self.policy()
         policy_with_term.include_terminals = True

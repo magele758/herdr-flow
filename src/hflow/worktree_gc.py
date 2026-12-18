@@ -671,8 +671,10 @@ def process_start_time(pid: int) -> str:
     if pid <= 0:
         return ""
     try:
+        env = {**os.environ, "LC_ALL": "C", "TZ": "UTC"}
         proc = subprocess.run(
             ["ps", "-p", str(pid), "-o", "lstart="],
+            env=env,
             stdin=subprocess.DEVNULL, capture_output=True, text=True, errors="replace", timeout=2.0,
         )
         if proc.returncode == 0:
