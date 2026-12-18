@@ -333,7 +333,7 @@ hflow ui --run "$RUN_ID"                       # 127.0.0.1 交互式 SVG + SSE
 | `audit` 审计池 | `cursor-mid` · `codex` · `claude` · `agy` · `cursor-high` · `cursor-sonnet` | 跨模型族独立只读判决 |
 
 - **实时发现 + 贝叶斯经验可靠度**：并发探测本机已安装 CLI 的模型目录（`$HFLOW_HOME/model-catalog.json`，TTL 6 小时），基于 7 天滚动窗口做指数衰减评分（半衰期 3.5 天、先验 `0.75`），自动下调退化模型顺位，同时维持跨族异构覆盖并标注配额桶。
-- **`show` / `diff` 过期目录自动刷新**：`hflow models show` 与 `hflow models diff` 会读取该目录，并只刷新 TTL 已过期或已记录 `source_mtimes` 与本机 CLI 配置/缓存文件不一致的 CLI。目录文件不存在时不探测。刷新失败时保留该 CLI 已缓存的模型，并写入带有逐 CLI 失败状态的合并快照，不会用空的失败条目替换仍可用的模型列表。同一次命令不会再次探测，即使合并快照改写了目录文件；下一次 `hflow models show` 或 `diff` 会重试。刷新采用 `model_stack.catalog_ttl_secs`（默认 6 小时），不沿用快照里旧的 TTL。`HFLOW_WORKER=1` 不探测。`hflow models show --refresh`、`hflow models list --refresh` 与 `hflow models refresh` 仍会完整探测。解析结果会去掉匹配 `model_stack.global_exclude_patterns` 的模型。目录已经落盘时，OMP 原生默认模型只读叠加 `modelRoles.default`（来自 `OMP_CODING_AGENT_DIR`、`$OMP_HOME/agent` 或 `~/.omp/agent` 的 `config.yml` / `config.yaml` / `config.json`），绝不写入 `~/.omp`。`cursor-agent` 只有在 `--help` 以 0 退出且输出能识别方言时，才把 `{status: verified, verified: true, dialect: unified|legacy}` 写入 `$HFLOW_HOME/adapt/caps.json`。帮助探测超时或输出为空时，模型列表成功也不会验证方言，更不会覆盖已有的已验证记录。`HFLOW_WORKER=1` 不写这份缓存。`show`、`diff` 与这次刷新都不会改写 pin。
+- **`show` / `diff` 过期目录自动刷新**：`hflow models show` 与 `hflow models diff` 会读取该目录，并只刷新 TTL 已过期或已记录 `source_mtimes` 与本机 CLI 配置/缓存文件不一致的 CLI。目录文件不存在时不探测。刷新失败时保留该 CLI 已缓存的模型，并写入带有逐 CLI 失败状态的合并快照，不会用空的失败条目替换仍可用的模型列表。失败探测保留先前的发现时间（包括没有 `discovered_at` 的条目），因此条目仍视为过期。同一次命令不会再次探测，即使合并快照改写了目录文件；下一次 `hflow models show` 或 `diff` 会重试。`ResourceManager` 在普通调度和执行路径上使用同一套过期目录探测，除非 `HFLOW_WORKER=1`。刷新采用 `model_stack.catalog_ttl_secs`（默认 6 小时），不沿用快照里旧的 TTL。`HFLOW_WORKER=1` 不探测。`hflow models show --refresh`、`hflow models list --refresh` 与 `hflow models refresh` 仍会完整探测。解析结果会去掉匹配 `model_stack.global_exclude_patterns` 的模型。目录已经落盘时，OMP 原生默认模型只读叠加 `modelRoles.default`（来自 `OMP_CODING_AGENT_DIR`、`$OMP_HOME/agent` 或 `~/.omp/agent` 的 `config.yml` / `config.yaml` / `config.json`），绝不写入 `~/.omp`。`cursor-agent` 只有在 `--help` 以 0 退出且输出能识别方言时，才把 `{status: verified, verified: true, dialect: unified|legacy}` 写入 `$HFLOW_HOME/adapt/caps.json`。帮助探测超时、输出为空，或输出里没有 CLI 旗标时，模型列表成功也不会验证方言，更不会覆盖已有的已验证记录。`HFLOW_WORKER=1` 不写这份缓存。`show`、`diff` 与这次刷新都不会改写 pin。
 - **槽位固定与零改源码扩展**：支持固定槽位（`model_stack.pins`），也支持自由新增执行器、模型、槽位与档位池；显式 `model_stack.tiers` 成员归属（按 `high` > `mid` > `low` 优先，忽略 `audit`）决定各槽位的生效档位，并优先于 `model_stack.slots.<slot>.tier`。
 - **本机可视化配置中心（`hflow config`、`hflow config ui` 或 `hflow ui` 的 `/config`）**提供 **4 个标签页**。「执行器与可用模型」包含执行性能档位（Balanced / Turbo）、Worker 默认视图 `hidden|split|tabs`、自主交付配置与计算池（Compute Pool）设置卡片，同时展示执行器清单来源与弃用/拒收旗标。其余三页为「逻辑槽位与档位池」、「仓库 Rules 插件（只读）」和「视觉验证」。「逻辑槽位与档位池」展示生效档位并保存已编辑的档位池。保存时按生效 `high` / `mid` / `low` 档位同步已有 `model_stack.slots` 条目的 `tier`；若槽位从全部显式池移除，则自动恢复其默认档位；未涉及槽位沿用自身配置档位。各页顶部均附只读「模型漂移」与「适配事件」横幅。界面与[完整 13 个 CLI 子命令](#参考手册)共用本机 `$HFLOW_HOME/config.json`，更新以原子方式写入。
 - **无感切换 AGY 账号与本机 Herdr 批量重载（`hflow agy-switch`）**：仅调用官方 OAuth 切号流程（`agy logout` / `agy login --no-browser` / `agy usage`，绝不触碰 Keychain），登录成功后对符合条件的本机 Shell 托管 Herdr `agy` 终端执行优雅批量退出与原地重载（检测到进程会话 UUID 时以 `agy -r <uuid>` 精准恢复以防同目录多标签页串会话，否则回退 `agy -c`）。默认安全跳过 `working`、`blocked`、`hf-*`、当前终端自身与远端会话；支持 `--dry-run`、`--reload-only`、`--include-working`、`--continue-only`、`--no-reload`、`-f`、`--json`，也可在 `~/.zshrc` 添加可选薄封装 `agy-switch() { hflow agy-switch "$@"; }`。
@@ -341,7 +341,7 @@ hflow ui --run "$RUN_ID"                       # 127.0.0.1 交互式 SVG + SSE
 ```bash
 hflow models show --verbose                 # 查看槽位实时解析；TTL 过期或源文件 mtime 变化时自动刷新
 hflow models refresh                        # 并发刷新全部已安装 CLI 的模型目录
-hflow models diff                           # 只读检测漂移（同样先自动刷新过期目录，不改 pin）
+hflow models diff                           # 自动刷新过期目录后检测漂移；可能写入模型目录和 Cursor 能力缓存，不改 pin
 hflow models doctor                         # 诊断跨模型族覆盖与退化槽位
 hflow config                                # 打开 127.0.0.1 可视化配置中心
 
@@ -378,7 +378,7 @@ hflow executors list                        # 列出 6 款内置与本地覆盖�
 hflow executors show codex                  # 查看单个执行器的完整声明式清单
 hflow executors probe agy --sandbox shadow  # 在影子沙箱中执行只读能力探针
 hflow executors events --limit 20           # 查看运行期捕获的执行器适配漂移事件
-hflow models diff                           # 只读比对模型目录与槽位漂移
+hflow models diff                           # 比对模型目录与槽位漂移；可能写入模型目录和 Cursor 能力缓存，不改 pin
 ```
 
 ### 私有仓库 Rules 引擎

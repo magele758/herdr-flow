@@ -2782,7 +2782,7 @@ def _keep_cached_models_on_probe_failure(
         models=list(old_entry.models),
         snapshot_unconfirmed=True,
         warning="; ".join(part for part in (new_entry.warning, note) if part),
-        discovered_at=old_entry.discovered_at or new_entry.discovered_at,
+        discovered_at=str(old_entry.discovered_at or "").strip(),
         source_mtimes=dict(old_entry.source_mtimes),
         unified=old_entry.unified,
         version=new_entry.version or old_entry.version,
@@ -2909,6 +2909,106 @@ def _classify_probe_diff(before: Mapping[str, Any], after: Mapping[str, Any]) ->
     return volatile, durable
 
 
+def _rewind_failed_probe_clock(
+    entry: CliCatalogEntry,
+    old_entry: CliCatalogEntry | None,
+    previous_updated_at: str,
+) -> CliCatalogEntry:
+    """Keep a failed probe on the previous expiry clock so the next show or diff retries."""
+    if old_entry is None:
+        return entry
+    stamp = str(old_entry.discovered_at or "").strip() or str(previous_updated_at or "").strip()
+    return replace(entry, discovered_at=stamp, source_mtimes=dict(old_entry.source_mtimes))
+
+
+_HOST_BACKUP_MAX_FILES = 400
+_HOST_BACKUP_MAX_BYTES = 8 * 1024 * 1024
+
+
+def _host_snapshot_roots(snapshot: Mapping[str, Any] | None) -> list[Path]:
+    """Return host CLI directories recorded in a probe snapshot."""
+    if not isinstance(snapshot, Mapping):
+        return []
+    roots: list[Path] = []
+
+    def _add(raw: object) -> None:
+        text = str(raw or "").strip()
+        if not text:
+            return
+        path = Path(text)
+        if path not in roots:
+            roots.append(path)
+
+    _add(snapshot.get("cli_home"))
+    extra = snapshot.get("extra")
+    if isinstance(extra, Mapping):
+        for value in extra.values():
+            if isinstance(value, Mapping):
+                _add(value.get("cli_home"))
+    return roots
+
+
+def _backup_host_roots(roots: Sequence[Path], backup_dir: Path) -> bool:
+    """Copy a small host tree so a probe can roll back writes. Oversized trees are not marked complete."""
+    count = 0
+    total = 0
+    for index, root in enumerate(roots):
+        if not root.exists() or not root.is_dir():
+            continue
+        for current, _dirnames, filenames in os.walk(root, followlinks=False):
+            for name in filenames:
+                src = Path(current) / name
+                try:
+                    if src.is_symlink() or not src.is_file():
+                        continue
+                    size = src.stat().st_size
+                except OSError:
+                    continue
+                count += 1
+                total += size
+                if count > _HOST_BACKUP_MAX_FILES or total > _HOST_BACKUP_MAX_BYTES:
+                    return False
+                rel = src.relative_to(root)
+                dest = backup_dir / str(index) / rel
+                dest.parent.mkdir(parents=True, exist_ok=True)
+                shutil.copy2(src, dest)
+    backup_dir.mkdir(parents=True, exist_ok=True)
+    (backup_dir / ".complete").write_text("ok", encoding="utf-8")
+    return True
+
+
+def _restore_host_roots(roots: Sequence[Path], backup_dir: Path) -> None:
+    """Put a completed host backup back, including deleting files the probe created."""
+    if not (backup_dir / ".complete").is_file():
+        return
+    for index, root in enumerate(roots):
+        saved = backup_dir / str(index)
+        saved_files: set[Path] = set()
+        if saved.is_dir():
+            for current, _dirnames, filenames in os.walk(saved, followlinks=False):
+                for name in filenames:
+                    src = Path(current) / name
+                    if name == ".complete":
+                        continue
+                    rel = src.relative_to(saved)
+                    saved_files.add(rel)
+                    dest = root / rel
+                    dest.parent.mkdir(parents=True, exist_ok=True)
+                    shutil.copy2(src, dest)
+        if not root.is_dir():
+            continue
+        for current, _dirnames, filenames in os.walk(root, followlinks=False):
+            for name in filenames:
+                path = Path(current) / name
+                try:
+                    rel = path.relative_to(root)
+                except ValueError:
+                    continue
+                if rel in saved_files or path.is_symlink() or not path.is_file():
+                    continue
+                path.unlink(missing_ok=True)
+
+
 def _probe_mutated_host(before: Mapping[str, Any] | None, after: Mapping[str, Any] | None) -> bool:
     """True when a verified snapshot shows a durable host write. Log noise does not hide it."""
     if before is None or after is None:
@@ -2954,8 +3054,13 @@ def discover_cli(
         ))
 
     probe_root = Path(tempfile.mkdtemp(prefix="hflow-catalog-probe-"))
+    backup_dir = probe_root / "host-backup"
+    roots: list[Path] = []
+    backed_up = False
     try:
         before = _snapshot_catalog_probe_host(norm_cli, host_env)
+        roots = _host_snapshot_roots(before)
+        backed_up = _backup_host_roots(roots, backup_dir)
         entry = _discover_cli_probed(
             norm_cli,
             runner=runner,
@@ -2980,6 +3085,8 @@ def discover_cli(
             ))
         return entry
     finally:
+        if backed_up:
+            _restore_host_roots(roots, backup_dir)
         shutil.rmtree(probe_root, ignore_errors=True)
 
 
@@ -3000,10 +3107,26 @@ def _discover_cli_probed(
 ) -> CliCatalogEntry:
     """Run one CLI probe inside a shadow home and record whether its dialect was actually detected."""
     timeout = CLI_DEFAULT_TIMEOUTS.get(norm_cli, 10.0) if timeout_secs is None else float(timeout_secs)
+
+    def _invoke(args: Sequence[str], **kwargs: Any) -> Any:
+        argv = [str(part) for part in args]
+        if runner is subprocess.run:
+            from . import shadow_sandbox
+
+            raw_hf = str(host_env.get("HFLOW_HOME") or "").strip()
+            argv, _wrapped, _profile = shadow_sandbox.wrap_sandbox_exec_cmd(
+                argv,
+                probe_root,
+                allow_network=True,
+                base_env=host_env,
+                hflow_home=Path(raw_hf).expanduser() if raw_hf else None,
+            )
+        return runner(argv, **kwargs)
+
     probe_env = _catalog_probe_env(norm_cli, host_env, probe_root)
     raw_hflow_home = str(host_env.get("HFLOW_HOME") or "").strip()
     manifest_home = Path(raw_hflow_home).expanduser() if raw_hflow_home else None
-    version = _probe_version(runner, binary_path, env=probe_env)
+    version = _probe_version(_invoke, binary_path, env=probe_env)
 
     if norm_cli == "codex":
         models, default_model = discover_codex_config(config_path=codex_config_path, env=host_env)
@@ -3032,7 +3155,7 @@ def _discover_cli_probed(
             unified = False
             dialect_verified = False
             try:
-                help_rc, help_out, help_err = _exec_cli(runner, [binary_path, "--help"], timeout=5.0, env=probe_env)
+                help_rc, help_out, help_err = _exec_cli(_invoke, [binary_path, "--help"], timeout=5.0, env=probe_env)
                 combined_help = f"{help_out}\n{help_err}".strip()
                 # Empty help matches the legacy detector because it requires no flags.
                 if help_rc == 0 and combined_help:
@@ -3041,13 +3164,18 @@ def _discover_cli_probed(
                         combined_help,
                         hflow_home=manifest_home,
                     )
-                    if dialect in {"unified", "legacy"}:
-                        unified = dialect == "unified"
+                    # Legacy's detector requires no flags, so an auth prompt must not count.
+                    has_cli_flag = bool(re.search(r"(?:^|\s)(?:--?[A-Za-z][A-Za-z0-9_-]*)", combined_help))
+                    if dialect == "unified":
+                        unified = True
+                        dialect_verified = True
+                    elif dialect == "legacy" and has_cli_flag:
+                        unified = False
                         dialect_verified = True
             except Exception:
                 unified = False
                 dialect_verified = False
-            rc, out, err = _exec_cli(runner, [binary_path, "--list-models"], timeout=timeout, env=probe_env)
+            rc, out, err = _exec_cli(_invoke, [binary_path, "--list-models"], timeout=timeout, env=probe_env)
             if rc != 0:
                 return finish(CliCatalogEntry(
                     binary=norm_cli,
@@ -3080,7 +3208,7 @@ def _discover_cli_probed(
             return entry
 
         if norm_cli == "grok":
-            rc, out, err = _exec_cli(runner, [binary_path, "--list-models"], timeout=timeout, env=probe_env)
+            rc, out, err = _exec_cli(_invoke, [binary_path, "--list-models"], timeout=timeout, env=probe_env)
             if rc != 0:
                 return finish(CliCatalogEntry(
                     binary=norm_cli,
@@ -3113,7 +3241,7 @@ def _discover_cli_probed(
             cfg_default = _read_omp_default_model(omp_config_path, env=host_env)
             errors = []
             for model_args in (["models", "--json"], ["models"]):
-                rc, out, err = _exec_cli(runner, [binary_path, *model_args], timeout=timeout, env=probe_env)
+                rc, out, err = _exec_cli(_invoke, [binary_path, *model_args], timeout=timeout, env=probe_env)
                 models, default_model = parse_omp_models(out) if rc == 0 else ([], "")
                 if models:
                     if not default_model:
@@ -3141,7 +3269,7 @@ def _discover_cli_probed(
 
         if norm_cli == "agy":
             agy_timeout = max(12.0, timeout) if timeout_secs is None else timeout
-            rc, out, err = _exec_cli(runner, [binary_path, "models"], timeout=agy_timeout, env=probe_env)
+            rc, out, err = _exec_cli(_invoke, [binary_path, "models"], timeout=agy_timeout, env=probe_env)
             if rc != 0:
                 return finish(CliCatalogEntry(
                     binary=norm_cli,
@@ -3408,18 +3536,19 @@ def refresh_catalog(
         for cli_name, new_entry in list(fresh_clis.items()):
             old_entry = existing.cli_entry(cli_name)
             if cli_name == "omp":
-                fresh_clis[cli_name] = _merge_omp_provider_domains(old_entry, new_entry)
-                continue
-            if old_entry is not None and not new_entry.ok and _catalog_entry_usable(old_entry):
-                fresh_clis[cli_name] = _keep_cached_models_on_probe_failure(old_entry, new_entry)
-                continue
-            if (
+                new_entry = _merge_omp_provider_domains(old_entry, new_entry)
+            elif old_entry is not None and not new_entry.ok and _catalog_entry_usable(old_entry):
+                new_entry = _keep_cached_models_on_probe_failure(old_entry, new_entry)
+            elif (
                 cli_name == "cursor-agent"
                 and new_entry.ok
                 and not cursor_dialect_verified
                 and old_entry is not None
             ):
-                fresh_clis[cli_name] = replace(new_entry, unified=old_entry.unified)
+                new_entry = replace(new_entry, unified=old_entry.unified)
+            if old_entry is not None and not new_entry.ok:
+                new_entry = _rewind_failed_probe_clock(new_entry, old_entry, existing.updated_at)
+            fresh_clis[cli_name] = new_entry
     elif "omp" in fresh_clis and fresh_clis["omp"].ok:
         fresh_clis["omp"] = _merge_omp_provider_domains(None, fresh_clis["omp"])
     changed = existing is None or any(
