@@ -582,6 +582,19 @@ class _Handler(BaseHTTPRequestHandler):
         if len(self.headers.get_all("Content-Type") or []) != 1 or self.headers.get_content_type() != "application/json":
             self._send({"ok": False, "error": "Expected application/json"}, 415)
             return
+        body: object = None
+
+        def _public_config_error(exc: BaseException) -> str:
+            raw_url = None
+            extra_values: list[str] = []
+            payload = body.get("payload") if isinstance(body, dict) else None
+            if isinstance(payload, dict):
+                candidate = payload.get("url")
+                if isinstance(candidate, str):
+                    raw_url = candidate
+                extra_values = [value for value in payload.values() if isinstance(value, str)]
+            return config_ui._redact_config_error(str(exc), raw_url, extra_values=extra_values)
+
         try:
             lengths = self.headers.get_all("Content-Length") or []
             if (len(lengths) != 1 or not lengths[0].isascii() or not lengths[0].isdecimal()
@@ -592,10 +605,10 @@ class _Handler(BaseHTTPRequestHandler):
                 raise ValueError("Expected an action and payload")
             reply = config_ui.apply_config_mutation(body["action"], body["payload"])
         except (ValueError, RecursionError) as exc:
-            self._send({"ok": False, "error": str(exc)}, 400)
+            self._send({"ok": False, "error": _public_config_error(exc)}, 400)
             return
         except OSError as exc:
-            self._send({"ok": False, "error": str(exc)}, 500)
+            self._send({"ok": False, "error": _public_config_error(exc)}, 500)
             return
         self._send(reply)
 

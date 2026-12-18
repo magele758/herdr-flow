@@ -34,6 +34,7 @@ MODULES = (
     "resources",
     "shadow_sandbox",
     "fleet",
+    "sre_bridge",
     "compute_pool",
     "qa_closeout",
     "ui_review",

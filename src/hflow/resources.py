@@ -26,6 +26,7 @@ from .contracts import (
     DEFAULT_MIN_RELIABILITY_SAMPLES,
     DEFAULT_QUOTA_EXHAUSTED_BACKOFF_SECS,
     FleetNode,
+    strip_sre_token_env,
     RunnerHealth,
     RunnerProfile,
     RunnerTelemetryStats,
@@ -972,14 +973,20 @@ def _run_abortable_shell(
     timeout_secs: int,
     stop_event: threading.Event | None,
     on_proc: Callable[[subprocess.Popen], None] | None,
+    token_env_pool: Any = None,
 ) -> bytes:
     """Run a local shell in its own session and kill the group on abort or timeout."""
+    token_env = ResourceManager._sre_token_env(token_env_pool)
     proc = subprocess.Popen(
         ["/bin/sh", "-c", command],
         cwd=work_dir,
         stdin=subprocess.DEVNULL,
         stdout=subprocess.PIPE,
         stderr=subprocess.STDOUT,
+        env=strip_sre_token_env(
+            os.environ,
+            extra_token_envs=(token_env,) if token_env else (),
+        ),
         start_new_session=True,
     )
     try:
@@ -2391,6 +2398,22 @@ class ResourceManager:
             repo_path=work_dir,
         )
 
+    @staticmethod
+    def _sre_token_env(pool: Any = None) -> str | None:
+        reporter = getattr(pool, "_sre_reporter", None)
+        current_config = getattr(reporter, "current_config", None)
+        if not callable(current_config):
+            return None
+        try:
+            config = current_config()
+        except Exception:
+            return None
+        return config.get("token_env") if isinstance(config, Mapping) else None
+
+    def _local_sre_token_env(self, pool: Any = None) -> dict[str, str]:
+        token_env = self._sre_token_env(pool)
+        return strip_sre_token_env(os.environ, extra_token_envs=(token_env,) if token_env else ())
+
     def _execute_local_verification(
         self,
         result: VerifyResult,
@@ -2400,6 +2423,7 @@ class ResourceManager:
         log_dir: Path | None,
         stop_event: threading.Event | None = None,
         on_proc: Callable[[subprocess.Popen], None] | None = None,
+        token_env_pool: Any = None,
     ) -> VerifyResult:
         """Run the historical local `/bin/sh -c` verifier."""
         result.host = "local"
@@ -2409,13 +2433,14 @@ class ResourceManager:
                 proc = subprocess.run(
                     ["/bin/sh", "-c", command], cwd=work_dir, timeout=timeout_secs,
                     stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                    env=self._local_sre_token_env(token_env_pool),
                 )
                 result.exit_code = proc.returncode
                 result.status = "pass" if proc.returncode == 0 else "fail"
                 output = _process_output(proc)
             else:
                 output = _run_abortable_shell(
-                    result, command, work_dir, timeout_secs, stop_event, on_proc,
+                    result, command, work_dir, timeout_secs, stop_event, on_proc, token_env_pool,
                 )
         except subprocess.TimeoutExpired as exc:
             result.status = "timeout"
@@ -2457,8 +2482,14 @@ class ResourceManager:
         allow_fallback_local: bool = True,
         max_shards: int | None = None,
         force_shard: bool = False,
+        stop_event: threading.Event | None = None,
     ) -> VerifyResult | None:
         """Dispatch to the pool. None means the caller should run the local shell."""
+        if stop_event is not None and stop_event.is_set():
+            return VerifyResult(
+                check_id=check_id, command=command, subject_sha=subject_sha,
+                status="error", host=preferred_host or "remote", failure_domain="aborted",
+            )
         kwargs = dict(
             subject_sha=subject_sha,
             preferred_host=preferred_host,
@@ -2467,6 +2498,15 @@ class ResourceManager:
             fallback_local=False,
             check_id=check_id,
         )
+
+        def accepts_stop_event(method) -> bool:
+            try:
+                parameters = inspect.signature(method).parameters.values()
+                return any(p.name == "stop_event" or p.kind is inspect.Parameter.VAR_KEYWORD
+                           for p in parameters)
+            except (TypeError, ValueError):
+                return False
+
         try:
             if shard_on and _remote_free_slots(pool) >= 2:
                 shard_kwargs = dict(kwargs)
@@ -2481,10 +2521,21 @@ class ResourceManager:
                             shard_kwargs["force_shard"] = True
                     except (TypeError, ValueError):
                         pass
-                run = pool.run_sharded_verification(command, work_dir, **shard_kwargs)
+                method = pool.run_sharded_verification
+                if accepts_stop_event(method):
+                    shard_kwargs["stop_event"] = stop_event
+                run = method(command, work_dir, **shard_kwargs)
             else:
-                run = pool.run_command(command, work_dir, **kwargs)
+                method = pool.run_command
+                if accepts_stop_event(method):
+                    kwargs["stop_event"] = stop_event
+                run = method(command, work_dir, **kwargs)
         except (OSError, subprocess.SubprocessError) as exc:
+            if stop_event is not None and stop_event.is_set():
+                return VerifyResult(
+                    check_id=check_id, command=command, subject_sha=subject_sha,
+                    status="error", host=preferred_host or "remote", failure_domain="aborted",
+                )
             if allow_fallback_local:
                 return None
             return VerifyResult(
@@ -2496,10 +2547,24 @@ class ResourceManager:
                 host=preferred_host or "remote",
                 failure_domain="remote_env_error",
             )
+        if stop_event is not None and stop_event.is_set():
+            return VerifyResult(
+                check_id=check_id, command=command, subject_sha=subject_sha,
+                status="error", host=getattr(run, "host", preferred_host or "remote"),
+                failure_domain="aborted",
+            )
         shard_rows = getattr(run, "shard_results", None) or []
         shard_infra = any(
             isinstance(row, dict) and row.get("failure_domain") == "remote_env_error" for row in shard_rows
         )
+        if getattr(run, "failure_domain", "") == "aborted" or any(
+            isinstance(row, dict) and row.get("failure_domain") == "aborted" for row in shard_rows
+        ):
+            return VerifyResult(
+                check_id=check_id, command=command, subject_sha=subject_sha,
+                status="error", host=getattr(run, "host", preferred_host or "remote"),
+                failure_domain="aborted",
+            )
         if getattr(run, "failure_domain", "") == "remote_env_error" or shard_infra:
             if allow_fallback_local:
                 return None
@@ -2567,6 +2632,19 @@ class ResourceManager:
             offload = True
         else:
             offload = pool_on
+        if stop_event is not None and stop_event.is_set():
+            result.host = (resolved_host or "remote") if offload else "local"
+            result.status = "error"
+            result.output_tail = "verification aborted"
+            result.failure_domain = "aborted"
+            if log_dir is not None:
+                try:
+                    result.log_ref = _write_verify_log(log_dir, _output_bytes(result.output_tail))
+                except OSError as exc:
+                    result.output_tail = (result.output_tail + f"\nCould not save verification log: {exc}")[-4000:]
+            if run_id:
+                self.ledger.save_verify_result(run_id, task_id, attempt_id, result)
+            return result
         cache_ok = bool(use_cache and cfg.get("verify_cache_enabled"))
         ledger_get = getattr(self.ledger, "get_verify_cache", None)
         ledger_put = getattr(self.ledger, "put_verify_cache", None)
@@ -2638,6 +2716,7 @@ class ResourceManager:
                 allow_fallback_local=allow_local_fallback,
                 max_shards=max_shards,
                 force_shard=force_shard,
+                stop_event=stop_event,
             )
             if remote is not None:
                 remote.subject_sha = subject_sha
@@ -2649,6 +2728,7 @@ class ResourceManager:
                 result = self._execute_local_verification(
                     result, command, work_dir, timeout_secs, log_dir,
                     stop_event=stop_event, on_proc=on_proc,
+                    token_env_pool=pool,
                 )
                 fallback_tree_after = _clean_git_tree_sha(work_dir) if (cache_capable and fallback_tree_before) else ""
                 store_tree_sha = fallback_tree_before if (fallback_tree_before and fallback_tree_before == fallback_tree_after) else ""
@@ -2656,6 +2736,7 @@ class ResourceManager:
             result = self._execute_local_verification(
                 result, command, work_dir, timeout_secs, log_dir,
                 stop_event=stop_event, on_proc=on_proc,
+                token_env_pool=compute_pool,
             )
         store_env_key = (
             _verify_cache_store_env_key(
