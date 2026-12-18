@@ -950,6 +950,8 @@ class QaPolicy:
     max_quota_failovers: int = DEFAULT_MAX_QUOTA_FAILOVERS
     max_duration_secs: int = 3600
     max_cost_usd: float = 25.0
+    min_consecutive_passes: int = 1
+    safety_command: str = ""
 
     @classmethod
     def from_dict(cls, raw: dict[str, Any] | None, risk_tier: str = "medium") -> "QaPolicy":
@@ -974,6 +976,13 @@ class QaPolicy:
         except (TypeError, ValueError):
             max_failovers = DEFAULT_MAX_QUOTA_FAILOVERS
         max_failovers = max(0, min(MAX_QUOTA_FAILOVERS, max_failovers))
+        raw_passes = data.get("minConsecutivePasses", data.get("min_consecutive_passes", 1))
+        try:
+            min_passes = int(1 if raw_passes is None else raw_passes)
+        except (TypeError, ValueError):
+            min_passes = 1
+        min_passes = max(1, min(20, min_passes))
+        safety_command = str(data.get("safetyCommand", data.get("safety_command", "")) or "")
         return cls(
             risk_tier=tier,
             skip_audit=skip_audit,
@@ -983,6 +992,8 @@ class QaPolicy:
             max_quota_failovers=max_failovers,
             max_duration_secs=int(data.get("maxDurationSecs", data.get("max_duration_secs", 3600))),
             max_cost_usd=float(data.get("maxCostUsd", data.get("max_cost_usd", 25.0))),
+            min_consecutive_passes=min_passes,
+            safety_command=safety_command,
         )
 
     def to_dict(self) -> dict[str, Any]:
@@ -2061,6 +2072,16 @@ class VerifyResult:
     cached: bool = False
     failure_domain: str = ""  # "" | verify_fail | remote_env_error | timeout
     failed_targets: list[str] = field(default_factory=list)
+    evidence_files: list[str] = field(default_factory=list)
+    pass_index: int = 1
+    safety_status: str = "not_run"  # pass | fail | not_run
+
+    def __post_init__(self) -> None:
+        if self.safety_status not in ("pass", "fail", "not_run"):
+            self.safety_status = "not_run"
+        if self.pass_index < 1:
+            self.pass_index = 1
+        self.evidence_files = [str(path) for path in self.evidence_files if str(path).strip()]
 
     @property
     def passed(self) -> bool:
@@ -2448,6 +2469,12 @@ class RunnerTelemetryStats:
     degraded: bool = False
     top_failure_domain: str = ""
     last_recorded_at: float = 0.0
+    input_tokens: int = 0
+    output_tokens: int = 0
+    cache_read_tokens: int = 0
+    cache_write_tokens: int = 0
+    cost_usd_micros: int = 0
+    parsed_usage_samples: int = 0
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
@@ -2469,4 +2496,10 @@ class RunnerTelemetryStats:
             degraded=bool(raw.get("degraded", False)),
             top_failure_domain=str(raw.get("top_failure_domain", "")),
             last_recorded_at=float(raw.get("last_recorded_at", 0.0)),
+            input_tokens=int(raw.get("input_tokens", 0) or 0),
+            output_tokens=int(raw.get("output_tokens", 0) or 0),
+            cache_read_tokens=int(raw.get("cache_read_tokens", 0) or 0),
+            cache_write_tokens=int(raw.get("cache_write_tokens", 0) or 0),
+            cost_usd_micros=int(raw.get("cost_usd_micros", 0) or 0),
+            parsed_usage_samples=int(raw.get("parsed_usage_samples", 0) or 0),
         )

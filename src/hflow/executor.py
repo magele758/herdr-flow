@@ -2322,7 +2322,10 @@ class HerdrFleetWorkerExecutor:
             _git_output(work_dir, "merge", "--abort")
         return {"ok": result.returncode == 0, "stderr": result.stderr.strip()}
 
-    def run_verify(self, command: str, work_dir: str, *, subject_sha: str = "") -> VerifyResult:
+    def run_verify(
+        self, command: str, work_dir: str, *, subject_sha: str = "",
+        use_cache: bool = True, log_dir: Path | None = None,
+    ) -> VerifyResult:
         tracked: list[subprocess.Popen] = []
 
         def _on_proc(proc: subprocess.Popen) -> None:
@@ -2332,6 +2335,7 @@ class HerdrFleetWorkerExecutor:
         try:
             return self.resources.run_verification(
                 command, work_dir, subject_sha=subject_sha,
+                use_cache=use_cache, log_dir=log_dir,
                 stop_event=self._abort_event, on_proc=_on_proc,
             )
         finally:
