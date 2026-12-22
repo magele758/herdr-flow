@@ -1,8 +1,8 @@
 """Stdlib-only disk GC and orphaned temporary cleanup.
 
-Deletion is limited to UI scratch, expired or over-budget media, and direct
-children of the scan roots whose names use an hflow temp prefix. Symbolic
-links are never followed and never treated as something to remove.
+Disk cleanup covers UI scratch, media, rule evidence, retro bundles, evolve
+backups and direct children of temp roots with an hflow prefix. Retro checkouts,
+active undo backups and the evolve queue are never deletion candidates.
 
 Apply mode also reaps deliveries stuck in ``judging`` past the stale
 threshold by marking them ``failed``. It does not delete delivery rows or
@@ -77,6 +77,8 @@ _HEAVY_NON_GIT_DIRS: frozenset[str] = frozenset({
 })
 RULE_EVIDENCE_SCRATCH_NAMES: frozenset[str] = frozenset({"settings-pinned"})
 RULE_EVIDENCE_SCRATCH_PREFIXES: tuple[str, ...] = ("baseline-",)
+_RETRO_BUNDLE_RE = re.compile(r"retro-[0-9]{8}-[0-9]{6}-[0-9a-fA-F]+")
+_BACKUP_MAX_AGE_SECS = 30 * 86400
 MEDIA_SUFFIXES: frozenset[str] = frozenset({".mp4", ".webm"})
 PROTECTED_JSON_NAMES: frozenset[str] = frozenset({
     "review.json",
@@ -108,6 +110,10 @@ class PrunePolicy:
     include_rule_evidence: bool = True
     rule_evidence_max_age_days: float = 7.0
     rule_evidence_max_total_mb: float = 1024.0
+    include_evolve: bool = True
+    retro_max_age_days: float = 30.0
+    retro_max_total_mb: float = 200.0
+    retro_keep_last: int = 5
 
     def to_dict(self) -> dict[str, Any]:
         data = asdict(self)
@@ -1424,7 +1430,7 @@ def _protect_live_ui_locks(
     for runs_dir in runs_dirs:
         if runs_dir.is_symlink() or not runs_dir.exists() or not runs_dir.is_dir():
             continue
-        for run_dir in _iter_run_dirs(runs_dir, errors):
+        for run_dir in _iter_child_dirs(runs_dir, errors):
             scratch = run_dir / "ui-verify"
             if scratch.is_symlink() or not scratch.is_dir():
                 continue
@@ -2227,33 +2233,33 @@ def _active_runs(
     return sorted(set(active_ids)), worktrees, errors, False
 
 
-def _safe_run_dir(runs_dir: Path, name: str) -> Path | None:
+def _safe_child_dir(root: Path, name: str) -> Path | None:
     if not name or name in {".", ".."} or any(char in name for char in ("/", "\\", "\x00")):
         return None
-    child = runs_dir / name
+    child = root / name
     if child.is_symlink():
         return None
     try:
-        child.resolve().relative_to(runs_dir.resolve())
+        child.resolve().relative_to(root.resolve())
     except (OSError, ValueError):
         return None
     return child
 
 
-def _iter_run_dirs(runs_dir: Path, errors: list[str]) -> list[Path]:
-    if runs_dir.is_symlink():
-        errors.append(f"skip symlink: {runs_dir}")
+def _iter_child_dirs(root: Path, errors: list[str]) -> list[Path]:
+    if root.is_symlink():
+        errors.append(f"skip symlink: {root}")
         return []
-    if not runs_dir.exists():
+    if not root.exists():
         return []
-    if not runs_dir.is_dir():
-        errors.append(f"scan failed: {runs_dir}: not a directory")
+    if not root.is_dir():
+        errors.append(f"scan failed: {root}: not a directory")
         return []
     found: list[Path] = []
     try:
-        children = sorted(runs_dir.iterdir(), key=lambda item: item.name)
+        children = sorted(root.iterdir(), key=lambda item: item.name)
     except OSError as exc:
-        errors.append(f"scan failed: {runs_dir}: {exc}")
+        errors.append(f"scan failed: {root}: {exc}")
         return []
     for child in children:
         if child.is_symlink():
@@ -2261,7 +2267,7 @@ def _iter_run_dirs(runs_dir: Path, errors: list[str]) -> list[Path]:
             continue
         if not child.is_dir():
             continue
-        safe = _safe_run_dir(runs_dir, child.name)
+        safe = _safe_child_dir(root, child.name)
         if safe is None:
             errors.append(f"skip symlink: {child}")
             continue
@@ -2505,7 +2511,133 @@ def _scan_rule_evidence(
     return chosen
 
 
-def _apply_run_items(items: list[PruneItem]) -> tuple[int, int, list[str]]:
+def _evolve_root(home: Path, kind: str, errors: list[str]) -> Path | None:
+    """Check ancestors before looking through them, including the queue used for undo."""
+    from . import evolve_loop
+
+    if kind == "retro_bundle":
+        root = home / "retros"
+        paths = (home, root)
+    else:
+        evolve = evolve_loop.evolve_dir(home)
+        root = evolve / evolve_loop.EVOLVE_BACKUPS_DIRNAME
+        paths = (home, evolve, root, evolve / evolve_loop.EVOLVE_QUEUE_FILENAME)
+    for path in paths:
+        if path.is_symlink():
+            errors.append(f"skip symlink: {path}")
+            return None
+    return root
+
+
+def _evolve_tree_stats(path: Path, errors: list[str]) -> tuple[float, int] | None:
+    """Measure only fully inspected trees. Never descend into a checkout or a link."""
+    try:
+        info = path.lstat()
+        if stat.S_ISLNK(info.st_mode):
+            errors.append(f"skip symlink: {path}")
+            return None
+        if not stat.S_ISDIR(info.st_mode):
+            return None
+        newest = info.st_mtime
+        size = 0
+        pending = [path]
+        while pending:
+            with os.scandir(pending.pop()) as entries:
+                for entry in entries:
+                    info = entry.stat(follow_symlinks=False)
+                    if stat.S_ISLNK(info.st_mode):
+                        errors.append(f"skip symlink: {entry.path}")
+                        return None
+                    if entry.name == ".git":
+                        return None
+                    newest = max(newest, info.st_mtime)
+                    if stat.S_ISDIR(info.st_mode):
+                        if entry.name.startswith(("worktree", "review-snapshot-")):
+                            return None
+                        pending.append(Path(entry.path))
+                    else:
+                        size += info.st_size
+        return newest, size
+    except OSError as exc:
+        errors.append(f"scan failed: {path}: {exc}")
+        return None
+
+
+def _active_backup_ids(home: Path, errors: list[str]) -> set[str] | None:
+    from . import evolve_loop
+
+    try:
+        return evolve_loop.active_backup_op_ids(home)
+    except Exception as exc:
+        # An unreadable history is not evidence that every backup is disposable.
+        errors.append(f"active backup lookup failed: {home}: {exc}")
+        return None
+
+
+def _scan_evolve(
+    home: Path, *, policy: PrunePolicy, now: float, errors: list[str],
+) -> list[PruneItem]:
+    """Apply the retention floor and budget independently for each ledger home."""
+    chosen: list[PruneItem] = []
+    bundles: list[tuple[float, Path, int]] = []
+    retros = _evolve_root(home, "retro_bundle", errors)
+    if retros is not None:
+        for path in _iter_child_dirs(retros, errors):
+            if not _RETRO_BUNDLE_RE.fullmatch(path.name):
+                continue
+            stats = _evolve_tree_stats(path, errors)
+            if stats is not None:
+                newest, size = stats
+                bundles.append((newest, path, size))
+
+    bundles.sort()
+    total = sum(size for _, _, size in bundles)
+    budget = _nonnegative(policy.retro_max_total_mb) * 1024 * 1024
+    max_age = _nonnegative(policy.retro_max_age_days) * 86400
+    eligible = len(bundles) - max(0, policy.retro_keep_last)
+    for index, (newest, path, size) in enumerate(bundles):
+        if index >= eligible:
+            break
+        age = max(0.0, now - newest)
+        if age > max_age or max_age == 0:
+            reason = "retro_expired"
+        elif total > budget:
+            reason = "retro_over_budget"
+        else:
+            break
+        chosen.append(PruneItem("retro_bundle", str(path), size, age, reason))
+        total -= size
+
+    backups = _evolve_root(home, "evolve_backup", errors)
+    if backups is None:
+        return chosen
+    active = None
+    for path in _iter_child_dirs(backups, errors):
+        # A recently updated directory cannot contain an expired backup tree.
+        try:
+            if now - path.lstat().st_mtime <= _BACKUP_MAX_AGE_SECS:
+                continue
+        except OSError as exc:
+            errors.append(f"stat failed: {path}: {exc}")
+            continue
+        if active is None:
+            active = _active_backup_ids(home, errors)
+            if active is None:
+                break
+        if path.name in active:
+            continue
+        stats = _evolve_tree_stats(path, errors)
+        if stats is not None:
+            newest, size = stats
+            age = now - newest
+            if age > _BACKUP_MAX_AGE_SECS:
+                chosen.append(PruneItem("evolve_backup", str(path), size, age, "evolve_backup_expired"))
+    return chosen
+
+
+def _apply_run_items(
+    items: list[PruneItem], *, evolve_homes: tuple[Path, ...] = (),
+) -> tuple[int, int, list[str]]:
     deleted = 0
     reclaimed = 0
     errors: list[str] = []
@@ -2514,11 +2646,40 @@ def _apply_run_items(items: list[PruneItem]) -> tuple[int, int, list[str]]:
         if item.kind == "tmp":
             continue
         path = Path(item.path)
-        if path.is_symlink():
-            errors.append(f"skip symlink: {path}")
-            continue
         try:
-            if item.kind == "ui_scratch":
+            if item.kind in ("retro_bundle", "evolve_backup"):
+                backup = item.kind == "evolve_backup"
+                home = path.parent.parent.parent if backup else path.parent.parent
+                if home not in evolve_homes:
+                    raise OSError("refused path outside configured homes")
+                root = _evolve_root(home, item.kind, errors)
+                if root is None:
+                    continue
+                if path.parent != root or path.name in ("", ".", ".."):
+                    raise OSError(f"refused path outside {root}")
+                if not backup and not _RETRO_BUNDLE_RE.fullmatch(path.name):
+                    raise OSError("refused non-retro bundle")
+                stats = _evolve_tree_stats(path, errors)
+                if stats is None:
+                    continue
+                if backup:
+                    active = _active_backup_ids(home, errors)
+                    if active is None or path.name in active or time.time() - stats[0] <= _BACKUP_MAX_AGE_SECS:
+                        continue
+                _delete_tree(path)
+                if path.exists():
+                    raise OSError("directory still exists")
+                if backup:
+                    from . import evolve_loop
+
+                    try:
+                        evolve_loop.mark_backup_pruned(home, path.name)
+                    except Exception as exc:
+                        errors.append(f"backup history update failed: {path}: {exc}")
+            elif path.is_symlink():
+                errors.append(f"skip symlink: {path}")
+                continue
+            elif item.kind == "ui_scratch":
                 if path.name != "ui-verify":
                     raise OSError("refused path outside ui-verify")
                 if path.parent.parent.is_symlink() or path.parent.is_symlink():
@@ -3143,7 +3304,7 @@ def _collect(
         if runs_dir.is_symlink():
             errors.append(f"skip symlink: {runs_dir}")
             continue
-        for run_dir in _iter_run_dirs(runs_dir, errors):
+        for run_dir in _iter_child_dirs(runs_dir, errors):
             run_id = run_dir.name
             scratch = run_dir / "ui-verify"
             # Live capture locks protect scratch, media, and finished terminals
@@ -3190,6 +3351,10 @@ def _collect(
             now=now,
             errors=errors,
         ))
+
+    evolve_homes = tuple(dict.fromkeys(db.parent for db in db_paths)) if policy.include_evolve else ()
+    for home in evolve_homes:
+        items.extend(_scan_evolve(home, policy=policy, now=now, errors=errors))
 
     protected: set[str] = set()
     for db_path in db_paths:
@@ -3293,7 +3458,7 @@ def _collect(
     deleted = 0
     reconciled_runs: list[str] = []
     if apply:
-        deleted, reclaimed, apply_errors = _apply_run_items(items)
+        deleted, reclaimed, apply_errors = _apply_run_items(items, evolve_homes=evolve_homes)
         errors.extend(apply_errors)
         tmp_items = [item for item in items if item.kind == "tmp"]
         deleted += len(tmp_items)
@@ -3424,7 +3589,7 @@ def plan_prune(
     list_all_terminals_fn: Callable[[], list[dict[str, Any]]] | None = None,
     rm_terminal_fn: Callable[[str], bool] | None = None,
 ) -> PruneReport:
-    """Plan scratch, media, temp, orphan-terminal, and finished-terminal cleanup.
+    """Plan artifact, retro, evolve backup, temp and terminal cleanup.
 
     Nothing is deleted. Stale ``judging`` deliveries are listed and left unchanged.
     ``rm_terminal_fn`` is accepted for parity with ``run_prune`` and is not called.

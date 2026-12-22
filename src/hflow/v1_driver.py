@@ -3718,9 +3718,14 @@ def wait_single_worker(
                             if can_settle_after_nudge or can_settle_no_nudge:
                                 if ready_file.is_file():
                                     return "READY", info
+                                idle_summary = (
+                                    f"IDLE_NO_READY: worker idle without ready file "
+                                    f"(state={status_state or 'idle'}, nudged={bool(nudge_sent)}, "
+                                    f"idle={int(idle_secs)}s, static={int(static_secs)}s)"
+                                )
                                 _record_v1_incident(
                                     runner,
-                                    screen or "IDLE_NO_READY",
+                                    idle_summary,
                                     source="idle_no_ready",
                                     failure_domain="compaction_stall",
                                     telemetry_meta=w.get("telemetry_meta") if isinstance(w.get("telemetry_meta"), dict) else None,
@@ -4420,15 +4425,33 @@ def wait_batch(
     )
 
     eff_verify = None if skip_verify else (verify_cmd if verify_cmd is not None else state.get("verify_cmd"))
+    final_rc = report_rc
     if eff_verify and not wait_any:
         if report_rc == 0:
             vrc = run_batch_verify(repo_root, eff_verify)
-            return 0 if vrc == 0 else 1
-        print(
-            "[hflow] 提示: 存在未正常就绪的 worker，已跳过 --verify 自动验证。",
-            file=sys.stderr,
-        )
-    return report_rc
+            final_rc = 0 if vrc == 0 else 1
+        else:
+            print(
+                "[hflow] 提示: 存在未正常就绪的 worker，已跳过 --verify 自动验证。",
+                file=sys.stderr,
+            )
+    if not wait_any:
+        try:
+            ledger = _v1_existing_ledger()
+            if ledger is not None:
+                from hflow import evolve_loop
+
+                evolve_loop.maybe_run_post_run_review(
+                    ledger,
+                    batch_id=batch_id,
+                    repo_path=repo_root,
+                    formation="v1_batch",
+                    terminal_status="completed" if final_rc == 0 else "failed",
+                    stderr_fn=lambda msg: print(msg, file=sys.stderr, flush=True),
+                )
+        except Exception:
+            pass
+    return final_rc
 
 
 def cmd_cursor_models(args) -> int:

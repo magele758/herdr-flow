@@ -25,7 +25,7 @@ _RESOLVED_CLI_ENTRY = (
     else ""
 )
 
-from . import config_ui, delivery, executor_manifest, graph, model_stack, repo_rules, retro, selftest, sre_bridge, ui_verify, v1_driver, viz_tui, viz_web
+from . import config_ui, delivery, executor_manifest, graph, model_stack, repo_rules, retro, evolve_loop, selftest, sre_bridge, ui_verify, v1_driver, viz_tui, viz_web
 from . import adapt_hooks, agy_switch, prune, shadow_sandbox, worktree_gc
 from .comms import EventComms
 from .contracts import (
@@ -666,12 +666,13 @@ def _selftest_and_evolve_subparsers(sub) -> None:
     ev = sub.add_parser("evolve", help="自进化故障账本审查、本地修复与脱敏回归夹具导出", allow_abbrev=False)
     ev_sub = ev.add_subparsers(dest="evolve_action", required=True)
 
-    ev_status = ev_sub.add_parser("status", help="查看本地去敏故障账本", allow_abbrev=False)
+    ev_status = ev_sub.add_parser("status", help="查看本地去敏故障账本与待审演进提案", allow_abbrev=False)
     ev_status.add_argument("--all", action="store_true", help="包含已解决/已导出/已忽略的历史事件")
     _json_option(ev_status)
     ev_status.set_defaults(func=cmd_evolve)
 
-    ev_rec = ev_sub.add_parser("recommend", help="生成可执行的自进化建议", allow_abbrev=False)
+    ev_rec = ev_sub.add_parser("recommend", help="生成可执行的自进化建议，或查看单条提案", allow_abbrev=False)
+    ev_rec.add_argument("--id", default="", dest="proposal_id", metavar="PROPOSAL_ID", help="查看指定提案详情")
     _json_option(ev_rec)
     ev_rec.set_defaults(func=cmd_evolve)
 
@@ -681,14 +682,42 @@ def _selftest_and_evolve_subparsers(sub) -> None:
     _json_option(ev_exp)
     ev_exp.set_defaults(func=cmd_evolve)
 
-    ev_apply = ev_sub.add_parser("apply", help="本机安全自愈：刷新模型目录、复测 L2 并清理已恢复健康状态", allow_abbrev=False)
+    ev_apply = ev_sub.add_parser("apply", help="本机安全自愈，或批准指定演进提案", allow_abbrev=False)
+    ev_apply.add_argument("--id", default="", dest="proposal_id", metavar="PROPOSAL_ID", help="批准指定提案；省略则执行全局本机自愈")
+    ev_apply.add_argument("--out", default="", metavar="DIR", help="提案落地产物输出目录")
+    _evolve_plan_flags(ev_apply)
     _json_option(ev_apply)
     ev_apply.set_defaults(func=cmd_evolve)
 
-    ev_dis = ev_sub.add_parser("dismiss", help="将指定故障事件标记为 ignored", allow_abbrev=False)
-    ev_dis.add_argument("--id", required=True, dest="incident_id", help="故障事件 ID")
+    ev_dis = ev_sub.add_parser("dismiss", help="忽略故障事件，或以 prp- 前缀驳回演进提案", allow_abbrev=False)
+    ev_dis.add_argument("--id", required=True, dest="incident_id", help="故障事件 ID 或 prp- 提案 ID")
+    ev_dis.add_argument("--reason", default="", help="驳回原因")
+    _evolve_plan_flags(ev_dis)
     _json_option(ev_dis)
     ev_dis.set_defaults(func=cmd_evolve)
+
+    ev_snooze = ev_sub.add_parser("snooze", help="暂缓指定演进提案", allow_abbrev=False)
+    ev_snooze.add_argument("--id", required=True, dest="proposal_id", metavar="PROPOSAL_ID", help="提案 ID")
+    ev_snooze.add_argument("--days", type=int, default=7, help="暂缓天数（默认 7）")
+    ev_snooze.add_argument("--reason", default="", help="暂缓原因")
+    _evolve_plan_flags(ev_snooze)
+    _json_option(ev_snooze)
+    ev_snooze.set_defaults(func=cmd_evolve)
+
+    ev_undo = ev_sub.add_parser("undo", help="撤销已落地的演进提案", allow_abbrev=False)
+    ev_undo.add_argument("--id", required=True, dest="proposal_id", metavar="PROPOSAL_ID", help="提案 ID")
+    _evolve_plan_flags(ev_undo)
+    _json_option(ev_undo)
+    ev_undo.set_defaults(func=cmd_evolve)
+
+    ev_review = ev_sub.add_parser("review", help="对指定 run 或仓库执行演进审查", allow_abbrev=False)
+    ev_review.add_argument("--run", default="", metavar="RUN_ID", help="指定 run_id")
+    ev_review.add_argument("--repo", default="", metavar="PATH", help="目标仓库路径")
+    ev_review.add_argument("--llm", action="store_true", help="启用 LLM 审查")
+    ev_review.add_argument("--runner", default="auto", metavar="AUTO", help="审查 Runner（默认 auto）")
+    _evolve_plan_flags(ev_review)
+    _json_option(ev_review)
+    ev_review.set_defaults(func=cmd_evolve)
 
 
 def _executors_subparsers(sub) -> None:
@@ -793,6 +822,8 @@ def _prune_subparser(sub) -> None:
         help="不回收 rule-evidence 规则评估产物与临时快照",
     )
     prune_cmd.add_argument("--no-terminals", action="store_true", help="不回收已结束或失联 run 的孤儿 worker 终端")
+    prune_cmd.add_argument("--retro-days", type=float, default=30.0, help="复盘包保留天数，默认 30")
+    prune_cmd.add_argument("--no-evolve", action="store_true", help="不回收过期演进审查产物与备份")
     finished_scope = prune_cmd.add_mutually_exclusive_group()
     finished_scope.add_argument(
         "--no-finished-terminals",
@@ -1181,6 +1212,130 @@ def _output(args: argparse.Namespace, data: Any, human: str | None = None) -> No
         print(human)
 
 
+_DELIVER_TERMINAL_STATUSES = frozenset({"delivered", "failed", "needs_human", "aborted"})
+
+
+def _evolve_plan_flags(parser: argparse.ArgumentParser) -> None:
+    parser.add_argument("--plan", action="store_true", help="只预览，不落地变更")
+    parser.add_argument("--dry-run", action="store_true", help="同 --plan，只预览不落地")
+
+
+def _evolve_wants_plan(args: argparse.Namespace) -> bool:
+    return bool(getattr(args, "plan", False) or getattr(args, "dry_run", False))
+
+
+def _evolve_call(fn: Any, *args: Any, default: Any = None, **kwargs: Any) -> Any:
+    try:
+        return fn(*args, **kwargs)
+    except Exception:
+        return default
+
+
+def _evolve_proposal_bundle(ledger: Ledger, *, include_all: bool = False) -> dict[str, Any]:
+    data = _evolve_call(evolve_loop.list_proposals, ledger, include_all=include_all, default={})
+    if isinstance(data, list):
+        return {"proposals": data, "lessons": [], "reviews_summary": {}, "_raw": {"proposals": data}}
+    if not isinstance(data, dict):
+        return {"proposals": [], "lessons": [], "reviews_summary": {}, "_raw": {}}
+    proposals = data.get("proposals")
+    if not isinstance(proposals, list):
+        proposals = []
+    lessons = data.get("lessons")
+    if lessons is None:
+        lessons = []
+    reviews_summary = data.get("reviews_summary")
+    if reviews_summary is None:
+        reviews_summary = data.get("summary") if isinstance(data.get("summary"), dict) else {}
+    return {
+        "proposals": proposals,
+        "lessons": lessons,
+        "reviews_summary": reviews_summary,
+        "_raw": data,
+    }
+
+
+def _render_proposals_human(bundle: dict[str, Any]) -> str:
+    raw = bundle.get("_raw") if isinstance(bundle.get("_raw"), dict) else dict(bundle)
+    rendered = _evolve_call(evolve_loop.render_proposals_terminal, raw, default="")
+    if rendered:
+        return str(rendered)
+    proposals = bundle.get("proposals") or []
+    if not proposals:
+        return ""
+    lines = [f"Proposals ({len(proposals)}):"]
+    for item in proposals:
+        if not isinstance(item, dict):
+            lines.append(f"  {item}")
+            continue
+        pid = item.get("proposal_id") or item.get("id") or "?"
+        status = item.get("status") or ""
+        summary = item.get("summary") or item.get("title") or ""
+        lines.append(f"  {pid} [{status}] {summary}".rstrip())
+    return "\n".join(lines)
+
+
+def _render_proposal_detail_human(data: Any) -> str:
+    rendered = _evolve_call(evolve_loop.render_proposal_detail_terminal, data if isinstance(data, dict) else {}, default="")
+    if rendered:
+        return str(rendered)
+    if isinstance(data, dict):
+        pid = data.get("proposal_id") or data.get("id") or ""
+        status = data.get("status") or ""
+        summary = data.get("summary") or data.get("title") or ""
+        text = f"{pid} [{status}] {summary}".strip()
+        return text or json.dumps(data, ensure_ascii=False, indent=2, default=str)
+    return str(data)
+
+
+def _evolve_result_exit(result: Any) -> int:
+    if isinstance(result, dict) and "ok" in result and not result.get("ok"):
+        return EXIT_FAILED
+    return EXIT_OK
+
+
+def _evolve_stderr(message: str) -> None:
+    print(message, file=sys.stderr)
+
+
+def _maybe_post_run_review(ledger: Ledger | None, **kwargs: Any) -> None:
+    try:
+        evolve_loop.maybe_run_post_run_review(
+            ledger if ledger is not None else Ledger(),
+            stderr_fn=_evolve_stderr,
+            **kwargs,
+        )
+    except Exception:
+        # Never fail the parent command or write to stdout; hook diagnostics use stderr_fn.
+        return
+
+
+def _prune_policy_from_args(args: argparse.Namespace) -> prune.PrunePolicy:
+    kwargs: dict[str, Any] = dict(
+        max_age_days=args.days,
+        max_total_mb=args.max_mb,
+        tmp_max_age_hours=args.tmp_hours,
+        include_tmp=not args.no_tmp,
+        include_media=not args.no_media,
+        include_scratch=not args.no_scratch,
+        include_terminals=not args.no_terminals,
+        dry_run=not args.apply,
+        include_finished_terminals=not args.no_finished_terminals,
+        include_all_finished_terminals=bool(args.all_finished_terminals),
+        include_rule_evidence=not args.no_rule_evidence,
+        rule_evidence_max_age_days=args.rule_evidence_days,
+        rule_evidence_max_total_mb=args.rule_evidence_max_mb,
+    )
+    extra = {
+        "include_evolve": not bool(getattr(args, "no_evolve", False)),
+        "retro_max_age_days": float(getattr(args, "retro_days", 30.0)),
+    }
+    allowed = {item.name for item in fields(prune.PrunePolicy)}
+    for key, value in extra.items():
+        if key in allowed:
+            kwargs[key] = value
+    return prune.PrunePolicy(**kwargs)
+
+
 _SRE_SECRET_KEYS = frozenset({"token", "webhook_token", "secret", "password", "bearer", "authorization"})
 
 
@@ -1535,6 +1690,14 @@ def cmd_run(args: argparse.Namespace) -> int:
             spec, executor, emitter=emitter, no_viz=bool(getattr(args, "no_viz", False)), **services,
         )
         summary = orchestrator.execute()
+        _maybe_post_run_review(
+            ledger,
+            run_id=str(summary.get("run_id") or ""),
+            repo_path=str(spec.repo_path or ""),
+            formation=str(summary.get("formation") or summary.get("mode") or spec.formation or ""),
+            terminal_status=str(summary.get("status") or ""),
+            origin="run",
+        )
     if args.json_events and args.json:
         emitter.emit("result", **summary)
     elif not args.json_events:
@@ -2311,24 +2474,11 @@ def cmd_prune(args: argparse.Namespace) -> int:
         ("--tmp-hours", args.tmp_hours),
         ("--rule-evidence-days", args.rule_evidence_days),
         ("--rule-evidence-max-mb", args.rule_evidence_max_mb),
+        ("--retro-days", args.retro_days),
     ):
         if not math.isfinite(value) or value < 0:
             raise ValueError(f"{name} 必须为非负有限数")
-    policy = prune.PrunePolicy(
-        max_age_days=args.days,
-        max_total_mb=args.max_mb,
-        tmp_max_age_hours=args.tmp_hours,
-        include_tmp=not args.no_tmp,
-        include_media=not args.no_media,
-        include_scratch=not args.no_scratch,
-        include_terminals=not args.no_terminals,
-        dry_run=not args.apply,
-        include_finished_terminals=not args.no_finished_terminals,
-        include_all_finished_terminals=bool(args.all_finished_terminals),
-        include_rule_evidence=not args.no_rule_evidence,
-        rule_evidence_max_age_days=args.rule_evidence_days,
-        rule_evidence_max_total_mb=args.rule_evidence_max_mb,
-    )
+    policy = _prune_policy_from_args(args)
     report = prune.run_prune(policy, apply=bool(args.apply))
     _output(args, report.to_dict(), prune.format_prune_report(report))
     return EXIT_OK if report.ok else EXIT_FAILED
@@ -2448,6 +2598,16 @@ def cmd_closeout(args: argparse.Namespace) -> int:
         and str(run.get("status") or "") == "awaiting_closeout"
     ):
         ledger.update_run_status(str(args.run), "completed")
+    if args.apply:
+        closeout_status = str(getattr(result, "status", "") or "")
+        _maybe_post_run_review(
+            ledger,
+            run_id=str(args.run or ""),
+            repo_path=str(args.repo or spec.repo_path or ""),
+            closeout_status=closeout_status,
+            terminal_status="completed" if result.ok else closeout_status,
+            origin="closeout",
+        )
     if not args.json_events:
         if not args.json and ui_gate.state != "off":
             block = ui_verify.format_ui_verify_block(ui_gate, run_id=args.run or "", color=_stdout_color())
@@ -2646,6 +2806,17 @@ def cmd_deliver(args: argparse.Namespace) -> int:
             ledger.update_run_status(str(args.run), "completed")
         elif result.status == "needs_human":
             ledger.update_run_status(str(args.run), "blocked")
+    if (not args.plan) and str(getattr(result, "status", "") or "") in _DELIVER_TERMINAL_STATUSES:
+        _maybe_post_run_review(
+            ledger,
+            run_id=str(args.run or getattr(result, "run_id", "") or ""),
+            delivery_id=str(getattr(result, "delivery_id", "") or ""),
+            repo_path=str(args.repo or spec.repo_path or getattr(result, "repo_path", "") or ""),
+            delivery_status=str(getattr(result, "status", "") or ""),
+            terminal_status=str(getattr(result, "status", "") or ""),
+            delivery_inbox_sent=bool(getattr(result, "inbox_notified", False)),
+            origin="deliver",
+        )
     if not args.json_events:
         _output(args, result.to_dict(), _format_delivery_result(result))
     elif args.json:
@@ -4459,8 +4630,12 @@ def cmd_retro(args: argparse.Namespace) -> int:
     )
     bundle = retro.save_retro_bundle(ledger, report, out_path=args.out)
     if not (args.review or args.fix):
-        saved = bundle.get("dir") or bundle.get("report_md") or bundle.get("markdown") or next(iter(bundle.values()), "")
+        saved = bundle.get("retro_dir") or bundle.get("report_md") or bundle.get("markdown") or next(iter(bundle.values()), "")
         human = None if args.json else f"{retro.render_retro_terminal(report)}\n\n复盘包已保存：{saved}"
+        if human is not None:
+            hint = _evolve_call(evolve_loop.format_pending_hint, ledger, default="")
+            if hint:
+                human = f"{human}\n{hint}"
         _output(args, {"ok": True, "report": report, "bundle": bundle}, human)
         return EXIT_OK
     source_repo = retro.resolve_hflow_source_repo(args.hflow_repo)
@@ -4474,6 +4649,26 @@ def cmd_retro(args: argparse.Namespace) -> int:
     return EXIT_OK if result.get("ok") else EXIT_FAILED
 
 
+def _format_evolve_action_human(res: Any, verb: str, proposal_id: str) -> str:
+    if not isinstance(res, dict):
+        return json.dumps(res, ensure_ascii=False, indent=2, default=str)
+    if res.get("summary") or res.get("message"):
+        return str(res.get("summary") or res.get("message"))
+    if res.get("plan"):
+        return f"Preview only ({verb} {proposal_id}): no changes applied"
+    if not res.get("ok"):
+        return f"Failed to {verb} proposal {proposal_id}: {res.get('error') or 'unknown_error'}"
+    if res.get("manual_required"):
+        cmd = str(res.get("command") or "").strip()
+        return (
+            f"Manual command required for {proposal_id} (not executed): {cmd}"
+            if cmd
+            else f"Manual action required for {proposal_id} (not executed)"
+        )
+    past = {"apply": "Approved", "dismiss": "Dismissed", "snooze": "Snoozed", "undo": "Undid"}.get(verb, verb.title())
+    return f"{past} proposal {proposal_id}"
+
+
 def cmd_evolve(args: argparse.Namespace) -> int:
     action = args.evolve_action
     ledger = Ledger()
@@ -4481,12 +4676,16 @@ def cmd_evolve(args: argparse.Namespace) -> int:
     if action == "status":
         incidents = ledger.list_incidents(status=None if args.all else "open", limit=200)
         checks, recs = selftest.run_l3_audit(ledger)
+        extras = _evolve_proposal_bundle(ledger, include_all=bool(args.all))
         payload = {
             "open_count": sum(1 for i in incidents if i.get("status") == "open"),
             "total_listed": len(incidents),
             "incidents": incidents,
             "checks": [c.to_dict() for c in checks],
             "recommendations": recs,
+            "proposals": extras["proposals"],
+            "lessons": extras["lessons"],
+            "reviews_summary": extras["reviews_summary"],
         }
         if not incidents:
             human = "(no incidents recorded)" if args.all else "(no open incidents)"
@@ -4500,14 +4699,24 @@ def cmd_evolve(args: argparse.Namespace) -> int:
                     f"{inc['category']} ({target}) — {excerpt}"
                 )
             human = "\n".join(lines)
+        proposal_human = _render_proposals_human(extras)
+        if proposal_human:
+            human = f"{proposal_human}\n\n{human}"
         _output(args, payload, human)
         return EXIT_OK
 
     if action == "recommend":
+        proposal_id = str(getattr(args, "proposal_id", "") or "").strip()
+        if proposal_id:
+            detail = evolve_loop.inspect_proposal(ledger, proposal_id)
+            _output(args, detail, _render_proposal_detail_human(detail))
+            return _evolve_result_exit(detail)
         checks, recs = selftest.run_l3_audit(ledger)
+        extras = _evolve_proposal_bundle(ledger, include_all=False)
         payload = {
             "recommendations": recs,
             "checks": [c.to_dict() for c in checks],
+            "proposals": extras["proposals"],
         }
         if not recs:
             human = "(no evolution recommendations)"
@@ -4520,6 +4729,9 @@ def cmd_evolve(args: argparse.Namespace) -> int:
                 if rec.get("command"):
                     lines.append(f"     run:    {rec['command']}")
             human = "\n".join(lines)
+        proposal_human = _render_proposals_human(extras)
+        if proposal_human:
+            human = f"{human}\n\n{proposal_human}"
         _output(args, payload, human)
         return EXIT_OK
 
@@ -4535,6 +4747,27 @@ def cmd_evolve(args: argparse.Namespace) -> int:
         return EXIT_OK
 
     if action == "apply":
+        proposal_id = str(getattr(args, "proposal_id", "") or "").strip()
+        if proposal_id:
+            res = evolve_loop.approve_proposal(
+                ledger,
+                proposal_id,
+                plan=_evolve_wants_plan(args),
+                out_dir=str(getattr(args, "out", "") or ""),
+            )
+            _output(args, res, _format_evolve_action_human(res, "apply", proposal_id))
+            return _evolve_result_exit(res)
+        if _evolve_wants_plan(args):
+            res = {
+                "ok": True,
+                "plan": True,
+                "mode": "local_self_heal",
+                "mutated": False,
+                "would_refresh_catalog": True,
+                "would_reprobe_l2": True,
+            }
+            _output(args, res, "evolve apply --plan: preview local self-heal; no changes applied")
+            return EXIT_OK
         res = selftest.apply_local_evolution(ledger)
         human = (
             f"evolve apply: ok={res['ok']} catalog_refreshed={res['catalog_refreshed']} "
@@ -4545,13 +4778,70 @@ def cmd_evolve(args: argparse.Namespace) -> int:
         return EXIT_OK if res.get("ok") else EXIT_FAILED
 
     if action == "dismiss":
+        target_id = str(args.incident_id or "")
+        if target_id.startswith("prp-"):
+            res = evolve_loop.dismiss_proposal(
+                ledger,
+                target_id,
+                reason=str(getattr(args, "reason", "") or ""),
+                plan=_evolve_wants_plan(args),
+            )
+            _output(args, res, _format_evolve_action_human(res, "dismiss", target_id))
+            return _evolve_result_exit(res)
         inc = ledger.get_incident(args.incident_id)
         if inc is None:
             raise ValueError(f"Unknown incident ID: {args.incident_id}")
+        if _evolve_wants_plan(args):
+            payload = {
+                "ok": True,
+                "plan": True,
+                "incident_id": args.incident_id,
+                "would_set_status": "ignored",
+                "mutated": False,
+            }
+            _output(args, payload, f"evolve dismiss --plan: would mark incident {args.incident_id} as ignored")
+            return EXIT_OK
         ledger.update_incident_status(args.incident_id, "ignored")
         payload = {"ok": True, "incident_id": args.incident_id, "status": "ignored"}
         _output(args, payload, f"Dismissed incident {args.incident_id} (status=ignored)")
         return EXIT_OK
+
+    if action == "snooze":
+        proposal_id = str(args.proposal_id)
+        raw_days = getattr(args, "days", 7)
+        snooze_days = 7 if raw_days is None else int(raw_days)
+        res = evolve_loop.snooze_proposal(
+            ledger,
+            proposal_id,
+            days=snooze_days,
+            reason=str(getattr(args, "reason", "") or ""),
+            plan=_evolve_wants_plan(args),
+        )
+        _output(args, res, _format_evolve_action_human(res, "snooze", proposal_id))
+        return _evolve_result_exit(res)
+
+    if action == "undo":
+        proposal_id = str(args.proposal_id)
+        res = evolve_loop.undo_proposal(
+            ledger,
+            proposal_id,
+            plan=_evolve_wants_plan(args),
+        )
+        _output(args, res, _format_evolve_action_human(res, "undo", proposal_id))
+        return _evolve_result_exit(res)
+
+    if action == "review":
+        res = evolve_loop.run_explicit_review(
+            ledger,
+            run_id=str(getattr(args, "run", "") or ""),
+            repo_path=str(getattr(args, "repo", "") or ""),
+            use_llm=bool(getattr(args, "llm", False)),
+            runner=str(getattr(args, "runner", "") or "auto"),
+            plan=_evolve_wants_plan(args),
+        )
+        human = json.dumps(res, ensure_ascii=False, indent=2, default=str)
+        _output(args, res, human)
+        return _evolve_result_exit(res)
 
     raise ValueError(f"未知 evolve 子命令: {action}")
 

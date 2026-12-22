@@ -23,6 +23,7 @@ import time
 from typing import Any, Protocol
 
 from . import (
+    evolve_loop,
     memory as memory_module,
     model_stack,
     repo_rules,
@@ -1724,7 +1725,7 @@ class FormationOrchestrator:
         verify_commands = _strings(self.spec.verify_command) if checks is None else checks
         raw_objective = objective or f"{self.spec.title}\n\n{self.spec.description}"
         objective = raw_objective
-        criteria = list(self.spec.criteria)
+        criteria = list(dict.fromkeys(self.spec.criteria))
         if self._repo_rules:
             rules = repo_rules.evaluate_repo_rules(
                 self.repo, stage="briefing", work_dir=work_dir, base_sha=base_sha,
@@ -1733,10 +1734,21 @@ class FormationOrchestrator:
             if rules.blocked:
                 raise RuntimeError(rules.summary or "Blocked by repository rules")
             constraints = list(dict.fromkeys([*constraints, *rules.merged_constraints]))
-            criteria = list(dict.fromkeys([*criteria, *rules.merged_criteria]))
+            # Enrichment folds pack constraints into spec.criteria; keep those under constraints only.
+            folded = set(rules.merged_constraints) - set(rules.merged_criteria)
+            criteria = [c for c in dict.fromkeys([*criteria, *rules.merged_criteria]) if c not in folded]
             verify_commands = list(dict.fromkeys([*verify_commands, *rules.extra_verify_commands]))
             if rules.briefing_blocks:
                 objective = "\n\n".join([objective, *rules.briefing_blocks])
+        if not readonly:  # auditors stay unbiased
+            try:
+                lessons = evolve_loop.format_briefing_lessons(
+                    repo_path=self.repo, role=role, formation=mode, paths=paths, readonly=readonly,
+                    home=evolve_loop.evolve_home_for_ledger(self.ledger),
+                )
+                constraints = list(dict.fromkeys([*constraints, *lessons]))
+            except Exception:
+                pass  # lessons are advisory and must never block a briefing
         briefing = Briefing(
             self.run_id, task_id, attempt_id, role, mode, base_sha, branch or self.spec.target_branch or "HEAD",
             objective, allowed_paths=paths, verify_commands=verify_commands, acceptance_criteria=criteria,

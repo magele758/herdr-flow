@@ -455,7 +455,7 @@ flowchart LR
 - **服务端日志关联**：重复传入 `--server-log <path>` 可把文件日志与 Skydive 采集关联；仅收集采集开始后的新增字节。`--server-log-command <cmd>` 在采集结束后执行一次并合并其输出。每个来源均有大小上限，送入遥测/VLM 前会脱敏；不会收集此前的历史日志。
 - **功能验收标准**：重复传入 `--ui-criteria "<标准>"`（`run` 与各队形快捷命令同样支持），审查模型会逐条返回 `criteria_results`——`pass`、`fail` 或 `unverified`，附证据与时间戳，而不只是泛化的视觉缺陷。`--ui-dual-review` 启用第二审查员复核关键帧。自动 VLM 链为 `agy`（Gemini 族，原生视频）→ `codex` → `grok`（仅关键帧图像）；可用 `--reviewer` 与 `--review-mode auto|hybrid|video|keyframes` 覆盖。
 - **远程录屏 + 本机评审（`--ui-host`）**：支持通过 `--ui-host auto|local|<ssh>`（或 `run` / 五队形的 `--ui-host` 与环境变量 `HFLOW_UI_HOST`）将 Playwright / 自定义录制卸载到远程计算节点并安全回传录制产物，多模态 VLM 评审始终在本机运行以保凭据不出本机（详见下方「[远程计算池与多机验证](#compute-pool)」）。
-- **维护清理（`hflow prune`）**：计划优先的磁盘与终端回收，覆盖 UI 草稿、过期或超额录像媒体、`rule-evidence` 规则评估产物及遗留临时快照（`settings-pinned`、`baseline-*`）、遗留的 `hflow-*` 临时目录（含已过期的只读 `hflow-audit-*` 审计快照，普通可写 worktree 仍交由安全 Git GC）、已结束或失联 run 的孤儿活跃 `hf-*` Worker 终端、已结束的 `hf-*` Herdr 终端（通过 `hc rm` 清理，默认开启），以及账本中过期僵尸 `judging` 交付（阈值 `max(900 秒, 3 × 裁判超时)`）。未传 `--apply` 时只打印 dry-run 计划；用 `--days`（默认 `7`）、`--max-mb`（默认 `500`）、`--tmp-hours`（默认 `24`）、`--rule-evidence-days`（默认 `7`）、`--rule-evidence-max-mb`（默认 `1024`）调整，并以 `--no-scratch`、`--no-media`、`--no-rule-evidence`、`--no-tmp`、`--no-terminals`（仅跳过孤儿活跃 `hf-*` Worker 终端）、`--no-finished-terminals`（跳过已结束 Herdr 终端）跳过对应类别；`--all-finished-terminals`（与 `--no-finished-terminals` 互斥）额外纳入非 `hf-*` 的已结束 Herdr 终端。仅在显式传 `--apply` 时执行删除/回收并把过期 `judging` 标为 `failed`。全程保留 JSON 判决、交付行、活跃 run（孤儿活跃终端保护 `running`/`paused`，其余类别含 `rule-evidence` 与已结束终端清理另保护 `awaiting_closeout` 及持有活跃 `ui-verify/.active.pid` 锁的 run）与调用方自身终端（`HC_TERMINAL_ID`）；`hc rm` 不杀活面板，且从不跟随符号链接。已结束终端清单只读 Herdr 会话目录中的 `terminals.json`，不启动 core、不占用 start lock。未关闭的 legacy spawn 批次中的 worker 会保留。机器限定地址以及绑定到其它账本的终端，仅在该账本显示其 run 已非活跃或已不存在时才会移除。清单读取失败是错误而不是空的成功计划。`hc rm` 之前会重读 SQLite，而不是沿用打开时的快照。设置了 `HC_SOCKET` 时，清单与 `hc rm` 使用同一会话。`HFLOW_HOME` 不会挡住默认家目录里未关闭的 legacy 批次。任一别名属于活跃 run 时，该终端会保留。
+- **维护清理（`hflow prune`）**：计划优先的磁盘与终端回收，覆盖 UI 草稿、过期或超额录像媒体、`rule-evidence` 规则评估产物及遗留临时快照（`settings-pinned`、`baseline-*`）、遗留的 `hflow-*` 临时目录（含已过期的只读 `hflow-audit-*` 审计快照，普通可写 worktree 仍交由安全 Git GC）、已结束或失联 run 的孤儿活跃 `hf-*` Worker 终端、已结束的 `hf-*` Herdr 终端（通过 `hc rm` 清理，默认开启），以及账本中过期僵尸 `judging` 交付（阈值 `max(900 秒, 3 × 裁判超时)`），并回收过期复盘包与演进备份。默认会扫描演进产物；从不删除演进队列、复盘 checkout 或仍有效的 undo 备份。未传 `--apply` 时只打印 dry-run 计划；用 `--days`（默认 `7`）、`--max-mb`（默认 `500`）、`--tmp-hours`（默认 `24`）、`--rule-evidence-days`（默认 `7`）、`--rule-evidence-max-mb`（默认 `1024`）、`--retro-days`（默认 `30`）调整，并以 `--no-scratch`、`--no-media`、`--no-rule-evidence`、`--no-tmp`、`--no-terminals`（仅跳过孤儿活跃 `hf-*` Worker 终端）、`--no-finished-terminals`（跳过已结束 Herdr 终端）、`--no-evolve`（跳过复盘包与演进备份清理）跳过对应类别；`--all-finished-terminals`（与 `--no-finished-terminals` 互斥）额外纳入非 `hf-*` 的已结束 Herdr 终端。仅在显式传 `--apply` 时执行删除/回收并把过期 `judging` 标为 `failed`。全程保留 JSON 判决、交付行、活跃 run（孤儿活跃终端保护 `running`/`paused`，其余类别含 `rule-evidence` 与已结束终端清理另保护 `awaiting_closeout` 及持有活跃 `ui-verify/.active.pid` 锁的 run）与调用方自身终端（`HC_TERMINAL_ID`），且从不删除演进队列或仍有效的 undo 备份；`hc rm` 不杀活面板，且从不跟随符号链接。已结束终端清单只读 Herdr 会话目录中的 `terminals.json`，不启动 core、不占用 start lock。未关闭的 legacy spawn 批次中的 worker 会保留。机器限定地址以及绑定到其它账本的终端，仅在该账本显示其 run 已非活跃或已不存在时才会移除。清单读取失败是错误而不是空的成功计划。`hc rm` 之前会重读 SQLite，而不是沿用打开时的快照。设置了 `HC_SOCKET` 时，清单与 `hc rm` 使用同一会话。`HFLOW_HOME` 不会挡住默认家目录里未关闭的 legacy 批次。任一别名属于活跃 run 时，该终端会保留。
 - **门禁策略与收尾衔接**：支持 `on_fail`（`block` | `once` | `warn`）、`block_on`（`p0` | `p1` | `never`）、`on_inconclusive`（`warn` | `block`）及 CLI `--required`（使 `not_run`/`skipped_unavailable` 以退出码 `1` 失败）。采集退出码与收尾门禁相互独立：例如采集报错若写入了 `inconclusive` 判决，在默认策略下仍可阻断 `closeout --apply`；缺少必需证据或过期的 `waive` 同样阻断。独立调用 `hflow ui-verify --run "$RUN_ID"` 时，请将 `--repo` 指向交付 worktree（或直接在队形 spec 中启用集成 `uiVerify`），确保判决 `subject_sha` 与收尾核对的 worktree `HEAD` 一致。
 - **可回放证据与可审计放行**：`hflow ui-verify show --run "$RUN_ID" --open` 启动启用媒体回放的 `hflow ui`，在图中选中带 `ui_visual` 判决的节点即可在检查器中播放 SHA-256 校验的 HTTP 206 `<video controls>`（超限视频或 `keyframes` 模式可能只发布关键帧）并按时间戳跳转缺陷；人工放行通过 `hflow ui-verify waive --run "$RUN_ID" --reason "已核实录屏符合预期"` 记录。
 - **安全边界**：内置 `--url` 录制默认将目标 URL 与经 Playwright 路由的 HTTP(S) 子请求限定在回环地址（远端需显式 `--allow-remote`；该拦截基于路由过滤而非浏览器级全网隔离，Service Worker 仍启用）。自定义 `--command` 以 Shell 命令执行。自动脱敏覆盖文本遥测、日志与判决，录像和关键帧作为常规媒体产物发布（`O_NOFOLLOW`、SHA-256 校验）。自动化试跑遵循 [`skill/SKILL.md`](skill/SKILL.md) 护栏：停在不可逆提交、扣费、登录墙与验证码之前。
@@ -476,10 +476,17 @@ hflow ui-verify --repo . --driver skydive --skydive-prompt "打开应用并验�
 
 ### 一键复盘与隔离自修复（`hflow retro`）
 
-- `hflow retro` —— 只读聚合账本统计并读取归档的 Herdr Worker 终端转录（可用时最多 400 行），按启发式规则聚类失败模式，写入 `$HFLOW_HOME/retros/<retro_id>/report.json` 与 `report.md`。
-- `hflow retro --review` —— 调用根因审查 Agent（默认 `agy`）；源码目录为 Git 仓库时在分离临时 worktree 中审查并在结束后校验 `repo_untouched`（若创建分离 worktree 失败则回退到源码目录）。
+- `hflow retro` —— 只读聚合账本统计并读取归档的 Herdr Worker 终端转录（可用时最多 400 行），按启发式规则聚类失败模式，写入 `$HFLOW_HOME/retros/<retro_id>/report.json` 与 `report.md`。存在待审演进提案时，终端输出末尾追加待审提示。
+- `hflow retro --review` —— 调用只读根因审查 Agent（默认 `agy`；`runner="auto"` 自动选择健康的跨家族只读 Runner），以 `readonly=True`、`HFLOW_WORKER=1`、`HFLOW_REVIEW_WORKER=1` 在分离临时 worktree 中审查并在结束后校验 `repo_untouched`；若创建分离 worktree 失败则立即中止，绝不回退到源码工作树。
 - `hflow retro --fix` —— 在隔离 worktree 内自动修复，并以 `python3 scripts/check.py --tier l0 --build-verify` 硬验收把关。
-- `hflow retro --fix --apply` —— 仅在干净 `main` 上受保护合入（优先快进；若 `main` 已前进则内部回退到非快进合并并在合入后重跑验收，失败时执行 `git reset --hard` 回滚；若验收超时则会在回滚前抛出异常）。随后重打包安装 `~/.local/bin/hflow`，合入（`applied`）与安装（`installed`）状态分别上报。
+- `hflow retro --fix --apply` —— 仅在干净 `main` 上受保护合入（优先快进；若 `main` 已前进则内部回退到非快进合并并在合入后重跑验收，失败时执行 `git reset --hard` 回滚；若验收超时则会在回滚前抛出异常）。随后重打包安装 `~/.local/bin/hflow`，若 `scripts/build.py --install --verify` 失败同样通过 `git reset --hard` 回滚 `main`，并分别上报合入（`applied`）与安装（`installed`）状态。
+
+### 运行后自动审查与人工门禁演进（`hflow evolve`）
+
+- 终端态 `hflow run`、成功的 `hflow closeout --apply`（`committed` / `merged` / `pr_open` / `cleaned`）、非 `--plan` 且交付状态为终态的 `hflow deliver`（`delivered` / `failed` / `needs_human` / `aborted`），以及已完成的 v1 批次 `hflow wait` 结束后，会执行确定性运行后审查：不调用 LLM，也绝不自动落地。成功收尾会先把 run 标为 `completed` 再审查。交付会先把 run 写成 `completed` / `blocked` 再审查，以便分析读到更新后的账本。v1 批次 wait 只分析该 `batch_id` 范围内的运行。stderr 可能打印待审提案数量，但 `HFLOW_EVOLVE_NOTIFY=off` 时不打印。`HFLOW_EVOLVE_NOTIFY` 取 `inbox`、`terminal` 或 `off`；未设置或非法值回退为 `inbox`。仅 `inbox` 会发送 Plannotator Inbox；`terminal` 只在 stderr 提示待审数量。Inbox 发送失败会在审查落盘后重试，不会被去重直接丢弃。
+- 以下情况跳过运行后审查：`HFLOW_DISABLE_EVOLVE`、`HFLOW_WORKER`、`HFLOW_REVIEW_WORKER` 或 `HFLOW_SELFTEST` 为真值（`1`/`true`/`yes`/`on`）、`--dry-run`、`origin=evolution`，或缺少终态状态（fail-closed）。
+- 已批准的经验最多向后续非只读简报注入 3 条约束；审计员跳过。
+- `hflow evolve status [--all]` 查看故障账本、生效经验、审查摘要与待审提案；`recommend [--id]` 生成建议或查看单条提案；`apply [--id] [--out DIR] [--plan|--dry-run]` 在省略 `--id` 时保留原有本机自愈，`--plan` / `--dry-run` 无论是否带 `--id` 都只预览不落地；`config_fix` / `code_fix` 仅返回可复制的手工命令（`executed=false`，保持 `pending`，绝不自动执行）；`export-fixture --id [--out DIR]` 导出夹具；`dismiss --id [--reason STR] [--plan|--dry-run]` 在 ID 以 `prp-` 开头时驳回提案，否则把该 ID 当作故障事件并标为 `ignored`（故障 ID 形如 `inc-*`）；`snooze --id [--days N] [--reason STR] [--plan|--dry-run]` 默认暂缓 7 天；`undo --id [--plan|--dry-run]` 撤销已落地提案（校验备份 `sha256`、禁止符号链接；SQLite 仅用 `backup()` 快照且不包含 `-wal`/`-shm` 旁路文件），支持 `rule`、`fixture`、`evolve_apply` 还原与 `lesson` 停用；备份缺失或被篡改时撤销失败，过期 `applying` 回收回滚失败时标记 `recovery_failed` 而非重置为 `pending`，损坏的 `queue.json` 不会被静默覆盖。后续运行会按落地前成功率基线评估已应用提案（最多 20 次运行 / 45 天），判定回退时会撤销仍生效的变更。`review [--run] [--repo] [--llm] [--runner auto] [--plan|--dry-run]` 默认 runner 为 `auto`：未加 `--llm` 时只做 Layer A 分析；`--llm` 启用只读 LLM 审查，并要求返回经证据包校验的 `evo.review/1` JSON 发现；仅当审查 Agent 成功退出时才接受发现；`--plan` / `--dry-run` 跳过 LLM 仅预览。
 
 ### L0–L3 阶梯自检与自进化
 
@@ -488,7 +495,7 @@ hflow ui-verify --repo . --driver skydive --skydive-prompt "打开应用并验�
 | **L0** | `make test-l0`（`scripts/check.py --tier l0`）：精选快速单测/契约目标、全仓隐私扫描、仅标准库 AST 检查、打包模块完整性、故障夹具回放（加 `--fail-fast` 可按目标早停） | `hflow selftest --tier l0`：7 项极速内置离线契约与脱敏器自检（`< 0.4 秒`）；`--repo-tests` 委托 `scripts/check.py` | 提交与派发前快速失败 |
 | **L1** | `make test-l1`（`scripts/check.py --tier l1 --jobs 4`）：并行集成测试（五队形、收尾、Fleet、Herdr Mod、Web/PTY）。`make ci` 与 `make release` 额外执行 `--build-verify`；`make build` / `make install` 跑的是 `scripts/build.py --verify` | `hflow selftest --tier l1`：5 项临时沙箱端到端闭环（WAL 账本、CAS、图谱、回环 Web、Worker 退出码 `3`） | 阻断构建与发布 |
 | **L2** | `make test-l2`（从源码运行 `hflow selftest --tier l2`） | `hflow selftest --tier l2 [--require-cli ...] [--live-smoke] [--smoke-runner ...] [--model ...] [--sandbox shadow\|host] [--no-record]`：默认在 `--sandbox shadow`（macOS `sandbox-exec` + `$HFLOW_HOME/sandbox/<probe_id>/` 影子主目录）下并行只读探测 `hc`、`herdr-app`、6 款 CLI（零修改 6 个宿主 CLI 主目录）、实时模型目录与异构覆盖，并内置只读 `l2.core.shell_hygiene` 检查（仅报 `WARN` 从不 `FAIL`，进程表与 Herdr 终端列表均不可用时返回 `SKIP`；当孤儿 `zsh`（`ppid=1`，`>= 15`）、总 `zsh`（`>= 60`）、`gitstatusd`（`>= 12`）或已结束 Herdr 终端（`>= 25`）达阈时发出 `WARN`，提示在 `~/.zshrc` 检测到 `$HC_TERMINAL_ID` 时跳过 Powerlevel10k/`gitstatusd` 等重型提示并懒加载 shell 管理器，以及先用 `hflow prune` 预览、再用 `hflow prune [--all-finished-terminals] --apply` 清理已结束终端）；L2 `PASS` 后自动按 `incidents.failure_domain` 销账已恢复故障 | 当全部失败均为 L2 且包含 `cli_compat` 或 `model_not_found` 时退出码 **`5`**（含非 L2 失败则退出 `1`；仅 `WARN` 仍退出 `0`） |
-| **L3** | — | `hflow selftest --tier l3` · `hflow evolve status\|recommend\|apply\|export-fixture\|dismiss` | 脱敏故障审计、本机安全自愈、过隐私门禁的 L0 回归夹具导出。跨模型的 `evolve apply` / `models pin` 必须先在 `$HFLOW_HOME/adapt/sim.jsonl` 有目标族的 `observed` 记录（`edit_id`、`problem_cluster`、`predicted_outcome`、`observed_outcome`、`eval_context`、`diff_ref`、`status`），否则发出 `harness_edit.blocked` 并拒绝应用。没有迁移来源的普通 pin 保持不变。 |
+| **L3** | — | `hflow selftest --tier l3` · `hflow evolve status\|recommend\|apply\|export-fixture\|dismiss\|snooze\|undo\|review` | 脱敏故障审计、本机安全自愈、过隐私门禁的 L0 回归夹具导出，以及运行后确定性审查与人工门禁提案（`apply --id` 批准、`--plan` 仅预览；省略 `--id` 仍走本机自愈，但 `--plan` / `--dry-run` 只预览不落地）。跨模型的 `evolve apply` / `models pin` 必须先在 `$HFLOW_HOME/adapt/sim.jsonl` 有目标族的 `observed` 记录（`edit_id`、`problem_cluster`、`predicted_outcome`、`observed_outcome`、`eval_context`、`diff_ref`、`status`），否则发出 `harness_edit.blocked` 并拒绝应用。没有迁移来源的普通 pin 保持不变。 |
 
 `scripts/check.py` 在临时 `HFLOW_HOME` 下运行仓库测试与构建验证，并在本次运行中清除继承的 hflow Worker、账本和 Herdr 会话环境变量，以及宿主 CLI 的模型覆盖（`ANTHROPIC_MODEL`、`ANTHROPIC_DEFAULT_*`、`ANTHROPIC_BASE_URL`）。
 
@@ -529,7 +536,7 @@ hflow compute clear-cache --repo .                        # 清理当前仓库�
 - **多机 SSH + tmux Fleet 与 Windows/WSL2 支持**：`hflow nodes` 并发探测本机与 `~/.ssh/config` 主机（支持 `ssh_skip_patterns` 过滤）；POSIX 探测非 `255` 失败或配置 `host_wsl_distros` 时自动经 `wsl -l -q` 发现 WSL2 Linux 发行版并复用 SSH `ControlMaster`。用 `--host auto|local|<alias>` 放置任务，用 `machine_concurrency` 设每机上限，可选配置 SSH 裸仓 Git Hub（`git_hub_host` / `git_hub_base`），用 `hflow sync-nodes`（或 `make release` / `auto_sync_nodes`）同步已验证单文件至远端节点（针对 WSL2 节点直接经 SSH `stdin` 流式写入 `~/.local/bin/hflow`，无需 `scp`）；`sync_skip_patterns` 过滤默认同步目标，而显式 `--hosts` 与配置的 `auto_sync_hosts` 会绕过 `sync_skip_patterns`。
 - **远端 CoW 缓存**：Linux SSH worktree 检出成功后，若 `~/.hflow-worktrees/<slug>/.warm-cache` 存在，会尽力用 `cp -a --reflink=always` 水合其中被 git 忽略的顶层及下一层 `node_modules`、`dist`、`build`、`out`。文件系统不支持 reflink 时，依赖回退为符号链接，构建产物做有界复制或干净跳过。水合不向 stdout 输出，也不导致 worktree 创建失败。`HFLOW_WORKSPACE_HYDRATION=off` 关闭该行为。
 - **OPC OS 与 v1 兼容**：`--json-events` 输出 NDJSON 生命周期事件流；全面兼容 v2 `ExecutionSpec`（`repoPath`、`verifyCommand`、`qaPolicy`、`closeoutPolicy`）与 v1 `spawn` 批次。
-- **零依赖单文件分发**：刻意**不是** `pip install` 包。[`scripts/build.py`](scripts/build.py) 将全部 **36 个纯标准库模块** 打进单个自包含可执行文件（`dist/hflow` → `~/.local/bin/hflow`，约 **2.6 MB**），内嵌 SHA-256 构建清单（`hflow --build-info`），原子替换并留存 `hflow.prev` 备份，同步 Skill/规则并安装两款 Herdr Mod（`mods/hflow-graph/` 与 `mods/hflow-workers/`，本机检测到 `herdr-app` 时自动执行 `herdr-app check` 校验）。
+- **零依赖单文件分发**：刻意**不是** `pip install` 包。[`scripts/build.py`](scripts/build.py) 将全部 **37 个纯标准库模块** 打进单个自包含可执行文件（`dist/hflow` → `~/.local/bin/hflow`，约 **2.6 MB**），内嵌 SHA-256 构建清单（`hflow --build-info`），原子替换并留存 `hflow.prev` 备份，同步 Skill/规则并安装两款 Herdr Mod（`mods/hflow-graph/` 与 `mods/hflow-workers/`，本机检测到 `herdr-app` 时自动执行 `herdr-app check` 校验）。
 
 <a id="quick-start"></a>
 
@@ -667,11 +674,11 @@ hflow ui --run "$RUN_ID"
 | 模型与规则 | `hflow agy-switch` | 官方 `agy` OAuth 切号（`logout` / `login --no-browser` / `usage`）+ 本机 Shell 托管 Herdr `agy` 终端优雅原地重载（`agy -r <uuid>` / `agy -c`；`--dry-run`、`--reload-only`、`--include-working`、`--continue-only`、`--no-reload`、`-f`、`--json`） |
 | 验证与演进 | `hflow verify` | 独立验测入口，支持干净树 `verify_cache`、远程计算池卸载（`--host auto\|local\|<ssh>`）、测试自动分片（`--shards [auto\|N\|1]`）与 `--no-cache` |
 | 验证与演进 | `hflow ui-verify` | UI / 工作流录像验证（`--driver playwright\|skydive`；Skydive 为本机 macOS 桌面 E2E，支持 `--skydive-prompt` / `--skydive-prompt-file` / `--skydive-timeout`；可用重复 `--server-log` 关联新增服务端日志，或用 `--server-log-command` 合并采集后命令输出；`--ui-criteria`、`--ui-dual-review`、`--reviewer`、`--review-mode`、Playwright/自定义驱动的 `--ui-host auto\|local\|<ssh>` 远程录屏 + 本机评审；自动 VLM 链 `agy` → `codex` → `grok`）；子命令 `show`、`waive` |
-| 验证与演进 | `hflow prune` | 计划优先的磁盘与终端回收：UI 草稿、过期/超额录像媒体、`rule-evidence` 规则评估产物及遗留临时快照（`settings-pinned`、`baseline-*`）、遗留 `hflow-*` 临时目录（含已过期的只读 `hflow-audit-*` 审计快照，普通可写 worktree 仍交由安全 Git GC）、已结束/失联 run 的孤儿活跃 `hf-*` Worker 终端与已结束 `hf-*` Herdr 终端（`hc rm`，不杀活面板），并规划/回收过期僵尸 `judging` 交付（阈值 `max(900 秒, 3 × 裁判超时)`）。支持 `--days`（默认 `7`）、`--max-mb`（默认 `500`）、`--tmp-hours`（默认 `24`）、`--rule-evidence-days`（默认 `7`）、`--rule-evidence-max-mb`（默认 `1024`）、`--no-scratch` / `--no-media` / `--no-rule-evidence` / `--no-tmp` / `--no-terminals`（仅跳过孤儿活跃终端） / `--no-finished-terminals`（跳过已结束终端），以及与 `--no-finished-terminals` 互斥的 `--all-finished-terminals`（额外纳入非 `hf-*` 已结束终端）；`--apply` 才执行删除/回收并将过期 `judging` 标为 `failed`；Git worktree/分支 GC 先出计划，仅处理 `hf-` worktree 与 `opc/`、`hf-` 分支；执行前检查协调器活性并对协调器已死亡的 run 做 reconciliation。回收保留含独有提交的分支；只有 `hflow stop --apply --discard-unmerged` 才显式允许丢弃这些提交；保留 JSON 判决、交付行、活跃 run（孤儿活跃终端保护 `running`/`paused`，其余类别含 `rule-evidence` 与已结束终端另保护 `awaiting_closeout` 与活跃 `ui-verify/.active.pid` 锁）与调用方自身终端（`HC_TERMINAL_ID`），且不跟随符号链接。已结束终端清单只读 `terminals.json`（不启动 core）；未关闭的 legacy 批次会保留，机器限定地址或其它账本上的终端仅在该账本证明 run 已非活跃或已不存在时才移除。清单读取失败是错误。删除前会重读 SQLite。`HC_SOCKET` 决定会话；`HFLOW_HOME` 不会挡住默认家目录中未关闭的 legacy 批次 |
+| 验证与演进 | `hflow prune` | 计划优先的磁盘与终端回收：UI 草稿、过期/超额录像媒体、`rule-evidence` 规则评估产物及遗留临时快照（`settings-pinned`、`baseline-*`）、遗留 `hflow-*` 临时目录（含已过期的只读 `hflow-audit-*` 审计快照，普通可写 worktree 仍交由安全 Git GC）、已结束/失联 run 的孤儿活跃 `hf-*` Worker 终端与已结束 `hf-*` Herdr 终端（`hc rm`，不杀活面板），并规划/回收过期僵尸 `judging` 交付（阈值 `max(900 秒, 3 × 裁判超时)`）以及过期复盘包与演进备份。支持 `--days`（默认 `7`）、`--max-mb`（默认 `500`）、`--tmp-hours`（默认 `24`）、`--rule-evidence-days`（默认 `7`）、`--rule-evidence-max-mb`（默认 `1024`）、`--retro-days`（默认 `30`）、`--no-scratch` / `--no-media` / `--no-rule-evidence` / `--no-tmp` / `--no-terminals`（仅跳过孤儿活跃终端） / `--no-finished-terminals`（跳过已结束终端） / `--no-evolve`（跳过复盘包与演进备份清理），以及与 `--no-finished-terminals` 互斥的 `--all-finished-terminals`（额外纳入非 `hf-*` 已结束终端）；`--apply` 才执行删除/回收并将过期 `judging` 标为 `failed`；Git worktree/分支 GC 先出计划，仅处理 `hf-` worktree 与 `opc/`、`hf-` 分支；执行前检查协调器活性并对协调器已死亡的 run 做 reconciliation。回收保留含独有提交的分支；只有 `hflow stop --apply --discard-unmerged` 才显式允许丢弃这些提交；保留 JSON 判决、交付行、活跃 run（孤儿活跃终端保护 `running`/`paused`，其余类别含 `rule-evidence` 与已结束终端另保护 `awaiting_closeout` 与活跃 `ui-verify/.active.pid` 锁）与调用方自身终端（`HC_TERMINAL_ID`），从不删除演进队列或仍有效的 undo 备份，且不跟随符号链接。已结束终端清单只读 `terminals.json`（不启动 core）；未关闭的 legacy 批次会保留，机器限定地址或其它账本上的终端仅在该账本证明 run 已非活跃或已不存在时才移除。清单读取失败是错误。删除前会重读 SQLite。`HC_SOCKET` 决定会话；`HFLOW_HOME` 不会挡住默认家目录中未关闭的 legacy 批次 |
 | 验证与演进 | `hflow doctor` | 本机主机、Herdr、CLI 与模型栈实时体检，含只读 `l2.core.shell_hygiene` 检查（针对孤儿 `zsh` `ppid=1`、总 `zsh`、`gitstatusd` 风暴与已结束 Herdr 终端堆积仅报 `WARN` 从不 `FAIL`，`WARN` 时文本输出打印 `fix:` 修复建议；`--json` 在磁盘上的 Herdr 终端清单可读时附带顶层 `finished_hc_terminals` 字段（含 `hc` 不在 PATH；会话由 `HC_SOCKET` 决定，否则为 `HC_SESSION`；该检查不启动 Herdr core）） |
 | 验证与演进 | `hflow selftest` | `--tier l0\|l1\|l2\|l3\|all-offline\|all`、`--repo-tests`、`--require-cli`、`--live-smoke`、`--smoke-runner`、`--model`、`--sandbox shadow\|host`（默认 `shadow`）、`--no-record` |
-| 验证与演进 | `hflow evolve` | `status` · `recommend` · `apply` · `export-fixture` · `dismiss` |
-| 验证与演进 | `hflow retro` | 一键复盘分析；`--review`、`--fix`、`--fix --apply` |
+| 验证与演进 | `hflow evolve` | `status [--all]` · `recommend [--id]` · `apply [--id] [--plan\|--dry-run]`（省略 `--id` 保留本机自愈；`--plan` / `--dry-run` 只预览）· `export-fixture --id` · `dismiss --id`（`prp-*` 驳回提案，否则将 `inc-*` 故障标为 `ignored`）· `snooze --id [--days]`（默认 `7`）· `undo --id` · `review [--run] [--repo] [--llm] [--runner]`（默认 `auto`）`[--plan]` |
+| 验证与演进 | `hflow retro` | 一键复盘分析；存在待审演进提案时追加提示；`--review`、`--fix`、`--fix --apply` |
 | 多机集群 | `hflow nodes` | 探测本机与已配置 SSH 主机 |
 | 多机集群 | `hflow sync-nodes` | 将已验证单文件 `hflow` 同步至纳管 SSH 主机 |
 | 多机集群 | `hflow compute` | `list` · `doctor [--notify-sre]` · `run --repo --host --require --shards --timeout --no-cache -- <command>` · `test-sre` · `enable` · `disable` · `clear-cache`，管理远程计算池节点探测、能力路由、分片执行、可选 SRE 告警测试/上报、开关配置与 `verify_cache` 清理 |
@@ -706,6 +713,9 @@ hflow ui --run "$RUN_ID"
 | `HFLOW_DELIVERY_INBOX` | 设为 `0`/`false`/`no`/`off` 或 `1`/`true`/`yes`/`on` 覆盖 `delivery.notify_inbox`（`needs_human` 时是否发 Plannotator Inbox 决策卡，默认 `true`） |
 | `HFLOW_DELIVERY_JUDGE_TIMEOUT_SECS` | 覆盖 Release Judge 无头裁判超时秒数（默认 `300`，钳制 `30–1800`） |
 | `HFLOW_DISABLE_ADAPT_HOOKS` | 设为 `1` 关闭任务后 / 运行后本地执行器适配钩子与漂移事件落盘 |
+| `HFLOW_DISABLE_EVOLVE` | 设为 `1`/`true`/`yes`/`on` 关闭运行后自动演进审查，并跳过已批准经验向简报的注入 |
+| `HFLOW_EVOLVE_NOTIFY` | 运行后审查通知方式：`inbox`、`terminal` 或 `off`（默认 `inbox`）。`off` 同时抑制 stderr 待审提案提示 |
+| `HFLOW_SELFTEST` | 设为 `1` 时跳过运行后自动演进审查 |
 | `HFLOW_DISABLE_WATCHDOG` | 设为 `1` 可禁用后台协调器看门狗；协调器被 SIGKILL 时，该看门狗会回收 run 终端并取消该 run |
 | `HFLOW_VIZ` | 设为 `0`（`false`/`off`/`no`）关闭自动图谱发布与 Herdr 后台开页 |
 | `HFLOW_GIT_HUB_HOST` / `HFLOW_GIT_HUB_BASE` | 多机集群可选 SSH 裸仓 Git Hub（未设时按需回退 `origin`） |
@@ -731,6 +741,7 @@ hflow ui --run "$RUN_ID"
 | :--- | :--- |
 | `HC_TERMINAL_ID` | 由 Herdr 注入；启用多列分屏编排与后台图谱页自动打开 |
 | `HFLOW_WORKER`、`HFLOW_RUN_ID`、`HFLOW_TASK_ID`、`HFLOW_ATTEMPT_ID`、`HFLOW_ACTOR`、`HFLOW_ROLE` | 绑定 Worker CLI 气闸身份 |
+| `HFLOW_REVIEW_WORKER` | 由 `hflow retro --review/--fix` 注入为 `1`；跳过运行后自动演进审查与简报经验注入 |
 | `HFLOW_UI_VERIFY_DIR` | 传给 `ui-verify --command` 的暂存目录，用于产出 `.mp4`/`.webm` |
 | `HFLOW_RULE_*` | 传给仓库规则钩子脚本的上下文变量（`PACK_ID`、`STAGE`、`REPO_ROOT`、`WORK_DIR`、`TARGET_SHA`、`BASE_SHA`、`APPLY`、`PRODUCE`、`ARTIFACT_DIR`、`RESULT_FILE`） |
 
@@ -858,7 +869,7 @@ hflow ui --run "$RUN_ID"
 <summary><strong>目录结构与 Makefile 目标</strong></summary>
 
 ```text
-src/hflow/                # 36 个纯标准库模块，单文件打包至 ~/.local/bin/hflow
+src/hflow/                # 37 个纯标准库模块，单文件打包至 ~/.local/bin/hflow
   __init__.py             包入口与版本元信息
   contracts.py            冻结 v3 数据类、退出码、GraphSnapshot v1 与用户配置
   executor_manifest.py    6-CLI 声明式执行器清单注册表与安全本机 JSON 覆盖
@@ -893,6 +904,7 @@ src/hflow/                # 36 个纯标准库模块，单文件打包至 ~/.loc
   viz_tui.py              Unicode / ASCII / Mermaid 渲染器与交互式 TUI 观察器
   viz_web.py              本机回环 HTTP + SSE Web UI、录像播放与离线导出
   retro.py                一键复盘、Worker 日志归档与隔离自修复
+  evolve_loop.py          确定性运行后审查与人工门禁演进提案
   selftest.py             L0–L3 阶梯自检、隐私脱敏与本地自进化引擎
   cli.py                  统一 CLI 入口（42 条命令）与 HFLOW_WORKER=1 气闸
 mods/hflow-graph/         Herdr Desktop GPUI 图谱 Mod（gpui-kit JS 贝塞尔 DAG）
