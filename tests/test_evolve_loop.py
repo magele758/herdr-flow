@@ -372,7 +372,7 @@ class EvolutionLoopFixesTests(unittest.TestCase):
         stored = json.loads(queue.read_text(encoding="utf-8"))
         self.assertEqual(stored["proposals"]["prp-apply"]["status"], "pending")
 
-    def test_code_fix_executes_command_before_applied(self):
+    def test_config_and_code_fix_return_manual_command_without_executing(self):
         ledger = FakeLedger(home=self.home)
         queue = self.home / "evolve" / "queue.json"
         queue.parent.mkdir(parents=True)
@@ -380,19 +380,22 @@ class EvolutionLoopFixesTests(unittest.TestCase):
             "schema_version": 1,
             "proposals": {
                 "prp-fix": {
-                    "id": "prp-fix", "kind": "code_fix", "command": "true", "status": "pending",
-                    "paths": [str(self.home / "fix-target.txt")],
+                    "id": "prp-fix", "kind": "code_fix", "command": "hflow retro --fix", "status": "pending",
                 }
             },
         }), encoding="utf-8")
-        ran = {}
+        ran = []
         def fake_cmd(argv, **kwargs):
-            ran["argv"] = argv
+            ran.append(argv)
             return type("R", (), {"returncode": 0, "stdout": "ok", "stderr": ""})()
-        (self.home / "fix-target.txt").write_text("before\n", encoding="utf-8")
         result = ev.approve_proposal(ledger, "prp-fix", home=self.home, run_cmd=fake_cmd)
         self.assertTrue(result.get("ok"), result)
-        self.assertEqual(ran["argv"], ["true"])
+        self.assertFalse(result.get("executed"))
+        self.assertTrue(result.get("manual_required"))
+        self.assertEqual(result.get("command"), "hflow retro --fix")
+        self.assertEqual(ran, [])
+        stored = json.loads(queue.read_text(encoding="utf-8"))
+        self.assertEqual(stored["proposals"]["prp-fix"]["status"], "pending")
 
 
 class EvolutionLoopRound2Tests(unittest.TestCase):
@@ -500,39 +503,37 @@ class EvolutionLoopRound2Tests(unittest.TestCase):
         self.assertEqual(calls["n"], 2)
 
     def test_concurrent_approve_runs_side_effect_once(self):
-        ledger = FakeLedger(home=self.home)
-        target = self.home / "concurrent.txt"
-        target.write_text("orig\n", encoding="utf-8")
+        ledger = self._ledger()
+        catalog = self.home / "model-catalog.json"
+        catalog.write_text('{"models":["old"]}\n', encoding="utf-8")
         queue = self.home / "evolve" / "queue.json"
-        queue.parent.mkdir(parents=True)
+        queue.parent.mkdir(parents=True, exist_ok=True)
         queue.write_text(json.dumps({
             "schema_version": 1,
             "proposals": {
-                "prp-race": {
-                    "id": "prp-race", "kind": "code_fix", "status": "pending",
-                    "command": "true", "paths": [str(target)],
-                }
+                "prp-race": {"id": "prp-race", "kind": "evolve_apply", "status": "pending"}
             },
         }), encoding="utf-8")
         started = threading.Barrier(2)
         ran = []
 
-        def slow_cmd(argv, **kwargs):
-            ran.append(argv)
+        def slow_apply(*_args, **_kwargs):
+            ran.append(1)
             time.sleep(0.15)
-            return type("R", (), {"returncode": 0, "stdout": "ok", "stderr": ""})()
+            return {"ok": True}
 
         results = []
 
         def worker():
             started.wait()
-            results.append(ev.approve_proposal(ledger, "prp-race", home=self.home, run_cmd=slow_cmd))
+            results.append(ev.approve_proposal(ledger, "prp-race", home=self.home))
 
-        threads = [threading.Thread(target=worker) for _ in range(2)]
-        for thread in threads:
-            thread.start()
-        for thread in threads:
-            thread.join()
+        with patch("hflow.selftest.apply_local_evolution", side_effect=slow_apply):
+            threads = [threading.Thread(target=worker) for _ in range(2)]
+            for thread in threads:
+                thread.start()
+            for thread in threads:
+                thread.join()
         oks = [item for item in results if item.get("ok")]
         self.assertEqual(len(oks), 1, results)
         self.assertEqual(len(ran), 1, ran)
@@ -565,7 +566,7 @@ class EvolutionLoopRound2Tests(unittest.TestCase):
         self.assertFalse(undone.get("ok"), undone)
         self.assertEqual(undone.get("error"), "backup_missing")
 
-    def test_code_fix_undo_restores_backed_up_file(self):
+    def test_config_fix_is_manual_and_does_not_execute_commands(self):
         ledger = FakeLedger(home=self.home)
         target = self.home / "cfg.json"
         target.write_text("old\n", encoding="utf-8")
@@ -576,20 +577,18 @@ class EvolutionLoopRound2Tests(unittest.TestCase):
             "proposals": {
                 "prp-fix": {
                     "id": "prp-fix", "kind": "config_fix", "status": "pending",
-                    "command": "true", "paths": [str(target)],
+                    "command": "hflow models unpin stale", "paths": [str(target)],
                 }
             },
         }), encoding="utf-8")
 
-        def mutate(argv, **kwargs):
-            target.write_text("new\n", encoding="utf-8")
-            return type("R", (), {"returncode": 0, "stdout": "ok", "stderr": ""})()
+        def fail_if_called(argv, **kwargs):
+            raise AssertionError("config_fix command must never execute")
 
-        approved = ev.approve_proposal(ledger, "prp-fix", home=self.home, run_cmd=mutate)
+        approved = ev.approve_proposal(ledger, "prp-fix", home=self.home, run_cmd=fail_if_called)
         self.assertTrue(approved.get("ok"), approved)
-        self.assertEqual(target.read_text(encoding="utf-8"), "new\n")
-        undone = ev.undo_proposal(ledger, "prp-fix", home=self.home)
-        self.assertTrue(undone.get("ok"), undone)
+        self.assertFalse(approved.get("executed"))
+        self.assertTrue(approved.get("manual_required"))
         self.assertEqual(target.read_text(encoding="utf-8"), "old\n")
 
     def test_evolve_apply_undo_restores_catalog(self):
@@ -720,7 +719,7 @@ class EvolutionLoopRound3Tests(unittest.TestCase):
         ledger.update_run_status(run_id, status)
         return run_id
 
-    def test_fix_rejects_escaped_absolute_traversal_and_command_paths(self):
+    def test_fix_proposals_never_execute_commands_even_with_escape_paths(self):
         ledger = FakeLedger(home=self.home)
         outside = Path(self.tmp.name).parent / f"evolve-fix-escape-{os.getpid()}.txt"
         outside.write_text("secret\n", encoding="utf-8")
@@ -728,56 +727,93 @@ class EvolutionLoopRound3Tests(unittest.TestCase):
         queue = self._write_queue({
             "prp-abs": {
                 "id": "prp-abs", "kind": "config_fix", "status": "pending",
-                "command": "true", "paths": [str(outside)],
+                "command": f"touch {outside}", "paths": [str(outside)],
             },
             "prp-dotdot": {
                 "id": "prp-dotdot", "kind": "code_fix", "status": "pending",
-                "command": "true", "paths": ["../escape.txt"],
-            },
-            "prp-cmd": {
-                "id": "prp-cmd", "kind": "code_fix", "status": "pending",
-                "command": f"touch {outside}",
+                "command": "rm -rf /", "paths": ["../escape.txt"],
             },
         })
-        abs_result = ev.approve_proposal(ledger, "prp-abs", home=self.home)
-        self.assertFalse(abs_result.get("ok"), abs_result)
-        self.assertEqual(abs_result.get("error"), "unsafe_fix_path")
-        self.assertEqual(outside.read_text(encoding="utf-8"), "secret\n")
-        traversal = ev.approve_proposal(ledger, "prp-dotdot", home=self.home)
-        self.assertFalse(traversal.get("ok"), traversal)
-        command_only = ev.approve_proposal(ledger, "prp-cmd", home=self.home)
-        self.assertFalse(command_only.get("ok"), command_only)
-        self.assertEqual(command_only.get("error"), "missing_backup_paths")
+        for pid in ("prp-abs", "prp-dotdot"):
+            res = ev.approve_proposal(ledger, pid, home=self.home)
+            self.assertTrue(res.get("ok"), res)
+            self.assertFalse(res.get("executed"))
+            self.assertTrue(res.get("manual_required"))
         stored = json.loads(queue.read_text(encoding="utf-8"))
         self.assertEqual(stored["proposals"]["prp-abs"]["status"], "pending")
+        self.assertEqual(stored["proposals"]["prp-dotdot"]["status"], "pending")
         self.assertEqual(outside.read_text(encoding="utf-8"), "secret\n")
 
-    def test_fix_allows_declared_allowed_path_and_runs_in_repo_cwd(self):
+    def test_corrupt_queue_is_preserved_not_overwritten(self):
         ledger = FakeLedger(home=self.home)
-        repo = self.home / "repo"
-        repo.mkdir()
-        target = repo / "cfg.json"
-        target.write_text("old\n", encoding="utf-8")
+        queue = self.home / "evolve" / "queue.json"
+        queue.parent.mkdir(parents=True, exist_ok=True)
+        queue.write_text("{corrupt json", encoding="utf-8")
+        with self.assertRaises(ValueError):
+            ev.list_proposals(ledger, home=self.home)
+        self.assertEqual(queue.read_text(encoding="utf-8"), "{corrupt json")
+
+    def test_truthy_env_vars_suppress_review_and_empty_status_fails_closed(self):
+        for key in ("HFLOW_WORKER", "HFLOW_REVIEW_WORKER", "HFLOW_SELFTEST"):
+            suppressed, _ = ev.should_suppress_post_run_review(env={key: "true"})
+            self.assertTrue(suppressed, key)
+        self.assertEqual(
+            ev.format_briefing_lessons(
+                repo_path=str(self.home),
+                home=self.home,
+                env={"HFLOW_REVIEW_WORKER": "yes"},
+            ),
+            [],
+        )
+        ledger = self._ledger()
+        res = ev.maybe_run_post_run_review(ledger, run_id="run-empty", env={})
+        self.assertFalse(res.get("reviewed"))
+        self.assertTrue(res.get("skipped"))
+
+    def test_recovery_failure_marks_recovery_failed_not_pending(self):
+        ledger = FakeLedger(home=self.home)
+        op_id = "op-bad"
+        backup_dir = self.home / "evolve" / "backups" / op_id
+        (backup_dir / "files").mkdir(parents=True, exist_ok=True)
+        (backup_dir / "meta.json").write_text(json.dumps({
+            "op_id": op_id,
+            "files": [{"source": str(self.home / "model-catalog.json"), "backup": str(backup_dir / "files" / "0"), "sha256": "deadbeef", "existed": True}],
+        }), encoding="utf-8")
         self._write_queue({
-            "prp-fix": {
-                "id": "prp-fix", "kind": "config_fix", "status": "pending",
-                "command": "true", "repo_path": str(repo),
-                "allowed_paths": [str(repo)], "paths": [str(target)],
+            "prp-rec": {
+                "id": "prp-rec", "kind": "evolve_apply", "status": "applying",
+                "apply_op_id": op_id, "applying_at": time.time() - ev.DEFAULT_APPLY_CLAIM_SECS - 10,
             }
         })
-        seen = {}
+        ev.recover_stale_applications(self.home)
+        stored = json.loads((self.home / "evolve" / "queue.json").read_text(encoding="utf-8"))
+        self.assertEqual(stored["proposals"]["prp-rec"]["status"], "recovery_failed")
+        self.assertIn("backup_missing", stored["proposals"]["prp-rec"]["recovery_error"])
 
-        def fake_cmd(argv, **kwargs):
-            seen["cwd"] = kwargs.get("cwd")
-            target.write_text("new\n", encoding="utf-8")
-            return type("R", (), {"returncode": 0, "stdout": "ok", "stderr": ""})()
-
-        approved = ev.approve_proposal(ledger, "prp-fix", home=self.home, run_cmd=fake_cmd)
+    def test_undo_verifies_backup_sha256_integrity(self):
+        ledger = self._ledger()
+        catalog = self.home / "model-catalog.json"
+        catalog.write_text('{"models":["old"]}\n', encoding="utf-8")
+        queue = self._write_queue({
+            "prp-sha": {"id": "prp-sha", "kind": "evolve_apply", "status": "pending"}
+        })
+        with patch("hflow.selftest.apply_local_evolution", return_value={"ok": True}):
+            approved = ev.approve_proposal(ledger, "prp-sha", home=self.home)
         self.assertTrue(approved.get("ok"), approved)
-        self.assertEqual(Path(seen["cwd"]).resolve(), repo.resolve())
-        undone = ev.undo_proposal(ledger, "prp-fix", home=self.home)
-        self.assertTrue(undone.get("ok"), undone)
-        self.assertEqual(target.read_text(encoding="utf-8"), "old\n")
+        op_id = json.loads(queue.read_text(encoding="utf-8"))["proposals"]["prp-sha"]["backup_op_id"]
+        backup_file = self.home / "evolve" / "backups" / op_id / "files" / "0"
+        backup_file.write_text('{"models":["tampered"]}\n', encoding="utf-8")
+        undone = ev.undo_proposal(ledger, "prp-sha", home=self.home)
+        self.assertFalse(undone.get("ok"), undone)
+        self.assertEqual(undone.get("error"), "backup_integrity_failed")
+        self.assertIn("old", catalog.read_text(encoding="utf-8"))
+
+    def test_sqlite_backup_excludes_wal_and_shm_sidecars(self):
+        ledger = self._ledger()
+        db_path = Path(ledger.db_path)
+        files = ev._evolve_apply_backup_files(ledger, self.home)
+        self.assertIn(db_path, files)
+        self.assertFalse(any(str(p).endswith(("-wal", "-shm")) for p in files))
 
     def test_fixture_backup_happens_before_export_and_undo_deletes_new_file(self):
         ledger = self._ledger()
@@ -836,24 +872,25 @@ class EvolutionLoopRound3Tests(unittest.TestCase):
         self.assertFalse(any(item.get("state") == "reverted" for item in results))
 
     def test_undo_preflight_does_not_partially_restore(self):
-        ledger = FakeLedger(home=self.home)
-        first = self.home / "one.txt"
-        second = self.home / "two.txt"
-        first.write_text("old-one\n", encoding="utf-8")
-        second.write_text("old-two\n", encoding="utf-8")
+        ledger = self._ledger()
+        catalog = self.home / "model-catalog.json"
+        caps = self.home / "adapt" / "caps.json"
+        caps.parent.mkdir(parents=True, exist_ok=True)
+        catalog.write_text("old-one\n", encoding="utf-8")
+        caps.write_text("old-two\n", encoding="utf-8")
         self._write_queue({
             "prp-multi": {
-                "id": "prp-multi", "kind": "config_fix", "status": "pending",
-                "command": "true", "paths": [str(first), str(second)],
+                "id": "prp-multi", "kind": "evolve_apply", "status": "pending",
             }
         })
 
-        def mutate(argv, **kwargs):
-            first.write_text("new-one\n", encoding="utf-8")
-            second.write_text("new-two\n", encoding="utf-8")
-            return type("R", (), {"returncode": 0, "stdout": "ok", "stderr": ""})()
+        def mutate(*_args, **_kwargs):
+            catalog.write_text("new-one\n", encoding="utf-8")
+            caps.write_text("new-two\n", encoding="utf-8")
+            return {"ok": True}
 
-        approved = ev.approve_proposal(ledger, "prp-multi", home=self.home, run_cmd=mutate)
+        with patch("hflow.selftest.apply_local_evolution", side_effect=mutate):
+            approved = ev.approve_proposal(ledger, "prp-multi", home=self.home)
         self.assertTrue(approved.get("ok"), approved)
         stored = json.loads((self.home / "evolve" / "queue.json").read_text(encoding="utf-8"))
         op_id = stored["proposals"]["prp-multi"]["backup_op_id"]
@@ -862,8 +899,8 @@ class EvolutionLoopRound3Tests(unittest.TestCase):
         undone = ev.undo_proposal(ledger, "prp-multi", home=self.home)
         self.assertFalse(undone.get("ok"), undone)
         self.assertEqual(undone.get("error"), "backup_missing")
-        self.assertEqual(first.read_text(encoding="utf-8"), "new-one\n")
-        self.assertEqual(second.read_text(encoding="utf-8"), "new-two\n")
+        self.assertEqual(catalog.read_text(encoding="utf-8"), "new-one\n")
+        self.assertEqual(caps.read_text(encoding="utf-8"), "new-two\n")
         stored = json.loads((self.home / "evolve" / "queue.json").read_text(encoding="utf-8"))
         self.assertEqual(stored["proposals"]["prp-multi"]["status"], "applied")
 

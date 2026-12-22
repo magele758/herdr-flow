@@ -10,10 +10,8 @@ import math
 import os
 from pathlib import Path
 import re
-import shlex
 import shutil
 import sqlite3
-import subprocess
 import time
 import uuid
 from typing import Any, Callable, Iterator, Mapping, Sequence
@@ -70,15 +68,18 @@ def resolve_notify_mode(env: Mapping[str, str] | None = None) -> str:
     raw = str(source.get(ENV_HFLOW_EVOLVE_NOTIFY) or "").strip().lower()
     return raw if raw in EVOLVE_NOTIFY_MODES else DEFAULT_EVOLVE_NOTIFY
 
+def _env_truthy(source: Mapping[str, Any], key: str) -> bool:
+    return str(source.get(key) or "").strip().lower() in {"1", "true", "yes", "on"}
+
 def is_evolve_disabled(env: Mapping[str, str] | None = None) -> bool:
     source = os.environ if env is None else env
-    return str(source.get(ENV_HFLOW_DISABLE_EVOLVE) or "").strip().lower() in {"1","true","yes","on"}
+    return _env_truthy(source, ENV_HFLOW_DISABLE_EVOLVE)
 
 def should_suppress_post_run_review(*, env: Mapping[str, str] | None = None, dry_run: bool = False, origin: str = "") -> tuple[bool, str]:
     source = os.environ if env is None else env
-    checks = ((is_evolve_disabled(source),"disabled"), (str(source.get(ENV_HFLOW_WORKER) or "")=="1","worker"),
-              (str(source.get(ENV_HFLOW_REVIEW_WORKER) or "")=="1","review_worker"),
-              (str(source.get(ENV_HFLOW_SELFTEST) or "")=="1","selftest"), (bool(dry_run),"dry_run"),
+    checks = ((is_evolve_disabled(source),"disabled"), (_env_truthy(source, ENV_HFLOW_WORKER),"worker"),
+              (_env_truthy(source, ENV_HFLOW_REVIEW_WORKER),"review_worker"),
+              (_env_truthy(source, ENV_HFLOW_SELFTEST),"selftest"), (bool(dry_run),"dry_run"),
               (str(origin or "").strip().lower()=="evolution","origin"))
     for matched, reason in checks:
         if matched: return True, reason
@@ -168,15 +169,6 @@ def _assert_allowed_path(path: Path, roots: Sequence[Path]) -> Path:
         if _path_allowed(path, [root]) and not _symlink_under(path, Path(root)):
             return path
     raise OSError(f"unsafe evolution path: {path}")
-def _fix_command_cwd(proposal: Mapping[str, Any], home: Path) -> Path:
-    repo = _proposal_repo_path(proposal)
-    if repo is not None:
-        try:
-            if repo.is_dir() and not repo.is_symlink():
-                return repo
-        except OSError:
-            pass
-    return Path(home)
 def _fixture_export_path(ledger: Any, incident_id: str, out_dir: Path) -> Path:
     getter = getattr(ledger, "get_incident", None)
     inc = getter(incident_id) if callable(getter) else None
@@ -291,9 +283,12 @@ def _load_queue_unlocked(home: Path | None) -> dict[str, Any]:
     root = _home_root(home)
     if path.exists() or path.is_symlink():
         _assert_safe_under(path, root)
-    if not path.exists(): return _default_queue()
-    try: return _merge_queue(json.loads(path.read_text(encoding="utf-8")))
-    except (OSError, ValueError, TypeError): return _default_queue()
+    if not path.exists():
+        return _default_queue()
+    raw = json.loads(path.read_text(encoding="utf-8"))
+    if not isinstance(raw, dict):
+        raise ValueError(f"corrupt evolution queue (expected JSON object): {path}")
+    return _merge_queue(raw)
 def _atomic_json(path: Path, value: Mapping[str, Any]) -> None:
     if path.parent.exists() or path.parent.is_symlink():
         if path.parent.is_symlink() or path.is_symlink():
@@ -576,8 +571,9 @@ def _pending(queue: Mapping[str,Any]) -> list[dict[str,Any]]:
 def maybe_run_post_run_review(ledger: Any, *, run_id: str="", batch_id: str="", delivery_id: str="", repo_path: str="", formation: str="", terminal_status: str="", delivery_status: str="", closeout_status: str="", dry_run: bool=False, origin: str="", delivery_inbox_sent: bool=False, env: Mapping[str,str]|None=None, stderr_fn: Callable[[str],None]|None=None, send_inbox_fn: Callable[...,dict[str,Any]]|None=None, plannotator_bin: str="", run_cmd: Any=None) -> dict[str,Any]:
     suppressed,reason=should_suppress_post_run_review(env=env,dry_run=dry_run,origin=origin)
     if suppressed:return {"reviewed":False,"suppressed":True,"reason":reason}
-    status=str(terminal_status or closeout_status or delivery_status or "").lower()
-    if status in _NON_TERMINAL or (status and status not in _TERMINAL): return {"reviewed":False,"skipped":True,"reason":"non_terminal"}
+    status=str(terminal_status or closeout_status or delivery_status or "").strip().lower()
+    if not status or status in _NON_TERMINAL or status not in _TERMINAL:
+        return {"reviewed":False,"skipped":True,"reason":"non_terminal"}
     try:
         evaluate_applied_outcomes(ledger)
     except Exception:
@@ -694,11 +690,12 @@ def _proposal_declared_paths(proposal: Mapping[str, Any], home: Path | None = No
                     found.append(_normalize_proposal_path(item, root, proposal))
     return _unique_paths(found)
 def _evolve_apply_backup_files(ledger: Any, home: Path) -> list[Path]:
-    files: list[Path] = [home / "model-catalog.json", home / "adapt" / "caps.json", hflow_home() / "model-catalog.json", hflow_home() / "adapt" / "caps.json"]
+    files: list[Path] = [home / "model-catalog.json", home / "adapt" / "caps.json"]
     db = getattr(ledger, "db_path", None)
-    if db:
-        path = Path(str(db))
-        files.extend([path, Path(str(path) + "-wal"), Path(str(path) + "-shm")])
+    if isinstance(db, (str, Path)) and str(db).strip():
+        path = Path(db).expanduser()
+        if _is_within(path, home):
+            files.append(path)
     return _unique_paths(files)
 def _backup_sqlite(src: Path, dest: Path) -> None:
     dest.parent.mkdir(parents=True, exist_ok=True)
@@ -761,31 +758,32 @@ def _rule_target(root: Path, proposal: Mapping[str,Any]) -> Path:
     target=rules_dir/pack/"rule.json"
     _assert_safe_under(target, root)
     return target
-def _run_fix_command(command: Any, run_cmd: Any=None, *, cwd: Path | None = None) -> dict[str,Any]:
-    if isinstance(command, (list, tuple)):
-        argv=[str(x) for x in command]
-    else:
-        text=str(command or "").strip()
-        if not text: raise ValueError("missing_fix_command")
-        argv=shlex.split(text)
-    if not argv: raise ValueError("missing_fix_command")
-    runner=run_cmd or subprocess.run
-    workdir = str(cwd) if cwd is not None else None
-    try:
-        proc=runner(argv, capture_output=True, text=True, timeout=120, check=False, cwd=workdir)
-    except TypeError:
-        try:
-            proc=runner(argv, cwd=workdir)
-        except TypeError:
-            proc=runner(argv)
-    code=int(getattr(proc, "returncode", 1) or 0)
-    return {"ok": code==0, "returncode": code, "stdout": str(getattr(proc, "stdout", "") or "")[-2000:], "stderr": str(getattr(proc, "stderr", "") or "")[-2000:], "command": argv, "cwd": workdir or ""}
 def _claim_is_stale(proposal: Mapping[str, Any], now: float | None = None) -> bool:
     if str(proposal.get("status") or "") != "applying":
         return False
     started = _parse_time(proposal.get("applying_at") or 0)
     current = _now() if now is None else now
     return (not started) or (current - started >= DEFAULT_APPLY_CLAIM_SECS)
+def _write_bytes_nofollow(path: Path, data: bytes, root: Path) -> None:
+    _assert_safe_under(path, root)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    _assert_safe_under(path, root)
+    temp = path.with_name(f".{path.name}.{os.getpid()}.{time.time_ns()}.tmp")
+    flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0)
+    fd = os.open(str(temp), flags, 0o600)
+    try:
+        with os.fdopen(fd, "wb") as stream:
+            stream.write(data)
+            stream.flush()
+            os.fsync(stream.fileno())
+    except BaseException:
+        try:
+            temp.unlink(missing_ok=True)
+        except OSError:
+            pass
+        raise
+    _assert_safe_under(path, root)
+    os.replace(temp, path)
 def _restore_backup_files(home: Path, op_id: str, proposal: Mapping[str, Any] | None = None) -> dict[str, Any]:
     meta_path = _backup_path(home, op_id) / "meta.json"
     if not op_id or not meta_path.exists():
@@ -799,8 +797,6 @@ def _restore_backup_files(home: Path, op_id: str, proposal: Mapping[str, Any] | 
         return {"ok": False, "error": "invalid_backup"}
     files = meta.get("files") if isinstance(meta.get("files"), list) else []
     roots = list(_allowed_roots(home, proposal))
-    if str((proposal or {}).get("kind") or "") == "evolve_apply":
-        roots = _unique_paths(roots + [hflow_home()])
     planned: list[dict[str, Any]] = []
     for item in files:
         if not isinstance(item, Mapping):
@@ -813,6 +809,7 @@ def _restore_backup_files(home: Path, op_id: str, proposal: Mapping[str, Any] | 
         if src.is_symlink() or (str(backup) and backup.exists() and backup.is_symlink()):
             return {"ok": False, "error": "unsafe_restore_path", "path": str(src)}
         existed = item.get("existed", True if item.get("backup") else False)
+        backup_bytes: bytes | None = None
         if existed:
             if not item.get("backup") or not backup.exists():
                 return {"ok": False, "error": "backup_missing", "path": str(src)}
@@ -820,19 +817,30 @@ def _restore_backup_files(home: Path, op_id: str, proposal: Mapping[str, Any] | 
                 _assert_safe_under(backup, evolve_dir(home))
             except OSError:
                 return {"ok": False, "error": "unsafe_restore_path", "path": str(backup)}
+            expected_sha = str(item.get("sha256") or "")
+            backup_bytes = backup.read_bytes()
+            actual_backup_sha = hashlib.sha256(backup_bytes).hexdigest()
+            if not expected_sha or actual_backup_sha != expected_sha:
+                return {"ok": False, "error": "backup_integrity_failed", "path": str(src)}
         applied_sha = str(item.get("applied_sha256") or "")
-        current_sha = hashlib.sha256(src.read_bytes()).hexdigest() if src.exists() and src.is_file() else ""
+        current_sha = hashlib.sha256(src.read_bytes()).hexdigest() if src.exists() and src.is_file() and not src.is_symlink() else ""
         if applied_sha and current_sha and current_sha != applied_sha and current_sha != str(item.get("sha256") or ""):
             return {"ok": False, "error": "modified_externally", "path": str(src)}
         snapshot = None
         snapshot_existed = bool(src.exists() and src.is_file() and not src.is_symlink())
         if snapshot_existed:
             snapshot = src.read_bytes()
-        planned.append({"src": src, "backup": backup, "existed": bool(existed), "snapshot": snapshot, "snapshot_existed": snapshot_existed})
+        containing = next((r for r in roots if _is_within(src, r)), Path(home))
+        planned.append({
+            "src": src, "root": containing, "existed": bool(existed),
+            "backup_bytes": backup_bytes, "snapshot": snapshot, "snapshot_existed": snapshot_existed,
+        })
     restored: list[str] = []
     try:
         for item in planned:
             src = item["src"]
+            containing = item["root"]
+            _assert_allowed_path(src, roots)
             if not item["existed"]:
                 if src.exists() or src.is_symlink():
                     if src.is_symlink() or not src.is_file():
@@ -840,23 +848,29 @@ def _restore_backup_files(home: Path, op_id: str, proposal: Mapping[str, Any] | 
                     src.unlink()
                     restored.append(str(src))
                 continue
-            src.parent.mkdir(parents=True, exist_ok=True)
-            shutil.copy2(item["backup"], src, follow_symlinks=False)
+            if src.suffix == ".db" or src.name.endswith(".db"):
+                for sidecar_suffix in ("-wal", "-shm"):
+                    sidecar = Path(str(src) + sidecar_suffix)
+                    if (sidecar.exists() or sidecar.is_symlink()) and not sidecar.is_symlink() and sidecar.is_file():
+                        _assert_allowed_path(sidecar, roots)
+                        sidecar.unlink()
+            assert item["backup_bytes"] is not None
+            _write_bytes_nofollow(src, item["backup_bytes"], containing)
             restored.append(str(src))
     except Exception as exc:
         for item in reversed(planned):
             src = item["src"]
+            containing = item["root"]
             try:
                 if item["snapshot_existed"] and item["snapshot"] is not None:
-                    src.parent.mkdir(parents=True, exist_ok=True)
-                    src.write_bytes(item["snapshot"])
+                    _write_bytes_nofollow(src, item["snapshot"], containing)
                 elif src.exists() and src.is_file() and not src.is_symlink():
                     src.unlink()
             except OSError:
                 pass
         message = str(exc)
-        if message.startswith("unsafe_restore_path:"):
-            return {"ok": False, "error": "unsafe_restore_path", "path": message.split(":", 1)[-1]}
+        if message.startswith("unsafe_restore_path:") or "unsafe evolution path" in message:
+            return {"ok": False, "error": "unsafe_restore_path", "path": message.split(":", 1)[-1].strip()}
         return {"ok": False, "error": "restore_failed", "detail": message}
     return {"ok": True, "restored": restored}
 def recover_stale_applications(home: Path) -> list[str]:
@@ -869,14 +883,24 @@ def recover_stale_applications(home: Path) -> list[str]:
             recovered.append((str(pid), str(proposal.get("apply_op_id") or ""), dict(proposal)))
     restored_ids: list[str] = []
     for pid, op_id, proposal in recovered:
+        restore_ok = True
+        restore_err = ""
         if op_id and (_backup_path(home, op_id) / "meta.json").exists():
-            _restore_backup_files(home, op_id, proposal)
+            res = _restore_backup_files(home, op_id, proposal)
+            restore_ok = bool(res.get("ok"))
+            if not restore_ok:
+                restore_err = str(res.get("error") or "restore_failed")
         with _queue_locked(home, write=True, create=True) as queue:
             current = queue.get("proposals", {}).get(pid) or {}
             if str(current.get("status") or "") == "applying" and str(current.get("apply_op_id") or "") == op_id:
-                current["status"] = "pending"
-                current.pop("apply_op_id", None)
-                current.pop("applying_at", None)
+                if restore_ok:
+                    current["status"] = "pending"
+                    current.pop("apply_op_id", None)
+                    current.pop("applying_at", None)
+                    current.pop("recovery_error", None)
+                else:
+                    current["status"] = "recovery_failed"
+                    current["recovery_error"] = restore_err
         restored_ids.append(pid)
     return restored_ids
 def _claim_proposal(root: Path, proposal_id: str, op_id: str) -> tuple[dict[str, Any] | None, dict[str, Any] | None]:
@@ -949,9 +973,9 @@ def approve_proposal(ledger: Any, proposal_id: str, *, plan: bool=False, out_dir
             path=selftest.export_incident_fixture(ledger,str(proposal.get("incident_id") or ""), dest_dir); result["path"]=str(path)
         elif kind=="evolve_apply":
             from . import selftest
-            apply_roots = _unique_paths([root, hflow_home(), Path(str(getattr(ledger, "db_path", root) or root)).expanduser().resolve().parent])
+            apply_roots = [root]
             _make_backup(root, op_id, _evolve_apply_backup_files(ledger, root), allowed_roots=apply_roots)
-            applied=selftest.apply_local_evolution(ledger,which=which,run_cmd=run_cmd); result["apply"]=applied
+            applied=selftest.apply_local_evolution(ledger,which=which,run_cmd=run_cmd,sim_home=root); result["apply"]=applied
             if not applied.get("ok"):
                 _unclaim_proposal(root, proposal_id)
                 return {"ok":False,"error":"evolve_apply_failed","proposal_id":proposal_id,"apply":applied}
@@ -975,23 +999,20 @@ def approve_proposal(ledger: Any, proposal_id: str, *, plan: bool=False, out_dir
             temp.write_text(json.dumps(payload,ensure_ascii=False,sort_keys=True,indent=2)+"\n",encoding="utf-8")
             os.replace(temp,target); result["path"]=str(target)
         elif kind in {"config_fix","code_fix"}:
-            declared=_proposal_declared_paths(proposal, root)
-            if not declared:
-                _unclaim_proposal(root, proposal_id)
-                return {"ok":False,"error":"missing_backup_paths","proposal_id":proposal_id}
-            roots = _allowed_roots(root, proposal)
-            try:
-                for item in declared:
-                    _assert_allowed_path(item, roots)
-            except OSError as exc:
-                _unclaim_proposal(root, proposal_id)
-                return {"ok":False,"error":"unsafe_fix_path","detail":str(exc),"proposal_id":proposal_id}
-            _make_backup(root, op_id, declared, allowed_roots=roots)
-            ran=_run_fix_command(proposal.get("command"), run_cmd=run_cmd, cwd=_fix_command_cwd(proposal, root))
-            result["command"]=ran.get("command"); result["fix"]=ran
-            if not ran.get("ok"):
-                _unclaim_proposal(root, proposal_id)
-                return {"ok":False,"error":"fix_command_failed","proposal_id":proposal_id,"fix":ran}
+            # Security invariant: never execute arbitrary commands from proposals.
+            # Return the copyable command for explicit manual execution instead.
+            cmd_raw = proposal.get("command")
+            cmd_text = " ".join(str(x) for x in cmd_raw) if isinstance(cmd_raw, (list, tuple)) else str(cmd_raw or "").strip()
+            _unclaim_proposal(root, proposal_id)
+            return {
+                "ok": True,
+                "proposal_id": proposal_id,
+                "kind": kind,
+                "executed": False,
+                "manual_required": True,
+                "command": cmd_text,
+                "status": "pending",
+            }
         else:
             _unclaim_proposal(root, proposal_id)
             return {"ok":False,"error":"unsupported_proposal_kind","kind":kind}
@@ -1145,7 +1166,7 @@ def evaluate_applied_outcomes(ledger: Any, *, home: Path|None=None)->list[dict[s
     return results
 def format_briefing_lessons(*, repo_path: str, role: str="", formation: str="", paths: Sequence[str]=(), readonly: bool=False, home: Path|None=None, env: Mapping[str,str]|None=None)->list[str]:
     source=os.environ if env is None else env
-    if readonly or is_evolve_disabled(source) or str(source.get(ENV_HFLOW_REVIEW_WORKER) or "")=="1":return []
+    if readonly or is_evolve_disabled(source) or _env_truthy(source, ENV_HFLOW_REVIEW_WORKER):return []
     try:
         path=_queue_path(home)
         if path.is_symlink() or path.parent.is_symlink():
