@@ -245,14 +245,75 @@ class PromptAndCaptureTests(unittest.TestCase):
                 lock_path=out / "lock",
                 _ops=ops,
             )
+            prompt_written = Path(result["prompt_path"]).read_text(encoding="utf-8")
         self.assertEqual(result["status"], "pass")
         self.assertEqual(result["report"]["status"], "PASS")
         self.assertEqual(clipboard[0], "original clipboard")
         clicks = [value for kind, value in calls if kind == "click"]
         self.assertTrue(clicks)
         self.assertLess(clicks[0][1], 0)
+        keys = [value for kind, value in calls if kind == "key"]
+        self.assertIn((9, 0x100000), keys)   # Command+V
+        self.assertIn((36, 0), keys)         # Return to submit
+        self.assertIn("/report", prompt_written)
+        self.assertNotIn("/api/report\n", prompt_written)
         self.assertTrue(result["keyframe_paths"])
         self.assertTrue(result["report_path"])
+
+    def test_capture_fails_closed_if_launcher_never_appears(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="hflow-skydive-nol-") as raw_dir:
+            out = Path(raw_dir)
+            keys: list[object] = []
+            ticks = iter([0.0, 1.0, 10.0, 11.0, 12.0])
+            ops = {
+                "check_available": lambda: (True, ""),
+                "get_launcher_rect": lambda: None,
+                "send_key": lambda *key: keys.append(key),
+                "click_point": lambda *pt: None,
+                "get_clipboard": lambda: "orig",
+                "set_clipboard": lambda _v: None,
+                "capture_screen": lambda *a, **k: None,
+                "sleep": lambda _s: None,
+                "launch_sleep": lambda _s: None,
+            }
+            with patch.object(skydive_driver, "read_skydive_hotkey", return_value=(49, 0x80000)), \
+                 patch.object(skydive_driver.time, "monotonic", side_effect=lambda: next(ticks, 99.0)):
+                result = skydive_driver.run_skydive_capture(
+                    output_dir=out, prompt="Run", timeout_secs=2, frame_interval_secs=0, lock_path=out / "lock", _ops=ops,
+                )
+        self.assertEqual(result["status"], "capture_error")
+        self.assertIn("Launcher", result["reason"])
+        self.assertNotIn((9, 0x100000), keys)
+        self.assertNotIn((36, 0), keys)
+
+    def test_capture_summons_hotkey_when_launcher_initially_closed(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="hflow-skydive-summon-") as raw_dir:
+            out = Path(raw_dir)
+            calls: list[tuple[str, object]] = []
+            rects = iter([None, (20, -200, 600, 80)])
+
+            def sleep(_seconds: float) -> None:
+                (out / "skydive-report.json").write_text(json.dumps({"status": "PASS"}), encoding="utf-8")
+
+            ops = {
+                "check_available": lambda: (True, ""),
+                "get_launcher_rect": lambda: next(rects, (20, -200, 600, 80)),
+                "send_key": lambda *key: calls.append(("key", key)),
+                "click_point": lambda x, y: calls.append(("click", (x, y))),
+                "get_clipboard": lambda: "orig",
+                "set_clipboard": lambda _v: None,
+                "capture_screen": lambda path, *a, **k: Path(path).write_bytes(b"png"),
+                "sleep": sleep,
+                "launch_sleep": lambda _s: None,
+            }
+            with patch.object(skydive_driver, "read_skydive_hotkey", return_value=(49, 0x80000)):
+                result = skydive_driver.run_skydive_capture(
+                    output_dir=out, prompt="Run", timeout_secs=2, frame_interval_secs=0, lock_path=out / "lock", _ops=ops,
+                )
+        self.assertEqual(result["status"], "pass")
+        keys = [value for kind, value in calls if kind == "key"]
+        self.assertEqual(keys[0], (49, 0x80000))
+        self.assertIn((36, 0), keys)
 
     def test_capture_timeout_sends_double_escape_and_collects_logs(self) -> None:
         with tempfile.TemporaryDirectory(prefix="hflow-skydive-timeout-") as raw_dir:
