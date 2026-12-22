@@ -688,5 +688,221 @@ class EvolutionLoopRound2Tests(unittest.TestCase):
         self.assertEqual(len(set(dirs)), 2)
 
 
+class EvolutionLoopRound3Tests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.home = Path(self.tmp.name)
+        self.addCleanup(self.tmp.cleanup)
+        env = patch.dict(os.environ, {
+            "HFLOW_HOME": str(self.home),
+            "HFLOW_LEDGER_DB": str(self.home / "ledger.db"),
+        })
+        env.start()
+        self.addCleanup(env.stop)
+
+    def _ledger(self):
+        return Ledger(db_path=self.home / "ledger.db")
+
+    def _write_queue(self, proposals):
+        queue = self.home / "evolve" / "queue.json"
+        queue.parent.mkdir(parents=True, exist_ok=True)
+        queue.write_text(json.dumps({"schema_version": 1, "proposals": proposals}), encoding="utf-8")
+        return queue
+
+    def _seed_run(self, ledger, run_id, *, status="completed", formation="solo", repo=None):
+        repo = repo or str(self.home / "repo")
+        Path(repo).mkdir(parents=True, exist_ok=True)
+        ledger.create_run(
+            ExecutionSpec("task", "project", repo, "title", "desc"),
+            run_id=run_id,
+            resolved_mode=formation,
+        )
+        ledger.update_run_status(run_id, status)
+        return run_id
+
+    def test_fix_rejects_escaped_absolute_traversal_and_command_paths(self):
+        ledger = FakeLedger(home=self.home)
+        outside = Path(self.tmp.name).parent / f"evolve-fix-escape-{os.getpid()}.txt"
+        outside.write_text("secret\n", encoding="utf-8")
+        self.addCleanup(lambda: outside.exists() and outside.unlink())
+        queue = self._write_queue({
+            "prp-abs": {
+                "id": "prp-abs", "kind": "config_fix", "status": "pending",
+                "command": "true", "paths": [str(outside)],
+            },
+            "prp-dotdot": {
+                "id": "prp-dotdot", "kind": "code_fix", "status": "pending",
+                "command": "true", "paths": ["../escape.txt"],
+            },
+            "prp-cmd": {
+                "id": "prp-cmd", "kind": "code_fix", "status": "pending",
+                "command": f"touch {outside}",
+            },
+        })
+        abs_result = ev.approve_proposal(ledger, "prp-abs", home=self.home)
+        self.assertFalse(abs_result.get("ok"), abs_result)
+        self.assertEqual(abs_result.get("error"), "unsafe_fix_path")
+        self.assertEqual(outside.read_text(encoding="utf-8"), "secret\n")
+        traversal = ev.approve_proposal(ledger, "prp-dotdot", home=self.home)
+        self.assertFalse(traversal.get("ok"), traversal)
+        command_only = ev.approve_proposal(ledger, "prp-cmd", home=self.home)
+        self.assertFalse(command_only.get("ok"), command_only)
+        self.assertEqual(command_only.get("error"), "missing_backup_paths")
+        stored = json.loads(queue.read_text(encoding="utf-8"))
+        self.assertEqual(stored["proposals"]["prp-abs"]["status"], "pending")
+        self.assertEqual(outside.read_text(encoding="utf-8"), "secret\n")
+
+    def test_fix_allows_declared_allowed_path_and_runs_in_repo_cwd(self):
+        ledger = FakeLedger(home=self.home)
+        repo = self.home / "repo"
+        repo.mkdir()
+        target = repo / "cfg.json"
+        target.write_text("old\n", encoding="utf-8")
+        self._write_queue({
+            "prp-fix": {
+                "id": "prp-fix", "kind": "config_fix", "status": "pending",
+                "command": "true", "repo_path": str(repo),
+                "allowed_paths": [str(repo)], "paths": [str(target)],
+            }
+        })
+        seen = {}
+
+        def fake_cmd(argv, **kwargs):
+            seen["cwd"] = kwargs.get("cwd")
+            target.write_text("new\n", encoding="utf-8")
+            return type("R", (), {"returncode": 0, "stdout": "ok", "stderr": ""})()
+
+        approved = ev.approve_proposal(ledger, "prp-fix", home=self.home, run_cmd=fake_cmd)
+        self.assertTrue(approved.get("ok"), approved)
+        self.assertEqual(Path(seen["cwd"]).resolve(), repo.resolve())
+        undone = ev.undo_proposal(ledger, "prp-fix", home=self.home)
+        self.assertTrue(undone.get("ok"), undone)
+        self.assertEqual(target.read_text(encoding="utf-8"), "old\n")
+
+    def test_fixture_backup_happens_before_export_and_undo_deletes_new_file(self):
+        ledger = self._ledger()
+        self._seed_run(ledger, "run-fix", status="failed")
+        incident = selftest.record_incident(
+            ledger, text="Error: unknown option '--fixture-undo'", runner_id="grok",
+            binary="grok", run_id="run-fix",
+        )
+        self.assertIsNotNone(incident)
+        self._write_queue({
+            "prp-fixture": {
+                "id": "prp-fixture", "kind": "fixture", "status": "pending",
+                "incident_id": incident["incident_id"],
+            }
+        })
+        approved = ev.approve_proposal(ledger, "prp-fixture", home=self.home)
+        self.assertTrue(approved.get("ok"), approved)
+        dest = Path(approved["path"])
+        self.assertTrue(dest.exists())
+        stored = json.loads((self.home / "evolve" / "queue.json").read_text(encoding="utf-8"))
+        op_id = stored["proposals"]["prp-fixture"]["backup_op_id"]
+        meta = json.loads((self.home / "evolve" / "backups" / op_id / "meta.json").read_text(encoding="utf-8"))
+        self.assertEqual(meta["files"][0]["existed"], False)
+        undone = ev.undo_proposal(ledger, "prp-fixture", home=self.home)
+        self.assertTrue(undone.get("ok"), undone)
+        self.assertFalse(dest.exists())
+
+    def test_outcome_evaluation_filters_scope_formation_and_non_terminal(self):
+        ledger = self._ledger()
+        repo_a = str(self.home / "repo-a")
+        repo_b = str(self.home / "repo-b")
+        for idx in range(4):
+            self._seed_run(ledger, f"pre-{idx}", status="completed", repo=repo_a, formation="solo")
+        time.sleep(1.1)
+        applied_at = time.time()
+        self._write_queue({
+            "prp-scoped": {
+                "id": "prp-scoped", "kind": "lesson", "status": "applied",
+                "lesson_id": "L-scope", "applied_at": applied_at,
+                "scope": repo_a, "formation": "solo", "summary": "keep scoped",
+            }
+        })
+        queue = self.home / "evolve" / "queue.json"
+        stored = json.loads(queue.read_text(encoding="utf-8"))
+        stored["lessons"] = {"L-scope": {"id": "L-scope", "text": "keep scoped", "active": True}}
+        queue.write_text(json.dumps(stored), encoding="utf-8")
+        time.sleep(1.1)
+        for idx in range(6):
+            self._seed_run(ledger, f"other-{idx}", status="failed", repo=repo_b, formation="solo")
+            self._seed_run(ledger, f"pair-{idx}", status="failed", repo=repo_a, formation="pair")
+            self._seed_run(ledger, f"live-{idx}", status="running", repo=repo_a, formation="solo")
+        results = ev.evaluate_applied_outcomes(ledger, home=self.home)
+        stored = json.loads(queue.read_text(encoding="utf-8"))
+        self.assertEqual(stored["proposals"]["prp-scoped"]["status"], "applied")
+        self.assertTrue(stored["lessons"]["L-scope"]["active"])
+        self.assertFalse(any(item.get("state") == "reverted" for item in results))
+
+    def test_undo_preflight_does_not_partially_restore(self):
+        ledger = FakeLedger(home=self.home)
+        first = self.home / "one.txt"
+        second = self.home / "two.txt"
+        first.write_text("old-one\n", encoding="utf-8")
+        second.write_text("old-two\n", encoding="utf-8")
+        self._write_queue({
+            "prp-multi": {
+                "id": "prp-multi", "kind": "config_fix", "status": "pending",
+                "command": "true", "paths": [str(first), str(second)],
+            }
+        })
+
+        def mutate(argv, **kwargs):
+            first.write_text("new-one\n", encoding="utf-8")
+            second.write_text("new-two\n", encoding="utf-8")
+            return type("R", (), {"returncode": 0, "stdout": "ok", "stderr": ""})()
+
+        approved = ev.approve_proposal(ledger, "prp-multi", home=self.home, run_cmd=mutate)
+        self.assertTrue(approved.get("ok"), approved)
+        stored = json.loads((self.home / "evolve" / "queue.json").read_text(encoding="utf-8"))
+        op_id = stored["proposals"]["prp-multi"]["backup_op_id"]
+        backup_file = self.home / "evolve" / "backups" / op_id / "files" / "1"
+        backup_file.unlink()
+        undone = ev.undo_proposal(ledger, "prp-multi", home=self.home)
+        self.assertFalse(undone.get("ok"), undone)
+        self.assertEqual(undone.get("error"), "backup_missing")
+        self.assertEqual(first.read_text(encoding="utf-8"), "new-one\n")
+        self.assertEqual(second.read_text(encoding="utf-8"), "new-two\n")
+        stored = json.loads((self.home / "evolve" / "queue.json").read_text(encoding="utf-8"))
+        self.assertEqual(stored["proposals"]["prp-multi"]["status"], "applied")
+
+    def test_stale_applying_claim_is_recovered(self):
+        ledger = FakeLedger(home=self.home)
+        self._write_queue({
+            "prp-stale": {
+                "id": "prp-stale", "kind": "lesson", "status": "applying",
+                "summary": "recover me", "apply_op_id": "op-stale",
+                "applying_at": time.time() - ev.DEFAULT_APPLY_CLAIM_SECS - 5,
+            }
+        })
+        listed = ev.list_proposals(ledger, include_all=True, home=self.home)
+        target = next(item for item in listed["proposals"] if item["id"] == "prp-stale")
+        self.assertEqual(target["status"], "pending")
+        approved = ev.approve_proposal(ledger, "prp-stale", home=self.home)
+        self.assertTrue(approved.get("ok"), approved)
+
+    def test_snooze_and_dismiss_reject_applied_or_reverted(self):
+        ledger = FakeLedger(home=self.home)
+        queue = self._write_queue({
+            "prp-applied": {
+                "id": "prp-applied", "kind": "lesson", "status": "applied",
+                "summary": "already applied", "lesson_id": "L-applied",
+            },
+            "prp-reverted": {
+                "id": "prp-reverted", "kind": "lesson", "status": "reverted",
+                "summary": "already reverted",
+            },
+        })
+        snoozed = ev.snooze_proposal(ledger, "prp-applied", home=self.home)
+        self.assertFalse(snoozed.get("ok"), snoozed)
+        self.assertEqual(snoozed.get("error"), "proposal_not_pending")
+        dismissed = ev.dismiss_proposal(ledger, "prp-reverted", home=self.home)
+        self.assertFalse(dismissed.get("ok"), dismissed)
+        stored = json.loads(queue.read_text(encoding="utf-8"))
+        self.assertEqual(stored["proposals"]["prp-applied"]["status"], "applied")
+        self.assertEqual(stored["proposals"]["prp-reverted"]["status"], "reverted")
+
+
 if __name__ == "__main__":
     unittest.main()

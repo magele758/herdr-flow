@@ -124,6 +124,18 @@ class CliEvolveLoopTests(unittest.TestCase):
         applied.assert_called_once()
         approve.assert_not_called()
 
+    def test_apply_plan_without_id_does_not_mutate(self):
+        with patch.object(selftest, "apply_local_evolution") as applied, \
+                patch.object(cli.evolve_loop, "approve_proposal") as approve:
+            payload = self.invoke("evolve", "apply", "--plan")
+            dry = self.invoke("evolve", "apply", "--dry-run")
+        self.assertTrue(payload["ok"])
+        self.assertTrue(payload["plan"])
+        self.assertFalse(payload.get("mutated", True))
+        self.assertTrue(dry["plan"])
+        applied.assert_not_called()
+        approve.assert_not_called()
+
     def test_apply_with_id_dispatches_approve_proposal(self):
         result = {"ok": True, "proposal_id": "prp-1", "summary": "approved"}
         out_dir = str(self.root / "evolve-out")

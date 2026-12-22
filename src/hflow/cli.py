@@ -4740,6 +4740,17 @@ def cmd_evolve(args: argparse.Namespace) -> int:
             )
             _output(args, res, human)
             return _evolve_result_exit(res)
+        if _evolve_wants_plan(args):
+            res = {
+                "ok": True,
+                "plan": True,
+                "mode": "local_self_heal",
+                "mutated": False,
+                "would_refresh_catalog": True,
+                "would_reprobe_l2": True,
+            }
+            _output(args, res, "evolve apply --plan: preview local self-heal; no changes applied")
+            return EXIT_OK
         res = selftest.apply_local_evolution(ledger)
         human = (
             f"evolve apply: ok={res['ok']} catalog_refreshed={res['catalog_refreshed']} "

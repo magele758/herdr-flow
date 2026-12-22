@@ -1,7 +1,7 @@
 """Deterministic post-run review and human-gated evolution state machine."""
 from __future__ import annotations
 
-from contextlib import contextmanager
+from contextlib import closing, contextmanager
 from datetime import datetime
 import fcntl
 import hashlib
@@ -9,6 +9,7 @@ import json
 import math
 import os
 from pathlib import Path
+import re
 import shlex
 import shutil
 import sqlite3
@@ -40,6 +41,7 @@ DEFAULT_DISMISS_COOLDOWN_DAYS = 30
 DEFAULT_REVERT_COOLDOWN_DAYS = 60
 DEFAULT_OUTCOME_WINDOW_RUNS = 20
 DEFAULT_OUTCOME_MAX_DAYS = 45
+DEFAULT_APPLY_CLAIM_SECS = 600
 MAX_BRIEFING_LESSONS = 3
 MAX_BRIEFING_LESSONS_CHARS = 600
 _NON_TERMINAL = frozenset({"awaiting_closeout","pending","plan_ready","needs_fix","pr_waiting","running","paused","planned","preflight"})
@@ -50,6 +52,7 @@ _SIGNAL_KIND_MAP = {
     "briefing_rule_gap":"lesson","incident":"fixture","finding":"lesson",
 }
 _APPROVABLE_STATUSES = frozenset({"pending","snoozed"})
+_MUTABLE_STATUSES = frozenset({"pending","snoozed"})
 
 def evolve_dir(home: Path | None = None) -> Path:
     return (Path(home) if home is not None else hflow_home()) / "evolve"
@@ -112,6 +115,89 @@ def _assert_safe_under(path: Path, root: Path) -> Path:
     if _symlink_under(path, root) or not _is_within(path, root):
         raise OSError(f"unsafe evolution path: {path}")
     return path
+def _proposal_repo_path(proposal: Mapping[str, Any] | None) -> Path | None:
+    proposal = proposal or {}
+    for key in ("repo_path", "scope"):
+        raw = str(proposal.get(key) or "").strip()
+        if raw:
+            return Path(raw).expanduser()
+    return None
+def _allowed_roots(home: Path, proposal: Mapping[str, Any] | None = None) -> list[Path]:
+    roots = [Path(home)]
+    proposal = proposal or {}
+    declared = proposal.get("allowed_paths") or []
+    if isinstance(declared, (str, Path)):
+        declared = [declared]
+    repo = _proposal_repo_path(proposal)
+    if isinstance(declared, Sequence):
+        for item in declared:
+            if not item:
+                continue
+            path = Path(str(item)).expanduser()
+            if not path.is_absolute():
+                path = (repo or Path(home)) / path
+            roots.append(path)
+    return _unique_paths(roots)
+def _normalize_proposal_path(raw: Any, home: Path, proposal: Mapping[str, Any] | None = None) -> Path:
+    path = Path(str(raw)).expanduser()
+    if not path.is_absolute():
+        path = (_proposal_repo_path(proposal) or Path(home)) / path
+    return path
+def _path_allowed(path: Path, roots: Sequence[Path]) -> bool:
+    try:
+        resolved = path.expanduser().resolve()
+    except OSError:
+        return False
+    for root in roots:
+        try:
+            root_res = Path(root).expanduser().resolve()
+        except OSError:
+            continue
+        if resolved == root_res:
+            return True
+        try:
+            resolved.relative_to(root_res)
+            return True
+        except ValueError:
+            continue
+    return False
+def _assert_allowed_path(path: Path, roots: Sequence[Path]) -> Path:
+    if not _path_allowed(path, roots):
+        raise OSError(f"unsafe evolution path: {path}")
+    for root in roots:
+        if _path_allowed(path, [root]) and not _symlink_under(path, Path(root)):
+            return path
+    raise OSError(f"unsafe evolution path: {path}")
+def _fix_command_cwd(proposal: Mapping[str, Any], home: Path) -> Path:
+    repo = _proposal_repo_path(proposal)
+    if repo is not None:
+        try:
+            if repo.is_dir() and not repo.is_symlink():
+                return repo
+        except OSError:
+            pass
+    return Path(home)
+def _fixture_export_path(ledger: Any, incident_id: str, out_dir: Path) -> Path:
+    getter = getattr(ledger, "get_incident", None)
+    inc = getter(incident_id) if callable(getter) else None
+    if not isinstance(inc, Mapping):
+        return Path(out_dir) / "unknown.json"
+    category = str(inc.get("category") or "unknown")
+    binary = str(inc.get("binary") or "cli")
+    fingerprint = str(inc.get("fingerprint") or "")
+    slug = re.sub(r"[^a-z0-9_-]+", "-", f"{category}-{binary}-{fingerprint[:8]}".lower()).strip("-")
+    return Path(out_dir) / f"{slug or 'incident'}.json"
+def _run_matches_proposal(row: Mapping[str, Any], proposal: Mapping[str, Any]) -> bool:
+    status = str(row.get("status") or "").lower()
+    if status in _NON_TERMINAL or (status and status not in _TERMINAL):
+        return False
+    scope = str(proposal.get("repo_path") or proposal.get("scope") or "").strip()
+    if scope and str(row.get("repo_path") or "") != scope:
+        return False
+    formation = str(proposal.get("formation") or "").strip()
+    if formation and str(row.get("resolved_mode") or row.get("formation") or "") != formation:
+        return False
+    return True
 def _canonical_proposal_kind(kind: str, proposal: Mapping[str, Any] | None = None) -> str:
     proposal = proposal or {}
     raw = str(kind or proposal.get("kind") or "")
@@ -302,7 +388,7 @@ def _ledger_rows(ledger: Any, table: str, run_id: str = "", limit: int = 200) ->
     connect=getattr(ledger,"_connect",None)
     if callable(connect):
         try:
-            with connect() as db:
+            with closing(connect()) as db:
                 sql=f"SELECT * FROM {table}"; params: tuple[Any,...]=()
                 if run_id and table in {"runs","attempts","events","verify_results","verdicts","deliveries","briefings","runner_telemetry"}:
                     sql+=" WHERE run_id = ?"; params=(run_id,)
@@ -399,7 +485,7 @@ def _batch_member_run_ids(ledger: Any, batch_id: str) -> set[str]:
         connect = getattr(ledger, "_connect", None)
         if callable(connect):
             try:
-                with connect() as db:
+                with closing(connect()) as db:
                     attempts = [dict(row) for row in db.execute("SELECT run_id, attempt_id FROM attempts").fetchall()]
             except Exception:
                 attempts = []
@@ -564,11 +650,16 @@ def run_explicit_review(ledger: Any, *, run_id: str="", repo_path: str="", use_l
         return parsed
     except Exception as exc:return {"ok":False,"error":str(exc),"layer_a":report}
 def list_proposals(ledger: Any, *, include_all: bool=False, home: Path|None=None) -> dict[str,Any]:
+    root = home or evolve_home_for_ledger(ledger)
+    try:
+        recover_stale_applications(root)
+    except Exception:
+        pass
     try:
         evaluate_applied_outcomes(ledger, home=home)
     except Exception:
         pass
-    with _queue_locked(home or evolve_home_for_ledger(ledger),write=True,create=True) as queue:
+    with _queue_locked(root,write=True,create=True) as queue:
         proposals=list(queue.get("proposals",{}).values()); proposals=proposals if include_all else [p for p in proposals if str(p.get("status") or "pending") in {"pending","snoozed"}]
         proposals.sort(key=lambda p:(-float(p.get("impact_score") or 0),str(p.get("id") or "")))
         lessons=list(queue.get("lessons",{}).values()) if include_all else [x for x in queue.get("lessons",{}).values() if isinstance(x,Mapping) and x.get("active")]
@@ -587,11 +678,12 @@ def _unique_paths(paths: Sequence[Path]) -> list[Path]:
             continue
         seen.add(key); out.append(path)
     return out
-def _proposal_declared_paths(proposal: Mapping[str, Any]) -> list[Path]:
+def _proposal_declared_paths(proposal: Mapping[str, Any], home: Path | None = None) -> list[Path]:
     found: list[Path] = []
+    root = Path(home) if home is not None else Path(".")
     raw_path = proposal.get("path")
     if raw_path:
-        found.append(Path(str(raw_path)))
+        found.append(_normalize_proposal_path(raw_path, root, proposal))
     for key in ("paths", "files", "targets", "backup_paths"):
         value = proposal.get(key) or []
         if isinstance(value, (str, Path)):
@@ -599,14 +691,7 @@ def _proposal_declared_paths(proposal: Mapping[str, Any]) -> list[Path]:
         if isinstance(value, Sequence):
             for item in value:
                 if item:
-                    found.append(Path(str(item)))
-    command = proposal.get("command")
-    tokens = [str(x) for x in command] if isinstance(command, (list, tuple)) else shlex.split(str(command or ""))
-    for token in tokens:
-        if "/" in token or token.endswith((".json", ".py", ".md", ".toml", ".yml", ".yaml")):
-            candidate = Path(token)
-            if candidate.exists() or candidate.parent.exists():
-                found.append(candidate)
+                    found.append(_normalize_proposal_path(item, root, proposal))
     return _unique_paths(found)
 def _evolve_apply_backup_files(ledger: Any, home: Path) -> list[Path]:
     files: list[Path] = [home / "model-catalog.json", home / "adapt" / "caps.json", hflow_home() / "model-catalog.json", hflow_home() / "adapt" / "caps.json"]
@@ -626,14 +711,16 @@ def _backup_sqlite(src: Path, dest: Path) -> None:
             target.close()
     finally:
         source.close()
-def _make_backup(home: Path,op_id: str,files: Sequence[Path])->dict[str,Any]:
+def _make_backup(home: Path,op_id: str,files: Sequence[Path], *, allowed_roots: Sequence[Path] | None = None)->dict[str,Any]:
     evo=evolve_dir(home); _assert_safe_under(evo, _home_root(home) if home is not None else evo.parent)
     root=_backup_path(home,op_id)
     if root.exists() or root.is_symlink():
         _assert_safe_under(root, evo)
+    roots = list(allowed_roots) if allowed_roots is not None else [Path(home)]
     root.mkdir(parents=True,exist_ok=True); records=[]
     for src in files:
         src=Path(src)
+        _assert_allowed_path(src, roots)
         if src.is_symlink() or (src.parent.exists() and src.parent.is_symlink()):
             raise OSError(f"unsafe evolution path: {src}")
         if src.exists() and src.is_file():
@@ -674,7 +761,7 @@ def _rule_target(root: Path, proposal: Mapping[str,Any]) -> Path:
     target=rules_dir/pack/"rule.json"
     _assert_safe_under(target, root)
     return target
-def _run_fix_command(command: Any, run_cmd: Any=None) -> dict[str,Any]:
+def _run_fix_command(command: Any, run_cmd: Any=None, *, cwd: Path | None = None) -> dict[str,Any]:
     if isinstance(command, (list, tuple)):
         argv=[str(x) for x in command]
     else:
@@ -683,13 +770,117 @@ def _run_fix_command(command: Any, run_cmd: Any=None) -> dict[str,Any]:
         argv=shlex.split(text)
     if not argv: raise ValueError("missing_fix_command")
     runner=run_cmd or subprocess.run
+    workdir = str(cwd) if cwd is not None else None
     try:
-        proc=runner(argv, capture_output=True, text=True, timeout=120, check=False)
+        proc=runner(argv, capture_output=True, text=True, timeout=120, check=False, cwd=workdir)
     except TypeError:
-        proc=runner(argv)
+        try:
+            proc=runner(argv, cwd=workdir)
+        except TypeError:
+            proc=runner(argv)
     code=int(getattr(proc, "returncode", 1) or 0)
-    return {"ok": code==0, "returncode": code, "stdout": str(getattr(proc, "stdout", "") or "")[-2000:], "stderr": str(getattr(proc, "stderr", "") or "")[-2000:], "command": argv}
+    return {"ok": code==0, "returncode": code, "stdout": str(getattr(proc, "stdout", "") or "")[-2000:], "stderr": str(getattr(proc, "stderr", "") or "")[-2000:], "command": argv, "cwd": workdir or ""}
+def _claim_is_stale(proposal: Mapping[str, Any], now: float | None = None) -> bool:
+    if str(proposal.get("status") or "") != "applying":
+        return False
+    started = _parse_time(proposal.get("applying_at") or 0)
+    current = _now() if now is None else now
+    return (not started) or (current - started >= DEFAULT_APPLY_CLAIM_SECS)
+def _restore_backup_files(home: Path, op_id: str, proposal: Mapping[str, Any] | None = None) -> dict[str, Any]:
+    meta_path = _backup_path(home, op_id) / "meta.json"
+    if not op_id or not meta_path.exists():
+        return {"ok": False, "error": "backup_not_found"}
+    try:
+        _assert_safe_under(meta_path, evolve_dir(home))
+        meta = json.loads(meta_path.read_text(encoding="utf-8"))
+    except OSError:
+        return {"ok": False, "error": "unsafe_restore_path", "path": str(meta_path)}
+    except (ValueError, TypeError):
+        return {"ok": False, "error": "invalid_backup"}
+    files = meta.get("files") if isinstance(meta.get("files"), list) else []
+    roots = list(_allowed_roots(home, proposal))
+    if str((proposal or {}).get("kind") or "") == "evolve_apply":
+        roots = _unique_paths(roots + [hflow_home()])
+    planned: list[dict[str, Any]] = []
+    for item in files:
+        if not isinstance(item, Mapping):
+            return {"ok": False, "error": "invalid_backup"}
+        src, backup = Path(item.get("source", "")), Path(item.get("backup", ""))
+        try:
+            _assert_allowed_path(src, roots)
+        except OSError:
+            return {"ok": False, "error": "unsafe_restore_path", "path": str(src)}
+        if src.is_symlink() or (str(backup) and backup.exists() and backup.is_symlink()):
+            return {"ok": False, "error": "unsafe_restore_path", "path": str(src)}
+        existed = item.get("existed", True if item.get("backup") else False)
+        if existed:
+            if not item.get("backup") or not backup.exists():
+                return {"ok": False, "error": "backup_missing", "path": str(src)}
+            try:
+                _assert_safe_under(backup, evolve_dir(home))
+            except OSError:
+                return {"ok": False, "error": "unsafe_restore_path", "path": str(backup)}
+        applied_sha = str(item.get("applied_sha256") or "")
+        current_sha = hashlib.sha256(src.read_bytes()).hexdigest() if src.exists() and src.is_file() else ""
+        if applied_sha and current_sha and current_sha != applied_sha and current_sha != str(item.get("sha256") or ""):
+            return {"ok": False, "error": "modified_externally", "path": str(src)}
+        snapshot = None
+        snapshot_existed = bool(src.exists() and src.is_file() and not src.is_symlink())
+        if snapshot_existed:
+            snapshot = src.read_bytes()
+        planned.append({"src": src, "backup": backup, "existed": bool(existed), "snapshot": snapshot, "snapshot_existed": snapshot_existed})
+    restored: list[str] = []
+    try:
+        for item in planned:
+            src = item["src"]
+            if not item["existed"]:
+                if src.exists() or src.is_symlink():
+                    if src.is_symlink() or not src.is_file():
+                        raise OSError(f"unsafe_restore_path:{src}")
+                    src.unlink()
+                    restored.append(str(src))
+                continue
+            src.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(item["backup"], src, follow_symlinks=False)
+            restored.append(str(src))
+    except Exception as exc:
+        for item in reversed(planned):
+            src = item["src"]
+            try:
+                if item["snapshot_existed"] and item["snapshot"] is not None:
+                    src.parent.mkdir(parents=True, exist_ok=True)
+                    src.write_bytes(item["snapshot"])
+                elif src.exists() and src.is_file() and not src.is_symlink():
+                    src.unlink()
+            except OSError:
+                pass
+        message = str(exc)
+        if message.startswith("unsafe_restore_path:"):
+            return {"ok": False, "error": "unsafe_restore_path", "path": message.split(":", 1)[-1]}
+        return {"ok": False, "error": "restore_failed", "detail": message}
+    return {"ok": True, "restored": restored}
+def recover_stale_applications(home: Path) -> list[str]:
+    recovered: list[tuple[str, str, dict[str, Any]]] = []
+    with _queue_locked(home, write=True, create=True) as queue:
+        now = _now()
+        for pid, proposal in list(queue.get("proposals", {}).items()):
+            if not isinstance(proposal, dict) or not _claim_is_stale(proposal, now):
+                continue
+            recovered.append((str(pid), str(proposal.get("apply_op_id") or ""), dict(proposal)))
+    restored_ids: list[str] = []
+    for pid, op_id, proposal in recovered:
+        if op_id and (_backup_path(home, op_id) / "meta.json").exists():
+            _restore_backup_files(home, op_id, proposal)
+        with _queue_locked(home, write=True, create=True) as queue:
+            current = queue.get("proposals", {}).get(pid) or {}
+            if str(current.get("status") or "") == "applying" and str(current.get("apply_op_id") or "") == op_id:
+                current["status"] = "pending"
+                current.pop("apply_op_id", None)
+                current.pop("applying_at", None)
+        restored_ids.append(pid)
+    return restored_ids
 def _claim_proposal(root: Path, proposal_id: str, op_id: str) -> tuple[dict[str, Any] | None, dict[str, Any] | None]:
+    recover_stale_applications(root)
     with _queue_locked(root, write=True, create=True) as queue:
         proposal = queue.get("proposals", {}).get(proposal_id)
         if not proposal:
@@ -698,7 +889,7 @@ def _claim_proposal(root: Path, proposal_id: str, op_id: str) -> tuple[dict[str,
         if status not in _APPROVABLE_STATUSES:
             return None, {"ok": False, "error": "proposal_not_pending", "proposal_id": proposal_id, "status": status}
         snapshot = dict(proposal)
-        proposal.update({"status": "applying", "apply_op_id": op_id})
+        proposal.update({"status": "applying", "apply_op_id": op_id, "applying_at": _now()})
         return snapshot, None
 def _unclaim_proposal(root: Path, proposal_id: str) -> None:
     with _queue_locked(root, write=True, create=True) as queue:
@@ -706,12 +897,13 @@ def _unclaim_proposal(root: Path, proposal_id: str) -> None:
         if str(current.get("status") or "") == "applying":
             current["status"] = "pending"
             current.pop("apply_op_id", None)
+            current.pop("applying_at", None)
 def _finalize_applied(root: Path, proposal_id: str, op_id: str, kind: str, extra: Mapping[str, Any] | None = None) -> dict[str, Any] | None:
     with _queue_locked(root, write=True, create=True) as queue:
         current = queue.get("proposals", {}).get(proposal_id) or {}
         if str(current.get("status") or "") != "applying":
             return {"ok": False, "error": "proposal_not_pending", "proposal_id": proposal_id, "status": current.get("status")}
-        update = {"status": "applied", "backup_op_id": op_id, "applied_at": _now(), "kind": kind}
+        update = {"status": "applied", "backup_op_id": op_id, "applied_at": _now(), "kind": kind, "applying_at": 0}
         if extra:
             update.update(dict(extra))
         queue["proposals"][proposal_id].update(update)
@@ -738,10 +930,27 @@ def approve_proposal(ledger: Any, proposal_id: str, *, plan: bool=False, out_dir
             return result|{"lesson_id":lid}
         if kind=="fixture":
             from . import selftest
-            path=selftest.export_incident_fixture(ledger,str(proposal.get("incident_id") or ""),Path(out_dir or root/"fixtures")); _make_backup(root,op_id,[Path(path)]); result["path"]=str(path)
+            dest_dir = Path(out_dir or (root / "fixtures")).expanduser()
+            if not dest_dir.is_absolute():
+                dest_dir = root / dest_dir
+            roots = _allowed_roots(root, proposal)
+            try:
+                _assert_allowed_path(dest_dir, roots)
+            except OSError as exc:
+                _unclaim_proposal(root, proposal_id)
+                return {"ok":False,"error":"unsafe_fixture_path","detail":str(exc),"proposal_id":proposal_id}
+            dest = _fixture_export_path(ledger, str(proposal.get("incident_id") or ""), dest_dir)
+            try:
+                _assert_allowed_path(dest, roots)
+            except OSError as exc:
+                _unclaim_proposal(root, proposal_id)
+                return {"ok":False,"error":"unsafe_fixture_path","detail":str(exc),"proposal_id":proposal_id}
+            _make_backup(root, op_id, [dest], allowed_roots=roots)
+            path=selftest.export_incident_fixture(ledger,str(proposal.get("incident_id") or ""), dest_dir); result["path"]=str(path)
         elif kind=="evolve_apply":
             from . import selftest
-            _make_backup(root, op_id, _evolve_apply_backup_files(ledger, root))
+            apply_roots = _unique_paths([root, hflow_home(), Path(str(getattr(ledger, "db_path", root) or root)).expanduser().resolve().parent])
+            _make_backup(root, op_id, _evolve_apply_backup_files(ledger, root), allowed_roots=apply_roots)
             applied=selftest.apply_local_evolution(ledger,which=which,run_cmd=run_cmd); result["apply"]=applied
             if not applied.get("ok"):
                 _unclaim_proposal(root, proposal_id)
@@ -759,19 +968,26 @@ def approve_proposal(ledger: Any, proposal_id: str, *, plan: bool=False, out_dir
             if not isinstance(payload,dict):
                 _unclaim_proposal(root, proposal_id)
                 return {"ok":False,"error":"invalid_rule_payload"}
-            _make_backup(root,op_id,[target])
+            _make_backup(root,op_id,[target], allowed_roots=[root])
             target.parent.mkdir(parents=True,exist_ok=True)
             _assert_safe_under(target, root)
             temp=target.with_name(f".{target.name}.{time.time_ns()}.tmp")
             temp.write_text(json.dumps(payload,ensure_ascii=False,sort_keys=True,indent=2)+"\n",encoding="utf-8")
             os.replace(temp,target); result["path"]=str(target)
         elif kind in {"config_fix","code_fix"}:
-            declared=_proposal_declared_paths(proposal)
+            declared=_proposal_declared_paths(proposal, root)
             if not declared:
                 _unclaim_proposal(root, proposal_id)
                 return {"ok":False,"error":"missing_backup_paths","proposal_id":proposal_id}
-            _make_backup(root, op_id, declared)
-            ran=_run_fix_command(proposal.get("command"), run_cmd=run_cmd)
+            roots = _allowed_roots(root, proposal)
+            try:
+                for item in declared:
+                    _assert_allowed_path(item, roots)
+            except OSError as exc:
+                _unclaim_proposal(root, proposal_id)
+                return {"ok":False,"error":"unsafe_fix_path","detail":str(exc),"proposal_id":proposal_id}
+            _make_backup(root, op_id, declared, allowed_roots=roots)
+            ran=_run_fix_command(proposal.get("command"), run_cmd=run_cmd, cwd=_fix_command_cwd(proposal, root))
             result["command"]=ran.get("command"); result["fix"]=ran
             if not ran.get("ok"):
                 _unclaim_proposal(root, proposal_id)
@@ -789,17 +1005,26 @@ def approve_proposal(ledger: Any, proposal_id: str, *, plan: bool=False, out_dir
     return result
 def snooze_proposal(ledger: Any, proposal_id: str, *, days: int=DEFAULT_SNOOZE_DAYS, reason: str="", plan: bool=False, actor: str="user", home: Path|None=None)->dict[str,Any]:
     if plan:return {"ok":True,"plan":True,"proposal_id":proposal_id,"days":days}
-    with _queue_locked(home or evolve_home_for_ledger(ledger),write=True,create=True) as queue:
+    root=home or evolve_home_for_ledger(ledger)
+    recover_stale_applications(root)
+    with _queue_locked(root,write=True,create=True) as queue:
         p=queue.get("proposals",{}).get(proposal_id)
         if not p:return {"ok":False,"error":"proposal_not_found"}
+        status=str(p.get("status") or "pending")
+        if status not in _MUTABLE_STATUSES:
+            return {"ok":False,"error":"proposal_not_pending","proposal_id":proposal_id,"status":status}
         p.update({"status":"snoozed","snooze_until":_now()+max(0,int(days))*86400,"snooze_reason":reason,"actor":actor})
     return {"ok":True,"proposal_id":proposal_id}
 def dismiss_proposal(ledger: Any, proposal_id: str, *, reason: str="", plan: bool=False, actor: str="user", home: Path|None=None)->dict[str,Any]:
     if plan:return {"ok":True,"plan":True,"proposal_id":proposal_id}
     root=home or evolve_home_for_ledger(ledger)
+    recover_stale_applications(root)
     with _queue_locked(root,write=True,create=True) as queue:
         p=queue.get("proposals",{}).get(proposal_id)
         if not p:return {"ok":False,"error":"proposal_not_found"}
+        status=str(p.get("status") or "pending")
+        if status not in _MUTABLE_STATUSES:
+            return {"ok":False,"error":"proposal_not_pending","proposal_id":proposal_id,"status":status}
         p.update({"status":"dismissed","dismissed_at":_now(),"dismiss_reason":reason,"actor":actor}); key=str(p.get("key") or proposal_id)
         if key not in queue["dismissed_keys"]:queue["dismissed_keys"].append(key)
     ids=p.get("incident_ids") or ([p.get("incident_id")] if p.get("incident_id") else [])
@@ -813,7 +1038,7 @@ def dismiss_proposal(ledger: Any, proposal_id: str, *, reason: str="", plan: boo
         connect=getattr(ledger,"_connect",None)
         try:
             if callable(connect):
-                with connect() as db:
+                with closing(connect()) as db:
                     db.execute("UPDATE incidents SET status = 'ignored' WHERE fingerprint = ?",(fingerprint,))
                     db.commit()
         except Exception: pass
@@ -821,12 +1046,20 @@ def dismiss_proposal(ledger: Any, proposal_id: str, *, reason: str="", plan: boo
 def undo_proposal(ledger: Any, proposal_id: str, *, plan: bool=False, actor: str="user", home: Path|None=None)->dict[str,Any]:
     root=home or evolve_home_for_ledger(ledger)
     if plan:return {"ok":True,"plan":True,"proposal_id":proposal_id}
+    recover_stale_applications(root)
     with _queue_locked(root,create=True) as queue:
         p=queue.get("proposals",{}).get(proposal_id)
         if not p:return {"ok":False,"error":"proposal_not_found"}
+        status=str(p.get("status") or "")
+        if status not in {"applied","verified_improved"}:
+            return {"ok":False,"error":"proposal_not_applied","proposal_id":proposal_id,"status":status}
         op_id=str(p.get("backup_op_id") or ""); lid=str(p.get("lesson_id") or "")
+        proposal=dict(p)
     if lid:
         with _queue_locked(root,write=True,create=True) as queue:
+            current=queue.get("proposals",{}).get(proposal_id) or {}
+            if str(current.get("status") or "") not in {"applied","verified_improved"}:
+                return {"ok":False,"error":"proposal_not_applied","proposal_id":proposal_id,"status":current.get("status")}
             if lid in queue["lessons"]:queue["lessons"][lid]["active"]=False
             queue["proposals"][proposal_id]["status"]="reverted"
         return {"ok":True,"proposal_id":proposal_id,"lesson_disabled":lid}
@@ -840,38 +1073,17 @@ def undo_proposal(ledger: Any, proposal_id: str, *, plan: bool=False, actor: str
     except (ValueError, TypeError):
         return {"ok":False,"error":"invalid_backup"}
     files=meta.get("files") if isinstance(meta.get("files"), list) else []
-    kind=""
-    with _queue_locked(root,create=True) as queue:
-        kind=str((queue.get("proposals",{}).get(proposal_id) or {}).get("kind") or "")
+    kind=str(proposal.get("kind") or "")
     if not files and kind in {"evolve_apply","config_fix","code_fix","rule","fixture"}:
         return {"ok":False,"error":"empty_backup","proposal_id":proposal_id}
-    restored=[]
-    for item in files:
-        src,backup=Path(item.get("source","")),Path(item.get("backup",""))
-        if src.is_symlink() or (str(backup) and backup.exists() and backup.is_symlink()):
-            return {"ok":False,"error":"unsafe_restore_path","path":str(src)}
-        existed=item.get("existed", True if item.get("backup") else False)
-        if existed:
-            if not item.get("backup") or not backup.exists():
-                return {"ok":False,"error":"backup_missing","path":str(src)}
-            try:
-                _assert_safe_under(backup, evolve_dir(root))
-            except OSError:
-                return {"ok":False,"error":"unsafe_restore_path","path":str(backup)}
-        applied_sha=str(item.get("applied_sha256") or "")
-        current_sha=hashlib.sha256(src.read_bytes()).hexdigest() if src.exists() and src.is_file() else ""
-        if applied_sha and current_sha and current_sha != applied_sha and current_sha != str(item.get("sha256") or ""):
-            return {"ok":False,"error":"modified_externally","path":str(src)}
-        if not existed:
-            if src.exists() or src.is_symlink():
-                if src.is_symlink() or not src.is_file():
-                    return {"ok":False,"error":"unsafe_restore_path","path":str(src)}
-                src.unlink(); restored.append(str(src))
-            continue
-        src.parent.mkdir(parents=True,exist_ok=True)
-        shutil.copy2(backup,src, follow_symlinks=False); restored.append(str(src))
-    with _queue_locked(root,write=True,create=True) as queue:queue["proposals"][proposal_id]["status"]="reverted"
-    return {"ok":True,"proposal_id":proposal_id,"restored":restored}
+    restored=_restore_backup_files(root, op_id, proposal)
+    if not restored.get("ok"):
+        return restored
+    with _queue_locked(root,write=True,create=True) as queue:
+        current=queue.get("proposals",{}).get(proposal_id) or {}
+        if str(current.get("status") or "") in {"applied","verified_improved"}:
+            queue["proposals"][proposal_id]["status"]="reverted"
+    return {"ok":True,"proposal_id":proposal_id,"restored":restored.get("restored") or []}
 def _beta_pdf(x: float,a: float,b: float)->float:
     if x<=0 or x>=1:return 0.0
     return math.exp((a-1)*math.log(x)+(b-1)*math.log1p(-x)-math.lgamma(a)-math.lgamma(b)+math.lgamma(a+b))
@@ -890,13 +1102,18 @@ def _success_rate(rows: Sequence[Mapping[str, Any]]) -> float:
     return (successes+1)/(len(rows)+2)
 def evaluate_applied_outcomes(ledger: Any, *, home: Path|None=None)->list[dict[str,Any]]:
     root=home or evolve_home_for_ledger(ledger); now=_now(); results=[]
+    try:
+        recover_stale_applications(root)
+    except Exception:
+        pass
     with _queue_locked(root,create=True) as queue:applied=[dict(p) for p in queue["proposals"].values() if str(p.get("status"))=="applied"]
     runs=_ledger_rows(ledger,"runs",limit=DEFAULT_OUTCOME_WINDOW_RUNS*6)
     runs=sorted(runs, key=lambda row: _parse_time(row.get("updated_at") or row.get("created_at")))
     for p in applied:
+        scoped=[r for r in runs if _run_matches_proposal(r, p)]
         applied_at=_parse_time(p.get("applied_at") or p.get("created_at"))
-        pre=[r for r in runs if 0 < _parse_time(r.get("updated_at") or r.get("created_at")) < applied_at][-DEFAULT_OUTCOME_WINDOW_RUNS:]
-        post=[r for r in runs if applied_at <= _parse_time(r.get("updated_at") or r.get("created_at")) <= now and _parse_time(r.get("updated_at") or r.get("created_at")) <= applied_at + DEFAULT_OUTCOME_MAX_DAYS*86400][:DEFAULT_OUTCOME_WINDOW_RUNS]
+        pre=[r for r in scoped if 0 < _parse_time(r.get("updated_at") or r.get("created_at")) < applied_at][-DEFAULT_OUTCOME_WINDOW_RUNS:]
+        post=[r for r in scoped if applied_at <= _parse_time(r.get("updated_at") or r.get("created_at")) <= now and _parse_time(r.get("updated_at") or r.get("created_at")) <= applied_at + DEFAULT_OUTCOME_MAX_DAYS*86400][:DEFAULT_OUTCOME_WINDOW_RUNS]
         age_days=(now-applied_at)/86400 if applied_at else 0.0
         baseline=_success_rate(pre)
         if age_days > DEFAULT_OUTCOME_MAX_DAYS and len(post) < 2:
