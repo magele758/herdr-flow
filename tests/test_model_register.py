@@ -214,6 +214,21 @@ class ModelRegistrationTests(IsolatedModelTests):
                 self.assertEqual(result["tiers_updated"], ["mid", "audit"] if add else [])
                 self.assertEqual(cfg["model_stack"]["pins"]["trial"], HELIUM)
 
+    def test_custom_models_register_when_cached_catalog_lacks_them(self) -> None:
+        custom = "gemini-custom-lab"
+        catalog = _catalog(("agy", HELIUM))
+        cfg = {"executors": {"agy": {"custom_models": [{"model_id": custom, "family": "gemini"}]}}}
+        result = ms.register_model_slot_into_config(cfg, "agy", custom, catalog=catalog, slot="lab")
+        self.assertTrue(result["ok"])
+        self.assertEqual(result["model_id"], custom)
+        self.assertEqual(cfg["model_stack"]["pins"]["lab"], custom)
+        self.assertEqual(cfg["model_stack"]["slots"]["lab"]["fallback_model"], custom)
+        string_cfg = {"executors": {"agy": {"custom_models": [custom]}}}
+        string_result = ms.register_model_slot_into_config(
+            string_cfg, "agy", custom, catalog=catalog, slot="lab-str",
+        )
+        self.assertEqual(string_result["resolved"]["effective_model"], custom)
+
     def test_non_readonly_executor_rejects_direct_audit_and_skips_extra_audit(self) -> None:
         cfg = {"executors": {"agy": {"supports_readonly": False}},
                "model_stack": {"tiers": {"mid": [], "audit": ["codex"]}}}

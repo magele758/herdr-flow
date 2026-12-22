@@ -3699,6 +3699,36 @@ def rank_candidates(
     return ranked
 
 
+def _configured_custom_model(meta: Mapping[str, Any] | None, model_id: str) -> bool:
+    target = str(model_id or "").strip().lower()
+    if not target or not isinstance(meta, Mapping):
+        return False
+    for raw in meta.get("custom_models", ()) or ():
+        if isinstance(raw, str):
+            candidate = raw.strip().lower()
+        elif isinstance(raw, Mapping):
+            candidate = str(raw.get("model_id") or "").strip().lower()
+        else:
+            candidate = ""
+        if candidate and candidate == target:
+            return True
+    return False
+
+
+def _registration_model_covered(
+    mid: str,
+    *,
+    cli: str,
+    raw_entry: CliCatalogEntry | None,
+    filtered_entry: CliCatalogEntry | None,
+    meta: Mapping[str, Any] | None,
+) -> bool:
+    for entry in (raw_entry, filtered_entry):
+        if entry is not None and _catalog_contains_model(entry, mid, cli=cli):
+            return True
+    return _configured_custom_model(meta, mid)
+
+
 def _catalog_contains_model(entry: CliCatalogEntry, model_id: str, *, cli: str = "") -> bool:
     target = model_id.strip()
     if not target:
@@ -6335,19 +6365,22 @@ def register_model_slot_into_config(
             grok_disallowed = grok_disallowed or _is_disallowed_catalog_grok_model(matched)
         if grok_disallowed and not force:
             raise ValueError(f"Grok model '{mid}' is disallowed by policy; pass force=True to override")
-    if raw_catalog is None and filtered_catalog is None:
+    covered = _registration_model_covered(
+        mid, cli=norm_cli, raw_entry=raw_entry, filtered_entry=filtered_entry, meta=meta,
+    )
+    if raw_catalog is None and filtered_catalog is None and not covered:
         message = "No cached model catalog"
         if not force:
             raise ValueError(f"{message} (pass force=True to register anyway)")
         warning_parts.append(f"{message} (registered due to force=True)")
-    else:
+    elif not covered:
         entry = raw_entry or filtered_entry
         if entry is None or not entry.ok or not entry.models:
             message = f"No cached {norm_cli} catalog"
             if not force:
                 raise ValueError(f"{message} (pass force=True to register anyway)")
             warning_parts.append(f"{message} (registered due to force=True)")
-        elif not _catalog_contains_model(entry, mid, cli=norm_cli):
+        else:
             message = f"Model '{mid}' not found in {norm_cli} catalog"
             if not force:
                 raise ValueError(f"{message} (pass force=True to register anyway)")

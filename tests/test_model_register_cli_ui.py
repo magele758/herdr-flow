@@ -162,6 +162,19 @@ class CliDiscoverTests(RegisterTestCase):
                 self.assertRegex(err, r"(?i)discover")
                 self.assertFalse(self.config_path.exists())
 
+    def test_discover_rejects_register_only_policy_flag(self) -> None:
+        for args in (
+            ("--discover", "--policy", "track_family"),
+            ("--discover", "--policy", "pin"),
+            ("--policy", "track_family"),
+        ):
+            with self.subTest(args=args):
+                code, out, err = self.call("register", *args)
+                self.assertEqual((code, out), (EXIT_INVALID_INPUT, ""))
+                self.assertIn("--policy", err)
+                self.assertFalse(self.config_path.exists())
+        self.assertEqual(self.discovered(), [("agy", HELIUM), ("omp", ASTRA)])
+
     def test_direct_registration_rejects_discovery_only_flags(self) -> None:
         for args in (
             ("agy", HELIUM, "--cli", "agy"),
@@ -427,6 +440,34 @@ class ConfigUiRegisterTests(RegisterTestCase):
     def test_force_registers_a_disabled_model(self) -> None:
         self.write_config({"executors": {"agy": {"disabled_models": [HELIUM]}}})
         self.assertEqual(self.slot(self.mutate(force=True), "agy-helium")["model_id"], HELIUM)
+
+    def test_custom_models_are_registrable_when_absent_from_cached_catalog(self) -> None:
+        custom = "gemini-custom-lab"
+        self.write_config({"executors": {"agy": {"custom_models": [{"model_id": custom, "family": "gemini"}]}}})
+        state = config_ui.get_config_state()
+        agy_models = {row["model_id"]: row for row in {item["id"]: item for item in state["executors"]}["agy"]["models"]}
+        self.assertIn(custom, agy_models)
+        self.assertTrue(agy_models[custom]["custom"])
+        self.assertIs(agy_models[custom]["registrable"], True)
+        registered = self.mutate(model_id=custom, slot="lab")
+        self.assertEqual(self.slot(registered, "lab")["resolved"]["effective_model"], custom)
+        self.assertEqual(self.saved_stack()["pins"]["lab"], custom)
+        code, out, err = self.call("register", "agy", custom, "--slot", "lab-cli", "--json")
+        self.assertEqual(code, EXIT_OK, err or out)
+        self.assertEqual(json.loads(out)["model_id"], custom)
+
+    def test_discover_cards_hide_audit_for_non_readonly_executors(self) -> None:
+        rows = {(row["cli"], row["model_id"]): row for row in config_ui.get_config_state()["unregistered_models"]}
+        self.assertTrue(rows[("agy", HELIUM)]["readonly_capable"])
+        self.assertFalse(rows[("omp", ASTRA)]["readonly_capable"])
+        page = config_ui.render_config_html(initial_state={})
+        self.assertIn("item.readonly_capable", page)
+        self.assertIn("t!=='audit'", page.replace(" ", ""))
+        with self.assertRaisesRegex(ValueError, "non-readonly"):
+            config_ui.apply_config_mutation(
+                "register_model_slot", {"cli": "omp", "model_id": ASTRA, "tier": "audit"},
+            )
+        self.assertFalse(self.config_path.exists())
 
     def _save_policy_catalog(self) -> None:
         catalog = _catalog(agy=(NEON, HELIUM), omp=("xai/grok-4.8", ASTRA, MINI_FAST))

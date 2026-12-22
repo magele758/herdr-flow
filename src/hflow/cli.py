@@ -372,7 +372,7 @@ def _models_subparsers(sub) -> None:
     m_register.add_argument(
         "--policy",
         choices=("pin", "track_family"),
-        default="pin",
+        default=None,
         help="槽位绑定策略（默认 pin）",
     )
     m_register.add_argument(
@@ -3713,6 +3713,8 @@ def _validate_register_mode_flags(
             conflicting.append("--slot")
         if getattr(args, "tier", None) is not None or getattr(args, "show_tier", None) is not None:
             conflicting.append("--tier")
+        if getattr(args, "policy", None) is not None:
+            conflicting.append("--policy")
         if getattr(args, "extra_tier", None) is not None:
             conflicting.append("--extra-tier")
         if bool(getattr(args, "prepend", False)):

@@ -1948,7 +1948,9 @@ function unregisteredBanner(){
   if(!items.length){card.append(el('p','当前所有已发现的可用新模型均已覆盖，点击上方刷新目录可重新探测。','muted'));return card}
   const list=el('div');
   for(const item of items){
-    const slot=input(item.suggested_slot||''),tier=select(item.suggested_tier||'mid',tierNames.map(t=>[t,t])),
+    const allowed=item.readonly_capable?tierNames:tierNames.filter(t=>t!=='audit'),suggested=item.suggested_tier||'mid',
+      chosen=allowed.includes(suggested)?suggested:(allowed.includes('mid')?'mid':allowed[0]),
+      slot=input(item.suggested_slot||''),tier=select(chosen,allowed.map(t=>[t,t])),
       policy=select(item.suggested_policy||'pin',[['pin','pin'],['track_family','track_family']]);
     list.append(append(el('div',null,'row'),
       append(el('div'),el('div',(item.cli||'')+' · '+(item.model_id||'')),
