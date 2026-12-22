@@ -336,6 +336,93 @@ def _models_subparsers(sub) -> None:
     _json_option(m_diff)
     m_diff.set_defaults(func=cmd_models)
 
+    m_register = msub.add_parser(
+        "register",
+        help="发现尚未注册的新模型，或将指定模型一键注册为逻辑槽位",
+        allow_abbrev=False,
+    )
+    m_register.add_argument(
+        "target",
+        nargs="?",
+        help="CLI 名称（如 agy / cursor / omp）或 cli:model_id 简写（如 agy:gemini-helium-xhigh）；省略时进入发现模式",
+    )
+    m_register.add_argument(
+        "model_id",
+        nargs="?",
+        help="目标模型 ID（当 target 为 CLI 名称时传入）",
+    )
+    m_register.add_argument(
+        "--discover",
+        action="store_true",
+        help="列出已发现但尚未注册为槽位的新模型（不传 target 时默认启用）",
+    )
+    m_register.add_argument("--cli", help="在发现模式下按 CLI 过滤")
+    m_register.add_argument("--slot", help="自定义新槽位 ID（省略则自动生成）")
+    m_register.add_argument(
+        "--tier",
+        choices=("high", "mid", "low", "audit"),
+        help="目标档位池（省略则自动推断）",
+    )
+    m_register.add_argument(
+        "--extra-tier",
+        action="append",
+        choices=("high", "mid", "low", "audit"),
+        help="额外加入的档位池（可重复传入）",
+    )
+    m_register.add_argument(
+        "--policy",
+        choices=("pin", "track_family"),
+        default="pin",
+        help="槽位绑定策略（默认 pin）",
+    )
+    m_register.add_argument(
+        "--prepend",
+        action="store_true",
+        help="将新槽位插入档位池首位而非末尾",
+    )
+    m_register.add_argument(
+        "--no-tier",
+        action="store_true",
+        help="仅创建逻辑槽位，不自动加入 tiers 档位池",
+    )
+    m_register.add_argument(
+        "--include-pattern",
+        action="append",
+        help="显式指定 include_patterns（可重复传入）",
+    )
+    m_register.add_argument(
+        "--include-fast",
+        action="store_true",
+        help="发现模式下包含 fast 变体模型",
+    )
+    m_register.add_argument(
+        "--include-disabled",
+        action="store_true",
+        help="发现模式下包含已在配置中禁用的模型",
+    )
+    m_register.add_argument(
+        "--overwrite",
+        action="store_true",
+        help="覆盖已存在的同名逻辑槽位",
+    )
+    m_register.add_argument(
+        "--force",
+        action="store_true",
+        help="忽略目录缺失或策略拦截强制注册",
+    )
+    m_register.add_argument(
+        "--dry-run",
+        action="store_true",
+        help="仅预览注册结果与解析效果，不写入 config.json",
+    )
+    m_register.add_argument(
+        "--refresh",
+        action="store_true",
+        help="执行前先探测并刷新本地模型目录",
+    )
+    _json_option(m_register)
+    m_register.set_defaults(func=cmd_models)
+
 
 def _rules_and_config_subparsers(sub) -> None:
     rules = sub.add_parser("rules", help="管理本机仓库 Rules 插件（$HFLOW_HOME/rules）", allow_abbrev=False)
@@ -3518,6 +3605,120 @@ def _format_slot_policies(slot_dicts: list[dict[str, Any]]) -> str:
     return "\n".join(lines)
 
 
+def _render_models_table(headers: tuple[str, ...], rows: list[list[str]]) -> str:
+    widths = [len(h) for h in headers]
+    for row in rows:
+        for idx, cell in enumerate(row):
+            if idx < len(widths):
+                widths[idx] = max(widths[idx], len(cell))
+    sep = "  "
+    lines = [
+        sep.join(h.ljust(widths[i]) for i, h in enumerate(headers)).rstrip(),
+        sep.join("-" * widths[i] for i in range(len(headers))).rstrip(),
+    ]
+    for row in rows:
+        lines.append(
+            sep.join((row[i] if i < len(row) else "").ljust(widths[i]) for i in range(len(headers))).rstrip()
+        )
+    return "\n".join(lines)
+
+
+def _format_register_command(cli_name: str, model_id: str) -> str:
+    return f"hflow models register {shlex.quote(cli_name)} {shlex.quote(model_id)}"
+
+
+def _format_unregistered_models_table(
+    items: list[dict[str, Any]],
+    *,
+    catalog_present: bool = True,
+) -> str:
+    if not items:
+        if not catalog_present:
+            return "(no cached catalog; run 'hflow models refresh' or pass --refresh)"
+        return "未发现未注册的新模型（如包含 fast 或已禁用模型，可附加 --include-fast / --include-disabled，或使用 --refresh 刷新目录）。"
+    headers = ("CLI", "MODEL", "FAMILY", "SUGGESTED_SLOT", "TIER", "COMMAND")
+    rows: list[list[str]] = []
+    for item in items:
+        cli_name = str(item.get("cli") or "")
+        model_id = str(item.get("model_id") or "")
+        family = str(item.get("family") or "-")
+        suggested_slot = str(item.get("suggested_slot") or "-")
+        suggested_tier = str(item.get("suggested_tier") or "-")
+        command = _format_register_command(cli_name, model_id)
+        rows.append([cli_name or "-", model_id or "-", family, suggested_slot, suggested_tier, command])
+    first = items[0]
+    first_cli = str(first.get("cli") or "")
+    first_mid = str(first.get("model_id") or "")
+    first_cmd = _format_register_command(first_cli, first_mid)
+    first_shorthand = f"hflow models register {shlex.quote(f'{first_cli}:{first_mid}')}"
+    return (
+        _render_models_table(headers, rows)
+        + "\n\n一键注册示例：\n"
+        + f"  {first_cmd}\n"
+        + f"  {first_shorthand} --dry-run"
+    )
+
+
+def _parse_register_target(target: str | None, model_id: str | None) -> tuple[str, str]:
+    raw_target = str(target or "").strip()
+    raw_model = str(model_id or "").strip()
+    if model_id is not None and not raw_model:
+        raise ValueError(
+            "用法错误：model_id 不能为空；请提供 `<cli> <model_id>` 或 `<cli>:<model_id>`。"
+        )
+    if not raw_model and ":" in raw_target:
+        cli_name, mid = raw_target.split(":", 1)
+        cli_name = cli_name.strip()
+        mid = mid.strip()
+    else:
+        cli_name = raw_target
+        mid = raw_model
+    if ":" in cli_name:
+        raise ValueError(
+            "参数格式错误：已使用 `<cli>:<model_id>` 简写时请不要再传入第二个位置参数；"
+            "用法：`hflow models register <cli> <model_id>` 或 `hflow models register <cli>:<model_id>`。"
+        )
+    if not cli_name or not mid:
+        raise ValueError(
+            "用法错误：请提供 `<cli> <model_id>` 或 `<cli>:<model_id>`"
+            "（例如 `hflow models register agy gemini-helium-xhigh` 或 `hflow models register agy:gemini-helium-xhigh`）；"
+            "查看未注册新模型请运行 `hflow models register --discover`。"
+        )
+    return cli_name, mid
+
+
+def _format_register_result(res: dict[str, Any]) -> str:
+    dry_run = bool(res.get("dry_run"))
+    prefix = "[DRY-RUN] " if dry_run else ""
+    slot = str(res.get("slot") or "-")
+    cli_name = str(res.get("cli") or "-")
+    model_id = str(res.get("model_id") or "-")
+    tier = str(res.get("tier") or "-")
+    policy = str(res.get("policy") or "-")
+    tiers_updated = [str(t) for t in (res.get("tiers_updated") or []) if str(t)]
+    tiers_txt = ", ".join(tiers_updated) if tiers_updated else "(none)"
+    lines = [
+        f"{prefix}Registered {slot} ({cli_name}) -> {model_id}",
+        f"  tier={tier}  policy={policy}  tiers_updated={tiers_txt}  dry_run={dry_run}",
+    ]
+    resolved = res.get("resolved") if isinstance(res.get("resolved"), dict) else {}
+    resolved_source = str(resolved.get("source") or "").strip()
+    resolved_model = str(resolved.get("effective_model") or resolved.get("model_id") or "").strip()
+    if resolved_source and (resolved_source != "pin" or (resolved_model and resolved_model != model_id)):
+        lines.append(f"  resolved={resolved_model or '(unavailable)'} (source={resolved_source})")
+    if dry_run:
+        lines.append("  mode=dry-run（仅预览，未写入 config.json）")
+    elif res.get("config_path"):
+        lines.append(f"  config={res['config_path']}")
+    warning = str(res.get("warning") or "").strip()
+    if warning:
+        lines.append(f"Warning: {warning}")
+    resolved_warning = str(resolved.get("warning") or "").strip()
+    if resolved_warning and resolved_warning not in warning:
+        lines.append(f"Warning: {resolved_warning}")
+    return "\n".join(lines)
+
+
 def cmd_models(args: argparse.Namespace) -> int:
     action = getattr(args, "models_action", None) or "show"
     args.json = bool(getattr(args, "json", False) or getattr(args, "show_json", False))
@@ -3680,8 +3881,12 @@ def cmd_models(args: argparse.Namespace) -> int:
 
     if action == "diff":
         stack, stale = _models_reader()
-        cli_filter = getattr(args, "cli", None)
+        cli_filter = getattr(args, "cli", None) or getattr(args, "show_cli", None)
         drifts = _detect_model_drifts(stack, cli=cli_filter)
+        unregistered = model_stack.discover_unregistered_models(
+            stack,
+            cli=(cli_filter or "").strip() or None,
+        )
         payload = {
             "ok": True,
             "cli": cli_filter or "",
@@ -3690,6 +3895,7 @@ def cmd_models(args: argparse.Namespace) -> int:
             "hints": _drift_hints(drifts),
             "stale_auto_refresh": _models_stale_auto_refresh_enabled(),
             "stale_clis": stale,
+            "unregistered_count": len(unregistered),
         }
         human_lines = ["=== hflow models diff ==="]
         if cli_filter:
@@ -3698,7 +3904,93 @@ def cmd_models(args: argparse.Namespace) -> int:
         if note:
             human_lines.append(note)
         human_lines.extend(_format_drifts(drifts))
+        if unregistered:
+            human_lines.append(
+                f"发现 {len(unregistered)} 个未注册新模型，运行 hflow models register --discover 查看并一键注册。"
+            )
         _output(args, payload, "\n".join(human_lines))
+        return EXIT_OK
+
+    if action == "register":
+        target_arg = getattr(args, "target", None)
+        model_arg = getattr(args, "model_id", None)
+        do_refresh = bool(getattr(args, "refresh", False) or getattr(args, "show_refresh", False))
+        if bool(getattr(args, "discover", False)) or (target_arg is None and model_arg is None):
+            raw_cli = getattr(args, "cli", None)
+            if raw_cli is None:
+                raw_cli = getattr(args, "show_cli", None)
+            if raw_cli is not None and not str(raw_cli).strip():
+                raise ValueError("--cli 不能为空字符串")
+            cli_filter = str(raw_cli).strip() if raw_cli is not None else None
+            if do_refresh:
+                refresh_clis = [model_stack.canonical_cli_name(cli_filter)] if cli_filter else None
+                cat = model_stack.refresh_catalog(clis=refresh_clis)
+                stack = model_stack.ModelStack(
+                    catalog=cat if isinstance(cat, model_stack.CatalogSnapshot) else None,
+                )
+            else:
+                stack, _stale = _models_reader()
+            items = model_stack.discover_unregistered_models(
+                stack,
+                cli=cli_filter,
+                include_fast=bool(getattr(args, "include_fast", False)),
+                include_disabled=bool(getattr(args, "include_disabled", False)),
+            )
+            payload = {
+                "ok": True,
+                "mode": "discover",
+                "cli": cli_filter or "",
+                "count": len(items),
+                "models": items,
+            }
+            human = (
+                _format_unregistered_models_table(
+                    items,
+                    catalog_present=bool(items) or stack.catalog(refresh=False) is not None,
+                )
+                if not args.json
+                else None
+            )
+            _output(args, payload, human)
+            return EXIT_OK
+
+        cli_name, mid = _parse_register_target(target_arg, model_arg)
+        slot_arg = getattr(args, "slot", None)
+        if slot_arg is not None and not str(slot_arg).strip():
+            raise ValueError("--slot 不能为空字符串")
+        raw_patterns = getattr(args, "include_pattern", None)
+        include_patterns: list[str] | None = None
+        if raw_patterns is not None:
+            include_patterns = []
+            for pat in raw_patterns:
+                cleaned = str(pat).strip()
+                if not cleaned:
+                    raise ValueError("--include-pattern 不能为空字符串")
+                include_patterns.append(cleaned)
+        tier_arg = getattr(args, "tier", None) or getattr(args, "show_tier", None)
+        reg_kwargs: dict[str, Any] = {
+            "slot": slot_arg,
+            "tier": tier_arg or None,
+            "policy": getattr(args, "policy", "pin") or "pin",
+            "add_to_tier": not bool(getattr(args, "no_tier", False)),
+            "tier_position": "prepend" if getattr(args, "prepend", False) else "append",
+            "extra_tiers": getattr(args, "extra_tier", None) or (),
+            "include_patterns": include_patterns,
+            "overwrite": bool(getattr(args, "overwrite", False)),
+            "force": bool(getattr(args, "force", False)),
+            "dry_run": bool(getattr(args, "dry_run", False)),
+        }
+        if do_refresh:
+            refreshed_cat = model_stack.refresh_catalog(
+                clis=[model_stack.canonical_cli_name(cli_name)],
+            )
+            if isinstance(refreshed_cat, model_stack.CatalogSnapshot):
+                reg_kwargs["catalog"] = refreshed_cat
+        try:
+            res = model_stack.register_model_slot(cli_name, mid, **reg_kwargs)
+        except ValueError as exc:
+            raise ValueError(f"无法注册模型 {cli_name}:{mid}，{exc}") from exc
+        _output(args, res, _format_register_result(res))
         return EXIT_OK
 
     raise ValueError(f"未知 models 子命令: {action}")
