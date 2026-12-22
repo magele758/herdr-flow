@@ -74,6 +74,8 @@ def is_skydive_available() -> tuple[bool, str]:
         return False, "Skydive requires macOS"
     try:
         framework = ctypes.CDLL("/System/Library/Frameworks/ApplicationServices.framework/ApplicationServices")
+        framework.AXIsProcessTrusted.argtypes = []
+        framework.AXIsProcessTrusted.restype = ctypes.c_bool
         trusted = bool(framework.AXIsProcessTrusted())
     except (OSError, AttributeError):
         return False, "macOS Accessibility API is unavailable"
@@ -273,14 +275,40 @@ def start_report_server(run_id: str, criteria: list[str], out_dir: Path) -> Repo
             self.end_headers()
             self.wfile.write(body)
         def do_GET(self) -> None:  # noqa: N802
-            if self.path.split("?", 1)[0] != "/report":
+            if self.path.split("?", 1)[0] not in ("/", "/report"):
                 self._write(HTTPStatus.NOT_FOUND, b"not found", "text/plain; charset=utf-8")
                 return
             rows = []
             for index, criterion in enumerate(accepted):
                 safe = html.escape(criterion)
-                rows.append(f'<fieldset><legend>{safe}</legend><input type="hidden" name="criterion_{index}" value="{safe}"><select name="status_{index}"><option>PASS</option><option>FAIL</option><option>BLOCKED</option></select><input name="evidence_{index}" placeholder="Evidence" size="60"></fieldset>')
-            body = ("<!doctype html><meta charset=utf-8><title>Skydive report</title>" + f"<h1>Skydive run {html.escape(str(run_id))}</h1>" + '<form method="post" action="/api/report">' + "".join(rows) + '<label>Overall <select name="overall_status"><option>PASS</option><option>FAIL</option><option>BLOCKED</option></select></label><label>Notes <textarea name="notes"></textarea></label><button type="submit">Submit</button></form>').encode()
+                rows.append(
+                    f'<fieldset style="margin:10px 0;padding:10px;border:1px solid #d0d7de;border-radius:8px">'
+                    f'<legend style="font-weight:600">{safe}</legend>'
+                    f'<input type="hidden" name="criterion_{index}" value="{safe}">'
+                    f'<select name="status_{index}" style="padding:6px;margin-right:8px"><option>PASS</option><option>FAIL</option><option>BLOCKED</option></select>'
+                    f'<input name="evidence_{index}" placeholder="Evidence" size="64" style="padding:6px;width:78%">'
+                    f'</fieldset>'
+                )
+            body = (
+                "<!doctype html><meta charset=utf-8><title>Skydive report</title>"
+                "<body style=\"font-family:-apple-system,BlinkMacSystemFont,sans-serif;max-width:860px;margin:20px auto;padding:0 16px\">"
+                f"<h1>Skydive run {html.escape(str(run_id))}</h1>"
+                '<form id="skydive-report-form" method="post" action="/api/report">'
+                + "".join(rows)
+                + '<div style="margin:12px 0"><label>Overall <select name="overall_status" style="padding:6px"><option>PASS</option><option>FAIL</option><option>BLOCKED</option></select></label></div>'
+                + '<div style="margin:12px 0"><label>Notes<br><textarea name="notes" rows="4" style="width:100%;padding:6px"></textarea></label></div>'
+                + '<button type="submit" style="padding:10px 20px;font-size:15px;font-weight:700;background:#1a7f37;color:#fff;border:none;border-radius:8px;cursor:pointer">Submit Report</button>'
+                + '</form>'
+                + '<div id="submit-result" style="display:none;margin-top:12px;padding:10px;border-radius:8px;background:#dafbe1;color:#116329;font-weight:600"></div>'
+                + "<script>"
+                + "document.getElementById('skydive-report-form').addEventListener('submit', async function(e){"
+                + "e.preventDefault();const form=e.currentTarget;const fd=new URLSearchParams(new FormData(form));"
+                + "const res=await fetch('/api/report',{method:'POST',headers:{'Content-Type':'application/x-www-form-urlencoded'},body:fd.toString()});"
+                + "const box=document.getElementById('submit-result');box.style.display='block';"
+                + "box.textContent=res.ok?'Report submitted successfully. You may end this Skydive task now.':'Submit failed: HTTP '+res.status;"
+                + "});"
+                + "</script></body>"
+            ).encode()
             self._write(HTTPStatus.OK, body, "text/html; charset=utf-8")
         def do_POST(self) -> None:  # noqa: N802
             if self.path.split("?", 1)[0] != "/api/report":
@@ -323,7 +351,15 @@ def start_report_server(run_id: str, criteria: list[str], out_dir: Path) -> Repo
 
 
 def build_skydive_prompt(*, base_prompt: str, context: str, criteria: list[str], report_url: str, report_file: str, server_log_hint: str = "") -> str:
-    lines = [str(base_prompt or "Perform the requested desktop verification."), "Work only in the supplied application and follow the acceptance criteria below.", "Do not open a shell, alter files outside the requested workflow, or expose credentials.", "Record one PASS, FAIL, or BLOCKED result for every criterion with concise evidence.", "Submit the structured result with the exact callback URL below.", f"Callback URL: {report_url}", f"Fallback JSON path: {report_file}"]
+    lines = [
+        str(base_prompt or "Perform the requested desktop verification."),
+        "Work only in the supplied application and follow the acceptance criteria below.",
+        "Do not open a shell, alter files outside the requested workflow, or expose credentials.",
+        "Record one PASS, FAIL, or BLOCKED result for every criterion with concise evidence.",
+        "When finished, open the Callback URL below in a browser tab, fill out every criterion and overall status, and click Submit Report (or POST JSON to /api/report).",
+        f"Callback URL: {report_url}",
+        f"Fallback JSON path: {report_file}",
+    ]
     if context:
         lines += ["Context:", str(context)]
     if criteria:
@@ -337,29 +373,128 @@ def build_skydive_prompt(*, base_prompt: str, context: str, criteria: list[str],
 def _rect_center(rect: Any) -> tuple[float, float] | None:
     try:
         if isinstance(rect, Mapping):
-            return float(rect["x"]) + float(rect.get("width", rect.get("w", 0))) / 2, float(rect["y"]) + float(rect.get("height", rect.get("h", 0))) / 2
+            return float(rect["x"]) + float(rect.get("width", rect.get("w", 0))) * 0.40, float(rect["y"]) + float(rect.get("height", rect.get("h", 0))) * 0.50
         if isinstance(rect, (list, tuple)) and len(rect) >= 4:
-            return float(rect[0]) + float(rect[2]) / 2, float(rect[1]) + float(rect[3]) / 2
+            return float(rect[0]) + float(rect[2]) * 0.40, float(rect[1]) + float(rect[3]) * 0.50
     except (KeyError, TypeError, ValueError):
         return None
     return None
 
 
+class _CGPoint(ctypes.Structure):
+    _fields_ = [("x", ctypes.c_double), ("y", ctypes.c_double)]
+
+
+def _load_cg_cf() -> tuple[Any, Any]:
+    cg = ctypes.CDLL("/System/Library/Frameworks/CoreGraphics.framework/CoreGraphics")
+    cf = ctypes.CDLL("/System/Library/Frameworks/CoreFoundation.framework/CoreFoundation")
+    cg.CGEventCreateKeyboardEvent.argtypes = [ctypes.c_void_p, ctypes.c_uint16, ctypes.c_bool]
+    cg.CGEventCreateKeyboardEvent.restype = ctypes.c_void_p
+    cg.CGEventCreateMouseEvent.argtypes = [ctypes.c_void_p, ctypes.c_uint32, _CGPoint, ctypes.c_uint32]
+    cg.CGEventCreateMouseEvent.restype = ctypes.c_void_p
+    cg.CGEventSetFlags.argtypes = [ctypes.c_void_p, ctypes.c_uint64]
+    cg.CGEventSetFlags.restype = None
+    cg.CGEventPost.argtypes = [ctypes.c_uint32, ctypes.c_void_p]
+    cg.CGEventPost.restype = None
+    cf.CFRelease.argtypes = [ctypes.c_void_p]
+    cf.CFRelease.restype = None
+    return cg, cf
+
+
 def _default_send_key(key: Any, modifiers: int = 0) -> None:
     try:
-        cg = ctypes.CDLL("/System/Library/Frameworks/CoreGraphics.framework/CoreGraphics")
-        create = cg.CGEventCreateKeyboardEvent
-        create.restype = ctypes.c_void_p
-        set_flags = getattr(cg, "CGEventSetFlags", None)
+        cg, cf = _load_cg_cf()
         code = int(key) if isinstance(key, int) else 53
-        for down in (True, False):
-            event = create(None, ctypes.c_uint16(code), down)
-            if event:
-                if set_flags is not None and modifiers:
-                    set_flags(event, ctypes.c_uint64(int(modifiers)))
-                cg.CGEventPost(0, event)
-                cg.CFRelease(event)
+        down = cg.CGEventCreateKeyboardEvent(None, code, True)
+        up = cg.CGEventCreateKeyboardEvent(None, code, False)
+        if modifiers:
+            if down:
+                cg.CGEventSetFlags(down, int(modifiers))
+            if up:
+                cg.CGEventSetFlags(up, int(modifiers))
+        if down:
+            cg.CGEventPost(0, down)
+            time.sleep(0.04)
+            cf.CFRelease(down)
+        if up:
+            cg.CGEventPost(0, up)
+            cf.CFRelease(up)
     except (OSError, AttributeError, TypeError, ValueError):
+        return
+
+
+def _default_click_point(x: float, y: float) -> None:
+    try:
+        cg, cf = _load_cg_cf()
+        pt = _CGPoint(float(x), float(y))
+        for ev_type, delay in ((5, 0.05), (1, 0.05), (2, 0.05)):  # MOVED, LEFT_DOWN, LEFT_UP
+            ev = cg.CGEventCreateMouseEvent(None, ev_type, pt, 0)
+            if ev:
+                cg.CGEventPost(0, ev)
+                cf.CFRelease(ev)
+                time.sleep(delay)
+    except (OSError, AttributeError, TypeError, ValueError):
+        return
+
+
+def _default_get_launcher_rect() -> tuple[float, float, float, float] | None:
+    script = (
+        'tell application "System Events"\n'
+        '  if not (exists process "Skydive") then return ""\n'
+        '  tell process "Skydive"\n'
+        '    repeat with w in windows\n'
+        '      if (name of w) contains "Launcher" then\n'
+        '        set p to position of w\n'
+        '        set s to size of w\n'
+        '        return (item 1 of p as text) & "," & (item 2 of p as text) & "," & (item 1 of s as text) & "," & (item 2 of s as text)\n'
+        '      end if\n'
+        '    end repeat\n'
+        '  end tell\n'
+        '  return ""\n'
+        'end tell'
+    )
+    try:
+        proc = subprocess.run(
+            ["osascript", "-e", script],
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            text=True,
+            timeout=5,
+            check=False,
+        )
+        out = (proc.stdout or "").strip()
+        if not out:
+            return None
+        parts = [float(item.strip()) for item in out.split(",")]
+        return (parts[0], parts[1], parts[2], parts[3]) if len(parts) == 4 else None
+    except (OSError, ValueError, subprocess.TimeoutExpired):
+        return None
+
+
+def _default_get_clipboard() -> str:
+    try:
+        proc = subprocess.run(
+            ["pbpaste"],
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            text=True,
+            timeout=5,
+            check=False,
+        )
+        return proc.stdout if proc.returncode == 0 else ""
+    except (OSError, subprocess.TimeoutExpired):
+        return ""
+
+
+def _default_set_clipboard(value: Any) -> None:
+    try:
+        subprocess.run(
+            ["pbcopy"],
+            input=str(value or "").encode("utf-8"),
+            timeout=5,
+            check=False,
+        )
+    except (OSError, subprocess.TimeoutExpired):
         return
 
 
@@ -409,13 +544,14 @@ def run_skydive_capture(*, output_dir: Path, prompt: str = "", context: str = ""
     offsets = snapshot_log_offsets(paths)
     ops = dict(_ops or {})
     check_available = ops.get("check_available", is_skydive_available)
-    get_rect = ops.get("get_launcher_rect", lambda: None)
+    get_rect = ops.get("get_launcher_rect", _default_get_launcher_rect)
     send_key = ops.get("send_key", _default_send_key)
-    click_point = ops.get("click_point", lambda _x, _y: None)
-    get_clipboard = ops.get("get_clipboard", lambda: "")
-    set_clipboard = ops.get("set_clipboard", lambda _value: None)
+    click_point = ops.get("click_point", _default_click_point)
+    get_clipboard = ops.get("get_clipboard", _default_get_clipboard)
+    set_clipboard = ops.get("set_clipboard", _default_set_clipboard)
     capture_screen = ops.get("capture_screen", _default_capture_screen)
     sleep = ops.get("sleep", time.sleep)
+    launch_sleep = ops.get("launch_sleep", time.sleep if "sleep" not in ops else (lambda _seconds: None))
     report_server: ReportServer | None = None
     report: dict[str, Any] = {}
     keyframes: list[str] = []
@@ -433,7 +569,7 @@ def run_skydive_capture(*, output_dir: Path, prompt: str = "", context: str = ""
         if not ok:
             return {"status": "skipped_unavailable", "reason": availability_reason or "Skydive is unavailable", "report": {}, "report_path": "", "keyframe_paths": [], "server_logs": [], "duration_ms": int((time.monotonic() - started) * 1000), "prompt_path": ""}
         report_server = start_report_server(str(int(started * 1000)), list(criteria or []), output)
-        prompt_text = build_skydive_prompt(base_prompt=prompt, context=context, criteria=list(criteria or []), report_url=report_server.api_url, report_file=str(report_path), server_log_hint=", ".join(paths))
+        prompt_text = build_skydive_prompt(base_prompt=prompt, context=context, criteria=list(criteria or []), report_url=report_server.report_url, report_file=str(report_path), server_log_hint=", ".join(paths))
         prompt_path.write_text(prompt_text, encoding="utf-8")
         with _desktop_lock(Path(lock_path) if lock_path is not None else DEFAULT_LOCK_PATH) as acquired:
             if not acquired:
@@ -444,15 +580,42 @@ def run_skydive_capture(*, output_dir: Path, prompt: str = "", context: str = ""
                 try:
                     old_clipboard = get_clipboard()
                     clipboard_saved = True
-                    set_clipboard(prompt_text)
                 except Exception:
                     pass
                 try:
-                    send_key(*read_skydive_hotkey())
-                    center = _rect_center(get_rect())
-                    if center is not None:
-                        click_point(*center)
-                    send_key(9, 0x100000)  # Command+V
+                    rect = get_rect()
+                    if rect is None:
+                        send_key(*read_skydive_hotkey())
+                        wait_end = time.monotonic() + 8.0
+                        while time.monotonic() < wait_end:
+                            launch_sleep(0.35)
+                            rect = get_rect()
+                            if rect is not None:
+                                break
+                    center = _rect_center(rect)
+                    if center is None:
+                        return {
+                            "status": "capture_error",
+                            "reason": "Skydive Launcher window did not appear",
+                            "report": {},
+                            "report_path": "",
+                            "keyframe_paths": keyframes,
+                            "server_logs": ServerLogCollector.collect_server_logs(paths, offsets, log_command=server_log_command, cwd=work_dir),
+                            "duration_ms": int((time.monotonic() - started) * 1000),
+                            "prompt_path": str(prompt_path),
+                        }
+                    click_point(*center)
+                    launch_sleep(0.25)
+                    send_key(0, 0x100000)   # Command+A
+                    launch_sleep(0.08)
+                    send_key(51, 0)         # Delete
+                    launch_sleep(0.10)
+                    set_clipboard(prompt_text)
+                    launch_sleep(0.10)
+                    send_key(9, 0x100000)   # Command+V
+                    launch_sleep(0.55)
+                    send_key(36, 0)         # Return (submit prompt)
+                    launch_sleep(1.5)
                 except Exception as exc:
                     reason = f"failed to launch Skydive: {exc}"
                 deadline = time.monotonic() + max(0.0, float(timeout_secs))
