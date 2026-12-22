@@ -106,6 +106,33 @@ def _model_key(value: Any) -> str:
     return value.strip().lower() if isinstance(value, str) else ""
 
 
+def _model_registrable(cli: str, model: Any, meta: Mapping[str, Any], *, disabled: bool, stack: Any) -> bool:
+    """Return whether register_model_slot would accept this catalog row without force."""
+    if not bool(meta.get("enabled", True)) or disabled:
+        return False
+    model_id = str(getattr(model, "model_id", "") or "")
+    if cli == "cursor-agent" and model_stack.is_banned_cursor_model(model_id):
+        return False
+    if cli == "grok":
+        context_tokens = getattr(model, "context_tokens", None)
+        if model_stack.is_disallowed_grok_model(model_id, context_tokens=context_tokens):
+            return False
+        catalog_check = getattr(model_stack, "_is_disallowed_catalog_grok_model", None)
+        if callable(catalog_check) and catalog_check(model):
+            return False
+        family = str(getattr(model, "family", "") or "").strip().lower()
+        if family and family != "grok":
+            return False
+        if bool(getattr(model, "fast", False)):
+            return False
+    reason_fn = getattr(stack, "_configured_model_disabled_reason", None)
+    if not callable(reason_fn):
+        reason_fn = getattr(stack, "disabled_model_reason", None)
+    if callable(reason_fn) and reason_fn(cli, model_id):
+        return False
+    return True
+
+
 def _manifest_fields(cli: str, manifests: Mapping[str, Any]) -> dict[str, Any]:
     manifest = manifests.get(cli)
     if manifest is None:
@@ -145,6 +172,25 @@ def _detect_drifts(stack: Any) -> list[dict[str, Any]]:
     except TypeError:
         result = fn()
     if not result:
+        return []
+    return [item for item in result if isinstance(item, dict)]
+
+
+_REGISTER_MODEL_SLOT_FIELDS = {
+    "cli", "model_id", "slot", "tier", "policy", "add_to_tier", "tier_position",
+    "extra_tiers", "include_patterns", "overwrite", "force",
+}
+
+
+def _unregistered_models(active_stack: Any) -> list[dict[str, Any]]:
+    fn = getattr(model_stack, "discover_unregistered_models", None)
+    if not callable(fn):
+        return []
+    try:
+        result = fn(active_stack)
+    except Exception:
+        return []
+    if not isinstance(result, list):
         return []
     return [item for item in result if isinstance(item, dict)]
 
@@ -273,8 +319,10 @@ def _state(cfg_file: Path, cfg: dict[str, Any], rules_home: Path | None, *, refr
     stack = model_stack.ModelStack(config=cfg, catalog_file=catalog_file)
     active_catalog = stack.catalog(refresh=refresh)
     # Merge custom models the same way as the resolver, without hiding disabled rows from the editor.
+    # Keep the real model_stack so catalog filtering still honors global_exclude_patterns.
     visible_cfg = {"executors": {cli: {**meta, "enabled": True, "disabled_models": []}
-                                 for cli, meta in metadata.items()}}
+                                 for cli, meta in metadata.items()},
+                   "model_stack": cfg.get("model_stack") if isinstance(cfg.get("model_stack"), dict) else {}}
     visible_catalog = model_stack.ModelStack(config=visible_cfg, catalog_file=catalog_file).catalog()
     executors = []
     for cli, meta in metadata.items():
@@ -282,7 +330,10 @@ def _state(cfg_file: Path, cfg: dict[str, Any], rules_home: Path | None, *, refr
         disabled = {_model_key(x) for x in meta.get("disabled_models", [])}
         custom = {_model_key(x) for x in meta.get("custom_models", [])}
         models = [{**model.to_dict(), "disabled": _model_key(model.model_id) in disabled,
-                   "custom": _model_key(model.model_id) in custom} for model in (entry.models if entry else [])]
+                   "custom": _model_key(model.model_id) in custom,
+                   "registrable": _model_registrable(
+                       cli, model, meta, disabled=_model_key(model.model_id) in disabled, stack=stack)}
+                  for model in (entry.models if entry else [])]
         zombies = _zombie_disabled_models(cli, meta, visible_catalog)
         executors.append({"id": cli, **meta, **_manifest_fields(cli, manifests),
                           "installed": bool(shutil.which(str(meta["bin"]))),
@@ -383,6 +434,7 @@ def _state(cfg_file: Path, cfg: dict[str, Any], rules_home: Path | None, *, refr
             "token_configured": bool(sre_bridge.resolve_sre_token(sre_cfg)),
         },
         "drifts": _detect_drifts(active_stack),
+        "unregistered_models": _unregistered_models(active_stack),
         "adapt_events": _adapt_events(cfg_file),
         "zombie_disabled_models": [item for executor in executors for item in executor["zombie_disabled_models"]],
     }
@@ -668,7 +720,50 @@ def _sync_existing_slot_tiers(
                 entry.pop("tier", None)
 
 
-def _edit_slots(action: str, payload: Mapping[str, Any], cfg: dict[str, Any]) -> None:
+def _optional_register_text(payload: Mapping[str, Any], key: str) -> str:
+    value = payload.get(key)
+    if not isinstance(value, str):
+        raise ValueError(f"{key} must be a string")
+    return value
+
+
+def _register_model_slot(payload: Mapping[str, Any], cfg: dict[str, Any], catalog_file: Path) -> None:
+    _check_fields(payload, _REGISTER_MODEL_SLOT_FIELDS)
+    cli = payload.get("cli")
+    model_id = payload.get("model_id")
+    if not isinstance(cli, str) or not cli.strip():
+        raise ValueError("cli must be a non-empty string")
+    if not isinstance(model_id, str) or not model_id.strip():
+        raise ValueError("model_id must be a non-empty string")
+    kwargs: dict[str, Any] = {}
+    for key in ("slot", "tier", "policy", "tier_position"):
+        if key in payload:
+            kwargs[key] = _optional_register_text(payload, key)
+    for key in ("add_to_tier", "overwrite", "force"):
+        if key in payload:
+            kwargs[key] = _boolean(payload, key)
+    for key in ("extra_tiers", "include_patterns"):
+        if key in payload:
+            kwargs[key] = _string_list(payload[key], key)
+    try:
+        model_stack.register_model_slot_into_config(
+            cfg, cli.strip(), model_id.strip(), catalog_file=catalog_file, **kwargs,
+        )
+    except TypeError as exc:
+        raise ValueError(str(exc)) from exc
+
+
+def _edit_slots(
+    action: str,
+    payload: Mapping[str, Any],
+    cfg: dict[str, Any],
+    catalog_file: Path | None = None,
+) -> None:
+    if action == "register_model_slot":
+        if catalog_file is None:
+            raise ValueError("catalog_file is required to register a model slot")
+        _register_model_slot(payload, cfg, catalog_file)
+        return
     stack = model_stack.ModelStack(config=cfg)
     rules = stack.rules()
     ms = _section(cfg, "model_stack")
@@ -1383,8 +1478,8 @@ def apply_config_mutation(
         else:
             if action in {"upsert_executor", "delete_executor", "add_model", "remove_model", "toggle_model"}:
                 _edit_executor(action, payload, cfg, cfg_file.with_name("model-catalog.json"))
-            elif action in {"upsert_slot", "delete_slot", "restore_slot", "reset_slot", "set_tiers"}:
-                _edit_slots(action, payload, cfg)
+            elif action in {"upsert_slot", "delete_slot", "restore_slot", "reset_slot", "set_tiers", "register_model_slot"}:
+                _edit_slots(action, payload, cfg, cfg_file.with_name("model-catalog.json"))
             elif action in {"set_ui_verify", "reset_ui_verify"}:
                 _edit_ui_verify(action, payload, cfg)
             elif action in {"set_worker_view", "reset_worker_view"}:
@@ -1538,8 +1633,11 @@ function executor(ex){
     const toggle=checkbox(!m.disabled);toggle.onchange=()=>{const next=toggle.checked;toggle.checked=!m.disabled;mutate('toggle_model',{cli:id,model_id:m.model_id,enabled:next})};
     const control=append(el('label'),toggle,' '+(m.display_name||m.model_id));
     const meta=el('small',`${m.model_id} · ${m.family||'unknown'} · ${m.source==='config'?'自定义':m.source||'发现'}`);
-    rows.append(append(el('div',null,'row'),append(el('div'),control,el('br'),meta),
-      m.source==='config'?button('移除',()=>mutate('remove_model',{cli:id,model_id:m.model_id}),'danger'):null));
+    const bound=(state.slots||[]).some(s=>s.cli===id&&(s.model_id===m.model_id||((s.resolved||{}).model_id===m.model_id)||((s.resolved||{}).effective_model===m.model_id)));
+    const actions=append(el('div',null,'bar'),
+      (!m.disabled&&ex.enabled&&!bound&&m.registrable!==false)?button('+ 注册 Slot',()=>mutate('register_model_slot',{cli:id,model_id:m.model_id})):null,
+      m.source==='config'?button('移除',()=>mutate('remove_model',{cli:id,model_id:m.model_id}),'danger'):null);
+    rows.append(append(el('div',null,'row'),append(el('div'),control,el('br'),meta),actions.childElementCount?actions:null));
   }
   const flags=[...(ex.deprecated_flags||[]),...(ex.runtime_reject_flags||[])].join(', ')||'-';
   const zombies=(ex.zombie_disabled_models||[]).map(z=>z.model_id||z).filter(Boolean);
@@ -1830,7 +1928,35 @@ function driftBanner(){
   if(!drifts.length){card.append(el('p','当前未检测到模型漂移。','muted'));return card}
   const list=el('div');
   for(const d of drifts){
-    list.append(el('div','['+(d.severity||'')+'] '+(d.kind||'')+' '+(d.cli||'')+' '+(d.slot||'')+' '+(d.message||''),'row'));
+    const row=append(el('div',null,'row'),el('div','['+(d.severity||'')+'] '+(d.kind||'')+' '+(d.cli||'')+' '+(d.slot||'')+' '+(d.message||'')));
+    if(d.kind==='new_flagship'&&d.cli&&d.target_model){
+      const ex=(state.executors||[]).find(item=>item.id===d.cli);
+      const model=ex&&(ex.models||[]).find(item=>item.model_id===d.target_model);
+      if(ex&&ex.enabled&&model&&!model.disabled&&model.registrable!==false){
+        row.append(button('注册为新 Slot',()=>mutate('register_model_slot',{cli:d.cli,model_id:d.target_model})));
+      }
+    }
+    list.append(row);
+  }
+  card.append(list);
+  return card;
+}
+function unregisteredBanner(){
+  const items=state.unregistered_models||[];
+  const card=el('article');card.id='unregistered-banner';
+  append(card,el('h3','发现的新模型（一键注册 Slot）'));
+  if(!items.length){card.append(el('p','当前所有已发现的可用新模型均已覆盖，点击上方刷新目录可重新探测。','muted'));return card}
+  const list=el('div');
+  for(const item of items){
+    const allowed=item.readonly_capable?tierNames:tierNames.filter(t=>t!=='audit'),suggested=item.suggested_tier||'mid',
+      chosen=allowed.includes(suggested)?suggested:(allowed.includes('mid')?'mid':allowed[0]),
+      slot=input(item.suggested_slot||''),tier=select(chosen,allowed.map(t=>[t,t])),
+      policy=select(item.suggested_policy||'pin',[['pin','pin'],['track_family','track_family']]);
+    list.append(append(el('div',null,'row'),
+      append(el('div'),el('div',(item.cli||'')+' · '+(item.model_id||'')),
+        el('small',(item.family||'unknown')+' / '+(item.subfamily||'-'))),
+      append(el('div',null,'bar'),field('槽位',slot),field('档位',tier),field('策略',policy),
+        button('一键注册 Slot',()=>mutate('register_model_slot',{cli:item.cli,model_id:item.model_id,slot:slot.value.trim(),tier:tier.value,policy:policy.value,add_to_tier:true}),'primary'))));
   }
   card.append(list);
   return card;
@@ -1857,16 +1983,16 @@ function render(){
   $('path').textContent=state.config_path||'';
   $('nav').replaceChildren(...tabs.map((name,i)=>{const b=button(name,()=>{tab=i;creating=false;render();$('nav').children[i].focus()});
     b.setAttribute('aria-pressed',String(tab===i));return b}));
-  const content=$('content'),grid=el('div',null,'grid'),banner=driftBanner(),adapt=adaptBanner();
+  const content=$('content'),grid=el('div',null,'grid'),banner=driftBanner(),unregistered=unregisteredBanner(),adapt=adaptBanner();
   if(tab===0){
     const controls=box(el('h2','编码代理'),button('刷新模型目录',()=>mutate('refresh_catalog')),
       button(creating?'取消新增':'新增执行器',()=>{creating=!creating;render()},'primary'));
     append(grid,...(state.executors||[]).map(executor));
-    content.replaceChildren(...[banner,adapt,controls,executionProfile(),workerView(),deliverySettings(),computePool(),sreWebhook(),creating?append(el('article'),executorForm()):null,grid].filter(Boolean));
+    content.replaceChildren(...[banner,unregistered,adapt,controls,executionProfile(),workerView(),deliverySettings(),computePool(),sreWebhook(),creating?append(el('article'),executorForm()):null,grid].filter(Boolean));
   }else if(tab===1){
     append(grid,...(state.slots||[]).map(slotForm),creating?slotForm({},(state.slots||[]).length):null);
     const restored=deletedBuiltins();
-    content.replaceChildren(...[banner,adapt,box(el('h2','逻辑槽位'),button(creating?'取消新增':'新增槽位',()=>{creating=!creating;render()},'primary')),grid,
+    content.replaceChildren(...[banner,unregistered,adapt,box(el('h2','逻辑槽位'),button(creating?'取消新增':'新增槽位',()=>{creating=!creating;render()},'primary')),grid,
       restored,box(el('h2','档位池顺序')),tiers()].filter(Boolean));
   }else if(tab===2){
     append(grid,...(state.repo_rules||[]).map(rule));

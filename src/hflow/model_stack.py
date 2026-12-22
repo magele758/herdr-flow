@@ -6,6 +6,7 @@ Uses the Python 3.10+ standard library, executor manifests, and saved capabiliti
 from __future__ import annotations
 
 from concurrent.futures import ThreadPoolExecutor, as_completed
+from copy import deepcopy
 from dataclasses import asdict, dataclass, field, replace
 from datetime import datetime, timezone
 import fnmatch
@@ -272,7 +273,7 @@ _FAMILY_PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = (
 
 _SUBFAMILY_TOKENS_BY_FAMILY: dict[str, tuple[str, ...]] = {
     "claude": ("opus", "sonnet", "haiku", "fable"),
-    "gemini": ("neon", "hydrogen", "carbon", "argon", "ultra", "pro", "flash", "lite"),
+    "gemini": ("neon", "hydrogen", "helium", "carbon", "argon", "ultra", "pro", "flash", "lite"),
     "openai": ("codex", "sol", "astra", "terra", "luna", "pro", "mini", "nano"),
     "glm": ("flash", "air", "turbo"),
     "deepseek": ("chat", "reasoner", "coder", "flash"),
@@ -3698,6 +3699,36 @@ def rank_candidates(
     return ranked
 
 
+def _configured_custom_model(meta: Mapping[str, Any] | None, model_id: str) -> bool:
+    target = str(model_id or "").strip().lower()
+    if not target or not isinstance(meta, Mapping):
+        return False
+    for raw in meta.get("custom_models", ()) or ():
+        if isinstance(raw, str):
+            candidate = raw.strip().lower()
+        elif isinstance(raw, Mapping):
+            candidate = str(raw.get("model_id") or "").strip().lower()
+        else:
+            candidate = ""
+        if candidate and candidate == target:
+            return True
+    return False
+
+
+def _registration_model_covered(
+    mid: str,
+    *,
+    cli: str,
+    raw_entry: CliCatalogEntry | None,
+    filtered_entry: CliCatalogEntry | None,
+    meta: Mapping[str, Any] | None,
+) -> bool:
+    for entry in (raw_entry, filtered_entry):
+        if entry is not None and _catalog_contains_model(entry, mid, cli=cli):
+            return True
+    return _configured_custom_model(meta, mid)
+
+
 def _catalog_contains_model(entry: CliCatalogEntry, model_id: str, *, cli: str = "") -> bool:
     target = model_id.strip()
     if not target:
@@ -5857,6 +5888,698 @@ def guard_cross_model_migration(
     )
 
 
+# ---------------------------------------------------------------------------
+# Model discovery registration helpers
+# ---------------------------------------------------------------------------
+
+
+_REGISTER_SLOT_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,47}$")
+_REGISTER_RESERVED_SLOTS = frozenset({"mid", "mock", "all", "high", "low", "audit", "auto"})
+_REGISTER_EFFORT_RANK = {
+    "xhigh": 6,
+    "high": 5,
+    "max": 4,
+    "medium": 3,
+    "low": 2,
+    "minimal": 1,
+    "none": 0,
+    "": 0,
+}
+
+
+def suggest_slot_id(
+    cli: str,
+    model_id: str,
+    *,
+    existing_slots: Iterable[str] = (),
+    family: str = "",
+    subfamily: str = "",
+) -> str:
+    """Suggest a stable, collision-free logical slot name for a discovered model."""
+    cli_name = "cursor" if _normalize_cli_name(cli) == "cursor-agent" else _normalize_cli_name(cli)
+    cli_name = re.sub(r"[^a-z0-9-]+", "-", cli_name.lower()).strip("-") or "model"
+    _, leaf, _, _ = _split_model_parts(strip_ansi_and_invisibles(str(model_id or "")).strip())
+    core = re.sub(
+        r"(?:[-_.](?:xhigh|high|medium|low|max|minimal|none|fast|thinking|think))+$",
+        "",
+        leaf,
+        flags=re.IGNORECASE,
+    )
+    core = re.sub(
+        r"(?:^|[-_.])(?:xhigh|high|medium|low|max|minimal|none|fast|thinking|think)(?=$|[-_.])",
+        "-",
+        core,
+        flags=re.IGNORECASE,
+    )
+    preferred = str(subfamily or "").strip() or core or str(family or "").strip() or "model"
+    slug = re.sub(r"[^a-z0-9]+", "-", preferred.lower()).strip("-")
+    if not slug:
+        slug = "model"
+    candidate = f"{cli_name}-{slug}"
+    candidate = re.sub(r"-+", "-", candidate)[:48].rstrip("-")
+    if candidate in _REGISTER_RESERVED_SLOTS or not _REGISTER_SLOT_RE.fullmatch(candidate):
+        candidate = f"{cli_name}-model"[:48].rstrip("-")
+
+    used = {canonical_slot(str(item)).strip().lower() for item in existing_slots if str(item).strip()}
+    used.update(_REGISTER_RESERVED_SLOTS)
+    base = candidate
+    if canonical_slot(candidate) not in used:
+        return candidate
+    number = 2
+    while True:
+        suffix = f"-{number}"
+        prefix = base[: 48 - len(suffix)].rstrip("-")
+        candidate = f"{prefix}{suffix}"
+        if canonical_slot(candidate) not in used and _REGISTER_SLOT_RE.fullmatch(candidate):
+            return candidate
+        number += 1
+
+
+def _enrich_registration_model(model: DiscoveredModel) -> DiscoveredModel:
+    """Backfill subfamily/family/effort/version on cached catalog rows when newer token rules exist."""
+    sub = str(model.subfamily or "").strip().lower()
+    fam = str(model.family or "").strip().lower()
+    if sub and fam not in {"", "unknown"} and model.version:
+        return model
+    parsed = parse_model_attributes(
+        model.cli,
+        model.model_id,
+        display_name=model.display_name,
+        provider=model.provider,
+    )
+    return replace(
+        model,
+        family=parsed.family if fam in {"", "unknown"} else model.family,
+        subfamily=parsed.subfamily if not sub else model.subfamily,
+        version=model.version or parsed.version,
+        effort=model.effort or parsed.effort,
+    )
+
+
+def infer_slot_tier(model: DiscoveredModel) -> str:
+    """Infer an intent tier from model capability and effort metadata."""
+    enriched = _enrich_registration_model(model)
+    model_text = f"{enriched.model_id} {enriched.family} {enriched.subfamily}".lower()
+    light_tokens = ("mini", "nano", "haiku", "flash", "lite", "small")
+    if enriched.fast or any(re.search(rf"(?:^|[-_. ]){re.escape(token)}(?:$|[-_. ])", model_text) for token in light_tokens):
+        return "low"
+    subfamily = str(enriched.subfamily or "").strip().lower()
+    if subfamily in {"helium", "hydrogen"} or any(
+        re.search(rf"(?:^|[-_. ]){tok}(?:$|[-_. ])", model_text) for tok in ("helium", "hydrogen")
+    ):
+        return "mid"
+    flagship_tokens = ("opus", "neon", "carbon", "argon", "astra", "sol", "codex", "reasoner", "large", "pro")
+    if any(re.search(rf"(?:^|[-_. ]){re.escape(token)}(?:$|[-_. ])", model_text) for token in flagship_tokens):
+        return "high"
+    effort = _registration_effort(enriched)
+    if effort in {"xhigh", "max"} or re.search(r"(?:^|[-_.])(?:xhigh|max)(?:$|[-_.])", model_text):
+        return "high"
+    return "mid"
+
+
+def _registration_model_id_equal(left: str, right: str) -> bool:
+    a = strip_ansi_and_invisibles(str(left or "")).strip().lower()
+    b = strip_ansi_and_invisibles(str(right or "")).strip().lower()
+    if not a or not b:
+        return False
+    return a == b or a.endswith("/" + b) or b.endswith("/" + a)
+
+
+def _registration_base_slug_from_id(model_id: str) -> str:
+    _, leaf, _, _ = _split_model_parts(str(model_id or ""))
+    base = re.sub(
+        r"(?:^|[-_.])(?:xhigh|high|medium|low|max|minimal|none|fast|thinking|think)(?=$|[-_.])",
+        "-",
+        leaf.lower(),
+    )
+    return re.sub(r"[-_.]+", "-", base).strip("-") or leaf.lower()
+
+
+def _registration_base_slug(model: DiscoveredModel) -> str:
+    return _registration_base_slug_from_id(model.model_id)
+
+
+def _registration_version(model: DiscoveredModel) -> tuple[int, ...]:
+    return tuple(model.version) or tuple(extract_version(model.model_id))
+
+
+def _registration_effort(model: DiscoveredModel) -> str:
+    effort = _normalize_effort_label(model.effort)
+    if effort:
+        return effort
+    _, leaf, _, overrides = _split_model_parts(model.model_id)
+    return _extract_effort(leaf.lower(), model.display_name.lower(), overrides)
+
+
+def _registration_include_patterns(model: DiscoveredModel) -> list[str]:
+    for value in (model.subfamily, _registration_base_slug(model), model.family):
+        cleaned = re.sub(r"[^a-z0-9-]+", "-", str(value or "").strip().lower()).strip("-")
+        if cleaned and cleaned not in {"unknown", "any"}:
+            return [f"*{cleaned}*"]
+    return ["*model*"]
+
+
+def discover_unregistered_models(
+    stack: ModelStack | None = None,
+    *,
+    cli: str | None = None,
+    include_fast: bool = False,
+    include_disabled: bool = False,
+    refresh: bool = False,
+) -> list[dict[str, Any]]:
+    """Return catalog models that are not currently covered by an active slot."""
+    target_stack = stack or ModelStack()
+    norm_cli = _normalize_cli_name(cli) if cli else None
+    try:
+        if refresh:
+            target_stack.catalog(refresh=True)
+        catalog = target_stack._base_catalog()
+        if catalog is None:
+            catalog = target_stack.catalog(refresh=False)
+    except Exception:
+        catalog = None
+    if catalog is None:
+        return []
+
+    executors = target_stack.executors()
+    rules = target_stack.rules()
+    active_ids_by_cli: dict[str, list[str]] = {}
+    active_slugs_by_cli: dict[str, set[tuple[str, str]]] = {}
+
+    def _record_active(slot_cli: str, mid_val: str) -> None:
+        c = _normalize_cli_name(slot_cli)
+        cleaned = strip_ansi_and_invisibles(str(mid_val or "")).strip()
+        if not c or not cleaned:
+            return
+        active_ids_by_cli.setdefault(c, []).append(cleaned)
+        prov = _provider_domain(cleaned).strip().lower()
+        slug = _registration_base_slug_from_id(cleaned)
+        active_slugs_by_cli.setdefault(c, set()).add((prov, slug))
+
+    try:
+        resolved = target_stack.resolve_all(cli=norm_cli, refresh=False)
+    except Exception:
+        resolved = []
+    for item in resolved:
+        _record_active(item.cli, item.model_id)
+        _record_active(item.cli, item.effective_model)
+    ms_cfg = target_stack._ms_config()
+    pins = ms_cfg.get("pins") if isinstance(ms_cfg, Mapping) else None
+    if isinstance(pins, Mapping):
+        for slot_name, model_id in pins.items():
+            canon_slot = canonical_slot(str(slot_name))
+            rule = rules.get(canon_slot)
+            if rule is not None and isinstance(model_id, str):
+                _record_active(rule.cli, model_id)
+
+    global_excludes = target_stack._global_exclude_patterns()
+    candidates: list[DiscoveredModel] = []
+    for entry_name, entry in catalog.clis.items():
+        norm_entry_cli = _normalize_cli_name(entry_name)
+        if norm_cli and norm_entry_cli != norm_cli:
+            continue
+        meta = executors.get(norm_entry_cli) or {}
+        if not bool(meta.get("enabled", True)):
+            continue
+        cli_active_ids = active_ids_by_cli.get(norm_entry_cli, ())
+        cli_active_slugs = active_slugs_by_cli.get(norm_entry_cli, set())
+        for raw_model in entry.models:
+            model = _enrich_registration_model(raw_model)
+            model_cli = _normalize_cli_name(model.cli or norm_entry_cli)
+            if model_cli != norm_entry_cli:
+                model = replace(model, cli=norm_entry_cli)
+            if _is_retired_model(model, time.time()):
+                continue
+            if str(model.visibility or "list").strip().lower() in {"hidden", "hide"}:
+                continue
+            if not include_fast and model.fast:
+                continue
+            if norm_entry_cli == "cursor-agent" and is_banned_cursor_model(model.model_id):
+                continue
+            if norm_entry_cli == "grok" and _is_disallowed_catalog_grok_model(model):
+                continue
+            if global_excludes and any(_matches_pattern(model.model_id, pat) for pat in global_excludes):
+                continue
+            disabled_reason = target_stack._configured_model_disabled_reason(norm_entry_cli, model.model_id)
+            if disabled_reason and not include_disabled:
+                continue
+            if any(_registration_model_id_equal(model.model_id, bound) for bound in cli_active_ids):
+                continue
+            prov = str(model.provider or _provider_domain(model.model_id)).strip().lower()
+            slug = _registration_base_slug(model)
+            if (prov, slug) in cli_active_slugs or ("", slug) in cli_active_slugs:
+                continue
+            candidates.append(model)
+
+    grouped: dict[tuple[str, str, str], tuple[DiscoveredModel, str]] = {}
+    for model in candidates:
+        norm_cand_cli = _normalize_cli_name(model.cli)
+        provider = str(model.provider or _provider_domain(model.model_id)).strip().lower()
+        key = (norm_cand_cli, provider, _registration_base_slug(model))
+        cand_disabled = target_stack._configured_model_disabled_reason(norm_cand_cli, model.model_id)
+        current_pair = grouped.get(key)
+        rank = (
+            0 if cand_disabled else 1,
+            _REGISTER_EFFORT_RANK.get(_registration_effort(model), 0),
+            0 if model.fast else 1,
+            0 if model.thinking else 1,
+            _registration_version(model),
+            model.model_id.lower(),
+        )
+        if current_pair is None:
+            grouped[key] = (model, cand_disabled)
+            continue
+        current, current_disabled = current_pair
+        current_rank = (
+            0 if current_disabled else 1,
+            _REGISTER_EFFORT_RANK.get(_registration_effort(current), 0),
+            0 if current.fast else 1,
+            0 if current.thinking else 1,
+            _registration_version(current),
+            current.model_id.lower(),
+        )
+        if rank > current_rank:
+            grouped[key] = (model, cand_disabled)
+
+    covered_family_keys: set[tuple[str, str, str]] = set()
+    for rule in rules.values():
+        r_cli = _normalize_cli_name(rule.cli)
+        r_fam = str(rule.family or "").strip().lower()
+        if r_fam in {"", "unknown", "any"}:
+            continue
+        if rule.subfamilies:
+            for sf in rule.subfamilies:
+                covered_family_keys.add((r_cli, r_fam, str(sf).strip().lower()))
+        else:
+            covered_family_keys.add((r_cli, r_fam, ""))
+    for item in resolved:
+        r_cli = _normalize_cli_name(item.cli)
+        r_fam = str(item.model_family or "").strip().lower()
+        eff = str(item.effective_model or item.model_id or "").strip()
+        if r_fam not in {"", "unknown", "any"} and eff:
+            r_parsed = parse_model_attributes(r_cli, eff, family=r_fam)
+            covered_family_keys.add((r_cli, r_fam, str(r_parsed.subfamily or "").strip().lower()))
+    existing_slots = set(rules) | target_stack.disabled_slots()
+    output: list[dict[str, Any]] = []
+    tier_order = {"high": 0, "mid": 1, "low": 2}
+    ordered_pairs = sorted(
+        grouped.values(),
+        key=lambda pair: (
+            _normalize_cli_name(pair[0].cli),
+            tier_order.get(infer_slot_tier(pair[0]), 1),
+            tuple(-int(value) for value in _registration_version(pair[0])),
+            pair[0].model_id.lower(),
+        ),
+    )
+    for model, disabled_reason in ordered_pairs:
+        norm_model_cli = _normalize_cli_name(model.cli)
+        meta = executors.get(norm_model_cli) or {}
+        tier = infer_slot_tier(model)
+        slot = suggest_slot_id(
+            norm_model_cli,
+            model.model_id,
+            existing_slots=existing_slots,
+            family=model.family,
+            subfamily=model.subfamily,
+        )
+        existing_slots.add(slot)
+        provider = str(model.provider or _provider_domain(model.model_id)).strip()
+        quota = resolve_quota_bucket(
+            norm_model_cli,
+            model.model_id,
+            executor_meta={**meta, "provider": provider},
+        )
+        is_disabled = bool(disabled_reason)
+        output.append({
+            "cli": norm_model_cli,
+            "model_id": model.model_id,
+            "display_name": model.display_name or model.model_id,
+            "family": model.family,
+            "subfamily": model.subfamily,
+            "effort": _registration_effort(model),
+            "provider": provider,
+            "suggested_slot": slot,
+            "suggested_tier": tier,
+            "suggested_policy": "pin",
+            "suggested_include_patterns": _registration_include_patterns(model),
+            "quota_bucket": quota,
+            "readonly_capable": bool(meta.get("supports_readonly")),
+            "disabled": is_disabled,
+            "disabled_reason": disabled_reason,
+            "requires_force": is_disabled,
+            "already_covered_family": (
+                (norm_model_cli, str(model.family or "").strip().lower(), str(model.subfamily or "").strip().lower()) in covered_family_keys
+                or (not model.subfamily and (norm_model_cli, str(model.family or "").strip().lower(), "") in covered_family_keys)
+            ),
+            "reason": (
+                "已禁用模型（需 --force）/ disabled model (requires --force)"
+                if is_disabled
+                else "发现未注册模型 / unregistered model"
+            ),
+            "version": list(_registration_version(model)),
+        })
+    output.sort(
+        key=lambda item: (
+            item["cli"],
+            tier_order.get(item["suggested_tier"], 1),
+            tuple(-int(value) for value in item.get("version", ())),
+            str(item["model_id"]).lower(),
+        )
+    )
+    for item in output:
+        item.pop("version", None)
+    return output
+
+
+def _replace_mapping_in_place(target: dict[str, Any], source: Mapping[str, Any]) -> None:
+    """Copy ``source`` onto ``target`` while keeping existing nested dict/list identities."""
+    for key in tuple(target):
+        if key not in source:
+            del target[key]
+    for key, value in source.items():
+        existing = target.get(key)
+        if isinstance(existing, dict) and isinstance(value, dict):
+            _replace_mapping_in_place(existing, value)
+        elif isinstance(existing, list) and isinstance(value, list):
+            existing[:] = list(value)
+        else:
+            target[key] = value
+
+
+def _canonical_slot_keys(mapping: Mapping[Any, Any], slot_name: str) -> list[Any]:
+    """Return mapping keys whose canonical slot name equals ``slot_name``."""
+    return [key for key in mapping if canonical_slot(str(key)) == slot_name]
+
+
+def _prior_slot_payload_for_overwrite(slots: Mapping[Any, Any], slot_name: str) -> Mapping[str, Any] | None:
+    """Reuse the exact canonical slot payload, otherwise any matching alias/case-variant."""
+    exact = slots.get(slot_name)
+    if isinstance(exact, Mapping):
+        return exact
+    for key in _canonical_slot_keys(slots, slot_name):
+        value = slots.get(key)
+        if isinstance(value, Mapping):
+            return value
+    return None
+
+
+def _drop_canonical_slot_keys(mapping: dict[Any, Any], slot_name: str) -> None:
+    for key in _canonical_slot_keys(mapping, slot_name):
+        del mapping[key]
+
+
+def _canonicalize_slot_in_tier_pools(raw_tiers: Any, slot_name: str) -> None:
+    """Rewrite this slot's alias/case-variant tier entries to the canonical name."""
+    if not isinstance(raw_tiers, dict):
+        return
+    for tier_name, pool in list(raw_tiers.items()):
+        if isinstance(pool, list):
+            target = pool
+        elif isinstance(pool, tuple):
+            target = list(pool)
+        else:
+            continue
+        rewritten: list[Any] = []
+        inserted = False
+        for item in target:
+            if str(item).strip() and canonical_slot(str(item)) == slot_name:
+                if not inserted:
+                    rewritten.append(slot_name)
+                    inserted = True
+            else:
+                rewritten.append(item)
+        if isinstance(pool, list):
+            pool[:] = rewritten
+        else:
+            raw_tiers[tier_name] = rewritten
+
+
+def register_model_slot_into_config(
+    cfg: dict[str, Any],
+    cli: str,
+    model_id: str,
+    *,
+    slot: str | None = None,
+    tier: str | None = None,
+    policy: str = "pin",
+    add_to_tier: bool = True,
+    tier_position: str = "append",
+    extra_tiers: Sequence[str] = (),
+    include_patterns: Sequence[str] | None = None,
+    force: bool = False,
+    overwrite: bool = False,
+    catalog: CatalogSnapshot | None = None,
+    catalog_file: Path | None = None,
+) -> dict[str, Any]:
+    """Mutate a config dictionary with a discovered model slot and resolve it."""
+    if not isinstance(cfg, dict):
+        raise TypeError("cfg must be a dict")
+    norm_cli = _normalize_cli_name(str(cli or ""))
+    if not norm_cli:
+        raise ValueError("cli must be non-empty")
+    mid = strip_ansi_and_invisibles(str(model_id or "")).strip()
+    if not mid:
+        raise ValueError("model_id must be non-empty")
+    working = deepcopy(cfg)
+    initial_ms = working.get("model_stack")
+    if not isinstance(initial_ms, dict):
+        initial_ms = {}
+        working["model_stack"] = initial_ms
+    selected_policy = str(policy or "").strip().lower()
+    if selected_policy not in {"pin", "track_family"}:
+        raise ValueError("policy must be 'pin' or 'track_family'")
+
+    stack = ModelStack(catalog=catalog, config=working, catalog_file=catalog_file)
+    meta = stack.executors().get(norm_cli)
+    if meta is None:
+        if not force:
+            raise ValueError(f"Unknown CLI executor: {norm_cli}")
+        meta = _custom_executor_defaults(norm_cli)
+    if not bool(meta.get("enabled", True)) and not force:
+        raise ValueError(f"Executor '{norm_cli}' is disabled in config")
+    if norm_cli == "cursor-agent" and is_banned_cursor_model(mid) and not force:
+        raise ValueError(f"Cursor model '{mid}' is blocked by policy (auto/composer); pass force=True to override")
+    disabled_reason = stack._configured_model_disabled_reason(norm_cli, mid)
+    if disabled_reason and not force:
+        raise ValueError(disabled_reason)
+
+    warning_parts: list[str] = []
+    filtered_catalog = stack.catalog(refresh=False)
+    raw_catalog = stack._base_catalog()
+    raw_entry = raw_catalog.cli_entry(norm_cli) if raw_catalog is not None else None
+    filtered_entry = filtered_catalog.cli_entry(norm_cli) if filtered_catalog is not None else None
+    matched = _find_catalog_model(raw_entry.models, mid, cli=norm_cli) if raw_entry is not None else None
+    if matched is None and filtered_entry is not None:
+        matched = _find_catalog_model(filtered_entry.models, mid, cli=norm_cli)
+    if norm_cli == "grok":
+        grok_context = matched.context_tokens if matched is not None else None
+        grok_disallowed = is_disallowed_grok_model(mid, context_tokens=grok_context)
+        if matched is not None:
+            grok_disallowed = grok_disallowed or _is_disallowed_catalog_grok_model(matched)
+        if grok_disallowed and not force:
+            raise ValueError(f"Grok model '{mid}' is disallowed by policy; pass force=True to override")
+    covered = _registration_model_covered(
+        mid, cli=norm_cli, raw_entry=raw_entry, filtered_entry=filtered_entry, meta=meta,
+    )
+    if raw_catalog is None and filtered_catalog is None and not covered:
+        message = "No cached model catalog"
+        if not force:
+            raise ValueError(f"{message} (pass force=True to register anyway)")
+        warning_parts.append(f"{message} (registered due to force=True)")
+    elif not covered:
+        entry = raw_entry or filtered_entry
+        if entry is None or not entry.ok or not entry.models:
+            message = f"No cached {norm_cli} catalog"
+            if not force:
+                raise ValueError(f"{message} (pass force=True to register anyway)")
+            warning_parts.append(f"{message} (registered due to force=True)")
+        else:
+            message = f"Model '{mid}' not found in {norm_cli} catalog"
+            if not force:
+                raise ValueError(f"{message} (pass force=True to register anyway)")
+            warning_parts.append(f"{message} (registered due to force=True)")
+    parsed = _enrich_registration_model(matched) if matched is not None else parse_model_attributes(
+        norm_cli,
+        mid,
+        family=str(meta.get("default_family") or "unknown"),
+        provider=_provider_domain(mid),
+    )
+    family = str(parsed.family or detect_model_family(mid) or meta.get("default_family") or "unknown").strip().lower()
+    subfamily = str(parsed.subfamily or "").strip().lower()
+    readonly_capable = bool(meta.get("supports_readonly"))
+    selected_tier = infer_slot_tier(parsed) if tier is None else str(tier).strip().lower()
+    if selected_tier not in INTENT_TIERS:
+        raise ValueError(f"Invalid tier: {selected_tier!r}")
+    if selected_tier == "audit" and not readonly_capable and not force:
+        raise ValueError("A non-readonly slot cannot be registered directly in the audit tier")
+    if tier_position not in {"append", "prepend"}:
+        raise ValueError("tier_position must be 'append' or 'prepend'")
+    extras: list[str] = []
+    for value in extra_tiers:
+        name = str(value).strip().lower()
+        if name not in INTENT_TIERS:
+            raise ValueError(f"Invalid extra tier: {name!r}")
+        if name not in extras and name != selected_tier:
+            extras.append(name)
+
+    slots = initial_ms.get("slots")
+    if not isinstance(slots, dict):
+        slots = {}
+        initial_ms["slots"] = slots
+    existing_names = list(slots) + list(stack.rules(include_disabled=True)) + list(stack.disabled_slots())
+    slot_name = str(slot or "").strip().lower()
+    if not slot_name:
+        slot_name = suggest_slot_id(norm_cli, mid, existing_slots=existing_names, family=family, subfamily=subfamily)
+    slot_name = canonical_slot(slot_name)
+    if not _REGISTER_SLOT_RE.fullmatch(slot_name) or slot_name in _REGISTER_RESERVED_SLOTS:
+        raise ValueError(f"Invalid slot name: {slot_name!r}")
+    active_rules = stack.rules()
+    disabled_set = stack.disabled_slots()
+    disabled_was = slot_name in disabled_set
+    if slot_name in active_rules and not overwrite and not disabled_was:
+        raise ValueError(f"Slot '{slot_name}' already exists")
+    raw_patterns = include_patterns
+    if raw_patterns is None:
+        patterns = _registration_include_patterns(parsed)
+    elif isinstance(raw_patterns, str):
+        patterns = [raw_patterns.strip()] if raw_patterns.strip() else []
+    else:
+        patterns = [str(value).strip() for value in raw_patterns if str(value).strip()]
+    if not patterns:
+        patterns = _registration_include_patterns(parsed)
+
+    disabled_raw = initial_ms.get("disabled_slots")
+    if isinstance(disabled_raw, (list, tuple)):
+        kept_disabled = [value for value in disabled_raw if canonical_slot(str(value)) != slot_name]
+        if kept_disabled:
+            initial_ms["disabled_slots"] = kept_disabled
+        else:
+            initial_ms.pop("disabled_slots", None)
+
+    existing_payload = _prior_slot_payload_for_overwrite(slots, slot_name) if overwrite else None
+    payload = dict(existing_payload) if isinstance(existing_payload, Mapping) else {}
+    _drop_canonical_slot_keys(slots, slot_name)
+    payload.update({
+        "cli": norm_cli,
+        "tier": selected_tier,
+        "family": family,
+        "quota_bucket": resolve_quota_bucket(norm_cli, mid, executor_meta={**meta, "provider": parsed.provider}),
+        "include_patterns": patterns,
+        "subfamilies": [subfamily] if subfamily else [],
+        "prefer_native": False,
+        "exclude_no_zdr": True,
+        "fallback_model": mid,
+        "readonly_capable": readonly_capable,
+        "policy": selected_policy,
+    })
+    if payload["policy"] == "track_family":
+        payload["exclude_patterns"] = list(DEFAULT_EXCLUDE_PATTERNS)
+        payload["effort_preference"] = list(DEFAULT_EFFORT_PREFERENCE)
+        payload["fast_preference"] = "avoid"
+    slots[slot_name] = payload
+
+    pins = initial_ms.get("pins")
+    if not isinstance(pins, dict):
+        pins = {}
+        initial_ms["pins"] = pins
+    _drop_canonical_slot_keys(pins, slot_name)
+    if payload["policy"] == "pin":
+        pins[slot_name] = mid
+
+    tiers_updated: list[str] = []
+    if add_to_tier:
+        raw_tiers = initial_ms.get("tiers")
+        if isinstance(raw_tiers, Mapping):
+            tier_map: dict[str, list[str]] = {
+                str(name).strip().lower(): list(values)
+                for name, values in raw_tiers.items()
+                if isinstance(values, (list, tuple))
+            }
+        else:
+            tier_map = {name: list(values) for name, values in INTENT_TIERS.items()}
+        target_tiers = [selected_tier, *extras]
+        for target in target_tiers:
+            if target == "audit" and not readonly_capable and not force:
+                warning_parts.append(f"Skipped audit tier for non-readonly slot '{slot_name}'")
+                continue
+            values = [canonical_slot(str(value)) for value in tier_map.get(target, []) if str(value).strip()]
+            values = [value for index, value in enumerate(values) if value and value not in values[:index]]
+            if slot_name not in values:
+                if tier_position == "prepend":
+                    values.insert(0, slot_name)
+                else:
+                    values.append(slot_name)
+                tiers_updated.append(target)
+            tier_map[target] = values
+        initial_ms["tiers"] = tier_map
+    _canonicalize_slot_in_tier_pools(initial_ms.get("tiers"), slot_name)
+
+    resolved_stack = ModelStack(catalog=catalog, config=working, catalog_file=catalog_file)
+    resolved = resolved_stack.resolve_slot(slot_name)
+    _replace_mapping_in_place(cfg, working)
+    return {
+        "ok": True,
+        "dry_run": False,
+        "slot": slot_name,
+        "cli": norm_cli,
+        "model_id": mid,
+        "tier": selected_tier,
+        "tiers_updated": tiers_updated,
+        "policy": payload["policy"],
+        "family": family,
+        "quota_bucket": payload["quota_bucket"],
+        "readonly_capable": readonly_capable,
+        "include_patterns": patterns,
+        "resolved": resolved.to_dict(),
+        "warning": "; ".join(warning_parts),
+    }
+
+
+def register_model_slot(
+    cli: str,
+    model_id: str,
+    *,
+    slot: str | None = None,
+    tier: str | None = None,
+    policy: str = "pin",
+    add_to_tier: bool = True,
+    tier_position: str = "append",
+    extra_tiers: Sequence[str] = (),
+    include_patterns: Sequence[str] | None = None,
+    force: bool = False,
+    overwrite: bool = False,
+    dry_run: bool = False,
+    catalog: CatalogSnapshot | None = None,
+    config_path: Path | None = None,
+    catalog_file: Path | None = None,
+) -> dict[str, Any]:
+    """Register a model slot in the user config, optionally without writing it."""
+    cfg_path = user_config_path() if config_path is None else Path(config_path)
+    cfg = _load_config_dict(cfg_path)
+    cat_file = catalog_file if catalog_file is not None else cfg_path.with_name("model-catalog.json")
+    result = register_model_slot_into_config(
+        cfg,
+        cli,
+        model_id,
+        slot=slot,
+        tier=tier,
+        policy=policy,
+        add_to_tier=add_to_tier,
+        tier_position=tier_position,
+        extra_tiers=extra_tiers,
+        include_patterns=include_patterns,
+        force=force,
+        overwrite=overwrite,
+        catalog=catalog,
+        catalog_file=cat_file,
+    )
+    result["dry_run"] = bool(dry_run)
+    result["config_path"] = str(cfg_path)
+    if not dry_run:
+        _atomic_write_json(cfg_path, cfg)
+    return result
+
+
 def pin_slot(
     slot: str,
     model_id: str,
@@ -6879,11 +7602,13 @@ __all__ = [
     "discover_cli",
     "discover_codex_config",
     "discover_codex_models_cache",
+    "discover_unregistered_models",
     "executor_metadata",
     "extract_version",
     "format_catalog_table",
     "format_slots_table",
     "format_stats_table",
+    "infer_slot_tier",
     "is_banned_cursor_model",
     "is_disallowed_grok_model",
     "list_catalog_models",
@@ -6896,9 +7621,12 @@ __all__ = [
     "parse_omp_models",
     "pin_slot",
     "rank_candidates",
+    "register_model_slot",
+    "register_model_slot_into_config",
     "refresh_catalog",
     "resolve_quota_bucket",
     "save_catalog",
+    "suggest_slot_id",
     "stale_catalog_clis",
     "strip_ansi_and_invisibles",
     "supported_clis",
