@@ -9,7 +9,9 @@ import json
 import math
 import os
 from pathlib import Path
+import shlex
 import shutil
+import subprocess
 import time
 from typing import Any, Callable, Iterator, Mapping, Sequence
 
@@ -39,14 +41,24 @@ DEFAULT_OUTCOME_MAX_DAYS = 45
 MAX_BRIEFING_LESSONS = 3
 MAX_BRIEFING_LESSONS_CHARS = 600
 _NON_TERMINAL = frozenset({"awaiting_closeout","pending","plan_ready","needs_fix","pr_waiting","running","paused","planned","preflight"})
-_TERMINAL = frozenset({"completed","failed","blocked","cancelled","delivered","done","error","aborted"})
+_TERMINAL = frozenset({"completed","failed","blocked","cancelled","delivered","done","error","aborted","committed","merged","pr_open","cleaned","needs_human"})
+_APPLY_KINDS = frozenset({"lesson","fixture","evolve_apply","rule","config_fix","code_fix"})
+_SIGNAL_KIND_MAP = {
+    "wasted_retry":"lesson","qa_churn":"lesson","runner_failover":"lesson","stale_pin":"lesson",
+    "briefing_rule_gap":"lesson","incident":"fixture","finding":"lesson",
+}
+_APPROVABLE_STATUSES = frozenset({"pending","snoozed"})
 
 def evolve_dir(home: Path | None = None) -> Path:
     return (Path(home) if home is not None else hflow_home()) / "evolve"
 
 def evolve_home_for_ledger(ledger: Any) -> Path:
     value = getattr(ledger, "db_path", None)
-    return Path(value).resolve().parent if value else hflow_home()
+    if isinstance(value, Path):
+        return value.expanduser().resolve().parent
+    if isinstance(value, str) and value.strip():
+        return Path(value).expanduser().resolve().parent
+    return hflow_home()
 
 def resolve_notify_mode(env: Mapping[str, str] | None = None) -> str:
     source = os.environ if env is None else env
@@ -68,6 +80,109 @@ def should_suppress_post_run_review(*, env: Mapping[str, str] | None = None, dry
     return False, ""
 
 def _queue_path(home: Path | None) -> Path: return evolve_dir(home) / EVOLVE_QUEUE_FILENAME
+def _home_root(home: Path | None) -> Path:
+    return Path(home) if home is not None else hflow_home()
+def _is_within(path: Path, root: Path) -> bool:
+    try:
+        path.resolve().relative_to(root.resolve()); return True
+    except (OSError, ValueError):
+        return False
+def _symlink_under(path: Path, root: Path) -> bool:
+    current = path
+    try:
+        root_key = str(root)
+    except Exception:
+        root_key = ""
+    for _ in range(64):
+        try:
+            if current.is_symlink():
+                return True
+        except OSError:
+            return True
+        if str(current) == root_key or current == root:
+            break
+        parent = current.parent
+        if parent == current:
+            break
+        current = parent
+    return False
+def _assert_safe_under(path: Path, root: Path) -> Path:
+    if _symlink_under(path, root) or not _is_within(path, root):
+        raise OSError(f"unsafe evolution path: {path}")
+    return path
+def _canonical_proposal_kind(kind: str, proposal: Mapping[str, Any] | None = None) -> str:
+    proposal = proposal or {}
+    raw = str(kind or proposal.get("kind") or "")
+    if raw in _APPLY_KINDS:
+        return raw
+    mapped = _SIGNAL_KIND_MAP.get(raw) or _SIGNAL_KIND_MAP.get(str(proposal.get("signal") or proposal.get("signal_kind") or ""))
+    if mapped == "fixture" and not (proposal.get("incident_id") or proposal.get("incident_ids")):
+        return "lesson"
+    return mapped or raw
+def _extract_json_blob(raw: str) -> str:
+    text = str(raw or "").strip()
+    if not text:
+        return text
+    if text.startswith("{") and text.endswith("}"):
+        return text
+    lowered = text.lower()
+    for marker in ("```json", "```"):
+        start = lowered.find(marker)
+        if start >= 0:
+            body = text[start + len(marker):]
+            end = body.find("```")
+            if end >= 0:
+                candidate = body[:end].strip()
+                if candidate.startswith("{"):
+                    return candidate
+    start, end = text.find("{"), text.rfind("}")
+    return text[start:end + 1] if start >= 0 and end > start else text
+def _review_text_from_agent(result: Mapping[str, Any] | None) -> str:
+    if not isinstance(result, Mapping):
+        return ""
+    for key in ("review", "content"):
+        value = result.get(key)
+        if isinstance(value, str) and value.strip():
+            return value
+    path = result.get("review_path")
+    if path:
+        try:
+            text = Path(str(path)).read_text(encoding="utf-8")
+            if text.strip():
+                return text
+        except OSError:
+            pass
+    tail = result.get("output_tail")
+    return str(tail) if isinstance(tail, str) else ""
+def _evidence_items(metrics: Sequence[Mapping[str, Any]], signals: Sequence[Mapping[str, Any]], current: Mapping[str, Any]) -> list[dict[str, str]]:
+    items: list[dict[str, str]] = []
+    seen: set[str] = set()
+    def add(eid: str, excerpt: str) -> None:
+        key = str(eid or "").strip()
+        if not key or key in seen:
+            return
+        seen.add(key)
+        items.append({"id": key, "excerpt": str(excerpt or key)})
+    add("current", _canonical(current))
+    for row in metrics:
+        rid = str(row.get("run_id") or "")
+        add(rid, _canonical(row))
+    for signal in signals:
+        key = str(signal.get("key") or signal.get("kind") or "")
+        add(key, str(signal.get("summary") or key))
+        for evid in signal.get("evidence") or []:
+            add(str(evid), str(signal.get("summary") or evid))
+    return items
+def _packet_evidence(evidence_packet: Mapping[str, Any] | None) -> list[Mapping[str, Any]]:
+    if not isinstance(evidence_packet, Mapping):
+        return []
+    items = evidence_packet.get("evidence")
+    if isinstance(items, list) and items:
+        return [x for x in items if isinstance(x, Mapping)]
+    metrics = evidence_packet.get("runs") if isinstance(evidence_packet.get("runs"), list) else []
+    current = evidence_packet.get("metrics") if isinstance(evidence_packet.get("metrics"), Mapping) else {}
+    signals = evidence_packet.get("signals") if isinstance(evidence_packet.get("signals"), list) else []
+    return _evidence_items(metrics, signals, current)
 def _default_queue() -> dict[str, Any]:
     return {"schema_version":1,"reviews":{},"proposals":{},"lessons":{},
             "notifications":{"last_sent_at":0.0,"retry_after":0.0,"history":[]},
@@ -85,22 +200,42 @@ def _merge_queue(value: Any) -> dict[str, Any]:
     return out
 def _load_queue_unlocked(home: Path | None) -> dict[str, Any]:
     path = _queue_path(home)
+    root = _home_root(home)
+    if path.exists() or path.is_symlink():
+        _assert_safe_under(path, root)
     if not path.exists(): return _default_queue()
     try: return _merge_queue(json.loads(path.read_text(encoding="utf-8")))
     except (OSError, ValueError, TypeError): return _default_queue()
 def _atomic_json(path: Path, value: Mapping[str, Any]) -> None:
+    if path.parent.exists() or path.parent.is_symlink():
+        if path.parent.is_symlink() or path.is_symlink():
+            raise OSError(f"unsafe evolution path: {path}")
     path.parent.mkdir(parents=True, exist_ok=True)
+    if path.is_symlink() or path.parent.is_symlink():
+        raise OSError(f"unsafe evolution path: {path}")
     temp = path.with_name(f".{path.name}.{os.getpid()}.{time.time_ns()}.tmp")
     temp.write_text(json.dumps(value, ensure_ascii=False, sort_keys=True, indent=2) + "\n", encoding="utf-8")
     os.replace(temp, path)
 @contextmanager
 def _queue_locked(home: Path | None, *, write: bool = False, create: bool = False) -> Iterator[dict[str, Any]]:
+    root = _home_root(home)
     directory = evolve_dir(home)
+    if directory.exists() or directory.is_symlink():
+        _assert_safe_under(directory, root)
     if create or write: directory.mkdir(parents=True, exist_ok=True)
+    if directory.exists() or directory.is_symlink():
+        _assert_safe_under(directory, root)
     lock_path = directory / "queue.lock"
+    queue_path = _queue_path(home)
+    if lock_path.exists() or lock_path.is_symlink():
+        _assert_safe_under(lock_path, root)
+    if queue_path.exists() or queue_path.is_symlink():
+        _assert_safe_under(queue_path, root)
     if not lock_path.exists() and not (create or write):
         yield _default_queue(); return
     lock_path.parent.mkdir(parents=True, exist_ok=True)
+    if lock_path.is_symlink():
+        raise OSError(f"unsafe evolution path: {lock_path}")
     with lock_path.open("a+", encoding="utf-8") as lock:
         fcntl.flock(lock.fileno(), fcntl.LOCK_EX)
         data = _load_queue_unlocked(home)
@@ -217,16 +352,28 @@ def _impact(kind: str, finding: Mapping[str,Any]|None=None) -> tuple[float,dict[
     return round(100*parts["attribution"]*(0.4*parts["cost"]+0.3*parts["scope"]+0.2*parts["severity"]+0.1*parts["fixability"]),1),parts
 def analyze_run_evolution(ledger: Any, *, run_id: str="", batch_id: str="", repo_path: str="", formation: str="", terminal_status: str="", days: int=7, limit: int=200, include_live: bool=False) -> dict[str,Any]:
     runs=_ledger_rows(ledger,"runs",limit=limit)
+    selected=None
     if run_id:
         selected=next((r for r in runs if str(r.get("run_id"))==run_id),None)
-        if selected is None: selected=getattr(ledger,"get_run",lambda _x:None)(run_id) or {"run_id":run_id,"repo_path":repo_path,"status":terminal_status}
-        runs=[selected]
-    elif repo_path: runs=[r for r in runs if str(r.get("repo_path") or "")==repo_path]
-    if not include_live: runs=[r for r in runs if str(r.get("status") or "").lower() not in _NON_TERMINAL]
+        if selected is None:
+            fetched=getattr(ledger,"get_run",lambda _x:None)(run_id)
+            selected=_record_from(fetched) if fetched else {"run_id":run_id,"repo_path":repo_path,"status":terminal_status,"formation":formation}
+        if selected and not any(str(r.get("run_id"))==run_id for r in runs):
+            runs=list(runs)+[selected]
+    if repo_path:
+        runs=[r for r in runs if str(r.get("repo_path") or "")==repo_path or (run_id and str(r.get("run_id") or "")==run_id)]
+    if formation:
+        want=str(formation)
+        runs=[r for r in runs if str(r.get("resolved_mode") or r.get("formation") or "")==want or (run_id and str(r.get("run_id") or "")==run_id)]
+    if terminal_status:
+        want_status=str(terminal_status).lower()
+        runs=[r for r in runs if str(r.get("status") or "").lower()==want_status or (run_id and str(r.get("run_id") or "")==run_id)]
+    if not include_live:
+        runs=[r for r in runs if str(r.get("status") or "").lower() not in _NON_TERMINAL or (run_id and str(r.get("run_id") or "")==run_id)]
     cutoff=_now()-max(0,int(days))*86400
-    runs=[r for r in runs if not _parse_time(r.get("updated_at") or r.get("created_at")) or _parse_time(r.get("updated_at") or r.get("created_at"))>=cutoff]
+    runs=[r for r in runs if (run_id and str(r.get("run_id") or "")==run_id) or not _parse_time(r.get("updated_at") or r.get("created_at")) or _parse_time(r.get("updated_at") or r.get("created_at"))>=cutoff]
     metrics=[_run_metrics(ledger,str(r.get("run_id") or ""),r) for r in runs if str(r.get("run_id") or "")]
-    current=next((m for m in metrics if m["run_id"]==run_id),metrics[0] if metrics else _run_metrics(ledger,run_id,{"run_id":run_id,"repo_path":repo_path,"status":terminal_status}))
+    current=next((m for m in metrics if m["run_id"]==run_id),metrics[0] if metrics else _run_metrics(ledger,run_id,{"run_id":run_id,"repo_path":repo_path,"status":terminal_status,"formation":formation}))
     signals=[]
     def recurring(kind: str,matches: list[dict[str,Any]],threshold: int=3,key: str=""):
         if len(matches)<threshold:return
@@ -245,8 +392,10 @@ def analyze_run_evolution(ledger: Any, *, run_id: str="", batch_id: str="", repo
         if _parse_time(inc.get("last_seen_at")) < _now()-14*86400 or str(inc.get("category") or "").lower() in {"quota","auth_or_quota"}: continue
         fp=str(inc.get("fingerprint") or inc.get("incident_id") or "incident"); key=f"incident:{fp}:{inc.get('category','')}"
         score,breakdown=_impact("incident",inc)
-        signals.append({"kind":"incident","signal":"incident","key":key,"scope":repo_path or current.get("repo_path",""),"incident_id":inc.get("incident_id"),"summary":str(inc.get("resolution_hint") or inc.get("excerpt_redacted") or inc.get("category") or "Open incident")[:240],"count":int(inc.get("count") or 1),"priority":"high","impact_score":score,"impact_breakdown":breakdown})
-    return {"run_id":run_id,"batch_id":batch_id,"repo_path":repo_path or current.get("repo_path",""),"formation":formation or current.get("formation",""),"metrics":current,"runs":metrics,"signals":signals,"positive_signals":current.get("positive_signals",[]),"evidence_packet":{"metrics":current,"runs":metrics,"signals":signals}}
+        summary=str(inc.get("resolution_hint") or inc.get("excerpt_redacted") or inc.get("category") or "Open incident")[:240]
+        signals.append({"kind":"incident","signal":"incident","key":key,"scope":repo_path or current.get("repo_path",""),"incident_id":inc.get("incident_id"),"fingerprint":fp,"summary":summary,"count":int(inc.get("count") or 1),"priority":"high","impact_score":score,"impact_breakdown":breakdown,"evidence":[str(inc.get("run_id") or ""), key]})
+    evidence=_evidence_items(metrics,signals,current)
+    return {"run_id":run_id,"batch_id":batch_id,"repo_path":repo_path or current.get("repo_path",""),"formation":formation or current.get("formation",""),"metrics":current,"runs":metrics,"signals":signals,"positive_signals":current.get("positive_signals",[]),"evidence_packet":{"metrics":current,"runs":metrics,"signals":signals,"evidence":evidence}}
 def _reject_constant(value: str) -> Any: raise ValueError(f"invalid JSON constant: {value}")
 def _pairs_no_duplicates(pairs: list[tuple[str,Any]]) -> dict[str,Any]:
     result={}
@@ -255,11 +404,11 @@ def _pairs_no_duplicates(pairs: list[tuple[str,Any]]) -> dict[str,Any]:
         result[key]=value
     return result
 def parse_and_validate_review_json(raw_text: str, evidence_packet: Mapping[str,Any]) -> dict[str,Any]:
-    value=json.loads(raw_text,object_pairs_hook=_pairs_no_duplicates,parse_constant=_reject_constant)
+    value=json.loads(_extract_json_blob(raw_text),object_pairs_hook=_pairs_no_duplicates,parse_constant=_reject_constant)
     if not isinstance(value,dict) or value.get("schema")!=EVOLVE_REVIEW_SCHEMA: raise ValueError("review JSON must use evo.review/1")
     findings=value.get("findings")
     if not isinstance(findings,list): raise ValueError("findings must be a list")
-    packet_items=evidence_packet.get("evidence",[]) if isinstance(evidence_packet,Mapping) else []
+    packet_items=_packet_evidence(evidence_packet)
     packet={str(x["id"]):str(x.get("excerpt") or x.get("quote") or "") for x in packet_items if isinstance(x,Mapping) and x.get("id") is not None}
     clean=[]
     for item in findings:
@@ -277,9 +426,9 @@ def _pending(queue: Mapping[str,Any]) -> list[dict[str,Any]]:
 def maybe_run_post_run_review(ledger: Any, *, run_id: str="", batch_id: str="", delivery_id: str="", repo_path: str="", formation: str="", terminal_status: str="", delivery_status: str="", closeout_status: str="", dry_run: bool=False, origin: str="", delivery_inbox_sent: bool=False, env: Mapping[str,str]|None=None, stderr_fn: Callable[[str],None]|None=None, send_inbox_fn: Callable[...,dict[str,Any]]|None=None, plannotator_bin: str="", run_cmd: Any=None) -> dict[str,Any]:
     suppressed,reason=should_suppress_post_run_review(env=env,dry_run=dry_run,origin=origin)
     if suppressed:return {"reviewed":False,"suppressed":True,"reason":reason}
-    status=str(terminal_status or closeout_status or "").lower()
+    status=str(terminal_status or closeout_status or delivery_status or "").lower()
     if status in _NON_TERMINAL or (status and status not in _TERMINAL): return {"reviewed":False,"skipped":True,"reason":"non_terminal"}
-    analysis=analyze_run_evolution(ledger,run_id=run_id,batch_id=batch_id,repo_path=repo_path,formation=formation,terminal_status=terminal_status)
+    analysis=analyze_run_evolution(ledger,run_id=run_id,batch_id=batch_id,repo_path=repo_path,formation=formation,terminal_status=terminal_status or closeout_status or delivery_status)
     idem=hashlib.sha256(_canonical({"run_id":run_id,"batch_id":batch_id,"delivery_id":delivery_id,"analysis":analysis}).encode()).hexdigest()
     home=evolve_home_for_ledger(ledger)
     with _queue_locked(home,write=True,create=True) as queue:
@@ -293,11 +442,16 @@ def maybe_run_post_run_review(ledger: Any, *, run_id: str="", batch_id: str="", 
             pid=_stable_proposal_id(signal.get("kind","finding"),signal.get("signal",""),signal.get("key",""),signal.get("scope",""))
             if pid in existing or signal.get("key") in queue.get("dismissed_keys",[]): continue
             if len(_pending(queue))+len(surfaced)>=DEFAULT_MAX_PENDING_PROPOSALS: break
-            p={"id":pid,"kind":signal.get("kind","finding"),"signal":signal.get("signal",""),"key":signal.get("key",""),"scope":signal.get("scope",""),"summary":signal.get("summary",""),"evidence":signal.get("evidence",[]),"impact_score":signal.get("impact_score",0.0),"impact_breakdown":signal.get("impact_breakdown",{}),"status":"pending","created_at":_now(),"last_seen_at":_now(),"quota_only":False}
+            signal_kind=str(signal.get("kind") or "finding")
+            mapped=_canonical_proposal_kind(signal_kind, signal)
+            p={"id":pid,"kind":mapped,"signal_kind":signal_kind,"signal":signal.get("signal",""),"key":signal.get("key",""),"scope":signal.get("scope",""),"summary":signal.get("summary",""),"text":signal.get("summary",""),"evidence":signal.get("evidence",[]),"impact_score":signal.get("impact_score",0.0),"impact_breakdown":signal.get("impact_breakdown",{}),"status":"pending","created_at":_now(),"last_seen_at":_now(),"quota_only":False}
+            if signal.get("incident_id"): p["incident_id"]=signal.get("incident_id")
+            if signal.get("fingerprint"): p["fingerprint"]=signal.get("fingerprint")
             existing[pid]=p; surfaced.append(p)
         pending=_pending(queue); actionable=[p for p in pending if not p.get("quota_only")]
-        if actionable and stderr_fn: stderr_fn(f"evolve review: {len(actionable)} pending proposal(s)")
-        mode=resolve_notify_mode(env); note=queue["notifications"]; now=_now()
+        mode=resolve_notify_mode(env)
+        if actionable and stderr_fn and mode!="off": stderr_fn(f"evolve review: {len(actionable)} pending proposal(s)")
+        note=queue["notifications"]; now=_now()
         history=note.get("history") if isinstance(note.get("history"),list) else []
         previous=history[-1] if history and isinstance(history[-1],dict) else {}
         previous_keys=set(previous.get("keys") or [])
@@ -317,61 +471,126 @@ def run_explicit_review(ledger: Any, *, run_id: str="", repo_path: str="", use_l
     if plan or not use_llm:return {"ok":True,"plan":bool(plan),"layer_a":report,"findings":report.get("signals",[])}
     try:
         from . import retro
-        result=retro.run_retro_agent(ledger,report,{"retro_dir":str(evolve_dir(evolve_home_for_ledger(ledger)))},mode="review",runner=runner,source_repo=source_repo,timeout_secs=timeout_secs)
-        raw=str(result.get("review") or result.get("content") or "")
-        return parse_and_validate_review_json(raw,report.get("evidence_packet",{})) if raw else result
+        retro_dir=evolve_dir(evolve_home_for_ledger(ledger))
+        retro_dir.mkdir(parents=True, exist_ok=True)
+        packet_path=retro_dir/"evolve-review-packet.json"
+        _atomic_json(packet_path, report)
+        result=retro.run_retro_agent(ledger,report,{"retro_dir":str(retro_dir),"report_json":str(packet_path)},mode="review",runner=runner,source_repo=source_repo,timeout_secs=timeout_secs,review_json=True)
+        raw=_review_text_from_agent(result)
+        if not raw: return result
+        parsed=parse_and_validate_review_json(raw,report.get("evidence_packet",{}))
+        parsed["ok"]=True; parsed["layer_a"]=report; parsed["agent"]= {k:result.get(k) for k in ("review_path","runner","returncode") if k in result}
+        return parsed
     except Exception as exc:return {"ok":False,"error":str(exc),"layer_a":report}
 def list_proposals(ledger: Any, *, include_all: bool=False, home: Path|None=None) -> dict[str,Any]:
     with _queue_locked(home or evolve_home_for_ledger(ledger),write=True,create=True) as queue:
         proposals=list(queue.get("proposals",{}).values()); proposals=proposals if include_all else [p for p in proposals if str(p.get("status") or "pending") in {"pending","snoozed"}]
         proposals.sort(key=lambda p:(-float(p.get("impact_score") or 0),str(p.get("id") or "")))
-        return {"schema_version":1,"proposals":proposals,"pending_count":len(_pending(queue))}
+        lessons=list(queue.get("lessons",{}).values()) if include_all else [x for x in queue.get("lessons",{}).values() if isinstance(x,Mapping) and x.get("active")]
+        reviews=list(queue.get("reviews",{}).values())
+        reviews_summary={"count":len(reviews),"pending":len(_pending(queue)),"applied":sum(1 for p in queue.get("proposals",{}).values() if str(p.get("status"))=="applied"),"latest_run_id": (sorted(reviews, key=lambda r: float(r.get("created_at") or 0))[-1].get("run_id") if reviews else "")}
+        return {"schema_version":1,"proposals":proposals,"pending_count":len(_pending(queue)),"lessons":lessons,"reviews_summary":reviews_summary}
 def inspect_proposal(ledger: Any, proposal_id: str, *, home: Path|None=None) -> dict[str,Any]:
     with _queue_locked(home or evolve_home_for_ledger(ledger),create=True) as queue:return {"proposal":queue.get("proposals",{}).get(proposal_id),"found":proposal_id in queue.get("proposals",{})}
 def _backup_path(home: Path,op_id: str)->Path:return evolve_dir(home)/EVOLVE_BACKUPS_DIRNAME/op_id
 def _make_backup(home: Path,op_id: str,files: Sequence[Path])->dict[str,Any]:
-    root=_backup_path(home,op_id); root.mkdir(parents=True,exist_ok=True); records=[]
+    evo=evolve_dir(home); _assert_safe_under(evo, _home_root(home) if home is not None else evo.parent)
+    root=_backup_path(home,op_id)
+    if root.exists() or root.is_symlink():
+        _assert_safe_under(root, evo)
+    root.mkdir(parents=True,exist_ok=True); records=[]
     for src in files:
+        src=Path(src)
+        if src.is_symlink() or (src.parent.exists() and src.parent.is_symlink()):
+            raise OSError(f"unsafe evolution path: {src}")
         if src.exists() and src.is_file():
-            dest=root/"files"/str(len(records)); dest.parent.mkdir(parents=True,exist_ok=True); shutil.copy2(src,dest)
-            records.append({"source":str(src),"backup":str(dest),"sha256":hashlib.sha256(src.read_bytes()).hexdigest()})
+            dest=root/"files"/str(len(records)); dest.parent.mkdir(parents=True,exist_ok=True); shutil.copy2(src,dest, follow_symlinks=False)
+            records.append({"source":str(src),"backup":str(dest),"sha256":hashlib.sha256(src.read_bytes()).hexdigest(),"existed":True})
+        else:
+            records.append({"source":str(src),"backup":"","sha256":"","existed":False})
     meta={"op_id":op_id,"files":records,"created_at":_now(),"pruned":False}; _atomic_json(root/"meta.json",meta); return meta
+def _rule_target(root: Path, proposal: Mapping[str,Any]) -> Path:
+    pack=str(proposal.get("pack") or proposal.get("pack_name") or "").strip()
+    if not pack or any(ch not in "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_-" for ch in pack):
+        raise ValueError("invalid_rule_pack")
+    rules_dir=Path(proposal.get("rules_dir") or (root/"rules"))
+    if not rules_dir.is_absolute():
+        rules_dir=(root/rules_dir)
+    _assert_safe_under(rules_dir, root)
+    target=rules_dir/pack/"rule.json"
+    _assert_safe_under(target, root)
+    return target
+def _run_fix_command(command: Any, run_cmd: Any=None) -> dict[str,Any]:
+    if isinstance(command, (list, tuple)):
+        argv=[str(x) for x in command]
+    else:
+        text=str(command or "").strip()
+        if not text: raise ValueError("missing_fix_command")
+        argv=shlex.split(text)
+    if not argv: raise ValueError("missing_fix_command")
+    runner=run_cmd or subprocess.run
+    try:
+        proc=runner(argv, capture_output=True, text=True, timeout=120, check=False)
+    except TypeError:
+        proc=runner(argv)
+    code=int(getattr(proc, "returncode", 1) or 0)
+    return {"ok": code==0, "returncode": code, "stdout": str(getattr(proc, "stdout", "") or "")[-2000:], "stderr": str(getattr(proc, "stderr", "") or "")[-2000:], "command": argv}
 def approve_proposal(ledger: Any, proposal_id: str, *, plan: bool=False, out_dir: str="", actor: str="user", home: Path|None=None, which: Callable[[str],str|None]|None=None, run_cmd: Any=None)->dict[str,Any]:
     root=home or evolve_home_for_ledger(ledger)
     if plan:return {"ok":True,"plan":True,"proposal_id":proposal_id}
     with _queue_locked(root,create=True) as queue: proposal=queue.get("proposals",{}).get(proposal_id)
     if not proposal:return {"ok":False,"error":"proposal_not_found","proposal_id":proposal_id}
-    op_id="op-"+hashlib.sha256((proposal_id+str(_now())).encode()).hexdigest()[:12]; result={"ok":True,"proposal_id":proposal_id,"op_id":op_id,"actor":actor}; kind=str(proposal.get("kind") or "")
+    status=str(proposal.get("status") or "pending")
+    if status not in _APPROVABLE_STATUSES:
+        return {"ok":False,"error":"proposal_not_pending","proposal_id":proposal_id,"status":status}
+    op_id="op-"+hashlib.sha256((proposal_id+str(_now())).encode()).hexdigest()[:12]; result={"ok":True,"proposal_id":proposal_id,"op_id":op_id,"actor":actor}; kind=_canonical_proposal_kind(str(proposal.get("kind") or ""), proposal)
     try:
         if kind=="lesson":
             text=str(proposal.get("text") or proposal.get("summary") or ""); lid=proposal.get("lesson_id") or _lesson_id(text,str(proposal.get("hint") or ""))
             with _queue_locked(root,write=True,create=True) as queue:
+                current=queue["proposals"].get(proposal_id) or {}
+                if str(current.get("status") or "pending") not in _APPROVABLE_STATUSES:
+                    return {"ok":False,"error":"proposal_not_pending","proposal_id":proposal_id,"status":current.get("status")}
                 queue["lessons"][lid]={"id":lid,"text":text,"hint":str(proposal.get("hint") or "verify focused tests"),"repo_path":proposal.get("repo_path") or proposal.get("scope") or "","role":proposal.get("role") or "","formation":proposal.get("formation") or "","paths":list(proposal.get("paths") or []),"active":True,"created_at":_now()}
-                queue["proposals"][proposal_id].update({"status":"applied","backup_op_id":op_id,"lesson_id":lid,"applied_at":_now()})
+                queue["proposals"][proposal_id].update({"status":"applied","backup_op_id":op_id,"lesson_id":lid,"applied_at":_now(),"kind":"lesson"})
             return result|{"lesson_id":lid}
         if kind=="fixture":
             from . import selftest
             path=selftest.export_incident_fixture(ledger,str(proposal.get("incident_id") or ""),Path(out_dir or root/"fixtures")); _make_backup(root,op_id,[Path(path)]); result["path"]=str(path)
         elif kind=="evolve_apply":
             from . import selftest
-            result["apply"]=selftest.apply_local_evolution(ledger,which=which,run_cmd=run_cmd); _make_backup(root,op_id,[])
+            applied=selftest.apply_local_evolution(ledger,which=which,run_cmd=run_cmd); result["apply"]=applied
+            if not applied.get("ok"):
+                return {"ok":False,"error":"evolve_apply_failed","proposal_id":proposal_id,"apply":applied}
+            _make_backup(root,op_id,[])
         elif kind == "rule":
-            pack=str(proposal.get("pack") or proposal.get("pack_name") or "").strip()
-            if not pack or any(ch not in "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_-" for ch in pack):
+            try:
+                target=_rule_target(root, proposal)
+            except ValueError:
                 return {"ok":False,"error":"invalid_rule_pack"}
-            target=Path(proposal.get("rules_dir") or (root/"rules"))/pack/"rule.json"
+            except OSError as exc:
+                return {"ok":False,"error":"unsafe_rule_path","detail":str(exc)}
             payload=proposal.get("rule") or proposal.get("data")
             if not isinstance(payload,dict): return {"ok":False,"error":"invalid_rule_payload"}
             _make_backup(root,op_id,[target])
             target.parent.mkdir(parents=True,exist_ok=True)
+            _assert_safe_under(target, root)
             temp=target.with_name(f".{target.name}.{time.time_ns()}.tmp")
             temp.write_text(json.dumps(payload,ensure_ascii=False,sort_keys=True,indent=2)+"\n",encoding="utf-8")
             os.replace(temp,target); result["path"]=str(target)
-        elif kind in {"config_fix","code_fix"}: result["command"]=str(proposal.get("command") or "")
+        elif kind in {"config_fix","code_fix"}:
+            ran=_run_fix_command(proposal.get("command"), run_cmd=run_cmd)
+            result["command"]=ran.get("command"); result["fix"]=ran
+            if not ran.get("ok"):
+                return {"ok":False,"error":"fix_command_failed","proposal_id":proposal_id,"fix":ran}
+            _make_backup(root,op_id,[])
         else:return {"ok":False,"error":"unsupported_proposal_kind","kind":kind}
     except Exception as exc:return {"ok":False,"error":str(exc),"proposal_id":proposal_id}
     with _queue_locked(root,write=True,create=True) as queue:
-        queue["proposals"][proposal_id].update({"status":"applied","backup_op_id":op_id,"applied_at":_now()}); queue.setdefault("backups",{})[op_id]={"op_id":op_id,"created_at":_now()}
+        current=queue["proposals"].get(proposal_id) or {}
+        if str(current.get("status") or "pending") not in _APPROVABLE_STATUSES:
+            return {"ok":False,"error":"proposal_not_pending","proposal_id":proposal_id,"status":current.get("status")}
+        queue["proposals"][proposal_id].update({"status":"applied","backup_op_id":op_id,"applied_at":_now(),"kind":kind}); queue.setdefault("backups",{})[op_id]={"op_id":op_id,"created_at":_now()}
     return result
 def snooze_proposal(ledger: Any, proposal_id: str, *, days: int=DEFAULT_SNOOZE_DAYS, reason: str="", plan: bool=False, actor: str="user", home: Path|None=None)->dict[str,Any]:
     if plan:return {"ok":True,"plan":True,"proposal_id":proposal_id,"days":days}
@@ -423,8 +642,23 @@ def undo_proposal(ledger: Any, proposal_id: str, *, plan: bool=False, actor: str
     restored=[]
     for item in meta.get("files",[]):
         src,backup=Path(item.get("source","")),Path(item.get("backup",""))
+        try:
+            _assert_safe_under(src, root)
+        except OSError:
+            return {"ok":False,"error":"unsafe_restore_path","path":str(src)}
+        if src.is_symlink() or (backup and backup.exists() and backup.is_symlink()):
+            return {"ok":False,"error":"unsafe_restore_path","path":str(src)}
+        existed=item.get("existed", True if item.get("backup") else False)
+        if not existed:
+            if src.exists() or src.is_symlink():
+                if src.is_symlink() or not src.is_file():
+                    return {"ok":False,"error":"unsafe_restore_path","path":str(src)}
+                src.unlink(); restored.append(str(src))
+            continue
         if src.exists() and hashlib.sha256(src.read_bytes()).hexdigest()!=item.get("sha256"):return {"ok":False,"error":"modified_externally","path":str(src)}
-        if backup.exists():src.parent.mkdir(parents=True,exist_ok=True);shutil.copy2(backup,src);restored.append(str(src))
+        if backup.exists():
+            _assert_safe_under(backup, evolve_dir(root))
+            src.parent.mkdir(parents=True,exist_ok=True);shutil.copy2(backup,src, follow_symlinks=False);restored.append(str(src))
     with _queue_locked(root,write=True,create=True) as queue:queue["proposals"][proposal_id]["status"]="reverted"
     return {"ok":True,"proposal_id":proposal_id,"restored":restored}
 def _beta_pdf(x: float,a: float,b: float)->float:
@@ -454,7 +688,11 @@ def evaluate_applied_outcomes(ledger: Any, *, home: Path|None=None)->list[dict[s
 def format_briefing_lessons(*, repo_path: str, role: str="", formation: str="", paths: Sequence[str]=(), readonly: bool=False, home: Path|None=None, env: Mapping[str,str]|None=None)->list[str]:
     source=os.environ if env is None else env
     if readonly or is_evolve_disabled(source) or str(source.get(ENV_HFLOW_REVIEW_WORKER) or "")=="1":return []
-    try:queue=_merge_queue(json.loads(_queue_path(home).read_text(encoding="utf-8")))
+    try:
+        path=_queue_path(home)
+        if path.is_symlink() or path.parent.is_symlink():
+            return []
+        queue=_merge_queue(json.loads(path.read_text(encoding="utf-8")))
     except (OSError,ValueError,TypeError):return []
     requested={str(p).replace("\\\\","/") for p in paths}; out=[]
     for lesson in queue["lessons"].values():

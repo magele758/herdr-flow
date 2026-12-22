@@ -2590,14 +2590,6 @@ def cmd_closeout(args: argparse.Namespace) -> int:
         spec, repo_path=args.repo or spec.repo_path, work_dir=work_dir, work_branch=branch,
         target_branch=target, emitter=emitter, ui_gate=ui_gate, **options,
     )
-    if args.apply:
-        _maybe_post_run_review(
-            ledger,
-            run_id=str(args.run or ""),
-            repo_path=str(args.repo or spec.repo_path or ""),
-            closeout_status=str(getattr(result, "status", "") or ""),
-            origin="closeout",
-        )
     if (
         args.apply
         and result.ok
@@ -2606,6 +2598,16 @@ def cmd_closeout(args: argparse.Namespace) -> int:
         and str(run.get("status") or "") == "awaiting_closeout"
     ):
         ledger.update_run_status(str(args.run), "completed")
+    if args.apply:
+        closeout_status = str(getattr(result, "status", "") or "")
+        _maybe_post_run_review(
+            ledger,
+            run_id=str(args.run or ""),
+            repo_path=str(args.repo or spec.repo_path or ""),
+            closeout_status=closeout_status,
+            terminal_status="completed" if result.ok else closeout_status,
+            origin="closeout",
+        )
     if not args.json_events:
         if not args.json and ui_gate.state != "off":
             block = ui_verify.format_ui_verify_block(ui_gate, run_id=args.run or "", color=_stdout_color())
@@ -2806,6 +2808,7 @@ def cmd_deliver(args: argparse.Namespace) -> int:
             delivery_id=str(getattr(result, "delivery_id", "") or ""),
             repo_path=str(args.repo or spec.repo_path or getattr(result, "repo_path", "") or ""),
             delivery_status=str(getattr(result, "status", "") or ""),
+            terminal_status=str(getattr(result, "status", "") or ""),
             delivery_inbox_sent=bool(getattr(result, "inbox_notified", False)),
             origin="deliver",
         )

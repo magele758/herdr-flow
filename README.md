@@ -479,8 +479,8 @@ hflow ui-verify --repo . --driver skydive --skydive-prompt "Open the app and ver
 
 ### Automatic post-run review & human-gated evolution (`hflow evolve`)
 
-- After a terminal `hflow run`, `hflow closeout --apply`, non-plan `hflow deliver` with a terminal delivery status, or a completed v1 batch wait, hflow runs deterministic post-run review (no LLM). It creates pending `prp-*` proposals and never auto-applies them. Failures are swallowed; stderr may print `evolve review: N pending proposal(s)`.
-- Default notify is inbox via `HFLOW_EVOLVE_NOTIFY=inbox|terminal|off` (invalid or unset → `inbox`). Only inbox mode sends Plannotator inbox.
+- After a terminal `hflow run`, successful `hflow closeout --apply` (`committed` / `merged` / `pr_open` / `cleaned`), non-plan `hflow deliver` with a terminal delivery status (`delivered` / `failed` / `needs_human` / `aborted`), or a completed v1 batch wait, hflow runs deterministic post-run review (no LLM). Successful closeout marks the run `completed` before review. It creates pending `prp-*` proposals and never auto-applies them. Failures are swallowed; stderr may print `evolve review: N pending proposal(s)` unless `HFLOW_EVOLVE_NOTIFY=off`.
+- Default notify is inbox via `HFLOW_EVOLVE_NOTIFY=inbox|terminal|off` (invalid or unset → `inbox`). Only inbox mode sends Plannotator inbox. `terminal` prints the pending count on stderr; `off` suppresses both inbox and the stderr pending message.
 - Skip post-run review when `HFLOW_DISABLE_EVOLVE` is in `{1,true,yes,on}`, `HFLOW_WORKER=1`, `HFLOW_REVIEW_WORKER=1`, `HFLOW_SELFTEST=1`, dry-run, or `origin=evolution`.
 - Approved lesson proposals inject up to 3 scoped constraints into later non-readonly worker briefings (max 600 chars). `HFLOW_DISABLE_EVOLVE` or `HFLOW_REVIEW_WORKER=1` skips injection. Auditors (readonly) skip.
 - `hflow evolve status [--all]` — inspect the local incident ledger and pending proposals.
@@ -490,7 +490,7 @@ hflow ui-verify --repo . --driver skydive --skydive-prompt "Open the app and ver
 - `hflow evolve dismiss --id` — a `prp-*` id dismisses a proposal; otherwise the id is treated as an incident (`inc-*`) and marked ignored.
 - `hflow evolve snooze --id [--days]` — snooze a proposal (default `7` days).
 - `hflow evolve undo --id` — undo an applied proposal.
-- `hflow evolve review [--run] [--repo] [--llm] [--runner]` (default `auto`) `[--plan]` — Layer A analysis by default; `--llm` adds a read-only LLM review; `--plan` skips LLM and only previews.
+- `hflow evolve review [--run] [--repo] [--llm] [--runner]` (default `auto`) `[--plan]` — Layer A analysis by default; `--llm` adds a read-only LLM review that must return `evo.review/1` JSON findings validated against the evidence packet; `--plan` skips LLM and only previews.
 
 ### L0–L3 testing staircase & self-evolution
 
@@ -709,7 +709,7 @@ The global flag `-C <repo>` switches working directory before execution. Shared 
 | `HFLOW_DISABLE_ADAPT_HOOKS` | Set to `1` to disable post-task and post-run executor adaptation hooks |
 | `HFLOW_DISABLE_WATCHDOG` | Set to `1` to disable the background coordinator watchdog that reaps run terminals and cancels the run if the coordinator is SIGKILLed |
 | `HFLOW_DISABLE_EVOLVE` | Set to `1` / `true` / `yes` / `on` to disable post-run review and briefing lesson injection |
-| `HFLOW_EVOLVE_NOTIFY` | Post-run notify mode: `inbox` (default), `terminal`, or `off`. Invalid or unset values use `inbox`. Only `inbox` sends Plannotator inbox |
+| `HFLOW_EVOLVE_NOTIFY` | Post-run notify mode: `inbox` (default), `terminal`, or `off`. Invalid or unset values use `inbox`. Only `inbox` sends Plannotator inbox. `off` also suppresses the stderr pending-proposal message |
 | `HFLOW_SELFTEST` | Set to `1` to suppress post-run review |
 | `HFLOW_GIT_HUB_HOST` / `HFLOW_GIT_HUB_BASE` | Optional SSH bare-repo Git hub for multi-machine fleets (falls back to `origin` when unset) |
 | `HFLOW_COMPUTE_POOL` | `off` / `auto` / `remote` (or `0`/`1`/`true`/`false`/`yes`/`no`); overrides `compute_pool.enabled` and `compute_pool.mode` (default: off) |

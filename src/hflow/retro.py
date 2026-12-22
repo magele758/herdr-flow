@@ -2297,6 +2297,7 @@ def _build_retro_prompt(
     *,
     mode: str,
     source_repo: Path | None,
+    review_json: bool = False,
 ) -> str:
     retro_id = str(report.get("retro_id") or "retro")
     ov = report.get("overview") or {}
@@ -2375,15 +2376,30 @@ def _build_retro_prompt(
 
     lines.append("")
     if mode == "review":
-        lines.extend([
-            "## Task Instructions (READ-ONLY REVIEW)",
-            "1. Read the retro report files and any archived worker logs listed above.",
-            "2. DO NOT modify, create, or delete any files in the repository.",
-            "3. Produce a concise Markdown root-cause review with:",
-            "   - Root cause for each high-frequency failure cluster",
-            "   - Exact source files/functions in `herdr-flow` to fix",
-            "   - Minimal, generalized fix plan and recommended regression tests",
-        ])
+        if review_json:
+            packet = report.get("evidence_packet") if isinstance(report.get("evidence_packet"), dict) else {}
+            evidence = packet.get("evidence") if isinstance(packet.get("evidence"), list) else []
+            lines.extend([
+                "## Evidence Packet",
+                json.dumps({"schema": "evo.review/1", "evidence": evidence[:40]}, ensure_ascii=False, indent=2),
+                "",
+                "## Task Instructions (READ-ONLY EVOLUTION REVIEW)",
+                "1. Read the evidence packet and any listed retro artifacts.",
+                "2. DO NOT modify, create, or delete any files in the repository.",
+                "3. Reply with a single JSON object using schema `evo.review/1`.",
+                "4. Each finding must include non-empty `evidence` (`id` + `quote` copied from the packet) and non-empty `counter_evidence`.",
+                "5. Do not wrap the JSON in commentary; a fenced ```json block is acceptable.",
+            ])
+        else:
+            lines.extend([
+                "## Task Instructions (READ-ONLY REVIEW)",
+                "1. Read the retro report files and any archived worker logs listed above.",
+                "2. DO NOT modify, create, or delete any files in the repository.",
+                "3. Produce a concise Markdown root-cause review with:",
+                "   - Root cause for each high-frequency failure cluster",
+                "   - Exact source files/functions in `herdr-flow` to fix",
+                "   - Minimal, generalized fix plan and recommended regression tests",
+            ])
     else:
         lines.extend([
             "## Task Instructions (ISOLATED SELF-REPAIR)",
@@ -2414,6 +2430,7 @@ def run_retro_agent(
     apply_fix: bool = False,
     dry_run: bool = False,
     timeout_secs: int = 900,
+    review_json: bool = False,
 ) -> dict[str, Any]:
     """Invoke `agy` (or specified runner) to review or self-repair herdr-flow in an isolated worktree."""
     if mode not in ("review", "fix"):
@@ -2435,7 +2452,7 @@ def run_retro_agent(
         retro_dir = Path(ledger.db_path).expanduser().resolve().parent / "retros" / retro_id_fallback
     retro_dir.mkdir(parents=True, exist_ok=True)
 
-    prompt = _build_retro_prompt(report, bundle_paths, mode=mode, source_repo=resolved_repo)
+    prompt = _build_retro_prompt(report, bundle_paths, mode=mode, source_repo=resolved_repo, review_json=review_json)
     prompt_file = retro_dir / "prompt.md"
     _atomic_write_text(prompt_file, prompt)
 
@@ -2578,6 +2595,8 @@ def run_retro_agent(
             "review_path": str(review_path),
             "prompt_file": str(prompt_file),
             "output_tail": combined_out[-4000:],
+            "review": review_content,
+            "content": review_content,
             "returncode": returncode,
             "repo_untouched": repo_untouched,
             "bundle": dict(bundle_paths),

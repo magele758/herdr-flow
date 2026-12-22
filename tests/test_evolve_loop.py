@@ -5,10 +5,14 @@ import json
 import os
 from pathlib import Path
 import tempfile
+import time
 import unittest
-from unittest.mock import patch
+from unittest.mock import MagicMock, patch
 
 from hflow import evolve_loop as ev
+from hflow.contracts import ExecutionSpec
+from hflow.ledger import Ledger
+from hflow import selftest
 
 
 class FakeLedger:
@@ -128,6 +132,262 @@ class EvolutionStoreTests(unittest.TestCase):
         self.assertTrue(result.get("ok", result.get("sent", False)))
         self.assertIn("g1", json.dumps(sent))
         self.assertNotIn("impact_score", json.dumps(sent))
+
+
+class EvolutionLoopFixesTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.home = Path(self.tmp.name)
+        self.addCleanup(self.tmp.cleanup)
+        env = patch.dict(os.environ, {
+            "HFLOW_HOME": str(self.home),
+            "HFLOW_LEDGER_DB": str(self.home / "ledger.db"),
+        })
+        env.start()
+        self.addCleanup(env.stop)
+
+    def _ledger(self):
+        return Ledger(db_path=self.home / "ledger.db")
+
+    def _seed_run(self, ledger, run_id, *, status="completed", formation="solo", repo=None):
+        repo = repo or str(self.home / "repo")
+        Path(repo).mkdir(parents=True, exist_ok=True)
+        ledger.create_run(
+            ExecutionSpec("task", "project", repo, "title", "desc"),
+            run_id=run_id,
+            resolved_mode=formation,
+        )
+        ledger.update_run_status(run_id, status)
+        ledger.append_event(run_id, "retry", "test", payload={"duration_secs": 1.5})
+        return run_id
+
+    def test_closeout_and_delivery_terminal_statuses_are_reviewed(self):
+        ledger = FakeLedger(home=self.home)
+        for status in ("merged", "committed", "pr_open", "cleaned"):
+            result = ev.maybe_run_post_run_review(
+                ledger, run_id="r-"+status, closeout_status=status, env={},
+            )
+            self.assertTrue(result.get("reviewed"), status)
+        for status in ("needs_human", "delivered"):
+            result = ev.maybe_run_post_run_review(
+                FakeLedger(home=self.home / status), run_id="r-"+status,
+                delivery_status=status, env={},
+            )
+            self.assertTrue(result.get("reviewed"), status)
+        skipped = ev.maybe_run_post_run_review(
+            FakeLedger(home=self.home / "plan"), run_id="r-plan",
+            closeout_status="plan_ready", env={},
+        )
+        self.assertEqual(skipped.get("reason"), "non_terminal")
+
+    def test_notify_off_suppresses_stderr(self):
+        ledger = self._ledger()
+        for idx in range(3):
+            self._seed_run(ledger, f"run-{idx}")
+        out = []
+        result = ev.maybe_run_post_run_review(
+            ledger, run_id="run-0", terminal_status="completed",
+            env={"HFLOW_EVOLVE_NOTIFY": "off"}, stderr_fn=out.append,
+        )
+        self.assertTrue(result.get("reviewed"))
+        self.assertEqual(out, [])
+        listed = ev.list_proposals(ledger, home=self.home)
+        self.assertGreaterEqual(listed["pending_count"], 1)
+        self.assertIn("lessons", listed)
+        self.assertIn("reviews_summary", listed)
+        self.assertGreaterEqual(listed["reviews_summary"]["count"], 1)
+
+    def test_automatic_proposal_can_be_approved_and_reapply_is_rejected(self):
+        ledger = self._ledger()
+        for idx in range(3):
+            self._seed_run(ledger, f"run-{idx}")
+        ev.maybe_run_post_run_review(
+            ledger, run_id="run-0", terminal_status="completed", env={"HFLOW_EVOLVE_NOTIFY": "off"},
+        )
+        pending = ev.list_proposals(ledger, home=self.home)["proposals"]
+        self.assertTrue(pending)
+        proposal = pending[0]
+        self.assertIn(proposal["kind"], {"lesson", "fixture", "evolve_apply", "rule", "config_fix", "code_fix"})
+        approved = ev.approve_proposal(ledger, proposal["id"], home=self.home)
+        self.assertTrue(approved.get("ok"), approved)
+        again = ev.approve_proposal(ledger, proposal["id"], home=self.home)
+        self.assertFalse(again.get("ok"))
+        self.assertEqual(again.get("error"), "proposal_not_pending")
+
+    def test_legacy_signal_kind_proposal_is_approvable(self):
+        ledger = FakeLedger(home=self.home)
+        queue = self.home / "evolve" / "queue.json"
+        queue.parent.mkdir(parents=True)
+        queue.write_text(json.dumps({
+            "schema_version": 1,
+            "proposals": {
+                "prp-legacy": {
+                    "id": "prp-legacy", "kind": "wasted_retry", "summary": "cut wasted retries",
+                    "status": "pending", "scope": "/repo",
+                }
+            },
+        }), encoding="utf-8")
+        result = ev.approve_proposal(ledger, "prp-legacy", home=self.home)
+        self.assertTrue(result.get("ok"), result)
+        stored = json.loads(queue.read_text(encoding="utf-8"))
+        self.assertEqual(stored["proposals"]["prp-legacy"]["status"], "applied")
+        self.assertTrue(stored["lessons"])
+
+    def test_incident_proposal_dismiss_marks_incident_ignored(self):
+        ledger = self._ledger()
+        self._seed_run(ledger, "run-inc", status="failed")
+        incident = selftest.record_incident(
+            ledger, text="Error: unknown option '--add-dir'", runner_id="grok",
+            binary="grok", run_id="run-inc",
+        )
+        self.assertIsNotNone(incident)
+        ev.maybe_run_post_run_review(
+            ledger, run_id="run-inc", terminal_status="failed", env={"HFLOW_EVOLVE_NOTIFY": "off"},
+        )
+        proposals = ev.list_proposals(ledger, include_all=True, home=self.home)["proposals"]
+        incident_props = [p for p in proposals if p.get("incident_id") or p.get("signal_kind") == "incident"]
+        self.assertTrue(incident_props, proposals)
+        target = incident_props[0]
+        self.assertTrue(target.get("incident_id"))
+        self.assertTrue(target.get("fingerprint"))
+        dismissed = ev.dismiss_proposal(ledger, target["id"], home=self.home)
+        self.assertTrue(dismissed.get("ok"))
+        updated = ledger.get_incident(target["incident_id"])
+        self.assertEqual(updated["status"], "ignored")
+
+    def test_rule_undo_removes_newly_created_rule(self):
+        ledger = FakeLedger(home=self.home)
+        queue = self.home / "evolve" / "queue.json"
+        queue.parent.mkdir(parents=True)
+        queue.write_text(json.dumps({
+            "schema_version": 1,
+            "proposals": {
+                "prp-rule": {
+                    "id": "prp-rule", "kind": "rule", "pack": "demo",
+                    "rule": {"id": "demo", "enabled": True}, "status": "pending",
+                }
+            },
+        }), encoding="utf-8")
+        approved = ev.approve_proposal(ledger, "prp-rule", home=self.home)
+        self.assertTrue(approved.get("ok"), approved)
+        target = self.home / "rules" / "demo" / "rule.json"
+        self.assertTrue(target.exists())
+        undone = ev.undo_proposal(ledger, "prp-rule", home=self.home)
+        self.assertTrue(undone.get("ok"), undone)
+        self.assertFalse(target.exists())
+
+    def test_rule_rejects_symlink_and_escaped_rules_dir(self):
+        ledger = FakeLedger(home=self.home)
+        outside = Path(self.tmp.name).parent / f"evolve-escape-{os.getpid()}"
+        outside.mkdir(exist_ok=True)
+        self.addCleanup(lambda: outside.exists() and outside.rmdir())
+        queue = self.home / "evolve" / "queue.json"
+        queue.parent.mkdir(parents=True)
+        queue.write_text(json.dumps({
+            "schema_version": 1,
+            "proposals": {
+                "prp-escape": {
+                    "id": "prp-escape", "kind": "rule", "pack": "demo",
+                    "rules_dir": str(outside),
+                    "rule": {"id": "demo"}, "status": "pending",
+                }
+            },
+        }), encoding="utf-8")
+        escaped = ev.approve_proposal(ledger, "prp-escape", home=self.home)
+        self.assertFalse(escaped.get("ok"))
+        self.assertFalse((outside / "demo" / "rule.json").exists())
+
+        link_home = self.home / "linked"
+        link_home.mkdir()
+        real = self.home / "real-evolve"
+        real.mkdir()
+        (link_home / "evolve").symlink_to(real)
+        with self.assertRaises(OSError):
+            ev.list_proposals(FakeLedger(home=link_home), home=link_home)
+
+    def test_analyze_filters_formation_and_status(self):
+        now = time.time()
+        rows = {
+            "runs": [
+                {"run_id": "s1", "status": "completed", "formation": "solo", "repo_path": "/repo", "updated_at": now},
+                {"run_id": "s2", "status": "completed", "formation": "solo", "repo_path": "/repo", "updated_at": now},
+                {"run_id": "s3", "status": "completed", "formation": "solo", "repo_path": "/repo", "updated_at": now},
+                {"run_id": "p1", "status": "failed", "formation": "pair", "repo_path": "/repo", "updated_at": now},
+            ],
+            "events": [{"type": "retry", "run_id": "s1"}],
+        }
+        report = ev.analyze_run_evolution(
+            FakeLedger(rows=rows, home=self.home),
+            run_id="s1", repo_path="/repo", formation="solo", terminal_status="completed",
+        )
+        run_ids = {item["run_id"] for item in report["runs"]}
+        self.assertEqual(run_ids, {"s1", "s2", "s3"})
+        self.assertTrue(report["evidence_packet"]["evidence"])
+        self.assertTrue(any(sig["kind"] == "wasted_retry" for sig in report["signals"]))
+
+    def test_llm_review_reads_agent_file_and_validates_findings(self):
+        ledger = FakeLedger(home=self.home)
+        report = ev.analyze_run_evolution(ledger, run_id="r1", repo_path="/repo")
+        evidence = report["evidence_packet"]["evidence"][0]
+        quote = evidence["excerpt"][:24] or evidence["excerpt"]
+        payload = {
+            "schema": "evo.review/1",
+            "findings": [{
+                "id": "f1", "kind": "wasted_retry",
+                "evidence": [{"id": evidence["id"], "quote": quote}],
+                "counter_evidence": ["none"],
+            }],
+        }
+
+        def fake_agent(_ledger, _report, bundle, **kwargs):
+            path = Path(bundle["retro_dir"]) / "agy-review.md"
+            path.parent.mkdir(parents=True, exist_ok=True)
+            text = "Review follows\n```json\n" + json.dumps(payload) + "\n```\n"
+            path.write_text(text, encoding="utf-8")
+            return {"ok": True, "review_path": str(path), "output_tail": text}
+
+        with patch("hflow.retro.run_retro_agent", side_effect=fake_agent):
+            result = ev.run_explicit_review(ledger, run_id="r1", repo_path="/repo", use_llm=True)
+        self.assertTrue(result.get("ok"), result)
+        self.assertEqual(result["findings"][0]["id"], "f1")
+
+    def test_magicmock_db_path_does_not_write_cwd_artifacts(self):
+        ledger = MagicMock()
+        home = ev.evolve_home_for_ledger(ledger)
+        self.assertEqual(home, Path(os.environ["HFLOW_HOME"]).resolve())
+        self.assertFalse((Path.cwd() / "MagicMock").exists())
+
+    def test_evolve_apply_failure_is_not_marked_applied(self):
+        ledger = FakeLedger(home=self.home)
+        queue = self.home / "evolve" / "queue.json"
+        queue.parent.mkdir(parents=True)
+        queue.write_text(json.dumps({
+            "schema_version": 1,
+            "proposals": {"prp-apply": {"id": "prp-apply", "kind": "evolve_apply", "status": "pending"}},
+        }), encoding="utf-8")
+        with patch("hflow.selftest.apply_local_evolution", return_value={"ok": False, "error": "blocked"}):
+            result = ev.approve_proposal(ledger, "prp-apply", home=self.home)
+        self.assertFalse(result.get("ok"))
+        stored = json.loads(queue.read_text(encoding="utf-8"))
+        self.assertEqual(stored["proposals"]["prp-apply"]["status"], "pending")
+
+    def test_code_fix_executes_command_before_applied(self):
+        ledger = FakeLedger(home=self.home)
+        queue = self.home / "evolve" / "queue.json"
+        queue.parent.mkdir(parents=True)
+        queue.write_text(json.dumps({
+            "schema_version": 1,
+            "proposals": {
+                "prp-fix": {"id": "prp-fix", "kind": "code_fix", "command": "true", "status": "pending"}
+            },
+        }), encoding="utf-8")
+        ran = {}
+        def fake_cmd(argv, **kwargs):
+            ran["argv"] = argv
+            return type("R", (), {"returncode": 0, "stdout": "ok", "stderr": ""})()
+        result = ev.approve_proposal(ledger, "prp-fix", home=self.home, run_cmd=fake_cmd)
+        self.assertTrue(result.get("ok"), result)
+        self.assertEqual(ran["argv"], ["true"])
 
 
 if __name__ == "__main__":
