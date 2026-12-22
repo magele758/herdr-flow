@@ -54,6 +54,7 @@ MODULES = (
     "executor",
     "selftest",
     "retro",
+    "evolve_loop",
     "cli",
 )
 SHEBANG = "#!/usr/bin/env python3\n"
