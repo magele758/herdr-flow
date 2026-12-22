@@ -274,6 +274,18 @@ class CliRegisterTests(RegisterTestCase):
                 self.assertEqual(self.register("--force")["slot"], "agy-helium")
                 self.assertEqual(self.saved_stack()["pins"], {"agy-helium": HELIUM})
 
+    def test_missing_catalog_requires_force(self) -> None:
+        ms.catalog_path().unlink()
+        for args in (("agy", HELIUM), ("agy", HELIUM, "--dry-run")):
+            with self.subTest(args=args):
+                code, out, err = self.call("register", *args)
+                self.assertEqual((code, out), (EXIT_INVALID_INPUT, ""))
+                self.assertRegex(err, r"(?i)catalog")
+                self.assertFalse(self.config_path.exists())
+        result = self.register("--force")
+        self.assertEqual((result["slot"], result["model_id"]), ("agy-helium", HELIUM))
+        self.assertEqual(self.saved_stack()["pins"], {"agy-helium": HELIUM})
+
 
 class CliDiffAndWorkerTests(RegisterTestCase):
     def test_diff_adds_unregistered_count_and_keeps_existing_fields(self) -> None:
@@ -384,6 +396,56 @@ class ConfigUiRegisterTests(RegisterTestCase):
         self.write_config({"executors": {"agy": {"disabled_models": [HELIUM]}}})
         self.assertEqual(self.slot(self.mutate(force=True), "agy-helium")["model_id"], HELIUM)
 
+    def _save_policy_catalog(self) -> None:
+        catalog = _catalog(agy=(NEON, HELIUM), omp=("xai/grok-4.8", ASTRA, MINI_FAST))
+        catalog.clis["cursor-agent"] = ms.CliCatalogEntry(
+            binary="cursor-agent", ok=True, default_model="claude-opus-5",
+            models=[ms.parse_model_attributes("cursor-agent", mid)
+                    for mid in ("claude-opus-5", "auto", "composer-2")],
+        )
+        catalog.clis["grok"] = ms.CliCatalogEntry(
+            binary="grok", ok=True, default_model="grok-4.8@500k",
+            models=[ms.parse_model_attributes("grok", mid)
+                    for mid in ("grok-4.8@500k", "grok-4.7@256k", "gpt-6@500k")],
+        )
+        ms.save_catalog(catalog)
+
+    def test_missing_catalog_requires_force(self) -> None:
+        ms.catalog_path().unlink()
+        with self.assertRaisesRegex(ValueError, r"(?i)catalog"):
+            config_ui.apply_config_mutation("register_model_slot", {"cli": "agy", "model_id": HELIUM})
+        self.assertFalse(self.config_path.exists())
+        before = self.write_config({"default_view": "split"})
+        with self.assertRaisesRegex(ValueError, r"(?i)catalog"):
+            config_ui.apply_config_mutation("register_model_slot", {"cli": "agy", "model_id": HELIUM})
+        self.assertEqual(self.config_path.read_bytes(), before)
+        self.assertEqual(self.slot(self.mutate(force=True), "agy-helium")["model_id"], HELIUM)
+
+    def test_state_marks_policy_banned_models_not_registrable(self) -> None:
+        self._save_policy_catalog()
+        executors = {row["id"]: row for row in config_ui.get_config_state()["executors"]}
+        cursor_models = {row["model_id"]: row for row in executors["cursor-agent"]["models"]}
+        for mid in ("claude-opus-5", "auto", "composer-2"):
+            self.assertIn(mid, cursor_models)
+            self.assertIn("registrable", cursor_models[mid])
+        self.assertIs(cursor_models["auto"]["registrable"], False)
+        self.assertIs(cursor_models["composer-2"]["registrable"], False)
+        self.assertIs(cursor_models["claude-opus-5"]["registrable"], True)
+        grok_models = {row["model_id"]: row for row in executors["grok"]["models"]}
+        self.assertIn("grok-4.8@500k", grok_models)
+        self.assertIs(grok_models["grok-4.8@500k"]["registrable"], True)
+        for mid in ("grok-4.7@256k", "gpt-6@500k"):
+            if mid in grok_models:
+                self.assertIs(grok_models[mid]["registrable"], False)
+
+    def test_banned_cursor_model_requires_force(self) -> None:
+        self._save_policy_catalog()
+        with self.assertRaisesRegex(ValueError, r"(?i)blocked by policy|auto/composer"):
+            config_ui.apply_config_mutation(
+                "register_model_slot", {"cli": "cursor-agent", "model_id": "auto"},
+            )
+        self.assertFalse(self.config_path.exists())
+
     def test_explicit_config_path_uses_the_catalog_beside_it(self) -> None:
         argon, other = "gemini-5-argon-high", self.home / "other" / "config.json"
         ms.save_catalog(_catalog(agy=(NEON, argon)), path=other.with_name("model-catalog.json"))
@@ -427,9 +489,13 @@ class ConfigUiRegisterTests(RegisterTestCase):
             "slot:slot.value.trim(),tier:tier.value,policy:policy.value,",
             "button('+ 注册 Slot',()=>mutate('register_model_slot'",
             "button('注册为新 Slot',()=>mutate('register_model_slot'",
+            "m.registrable",
         ):
             with self.subTest(marker=marker):
                 self.assertIn(marker, page)
+        button_at = page.find("button('+ 注册 Slot'")
+        self.assertGreaterEqual(button_at, 0)
+        self.assertIn("m.registrable", page[max(0, button_at - 160):button_at])
         self.assertEqual(page.count("[banner,unregistered,adapt,"), 2, "both the executor and slot tabs show the banner")
         self.assertNotIn(HELIUM, page)
         self.assertIn(HELIUM, config_ui.render_config_html(initial_state=config_ui.get_config_state()))

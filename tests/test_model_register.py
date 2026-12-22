@@ -136,6 +136,19 @@ class ModelDiscoveryTests(IsolatedModelTests):
                 ])
                 self.assertCountEqual([r["suggested_slot"] for r in rows], ["omp-astra", "omp-astra-2"])
 
+    def test_provider_qualified_active_model_does_not_hide_other_providers_same_slug(self) -> None:
+        active, sibling, other = "a/gpt-6-astra-high", "a/gpt-6-astra-xhigh", "b/gpt-6-astra-high"
+        catalog = _catalog(("omp", active, sibling, other))
+        self.config["model_stack"]["disabled_slots"].remove("omp")
+        self.config["model_stack"]["pins"] = {"omp": active}
+        stack = ms.ModelStack(config=self.config, catalog=catalog)
+        self.assertEqual(stack.resolve_slot("omp").effective_model, active)
+        rows = ms.discover_unregistered_models(stack)
+        model_ids = [r["model_id"] for r in rows]
+        self.assertIn(other, model_ids)
+        self.assertNotIn(active, model_ids)
+        self.assertNotIn(sibling, model_ids)
+
     def test_filters_are_independent_and_never_include_policy_bans(self) -> None:
         fast, disabled = "gpt-6-astra-fast", "gemini-neon-high"
         catalog = _catalog(("cursor-agent", HELIUM, fast, disabled, "auto", "composer-2"),
@@ -175,6 +188,7 @@ class ModelRegistrationTests(IsolatedModelTests):
         result = ms.register_model_slot_into_config(
             cfg, "agy", old, slot="agy-helium", catalog=catalog, policy="track_family", overwrite=True,
         )
+        section = cfg["model_stack"]
         rule = section["slots"]["agy-helium"]
         self.assertEqual(rule["policy"], "track_family")
         self.assertEqual(rule["include_patterns"], ["*helium*"])
@@ -239,6 +253,46 @@ class ModelRegistrationTests(IsolatedModelTests):
         for slot in (*RESERVED, "bad.slot", "x" * 49):
             with self.subTest(slot=slot), self.assertRaisesRegex(ValueError, "Invalid slot name"):
                 ms.register_model_slot_into_config({}, "agy", HELIUM, slot=slot, catalog=catalog, force=True)
+
+    def test_failed_registration_does_not_mutate_empty_or_existing_config(self) -> None:
+        catalog = _catalog(("agy", HELIUM))
+        invalids = (
+            {"policy": "canary"},
+            {"slot": "mid", "force": True},
+            {"slot": "bad.slot", "force": True},
+        )
+        for options in invalids:
+            with self.subTest(options=options, config="empty"):
+                cfg = {}
+                with self.assertRaises(ValueError):
+                    ms.register_model_slot_into_config(cfg, "agy", HELIUM, catalog=catalog, **options)
+                self.assertEqual(cfg, {})
+        cfg = {"executors": {"agy": {"enabled": True}}, "model_stack": {"pins": {"codex": "gpt-6"}}}
+        before = deepcopy(cfg)
+        for options in invalids:
+            with self.subTest(options=options, config="existing"):
+                with self.assertRaises(ValueError):
+                    ms.register_model_slot_into_config(cfg, "agy", HELIUM, catalog=catalog, **options)
+                self.assertEqual(cfg, before)
+
+    def test_missing_catalog_requires_force(self) -> None:
+        missing = r"(?i)catalog.*force|force.*catalog"
+        cfg = {}
+        with self.assertRaisesRegex(ValueError, missing):
+            ms.register_model_slot_into_config(cfg, "agy", HELIUM)
+        self.assertEqual(cfg, {})
+        result = ms.register_model_slot_into_config(cfg, "agy", HELIUM, force=True)
+        self.assertTrue(result["ok"])
+        self.assertEqual(cfg["model_stack"]["slots"][result["slot"]]["fallback_model"], HELIUM)
+        path = self.home / "config.json"
+        with self.assertRaisesRegex(ValueError, missing):
+            ms.register_model_slot("agy", HELIUM)
+        self.assertFalse(path.exists())
+        result = ms.register_model_slot("agy", HELIUM, force=True)
+        self.assertTrue(result["ok"])
+        saved = json.loads(path.read_text(encoding="utf-8"))["model_stack"]
+        self.assertEqual(saved["pins"][result["slot"]], HELIUM)
+        self.assertEqual(saved["slots"][result["slot"]]["fallback_model"], HELIUM)
 
     def test_failed_validation_preserves_deleted_slot_until_successful_registration(self) -> None:
         cfg = {"model_stack": {"disabled_slots": ["trial", "codex"], "tiers": {"mid": ["agy"]}}}

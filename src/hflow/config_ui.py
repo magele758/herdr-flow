@@ -106,6 +106,28 @@ def _model_key(value: Any) -> str:
     return value.strip().lower() if isinstance(value, str) else ""
 
 
+def _model_registrable(cli: str, model: Any, meta: Mapping[str, Any], *, disabled: bool) -> bool:
+    """Return whether register_model_slot would accept this catalog row without force."""
+    if not bool(meta.get("enabled", True)) or disabled:
+        return False
+    model_id = str(getattr(model, "model_id", "") or "")
+    if cli == "cursor-agent" and model_stack.is_banned_cursor_model(model_id):
+        return False
+    if cli == "grok":
+        context_tokens = getattr(model, "context_tokens", None)
+        if model_stack.is_disallowed_grok_model(model_id, context_tokens=context_tokens):
+            return False
+        catalog_check = getattr(model_stack, "_is_disallowed_catalog_grok_model", None)
+        if callable(catalog_check) and catalog_check(model):
+            return False
+        family = str(getattr(model, "family", "") or "").strip().lower()
+        if family and family != "grok":
+            return False
+        if bool(getattr(model, "fast", False)):
+            return False
+    return True
+
+
 def _manifest_fields(cli: str, manifests: Mapping[str, Any]) -> dict[str, Any]:
     manifest = manifests.get(cli)
     if manifest is None:
@@ -301,7 +323,10 @@ def _state(cfg_file: Path, cfg: dict[str, Any], rules_home: Path | None, *, refr
         disabled = {_model_key(x) for x in meta.get("disabled_models", [])}
         custom = {_model_key(x) for x in meta.get("custom_models", [])}
         models = [{**model.to_dict(), "disabled": _model_key(model.model_id) in disabled,
-                   "custom": _model_key(model.model_id) in custom} for model in (entry.models if entry else [])]
+                   "custom": _model_key(model.model_id) in custom,
+                   "registrable": _model_registrable(
+                       cli, model, meta, disabled=_model_key(model.model_id) in disabled)}
+                  for model in (entry.models if entry else [])]
         zombies = _zombie_disabled_models(cli, meta, visible_catalog)
         executors.append({"id": cli, **meta, **_manifest_fields(cli, manifests),
                           "installed": bool(shutil.which(str(meta["bin"]))),
@@ -1603,7 +1628,7 @@ function executor(ex){
     const meta=el('small',`${m.model_id} · ${m.family||'unknown'} · ${m.source==='config'?'自定义':m.source||'发现'}`);
     const bound=(state.slots||[]).some(s=>s.cli===id&&(s.model_id===m.model_id||((s.resolved||{}).model_id===m.model_id)||((s.resolved||{}).effective_model===m.model_id)));
     const actions=append(el('div',null,'bar'),
-      (!m.disabled&&ex.enabled&&!bound)?button('+ 注册 Slot',()=>mutate('register_model_slot',{cli:id,model_id:m.model_id})):null,
+      (!m.disabled&&ex.enabled&&!bound&&m.registrable!==false)?button('+ 注册 Slot',()=>mutate('register_model_slot',{cli:id,model_id:m.model_id})):null,
       m.source==='config'?button('移除',()=>mutate('remove_model',{cli:id,model_id:m.model_id}),'danger'):null);
     rows.append(append(el('div',null,'row'),append(el('div'),control,el('br'),meta),actions.childElementCount?actions:null));
   }
@@ -1898,7 +1923,11 @@ function driftBanner(){
   for(const d of drifts){
     const row=append(el('div',null,'row'),el('div','['+(d.severity||'')+'] '+(d.kind||'')+' '+(d.cli||'')+' '+(d.slot||'')+' '+(d.message||'')));
     if(d.kind==='new_flagship'&&d.cli&&d.target_model){
-      row.append(button('注册为新 Slot',()=>mutate('register_model_slot',{cli:d.cli,model_id:d.target_model})));
+      const ex=(state.executors||[]).find(item=>item.id===d.cli);
+      const model=ex&&(ex.models||[]).find(item=>item.model_id===d.target_model);
+      if(!model||model.registrable!==false){
+        row.append(button('注册为新 Slot',()=>mutate('register_model_slot',{cli:d.cli,model_id:d.target_model})));
+      }
     }
     list.append(row);
   }

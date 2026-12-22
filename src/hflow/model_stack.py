@@ -6,6 +6,7 @@ Uses the Python 3.10+ standard library, executor manifests, and saved capabiliti
 from __future__ import annotations
 
 from concurrent.futures import ThreadPoolExecutor, as_completed
+from copy import deepcopy
 from dataclasses import asdict, dataclass, field, replace
 from datetime import datetime, timezone
 import fnmatch
@@ -6044,8 +6045,6 @@ def discover_unregistered_models(
         prov = _provider_domain(cleaned).strip().lower()
         slug = _registration_base_slug_from_id(cleaned)
         active_slugs_by_cli.setdefault(c, set()).add((prov, slug))
-        if prov:
-            active_slugs_by_cli[c].add(("", slug))
 
     try:
         resolved = target_stack.resolve_all(cli=norm_cli, refresh=False)
@@ -6209,6 +6208,21 @@ def discover_unregistered_models(
     return output
 
 
+def _replace_mapping_in_place(target: dict[str, Any], source: Mapping[str, Any]) -> None:
+    """Copy ``source`` onto ``target`` while keeping existing nested dict/list identities."""
+    for key in tuple(target):
+        if key not in source:
+            del target[key]
+    for key, value in source.items():
+        existing = target.get(key)
+        if isinstance(existing, dict) and isinstance(value, dict):
+            _replace_mapping_in_place(existing, value)
+        elif isinstance(existing, list) and isinstance(value, list):
+            existing[:] = list(value)
+        else:
+            target[key] = value
+
+
 def register_model_slot_into_config(
     cfg: dict[str, Any],
     cli: str,
@@ -6235,15 +6249,16 @@ def register_model_slot_into_config(
     mid = strip_ansi_and_invisibles(str(model_id or "")).strip()
     if not mid:
         raise ValueError("model_id must be non-empty")
-    initial_ms = cfg.get("model_stack")
+    working = deepcopy(cfg)
+    initial_ms = working.get("model_stack")
     if not isinstance(initial_ms, dict):
         initial_ms = {}
-        cfg["model_stack"] = initial_ms
+        working["model_stack"] = initial_ms
     selected_policy = str(policy or "").strip().lower()
     if selected_policy not in {"pin", "track_family"}:
         raise ValueError("policy must be 'pin' or 'track_family'")
 
-    stack = ModelStack(catalog=catalog, config=cfg, catalog_file=catalog_file)
+    stack = ModelStack(catalog=catalog, config=working, catalog_file=catalog_file)
     meta = stack.executors().get(norm_cli)
     if meta is None:
         if not force:
@@ -6262,7 +6277,6 @@ def register_model_slot_into_config(
     raw_catalog = stack._base_catalog()
     raw_entry = raw_catalog.cli_entry(norm_cli) if raw_catalog is not None else None
     filtered_entry = filtered_catalog.cli_entry(norm_cli) if filtered_catalog is not None else None
-    entry = raw_entry or filtered_entry
     matched = _find_catalog_model(raw_entry.models, mid, cli=norm_cli) if raw_entry is not None else None
     if matched is None and filtered_entry is not None:
         matched = _find_catalog_model(filtered_entry.models, mid, cli=norm_cli)
@@ -6273,11 +6287,23 @@ def register_model_slot_into_config(
             grok_disallowed = grok_disallowed or _is_disallowed_catalog_grok_model(matched)
         if grok_disallowed and not force:
             raise ValueError(f"Grok model '{mid}' is disallowed by policy; pass force=True to override")
-    if entry is not None and entry.ok and entry.models and not _catalog_contains_model(entry, mid, cli=norm_cli):
-        message = f"Model '{mid}' not found in {norm_cli} catalog"
+    if raw_catalog is None and filtered_catalog is None:
+        message = "No cached model catalog"
         if not force:
             raise ValueError(f"{message} (pass force=True to register anyway)")
         warning_parts.append(f"{message} (registered due to force=True)")
+    else:
+        entry = raw_entry or filtered_entry
+        if entry is None or not entry.ok or not entry.models:
+            message = f"No cached {norm_cli} catalog"
+            if not force:
+                raise ValueError(f"{message} (pass force=True to register anyway)")
+            warning_parts.append(f"{message} (registered due to force=True)")
+        elif not _catalog_contains_model(entry, mid, cli=norm_cli):
+            message = f"Model '{mid}' not found in {norm_cli} catalog"
+            if not force:
+                raise ValueError(f"{message} (pass force=True to register anyway)")
+            warning_parts.append(f"{message} (registered due to force=True)")
     parsed = _enrich_registration_model(matched) if matched is not None else parse_model_attributes(
         norm_cli,
         mid,
@@ -6394,8 +6420,9 @@ def register_model_slot_into_config(
             tier_map[target] = values
         initial_ms["tiers"] = tier_map
 
-    resolved_stack = ModelStack(catalog=catalog, config=cfg, catalog_file=catalog_file)
+    resolved_stack = ModelStack(catalog=catalog, config=working, catalog_file=catalog_file)
     resolved = resolved_stack.resolve_slot(slot_name)
+    _replace_mapping_in_place(cfg, working)
     return {
         "ok": True,
         "dry_run": False,
