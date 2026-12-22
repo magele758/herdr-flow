@@ -73,6 +73,7 @@ UI_VERIFY_BLOCK_ON: tuple[str, ...] = ("p0", "p1", "never")
 UI_VERIFY_ON_INCONCLUSIVE: tuple[str, ...] = ("warn", "block")
 UI_VERIFY_STATUSES: tuple[str, ...] = ("not_run", "skipped_unavailable", "captured", "capture_error")
 UI_VERIFY_RUNNERS: tuple[str, ...] = ("auto", "node", "python")
+UI_VERIFY_DRIVERS: tuple[str, ...] = ("playwright", "skydive")
 UI_TELEMETRY_SUMMARY_TYPE = "ui_telemetry_summary"
 
 DELIVERY_AUTONOMY_MODES: tuple[str, ...] = ("manual", "judge", "strict")
@@ -681,8 +682,8 @@ def _string_list(value: Any) -> list[str]:
     """Accept one non-empty string or a list of strings; strip and drop empties."""
     if isinstance(value, str):
         items = [value]
-    elif isinstance(value, list):
-        items = value
+    elif isinstance(value, (list, tuple)):
+        items = list(value)
     else:
         return []
     cleaned: list[str] = []
@@ -693,6 +694,40 @@ def _string_list(value: Any) -> list[str]:
         if text:
             cleaned.append(text)
     return cleaned
+
+
+def _coerce_str_path(value: Any) -> str:
+    """Coerce a string or PathLike into a stripped path string; return '' otherwise."""
+    if isinstance(value, os.PathLike):
+        value = os.fspath(value)
+    return value.strip() if isinstance(value, str) else ""
+
+
+def _coerce_path_list(value: Any) -> list[str]:
+    """Accept one path string/PathLike or a sequence of them; strip, drop empties, deduplicate."""
+    if isinstance(value, (str, os.PathLike)):
+        items: Sequence[Any] = (value,)
+    elif isinstance(value, (list, tuple)):
+        items = value
+    else:
+        return []
+    cleaned: list[str] = []
+    seen: set[str] = set()
+    for item in items:
+        text = _coerce_str_path(item)
+        if text and text not in seen:
+            seen.add(text)
+            cleaned.append(text)
+    return cleaned
+
+
+def normalize_ui_verify_driver(value: Any, *, fallback: str = "playwright") -> str:
+    """Validate a UI verification driver against `UI_VERIFY_DRIVERS`, falling back safely."""
+    default = fallback if fallback in UI_VERIFY_DRIVERS else "playwright"
+    if not isinstance(value, str):
+        return default
+    norm = value.strip().lower()
+    return norm if norm in UI_VERIFY_DRIVERS else default
 
 
 def _clamp_float(value: Any, *, low: float, high: float, fallback: float) -> float:
@@ -1642,6 +1677,12 @@ class UiVerifyPolicy:
     cleanup_raw_capture: bool = True
     keep_raw_alt_video: bool = False
     capture_host: str = ""  # "" | local | auto | <ssh_alias>
+    driver: str = "playwright"  # playwright | skydive
+    skydive_prompt: str = ""
+    skydive_prompt_file: str = ""
+    skydive_timeout_secs: int = 360
+    server_log_paths: list[str] = field(default_factory=list)
+    server_log_command: str = ""
 
     @classmethod
     def from_dict(cls, raw: dict[str, Any] | bool | str | None) -> "UiVerifyPolicy":
@@ -1718,6 +1759,50 @@ class UiVerifyPolicy:
         if runner not in UI_VERIFY_RUNNERS:
             runner = "auto"
 
+        raw_driver = next(
+            (data[k] for k in ("driver", "uiDriver", "ui_driver") if k in data and data[k] is not None),
+            "playwright",
+        )
+        driver = normalize_ui_verify_driver(raw_driver)
+
+        raw_skydive_prompt = next(
+            (data[k] for k in ("skydivePrompt", "skydive_prompt") if k in data and data[k] is not None),
+            "",
+        )
+        skydive_prompt = raw_skydive_prompt.strip() if isinstance(raw_skydive_prompt, str) else ""
+
+        raw_skydive_prompt_file = next(
+            (data[k] for k in ("skydivePromptFile", "skydive_prompt_file") if k in data and data[k] is not None),
+            "",
+        )
+        skydive_prompt_file = _coerce_str_path(raw_skydive_prompt_file)
+
+        raw_skydive_timeout = next(
+            (data[k] for k in ("skydiveTimeoutSecs", "skydive_timeout_secs") if k in data and data[k] is not None),
+            360,
+        )
+        skydive_timeout_secs = _clamp_int(raw_skydive_timeout, low=30, high=1800, fallback=360)
+
+        raw_server_log_paths = next(
+            (
+                data[k]
+                for k in ("serverLogPaths", "server_log_paths", "serverLogPath", "server_log_path")
+                if k in data and data[k] is not None
+            ),
+            None,
+        )
+        server_log_paths = _coerce_path_list(raw_server_log_paths)
+
+        raw_server_log_command = next(
+            (
+                data[k]
+                for k in ("serverLogCommand", "server_log_command", "serverLogCmd", "server_log_cmd")
+                if k in data and data[k] is not None
+            ),
+            "",
+        )
+        server_log_command = raw_server_log_command.strip() if isinstance(raw_server_log_command, str) else ""
+
         raw_ignore = data.get("ignoreConsolePatterns", data.get("ignore_console_patterns", []))
         ignore_patterns = [str(p) for p in raw_ignore if isinstance(p, str) and p.strip()] if isinstance(raw_ignore, list) else []
 
@@ -1787,6 +1872,12 @@ class UiVerifyPolicy:
             capture_host=str(
                 data.get("captureHost", data.get("capture_host", data.get("uiHost", data.get("ui_host", "")))) or ""
             ).strip(),
+            driver=driver,
+            skydive_prompt=skydive_prompt,
+            skydive_prompt_file=skydive_prompt_file,
+            skydive_timeout_secs=skydive_timeout_secs,
+            server_log_paths=server_log_paths,
+            server_log_command=server_log_command,
         )
         if "_explicit_fields" in data and isinstance(data.get("_explicit_fields"), (list, tuple, set, frozenset)):
             explicit = {str(item) for item in data["_explicit_fields"] if str(item)}
@@ -1828,7 +1919,8 @@ class UiVerifyPolicy:
     def has_capture_target(self) -> bool:
         actions = self.scenario.get("actions") if isinstance(self.scenario, dict) else None
         return bool(
-            self.record_command.strip()
+            self.driver == "skydive"
+            or self.record_command.strip()
             or self.base_url.strip()
             or self.dev_server_command.strip()
             or self.video_path.strip()

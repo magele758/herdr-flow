@@ -1,0 +1,510 @@
+"""Pure-stdlib OpenAI Skydive desktop E2E driver and log correlation."""
+from __future__ import annotations
+
+from contextlib import contextmanager
+import ctypes
+import sys
+import fcntl
+import html
+import json
+import os
+from pathlib import Path
+import plistlib
+import re
+import signal
+import subprocess
+import tempfile
+import threading
+import time
+from http import HTTPStatus
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from typing import Any, Iterator, Mapping
+from urllib.parse import parse_qs
+
+DEFAULT_HOTKEY = (49, 0x80000)
+DEFAULT_LOCK_PATH = Path("/tmp/hflow-skydive-desktop.lock")
+REPORT_FILENAME = "skydive-report.json"
+_BEARER_RE = re.compile(r"Bearer\s+[A-Za-z0-9._+\-/=]+", re.I)
+_SECRET_RE = re.compile(r"(?i)\b(xsec_token|token|password|secret|api[_-]?key)\s*=\s*([^\s&]+)")
+_ERROR_RE = re.compile(r"(?:\bERROR\b|\bFATAL\b|\bException\b|\bTraceback\b|\b5\d\d\b)", re.I)
+
+
+def _redact(text: str) -> str:
+    text = _BEARER_RE.sub("Bearer <REDACTED>", text or "")
+    return _SECRET_RE.sub(lambda m: f"{m.group(1)}=<REDACTED>", text)
+
+
+def _json_value(value: Any) -> Any:
+    if isinstance(value, (bytes, bytearray)):
+        value = bytes(value).decode("utf-8", "replace")
+    if isinstance(value, str):
+        try:
+            return json.loads(value)
+        except (TypeError, ValueError):
+            return value
+    return value
+
+
+def read_skydive_hotkey(plist_path: Path | None = None) -> tuple[int, int]:
+    """Read ``skydive.launcherShortcut`` from Tinysky preferences."""
+    path = Path(plist_path) if plist_path is not None else Path.home() / "Library" / "Preferences" / "com.openai.Tinysky.plist"
+    try:
+        raw = path.read_bytes()
+        try:
+            data: Any = plistlib.loads(raw)
+        except Exception:
+            data = json.loads(raw.decode("utf-8"))
+        if not isinstance(data, Mapping):
+            return DEFAULT_HOTKEY
+        shortcut = _json_value(data.get("skydive.launcherShortcut"))
+        if shortcut is None:
+            shortcut = _json_value(data.get("launcherShortcut"))
+        if shortcut is None and isinstance(data.get("skydive"), Mapping):
+            shortcut = _json_value(data["skydive"].get("launcherShortcut"))
+        if not isinstance(shortcut, Mapping):
+            return DEFAULT_HOTKEY
+        return int(shortcut.get("keyCode", shortcut.get("keycode"))), int(shortcut.get("modifiers", 0))
+    except (OSError, ValueError, TypeError, KeyError):
+        return DEFAULT_HOTKEY
+
+
+def is_skydive_available() -> tuple[bool, str]:
+    """Check macOS, Accessibility trust and a known Skydive application bundle."""
+    if sys.platform != "darwin":
+        return False, "Skydive requires macOS"
+    try:
+        framework = ctypes.CDLL("/System/Library/Frameworks/ApplicationServices.framework/ApplicationServices")
+        trusted = bool(framework.AXIsProcessTrusted())
+    except (OSError, AttributeError):
+        return False, "macOS Accessibility API is unavailable"
+    if not trusted:
+        return False, "macOS Accessibility permission is required"
+    candidates = (
+        Path("/Applications/ChatGPT.app/Contents/Resources/Skydive.app"),
+        Path.home() / ".codex" / "skydive" / "Skydive.app",
+    )
+    for candidate in candidates:
+        try:
+            if candidate.is_dir():
+                return True, str(candidate)
+        except OSError:
+            pass
+    return False, "Skydive.app was not found"
+
+
+def snapshot_log_offsets(paths: list[str]) -> dict[str, int]:
+    result: dict[str, int] = {}
+    for raw in paths or []:
+        name = str(raw)
+        path = Path(name)
+        try:
+            if not path.is_symlink() and path.is_file():
+                result[name] = path.stat().st_size
+        except OSError:
+            pass
+    return result
+
+
+def _error_lines(text: str) -> list[str]:
+    return [_redact(line).strip() for line in text.splitlines() if _ERROR_RE.search(line)]
+
+
+def _bounded_tail(text: str, limit: int) -> str:
+    data = text.encode("utf-8", "replace")
+    if len(data) <= limit:
+        return text
+    return data[-limit:].decode("utf-8", "replace")
+
+
+def _read_log_delta(path: Path, offset: int, limit: int) -> tuple[str, int]:
+    try:
+        if path.is_symlink() or not path.is_file():
+            return "", 0
+        size = path.stat().st_size
+        start = offset if size >= offset else max(0, size - limit)
+        with path.open("rb") as handle:
+            handle.seek(start)
+            data = handle.read(limit)
+        return data.decode("utf-8", "replace"), len(data)
+    except OSError:
+        return "", 0
+
+
+def _terminate_process(proc: subprocess.Popen[Any]) -> None:
+    try:
+        os.killpg(proc.pid, signal.SIGTERM)
+        time.sleep(0.05)
+        if proc.poll() is None:
+            os.killpg(proc.pid, signal.SIGKILL)
+    except (OSError, ProcessLookupError):
+        try:
+            proc.kill()
+        except OSError:
+            pass
+
+
+class ServerLogCollector:
+    snapshot_log_offsets = staticmethod(snapshot_log_offsets)
+
+    @staticmethod
+    def collect_server_logs(paths: list[str], offsets: dict[str, int], *, log_command: str = "", cwd: str = ".", max_bytes_per_source: int = 16384, command_timeout_secs: int = 15) -> list[dict[str, Any]]:
+        limit = max(1, int(max_bytes_per_source))
+        records: list[dict[str, Any]] = []
+        for raw in paths or []:
+            name = str(raw)
+            text, byte_count = _read_log_delta(Path(name), int(offsets.get(name, 0)), limit)
+            if not text and byte_count == 0:
+                continue
+            redacted = _redact(text)
+            errors = _error_lines(redacted)
+            records.append({"source": name, "kind": "file", "bytes_delta": byte_count, "error_count": len(errors), "error_lines": errors, "tail": _bounded_tail(redacted, limit)})
+        if log_command and str(log_command).strip():
+            output = ""
+            timed_out = False
+            proc: subprocess.Popen[Any] | None = None
+            try:
+                proc = subprocess.Popen(
+                    str(log_command),
+                    shell=True,
+                    cwd=cwd,
+                    stdin=subprocess.DEVNULL,
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.STDOUT,
+                    start_new_session=True,
+                )
+                try:
+                    stdout, _ = proc.communicate(timeout=max(0.1, float(command_timeout_secs)))
+                    output = (stdout or b"").decode("utf-8", "replace") if isinstance(stdout, bytes) else str(stdout or "")
+                except subprocess.TimeoutExpired as exc:
+                    timed_out = True
+                    captured = exc.output or b""
+                    _terminate_process(proc)
+                    stdout, _ = proc.communicate()
+                    if stdout:
+                        captured = (captured or b"") + stdout
+                    output = captured.decode("utf-8", "replace") if isinstance(captured, bytes) else str(captured or "")
+            except (OSError, ValueError) as exc:
+                output = f"ERROR log command failed: {exc}"
+            redacted = _redact(output)
+            errors = _error_lines(redacted)
+            if timed_out:
+                errors.append("ERROR log command timed out")
+            records.append({"source": _redact(str(log_command)), "kind": "command", "bytes_delta": len(output.encode("utf-8", "replace")), "error_count": len(errors), "error_lines": errors, "tail": _bounded_tail(redacted, limit)})
+        return records
+
+    def __init__(self, paths: list[str] | None = None, **kwargs: Any) -> None:
+        self.paths = list(paths or [])
+        self.options = kwargs
+        self.offsets: dict[str, int] = {}
+
+    def snapshot(self) -> dict[str, int]:
+        self.offsets = snapshot_log_offsets(self.paths)
+        return dict(self.offsets)
+
+    def collect(self, **kwargs: Any) -> list[dict[str, Any]]:
+        options = dict(self.options)
+        options.update(kwargs)
+        return self.collect_server_logs(self.paths, self.offsets, **options)
+
+
+class ReportServer:
+    def __init__(self, server: ThreadingHTTPServer, thread: threading.Thread, out_dir: Path, run_id: str, event: threading.Event) -> None:
+        self.server, self.httpd, self.thread = server, server, thread
+        self.out_dir, self.run_id, self.event = out_dir, run_id, event
+        self.done = event
+        self.report_path = out_dir / REPORT_FILENAME
+        self.report_file = self.report_path
+        self.url = self.report_url = f"http://127.0.0.1:{server.server_port}/report"
+        self.api_url = self.callback_url = f"http://127.0.0.1:{server.server_port}/api/report"
+
+    def close(self) -> None:
+        self.server.shutdown()
+        self.server.server_close()
+        if self.thread.is_alive():
+            self.thread.join(timeout=2)
+
+    stop = close
+    shutdown = close
+
+    def __iter__(self):
+        # Convenience for callers that prefer ``server, url, event = ...``.
+        yield self.server
+        yield self.url
+        yield self.event
+
+    def __enter__(self) -> "ReportServer":
+        return self
+
+    def __exit__(self, *_: Any) -> None:
+        self.close()
+
+
+def _atomic_json(path: Path, payload: Mapping[str, Any]) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, temporary = tempfile.mkstemp(prefix=f".{path.name}.", dir=str(path.parent))
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as handle:
+            json.dump(dict(payload), handle, ensure_ascii=False, indent=2)
+            handle.write("\n")
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.replace(temporary, path)
+    finally:
+        try:
+            os.unlink(temporary)
+        except FileNotFoundError:
+            pass
+
+
+def start_report_server(run_id: str, criteria: list[str], out_dir: Path) -> ReportServer:
+    output = Path(out_dir)
+    output.mkdir(parents=True, exist_ok=True)
+    accepted = [str(item) for item in (criteria or [])]
+    event = threading.Event()
+
+    class Handler(BaseHTTPRequestHandler):
+        server_version = "hflow-skydive/1"
+        def log_message(self, *_: Any) -> None:
+            return
+        def _write(self, status: int, body: bytes, content_type: str) -> None:
+            self.send_response(status)
+            self.send_header("Content-Type", content_type)
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+        def do_GET(self) -> None:  # noqa: N802
+            if self.path.split("?", 1)[0] != "/report":
+                self._write(HTTPStatus.NOT_FOUND, b"not found", "text/plain; charset=utf-8")
+                return
+            rows = []
+            for index, criterion in enumerate(accepted):
+                safe = html.escape(criterion)
+                rows.append(f'<fieldset><legend>{safe}</legend><input type="hidden" name="criterion_{index}" value="{safe}"><select name="status_{index}"><option>PASS</option><option>FAIL</option><option>BLOCKED</option></select><input name="evidence_{index}" placeholder="Evidence" size="60"></fieldset>')
+            body = ("<!doctype html><meta charset=utf-8><title>Skydive report</title>" + f"<h1>Skydive run {html.escape(str(run_id))}</h1>" + '<form method="post" action="/api/report">' + "".join(rows) + '<label>Overall <select name="overall_status"><option>PASS</option><option>FAIL</option><option>BLOCKED</option></select></label><label>Notes <textarea name="notes"></textarea></label><button type="submit">Submit</button></form>').encode()
+            self._write(HTTPStatus.OK, body, "text/html; charset=utf-8")
+        def do_POST(self) -> None:  # noqa: N802
+            if self.path.split("?", 1)[0] != "/api/report":
+                self._write(HTTPStatus.NOT_FOUND, b"not found", "text/plain; charset=utf-8")
+                return
+            try:
+                length = min(int(self.headers.get("Content-Length", "0")), 2 * 1024 * 1024)
+            except ValueError:
+                length = 0
+            raw = self.rfile.read(max(0, length))
+            payload: dict[str, Any]
+            if "json" in self.headers.get("Content-Type", "").lower():
+                try:
+                    parsed = json.loads(raw.decode())
+                    payload = dict(parsed) if isinstance(parsed, Mapping) else {"report": parsed}
+                except (ValueError, UnicodeDecodeError):
+                    payload = {"status": "BLOCKED", "notes": "Invalid JSON callback"}
+            else:
+                values = parse_qs(raw.decode("utf-8", "replace"), keep_blank_values=True)
+                payload = {key: vals[-1] if len(vals) == 1 else vals for key, vals in values.items()}
+                payload["cases"] = [{"criterion": criterion, "status": payload.get(f"status_{i}", "BLOCKED"), "evidence": payload.get(f"evidence_{i}", "")} for i, criterion in enumerate(accepted)]
+                payload["status"] = payload.get("overall_status", payload.get("status", "BLOCKED"))
+            # JSON callbacks are an already-structured contract and are written
+            # byte-for-byte as supplied. Form callbacks receive server metadata.
+            if "json" not in self.headers.get("Content-Type", "").lower():
+                payload.setdefault("run_id", run_id)
+                payload.setdefault("criteria", accepted)
+                payload["received_at"] = time.time()
+            try:
+                _atomic_json(output / REPORT_FILENAME, payload)
+                event.set()
+                self._write(HTTPStatus.OK, b'{"ok":true}', "application/json")
+            except OSError as exc:
+                self._write(HTTPStatus.INTERNAL_SERVER_ERROR, _redact(str(exc)).encode(), "text/plain; charset=utf-8")
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    thread = threading.Thread(target=server.serve_forever, name="hflow-skydive-report", daemon=True)
+    thread.start()
+    return ReportServer(server, thread, output, str(run_id), event)
+
+
+def build_skydive_prompt(*, base_prompt: str, context: str, criteria: list[str], report_url: str, report_file: str, server_log_hint: str = "") -> str:
+    lines = [str(base_prompt or "Perform the requested desktop verification."), "Work only in the supplied application and follow the acceptance criteria below.", "Do not open a shell, alter files outside the requested workflow, or expose credentials.", "Record one PASS, FAIL, or BLOCKED result for every criterion with concise evidence.", "Submit the structured result with the exact callback URL below.", f"Callback URL: {report_url}", f"Fallback JSON path: {report_file}"]
+    if context:
+        lines += ["Context:", str(context)]
+    if criteria:
+        lines.append("Acceptance criteria:")
+        lines.extend(f"- {item}" for item in criteria)
+    if server_log_hint:
+        lines += ["Server-log correlation hint:", str(server_log_hint)]
+    return "\n".join(lines) + "\n"
+
+
+def _rect_center(rect: Any) -> tuple[float, float] | None:
+    try:
+        if isinstance(rect, Mapping):
+            return float(rect["x"]) + float(rect.get("width", rect.get("w", 0))) / 2, float(rect["y"]) + float(rect.get("height", rect.get("h", 0))) / 2
+        if isinstance(rect, (list, tuple)) and len(rect) >= 4:
+            return float(rect[0]) + float(rect[2]) / 2, float(rect[1]) + float(rect[3]) / 2
+    except (KeyError, TypeError, ValueError):
+        return None
+    return None
+
+
+def _default_send_key(key: Any, modifiers: int = 0) -> None:
+    try:
+        cg = ctypes.CDLL("/System/Library/Frameworks/CoreGraphics.framework/CoreGraphics")
+        create = cg.CGEventCreateKeyboardEvent
+        create.restype = ctypes.c_void_p
+        set_flags = getattr(cg, "CGEventSetFlags", None)
+        code = int(key) if isinstance(key, int) else 53
+        for down in (True, False):
+            event = create(None, ctypes.c_uint16(code), down)
+            if event:
+                if set_flags is not None and modifiers:
+                    set_flags(event, ctypes.c_uint64(int(modifiers)))
+                cg.CGEventPost(0, event)
+                cg.CFRelease(event)
+    except (OSError, AttributeError, TypeError, ValueError):
+        return
+
+
+def _default_capture_screen(path: Path) -> None:
+    try:
+        subprocess.run(["screencapture", "-x", str(path)], stdin=subprocess.DEVNULL, check=False, timeout=10)
+    except (OSError, subprocess.TimeoutExpired):
+        pass
+
+
+@contextmanager
+def _desktop_lock(path: Path) -> Iterator[bool]:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    handle = path.open("a+")
+    acquired = False
+    try:
+        try:
+            fcntl.flock(handle.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+            acquired = True
+        except (BlockingIOError, OSError):
+            acquired = False
+        yield acquired
+    finally:
+        if acquired:
+            try:
+                fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
+            except OSError:
+                pass
+        handle.close()
+
+
+def _load_report(path: Path) -> dict[str, Any]:
+    try:
+        value = json.loads(path.read_text(encoding="utf-8"))
+        return dict(value) if isinstance(value, Mapping) else {"report": value}
+    except (OSError, ValueError, UnicodeDecodeError):
+        return {}
+
+
+def run_skydive_capture(*, output_dir: Path, prompt: str = "", context: str = "", criteria: list[str] | None = None, timeout_secs: int = 360, frame_interval_secs: float = 15.0, server_log_paths: list[str] | None = None, server_log_command: str = "", work_dir: str = ".", lock_path: Path | None = None, _ops: dict[str, Any] | None = None) -> dict[str, Any]:
+    started = time.monotonic()
+    output = Path(output_dir)
+    output.mkdir(parents=True, exist_ok=True)
+    frames_dir = output / "keyframes"
+    frames_dir.mkdir(parents=True, exist_ok=True)
+    paths = [str(item) for item in (server_log_paths or [])]
+    offsets = snapshot_log_offsets(paths)
+    ops = dict(_ops or {})
+    check_available = ops.get("check_available", is_skydive_available)
+    get_rect = ops.get("get_launcher_rect", lambda: None)
+    send_key = ops.get("send_key", _default_send_key)
+    click_point = ops.get("click_point", lambda _x, _y: None)
+    get_clipboard = ops.get("get_clipboard", lambda: "")
+    set_clipboard = ops.get("set_clipboard", lambda _value: None)
+    capture_screen = ops.get("capture_screen", _default_capture_screen)
+    sleep = ops.get("sleep", time.sleep)
+    report_server: ReportServer | None = None
+    report: dict[str, Any] = {}
+    keyframes: list[str] = []
+    report_path = output / REPORT_FILENAME
+    # A previous run's report must not satisfy this run's polling loop.
+    try:
+        report_path.unlink()
+    except (FileNotFoundError, OSError):
+        pass
+    prompt_path = output / "skydive-prompt.txt"
+    status, reason = "capture_error", ""
+    try:
+        available = check_available()
+        ok, availability_reason = (bool(available[0]), str(available[1] if len(available) > 1 else "")) if isinstance(available, tuple) else (bool(available), "")
+        if not ok:
+            return {"status": "skipped_unavailable", "reason": availability_reason or "Skydive is unavailable", "report": {}, "report_path": "", "keyframe_paths": [], "server_logs": [], "duration_ms": int((time.monotonic() - started) * 1000), "prompt_path": ""}
+        report_server = start_report_server(str(int(started * 1000)), list(criteria or []), output)
+        prompt_text = build_skydive_prompt(base_prompt=prompt, context=context, criteria=list(criteria or []), report_url=report_server.api_url, report_file=str(report_path), server_log_hint=", ".join(paths))
+        prompt_path.write_text(prompt_text, encoding="utf-8")
+        with _desktop_lock(Path(lock_path) if lock_path is not None else DEFAULT_LOCK_PATH) as acquired:
+            if not acquired:
+                return {"status": "skipped_unavailable", "reason": "Skydive desktop lock is busy", "report": {}, "report_path": "", "keyframe_paths": [], "server_logs": [], "duration_ms": int((time.monotonic() - started) * 1000), "prompt_path": str(prompt_path)}
+            old_clipboard: Any = None
+            clipboard_saved = False
+            try:
+                try:
+                    old_clipboard = get_clipboard()
+                    clipboard_saved = True
+                    set_clipboard(prompt_text)
+                except Exception:
+                    pass
+                try:
+                    send_key(*read_skydive_hotkey())
+                    center = _rect_center(get_rect())
+                    if center is not None:
+                        click_point(*center)
+                    send_key(9, 0x100000)  # Command+V
+                except Exception as exc:
+                    reason = f"failed to launch Skydive: {exc}"
+                deadline = time.monotonic() + max(0.0, float(timeout_secs))
+                next_frame = 0.0
+                frame_index = 0
+                while time.monotonic() < deadline:
+                    if report_server.event.is_set() or report_path.is_file():
+                        report = _load_report(report_path)
+                        status = "captured"
+                        break
+                    now = time.monotonic()
+                    if now >= next_frame:
+                        frame = frames_dir / f"frame-{frame_index:04d}.png"
+                        frame_index += 1
+                        try:
+                            capture_screen(frame)
+                            if frame.is_file():
+                                keyframes.append(str(frame))
+                        except Exception:
+                            pass
+                        next_frame = now + max(0.01, float(frame_interval_secs))
+                    remaining = deadline - time.monotonic()
+                    if remaining > 0:
+                        sleep(max(0.01, min(max(0.01, float(frame_interval_secs)), remaining)))
+                if not report and report_path.is_file():
+                    report = _load_report(report_path)
+                if report:
+                    raw_status = str(report.get("status", "PASS")).strip().lower()
+                    status = raw_status if raw_status in {"pass", "fail", "blocked", "timeout", "inconclusive"} else "captured"
+                elif status != "captured":
+                    status, reason = "timeout", reason or "Skydive timed out waiting for report"
+                    try:
+                        send_key(53, 0)
+                        send_key(53, 0)
+                    except Exception:
+                        pass
+            finally:
+                if clipboard_saved:
+                    try:
+                        set_clipboard(old_clipboard)
+                    except Exception:
+                        pass
+        logs = ServerLogCollector.collect_server_logs(paths, offsets, log_command=server_log_command, cwd=work_dir)
+        return {"status": status, "reason": reason, "report": report, "report_path": str(report_path) if report_path.is_file() else "", "keyframe_paths": keyframes, "server_logs": logs, "duration_ms": int((time.monotonic() - started) * 1000), "prompt_path": str(prompt_path)}
+    except Exception as exc:
+        reason = reason or _redact(str(exc))
+        return {"status": "capture_error", "reason": reason, "report": report, "report_path": str(report_path) if report_path.is_file() else "", "keyframe_paths": keyframes, "server_logs": ServerLogCollector.collect_server_logs(paths, offsets), "duration_ms": int((time.monotonic() - started) * 1000), "prompt_path": str(prompt_path) if prompt_path.is_file() else ""}
+    finally:
+        if report_server is not None:
+            report_server.close()
+
+
+collect_server_logs = ServerLogCollector.collect_server_logs
+
+__all__ = ["DEFAULT_HOTKEY", "ServerLogCollector", "ReportServer", "build_skydive_prompt", "collect_server_logs", "is_skydive_available", "read_skydive_hotkey", "run_skydive_capture", "snapshot_log_offsets", "start_report_server"]

@@ -143,6 +143,9 @@ hflow closeout --run "$R" --apply
 
 三条直通入口（优先直接复用 `hflow ui-verify`，不要重复手拼 Playwright / `ffmpeg` / 无头 `agy` 命令行）：
 
+除 Web / Playwright 路径外，`--driver skydive` 可在本机 macOS 桌面运行 OpenAI Skydive E2E。驱动检查 macOS 辅助功能授权与 Skydive bundle 是否存在；不支持远程捕获。用 `--skydive-prompt` 或 `--skydive-prompt-file` 给出桌面任务，文件优先；默认等待 360 秒，可用 `--skydive-timeout` 设为 30–1800 秒。多次传入 `--server-log <path>` 在捕获前记录文件偏移、捕获后只收集新增日志字节；`--server-log-command <cmd>` 在捕获后以 shell 执行并合并输出（仅使用可信命令）。文件日志默认每来源最多读取 16 KiB，命令默认超时 15 秒；日志会针对常见凭据格式脱敏，但不是完整秘密检测。日志错误作为 P1 提示，不会单独触发 Stage 0 短路；Skydive 的 FAIL/BLOCKED 可升级为 P0，审查模型会把日志错误与结构化报告、截图交叉核对。
+
+
 ```bash
 # 1) 内置回环 Playwright 录屏 + 遥测（适合 Web 页面 / 声明式交互流）
 hflow ui-verify --repo . --url http://127.0.0.1:3000 --scenario-file flow.json --context "提交后应出现确认弹窗" --json
@@ -150,6 +153,9 @@ hflow ui-verify --repo . --url http://127.0.0.1:3000 --scenario-file flow.json -
 hflow ui-verify --repo . --command "npx playwright test flow.spec.ts" --context "检查第 3 步表单回读" --json
 # 3) 直审已有录像（适合扩展/RPA/测试已产出的 .mp4/.webm，跳过重复录制）
 hflow ui-verify --repo . --video ./artifacts/trial.webm --telemetry ./artifacts/telemetry.json --context "排查按钮是否被弹窗遮挡" --json
+
+# 4) OpenAI Skydive 桌面 E2E + 服务端日志关联（仅本机 macOS）
+hflow ui-verify --repo . --driver skydive --skydive-prompt-file ./verify-prompt.txt --ui-criteria "保存后显示成功确认" --server-log ./logs/app.log --server-log-command "tail -n 80 ./logs/app.log" --context "定位保存失败" --json
 ```
 
 **自编排与协同规则**：

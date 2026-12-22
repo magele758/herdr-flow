@@ -35,7 +35,7 @@ from .contracts import (
     new_id,
     ui_verify_config,
 )
-from . import ui_review
+from . import skydive_driver, ui_review
 
 
 _MAX_MEDIA_BYTES = 50 * 1024 * 1024
@@ -519,7 +519,7 @@ def classify_ui_task(
         return _decision(True, "mode_always", signals=["mode:always"])
 
     strong_text, weak_text, negative, text_labels = _text_signals(title, description)
-    if policy.record_command.strip() or policy.video_path.strip() or _scenario_actions(policy):
+    if policy.record_command.strip() or policy.video_path.strip() or policy.driver == "skydive" or _scenario_actions(policy):
         return _decision(True, "explicit", signals=["explicit", *text_labels])
 
     strong_paths, weak_paths, file_labels = _partition_signals(paths)
@@ -1899,6 +1899,85 @@ def _capture_existing_video(
         return _capture_internal_error(exc, out, mode_used="existing_video", runner_used="existing")
 
 
+def _skydive_prompt(policy: UiVerifyPolicy, work_dir: str) -> tuple[str, str]:
+    """Return (prompt, error_reason); the prompt file overrides inline text."""
+    raw = (policy.skydive_prompt_file or "").strip()
+    if not raw:
+        return (policy.skydive_prompt or "").strip(), ""
+    path = Path(raw).expanduser()
+    if not path.is_absolute():
+        path = Path(work_dir).expanduser() / path
+    try:
+        if path.is_symlink() or not path.is_file() or path.stat().st_size > 256 * 1024:
+            return "", "missing_skydive_prompt_file"
+        return path.read_text(encoding="utf-8", errors="replace").strip(), ""
+    except OSError:
+        return "", "missing_skydive_prompt_file"
+
+
+def _capture_skydive(
+    policy: UiVerifyPolicy,
+    *,
+    work_dir: str,
+    output_dir: str | Path,
+    env: dict[str, str] | None = None,
+) -> UiCaptureResult:
+    out = _prepare_output_dir(output_dir)
+    try:
+        result = _with_output_dir(UiCaptureResult(mode_used="skydive", runner_used="skydive"), out)
+        prompt, problem = _skydive_prompt(policy, work_dir)
+        if problem:
+            result.status, result.reason = "capture_error", problem
+            return result
+        raw = skydive_driver.run_skydive_capture(
+            output_dir=out,
+            prompt=prompt,
+            context=(policy.context or "").strip(),
+            criteria=_configured_criteria(policy),
+            timeout_secs=int(policy.skydive_timeout_secs or 360),
+            server_log_paths=list(policy.server_log_paths or []),
+            server_log_command=policy.server_log_command or "",
+            work_dir=work_dir,
+        )
+        raw_status = str(raw.get("status") or "capture_error")
+        report = raw.get("report") if isinstance(raw.get("report"), dict) else {}
+        logs = raw.get("server_logs") if isinstance(raw.get("server_logs"), list) else []
+        result.duration_ms = int(raw.get("duration_ms") or 0)
+        result.telemetry = {
+            "driver": "skydive",
+            "skydive_status": raw_status,
+            "skydive_report": report,
+            "server_logs": logs,
+        }
+        for key in ("report_path", "prompt_path"):
+            value = str(raw.get(key) or "")
+            if value:
+                result.telemetry[f"skydive_{key}"] = value
+        telemetry_path = out / "telemetry.json"
+        _write_private(telemetry_path, json.dumps(result.telemetry, ensure_ascii=False))
+        result.telemetry_path = str(telemetry_path)
+        frames = [
+            str(path) for path in _iter_pngs(out) if not _file_is_unsafe(path)
+        ] or [str(p) for p in raw.get("keyframe_paths", []) if Path(p).is_file() and not Path(p).is_symlink()]
+        result.keyframe_paths = _cap_keyframes(frames, _KEYFRAME_TARGET)
+        result.output_tail = redact_text(str(raw.get("reason") or ""))
+        if raw_status == "skipped_unavailable":
+            result.status, result.reason = "skipped_unavailable", redact_text(str(raw.get("reason") or "skydive_unavailable"), limit=200)
+        elif raw_status == "timeout":
+            result.status, result.reason = "capture_error", "timeout"
+            result.partial = bool(result.keyframe_paths)
+        elif raw_status == "capture_error":
+            result.status, result.reason = "capture_error", redact_text(str(raw.get("reason") or "skydive_failed"), limit=200)
+            result.partial = bool(result.keyframe_paths)
+        elif not result.keyframe_paths:
+            result.status, result.reason = "capture_error", "no_media"
+        else:
+            result.status = "captured"
+        return result
+    except Exception as exc:
+        return _capture_internal_error(exc, out, mode_used="skydive", runner_used="skydive")
+
+
 def capture_ui(
     policy: UiVerifyPolicy,
     decision: UiTaskDecision | None = None,
@@ -1918,6 +1997,9 @@ def capture_ui(
             return UiCaptureResult(status="not_run", reason=reason, mode_used="none")
         if policy.video_path.strip():
             result = _capture_existing_video(policy, work_dir=work_dir, output_dir=output_dir, env=env)
+        elif policy.driver == "skydive":
+            # Skydive drives the local macOS desktop; never route it to a remote host.
+            result = _capture_skydive(policy, work_dir=work_dir, output_dir=output_dir, env=env)
         else:
             host = _resolve_ui_capture_host(policy)
             remote = None
@@ -1963,6 +2045,23 @@ def _count_http_5xx(telemetry: dict[str, Any]) -> int:
     return count
 
 
+def _skydive_summary(telemetry: dict[str, Any]) -> dict[str, Any]:
+    if telemetry.get("driver") != "skydive":
+        return {}
+    logs = telemetry.get("server_logs")
+    errors = 0
+    for row in logs if isinstance(logs, list) else []:
+        try:
+            errors += int(row.get("error_count") or 0) if isinstance(row, dict) else 0
+        except (TypeError, ValueError):
+            pass
+    return {
+        "driver": "skydive",
+        "skydive_status": str(telemetry.get("skydive_status") or ""),
+        "server_log_errors": errors,
+    }
+
+
 def _telemetry_summary(capture: UiCaptureResult, *, video_dropped: str = "") -> dict[str, Any]:
     telemetry = capture.telemetry if isinstance(capture.telemetry, dict) else {}
     console_errors = telemetry.get("console_errors") or []
@@ -1980,6 +2079,7 @@ def _telemetry_summary(capture: UiCaptureResult, *, video_dropped: str = "") -> 
         "video_dropped": video_dropped,
         "partial": capture.partial,
         "remote": bool(telemetry.get("remote")),
+        **_skydive_summary(telemetry),
     }
 
 
@@ -2023,7 +2123,23 @@ def _promote_telemetry(capture: UiCaptureResult, policy: UiVerifyPolicy) -> tupl
             "summary": "console error during capture",
             "source": "telemetry",
         })
-    return blocking, []
+    advisory: list[dict[str, Any]] = []
+    if telemetry.get("driver") == "skydive":
+        if str(telemetry.get("skydive_status") or "").lower() in ("fail", "blocked"):
+            blocking.append({
+                "severity": "P0",
+                "category": "skydive_report_failed",
+                "summary": "Skydive reported FAIL/BLOCKED",
+                "source": "skydive_report",
+            })
+        if _skydive_summary(telemetry).get("server_log_errors"):
+            advisory.append({
+                "severity": "P1",
+                "category": "server_log_error",
+                "summary": "server log errors during Skydive capture",
+                "source": "server_logs",
+            })
+    return blocking, advisory
 
 
 def _configured_criteria(policy: UiVerifyPolicy) -> list[str]:
@@ -2620,7 +2736,7 @@ def run_ui_verification(
                 verify_status = "error"
             ledger.save_verify_result(run_id, task_id, attempt_id, VerifyResult(
                 check_id="ui_verify",
-                command=policy.record_command or policy.base_url or "ui_verify",
+                command=policy.record_command or policy.base_url or ("skydive" if policy.driver == "skydive" else "ui_verify"),
                 subject_sha=subject_sha,
                 status=verify_status,
                 output_tail=capture.output_tail,

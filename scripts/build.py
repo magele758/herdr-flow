@@ -37,6 +37,7 @@ MODULES = (
     "sre_bridge",
     "compute_pool",
     "qa_closeout",
+    "skydive_driver",
     "ui_review",
     "ui_verify",
     "delivery",
