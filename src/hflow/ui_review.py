@@ -170,6 +170,9 @@ MAX_KEYFRAMES = 12
 MAX_HYBRID_KEYFRAMES = 6
 MAX_TELEMETRY_PROMPT_CHARS = 8000
 MAX_TELEMETRY_LIST_ITEMS = 50
+MAX_SKYDRIVE_DEBUG_CHARS = 4000
+MAX_SKYDRIVE_DEBUG_DEPTH = 8
+MAX_SKYDRIVE_PROMPT_CHARS = 6000
 DEFAULT_VLM_TIMEOUT_SECS = 120
 AGY_HIGH_EFFORT_VLM_TIMEOUT_SECS = 240
 MAX_VLM_TIMEOUT_SECS = 300
@@ -358,6 +361,9 @@ _WIN_PATH_REDACT_RE = re.compile(r"""(?<![A-Za-z0-9_])[A-Za-z]:\\[^\s"'<>|,;:()]
 _QUERY_SECRET_RE = re.compile(
     r"(?i)([?&](?:token|access_token|api_key|apikey|key|secret|auth|session|sig|signature|password)=)([^&#\s\"'<>]+)"
 )
+_SKYDRIVE_INLINE_SECRET_RE = re.compile(
+    r"(?i)\b((?:xsec_token|access_token|auth_token|api[_-]?key|token|password|passwd|secret)\s*[=:]\s*)([^\s\"'&,;]+)"
+)
 _JSON_FENCE_RE = re.compile(r"```(?:json)?\s*(\{[\s\S]*?\})\s*```", re.IGNORECASE)
 _AGY_ERROR_RE = re.compile(r"AGY_ERROR:\s*(\{.*\})")
 
@@ -447,11 +453,175 @@ def _redact_value(value: Any, *, depth: int = 0) -> Any:
     return _redact_text(str(value), max_chars=500)
 
 
+def _telemetry_lookup(telemetry: Mapping[str, Any] | None, *keys: str) -> Any:
+    if not isinstance(telemetry, Mapping):
+        return None
+    for key in keys:
+        if key in telemetry:
+            return telemetry.get(key)
+    return None
+
+
+def _coerce_structured_debug_payload(value: Any) -> Any:
+    if isinstance(value, str):
+        text = value.strip()
+        if text[:1] in "{[":
+            try:
+                parsed = json.loads(text)
+            except (TypeError, ValueError, json.JSONDecodeError):
+                return value
+            if isinstance(parsed, (dict, list)):
+                return parsed
+    return value
+
+
+def _redact_debug_text(text: str, *, max_chars: int = MAX_SKYDRIVE_DEBUG_CHARS) -> str:
+    cleaned = _redact_text(text, max_chars=0)
+    cleaned = _SKYDRIVE_INLINE_SECRET_RE.sub(r"\1<REDACTED_SECRET>", cleaned)
+    if max_chars > 0 and len(cleaned) > max_chars:
+        return cleaned[:max_chars]
+    return cleaned
+
+
+def _redact_structured_debug_payload(value: Any, *, depth: int = 0) -> Any:
+    """Preserve Skydive report / server-log structure while redacting secrets in strings."""
+    value = _coerce_structured_debug_payload(value)
+    if depth > MAX_SKYDRIVE_DEBUG_DEPTH:
+        return _redact_debug_text(str(value), max_chars=400)
+    if value is None or isinstance(value, (bool, int)):
+        return value
+    if isinstance(value, float):
+        return value if math.isfinite(value) else 0.0
+    if isinstance(value, str):
+        return _redact_debug_text(value)
+    if isinstance(value, Mapping):
+        clean: dict[str, Any] = {}
+        for raw_key, raw_val in value.items():
+            key = str(raw_key)
+            if key.strip().lower() in _SENSITIVE_TELEMETRY_KEYS:
+                continue
+            clean[key] = _redact_structured_debug_payload(raw_val, depth=depth + 1)
+        return clean
+    if isinstance(value, (list, tuple)):
+        return [
+            _redact_structured_debug_payload(item, depth=depth + 1)
+            for item in value[:MAX_TELEMETRY_LIST_ITEMS]
+        ]
+    return _redact_debug_text(str(value), max_chars=400)
+
+
 def _redact_telemetry(telemetry: dict[str, Any] | None) -> dict[str, Any]:
     if not isinstance(telemetry, Mapping):
         return {}
     sanitized = _redact_value(telemetry, depth=0)
-    return sanitized if isinstance(sanitized, dict) else {}
+    if not isinstance(sanitized, dict):
+        return {}
+    report = _telemetry_lookup(telemetry, "skydive_report", "skydiveReport")
+    if report is not None:
+        sanitized["skydive_report"] = _redact_structured_debug_payload(report)
+        sanitized.pop("skydiveReport", None)
+    logs = _telemetry_lookup(telemetry, "server_logs", "serverLogs")
+    if logs is not None:
+        sanitized["server_logs"] = _redact_structured_debug_payload(logs)
+        sanitized.pop("serverLogs", None)
+    return sanitized
+
+
+def _skydive_report_cases(report: Any) -> list[Any]:
+    report = _coerce_structured_debug_payload(report)
+    if not isinstance(report, Mapping):
+        return []
+    for key in ("cases", "criteria", "results", "checks"):
+        raw = report.get(key)
+        if isinstance(raw, list):
+            return raw
+    return []
+
+
+def _format_skydive_vlm_section(telemetry_obj: Mapping[str, Any] | None) -> list[str]:
+    if not isinstance(telemetry_obj, Mapping):
+        return []
+    report = _telemetry_lookup(telemetry_obj, "skydive_report", "skydiveReport")
+    logs = _telemetry_lookup(telemetry_obj, "server_logs", "serverLogs")
+    if report is None and logs is None:
+        return []
+
+    lines: list[str] = [
+        "",
+        "Skydive structured report and correlated server logs:",
+        "You MAY use the provided Skydive report and server/application logs as debugging evidence in addition to visible keyframes.",
+        "Cross-check Skydive case statuses (PASS/FAIL/BLOCKED) and evidence against the captured keyframes.",
+        "Correlate any UI failures or BLOCKED cases with server_logs error lines and stack traces to pinpoint actionable root causes.",
+        "Put those root causes and concrete fix suggestions in blocking_p0 defects (suggested_fix + evidence).",
+    ]
+
+    report_obj = _coerce_structured_debug_payload(report)
+    if isinstance(report_obj, Mapping):
+        status = str(report_obj.get("status") or report_obj.get("overall") or "").strip()
+        if status:
+            lines.append(f"Skydive overall status: {_redact_debug_text(status, max_chars=80)}")
+        notes = report_obj.get("notes") or report_obj.get("summary")
+        if isinstance(notes, str) and notes.strip():
+            lines.append(f"Skydive notes: {_redact_debug_text(notes, max_chars=400)}")
+        cases = _skydive_report_cases(report_obj)
+        if cases:
+            lines.append("Skydive cases:")
+            for index, case in enumerate(cases[:20], 1):
+                if isinstance(case, Mapping):
+                    name = str(
+                        case.get("name")
+                        or case.get("criterion")
+                        or case.get("id")
+                        or case.get("title")
+                        or f"case-{index}"
+                    )
+                    case_status = str(case.get("status") or case.get("result") or "").strip() or "UNKNOWN"
+                    evidence = case.get("evidence") or case.get("notes") or case.get("detail") or ""
+                    evidence_text = _redact_debug_text(str(evidence), max_chars=240) if evidence else ""
+                    label = _redact_debug_text(name, max_chars=160)
+                    if evidence_text:
+                        lines.append(f"- [{case_status}] {label}: {evidence_text}")
+                    else:
+                        lines.append(f"- [{case_status}] {label}")
+                else:
+                    lines.append(f"- {_redact_debug_text(str(case), max_chars=240)}")
+    elif report is not None:
+        lines.append(f"Skydive report: {_redact_debug_text(str(report), max_chars=800)}")
+
+    log_items = _coerce_structured_debug_payload(logs)
+    if isinstance(log_items, Mapping):
+        log_items = [log_items]
+    if isinstance(log_items, list) and log_items:
+        lines.append("Correlated server/application logs:")
+        for entry in log_items[:12]:
+            if not isinstance(entry, Mapping):
+                lines.append(f"- {_redact_debug_text(str(entry), max_chars=240)}")
+                continue
+            source = _redact_debug_text(str(entry.get("source") or entry.get("kind") or "log"), max_chars=160)
+            error_count = entry.get("error_count", entry.get("errorCount"))
+            header = f"- source={source}"
+            if isinstance(error_count, int) and not isinstance(error_count, bool):
+                header += f" error_count={error_count}"
+            lines.append(header)
+            error_lines = entry.get("error_lines", entry.get("errorLines"))
+            if isinstance(error_lines, list):
+                for err in error_lines[:8]:
+                    lines.append(f"  error: {_redact_debug_text(_extract_entry_text(err), max_chars=300)}")
+            tail = entry.get("tail")
+            if isinstance(tail, str) and tail.strip():
+                lines.append(f"  tail: {_redact_debug_text(tail, max_chars=500)}")
+
+    compact = {
+        key: telemetry_obj.get(key)
+        for key in ("driver", "skydive_report", "server_logs")
+        if key in telemetry_obj
+    }
+    if compact:
+        dumped = json.dumps(compact, ensure_ascii=False, separators=(",", ":"))
+        if len(dumped) > MAX_SKYDRIVE_PROMPT_CHARS:
+            dumped = dumped[:MAX_SKYDRIVE_PROMPT_CHARS] + "...(truncated)"
+        lines.extend(["Redacted Skydive/server-log payload:", dumped])
+    return lines
 
 
 # ---------------------------------------------------------------------------
@@ -1355,6 +1525,46 @@ def run_stage0_precheck(
     elif isinstance(req_failed, int) and not isinstance(req_failed, bool) and req_failed > 0:
         soft_signals.append(f"Failed network requests={req_failed}")
 
+    # Skydive FAIL/BLOCKED cases and correlated server-log errors are soft signals for VLM;
+    # they must not Stage-0 short-circuit, so reviewers can still inspect keyframes + logs.
+    report = _coerce_structured_debug_payload(_telemetry_lookup(tel, "skydive_report", "skydiveReport"))
+    if isinstance(report, Mapping):
+        overall = str(report.get("status") or report.get("overall") or "").strip().upper()
+        if overall in {"FAIL", "BLOCKED"}:
+            soft_signals.append(f"Skydive report status={overall}")
+        for case in _skydive_report_cases(report)[:12]:
+            if not isinstance(case, Mapping):
+                continue
+            case_status = str(case.get("status") or case.get("result") or "").strip().upper()
+            if case_status not in {"FAIL", "BLOCKED"}:
+                continue
+            case_name = str(case.get("name") or case.get("criterion") or case.get("id") or "case")
+            soft_signals.append(
+                _redact_text(f"Skydive case {case_status}: {case_name}", max_chars=240)
+            )
+    server_logs = _coerce_structured_debug_payload(_telemetry_lookup(tel, "server_logs", "serverLogs"))
+    if isinstance(server_logs, Mapping):
+        server_logs = [server_logs]
+    if isinstance(server_logs, list):
+        for entry in server_logs[:8]:
+            if not isinstance(entry, Mapping):
+                continue
+            error_lines = entry.get("error_lines", entry.get("errorLines"))
+            error_count = entry.get("error_count", entry.get("errorCount"))
+            source = str(entry.get("source") or entry.get("kind") or "server_log")
+            if isinstance(error_lines, list) and error_lines:
+                sample = _redact_text(_extract_entry_text(error_lines[0]), max_chars=160)
+                soft_signals.append(
+                    _redact_text(
+                        f"Server log errors source={source} count={len(error_lines)} (e.g. {sample})",
+                        max_chars=240,
+                    )
+                )
+            elif isinstance(error_count, int) and not isinstance(error_count, bool) and error_count > 0:
+                soft_signals.append(
+                    _redact_text(f"Server log errors source={source} count={error_count}", max_chars=240)
+                )
+
     # Deduplicate soft signals while preserving order
     soft_signals = list(dict.fromkeys(s for s in soft_signals if s))
 
@@ -1375,6 +1585,8 @@ def run_stage0_precheck(
             duration_ms=duration_ms,
         )
 
+    # Keyframe-only captures, including Skydive desktop E2E (telemetry.driver=='skydive'
+    # with PNG keyframes and no .mp4), are valid media when at least one keyframe exists.
     if not video_valid and not valid_keyframes:
         reason = (
             "corrupt_video"
@@ -2248,11 +2460,23 @@ def _build_vlm_prompt(
     visual_files.extend(keyframe_names)
     norm_cli = _normalize_cli_name(selection.cli)
 
+    has_skydive_debug = bool(
+        _telemetry_lookup(telemetry_obj, "skydive_report", "skydiveReport") is not None
+        or _telemetry_lookup(telemetry_obj, "server_logs", "serverLogs") is not None
+    )
     lines: list[str] = [
         "You are an automated visual QA reviewer inspecting captured UI artifacts.",
         "Do NOT modify any files or run shell commands.",
-        "ONLY cite what is directly visible on screen. Do not infer hidden state, network calls, or off-screen content.",
     ]
+    if has_skydive_debug:
+        lines.append(
+            "Cite visible keyframes first. You MAY also use the provided Skydive structured report "
+            "and correlated server/application logs as debugging evidence."
+        )
+    else:
+        lines.append(
+            "ONLY cite what is directly visible on screen. Do not infer hidden state, network calls, or off-screen content."
+        )
     if task_context.strip():
         lines.extend(["", "Task Context:", _redact_text(task_context, max_chars=2000)])
 
@@ -2290,6 +2514,8 @@ def _build_vlm_prompt(
         tel_json = tel_json[:MAX_TELEMETRY_PROMPT_CHARS] + "...(truncated)"
     if tel_json and tel_json != "{}":
         lines.extend(["", "Redacted telemetry summary:", tel_json])
+
+    lines.extend(_format_skydive_vlm_section(telemetry_obj))
 
     lines.extend([
         "",
