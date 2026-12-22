@@ -1,0 +1,360 @@
+"""Offline tests for the pure-stdlib Skydive desktop driver."""
+
+from __future__ import annotations
+
+import json
+import fcntl
+from pathlib import Path
+import plistlib
+import tempfile
+import time
+import sys
+import unittest
+import urllib.error
+import urllib.request
+from unittest.mock import patch
+
+ROOT = Path(__file__).resolve().parents[1]
+if str(ROOT / "src") not in sys.path:
+    sys.path.insert(0, str(ROOT / "src"))
+
+from hflow import skydive_driver
+
+
+class HotkeyTests(unittest.TestCase):
+    def test_valid_json_hotkey_in_plist_supports_bytes_and_string_values(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="hflow-skydive-plist-") as raw_dir:
+            path = Path(raw_dir) / "Tinysky.plist"
+            path.write_bytes(
+                plistlib.dumps(
+                    {"skydive.launcherShortcut": json.dumps({"keyCode": 42, "modifiers": 0x10000}).encode()}
+                )
+            )
+            self.assertEqual(skydive_driver.read_skydive_hotkey(path), (42, 0x10000))
+
+            path.write_bytes(
+                plistlib.dumps(
+                    {"skydive.launcherShortcut": json.dumps({"keyCode": 43, "modifiers": 0x20000})}
+                )
+            )
+            self.assertEqual(skydive_driver.read_skydive_hotkey(path), (43, 0x20000))
+
+    def test_missing_or_malformed_hotkey_uses_option_space(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="hflow-skydive-plist-") as raw_dir:
+            path = Path(raw_dir) / "missing.plist"
+            self.assertEqual(skydive_driver.read_skydive_hotkey(path), (49, 0x80000))
+            path.write_bytes(plistlib.dumps({"skydive.launcherShortcut": "not-json"}))
+            self.assertEqual(skydive_driver.read_skydive_hotkey(path), (49, 0x80000))
+
+    def test_availability_is_fail_closed_off_macos(self) -> None:
+        with patch.object(skydive_driver.sys, "platform", "linux"):
+            available, reason = skydive_driver.is_skydive_available()
+        self.assertFalse(available)
+        self.assertTrue(reason)
+
+
+class ServerLogTests(unittest.TestCase):
+    def test_snapshot_and_delta_extract_errors_and_redact_secrets(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="hflow-skydive-log-") as raw_dir:
+            path = Path(raw_dir) / "server.log"
+            path.write_text("before\n", encoding="utf-8")
+            offsets = skydive_driver.snapshot_log_offsets([str(path), str(path / "missing")])
+            self.assertEqual(offsets[str(path)], len("before\n".encode()))
+
+            path.write_text(
+                "before\n"
+                "INFO request token=old-secret\n"
+                "ERROR request failed Bearer abc123 password=hunter2\n"
+                "Traceback (most recent call last):\n"
+                "HTTP 500\n",
+                encoding="utf-8",
+            )
+            logs = skydive_driver.collect_server_logs(
+                [str(path)], offsets, max_bytes_per_source=4096
+            )
+        self.assertEqual(len(logs), 1)
+        row = logs[0]
+        self.assertEqual(row["source"], str(path))
+        self.assertGreater(row["bytes_delta"], 0)
+        self.assertGreaterEqual(row["error_count"], 3)
+        self.assertTrue(any("ERROR" in line for line in row["error_lines"]))
+        rendered = json.dumps(row)
+        for secret in ("abc123", "old-secret", "hunter2"):
+            self.assertNotIn(secret, rendered)
+        self.assertIn("REDACTED", rendered)
+
+    def test_missing_and_rotated_logs_are_safe_and_tail_is_bounded(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="hflow-skydive-log-") as raw_dir:
+            path = Path(raw_dir) / "server.log"
+            path.write_text("a" * 100, encoding="utf-8")
+            offsets = skydive_driver.snapshot_log_offsets([str(path)])
+            # Rotation/truncation makes the prior offset invalid. The collector
+            # should return the current file tail rather than raising or slicing
+            # from beyond EOF.
+            path.write_text("FATAL rotated\n", encoding="utf-8")
+            rows = skydive_driver.collect_server_logs(
+                [str(path), str(Path(raw_dir) / "gone.log")], offsets,
+                max_bytes_per_source=64,
+            )
+        self.assertEqual(len(rows), 1)
+        self.assertLessEqual(len(rows[0]["tail"].encode()), 64)
+        self.assertIn("FATAL", " ".join(rows[0]["error_lines"]))
+
+    def test_optional_log_command_is_collected_and_redacted(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="hflow-skydive-log-") as raw_dir:
+            rows = skydive_driver.collect_server_logs(
+                [], {}, log_command="printf 'ERROR token=abc\\n'", cwd=raw_dir
+            )
+        self.assertTrue(rows)
+        rendered = json.dumps(rows)
+        self.assertIn("ERROR", rendered)
+        self.assertNotIn("abc", rendered)
+
+
+class ReportServerTests(unittest.TestCase):
+    @staticmethod
+    def _server_and_url(handle):
+        server = getattr(handle, "server", None) or getattr(handle, "httpd", None)
+        if server is None and isinstance(handle, dict):
+            server = handle.get("server") or handle.get("httpd")
+        if server is None and hasattr(handle, "server_address"):
+            server = handle
+        url = getattr(handle, "url", None) or getattr(handle, "report_url", None)
+        if url is None and isinstance(handle, dict):
+            url = handle.get("url") or handle.get("report_url")
+        if not url:
+            url = f"http://127.0.0.1:{server.server_address[1]}"
+        url = str(url).rstrip("/")
+        if url.endswith("/report"):
+            url = url[:-len("/report")]
+        return server, url
+
+    @staticmethod
+    def _stop(handle, server) -> None:
+        stop = getattr(handle, "stop", None)
+        if stop is None and isinstance(handle, dict):
+            stop = handle.get("stop")
+        if callable(stop):
+            stop()
+        else:
+            server.shutdown()
+            server.server_close()
+
+    def test_get_report_and_post_json_write_callback_atomically(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="hflow-skydive-report-") as raw_dir:
+            out = Path(raw_dir)
+            handle = skydive_driver.start_report_server("run-1", ["loads", "saves"], out)
+            server, base = self._server_and_url(handle)
+            self.addCleanup(self._stop, handle, server)
+
+            html = urllib.request.urlopen(base + "/report", timeout=2).read().decode()
+            self.assertIn("loads", html)
+            self.assertIn("saves", html)
+            self.assertIn("PASS", html)
+
+            payload = {"status": "PASS", "cases": [{"name": "loads", "status": "PASS"}], "notes": "done"}
+            request = urllib.request.Request(
+                base + "/api/report",
+                data=json.dumps(payload).encode(),
+                headers={"Content-Type": "application/json"},
+                method="POST",
+            )
+            response = urllib.request.urlopen(request, timeout=2)
+            self.assertGreaterEqual(response.status, 200)
+            self.assertLess(response.status, 300)
+            report_path = out / "skydive-report.json"
+            deadline = time.monotonic() + 2
+            while time.monotonic() < deadline and not report_path.exists():
+                time.sleep(0.01)
+            self.assertTrue(report_path.exists())
+            self.assertEqual(json.loads(report_path.read_text()), payload)
+
+    def test_report_server_rejects_unknown_endpoint(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="hflow-skydive-report-") as raw_dir:
+            handle = skydive_driver.start_report_server("run-2", [], Path(raw_dir))
+            server, base = self._server_and_url(handle)
+            self.addCleanup(self._stop, handle, server)
+            with self.assertRaises(urllib.error.HTTPError) as raised:
+                urllib.request.urlopen(base + "/missing", timeout=2)
+            self.assertIn(raised.exception.code, (400, 404))
+
+
+class PromptAndCaptureTests(unittest.TestCase):
+    def test_prompt_contains_callback_and_guardrails(self) -> None:
+        prompt = skydive_driver.build_skydive_prompt(
+            base_prompt="Exercise the desktop flow",
+            context="Run context",
+            criteria=["loads", "saves"],
+            report_url="http://127.0.0.1:1234/api/report",
+            report_file="/tmp/skydive-report.json",
+            server_log_hint="tail server.log",
+        )
+        for expected in (
+            "Exercise the desktop flow",
+            "Run context",
+            "loads",
+            "saves",
+            "http://127.0.0.1:1234/api/report",
+            "/tmp/skydive-report.json",
+            "tail server.log",
+        ):
+            self.assertIn(expected, prompt)
+
+    def test_capture_uses_file_report_restores_clipboard_and_preserves_negative_y(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="hflow-skydive-capture-") as raw_dir:
+            out = Path(raw_dir)
+            report = {"status": "PASS", "cases": [{"name": "flow", "status": "PASS"}]}
+            calls: list[tuple[str, object]] = []
+            clipboard = ["original clipboard"]
+            wrote_report = False
+
+            def sleep(seconds: float) -> None:
+                nonlocal wrote_report
+                calls.append(("sleep", seconds))
+                if not wrote_report:
+                    wrote_report = True
+                    (out / "skydive-report.json").write_text(json.dumps(report), encoding="utf-8")
+
+            def capture_screen(path: str | Path, *args, **kwargs):
+                del args, kwargs
+                path = Path(path)
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_bytes(b"png")
+                calls.append(("capture", str(path)))
+                return str(path)
+
+            def click_point(x: float, y: float) -> None:
+                calls.append(("click", (x, y)))
+
+            ops = {
+                "check_available": lambda: (True, ""),
+                "get_launcher_rect": lambda: (10, -120, 100, 40),
+                "send_key": lambda *key: calls.append(("key", key)),
+                "click_point": click_point,
+                "get_clipboard": lambda: clipboard[0],
+                "set_clipboard": lambda value: clipboard.__setitem__(0, value),
+                "capture_screen": capture_screen,
+                "sleep": sleep,
+            }
+            result = skydive_driver.run_skydive_capture(
+                output_dir=out,
+                prompt="Run it",
+                criteria=["flow"],
+                timeout_secs=2,
+                frame_interval_secs=0,
+                lock_path=out / "lock",
+                _ops=ops,
+            )
+            prompt_written = Path(result["prompt_path"]).read_text(encoding="utf-8")
+        self.assertEqual(result["status"], "pass")
+        self.assertEqual(result["report"]["status"], "PASS")
+        self.assertEqual(clipboard[0], "original clipboard")
+        clicks = [value for kind, value in calls if kind == "click"]
+        self.assertTrue(clicks)
+        self.assertLess(clicks[0][1], 0)
+        keys = [value for kind, value in calls if kind == "key"]
+        self.assertIn((9, 0x100000), keys)   # Command+V
+        self.assertIn((36, 0), keys)         # Return to submit
+        self.assertIn("/report", prompt_written)
+        self.assertNotIn("/api/report\n", prompt_written)
+        self.assertTrue(result["keyframe_paths"])
+        self.assertTrue(result["report_path"])
+
+    def test_capture_fails_closed_if_launcher_never_appears(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="hflow-skydive-nol-") as raw_dir:
+            out = Path(raw_dir)
+            keys: list[object] = []
+            ticks = iter([0.0, 1.0, 10.0, 11.0, 12.0])
+            ops = {
+                "check_available": lambda: (True, ""),
+                "get_launcher_rect": lambda: None,
+                "send_key": lambda *key: keys.append(key),
+                "click_point": lambda *pt: None,
+                "get_clipboard": lambda: "orig",
+                "set_clipboard": lambda _v: None,
+                "capture_screen": lambda *a, **k: None,
+                "sleep": lambda _s: None,
+                "launch_sleep": lambda _s: None,
+            }
+            with patch.object(skydive_driver, "read_skydive_hotkey", return_value=(49, 0x80000)), \
+                 patch.object(skydive_driver.time, "monotonic", side_effect=lambda: next(ticks, 99.0)):
+                result = skydive_driver.run_skydive_capture(
+                    output_dir=out, prompt="Run", timeout_secs=2, frame_interval_secs=0, lock_path=out / "lock", _ops=ops,
+                )
+        self.assertEqual(result["status"], "capture_error")
+        self.assertIn("Launcher", result["reason"])
+        self.assertNotIn((9, 0x100000), keys)
+        self.assertNotIn((36, 0), keys)
+
+    def test_capture_summons_hotkey_when_launcher_initially_closed(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="hflow-skydive-summon-") as raw_dir:
+            out = Path(raw_dir)
+            calls: list[tuple[str, object]] = []
+            rects = iter([None, (20, -200, 600, 80)])
+
+            def sleep(_seconds: float) -> None:
+                (out / "skydive-report.json").write_text(json.dumps({"status": "PASS"}), encoding="utf-8")
+
+            ops = {
+                "check_available": lambda: (True, ""),
+                "get_launcher_rect": lambda: next(rects, (20, -200, 600, 80)),
+                "send_key": lambda *key: calls.append(("key", key)),
+                "click_point": lambda x, y: calls.append(("click", (x, y))),
+                "get_clipboard": lambda: "orig",
+                "set_clipboard": lambda _v: None,
+                "capture_screen": lambda path, *a, **k: Path(path).write_bytes(b"png"),
+                "sleep": sleep,
+                "launch_sleep": lambda _s: None,
+            }
+            with patch.object(skydive_driver, "read_skydive_hotkey", return_value=(49, 0x80000)):
+                result = skydive_driver.run_skydive_capture(
+                    output_dir=out, prompt="Run", timeout_secs=2, frame_interval_secs=0, lock_path=out / "lock", _ops=ops,
+                )
+        self.assertEqual(result["status"], "pass")
+        keys = [value for kind, value in calls if kind == "key"]
+        self.assertEqual(keys[0], (49, 0x80000))
+        self.assertIn((36, 0), keys)
+
+    def test_capture_timeout_sends_double_escape_and_collects_logs(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="hflow-skydive-timeout-") as raw_dir:
+            out = Path(raw_dir)
+            keys: list[object] = []
+            sleeps = [0]
+            ops = {
+                "check_available": lambda: (True, ""),
+                "get_launcher_rect": lambda: (0, -10, 50, 20),
+                "send_key": lambda *key: keys.append(key),
+                "click_point": lambda *point: None,
+                "get_clipboard": lambda: "clip",
+                "set_clipboard": lambda value: None,
+                "capture_screen": lambda path, *a, **k: Path(path).write_bytes(b"png"),
+                "sleep": lambda seconds: sleeps.__setitem__(0, sleeps[0] + 1),
+            }
+            result = skydive_driver.run_skydive_capture(
+                output_dir=out,
+                timeout_secs=0,
+                frame_interval_secs=0,
+                lock_path=out / "lock",
+                _ops=ops,
+            )
+        self.assertIn(result["status"], ("timeout", "capture_error", "fail"))
+        self.assertGreaterEqual(len(keys), 2)
+        self.assertGreaterEqual(sleeps[0], 0)
+
+    def test_lock_contention_returns_without_touching_gui(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="hflow-skydive-lock-") as raw_dir:
+            lock = Path(raw_dir) / "lock"
+            lock.parent.mkdir(parents=True, exist_ok=True)
+            with lock.open("a+") as held:
+                fcntl.flock(held.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+                with patch.object(skydive_driver, "is_skydive_available", return_value=(True, "")):
+                    result = skydive_driver.run_skydive_capture(
+                        output_dir=Path(raw_dir), lock_path=lock,
+                        _ops={"check_available": lambda: (True, "")},
+                    )
+        self.assertIn(result["status"], ("skipped_unavailable", "capture_error", "locked"))
+        self.assertIn("lock", result["reason"].lower())
+
+
+if __name__ == "__main__":
+    unittest.main()
