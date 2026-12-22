@@ -5924,19 +5924,43 @@ def suggest_slot_id(
         number += 1
 
 
+def _enrich_registration_model(model: DiscoveredModel) -> DiscoveredModel:
+    """Backfill subfamily/family/effort/version on cached catalog rows when newer token rules exist."""
+    sub = str(model.subfamily or "").strip().lower()
+    fam = str(model.family or "").strip().lower()
+    if sub and fam not in {"", "unknown"} and model.version:
+        return model
+    parsed = parse_model_attributes(
+        model.cli,
+        model.model_id,
+        display_name=model.display_name,
+        provider=model.provider,
+    )
+    return replace(
+        model,
+        family=parsed.family if fam in {"", "unknown"} else model.family,
+        subfamily=parsed.subfamily if not sub else model.subfamily,
+        version=model.version or parsed.version,
+        effort=model.effort or parsed.effort,
+    )
+
+
 def infer_slot_tier(model: DiscoveredModel) -> str:
     """Infer an intent tier from model capability and effort metadata."""
-    model_text = f"{model.model_id} {model.family} {model.subfamily}".lower()
+    enriched = _enrich_registration_model(model)
+    model_text = f"{enriched.model_id} {enriched.family} {enriched.subfamily}".lower()
     light_tokens = ("mini", "nano", "haiku", "flash", "lite", "small")
-    if model.fast or any(re.search(rf"(?:^|[-_. ]){re.escape(token)}(?:$|[-_. ])", model_text) for token in light_tokens):
+    if enriched.fast or any(re.search(rf"(?:^|[-_. ]){re.escape(token)}(?:$|[-_. ])", model_text) for token in light_tokens):
         return "low"
-    subfamily = str(model.subfamily or "").strip().lower()
-    if subfamily in {"helium", "hydrogen"}:
+    subfamily = str(enriched.subfamily or "").strip().lower()
+    if subfamily in {"helium", "hydrogen"} or any(
+        re.search(rf"(?:^|[-_. ]){tok}(?:$|[-_. ])", model_text) for tok in ("helium", "hydrogen")
+    ):
         return "mid"
     flagship_tokens = ("opus", "neon", "carbon", "argon", "astra", "sol", "codex", "reasoner", "large", "pro")
     if any(re.search(rf"(?:^|[-_. ]){re.escape(token)}(?:$|[-_. ])", model_text) for token in flagship_tokens):
         return "high"
-    effort = _registration_effort(model)
+    effort = _registration_effort(enriched)
     if effort in {"xhigh", "max"} or re.search(r"(?:^|[-_.])(?:xhigh|max)(?:$|[-_.])", model_text):
         return "high"
     return "mid"
@@ -5950,14 +5974,18 @@ def _registration_model_id_equal(left: str, right: str) -> bool:
     return a == b or a.endswith("/" + b) or b.endswith("/" + a)
 
 
-def _registration_base_slug(model: DiscoveredModel) -> str:
-    _, leaf, _, _ = _split_model_parts(model.model_id)
+def _registration_base_slug_from_id(model_id: str) -> str:
+    _, leaf, _, _ = _split_model_parts(str(model_id or ""))
     base = re.sub(
         r"(?:^|[-_.])(?:xhigh|high|medium|low|max|minimal|none|fast|thinking|think)(?=$|[-_.])",
         "-",
         leaf.lower(),
     )
     return re.sub(r"[-_.]+", "-", base).strip("-") or leaf.lower()
+
+
+def _registration_base_slug(model: DiscoveredModel) -> str:
+    return _registration_base_slug_from_id(model.model_id)
 
 
 def _registration_version(model: DiscoveredModel) -> tuple[int, ...]:
@@ -6004,19 +6032,36 @@ def discover_unregistered_models(
 
     executors = target_stack.executors()
     rules = target_stack.rules()
-    active_ids: list[str] = []
+    active_ids_by_cli: dict[str, list[str]] = {}
+    active_slugs_by_cli: dict[str, set[tuple[str, str]]] = {}
+
+    def _record_active(slot_cli: str, mid_val: str) -> None:
+        c = _normalize_cli_name(slot_cli)
+        cleaned = strip_ansi_and_invisibles(str(mid_val or "")).strip()
+        if not c or not cleaned:
+            return
+        active_ids_by_cli.setdefault(c, []).append(cleaned)
+        prov = _provider_domain(cleaned).strip().lower()
+        slug = _registration_base_slug_from_id(cleaned)
+        active_slugs_by_cli.setdefault(c, set()).add((prov, slug))
+        if prov:
+            active_slugs_by_cli[c].add(("", slug))
+
     try:
         resolved = target_stack.resolve_all(cli=norm_cli, refresh=False)
     except Exception:
         resolved = []
     for item in resolved:
-        active_ids.extend((item.model_id, item.effective_model))
+        _record_active(item.cli, item.model_id)
+        _record_active(item.cli, item.effective_model)
     ms_cfg = target_stack._ms_config()
     pins = ms_cfg.get("pins") if isinstance(ms_cfg, Mapping) else None
     if isinstance(pins, Mapping):
         for slot_name, model_id in pins.items():
-            if canonical_slot(str(slot_name)) in rules and isinstance(model_id, str):
-                active_ids.append(model_id)
+            canon_slot = canonical_slot(str(slot_name))
+            rule = rules.get(canon_slot)
+            if rule is not None and isinstance(model_id, str):
+                _record_active(rule.cli, model_id)
 
     global_excludes = target_stack._global_exclude_patterns()
     candidates: list[DiscoveredModel] = []
@@ -6027,7 +6072,10 @@ def discover_unregistered_models(
         meta = executors.get(norm_entry_cli) or {}
         if not bool(meta.get("enabled", True)):
             continue
-        for model in entry.models:
+        cli_active_ids = active_ids_by_cli.get(norm_entry_cli, ())
+        cli_active_slugs = active_slugs_by_cli.get(norm_entry_cli, set())
+        for raw_model in entry.models:
+            model = _enrich_registration_model(raw_model)
             model_cli = _normalize_cli_name(model.cli or norm_entry_cli)
             if model_cli != norm_entry_cli:
                 model = replace(model, cli=norm_entry_cli)
@@ -6046,7 +6094,11 @@ def discover_unregistered_models(
             disabled_reason = target_stack._configured_model_disabled_reason(norm_entry_cli, model.model_id)
             if disabled_reason and not include_disabled:
                 continue
-            if any(_registration_model_id_equal(model.model_id, bound) for bound in active_ids):
+            if any(_registration_model_id_equal(model.model_id, bound) for bound in cli_active_ids):
+                continue
+            prov = str(model.provider or _provider_domain(model.model_id)).strip().lower()
+            slug = _registration_base_slug(model)
+            if (prov, slug) in cli_active_slugs or ("", slug) in cli_active_slugs:
                 continue
             candidates.append(model)
 
@@ -6075,11 +6127,24 @@ def discover_unregistered_models(
         if rank > current_rank:
             grouped[key] = model
 
-    covered_families = {
-        str(rule.family or "").strip().lower()
-        for rule in rules.values()
-        if str(rule.family or "").strip().lower() not in {"", "unknown", "any"}
-    }
+    covered_family_keys: set[tuple[str, str, str]] = set()
+    for rule in rules.values():
+        r_cli = _normalize_cli_name(rule.cli)
+        r_fam = str(rule.family or "").strip().lower()
+        if r_fam in {"", "unknown", "any"}:
+            continue
+        if rule.subfamilies:
+            for sf in rule.subfamilies:
+                covered_family_keys.add((r_cli, r_fam, str(sf).strip().lower()))
+        else:
+            covered_family_keys.add((r_cli, r_fam, ""))
+    for item in resolved:
+        r_cli = _normalize_cli_name(item.cli)
+        r_fam = str(item.model_family or "").strip().lower()
+        eff = str(item.effective_model or item.model_id or "").strip()
+        if r_fam not in {"", "unknown", "any"} and eff:
+            r_parsed = parse_model_attributes(r_cli, eff, family=r_fam)
+            covered_family_keys.add((r_cli, r_fam, str(r_parsed.subfamily or "").strip().lower()))
     existing_slots = set(rules) | target_stack.disabled_slots()
     output: list[dict[str, Any]] = []
     tier_order = {"high": 0, "mid": 1, "low": 2}
@@ -6124,7 +6189,10 @@ def discover_unregistered_models(
             "suggested_include_patterns": _registration_include_patterns(model),
             "quota_bucket": quota,
             "readonly_capable": bool(meta.get("supports_readonly")),
-            "already_covered_family": str(model.family or "").strip().lower() in covered_families,
+            "already_covered_family": (
+                (norm_model_cli, str(model.family or "").strip().lower(), str(model.subfamily or "").strip().lower()) in covered_family_keys
+                or (not model.subfamily and (norm_model_cli, str(model.family or "").strip().lower(), "") in covered_family_keys)
+            ),
             "reason": "发现未注册模型 / unregistered model",
             "version": list(_registration_version(model)),
         })
@@ -6174,17 +6242,6 @@ def register_model_slot_into_config(
     selected_policy = str(policy or "").strip().lower()
     if selected_policy not in {"pin", "track_family"}:
         raise ValueError("policy must be 'pin' or 'track_family'")
-    disabled_raw = initial_ms.get("disabled_slots")
-    disabled_was = False
-    if isinstance(disabled_raw, (list, tuple)):
-        kept_disabled = []
-        for value in disabled_raw:
-            if canonical_slot(str(value)) == canonical_slot(str(slot or "")) and slot:
-                disabled_was = True
-            else:
-                kept_disabled.append(value)
-        if slot:
-            initial_ms["disabled_slots"] = kept_disabled
 
     stack = ModelStack(catalog=catalog, config=cfg, catalog_file=catalog_file)
     meta = stack.executors().get(norm_cli)
@@ -6221,7 +6278,7 @@ def register_model_slot_into_config(
         if not force:
             raise ValueError(f"{message} (pass force=True to register anyway)")
         warning_parts.append(f"{message} (registered due to force=True)")
-    parsed = matched or parse_model_attributes(
+    parsed = _enrich_registration_model(matched) if matched is not None else parse_model_attributes(
         norm_cli,
         mid,
         family=str(meta.get("default_family") or "unknown"),
@@ -6257,6 +6314,8 @@ def register_model_slot_into_config(
     if not _REGISTER_SLOT_RE.fullmatch(slot_name) or slot_name in _REGISTER_RESERVED_SLOTS:
         raise ValueError(f"Invalid slot name: {slot_name!r}")
     active_rules = stack.rules()
+    disabled_set = stack.disabled_slots()
+    disabled_was = slot_name in disabled_set
     if slot_name in active_rules and not overwrite and not disabled_was:
         raise ValueError(f"Slot '{slot_name}' already exists")
     raw_patterns = include_patterns
@@ -6268,6 +6327,14 @@ def register_model_slot_into_config(
         patterns = [str(value).strip() for value in raw_patterns if str(value).strip()]
     if not patterns:
         patterns = _registration_include_patterns(parsed)
+
+    disabled_raw = initial_ms.get("disabled_slots")
+    if isinstance(disabled_raw, (list, tuple)):
+        kept_disabled = [value for value in disabled_raw if canonical_slot(str(value)) != slot_name]
+        if kept_disabled:
+            initial_ms["disabled_slots"] = kept_disabled
+        else:
+            initial_ms.pop("disabled_slots", None)
 
     existing_payload = slots.get(slot_name)
     payload = dict(existing_payload) if isinstance(existing_payload, Mapping) and overwrite else {}
