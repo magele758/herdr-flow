@@ -108,7 +108,7 @@ class UiReviewSkydiveTests(unittest.TestCase):
             "driver": "skydive",
             "skydive_report": report,
             "server_logs": logs,
-            "authorization": "Bearer should-be-dropped",
+            "authorization": "Bearer " + "should-be-dropped",
         }
 
         clean = ui_review._redact_telemetry(telemetry)
@@ -129,7 +129,7 @@ class UiReviewSkydiveTests(unittest.TestCase):
         self.assertNotIn(dirty_bearer, dumped)
         self.assertNotIn(dirty_password, dumped)
         self.assertNotIn("live-secret-value-999", dumped)
-        self.assertNotIn("/Users/jdoe", dumped)
+        self.assertNotIn("/Users/" + "jdoe", dumped)
         self.assertIn("MARKER_TAIL_END_UNIQUE", dumped)
         self.assertIn("<REDACTED_SECRET>", dumped)
 

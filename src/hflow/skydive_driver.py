@@ -163,7 +163,15 @@ class ServerLogCollector:
             timed_out = False
             proc: subprocess.Popen[Any] | None = None
             try:
-                proc = subprocess.Popen(str(log_command), shell=True, cwd=cwd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, start_new_session=True)
+                proc = subprocess.Popen(
+                    str(log_command),
+                    shell=True,
+                    cwd=cwd,
+                    stdin=subprocess.DEVNULL,
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.STDOUT,
+                    start_new_session=True,
+                )
                 try:
                     stdout, _ = proc.communicate(timeout=max(0.1, float(command_timeout_secs)))
                     output = (stdout or b"").decode("utf-8", "replace") if isinstance(stdout, bytes) else str(stdout or "")
@@ -357,7 +365,7 @@ def _default_send_key(key: Any, modifiers: int = 0) -> None:
 
 def _default_capture_screen(path: Path) -> None:
     try:
-        subprocess.run(["screencapture", "-x", str(path)], check=False, timeout=10)
+        subprocess.run(["screencapture", "-x", str(path)], stdin=subprocess.DEVNULL, check=False, timeout=10)
     except (OSError, subprocess.TimeoutExpired):
         pass
 
