@@ -3646,8 +3646,9 @@ def _render_models_table(headers: tuple[str, ...], rows: list[list[str]]) -> str
     return "\n".join(lines)
 
 
-def _format_register_command(cli_name: str, model_id: str) -> str:
-    return f"hflow models register {shlex.quote(cli_name)} {shlex.quote(model_id)}"
+def _format_register_command(cli_name: str, model_id: str, *, force: bool = False) -> str:
+    cmd = f"hflow models register {shlex.quote(cli_name)} {shlex.quote(model_id)}"
+    return f"{cmd} --force" if force else cmd
 
 
 def _format_unregistered_models_table(
@@ -3661,21 +3662,35 @@ def _format_unregistered_models_table(
         return "未发现未注册的新模型（如包含 fast 或已禁用模型，可附加 --include-fast / --include-disabled，或使用 --refresh 刷新目录）。"
     headers = ("CLI", "MODEL", "FAMILY", "SUGGESTED_SLOT", "TIER", "COMMAND")
     rows: list[list[str]] = []
+    any_force = False
     for item in items:
         cli_name = str(item.get("cli") or "")
         model_id = str(item.get("model_id") or "")
         family = str(item.get("family") or "-")
         suggested_slot = str(item.get("suggested_slot") or "-")
         suggested_tier = str(item.get("suggested_tier") or "-")
-        command = _format_register_command(cli_name, model_id)
-        rows.append([cli_name or "-", model_id or "-", family, suggested_slot, suggested_tier, command])
+        needs_force = bool(item.get("requires_force") or item.get("disabled"))
+        if needs_force:
+            any_force = True
+        model_label = f"{model_id} [disabled]" if (model_id and needs_force) else (model_id or "-")
+        command = _format_register_command(cli_name, model_id, force=needs_force)
+        rows.append([cli_name or "-", model_label, family, suggested_slot, suggested_tier, command])
     first = items[0]
     first_cli = str(first.get("cli") or "")
     first_mid = str(first.get("model_id") or "")
-    first_cmd = _format_register_command(first_cli, first_mid)
+    first_needs_force = bool(first.get("requires_force") or first.get("disabled"))
+    first_cmd = _format_register_command(first_cli, first_mid, force=first_needs_force)
     first_shorthand = f"hflow models register {shlex.quote(f'{first_cli}:{first_mid}')}"
+    if first_needs_force:
+        first_shorthand = f"{first_shorthand} --force"
+    note = (
+        "\n注：标有 [disabled] 的模型在配置中已禁用，注册需附加 --force。"
+        if any_force
+        else ""
+    )
     return (
         _render_models_table(headers, rows)
+        + note
         + "\n\n一键注册示例：\n"
         + f"  {first_cmd}\n"
         + f"  {first_shorthand} --dry-run"

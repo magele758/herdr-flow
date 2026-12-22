@@ -6131,22 +6131,27 @@ def discover_unregistered_models(
                 continue
             candidates.append(model)
 
-    grouped: dict[tuple[str, str, str], DiscoveredModel] = {}
+    grouped: dict[tuple[str, str, str], tuple[DiscoveredModel, str]] = {}
     for model in candidates:
+        norm_cand_cli = _normalize_cli_name(model.cli)
         provider = str(model.provider or _provider_domain(model.model_id)).strip().lower()
-        key = (_normalize_cli_name(model.cli), provider, _registration_base_slug(model))
-        current = grouped.get(key)
+        key = (norm_cand_cli, provider, _registration_base_slug(model))
+        cand_disabled = target_stack._configured_model_disabled_reason(norm_cand_cli, model.model_id)
+        current_pair = grouped.get(key)
         rank = (
+            0 if cand_disabled else 1,
             _REGISTER_EFFORT_RANK.get(_registration_effort(model), 0),
             0 if model.fast else 1,
             0 if model.thinking else 1,
             _registration_version(model),
             model.model_id.lower(),
         )
-        if current is None:
-            grouped[key] = model
+        if current_pair is None:
+            grouped[key] = (model, cand_disabled)
             continue
+        current, current_disabled = current_pair
         current_rank = (
+            0 if current_disabled else 1,
             _REGISTER_EFFORT_RANK.get(_registration_effort(current), 0),
             0 if current.fast else 1,
             0 if current.thinking else 1,
@@ -6154,7 +6159,7 @@ def discover_unregistered_models(
             current.model_id.lower(),
         )
         if rank > current_rank:
-            grouped[key] = model
+            grouped[key] = (model, cand_disabled)
 
     covered_family_keys: set[tuple[str, str, str]] = set()
     for rule in rules.values():
@@ -6177,16 +6182,16 @@ def discover_unregistered_models(
     existing_slots = set(rules) | target_stack.disabled_slots()
     output: list[dict[str, Any]] = []
     tier_order = {"high": 0, "mid": 1, "low": 2}
-    ordered_models = sorted(
+    ordered_pairs = sorted(
         grouped.values(),
-        key=lambda model: (
-            _normalize_cli_name(model.cli),
-            tier_order.get(infer_slot_tier(model), 1),
-            tuple(-int(value) for value in _registration_version(model)),
-            model.model_id.lower(),
+        key=lambda pair: (
+            _normalize_cli_name(pair[0].cli),
+            tier_order.get(infer_slot_tier(pair[0]), 1),
+            tuple(-int(value) for value in _registration_version(pair[0])),
+            pair[0].model_id.lower(),
         ),
     )
-    for model in ordered_models:
+    for model, disabled_reason in ordered_pairs:
         norm_model_cli = _normalize_cli_name(model.cli)
         meta = executors.get(norm_model_cli) or {}
         tier = infer_slot_tier(model)
@@ -6204,6 +6209,7 @@ def discover_unregistered_models(
             model.model_id,
             executor_meta={**meta, "provider": provider},
         )
+        is_disabled = bool(disabled_reason)
         output.append({
             "cli": norm_model_cli,
             "model_id": model.model_id,
@@ -6218,11 +6224,18 @@ def discover_unregistered_models(
             "suggested_include_patterns": _registration_include_patterns(model),
             "quota_bucket": quota,
             "readonly_capable": bool(meta.get("supports_readonly")),
+            "disabled": is_disabled,
+            "disabled_reason": disabled_reason,
+            "requires_force": is_disabled,
             "already_covered_family": (
                 (norm_model_cli, str(model.family or "").strip().lower(), str(model.subfamily or "").strip().lower()) in covered_family_keys
                 or (not model.subfamily and (norm_model_cli, str(model.family or "").strip().lower(), "") in covered_family_keys)
             ),
-            "reason": "发现未注册模型 / unregistered model",
+            "reason": (
+                "已禁用模型（需 --force）/ disabled model (requires --force)"
+                if is_disabled
+                else "发现未注册模型 / unregistered model"
+            ),
             "version": list(_registration_version(model)),
         })
     output.sort(

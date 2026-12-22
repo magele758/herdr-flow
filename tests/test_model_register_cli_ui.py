@@ -128,6 +128,22 @@ class CliDiscoverTests(RegisterTestCase):
         self.assertEqual(row.split(), ["agy", HELIUM, "gemini", "agy-helium", "mid", *command.split()])
         self.assertIn(f"hflow models register agy:{HELIUM} --dry-run", out)
 
+    def test_human_table_marks_disabled_models_and_emits_force_commands(self) -> None:
+        self.write_config({"executors": {"agy": {"disabled_models": [HELIUM]}}})
+        code, out, err = self.call("register", "--discover", "--cli", "agy", "--include-disabled")
+        self.assertEqual(code, EXIT_OK, err)
+        self.assertIn(f"{HELIUM} [disabled]", out)
+        self.assertIn(f"hflow models register agy {HELIUM} --force", out)
+        self.assertIn(f"hflow models register agy:{HELIUM} --force --dry-run", out)
+        self.assertIn("--force", out)
+        # Advertised dry-run command with --force succeeds, whereas omitting --force fails.
+        code_ok, out_ok, err_ok = self.call("register", f"agy:{HELIUM}", "--force", "--dry-run", "--json")
+        self.assertEqual(code_ok, EXIT_OK, err_ok)
+        self.assertTrue(json.loads(out_ok)["dry_run"])
+        code_fail, _, err_fail = self.call("register", f"agy:{HELIUM}", "--dry-run")
+        self.assertEqual(code_fail, EXIT_INVALID_INPUT)
+        self.assertIn("disabled", err_fail.lower())
+
     def test_human_output_distinguishes_missing_catalog_from_full_coverage(self) -> None:
         self.register()
         code, out, err = self.call("register", "--discover", "--cli", "agy")

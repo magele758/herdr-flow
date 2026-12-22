@@ -164,6 +164,15 @@ class ModelDiscoveryTests(IsolatedModelTests):
             with self.subTest(options=options):
                 rows = ms.discover_unregistered_models(stack, **options)
                 self.assertCountEqual([r["model_id"] for r in rows], expected)
+                by_id = {r["model_id"]: r for r in rows}
+                if disabled in by_id:
+                    self.assertTrue(by_id[disabled]["disabled"])
+                    self.assertTrue(by_id[disabled]["requires_force"])
+                    self.assertTrue(by_id[disabled]["disabled_reason"])
+                if HELIUM in by_id:
+                    self.assertFalse(by_id[HELIUM]["disabled"])
+                    self.assertFalse(by_id[HELIUM]["requires_force"])
+                    self.assertEqual(by_id[HELIUM]["disabled_reason"], "")
 
 
 class ModelRegistrationTests(IsolatedModelTests):
