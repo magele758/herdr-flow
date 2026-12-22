@@ -473,9 +473,9 @@ hflow ui-verify --repo . --driver skydive --skydive-prompt "Open the app and ver
 ### One-click postmortem & self-repair (`hflow retro`)
 
 - `hflow retro` — Read-only SQLite analytics across recent runs, ingesting archived Herdr worker terminal transcripts (up to 400 lines when available), clustering failures heuristically, and writing `report.json` + `report.md` under `$HFLOW_HOME/retros/<retro_id>/`. When pending evolution proposals exist, appends a hint such as `N evolution proposal(s) pending review`.
-- `hflow retro --review` — Dispatches a root-cause review agent (default runner `agy`) in a detached worktree when the source repo is a Git repo (verifying `repo_untouched` afterward, falling back to the source checkout if detached worktree creation fails).
+- `hflow retro --review` — Dispatches a root-cause review agent (default runner `agy`; `runner="auto"` selects a healthy cross-family read-only runner) in a detached worktree with `readonly=True`, `HFLOW_WORKER=1`, and `HFLOW_REVIEW_WORKER=1`, verifying `repo_untouched` afterward. Aborts without running the agent if detached worktree creation fails (never falls back to the live source checkout).
 - `hflow retro --fix` — Applies an automated repair inside an isolated worktree, gated by `python3 scripts/check.py --tier l0 --build-verify`.
-- `hflow retro --fix --apply` — Guarded merge onto clean `main` (fast-forward, or an internal `git merge --no-ff` fallback when `main` advanced, re-running verification and invoking `git reset --hard` rollback on verification failure; note that verification timeouts raise before rollback). Followed by rebuilding and reinstalling `~/.local/bin/hflow`, reporting `applied` and `installed` separately.
+- `hflow retro --fix --apply` — Guarded merge onto clean `main` (fast-forward, or an internal `git merge --no-ff` fallback when `main` advanced, re-running verification and invoking `git reset --hard` rollback on verification failure; note that verification timeouts raise before rollback). Followed by rebuilding and reinstalling `~/.local/bin/hflow` — rolling back `main` via `git reset --hard` if `scripts/build.py --install --verify` fails — and reporting `applied` and `installed` separately.
 
 ### Automatic post-run review & human-gated evolution (`hflow evolve`)
 

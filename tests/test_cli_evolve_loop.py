@@ -348,6 +348,50 @@ class CliEvolveLoopTests(unittest.TestCase):
         self.assertIn("evolve", top_cmds)
         self.assertNotIn("snooze", top_cmds)
 
+    def test_dismiss_incident_plan_does_not_mutate_and_human_outputs_are_truthful(self):
+        inc = self.ledger.record_incident(
+            fingerprint="fp-cli-plan",
+            category="cli_flag_error",
+            excerpt_redacted="unknown option",
+            runner_id="codex",
+        )
+        rc, out, _err = self.call("evolve", "dismiss", "--id", inc["incident_id"], "--plan")
+        self.assertEqual(rc, EXIT_OK)
+        self.assertIn("would mark incident", out)
+        self.assertEqual(self.ledger.get_incident(inc["incident_id"])["status"], "open")
+
+        with patch.object(
+            cli.evolve_loop,
+            "approve_proposal",
+            return_value={
+                "ok": True,
+                "proposal_id": "prp-fix",
+                "executed": False,
+                "manual_required": True,
+                "command": "hflow models unpin stale",
+                "status": "pending",
+            },
+        ):
+            rc_fix, out_fix, _ = self.call("evolve", "apply", "--id", "prp-fix")
+        self.assertEqual(rc_fix, EXIT_OK)
+        self.assertIn("hflow models unpin stale", out_fix)
+        self.assertNotIn("Approved proposal", out_fix)
+
+        with patch.object(cli.evolve_loop, "snooze_proposal", return_value={"ok": True}) as mock_snooze:
+            rc_snz, _, _ = self.call("evolve", "snooze", "--id", "prp-snz", "--days", "0")
+        self.assertEqual(rc_snz, EXIT_OK)
+        self.assertEqual(mock_snooze.call_args.kwargs["days"], 0)
+
+        with patch.object(cli.evolve_loop, "inspect_proposal", return_value={"ok": False, "found": False, "proposal": None}):
+            rc_miss, _, _ = self.call("evolve", "recommend", "--id", "prp-missing")
+        self.assertEqual(rc_miss, EXIT_FAILED)
+
+        with patch.object(cli.evolve_loop, "undo_proposal", return_value={"ok": False, "error": "backup_missing"}):
+            rc_undo, out_undo, _ = self.call("evolve", "undo", "--id", "prp-u")
+        self.assertEqual(rc_undo, EXIT_FAILED)
+        self.assertIn("Failed to undo", out_undo)
+        self.assertNotIn("Undid proposal", out_undo)
+
 
 if __name__ == "__main__":
     unittest.main()

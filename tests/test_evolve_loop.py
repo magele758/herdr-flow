@@ -940,6 +940,31 @@ class EvolutionLoopRound3Tests(unittest.TestCase):
         self.assertEqual(stored["proposals"]["prp-applied"]["status"], "applied")
         self.assertEqual(stored["proposals"]["prp-reverted"]["status"], "reverted")
 
+    def test_active_backup_ids_and_mark_pruned_use_queue_after_dir_deletion(self):
+        queue = self._write_queue({
+            "prp-active": {"id": "prp-active", "kind": "rule", "status": "applied", "backup_op_id": "op-keep"},
+            "prp-done": {"id": "prp-done", "kind": "rule", "status": "reverted", "backup_op_id": "op-drop"},
+        })
+        self.assertEqual(ev.active_backup_op_ids(self.home), {"op-keep"})
+        self.assertTrue(ev.mark_backup_pruned(self.home, "op-drop"))
+        stored = json.loads(queue.read_text(encoding="utf-8"))
+        self.assertTrue(stored["backups"]["op-drop"]["pruned"])
+        self.assertTrue(stored["proposals"]["prp-done"]["undo_unavailable"])
+
+    def test_symlink_under_accepts_unresolved_alias_root_and_inspect_missing_ok_false(self):
+        alias_root = self.home / "real-root"
+        (alias_root / "sub").mkdir(parents=True, exist_ok=True)
+        link_root = self.home / "alias-root"
+        link_root.symlink_to(alias_root)
+        target = link_root / "sub" / "file.txt"
+        self.assertFalse(ev._symlink_under(target, alias_root.resolve()))
+        inner_link = alias_root / "sub" / "escape"
+        inner_link.symlink_to(alias_root / "other")
+        self.assertTrue(ev._symlink_under(inner_link, alias_root.resolve()))
+        missing = ev.inspect_proposal(FakeLedger(home=self.home), "prp-missing", home=self.home)
+        self.assertFalse(missing["ok"])
+        self.assertFalse(missing["found"])
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -256,3 +256,32 @@ class PruneEvolveTests(unittest.TestCase):
         self.assertTrue(bundle.is_dir())
         self.assertTrue(backup.is_dir())
         self.mark.assert_not_called()
+
+    def test_real_queue_backup_prune_protects_active_and_records_pruned_history(self) -> None:
+        import json
+
+        self.active.stop()
+        self.mark.stop()
+        queue_path = self.home / "evolve" / "queue.json"
+        queue_path.parent.mkdir(parents=True, exist_ok=True)
+        queue_path.write_text(json.dumps({
+            "schema_version": 1,
+            "proposals": {
+                "prp-active": {"id": "prp-active", "status": "applied", "backup_op_id": "op-keep"},
+                "prp-reverted": {"id": "prp-reverted", "status": "reverted", "backup_op_id": "op-drop"},
+            },
+            "backups": {
+                "op-keep": {"op_id": "op-keep", "pruned": False},
+                "op-drop": {"op_id": "op-drop", "pruned": False},
+            },
+        }), encoding="utf-8")
+        keep_dir = _tree(self.backups / "op-keep")
+        drop_dir = _tree(self.backups / "op-drop")
+        result = run_prune(self.policy, apply=True)
+        self.assertTrue(result.ok, result.errors)
+        self.assertTrue(keep_dir.is_dir())
+        self.assertFalse(drop_dir.exists())
+        stored = json.loads(queue_path.read_text(encoding="utf-8"))
+        self.assertFalse(stored["backups"]["op-keep"]["pruned"])
+        self.assertTrue(stored["backups"]["op-drop"]["pruned"])
+        self.assertTrue(stored["proposals"]["prp-reverted"]["undo_unavailable"])

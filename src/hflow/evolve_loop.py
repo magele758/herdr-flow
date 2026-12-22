@@ -94,23 +94,52 @@ def _is_within(path: Path, root: Path) -> bool:
     except (OSError, ValueError):
         return False
 def _symlink_under(path: Path, root: Path) -> bool:
-    current = path
     try:
-        root_key = str(root)
-    except Exception:
-        root_key = ""
-    for _ in range(64):
+        resolved_root = root.resolve()
+        resolved_path = path.resolve()
+    except OSError:
+        return True
+    try:
+        rel = resolved_path.relative_to(resolved_root)
+    except ValueError:
+        # Also allow unresolved alias paths (e.g. /tmp -> /private/tmp on macOS)
+        # only when absolute components resolve under resolved_root.
+        return True
+    # Check symlink status strictly for each segment BELOW resolved_root.
+    current = resolved_root
+    for part in rel.parts:
+        current = current / part
         try:
             if current.is_symlink():
                 return True
         except OSError:
             return True
-        if str(current) == root_key or current == root:
+    # Check the caller-supplied leaf/descendant under raw path if it differs only by root alias
+    # (e.g. caller passed /tmp/.../link where /tmp -> /private/tmp and link itself is a symlink).
+    try:
+        if path.is_symlink():
+            return True
+    except OSError:
+        return True
+    raw_cur = path
+    raw_root = root
+    for _ in range(64):
+        try:
+            if raw_cur.resolve() == resolved_root:
+                break
+        except OSError:
+            return True
+        try:
+            if raw_cur.is_symlink():
+                return True
+        except OSError:
+            return True
+        if raw_cur == raw_root:
             break
-        parent = current.parent
-        if parent == current:
+        parent = raw_cur.parent
+        if parent == raw_cur:
             break
-        current = parent
+        raw_cur = parent
     return False
 def _assert_safe_under(path: Path, root: Path) -> Path:
     if _symlink_under(path, root) or not _is_within(path, root):
@@ -180,8 +209,8 @@ def _fixture_export_path(ledger: Any, incident_id: str, out_dir: Path) -> Path:
     slug = re.sub(r"[^a-z0-9_-]+", "-", f"{category}-{binary}-{fingerprint[:8]}".lower()).strip("-")
     return Path(out_dir) / f"{slug or 'incident'}.json"
 def _run_matches_proposal(row: Mapping[str, Any], proposal: Mapping[str, Any]) -> bool:
-    status = str(row.get("status") or "").lower()
-    if status in _NON_TERMINAL or (status and status not in _TERMINAL):
+    status = str(row.get("status") or "").strip().lower()
+    if not status or status in _NON_TERMINAL or status not in _TERMINAL:
         return False
     scope = str(proposal.get("repo_path") or proposal.get("scope") or "").strip()
     if scope and str(row.get("repo_path") or "") != scope:
@@ -593,7 +622,7 @@ def maybe_run_post_run_review(ledger: Any, *, run_id: str="", batch_id: str="", 
             for signal in analysis.get("signals",[])[:DEFAULT_MAX_NEW_PROPOSALS]:
                 pid=_stable_proposal_id(signal.get("kind","finding"),signal.get("signal",""),signal.get("key",""),signal.get("scope",""))
                 if pid in existing or signal.get("key") in queue.get("dismissed_keys",[]): continue
-                if len(_pending(queue))+len(surfaced)>=DEFAULT_MAX_PENDING_PROPOSALS: break
+                if len(_pending(queue)) >= DEFAULT_MAX_PENDING_PROPOSALS: break
                 signal_kind=str(signal.get("kind") or "finding")
                 mapped=_canonical_proposal_kind(signal_kind, signal)
                 p={"id":pid,"kind":mapped,"signal_kind":signal_kind,"signal":signal.get("signal",""),"key":signal.get("key",""),"scope":signal.get("scope",""),"summary":signal.get("summary",""),"text":signal.get("summary",""),"evidence":signal.get("evidence",[]),"impact_score":signal.get("impact_score",0.0),"impact_breakdown":signal.get("impact_breakdown",{}),"status":"pending","created_at":_now(),"last_seen_at":_now(),"quota_only":False}
@@ -663,7 +692,9 @@ def list_proposals(ledger: Any, *, include_all: bool=False, home: Path|None=None
         reviews_summary={"count":len(reviews),"pending":len(_pending(queue)),"applied":sum(1 for p in queue.get("proposals",{}).values() if str(p.get("status"))=="applied"),"latest_run_id": (sorted(reviews, key=lambda r: float(r.get("created_at") or 0))[-1].get("run_id") if reviews else "")}
         return {"schema_version":1,"proposals":proposals,"pending_count":len(_pending(queue)),"lessons":lessons,"reviews_summary":reviews_summary}
 def inspect_proposal(ledger: Any, proposal_id: str, *, home: Path|None=None) -> dict[str,Any]:
-    with _queue_locked(home or evolve_home_for_ledger(ledger),create=True) as queue:return {"proposal":queue.get("proposals",{}).get(proposal_id),"found":proposal_id in queue.get("proposals",{})}
+    with _queue_locked(home or evolve_home_for_ledger(ledger),create=True) as queue:
+        found = proposal_id in queue.get("proposals", {})
+        return {"ok": found, "proposal": queue.get("proposals", {}).get(proposal_id), "found": found}
 def _backup_path(home: Path,op_id: str)->Path:return evolve_dir(home)/EVOLVE_BACKUPS_DIRNAME/op_id
 def _unique_paths(paths: Sequence[Path]) -> list[Path]:
     seen: set[str] = set(); out: list[Path] = []
@@ -875,12 +906,14 @@ def _restore_backup_files(home: Path, op_id: str, proposal: Mapping[str, Any] | 
     return {"ok": True, "restored": restored}
 def recover_stale_applications(home: Path) -> list[str]:
     recovered: list[tuple[str, str, dict[str, Any]]] = []
-    with _queue_locked(home, write=True, create=True) as queue:
+    with _queue_locked(home, create=False) as queue:
         now = _now()
         for pid, proposal in list(queue.get("proposals", {}).items()):
             if not isinstance(proposal, dict) or not _claim_is_stale(proposal, now):
                 continue
             recovered.append((str(pid), str(proposal.get("apply_op_id") or ""), dict(proposal)))
+    if not recovered:
+        return []
     restored_ids: list[str] = []
     for pid, op_id, proposal in recovered:
         restore_ok = True
@@ -1012,6 +1045,11 @@ def approve_proposal(ledger: Any, proposal_id: str, *, plan: bool=False, out_dir
                 "manual_required": True,
                 "command": cmd_text,
                 "status": "pending",
+                "summary": (
+                    f"Manual command required for {proposal_id} ({kind}; not executed): {cmd_text}"
+                    if cmd_text
+                    else f"Manual action required for {proposal_id} ({kind}; not executed)"
+                ),
             }
         else:
             _unclaim_proposal(root, proposal_id)
@@ -1173,13 +1211,13 @@ def format_briefing_lessons(*, repo_path: str, role: str="", formation: str="", 
             return []
         queue=_merge_queue(json.loads(path.read_text(encoding="utf-8")))
     except (OSError,ValueError,TypeError):return []
-    requested={str(p).replace("\\\\","/") for p in paths}; out=[]
+    requested={str(p).replace("\\","/") for p in paths}; out=[]
     for lesson in queue["lessons"].values():
         if not isinstance(lesson,Mapping) or not lesson.get("active"):continue
         exp=_parse_time(lesson.get("expires_at"))
         if exp and exp<_now():continue
         if str(lesson.get("repo_path") or "") not in {"",str(repo_path)} or str(lesson.get("role") or "") not in {"",str(role)} or str(lesson.get("formation") or "") not in {"",str(formation)}:continue
-        lpaths={str(p).replace("\\\\","/") for p in lesson.get("paths",[])}
+        lpaths={str(p).replace("\\","/") for p in lesson.get("paths",[])}
         if lpaths and requested and not lpaths&requested:continue
         text=f"[{lesson.get('id','L-unknown')}] {str(lesson.get('text') or '').strip()} (verify: {str(lesson.get('hint') or 'check results').strip()})"
         if len("; ".join(out+[text]))>MAX_BRIEFING_LESSONS_CHARS:break
@@ -1203,19 +1241,60 @@ def render_proposals_terminal(data: Mapping[str,Any])->str:
 def render_proposal_detail_terminal(data: Mapping[str,Any])->str:
     p=data.get("proposal",{}) if isinstance(data,Mapping) else {}
     return "Proposal not found." if not isinstance(p,Mapping) else "\n".join(f"{k}: {v}" for k,v in p.items())
-def mark_backup_pruned(home: Path, op_id: str)->bool:
-    path=_queue_path(home).parent/EVOLVE_BACKUPS_DIRNAME/op_id/"meta.json"
-    if not path.exists():return False
-    try:meta=json.loads(path.read_text(encoding="utf-8"))
-    except (OSError,ValueError):return False
-    meta["pruned"]=True;_atomic_json(path,meta);return True
-def active_backup_op_ids(home: Path)->set[str]:
-    root=evolve_dir(home)/EVOLVE_BACKUPS_DIRNAME
-    if not root.is_dir():return set()
-    out=set()
-    for p in root.iterdir():
-        if not p.is_dir():continue
+def mark_backup_pruned(home: Path, op_id: str) -> bool:
+    """Record a pruned backup inside queue.json (works even after the backup dir was deleted)."""
+    updated = False
+    meta_path = evolve_dir(home) / EVOLVE_BACKUPS_DIRNAME / op_id / "meta.json"
+    if meta_path.exists():
         try:
-            if not json.loads((p/"meta.json").read_text(encoding="utf-8")).get("pruned"):out.add(p.name)
-        except (OSError,ValueError,TypeError):continue
+            _assert_safe_under(meta_path, evolve_dir(home))
+            meta = json.loads(meta_path.read_text(encoding="utf-8"))
+            if isinstance(meta, dict):
+                meta["pruned"] = True
+                _atomic_json(meta_path, meta)
+                updated = True
+        except (OSError, ValueError, TypeError):
+            pass
+    try:
+        with _queue_locked(home, write=True, create=False) as queue:
+            backups = queue.setdefault("backups", {})
+            entry = backups.get(op_id)
+            if isinstance(entry, dict):
+                entry["pruned"] = True
+                entry["undo_unavailable"] = True
+                updated = True
+            elif op_id:
+                backups[op_id] = {"op_id": op_id, "pruned": True, "undo_unavailable": True}
+                updated = True
+            for prop in queue.get("proposals", {}).values():
+                if isinstance(prop, dict) and str(prop.get("backup_op_id") or "") == op_id:
+                    prop["undo_unavailable"] = True
+                    updated = True
+    except (OSError, ValueError, TypeError):
+        return updated
+    return updated
+
+
+def active_backup_op_ids(home: Path) -> set[str]:
+    """Return backup op IDs still required for active applied/verified/applying proposals."""
+    active_statuses = frozenset({"applied", "verified_improved", "applying", "recovery_failed"})
+    out: set[str] = set()
+    try:
+        with _queue_locked(home, create=False) as queue:
+            for prop in queue.get("proposals", {}).values():
+                if not isinstance(prop, Mapping):
+                    continue
+                if str(prop.get("status") or "") not in active_statuses:
+                    continue
+                for key in ("backup_op_id", "apply_op_id"):
+                    op_id = str(prop.get(key) or "").strip()
+                    if op_id:
+                        out.add(op_id)
+    except (OSError, ValueError, TypeError):
+        # Fail closed on unreadable queue.json: protect existing backups rather than deleting blindly.
+        root = evolve_dir(home) / EVOLVE_BACKUPS_DIRNAME
+        if root.is_dir():
+            for child in root.iterdir():
+                if child.is_dir():
+                    out.add(child.name)
     return out

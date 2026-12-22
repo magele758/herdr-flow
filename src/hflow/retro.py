@@ -261,11 +261,9 @@ _TUI_CHROME_PHRASES_RE = re.compile(
     re.IGNORECASE,
 )
 _TUI_STANDALONE_LINE_RE = re.compile(
-    r"^\s*(?:[·|•\-–—*]+\s*)*"
-    r"(?:auto\s+mode|plan\s+mode|bypass\s+permissions\s+on|"
+    r"^(?:auto\s+mode|plan\s+mode|bypass\s+permissions\s+on|"
     r"(?:thinking|working|generating|running)(?:\.{1,3}|…)?)"
-    r"(?:\s*\(\s*\))?"
-    r"(?:\s*[·|•\-–—*]+)*\s*$",
+    r"(?:\s*\(\s*\))?$",
     re.IGNORECASE,
 )
 _TUI_SEP_ONLY_RE = re.compile(r"^[·|•\s]+$")
@@ -319,7 +317,7 @@ def _strip_tui_chrome(text: str) -> str:
             continue
         if _TUI_SEP_ONLY_RE.match(ln):
             continue
-        if _TUI_STANDALONE_LINE_RE.match(ln):
+        if _TUI_STANDALONE_LINE_RE.match(ln.strip("·|•-–—* ")):
             continue
         kept.append(ln)
     return "\n".join(kept)

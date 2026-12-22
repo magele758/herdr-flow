@@ -477,9 +477,9 @@ hflow ui-verify --repo . --driver skydive --skydive-prompt "打开应用并验�
 ### 一键复盘与隔离自修复（`hflow retro`）
 
 - `hflow retro` —— 只读聚合账本统计并读取归档的 Herdr Worker 终端转录（可用时最多 400 行），按启发式规则聚类失败模式，写入 `$HFLOW_HOME/retros/<retro_id>/report.json` 与 `report.md`。存在待审演进提案时，终端输出末尾追加待审提示。
-- `hflow retro --review` —— 调用根因审查 Agent（默认 `agy`）；源码目录为 Git 仓库时在分离临时 worktree 中审查并在结束后校验 `repo_untouched`（若创建分离 worktree 失败则回退到源码目录）。
+- `hflow retro --review` —— 调用只读根因审查 Agent（默认 `agy`；`runner="auto"` 自动选择健康的跨家族只读 Runner），以 `readonly=True`、`HFLOW_WORKER=1`、`HFLOW_REVIEW_WORKER=1` 在分离临时 worktree 中审查并在结束后校验 `repo_untouched`；若创建分离 worktree 失败则立即中止，绝不回退到源码工作树。
 - `hflow retro --fix` —— 在隔离 worktree 内自动修复，并以 `python3 scripts/check.py --tier l0 --build-verify` 硬验收把关。
-- `hflow retro --fix --apply` —— 仅在干净 `main` 上受保护合入（优先快进；若 `main` 已前进则内部回退到非快进合并并在合入后重跑验收，失败时执行 `git reset --hard` 回滚；若验收超时则会在回滚前抛出异常）。随后重打包安装 `~/.local/bin/hflow`，合入（`applied`）与安装（`installed`）状态分别上报。
+- `hflow retro --fix --apply` —— 仅在干净 `main` 上受保护合入（优先快进；若 `main` 已前进则内部回退到非快进合并并在合入后重跑验收，失败时执行 `git reset --hard` 回滚；若验收超时则会在回滚前抛出异常）。随后重打包安装 `~/.local/bin/hflow`，若 `scripts/build.py --install --verify` 失败同样通过 `git reset --hard` 回滚 `main`，并分别上报合入（`applied`）与安装（`installed`）状态。
 
 ### 运行后自动审查与人工门禁演进（`hflow evolve`）
 

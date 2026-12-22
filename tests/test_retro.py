@@ -2254,6 +2254,17 @@ class V1DriverRetroHookTests(unittest.TestCase):
         self.assertEqual(rc_no_ledger, 0)
         mock_review_no_ledger.assert_not_called()
 
+    def test_strip_tui_chrome_handles_long_separator_lines_linearly(self) -> None:
+        import time
+
+        pathological = ("- " * 200) + "end\n" + ("*" * 120) + " error detail here\n"
+        t0 = time.perf_counter()
+        cleaned = retro._strip_tui_chrome(pathological)
+        elapsed = time.perf_counter() - t0
+        self.assertLess(elapsed, 0.5, f"_strip_tui_chrome took {elapsed:.2f}s")
+        self.assertIn("error detail here", cleaned)
+        self.assertEqual(retro._strip_tui_chrome("--- thinking... ---"), "")
+
 
 if __name__ == "__main__":
     unittest.main()

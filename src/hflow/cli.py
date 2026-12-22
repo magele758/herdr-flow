@@ -4649,6 +4649,26 @@ def cmd_retro(args: argparse.Namespace) -> int:
     return EXIT_OK if result.get("ok") else EXIT_FAILED
 
 
+def _format_evolve_action_human(res: Any, verb: str, proposal_id: str) -> str:
+    if not isinstance(res, dict):
+        return json.dumps(res, ensure_ascii=False, indent=2, default=str)
+    if res.get("summary") or res.get("message"):
+        return str(res.get("summary") or res.get("message"))
+    if res.get("plan"):
+        return f"Preview only ({verb} {proposal_id}): no changes applied"
+    if not res.get("ok"):
+        return f"Failed to {verb} proposal {proposal_id}: {res.get('error') or 'unknown_error'}"
+    if res.get("manual_required"):
+        cmd = str(res.get("command") or "").strip()
+        return (
+            f"Manual command required for {proposal_id} (not executed): {cmd}"
+            if cmd
+            else f"Manual action required for {proposal_id} (not executed)"
+        )
+    past = {"apply": "Approved", "dismiss": "Dismissed", "snooze": "Snoozed", "undo": "Undid"}.get(verb, verb.title())
+    return f"{past} proposal {proposal_id}"
+
+
 def cmd_evolve(args: argparse.Namespace) -> int:
     action = args.evolve_action
     ledger = Ledger()
@@ -4735,10 +4755,7 @@ def cmd_evolve(args: argparse.Namespace) -> int:
                 plan=_evolve_wants_plan(args),
                 out_dir=str(getattr(args, "out", "") or ""),
             )
-            human = json.dumps(res, ensure_ascii=False, indent=2, default=str) if not isinstance(res, dict) else (
-                str(res.get("summary") or res.get("message") or f"Approved proposal {proposal_id}")
-            )
-            _output(args, res, human)
+            _output(args, res, _format_evolve_action_human(res, "apply", proposal_id))
             return _evolve_result_exit(res)
         if _evolve_wants_plan(args):
             res = {
@@ -4769,12 +4786,21 @@ def cmd_evolve(args: argparse.Namespace) -> int:
                 reason=str(getattr(args, "reason", "") or ""),
                 plan=_evolve_wants_plan(args),
             )
-            human = str(res.get("summary") or res.get("message") or f"Dismissed proposal {target_id}") if isinstance(res, dict) else str(res)
-            _output(args, res, human)
+            _output(args, res, _format_evolve_action_human(res, "dismiss", target_id))
             return _evolve_result_exit(res)
         inc = ledger.get_incident(args.incident_id)
         if inc is None:
             raise ValueError(f"Unknown incident ID: {args.incident_id}")
+        if _evolve_wants_plan(args):
+            payload = {
+                "ok": True,
+                "plan": True,
+                "incident_id": args.incident_id,
+                "would_set_status": "ignored",
+                "mutated": False,
+            }
+            _output(args, payload, f"evolve dismiss --plan: would mark incident {args.incident_id} as ignored")
+            return EXIT_OK
         ledger.update_incident_status(args.incident_id, "ignored")
         payload = {"ok": True, "incident_id": args.incident_id, "status": "ignored"}
         _output(args, payload, f"Dismissed incident {args.incident_id} (status=ignored)")
@@ -4782,15 +4808,16 @@ def cmd_evolve(args: argparse.Namespace) -> int:
 
     if action == "snooze":
         proposal_id = str(args.proposal_id)
+        raw_days = getattr(args, "days", 7)
+        snooze_days = 7 if raw_days is None else int(raw_days)
         res = evolve_loop.snooze_proposal(
             ledger,
             proposal_id,
-            days=int(getattr(args, "days", 7) or 7),
+            days=snooze_days,
             reason=str(getattr(args, "reason", "") or ""),
             plan=_evolve_wants_plan(args),
         )
-        human = str(res.get("summary") or res.get("message") or f"Snoozed proposal {proposal_id}") if isinstance(res, dict) else str(res)
-        _output(args, res, human)
+        _output(args, res, _format_evolve_action_human(res, "snooze", proposal_id))
         return _evolve_result_exit(res)
 
     if action == "undo":
@@ -4800,8 +4827,7 @@ def cmd_evolve(args: argparse.Namespace) -> int:
             proposal_id,
             plan=_evolve_wants_plan(args),
         )
-        human = str(res.get("summary") or res.get("message") or f"Undid proposal {proposal_id}") if isinstance(res, dict) else str(res)
-        _output(args, res, human)
+        _output(args, res, _format_evolve_action_human(res, "undo", proposal_id))
         return _evolve_result_exit(res)
 
     if action == "review":

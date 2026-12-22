@@ -1744,6 +1744,7 @@ class FormationOrchestrator:
             try:
                 lessons = evolve_loop.format_briefing_lessons(
                     repo_path=self.repo, role=role, formation=mode, paths=paths, readonly=readonly,
+                    home=evolve_loop.evolve_home_for_ledger(self.ledger),
                 )
                 constraints = list(dict.fromkeys([*constraints, *lessons]))
             except Exception:
