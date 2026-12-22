@@ -3687,6 +3687,68 @@ def _parse_register_target(target: str | None, model_id: str | None) -> tuple[st
     return cli_name, mid
 
 
+def _register_cli_filter_raw(args: argparse.Namespace) -> str | None:
+    raw_cli = getattr(args, "cli", None)
+    if raw_cli is None:
+        raw_cli = getattr(args, "show_cli", None)
+    return raw_cli
+
+
+def _validate_register_mode_flags(
+    args: argparse.Namespace,
+    *,
+    discover_flag: bool,
+    has_positionals: bool,
+    discover_mode: bool,
+) -> None:
+    if discover_flag and has_positionals:
+        raise ValueError(
+            "用法错误：`--discover` 不能与位置参数 target/model_id 同时使用；"
+            "查看未注册新模型请运行 `hflow models register --discover`，"
+            "直接注册请去掉 `--discover` 并提供 `<cli> <model_id>` 或 `<cli>:<model_id>`。"
+        )
+    if discover_mode:
+        conflicting: list[str] = []
+        if getattr(args, "slot", None) is not None:
+            conflicting.append("--slot")
+        if getattr(args, "tier", None) is not None or getattr(args, "show_tier", None) is not None:
+            conflicting.append("--tier")
+        if getattr(args, "extra_tier", None) is not None:
+            conflicting.append("--extra-tier")
+        if bool(getattr(args, "prepend", False)):
+            conflicting.append("--prepend")
+        if bool(getattr(args, "no_tier", False)):
+            conflicting.append("--no-tier")
+        if getattr(args, "include_pattern", None) is not None:
+            conflicting.append("--include-pattern")
+        if bool(getattr(args, "overwrite", False)):
+            conflicting.append("--overwrite")
+        if bool(getattr(args, "force", False)):
+            conflicting.append("--force")
+        if bool(getattr(args, "dry_run", False)):
+            conflicting.append("--dry-run")
+        if conflicting:
+            flags = "、".join(conflicting)
+            raise ValueError(
+                f"用法错误：发现模式不能使用注册专用参数 {flags}；"
+                "请去掉这些参数，或提供 `<cli> <model_id>` 进行直接注册。"
+            )
+        return
+    conflicting = []
+    if getattr(args, "cli", None) is not None or getattr(args, "show_cli", None) is not None:
+        conflicting.append("--cli")
+    if bool(getattr(args, "include_fast", False)):
+        conflicting.append("--include-fast")
+    if bool(getattr(args, "include_disabled", False)):
+        conflicting.append("--include-disabled")
+    if conflicting:
+        flags = "、".join(conflicting)
+        raise ValueError(
+            f"用法错误：直接注册不能使用发现专用参数 {flags}；"
+            "这些参数仅在发现模式（`hflow models register --discover`）下有效。"
+        )
+
+
 def _format_register_result(res: dict[str, Any]) -> str:
     dry_run = bool(res.get("dry_run"))
     prefix = "[DRY-RUN] " if dry_run else ""
@@ -3915,10 +3977,17 @@ def cmd_models(args: argparse.Namespace) -> int:
         target_arg = getattr(args, "target", None)
         model_arg = getattr(args, "model_id", None)
         do_refresh = bool(getattr(args, "refresh", False) or getattr(args, "show_refresh", False))
-        if bool(getattr(args, "discover", False)) or (target_arg is None and model_arg is None):
-            raw_cli = getattr(args, "cli", None)
-            if raw_cli is None:
-                raw_cli = getattr(args, "show_cli", None)
+        discover_flag = bool(getattr(args, "discover", False))
+        has_positionals = target_arg is not None or model_arg is not None
+        discover_mode = discover_flag or not has_positionals
+        _validate_register_mode_flags(
+            args,
+            discover_flag=discover_flag,
+            has_positionals=has_positionals,
+            discover_mode=discover_mode,
+        )
+        if discover_mode:
+            raw_cli = _register_cli_filter_raw(args)
             if raw_cli is not None and not str(raw_cli).strip():
                 raise ValueError("--cli 不能为空字符串")
             cli_filter = str(raw_cli).strip() if raw_cli is not None else None

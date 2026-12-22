@@ -335,3 +335,51 @@ class ModelRegistrationTests(IsolatedModelTests):
         self.assertEqual(resolved.source, "pin")
         self.assertEqual(resolved.tier, "high")
         self.assertEqual(resolved.effective_model, HELIUM)
+
+    def test_overwrite_canonicalizes_case_variant_and_alias_keys(self) -> None:
+        cursor_model = "gpt-6-astra-high"
+        catalog = _catalog(("agy", HELIUM), ("cursor-agent", cursor_model))
+        cfg = {
+            "model_stack": {
+                "slots": {
+                    "Lab": {
+                        "cli": "agy", "tier": "low", "family": "gemini",
+                        "include_patterns": ["*old*"], "policy": "pin",
+                    },
+                    "cursor": {
+                        "cli": "cursor-agent", "tier": "mid", "family": "gpt",
+                        "include_patterns": ["*old*"], "policy": "pin",
+                    },
+                },
+                "pins": {"Lab": "gemini-old", "cursor": "old-cursor", "codex": "gpt-6"},
+                "tiers": {"mid": ["Lab", "cursor", "agy"], "high": ["Lab"]},
+            }
+        }
+        result = ms.register_model_slot_into_config(
+            cfg, "agy", HELIUM, slot="lab", catalog=catalog, overwrite=True, tier="mid",
+        )
+        section = cfg["model_stack"]
+        self.assertEqual(result["slot"], "lab")
+        self.assertNotIn("Lab", section["slots"])
+        self.assertEqual(section["slots"]["lab"]["fallback_model"], HELIUM)
+        self.assertNotIn("Lab", section["pins"])
+        self.assertEqual(section["pins"]["lab"], HELIUM)
+        self.assertEqual(section["pins"]["codex"], "gpt-6")
+        self.assertNotIn("Lab", section["tiers"]["mid"])
+        self.assertNotIn("Lab", section["tiers"]["high"])
+        self.assertIn("lab", section["tiers"]["mid"])
+        self.assertEqual(section["tiers"]["mid"].count("lab"), 1)
+
+        result = ms.register_model_slot_into_config(
+            cfg, "cursor-agent", cursor_model, slot="cursor", catalog=catalog,
+            overwrite=True, tier="mid",
+        )
+        section = cfg["model_stack"]
+        self.assertEqual(result["slot"], "cursor-mid")
+        self.assertNotIn("cursor", section["slots"])
+        self.assertIn("cursor-mid", section["slots"])
+        self.assertNotIn("cursor", section["pins"])
+        self.assertEqual(section["pins"]["cursor-mid"], cursor_model)
+        self.assertNotIn("cursor", section["tiers"]["mid"])
+        self.assertIn("cursor-mid", section["tiers"]["mid"])
+        self.assertEqual(section["tiers"]["mid"].count("cursor-mid"), 1)

@@ -6223,6 +6223,54 @@ def _replace_mapping_in_place(target: dict[str, Any], source: Mapping[str, Any])
             target[key] = value
 
 
+def _canonical_slot_keys(mapping: Mapping[Any, Any], slot_name: str) -> list[Any]:
+    """Return mapping keys whose canonical slot name equals ``slot_name``."""
+    return [key for key in mapping if canonical_slot(str(key)) == slot_name]
+
+
+def _prior_slot_payload_for_overwrite(slots: Mapping[Any, Any], slot_name: str) -> Mapping[str, Any] | None:
+    """Reuse the exact canonical slot payload, otherwise any matching alias/case-variant."""
+    exact = slots.get(slot_name)
+    if isinstance(exact, Mapping):
+        return exact
+    for key in _canonical_slot_keys(slots, slot_name):
+        value = slots.get(key)
+        if isinstance(value, Mapping):
+            return value
+    return None
+
+
+def _drop_canonical_slot_keys(mapping: dict[Any, Any], slot_name: str) -> None:
+    for key in _canonical_slot_keys(mapping, slot_name):
+        del mapping[key]
+
+
+def _canonicalize_slot_in_tier_pools(raw_tiers: Any, slot_name: str) -> None:
+    """Rewrite this slot's alias/case-variant tier entries to the canonical name."""
+    if not isinstance(raw_tiers, dict):
+        return
+    for tier_name, pool in list(raw_tiers.items()):
+        if isinstance(pool, list):
+            target = pool
+        elif isinstance(pool, tuple):
+            target = list(pool)
+        else:
+            continue
+        rewritten: list[Any] = []
+        inserted = False
+        for item in target:
+            if str(item).strip() and canonical_slot(str(item)) == slot_name:
+                if not inserted:
+                    rewritten.append(slot_name)
+                    inserted = True
+            else:
+                rewritten.append(item)
+        if isinstance(pool, list):
+            pool[:] = rewritten
+        else:
+            raw_tiers[tier_name] = rewritten
+
+
 def register_model_slot_into_config(
     cfg: dict[str, Any],
     cli: str,
@@ -6362,8 +6410,9 @@ def register_model_slot_into_config(
         else:
             initial_ms.pop("disabled_slots", None)
 
-    existing_payload = slots.get(slot_name)
-    payload = dict(existing_payload) if isinstance(existing_payload, Mapping) and overwrite else {}
+    existing_payload = _prior_slot_payload_for_overwrite(slots, slot_name) if overwrite else None
+    payload = dict(existing_payload) if isinstance(existing_payload, Mapping) else {}
+    _drop_canonical_slot_keys(slots, slot_name)
     payload.update({
         "cli": norm_cli,
         "tier": selected_tier,
@@ -6387,9 +6436,7 @@ def register_model_slot_into_config(
     if not isinstance(pins, dict):
         pins = {}
         initial_ms["pins"] = pins
-    for key in list(pins):
-        if canonical_slot(str(key)) == slot_name and payload["policy"] == "track_family":
-            pins.pop(key, None)
+    _drop_canonical_slot_keys(pins, slot_name)
     if payload["policy"] == "pin":
         pins[slot_name] = mid
 
@@ -6419,6 +6466,7 @@ def register_model_slot_into_config(
                 tiers_updated.append(target)
             tier_map[target] = values
         initial_ms["tiers"] = tier_map
+    _canonicalize_slot_in_tier_pools(initial_ms.get("tiers"), slot_name)
 
     resolved_stack = ModelStack(catalog=catalog, config=working, catalog_file=catalog_file)
     resolved = resolved_stack.resolve_slot(slot_name)

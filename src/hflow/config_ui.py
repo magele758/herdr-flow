@@ -106,7 +106,7 @@ def _model_key(value: Any) -> str:
     return value.strip().lower() if isinstance(value, str) else ""
 
 
-def _model_registrable(cli: str, model: Any, meta: Mapping[str, Any], *, disabled: bool) -> bool:
+def _model_registrable(cli: str, model: Any, meta: Mapping[str, Any], *, disabled: bool, stack: Any) -> bool:
     """Return whether register_model_slot would accept this catalog row without force."""
     if not bool(meta.get("enabled", True)) or disabled:
         return False
@@ -125,6 +125,11 @@ def _model_registrable(cli: str, model: Any, meta: Mapping[str, Any], *, disable
             return False
         if bool(getattr(model, "fast", False)):
             return False
+    reason_fn = getattr(stack, "_configured_model_disabled_reason", None)
+    if not callable(reason_fn):
+        reason_fn = getattr(stack, "disabled_model_reason", None)
+    if callable(reason_fn) and reason_fn(cli, model_id):
+        return False
     return True
 
 
@@ -314,8 +319,10 @@ def _state(cfg_file: Path, cfg: dict[str, Any], rules_home: Path | None, *, refr
     stack = model_stack.ModelStack(config=cfg, catalog_file=catalog_file)
     active_catalog = stack.catalog(refresh=refresh)
     # Merge custom models the same way as the resolver, without hiding disabled rows from the editor.
+    # Keep the real model_stack so catalog filtering still honors global_exclude_patterns.
     visible_cfg = {"executors": {cli: {**meta, "enabled": True, "disabled_models": []}
-                                 for cli, meta in metadata.items()}}
+                                 for cli, meta in metadata.items()},
+                   "model_stack": cfg.get("model_stack") if isinstance(cfg.get("model_stack"), dict) else {}}
     visible_catalog = model_stack.ModelStack(config=visible_cfg, catalog_file=catalog_file).catalog()
     executors = []
     for cli, meta in metadata.items():
@@ -325,7 +332,7 @@ def _state(cfg_file: Path, cfg: dict[str, Any], rules_home: Path | None, *, refr
         models = [{**model.to_dict(), "disabled": _model_key(model.model_id) in disabled,
                    "custom": _model_key(model.model_id) in custom,
                    "registrable": _model_registrable(
-                       cli, model, meta, disabled=_model_key(model.model_id) in disabled)}
+                       cli, model, meta, disabled=_model_key(model.model_id) in disabled, stack=stack)}
                   for model in (entry.models if entry else [])]
         zombies = _zombie_disabled_models(cli, meta, visible_catalog)
         executors.append({"id": cli, **meta, **_manifest_fields(cli, manifests),
@@ -1925,7 +1932,7 @@ function driftBanner(){
     if(d.kind==='new_flagship'&&d.cli&&d.target_model){
       const ex=(state.executors||[]).find(item=>item.id===d.cli);
       const model=ex&&(ex.models||[]).find(item=>item.model_id===d.target_model);
-      if(!model||model.registrable!==false){
+      if(ex&&ex.enabled&&model&&!model.disabled&&model.registrable!==false){
         row.append(button('注册为新 Slot',()=>mutate('register_model_slot',{cli:d.cli,model_id:d.target_model})));
       }
     }

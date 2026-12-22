@@ -3,12 +3,16 @@
 from __future__ import annotations
 
 from contextlib import redirect_stderr, redirect_stdout
+import http.client
 from io import StringIO
 import json
 import os
 from pathlib import Path
+import re
+import shutil
 import subprocess
 import tempfile
+import threading
 import unittest
 from unittest.mock import patch
 
@@ -43,13 +47,16 @@ class RegisterTestCase(unittest.TestCase):
         self.home = root / "hflow"
         self.config_path = self.home / "config.json"
         # clear=True also drops the HFLOW_WORKER/HFLOW_LEDGER_DB of a surrounding worker session.
-        env = patch.dict(os.environ, {"HOME": str(self.user_home), "HFLOW_HOME": str(self.home)}, clear=True)
+        env = patch.dict(os.environ, {
+            "HOME": str(self.user_home), "HFLOW_HOME": str(self.home),
+            "PATH": os.environ.get("PATH", os.defpath),
+        }, clear=True)
         env.start()
         self.addCleanup(env.stop)
         # Discovery swallows exceptions, so a raising stub alone could hide a spawned CLI.
-        popen = patch.object(subprocess, "Popen", side_effect=OSError("offline test"))
-        self.popen = popen.start()
-        self.addCleanup(popen.stop)
+        self._popen_patch = patch.object(subprocess, "Popen", side_effect=OSError("offline test"))
+        self.popen = self._popen_patch.start()
+        self.addCleanup(self._popen_patch.stop)
         ms.save_catalog(_catalog(agy=(NEON, HELIUM), omp=("xai/grok-4.8", ASTRA, MINI_FAST)))
 
     def tearDown(self) -> None:
@@ -142,6 +149,31 @@ class CliDiscoverTests(RegisterTestCase):
         code, out, err = self.call("register", "--discover", "--cli", " ")
         self.assertEqual((code, out), (EXIT_INVALID_INPUT, ""))
         self.assertIn("--cli", err)
+
+    def test_discover_rejects_positional_targets(self) -> None:
+        for args in (
+            ("--discover", "agy", HELIUM),
+            ("--discover", f"agy:{HELIUM}"),
+            ("agy", HELIUM, "--discover"),
+        ):
+            with self.subTest(args=args):
+                code, out, err = self.call("register", *args)
+                self.assertEqual((code, out), (EXIT_INVALID_INPUT, ""))
+                self.assertRegex(err, r"(?i)discover")
+                self.assertFalse(self.config_path.exists())
+
+    def test_direct_registration_rejects_discovery_only_flags(self) -> None:
+        for args in (
+            ("agy", HELIUM, "--cli", "agy"),
+            ("agy", HELIUM, "--include-fast"),
+            ("agy", HELIUM, "--include-disabled"),
+            (f"agy:{HELIUM}", "--cli", "omp"),
+        ):
+            with self.subTest(args=args):
+                code, out, err = self.call("register", *args)
+                self.assertEqual((code, out), (EXIT_INVALID_INPUT, ""))
+                self.assertRegex(err, r"--cli|--include-fast|--include-disabled")
+                self.assertFalse(self.config_path.exists())
 
 
 class CliRegisterTests(RegisterTestCase):
@@ -499,6 +531,312 @@ class ConfigUiRegisterTests(RegisterTestCase):
         self.assertEqual(page.count("[banner,unregistered,adapt,"), 2, "both the executor and slot tabs show the banner")
         self.assertNotIn(HELIUM, page)
         self.assertIn(HELIUM, config_ui.render_config_html(initial_state=config_ui.get_config_state()))
+        drift_guard = page[page.find("d.kind==='new_flagship'"):page.find("function unregisteredBanner")]
+        self.assertIn("model.registrable", drift_guard)
+        self.assertNotIn("!model||model.registrable", drift_guard.replace(" ", ""))
+
+    def test_state_hides_register_for_excluded_and_alias_bound_models(self) -> None:
+        banned = "claude-opus-banned"
+        catalog = _catalog(agy=(NEON, HELIUM), omp=("xai/grok-4.8", ASTRA, MINI_FAST))
+        catalog.clis["claude"] = ms.CliCatalogEntry(
+            binary="claude", ok=True, default_model="opus",
+            models=[ms.parse_model_attributes("claude", mid) for mid in ("opus", banned, "claude-sonnet-5")],
+        )
+        ms.save_catalog(catalog)
+        self.write_config({"model_stack": {"global_exclude_patterns": [f"*{HELIUM}*", banned]}})
+        with patch.dict(os.environ, {"ANTHROPIC_DEFAULT_OPUS_MODEL": banned}):
+            state = config_ui.get_config_state()
+            executors = {row["id"]: row for row in state["executors"]}
+            agy_models = {row["model_id"]: row for row in executors["agy"]["models"]}
+            if HELIUM in agy_models:
+                self.assertIs(agy_models[HELIUM]["registrable"], False)
+            claude_models = {row["model_id"]: row for row in executors["claude"]["models"]}
+            if "opus" in claude_models:
+                self.assertIs(claude_models["opus"]["registrable"], False)
+            if banned in claude_models:
+                self.assertIs(claude_models[banned]["registrable"], False)
+            with self.assertRaisesRegex(ValueError, r"(?i)exclu|disabled|pattern"):
+                config_ui.apply_config_mutation("register_model_slot", {"cli": "agy", "model_id": HELIUM})
+            with self.assertRaisesRegex(ValueError, r"(?i)exclu|disabled|pattern|bound"):
+                config_ui.apply_config_mutation("register_model_slot", {"cli": "claude", "model_id": "opus"})
+
+    def _http(self, server, method="GET", path="/api/config", headers=(), body=None):
+        conn = http.client.HTTPConnection("127.0.0.1", server.server_port, timeout=3)
+        try:
+            conn.putrequest(method, path, skip_host=True)
+            for key, value in headers:
+                conn.putheader(key, value)
+            if body is not None:
+                conn.putheader("Content-Type", "application/json")
+                conn.putheader("Content-Length", str(len(body)))
+            conn.endheaders(body)
+            reply = conn.getresponse()
+            return reply.status, reply.read().decode("utf-8")
+        finally:
+            conn.close()
+
+    def test_http_register_requires_token_and_updates_config(self) -> None:
+        with config_ui.create_config_server(config_path=self.config_path, rules_home=self.home) as server:
+            thread = threading.Thread(target=server.serve_forever, kwargs={"poll_interval": 0.01}, daemon=True)
+            thread.start()
+            try:
+                loopback = ("Host", f"127.0.0.1:{server.server_port}")
+                origin = ("Origin", server.origin)
+                status, page = self._http(server, path="/config", headers=[loopback, origin])
+                self.assertEqual(status, 200)
+                boot = json.loads(re.search(
+                    r'<script id="bootstrap" type="application/json">(.*?)</script>', page, re.S,
+                ).group(1))
+                self.assertEqual(boot["token"], server.token)
+                payload = json.dumps({
+                    "action": "register_model_slot",
+                    "payload": {"cli": "agy", "model_id": HELIUM},
+                }).encode()
+                status, reply = self._http(server, "POST", headers=[loopback, origin], body=payload)
+                self.assertEqual(status, 403)
+                self.assertIn("Token", json.loads(reply)["error"])
+                self.assertFalse(self.config_path.exists())
+                status, reply = self._http(
+                    server, "POST",
+                    headers=[loopback, origin, ("X-Hflow-Token", "invalid")],
+                    body=payload,
+                )
+                self.assertEqual(status, 403)
+                self.assertFalse(self.config_path.exists())
+                status, reply = self._http(
+                    server, "POST",
+                    headers=[loopback, origin, ("X-Hflow-Token", boot["token"])],
+                    body=payload,
+                )
+                self.assertEqual(status, 200, reply)
+                body = json.loads(reply)
+                self.assertTrue(body["ok"])
+                self.assertEqual(self.slot(body["state"], "agy-helium")["model_id"], HELIUM)
+                self.assertEqual(self.saved_stack()["pins"]["agy-helium"], HELIUM)
+                status, reply = self._http(server, headers=[loopback])
+                self.assertEqual(status, 200)
+                state = json.loads(reply)["state"]
+                self.assertEqual(self.unregistered(state), [("omp", ASTRA)])
+            finally:
+                server.shutdown()
+                thread.join(3)
+
+    def _run_dom(self, html: str, spec: dict) -> str:
+        node_binary = shutil.which("node")
+        if not node_binary:
+            self.skipTest("Node.js is unavailable for Config Center DOM tests")
+        html_path = self.home / "config-page.html"
+        spec_path = self.home / "config-dom-spec.json"
+        html_path.write_text(html, encoding="utf-8")
+        spec_path.write_text(json.dumps(spec), encoding="utf-8")
+        self._popen_patch.stop()
+        try:
+            result = subprocess.run(
+                [node_binary, "--no-warnings", "-e", _CONFIG_DOM_HARNESS, str(html_path), str(spec_path)],
+                capture_output=True, text=True, timeout=20,
+            )
+        finally:
+            self.popen = self._popen_patch.start()
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        return result.stdout
+
+    def test_dom_click_registers_through_http_and_hides_ineligible_actions(self) -> None:
+        banned = "claude-opus-banned"
+        catalog = _catalog(agy=(NEON, HELIUM), omp=("xai/grok-4.8", ASTRA, MINI_FAST))
+        catalog.clis["claude"] = ms.CliCatalogEntry(
+            binary="claude", ok=True, default_model="opus",
+            models=[ms.parse_model_attributes("claude", mid) for mid in ("opus", banned)],
+        )
+        ms.save_catalog(catalog)
+        self.write_config({"model_stack": {"global_exclude_patterns": [banned]}})
+        with config_ui.create_config_server(config_path=self.config_path, rules_home=self.home) as server:
+            thread = threading.Thread(target=server.serve_forever, kwargs={"poll_interval": 0.01}, daemon=True)
+            thread.start()
+            try:
+                loopback = ("Host", f"127.0.0.1:{server.server_port}")
+                origin = ("Origin", server.origin)
+                status, page = self._http(server, path="/config", headers=[loopback, origin])
+                self.assertEqual(status, 200)
+                listed = self._run_dom(page, {"origin": server.origin, "op": "list"})
+                buttons = json.loads(listed)
+                self.assertTrue(any(item["text"] == "一键注册 Slot" for item in buttons))
+                helium_row = [item for item in buttons if HELIUM in item.get("row", "")]
+                self.assertTrue(
+                    any(item["text"] == "+ 注册 Slot" for item in helium_row)
+                    or any(item["text"] == "一键注册 Slot" and HELIUM in item.get("row", "") for item in buttons)
+                )
+                self.assertFalse(any(
+                    item["text"] in {"+ 注册 Slot", "注册为新 Slot"}
+                    and any(token in item.get("row", "") for token in (banned, "opus"))
+                    for item in buttons
+                ))
+                clicked = self._run_dom(page, {
+                    "origin": server.origin, "op": "click", "text": "一键注册 Slot", "model_id": HELIUM,
+                })
+                self.assertIn("已保存", clicked)
+                self.assertEqual(self.saved_stack()["pins"]["agy-helium"], HELIUM)
+            finally:
+                server.shutdown()
+                thread.join(3)
+
+        missing = config_ui.get_config_state()
+        missing["drifts"] = [{
+            "kind": "new_flagship", "cli": "agy", "target_model": "gemini-absent",
+            "severity": "info", "slot": "agy", "message": "missing",
+        }]
+        page = config_ui.render_config_html(initial_state=missing, api_token="tok")
+        listed = json.loads(self._run_dom(page, {"origin": "http://127.0.0.1", "op": "list"}))
+        self.assertFalse(any(item["text"] == "注册为新 Slot" for item in listed))
+
+
+_CONFIG_DOM_HARNESS = r'''
+const fs = require('fs');
+const html = fs.readFileSync(process.argv[1], 'utf8');
+const spec = JSON.parse(fs.readFileSync(process.argv[2], 'utf8'));
+const nativeFetch = global.fetch;
+class TokenList {
+  constructor(node){ this.node = node; }
+  toggle(name, force){
+    const parts = new Set(String(this.node.className||'').split(/\s+/).filter(Boolean));
+    const on = force===undefined ? !parts.has(name) : Boolean(force);
+    if(on) parts.add(name); else parts.delete(name);
+    this.node.className = [...parts].join(' ');
+    return on;
+  }
+}
+class El {
+  constructor(tag){
+    this.tagName = String(tag||'div').toUpperCase();
+    this.children = [];
+    this.parent = null;
+    this.attrs = {};
+    this.className = '';
+    this._text = '';
+    this.value = '';
+    this.checked = false;
+    this.disabled = false;
+    this.required = false;
+    this.readOnly = false;
+    this.type = '';
+    this.onclick = null;
+    this.onchange = null;
+    this.onsubmit = null;
+    this.inert = false;
+    this.dataset = {};
+    this.style = {};
+    this.options = [];
+    this.classList = new TokenList(this);
+  }
+  get textContent(){
+    if(this.children.length) return this.children.map(child => child.textContent).join('');
+    return this._text;
+  }
+  set textContent(value){ this._text = value==null ? '' : String(value); this.children = []; }
+  get childElementCount(){ return this.children.length; }
+  append(...nodes){
+    for(let node of nodes){
+      if(node==null || node===false) continue;
+      if(typeof node !== 'object'){
+        const text = new El('#text');
+        text._text = String(node);
+        node = text;
+      }
+      node.parent = this;
+      this.children.push(node);
+    }
+    return this;
+  }
+  replaceChildren(...nodes){
+    for(const child of this.children) child.parent = null;
+    this.children = [];
+    this.append(...nodes);
+  }
+  setAttribute(key, value){ this.attrs[key] = String(value); }
+  add(option){ this.options.push(option); this.append(option); }
+  querySelector(sel){
+    const want = String(sel||'').toLowerCase();
+    const walk = node => {
+      if(node.tagName && node.tagName.toLowerCase()===want) return node;
+      for(const child of node.children||[]){
+        const found = walk(child);
+        if(found) return found;
+      }
+      return null;
+    };
+    return walk(this);
+  }
+  focus(){}
+}
+class OptionEl extends El {
+  constructor(text, value){ super('option'); this.textContent = text; this.value = value; }
+}
+const elements = {};
+function ensure(id){
+  if(!elements[id]){ elements[id] = new El('div'); elements[id].attrs.id = id; }
+  return elements[id];
+}
+const bootMatch = html.match(/<script id="bootstrap" type="application\/json">([\s\S]*?)<\/script>/);
+const scriptMatch = html.match(/<script>\n'use strict';([\s\S]*?)<\/script><\/body>/);
+if(!bootMatch || !scriptMatch) { console.error('missing bootstrap or page script'); process.exit(1); }
+ensure('bootstrap').textContent = bootMatch[1];
+ensure('path'); ensure('nav'); ensure('notice'); ensure('content');
+global.Option = OptionEl;
+global.document = {
+  getElementById: ensure,
+  createElement: tag => new El(tag),
+};
+global.fetch = async (url, opts={}) => {
+  const target = new URL(url, spec.origin);
+  const headers = Object.assign({Host: target.host}, opts.headers||{});
+  return nativeFetch(target, {method: opts.method||'GET', headers, body: opts.body});
+};
+eval(scriptMatch[1]);
+function walk(node, visit){
+  visit(node);
+  for(const child of node.children||[]) walk(child, visit);
+}
+function rowText(node){
+  let cursor = node;
+  while(cursor){
+    if(cursor.className === 'row') return cursor.textContent;
+    cursor = cursor.parent;
+  }
+  return node.textContent;
+}
+function collectButtons(){
+  const found = [];
+  walk(ensure('content'), node => {
+    if(node.tagName === 'BUTTON') found.push({text: node.textContent, row: rowText(node)});
+  });
+  return found;
+}
+function findButton(text, modelId){
+  const buttons = [];
+  walk(ensure('content'), node => {
+    if(node.tagName==='BUTTON' && node.textContent===text) buttons.push(node);
+  });
+  if(!modelId) return buttons[0] || null;
+  return buttons.find(button => rowText(button).includes(modelId)) || null;
+}
+(async () => {
+  if(spec.op === 'list'){
+    process.stdout.write(JSON.stringify(collectButtons()));
+    return;
+  }
+  if(spec.op === 'click'){
+    const button = findButton(spec.text, spec.model_id);
+    if(!button || typeof button.onclick !== 'function'){
+      console.error('button not found: '+spec.text+' '+(spec.model_id||''));
+      process.exit(1);
+    }
+    await button.onclick();
+    process.stdout.write(ensure('notice').textContent + '\n' + JSON.stringify(collectButtons()));
+    return;
+  }
+  console.error('unknown op');
+  process.exit(1);
+})().catch(err => { console.error(err && err.stack || err); process.exit(1); });
+'''
 
 
 if __name__ == "__main__":
