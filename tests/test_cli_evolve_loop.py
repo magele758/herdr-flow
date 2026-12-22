@@ -301,6 +301,7 @@ class CliEvolveLoopTests(unittest.TestCase):
             kwargs = hook.call_args.kwargs
             self.assertEqual(kwargs["delivery_status"], "delivered")
             self.assertTrue(kwargs["delivery_inbox_sent"])
+            self.assertEqual(self.ledger.get_run("run-1")["status"], "completed")
             hook.reset_mock()
             self.invoke("deliver", "--run", "run-1", "--repo", str(self.workspace), "--plan")
             hook.assert_not_called()

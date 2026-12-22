@@ -483,10 +483,10 @@ hflow ui-verify --repo . --driver skydive --skydive-prompt "打开应用并验�
 
 ### 运行后自动审查与人工门禁演进（`hflow evolve`）
 
-- 终端态 `hflow run`、成功的 `hflow closeout --apply`（`committed` / `merged` / `pr_open` / `cleaned`）、非 `--plan` 且交付状态为终态的 `hflow deliver`（`delivered` / `failed` / `needs_human` / `aborted`），以及已完成的 v1 批次 `hflow wait` 结束后，会执行确定性运行后审查：不调用 LLM，也绝不自动落地。成功收尾会先把 run 标为 `completed` 再审查。stderr 可能打印待审提案数量，但 `HFLOW_EVOLVE_NOTIFY=off` 时不打印。`HFLOW_EVOLVE_NOTIFY` 取 `inbox`、`terminal` 或 `off`；未设置或非法值回退为 `inbox`。仅 `inbox` 会发送 Plannotator Inbox；`terminal` 只在 stderr 提示待审数量。
+- 终端态 `hflow run`、成功的 `hflow closeout --apply`（`committed` / `merged` / `pr_open` / `cleaned`）、非 `--plan` 且交付状态为终态的 `hflow deliver`（`delivered` / `failed` / `needs_human` / `aborted`），以及已完成的 v1 批次 `hflow wait` 结束后，会执行确定性运行后审查：不调用 LLM，也绝不自动落地。成功收尾会先把 run 标为 `completed` 再审查。交付会先把 run 写成 `completed` / `blocked` 再审查，以便分析读到更新后的账本。v1 批次 wait 只分析该 `batch_id` 范围内的运行。stderr 可能打印待审提案数量，但 `HFLOW_EVOLVE_NOTIFY=off` 时不打印。`HFLOW_EVOLVE_NOTIFY` 取 `inbox`、`terminal` 或 `off`；未设置或非法值回退为 `inbox`。仅 `inbox` 会发送 Plannotator Inbox；`terminal` 只在 stderr 提示待审数量。Inbox 发送失败会在审查落盘后重试，不会被去重直接丢弃。
 - 以下情况跳过运行后审查：`HFLOW_DISABLE_EVOLVE` 为 `1`/`true`/`yes`/`on`、`HFLOW_WORKER=1`、`HFLOW_REVIEW_WORKER=1`、`HFLOW_SELFTEST=1`、`--dry-run`，或 `origin=evolution`。
 - 已批准的经验最多向后续非只读简报注入 3 条约束；审计员跳过。
-- `hflow evolve status [--all]` 查看故障账本与待审提案；`recommend [--id]` 生成建议或查看单条提案；`apply [--id] [--plan|--dry-run]` 在省略 `--id` 时保留原有本机自愈，带 `--id --plan` 只预览；`export-fixture --id` 导出夹具；`dismiss --id` 在 ID 以 `prp-` 开头时驳回提案，否则把该 ID 当作故障事件并标为 `ignored`（故障 ID 形如 `inc-*`）；`snooze --id [--days]` 默认暂缓 7 天；`undo --id` 撤销已落地提案；`review [--run] [--repo] [--llm] [--runner]` 默认 runner 为 `auto`：未加 `--llm` 时只做 Layer A 分析；`--llm` 启用只读 LLM 审查，并要求返回经证据包校验的 `evo.review/1` JSON 发现；`--plan` 跳过 LLM 仅预览。
+- `hflow evolve status [--all]` 查看故障账本与待审提案；`recommend [--id]` 生成建议或查看单条提案；`apply [--id] [--plan|--dry-run]` 在省略 `--id` 时保留原有本机自愈，带 `--id --plan` 只预览；`export-fixture --id` 导出夹具；`dismiss --id` 在 ID 以 `prp-` 开头时驳回提案，否则把该 ID 当作故障事件并标为 `ignored`（故障 ID 形如 `inc-*`）；`snooze --id [--days]` 默认暂缓 7 天；`undo --id` 撤销已落地提案，并按备份还原 rule、fixture、`evolve_apply`、`config_fix` 与 `code_fix`；备份文件缺失时撤销失败。后续运行会按落地前成功率基线评估已应用提案（最多 20 次运行 / 45 天），判定回退时会撤销仍生效的变更。`review [--run] [--repo] [--llm] [--runner]` 默认 runner 为 `auto`：未加 `--llm` 时只做 Layer A 分析；`--llm` 启用只读 LLM 审查，并要求返回经证据包校验的 `evo.review/1` JSON 发现；仅当审查 Agent 成功退出时才接受发现；`--plan` 跳过 LLM 仅预览。
 
 ### L0–L3 阶梯自检与自进化
 

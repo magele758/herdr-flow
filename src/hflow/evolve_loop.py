@@ -11,8 +11,10 @@ import os
 from pathlib import Path
 import shlex
 import shutil
+import sqlite3
 import subprocess
 import time
+import uuid
 from typing import Any, Callable, Iterator, Mapping, Sequence
 
 from .contracts import (
@@ -244,6 +246,23 @@ def _queue_locked(home: Path | None, *, write: bool = False, create: bool = Fals
             if write: _atomic_json(_queue_path(home), _merge_queue(data))
             fcntl.flock(lock.fileno(), fcntl.LOCK_UN)
 def _now() -> float: return time.time()
+def _safe_float(value: Any, default: float = 0.0) -> float:
+    try:
+        if value is None or value == "":
+            return default
+        return float(value)
+    except (TypeError, ValueError):
+        return default
+def _json_obj(value: Any) -> dict[str, Any]:
+    if isinstance(value, dict):
+        return dict(value)
+    if isinstance(value, str) and value.strip():
+        try:
+            parsed = json.loads(value)
+            return parsed if isinstance(parsed, dict) else {}
+        except (TypeError, ValueError):
+            return {}
+    return {}
 def _parse_time(value: Any) -> float:
     if isinstance(value,(int,float)): return float(value)
     text = str(value or "").strip()
@@ -335,7 +354,7 @@ def _run_metrics(ledger: Any, run_id: str, run: Mapping[str,Any]|None=None) -> d
     except (OSError,ValueError,TypeError):
         stale_pins=0
     return {"run_id":run_id,"wall_duration_secs":round(wall,3),"attempt_count":len(attempts),
-            "wasted_retries":len(retry),"wasted_retry_secs":round(sum(float(e.get("duration_secs") or e.get("duration") or 0) for e in retry),3),
+            "wasted_retries":len(retry),"wasted_retry_secs":round(sum(_safe_float(e.get("duration_secs") or e.get("duration") or 0) for e in retry),3),
             "failover_count":len(failovers),"qa_rounds":len(qa),"qa_exhausted":any("exhaust" in str(e.get("type") or "").lower() for e in events),
             "parallel_utilization":round(min(1.0, len(slots or attempts) / max(1, len(attempts))),3),
             "duplicate_briefing_items":len(texts)-len(set(texts)) if texts else 0,"stale_pins":stale_pins,"execution_ok":ok,
@@ -350,6 +369,48 @@ def _impact(kind: str, finding: Mapping[str,Any]|None=None) -> tuple[float,dict[
     parts={"attribution":val("attribution",.75),"cost":val("cost",.6 if kind in {"wasted_retry","qa_churn","runner_failover"} else .4),
            "scope":val("scope",.5),"severity":val("severity",.6),"fixability":val("fixability",.7)}
     return round(100*parts["attribution"]*(0.4*parts["cost"]+0.3*parts["scope"]+0.2*parts["severity"]+0.1*parts["fixability"]),1),parts
+def _run_batch_id(run: Mapping[str, Any]) -> str:
+    direct = str(run.get("batch_id") or "").strip()
+    if direct:
+        return direct
+    for key in ("summary", "spec"):
+        found = str(_json_obj(run.get(key)).get("batch_id") or "").strip()
+        if found:
+            return found
+    return ""
+def _batch_member_run_ids(ledger: Any, batch_id: str) -> set[str]:
+    want = str(batch_id or "").strip()
+    ids: set[str] = set()
+    if not want:
+        return ids
+    for row in _ledger_rows(ledger, "runner_telemetry", limit=1000):
+        if str(row.get("scope_id") or "") == want:
+            rid = str(row.get("run_id") or "").strip()
+            if rid:
+                ids.add(rid)
+    attempts: list[dict[str, Any]] = []
+    query = getattr(ledger, "query", None)
+    if callable(query):
+        try:
+            attempts = [_record_from(x) for x in list(query("attempts") or [])]
+        except Exception:
+            attempts = []
+    if not attempts:
+        connect = getattr(ledger, "_connect", None)
+        if callable(connect):
+            try:
+                with connect() as db:
+                    attempts = [dict(row) for row in db.execute("SELECT run_id, attempt_id FROM attempts").fetchall()]
+            except Exception:
+                attempts = []
+    prefix = f"v1:{want}:"
+    for row in attempts:
+        aid = str(row.get("attempt_id") or "")
+        if aid.startswith(prefix) or str(row.get("batch_id") or "") == want:
+            rid = str(row.get("run_id") or "").strip()
+            if rid:
+                ids.add(rid)
+    return ids
 def analyze_run_evolution(ledger: Any, *, run_id: str="", batch_id: str="", repo_path: str="", formation: str="", terminal_status: str="", days: int=7, limit: int=200, include_live: bool=False) -> dict[str,Any]:
     runs=_ledger_rows(ledger,"runs",limit=limit)
     selected=None
@@ -360,12 +421,15 @@ def analyze_run_evolution(ledger: Any, *, run_id: str="", batch_id: str="", repo
             selected=_record_from(fetched) if fetched else {"run_id":run_id,"repo_path":repo_path,"status":terminal_status,"formation":formation}
         if selected and not any(str(r.get("run_id"))==run_id for r in runs):
             runs=list(runs)+[selected]
+    if batch_id:
+        members=_batch_member_run_ids(ledger, batch_id)
+        runs=[r for r in runs if _run_batch_id(r)==str(batch_id) or str(r.get("run_id") or "") in members or str(r.get("run_id") or "")==str(batch_id) or (run_id and str(r.get("run_id") or "")==run_id)]
     if repo_path:
         runs=[r for r in runs if str(r.get("repo_path") or "")==repo_path or (run_id and str(r.get("run_id") or "")==run_id)]
-    if formation:
+    if formation and not batch_id:
         want=str(formation)
         runs=[r for r in runs if str(r.get("resolved_mode") or r.get("formation") or "")==want or (run_id and str(r.get("run_id") or "")==run_id)]
-    if terminal_status:
+    if terminal_status and not batch_id:
         want_status=str(terminal_status).lower()
         runs=[r for r in runs if str(r.get("status") or "").lower()==want_status or (run_id and str(r.get("run_id") or "")==run_id)]
     if not include_live:
@@ -413,7 +477,7 @@ def parse_and_validate_review_json(raw_text: str, evidence_packet: Mapping[str,A
     clean=[]
     for item in findings:
         if not isinstance(item,dict) or not isinstance(item.get("evidence"),list) or not item.get("evidence") or not isinstance(item.get("counter_evidence"),list) or not item.get("counter_evidence"): continue
-        if any(not isinstance(e,Mapping) or str(e.get("id")) not in packet or str(e.get("quote") or "") not in packet[str(e.get("id"))] for e in item["evidence"]): continue
+        if any((not isinstance(e,Mapping)) or str(e.get("id")) not in packet or not str(e.get("quote") or "").strip() or str(e.get("quote") or "") not in packet[str(e.get("id"))] for e in item["evidence"]): continue
         finding=dict(item); finding["impact_score"],finding["impact_breakdown"]=_impact(str(finding.get("kind") or "finding"),finding); clean.append(finding)
     out=dict(value); out["findings"]=clean; return out
 def _pending(queue: Mapping[str,Any]) -> list[dict[str,Any]]:
@@ -428,61 +492,82 @@ def maybe_run_post_run_review(ledger: Any, *, run_id: str="", batch_id: str="", 
     if suppressed:return {"reviewed":False,"suppressed":True,"reason":reason}
     status=str(terminal_status or closeout_status or delivery_status or "").lower()
     if status in _NON_TERMINAL or (status and status not in _TERMINAL): return {"reviewed":False,"skipped":True,"reason":"non_terminal"}
+    try:
+        evaluate_applied_outcomes(ledger)
+    except Exception:
+        pass
     analysis=analyze_run_evolution(ledger,run_id=run_id,batch_id=batch_id,repo_path=repo_path,formation=formation,terminal_status=terminal_status or closeout_status or delivery_status)
     idem=hashlib.sha256(_canonical({"run_id":run_id,"batch_id":batch_id,"delivery_id":delivery_id,"analysis":analysis}).encode()).hexdigest()
     home=evolve_home_for_ledger(ledger)
     with _queue_locked(home,write=True,create=True) as queue:
-        if idem in queue["reviews"]: return {"reviewed":False,"deduped":True,"idempotency_key":idem}
-        queue["reviews"][idem]={"idempotency_key":idem,"run_id":run_id,"created_at":_now(),"analysis":analysis}
-        if len(queue["reviews"]) > 200:
-            old=sorted(queue["reviews"].items(), key=lambda item: float(item[1].get("created_at") or 0))
-            for key,_ in old[:-200]: queue["reviews"].pop(key, None)
-        surfaced=[]; existing=queue["proposals"]
-        for signal in analysis.get("signals",[])[:DEFAULT_MAX_NEW_PROPOSALS]:
-            pid=_stable_proposal_id(signal.get("kind","finding"),signal.get("signal",""),signal.get("key",""),signal.get("scope",""))
-            if pid in existing or signal.get("key") in queue.get("dismissed_keys",[]): continue
-            if len(_pending(queue))+len(surfaced)>=DEFAULT_MAX_PENDING_PROPOSALS: break
-            signal_kind=str(signal.get("kind") or "finding")
-            mapped=_canonical_proposal_kind(signal_kind, signal)
-            p={"id":pid,"kind":mapped,"signal_kind":signal_kind,"signal":signal.get("signal",""),"key":signal.get("key",""),"scope":signal.get("scope",""),"summary":signal.get("summary",""),"text":signal.get("summary",""),"evidence":signal.get("evidence",[]),"impact_score":signal.get("impact_score",0.0),"impact_breakdown":signal.get("impact_breakdown",{}),"status":"pending","created_at":_now(),"last_seen_at":_now(),"quota_only":False}
-            if signal.get("incident_id"): p["incident_id"]=signal.get("incident_id")
-            if signal.get("fingerprint"): p["fingerprint"]=signal.get("fingerprint")
-            existing[pid]=p; surfaced.append(p)
+        already=idem in queue["reviews"]
+        surfaced=[]
+        if not already:
+            queue["reviews"][idem]={"idempotency_key":idem,"run_id":run_id,"created_at":_now(),"analysis":analysis}
+            if len(queue["reviews"]) > 200:
+                old=sorted(queue["reviews"].items(), key=lambda item: float(item[1].get("created_at") or 0))
+                for key,_ in old[:-200]: queue["reviews"].pop(key, None)
+            existing=queue["proposals"]
+            for signal in analysis.get("signals",[])[:DEFAULT_MAX_NEW_PROPOSALS]:
+                pid=_stable_proposal_id(signal.get("kind","finding"),signal.get("signal",""),signal.get("key",""),signal.get("scope",""))
+                if pid in existing or signal.get("key") in queue.get("dismissed_keys",[]): continue
+                if len(_pending(queue))+len(surfaced)>=DEFAULT_MAX_PENDING_PROPOSALS: break
+                signal_kind=str(signal.get("kind") or "finding")
+                mapped=_canonical_proposal_kind(signal_kind, signal)
+                p={"id":pid,"kind":mapped,"signal_kind":signal_kind,"signal":signal.get("signal",""),"key":signal.get("key",""),"scope":signal.get("scope",""),"summary":signal.get("summary",""),"text":signal.get("summary",""),"evidence":signal.get("evidence",[]),"impact_score":signal.get("impact_score",0.0),"impact_breakdown":signal.get("impact_breakdown",{}),"status":"pending","created_at":_now(),"last_seen_at":_now(),"quota_only":False}
+                if signal.get("incident_id"): p["incident_id"]=signal.get("incident_id")
+                if signal.get("fingerprint"): p["fingerprint"]=signal.get("fingerprint")
+                existing[pid]=p; surfaced.append(p)
         pending=_pending(queue); actionable=[p for p in pending if not p.get("quota_only")]
         mode=resolve_notify_mode(env)
-        if actionable and stderr_fn and mode!="off": stderr_fn(f"evolve review: {len(actionable)} pending proposal(s)")
+        if actionable and stderr_fn and mode!="off" and not already: stderr_fn(f"evolve review: {len(actionable)} pending proposal(s)")
         note=queue["notifications"]; now=_now()
         history=note.get("history") if isinstance(note.get("history"),list) else []
         previous=history[-1] if history and isinstance(history[-1],dict) else {}
         previous_keys=set(previous.get("keys") or [])
         current_keys={str(p.get("id")) for p in actionable}
-        eligible=not history or bool(current_keys-previous_keys) or len(actionable)>=2*max(1,int(previous.get("count") or 1)) or now-float(note.get("last_sent_at") or 0)>=EVOLVE_INBOX_REMIND_SECS
-        notify=bool(actionable) and eligible and mode=="inbox" and not delivery_inbox_sent and now>=float(note.get("retry_after") or 0) and now-float(note.get("last_sent_at") or 0)>=EVOLVE_INBOX_COOLDOWN_SECS
+        retry_due=now>=float(note.get("retry_after") or 0)
+        failed_before=float(note.get("retry_after") or 0)>0 or (already and not history and float(note.get("last_sent_at") or 0)<=0)
+        eligible=not history or bool(current_keys-previous_keys) or len(actionable)>=2*max(1,int(previous.get("count") or 1)) or now-float(note.get("last_sent_at") or 0)>=EVOLVE_INBOX_REMIND_SECS or failed_before
+        cooldown_ok=failed_before or now-float(note.get("last_sent_at") or 0)>=EVOLVE_INBOX_COOLDOWN_SECS
+        notify=bool(actionable) and eligible and mode=="inbox" and not delivery_inbox_sent and retry_due and cooldown_ok
+        notified=False
         if notify:
             try:
                 sender=send_inbox_fn or send_proposal_inbox_card
                 result=sender(actionable[:EVOLVE_INBOX_MAX_ITEMS],generation=idem,project_path=repo_path,run_cmd=run_cmd,plannotator_bin=plannotator_bin)
-                if result.get("ok",result.get("sent",False)): note["last_sent_at"]=now; note["retry_after"]=0.0; note.setdefault("history",[]).append({"at":now,"generation":idem,"count":len(actionable),"keys":sorted(current_keys)})
+                if result.get("ok",result.get("sent",False)):
+                    note["last_sent_at"]=now; note["retry_after"]=0.0; note.setdefault("history",[]).append({"at":now,"generation":idem,"count":len(actionable),"keys":sorted(current_keys)}); notified=True
                 else: note["retry_after"]=now+EVOLVE_INBOX_RETRY_SECS
             except Exception: note["retry_after"]=now+EVOLVE_INBOX_RETRY_SECS
-        return {"reviewed":True,"idempotency_key":idem,"analysis":analysis,"proposals":surfaced,"pending":pending,"notified":notify}
+        if already:
+            return {"reviewed":False,"deduped":True,"idempotency_key":idem,"pending":pending,"notified":notified}
+        return {"reviewed":True,"idempotency_key":idem,"analysis":analysis,"proposals":surfaced,"pending":pending,"notified":notified}
 def run_explicit_review(ledger: Any, *, run_id: str="", repo_path: str="", use_llm: bool=False, runner: str="auto", plan: bool=False, source_repo: Path|None=None, timeout_secs: int=300) -> dict[str,Any]:
     report=analyze_run_evolution(ledger,run_id=run_id,repo_path=repo_path)
     if plan or not use_llm:return {"ok":True,"plan":bool(plan),"layer_a":report,"findings":report.get("signals",[])}
     try:
         from . import retro
-        retro_dir=evolve_dir(evolve_home_for_ledger(ledger))
+        retro_dir=evolve_dir(evolve_home_for_ledger(ledger))/"reviews"/f"rev-{uuid.uuid4().hex[:12]}"
         retro_dir.mkdir(parents=True, exist_ok=True)
         packet_path=retro_dir/"evolve-review-packet.json"
         _atomic_json(packet_path, report)
         result=retro.run_retro_agent(ledger,report,{"retro_dir":str(retro_dir),"report_json":str(packet_path)},mode="review",runner=runner,source_repo=source_repo,timeout_secs=timeout_secs,review_json=True)
+        agent_ok=bool(result.get("ok")) and int(result.get("returncode") or 0)==0
+        if not agent_ok:
+            return {"ok":False,"error":str(result.get("error") or "review_agent_failed"),"layer_a":report,"agent":{k:result.get(k) for k in ("review_path","runner","returncode","ok") if k in result}}
         raw=_review_text_from_agent(result)
-        if not raw: return result
+        if not raw: return {"ok":False,"error":"empty_review","layer_a":report,"agent":result}
         parsed=parse_and_validate_review_json(raw,report.get("evidence_packet",{}))
         parsed["ok"]=True; parsed["layer_a"]=report; parsed["agent"]= {k:result.get(k) for k in ("review_path","runner","returncode") if k in result}
+        parsed["review_dir"]=str(retro_dir)
         return parsed
     except Exception as exc:return {"ok":False,"error":str(exc),"layer_a":report}
 def list_proposals(ledger: Any, *, include_all: bool=False, home: Path|None=None) -> dict[str,Any]:
+    try:
+        evaluate_applied_outcomes(ledger, home=home)
+    except Exception:
+        pass
     with _queue_locked(home or evolve_home_for_ledger(ledger),write=True,create=True) as queue:
         proposals=list(queue.get("proposals",{}).values()); proposals=proposals if include_all else [p for p in proposals if str(p.get("status") or "pending") in {"pending","snoozed"}]
         proposals.sort(key=lambda p:(-float(p.get("impact_score") or 0),str(p.get("id") or "")))
@@ -493,6 +578,54 @@ def list_proposals(ledger: Any, *, include_all: bool=False, home: Path|None=None
 def inspect_proposal(ledger: Any, proposal_id: str, *, home: Path|None=None) -> dict[str,Any]:
     with _queue_locked(home or evolve_home_for_ledger(ledger),create=True) as queue:return {"proposal":queue.get("proposals",{}).get(proposal_id),"found":proposal_id in queue.get("proposals",{})}
 def _backup_path(home: Path,op_id: str)->Path:return evolve_dir(home)/EVOLVE_BACKUPS_DIRNAME/op_id
+def _unique_paths(paths: Sequence[Path]) -> list[Path]:
+    seen: set[str] = set(); out: list[Path] = []
+    for item in paths:
+        path = Path(item)
+        key = str(path)
+        if not key or key in seen:
+            continue
+        seen.add(key); out.append(path)
+    return out
+def _proposal_declared_paths(proposal: Mapping[str, Any]) -> list[Path]:
+    found: list[Path] = []
+    raw_path = proposal.get("path")
+    if raw_path:
+        found.append(Path(str(raw_path)))
+    for key in ("paths", "files", "targets", "backup_paths"):
+        value = proposal.get(key) or []
+        if isinstance(value, (str, Path)):
+            value = [value]
+        if isinstance(value, Sequence):
+            for item in value:
+                if item:
+                    found.append(Path(str(item)))
+    command = proposal.get("command")
+    tokens = [str(x) for x in command] if isinstance(command, (list, tuple)) else shlex.split(str(command or ""))
+    for token in tokens:
+        if "/" in token or token.endswith((".json", ".py", ".md", ".toml", ".yml", ".yaml")):
+            candidate = Path(token)
+            if candidate.exists() or candidate.parent.exists():
+                found.append(candidate)
+    return _unique_paths(found)
+def _evolve_apply_backup_files(ledger: Any, home: Path) -> list[Path]:
+    files: list[Path] = [home / "model-catalog.json", home / "adapt" / "caps.json", hflow_home() / "model-catalog.json", hflow_home() / "adapt" / "caps.json"]
+    db = getattr(ledger, "db_path", None)
+    if db:
+        path = Path(str(db))
+        files.extend([path, Path(str(path) + "-wal"), Path(str(path) + "-shm")])
+    return _unique_paths(files)
+def _backup_sqlite(src: Path, dest: Path) -> None:
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    source = sqlite3.connect(str(src))
+    try:
+        target = sqlite3.connect(str(dest))
+        try:
+            source.backup(target)
+        finally:
+            target.close()
+    finally:
+        source.close()
 def _make_backup(home: Path,op_id: str,files: Sequence[Path])->dict[str,Any]:
     evo=evolve_dir(home); _assert_safe_under(evo, _home_root(home) if home is not None else evo.parent)
     root=_backup_path(home,op_id)
@@ -504,11 +637,32 @@ def _make_backup(home: Path,op_id: str,files: Sequence[Path])->dict[str,Any]:
         if src.is_symlink() or (src.parent.exists() and src.parent.is_symlink()):
             raise OSError(f"unsafe evolution path: {src}")
         if src.exists() and src.is_file():
-            dest=root/"files"/str(len(records)); dest.parent.mkdir(parents=True,exist_ok=True); shutil.copy2(src,dest, follow_symlinks=False)
-            records.append({"source":str(src),"backup":str(dest),"sha256":hashlib.sha256(src.read_bytes()).hexdigest(),"existed":True})
+            dest=root/"files"/str(len(records)); dest.parent.mkdir(parents=True,exist_ok=True)
+            if src.suffix == ".db" or src.name.endswith(".db"):
+                _backup_sqlite(src, dest)
+            else:
+                shutil.copy2(src,dest, follow_symlinks=False)
+            records.append({"source":str(src),"backup":str(dest),"sha256":hashlib.sha256(dest.read_bytes()).hexdigest(),"existed":True})
         else:
             records.append({"source":str(src),"backup":"","sha256":"","existed":False})
     meta={"op_id":op_id,"files":records,"created_at":_now(),"pruned":False}; _atomic_json(root/"meta.json",meta); return meta
+def _stamp_applied_hashes(home: Path, op_id: str) -> None:
+    meta_path = _backup_path(home, op_id) / "meta.json"
+    if not meta_path.exists():
+        return
+    try:
+        meta = json.loads(meta_path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return
+    for item in meta.get("files") or []:
+        src = Path(str(item.get("source") or ""))
+        if src.exists() and src.is_file() and not src.is_symlink():
+            item["applied_sha256"] = hashlib.sha256(src.read_bytes()).hexdigest()
+            item["applied_existed"] = True
+        else:
+            item["applied_sha256"] = ""
+            item["applied_existed"] = bool(src.exists())
+    _atomic_json(meta_path, meta)
 def _rule_target(root: Path, proposal: Mapping[str,Any]) -> Path:
     pack=str(proposal.get("pack") or proposal.get("pack_name") or "").strip()
     if not pack or any(ch not in "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_-" for ch in pack):
@@ -535,43 +689,76 @@ def _run_fix_command(command: Any, run_cmd: Any=None) -> dict[str,Any]:
         proc=runner(argv)
     code=int(getattr(proc, "returncode", 1) or 0)
     return {"ok": code==0, "returncode": code, "stdout": str(getattr(proc, "stdout", "") or "")[-2000:], "stderr": str(getattr(proc, "stderr", "") or "")[-2000:], "command": argv}
+def _claim_proposal(root: Path, proposal_id: str, op_id: str) -> tuple[dict[str, Any] | None, dict[str, Any] | None]:
+    with _queue_locked(root, write=True, create=True) as queue:
+        proposal = queue.get("proposals", {}).get(proposal_id)
+        if not proposal:
+            return None, {"ok": False, "error": "proposal_not_found", "proposal_id": proposal_id}
+        status = str(proposal.get("status") or "pending")
+        if status not in _APPROVABLE_STATUSES:
+            return None, {"ok": False, "error": "proposal_not_pending", "proposal_id": proposal_id, "status": status}
+        snapshot = dict(proposal)
+        proposal.update({"status": "applying", "apply_op_id": op_id})
+        return snapshot, None
+def _unclaim_proposal(root: Path, proposal_id: str) -> None:
+    with _queue_locked(root, write=True, create=True) as queue:
+        current = queue.get("proposals", {}).get(proposal_id) or {}
+        if str(current.get("status") or "") == "applying":
+            current["status"] = "pending"
+            current.pop("apply_op_id", None)
+def _finalize_applied(root: Path, proposal_id: str, op_id: str, kind: str, extra: Mapping[str, Any] | None = None) -> dict[str, Any] | None:
+    with _queue_locked(root, write=True, create=True) as queue:
+        current = queue.get("proposals", {}).get(proposal_id) or {}
+        if str(current.get("status") or "") != "applying":
+            return {"ok": False, "error": "proposal_not_pending", "proposal_id": proposal_id, "status": current.get("status")}
+        update = {"status": "applied", "backup_op_id": op_id, "applied_at": _now(), "kind": kind}
+        if extra:
+            update.update(dict(extra))
+        queue["proposals"][proposal_id].update(update)
+        queue.setdefault("backups", {})[op_id] = {"op_id": op_id, "created_at": _now()}
+    return None
 def approve_proposal(ledger: Any, proposal_id: str, *, plan: bool=False, out_dir: str="", actor: str="user", home: Path|None=None, which: Callable[[str],str|None]|None=None, run_cmd: Any=None)->dict[str,Any]:
     root=home or evolve_home_for_ledger(ledger)
     if plan:return {"ok":True,"plan":True,"proposal_id":proposal_id}
-    with _queue_locked(root,create=True) as queue: proposal=queue.get("proposals",{}).get(proposal_id)
-    if not proposal:return {"ok":False,"error":"proposal_not_found","proposal_id":proposal_id}
-    status=str(proposal.get("status") or "pending")
-    if status not in _APPROVABLE_STATUSES:
-        return {"ok":False,"error":"proposal_not_pending","proposal_id":proposal_id,"status":status}
-    op_id="op-"+hashlib.sha256((proposal_id+str(_now())).encode()).hexdigest()[:12]; result={"ok":True,"proposal_id":proposal_id,"op_id":op_id,"actor":actor}; kind=_canonical_proposal_kind(str(proposal.get("kind") or ""), proposal)
+    op_id="op-"+hashlib.sha256((proposal_id+str(_now())+uuid.uuid4().hex).encode()).hexdigest()[:12]
+    proposal, claim_error = _claim_proposal(root, proposal_id, op_id)
+    if claim_error:
+        return claim_error
+    assert proposal is not None
+    result={"ok":True,"proposal_id":proposal_id,"op_id":op_id,"actor":actor}; kind=_canonical_proposal_kind(str(proposal.get("kind") or ""), proposal)
     try:
         if kind=="lesson":
             text=str(proposal.get("text") or proposal.get("summary") or ""); lid=proposal.get("lesson_id") or _lesson_id(text,str(proposal.get("hint") or ""))
             with _queue_locked(root,write=True,create=True) as queue:
-                current=queue["proposals"].get(proposal_id) or {}
-                if str(current.get("status") or "pending") not in _APPROVABLE_STATUSES:
-                    return {"ok":False,"error":"proposal_not_pending","proposal_id":proposal_id,"status":current.get("status")}
                 queue["lessons"][lid]={"id":lid,"text":text,"hint":str(proposal.get("hint") or "verify focused tests"),"repo_path":proposal.get("repo_path") or proposal.get("scope") or "","role":proposal.get("role") or "","formation":proposal.get("formation") or "","paths":list(proposal.get("paths") or []),"active":True,"created_at":_now()}
-                queue["proposals"][proposal_id].update({"status":"applied","backup_op_id":op_id,"lesson_id":lid,"applied_at":_now(),"kind":"lesson"})
+            failed=_finalize_applied(root, proposal_id, op_id, "lesson", {"lesson_id": lid})
+            if failed:
+                _unclaim_proposal(root, proposal_id)
+                return failed
             return result|{"lesson_id":lid}
         if kind=="fixture":
             from . import selftest
             path=selftest.export_incident_fixture(ledger,str(proposal.get("incident_id") or ""),Path(out_dir or root/"fixtures")); _make_backup(root,op_id,[Path(path)]); result["path"]=str(path)
         elif kind=="evolve_apply":
             from . import selftest
+            _make_backup(root, op_id, _evolve_apply_backup_files(ledger, root))
             applied=selftest.apply_local_evolution(ledger,which=which,run_cmd=run_cmd); result["apply"]=applied
             if not applied.get("ok"):
+                _unclaim_proposal(root, proposal_id)
                 return {"ok":False,"error":"evolve_apply_failed","proposal_id":proposal_id,"apply":applied}
-            _make_backup(root,op_id,[])
         elif kind == "rule":
             try:
                 target=_rule_target(root, proposal)
             except ValueError:
+                _unclaim_proposal(root, proposal_id)
                 return {"ok":False,"error":"invalid_rule_pack"}
             except OSError as exc:
+                _unclaim_proposal(root, proposal_id)
                 return {"ok":False,"error":"unsafe_rule_path","detail":str(exc)}
             payload=proposal.get("rule") or proposal.get("data")
-            if not isinstance(payload,dict): return {"ok":False,"error":"invalid_rule_payload"}
+            if not isinstance(payload,dict):
+                _unclaim_proposal(root, proposal_id)
+                return {"ok":False,"error":"invalid_rule_payload"}
             _make_backup(root,op_id,[target])
             target.parent.mkdir(parents=True,exist_ok=True)
             _assert_safe_under(target, root)
@@ -579,18 +766,26 @@ def approve_proposal(ledger: Any, proposal_id: str, *, plan: bool=False, out_dir
             temp.write_text(json.dumps(payload,ensure_ascii=False,sort_keys=True,indent=2)+"\n",encoding="utf-8")
             os.replace(temp,target); result["path"]=str(target)
         elif kind in {"config_fix","code_fix"}:
+            declared=_proposal_declared_paths(proposal)
+            if not declared:
+                _unclaim_proposal(root, proposal_id)
+                return {"ok":False,"error":"missing_backup_paths","proposal_id":proposal_id}
+            _make_backup(root, op_id, declared)
             ran=_run_fix_command(proposal.get("command"), run_cmd=run_cmd)
             result["command"]=ran.get("command"); result["fix"]=ran
             if not ran.get("ok"):
+                _unclaim_proposal(root, proposal_id)
                 return {"ok":False,"error":"fix_command_failed","proposal_id":proposal_id,"fix":ran}
-            _make_backup(root,op_id,[])
-        else:return {"ok":False,"error":"unsupported_proposal_kind","kind":kind}
-    except Exception as exc:return {"ok":False,"error":str(exc),"proposal_id":proposal_id}
-    with _queue_locked(root,write=True,create=True) as queue:
-        current=queue["proposals"].get(proposal_id) or {}
-        if str(current.get("status") or "pending") not in _APPROVABLE_STATUSES:
-            return {"ok":False,"error":"proposal_not_pending","proposal_id":proposal_id,"status":current.get("status")}
-        queue["proposals"][proposal_id].update({"status":"applied","backup_op_id":op_id,"applied_at":_now(),"kind":kind}); queue.setdefault("backups",{})[op_id]={"op_id":op_id,"created_at":_now()}
+        else:
+            _unclaim_proposal(root, proposal_id)
+            return {"ok":False,"error":"unsupported_proposal_kind","kind":kind}
+        _stamp_applied_hashes(root, op_id)
+    except Exception as exc:
+        _unclaim_proposal(root, proposal_id)
+        return {"ok":False,"error":str(exc),"proposal_id":proposal_id}
+    failed=_finalize_applied(root, proposal_id, op_id, kind)
+    if failed:
+        return failed
     return result
 def snooze_proposal(ledger: Any, proposal_id: str, *, days: int=DEFAULT_SNOOZE_DAYS, reason: str="", plan: bool=False, actor: str="user", home: Path|None=None)->dict[str,Any]:
     if plan:return {"ok":True,"plan":True,"proposal_id":proposal_id,"days":days}
@@ -636,29 +831,45 @@ def undo_proposal(ledger: Any, proposal_id: str, *, plan: bool=False, actor: str
             queue["proposals"][proposal_id]["status"]="reverted"
         return {"ok":True,"proposal_id":proposal_id,"lesson_disabled":lid}
     meta_path=_backup_path(root,op_id)/"meta.json"
-    if not meta_path.exists():return {"ok":False,"error":"backup_not_found"}
-    try:meta=json.loads(meta_path.read_text(encoding="utf-8"))
-    except (OSError,ValueError):return {"ok":False,"error":"invalid_backup"}
+    if not op_id or not meta_path.exists():return {"ok":False,"error":"backup_not_found"}
+    try:
+        _assert_safe_under(meta_path, evolve_dir(root))
+        meta=json.loads(meta_path.read_text(encoding="utf-8"))
+    except OSError:
+        return {"ok":False,"error":"unsafe_restore_path","path":str(meta_path)}
+    except (ValueError, TypeError):
+        return {"ok":False,"error":"invalid_backup"}
+    files=meta.get("files") if isinstance(meta.get("files"), list) else []
+    kind=""
+    with _queue_locked(root,create=True) as queue:
+        kind=str((queue.get("proposals",{}).get(proposal_id) or {}).get("kind") or "")
+    if not files and kind in {"evolve_apply","config_fix","code_fix","rule","fixture"}:
+        return {"ok":False,"error":"empty_backup","proposal_id":proposal_id}
     restored=[]
-    for item in meta.get("files",[]):
+    for item in files:
         src,backup=Path(item.get("source","")),Path(item.get("backup",""))
-        try:
-            _assert_safe_under(src, root)
-        except OSError:
-            return {"ok":False,"error":"unsafe_restore_path","path":str(src)}
-        if src.is_symlink() or (backup and backup.exists() and backup.is_symlink()):
+        if src.is_symlink() or (str(backup) and backup.exists() and backup.is_symlink()):
             return {"ok":False,"error":"unsafe_restore_path","path":str(src)}
         existed=item.get("existed", True if item.get("backup") else False)
+        if existed:
+            if not item.get("backup") or not backup.exists():
+                return {"ok":False,"error":"backup_missing","path":str(src)}
+            try:
+                _assert_safe_under(backup, evolve_dir(root))
+            except OSError:
+                return {"ok":False,"error":"unsafe_restore_path","path":str(backup)}
+        applied_sha=str(item.get("applied_sha256") or "")
+        current_sha=hashlib.sha256(src.read_bytes()).hexdigest() if src.exists() and src.is_file() else ""
+        if applied_sha and current_sha and current_sha != applied_sha and current_sha != str(item.get("sha256") or ""):
+            return {"ok":False,"error":"modified_externally","path":str(src)}
         if not existed:
             if src.exists() or src.is_symlink():
                 if src.is_symlink() or not src.is_file():
                     return {"ok":False,"error":"unsafe_restore_path","path":str(src)}
                 src.unlink(); restored.append(str(src))
             continue
-        if src.exists() and hashlib.sha256(src.read_bytes()).hexdigest()!=item.get("sha256"):return {"ok":False,"error":"modified_externally","path":str(src)}
-        if backup.exists():
-            _assert_safe_under(backup, evolve_dir(root))
-            src.parent.mkdir(parents=True,exist_ok=True);shutil.copy2(backup,src, follow_symlinks=False);restored.append(str(src))
+        src.parent.mkdir(parents=True,exist_ok=True)
+        shutil.copy2(backup,src, follow_symlinks=False); restored.append(str(src))
     with _queue_locked(root,write=True,create=True) as queue:queue["proposals"][proposal_id]["status"]="reverted"
     return {"ok":True,"proposal_id":proposal_id,"restored":restored}
 def _beta_pdf(x: float,a: float,b: float)->float:
@@ -670,20 +881,50 @@ def _beta_cdf(x: float,a: float,b: float,steps: int=400)->float:
     h=x/steps; total=_beta_pdf(1e-7,a,b)+_beta_pdf(x,a,b)
     for i in range(1,steps):total+=(4 if i%2 else 2)*_beta_pdf(i*h,a,b)
     return max(0.0,min(1.0,total*h/3))
+def _run_success(row: Mapping[str, Any]) -> bool:
+    return str(row.get("status") or "").lower() in {"completed","delivered","done"}
+def _success_rate(rows: Sequence[Mapping[str, Any]]) -> float:
+    if not rows:
+        return 0.5
+    successes=sum(1 for row in rows if _run_success(row))
+    return (successes+1)/(len(rows)+2)
 def evaluate_applied_outcomes(ledger: Any, *, home: Path|None=None)->list[dict[str,Any]]:
     root=home or evolve_home_for_ledger(ledger); now=_now(); results=[]
-    with _queue_locked(root,create=True) as queue:applied=[p for p in queue["proposals"].values() if str(p.get("status"))=="applied"]
-    runs=_ledger_rows(ledger,"runs",limit=DEFAULT_OUTCOME_WINDOW_RUNS*3)
+    with _queue_locked(root,create=True) as queue:applied=[dict(p) for p in queue["proposals"].values() if str(p.get("status"))=="applied"]
+    runs=_ledger_rows(ledger,"runs",limit=DEFAULT_OUTCOME_WINDOW_RUNS*6)
+    runs=sorted(runs, key=lambda row: _parse_time(row.get("updated_at") or row.get("created_at")))
     for p in applied:
-        applied_at=_parse_time(p.get("applied_at") or p.get("created_at")); cand=[r for r in runs if _parse_time(r.get("updated_at") or r.get("created_at"))>=applied_at and _parse_time(r.get("updated_at") or r.get("created_at"))<=now]
-        cand=cand[:DEFAULT_OUTCOME_WINDOW_RUNS]
-        if len(cand)<2:continue
-        successes=sum(str(r.get("status") or "").lower() in {"completed","delivered","done"} for r in cand); rate=(successes+1)/(len(cand)+2); baseline=min(rate,.5); prob=1-_beta_cdf(baseline,successes+1,len(cand)-successes+1)
-        state="verified_improved" if prob>=.9 and rate>baseline else ("reverted" if prob<.1 else ("expired" if len(cand)>=DEFAULT_OUTCOME_WINDOW_RUNS else "applied"))
-        result={"proposal_id":p.get("id"),"state":state,"runs":len(cand),"success_rate":round(rate,4),"posterior_probability":round(prob,4),"baseline_rate":baseline};results.append(result)
-        if state!="applied":
+        applied_at=_parse_time(p.get("applied_at") or p.get("created_at"))
+        pre=[r for r in runs if 0 < _parse_time(r.get("updated_at") or r.get("created_at")) < applied_at][-DEFAULT_OUTCOME_WINDOW_RUNS:]
+        post=[r for r in runs if applied_at <= _parse_time(r.get("updated_at") or r.get("created_at")) <= now and _parse_time(r.get("updated_at") or r.get("created_at")) <= applied_at + DEFAULT_OUTCOME_MAX_DAYS*86400][:DEFAULT_OUTCOME_WINDOW_RUNS]
+        age_days=(now-applied_at)/86400 if applied_at else 0.0
+        baseline=_success_rate(pre)
+        if age_days > DEFAULT_OUTCOME_MAX_DAYS and len(post) < 2:
+            state="expired"
+            result={"proposal_id":p.get("id"),"state":state,"runs":len(post),"success_rate":round(_success_rate(post),4),"posterior_probability":0.0,"baseline_rate":round(baseline,4)}
+            results.append(result)
             with _queue_locked(root,write=True,create=True) as queue:
-                if p.get("id") in queue["proposals"]:queue["proposals"][p["id"]]["status"]=state
+                if p.get("id") in queue["proposals"] and str(queue["proposals"][p["id"]].get("status"))=="applied":
+                    queue["proposals"][p["id"]]["status"]=state
+            continue
+        if len(post)<2:continue
+        successes=sum(1 for row in post if _run_success(row)); rate=_success_rate(post)
+        prob=1-_beta_cdf(baseline,successes+1,len(post)-successes+1)
+        if prob>=.9 and rate>baseline:
+            state="verified_improved"
+        elif prob<.1 and rate<baseline:
+            state="reverted"
+        elif len(post)>=DEFAULT_OUTCOME_WINDOW_RUNS or age_days>DEFAULT_OUTCOME_MAX_DAYS:
+            state="expired"
+        else:
+            state="applied"
+        result={"proposal_id":p.get("id"),"state":state,"runs":len(post),"success_rate":round(rate,4),"posterior_probability":round(prob,4),"baseline_rate":round(baseline,4)};results.append(result)
+        if state=="reverted":
+            undo_proposal(ledger, str(p.get("id") or ""), home=root)
+        elif state!="applied":
+            with _queue_locked(root,write=True,create=True) as queue:
+                if p.get("id") in queue["proposals"] and str(queue["proposals"][p["id"]].get("status"))=="applied":
+                    queue["proposals"][p["id"]]["status"]=state
     return results
 def format_briefing_lessons(*, repo_path: str, role: str="", formation: str="", paths: Sequence[str]=(), readonly: bool=False, home: Path|None=None, env: Mapping[str,str]|None=None)->list[str]:
     source=os.environ if env is None else env

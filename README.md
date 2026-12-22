@@ -479,7 +479,7 @@ hflow ui-verify --repo . --driver skydive --skydive-prompt "Open the app and ver
 
 ### Automatic post-run review & human-gated evolution (`hflow evolve`)
 
-- After a terminal `hflow run`, successful `hflow closeout --apply` (`committed` / `merged` / `pr_open` / `cleaned`), non-plan `hflow deliver` with a terminal delivery status (`delivered` / `failed` / `needs_human` / `aborted`), or a completed v1 batch wait, hflow runs deterministic post-run review (no LLM). Successful closeout marks the run `completed` before review. It creates pending `prp-*` proposals and never auto-applies them. Failures are swallowed; stderr may print `evolve review: N pending proposal(s)` unless `HFLOW_EVOLVE_NOTIFY=off`.
+- After a terminal `hflow run`, successful `hflow closeout --apply` (`committed` / `merged` / `pr_open` / `cleaned`), non-plan `hflow deliver` with a terminal delivery status (`delivered` / `failed` / `needs_human` / `aborted`), or a completed v1 batch wait, hflow runs deterministic post-run review (no LLM). Successful closeout marks the run `completed` before review. Delivery writes `completed` / `blocked` onto the run before review so analysis sees the updated ledger. v1 batch wait scopes analysis to that `batch_id`. It creates pending `prp-*` proposals and never auto-applies them. Failures are swallowed; stderr may print `evolve review: N pending proposal(s)` unless `HFLOW_EVOLVE_NOTIFY=off`. Inbox send failures are retried after the stored review instead of being dropped as duplicates.
 - Default notify is inbox via `HFLOW_EVOLVE_NOTIFY=inbox|terminal|off` (invalid or unset → `inbox`). Only inbox mode sends Plannotator inbox. `terminal` prints the pending count on stderr; `off` suppresses both inbox and the stderr pending message.
 - Skip post-run review when `HFLOW_DISABLE_EVOLVE` is in `{1,true,yes,on}`, `HFLOW_WORKER=1`, `HFLOW_REVIEW_WORKER=1`, `HFLOW_SELFTEST=1`, dry-run, or `origin=evolution`.
 - Approved lesson proposals inject up to 3 scoped constraints into later non-readonly worker briefings (max 600 chars). `HFLOW_DISABLE_EVOLVE` or `HFLOW_REVIEW_WORKER=1` skips injection. Auditors (readonly) skip.
@@ -489,8 +489,9 @@ hflow ui-verify --repo . --driver skydive --skydive-prompt "Open the app and ver
 - `hflow evolve export-fixture --id` — export a privacy-gated L0 fixture.
 - `hflow evolve dismiss --id` — a `prp-*` id dismisses a proposal; otherwise the id is treated as an incident (`inc-*`) and marked ignored.
 - `hflow evolve snooze --id [--days]` — snooze a proposal (default `7` days).
-- `hflow evolve undo --id` — undo an applied proposal.
-- `hflow evolve review [--run] [--repo] [--llm] [--runner]` (default `auto`) `[--plan]` — Layer A analysis by default; `--llm` adds a read-only LLM review that must return `evo.review/1` JSON findings validated against the evidence packet; `--plan` skips LLM and only previews.
+- `hflow evolve undo --id` — undo an applied proposal, restoring recorded backups for rule, fixture, `evolve_apply`, `config_fix`, and `code_fix`. Missing backup files fail the undo.
+- After later runs, applied proposals are scored against the pre-apply success baseline (up to 20 runs / 45 days). A reverted outcome undoes the active change.
+- `hflow evolve review [--run] [--repo] [--llm] [--runner]` (default `auto`) `[--plan]` — Layer A analysis by default; `--llm` adds a read-only LLM review that must return `evo.review/1` JSON findings validated against the evidence packet; `--plan` skips LLM and only previews. LLM findings are accepted only when the review agent exits successfully.
 
 ### L0–L3 testing staircase & self-evolution
 

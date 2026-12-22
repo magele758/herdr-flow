@@ -2801,6 +2801,11 @@ def cmd_deliver(args: argparse.Namespace) -> int:
         target_branch=target_branch, plan_only=bool(args.plan), approve=bool(args.approve),
         resume_delivery_id=resume_id, emitter=emitter, ui_gate=ui_gate, **options,
     )
+    if ledger is not None and args.run:
+        if result.status == "delivered" and result.ok:
+            ledger.update_run_status(str(args.run), "completed")
+        elif result.status == "needs_human":
+            ledger.update_run_status(str(args.run), "blocked")
     if (not args.plan) and str(getattr(result, "status", "") or "") in _DELIVER_TERMINAL_STATUSES:
         _maybe_post_run_review(
             ledger,
@@ -2812,11 +2817,6 @@ def cmd_deliver(args: argparse.Namespace) -> int:
             delivery_inbox_sent=bool(getattr(result, "inbox_notified", False)),
             origin="deliver",
         )
-    if ledger is not None and args.run:
-        if result.status == "delivered" and result.ok:
-            ledger.update_run_status(str(args.run), "completed")
-        elif result.status == "needs_human":
-            ledger.update_run_status(str(args.run), "blocked")
     if not args.json_events:
         _output(args, result.to_dict(), _format_delivery_result(result))
     elif args.json:
