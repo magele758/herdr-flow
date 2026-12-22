@@ -344,7 +344,8 @@ def _queue_locked(home: Path | None, *, write: bool = False, create: bool = Fals
     if queue_path.exists() or queue_path.is_symlink():
         _assert_safe_under(queue_path, root)
     if not lock_path.exists() and not (create or write):
-        yield _default_queue(); return
+        yield _load_queue_unlocked(home) if queue_path.exists() else _default_queue()
+        return
     lock_path.parent.mkdir(parents=True, exist_ok=True)
     if lock_path.is_symlink():
         raise OSError(f"unsafe evolution path: {lock_path}")

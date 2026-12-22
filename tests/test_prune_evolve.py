@@ -41,6 +41,8 @@ class PruneEvolveTests(unittest.TestCase):
         )
         active = patch.object(evolve_loop, "active_backup_op_ids", return_value=set())
         mark = patch.object(evolve_loop, "mark_backup_pruned", return_value=True)
+        self._active_patch = active
+        self._mark_patch = mark
         self.active = active.start()
         self.addCleanup(active.stop)
         self.mark = mark.start()
@@ -260,8 +262,8 @@ class PruneEvolveTests(unittest.TestCase):
     def test_real_queue_backup_prune_protects_active_and_records_pruned_history(self) -> None:
         import json
 
-        self.active.stop()
-        self.mark.stop()
+        self._active_patch.stop()
+        self._mark_patch.stop()
         queue_path = self.home / "evolve" / "queue.json"
         queue_path.parent.mkdir(parents=True, exist_ok=True)
         queue_path.write_text(json.dumps({

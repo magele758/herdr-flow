@@ -349,12 +349,13 @@ class CliEvolveLoopTests(unittest.TestCase):
         self.assertNotIn("snooze", top_cmds)
 
     def test_dismiss_incident_plan_does_not_mutate_and_human_outputs_are_truthful(self):
-        inc = self.ledger.record_incident(
-            fingerprint="fp-cli-plan",
-            category="cli_flag_error",
-            excerpt_redacted="unknown option",
+        inc = cli.selftest.record_incident(
+            self.ledger,
+            text="Error: unknown option '--plan-check'",
             runner_id="codex",
+            binary="codex",
         )
+        self.assertIsNotNone(inc)
         rc, out, _err = self.call("evolve", "dismiss", "--id", inc["incident_id"], "--plan")
         self.assertEqual(rc, EXIT_OK)
         self.assertIn("would mark incident", out)

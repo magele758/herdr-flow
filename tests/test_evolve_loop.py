@@ -56,11 +56,23 @@ class EvolutionStoreTests(unittest.TestCase):
         queue = self.home / "evolve" / "queue.json"
         self.assertTrue(queue.exists())
         self.assertTrue((queue.parent / "queue.lock").exists())
+        queue.write_text(json.dumps({
+            "schema_version": 1,
+            "proposals": {
+                "prp-active": {"id": "prp-active", "status": "applied", "backup_op_id": "op-1"},
+            },
+            "backups": {"op-1": {"op_id": "op-1", "pruned": False}},
+        }), encoding="utf-8")
         op = queue.parent / "backups" / "op-1"
         op.mkdir(parents=True)
         (op / "meta.json").write_text("{}", encoding="utf-8")
         self.assertIn("op-1", ev.active_backup_op_ids(self.home))
         self.assertTrue(ev.mark_backup_pruned(self.home, "op-1"))
+        stored = json.loads(queue.read_text(encoding="utf-8"))
+        self.assertTrue(stored["backups"]["op-1"]["pruned"])
+        self.assertTrue(stored["proposals"]["prp-active"]["undo_unavailable"])
+        stored["proposals"]["prp-active"]["status"] = "reverted"
+        queue.write_text(json.dumps(stored), encoding="utf-8")
         self.assertNotIn("op-1", ev.active_backup_op_ids(self.home))
 
     def test_parse_review_strict_and_filters_evidence(self):

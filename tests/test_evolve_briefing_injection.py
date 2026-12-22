@@ -1,6 +1,7 @@
 """Briefing injection of evolve-loop lessons and acceptance-criteria dedup in _prepare."""
 
 from dataclasses import replace
+from pathlib import Path
 from unittest.mock import patch
 import unittest
 
@@ -39,6 +40,7 @@ class BriefingInjectionTests(unittest.TestCase):
             description = self.prepare(self.spec(paths=["src/a.py"]))
         lessons.assert_called_once_with(
             repo_path=str(self.repo), role="worker", formation="solo", paths=["src/a.py"], readonly=False,
+            home=Path(self.ledger.db_path).resolve().parent,
         )
         self.assertEqual(section(description, CONSTRAINTS), ["Lesson A"])
 
