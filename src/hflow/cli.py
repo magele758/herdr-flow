@@ -25,7 +25,7 @@ _RESOLVED_CLI_ENTRY = (
     else ""
 )
 
-from . import config_ui, delivery, executor_manifest, graph, model_stack, repo_rules, retro, evolve_loop, selftest, sre_bridge, ui_verify, v1_driver, viz_tui, viz_web
+from . import config_ui, delivery, executor_manifest, graph, model_stack, repo_rules, retro, evolve_loop, notify_sound, selftest, sre_bridge, ui_verify, v1_driver, viz_tui, viz_web
 from . import adapt_hooks, agy_switch, prune, shadow_sandbox, worktree_gc
 from .comms import EventComms
 from .contracts import (
@@ -36,12 +36,12 @@ from .contracts import (
     DEFAULT_MIN_QUALITY_RELIABILITY, DEFAULT_MIN_RACE_QUALITY_SCORE,
     DEFAULT_SPECULATIVE_REPAIR_MIN_SCORE, DEFAULT_SPECULATIVE_REPAIR_MODE, SPECULATIVE_REPAIR_MODES,
     EXIT_CONFLICT, EXIT_FAILED, EXIT_FORBIDDEN, EXIT_INVALID_INPUT, EXIT_OK, EXIT_TIMEOUT,
-    FORMATION_MODES, HFLOW_VERSION, MAX_CONCURRENT_JOBS, MAX_QUOTA_FAILOVERS, NextCheckpoint, RISK_TIERS, SHORTCUT_MODES, TaskBoard,
+    FORMATION_MODES, HFLOW_VERSION, MAX_CONCURRENT_JOBS, MAX_QUOTA_FAILOVERS, NextCheckpoint, RISK_TIERS, SHORTCUT_MODES, SOUND_PRESETS, TaskBoard,
     UI_VERIFY_BLOCK_ON, UI_VERIFY_DRIVERS, UI_VERIFY_MODES, UI_VERIFY_REVIEW_MODES, UiVerifyPolicy,
     VERDICT_DECISIONS, VERDICT_KINDS, VerifyResult, WORKER_DATA_PLANE_COMMANDS, WORKER_VIEW_MODES,
     WORKER_VIEW_OPTIONS, WorkerIdentity, RunnerTelemetryStats,
     compute_pool_config, default_ledger_path, delivery_config, execution_profile_config, hflow_home, load_user_config,
-    new_id, parse_strict_bool, sre_webhook_config,
+    new_id, parse_strict_bool, sound_config, sre_webhook_config,
 )
 from .executor import HerdrFleetWorkerExecutor
 from .compute_pool import ComputePool
@@ -619,9 +619,21 @@ def _rules_and_config_subparsers(sub) -> None:
                         help="关闭 doctor 自动上报")
     c_sre.add_argument("--reset", action="store_true", help="删除本机 sre_webhook 配置")
     c_sre.set_defaults(notify_on_doctor=None)
+    c_sound = csub.add_parser("set-sound", help="设置本机任务完成提示音（默认牛叫 cow-mooing）", allow_abbrev=False)
+    sound_switch = c_sound.add_mutually_exclusive_group()
+    sound_switch.add_argument("--enable", dest="enabled", action="store_const", const=True, help="启用任务完成提示音")
+    sound_switch.add_argument("--disable", dest="enabled", action="store_const", const=False, help="关闭任务完成提示音")
+    c_sound.add_argument("--sound", choices=SOUND_PRESETS, help="内置提示音预设（如 cow-mooing）")
+    c_sound.add_argument("--file", dest="custom_file", help="自定义音频文件路径；空字符串 '' 恢复内置音效")
+    sound_fail = c_sound.add_mutually_exclusive_group()
+    sound_fail.add_argument("--on-failure", dest="on_failure", action="store_const", const=True, help="任务失败时也播放提示音")
+    sound_fail.add_argument("--no-on-failure", dest="on_failure", action="store_const", const=False, help="任务失败时不播放提示音")
+    c_sound.add_argument("--test", action="store_true", help="立即试听当前或刚保存的提示音")
+    c_sound.add_argument("--reset", action="store_true", help="删除本机 sound 覆盖，恢复内置默认")
+    c_sound.set_defaults(enabled=None, on_failure=None)
     for parser in (
         c_show, c_exec, c_add, c_remove, c_slot, c_del_slot, c_res_slot, c_ui_verify, c_profile, c_delivery,
-        c_compute, c_sre,
+        c_compute, c_sre, c_sound,
     ):
         _json_option(parser)
     c_ui.set_defaults(json=False)
@@ -1309,6 +1321,17 @@ def _maybe_post_run_review(ledger: Ledger | None, **kwargs: Any) -> None:
         return
 
 
+def _maybe_play_completion_sound(**kwargs: Any) -> None:
+    try:
+        notify_sound.maybe_play_completion_sound(
+            stderr_fn=_evolve_stderr,
+            **kwargs,
+        )
+    except Exception:
+        # Never fail the parent command or write to stdout; hook diagnostics use stderr_fn.
+        return
+
+
 def _prune_policy_from_args(args: argparse.Namespace) -> prune.PrunePolicy:
     kwargs: dict[str, Any] = dict(
         max_age_days=args.days,
@@ -1695,6 +1718,11 @@ def cmd_run(args: argparse.Namespace) -> int:
             run_id=str(summary.get("run_id") or ""),
             repo_path=str(spec.repo_path or ""),
             formation=str(summary.get("formation") or summary.get("mode") or spec.formation or ""),
+            terminal_status=str(summary.get("status") or ""),
+            origin="run",
+        )
+        _maybe_play_completion_sound(
+            run_id=str(summary.get("run_id") or ""),
             terminal_status=str(summary.get("status") or ""),
             origin="run",
         )
@@ -2608,6 +2636,11 @@ def cmd_closeout(args: argparse.Namespace) -> int:
             terminal_status="completed" if result.ok else closeout_status,
             origin="closeout",
         )
+        _maybe_play_completion_sound(
+            run_id=str(args.run or ""),
+            terminal_status="completed" if result.ok else closeout_status,
+            origin="closeout",
+        )
     if not args.json_events:
         if not args.json and ui_gate.state != "off":
             block = ui_verify.format_ui_verify_block(ui_gate, run_id=args.run or "", color=_stdout_color())
@@ -2815,6 +2848,12 @@ def cmd_deliver(args: argparse.Namespace) -> int:
             delivery_status=str(getattr(result, "status", "") or ""),
             terminal_status=str(getattr(result, "status", "") or ""),
             delivery_inbox_sent=bool(getattr(result, "inbox_notified", False)),
+            origin="deliver",
+        )
+        _maybe_play_completion_sound(
+            run_id=str(args.run or getattr(result, "run_id", "") or ""),
+            delivery_id=str(getattr(result, "delivery_id", "") or ""),
+            terminal_status=str(getattr(result, "status", "") or ""),
             origin="deliver",
         )
     if not args.json_events:
@@ -4415,6 +4454,15 @@ def _format_config_state(state: dict[str, Any]) -> str:
         f"cache={str(bool(pool.get('verify_cache_enabled', True))).lower()} "
         f"fallback_local={str(bool(pool.get('fallback_local', True))).lower()}"
     )
+    sound_state = state.get("sound")
+    if not isinstance(sound_state, dict):
+        sound_state = sound_config()
+    lines.append(
+        f"[Sound] enabled={str(bool(sound_state.get('enabled', True))).lower()} "
+        f"sound={sound_state.get('sound', 'cow-mooing')} "
+        f"custom_file={sound_state.get('custom_file') or '-'} "
+        f"on_failure={str(bool(sound_state.get('on_failure', False))).lower()}"
+    )
     return "\n".join(lines)
 
 
@@ -4567,6 +4615,62 @@ def cmd_config(args: argparse.Namespace) -> int:
         return EXIT_OK
     elif action == "set-sre":
         return _cmd_config_set_sre(args)
+    elif action == "set-sound":
+        provided = {
+            key: value for key, value in {
+                "enabled": args.enabled,
+                "sound": args.sound,
+                "custom_file": args.custom_file,
+                "on_failure": args.on_failure,
+            }.items() if value is not None
+        }
+        if args.reset and (provided or args.test):
+            raise ValueError("--reset 不能与其它 sound 选项或 --test 同时使用")
+        if args.reset:
+            reply = config_ui.apply_config_mutation("reset_sound", {})
+            _output(args, reply, "Saved reset_sound")
+            return EXIT_OK
+        if not provided and not args.test:
+            raise ValueError(
+                "请指定 --enable、--disable、--sound、--file、--on-failure、--no-on-failure、--test 或 --reset"
+            )
+        reply: dict[str, Any] | None = None
+        if provided:
+            reply = config_ui.apply_config_mutation("set_sound", provided)
+        if args.test:
+            test_kwargs: dict[str, Any] = {}
+            if args.sound is not None:
+                test_kwargs["sound_name"] = args.sound
+            if args.custom_file is not None:
+                test_kwargs["custom_file"] = args.custom_file
+            sound_result = notify_sound.play_sound_test(**test_kwargs)
+            if not isinstance(sound_result, dict):
+                sound_result = {}
+            played = bool(sound_result.get("played"))
+            if reply is not None:
+                out_payload: dict[str, Any] = {**reply, "sound_result": sound_result}
+                human = (
+                    f"Saved set_sound (test played={str(played).lower()} "
+                    f"sound={sound_result.get('sound') or '-'} "
+                    f"player={sound_result.get('player') or '-'} "
+                    f"reason={sound_result.get('reason') or '-'})"
+                )
+            else:
+                out_payload = {
+                    "ok": played,
+                    "action": "test_sound",
+                    "sound_result": sound_result,
+                }
+                human = (
+                    f"sound test played={str(played).lower()} "
+                    f"sound={sound_result.get('sound') or '-'} "
+                    f"player={sound_result.get('player') or '-'} "
+                    f"reason={sound_result.get('reason') or '-'}"
+                )
+            _output(args, out_payload, human)
+            return EXIT_OK if (reply is not None or played) else EXIT_FAILED
+        _output(args, reply, "Saved set_sound")
+        return EXIT_OK
     else:
         raise ValueError(f"未知 config 子命令: {action}")
     payload.update((key, value) for key, value in options.items() if value is not None)

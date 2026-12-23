@@ -74,6 +74,9 @@ TIERS: dict[str, tuple[str, ...]] = {
         "tests.test_evolve_loop",
         "tests.test_cli_evolve_loop",
         "tests.test_evolve_briefing_injection",
+        "tests.test_notify_sound",
+        "tests.test_cli_sound",
+        "tests.test_config_ui_sound",
         "tests.test_ui_verify",
         "tests.test_ui_review",
         "tests.test_ui_pipeline",
@@ -141,6 +144,7 @@ def _isolated_test_environment():
             if not key.startswith(("HFLOW_", "HC_")) and not _hosted_cli_override(key)
         }
         env["HFLOW_HOME"] = test_home
+        env["HFLOW_SOUND"] = "0"
         with patch.dict(os.environ, env, clear=True):
             yield
 
