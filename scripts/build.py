@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import argparse
 import ast
+import base64
 from contextlib import ExitStack, contextmanager
 from datetime import datetime, timezone
 import fcntl
@@ -16,6 +17,7 @@ import shutil
 import stat
 import subprocess
 import tempfile
+import zlib
 
 ROOT = Path(__file__).resolve().parent.parent
 MODULES = (
@@ -55,8 +57,10 @@ MODULES = (
     "selftest",
     "retro",
     "evolve_loop",
+    "notify_sound",
     "cli",
 )
+BUNDLED_ASSETS = ("assets/cow-mooing.wav",)
 SHEBANG = "#!/usr/bin/env python3\n"
 LOADER = '''
 import __future__
@@ -85,6 +89,7 @@ class _BundleLoader(MetaPathFinder, Loader):
     def exec_module(self, module):
         if module.__name__ == "hflow":
             module.HFLOW_BUILD_MANIFEST = HFLOW_BUILD_MANIFEST
+            module.HFLOW_BUNDLED_ASSETS = _BUNDLED_ASSETS
         flags = 0
         if module.__name__ == "hflow.v1_driver":
             # threading.Lock is a factory on Python 3.10–3.12.
@@ -136,13 +141,16 @@ def make_bundle() -> tuple[bytes, dict, int]:
     for name, source in sources.items():
         fullname = "hflow" if name == "__init__" else f"hflow.{name}"
         rows.append(f"    {fullname!r}: {source!r},\n")
-    body = "_BUNDLED_SOURCES = {\n" + "".join(rows) + "}\n" + LOADER
+    assets = {rel: (ROOT / "src" / "hflow" / rel).read_bytes() for rel in BUNDLED_ASSETS}
+    encoded_assets = {rel: base64.b64encode(zlib.compress(raw, 9)) for rel, raw in assets.items()}
+    body = "_BUNDLED_SOURCES = {\n" + "".join(rows) + "}\n" + f"_BUNDLED_ASSETS = {encoded_assets!r}\n" + LOADER
     manifest = {
         "version": constants["HFLOW_VERSION"],
         "schema_version": constants["SCHEMA_VERSION"],
         "git_sha": git_head(),
         "built_at": datetime.now(timezone.utc).isoformat(timespec="seconds").replace("+00:00", "Z"),
         "modules": {name: sha256(source) for name, source in sources.items()},
+        "assets": {rel: sha256(raw) for rel, raw in assets.items()},
         # Hash the generated source with the manifest line omitted.
         "bundle_source_sha256": sha256((SHEBANG + body).encode("utf-8")),
     }
