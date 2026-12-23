@@ -977,6 +977,142 @@ class EvolutionLoopRound3Tests(unittest.TestCase):
         self.assertFalse(missing["ok"])
         self.assertFalse(missing["found"])
 
+    def _write_model_catalog(self, clis: dict) -> Path:
+        path = self.home / "model-catalog.json"
+        path.write_text(json.dumps({
+            "schema_version": 2,
+            "updated_at": "2026-12-23T00:00:00Z",
+            "ttl_secs": 21600,
+            "clis": clis,
+        }), encoding="utf-8")
+        return path
+
+    def test_stale_pin_validates_against_model_catalog_without_false_positives(self):
+        ledger = self._ledger()
+        repo_path = str(self.home / "repo")
+        self._seed_run(ledger, "run-ok", repo=repo_path)
+        cfg = {
+            "model_stack": {
+                "pins": {"codex": "gpt-6.2-sol", "claude": "glm-5.1"},
+                "disabled_slots": [],
+            }
+        }
+        (self.home / "config.json").write_text(json.dumps(cfg), encoding="utf-8")
+        # Without model-catalog.json (and no inline catalog), valid string pins must not false-positive.
+        no_cat = ev.analyze_run_evolution(ledger, run_id="run-ok", repo_path=repo_path)
+        self.assertEqual(no_cat["metrics"]["stale_pins"], 0)
+        self.assertFalse(any(s.get("signal") == "stale_pin" for s in no_cat["signals"]))
+
+        # With real model-catalog.json containing both pinned models, still zero stale pins.
+        self._write_model_catalog({
+            "codex": {
+                "binary": "codex", "ok": True,
+                "models": [{"cli": "codex", "model_id": "gpt-6.2-sol", "family": "openai"}],
+            },
+            "claude": {
+                "binary": "claude", "ok": True,
+                "models": [{"cli": "claude", "model_id": "glm-5.1", "family": "glm"}],
+            },
+        })
+        with_cat = ev.analyze_run_evolution(ledger, run_id="run-ok", repo_path=repo_path)
+        self.assertEqual(with_cat["metrics"]["stale_pins"], 0)
+        self.assertFalse(any(s.get("signal") == "stale_pin" for s in with_cat["signals"]))
+
+    def test_stale_pin_reports_specific_slot_as_global_config_fix_and_skips_disabled(self):
+        ledger = self._ledger()
+        repo_a = str(self.home / "repo-a")
+        repo_b = str(self.home / "repo-b")
+        self._seed_run(ledger, "run-a", repo=repo_a)
+        self._seed_run(ledger, "run-b", repo=repo_b)
+        cfg = {
+            "model_stack": {
+                "pins": {
+                    "codex": "gpt-6.2-sol",
+                    "claude": "glm-5.4-cp[1M]",
+                    "agy-opus": "missing-disabled-model",
+                },
+                "disabled_slots": ["agy-opus"],
+            }
+        }
+        (self.home / "config.json").write_text(json.dumps(cfg), encoding="utf-8")
+        self._write_model_catalog({
+            "codex": {
+                "binary": "codex", "ok": True,
+                "models": [{"cli": "codex", "model_id": "gpt-6.2-sol", "family": "openai"}],
+            },
+            "claude": {
+                "binary": "claude", "ok": True,
+                "models": [{"cli": "claude", "model_id": "glm-5.1", "family": "glm"}],
+            },
+            "agy": {
+                "binary": "agy", "ok": True,
+                "models": [{"cli": "agy", "model_id": "gemini-4-neon-xhigh", "family": "gemini"}],
+            },
+        })
+        res_a = ev.maybe_run_post_run_review(
+            ledger, run_id="run-a", repo_path=repo_a, terminal_status="completed",
+            env={"HFLOW_EVOLVE_NOTIFY": "off"},
+        )
+        # Running another repo with the same global stale pin must not create a duplicate proposal.
+        ev.maybe_run_post_run_review(
+            ledger, run_id="run-b", repo_path=repo_b, terminal_status="completed",
+            env={"HFLOW_EVOLVE_NOTIFY": "off"},
+        )
+        pending = ev.list_proposals(ledger, home=self.home)["proposals"]
+        stale_props = [p for p in pending if p.get("signal") == "stale_pin"]
+        self.assertEqual(len(stale_props), 1, res_a)
+        prop = stale_props[0]
+        self.assertEqual(prop["kind"], "config_fix")
+        self.assertEqual(prop["scope"], "")
+        self.assertEqual(prop["key"], "stale_pin:claude=glm-5.4-cp[1M]")
+        self.assertEqual(prop["command"], "hflow models unpin claude")
+        self.assertIn("claude=glm-5.4-cp[1M]", prop["summary"])
+        self.assertNotIn("codex", prop["summary"])
+        self.assertNotIn("agy-opus", prop["summary"])
+
+        # Applying config_fix returns the copyable command without executing or polluting lessons.
+        applied = ev.approve_proposal(ledger, prop["id"], home=self.home)
+        self.assertTrue(applied.get("ok"), applied)
+        self.assertTrue(applied.get("manual_required"))
+        self.assertFalse(applied.get("executed"))
+        self.assertEqual(applied.get("command"), "hflow models unpin claude")
+        self.assertEqual(ev.format_briefing_lessons(repo_path=repo_a, home=self.home), [])
+
+        # Dismissing claude's stale pin does not suppress a newly introduced stale pin on codex.
+        ev.dismiss_proposal(ledger, prop["id"], home=self.home)
+        cfg["model_stack"]["pins"]["codex"] = "gpt-retired-model"
+        (self.home / "config.json").write_text(json.dumps(cfg), encoding="utf-8")
+        self._seed_run(ledger, "run-c", repo=repo_a)
+        ev.maybe_run_post_run_review(
+            ledger, run_id="run-c", repo_path=repo_a, terminal_status="completed",
+            env={"HFLOW_EVOLVE_NOTIFY": "off"},
+        )
+        after = [p for p in ev.list_proposals(ledger, home=self.home)["proposals"] if p.get("signal") == "stale_pin"]
+        self.assertEqual(len(after), 1)
+        self.assertEqual(after[0]["key"], "stale_pin:codex=gpt-retired-model")
+        self.assertIn("codex=gpt-retired-model", after[0]["summary"])
+        self.assertNotIn("claude", after[0]["summary"])
+        self.assertEqual(after[0]["command"], "hflow models unpin codex")
+
+    def test_stale_pin_legacy_inline_catalog_and_dict_formats(self):
+        ledger = self._ledger()
+        repo_path = str(self.home / "repo")
+        self._seed_run(ledger, "run-legacy", repo=repo_path)
+        (self.home / "config.json").write_text(json.dumps({
+            "model_stack": {
+                "pins": {
+                    "codex": "present-model",
+                    "claude": "missing-model",
+                    "grok": {"model": "old-grok", "stale": True},
+                },
+                "catalog": {"present-model": {"ok": True}},
+            }
+        }), encoding="utf-8")
+        report = ev.analyze_run_evolution(ledger, run_id="run-legacy", repo_path=repo_path)
+        self.assertEqual(report["metrics"]["stale_pins"], 2)
+        slots = {d["slot"] for d in report["metrics"]["stale_pin_details"]}
+        self.assertEqual(slots, {"claude", "grok"})
+
 
 if __name__ == "__main__":
     unittest.main()
