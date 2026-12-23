@@ -10,6 +10,7 @@ import math
 import os
 from pathlib import Path
 import re
+import shlex
 import shutil
 import sqlite3
 import time
@@ -46,7 +47,7 @@ _NON_TERMINAL = frozenset({"awaiting_closeout","pending","plan_ready","needs_fix
 _TERMINAL = frozenset({"completed","failed","blocked","cancelled","delivered","done","error","aborted","committed","merged","pr_open","cleaned","needs_human"})
 _APPLY_KINDS = frozenset({"lesson","fixture","evolve_apply","rule","config_fix","code_fix"})
 _SIGNAL_KIND_MAP = {
-    "wasted_retry":"lesson","qa_churn":"lesson","runner_failover":"lesson","stale_pin":"lesson",
+    "wasted_retry":"lesson","qa_churn":"lesson","runner_failover":"lesson","stale_pin":"config_fix",
     "briefing_rule_gap":"lesson","incident":"fixture","finding":"lesson",
 }
 _APPROVABLE_STATUSES = frozenset({"pending","snoozed"})
@@ -429,7 +430,98 @@ def _event_payload(row: Mapping[str,Any]) -> dict[str,Any]:
     if not isinstance(value,dict): return {}
     payload=value.get("payload")
     return payload if isinstance(payload,dict) else value
-def _run_metrics(ledger: Any, run_id: str, run: Mapping[str,Any]|None=None) -> dict[str,Any]:
+def _config_home_for_ledger(ledger: Any) -> Path | None:
+    value = getattr(ledger, "db_path", None)
+    if isinstance(value, Path):
+        return value.expanduser().resolve().parent
+    if isinstance(value, str) and value.strip():
+        return Path(value).expanduser().resolve().parent
+    return None
+def _detect_stale_pins(home: Path | None) -> list[dict[str, str]]:
+    """Detect stale model pins against $HFLOW_HOME/model-catalog.json without false positives when no catalog is present."""
+    if home is None:
+        return []
+    cfg_path = home / "config.json"
+    if not cfg_path.exists():
+        return []
+    try:
+        cfg = json.loads(cfg_path.read_text(encoding="utf-8"))
+    except (OSError, ValueError, TypeError):
+        return []
+    if not isinstance(cfg, dict):
+        return []
+    stack = cfg.get("model_stack", cfg)
+    if not isinstance(stack, dict):
+        return []
+    pins = stack.get("pins")
+    if not pins:
+        return []
+    stale: list[dict[str, str]] = []
+    if isinstance(pins, list):
+        for idx, pin in enumerate(pins):
+            if isinstance(pin, dict) and (pin.get("stale") or pin.get("expired") or pin.get("active") is False):
+                slot = str(pin.get("slot") or pin.get("name") or f"pin-{idx}").strip()
+                model_id = str(pin.get("model") or pin.get("model_id") or "").strip()
+                stale.append({"slot": slot, "pin": model_id, "reason": "pinned model is marked stale/expired/inactive"})
+        return stale
+    if not isinstance(pins, dict):
+        return []
+
+    disabled_raw = stack.get("disabled_slots") or []
+    disabled_slots = {str(s).strip().lower() for s in disabled_raw if isinstance(s, str) and s.strip()}
+
+    string_pins: list[tuple[str, str]] = []
+    for raw_slot, pin in pins.items():
+        slot = str(raw_slot or "").strip()
+        if not slot:
+            continue
+        if isinstance(pin, dict):
+            if pin.get("stale") or pin.get("expired") or pin.get("active") is False:
+                model_id = str(pin.get("model") or pin.get("model_id") or "").strip()
+                stale.append({"slot": slot, "pin": model_id, "reason": "pinned model is marked stale/expired/inactive"})
+        elif isinstance(pin, str) and pin.strip():
+            string_pins.append((slot, pin.strip()))
+
+    if not string_pins:
+        return stale
+
+    catalog_file = home / "model-catalog.json"
+    inline_catalog = stack.get("catalog")
+    if catalog_file.exists():
+        try:
+            from . import model_stack
+            catalog = model_stack.load_catalog(max_age_secs=None, path=catalog_file)
+            if catalog is not None:
+                clean_env = {k: v for k, v in os.environ.items() if not k.upper().startswith("HFLOW_MODEL_")}
+                ms = model_stack.ModelStack(catalog=catalog, config=cfg, env=clean_env, auto_refresh_stale=False)
+                seen_slots: set[str] = set()
+                for raw_slot, pin_id in string_pins:
+                    canon = model_stack.canonical_slot(raw_slot)
+                    if canon in seen_slots or canon in disabled_slots or raw_slot.lower() in disabled_slots:
+                        continue
+                    seen_slots.add(canon)
+                    try:
+                        resolved = ms.resolve_slot(canon, refresh=False)
+                    except Exception:
+                        continue
+                    warning = str(getattr(resolved, "warning", "") or "").strip()
+                    if "Pinned model " in warning:
+                        parts = [part.strip() for part in warning.split(";") if "Pinned model " in part]
+                        reason = parts[0] if parts else warning
+                        stale.append({"slot": canon, "pin": pin_id, "reason": reason})
+                return stale
+        except Exception:
+            pass
+
+    # Legacy fallback: validate only when a non-empty inline catalog dict is explicitly provided.
+    if isinstance(inline_catalog, dict) and inline_catalog:
+        for slot, pin_id in string_pins:
+            if slot.lower() in disabled_slots:
+                continue
+            if pin_id not in inline_catalog:
+                stale.append({"slot": slot, "pin": pin_id, "reason": f"Pinned model '{pin_id}' for '{slot}' is absent from catalog"})
+    return stale
+def _run_metrics(ledger: Any, run_id: str, run: Mapping[str,Any]|None=None, *, stale_pin_details: Sequence[Mapping[str, str]] | None = None) -> dict[str,Any]:
     run=run or next((r for r in _ledger_rows(ledger,"runs",run_id) if str(r.get("run_id"))==run_id),{})
     attempts=_ledger_rows(ledger,"attempts",run_id); events=_ledger_rows(ledger,"events",run_id)
     verify=_ledger_rows(ledger,"verify_results",run_id); verdicts=_ledger_rows(ledger,"verdicts",run_id)
@@ -450,25 +542,14 @@ def _run_metrics(ledger: Any, run_id: str, run: Mapping[str,Any]|None=None) -> d
     telemetry=_ledger_rows(ledger,"runner_telemetry",run_id)
     slots={str(x.get("scope_id") or x.get("runner_id") or x.get("id") or "") for x in telemetry}
     ok=outcome=="pass" or any(bool(r.get("passed")) or str(r.get("status"))=="pass" for r in verify)
-    stale_pins=0
-    try:
-        cfg_path=Path(getattr(ledger,"db_path","")).resolve().parent/"config.json"
-        cfg=json.loads(cfg_path.read_text(encoding="utf-8")) if cfg_path.exists() else {}
-        stack=cfg.get("model_stack",cfg) if isinstance(cfg,dict) else {}
-        pins=stack.get("pins",{}) if isinstance(stack,dict) else {}
-        catalog=stack.get("catalog",{}) if isinstance(stack,dict) else {}
-        if isinstance(pins,dict):
-            for pin in pins.values():
-                if isinstance(pin,dict) and (pin.get("stale") or pin.get("expired") or pin.get("active") is False): stale_pins+=1
-                elif isinstance(pin,str) and isinstance(catalog,dict) and pin not in catalog: stale_pins+=1
-        elif isinstance(pins,list): stale_pins=sum(1 for pin in pins if isinstance(pin,dict) and (pin.get("stale") or pin.get("expired") or pin.get("active") is False))
-    except (OSError,ValueError,TypeError):
-        stale_pins=0
+    resolved_stale = list(stale_pin_details) if stale_pin_details is not None else _detect_stale_pins(_config_home_for_ledger(ledger))
+    stale_pins = len(resolved_stale)
     return {"run_id":run_id,"wall_duration_secs":round(wall,3),"attempt_count":len(attempts),
             "wasted_retries":len(retry),"wasted_retry_secs":round(sum(_safe_float(e.get("duration_secs") or e.get("duration") or 0) for e in retry),3),
             "failover_count":len(failovers),"qa_rounds":len(qa),"qa_exhausted":any("exhaust" in str(e.get("type") or "").lower() for e in events),
             "parallel_utilization":round(min(1.0, len(slots or attempts) / max(1, len(attempts))),3),
-            "duplicate_briefing_items":len(texts)-len(set(texts)) if texts else 0,"stale_pins":stale_pins,"execution_ok":ok,
+            "duplicate_briefing_items":len(texts)-len(set(texts)) if texts else 0,"stale_pins":stale_pins,
+            "stale_pin_details":[dict(item) for item in resolved_stale],"execution_ok":ok,
             "verdict_outcome":outcome,"delivery_status":str(delivery[0].get("status") or "") if delivery else "",
             "positive_signals":["execution_ok"] if ok else [],"status":status,"formation":str(run.get("resolved_mode") or run.get("formation") or ""),
             "repo_path":str(run.get("repo_path") or "")}
@@ -547,8 +628,9 @@ def analyze_run_evolution(ledger: Any, *, run_id: str="", batch_id: str="", repo
         runs=[r for r in runs if str(r.get("status") or "").lower() not in _NON_TERMINAL or (run_id and str(r.get("run_id") or "")==run_id)]
     cutoff=_now()-max(0,int(days))*86400
     runs=[r for r in runs if (run_id and str(r.get("run_id") or "")==run_id) or not _parse_time(r.get("updated_at") or r.get("created_at")) or _parse_time(r.get("updated_at") or r.get("created_at"))>=cutoff]
-    metrics=[_run_metrics(ledger,str(r.get("run_id") or ""),r) for r in runs if str(r.get("run_id") or "")]
-    current=next((m for m in metrics if m["run_id"]==run_id),metrics[0] if metrics else _run_metrics(ledger,run_id,{"run_id":run_id,"repo_path":repo_path,"status":terminal_status,"formation":formation}))
+    stale_pin_details = _detect_stale_pins(_config_home_for_ledger(ledger))
+    metrics=[_run_metrics(ledger,str(r.get("run_id") or ""),r,stale_pin_details=stale_pin_details) for r in runs if str(r.get("run_id") or "")]
+    current=next((m for m in metrics if m["run_id"]==run_id),metrics[0] if metrics else _run_metrics(ledger,run_id,{"run_id":run_id,"repo_path":repo_path,"status":terminal_status,"formation":formation},stale_pin_details=stale_pin_details))
     signals=[]
     def recurring(kind: str,matches: list[dict[str,Any]],threshold: int=3,key: str=""):
         if len(matches)<threshold:return
@@ -558,7 +640,48 @@ def analyze_run_evolution(ledger: Any, *, run_id: str="", batch_id: str="", repo
     recurring("qa_churn",[m for m in metrics if m["qa_rounds"]>=3 or m["qa_exhausted"]])
     recurring("runner_failover",[m for m in metrics if m["failover_count"]>0])
     stale=[m for m in metrics if m.get("stale_pins",0)>0]
-    recurring("stale_pin",stale,1)
+    if stale:
+        sorted_details = sorted(
+            stale_pin_details,
+            key=lambda d: (str(d.get("slot") or ""), str(d.get("pin") or "")),
+        )
+        score, breakdown = _impact("stale_pin")
+        if sorted_details:
+            for item in sorted_details:
+                slot_name = str(item.get("slot") or "").strip()
+                pin_name = str(item.get("pin") or "").strip()
+                reason = str(item.get("reason") or "").strip()
+                label = f"{slot_name}={pin_name}" if pin_name else (slot_name or "unknown")
+                stable_key = f"stale_pin:{label}"
+                command = f"hflow models unpin {shlex.quote(slot_name)}" if slot_name else ""
+                summary = f"stale pin: {label} ({reason})" if reason else f"stale pin: {label} across {len(stale)} run(s)"
+                if command:
+                    summary += f" — run '{command}' or update via 'hflow config'"
+                signals.append({
+                    "kind": "stale_pin",
+                    "signal": "stale_pin",
+                    "key": stable_key,
+                    "scope": "",
+                    "count": len(stale),
+                    "impact_score": score,
+                    "impact_breakdown": breakdown,
+                    "summary": summary,
+                    "command": command,
+                    "stale_pins": [dict(item)],
+                    "evidence": [m["run_id"] for m in stale],
+                })
+        else:
+            signals.append({
+                "kind": "stale_pin",
+                "signal": "stale_pin",
+                "key": "stale_pin",
+                "scope": "",
+                "count": len(stale),
+                "impact_score": score,
+                "impact_breakdown": breakdown,
+                "summary": f"stale pin recurring across {len(stale)} runs",
+                "evidence": [m["run_id"] for m in stale],
+            })
     duplicates=[m for m in metrics if m["duplicate_briefing_items"]>0]
     if len(duplicates)>=3 or (metrics and sum(m["duplicate_briefing_items"] for m in metrics)/max(1,len(metrics))>=.3): recurring("briefing_rule_gap",duplicates,1)
     incidents=_ledger_rows(ledger,"incidents",limit=limit); run_ids={str(r.get("run_id")) for r in runs}
@@ -629,6 +752,8 @@ def maybe_run_post_run_review(ledger: Any, *, run_id: str="", batch_id: str="", 
                 p={"id":pid,"kind":mapped,"signal_kind":signal_kind,"signal":signal.get("signal",""),"key":signal.get("key",""),"scope":signal.get("scope",""),"summary":signal.get("summary",""),"text":signal.get("summary",""),"evidence":signal.get("evidence",[]),"impact_score":signal.get("impact_score",0.0),"impact_breakdown":signal.get("impact_breakdown",{}),"status":"pending","created_at":_now(),"last_seen_at":_now(),"quota_only":False}
                 if signal.get("incident_id"): p["incident_id"]=signal.get("incident_id")
                 if signal.get("fingerprint"): p["fingerprint"]=signal.get("fingerprint")
+                if signal.get("command"): p["command"]=signal.get("command")
+                if signal.get("stale_pins"): p["stale_pins"]=signal.get("stale_pins")
                 existing[pid]=p; surfaced.append(p)
         pending=_pending(queue); actionable=[p for p in pending if not p.get("quota_only")]
         mode=resolve_notify_mode(env)
