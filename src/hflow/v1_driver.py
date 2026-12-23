@@ -4451,6 +4451,17 @@ def wait_batch(
                 )
         except Exception:
             pass
+        try:
+            from hflow import notify_sound
+
+            notify_sound.maybe_play_completion_sound(
+                batch_id=batch_id,
+                origin="v1_batch",
+                terminal_status="completed" if final_rc == 0 else "failed",
+                stderr_fn=lambda msg: print(msg, file=sys.stderr, flush=True),
+            )
+        except Exception:
+            pass
     return final_rc
 
 
