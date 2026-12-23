@@ -172,6 +172,30 @@ assert ExecutionSpec.from_dict({"version": "2.0"}).closeout_policy.mode == "auto
         self.assertEqual(result.stdout, "")
         self.assertEqual(result.stderr, "")
 
+    def test_bundle_embeds_assets_with_manifest_digest(self):
+        self.build()
+        rel = "assets/cow-mooing.wav"
+        wav = ROOT / "src" / "hflow" / rel
+        manifest = json.loads(self.run_process(self.out, "--build-info").stdout)
+        self.assertEqual(manifest["assets"][rel], hashlib.sha256(wav.read_bytes()).hexdigest())
+        probe = """
+import base64
+from pathlib import Path
+import runpy
+import sys
+import zlib
+
+runpy.run_path(sys.argv[1])
+import hflow
+
+assert hflow.__path__ == []
+raw = zlib.decompress(base64.b64decode(hflow.HFLOW_BUNDLED_ASSETS[sys.argv[2]]))
+assert raw == Path(sys.argv[3]).read_bytes()
+"""
+        result = self.run_process(sys.executable, "-c", probe, self.out, rel, wav)
+        self.assertEqual(result.stdout, "")
+        self.assertEqual(result.stderr, "")
+
     def test_bundled_viz_opener_survives_parent_exit(self):
         self.build()
         checker = self.workspace / "herdr-app"

@@ -141,6 +141,7 @@ def _isolated_test_environment():
             if not key.startswith(("HFLOW_", "HC_")) and not _hosted_cli_override(key)
         }
         env["HFLOW_HOME"] = test_home
+        env["HFLOW_SOUND"] = "0"
         with patch.dict(os.environ, env, clear=True):
             yield
 

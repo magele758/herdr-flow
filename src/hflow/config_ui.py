@@ -21,7 +21,7 @@ from pathlib import Path
 from typing import Any, Mapping
 from urllib.parse import parse_qsl, urlsplit
 
-from . import contracts, executor_manifest, model_stack, repo_rules, sre_bridge
+from . import contracts, executor_manifest, model_stack, notify_sound, repo_rules, sre_bridge
 from .contracts import hflow_home
 
 
@@ -424,6 +424,7 @@ def _state(cfg_file: Path, cfg: dict[str, Any], rules_home: Path | None, *, refr
             "targets": list(contracts.DELIVERY_TARGETS),
             "judge_slot_options": ["high", *reviewer_options[1:]],
         },
+        "sound": {**contracts.sound_config(cfg), "presets": list(contracts.SOUND_PRESETS)},
         "execution_profile": _execution_profile_state(cfg),
         "compute_pool": {
             **contracts.compute_pool_config(cfg),
@@ -1020,6 +1021,45 @@ def _edit_worker_view(action: str, payload: Mapping[str, Any], cfg: dict[str, An
     cfg.pop("worker_view", None)
 
 
+def _sound_custom_file(payload: Mapping[str, Any]) -> str:
+    raw = payload.get("custom_file")
+    if not isinstance(raw, str):
+        raise ValueError("custom_file must be a string")
+    if "\n" in raw or "\r" in raw or "\x00" in raw:
+        raise ValueError("custom_file contains invalid characters")
+    value = raw.strip()
+    if len(value) > 1024:
+        raise ValueError("custom_file is too long")
+    return value
+
+
+def _edit_sound(action: str, payload: Mapping[str, Any], cfg: dict[str, Any]) -> None:
+    if action == "reset_sound":
+        _check_fields(payload, set())
+        cfg.pop("sound", None)
+        return
+    _check_fields(payload, {"enabled", "sound", "custom_file", "on_failure"})
+    if not payload:
+        raise ValueError("set_sound requires at least one field")
+    changes: dict[str, Any] = {}
+    if "enabled" in payload:
+        changes["enabled"] = _boolean(payload, "enabled")
+    if "on_failure" in payload:
+        changes["on_failure"] = _boolean(payload, "on_failure")
+    if "sound" in payload:
+        raw_sound = payload["sound"]
+        if not isinstance(raw_sound, str):
+            raise ValueError("sound must be a string")
+        value = raw_sound.strip().lower()
+        if value not in contracts.SOUND_PRESETS:
+            raise ValueError(f"Invalid sound: {value!r}")
+        changes["sound"] = value
+    if "custom_file" in payload:
+        changes["custom_file"] = _sound_custom_file(payload)
+    existing = cfg.get("sound")
+    cfg["sound"] = {**(existing if isinstance(existing, dict) else {}), **changes}
+
+
 def _judge_slot_options(cfg: dict[str, Any]) -> list[str]:
     metadata = model_stack.executor_metadata(cfg)
     rules = model_stack.ModelStack(config=cfg).rules()
@@ -1475,6 +1515,29 @@ def apply_config_mutation(
         if action == "refresh_catalog":
             _check_fields(payload, set())
             state = _state(cfg_file, cfg, rules_home, refresh=True)
+        elif action == "test_sound":
+            _check_fields(payload, {"sound", "custom_file"})
+            play_kwargs: dict[str, Any] = {"config": cfg}
+            if "sound" in payload:
+                raw_sound = payload["sound"]
+                if not isinstance(raw_sound, str):
+                    raise ValueError("sound must be a string")
+                sound_name = raw_sound.strip().lower()
+                if sound_name not in contracts.SOUND_PRESETS:
+                    raise ValueError(f"Invalid sound: {sound_name!r}")
+                play_kwargs["sound_name"] = sound_name
+            if "custom_file" in payload:
+                play_kwargs["custom_file"] = _sound_custom_file(payload)
+            res = notify_sound.play_sound_test(**play_kwargs)
+            if not isinstance(res, dict):
+                res = {"played": False}
+            state = _state(cfg_file, cfg, rules_home)
+            return {
+                "ok": bool(res.get("played")),
+                "action": action,
+                "sound_result": res,
+                "state": state,
+            }
         else:
             if action in {"upsert_executor", "delete_executor", "add_model", "remove_model", "toggle_model"}:
                 _edit_executor(action, payload, cfg, cfg_file.with_name("model-catalog.json"))
@@ -1484,6 +1547,8 @@ def apply_config_mutation(
                 _edit_ui_verify(action, payload, cfg)
             elif action in {"set_worker_view", "reset_worker_view"}:
                 _edit_worker_view(action, payload, cfg)
+            elif action in {"set_sound", "reset_sound"}:
+                _edit_sound(action, payload, cfg)
             elif action in {"set_delivery", "reset_delivery"}:
                 _edit_delivery(action, payload, cfg)
             elif action in {"set_execution_profile", "reset_execution_profile"}:
@@ -1839,6 +1904,28 @@ function workerView(){
     append(f,append(el('div',null,'fields'),field('默认视图',view)),
       box(submit,button('恢复默认',()=>mutate('reset_worker_view')))));
 }
+function soundSettings(){
+  const s=state.sound||{enabled:true,sound:'cow-mooing',custom_file:'',on_failure:false,presets:['cow-mooing']};
+  const presets=(s.presets&&s.presets.length?s.presets:['cow-mooing']);
+  const choices=presets.map(v=>[v,v]);
+  const current=choices.some(x=>x[0]===s.sound)?s.sound:(presets[0]||'cow-mooing');
+  const enabled=checkbox(s.enabled!==false),onFailure=checkbox(Boolean(s.on_failure));
+  const sound=select(current,choices);
+  const custom=input(s.custom_file||'',{type:'text',placeholder:'可选，留空使用内置音效'});
+  const f=el('form'),submit=el('button','保存','primary');submit.type='submit';
+  f.onsubmit=e=>{e.preventDefault();try{
+    const values={enabled:enabled.checked,on_failure:onFailure.checked,sound:sound.value,custom_file:custom.value};
+    const changes=Object.fromEntries(Object.entries(values).filter(([key,value])=>value!==s[key]));
+    if(Object.keys(changes).length)mutate('set_sound',changes);
+  }catch(err){notice(err.message,true)}};
+  const hint='内置 cow-mooing（来自 hyper-vibekanban，Apache-2.0）。环境变量 HFLOW_SOUND / HFLOW_SOUND_FILE 可覆盖本机配置。';
+  return append(el('article'),el('h3','任务完成提示音（Completion Sound）'),el('small',hint),
+    append(f,append(el('div',null,'fields'),
+      field('启用提示音',enabled),field('失败时也播放',onFailure),
+      field('内置音效',sound),field('自定义音频路径',custom)),
+      box(submit,button('试听',()=>mutate('test_sound',{sound:sound.value,custom_file:custom.value})),
+        button('恢复默认',()=>mutate('reset_sound',{})))));
+}
 function deliverySettings(){
   const d=state.delivery||{};
   const modeLabels={manual:'manual（只计划）',judge:'judge（高阶裁判）',strict:'strict（双裁判）'};
@@ -1988,7 +2075,7 @@ function render(){
     const controls=box(el('h2','编码代理'),button('刷新模型目录',()=>mutate('refresh_catalog')),
       button(creating?'取消新增':'新增执行器',()=>{creating=!creating;render()},'primary'));
     append(grid,...(state.executors||[]).map(executor));
-    content.replaceChildren(...[banner,unregistered,adapt,controls,executionProfile(),workerView(),deliverySettings(),computePool(),sreWebhook(),creating?append(el('article'),executorForm()):null,grid].filter(Boolean));
+    content.replaceChildren(...[banner,unregistered,adapt,controls,executionProfile(),workerView(),soundSettings(),deliverySettings(),computePool(),sreWebhook(),creating?append(el('article'),executorForm()):null,grid].filter(Boolean));
   }else if(tab===1){
     append(grid,...(state.slots||[]).map(slotForm),creating?slotForm({},(state.slots||[]).length):null);
     const restored=deletedBuiltins();
