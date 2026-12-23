@@ -287,11 +287,18 @@ ENV_HFLOW_SRE_TOKEN_FILE = "HFLOW_SRE_TOKEN_FILE"
 ENV_HFLOW_DISABLE_WATCHDOG = "HFLOW_DISABLE_WATCHDOG"
 ENV_HFLOW_DISABLE_EVOLVE = "HFLOW_DISABLE_EVOLVE"
 ENV_HFLOW_EVOLVE_NOTIFY = "HFLOW_EVOLVE_NOTIFY"
+ENV_HFLOW_SOUND = "HFLOW_SOUND"
+ENV_HFLOW_SOUND_FILE = "HFLOW_SOUND_FILE"
 ENV_HFLOW_REVIEW_WORKER = "HFLOW_REVIEW_WORKER"
 ENV_HFLOW_SELFTEST = "HFLOW_SELFTEST"
 
 EVOLVE_NOTIFY_MODES: tuple[str, ...] = ("inbox", "terminal", "off")
 DEFAULT_EVOLVE_NOTIFY = "inbox"
+
+SOUND_PRESETS: tuple[str, ...] = ("cow-mooing",)
+DEFAULT_SOUND_ENABLED = True
+DEFAULT_SOUND_PRESET = "cow-mooing"
+DEFAULT_SOUND_ON_FAILURE = False
 
 COMPUTE_POOL_MODES: tuple[str, ...] = ("off", "auto", "remote")
 DEFAULT_COMPUTE_MIN_FREE_MEM_MB = 1024
@@ -672,6 +679,54 @@ def delivery_config(config: dict[str, Any] | None = None) -> dict[str, Any]:
         "judge_timeout_secs": judge_timeout_secs,
         "notify_inbox": notify_inbox,
         "notify_on_delivered": notify_on_delivered,
+    }
+
+
+def sound_config(
+    config: dict[str, Any] | None = None,
+    *,
+    env: Mapping[str, str] | None = None,
+) -> dict[str, Any]:
+    """Read validated machine-local completion sound notification settings."""
+    cfg = config if isinstance(config, dict) else load_user_config()
+    raw = cfg.get("sound")
+    data = raw if isinstance(raw, dict) else {}
+    environ = os.environ if env is None else env
+
+    enabled = data.get("enabled", DEFAULT_SOUND_ENABLED)
+    if not isinstance(enabled, bool):
+        enabled = DEFAULT_SOUND_ENABLED
+    env_sound = environ.get(ENV_HFLOW_SOUND)
+    if env_sound is not None and env_sound.strip():
+        norm = env_sound.strip().lower()
+        if norm in ("0", "false", "no", "off"):
+            enabled = False
+        elif norm in ("1", "true", "yes", "on"):
+            enabled = True
+
+    sound = str(data.get("sound", DEFAULT_SOUND_PRESET) or DEFAULT_SOUND_PRESET).strip().lower()
+    if sound not in SOUND_PRESETS:
+        sound = DEFAULT_SOUND_PRESET
+
+    custom_file = _coerce_str_path(data.get("custom_file", data.get("customFile", data.get("file", ""))))
+    env_file = environ.get(ENV_HFLOW_SOUND_FILE)
+    if env_file is not None and env_file.strip():
+        candidate = env_file.strip()
+        if candidate.lower() in SOUND_PRESETS:
+            sound = candidate.lower()
+            custom_file = ""
+        else:
+            custom_file = candidate
+
+    on_failure = data.get("on_failure", data.get("onFailure", DEFAULT_SOUND_ON_FAILURE))
+    if not isinstance(on_failure, bool):
+        on_failure = DEFAULT_SOUND_ON_FAILURE
+
+    return {
+        "enabled": enabled,
+        "sound": sound,
+        "custom_file": custom_file,
+        "on_failure": on_failure,
     }
 
 
