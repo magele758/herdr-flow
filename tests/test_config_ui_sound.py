@@ -244,7 +244,7 @@ class ConfigUiSoundTests(unittest.TestCase):
             "自定义音频路径",
             "试听",
             "恢复默认",
-            "workerView(),soundSettings()",
+            "sreWebhook(),soundSettings()",
         ):
             with self.subTest(needle=needle):
                 self.assertIn(needle, html)

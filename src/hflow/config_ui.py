@@ -2075,7 +2075,7 @@ function render(){
     const controls=box(el('h2','编码代理'),button('刷新模型目录',()=>mutate('refresh_catalog')),
       button(creating?'取消新增':'新增执行器',()=>{creating=!creating;render()},'primary'));
     append(grid,...(state.executors||[]).map(executor));
-    content.replaceChildren(...[banner,unregistered,adapt,controls,executionProfile(),workerView(),soundSettings(),deliverySettings(),computePool(),sreWebhook(),creating?append(el('article'),executorForm()):null,grid].filter(Boolean));
+    content.replaceChildren(...[banner,unregistered,adapt,controls,executionProfile(),workerView(),deliverySettings(),computePool(),sreWebhook(),soundSettings(),creating?append(el('article'),executorForm()):null,grid].filter(Boolean));
   }else if(tab===1){
     append(grid,...(state.slots||[]).map(slotForm),creating?slotForm({},(state.slots||[]).length):null);
     const restored=deletedBuiltins();
