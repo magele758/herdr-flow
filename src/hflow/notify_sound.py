@@ -28,6 +28,15 @@ BUILTIN_SOUND_ASSETS: dict[str, str] = {
 }
 SUCCESS_TERMINAL_STATUSES: frozenset[str] = frozenset({"completed", "delivered", "awaiting_closeout"})
 FAILURE_TERMINAL_STATUSES: frozenset[str] = frozenset({"failed", "error", "aborted"})
+MANUAL_TRIGGER = "manual"
+TRIGGER_SUCCESS_STATUSES: dict[str, frozenset[str]] = {
+    "deliver": frozenset({"delivered"}),
+    "closeout": frozenset({"completed"}),
+    "run": frozenset({"completed", "delivered", "awaiting_closeout"}),
+    "audit": frozenset({"completed"}),
+    "v1_batch": frozenset({"completed"}),
+    MANUAL_TRIGGER: frozenset({"completed"}),
+}
 DEFAULT_COOLDOWN_SECS = 3.0
 
 _TRUTHY = frozenset({"1", "true", "yes", "on"})
@@ -41,6 +50,20 @@ _SILENT_ENV = (
 _POWERSHELL_QUOTES = str.maketrans({quote: quote * 2 for quote in "'\u2018\u2019\u201a\u201b"})
 
 
+def _resolve_trigger(origin: str = "", formation: str = "", trigger: str = "") -> str:
+    explicit = str(trigger or "").strip().lower()
+    if explicit:
+        return explicit
+    orig = str(origin or "").strip().lower()
+    if orig in ("deliver", "closeout", "v1_batch"):
+        return orig
+    if orig == "run":
+        return "audit" if str(formation or "").strip().lower() == "audit" else "run"
+    if orig in ("cli_play", "sound_test", MANUAL_TRIGGER):
+        return MANUAL_TRIGGER
+    return orig
+
+
 def _suppression_reason(
     terminal_status: str,
     origin: str,
@@ -48,6 +71,9 @@ def _suppression_reason(
     force: bool,
     settings: Mapping[str, Any],
     environ: Mapping[str, str],
+    *,
+    formation: str = "",
+    trigger: str = "",
 ) -> str:
     if origin == "dry_run" or (dry_run and not force):
         return "dry_run"
@@ -58,8 +84,16 @@ def _suppression_reason(
             return reason
     if not settings["enabled"]:
         return "disabled"
+    resolved_trigger = _resolve_trigger(origin, formation, trigger)
+    if resolved_trigger != MANUAL_TRIGGER:
+        enabled_triggers = settings.get("triggers")
+        if not isinstance(enabled_triggers, (list, tuple, set, frozenset)):
+            enabled_triggers = contracts.DEFAULT_SOUND_TRIGGERS
+        if resolved_trigger not in enabled_triggers:
+            return "trigger_not_enabled"
     status = terminal_status.lower()
-    if status in SUCCESS_TERMINAL_STATUSES:
+    allowed_success = TRIGGER_SUCCESS_STATUSES.get(resolved_trigger, SUCCESS_TERMINAL_STATUSES)
+    if status in allowed_success:
         return ""
     if settings["on_failure"] and status in FAILURE_TERMINAL_STATUSES:
         return ""
@@ -70,6 +104,8 @@ def should_suppress_sound(
     *,
     terminal_status: str = "",
     origin: str = "",
+    formation: str = "",
+    trigger: str = "",
     dry_run: bool = False,
     force: bool = False,
     config: dict[str, Any] | None = None,
@@ -78,7 +114,10 @@ def should_suppress_sound(
     """Return ``(suppressed, reason)`` for a completion sound trigger."""
     environ = os.environ if env is None else env
     settings = contracts.sound_config(config=config, env=environ)
-    reason = _suppression_reason(terminal_status, origin, dry_run, force, settings, environ)
+    reason = _suppression_reason(
+        terminal_status, origin, dry_run, force, settings, environ,
+        formation=formation, trigger=trigger,
+    )
     return bool(reason), reason
 
 
@@ -235,6 +274,8 @@ def maybe_play_completion_sound(
     batch_id: str = "",
     delivery_id: str = "",
     origin: str = "",
+    formation: str = "",
+    trigger: str = "",
     dry_run: bool = False,
     force: bool = False,
     cooldown_secs: float = DEFAULT_COOLDOWN_SECS,
@@ -246,12 +287,16 @@ def maybe_play_completion_sound(
     stderr_fn: Callable[[str], None] | None = None,
 ) -> dict[str, Any]:
     """Best-effort fire-and-forget sound notification on task completion."""
-    result = {"played": False, "reason": "", "sound": "", "player": "", "path": ""}
+    resolved_trigger = _resolve_trigger(origin, formation, trigger)
+    result = {"played": False, "reason": "", "sound": "", "player": "", "path": "", "trigger": resolved_trigger}
     try:
         environ = os.environ if env is None else env
         settings = contracts.sound_config(config=config, env=environ)
         result["sound"] = settings["sound"]
-        reason = _suppression_reason(terminal_status, origin, dry_run, force, settings, environ)
+        reason = _suppression_reason(
+            terminal_status, origin, dry_run, force, settings, environ,
+            formation=formation, trigger=trigger,
+        )
         if reason:
             result["reason"] = reason
             return result

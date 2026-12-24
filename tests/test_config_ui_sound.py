@@ -79,6 +79,8 @@ class ConfigUiSoundTests(unittest.TestCase):
         self.assertEqual(sound["custom_file"], "/opt/alerts/done.wav")
         self.assertIs(sound["on_failure"], True)
         self.assertEqual(sound["presets"], ["cow-mooing"])
+        self.assertEqual(sound["triggers"], ["deliver", "closeout"])
+        self.assertEqual(sound["trigger_options"], list(contracts.SOUND_TRIGGERS))
         stored = json.loads(self.config_path.read_text(encoding="utf-8"))
         self.assertIs(stored["keep"], True)
 
@@ -89,15 +91,18 @@ class ConfigUiSoundTests(unittest.TestCase):
             sound="cow-mooing",
             custom_file="  /tmp/custom.wav  ",
             on_failure=True,
+            triggers=["deliver", "audit", "deliver"],
         )
         sound = state["sound"]
         self.assertIs(sound["enabled"], False)
         self.assertEqual(sound["sound"], "cow-mooing")
         self.assertEqual(sound["custom_file"], "/tmp/custom.wav")
         self.assertIs(sound["on_failure"], True)
+        self.assertEqual(sound["triggers"], ["deliver", "audit"])
         stored = json.loads(self.config_path.read_text(encoding="utf-8"))["sound"]
         self.assertIs(stored["enabled"], False)
         self.assertEqual(stored["sound"], "cow-mooing")
+        self.assertEqual(stored["triggers"], ["deliver", "audit"])
         self.assertEqual(stored["custom_file"], "/tmp/custom.wav")
         self.assertIs(stored["on_failure"], True)
 
@@ -166,6 +171,9 @@ class ConfigUiSoundTests(unittest.TestCase):
             ("set_sound", {"custom_file": "/tmp/a.wav\n"}),
             ("set_sound", {"custom_file": "/tmp/a.wav\r"}),
             ("set_sound", {"custom_file": "a" * 1025}),
+            ("set_sound", {"triggers": "deliver"}),
+            ("set_sound", {"triggers": ["bogus"]}),
+            ("set_sound", {"triggers": [123]}),
             ("reset_sound", {"enabled": True}),
             ("reset_sound", {"sound": "cow-mooing"}),
         )
@@ -235,6 +243,11 @@ class ConfigUiSoundTests(unittest.TestCase):
             "Apache-2.0",
             "HFLOW_SOUND",
             "HFLOW_SOUND_FILE",
+            "HFLOW_SOUND_TRIGGERS",
+            "hflow sound play",
+            "deliver（交付完成）",
+            "closeout（收尾完成）",
+            "audit（独立审计）",
             "mutate('set_sound'",
             "mutate('test_sound'",
             "mutate('reset_sound'",

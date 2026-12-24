@@ -424,7 +424,11 @@ def _state(cfg_file: Path, cfg: dict[str, Any], rules_home: Path | None, *, refr
             "targets": list(contracts.DELIVERY_TARGETS),
             "judge_slot_options": ["high", *reviewer_options[1:]],
         },
-        "sound": {**contracts.sound_config(cfg), "presets": list(contracts.SOUND_PRESETS)},
+        "sound": {
+            **contracts.sound_config(cfg),
+            "presets": list(contracts.SOUND_PRESETS),
+            "trigger_options": list(contracts.SOUND_TRIGGERS),
+        },
         "execution_profile": _execution_profile_state(cfg),
         "compute_pool": {
             **contracts.compute_pool_config(cfg),
@@ -1038,7 +1042,7 @@ def _edit_sound(action: str, payload: Mapping[str, Any], cfg: dict[str, Any]) ->
         _check_fields(payload, set())
         cfg.pop("sound", None)
         return
-    _check_fields(payload, {"enabled", "sound", "custom_file", "on_failure"})
+    _check_fields(payload, {"enabled", "sound", "custom_file", "on_failure", "triggers"})
     if not payload:
         raise ValueError("set_sound requires at least one field")
     changes: dict[str, Any] = {}
@@ -1056,6 +1060,20 @@ def _edit_sound(action: str, payload: Mapping[str, Any], cfg: dict[str, Any]) ->
         changes["sound"] = value
     if "custom_file" in payload:
         changes["custom_file"] = _sound_custom_file(payload)
+    if "triggers" in payload:
+        raw_triggers = payload["triggers"]
+        if not isinstance(raw_triggers, list):
+            raise ValueError("triggers must be a list of trigger names")
+        cleaned: list[str] = []
+        for item in raw_triggers:
+            if not isinstance(item, str):
+                raise ValueError("triggers entries must be strings")
+            name = item.strip().lower()
+            if name not in contracts.SOUND_TRIGGERS:
+                raise ValueError(f"Invalid sound trigger: {item!r}")
+            if name not in cleaned:
+                cleaned.append(name)
+        changes["triggers"] = cleaned
     existing = cfg.get("sound")
     cfg["sound"] = {**(existing if isinstance(existing, dict) else {}), **changes}
 
@@ -1905,24 +1923,32 @@ function workerView(){
       box(submit,button('恢复默认',()=>mutate('reset_worker_view')))));
 }
 function soundSettings(){
-  const s=state.sound||{enabled:true,sound:'cow-mooing',custom_file:'',on_failure:false,presets:['cow-mooing']};
+  const s=state.sound||{enabled:true,sound:'cow-mooing',custom_file:'',on_failure:false,triggers:['deliver','closeout'],presets:['cow-mooing'],trigger_options:['deliver','closeout','run','audit','v1_batch']};
   const presets=(s.presets&&s.presets.length?s.presets:['cow-mooing']);
+  const triggerOptions=(s.trigger_options&&s.trigger_options.length?s.trigger_options:['deliver','closeout','run','audit','v1_batch']);
+  const activeTriggers=new Set(Array.isArray(s.triggers)?s.triggers:['deliver','closeout']);
   const choices=presets.map(v=>[v,v]);
   const current=choices.some(x=>x[0]===s.sound)?s.sound:(presets[0]||'cow-mooing');
   const enabled=checkbox(s.enabled!==false),onFailure=checkbox(Boolean(s.on_failure));
   const sound=select(current,choices);
   const custom=input(s.custom_file||'',{type:'text',placeholder:'可选，留空使用内置音效'});
+  const triggerBoxes=Object.fromEntries(triggerOptions.map(t=>[t,checkbox(activeTriggers.has(t))]));
   const f=el('form'),submit=el('button','保存','primary');submit.type='submit';
   f.onsubmit=e=>{e.preventDefault();try{
+    const triggers=triggerOptions.filter(t=>triggerBoxes[t].checked);
     const values={enabled:enabled.checked,on_failure:onFailure.checked,sound:sound.value,custom_file:custom.value};
     const changes=Object.fromEntries(Object.entries(values).filter(([key,value])=>value!==s[key]));
+    const prevTriggers=Array.isArray(s.triggers)?s.triggers:['deliver','closeout'];
+    if(JSON.stringify(triggers)!==JSON.stringify(prevTriggers))changes.triggers=triggers;
     if(Object.keys(changes).length)mutate('set_sound',changes);
   }catch(err){notice(err.message,true)}};
-  const hint='内置 cow-mooing（来自 hyper-vibekanban，Apache-2.0）。环境变量 HFLOW_SOUND / HFLOW_SOUND_FILE 可覆盖本机配置。';
+  const triggerLabels={deliver:'deliver（交付完成）',closeout:'closeout（收尾完成）',run:'run（单波 run 结束）',audit:'audit（独立审计）',v1_batch:'v1_batch（v1 批次）'};
+  const hint='内置 cow-mooing（来自 hyper-vibekanban，Apache-2.0）。默认仅在 deliver / closeout 播放，多 Wave 终局可手动调 hflow sound play。HFLOW_SOUND / HFLOW_SOUND_FILE / HFLOW_SOUND_TRIGGERS 可覆盖。';
   return append(el('article'),el('h3','任务完成提示音（Completion Sound）'),el('small',hint),
     append(f,append(el('div',null,'fields'),
       field('启用提示音',enabled),field('失败时也播放',onFailure),
-      field('内置音效',sound),field('自定义音频路径',custom)),
+      field('内置音效',sound),field('自定义音频路径',custom),
+      ...triggerOptions.map(t=>field(triggerLabels[t]||t,triggerBoxes[t]))),
       box(submit,button('试听',()=>mutate('test_sound',{sound:sound.value,custom_file:custom.value})),
         button('恢复默认',()=>mutate('reset_sound',{})))));
 }

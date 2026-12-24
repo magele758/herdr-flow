@@ -215,6 +215,7 @@ CONTROL_PLANE_COMMANDS: frozenset[str] = frozenset({
     "agy-switch",
     "executors",
     "compute",
+    "sound",
 })
 
 WORKER_DATA_PLANE_COMMANDS: frozenset[str] = frozenset({
@@ -289,6 +290,7 @@ ENV_HFLOW_DISABLE_EVOLVE = "HFLOW_DISABLE_EVOLVE"
 ENV_HFLOW_EVOLVE_NOTIFY = "HFLOW_EVOLVE_NOTIFY"
 ENV_HFLOW_SOUND = "HFLOW_SOUND"
 ENV_HFLOW_SOUND_FILE = "HFLOW_SOUND_FILE"
+ENV_HFLOW_SOUND_TRIGGERS = "HFLOW_SOUND_TRIGGERS"
 ENV_HFLOW_REVIEW_WORKER = "HFLOW_REVIEW_WORKER"
 ENV_HFLOW_SELFTEST = "HFLOW_SELFTEST"
 
@@ -296,9 +298,11 @@ EVOLVE_NOTIFY_MODES: tuple[str, ...] = ("inbox", "terminal", "off")
 DEFAULT_EVOLVE_NOTIFY = "inbox"
 
 SOUND_PRESETS: tuple[str, ...] = ("cow-mooing",)
+SOUND_TRIGGERS: tuple[str, ...] = ("deliver", "closeout", "run", "audit", "v1_batch")
 DEFAULT_SOUND_ENABLED = True
 DEFAULT_SOUND_PRESET = "cow-mooing"
 DEFAULT_SOUND_ON_FAILURE = False
+DEFAULT_SOUND_TRIGGERS: tuple[str, ...] = ("deliver", "closeout")
 
 COMPUTE_POOL_MODES: tuple[str, ...] = ("off", "auto", "remote")
 DEFAULT_COMPUTE_MIN_FREE_MEM_MB = 1024
@@ -682,6 +686,25 @@ def delivery_config(config: dict[str, Any] | None = None) -> dict[str, Any]:
     }
 
 
+def _parse_sound_triggers(value: Any, *, fallback: tuple[str, ...] = DEFAULT_SOUND_TRIGGERS) -> list[str]:
+    if isinstance(value, str):
+        raw_text = value.strip().lower()
+        if raw_text in ("none", "off", ""):
+            return []
+        items = [part.strip().lower() for part in raw_text.split(",")]
+    elif isinstance(value, (list, tuple)):
+        if not value:
+            return []
+        items = [str(item).strip().lower() for item in value if isinstance(item, str)]
+    else:
+        return list(fallback)
+    deduped: list[str] = []
+    for item in items:
+        if item in SOUND_TRIGGERS and item not in deduped:
+            deduped.append(item)
+    return deduped if deduped or (isinstance(value, (list, tuple)) and not items) else list(fallback)
+
+
 def sound_config(
     config: dict[str, Any] | None = None,
     *,
@@ -722,11 +745,20 @@ def sound_config(
     if not isinstance(on_failure, bool):
         on_failure = DEFAULT_SOUND_ON_FAILURE
 
+    if "triggers" in data:
+        triggers = _parse_sound_triggers(data.get("triggers"))
+    else:
+        triggers = list(DEFAULT_SOUND_TRIGGERS)
+    env_triggers = environ.get(ENV_HFLOW_SOUND_TRIGGERS)
+    if env_triggers is not None and env_triggers.strip():
+        triggers = _parse_sound_triggers(env_triggers, fallback=tuple(triggers))
+
     return {
         "enabled": enabled,
         "sound": sound,
         "custom_file": custom_file,
         "on_failure": on_failure,
+        "triggers": triggers,
     }
 
 
