@@ -227,6 +227,20 @@ class SkillRulesTests(unittest.TestCase):
                 with self.subTest(path=path, token=token):
                     self.assertIn(token, doc, f"{path} missing {token}")
 
+    def test_completion_sound_closeout_rule_is_documented(self):
+        # Both docs must require coordinators to call `hflow sound play` before
+        # final user handoff when a multi-Wave/manual closeout bypasses
+        # `hflow deliver` and `hflow closeout --apply`.
+        for path, doc in self.docs.items():
+            with self.subTest(path=path):
+                self.assertIn("`hflow sound play`", doc)
+                self.assertIn("`HFLOW_SOUND=0`", doc)
+                self.assertRegex(
+                    doc,
+                    r"未走这两条命令.{0,40}?汇报前必须补跑一次 `hflow sound play`",
+                )
+        self.assertIn("`hflow config set-sound`", self.docs["skill/SKILL.md"])
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -38,7 +38,7 @@ description: >-
 1. **读实产、不盲猜**：核对本波实际产出的冻结 `SHA`、导出符号、文件路径与硬验证日志，绝不凭印象写下一波简报。
 2. **动态定下波队形**：正常推进用 `decompose` 吃满横向并发；路线分歧切 `race`；单点卡壳局部切 `pair`；高风险合入前挂 `audit`；需要暂停交接落 `relay`。
 3. **一行同步用户**：波次切换时向用户输出一行「本波结论 → 下波队形 + 理由｜Runner｜隔离/只读｜验收命令」（缺验收口径、异族降级或高风险合入时先确认）。
-4. **终波按交付档位收尾**：全量验测与必要盲审通过后，先 Review 差异和写边界，再跑硬验收及 `hflow rules check --repo <path> --stage closeout|release`。Release Judge 档位为 `judge` / `strict`（`hflow config set-delivery` 或 `--delivery`）时运行 `hflow deliver --run "$R"`，由异构高档 Release Judge 评估门禁并按仓库交付标准直接落地（PR + CI 自动合入 / 分支推送 / 仓库 ship 步骤），不要把成果只留在本地。仅 `manual` 或 `needs_human`（硬门禁失败需豁免、产品取舍含糊、破坏性或生产动作、耦合的脏 WIP、Judge 分歧或低置信）才暂停：输出终端升级报告并发送 Plannotator Inbox escalation 决策卡，然后 `hflow deliver --run "$R" --approve` 或 `--resume`；只看计划用 `hflow deliver --run "$R" --plan`。没有专属 `delivery` 规则包时按默认上限（例如 `pr_auto_merge`）执行，并请用户确认后用 `hflow rules init-delivery` 保存落地标准。用户可见功能、CLI 命令或 flag、队形或配置项一旦新增或变更，须在 closeout/交付前同步更新仓库 README（双语并存时同时更新 `README.md` 与 `README.zh-CN.md`），确保其中的 CLI、功能与数量描述与已交付代码一致。变更 SQLite 表（`src/hflow/ledger.py`）、打包模块清单（`scripts/build.py` 的 `MODULES`）或 `mods/` 下的 Herdr Mod 时，同样须在 closeout/交付前同步 `README.md` 与 `README.zh-CN.md` 中的表名、模块数与 Mod 路径及数量。
+4. **终波按交付档位收尾**：全量验测与必要盲审通过后，先 Review 差异和写边界，再跑硬验收及 `hflow rules check --repo <path> --stage closeout|release`。Release Judge 档位为 `judge` / `strict`（`hflow config set-delivery` 或 `--delivery`）时运行 `hflow deliver --run "$R"`，由异构高档 Release Judge 评估门禁并按仓库交付标准直接落地（PR + CI 自动合入 / 分支推送 / 仓库 ship 步骤），不要把成果只留在本地。仅 `manual` 或 `needs_human`（硬门禁失败需豁免、产品取舍含糊、破坏性或生产动作、耦合的脏 WIP、Judge 分歧或低置信）才暂停：输出终端升级报告并发送 Plannotator Inbox escalation 决策卡，然后 `hflow deliver --run "$R" --approve` 或 `--resume`；只看计划用 `hflow deliver --run "$R" --plan`。没有专属 `delivery` 规则包时按默认上限（例如 `pr_auto_merge`）执行，并请用户确认后用 `hflow rules init-delivery` 保存落地标准。用户可见功能、CLI 命令或 flag、队形或配置项一旦新增或变更，须在 closeout/交付前同步更新仓库 README（双语并存时同时更新 `README.md` 与 `README.zh-CN.md`），确保其中的 CLI、功能与数量描述与已交付代码一致。变更 SQLite 表（`src/hflow/ledger.py`）、打包模块清单（`scripts/build.py` 的 `MODULES`）或 `mods/` 下的 Herdr Mod 时，同样须在 closeout/交付前同步 `README.md` 与 `README.zh-CN.md` 中的表名、模块数与 Mod 路径及数量。任务完成提示音（牛叫）默认仅在 `hflow deliver`（`delivered`）与 `hflow closeout --apply`（`completed`）自动播放，中间波次默认静音；若因跨多仓、手工修审或后续部署验收等原因最终未走这两条命令，整票全部验收通过、向用户汇报前必须补跑一次 `hflow sound play`（自动遵守本机 `sound.enabled` / `HFLOW_SOUND=0` / `CI` 静音策略）。
 
 写范围不重叠才用 `shared`，重叠写入或同题赛马用 `worktree`；审计用冻结快照只读。隔离 worktree 与分片验收克隆会自动水合被 git 忽略的依赖和编译产物（见第 7 节）；`HFLOW_WORKSPACE_HYDRATION=off` 可关闭。简报必须给出输入、允许路径、验收命令和完成证据。
 
@@ -117,6 +117,8 @@ v3 `closeout` 始终要求非空 `--run` 并先出计划，只有显式 `--apply
 
 目标仓还没有专属 `delivery` 规则包时，按已配置的默认上限（例如 `pr_auto_merge`）执行，并请用户确认后用 `hflow rules init-delivery` 保存其落地标准。`manual` 或未启用自主交付时，仍可先出 closeout 计划，核对目标分支、写范围、冲突、审批和待清理资源，再显式 `--apply`。
 
+**任务完成提示音（牛叫）收口**：提示音默认仅在 `hflow deliver`（`delivered`）或 `hflow closeout --apply`（`completed`）退出时自动播放，中间波次（`decompose` / `race` / `audit` 等）默认静音，且普通对话结束不会自动响起。因此收尾优先走 `hflow deliver --run "$R"` 或 `hflow closeout --run "$R" --apply`；若因跨多仓交付、手工返修或后续部署验收等原因最终未走这两条命令，整票全部验收通过、向用户汇报前必须补跑一次 `hflow sound play`（自动遵守本机 `sound.enabled` / `HFLOW_SOUND=0` / `CI` 静音策略；调整触发点或音效用 `hflow config set-sound`）。
+
 ```bash
 hflow rules check --repo <path> --stage closeout
 hflow deliver --run "$R" --plan
@@ -135,6 +137,8 @@ hflow rules init-delivery
 # manual / 传统收尾：核对计划并获得执行授权后
 hflow closeout --run "$R"
 hflow closeout --run "$R" --apply
+# 多 Wave / 跨仓 / 手工收尾未走 deliver 或 closeout --apply 时，最终验收后补触发完成提示音
+hflow sound play
 ```
 
 ### UI 与自动化工作流：视频辅助开发与终验
