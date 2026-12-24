@@ -183,7 +183,7 @@ class SoundSuppressionTests(unittest.TestCase):
             True, origin="cli_play", trigger="manual", terminal_status="completed",
             env={"HFLOW_SOUND": "0"},
         )
-        for status in ("failed", "ERROR", "aborted"):
+        for status in ("failed", "ERROR", "aborted", "cancelled"):
             with self.subTest(status=status):
                 self.assert_suppressed(True, origin="deliver", terminal_status=status)
                 self.assert_suppressed(False, origin="deliver", terminal_status=status, config=on_failure)
