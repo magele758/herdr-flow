@@ -27,7 +27,7 @@ BUILTIN_SOUND_ASSETS: dict[str, str] = {
     "cow-mooing": "assets/cow-mooing.wav",
 }
 SUCCESS_TERMINAL_STATUSES: frozenset[str] = frozenset({"completed", "delivered", "awaiting_closeout"})
-FAILURE_TERMINAL_STATUSES: frozenset[str] = frozenset({"failed", "error", "aborted"})
+FAILURE_TERMINAL_STATUSES: frozenset[str] = frozenset({"failed", "error", "aborted", "cancelled"})
 MANUAL_TRIGGER = "manual"
 TRIGGER_SUCCESS_STATUSES: dict[str, frozenset[str]] = {
     "deliver": frozenset({"delivered"}),
