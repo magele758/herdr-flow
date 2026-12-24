@@ -655,7 +655,8 @@ class CliConfigSetSoundTests(_HermeticSoundMixin, unittest.TestCase):
             for action in parser._actions
             if isinstance(action, argparse._SubParsersAction)
         )
-        self.assertEqual(len(top_choices), 42)
+        self.assertEqual(len(top_choices), 43)
+        self.assertIn("sound", top_choices)
         config_choices = next(
             action.choices
             for action in top_choices["config"]._actions
@@ -678,6 +679,43 @@ class CliConfigSetSoundTests(_HermeticSoundMixin, unittest.TestCase):
         self.assertIn("HFLOW_WORKER=1", err)
         mutate.assert_not_called()
         play_test.assert_not_called()
+
+    def test_set_sound_triggers_and_sound_play_command(self) -> None:
+        code, out, _err = self.call("config", "set-sound", "--triggers", "deliver,closeout,audit", "--json")
+        self.assertEqual(code, 0)
+        data = json.loads(out)
+        self.assertEqual(data["state"]["sound"]["triggers"], ["deliver", "closeout", "audit"])
+
+        code, out, _err = self.call("config", "set-sound", "--triggers", "none", "--json")
+        self.assertEqual(code, 0)
+        self.assertEqual(json.loads(out)["state"]["sound"]["triggers"], [])
+
+        code, _out, _err = self.call("config", "set-sound", "--triggers", "deliver,bogus")
+        self.assertNotEqual(code, 0)
+
+        with patch.object(
+            cli.notify_sound, "maybe_play_completion_sound",
+            return_value={"played": True, "reason": "played", "sound": "cow-mooing", "player": "afplay", "path": "/x.wav", "trigger": "manual"},
+        ) as play_mock:
+            code, out, _err = self.call("sound", "play", "--json")
+        self.assertEqual(code, 0)
+        self.assertTrue(json.loads(out)["ok"])
+        self.assertEqual(play_mock.call_args.kwargs["trigger"], "manual")
+        self.assertEqual(play_mock.call_args.kwargs["cooldown_secs"], 0.0)
+        self.assertFalse(play_mock.call_args.kwargs["force"])
+
+        with patch.dict(os.environ, {"HFLOW_WORKER": "1"}):
+            code, _out, err = self.call("sound", "play")
+        self.assertEqual(code, EXIT_FORBIDDEN)
+        self.assertIn("HFLOW_WORKER=1", err)
+
+        with patch.object(
+            cli.notify_sound, "maybe_play_completion_sound",
+            return_value={"played": False, "reason": "disabled", "sound": "cow-mooing", "player": "", "path": "", "trigger": "manual"},
+        ):
+            code, out, _err = self.call("sound", "play", "--json")
+        self.assertEqual(code, 0)
+        self.assertTrue(json.loads(out)["ok"])
 
     def test_set_sound_enable_human_and_json(self) -> None:
         with (

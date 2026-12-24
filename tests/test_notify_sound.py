@@ -104,7 +104,7 @@ class SoundAssetTests(unittest.TestCase):
 
 class SoundSuppressionTests(unittest.TestCase):
     def assert_suppressed(self, expected, **overrides):
-        options = {"terminal_status": "completed", "env": {}, "config": {}, **overrides}
+        options = {"terminal_status": "completed", "origin": "closeout", "env": {}, "config": {}, **overrides}
         suppressed, reason = notify_sound.should_suppress_sound(**options)
         self.assertIs(suppressed, expected)
         self.assertIsInstance(reason, str)
@@ -140,16 +140,56 @@ class SoundSuppressionTests(unittest.TestCase):
 
     def test_eligible_statuses_and_failure_opt_in(self):
         on_failure = {"sound": {"on_failure": True}}
+        # Default triggers are deliver (delivered) and closeout (completed) only.
+        self.assert_suppressed(False, origin="deliver", terminal_status="delivered")
+        self.assert_suppressed(True, origin="deliver", terminal_status="completed")
+        self.assert_suppressed(True, origin="deliver", terminal_status="needs_human")
+        self.assert_suppressed(True, origin="deliver", terminal_status="needs_fix")
+        self.assert_suppressed(False, origin="closeout", terminal_status="COMPLETED")
+        self.assert_suppressed(True, origin="closeout", terminal_status="awaiting_closeout")
+        # Intermediate waves and audits are suppressed by default (run-9982e857983e regression).
+        self.assert_suppressed(True, origin="run", formation="audit", terminal_status="completed")
+        self.assert_suppressed(True, origin="run", formation="decompose", terminal_status="awaiting_closeout")
+        self.assert_suppressed(True, origin="v1_batch", terminal_status="completed")
+        # Opt-in via triggers enables them selectively.
+        self.assert_suppressed(
+            False, origin="run", formation="audit", terminal_status="completed",
+            config={"sound": {"triggers": ["audit"]}},
+        )
+        self.assert_suppressed(
+            True, origin="run", formation="decompose", terminal_status="awaiting_closeout",
+            config={"sound": {"triggers": ["audit"]}},
+        )
         for status in ("COMPLETED", "delivered", "awaiting_closeout"):
             with self.subTest(status=status):
-                self.assert_suppressed(False, terminal_status=status)
+                self.assert_suppressed(
+                    False, origin="run", formation="decompose", terminal_status=status,
+                    config={"sound": {"triggers": ["run"]}},
+                )
+        self.assert_suppressed(
+            False, origin="v1_batch", terminal_status="completed",
+            env={"HFLOW_SOUND_TRIGGERS": "v1_batch"},
+        )
+        self.assert_suppressed(
+            True, origin="deliver", terminal_status="delivered",
+            env={"HFLOW_SOUND_TRIGGERS": "none"},
+        )
+        # Manual cli_play bypasses triggers while respecting enabled/CI.
+        self.assert_suppressed(
+            False, origin="cli_play", trigger="manual", terminal_status="completed",
+            config={"sound": {"triggers": []}},
+        )
+        self.assert_suppressed(
+            True, origin="cli_play", trigger="manual", terminal_status="completed",
+            env={"HFLOW_SOUND": "0"},
+        )
         for status in ("failed", "ERROR", "aborted"):
             with self.subTest(status=status):
-                self.assert_suppressed(True, terminal_status=status)
-                self.assert_suppressed(False, terminal_status=status, config=on_failure)
+                self.assert_suppressed(True, origin="deliver", terminal_status=status)
+                self.assert_suppressed(False, origin="deliver", terminal_status=status, config=on_failure)
         for status in ("", "running"):
             with self.subTest(status=status):
-                self.assert_suppressed(True, terminal_status=status, config=on_failure)
+                self.assert_suppressed(True, origin="closeout", terminal_status=status, config=on_failure)
 
     def test_force_skips_regular_suppression(self):
         self.assert_suppressed(False, force=True, config={"sound": {"enabled": False}})
@@ -254,7 +294,7 @@ class CompletionSoundTests(unittest.TestCase):
         self.marker = self.home / "cache" / "sounds" / ".last_played"
 
     def play(self, **overrides):
-        options = {**self.options, "terminal_status": "completed", "cooldown_secs": 300, **overrides}
+        options = {**self.options, "origin": "closeout", "terminal_status": "completed", "cooldown_secs": 300, **overrides}
         with patch.object(sys, "platform", "darwin"):
             return notify_sound.maybe_play_completion_sound(**options)
 
@@ -263,7 +303,8 @@ class CompletionSoundTests(unittest.TestCase):
         with redirect_stdout(stdout):
             result = self.play()
         self.assertEqual(stdout.getvalue(), "")
-        self.assertEqual(set(result), {"played", "reason", "sound", "player", "path"})
+        self.assertEqual(set(result), {"played", "reason", "sound", "player", "path", "trigger"})
+        self.assertEqual(result["trigger"], "closeout")
         self.assertIs(result["played"], True)
         self.assertEqual(result["sound"], "cow-mooing")
         self.assertEqual(result["player"], "afplay")
@@ -277,7 +318,9 @@ class CompletionSoundTests(unittest.TestCase):
         with patch.object(sys, "platform", "win32"), patch.object(
             subprocess, "CREATE_NO_WINDOW", 0x08000000, create=True,
         ):
-            result = notify_sound.maybe_play_completion_sound(terminal_status="completed", **self.options)
+            result = notify_sound.maybe_play_completion_sound(
+                origin="closeout", terminal_status="completed", **self.options,
+            )
         self.assertTrue(result["played"])
         self.assertEqual(result["player"], "powershell.exe")
         self.assertEqual(self.popen.call_args.kwargs, {

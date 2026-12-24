@@ -36,7 +36,7 @@ from .contracts import (
     DEFAULT_MIN_QUALITY_RELIABILITY, DEFAULT_MIN_RACE_QUALITY_SCORE,
     DEFAULT_SPECULATIVE_REPAIR_MIN_SCORE, DEFAULT_SPECULATIVE_REPAIR_MODE, SPECULATIVE_REPAIR_MODES,
     EXIT_CONFLICT, EXIT_FAILED, EXIT_FORBIDDEN, EXIT_INVALID_INPUT, EXIT_OK, EXIT_TIMEOUT,
-    FORMATION_MODES, HFLOW_VERSION, MAX_CONCURRENT_JOBS, MAX_QUOTA_FAILOVERS, NextCheckpoint, RISK_TIERS, SHORTCUT_MODES, SOUND_PRESETS, TaskBoard,
+    FORMATION_MODES, HFLOW_VERSION, MAX_CONCURRENT_JOBS, MAX_QUOTA_FAILOVERS, NextCheckpoint, RISK_TIERS, SHORTCUT_MODES, SOUND_PRESETS, SOUND_TRIGGERS, TaskBoard,
     UI_VERIFY_BLOCK_ON, UI_VERIFY_DRIVERS, UI_VERIFY_MODES, UI_VERIFY_REVIEW_MODES, UiVerifyPolicy,
     VERDICT_DECISIONS, VERDICT_KINDS, VerifyResult, WORKER_DATA_PLANE_COMMANDS, WORKER_VIEW_MODES,
     WORKER_VIEW_OPTIONS, WorkerIdentity, RunnerTelemetryStats,
@@ -625,6 +625,10 @@ def _rules_and_config_subparsers(sub) -> None:
     sound_switch.add_argument("--disable", dest="enabled", action="store_const", const=False, help="关闭任务完成提示音")
     c_sound.add_argument("--sound", choices=SOUND_PRESETS, help="内置提示音预设（如 cow-mooing）")
     c_sound.add_argument("--file", dest="custom_file", help="自定义音频文件路径；空字符串 '' 恢复内置音效")
+    c_sound.add_argument(
+        "--triggers", default=None,
+        help=f"自动播放触发点，逗号分隔（{','.join(SOUND_TRIGGERS)} 或 none；默认 deliver,closeout）",
+    )
     sound_fail = c_sound.add_mutually_exclusive_group()
     sound_fail.add_argument("--on-failure", dest="on_failure", action="store_const", const=True, help="任务失败时也播放提示音")
     sound_fail.add_argument("--no-on-failure", dest="on_failure", action="store_const", const=False, help="任务失败时不播放提示音")
@@ -967,6 +971,7 @@ def build_parser() -> argparse.ArgumentParser:
     _rules_and_config_subparsers(sub)
     _selftest_and_evolve_subparsers(sub)
     _retro_subparser(sub)
+    _sound_subparser(sub)
 
     closeout = sub.add_parser("closeout", help="计划或执行收尾")
     for option in ("run", "repo", "work-dir", "branch", "target", "task-id", "project", "title"):
@@ -1330,6 +1335,81 @@ def _maybe_play_completion_sound(**kwargs: Any) -> None:
     except Exception:
         # Never fail the parent command or write to stdout; hook diagnostics use stderr_fn.
         return
+
+
+def _sound_subparser(sub) -> None:
+    sound_parser = sub.add_parser("sound", help="播放任务完成提示音（供多 Wave 终局兜底调用）", allow_abbrev=False)
+    ssub = sound_parser.add_subparsers(dest="action", required=True)
+    play = ssub.add_parser("play", help="播放当前配置的提示音（默认遵守 HFLOW_SOUND=0 与 CI 静音）", allow_abbrev=False)
+    play.add_argument("--sound", choices=SOUND_PRESETS, help="临时覆盖内置音效预设")
+    play.add_argument("--file", dest="custom_file", help="临时覆盖自定义音频文件路径")
+    play.add_argument("--force", action="store_true", help="忽略禁用、CI 与静音环境变量强制播放")
+    _json_option(play)
+    play.set_defaults(func=cmd_sound)
+
+
+def _parse_cli_sound_triggers(raw: str) -> list[str]:
+    text = raw.strip().lower()
+    if text in ("none", "off", ""):
+        return []
+    deduped: list[str] = []
+    invalid: list[str] = []
+    for part in text.split(","):
+        item = part.strip()
+        if not item:
+            continue
+        if item not in SOUND_TRIGGERS:
+            invalid.append(item)
+        elif item not in deduped:
+            deduped.append(item)
+    if invalid:
+        raise ValueError(
+            f"无效的 --triggers 值: {', '.join(invalid)}（可选: {', '.join(SOUND_TRIGGERS)} 或 none）"
+        )
+    return deduped
+
+
+def cmd_sound(args: argparse.Namespace) -> int:
+    action = getattr(args, "action", "play")
+    if action != "play":
+        raise ValueError(f"未知 sound 子命令: {action}")
+    config_override: dict[str, Any] | None = None
+    env_override: dict[str, str] | None = None
+    if args.sound is not None or args.custom_file is not None:
+        env_override = dict(os.environ)
+        user_cfg = load_user_config()
+        settings = sound_config(user_cfg, env=env_override)
+        if args.sound is not None:
+            settings.update(sound=args.sound, custom_file="")
+        if args.custom_file is not None:
+            settings["custom_file"] = args.custom_file
+        config_override = {**user_cfg, "sound": settings}
+        env_override.pop("HFLOW_SOUND_FILE", None)
+    sound_result = notify_sound.maybe_play_completion_sound(
+        origin="cli_play",
+        trigger="manual",
+        terminal_status="completed",
+        cooldown_secs=0.0,
+        force=bool(args.force),
+        config=config_override,
+        env=env_override,
+        stderr_fn=_evolve_stderr,
+    )
+    if not isinstance(sound_result, dict):
+        sound_result = {}
+    played = bool(sound_result.get("played"))
+    reason = str(sound_result.get("reason") or "-")
+    benign_suppressed = (not args.force) and reason in {"disabled", "ci", "worker", "selftest", "dry_run"}
+    ok = played or benign_suppressed
+    payload = {"ok": ok, "action": "sound_play", "sound_result": sound_result}
+    human = (
+        f"sound play played={str(played).lower()} "
+        f"sound={sound_result.get('sound') or '-'} "
+        f"player={sound_result.get('player') or '-'} "
+        f"reason={reason}"
+    )
+    _output(args, payload, human)
+    return EXIT_OK if ok else EXIT_FAILED
 
 
 def _prune_policy_from_args(args: argparse.Namespace) -> prune.PrunePolicy:
@@ -1723,6 +1803,7 @@ def cmd_run(args: argparse.Namespace) -> int:
         )
         _maybe_play_completion_sound(
             run_id=str(summary.get("run_id") or ""),
+            formation=str(summary.get("formation") or summary.get("mode") or spec.formation or ""),
             terminal_status=str(summary.get("status") or ""),
             origin="run",
         )
@@ -4461,7 +4542,8 @@ def _format_config_state(state: dict[str, Any]) -> str:
         f"[Sound] enabled={str(bool(sound_state.get('enabled', True))).lower()} "
         f"sound={sound_state.get('sound', 'cow-mooing')} "
         f"custom_file={sound_state.get('custom_file') or '-'} "
-        f"on_failure={str(bool(sound_state.get('on_failure', False))).lower()}"
+        f"on_failure={str(bool(sound_state.get('on_failure', False))).lower()} "
+        f"triggers={','.join(sound_state.get('triggers') or []) or 'none'}"
     )
     return "\n".join(lines)
 
@@ -4624,6 +4706,8 @@ def cmd_config(args: argparse.Namespace) -> int:
                 "on_failure": args.on_failure,
             }.items() if value is not None
         }
+        if args.triggers is not None:
+            provided["triggers"] = _parse_cli_sound_triggers(args.triggers)
         if args.reset and (provided or args.test):
             raise ValueError("--reset 不能与其它 sound 选项或 --test 同时使用")
         if args.reset:
@@ -4632,7 +4716,7 @@ def cmd_config(args: argparse.Namespace) -> int:
             return EXIT_OK
         if not provided and not args.test:
             raise ValueError(
-                "请指定 --enable、--disable、--sound、--file、--on-failure、--no-on-failure、--test 或 --reset"
+                "请指定 --enable、--disable、--sound、--file、--triggers、--on-failure、--no-on-failure、--test 或 --reset"
             )
         reply: dict[str, Any] | None = None
         if provided:
