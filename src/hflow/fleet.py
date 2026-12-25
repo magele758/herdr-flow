@@ -1072,16 +1072,53 @@ def select_node(
     return min(pool, key=lambda node: _rank_key(node, required_cli, planned_jobs))
 
 
+def _resolve_wsl_distro_for_host(host: str, wsl_distro: str, cache: dict[str, str]) -> str:
+    explicit = (wsl_distro or "").strip()
+    if explicit:
+        if _SAFE_WSL_DISTRO.fullmatch(explicit):
+            cache[host] = explicit
+        return explicit
+    if host in cache:
+        return cache[host]
+    lowered = host.lower()
+    for key, val in cache.items():
+        if key.lower() == lowered:
+            return val
+    return _configured_wsl_distro(host)
+
+
 class GitBranchHub:
     """Optional bare-repo branch hub over SSH (e.g. ``HFLOW_GIT_HUB_HOST``), with origin fallback."""
 
-    def __init__(self, hub_host: str | None = None, hub_base: str | None = None, run_cmd: RunCmd | None = None):
+    def __init__(
+        self,
+        hub_host: str | None = None,
+        hub_base: str | None = None,
+        run_cmd: RunCmd | None = None,
+        wsl_distros: dict[str, str] | None = None,
+    ):
         from .contracts import default_git_hub_base, default_git_hub_host
 
         self.hub_host = (default_git_hub_host() if hub_host is None else hub_host).strip()
         resolved_base = default_git_hub_base() if hub_base is None else hub_base
         self.hub_base = resolved_base.rstrip("/") or "~/hflow-git-hub"
         self._run_cmd = run_cmd
+        self._wsl_distros: dict[str, str] = {
+            str(k).strip(): str(v).strip()
+            for k, v in (wsl_distros or {}).items()
+            if str(k).strip() and str(v).strip()
+        }
+
+    def _resolve_wsl_distro(self, host: str, wsl_distro: str = "") -> str:
+        return _resolve_wsl_distro_for_host(host, wsl_distro, self._wsl_distros)
+
+    def _is_self_hub(self, host: str, remote_url: str, safe_slug: str) -> bool:
+        if not self.hub_host or self._validated_base() is None:
+            return False
+        return (
+            host.strip().lower() == self.hub_host.strip().lower()
+            and remote_url.strip() == self.bare_remote_url(safe_slug)
+        )
 
     def _run(self, argv: Sequence[str], timeout: int) -> Any:
         return _call(self._run_cmd, argv, timeout)
@@ -1105,7 +1142,7 @@ class GitBranchHub:
         if not self.hub_host:
             return False
         try:
-            proc = self._run(_ssh_argv(self.hub_host, "echo hub-ok"), timeout=8)
+            proc = self._run(_ssh_argv(self.hub_host, "echo hub-ok", wsl_distro=self._resolve_wsl_distro(self.hub_host)), timeout=8)
         except (OSError, subprocess.SubprocessError, TimeoutError, Exception):
             return False
         if proc is None:
@@ -1130,7 +1167,7 @@ class GitBranchHub:
         bare = f"{base}/{safe}.git"
         script = f"mkdir -p {base} && (test -d {bare} || git init --bare {bare})"
         try:
-            proc = self._run(_ssh_argv(self.hub_host, script), timeout=30)
+            proc = self._run(_ssh_argv(self.hub_host, script, wsl_distro=self._resolve_wsl_distro(self.hub_host)), timeout=30)
         except (OSError, subprocess.SubprocessError, TimeoutError, Exception) as exc:
             return False, str(exc)
         if proc is None:
@@ -1209,6 +1246,8 @@ class GitBranchHub:
         worker_name: str,
         base_branch: str,
         base_sha: str | None = None,
+        *,
+        wsl_distro: str = "",
     ) -> dict[str, Any]:
         safe_slug = self.repo_slug(slug)
         task = _safe_piece(task_id, "task")
@@ -1224,6 +1263,7 @@ class GitBranchHub:
             "worktree": worktree,
             "branch": branch,
             "remote_url": remote_url,
+            "push_remote_url": remote_url,
             "base_branch": base_branch,
             "base_sha": "",
             "error": "",
@@ -1231,15 +1271,24 @@ class GitBranchHub:
         if base_sha is not None and not _OBJECT_ID.fullmatch(base_sha):
             return {**result, "error": "base_sha must be a full commit SHA"}
         source = base_branch if base_branch.startswith("refs/heads/") else f"refs/heads/{base_branch}"
+        self_hub = self._is_self_hub(host, remote_url, safe_slug)
+        if self_hub:
+            base = self._validated_base() or "~/hflow-git-hub"
+            remote_setup = f"eff_remote={_remote_path(f'{base}/{safe_slug}.git')}"
+            emit_lines = 'printf \'%s\\n%s\\n%s\\n\' "$sha" "$dest" "$eff_remote"'
+        else:
+            remote_setup = f"eff_remote={shlex.quote(remote_url)}"
+            emit_lines = 'printf \'%s\\n%s\\n\' "$sha" "$dest"'
         script = "\n".join(
             [
                 "set -eu",
+                remote_setup,
                 f"dest=\"$HOME/{rel}\"",
                 'mkdir -p "$(dirname "$dest")"',
                 'if [ ! -e "$dest/.git" ]; then',
-                f'  git clone --no-checkout -- {shlex.quote(remote_url)} "$dest"',
+                '  git clone --no-checkout -- "$eff_remote" "$dest"',
                 "fi",
-                f'git -C "$dest" fetch --no-tags -- {shlex.quote(remote_url)} {shlex.quote(source)}',
+                f'git -C "$dest" fetch --no-tags -- "$eff_remote" {shlex.quote(source)}',
                 'sha=$(git -C "$dest" rev-parse --verify "FETCH_HEAD^{commit}")',
                 f"expected={shlex.quote((base_sha or '').lower())}",
                 'if [ -n "$expected" ] && [ "$sha" != "$expected" ]; then',
@@ -1249,23 +1298,36 @@ class GitBranchHub:
                 f'git -C "$dest" switch -C {shlex.quote(branch)} "$sha"',
                 'test "$(git -C "$dest" rev-parse HEAD)" = "$sha"',
                 _remote_warm_cache_hydration(safe_slug),
-                'printf \'%s\\n%s\\n\' "$sha" "$dest"',
+                emit_lines,
             ]
         )
+        distro = self._resolve_wsl_distro(host, wsl_distro)
         try:
-            proc = self._run(_ssh_argv(host, script), timeout=180)
+            proc = self._run(_ssh_argv(host, script, wsl_distro=distro), timeout=180)
         except Exception as exc:
             return {**result, "error": str(exc) or "ssh failed"}
         code, stdout, _ = _proc_fields(proc)
         if code:
             return {**result, "error": _command_error(proc, "remote worktree preparation failed")}
         lines = stdout.rstrip("\n").splitlines()
-        if len(lines) < 2 or not _OBJECT_ID.fullmatch(lines[-2]) or not lines[-1].startswith("/"):
+        push_remote_url = remote_url
+        if self_hub and len(lines) >= 3 and _OBJECT_ID.fullmatch(lines[-3]) and lines[-2].startswith("/") and lines[-1].startswith("/"):
+            sha, path, push_remote_url = lines[-3:]
+        elif len(lines) >= 2 and _OBJECT_ID.fullmatch(lines[-2]) and lines[-1].startswith("/"):
+            sha, path = lines[-2:]
+        else:
             return {**result, "error": "remote worktree preparation returned no path or commit SHA"}
-        sha, path = lines[-2:]
         if base_sha is not None and sha.lower() != base_sha.lower():
             return {**result, "error": f"expected baseline {base_sha}, got {sha}"}
-        return {**result, "ok": True, "work_dir": path, "path": path, "worktree": path, "base_sha": sha.lower()}
+        return {
+            **result,
+            "ok": True,
+            "work_dir": path,
+            "path": path,
+            "worktree": path,
+            "push_remote_url": push_remote_url,
+            "base_sha": sha.lower(),
+        }
 
     def fetch_worker_branch(
         self, local_repo: str, remote_url: str, branch: str, attempt_id: str = "",
@@ -1345,7 +1407,7 @@ class GitBranchHub:
                 ]
             )
             try:
-                proc = self._run(_ssh_argv(self.hub_host, script), timeout=60)
+                proc = self._run(_ssh_argv(self.hub_host, script, wsl_distro=self._resolve_wsl_distro(self.hub_host)), timeout=60)
             except (OSError, subprocess.SubprocessError, TimeoutError, Exception) as exc:
                 proc = None
                 errors.append(str(exc))
@@ -1362,7 +1424,7 @@ class GitBranchHub:
             rel = f".hflow-worktrees/{safe_slug}/{task}-{worker}"
             script = f'rm -rf "$HOME/{rel}"'
             try:
-                proc = self._run(_ssh_argv(host, script), timeout=30)
+                proc = self._run(_ssh_argv(host, script, wsl_distro=self._resolve_wsl_distro(host)), timeout=30)
             except (OSError, subprocess.SubprocessError, TimeoutError, Exception) as exc:
                 errors.append(f"{host}: {exc}")
                 continue
@@ -1404,18 +1466,7 @@ class RemoteTmuxExecutor:
         return _call(self._run_cmd, argv, timeout)
 
     def _resolve_wsl_distro(self, host: str, wsl_distro: str = "") -> str:
-        explicit = (wsl_distro or "").strip()
-        if explicit:
-            if _SAFE_WSL_DISTRO.fullmatch(explicit):
-                self._wsl_distros[host] = explicit
-            return explicit
-        if host in self._wsl_distros:
-            return self._wsl_distros[host]
-        lowered = host.lower()
-        for key, val in self._wsl_distros.items():
-            if key.lower() == lowered:
-                return val
-        return _configured_wsl_distro(host)
+        return _resolve_wsl_distro_for_host(host, wsl_distro, self._wsl_distros)
 
     def _ssh(self, host: str, remote_cmd: str, *, wsl_distro: str = "") -> list[str]:
         distro = self._resolve_wsl_distro(host, wsl_distro)
