@@ -138,7 +138,7 @@ class WorkerCleanupLifecycleTests(unittest.TestCase):
         self.root = Path(self._tmp.name).resolve()
         hflow_home = self.root / "hflow-home"
         hflow_home.mkdir()
-        env_patch = patch.dict(os.environ, {"HFLOW_HOME": str(hflow_home)})
+        env_patch = patch.dict(os.environ, {"HFLOW_HOME": str(hflow_home), "HFLOW_SOUND": "0"})
         env_patch.start()
         self.addCleanup(env_patch.stop)
         self.repo, self.base = _init_repo(self.root)
@@ -408,6 +408,7 @@ class WorkerCleanupLifecycleTests(unittest.TestCase):
         with patch.dict("os.environ", {
             "HFLOW_LEDGER_DB": str(self.root / "ledger.db"),
             "HFLOW_HOME": str(self.root),
+            "HFLOW_SOUND": "0",
             # This test drives controller closeout. A worker shell must not leak in.
             "HFLOW_WORKER": "",
         }), \

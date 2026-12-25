@@ -34,11 +34,12 @@ class CliEvolveLoopTests(unittest.TestCase):
         env = patch.dict(os.environ, {
             "HFLOW_LEDGER_DB": str(self.root / "ledger.db"),
             "HFLOW_HOME": str(self.root / "hflow-home"),
+            "HFLOW_SOUND": "0",
         })
         env.start()
         self.addCleanup(env.stop)
         for key in tuple(os.environ):
-            if key.startswith("HFLOW_") and key not in {"HFLOW_LEDGER_DB", "HFLOW_HOME"}:
+            if key.startswith("HFLOW_") and key not in {"HFLOW_LEDGER_DB", "HFLOW_HOME", "HFLOW_SOUND"}:
                 del os.environ[key]
         self.ledger = Ledger()
 
