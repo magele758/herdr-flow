@@ -32,11 +32,15 @@ class CliTests(unittest.TestCase):
         self.root = Path(temp.name)
         self.workspace = self.root / "repo"
         self.workspace.mkdir()
-        env = patch.dict(os.environ, {"HFLOW_LEDGER_DB": str(self.root / "ledger.db")})
+        env = patch.dict(os.environ, {
+            "HFLOW_LEDGER_DB": str(self.root / "ledger.db"),
+            "HFLOW_HOME": str(self.root / "hflow-home"),
+            "HFLOW_SOUND": "0",
+        })
         env.start()
         self.addCleanup(env.stop)
         for key in tuple(os.environ):
-            if key.startswith("HFLOW_") and key != "HFLOW_LEDGER_DB":
+            if key.startswith("HFLOW_") and key not in {"HFLOW_LEDGER_DB", "HFLOW_HOME", "HFLOW_SOUND"}:
                 del os.environ[key]
         self.identity = WorkerIdentity(True, "run-1", "task-1", "attempt-1", "alice", "worker")
         self.spec = ExecutionSpec("task-1", "project", str(self.workspace), "测试", "具体描述")
