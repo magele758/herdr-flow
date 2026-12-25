@@ -24,6 +24,15 @@ from urllib.parse import parse_qs
 DEFAULT_HOTKEY = (49, 0x80000)
 DEFAULT_LOCK_PATH = Path("/tmp/hflow-skydive-desktop.lock")
 REPORT_FILENAME = "skydive-report.json"
+COLD_LAUNCH_SETTLE_SECS = 1.5
+FOCUS_SETTLE_SECS = 0.35
+PASTE_SETTLE_SECS = 0.75
+POST_SUBMIT_SETTLE_SECS = 1.5
+SUBMIT_CONFIRM_TIMEOUT_SECS = 2.5
+SUBMIT_CONFIRM_POLL_SECS = 0.5
+_K_CG_WINDOW_LIST_ON_SCREEN_ONLY = 1
+_K_CF_STRING_UTF8 = 0x08000100
+_K_CF_NUMBER_SINT32 = 3
 _BEARER_RE = re.compile(r"Bearer\s+[A-Za-z0-9._+\-/=]+", re.I)
 _SECRET_RE = re.compile(r"(?i)\b(xsec_token|token|password|secret|api[_-]?key)\s*=\s*([^\s&]+)")
 _ERROR_RE = re.compile(r"(?:\bERROR\b|\bFATAL\b|\bException\b|\bTraceback\b|\b5\d\d\b)", re.I)
@@ -385,6 +394,14 @@ class _CGPoint(ctypes.Structure):
     _fields_ = [("x", ctypes.c_double), ("y", ctypes.c_double)]
 
 
+class _CGSize(ctypes.Structure):
+    _fields_ = [("width", ctypes.c_double), ("height", ctypes.c_double)]
+
+
+class _CGRect(ctypes.Structure):
+    _fields_ = [("origin", _CGPoint), ("size", _CGSize)]
+
+
 def _load_cg_cf() -> tuple[Any, Any]:
     cg = ctypes.CDLL("/System/Library/Frameworks/CoreGraphics.framework/CoreGraphics")
     cf = ctypes.CDLL("/System/Library/Frameworks/CoreFoundation.framework/CoreFoundation")
@@ -399,6 +416,185 @@ def _load_cg_cf() -> tuple[Any, Any]:
     cf.CFRelease.argtypes = [ctypes.c_void_p]
     cf.CFRelease.restype = None
     return cg, cf
+
+
+def _load_cg_window_cf() -> tuple[Any, Any]:
+    cg, cf = _load_cg_cf()
+    cg.CGWindowListCopyWindowInfo.argtypes = [ctypes.c_uint32, ctypes.c_uint32]
+    cg.CGWindowListCopyWindowInfo.restype = ctypes.c_void_p
+    cg.CGRectMakeWithDictionaryRepresentation.argtypes = [ctypes.c_void_p, ctypes.POINTER(_CGRect)]
+    cg.CGRectMakeWithDictionaryRepresentation.restype = ctypes.c_bool
+    cg.CGGetActiveDisplayList.argtypes = [ctypes.c_uint32, ctypes.POINTER(ctypes.c_uint32), ctypes.POINTER(ctypes.c_uint32)]
+    cg.CGGetActiveDisplayList.restype = ctypes.c_int32
+    cg.CGDisplayBounds.argtypes = [ctypes.c_uint32]
+    cg.CGDisplayBounds.restype = _CGRect
+    cf.CFArrayGetCount.argtypes = [ctypes.c_void_p]
+    cf.CFArrayGetCount.restype = ctypes.c_long
+    cf.CFArrayGetValueAtIndex.argtypes = [ctypes.c_void_p, ctypes.c_long]
+    cf.CFArrayGetValueAtIndex.restype = ctypes.c_void_p
+    cf.CFDictionaryGetValue.argtypes = [ctypes.c_void_p, ctypes.c_void_p]
+    cf.CFDictionaryGetValue.restype = ctypes.c_void_p
+    cf.CFStringCreateWithCString.argtypes = [ctypes.c_void_p, ctypes.c_char_p, ctypes.c_uint32]
+    cf.CFStringCreateWithCString.restype = ctypes.c_void_p
+    cf.CFStringGetCString.argtypes = [ctypes.c_void_p, ctypes.c_char_p, ctypes.c_long, ctypes.c_uint32]
+    cf.CFStringGetCString.restype = ctypes.c_bool
+    cf.CFBooleanGetValue.argtypes = [ctypes.c_void_p]
+    cf.CFBooleanGetValue.restype = ctypes.c_bool
+    cf.CFNumberGetValue.argtypes = [ctypes.c_void_p, ctypes.c_long, ctypes.c_void_p]
+    cf.CFNumberGetValue.restype = ctypes.c_bool
+    return cg, cf
+
+
+def _cf_string_to_py(cf: Any, ref: Any) -> str:
+    if not ref:
+        return ""
+    buf = ctypes.create_string_buffer(1024)
+    return buf.value.decode("utf-8", "replace") if cf.CFStringGetCString(ref, buf, len(buf), _K_CF_STRING_UTF8) else ""
+
+
+def _list_skydive_windows() -> list[dict[str, Any]] | None:
+    """List onscreen Skydive windows via CoreGraphics; return None when unavailable."""
+    if sys.platform != "darwin":
+        return None
+    try:
+        cg, cf = _load_cg_window_cf()
+    except (OSError, AttributeError):
+        return None
+    arr = cg.CGWindowListCopyWindowInfo(_K_CG_WINDOW_LIST_ON_SCREEN_ONLY, 0)
+    if not arr:
+        return None
+    keys: dict[str, Any] = {}
+    windows: list[dict[str, Any]] = []
+    try:
+        for label in ("kCGWindowOwnerName", "kCGWindowName", "kCGWindowBounds", "kCGWindowIsOnscreen", "kCGWindowLayer", "kCGWindowNumber"):
+            keys[label] = cf.CFStringCreateWithCString(None, label.encode("ascii"), _K_CF_STRING_UTF8)
+        count = cf.CFArrayGetCount(arr)
+        for index in range(count):
+            entry = cf.CFArrayGetValueAtIndex(arr, index)
+            if not entry:
+                continue
+            if _cf_string_to_py(cf, cf.CFDictionaryGetValue(entry, keys["kCGWindowOwnerName"])) != "Skydive":
+                continue
+            bounds_ref = cf.CFDictionaryGetValue(entry, keys["kCGWindowBounds"])
+            rect = _CGRect()
+            if not bounds_ref or not cg.CGRectMakeWithDictionaryRepresentation(bounds_ref, ctypes.byref(rect)):
+                continue
+            layer_ref = cf.CFDictionaryGetValue(entry, keys["kCGWindowLayer"])
+            layer_val = ctypes.c_int(0)
+            if layer_ref:
+                cf.CFNumberGetValue(layer_ref, _K_CF_NUMBER_SINT32, ctypes.byref(layer_val))
+            num_ref = cf.CFDictionaryGetValue(entry, keys["kCGWindowNumber"])
+            num_val = ctypes.c_int(0)
+            if num_ref:
+                cf.CFNumberGetValue(num_ref, _K_CF_NUMBER_SINT32, ctypes.byref(num_val))
+            onscreen_ref = cf.CFDictionaryGetValue(entry, keys["kCGWindowIsOnscreen"])
+            onscreen = bool(cf.CFBooleanGetValue(onscreen_ref)) if onscreen_ref else True
+            if not onscreen:
+                continue
+            windows.append({
+                "id": int(num_val.value),
+                "name": _cf_string_to_py(cf, cf.CFDictionaryGetValue(entry, keys["kCGWindowName"])),
+                "rect": (float(rect.origin.x), float(rect.origin.y), float(rect.size.width), float(rect.size.height)),
+                "layer": int(layer_val.value),
+                "onscreen": True,
+            })
+        return windows
+    except (OSError, AttributeError, TypeError, ValueError):
+        return None
+    finally:
+        for ref in keys.values():
+            if ref:
+                cf.CFRelease(ref)
+        cf.CFRelease(arr)
+
+
+def _launcher_rect_from_windows(windows: list[dict[str, Any]] | None) -> tuple[float, float, float, float] | None:
+    if not windows:
+        return None
+    for win in windows:
+        name = str(win.get("name") or "")
+        rect = win.get("rect")
+        if "launcher" in name.lower() and isinstance(rect, (tuple, list)) and len(rect) == 4:
+            return (float(rect[0]), float(rect[1]), float(rect[2]), float(rect[3]))
+    return None
+
+
+def _windows_signature(windows: list[dict[str, Any]] | None) -> frozenset[tuple[int, str, int, int, int, int]] | None:
+    if windows is None:
+        return None
+    items: list[tuple[int, str, int, int, int, int]] = []
+    for win in windows:
+        rect = win.get("rect")
+        if not isinstance(rect, (tuple, list)) or len(rect) != 4:
+            continue
+        items.append((
+            int(win.get("id", 0)),
+            str(win.get("name") or ""),
+            int(round(float(rect[0]) / 4.0)),
+            int(round(float(rect[1]) / 4.0)),
+            int(round(float(rect[2]) / 4.0)),
+            int(round(float(rect[3]) / 4.0)),
+        ))
+    return frozenset(items)
+
+
+def _task_started_since(
+    baseline_sig: frozenset[tuple[int, str, int, int, int, int]] | None,
+    current_windows: list[dict[str, Any]] | None,
+) -> bool | None:
+    """Return True if Skydive windows changed after submit, False if still identical idle launcher, None if unknown."""
+    if baseline_sig is None or current_windows is None:
+        return None
+    if _launcher_rect_from_windows(current_windows) is None:
+        return True
+    return _windows_signature(current_windows) != baseline_sig
+
+
+def _get_display_bounds() -> list[tuple[float, float, float, float]]:
+    if sys.platform != "darwin":
+        return []
+    try:
+        cg, _ = _load_cg_window_cf()
+        ids = (ctypes.c_uint32 * 16)()
+        count = ctypes.c_uint32(0)
+        if cg.CGGetActiveDisplayList(16, ids, ctypes.byref(count)) != 0:
+            return []
+        result: list[tuple[float, float, float, float]] = []
+        for idx in range(min(int(count.value), 16)):
+            bounds = cg.CGDisplayBounds(ids[idx])
+            result.append((
+                float(bounds.origin.x),
+                float(bounds.origin.y),
+                float(bounds.size.width),
+                float(bounds.size.height),
+            ))
+        return result
+    except (OSError, AttributeError, TypeError, ValueError):
+        return []
+
+
+def _display_index_for_point(
+    x: float,
+    y: float,
+    displays: list[tuple[float, float, float, float]] | None = None,
+) -> int | None:
+    """Return the 1-based screencapture -D display index containing (x, y), or closest display."""
+    bounds_list = _get_display_bounds() if displays is None else list(displays)
+    if not bounds_list:
+        return None
+    for idx, (dx, dy, dw, dh) in enumerate(bounds_list, start=1):
+        if dx <= x < dx + dw and dy <= y < dy + dh:
+            return idx
+    best_idx = 1
+    best_dist = float("inf")
+    for idx, (dx, dy, dw, dh) in enumerate(bounds_list, start=1):
+        cx = min(max(x, dx), dx + dw)
+        cy = min(max(y, dy), dy + dh)
+        dist = (x - cx) ** 2 + (y - cy) ** 2
+        if dist < best_dist:
+            best_dist = dist
+            best_idx = idx
+    return best_idx
 
 
 def _default_send_key(key: Any, modifiers: int = 0) -> None:
@@ -437,7 +633,7 @@ def _default_click_point(x: float, y: float) -> None:
         return
 
 
-def _default_get_launcher_rect() -> tuple[float, float, float, float] | None:
+def _osascript_get_launcher_rect() -> tuple[float, float, float, float] | None:
     script = (
         'tell application "System Events"\n'
         '  if not (exists process "Skydive") then return ""\n'
@@ -459,7 +655,7 @@ def _default_get_launcher_rect() -> tuple[float, float, float, float] | None:
             stdin=subprocess.DEVNULL,
             capture_output=True,
             text=True,
-            timeout=5,
+            timeout=8,
             check=False,
         )
         out = (proc.stdout or "").strip()
@@ -469,6 +665,19 @@ def _default_get_launcher_rect() -> tuple[float, float, float, float] | None:
         return (parts[0], parts[1], parts[2], parts[3]) if len(parts) == 4 else None
     except (OSError, ValueError, subprocess.TimeoutExpired):
         return None
+
+
+def _default_get_launcher_rect() -> tuple[float, float, float, float] | None:
+    windows = _list_skydive_windows()
+    if windows is not None:
+        rect = _launcher_rect_from_windows(windows)
+        if rect is not None:
+            return rect
+        # Fall back to System Events when Screen Recording masks window names.
+        if any(win.get("layer", 0) >= 100 and not win.get("name") for win in windows):
+            return _osascript_get_launcher_rect()
+        return None
+    return _osascript_get_launcher_rect()
 
 
 def _default_get_clipboard() -> str:
@@ -498,10 +707,19 @@ def _default_set_clipboard(value: Any) -> None:
         return
 
 
-def _default_capture_screen(path: Path) -> None:
+def _default_capture_screen(path: Path, display: int | None = None) -> None:
     try:
+        if display is not None and int(display) >= 1:
+            proc = subprocess.run(
+                ["screencapture", "-x", "-D", str(int(display)), str(path)],
+                stdin=subprocess.DEVNULL,
+                check=False,
+                timeout=10,
+            )
+            if proc.returncode == 0 and path.is_file():
+                return
         subprocess.run(["screencapture", "-x", str(path)], stdin=subprocess.DEVNULL, check=False, timeout=10)
-    except (OSError, subprocess.TimeoutExpired):
+    except (OSError, ValueError, subprocess.TimeoutExpired):
         pass
 
 
@@ -544,7 +762,10 @@ def run_skydive_capture(*, output_dir: Path, prompt: str = "", context: str = ""
     offsets = snapshot_log_offsets(paths)
     ops = dict(_ops or {})
     check_available = ops.get("check_available", is_skydive_available)
+    using_default_rect = "get_launcher_rect" not in ops
+    using_default_capture = "capture_screen" not in ops
     get_rect = ops.get("get_launcher_rect", _default_get_launcher_rect)
+    get_windows = ops.get("list_windows", _list_skydive_windows if using_default_rect else None)
     send_key = ops.get("send_key", _default_send_key)
     click_point = ops.get("click_point", _default_click_point)
     get_clipboard = ops.get("get_clipboard", _default_get_clipboard)
@@ -552,6 +773,7 @@ def run_skydive_capture(*, output_dir: Path, prompt: str = "", context: str = ""
     capture_screen = ops.get("capture_screen", _default_capture_screen)
     sleep = ops.get("sleep", time.sleep)
     launch_sleep = ops.get("launch_sleep", time.sleep if "sleep" not in ops else (lambda _seconds: None))
+    target_display: int | None = None
     report_server: ReportServer | None = None
     report: dict[str, Any] = {}
     keyframes: list[str] = []
@@ -582,16 +804,36 @@ def run_skydive_capture(*, output_dir: Path, prompt: str = "", context: str = ""
                     clipboard_saved = True
                 except Exception:
                     pass
+                def _focus_paste_submit(target_center: tuple[float, float]) -> None:
+                    click_point(*target_center)
+                    launch_sleep(FOCUS_SETTLE_SECS)
+                    send_key(0, 0x100000)   # Command+A
+                    launch_sleep(0.08)
+                    send_key(51, 0)         # Delete
+                    launch_sleep(0.10)
+                    set_clipboard(prompt_text)
+                    launch_sleep(0.15)
+                    send_key(9, 0x100000)   # Command+V
+                    launch_sleep(PASTE_SETTLE_SECS)
+                    send_key(36, 0)         # Return (submit prompt)
+
                 try:
                     rect = get_rect()
-                    if rect is None:
+                    cold_launch = rect is None
+                    if cold_launch:
                         send_key(*read_skydive_hotkey())
                         wait_end = time.monotonic() + 8.0
                         while time.monotonic() < wait_end:
-                            launch_sleep(0.35)
+                            launch_sleep(0.25)
                             rect = get_rect()
                             if rect is not None:
                                 break
+                        if rect is not None:
+                            # Let Skydive finish its startup capture/focus burst before pasting.
+                            launch_sleep(COLD_LAUNCH_SETTLE_SECS)
+                            refreshed = get_rect()
+                            if refreshed is not None:
+                                rect = refreshed
                     center = _rect_center(rect)
                     if center is None:
                         return {
@@ -604,18 +846,29 @@ def run_skydive_capture(*, output_dir: Path, prompt: str = "", context: str = ""
                             "duration_ms": int((time.monotonic() - started) * 1000),
                             "prompt_path": str(prompt_path),
                         }
-                    click_point(*center)
-                    launch_sleep(0.25)
-                    send_key(0, 0x100000)   # Command+A
-                    launch_sleep(0.08)
-                    send_key(51, 0)         # Delete
-                    launch_sleep(0.10)
-                    set_clipboard(prompt_text)
-                    launch_sleep(0.10)
-                    send_key(9, 0x100000)   # Command+V
-                    launch_sleep(0.55)
-                    send_key(36, 0)         # Return (submit prompt)
-                    launch_sleep(1.5)
+                    if using_default_capture:
+                        target_display = _display_index_for_point(*center)
+                    baseline_windows = get_windows() if callable(get_windows) else None
+                    baseline_sig = _windows_signature(baseline_windows)
+                    _focus_paste_submit(center)
+                    if baseline_sig is not None and callable(get_windows):
+                        confirm_deadline = time.monotonic() + SUBMIT_CONFIRM_TIMEOUT_SECS
+                        started_state: bool | None = False
+                        while time.monotonic() < confirm_deadline:
+                            launch_sleep(SUBMIT_CONFIRM_POLL_SECS)
+                            if report_server.event.is_set() or report_path.is_file():
+                                started_state = True
+                                break
+                            started_state = _task_started_since(baseline_sig, get_windows())
+                            if started_state is not False:
+                                break
+                        if started_state is False:
+                            retry_rect = get_rect() or rect
+                            retry_center = _rect_center(retry_rect) or center
+                            if using_default_capture:
+                                target_display = _display_index_for_point(*retry_center)
+                            _focus_paste_submit(retry_center)
+                    launch_sleep(POST_SUBMIT_SETTLE_SECS)
                 except Exception as exc:
                     reason = f"failed to launch Skydive: {exc}"
                 deadline = time.monotonic() + max(0.0, float(timeout_secs))
@@ -631,7 +884,10 @@ def run_skydive_capture(*, output_dir: Path, prompt: str = "", context: str = ""
                         frame = frames_dir / f"frame-{frame_index:04d}.png"
                         frame_index += 1
                         try:
-                            capture_screen(frame)
+                            if using_default_capture:
+                                _default_capture_screen(frame, display=target_display)
+                            else:
+                                capture_screen(frame)
                             if frame.is_file():
                                 keyframes.append(str(frame))
                         except Exception:

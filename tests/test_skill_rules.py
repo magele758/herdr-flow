@@ -241,6 +241,14 @@ class SkillRulesTests(unittest.TestCase):
                 )
         self.assertIn("`hflow config set-sound`", self.docs["skill/SKILL.md"])
 
+    def test_skydive_interactive_ui_rule_and_hardening_documented(self):
+        for path, doc in self.docs.items():
+            with self.subTest(path=path):
+                self.assertIn("UI + 交互逻辑改动规则", doc)
+                self.assertIn("`hflow ui-verify --driver skydive`", doc)
+                self.assertIn("CGWindowListCopyWindowInfo", doc)
+                self.assertIn("screencapture -x -D <display>", doc)
+
 
 if __name__ == "__main__":
     unittest.main()

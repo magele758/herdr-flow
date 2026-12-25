@@ -356,5 +356,147 @@ class PromptAndCaptureTests(unittest.TestCase):
         self.assertIn("lock", result["reason"].lower())
 
 
+class MultiDisplayAndSubmitHardeningTests(unittest.TestCase):
+    def test_display_index_for_point_handles_negative_y_and_fallback(self) -> None:
+        displays = [
+            (0.0, 0.0, 1728.0, 1117.0),
+            (0.0, -1080.0, 1920.0, 1080.0),
+            (-1920.0, -1200.0, 1920.0, 1200.0),
+        ]
+        self.assertEqual(skydive_driver._display_index_for_point(100.0, 100.0, displays), 1)
+        self.assertEqual(skydive_driver._display_index_for_point(1729.6, -1020.0, displays), 2)
+        self.assertEqual(skydive_driver._display_index_for_point(-191.4, -1140.0, displays), 3)
+        self.assertEqual(skydive_driver._display_index_for_point(2000.0, -1020.0, displays), 2)
+        self.assertIsNone(skydive_driver._display_index_for_point(0.0, 0.0, []))
+
+    def test_default_capture_screen_uses_display_flag_and_falls_back(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="hflow-skydive-cap-") as raw_dir:
+            frame = Path(raw_dir) / "frame.png"
+            cmds: list[list[str]] = []
+
+            def fake_run(cmd, **_kwargs):
+                cmds.append(list(cmd))
+                if "-D" in cmd:
+                    return type("Proc", (), {"returncode": 1})()
+                frame.write_bytes(b"png")
+                return type("Proc", (), {"returncode": 0})()
+
+            with patch.object(skydive_driver.subprocess, "run", side_effect=fake_run):
+                skydive_driver._default_capture_screen(frame, display=2)
+            self.assertEqual(cmds[0], ["screencapture", "-x", "-D", "2", str(frame)])
+            self.assertEqual(cmds[1], ["screencapture", "-x", str(frame)])
+
+    def test_get_launcher_rect_prefers_cg_and_falls_back_when_names_masked(self) -> None:
+        cg_wins = [{"id": 1, "name": "Skydive Launcher", "rect": (10.0, -20.0, 500.0, 100.0), "layer": 104, "onscreen": True}]
+        with patch.object(skydive_driver, "_list_skydive_windows", return_value=cg_wins), \
+             patch.object(skydive_driver, "_osascript_get_launcher_rect") as osa:
+            self.assertEqual(skydive_driver._default_get_launcher_rect(), (10.0, -20.0, 500.0, 100.0))
+            osa.assert_not_called()
+
+        masked_wins = [{"id": 1, "name": "", "rect": (10.0, -20.0, 500.0, 100.0), "layer": 104, "onscreen": True}]
+        with patch.object(skydive_driver, "_list_skydive_windows", return_value=masked_wins), \
+             patch.object(skydive_driver, "_osascript_get_launcher_rect", return_value=(1.0, 2.0, 3.0, 4.0)) as osa:
+            self.assertEqual(skydive_driver._default_get_launcher_rect(), (1.0, 2.0, 3.0, 4.0))
+            osa.assert_called_once()
+
+        with patch.object(skydive_driver, "_list_skydive_windows", return_value=None), \
+             patch.object(skydive_driver, "_osascript_get_launcher_rect", return_value=(5.0, 6.0, 7.0, 8.0)) as osa:
+            self.assertEqual(skydive_driver._default_get_launcher_rect(), (5.0, 6.0, 7.0, 8.0))
+            osa.assert_called_once()
+
+    def test_task_started_since_detects_idle_vs_active_and_ignores_jitter(self) -> None:
+        base = [{"id": 10, "name": "Skydive Launcher", "rect": (100.0, -100.0, 500.0, 116.0), "layer": 104, "onscreen": True}]
+        sig = skydive_driver._windows_signature(base)
+        self.assertFalse(skydive_driver._task_started_since(sig, base))
+        jitter = [{"id": 10, "name": "Skydive Launcher", "rect": (101.0, -101.0, 500.0, 116.0), "layer": 104, "onscreen": True}]
+        self.assertFalse(skydive_driver._task_started_since(sig, jitter))
+        with_pill = base + [{"id": 11, "name": "Task", "rect": (120.0, -60.0, 200.0, 40.0), "layer": 104, "onscreen": True}]
+        self.assertTrue(skydive_driver._task_started_since(sig, with_pill))
+        self.assertTrue(skydive_driver._task_started_since(sig, []))
+        self.assertIsNone(skydive_driver._task_started_since(None, base))
+        self.assertIsNone(skydive_driver._task_started_since(sig, None))
+
+    def test_cold_launch_waits_and_retries_submit_once_when_launcher_stays_idle(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="hflow-skydive-retry-") as raw_dir:
+            out = Path(raw_dir)
+            idle = [{"id": 42, "name": "Skydive Launcher", "rect": (1526.0, -1078.0, 509.0, 116.0), "layer": 104, "onscreen": True}]
+            keys: list[tuple[object, ...]] = []
+            launch_waits: list[float] = []
+            rects = iter([None, (1526.0, -1078.0, 509.0, 116.0), (1526.0, -1078.0, 509.0, 116.0)])
+            clock = [0.0]
+
+            def fake_mono() -> float:
+                clock[0] += 0.6
+                return clock[0]
+
+            def fake_sleep(_s: float) -> None:
+                (out / "skydive-report.json").write_text(json.dumps({"status": "PASS"}), encoding="utf-8")
+
+            captured_displays: list[int | None] = []
+
+            def fake_default_capture(path: Path, display: int | None = None) -> None:
+                captured_displays.append(display)
+                Path(path).write_bytes(b"png")
+
+            ops = {
+                "check_available": lambda: (True, ""),
+                "get_launcher_rect": lambda: next(rects, (1526.0, -1078.0, 509.0, 116.0)),
+                "list_windows": lambda: idle,
+                "send_key": lambda *key: keys.append(key),
+                "click_point": lambda *_pt: None,
+                "get_clipboard": lambda: "orig",
+                "set_clipboard": lambda _v: None,
+                "sleep": fake_sleep,
+                "launch_sleep": lambda s: launch_waits.append(s),
+            }
+            with patch.object(skydive_driver, "read_skydive_hotkey", return_value=(49, 0x80000)), \
+                 patch.object(skydive_driver, "_display_index_for_point", return_value=2), \
+                 patch.object(skydive_driver, "_default_capture_screen", side_effect=fake_default_capture), \
+                 patch.object(skydive_driver.time, "monotonic", side_effect=fake_mono):
+                result = skydive_driver.run_skydive_capture(
+                    output_dir=out, prompt="Run", timeout_secs=5, frame_interval_secs=0, lock_path=out / "lock", _ops=ops,
+                )
+        self.assertEqual(result["status"], "pass")
+        self.assertIn(skydive_driver.COLD_LAUNCH_SETTLE_SECS, launch_waits)
+        self.assertEqual(keys.count((36, 0)), 2)
+        self.assertEqual(captured_displays, [2])
+
+    def test_no_retry_when_window_changes_after_first_submit(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="hflow-skydive-noretry-") as raw_dir:
+            out = Path(raw_dir)
+            idle = [{"id": 42, "name": "Skydive Launcher", "rect": (1526.0, -1078.0, 509.0, 116.0), "layer": 104, "onscreen": True}]
+            active = idle + [{"id": 99, "name": "Task Pill", "rect": (1600.0, -960.0, 220.0, 36.0), "layer": 104, "onscreen": True}]
+            snaps = iter([idle, active])
+            keys: list[tuple[object, ...]] = []
+            captured_displays: list[int | None] = []
+
+            def fake_default_capture(path: Path, display: int | None = None) -> None:
+                captured_displays.append(display)
+                Path(path).write_bytes(b"png")
+
+            def fake_sleep(_s: float) -> None:
+                (out / "skydive-report.json").write_text(json.dumps({"status": "PASS"}), encoding="utf-8")
+
+            ops = {
+                "check_available": lambda: (True, ""),
+                "get_launcher_rect": lambda: (1526.0, -1078.0, 509.0, 116.0),
+                "list_windows": lambda: next(snaps, active),
+                "send_key": lambda *key: keys.append(key),
+                "click_point": lambda *_pt: None,
+                "get_clipboard": lambda: "orig",
+                "set_clipboard": lambda _v: None,
+                "sleep": fake_sleep,
+                "launch_sleep": lambda _s: None,
+            }
+            with patch.object(skydive_driver, "_display_index_for_point", return_value=2), \
+                 patch.object(skydive_driver, "_default_capture_screen", side_effect=fake_default_capture):
+                result = skydive_driver.run_skydive_capture(
+                    output_dir=out, prompt="Run", timeout_secs=5, frame_interval_secs=0, lock_path=out / "lock", _ops=ops,
+                )
+        self.assertEqual(result["status"], "pass")
+        self.assertEqual(keys.count((36, 0)), 1)
+        self.assertEqual(captured_displays, [2])
+
+
 if __name__ == "__main__":
     unittest.main()

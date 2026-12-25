@@ -147,7 +147,7 @@ hflow sound play
 
 三条直通入口（优先直接复用 `hflow ui-verify`，不要重复手拼 Playwright / `ffmpeg` / 无头 `agy` 命令行）：
 
-除 Web / Playwright 路径外，`--driver skydive` 可在本机 macOS 桌面运行 OpenAI Skydive E2E。驱动检查 macOS 辅助功能授权与 Skydive bundle 是否存在；不支持远程捕获。用 `--skydive-prompt` 或 `--skydive-prompt-file` 给出桌面任务，文件优先；默认等待 360 秒，可用 `--skydive-timeout` 设为 30–1800 秒。多次传入 `--server-log <path>` 在捕获前记录文件偏移、捕获后只收集新增日志字节；`--server-log-command <cmd>` 在捕获后以 shell 执行并合并输出（仅使用可信命令）。文件日志默认每来源最多读取 16 KiB，命令默认超时 15 秒；日志会针对常见凭据格式脱敏，但不是完整秘密检测。日志错误作为 P1 提示，不会单独触发 Stage 0 短路；Skydive 的 FAIL/BLOCKED 可升级为 P0，审查模型会把日志错误与结构化报告、截图交叉核对。
+除 Web / Playwright 路径外，`--driver skydive` 可在本机 macOS 桌面运行 OpenAI Skydive E2E。**UI + 交互逻辑改动规则**：凡改动涉及 UI 界面与交互逻辑（桌面端应用、按钮/表单/开关/卡片联动或端到端工作流交互），在本机 macOS 且 Skydive 可用（`Skydive.app` 已安装并授予辅助功能权限）时，单测通过后应主动配合 `hflow ui-verify --driver skydive`（附具体 `--skydive-prompt` / `--skydive-prompt-file`、`--ui-criteria` 与 `--server-log` / `--server-log-command`）做实机交互检测，不要只跑无 URL 的 `auto` 占位放行；纯静态/纯样式页面、远程/CI 或并行无人值守场景仍优先走 Playwright（`--url` / `--command` / `--ui-host`）。驱动检查 macOS 辅助功能授权与 Skydive bundle 是否存在；不支持远程捕获。窗口探测优先走 CoreGraphics `CGWindowListCopyWindowInfo`（`osascript` 回退），冷启动唤起后会等待稳定并校验是否进入运行态（若窗口仍停留在空闲占位态则重试提交一次），多屏下自动按 Launcher 所在显示器传 `screencapture -x -D <display>`。用 `--skydive-prompt` 或 `--skydive-prompt-file` 给出桌面任务，文件优先；默认等待 360 秒，可用 `--skydive-timeout` 设为 30–1800 秒。多次传入 `--server-log <path>` 在捕获前记录文件偏移、捕获后只收集新增日志字节；`--server-log-command <cmd>` 在捕获后以 shell 执行并合并输出（仅使用可信命令）。文件日志默认每来源最多读取 16 KiB，命令默认超时 15 秒；日志会针对常见凭据格式脱敏，但不是完整秘密检测。日志错误作为 P1 提示，不会单独触发 Stage 0 短路；Skydive 的 FAIL/BLOCKED 可升级为 P0，审查模型会把日志错误与结构化报告、截图交叉核对。
 
 
 ```bash
