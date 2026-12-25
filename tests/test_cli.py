@@ -2377,12 +2377,22 @@ class ExecutorTests(unittest.TestCase):
 
         self.spec.profile = "balanced"
         seen.clear()
-        with patch.object(self.executor.resources, "build_headless_cmd", return_value=command), \
+        audit_prompts: list[str] = []
+
+        def capture_headless(runner, prompt, **kwargs):
+            audit_prompts.append(prompt)
+            return command
+
+        with patch.object(self.executor.resources, "build_headless_cmd", side_effect=capture_headless), \
                 patch("hflow.v1_driver.build_native_multi_agent_directive", side_effect=fake_directive):
             self.executor.run_audit(str(self.repo), "codex", depth="lightweight", subject_sha=self.base)
             self.executor.run_audit(str(self.repo), "codex", depth="strict", subject_sha=self.base)
             self.executor.run_audit(str(self.repo), "codex", depth="deep", subject_sha=self.base)
         self.assertEqual(seen, ["balanced"])
+        self.assertEqual(len(audit_prompts), 3)
+        for audit_prompt in audit_prompts:
+            self.assertIn("[禁止直发 Plannotator Inbox]", audit_prompt)
+            self.assertIn("verdict", audit_prompt)
 
     def _herdr_handle(self):
         task = self.task(self.repo)

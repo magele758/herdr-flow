@@ -58,6 +58,8 @@ description: >-
 
 用 `mention` 向同 run 的任务发定向消息，用 `wait --for mention` 等待事件。用 `note add` 记录普通进展，用 `note next` 交接已完成项、未完成项及下一条验证命令。用 `artifact add/list` 登记及查看交付证据，用 `verdict submit/show` 提交及查看判决。用 `board show` 读依赖和所有权，用 `status` 查当前运行；任务板写入及判决比对由主控完成。
 
+**禁止直发 Plannotator Inbox**：`hflow` 会自动向所有非 mock 子 Worker（v1 / v3 / `audit`，含 `simple` 任务与远端 Worker）注入 `[禁止直发 Plannotator Inbox]` 禁令。`HFLOW_WORKER=1` 的子 Worker（及其内部原生 subagent）属临时会话，收件箱回复无法恢复或续跑，严禁直接调用 `plannotator-inbox` MCP（如 `send_message`、`card`、`resolve_message`）或 `plannotator inbox` / `plannotator card` CLI 向用户发消息、卡片或 `:::question`（优先于全局 Plannotator Inbox 主动汇报/提问规则）；所有进展、阻塞、取舍、风险与待人工决策项统一回传外层主控（`hflow note add` / `hflow mention`、`verdict` 或 v1 最终回复）。
+
 ## 3. 五种队形端到端剧本
 
 以下为 `hflow v3` 已落地的标准命令（如远端旧节点仍停留在 v1，主控应先用 `hflow --help` 核对版本并按第 5 节执行，不得用 v1 同名命令替代 v3 数据面）。`*.json` 为主控编制的 `ExecutionSpec`；至少写明 `repoPath`、`title`、`description` 和适合该任务的 `verifyCommand`。`$N`、`$R` 是实际检查点 ID 和 run ID。
@@ -105,7 +107,7 @@ hflow audit --spec-file audit.json
 
 ### QA 与收尾
 
-主控先看 diff、允许路径和失败日志，再跑硬验收及匹配的仓库规则（`hflow rules check --repo <path> --stage closeout|release`）。按风险使用独立审计和有界返修，默认最多 10 轮；持续同错则重新评估 Runner 或队形，仍有阻断项就保留现场。
+主控先看 diff、允许路径和失败日志，再跑硬验收及匹配的仓库规则（`hflow rules check --repo <path> --stage closeout|release`）。同时汇总各子 Worker 通过 `note` / `mention` / `verdict` 回传的待人工决策项，去重后如需提问，由主控在自身可续跑会话线程合并发送一条 Plannotator Inbox `:::question` 决策卡，避免子 Worker 产生无法恢复的死线程。按风险使用独立审计和有界返修，默认最多 10 轮；持续同错则重新评估 Runner 或队形，仍有阻断项就保留现场。
 
 用户可见功能、CLI 命令或 flag、队形或配置项一旦新增或变更，须在 closeout/交付前同步更新仓库 README（双语并存时同时更新 `README.md` 与 `README.zh-CN.md`），确保其中的 CLI、功能与数量描述与已交付代码一致。变更 SQLite 表（`src/hflow/ledger.py`）、打包模块清单（`scripts/build.py` 的 `MODULES`）或 `mods/` 下的 Herdr Mod 时，同样须在 closeout/交付前同步 `README.md` 与 `README.zh-CN.md` 中的表名、模块数与 Mod 路径及数量。
 

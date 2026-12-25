@@ -249,6 +249,15 @@ class SkillRulesTests(unittest.TestCase):
                 self.assertIn("CGWindowListCopyWindowInfo", doc)
                 self.assertIn("screencapture -x -D <display>", doc)
 
+    def test_worker_plannotator_inbox_suppression_documented(self):
+        for path, doc in self.docs.items():
+            with self.subTest(path=path):
+                self.assertIn("禁止直发 Plannotator Inbox", doc)
+                self.assertIn("`plannotator-inbox` MCP", doc)
+                self.assertIn("`plannotator inbox`", doc)
+                self.assertRegex(doc, r"合并(?:为|发送)一条")
+        self.assertIn("[禁止直发 Plannotator Inbox]", self.docs["skill/SKILL.md"])
+
 
 if __name__ == "__main__":
     unittest.main()
