@@ -1441,12 +1441,15 @@ class HerdrFleetWorkerExecutor:
         endpoint = base["endpoint"]
         handle.update(remote_namespace=namespace, remote_slug=slug, base_branch=base["branch"], remote_url=endpoint)
         clone_url = _git_output(repo, "remote", "get-url", "origin") if endpoint == "origin" else endpoint
+        wsl_distro = str(getattr(task.node, "wsl_distro", "") or "").strip()
         remote_work = self.git_hub.prepare_remote_worktree(
             handle["host"], clone_url, slug, namespace, name, base["branch"], base_sha=base_sha,
+            wsl_distro=wsl_distro,
         )
         _require_ok(remote_work, "Prepare remote worktree")
         remote_dir = remote_work["work_dir"]
         remote_branch = remote_work["branch"]
+        push_remote_url = str(remote_work.get("push_remote_url") or clone_url)
         session = f"hf-{namespace}"
         if not task.readonly:
             prompt += "\n\nFinish by committing your changes on the current branch. The coordinator handles the push."
@@ -1465,7 +1468,7 @@ class HerdrFleetWorkerExecutor:
         if not task.readonly:
             push = (
                 'test -z "$(git status --porcelain)" && '
-                + shlex.join(["git", "push", "--", clone_url, f"HEAD:refs/heads/{remote_branch}"])
+                + shlex.join(["git", "push", "--", push_remote_url, f"HEAD:refs/heads/{remote_branch}"])
             )
         handle.update(
             session_name=session,
@@ -1476,7 +1479,7 @@ class HerdrFleetWorkerExecutor:
         )
         launch = self.remote_tmux.spawn(
             handle["host"], session, remote_dir, command, f"{remote_dir}/ready",
-            attempt_id=identity.attempt_id, push_command=push,
+            attempt_id=identity.attempt_id, push_command=push, wsl_distro=wsl_distro,
         )
         _require_ok(launch, "Launch remote worker")
         handle["ready_file"] = launch["ready_file"]

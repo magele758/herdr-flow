@@ -63,6 +63,48 @@ class GitBranchHubTests(unittest.TestCase):
         self.assertIn("refs/heads/opc/task/base", script)
         self.assertIn(BASE_SHA, script)
 
+    def test_prepare_wraps_wsl_distro_and_uses_local_bare_repo_on_hub_host(self):
+        import base64
+
+        path = "/home/worker/.hflow-worktrees/project/task-worker"
+        bare = "/home/worker/hflow-git-hub/project.git"
+        # 1) Explicit or configured WSL distro wraps bash in wsl -d <distro> -- bash -c "bash <(echo ... | base64 -d)"
+        run = Mock(return_value=proc(stdout=f"{BASE_SHA}\n{path}\n"))
+        hub = GitBranchHub("git-hub", "~/hflow-git-hub", run_cmd=run)
+        with patch("hflow.fleet._configured_wsl_distro", return_value="Ubuntu"):
+            res_wsl = hub.prepare_remote_worktree(
+                "win-box", ENDPOINT, "project", "task", "worker", "opc/task/base", BASE_SHA,
+            )
+        self.assertTrue(res_wsl["ok"])
+        wrapped = run.call_args.args[0][-1]
+        self.assertIn("wsl -d Ubuntu -- bash -c", wrapped)
+        b64 = wrapped.split("echo ", 1)[1].split(" | base64 -d", 1)[0]
+        decoded = base64.b64decode(b64).decode("utf-8")
+        self.assertIn("set -eu", decoded)
+        self.assertIn(ENDPOINT, decoded)
+
+        # 2) Self-hub host uses local bare repo path ($HOME/hflow-git-hub/project.git) instead of self-SSH URL
+        run_hub = Mock(return_value=proc(stdout=f"{BASE_SHA}\n{path}\n{bare}\n"))
+        hub_self = GitBranchHub("git-hub", "~/hflow-git-hub", run_cmd=run_hub)
+        with patch("hflow.fleet._configured_wsl_distro", return_value=""):
+            res_self = hub_self.prepare_remote_worktree(
+                "GIT-HUB", ENDPOINT, "project", "task", "worker", "opc/task/base", BASE_SHA,
+            )
+        self.assertTrue(res_self["ok"])
+        self.assertEqual(res_self["remote_url"], ENDPOINT)
+        self.assertEqual(res_self["push_remote_url"], bare)
+        hub_script = run_hub.call_args.args[0][-1]
+        self.assertIn('eff_remote="$HOME"/hflow-git-hub/project.git', hub_script)
+        self.assertNotIn("ssh://git-hub/", hub_script)
+
+        # 3) cleanup_task_branches wraps WSL host commands too
+        run_clean = Mock(return_value=proc())
+        with patch("hflow.fleet._configured_wsl_distro", side_effect=lambda h: "Ubuntu" if h == "win-box" else ""):
+            hub_clean = GitBranchHub("git-hub", "~/hflow-git-hub", run_cmd=run_clean)
+            cleaned = hub_clean.cleanup_task_branches("project", "task", remote_hosts=[("win-box", "worker")])
+        self.assertTrue(cleaned["ok"])
+        self.assertIn("wsl -d Ubuntu -- bash -c", run_clean.call_args_list[1].args[0][-1])
+
     def test_prepare_rejects_failed_commands_missing_output_and_wrong_baseline(self):
         for response in (
             proc(1, stdout=f"{BASE_SHA}\n/home/worker\n", stderr="fetch failed"),
