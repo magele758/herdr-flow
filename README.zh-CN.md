@@ -419,6 +419,7 @@ hflow rules check --repo . --stage release
 - **交付记录管理**：`hflow deliver --list [--run] [--status]` 列出记录并先收敛过期 `judging`；`--status` 配合 `--list` / `--dismiss-stale` 按状态筛选（支持逗号分隔）；`--dismiss <DELIVERY_ID> [--reason ...]` 将未完成记录标为 `cancelled`（已 `delivered` 不可驳回）；`--dismiss-stale [--plan] [--older-than-hours N] [--reason ...] [--status ...]` 批量归档未完成历史记录，`--plan` 仅预览。
 - **6 种交付目标与发布/回滚闭环**：支持 `local_commit`、`local_merge`、`push_branch`、`open_pr`、`pr_auto_merge`（默认目标）与 `custom_ship`；结合仓库私有规则（`hflow rules init-delivery`）可声明 `ship_steps`（或 agent 模式的 `ship_instructions`）、`post_ship_verify` 发布后验证与失败自动执行的 `rollback_command`，交付记录持久化在 SQLite `deliveries` 表。
 - **红线升级人工（`needs_human`）**：遇到硬门禁失败、脏 WIP 冲突、裁判分歧、低置信度或命中敏感动作时，立即暂停在 `needs_human`，在终端输出结构化升级报告，并向 Plannotator Inbox 发送幂等 `:::question` 决策卡；人工审核确认后通过 `hflow deliver --run "$RUN_ID" --approve` 或 `--resume` 继续执行。
+- **子 Worker 禁止直发 Plannotator Inbox**：所有非 mock 子 Worker 简报（v1 / v3 / `audit`，含 `simple` 任务与远端 Worker）都会自动注入 `[禁止直发 Plannotator Inbox]`，禁止 `HFLOW_WORKER=1` 及其内部原生 subagent 直接调用 `plannotator-inbox` MCP 或 `plannotator inbox` / `plannotator card` CLI 发消息、卡片或 `:::question`。所有进展与待人工决策项统一经 `hflow note add` / `hflow mention` / `verdict`（v1 写最终回复）回传主控，由主控去重汇总后在自身可续跑会话线程统一发送。
 
 ```bash
 hflow config set-delivery --autonomy judge --default-target pr_auto_merge --judge-timeout 300

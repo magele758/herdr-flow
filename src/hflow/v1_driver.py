@@ -516,6 +516,26 @@ DYNAMIC_FEATURE_PREAMBLE = (
 )
 
 NATIVE_MULTI_AGENT_HEADER = "[内部多 Agent 并行协作指令]"
+WORKER_INBOX_SUPPRESSION_HEADER = "[禁止直发 Plannotator Inbox]"
+
+
+def build_worker_inbox_suppression_directive(*, runner: str = "", role: str = "worker") -> str:
+    """Build mandatory instructions preventing ephemeral workers from posting to Plannotator Inbox."""
+    cli = _resolve_runner_cli_for_prompt(runner) if runner else ""
+    if cli == "mock":
+        return ""
+    if str(role or "").strip().lower() == "auditor":
+        route = "将所有发现、阻塞项、风险与待人工裁决点写入 verdict 的 summary / defects（或 `hflow note add` / `hflow mention`）"
+    else:
+        route = "将所有进展、阻塞项、取舍、风险与待人工决策项写入 `hflow note add` / `hflow mention`（v1 批次写入最终回复的「待主控/人工决策」小节）"
+    return (
+        f"{WORKER_INBOX_SUPPRESSION_HEADER}\n"
+        "- 当前会话是 `HFLOW_WORKER=1` 临时子 Worker（回复收件箱既不能恢复也不能续跑）。"
+        "严格禁止你以及你内部派生的原生 subagent 调用 `plannotator-inbox` MCP 工具（如 `send_message`、`card`、`resolve_message`）"
+        "或 `plannotator inbox` / `plannotator card` CLI 直接向用户发送消息、卡片或 `:::question`。\n"
+        f"- {route}，由外层主控去重汇总后统一处理（需要人工拍板时由主控在自身可续跑会话线程中合并发送）。\n"
+        "- 本禁令优先于全局 Plannotator Inbox 主动汇报/提问规则。"
+    )
 
 _CLI_MULTI_AGENT_HINTS: dict[str, str] = {
     "codex": "主动使用 Codex 内置多 Agent / sub-agent 并行能力（如 spawn_agent 并行子代理与并行工具调用）",
@@ -2710,10 +2730,16 @@ def launch_hc_worker(
         )
         if directive:
             multi_agent_block = f"\n\n{directive}"
+    inbox_block = ""
+    if runner != "mock" and WORKER_INBOX_SUPPRESSION_HEADER not in prompt_text:
+        inbox_directive = build_worker_inbox_suppression_directive(runner=runner, role="worker")
+        if inbox_directive:
+            inbox_block = f"\n\n{inbox_directive}"
     combined_prompt = (
         DYNAMIC_FEATURE_PREAMBLE
         + prompt_text
         + multi_agent_block
+        + inbox_block
         + build_sync_footer(ready_file, isolation=isolation, owned_paths=owned_paths)
     )
 

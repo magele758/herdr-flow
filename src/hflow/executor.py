@@ -1281,6 +1281,11 @@ class HerdrFleetWorkerExecutor:
         )
         if directive:
             lines.append(directive)
+        inbox_directive = v1_driver.build_worker_inbox_suppression_directive(
+            runner=task.runner, role=task.role,
+        )
+        if inbox_directive:
+            lines.append(inbox_directive)
         return "\n\n".join(lines)
 
     def _record_pre_spawn_family(
@@ -2420,6 +2425,12 @@ class HerdrFleetWorkerExecutor:
                 )
                 if directive:
                     audit_multi_agent = f"\n{directive}\n"
+            audit_inbox_block = ""
+            inbox_directive = v1_driver.build_worker_inbox_suppression_directive(
+                runner=runner, role="auditor",
+            )
+            if inbox_directive:
+                audit_inbox_block = f"\n{inbox_directive}\n"
             prompt = (
                 f"Audit the frozen repository at {context['subject_sha']} ({depth}).\n"
                 f"Task: {self.spec.title}\n{self.spec.description}\n"
@@ -2427,7 +2438,7 @@ class HerdrFleetWorkerExecutor:
                 f"Criteria: {json.dumps(criteria or self.spec.criteria, ensure_ascii=False)}\n"
                 "Note: Automated test verification already ran and passed outside this read-only audit sandbox; "
                 "do not fail solely because the read-only sandbox blocks temporary-directory writes.\n"
-                f"{audit_multi_agent}"
+                f"{audit_multi_agent}{audit_inbox_block}"
                 "Evaluate strictly across four quality dimensions:\n"
                 "- Correctness (正确性: meets requirements and contracts without bugs).\n"
                 "- Code & architecture cleanliness (代码与架构整洁度: clean, maintainable, idiomatic).\n"

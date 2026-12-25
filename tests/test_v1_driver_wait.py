@@ -1728,8 +1728,66 @@ class V1DriverWaitTests(IsolatedV1TestCase):
                 ex_simple.spawn_worker(task)
             self.assertFalse(captured[0]["kwargs"].get("inject_multi_agent", True))
             self.assertEqual(captured[0]["prompt_text"].count(v1_driver.NATIVE_MULTI_AGENT_HEADER), 1)
+            self.assertEqual(captured[0]["prompt_text"].count(v1_driver.WORKER_INBOX_SUPPRESSION_HEADER), 1)
             self.assertFalse(captured[1]["kwargs"].get("inject_multi_agent", True))
             self.assertNotIn(v1_driver.NATIVE_MULTI_AGENT_HEADER, captured[1]["prompt_text"])
+            self.assertEqual(captured[1]["prompt_text"].count(v1_driver.WORKER_INBOX_SUPPRESSION_HEADER), 1)
+
+            with patch.dict("os.environ", {"HFLOW_INTERNAL_MULTI_AGENT": "0"}):
+                p_no_multi = ex_med._prompt(task)
+            self.assertNotIn(v1_driver.NATIVE_MULTI_AGENT_HEADER, p_no_multi)
+            self.assertEqual(p_no_multi.count(v1_driver.WORKER_INBOX_SUPPRESSION_HEADER), 1)
+
+            auditor_directive = v1_driver.build_worker_inbox_suppression_directive(runner="codex", role="auditor")
+            self.assertIn("verdict", auditor_directive)
+            self.assertEqual(v1_driver.build_worker_inbox_suppression_directive(runner="mock", role="worker"), "")
+
+    def test_v1_launch_hc_worker_injects_inbox_suppression_once(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            batch_dir = Path(td)
+            ready = batch_dir / "ready"
+            prompt_file = batch_dir / "prompt.md"
+            prompt_file.write_text("Implement task", encoding="utf-8")
+            job_info = {
+                "name": "feat",
+                "runner": "codex",
+                "worktree": td,
+                "owned_paths": ["src/a.py"],
+                "prompt_file": str(prompt_file),
+            }
+            captured_prompts: list[str] = []
+            captured_cmds: list[list[str]] = []
+
+            def fake_cmd(runner, prompt, *_args, **_kwargs):
+                captured_prompts.append(prompt)
+                return ["codex"]
+
+            def fake_run(argv, **kwargs):
+                captured_cmds.append(list(argv))
+                return subprocess.CompletedProcess(argv, 0, stdout='{"address":"t9"}', stderr="")
+
+            with patch.object(v1_driver, "_interactive_runner_command", side_effect=fake_cmd), \
+                    patch.object(v1_driver, "run_cmd", side_effect=fake_run), \
+                    patch.object(v1_driver, "hc_get", return_value={"turn": 0}), \
+                    patch.object(v1_driver, "settle_startup_trust_and_prompt"):
+                v1_driver.launch_hc_worker(
+                    job_info, "batch-123456", batch_dir, "Implement task", ready, "worktree",
+                    inject_multi_agent=False,
+                )
+                already = f"Implement task\n\n{v1_driver.build_worker_inbox_suppression_directive(runner='codex')}"
+                v1_driver.launch_hc_worker(
+                    job_info, "batch-123456", batch_dir, already, ready, "worktree",
+                    inject_multi_agent=False,
+                )
+                mock_job = {**job_info, "runner": "mock"}
+                v1_driver.launch_hc_worker(
+                    mock_job, "batch-123456", batch_dir, "Mock task", ready, "worktree",
+                    inject_multi_agent=False,
+                )
+            self.assertEqual(len(captured_prompts), 2)
+            self.assertEqual(captured_prompts[0].count(v1_driver.WORKER_INBOX_SUPPRESSION_HEADER), 1)
+            self.assertEqual(captured_prompts[1].count(v1_driver.WORKER_INBOX_SUPPRESSION_HEADER), 1)
+            self.assertNotIn(v1_driver.WORKER_INBOX_SUPPRESSION_HEADER, " ".join(captured_cmds[2]))
 
     def test_run_cmd_binds_devnull_when_input_is_none_and_pipes_when_provided(self) -> None:
         import sys
