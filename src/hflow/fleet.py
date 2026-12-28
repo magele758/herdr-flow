@@ -66,6 +66,20 @@ _SAFE_WSL_DISTRO = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]*$")
 _SAFE_HUB_BASE = re.compile(r"^~(?:/[A-Za-z0-9._-]+)+$|^/(?:[A-Za-z0-9._-]+/?)+$")
 _OBJECT_ID = re.compile(r"(?:[0-9a-f]{40}|[0-9a-f]{64})", re.IGNORECASE)
 _ATTEMPT_REFS = "refs/hflow/attempts/"
+_BUNDLE_REFS = "refs/hflow-fetched/"
+_BUNDLE_HEAD = "HFLOW_BUNDLE_HEAD="
+_BUNDLE_TIMEOUT_SECS = 300
+_LOG_TAIL_BEGIN = "HFLOW_LOG_TAIL_BEGIN"
+_LOG_EXCERPT_CHARS = 240
+_ANSI = re.compile(r"\x1b\[[0-?]*[ -/]*[@-~]|\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)")
+_HUB_CONNECT_ERRORS: tuple[str, ...] = (
+    "could not resolve hostname",
+    "connection closed",
+    "connection refused",
+    "no route to host",
+    "name or service not known",
+    "nodename nor servname",
+)
 _WSL_UTILITY_DISTROS: frozenset[str] = frozenset({
     "docker-desktop",
     "docker-desktop-data",
@@ -469,6 +483,16 @@ def _safe_piece(value: str, fallback: str = "x") -> str:
         return text
     cleaned = _SLUG_UNSAFE.sub("-", text).strip("-._")
     return cleaned or fallback
+
+
+def _object_format(sha: str) -> str:
+    return "--object-format=sha256" if len(sha) == 64 else "--object-format=sha1"
+
+
+def _log_excerpt(log_tail: str) -> str:
+    """Flatten a log tail to one line and keep its most recent characters."""
+    text = " ".join(log_tail.split())
+    return text if len(text) <= _LOG_EXCERPT_CHARS else "..." + text[-(_LOG_EXCERPT_CHARS - 3):]
 
 
 def _is_wildcard_alias(alias: str) -> bool:
@@ -1120,8 +1144,14 @@ class GitBranchHub:
             and remote_url.strip() == self.bare_remote_url(safe_slug)
         )
 
-    def _run(self, argv: Sequence[str], timeout: int) -> Any:
-        return _call(self._run_cmd, argv, timeout)
+    @staticmethod
+    def _is_hub_connect_error(error: str) -> bool:
+        """True when a worker's Git could not reach the hub at all (for example an unknown SSH alias)."""
+        text = (error or "").lower()
+        return any(needle in text for needle in _HUB_CONNECT_ERRORS)
+
+    def _run(self, argv: Sequence[str], timeout: int, *, input: bytes | None = None) -> Any:
+        return _call(self._run_cmd, argv, timeout, input=input)
 
     def repo_slug(self, repo_path_or_name: str) -> str:
         raw = (repo_path_or_name or "").strip().replace("\\", "/").rstrip("/")
@@ -1248,7 +1278,13 @@ class GitBranchHub:
         base_sha: str | None = None,
         *,
         wsl_distro: str = "",
+        local_repo: str = "",
     ) -> dict[str, Any]:
+        """Check out the baseline on a worker, streaming a Git bundle if it cannot reach the hub.
+
+        The bundle fallback needs ``local_repo`` and reports ``transport="bundle"`` with an empty
+        ``push_remote_url``; collect its commits with ``pull_remote_branch_bundle``.
+        """
         safe_slug = self.repo_slug(slug)
         task = _safe_piece(task_id, "task")
         worker = _safe_piece(worker_name, "worker")
@@ -1308,7 +1344,18 @@ class GitBranchHub:
             return {**result, "error": str(exc) or "ssh failed"}
         code, stdout, _ = _proc_fields(proc)
         if code:
-            return {**result, "error": _command_error(proc, "remote worktree preparation failed")}
+            error = _command_error(proc, "remote worktree preparation failed")
+            # ssh itself exits 255, meaning the worker is unreachable and a bundle would fail too.
+            if self_hub or not local_repo or code == 255 or not self._is_hub_connect_error(error):
+                return {**result, "error": error}
+            try:
+                sha = base_sha or self._commit_sha(local_repo, base_branch)
+                bundled = self._prepare_remote_worktree_via_bundle(
+                    host, local_repo, safe_slug, task, worker, branch, sha, wsl_distro=distro,
+                )
+            except Exception as exc:
+                return {**result, "error": f"{error}; bundle fallback failed: {str(exc) or 'unknown error'}"}
+            return {**result, **bundled}
         lines = stdout.rstrip("\n").splitlines()
         push_remote_url = remote_url
         if self_hub and len(lines) >= 3 and _OBJECT_ID.fullmatch(lines[-3]) and lines[-2].startswith("/") and lines[-1].startswith("/"):
@@ -1328,6 +1375,125 @@ class GitBranchHub:
             "push_remote_url": push_remote_url,
             "base_sha": sha.lower(),
         }
+
+    def _bundle_commit(self, local_repo: str, sha: str) -> bytes:
+        """Bundle a commit and its history without creating a ref in the real repository."""
+        objects = self._git(local_repo, "rev-parse", "--path-format=absolute", "--git-path", "objects")
+        with tempfile.TemporaryDirectory(prefix="hflow-fleet-bundle-") as tmp:
+            stage, bundle = Path(tmp) / "stage.git", Path(tmp) / "base.bundle"
+            ref = "refs/heads/hflow-base"
+            self._git(tmp, "init", "-q", "--bare", _object_format(sha), str(stage))
+            info = stage / "objects" / "info"
+            info.mkdir(parents=True, exist_ok=True)
+            (info / "alternates").write_bytes(os.fsencode(objects) + b"\n")
+            # An explicit --git-dir keeps this working under safe.bareRepository=explicit.
+            git_dir = f"--git-dir={stage}"
+            self._git(tmp, git_dir, "update-ref", ref, sha)
+            self._git(tmp, git_dir, "bundle", "create", str(bundle), ref, timeout=_BUNDLE_TIMEOUT_SECS)
+            return bundle.read_bytes()
+
+    def _prepare_remote_worktree_via_bundle(
+        self, host: str, local_repo: str, safe_slug: str, task: str, worker: str, branch: str,
+        base_sha: str, *, wsl_distro: str = "",
+    ) -> dict[str, Any]:
+        """Create the worker checkout from a bundle on SSH stdin. Raises on failure."""
+        sha = base_sha.lower()
+        script = "\n".join(
+            [
+                "set -eu",
+                f'dest="$HOME/.hflow-worktrees/{safe_slug}/{task}-{worker}"',
+                f"sha={shlex.quote(sha)}",
+                'mkdir -p "$dest"',
+                f'if [ ! -e "$dest/.git" ]; then git init -q {_object_format(sha)} "$dest"; fi',
+                'bundle=$(mktemp "$dest/.git/hflow-bundle.XXXXXXXX")',
+                "trap 'rm -f \"$bundle\"' EXIT",
+                "trap 'exit 1' HUP INT TERM",
+                'cat > "$bundle"',
+                'git -C "$dest" bundle unbundle "$bundle" >/dev/null',
+                'rm -f "$bundle"',
+                'git -C "$dest" rev-parse --verify "$sha^{commit}" >/dev/null',
+                f'git -C "$dest" switch -q -C {shlex.quote(branch)} "$sha"',
+                'test "$(git -C "$dest" rev-parse HEAD)" = "$sha"',
+                _remote_warm_cache_hydration(safe_slug),
+                'printf \'%s\\n%s\\n\' "$sha" "$dest"',
+            ]
+        )
+        proc = self._run(
+            _ssh_argv(host, script, wsl_distro=wsl_distro),
+            timeout=_BUNDLE_TIMEOUT_SECS,
+            input=self._bundle_commit(local_repo, sha),
+        )
+        code, stdout, _ = _proc_fields(proc)
+        if code:
+            raise RuntimeError(_command_error(proc, "remote bundle import failed"))
+        lines = stdout.rstrip("\n").splitlines()
+        if len(lines) < 2 or lines[-2] != sha or not lines[-1].startswith("/"):
+            raise RuntimeError("remote bundle import returned no path or commit SHA")
+        path = lines[-1]
+        return {
+            "ok": True, "work_dir": path, "path": path, "worktree": path,
+            "push_remote_url": "", "transport": "bundle", "base_sha": sha,
+        }
+
+    def pull_remote_branch_bundle(
+        self, local_repo: str, host: str, remote_dir: str, branch: str,
+        *, base_sha: str = "", attempt_id: str = "", wsl_distro: str = "",
+    ) -> dict[str, Any]:
+        """Fetch HEAD of a bundle-transport worktree over SSH; same result as ``fetch_worker_branch``.
+
+        ``branch`` only labels the local ref. The bundle is base64 encoded because Windows shells
+        and text-mode runners can corrupt binary stdout.
+        """
+        label = re.sub(r"[^A-Za-z0-9_-]+", "-", attempt_id or branch).strip("-")[:80]
+        ref = _BUNDLE_REFS + new_id(label)
+        result = {"ok": False, "ref": "", "sha": "", "endpoint": f"{host}:{remote_dir}", "error": ""}
+        work_path = remote_dir if remote_dir.startswith(("/", "~/")) else f"~/{remote_dir}"
+        try:
+            if base_sha and not _OBJECT_ID.fullmatch(base_sha):
+                raise ValueError("base_sha must be a full commit SHA")
+            revision = f"{base_sha}..HEAD" if base_sha else "HEAD"
+            script = "\n".join(
+                [
+                    "set -eu",
+                    f"dest={_remote_path(work_path)}",
+                    'sha=$(git -C "$dest" rev-parse --verify "HEAD^{commit}")',
+                    f'new=$(git -C "$dest" rev-list -n 1 {revision})',
+                    f"printf '{_BUNDLE_HEAD}%s\\n' \"$sha\"",
+                    # Git refuses to create an empty bundle, so an idle worker reports only its HEAD.
+                    'if [ -z "$new" ]; then exit 0; fi',
+                    'bundle=$(mktemp "$(git -C "$dest" rev-parse --absolute-git-dir)/hflow-bundle.XXXXXXXX")',
+                    "trap 'rm -f \"$bundle\"' EXIT",
+                    "trap 'exit 1' HUP INT TERM",
+                    f'git -C "$dest" bundle create - {revision} > "$bundle"',
+                    'base64 < "$bundle"',
+                ]
+            )
+            distro = self._resolve_wsl_distro(host, wsl_distro)
+            proc = self._run(_ssh_argv(host, script, wsl_distro=distro), timeout=_BUNDLE_TIMEOUT_SECS)
+            code, stdout, _ = _proc_fields(proc)
+            if code:
+                raise RuntimeError(_command_error(proc, "remote bundle creation failed"))
+            _, found, body = stdout.partition(_BUNDLE_HEAD)
+            sha, _, payload = body.partition("\n")
+            sha = sha.strip().lower()
+            if not found or not _OBJECT_ID.fullmatch(sha):
+                raise RuntimeError("remote bundle returned no commit SHA")
+            encoded = "".join(payload.split())
+            if encoded:
+                with tempfile.TemporaryDirectory(prefix="hflow-fleet-bundle-") as tmp:
+                    bundle = Path(tmp) / "worker.bundle"
+                    bundle.write_bytes(base64.b64decode(encoded, validate=True))
+                    self._git(local_repo, "fetch", "--no-tags", "--no-write-fetch-head", "--",
+                              str(bundle), f"HEAD:{ref}", timeout=_BUNDLE_TIMEOUT_SECS)
+            else:
+                self._git(local_repo, "update-ref", ref, self._commit_sha(local_repo, sha))
+            fetched = self._commit_sha(local_repo, ref)
+            if fetched != sha:
+                self._git(local_repo, "update-ref", "-d", ref)
+                raise RuntimeError(f"fetched bundle HEAD {fetched} does not match remote HEAD {sha}")
+        except Exception as exc:
+            return {**result, "error": str(exc) or "worker bundle fetch failed"}
+        return {**result, "ok": True, "ref": ref, "sha": sha}
 
     def fetch_worker_branch(
         self, local_repo: str, remote_url: str, branch: str, attempt_id: str = "",
@@ -1351,8 +1517,8 @@ class GitBranchHub:
         """Materialize a fetched commit in a clean worktree and verify its HEAD."""
         result = {"ok": False, "ref": ref_name, "branch": target_branch, "sha": "", "error": ""}
         try:
-            if not ref_name.startswith(_ATTEMPT_REFS):
-                raise ValueError("expected a ref returned by fetch_worker_branch")
+            if not ref_name.startswith((_ATTEMPT_REFS, _BUNDLE_REFS)):
+                raise ValueError("expected a ref returned by fetch_worker_branch or pull_remote_branch_bundle")
             self._git(local_work_dir, "check-ref-format", ref_name)
             sha = self._commit_sha(local_work_dir, ref_name)
             if self._git(local_work_dir, "status", "--porcelain", "--untracked-files=normal"):
@@ -1544,12 +1710,16 @@ class RemoteTmuxExecutor:
         self, host: str, session_name: str, ready_file: str, attempt_id: str = "",
         *, wsl_distro: str = "",
     ) -> dict[str, Any]:
-        """Poll the returned result file, or the original path on the spawning instance."""
+        """Poll the returned result file, or the original path on the spawning instance.
+
+        A failed result carries the ANSI-free end of the worker log in ``log_tail`` and a one-line
+        excerpt of it in ``error``.
+        """
         done_file, known_attempt = self._launches.get((host, session_name, ready_file), (ready_file, ""))
         expected_attempt = attempt_id or known_attempt
         result = {
             "status": "ssh_unreachable", "ok": None, "exit_code": None,
-            "attempt_id": expected_attempt, "push_ok": None, "error": "",
+            "attempt_id": expected_attempt, "push_ok": None, "error": "", "log_tail": "",
         }
 
         name = posixpath.basename(done_file)
@@ -1559,12 +1729,23 @@ class RemoteTmuxExecutor:
             [
                 self._PATH_SUFFIX,
                 f"marker={marker}",
+                "emit_result() {",
+                '  result=$(cat -- "$marker") || return 1',
+                "  printf '%s\\n' \"$result\"",
+                '  case "$result" in',
+                """    *'"ok":true,'*'"push_ok":true}'*) ;;""",
+                '    *) if [ -f "$marker.log" ]; then',
+                f"         echo {_LOG_TAIL_BEGIN}",
+                '         tail -n 12 -- "$marker.log" | tail -c 4096',
+                "       fi ;;",
+                "  esac",
+                "}",
                 'if [ -f "$marker" ]; then',
-                '  cat -- "$marker"',
+                "  emit_result",
                 f"elif tmux has-session -t {session_q} 2>/dev/null; then",
                 "  echo HFLOW_RUNNING",
                 'elif [ -f "$marker" ]; then',
-                '  cat -- "$marker"',
+                "  emit_result",
                 "else",
                 "  echo HFLOW_NO_RESULT",
                 "fi",
@@ -1578,7 +1759,9 @@ class RemoteTmuxExecutor:
         if code:
             return {**result, "error": _command_error(proc, "remote status unavailable")}
 
-        lines = stdout.strip().splitlines()
+        # Everything after the first sentinel is untrusted worker output, never a status token.
+        status_text, _, log_tail = stdout.partition(_LOG_TAIL_BEGIN)
+        lines = status_text.strip().splitlines()
         token = lines[-1] if lines else ""
         if token == "HFLOW_RUNNING":
             return {**result, "status": "running"}
@@ -1601,10 +1784,14 @@ class RemoteTmuxExecutor:
         if expected_attempt and marker_attempt != expected_attempt:
             return {**failed, "error": "completion marker belongs to another attempt"}
         ok = rc == 0 and push_ok and marker_data["ok"]
+        log_tail = "" if ok else _ANSI.sub("", log_tail).strip()
+        error = "" if ok else "remote command or push failed"
+        if log_tail:
+            reason = "remote push failed" if rc == 0 and not push_ok else f"remote command failed (exit {rc})"
+            error = f"{reason}: {_log_excerpt(log_tail)}"
         return {
             "status": "completed" if ok else "failed", "ok": ok, "exit_code": rc,
-            "attempt_id": marker_attempt, "push_ok": push_ok,
-            "error": "" if ok else "remote command or push failed",
+            "attempt_id": marker_attempt, "push_ok": push_ok, "error": error, "log_tail": log_tail,
         }
 
     def status(self, host: str, session_name: str, ready_file: str, *, wsl_distro: str = "") -> str:
@@ -1657,9 +1844,13 @@ class RemoteTmuxExecutor:
         *,
         base_sha: str = "",
         wsl_distro: str = "",
+        push: bool = True,
     ) -> dict[str, Any]:
-        """Best-effort commit & push of partial remote work before quota failover tears down the checkout."""
-        if not work_dir or not clone_url or not remote_branch:
+        """Best-effort commit & push of partial remote work before quota failover tears down the checkout.
+
+        ``push=False`` only commits, for bundle-transport checkouts that cannot reach the hub.
+        """
+        if not work_dir or not remote_branch or (push and not clone_url):
             return {"ok": False, "salvaged": False, "error": "missing remote git metadata"}
         work_path = work_dir if work_dir.startswith(("/", "~/")) else f"~/{work_dir}"
         base_q = shlex.quote(base_sha or "")
@@ -1682,7 +1873,7 @@ class RemoteTmuxExecutor:
                 "  echo HFLOW_NO_CHANGES",
                 "  exit 0",
                 "fi",
-                f"{push_cmd} || exit 1",
+                *([f"{push_cmd} || exit 1"] if push else []),
                 "echo HFLOW_SALVAGED",
             ]
         )
