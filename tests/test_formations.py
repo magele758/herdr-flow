@@ -1,11 +1,13 @@
 """Formation-level tests through real persistence and temporary Git repositories."""
 
+from contextlib import contextmanager
 from dataclasses import replace
 import inspect
 import io
 import json
 import os
 from pathlib import Path
+import shutil
 import subprocess
 import tempfile
 import threading
@@ -381,6 +383,21 @@ class FormationTests(unittest.TestCase):
         config = {"enabled": True, "fallback_local": False, "shard_verify": False, **settings}
         config_path = Path(os.environ["HFLOW_HOME"]) / "config.json"
         config_path.write_text(json.dumps({"compute_pool": config}), encoding="utf-8")
+
+    @contextmanager
+    def _stub_local_cli(self, binaries, *, probe_error=""):
+        real_which = shutil.which
+
+        def fake_which(cmd, *args, **kwargs):
+            if cmd in binaries:
+                return binaries[cmd]
+            return real_which(cmd, *args, **kwargs)
+
+        with (
+            patch("hflow.resources.shutil.which", side_effect=fake_which),
+            patch.object(ResourceManager, "_probe_cli", return_value=probe_error),
+        ):
+            yield
 
     def test_preview_is_pure_and_reports_admission_blockers(self):
         self.executor.available_runners = ["codex", "codex:gpt-5"]
@@ -2931,19 +2948,20 @@ class FormationTests(unittest.TestCase):
         # 1) External running count excludes current run.
         self.assertEqual(orch._external_running_by_host(), {"local": 1})
 
-        # 2) auto with no preferred_nodes picks local first while local still has spare capacity
-        # (even though remote has lower load1=0.0 vs local load1=0.8).
-        first = orch._prepare("job-1", "claude", mode="decompose", base_sha=self.base, work_dir=str(self.repo), branch="b1")
-        self.assertEqual(first.task.node.id, "local")
+        with self._stub_local_cli({"claude": "/fake/bin/claude"}):
+            # 2) auto with no preferred_nodes picks local first while local still has spare capacity
+            # (even though remote has lower load1=0.0 vs local load1=0.8).
+            first = orch._prepare("job-1", "claude", mode="decompose", base_sha=self.base, work_dir=str(self.repo), branch="b1")
+            self.assertEqual(first.task.node.id, "local")
 
-        # 3) Second external local job saturates local (2/2), so auto spills to remote.
-        self.ledger.register_attempt(
-            other_run, "ext-2", "att-ext-2", runner="claude", role="worker",
-            host="local", work_dir=str(self.repo), branch="ext-b2",
-        )
-        self.ledger.update_attempt("att-ext-2", status="running")
-        second = orch._prepare("job-2", "claude", mode="decompose", base_sha=self.base, work_dir=str(self.repo), branch="b2")
-        self.assertEqual(second.task.node.id, "node-remote")
+            # 3) Second external local job saturates local (2/2), so auto spills to remote.
+            self.ledger.register_attempt(
+                other_run, "ext-2", "att-ext-2", runner="claude", role="worker",
+                host="local", work_dir=str(self.repo), branch="ext-b2",
+            )
+            self.ledger.update_attempt("att-ext-2", status="running")
+            second = orch._prepare("job-2", "claude", mode="decompose", base_sha=self.base, work_dir=str(self.repo), branch="b2")
+            self.assertEqual(second.task.node.id, "node-remote")
 
         # 4) Even when external jobs saturate ALL hosts, shared decompose still runs at least 1
         # shard (never starves _wave_budget to 0).
@@ -3104,18 +3122,19 @@ class FormationTests(unittest.TestCase):
             "local", "local", online=True, is_local=True,
             available_clis=["claude"], active_jobs=0, active_sessions=[], max_concurrent=2,
         )
-        orch5 = make_orch([local_node], target_host="local")
-        self.assertEqual(orch5._compute_wave_budget(shared=False), 1)
-        picked5 = orch5._prepare("job-5", "claude", mode="decompose", base_sha=self.base, work_dir=str(self.repo), branch="b5")
-        self.assertEqual(picked5.task.node.id, "local")
-        local_with_tmux = replace(local_node, active_jobs=1, active_sessions=["hf-local-tmux-1"])
-        orch5_full = make_orch([local_with_tmux], target_host="local")
-        self.assertEqual(
-            orch5_full._reconciled_external_jobs(local_with_tmux, orch5_full._external_running_attempts(), {}),
-            2,
-        )
-        with self.assertRaisesRegex(RuntimeError, "No eligible fleet node"):
-            orch5_full._prepare("job-5b", "claude", mode="decompose", base_sha=self.base, work_dir=str(self.repo), branch="b5b")
+        with self._stub_local_cli({"claude": "/fake/bin/claude"}):
+            orch5 = make_orch([local_node], target_host="local")
+            self.assertEqual(orch5._compute_wave_budget(shared=False), 1)
+            picked5 = orch5._prepare("job-5", "claude", mode="decompose", base_sha=self.base, work_dir=str(self.repo), branch="b5")
+            self.assertEqual(picked5.task.node.id, "local")
+            local_with_tmux = replace(local_node, active_jobs=1, active_sessions=["hf-local-tmux-1"])
+            orch5_full = make_orch([local_with_tmux], target_host="local")
+            self.assertEqual(
+                orch5_full._reconciled_external_jobs(local_with_tmux, orch5_full._external_running_attempts(), {}),
+                2,
+            )
+            with self.assertRaisesRegex(RuntimeError, "No eligible fleet node"):
+                orch5_full._prepare("job-5b", "claude", mode="decompose", base_sha=self.base, work_dir=str(self.repo), branch="b5b")
 
         # 6) Minimal ledger without list_running_attempts falls back to max(probed, ext) for remote
         #    and probed + ext for local.
@@ -3151,6 +3170,91 @@ class FormationTests(unittest.TestCase):
         att.handle = {"session_name": "hf-fallback-session"}
         orch7._record_spawn(att)
         self.assertEqual(self.ledger.get_attempt(att.task.attempt_id)["terminal_id"], "hf-fallback-session")
+
+    def test_auto_local_first_respects_local_probe_availability_and_backoff(self):
+        from hflow.contracts import FleetConfig, FleetNode
+
+        local_node = FleetNode(
+            "local", "local", online=True, is_local=True,
+            available_clis=["claude"], active_jobs=0, load1=0.8, ncpu=4,
+        )
+        remote_node = FleetNode(
+            "node-remote", "node-remote", online=True, is_local=False,
+            available_clis=["claude"], active_jobs=0, load1=0.0, ncpu=8,
+        )
+
+        def make_orch(nodes, *, target_host="auto", ledger=None):
+            active_ledger = ledger or self.ledger
+            spec = self.spec(
+                "decompose",
+                runners=["claude"],
+                fleet=FleetConfig(
+                    target_host=target_host,
+                    preferred_nodes=[],
+                    default_max_concurrent=2,
+                    machine_concurrency={"local": 2, "node-remote": 2},
+                ),
+                subtasks=self.dag()[:2],
+            )
+            orch = self.orchestrator(spec, ledger=active_ledger)
+            orch.fleet_nodes = list(nodes)
+            orch._profiles["claude"] = RunnerProfile(
+                id="claude", adapter="cli", binary="claude", model_id="",
+                model_family="claude", tier="high", quota_bucket="anthropic", supports_readonly=True,
+            )
+            orch.run_id = active_ledger.create_run(
+                spec, base_sha=self.base, target_ref="HEAD", resolved_mode="decompose",
+            )["run_id"]
+            return orch
+
+        # 1) When local CLI binary is absent (e.g. clean CI runner), usable_fleet_nodes must still
+        #    reject local: target_host='auto' spills to remote, and target_host='local' fails closed.
+        missing_ledger = Ledger(self.root / "missing-cli-ledger.db")
+        with self._stub_local_cli({"claude": None}):
+            orch_auto = make_orch([local_node, remote_node], target_host="auto", ledger=missing_ledger)
+            spilled = orch_auto._prepare(
+                "job-missing-auto", "claude", mode="decompose", base_sha=self.base, work_dir=str(self.repo), branch="b-miss-1",
+            )
+            self.assertEqual(spilled.task.node.id, "node-remote")
+            cached_missing = missing_ledger.get_runner_health("claude", "local")
+            self.assertIsNotNone(cached_missing)
+            self.assertEqual(cached_missing.status, "blocked")
+            self.assertEqual(cached_missing.failure_domain, "cli_compat")
+
+            orch_local = make_orch([local_node], target_host="local", ledger=missing_ledger)
+            with self.assertRaisesRegex(RuntimeError, r"No eligible fleet node for claude \(local\)"):
+                orch_local._prepare(
+                    "job-missing-local", "claude", mode="decompose", base_sha=self.base, work_dir=str(self.repo), branch="b-miss-2",
+                )
+
+        # 2) When local CLI is healthy, auto picks local first; once local enters quota backoff,
+        #    auto spills to remote and explicit local fails closed.
+        with self._stub_local_cli({"claude": "/fake/bin/claude"}):
+            orch_healthy = make_orch([local_node, remote_node], target_host="auto")
+            first = orch_healthy._prepare(
+                "job-healthy", "claude", mode="decompose", base_sha=self.base, work_dir=str(self.repo), branch="b-ok-1",
+            )
+            self.assertEqual(first.task.node.id, "local")
+
+            self.ledger.upsert_runner_health(
+                RunnerHealth(
+                    "claude",
+                    host_id="local",
+                    status="blocked",
+                    failure_domain="quota_exhausted",
+                    retry_after=time.time() + 1800,
+                )
+            )
+            second = orch_healthy._prepare(
+                "job-backed-off", "claude", mode="decompose", base_sha=self.base, work_dir=str(self.repo), branch="b-ok-2",
+            )
+            self.assertEqual(second.task.node.id, "node-remote")
+
+            orch_local_backoff = make_orch([local_node], target_host="local")
+            with self.assertRaisesRegex(RuntimeError, r"No eligible fleet node for claude \(local\)"):
+                orch_local_backoff._prepare(
+                    "job-local-backoff", "claude", mode="decompose", base_sha=self.base, work_dir=str(self.repo), branch="b-ok-3",
+                )
 
     def test_shared_decompose_mirrors_gitignored_allowed_paths_and_forces_local(self):
         self.use_compute_pool(verify_cache_enabled=False)
