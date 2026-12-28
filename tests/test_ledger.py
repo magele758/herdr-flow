@@ -734,6 +734,100 @@ ledger.reserve_quota('shared-bucket', worker, max_concurrent=2)
         self.assertEqual(reopened.list_verify_results(self.run_id), [legacy, current])
         self.assertEqual(reopened.list_verify_results(self.run_id, subject_sha="legacy"), [legacy])
 
+    def test_list_verify_result_records_preserves_metadata_order_and_filter(self):
+        first = VerifyResult(
+            "shard-1",
+            "pytest tests/a.py",
+            "sha-1",
+            "fail",
+            exit_code=1,
+            duration_ms=12,
+            output_tail="boom",
+            log_ref="logs/a.log",
+            env_fingerprint="env-a",
+            started_at="2026-12-28T09:00:00Z",
+            host="local",
+            cached=False,
+            failure_domain="verify_fail",
+            failed_targets=["tests/a.py"],
+            evidence_files=["a.log"],
+            pass_index=1,
+            safety_status="not_run",
+        )
+        second = VerifyResult(
+            "shard-1",
+            "pytest tests/b.py",
+            "sha-1",
+            "pass",
+            exit_code=0,
+            duration_ms=8,
+            output_tail="ok",
+            log_ref="logs/b.log",
+            env_fingerprint="env-b",
+            started_at="2026-12-28T09:00:05Z",
+            host="wsl2",
+            cached=True,
+            failure_domain="",
+            failed_targets=[],
+            evidence_files=["b.log"],
+            pass_index=2,
+            safety_status="pass",
+        )
+        third = VerifyResult(
+            "unit",
+            "pytest",
+            "sha-2",
+            "pass",
+            exit_code=0,
+            duration_ms=15,
+            output_tail="all green",
+            started_at="2026-12-28T09:00:10Z",
+        )
+        self.ledger.save_verify_result(self.run_id, "shard-a", "att-a1", first)
+        self.ledger.save_verify_result(self.run_id, "shard-b", "att-b1", second)
+        self.ledger.save_verify_result(self.run_id, "shard-a", "att-a2", third)
+
+        other_run = self.ledger.create_run(replace(self.spec, request_id=None))["run_id"]
+        other_vr = VerifyResult("unit", "pytest", "sha-1", "pass", exit_code=0)
+        self.ledger.save_verify_result(other_run, "other-task", "other-att", other_vr)
+
+        def expected_record(task_id: str, attempt_id: str, vr: VerifyResult) -> dict:
+            data = vr.to_dict()
+            data.pop("passed", None)
+            data["task_id"] = task_id
+            data["attempt_id"] = attempt_id
+            return data
+
+        reopened = self.reopen()
+        all_records = reopened.list_verify_result_records(self.run_id)
+        self.assertEqual(
+            all_records,
+            [
+                expected_record("shard-a", "att-a1", first),
+                expected_record("shard-b", "att-b1", second),
+                expected_record("shard-a", "att-a2", third),
+            ],
+        )
+        self.assertEqual(
+            reopened.list_verify_result_records(self.run_id, subject_sha="sha-1"),
+            [
+                expected_record("shard-a", "att-a1", first),
+                expected_record("shard-b", "att-b1", second),
+            ],
+        )
+        self.assertEqual(
+            reopened.list_verify_result_records(self.run_id, subject_sha="sha-2"),
+            [expected_record("shard-a", "att-a2", third)],
+        )
+        self.assertEqual(reopened.list_verify_result_records(self.run_id, subject_sha="missing"), [])
+        self.assertEqual(reopened.list_verify_result_records("missing"), [])
+
+        # Existing list_verify_results() contract stays unchanged.
+        self.assertEqual(reopened.list_verify_results(self.run_id), [first, second, third])
+        self.assertEqual(reopened.list_verify_results(self.run_id, subject_sha="sha-1"), [first, second])
+        self.assertEqual(reopened.list_verify_results(self.run_id, subject_sha="sha-2"), [third])
+        self.assertEqual(reopened.list_verify_results(self.run_id, subject_sha="missing"), [])
+
     def test_verify_cache_hit_and_miss_across_all_key_dimensions(self):
         key = {"tree_sha": "tree", "cmd_hash": "command", "env_key": "environment", "cwd_key": "workdir"}
         result = VerifyResult("unit", "tests", "commit", "pass", exit_code=0, host="wsl2",

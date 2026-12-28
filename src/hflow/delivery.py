@@ -97,12 +97,15 @@ _FAILED_SAFETY_STATUSES: frozenset[str] = frozenset({
 })
 _NON_PASS_GATE_STATUSES: frozenset[str] = frozenset({
     "not_run", "pending", "pending_gate", "running", "queued", "in_progress",
-    "skipped", "skip", "inconclusive", "cancelled", "canceled",
-    "fail", "failed", "error", "timeout", "blocked", "plan_error", "unknown",
+    "skipped", "skip", "skipped_unavailable", "inconclusive", "cancelled", "canceled",
+    "fail", "failed", "error", "timeout", "blocked", "plan_error", "capture_error",
+    "not_ready", "aborted", "unknown",
 })
 _NON_PASS_GATE_STATES: frozenset[str] = frozenset({
-    "missing", "stale", "blocked", "inconclusive", "pending", "running",
-    "failed", "fail", "error", "timeout", "unknown",
+    "not_run", "missing", "stale", "blocked", "inconclusive", "pending", "pending_gate",
+    "queued", "running", "in_progress", "skipped", "skip", "skipped_unavailable",
+    "cancelled", "canceled", "failed", "fail", "error", "timeout", "plan_error",
+    "aborted", "draft", "waived", "unknown",
 })
 _REUSABLE_QA_VERDICT_KINDS: frozenset[str] = frozenset({"qa", "audit", "independent_audit"})
 _UNKNOWN_FAMILIES: frozenset[str] = frozenset({"", "unknown", "any"})
@@ -293,7 +296,10 @@ def _parse_porcelain_v1(output: str) -> dict[str, str]:
             raw_path = raw_path.split(" -> ", 1)[1].strip()
         if len(raw_path) >= 2 and raw_path[0] == '"' and raw_path[-1] == '"':
             raw_path = raw_path[1:-1]
-        norm = raw_path.replace("\\", "/").lstrip("./")
+        norm = raw_path.replace("\\", "/")
+        while norm.startswith("./"):
+            norm = norm[2:]
+        norm = norm.lstrip("/")
         if not norm or norm == ".hflow" or norm.startswith(".hflow/"):
             continue
         dirty[norm] = xy
@@ -448,12 +454,18 @@ def _normalize_gate_dict(gate_entry: Any) -> dict[str, Any] | None:
     return None
 
 
+def _verify_entry_is_standin_excluded(data: dict[str, Any]) -> bool:
+    cid = str(data.get("check_id") or "").strip().lower()
+    return cid == "ui_verify" or cid.endswith("-fail-first")
+
+
 def _gate_strictly_passed(
     gate_name: str,
     gate_entry: Any,
     *,
     subject_sha: str = "",
     require_safety_pass: bool = False,
+    expected_command: str = "",
 ) -> bool:
     """Strict positive whitelist gate check used exclusively by the QA-verdict reuse fast-path."""
     if gate_entry is None:
@@ -461,19 +473,33 @@ def _gate_strictly_passed(
     if isinstance(gate_entry, bool):
         if gate_entry is not True:
             return False
-        return not require_safety_pass
+        if require_safety_pass:
+            return False
+        return True
     data = _normalize_gate_dict(gate_entry)
     if not data:
         return False
 
     if _gate_failed(data) or _safety_failed(data):
         return False
-    if data.get("passed") is False or data.get("ok") is False or data.get("blocked") is True:
-        return False
+
+    # Reject any contradictory or non-boolean truthiness on explicit boolean flags.
+    for pos_key in ("passed", "ok", "verify_passed"):
+        if pos_key in data and data[pos_key] is not None and data[pos_key] is not True:
+            return False
+    for neg_key in ("blocked", "skipped", "skipped_audit"):
+        if neg_key in data and data[neg_key] is not None and data[neg_key] is not False:
+            return False
+
+    # Reject non-string values on status/state/decision/result fields.
+    for str_key in ("status", "state", "decision", "result"):
+        if str_key in data and data[str_key] is not None and not isinstance(data[str_key], str):
+            return False
 
     status = str(data.get("status") or "").strip().lower()
     state = str(data.get("state") or "").strip().lower()
     decision = str(data.get("decision") or "").strip().lower()
+    result_val = str(data.get("result") or "").strip().lower()
 
     if status in _NON_PASS_GATE_STATUSES:
         return False
@@ -481,10 +507,41 @@ def _gate_strictly_passed(
         return False
     if decision and decision != "pass":
         return False
+    if result_val and result_val not in ("pass", "passed"):
+        return False
+
+    if "verdict" in data and data["verdict"] is not None:
+        raw_verdict = data["verdict"]
+        if isinstance(raw_verdict, str):
+            v_str = raw_verdict.strip().lower()
+            if v_str and v_str not in ("pass", "passed"):
+                return False
+        elif isinstance(raw_verdict, dict) or hasattr(raw_verdict, "to_dict"):
+            if not _gate_strictly_passed("qa", raw_verdict, subject_sha=subject_sha):
+                return False
+        else:
+            return False
+
+    if data.get("circuit_breaker"):
+        return False
+    if "last_verdict" in data and data["last_verdict"] is not None:
+        if not _gate_strictly_passed("qa", data["last_verdict"], subject_sha=subject_sha):
+            return False
+
+    if "failure_domain" in data and data["failure_domain"] is not None:
+        if not isinstance(data["failure_domain"], str) or data["failure_domain"].strip() != "":
+            return False
+
+    if "exit_code" in data and data["exit_code"] is not None:
+        exit_code = data["exit_code"]
+        if isinstance(exit_code, bool) or exit_code != 0:
+            return False
 
     raw_safety = data.get("safety_status")
+    if raw_safety is not None and not isinstance(raw_safety, str):
+        return False
     safety = str(raw_safety or "").strip().lower()
-    if raw_safety is not None and str(raw_safety).strip() != "":
+    if raw_safety is not None and safety != "":
         if safety not in ("pass", "not_run"):
             return False
     if require_safety_pass and safety != "pass":
@@ -501,11 +558,29 @@ def _gate_strictly_passed(
             return False
 
     if name == "verify":
-        if status:
-            return status in ("pass", "passed")
-        return data.get("passed") is True or data.get("ok") is True
+        if status and status not in ("pass", "passed"):
+            return False
+        if state and state not in ("pass", "passed"):
+            return False
+        exp_cmd = str(expected_command or "").strip()
+        if exp_cmd:
+            if _verify_entry_is_standin_excluded(data):
+                return False
+            has_cmd_meta = ("command" in data) or bool(str(data.get("check_id") or "").strip())
+            if has_cmd_meta:
+                entry_cmd = str(data.get("command") or "").strip()
+                if not entry_cmd or entry_cmd != exp_cmd:
+                    return False
+        return (
+            status in ("pass", "passed")
+            or state in ("pass", "passed")
+            or data.get("passed") is True
+            or data.get("ok") is True
+        )
 
     if name in ("closeout", "release", "rules"):
+        if state and state not in ("pass", "passed"):
+            return False
         rule_ok = (
             data.get("passed") is True
             and data.get("blocked") is not True
@@ -521,23 +596,26 @@ def _gate_strictly_passed(
         if data.get("blocked") is True:
             return False
         if state == "off":
-            return True
+            return status in ("", "off", "pass", "passed")
         if state == "pass":
-            return True
+            return status in ("", "pass", "passed")
         if not state:
+            if status and status not in ("pass", "passed"):
+                return False
             return data.get("passed") is True
         return False
 
     if status and status not in ("pass", "passed"):
         return False
-    if state and state != "pass":
+    if state and state not in ("pass", "passed"):
         return False
     return (
         data.get("passed") is True
         or data.get("ok") is True
         or status in ("pass", "passed")
-        or state == "pass"
+        or state in ("pass", "passed")
         or decision == "pass"
+        or result_val in ("pass", "passed")
     )
 
 
@@ -545,13 +623,15 @@ def _summarize_ledger_verify_results(
     results: Sequence[Any],
     *,
     subject_sha: str = "",
+    expected_command: str = "",
+    safety_command: str = "",
 ) -> dict[str, Any] | None:
-    """Summarize ledger VerifyResult records for `subject_sha` (latest per check_id, fail-closed)."""
+    """Summarize ledger VerifyResult records for `subject_sha` (keyed by task_id+check_id+command, fail-closed)."""
     if not results:
         return None
     sha_norm = str(subject_sha or "").strip()
-    latest_by_check: dict[str, dict[str, Any]] = {}
-    ordered_keys: list[str] = []
+    latest_by_check: dict[tuple[str, str, str], dict[str, Any]] = {}
+    ordered_keys: list[tuple[str, str, str]] = []
     for item in results:
         data = _normalize_gate_dict(item)
         if not data:
@@ -559,11 +639,10 @@ def _summarize_ledger_verify_results(
         item_sha = str(data.get("subject_sha") or "").strip()
         if sha_norm and item_sha != sha_norm:
             continue
-        check_key = (
-            str(data.get("check_id") or "").strip()
-            or str(data.get("command") or "").strip()
-            or "__default__"
-        )
+        task_key = str(data.get("task_id") or "").strip()
+        cid_key = str(data.get("check_id") or "").strip() or "__default__"
+        cmd_key = str(data.get("command") or "").strip()
+        check_key = (task_key, cid_key, cmd_key)
         if check_key in latest_by_check:
             ordered_keys.remove(check_key)
         ordered_keys.append(check_key)
@@ -573,11 +652,20 @@ def _summarize_ledger_verify_results(
         return None
 
     latest_items = [latest_by_check[k] for k in ordered_keys]
+    safety_cmd = str(safety_command or "").strip()
     any_safety_fail = any(_safety_failed(entry) for entry in latest_items)
     any_safety_pass = any(
-        str(entry.get("safety_status") or "").strip().lower() == "pass" for entry in latest_items
+        str(entry.get("safety_status") or "").strip().lower() == "pass"
+        or (
+            bool(safety_cmd)
+            and not _verify_entry_is_standin_excluded(entry)
+            and str(entry.get("command") or "").strip() == safety_cmd
+            and _gate_strictly_passed("verify", entry, subject_sha=sha_norm, require_safety_pass=False)
+        )
+        for entry in latest_items
     )
 
+    # Any failing/non-passing latest check on subject_sha fails closed before command selection.
     for entry in reversed(latest_items):
         if not _gate_strictly_passed("verify", entry, subject_sha=sha_norm, require_safety_pass=False):
             out = dict(entry)
@@ -585,7 +673,20 @@ def _summarize_ledger_verify_results(
                 out["safety_status"] = "fail"
             return out
 
-    out = dict(latest_items[-1])
+    exp_cmd = str(expected_command or "").strip()
+    chosen: dict[str, Any] | None = None
+    for entry in reversed(latest_items):
+        if _verify_entry_is_standin_excluded(entry):
+            continue
+        if exp_cmd and str(entry.get("command") or "").strip() != exp_cmd:
+            continue
+        chosen = entry
+        break
+
+    if chosen is None:
+        return None
+
+    out = dict(chosen)
     if any_safety_fail:
         out["safety_status"] = "fail"
     elif any_safety_pass:
@@ -1452,7 +1553,7 @@ def _collect_diff_context(
     """Collect `(diff_stat, bounded_diff_excerpt, full_diff_text, dirty_files)` read-only."""
     status_proc = _call_run_cmd(
         run_cmd,
-        ["git", "status", "--porcelain=v1"],
+        ["git", "status", "--porcelain=v1", "--untracked-files=all", "--ignore-submodules=none"],
         cwd=work_dir,
         timeout=15,
     )
@@ -2089,7 +2190,9 @@ class DeliveryEngine:
         return True, str(getattr(proc, "stdout", "") or "")
 
     def _ledger_verify_results(self, run_id: str, subject_sha: str) -> tuple[bool, list[Any]]:
-        list_verify = getattr(self.ledger, "list_verify_results", None)
+        list_verify = getattr(self.ledger, "list_verify_result_records", None)
+        if not callable(list_verify):
+            list_verify = getattr(self.ledger, "list_verify_results", None)
         if not callable(list_verify):
             return True, []
         try:
@@ -2303,7 +2406,11 @@ class DeliveryEngine:
         selective: bool = False,
     ) -> tuple[bool, str]:
         """Commit dirty files (excluding `.hflow/`) on the current work branch without merging."""
-        status_proc = self._cmd(["git", "status", "--porcelain=v1"], cwd=work, timeout=15)
+        status_proc = self._cmd(
+            ["git", "status", "--porcelain=v1", "--untracked-files=all", "--ignore-submodules=none"],
+            cwd=work,
+            timeout=15,
+        )
         if status_proc.returncode != 0:
             return False, (status_proc.stderr or status_proc.stdout or "git status failed").strip()
         dirty = _parse_porcelain_v1(status_proc.stdout)
@@ -2614,15 +2721,32 @@ class DeliveryEngine:
         ):
             return None, ""
 
-        # Need ledger, run_id, subject_sha, and resolved target branch base_sha.
+        # Need ledger, run_id, subject_sha, target branch name, and resolved target branch base_sha.
         run_id = str(result.run_id or "").strip()
         subject_sha = str(result.subject_sha or "").strip()
         target_base_sha = str(base_sha or "").strip()
-        if self.ledger is None or not run_id or not subject_sha or not target_base_sha:
+        target_ref_name = str(effective_target_branch or "").strip().removeprefix("refs/heads/")
+        target_repo = str(result.repo_path or "").strip() or work
+        if (
+            self.ledger is None
+            or not run_id
+            or not subject_sha
+            or not target_base_sha
+            or not target_ref_name
+        ):
             return None, ""
+        target_ref_spec = f"refs/heads/{target_ref_name}^{{commit}}"
 
-        # 3. Working tree must be completely clean and HEAD must strictly match subject_sha.
-        ok_status, status_out = self._strict_git(work, "status", "--porcelain=v1", timeout=15)
+        # 3. Working tree must be completely clean (untracked + submodule reporting forced)
+        #    and HEAD must strictly match subject_sha.
+        ok_status, status_out = self._strict_git(
+            work,
+            "status",
+            "--porcelain=v1",
+            "--untracked-files=all",
+            "--ignore-submodules=none",
+            timeout=15,
+        )
         if not ok_status:
             return None, ""
         dirty_files = _parse_porcelain_v1(status_out)
@@ -2633,7 +2757,8 @@ class DeliveryEngine:
         if not ok_head or not work_head or work_head != subject_sha:
             return None, ""
 
-        # 4. Target branch must NOT have drifted since the run's recorded base_sha,
+        # 4. Target branch must NOT have drifted since the run's recorded base_sha
+        #    (live ref check in target_repo closes any window from earlier rule evaluation),
         #    and run_base_sha must resolve as a valid commit in `work`.
         get_run = getattr(self.ledger, "get_run", None)
         if not callable(get_run):
@@ -2651,6 +2776,12 @@ class DeliveryEngine:
         if not run_base_sha or run_base_sha != target_base_sha:
             return None, ""
 
+        ok_target_tip, target_tip_out = self._strict_git(
+            target_repo, "rev-parse", "--verify", target_ref_spec, timeout=15,
+        )
+        if not ok_target_tip or target_tip_out.strip() != run_base_sha:
+            return None, ""
+
         ok_base, base_out = self._strict_git(work, "rev-parse", "--verify", f"{run_base_sha}^{{commit}}", timeout=15)
         if not ok_base or base_out.strip() != run_base_sha:
             return None, ""
@@ -2665,9 +2796,11 @@ class DeliveryEngine:
         # 5. Strictly validate all present gates AND all required gates (whitelist semantics).
         if not isinstance(merged_gates, dict):
             return None, ""
-        require_safety_pass = bool(
-            str(getattr(getattr(spec, "qa_policy", None), "safety_command", "") or "").strip()
-        )
+        expected_verify_cmd = str(getattr(spec, "verify_command", "") or "").strip()
+        safety_verify_cmd = str(
+            getattr(getattr(spec, "qa_policy", None), "safety_command", "") or ""
+        ).strip()
+        require_safety_pass = bool(safety_verify_cmd)
         effective_gates: dict[str, Any] = dict(merged_gates)
         for gate_name, gate_val in merged_gates.items():
             g_norm = str(gate_name or "").strip().lower()
@@ -2676,6 +2809,7 @@ class DeliveryEngine:
                 gate_val,
                 subject_sha=subject_sha,
                 require_safety_pass=(require_safety_pass if g_norm == "verify" else False),
+                expected_command=(expected_verify_cmd if g_norm == "verify" else ""),
             ):
                 return None, ""
 
@@ -2683,23 +2817,49 @@ class DeliveryEngine:
             "closeout",
             *(str(g).strip().lower() for g in (policy.get("required_gates") or []) if str(g).strip()),
         ])
-        if str(getattr(spec, "verify_command", "") or "").strip() and "verify" not in required_gates:
+        if expected_verify_cmd and "verify" not in required_gates:
             required_gates.append("verify")
 
         ok_lv, ledger_verify_items = self._ledger_verify_results(run_id, subject_sha)
         if not ok_lv:
             return None, ""
         ledger_verify_summary = (
-            _summarize_ledger_verify_results(ledger_verify_items, subject_sha=subject_sha)
+            _summarize_ledger_verify_results(
+                ledger_verify_items,
+                subject_sha=subject_sha,
+                expected_command=expected_verify_cmd,
+                safety_command=safety_verify_cmd,
+            )
+            if ledger_verify_items
+            else None
+        )
+        ledger_verify_any = (
+            _summarize_ledger_verify_results(
+                ledger_verify_items,
+                subject_sha=subject_sha,
+                expected_command="",
+                safety_command=safety_verify_cmd,
+            )
             if ledger_verify_items
             else None
         )
 
+        # Any un-superseded failed verify row in the ledger for subject_sha always blocks reuse.
+        if ledger_verify_any is not None and not _gate_strictly_passed(
+            "verify", ledger_verify_any, subject_sha=subject_sha, require_safety_pass=False,
+        ):
+            return None, ""
+
         for req_gate in required_gates:
             if req_gate == "verify":
                 if "verify" in merged_gates:
-                    if ledger_verify_summary is not None and not _gate_strictly_passed(
-                        "verify", ledger_verify_summary, subject_sha=subject_sha, require_safety_pass=False,
+                    v_norm = _normalize_gate_dict(merged_gates["verify"]) or {}
+                    has_explicit_cmd = bool(str(v_norm.get("command") or "").strip())
+                    if (
+                        expected_verify_cmd
+                        and ledger_verify_items
+                        and not has_explicit_cmd
+                        and ledger_verify_summary is None
                     ):
                         return None, ""
                 else:
@@ -2708,6 +2868,7 @@ class DeliveryEngine:
                         ledger_verify_summary,
                         subject_sha=subject_sha,
                         require_safety_pass=require_safety_pass,
+                        expected_command=expected_verify_cmd,
                     ):
                         return None, ""
                     effective_gates["verify"] = ledger_verify_summary
@@ -2737,12 +2898,6 @@ class DeliveryEngine:
                     return None, ""
                 if not _gate_strictly_passed(req_gate, merged_gates[req_gate], subject_sha=subject_sha):
                     return None, ""
-
-        if "verify" not in required_gates and ledger_verify_summary is not None:
-            if not _gate_strictly_passed(
-                "verify", ledger_verify_summary, subject_sha=subject_sha, require_safety_pass=False,
-            ):
-                return None, ""
 
         # 6. Ledger has a passing, verified, heterogeneous QA/audit verdict for this exact run_id + subject_sha.
         author_families, author_runners, author_ok = self._resolve_author_evidence(
@@ -2862,8 +3017,23 @@ class DeliveryEngine:
         if not ok_diff:
             return None, ""
 
-        ok_status_recheck, status_recheck_out = self._strict_git(work, "status", "--porcelain=v1", timeout=15)
+        ok_status_recheck, status_recheck_out = self._strict_git(
+            work,
+            "status",
+            "--porcelain=v1",
+            "--untracked-files=all",
+            "--ignore-submodules=none",
+            timeout=15,
+        )
         if not ok_status_recheck or _parse_porcelain_v1(status_recheck_out):
+            return None, ""
+        ok_head_recheck, head_recheck_out = self._strict_git(work, "rev-parse", "--verify", "HEAD", timeout=15)
+        if not ok_head_recheck or head_recheck_out.strip() != subject_sha:
+            return None, ""
+        ok_target_recheck, target_recheck_out = self._strict_git(
+            target_repo, "rev-parse", "--verify", target_ref_spec, timeout=15,
+        )
+        if not ok_target_recheck or target_recheck_out.strip() != run_base_sha:
             return None, ""
 
         # Deterministic Python safety guardrails MUST NEVER be bypassed.

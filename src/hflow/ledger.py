@@ -1213,6 +1213,26 @@ class Ledger:
                             AND (? IS NULL OR subject_sha = ?) ORDER BY rowid""", (run_id, subject_sha, subject_sha))
         return [VerifyResult(**json.loads(row["data"])) for row in rows]
 
+    def list_verify_result_records(
+        self, run_id: str, *, subject_sha: str | None = None,
+    ) -> list[dict[str, Any]]:
+        rows = self._all(
+            """SELECT task_id, attempt_id, subject_sha, data FROM verify_results WHERE run_id = ?
+               AND (? IS NULL OR subject_sha = ?) ORDER BY rowid""",
+            (run_id, subject_sha, subject_sha),
+        )
+        records: list[dict[str, Any]] = []
+        for row in rows:
+            data = json.loads(row["data"])
+            if not isinstance(data, dict):
+                continue
+            entry = dict(data)
+            entry.setdefault("subject_sha", str(row["subject_sha"] or ""))
+            entry["task_id"] = str(row["task_id"] or "")
+            entry["attempt_id"] = str(row["attempt_id"] or "")
+            records.append(entry)
+        return records
+
     def get_verify_cache(
         self,
         *,

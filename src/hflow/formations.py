@@ -338,39 +338,56 @@ def _merge_host_counts(
 def _mirror_allowed_untracked(
     source_dir: str | Path,
     dest_dir: str | Path,
-    allowed_paths: list[str] | tuple[str, ...],
+    allowed_paths: list[str] | tuple[str, ...] | None,
 ) -> bool:
-    """Mirror gitignored artifacts matching allowed_paths into a review clone."""
-    if not allowed_paths:
+    """Mirror gitignored artifacts matching allowed_paths (including whole-repo '.'/[]) into a review clone."""
+    if allowed_paths is None:
         return False
     src_root = Path(source_dir).resolve()
     dst_root = Path(dest_dir).resolve()
     if src_root == dst_root or not _is_repository(str(src_root)):
         return False
-    skip_dirs = frozenset({".hflow", ".agent-state", "__pycache__", ".pytest_cache"})
+    skip_dirs = frozenset({
+        ".hflow",
+        ".agent-state",
+        "__pycache__",
+        ".pytest_cache",
+        "node_modules",
+        ".venv",
+        "venv",
+        ".tox",
+        ".mypy_cache",
+        ".ruff_cache",
+        ".nox",
+    })
 
     compiled_rules: list[tuple[memory_module._ScopePattern, set[str], str]] = []
-    for raw_pattern in allowed_paths:
-        if not isinstance(raw_pattern, str):
-            continue
-        try:
-            normalized_list = memory_module._normalize_paths([raw_pattern])
-        except memory_module.MemoryValidationError:
-            continue
-        if not normalized_list:
-            # Whole-repo scope ('.' / './') is intentionally skipped to avoid mirroring unrelated trees.
-            continue
-        pattern = normalized_list[0]
-        parts = pattern.split("/")
-        if not parts or parts[0] == ".git":
-            continue
-        literal_parts: list[str] = []
-        for part in parts:
-            if any(ch in part for ch in ("*", "?", "[")):
-                break
-            literal_parts.append(part)
-        literal_prefix = "/".join(literal_parts)
-        compiled_rules.append((memory_module._ScopePattern([pattern]), set(parts), literal_prefix))
+    if len(allowed_paths) == 0:
+        # Canonical normalized whole-repository scope (e.g. board normalized '.' / './' -> []).
+        compiled_rules.append((memory_module._ScopePattern([]), set(), ""))
+    else:
+        for raw_pattern in allowed_paths:
+            if not isinstance(raw_pattern, str):
+                continue
+            try:
+                normalized_list = memory_module._normalize_paths([raw_pattern])
+            except memory_module.MemoryValidationError:
+                continue
+            if not normalized_list:
+                # Explicit whole-repository scope ('.' / './' / './.').
+                compiled_rules.append((memory_module._ScopePattern([]), set(), ""))
+                continue
+            pattern = normalized_list[0]
+            parts = pattern.split("/")
+            if not parts or parts[0] == ".git":
+                continue
+            literal_parts: list[str] = []
+            for part in parts:
+                if any(ch in part for ch in ("*", "?", "[")):
+                    break
+                literal_parts.append(part)
+            literal_prefix = "/".join(literal_parts)
+            compiled_rules.append((memory_module._ScopePattern([pattern]), set(parts), literal_prefix))
 
     if not compiled_rules:
         return False
@@ -381,7 +398,10 @@ def _mirror_allowed_untracked(
         all_explicit: set[str] = set()
         for _, explicit_parts, _ in compiled_rules:
             all_explicit.update(explicit_parts)
-        excludes = [f":(exclude,literal){d}" for d in sorted(skip_dirs - all_explicit)]
+        excludes: list[str] = []
+        for d in sorted(skip_dirs - all_explicit):
+            excludes.append(f":(exclude,literal){d}")
+            excludes.append(f":(exclude,glob)**/{d}/**")
         queries.append([".", *excludes])
     else:
         seen_prefixes: set[str] = set()
@@ -431,7 +451,7 @@ def _mirror_allowed_untracked(
             for matcher, explicit_parts, _ in compiled_rules:
                 if not matcher.matches_path(rel):
                     continue
-                if any(p in skip_dirs and p not in explicit_parts for p in rel_parts[:-1]):
+                if any(p in skip_dirs and p not in explicit_parts for p in rel_parts):
                     continue
                 matched = True
                 break
@@ -449,6 +469,11 @@ def _mirror_allowed_untracked(
             except OSError:
                 continue
             if not src_resolved.is_relative_to(src_root):
+                continue
+            try:
+                if ".git" in src_resolved.relative_to(src_root).parts:
+                    continue
+            except ValueError:
                 continue
             dst_file = dst_root / rel_path
             # Reject any symlink escape along the destination path before mkdir or copy.
@@ -482,9 +507,11 @@ def _mirror_allowed_untracked(
                     continue
                 if src_file.is_symlink():
                     target_raw = os.readlink(src_file)
+                    link_target_resolved = (dst_file.parent / target_raw).resolve(strict=False)
                     if (
                         not os.path.isabs(target_raw)
-                        and (dst_file.parent / target_raw).resolve(strict=False).is_relative_to(dst_root)
+                        and link_target_resolved.is_relative_to(dst_root)
+                        and ".git" not in link_target_resolved.relative_to(dst_root).parts
                     ):
                         os.symlink(target_raw, dst_file)
                     elif src_resolved.is_file():
@@ -3205,6 +3232,21 @@ class FormationOrchestrator:
             cmd_pairs.append((cid, cmd))
         if not cmd_pairs:
             return VerifyResult("default", "", attempt.sha, "not_run")
+        non_blank_pairs = [(cid, cmd) for cid, cmd in cmd_pairs if cmd.strip()]
+        if not non_blank_pairs:
+            return self._verify(
+                attempt,
+                cmd_pairs[0][1],
+                check_id=cmd_pairs[0][0],
+                deadline=deadline,
+                targeted=targeted,
+                use_cache=use_cache,
+                log_dir=log_dir,
+                clean_untracked=clean_untracked,
+                preserve_build_outputs=preserve_build_outputs,
+                force_local=force_local,
+            )
+        cmd_pairs = non_blank_pairs
         if len(cmd_pairs) == 1:
             cid, cmd = cmd_pairs[0]
             return self._verify(
@@ -3240,7 +3282,14 @@ class FormationOrchestrator:
             ran_local = False
             for idx, (cid, cmd) in enumerate(cmd_pairs, 1):
                 if attempt.cancelled() or self._is_executor_aborted():
-                    break
+                    return VerifyResult(
+                        cid,
+                        cmd,
+                        attempt.sha,
+                        "error",
+                        output_tail="verification aborted",
+                        failure_domain="aborted",
+                    )
                 step_opts: dict[str, Any] = {
                     "check_id": cid,
                     "deadline": deadline,
@@ -3317,7 +3366,9 @@ class FormationOrchestrator:
                 else:
                     res = VerifyResult(cid, cmd, sha, status, output_tail=output[-4000:])
                 normalized.append(res)
-            if normalized and normalized[-1].passed and len(normalized) < len(cmd_pairs):
+                if not res.passed:
+                    break
+            if normalized and all(step.passed for step in normalized) and len(normalized) < len(cmd_pairs):
                 miss_cid, miss_cmd = cmd_pairs[len(normalized)]
                 normalized.append(VerifyResult(
                     miss_cid, miss_cmd, sha, "error",
@@ -3329,7 +3380,8 @@ class FormationOrchestrator:
                 output_tail="Empty verification sequence result",
             ))
 
-        final = normalized[-1]
+        first_failure = next((step for step in normalized if not step.passed), None)
+        final = first_failure if first_failure is not None else normalized[-1]
         if attempt.cancelled():
             return final
         if final.passed and self._repo_rules and not targeted:
@@ -3348,15 +3400,16 @@ class FormationOrchestrator:
 
         for step_res in normalized:
             self.ledger.save_verify_result(self.run_id, task.task_id, task.attempt_id, step_res)
-            if step_res.status != "not_run" and (not targeted or not step_res.passed):
-                attempt.verify_passed = None if step_res.failure_domain == "remote_env_error" else step_res.passed
-                self._record_attempt_telemetry(
-                    attempt,
-                    ok=not attempt.error,
-                    verify_passed=attempt.verify_passed,
-                    failure_domain="" if step_res.passed else step_res.failure_domain or f"verify_{step_res.status}",
-                )
             self._worker_event("verify.finished", attempt, verify=step_res.to_dict(), passed=step_res.passed)
+        any_ran = any(step_res.status != "not_run" for step_res in normalized)
+        if (final.status != "not_run" or any_ran) and (not targeted or not final.passed):
+            attempt.verify_passed = None if final.failure_domain == "remote_env_error" else final.passed
+            self._record_attempt_telemetry(
+                attempt,
+                ok=not attempt.error,
+                verify_passed=attempt.verify_passed,
+                failure_domain="" if final.passed else final.failure_domain or f"verify_{final.status}",
+            )
         return final
 
     def _cli_usage_for_attempt(self, attempt: _Attempt) -> dict[str, Any]:

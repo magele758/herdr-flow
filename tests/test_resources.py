@@ -2762,6 +2762,136 @@ class CleanTreeAndVerifyOffloadTests(ResourceTestCase):
             self.assertTrue(all(r.passed for r in fallback_seq), fallback_seq)
             self.assertEqual([r.host for r in fallback_seq], ["local", "local"])
 
+    def test_run_verification_sequence_stops_on_log_save_error_and_remote_env_error(self):
+        import shutil
+
+        class _SequencePool(_FakePool):
+            def __init__(self, nodes, seq_results):
+                super().__init__(nodes, seq_results[0] if seq_results else None)
+                self.seq_results = list(seq_results)
+                self.sequences = []
+
+            def run_command_sequence(self, commands, work_dir, **kwargs):
+                self.sequences.append((list(commands), work_dir, dict(kwargs)))
+                return list(self.seq_results)
+
+        sha = self._git("rev-parse", "HEAD").stdout.strip()
+        nodes = [ComputeNodeStatus(host_alias="linux-a", online=True, max_slots=1)]
+
+        # 1) Remote log-save failure on Step 1 must fail Step 1 and stop immediately without
+        #    appending or persisting Step 2's pass.
+        ledger_log = self._real_ledger()
+        resources_log = ResourceManager(ledger_log)
+        self._write_pool(enabled=True, mode="auto", fallback_local=True, verify_cache_enabled=False)
+        pool_log = _SequencePool(
+            nodes,
+            [
+                self._pass_result(host="linux-a", output="step1-ok"),
+                self._pass_result(host="linux-a", output="step2-ok"),
+            ],
+        )
+        log_dir = Path(tempfile.mkdtemp(prefix="hflow-seq-log-"))
+        self.addCleanup(shutil.rmtree, log_dir, True)
+        write_calls = []
+
+        def fail_step1_log(target_dir, payload):
+            write_calls.append((target_dir, payload))
+            if len(write_calls) == 1:
+                raise OSError("disk full")
+            return str(target_dir / "step2.log")
+
+        with patch("hflow.resources._write_verify_log", side_effect=fail_step1_log):
+            seq = resources_log.run_verification_sequence(
+                ["echo step1", "echo step2"],
+                str(self.repo),
+                subject_sha=sha,
+                run_id="run-verify",
+                task_id="t-log",
+                attempt_id="att-log",
+                check_ids=["shard-1", "shard-2"],
+                log_dir=log_dir,
+                verify_host="linux-a",
+                compute_pool=pool_log,
+            )
+
+        self.assertEqual(len(pool_log.sequences), 1)
+        self.assertEqual(len(write_calls), 1)
+        self.assertEqual(len(seq), 1)
+        self.assertEqual(seq[0].check_id, "shard-1")
+        self.assertEqual(seq[0].status, "error")
+        self.assertFalse(seq[0].passed)
+        self.assertIn("Could not save verification log", seq[0].output_tail)
+        self.assertIn("disk full", seq[0].output_tail)
+        saved_log = ledger_log.list_verify_results("run-verify")
+        self.assertEqual(len(saved_log), 1)
+        self.assertEqual(saved_log[0].check_id, "shard-1")
+        self.assertEqual(saved_log[0].status, "error")
+        self.assertFalse(saved_log[0].passed)
+
+        # 2) [remote_env_error_step1, pass_step2] with fallback_local=True triggers full local
+        #    fallback and never returns or saves the remote Step 2 pass.
+        remote_err_runs = [
+            ComputeRunResult(
+                ok=False, status="error", host="linux-a",
+                failure_domain="remote_env_error", output_tail="ssh reset",
+            ),
+            self._pass_result(host="linux-a", output="remote-step2-pass"),
+        ]
+        ledger_fb = self._real_ledger()
+        resources_fb = ResourceManager(ledger_fb)
+        self._write_pool(enabled=True, mode="auto", fallback_local=True, verify_cache_enabled=False)
+        pool_fb = _SequencePool(nodes, remote_err_runs)
+        fb_seq = resources_fb.run_verification_sequence(
+            ["echo local-step1", "echo local-step2"],
+            str(self.repo),
+            subject_sha=sha,
+            run_id="run-verify",
+            task_id="t-fb",
+            attempt_id="att-fb",
+            check_ids=["shard-1", "shard-2"],
+            verify_host="linux-a",
+            compute_pool=pool_fb,
+        )
+        self.assertEqual(len(pool_fb.sequences), 1)
+        self.assertEqual(len(fb_seq), 2)
+        self.assertEqual([r.host for r in fb_seq], ["local", "local"])
+        self.assertTrue(all(r.passed for r in fb_seq))
+        self.assertIn("local-step1", fb_seq[0].output_tail)
+        self.assertIn("local-step2", fb_seq[1].output_tail)
+        self.assertNotIn("remote-step2-pass", fb_seq[1].output_tail)
+        saved_fb = ledger_fb.list_verify_results("run-verify")
+        self.assertEqual([r.host for r in saved_fb], ["local", "local"])
+        self.assertTrue(all("remote-step2-pass" not in r.output_tail for r in saved_fb))
+
+        # 3) [remote_env_error_step1, pass_step2] with fallback_local=False returns ONLY
+        #    Step 1's remote_env_error and does not append or persist Step 2's pass.
+        ledger_nofb = self._real_ledger()
+        resources_nofb = ResourceManager(ledger_nofb)
+        self._write_pool(enabled=True, mode="auto", fallback_local=False, verify_cache_enabled=False)
+        pool_nofb = _SequencePool(nodes, remote_err_runs)
+        nofb_seq = resources_nofb.run_verification_sequence(
+            ["echo local-step1", "echo local-step2"],
+            str(self.repo),
+            subject_sha=sha,
+            run_id="run-verify",
+            task_id="t-nofb",
+            attempt_id="att-nofb",
+            check_ids=["shard-1", "shard-2"],
+            verify_host="linux-a",
+            compute_pool=pool_nofb,
+        )
+        self.assertEqual(len(pool_nofb.sequences), 1)
+        self.assertEqual(len(nofb_seq), 1)
+        self.assertEqual(nofb_seq[0].check_id, "shard-1")
+        self.assertEqual(nofb_seq[0].status, "error")
+        self.assertFalse(nofb_seq[0].passed)
+        self.assertEqual(nofb_seq[0].failure_domain, "remote_env_error")
+        saved_nofb = ledger_nofb.list_verify_results("run-verify")
+        self.assertEqual(len(saved_nofb), 1)
+        self.assertEqual(saved_nofb[0].check_id, "shard-1")
+        self.assertEqual(saved_nofb[0].status, "error")
+        self.assertFalse(saved_nofb[0].passed)
+
 
 class StaleCatalogRefreshWiringTests(ResourceTestCase):
     def test_default_stack_auto_refreshes_only_outside_worker(self):

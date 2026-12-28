@@ -2986,7 +2986,7 @@ class ResourceManager:
                     self.ledger.save_verify_result(run_id, task_id, attempt_id, aborted)
                 return [aborted]
 
-            if not runs or getattr(runs[-1], "failure_domain", "") == "remote_env_error":
+            if not runs or any(getattr(run, "failure_domain", "") == "remote_env_error" for run in runs):
                 if allow_local_fallback:
                     return _run_local_all(pool)
                 if not runs:
@@ -3013,6 +3013,8 @@ class ResourceManager:
                 if run_id:
                     self.ledger.save_verify_result(run_id, task_id, attempt_id, step)
                 results.append(step)
+                if not step.passed:
+                    break
             return results
 
         # Narrow custom pool mock without run_command_sequence: execute sequentially

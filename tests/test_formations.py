@@ -3366,6 +3366,439 @@ class FormationTests(unittest.TestCase):
         self.assertIs(rvs.call_args.kwargs["force_local"], True)
         self.assertIs(rvs.call_args.kwargs["compute_pool"], pool)
 
+    def _prepare_verify_attempt(self, *, attempt_id: str, executor=None, spec=None):
+        spec = spec or self.spec("decompose")
+        orch = self.orchestrator(spec, executor=executor)
+        orch.mode = spec.formation
+        orch.base_sha = self.base
+        orch.run_id = self.ledger.create_run(
+            spec, base_sha=self.base, target_ref="HEAD", resolved_mode=spec.formation,
+        )["run_id"]
+        orch._profiles["codex"] = RunnerProfile(
+            id="codex", adapter="mock", binary="codex", model_id="gpt-5",
+            model_family="openai", tier="high", quota_bucket="openai", supports_readonly=True,
+        )
+        task = WorkerTask(
+            "shard", "codex", str(self.repo),
+            run_id=orch.run_id, task_id="s1", attempt_id=attempt_id,
+            role="shard", base_sha=self.base,
+        )
+        self.ledger.register_attempt(
+            orch.run_id, "s1", attempt_id, runner="codex", role="shard", work_dir=str(self.repo),
+        )
+        attempt = _Attempt(task, sha=self.base, started_at=time.monotonic())
+        return orch, attempt
+
+    def test_verify_sequence_preserves_first_failure_and_blocks_shard_acceptance(self):
+        from hflow.contracts import ComputeNodeStatus
+
+        class _RemoteSeqPool:
+            def __init__(self, runs):
+                self.runs = list(runs)
+
+            def list_nodes(self, refresh=False):
+                return [ComputeNodeStatus(host_alias="linux-a", online=True, max_slots=1)]
+
+            def run_command_sequence(self, commands, work_dir, **kwargs):
+                return list(self.runs)
+
+            def to_verify_result(self, run, *, check_id, command, subject_sha):
+                return ComputePool.to_verify_result(
+                    self, run, check_id=check_id, command=command, subject_sha=subject_sha,
+                )
+
+        # 1) Remote run_verification_sequence hits log-save OSError on Step 1 via _verify_sequence.
+        self.use_compute_pool(enabled=True, mode="auto", fallback_local=True, verify_cache_enabled=False)
+        orch_remote, att_remote = self._prepare_verify_attempt(attempt_id="att-seq-remote-log")
+        att_remote.verify_passed = True
+        remote_pool = _RemoteSeqPool([
+            ComputeRunResult(ok=True, status="pass", exit_code=0, host="linux-a", output="s1-ok", output_tail="s1-ok"),
+            ComputeRunResult(ok=True, status="pass", exit_code=0, host="linux-a", output="s2-ok", output_tail="s2-ok"),
+        ])
+        orch_remote._compute_pool = remote_pool
+        log_dir = self.root / "verify-seq-logs"
+        write_calls = []
+
+        def fail_first_log(target_dir, payload):
+            write_calls.append(payload)
+            if len(write_calls) == 1:
+                raise OSError("disk full")
+            return str(target_dir / "step2.log")
+
+        with patch("hflow.resources._write_verify_log", side_effect=fail_first_log):
+            remote_res = orch_remote._verify_sequence(
+                att_remote, ["step1", "step2"], check_ids=["shard-1", "shard-2"], log_dir=log_dir,
+            )
+
+        self.assertEqual(len(write_calls), 1)
+        self.assertEqual(remote_res.check_id, "shard-1")
+        self.assertEqual(remote_res.status, "error")
+        self.assertFalse(remote_res.passed)
+        self.assertIn("Could not save verification log", remote_res.output_tail)
+        self.assertIs(att_remote.verify_passed, False)
+        saved_remote = self.ledger.list_verify_results(orch_remote.run_id)
+        self.assertEqual(len(saved_remote), 1)
+        self.assertEqual(saved_remote[0].check_id, "shard-1")
+        self.assertEqual(saved_remote[0].status, "error")
+        self.assertFalse(saved_remote[0].passed)
+
+        # 2) Even if a custom run_verify_sequence returns [error_step1, pass_step2],
+        #    _verify_sequence returns Step 1's error, keeps attempt.verify_passed=False,
+        #    and does NOT persist Step 2's pass.
+        self.use_compute_pool(enabled=False)
+
+        class _ErrThenPassExecutor(FakeExecutor):
+            def run_verify_sequence(self, commands, work_dir, *, subject_sha="", check_ids=(), **_kwargs):
+                return [
+                    VerifyResult("shard-1", commands[0], subject_sha, "error", output_tail="step1 boom"),
+                    VerifyResult("shard-2", commands[1], subject_sha, "pass", exit_code=0, output_tail="step2 ok"),
+                ]
+
+        exec_direct = _ErrThenPassExecutor(self.root, self.ledger)
+        orch_direct, att_direct = self._prepare_verify_attempt(
+            attempt_id="att-seq-err-pass", executor=exec_direct,
+        )
+        att_direct.verify_passed = True
+        direct_res = orch_direct._verify_sequence(
+            att_direct, ["step1", "step2"], check_ids=["shard-1", "shard-2"],
+        )
+        self.assertEqual(direct_res.check_id, "shard-1")
+        self.assertEqual(direct_res.status, "error")
+        self.assertFalse(direct_res.passed)
+        self.assertIn("step1 boom", direct_res.output_tail)
+        self.assertIs(att_direct.verify_passed, False)
+        saved_direct = self.ledger.list_verify_results(orch_direct.run_id)
+        self.assertEqual(len(saved_direct), 1)
+        self.assertEqual(saved_direct[0].check_id, "shard-1")
+        self.assertEqual(saved_direct[0].status, "error")
+        self.assertFalse(saved_direct[0].passed)
+
+        # 3) End-to-end decompose with required_checks=["step1", "step2"]:
+        #    a shard whose Step 1 errors (even if Step 2 reports pass) MUST FAIL and NOT be accepted,
+        #    and ledger verify_results must never persist Step 2's pass.
+        exec_decompose = _ErrThenPassExecutor(self.root, self.ledger)
+        decomp_spec = self.spec(
+            "decompose",
+            verify_command="true",
+            qa_policy=QaPolicy(skip_audit=True, max_fix_rounds=0),
+            subtasks=[{"id": "s1", "paths": ["s1.txt"], "required_checks": ["step1", "step2"]}],
+        )
+        decomp_res = self.orchestrator(decomp_spec, executor=exec_decompose).execute()
+        self.assertFalse(decomp_res["ok"], decomp_res)
+        self.assertEqual(decomp_res["status"], "failed", decomp_res)
+        self.assertEqual(len(decomp_res["tasks"]), 1)
+        self.assertNotEqual(decomp_res["tasks"][0]["status"], "accepted", decomp_res["tasks"])
+        decomp_rows = self.ledger.list_verify_results(decomp_res["run_id"])
+        self.assertTrue(decomp_rows)
+        self.assertTrue(all(r.check_id == "shard-1" and r.status == "error" and not r.passed for r in decomp_rows))
+        self.assertTrue(all(r.check_id != "shard-2" for r in decomp_rows))
+
+        # 4) End-to-end decompose hitting real run_verification_sequence + remote log-save error on Step 1.
+        self.use_compute_pool(enabled=True, mode="auto", fallback_local=True, verify_cache_enabled=False)
+        log_dir_e2e = self.root / "verify-seq-e2e-logs"
+        e2e_pool = _RemoteSeqPool([
+            ComputeRunResult(ok=True, status="pass", exit_code=0, host="linux-a", output="step1-ok", output_tail="step1-ok"),
+            ComputeRunResult(ok=True, status="pass", exit_code=0, host="linux-a", output="step2-ok", output_tail="step2-ok"),
+        ])
+        e2e_spec = self.spec(
+            "decompose",
+            verify_command="true",
+            qa_policy=QaPolicy(skip_audit=True, max_fix_rounds=0),
+            subtasks=[{"id": "s1", "paths": ["s1.txt"], "required_checks": ["step1", "step2"]}],
+        )
+        e2e_exec = FakeExecutor(self.root, self.ledger)
+        e2e_orch = self.orchestrator(e2e_spec, executor=e2e_exec)
+
+        def delegate_with_log_dir(commands, work_dir, *, subject_sha="", check_ids=(), compute_pool=None, **_kwargs):
+            return e2e_orch.resources.run_verification_sequence(
+                commands,
+                work_dir,
+                subject_sha=subject_sha,
+                check_ids=check_ids,
+                log_dir=log_dir_e2e,
+                verify_host="linux-a",
+                compute_pool=e2e_pool,
+            )
+
+        e2e_exec.run_verify_sequence = delegate_with_log_dir
+        with patch("hflow.compute_pool.fleet.probe_fleet", return_value=[]), \
+                patch("hflow.resources._write_verify_log", side_effect=OSError("disk full")):
+            e2e_res = e2e_orch.execute()
+        self.assertFalse(e2e_res["ok"], e2e_res)
+        self.assertEqual(e2e_res["status"], "failed", e2e_res)
+        self.assertNotEqual(e2e_res["tasks"][0]["status"], "accepted", e2e_res["tasks"])
+        e2e_rows = self.ledger.list_verify_results(e2e_res["run_id"])
+        self.assertTrue(e2e_rows)
+        self.assertTrue(
+            all(
+                r.check_id == "shard-1"
+                and r.status == "error"
+                and not r.passed
+                and "Could not save verification log" in r.output_tail
+                for r in e2e_rows
+            ),
+            e2e_rows,
+        )
+        self.assertTrue(all(r.check_id != "shard-2" for r in e2e_rows))
+
+    def test_verify_sequence_edge_cases_sha_mismatch_not_run_and_blank_entries(self):
+        # 1) Earlier step with mismatched subject_sha followed by Step 2 pass -> error, verify_passed=False.
+        class _ShaMismatchExecutor(FakeExecutor):
+            def run_verify_sequence(self, commands, work_dir, *, subject_sha="", check_ids=(), **_kwargs):
+                return [
+                    VerifyResult("shard-1", commands[0], "0" * 40, "pass", exit_code=0),
+                    VerifyResult("shard-2", commands[1], subject_sha, "pass", exit_code=0),
+                ]
+
+        orch_sha, att_sha = self._prepare_verify_attempt(
+            attempt_id="att-seq-sha-mismatch", executor=_ShaMismatchExecutor(self.root, self.ledger),
+        )
+        att_sha.verify_passed = True
+        sha_res = orch_sha._verify_sequence(att_sha, ["step1", "step2"], check_ids=["shard-1", "shard-2"])
+        self.assertEqual(sha_res.check_id, "shard-1")
+        self.assertEqual(sha_res.status, "error")
+        self.assertFalse(sha_res.passed)
+        self.assertIn("different subject SHA", sha_res.output_tail)
+        self.assertIs(att_sha.verify_passed, False)
+        saved_sha = self.ledger.list_verify_results(orch_sha.run_id)
+        self.assertEqual(len(saved_sha), 1)
+        self.assertEqual(saved_sha[0].status, "error")
+        self.assertFalse(saved_sha[0].passed)
+
+        # 2) [pass, not_run] -> returns not_run (passed=False) and overwrites attempt.verify_passed=False.
+        class _PassThenNotRunExecutor(FakeExecutor):
+            def run_verify_sequence(self, commands, work_dir, *, subject_sha="", check_ids=(), **_kwargs):
+                return [
+                    VerifyResult("shard-1", commands[0], subject_sha, "pass", exit_code=0),
+                    VerifyResult("shard-2", commands[1], subject_sha, "not_run"),
+                ]
+
+        orch_nr, att_nr = self._prepare_verify_attempt(
+            attempt_id="att-seq-not-run", executor=_PassThenNotRunExecutor(self.root, self.ledger),
+        )
+        att_nr.verify_passed = True
+        nr_res = orch_nr._verify_sequence(att_nr, ["step1", "step2"], check_ids=["shard-1", "shard-2"])
+        self.assertEqual(nr_res.check_id, "shard-2")
+        self.assertEqual(nr_res.status, "not_run")
+        self.assertFalse(nr_res.passed)
+        self.assertIs(att_nr.verify_passed, False)
+        saved_nr = self.ledger.list_verify_results(orch_nr.run_id)
+        self.assertEqual([(r.check_id, r.status) for r in saved_nr], [("shard-1", "pass"), ("shard-2", "not_run")])
+
+        # 3) Blank entry in ["", "true"] routes single non-blank command cleanly without misalignment
+        #    or premature-termination error.
+        seq_calls = []
+
+        class _BlankAwareExecutor(FakeExecutor):
+            def run_verify_sequence(self, commands, work_dir, *, subject_sha="", check_ids=(), **_kwargs):
+                seq_calls.append((list(commands), list(check_ids)))
+                return [
+                    VerifyResult(cid, cmd, subject_sha, "pass", exit_code=0)
+                    for cid, cmd in zip(check_ids, commands)
+                ]
+
+        exec_blank = _BlankAwareExecutor(self.root, self.ledger)
+        orch_blank, att_blank = self._prepare_verify_attempt(
+            attempt_id="att-seq-blank-single", executor=exec_blank,
+        )
+        blank_single = orch_blank._verify_sequence(att_blank, ["", "true"], check_ids=["shard-1", "shard-2"])
+        self.assertTrue(blank_single.passed)
+        self.assertEqual(blank_single.status, "pass")
+        self.assertEqual(blank_single.check_id, "shard-2")
+        self.assertEqual(blank_single.command, "true")
+        self.assertNotIn("terminated before running all commands", blank_single.output_tail)
+        self.assertIs(att_blank.verify_passed, True)
+        self.assertEqual(seq_calls, [])
+        self.assertEqual(len(exec_blank.verifications), 1)
+        self.assertEqual(exec_blank.verifications[0][0], "true")
+
+        # 3b) Blank entry before two non-blank commands ["", "step1", "step2"] preserves alignment
+        #     of check_ids and does not trigger premature-termination error.
+        orch_blank2, att_blank2 = self._prepare_verify_attempt(
+            attempt_id="att-seq-blank-multi", executor=exec_blank,
+        )
+        blank_multi = orch_blank2._verify_sequence(
+            att_blank2, ["", "step1", "step2"], check_ids=["shard-1", "shard-2", "shard-3"],
+        )
+        self.assertTrue(blank_multi.passed)
+        self.assertEqual(blank_multi.status, "pass")
+        self.assertEqual(blank_multi.check_id, "shard-3")
+        self.assertEqual(blank_multi.command, "step2")
+        self.assertNotIn("terminated before running all commands", blank_multi.output_tail)
+        self.assertIs(att_blank2.verify_passed, True)
+        self.assertEqual(seq_calls, [(["step1", "step2"], ["shard-2", "shard-3"])])
+
+    def test_mirror_allowed_untracked_whole_repo_scopes_skip_dirs_and_git_symlinks(self):
+        from hflow.formations import _mirror_allowed_untracked
+
+        (self.repo / ".gitignore").write_text(
+            "dist/\ngenerated/\n*.log\n__pycache__/\nnode_modules/\n.venv/\n.hflow/\n",
+            encoding="utf-8",
+        )
+        git(self.repo, "add", ".gitignore")
+        git(self.repo, "commit", "-q", "-m", "add gitignore for whole-repo mirroring")
+        self.base = git(self.repo, "rev-parse", "HEAD")
+
+        # Real gitignored artifacts.
+        (self.repo / "dist").mkdir(parents=True, exist_ok=True)
+        (self.repo / "dist" / "bundle.js").write_text("bundle-js", encoding="utf-8")
+        (self.repo / "generated").mkdir(parents=True, exist_ok=True)
+        (self.repo / "generated" / "out.txt").write_text("generated-out", encoding="utf-8")
+        (self.repo / "app.log").write_text("app-log", encoding="utf-8")
+
+        # Default skip directories (root and nested).
+        (self.repo / "__pycache__").mkdir(parents=True, exist_ok=True)
+        (self.repo / "__pycache__" / "root.pyc").write_text("root-pyc", encoding="utf-8")
+        (self.repo / "sub" / "__pycache__").mkdir(parents=True, exist_ok=True)
+        (self.repo / "sub" / "__pycache__" / "nested.pyc").write_text("nested-pyc", encoding="utf-8")
+        (self.repo / "node_modules" / "pkg").mkdir(parents=True, exist_ok=True)
+        (self.repo / "node_modules" / "pkg" / "entry.js").write_text("root-nm", encoding="utf-8")
+        (self.repo / "sub" / "node_modules" / "pkg").mkdir(parents=True, exist_ok=True)
+        (self.repo / "sub" / "node_modules" / "pkg" / "entry.js").write_text("nested-nm", encoding="utf-8")
+        (self.repo / ".venv" / "bin").mkdir(parents=True, exist_ok=True)
+        (self.repo / ".venv" / "bin" / "python").write_text("venv-py", encoding="utf-8")
+        (self.repo / ".hflow").mkdir(parents=True, exist_ok=True)
+        (self.repo / ".hflow" / "state.json").write_text("{}", encoding="utf-8")
+
+        # Gitignored symlinks inside src_root pointing to .git/config (relative and absolute).
+        (self.repo / "generated" / "git-config-rel").symlink_to("../.git/config")
+        (self.repo / "generated" / "git-config-abs").symlink_to(self.repo / ".git" / "config")
+
+        # 1) Normalized whole-repo scope [] and explicit whole-repo scopes ["."], ["./"], ["src", "."]
+        #    mirror real gitignored artifacts while excluding skip dirs and .git symlinks.
+        for label, scope in (
+            ("empty", []),
+            ("dot", ["."]),
+            ("dot-slash", ["./"]),
+            ("mixed-dot", ["src", "."]),
+        ):
+            with self.subTest(scope=label):
+                dst = self.root / f"dst-whole-{label}"
+                dst.mkdir()
+                self.assertTrue(_mirror_allowed_untracked(self.repo, dst, scope))
+                self.assertEqual((dst / "dist" / "bundle.js").read_text(encoding="utf-8"), "bundle-js")
+                self.assertEqual((dst / "generated" / "out.txt").read_text(encoding="utf-8"), "generated-out")
+                self.assertEqual((dst / "app.log").read_text(encoding="utf-8"), "app-log")
+                self.assertFalse((dst / "__pycache__").exists())
+                self.assertFalse((dst / "sub" / "__pycache__").exists())
+                self.assertFalse((dst / "node_modules").exists())
+                self.assertFalse((dst / "sub" / "node_modules").exists())
+                self.assertFalse((dst / ".venv").exists())
+                self.assertFalse((dst / ".hflow").exists())
+                self.assertFalse((dst / "generated" / "git-config-rel").exists())
+                self.assertFalse((dst / "generated" / "git-config-rel").is_symlink())
+                self.assertFalse((dst / "generated" / "git-config-abs").exists())
+                self.assertFalse((dst / "generated" / "git-config-abs").is_symlink())
+
+        # 2) None and all-invalid scope lists return False and mirror nothing.
+        for label, scope in (
+            ("none", None),
+            ("escape", ["../escape"]),
+            ("dot-git", [".git"]),
+            ("blank", [""]),
+        ):
+            with self.subTest(invalid=label):
+                dst_inv = self.root / f"dst-invalid-{label}"
+                dst_inv.mkdir()
+                self.assertFalse(_mirror_allowed_untracked(self.repo, dst_inv, scope))
+                self.assertEqual(list(dst_inv.iterdir()), [])
+
+        # 3) Explicitly targeting node_modules/pkg/entry.js still mirrors that file.
+        dst_explicit = self.root / "dst-explicit-nm"
+        dst_explicit.mkdir()
+        self.assertTrue(_mirror_allowed_untracked(self.repo, dst_explicit, ["node_modules/pkg/entry.js"]))
+        self.assertEqual((dst_explicit / "node_modules" / "pkg" / "entry.js").read_text(encoding="utf-8"), "root-nm")
+        self.assertFalse((dst_explicit / "sub" / "node_modules").exists())
+        self.assertFalse((dst_explicit / "dist").exists())
+
+        # 4) Remove real artifacts so only skip dirs and .git/config symlinks remain:
+        #    whole-repo scopes [] and ["."] MUST return False even when dst_root already has a
+        #    hydrated node_modules symlink or directory, and explicit generated/ must reject .git symlinks.
+        (self.repo / "dist" / "bundle.js").unlink()
+        (self.repo / "generated" / "out.txt").unlink()
+        (self.repo / "app.log").unlink()
+
+        dst_hydrated_sym = self.root / "dst-hydrated-sym-nm"
+        dst_hydrated_sym.mkdir()
+        (dst_hydrated_sym / "node_modules").symlink_to(self.repo / "node_modules")
+        self.assertFalse(_mirror_allowed_untracked(self.repo, dst_hydrated_sym, []))
+        self.assertFalse(_mirror_allowed_untracked(self.repo, dst_hydrated_sym, ["."]))
+
+        dst_hydrated_dir = self.root / "dst-hydrated-dir-nm"
+        (dst_hydrated_dir / "node_modules" / "pkg").mkdir(parents=True)
+        (dst_hydrated_dir / "node_modules" / "pkg" / "entry.js").write_text("hydrated", encoding="utf-8")
+        self.assertFalse(_mirror_allowed_untracked(self.repo, dst_hydrated_dir, []))
+        self.assertFalse(_mirror_allowed_untracked(self.repo, dst_hydrated_dir, ["."]))
+
+        dst_git_sym = self.root / "dst-git-symlink-only"
+        dst_git_sym.mkdir()
+        self.assertFalse(_mirror_allowed_untracked(self.repo, dst_git_sym, ["generated"]))
+        self.assertFalse((dst_git_sym / "generated" / "git-config-rel").exists())
+        self.assertFalse((dst_git_sym / "generated" / "git-config-rel").is_symlink())
+        self.assertFalse((dst_git_sym / "generated" / "git-config-abs").exists())
+        self.assertFalse((dst_git_sym / "generated" / "git-config-abs").is_symlink())
+
+    def test_shared_decompose_whole_repo_scope_mirrors_gitignored_artifact_and_accepts(self):
+        self.use_compute_pool(verify_cache_enabled=True)
+        (self.repo / ".gitignore").write_text("generated/\n__pycache__/\nnode_modules/\n", encoding="utf-8")
+        git(self.repo, "add", ".gitignore")
+        git(self.repo, "commit", "-q", "-m", "ignore generated and caches")
+        self.base = git(self.repo, "rev-parse", "HEAD")
+
+        # Seed a skip-dir artifact so we verify it is NOT mirrored while generated/out.txt IS.
+        (self.repo / "__pycache__").mkdir(parents=True, exist_ok=True)
+        (self.repo / "__pycache__" / "skip.pyc").write_text("skip", encoding="utf-8")
+
+        def spawn(task):
+            gen = Path(task.work_dir) / "generated"
+            gen.mkdir(parents=True, exist_ok=True)
+            (gen / "out.txt").write_text("whole-repo-artifact", encoding="utf-8")
+            (Path(task.work_dir) / "README").write_text("Base\nUpdated by whole-repo shard\n", encoding="utf-8")
+
+        seen_verify_calls: list[tuple[str, str, dict]] = []
+
+        def fake_run_verification(command, work_dir, **kwargs):
+            seen_verify_calls.append((command, work_dir, dict(kwargs)))
+            if command == "check whole repo":
+                self.assertEqual(
+                    (Path(work_dir) / "generated" / "out.txt").read_text(encoding="utf-8"),
+                    "whole-repo-artifact",
+                )
+                self.assertIn("Updated by whole-repo shard", (Path(work_dir) / "README").read_text(encoding="utf-8"))
+                self.assertFalse((Path(work_dir) / "__pycache__").exists())
+                self.assertIs(kwargs.get("force_local"), True)
+                self.assertIs(kwargs.get("use_cache"), False)
+            return VerifyResult(
+                check_id="shard-1", command=command, subject_sha=kwargs.get("subject_sha", ""),
+                status="pass", host="local",
+            )
+
+        self.executor.commit_results = False
+        self.executor.on_spawn = spawn
+        spec = self.spec(
+            "decompose",
+            isolation="shared",
+            subtasks=[{"id": "whole", "paths": ["."], "required_checks": ["check whole repo"]}],
+        )
+        orch = self.orchestrator(spec)
+        with patch("hflow.compute_pool.fleet.probe_fleet", return_value=[]), \
+                patch.object(orch.resources, "run_verification", side_effect=fake_run_verification):
+            result = orch.execute()
+
+        # Verify SQLite board actually normalized paths=["."] to allowed_paths=[].
+        board = self.ledger.get_board(result["run_id"])
+        self.assertIsNotNone(board)
+        self.assertEqual(len(board.tasks), 1)
+        self.assertEqual(board.tasks[0].allowed_paths, [])
+
+        self.assertEqual(result["status"], "awaiting_closeout", result)
+        self.assertTrue(result["ok"], result)
+        self.assertEqual([t["status"] for t in result["tasks"]], ["accepted"])
+        shard_calls = [kw for cmd, _wd, kw in seen_verify_calls if cmd == "check whole repo"]
+        self.assertEqual(len(shard_calls), 1)
+        self.assertIs(shard_calls[0].get("force_local"), True)
+        self.assertIs(shard_calls[0].get("use_cache"), False)
+
 
 class AdaptHookWiringTests(unittest.TestCase):
     setUp = FormationTests.setUp

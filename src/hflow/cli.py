@@ -2946,8 +2946,18 @@ def cmd_deliver(args: argparse.Namespace) -> int:
             options["primary_runner"] = primary_runner
         verify_sha = subject_sha or _git_head(str(work_dir or args.repo or spec.repo_path or "."))
         if verify_sha:
-            verify_results = ledger.list_verify_results(args.run, subject_sha=verify_sha)
-            verify_summary = delivery._summarize_ledger_verify_results(verify_results, subject_sha=verify_sha)
+            list_verify = getattr(ledger, "list_verify_result_records", None)
+            verify_results = (
+                list_verify(args.run, subject_sha=verify_sha)
+                if callable(list_verify)
+                else ledger.list_verify_results(args.run, subject_sha=verify_sha)
+            )
+            verify_summary = delivery._summarize_ledger_verify_results(
+                verify_results,
+                subject_sha=verify_sha,
+                expected_command=str(getattr(spec, "verify_command", "") or "").strip(),
+                safety_command=str(getattr(getattr(spec, "qa_policy", None), "safety_command", "") or "").strip(),
+            )
             if verify_summary is not None:
                 options["gates"] = {"verify": verify_summary}
         if resume_arg and not resume_id:
