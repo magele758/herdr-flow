@@ -22,6 +22,7 @@ from fnmatch import fnmatchcase
 import hashlib
 import inspect
 import json
+import math
 import os
 from pathlib import Path, PurePosixPath
 import re
@@ -58,6 +59,7 @@ from .contracts import (
     EventEmitter,
     ExecutionSpec,
     delivery_config,
+    load_user_config,
     new_id,
     utc_now_iso,
 )
@@ -84,6 +86,12 @@ DEFAULT_ESCALATION_TRIGGERS: tuple[str, ...] = (
 
 _HIGH_TIER_FALLBACK: tuple[str, ...] = ("agy", "cursor-high", "codex", "claude")
 _FAILED_GATE_STATUSES: frozenset[str] = frozenset({"fail", "error", "timeout", "blocked"})
+_REUSABLE_QA_VERDICT_KINDS: frozenset[str] = frozenset({"qa", "audit", "independent_audit"})
+_UNKNOWN_FAMILIES: frozenset[str] = frozenset({"", "unknown", "any"})
+_NON_HETEROGENEOUS_CHECK_FAMILIES: frozenset[str] = frozenset({"", "unknown", "any", "mock"})
+_BLOCKING_FINDING_SEVERITIES: frozenset[str] = frozenset({
+    "p0", "p1", "critical", "high", "error", "blocker", "blocking", "fatal", "must_fix", "severe",
+})
 _CI_FAIL_CONCLUSIONS: frozenset[str] = frozenset({
     "FAILURE", "TIMED_OUT", "CANCELLED", "ACTION_REQUIRED", "STARTUP_FAILURE", "ERROR", "STALE",
 })
@@ -1689,6 +1697,68 @@ def send_plannotator_inbox_card(
 # ---------------------------------------------------------------------------
 
 
+def _extract_reuse_qa_verdict(raw: Any) -> bool | None:
+    if isinstance(raw, dict):
+        if "reuse_qa_verdict" in raw and raw["reuse_qa_verdict"] is not None:
+            return bool(raw["reuse_qa_verdict"])
+        if "reuseQaVerdict" in raw and raw["reuseQaVerdict"] is not None:
+            return bool(raw["reuseQaVerdict"])
+        return None
+    val = getattr(raw, "reuse_qa_verdict", None)
+    return bool(val) if val is not None else None
+
+
+def _resolve_reuse_qa_verdict(
+    spec_policy: Any,
+    pack_delivery: dict[str, Any],
+    config: dict[str, Any] | None,
+) -> bool:
+    val = True
+    cfg = config if isinstance(config, dict) else load_user_config()
+    if isinstance(cfg, dict) and isinstance(cfg.get("delivery"), dict):
+        cfg_val = _extract_reuse_qa_verdict(cfg["delivery"])
+        if cfg_val is not None:
+            val = cfg_val
+    pack_val = _extract_reuse_qa_verdict(pack_delivery)
+    if pack_val is not None:
+        val = pack_val
+    spec_val = _extract_reuse_qa_verdict(spec_policy)
+    if spec_val is not None:
+        val = spec_val
+    return val
+
+
+def _verdict_field(verdict: Any, key: str, default: Any = None) -> Any:
+    if isinstance(verdict, dict):
+        return verdict.get(key, default)
+    return getattr(verdict, key, default)
+
+
+def _has_blocking_defects_or_findings(verdict: Any) -> bool:
+    defects = _verdict_field(verdict, "defects", None)
+    if isinstance(defects, (list, tuple)):
+        for defect in defects:
+            if isinstance(defect, str) and defect.strip():
+                return True
+            if isinstance(defect, dict) and defect:
+                return True
+    elif isinstance(defects, str) and defects.strip():
+        return True
+
+    findings = _verdict_field(verdict, "findings", None)
+    if isinstance(findings, (list, tuple)):
+        for item in findings:
+            if isinstance(item, str) and item.strip():
+                return True
+            if isinstance(item, dict):
+                if item.get("blocking") is True:
+                    return True
+                sev = str(item.get("severity") or item.get("level") or "").strip().lower()
+                if sev in _BLOCKING_FINDING_SEVERITIES:
+                    return True
+    return False
+
+
 def _merge_delivery_policies(
     spec_policy: DeliveryPolicy,
     pack_id: str,
@@ -1696,8 +1766,11 @@ def _merge_delivery_policies(
     config: dict[str, Any] | None,
 ) -> dict[str, Any]:
     """Resolve delivery fields in precedence order: spec, rule pack, machine defaults."""
+    reuse_qa = _resolve_reuse_qa_verdict(spec_policy, pack_delivery, config)
     if not pack_delivery:
-        return spec_policy.resolve(config)
+        resolved = spec_policy.resolve(config)
+        resolved.setdefault("reuse_qa_verdict", reuse_qa)
+        return resolved
 
     base_dict = {**pack_delivery, "source_pack": pack_id}
     merged = DeliveryPolicy.from_dict(base_dict)
@@ -1726,7 +1799,9 @@ def _merge_delivery_policies(
             setattr(merged, name, val)
 
     merged.source_pack = pack_id
-    return merged.resolve(config)
+    resolved = merged.resolve(config)
+    resolved.setdefault("reuse_qa_verdict", reuse_qa)
+    return resolved
 
 
 class DeliveryEngine:
@@ -2137,6 +2212,196 @@ class DeliveryEngine:
         result.step_logs.append({"step": "rollback", "ts": utc_now_iso(), **detail})
         return f"rollback rc={proc.returncode}"
 
+    def _try_reuse_qa_verdict(
+        self,
+        *,
+        spec: ExecutionSpec,
+        policy: dict[str, Any],
+        result: DeliveryResult,
+        work: str,
+        effective_target_branch: str,
+        base_sha: str,
+        merged_gates: dict[str, Any],
+        primary_runner: str = "",
+    ) -> tuple[DeliveryVerdict | None, str]:
+        """Fail-closed fast-path reusing a verified heterogeneous QA verdict on an unchanged tree."""
+        # 1. Autonomy must be 'judge' (never bypass 'strict') and reuse enabled.
+        autonomy = str(policy.get("autonomy") or "").strip().lower()
+        if autonomy != "judge" or not policy.get("reuse_qa_verdict", True):
+            return None, ""
+
+        # 2. Never bypass dual-judge requirement on high/critical risk tiers.
+        risk_tier = str(getattr(spec, "risk_tier", "medium") or "medium").strip().lower()
+        qa_risk_tier = str(
+            getattr(getattr(spec, "qa_policy", None), "risk_tier", "") or ""
+        ).strip().lower()
+        if bool(policy.get("dual_for_high_risk", True)) and (
+            risk_tier in ("high", "critical") or qa_risk_tier in ("high", "critical")
+        ):
+            return None, ""
+
+        # Need ledger, run_id, subject_sha, and resolved target branch base_sha.
+        run_id = str(result.run_id or "").strip()
+        subject_sha = str(result.subject_sha or "").strip()
+        target_base_sha = str(base_sha or "").strip()
+        if self.ledger is None or not run_id or not subject_sha or not target_base_sha:
+            return None, ""
+
+        # 3. Working tree must be completely clean (no dirty files, no selective/mixed WIP).
+        status_proc = self._cmd(["git", "status", "--porcelain=v1"], cwd=work, timeout=15)
+        if status_proc.returncode != 0:
+            return None, ""
+        dirty_files = _parse_porcelain_v1(status_proc.stdout)
+        if dirty_files:
+            return None, ""
+        work_head = self._git_stdout(work, "rev-parse", "--verify", "HEAD")
+        if work_head and work_head != subject_sha:
+            return None, ""
+
+        # 4. Target branch must NOT have drifted since the run's recorded base_sha.
+        get_run = getattr(self.ledger, "get_run", None)
+        if not callable(get_run):
+            return None, ""
+        try:
+            run_row = get_run(run_id)
+        except Exception:
+            return None, ""
+        if not isinstance(run_row, dict):
+            return None, ""
+        raw_run_base_sha = run_row.get("base_sha")
+        if not isinstance(raw_run_base_sha, str):
+            return None, ""
+        run_base_sha = raw_run_base_sha.strip()
+        if not run_base_sha or run_base_sha != target_base_sha:
+            return None, ""
+
+        # 5. All deterministic gates in merged_gates (including closeout & required release) passed.
+        if not isinstance(merged_gates, dict):
+            return None, ""
+        closeout_gate = merged_gates.get("closeout")
+        if closeout_gate is None or _gate_failed(closeout_gate) or _safety_failed(closeout_gate):
+            return None, ""
+        if "release" in (policy.get("required_gates") or []):
+            release_gate = merged_gates.get("release")
+            if release_gate is None or _gate_failed(release_gate) or _safety_failed(release_gate):
+                return None, ""
+        if any(_gate_failed(g) or _safety_failed(g) for g in merged_gates.values()):
+            return None, ""
+
+        # 6. Ledger has a passing, heterogeneous QA/audit verdict for this exact run_id + subject_sha.
+        list_verdicts = getattr(self.ledger, "list_verdicts", None)
+        if not callable(list_verdicts):
+            return None, ""
+        try:
+            try:
+                raw_verdicts = list_verdicts(run_id, subject_sha=subject_sha)
+            except TypeError:
+                raw_verdicts = list_verdicts(run_id)
+        except Exception:
+            return None, ""
+        if not isinstance(raw_verdicts, (list, tuple)):
+            return None, ""
+
+        matching: list[Any] = []
+        for item in raw_verdicts:
+            v_run_id = str(_verdict_field(item, "run_id", "") or "").strip()
+            v_sha = str(_verdict_field(item, "subject_sha", "") or "").strip()
+            v_kind = str(_verdict_field(item, "kind", "") or "").strip().lower()
+            if v_run_id == run_id and v_sha == subject_sha and v_kind in _REUSABLE_QA_VERDICT_KINDS:
+                matching.append(item)
+        if not matching:
+            return None, ""
+
+        raw_min_conf = policy.get("min_confidence", DEFAULT_DELIVERY_MIN_CONFIDENCE)
+        try:
+            min_conf = float(DEFAULT_DELIVERY_MIN_CONFIDENCE if raw_min_conf is None else raw_min_conf)
+        except (TypeError, ValueError):
+            min_conf = DEFAULT_DELIVERY_MIN_CONFIDENCE
+
+        primary_norm = str(primary_runner or "").strip()
+        primary_family = (
+            str(qa_closeout.runner_family(primary_norm, config=self.config) or "").strip().lower()
+            if primary_norm
+            else ""
+        )
+
+        chosen: tuple[str, str, str, float | None] | None = None
+        for item in reversed(matching):
+            v_passed = _verdict_field(item, "passed", False)
+            v_decision = str(_verdict_field(item, "decision", "") or "").strip().lower()
+            if v_passed is not True or v_decision != "pass" or _has_blocking_defects_or_findings(item):
+                # Do not look past a newer non-passing QA/audit verdict on the same SHA.
+                return None, ""
+            if bool(_verdict_field(item, "skipped_audit", False)):
+                continue
+
+            raw_score = _verdict_field(item, "score", None)
+            qa_score: float | None = None
+            if raw_score is not None:
+                if isinstance(raw_score, bool):
+                    continue
+                try:
+                    qa_score = float(raw_score)
+                except (TypeError, ValueError, OverflowError):
+                    continue
+                if not math.isfinite(qa_score) or qa_score < min_conf:
+                    continue
+
+            qa_runner = str(_verdict_field(item, "auditor_runner", "") or "").strip()
+            qa_family = str(_verdict_field(item, "model_family", "") or "").strip().lower()
+            if qa_family in _UNKNOWN_FAMILIES and qa_runner:
+                qa_family = str(qa_closeout.runner_family(qa_runner, config=self.config) or "").strip().lower()
+
+            if (
+                primary_family not in _NON_HETEROGENEOUS_CHECK_FAMILIES
+                and qa_family not in _NON_HETEROGENEOUS_CHECK_FAMILIES
+                and primary_family == qa_family
+            ):
+                continue
+
+            vid = str(_verdict_field(item, "verdict_id", "") or "").strip() or "qa"
+            chosen = (vid, qa_runner, qa_family, qa_score)
+            break
+
+        if chosen is None:
+            return None, ""
+
+        vid, qa_runner, qa_family, qa_score = chosen
+        confidence = min(1.0, max(min_conf, qa_score if qa_score is not None else min_conf))
+        candidate = DeliveryVerdict(
+            decision="ship",
+            confidence=confidence,
+            rationale=(
+                f"Reused verified heterogeneous QA verdict {vid} on unchanged "
+                f"{effective_target_branch} ({subject_sha[:8]}) with all deterministic gates passing."
+            ),
+            judge_runner=qa_runner,
+            judge_family=qa_family,
+            subject_sha=subject_sha,
+            dirty_tree_isolation="clean",
+            escalation_reasons=[],
+        )
+
+        # Deterministic Python safety guardrails MUST NEVER be bypassed.
+        _, _, full_diff_text, diff_dirty_files = _collect_diff_context(
+            work, effective_target_branch, run_cmd=self.run_cmd,
+        )
+        if diff_dirty_files:
+            return None, ""
+        ship_cmds = list(policy.get("ship_steps") or [])
+        if policy.get("ship_instructions"):
+            ship_cmds.append(str(policy["ship_instructions"]))
+        guarded = enforce_delivery_guardrails(
+            candidate,
+            policy=policy,
+            gates=merged_gates,
+            dirty_files=dirty_files,
+            allowed_paths=spec.paths or None,
+            diff_text=full_diff_text,
+            ship_commands=ship_cmds,
+        )
+        return guarded, vid
+
     def deliver(
         self,
         spec: ExecutionSpec,
@@ -2357,30 +2622,50 @@ class DeliveryEngine:
             if isinstance(result.verdict, dict):
                 verdict_obj = DeliveryVerdict.from_dict(result.verdict)
         else:
-            result.status = "judging"
-            self._persist(result)
-            try:
-                verdict_obj = run_release_judge(
-                    spec=spec,
-                    policy=policy,
-                    repo_path=repo,
-                    work_dir=work,
-                    subject_sha=result.subject_sha,
-                    gates=merged_gates,
-                    primary_runner=primary_runner,
-                    available_runners=available_runners,
-                    invoke_judge_fn=self.invoke_judge_fn,
-                    run_cmd=self.run_cmd,
-                    timeout_secs=timeout_secs,
-                )
-            except BaseException as exc:
-                result.status = "failed"
-                result.ok = False
-                result.summary = f"Release Judge interrupted: {type(exc).__name__}: {exc}"
+            reused_verdict, reused_verdict_id = self._try_reuse_qa_verdict(
+                spec=spec,
+                policy=policy,
+                result=result,
+                work=work,
+                effective_target_branch=effective_target_branch,
+                base_sha=base_sha,
+                merged_gates=merged_gates,
+                primary_runner=primary_runner,
+            )
+            reused_qa_verdict = reused_verdict is not None
+            if reused_verdict is not None:
+                verdict_obj = reused_verdict
+            else:
+                result.status = "judging"
                 self._persist(result)
-                raise
+                try:
+                    verdict_obj = run_release_judge(
+                        spec=spec,
+                        policy=policy,
+                        repo_path=repo,
+                        work_dir=work,
+                        subject_sha=result.subject_sha,
+                        gates=merged_gates,
+                        primary_runner=primary_runner,
+                        available_runners=available_runners,
+                        invoke_judge_fn=self.invoke_judge_fn,
+                        run_cmd=self.run_cmd,
+                        timeout_secs=timeout_secs,
+                    )
+                except BaseException as exc:
+                    result.status = "failed"
+                    result.ok = False
+                    result.summary = f"Release Judge interrupted: {type(exc).__name__}: {exc}"
+                    self._persist(result)
+                    raise
             result.verdict = verdict_obj.to_dict()
             result.decision = verdict_obj.decision
+            judged_extra: dict[str, Any] = {}
+            if reused_qa_verdict:
+                judged_extra = {
+                    "reused_qa_verdict": True,
+                    "reused_verdict_id": reused_verdict_id,
+                }
             self._emit(
                 "delivery.judged",
                 result,
@@ -2389,6 +2674,7 @@ class DeliveryEngine:
                 judge_runner=verdict_obj.judge_runner,
                 judge_family=verdict_obj.judge_family,
                 escalation_reasons=verdict_obj.escalation_reasons,
+                **judged_extra,
             )
 
             if verdict_obj.decision == "fix":
@@ -2429,6 +2715,7 @@ class DeliveryEngine:
                     "decision": "ship",
                     "confidence": verdict_obj.confidence,
                     "judge_runner": verdict_obj.judge_runner,
+                    **judged_extra,
                 },
             )
 
