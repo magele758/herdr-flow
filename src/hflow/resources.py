@@ -2483,6 +2483,8 @@ class ResourceManager:
         max_shards: int | None = None,
         force_shard: bool = False,
         stop_event: threading.Event | None = None,
+        clean_untracked: bool = True,
+        preserve_build_outputs: bool = False,
     ) -> VerifyResult | None:
         """Dispatch to the pool. None means the caller should run the local shell."""
         if stop_event is not None and stop_event.is_set():
@@ -2499,10 +2501,10 @@ class ResourceManager:
             check_id=check_id,
         )
 
-        def accepts_stop_event(method) -> bool:
+        def accepts_kwarg(method, name: str) -> bool:
             try:
                 parameters = inspect.signature(method).parameters.values()
-                return any(p.name == "stop_event" or p.kind is inspect.Parameter.VAR_KEYWORD
+                return any(p.name == name or p.kind is inspect.Parameter.VAR_KEYWORD
                            for p in parameters)
             except (TypeError, ValueError):
                 return False
@@ -2512,23 +2514,24 @@ class ResourceManager:
                 shard_kwargs = dict(kwargs)
                 if max_shards is not None:
                     shard_kwargs["max_shards"] = max_shards
-                if force_shard:
-                    try:
-                        params = inspect.signature(pool.run_sharded_verification).parameters
-                        if "force_shard" in params or any(
-                            p.kind is inspect.Parameter.VAR_KEYWORD for p in params.values()
-                        ):
-                            shard_kwargs["force_shard"] = True
-                    except (TypeError, ValueError):
-                        pass
                 method = pool.run_sharded_verification
-                if accepts_stop_event(method):
+                if force_shard and accepts_kwarg(method, "force_shard"):
+                    shard_kwargs["force_shard"] = True
+                if accepts_kwarg(method, "stop_event"):
                     shard_kwargs["stop_event"] = stop_event
+                if accepts_kwarg(method, "clean_untracked"):
+                    shard_kwargs["clean_untracked"] = clean_untracked
+                if accepts_kwarg(method, "preserve_build_outputs"):
+                    shard_kwargs["preserve_build_outputs"] = preserve_build_outputs
                 run = method(command, work_dir, **shard_kwargs)
             else:
                 method = pool.run_command
-                if accepts_stop_event(method):
+                if accepts_kwarg(method, "stop_event"):
                     kwargs["stop_event"] = stop_event
+                if accepts_kwarg(method, "clean_untracked"):
+                    kwargs["clean_untracked"] = clean_untracked
+                if accepts_kwarg(method, "preserve_build_outputs"):
+                    kwargs["preserve_build_outputs"] = preserve_build_outputs
                 run = method(command, work_dir, **kwargs)
         except (OSError, subprocess.SubprocessError) as exc:
             if stop_event is not None and stop_event.is_set():
@@ -2604,6 +2607,10 @@ class ResourceManager:
         compute_pool: Any = None,
         stop_event: threading.Event | None = None,
         on_proc: Callable[[subprocess.Popen], None] | None = None,
+        clean_untracked: bool = True,
+        preserve_build_outputs: bool = False,
+        prefer_host: str = "",
+        force_local: bool = False,
     ) -> VerifyResult:
         """Execute verification locally or on the compute pool and record the result."""
         fingerprint = (
@@ -2624,7 +2631,7 @@ class ResourceManager:
         # A disabled pool must ignore a leftover nonlocal verify_host.
         configured_host = str(cfg.get("verify_host") or "").strip() if pool_on else ""
         resolved_host = caller_host or configured_host
-        if resolved_host.lower() == "local":
+        if force_local or resolved_host.lower() == "local":
             offload = False
         elif resolved_host:
             # Explicit --host, including auto, is a caller request. auto is not a
@@ -2676,6 +2683,15 @@ class ResourceManager:
             if (offload and preferred.lower() == "auto")
             else None
         )
+        prefer_candidate = str(prefer_host or "").strip()
+        if (
+            offload
+            and preferred.lower() == "auto"
+            and prefer_candidate
+            and prefer_candidate.lower() not in ("auto", "local")
+            and (eligible_hosts is None or prefer_candidate.lower() in eligible_hosts)
+        ):
+            preferred = prefer_candidate
         if cache_capable:
             cmd_hash = hashlib.sha256(command.strip().encode("utf-8")).hexdigest()
             local_env_key = _verify_cache_env_key(fingerprint)
@@ -2717,6 +2733,8 @@ class ResourceManager:
                 max_shards=max_shards,
                 force_shard=force_shard,
                 stop_event=stop_event,
+                clean_untracked=clean_untracked,
+                preserve_build_outputs=preserve_build_outputs,
             )
             if remote is not None:
                 remote.subject_sha = subject_sha

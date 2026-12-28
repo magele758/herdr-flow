@@ -316,6 +316,142 @@ def _git(work_dir: str, *args: str) -> subprocess.CompletedProcess[str]:
     )
 
 
+def _merge_host_counts(
+    base: Mapping[str, int] | None,
+    extra: Mapping[str, int] | None,
+) -> dict[str, int]:
+    merged: dict[str, int] = {}
+    for source in (base, extra):
+        if not source:
+            continue
+        for host, count in source.items():
+            key = str(host or "").strip() or "local"
+            try:
+                val = max(0, int(count))
+            except (TypeError, ValueError):
+                continue
+            if val > 0:
+                merged[key] = merged.get(key, 0) + val
+    return merged
+
+
+def _mirror_allowed_untracked(
+    source_dir: str | Path,
+    dest_dir: str | Path,
+    allowed_paths: list[str] | tuple[str, ...],
+) -> bool:
+    """Mirror untracked/gitignored artifacts matching allowed_paths into a review clone."""
+    if not allowed_paths:
+        return False
+    src_root = Path(source_dir).resolve()
+    dst_root = Path(dest_dir).resolve()
+    if src_root == dst_root or not _is_repository(str(src_root)):
+        return False
+    skip_dirs = frozenset({".hflow", ".agent-state", "__pycache__", ".pytest_cache"})
+    has_artifacts = False
+    seen_rel: set[str] = set()
+    for raw_pattern in allowed_paths:
+        raw = str(raw_pattern or "").strip().replace("\\", "/")
+        if not raw or "\x00" in raw or raw in (".", "./"):
+            continue
+        stripped = raw.rstrip("/")
+        if not stripped or stripped == "." or stripped.startswith("/"):
+            continue
+        parts = Path(stripped).parts
+        if any(part == ".." for part in parts) or parts[0] == ".git":
+            continue
+        is_glob = any(ch in raw for ch in ("*", "?", "["))
+        if not is_glob:
+            src_candidate = src_root / stripped
+            if not src_candidate.exists() and not src_candidate.is_symlink():
+                continue
+            try:
+                resolved_cand = src_candidate.resolve(strict=False)
+            except OSError:
+                continue
+            if not resolved_cand.is_relative_to(src_root):
+                continue
+            pathspec = f":(literal){stripped}"
+        else:
+            pathspec = raw
+        listing = _git(str(src_root), "ls-files", "--others", "-z", "--", pathspec)
+        if listing.returncode != 0 or not listing.stdout:
+            continue
+        explicit_parts = set(parts)
+        for entry in listing.stdout.split("\x00"):
+            rel = entry.strip().replace("\\", "/")
+            if not rel or rel in seen_rel or "\x00" in rel:
+                continue
+            rel_path = Path(rel)
+            if rel_path.is_absolute() or any(p == ".." for p in rel_path.parts):
+                continue
+            if rel_path.parts[0] == ".git":
+                continue
+            if any(p in skip_dirs and p not in explicit_parts for p in rel_path.parts[:-1]):
+                continue
+            seen_rel.add(rel)
+            src_file = src_root / rel_path
+            if src_file.is_dir() and not src_file.is_symlink():
+                continue
+            if not src_file.exists() and not src_file.is_symlink():
+                continue
+            try:
+                src_resolved = src_file.resolve(strict=True)
+            except OSError:
+                continue
+            if not src_resolved.is_relative_to(src_root):
+                continue
+            dst_file = dst_root / rel_path
+            # Reject any symlink escape along the destination path before mkdir or copy.
+            escaped = False
+            cursor = dst_root
+            for part in rel_path.parts:
+                cursor = cursor / part
+                if cursor.exists() or cursor.is_symlink():
+                    try:
+                        if not cursor.resolve(strict=False).is_relative_to(dst_root):
+                            escaped = True
+                            break
+                    except OSError:
+                        escaped = True
+                        break
+            if escaped:
+                # Never write through a symlink leaving dst_root; if hydrate_workspace
+                # symlinked an artifact straight from src_root, still force local verify.
+                try:
+                    if dst_file.exists() and dst_file.resolve(strict=True).is_relative_to(src_root):
+                        has_artifacts = True
+                except OSError:
+                    pass
+                continue
+            if dst_file.exists() or dst_file.is_symlink():
+                has_artifacts = True
+                continue
+            try:
+                dst_file.parent.mkdir(parents=True, exist_ok=True)
+                if not dst_file.parent.resolve(strict=False).is_relative_to(dst_root):
+                    continue
+                if src_file.is_symlink():
+                    target_raw = os.readlink(src_file)
+                    if (
+                        not os.path.isabs(target_raw)
+                        and (dst_file.parent / target_raw).resolve(strict=False).is_relative_to(dst_root)
+                    ):
+                        os.symlink(target_raw, dst_file)
+                    elif src_resolved.is_file():
+                        shutil.copy2(src_resolved, dst_file)
+                    else:
+                        continue
+                elif src_resolved.is_file():
+                    shutil.copy2(src_resolved, dst_file)
+                else:
+                    continue
+                has_artifacts = True
+            except OSError:
+                continue
+    return has_artifacts
+
+
 def _is_repository(work_dir: str) -> bool:
     path = Path(work_dir).resolve()
     if not path.is_dir():
@@ -885,6 +1021,16 @@ class FormationOrchestrator:
             return limits
         return {**limits, **{node.host_alias: self._machine_limit(node.host_alias, local=True)
                             for node in nodes if node.is_local}}
+
+    def _external_running_by_host(self) -> dict[str, int]:
+        counter = getattr(self.ledger, "count_running_attempts_by_host", None)
+        if not callable(counter):
+            return {}
+        try:
+            counts = counter(exclude_run_id=self.run_id or None)
+        except Exception:
+            return {}
+        return _merge_host_counts(counts, None) if isinstance(counts, Mapping) else {}
 
     def _runners(self, *, preview: bool = False, readonly: bool = False) -> list[str]:
         candidates = self._candidate_ids(readonly=readonly)
@@ -1699,47 +1845,69 @@ class FormationOrchestrator:
                 if self.resources is not None and callable(getattr(self.resources, "usable_fleet_nodes", None))
                 else target_nodes
             )
+            external_running = self._external_running_by_host()
+            merged_planned = _merge_host_counts(planned_jobs, external_running)
             limit_kwargs = {
                 "machine_limits": self._fleet_limits(eligible_nodes),
                 "default_limit": self.spec.fleet.default_max_concurrent,
-                "planned_jobs": planned_jobs,
+                "planned_jobs": merged_planned or None,
             }
             if hosts == "auto":
-                hosts = next((
-                    preferred for preferred in self.spec.fleet.preferred_nodes
-                    if select_node(
+                if self.spec.fleet.preferred_nodes:
+                    hosts = next((
+                        preferred for preferred in self.spec.fleet.preferred_nodes
+                        if select_node(
+                            eligible_nodes,
+                            preferred_host=preferred,
+                            required_cli=self._profiles[runner].binary,
+                            **limit_kwargs,
+                        )
+                    ), hosts)
+                else:
+                    node = select_node(
                         eligible_nodes,
-                        preferred_host=preferred,
+                        preferred_host="local",
                         required_cli=self._profiles[runner].binary,
                         **limit_kwargs,
                     )
-                ), hosts)
-            node = select_node(
-                eligible_nodes,
-                preferred_host=hosts,
-                required_cli=self._profiles[runner].binary,
-                **limit_kwargs,
-            )
+            if node is None:
+                node = select_node(
+                    eligible_nodes,
+                    preferred_host=hosts,
+                    required_cli=self._profiles[runner].binary,
+                    **limit_kwargs,
+                )
             if node is None:
                 raise RuntimeError(f"No eligible fleet node for {runner} ({hosts})")
         verify_commands = _strings(self.spec.verify_command) if checks is None else checks
         raw_objective = objective or f"{self.spec.title}\n\n{self.spec.description}"
         objective = raw_objective
         criteria = list(dict.fromkeys(self.spec.criteria))
+        is_decompose_shard = (
+            mode == "decompose"
+            and not readonly
+            and role not in ("integrator", "auditor", "judge")
+        )
         if self._repo_rules:
             rules = repo_rules.evaluate_repo_rules(
                 self.repo, stage="briefing", work_dir=work_dir, base_sha=base_sha,
-                run_id=self.run_id, repo_hint=self.repo,
+                run_id=self.run_id, repo_hint=self.repo, shard_scoped=is_decompose_shard,
             )
             if rules.blocked:
                 raise RuntimeError(rules.summary or "Blocked by repository rules")
             constraints = list(dict.fromkeys([*constraints, *rules.merged_constraints]))
-            # Enrichment folds pack constraints into spec.criteria; keep those under constraints only.
-            folded = set(rules.merged_constraints) - set(rules.merged_criteria)
-            criteria = [c for c in dict.fromkeys([*criteria, *rules.merged_criteria]) if c not in folded]
+            if is_decompose_shard:
+                rule_criteria = repo_rules.repo_rule_criteria_set(self._repo_rules)
+                criteria = [c for c in criteria if c not in rule_criteria]
+            else:
+                # Enrichment folds pack constraints into spec.criteria; keep those under constraints only.
+                folded = set(rules.merged_constraints) - set(rules.merged_criteria)
+                criteria = [c for c in dict.fromkeys([*criteria, *rules.merged_criteria]) if c not in folded]
             verify_commands = list(dict.fromkeys([*verify_commands, *rules.extra_verify_commands]))
             if rules.briefing_blocks:
                 objective = "\n\n".join([objective, *rules.briefing_blocks])
+        elif is_decompose_shard:
+            constraints = list(dict.fromkeys([*constraints, repo_rules.SHARD_SCOPE_TEST_CONSTRAINT]))
         if not readonly:  # auditors stay unbiased
             try:
                 lessons = evolve_loop.format_briefing_lessons(
@@ -2693,6 +2861,7 @@ class FormationOrchestrator:
     def _rerun_failed_targets(
         self, attempt: _Attempt, command: str, previous: VerifyResult | None, *,
         check_id: str, deadline: float | None = None,
+        use_cache: bool = True, force_local: bool = False,
     ) -> VerifyResult | None:
         if previous is None or previous.status != "fail" or not previous.failed_targets:
             return None
@@ -2702,15 +2871,23 @@ class FormationOrchestrator:
         if not _command_matches_previous_fail_first(command, previous, targeted):
             return None
         base_check_id = check_id.removesuffix("-fail-first") or "default"
-        return self._verify(attempt, targeted, check_id=f"{base_check_id}-fail-first", deadline=deadline, targeted=True)
+        return self._verify(
+            attempt, targeted, check_id=f"{base_check_id}-fail-first", deadline=deadline, targeted=True,
+            use_cache=use_cache, force_local=force_local,
+        )
 
     def _verify(
         self, attempt: _Attempt, command: str, *, check_id: str = "default", deadline: float | None = None,
         previous: VerifyResult | None = None, targeted: bool = False,
         use_cache: bool = True, log_dir: Any = None,
+        clean_untracked: bool = True, preserve_build_outputs: bool = False,
+        prefer_host: str = "", force_local: bool = False,
     ) -> VerifyResult:
         if previous is not None:
-            rerun = self._rerun_failed_targets(attempt, command, previous, check_id=check_id, deadline=deadline)
+            rerun = self._rerun_failed_targets(
+                attempt, command, previous, check_id=check_id, deadline=deadline,
+                use_cache=use_cache, force_local=force_local,
+            )
             if rerun is not None and (not rerun.passed or attempt.cancelled()):
                 if attempt.cancelled() or not _is_stale_fail_first_result(rerun):
                     return rerun
@@ -2719,11 +2896,20 @@ class FormationOrchestrator:
         if command.strip():
             try:
                 run_verify = self.executor.run_verify
-                verify_kwargs: dict[str, Any] = {"subject_sha": sha}
+                verify_kwargs: dict[str, Any] = {
+                    "subject_sha": sha,
+                    "clean_untracked": clean_untracked,
+                }
                 if not use_cache:
                     verify_kwargs["use_cache"] = False
                 if log_dir is not None:
                     verify_kwargs["log_dir"] = log_dir
+                if preserve_build_outputs:
+                    verify_kwargs["preserve_build_outputs"] = True
+                if prefer_host:
+                    verify_kwargs["prefer_host"] = prefer_host
+                if force_local:
+                    verify_kwargs["force_local"] = True
                 if self._compute_pool is not None:
                     parameters = inspect.signature(run_verify).parameters
                     accepts_kwargs = any(p.kind is inspect.Parameter.VAR_KEYWORD for p in parameters.values())
@@ -3507,40 +3693,59 @@ class FormationOrchestrator:
         def escalate(action: dict[str, Any]) -> dict[str, Any]:
             nonlocal qa_failovers
             self._event("escalation.triggered", **action)
-            next_runner = action.get("next_runner")
-            destination = next_runner or action["next_mode"]
+            next_runner = str(action.get("next_runner") or "").strip()
+            destination = next_runner or action.get("next_mode") or ""
             qa_escalations.append(f"Round {action['round']}: {action['reason']} → {destination}")
-            if not next_runner:
-                return {"applied": False}
             with self._failover_lock:
                 exhausted = set(self._exhausted_runners)
-            primary_used = str(action.get("primary_runner") or "")
+            primary_used = str(action.get("primary_runner") or active.task.runner or "").strip()
+            primary_exhausted = bool(primary_used and _runner_id(primary_used) in exhausted)
+            next_exhausted = bool(next_runner and _runner_id(next_runner) in exhausted)
             if (
-                primary_used
-                and _runner_id(primary_used) in exhausted
+                primary_exhausted
                 and (not self.spec.qa_policy.enable_quota_failover or qa_failovers >= max_failovers)
             ):
                 return {"applied": False}
-            if _runner_id(next_runner) in exhausted:
-                if self.spec.qa_policy.enable_quota_failover and qa_failovers < max_failovers:
-                    alt = self._pick_failover_runner(
-                        next_runner,
-                        self._failover_pool(),
-                        tried_runners={_runner_id(next_runner)},
-                        tried_buckets=set(),
-                        exclude_families=qa_exclude,
-                        require_known_family=qa_require_known,
-                    )
-                    if alt:
-                        qa_failovers += 1
-                        return {"applied": True, "primary_runner": alt}
-                return {"applied": False}
-            if qa_require_known:
-                next_fam = self._family(next_runner)
-                if next_fam in ("", "unknown", "mock") or next_fam in qa_exclude:
+
+            def _is_usable_runner(candidate: str) -> bool:
+                if not candidate or _runner_id(candidate) in exhausted:
+                    return False
+                if primary_used and _runner_id(candidate) == _runner_id(primary_used):
+                    return False
+                if qa_require_known:
+                    cand_fam = self._family(candidate)
+                    if cand_fam in ("", "unknown", "mock") or cand_fam in qa_exclude:
+                        return False
+                return candidate in self._runners()
+
+            is_formation_escalation = action.get("action") == "escalate_formation"
+            if is_formation_escalation or not _is_usable_runner(next_runner):
+                if (primary_exhausted or (next_exhausted and not is_formation_escalation)) and (
+                    not self.spec.qa_policy.enable_quota_failover or qa_failovers >= max_failovers
+                ):
                     return {"applied": False}
-            # Formation escalation is an explicit continuation. The QA loop can switch a runner in place.
-            return {"applied": bool(next_runner in self._runners())}
+                seed = primary_used or next_runner
+                tried = (
+                    {_runner_id(primary_used)}
+                    if primary_used
+                    else ({_runner_id(next_runner)} if next_runner else set())
+                )
+                alt = self._pick_failover_runner(
+                    seed,
+                    self._failover_pool(),
+                    tried_runners=tried,
+                    tried_buckets=set(),
+                    exclude_families=qa_exclude,
+                    require_known_family=qa_require_known,
+                )
+                if alt:
+                    if primary_exhausted or next_exhausted:
+                        qa_failovers += 1
+                    return {"applied": True, "primary_runner": alt}
+                if is_formation_escalation and _is_usable_runner(next_runner):
+                    return {"applied": True, "primary_runner": next_runner}
+                return {"applied": False}
+            return {"applied": True, "primary_runner": next_runner}
 
         try:
             def _parsed_run_cost() -> float:
@@ -4924,9 +5129,13 @@ class FormationOrchestrator:
             check = None
             with TemporaryDirectory(prefix="hflow-shard-check-") as root:
                 checked = attempt
+                mirrored_local = False
                 if use_shared_clone:
                     work_dir = self._review_workspace(
                         attempt.task.work_dir, shared_sha, root, symlink_node_modules=True,
+                    )
+                    mirrored_local = _mirror_allowed_untracked(
+                        attempt.task.work_dir, work_dir, task.allowed_paths,
                     )
                     checked = replace(attempt, task=replace(attempt.task, work_dir=work_dir))
                 if previous is not None:
@@ -4945,16 +5154,32 @@ class FormationOrchestrator:
                             matched = (cmd, f"shard-{index}")
                     if matched is not None and not attempt.cancelled() and not self._is_executor_aborted():
                         prev_base, base_id = matched
+                        rerun_opts: dict[str, Any] = {"check_id": base_id}
+                        if mirrored_local:
+                            rerun_opts["force_local"] = True
+                            rerun_opts["use_cache"] = False
                         check = self._rerun_failed_targets(
-                            checked, prev_base, previous, check_id=base_id,
+                            checked, prev_base, previous, **rerun_opts,
                         )
                         if check is not None and not attempt.cancelled() and _is_stale_fail_first_result(check):
                             check = None
                 if check is None or check.passed:
+                    first_host = ""
                     for index, command in enumerate(commands, 1):
                         if attempt.cancelled() or self._is_executor_aborted():
                             break
-                        check = self._verify(checked, command, check_id=f"shard-{index}")
+                        verify_opts: dict[str, Any] = {
+                            "check_id": f"shard-{index}",
+                            "clean_untracked": index == 1,
+                        }
+                        if index > 1 and first_host and first_host.lower() != "local":
+                            verify_opts["prefer_host"] = first_host
+                        if mirrored_local:
+                            verify_opts["force_local"] = True
+                            verify_opts["use_cache"] = False
+                        check = self._verify(checked, command, **verify_opts)
+                        if index == 1:
+                            first_host = str(check.host or "").split(",")[0].strip()
                         if not check.passed:
                             break
                 with attempt.cleanup_lock:
@@ -4969,26 +5194,35 @@ class FormationOrchestrator:
             return check
 
         def _wave_budget() -> int:
+            external = self._external_running_by_host()
+            external_local = external.get("local", 0)
+
+            def _node_external(node: FleetNode) -> int:
+                keys = {node.host_alias, node.id}
+                if node.is_local:
+                    keys.add("local")
+                return sum(external.get(key, 0) for key in keys)
+
             if self.fleet_nodes:
                 if shared:
-                    return self._machine_limit("local")
+                    return max(1, self._machine_limit("local") - external_local)
                 target = (self.spec.fleet.target_host or "auto").strip()
                 if target.lower() != "auto":
                     if turbo or self.spec.fleet.local_max_concurrent_override is not None:
                         node = next(iter(self._target_fleet_nodes()), None)
                         if node is not None:
-                            return self._machine_limit(node.host_alias, local=node.is_local)
-                    return self._machine_limit(target)
+                            return max(1, self._machine_limit(node.host_alias, local=node.is_local) - _node_external(node))
+                    return max(1, self._machine_limit(target) - external.get(target, 0))
                 nodes = self._target_fleet_nodes() if turbo else self.fleet_nodes
                 online_nodes = [n for n in nodes if n.online]
                 if online_nodes:
                     total = sum(
-                        max(0, self._machine_limit(n.host_alias, local=n.is_local) - n.active_jobs)
+                        max(0, self._machine_limit(n.host_alias, local=n.is_local) - n.active_jobs - _node_external(n))
                         for n in online_nodes
                     )
                     if total > 0:
                         return total
-            return self._machine_limit("local")
+            return max(1, self._machine_limit("local") - external_local)
 
         errors: dict[str, str] = {}
         infrastructure_failures: dict[str, dict[str, Any]] = {}
