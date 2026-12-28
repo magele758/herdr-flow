@@ -14,6 +14,7 @@ from unittest import mock
 
 from hflow import delivery
 from hflow.contracts import (
+    AuditVerdict,
     DeliveryPolicy,
     DeliveryResult,
     DeliveryVerdict,
@@ -508,10 +509,14 @@ class RunReleaseJudgeTests(unittest.TestCase):
 
     def test_default_headless_invocation_handles_oserror_cleanly(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
+            home = Path(tmp) / "home"
             repo = Path(tmp) / "repo"
             sha = _init_git_repo(repo)
             spec = _make_spec(repo)
-            with mock.patch("hflow.delivery.subprocess.Popen", side_effect=OSError("binary missing")):
+            with (
+                mock.patch.dict(os.environ, {"HFLOW_HOME": str(home)}),
+                mock.patch("hflow.delivery.subprocess.Popen", side_effect=OSError("binary missing")) as popen,
+            ):
                 v = delivery.run_release_judge(
                     spec=spec,
                     policy={"autonomy": "judge", "min_confidence": 0.8},
@@ -523,12 +528,14 @@ class RunReleaseJudgeTests(unittest.TestCase):
                     available_runners=["claude"],
                     run_cmd=lambda *a, **kw: SimpleNamespace(returncode=0, stdout="", stderr=""),
                 )
+            popen.assert_called_once()
             self.assertEqual(v.decision, "ask_human")
             self.assertIn("judge_invocation_error", v.escalation_reasons)
             self.assertIsNotNone(v.human_question)
 
     def test_strict_autonomy_forces_dual_judge_even_for_low_risk_and_handles_timeout(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
+            home = Path(tmp) / "home"
             repo = Path(tmp) / "repo"
             sha = _init_git_repo(repo)
             spec = _make_spec(repo, risk_tier="low")
@@ -548,7 +555,7 @@ class RunReleaseJudgeTests(unittest.TestCase):
                 subject_sha=sha,
                 gates={},
                 primary_runner="codex",
-                available_runners=["codex", "claude", "agy"],
+                available_runners=["claude", "agy", "codex"],
                 invoke_judge_fn=judge_split,
             )
             self.assertCountEqual(called, ["claude", "agy"])
@@ -563,7 +570,11 @@ class RunReleaseJudgeTests(unittest.TestCase):
                 subprocess.TimeoutExpired(cmd=["claude"], timeout=300),
                 ("", ""),
             ]
-            with mock.patch("hflow.delivery.subprocess.Popen", return_value=fake_proc), mock.patch("hflow.delivery.os.killpg"):
+            with (
+                mock.patch.dict(os.environ, {"HFLOW_HOME": str(home)}),
+                mock.patch("hflow.delivery.subprocess.Popen", return_value=fake_proc),
+                mock.patch("hflow.delivery.os.killpg"),
+            ):
                 v_to = delivery.run_release_judge(
                     spec=spec,
                     policy={"autonomy": "judge", "min_confidence": 0.8},
@@ -2650,6 +2661,342 @@ class PrAutoMergeCiGraceTests(unittest.TestCase):
                 )
             self.assertEqual(outcome, "merge_failed", detail)
             self.assertIn("expected", detail)
+
+
+class DeliveryQaVerdictReuseTests(unittest.TestCase):
+    """Fail-closed QA-verdict reuse fast-path tests for DeliveryEngine."""
+
+    def _setup_clean_run(
+        self,
+        tmp: str,
+        *,
+        autonomy: str = "judge",
+        target: str = "local_merge",
+        risk_tier: str = "medium",
+        dual_for_high_risk: bool | None = None,
+        min_confidence: float = 0.8,
+        qa_kind: str = "qa",
+        qa_runner: str = "agy",
+        qa_family: str = "gemini",
+        qa_score: float | None = 0.93,
+        qa_passed: bool = True,
+        qa_decision: str = "pass",
+        qa_defects: list[str] | None = None,
+        qa_findings: list[dict] | None = None,
+        qa_skipped: bool = False,
+        qa_subject_sha: str | None = None,
+        save_run: bool = True,
+        run_base_sha: str | None = None,
+        feature_content: str = "VALUE = 1\n",
+        ship_steps: list[str] | None = None,
+    ) -> dict:
+        home = Path(tmp) / "home"
+        repo = Path(tmp) / "repo"
+        work = Path(tmp) / "work"
+        base_sha = _init_git_repo(repo, branch="main")
+        _git(repo, "worktree", "add", "-b", "hf-feat", str(work))
+        (work / "feature.py").write_text(feature_content, encoding="utf-8")
+        _git(work, "add", "feature.py")
+        _git(work, "commit", "-m", "feat: add feature")
+        subject_sha = _git(work, "rev-parse", "HEAD")
+
+        policy_dict: dict = {
+            "autonomy": autonomy,
+            "target": target,
+            "min_confidence": min_confidence,
+        }
+        if dual_for_high_risk is not None:
+            policy_dict["dual_for_high_risk"] = dual_for_high_risk
+        if ship_steps is not None:
+            policy_dict["ship_steps"] = ship_steps
+
+        spec = _make_spec(
+            repo,
+            risk_tier=risk_tier,
+            delivery=DeliveryPolicy.from_dict(policy_dict),
+        )
+        ledger = Ledger(db_path=home / "ledger.db")
+        run_id = "run-qa-reuse"
+        if save_run:
+            ledger.create_run(
+                spec,
+                run_id=run_id,
+                base_sha=base_sha if run_base_sha is None else run_base_sha,
+            )
+            verdict = AuditVerdict(
+                passed=qa_passed,
+                verify_passed=True,
+                auditor_runner=qa_runner,
+                summary="Heterogeneous QA passed cleanly.",
+                defects=list(qa_defects or []),
+                skipped_audit=qa_skipped,
+                verdict_id="vrd-qa-1234",
+                run_id=run_id,
+                task_id=spec.task_id,
+                attempt_id="att-qa-1",
+                subject_sha=subject_sha if qa_subject_sha is None else qa_subject_sha,
+                kind=qa_kind,
+                decision=qa_decision,
+                model_family=qa_family,
+                findings=list(qa_findings or []),
+                score=qa_score,
+            )
+            ledger.save_verdict(verdict)
+        else:
+            verdict = None
+
+        return {
+            "home": home,
+            "repo": repo,
+            "work": work,
+            "base_sha": base_sha,
+            "subject_sha": subject_sha,
+            "spec": spec,
+            "ledger": ledger,
+            "run_id": run_id,
+            "verdict": verdict,
+        }
+
+    def test_fast_path_reuses_heterogeneous_qa_verdict_without_calling_judge(self) -> None:
+        for label, qa_kind, qa_score, qa_findings, expected_conf in (
+            ("qa_with_score", "qa", 0.93, [], 0.93),
+            ("audit_without_score_uses_floor", "audit", None, [], 0.8),
+            (
+                "independent_audit_with_non_blocking_finding",
+                "independent_audit",
+                0.88,
+                [{"severity": "info", "blocking": False, "message": "minor style note"}],
+                0.88,
+            ),
+        ):
+            with self.subTest(label=label), tempfile.TemporaryDirectory() as tmp:
+                ctx = self._setup_clean_run(
+                    tmp,
+                    qa_kind=qa_kind,
+                    qa_score=qa_score,
+                    qa_findings=qa_findings,
+                )
+                emitter = EventEmitter()
+                judge_fn = mock.Mock(side_effect=AssertionError("Release Judge should not be invoked"))
+                gates = {
+                    "verify": {"passed": True, "status": "pass"},
+                    "qa": {"passed": True},
+                    "ui_verify": {"state": "off", "passed": True, "blocked": False},
+                }
+                with mock.patch.dict(os.environ, {"HFLOW_HOME": str(ctx["home"])}):
+                    res = delivery.deliver_run(
+                        ctx["spec"],
+                        repo_path=str(ctx["repo"]),
+                        work_dir=str(ctx["work"]),
+                        work_branch="hf-feat",
+                        target_branch="main",
+                        subject_sha=ctx["subject_sha"],
+                        gates=gates,
+                        primary_runner="codex",
+                        available_runners=["codex", "claude", "agy"],
+                        run_id=ctx["run_id"],
+                        ledger=ctx["ledger"],
+                        emitter=emitter,
+                        invoke_judge_fn=judge_fn,
+                    )
+
+                judge_fn.assert_not_called()
+                self.assertTrue(res.ok, res.summary)
+                self.assertEqual(res.status, "delivered")
+                self.assertEqual(res.decision, "ship")
+                self.assertIsNotNone(res.verdict)
+                self.assertAlmostEqual(res.verdict["confidence"], expected_conf)
+                self.assertEqual(res.verdict["judge_runner"], "agy")
+                self.assertEqual(res.verdict["judge_family"], "gemini")
+                self.assertEqual(res.verdict["dirty_tree_isolation"], "clean")
+                self.assertIn("vrd-qa-1234", res.verdict["rationale"])
+                self.assertIn("main", res.verdict["rationale"])
+                self.assertIn(ctx["subject_sha"][:8], res.verdict["rationale"])
+
+                judged_events = [ev for ev in emitter.history if ev["event"] == "delivery.judged"]
+                self.assertEqual(len(judged_events), 1)
+                self.assertTrue(judged_events[0]["reused_qa_verdict"])
+                self.assertEqual(judged_events[0]["reused_verdict_id"], "vrd-qa-1234")
+
+                judged_steps = [s for s in res.step_logs if s.get("step") == "judged"]
+                self.assertEqual(len(judged_steps), 1)
+                self.assertTrue(judged_steps[0]["reused_qa_verdict"])
+                self.assertEqual(judged_steps[0]["reused_verdict_id"], "vrd-qa-1234")
+
+                # Direct helper check: explicit policy reuse_qa_verdict=False disables reuse.
+                engine = delivery.DeliveryEngine(ledger=ctx["ledger"])
+                reused_v, reused_id = engine._try_reuse_qa_verdict(
+                    spec=ctx["spec"],
+                    policy={"autonomy": "judge", "reuse_qa_verdict": False, "min_confidence": 0.8},
+                    result=DeliveryResult(
+                        delivery_id="dlv-direct-check",
+                        run_id=ctx["run_id"],
+                        repo_path=str(ctx["repo"]),
+                        subject_sha=ctx["subject_sha"],
+                    ),
+                    work=str(ctx["work"]),
+                    effective_target_branch="main",
+                    base_sha=ctx["base_sha"],
+                    merged_gates={**gates, "closeout": {"passed": True, "blocked": False}},
+                    primary_runner="codex",
+                )
+                self.assertIsNone(reused_v)
+                self.assertEqual(reused_id, "")
+
+    def test_fast_path_still_enforces_deterministic_safety_guardrails(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            ctx = self._setup_clean_run(
+                tmp,
+                target="local_commit",
+                feature_content="SQL = 'DROP TABLE users;'\n",
+            )
+            emitter = EventEmitter()
+            judge_fn = mock.Mock(side_effect=AssertionError("Release Judge should not be invoked"))
+            with mock.patch.dict(os.environ, {"HFLOW_HOME": str(ctx["home"])}):
+                res = delivery.deliver_run(
+                    ctx["spec"],
+                    repo_path=str(ctx["repo"]),
+                    work_dir=str(ctx["work"]),
+                    work_branch="hf-feat",
+                    target_branch="main",
+                    subject_sha=ctx["subject_sha"],
+                    gates={"verify": {"passed": True, "status": "pass"}},
+                    primary_runner="codex",
+                    run_id=ctx["run_id"],
+                    ledger=ctx["ledger"],
+                    emitter=emitter,
+                    invoke_judge_fn=judge_fn,
+                    send_inbox_fn=lambda r: {"ok": True, "message_id": "msg_guard"},
+                )
+
+            judge_fn.assert_not_called()
+            self.assertFalse(res.ok)
+            self.assertEqual(res.status, "needs_human")
+            self.assertEqual(res.decision, "ask_human")
+            self.assertIn("forbidden_action_detected", res.verdict["escalation_reasons"])
+
+    def test_fast_path_falls_back_on_strict_high_risk_drift_dirty_gate_same_family_and_flag(self) -> None:
+        cases = (
+            "strict_mode",
+            "high_risk_dual",
+            "target_branch_drifted",
+            "missing_run_base_sha",
+            "dirty_worktree",
+            "failed_gate",
+            "same_family_qa",
+            "reuse_disabled_config",
+            "reuse_disabled_user_config_file",
+            "subject_sha_mismatch",
+            "low_qa_score",
+            "blocking_defects",
+            "blocking_finding",
+            "wrong_verdict_kind",
+            "skipped_audit",
+            "later_failed_verdict_same_sha",
+        )
+        for case in cases:
+            with self.subTest(case=case), tempfile.TemporaryDirectory() as tmp:
+                setup_kwargs: dict = {"target": "local_commit"}
+                primary_runner = "codex"
+                config: dict | None = None
+                gates: dict = {
+                    "verify": {"passed": True, "status": "pass"},
+                    "qa": {"passed": True},
+                    "ui_verify": {"state": "off", "passed": True, "blocked": False},
+                }
+
+                if case == "strict_mode":
+                    setup_kwargs["autonomy"] = "strict"
+                elif case == "high_risk_dual":
+                    setup_kwargs["risk_tier"] = "high"
+                    setup_kwargs["dual_for_high_risk"] = True
+                elif case == "missing_run_base_sha":
+                    setup_kwargs["run_base_sha"] = ""
+                elif case == "same_family_qa":
+                    primary_runner = "claude"
+                    setup_kwargs["qa_runner"] = "cursor-high"
+                    setup_kwargs["qa_family"] = "claude"
+                elif case == "reuse_disabled_config":
+                    config = {"delivery": {"reuse_qa_verdict": False}}
+                elif case == "subject_sha_mismatch":
+                    setup_kwargs["qa_subject_sha"] = "0" * 40
+                elif case == "low_qa_score":
+                    setup_kwargs["qa_score"] = 0.72
+                elif case == "blocking_defects":
+                    setup_kwargs["qa_defects"] = ["Unhandled empty input"]
+                elif case == "blocking_finding":
+                    setup_kwargs["qa_findings"] = [{"severity": "p0", "message": "Data loss bug"}]
+                elif case == "wrong_verdict_kind":
+                    setup_kwargs["qa_kind"] = "candidate"
+                elif case == "skipped_audit":
+                    setup_kwargs["qa_skipped"] = True
+
+                ctx = self._setup_clean_run(tmp, **setup_kwargs)
+
+                if case == "target_branch_drifted":
+                    (ctx["repo"] / "drift.txt").write_text("main advanced\n", encoding="utf-8")
+                    _git(ctx["repo"], "add", "drift.txt")
+                    _git(ctx["repo"], "commit", "-m", "chore: advance main")
+                elif case == "dirty_worktree":
+                    (ctx["work"] / "uncommitted.txt").write_text("wip\n", encoding="utf-8")
+                elif case == "failed_gate":
+                    gates["ui_verify"] = {"state": "failed", "passed": False, "blocked": True}
+                elif case == "reuse_disabled_user_config_file":
+                    ctx["home"].mkdir(parents=True, exist_ok=True)
+                    (ctx["home"] / "config.json").write_text(
+                        json.dumps({"delivery": {"reuse_qa_verdict": False}}),
+                        encoding="utf-8",
+                    )
+                elif case == "later_failed_verdict_same_sha":
+                    ctx["ledger"].save_verdict(
+                        AuditVerdict(
+                            passed=False,
+                            verify_passed=True,
+                            auditor_runner="claude",
+                            summary="Later audit found regression",
+                            defects=["Regression detected"],
+                            verdict_id="vrd-qa-later-fail",
+                            run_id=ctx["run_id"],
+                            task_id=ctx["spec"].task_id,
+                            attempt_id="att-qa-2",
+                            subject_sha=ctx["subject_sha"],
+                            kind="qa",
+                            decision="fail",
+                            model_family="claude",
+                            score=0.4,
+                        )
+                    )
+
+                emitter = EventEmitter()
+                judge_fn = mock.Mock(side_effect=lambda *_: _ship_json(confidence=0.95))
+                with mock.patch.dict(os.environ, {"HFLOW_HOME": str(ctx["home"])}):
+                    res = delivery.deliver_run(
+                        ctx["spec"],
+                        repo_path=str(ctx["repo"]),
+                        work_dir=str(ctx["work"]),
+                        work_branch="hf-feat",
+                        target_branch="main",
+                        subject_sha=ctx["subject_sha"],
+                        gates=gates,
+                        primary_runner=primary_runner,
+                        available_runners=["codex", "claude", "agy", "grok"],
+                        run_id=ctx["run_id"],
+                        ledger=ctx["ledger"],
+                        emitter=emitter,
+                        config=config,
+                        invoke_judge_fn=judge_fn,
+                        send_inbox_fn=lambda r: {"ok": True, "message_id": "msg_fb"},
+                    )
+
+                expected_calls = 2 if case in ("strict_mode", "high_risk_dual") else 1
+                self.assertEqual(judge_fn.call_count, expected_calls, f"Unexpected judge calls for {case}")
+                judged_events = [ev for ev in emitter.history if ev["event"] == "delivery.judged"]
+                self.assertEqual(len(judged_events), 1)
+                self.assertFalse(bool(judged_events[0].get("reused_qa_verdict")))
+                if case == "failed_gate":
+                    self.assertEqual(res.status, "needs_human")
+                else:
+                    self.assertEqual(res.status, "delivered", res.summary)
 
 
 if __name__ == "__main__":
