@@ -2568,6 +2568,330 @@ class CleanTreeAndVerifyOffloadTests(ResourceTestCase):
         )
         self.assertEqual(pin_pool.commands[0][2]["subject_sha"], sha2)
 
+    def test_run_verification_force_local_and_s5_kwargs_forwarding(self):
+        nodes_one = [
+            ComputeNodeStatus(host_alias="linux-a", online=True, max_slots=1),
+        ]
+        nodes_two = [
+            ComputeNodeStatus(host_alias="linux-a", online=True, max_slots=1),
+            ComputeNodeStatus(host_alias="linux-b", online=True, max_slots=1),
+        ]
+        pool_local = _FakePool(nodes_one, self._pass_result(host="linux-a"))
+        with patch("hflow.resources._clean_git_tree_sha", return_value="b" * 40), \
+                patch("hflow.resources.subprocess.run") as local_run:
+            local_run.return_value = subprocess.CompletedProcess([], 0, stdout="ok", stderr="")
+            res = self.resources.run_verification(
+                "pytest -q", str(self.repo), subject_sha="abc", verify_host="linux-a",
+                compute_pool=pool_local, force_local=True,
+            )
+        self.assertTrue(res.passed)
+        self.assertEqual(res.host, "local")
+        self.assertEqual((pool_local.commands, pool_local.shards), ([], []))
+        local_run.assert_called_once()
+
+        # Single-slot command offload forwards clean_untracked/preserve_build_outputs.
+        pool_cmd = _FakePool(nodes_one, self._pass_result(host="linux-a"))
+        with patch("hflow.resources._clean_git_tree_sha", return_value="c" * 40):
+            res_cmd = self.resources.run_verification(
+                "pytest -q", str(self.repo), subject_sha="abc", verify_host="linux-a",
+                compute_pool=pool_cmd, clean_untracked=False, preserve_build_outputs=True,
+            )
+        self.assertTrue(res_cmd.passed)
+        self.assertEqual(len(pool_cmd.commands), 1)
+        cmd_kwargs = pool_cmd.commands[0][2]
+        self.assertIs(cmd_kwargs["clean_untracked"], False)
+        self.assertIs(cmd_kwargs["preserve_build_outputs"], True)
+
+        # Sharded offload forwards clean_untracked/preserve_build_outputs and eligible prefer_host.
+        pool_shard = _FakePool(nodes_two, self._pass_result(host="linux-b"))
+        with patch("hflow.resources._clean_git_tree_sha", return_value="d" * 40):
+            res_shard = self.resources.run_verification(
+                "pytest -q", str(self.repo), subject_sha="abc", verify_host="auto",
+                compute_pool=pool_shard, clean_untracked=False, preserve_build_outputs=True,
+                prefer_host="linux-b",
+            )
+        self.assertTrue(res_shard.passed)
+        self.assertEqual(len(pool_shard.shards), 1)
+        shard_kwargs = pool_shard.shards[0][2]
+        self.assertEqual(shard_kwargs["preferred_host"], "linux-b")
+        self.assertIs(shard_kwargs["clean_untracked"], False)
+        self.assertIs(shard_kwargs["preserve_build_outputs"], True)
+
+        # Ineligible prefer_host leaves preferred_host as "auto".
+        pool_fallback = _FakePool(nodes_two, self._pass_result(host="linux-a"))
+        with patch("hflow.resources._clean_git_tree_sha", return_value="e" * 40):
+            self.resources.run_verification(
+                "pytest -q", str(self.repo), subject_sha="abc", verify_host="auto",
+                compute_pool=pool_fallback, prefer_host="offline-node",
+            )
+        self.assertEqual(pool_fallback.shards[0][2]["preferred_host"], "auto")
+
+        # Narrow pool methods without s5 kwargs continue to work without TypeError.
+        class _NarrowPool:
+            def __init__(self, result):
+                self.result = result
+                self.calls = []
+
+            def list_nodes(self, refresh=False):
+                return list(nodes_one)
+
+            def run_command(self, command, work_dir, subject_sha="", preferred_host="auto",
+                            required_capabilities=(), timeout_secs=60, fallback_local=False, check_id="default"):
+                self.calls.append((command, work_dir, preferred_host))
+                return self.result
+
+            def to_verify_result(self, run, *, check_id, command, subject_sha):
+                from hflow.compute_pool import ComputePool
+                return ComputePool.to_verify_result(
+                    self, run, check_id=check_id, command=command, subject_sha=subject_sha,
+                )
+
+        narrow = _NarrowPool(self._pass_result(host="linux-a"))
+        with patch("hflow.resources._clean_git_tree_sha", return_value="f" * 40):
+            res_narrow = self.resources.run_verification(
+                "pytest -q", str(self.repo), subject_sha="abc", verify_host="linux-a",
+                compute_pool=narrow, clean_untracked=False, preserve_build_outputs=True,
+            )
+        self.assertTrue(res_narrow.passed)
+        self.assertEqual(len(narrow.calls), 1)
+
+    def test_run_verification_sequence_bypasses_step_cache_and_restarts_on_fallback(self):
+        import shutil
+        from hflow.compute_pool import ComputePool
+        from hflow.contracts import FleetNode
+
+        sha = self._git("rev-parse", "HEAD").stdout.strip()
+        ledger = self._real_ledger()
+        resources = ResourceManager(ledger)
+        build_cmd = 'mkdir -p dist && echo built-v1 > dist/artifact.txt'
+        test_cmd = 'test "$(cat dist/artifact.txt)" = built-v1'
+
+        # 1) Local sequence with default verify_cache_enabled=True: even if Step 1 is pre-cached
+        # as a passing single check, run_verification_sequence MUST STILL execute Step 1 so Step 2
+        # sees the artifact!
+        self._write_pool(enabled=False, verify_cache_enabled=True)
+        seeded = resources.run_verification(build_cmd, str(self.repo), subject_sha=sha, use_cache=True)
+        self.assertTrue(seeded.passed)
+        shutil.rmtree(self.repo / "dist")
+        self.assertFalse((self.repo / "dist").exists())
+
+        # Sanity: single run_verification hits cache and does NOT recreate dist/artifact.txt.
+        cached_single = resources.run_verification(build_cmd, str(self.repo), subject_sha=sha, use_cache=True)
+        self.assertTrue(cached_single.cached)
+        self.assertFalse((self.repo / "dist" / "artifact.txt").exists())
+
+        # Multi-step sequence bypasses per-step cache so Step 1 executes and Step 2 passes!
+        local_seq = resources.run_verification_sequence(
+            [build_cmd, test_cmd], str(self.repo), subject_sha=sha,
+            check_ids=["shard-1", "shard-2"], use_cache=True,
+        )
+        self.assertEqual(len(local_seq), 2)
+        self.assertTrue(all(r.passed for r in local_seq), local_seq)
+        self.assertTrue(all(not r.cached for r in local_seq), local_seq)
+        self.assertEqual([r.host for r in local_seq], ["local", "local"])
+        shutil.rmtree(self.repo / "dist")
+
+        # 2) Remote offload sequence with default verify_cache_enabled=True and real ComputePool:
+        # Step 1 pre-seeded in remote cache MUST still execute inside the held remote slot.
+        remote_dir_ctx = tempfile.TemporaryDirectory()
+        self.addCleanup(remote_dir_ctx.cleanup)
+        remote_home = Path(remote_dir_ctx.name) / "seq-remote-home"
+        remote_home.mkdir()
+        remote_tmp = remote_home / "tmp"
+        remote_tmp.mkdir()
+        pool_cfg = {
+            "enabled": True, "mode": "auto", "hosts": ["remote-a"], "exclude_hosts": [],
+            "max_slots": {"remote-a": 2}, "fallback_local": True, "shard_verify": False,
+            "verify_cache_enabled": True,
+            "remote_timeout_secs": 60, "circuit_cooldown_secs": 300,
+            "min_free_mem_mb": 512, "min_free_disk_mb": 512,
+        }
+        self._write_pool(**pool_cfg)
+        node_a = FleetNode("remote-a", "remote-a", online=True, ncpu=4, mem_free_mb=4096, disk_free_mb=4096)
+
+        def run_local_ssh(argv, *, timeout=None, input=None, **kwargs):
+            env = {**os.environ, "HOME": str(remote_home), "TMPDIR": str(remote_tmp), **(kwargs.get("env") or {})}
+            for key in ("GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE", "GIT_COMMON_DIR"):
+                env.pop(key, None)
+            if argv[0] == "ssh":
+                argv = ["sh", "-c", argv[-1]]
+            return subprocess.run(
+                argv, cwd=kwargs.get("cwd"), env=env, input=input,
+                capture_output=True, timeout=max(timeout or 0, 45),
+            )
+
+        pool = ComputePool(config={"compute_pool": pool_cfg}, run_cmd=run_local_ssh)
+        with patch("hflow.compute_pool.fleet.probe_fleet", return_value=[node_a]):
+            # Seed remote cache for Step 1.
+            seeded_remote = resources.run_verification(
+                build_cmd, str(self.repo), subject_sha=sha, verify_host="remote-a",
+                compute_pool=pool, use_cache=True,
+            )
+            self.assertTrue(seeded_remote.passed, seeded_remote)
+            self.assertEqual(seeded_remote.host, "remote-a")
+            cached_remote = resources.run_verification(
+                build_cmd, str(self.repo), subject_sha=sha, verify_host="remote-a",
+                compute_pool=pool, use_cache=True,
+            )
+            self.assertTrue(cached_remote.cached)
+
+            # Now run sequence: Step 1 cleans slot & builds fresh artifact, Step 2 consumes it.
+            remote_seq = resources.run_verification_sequence(
+                [build_cmd, test_cmd], str(self.repo), subject_sha=sha, verify_host="remote-a",
+                compute_pool=pool, check_ids=["shard-1", "shard-2"], use_cache=True,
+            )
+            self.assertEqual(len(remote_seq), 2)
+            self.assertTrue(all(r.passed for r in remote_seq), remote_seq)
+            self.assertTrue(all(not r.cached for r in remote_seq), remote_seq)
+            self.assertEqual([r.host for r in remote_seq], ["remote-a", "remote-a"])
+
+            # 3) Remote env error at Step 2 triggers full local fallback from Step 1.
+            real_exec = pool._execute
+
+            def drop_step2(cmd, timeout, env, started, *, work_dir, node=None, slot=0, **kw):
+                if node is not None and "artifact.txt" in cmd and "mkdir" not in cmd:
+                    return pool._result(255, "ssh connection lost", started, node=node, slot=slot)
+                return real_exec(cmd, timeout, env, started, work_dir=work_dir, node=node, slot=slot, **kw)
+
+            with patch.object(pool, "_execute", side_effect=drop_step2):
+                fallback_seq = resources.run_verification_sequence(
+                    [build_cmd, test_cmd], str(self.repo), subject_sha=sha, verify_host="remote-a",
+                    compute_pool=pool, check_ids=["shard-1", "shard-2"],
+                )
+            self.assertEqual(len(fallback_seq), 2)
+            self.assertTrue(all(r.passed for r in fallback_seq), fallback_seq)
+            self.assertEqual([r.host for r in fallback_seq], ["local", "local"])
+
+    def test_run_verification_sequence_stops_on_log_save_error_and_remote_env_error(self):
+        import shutil
+
+        class _SequencePool(_FakePool):
+            def __init__(self, nodes, seq_results):
+                super().__init__(nodes, seq_results[0] if seq_results else None)
+                self.seq_results = list(seq_results)
+                self.sequences = []
+
+            def run_command_sequence(self, commands, work_dir, **kwargs):
+                self.sequences.append((list(commands), work_dir, dict(kwargs)))
+                return list(self.seq_results)
+
+        sha = self._git("rev-parse", "HEAD").stdout.strip()
+        nodes = [ComputeNodeStatus(host_alias="linux-a", online=True, max_slots=1)]
+
+        # 1) Remote log-save failure on Step 1 must fail Step 1 and stop immediately without
+        #    appending or persisting Step 2's pass.
+        ledger_log = self._real_ledger()
+        resources_log = ResourceManager(ledger_log)
+        self._write_pool(enabled=True, mode="auto", fallback_local=True, verify_cache_enabled=False)
+        pool_log = _SequencePool(
+            nodes,
+            [
+                self._pass_result(host="linux-a", output="step1-ok"),
+                self._pass_result(host="linux-a", output="step2-ok"),
+            ],
+        )
+        log_dir = Path(tempfile.mkdtemp(prefix="hflow-seq-log-"))
+        self.addCleanup(shutil.rmtree, log_dir, True)
+        write_calls = []
+
+        def fail_step1_log(target_dir, payload):
+            write_calls.append((target_dir, payload))
+            if len(write_calls) == 1:
+                raise OSError("disk full")
+            return str(target_dir / "step2.log")
+
+        with patch("hflow.resources._write_verify_log", side_effect=fail_step1_log):
+            seq = resources_log.run_verification_sequence(
+                ["echo step1", "echo step2"],
+                str(self.repo),
+                subject_sha=sha,
+                run_id="run-verify",
+                task_id="t-log",
+                attempt_id="att-log",
+                check_ids=["shard-1", "shard-2"],
+                log_dir=log_dir,
+                verify_host="linux-a",
+                compute_pool=pool_log,
+            )
+
+        self.assertEqual(len(pool_log.sequences), 1)
+        self.assertEqual(len(write_calls), 1)
+        self.assertEqual(len(seq), 1)
+        self.assertEqual(seq[0].check_id, "shard-1")
+        self.assertEqual(seq[0].status, "error")
+        self.assertFalse(seq[0].passed)
+        self.assertIn("Could not save verification log", seq[0].output_tail)
+        self.assertIn("disk full", seq[0].output_tail)
+        saved_log = ledger_log.list_verify_results("run-verify")
+        self.assertEqual(len(saved_log), 1)
+        self.assertEqual(saved_log[0].check_id, "shard-1")
+        self.assertEqual(saved_log[0].status, "error")
+        self.assertFalse(saved_log[0].passed)
+
+        # 2) [remote_env_error_step1, pass_step2] with fallback_local=True triggers full local
+        #    fallback and never returns or saves the remote Step 2 pass.
+        remote_err_runs = [
+            ComputeRunResult(
+                ok=False, status="error", host="linux-a",
+                failure_domain="remote_env_error", output_tail="ssh reset",
+            ),
+            self._pass_result(host="linux-a", output="remote-step2-pass"),
+        ]
+        ledger_fb = self._real_ledger()
+        resources_fb = ResourceManager(ledger_fb)
+        self._write_pool(enabled=True, mode="auto", fallback_local=True, verify_cache_enabled=False)
+        pool_fb = _SequencePool(nodes, remote_err_runs)
+        fb_seq = resources_fb.run_verification_sequence(
+            ["echo local-step1", "echo local-step2"],
+            str(self.repo),
+            subject_sha=sha,
+            run_id="run-verify",
+            task_id="t-fb",
+            attempt_id="att-fb",
+            check_ids=["shard-1", "shard-2"],
+            verify_host="linux-a",
+            compute_pool=pool_fb,
+        )
+        self.assertEqual(len(pool_fb.sequences), 1)
+        self.assertEqual(len(fb_seq), 2)
+        self.assertEqual([r.host for r in fb_seq], ["local", "local"])
+        self.assertTrue(all(r.passed for r in fb_seq))
+        self.assertIn("local-step1", fb_seq[0].output_tail)
+        self.assertIn("local-step2", fb_seq[1].output_tail)
+        self.assertNotIn("remote-step2-pass", fb_seq[1].output_tail)
+        saved_fb = ledger_fb.list_verify_results("run-verify")
+        self.assertEqual([r.host for r in saved_fb], ["local", "local"])
+        self.assertTrue(all("remote-step2-pass" not in r.output_tail for r in saved_fb))
+
+        # 3) [remote_env_error_step1, pass_step2] with fallback_local=False returns ONLY
+        #    Step 1's remote_env_error and does not append or persist Step 2's pass.
+        ledger_nofb = self._real_ledger()
+        resources_nofb = ResourceManager(ledger_nofb)
+        self._write_pool(enabled=True, mode="auto", fallback_local=False, verify_cache_enabled=False)
+        pool_nofb = _SequencePool(nodes, remote_err_runs)
+        nofb_seq = resources_nofb.run_verification_sequence(
+            ["echo local-step1", "echo local-step2"],
+            str(self.repo),
+            subject_sha=sha,
+            run_id="run-verify",
+            task_id="t-nofb",
+            attempt_id="att-nofb",
+            check_ids=["shard-1", "shard-2"],
+            verify_host="linux-a",
+            compute_pool=pool_nofb,
+        )
+        self.assertEqual(len(pool_nofb.sequences), 1)
+        self.assertEqual(len(nofb_seq), 1)
+        self.assertEqual(nofb_seq[0].check_id, "shard-1")
+        self.assertEqual(nofb_seq[0].status, "error")
+        self.assertFalse(nofb_seq[0].passed)
+        self.assertEqual(nofb_seq[0].failure_domain, "remote_env_error")
+        saved_nofb = ledger_nofb.list_verify_results("run-verify")
+        self.assertEqual(len(saved_nofb), 1)
+        self.assertEqual(saved_nofb[0].check_id, "shard-1")
+        self.assertEqual(saved_nofb[0].status, "error")
+        self.assertFalse(saved_nofb[0].passed)
+
 
 class StaleCatalogRefreshWiringTests(ResourceTestCase):
     def test_default_stack_auto_refreshes_only_outside_worker(self):

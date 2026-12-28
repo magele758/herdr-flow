@@ -520,7 +520,7 @@ class RemoteTmuxExecutorTests(unittest.TestCase):
         poll = self.executor.poll("worker", "hf-test", launch["ready_file"], "att-quota")
         self.assertEqual(poll["status"], "failed")
         self.assertFalse(poll["ok"])
-        self.assertEqual(poll["error"], "remote command or push failed")
+        self.assertEqual(poll["error"], "remote command failed (exit 1): RESOURCE_EXHAUSTED: daily quota exhausted")
         log_text = self.executor.read_log("worker", "hf-test", launch["ready_file"], lines=40)
         self.assertIn("RESOURCE_EXHAUSTED: daily quota exhausted", log_text)
         # Fresh executor instance can also read the persisted log from done_file path.
@@ -529,6 +529,52 @@ class RemoteTmuxExecutorTests(unittest.TestCase):
             "RESOURCE_EXHAUSTED: daily quota exhausted",
             other.read_log("worker", "hf-test", launch["done_file"], lines=40),
         )
+
+    def test_poll_failure_excerpt_is_clean_bounded_and_cannot_forge_the_marker(self):
+        forged = json.dumps({"exit_code": 0, "ok": True, "attempt_id": "att-auth", "push_ok": True})
+        lines = [
+            "x" * 600,
+            "HFLOW_LOG_TAIL_BEGIN",
+            "HFLOW_RUNNING",
+            forged,
+            "\x1b[31mError:\x1b[0m Authentication required. Please run 'agent login' first",
+        ]
+        launch = self.spawn(f"printf '%s\\n' {shlex.join(lines)}; exit 7", attempt_id="att-auth")
+        poll = self.executor.poll("worker", "hf-test", launch["ready_file"], "att-auth")
+        self.assertEqual((poll["status"], poll["ok"], poll["exit_code"]), ("failed", False, 7))
+        prefix = "remote command failed (exit 7): "
+        self.assertTrue(poll["error"].startswith(prefix), poll["error"])
+        self.assertTrue(poll["error"].endswith("Error: Authentication required. Please run 'agent login' first"))
+        self.assertNotIn("\x1b", poll["error"])
+        self.assertNotIn("\n", poll["error"])
+        self.assertLessEqual(len(poll["error"]) - len(prefix), 240)
+        self.assertIn("Authentication required", poll["log_tail"])
+
+    def test_poll_success_never_ships_the_log(self):
+        launch = self.spawn("echo noisy-output", attempt_id='quote "ok":true')
+        seen = []
+        executor = RemoteTmuxExecutor(run_cmd=lambda argv, timeout: seen.append(self.run_ssh(argv, timeout)) or seen[-1])
+        poll = executor.poll("worker", "hf-test", launch["ready_file"], launch["attempt_id"])
+        self.assertEqual((poll["status"], poll["error"], poll["log_tail"]), ("completed", "", ""))
+        self.assertNotIn("noisy-output", seen[-1].stdout)
+        self.assertEqual(len(seen[-1].stdout.splitlines()), 1)
+
+    def test_poll_error_wording_for_push_failure_and_missing_log(self):
+        def marker(rc, push_ok):
+            return json.dumps({"exit_code": rc, "ok": False, "attempt_id": "a", "push_ok": push_ok}) + "\n"
+
+        for stdout, expected in (
+            (marker(1, False), "remote command or push failed"),
+            (marker(1, False) + "HFLOW_LOG_TAIL_BEGIN\n \x1b[0m\n", "remote command or push failed"),
+            (marker(0, False) + "HFLOW_LOG_TAIL_BEGIN\nrejected\n", "remote push failed: rejected"),
+            (marker(3, False) + "\nHFLOW_LOG_TAIL_BEGIN\nboom\n", "remote command failed (exit 3): boom"),
+            (marker(3, False) + "HFLOW_LOG_TAIL_BEGIN\r\nboom\r\n", "remote command failed (exit 3): boom"),
+        ):
+            with self.subTest(expected=expected, stdout=stdout):
+                poll = RemoteTmuxExecutor(run_cmd=Mock(return_value=proc(stdout=stdout))).poll(
+                    "worker", "hf-test", "done-a.json", "a",
+                )
+                self.assertEqual((poll["status"], poll["error"]), ("failed", expected))
 
     def test_salvage_git_work_pushes_partial_edits_excluding_done_markers(self):
         def run_git(*args):
@@ -1171,6 +1217,7 @@ class ProbeNodeWslFallbackTests(unittest.TestCase):
         self.assertEqual(node.wsl_distro, "")
         self.assertEqual(node.executor_kind, "ssh_tmux")
         self.assertEqual(node.active_jobs, 1)
+        self.assertEqual(node.active_sessions, ["hf-job-1"])
         self.assertTrue(node.git_hub_ready)
         self.assertEqual(
             node.capabilities,
@@ -1372,6 +1419,307 @@ class RemoteTmuxExecutorWslTests(unittest.TestCase):
         self.assertTrue(exec_cfg.send("wsl-box", "hf-wsl", "hello"))
         self.assertTrue(exec_cfg.kill("wsl-box", "hf-wsl"))
         self.assertTrue(all(argv[-1].startswith("wsl -d Ubuntu-24.04 -- ") for argv in recorded_cfg))
+
+
+class RemoteBox:
+    """A simulated SSH worker whose own git cannot reach the hub alias."""
+
+    HUB_ERROR = "ssh: Could not resolve hostname git-hub: Name or service not known"
+
+    def __init__(self, root: Path, distro: str = ""):
+        self.home = root / "worker-home"
+        self.home.mkdir()
+        self.distro = distro
+        self.calls: list[tuple[str, str, bytes | None]] = []
+        self.env = {
+            **os.environ,
+            "HOME": str(self.home),
+            "PATH": f"{self.home / 'bin'}{os.pathsep}{os.environ['PATH']}",
+            "GIT_AUTHOR_NAME": "Fleet Test", "GIT_COMMITTER_NAME": "Fleet Test",
+            "GIT_AUTHOR_EMAIL": "fleet@example.test", "GIT_COMMITTER_EMAIL": "fleet@example.test",
+        }
+        _write_exec(self.home / "bin" / "ssh", f"#!/bin/sh\necho '{self.HUB_ERROR}' >&2\nexit 255\n")
+        _write_exec(
+            self.home / "bin" / "tmux",
+            "#!/bin/sh\n"
+            'case "$1" in\n'
+            '  new-session) cd "$6" || exit 1; shift 6; "$@"; exit 0;;\n'
+            "  kill-session) exit 0;;\n"
+            "esac\n"
+            "exit 1\n",
+        )
+
+    def run(self, argv, timeout=None, input=None):
+        if argv[0] != "ssh":
+            return subprocess.run(argv, env=self.env, capture_output=True, text=True, timeout=timeout)
+        host, command = argv[-2:]
+        self.calls.append((host, command, input))
+        prefix = f"wsl -d {self.distro} -- "
+        if self.distro and command.startswith(prefix):
+            command = command[len(prefix):]
+        if input is not None:
+            return subprocess.run(["sh", "-c", command], env=self.env, capture_output=True, input=input, timeout=timeout)
+        return subprocess.run(
+            ["sh", "-c", command], env=self.env, capture_output=True, text=True, timeout=timeout,
+            stdin=subprocess.DEVNULL,
+        )
+
+    def git(self, work, *args):
+        return subprocess.run(
+            ["git", "-C", str(work), *map(str, args)], env=self.env, capture_output=True, text=True,
+            check=True, timeout=15, stdin=subprocess.DEVNULL,
+        ).stdout.strip()
+
+    def repo(self, path: Path) -> tuple[Path, str]:
+        path.mkdir()
+        self.git(path, "init", "-q")
+        (path / "app.txt").write_text("base\n", encoding="utf-8")
+        self.git(path, "add", "app.txt")
+        self.git(path, "commit", "-qm", "baseline")
+        return path, self.git(path, "rev-parse", "HEAD")
+
+
+@unittest.skipUnless(shutil.which("git") and shutil.which("bash"), "Git and bash required")
+class HubBundleFallbackTests(unittest.TestCase):
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory(prefix="fleet-bundle-")
+        self.addCleanup(temp.cleanup)
+        self.root = Path(temp.name).resolve()
+        self.box = RemoteBox(self.root)
+        self.local, self.base = self.box.repo(self.root / "project")
+        self.hub = GitBranchHub("git-hub", "~/hflow-git-hub", run_cmd=self.box.run)
+
+    def prepare(self, hub=None, base_sha="", **options):
+        return (hub or self.hub).prepare_remote_worktree(
+            "win-box", ENDPOINT, "project", "task", "worker", "opc/task/base", base_sha or self.base, **options,
+        )
+
+    def pull(self, work, **options):
+        return self.hub.pull_remote_branch_bundle(
+            str(self.local), "win-box", str(work), "opc/task/worker", **{"base_sha": self.base, **options},
+        )
+
+    def test_hub_connect_error_matches_only_unreachable_hub_messages(self):
+        for text in (
+            RemoteBox.HUB_ERROR,
+            "kex_exchange_identification: Connection closed by remote host",
+            "ssh: connect to host git-hub port 22: Connection refused",
+            "ssh: connect to host git-hub port 22: No route to host",
+            "ssh: git-hub: nodename nor servname provided, or not known",
+        ):
+            with self.subTest(text=text):
+                self.assertTrue(GitBranchHub._is_hub_connect_error(text))
+        for text in ("", "Expected baseline aaa, got bbb", "fatal: couldn't find remote ref", "Permission denied (publickey)."):
+            with self.subTest(text=text):
+                self.assertFalse(GitBranchHub._is_hub_connect_error(text))
+
+    def test_unreachable_hub_falls_back_to_bundle_and_commits_come_back(self):
+        # The baseline is an unreferenced snapshot commit, as produced for dirty worktrees.
+        tree = self.box.git(self.local, "rev-parse", "HEAD^{tree}")
+        snapshot = self.box.git(self.local, "commit-tree", tree, "-p", self.base, "-m", "snapshot")
+        refs = self.box.git(self.local, "for-each-ref")
+        prepared = self.prepare(base_sha=snapshot, local_repo=str(self.local))
+        self.assertTrue(prepared["ok"], prepared)
+        self.assertEqual((prepared["transport"], prepared["push_remote_url"]), ("bundle", ""))
+        self.assertEqual((prepared["base_sha"], prepared["branch"], prepared["error"]), (snapshot, "opc/task/worker", ""))
+        self.assertEqual(self.box.git(self.local, "for-each-ref"), refs)
+        work = Path(prepared["path"])
+        self.assertEqual(work, self.box.home / ".hflow-worktrees" / "project" / "task-worker")
+        for key in ("work_dir", "worktree"):
+            self.assertEqual(prepared[key], prepared["path"])
+        self.assertEqual(self.box.git(work, "rev-parse", "HEAD"), snapshot)
+        self.assertEqual(self.box.git(work, "symbolic-ref", "--short", "HEAD"), "opc/task/worker")
+        self.assertEqual(self.box.git(work, "status", "--porcelain"), "")
+        self.assertEqual(list((work / ".git").glob("hflow-bundle*")), [])
+
+        # No new commits: the baseline itself is returned, matching a hub fetch.
+        idle = self.pull(work, base_sha=snapshot, attempt_id="try / one")
+        self.assertEqual((idle["ok"], idle["sha"], idle["error"]), (True, snapshot, ""), idle)
+
+        (work / "blob.bin").write_bytes(bytes(range(256)) * 64)
+        self.box.git(work, "add", "blob.bin")
+        self.box.git(work, "commit", "-qm", "worker change")
+        worker = self.box.git(work, "rev-parse", "HEAD")
+        for base_sha in (snapshot, ""):
+            with self.subTest(base_sha=base_sha):
+                pulled = self.pull(work, base_sha=base_sha, attempt_id="try / one")
+                self.assertEqual((pulled["ok"], pulled["sha"], pulled["error"]), (True, worker, ""), pulled)
+                self.assertRegex(pulled["ref"], r"^refs/hflow-fetched/try-one-[0-9a-f]+$")
+                self.assertEqual(self.box.git(self.local, "rev-parse", pulled["ref"]), worker)
+        self.assertFalse((self.local / ".git" / "FETCH_HEAD").exists())
+        self.assertEqual(list((work / ".git").glob("hflow-bundle*")), [])
+
+        qa = self.root / "qa"
+        self.box.git(self.local, "worktree", "add", "-q", "--detach", qa, snapshot)
+        imported = self.hub.import_fetched_ref(str(qa), pulled["ref"], "qa/result")
+        self.assertTrue(imported["ok"], imported)
+        self.assertEqual((qa / "blob.bin").read_bytes(), bytes(range(256)) * 64)
+
+    def test_bundle_source_may_be_a_linked_worktree_under_strict_bare_repo_config(self):
+        self.box.env.update(
+            GIT_CONFIG_COUNT="1", GIT_CONFIG_KEY_0="safe.bareRepository", GIT_CONFIG_VALUE_0="explicit",
+        )
+        linked = self.root / "linked"
+        self.box.git(self.local, "worktree", "add", "-q", "--detach", linked, self.base)
+        prepared = self.prepare(local_repo=str(linked))
+        self.assertTrue(prepared["ok"], prepared)
+        self.assertEqual(self.box.git(prepared["path"], "rev-parse", "HEAD"), self.base)
+
+    def test_bundle_fallback_is_limited_to_a_hub_the_worker_cannot_reach(self):
+        unreachable = proc(128, stderr=RemoteBox.HUB_ERROR)
+        for label, host, response, local_repo in (
+            ("no local repo", "win-box", unreachable, ""),
+            ("other git failure", "win-box", proc(128, stderr="fatal: couldn't find remote ref"), str(self.local)),
+            ("worker host itself unreachable", "win-box", proc(255, stderr="Connection refused"), str(self.local)),
+            ("hub host uses its own bare repo", "git-hub", unreachable, str(self.local)),
+        ):
+            with self.subTest(label=label):
+                run = Mock(return_value=response)
+                result = GitBranchHub("git-hub", "~/hflow-git-hub", run_cmd=run).prepare_remote_worktree(
+                    host, ENDPOINT, "project", "task", "worker", "opc/task/base", self.base, local_repo=local_repo,
+                )
+                self.assertFalse(result["ok"])
+                self.assertEqual(result["error"], response.stderr)
+                self.assertEqual(run.call_count, 1)
+
+    def test_failed_bundle_fallback_reports_both_errors(self):
+        missing = self.prepare(base_sha=WORKER_SHA, local_repo=str(self.local))
+        self.assertFalse(missing["ok"])
+        self.assertIn("Could not resolve hostname git-hub", missing["error"])
+        self.assertIn("bundle fallback failed: ", missing["error"])
+        self.assertEqual(missing["base_sha"], "")
+
+        def reject_stream(argv, timeout=None, input=None):
+            return proc(1, stderr=b"disk full") if input is not None else self.box.run(argv, timeout)
+
+        full = self.prepare(GitBranchHub("git-hub", "~/hflow-git-hub", run_cmd=reject_stream), local_repo=str(self.local))
+        self.assertFalse(full["ok"])
+        self.assertIn("bundle fallback failed: disk full", full["error"])
+
+    def test_pull_bundle_failures_never_report_a_ref_or_sha(self):
+        for response in (
+            proc(1, stderr="not a git repository"),
+            None,
+            subprocess.TimeoutExpired("ssh", 180),
+            proc(stdout="welcome banner\n"),
+            proc(stdout=f"HFLOW_BUNDLE_HEAD={WORKER_SHA}\n"),
+            proc(stdout=f"HFLOW_BUNDLE_HEAD={WORKER_SHA}\nbm90IGEgYnVuZGxl\n"),
+            proc(stdout=f"HFLOW_BUNDLE_HEAD={WORKER_SHA}\n%%%\n"),
+        ):
+            with self.subTest(response=response):
+                def run(argv, timeout=None, input=None):
+                    if argv[0] != "ssh":
+                        return self.box.run(argv, timeout, input)
+                    if isinstance(response, Exception):
+                        raise response
+                    return response
+
+                result = GitBranchHub("git-hub", "~/hflow-git-hub", run_cmd=run).pull_remote_branch_bundle(
+                    str(self.local), "win-box", "~/tree", "opc/task/worker", base_sha=self.base,
+                )
+                self.assertEqual((result["ok"], result["ref"], result["sha"]), (False, "", ""))
+                self.assertTrue(result["error"])
+        self.assertEqual(self.box.git(self.local, "for-each-ref", "refs/hflow-fetched"), "")
+
+
+@unittest.skipUnless(shutil.which("git") and shutil.which("bash"), "Git and bash required")
+class ExecutorBundleTransportTests(unittest.TestCase):
+    """End-to-end remote worker on a WSL2 node that cannot resolve the hub alias."""
+
+    def setUp(self):
+        from hflow.contracts import ExecutionSpec
+        from hflow.executor import HerdrFleetWorkerExecutor
+        from hflow.formations import WorkerTask
+        from hflow.ledger import Ledger
+
+        temp = tempfile.TemporaryDirectory(prefix="fleet-exec-")
+        self.addCleanup(temp.cleanup)
+        self.root = Path(temp.name).resolve()
+        self.box = RemoteBox(self.root, distro="Ubuntu-24.04")
+        self.repo, self.base = self.box.repo(self.root / "project")
+        spec = ExecutionSpec("t", "p", str(self.repo), "Title", "Prompt", run_id="r")
+        self.executor = HerdrFleetWorkerExecutor(spec, ledger=Ledger(self.root / "ledger.db"))
+        self.addCleanup(self.executor.cleanup)
+        self.executor.git_hub = GitBranchHub("git-hub", "~/hflow-git-hub", run_cmd=self.box.run)
+        self.executor.remote_tmux = RemoteTmuxExecutor(run_cmd=self.box.run)
+        self.node = FleetNode("win-box", "win-box", online=True, wsl_distro="Ubuntu-24.04")
+        self.task_type = WorkerTask
+
+    def run_worker(self, script, **changes):
+        work = self.executor.create_worktree(str(self.repo), "topic", source_dir=str(self.repo), base_sha=self.base)
+        task = self.task_type(**{
+            "name": "job", "runner": "mock", "work_dir": work, "run_id": "r", "task_id": "t", "attempt_id": "a",
+            "branch": "topic", "node": self.node, "base_sha": self.base, **changes,
+        })
+        pushed = {"ok": True, "endpoint": ENDPOINT, "branch": "opc/task/base"}
+        with patch.object(self.executor.git_hub, "push_base_branch", return_value=pushed), \
+                patch.object(self.executor.resources, "build_headless_cmd", return_value=["sh", "-c", script]):
+            handle = self.executor.spawn_worker(task)
+        return Path(work), handle, self.executor.wait_worker(handle)
+
+    def test_worker_commit_returns_over_ssh_without_touching_the_hub(self):
+        work, handle, result = self.run_worker("echo done > result.txt && git add result.txt && git commit -qm work")
+        self.assertTrue(result["ok"], result)
+        self.assertEqual((handle["remote_transport"], handle["wsl_distro"]), ("bundle", "Ubuntu-24.04"))
+        self.assertEqual((work / "result.txt").read_text(encoding="utf-8"), "done\n")
+        self.assertEqual(self.box.git(work, "rev-parse", "HEAD"), result["subject_sha"])
+        self.assertEqual(self.box.git(work, "rev-parse", "HEAD^"), self.base)
+        worker_calls = [command for host, command, _ in self.box.calls if host == "win-box"]
+        self.assertTrue(worker_calls)
+        self.assertTrue(all(command.startswith("wsl -d Ubuntu-24.04 -- ") for command in worker_calls))
+        self.assertTrue(self.executor.cleanup()["ok"])
+        self.assertEqual(self.box.git(self.repo, "for-each-ref", "refs/hflow-fetched"), "")
+
+    def test_uncommitted_bundle_worker_fails_the_clean_tree_check(self):
+        _, _, result = self.run_worker("echo stray > stray.txt")
+        self.assertFalse(result["ok"])
+        self.assertEqual(result["status"], "FAILED")
+
+    def test_auth_failure_reaches_the_result(self):
+        _, _, result = self.run_worker("echo \"Error: Authentication required. Please run 'agent login' first\" >&2; exit 1")
+        self.assertEqual((result["ok"], result["status"]), (False, "FAILED"))
+        self.assertEqual(
+            result["error"],
+            "remote command failed (exit 1): Error: Authentication required. Please run 'agent login' first",
+        )
+        self.assertIn("Authentication required", result["output_tail"])
+
+    def test_quota_failure_salvages_partial_work_over_bundle(self):
+        work, _, result = self.run_worker("echo partial > wip.txt; echo 'credit balance is too low' >&2; exit 1")
+        self.assertEqual(result["status"], "QUOTA_EXHAUSTED", result)
+        self.assertTrue(result.get("salvaged_sha"), result)
+        self.assertEqual((work / "wip.txt").read_text(encoding="utf-8"), "partial\n")
+        self.assertEqual([path.name for path in work.glob("done-*")], [])
+
+    def test_quota_text_quoted_by_a_tool_event_is_not_a_quota_failure(self):
+        event = json.dumps({
+            "type": "item.completed",
+            "item": {
+                "type": "command_execution", "command": "cat notes", "exit_code": 0, "status": "completed",
+                "aggregated_output": "z" * 400 + "\nYou've hit your usage limit\n",
+            },
+        })
+        _, _, result = self.run_worker(f"printf '%s\\n' {shlex.quote(event)}; exit 1")
+        self.assertEqual(result["status"], "FAILED", result)
+
+    def test_spawn_remote_persists_session_as_terminal_id_in_handle_and_ledger(self):
+        run = self.executor.ledger.create_run(self.executor.spec, base_sha=self.base, resolved_mode="solo")
+        self.executor.ledger.update_run_status(run["run_id"], "running")
+        self.executor.ledger.register_attempt(
+            run["run_id"], "t", "att-remote-tid", runner="mock", role="worker",
+            host=self.node.id, work_dir=str(self.repo), branch="topic", status="running",
+        )
+        _, handle, result = self.run_worker(
+            "echo ok > out.txt && git add out.txt && git commit -qm ok",
+            run_id=run["run_id"], attempt_id="att-remote-tid",
+        )
+        self.assertTrue(result["ok"], result)
+        session = handle["session_name"]
+        self.assertTrue(session.startswith("hf-"))
+        self.assertEqual(handle.get("terminal_id"), session)
+        row = self.executor.ledger.get_attempt("att-remote-tid")
+        self.assertIsNotNone(row)
+        self.assertEqual(row["terminal_id"], session)
 
 
 class SyncFleetPathAndWslTests(unittest.TestCase):

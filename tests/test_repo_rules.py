@@ -506,6 +506,77 @@ raise SystemExit(9)
         with self.assertRaisesRegex(ValueError, "Invalid pack ID"):
             repo_rules.init_rule_pack("../external", home=self.home)
 
+    def _make_briefing_pack(self):
+        pack = self.make_pack(
+            "closeout", constraints=["stdlib only", "no live overwrite"],
+            acceptance_criteria=["full unit suite passes", "full evals pass"],
+            extra_verify_commands=["python3 scripts/check.py --tier all"],
+            title="Repo closeout", briefing_markdown="Run the full-repo verification checklist.",
+        )
+        (pack / "RULES.md").write_text("Full verification: build, unit, evals.", encoding="utf-8")
+        return pack
+
+    def test_briefing_shard_scoped_false_keeps_repo_closeout_payload(self):
+        self._make_briefing_pack()
+        default = self.evaluate(stage="briefing")
+        explicit = self.evaluate(stage="briefing", shard_scoped=False)
+        for report in (default, explicit):
+            self.assertEqual(report.merged_constraints, ["stdlib only", "no live overwrite"])
+            self.assertEqual(report.merged_criteria, ["full unit suite passes", "full evals pass"])
+            self.assertEqual(report.extra_verify_commands, ["python3 scripts/check.py --tier all"])
+            self.assertEqual(
+                report.briefing_blocks,
+                ["## Repo closeout\n\nRun the full-repo verification checklist.\n\nFull verification: build, unit, evals."],
+            )
+            self.assertNotIn(repo_rules.SHARD_SCOPE_TEST_CONSTRAINT, report.merged_constraints)
+
+    def test_briefing_shard_scoped_strips_closeout_payload_and_keeps_constraints(self):
+        self._make_briefing_pack()
+        report = self.evaluate(stage="briefing", shard_scoped=True)
+        self.assertEqual(
+            report.merged_constraints,
+            ["stdlib only", "no live overwrite", repo_rules.SHARD_SCOPE_TEST_CONSTRAINT],
+        )
+        self.assertEqual(report.merged_criteria, [])
+        self.assertEqual(report.extra_verify_commands, [])
+        self.assertEqual(report.briefing_blocks, [])
+        self.assertIn("required_checks", repo_rules.SHARD_SCOPE_TEST_CONSTRAINT)
+        self.assertIn("NEVER", repo_rules.SHARD_SCOPE_TEST_CONSTRAINT)
+
+    def test_shard_scoped_does_not_strip_non_briefing_stages(self):
+        self._make_briefing_pack()
+        report = self.evaluate(stage="verify", shard_scoped=True)
+        self.assertEqual(report.merged_constraints, ["stdlib only", "no live overwrite"])
+        self.assertEqual(report.merged_criteria, ["full unit suite passes", "full evals pass"])
+        self.assertEqual(report.extra_verify_commands, ["python3 scripts/check.py --tier all"])
+        self.assertEqual(
+            report.briefing_blocks,
+            ["## Repo closeout\n\nRun the full-repo verification checklist.\n\nFull verification: build, unit, evals."],
+        )
+        self.assertNotIn(repo_rules.SHARD_SCOPE_TEST_CONSTRAINT, report.merged_constraints)
+
+    def test_briefing_shard_scoped_without_matched_packs_still_adds_guardrail(self):
+        report = self.evaluate(stage="briefing", shard_scoped=True)
+        self.assertEqual(report.status, "no_rules")
+        self.assertEqual(report.merged_constraints, [repo_rules.SHARD_SCOPE_TEST_CONSTRAINT])
+        self.assertEqual(report.merged_criteria, [])
+        self.assertEqual(report.extra_verify_commands, [])
+        self.assertEqual(report.briefing_blocks, [])
+
+    def test_repo_rule_criteria_set_unions_constraints_and_acceptance_criteria(self):
+        self.make_pack(
+            "early", priority=1, constraints=["Keep API", "Existing"], acceptance_criteria=["Tests pass"],
+        )
+        self.make_pack(
+            "late", constraints=["Keep API", "Keep data"], acceptance_criteria=["Tests pass", "Load old data"],
+        )
+        packs = repo_rules.load_rule_packs(self.home)
+        self.assertEqual(
+            repo_rules.repo_rule_criteria_set(packs),
+            {"Keep API", "Existing", "Tests pass", "Keep data", "Load old data"},
+        )
+        self.assertEqual(repo_rules.repo_rule_criteria_set(()), set())
+
     def spec(self, **kwargs):
         return ExecutionSpec(
             task_id="t1", project="demo", repo_path=str(self.repo), title="T", description="D", **kwargs,
@@ -541,6 +612,8 @@ raise SystemExit(9)
             {"max_fix_rounds": 11}, {"max_fix_rounds": 1.5}, {"max_fix_rounds": True},
             {"ci_timeout_secs": 29}, {"ci_timeout_secs": 7201}, {"ci_timeout_secs": False},
             {"notify_inbox": "yes"}, {"dual_for_high_risk": 1}, {"notify_on_delivered": "x"},
+            {"reuse_qa_verdict": "false"}, {"reuse_qa_verdict": "true"}, {"reuse_qa_verdict": 0},
+            {"reuse_qa_verdict": 1}, {"reuse_qa_verdict": None}, {"reuseQaVerdict": "false"},
             {"ship_steps": "make"}, {"ship_steps": [""]}, {"forbid_patterns": [1]},
             {"human_escalation_triggers": ["ok", " "]}, {"judge": []}, {"judge": {"slot": 1}},
             {"judge": {"bogus": 1}}, {"target_branch": 3},
@@ -550,6 +623,45 @@ raise SystemExit(9)
                 self.make_pack("bad", delivery=delivery)
                 with self.assertRaises(ValueError):
                     repo_rules.load_rule_packs(self.home)
+
+    def test_delivery_reuse_qa_verdict_parse_roundtrip_and_enrichment(self):
+        for key, value in (
+            ("reuse_qa_verdict", False),
+            ("reuse_qa_verdict", True),
+            ("reuseQaVerdict", False),
+            ("reuseQaVerdict", True),
+        ):
+            with self.subTest(key=key, value=value):
+                self.make_pack("ship", delivery={
+                    "autonomy": "judge",
+                    "ship_mode": "shell",
+                    "required_gates": ["verify", "qa", "closeout"],
+                    key: value,
+                })
+                pack = repo_rules.load_rule_packs(self.home)[0]
+                self.assertIs(pack.delivery["reuse_qa_verdict"], value)
+                self.assertIn("reuse_qa_verdict", pack.delivery["_explicit_fields"])
+                roundtripped = DeliveryPolicy.from_dict(pack.delivery)
+                self.assertIs(roundtripped.reuse_qa_verdict, value)
+                self.assertEqual(roundtripped.to_dict(), pack.delivery)
+
+        # Pack False inherited when spec omits reuse_qa_verdict; explicit spec True wins on top.
+        self.make_pack("ship", delivery={"autonomy": "judge", "reuse_qa_verdict": False})
+        inherited, _ = repo_rules.enrich_execution_spec(self.spec(), home=self.home)
+        self.assertIs(inherited.delivery.reuse_qa_verdict, False)
+
+        override_true, _ = repo_rules.enrich_execution_spec(
+            self.spec(delivery=DeliveryPolicy.from_dict({"autonomy": "judge", "reuse_qa_verdict": True})),
+            home=self.home,
+        )
+        self.assertIs(override_true.delivery.reuse_qa_verdict, True)
+
+        self.make_pack("ship", delivery={"autonomy": "judge", "reuse_qa_verdict": True})
+        override_false, _ = repo_rules.enrich_execution_spec(
+            self.spec(delivery=DeliveryPolicy.from_dict({"autonomy": "judge", "reuse_qa_verdict": False})),
+            home=self.home,
+        )
+        self.assertIs(override_false.delivery.reuse_qa_verdict, False)
 
     def test_enrich_delivery_from_pack_and_target_branch(self):
         self.make_pack("ship", delivery={"autonomy": "judge", "target": "open_pr", "target_branch": "release"})

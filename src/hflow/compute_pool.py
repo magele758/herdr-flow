@@ -1618,8 +1618,14 @@ git -C "$slot" clean -ffdx -e node_modules/ -e .venv/ -e target/ -e .pytest_cach
         subject_sha: str = "",
         slot: int = 0,
         timeout_secs: int = 120,
+        clean_untracked: bool = True,
+        preserve_build_outputs: bool = False,
     ) -> dict[str, Any]:
-        """Incrementally sync target commit into a warm remote workspace slot via git bundle."""
+        """Incrementally sync target commit into a warm remote workspace slot via git bundle.
+
+        ``clean_untracked=False`` or ``preserve_build_outputs=True`` skips ``git clean`` only when
+        the slot HEAD already equals the target commit; switching commits always cleans.
+        """
         deadline = time.monotonic() + timeout_secs
 
         def remaining() -> int:
@@ -1651,8 +1657,9 @@ git -C "$slot" clean -ffdx -e node_modules/ -e .venv/ -e target/ -e .pytest_cach
             if head == sha:
                 clean = f"""set -eu
 git -C {slot_path} -c core.hooksPath=/dev/null checkout -q --detach -f {sha}
-git -C {slot_path} clean -ffdx -e node_modules/ -e .venv/ -e target/ -e .pytest_cache/
 """
+                if clean_untracked and not preserve_build_outputs:
+                    clean += f"git -C {slot_path} clean -ffdx -e node_modules/ -e .venv/ -e target/ -e .pytest_cache/\n"
                 code, out, err = _fields(self._ssh(node, _REMOTE_PATH_SETUP + clean, remaining()))
                 if code:
                     raise OSError(_output(out, err) or "remote workspace cleanup failed")
@@ -1767,6 +1774,8 @@ git -C {slot_path} clean -ffdx -e node_modules/ -e .venv/ -e target/ -e .pytest_
         fallback_local: bool | None = None,
         check_id: str = "default",
         stop_event: threading.Event | None = None,
+        clean_untracked: bool = True,
+        preserve_build_outputs: bool = False,
     ) -> ComputeRunResult:
         """Run a verification/build command on a remote compute slot with failover and optional local fallback."""
         started = time.monotonic()
@@ -1803,7 +1812,10 @@ git -C {slot_path} clean -ffdx -e node_modules/ -e .venv/ -e target/ -e .pytest_
             last = None
             effective_slug = slug
             try:
-                sync = self.sync_workspace(node, work_dir, subject_sha=subject_sha, slot=slot)
+                sync = self.sync_workspace(
+                    node, work_dir, subject_sha=subject_sha, slot=slot,
+                    clean_untracked=clean_untracked, preserve_build_outputs=preserve_build_outputs,
+                )
                 if sync["ok"]:
                     effective_slug = str(sync.get("repo_slug") or slug)
                     last = self._execute(command, timeout, env, started, work_dir=self._remote_cwd(sync),
@@ -1834,6 +1846,151 @@ git -C {slot_path} clean -ffdx -e node_modules/ -e .venv/ -e target/ -e .pytest_
                                 duration_ms=round((time.monotonic() - started) * 1000),
                                 output_tail="no eligible remote compute slot")
 
+    def run_command_sequence(
+        self,
+        commands: Sequence[str],
+        work_dir: str,
+        *,
+        subject_sha: str = "",
+        preferred_host: str = "auto",
+        required_capabilities: Sequence[str] = (),
+        timeout_secs: int | None = None,
+        env: dict[str, str] | None = None,
+        fallback_local: bool | None = None,
+        check_ids: Sequence[str] = (),
+        stop_event: threading.Event | None = None,
+        clean_untracked: bool = True,
+        preserve_build_outputs: bool = False,
+    ) -> list[ComputeRunResult]:
+        """Run sequential commands inside ONE held (node, slot) lease without cleaning between steps.
+
+        On ``remote_env_error`` at any step, fails over to the next eligible node (or local fallback)
+        and restarts the sequence from Step 1 so downstream steps always observe upstream artifacts.
+        """
+        cmd_list = [str(cmd) for cmd in commands]
+        if not cmd_list:
+            return []
+        if len(cmd_list) == 1:
+            cid = str(check_ids[0]) if check_ids and str(check_ids[0]).strip() else "default"
+            return [self.run_command(
+                cmd_list[0], work_dir,
+                subject_sha=subject_sha,
+                preferred_host=preferred_host,
+                required_capabilities=required_capabilities,
+                timeout_secs=timeout_secs,
+                env=env,
+                fallback_local=fallback_local,
+                check_id=cid,
+                stop_event=stop_event,
+                clean_untracked=clean_untracked,
+                preserve_build_outputs=preserve_build_outputs,
+            )]
+        started = time.monotonic()
+        timeout = timeout_secs if timeout_secs is not None else self.config["remote_timeout_secs"]
+        allow_local = self.config["fallback_local"] if fallback_local is None else fallback_local
+
+        def _run_local_sequence() -> list[ComputeRunResult]:
+            local_results: list[ComputeRunResult] = []
+            for cmd in cmd_list:
+                step_started = time.monotonic()
+                if stop_event is not None and stop_event.is_set():
+                    local_results.append(self._aborted_result(step_started))
+                    break
+                res = self._execute(cmd, timeout, env, step_started, work_dir=work_dir, stop_event=stop_event)
+                local_results.append(res)
+                if not res.ok:
+                    break
+            return local_results
+
+        if preferred_host.lower() == "local":
+            return _run_local_sequence()
+        if stop_event is not None and stop_event.is_set():
+            return [self._aborted_result(started)]
+        if remote_checkout_ignores_dirty_edits(work_dir, subject_sha):
+            if allow_local:
+                return _run_local_sequence()
+            return [ComputeRunResult(
+                ok=False, status="error", host="", failure_domain="dirty_worktree",
+                duration_ms=round((time.monotonic() - started) * 1000),
+                output_tail="dirty worktree was not synced; a remote HEAD checkout would ignore uncommitted edits",
+            )]
+        slug = self._work_slug(work_dir)
+        attempted: list[str] = []
+        last_results: list[ComputeRunResult] = []
+        deadline = started + max(0, timeout)
+        self.list_nodes()
+        while stop_event is None or not stop_event.is_set():
+            with self._slots_cv:
+                lease, contended = self._reserve_locked(preferred_host, required_capabilities, attempted, slug)
+                if lease is None:
+                    remaining_wait = deadline - time.monotonic()
+                    if not contended or remaining_wait <= 0:
+                        break
+                    self._slots_cv.wait(timeout=min(0.05, remaining_wait))
+                    continue
+            node, slot = lease
+            attempted.append(node.host_alias)
+            attempt_results: list[ComputeRunResult] = []
+            effective_slug = slug
+            aborted = False
+            try:
+                sync_started = time.monotonic()
+                sync = self.sync_workspace(
+                    node, work_dir, subject_sha=subject_sha, slot=slot,
+                    clean_untracked=clean_untracked, preserve_build_outputs=preserve_build_outputs,
+                )
+                if not sync["ok"]:
+                    attempt_results.append(self._result(
+                        None, str(sync.get("error") or "workspace sync failed"),
+                        sync_started, node=node, slot=slot,
+                    ))
+                else:
+                    effective_slug = str(sync.get("repo_slug") or slug)
+                    remote_cwd = self._remote_cwd(sync)
+                    for cmd in cmd_list:
+                        step_started = time.monotonic()
+                        if stop_event is not None and stop_event.is_set():
+                            aborted = True
+                            attempt_results.append(self._aborted_result(step_started, node=node, slot=slot))
+                            break
+                        step_res = self._execute(
+                            cmd, timeout, env, step_started,
+                            work_dir=remote_cwd, node=node, slot=slot, stop_event=stop_event,
+                        )
+                        attempt_results.append(step_res)
+                        if not step_res.ok:
+                            break
+            finally:
+                with self._lock:
+                    self._release(node, slot)
+                    if stop_event is not None and stop_event.is_set():
+                        aborted = True
+                        if not attempt_results or attempt_results[-1].failure_domain != "aborted":
+                            attempt_results.append(self._aborted_result(started, node=node, slot=slot))
+                    elif attempt_results:
+                        tail_res = attempt_results[-1]
+                        if tail_res.failure_domain == "remote_env_error":
+                            self._trip_locked(node, tail_res.output_tail, repo_slug=effective_slug, slot=slot)
+                        elif len(attempt_results) == len(cmd_list) and all(item.ok for item in attempt_results):
+                            self._mark_recovered_locked(node, repo_slug=effective_slug, slot=slot)
+                self._drain_sre_events()
+            last_results = attempt_results
+            if aborted:
+                return last_results
+            if attempt_results and attempt_results[-1].failure_domain != "remote_env_error":
+                return attempt_results
+        if stop_event is not None and stop_event.is_set():
+            return [self._aborted_result(started)]
+        if allow_local:
+            return _run_local_sequence()
+        if last_results:
+            return last_results
+        return [ComputeRunResult(
+            ok=False, status="error", host="", failure_domain="remote_env_error",
+            duration_ms=round((time.monotonic() - started) * 1000),
+            output_tail="no eligible remote compute slot",
+        )]
+
     def run_sharded_verification(
         self,
         command: str,
@@ -1848,13 +2005,16 @@ git -C {slot_path} clean -ffdx -e node_modules/ -e .venv/ -e target/ -e .pytest_
         fallback_local: bool | None = None,
         check_id: str = "default",
         stop_event: threading.Event | None = None,
+        clean_untracked: bool = True,
+        preserve_build_outputs: bool = False,
     ) -> ComputeRunResult:
         """Distribute a shardable test suite across multiple healthy remote compute slots."""
         if stop_event is not None and stop_event.is_set():
             return self._aborted_result(time.monotonic())
         options = dict(subject_sha=subject_sha, preferred_host=preferred_host,
                        required_capabilities=required_capabilities, timeout_secs=timeout_secs,
-                       fallback_local=fallback_local, stop_event=stop_event)
+                       fallback_local=fallback_local, stop_event=stop_event,
+                       clean_untracked=clean_untracked, preserve_build_outputs=preserve_build_outputs)
         if max_shards == 1 or (not force_shard and not self.config["shard_verify"]) or preferred_host.lower() == "local":
             return self.run_command(command, work_dir, check_id=check_id, **options)
         if preferred_host.lower() != "local" and remote_checkout_ignores_dirty_edits(work_dir, subject_sha):

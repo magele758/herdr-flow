@@ -297,6 +297,227 @@ ledger.reserve_quota('shared-bucket', worker, max_concurrent=2)
         with self.assertRaises(LedgerError):
             self.ledger.update_attempt("missing", status="done")
 
+    def _force_attempt_fields(self, attempt_id, *, host=None, status=None, updated_at=None, created_at=None):
+        updates = []
+        params = []
+        if host is not None:
+            updates.append("host = ?")
+            params.append(host)
+        if status is not None:
+            updates.append("status = ?")
+            params.append(status)
+        if updated_at is not None:
+            updates.append("updated_at = ?")
+            params.append(updated_at)
+        if created_at is not None:
+            updates.append("created_at = ?")
+            params.append(created_at)
+        params.append(attempt_id)
+        with closing(sqlite3.connect(self.db_path)) as db, db:
+            db.execute(f"UPDATE attempts SET {', '.join(updates)} WHERE attempt_id = ?", params)
+
+    def test_count_running_attempts_by_host_across_active_runs_and_normalization(self):
+        self.assertEqual(self.ledger.count_running_attempts_by_host(), {})
+        now_ts = time.time()
+        fresh_iso = datetime.fromtimestamp(now_ts - 60, tz=timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+        run_active_a = self.ledger.create_run(replace(self.spec, request_id=None, run_id="run-active-a"))["run_id"]
+        self.ledger.update_run_status(run_active_a, "running")
+        run_active_b = self.ledger.create_run(replace(self.spec, request_id=None, run_id="run-active-b"))["run_id"]
+        self.ledger.update_run_status(run_active_b, "paused")
+        run_planned = self.ledger.create_run(replace(self.spec, request_id=None, run_id="run-planned"))["run_id"]
+
+        self.ledger.register_attempt(run_active_a, "t1", "att-local-1", runner="codex", host="local", status="running")
+        self.ledger.register_attempt(run_active_a, "t2", "att-empty", runner="agy", host="", status="running")
+        self.ledger.register_attempt(run_active_a, "t3", "att-ws", runner="agy", host="  ", status="running")
+        self.ledger.register_attempt(run_active_a, "t4", "att-node1-a", runner="codex", host=" node-1 ", status="running")
+        self.ledger.register_attempt(run_active_a, "t5", "att-done", runner="codex", host="node-1", status="completed")
+        self.ledger.register_attempt(run_active_b, "t6", "att-null", runner="codex", host="local", status="running")
+        self.ledger.register_attempt(run_active_b, "t7", "att-node1-b", runner="codex", host="node-1", status="running")
+        self.ledger.register_attempt(run_active_b, "t8", "att-node2", runner="codex", host="node-2", status="running")
+        self.ledger.register_attempt(run_planned, "t9", "att-planned", runner="codex", host="node-3", status="running")
+
+        self._force_attempt_fields("att-local-1", updated_at=fresh_iso)
+        self._force_attempt_fields("att-empty", updated_at=fresh_iso)
+        self._force_attempt_fields("att-ws", updated_at=fresh_iso)
+        self._force_attempt_fields("att-node1-a", updated_at=fresh_iso)
+        self._force_attempt_fields("att-node1-b", updated_at=fresh_iso)
+        self._force_attempt_fields("att-node2", updated_at=fresh_iso)
+        self._force_attempt_fields("att-null", host="", updated_at=fresh_iso)
+
+        # Simulate a legacy database where attempts.host allows SQL NULL.
+        legacy_null_db = self.root / "legacy_null" / "ledger.sqlite3"
+        legacy_null_db.parent.mkdir(parents=True, exist_ok=True)
+        with closing(sqlite3.connect(legacy_null_db)) as db, db:
+            db.execute("CREATE TABLE runs (run_id TEXT PRIMARY KEY, status TEXT NOT NULL)")
+            db.execute(
+                """CREATE TABLE attempts (
+                    attempt_id TEXT PRIMARY KEY, run_id TEXT NOT NULL, host TEXT,
+                    status TEXT NOT NULL, created_at TEXT, updated_at TEXT
+                )"""
+            )
+            db.execute("INSERT INTO runs VALUES ('r-null', 'running')")
+            db.execute(
+                "INSERT INTO attempts VALUES ('a-null', 'r-null', NULL, 'running', ?, ?)",
+                (fresh_iso, fresh_iso),
+            )
+        legacy_null_ledger = Ledger(legacy_null_db, self.runs_root, read_only=True)
+
+        with patch("hflow.ledger.time.time", return_value=now_ts):
+            self.assertEqual(legacy_null_ledger.count_running_attempts_by_host(), {"local": 1})
+            self.assertEqual(
+                self.ledger.count_running_attempts_by_host(),
+                {"local": 4, "node-1": 2, "node-2": 1},
+            )
+            read_only = Ledger(self.db_path, self.runs_root, read_only=True)
+            self.assertEqual(
+                read_only.count_running_attempts_by_host(),
+                {"local": 4, "node-1": 2, "node-2": 1},
+            )
+            self.assertEqual(
+                self.ledger.count_running_attempts_by_host(exclude_run_id=run_active_a),
+                {"local": 1, "node-1": 1, "node-2": 1},
+            )
+            self.assertEqual(
+                self.ledger.count_running_attempts_by_host(exclude_run_id=run_active_b),
+                {"local": 3, "node-1": 1},
+            )
+
+    def test_count_running_attempts_by_host_ignores_terminal_runs(self):
+        now_ts = time.time()
+        fresh_iso = datetime.fromtimestamp(now_ts - 30, tz=timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+        live_run = self.ledger.create_run(replace(self.spec, request_id=None, run_id="run-live"))["run_id"]
+        self.ledger.update_run_status(live_run, "running")
+        self.ledger.register_attempt(live_run, "t-live", "att-live", runner="codex", host="local", status="running")
+        self._force_attempt_fields("att-live", updated_at=fresh_iso)
+
+        for status in ("completed", "failed", "cancelled", "awaiting_closeout"):
+            run_id = self.ledger.create_run(replace(self.spec, request_id=None, run_id=f"run-{status}"))["run_id"]
+            self.ledger.update_run_status(run_id, status)
+            attempt_id = f"att-{status}"
+            self.ledger.register_attempt(run_id, f"t-{status}", attempt_id, runner="codex", host=f"host-{status}", status="running")
+            self._force_attempt_fields(attempt_id, updated_at=fresh_iso)
+
+        with patch("hflow.ledger.time.time", return_value=now_ts):
+            self.assertEqual(self.ledger.count_running_attempts_by_host(), {"local": 1})
+
+    def test_count_running_attempts_by_host_filters_stale_and_parses_timestamps(self):
+        now_ts = 1_800_000_000.0
+        iso = lambda ts: datetime.fromtimestamp(ts, tz=timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+        run_id = self.ledger.create_run(replace(self.spec, request_id=None, run_id="run-ages"))["run_id"]
+        self.ledger.update_run_status(run_id, "running")
+        cases = [
+            ("att-boundary", "local", iso(now_ts - 7200.0), iso(now_ts - 9000.0)),
+            ("att-stale-iso", "local", iso(now_ts - 7201.0), iso(now_ts - 7201.0)),
+            ("att-fresh-epoch-num", "epoch-host", now_ts - 120.5, iso(now_ts - 9000.0)),
+            ("att-fresh-epoch-str", "epoch-host", str(now_ts - 10), iso(now_ts - 9000.0)),
+            ("att-stale-epoch", "epoch-host", now_ts - 8000, iso(now_ts - 10)),
+            ("att-fallback-created", "fallback-host", "", iso(now_ts - 300.0)),
+            ("att-fallback-bogus", "fallback-host", "not-a-date", str(int(now_ts - 45))),
+            ("att-lower-z", "iso-host", datetime.fromtimestamp(now_ts - 60, tz=timezone.utc).strftime("%Y-%m-%dT%H:%M:%Sz"), ""),
+            ("att-offset-iso", "iso-host", datetime.fromtimestamp(now_ts - 60, tz=timezone.utc).isoformat(), ""),
+            ("att-unparseable", "broken-host", "bogus", "also-bogus"),
+            ("att-nonfinite", "broken-host", "nan", "inf"),
+        ]
+        for attempt_id, host, updated_at, created_at in cases:
+            self.ledger.register_attempt(run_id, f"t-{attempt_id}", attempt_id, runner="codex", host=host, status="running")
+            self._force_attempt_fields(attempt_id, updated_at=updated_at, created_at=created_at)
+
+        with patch("hflow.ledger.time.time", return_value=now_ts):
+            self.assertEqual(
+                self.ledger.count_running_attempts_by_host(max_age_secs=7200.0),
+                {"local": 1, "epoch-host": 2, "fallback-host": 2, "iso-host": 2},
+            )
+            self.assertEqual(
+                self.ledger.count_running_attempts_by_host(max_age_secs=100.0),
+                {"epoch-host": 1, "fallback-host": 1, "iso-host": 2},
+            )
+            self.assertEqual(
+                self.ledger.count_running_attempts_by_host(max_age_secs=0),
+                {"local": 2, "epoch-host": 3, "fallback-host": 2, "iso-host": 2, "broken-host": 2},
+            )
+            self.assertEqual(
+                self.ledger.count_running_attempts_by_host(max_age_secs=-10),
+                {"local": 2, "epoch-host": 3, "fallback-host": 2, "iso-host": 2, "broken-host": 2},
+            )
+
+        self.assertIsNone(self.ledger._parse_attempt_timestamp(None))
+        self.assertIsNone(self.ledger._parse_attempt_timestamp(True))
+        self.assertIsNone(self.ledger._parse_attempt_timestamp(float("nan")))
+        self.assertIsNone(self.ledger._parse_attempt_timestamp(float("inf")))
+        self.assertIsNone(self.ledger._parse_attempt_timestamp("   "))
+        self.assertEqual(self.ledger._parse_attempt_timestamp(0), 0.0)
+        self.assertEqual(self.ledger._parse_attempt_timestamp("1700000000.5"), 1700000000.5)
+
+    def test_list_running_attempts_returns_metadata_and_handles_legacy_schema(self):
+        now_ts = 1_800_000_000.0
+        fresh_iso = datetime.fromtimestamp(now_ts - 60, tz=timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+        stale_iso = datetime.fromtimestamp(now_ts - 8000, tz=timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+        run_a = self.ledger.create_run(replace(self.spec, request_id=None, run_id="run-list-a"))["run_id"]
+        self.ledger.update_run_status(run_a, "running")
+        run_b = self.ledger.create_run(replace(self.spec, request_id=None, run_id="run-list-b"))["run_id"]
+        self.ledger.update_run_status(run_b, "paused")
+        run_done = self.ledger.create_run(replace(self.spec, request_id=None, run_id="run-list-done"))["run_id"]
+        self.ledger.update_run_status(run_done, "completed")
+
+        self.ledger.register_attempt(
+            run_a, "t1", "att-a1", runner="codex", host=" node-1 ", terminal_id=" hf-run-attempt-1 ", status="running",
+        )
+        self.ledger.register_attempt(
+            run_a, "t2", "att-a-stale", runner="codex", host="node-1", terminal_id="hf-stale", status="running",
+        )
+        self.ledger.register_attempt(
+            run_b, "t3", "att-b1", runner="claude", host="", terminal_id="hc-term-1", status="running",
+        )
+        self.ledger.register_attempt(
+            run_done, "t4", "att-done", runner="codex", host="node-1", terminal_id="hf-done", status="running",
+        )
+        self._force_attempt_fields("att-a1", updated_at=fresh_iso)
+        self._force_attempt_fields("att-a-stale", updated_at=stale_iso, created_at=stale_iso)
+        self._force_attempt_fields("att-b1", updated_at=fresh_iso)
+        self._force_attempt_fields("att-done", updated_at=fresh_iso)
+
+        with patch("hflow.ledger.time.time", return_value=now_ts):
+            rows = self.ledger.list_running_attempts()
+            self.assertEqual(len(rows), 2)
+            by_id = {row["attempt_id"]: row for row in rows}
+            self.assertEqual(by_id["att-a1"]["run_id"], run_a)
+            self.assertEqual(by_id["att-a1"]["task_id"], "t1")
+            self.assertEqual(by_id["att-a1"]["host"], "node-1")
+            self.assertEqual(by_id["att-a1"]["terminal_id"], "hf-run-attempt-1")
+            self.assertEqual(by_id["att-b1"]["run_id"], run_b)
+            self.assertEqual(by_id["att-b1"]["task_id"], "t3")
+            self.assertEqual(by_id["att-b1"]["host"], "local")
+            self.assertEqual(by_id["att-b1"]["terminal_id"], "hc-term-1")
+
+            excluded = self.ledger.list_running_attempts(exclude_run_id=run_a)
+            self.assertEqual([row["attempt_id"] for row in excluded], ["att-b1"])
+
+        # Legacy table without task_id / terminal_id still works without OperationalError.
+        legacy_db = self.root / "legacy_list" / "ledger.sqlite3"
+        legacy_db.parent.mkdir(parents=True, exist_ok=True)
+        with closing(sqlite3.connect(legacy_db)) as db, db:
+            db.execute("CREATE TABLE runs (run_id TEXT PRIMARY KEY, status TEXT NOT NULL)")
+            db.execute(
+                """CREATE TABLE attempts (
+                    attempt_id TEXT PRIMARY KEY, run_id TEXT NOT NULL, host TEXT,
+                    status TEXT NOT NULL, created_at TEXT, updated_at TEXT
+                )"""
+            )
+            db.execute("INSERT INTO runs VALUES ('r-old', 'running')")
+            db.execute("INSERT INTO attempts VALUES ('a-old', 'r-old', 'node-x', 'running', ?, ?)", (fresh_iso, fresh_iso))
+        legacy_ledger = Ledger(legacy_db, self.runs_root, read_only=True)
+        with patch("hflow.ledger.time.time", return_value=now_ts):
+            legacy_rows = legacy_ledger.list_running_attempts()
+            self.assertEqual(len(legacy_rows), 1)
+            self.assertEqual(legacy_rows[0]["attempt_id"], "a-old")
+            self.assertEqual(legacy_rows[0]["host"], "node-x")
+            self.assertEqual(legacy_rows[0]["task_id"], "")
+            self.assertEqual(legacy_rows[0]["terminal_id"], "")
+
     def test_claim_overlap_release_and_expiry(self):
         now = time.time()
         original = WriteClaim("c1", self.run_id, "task", "attempt", "/workspace", ["./src/hflow/"], now + 60)
@@ -512,6 +733,100 @@ ledger.reserve_quota('shared-bucket', worker, max_concurrent=2)
         reopened = self.reopen()
         self.assertEqual(reopened.list_verify_results(self.run_id), [legacy, current])
         self.assertEqual(reopened.list_verify_results(self.run_id, subject_sha="legacy"), [legacy])
+
+    def test_list_verify_result_records_preserves_metadata_order_and_filter(self):
+        first = VerifyResult(
+            "shard-1",
+            "pytest tests/a.py",
+            "sha-1",
+            "fail",
+            exit_code=1,
+            duration_ms=12,
+            output_tail="boom",
+            log_ref="logs/a.log",
+            env_fingerprint="env-a",
+            started_at="2026-12-28T09:00:00Z",
+            host="local",
+            cached=False,
+            failure_domain="verify_fail",
+            failed_targets=["tests/a.py"],
+            evidence_files=["a.log"],
+            pass_index=1,
+            safety_status="not_run",
+        )
+        second = VerifyResult(
+            "shard-1",
+            "pytest tests/b.py",
+            "sha-1",
+            "pass",
+            exit_code=0,
+            duration_ms=8,
+            output_tail="ok",
+            log_ref="logs/b.log",
+            env_fingerprint="env-b",
+            started_at="2026-12-28T09:00:05Z",
+            host="wsl2",
+            cached=True,
+            failure_domain="",
+            failed_targets=[],
+            evidence_files=["b.log"],
+            pass_index=2,
+            safety_status="pass",
+        )
+        third = VerifyResult(
+            "unit",
+            "pytest",
+            "sha-2",
+            "pass",
+            exit_code=0,
+            duration_ms=15,
+            output_tail="all green",
+            started_at="2026-12-28T09:00:10Z",
+        )
+        self.ledger.save_verify_result(self.run_id, "shard-a", "att-a1", first)
+        self.ledger.save_verify_result(self.run_id, "shard-b", "att-b1", second)
+        self.ledger.save_verify_result(self.run_id, "shard-a", "att-a2", third)
+
+        other_run = self.ledger.create_run(replace(self.spec, request_id=None))["run_id"]
+        other_vr = VerifyResult("unit", "pytest", "sha-1", "pass", exit_code=0)
+        self.ledger.save_verify_result(other_run, "other-task", "other-att", other_vr)
+
+        def expected_record(task_id: str, attempt_id: str, vr: VerifyResult) -> dict:
+            data = vr.to_dict()
+            data.pop("passed", None)
+            data["task_id"] = task_id
+            data["attempt_id"] = attempt_id
+            return data
+
+        reopened = self.reopen()
+        all_records = reopened.list_verify_result_records(self.run_id)
+        self.assertEqual(
+            all_records,
+            [
+                expected_record("shard-a", "att-a1", first),
+                expected_record("shard-b", "att-b1", second),
+                expected_record("shard-a", "att-a2", third),
+            ],
+        )
+        self.assertEqual(
+            reopened.list_verify_result_records(self.run_id, subject_sha="sha-1"),
+            [
+                expected_record("shard-a", "att-a1", first),
+                expected_record("shard-b", "att-b1", second),
+            ],
+        )
+        self.assertEqual(
+            reopened.list_verify_result_records(self.run_id, subject_sha="sha-2"),
+            [expected_record("shard-a", "att-a2", third)],
+        )
+        self.assertEqual(reopened.list_verify_result_records(self.run_id, subject_sha="missing"), [])
+        self.assertEqual(reopened.list_verify_result_records("missing"), [])
+
+        # Existing list_verify_results() contract stays unchanged.
+        self.assertEqual(reopened.list_verify_results(self.run_id), [first, second, third])
+        self.assertEqual(reopened.list_verify_results(self.run_id, subject_sha="sha-1"), [first, second])
+        self.assertEqual(reopened.list_verify_results(self.run_id, subject_sha="sha-2"), [third])
+        self.assertEqual(reopened.list_verify_results(self.run_id, subject_sha="missing"), [])
 
     def test_verify_cache_hit_and_miss_across_all_key_dimensions(self):
         key = {"tree_sha": "tree", "cmd_hash": "command", "env_key": "environment", "cwd_key": "workdir"}

@@ -616,6 +616,58 @@ class WorkspaceTransferTests(OfflinePoolTests):
         self.assertEqual(len(self.uploads), 3)
         self.assertNotIn(f"-{tip_sha} ".encode(), self.uploads[-1].split(b"\n\n", 1)[0])
 
+    def test_same_commit_can_keep_build_outputs_and_new_commit_still_cleans(self):
+        old_sha = self.snapshot("old snapshot")
+        tip_sha = self.snapshot("new snapshot")
+
+        def sync(sha, **options):
+            result = self.pool.sync_workspace(self.host, str(self.work_dir), subject_sha=sha, **options)
+            self.assertTrue(result.get("ok"), result)
+
+        def build():
+            (slot / "dist").mkdir(exist_ok=True)
+            (slot / "dist" / "out.js").write_text("built", encoding="utf-8")
+            (slot / "app.tsbuildinfo").write_text("{}", encoding="utf-8")
+
+        sync(old_sha)
+        slot = self.slot_dir()
+        for options in ({"clean_untracked": False}, {"preserve_build_outputs": True}):
+            with self.subTest(options=options):
+                build()
+                (slot / "app.txt").write_text("modified by a check", encoding="utf-8")
+                sync(old_sha, **options)
+                self.assertTrue((slot / "dist" / "out.js").is_file())
+                self.assertTrue((slot / "app.tsbuildinfo").is_file())
+                self.assertEqual((slot / "app.txt").read_text(encoding="utf-8"), "old snapshot")
+
+        build()
+        sync(old_sha)
+        self.assertFalse((slot / "dist").exists())
+        self.assertFalse((slot / "app.tsbuildinfo").exists())
+
+        for sha in (tip_sha, old_sha):  # forward delta, then rewind
+            with self.subTest(sha=sha):
+                build()
+                sync(sha, clean_untracked=False, preserve_build_outputs=True)
+                self.assertFalse((slot / "dist").exists())
+                self.assertFalse((slot / "app.tsbuildinfo").exists())
+
+    def test_sequential_checks_share_build_outputs_only_when_requested(self):
+        sha = self.snapshot("chained checks")
+        options = {"subject_sha": sha, "fallback_local": False}
+        first = self.pool.run_command("mkdir dist && touch dist/out.js", str(self.work_dir), **options)
+        self.assertTrue(first.ok, first)
+        kept = self.pool.run_command(
+            "test -f dist/out.js", str(self.work_dir), clean_untracked=False, **options,
+        )
+        self.assertTrue(kept.ok, kept)
+        sharded = self.pool.run_sharded_verification(
+            "test -f dist/out.js", str(self.work_dir), preserve_build_outputs=True, **options,
+        )
+        self.assertTrue(sharded.ok, sharded)
+        cleaned = self.pool.run_command("test -f dist/out.js", str(self.work_dir), **options)
+        self.assertEqual(cleaned.status, "fail", cleaned)
+
     def test_warm_slot_affinity_breaks_a_tie_between_idle_hosts(self):
         sha = self.snapshot("workspace affinity")
         other_host = node("larger-cold-fixture", ncpu=16)
@@ -1001,6 +1053,133 @@ class WorkspaceTransferTests(OfflinePoolTests):
             )
         self.assertTrue(res.ok, res)
         self.assertEqual(res.shard_results, [])
+
+    def test_run_command_sequence_holds_one_slot_and_restarts_from_step_one_on_failover(self):
+        sha = self.snapshot("sequence checks")
+        host_a = node("host-a", ncpu=4, load1=0.0)
+        host_b = node("host-b", ncpu=16, load1=0.0)
+
+        def run_per_host(argv, *, timeout=None, input=None, **kwargs):
+            env = {**self.git_env, "TMPDIR": str(self.remote_tmp), **(kwargs.get("env") or {})}
+            if argv[0] == "ssh":
+                remote_host = argv[-2]
+                host_home = self.remote_home / remote_host
+                host_home.mkdir(parents=True, exist_ok=True)
+                env["HOME"] = str(host_home)
+                argv = ["sh", "-c", argv[-1]]
+            return subprocess.run(
+                argv, cwd=kwargs.get("cwd"), env=env, input=input,
+                capture_output=True, timeout=max(timeout or 0, 45),
+            )
+
+        # 1) Single held (node, slot): even when host-a slot 0 is occupied and host-b has more CPUs,
+        # both steps execute in the exact same (host, slot) with a single sync_workspace call.
+        pool = self.make_pool([host_a, host_b], Mock(side_effect=run_per_host), max_slots={"host-a": 2, "host-b": 2})
+        # Occupy slot 0 on host-b so sequence must pick host-a (or host-b slot 1) and keep that slot.
+        pool.list_nodes()
+        with pool._lock:
+            pool._active["host-b"] = {0}
+        sync_calls: list[tuple[str, int, bool]] = []
+        real_sync = pool.sync_workspace
+
+        def spy_sync(n, wd, **kw):
+            sync_calls.append((n.host_alias, kw.get("slot", 0), kw.get("clean_untracked", True)))
+            return real_sync(n, wd, **kw)
+
+        with patch.object(pool, "sync_workspace", side_effect=spy_sync):
+            results = pool.run_command_sequence(
+                [
+                    'mkdir -p dist && pwd > dist/slot.txt && echo built > dist/out.txt',
+                    'test "$(cat dist/out.txt)" = built && test "$(pwd)" = "$(cat dist/slot.txt)"',
+                ],
+                str(self.work_dir),
+                subject_sha=sha,
+                preferred_host="host-a",
+                fallback_local=False,
+                check_ids=["shard-1", "shard-2"],
+            )
+        self.assertEqual(len(results), 2)
+        self.assertTrue(all(r.ok for r in results), results)
+        self.assertEqual(len(sync_calls), 1)
+        self.assertEqual(results[0].host, results[1].host)
+        self.assertEqual(results[0].slot, results[1].slot)
+        self.assertEqual((results[0].host, results[0].slot), (sync_calls[0][0], sync_calls[0][1]))
+        self.assertEqual(pool._active.get(results[0].host, set()), set())
+
+        # 2) On remote_env_error at Step 2 on host-a, trip host-a and restart from Step 1 on host-b!
+        executed: list[tuple[str, int, str]] = []
+        pool_failover = self.make_pool(
+            [host_a, host_b], Mock(side_effect=run_per_host),
+            max_slots={"host-a": 1, "host-b": 1},
+        )
+        real_execute = pool_failover._execute
+
+        def flaky_step2(cmd, timeout, env, started, *, work_dir, node=None, slot=0, **kw):
+            executed.append((node.host_alias if node else "local", slot, cmd))
+            if node is not None and node.host_alias == "host-a" and "step2" in cmd:
+                return pool_failover._result(255, "Connection reset by peer", started, node=node, slot=slot)
+            return real_execute(cmd, timeout, env, started, work_dir=work_dir, node=node, slot=slot, **kw)
+
+        with patch.object(pool_failover, "_execute", side_effect=flaky_step2):
+            failover_results = pool_failover.run_command_sequence(
+                [
+                    'mkdir -p dist && echo from-step1 > dist/built.txt',
+                    'test "$(cat dist/built.txt)" = from-step1 # step2',
+                ],
+                str(self.work_dir),
+                subject_sha=sha,
+                preferred_host="host-a",
+                fallback_local=False,
+            )
+        self.assertEqual(len(failover_results), 2)
+        self.assertTrue(all(r.ok for r in failover_results), failover_results)
+        self.assertEqual([r.host for r in failover_results], ["host-b", "host-b"])
+        self.assertEqual([h for h, _, _ in executed], ["host-a", "host-a", "host-b", "host-b"])
+
+        # 3) When ALL remote hosts hit remote_env_error at Step 2 and fallback_local=True,
+        # restart from Step 1 locally so Step 2 sees the local artifact!
+        local_executed: list[tuple[str, str]] = []
+        pool_local = self.make_pool([host_a], Mock(side_effect=run_per_host), max_slots={"host-a": 1})
+        real_local_exec = pool_local._execute
+
+        def always_break_remote_step2(cmd, timeout, env, started, *, work_dir, node=None, slot=0, **kw):
+            local_executed.append((node.host_alias if node else "local", cmd))
+            if node is not None and "step2" in cmd:
+                return pool_local._result(255, "ssh transport dropped", started, node=node, slot=slot)
+            return real_local_exec(cmd, timeout, env, started, work_dir=work_dir, node=node, slot=slot, **kw)
+
+        with patch.object(pool_local, "_execute", side_effect=always_break_remote_step2):
+            local_results = pool_local.run_command_sequence(
+                [
+                    'mkdir -p dist && echo local-build > dist/local_built.txt',
+                    'test "$(cat dist/local_built.txt)" = local-build # step2',
+                ],
+                str(self.work_dir),
+                subject_sha=sha,
+                preferred_host="host-a",
+                fallback_local=True,
+            )
+        self.assertEqual(len(local_results), 2)
+        self.assertTrue(all(r.ok for r in local_results), local_results)
+        self.assertEqual([r.host for r in local_results], ["local", "local"])
+        self.assertEqual([h for h, _ in local_executed], ["host-a", "host-a", "local", "local"])
+        shutil.rmtree(self.work_dir / "dist", ignore_errors=True)
+
+        # 4) Real verify_fail at Step 2 stops without failover or circuit trip.
+        pool_vfail = self.make_pool([host_a, host_b], Mock(side_effect=run_per_host), max_slots={"host-a": 1, "host-b": 1})
+        vfail_results = pool_vfail.run_command_sequence(
+            ["mkdir -p dist && echo ok > dist/x.txt", "test -f dist/missing.txt"],
+            str(self.work_dir),
+            subject_sha=sha,
+            preferred_host="host-a",
+            fallback_local=True,
+        )
+        self.assertEqual(len(vfail_results), 2)
+        self.assertTrue(vfail_results[0].ok)
+        self.assertEqual(vfail_results[1].status, "fail")
+        self.assertEqual(vfail_results[1].failure_domain, "verify_fail")
+        self.assertEqual(vfail_results[1].host, "host-a")
+        self.assertEqual(pool_vfail.select_node(preferred_host="host-a").host_alias, "host-a")
 
 
 if __name__ == "__main__":

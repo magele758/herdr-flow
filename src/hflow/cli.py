@@ -1754,6 +1754,8 @@ def _overlay_delivery(policy: DeliveryPolicy, **updates: Any) -> DeliveryPolicy:
     for key in policy.explicit_fields():
         if key in raw:
             data[key] = raw[key]
+    if policy.reuse_qa_verdict is not None and "reuse_qa_verdict" not in data:
+        data["reuse_qa_verdict"] = policy.reuse_qa_verdict
     if policy.source_pack and "source_pack" not in data:
         data["source_pack"] = policy.source_pack
     data.update(present)
@@ -2790,6 +2792,55 @@ def _format_dismiss_stale(items: list[dict[str, Any]], *, plan_only: bool) -> st
     return "\n".join([prefix, *_format_delivery_table(items)])
 
 
+def _derive_run_primary_runner(run: dict[str, Any], attempts: list[dict[str, Any]]) -> str:
+    """Derive a best-effort primary author runner from a run's summary and attempt ledger."""
+    readonly_roles = {"auditor", "navigator", "judge"}
+    resolved_mode = str(run.get("resolved_mode") or "").strip().lower()
+    summary = run.get("summary")
+    if resolved_mode == "race" and isinstance(summary, dict):
+        winner = summary.get("winner")
+        w_runner = ""
+        w_att = ""
+        w_task = ""
+        w_branch = ""
+        if isinstance(winner, dict):
+            w_runner = str(winner.get("runner") or "").strip()
+            w_att = str(winner.get("attempt_id") or "").strip()
+            w_task = str(winner.get("task_id") or "").strip()
+            w_branch = str(winner.get("branch") or "").strip()
+        elif isinstance(winner, str) and winner.strip():
+            w_att = winner.strip()
+        if w_att or w_task or w_branch:
+            for attempt in reversed(attempts):
+                role = str(attempt.get("role") or "").strip().lower()
+                if role in readonly_roles:
+                    continue
+                if role == "candidate":
+                    a_id = str(attempt.get("attempt_id") or "").strip()
+                    t_id = str(attempt.get("task_id") or "").strip()
+                    br = str(attempt.get("branch") or "").strip()
+                    matched = (
+                        (w_att and a_id == w_att)
+                        or (w_att and w_branch and br == w_branch)
+                        or (not w_att and w_task and t_id == w_task)
+                        or (not w_att and not w_task and w_branch and br == w_branch)
+                    )
+                    if not matched:
+                        continue
+                runner = str(attempt.get("runner") or "").strip()
+                if runner:
+                    return runner
+        if w_runner:
+            return w_runner
+    for attempt in reversed(attempts):
+        if str(attempt.get("role") or "").strip().lower() in readonly_roles:
+            continue
+        runner = str(attempt.get("runner") or "").strip()
+        if runner:
+            return runner
+    return ""
+
+
 def cmd_deliver(args: argparse.Namespace) -> int:
     emitter = EventEmitter(json_mode=args.json_events, run_id=args.run or "")
     judge_timeout = _validate_judge_timeout(getattr(args, "judge_timeout", None))
@@ -2885,10 +2936,30 @@ def cmd_deliver(args: argparse.Namespace) -> int:
         if cleanup_fn is not None:
             options["cleanup_terminals_fn"] = cleanup_fn
         options["cleanup_ui_fn"] = _run_ui_cleanup(ledger, args.run)
+        subject_sha = str(summary.get("verified_sha") or summary.get("subject_sha") or "")
         options.update(
             ledger=ledger, comms=EventComms(ledger, emitter), run_id=args.run,
-            subject_sha=str(summary.get("verified_sha") or summary.get("subject_sha") or ""),
+            subject_sha=subject_sha,
         )
+        primary_runner = _derive_run_primary_runner(run, attempts)
+        if primary_runner:
+            options["primary_runner"] = primary_runner
+        verify_sha = subject_sha or _git_head(str(work_dir or args.repo or spec.repo_path or "."))
+        if verify_sha:
+            list_verify = getattr(ledger, "list_verify_result_records", None)
+            verify_results = (
+                list_verify(args.run, subject_sha=verify_sha)
+                if callable(list_verify)
+                else ledger.list_verify_results(args.run, subject_sha=verify_sha)
+            )
+            verify_summary = delivery._summarize_ledger_verify_results(
+                verify_results,
+                subject_sha=verify_sha,
+                expected_command=str(getattr(spec, "verify_command", "") or "").strip(),
+                safety_command=str(getattr(getattr(spec, "qa_policy", None), "safety_command", "") or "").strip(),
+            )
+            if verify_summary is not None:
+                options["gates"] = {"verify": verify_summary}
         if resume_arg and not resume_id:
             latest = ledger.latest_delivery_for_run(str(args.run))
             if latest and latest.get("delivery_id"):

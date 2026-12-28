@@ -515,8 +515,21 @@ DYNAMIC_FEATURE_PREAMBLE = (
     "3. 严格遵守任务末尾 [同步与隔离规则]，完成后输出修改清单与自检结果，执行 touch 通知命令并保持会话待命。\n\n"
 )
 
+QA_FIX_PREAMBLE = (
+    "你是外层主控指派的 QA 定点修复 Worker（已设置 HFLOW_WORKER=1），负责快速原地修复本轮 QA 报告的具体缺陷。\n"
+    "请严格遵守：\n"
+    "1. 直接原地读取目标文件并修复报告的缺陷，严禁派生内部多 Agent / subagent 或进行多层调研/编码/自审扇出；严禁调用外部 hflow 控制面命令（spawn/run/race/relay/pair/decompose/audit/retry/fix/merge/close/closeout）；仅当简报要求时，允许使用受控数据面（hflow mention / note / wait --for / artifact / verdict submit / board show / status）。\n"
+    "2. 仅修改修复缺陷所必需的文件（且不超过任务单允许范围），仅运行受影响文件/缺陷的最小定向单测，不要重复运行全仓测试/全量构建/全量评估（外层 QA 会在提交后立即执行完整验证与独立审计）。\n"
+    "3. 严格遵守任务末尾 [同步与隔离规则]，完成后输出修改清单与定向单测结果，执行 touch 通知命令并保持会话待命。\n\n"
+)
+
 NATIVE_MULTI_AGENT_HEADER = "[内部多 Agent 并行协作指令]"
 WORKER_INBOX_SUPPRESSION_HEADER = "[禁止直发 Plannotator Inbox]"
+
+
+def is_qa_fix_role(role: str | None) -> bool:
+    """Return True when ``role`` identifies a targeted QA fixer worker."""
+    return str(role or "").strip().lower() in ("qa_fix", "qa-fix")
 
 
 def build_worker_inbox_suppression_directive(*, runner: str = "", role: str = "worker") -> str:
@@ -583,6 +596,8 @@ def build_native_multi_agent_directive(
     every non-mock task, including simple ones.
     """
     if os.environ.get("HFLOW_INTERNAL_MULTI_AGENT", "").strip().lower() in ("0", "false", "off", "no"):
+        return ""
+    if is_qa_fix_role(role):
         return ""
     cli = _resolve_runner_cli_for_prompt(runner)
     if not cli or cli == "mock":
@@ -2722,21 +2737,30 @@ def launch_hc_worker(
         f"{k}={v}" for k, v in (extra_env or {}).items() if v is not None and k != "HFLOW_WORKER"
     ]
     env_prefix = ["env", "HFLOW_WORKER=1", *extra_env_args, *inherited_proxy_env_args()]
+    task_obj = job_info.get("task")
+    worker_role = str(
+        job_info.get("role")
+        or getattr(task_obj, "role", "")
+        or (extra_env or {}).get("HFLOW_ROLE", "")
+        or "worker"
+    ).strip()
+    qa_fix = is_qa_fix_role(worker_role)
     multi_agent_block = ""
-    if inject_multi_agent and runner != "mock" and NATIVE_MULTI_AGENT_HEADER not in prompt_text:
+    if inject_multi_agent and not qa_fix and runner != "mock" and NATIVE_MULTI_AGENT_HEADER not in prompt_text:
         directive = build_native_multi_agent_directive(
-            runner, isolation=isolation, readonly=False, owned_paths=owned_paths,
+            runner, isolation=isolation, readonly=False, role=worker_role, owned_paths=owned_paths,
             profile=profile,
         )
         if directive:
             multi_agent_block = f"\n\n{directive}"
     inbox_block = ""
     if runner != "mock" and WORKER_INBOX_SUPPRESSION_HEADER not in prompt_text:
-        inbox_directive = build_worker_inbox_suppression_directive(runner=runner, role="worker")
+        inbox_directive = build_worker_inbox_suppression_directive(runner=runner, role=worker_role)
         if inbox_directive:
             inbox_block = f"\n\n{inbox_directive}"
+    preamble = QA_FIX_PREAMBLE if qa_fix else DYNAMIC_FEATURE_PREAMBLE
     combined_prompt = (
-        DYNAMIC_FEATURE_PREAMBLE
+        preamble
         + prompt_text
         + multi_agent_block
         + inbox_block

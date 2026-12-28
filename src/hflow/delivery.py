@@ -22,6 +22,7 @@ from fnmatch import fnmatchcase
 import hashlib
 import inspect
 import json
+import math
 import os
 from pathlib import Path, PurePosixPath
 import re
@@ -30,16 +31,17 @@ import signal
 import subprocess
 import time
 from types import SimpleNamespace
-from typing import Any
+from typing import Any, Sequence
 from urllib.parse import urlsplit
 
-from . import model_stack, qa_closeout, repo_rules, resources
+from . import model_stack, qa_closeout, repo_rules, resources, ui_verify
 from .contracts import (
     DEFAULT_DELIVERY_AUTONOMY,
     DEFAULT_DELIVERY_CI_TIMEOUT_SECS,
     DEFAULT_DELIVERY_JUDGE_SLOT,
     DEFAULT_DELIVERY_JUDGE_TIMEOUT_SECS,
     DEFAULT_DELIVERY_MIN_CONFIDENCE,
+    DEFAULT_DELIVERY_REUSE_QA_VERDICT,
     DEFAULT_DELIVERY_STALE_JUDGING_SECS,
     DELIVERY_AUTONOMY_MODES,
     DELIVERY_DECISIONS,
@@ -58,6 +60,7 @@ from .contracts import (
     EventEmitter,
     ExecutionSpec,
     delivery_config,
+    load_user_config,
     new_id,
     utc_now_iso,
 )
@@ -83,7 +86,37 @@ DEFAULT_ESCALATION_TRIGGERS: tuple[str, ...] = (
 )
 
 _HIGH_TIER_FALLBACK: tuple[str, ...] = ("agy", "cursor-high", "codex", "claude")
-_FAILED_GATE_STATUSES: frozenset[str] = frozenset({"fail", "error", "timeout", "blocked"})
+_FAILED_GATE_STATUSES: frozenset[str] = frozenset({
+    "fail", "failed", "error", "timeout", "blocked", "cancelled", "canceled", "plan_error",
+})
+_FAILED_GATE_STATES: frozenset[str] = frozenset({
+    "blocked", "failed", "fail", "error", "timeout",
+})
+_FAILED_SAFETY_STATUSES: frozenset[str] = frozenset({
+    "fail", "failed", "error", "timeout",
+})
+_NON_PASS_GATE_STATUSES: frozenset[str] = frozenset({
+    "not_run", "pending", "pending_gate", "running", "queued", "in_progress",
+    "skipped", "skip", "skipped_unavailable", "inconclusive", "cancelled", "canceled",
+    "fail", "failed", "error", "timeout", "blocked", "plan_error", "capture_error",
+    "not_ready", "aborted", "unknown",
+})
+_NON_PASS_GATE_STATES: frozenset[str] = frozenset({
+    "not_run", "missing", "stale", "blocked", "inconclusive", "pending", "pending_gate",
+    "queued", "running", "in_progress", "skipped", "skip", "skipped_unavailable",
+    "cancelled", "canceled", "failed", "fail", "error", "timeout", "plan_error",
+    "aborted", "draft", "waived", "unknown",
+})
+_REUSABLE_QA_VERDICT_KINDS: frozenset[str] = frozenset({"qa", "audit", "independent_audit"})
+_UNKNOWN_FAMILIES: frozenset[str] = frozenset({"", "unknown", "any"})
+_NON_HETEROGENEOUS_CHECK_FAMILIES: frozenset[str] = frozenset({"", "unknown", "any", "mock"})
+_KNOWN_MODEL_FAMILIES: frozenset[str] = frozenset(
+    fam.strip().lower() for _, fam in model_stack._FAMILY_PATTERNS if fam
+)
+_NON_AUTHOR_ROLES: frozenset[str] = frozenset({"auditor", "navigator", "judge"})
+_BLOCKING_FINDING_SEVERITIES: frozenset[str] = frozenset({
+    "p0", "p1", "critical", "high", "error", "blocker", "blocking", "fatal", "must_fix", "severe",
+})
 _CI_FAIL_CONCLUSIONS: frozenset[str] = frozenset({
     "FAILURE", "TIMED_OUT", "CANCELLED", "ACTION_REQUIRED", "STARTUP_FAILURE", "ERROR", "STALE",
 })
@@ -263,7 +296,10 @@ def _parse_porcelain_v1(output: str) -> dict[str, str]:
             raw_path = raw_path.split(" -> ", 1)[1].strip()
         if len(raw_path) >= 2 and raw_path[0] == '"' and raw_path[-1] == '"':
             raw_path = raw_path[1:-1]
-        norm = raw_path.replace("\\", "/").lstrip("./")
+        norm = raw_path.replace("\\", "/")
+        while norm.startswith("./"):
+            norm = norm[2:]
+        norm = norm.lstrip("/")
         if not norm or norm == ".hflow" or norm.startswith(".hflow/"):
             continue
         dirty[norm] = xy
@@ -343,8 +379,10 @@ def _scan_forbidden(
 
 def _safety_failed(gate_entry: Any) -> bool:
     if isinstance(gate_entry, dict):
-        return str(gate_entry.get("safety_status") or "").strip().lower() == "fail"
-    return str(getattr(gate_entry, "safety_status", "") or "").strip().lower() == "fail"
+        raw = gate_entry.get("safety_status")
+    else:
+        raw = getattr(gate_entry, "safety_status", None)
+    return str(raw or "").strip().lower() in _FAILED_SAFETY_STATUSES
 
 
 def hard_gate_blockers(gates: dict[str, Any] | None) -> list[str]:
@@ -375,12 +413,22 @@ def _gate_failed(gate_entry: Any) -> bool:
                 return False
         else:
             passed = getattr(gate_entry, "passed", None)
+            ok = getattr(gate_entry, "ok", None)
             blocked = getattr(gate_entry, "blocked", None)
             status = str(getattr(gate_entry, "status", "") or "").strip().lower()
-            return (passed is False) or (blocked is True) or (status in _FAILED_GATE_STATUSES)
+            state = str(getattr(gate_entry, "state", "") or "").strip().lower()
+            return (
+                (passed is False)
+                or (ok is False)
+                or (blocked is True)
+                or (status in _FAILED_GATE_STATUSES)
+                or (state in _FAILED_GATE_STATES)
+            )
     if not isinstance(gate_entry, dict):
         return False
     if gate_entry.get("passed") is False:
+        return True
+    if gate_entry.get("ok") is False:
         return True
     if gate_entry.get("blocked") is True:
         return True
@@ -388,9 +436,316 @@ def _gate_failed(gate_entry: Any) -> bool:
     if status in _FAILED_GATE_STATUSES:
         return True
     state = str(gate_entry.get("state") or "").strip().lower()
-    if state == "blocked":
+    if state in _FAILED_GATE_STATES:
         return True
     return False
+
+
+def _normalize_gate_dict(gate_entry: Any) -> dict[str, Any] | None:
+    if isinstance(gate_entry, dict):
+        return dict(gate_entry)
+    to_dict = getattr(gate_entry, "to_dict", None)
+    if callable(to_dict):
+        try:
+            data = to_dict()
+            return dict(data) if isinstance(data, dict) else None
+        except Exception:
+            return None
+    return None
+
+
+def _verify_entry_is_standin_excluded(data: dict[str, Any]) -> bool:
+    cid = str(data.get("check_id") or "").strip().lower()
+    return cid == "ui_verify" or cid.endswith("-fail-first")
+
+
+def _gate_strictly_passed(
+    gate_name: str,
+    gate_entry: Any,
+    *,
+    subject_sha: str = "",
+    require_safety_pass: bool = False,
+    expected_command: str = "",
+) -> bool:
+    """Strict positive whitelist gate check used exclusively by the QA-verdict reuse fast-path."""
+    if gate_entry is None:
+        return False
+    if isinstance(gate_entry, bool):
+        if gate_entry is not True:
+            return False
+        if require_safety_pass:
+            return False
+        return True
+    data = _normalize_gate_dict(gate_entry)
+    if not data:
+        return False
+
+    if _gate_failed(data) or _safety_failed(data):
+        return False
+
+    # Reject any contradictory or non-boolean truthiness on explicit boolean flags.
+    for pos_key in ("passed", "ok", "verify_passed"):
+        if pos_key in data and data[pos_key] is not None and data[pos_key] is not True:
+            return False
+    for neg_key in ("blocked", "skipped", "skipped_audit"):
+        if neg_key in data and data[neg_key] is not None and data[neg_key] is not False:
+            return False
+
+    # Reject non-string values on status/state/decision/result fields.
+    for str_key in ("status", "state", "decision", "result"):
+        if str_key in data and data[str_key] is not None and not isinstance(data[str_key], str):
+            return False
+
+    status = str(data.get("status") or "").strip().lower()
+    state = str(data.get("state") or "").strip().lower()
+    decision = str(data.get("decision") or "").strip().lower()
+    result_val = str(data.get("result") or "").strip().lower()
+
+    if status in _NON_PASS_GATE_STATUSES:
+        return False
+    if state in _NON_PASS_GATE_STATES:
+        return False
+    if decision and decision != "pass":
+        return False
+    if result_val and result_val not in ("pass", "passed"):
+        return False
+
+    if "verdict" in data and data["verdict"] is not None:
+        raw_verdict = data["verdict"]
+        if isinstance(raw_verdict, str):
+            v_str = raw_verdict.strip().lower()
+            if v_str and v_str not in ("pass", "passed"):
+                return False
+        elif isinstance(raw_verdict, dict) or hasattr(raw_verdict, "to_dict"):
+            if not _gate_strictly_passed("qa", raw_verdict, subject_sha=subject_sha):
+                return False
+        else:
+            return False
+
+    if data.get("circuit_breaker"):
+        return False
+    if "last_verdict" in data and data["last_verdict"] is not None:
+        if not _gate_strictly_passed("qa", data["last_verdict"], subject_sha=subject_sha):
+            return False
+
+    if "failure_domain" in data and data["failure_domain"] is not None:
+        if not isinstance(data["failure_domain"], str) or data["failure_domain"].strip() != "":
+            return False
+
+    if "exit_code" in data and data["exit_code"] is not None:
+        exit_code = data["exit_code"]
+        if isinstance(exit_code, bool) or exit_code != 0:
+            return False
+
+    raw_safety = data.get("safety_status")
+    if raw_safety is not None and not isinstance(raw_safety, str):
+        return False
+    safety = str(raw_safety or "").strip().lower()
+    if raw_safety is not None and safety != "":
+        if safety not in ("pass", "not_run"):
+            return False
+    if require_safety_pass and safety != "pass":
+        return False
+
+    name = str(gate_name or "").strip().lower()
+    sha_norm = str(subject_sha or "").strip()
+    if sha_norm and not (name == "ui_verify" and state == "off"):
+        entry_subject_sha = str(data.get("subject_sha") or "").strip()
+        entry_head_sha = str(data.get("head_sha") or "").strip()
+        if entry_subject_sha and entry_subject_sha != sha_norm:
+            return False
+        if entry_head_sha and entry_head_sha != sha_norm:
+            return False
+
+    if name == "verify":
+        if status and status not in ("pass", "passed"):
+            return False
+        if state and state not in ("pass", "passed"):
+            return False
+        exp_cmd = str(expected_command or "").strip()
+        if exp_cmd:
+            if _verify_entry_is_standin_excluded(data):
+                return False
+            has_cmd_meta = ("command" in data) or bool(str(data.get("check_id") or "").strip())
+            if has_cmd_meta:
+                entry_cmd = str(data.get("command") or "").strip()
+                if not entry_cmd or entry_cmd != exp_cmd:
+                    return False
+        return (
+            status in ("pass", "passed")
+            or state in ("pass", "passed")
+            or data.get("passed") is True
+            or data.get("ok") is True
+        )
+
+    if name in ("closeout", "release", "rules"):
+        if state and state not in ("pass", "passed"):
+            return False
+        rule_ok = (
+            data.get("passed") is True
+            and data.get("blocked") is not True
+            and status in ("", "pass", "passed", "no_rules", "warn")
+        )
+        closeout_ok = (
+            data.get("ok") is True
+            and status in ("plan_ready", "committed", "merged", "pr_open", "cleaned", "pass", "passed")
+        )
+        return rule_ok or closeout_ok
+
+    if name == "ui_verify":
+        if data.get("blocked") is True:
+            return False
+        if state == "off":
+            return status in ("", "off", "pass", "passed")
+        if state == "pass":
+            return status in ("", "pass", "passed")
+        if not state:
+            if status and status not in ("pass", "passed"):
+                return False
+            return data.get("passed") is True
+        return False
+
+    if status and status not in ("pass", "passed"):
+        return False
+    if state and state not in ("pass", "passed"):
+        return False
+    return (
+        data.get("passed") is True
+        or data.get("ok") is True
+        or status in ("pass", "passed")
+        or state in ("pass", "passed")
+        or decision == "pass"
+        or result_val in ("pass", "passed")
+    )
+
+
+def _summarize_ledger_verify_results(
+    results: Sequence[Any],
+    *,
+    subject_sha: str = "",
+    expected_command: str = "",
+    safety_command: str = "",
+) -> dict[str, Any] | None:
+    """Summarize ledger VerifyResult records for `subject_sha` (keyed by task_id+check_id+command, fail-closed)."""
+    if not results:
+        return None
+    sha_norm = str(subject_sha or "").strip()
+    latest_by_check: dict[tuple[str, str, str], dict[str, Any]] = {}
+    ordered_keys: list[tuple[str, str, str]] = []
+    for item in results:
+        data = _normalize_gate_dict(item)
+        if not data:
+            continue
+        item_sha = str(data.get("subject_sha") or "").strip()
+        if sha_norm and item_sha != sha_norm:
+            continue
+        task_key = str(data.get("task_id") or "").strip()
+        cid_key = str(data.get("check_id") or "").strip() or "__default__"
+        cmd_key = str(data.get("command") or "").strip()
+        check_key = (task_key, cid_key, cmd_key)
+        if check_key in latest_by_check:
+            ordered_keys.remove(check_key)
+        ordered_keys.append(check_key)
+        latest_by_check[check_key] = data
+
+    if not ordered_keys:
+        return None
+
+    latest_items = [latest_by_check[k] for k in ordered_keys]
+    safety_cmd = str(safety_command or "").strip()
+    any_safety_fail = any(_safety_failed(entry) for entry in latest_items)
+    any_safety_pass = any(
+        str(entry.get("safety_status") or "").strip().lower() == "pass"
+        or (
+            bool(safety_cmd)
+            and not _verify_entry_is_standin_excluded(entry)
+            and str(entry.get("command") or "").strip() == safety_cmd
+            and _gate_strictly_passed("verify", entry, subject_sha=sha_norm, require_safety_pass=False)
+        )
+        for entry in latest_items
+    )
+
+    # Any failing/non-passing latest check on subject_sha fails closed before command selection.
+    for entry in reversed(latest_items):
+        if not _gate_strictly_passed("verify", entry, subject_sha=sha_norm, require_safety_pass=False):
+            out = dict(entry)
+            if any_safety_fail:
+                out["safety_status"] = "fail"
+            return out
+
+    exp_cmd = str(expected_command or "").strip()
+    chosen: dict[str, Any] | None = None
+    for entry in reversed(latest_items):
+        if _verify_entry_is_standin_excluded(entry):
+            continue
+        if exp_cmd and str(entry.get("command") or "").strip() != exp_cmd:
+            continue
+        chosen = entry
+        break
+
+    if chosen is None:
+        return None
+
+    out = dict(chosen)
+    if any_safety_fail:
+        out["safety_status"] = "fail"
+    elif any_safety_pass:
+        out["safety_status"] = "pass"
+    return out
+
+
+def _normalize_known_family(value: str) -> str:
+    low = str(value or "").strip().lower()
+    if low in _NON_HETEROGENEOUS_CHECK_FAMILIES:
+        return ""
+    if low in _KNOWN_MODEL_FAMILIES:
+        return low
+    detected = str(model_stack.detect_model_family(low) or "").strip().lower()
+    if detected not in _NON_HETEROGENEOUS_CHECK_FAMILIES and detected in _KNOWN_MODEL_FAMILIES:
+        return detected
+    return ""
+
+
+def _resolve_known_family(
+    runner: str,
+    *,
+    stored_family: str = "",
+    config: dict[str, Any] | None = None,
+    ledger: Any = None,
+) -> str:
+    """Resolve a concrete known model family, returning '' on any missing/unknown/mock/unrecognized value."""
+    raw_stored = str(stored_family or "").strip()
+    if raw_stored:
+        low = raw_stored.lower()
+        if low in _NON_HETEROGENEOUS_CHECK_FAMILIES:
+            return ""
+        return _normalize_known_family(low)
+
+    runner_norm = str(runner or "").strip()
+    if not runner_norm:
+        return ""
+
+    effective_cfg = config if isinstance(config, dict) else load_user_config()
+    try:
+        resolved_fam = str(
+            qa_closeout._resolved_model_family(runner_norm, config=effective_cfg, ledger=ledger) or ""
+        ).strip().lower()
+    except Exception:
+        resolved_fam = ""
+    if resolved_fam in ("unknown", "any"):
+        return ""
+    if resolved_fam:
+        return _normalize_known_family(resolved_fam)
+
+    try:
+        fallback_fam = str(
+            qa_closeout.runner_family(runner_norm, config=effective_cfg, ledger=ledger) or ""
+        ).strip().lower()
+    except Exception:
+        return ""
+    if fallback_fam in _NON_HETEROGENEOUS_CHECK_FAMILIES:
+        return ""
+    return _normalize_known_family(fallback_fam)
 
 
 def _sanitize_choice_label(label: str) -> str:
@@ -1198,7 +1553,7 @@ def _collect_diff_context(
     """Collect `(diff_stat, bounded_diff_excerpt, full_diff_text, dirty_files)` read-only."""
     status_proc = _call_run_cmd(
         run_cmd,
-        ["git", "status", "--porcelain=v1"],
+        ["git", "status", "--porcelain=v1", "--untracked-files=all", "--ignore-submodules=none"],
         cwd=work_dir,
         timeout=15,
     )
@@ -1689,6 +2044,63 @@ def send_plannotator_inbox_card(
 # ---------------------------------------------------------------------------
 
 
+def _extract_reuse_qa_verdict(raw: Any) -> bool | None:
+    if isinstance(raw, dict):
+        for key in ("reuse_qa_verdict", "reuseQaVerdict"):
+            if key in raw and raw[key] is not None:
+                val = raw[key]
+                return val if isinstance(val, bool) else None
+        return None
+    val = getattr(raw, "reuse_qa_verdict", None)
+    return val if isinstance(val, bool) else None
+
+
+def _resolve_reuse_qa_verdict(
+    spec_policy: Any,
+    pack_delivery: dict[str, Any],
+    config: dict[str, Any] | None,
+) -> bool:
+    val = bool(delivery_config(config).get("reuse_qa_verdict", DEFAULT_DELIVERY_REUSE_QA_VERDICT))
+    pack_val = _extract_reuse_qa_verdict(pack_delivery)
+    if pack_val is not None:
+        val = pack_val
+    spec_val = _extract_reuse_qa_verdict(spec_policy)
+    if spec_val is not None:
+        val = spec_val
+    return val
+
+
+def _verdict_field(verdict: Any, key: str, default: Any = None) -> Any:
+    if isinstance(verdict, dict):
+        return verdict.get(key, default)
+    return getattr(verdict, key, default)
+
+
+def _has_blocking_defects_or_findings(verdict: Any) -> bool:
+    defects = _verdict_field(verdict, "defects", None)
+    if isinstance(defects, (list, tuple)):
+        for defect in defects:
+            if isinstance(defect, str) and defect.strip():
+                return True
+            if isinstance(defect, dict) and defect:
+                return True
+    elif isinstance(defects, str) and defects.strip():
+        return True
+
+    findings = _verdict_field(verdict, "findings", None)
+    if isinstance(findings, (list, tuple)):
+        for item in findings:
+            if isinstance(item, str) and item.strip():
+                return True
+            if isinstance(item, dict):
+                if item.get("blocking") is True:
+                    return True
+                sev = str(item.get("severity") or item.get("level") or "").strip().lower()
+                if sev in _BLOCKING_FINDING_SEVERITIES:
+                    return True
+    return False
+
+
 def _merge_delivery_policies(
     spec_policy: DeliveryPolicy,
     pack_id: str,
@@ -1697,7 +2109,10 @@ def _merge_delivery_policies(
 ) -> dict[str, Any]:
     """Resolve delivery fields in precedence order: spec, rule pack, machine defaults."""
     if not pack_delivery:
-        return spec_policy.resolve(config)
+        resolved = spec_policy.resolve(config)
+        if not isinstance(resolved.get("reuse_qa_verdict"), bool):
+            resolved["reuse_qa_verdict"] = _resolve_reuse_qa_verdict(spec_policy, {}, config)
+        return resolved
 
     base_dict = {**pack_delivery, "source_pack": pack_id}
     merged = DeliveryPolicy.from_dict(base_dict)
@@ -1711,6 +2126,8 @@ def _merge_delivery_policies(
         }
     if spec_policy.judge_timeout_secs is not None:
         explicit.add("judge_timeout_secs")
+    if spec_policy.reuse_qa_verdict is not None:
+        explicit.add("reuse_qa_verdict")
     explicit.discard("source_pack")
 
     for name in explicit:
@@ -1719,6 +2136,8 @@ def _merge_delivery_policies(
             continue
         if name == "target" and val not in DELIVERY_TARGETS:
             continue
+        if name == "reuse_qa_verdict" and not isinstance(val, bool):
+            continue
         if name in ("forbid_patterns", "human_escalation_triggers"):
             combined = _dedupe_strs([*getattr(merged, name), *val])
             setattr(merged, name, combined)
@@ -1726,7 +2145,10 @@ def _merge_delivery_policies(
             setattr(merged, name, val)
 
     merged.source_pack = pack_id
-    return merged.resolve(config)
+    resolved = merged.resolve(config)
+    if not isinstance(resolved.get("reuse_qa_verdict"), bool):
+        resolved["reuse_qa_verdict"] = _resolve_reuse_qa_verdict(spec_policy, pack_delivery, config)
+    return resolved
 
 
 class DeliveryEngine:
@@ -1757,6 +2179,136 @@ class DeliveryEngine:
     def _git_stdout(self, cwd: str, *args: str) -> str:
         proc = self._cmd(["git", *args], cwd=cwd, timeout=15)
         return proc.stdout.strip() if proc.returncode == 0 else ""
+
+    def _strict_git(self, cwd: str, *args: str, timeout: int | float = 20) -> tuple[bool, str]:
+        try:
+            proc = self._cmd(["git", *args], cwd=cwd, timeout=timeout)
+        except Exception:
+            return False, ""
+        if getattr(proc, "returncode", 1) != 0:
+            return False, ""
+        return True, str(getattr(proc, "stdout", "") or "")
+
+    def _ledger_verify_results(self, run_id: str, subject_sha: str) -> tuple[bool, list[Any]]:
+        list_verify = getattr(self.ledger, "list_verify_result_records", None)
+        if not callable(list_verify):
+            list_verify = getattr(self.ledger, "list_verify_results", None)
+        if not callable(list_verify):
+            return True, []
+        try:
+            try:
+                raw_results = list_verify(run_id, subject_sha=subject_sha)
+            except TypeError:
+                raw_results = list_verify(run_id)
+        except Exception:
+            return False, []
+        if not isinstance(raw_results, (list, tuple)):
+            return False, []
+        sha_norm = str(subject_sha or "").strip()
+        filtered: list[Any] = []
+        for item in raw_results:
+            item_sha = str(_verdict_field(item, "subject_sha", "") or "").strip()
+            if not sha_norm or item_sha == sha_norm:
+                filtered.append(item)
+        return True, filtered
+
+    def _resolve_author_evidence(
+        self,
+        *,
+        run_id: str,
+        run_row: dict[str, Any],
+        primary_runner: str,
+    ) -> tuple[set[str], set[str], bool]:
+        """Derive concrete known author model families & runners (fail-closed)."""
+        attempts: list[dict[str, Any]] = []
+        list_attempts = getattr(self.ledger, "list_attempts", None)
+        if callable(list_attempts):
+            try:
+                raw_attempts = list_attempts(run_id)
+            except Exception:
+                return set(), set(), False
+            if not isinstance(raw_attempts, (list, tuple)):
+                return set(), set(), False
+            attempts = [a for a in raw_attempts if isinstance(a, dict)]
+
+        author_attempts = [
+            a for a in attempts
+            if str(a.get("role") or "").strip().lower() not in _NON_AUTHOR_ROLES
+        ]
+
+        resolved_mode = str(run_row.get("resolved_mode") or "").strip().lower()
+        if not resolved_mode:
+            raw_spec = run_row.get("spec")
+            if isinstance(raw_spec, dict):
+                resolved_mode = str(raw_spec.get("formation") or "").strip().lower()
+
+        if resolved_mode == "race":
+            summary = run_row.get("summary")
+            winner = summary.get("winner") if isinstance(summary, dict) else None
+            winner_attempt_id = ""
+            winner_task_id = ""
+            winner_branch = ""
+            if isinstance(winner, dict):
+                winner_attempt_id = str(winner.get("attempt_id") or "").strip()
+                winner_task_id = str(winner.get("task_id") or "").strip()
+                winner_branch = str(winner.get("branch") or "").strip()
+            elif isinstance(winner, str) and winner.strip():
+                winner_attempt_id = winner.strip()
+            if winner_attempt_id or winner_task_id or winner_branch:
+                scoped: list[dict[str, Any]] = []
+                matched_winner_candidate = False
+                for attempt in author_attempts:
+                    role = str(attempt.get("role") or "").strip().lower()
+                    if role != "candidate":
+                        scoped.append(attempt)
+                        continue
+                    a_id = str(attempt.get("attempt_id") or "").strip()
+                    t_id = str(attempt.get("task_id") or "").strip()
+                    br = str(attempt.get("branch") or "").strip()
+                    matched = (
+                        (winner_attempt_id and a_id == winner_attempt_id)
+                        or (winner_attempt_id and winner_branch and br == winner_branch)
+                        or (not winner_attempt_id and winner_task_id and t_id == winner_task_id)
+                        or (not winner_attempt_id and not winner_task_id and winner_branch and br == winner_branch)
+                    )
+                    if matched:
+                        scoped.append(attempt)
+                        matched_winner_candidate = True
+                if matched_winner_candidate:
+                    author_attempts = scoped
+
+        author_families: set[str] = set()
+        author_runners: set[str] = set()
+        for attempt in author_attempts:
+            a_runner = str(attempt.get("runner") or "").strip()
+            a_stored_fam = str(attempt.get("model_family") or "").strip()
+            fam = _resolve_known_family(
+                a_runner,
+                stored_family=a_stored_fam,
+                config=self.config,
+                ledger=self.ledger,
+            )
+            if not fam:
+                return set(), set(), False
+            author_families.add(fam)
+            if a_runner:
+                author_runners.add(a_runner.lower())
+
+        primary_norm = str(primary_runner or "").strip()
+        if primary_norm:
+            primary_fam = _resolve_known_family(
+                primary_norm,
+                config=self.config,
+                ledger=self.ledger,
+            )
+            if not primary_fam:
+                return set(), set(), False
+            author_families.add(primary_fam)
+            author_runners.add(primary_norm.lower())
+
+        if not author_families:
+            return set(), set(), False
+        return author_families, author_runners, True
 
     def _persist(self, result: DeliveryResult) -> None:
         result.updated_at = utc_now_iso()
@@ -1854,7 +2406,11 @@ class DeliveryEngine:
         selective: bool = False,
     ) -> tuple[bool, str]:
         """Commit dirty files (excluding `.hflow/`) on the current work branch without merging."""
-        status_proc = self._cmd(["git", "status", "--porcelain=v1"], cwd=work, timeout=15)
+        status_proc = self._cmd(
+            ["git", "status", "--porcelain=v1", "--untracked-files=all", "--ignore-submodules=none"],
+            cwd=work,
+            timeout=15,
+        )
         if status_proc.returncode != 0:
             return False, (status_proc.stderr or status_proc.stdout or "git status failed").strip()
         dirty = _parse_porcelain_v1(status_proc.stdout)
@@ -2137,6 +2693,364 @@ class DeliveryEngine:
         result.step_logs.append({"step": "rollback", "ts": utc_now_iso(), **detail})
         return f"rollback rc={proc.returncode}"
 
+    def _try_reuse_qa_verdict(
+        self,
+        *,
+        spec: ExecutionSpec,
+        policy: dict[str, Any],
+        result: DeliveryResult,
+        work: str,
+        effective_target_branch: str,
+        base_sha: str,
+        merged_gates: dict[str, Any],
+        primary_runner: str = "",
+    ) -> tuple[DeliveryVerdict | None, str]:
+        """Fail-closed fast-path reusing a verified heterogeneous QA verdict on an unchanged tree."""
+        # 1. Autonomy must be 'judge' (never bypass 'strict') and reuse strictly enabled.
+        autonomy = str(policy.get("autonomy") or "").strip().lower()
+        if autonomy != "judge" or policy.get("reuse_qa_verdict", True) is not True:
+            return None, ""
+
+        # 2. Never bypass dual-judge requirement on high/critical risk tiers.
+        risk_tier = str(getattr(spec, "risk_tier", "medium") or "medium").strip().lower()
+        qa_risk_tier = str(
+            getattr(getattr(spec, "qa_policy", None), "risk_tier", "") or ""
+        ).strip().lower()
+        if bool(policy.get("dual_for_high_risk", True)) and (
+            risk_tier in ("high", "critical") or qa_risk_tier in ("high", "critical")
+        ):
+            return None, ""
+
+        # Need ledger, run_id, subject_sha, target branch name, and resolved target branch base_sha.
+        run_id = str(result.run_id or "").strip()
+        subject_sha = str(result.subject_sha or "").strip()
+        target_base_sha = str(base_sha or "").strip()
+        target_ref_name = str(effective_target_branch or "").strip().removeprefix("refs/heads/")
+        target_repo = str(result.repo_path or "").strip() or work
+        if (
+            self.ledger is None
+            or not run_id
+            or not subject_sha
+            or not target_base_sha
+            or not target_ref_name
+        ):
+            return None, ""
+        target_ref_spec = f"refs/heads/{target_ref_name}^{{commit}}"
+
+        # 3. Working tree must be completely clean (untracked + submodule reporting forced)
+        #    and HEAD must strictly match subject_sha.
+        ok_status, status_out = self._strict_git(
+            work,
+            "status",
+            "--porcelain=v1",
+            "--untracked-files=all",
+            "--ignore-submodules=none",
+            timeout=15,
+        )
+        if not ok_status:
+            return None, ""
+        dirty_files = _parse_porcelain_v1(status_out)
+        if dirty_files:
+            return None, ""
+        ok_head, head_out = self._strict_git(work, "rev-parse", "--verify", "HEAD", timeout=15)
+        work_head = head_out.strip()
+        if not ok_head or not work_head or work_head != subject_sha:
+            return None, ""
+
+        # 4. Target branch must NOT have drifted since the run's recorded base_sha
+        #    (live ref check in target_repo closes any window from earlier rule evaluation),
+        #    and run_base_sha must resolve as a valid commit in `work`.
+        get_run = getattr(self.ledger, "get_run", None)
+        if not callable(get_run):
+            return None, ""
+        try:
+            run_row = get_run(run_id)
+        except Exception:
+            return None, ""
+        if not isinstance(run_row, dict):
+            return None, ""
+        raw_run_base_sha = run_row.get("base_sha")
+        if not isinstance(raw_run_base_sha, str):
+            return None, ""
+        run_base_sha = raw_run_base_sha.strip()
+        if not run_base_sha or run_base_sha != target_base_sha:
+            return None, ""
+
+        ok_target_tip, target_tip_out = self._strict_git(
+            target_repo, "rev-parse", "--verify", target_ref_spec, timeout=15,
+        )
+        if not ok_target_tip or target_tip_out.strip() != run_base_sha:
+            return None, ""
+
+        ok_base, base_out = self._strict_git(work, "rev-parse", "--verify", f"{run_base_sha}^{{commit}}", timeout=15)
+        if not ok_base or base_out.strip() != run_base_sha:
+            return None, ""
+
+        ok_names, names_out = self._strict_git(
+            work, "diff", "--name-only", f"{run_base_sha}...{subject_sha}", timeout=20,
+        )
+        if not ok_names:
+            return None, ""
+        changed_paths = [line.strip() for line in names_out.splitlines() if line.strip()]
+
+        # 5. Strictly validate all present gates AND all required gates (whitelist semantics).
+        if not isinstance(merged_gates, dict):
+            return None, ""
+        expected_verify_cmd = str(getattr(spec, "verify_command", "") or "").strip()
+        safety_verify_cmd = str(
+            getattr(getattr(spec, "qa_policy", None), "safety_command", "") or ""
+        ).strip()
+        require_safety_pass = bool(safety_verify_cmd)
+        effective_gates: dict[str, Any] = dict(merged_gates)
+        for gate_name, gate_val in merged_gates.items():
+            g_norm = str(gate_name or "").strip().lower()
+            if not _gate_strictly_passed(
+                g_norm,
+                gate_val,
+                subject_sha=subject_sha,
+                require_safety_pass=(require_safety_pass if g_norm == "verify" else False),
+                expected_command=(expected_verify_cmd if g_norm == "verify" else ""),
+            ):
+                return None, ""
+
+        required_gates = _dedupe_strs([
+            "closeout",
+            *(str(g).strip().lower() for g in (policy.get("required_gates") or []) if str(g).strip()),
+        ])
+        if expected_verify_cmd and "verify" not in required_gates:
+            required_gates.append("verify")
+
+        ok_lv, ledger_verify_items = self._ledger_verify_results(run_id, subject_sha)
+        if not ok_lv:
+            return None, ""
+        ledger_verify_summary = (
+            _summarize_ledger_verify_results(
+                ledger_verify_items,
+                subject_sha=subject_sha,
+                expected_command=expected_verify_cmd,
+                safety_command=safety_verify_cmd,
+            )
+            if ledger_verify_items
+            else None
+        )
+        ledger_verify_any = (
+            _summarize_ledger_verify_results(
+                ledger_verify_items,
+                subject_sha=subject_sha,
+                expected_command="",
+                safety_command=safety_verify_cmd,
+            )
+            if ledger_verify_items
+            else None
+        )
+
+        # Any un-superseded failed verify row in the ledger for subject_sha always blocks reuse.
+        if ledger_verify_any is not None and not _gate_strictly_passed(
+            "verify", ledger_verify_any, subject_sha=subject_sha, require_safety_pass=False,
+        ):
+            return None, ""
+
+        for req_gate in required_gates:
+            if req_gate == "verify":
+                if "verify" in merged_gates:
+                    v_norm = _normalize_gate_dict(merged_gates["verify"]) or {}
+                    has_explicit_cmd = bool(str(v_norm.get("command") or "").strip())
+                    if (
+                        expected_verify_cmd
+                        and ledger_verify_items
+                        and not has_explicit_cmd
+                        and ledger_verify_summary is None
+                    ):
+                        return None, ""
+                else:
+                    if ledger_verify_summary is None or not _gate_strictly_passed(
+                        "verify",
+                        ledger_verify_summary,
+                        subject_sha=subject_sha,
+                        require_safety_pass=require_safety_pass,
+                        expected_command=expected_verify_cmd,
+                    ):
+                        return None, ""
+                    effective_gates["verify"] = ledger_verify_summary
+            elif req_gate == "qa":
+                # Present 'qa' gate was already strictly checked above; ledger QA verdict is checked in Step 6.
+                continue
+            elif req_gate == "ui_verify":
+                if "ui_verify" not in merged_gates:
+                    try:
+                        evaluated_ui = ui_verify.closeout_gate(
+                            self.ledger,
+                            run_id,
+                            head_sha=subject_sha,
+                            cfg=self.config,
+                            changed_paths=changed_paths,
+                            policy=spec.ui_verify,
+                            spec_criteria=spec.criteria,
+                        )
+                        ui_dict = evaluated_ui.to_dict() if hasattr(evaluated_ui, "to_dict") else evaluated_ui
+                    except Exception:
+                        return None, ""
+                    if not _gate_strictly_passed("ui_verify", ui_dict, subject_sha=subject_sha):
+                        return None, ""
+                    effective_gates["ui_verify"] = ui_dict
+            else:
+                if req_gate not in merged_gates:
+                    return None, ""
+                if not _gate_strictly_passed(req_gate, merged_gates[req_gate], subject_sha=subject_sha):
+                    return None, ""
+
+        # 6. Ledger has a passing, verified, heterogeneous QA/audit verdict for this exact run_id + subject_sha.
+        author_families, author_runners, author_ok = self._resolve_author_evidence(
+            run_id=run_id,
+            run_row=run_row,
+            primary_runner=primary_runner,
+        )
+        if not author_ok or not author_families:
+            return None, ""
+
+        list_verdicts = getattr(self.ledger, "list_verdicts", None)
+        if not callable(list_verdicts):
+            return None, ""
+        try:
+            try:
+                raw_verdicts = list_verdicts(run_id, subject_sha=subject_sha)
+            except TypeError:
+                raw_verdicts = list_verdicts(run_id)
+        except Exception:
+            return None, ""
+        if not isinstance(raw_verdicts, (list, tuple)):
+            return None, ""
+
+        matching: list[Any] = []
+        for item in raw_verdicts:
+            v_run_id = str(_verdict_field(item, "run_id", "") or "").strip()
+            v_sha = str(_verdict_field(item, "subject_sha", "") or "").strip()
+            v_kind = str(_verdict_field(item, "kind", "") or "").strip().lower()
+            if v_run_id == run_id and v_sha == subject_sha and v_kind in _REUSABLE_QA_VERDICT_KINDS:
+                matching.append(item)
+        if not matching:
+            return None, ""
+
+        raw_min_conf = policy.get("min_confidence", DEFAULT_DELIVERY_MIN_CONFIDENCE)
+        try:
+            min_conf = float(DEFAULT_DELIVERY_MIN_CONFIDENCE if raw_min_conf is None else raw_min_conf)
+        except (TypeError, ValueError):
+            min_conf = DEFAULT_DELIVERY_MIN_CONFIDENCE
+
+        chosen: tuple[str, str, str, float | None] | None = None
+        for item in reversed(matching):
+            v_passed = _verdict_field(item, "passed", False)
+            v_verify_passed = _verdict_field(item, "verify_passed", False)
+            v_decision = str(_verdict_field(item, "decision", "") or "").strip().lower()
+            if (
+                v_passed is not True
+                or v_verify_passed is not True
+                or v_decision != "pass"
+                or _has_blocking_defects_or_findings(item)
+            ):
+                # Do not look past a newer non-passing or unverified QA/audit verdict on the same SHA.
+                return None, ""
+
+            raw_score = _verdict_field(item, "score", None)
+            qa_score: float | None = None
+            if raw_score is not None:
+                if isinstance(raw_score, bool):
+                    return None, ""
+                try:
+                    qa_score = float(raw_score)
+                except (TypeError, ValueError, OverflowError):
+                    return None, ""
+                if not math.isfinite(qa_score) or qa_score < min_conf:
+                    # Do not look past a newer low-confidence or invalid-score verdict on the same SHA.
+                    return None, ""
+
+            if bool(_verdict_field(item, "skipped_audit", False)):
+                continue
+
+            qa_runner = str(_verdict_field(item, "auditor_runner", "") or "").strip()
+            if not qa_runner:
+                continue
+            raw_qa_family = str(_verdict_field(item, "model_family", "") or "").strip()
+            qa_family = _resolve_known_family(
+                qa_runner,
+                stored_family=raw_qa_family,
+                config=self.config,
+                ledger=self.ledger,
+            )
+            if not qa_family:
+                continue
+            if qa_family in author_families or qa_runner.lower() in author_runners:
+                continue
+
+            vid = str(_verdict_field(item, "verdict_id", "") or "").strip() or "qa"
+            chosen = (vid, qa_runner, qa_family, qa_score)
+            break
+
+        if chosen is None:
+            return None, ""
+
+        vid, qa_runner, qa_family, qa_score = chosen
+        confidence = min(1.0, max(min_conf, qa_score if qa_score is not None else min_conf))
+        candidate = DeliveryVerdict(
+            decision="ship",
+            confidence=confidence,
+            rationale=(
+                f"Reused verified heterogeneous QA verdict {vid} on unchanged "
+                f"{effective_target_branch} ({subject_sha[:8]}) with all deterministic gates passing."
+            ),
+            judge_runner=qa_runner,
+            judge_family=qa_family,
+            subject_sha=subject_sha,
+            dirty_tree_isolation="clean",
+            escalation_reasons=[],
+        )
+
+        # 7. Strict full committed diff collection (never swallow git failures or fall back to single-commit HEAD).
+        ok_diff, full_diff_text = self._strict_git(
+            work,
+            "diff",
+            "--no-color",
+            "--no-ext-diff",
+            f"{run_base_sha}...{subject_sha}",
+            timeout=25,
+        )
+        if not ok_diff:
+            return None, ""
+
+        ok_status_recheck, status_recheck_out = self._strict_git(
+            work,
+            "status",
+            "--porcelain=v1",
+            "--untracked-files=all",
+            "--ignore-submodules=none",
+            timeout=15,
+        )
+        if not ok_status_recheck or _parse_porcelain_v1(status_recheck_out):
+            return None, ""
+        ok_head_recheck, head_recheck_out = self._strict_git(work, "rev-parse", "--verify", "HEAD", timeout=15)
+        if not ok_head_recheck or head_recheck_out.strip() != subject_sha:
+            return None, ""
+        ok_target_recheck, target_recheck_out = self._strict_git(
+            target_repo, "rev-parse", "--verify", target_ref_spec, timeout=15,
+        )
+        if not ok_target_recheck or target_recheck_out.strip() != run_base_sha:
+            return None, ""
+
+        # Deterministic Python safety guardrails MUST NEVER be bypassed.
+        ship_cmds = list(policy.get("ship_steps") or [])
+        if policy.get("ship_instructions"):
+            ship_cmds.append(str(policy["ship_instructions"]))
+        guarded = enforce_delivery_guardrails(
+            candidate,
+            policy=policy,
+            gates=effective_gates,
+            dirty_files={},
+            allowed_paths=spec.paths or None,
+            diff_text=full_diff_text,
+            ship_commands=ship_cmds,
+        )
+        return guarded, vid
+
     def deliver(
         self,
         spec: ExecutionSpec,
@@ -2357,30 +3271,50 @@ class DeliveryEngine:
             if isinstance(result.verdict, dict):
                 verdict_obj = DeliveryVerdict.from_dict(result.verdict)
         else:
-            result.status = "judging"
-            self._persist(result)
-            try:
-                verdict_obj = run_release_judge(
-                    spec=spec,
-                    policy=policy,
-                    repo_path=repo,
-                    work_dir=work,
-                    subject_sha=result.subject_sha,
-                    gates=merged_gates,
-                    primary_runner=primary_runner,
-                    available_runners=available_runners,
-                    invoke_judge_fn=self.invoke_judge_fn,
-                    run_cmd=self.run_cmd,
-                    timeout_secs=timeout_secs,
-                )
-            except BaseException as exc:
-                result.status = "failed"
-                result.ok = False
-                result.summary = f"Release Judge interrupted: {type(exc).__name__}: {exc}"
+            reused_verdict, reused_verdict_id = self._try_reuse_qa_verdict(
+                spec=spec,
+                policy=policy,
+                result=result,
+                work=work,
+                effective_target_branch=effective_target_branch,
+                base_sha=base_sha,
+                merged_gates=merged_gates,
+                primary_runner=primary_runner,
+            )
+            reused_qa_verdict = reused_verdict is not None
+            if reused_verdict is not None:
+                verdict_obj = reused_verdict
+            else:
+                result.status = "judging"
                 self._persist(result)
-                raise
+                try:
+                    verdict_obj = run_release_judge(
+                        spec=spec,
+                        policy=policy,
+                        repo_path=repo,
+                        work_dir=work,
+                        subject_sha=result.subject_sha,
+                        gates=merged_gates,
+                        primary_runner=primary_runner,
+                        available_runners=available_runners,
+                        invoke_judge_fn=self.invoke_judge_fn,
+                        run_cmd=self.run_cmd,
+                        timeout_secs=timeout_secs,
+                    )
+                except BaseException as exc:
+                    result.status = "failed"
+                    result.ok = False
+                    result.summary = f"Release Judge interrupted: {type(exc).__name__}: {exc}"
+                    self._persist(result)
+                    raise
             result.verdict = verdict_obj.to_dict()
             result.decision = verdict_obj.decision
+            judged_extra: dict[str, Any] = {}
+            if reused_qa_verdict:
+                judged_extra = {
+                    "reused_qa_verdict": True,
+                    "reused_verdict_id": reused_verdict_id,
+                }
             self._emit(
                 "delivery.judged",
                 result,
@@ -2389,6 +3323,7 @@ class DeliveryEngine:
                 judge_runner=verdict_obj.judge_runner,
                 judge_family=verdict_obj.judge_family,
                 escalation_reasons=verdict_obj.escalation_reasons,
+                **judged_extra,
             )
 
             if verdict_obj.decision == "fix":
@@ -2429,6 +3364,7 @@ class DeliveryEngine:
                     "decision": "ship",
                     "confidence": verdict_obj.confidence,
                     "judge_runner": verdict_obj.judge_runner,
+                    **judged_extra,
                 },
             )
 

@@ -14,6 +14,7 @@ import subprocess
 import tempfile
 import threading
 import time
+from collections.abc import Sequence
 from concurrent.futures import CancelledError, ThreadPoolExecutor, as_completed
 from dataclasses import replace
 from typing import Any
@@ -1248,6 +1249,14 @@ class HerdrFleetWorkerExecutor:
             ENV_HFLOW_PROFILE: self._execution_profile(),
         }
 
+    @staticmethod
+    def _effective_prompt_role(task: WorkerTask) -> str:
+        if v1_driver.is_qa_fix_role(task.role):
+            return "qa_fix"
+        if task.round_idx >= 1 and task.role != "driver" and (task.feedback_text or task.defects):
+            return "qa_fix"
+        return task.role
+
     def _prompt(self, task: WorkerTask) -> str:
         lines = [
             f"Task: {self.spec.title} / {task.name}",
@@ -1275,7 +1284,7 @@ class HerdrFleetWorkerExecutor:
             isolation=isolation,
             readonly=task.readonly,
             complexity=self.spec.complexity,
-            role=task.role,
+            role=self._effective_prompt_role(task),
             owned_paths=task.paths,
             profile=profile,
         )
@@ -1381,7 +1390,7 @@ class HerdrFleetWorkerExecutor:
         handle.update(
             name=safe_name, runner=task.runner, worktree=handle["work_dir"],
             owned_paths=task.paths, prompt_file=str(prompt_file), batch_dir=batch_dir,
-            ready_file=ready,
+            ready_file=ready, role=self._effective_prompt_role(task),
         )
         profile = self._execution_profile()
 
@@ -1444,9 +1453,10 @@ class HerdrFleetWorkerExecutor:
         wsl_distro = str(getattr(task.node, "wsl_distro", "") or "").strip()
         remote_work = self.git_hub.prepare_remote_worktree(
             handle["host"], clone_url, slug, namespace, name, base["branch"], base_sha=base_sha,
-            wsl_distro=wsl_distro,
+            wsl_distro=wsl_distro, local_repo=repo,
         )
         _require_ok(remote_work, "Prepare remote worktree")
+        remote_transport = str(remote_work.get("transport") or "hub")
         remote_dir = remote_work["work_dir"]
         remote_branch = remote_work["branch"]
         push_remote_url = str(remote_work.get("push_remote_url") or clone_url)
@@ -1466,16 +1476,20 @@ class HerdrFleetWorkerExecutor:
         command = shlex.join(["env", *(f"{key}={value}" for key, value in extra_env.items()), *argv])
         push = ""
         if not task.readonly:
-            push = (
-                'test -z "$(git status --porcelain)" && '
-                + shlex.join(["git", "push", "--", push_remote_url, f"HEAD:refs/heads/{remote_branch}"])
-            )
+            push = 'test -z "$(git status --porcelain)"'
+            if remote_transport != "bundle":
+                push += " && " + shlex.join(
+                    ["git", "push", "--", push_remote_url, f"HEAD:refs/heads/{remote_branch}"]
+                )
         handle.update(
             session_name=session,
+            terminal_id=session,
             remote_branch=remote_branch,
             remote_work_dir=remote_dir,
             remote_clone_url=clone_url,
             remote_base_sha=base_sha,
+            remote_transport=remote_transport,
+            wsl_distro=wsl_distro,
         )
         launch = self.remote_tmux.spawn(
             handle["host"], session, remote_dir, command, f"{remote_dir}/ready",
@@ -1483,6 +1497,13 @@ class HerdrFleetWorkerExecutor:
         )
         _require_ok(launch, "Launch remote worker")
         handle["ready_file"] = launch["ready_file"]
+        attempt_id = str(getattr(identity, "attempt_id", "") or "")
+        update_fn = getattr(self.ledger, "update_attempt", None)
+        if session and attempt_id and callable(update_fn):
+            try:
+                update_fn(attempt_id, terminal_id=session)
+            except Exception:
+                pass
 
     def _build_headless_cmd(
         self,
@@ -1875,6 +1896,24 @@ class HerdrFleetWorkerExecutor:
                     _git(work_dir, "clean", "-fd")
         return self.git_hub.import_fetched_ref(work_dir, fetched_ref, target_branch=branch)
 
+    @staticmethod
+    def _wsl_kwargs(handle: dict) -> dict[str, str]:
+        distro = str(handle.get("wsl_distro") or "").strip()
+        return {"wsl_distro": distro} if distro else {}
+
+    def _fetch_remote_delivery(self, handle: dict, repo: str) -> dict[str, Any]:
+        """Bring the worker's commits into a local ref over the transport its checkout was created with."""
+        attempt_id = handle["identity"].attempt_id
+        if handle.get("remote_transport") == "bundle":
+            return self.git_hub.pull_remote_branch_bundle(
+                repo, handle["host"], handle["remote_work_dir"], handle["remote_branch"],
+                base_sha=str(handle.get("remote_base_sha") or ""), attempt_id=attempt_id,
+                **self._wsl_kwargs(handle),
+            )
+        return self.git_hub.fetch_worker_branch(
+            repo, handle["remote_url"], handle["remote_branch"], attempt_id=attempt_id,
+        )
+
     def _read_remote_output(self, handle: dict) -> str:
         remote_output = ""
         read_log = getattr(self.remote_tmux, "read_log", None)
@@ -1882,6 +1921,7 @@ class HerdrFleetWorkerExecutor:
             try:
                 remote_output = read_log(
                     handle["host"], handle["session_name"], handle["ready_file"], lines=80,
+                    **self._wsl_kwargs(handle),
                 ) or ""
             except Exception:
                 remote_output = ""
@@ -1889,7 +1929,9 @@ class HerdrFleetWorkerExecutor:
             tail_fn = getattr(self.remote_tmux, "tail", None)
             if callable(tail_fn):
                 try:
-                    remote_output = tail_fn(handle["host"], handle["session_name"], lines=60) or ""
+                    remote_output = tail_fn(
+                        handle["host"], handle["session_name"], lines=60, **self._wsl_kwargs(handle),
+                    ) or ""
                 except Exception:
                     remote_output = ""
         self._observe_captured_output(handle, text=remote_output, source="screen")
@@ -1911,6 +1953,7 @@ class HerdrFleetWorkerExecutor:
         salvage_fn = getattr(self.remote_tmux, "salvage_git_work", None)
         if not callable(salvage_fn):
             return ""
+        no_push = {"push": False} if handle.get("remote_transport") == "bundle" else {}
         try:
             salvaged = salvage_fn(
                 handle["host"],
@@ -1918,14 +1961,13 @@ class HerdrFleetWorkerExecutor:
                 clone_url,
                 remote_branch,
                 base_sha=str(handle.get("remote_base_sha") or ""),
+                **no_push,
+                **self._wsl_kwargs(handle),
             )
             if not (isinstance(salvaged, dict) and salvaged.get("ok") and salvaged.get("salvaged")):
                 return ""
             repo = str(Path(self.spec.repo_path).resolve())
-            attempt_id = handle["identity"].attempt_id
-            fetched = self.git_hub.fetch_worker_branch(
-                repo, remote_url, remote_branch, attempt_id=attempt_id,
-            )
+            fetched = self._fetch_remote_delivery(handle, repo)
             if not fetched.get("ok"):
                 return ""
             handle["fetched_ref"] = fetched["ref"]
@@ -2087,7 +2129,7 @@ class HerdrFleetWorkerExecutor:
         salvaged_sha = ""
         can_salvage = True
         if kill_session and handle.get("session_name") and not handle.get("remote_session_killed"):
-            if self.remote_tmux.kill(handle["host"], handle["session_name"]):
+            if self.remote_tmux.kill(handle["host"], handle["session_name"], **self._wsl_kwargs(handle)):
                 handle["remote_session_killed"] = True
             else:
                 can_salvage = False
@@ -2123,20 +2165,27 @@ class HerdrFleetWorkerExecutor:
                 return {"ok": False, "status": "CANCELLED"}
             outcome = self.remote_tmux.poll(
                 handle["host"], handle["session_name"], handle["ready_file"], attempt_id=attempt_id,
+                **self._wsl_kwargs(handle),
             )
             if outcome.get("ok") is True:
                 break
             if outcome["status"] not in ("running", "ssh_unreachable") and not outcome.get("ok"):
                 error = str(outcome.get("error", "") or "")
+                log_tail = str(outcome.get("log_tail") or "")
                 remote_output = self._read_remote_output(handle)
+                if not remote_output.strip():
+                    remote_output = log_tail
                 diag = "\n".join(part for part in (error, remote_output) if part)
                 failed = {"ok": False, "status": "FAILED", "error": error}
+                # An excerpt in `error` has lost its JSONL structure, so tool output that merely quotes
+                # a quota message would match. Scan the structured log instead.
+                scan_error = "" if log_tail else error
                 if remote_output:
                     failed["output_tail"] = self._audit_error_excerpt(
-                        remote_output, error, 1, prefix="Remote worker", limit=4000,
+                        remote_output, scan_error, 1, prefix="Remote worker", limit=4000,
                         allow_top_clipped_fence=True,
                     )
-                matched = self._detect_audit_quota(remote_output, error, allow_top_clipped_fence=True)
+                matched = self._detect_audit_quota(remote_output, scan_error, allow_top_clipped_fence=True)
                 if matched:
                     return self._remote_quota_failure(handle, matched, diag, kill_session=False)
                 return failed
@@ -2147,7 +2196,9 @@ class HerdrFleetWorkerExecutor:
                 live_tail = ""
                 if callable(tail_fn):
                     try:
-                        live_tail = tail_fn(handle["host"], handle["session_name"], lines=40) or ""
+                        live_tail = tail_fn(
+                            handle["host"], handle["session_name"], lines=40, **self._wsl_kwargs(handle),
+                        ) or ""
                     except Exception:
                         live_tail = ""
                 self._observe_captured_output(handle, text=live_tail, source="screen")
@@ -2165,7 +2216,9 @@ class HerdrFleetWorkerExecutor:
                     live_tail = ""
                     if callable(tail_fn):
                         try:
-                            live_tail = tail_fn(handle["host"], handle["session_name"], lines=40) or ""
+                            live_tail = tail_fn(
+                                handle["host"], handle["session_name"], lines=40, **self._wsl_kwargs(handle),
+                            ) or ""
                         except Exception:
                             live_tail = ""
                     self._observe_captured_output(handle, text=live_tail, source="screen")
@@ -2187,9 +2240,7 @@ class HerdrFleetWorkerExecutor:
                 return self._remote_quota_failure(handle, matched, remote_output, kill_session=False)
             return {"ok": True, "status": "READY"}
         repo = str(Path(self.spec.repo_path).resolve())
-        fetched = self.git_hub.fetch_worker_branch(
-            repo, handle["remote_url"], handle["remote_branch"], attempt_id=attempt_id,
-        )
+        fetched = self._fetch_remote_delivery(handle, repo)
         _require_ok(fetched, "Fetch remote delivery")
         handle["fetched_ref"] = fetched["ref"]
         remote_base_sha = str(handle.get("remote_base_sha") or "")
@@ -2214,7 +2265,7 @@ class HerdrFleetWorkerExecutor:
 
     def send_message(self, handle: dict, text: str) -> bool:
         if handle["remote"]:
-            return self.remote_tmux.send(handle["host"], handle["session_name"], text)
+            return self.remote_tmux.send(handle["host"], handle["session_name"], text, **self._wsl_kwargs(handle))
         if tid := handle.get("tid"):
             is_review = handle["task"].role == "navigator"
             if is_review:
@@ -2242,10 +2293,17 @@ class HerdrFleetWorkerExecutor:
         return False
 
     def send_fix(self, handle: dict, round_idx: int, defects: list[str], feedback_text: str) -> dict:
+        fix_reminder = (
+            "Fix ONLY the reported defects directly in place without spawning nested subagents, "
+            "and run only minimal targeted tests for affected files "
+            "(outer QA runs full verification after touch ready)."
+        )
         if tid := handle.get("tid"):
             ready = handle["batch_dir"] / f"ready-{handle['name']}-r{round_idx}"
             ready.unlink(missing_ok=True)
-            text = "\n".join([feedback_text, *defects, f"Finish with: touch {shlex.quote(str(ready))}"])
+            text = "\n".join([
+                feedback_text, *defects, fix_reminder, f"Finish with: touch {shlex.quote(str(ready))}",
+            ])
             sent = self.send_message(handle, text)
             if not sent:
                 # `hc send --if idle` rejects agents whose post-turn status is `done`
@@ -2284,9 +2342,10 @@ class HerdrFleetWorkerExecutor:
             self._stop_process(handle["proc"])
             self._untrack_proc(handle.get("proc"))
         elif handle.get("session_name"):
-            self.remote_tmux.kill(handle["host"], handle["session_name"])
+            self.remote_tmux.kill(handle["host"], handle["session_name"], **self._wsl_kwargs(handle))
+        combined_feedback = "\n".join(filter(None, [feedback_text, fix_reminder]))
         task = replace(
-            handle["task"], round_idx=round_idx, defects=defects, feedback_text=feedback_text,
+            handle["task"], round_idx=round_idx, defects=defects, feedback_text=combined_feedback,
             attempt_id=handle["identity"].attempt_id, base_sha="",
         )
         return self.spawn_worker(task)
@@ -2332,6 +2391,9 @@ class HerdrFleetWorkerExecutor:
     def run_verify(
         self, command: str, work_dir: str, *, subject_sha: str = "",
         use_cache: bool = True, log_dir: Path | None = None,
+        shard: bool | None = None, compute_pool: Any = None,
+        clean_untracked: bool = True, preserve_build_outputs: bool = False,
+        prefer_host: str = "", force_local: bool = False,
     ) -> VerifyResult:
         tracked: list[subprocess.Popen] = []
 
@@ -2343,7 +2405,39 @@ class HerdrFleetWorkerExecutor:
             return self.resources.run_verification(
                 command, work_dir, subject_sha=subject_sha,
                 use_cache=use_cache, log_dir=log_dir,
+                shard=shard, compute_pool=compute_pool,
                 stop_event=self._abort_event, on_proc=_on_proc,
+                clean_untracked=clean_untracked,
+                preserve_build_outputs=preserve_build_outputs,
+                prefer_host=prefer_host,
+                force_local=force_local,
+            )
+        finally:
+            for proc in tracked:
+                self._untrack_proc(proc)
+
+    def run_verify_sequence(
+        self, commands: Sequence[str], work_dir: str, *, subject_sha: str = "",
+        check_ids: Sequence[str] = (), use_cache: bool = False,
+        log_dir: Path | None = None, compute_pool: Any = None,
+        clean_untracked: bool = True, preserve_build_outputs: bool = False,
+        force_local: bool = False,
+    ) -> list[VerifyResult]:
+        tracked: list[subprocess.Popen] = []
+
+        def _on_proc(proc: subprocess.Popen) -> None:
+            tracked.append(proc)
+            self._track_proc(proc)
+
+        try:
+            return self.resources.run_verification_sequence(
+                commands, work_dir, subject_sha=subject_sha,
+                check_ids=check_ids, use_cache=use_cache, log_dir=log_dir,
+                compute_pool=compute_pool,
+                stop_event=self._abort_event, on_proc=_on_proc,
+                clean_untracked=clean_untracked,
+                preserve_build_outputs=preserve_build_outputs,
+                force_local=force_local,
             )
         finally:
             for proc in tracked:
@@ -2848,7 +2942,7 @@ class HerdrFleetWorkerExecutor:
             self._untrack_proc(handle.get("proc"))
         if namespace := handle.get("remote_namespace"):
             if (session := handle.get("session_name")) and not handle.get("remote_session_killed"):
-                if self.remote_tmux.kill(handle["host"], session) is False:
+                if self.remote_tmux.kill(handle["host"], session, **self._wsl_kwargs(handle)) is False:
                     raise RuntimeError(f"Failed to stop remote tmux session {session} on {handle['host']}")
                 handle["remote_session_killed"] = True
             if handle.pop("_salvage_pending", False):

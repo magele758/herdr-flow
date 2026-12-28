@@ -1682,6 +1682,24 @@ class V1DriverWaitTests(IsolatedV1TestCase):
         with patch.dict("os.environ", {"HFLOW_INTERNAL_MULTI_AGENT": "0"}):
             self.assertEqual(v1_driver.build_native_multi_agent_directive("codex", complexity="complex"), "")
 
+        # QA fixers never receive multi-agent fan-out directives in either profile
+        for role in ("qa_fix", "qa-fix", " QA_FIX "):
+            for profile in ("balanced", "turbo"):
+                for complexity in ("simple", "medium", "complex"):
+                    for readonly in (False, True):
+                        with self.subTest(role=role, profile=profile, complexity=complexity, readonly=readonly):
+                            self.assertEqual(
+                                v1_driver.build_native_multi_agent_directive(
+                                    "agy",
+                                    isolation="worktree",
+                                    readonly=readonly,
+                                    complexity=complexity,
+                                    role=role,
+                                    profile=profile,
+                                ),
+                                "",
+                            )
+
     def test_executor_prompt_respects_complexity_and_avoids_duplicate_injection(self) -> None:
         from hflow.contracts import ExecutionSpec
         from hflow.executor import HerdrFleetWorkerExecutor
@@ -1788,6 +1806,78 @@ class V1DriverWaitTests(IsolatedV1TestCase):
             self.assertEqual(captured_prompts[0].count(v1_driver.WORKER_INBOX_SUPPRESSION_HEADER), 1)
             self.assertEqual(captured_prompts[1].count(v1_driver.WORKER_INBOX_SUPPRESSION_HEADER), 1)
             self.assertNotIn(v1_driver.WORKER_INBOX_SUPPRESSION_HEADER, " ".join(captured_cmds[2]))
+
+    def test_qa_fix_launch_and_send_fix_omit_multi_agent_and_feature_preamble(self) -> None:
+        from hflow.contracts import ExecutionSpec
+        from hflow.executor import HerdrFleetWorkerExecutor
+        from hflow.formations import WorkerTask
+        from hflow.ledger import Ledger
+        from hflow.resources import ResourceManager
+
+        with tempfile.TemporaryDirectory() as td:
+            batch_dir = Path(td)
+            ready = batch_dir / "ready"
+            prompt_file = batch_dir / "prompt.md"
+            prompt_file.write_text("Fix QA defect", encoding="utf-8")
+            captured_prompts: list[str] = []
+
+            def fake_cmd(runner, prompt, *_args, **_kwargs):
+                captured_prompts.append(prompt)
+                return ["agy"]
+
+            def fake_run(argv, **kwargs):
+                return subprocess.CompletedProcess(argv, 0, stdout='{"address":"t-qa"}', stderr="")
+
+            qa_job = {
+                "name": "int-fix-1",
+                "runner": "agy",
+                "role": "qa_fix",
+                "worktree": td,
+                "owned_paths": ["src/a.py"],
+                "prompt_file": str(prompt_file),
+            }
+            with patch.object(v1_driver, "_interactive_runner_command", side_effect=fake_cmd), \
+                    patch.object(v1_driver, "run_cmd", side_effect=fake_run), \
+                    patch.object(v1_driver, "hc_get", return_value={"turn": 0}), \
+                    patch.object(v1_driver, "settle_startup_trust_and_prompt"):
+                v1_driver.launch_hc_worker(
+                    qa_job, "batch-123456", batch_dir, "Fix QA defect", ready, "worktree",
+                    inject_multi_agent=True, profile="turbo",
+                )
+            self.assertEqual(len(captured_prompts), 1)
+            self.assertTrue(captured_prompts[0].startswith(v1_driver.QA_FIX_PREAMBLE))
+            self.assertNotIn(v1_driver.DYNAMIC_FEATURE_PREAMBLE, captured_prompts[0])
+            self.assertNotIn(v1_driver.NATIVE_MULTI_AGENT_HEADER, captured_prompts[0])
+            self.assertIn(v1_driver.WORKER_INBOX_SUPPRESSION_HEADER, captured_prompts[0])
+
+            ledger = Ledger(db_path=Path(td) / "ledger.db")
+            rm = ResourceManager(ledger)
+            spec = ExecutionSpec(
+                task_id="t-qa", project="demo", repo_path=td, title="QA",
+                description="Fix bug", complexity="complex", profile="turbo",
+            )
+            ex = HerdrFleetWorkerExecutor(spec, ledger=ledger, resources=rm)
+            qa_task = WorkerTask("int-fix-1", "agy", td, paths=["src/a.py"], role="qa_fix")
+            qa_prompt = ex._prompt(qa_task)
+            self.assertNotIn(v1_driver.NATIVE_MULTI_AGENT_HEADER, qa_prompt)
+            self.assertIn(v1_driver.WORKER_INBOX_SUPPRESSION_HEADER, qa_prompt)
+
+            # In-place send_fix appends a direct-fix + targeted-test reminder.
+            sent_texts: list[str] = []
+            handle = {
+                "tid": "tid-live",
+                "name": "int-fix-1",
+                "batch_dir": batch_dir,
+                "round": 1,
+                "task": qa_task,
+                "remote": False,
+            }
+            with patch.object(ex, "send_message", side_effect=lambda _h, text: sent_texts.append(text) or True):
+                ex.send_fix(handle, 2, ["defect-1"], "Fix regression")
+            self.assertEqual(len(sent_texts), 1)
+            self.assertIn("without spawning nested subagents", sent_texts[0])
+            self.assertIn("minimal targeted tests", sent_texts[0])
+            self.assertIn("Finish with: touch", sent_texts[0])
 
     def test_run_cmd_binds_devnull_when_input_is_none_and_pipes_when_provided(self) -> None:
         import sys

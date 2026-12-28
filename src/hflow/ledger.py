@@ -935,6 +935,100 @@ class Ledger:
                          (run_id, task_id, task_id))
         return [dict(row) for row in rows]
 
+    @classmethod
+    def _parse_attempt_timestamp(cls, raw: Any) -> float | None:
+        """Parse an attempt timestamp stored as ISO-8601 UTC text or a numeric epoch."""
+        if raw is None or isinstance(raw, bool):
+            return None
+        if isinstance(raw, (int, float)):
+            value = float(raw)
+            return value if math.isfinite(value) else None
+        text = str(raw).strip()
+        if not text:
+            return None
+        try:
+            value = float(text)
+        except ValueError:
+            pass
+        else:
+            return value if math.isfinite(value) else None
+        dt = cls._parse_iso_utc(text[:-1] + "+00:00" if text.endswith("z") else text)
+        if dt is None:
+            return None
+        try:
+            value = dt.timestamp()
+        except (OverflowError, OSError, ValueError):
+            return None
+        return value if math.isfinite(value) else None
+
+    def list_running_attempts(
+        self,
+        *,
+        exclude_run_id: str | None = None,
+        max_age_secs: float = 7200.0,
+    ) -> list[dict[str, Any]]:
+        """List active ``running`` attempts across active runs with normalized host and terminal_id."""
+        max_age = float(max_age_secs)
+        filter_by_age = math.isfinite(max_age) and max_age > 0.0
+        now_ts = time.time() if filter_by_age else 0.0
+        try:
+            rows = self._all(
+                """SELECT a.attempt_id, a.run_id, a.task_id, a.host, a.terminal_id,
+                          a.created_at, a.updated_at
+                   FROM attempts a
+                   JOIN runs r ON a.run_id = r.run_id
+                   WHERE a.status = 'running'
+                     AND r.status IN ('running', 'paused')
+                     AND (? IS NULL OR a.run_id != ?)""",
+                (exclude_run_id, exclude_run_id),
+            )
+        except sqlite3.OperationalError:
+            rows = self._all(
+                """SELECT a.attempt_id, a.run_id, '' AS task_id, a.host, '' AS terminal_id,
+                          a.created_at, a.updated_at
+                   FROM attempts a
+                   JOIN runs r ON a.run_id = r.run_id
+                   WHERE a.status = 'running'
+                     AND r.status IN ('running', 'paused')
+                     AND (? IS NULL OR a.run_id != ?)""",
+                (exclude_run_id, exclude_run_id),
+            )
+        attempts: list[dict[str, Any]] = []
+        for row in rows:
+            if filter_by_age:
+                ts = self._parse_attempt_timestamp(row["updated_at"])
+                if ts is None:
+                    ts = self._parse_attempt_timestamp(row["created_at"])
+                if ts is None or (now_ts - ts) > max_age:
+                    continue
+            host = str(row["host"] or "").strip() or "local"
+            attempts.append({
+                "attempt_id": str(row["attempt_id"] or ""),
+                "run_id": str(row["run_id"] or ""),
+                "task_id": str(row["task_id"] or ""),
+                "host": host,
+                "terminal_id": str(row["terminal_id"] or "").strip(),
+                "created_at": row["created_at"],
+                "updated_at": row["updated_at"],
+            })
+        return attempts
+
+    def count_running_attempts_by_host(
+        self,
+        *,
+        exclude_run_id: str | None = None,
+        max_age_secs: float = 7200.0,
+    ) -> dict[str, int]:
+        """Count active ``running`` attempts across active runs grouped by normalized host."""
+        counts: dict[str, int] = {}
+        for item in self.list_running_attempts(
+            exclude_run_id=exclude_run_id,
+            max_age_secs=max_age_secs,
+        ):
+            host = item["host"]
+            counts[host] = counts.get(host, 0) + 1
+        return counts
+
     @staticmethod
     def _claim_record(row: sqlite3.Row) -> WriteClaim:
         data = dict(row)
@@ -1118,6 +1212,26 @@ class Ledger:
         rows = self._all("""SELECT data FROM verify_results WHERE run_id = ?
                             AND (? IS NULL OR subject_sha = ?) ORDER BY rowid""", (run_id, subject_sha, subject_sha))
         return [VerifyResult(**json.loads(row["data"])) for row in rows]
+
+    def list_verify_result_records(
+        self, run_id: str, *, subject_sha: str | None = None,
+    ) -> list[dict[str, Any]]:
+        rows = self._all(
+            """SELECT task_id, attempt_id, subject_sha, data FROM verify_results WHERE run_id = ?
+               AND (? IS NULL OR subject_sha = ?) ORDER BY rowid""",
+            (run_id, subject_sha, subject_sha),
+        )
+        records: list[dict[str, Any]] = []
+        for row in rows:
+            data = json.loads(row["data"])
+            if not isinstance(data, dict):
+                continue
+            entry = dict(data)
+            entry.setdefault("subject_sha", str(row["subject_sha"] or ""))
+            entry["task_id"] = str(row["task_id"] or "")
+            entry["attempt_id"] = str(row["attempt_id"] or "")
+            records.append(entry)
+        return records
 
     def get_verify_cache(
         self,
