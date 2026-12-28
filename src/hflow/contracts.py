@@ -1301,6 +1301,9 @@ class QaPolicy:
     max_cost_usd: float = 25.0
     min_consecutive_passes: int = 1
     safety_command: str = ""
+    plateau_delta: float = 0.05
+    plateau_switch_rounds: int = 2
+    plateau_abort_rounds: int = 3
 
     @classmethod
     def from_dict(cls, raw: dict[str, Any] | None, risk_tier: str = "medium") -> "QaPolicy":
@@ -1343,6 +1346,13 @@ class QaPolicy:
             max_cost_usd=float(data.get("maxCostUsd", data.get("max_cost_usd", 25.0))),
             min_consecutive_passes=min_passes,
             safety_command=safety_command,
+            plateau_delta=float(data.get("plateauDelta", data.get("plateau_delta", cls.plateau_delta))),
+            plateau_switch_rounds=int(
+                data.get("plateauSwitchRounds", data.get("plateau_switch_rounds", cls.plateau_switch_rounds))
+            ),
+            plateau_abort_rounds=int(
+                data.get("plateauAbortRounds", data.get("plateau_abort_rounds", cls.plateau_abort_rounds))
+            ),
         )
 
     def to_dict(self) -> dict[str, Any]:
