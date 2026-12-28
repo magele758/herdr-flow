@@ -5,6 +5,7 @@ from __future__ import annotations
 from concurrent.futures import ThreadPoolExecutor
 import hashlib
 import inspect
+import math
 import os
 from pathlib import Path
 import re
@@ -264,19 +265,29 @@ def compute_error_fingerprint(text: str) -> str:
 
 def next_escalation_action(
     current_mode: str, primary_runner: str, consecutive_same_error: int, total_round: int,
+    *, stagnant_rounds: int = 0, plateau_switch_rounds: int = 2,
 ) -> dict | None:
     if consecutive_same_error >= 4 or total_round in (4, 7):
         next_mode = "pair" if current_mode in ("solo", "decompose", "relay") else "race"
         reason = (f"Same error in {consecutive_same_error} consecutive rounds"
                   if consecutive_same_error >= 4 else f"QA reached round {total_round}")
-        return {"action": "escalate_formation", "next_mode": next_mode, "reason": reason}
-    if consecutive_same_error == 2:
         return {
-            "action": "switch_runner",
+            "action": "escalate_formation",
+            "next_mode": next_mode,
             "next_runner": _FIX_ALTERNATIVES.get(primary_runner) or select_audit_runner(primary_runner),
-            "reason": "Same error in two consecutive rounds",
+            "reason": reason,
         }
-    return None
+    if plateau_switch_rounds > 0 and stagnant_rounds == plateau_switch_rounds:
+        reason = f"QA score plateaued for {stagnant_rounds} rounds"
+    elif consecutive_same_error == 2:
+        reason = "Same error in two consecutive rounds"
+    else:
+        return None
+    return {
+        "action": "switch_runner",
+        "next_runner": _FIX_ALTERNATIVES.get(primary_runner) or select_audit_runner(primary_runner),
+        "reason": reason,
+    }
 
 
 def _qa_risk(spec: ExecutionSpec) -> str:
@@ -501,6 +512,8 @@ def run_qa_loop(
     round_idx = 0
     consecutive = 0
     previous_error = ""
+    best_score: float | None = None
+    stagnant_rounds: int = 0
     start = now_fn()
     reported_cost = 0.0
     breaker = None
@@ -690,11 +703,39 @@ def run_qa_loop(
                     )
                 except Exception:
                     pass
+
+        raw_score = verdict.score
+        try:
+            score = float(raw_score) if raw_score is not None and not isinstance(raw_score, bool) else None
+        except (TypeError, ValueError, OverflowError):
+            score = None
+        if score is not None and not math.isfinite(score):
+            score = None
+        if score is not None:
+            if best_score is None or score >= best_score + policy.plateau_delta:
+                best_score = score
+                stagnant_rounds = 0
+            else:
+                stagnant_rounds += 1
+            if policy.plateau_abort_rounds > 0 and stagnant_rounds >= policy.plateau_abort_rounds:
+                breaker = (
+                    f"qa_score_plateau: no improvement >= {policy.plateau_delta:.2f} "
+                    f"for {stagnant_rounds} rounds (best={best_score:.2f})"
+                )
+                emitter.emit("qa_escalation", action="abort_plateau", round=round_idx,
+                             reason=breaker, circuit_breaker=breaker)
+                break
         if round_idx == max_rounds:
             break
 
-        action = (next_escalation_action(current_mode, primary_runner, consecutive, round_idx)
-                  if policy.enable_auto_escalation else None)
+        action = None
+        if policy.enable_auto_escalation:
+            action = next_escalation_action(
+                current_mode, primary_runner, consecutive, round_idx,
+                # Unscored rounds leave the streak intact without repeating its switch.
+                stagnant_rounds=stagnant_rounds if score is not None else 0,
+                plateau_switch_rounds=policy.plateau_switch_rounds,
+            )
         if action is not None:
             action.update(round=round_idx, work_dir=work_dir, primary_runner=primary_runner,
                           current_mode=current_mode, defects=defects, feedback_text=feedback,

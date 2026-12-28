@@ -12,8 +12,8 @@ from hflow.contracts import AuditVerdict, CloseoutPolicy, EventEmitter, Executio
 from hflow import qa_closeout
 from hflow.model_stack import CatalogSnapshot, CliCatalogEntry, ModelStack, parse_model_attributes
 from hflow.qa_closeout import (
-    HETEROGENEOUS_AUDIT_PAIRS, _safe_temp_dir, run_closeout, run_qa_loop, runner_family,
-    select_audit_runner,
+    HETEROGENEOUS_AUDIT_PAIRS, _safe_temp_dir, next_escalation_action, run_closeout, run_qa_loop,
+    runner_family, select_audit_runner,
 )
 
 
@@ -157,6 +157,104 @@ class QaLoopTests(unittest.TestCase):
         self.assertNotIn("audit_result", [event["event"] for event in events])
         self.assertEqual(events[-1]["event"], "qa_exhausted")
 
+    def test_flat_audit_scores_switch_runner_and_stop_qa_early(self):
+        self.spec.qa_policy.max_fix_rounds = 10
+        self.audit.side_effect = [
+            {"passed": False, "score": score, "defects": [defect]}
+            for score, defect in (
+                (0.64, "Missing rollback"),
+                (0.62, "Invalid status"),
+                (0.65, "Unbounded retry"),
+                (0.62, "Stale lease"),
+            )
+        ]
+
+        result = self.qa()
+
+        self.assertFalse(result["passed"])
+        self.assertEqual(result["round"], 4)
+        self.assertLess(result["round"], result["max_rounds"])
+        self.assertEqual(result["circuit_breaker"],
+                         "qa_score_plateau: no improvement >= 0.05 for 3 rounds (best=0.64)")
+        self.assertEqual(self.audit.call_count, 4)
+        events = [event for event in self.emitter.history if event["event"] == "qa_escalation"]
+        self.assertEqual([(event["round"], event["action"]) for event in events], [
+            (3, "switch_runner"), (4, "abort_plateau"),
+        ])
+        self.escalate.assert_called_once()
+        switch = self.escalate.call_args.args[0]
+        self.assertEqual(switch["next_runner"], select_audit_runner("omp"))
+        self.assertEqual([call.args[3] for call in self.fix.call_args_list], [
+            "omp", "omp", switch["next_runner"],
+        ])
+        exhausted = self.emitter.history[-1]
+        self.assertEqual(exhausted["event"], "qa_exhausted")
+        self.assertEqual(exhausted["circuit_breaker"], result["circuit_breaker"])
+
+    def test_improving_audit_scores_do_not_trip_plateau_breaker(self):
+        self.spec.qa_policy.max_fix_rounds = 10
+        self.spec.qa_policy.plateau_abort_rounds = 1
+        self.audit.side_effect = [
+            {"passed": False, "score": 0.50, "defects": ["Missing rollback"]},
+            {"passed": False, "score": 0.62, "defects": ["Invalid status"]},
+            {"passed": False, "score": 0.78, "defects": ["Unbounded retry"]},
+            {"passed": True, "score": 0.92},
+        ]
+
+        result = self.qa()
+
+        self.assertTrue(result["passed"])
+        self.assertEqual(result["round"], 4)
+        self.assertIsNone(result["circuit_breaker"])
+        self.assertEqual(self.fix.call_count, 3)
+        self.escalate.assert_not_called()
+
+    def test_audit_score_improvement_resets_existing_stagnation(self):
+        self.spec.qa_policy.max_fix_rounds = 10
+        self.spec.qa_policy.plateau_abort_rounds = 2
+        self.audit.side_effect = [
+            {"passed": False, "score": 0.50, "defects": ["Missing rollback"]},
+            {"passed": False, "score": 0.51, "defects": ["Invalid status"]},
+            {"passed": False, "score": 0.62, "defects": ["Unbounded retry"]},
+            {"passed": False, "score": 0.63, "defects": ["Stale lease"]},
+            {"passed": True, "score": 0.92},
+        ]
+
+        result = self.qa()
+
+        self.assertTrue(result["passed"])
+        self.assertEqual(result["round"], 5)
+        self.assertIsNone(result["circuit_breaker"])
+
+    def test_zero_plateau_thresholds_disable_score_escalation(self):
+        self.spec.qa_policy = QaPolicy(max_fix_rounds=5, plateau_switch_rounds=0, plateau_abort_rounds=0)
+        self.audit.side_effect = [
+            {"passed": False, "score": 0.60, "defects": [defect]}
+            for defect in ("Missing rollback", "Invalid status", "Unbounded retry", "Stale lease", "Lost output")
+        ]
+
+        result = self.qa()
+
+        self.assertFalse(result["passed"])
+        self.assertEqual(result["round"], result["max_rounds"])
+        self.assertIsNone(result["circuit_breaker"])
+        events = [event for event in self.emitter.history if event["event"] == "qa_escalation"]
+        self.assertEqual([(event["round"], event["action"]) for event in events], [(4, "escalate_formation")])
+
+    def test_formation_escalation_includes_a_new_runner(self):
+        for round_idx, repeats, mode, runner, next_mode, next_runner in (
+            (4, 1, "solo", "grok", "pair", "cursor-mid"),
+            (7, 1, "pair", "omp", "race", select_audit_runner("omp")),
+            (5, 4, "relay", "claude", "pair", "codex"),
+        ):
+            with self.subTest(round=round_idx, repeats=repeats):
+                action = next_escalation_action(mode, runner, repeats, round_idx)
+
+                self.assertEqual(action["action"], "escalate_formation")
+                self.assertEqual(action["next_mode"], next_mode)
+                self.assertEqual(action["next_runner"], next_runner)
+                self.assertNotEqual(action["next_runner"], runner)
+
     def test_hard_failure_can_pass_after_fix_and_reverification(self):
         self.spec.qa_policy.max_fix_rounds = 2
         self.verify.side_effect = [(False, "broken"), (0, "fixed")]
@@ -281,6 +379,28 @@ class QaLoopTests(unittest.TestCase):
                 self.assertFalse(result["passed"])
                 self.assertEqual(result["last_verdict"]["decision"], "inconclusive")
                 self.fix.assert_called_once()
+
+
+class QaPolicyTests(unittest.TestCase):
+    def test_plateau_fields_roundtrip_with_both_key_styles(self):
+        defaults = QaPolicy.from_dict(None)
+        self.assertEqual(defaults.max_fix_rounds, 10)
+        self.assertEqual(defaults.plateau_delta, 0.05)
+        self.assertEqual(defaults.plateau_switch_rounds, 2)
+        self.assertEqual(defaults.plateau_abort_rounds, 3)
+
+        policy = QaPolicy.from_dict({
+            "maxFixRounds": 8,
+            "plateauDelta": 0.12,
+            "plateauSwitchRounds": 0,
+            "plateauAbortRounds": 0,
+        })
+        encoded = policy.to_dict()
+        self.assertEqual(encoded["max_fix_rounds"], 8)
+        self.assertEqual(encoded["plateau_delta"], 0.12)
+        self.assertEqual(encoded["plateau_switch_rounds"], 0)
+        self.assertEqual(encoded["plateau_abort_rounds"], 0)
+        self.assertEqual(QaPolicy.from_dict(encoded), policy)
 
 
 class CloseoutTests(unittest.TestCase):
