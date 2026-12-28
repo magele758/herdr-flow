@@ -2778,6 +2778,278 @@ class ResourceManager:
             self.ledger.save_verify_result(run_id, task_id, attempt_id, result)
         return result
 
+    def run_verification_sequence(
+        self,
+        commands: Sequence[str],
+        work_dir: str,
+        *,
+        subject_sha: str,
+        run_id: str = "",
+        task_id: str = "",
+        attempt_id: str = "",
+        check_ids: Sequence[str] = (),
+        timeout_secs: int = 600,
+        log_dir: Path | None = None,
+        verify_host: str = "",
+        use_cache: bool = False,
+        required_capabilities: Sequence[str] = (),
+        compute_pool: Any = None,
+        stop_event: threading.Event | None = None,
+        on_proc: Callable[[subprocess.Popen], None] | None = None,
+        clean_untracked: bool = True,
+        preserve_build_outputs: bool = False,
+        force_local: bool = False,
+    ) -> list[VerifyResult]:
+        """Run a multi-step verification sequence in one held slot with per-step caching disabled."""
+        cmd_pairs: list[tuple[str, str]] = []
+        for idx, raw_cmd in enumerate(commands, 1):
+            cmd = str(raw_cmd or "")
+            cid = (
+                str(check_ids[idx - 1])
+                if idx - 1 < len(check_ids) and str(check_ids[idx - 1]).strip()
+                else (f"shard-{idx}" if len(commands) > 1 else "default")
+            )
+            cmd_pairs.append((cid, cmd))
+        if not cmd_pairs:
+            return []
+        if len(cmd_pairs) == 1:
+            cid, cmd = cmd_pairs[0]
+            return [self.run_verification(
+                cmd, work_dir,
+                subject_sha=subject_sha,
+                run_id=run_id,
+                task_id=task_id,
+                attempt_id=attempt_id,
+                check_id=cid,
+                timeout_secs=timeout_secs,
+                log_dir=log_dir,
+                verify_host=verify_host,
+                use_cache=use_cache,
+                required_capabilities=required_capabilities,
+                compute_pool=compute_pool,
+                stop_event=stop_event,
+                on_proc=on_proc,
+                clean_untracked=clean_untracked,
+                preserve_build_outputs=preserve_build_outputs,
+                force_local=force_local,
+            )]
+
+        fingerprint = (
+            f"Python {platform.python_version()} / "
+            f"{platform.system()} {platform.release()} {platform.machine()}"
+        )
+        non_blank = [(cid, cmd) for cid, cmd in cmd_pairs if cmd.strip()]
+        if not non_blank:
+            blank = VerifyResult(
+                cmd_pairs[0][0], cmd_pairs[0][1], subject_sha,
+                status="not_run", env_fingerprint=fingerprint,
+            )
+            if run_id:
+                self.ledger.save_verify_result(run_id, task_id, attempt_id, blank)
+            return [blank]
+
+        cfg = compute_pool_config()
+        pool_on = bool(cfg.get("enabled")) and str(cfg.get("mode") or "") != "off"
+        caller_host = str(verify_host or "").strip()
+        configured_host = str(cfg.get("verify_host") or "").strip() if pool_on else ""
+        resolved_host = caller_host or configured_host
+        if force_local or resolved_host.lower() == "local":
+            offload = False
+        elif resolved_host:
+            offload = True
+        else:
+            offload = pool_on
+
+        if stop_event is not None and stop_event.is_set():
+            aborted = VerifyResult(
+                non_blank[0][0], non_blank[0][1], subject_sha,
+                status="error", output_tail="verification aborted",
+                env_fingerprint=fingerprint,
+                host=(resolved_host or "remote") if offload else "local",
+                failure_domain="aborted",
+            )
+            if log_dir is not None:
+                try:
+                    aborted.log_ref = _write_verify_log(log_dir, _output_bytes(aborted.output_tail))
+                except OSError as exc:
+                    aborted.output_tail = (aborted.output_tail + f"\nCould not save verification log: {exc}")[-4000:]
+            if run_id:
+                self.ledger.save_verify_result(run_id, task_id, attempt_id, aborted)
+            return [aborted]
+
+        resolved_git: dict[str, str] = {}
+        tree_sha = _clean_git_tree_sha(work_dir, subject_sha, _resolved=resolved_git) if offload else ""
+        resolved_commit = resolved_git.get("commit", "")
+        head_commit = resolved_git.get("head", "")
+        effective_subject = resolved_commit or subject_sha
+        if offload and not tree_sha:
+            offload = False
+        preferred = "auto" if resolved_host.lower() in ("", "auto") else resolved_host
+        pool = (compute_pool if compute_pool is not None else self._shared_compute_pool()) if offload else None
+
+        def _run_local_all(token_env_pool: Any) -> list[VerifyResult]:
+            local_results: list[VerifyResult] = []
+            for cid, cmd in non_blank:
+                step = VerifyResult(cid, cmd, subject_sha, status="not_run", env_fingerprint=fingerprint)
+                if stop_event is not None and stop_event.is_set():
+                    step.host = "local"
+                    step.status = "error"
+                    step.output_tail = "verification aborted"
+                    step.failure_domain = "aborted"
+                    if log_dir is not None:
+                        try:
+                            step.log_ref = _write_verify_log(log_dir, _output_bytes(step.output_tail))
+                        except OSError as exc:
+                            step.output_tail = (step.output_tail + f"\nCould not save verification log: {exc}")[-4000:]
+                else:
+                    step = self._execute_local_verification(
+                        step, cmd, work_dir, timeout_secs, log_dir,
+                        stop_event=stop_event, on_proc=on_proc,
+                        token_env_pool=token_env_pool,
+                    )
+                if run_id:
+                    self.ledger.save_verify_result(run_id, task_id, attempt_id, step)
+                local_results.append(step)
+                if not step.passed:
+                    break
+            return local_results
+
+        if not offload:
+            return _run_local_all(compute_pool)
+
+        assert pool is not None
+        is_historical = bool(resolved_commit and head_commit and resolved_commit != head_commit)
+        allow_local_fallback = bool(cfg.get("fallback_local", True)) and not is_historical
+        seq_method = getattr(pool, "run_command_sequence", None)
+
+        if callable(seq_method):
+            def accepts_kwarg(method, name: str) -> bool:
+                try:
+                    parameters = inspect.signature(method).parameters.values()
+                    return any(p.name == name or p.kind is inspect.Parameter.VAR_KEYWORD for p in parameters)
+                except (TypeError, ValueError):
+                    return False
+
+            seq_kwargs: dict[str, Any] = dict(
+                subject_sha=effective_subject,
+                preferred_host=preferred,
+                required_capabilities=required_capabilities,
+                timeout_secs=timeout_secs,
+                fallback_local=False,
+                check_ids=[cid for cid, _ in non_blank],
+            )
+            if accepts_kwarg(seq_method, "stop_event"):
+                seq_kwargs["stop_event"] = stop_event
+            if accepts_kwarg(seq_method, "clean_untracked"):
+                seq_kwargs["clean_untracked"] = clean_untracked
+            if accepts_kwarg(seq_method, "preserve_build_outputs"):
+                seq_kwargs["preserve_build_outputs"] = preserve_build_outputs
+            try:
+                runs = list(seq_method([cmd for _, cmd in non_blank], work_dir, **seq_kwargs))
+            except (OSError, subprocess.SubprocessError) as exc:
+                if stop_event is not None and stop_event.is_set():
+                    aborted = VerifyResult(
+                        non_blank[0][0], non_blank[0][1], subject_sha,
+                        status="error", output_tail="verification aborted",
+                        env_fingerprint=fingerprint, host=preferred or "remote",
+                        failure_domain="aborted",
+                    )
+                    if run_id:
+                        self.ledger.save_verify_result(run_id, task_id, attempt_id, aborted)
+                    return [aborted]
+                if allow_local_fallback:
+                    return _run_local_all(pool)
+                err_res = VerifyResult(
+                    non_blank[0][0], non_blank[0][1], subject_sha,
+                    status="error",
+                    output_tail=f"{type(exc).__name__}: {exc}"[-4000:],
+                    env_fingerprint=fingerprint,
+                    host=preferred or "remote",
+                    failure_domain="remote_env_error",
+                )
+                if run_id:
+                    self.ledger.save_verify_result(run_id, task_id, attempt_id, err_res)
+                return [err_res]
+
+            if stop_event is not None and stop_event.is_set() or any(
+                getattr(run, "failure_domain", "") == "aborted" for run in runs
+            ):
+                aborted_host = getattr(runs[-1], "host", preferred or "remote") if runs else (preferred or "remote")
+                aborted_cid, aborted_cmd = non_blank[min(len(runs) - 1, len(non_blank) - 1)] if runs else non_blank[0]
+                aborted = VerifyResult(
+                    aborted_cid, aborted_cmd, subject_sha,
+                    status="error", output_tail="verification aborted",
+                    env_fingerprint=fingerprint, host=aborted_host,
+                    failure_domain="aborted",
+                )
+                if run_id:
+                    self.ledger.save_verify_result(run_id, task_id, attempt_id, aborted)
+                return [aborted]
+
+            if not runs or getattr(runs[-1], "failure_domain", "") == "remote_env_error":
+                if allow_local_fallback:
+                    return _run_local_all(pool)
+                if not runs:
+                    err_res = VerifyResult(
+                        non_blank[0][0], non_blank[0][1], subject_sha,
+                        status="error", output_tail="no eligible remote compute slot",
+                        env_fingerprint=fingerprint, host=preferred or "remote",
+                        failure_domain="remote_env_error",
+                    )
+                    if run_id:
+                        self.ledger.save_verify_result(run_id, task_id, attempt_id, err_res)
+                    return [err_res]
+
+            results: list[VerifyResult] = []
+            for (cid, cmd), run in zip(non_blank, runs):
+                step = pool.to_verify_result(run, check_id=cid, command=cmd, subject_sha=subject_sha)
+                if log_dir is not None:
+                    payload = getattr(run, "output", "") or getattr(run, "output_tail", "") or step.output_tail
+                    try:
+                        step.log_ref = _write_verify_log(log_dir, _output_bytes(payload))
+                    except OSError as exc:
+                        step.status = "error"
+                        step.output_tail = (step.output_tail + f"\nCould not save verification log: {exc}")[-4000:]
+                if run_id:
+                    self.ledger.save_verify_result(run_id, task_id, attempt_id, step)
+                results.append(step)
+            return results
+
+        # Narrow custom pool mock without run_command_sequence: execute sequentially
+        # with per-step caching disabled, keeping build outputs and pinning to the first host/local.
+        fallback_results: list[VerifyResult] = []
+        first_host = ""
+        ran_local = False
+        for idx, (cid, cmd) in enumerate(non_blank, 1):
+            step = self.run_verification(
+                cmd, work_dir,
+                subject_sha=subject_sha,
+                run_id=run_id,
+                task_id=task_id,
+                attempt_id=attempt_id,
+                check_id=cid,
+                timeout_secs=timeout_secs,
+                log_dir=log_dir,
+                verify_host=verify_host,
+                use_cache=False,
+                shard=False,
+                required_capabilities=required_capabilities,
+                compute_pool=pool,
+                stop_event=stop_event,
+                on_proc=on_proc,
+                clean_untracked=clean_untracked if idx == 1 else False,
+                preserve_build_outputs=preserve_build_outputs if idx == 1 else True,
+                prefer_host=(first_host if idx > 1 and first_host and first_host.lower() != "local" else ""),
+                force_local=force_local or ran_local,
+            )
+            if idx == 1:
+                first_host = str(step.host or "").split(",")[0].strip()
+                ran_local = first_host.lower() == "local"
+            fallback_results.append(step)
+            if not step.passed:
+                break
+        return fallback_results
+
     @staticmethod
     def _headless_options(
         profile: RunnerProfile, readonly: bool, *, cli: str | None = None,

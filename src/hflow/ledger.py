@@ -961,26 +961,39 @@ class Ledger:
             return None
         return value if math.isfinite(value) else None
 
-    def count_running_attempts_by_host(
+    def list_running_attempts(
         self,
         *,
         exclude_run_id: str | None = None,
         max_age_secs: float = 7200.0,
-    ) -> dict[str, int]:
-        """Count active ``running`` attempts across active runs grouped by normalized host."""
+    ) -> list[dict[str, Any]]:
+        """List active ``running`` attempts across active runs with normalized host and terminal_id."""
         max_age = float(max_age_secs)
         filter_by_age = math.isfinite(max_age) and max_age > 0.0
         now_ts = time.time() if filter_by_age else 0.0
-        rows = self._all(
-            """SELECT a.host, a.updated_at, a.created_at
-               FROM attempts a
-               JOIN runs r ON a.run_id = r.run_id
-               WHERE a.status = 'running'
-                 AND r.status IN ('running', 'paused')
-                 AND (? IS NULL OR a.run_id != ?)""",
-            (exclude_run_id, exclude_run_id),
-        )
-        counts: dict[str, int] = {}
+        try:
+            rows = self._all(
+                """SELECT a.attempt_id, a.run_id, a.task_id, a.host, a.terminal_id,
+                          a.created_at, a.updated_at
+                   FROM attempts a
+                   JOIN runs r ON a.run_id = r.run_id
+                   WHERE a.status = 'running'
+                     AND r.status IN ('running', 'paused')
+                     AND (? IS NULL OR a.run_id != ?)""",
+                (exclude_run_id, exclude_run_id),
+            )
+        except sqlite3.OperationalError:
+            rows = self._all(
+                """SELECT a.attempt_id, a.run_id, '' AS task_id, a.host, '' AS terminal_id,
+                          a.created_at, a.updated_at
+                   FROM attempts a
+                   JOIN runs r ON a.run_id = r.run_id
+                   WHERE a.status = 'running'
+                     AND r.status IN ('running', 'paused')
+                     AND (? IS NULL OR a.run_id != ?)""",
+                (exclude_run_id, exclude_run_id),
+            )
+        attempts: list[dict[str, Any]] = []
         for row in rows:
             if filter_by_age:
                 ts = self._parse_attempt_timestamp(row["updated_at"])
@@ -989,6 +1002,30 @@ class Ledger:
                 if ts is None or (now_ts - ts) > max_age:
                     continue
             host = str(row["host"] or "").strip() or "local"
+            attempts.append({
+                "attempt_id": str(row["attempt_id"] or ""),
+                "run_id": str(row["run_id"] or ""),
+                "task_id": str(row["task_id"] or ""),
+                "host": host,
+                "terminal_id": str(row["terminal_id"] or "").strip(),
+                "created_at": row["created_at"],
+                "updated_at": row["updated_at"],
+            })
+        return attempts
+
+    def count_running_attempts_by_host(
+        self,
+        *,
+        exclude_run_id: str | None = None,
+        max_age_secs: float = 7200.0,
+    ) -> dict[str, int]:
+        """Count active ``running`` attempts across active runs grouped by normalized host."""
+        counts: dict[str, int] = {}
+        for item in self.list_running_attempts(
+            exclude_run_id=exclude_run_id,
+            max_age_secs=max_age_secs,
+        ):
+            host = item["host"]
             counts[host] = counts.get(host, 0) + 1
         return counts
 

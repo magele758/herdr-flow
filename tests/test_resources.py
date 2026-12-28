@@ -2655,6 +2655,113 @@ class CleanTreeAndVerifyOffloadTests(ResourceTestCase):
         self.assertTrue(res_narrow.passed)
         self.assertEqual(len(narrow.calls), 1)
 
+    def test_run_verification_sequence_bypasses_step_cache_and_restarts_on_fallback(self):
+        import shutil
+        from hflow.compute_pool import ComputePool
+        from hflow.contracts import FleetNode
+
+        sha = self._git("rev-parse", "HEAD").stdout.strip()
+        ledger = self._real_ledger()
+        resources = ResourceManager(ledger)
+        build_cmd = 'mkdir -p dist && echo built-v1 > dist/artifact.txt'
+        test_cmd = 'test "$(cat dist/artifact.txt)" = built-v1'
+
+        # 1) Local sequence with default verify_cache_enabled=True: even if Step 1 is pre-cached
+        # as a passing single check, run_verification_sequence MUST STILL execute Step 1 so Step 2
+        # sees the artifact!
+        self._write_pool(enabled=False, verify_cache_enabled=True)
+        seeded = resources.run_verification(build_cmd, str(self.repo), subject_sha=sha, use_cache=True)
+        self.assertTrue(seeded.passed)
+        shutil.rmtree(self.repo / "dist")
+        self.assertFalse((self.repo / "dist").exists())
+
+        # Sanity: single run_verification hits cache and does NOT recreate dist/artifact.txt.
+        cached_single = resources.run_verification(build_cmd, str(self.repo), subject_sha=sha, use_cache=True)
+        self.assertTrue(cached_single.cached)
+        self.assertFalse((self.repo / "dist" / "artifact.txt").exists())
+
+        # Multi-step sequence bypasses per-step cache so Step 1 executes and Step 2 passes!
+        local_seq = resources.run_verification_sequence(
+            [build_cmd, test_cmd], str(self.repo), subject_sha=sha,
+            check_ids=["shard-1", "shard-2"], use_cache=True,
+        )
+        self.assertEqual(len(local_seq), 2)
+        self.assertTrue(all(r.passed for r in local_seq), local_seq)
+        self.assertTrue(all(not r.cached for r in local_seq), local_seq)
+        self.assertEqual([r.host for r in local_seq], ["local", "local"])
+        shutil.rmtree(self.repo / "dist")
+
+        # 2) Remote offload sequence with default verify_cache_enabled=True and real ComputePool:
+        # Step 1 pre-seeded in remote cache MUST still execute inside the held remote slot.
+        remote_dir_ctx = tempfile.TemporaryDirectory()
+        self.addCleanup(remote_dir_ctx.cleanup)
+        remote_home = Path(remote_dir_ctx.name) / "seq-remote-home"
+        remote_home.mkdir()
+        remote_tmp = remote_home / "tmp"
+        remote_tmp.mkdir()
+        pool_cfg = {
+            "enabled": True, "mode": "auto", "hosts": ["remote-a"], "exclude_hosts": [],
+            "max_slots": {"remote-a": 2}, "fallback_local": True, "shard_verify": False,
+            "verify_cache_enabled": True,
+            "remote_timeout_secs": 60, "circuit_cooldown_secs": 300,
+            "min_free_mem_mb": 512, "min_free_disk_mb": 512,
+        }
+        self._write_pool(**pool_cfg)
+        node_a = FleetNode("remote-a", "remote-a", online=True, ncpu=4, mem_free_mb=4096, disk_free_mb=4096)
+
+        def run_local_ssh(argv, *, timeout=None, input=None, **kwargs):
+            env = {**os.environ, "HOME": str(remote_home), "TMPDIR": str(remote_tmp), **(kwargs.get("env") or {})}
+            for key in ("GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE", "GIT_COMMON_DIR"):
+                env.pop(key, None)
+            if argv[0] == "ssh":
+                argv = ["sh", "-c", argv[-1]]
+            return subprocess.run(
+                argv, cwd=kwargs.get("cwd"), env=env, input=input,
+                capture_output=True, timeout=max(timeout or 0, 45),
+            )
+
+        pool = ComputePool(config={"compute_pool": pool_cfg}, run_cmd=run_local_ssh)
+        with patch("hflow.compute_pool.fleet.probe_fleet", return_value=[node_a]):
+            # Seed remote cache for Step 1.
+            seeded_remote = resources.run_verification(
+                build_cmd, str(self.repo), subject_sha=sha, verify_host="remote-a",
+                compute_pool=pool, use_cache=True,
+            )
+            self.assertTrue(seeded_remote.passed, seeded_remote)
+            self.assertEqual(seeded_remote.host, "remote-a")
+            cached_remote = resources.run_verification(
+                build_cmd, str(self.repo), subject_sha=sha, verify_host="remote-a",
+                compute_pool=pool, use_cache=True,
+            )
+            self.assertTrue(cached_remote.cached)
+
+            # Now run sequence: Step 1 cleans slot & builds fresh artifact, Step 2 consumes it.
+            remote_seq = resources.run_verification_sequence(
+                [build_cmd, test_cmd], str(self.repo), subject_sha=sha, verify_host="remote-a",
+                compute_pool=pool, check_ids=["shard-1", "shard-2"], use_cache=True,
+            )
+            self.assertEqual(len(remote_seq), 2)
+            self.assertTrue(all(r.passed for r in remote_seq), remote_seq)
+            self.assertTrue(all(not r.cached for r in remote_seq), remote_seq)
+            self.assertEqual([r.host for r in remote_seq], ["remote-a", "remote-a"])
+
+            # 3) Remote env error at Step 2 triggers full local fallback from Step 1.
+            real_exec = pool._execute
+
+            def drop_step2(cmd, timeout, env, started, *, work_dir, node=None, slot=0, **kw):
+                if node is not None and "artifact.txt" in cmd and "mkdir" not in cmd:
+                    return pool._result(255, "ssh connection lost", started, node=node, slot=slot)
+                return real_exec(cmd, timeout, env, started, work_dir=work_dir, node=node, slot=slot, **kw)
+
+            with patch.object(pool, "_execute", side_effect=drop_step2):
+                fallback_seq = resources.run_verification_sequence(
+                    [build_cmd, test_cmd], str(self.repo), subject_sha=sha, verify_host="remote-a",
+                    compute_pool=pool, check_ids=["shard-1", "shard-2"],
+                )
+            self.assertEqual(len(fallback_seq), 2)
+            self.assertTrue(all(r.passed for r in fallback_seq), fallback_seq)
+            self.assertEqual([r.host for r in fallback_seq], ["local", "local"])
+
 
 class StaleCatalogRefreshWiringTests(ResourceTestCase):
     def test_default_stack_auto_refreshes_only_outside_worker(self):

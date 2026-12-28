@@ -451,6 +451,73 @@ ledger.reserve_quota('shared-bucket', worker, max_concurrent=2)
         self.assertEqual(self.ledger._parse_attempt_timestamp(0), 0.0)
         self.assertEqual(self.ledger._parse_attempt_timestamp("1700000000.5"), 1700000000.5)
 
+    def test_list_running_attempts_returns_metadata_and_handles_legacy_schema(self):
+        now_ts = 1_800_000_000.0
+        fresh_iso = datetime.fromtimestamp(now_ts - 60, tz=timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+        stale_iso = datetime.fromtimestamp(now_ts - 8000, tz=timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+        run_a = self.ledger.create_run(replace(self.spec, request_id=None, run_id="run-list-a"))["run_id"]
+        self.ledger.update_run_status(run_a, "running")
+        run_b = self.ledger.create_run(replace(self.spec, request_id=None, run_id="run-list-b"))["run_id"]
+        self.ledger.update_run_status(run_b, "paused")
+        run_done = self.ledger.create_run(replace(self.spec, request_id=None, run_id="run-list-done"))["run_id"]
+        self.ledger.update_run_status(run_done, "completed")
+
+        self.ledger.register_attempt(
+            run_a, "t1", "att-a1", runner="codex", host=" node-1 ", terminal_id=" hf-run-attempt-1 ", status="running",
+        )
+        self.ledger.register_attempt(
+            run_a, "t2", "att-a-stale", runner="codex", host="node-1", terminal_id="hf-stale", status="running",
+        )
+        self.ledger.register_attempt(
+            run_b, "t3", "att-b1", runner="claude", host="", terminal_id="hc-term-1", status="running",
+        )
+        self.ledger.register_attempt(
+            run_done, "t4", "att-done", runner="codex", host="node-1", terminal_id="hf-done", status="running",
+        )
+        self._force_attempt_fields("att-a1", updated_at=fresh_iso)
+        self._force_attempt_fields("att-a-stale", updated_at=stale_iso, created_at=stale_iso)
+        self._force_attempt_fields("att-b1", updated_at=fresh_iso)
+        self._force_attempt_fields("att-done", updated_at=fresh_iso)
+
+        with patch("hflow.ledger.time.time", return_value=now_ts):
+            rows = self.ledger.list_running_attempts()
+            self.assertEqual(len(rows), 2)
+            by_id = {row["attempt_id"]: row for row in rows}
+            self.assertEqual(by_id["att-a1"]["run_id"], run_a)
+            self.assertEqual(by_id["att-a1"]["task_id"], "t1")
+            self.assertEqual(by_id["att-a1"]["host"], "node-1")
+            self.assertEqual(by_id["att-a1"]["terminal_id"], "hf-run-attempt-1")
+            self.assertEqual(by_id["att-b1"]["run_id"], run_b)
+            self.assertEqual(by_id["att-b1"]["task_id"], "t3")
+            self.assertEqual(by_id["att-b1"]["host"], "local")
+            self.assertEqual(by_id["att-b1"]["terminal_id"], "hc-term-1")
+
+            excluded = self.ledger.list_running_attempts(exclude_run_id=run_a)
+            self.assertEqual([row["attempt_id"] for row in excluded], ["att-b1"])
+
+        # Legacy table without task_id / terminal_id still works without OperationalError.
+        legacy_db = self.root / "legacy_list" / "ledger.sqlite3"
+        legacy_db.parent.mkdir(parents=True, exist_ok=True)
+        with closing(sqlite3.connect(legacy_db)) as db, db:
+            db.execute("CREATE TABLE runs (run_id TEXT PRIMARY KEY, status TEXT NOT NULL)")
+            db.execute(
+                """CREATE TABLE attempts (
+                    attempt_id TEXT PRIMARY KEY, run_id TEXT NOT NULL, host TEXT,
+                    status TEXT NOT NULL, created_at TEXT, updated_at TEXT
+                )"""
+            )
+            db.execute("INSERT INTO runs VALUES ('r-old', 'running')")
+            db.execute("INSERT INTO attempts VALUES ('a-old', 'r-old', 'node-x', 'running', ?, ?)", (fresh_iso, fresh_iso))
+        legacy_ledger = Ledger(legacy_db, self.runs_root, read_only=True)
+        with patch("hflow.ledger.time.time", return_value=now_ts):
+            legacy_rows = legacy_ledger.list_running_attempts()
+            self.assertEqual(len(legacy_rows), 1)
+            self.assertEqual(legacy_rows[0]["attempt_id"], "a-old")
+            self.assertEqual(legacy_rows[0]["host"], "node-x")
+            self.assertEqual(legacy_rows[0]["task_id"], "")
+            self.assertEqual(legacy_rows[0]["terminal_id"], "")
+
     def test_claim_overlap_release_and_expiry(self):
         now = time.time()
         original = WriteClaim("c1", self.run_id, "task", "attempt", "/workspace", ["./src/hflow/"], now + 60)

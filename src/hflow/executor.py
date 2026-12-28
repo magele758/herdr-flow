@@ -14,6 +14,7 @@ import subprocess
 import tempfile
 import threading
 import time
+from collections.abc import Sequence
 from concurrent.futures import CancelledError, ThreadPoolExecutor, as_completed
 from dataclasses import replace
 from typing import Any
@@ -1474,6 +1475,7 @@ class HerdrFleetWorkerExecutor:
                 )
         handle.update(
             session_name=session,
+            terminal_id=session,
             remote_branch=remote_branch,
             remote_work_dir=remote_dir,
             remote_clone_url=clone_url,
@@ -1487,6 +1489,13 @@ class HerdrFleetWorkerExecutor:
         )
         _require_ok(launch, "Launch remote worker")
         handle["ready_file"] = launch["ready_file"]
+        attempt_id = str(getattr(identity, "attempt_id", "") or "")
+        update_fn = getattr(self.ledger, "update_attempt", None)
+        if session and attempt_id and callable(update_fn):
+            try:
+                update_fn(attempt_id, terminal_id=session)
+            except Exception:
+                pass
 
     def _build_headless_cmd(
         self,
@@ -2366,6 +2375,9 @@ class HerdrFleetWorkerExecutor:
     def run_verify(
         self, command: str, work_dir: str, *, subject_sha: str = "",
         use_cache: bool = True, log_dir: Path | None = None,
+        shard: bool | None = None, compute_pool: Any = None,
+        clean_untracked: bool = True, preserve_build_outputs: bool = False,
+        prefer_host: str = "", force_local: bool = False,
     ) -> VerifyResult:
         tracked: list[subprocess.Popen] = []
 
@@ -2377,7 +2389,39 @@ class HerdrFleetWorkerExecutor:
             return self.resources.run_verification(
                 command, work_dir, subject_sha=subject_sha,
                 use_cache=use_cache, log_dir=log_dir,
+                shard=shard, compute_pool=compute_pool,
                 stop_event=self._abort_event, on_proc=_on_proc,
+                clean_untracked=clean_untracked,
+                preserve_build_outputs=preserve_build_outputs,
+                prefer_host=prefer_host,
+                force_local=force_local,
+            )
+        finally:
+            for proc in tracked:
+                self._untrack_proc(proc)
+
+    def run_verify_sequence(
+        self, commands: Sequence[str], work_dir: str, *, subject_sha: str = "",
+        check_ids: Sequence[str] = (), use_cache: bool = False,
+        log_dir: Path | None = None, compute_pool: Any = None,
+        clean_untracked: bool = True, preserve_build_outputs: bool = False,
+        force_local: bool = False,
+    ) -> list[VerifyResult]:
+        tracked: list[subprocess.Popen] = []
+
+        def _on_proc(proc: subprocess.Popen) -> None:
+            tracked.append(proc)
+            self._track_proc(proc)
+
+        try:
+            return self.resources.run_verification_sequence(
+                commands, work_dir, subject_sha=subject_sha,
+                check_ids=check_ids, use_cache=use_cache, log_dir=log_dir,
+                compute_pool=compute_pool,
+                stop_event=self._abort_event, on_proc=_on_proc,
+                clean_untracked=clean_untracked,
+                preserve_build_outputs=preserve_build_outputs,
+                force_local=force_local,
             )
         finally:
             for proc in tracked:

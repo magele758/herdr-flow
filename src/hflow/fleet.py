@@ -849,6 +849,7 @@ def _node_from_probe(
         gpus=list(parsed["gpus"]),
         available_clis=list(parsed["clis"]),
         active_jobs=len(parsed["tmux"]),
+        active_sessions=list(parsed["tmux"]),
         git_hub_ready=bool(parsed["git_hub"]),
         max_concurrent=resolve_machine_concurrency_limit(fallback.host_alias),
         arch=str(parsed.get("arch") or ""),

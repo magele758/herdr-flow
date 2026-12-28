@@ -386,7 +386,7 @@ def _parse_pack_ui_verify(raw: dict[str, Any]) -> dict[str, Any]:
 
 
 _DELIVERY_STR_FIELDS = ("judge_slot", "target_branch", "ship_instructions", "rollback_command", "source_pack")
-_DELIVERY_BOOL_FIELDS = ("dual_for_high_risk", "notify_inbox", "notify_on_delivered")
+_DELIVERY_BOOL_FIELDS = ("dual_for_high_risk", "notify_inbox", "notify_on_delivered", "reuse_qa_verdict")
 _DELIVERY_LIST_FIELDS = (
     "required_gates", "ship_steps", "post_ship_verify", "forbid_patterns", "human_escalation_triggers",
 )
@@ -636,14 +636,18 @@ def _merge_delivery(current: DeliveryPolicy, matched: list[RulePack]) -> Deliver
     base = {**pack.delivery, "source_pack": pack.pack_id}
     merged = DeliveryPolicy.from_dict(base)
     default = DeliveryPolicy()
-    explicit = current.explicit_fields() or {
-        name for name in default.to_dict() if name != "_explicit_fields" and getattr(current, name) != getattr(default, name)
-    }
-    explicit -= {"source_pack"}
+    explicit = set(current.explicit_fields())
+    if not explicit:
+        explicit = {
+            name for name in default.to_dict() if name != "_explicit_fields" and getattr(current, name) != getattr(default, name)
+        }
+    if current.reuse_qa_verdict is not None:
+        explicit.add("reuse_qa_verdict")
+    explicit.discard("source_pack")
     for name in explicit:
         setattr(merged, name, getattr(current, name))
     merged.source_pack = pack.pack_id
-    merged._explicit_fields = tuple(sorted(merged.explicit_fields() | explicit))
+    merged._explicit_fields = tuple(sorted(set(merged.explicit_fields()) | explicit))
     return merged
 
 

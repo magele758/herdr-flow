@@ -95,6 +95,7 @@ DEFAULT_DELIVERY_MAX_FIX_ROUNDS = 2
 DEFAULT_DELIVERY_CI_TIMEOUT_SECS = 900
 DEFAULT_DELIVERY_JUDGE_TIMEOUT_SECS = 300
 DEFAULT_DELIVERY_STALE_JUDGING_SECS = 900
+DEFAULT_DELIVERY_REUSE_QA_VERDICT = True
 
 RUN_STATUSES: tuple[str, ...] = (
     "planned",
@@ -672,6 +673,8 @@ def delivery_config(config: dict[str, Any] | None = None) -> dict[str, Any]:
         elif norm_i in ("1", "true", "yes", "on"):
             notify_inbox = True
     notify_on_delivered = bool(data.get("notify_on_delivered", data.get("notifyOnDelivered", False)))
+    raw_reuse = data.get("reuse_qa_verdict", data.get("reuseQaVerdict"))
+    reuse_qa_verdict = raw_reuse if isinstance(raw_reuse, bool) else DEFAULT_DELIVERY_REUSE_QA_VERDICT
     return {
         "autonomy": autonomy,
         "default_target": default_target,
@@ -683,6 +686,7 @@ def delivery_config(config: dict[str, Any] | None = None) -> dict[str, Any]:
         "judge_timeout_secs": judge_timeout_secs,
         "notify_inbox": notify_inbox,
         "notify_on_delivered": notify_on_delivered,
+        "reuse_qa_verdict": reuse_qa_verdict,
     }
 
 
@@ -1414,6 +1418,7 @@ class DeliveryPolicy:
     notify_inbox: bool | None = None
     notify_on_delivered: bool | None = None
     source_pack: str = ""
+    reuse_qa_verdict: bool | None = None
     _explicit_fields: tuple[str, ...] = field(default=(), repr=False, compare=False)
 
     @classmethod
@@ -1544,6 +1549,12 @@ class DeliveryPolicy:
             notify_on_delivered = raw_delivered
             explicit.add("notify_on_delivered")
 
+        raw_reuse = data.get("reuseQaVerdict", data.get("reuse_qa_verdict"))
+        reuse_qa_verdict: bool | None = None
+        if isinstance(raw_reuse, bool):
+            reuse_qa_verdict = raw_reuse
+            explicit.add("reuse_qa_verdict")
+
         source_pack = str(data.get("sourcePack", data.get("source_pack", "")) or "").strip()
         return cls(
             autonomy=autonomy,
@@ -1566,6 +1577,7 @@ class DeliveryPolicy:
             notify_inbox=notify_inbox,
             notify_on_delivered=notify_on_delivered,
             source_pack=source_pack,
+            reuse_qa_verdict=reuse_qa_verdict,
             _explicit_fields=tuple(sorted(explicit)),
         )
 
@@ -1601,6 +1613,7 @@ class DeliveryPolicy:
             "human_escalation_triggers": list(self.human_escalation_triggers),
             "notify_inbox": cfg["notify_inbox"] if self.notify_inbox is None else self.notify_inbox,
             "notify_on_delivered": cfg["notify_on_delivered"] if self.notify_on_delivered is None else self.notify_on_delivered,
+            "reuse_qa_verdict": cfg["reuse_qa_verdict"] if self.reuse_qa_verdict is None else self.reuse_qa_verdict,
             "source_pack": self.source_pack,
         }
 
@@ -2663,6 +2676,7 @@ class FleetNode:
     disk_free_mb: int | None = None
     wsl_distro: str = ""
     capabilities: list[str] = field(default_factory=list)
+    active_sessions: list[str] = field(default_factory=list)
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)

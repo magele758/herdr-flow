@@ -13,10 +13,13 @@ from hflow.ledger import LedgerConflictError
 from hflow.memory import (
     MemoryValidationError,
     SharedMemory,
+    _ScopePattern,
     compare_verdicts,
+    compile_scope_matcher,
     freeze_git_snapshot,
     materialize_worktree,
     parse_strict_verdict_json,
+    path_matches_scope,
     paths_overlap,
     validate_board_dag,
 )
@@ -199,6 +202,47 @@ class ScopeAndBoardTests(unittest.TestCase):
             with self.subTest(left=left, right=right):
                 self.assertIs(paths_overlap(left, right), expected)
                 self.assertIs(paths_overlap(right, left), expected)
+
+    def test_scope_pattern_matches_path_component_semantics_and_special_filenames(self):
+        cases = [
+            (["dist/*.js"], "dist/a.js", True),
+            (["dist/*.js"], "dist/sub/a.js", False),
+            (["dist/**/bundle.js"], "dist/bundle.js", True),
+            (["dist/**/bundle.js"], "dist/a/b/bundle.js", True),
+            (["dist/**/bundle.js"], "dist/a/other.js", False),
+            (["packages/*/dist"], "packages/a/dist/x.js", True),
+            (["packages/*/dist"], "packages/a/dist", True),
+            (["packages/*/dist"], "packages/a/b/dist/x.js", False),
+            (["src/a"], "src/a", True),
+            (["src/a"], "src/a/sub.py", True),
+            (["src/a"], "src/ab", False),
+            (["generated"], "generated/ lead.txt", True),
+            (["generated"], "generated/trail.txt ", True),
+            (["generated"], "generated/a[1].txt", True),
+            (["generated"], "generated/star*.txt", True),
+            (["generated"], "generated/q?.txt", True),
+            (["generated/ lead.txt"], "generated/ lead.txt", True),
+            (["generated/ lead.txt"], "generated/lead.txt", False),
+            (["generated/trail.txt "], "generated/trail.txt ", True),
+            (["generated/trail.txt "], "generated/trail.txt", False),
+            (["generated/a[[]1].txt"], "generated/a[1].txt", True),
+            (["generated/a[*]b.txt"], "generated/a*b.txt", True),
+            (["generated/a[?]b.txt"], "generated/a?b.txt", True),
+            (["generated/a[b.txt"], "generated/a[b.txt", True),
+            ([":(icase)dist/*.js"], "dist/a.js", False),
+            ([":(icase)dist/*.js"], "DIST/A.JS", False),
+            ([], "any/path.txt", True),
+        ]
+        for patterns, rel_path, expected in cases:
+            with self.subTest(patterns=patterns, rel_path=rel_path):
+                matcher, _ = compile_scope_matcher(patterns)
+                self.assertIs(matcher.matches_path(rel_path), expected)
+                self.assertIs(path_matches_scope(rel_path, patterns), expected)
+
+        matcher = _ScopePattern(["dist"])
+        for invalid in ("", "/dist/a.js", "dist//a.js", "dist/./a.js", "dist/../a.js", "dist/a\x00b"):
+            with self.subTest(invalid=invalid):
+                self.assertFalse(matcher.matches_path(invalid))
 
     def test_path_traversal_raises_even_for_exclusive_scope(self):
         for path in ("../outside", "src/../outside", "/absolute", "./C:/drive", r"src\..\outside", "", "x\0y"):

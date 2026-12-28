@@ -12,14 +12,19 @@ from types import SimpleNamespace
 import unittest
 from unittest import mock
 
-from hflow import delivery
+from hflow import cli, delivery, repo_rules
 from hflow.contracts import (
     AuditVerdict,
+    CloseoutResult,
     DeliveryPolicy,
     DeliveryResult,
     DeliveryVerdict,
     EventEmitter,
     ExecutionSpec,
+    QaPolicy,
+    UiVerifyGateResult,
+    UiVerifyPolicy,
+    VerifyResult,
 )
 from hflow.ledger import Ledger
 
@@ -2666,6 +2671,28 @@ class PrAutoMergeCiGraceTests(unittest.TestCase):
 class DeliveryQaVerdictReuseTests(unittest.TestCase):
     """Fail-closed QA-verdict reuse fast-path tests for DeliveryEngine."""
 
+    @staticmethod
+    def _isolated_env(home: Path, **extra: str) -> dict[str, str]:
+        env = {
+            "HFLOW_HOME": str(home),
+            "HFLOW_LEDGER_DB": str(home / "ledger.db"),
+            "HFLOW_WORKER": "",
+            "HFLOW_RUN_ID": "",
+            "HFLOW_TASK_ID": "",
+            "HFLOW_ATTEMPT_ID": "",
+            "HFLOW_SOUND": "0",
+            "HFLOW_DISABLE_EVOLVE": "1",
+            "CLAUDE_CONFIG_DIR": str(home / ".claude"),
+            "CODEX_HOME": str(home / ".codex"),
+            "ANTHROPIC_MODEL": "",
+            "ANTHROPIC_DEFAULT_SONNET_MODEL": "",
+            "ANTHROPIC_DEFAULT_OPUS_MODEL": "",
+            "ANTHROPIC_DEFAULT_HAIKU_MODEL": "",
+            "HFLOW_UI_VERIFY": "",
+        }
+        env.update(extra)
+        return env
+
     def _setup_clean_run(
         self,
         tmp: str,
@@ -2680,6 +2707,7 @@ class DeliveryQaVerdictReuseTests(unittest.TestCase):
         qa_family: str = "gemini",
         qa_score: float | None = 0.93,
         qa_passed: bool = True,
+        qa_verify_passed: bool = True,
         qa_decision: str = "pass",
         qa_defects: list[str] | None = None,
         qa_findings: list[dict] | None = None,
@@ -2687,16 +2715,26 @@ class DeliveryQaVerdictReuseTests(unittest.TestCase):
         qa_subject_sha: str | None = None,
         save_run: bool = True,
         run_base_sha: str | None = None,
+        resolved_mode: str = "",
+        run_summary: dict | None = None,
+        attempts: list[dict] | None = None,
+        verify_results: list[VerifyResult] | None = None,
         feature_content: str = "VALUE = 1\n",
+        feature_filename: str = "feature.py",
         ship_steps: list[str] | None = None,
+        verify_command: str = "true",
+        ui_verify: UiVerifyPolicy | None = None,
+        delivery_extra: dict | None = None,
     ) -> dict:
         home = Path(tmp) / "home"
         repo = Path(tmp) / "repo"
         work = Path(tmp) / "work"
         base_sha = _init_git_repo(repo, branch="main")
         _git(repo, "worktree", "add", "-b", "hf-feat", str(work))
-        (work / "feature.py").write_text(feature_content, encoding="utf-8")
-        _git(work, "add", "feature.py")
+        feature_file = work / feature_filename
+        feature_file.parent.mkdir(parents=True, exist_ok=True)
+        feature_file.write_text(feature_content, encoding="utf-8")
+        _git(work, "add", feature_filename)
         _git(work, "commit", "-m", "feat: add feature")
         subject_sha = _git(work, "rev-parse", "HEAD")
 
@@ -2709,12 +2747,17 @@ class DeliveryQaVerdictReuseTests(unittest.TestCase):
             policy_dict["dual_for_high_risk"] = dual_for_high_risk
         if ship_steps is not None:
             policy_dict["ship_steps"] = ship_steps
+        if delivery_extra:
+            policy_dict.update(delivery_extra)
 
-        spec = _make_spec(
-            repo,
-            risk_tier=risk_tier,
-            delivery=DeliveryPolicy.from_dict(policy_dict),
-        )
+        spec_kwargs: dict = {
+            "risk_tier": risk_tier,
+            "verify_command": verify_command,
+            "delivery": DeliveryPolicy.from_dict(policy_dict),
+        }
+        if ui_verify is not None:
+            spec_kwargs["ui_verify"] = ui_verify
+        spec = _make_spec(repo, **spec_kwargs)
         ledger = Ledger(db_path=home / "ledger.db")
         run_id = "run-qa-reuse"
         if save_run:
@@ -2722,10 +2765,30 @@ class DeliveryQaVerdictReuseTests(unittest.TestCase):
                 spec,
                 run_id=run_id,
                 base_sha=base_sha if run_base_sha is None else run_base_sha,
+                resolved_mode=resolved_mode,
             )
+            if run_summary is not None:
+                ledger.update_run_status(run_id, "awaiting_closeout", summary=run_summary)
+            for idx, att in enumerate(attempts or (), 1):
+                att_id = str(att.get("attempt_id") or f"att-author-{idx}")
+                t_id = str(att.get("task_id") or spec.task_id)
+                ledger.register_attempt(
+                    run_id,
+                    t_id,
+                    att_id,
+                    runner=str(att.get("runner") or ""),
+                    role=str(att.get("role") or "worker"),
+                    work_dir=str(att.get("work_dir") or work),
+                    branch=str(att.get("branch") or "hf-feat"),
+                    status=str(att.get("status") or "completed"),
+                )
+                if "model_family" in att and att["model_family"] is not None:
+                    ledger.update_attempt(att_id, model_family=str(att["model_family"]))
+            for idx, vr in enumerate(verify_results or (), 1):
+                ledger.save_verify_result(run_id, spec.task_id, f"att-verify-{idx}", vr)
             verdict = AuditVerdict(
                 passed=qa_passed,
-                verify_passed=True,
+                verify_passed=qa_verify_passed,
                 auditor_runner=qa_runner,
                 summary="Heterogeneous QA passed cleanly.",
                 defects=list(qa_defects or []),
@@ -2783,7 +2846,7 @@ class DeliveryQaVerdictReuseTests(unittest.TestCase):
                     "qa": {"passed": True},
                     "ui_verify": {"state": "off", "passed": True, "blocked": False},
                 }
-                with mock.patch.dict(os.environ, {"HFLOW_HOME": str(ctx["home"])}):
+                with mock.patch.dict(os.environ, self._isolated_env(ctx["home"])):
                     res = delivery.deliver_run(
                         ctx["spec"],
                         repo_path=str(ctx["repo"]),
@@ -2852,7 +2915,7 @@ class DeliveryQaVerdictReuseTests(unittest.TestCase):
             )
             emitter = EventEmitter()
             judge_fn = mock.Mock(side_effect=AssertionError("Release Judge should not be invoked"))
-            with mock.patch.dict(os.environ, {"HFLOW_HOME": str(ctx["home"])}):
+            with mock.patch.dict(os.environ, self._isolated_env(ctx["home"])):
                 res = delivery.deliver_run(
                     ctx["spec"],
                     repo_path=str(ctx["repo"]),
@@ -2969,7 +3032,7 @@ class DeliveryQaVerdictReuseTests(unittest.TestCase):
 
                 emitter = EventEmitter()
                 judge_fn = mock.Mock(side_effect=lambda *_: _ship_json(confidence=0.95))
-                with mock.patch.dict(os.environ, {"HFLOW_HOME": str(ctx["home"])}):
+                with mock.patch.dict(os.environ, self._isolated_env(ctx["home"])):
                     res = delivery.deliver_run(
                         ctx["spec"],
                         repo_path=str(ctx["repo"]),
@@ -2997,6 +3060,780 @@ class DeliveryQaVerdictReuseTests(unittest.TestCase):
                     self.assertEqual(res.status, "needs_human")
                 else:
                     self.assertEqual(res.status, "delivered", res.summary)
+
+    def test_issue1_author_evidence_scoping_and_empty_primary_runner(self) -> None:
+        cases = (
+            ("no_attempts_empty_primary_falls_back", "", None, [], "agy", "gemini", False),
+            (
+                "audit_only_run_falls_back",
+                "audit",
+                None,
+                [{"attempt_id": "att-aud", "runner": "agy", "role": "auditor", "model_family": "gemini"}],
+                "agy",
+                "gemini",
+                False,
+            ),
+            (
+                "solo_ledger_author_heterogeneous_reuses",
+                "solo",
+                None,
+                [{"attempt_id": "att-1", "runner": "codex", "role": "worker", "model_family": "openai"}],
+                "agy",
+                "gemini",
+                True,
+            ),
+            (
+                "solo_ledger_author_same_family_falls_back",
+                "solo",
+                None,
+                [{"attempt_id": "att-1", "runner": "claude", "role": "worker", "model_family": "claude"}],
+                "cursor-high",
+                "claude",
+                False,
+            ),
+            (
+                "decompose_shard_shares_auditor_family_falls_back",
+                "decompose",
+                None,
+                [
+                    {"attempt_id": "att-s1", "task_id": "s1", "runner": "codex", "role": "shard", "model_family": "openai"},
+                    {"attempt_id": "att-s2", "task_id": "s2", "runner": "agy", "role": "shard", "model_family": "gemini"},
+                ],
+                "agy",
+                "gemini",
+                False,
+            ),
+            (
+                "decompose_all_shards_heterogeneous_reuses",
+                "decompose",
+                None,
+                [
+                    {"attempt_id": "att-s1", "task_id": "s1", "runner": "codex", "role": "shard", "model_family": "openai"},
+                    {"attempt_id": "att-s2", "task_id": "s2", "runner": "claude", "role": "shard", "model_family": "claude"},
+                ],
+                "agy",
+                "gemini",
+                True,
+            ),
+            (
+                "race_scopes_to_winner_and_ignores_loser_family",
+                "race",
+                {"winner": {"attempt_id": "att-win", "task_id": "cand-1", "branch": "hf-cand-1", "runner": "codex"}},
+                [
+                    {"attempt_id": "att-win", "task_id": "cand-1", "branch": "hf-cand-1", "runner": "codex", "role": "candidate", "model_family": "openai"},
+                    {"attempt_id": "att-lose", "task_id": "cand-2", "branch": "hf-cand-2", "runner": "agy", "role": "candidate", "model_family": "gemini"},
+                ],
+                "agy",
+                "gemini",
+                True,
+            ),
+            (
+                "race_winner_same_family_as_auditor_falls_back",
+                "race",
+                {"winner": {"attempt_id": "att-win", "task_id": "cand-1", "branch": "hf-cand-1", "runner": "agy"}},
+                [
+                    {"attempt_id": "att-win", "task_id": "cand-1", "branch": "hf-cand-1", "runner": "agy", "role": "candidate", "model_family": "gemini"},
+                    {"attempt_id": "att-lose", "task_id": "cand-2", "branch": "hf-cand-2", "runner": "codex", "role": "candidate", "model_family": "openai"},
+                ],
+                "agy",
+                "gemini",
+                False,
+            ),
+            (
+                "race_winner_plus_fix_round_same_family_falls_back",
+                "race",
+                {"winner": {"attempt_id": "att-win", "task_id": "cand-1", "branch": "hf-cand-1", "runner": "codex"}},
+                [
+                    {"attempt_id": "att-win", "task_id": "cand-1", "branch": "hf-cand-1", "runner": "codex", "role": "candidate", "model_family": "openai"},
+                    {"attempt_id": "att-fix", "task_id": "cand-1", "branch": "hf-cand-1", "runner": "agy", "role": "worker", "model_family": "gemini"},
+                ],
+                "agy",
+                "gemini",
+                False,
+            ),
+        )
+        for label, mode, summary, attempts, qa_runner, qa_family, expect_reuse in cases:
+            with self.subTest(label=label), tempfile.TemporaryDirectory() as tmp:
+                ctx = self._setup_clean_run(
+                    tmp,
+                    target="local_commit",
+                    resolved_mode=mode,
+                    run_summary=summary,
+                    attempts=attempts,
+                    qa_runner=qa_runner,
+                    qa_family=qa_family,
+                )
+                emitter = EventEmitter()
+                judge_fn = mock.Mock(side_effect=lambda *_: _ship_json(confidence=0.95))
+                gates = {
+                    "verify": {"passed": True, "status": "pass"},
+                    "qa": {"passed": True},
+                    "ui_verify": {"state": "off", "blocked": False},
+                }
+                with mock.patch.dict(os.environ, self._isolated_env(ctx["home"])):
+                    res = delivery.deliver_run(
+                        ctx["spec"],
+                        repo_path=str(ctx["repo"]),
+                        work_dir=str(ctx["work"]),
+                        work_branch="hf-feat",
+                        target_branch="main",
+                        subject_sha=ctx["subject_sha"],
+                        gates=gates,
+                        primary_runner="",
+                        available_runners=["codex", "claude", "agy"],
+                        run_id=ctx["run_id"],
+                        ledger=ctx["ledger"],
+                        emitter=emitter,
+                        invoke_judge_fn=judge_fn,
+                    )
+                self.assertTrue(res.ok, res.summary)
+                judged = [ev for ev in emitter.history if ev["event"] == "delivery.judged"]
+                self.assertEqual(len(judged), 1)
+                if expect_reuse:
+                    judge_fn.assert_not_called()
+                    self.assertTrue(judged[0].get("reused_qa_verdict"))
+                else:
+                    self.assertEqual(judge_fn.call_count, 1)
+                    self.assertFalse(bool(judged[0].get("reused_qa_verdict")))
+
+    def test_issue1_unknown_mock_unrecognized_and_proxy_family_fail_closed(self) -> None:
+        cases = (
+            (
+                "author_explicit_unknown_family",
+                [{"runner": "codex", "role": "worker", "model_family": "unknown"}],
+                "",
+                "agy",
+                "gemini",
+                False,
+            ),
+            (
+                "auditor_explicit_unknown_family",
+                [{"runner": "codex", "role": "worker", "model_family": "openai"}],
+                "",
+                "agy",
+                "unknown",
+                False,
+            ),
+            (
+                "author_mock_runner",
+                [{"runner": "mock", "role": "worker", "model_family": "mock"}],
+                "",
+                "agy",
+                "gemini",
+                False,
+            ),
+            (
+                "auditor_mock_runner",
+                [{"runner": "codex", "role": "worker", "model_family": "openai"}],
+                "",
+                "mock",
+                "mock",
+                False,
+            ),
+            (
+                "author_unrecognized_cli",
+                [{"runner": "mystery-cli", "role": "worker", "model_family": ""}],
+                "",
+                "agy",
+                "gemini",
+                False,
+            ),
+            (
+                "auditor_unrecognized_cli",
+                [{"runner": "codex", "role": "worker", "model_family": "openai"}],
+                "",
+                "mystery-cli",
+                "",
+                False,
+            ),
+            (
+                "empty_auditor_runner",
+                [{"runner": "codex", "role": "worker", "model_family": "openai"}],
+                "",
+                "",
+                "gemini",
+                False,
+            ),
+            (
+                "primary_unrecognized_cli",
+                [],
+                "mystery-cli",
+                "agy",
+                "gemini",
+                False,
+            ),
+            (
+                "claude_live_unknown_proxy_on_author",
+                [{"runner": "claude", "role": "worker", "model_family": ""}],
+                "",
+                "agy",
+                "gemini",
+                True,
+            ),
+            (
+                "claude_live_unknown_proxy_on_auditor",
+                [{"runner": "codex", "role": "worker", "model_family": "openai"}],
+                "",
+                "claude",
+                "",
+                True,
+            ),
+        )
+        for label, attempts, primary_runner, qa_runner, qa_family, unknown_claude_proxy in cases:
+            with self.subTest(label=label), tempfile.TemporaryDirectory() as tmp:
+                ctx = self._setup_clean_run(
+                    tmp,
+                    target="local_commit",
+                    attempts=attempts,
+                    qa_runner=qa_runner,
+                    qa_family=qa_family,
+                )
+                extra_env: dict[str, str] = {}
+                if unknown_claude_proxy:
+                    claude_dir = ctx["home"] / ".claude"
+                    claude_dir.mkdir(parents=True, exist_ok=True)
+                    (claude_dir / "settings.json").write_text(
+                        json.dumps({"model": "proxy/internal-unknown"}),
+                        encoding="utf-8",
+                    )
+                    extra_env["CLAUDE_CONFIG_DIR"] = str(claude_dir)
+                emitter = EventEmitter()
+                judge_fn = mock.Mock(side_effect=lambda *_: _ship_json(confidence=0.95))
+                gates = {
+                    "verify": {"passed": True, "status": "pass"},
+                    "qa": {"passed": True},
+                    "ui_verify": {"state": "off", "blocked": False},
+                }
+                with mock.patch.dict(os.environ, self._isolated_env(ctx["home"], **extra_env)):
+                    res = delivery.deliver_run(
+                        ctx["spec"],
+                        repo_path=str(ctx["repo"]),
+                        work_dir=str(ctx["work"]),
+                        work_branch="hf-feat",
+                        target_branch="main",
+                        subject_sha=ctx["subject_sha"],
+                        gates=gates,
+                        primary_runner=primary_runner,
+                        available_runners=["codex", "claude", "agy"],
+                        run_id=ctx["run_id"],
+                        ledger=ctx["ledger"],
+                        emitter=emitter,
+                        invoke_judge_fn=judge_fn,
+                    )
+                self.assertEqual(judge_fn.call_count, 1, f"Expected fallback to Release Judge for {label}")
+                self.assertTrue(res.ok, res.summary)
+                judged = [ev for ev in emitter.history if ev["event"] == "delivery.judged"]
+                self.assertFalse(bool(judged[0].get("reused_qa_verdict")))
+
+    def test_issue1_cli_deliver_derives_primary_runner_and_hydrates_verify_gate(self) -> None:
+        for mode, summary, attempts, expected_runner in (
+            (
+                "race",
+                {"winner": {"attempt_id": "att-win", "runner": "codex", "branch": "hf-win"}},
+                [
+                    {"attempt_id": "att-win", "task_id": "c1", "branch": "hf-win", "runner": "codex", "role": "candidate"},
+                    {"attempt_id": "att-lose", "task_id": "c2", "branch": "hf-lose", "runner": "agy", "role": "candidate"},
+                    {"attempt_id": "att-aud", "task_id": "c1", "branch": "hf-win", "runner": "claude", "role": "auditor"},
+                ],
+                "codex",
+            ),
+            (
+                "decompose",
+                {},
+                [
+                    {"attempt_id": "att-s1", "task_id": "s1", "runner": "codex", "role": "shard"},
+                    {"attempt_id": "att-s2", "task_id": "s2", "runner": "grok", "role": "shard"},
+                    {"attempt_id": "att-aud", "task_id": "s2", "runner": "agy", "role": "auditor"},
+                ],
+                "grok",
+            ),
+        ):
+            with self.subTest(mode=mode), tempfile.TemporaryDirectory() as tmp:
+                ctx = self._setup_clean_run(
+                    tmp,
+                    target="local_commit",
+                    resolved_mode=mode,
+                    run_summary={**summary, "work_dir": str(Path(tmp) / "work"), "verified_sha": ""},
+                    attempts=attempts,
+                )
+                vr = VerifyResult(
+                    check_id="unit",
+                    command="true",
+                    subject_sha=ctx["subject_sha"],
+                    status="pass",
+                    exit_code=0,
+                )
+                ctx["ledger"].save_verify_result(ctx["run_id"], ctx["spec"].task_id, "att-v1", vr)
+                ctx["ledger"].update_run_status(
+                    ctx["run_id"],
+                    "awaiting_closeout",
+                    summary={**summary, "work_dir": str(ctx["work"]), "verified_sha": ctx["subject_sha"]},
+                )
+                delivered = DeliveryResult(
+                    delivery_id="dlv-cli", run_id=ctx["run_id"], status="delivered", ok=True, summary="ok",
+                )
+                with (
+                    mock.patch.dict(os.environ, self._isolated_env(ctx["home"])),
+                    mock.patch.object(cli.delivery, "deliver_run", return_value=delivered) as mock_deliver,
+                    mock.patch("builtins.print"),
+                ):
+                    rc = cli.main(["deliver", "--run", ctx["run_id"], "--json"])
+                self.assertEqual(rc, 0)
+                mock_deliver.assert_called_once()
+                kwargs = mock_deliver.call_args.kwargs
+                self.assertEqual(kwargs.get("primary_runner"), expected_runner)
+                self.assertIn("gates", kwargs)
+                self.assertEqual(kwargs["gates"]["verify"]["status"], "pass")
+                self.assertEqual(kwargs["gates"]["verify"]["subject_sha"], ctx["subject_sha"])
+
+    def test_issue2_git_failures_and_empty_head_fail_closed(self) -> None:
+        for mode in (
+            "head_rc1",
+            "head_empty",
+            "status_rc1",
+            "diff_rc1",
+            "diff_raises",
+            "diff_name_only_rc1",
+        ):
+            with self.subTest(mode=mode), tempfile.TemporaryDirectory() as tmp:
+                ctx = self._setup_clean_run(
+                    tmp,
+                    target="local_commit",
+                    attempts=[{"runner": "codex", "role": "worker", "model_family": "openai"}],
+                )
+                work_str = str(ctx["work"].resolve())
+                failed_once = {"hit": False}
+
+                def fake_cmd(argv, *, cwd=None, timeout=None):
+                    if cwd == work_str and argv == ["git", "rev-parse", "--verify", "HEAD"]:
+                        if mode == "head_rc1":
+                            failed_once["hit"] = True
+                            return SimpleNamespace(returncode=1, stdout="", stderr="fatal: bad HEAD")
+                        if mode == "head_empty":
+                            failed_once["hit"] = True
+                            return SimpleNamespace(returncode=0, stdout="\n", stderr="")
+                    if cwd == work_str and argv[:2] == ["git", "status"] and mode == "status_rc1" and not failed_once["hit"]:
+                        failed_once["hit"] = True
+                        return SimpleNamespace(returncode=1, stdout="", stderr="fatal: status failed")
+                    if cwd == work_str and argv[:4] == ["git", "diff", "--no-color", "--no-ext-diff"]:
+                        if mode == "diff_rc1":
+                            failed_once["hit"] = True
+                            return SimpleNamespace(returncode=1, stdout="", stderr="fatal: diff failed")
+                        if mode == "diff_raises":
+                            failed_once["hit"] = True
+                            raise RuntimeError("git diff exploded")
+                    if cwd == work_str and argv[:3] == ["git", "diff", "--name-only"] and mode == "diff_name_only_rc1":
+                        failed_once["hit"] = True
+                        return SimpleNamespace(returncode=1, stdout="", stderr="fatal: name-only failed")
+                    return subprocess.run(argv, cwd=cwd, capture_output=True, text=True, check=False)
+
+                emitter = EventEmitter()
+                judge_fn = mock.Mock(side_effect=lambda *_: _ship_json(confidence=0.95))
+                gates = {
+                    "verify": {"passed": True, "status": "pass"},
+                    "qa": {"passed": True},
+                    "ui_verify": {"state": "off", "blocked": False},
+                }
+                with mock.patch.dict(os.environ, self._isolated_env(ctx["home"])):
+                    res = delivery.deliver_run(
+                        ctx["spec"],
+                        repo_path=str(ctx["repo"]),
+                        work_dir=work_str,
+                        work_branch="hf-feat",
+                        target_branch="main",
+                        subject_sha=ctx["subject_sha"],
+                        gates=gates,
+                        primary_runner="codex",
+                        available_runners=["codex", "claude", "agy"],
+                        run_id=ctx["run_id"],
+                        ledger=ctx["ledger"],
+                        emitter=emitter,
+                        run_cmd=fake_cmd,
+                        invoke_judge_fn=judge_fn,
+                    )
+
+                self.assertTrue(failed_once["hit"], f"Injected git failure did not trigger for {mode}")
+                self.assertEqual(judge_fn.call_count, 1, f"Expected fallback to Release Judge for {mode}")
+                self.assertTrue(res.ok, res.summary)
+                judged = [ev for ev in emitter.history if ev["event"] == "delivery.judged"]
+                self.assertFalse(bool(judged[0].get("reused_qa_verdict")))
+
+    def test_issue2_multi_commit_branch_scans_full_diff_for_forbidden_patterns(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            ctx = self._setup_clean_run(
+                tmp,
+                target="local_commit",
+                feature_content="SQL = 'DROP TABLE users;'\n",
+                attempts=[{"runner": "codex", "role": "worker", "model_family": "openai"}],
+                save_run=False,
+            )
+            # Add a second benign commit on top so `git show HEAD` alone would NOT see DROP TABLE.
+            (ctx["work"] / "benign.py").write_text("# harmless comment\n", encoding="utf-8")
+            _git(ctx["work"], "add", "benign.py")
+            _git(ctx["work"], "commit", "-m", "chore: benign follow-up")
+            head_sha = _git(ctx["work"], "rev-parse", "HEAD")
+
+            ctx["ledger"].create_run(ctx["spec"], run_id=ctx["run_id"], base_sha=ctx["base_sha"])
+            ctx["ledger"].register_attempt(
+                ctx["run_id"], ctx["spec"].task_id, "att-1",
+                runner="codex", role="worker", work_dir=str(ctx["work"]), branch="hf-feat",
+            )
+            ctx["ledger"].save_verdict(
+                AuditVerdict(
+                    passed=True,
+                    verify_passed=True,
+                    auditor_runner="agy",
+                    summary="QA pass",
+                    verdict_id="vrd-multi-1",
+                    run_id=ctx["run_id"],
+                    task_id=ctx["spec"].task_id,
+                    attempt_id="att-qa-1",
+                    subject_sha=head_sha,
+                    kind="qa",
+                    decision="pass",
+                    model_family="gemini",
+                    score=0.95,
+                )
+            )
+            judge_fn = mock.Mock(side_effect=AssertionError("Release Judge should not be invoked"))
+            with mock.patch.dict(os.environ, self._isolated_env(ctx["home"])):
+                res = delivery.deliver_run(
+                    ctx["spec"],
+                    repo_path=str(ctx["repo"]),
+                    work_dir=str(ctx["work"]),
+                    work_branch="hf-feat",
+                    target_branch="main",
+                    subject_sha=head_sha,
+                    gates={
+                        "verify": {"passed": True, "status": "pass"},
+                        "qa": {"passed": True},
+                        "ui_verify": {"state": "off", "blocked": False},
+                    },
+                    primary_runner="codex",
+                    run_id=ctx["run_id"],
+                    ledger=ctx["ledger"],
+                    invoke_judge_fn=judge_fn,
+                    send_inbox_fn=lambda r: {"ok": True, "message_id": "msg_multi"},
+                )
+
+            judge_fn.assert_not_called()
+            self.assertFalse(res.ok)
+            self.assertEqual(res.status, "needs_human")
+            self.assertEqual(res.decision, "ask_human")
+            self.assertIn("forbidden_action_detected", res.verdict["escalation_reasons"])
+
+    def test_issue3_exact_audit_probe_and_individual_strict_gate_failures(self) -> None:
+        cases = (
+            "exact_audit_probe",
+            "missing_verify_gate",
+            "empty_closeout_dict",
+            "closeout_result_failed",
+            "rule_report_pending_gate",
+            "verify_result_not_run",
+            "ui_verify_missing",
+            "ui_verify_stale",
+            "ui_verify_inconclusive",
+            "verdict_verify_passed_false",
+            "newer_low_confidence_verdict",
+            "newer_failing_ledger_verify",
+            "missing_ui_verify_when_always_mode",
+        )
+        for case in cases:
+            with self.subTest(case=case), tempfile.TemporaryDirectory() as tmp:
+                setup_kwargs: dict = {
+                    "target": "local_commit",
+                    "attempts": [{"runner": "codex", "role": "worker", "model_family": "openai"}],
+                }
+                if case in ("exact_audit_probe", "verdict_verify_passed_false"):
+                    setup_kwargs["qa_verify_passed"] = False
+                if case == "missing_ui_verify_when_always_mode":
+                    setup_kwargs["ui_verify"] = UiVerifyPolicy(mode="always")
+                    setup_kwargs["feature_filename"] = "src/App.tsx"
+                    setup_kwargs["feature_content"] = "export const App = () => <div />;\n"
+
+                ctx = self._setup_clean_run(tmp, **setup_kwargs)
+                gates: dict = {
+                    "verify": {"passed": True, "status": "pass"},
+                    "qa": {"passed": True},
+                    "ui_verify": {"state": "off", "blocked": False},
+                }
+
+                if case == "exact_audit_probe":
+                    gates = {"closeout": {}}
+                elif case == "missing_verify_gate":
+                    gates.pop("verify", None)
+                elif case == "empty_closeout_dict":
+                    gates["closeout"] = {}
+                elif case == "closeout_result_failed":
+                    gates["closeout"] = CloseoutResult(ok=False, policy="auto_merge", status="failed")
+                elif case == "rule_report_pending_gate":
+                    gates["closeout"] = repo_rules.RuleEvaluationReport(
+                        repo=repo_rules.RepoIdentity(str(ctx["repo"]), str(ctx["repo"])),
+                        stage="closeout",
+                        status="pending_gate",
+                        passed=True,
+                        blocked=False,
+                    )
+                elif case == "verify_result_not_run":
+                    gates["verify"] = VerifyResult(
+                        check_id="unit", command="true", subject_sha=ctx["subject_sha"], status="not_run",
+                    )
+                elif case == "ui_verify_missing":
+                    gates["ui_verify"] = UiVerifyGateResult(state="missing", blocked=True)
+                elif case == "ui_verify_stale":
+                    gates["ui_verify"] = UiVerifyGateResult(state="stale", blocked=False)
+                elif case == "ui_verify_inconclusive":
+                    gates["ui_verify"] = UiVerifyGateResult(state="inconclusive", blocked=False)
+                elif case == "newer_low_confidence_verdict":
+                    ctx["ledger"].save_verdict(
+                        AuditVerdict(
+                            passed=True,
+                            verify_passed=True,
+                            auditor_runner="claude",
+                            summary="Newer lower-confidence audit",
+                            verdict_id="vrd-low-conf",
+                            run_id=ctx["run_id"],
+                            task_id=ctx["spec"].task_id,
+                            attempt_id="att-qa-2",
+                            subject_sha=ctx["subject_sha"],
+                            kind="qa",
+                            decision="pass",
+                            model_family="claude",
+                            score=0.72,
+                        )
+                    )
+                elif case == "newer_failing_ledger_verify":
+                    ctx["ledger"].save_verify_result(
+                        ctx["run_id"],
+                        ctx["spec"].task_id,
+                        "att-v1",
+                        VerifyResult(
+                            check_id="unit",
+                            command="true",
+                            subject_sha=ctx["subject_sha"],
+                            status="fail",
+                            exit_code=1,
+                        ),
+                    )
+                elif case == "missing_ui_verify_when_always_mode":
+                    gates.pop("ui_verify", None)
+
+                emitter = EventEmitter()
+                judge_fn = mock.Mock(side_effect=lambda *_: _ship_json(confidence=0.95))
+                with mock.patch.dict(os.environ, self._isolated_env(ctx["home"])):
+                    res = delivery.deliver_run(
+                        ctx["spec"],
+                        repo_path=str(ctx["repo"]),
+                        work_dir=str(ctx["work"]),
+                        work_branch="hf-feat",
+                        target_branch="main",
+                        subject_sha=ctx["subject_sha"],
+                        gates=gates,
+                        primary_runner="codex",
+                        available_runners=["codex", "claude", "agy"],
+                        run_id=ctx["run_id"],
+                        ledger=ctx["ledger"],
+                        emitter=emitter,
+                        invoke_judge_fn=judge_fn,
+                        send_inbox_fn=lambda r: {"ok": True, "message_id": "msg_gate"},
+                    )
+
+                judged = [ev for ev in emitter.history if ev["event"] == "delivery.judged"]
+                self.assertEqual(len(judged), 1)
+                self.assertFalse(bool(judged[0].get("reused_qa_verdict")))
+                if case == "verify_result_not_run":
+                    # Hard-gate pre-check inside run_release_judge short-circuits before LLM invocation.
+                    judge_fn.assert_not_called()
+                    self.assertFalse(res.ok)
+                    self.assertEqual(res.status, "needs_human")
+                    self.assertIn("hard_gate_failed", res.verdict["escalation_reasons"])
+                else:
+                    self.assertEqual(judge_fn.call_count, 1, f"Expected fallback to Release Judge for {case}")
+                    if case in ("closeout_result_failed", "ui_verify_missing"):
+                        self.assertEqual(res.status, "needs_human")
+
+    def test_issue3_positive_cli_like_flow_hydrates_ledger_verify_and_auto_ui_gate(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            ctx = self._setup_clean_run(
+                tmp,
+                target="local_commit",
+                attempts=[{"runner": "codex", "role": "worker", "model_family": "openai"}],
+            )
+            ctx["ledger"].save_verify_result(
+                ctx["run_id"],
+                ctx["spec"].task_id,
+                "att-verify-1",
+                VerifyResult(
+                    check_id="unit",
+                    command="true",
+                    subject_sha=ctx["subject_sha"],
+                    status="pass",
+                    exit_code=0,
+                ),
+            )
+            emitter = EventEmitter()
+            judge_fn = mock.Mock(side_effect=AssertionError("Release Judge should not be invoked"))
+            with mock.patch.dict(os.environ, self._isolated_env(ctx["home"])):
+                res = delivery.deliver_run(
+                    ctx["spec"],
+                    repo_path=str(ctx["repo"]),
+                    work_dir=str(ctx["work"]),
+                    work_branch="hf-feat",
+                    target_branch="main",
+                    subject_sha=ctx["subject_sha"],
+                    gates={},
+                    primary_runner="",
+                    run_id=ctx["run_id"],
+                    ledger=ctx["ledger"],
+                    emitter=emitter,
+                    invoke_judge_fn=judge_fn,
+                )
+
+            judge_fn.assert_not_called()
+            self.assertTrue(res.ok, res.summary)
+            self.assertEqual(res.status, "delivered")
+            judged = [ev for ev in emitter.history if ev["event"] == "delivery.judged"]
+            self.assertEqual(len(judged), 1)
+            self.assertTrue(judged[0].get("reused_qa_verdict"))
+
+    def test_issue4_spec_reuse_qa_verdict_roundtrip_overlay_and_strict_bool_parsing(self) -> None:
+        self.assertIsNone(delivery._extract_reuse_qa_verdict({"reuse_qa_verdict": "false"}))
+        self.assertIsNone(delivery._extract_reuse_qa_verdict({"reuseQaVerdict": "false"}))
+        self.assertIs(delivery._extract_reuse_qa_verdict({"reuse_qa_verdict": False}), False)
+        self.assertIs(delivery._extract_reuse_qa_verdict({"reuseQaVerdict": True}), True)
+        self.assertIsNone(DeliveryPolicy.from_dict({"reuse_qa_verdict": "false"}).reuse_qa_verdict)
+
+        for key in ("reuse_qa_verdict", "reuseQaVerdict"):
+            with self.subTest(key=key), tempfile.TemporaryDirectory() as tmp:
+                ctx = self._setup_clean_run(
+                    tmp,
+                    target="local_commit",
+                    attempts=[{"runner": "codex", "role": "worker", "model_family": "openai"}],
+                )
+                spec = ExecutionSpec.from_dict({
+                    "version": "3.0",
+                    "repoPath": str(ctx["repo"]),
+                    "taskId": ctx["spec"].task_id,
+                    "title": "Disable reuse via spec",
+                    "verifyCommand": "true",
+                    "delivery": {"autonomy": "judge", "target": "local_commit", key: False},
+                })
+                self.assertIs(spec.delivery.reuse_qa_verdict, False)
+                self.assertIn("reuse_qa_verdict", spec.delivery.explicit_fields())
+
+                # Survives to_dict() -> from_dict() -> cli._overlay_delivery()
+                reloaded = ExecutionSpec.from_dict(spec.to_dict())
+                self.assertIs(reloaded.delivery.reuse_qa_verdict, False)
+                self.assertIn("reuse_qa_verdict", reloaded.delivery.explicit_fields())
+                overlaid = cli._overlay_delivery(reloaded.delivery, target="local_commit", notify_inbox=False)
+                self.assertIs(overlaid.reuse_qa_verdict, False)
+                self.assertIn("reuse_qa_verdict", overlaid.explicit_fields())
+                reloaded.delivery = overlaid
+
+                emitter = EventEmitter()
+                judge_fn = mock.Mock(side_effect=lambda *_: _ship_json(confidence=0.95))
+                with mock.patch.dict(os.environ, self._isolated_env(ctx["home"])):
+                    res = delivery.deliver_run(
+                        reloaded,
+                        repo_path=str(ctx["repo"]),
+                        work_dir=str(ctx["work"]),
+                        work_branch="hf-feat",
+                        target_branch="main",
+                        subject_sha=ctx["subject_sha"],
+                        gates={
+                            "verify": {"passed": True, "status": "pass"},
+                            "qa": {"passed": True},
+                            "ui_verify": {"state": "off", "blocked": False},
+                        },
+                        primary_runner="codex",
+                        available_runners=["codex", "claude", "agy"],
+                        run_id=ctx["run_id"],
+                        ledger=ctx["ledger"],
+                        emitter=emitter,
+                        invoke_judge_fn=judge_fn,
+                    )
+                self.assertEqual(judge_fn.call_count, 1)
+                self.assertTrue(res.ok, res.summary)
+                judged = [ev for ev in emitter.history if ev["event"] == "delivery.judged"]
+                self.assertFalse(bool(judged[0].get("reused_qa_verdict")))
+
+    def test_issue4_reuse_qa_verdict_precedence_matrix_with_real_rule_pack(self) -> None:
+        # Precedence: default (True) < config.json < repo rule pack < explicit spec
+        matrix = (
+            ("default_true", None, None, None, True),
+            ("config_false_overrides_default", False, None, None, False),
+            ("config_nonbool_string_ignored_uses_default", "false", None, None, True),
+            ("pack_true_overrides_config_false", False, True, None, True),
+            ("pack_false_overrides_config_true", True, False, None, False),
+            ("pack_omitted_inherits_config_false", False, "omit", None, False),
+            ("spec_false_overrides_pack_true", True, True, False, False),
+            ("spec_true_overrides_pack_false_and_config_false", False, False, True, True),
+        )
+        for label, cfg_val, pack_val, spec_val, expect_reuse in matrix:
+            with self.subTest(label=label), tempfile.TemporaryDirectory() as tmp:
+                spec_extra = {"reuse_qa_verdict": spec_val} if spec_val is not None else None
+                ctx = self._setup_clean_run(
+                    tmp,
+                    target="local_commit",
+                    attempts=[{"runner": "codex", "role": "worker", "model_family": "openai"}],
+                    delivery_extra=spec_extra,
+                )
+                ctx["home"].mkdir(parents=True, exist_ok=True)
+                if cfg_val is not None:
+                    (ctx["home"] / "config.json").write_text(
+                        json.dumps({"delivery": {"reuse_qa_verdict": cfg_val}}),
+                        encoding="utf-8",
+                    )
+                if pack_val is not None:
+                    pack_dir = ctx["home"] / "rules" / "repo-pack"
+                    pack_dir.mkdir(parents=True, exist_ok=True)
+                    pack_delivery: dict = {"autonomy": "judge", "target": "local_commit"}
+                    if pack_val != "omit":
+                        pack_delivery["reuse_qa_verdict"] = pack_val
+                    (pack_dir / "rule.json").write_text(
+                        json.dumps({
+                            "pack_id": "repo-pack",
+                            "title": "Repo Pack",
+                            "match": {"repo_names": [ctx["repo"].name]},
+                            "delivery": pack_delivery,
+                        }),
+                        encoding="utf-8",
+                    )
+                    # Verify real rule pack loads cleanly via repo_rules.load_rule_packs.
+                    loaded = repo_rules.load_rule_packs(ctx["home"])
+                    self.assertEqual([p.pack_id for p in loaded], ["repo-pack"])
+
+                emitter = EventEmitter()
+                judge_fn = mock.Mock(side_effect=lambda *_: _ship_json(confidence=0.95))
+                with mock.patch.dict(os.environ, self._isolated_env(ctx["home"])):
+                    res = delivery.deliver_run(
+                        ctx["spec"],
+                        repo_path=str(ctx["repo"]),
+                        work_dir=str(ctx["work"]),
+                        work_branch="hf-feat",
+                        target_branch="main",
+                        subject_sha=ctx["subject_sha"],
+                        gates={
+                            "verify": {"passed": True, "status": "pass"},
+                            "qa": {"passed": True},
+                            "ui_verify": {"state": "off", "blocked": False},
+                        },
+                        primary_runner="codex",
+                        available_runners=["codex", "claude", "agy"],
+                        run_id=ctx["run_id"],
+                        ledger=ctx["ledger"],
+                        emitter=emitter,
+                        invoke_judge_fn=judge_fn,
+                    )
+                self.assertTrue(res.ok, res.summary)
+                judged = [ev for ev in emitter.history if ev["event"] == "delivery.judged"]
+                self.assertEqual(len(judged), 1)
+                if expect_reuse:
+                    judge_fn.assert_not_called()
+                    self.assertTrue(judged[0].get("reused_qa_verdict"), f"Expected reuse for {label}")
+                else:
+                    self.assertEqual(judge_fn.call_count, 1, f"Expected Release Judge fallback for {label}")
+                    self.assertFalse(bool(judged[0].get("reused_qa_verdict")), f"Unexpected reuse for {label}")
 
 
 if __name__ == "__main__":

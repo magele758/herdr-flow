@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from collections import deque
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Mapping, Sequence
 from concurrent.futures import CancelledError, FIRST_COMPLETED, Future, ThreadPoolExecutor, wait as wait_futures
 from contextlib import nullcontext
 from dataclasses import dataclass, field, replace
@@ -340,7 +340,7 @@ def _mirror_allowed_untracked(
     dest_dir: str | Path,
     allowed_paths: list[str] | tuple[str, ...],
 ) -> bool:
-    """Mirror untracked/gitignored artifacts matching allowed_paths into a review clone."""
+    """Mirror gitignored artifacts matching allowed_paths into a review clone."""
     if not allowed_paths:
         return False
     src_root = Path(source_dir).resolve()
@@ -348,21 +348,49 @@ def _mirror_allowed_untracked(
     if src_root == dst_root or not _is_repository(str(src_root)):
         return False
     skip_dirs = frozenset({".hflow", ".agent-state", "__pycache__", ".pytest_cache"})
-    has_artifacts = False
-    seen_rel: set[str] = set()
+
+    compiled_rules: list[tuple[memory_module._ScopePattern, set[str], str]] = []
     for raw_pattern in allowed_paths:
-        raw = str(raw_pattern or "").strip().replace("\\", "/")
-        if not raw or "\x00" in raw or raw in (".", "./"):
+        if not isinstance(raw_pattern, str):
             continue
-        stripped = raw.rstrip("/")
-        if not stripped or stripped == "." or stripped.startswith("/"):
+        try:
+            normalized_list = memory_module._normalize_paths([raw_pattern])
+        except memory_module.MemoryValidationError:
             continue
-        parts = Path(stripped).parts
-        if any(part == ".." for part in parts) or parts[0] == ".git":
+        if not normalized_list:
+            # Whole-repo scope ('.' / './') is intentionally skipped to avoid mirroring unrelated trees.
             continue
-        is_glob = any(ch in raw for ch in ("*", "?", "["))
-        if not is_glob:
-            src_candidate = src_root / stripped
+        pattern = normalized_list[0]
+        parts = pattern.split("/")
+        if not parts or parts[0] == ".git":
+            continue
+        literal_parts: list[str] = []
+        for part in parts:
+            if any(ch in part for ch in ("*", "?", "[")):
+                break
+            literal_parts.append(part)
+        literal_prefix = "/".join(literal_parts)
+        compiled_rules.append((memory_module._ScopePattern([pattern]), set(parts), literal_prefix))
+
+    if not compiled_rules:
+        return False
+
+    queries: list[list[str]] = []
+    has_unprefixed = any(not prefix for _, _, prefix in compiled_rules)
+    if has_unprefixed:
+        all_explicit: set[str] = set()
+        for _, explicit_parts, _ in compiled_rules:
+            all_explicit.update(explicit_parts)
+        excludes = [f":(exclude,literal){d}" for d in sorted(skip_dirs - all_explicit)]
+        queries.append([".", *excludes])
+    else:
+        seen_prefixes: set[str] = set()
+        for _, _, prefix in compiled_rules:
+            if prefix in seen_prefixes:
+                continue
+            seen_prefixes.add(prefix)
+            prefix_parts = prefix.split("/")
+            src_candidate = src_root / Path(*prefix_parts)
             if not src_candidate.exists() and not src_candidate.is_symlink():
                 continue
             try:
@@ -371,25 +399,46 @@ def _mirror_allowed_untracked(
                 continue
             if not resolved_cand.is_relative_to(src_root):
                 continue
-            pathspec = f":(literal){stripped}"
-        else:
-            pathspec = raw
-        listing = _git(str(src_root), "ls-files", "--others", "-z", "--", pathspec)
+            queries.append([f":(literal){prefix}"])
+
+    if not queries:
+        return False
+
+    has_artifacts = False
+    seen_rel: set[str] = set()
+    for pathspecs in queries:
+        listing = subprocess.run(
+            [
+                "git", "--no-optional-locks", "-C", str(src_root),
+                "ls-files", "--others", "--ignored", "--exclude-standard", "-z",
+                "--", *pathspecs,
+            ],
+            env=memory_module._git_env(),
+            stdin=subprocess.DEVNULL, text=False, capture_output=True, check=False,
+        )
         if listing.returncode != 0 or not listing.stdout:
             continue
-        explicit_parts = set(parts)
-        for entry in listing.stdout.split("\x00"):
-            rel = entry.strip().replace("\\", "/")
-            if not rel or rel in seen_rel or "\x00" in rel:
+        for raw_entry in listing.stdout.split(b"\x00"):
+            if not raw_entry:
                 continue
-            rel_path = Path(rel)
-            if rel_path.is_absolute() or any(p == ".." for p in rel_path.parts):
+            rel = os.fsdecode(raw_entry)
+            if not rel or rel in seen_rel or "\x00" in rel or rel.startswith("/"):
                 continue
-            if rel_path.parts[0] == ".git":
+            rel_parts = rel.split("/")
+            if any(p in ("", ".", "..", ".git") for p in rel_parts):
                 continue
-            if any(p in skip_dirs and p not in explicit_parts for p in rel_path.parts[:-1]):
+            matched = False
+            for matcher, explicit_parts, _ in compiled_rules:
+                if not matcher.matches_path(rel):
+                    continue
+                if any(p in skip_dirs and p not in explicit_parts for p in rel_parts[:-1]):
+                    continue
+                matched = True
+                break
+            if not matched:
                 continue
             seen_rel.add(rel)
+            rel_path = Path(*rel_parts)
             src_file = src_root / rel_path
             if src_file.is_dir() and not src_file.is_symlink():
                 continue
@@ -405,7 +454,7 @@ def _mirror_allowed_untracked(
             # Reject any symlink escape along the destination path before mkdir or copy.
             escaped = False
             cursor = dst_root
-            for part in rel_path.parts:
+            for part in rel_parts:
                 cursor = cursor / part
                 if cursor.exists() or cursor.is_symlink():
                     try:
@@ -1031,6 +1080,139 @@ class FormationOrchestrator:
         except Exception:
             return {}
         return _merge_host_counts(counts, None) if isinstance(counts, Mapping) else {}
+
+    def _external_running_attempts(self) -> list[dict[str, Any]] | None:
+        lister = getattr(self.ledger, "list_running_attempts", None)
+        if not callable(lister):
+            return None
+        try:
+            attempts = lister(exclude_run_id=self.run_id or None)
+        except Exception:
+            return None
+        if not isinstance(attempts, list):
+            return None
+        return [dict(item) for item in attempts if isinstance(item, Mapping)]
+
+    @staticmethod
+    def _node_host_keys(node: FleetNode) -> set[str]:
+        keys = {
+            str(key or "").strip().lower()
+            for key in (node.host_alias, node.id)
+            if str(key or "").strip()
+        }
+        if node.is_local:
+            keys.add("local")
+        return keys
+
+    def _reconciled_external_jobs(
+        self,
+        node: FleetNode,
+        external_attempts: list[dict[str, Any]] | None,
+        external_counts: Mapping[str, int],
+    ) -> int:
+        host_keys = self._node_host_keys(node)
+        probed_sessions = {
+            str(s).strip()
+            for s in (getattr(node, "active_sessions", None) or ())
+            if str(s).strip()
+        }
+        probed_total = max(max(0, int(node.active_jobs or 0)), len(probed_sessions))
+
+        if external_attempts is not None:
+            identified_tmux: set[str] = set()
+            unidentified = 0
+            non_tmux = 0
+            for item in external_attempts:
+                host = (str(item.get("host") or "").strip() or "local").lower()
+                if host not in host_keys:
+                    continue
+                raw_tid = str(item.get("terminal_id") or "").strip()
+                if not raw_tid:
+                    unidentified += 1
+                    continue
+                tid = raw_tid
+                if ":" in tid:
+                    prefix, rest = tid.split(":", 1)
+                    if prefix.strip().lower() in host_keys and rest.strip().startswith("hf-"):
+                        tid = rest.strip()
+                if tid.startswith("hf-"):
+                    identified_tmux.add(tid)
+                else:
+                    non_tmux += 1
+            matched = len(probed_sessions & identified_tmux)
+            unmatched_named = len(probed_sessions - identified_tmux)
+            extra_identified = len(identified_tmux - probed_sessions)
+            unnamed_probed = max(0, probed_total - len(probed_sessions))
+            if not node.is_local:
+                remaining_unidentified = max(0, unidentified - unmatched_named)
+                return matched + unmatched_named + max(unnamed_probed, extra_identified + remaining_unidentified) + non_tmux
+            return matched + unmatched_named + unnamed_probed + extra_identified + non_tmux + unidentified
+
+        ext_count = 0
+        for host, count in external_counts.items():
+            if (str(host or "").strip() or "local").lower() in host_keys:
+                try:
+                    ext_count += max(0, int(count))
+                except (TypeError, ValueError):
+                    pass
+        if not node.is_local:
+            return max(probed_total, ext_count)
+        return probed_total + ext_count
+
+    def _compute_wave_budget(self, *, shared: bool = False) -> int:
+        external_attempts = self._external_running_attempts()
+        external_counts = {} if external_attempts is not None else self._external_running_by_host()
+        turbo = self._is_turbo()
+
+        def _local_external() -> int:
+            local_node = next((n for n in (self.fleet_nodes or ()) if n.is_local), None)
+            if local_node is not None:
+                return self._reconciled_external_jobs(local_node, external_attempts, external_counts)
+            if external_attempts is not None:
+                return sum(
+                    1 for item in external_attempts
+                    if (str(item.get("host") or "").strip() or "local").lower() == "local"
+                )
+            return sum(
+                val for key, val in external_counts.items()
+                if (str(key or "").strip() or "local").lower() == "local"
+            )
+
+        if self.fleet_nodes:
+            if shared:
+                return max(1, self._machine_limit("local", local=True) - _local_external())
+            target = (self.spec.fleet.target_host or "auto").strip()
+            if target.lower() != "auto":
+                target_nodes = self._target_fleet_nodes()
+                node = next((n for n in target_nodes if n.online), None) or next(iter(target_nodes), None)
+                if node is not None:
+                    reconciled = self._reconciled_external_jobs(node, external_attempts, external_counts)
+                    return max(1, self._machine_limit(node.host_alias, local=node.is_local) - reconciled)
+                ext_target = (
+                    sum(
+                        1 for item in external_attempts
+                        if (str(item.get("host") or "").strip() or "local").lower() == target.lower()
+                    )
+                    if external_attempts is not None
+                    else sum(
+                        val for key, val in external_counts.items()
+                        if (str(key or "").strip() or "local").lower() == target.lower()
+                    )
+                )
+                return max(1, self._machine_limit(target, local=target.lower() == "local") - ext_target)
+            nodes = self._target_fleet_nodes() if turbo else self.fleet_nodes
+            online_nodes = [n for n in nodes if n.online]
+            if online_nodes:
+                total = sum(
+                    max(
+                        0,
+                        self._machine_limit(n.host_alias, local=n.is_local)
+                        - self._reconciled_external_jobs(n, external_attempts, external_counts),
+                    )
+                    for n in online_nodes
+                )
+                return max(1, total)
+        return max(1, self._machine_limit("local", local=True) - _local_external())
 
     def _runners(self, *, preview: bool = False, readonly: bool = False) -> list[str]:
         candidates = self._candidate_ids(readonly=readonly)
@@ -1845,8 +2027,24 @@ class FormationOrchestrator:
                 if self.resources is not None and callable(getattr(self.resources, "usable_fleet_nodes", None))
                 else target_nodes
             )
-            external_running = self._external_running_by_host()
-            merged_planned = _merge_host_counts(planned_jobs, external_running)
+            external_attempts = self._external_running_attempts()
+            external_counts = {} if external_attempts is not None else self._external_running_by_host()
+            merged_planned: dict[str, int] = {}
+            for candidate_node in eligible_nodes:
+                reconciled = self._reconciled_external_jobs(candidate_node, external_attempts, external_counts)
+                delta = max(0, reconciled - max(0, int(candidate_node.active_jobs or 0)))
+                in_run = 0
+                if planned_jobs:
+                    node_keys = self._node_host_keys(candidate_node)
+                    for host_k, count in planned_jobs.items():
+                        if (str(host_k or "").strip() or "local").lower() in node_keys:
+                            try:
+                                in_run += max(0, int(count))
+                            except (TypeError, ValueError):
+                                pass
+                total_extra = in_run + delta
+                if total_extra > 0:
+                    merged_planned[candidate_node.host_alias] = total_extra
             limit_kwargs = {
                 "machine_limits": self._fleet_limits(eligible_nodes),
                 "default_limit": self.spec.fleet.default_max_concurrent,
@@ -1965,7 +2163,11 @@ class FormationOrchestrator:
         handle = attempt.handle
         attempt.telemetry_override = False
         self._capture_handle_telemetry(attempt, handle)
-        tid = handle.get("terminal_id") or handle.get("tid") if isinstance(handle, dict) else getattr(handle, "terminal_id", "")
+        tid = (
+            handle.get("terminal_id") or handle.get("tid") or handle.get("session_name")
+            if isinstance(handle, dict)
+            else getattr(handle, "terminal_id", "")
+        )
         launch_fam = str(attempt.telemetry_meta.get("model_family") or "").strip().lower()
         if launch_fam == "any":
             launch_fam = "unknown"
@@ -2977,6 +3179,185 @@ class FormationOrchestrator:
             )
         self._worker_event("verify.finished", attempt, verify=result.to_dict(), passed=result.passed)
         return result
+
+    def _verify_sequence(
+        self,
+        attempt: _Attempt,
+        commands: Sequence[str],
+        *,
+        check_ids: Sequence[str] = (),
+        deadline: float | None = None,
+        targeted: bool = False,
+        use_cache: bool = False,
+        log_dir: Any = None,
+        clean_untracked: bool = True,
+        preserve_build_outputs: bool = False,
+        force_local: bool = False,
+    ) -> VerifyResult:
+        cmd_pairs: list[tuple[str, str]] = []
+        for idx, raw_cmd in enumerate(commands, 1):
+            cmd = str(raw_cmd or "")
+            cid = (
+                str(check_ids[idx - 1])
+                if idx - 1 < len(check_ids) and str(check_ids[idx - 1]).strip()
+                else f"shard-{idx}"
+            )
+            cmd_pairs.append((cid, cmd))
+        if not cmd_pairs:
+            return VerifyResult("default", "", attempt.sha, "not_run")
+        if len(cmd_pairs) == 1:
+            cid, cmd = cmd_pairs[0]
+            return self._verify(
+                attempt,
+                cmd,
+                check_id=cid,
+                deadline=deadline,
+                targeted=targeted,
+                use_cache=use_cache,
+                log_dir=log_dir,
+                clean_untracked=clean_untracked,
+                preserve_build_outputs=preserve_build_outputs,
+                force_local=force_local,
+            )
+
+        run_seq = getattr(self.executor, "run_verify_sequence", None)
+        if self._compute_pool is not None:
+            if not callable(run_seq):
+                run_seq = getattr(self.resources, "run_verification_sequence", None)
+            else:
+                try:
+                    params = inspect.signature(run_seq).parameters
+                    if "compute_pool" not in params and not any(
+                        p.kind is inspect.Parameter.VAR_KEYWORD for p in params.values()
+                    ):
+                        run_seq = getattr(self.resources, "run_verification_sequence", None)
+                except (TypeError, ValueError):
+                    pass
+
+        if not callable(run_seq):
+            last_res: VerifyResult | None = None
+            first_host = ""
+            ran_local = False
+            for idx, (cid, cmd) in enumerate(cmd_pairs, 1):
+                if attempt.cancelled() or self._is_executor_aborted():
+                    break
+                step_opts: dict[str, Any] = {
+                    "check_id": cid,
+                    "deadline": deadline,
+                    "targeted": targeted,
+                    "use_cache": False,
+                    "log_dir": log_dir,
+                    "clean_untracked": clean_untracked if idx == 1 else False,
+                    "preserve_build_outputs": preserve_build_outputs if idx == 1 else True,
+                    "force_local": force_local or ran_local,
+                }
+                if idx > 1 and first_host and first_host.lower() != "local":
+                    step_opts["prefer_host"] = first_host
+                last_res = self._verify(attempt, cmd, **step_opts)
+                if idx == 1:
+                    first_host = str(last_res.host or "").split(",")[0].strip()
+                    ran_local = first_host.lower() == "local"
+                if not last_res.passed:
+                    break
+            return last_res or VerifyResult(cmd_pairs[0][0], cmd_pairs[0][1], attempt.sha, "not_run")
+
+        task = attempt.task
+        sha = attempt.sha
+        seq_commands = [cmd for _, cmd in cmd_pairs]
+        seq_ids = [cid for cid, _ in cmd_pairs]
+        seq_kwargs: dict[str, Any] = {
+            "subject_sha": sha,
+            "check_ids": seq_ids,
+            "use_cache": False,
+            "clean_untracked": clean_untracked,
+        }
+        if log_dir is not None:
+            seq_kwargs["log_dir"] = log_dir
+        if preserve_build_outputs:
+            seq_kwargs["preserve_build_outputs"] = True
+        if force_local:
+            seq_kwargs["force_local"] = True
+        if self._compute_pool is not None:
+            seq_kwargs["compute_pool"] = self._compute_pool
+        try:
+            accepted = inspect.signature(run_seq).parameters
+        except (TypeError, ValueError):
+            accepted = None
+        if accepted is not None and not any(
+            item.kind is inspect.Parameter.VAR_KEYWORD for item in accepted.values()
+        ):
+            seq_kwargs = {k: v for k, v in seq_kwargs.items() if k in accepted}
+
+        raw_list: list[Any] | None = None
+        exc_result: VerifyResult | None = None
+        try:
+            if deadline is None:
+                raw_list = list(run_seq(seq_commands, task.work_dir, **seq_kwargs))
+            else:
+                raw_list = list(self._before_deadline(deadline, run_seq, seq_commands, task.work_dir, **seq_kwargs))
+        except subprocess.TimeoutExpired as exc:
+            exc_result = VerifyResult(seq_ids[0], seq_commands[0], sha, "timeout", output_tail=str(exc)[-4000:])
+        except TimeoutError as exc:
+            if deadline is not None:
+                raise
+            exc_result = VerifyResult(seq_ids[0], seq_commands[0], sha, "timeout", output_tail=str(exc)[-4000:])
+        except Exception as exc:
+            exc_result = VerifyResult(seq_ids[0], seq_commands[0], sha, "error", output_tail=str(exc)[-4000:])
+
+        normalized: list[VerifyResult] = []
+        if exc_result is not None:
+            normalized.append(exc_result)
+        elif raw_list:
+            for (cid, cmd), raw in zip(cmd_pairs, raw_list):
+                status, output = _verify_result(raw)
+                if isinstance(raw, VerifyResult):
+                    res = replace(raw, check_id=cid, command=cmd, subject_sha=sha, status=status)
+                    if raw.subject_sha and raw.subject_sha != sha:
+                        res.status, res.output_tail = "error", "Verification returned a different subject SHA"
+                else:
+                    res = VerifyResult(cid, cmd, sha, status, output_tail=output[-4000:])
+                normalized.append(res)
+            if normalized and normalized[-1].passed and len(normalized) < len(cmd_pairs):
+                miss_cid, miss_cmd = cmd_pairs[len(normalized)]
+                normalized.append(VerifyResult(
+                    miss_cid, miss_cmd, sha, "error",
+                    output_tail="Verification sequence terminated before running all commands",
+                ))
+        else:
+            normalized.append(VerifyResult(
+                seq_ids[0], seq_commands[0], sha, "error",
+                output_tail="Empty verification sequence result",
+            ))
+
+        final = normalized[-1]
+        if attempt.cancelled():
+            return final
+        if final.passed and self._repo_rules and not targeted:
+            try:
+                rules = repo_rules.evaluate_repo_rules(
+                    self.repo, stage="verify", work_dir=task.work_dir,
+                    target_sha=sha, base_sha=self.base_sha, run_id=self.run_id, repo_hint=self.repo,
+                )
+                failure = "" if rules.passed else "\n".join(dict.fromkeys(
+                    [rules.summary, *(defect for item in rules.results for defect in item.defects)]))
+            except (OSError, ValueError) as exc:
+                failure = f"Repository rules: {exc}"
+            if failure:
+                final.status = "fail"
+                final.output_tail = "\n".join(filter(None, [final.output_tail, failure]))[-4000:]
+
+        for step_res in normalized:
+            self.ledger.save_verify_result(self.run_id, task.task_id, task.attempt_id, step_res)
+            if step_res.status != "not_run" and (not targeted or not step_res.passed):
+                attempt.verify_passed = None if step_res.failure_domain == "remote_env_error" else step_res.passed
+                self._record_attempt_telemetry(
+                    attempt,
+                    ok=not attempt.error,
+                    verify_passed=attempt.verify_passed,
+                    failure_domain="" if step_res.passed else step_res.failure_domain or f"verify_{step_res.status}",
+                )
+            self._worker_event("verify.finished", attempt, verify=step_res.to_dict(), passed=step_res.passed)
+        return final
 
     def _cli_usage_for_attempt(self, attempt: _Attempt) -> dict[str, Any]:
         from .ledger import parse_cli_usage_from_jsonl
@@ -5138,9 +5519,9 @@ class FormationOrchestrator:
                         attempt.task.work_dir, work_dir, task.allowed_paths,
                     )
                     checked = replace(attempt, task=replace(attempt.task, work_dir=work_dir))
-                if previous is not None:
+                if previous is not None and previous.status == "fail" and previous.failed_targets:
                     prev_base_id = (previous.check_id or "").removesuffix("-fail-first")
-                    matched: tuple[str, str] | None = None
+                    matched: tuple[int, str, str, str] | None = None
                     for index, cmd in enumerate(commands, 1):
                         targeted = build_rerun_command(cmd, previous.failed_targets)
                         if not targeted or targeted == cmd:
@@ -5148,40 +5529,62 @@ class FormationOrchestrator:
                         if not _command_matches_previous_fail_first(cmd, previous, targeted):
                             continue
                         if prev_base_id == f"shard-{index}":
-                            matched = (cmd, prev_base_id)
+                            matched = (index, cmd, prev_base_id, targeted)
                             break
                         if matched is None:
-                            matched = (cmd, f"shard-{index}")
+                            matched = (index, cmd, f"shard-{index}", targeted)
                     if matched is not None and not attempt.cancelled() and not self._is_executor_aborted():
-                        prev_base, base_id = matched
-                        rerun_opts: dict[str, Any] = {"check_id": base_id}
-                        if mirrored_local:
-                            rerun_opts["force_local"] = True
-                            rerun_opts["use_cache"] = False
-                        check = self._rerun_failed_targets(
-                            checked, prev_base, previous, **rerun_opts,
-                        )
-                        if check is not None and not attempt.cancelled() and _is_stale_fail_first_result(check):
+                        matched_index, prev_base, base_id, targeted_cmd = matched
+                        if len(commands) > 1 and matched_index > 1:
+                            prereq_cmds = [*commands[:matched_index - 1], targeted_cmd]
+                            prereq_ids = [
+                                *(f"shard-{i}" for i in range(1, matched_index)),
+                                f"{base_id}-fail-first",
+                            ]
+                            check = self._verify_sequence(
+                                checked,
+                                prereq_cmds,
+                                check_ids=prereq_ids,
+                                targeted=True,
+                                use_cache=False,
+                                clean_untracked=True,
+                                force_local=mirrored_local,
+                            )
+                        else:
+                            rerun_opts: dict[str, Any] = {"check_id": base_id}
+                            if mirrored_local:
+                                rerun_opts["force_local"] = True
+                                rerun_opts["use_cache"] = False
+                            check = self._rerun_failed_targets(
+                                checked, prev_base, previous, **rerun_opts,
+                            )
+                        if (
+                            check is not None
+                            and not attempt.cancelled()
+                            and (check.check_id or "").endswith("-fail-first")
+                            and _is_stale_fail_first_result(check)
+                        ):
                             check = None
                 if check is None or check.passed:
-                    first_host = ""
-                    for index, command in enumerate(commands, 1):
-                        if attempt.cancelled() or self._is_executor_aborted():
-                            break
-                        verify_opts: dict[str, Any] = {
-                            "check_id": f"shard-{index}",
-                            "clean_untracked": index == 1,
-                        }
-                        if index > 1 and first_host and first_host.lower() != "local":
-                            verify_opts["prefer_host"] = first_host
-                        if mirrored_local:
-                            verify_opts["force_local"] = True
-                            verify_opts["use_cache"] = False
-                        check = self._verify(checked, command, **verify_opts)
-                        if index == 1:
-                            first_host = str(check.host or "").split(",")[0].strip()
-                        if not check.passed:
-                            break
+                    if not (attempt.cancelled() or self._is_executor_aborted()):
+                        if len(commands) == 1:
+                            verify_opts: dict[str, Any] = {
+                                "check_id": "shard-1",
+                                "clean_untracked": True,
+                            }
+                            if mirrored_local:
+                                verify_opts["force_local"] = True
+                                verify_opts["use_cache"] = False
+                            check = self._verify(checked, commands[0], **verify_opts)
+                        else:
+                            check = self._verify_sequence(
+                                checked,
+                                commands,
+                                check_ids=[f"shard-{i}" for i in range(1, len(commands) + 1)],
+                                use_cache=False,
+                                clean_untracked=True,
+                                force_local=mirrored_local,
+                            )
                 with attempt.cleanup_lock:
                     if check is not None and not attempt.cancelled() and not self._is_executor_aborted():
                         attempt.verification = check
@@ -5194,35 +5597,7 @@ class FormationOrchestrator:
             return check
 
         def _wave_budget() -> int:
-            external = self._external_running_by_host()
-            external_local = external.get("local", 0)
-
-            def _node_external(node: FleetNode) -> int:
-                keys = {node.host_alias, node.id}
-                if node.is_local:
-                    keys.add("local")
-                return sum(external.get(key, 0) for key in keys)
-
-            if self.fleet_nodes:
-                if shared:
-                    return max(1, self._machine_limit("local") - external_local)
-                target = (self.spec.fleet.target_host or "auto").strip()
-                if target.lower() != "auto":
-                    if turbo or self.spec.fleet.local_max_concurrent_override is not None:
-                        node = next(iter(self._target_fleet_nodes()), None)
-                        if node is not None:
-                            return max(1, self._machine_limit(node.host_alias, local=node.is_local) - _node_external(node))
-                    return max(1, self._machine_limit(target) - external.get(target, 0))
-                nodes = self._target_fleet_nodes() if turbo else self.fleet_nodes
-                online_nodes = [n for n in nodes if n.online]
-                if online_nodes:
-                    total = sum(
-                        max(0, self._machine_limit(n.host_alias, local=n.is_local) - n.active_jobs - _node_external(n))
-                        for n in online_nodes
-                    )
-                    if total > 0:
-                        return total
-            return max(1, self._machine_limit("local") - external_local)
+            return self._compute_wave_budget(shared=shared)
 
         errors: dict[str, str] = {}
         infrastructure_failures: dict[str, dict[str, Any]] = {}

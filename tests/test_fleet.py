@@ -1217,6 +1217,7 @@ class ProbeNodeWslFallbackTests(unittest.TestCase):
         self.assertEqual(node.wsl_distro, "")
         self.assertEqual(node.executor_kind, "ssh_tmux")
         self.assertEqual(node.active_jobs, 1)
+        self.assertEqual(node.active_sessions, ["hf-job-1"])
         self.assertTrue(node.git_hub_ready)
         self.assertEqual(
             node.capabilities,
@@ -1700,6 +1701,25 @@ class ExecutorBundleTransportTests(unittest.TestCase):
         })
         _, _, result = self.run_worker(f"printf '%s\\n' {shlex.quote(event)}; exit 1")
         self.assertEqual(result["status"], "FAILED", result)
+
+    def test_spawn_remote_persists_session_as_terminal_id_in_handle_and_ledger(self):
+        run = self.executor.ledger.create_run(self.executor.spec, base_sha=self.base, resolved_mode="solo")
+        self.executor.ledger.update_run_status(run["run_id"], "running")
+        self.executor.ledger.register_attempt(
+            run["run_id"], "t", "att-remote-tid", runner="mock", role="worker",
+            host=self.node.id, work_dir=str(self.repo), branch="topic", status="running",
+        )
+        _, handle, result = self.run_worker(
+            "echo ok > out.txt && git add out.txt && git commit -qm ok",
+            run_id=run["run_id"], attempt_id="att-remote-tid",
+        )
+        self.assertTrue(result["ok"], result)
+        session = handle["session_name"]
+        self.assertTrue(session.startswith("hf-"))
+        self.assertEqual(handle.get("terminal_id"), session)
+        row = self.executor.ledger.get_attempt("att-remote-tid")
+        self.assertIsNotNone(row)
+        self.assertEqual(row["terminal_id"], session)
 
 
 class SyncFleetPathAndWslTests(unittest.TestCase):

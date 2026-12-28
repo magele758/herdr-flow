@@ -1030,7 +1030,7 @@ class FormationTests(unittest.TestCase):
                     result = self.orchestrator(spec, executor=executor).execute()
 
                     self.assertEqual(result["ok"], target_passes, result)
-                    expected_commands = ([smoke] if is_shard else []) + [suite, targeted]
+                    expected_commands = ([smoke, suite, smoke, targeted] if is_shard else [suite, targeted])
                     if target_passes:
                         expected_commands.extend([smoke, suite, "check"] if is_shard else [suite])
                     self.assertEqual([call[0] for call in executor.verifications], expected_commands)
@@ -2877,6 +2877,169 @@ class FormationTests(unittest.TestCase):
         bare_orch.ledger = object()
         self.assertEqual(bare_orch._external_running_by_host(), {})
 
+    def test_cross_run_remote_reconciliation_avoids_double_counting_and_respects_local_herdr(self):
+        from hflow.contracts import FleetConfig, FleetNode
+
+        def make_orch(nodes, *, target_host="auto", machine_limits=None, ledger=None):
+            spec = self.spec(
+                "decompose",
+                runners=["claude"],
+                fleet=FleetConfig(
+                    target_host=target_host,
+                    preferred_nodes=[],
+                    default_max_concurrent=2,
+                    machine_concurrency=machine_limits or {"local": 2, "node-remote": 2},
+                ),
+                subtasks=self.dag()[:2],
+            )
+            orch = self.orchestrator(spec)
+            if ledger is not None:
+                orch.ledger = ledger
+            orch.fleet_nodes = list(nodes)
+            orch._profiles["claude"] = RunnerProfile(
+                id="claude", adapter="cli", binary="claude", model_id="",
+                model_family="claude", tier="high", quota_bucket="anthropic", supports_readonly=True,
+            )
+            if ledger is None:
+                orch.run_id = self.ledger.create_run(
+                    spec, base_sha=self.base, target_ref="HEAD", resolved_mode="decompose",
+                )["run_id"]
+            return orch
+
+        other_run = self.ledger.create_run(
+            self.spec("solo", runners=["claude"]),
+            base_sha=self.base, target_ref="HEAD", resolved_mode="solo",
+        )["run_id"]
+        self.ledger.update_run_status(other_run, "running")
+
+        # 1) 2-slot remote host with active_jobs=1, active_sessions=["hf-run-attempt-1"] AND
+        #    1 matching external ledger attempt -> NOT double-counted (1 slot remains).
+        self.ledger.register_attempt(
+            other_run, "t1", "att-remote-1", runner="claude", role="worker",
+            host="node-remote", work_dir=str(self.repo), branch="b-ext-1",
+            terminal_id="hf-run-attempt-1", status="running",
+        )
+        remote_matched = FleetNode(
+            "node-remote", "node-remote", online=True, is_local=False,
+            available_clis=["claude"], active_jobs=1,
+            active_sessions=["hf-run-attempt-1"], max_concurrent=2,
+        )
+        orch1 = make_orch([remote_matched], target_host="auto")
+        self.assertEqual(orch1._compute_wave_budget(shared=False), 1)
+        picked = orch1._prepare("job-1", "claude", mode="decompose", base_sha=self.base, work_dir=str(self.repo), branch="b1")
+        self.assertEqual(picked.task.node.id, "node-remote")
+        # Explicit target_host also honors active_jobs without double-counting.
+        remote_4slot = replace(remote_matched, max_concurrent=4)
+        orch1_explicit = make_orch(
+            [remote_4slot], target_host="node-remote", machine_limits={"node-remote": 4},
+        )
+        self.assertEqual(orch1_explicit._compute_wave_budget(shared=False), 3)
+
+        # 2) Same with legacy unidentified attempt (terminal_id="") + active_jobs=1 -> still 1 remaining.
+        self.ledger.update_attempt("att-remote-1", status="completed")
+        self.ledger.register_attempt(
+            other_run, "t2", "att-remote-legacy", runner="claude", role="worker",
+            host="node-remote", work_dir=str(self.repo), branch="b-ext-2",
+            terminal_id="", status="running",
+        )
+        orch2 = make_orch([remote_matched], target_host="auto")
+        self.assertEqual(orch2._compute_wave_budget(shared=False), 1)
+        picked2 = orch2._prepare("job-2", "claude", mode="decompose", base_sha=self.base, work_dir=str(self.repo), branch="b2")
+        self.assertEqual(picked2.task.node.id, "node-remote")
+
+        # 3) 1 matched attempt + 1 foreign hf-* tmux session -> full (0 slots remaining).
+        self.ledger.update_attempt("att-remote-legacy", status="completed")
+        self.ledger.register_attempt(
+            other_run, "t3", "att-remote-3", runner="claude", role="worker",
+            host="node-remote", work_dir=str(self.repo), branch="b-ext-3",
+            terminal_id="hf-run-attempt-1", status="running",
+        )
+        remote_with_foreign = FleetNode(
+            "node-remote", "node-remote", online=True, is_local=False,
+            available_clis=["claude"], active_jobs=2,
+            active_sessions=["hf-run-attempt-1", "hf-foreign-2"], max_concurrent=2,
+        )
+        orch3 = make_orch([remote_with_foreign], target_host="auto")
+        self.assertEqual(
+            orch3._reconciled_external_jobs(remote_with_foreign, orch3._external_running_attempts(), {}),
+            2,
+        )
+        with self.assertRaisesRegex(RuntimeError, "No eligible fleet node"):
+            orch3._prepare("job-3", "claude", mode="decompose", base_sha=self.base, work_dir=str(self.repo), branch="b3")
+
+        # 4) 1 matched attempt + 1 post-probe attempt (not in active_sessions yet) -> full (0 slots).
+        self.ledger.register_attempt(
+            other_run, "t4", "att-remote-4", runner="claude", role="worker",
+            host="node-remote", work_dir=str(self.repo), branch="b-ext-4",
+            terminal_id="hf-run-attempt-2", status="running",
+        )
+        orch4 = make_orch([remote_matched], target_host="auto")
+        self.assertEqual(
+            orch4._reconciled_external_jobs(remote_matched, orch4._external_running_attempts(), {}),
+            2,
+        )
+        with self.assertRaisesRegex(RuntimeError, "No eligible fleet node"):
+            orch4._prepare("job-4", "claude", mode="decompose", base_sha=self.base, work_dir=str(self.repo), branch="b4")
+
+        # 5) Local Herdr host (active_jobs=0) with external local attempts respects local cap,
+        #    and disjoint local hf-* tmux sessions add on top of Herdr attempts.
+        self.ledger.register_attempt(
+            other_run, "t5", "att-local-hc-1", runner="claude", role="worker",
+            host="local", work_dir=str(self.repo), branch="b-loc-1",
+            terminal_id="hc-term-1", status="running",
+        )
+        local_node = FleetNode(
+            "local", "local", online=True, is_local=True,
+            available_clis=["claude"], active_jobs=0, active_sessions=[], max_concurrent=2,
+        )
+        orch5 = make_orch([local_node], target_host="local")
+        self.assertEqual(orch5._compute_wave_budget(shared=False), 1)
+        picked5 = orch5._prepare("job-5", "claude", mode="decompose", base_sha=self.base, work_dir=str(self.repo), branch="b5")
+        self.assertEqual(picked5.task.node.id, "local")
+        local_with_tmux = replace(local_node, active_jobs=1, active_sessions=["hf-local-tmux-1"])
+        orch5_full = make_orch([local_with_tmux], target_host="local")
+        self.assertEqual(
+            orch5_full._reconciled_external_jobs(local_with_tmux, orch5_full._external_running_attempts(), {}),
+            2,
+        )
+        with self.assertRaisesRegex(RuntimeError, "No eligible fleet node"):
+            orch5_full._prepare("job-5b", "claude", mode="decompose", base_sha=self.base, work_dir=str(self.repo), branch="b5b")
+
+        # 6) Minimal ledger without list_running_attempts falls back to max(probed, ext) for remote
+        #    and probed + ext for local.
+        class _CountOnlyLedger:
+            def count_running_attempts_by_host(self, *, exclude_run_id=None):
+                return {"node-remote": 1, "local": 1}
+
+        orch6 = make_orch([remote_matched, local_with_tmux], ledger=_CountOnlyLedger())
+        self.assertEqual(orch6._reconciled_external_jobs(remote_matched, None, {"node-remote": 1}), 1)
+        self.assertEqual(orch6._reconciled_external_jobs(local_with_tmux, None, {"local": 1}), 2)
+
+        # 7) _record_spawn falls back to handle['session_name'] when terminal_id/tid are absent.
+        self.ledger.update_attempt("att-remote-4", status="completed")
+        # 7a) Unnamed probed active_jobs (legacy/mock FleetNode with active_sessions=[]) also
+        #     avoids double-counting an identified remote tmux attempt in the ledger.
+        remote_unnamed = FleetNode(
+            "node-remote", "node-remote", online=True, is_local=False,
+            available_clis=["claude"], active_jobs=1, active_sessions=[], max_concurrent=2,
+        )
+        orch_unnamed = make_orch([remote_unnamed], target_host="auto")
+        self.assertEqual(
+            orch_unnamed._reconciled_external_jobs(remote_unnamed, orch_unnamed._external_running_attempts(), {}),
+            1,
+        )
+        self.assertEqual(orch_unnamed._compute_wave_budget(shared=False), 1)
+        picked_unnamed = orch_unnamed._prepare(
+            "job-unnamed", "claude", mode="decompose", base_sha=self.base, work_dir=str(self.repo), branch="b-unnamed",
+        )
+        self.assertEqual(picked_unnamed.task.node.id, "node-remote")
+
+        orch7 = make_orch([remote_matched])
+        att = orch7._prepare("job-7", "claude", mode="decompose", base_sha=self.base, work_dir=str(self.repo), branch="b7")
+        att.handle = {"session_name": "hf-fallback-session"}
+        orch7._record_spawn(att)
+        self.assertEqual(self.ledger.get_attempt(att.task.attempt_id)["terminal_id"], "hf-fallback-session")
+
     def test_shared_decompose_mirrors_gitignored_allowed_paths_and_forces_local(self):
         self.use_compute_pool(verify_cache_enabled=False)
         (self.repo / ".gitignore").write_text("generated/\ndist/\n", encoding="utf-8")
@@ -2949,36 +3112,259 @@ class FormationTests(unittest.TestCase):
         (sym_dst / "dist").symlink_to(self.repo / "dist")
         self.assertTrue(_mirror_allowed_untracked(self.repo, sym_dst, ["dist/bundle.js"]))
 
-    def test_decompose_sequential_checks_preserve_untracked_and_prefer_first_host(self):
-        self.use_compute_pool(verify_cache_enabled=False)
-        calls_by_cmd: dict[str, dict] = {}
+    def test_mirror_allowed_untracked_component_globs_raw_spaces_and_non_ignored_files(self):
+        from hflow.formations import _mirror_allowed_untracked
 
-        def fake_run_verification(command, _work_dir, **kwargs):
-            calls_by_cmd[command] = dict(kwargs)
-            if command == "build-remote":
-                return VerifyResult(check_id="shard-1", command=command, subject_sha=kwargs["subject_sha"], status="pass", host="verify-a")
-            if command == "build-local":
-                return VerifyResult(check_id="shard-1", command=command, subject_sha=kwargs["subject_sha"], status="pass", host="local")
-            return VerifyResult(check_id="shard-2", command=command, subject_sha=kwargs["subject_sha"], status="pass", host="verify-a")
+        (self.repo / ".gitignore").write_text("dist/\ngenerated/\n*.log\n__pycache__/\n", encoding="utf-8")
+        git(self.repo, "add", ".gitignore")
+        git(self.repo, "commit", "-q", "-m", "add gitignore for glob mirroring")
+        self.base = git(self.repo, "rev-parse", "HEAD")
 
-        subtasks = [
-            {"id": "remote", "paths": ["remote.txt"], "required_checks": ["build-remote", "test-remote"]},
-            {"id": "local", "paths": ["local.txt"], "required_checks": ["build-local", "test-local"]},
-        ]
-        spec = self.spec("decompose", subtasks=subtasks)
+        # Populate gitignored files across nested dirs, spaced filenames, and skipped dirs.
+        (self.repo / "dist" / "nested").mkdir(parents=True, exist_ok=True)
+        (self.repo / "dist" / "root.js").write_text("root", encoding="utf-8")
+        (self.repo / "dist" / "bundle.js").write_text("root-bundle", encoding="utf-8")
+        (self.repo / "dist" / "nested" / "leak.js").write_text("leak", encoding="utf-8")
+        (self.repo / "dist" / "nested" / "bundle.js").write_text("nested-bundle", encoding="utf-8")
+        (self.repo / "dist" / "nested" / "other.js").write_text("other", encoding="utf-8")
+        (self.repo / "generated").mkdir(parents=True, exist_ok=True)
+        (self.repo / "generated" / " lead.txt").write_text("lead-space", encoding="utf-8")
+        (self.repo / "generated" / "trail.txt ").write_text("trail-space", encoding="utf-8")
+        (self.repo / "app.log").write_text("log-content", encoding="utf-8")
+        (self.repo / "__pycache__").mkdir(parents=True, exist_ok=True)
+        (self.repo / "__pycache__" / "skip.log").write_text("skip-me", encoding="utf-8")
+        # Ordinary non-ignored untracked file.
+        (self.repo / "normal_untracked.txt").write_text("tracked-by-snapshot", encoding="utf-8")
+
+        # 1) Single-component glob dist/*.js mirrors dist/root.js and NOT dist/nested/leak.js.
+        dst_single = self.root / "dst-single-glob"
+        dst_single.mkdir()
+        self.assertTrue(_mirror_allowed_untracked(self.repo, dst_single, ["dist/*.js"]))
+        self.assertEqual((dst_single / "dist" / "root.js").read_text(encoding="utf-8"), "root")
+        self.assertFalse((dst_single / "dist" / "nested" / "leak.js").exists())
+
+        # 2) Globstar dist/**/bundle.js mirrors BOTH dist/bundle.js and dist/nested/bundle.js.
+        dst_star = self.root / "dst-globstar"
+        dst_star.mkdir()
+        self.assertTrue(_mirror_allowed_untracked(self.repo, dst_star, ["dist/**/bundle.js"]))
+        self.assertEqual((dst_star / "dist" / "bundle.js").read_text(encoding="utf-8"), "root-bundle")
+        self.assertEqual((dst_star / "dist" / "nested" / "bundle.js").read_text(encoding="utf-8"), "nested-bundle")
+        self.assertFalse((dst_star / "dist" / "nested" / "other.js").exists())
+
+        # 3) Leading and trailing spaces in filenames are preserved verbatim without stripping.
+        dst_spaces = self.root / "dst-spaces"
+        dst_spaces.mkdir()
+        self.assertTrue(_mirror_allowed_untracked(
+            self.repo, dst_spaces, ["generated/ lead.txt", "generated/trail.txt "],
+        ))
+        self.assertEqual((dst_spaces / "generated" / " lead.txt").read_text(encoding="utf-8"), "lead-space")
+        self.assertEqual((dst_spaces / "generated" / "trail.txt ").read_text(encoding="utf-8"), "trail-space")
+        self.assertFalse((dst_spaces / "generated" / "lead.txt").exists())
+        self.assertFalse((dst_spaces / "generated" / "trail.txt").exists())
+
+        # 4) Git pathspec magic strings cannot escape board rules.
+        dst_magic = self.root / "dst-magic"
+        dst_magic.mkdir()
+        self.assertFalse(_mirror_allowed_untracked(self.repo, dst_magic, [":(icase)dist/*.js", ":(icase)*.js"]))
+        self.assertEqual(list(dst_magic.iterdir()), [])
+
+        # 5) Unprefixed glob (*.log) mirrors root gitignored log while skipping __pycache__.
+        dst_unprefixed = self.root / "dst-unprefixed"
+        dst_unprefixed.mkdir()
+        self.assertTrue(_mirror_allowed_untracked(self.repo, dst_unprefixed, ["*.log"]))
+        self.assertEqual((dst_unprefixed / "app.log").read_text(encoding="utf-8"), "log-content")
+        self.assertFalse((dst_unprefixed / "__pycache__").exists())
+
+        # 6) Ordinary non-ignored untracked file does NOT trigger mirrored_local=True in shared decompose.
+        dst_normal = self.root / "dst-normal"
+        dst_normal.mkdir()
+        self.assertFalse(_mirror_allowed_untracked(self.repo, dst_normal, ["normal_untracked.txt"]))
+        (self.repo / "normal_untracked.txt").unlink()
+
+        self.use_compute_pool(verify_cache_enabled=True)
+        seen_calls: list[tuple[str, dict]] = []
+
+        def spawn_normal(task):
+            (Path(task.work_dir) / "normal_file.txt").write_text("hello", encoding="utf-8")
+
+        def spy_verify(command, work_dir, **kwargs):
+            seen_calls.append((command, dict(kwargs)))
+            if command == "check normal":
+                self.assertEqual((Path(work_dir) / "normal_file.txt").read_text(encoding="utf-8"), "hello")
+            return VerifyResult(check_id="shard-1", command=command, subject_sha=kwargs.get("subject_sha", ""), status="pass", host="remote-a")
+
+        self.executor.commit_results = False
+        self.executor.on_spawn = spawn_normal
+        spec = self.spec(
+            "decompose", isolation="shared",
+            subtasks=[{"id": "normal", "paths": ["normal_file.txt"], "required_checks": ["check normal"]}],
+        )
         orch = self.orchestrator(spec)
         with patch("hflow.compute_pool.fleet.probe_fleet", return_value=[]), \
-                patch.object(orch.resources, "run_verification", side_effect=fake_run_verification):
-            result = orch.execute()
-        self.assertEqual(result["status"], "awaiting_closeout", result)
-        self.assertIs(calls_by_cmd["build-remote"]["clean_untracked"], True)
-        self.assertNotIn("prefer_host", calls_by_cmd["build-remote"])
-        self.assertIs(calls_by_cmd["test-remote"]["clean_untracked"], False)
-        self.assertEqual(calls_by_cmd["test-remote"]["prefer_host"], "verify-a")
+                patch.object(orch.resources, "run_verification", side_effect=spy_verify):
+            res = orch.execute()
+        self.assertEqual(res["status"], "awaiting_closeout", res)
+        shard_calls = [kw for cmd, kw in seen_calls if cmd == "check normal"]
+        self.assertEqual(len(shard_calls), 1)
+        self.assertFalse(shard_calls[0].get("force_local"))
+        self.assertIsNot(shard_calls[0].get("use_cache"), False)
 
-        self.assertIs(calls_by_cmd["build-local"]["clean_untracked"], True)
-        self.assertIs(calls_by_cmd["test-local"]["clean_untracked"], False)
-        self.assertNotIn("prefer_host", calls_by_cmd["test-local"])
+    def test_decompose_sequential_checks_preserve_untracked_and_prefer_first_host(self):
+        # Keep verify_cache_enabled=True (default!) and exercise REAL ResourceManager + ComputePool.
+        pool_cfg = {
+            "enabled": True,
+            "mode": "auto",
+            "hosts": ["verify-a", "verify-b"],
+            "exclude_hosts": [],
+            "max_slots": {"verify-a": 2, "verify-b": 2},
+            "fallback_local": True,
+            "shard_verify": False,
+            "verify_cache_enabled": True,
+            "remote_timeout_secs": 60,
+            "circuit_cooldown_secs": 300,
+            "min_free_mem_mb": 512,
+            "min_free_disk_mb": 512,
+        }
+        self.use_compute_pool(**pool_cfg)
+        remote_home = self.root / "seq-hosts-home"
+        remote_home.mkdir()
+        remote_tmp = remote_home / "tmp"
+        remote_tmp.mkdir()
+
+        def run_per_host(argv, *, timeout=None, input=None, **kwargs):
+            env = {**os.environ, "TMPDIR": str(remote_tmp), **(kwargs.get("env") or {})}
+            for key in ("GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE", "GIT_COMMON_DIR"):
+                env.pop(key, None)
+            if argv[0] == "ssh":
+                remote_host = argv[-2]
+                host_home = remote_home / remote_host
+                host_home.mkdir(parents=True, exist_ok=True)
+                env["HOME"] = str(host_home)
+                argv = ["sh", "-c", argv[-1]]
+            else:
+                env["HOME"] = str(remote_home)
+            return subprocess.run(
+                argv, cwd=kwargs.get("cwd"), env=env, input=input,
+                capture_output=True, timeout=max(timeout or 0, 45),
+            )
+
+        nodes = [
+            FleetNode("verify-a", "verify-a", online=True, ncpu=4, mem_free_mb=4096, disk_free_mb=4096),
+            FleetNode("verify-b", "verify-b", online=True, ncpu=8, mem_free_mb=4096, disk_free_mb=4096),
+        ]
+        pool = ComputePool(config={"compute_pool": pool_cfg}, run_cmd=run_per_host)
+        build_cmd = 'mkdir -p dist && pwd > dist/slot.txt && echo built-seq > dist/built.txt'
+        test_cmd = 'test "$(cat dist/built.txt)" = built-seq && test "$(pwd)" = "$(cat dist/slot.txt)"'
+
+        # Seed a passing verify_cache entry for Step 1 (build_cmd) on the worker's exact tree!
+        recorded_remote_steps: list[tuple[str, int, str]] = []
+        real_pool_exec = pool._execute
+
+        def spy_pool_exec(cmd, timeout, env, started, *, work_dir, node=None, slot=0, **kw):
+            recorded_remote_steps.append((node.host_alias if node else "local", slot, cmd))
+            return real_pool_exec(cmd, timeout, env, started, work_dir=work_dir, node=node, slot=slot, **kw)
+
+        seeded_cache_hits = []
+        orch = None
+
+        def on_wait_and_seed(task, round_idx):
+            target = Path(task.work_dir) / f"{task.name}.txt"
+            target.write_text(f"{task.name}:{round_idx}\n", encoding="utf-8")
+            git(task.work_dir, "add", "--", target.name)
+            git(task.work_dir, "commit", "-qm", f"{task.name} round {round_idx}")
+            sha = git(task.work_dir, "rev-parse", "HEAD")
+            # Pre-seed passing verify cache for build_cmd on this exact committed tree.
+            seed = orch.resources.run_verification(
+                build_cmd, task.work_dir, subject_sha=sha, compute_pool=pool, use_cache=True, shard=False,
+            )
+            self.assertTrue(seed.passed, seed)
+            self.assertIn(seed.host, ("verify-a", "verify-b"))
+            cached_check = orch.resources.run_verification(
+                build_cmd, task.work_dir, subject_sha=sha, compute_pool=pool, use_cache=True, shard=False,
+            )
+            self.assertTrue(cached_check.cached)
+            seeded_cache_hits.append(cached_check.host)
+            return {"returncode": 0, "summary": f"{task.name} summary"}
+
+        self.executor.on_wait = on_wait_and_seed
+        subtasks = [
+            {"id": "remote", "paths": ["remote.txt"], "required_checks": [build_cmd, test_cmd]},
+        ]
+        spec = self.spec("decompose", verify_command="true", subtasks=subtasks)
+        orch = self.orchestrator(spec)
+        with patch("hflow.compute_pool.fleet.probe_fleet", return_value=nodes), \
+                patch("hflow.formations.ComputePool", return_value=pool), \
+                patch.object(pool, "_execute", side_effect=spy_pool_exec):
+            pool.list_nodes()
+            with pool._lock:
+                pool._active["verify-b"] = {0}
+            try:
+                result = orch.execute()
+            finally:
+                with pool._lock:
+                    pool._active["verify-b"].discard(0)
+        self.assertEqual(result["status"], "awaiting_closeout", result)
+        self.assertEqual(len(seeded_cache_hits), 1)
+        seq_steps = [entry for entry in recorded_remote_steps[1:] if entry[2] in (build_cmd, test_cmd)]
+        self.assertEqual(len(seq_steps), 2, seq_steps)
+        self.assertEqual(seq_steps[0][2], build_cmd)
+        self.assertEqual(seq_steps[1][2], test_cmd)
+        self.assertEqual((seq_steps[0][0], seq_steps[0][1]), (seq_steps[1][0], seq_steps[1][1]))
+        self.assertIn(seq_steps[0][0], ("verify-a", "verify-b"))
+
+        # Local fallback scenario: when all remote hosts hit remote_env_error at Step 2,
+        # BOTH Step 1 and Step 2 run locally so Step 2 sees Step 1's local build output!
+        self.executor.on_wait = None
+        fb_cfg = {**pool_cfg, "hosts": ["verify-a"], "max_slots": {"verify-a": 1}}
+        self.use_compute_pool(**fb_cfg)
+        fallback_pool = ComputePool(config={"compute_pool": fb_cfg}, run_cmd=run_per_host)
+        real_fb_exec = fallback_pool._execute
+
+        def drop_remote_step2(cmd, timeout, env, started, *, work_dir, node=None, slot=0, **kw):
+            if node is not None and cmd == test_cmd:
+                return fallback_pool._result(255, "Connection closed by remote host", started, node=node, slot=slot)
+            return real_fb_exec(cmd, timeout, env, started, work_dir=work_dir, node=node, slot=slot, **kw)
+
+        fb_spec = self.spec(
+            "decompose",
+            verify_command="true",
+            subtasks=[{"id": "fb", "paths": ["fb.txt"], "required_checks": [build_cmd, test_cmd]}],
+        )
+        fb_orch = self.orchestrator(fb_spec)
+        with patch("hflow.compute_pool.fleet.probe_fleet", return_value=[nodes[0]]), \
+                patch("hflow.formations.ComputePool", return_value=fallback_pool), \
+                patch.object(fallback_pool, "_execute", side_effect=drop_remote_step2):
+            fb_res = fb_orch.execute()
+        self.assertEqual(fb_res["status"], "awaiting_closeout", fb_res)
+        fb_rows = self.ledger.list_verify_results(fb_res["run_id"])
+        shard_rows = [row for row in fb_rows if row.check_id in ("shard-1", "shard-2")]
+        self.assertEqual([row.host for row in shard_rows], ["local", "local"])
+        self.assertTrue(all(row.passed for row in shard_rows))
+
+        # Verify HerdrFleetWorkerExecutor.run_verify and run_verify_sequence forward s5/sequence kwargs.
+        exec_inst = HerdrFleetWorkerExecutor(self.spec("solo"), ledger=self.ledger)
+        with patch.object(exec_inst.resources, "run_verification", return_value=VerifyResult("c", "cmd", "sha", "pass")) as rv, \
+                patch.object(exec_inst.resources, "run_verification_sequence", return_value=[VerifyResult("s1", "b", "sha", "pass")]) as rvs:
+            exec_inst.run_verify(
+                "cmd", str(self.repo), subject_sha="sha", use_cache=False, shard=False,
+                compute_pool=pool, clean_untracked=False, preserve_build_outputs=True,
+                prefer_host="verify-a", force_local=True,
+            )
+            exec_inst.run_verify_sequence(
+                ["b", "t"], str(self.repo), subject_sha="sha", check_ids=["s1", "s2"],
+                use_cache=False, compute_pool=pool, clean_untracked=True,
+                preserve_build_outputs=True, force_local=True,
+            )
+        self.assertEqual(rv.call_args.kwargs["prefer_host"], "verify-a")
+        self.assertIs(rv.call_args.kwargs["force_local"], True)
+        self.assertIs(rv.call_args.kwargs["clean_untracked"], False)
+        self.assertIs(rv.call_args.kwargs["preserve_build_outputs"], True)
+        self.assertIs(rv.call_args.kwargs["compute_pool"], pool)
+        self.assertIs(rv.call_args.kwargs["shard"], False)
+        self.assertEqual(rvs.call_args.args[0], ["b", "t"])
+        self.assertEqual(rvs.call_args.kwargs["check_ids"], ["s1", "s2"])
+        self.assertIs(rvs.call_args.kwargs["force_local"], True)
+        self.assertIs(rvs.call_args.kwargs["compute_pool"], pool)
 
 
 class AdaptHookWiringTests(unittest.TestCase):

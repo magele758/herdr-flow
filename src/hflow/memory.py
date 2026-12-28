@@ -138,6 +138,36 @@ class _ScopePattern:
             target for state in states for match, target in self.edges[state] if match(char)
         })
 
+    def matches_path(self, rel_path: str) -> bool:
+        if not rel_path or "\x00" in rel_path or rel_path.startswith("/"):
+            return False
+        parts = rel_path.split("/")
+        if any(p in ("", ".", "..") for p in parts):
+            return False
+        states = self.start
+        for ch in f"{rel_path}/":
+            states = self.advance(states, ch)
+            if not states:
+                return False
+        return bool(states & self.accepting)
+
+
+def compile_scope_matcher(
+    allowed_paths: list[str] | tuple[str, ...],
+) -> tuple[_ScopePattern, list[str]]:
+    """Compile normalized board path scopes into a component-scoped matcher."""
+    normalized = _normalize_paths(list(allowed_paths))
+    return _ScopePattern(normalized), normalized
+
+
+def path_matches_scope(
+    rel_path: str,
+    allowed_paths: list[str] | tuple[str, ...],
+) -> bool:
+    """Return True when ``rel_path`` matches the normalized board path scope."""
+    matcher, _ = compile_scope_matcher(allowed_paths)
+    return matcher.matches_path(rel_path)
+
 
 def _scope_search(left: list[str], right: list[str], *, outside: bool = False) -> bool:
     """Find a common path, or a left-side path outside the right scope."""

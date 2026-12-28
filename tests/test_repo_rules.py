@@ -612,6 +612,8 @@ raise SystemExit(9)
             {"max_fix_rounds": 11}, {"max_fix_rounds": 1.5}, {"max_fix_rounds": True},
             {"ci_timeout_secs": 29}, {"ci_timeout_secs": 7201}, {"ci_timeout_secs": False},
             {"notify_inbox": "yes"}, {"dual_for_high_risk": 1}, {"notify_on_delivered": "x"},
+            {"reuse_qa_verdict": "false"}, {"reuse_qa_verdict": "true"}, {"reuse_qa_verdict": 0},
+            {"reuse_qa_verdict": 1}, {"reuse_qa_verdict": None}, {"reuseQaVerdict": "false"},
             {"ship_steps": "make"}, {"ship_steps": [""]}, {"forbid_patterns": [1]},
             {"human_escalation_triggers": ["ok", " "]}, {"judge": []}, {"judge": {"slot": 1}},
             {"judge": {"bogus": 1}}, {"target_branch": 3},
@@ -621,6 +623,45 @@ raise SystemExit(9)
                 self.make_pack("bad", delivery=delivery)
                 with self.assertRaises(ValueError):
                     repo_rules.load_rule_packs(self.home)
+
+    def test_delivery_reuse_qa_verdict_parse_roundtrip_and_enrichment(self):
+        for key, value in (
+            ("reuse_qa_verdict", False),
+            ("reuse_qa_verdict", True),
+            ("reuseQaVerdict", False),
+            ("reuseQaVerdict", True),
+        ):
+            with self.subTest(key=key, value=value):
+                self.make_pack("ship", delivery={
+                    "autonomy": "judge",
+                    "ship_mode": "shell",
+                    "required_gates": ["verify", "qa", "closeout"],
+                    key: value,
+                })
+                pack = repo_rules.load_rule_packs(self.home)[0]
+                self.assertIs(pack.delivery["reuse_qa_verdict"], value)
+                self.assertIn("reuse_qa_verdict", pack.delivery["_explicit_fields"])
+                roundtripped = DeliveryPolicy.from_dict(pack.delivery)
+                self.assertIs(roundtripped.reuse_qa_verdict, value)
+                self.assertEqual(roundtripped.to_dict(), pack.delivery)
+
+        # Pack False inherited when spec omits reuse_qa_verdict; explicit spec True wins on top.
+        self.make_pack("ship", delivery={"autonomy": "judge", "reuse_qa_verdict": False})
+        inherited, _ = repo_rules.enrich_execution_spec(self.spec(), home=self.home)
+        self.assertIs(inherited.delivery.reuse_qa_verdict, False)
+
+        override_true, _ = repo_rules.enrich_execution_spec(
+            self.spec(delivery=DeliveryPolicy.from_dict({"autonomy": "judge", "reuse_qa_verdict": True})),
+            home=self.home,
+        )
+        self.assertIs(override_true.delivery.reuse_qa_verdict, True)
+
+        self.make_pack("ship", delivery={"autonomy": "judge", "reuse_qa_verdict": True})
+        override_false, _ = repo_rules.enrich_execution_spec(
+            self.spec(delivery=DeliveryPolicy.from_dict({"autonomy": "judge", "reuse_qa_verdict": False})),
+            home=self.home,
+        )
+        self.assertIs(override_false.delivery.reuse_qa_verdict, False)
 
     def test_enrich_delivery_from_pack_and_target_branch(self):
         self.make_pack("ship", delivery={"autonomy": "judge", "target": "open_pr", "target_branch": "release"})
