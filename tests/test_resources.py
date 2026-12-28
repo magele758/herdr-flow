@@ -2568,6 +2568,93 @@ class CleanTreeAndVerifyOffloadTests(ResourceTestCase):
         )
         self.assertEqual(pin_pool.commands[0][2]["subject_sha"], sha2)
 
+    def test_run_verification_force_local_and_s5_kwargs_forwarding(self):
+        nodes_one = [
+            ComputeNodeStatus(host_alias="linux-a", online=True, max_slots=1),
+        ]
+        nodes_two = [
+            ComputeNodeStatus(host_alias="linux-a", online=True, max_slots=1),
+            ComputeNodeStatus(host_alias="linux-b", online=True, max_slots=1),
+        ]
+        pool_local = _FakePool(nodes_one, self._pass_result(host="linux-a"))
+        with patch("hflow.resources._clean_git_tree_sha", return_value="b" * 40), \
+                patch("hflow.resources.subprocess.run") as local_run:
+            local_run.return_value = subprocess.CompletedProcess([], 0, stdout="ok", stderr="")
+            res = self.resources.run_verification(
+                "pytest -q", str(self.repo), subject_sha="abc", verify_host="linux-a",
+                compute_pool=pool_local, force_local=True,
+            )
+        self.assertTrue(res.passed)
+        self.assertEqual(res.host, "local")
+        self.assertEqual((pool_local.commands, pool_local.shards), ([], []))
+        local_run.assert_called_once()
+
+        # Single-slot command offload forwards clean_untracked/preserve_build_outputs.
+        pool_cmd = _FakePool(nodes_one, self._pass_result(host="linux-a"))
+        with patch("hflow.resources._clean_git_tree_sha", return_value="c" * 40):
+            res_cmd = self.resources.run_verification(
+                "pytest -q", str(self.repo), subject_sha="abc", verify_host="linux-a",
+                compute_pool=pool_cmd, clean_untracked=False, preserve_build_outputs=True,
+            )
+        self.assertTrue(res_cmd.passed)
+        self.assertEqual(len(pool_cmd.commands), 1)
+        cmd_kwargs = pool_cmd.commands[0][2]
+        self.assertIs(cmd_kwargs["clean_untracked"], False)
+        self.assertIs(cmd_kwargs["preserve_build_outputs"], True)
+
+        # Sharded offload forwards clean_untracked/preserve_build_outputs and eligible prefer_host.
+        pool_shard = _FakePool(nodes_two, self._pass_result(host="linux-b"))
+        with patch("hflow.resources._clean_git_tree_sha", return_value="d" * 40):
+            res_shard = self.resources.run_verification(
+                "pytest -q", str(self.repo), subject_sha="abc", verify_host="auto",
+                compute_pool=pool_shard, clean_untracked=False, preserve_build_outputs=True,
+                prefer_host="linux-b",
+            )
+        self.assertTrue(res_shard.passed)
+        self.assertEqual(len(pool_shard.shards), 1)
+        shard_kwargs = pool_shard.shards[0][2]
+        self.assertEqual(shard_kwargs["preferred_host"], "linux-b")
+        self.assertIs(shard_kwargs["clean_untracked"], False)
+        self.assertIs(shard_kwargs["preserve_build_outputs"], True)
+
+        # Ineligible prefer_host leaves preferred_host as "auto".
+        pool_fallback = _FakePool(nodes_two, self._pass_result(host="linux-a"))
+        with patch("hflow.resources._clean_git_tree_sha", return_value="e" * 40):
+            self.resources.run_verification(
+                "pytest -q", str(self.repo), subject_sha="abc", verify_host="auto",
+                compute_pool=pool_fallback, prefer_host="offline-node",
+            )
+        self.assertEqual(pool_fallback.shards[0][2]["preferred_host"], "auto")
+
+        # Narrow pool methods without s5 kwargs continue to work without TypeError.
+        class _NarrowPool:
+            def __init__(self, result):
+                self.result = result
+                self.calls = []
+
+            def list_nodes(self, refresh=False):
+                return list(nodes_one)
+
+            def run_command(self, command, work_dir, subject_sha="", preferred_host="auto",
+                            required_capabilities=(), timeout_secs=60, fallback_local=False, check_id="default"):
+                self.calls.append((command, work_dir, preferred_host))
+                return self.result
+
+            def to_verify_result(self, run, *, check_id, command, subject_sha):
+                from hflow.compute_pool import ComputePool
+                return ComputePool.to_verify_result(
+                    self, run, check_id=check_id, command=command, subject_sha=subject_sha,
+                )
+
+        narrow = _NarrowPool(self._pass_result(host="linux-a"))
+        with patch("hflow.resources._clean_git_tree_sha", return_value="f" * 40):
+            res_narrow = self.resources.run_verification(
+                "pytest -q", str(self.repo), subject_sha="abc", verify_host="linux-a",
+                compute_pool=narrow, clean_untracked=False, preserve_build_outputs=True,
+            )
+        self.assertTrue(res_narrow.passed)
+        self.assertEqual(len(narrow.calls), 1)
+
 
 class StaleCatalogRefreshWiringTests(ResourceTestCase):
     def test_default_stack_auto_refreshes_only_outside_worker(self):
