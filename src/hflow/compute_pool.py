@@ -1618,8 +1618,14 @@ git -C "$slot" clean -ffdx -e node_modules/ -e .venv/ -e target/ -e .pytest_cach
         subject_sha: str = "",
         slot: int = 0,
         timeout_secs: int = 120,
+        clean_untracked: bool = True,
+        preserve_build_outputs: bool = False,
     ) -> dict[str, Any]:
-        """Incrementally sync target commit into a warm remote workspace slot via git bundle."""
+        """Incrementally sync target commit into a warm remote workspace slot via git bundle.
+
+        ``clean_untracked=False`` or ``preserve_build_outputs=True`` skips ``git clean`` only when
+        the slot HEAD already equals the target commit; switching commits always cleans.
+        """
         deadline = time.monotonic() + timeout_secs
 
         def remaining() -> int:
@@ -1651,8 +1657,9 @@ git -C "$slot" clean -ffdx -e node_modules/ -e .venv/ -e target/ -e .pytest_cach
             if head == sha:
                 clean = f"""set -eu
 git -C {slot_path} -c core.hooksPath=/dev/null checkout -q --detach -f {sha}
-git -C {slot_path} clean -ffdx -e node_modules/ -e .venv/ -e target/ -e .pytest_cache/
 """
+                if clean_untracked and not preserve_build_outputs:
+                    clean += f"git -C {slot_path} clean -ffdx -e node_modules/ -e .venv/ -e target/ -e .pytest_cache/\n"
                 code, out, err = _fields(self._ssh(node, _REMOTE_PATH_SETUP + clean, remaining()))
                 if code:
                     raise OSError(_output(out, err) or "remote workspace cleanup failed")
@@ -1767,6 +1774,8 @@ git -C {slot_path} clean -ffdx -e node_modules/ -e .venv/ -e target/ -e .pytest_
         fallback_local: bool | None = None,
         check_id: str = "default",
         stop_event: threading.Event | None = None,
+        clean_untracked: bool = True,
+        preserve_build_outputs: bool = False,
     ) -> ComputeRunResult:
         """Run a verification/build command on a remote compute slot with failover and optional local fallback."""
         started = time.monotonic()
@@ -1803,7 +1812,10 @@ git -C {slot_path} clean -ffdx -e node_modules/ -e .venv/ -e target/ -e .pytest_
             last = None
             effective_slug = slug
             try:
-                sync = self.sync_workspace(node, work_dir, subject_sha=subject_sha, slot=slot)
+                sync = self.sync_workspace(
+                    node, work_dir, subject_sha=subject_sha, slot=slot,
+                    clean_untracked=clean_untracked, preserve_build_outputs=preserve_build_outputs,
+                )
                 if sync["ok"]:
                     effective_slug = str(sync.get("repo_slug") or slug)
                     last = self._execute(command, timeout, env, started, work_dir=self._remote_cwd(sync),
@@ -1848,13 +1860,16 @@ git -C {slot_path} clean -ffdx -e node_modules/ -e .venv/ -e target/ -e .pytest_
         fallback_local: bool | None = None,
         check_id: str = "default",
         stop_event: threading.Event | None = None,
+        clean_untracked: bool = True,
+        preserve_build_outputs: bool = False,
     ) -> ComputeRunResult:
         """Distribute a shardable test suite across multiple healthy remote compute slots."""
         if stop_event is not None and stop_event.is_set():
             return self._aborted_result(time.monotonic())
         options = dict(subject_sha=subject_sha, preferred_host=preferred_host,
                        required_capabilities=required_capabilities, timeout_secs=timeout_secs,
-                       fallback_local=fallback_local, stop_event=stop_event)
+                       fallback_local=fallback_local, stop_event=stop_event,
+                       clean_untracked=clean_untracked, preserve_build_outputs=preserve_build_outputs)
         if max_shards == 1 or (not force_shard and not self.config["shard_verify"]) or preferred_host.lower() == "local":
             return self.run_command(command, work_dir, check_id=check_id, **options)
         if preferred_host.lower() != "local" and remote_checkout_ignores_dirty_edits(work_dir, subject_sha):
