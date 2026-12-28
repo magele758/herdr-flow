@@ -17,7 +17,7 @@ import signal
 import subprocess
 import sys
 import tempfile
-from typing import Any
+from typing import Any, Sequence
 from urllib.parse import unquote, urlsplit
 
 try:
@@ -31,6 +31,11 @@ from .contracts import (
 )
 
 VALID_RULE_STAGES: tuple[str, ...] = ("briefing", "verify", "qa", "closeout", "release")
+SHARD_SCOPE_TEST_CONSTRAINT = (
+    "Run ONLY this shard's own required_checks / minimal targeted tests. "
+    "NEVER run full-repo unit suites, full builds, or full evaluations inside the shard; "
+    "repo-level gates run at integration/QA/closeout/deliver."
+)
 _RISK_ORDER = {tier: index for index, tier in enumerate(("", "trivial", "low", "medium", "high", "critical"))}
 _MATCH_FIELDS = ("repo_names", "remotes", "package_names", "root_commits", "path_globs")
 _HOOK_STATUSES = {"pass", "skip", "warn", "pending_gate", "blocked", "error"}
@@ -582,6 +587,19 @@ def _min_risk(packs: list[RulePack]) -> str:
     return max((pack.min_risk_tier for pack in packs), key=_RISK_ORDER.__getitem__, default="")
 
 
+def repo_rule_criteria_set(packs: Sequence[RulePack]) -> set[str]:
+    """Return pack constraints and acceptance criteria for filtering shard briefings."""
+    return {item for pack in packs for item in (*pack.constraints, *pack.acceptance_criteria)}
+
+
+def _apply_shard_scope(report: RuleEvaluationReport) -> None:
+    report.merged_criteria = []
+    report.extra_verify_commands = []
+    report.briefing_blocks = []
+    if SHARD_SCOPE_TEST_CONSTRAINT not in report.merged_constraints:
+        report.merged_constraints.append(SHARD_SCOPE_TEST_CONSTRAINT)
+
+
 def enrich_execution_spec(
     spec: ExecutionSpec,
     *,
@@ -780,12 +798,16 @@ def evaluate_repo_rules(
     home: Path | None = None,
     run_id: str = "",
     repo_hint: str | Path | None = None,
+    shard_scoped: bool = False,
 ) -> RuleEvaluationReport:
     if stage not in VALID_RULE_STAGES:
         raise ValueError(f"Unknown rule stage: {stage!r}")
     ident, matched = match_rule_packs(repo_path, home=home, repo_hint=repo_hint)
     report = RuleEvaluationReport(repo=ident, stage=stage, matched_packs=[p.pack_id for p in matched])
+    shard_briefing = stage == "briefing" and shard_scoped
     if not matched:
+        if shard_briefing:
+            _apply_shard_scope(report)
         return report
 
     base = rules_dir(home).parent
@@ -813,6 +835,8 @@ def evaluate_repo_rules(
     else:
         report.status = "warn" if any(r.warnings or r.status == "warn" for r in report.results) else "pass"
         report.summary = f"Evaluated {len(matched)} rule pack(s) for {stage}."
+    if shard_briefing:
+        _apply_shard_scope(report)
     return report
 
 
