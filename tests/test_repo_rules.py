@@ -506,6 +506,77 @@ raise SystemExit(9)
         with self.assertRaisesRegex(ValueError, "Invalid pack ID"):
             repo_rules.init_rule_pack("../external", home=self.home)
 
+    def _make_briefing_pack(self):
+        pack = self.make_pack(
+            "closeout", constraints=["stdlib only", "no live overwrite"],
+            acceptance_criteria=["full unit suite passes", "full evals pass"],
+            extra_verify_commands=["python3 scripts/check.py --tier all"],
+            title="Repo closeout", briefing_markdown="Run the full-repo verification checklist.",
+        )
+        (pack / "RULES.md").write_text("Full verification: build, unit, evals.", encoding="utf-8")
+        return pack
+
+    def test_briefing_shard_scoped_false_keeps_repo_closeout_payload(self):
+        self._make_briefing_pack()
+        default = self.evaluate(stage="briefing")
+        explicit = self.evaluate(stage="briefing", shard_scoped=False)
+        for report in (default, explicit):
+            self.assertEqual(report.merged_constraints, ["stdlib only", "no live overwrite"])
+            self.assertEqual(report.merged_criteria, ["full unit suite passes", "full evals pass"])
+            self.assertEqual(report.extra_verify_commands, ["python3 scripts/check.py --tier all"])
+            self.assertEqual(
+                report.briefing_blocks,
+                ["## Repo closeout\n\nRun the full-repo verification checklist.\n\nFull verification: build, unit, evals."],
+            )
+            self.assertNotIn(repo_rules.SHARD_SCOPE_TEST_CONSTRAINT, report.merged_constraints)
+
+    def test_briefing_shard_scoped_strips_closeout_payload_and_keeps_constraints(self):
+        self._make_briefing_pack()
+        report = self.evaluate(stage="briefing", shard_scoped=True)
+        self.assertEqual(
+            report.merged_constraints,
+            ["stdlib only", "no live overwrite", repo_rules.SHARD_SCOPE_TEST_CONSTRAINT],
+        )
+        self.assertEqual(report.merged_criteria, [])
+        self.assertEqual(report.extra_verify_commands, [])
+        self.assertEqual(report.briefing_blocks, [])
+        self.assertIn("required_checks", repo_rules.SHARD_SCOPE_TEST_CONSTRAINT)
+        self.assertIn("NEVER", repo_rules.SHARD_SCOPE_TEST_CONSTRAINT)
+
+    def test_shard_scoped_does_not_strip_non_briefing_stages(self):
+        self._make_briefing_pack()
+        report = self.evaluate(stage="verify", shard_scoped=True)
+        self.assertEqual(report.merged_constraints, ["stdlib only", "no live overwrite"])
+        self.assertEqual(report.merged_criteria, ["full unit suite passes", "full evals pass"])
+        self.assertEqual(report.extra_verify_commands, ["python3 scripts/check.py --tier all"])
+        self.assertEqual(
+            report.briefing_blocks,
+            ["## Repo closeout\n\nRun the full-repo verification checklist.\n\nFull verification: build, unit, evals."],
+        )
+        self.assertNotIn(repo_rules.SHARD_SCOPE_TEST_CONSTRAINT, report.merged_constraints)
+
+    def test_briefing_shard_scoped_without_matched_packs_still_adds_guardrail(self):
+        report = self.evaluate(stage="briefing", shard_scoped=True)
+        self.assertEqual(report.status, "no_rules")
+        self.assertEqual(report.merged_constraints, [repo_rules.SHARD_SCOPE_TEST_CONSTRAINT])
+        self.assertEqual(report.merged_criteria, [])
+        self.assertEqual(report.extra_verify_commands, [])
+        self.assertEqual(report.briefing_blocks, [])
+
+    def test_repo_rule_criteria_set_unions_constraints_and_acceptance_criteria(self):
+        self.make_pack(
+            "early", priority=1, constraints=["Keep API", "Existing"], acceptance_criteria=["Tests pass"],
+        )
+        self.make_pack(
+            "late", constraints=["Keep API", "Keep data"], acceptance_criteria=["Tests pass", "Load old data"],
+        )
+        packs = repo_rules.load_rule_packs(self.home)
+        self.assertEqual(
+            repo_rules.repo_rule_criteria_set(packs),
+            {"Keep API", "Existing", "Tests pass", "Keep data", "Load old data"},
+        )
+        self.assertEqual(repo_rules.repo_rule_criteria_set(()), set())
+
     def spec(self, **kwargs):
         return ExecutionSpec(
             task_id="t1", project="demo", repo_path=str(self.repo), title="T", description="D", **kwargs,
