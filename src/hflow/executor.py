@@ -1249,6 +1249,14 @@ class HerdrFleetWorkerExecutor:
             ENV_HFLOW_PROFILE: self._execution_profile(),
         }
 
+    @staticmethod
+    def _effective_prompt_role(task: WorkerTask) -> str:
+        if v1_driver.is_qa_fix_role(task.role):
+            return "qa_fix"
+        if task.round_idx >= 1 and task.role != "driver" and (task.feedback_text or task.defects):
+            return "qa_fix"
+        return task.role
+
     def _prompt(self, task: WorkerTask) -> str:
         lines = [
             f"Task: {self.spec.title} / {task.name}",
@@ -1276,7 +1284,7 @@ class HerdrFleetWorkerExecutor:
             isolation=isolation,
             readonly=task.readonly,
             complexity=self.spec.complexity,
-            role=task.role,
+            role=self._effective_prompt_role(task),
             owned_paths=task.paths,
             profile=profile,
         )
@@ -1382,7 +1390,7 @@ class HerdrFleetWorkerExecutor:
         handle.update(
             name=safe_name, runner=task.runner, worktree=handle["work_dir"],
             owned_paths=task.paths, prompt_file=str(prompt_file), batch_dir=batch_dir,
-            ready_file=ready,
+            ready_file=ready, role=self._effective_prompt_role(task),
         )
         profile = self._execution_profile()
 
@@ -2285,10 +2293,17 @@ class HerdrFleetWorkerExecutor:
         return False
 
     def send_fix(self, handle: dict, round_idx: int, defects: list[str], feedback_text: str) -> dict:
+        fix_reminder = (
+            "Fix ONLY the reported defects directly in place without spawning nested subagents, "
+            "and run only minimal targeted tests for affected files "
+            "(outer QA runs full verification after touch ready)."
+        )
         if tid := handle.get("tid"):
             ready = handle["batch_dir"] / f"ready-{handle['name']}-r{round_idx}"
             ready.unlink(missing_ok=True)
-            text = "\n".join([feedback_text, *defects, f"Finish with: touch {shlex.quote(str(ready))}"])
+            text = "\n".join([
+                feedback_text, *defects, fix_reminder, f"Finish with: touch {shlex.quote(str(ready))}",
+            ])
             sent = self.send_message(handle, text)
             if not sent:
                 # `hc send --if idle` rejects agents whose post-turn status is `done`
@@ -2328,8 +2343,9 @@ class HerdrFleetWorkerExecutor:
             self._untrack_proc(handle.get("proc"))
         elif handle.get("session_name"):
             self.remote_tmux.kill(handle["host"], handle["session_name"], **self._wsl_kwargs(handle))
+        combined_feedback = "\n".join(filter(None, [feedback_text, fix_reminder]))
         task = replace(
-            handle["task"], round_idx=round_idx, defects=defects, feedback_text=feedback_text,
+            handle["task"], round_idx=round_idx, defects=defects, feedback_text=combined_feedback,
             attempt_id=handle["identity"].attempt_id, base_sha="",
         )
         return self.spawn_worker(task)

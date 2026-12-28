@@ -107,7 +107,7 @@ hflow audit --spec-file audit.json
 
 ### QA 与收尾
 
-主控先看 diff、允许路径和失败日志，再跑硬验收及匹配的仓库规则（`hflow rules check --repo <path> --stage closeout|release`）。同时汇总各子 Worker 通过 `note` / `mention` / `verdict` 回传的待人工决策项，去重后如需提问，由主控在自身可续跑会话线程合并发送一条 Plannotator Inbox `:::question` 决策卡，避免子 Worker 产生无法恢复的死线程。按风险使用独立审计和有界返修，默认最多 10 轮；QA 支持分数平台期检测（`plateau_delta=0.05`、`plateau_switch_rounds=2`、`plateau_abort_rounds=3`）：停滞达 `plateau_switch_rounds` 触发 `switch_runner`，达 `plateau_abort_rounds` 以 `abort_plateau`（`qa_score_plateau`）提前熔断；第 `4`/`7` 轮及连续 4 轮同错的队形升级也携带 `next_runner`，编排器经 `_pick_failover_runner` 在建议 Runner 缺失/耗尽/无效/同主或 `escalate_formation` 时切换至健康备选。持续同错则重新评估 Runner 或队形，仍有阻断项就保留现场。
+主控先看 diff、允许路径和失败日志，再跑硬验收及匹配的仓库规则（`hflow rules check --repo <path> --stage closeout|release`）。同时汇总各子 Worker 通过 `note` / `mention` / `verdict` 回传的待人工决策项，去重后如需提问，由主控在自身可续跑会话线程合并发送一条 Plannotator Inbox `:::question` 决策卡，避免子 Worker 产生无法恢复的死线程。按风险使用独立审计和有界返修，默认最多 10 轮；QA 支持分数平台期检测（`plateau_delta=0.05`、`plateau_switch_rounds=2`、`plateau_abort_rounds=3`）：停滞达 `plateau_switch_rounds` 触发 `switch_runner`，达 `plateau_abort_rounds` 以 `abort_plateau`（`qa_score_plateau`）提前熔断；第 `4`/`7` 轮及连续 4 轮同错的队形升级也携带 `next_runner`，编排器经 `_pick_failover_runner` 在建议 Runner 缺失/耗尽/无效/同主或 `escalate_formation` 时切换至健康备选。持续同错则重新评估 Runner 或队形，仍有阻断项就保留现场。QA 修复器（`role="qa_fix"`）会自动跳过内部多 Agent 扇出与全仓 `verify_command` / 收尾 `repo_rules` 重复注入，直接原地修复缺陷并仅运行最小定向单测，随后由外层 QA 统一执行全量验收与独立审计。
 
 用户可见功能、CLI 命令或 flag、队形或配置项一旦新增或变更，须在 closeout/交付前同步更新仓库 README（双语并存时同时更新 `README.md` 与 `README.zh-CN.md`），确保其中的 CLI、功能与数量描述与已交付代码一致。变更 SQLite 表（`src/hflow/ledger.py`）、打包模块清单（`scripts/build.py` 的 `MODULES`）或 `mods/` 下的 Herdr Mod 时，同样须在 closeout/交付前同步 `README.md` 与 `README.zh-CN.md` 中的表名、模块数与 Mod 路径及数量。
 

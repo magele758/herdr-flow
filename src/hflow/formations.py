@@ -64,6 +64,13 @@ from .workspace_hydration import hydrate_workspace, resolve_hydration_policy
 
 
 _RUNNER_TIER_RANK = {"high": 0, "mid": 1, "low": 2}
+QA_FIX_SCOPE_CONSTRAINT = (
+    "Fix ONLY the reported QA defects directly in place — NEVER spawn nested subagents "
+    "(no multi-layer research/code/audit fan-out). Run ONLY minimal targeted unit tests for "
+    "the affected files/defects; NEVER repeat the full-repo verify_command, full build, or "
+    "full evaluation (the outer QA loop runs full verification and independent audit "
+    "immediately after your commit)."
+)
 
 
 def _valid_score(score: Any) -> tuple[bool, float | None]:
@@ -2104,24 +2111,35 @@ class FormationOrchestrator:
                 )
             if node is None:
                 raise RuntimeError(f"No eligible fleet node for {runner} ({hosts})")
-        verify_commands = _strings(self.spec.verify_command) if checks is None else checks
+        is_qa_fix = v1_driver.is_qa_fix_role(role)
+        if is_qa_fix:
+            verify_commands = list(checks) if checks else []
+        else:
+            verify_commands = _strings(self.spec.verify_command) if checks is None else checks
         raw_objective = objective or f"{self.spec.title}\n\n{self.spec.description}"
         objective = raw_objective
         criteria = list(dict.fromkeys(self.spec.criteria))
         is_decompose_shard = (
             mode == "decompose"
             and not readonly
+            and not is_qa_fix
             and role not in ("integrator", "auditor", "judge")
         )
+        is_scoped_briefing = is_decompose_shard or is_qa_fix
         if self._repo_rules:
             rules = repo_rules.evaluate_repo_rules(
                 self.repo, stage="briefing", work_dir=work_dir, base_sha=base_sha,
-                run_id=self.run_id, repo_hint=self.repo, shard_scoped=is_decompose_shard,
+                run_id=self.run_id, repo_hint=self.repo, shard_scoped=is_scoped_briefing,
             )
             if rules.blocked:
                 raise RuntimeError(rules.summary or "Blocked by repository rules")
-            constraints = list(dict.fromkeys([*constraints, *rules.merged_constraints]))
-            if is_decompose_shard:
+            rule_constraints = (
+                [c for c in rules.merged_constraints if c != repo_rules.SHARD_SCOPE_TEST_CONSTRAINT]
+                if is_qa_fix
+                else list(rules.merged_constraints)
+            )
+            constraints = list(dict.fromkeys([*constraints, *rule_constraints]))
+            if is_scoped_briefing:
                 rule_criteria = repo_rules.repo_rule_criteria_set(self._repo_rules)
                 criteria = [c for c in criteria if c not in rule_criteria]
             else:
@@ -2133,6 +2151,8 @@ class FormationOrchestrator:
                 objective = "\n\n".join([objective, *rules.briefing_blocks])
         elif is_decompose_shard:
             constraints = list(dict.fromkeys([*constraints, repo_rules.SHARD_SCOPE_TEST_CONSTRAINT]))
+        if is_qa_fix:
+            constraints = list(dict.fromkeys([*constraints, QA_FIX_SCOPE_CONSTRAINT]))
         if not readonly:  # auditors stay unbiased
             try:
                 lessons = evolve_loop.format_briefing_lessons(
@@ -2243,7 +2263,7 @@ class FormationOrchestrator:
         task = attempt.task
 
         def _acquire():
-            if task.role == "integrator":
+            if task.role == "integrator" or v1_driver.is_qa_fix_role(task.role):
                 return self.ledger.acquire_claim(WriteClaim(
                     new_id("claim"), self.run_id, task.task_id, task.attempt_id, task.work_dir,
                     task.paths, time.time() + lease_secs,
@@ -4006,7 +4026,7 @@ class FormationOrchestrator:
                 active = self._prepare(
                     f"{task.name}-fix-{round_idx}", runner, mode=self.mode, base_sha=active.sha,
                     work_dir=task.work_dir, branch=task.branch, paths=task.paths, task_id=task.task_id,
-                    role=task.role, objective=f"{self.spec.title}\n\n修复 QA 发现的问题：\n{feedback}",
+                    role="qa_fix", checks=[], objective=f"{self.spec.title}\n\n修复 QA 发现的问题：\n{feedback}",
                 )
                 if swapped_from:
                     qa_failovers += 1
@@ -4081,7 +4101,8 @@ class FormationOrchestrator:
                                 branch=task.branch,
                                 paths=list(task.paths),
                                 task_id=task.task_id,
-                                role=task.role,
+                                role="qa_fix",
+                                checks=[],
                                 objective=f"{handoff}\n\n{base_obj}",
                             )
                             replacement.objective = base_obj

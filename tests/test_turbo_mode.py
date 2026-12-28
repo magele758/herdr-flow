@@ -405,6 +405,32 @@ class NativeMultiAgentTests(OfflineTestCase):
         with patch.dict(os.environ, {"HFLOW_INTERNAL_MULTI_AGENT": "0"}):
             self.assertEqual(v1_driver.build_native_multi_agent_directive("codex", profile="turbo"), "")
 
+    def test_qa_fix_omits_native_multi_agent_directive_in_balanced_and_turbo(self):
+        for role in ("qa_fix", "qa-fix"):
+            for profile in ("balanced", "turbo"):
+                with self.subTest(role=role, profile=profile):
+                    self.assertEqual(
+                        v1_driver.build_native_multi_agent_directive(
+                            "agy", complexity="complex", role=role, profile=profile,
+                        ),
+                        "",
+                    )
+        # Normal roles retain existing directive behavior in both profiles.
+        self.assertIn(
+            v1_driver.NATIVE_MULTI_AGENT_HEADER,
+            v1_driver.build_native_multi_agent_directive("agy", complexity="complex", role="worker", profile="balanced"),
+        )
+        self.assertIn(
+            v1_driver.NATIVE_MULTI_AGENT_HEADER,
+            v1_driver.build_native_multi_agent_directive("agy", complexity="simple", role="shard", profile="turbo"),
+        )
+        self.assertIn(
+            v1_driver.NATIVE_MULTI_AGENT_HEADER,
+            v1_driver.build_native_multi_agent_directive(
+                "agy", readonly=True, complexity="complex", role="auditor", profile="turbo",
+            ),
+        )
+
 
 class TurboExecutorTests(GitTestCase):
     def setUp(self):

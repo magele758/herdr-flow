@@ -2716,6 +2716,118 @@ class FormationTests(unittest.TestCase):
         self.assertIn("make full-lint", solo.task.description)
         self.assertIn("Use the house style.", solo.task.description)
 
+    def test_qa_fix_briefing_skips_full_verify_closeout_rules_multi_agent_and_acquires_claim(self):
+        from hflow import repo_rules, v1_driver
+        from hflow.executor import HerdrFleetWorkerExecutor
+        from hflow.formations import QA_FIX_SCOPE_CONSTRAINT
+
+        install_rule_pack(
+            self, self.root / "home", briefing_markdown="Use the house style.",
+            constraints=["Keep API stable"], acceptance_criteria=["Repo closeout gate"],
+            extra_verify_commands=["make full-lint"],
+        )
+        full_verify = "python3 scripts/check.py --tier all --build-verify"
+        spec = self.spec(
+            "decompose",
+            verify_command=full_verify,
+            criteria=["Keep user goal"],
+            subtasks=self.dag()[:1],
+            profile="turbo",
+        )
+        orch = self.orchestrator(spec)
+        orch.run_id = self.ledger.create_run(
+            spec, base_sha=self.base, target_ref="HEAD", resolved_mode="decompose",
+        )["run_id"]
+        # Seed a decompose board whose shard IDs do NOT include spec.task_id ("task-1").
+        from hflow.contracts import BoardTask
+        orch.memory.create_board(orch.run_id, [BoardTask(id="a", title="a", allowed_paths=["a.txt"])])
+
+        for checks in ([], None):
+            with self.subTest(checks=checks):
+                qa_fix = orch._prepare(
+                    "int-fix-1", "agy", mode="decompose", base_sha=self.base, work_dir=str(self.repo),
+                    branch="b-int", role="qa_fix", checks=checks,
+                )
+                self.assertEqual(qa_fix.task.role, "qa_fix")
+                self.assertIn(QA_FIX_SCOPE_CONSTRAINT, qa_fix.task.description)
+                self.assertIn("Keep API stable", qa_fix.task.description)
+                self.assertIn("Keep user goal", qa_fix.task.description)
+                self.assertNotIn(full_verify, qa_fix.task.description)
+                self.assertNotIn("Repo closeout gate", qa_fix.task.description)
+                self.assertNotIn("make full-lint", qa_fix.task.description)
+                self.assertNotIn("Use the house style.", qa_fix.task.description)
+                self.assertNotIn(repo_rules.SHARD_SCOPE_TEST_CONSTRAINT, qa_fix.task.description)
+
+                ex = HerdrFleetWorkerExecutor(spec, ledger=self.ledger, resources=orch.resources)
+                prompt = ex._prompt(qa_fix.task)
+                self.assertNotIn(v1_driver.NATIVE_MULTI_AGENT_HEADER, prompt)
+
+                # _claim() must take the direct acquire_claim path like integrator and not fail on the board.
+                claim = orch._claim(qa_fix)
+                self.assertIsNotNone(claim)
+                self.ledger.release_claim(claim.claim_id)
+
+    def test_qa_closeout_dispatches_qa_fix_role_with_scoped_briefing(self):
+        from hflow.formations import QA_FIX_SCOPE_CONSTRAINT
+
+        install_rule_pack(
+            self, self.root / "home", briefing_markdown="Full repo handbook.",
+            constraints=["Keep API stable"], acceptance_criteria=["Repo closeout gate"],
+            extra_verify_commands=["make full-lint"],
+        )
+        full_verify = "python3 scripts/check.py --tier all --build-verify"
+        executor = FakeExecutor(self.root, self.ledger)
+        verify_calls = 0
+
+        def on_verify(command, _work_dir, sha):
+            nonlocal verify_calls
+            verify_calls += 1
+            if verify_calls == 1:
+                return VerifyResult("qa", command, sha, "fail", exit_code=1, output_tail="unit test failed")
+            return VerifyResult("qa", command, sha, "pass", exit_code=0, output_tail="ok")
+
+        def on_wait(task, _handle):
+            target = Path(task.work_dir) / "fix.txt"
+            target.write_text("fixed\n", encoding="utf-8")
+            git(task.work_dir, "add", "--", "fix.txt")
+            git(task.work_dir, "commit", "-qm", "apply qa fix")
+            return {"returncode": 0}
+
+        executor.on_verify = on_verify
+        executor.on_wait = on_wait
+
+        spec = self.spec(
+            "decompose",
+            verify_command=full_verify,
+            criteria=["Keep user goal"],
+            qa_policy=QaPolicy(skip_audit=True, max_fix_rounds=2),
+        )
+        orch = self.orchestrator(spec, executor=executor)
+        orch.mode = "decompose"
+        orch.run_id = self.ledger.create_run(
+            spec, base_sha=self.base, target_ref="HEAD", resolved_mode="decompose",
+        )["run_id"]
+        from hflow.contracts import BoardTask
+        orch.memory.create_board(orch.run_id, [BoardTask(id="a", title="a", allowed_paths=["a.txt"])])
+
+        int_dir = executor.create_worktree(str(self.repo), "hf-int", source_dir=str(self.repo), base_sha=self.base)
+        integrator_task = WorkerTask(
+            "integrator", "codex", int_dir, branch="hf-int",
+            role="integrator", run_id=orch.run_id, task_id=spec.task_id, base_sha=self.base,
+        )
+        integrator = _Attempt(integrator_task, sha=self.base)
+        outcome = orch._qa_closeout(integrator, ["claude"])
+        self.assertTrue(outcome["ok"], outcome)
+        self.assertEqual(len(executor.spawns), 1)
+        fixer = executor.spawns[0]
+        self.assertEqual(fixer.role, "qa_fix")
+        self.assertIn(QA_FIX_SCOPE_CONSTRAINT, fixer.description)
+        self.assertIn("Keep API stable", fixer.description)
+        self.assertNotIn(full_verify, fixer.description)
+        self.assertNotIn("Repo closeout gate", fixer.description)
+        self.assertNotIn("make full-lint", fixer.description)
+        self.assertNotIn("Full repo handbook.", fixer.description)
+
     def test_qa_escalation_picks_alternate_runner_for_missing_or_formation_escalation(self):
         actions = iter([
             {
