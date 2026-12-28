@@ -935,6 +935,63 @@ class Ledger:
                          (run_id, task_id, task_id))
         return [dict(row) for row in rows]
 
+    @classmethod
+    def _parse_attempt_timestamp(cls, raw: Any) -> float | None:
+        """Parse an attempt timestamp stored as ISO-8601 UTC text or a numeric epoch."""
+        if raw is None or isinstance(raw, bool):
+            return None
+        if isinstance(raw, (int, float)):
+            value = float(raw)
+            return value if math.isfinite(value) else None
+        text = str(raw).strip()
+        if not text:
+            return None
+        try:
+            value = float(text)
+        except ValueError:
+            pass
+        else:
+            return value if math.isfinite(value) else None
+        dt = cls._parse_iso_utc(text[:-1] + "+00:00" if text.endswith("z") else text)
+        if dt is None:
+            return None
+        try:
+            value = dt.timestamp()
+        except (OverflowError, OSError, ValueError):
+            return None
+        return value if math.isfinite(value) else None
+
+    def count_running_attempts_by_host(
+        self,
+        *,
+        exclude_run_id: str | None = None,
+        max_age_secs: float = 7200.0,
+    ) -> dict[str, int]:
+        """Count active ``running`` attempts across active runs grouped by normalized host."""
+        max_age = float(max_age_secs)
+        filter_by_age = math.isfinite(max_age) and max_age > 0.0
+        now_ts = time.time() if filter_by_age else 0.0
+        rows = self._all(
+            """SELECT a.host, a.updated_at, a.created_at
+               FROM attempts a
+               JOIN runs r ON a.run_id = r.run_id
+               WHERE a.status = 'running'
+                 AND r.status IN ('running', 'paused')
+                 AND (? IS NULL OR a.run_id != ?)""",
+            (exclude_run_id, exclude_run_id),
+        )
+        counts: dict[str, int] = {}
+        for row in rows:
+            if filter_by_age:
+                ts = self._parse_attempt_timestamp(row["updated_at"])
+                if ts is None:
+                    ts = self._parse_attempt_timestamp(row["created_at"])
+                if ts is None or (now_ts - ts) > max_age:
+                    continue
+            host = str(row["host"] or "").strip() or "local"
+            counts[host] = counts.get(host, 0) + 1
+        return counts
+
     @staticmethod
     def _claim_record(row: sqlite3.Row) -> WriteClaim:
         data = dict(row)

@@ -297,6 +297,160 @@ ledger.reserve_quota('shared-bucket', worker, max_concurrent=2)
         with self.assertRaises(LedgerError):
             self.ledger.update_attempt("missing", status="done")
 
+    def _force_attempt_fields(self, attempt_id, *, host=None, status=None, updated_at=None, created_at=None):
+        updates = []
+        params = []
+        if host is not None:
+            updates.append("host = ?")
+            params.append(host)
+        if status is not None:
+            updates.append("status = ?")
+            params.append(status)
+        if updated_at is not None:
+            updates.append("updated_at = ?")
+            params.append(updated_at)
+        if created_at is not None:
+            updates.append("created_at = ?")
+            params.append(created_at)
+        params.append(attempt_id)
+        with closing(sqlite3.connect(self.db_path)) as db, db:
+            db.execute(f"UPDATE attempts SET {', '.join(updates)} WHERE attempt_id = ?", params)
+
+    def test_count_running_attempts_by_host_across_active_runs_and_normalization(self):
+        self.assertEqual(self.ledger.count_running_attempts_by_host(), {})
+        now_ts = time.time()
+        fresh_iso = datetime.fromtimestamp(now_ts - 60, tz=timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+        run_active_a = self.ledger.create_run(replace(self.spec, request_id=None, run_id="run-active-a"))["run_id"]
+        self.ledger.update_run_status(run_active_a, "running")
+        run_active_b = self.ledger.create_run(replace(self.spec, request_id=None, run_id="run-active-b"))["run_id"]
+        self.ledger.update_run_status(run_active_b, "paused")
+        run_planned = self.ledger.create_run(replace(self.spec, request_id=None, run_id="run-planned"))["run_id"]
+
+        self.ledger.register_attempt(run_active_a, "t1", "att-local-1", runner="codex", host="local", status="running")
+        self.ledger.register_attempt(run_active_a, "t2", "att-empty", runner="agy", host="", status="running")
+        self.ledger.register_attempt(run_active_a, "t3", "att-ws", runner="agy", host="  ", status="running")
+        self.ledger.register_attempt(run_active_a, "t4", "att-node1-a", runner="codex", host=" node-1 ", status="running")
+        self.ledger.register_attempt(run_active_a, "t5", "att-done", runner="codex", host="node-1", status="completed")
+        self.ledger.register_attempt(run_active_b, "t6", "att-null", runner="codex", host="local", status="running")
+        self.ledger.register_attempt(run_active_b, "t7", "att-node1-b", runner="codex", host="node-1", status="running")
+        self.ledger.register_attempt(run_active_b, "t8", "att-node2", runner="codex", host="node-2", status="running")
+        self.ledger.register_attempt(run_planned, "t9", "att-planned", runner="codex", host="node-3", status="running")
+
+        self._force_attempt_fields("att-local-1", updated_at=fresh_iso)
+        self._force_attempt_fields("att-empty", updated_at=fresh_iso)
+        self._force_attempt_fields("att-ws", updated_at=fresh_iso)
+        self._force_attempt_fields("att-node1-a", updated_at=fresh_iso)
+        self._force_attempt_fields("att-node1-b", updated_at=fresh_iso)
+        self._force_attempt_fields("att-node2", updated_at=fresh_iso)
+        self._force_attempt_fields("att-null", host="", updated_at=fresh_iso)
+
+        # Simulate a legacy database where attempts.host allows SQL NULL.
+        legacy_null_db = self.root / "legacy_null" / "ledger.sqlite3"
+        legacy_null_db.parent.mkdir(parents=True, exist_ok=True)
+        with closing(sqlite3.connect(legacy_null_db)) as db, db:
+            db.execute("CREATE TABLE runs (run_id TEXT PRIMARY KEY, status TEXT NOT NULL)")
+            db.execute(
+                """CREATE TABLE attempts (
+                    attempt_id TEXT PRIMARY KEY, run_id TEXT NOT NULL, host TEXT,
+                    status TEXT NOT NULL, created_at TEXT, updated_at TEXT
+                )"""
+            )
+            db.execute("INSERT INTO runs VALUES ('r-null', 'running')")
+            db.execute(
+                "INSERT INTO attempts VALUES ('a-null', 'r-null', NULL, 'running', ?, ?)",
+                (fresh_iso, fresh_iso),
+            )
+        legacy_null_ledger = Ledger(legacy_null_db, self.runs_root, read_only=True)
+
+        with patch("hflow.ledger.time.time", return_value=now_ts):
+            self.assertEqual(legacy_null_ledger.count_running_attempts_by_host(), {"local": 1})
+            self.assertEqual(
+                self.ledger.count_running_attempts_by_host(),
+                {"local": 4, "node-1": 2, "node-2": 1},
+            )
+            read_only = Ledger(self.db_path, self.runs_root, read_only=True)
+            self.assertEqual(
+                read_only.count_running_attempts_by_host(),
+                {"local": 4, "node-1": 2, "node-2": 1},
+            )
+            self.assertEqual(
+                self.ledger.count_running_attempts_by_host(exclude_run_id=run_active_a),
+                {"local": 1, "node-1": 1, "node-2": 1},
+            )
+            self.assertEqual(
+                self.ledger.count_running_attempts_by_host(exclude_run_id=run_active_b),
+                {"local": 3, "node-1": 1},
+            )
+
+    def test_count_running_attempts_by_host_ignores_terminal_runs(self):
+        now_ts = time.time()
+        fresh_iso = datetime.fromtimestamp(now_ts - 30, tz=timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+        live_run = self.ledger.create_run(replace(self.spec, request_id=None, run_id="run-live"))["run_id"]
+        self.ledger.update_run_status(live_run, "running")
+        self.ledger.register_attempt(live_run, "t-live", "att-live", runner="codex", host="local", status="running")
+        self._force_attempt_fields("att-live", updated_at=fresh_iso)
+
+        for status in ("completed", "failed", "cancelled", "awaiting_closeout"):
+            run_id = self.ledger.create_run(replace(self.spec, request_id=None, run_id=f"run-{status}"))["run_id"]
+            self.ledger.update_run_status(run_id, status)
+            attempt_id = f"att-{status}"
+            self.ledger.register_attempt(run_id, f"t-{status}", attempt_id, runner="codex", host=f"host-{status}", status="running")
+            self._force_attempt_fields(attempt_id, updated_at=fresh_iso)
+
+        with patch("hflow.ledger.time.time", return_value=now_ts):
+            self.assertEqual(self.ledger.count_running_attempts_by_host(), {"local": 1})
+
+    def test_count_running_attempts_by_host_filters_stale_and_parses_timestamps(self):
+        now_ts = 1_800_000_000.0
+        iso = lambda ts: datetime.fromtimestamp(ts, tz=timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+        run_id = self.ledger.create_run(replace(self.spec, request_id=None, run_id="run-ages"))["run_id"]
+        self.ledger.update_run_status(run_id, "running")
+        cases = [
+            ("att-boundary", "local", iso(now_ts - 7200.0), iso(now_ts - 9000.0)),
+            ("att-stale-iso", "local", iso(now_ts - 7201.0), iso(now_ts - 7201.0)),
+            ("att-fresh-epoch-num", "epoch-host", now_ts - 120.5, iso(now_ts - 9000.0)),
+            ("att-fresh-epoch-str", "epoch-host", str(now_ts - 10), iso(now_ts - 9000.0)),
+            ("att-stale-epoch", "epoch-host", now_ts - 8000, iso(now_ts - 10)),
+            ("att-fallback-created", "fallback-host", "", iso(now_ts - 300.0)),
+            ("att-fallback-bogus", "fallback-host", "not-a-date", str(int(now_ts - 45))),
+            ("att-lower-z", "iso-host", datetime.fromtimestamp(now_ts - 60, tz=timezone.utc).strftime("%Y-%m-%dT%H:%M:%Sz"), ""),
+            ("att-offset-iso", "iso-host", datetime.fromtimestamp(now_ts - 60, tz=timezone.utc).isoformat(), ""),
+            ("att-unparseable", "broken-host", "bogus", "also-bogus"),
+            ("att-nonfinite", "broken-host", "nan", "inf"),
+        ]
+        for attempt_id, host, updated_at, created_at in cases:
+            self.ledger.register_attempt(run_id, f"t-{attempt_id}", attempt_id, runner="codex", host=host, status="running")
+            self._force_attempt_fields(attempt_id, updated_at=updated_at, created_at=created_at)
+
+        with patch("hflow.ledger.time.time", return_value=now_ts):
+            self.assertEqual(
+                self.ledger.count_running_attempts_by_host(max_age_secs=7200.0),
+                {"local": 1, "epoch-host": 2, "fallback-host": 2, "iso-host": 2},
+            )
+            self.assertEqual(
+                self.ledger.count_running_attempts_by_host(max_age_secs=100.0),
+                {"epoch-host": 1, "fallback-host": 1, "iso-host": 2},
+            )
+            self.assertEqual(
+                self.ledger.count_running_attempts_by_host(max_age_secs=0),
+                {"local": 2, "epoch-host": 3, "fallback-host": 2, "iso-host": 2, "broken-host": 2},
+            )
+            self.assertEqual(
+                self.ledger.count_running_attempts_by_host(max_age_secs=-10),
+                {"local": 2, "epoch-host": 3, "fallback-host": 2, "iso-host": 2, "broken-host": 2},
+            )
+
+        self.assertIsNone(self.ledger._parse_attempt_timestamp(None))
+        self.assertIsNone(self.ledger._parse_attempt_timestamp(True))
+        self.assertIsNone(self.ledger._parse_attempt_timestamp(float("nan")))
+        self.assertIsNone(self.ledger._parse_attempt_timestamp(float("inf")))
+        self.assertIsNone(self.ledger._parse_attempt_timestamp("   "))
+        self.assertEqual(self.ledger._parse_attempt_timestamp(0), 0.0)
+        self.assertEqual(self.ledger._parse_attempt_timestamp("1700000000.5"), 1700000000.5)
+
     def test_claim_overlap_release_and_expiry(self):
         now = time.time()
         original = WriteClaim("c1", self.run_id, "task", "attempt", "/workspace", ["./src/hflow/"], now + 60)
