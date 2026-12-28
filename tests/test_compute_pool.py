@@ -616,6 +616,58 @@ class WorkspaceTransferTests(OfflinePoolTests):
         self.assertEqual(len(self.uploads), 3)
         self.assertNotIn(f"-{tip_sha} ".encode(), self.uploads[-1].split(b"\n\n", 1)[0])
 
+    def test_same_commit_can_keep_build_outputs_and_new_commit_still_cleans(self):
+        old_sha = self.snapshot("old snapshot")
+        tip_sha = self.snapshot("new snapshot")
+
+        def sync(sha, **options):
+            result = self.pool.sync_workspace(self.host, str(self.work_dir), subject_sha=sha, **options)
+            self.assertTrue(result.get("ok"), result)
+
+        def build():
+            (slot / "dist").mkdir(exist_ok=True)
+            (slot / "dist" / "out.js").write_text("built", encoding="utf-8")
+            (slot / "app.tsbuildinfo").write_text("{}", encoding="utf-8")
+
+        sync(old_sha)
+        slot = self.slot_dir()
+        for options in ({"clean_untracked": False}, {"preserve_build_outputs": True}):
+            with self.subTest(options=options):
+                build()
+                (slot / "app.txt").write_text("modified by a check", encoding="utf-8")
+                sync(old_sha, **options)
+                self.assertTrue((slot / "dist" / "out.js").is_file())
+                self.assertTrue((slot / "app.tsbuildinfo").is_file())
+                self.assertEqual((slot / "app.txt").read_text(encoding="utf-8"), "old snapshot")
+
+        build()
+        sync(old_sha)
+        self.assertFalse((slot / "dist").exists())
+        self.assertFalse((slot / "app.tsbuildinfo").exists())
+
+        for sha in (tip_sha, old_sha):  # forward delta, then rewind
+            with self.subTest(sha=sha):
+                build()
+                sync(sha, clean_untracked=False, preserve_build_outputs=True)
+                self.assertFalse((slot / "dist").exists())
+                self.assertFalse((slot / "app.tsbuildinfo").exists())
+
+    def test_sequential_checks_share_build_outputs_only_when_requested(self):
+        sha = self.snapshot("chained checks")
+        options = {"subject_sha": sha, "fallback_local": False}
+        first = self.pool.run_command("mkdir dist && touch dist/out.js", str(self.work_dir), **options)
+        self.assertTrue(first.ok, first)
+        kept = self.pool.run_command(
+            "test -f dist/out.js", str(self.work_dir), clean_untracked=False, **options,
+        )
+        self.assertTrue(kept.ok, kept)
+        sharded = self.pool.run_sharded_verification(
+            "test -f dist/out.js", str(self.work_dir), preserve_build_outputs=True, **options,
+        )
+        self.assertTrue(sharded.ok, sharded)
+        cleaned = self.pool.run_command("test -f dist/out.js", str(self.work_dir), **options)
+        self.assertEqual(cleaned.status, "fail", cleaned)
+
     def test_warm_slot_affinity_breaks_a_tie_between_idle_hosts(self):
         sha = self.snapshot("workspace affinity")
         other_host = node("larger-cold-fixture", ncpu=16)
