@@ -79,7 +79,7 @@ RULE_EVIDENCE_SCRATCH_NAMES: frozenset[str] = frozenset({"settings-pinned"})
 RULE_EVIDENCE_SCRATCH_PREFIXES: tuple[str, ...] = ("baseline-",)
 _RETRO_BUNDLE_RE = re.compile(r"retro-[0-9]{8}-[0-9]{6}-[0-9a-fA-F]+")
 _BACKUP_MAX_AGE_SECS = 30 * 86400
-MEDIA_SUFFIXES: frozenset[str] = frozenset({".mp4", ".webm"})
+MEDIA_SUFFIXES: frozenset[str] = frozenset({".mp4", ".webm", ".png", ".jpg", ".jpeg", ".webp"})
 PROTECTED_JSON_NAMES: frozenset[str] = frozenset({
     "review.json",
     "result.json",
@@ -114,6 +114,7 @@ class PrunePolicy:
     retro_max_age_days: float = 30.0
     retro_max_total_mb: float = 200.0
     retro_keep_last: int = 5
+    awaiting_closeout_max_age_days: float = 14.0
 
     def to_dict(self) -> dict[str, Any]:
         data = asdict(self)
@@ -651,7 +652,7 @@ def _now_iso() -> str:
 
 def _note_dir(media: Path) -> Path:
     parent = media.parent
-    if parent.name == "files":
+    if parent.name in ("files", "frames"):
         return parent.parent
     return parent
 
@@ -1448,6 +1449,8 @@ def _reload_active_runs(
     active_set: set[str],
     active_ids: list[str],
     errors: list[str],
+    *,
+    awaiting_closeout_max_age_days: float = 14.0,
 ) -> bool:
     """Re-read active runs and ui-verify locks. False when the ledger cannot be trusted.
 
@@ -1461,7 +1464,11 @@ def _reload_active_runs(
         errors.extend(reload_errors)
         if reload_blocked:
             return False
-    ids, _worktrees, refresh_errors, blocked = _active_runs(ledger, runs_dirs=runs_dirs)
+    ids, _worktrees, refresh_errors, blocked = _active_runs(
+        ledger,
+        runs_dirs=runs_dirs,
+        awaiting_closeout_max_age_days=awaiting_closeout_max_age_days,
+    )
     errors.extend(refresh_errors)
     if blocked:
         return False
@@ -2182,10 +2189,37 @@ def _summary_work_dirs(summary: Any) -> list[Path]:
     return [Path(work.strip()).expanduser()]
 
 
+def _stale_awaiting_closeout_run(
+    updated_at: str,
+    *,
+    max_age_days: float,
+    now: float | None = None,
+) -> bool:
+    """Return True when an ``awaiting_closeout`` run's ``updated_at`` exceeds ``max_age_days``.
+
+    Missing or unparseable timestamps fail closed and remain protected.
+    Negative, NaN, or infinite values disable expiration.
+    """
+    try:
+        limit = float(max_age_days)
+    except (TypeError, ValueError):
+        return False
+    if limit != limit or limit == float("inf") or limit < 0:
+        return False
+    parsed = _parse_iso_utc(updated_at)
+    if parsed is None:
+        return False
+    current = time.time() if now is None else now
+    age_secs = max(0.0, current - parsed.timestamp())
+    return (age_secs / 86400.0) > limit
+
+
 def _active_runs(
     ledger: Any,
     *,
     runs_dirs: list[Path] | None = None,
+    awaiting_closeout_max_age_days: float = 14.0,
+    now: float | None = None,
 ) -> tuple[list[str], list[Path], list[str], bool]:
     if ledger is None or not hasattr(ledger, "list_runs"):
         return [], [], [], False
@@ -2199,6 +2233,7 @@ def _active_runs(
     active_ids: list[str] = []
     worktrees: list[Path] = []
     errors: list[str] = []
+    current = time.time() if now is None else now
     for run in runs or []:
         if not isinstance(run, dict):
             continue
@@ -2210,6 +2245,12 @@ def _active_runs(
             runs_dirs,
             run_id,
             updated_at=str(run.get("updated_at") or ""),
+        ):
+            continue
+        if status == "awaiting_closeout" and _stale_awaiting_closeout_run(
+            str(run.get("updated_at") or ""),
+            max_age_days=awaiting_closeout_max_age_days,
+            now=current,
         ):
             continue
         active_ids.append(run_id)
@@ -2295,14 +2336,15 @@ def _scan_media(run_dir: Path, run_id: str, *, keep_verdicts: bool, errors: list
         if not artifact.is_dir():
             continue
         # Published bundles store media directly in the artifact directory.
-        # The prune contract also names artifacts/<id>/files/.
+        # The prune contract also names artifacts/<id>/files/ and UI keyframes may live in frames/.
         found.extend(_media_in(artifact, run_id, artifact, keep_verdicts=keep_verdicts, errors=errors))
-        files_dir = artifact / "files"
-        if files_dir.is_symlink():
-            errors.append(f"skip symlink: {files_dir}")
-            continue
-        if files_dir.is_dir():
-            found.extend(_media_in(files_dir, run_id, artifact, keep_verdicts=keep_verdicts, errors=errors))
+        for sub_name in ("files", "frames"):
+            sub_dir = artifact / sub_name
+            if sub_dir.is_symlink():
+                errors.append(f"skip symlink: {sub_dir}")
+                continue
+            if sub_dir.is_dir():
+                found.extend(_media_in(sub_dir, run_id, artifact, keep_verdicts=keep_verdicts, errors=errors))
     return found
 
 
@@ -3059,18 +3101,150 @@ def _repo_git_snapshot(repo_path: str) -> tuple[set[str], set[str]] | None:
     return registered, branches
 
 
+def _parse_linked_worktree_repo(wt_path: Path) -> Path | None:
+    """Resolve the owning main repository of a linked git worktree from its ``.git`` file.
+
+    Rejects symlinks, relative ``gitdir`` paths, parent traversal, and non-worktree markers.
+    """
+    from . import worktree_gc
+
+    if wt_path.is_symlink() or not wt_path.is_dir():
+        return None
+    git_marker = wt_path / ".git"
+    if git_marker.is_symlink() or not git_marker.is_file():
+        return None
+    nofollow = getattr(os, "O_NOFOLLOW", 0)
+    try:
+        fd = os.open(git_marker, os.O_RDONLY | nofollow)
+    except OSError:
+        return None
+    try:
+        with os.fdopen(fd, "rb") as handle:
+            fd = -1
+            raw = handle.read(4096).decode("utf-8", errors="replace")
+    except OSError:
+        if fd >= 0:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+        return None
+    first_line = raw.splitlines()[0].strip() if raw.splitlines() else ""
+    if not first_line.startswith("gitdir:"):
+        return None
+    raw_gitdir = first_line[len("gitdir:"):].strip()
+    if not raw_gitdir:
+        return None
+    raw_path = Path(raw_gitdir)
+    if not raw_path.is_absolute() or ".." in raw_path.parts:
+        return None
+    gd_path = Path(_gc_path(raw_gitdir))
+    if gd_path.parent.name != "worktrees" or gd_path.parent.parent.name != ".git":
+        return None
+    repo = gd_path.parent.parent.parent
+    if not worktree_gc._safe_path(repo) or not repo.is_dir():
+        return None
+    repo_git = repo / ".git"
+    if repo_git.is_symlink() or not repo_git.is_dir():
+        return None
+    return repo
+
+
+def _repo_head_branch(repo_path: str) -> str:
+    """Return the checked-out branch name of ``repo_path``, falling back to ``HEAD``."""
+    try:
+        res = subprocess.run(
+            ["git", "-C", repo_path, "symbolic-ref", "--quiet", "--short", "HEAD"],
+            stdin=subprocess.DEVNULL, capture_output=True, text=True, errors="replace", timeout=10,
+        )
+        if res.returncode == 0 and res.stdout.strip():
+            return res.stdout.strip()
+    except (OSError, subprocess.TimeoutExpired):
+        pass
+    return "HEAD"
+
+
+def _discover_untracked_tmp_worktrees(
+    tmp_dirs: list[Path] | None,
+    *,
+    max_age_hours: float,
+    protected: set[str],
+    known_worktree_paths: set[str],
+    now: float,
+) -> dict[str, list[tuple[str, str]]]:
+    """Discover aged, untracked linked git worktrees under ``hflow-*`` temp directories.
+
+    Targets ephemeral worktrees such as ``hf-verified-*``, ``hf-integration-*``, or
+    ``hf-audit-*`` that are not referenced by any active or recorded ledger run.
+    Respects ``max_age_hours`` so newly created in-flight worktrees are never touched.
+    """
+    age_limit = _nonnegative(max_age_hours)
+    scan_dirs = _default_tmp_dirs() if tmp_dirs is None else _dedupe_dirs(list(tmp_dirs))
+    protected_paths = [Path(p) for p in protected if str(p).strip()]
+    protected_exact, protected_ancestors = _build_protected_index(protected_paths)
+    by_repo: dict[str, list[tuple[str, str]]] = {}
+    seen_children: set[Path] = set()
+    seen_wt: set[str] = set(known_worktree_paths)
+    for root in scan_dirs:
+        if root.is_symlink() or not root.is_dir():
+            continue
+        try:
+            children = sorted(root.iterdir(), key=lambda item: item.name)
+        except OSError:
+            continue
+        for child in children:
+            if not _matches_tmp_prefix(child.name):
+                continue
+            if child.is_symlink() or not child.is_dir():
+                continue
+            if _is_probe_or_pub(child.name) or _is_ephemeral_audit(child.name):
+                continue
+            ident = _identity(child)
+            if ident in seen_children:
+                continue
+            seen_children.add(ident)
+            if _overlaps_indexed(child, protected_exact, protected_ancestors):
+                continue
+            candidates = [child]
+            nested = child / "worktree"
+            if not nested.is_symlink() and nested.is_dir():
+                candidates.append(nested)
+            for wt_path in candidates:
+                gc_wt = _gc_path(str(wt_path))
+                if gc_wt in seen_wt:
+                    continue
+                if _overlaps_indexed(wt_path, protected_exact, protected_ancestors):
+                    continue
+                repo = _parse_linked_worktree_repo(wt_path)
+                if repo is None:
+                    continue
+                try:
+                    newest = _ephemeral_newest_mtime(child)
+                except OSError:
+                    continue
+                age_secs = max(0.0, now - newest)
+                if age_limit > 0 and (age_secs / 3600.0) < age_limit:
+                    continue
+                seen_wt.add(gc_wt)
+                by_repo.setdefault(str(repo), []).append((gc_wt, ""))
+    return by_repo
+
+
 def _plan_inactive_git_gc(
     ledger: Any,
     *,
     active_ids: set[str],
     protected: set[str],
     errors: list[str],
+    tmp_dirs: list[Path] | None = None,
+    tmp_max_age_hours: float = 24.0,
+    now: float | None = None,
 ) -> tuple[list[PruneItem], list[Any], list[str]]:
-    """Plan safe git worktree removal for inactive and dead-coordinator runs.
+    """Plan safe git worktree removal for inactive, dead-coordinator, and untracked tmp worktrees.
 
-    ``awaiting_closeout`` and live ``running``/``paused`` runs stay in
-    ``active_ids`` and are not candidates. ``discard_unmerged`` is false, so a
-    checkout with unique commits or dirty tracked changes is kept. A missing
+    Active runs (live ``running``/``paused`` and non-stale ``awaiting_closeout``)
+    stay in ``active_ids`` and are not candidates. ``discard_unmerged`` is false,
+    so a checkout with unique commits or dirty tracked changes is kept. A missing
     repository is skipped and does not fail the rest of prune.
     """
     from . import worktree_gc
@@ -3084,12 +3258,12 @@ def _plan_inactive_git_gc(
     repos: list[str] = []
     seen_repo: set[str] = set()
     active_paths = {_gc_path(path) for path in protected if str(path).strip()}
+    known_worktree_paths: set[str] = set(active_paths)
     repo_snapshots: dict[str, tuple[set[str], set[str]] | None] = {}
     candidates: list[tuple[str, str, list[dict[str, Any]], str, str, list[tuple[str, str]] | None]] = []
     for run in runs:
         run_id = str(run.get("run_id") or "").strip()
-        status = str(run.get("status") or "").strip().lower()
-        if not run_id or run_id in active_ids or status == "awaiting_closeout":
+        if not run_id or run_id in active_ids:
             continue
         repo = str(run.get("repo_path") or "").strip()
         if not repo:
@@ -3107,13 +3281,17 @@ def _plan_inactive_git_gc(
         extra: list[tuple[str, str]] = []
         work_dir = summary.get("work_dir")
         if isinstance(work_dir, str) and work_dir.strip():
+            gc_wd = _gc_path(work_dir)
+            known_worktree_paths.add(gc_wd)
             branch = str(summary.get("work_branch") or summary.get("branch") or "")
-            extra.append((_gc_path(work_dir), branch))
+            extra.append((gc_wd, branch))
         attempts: list[dict[str, Any]] = []
         for row in _attempt_rows(ledger, run_id):
             copied = dict(row)
             if str(copied.get("work_dir") or "").strip():
-                copied["work_dir"] = _gc_path(str(copied["work_dir"]))
+                gc_wd = _gc_path(str(copied["work_dir"]))
+                copied["work_dir"] = gc_wd
+                known_worktree_paths.add(gc_wd)
             attempts.append(copied)
         registered_paths, managed_branches = snapshot
         has_candidate = any(
@@ -3133,6 +3311,25 @@ def _plan_inactive_git_gc(
             continue
         candidates.append((
             run_id, gc_repo, attempts, _run_target_branch(run), str(run.get("base_sha") or ""), extra or None,
+        ))
+
+    untracked_by_repo = _discover_untracked_tmp_worktrees(
+        tmp_dirs,
+        max_age_hours=tmp_max_age_hours,
+        protected=protected,
+        known_worktree_paths=known_worktree_paths,
+        now=time.time() if now is None else now,
+    )
+    for gc_repo, untracked_entries in untracked_by_repo.items():
+        if gc_repo not in repo_snapshots:
+            repo_snapshots[gc_repo] = _repo_git_snapshot(gc_repo)
+        if repo_snapshots[gc_repo] is None:
+            continue
+        if gc_repo not in seen_repo:
+            seen_repo.add(gc_repo)
+            repos.append(gc_repo)
+        candidates.append((
+            "", gc_repo, [], _repo_head_branch(gc_repo), "", untracked_entries,
         ))
 
     def _plan_one(
@@ -3288,7 +3485,13 @@ def _collect(
         report.ok = False
         return report
 
-    active_ids, worktrees, active_errors, active_blocked = _active_runs(opened, runs_dirs=runs_dirs)
+    now = time.time()
+    active_ids, worktrees, active_errors, active_blocked = _active_runs(
+        opened,
+        runs_dirs=runs_dirs,
+        awaiting_closeout_max_age_days=policy.awaiting_closeout_max_age_days,
+        now=now,
+    )
     errors.extend(active_errors)
     if active_blocked:
         report = _empty_report("prune blocked", dry_run=True, errors=errors)
@@ -3299,7 +3502,6 @@ def _collect(
     active_set = set(active_ids)
     items: list[PruneItem] = []
     media: list[_Media] = []
-    now = time.time()
     for runs_dir in runs_dirs:
         if runs_dir.is_symlink():
             errors.append(f"skip symlink: {runs_dir}")
@@ -3397,6 +3599,9 @@ def _collect(
             active_ids=active_set,
             protected=protected,
             errors=errors,
+            tmp_dirs=policy.tmp_dirs,
+            tmp_max_age_hours=policy.tmp_max_age_hours,
+            now=now,
         )
         items.extend(git_items)
 
@@ -3437,7 +3642,14 @@ def _collect(
             all_lister = list_terminals_fn
 
         def refresh_active() -> bool:
-            return _reload_active_runs(opened, runs_dirs, active_set, active_ids, errors)
+            return _reload_active_runs(
+                opened,
+                runs_dirs,
+                active_set,
+                active_ids,
+                errors,
+                awaiting_closeout_max_age_days=policy.awaiting_closeout_max_age_days,
+            )
 
         fin_items, fin_errors = _scan_finished_terminals(
             opened,
@@ -3514,7 +3726,14 @@ def _collect(
             # Re-verify ownership immediately before EACH individual removal so a run becoming
             # active between removals (or in a newly-created ledger) is never stripped of its terminal.
             for item in finished_items:
-                if not _reload_active_runs(opened, runs_dirs, active_set, active_ids, errors):
+                if not _reload_active_runs(
+                    opened,
+                    runs_dirs,
+                    active_set,
+                    active_ids,
+                    errors,
+                    awaiting_closeout_max_age_days=policy.awaiting_closeout_max_age_days,
+                ):
                     errors.append("finished terminal ownership recheck failed")
                     break
                 fresh_batches, batch_blocked_now = _open_batch_terminal_ids(errors)
@@ -3667,8 +3886,9 @@ def format_prune_report(report: PruneReport) -> str:
             run = f"  (run={item.run_id})" if item.run_id else ""
             lines.append(f"  {item.kind:<18} {item.path}{detail}{run}")
         elif item.kind == "git_worktree":
+            owner = f"run={item.run_id}" if item.run_id else "untracked"
             lines.append(
-                f"  {item.kind:<16} {item.path}  (run={item.run_id}, {item.reason})"
+                f"  {item.kind:<16} {item.path}  ({owner}, {item.reason})"
             )
         else:
             lines.append(f"  {item.kind:<16} {item.size_bytes / (1024 * 1024):8.2f} MB  {item.path}")
