@@ -60,6 +60,8 @@ class CaptureSkydiveTests(unittest.TestCase):
             self.assertEqual(result.telemetry["server_logs"][0]["error_count"], 1)
             saved = json.loads(Path(result.telemetry_path).read_text())
             self.assertEqual(saved["driver"], "skydive")
+            self.assertNotIn("skydive_keyframe_displays", result.telemetry)
+            self.assertNotIn("skydive_keyframe_displays", saved)
         call = calls[0]
         self.assertEqual(call["prompt"], "check login")
         self.assertEqual(call["context"], "ctx")
@@ -67,6 +69,41 @@ class CaptureSkydiveTests(unittest.TestCase):
         self.assertEqual(call["server_log_paths"], ["app.log"])
         self.assertEqual(call["server_log_command"], "echo hi")
         self.assertEqual(call["timeout_secs"], 90)
+
+    def test_keyframe_display_telemetry_preserves_generic_capture(self):
+        run, _ = _fake_run(keyframe_displays=[2, None])
+        policy = UiVerifyPolicy(mode="always", driver="skydive")
+        with tempfile.TemporaryDirectory() as tmp, patch.object(ui_verify.skydive_driver, "run_skydive_capture", run):
+            result = ui_verify.capture_ui(policy, work_dir=tmp, output_dir=Path(tmp) / "out")
+            saved = json.loads(Path(result.telemetry_path).read_text())
+        self.assertEqual(result.status, "captured")
+        self.assertEqual(result.telemetry["skydive_keyframe_displays"], [2, None])
+        self.assertEqual(saved["skydive_keyframe_displays"], [2, None])
+
+    def test_keyframe_display_telemetry_follows_rediscovered_and_capped_frames(self):
+        run, _ = _fake_run(frames=14)
+        displays = [2, 1, None, 1, 2, None, 2, 2, 1, None, 1, 1, 2, None]
+        displays_by_name = {f"frame-{index:04d}.png": display for index, display in enumerate(displays)}
+
+        def reverse_driver_order(**kwargs):
+            raw = run(**kwargs)
+            raw["keyframe_paths"].reverse()
+            raw["keyframe_displays"] = list(reversed(displays))
+            return raw
+
+        policy = UiVerifyPolicy(mode="always", driver="skydive")
+        with tempfile.TemporaryDirectory() as tmp, patch.object(
+            ui_verify.skydive_driver, "run_skydive_capture", reverse_driver_order
+        ):
+            result = ui_verify.capture_ui(policy, work_dir=tmp, output_dir=Path(tmp) / "out")
+            saved = json.loads(Path(result.telemetry_path).read_text())
+        names = [Path(path).name for path in result.keyframe_paths]
+        self.assertEqual(result.status, "captured")
+        self.assertEqual(len(names), 12)
+        self.assertEqual(names, sorted(names))
+        expected = [displays_by_name[name] for name in names]
+        self.assertEqual(result.telemetry["skydive_keyframe_displays"], expected)
+        self.assertEqual(saved["skydive_keyframe_displays"], expected)
 
     def test_status_mapping(self):
         cases = [

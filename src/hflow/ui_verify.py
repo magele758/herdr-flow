@@ -1953,13 +1953,21 @@ def _capture_skydive(
             value = str(raw.get(key) or "")
             if value:
                 result.telemetry[f"skydive_{key}"] = value
+        raw_frames = raw.get("keyframe_paths", [])
+        frames = [
+            str(path) for path in _iter_pngs(out) if not _file_is_unsafe(path)
+        ] or [str(p) for p in raw_frames if Path(p).is_file() and not Path(p).is_symlink()]
+        result.keyframe_paths = _cap_keyframes(frames, _KEYFRAME_TARGET)
+        displays = raw.get("keyframe_displays")
+        if isinstance(displays, list) and len(displays) == len(raw_frames):
+            # Match by path so rediscovery and sampling preserve each frame's display.
+            displays_by_frame = dict(zip(map(str, raw_frames), displays))
+            result.telemetry["skydive_keyframe_displays"] = [
+                displays_by_frame.get(path) for path in result.keyframe_paths
+            ]
         telemetry_path = out / "telemetry.json"
         _write_private(telemetry_path, json.dumps(result.telemetry, ensure_ascii=False))
         result.telemetry_path = str(telemetry_path)
-        frames = [
-            str(path) for path in _iter_pngs(out) if not _file_is_unsafe(path)
-        ] or [str(p) for p in raw.get("keyframe_paths", []) if Path(p).is_file() and not Path(p).is_symlink()]
-        result.keyframe_paths = _cap_keyframes(frames, _KEYFRAME_TARGET)
         result.output_tail = redact_text(str(raw.get("reason") or ""))
         if raw_status == "skipped_unavailable":
             result.status, result.reason = "skipped_unavailable", redact_text(str(raw.get("reason") or "skydive_unavailable"), limit=200)
