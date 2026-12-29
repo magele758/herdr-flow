@@ -1,19 +1,36 @@
 """Check the published operating rules against the frozen v3 contract."""
 
 import re
+import sys
 import unittest
 from pathlib import Path
 
-from hflow.contracts import (
-    CONTROL_PLANE_COMMANDS,
-    EXIT_FORBIDDEN,
-    FORMATION_MODES,
-    SHORTCUT_MODES,
-    WORKER_DATA_PLANE_COMMANDS,
-)
-
-
 ROOT = Path(__file__).resolve().parents[1]
+try:
+    from hflow.contracts import (
+        CONTROL_PLANE_COMMANDS,
+        EXIT_FORBIDDEN,
+        FORMATION_MODES,
+        SHORTCUT_MODES,
+        WORKER_DATA_PLANE_COMMANDS,
+    )
+except ModuleNotFoundError as exc:
+    if exc.name != "hflow":
+        raise
+    # Plain unittest can also run from a checkout without PYTHONPATH.
+    sys.path.insert(0, str(ROOT / "src"))
+    try:
+        from hflow.contracts import (
+            CONTROL_PLANE_COMMANDS,
+            EXIT_FORBIDDEN,
+            FORMATION_MODES,
+            SHORTCUT_MODES,
+            WORKER_DATA_PLANE_COMMANDS,
+        )
+    finally:
+        sys.path.pop(0)
+
+
 DOC_PATHS = ("skill/SKILL.md", "rules/AGENTS.md")
 # contracts.py defines top-level command names. The briefing policy also
 # restricts which subcommands and forms of those commands a Worker may use.
@@ -248,6 +265,27 @@ class SkillRulesTests(unittest.TestCase):
                 self.assertIn("`hflow ui-verify --driver skydive`", doc)
                 self.assertIn("CGWindowListCopyWindowInfo", doc)
                 self.assertIn("screencapture -x -D <display>", doc)
+                self.assertIn("前台应用焦点窗口", doc)
+                self.assertIn("最大可见交叠面积", doc)
+                self.assertIn("skydive_keyframe_displays", doc)
+                self.assertNotIn("跟随 Launcher 所在显示器", doc)
+                self.assertNotIn("按 Launcher 所在显示器", doc)
+        readmes = {
+            name: (ROOT / name).read_text(encoding="utf-8")
+            for name in ("README.md", "README.zh-CN.md")
+        }
+        english = readmes["README.md"]
+        chinese = readmes["README.zh-CN.md"]
+        self.assertIn("screencapture -x -D <display>", english)
+        self.assertIn("frontmost application's focused window", english)
+        self.assertIn("largest visible overlap", english)
+        self.assertIn("skydive_keyframe_displays", english)
+        self.assertNotIn("launcher's display", english)
+        self.assertIn("screencapture -x -D <display>", chinese)
+        self.assertIn("前台应用的焦点窗口", chinese)
+        self.assertIn("最大可见交叠面积", chinese)
+        self.assertIn("skydive_keyframe_displays", chinese)
+        self.assertNotIn("跟随 Launcher 所在显示器", chinese)
 
     def test_worker_plannotator_inbox_suppression_documented(self):
         for path, doc in self.docs.items():
