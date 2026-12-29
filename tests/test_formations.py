@@ -14,6 +14,7 @@ import threading
 import time
 import unittest
 from unittest.mock import patch
+import uuid
 
 from hflow import adapt_hooks, adapt_observer, model_stack, ui_verify, v1_driver
 from hflow.comms import EventComms
@@ -822,20 +823,34 @@ class FormationTests(unittest.TestCase):
     def test_pair_timeout_does_not_wait_for_executor_to_finish(self):
         reached = threading.Event()
         release = threading.Event()
+        wait_exited = threading.Event()
+        block_secs = 10.0
         self.addCleanup(release.set)
 
         def wait_for_release(*_):
             reached.set()
-            release.wait(5)
+            try:
+                release.wait(block_secs)
+            finally:
+                wait_exited.set()
             return {"returncode": 0}
 
         self.executor.on_wait = wait_for_release
-        started = time.monotonic()
-        result = self.orchestrator(self.spec("pair", pair_timeout_secs=0.25)).execute()
-        elapsed = time.monotonic() - started
-        release.set()
-        self.assertTrue(reached.is_set())
-        self.assertLess(elapsed, 2)
+        orch = self.orchestrator(self.spec("pair", pair_timeout_secs=0.5))
+        orch.no_viz = True
+        try:
+            started = time.monotonic()
+            result = orch.execute()
+            elapsed = time.monotonic() - started
+            self.assertTrue(reached.is_set())
+            self.assertFalse(
+                wait_exited.is_set(),
+                f"pair timeout waited for blocked executor (elapsed={elapsed:.3f}s)",
+            )
+            self.assertLess(elapsed, block_secs / 2, f"pair timeout took {elapsed:.3f}s")
+        finally:
+            release.set()
+        self.assertTrue(wait_exited.wait(5.0))
         self.assertEqual((result["status"], result["detail"]), ("blocked", "pair_timeout"))
         self.assertEqual(result["subject_sha"], self.base)
 
@@ -4046,7 +4061,7 @@ class AdaptHookWiringTests(unittest.TestCase):
         return orch, attempt
 
     def test_complete_and_finish_stay_fast_when_hook_runner_blocks(self) -> None:
-        orch, attempt = self._prepared()
+        orch, attempt = self._prepared(f"att-adapt-hook-{uuid.uuid4().hex[:8]}")
         attempt_id = attempt.task.attempt_id
         emitted = adapt_observer.get_global_observer().emit(adapt_observer.ObservationEvent(
             cli="codex",
@@ -4063,8 +4078,10 @@ class AdaptHookWiringTests(unittest.TestCase):
         task_calls: list[dict] = []
         run_calls: list[dict] = []
         task_entered = threading.Event()
+        task_exited = threading.Event()
         run_entered = threading.Event()
         release_task = threading.Event()
+        hook_block_secs = 10.0
         schedule_task = adapt_hooks.schedule_post_task_check
         schedule_run = adapt_hooks.schedule_post_run_check
         caller_thread = threading.get_ident()
@@ -4072,7 +4089,10 @@ class AdaptHookWiringTests(unittest.TestCase):
         def slow_task_runner(_cli, *, attempt_id="", **_kwargs):
             if attempt_id:
                 task_entered.set()
-                release_task.wait(2)
+                try:
+                    release_task.wait(hook_block_secs)
+                finally:
+                    task_exited.set()
             else:
                 run_entered.set()
             return {"changed": False, "events": []}
@@ -4094,15 +4114,29 @@ class AdaptHookWiringTests(unittest.TestCase):
                 started = time.perf_counter()
                 orch._complete(attempt)
                 complete_elapsed = time.perf_counter() - started
-                self.assertLess(complete_elapsed, 0.5, f"_complete blocked for {complete_elapsed:.3f}s")
-                self.assertTrue(task_entered.wait(1.0))
+                self.assertFalse(task_exited.is_set(), "_complete waited for blocked post-task hook")
+                self.assertLess(
+                    complete_elapsed,
+                    hook_block_secs / 2,
+                    f"_complete blocked for {complete_elapsed:.3f}s",
+                )
+                self.assertTrue(task_entered.wait(5.0))
+                self.assertFalse(task_exited.is_set(), "post-task hook exited before release")
                 started = time.perf_counter()
                 finished = orch._finish({"ok": True})
                 finish_elapsed = time.perf_counter() - started
-                self.assertLess(finish_elapsed, 0.5, f"_finish blocked for {finish_elapsed:.3f}s")
+                self.assertFalse(task_exited.is_set(), "_finish waited for blocked post-task hook")
+                self.assertFalse(run_entered.is_set(), "post-run hook bypassed blocked post-task hook")
+                self.assertLess(
+                    finish_elapsed,
+                    hook_block_secs / 2,
+                    f"_finish blocked for {finish_elapsed:.3f}s",
+                )
             finally:
                 release_task.set()
-            self.assertTrue(run_entered.wait(1.0))
+            self.assertTrue(task_exited.wait(5.0))
+            self.assertTrue(run_entered.wait(5.0))
+            adapt_hooks.wait_for_idle(timeout_secs=5.0)
         self.assertEqual(finished["status"], "completed")
         self.assertEqual(adapt_observer.get_global_observer().drain(attempt_id=attempt_id), [])
         self.assertEqual(task_calls[0]["cli"], "codex")
