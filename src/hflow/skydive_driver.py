@@ -32,11 +32,23 @@ POST_SUBMIT_SETTLE_SECS = 1.5
 SUBMIT_CONFIRM_TIMEOUT_SECS = 2.5
 SUBMIT_CONFIRM_POLL_SECS = 0.5
 _K_CG_WINDOW_LIST_ON_SCREEN_ONLY = 1
+_K_CG_WINDOW_LIST_EXCLUDE_DESKTOP_ELEMENTS = 16
 _K_CF_STRING_UTF8 = 0x08000100
 _K_CF_NUMBER_SINT32 = 3
 _K_AX_VALUE_CGPOINT = 1
 _K_AX_VALUE_CGSIZE = 2
 _AX_MESSAGING_TIMEOUT_SECS = 0.5
+_IGNORED_DISPLAY_OWNERS = frozenset({
+    "skydive",
+    "dock",
+    "control center",
+    "notification center",
+    "window server",
+    "systemuiserver",
+    "spotlight",
+    "screensaverengine",
+    "loginwindow",
+})
 _BEARER_RE = re.compile(r"Bearer\s+[A-Za-z0-9._+\-/=]+", re.I)
 _SECRET_RE = re.compile(r"(?i)\b(xsec_token|token|password|secret|api[_-]?key)\s*=\s*([^\s&]+)")
 _ERROR_RE = re.compile(r"(?:\bERROR\b|\bFATAL\b|\bException\b|\bTraceback\b|\b5\d\d\b)", re.I)
@@ -480,10 +492,147 @@ def _copy_ax_attribute(ax: Any, cf: Any, element: Any, label: str) -> int | None
         cf.CFRelease(key)
 
 
-def _default_get_active_window_rect() -> tuple[float, float, float, float] | None:
-    """Read the frontmost app's focused window in global screen coordinates."""
+def _get_frontmost_app() -> tuple[int | None, str]:
+    """Return ``(pid, name)`` of the frontmost macOS application via ``lsappinfo``."""
+    if sys.platform != "darwin":
+        return None, ""
+    try:
+        front = subprocess.run(
+            ["lsappinfo", "front"],
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            text=True,
+            timeout=2,
+            check=False,
+        )
+        asn = (front.stdout or "").strip()
+        if front.returncode != 0 or not asn:
+            return None, ""
+        info = subprocess.run(
+            ["lsappinfo", "info", "-only", "pid", "-only", "name", asn],
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            text=True,
+            timeout=2,
+            check=False,
+        )
+        out = info.stdout or ""
+        if info.returncode != 0 or not out:
+            return None, ""
+        pid_match = re.search(r"\bpid\s*=\s*(\d+)", out)
+        name_match = re.match(r'\s*"([^"]+)"', out)
+        pid = int(pid_match.group(1)) if pid_match else None
+        name = name_match.group(1).strip() if name_match else ""
+        return pid, name
+    except (OSError, ValueError, subprocess.TimeoutExpired):
+        return None, ""
+
+
+def _list_onscreen_app_windows() -> list[dict[str, Any]] | None:
+    """List normal-layer onscreen app windows in front-to-back Z-order via CoreGraphics."""
     if sys.platform != "darwin":
         return None
+    try:
+        cg, cf = _load_cg_window_cf()
+    except (OSError, AttributeError):
+        return None
+    arr = cg.CGWindowListCopyWindowInfo(
+        _K_CG_WINDOW_LIST_ON_SCREEN_ONLY | _K_CG_WINDOW_LIST_EXCLUDE_DESKTOP_ELEMENTS, 0
+    )
+    if not arr:
+        return None
+    keys: dict[str, Any] = {}
+    windows: list[dict[str, Any]] = []
+    try:
+        for label in (
+            "kCGWindowOwnerName",
+            "kCGWindowOwnerPID",
+            "kCGWindowName",
+            "kCGWindowBounds",
+            "kCGWindowIsOnscreen",
+            "kCGWindowLayer",
+            "kCGWindowNumber",
+        ):
+            keys[label] = cf.CFStringCreateWithCString(None, label.encode("ascii"), _K_CF_STRING_UTF8)
+        count = cf.CFArrayGetCount(arr)
+        for index in range(count):
+            entry = cf.CFArrayGetValueAtIndex(arr, index)
+            if not entry:
+                continue
+            layer_ref = cf.CFDictionaryGetValue(entry, keys["kCGWindowLayer"])
+            layer_val = ctypes.c_int(0)
+            if layer_ref:
+                cf.CFNumberGetValue(layer_ref, _K_CF_NUMBER_SINT32, ctypes.byref(layer_val))
+            if int(layer_val.value) != 0:
+                continue
+            onscreen_ref = cf.CFDictionaryGetValue(entry, keys["kCGWindowIsOnscreen"])
+            if onscreen_ref and not bool(cf.CFBooleanGetValue(onscreen_ref)):
+                continue
+            bounds_ref = cf.CFDictionaryGetValue(entry, keys["kCGWindowBounds"])
+            rect = _CGRect()
+            if not bounds_ref or not cg.CGRectMakeWithDictionaryRepresentation(bounds_ref, ctypes.byref(rect)):
+                continue
+            if float(rect.size.width) < 200.0 or float(rect.size.height) < 150.0:
+                continue
+            pid_ref = cf.CFDictionaryGetValue(entry, keys["kCGWindowOwnerPID"])
+            pid_val = ctypes.c_int(0)
+            if pid_ref:
+                cf.CFNumberGetValue(pid_ref, _K_CF_NUMBER_SINT32, ctypes.byref(pid_val))
+            num_ref = cf.CFDictionaryGetValue(entry, keys["kCGWindowNumber"])
+            num_val = ctypes.c_int(0)
+            if num_ref:
+                cf.CFNumberGetValue(num_ref, _K_CF_NUMBER_SINT32, ctypes.byref(num_val))
+            windows.append({
+                "id": int(num_val.value),
+                "pid": int(pid_val.value),
+                "owner": _cf_string_to_py(cf, cf.CFDictionaryGetValue(entry, keys["kCGWindowOwnerName"])),
+                "name": _cf_string_to_py(cf, cf.CFDictionaryGetValue(entry, keys["kCGWindowName"])),
+                "rect": (float(rect.origin.x), float(rect.origin.y), float(rect.size.width), float(rect.size.height)),
+            })
+        return windows
+    except (OSError, AttributeError, TypeError, ValueError):
+        return None
+    finally:
+        for ref in keys.values():
+            if ref:
+                cf.CFRelease(ref)
+        cf.CFRelease(arr)
+
+
+def _cg_frontmost_window_rect(
+    *,
+    frontmost_app: tuple[int | None, str] | None = None,
+    app_windows: list[dict[str, Any]] | None = None,
+) -> tuple[float, float, float, float] | None:
+    """Resolve the active non-Skydive app's topmost onscreen window via lsappinfo + CoreGraphics."""
+    windows = _list_onscreen_app_windows() if app_windows is None else app_windows
+    if not windows:
+        return None
+    pid, name = _get_frontmost_app() if frontmost_app is None else frontmost_app
+    lower_name = (name or "").strip().lower()
+    if lower_name and lower_name not in _IGNORED_DISPLAY_OWNERS:
+        for win in windows:
+            rect = win.get("rect")
+            if not isinstance(rect, (tuple, list)) or len(rect) != 4:
+                continue
+            win_owner = str(win.get("owner") or "").strip().lower()
+            if win_owner in _IGNORED_DISPLAY_OWNERS:
+                continue
+            if (pid is not None and win.get("pid") == pid) or (pid is None and win_owner == lower_name):
+                return (float(rect[0]), float(rect[1]), float(rect[2]), float(rect[3]))
+    for win in windows:
+        rect = win.get("rect")
+        if not isinstance(rect, (tuple, list)) or len(rect) != 4:
+            continue
+        win_owner = str(win.get("owner") or "").strip().lower()
+        if win_owner in _IGNORED_DISPLAY_OWNERS:
+            continue
+        return (float(rect[0]), float(rect[1]), float(rect[2]), float(rect[3]))
+    return None
+
+
+def _ax_focused_window_rect() -> tuple[float, float, float, float] | None:
+    """Read the frontmost app's focused window via Accessibility API when available."""
     try:
         ax, cf = _load_ax_cf()
         system = ax.AXUIElementCreateSystemWide()
@@ -520,6 +669,16 @@ def _default_get_active_window_rect() -> tuple[float, float, float, float] | Non
                 cf.CFRelease(ref)
     except (OSError, AttributeError, TypeError, ValueError):
         return None
+
+
+def _default_get_active_window_rect() -> tuple[float, float, float, float] | None:
+    """Read the frontmost app's focused window in global screen coordinates."""
+    if sys.platform != "darwin":
+        return None
+    rect = _ax_focused_window_rect()
+    if rect is not None:
+        return rect
+    return _cg_frontmost_window_rect()
 
 
 def _cf_string_to_py(cf: Any, ref: Any) -> str:
@@ -808,15 +967,27 @@ def _default_set_clipboard(value: Any) -> None:
 def _default_capture_screen(path: Path, display: int | None = None) -> int | None:
     """Capture the screen and return the applied display selector, if any."""
     try:
-        if display is not None and int(display) >= 1:
-            proc = subprocess.run(
-                ["screencapture", "-x", "-D", str(int(display)), str(path)],
-                stdin=subprocess.DEVNULL,
-                check=False,
-                timeout=10,
-            )
-            if proc.returncode == 0 and path.is_file():
-                return int(display)
+        path.unlink(missing_ok=True)
+    except OSError:
+        pass
+    if display is not None:
+        try:
+            display_num = int(display)
+            if display_num >= 1:
+                proc = subprocess.run(
+                    ["screencapture", "-x", "-D", str(display_num), str(path)],
+                    stdin=subprocess.DEVNULL,
+                    check=False,
+                    timeout=10,
+                )
+                if proc.returncode == 0 and path.is_file():
+                    return display_num
+        except (OSError, ValueError, subprocess.TimeoutExpired):
+            try:
+                path.unlink(missing_ok=True)
+            except OSError:
+                pass
+    try:
         subprocess.run(["screencapture", "-x", str(path)], stdin=subprocess.DEVNULL, check=False, timeout=10)
     except (OSError, ValueError, subprocess.TimeoutExpired):
         pass
@@ -858,6 +1029,12 @@ def run_skydive_capture(*, output_dir: Path, prompt: str = "", context: str = ""
     output.mkdir(parents=True, exist_ok=True)
     frames_dir = output / "keyframes"
     frames_dir.mkdir(parents=True, exist_ok=True)
+    for stale in frames_dir.glob("frame-*.png"):
+        try:
+            if not stale.is_symlink():
+                stale.unlink(missing_ok=True)
+        except OSError:
+            pass
     paths = [str(item) for item in (server_log_paths or [])]
     offsets = snapshot_log_offsets(paths)
     ops = dict(_ops or {})
@@ -976,31 +1153,42 @@ def run_skydive_capture(*, output_dir: Path, prompt: str = "", context: str = ""
                 deadline = time.monotonic() + max(0.0, float(timeout_secs))
                 next_frame = 0.0
                 frame_index = 0
+
+                def _capture_one_frame() -> None:
+                    nonlocal frame_index
+                    frame = frames_dir / f"frame-{frame_index:04d}.png"
+                    frame_index += 1
+                    try:
+                        frame.unlink(missing_ok=True)
+                    except OSError:
+                        pass
+                    try:
+                        applied_display = None
+                        if using_default_capture:
+                            active_rect = get_active_window_rect()
+                            displays = get_display_bounds()
+                            display = _display_index_for_rect(active_rect, displays)
+                            if display is None and launcher_center is not None:
+                                display = _display_index_for_point(*launcher_center, displays)
+                            applied_display = capture_screen(frame, display=display)
+                        else:
+                            capture_screen(frame)
+                        if frame.is_file():
+                            keyframes.append(str(frame))
+                            keyframe_displays.append(applied_display)
+                    except Exception:
+                        pass
+
                 while time.monotonic() < deadline:
                     if report_server.event.is_set() or report_path.is_file():
+                        if not keyframes:
+                            _capture_one_frame()
                         report = _load_report(report_path)
                         status = "captured"
                         break
                     now = time.monotonic()
                     if now >= next_frame:
-                        frame = frames_dir / f"frame-{frame_index:04d}.png"
-                        frame_index += 1
-                        try:
-                            applied_display = None
-                            if using_default_capture:
-                                active_rect = get_active_window_rect()
-                                displays = get_display_bounds()
-                                display = _display_index_for_rect(active_rect, displays)
-                                if display is None and launcher_center is not None:
-                                    display = _display_index_for_point(*launcher_center, displays)
-                                applied_display = capture_screen(frame, display=display)
-                            else:
-                                capture_screen(frame)
-                            if frame.is_file():
-                                keyframes.append(str(frame))
-                                keyframe_displays.append(applied_display)
-                        except Exception:
-                            pass
+                        _capture_one_frame()
                         next_frame = now + max(0.01, float(frame_interval_secs))
                     remaining = deadline - time.monotonic()
                     if remaining > 0:

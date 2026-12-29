@@ -626,6 +626,91 @@ class MultiDisplayAndSubmitHardeningTests(unittest.TestCase):
         self.assertEqual(keys.count((36, 0)), 1)
         self.assertEqual(captured_displays, [2])
 
+    def test_active_window_falls_back_to_lsappinfo_and_cg_when_ax_unavailable(self) -> None:
+        displays = [
+            (0.0, 0.0, 1728.0, 1117.0),
+            (0.0, -1080.0, 1920.0, 1080.0),
+            (-1920.0, -1200.0, 1920.0, 1200.0),
+        ]
+        windows = [
+            {"id": 1, "pid": 100, "owner": "Skydive", "name": "Task", "rect": (-1500.0, -900.0, 400.0, 300.0)},
+            {"id": 2, "pid": 200, "owner": "屏幕共享", "name": "Mac mini", "rect": (-1551.0, -967.0, 1280.0, 772.0)},
+            {"id": 3, "pid": 300, "owner": "Google Chrome", "name": "OPC OS", "rect": (20.0, 40.0, 1600.0, 1000.0)},
+        ]
+        with patch.object(skydive_driver.sys, "platform", "darwin"), \
+             patch.object(skydive_driver, "_ax_focused_window_rect", return_value=None), \
+             patch.object(skydive_driver, "_get_frontmost_app", return_value=(300, "Google Chrome")), \
+             patch.object(skydive_driver, "_list_onscreen_app_windows", return_value=windows):
+            rect = skydive_driver._default_get_active_window_rect()
+        self.assertEqual(rect, (20.0, 40.0, 1600.0, 1000.0))
+        self.assertEqual(skydive_driver._display_index_for_rect(rect, displays), 1)
+
+        # When Skydive itself is momentarily frontmost, skip Skydive and pick topmost non-ignored window.
+        with patch.object(skydive_driver.sys, "platform", "darwin"), \
+             patch.object(skydive_driver, "_ax_focused_window_rect", return_value=None), \
+             patch.object(skydive_driver, "_get_frontmost_app", return_value=(100, "Skydive")), \
+             patch.object(skydive_driver, "_list_onscreen_app_windows", return_value=windows):
+            rect2 = skydive_driver._default_get_active_window_rect()
+        self.assertEqual(rect2, (-1551.0, -967.0, 1280.0, 772.0))
+
+    def test_default_capture_screen_falls_back_on_targeted_timeout_and_clears_stale_file(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="hflow-skydive-cap-timeout-") as raw_dir:
+            frame = Path(raw_dir) / "frame.png"
+            frame.write_bytes(b"stale-from-previous-run")
+            cmds: list[list[str]] = []
+
+            def fake_run(cmd, **_kwargs):
+                cmds.append(list(cmd))
+                if "-D" in cmd:
+                    raise skydive_driver.subprocess.TimeoutExpired(cmd, 10)
+                frame.write_bytes(b"fresh-default-png")
+                return type("Proc", (), {"returncode": 0})()
+
+            with patch.object(skydive_driver.subprocess, "run", side_effect=fake_run):
+                actual_display = skydive_driver._default_capture_screen(frame, display=3)
+            self.assertIsNone(actual_display)
+            self.assertEqual(cmds[0], ["screencapture", "-x", "-D", "3", str(frame)])
+            self.assertEqual(cmds[1], ["screencapture", "-x", str(frame)])
+            self.assertEqual(frame.read_bytes(), b"fresh-default-png")
+
+    def test_reused_output_dir_purges_stale_keyframes_and_fast_report_still_captures_frame(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="hflow-skydive-reuse-") as raw_dir:
+            out = Path(raw_dir)
+            frames_dir = out / "keyframes"
+            frames_dir.mkdir(parents=True, exist_ok=True)
+            stale = frames_dir / "frame-0009.png"
+            stale.write_bytes(b"old-frame")
+
+            def instant_report(*_args, **_kwargs) -> None:
+                (out / skydive_driver.REPORT_FILENAME).write_text(json.dumps({"status": "PASS"}), encoding="utf-8")
+
+            ops = {
+                "check_available": lambda: (True, ""),
+                "get_launcher_rect": lambda: (10.0, 20.0, 500.0, 100.0),
+                "get_active_window_rect": lambda: (20.0, 40.0, 1200.0, 800.0),
+                "get_display_bounds": lambda: [(0.0, 0.0, 1728.0, 1117.0)],
+                "send_key": lambda *k: instant_report() if k == (36, 0) else None,
+                "click_point": lambda *_pt: None,
+                "get_clipboard": lambda: "clip",
+                "set_clipboard": lambda _v: None,
+                "sleep": lambda _s: None,
+                "launch_sleep": lambda _s: None,
+            }
+
+            def fake_capture(path: Path, display: int | None = None) -> int | None:
+                path.write_bytes(b"new-frame")
+                return display
+
+            with patch.object(skydive_driver, "_default_capture_screen", side_effect=fake_capture):
+                result = skydive_driver.run_skydive_capture(
+                    output_dir=out, prompt="Run", timeout_secs=5, frame_interval_secs=15.0,
+                    lock_path=out / "lock", _ops=ops,
+                )
+            self.assertFalse(stale.exists())
+            self.assertEqual(result["status"], "pass")
+            self.assertEqual([Path(p).name for p in result["keyframe_paths"]], ["frame-0000.png"])
+            self.assertEqual(result["keyframe_displays"], [1])
+
 
 if __name__ == "__main__":
     unittest.main()
