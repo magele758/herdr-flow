@@ -2693,5 +2693,223 @@ class PruneRuleEvidenceAndAuditTmpTests(unittest.TestCase):
         self.assertTrue((active_entry / "settings-pinned" / "runtime.sqlite").is_file())
 
 
+class PruneImageMediaAwaitingTtlAndUntrackedWorktreeTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self._tmp = tempfile.TemporaryDirectory()
+        self.root = Path(self._tmp.name).resolve()
+        self.runs = self.root / "runs"
+        self.runs.mkdir()
+        self.tmp_scan = self.root / "tmp"
+        self.tmp_scan.mkdir()
+        self.repo = self.root / "repo"
+        self.repo.mkdir()
+        self._git("init", "-b", "main")
+        self._git("config", "user.name", "Test")
+        self._git("config", "user.email", "test@example.com")
+        (self.repo / "README.md").write_text("hello\n", encoding="utf-8")
+        self._git("add", "README.md")
+        self._git("commit", "-qm", "init")
+
+    def tearDown(self) -> None:
+        self._tmp.cleanup()
+
+    def _git(self, *args: str, cwd: Path | None = None) -> str:
+        res = subprocess.run(
+            ["git", "-C", str(cwd or self.repo), *args],
+            capture_output=True, text=True, check=True,
+        )
+        return res.stdout.strip()
+
+    def _make_linked_worktree(self, parent_name: str, branch: str, *, nested: bool = True) -> Path:
+        parent = self.tmp_scan / parent_name
+        parent.mkdir(parents=True, exist_ok=True)
+        wt = parent / "worktree" if nested else parent
+        self._git("worktree", "add", "-b", branch, str(wt), "HEAD")
+        return wt
+
+    def _set_run_updated_at(self, db_path: Path, run_id: str, iso_ts: str) -> None:
+        import sqlite3
+
+        conn = sqlite3.connect(str(db_path))
+        try:
+            conn.execute("UPDATE runs SET updated_at = ? WHERE run_id = ?", (iso_ts, run_id))
+            conn.commit()
+        finally:
+            conn.close()
+
+    def test_image_frames_are_pruned_by_age_and_budget_while_preserving_json(self) -> None:
+        art_root = self.runs / "run-planned" / "artifacts" / "art-1"
+        old_png = _write(art_root / "frame-0000.png", b"p" * 80)
+        old_nested = _write(art_root / "frames" / "kf-01.png", b"k" * 80)
+        fresh_webp = _write(art_root / "frame-fresh.webp", b"w" * 80)
+        review = _write(art_root / "review.json", b'{"passed": true}\n')
+        result = _write(art_root / "result.json", b'{"ok": true}\n')
+        _backdate(old_png, days=10)
+        _backdate(old_nested, days=10)
+        _backdate(fresh_webp, days=1)
+
+        policy = PrunePolicy(
+            runs_dir=self.runs,
+            tmp_dirs=[self.tmp_scan],
+            include_tmp=False,
+            include_terminals=False,
+            include_finished_terminals=False,
+            include_rule_evidence=False,
+            include_evolve=False,
+            max_age_days=7.0,
+            max_total_mb=40 / (1024 * 1024),  # forces fresh_webp over budget
+        )
+        applied = run_prune(policy, apply=True)
+        self.assertTrue(applied.ok, applied.errors)
+        pruned_names = {Path(i.path).name: i.reason for i in applied.items if i.kind == "media"}
+        self.assertEqual(pruned_names.get("frame-0000.png"), "age_expired")
+        self.assertEqual(pruned_names.get("kf-01.png"), "age_expired")
+        self.assertEqual(pruned_names.get("frame-fresh.webp"), "size_budget")
+        self.assertFalse(old_png.exists())
+        self.assertFalse(old_nested.exists())
+        self.assertFalse(fresh_webp.exists())
+        self.assertTrue(review.is_file())
+        self.assertTrue(result.is_file())
+        note = json.loads((art_root / "pruned.json").read_text(encoding="utf-8"))
+        self.assertIn("frame-0000.png", note["pruned"])
+        self.assertIn("kf-01.png", note["pruned"])
+        self.assertIn("frame-fresh.webp", note["pruned"])
+
+    def test_stale_awaiting_closeout_expires_while_fresh_and_unmerged_stay_protected(self) -> None:
+        db_path = self.root / "ledger.db"
+        ledger = Ledger(db_path, self.runs)
+
+        # 1. Fresh awaiting_closeout (< 14 days): stays protected.
+        wt_fresh = self._make_linked_worktree("hflow-await-fresh", "hf-await-fresh")
+        spec_fresh = ExecutionSpec("t1", "p", str(self.repo), "t1", "d", request_id="r-fresh")
+        ledger.create_run(spec_fresh, run_id="run-await-fresh", base_sha="abc", resolved_mode="decompose")
+        ledger.register_attempt("run-await-fresh", "t1", "att-fresh", runner="mock", work_dir=str(wt_fresh), branch="hf-await-fresh", status="completed")
+        ledger.update_run_status("run-await-fresh", "awaiting_closeout")
+        fresh_png = _write(self.runs / "run-await-fresh" / "artifacts" / "art" / "frame-0000.png", b"f" * 64)
+        _backdate(fresh_png, days=30)
+
+        # 2. Stale awaiting_closeout (> 14 days) with clean merged worktree: reclaimed.
+        wt_stale_clean = self._make_linked_worktree("hflow-await-stale", "hf-await-stale")
+        spec_stale = ExecutionSpec("t2", "p", str(self.repo), "t2", "d", request_id="r-stale")
+        ledger.create_run(spec_stale, run_id="run-await-stale", base_sha="abc", resolved_mode="decompose")
+        ledger.register_attempt("run-await-stale", "t2", "att-stale", runner="mock", work_dir=str(wt_stale_clean), branch="hf-await-stale", status="completed")
+        ledger.update_run_status("run-await-stale", "awaiting_closeout")
+        self._set_run_updated_at(db_path, "run-await-stale", "2020-01-01T00:00:00Z")
+        stale_png = _write(self.runs / "run-await-stale" / "artifacts" / "art" / "frame-0000.png", b"s" * 64)
+        _backdate(stale_png, days=30)
+
+        # 3. Stale awaiting_closeout (> 14 days) WITH unique unmerged commit: worktree still kept!
+        wt_stale_unmerged = self._make_linked_worktree("hflow-await-unmerged", "hf-await-unmerged")
+        self._git("commit", "--allow-empty", "-qm", "keep me", cwd=wt_stale_unmerged)
+        spec_unmerged = ExecutionSpec("t3", "p", str(self.repo), "t3", "d", request_id="r-unmerged")
+        ledger.create_run(spec_unmerged, run_id="run-await-unmerged", base_sha="abc", resolved_mode="decompose")
+        ledger.register_attempt("run-await-unmerged", "t3", "att-unmerged", runner="mock", work_dir=str(wt_stale_unmerged), branch="hf-await-unmerged", status="completed")
+        ledger.update_run_status("run-await-unmerged", "awaiting_closeout")
+        self._set_run_updated_at(db_path, "run-await-unmerged", "2020-01-01T00:00:00Z")
+
+        policy = PrunePolicy(
+            runs_dir=self.runs,
+            tmp_dirs=[self.tmp_scan],
+            include_tmp=True,
+            include_media=True,
+            include_scratch=True,
+            include_terminals=False,
+            include_finished_terminals=False,
+            include_rule_evidence=False,
+            include_evolve=False,
+            max_age_days=7.0,
+            tmp_max_age_hours=24.0,
+            awaiting_closeout_max_age_days=14.0,
+        )
+        applied = run_prune(policy, ledger=ledger, apply=True)
+        self.assertTrue(applied.ok, applied.errors)
+        self.assertIn("run-await-fresh", applied.skipped_active_runs)
+        self.assertNotIn("run-await-stale", applied.skipped_active_runs)
+        self.assertNotIn("run-await-unmerged", applied.skipped_active_runs)
+
+        self.assertTrue(wt_fresh.is_dir())
+        self.assertTrue(fresh_png.is_file())
+        self.assertFalse(wt_stale_clean.exists())
+        self.assertFalse(stale_png.exists())
+        self.assertTrue(wt_stale_unmerged.is_dir())
+
+        # Negative TTL disables awaiting_closeout expiration (infinite protection).
+        disabled_ttl = PrunePolicy(
+            runs_dir=self.runs,
+            tmp_dirs=[self.tmp_scan],
+            include_tmp=False,
+            include_media=False,
+            include_scratch=False,
+            include_terminals=False,
+            include_finished_terminals=False,
+            include_rule_evidence=False,
+            include_evolve=False,
+            awaiting_closeout_max_age_days=-1.0,
+        )
+        kept_report = plan_prune(disabled_ttl, ledger=ledger)
+        self.assertIn("run-await-unmerged", kept_report.skipped_active_runs)
+
+    def test_untracked_aged_tmp_worktrees_are_safely_gced_and_fresh_or_unmerged_stay(self) -> None:
+        db_path = self.root / "ledger.db"
+        ledger = Ledger(db_path, self.runs)
+
+        # 1. Aged untracked hf-verified-* worktree with no unmerged commits: removed cleanly.
+        wt_aged_clean = self._make_linked_worktree("hflow-verified-old", "hf-verified-111111111111")
+        _backdate(wt_aged_clean.parent, hours=48)
+
+        # 2. Fresh untracked hf-verified-* worktree (< 24h): stays protected (in-flight).
+        wt_fresh = self._make_linked_worktree("hflow-verified-new", "hf-verified-222222222222")
+
+        # 3. Aged untracked worktree WITH unmerged commit: stays protected.
+        wt_aged_unmerged = self._make_linked_worktree("hflow-integ-unmerged", "hf-integration-333333333333")
+        self._git("commit", "--allow-empty", "-qm", "unmerged work", cwd=wt_aged_unmerged)
+        _backdate(wt_aged_unmerged.parent, hours=48)
+
+        # 4. Aged untracked worktree on unmanaged branch: stays protected.
+        wt_unmanaged = self._make_linked_worktree("hflow-unmanaged", "feature/keep-branch")
+        _backdate(wt_unmanaged.parent, hours=48)
+
+        policy = PrunePolicy(
+            runs_dir=self.runs,
+            tmp_dirs=[self.tmp_scan],
+            include_tmp=True,
+            include_media=False,
+            include_scratch=False,
+            include_terminals=False,
+            include_finished_terminals=False,
+            include_rule_evidence=False,
+            include_evolve=False,
+            tmp_max_age_hours=24.0,
+        )
+        planned = plan_prune(policy, ledger=ledger)
+        self.assertTrue(planned.ok, planned.errors)
+        wt_items = [i for i in planned.items if i.kind == "git_worktree"]
+        self.assertEqual([i.path for i in wt_items], [str(wt_aged_clean)])
+        self.assertEqual(wt_items[0].run_id, "")
+        self.assertIn("(untracked,", format_prune_report(planned))
+
+        applied = run_prune(policy, ledger=ledger, apply=True)
+        self.assertTrue(applied.ok, applied.errors)
+        self.assertFalse(wt_aged_clean.exists())
+        self.assertFalse(wt_aged_clean.parent.exists())
+        self.assertTrue(wt_fresh.is_dir())
+        self.assertTrue(wt_aged_unmerged.is_dir())
+        self.assertTrue(wt_unmanaged.is_dir())
+        branches = self._git("for-each-ref", "--format=%(refname:short)", "refs/heads/").splitlines()
+        self.assertNotIn("hf-verified-111111111111", branches)
+        self.assertIn("hf-verified-222222222222", branches)
+        self.assertIn("hf-integration-333333333333", branches)
+        self.assertIn("feature/keep-branch", branches)
+
+    def test_cli_prune_awaiting_closeout_days_flag(self) -> None:
+        from hflow import cli
+
+        parser = cli.build_parser()
+        args = parser.parse_args(["prune", "--awaiting-closeout-days", "5.5"])
+        self.assertEqual(args.awaiting_closeout_days, 5.5)
+        policy = cli._prune_policy_from_args(args)
+        self.assertEqual(policy.awaiting_closeout_max_age_days, 5.5)
+
+
 if __name__ == "__main__":
     unittest.main()

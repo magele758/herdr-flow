@@ -839,6 +839,12 @@ def _prune_subparser(sub) -> None:
     )
     prune_cmd.add_argument("--no-terminals", action="store_true", help="不回收已结束或失联 run 的孤儿 worker 终端")
     prune_cmd.add_argument("--retro-days", type=float, default=30.0, help="复盘包保留天数，默认 30")
+    prune_cmd.add_argument(
+        "--awaiting-closeout-days",
+        type=float,
+        default=14.0,
+        help="等待收尾（awaiting_closeout）run 的保护期（天），默认 14；超期后允许安全回收已合并/无修改资源",
+    )
     prune_cmd.add_argument("--no-evolve", action="store_true", help="不回收过期演进审查产物与备份")
     finished_scope = prune_cmd.add_mutually_exclusive_group()
     finished_scope.add_argument(
@@ -1431,6 +1437,7 @@ def _prune_policy_from_args(args: argparse.Namespace) -> prune.PrunePolicy:
     extra = {
         "include_evolve": not bool(getattr(args, "no_evolve", False)),
         "retro_max_age_days": float(getattr(args, "retro_days", 30.0)),
+        "awaiting_closeout_max_age_days": float(getattr(args, "awaiting_closeout_days", 14.0)),
     }
     allowed = {item.name for item in fields(prune.PrunePolicy)}
     for key, value in extra.items():
