@@ -35,7 +35,7 @@ from .contracts import (
     new_id,
     ui_verify_config,
 )
-from . import skydive_driver, ui_review
+from . import koto_driver, skydive_driver, ui_review
 
 
 _MAX_MEDIA_BYTES = 50 * 1024 * 1024
@@ -519,7 +519,7 @@ def classify_ui_task(
         return _decision(True, "mode_always", signals=["mode:always"])
 
     strong_text, weak_text, negative, text_labels = _text_signals(title, description)
-    if policy.record_command.strip() or policy.video_path.strip() or policy.driver == "skydive" or _scenario_actions(policy):
+    if policy.record_command.strip() or policy.video_path.strip() or policy.driver in ("skydive", "koto") or _scenario_actions(policy):
         return _decision(True, "explicit", signals=["explicit", *text_labels])
 
     strong_paths, weak_paths, file_labels = _partition_signals(paths)
@@ -1765,9 +1765,12 @@ def _capture_remote(
         return None
     from .compute_pool import ComputePool, remote_checkout_ignores_dirty_edits
 
-    if remote_checkout_ignores_dirty_edits(work_dir, subject_sha) or (
-        not subject_sha and _worktree_is_dirty(work_dir)
-    ):
+    try:
+        if remote_checkout_ignores_dirty_edits(work_dir, subject_sha) or (
+            not subject_sha and _worktree_is_dirty(work_dir)
+        ):
+            return None
+    except Exception:
         return None
     if compute_pool is None:
         compute_pool = ComputePool()
@@ -1846,7 +1849,8 @@ def merge_ui_verify_policy(
     pool = config.get("compute_pool") if isinstance(config.get("compute_pool"), dict) else config
     host = str(pool.get("ui_host", pool.get("uiHost", "")) or "").strip()
     if pool.get("enabled") and host and host.lower() != "local":
-        return replace(policy, capture_host=host)
+        merged = replace(policy, capture_host=host)
+        return merged.carry_explicit_fields(policy.explicit_fields())
     return policy
 
 
@@ -1986,6 +1990,114 @@ def _capture_skydive(
         return _capture_internal_error(exc, out, mode_used="skydive", runner_used="skydive")
 
 
+def _koto_prompt(policy: UiVerifyPolicy, work_dir: str) -> tuple[str, str]:
+    """Return (prompt, error_reason); the prompt file overrides inline text."""
+    raw = (policy.koto_prompt_file or "").strip()
+    if not raw:
+        return (policy.koto_prompt or "").strip(), ""
+    path = Path(raw).expanduser()
+    if not path.is_absolute():
+        path = Path(work_dir).expanduser() / path
+    try:
+        if path.is_symlink() or not path.is_file() or path.stat().st_size > 256 * 1024:
+            return "", "missing_koto_prompt_file"
+        return path.read_text(encoding="utf-8", errors="replace").strip(), ""
+    except OSError:
+        return "", "missing_koto_prompt_file"
+
+
+def _koto_optional_telemetry(raw: dict[str, Any]) -> dict[str, Any]:
+    extras: dict[str, Any] = {}
+    mapping = (
+        ("report_path", "koto_report_path"),
+        ("prompt_path", "koto_prompt_path"),
+        ("koto_url", "koto_url"),
+        ("confirm_policy", "koto_confirm_policy"),
+        ("confirm_blocked", "koto_confirm_blocked"),
+        ("koto_logs", "koto_logs"),
+        ("koto_telemetry", "koto_telemetry"),
+        ("koto_snapshot", "koto_snapshot"),
+    )
+    for src, dest in mapping:
+        value = raw.get(src)
+        if value in (None, "", [], {}, False):
+            continue
+        extras[dest] = value
+    return extras
+
+
+def _capture_koto(
+    policy: UiVerifyPolicy,
+    *,
+    work_dir: str,
+    output_dir: str | Path,
+    env: dict[str, str] | None = None,
+) -> UiCaptureResult:
+    out = _prepare_output_dir(output_dir)
+    try:
+        result = _with_output_dir(UiCaptureResult(mode_used="koto", runner_used="koto"), out)
+        prompt, problem = _koto_prompt(policy, work_dir)
+        if problem:
+            result.status, result.reason = "capture_error", problem
+            return result
+        raw = koto_driver.run_koto_capture(
+            output_dir=out,
+            prompt=prompt,
+            context=(policy.context or "").strip(),
+            criteria=_configured_criteria(policy),
+            koto_url=(policy.koto_url or "").strip(),
+            target_app=(policy.koto_target_app or "").strip(),
+            max_turns=policy.koto_max_turns,
+            timeout_secs=int(policy.koto_timeout_secs or 360),
+            confirm_policy=policy.koto_confirm_policy or "fail_closed",
+            server_log_paths=list(policy.server_log_paths or []),
+            server_log_command=policy.server_log_command or "",
+            work_dir=work_dir,
+        )
+        raw_status = str(raw.get("status") or "capture_error")
+        report = raw.get("report") if isinstance(raw.get("report"), dict) else {}
+        logs = raw.get("server_logs") if isinstance(raw.get("server_logs"), list) else []
+        result.duration_ms = int(raw.get("duration_ms") or 0)
+        result.telemetry = {
+            "driver": "koto",
+            "koto_status": raw_status,
+            "agent_status": raw_status,
+            "agent_report": report,
+            "server_logs": logs,
+        }
+        result.telemetry.update(_koto_optional_telemetry(raw if isinstance(raw, dict) else {}))
+        raw_frames = raw.get("keyframe_paths", [])
+        frames = [
+            str(path) for path in _iter_pngs(out) if not _file_is_unsafe(path)
+        ] or [str(p) for p in raw_frames if Path(p).is_file() and not Path(p).is_symlink()]
+        result.keyframe_paths = _cap_keyframes(frames, _KEYFRAME_TARGET)
+        displays = raw.get("keyframe_displays")
+        if isinstance(displays, list) and len(displays) == len(raw_frames):
+            displays_by_frame = dict(zip(map(str, raw_frames), displays))
+            result.telemetry["koto_keyframe_displays"] = [
+                displays_by_frame.get(path) for path in result.keyframe_paths
+            ]
+        telemetry_path = out / "telemetry.json"
+        _write_private(telemetry_path, json.dumps(result.telemetry, ensure_ascii=False))
+        result.telemetry_path = str(telemetry_path)
+        result.output_tail = redact_text(str(raw.get("reason") or ""))
+        if raw_status == "skipped_unavailable":
+            result.status, result.reason = "skipped_unavailable", redact_text(str(raw.get("reason") or "koto_unavailable"), limit=200)
+        elif raw_status == "timeout":
+            result.status, result.reason = "capture_error", "timeout"
+            result.partial = bool(result.keyframe_paths)
+        elif raw_status == "capture_error":
+            result.status, result.reason = "capture_error", redact_text(str(raw.get("reason") or "koto_failed"), limit=200)
+            result.partial = bool(result.keyframe_paths)
+        elif not result.keyframe_paths:
+            result.status, result.reason = "capture_error", "no_media"
+        else:
+            result.status = "captured"
+        return result
+    except Exception as exc:
+        return _capture_internal_error(exc, out, mode_used="koto", runner_used="koto")
+
+
 def capture_ui(
     policy: UiVerifyPolicy,
     decision: UiTaskDecision | None = None,
@@ -2008,7 +2120,17 @@ def capture_ui(
         elif policy.driver == "skydive":
             # Skydive drives the local macOS desktop; never route it to a remote host.
             result = _capture_skydive(policy, work_dir=work_dir, output_dir=output_dir, env=env)
+        elif policy.driver == "koto":
+            # Koto drives the local desktop via loopback; never route it to a remote host.
+            result = _capture_koto(policy, work_dir=work_dir, output_dir=output_dir, env=env)
         else:
+            if not policy.record_command.strip():
+                _actions, problem = _normalize_actions(policy, policy.base_url.strip())
+                if problem == "bad_scenario":
+                    result = UiCaptureResult(status="capture_error", reason="bad_scenario", mode_used="mode_b")
+                    if subject_sha and isinstance(result.telemetry, dict):
+                        result.telemetry.setdefault("subject_sha", subject_sha)
+                    return result
             host = _resolve_ui_capture_host(policy)
             remote = None
             if host.lower() != "local":
@@ -2053,9 +2175,7 @@ def _count_http_5xx(telemetry: dict[str, Any]) -> int:
     return count
 
 
-def _skydive_summary(telemetry: dict[str, Any]) -> dict[str, Any]:
-    if telemetry.get("driver") != "skydive":
-        return {}
+def _server_log_error_count(telemetry: dict[str, Any]) -> int:
     logs = telemetry.get("server_logs")
     errors = 0
     for row in logs if isinstance(logs, list) else []:
@@ -2063,11 +2183,37 @@ def _skydive_summary(telemetry: dict[str, Any]) -> dict[str, Any]:
             errors += int(row.get("error_count") or 0) if isinstance(row, dict) else 0
         except (TypeError, ValueError):
             pass
-    return {
-        "driver": "skydive",
-        "skydive_status": str(telemetry.get("skydive_status") or ""),
-        "server_log_errors": errors,
-    }
+    return errors
+
+
+def _skydive_summary(telemetry: dict[str, Any]) -> dict[str, Any]:
+    driver = telemetry.get("driver")
+    if driver == "skydive":
+        return {
+            "driver": "skydive",
+            "skydive_status": str(telemetry.get("skydive_status") or ""),
+            "server_log_errors": _server_log_error_count(telemetry),
+        }
+    if driver == "koto":
+        return {
+            "driver": "koto",
+            "koto_status": str(telemetry.get("koto_status") or ""),
+            "agent_status": str(telemetry.get("agent_status") or ""),
+            "server_log_errors": _server_log_error_count(telemetry),
+        }
+    return {}
+
+
+def _koto_report_failed(telemetry: dict[str, Any]) -> bool:
+    statuses = [
+        str(telemetry.get("koto_status") or "").lower(),
+        str(telemetry.get("agent_status") or "").lower(),
+    ]
+    report = telemetry.get("agent_report")
+    if isinstance(report, dict):
+        statuses.append(str(report.get("overall") or "").lower())
+        statuses.append(str(report.get("status") or "").lower())
+    return any(status in ("fail", "blocked") for status in statuses)
 
 
 def _telemetry_summary(capture: UiCaptureResult, *, video_dropped: str = "") -> dict[str, Any]:
@@ -2145,6 +2291,21 @@ def _promote_telemetry(capture: UiCaptureResult, policy: UiVerifyPolicy) -> tupl
                 "severity": "P1",
                 "category": "server_log_error",
                 "summary": "server log errors during Skydive capture",
+                "source": "server_logs",
+            })
+    elif telemetry.get("driver") == "koto":
+        if _koto_report_failed(telemetry):
+            blocking.append({
+                "severity": "P0",
+                "category": "koto_report_failed",
+                "summary": "Koto reported FAIL/BLOCKED",
+                "source": "agent_report",
+            })
+        if _skydive_summary(telemetry).get("server_log_errors"):
+            advisory.append({
+                "severity": "P1",
+                "category": "server_log_error",
+                "summary": "server log errors during Koto capture",
                 "source": "server_logs",
             })
     return blocking, advisory
@@ -2604,6 +2765,7 @@ def run_ui_verification(
             updates["cleanup_raw_capture"] = cfg_cleanup
     if isinstance(spec_or_policy, ExecutionSpec) and not policy.acceptance_criteria and spec_or_policy.criteria:
         policy.acceptance_criteria = list(spec_or_policy.criteria)
+        spec_or_policy.ui_verify.acceptance_criteria = list(policy.acceptance_criteria)
     if updates:
         policy = replace(policy, **updates).carry_explicit_fields(explicit)
         if isinstance(spec_or_policy, ExecutionSpec):
@@ -2744,7 +2906,7 @@ def run_ui_verification(
                 verify_status = "error"
             ledger.save_verify_result(run_id, task_id, attempt_id, VerifyResult(
                 check_id="ui_verify",
-                command=policy.record_command or policy.base_url or ("skydive" if policy.driver == "skydive" else "ui_verify"),
+                command=policy.record_command or policy.base_url or (policy.driver if policy.driver in ("skydive", "koto") else "ui_verify"),
                 subject_sha=subject_sha,
                 status=verify_status,
                 output_tail=capture.output_tail,
@@ -3078,6 +3240,13 @@ def _paint(text: str, code: str, enabled: bool) -> str:
     return f"\033[{code}m{text}\033[0m"
 
 
+def _koto_format_bit(telemetry: dict[str, Any]) -> str:
+    if telemetry.get("driver") != "koto":
+        return ""
+    status = str(telemetry.get("koto_status") or telemetry.get("agent_status") or "").strip()
+    return f"koto {status}" if status else "koto"
+
+
 def format_ui_verify_block(
     gate_or_data: UiVerifyGateResult | dict[str, Any],
     *,
@@ -3112,7 +3281,11 @@ def format_ui_verify_block(
         health = "telemetry clean" if clean else "telemetry noted"
         show = f"hflow ui-verify show --run {rid}" if rid else "hflow ui-verify show"
         p1_paint = _paint(f"P1×{p1}", "33", use_color and bool(p1))
-        return f"UI VERIFY  {mark} {_paint('PASS', '32', use_color)}  P0×{p0} {p1_paint}  {video_bit} · {health} · {show}"
+        koto_bit = _koto_format_bit(telemetry)
+        detail = f"{video_bit} · {health}"
+        if koto_bit:
+            detail += f" · {koto_bit}"
+        return f"UI VERIFY  {mark} {_paint('PASS', '32', use_color)}  P0×{p0} {p1_paint}  {detail} · {show}"
 
     subject = str(data.get("subject_sha") or "")
     head = str(data.get("head_sha") or "")
@@ -3149,9 +3322,13 @@ def format_ui_verify_block(
         page_errors = telemetry.get("page_errors", telemetry.get("pageerrors", 0))
         failed = telemetry.get("failed_requests", 0)
         http_5xx = telemetry.get("http_5xx", 0)
-        lines.append(
+        telemetry_line = (
             f"  telemetry  console.error {console_errors} · pageerror {page_errors} · http {failed} · 5xx {http_5xx}"
         )
+        koto_bit = _koto_format_bit(telemetry)
+        if koto_bit:
+            telemetry_line += f" · {koto_bit}"
+        lines.append(telemetry_line)
     for finding in data.get("findings") or []:
         if not isinstance(finding, dict) or finding.get("type") == UI_TELEMETRY_SUMMARY_TYPE:
             continue
