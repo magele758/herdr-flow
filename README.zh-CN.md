@@ -456,7 +456,8 @@ flowchart LR
   - `--command`（注入 `$HFLOW_UI_VERIFY_DIR` 执行 Shell 命令，测试/工作流脚本须把 `.mp4`/`.webm` 及可选 `telemetry.json` 写入该目录）；
   - `--video`（直接审查已有 `.mp4`/`.webm`，可选 `--telemetry` 与 `--context`）；
   - `--driver skydive`（在本机 macOS 桌面运行 OpenAI Skydive E2E；需要已安装 Skydive 和 macOS 辅助功能权限，不能远程采集。使用 `--skydive-prompt` 或 `--skydive-prompt-file`，文件优先；任一提示词参数都会隐含选择此驱动。默认超时 360 秒，`--skydive-timeout` 范围为 30–1800 秒。窗口探测优先使用 CoreGraphics `CGWindowListCopyWindowInfo`（`osascript` 回退），冷启动唤起后会等待稳定并在 Launcher 仍停留在空闲态时重试提交一次。每帧截图会通过 macOS Accessibility（后台 CLI 会话下自动回退 `lsappinfo` + `CGWindowListCopyWindowInfo`）读取前台应用的焦点窗口，并按窗口与各活跃显示器的最大可见交叠面积，用 `screencapture -x -D <display>` 截取对应显示器；窗口不可用时，用最后一次定位的 Launcher 中心映射到当前显示器布局，仍无法选屏时回退到默认 `screencapture`。UI Verify 遥测 `skydive_keyframe_displays` 与保留的 `keyframe_paths` 同序；1 起编号表示成功应用 `-D`，`null` 表示默认或未知截图。Skydive 返回结构化 PASS/FAIL/BLOCKED 验收结果及带时间戳截图，供 Stage 0/VLM 审查。协同规则：凡涉及 UI 界面与交互逻辑的改动，在本机 macOS 且 Skydive 可用时，单测后应主动配合 `hflow ui-verify --driver skydive` 检测，不要仅靠无 URL 的 `auto` 占位放行；纯静态/无头、远程/CI 或并行无人值守场景继续使用 Playwright。）
-- **服务端日志关联**：重复传入 `--server-log <path>` 可把文件日志与 Skydive 采集关联；仅收集采集开始后的新增字节。`--server-log-command <cmd>` 在采集结束后执行一次并合并其输出。每个来源均有大小上限，送入遥测/VLM 前会脱敏；不会收集此前的历史日志。
+  - `--driver koto`（对接本机 Koto 回环 HTTP 服务的无额度限制桌面 E2E 驱动，默认 `http://127.0.0.1:8790`，可用 `--koto-url` 或 `HFLOW_KOTO_URL` 配置；严格限定 `127.0.0.1` / `localhost` / `::1` 回环主机、绕过系统代理并禁止重定向以防 SSRF，且永不路由到远端采集主机。Koto 无 4000 字符输入框上限与调用额度限制。支持 `--koto-prompt` / `--koto-prompt-file`（文件优先且任一隐含 `--driver koto`）、`--koto-target-app`、`--koto-max-turns`（`1–200`）、`--koto-timeout`（`30–1800` 秒，默认 `360`）与 `--koto-confirm-policy fail_closed`（默认）。默认非侵入探活 `GET /api/health` 与 `GET /api/computer-use/status`（未运行时返回 `skipped_unavailable` 与恢复提示）；未激活时自动 `POST /api/computer-use/start`，提交 `{text, mode?, targetApp?, maxTurns?, confirmPolicy: "fail_closed"}`，并在轮询中观测到 `pendingConfirm` 非空时立即调用 `POST /api/computer-use/confirm {id, approve: false}` 与 `POST /api/computer-use/emergency-stop` 将报告标为 `BLOCKED` 绝不挂死；任务期间复用焦点窗口跟屏 `screencapture -x -D <display>` 定时采样关键帧（记录 `koto_keyframe_displays`），汇总 Koto `/logs`、`/telemetry`、`/snapshot` 与增量 `--server-log` / `--server-log-command` 日志，并将结构化 `agent_report` 送入 Stage 0 与 VLM 交叉评审。）
+- **服务端日志关联**：重复传入 `--server-log <path>` 可把文件日志与 Skydive 或 Koto 桌面采集关联；仅收集采集开始后的新增字节。`--server-log-command <cmd>` 在采集结束后执行一次并合并其输出。每个来源均有大小上限，送入遥测/VLM 前会脱敏；不会收集此前的历史日志。
 - **功能验收标准**：重复传入 `--ui-criteria "<标准>"`（`run` 与各队形快捷命令同样支持），审查模型会逐条返回 `criteria_results`——`pass`、`fail` 或 `unverified`，附证据与时间戳，而不只是泛化的视觉缺陷。`--ui-dual-review` 启用第二审查员复核关键帧。自动 VLM 链为 `agy`（Gemini 族，原生视频）→ `codex` → `grok`（仅关键帧图像）；可用 `--reviewer` 与 `--review-mode auto|hybrid|video|keyframes` 覆盖。
 - **远程录屏 + 本机评审（`--ui-host`）**：支持通过 `--ui-host auto|local|<ssh>`（或 `run` / 五队形的 `--ui-host` 与环境变量 `HFLOW_UI_HOST`）将 Playwright / 自定义录制卸载到远程计算节点并安全回传录制产物，多模态 VLM 评审始终在本机运行以保凭据不出本机（详见下方「[远程计算池与多机验证](#compute-pool)」）。
 - **维护清理（`hflow prune`）**：计划优先的磁盘与终端回收，覆盖 UI 草稿、过期或超额录像媒体与 UI 关键帧（`.mp4`、`.webm`、`.png`、`.jpg`、`.jpeg`、`.webp`）、`rule-evidence` 规则评估产物及遗留临时快照（`settings-pinned`、`baseline-*`）、遗留的 `hflow-*` 临时目录（含已过期的只读 `hflow-audit-*` 审计快照，以及超龄未入账的 `hflow-*` 关联 git worktree 如 `hf-verified-*` / `hf-integration-*`，均走安全 Git GC 而非盲删）、已结束或失联 run 的孤儿活跃 `hf-*` Worker 终端、已结束的 `hf-*` Herdr 终端（通过 `hc rm` 清理，默认开启），以及账本中过期僵尸 `judging` 交付（阈值 `max(900 秒, 3 × 裁判超时)`），并回收过期复盘包与演进备份。默认会扫描演进产物；从不删除演进队列、复盘 checkout 或仍有效的 undo 备份。未传 `--apply` 时只打印 dry-run 计划；用 `--days`（默认 `7`）、`--max-mb`（默认 `500`）、`--tmp-hours`（默认 `24`）、`--rule-evidence-days`（默认 `7`）、`--rule-evidence-max-mb`（默认 `1024`）、`--retro-days`（默认 `30`）、`--awaiting-closeout-days`（默认 `14`；负数关闭超期）调整，并以 `--no-scratch`、`--no-media`、`--no-rule-evidence`、`--no-tmp`、`--no-terminals`（仅跳过孤儿活跃 `hf-*` Worker 终端）、`--no-finished-terminals`（跳过已结束 Herdr 终端）、`--no-evolve`（跳过复盘包与演进备份清理）跳过对应类别；`--all-finished-terminals`（与 `--no-finished-terminals` 互斥）额外纳入非 `hf-*` 的已结束 Herdr 终端。仅在显式传 `--apply` 时执行删除/回收并把过期 `judging` 标为 `failed`。全程保留 JSON 判决、交付行、活跃 run（孤儿活跃终端保护 `running`/`paused`，其余类别含 `rule-evidence` 与已结束终端清理另保护保护期内的 `awaiting_closeout` 及持有活跃 `ui-verify/.active.pid` 锁的 run）与调用方自身终端（`HC_TERMINAL_ID`），且从不删除演进队列或仍有效的 undo 备份；`hc rm` 不杀活面板，且从不跟随符号链接。已结束终端清单只读 Herdr 会话目录中的 `terminals.json`，不启动 core、不占用 start lock。未关闭的 legacy spawn 批次中的 worker 会保留。机器限定地址以及绑定到其它账本的终端，仅在该账本显示其 run 已非活跃或已不存在时才会移除。清单读取失败是错误而不是空的成功计划。`hc rm` 之前会重读 SQLite，而不是沿用打开时的快照。设置了 `HC_SOCKET` 时，清单与 `hc rm` 使用同一会话。`HFLOW_HOME` 不会挡住默认家目录里未关闭的 legacy 批次。任一别名属于活跃 run 时，该终端会保留。
@@ -476,6 +477,9 @@ hflow ui-verify --repo . --video ./artifacts/trial.webm --context "排查主按�
 
 # OpenAI Skydive 桌面 E2E（本机 macOS 桌面 + 辅助功能权限）
 hflow ui-verify --repo . --driver skydive --skydive-prompt "打开应用并验证保存流程" --ui-criteria "页面显示成功确认" --server-log ./logs/app.log --server-log-command "tail -n 80 ./logs/app.log" --context "排查保存失败"
+
+# 本机 Koto 无额度限制桌面 E2E（回环 HTTP + fail_closed 确认阻断）
+hflow ui-verify --repo . --driver koto --koto-target-app "DemoApp" --koto-prompt "打开应用并验证保存流程" --koto-confirm-policy fail_closed --ui-criteria "页面显示成功确认" --server-log ./logs/app.log --context "验证桌面保存流程"
 ```
 
 ### 一键复盘与隔离自修复（`hflow retro`）
@@ -542,7 +546,7 @@ hflow compute clear-cache --repo .                        # 清理当前仓库�
   - **远端 `git bundle` 流式回退与 `poll` 真实错误摘要**：Worker 无法直连 Git Hub（非 `255` 退出码且命中连接错误）时，`GitBranchHub.prepare_remote_worktree` 自动经 SSH `stdin` 流式导入 `git bundle`（`transport="bundle"`），跳过 hub 推送，故障转移抢救仅提交不推送（`push=False`），回收提交时经 SSH `stdout` 以 base64 bundle 拉回（`pull_remote_branch_bundle`）。`RemoteTmuxExecutor.poll` 在失败时附带去除 ANSI 的 `$marker.log` 尾部（`log_tail`）与单行摘要（最多 240 字符）写入 `error`，并在 `poll`、`read_log`、`tail`、`salvage_git_work`、`send`、`kill` 中统一透传 `wsl_distro`。
 - **远端 CoW 缓存**：Linux SSH worktree 检出成功后，若 `~/.hflow-worktrees/<slug>/.warm-cache` 存在，会尽力用 `cp -a --reflink=always` 水合其中被 git 忽略的顶层及下一层 `node_modules`、`dist`、`build`、`out`。文件系统不支持 reflink 时，依赖回退为符号链接，构建产物做有界复制或干净跳过。水合不向 stdout 输出，也不导致 worktree 创建失败。`HFLOW_WORKSPACE_HYDRATION=off` 关闭该行为。
 - **OPC OS 与 v1 兼容**：`--json-events` 输出 NDJSON 生命周期事件流；全面兼容 v2 `ExecutionSpec`（`repoPath`、`verifyCommand`、`qaPolicy`、`closeoutPolicy`）与 v1 `spawn` 批次。
-- **零依赖单文件分发**：刻意**不是** `pip install` 包。[`scripts/build.py`](scripts/build.py) 将全部 **38 个纯标准库模块** 打进单个自包含可执行文件（`dist/hflow` → `~/.local/bin/hflow`，约 **2.6 MB**），内嵌 SHA-256 构建清单（`hflow --build-info`），原子替换并留存 `hflow.prev` 备份，同步 Skill/规则并安装两款 Herdr Mod（`mods/hflow-graph/` 与 `mods/hflow-workers/`，本机检测到 `herdr-app` 时自动执行 `herdr-app check` 校验）。
+- **零依赖单文件分发**：刻意**不是** `pip install` 包。[`scripts/build.py`](scripts/build.py) 将全部 **40 个纯标准库模块** 打进单个自包含可执行文件（`dist/hflow` → `~/.local/bin/hflow`，约 **2.6 MB**），内嵌 SHA-256 构建清单（`hflow --build-info`），原子替换并留存 `hflow.prev` 备份，同步 Skill/规则并安装两款 Herdr Mod（`mods/hflow-graph/` 与 `mods/hflow-workers/`，本机检测到 `herdr-app` 时自动执行 `herdr-app check` 校验）。
 
 <a id="quick-start"></a>
 
@@ -680,7 +684,7 @@ hflow ui --run "$RUN_ID"
 | 模型与规则 | `hflow cursor-models` | 列出 `cursor-agent` 本机可用模型 ID |
 | 模型与规则 | `hflow agy-switch` | 官方 `agy` OAuth 切号（`logout` / `login --no-browser` / `usage`）+ 本机 Shell 托管 Herdr `agy` 终端优雅原地重载（`agy -r <uuid>` / `agy -c`；`--dry-run`、`--reload-only`、`--include-working`、`--continue-only`、`--no-reload`、`-f`、`--json`） |
 | 验证与演进 | `hflow verify` | 独立验测入口，支持干净树 `verify_cache`、远程计算池卸载（`--host auto\|local\|<ssh>`）、测试自动分片（`--shards [auto\|N\|1]`）与 `--no-cache` |
-| 验证与演进 | `hflow ui-verify` | UI / 工作流录像验证（`--driver playwright\|skydive`；Skydive 为本机 macOS 桌面 E2E，支持 `--skydive-prompt` / `--skydive-prompt-file` / `--skydive-timeout`；可用重复 `--server-log` 关联新增服务端日志，或用 `--server-log-command` 合并采集后命令输出；`--ui-criteria`、`--ui-dual-review`、`--reviewer`、`--review-mode`、Playwright/自定义驱动的 `--ui-host auto\|local\|<ssh>` 远程录屏 + 本机评审；自动 VLM 链 `agy` → `codex` → `grok`）；子命令 `show`、`waive` |
+| 验证与演进 | `hflow ui-verify` | UI / 工作流录像验证（`--driver playwright\|skydive\|koto`；Skydive 为本机 macOS 桌面 E2E，支持 `--skydive-prompt` / `--skydive-prompt-file` / `--skydive-timeout`；Koto 为无额度限制本机回环桌面 E2E，支持 `--koto-prompt` / `--koto-prompt-file`、`--koto-url`、`--koto-target-app`、`--koto-max-turns`、`--koto-timeout` 与 `--koto-confirm-policy fail_closed`；可用重复 `--server-log` 关联新增服务端日志，或用 `--server-log-command` 合并采集后命令输出；`--ui-criteria`、`--ui-dual-review`、`--reviewer`、`--review-mode`、Playwright/自定义驱动的 `--ui-host auto\|local\|<ssh>` 远程录屏 + 本机评审；自动 VLM 链 `agy` → `codex` → `grok`）；子命令 `show`、`waive` |
 | 验证与演进 | `hflow prune` | 计划优先的磁盘与终端回收：UI 草稿、过期/超额录像媒体与 UI 关键帧（`.mp4`/`.webm`/`.png`/`.jpg`/`.jpeg`/`.webp`）、`rule-evidence` 规则评估产物及遗留临时快照（`settings-pinned`、`baseline-*`）、遗留 `hflow-*` 临时目录（含已过期的只读 `hflow-audit-*` 审计快照，以及超龄未入账 `hflow-*` 关联 git worktree 交由安全 Git GC）、已结束/失联 run 的孤儿活跃 `hf-*` Worker 终端与已结束 `hf-*` Herdr 终端（`hc rm`，不杀活面板），并规划/回收过期僵尸 `judging` 交付（阈值 `max(900 秒, 3 × 裁判超时)`）以及过期复盘包与演进备份。支持 `--days`（默认 `7`）、`--max-mb`（默认 `500`）、`--tmp-hours`（默认 `24`）、`--rule-evidence-days`（默认 `7`）、`--rule-evidence-max-mb`（默认 `1024`）、`--retro-days`（默认 `30`）、`--awaiting-closeout-days`（默认 `14`）、`--no-scratch` / `--no-media` / `--no-rule-evidence` / `--no-tmp` / `--no-terminals`（仅跳过孤儿活跃终端） / `--no-finished-terminals`（跳过已结束终端） / `--no-evolve`（跳过复盘包与演进备份清理），以及与 `--no-finished-terminals` 互斥的 `--all-finished-terminals`（额外纳入非 `hf-*` 已结束终端）；`--apply` 才执行删除/回收并将过期 `judging` 标为 `failed`；Git worktree/分支 GC 先出计划，仅处理 `hf-` worktree 与 `opc/`、`hf-` 分支；执行前检查协调器活性并对协调器已死亡的 run 做 reconciliation。回收保留含独有提交的分支；只有 `hflow stop --apply --discard-unmerged` 才显式允许丢弃这些提交；保留 JSON 判决、交付行、活跃 run（孤儿活跃终端保护 `running`/`paused`，其余类别含 `rule-evidence` 与已结束终端另保护保护期内的 `awaiting_closeout` 与活跃 `ui-verify/.active.pid` 锁）与调用方自身终端（`HC_TERMINAL_ID`），从不删除演进队列或仍有效的 undo 备份，且不跟随符号链接。已结束终端清单只读 `terminals.json`（不启动 core）；未关闭的 legacy 批次会保留，机器限定地址或其它账本上的终端仅在该账本证明 run 已非活跃或已不存在时才移除。清单读取失败是错误。删除前会重读 SQLite。`HC_SOCKET` 决定会话；`HFLOW_HOME` 不会挡住默认家目录中未关闭的 legacy 批次 |
 | 验证与演进 | `hflow doctor` | 本机主机、Herdr、CLI 与模型栈实时体检，含只读 `l2.core.shell_hygiene` 检查（针对孤儿 `zsh` `ppid=1`、总 `zsh`、`gitstatusd` 风暴与已结束 Herdr 终端堆积仅报 `WARN` 从不 `FAIL`，`WARN` 时文本输出打印 `fix:` 修复建议；`--json` 在磁盘上的 Herdr 终端清单可读时附带顶层 `finished_hc_terminals` 字段（含 `hc` 不在 PATH；会话由 `HC_SOCKET` 决定，否则为 `HC_SESSION`；该检查不启动 Herdr core）） |
 | 验证与演进 | `hflow selftest` | `--tier l0\|l1\|l2\|l3\|all-offline\|all`、`--repo-tests`、`--require-cli`、`--live-smoke`、`--smoke-runner`、`--model`、`--sandbox shadow\|host`（默认 `shadow`）、`--no-record` |
@@ -738,6 +742,7 @@ hflow ui --run "$RUN_ID"
 | `HFLOW_WORKSPACE_HYDRATION` | `auto`（默认）、`cow`、`symlink`、`copy` 或 `off`。`auto` 把被忽略的依赖和构建产物以写时复制水合进隔离 worktree 与验收克隆；非 CoW 文件系统上依赖用符号链接、产物做有界复制。`off` 关闭水合。可选 `.hflow/hydrate.json` 提供仓库默认（包含、排除与回退上限）；本变量覆盖文件中的模式 |
 | `HFLOW_UI_VERIFY` | 覆盖 `ui_verify.mode`（`off`、`auto` 或 `always`） |
 | `HFLOW_UI_VERIFY_REVIEWER` / `HFLOW_UI_VERIFY_MODEL` / `HFLOW_UI_VERIFY_EFFORT` | 覆盖 UI-verify 多模态审查者、模型或推理档 |
+| `HFLOW_KOTO_URL` | 覆盖 `hflow ui-verify --driver koto` 的本机回环 Koto HTTP 地址（默认 `http://127.0.0.1:8790`；仅允许 `127.0.0.1`、`localhost` 或 `::1`） |
 | `HFLOW_PLAYWRIGHT_NODE_MODULES` | 内置 Playwright 录屏的额外 Node 模块搜索路径 |
 | `HFLOW_SOURCE_REPO` | 覆盖 `hflow retro --review/--fix` 使用的本机 `herdr-flow` 源码目录 |
 | `HFLOW_AGY_MODEL` | 通过环境变量固定 `agy` 槽位模型 |
@@ -880,7 +885,7 @@ hflow ui --run "$RUN_ID"
 <summary><strong>目录结构与 Makefile 目标</strong></summary>
 
 ```text
-src/hflow/                # 38 个纯标准库模块，单文件打包至 ~/.local/bin/hflow
+src/hflow/                # 40 个纯标准库模块，单文件打包至 ~/.local/bin/hflow
   __init__.py             包入口与版本元信息
   contracts.py            冻结 v3 数据类、退出码、GraphSnapshot v1 与用户配置
   executor_manifest.py    6-CLI 声明式执行器清单注册表与安全本机 JSON 覆盖
@@ -894,7 +899,9 @@ src/hflow/                # 38 个纯标准库模块，单文件打包至 ~/.loc
   shadow_sandbox.py       macOS sandbox-exec + 影子主目录只读探针沙箱隔离
   formations.py           race、relay、pair、decompose（流式 DAG）、audit（含 solo / auto）
   qa_closeout.py          验收优先 QA 循环与计划优先 Git 收尾
+  desktop_e2e.py          共享桌面 E2E 采集底座（增量日志、回环报告服务、焦点跟屏截图、结构化报告提取）
   skydive_driver.py       本机 macOS OpenAI Skydive 桌面 E2E 与日志关联
+  koto_driver.py          无额度限制本机回环 Koto 桌面 E2E 驱动与 fail-closed 确认阻断
   delivery.py             自主交付引擎、异构高档 Release Judge、Python 护栏与 Inbox 升级
   executor.py             Herdr、无头与远端 SSH + tmux Worker 执行器
   v1_driver.py            Herdr 终端启动器、内部多 Agent 指令、等待守卫与 v1 批次兼容
