@@ -45,14 +45,17 @@ _MAX_RESPONSE_BYTES = 2 * 1024 * 1024
 _POLL_REQUEST_TIMEOUT = 1.0
 _CLEANUP_TIMEOUT = 1.0
 _INACTIVE_STATES = {"inactive", "stopped", "off"}
-_BUSY_STATES = {"accepted", "queued", "pending", "running", "active", "in_progress", "processing", "started"}
+_BUSY_STATES = {
+    "accepted", "queued", "pending", "running", "active", "in_progress", "processing", "started",
+    "working", "thinking", "listening",
+}
 _FAILED_STATES = {"error", "failed", "fail", "errored", "timeout", "timed_out"}
 _BLOCKED_STATES = {"emergency_stopped", "blocked", "canceled", "cancelled", "confirm_blocked", "denied"}
 _UNSUCCESSFUL_STATES = _FAILED_STATES | _BLOCKED_STATES
 _TERMINAL_STATES = _UNSUCCESSFUL_STATES | {
     "done", "completed", "finished", "success", "succeeded", "pass", "passed",
 }
-_RESULT_FIELDS = ("report", "result", "assistantReply", "lastSummary", "summary", "error")
+_RESULT_FIELDS = ("report", "result", "assistantReply", "lastSummary", "summary", "error", "lastError")
 _REPORT_FIELDS = (*_RESULT_FIELDS, "message")
 _RECOVERY_HINT = "Open Koto.app and check --koto-url or HFLOW_KOTO_URL."
 
@@ -430,7 +433,11 @@ def _watch_task(
                 if status:
                     if _status_finished(status, initial_status, observed_busy):
                         return _TaskOutcome(task_result, status)
-                    observed_busy |= _state(status) in _BUSY_STATES or status.get("taskRunning") is True
+                    observed_busy |= (
+                        _state(status) in _BUSY_STATES
+                        or status.get("taskRunning") is True
+                        or bool(status.get("activeTaskId") or status.get("active_task_id") or status.get("activeTurnId"))
+                    )
                     if _new_result(status, initial_status) and _state(status) not in _TERMINAL_STATES:
                         latest = status
                 if completion:
@@ -522,6 +529,11 @@ def _verdict_fallback(outcome: _TaskOutcome) -> str:
     if states & _BLOCKED_STATES:
         return "BLOCKED"
     if states & _FAILED_STATES:
+        return "FAIL"
+    if any(
+        isinstance(src, dict) and bool(str(src.get("lastError") or src.get("error") or "").strip())
+        for src in (outcome.task_result, outcome.status_result)
+    ):
         return "FAIL"
     return "PASS" if states & _TERMINAL_STATES else "BLOCKED"
 

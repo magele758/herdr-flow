@@ -654,6 +654,31 @@ class KotoCaptureTests(unittest.TestCase):
         for path in result["keyframe_paths"]:
             self.assertEqual(Path(path).read_bytes(), b"offline frame")
 
+    def test_koto_native_thinking_working_to_idle_and_last_error_mapping(self) -> None:
+        task_started = threading.Event()
+        polls = [0]
+
+        def task(_request: _Request) -> dict[str, Any]:
+            task_started.set()
+            return {"state": "accepted", "taskId": "task-native"}
+
+        def status(_request: _Request) -> dict[str, Any]:
+            if not task_started.is_set():
+                return {"state": "idle"}
+            polls[0] += 1
+            if polls[0] == 1:
+                return {"state": "thinking", "activeTaskId": "task-native"}
+            if polls[0] == 2:
+                return {"state": "working", "activeTurnId": "turn-1"}
+            return {"state": "idle", "lastError": "Accessibility click target vanished"}
+
+        self.service.routes["POST", COMPUTER_USE + "task"] = task
+        self.service.routes["GET", COMPUTER_USE + "status"] = status
+        result = self._capture()
+        self.assertEqual(result["status"], "fail")
+        self.assertEqual(result["report"]["overall"], "FAIL")
+        self.assertIn("Accessibility click target vanished", result["report"]["summary"])
+
 
 if __name__ == "__main__":
     unittest.main()
