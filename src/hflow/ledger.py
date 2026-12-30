@@ -622,6 +622,7 @@ def _shrink_text_tree(
     *,
     truncated: list[bool],
     list_limit: int | None = None,
+    dict_limit: int | None = None,
 ) -> Any:
     if isinstance(node, str):
         if len(node) <= limit:
@@ -630,22 +631,43 @@ def _shrink_text_tree(
         return node[-limit:]
     if isinstance(node, dict):
         out: dict[str, Any] = {}
+        extra_keys: list[Any] = []
         for key, value in node.items():
             if key in _EVENT_PROTECTED_FIELDS:
                 # Preserve protected control fields (strings, lists, booleans, etc.) untouched.
                 out[key] = value
             else:
-                out[key] = _shrink_text_tree(value, limit, truncated=truncated, list_limit=list_limit)
+                extra_keys.append(key)
+        if dict_limit is not None and len(extra_keys) > dict_limit:
+            truncated[0] = True
+            kept_keys = extra_keys[:dict_limit]
+            omitted = len(extra_keys) - len(kept_keys)
+            for key in kept_keys:
+                out[key] = _shrink_text_tree(
+                    node[key], limit, truncated=truncated, list_limit=list_limit, dict_limit=dict_limit,
+                )
+            out["_omitted_keys"] = omitted
+        else:
+            for key in extra_keys:
+                out[key] = _shrink_text_tree(
+                    node[key], limit, truncated=truncated, list_limit=list_limit, dict_limit=dict_limit,
+                )
         return out
     if isinstance(node, list):
         items = node
         if list_limit is not None and len(items) > list_limit:
             truncated[0] = True
+            if list_limit <= 0:
+                return [f"... (+{len(items)} omitted)"]
             head_n = max(1, list_limit // 2)
-            tail_n = max(1, list_limit - head_n)
+            tail_n = max(0, list_limit - head_n)
             omitted = len(items) - head_n - tail_n
-            items = [*items[:head_n], f"... (+{omitted} omitted)", *items[-tail_n:]]
-        return [_shrink_text_tree(item, limit, truncated=truncated, list_limit=list_limit) for item in items]
+            tail_part = items[-tail_n:] if tail_n > 0 else []
+            items = [*items[:head_n], f"... (+{omitted} omitted)", *tail_part]
+        return [
+            _shrink_text_tree(item, limit, truncated=truncated, list_limit=list_limit, dict_limit=dict_limit)
+            for item in items
+        ]
     return node
 
 
@@ -660,8 +682,8 @@ def shrink_event_payload(payload: dict[str, Any], *, payload_ref: str = "") -> d
     """Bound oversized event payloads while keeping protected control fields intact.
 
     Triggered when the event carries an on-disk ``payload_ref`` or when the serialized
-    payload exceeds ``MAX_EVENT_PAYLOAD_BYTES``. Long strings keep head+tail context and
-    oversized non-protected collections are compacted so final bytes stay bounded.
+    payload exceeds ``MAX_EVENT_PAYLOAD_BYTES``. Long strings keep their tail and
+    oversized non-protected lists/dicts are compacted so final bytes stay bounded.
     """
     if not payload:
         return payload
@@ -670,26 +692,30 @@ def shrink_event_payload(payload: dict[str, Any], *, payload_ref: str = "") -> d
         return payload
     if not payload_ref and size <= MAX_EVENT_PAYLOAD_BYTES:
         return payload
+
+    def _finalize(candidate: Any, did_truncate: bool) -> tuple[Any, int]:
+        out = {**candidate, "truncated": True} if (did_truncate and isinstance(candidate, dict)) else candidate
+        return out, (_encoded_size(out) or 0)
+
     truncated = [False]
     limit = EVENT_TEXT_TAIL_CHARS
-    list_limit: int | None = None
-    shrunk = _shrink_text_tree(payload, limit, truncated=truncated, list_limit=list_limit)
-    size = _encoded_size(shrunk) or 0
+    shrunk = _shrink_text_tree(payload, limit, truncated=truncated)
+    final_obj, size = _finalize(shrunk, truncated[0])
     while size > MAX_EVENT_PAYLOAD_BYTES and limit > _EVENT_TEXT_FLOOR_CHARS:
         limit //= 2
-        shrunk = _shrink_text_tree(payload, limit, truncated=truncated, list_limit=list_limit)
-        size = _encoded_size(shrunk) or 0
-    for cap in (32, 12, 4):
+        shrunk = _shrink_text_tree(payload, limit, truncated=truncated)
+        final_obj, size = _finalize(shrunk, truncated[0])
+    for list_cap, dict_cap in ((32, None), (12, 32), (4, 12), (2, 4), (0, 0)):
         if size <= MAX_EVENT_PAYLOAD_BYTES:
             break
-        list_limit = cap
-        shrunk = _shrink_text_tree(payload, min(limit, _EVENT_TEXT_FLOOR_CHARS), truncated=truncated, list_limit=list_limit)
-        size = _encoded_size(shrunk) or 0
+        shrunk = _shrink_text_tree(
+            payload, min(limit, _EVENT_TEXT_FLOOR_CHARS),
+            truncated=truncated, list_limit=list_cap, dict_limit=dict_cap,
+        )
+        final_obj, size = _finalize(shrunk, truncated[0])
     if not truncated[0]:
         return payload
-    if isinstance(shrunk, dict):
-        shrunk = {**shrunk, "truncated": True}
-    return shrunk
+    return final_obj
 
 
 def _verify_result_json(result: VerifyResult) -> str:

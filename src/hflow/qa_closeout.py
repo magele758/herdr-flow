@@ -735,7 +735,7 @@ def _classify_audit_payload(
                            "inconclusive": "Audit was inconclusive"}
         summary = str(result.get("summary") or default_summary[decision])
         promoted = False
-        if severity_gate and decision == "pass" and blocking_defects:
+        if decision == "pass" and blocking_defects:
             decision = "fail"
             defect_list = list(blocking_defects)
             if summary.strip().lower() == "audit passed":
@@ -1146,7 +1146,11 @@ def run_qa_loop(
             else:
                 stagnant_rounds += 1
             if policy.plateau_abort_rounds > 0 and stagnant_rounds >= policy.plateau_abort_rounds:
-                residual_blocking = list(blocking_defects) if blocking_defects else list(verdict.defects)
+                residual_blocking = (
+                    list(blocking_defects)
+                    if (blocking_defects or advisory_defects)
+                    else list(verdict.defects)
+                )
                 consolidated_defects = list(dict.fromkeys([*residual_blocking, *accumulated_advisory_defects]))
                 breaker = (
                     f"qa_score_plateau: no improvement >= {policy.plateau_delta:.2f} "
@@ -1159,7 +1163,11 @@ def run_qa_loop(
                              consolidated_defects=list(consolidated_defects))
                 break
         if round_idx == max_rounds:
-            residual_blocking = list(blocking_defects) if blocking_defects else list(verdict.defects)
+            residual_blocking = (
+                list(blocking_defects)
+                if (blocking_defects or advisory_defects)
+                else list(verdict.defects)
+            )
             consolidated_defects = list(dict.fromkeys([*residual_blocking, *accumulated_advisory_defects]))
             break
 

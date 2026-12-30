@@ -1698,6 +1698,12 @@ class GitBranchHub:
             "error": "",
         }
         distro = self._resolve_wsl_distro(host, wsl_distro)
+        if not distro and node is not None:
+            for key in (getattr(node, "host_alias", ""), getattr(node, "id", "")):
+                if key:
+                    distro = self._resolve_wsl_distro(key, getattr(node, "wsl_distro", ""))
+                    if distro:
+                        break
         blocked = (
             node_unavailable_reason(node, wsl_distros=self._wsl_distros, resolved_distro=distro)
             if node is not None
@@ -2168,16 +2174,17 @@ class RemoteTmuxExecutor:
             # mangled by cmd/GBK); park the script on the remote side and launch tmux on the file.
             argv = wsl_stdin_argv(host, distro)
             stdin_text = self._spawn_bootstrap(inner, session_name, work_path, posixpath.dirname(done_file))
+        node_aliases = (node.id, node.host_alias) if node is not None else ()
         try:
             proc = self._run(argv, 20, input=stdin_text.encode("utf-8") if stdin_text is not None else None)
         except Exception as exc:
-            self._circuit_breaker.record_failure(host, f"tmux spawn: {str(exc) or 'ssh failed'}")
+            self._circuit_breaker.record_failure(host, f"tmux spawn: {str(exc) or 'ssh failed'}", aliases=node_aliases)
             return {**result, "error": str(exc) or "ssh failed", "circuit_recorded": True}
         if _proc_fields(proc)[0]:
             error = _command_error(proc, "tmux spawn failed")
-            self._circuit_breaker.record_failure(host, f"tmux spawn: {error}")
+            self._circuit_breaker.record_failure(host, f"tmux spawn: {error}", aliases=node_aliases)
             return {**result, "error": error, "circuit_recorded": True}
-        self._circuit_breaker.record_success(host)
+        self._circuit_breaker.record_success(host, aliases=node_aliases)
         self._launches[host, session_name, ready_file] = (done_file, attempt_id)
         return {**result, "ok": True}
 

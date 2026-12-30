@@ -277,19 +277,13 @@ def _trusted_dependency_roots(
     root: Path,
     policy: HydrationPolicy,
 ) -> tuple[Path, ...]:
-    """Return resolved roots allowed to back symlinked dependency directories."""
+    """Return resolved roots allowed to back symlinked dependency directories.
+
+    Only the active repository / source checkout, explicitly configured
+    ``policy.trusted_dep_roots``, and warm-cache roots under ``~/.hflow-worktrees/<slug>/.warm-cache``
+    are implicitly authorized; arbitrary state directories or unrelated worktrees are excluded.
+    """
     roots: list[Path] = [source.resolve(), root.resolve()]
-    hflow_home_env = os.environ.get("HFLOW_HOME", "").strip()
-    hflow_root = Path(hflow_home_env).expanduser() if hflow_home_env else (Path.home() / ".herdr" / "hflow")
-    for candidate in (
-        hflow_root,
-        Path.home() / ".hflow-worktrees",
-        Path.home() / ".hflow-compute",
-    ):
-        try:
-            roots.append(candidate.resolve())
-        except OSError:
-            continue
     for raw in policy.trusted_dep_roots:
         text = str(raw or "").strip()
         if not text:
@@ -304,10 +298,20 @@ def _trusted_dependency_roots(
     return tuple(dict.fromkeys(roots))
 
 
+def _is_hflow_warm_cache_target(target: Path) -> bool:
+    """Return True only when ``target`` lives inside ``~/.hflow-worktrees/<slug>/.warm-cache``."""
+    try:
+        wt_base = (Path.home() / ".hflow-worktrees").resolve()
+        rel = target.relative_to(wt_base)
+    except (OSError, ValueError):
+        return False
+    return len(rel.parts) >= 2 and rel.parts[1] == ".warm-cache"
+
+
 def _dependency_directory(
     link: Path,
     *,
-    trusted_roots: tuple[Path, ...] | None = None,
+    trusted_roots: tuple[Path, ...] = (),
 ) -> Path | None:
     try:
         target = link.resolve(strict=True)
@@ -315,9 +319,8 @@ def _dependency_directory(
             return None
         if link.is_relative_to(target) or is_forbidden_hydration_path(target.relative_to(target.anchor).as_posix()):
             return None
-        if trusted_roots is not None:
-            if not any(target.is_relative_to(allowed_root) for allowed_root in trusted_roots):
-                return None
+        if not any(target.is_relative_to(allowed_root) for allowed_root in trusted_roots) and not _is_hflow_warm_cache_target(target):
+            return None
         return target
     except (OSError, RuntimeError):  # Broken links and cycles (including Python 3.10).
         return None
@@ -327,7 +330,7 @@ def _scan_candidates(
     root: Path,
     policy: HydrationPolicy,
     *,
-    trusted_roots: tuple[Path, ...] | None = None,
+    trusted_roots: tuple[Path, ...] = (),
 ) -> dict[str, tuple[Path, str, bool]]:
     includes = tuple(Path(pattern).parts for pattern in policy.extra_includes if pattern)
     candidates: dict[str, tuple[Path, str, bool]] = {}
@@ -624,7 +627,7 @@ def _hydrate_entry(
     dest_root: Path,
     source_repo_root: Path,
     rel: str,
-    trusted_roots: tuple[Path, ...] | None = None,
+    trusted_roots: tuple[Path, ...] = (),
 ) -> tuple[str, str]:
     mode = policy.mode
     metadata = src.lstat()

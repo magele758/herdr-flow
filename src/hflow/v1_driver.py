@@ -5384,6 +5384,8 @@ def cmd_fix(args) -> int:
             die(f"向 worker '{name}' ({tid}) 发送返修指令失败: {send_res.stderr.strip()}")
         if pre_screen:
             w["pre_dispatch_screen"] = pre_screen
+        else:
+            w.pop("pre_dispatch_screen", None)
         targeted.add(name)
         print(f"SENT_FIX {name} ({tid}) -> round={w['round']}")
 

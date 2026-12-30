@@ -1588,6 +1588,21 @@ class EventPayloadCompactTests(unittest.TestCase):
             len(json.dumps(stored, ensure_ascii=False).encode("utf-8")), MAX_EVENT_PAYLOAD_BYTES,
         )
 
+        # Oversized non-protected dict with many distinct short keys is also compacted <= 16 KiB.
+        huge_dict_event = self.ledger.append_event(
+            self.run_id, "verify.finished", "coordinator", task_id="task-1",
+            payload={
+                "status": "fail",
+                "extra": {f"key_{i:04d}": "v" * 120 for i in range(250)},
+            },
+        )
+        stored_dict = self._read(huge_dict_event.event_id)
+        self.assertTrue(stored_dict["truncated"])
+        self.assertEqual(stored_dict["status"], "fail")
+        self.assertLessEqual(
+            len(json.dumps(stored_dict, ensure_ascii=False).encode("utf-8")), MAX_EVENT_PAYLOAD_BYTES,
+        )
+
 
 if __name__ == "__main__":
     unittest.main()

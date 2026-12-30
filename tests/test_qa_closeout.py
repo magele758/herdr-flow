@@ -506,7 +506,8 @@ class QaLoopTests(unittest.TestCase):
         self.assertTrue(result["passed"])
         self.assertEqual(result["advisory_defects"], ["[P2] rename helper"])
 
-        # Disabling severity_gate via policy keeps non-blocking fail strictly failing.
+        # Disabling severity_gate via policy keeps non-blocking fail strictly failing,
+        # while contradictory pass verdicts carrying blocking defects still fail closed.
         self.spec.verify_command = "python3 -m unittest"
         self.spec.qa_policy.max_fix_rounds = 1
         self.spec.qa_policy.severity_gate = False
@@ -514,6 +515,11 @@ class QaLoopTests(unittest.TestCase):
         result = self.qa()
         self.assertFalse(result["passed"])
         self.assertEqual(result["last_verdict"]["decision"], "fail")
+
+        self.audit.return_value = {"passed": True, "blocking_defects": ["unmet acceptance criterion"], "defects": []}
+        result_contradiction = self.qa()
+        self.assertFalse(result_contradiction["passed"])
+        self.assertEqual(result_contradiction["last_verdict"]["decision"], "fail")
 
     def test_severity_gate_still_blocks_p0_verify_fail_inconclusive_and_infra_errors(self):
         self.spec.qa_policy.max_fix_rounds = 1

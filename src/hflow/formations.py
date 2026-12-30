@@ -3103,8 +3103,16 @@ class FormationOrchestrator:
                 task = attempt.task
                 local_work_dir = task.work_dir
                 local_branch = task.branch
-                if not shared and (not local_work_dir or not os.path.isdir(local_work_dir)):
-                    local_work_dir, local_branch = self._worktree(task.name, task.base_sha, self.repo)
+                if not shared:
+                    worktree_valid = False
+                    if local_work_dir and _is_repository(local_work_dir):
+                        head_check = _git(local_work_dir, "rev-parse", "--verify", "HEAD")
+                        if head_check.returncode == 0:
+                            cur_head = head_check.stdout.strip()
+                            if not task.base_sha or cur_head == task.base_sha:
+                                worktree_valid = True
+                    if not worktree_valid:
+                        local_work_dir, local_branch = self._worktree(task.name, task.base_sha, self.repo)
                 # Host is immutable in the ledger: use a fresh attempt and claim on the local worktree.
                 replacement = self._prepare(
                     task.name, task.runner, mode=mode or attempt.mode or self.mode, base_sha=task.base_sha,
@@ -6255,64 +6263,66 @@ class FormationOrchestrator:
                         soonest_wait = wait_left if soonest_wait is None else min(soonest_wait, wait_left)
                         continue
                     eligible_slow.append((elapsed, cand_task, cand_attempt))
-                if not eligible_slow:
+                if not eligible_slow or _wave_budget() < 2:
                     return soonest_wait
-                # Pick the longest-running eligible straggler shard.
-                elapsed, task, slow = max(eligible_slow, key=lambda item: item[0])
-                if slow.handle is None or slow.sha or slow.verifying or _wave_budget() < 2:
-                    return None
-                # A remote worktree's current HEAD is not observable here. For local worktrees
-                # check the actual commit, not the eventual result or an uncommitted snapshot.
-                head = _git(slow.task.work_dir, "rev-parse", "HEAD")
-                if head.returncode or head.stdout.strip() != slow.task.base_sha:
-                    return None
-                family = self._attempt_family(slow)
-                if not self._different_runner(slow.task.runner, reviewers, family=family):
-                    return None
                 telemetry = self._quality_telemetry()
-                healthy = resources_module.filter_quality_runners(
+                healthy_pool = resources_module.filter_quality_runners(
                     pool, profiles=self._profiles, telemetry=telemetry, min_reliability=min_quality_reliability,
                 )
-                healthy = [r for r in healthy if not is_degraded(r) and self._different_runner(r, reviewers)]
-                alternate = self._pick_failover_runner(
-                    slow.task.runner, healthy, tried_runners={_runner_id(slow.task.runner)},
-                    exclude_families={family}, require_known_family=True,
-                )
-                if not alternate:
-                    return None
-                worktree = None
-                try:
-                    worktree = self._worktree(task.id, slow.task.base_sha, integration_dir)
-                    # Teardown and ordinary-verification transition share this lock. Never
-                    # convert a shard after it has entered ordinary verification.
-                    with slow.cleanup_lock:
-                        head = _git(slow.task.work_dir, "rev-parse", "HEAD")
-                        if (
-                            slow.verifying
-                            or slow.handle is None
-                            or slow.sha
-                            or head.returncode
-                            or head.stdout.strip() != slow.task.base_sha
-                        ):
+                healthy_pool = [r for r in healthy_pool if not is_degraded(r) and self._different_runner(r, reviewers)]
+                # Try longest-running eligible straggler shards in descending elapsed order so
+                # an already-verifying longest shard never blocks hedging a remaining straggler.
+                for elapsed, task, slow in sorted(eligible_slow, key=lambda item: item[0], reverse=True):
+                    if slow.handle is None or slow.sha or slow.verifying:
+                        continue
+                    # A remote worktree's current HEAD is not observable here. For local worktrees
+                    # check the actual commit, not the eventual result or an uncommitted snapshot.
+                    head = _git(slow.task.work_dir, "rev-parse", "HEAD")
+                    if head.returncode or head.stdout.strip() != slow.task.base_sha:
+                        continue
+                    family = self._attempt_family(slow)
+                    if not self._different_runner(slow.task.runner, reviewers, family=family):
+                        continue
+                    alternate = self._pick_failover_runner(
+                        slow.task.runner, healthy_pool, tried_runners={_runner_id(slow.task.runner)},
+                        exclude_families={family}, require_known_family=True,
+                    )
+                    if not alternate:
+                        continue
+                    worktree = None
+                    try:
+                        worktree = self._worktree(task.id, slow.task.base_sha, integration_dir)
+                        # Teardown and ordinary-verification transition share this lock. Never
+                        # convert a shard after it has entered ordinary verification.
+                        with slow.cleanup_lock:
+                            head = _git(slow.task.work_dir, "rev-parse", "HEAD")
+                            if (
+                                slow.verifying
+                                or slow.handle is None
+                                or slow.sha
+                                or head.returncode
+                                or head.stdout.strip() != slow.task.base_sha
+                            ):
+                                _remove_repair_worktree(worktree[0])
+                                continue
+                            backup = start(
+                                replace(task, runner_hint=alternate), slow.task.base_sha, planned_jobs=dict(active_hosts),
+                                prepared_worktree=worktree, fixed_runner=True,
+                            )
+                            slow.cancel_requested = Event()
+                            backup.cancel_requested = Event()
+                    except Exception as exc:
+                        if worktree:
                             _remove_repair_worktree(worktree[0])
-                            return None
-                        backup = start(
-                            replace(task, runner_hint=alternate), slow.task.base_sha, planned_jobs=dict(active_hosts),
-                            prepared_worktree=worktree, fixed_runner=True,
-                        )
-                        slow.cancel_requested = Event()
-                        backup.cancel_requested = Event()
-                except Exception as exc:
-                    if worktree:
-                        _remove_repair_worktree(worktree[0])
-                    self._event("straggler.skipped", task_id=task.id, reason=str(exc)[:240])
+                        self._event("straggler.skipped", task_id=task.id, reason=str(exc)[:240])
+                        continue
+                    hedged_ids.add(task.id)
+                    repair_groups[task.id] = [slow, backup]
+                    self._event("straggler.hedged", task_id=task.id, runners=[slow.task.runner, alternate],
+                                elapsed_secs=elapsed, threshold_secs=threshold)
+                    _submit_shard(task, backup, is_retry=True)
                     return None
-                hedged_ids.add(task.id)
-                repair_groups[task.id] = [slow, backup]
-                self._event("straggler.hedged", task_id=task.id, runners=[slow.task.runner, alternate],
-                            elapsed_secs=elapsed, threshold_secs=threshold)
-                _submit_shard(task, backup, is_retry=True)
-                return None
+                return soonest_wait
 
             try:
                 _fill_ready_slots()

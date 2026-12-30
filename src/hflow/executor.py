@@ -1486,10 +1486,11 @@ class HerdrFleetWorkerExecutor:
         }
         try:
             prepare_params = inspect.signature(self.git_hub.prepare_remote_worktree).parameters
-            if "record_success" in prepare_params or any(
-                p.kind is inspect.Parameter.VAR_KEYWORD for p in prepare_params.values()
-            ):
+            has_var_kw = any(p.kind is inspect.Parameter.VAR_KEYWORD for p in prepare_params.values())
+            if "record_success" in prepare_params or has_var_kw:
                 prepare_kwargs["record_success"] = False
+            if task.node is not None and ("node" in prepare_params or has_var_kw):
+                prepare_kwargs["node"] = task.node
         except (TypeError, ValueError):
             pass
         remote_work = self.git_hub.prepare_remote_worktree(
@@ -1536,9 +1537,23 @@ class HerdrFleetWorkerExecutor:
             remote_transport=remote_transport,
             wsl_distro=wsl_distro,
         )
+        spawn_kwargs: dict[str, Any] = {
+            "attempt_id": identity.attempt_id,
+            "push_command": push,
+            "wsl_distro": wsl_distro,
+        }
+        try:
+            spawn_params = inspect.signature(self.remote_tmux.spawn).parameters
+            if task.node is not None and (
+                "node" in spawn_params
+                or any(p.kind is inspect.Parameter.VAR_KEYWORD for p in spawn_params.values())
+            ):
+                spawn_kwargs["node"] = task.node
+        except (TypeError, ValueError):
+            pass
         launch = self.remote_tmux.spawn(
             handle["host"], session, remote_dir, command, f"{remote_dir}/ready",
-            attempt_id=identity.attempt_id, push_command=push, wsl_distro=wsl_distro,
+            **spawn_kwargs,
         )
         try:
             _require_ok(launch, "Launch remote worker")
@@ -2355,11 +2370,12 @@ class HerdrFleetWorkerExecutor:
                     f"publish it with hflow verdict submit --file {shlex.quote(str(verdict))}, "
                     f"then run touch {shlex.quote(str(ready))}."
                 )
+            prev_result = handle.get("result") if isinstance(handle.get("result"), dict) else {}
+            prev_log = str(prev_result.get("log_path") or "").strip()
             pre_screen = ""
-            try:
-                pre_screen = v1_driver.hc_read(tid, lines=40) or ""
-            except Exception:
-                pre_screen = ""
+            if prev_log:
+                tail = self._read_tail_text(prev_log, max_bytes=16384)
+                pre_screen = "\n".join(tail.splitlines()[-40:]) if tail else ""
             try:
                 proc = subprocess.run(
                     [v1_driver.hc_bin(), "send", "--if", "idle", tid, text],
@@ -2369,6 +2385,8 @@ class HerdrFleetWorkerExecutor:
                     return False
                 if pre_screen:
                     handle["pre_dispatch_screen"] = pre_screen
+                else:
+                    handle.pop("pre_dispatch_screen", None)
                 if is_review:
                     handle.update(round=round_idx, ready_file=ready)
                     handle.pop("result", None)
@@ -2386,11 +2404,12 @@ class HerdrFleetWorkerExecutor:
         if tid := handle.get("tid"):
             ready = handle["batch_dir"] / f"ready-{handle['name']}-r{round_idx}"
             ready.unlink(missing_ok=True)
+            prev_result = handle.get("result") if isinstance(handle.get("result"), dict) else {}
+            prev_log = str(prev_result.get("log_path") or "").strip()
             pre_screen = ""
-            try:
-                pre_screen = v1_driver.hc_read(tid, lines=40) or ""
-            except Exception:
-                pre_screen = ""
+            if prev_log:
+                tail = self._read_tail_text(prev_log, max_bytes=16384)
+                pre_screen = "\n".join(tail.splitlines()[-40:]) if tail else ""
             text = "\n".join([
                 feedback_text, *defects, fix_reminder, f"Finish with: touch {shlex.quote(str(ready))}",
             ])
@@ -2410,6 +2429,8 @@ class HerdrFleetWorkerExecutor:
             if sent:
                 if pre_screen:
                     handle["pre_dispatch_screen"] = pre_screen
+                else:
+                    handle.pop("pre_dispatch_screen", None)
                 handle.update(round=round_idx, ready_file=ready)
                 handle.pop("result", None)
                 return handle

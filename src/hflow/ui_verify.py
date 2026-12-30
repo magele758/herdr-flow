@@ -828,7 +828,7 @@ def _http_ready(url: str, *, allow_remote: bool, timeout: float = 2.0) -> bool:
         return False
     if not allow_remote and not _loopback_url(url):
         return False
-    budget = max(0.05, float(timeout))
+    budget = max(0.001, float(timeout))
     deadline = time.monotonic() + budget
     # A workstation proxy must never handle loopback traffic. For remote
     # targets urllib's default handler honors the environment and NO_PROXY.
@@ -853,10 +853,12 @@ def _http_ready(url: str, *, allow_remote: bool, timeout: float = 2.0) -> bool:
             return
 
     # Bound total wall-clock latency (including DNS resolution, multi-homed connect
-    # retries, and redirect chains) strictly to `budget` seconds.
+    # retries, and redirect chains) strictly to `budget` seconds without inflating small timeouts.
     worker = threading.Thread(target=_probe, daemon=True)
     worker.start()
-    worker.join(timeout=max(0.01, deadline - time.monotonic()))
+    wait_secs = deadline - time.monotonic()
+    if wait_secs > 0:
+        worker.join(timeout=wait_secs)
     return result_box[0] if not worker.is_alive() else False
 
 

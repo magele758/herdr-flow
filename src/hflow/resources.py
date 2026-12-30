@@ -1609,6 +1609,37 @@ def _stat_mtime_ns(path: Path) -> int:
         return -1
 
 
+def _local_git_binding_paths(resolved: Path) -> list[Path]:
+    """Return local ``.git`` binding files/dirs whose change can rebind ``resolved`` to another repo."""
+    out: list[Path] = []
+    cur = resolved
+    while True:
+        git_entry = cur / ".git"
+        if git_entry.exists():
+            out.append(git_entry)
+            if git_entry.is_file():
+                try:
+                    pointer = git_entry.read_text(encoding="utf-8", errors="replace").strip()
+                except OSError:
+                    pointer = ""
+                if pointer.lower().startswith("gitdir:"):
+                    raw_gd = pointer.split(":", 1)[1].strip()
+                    gd = Path(raw_gd)
+                    if not gd.is_absolute():
+                        gd = (cur / gd).resolve()
+                    out.append(gd / "commondir")
+            break
+        if (cur / "HEAD").is_file() and (cur / "config").is_file():
+            out.append(cur / "HEAD")
+            out.append(cur / "config")
+            break
+        parent = cur.parent
+        if parent == cur:
+            break
+        cur = parent
+    return out
+
+
 def _verify_repo_key_stamps_fresh(stamps: tuple[tuple[str, int], ...]) -> bool:
     return bool(stamps) and all(_stat_mtime_ns(Path(p)) == expected for p, expected in stamps)
 
@@ -1649,9 +1680,10 @@ def canonical_verify_repo_key(work_dir: str) -> str:
     touched_configs: list[Path] = []
     repo_id = _canonical_git_repo_id(resolved, common_resolved, touched_configs=touched_configs)
     encoded = json.dumps([repo_id, rel_prefix], ensure_ascii=False, separators=(",", ":"))
+    binding_paths = _local_git_binding_paths(resolved)
     stamps = tuple(
         (str(p), _stat_mtime_ns(p))
-        for p in dict.fromkeys([common_resolved, *touched_configs])
+        for p in dict.fromkeys([*binding_paths, common_resolved, *touched_configs])
     )
     with _VERIFY_REPO_KEY_CACHE_LOCK:
         if len(_VERIFY_REPO_KEY_CACHE) >= _VERIFY_REPO_KEY_CACHE_MAX:

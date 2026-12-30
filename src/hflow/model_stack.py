@@ -2640,6 +2640,11 @@ def _write_cli_probe_disk_entry(
     except ImportError:
         _fcntl = None
 
+    # Avoid persisting truncated stdout/stderr that could return corrupt JSON or model lists
+    # on a cross-process cache hit; keep oversized streams memory-only.
+    if len(stdout) > _CLI_PROBE_MAX_STREAM_CHARS or len(stderr) > _CLI_PROBE_MAX_STREAM_CHARS:
+        return
+
     def _merge_and_write() -> None:
         entries = _read_cli_probe_disk_cache(path)
         pruned: dict[str, dict[str, Any]] = {}
@@ -2649,8 +2654,25 @@ def _write_cli_probe_disk_entry(
                 entry_ttl = float(entry.get("ttl_secs", DEFAULT_CLI_PROBE_CACHE_TTL_SECS))
             except (TypeError, ValueError):
                 continue
-            if entry_ttl > 0.0 and 0.0 <= (cached_at - entry_at) < entry_ttl:
+            if entry_ttl <= 0.0:
+                continue
+            # Keep fresher entries written by a concurrent process that finished later
+            # (entry_at > cached_at) instead of dropping them as negative age.
+            age = cached_at - entry_at
+            if age < entry_ttl:
                 pruned[key] = entry
+        existing = pruned.get(disk_key)
+        if existing is not None:
+            try:
+                existing_at = float(existing.get("cached_at", 0.0))
+            except (TypeError, ValueError):
+                existing_at = -1.0
+            if existing_at > cached_at:
+                _atomic_write_json(path, {
+                    "schema_version": _CLI_PROBE_CACHE_SCHEMA_VERSION,
+                    "entries": pruned,
+                })
+                return
         pruned[disk_key] = {
             "invoked_hash": _cli_probe_path_hash(invoked_binary),
             "binary_hash": _cli_probe_path_hash(resolved_binary),
@@ -2658,8 +2680,8 @@ def _write_cli_probe_disk_entry(
             "mtime_ns": int(mtime_ns),
             "cmd_args": list(cmd_args),
             "returncode": int(returncode),
-            "stdout": stdout[:_CLI_PROBE_MAX_STREAM_CHARS],
-            "stderr": stderr[:_CLI_PROBE_MAX_STREAM_CHARS],
+            "stdout": stdout,
+            "stderr": stderr,
             "cached_at": float(cached_at),
             "ttl_secs": float(ttl_secs),
         }
@@ -2754,6 +2776,7 @@ def run_cached_cli_probe(
             if mem_entry is not None:
                 cached_at, rc, out, err = mem_entry
                 if 0.0 <= (current_now - cached_at) < effective_ttl:
+                    _mem_cache_put(mem_key, mem_entry)
                     return rc, out, err
             disk_entries = _read_cli_probe_disk_cache(cache_path)
             disk_entry = disk_entries.get(disk_key)
