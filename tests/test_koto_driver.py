@@ -1,0 +1,659 @@
+"""Offline Koto driver integration tests with a real loopback HTTP service."""
+
+from __future__ import annotations
+
+import base64
+from dataclasses import dataclass, field
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+import json
+import os
+from pathlib import Path
+import re
+import socket
+import tempfile
+import threading
+import time
+from typing import Any
+import unittest
+from unittest.mock import patch
+from urllib.request import ProxyHandler, Request, build_opener
+
+from hflow import koto_driver
+from hflow.desktop_e2e import _desktop_lock
+
+
+COMPUTER_USE = "/api/computer-use/"
+RESULT_KEYS = {
+    "status", "reason", "report", "report_path", "keyframe_paths", "keyframe_displays",
+    "server_logs", "koto_logs", "koto_telemetry", "koto_snapshot", "koto_url",
+    "confirm_policy", "confirm_blocked", "duration_ms", "prompt_path",
+}
+
+
+@dataclass(frozen=True)
+class _Request:
+    method: str
+    path: str
+    headers: dict[str, str]
+    body: Any
+
+
+@dataclass
+class _Response:
+    status: int
+    body: Any
+    headers: dict[str, str] = field(default_factory=dict)
+
+
+class _MockKoto:
+    def __init__(self) -> None:
+        self.routes = {
+            ("GET", "/api/health"): {"ok": True},
+            ("GET", COMPUTER_USE + "status"): {"state": "idle", "running": True},
+            ("GET", COMPUTER_USE + "logs"): [],
+            ("GET", COMPUTER_USE + "telemetry"): {},
+            ("GET", COMPUTER_USE + "snapshot"): {},
+            ("POST", COMPUTER_USE + "start"): {"ok": True},
+            ("POST", COMPUTER_USE + "task"): {"state": "completed", "summary": "Finished."},
+            ("POST", COMPUTER_USE + "confirm"): {"ok": True},
+            ("POST", COMPUTER_USE + "emergency-stop"): {"ok": True},
+        }
+        self._requests: list[_Request] = []
+        self._lock = threading.Lock()
+        service = self
+
+        class Handler(BaseHTTPRequestHandler):
+            def do_GET(self) -> None:
+                self._handle()
+
+            def do_POST(self) -> None:
+                self._handle()
+
+            def log_message(self, *_args: Any) -> None:
+                pass
+
+            def _handle(self) -> None:
+                length = int(self.headers.get("Content-Length", "0"))
+                body = json.loads(self.rfile.read(length)) if length else None
+                request = _Request(self.command, self.path, dict(self.headers.items()), body)
+                with service._lock:
+                    service._requests.append(request)
+                response = service.routes.get((request.method, request.path), _Response(404, {}))
+                if callable(response):
+                    response = response(request)
+                if not isinstance(response, _Response):
+                    response = _Response(200, response)
+                data = response.body
+                if not isinstance(data, bytes):
+                    data = json.dumps(data).encode()
+                self.send_response(response.status)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(data)))
+                for key, value in response.headers.items():
+                    self.send_header(key, value)
+                self.end_headers()
+                try:
+                    self.wfile.write(data)
+                except (BrokenPipeError, ConnectionResetError):
+                    pass  # The driver can close a timed-out or oversized response.
+
+        self.server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        self.url = f"http://127.0.0.1:{self.server.server_port}"
+        self.thread = threading.Thread(
+            target=self.server.serve_forever, kwargs={"poll_interval": 0.01}, daemon=True,
+        )
+        self.thread.start()
+
+    def calls(self, *, method: str = "", endpoint: str = "") -> list[_Request]:
+        with self._lock:
+            return [
+                request for request in self._requests
+                if (not method or request.method == method)
+                and (not endpoint or request.path == COMPUTER_USE + endpoint)
+            ]
+
+    def close(self) -> None:
+        self.server.shutdown()
+        self.server.server_close()
+        self.thread.join(timeout=2)
+
+
+class KotoURLAndPromptTests(unittest.TestCase):
+    def test_only_named_loopback_hosts_are_accepted(self) -> None:
+        for source, normalized in (
+            ("http://127.0.0.1:8790", "http://127.0.0.1:8790"),
+            ("HTTPS://LOCALHOST:443/", "https://localhost:443"),
+            ("http://[::1]:8790/", "http://[::1]:8790"),
+        ):
+            with self.subTest(source=source):
+                self.assertEqual(koto_driver.validate_koto_url(source), normalized)
+
+    def test_unsafe_or_malformed_urls_are_rejected(self) -> None:
+        for url in (
+            "", "file:///tmp/socket", "ftp://127.0.0.1",
+            "http://0.0.0.0", "http://" + "169.254." + "169.254",
+            "http://" + "10.0." + "1.25", "https://" + "192.168." + "1.10",
+            "https://example.com", "http://127.1", "http://2130706433", "http://[::]",
+            "http://127.0.0.1.example.com", "http://[::1]suffix:8790",
+            "http://operator@localhost", "https://localhost/?probe=1",
+            "https://localhost/?", "https://localhost/#fragment", "https://localhost/#",
+            "http://localhost:0", "http://localhost:-1", "http://localhost:65536",
+            "http://localhost:invalid",
+        ):
+            with self.subTest(url=url), self.assertRaises(ValueError):
+                koto_driver.validate_koto_url(url)
+
+    def test_prompt_keeps_full_input_and_report_protocol(self) -> None:
+        base = "Verify the editor. " + ("Long input. " * 500) + "End of original prompt."
+        prompt = koto_driver.build_koto_prompt(
+            base_prompt=base, context="Capture the selected tab.", criteria=["Can save draft"],
+            target_app="Example Editor", report_url="http://127.0.0.1:45000/api/report",
+            report_file="/tmp/example/koto-report.json", server_log_hint="Use current-run logs.",
+        )
+        for text in (
+            base, "Example Editor", "Capture the selected tab.", "Can save draft",
+            "http://127.0.0.1:45000/api/report", "/tmp/example/koto-report.json",
+            "Use current-run logs.", "fail_closed", '"overall"', '"cases"', '"criterion"',
+            '"status"', '"evidence"', '"observations"', '"summary"', "PASS", "FAIL", "BLOCKED",
+        ):
+            with self.subTest(text=text if len(text) < 120 else "full base prompt"):
+                self.assertIn(text, prompt)
+
+
+class KotoHTTPTests(unittest.TestCase):
+    def _server(self) -> _MockKoto:
+        service = _MockKoto()
+        self.addCleanup(service.close)
+        return service
+
+    def test_probe_uses_only_loopback_and_bypasses_environment_proxies(self) -> None:
+        service = self._server()
+        proxy = self._server()
+        env = {
+            "HFLOW_KOTO_URL": service.url,
+            "HTTP_PROXY": proxy.url, "http_proxy": proxy.url,
+            "HTTPS_PROXY": proxy.url, "https_proxy": proxy.url,
+            "ALL_PROXY": proxy.url, "all_proxy": proxy.url,
+            "NO_PROXY": "", "no_proxy": "",
+        }
+        with patch.dict(os.environ, env):
+            probe = koto_driver.probe_koto_service(timeout_secs=1)
+            self.assertEqual(koto_driver.is_koto_available(timeout_secs=1), (True, service.url))
+        self.assertTrue(probe["available"], probe)
+        self.assertEqual(probe["health"], {"ok": True})
+        self.assertEqual(probe["status"]["state"], "idle")
+        self.assertEqual(
+            [call.path for call in service.calls()],
+            ["/api/health", COMPUTER_USE + "status"] * 2,
+        )
+        self.assertTrue(all(call.method == "GET" for call in service.calls()))
+        for call in service.calls():
+            self.assertTrue({"origin", "sec-fetch-site"}.isdisjoint(k.lower() for k in call.headers))
+        self.assertEqual(proxy.calls(), [])
+
+    def test_http_redirect_is_rejected_before_contacting_destination(self) -> None:
+        service = self._server()
+        destination = self._server()
+        service.routes["GET", "/api/health"] = _Response(
+            302, {}, {"Location": destination.url + "/api/health"},
+        )
+        probe = koto_driver.probe_koto_service(service.url, timeout_secs=1)
+        self.assertFalse(probe["available"], probe)
+        self.assertEqual(destination.calls(), [])
+
+    def test_probe_unreachable_has_recovery_hint(self) -> None:
+        with socket.socket() as reserved:
+            reserved.bind(("127.0.0.1", 0))
+            url = f"http://127.0.0.1:{reserved.getsockname()[1]}"
+            probe = koto_driver.probe_koto_service(url, timeout_secs=1)
+        self.assertFalse(probe["available"], probe)
+        for text in ("Koto.app", "--koto-url", "HFLOW_KOTO_URL"):
+            self.assertIn(text, probe["reason"])
+
+    def test_probe_times_out_when_health_request_stalls(self) -> None:
+        service = self._server()
+        release = threading.Event()
+
+        def health(_request: _Request) -> dict[str, Any]:
+            release.wait(2)
+            return {"ok": True}
+
+        service.routes["GET", "/api/health"] = health
+        try:
+            probe = koto_driver.probe_koto_service(service.url, timeout_secs=0.05)
+        finally:
+            release.set()
+        self.assertFalse(probe["available"], probe)
+        self.assertIn("Koto.app", probe["reason"])
+        self.assertEqual([call.path for call in service.calls()], ["/api/health"])
+
+    def test_probe_permission_denials_are_non_invasive(self) -> None:
+        service = self._server()
+        for status in ({"accessibilityGranted": False}, {"permissions": {"accessibility": False}}):
+            with self.subTest(status=status):
+                service.routes["GET", COMPUTER_USE + "status"] = status
+                probe = koto_driver.probe_koto_service(service.url, timeout_secs=1)
+                self.assertFalse(probe["available"], probe)
+                self.assertRegex(probe["reason"].lower(), r"accessibility|permission")
+        self.assertEqual(service.calls(method="POST"), [])
+
+
+class KotoCaptureTests(unittest.TestCase):
+    def setUp(self) -> None:
+        temporary = tempfile.TemporaryDirectory(prefix="hflow-koto-test-")
+        self.addCleanup(temporary.cleanup)
+        self.root = Path(temporary.name)
+        self.output = self.root / "capture"
+        self.lock = self.root / "desktop.lock"
+        self.service = _MockKoto()
+        self.addCleanup(self.service.close)
+        self.frame_requests: list[int | None] = []
+
+    def _capture(self, **overrides: Any) -> dict[str, Any]:
+        options = {
+            "output_dir": self.output,
+            "prompt": "Verify the editor.",
+            "koto_url": self.service.url,
+            "timeout_secs": 2,
+            "poll_interval_secs": 0.02,
+            "frame_interval_secs": 0.02,
+            "lock_path": self.lock,
+            "_ops": {
+                "get_active_window_rect": lambda: (75, -650, 400, 300),
+                "get_display_bounds": lambda: [(0, 0, 1000, 800), (0, -800, 1000, 800)],
+                "capture_screen": self._capture_screen,
+            },
+        }
+        options.update(overrides)
+        result = koto_driver.run_koto_capture(**options)
+        self.assertTrue(RESULT_KEYS.issubset(result), RESULT_KEYS.difference(result))
+        for call in self.service.calls():
+            self.assertTrue({"origin", "sec-fetch-site"}.isdisjoint(k.lower() for k in call.headers))
+        return result
+
+    def _capture_screen(self, path: Path, display: int | None = None) -> int | None:
+        path.write_bytes(b"offline frame")
+        self.frame_requests.append(display)
+        return display
+
+    def _assert_report(self, result: dict[str, Any], verdict: str, summary: str) -> None:
+        self.assertEqual(result["status"], verdict.lower(), result)
+        self.assertEqual(result["report"]["overall"], verdict)
+        self.assertEqual(result["report"]["status"], verdict)
+        self.assertIn(summary, result["report"]["summary"])
+        self.assertEqual(Path(result["report_path"]), self.output / koto_driver.REPORT_FILENAME)
+        self.assertEqual(json.loads(Path(result["report_path"]).read_text()), result["report"])
+
+    def test_invalid_url_is_rejected_before_io(self) -> None:
+        result = self._capture(koto_url="https://example.com")
+        self.assertEqual(result["status"], "capture_error")
+        self.assertTrue(result["reason"].startswith("invalid_koto_url: "))
+        self.assertEqual(self.service.calls(), [])
+        self.assertFalse(self.output.exists())
+
+    def test_unavailable_capture_never_starts_session(self) -> None:
+        self.service.routes["GET", COMPUTER_USE + "status"] = {"accessibilityGranted": False}
+        result = self._capture()
+        self.assertEqual(result["status"], "skipped_unavailable")
+        self.assertRegex(result["reason"].lower(), r"accessibility|permission")
+        self.assertEqual(self.service.calls(method="POST"), [])
+        self.assertEqual(self.frame_requests, [])
+
+    def test_async_task_starts_inactive_session_and_extracts_fenced_status_report(self) -> None:
+        self.output.mkdir()
+        frames = self.output / "keyframes"
+        frames.mkdir()
+        stale_frame = frames / "frame-9999.png"
+        stale_frame.write_bytes(b"stale")
+        stale_report = self.output / koto_driver.REPORT_FILENAME
+        stale_report.write_text('{"overall":"FAIL","summary":"old report"}', encoding="utf-8")
+        report = {
+            "overall": "PASS", "cases": [{"criterion": "Save", "status": "PASS", "evidence": "Draft stored."}],
+            "observations": ["Editor stayed open."], "summary": "Async report",
+        }
+        session_started = threading.Event()
+        task_started = threading.Event()
+        post_task_polls: list[str] = []
+
+        def status(_request: _Request) -> dict[str, Any]:
+            if not session_started.is_set():
+                return {"active": False, "state": "stopped"}
+            if not task_started.is_set():
+                return {"state": "idle", "running": True}
+            post_task_polls.append("status")
+            if len(post_task_polls) < 3:
+                return {"state": "idle", "running": True}
+            if len(post_task_polls) < 5:
+                return {"state": "running", "taskId": "task-async"}
+            return {"state": "done", "lastSummary": "Result follows.\n```json\n" + json.dumps(report) + "\n```"}
+
+        def start(_request: _Request) -> _Response:
+            session_started.set()
+            return _Response(409, {"message": "already started"})
+
+        def accept(_request: _Request) -> _Response:
+            task_started.set()
+            return _Response(202, {"taskId": "task-async", "status": "accepted"})
+
+        self.service.routes["GET", COMPUTER_USE + "status"] = status
+        self.service.routes["POST", COMPUTER_USE + "start"] = start
+        self.service.routes["POST", COMPUTER_USE + "task"] = accept
+        result = self._capture(target_app="Example Editor", max_turns=7, mode="verify", criteria=["Save"])
+        self._assert_report(result, "PASS", "Async report")
+        self.assertEqual(result["report"]["cases"], report["cases"])
+        self.assertEqual(result["report"]["observations"], report["observations"])
+        self.assertFalse(stale_frame.exists())
+        self.assertGreaterEqual(len(post_task_polls), 5)
+        self.assertEqual(self.service.calls(method="POST", endpoint="start")[0].body, {"targetApp": "Example Editor"})
+        self.assertEqual([call.path for call in self.service.calls(method="POST")], [
+            COMPUTER_USE + "start", COMPUTER_USE + "task",
+        ])
+        payload = self.service.calls(method="POST", endpoint="task")[0].body
+        self.assertEqual(payload["targetApp"], "Example Editor")
+        self.assertEqual(payload["maxTurns"], 7)
+        self.assertEqual(payload["mode"], "verify")
+        self.assertEqual(payload["confirmPolicy"], "fail_closed")
+        self.assertEqual(result["confirm_policy"], "fail_closed")
+        self.assertEqual(result["koto_url"], self.service.url)
+        self.assertEqual(Path(result["prompt_path"]), self.output / "koto-prompt.txt")
+        self.assertEqual(Path(result["prompt_path"]).read_text(), payload["text"])
+        self.assertTrue(result["keyframe_paths"])
+
+    def test_async_task_ignores_terminal_status_left_by_previous_run(self) -> None:
+        task_started = threading.Event()
+        post_task_polls: list[str] = []
+
+        def task(_request: _Request) -> dict[str, Any]:
+            task_started.set()
+            return {"taskId": "new-task", "message": "Task accepted"}
+
+        def status(_request: _Request) -> dict[str, Any]:
+            if task_started.is_set():
+                post_task_polls.append("status")
+            if len(post_task_polls) < 3:
+                return {"state": "done", "taskId": "old-task", "lastSummary": "Stale status"}
+            if len(post_task_polls) < 5:
+                return {"state": "running", "taskId": "new-task"}
+            return {"state": "done", "taskId": "new-task", "lastSummary": "Current status"}
+
+        self.service.routes["POST", COMPUTER_USE + "task"] = task
+        self.service.routes["GET", COMPUTER_USE + "status"] = status
+        self._assert_report(self._capture(), "PASS", "Current status")
+
+    def test_sync_task_polls_while_post_is_blocked_and_wraps_natural_summary(self) -> None:
+        for state, verdict in (("completed", "PASS"), ("error", "FAIL"), ("emergency_stopped", "BLOCKED")):
+            with self.subTest(state=state):
+                self._assert_sync_case(state, verdict)
+
+    def _assert_sync_case(self, state: str, verdict: str) -> None:
+        running = threading.Event()
+        polled_during_post = threading.Event()
+        waiting = threading.Event()
+
+        def status(_request: _Request) -> dict[str, Any]:
+            if running.is_set():
+                polled_during_post.set()
+                return {"state": "running"}
+            return {"state": "idle"}
+
+        def task(_request: _Request) -> dict[str, Any]:
+            running.set()
+            if polled_during_post.wait(1.5):
+                waiting.set()
+            return {"state": state, "assistantReply": "Plain task response for " + state}
+
+        self.service.routes["GET", COMPUTER_USE + "status"] = status
+        self.service.routes["POST", COMPUTER_USE + "task"] = task
+        result = self._capture()
+        self.assertTrue(waiting.is_set(), "Koto status was not polled while the task response was blocked")
+        self._assert_report(result, verdict, "Plain task response for " + state)
+        self.assertTrue(result["keyframe_paths"])
+
+    def test_callback_overrides_task_result_and_is_normalized(self) -> None:
+        callback_accepted = threading.Event()
+
+        def task(request: _Request) -> dict[str, Any]:
+            match = re.search(r"http://127\.0\.0\.1:\d+/api/report", request.body["text"])
+            if match is None:
+                return {"state": "failed", "summary": "No callback URL"}
+            payload = {
+                "status": "BLOCKED", "notes": "Callback report",
+                "cases": [{"name": "Save", "result": "blocked", "detail": "Permission dialog."}],
+            }
+            callback = Request(
+                match.group(), data=json.dumps(payload).encode(), headers={"Content-Type": "application/json"},
+            )
+            with build_opener(ProxyHandler({})).open(callback, timeout=1) as response:
+                if response.status == 200:
+                    callback_accepted.set()
+            return {"state": "completed", "summary": "Task response to be overridden"}
+
+        self.service.routes["POST", COMPUTER_USE + "task"] = task
+        result = self._capture(criteria=["Save"])
+        self.assertTrue(callback_accepted.wait(1))
+        self._assert_report(result, "BLOCKED", "Callback report")
+        self.assertEqual(result["report"]["cases"], [
+            {"criterion": "Save", "status": "BLOCKED", "evidence": "Permission dialog."},
+        ])
+        self.assertTrue(result["keyframe_paths"])
+
+    def test_old_koto_retries_once_without_confirm_policy(self) -> None:
+        def task(request: _Request) -> _Response | dict[str, Any]:
+            if "confirmPolicy" in request.body:
+                return _Response(422, {"error": "Unknown field confirmPolicy"})
+            return {"state": "completed", "summary": "Accepted by older Koto"}
+
+        self.service.routes["POST", COMPUTER_USE + "task"] = task
+        result = self._capture(confirm_policy="approve")
+        self._assert_report(result, "PASS", "Accepted by older Koto")
+        payloads = [call.body for call in self.service.calls(method="POST", endpoint="task")]
+        self.assertEqual(len(payloads), 2)
+        self.assertEqual(payloads[0]["confirmPolicy"], "fail_closed")
+        self.assertEqual({key: value for key, value in payloads[0].items() if key != "confirmPolicy"}, payloads[1])
+
+    def test_pending_confirmation_denies_then_stops_even_if_denial_request_fails(self) -> None:
+        task_started = threading.Event()
+        release_task = threading.Event()
+        self.addCleanup(release_task.set)
+
+        def task(request: _Request) -> _Response | dict[str, Any]:
+            if "confirmPolicy" in request.body:
+                return _Response(400, {"error": "Unknown field confirmPolicy"})
+            task_started.set()
+            release_task.wait(5)
+            return {"state": "completed", "summary": "Late response"}
+
+        def status(_request: _Request) -> dict[str, Any]:
+            if task_started.is_set():
+                return {"state": "running", "pendingConfirm": {"id": "confirm-1", "reason": "token=fixture-pending"}}
+            return {"state": "idle"}
+
+        self.service.routes["POST", COMPUTER_USE + "task"] = task
+        self.service.routes["GET", COMPUTER_USE + "status"] = status
+        self.service.routes["POST", COMPUTER_USE + "confirm"] = _Response(500, {})
+        started = time.monotonic()
+        result = self._capture(timeout_secs=5)
+        self.assertLess(time.monotonic() - started, 4, "Confirmation waited for the blocked task response")
+        release_task.set()
+        self._assert_report(result, "BLOCKED", "")
+        self.assertIn("confirm", result["report"]["summary"].lower())
+        self.assertTrue(result["confirm_blocked"])
+        safety_calls = [call for call in self.service.calls(method="POST") if not call.path.endswith("/task")]
+        self.assertEqual([(call.path, call.body) for call in safety_calls], [
+            (COMPUTER_USE + "confirm", {"id": "confirm-1", "approve": False}),
+            (COMPUTER_USE + "emergency-stop", {}),
+        ])
+        self.assertNotIn("fixture-pending", json.dumps(result))
+        self.assertTrue(result["keyframe_paths"])
+
+    def test_pending_confirmation_accepts_string_in_snake_case_status(self) -> None:
+        pending = threading.Event()
+
+        def task(_request: _Request) -> dict[str, Any]:
+            pending.set()
+            return {"status": "accepted", "taskId": "pending-task"}
+
+        def status(_request: _Request) -> dict[str, Any]:
+            if pending.is_set():
+                return {"state": "done", "pending_confirm": "confirm-2", "lastSummary": "Appears complete"}
+            return {"state": "idle"}
+
+        self.service.routes["POST", COMPUTER_USE + "task"] = task
+        self.service.routes["GET", COMPUTER_USE + "status"] = status
+        result = self._capture()
+        self._assert_report(result, "BLOCKED", "")
+        self.assertTrue(result["confirm_blocked"])
+        self.assertEqual(self.service.calls(method="POST", endpoint="confirm")[0].body, {
+            "id": "confirm-2", "approve": False,
+        })
+        self.assertEqual(len(self.service.calls(method="POST", endpoint="emergency-stop")), 1)
+
+    def test_late_legacy_rejection_does_not_retry_after_emergency_stop(self) -> None:
+        task_started = threading.Event()
+        emergency_stopped = threading.Event()
+        released_rejection = threading.Event()
+        unexpected_retry = threading.Event()
+        self.addCleanup(emergency_stopped.set)
+
+        def task(request: _Request) -> _Response | dict[str, Any]:
+            if "confirmPolicy" not in request.body:
+                unexpected_retry.set()
+                return {"state": "completed", "summary": "Unexpected legacy retry"}
+            task_started.set()
+            if emergency_stopped.wait(2):
+                released_rejection.set()
+            return _Response(422, {"error": "Unknown field confirmPolicy"})
+
+        def status(_request: _Request) -> dict[str, Any]:
+            if task_started.is_set():
+                return {"state": "running", "pendingConfirm": {"id": "confirm-late"}}
+            return {"state": "idle"}
+
+        def stop(_request: _Request) -> dict[str, Any]:
+            emergency_stopped.set()
+            return {"ok": True}
+
+        self.service.routes["POST", COMPUTER_USE + "task"] = task
+        self.service.routes["GET", COMPUTER_USE + "status"] = status
+        self.service.routes["POST", COMPUTER_USE + "emergency-stop"] = stop
+        result = self._capture(timeout_secs=3)
+        self._assert_report(result, "BLOCKED", "")
+        self.assertTrue(released_rejection.wait(0.5))
+        self.assertFalse(unexpected_retry.wait(0.1), "Legacy task was resubmitted after emergency stop")
+        self.assertEqual(len(self.service.calls(method="POST", endpoint="task")), 1)
+
+    def test_timeout_cancels_async_task(self) -> None:
+        self.service.routes["GET", COMPUTER_USE + "status"] = {"state": "running"}
+        self.service.routes["POST", COMPUTER_USE + "task"] = {"status": "queued", "taskId": "task-timeout"}
+        result = self._capture(timeout_secs=0.2)
+        self.assertEqual(result["status"], "timeout", result)
+        self.assertTrue(result["keyframe_paths"])
+        self.assertEqual([call.body for call in self.service.calls(method="POST", endpoint="emergency-stop")], [{}])
+
+    def test_lock_contention_does_not_submit_or_capture(self) -> None:
+        with _desktop_lock(self.lock) as acquired:
+            self.assertTrue(acquired)
+            result = self._capture()
+        self.assertEqual(result["status"], "skipped_unavailable")
+        self.assertEqual(result["reason"], "Koto desktop lock is busy")
+        self.assertEqual(self.service.calls(method="POST"), [])
+        self.assertEqual(self.frame_requests, [])
+
+    def test_server_logs_include_incremental_delta_and_command_with_redaction(self) -> None:
+        log_path = self.root / "server.log"
+        log_path.write_text("ERROR old-run history\n", encoding="utf-8")
+
+        def task(_request: _Request) -> dict[str, Any]:
+            with log_path.open("a", encoding="utf-8") as log:
+                log.write("ERROR new-run line token=fixture-file\n")
+            return {"state": "completed", "summary": "Logs ready"}
+
+        self.service.routes["POST", COMPUTER_USE + "task"] = task
+        result = self._capture(
+            server_log_paths=[str(log_path)], work_dir=str(self.root),
+            server_log_command="test -f server.log && printf 'ERROR command line password=fixture-command\\n'",
+        )
+        files = [item for item in result["server_logs"] if item["kind"] == "file"]
+        commands = [item for item in result["server_logs"] if item["kind"] == "command"]
+        self.assertEqual(len(files), 1)
+        self.assertEqual(len(commands), 1)
+        self.assertEqual(files[0]["error_count"], 1)
+        self.assertIn("new-run line", files[0]["tail"])
+        self.assertIn("command line", commands[0]["tail"])
+        encoded = json.dumps(result["server_logs"])
+        self.assertIn("REDACTED", encoded)
+        for text in ("old-run history", "fixture-file", "fixture-command"):
+            self.assertNotIn(text, encoded)
+
+    def test_post_task_evidence_keeps_metadata_and_redacts_secrets_and_images(self) -> None:
+        image = base64.b64encode(b"\x89PNG\r\n\x1a\n" + b"pixels" * 1024).decode()
+        self.service.routes["GET", COMPUTER_USE + "logs"] = ["request token=fixture-koto-log"]
+        self.service.routes["GET", COMPUTER_USE + "telemetry"] = {
+            "clicks": 4, "authorization": "fake-telemetry-auth", "detail": "Bearer fake-telemetry-value",
+        }
+        self.service.routes["GET", COMPUTER_USE + "snapshot"] = {
+            "width": 1024, "imageBase64": image, "preview": "data:image/png;base64," + image,
+            "detail": "password=fixture-snapshot",
+        }
+        result = self._capture()
+        self._assert_report(result, "PASS", "Finished.")
+        self.assertIn("request", json.dumps(result["koto_logs"]))
+        self.assertEqual(result["koto_telemetry"]["clicks"], 4)
+        self.assertEqual(result["koto_snapshot"]["width"], 1024)
+        self.assertLess(len(json.dumps(result["koto_snapshot"])), 1024)
+        encoded = json.dumps(result)
+        self.assertIn("REDACTED", encoded)
+        for text in ("fixture-koto-log", "fake-telemetry", "fixture-snapshot", "data:image/png", image[:100]):
+            self.assertNotIn(text, encoded)
+        for endpoint in ("logs", "telemetry", "snapshot"):
+            self.assertEqual(len(self.service.calls(method="GET", endpoint=endpoint)), 1)
+
+    def test_post_task_evidence_is_bounded_and_fetch_failures_are_nonfatal(self) -> None:
+        oversized = json.dumps({"marker": "requires-unbounded-read", "body": "x" * (2 * 1024 * 1024)}).encode()
+        self.service.routes["GET", COMPUTER_USE + "logs"] = _Response(200, oversized)
+        self.service.routes["GET", COMPUTER_USE + "telemetry"] = _Response(503, {"error": "Unavailable"})
+        self.service.routes["GET", COMPUTER_USE + "snapshot"] = {"width": 640}
+        result = self._capture()
+        self._assert_report(result, "PASS", "Finished.")
+        self.assertNotIn("requires-unbounded-read", json.dumps(result["koto_logs"]))
+        self.assertEqual(result["koto_snapshot"]["width"], 640)
+
+    def test_focused_keyframes_follow_display_and_only_record_written_frames(self) -> None:
+        task_started = threading.Event()
+        captures: list[int | None] = []
+        active_windows = [(50, -600, 500, 300), (50, 100, 500, 300), (-600, 50, 500, 300)]
+
+        def capture(path: Path, display: int | None = None) -> int | None:
+            if len(captures) != 1:
+                path.write_bytes(b"offline frame")
+            captures.append(display)
+            return display
+
+        def task(_request: _Request) -> dict[str, Any]:
+            task_started.set()
+            return {"state": "accepted", "taskId": "task-displays"}
+
+        def status(_request: _Request) -> dict[str, Any]:
+            if not task_started.is_set():
+                return {"state": "idle"}
+            if len(captures) < len(active_windows):
+                return {"state": "running"}
+            return {"state": "idle", "lastSummary": '{"overall":"PASS","summary":"Display tracking complete."}'}
+
+        self.service.routes["POST", COMPUTER_USE + "task"] = task
+        self.service.routes["GET", COMPUTER_USE + "status"] = status
+        result = self._capture(_ops={
+            "get_active_window_rect": lambda: active_windows[min(len(captures), len(active_windows) - 1)],
+            "get_display_bounds": lambda: [(0, 0, 1000, 800), (0, -800, 1000, 800), (-800, 0, 800, 800)],
+            "capture_screen": capture,
+        })
+        self._assert_report(result, "PASS", "Display tracking complete.")
+        self.assertEqual(captures[:3], [2, 1, 3])
+        self.assertEqual(result["keyframe_displays"], [2, 3] + captures[3:])
+        self.assertEqual(len(result["keyframe_paths"]), len(result["keyframe_displays"]))
+        for path in result["keyframe_paths"]:
+            self.assertEqual(Path(path).read_bytes(), b"offline frame")
+
+
+if __name__ == "__main__":
+    unittest.main()
