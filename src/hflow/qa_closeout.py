@@ -571,8 +571,16 @@ def _resolve_max_rounds(raw_value: Any, tier: str) -> int:
     return rounds
 
 
+def _has_git_dir(work_dir: str) -> bool:
+    cur = Path(work_dir)
+    for parent in (cur, *cur.parents):
+        if (parent / ".git").exists():
+            return True
+    return False
+
+
 def _read_head_sha(work_dir: str) -> str:
-    if not work_dir or not os.path.isdir(work_dir):
+    if not work_dir or not os.path.isdir(work_dir) or not _has_git_dir(work_dir):
         return ""
     try:
         proc = subprocess.run(
