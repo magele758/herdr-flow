@@ -73,7 +73,9 @@ UI_VERIFY_BLOCK_ON: tuple[str, ...] = ("p0", "p1", "never")
 UI_VERIFY_ON_INCONCLUSIVE: tuple[str, ...] = ("warn", "block")
 UI_VERIFY_STATUSES: tuple[str, ...] = ("not_run", "skipped_unavailable", "captured", "capture_error")
 UI_VERIFY_RUNNERS: tuple[str, ...] = ("auto", "node", "python")
-UI_VERIFY_DRIVERS: tuple[str, ...] = ("playwright", "skydive")
+UI_VERIFY_DRIVERS: tuple[str, ...] = ("playwright", "skydive", "koto")
+KOTO_CONFIRM_POLICIES: tuple[str, ...] = ("fail_closed",)
+DEFAULT_KOTO_URL = "http://127.0.0.1:8790"
 UI_TELEMETRY_SUMMARY_TYPE = "ui_telemetry_summary"
 
 DELIVERY_AUTONOMY_MODES: tuple[str, ...] = ("manual", "judge", "strict")
@@ -280,6 +282,7 @@ ENV_HFLOW_UI_VERIFY = "HFLOW_UI_VERIFY"
 ENV_HFLOW_UI_VERIFY_REVIEWER = "HFLOW_UI_VERIFY_REVIEWER"
 ENV_HFLOW_UI_VERIFY_MODEL = "HFLOW_UI_VERIFY_MODEL"
 ENV_HFLOW_UI_VERIFY_EFFORT = "HFLOW_UI_VERIFY_EFFORT"
+ENV_HFLOW_KOTO_URL = "HFLOW_KOTO_URL"
 ENV_HFLOW_COMPUTE_POOL = "HFLOW_COMPUTE_POOL"
 ENV_HFLOW_VERIFY_HOST = "HFLOW_VERIFY_HOST"
 ENV_HFLOW_UI_HOST = "HFLOW_UI_HOST"
@@ -826,6 +829,15 @@ def normalize_ui_verify_driver(value: Any, *, fallback: str = "playwright") -> s
         return default
     norm = value.strip().lower()
     return norm if norm in UI_VERIFY_DRIVERS else default
+
+
+def normalize_koto_confirm_policy(value: Any, *, fallback: str = "fail_closed") -> str:
+    """Validate a Koto confirmation policy against `KOTO_CONFIRM_POLICIES`, failing closed."""
+    default = fallback if fallback in KOTO_CONFIRM_POLICIES else "fail_closed"
+    if not isinstance(value, str):
+        return default
+    norm = value.strip().lower().replace("-", "_")
+    return norm if norm in KOTO_CONFIRM_POLICIES else default
 
 
 def _clamp_float(value: Any, *, low: float, high: float, fallback: float) -> float:
@@ -1794,10 +1806,17 @@ class UiVerifyPolicy:
     cleanup_raw_capture: bool = True
     keep_raw_alt_video: bool = False
     capture_host: str = ""  # "" | local | auto | <ssh_alias>
-    driver: str = "playwright"  # playwright | skydive
+    driver: str = "playwright"  # playwright | skydive | koto
     skydive_prompt: str = ""
     skydive_prompt_file: str = ""
     skydive_timeout_secs: int = 360
+    koto_prompt: str = ""
+    koto_prompt_file: str = ""
+    koto_url: str = ""
+    koto_target_app: str = ""
+    koto_max_turns: int | None = None
+    koto_timeout_secs: int = 360
+    koto_confirm_policy: str = "fail_closed"
     server_log_paths: list[str] = field(default_factory=list)
     server_log_command: str = ""
 
@@ -1900,6 +1919,59 @@ class UiVerifyPolicy:
         )
         skydive_timeout_secs = _clamp_int(raw_skydive_timeout, low=30, high=1800, fallback=360)
 
+        raw_koto_prompt = next(
+            (data[k] for k in ("kotoPrompt", "koto_prompt") if k in data and data[k] is not None),
+            "",
+        )
+        koto_prompt = raw_koto_prompt.strip() if isinstance(raw_koto_prompt, str) else ""
+
+        raw_koto_prompt_file = next(
+            (data[k] for k in ("kotoPromptFile", "koto_prompt_file") if k in data and data[k] is not None),
+            "",
+        )
+        koto_prompt_file = _coerce_str_path(raw_koto_prompt_file)
+
+        raw_koto_url = next(
+            (data[k] for k in ("kotoUrl", "koto_url") if k in data and data[k] is not None),
+            "",
+        )
+        koto_url = raw_koto_url.strip() if isinstance(raw_koto_url, str) else ""
+
+        raw_koto_target_app = next(
+            (data[k] for k in ("kotoTargetApp", "koto_target_app") if k in data and data[k] is not None),
+            "",
+        )
+        koto_target_app = raw_koto_target_app.strip() if isinstance(raw_koto_target_app, str) else ""
+
+        raw_koto_max_turns = next(
+            (data[k] for k in ("kotoMaxTurns", "koto_max_turns") if k in data and data[k] is not None),
+            None,
+        )
+        koto_max_turns: int | None = None
+        if raw_koto_max_turns is not None and not isinstance(raw_koto_max_turns, bool):
+            try:
+                parsed_turns = int(raw_koto_max_turns)
+            except (TypeError, ValueError):
+                parsed_turns = None
+            if parsed_turns is not None:
+                koto_max_turns = max(1, min(200, parsed_turns))
+
+        raw_koto_timeout = next(
+            (data[k] for k in ("kotoTimeoutSecs", "koto_timeout_secs") if k in data and data[k] is not None),
+            360,
+        )
+        koto_timeout_secs = _clamp_int(raw_koto_timeout, low=30, high=1800, fallback=360)
+
+        raw_koto_confirm_policy = next(
+            (
+                data[k]
+                for k in ("kotoConfirmPolicy", "koto_confirm_policy")
+                if k in data and data[k] is not None
+            ),
+            "fail_closed",
+        )
+        koto_confirm_policy = normalize_koto_confirm_policy(raw_koto_confirm_policy)
+
         raw_server_log_paths = next(
             (
                 data[k]
@@ -1993,6 +2065,13 @@ class UiVerifyPolicy:
             skydive_prompt=skydive_prompt,
             skydive_prompt_file=skydive_prompt_file,
             skydive_timeout_secs=skydive_timeout_secs,
+            koto_prompt=koto_prompt,
+            koto_prompt_file=koto_prompt_file,
+            koto_url=koto_url,
+            koto_target_app=koto_target_app,
+            koto_max_turns=koto_max_turns,
+            koto_timeout_secs=koto_timeout_secs,
+            koto_confirm_policy=koto_confirm_policy,
             server_log_paths=server_log_paths,
             server_log_command=server_log_command,
         )
@@ -2036,7 +2115,7 @@ class UiVerifyPolicy:
     def has_capture_target(self) -> bool:
         actions = self.scenario.get("actions") if isinstance(self.scenario, dict) else None
         return bool(
-            self.driver == "skydive"
+            self.driver in ("skydive", "koto")
             or self.record_command.strip()
             or self.base_url.strip()
             or self.dev_server_command.strip()
