@@ -1831,6 +1831,7 @@ class Ledger:
             verify_total = 0
             verify_pass_count = 0
             dur_sum = 0.0
+            dur_count = 0
             w_sum = 0.0
             wy_sum = 0.0
             domain_counts: dict[str, int] = {}
@@ -1852,7 +1853,10 @@ class Ledger:
                     verify_total += 1
                     if vp:
                         verify_pass_count += 1
-                dur_sum += float(row["duration_secs"] or 0.0)
+                dur_val = float(row["duration_secs"] or 0.0)
+                if dur_val > 0.0:
+                    dur_sum += dur_val
+                    dur_count += 1
                 age_days = max(0.0, (current - float(row["recorded_at"])) / 86400.0)
                 weight = 0.5 ** (age_days / half_life_days)
                 outcome = 1.0 if (ok and vp != 0) else (0.5 if ok else 0.0)
@@ -1883,7 +1887,7 @@ class Ledger:
                 verify_total=verify_total,
                 verify_pass_count=verify_pass_count,
                 recent_failures=recent_failures,
-                avg_duration_secs=round(dur_sum / total, 2) if total else 0.0,
+                avg_duration_secs=round(dur_sum / dur_count, 2) if dur_count else 0.0,
                 reliability=round(reliability, 4),
                 degraded=degraded,
                 top_failure_domain=top_domain,

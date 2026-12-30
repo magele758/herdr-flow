@@ -1510,7 +1510,7 @@ class TurboFormationTests(GitTestCase):
                         runner_id=profile.id, ok=True, cli=profile.binary,
                         model_id=profile.model_id, model_family=profile.model_family,
                         # Medium shards prefer cursor-mid for speed even though grok is more reliable.
-                        duration_secs=1.0 if slot == "cursor-mid" else 5.0,
+                        duration_secs=10.0 if slot == "cursor-mid" else 60.0,
                     )
 
     def test_turbo_runners_keep_cursor_mid_first_and_demote_degraded_behind_healthy(self):

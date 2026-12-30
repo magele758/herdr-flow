@@ -1049,9 +1049,17 @@ def rank_runners_by_latency_and_complexity(
         else:
             health_band = 0
 
-        # Ignore sub-second synthetic/mock jitter (e.g. unmeasured 0s seeds plus a mock run
-        # taking tens or hundreds of ms on CI) so scheduling noise cannot scramble slot order.
-        measured_latency_ms = latency_ms if (latency_ms is not None and latency_ms >= 1000.0) else None
+        # Ignore sub-second synthetic/mock jitter and under-sampled cold-start latencies
+        # (< DEFAULT_MIN_RELIABILITY_SAMPLES) so CI timing noise or a single lucky run cannot
+        # scramble slot order.
+        has_sufficient_latency_samples = (
+            not has_samples or samples >= DEFAULT_MIN_RELIABILITY_SAMPLES
+        )
+        measured_latency_ms = (
+            latency_ms
+            if (has_sufficient_latency_samples and latency_ms is not None and latency_ms >= 1000.0)
+            else None
+        )
         eff_latency_ms = measured_latency_ms if measured_latency_ms is not None else _DEFAULT_LATENCY_PRIOR_MS
         rounded_rel = round(reliability, 4)
 

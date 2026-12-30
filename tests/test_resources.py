@@ -3453,5 +3453,32 @@ class LatencyComplexityRankingTests(ResourceTestCase):
             ["cursor-mid", "agy"],
         )
 
+        # Sparse (< 3 samples) and sub-second mock durations (< 1000ms) fall back to prior latency.
+        sparse_vs_measured = {
+            "codex": {"total": 10, "reliability": 0.90, "p50_duration_ms": 60_000, "degraded": False},
+            "grok": {"total": 2, "reliability": 0.90, "p50_duration_ms": 5_000, "degraded": False},
+        }
+        self.assertEqual(
+            rank_runners_by_latency_and_complexity(["grok", "codex"], sparse_vs_measured, complexity="medium"),
+            ["codex", "grok"],
+        )
+        subsecond_noise = {
+            "cursor-mid": {"total": 8, "reliability": 0.95, "avg_duration_ms": 120.0, "degraded": False},
+            "grok": {"total": 4, "reliability": 0.90, "avg_duration_ms": 380.0, "degraded": False},
+        }
+        self.assertEqual(
+            rank_runners_by_latency_and_complexity(["cursor-mid", "grok"], subsecond_noise, complexity="medium"),
+            ["cursor-mid", "grok"],
+        )
+
+        # Unmeasured 0.0s telemetry rows do not dilute measured avg_duration_secs in Ledger summaries.
+        from hflow.ledger import Ledger
+        ledger = Ledger(Path(os.environ["HFLOW_HOME"]) / "dur-summary.db")
+        for _ in range(6):
+            ledger.record_runner_telemetry(runner_id="cursor-mid", ok=True, duration_secs=0.0)
+        for _ in range(2):
+            ledger.record_runner_telemetry(runner_id="cursor-mid", ok=True, duration_secs=12.0)
+        self.assertEqual(ledger.summarize_runner_telemetry()["cursor-mid"].avg_duration_secs, 12.0)
+
 
 
