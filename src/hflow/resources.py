@@ -1590,7 +1590,7 @@ def _canonical_git_repo_id(
 
 
 _VERIFY_REPO_KEY_CACHE_LOCK = threading.Lock()
-_VERIFY_REPO_KEY_CACHE: dict[str, tuple[tuple[tuple[str, int], ...], str]] = {}
+_VERIFY_REPO_KEY_CACHE: dict[str, tuple[tuple[tuple[str, tuple[int, int, int]], ...], str]] = {}
 _VERIFY_REPO_KEY_CACHE_MAX = 256
 
 
@@ -1602,21 +1602,28 @@ def _strip_single_line_ending(text: str) -> str:
     return text
 
 
-def _stat_mtime_ns(path: Path) -> int:
+def _stat_identity(path: Path) -> tuple[int, int, int]:
+    """Return ``(st_dev, st_ino, st_mtime_ns)`` (``(-1, -1, -1)`` when absent)."""
     try:
-        return int(path.stat().st_mtime_ns)
+        st = path.stat()
+        return (int(st.st_dev), int(st.st_ino), int(st.st_mtime_ns))
     except OSError:
-        return -1
+        return (-1, -1, -1)
 
 
 def _local_git_binding_paths(resolved: Path) -> list[Path]:
-    """Return local ``.git`` binding files/dirs whose change can rebind ``resolved`` to another repo."""
+    """Return every walked ``.git`` candidate and binding file up to the owning repo.
+
+    Recording absent intermediate ``subdir/.git`` paths ensures that initializing a nested
+    Git repository inside a cached subdirectory immediately invalidates the cache, and
+    comparing ``(st_dev, st_ino, st_mtime_ns)`` catches same-mtime file replacements.
+    """
     out: list[Path] = []
     cur = resolved
     while True:
         git_entry = cur / ".git"
+        out.append(git_entry)
         if git_entry.exists():
-            out.append(git_entry)
             if git_entry.is_file():
                 try:
                     pointer = git_entry.read_text(encoding="utf-8", errors="replace").strip()
@@ -1640,8 +1647,8 @@ def _local_git_binding_paths(resolved: Path) -> list[Path]:
     return out
 
 
-def _verify_repo_key_stamps_fresh(stamps: tuple[tuple[str, int], ...]) -> bool:
-    return bool(stamps) and all(_stat_mtime_ns(Path(p)) == expected for p, expected in stamps)
+def _verify_repo_key_stamps_fresh(stamps: tuple[tuple[str, tuple[int, int, int]], ...]) -> bool:
+    return bool(stamps) and all(_stat_identity(Path(p)) == expected for p, expected in stamps)
 
 
 def canonical_verify_repo_key(work_dir: str) -> str:
@@ -1682,7 +1689,7 @@ def canonical_verify_repo_key(work_dir: str) -> str:
     encoded = json.dumps([repo_id, rel_prefix], ensure_ascii=False, separators=(",", ":"))
     binding_paths = _local_git_binding_paths(resolved)
     stamps = tuple(
-        (str(p), _stat_mtime_ns(p))
+        (str(p), _stat_identity(p))
         for p in dict.fromkeys([*binding_paths, common_resolved, *touched_configs])
     )
     with _VERIFY_REPO_KEY_CACHE_LOCK:

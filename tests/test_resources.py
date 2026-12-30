@@ -3049,6 +3049,16 @@ class VerifyCacheCanonicalRepoKeyTests(ResourceTestCase):
                 canonical_verify_repo_key(str(plain_dir)),
             )
 
+            # Initializing a nested Git repository inside a previously cached subdir must invalidate cache.
+            nested_sub = main_repo / "nested-child"
+            nested_sub.mkdir(exist_ok=True)
+            before_nested = canonical_verify_repo_key(str(nested_sub))
+            self.assertEqual(json.loads(before_nested), [main_repo_id, "nested-child"])
+            self._init_repo(nested_sub)
+            after_nested = canonical_verify_repo_key(str(nested_sub))
+            self.assertNotEqual(after_nested, before_nested)
+            self.assertEqual(json.loads(after_nested)[1], "")
+
             # Local origin cycle A <-> B without upstream remote still canonicalizes identically.
             cyc_a = root / "cyc-a"
             cyc_b = root / "cyc-b"

@@ -828,7 +828,9 @@ def _http_ready(url: str, *, allow_remote: bool, timeout: float = 2.0) -> bool:
         return False
     if not allow_remote and not _loopback_url(url):
         return False
-    budget = max(0.001, float(timeout))
+    budget = float(timeout)
+    if budget <= 0.0:
+        return False
     deadline = time.monotonic() + budget
     # A workstation proxy must never handle loopback traffic. For remote
     # targets urllib's default handler honors the environment and NO_PROXY.

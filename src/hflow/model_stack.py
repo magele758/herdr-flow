@@ -2640,9 +2640,12 @@ def _write_cli_probe_disk_entry(
     except ImportError:
         _fcntl = None
 
-    # Avoid persisting truncated stdout/stderr that could return corrupt JSON or model lists
-    # on a cross-process cache hit; keep oversized streams memory-only.
-    if len(stdout) > _CLI_PROBE_MAX_STREAM_CHARS or len(stderr) > _CLI_PROBE_MAX_STREAM_CHARS:
+    # Avoid persisting oversized stdout/stderr (>64 KiB UTF-8) that could bloat disk cache or
+    # truncate JSON/model lists on a cross-process cache hit; keep oversized streams memory-only.
+    if (
+        len(stdout.encode("utf-8")) > _CLI_PROBE_MAX_STREAM_CHARS
+        or len(stderr.encode("utf-8")) > _CLI_PROBE_MAX_STREAM_CHARS
+    ):
         return
 
     def _merge_and_write() -> None:
