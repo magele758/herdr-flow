@@ -21,6 +21,10 @@ class RepoRulesTests(unittest.TestCase):
         self.rules = self.home / "rules"
         self.repo = self.root / "demo-repo"
         self.repo.mkdir()
+        for key in (repo_rules.ENV_HFLOW_RULE_CHECK_TIMEOUT, repo_rules.ENV_HFLOW_RULE_PRODUCE_TIMEOUT):
+            previous = os.environ.pop(key, None)
+            if previous is not None:
+                self.addCleanup(os.environ.__setitem__, key, previous)
 
     def git(self, repo, *args, stdin=None):
         env = dict(
@@ -486,6 +490,178 @@ raise SystemExit(9)
             report = self.evaluate()
         self.assertTrue(report.blocked)
         self.assertIn("timed out", report.summary)
+
+    def test_produce_timeout_defaults_to_1800_and_non_produce_stays_300(self):
+        pack = self.make_pack("timeouts", stages={"release": {"commands": ["printf ok"]}})
+        self.script(pack, 'print(\'{"status":"pass","passed":true,"summary":"ok"}\')\n')
+        observed: list[tuple[bool, int | float | None]] = []
+        original_communicate = subprocess.Popen.communicate
+
+        def spy_communicate(proc_self, input=None, timeout=None):
+            if input is not None:
+                observed.append((bool(json.loads(input)["produce"]), timeout))
+            return original_communicate(proc_self, input=input, timeout=timeout)
+
+        with patch.object(subprocess.Popen, "communicate", spy_communicate):
+            non_produce = self.evaluate(stage="release", produce=False)
+            produce = self.evaluate(stage="release", produce=True)
+
+        self.assertTrue(non_produce.passed, non_produce.summary)
+        self.assertTrue(produce.passed, produce.summary)
+        self.assertEqual(
+            observed,
+            [(False, 300), (False, 300), (True, 1800), (True, 1800)],
+        )
+
+    def test_produce_timeout_uses_produce_limit_independently_of_check_timeout(self):
+        pack = self.make_pack("produce-limit")
+        self.script(
+            pack,
+            "import time\ntime.sleep(0.15)\nprint('{\"status\":\"pass\",\"passed\":true,\"summary\":\"done\"}')\n",
+        )
+        with patch.object(repo_rules, "_CHECK_TIMEOUT", 0.05):
+            passed = self.evaluate(stage="release", produce=True)
+        self.assertTrue(passed.passed, passed.summary)
+
+        self.make_pack("produce-timeout", stages={"release": {"commands": ["sleep 5 & wait"]}})
+        with patch.object(repo_rules, "_PRODUCE_CHECK_TIMEOUT", 0.05):
+            blocked = self.evaluate(stage="release", produce=True)
+        self.assertTrue(blocked.blocked)
+        self.assertIn("timed out", blocked.summary)
+
+    def test_timeout_overrides_from_rule_json_env_clamping_and_fallback(self):
+        pack_dir = self.make_pack(
+            "configured",
+            timeout_secs=450,
+            produce_timeout_secs=2400,
+            stages={"release": {"commands": ["printf ok"]}},
+        )
+        self.script(pack_dir, 'print(\'{"status":"pass","passed":true,"summary":"ok"}\')\n')
+        pack = repo_rules.load_rule_packs(self.home)[0]
+        self.assertEqual((pack.timeout_secs, pack.produce_timeout_secs), (450, 2400))
+        self.assertEqual(pack.to_dict()["timeout_secs"], 450)
+        self.assertEqual(pack.to_dict()["produce_timeout_secs"], 2400)
+
+        # Pack-level overrides apply per mode without cross-contaminating.
+        self.assertEqual(repo_rules._resolve_check_timeout(pack, produce=False), 450)
+        self.assertEqual(repo_rules._resolve_check_timeout(pack, produce=True), 2400)
+
+        only_normal = repo_rules.RulePack("n", "N", timeout_secs=600)
+        only_produce = repo_rules.RulePack("p", "P", produce_timeout_secs=2100)
+        self.assertEqual(repo_rules._resolve_check_timeout(only_normal, produce=False), 600)
+        self.assertEqual(repo_rules._resolve_check_timeout(only_normal, produce=True), 1800)
+        self.assertEqual(repo_rules._resolve_check_timeout(only_produce, produce=False), 300)
+        self.assertEqual(repo_rules._resolve_check_timeout(only_produce, produce=True), 2100)
+
+        # Defense-in-depth clamping and fallback for programmatically constructed packs.
+        self.assertEqual(repo_rules._resolve_check_timeout(repo_rules.RulePack("a", "A", timeout_secs=10), produce=False), 30)
+        self.assertEqual(repo_rules._resolve_check_timeout(repo_rules.RulePack("b", "B", produce_timeout_secs=99999), produce=True), 7200)
+        self.assertEqual(repo_rules._resolve_check_timeout(repo_rules.RulePack("c", "C", produce_timeout_secs=0), produce=True), 1800)
+        self.assertEqual(repo_rules._resolve_check_timeout(repo_rules.RulePack("d", "D", timeout_secs=-5), produce=False), 300)
+
+        # Environment overrides win over rule.json and clamp to [30, 7200],
+        # including huge decimal strings beyond Python's int conversion limit.
+        huge_positive = "1" + "0" * 4305
+        huge_negative = "-" + "9" * 4305
+        huge_zero = "0" * 4305
+        huge_padded_valid = "0" * 4305 + "600"
+        env_cases = (
+            ({repo_rules.ENV_HFLOW_RULE_CHECK_TIMEOUT: "600"}, False, 600),
+            ({repo_rules.ENV_HFLOW_RULE_CHECK_TIMEOUT: "600"}, True, 2400),
+            ({repo_rules.ENV_HFLOW_RULE_PRODUCE_TIMEOUT: "3600"}, True, 3600),
+            ({repo_rules.ENV_HFLOW_RULE_PRODUCE_TIMEOUT: "3600"}, False, 450),
+            ({repo_rules.ENV_HFLOW_RULE_CHECK_TIMEOUT: " 10 "}, False, 30),
+            ({repo_rules.ENV_HFLOW_RULE_CHECK_TIMEOUT: "10000"}, False, 7200),
+            ({repo_rules.ENV_HFLOW_RULE_PRODUCE_TIMEOUT: "+1"}, True, 30),
+            ({repo_rules.ENV_HFLOW_RULE_PRODUCE_TIMEOUT: "99999"}, True, 7200),
+            ({repo_rules.ENV_HFLOW_RULE_CHECK_TIMEOUT: huge_positive}, False, 7200),
+            ({repo_rules.ENV_HFLOW_RULE_PRODUCE_TIMEOUT: "+" + huge_positive}, True, 7200),
+            ({repo_rules.ENV_HFLOW_RULE_CHECK_TIMEOUT: huge_padded_valid}, False, 600),
+        )
+        for env_patch, produce_flag, expected in env_cases:
+            with self.subTest(env=list(env_patch.keys()), produce=produce_flag, expected=expected):
+                with patch.dict(os.environ, env_patch):
+                    self.assertEqual(repo_rules._resolve_check_timeout(pack, produce=produce_flag), expected)
+
+        # Invalid or non-positive env values (including huge negatives/zeros) fall back
+        # to rule.json override (or built-in default) without raising ValueError.
+        invalid_env = (
+            "", "   ", "abc", "12.5", "0", "+0", "-0", "-10",
+            "true", "nan", "inf", "1_000", huge_negative, huge_zero,
+        )
+        for raw in invalid_env:
+            with self.subTest(invalid_env=raw[:16], length=len(raw)):
+                with patch.dict(
+                    os.environ,
+                    {
+                        repo_rules.ENV_HFLOW_RULE_CHECK_TIMEOUT: raw,
+                        repo_rules.ENV_HFLOW_RULE_PRODUCE_TIMEOUT: raw,
+                    },
+                ):
+                    self.assertEqual(repo_rules._resolve_check_timeout(pack, produce=False), 450)
+                    self.assertEqual(repo_rules._resolve_check_timeout(pack, produce=True), 2400)
+                    self.assertEqual(repo_rules._resolve_check_timeout(None, produce=False), 300)
+                    self.assertEqual(repo_rules._resolve_check_timeout(None, produce=True), 1800)
+
+        # End-to-end verification that env overrides (including huge strings) reach Popen.communicate timeout.
+        original_communicate = subprocess.Popen.communicate
+        for env_val, expected_timeout in (("3000", 3000), (huge_positive, 7200), (huge_negative, 2400)):
+            observed: list[int | float | None] = []
+
+            def spy_communicate(proc_self, input=None, timeout=None):
+                if input is not None:
+                    observed.append(timeout)
+                return original_communicate(proc_self, input=input, timeout=timeout)
+
+            with (
+                patch.dict(os.environ, {repo_rules.ENV_HFLOW_RULE_PRODUCE_TIMEOUT: env_val}),
+                patch.object(subprocess.Popen, "communicate", spy_communicate),
+            ):
+                report = self.evaluate(stage="release", produce=True)
+            self.assertTrue(report.passed, report.summary)
+            self.assertEqual(observed, [expected_timeout, expected_timeout])
+
+    def test_rule_json_timeout_validation_fails_closed(self):
+        self.make_pack("timeout-case")
+        omitted = repo_rules.load_rule_packs(self.home)[0]
+        self.assertIsNone(omitted.timeout_secs)
+        self.assertIsNone(omitted.produce_timeout_secs)
+        self.assertNotIn("timeout_secs", omitted.to_dict())
+        self.assertNotIn("produce_timeout_secs", omitted.to_dict())
+
+        # Serialized pack JSON (as emitted by `hflow rules show`) round-trips cleanly
+        # whether neither, either, or both timeout fields are configured.
+        for cfg, expected_present, expected_absent in (
+            ({}, (), ("timeout_secs", "produce_timeout_secs")),
+            ({"timeout_secs": 450}, ("timeout_secs",), ("produce_timeout_secs",)),
+            ({"produce_timeout_secs": 2400}, ("produce_timeout_secs",), ("timeout_secs",)),
+            ({"timeout_secs": 450, "produce_timeout_secs": 2400}, ("timeout_secs", "produce_timeout_secs"), ()),
+        ):
+            with self.subTest(roundtrip=cfg):
+                pack_dir = self.make_pack("timeout-case", **cfg)
+                serialized = repo_rules.load_rule_packs(self.home)[0].to_dict()
+                for key in expected_present:
+                    self.assertEqual(serialized[key], cfg[key])
+                for key in expected_absent:
+                    self.assertNotIn(key, serialized)
+                (pack_dir / "rule.json").write_text(json.dumps(serialized), encoding="utf-8")
+                reloaded = repo_rules.load_rule_packs(self.home)[0]
+                self.assertEqual(reloaded.timeout_secs, cfg.get("timeout_secs"))
+                self.assertEqual(reloaded.produce_timeout_secs, cfg.get("produce_timeout_secs"))
+
+        for key in ("timeout_secs", "produce_timeout_secs"):
+            for bad in (None, "300", True, False, 120.5, 0, -10, 29, 7201):
+                with self.subTest(key=key, bad=bad):
+                    self.make_pack("timeout-case", **{key: bad})
+                    with self.assertRaisesRegex(ValueError, key):
+                        repo_rules.load_rule_packs(self.home)
+
+        # Updating delivery policy on an existing pack preserves timeout settings.
+        self.make_pack("timeout-case", timeout_secs=420, produce_timeout_secs=2400)
+        info = repo_rules.init_delivery_rule("timeout-case", target="open_pr", home=self.home)
+        self.assertTrue(info["updated"])
+        reloaded = repo_rules.load_rule_packs(self.home)[0]
+        self.assertEqual((reloaded.timeout_secs, reloaded.produce_timeout_secs), (420, 2400))
 
     def test_init_pack_permissions_match_template_and_force(self):
         info = repo_rules.init_rule_pack("sample", repo_path=self.repo, title="Demo rules", home=self.home)
