@@ -1007,6 +1007,75 @@ class V1DriverWaitTests(IsolatedV1TestCase):
         ]
         self.assertIsNone(v1_driver.detect_quota_exhausted_screen("\n".join(lines)))
 
+    def test_wait_single_worker_ignores_prompt_echo_and_handoff_quota_wording(self) -> None:
+        handoff_echo = (
+            "[Quota Failover Handoff] Previous runner 'cursor-mid' exhausted quota: "
+            "You've hit your usage limit.\n"
+            "Continue the same task in the existing worktree and branch. Do not discard partial work.\n"
+            "Task: 修复 CLI 输出配额误杀：usage balance exhausted 与 You've hit your usage limit 都必须真实报错才生效\n"
+        )
+        screen = "❯ \n" + handoff_echo + "❯ \n"
+        with tempfile.TemporaryDirectory() as td:
+            batch_dir = Path(td)
+            prompt_file = batch_dir / "prompt-w1.md"
+            prompt_file.write_text(handoff_echo, encoding="utf-8")
+            w = self._worker(runner="claude", pre_turn=0)
+            w["prompt_file"] = str(prompt_file)
+            clock = FakeClock()
+            with (
+                patch.object(v1_driver.time, "time", side_effect=clock.time),
+                patch.object(v1_driver.time, "sleep", side_effect=clock.sleep),
+                patch.object(v1_driver, "hc_get", return_value=self._quota_info(1, "idle")),
+                patch.object(v1_driver, "hc_read", return_value=screen),
+                patch.object(v1_driver, "run_cmd", return_value=subprocess.CompletedProcess([], 0, "", "")),
+                patch.object(v1_driver, "_record_v1_incident") as rec,
+            ):
+                outcome, _ = v1_driver.wait_single_worker(
+                    w, batch_dir, deadline=clock.now + 8.0, auto_trust=False,
+                    auto_nudge=False, idle_nudge_sec=0, idle_settle_sec=0,
+                )
+            self.assertEqual(outcome, "TIMEOUT")
+            rec.assert_not_called()
+
+    def test_wait_single_worker_detects_new_cli_quota_error_after_prompt_echo(self) -> None:
+        echo = (
+            "Task: 修复 CLI 输出配额误杀：usage balance exhausted 与 You've hit your usage limit "
+            "都必须真实报错才生效\n"
+        )
+        screens = {"views": 0}
+
+        def fake_read(_tid: str, lines: int = 60) -> str:
+            screens["views"] += 1
+            if screens["views"] <= 2:
+                return "❯ \n" + echo + "❯ \n"
+            return "❯ \n" + echo + "Error: You've hit your usage limit\n"
+
+        with tempfile.TemporaryDirectory() as td:
+            batch_dir = Path(td)
+            prompt_file = batch_dir / "prompt-w1.md"
+            prompt_file.write_text(echo, encoding="utf-8")
+            w = self._worker(runner="claude", pre_turn=0)
+            w["prompt_file"] = str(prompt_file)
+            clock = FakeClock()
+            err = StringIO()
+            with (
+                patch.object(v1_driver.time, "time", side_effect=clock.time),
+                patch.object(v1_driver.time, "sleep", side_effect=clock.sleep),
+                patch.object(v1_driver, "hc_get", return_value=self._quota_info(2, "idle")),
+                patch.object(v1_driver, "hc_read", side_effect=fake_read),
+                patch.object(v1_driver, "run_cmd", return_value=subprocess.CompletedProcess([], 0, "", "")),
+                patch.object(v1_driver, "_record_v1_incident") as rec,
+                redirect_stderr(err),
+            ):
+                outcome, info = v1_driver.wait_single_worker(
+                    w, batch_dir, deadline=clock.now + 20.0, auto_trust=False,
+                    auto_nudge=False, idle_nudge_sec=0, idle_settle_sec=0,
+                )
+            self.assertEqual(outcome, "QUOTA_EXHAUSTED")
+            self.assertEqual((info or {}).get("failure_domain"), "quota_exhausted")
+            self.assertIn("usage limit", (info or {}).get("quota_error", ""))
+            self.assertEqual(rec.call_args.kwargs["source"], "quota_exhausted")
+
     def test_wait_single_worker_detects_quota_on_error_and_finished_states(self) -> None:
         for label, hc_info in (
             ("hc-error", {"state": "running", "turn": 2, "status": {"state": "error"}}),
@@ -1699,6 +1768,65 @@ class V1DriverWaitTests(IsolatedV1TestCase):
                                 ),
                                 "",
                             )
+
+    def test_turbo_native_multi_agent_directive_scales_with_readonly_and_complexity(self) -> None:
+        directive = v1_driver.build_native_multi_agent_directive
+        readonly = directive("codex", readonly=True, complexity="complex", role="auditor", profile="turbo")
+        self.assertIn(v1_driver.NATIVE_MULTI_AGENT_HEADER, readonly)
+        self.assertIn("TURBO 只读核查模式", readonly)
+        self.assertIn("0–2", readonly)
+        self.assertIn("禁止修改仓库文件", readonly)
+        self.assertNotIn("2–4", readonly)
+
+        simple = directive("codex", complexity="simple", profile="turbo")
+        self.assertIn("TURBO 轻量任务", simple)
+        self.assertIn("0–2", simple)
+        self.assertNotIn("2–4", simple)
+        self.assertNotIn("克制", simple)
+
+        medium = directive("codex", complexity="medium", profile="turbo")
+        self.assertIn("TURBO 中等任务", medium)
+        self.assertIn("2–4", medium)
+
+        complex_task = directive("codex", complexity="complex", profile="turbo")
+        self.assertIn("TURBO 复杂任务", complex_task)
+        self.assertIn("3–4", complex_task)
+        self.assertIn("4–8", complex_task)
+
+        # balanced keeps the historical restraint wording and simple-task skip
+        self.assertIn("克制原则", directive("codex", complexity="complex", profile="balanced"))
+        self.assertEqual(directive("codex", complexity="simple", profile="balanced"), "")
+
+    def test_screen_quota_window_strips_baseline_and_prompt_echo(self) -> None:
+        prompt = (
+            "Task: 修复 CLI 输出识别 usage balance exhausted 与 You've hit your usage limit 的误判\n"
+            "[Quota Failover Handoff] Previous runner 'cursor-mid' exhausted quota: You've hit your usage limit.\n"
+        )
+        blob = v1_driver.dispatch_prompt_echo_blob(prompt)
+        screen = (
+            "Welcome banner\n"
+            "Task: 修复 CLI 输出识别 usage balance exhausted 与 You've hit your usage limit 的误判\n"
+            "[Quota Failover Handoff] Previous runner 'cursor-mid' exhausted quota: You've hit your usage limit.\n"
+            "Error: You've hit your usage limit\n"
+        )
+        window = v1_driver.screen_quota_window(
+            screen, baseline_lines=["Welcome banner"], prompt_blob=blob,
+        )
+        self.assertNotIn("Welcome banner", window)
+        self.assertNotIn("修复 CLI 输出识别 usage balance exhausted", window)
+        self.assertNotIn("Quota Failover Handoff", window)
+        self.assertIn("Error: You've hit your usage limit", window)
+        echo_only = "\n".join(screen.splitlines()[:-1])
+        self.assertIsNone(v1_driver.detect_quota_exhausted_screen(
+            v1_driver.screen_quota_window(echo_only, baseline_lines=["Welcome banner"], prompt_blob=blob)
+        ))
+        # A real CLI error prefix is never treated as prompt echo, even when the prompt quotes it.
+        prompt_with_error = prompt + "Error: You've hit your usage limit\n"
+        quoted_blob = v1_driver.dispatch_prompt_echo_blob(prompt_with_error)
+        self.assertIn(
+            "Error: You've hit your usage limit",
+            v1_driver.screen_quota_window("Error: You've hit your usage limit\n", prompt_blob=quoted_blob),
+        )
 
     def test_executor_prompt_respects_complexity_and_avoids_duplicate_injection(self) -> None:
         from hflow.contracts import ExecutionSpec

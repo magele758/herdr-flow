@@ -14,7 +14,7 @@ import subprocess
 import tempfile
 import threading
 import time
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from concurrent.futures import CancelledError, ThreadPoolExecutor, as_completed
 from dataclasses import replace
 from typing import Any
@@ -1203,6 +1203,19 @@ class HerdrFleetWorkerExecutor:
         return sliced
 
     @staticmethod
+    def _usage_text_excerpt(*streams: str, limit: int = 8000) -> str:
+        """Return a bounded raw tail for ``ledger.parse_cli_usage`` token/cost telemetry.
+
+        CLI usage payloads (Codex ``turn.completed``, Claude ``--output-format json`` summaries,
+        ``Total cost:`` footers) live in stdout/stderr tails, so the raw text — not the cleaned
+        error excerpt — is what telemetry needs.
+        """
+        parts = [text.strip() for text in streams if isinstance(text, str) and text.strip()]
+        if not parts:
+            return ""
+        return HerdrFleetWorkerExecutor._tail_clean_lines("\n".join(parts), limit)
+
+    @staticmethod
     def _redact_quota_text(text: str) -> str:
         raw = (text or "").strip()
         if not raw:
@@ -1752,16 +1765,20 @@ class HerdrFleetWorkerExecutor:
                 else:
                     details = {"ok": status == "READY", "status": status}
                     log_path = self._archive_worker_log(handle)
+                    archived = ""
                     if log_path:
                         details["log_path"] = log_path
-                    if (
-                        status in ("ERROR", "FAILED_STARTUP", "EXITED")
-                        or status.startswith("EXITED(")
-                    ) and log_path:
                         try:
                             archived = Path(log_path).read_text(encoding="utf-8", errors="replace")
                         except OSError:
                             archived = ""
+                        usage_text = self._usage_text_excerpt(archived)
+                        if usage_text:
+                            details["usage_text"] = usage_text
+                    if (
+                        status in ("ERROR", "FAILED_STARTUP", "EXITED")
+                        or status.startswith("EXITED(")
+                    ) and archived:
                         if status in ("ERROR", "FAILED_STARTUP"):
                             matched = self._detect_screen_quota(archived, tail_lines=None)
                         else:
@@ -1835,6 +1852,9 @@ class HerdrFleetWorkerExecutor:
                         "error": error,
                         "output_tail": self._tail_clean_lines(stdout or stderr, 4000),
                     }
+                    usage_text = self._usage_text_excerpt(stdout, stderr)
+                    if usage_text:
+                        details["usage_text"] = usage_text
                 else:
                     ok = proc.returncode == 0
                     if not ok:
@@ -1856,6 +1876,9 @@ class HerdrFleetWorkerExecutor:
                             )
                         ),
                     }
+                    usage_text = self._usage_text_excerpt(stdout, stderr)
+                    if usage_text:
+                        details["usage_text"] = usage_text
             if details["ok"] and not details.get("subject_sha"):
                 head = _git(handle["work_dir"], "rev-parse", "--verify", "HEAD")
                 if head.returncode == 0:
@@ -2449,6 +2472,7 @@ class HerdrFleetWorkerExecutor:
         matched: str,
         *,
         telemetry_meta: dict[str, str] | None = None,
+        usage_text: str = "",
     ) -> dict[str, Any]:
         summary = f"QUOTA_EXHAUSTED: {self._redact_quota_text(matched)}"
         try:
@@ -2481,12 +2505,18 @@ class HerdrFleetWorkerExecutor:
         }
         if isinstance(telemetry_meta, dict) and telemetry_meta:
             result["telemetry_meta"] = dict(telemetry_meta)
+        if usage_text:
+            result["usage_text"] = usage_text
         return result
 
     def run_audit(
         self, work_dir: str, runner: str, *, depth: str, subject_sha: str = "",
         criteria: list[str] | None = None, readonly: bool = True,
         cancel_event: threading.Event | None = None,
+        audit_scope: Mapping[str, Any] | None = None,
+        incremental_base_sha: str = "",
+        prior_defects: list[str] | None = None,
+        qa_round: int = 1,
     ) -> AuditVerdict | dict:
         repo = str(Path(self.spec.repo_path).resolve())
         branch = f"hf-audit-{new_id()}"
@@ -2503,10 +2533,24 @@ class HerdrFleetWorkerExecutor:
             if not context["model_family"]:
                 context["model_family"] = runner_family(runner, stack=live_stack, ledger=self.ledger)
 
+        audit_usage = ""
+
         def _attach_audit_meta(verdict: AuditVerdict) -> AuditVerdict:
             if audit_meta:
                 setattr(verdict, "_telemetry_meta", dict(audit_meta))
+            if audit_usage:
+                setattr(verdict, "_usage_text", audit_usage)
             return verdict
+
+        scope = dict(audit_scope) if isinstance(audit_scope, Mapping) else {}
+        try:
+            audit_round = max(1, int(qa_round or 1))
+        except (TypeError, ValueError):
+            audit_round = 1
+        incremental_base = str(incremental_base_sha or "").strip()
+        scope_base = str(scope.get("diff_base_sha") or "").strip()
+        prior = [str(item).strip() for item in (prior_defects or ()) if str(item).strip()]
+        incremental_audit = bool(incremental_base) or bool(prior)
 
         try:
             base = subject_sha or memory_ops.freeze_git_snapshot(repo, work_dir)
@@ -2514,27 +2558,80 @@ class HerdrFleetWorkerExecutor:
             context["subject_sha"] = _git_output(audit_dir, "rev-parse", "--verify", "HEAD")
             audit_multi_agent = ""
             profile = self._execution_profile()
-            # balanced: deep audits only. turbo: every depth, still read-only.
-            if profile == "turbo" or depth == "deep":
+            # Read-only audits stay lightweight: a scoped shard audit, an incremental re-audit
+            # (qa_round >= 2) or a non-deep pass must not force a 4-8 way fan-out (900s timeouts).
+            light_audit = bool(scope) or audit_round >= 2 or incremental_audit or depth != "deep"
+            if profile == "turbo":
                 directive = v1_driver.build_native_multi_agent_directive(
-                    runner, readonly=True, complexity="complex", role="auditor",
-                    profile="turbo" if profile == "turbo" else profile,
+                    runner, readonly=True, complexity="simple" if light_audit else "complex",
+                    role="auditor", profile="turbo",
                 )
-                if directive:
-                    audit_multi_agent = f"\n{directive}\n"
+            elif depth == "deep":
+                directive = v1_driver.build_native_multi_agent_directive(
+                    runner, readonly=True, complexity="complex", role="auditor", profile=profile,
+                )
+            else:
+                directive = ""
+            if directive:
+                audit_multi_agent = f"\n{directive}\n"
             audit_inbox_block = ""
             inbox_directive = v1_driver.build_worker_inbox_suppression_directive(
                 runner=runner, role="auditor",
             )
             if inbox_directive:
                 audit_inbox_block = f"\n{inbox_directive}\n"
+            # A shard-scoped audit must never see the parent run's repo-wide title/description
+            # or the sibling shard list; only the shard contract below is authoritative.
+            if scope:
+                scope_block = (
+                    f"Task: {str(scope.get('title') or '(unnamed shard)').strip()}\n"
+                    f"{str(scope.get('description') or '').strip()}\n"
+                    f"Shard-scoped audit: inspect ONLY this shard's diff "
+                    f"({scope_base or 'base'}..{context['subject_sha']}) against this shard's title, "
+                    "description, allowed_paths, and required_checks. Do NOT reject or deduct points "
+                    "because other unmerged sibling shards in the parent decompose run are not yet "
+                    "present in this isolated worktree.\n"
+                )
+                scope_paths = [str(item) for item in (scope.get("allowed_paths") or ())]
+                if scope_paths:
+                    scope_block += f"Allowed paths: {json.dumps(scope_paths, ensure_ascii=False)}\n"
+                scope_checks = [str(item) for item in (scope.get("required_checks") or ())]
+                if scope_checks:
+                    scope_block += f"Required checks: {json.dumps(scope_checks, ensure_ascii=False)}\n"
+            else:
+                scope_block = f"Task: {self.spec.title}\n{self.spec.description}\n"
+            incremental_block = ""
+            if incremental_audit:
+                diff_base = incremental_base or scope_base
+                diff_hint = (
+                    f"`git diff {diff_base}..{context['subject_sha']}`" if diff_base
+                    else "the diff since the previously audited snapshot"
+                )
+                incremental_block = (
+                    f"Incremental re-audit (QA round {audit_round}): prioritize {diff_hint} instead of "
+                    "re-reading the whole codebase from scratch. Verify each prior defect below is fixed "
+                    "and check the incremental diff for newly introduced P0 regressions.\n"
+                )
+                if prior:
+                    incremental_block += "Prior defects to verify:\n" + "\n".join(
+                        f"- {defect}" for defect in prior[:40]
+                    ) + "\n"
+            severity_block = (
+                "Severity labels: prefix every defect with [P0] (blocking: correctness, safety, "
+                "severe regression, weakened or deleted tests) or [P1] / [P2] (advisory "
+                "improvements). When convenient, also return blocking_defects (array of strings, "
+                "the [P0] items) and advisory_defects (array of strings, the [P1]/[P2] items) "
+                "alongside the fields below; passed, decision, score, summary, defects, and "
+                "evidence_refs keep their existing shape.\n"
+            )
             prompt = (
                 f"Audit the frozen repository at {context['subject_sha']} ({depth}).\n"
-                f"Task: {self.spec.title}\n{self.spec.description}\n"
+                f"{scope_block}"
                 "Inspect the subject commit and compare it with its baseline using Git history.\n"
                 f"Criteria: {json.dumps(criteria or self.spec.criteria, ensure_ascii=False)}\n"
                 "Note: Automated test verification already ran and passed outside this read-only audit sandbox; "
                 "do not fail solely because the read-only sandbox blocks temporary-directory writes.\n"
+                f"{incremental_block}"
                 f"{audit_multi_agent}{audit_inbox_block}"
                 "Evaluate strictly across four quality dimensions:\n"
                 "- Correctness (正确性: meets requirements and contracts without bugs).\n"
@@ -2542,6 +2639,7 @@ class HerdrFleetWorkerExecutor:
                 "- Edge cases & regression protection (边界条件与回归防护: boundary handling and no regressions).\n"
                 "- Test rigor (测试严谨度: thorough tests; strictly forbid weakening/deleting tests "
                 "or taking speculative shortcuts/workarounds).\n"
+                f"{severity_block}"
                 "Inspect the repository without making changes. Return only a JSON object with "
                 "boolean fields passed and decision (both equal), score (number, float from 0.0 to 1.0, "
                 "also written 0.0..1.0), summary (string), defects (array of strings), and evidence_refs "
@@ -2603,6 +2701,7 @@ class HerdrFleetWorkerExecutor:
                 self._untrack_proc(popen)
             stdout = stdout or ""
             stderr = stderr or ""
+            audit_usage = self._usage_text_excerpt(stdout, stderr)
             if returncode == 0:
                 verdict = memory_ops.parse_strict_verdict_json(self._audit_text(stdout), **context)
                 if verdict.decision in ("pass", "fail"):
@@ -2610,11 +2709,15 @@ class HerdrFleetWorkerExecutor:
                 # Zero exit with unparseable verdict (e.g. CLI printed a quota error and exited 0).
                 matched = self._detect_audit_quota(stdout, stderr)
                 if matched:
-                    return self._quota_audit_verdict(runner, matched, telemetry_meta=audit_meta)
+                    return self._quota_audit_verdict(
+                        runner, matched, telemetry_meta=audit_meta, usage_text=audit_usage,
+                    )
                 return _attach_audit_meta(verdict)
             matched = self._detect_audit_quota(stdout, stderr)
             if matched:
-                return self._quota_audit_verdict(runner, matched, telemetry_meta=audit_meta)
+                return self._quota_audit_verdict(
+                    runner, matched, telemetry_meta=audit_meta, usage_text=audit_usage,
+                )
             err_msg = self._audit_error_excerpt(stdout, stderr, returncode, prefix="Auditor", limit=1200)
             try:
                 from . import selftest
@@ -2641,9 +2744,12 @@ class HerdrFleetWorkerExecutor:
         except subprocess.TimeoutExpired as exc:
             out_raw = exc.stdout.decode("utf-8", errors="replace") if isinstance(exc.stdout, bytes) else str(exc.stdout or "")
             err_raw = exc.stderr.decode("utf-8", errors="replace") if isinstance(exc.stderr, bytes) else str(exc.stderr or "")
+            audit_usage = self._usage_text_excerpt(out_raw, err_raw)
             matched = self._detect_audit_quota(out_raw, err_raw)
             if matched:
-                return self._quota_audit_verdict(runner, matched, telemetry_meta=audit_meta)
+                return self._quota_audit_verdict(
+                    runner, matched, telemetry_meta=audit_meta, usage_text=audit_usage,
+                )
             try:
                 from . import selftest
                 if audit_meta.get("cli"):

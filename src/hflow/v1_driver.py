@@ -5,7 +5,7 @@ from __future__ import annotations
 
 import argparse
 import concurrent.futures
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from contextlib import contextmanager
 import fnmatch
 from functools import lru_cache
@@ -147,27 +147,32 @@ def effective_cursor_tier_models(unified: bool | None = None) -> dict[str, str]:
 _STDLIB_SUBPROCESS_RUN = subprocess.run
 
 
+def _cursor_help_probe_in_sandbox(cmd: list[str], **_kwargs: Any) -> subprocess.CompletedProcess[Any]:
+    """Run a `cursor-agent --help` probe inside the shadow sandbox (stdlib subprocess)."""
+    from hflow import shadow_sandbox
+
+    with tempfile.TemporaryDirectory(prefix="hflow-cursor-dialect-") as probe_dir:
+        probe_path = Path(probe_dir)
+        env = shadow_sandbox.build_shadow_env("cursor-agent", probe_path)
+        wrapped, used, _ = shadow_sandbox.wrap_sandbox_exec_cmd(
+            cmd, probe_path, allow_network=False
+        )
+        return subprocess.run(
+            wrapped if used else cmd,
+            env=env,
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            text=True,
+            timeout=5,
+            check=False,
+        )
+
+
 def _run_cursor_help_probe(binary: str) -> subprocess.CompletedProcess[Any]:
     cmd: list[str] = [binary, "--help"]
     if subprocess.run is _STDLIB_SUBPROCESS_RUN:
-        from hflow import shadow_sandbox
-
-        with tempfile.TemporaryDirectory(prefix="hflow-cursor-dialect-") as probe_dir:
-            probe_path = Path(probe_dir)
-            env = shadow_sandbox.build_shadow_env("cursor-agent", probe_path)
-            wrapped, used, _ = shadow_sandbox.wrap_sandbox_exec_cmd(
-                cmd, probe_path, allow_network=False
-            )
-            return subprocess.run(
-                wrapped if used else cmd,
-                env=env,
-                stdin=subprocess.DEVNULL,
-                stdout=subprocess.PIPE,
-                stderr=subprocess.STDOUT,
-                text=True,
-                timeout=5,
-                check=False,
-            )
+        return _cursor_help_probe_in_sandbox(cmd)
     return subprocess.run(
         cmd,
         stdin=subprocess.DEVNULL,
@@ -179,14 +184,34 @@ def _run_cursor_help_probe(binary: str) -> subprocess.CompletedProcess[Any]:
     )
 
 
+CURSOR_HELP_PROBE_TTL_SECS = 300.0
+
+
+def _cursor_help_output(binary: str) -> tuple[int, str]:
+    """Return ``(returncode, --help output)`` reusing the shared binary+mtime probe cache.
+
+    The cache is keyed on the resolved binary path and its mtime with a 300s TTL, so repeated
+    cold-start dialect probes share one subprocess across hflow processes. When tests (or a
+    caller) replace ``subprocess.run`` the probe runs directly and never touches the cache.
+    """
+    if subprocess.run is not _STDLIB_SUBPROCESS_RUN:
+        proc = _run_cursor_help_probe(binary)
+        return int(getattr(proc, "returncode", 1)), str(getattr(proc, "stdout", "") or "")
+    rc, out, _err = model_stack.run_cached_cli_probe(
+        binary, ("--help",),
+        run_cmd=_cursor_help_probe_in_sandbox,
+        timeout=5.0, text=True, ttl_secs=CURSOR_HELP_PROBE_TTL_SECS,
+    )
+    return rc, out
+
+
 @lru_cache(maxsize=16)
 def cursor_agent_is_unified(binary: str = "cursor-agent") -> bool:
     """Detect whether local `cursor-agent` is the unified Grok Build TUI (`--always-approve`)."""
     if not shutil.which(binary):
         return False
     try:
-        proc = _run_cursor_help_probe(binary)
-        out = proc.stdout or ""
+        _rc, out = _cursor_help_output(binary)
         return "--always-approve" in out and "--permission-mode" in out
     except Exception:
         return False
@@ -198,10 +223,8 @@ def cursor_agent_supports_reasoning_effort(binary: str = "cursor-agent") -> bool
     if not shutil.which(binary):
         return False
     try:
-        proc = _run_cursor_help_probe(binary)
-        return proc.returncode == 0 and bool(
-            re.search(r"(?<![\w-])--reasoning-effort(?![\w-])", strip_ansi(proc.stdout))
-        )
+        rc, out = _cursor_help_output(binary)
+        return rc == 0 and bool(re.search(r"(?<![\w-])--reasoning-effort(?![\w-])", strip_ansi(out)))
     except Exception:
         return False
 
@@ -592,8 +615,10 @@ def build_native_multi_agent_directive(
     """Build runner-aware instructions encouraging internal multi-agent fan-out when worthwhile.
 
     ``profile='balanced'`` (default) keeps the historical wording, including the simple-task
-    skip and the 2–4 restraint. ``profile='turbo'`` injects a 4–8 way full-speed fan-out for
-    every non-mock task, including simple ones.
+    skip and the 2–4 restraint. ``profile='turbo'`` scales the fan-out with ``complexity``
+    and ``readonly`` instead of forcing 4–8 sub-agents on every task: read-only reviews stay
+    focused (0–2 optional helpers), ``simple`` work stays local (0–2), ``medium`` gets 2–4,
+    and only ``complex`` work reaches 3–4 (up to 4–8 for very large multi-module slices).
     """
     if os.environ.get("HFLOW_INTERNAL_MULTI_AGENT", "").strip().lower() in ("0", "false", "off", "no"):
         return ""
@@ -614,9 +639,13 @@ def build_native_multi_agent_directive(
         if turbo:
             return (
                 f"{NATIVE_MULTI_AGENT_HEADER}\n"
-                f"- 当前为 TURBO 全速并行模式，任务为只读核查/调研（角色: {role}）。不要单线程串行通读：{hint}，"
-                "按模块或核查维度（架构、边界条件、安全/回归、测试覆盖、调用链）并发派发 4–8 个只读子 Agent 分维度并发深审，"
-                "再由你统一交叉核验并汇总结论。\n"
+                f"- 当前为 TURBO 只读核查模式（角色: {role}），按聚焦轻量模式处理：不要扇出 4–8 个只读子 Agent，"
+                "以免只读审计超时。\n"
+                "- 默认单路精准核查；仅当核查面确实超大（跨模块/多子系统）时，才按需拆 0–2 个只读辅助子 Agent 按核查维度"
+                "（架构、边界条件、安全/回归、测试覆盖、调用链）分担，再由你统一交叉核验并汇总结论。\n"
+                f"- 如确需拆分：{hint}，且只派只读子任务。\n"
+                "- 分片范围审计与第 2 轮起的增量复审直接单路精准核查，优先复核增量 diff 与既有缺陷清单，"
+                "严禁为凑并行而重读整个代码库。\n"
                 "- 所有子 Agent 必须保持严格只读（禁止修改仓库文件），且仅限使用当前 CLI 原生多 Agent 能力，严禁递归调用外层 hflow 控制面命令。"
             )
         return (
@@ -644,12 +673,29 @@ def build_native_multi_agent_directive(
         )
     redline = "仅限使用当前 CLI 自身内置的多 Agent / subagent 工具，严禁递归调用外层 hflow 控制面命令。"
     if turbo:
+        level = (complexity or "").strip().lower()
+        if level == "simple":
+            return (
+                f"{NATIVE_MULTI_AGENT_HEADER}\n"
+                "- 当前为 TURBO 轻量任务：优先原地快速完成，最多按需拆 0–2 个只读辅助子 Agent"
+                "（1–2 个小文件且上下文清晰时直接原地完成，不必为并行而强拆；禁止为凑数强开 4–8 路全速扇出）。\n"
+                f"- 如确需拆分：{hint}，且只派只读调研类子任务，实现与验收仍由你原地收口。\n"
+                f"- 边界红线：{boundary}{redline}"
+            )
+        if level == "complex":
+            return (
+                f"{NATIVE_MULTI_AGENT_HEADER}\n"
+                "- 当前为 TURBO 复杂任务：拆出 3–4 个职责清晰的原生子 Agent 并行推进"
+                "（并行探索代码与调用链、按不重叠文件并行编辑、并行编写并运行单测、并行交叉核查边界条件），"
+                "大型多模块复杂分片最多可扩至 4–8 路，再由你作为 Lead 统一汇总、集成并跑终验。\n"
+                f"- {hint}。\n"
+                f"- 边界红线：{boundary}{redline}"
+            )
         return (
             f"{NATIVE_MULTI_AGENT_HEADER}\n"
-            "- 当前为 TURBO 全速并行模式：不要因任务看起来简单而退回单线程。\n"
-            f"- 为充分发挥编码潜能，无论复杂度，都不要单线程串行硬扛：{hint}，"
-            "激进拆出 4–8 个原生子 Agent 并行推进（并行探索代码与调用链、按不重叠文件并行编辑、并行编写并运行单测、并行交叉核查边界条件），"
-            "再由你作为 Lead 统一汇总、集成并跑终验。\n"
+            "- 当前为 TURBO 中等任务：按需拆出 2–4 个聚焦子 Agent 并行推进"
+            "（只读调研、按不重叠文件改造、单测与边界核查），再由你作为 Lead 统一汇总、集成并跑终验。\n"
+            f"- {hint}。\n"
             f"- 边界红线：{boundary}{redline}"
         )
     return (
@@ -728,8 +774,28 @@ def hc_bin() -> str:
     return shutil.which("hc") or str(Path.home() / ".local" / "bin" / "hc")
 
 
+_STDLIB_WHICH = shutil.which
+HERDR_APP_BIN_TTL_SECS = 300.0
+HERDR_APP_LS_TIMEOUT_SECS = 3.0
+_herdr_app_bin_cache: tuple[float, str, str] | None = None
+
+
 def herdr_app_bin() -> str:
-    return shutil.which("herdr-app") or "/Applications/Herdr.app/Contents/MacOS/Herdr"
+    """Return the herdr-app binary path, memoizing a hit for 300s per PATH."""
+    global _herdr_app_bin_cache
+    mac_fallback = "/Applications/Herdr.app/Contents/MacOS/Herdr"
+    if shutil.which is not _STDLIB_WHICH:
+        return shutil.which("herdr-app") or mac_fallback
+    path_env = os.environ.get("PATH", "")
+    now = time.time()
+    cached = _herdr_app_bin_cache
+    if cached is not None and cached[1] == path_env and 0.0 <= (now - cached[0]) < HERDR_APP_BIN_TTL_SECS:
+        return cached[2]
+    found = shutil.which("herdr-app")
+    if not found:
+        return mac_fallback
+    _herdr_app_bin_cache = (now, path_env, found)
+    return found
 
 
 def die(msg: str, code: int = 1) -> None:
@@ -759,6 +825,9 @@ def run_cmd(args, cwd=None, input_data=None, binary=False, timeout=None):
             f"权限受限，无法执行 {args[0]}（{exc}）。"
             "若当前运行在沙箱内（如 agy 默认沙箱），请放开沙箱（BypassSandbox）后重试 hflow。"
         )
+
+
+_RUN_CMD_IMPL = run_cmd
 
 
 def git_root(start_dir=None) -> str:
@@ -1432,6 +1501,92 @@ def detect_fatal_startup_error(screen_text: str) -> str | None:
     return None
 
 
+# Prompt prose (briefings, handoff notes, task descriptions) is echoed into the worker
+# terminal and routinely quotes quota wording such as `usage balance exhausted`. Screen
+# quota detection must only look at output produced *after* the dispatch, so echo lines
+# and unchanged dispatch-baseline lines are removed before matching.
+_QUOTA_ECHO_MIN_LINE_CHARS = 12
+
+# CLI/system error prefixes never count as prompt echo, even when the prompt quotes them.
+_QUOTA_ECHO_REAL_ERROR_RE = re.compile(
+    r"^\s*(?:Error|APIError|RateLimitError|Fatal|Exception|Traceback|HTTP\s+402|"
+    r"RESOURCE_EXHAUSTED|[\w.]*Error\b|Cursor:|\[(?:ERROR|402)\]|请求失败)",
+    re.IGNORECASE,
+)
+
+
+def _normalize_screen_line(line: str) -> str:
+    return " ".join((line or "").split())
+
+
+def dispatch_prompt_echo_blob(prompt_text: str) -> str:
+    """Collapse whitespace so terminal-wrapped prompt echoes still match prompt text."""
+    return " ".join((prompt_text or "").split())
+
+
+def _worker_prompt_echo_blob(w: dict, batch_dir: Path) -> str:
+    """Return the whitespace-collapsed dispatch prompt text known for worker ``w``."""
+    name = str(w.get("name") or "")
+    candidates: list[str] = [str(w.get("prompt_file") or "")]
+    if name:
+        candidates.append(str(Path(batch_dir) / f"prompt-{name}.md"))
+    seen: set[str] = set()
+    chunks: list[str] = []
+    for candidate in candidates:
+        raw = candidate.strip()
+        if not raw or raw in seen:
+            continue
+        seen.add(raw)
+        try:
+            chunks.append(Path(raw).read_text(encoding="utf-8", errors="replace"))
+        except OSError:
+            continue
+    return dispatch_prompt_echo_blob("\n".join(chunks)) if chunks else ""
+
+
+def screen_quota_window(
+    screen_text: str,
+    *,
+    baseline_lines: Sequence[str] | str | None = None,
+    prompt_blob: str = "",
+) -> str:
+    """Drop dispatch-baseline lines and prompt-echo lines from a screen capture.
+
+    ``baseline_lines`` is the pre-dispatch screen snapshot (or the first stable screen
+    seen before any output); ``prompt_blob`` is :func:`dispatch_prompt_echo_blob` of the
+    prompt sent to the worker. Only the remaining post-dispatch / CLI-error lines should
+    reach :func:`detect_quota_exhausted_screen`.
+    """
+    clean = strip_ansi(screen_text)
+    if not clean.strip():
+        return ""
+    baseline_raw = baseline_lines.splitlines() if isinstance(baseline_lines, str) else (baseline_lines or ())
+    baseline: dict[str, int] = {}
+    for raw_line in baseline_raw:
+        norm = _normalize_screen_line(strip_ansi(raw_line))
+        if norm:
+            baseline[norm] = baseline.get(norm, 0) + 1
+    kept: list[str] = []
+    for raw_ln in clean.splitlines():
+        norm = _normalize_screen_line(raw_ln)
+        if not norm:
+            kept.append(raw_ln)
+            continue
+        remaining = baseline.get(norm, 0)
+        if remaining > 0:
+            baseline[norm] = remaining - 1
+            continue
+        if (
+            prompt_blob
+            and len(norm) >= _QUOTA_ECHO_MIN_LINE_CHARS
+            and norm in prompt_blob
+            and not _QUOTA_ECHO_REAL_ERROR_RE.match(raw_ln)
+        ):
+            continue
+        kept.append(raw_ln)
+    return "\n".join(kept)
+
+
 def detect_quota_exhausted_screen(screen_text: str) -> str | None:
     """Return a quota-exhaustion excerpt, or None while the agent is actively working.
 
@@ -1711,7 +1866,10 @@ def settle_startup_trust_and_prompt(
 
 
 def herdr_app_ls() -> dict | None:
-    res = run_cmd([herdr_app_bin(), "ls"])
+    args = [herdr_app_bin(), "ls"]
+    # An unresponsive herdr-app must not hang the wait/place loops; patched run_cmd (tests)
+    # keeps the historical call signature.
+    res = run_cmd(args, timeout=HERDR_APP_LS_TIMEOUT_SECS) if run_cmd is _RUN_CMD_IMPL else run_cmd(args)
     if res.returncode != 0 or not res.stdout.strip():
         return None
     try:
@@ -3469,6 +3627,32 @@ def wait_single_worker(
                 "nudged": nudge_sent,
             }
 
+    # Only post-dispatch screen output may trigger quota detection. The dispatch prompt
+    # echo (briefing/handoff prose often quotes quota wording) and the unchanged
+    # pre-dispatch baseline screen are stripped before matching.
+    pre_dispatch = w.get("pre_dispatch_screen")
+    baseline_lines: list[str] | None = (
+        pre_dispatch.splitlines() if isinstance(pre_dispatch, str) and pre_dispatch.strip() else None
+    )
+    prompt_blob: list[str] = []
+
+    def quota_window(screen_text: str) -> str:
+        if not prompt_blob:
+            prompt_blob.append(_worker_prompt_echo_blob(w, batch_dir))
+        return screen_quota_window(
+            screen_text, baseline_lines=baseline_lines, prompt_blob=prompt_blob[0],
+        )
+
+    def remember_quota_baseline(screen_text: str) -> None:
+        # Only a startup screen (no worker output yet) may become the dispatch baseline;
+        # a screen that already carries output must never mask later CLI errors.
+        nonlocal baseline_lines
+        if baseline_lines is not None:
+            return
+        lines = [ln for ln in strip_ansi(screen_text).splitlines() if ln.strip()]
+        if lines:
+            baseline_lines = lines[-60:]
+
     while True:
         if stop_event is not None and stop_event.is_set():
             return "CANCELLED", None
@@ -3504,19 +3688,20 @@ def wait_single_worker(
                     settled_screen = ""
                 _observe_screen_tail(w, settled_screen)
                 if settled_screen:
+                    settled_window = quota_window(settled_screen)
                     if outcome == "ERROR":
-                        settled_quota = detect_quota_exhausted_screen(settled_screen)
+                        settled_quota = detect_quota_exhausted_screen(settled_window)
                     else:
                         try:
                             from hflow.executor import HerdrFleetWorkerExecutor
 
                             settled_quota = HerdrFleetWorkerExecutor._detect_audit_quota(
-                                settled_screen, "", tail_lines=30, allow_top_clipped_fence=True,
+                                settled_window, "", tail_lines=30, allow_top_clipped_fence=True,
                             )
                         except Exception:
                             from hflow import resources
 
-                            settled_quota = resources.detect_quota_exhausted(settled_screen, tail_lines=30)
+                            settled_quota = resources.detect_quota_exhausted(settled_window, tail_lines=30)
                     if settled_quota:
                         redacted = _redact_v1_quota_text(settled_quota)
                         ts_label = time.strftime("%H:%M:%S")
@@ -3599,7 +3784,7 @@ def wait_single_worker(
                 if cached_screen is None:
                     cached_screen = hc_read(tid, lines=40)
                     _observe_screen_tail(w, cached_screen)
-                quota_err = detect_quota_exhausted_screen(cached_screen)
+                quota_err = detect_quota_exhausted_screen(quota_window(cached_screen))
                 if quota_err:
                     quota_hits += 1
                     if quota_hits >= 2:
@@ -3627,6 +3812,8 @@ def wait_single_worker(
                         return "QUOTA_EXHAUSTED", info_out
                 else:
                     quota_hits = 0
+                    if cur_turn == pre_turn:
+                        remember_quota_baseline(cached_screen)
 
             # Fail-Fast startup fatal error detection (applies to ALL runners while still at pre_turn)
             if (

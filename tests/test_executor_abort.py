@@ -475,6 +475,120 @@ class ExecutorAbortTests(unittest.TestCase):
         proc.wait(timeout=2)
         self.assertIsNotNone(proc.poll())
 
+    def _audit_command(self, response: str = '{"passed": true, "decision": true, "summary": "ok"}'):
+        command = [sys.executable, "-c", f"print({response!r})"]
+        return command
+
+    def test_run_audit_shard_scope_prompt_is_isolated_from_parent_spec(self) -> None:
+        spec = self.executor.spec
+        spec.title = "PARENT-RUN-TITLE-SENTINEL"
+        spec.description = "PARENT-RUN-DESCRIPTION-SENTINEL"
+        scope = {
+            "title": "SHARD-TITLE-SENTINEL",
+            "description": "SHARD-DESCRIPTION-SENTINEL",
+            "allowed_paths": ["src/shards/alpha.py"],
+            "required_checks": ["python3 -m unittest tests.test_alpha"],
+            "diff_base_sha": self.base,
+        }
+        with patch.object(
+            self.executor, "_build_headless_cmd",
+            return_value=(self._audit_command(), {"model_family": "openai"}),
+        ) as build:
+            verdict = self.executor.run_audit(
+                str(self.repo), "codex", depth="strict", subject_sha=self.base, audit_scope=scope,
+            )
+        self.assertTrue(verdict.passed, getattr(verdict, "summary", verdict))
+        prompt = build.call_args.args[1]
+        self.assertIn("SHARD-TITLE-SENTINEL", prompt)
+        self.assertIn("SHARD-DESCRIPTION-SENTINEL", prompt)
+        self.assertIn("src/shards/alpha.py", prompt)
+        self.assertIn("python3 -m unittest tests.test_alpha", prompt)
+        self.assertIn(
+            f"Shard-scoped audit: inspect ONLY this shard's diff ({self.base}..{self.base}) against this "
+            "shard's title, description, allowed_paths, and required_checks. Do NOT reject or deduct points "
+            "because other unmerged sibling shards in the parent decompose run are not yet present in this "
+            "isolated worktree.",
+            prompt,
+        )
+        self.assertNotIn("PARENT-RUN-TITLE-SENTINEL", prompt)
+        self.assertNotIn("PARENT-RUN-DESCRIPTION-SENTINEL", prompt)
+        self.assertIn("[P0]", prompt)
+        self.assertIn("blocking_defects", prompt)
+        self.assertIn("advisory_defects", prompt)
+        self.assertIn("evidence_refs", prompt)
+
+    def test_run_audit_incremental_reaudit_prompt_and_readonly_light_directive(self) -> None:
+        self.executor.spec.profile = "turbo"
+        prior_base = self.base
+        with patch.object(
+            self.executor, "_build_headless_cmd",
+            return_value=(self._audit_command(), {"model_family": "openai"}),
+        ) as build, patch.object(
+            v1_driver, "build_native_multi_agent_directive", return_value="DIRECTIVE",
+        ) as directive:
+            verdict = self.executor.run_audit(
+                str(self.repo), "codex", depth="strict", subject_sha=self.base,
+                incremental_base_sha=prior_base,
+                prior_defects=["DEFECT-P0-SENTINEL", "DEFECT-P1-SENTINEL"],
+                qa_round=2,
+            )
+        self.assertTrue(verdict.passed, getattr(verdict, "summary", verdict))
+        prompt = build.call_args.args[1]
+        self.assertIn("Incremental re-audit (QA round 2)", prompt)
+        self.assertIn(f"`git diff {prior_base}..{self.base}`", prompt)
+        self.assertIn("Prior defects to verify", prompt)
+        self.assertIn("DEFECT-P0-SENTINEL", prompt)
+        self.assertIn("DEFECT-P1-SENTINEL", prompt)
+        self.assertIn("newly introduced P0 regressions", prompt)
+        self.assertIn("DIRECTIVE", prompt)
+        self.assertEqual(directive.call_args.kwargs["complexity"], "simple")
+        self.assertIs(directive.call_args.kwargs["readonly"], True)
+        self.assertEqual(directive.call_args.kwargs["profile"], "turbo")
+
+    def test_run_audit_deep_turbo_without_scope_keeps_complex_directive(self) -> None:
+        self.executor.spec.profile = "turbo"
+        with patch.object(
+            self.executor, "_build_headless_cmd",
+            return_value=(self._audit_command(), {"model_family": "openai"}),
+        ), patch.object(
+            v1_driver, "build_native_multi_agent_directive", return_value="DIRECTIVE",
+        ) as directive:
+            self.executor.run_audit(str(self.repo), "codex", depth="deep", subject_sha=self.base)
+        self.assertEqual(directive.call_args.kwargs["complexity"], "complex")
+        self.assertEqual(directive.call_args.kwargs["profile"], "turbo")
+
+    def test_run_audit_scoped_turbo_audit_uses_light_readonly_directive(self) -> None:
+        self.executor.spec.profile = "turbo"
+        scope = {"title": "shard", "description": "d", "allowed_paths": [], "required_checks": []}
+        with patch.object(
+            self.executor, "_build_headless_cmd",
+            return_value=(self._audit_command(), {"model_family": "openai"}),
+        ), patch.object(
+            v1_driver, "build_native_multi_agent_directive", return_value="DIRECTIVE",
+        ) as directive:
+            self.executor.run_audit(
+                str(self.repo), "codex", depth="deep", subject_sha=self.base, audit_scope=scope,
+            )
+        self.assertEqual(directive.call_args.kwargs["complexity"], "simple")
+
+    def test_wait_worker_exposes_usage_text_for_telemetry(self) -> None:
+        from hflow.ledger import parse_cli_usage
+
+        payload = '{"type":"turn.completed","usage":{"input_tokens":111,"output_tokens":22}}'
+        command = [sys.executable, "-c", f"print({payload!r})"]
+        env = os.environ.copy()
+        env.pop("HC_TERMINAL_ID", None)
+        with patch.dict(os.environ, env, clear=True), \
+                patch.object(self.executor, "_build_headless_cmd", return_value=(command, {})):
+            handle = self.executor.spawn_worker(self._task())
+            result = self.executor.wait_worker(handle)
+        self.assertTrue(result["ok"], result)
+        usage_text = result.get("usage_text", "")
+        self.assertIn('"input_tokens":111', usage_text)
+        parsed = parse_cli_usage(usage_text)
+        self.assertEqual(parsed["input_tokens"], 111)
+        self.assertEqual(parsed["output_tokens"], 22)
+
 
 if __name__ == "__main__":
     unittest.main()
