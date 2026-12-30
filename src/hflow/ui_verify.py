@@ -524,7 +524,7 @@ def classify_ui_task(
     changed_files: list[str] | None = None,
     user_cfg: dict[str, Any] | None = None,
 ) -> UiTaskDecision:
-    """Zero-overhead deterministic UI/interface task classifier."""
+    """In auto mode, prefer explicit targets and changed files over task wording."""
     policy, title, description, paths, dry_run = _coerce_spec(spec)
     env_mode = _env_mode()
     role_norm = (role or "").strip().lower()
@@ -553,16 +553,28 @@ def classify_ui_task(
         return _decision(True, "mode_always", signals=["mode:always"])
 
     strong_text, weak_text, negative, text_labels = _text_signals(title, description)
-    if policy.record_command.strip() or policy.video_path.strip() or policy.driver in ("skydive", "koto") or _scenario_actions(policy):
+    if (
+        policy.base_url.strip() or policy.record_command.strip() or policy.video_path.strip()
+        or policy.driver in ("skydive", "koto") or _scenario_actions(policy)
+    ):
         return _decision(True, "explicit", signals=["explicit", *text_labels])
 
     strong_paths, weak_paths, file_labels = _partition_signals(paths)
     if strong_paths:
         return _decision(True, "path_strong", files=strong_paths, signals=[*file_labels, *text_labels])
-    if strong_text:
-        return _decision(True, "text_strong", files=strong_paths, signals=text_labels)
 
-    if paths and all(_is_concrete_file(path, work_dir) for path in paths):
+    concrete = bool(paths) and all(_is_concrete_file(path, work_dir) for path in paths)
+    # Keep the no-git fast path for concrete paths that need no text fallback.
+    changed = None
+    if strong_text or not concrete or changed_files is not None or git_name_only is not None:
+        changed = _load_changed_files(work_dir, base_sha, git_name_only, changed_files)
+    diff_strong, diff_weak, diff_labels = _partition_signals(changed or [])
+    if changed and not diff_strong and not diff_weak:
+        return _decision(False, "non_ui_diff", files=changed, signals=text_labels)
+    if not changed and strong_text:
+        return _decision(True, "text_strong", signals=text_labels)
+
+    if concrete and not strong_text:
         if weak_paths:
             confirmed, extra = _weak_confirmed(work_dir, weak_text, negative)
             if confirmed:
@@ -574,14 +586,12 @@ def classify_ui_task(
                 )
         return _decision(False, "paths_non_ui", files=list(paths), signals=[*file_labels, *text_labels])
 
-    changed = _load_changed_files(work_dir, base_sha, git_name_only, changed_files)
     if changed is None:
         return _decision(False, "diff_unavailable", signals=text_labels)
-    diff_strong, diff_weak, diff_labels = _partition_signals(changed)
     if diff_strong:
         return _decision(True, "diff_strong", files=diff_strong, signals=[*diff_labels, *text_labels])
     if diff_weak:
-        confirmed, extra = _weak_confirmed(work_dir, weak_text, negative)
+        confirmed, extra = _weak_confirmed(work_dir, strong_text or weak_text, negative)
         if confirmed:
             return _decision(
                 True,
@@ -735,12 +745,12 @@ def _selector_ok(selector: str) -> bool:
 
 def _normalize_actions(policy: UiVerifyPolicy, base_url: str) -> tuple[list[dict[str, Any]] | None, str]:
     raw = _scenario_actions(policy)
+    if not base_url and not policy.dev_server_command.strip():
+        return None, "no_base_url"
     if policy.base_url.strip():
         if _forbidden_url(policy.base_url) or not _target_allowed(policy.base_url, policy.base_url, allow_remote=policy.allow_remote):
             return None, "bad_scenario"
     if not raw:
-        if not base_url and not policy.dev_server_command.strip():
-            return None, "no_base_url"
         if not base_url:
             return [], ""
         return [
@@ -817,7 +827,10 @@ def _http_ready(url: str, *, allow_remote: bool, timeout: float = 2.0) -> bool:
         return False
     if not allow_remote and not _loopback_url(url):
         return False
-    opener = urllib.request.build_opener(_LoopbackRedirect(allow_remote=allow_remote))
+    # A workstation proxy must never handle loopback traffic. For remote
+    # targets urllib's default handler honors the environment and NO_PROXY.
+    proxy = urllib.request.ProxyHandler({}) if _loopback_url(url) else urllib.request.ProxyHandler()
+    opener = urllib.request.build_opener(proxy, _LoopbackRedirect(allow_remote=allow_remote))
     try:
         with opener.open(url, timeout=timeout) as response:
             final = response.geturl()
@@ -1583,27 +1596,30 @@ def _postprocess(result: UiCaptureResult, out: Path, policy: UiVerifyPolicy, *, 
 def _wait_for_server(proc: subprocess.Popen[bytes], base_url: str, policy: UiVerifyPolicy) -> tuple[bool, str, bytes]:
     deadline = time.monotonic() + max(1, int(policy.ready_timeout_secs or 30))
     buf = b""
-    announced = ""
     while True:
+        if proc.poll() is not None:
+            return False, f"dev_server_exited({proc.returncode})", buf + _read_some(proc.stdout)
         chunk = _read_some(proc.stdout)
+        buf += chunk
         if chunk:
-            buf += chunk
             match = _READY_RE.search(buf)
             if match:
                 candidate = match.group(1).decode("utf-8", "replace").strip()
                 if _forbidden_url(candidate) or (not policy.allow_remote and not _loopback_url(candidate)):
                     return False, "bad_scenario", buf
-                announced = candidate
-                return True, announced, buf
+                return True, candidate, buf
+        ready = base_url and _http_ready(base_url, allow_remote=policy.allow_remote)
         if proc.poll() is not None:
-            return False, "server_exited", buf
-        probe_url = announced or base_url
-        if probe_url and _http_ready(probe_url, allow_remote=policy.allow_remote):
-            return True, probe_url, buf
-        if time.monotonic() >= deadline:
-            return False, "server_not_ready", buf
+            return False, f"dev_server_exited({proc.returncode})", buf + _read_some(proc.stdout)
+        if ready:
+            return True, base_url, buf
         remaining = deadline - time.monotonic()
-        time.sleep(min(1.0, max(0.05, remaining)))
+        if remaining <= 0:
+            return False, "server_not_ready", buf
+        try:
+            proc.wait(timeout=min(1.0, remaining))
+        except subprocess.TimeoutExpired:
+            pass
 
 
 def _capture_internal_error(exc: Exception, out: Path, *, mode_used: str, runner_used: str) -> UiCaptureResult:
@@ -1642,6 +1658,7 @@ def _capture_mode_b(
     work_dir: str,
     output_dir: str | Path,
     env: dict[str, str] | None,
+    probe_url_fn: Callable[[str, float], bool] | None = None,
 ) -> UiCaptureResult:
     base_url = policy.base_url.strip()
     actions, problem = _normalize_actions(policy, base_url)
@@ -1649,8 +1666,18 @@ def _capture_mode_b(
         return UiCaptureResult(status="capture_error", reason="bad_scenario", mode_used="mode_b")
     if problem == "no_base_url" or actions is None:
         return UiCaptureResult(status="skipped_unavailable", reason="no_base_url", mode_used="mode_b")
-    if not base_url and not policy.dev_server_command.strip() and not actions:
-        return UiCaptureResult(status="skipped_unavailable", reason="no_base_url", mode_used="mode_b")
+    if not policy.dev_server_command.strip():
+        try:
+            if probe_url_fn is None:
+                ready = _http_ready(base_url, allow_remote=policy.allow_remote, timeout=2.5)
+            else:
+                ready = probe_url_fn(base_url, 2.5)
+        except OSError:
+            ready = False
+        if not ready:
+            return UiCaptureResult(
+                status="skipped_unavailable", reason="target_unreachable: HTTP probe failed", mode_used="mode_b",
+            )
 
     runner, resolved_from, probe_tail = _probe_runners(work_dir, policy)
     if not runner:
@@ -1687,19 +1714,6 @@ def _capture_mode_b(
                 ), out)
             if detail.startswith("http://") or detail.startswith("https://"):
                 base_url = detail
-        elif base_url:
-            if not _http_ready(base_url, allow_remote=policy.allow_remote):
-                return _with_output_dir(UiCaptureResult(
-                    status="capture_error",
-                    reason="server_not_ready",
-                    mode_used="mode_b",
-                    runner_used=runner,
-                ), out)
-        else:
-            return _with_output_dir(
-                UiCaptureResult(status="skipped_unavailable", reason="no_base_url", mode_used="mode_b", runner_used=runner),
-                out,
-            )
 
         if not actions:
             actions = [
@@ -2187,8 +2201,9 @@ def capture_ui(
     subject_sha: str = "",
     env: dict[str, str] | None = None,
     compute_pool: Any = None,
+    probe_url_fn: Callable[[str, float], bool] | None = None,
 ) -> UiCaptureResult:
-    """Capture UI video/keyframes/telemetry via stdlib subprocesses."""
+    """Capture UI media; a local URL probe takes (url, timeout_seconds) and returns readiness."""
     try:
         if decision is not None and not decision.should_run:
             return UiCaptureResult(status="not_run", reason=decision.reason or "non_ui", mode_used="none")
@@ -2214,8 +2229,9 @@ def capture_ui(
         else:
             if not policy.record_command.strip():
                 _actions, problem = _normalize_actions(policy, policy.base_url.strip())
-                if problem == "bad_scenario":
-                    result = UiCaptureResult(status="capture_error", reason="bad_scenario", mode_used="mode_b")
+                if problem:
+                    status = "skipped_unavailable" if problem == "no_base_url" else "capture_error"
+                    result = UiCaptureResult(status=status, reason=problem, mode_used="mode_b")
                     if subject_sha and isinstance(result.telemetry, dict):
                         result.telemetry.setdefault("subject_sha", subject_sha)
                     return result
@@ -2236,7 +2252,9 @@ def capture_ui(
             elif policy.record_command.strip():
                 result = _capture_mode_a(policy, work_dir=work_dir, output_dir=output_dir, env=env)
             else:
-                result = _capture_mode_b(policy, work_dir=work_dir, output_dir=output_dir, env=env)
+                result = _capture_mode_b(
+                    policy, work_dir=work_dir, output_dir=output_dir, env=env, probe_url_fn=probe_url_fn,
+                )
         if subject_sha and isinstance(result.telemetry, dict):
             result.telemetry.setdefault("subject_sha", subject_sha)
         return result
@@ -2831,6 +2849,7 @@ def run_ui_verification(
     changed_files: list[str] | None = None,
     skip_review: bool = False,
     compute_pool: Any = None,
+    probe_url_fn: Callable[[str, float], bool] | None = None,
 ) -> UiVerifyRunResult:
     """Classify, capture, review, and optionally publish without letting capture errors escape."""
     cfg = ui_verify_config()
@@ -2935,6 +2954,7 @@ def run_ui_verification(
                     output_dir=output_dir,
                     subject_sha=subject_sha,
                     compute_pool=compute_pool,
+                    probe_url_fn=probe_url_fn,
                 )
             except Exception as exc:
                 capture = UiCaptureResult(status="capture_error", reason="internal_error", output_tail=redact_text(str(exc)))
