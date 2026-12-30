@@ -2550,18 +2550,60 @@ def _cli_probe_binary_identity(binary: str) -> tuple[str, str, int]:
         return invoked, invoked, -1
 
 
+_CLI_PROBE_ENV_SCOPE_KEYS: tuple[str, ...] = (
+    "HOME", "XDG_CONFIG_HOME", "CODEX_HOME", "CLAUDE_CONFIG_DIR",
+    "OMP_CODING_AGENT_DIR", "OMP_HOME", "GROK_HOME", "CURSOR_CONFIG_DIR",
+    "GEMINI_CLI_HOME", "HFLOW_SANDBOX_MODE",
+)
+_CLI_PROBE_MAX_MEM_ENTRIES = 256
+_CLI_PROBE_MAX_STREAM_CHARS = 65536
+
+
+_CLI_PROBE_PURE_ARGS = frozenset({"--help", "-h", "--version", "-V", "-v"})
+
+
+def _cli_probe_env_scope(
+    env: Mapping[str, str] | None,
+    cmd_args: tuple[str, ...] = (),
+    cache_scope: str = "",
+) -> str:
+    # Help/version probes depend only on the binary + explicit sandbox scope, not account HOME;
+    # model-catalog probes (--list-models, etc.) are scoped by config/home env vars.
+    if cmd_args and all(arg in _CLI_PROBE_PURE_ARGS for arg in cmd_args):
+        scoped: dict[str, str] = {}
+    else:
+        src = env if env is not None else os.environ
+        scoped = {key: str(src.get(key) or "") for key in _CLI_PROBE_ENV_SCOPE_KEYS}
+    payload = json.dumps({"scope": str(cache_scope or ""), "env": scoped}, sort_keys=True, separators=(",", ":"))
+    return hashlib.sha256(payload.encode("utf-8")).hexdigest()[:24]
+
+
+def _cli_probe_path_hash(path_str: str) -> str:
+    return hashlib.sha256(str(path_str or "").encode("utf-8")).hexdigest()[:24]
+
+
 def _cli_probe_disk_key(
     invoked_binary: str,
     resolved_binary: str,
     mtime_ns: int,
     cmd_args: tuple[str, ...],
+    *,
+    env_scope: str = "",
 ) -> str:
     payload = json.dumps(
-        [invoked_binary, resolved_binary, int(mtime_ns), list(cmd_args)],
+        [invoked_binary, resolved_binary, int(mtime_ns), list(cmd_args), str(env_scope or "")],
         ensure_ascii=False,
         separators=(",", ":"),
     )
     return hashlib.sha256(payload.encode("utf-8")).hexdigest()
+
+
+def _mem_cache_put(mem_key: tuple[Any, ...], value: tuple[float, int, str, str]) -> None:
+    if mem_key in _CLI_PROBE_MEM_CACHE:
+        _CLI_PROBE_MEM_CACHE.pop(mem_key, None)
+    elif len(_CLI_PROBE_MEM_CACHE) >= _CLI_PROBE_MAX_MEM_ENTRIES:
+        _CLI_PROBE_MEM_CACHE.pop(next(iter(_CLI_PROBE_MEM_CACHE)), None)
+    _CLI_PROBE_MEM_CACHE[mem_key] = value
 
 
 def _read_cli_probe_disk_cache(path: Path) -> dict[str, dict[str, Any]]:
@@ -2590,33 +2632,54 @@ def _write_cli_probe_disk_entry(
     stderr: str,
     cached_at: float,
     ttl_secs: float,
+    env_scope: str = "",
 ) -> None:
-    entries = _read_cli_probe_disk_cache(path)
-    pruned: dict[str, dict[str, Any]] = {}
-    for key, entry in entries.items():
-        try:
-            entry_at = float(entry.get("cached_at", 0.0))
-            entry_ttl = float(entry.get("ttl_secs", DEFAULT_CLI_PROBE_CACHE_TTL_SECS))
-        except (TypeError, ValueError):
-            continue
-        if entry_ttl > 0.0 and 0.0 <= (cached_at - entry_at) < entry_ttl:
-            pruned[key] = entry
-    pruned[disk_key] = {
-        "invoked_path": invoked_binary,
-        "binary_path": resolved_binary,
-        "mtime_ns": int(mtime_ns),
-        "cmd_args": list(cmd_args),
-        "returncode": int(returncode),
-        "stdout": stdout,
-        "stderr": stderr,
-        "cached_at": float(cached_at),
-        "ttl_secs": float(ttl_secs),
-    }
+    """Atomically merge and persist one probe cache entry under a cross-process file lock."""
     try:
+        import fcntl as _fcntl
+    except ImportError:
+        _fcntl = None
+
+    def _merge_and_write() -> None:
+        entries = _read_cli_probe_disk_cache(path)
+        pruned: dict[str, dict[str, Any]] = {}
+        for key, entry in entries.items():
+            try:
+                entry_at = float(entry.get("cached_at", 0.0))
+                entry_ttl = float(entry.get("ttl_secs", DEFAULT_CLI_PROBE_CACHE_TTL_SECS))
+            except (TypeError, ValueError):
+                continue
+            if entry_ttl > 0.0 and 0.0 <= (cached_at - entry_at) < entry_ttl:
+                pruned[key] = entry
+        pruned[disk_key] = {
+            "invoked_hash": _cli_probe_path_hash(invoked_binary),
+            "binary_hash": _cli_probe_path_hash(resolved_binary),
+            "env_scope": str(env_scope or ""),
+            "mtime_ns": int(mtime_ns),
+            "cmd_args": list(cmd_args),
+            "returncode": int(returncode),
+            "stdout": stdout[:_CLI_PROBE_MAX_STREAM_CHARS],
+            "stderr": stderr[:_CLI_PROBE_MAX_STREAM_CHARS],
+            "cached_at": float(cached_at),
+            "ttl_secs": float(ttl_secs),
+        }
         _atomic_write_json(path, {
             "schema_version": _CLI_PROBE_CACHE_SCHEMA_VERSION,
             "entries": pruned,
         })
+
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        lock_path = path.with_name(f"{path.name}.lock")
+        if _fcntl is not None and not lock_path.is_symlink():
+            with lock_path.open("a+", encoding="utf-8") as lock_fh:
+                _fcntl.flock(lock_fh.fileno(), _fcntl.LOCK_EX)
+                try:
+                    _merge_and_write()
+                finally:
+                    _fcntl.flock(lock_fh.fileno(), _fcntl.LOCK_UN)
+        else:
+            _merge_and_write()
     except OSError:
         pass
 
@@ -2635,10 +2698,11 @@ def run_cached_cli_probe(
     home: Path | None = None,
     now: float | None = None,
     use_cache: bool = True,
+    cache_scope: str = "",
 ) -> tuple[int, str, str]:
     """Run a CLI probe with per-binary single-flight deduplication and TTL disk caching.
 
-    Keyed by ``(invoked_path, resolved_binary_path, file_mtime_ns, tuple(cmd_args))``
+    Keyed by ``(invoked_path, resolved_binary_path, file_mtime_ns, tuple(cmd_args), env_scope)``
     within the active ``$HFLOW_HOME`` cache scope. Only zero-exit probes are persisted to
     cache; concurrent callers share the single in-flight probe execution.
     """
@@ -2671,8 +2735,13 @@ def run_cached_cli_probe(
 
     cache_path = cli_probe_cache_path(home)
     invoked_binary, resolved_binary, mtime_ns = _cli_probe_binary_identity(binary)
-    mem_key = (str(cache_path), invoked_binary, resolved_binary, mtime_ns, args_tuple)
-    disk_key = _cli_probe_disk_key(invoked_binary, resolved_binary, mtime_ns, args_tuple)
+    env_scope = _cli_probe_env_scope(env, cmd_args=args_tuple, cache_scope=cache_scope)
+    invoked_hash = _cli_probe_path_hash(invoked_binary)
+    binary_hash = _cli_probe_path_hash(resolved_binary)
+    mem_key = (str(cache_path), invoked_binary, resolved_binary, mtime_ns, args_tuple, env_scope)
+    disk_key = _cli_probe_disk_key(
+        invoked_binary, resolved_binary, mtime_ns, args_tuple, env_scope=env_scope,
+    )
     effective_ttl = max(0.0, float(ttl_secs))
     current_now = time.time() if now is None else float(now)
 
@@ -2698,9 +2767,13 @@ def run_cached_cli_probe(
                     entry_at = -1.0
                     entry_rc = 1
                 entry_args = tuple(str(a) for a in (disk_entry.get("cmd_args") or ()))
+                hash_matches = (
+                    (disk_entry.get("invoked_hash") == invoked_hash and disk_entry.get("binary_hash") == binary_hash)
+                    or (disk_entry.get("invoked_path") == invoked_binary and disk_entry.get("binary_path") == resolved_binary)
+                )
                 if (
-                    disk_entry.get("invoked_path") == invoked_binary
-                    and disk_entry.get("binary_path") == resolved_binary
+                    hash_matches
+                    and str(disk_entry.get("env_scope") or "") == env_scope
                     and entry_mtime == mtime_ns
                     and entry_args == args_tuple
                     and entry_rc == 0
@@ -2708,7 +2781,7 @@ def run_cached_cli_probe(
                 ):
                     out = str(disk_entry.get("stdout") or "")
                     err = str(disk_entry.get("stderr") or "")
-                    _CLI_PROBE_MEM_CACHE[mem_key] = (entry_at, entry_rc, out, err)
+                    _mem_cache_put(mem_key, (entry_at, entry_rc, out, err))
                     return entry_rc, out, err
 
         if not force:
@@ -2733,20 +2806,21 @@ def run_cached_cli_probe(
         store_now = time.time() if now is None else float(now)
         if rc == 0 and effective_ttl > 0.0:
             with _CLI_PROBE_LOCK:
-                _CLI_PROBE_MEM_CACHE[mem_key] = (store_now, rc, out, err)
-                _write_cli_probe_disk_entry(
-                    cache_path,
-                    disk_key=disk_key,
-                    invoked_binary=invoked_binary,
-                    resolved_binary=resolved_binary,
-                    mtime_ns=mtime_ns,
-                    cmd_args=args_tuple,
-                    returncode=rc,
-                    stdout=out,
-                    stderr=err,
-                    cached_at=store_now,
-                    ttl_secs=effective_ttl,
-                )
+                _mem_cache_put(mem_key, (store_now, rc, out, err))
+            _write_cli_probe_disk_entry(
+                cache_path,
+                disk_key=disk_key,
+                invoked_binary=invoked_binary,
+                resolved_binary=resolved_binary,
+                mtime_ns=mtime_ns,
+                cmd_args=args_tuple,
+                returncode=rc,
+                stdout=out,
+                stderr=err,
+                cached_at=store_now,
+                ttl_secs=effective_ttl,
+                env_scope=env_scope,
+            )
         return result
     except BaseException as exc:
         caught = exc

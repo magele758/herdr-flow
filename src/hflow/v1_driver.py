@@ -190,9 +190,10 @@ CURSOR_HELP_PROBE_TTL_SECS = 300.0
 def _cursor_help_output(binary: str) -> tuple[int, str]:
     """Return ``(returncode, --help output)`` reusing the shared binary+mtime probe cache.
 
-    The cache is keyed on the resolved binary path and its mtime with a 300s TTL, so repeated
-    cold-start dialect probes share one subprocess across hflow processes. When tests (or a
-    caller) replace ``subprocess.run`` the probe runs directly and never touches the cache.
+    The cache is keyed on the resolved binary path, mtime, and sandbox scope with a 300s TTL,
+    so repeated cold-start dialect probes share one subprocess across hflow processes while
+    still invalidating on TTL expiry or binary upgrade. When tests replace ``subprocess.run``
+    the probe runs directly and never touches the cache.
     """
     if subprocess.run is not _STDLIB_SUBPROCESS_RUN:
         proc = _run_cursor_help_probe(binary)
@@ -201,11 +202,11 @@ def _cursor_help_output(binary: str) -> tuple[int, str]:
         binary, ("--help",),
         run_cmd=_cursor_help_probe_in_sandbox,
         timeout=5.0, text=True, ttl_secs=CURSOR_HELP_PROBE_TTL_SECS,
+        cache_scope="cursor_help_sandbox",
     )
     return rc, out
 
 
-@lru_cache(maxsize=16)
 def cursor_agent_is_unified(binary: str = "cursor-agent") -> bool:
     """Detect whether local `cursor-agent` is the unified Grok Build TUI (`--always-approve`)."""
     if not shutil.which(binary):
@@ -217,7 +218,6 @@ def cursor_agent_is_unified(binary: str = "cursor-agent") -> bool:
         return False
 
 
-@lru_cache(maxsize=16)
 def cursor_agent_supports_reasoning_effort(binary: str = "cursor-agent") -> bool:
     """Detect whether local `cursor-agent --help` advertises `--reasoning-effort`."""
     if not shutil.which(binary):
@@ -227,6 +227,14 @@ def cursor_agent_supports_reasoning_effort(binary: str = "cursor-agent") -> bool
         return rc == 0 and bool(re.search(r"(?<![\w-])--reasoning-effort(?![\w-])", strip_ansi(out)))
     except Exception:
         return False
+
+
+def _clear_cursor_probe_caches() -> None:
+    model_stack.clear_cli_probe_cache(memory_only=True)
+
+
+cursor_agent_is_unified.cache_clear = _clear_cursor_probe_caches  # type: ignore[attr-defined]
+cursor_agent_supports_reasoning_effort.cache_clear = _clear_cursor_probe_caches  # type: ignore[attr-defined]
 
 
 def cursor_agent_reasoning_effort_args(
@@ -1567,6 +1575,8 @@ def screen_quota_window(
         if norm:
             baseline[norm] = baseline.get(norm, 0) + 1
     kept: list[str] = []
+    prompt_echo_budget: dict[str, int] = {}
+    saw_prompt_echo = False
     for raw_ln in clean.splitlines():
         norm = _normalize_screen_line(raw_ln)
         if not norm:
@@ -1576,13 +1586,19 @@ def screen_quota_window(
         if remaining > 0:
             baseline[norm] = remaining - 1
             continue
-        if (
-            prompt_blob
-            and len(norm) >= _QUOTA_ECHO_MIN_LINE_CHARS
-            and norm in prompt_blob
-            and not _QUOTA_ECHO_REAL_ERROR_RE.match(raw_ln)
-        ):
-            continue
+        if prompt_blob and len(norm) >= _QUOTA_ECHO_MIN_LINE_CHARS and norm in prompt_blob:
+            if not _QUOTA_ECHO_REAL_ERROR_RE.match(raw_ln):
+                saw_prompt_echo = True
+                continue
+            # When the prompt itself was echoed on this screen and quotes an error line
+            # like `Error: insufficient credits`, strip its echoed occurrences up to the
+            # prompt's own count while keeping standalone or subsequent real CLI errors.
+            if saw_prompt_echo:
+                if norm not in prompt_echo_budget:
+                    prompt_echo_budget[norm] = prompt_blob.count(norm)
+                if prompt_echo_budget[norm] > 0:
+                    prompt_echo_budget[norm] -= 1
+                    continue
         kept.append(raw_ln)
     return "\n".join(kept)
 
@@ -2977,7 +2993,9 @@ def launch_hc_worker(
         on_terminal_created(str(tid))
     if stop_event is not None and stop_event.is_set():
         return {"tid": tid, "hc_name": hc_name, "pre_turn": 0}
-    # Capture initial pre_turn BEFORE settle wait so fast workers finishing turn 1 are not missed
+    # Capture initial pre_turn BEFORE settle wait so fast workers finishing turn 1 are not missed.
+    # A freshly created `hc run` terminal starts with an empty screen (pre-dispatch snapshots are
+    # captured before follow-up sends in `cmd_fix` / `send_fix` / `send_message`).
     init_info = hc_get(tid) or {}
     initial_pre_turn = init_info.get("turn", 0) or 0
 
@@ -5356,9 +5374,16 @@ def cmd_fix(args) -> int:
                 rf, isolation=isolation, owned_paths=w.get("owned_paths")
             )
 
+        pre_screen = ""
+        try:
+            pre_screen = hc_read(tid, lines=40) or ""
+        except Exception:
+            pre_screen = ""
         send_res = run_cmd([hc_bin(), "send", tid, msg])
         if send_res.returncode != 0:
             die(f"向 worker '{name}' ({tid}) 发送返修指令失败: {send_res.stderr.strip()}")
+        if pre_screen:
+            w["pre_dispatch_screen"] = pre_screen
         targeted.add(name)
         print(f"SENT_FIX {name} ({tid}) -> round={w['round']}")
 

@@ -7,6 +7,7 @@ from collections.abc import Callable, Iterable, Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor
 import hashlib
 import inspect
+import json
 import math
 import os
 from pathlib import Path
@@ -165,6 +166,18 @@ _QUOTA_REAL_ERROR_LINE_RE = re.compile(
     r"google\.\w*Error|Cursor:|Claude\s+usage\s+limit|请求失败[：:]|\[(?:ERROR|402)\])",
     re.IGNORECASE,
 )
+_QUOTA_STANDALONE_PROVIDER_ERROR_RE = re.compile(
+    r"^\s*(?:"
+    r"you(?:'ve|\s+have)\s+(?:reached|hit|exceeded)\s+your\s+(?:usage|quota|spending|credit)\s+limit"
+    r"|your\s+(?:account|organization|workspace)\s+(?:has\s+)?(?:run\s+out\s+of\s+credits?|reached\s+its\s+(?:usage|spending)\s+limit)"
+    r"|billing\s+hard\s+limit\s+has\s+been\s+reached"
+    r"|insufficient\s+(?:quota|credits?|balance)"
+    r"|quota\s+exceeded"
+    r"|out\s+of\s+(?:credits?|usage\s+quota)"
+    r"|usage\s+limit\s+(?:reached|exceeded)"
+    r")",
+    re.IGNORECASE,
+)
 _QUOTA_BLOCKQUOTE_RE = re.compile(r"^\s*>")
 _QUOTA_TEST_ASSERT_OR_REGEX_RE = re.compile(
     r"\bassert(?:Equal|NotEqual|True|False|IsNone|IsNotNone|In|NotIn|Raises|Regex)?\s*(?:\(|\s)"
@@ -193,7 +206,7 @@ _QUOTA_QUOTED_LITERAL_PATTERNS: tuple[re.Pattern[str], ...] = (
 
 def _strip_quoted_quota_literals(line: str) -> str:
     """Remove inline quoted/backtick literal spans on non-error-payload lines."""
-    if _QUOTA_STRUCTURED_ERROR_PAYLOAD_RE.search(line):
+    if _QUOTA_STRUCTURED_ERROR_PAYLOAD_RE.search(line) or _QUOTA_REAL_ERROR_LINE_RE.match(line):
         return line
     cleaned = line
     for pat in _QUOTA_QUOTED_LITERAL_PATTERNS:
@@ -559,6 +572,7 @@ def quota_block_skip_mask(
             if (
                 stripped.startswith(("{", "["))
                 or _QUOTA_REAL_ERROR_LINE_RE.match(raw_ln)
+                or _QUOTA_STANDALONE_PROVIDER_ERROR_RE.match(raw_ln)
                 or handoff_lines >= 6
                 or (handoff_ended_sentence and not _QUOTA_HANDOFF_CONT_RE.match(raw_ln))
             ):
@@ -571,7 +585,11 @@ def quota_block_skip_mask(
                 handoff_ended_sentence = stripped.endswith((".", "。", "!"))
                 continue
         if in_prompt_section:
-            if stripped.startswith(("{", "[")) or _QUOTA_REAL_ERROR_LINE_RE.match(raw_ln):
+            if (
+                stripped.startswith(("{", "["))
+                or _QUOTA_REAL_ERROR_LINE_RE.match(raw_ln)
+                or _QUOTA_STANDALONE_PROVIDER_ERROR_RE.match(raw_ln)
+            ):
                 in_prompt_section = False
                 in_prompt_paragraph = False
             elif in_prompt_paragraph or _QUOTA_PROMPT_CONTINUATION_LINE_RE.match(raw_ln):
@@ -1501,13 +1519,20 @@ def _git_stdout(repo_dir: str | Path, *args: str) -> str | None:
     return (proc.stdout or b"").decode("utf-8", errors="replace")
 
 
-def _canonical_git_repo_id(repo_dir: Path, initial_common_dir: Path) -> str:
+def _canonical_git_repo_id(
+    repo_dir: Path,
+    initial_common_dir: Path,
+    *,
+    touched_configs: list[Path] | None = None,
+) -> str:
     """Resolve a canonical repository ID consistent across worktrees and local audit clones."""
     cur_dir = repo_dir
     cur_common = initial_common_dir
     chain: list[str] = [str(cur_common)]
 
     for _ in range(5):
+        if touched_configs is not None:
+            touched_configs.append(cur_common / "config")
         origin_out = _git_stdout(cur_dir, "config", "--get", "remote.origin.url")
         origin_raw = (origin_out or "").strip()
         if not origin_raw:
@@ -1564,33 +1589,75 @@ def _canonical_git_repo_id(repo_dir: Path, initial_common_dir: Path) -> str:
     return f"gitdir:{cur_common}"
 
 
+_VERIFY_REPO_KEY_CACHE_LOCK = threading.Lock()
+_VERIFY_REPO_KEY_CACHE: dict[str, tuple[tuple[tuple[str, int], ...], str]] = {}
+_VERIFY_REPO_KEY_CACHE_MAX = 256
+
+
+def _strip_single_line_ending(text: str) -> str:
+    if text.endswith("\r\n"):
+        return text[:-2]
+    if text.endswith("\n"):
+        return text[:-1]
+    return text
+
+
+def _stat_mtime_ns(path: Path) -> int:
+    try:
+        return int(path.stat().st_mtime_ns)
+    except OSError:
+        return -1
+
+
+def _verify_repo_key_stamps_fresh(stamps: tuple[tuple[str, int], ...]) -> bool:
+    return bool(stamps) and all(_stat_mtime_ns(Path(p)) == expected for p, expected in stamps)
+
+
 def canonical_verify_repo_key(work_dir: str) -> str:
     """Return a stable canonical repo+subdir identifier for ``verify_cache``.
 
     Produces the same key across linked git worktrees and temporary local audit clones
     of the same repository while isolating distinct repositories and monorepo
-    subdirectories. Falls back to ``str(Path(work_dir).resolve())`` for non-git paths.
+    subdirectories (preserving legitimate whitespace/special characters in path names).
+    Falls back to ``str(Path(work_dir).resolve())`` for non-git paths.
     """
     resolved = Path(work_dir).resolve()
     if not _looks_like_git_workspace(resolved):
         return str(resolved)
-    rev_out = _git_stdout(resolved, "rev-parse", "--git-common-dir", "--show-prefix")
-    if rev_out is None:
-        return str(resolved)
-    lines = rev_out.splitlines()
-    if not lines or not lines[0].strip():
-        return str(resolved)
-    common_raw = lines[0].strip()
-    rel_prefix = lines[1].strip().strip("/") if len(lines) > 1 else ""
+    resolved_key = str(resolved)
+    with _VERIFY_REPO_KEY_CACHE_LOCK:
+        cached = _VERIFY_REPO_KEY_CACHE.get(resolved_key)
+    if cached is not None and _verify_repo_key_stamps_fresh(cached[0]):
+        return cached[1]
+    common_out = _git_stdout(resolved, "rev-parse", "--git-common-dir")
+    if common_out is None:
+        return resolved_key
+    common_raw = _strip_single_line_ending(common_out)
+    if not common_raw:
+        return resolved_key
+    prefix_out = _git_stdout(resolved, "rev-parse", "--show-prefix")
+    if prefix_out is None:
+        return resolved_key
+    rel_prefix = _strip_single_line_ending(prefix_out).rstrip("/")
     common_path = Path(common_raw)
     if not common_path.is_absolute():
         common_path = resolved / common_path
     try:
         common_resolved = common_path.resolve()
     except OSError:
-        return str(resolved)
-    repo_id = _canonical_git_repo_id(resolved, common_resolved)
-    return f"{repo_id}::{rel_prefix}"
+        return resolved_key
+    touched_configs: list[Path] = []
+    repo_id = _canonical_git_repo_id(resolved, common_resolved, touched_configs=touched_configs)
+    encoded = json.dumps([repo_id, rel_prefix], ensure_ascii=False, separators=(",", ":"))
+    stamps = tuple(
+        (str(p), _stat_mtime_ns(p))
+        for p in dict.fromkeys([common_resolved, *touched_configs])
+    )
+    with _VERIFY_REPO_KEY_CACHE_LOCK:
+        if len(_VERIFY_REPO_KEY_CACHE) >= _VERIFY_REPO_KEY_CACHE_MAX:
+            _VERIFY_REPO_KEY_CACHE.pop(next(iter(_VERIFY_REPO_KEY_CACHE)))
+        _VERIFY_REPO_KEY_CACHE[resolved_key] = (stamps, encoded)
+    return encoded
 
 
 def _verify_cache_cwd_key(work_dir: str) -> str:
@@ -2275,20 +2342,25 @@ class ResourceManager:
         host_id: str = "local",
         profile: RunnerProfile | None = None,
         now: float | None = None,
+        health_rows: Sequence[RunnerHealth] | None = None,
+        bucket_cache: dict[str, str] | None = None,
     ) -> RunnerHealth | None:
         """Return an active cross-run quota cooldown inherited from a sibling slot in the same bucket."""
-        list_fn = getattr(self.ledger, "list_runner_health", None)
-        if not callable(list_fn):
-            return None
-        try:
-            rows = list_fn(host_id=host_id)
-        except TypeError:
+        if health_rows is not None:
+            rows = list(health_rows)
+        else:
+            list_fn = getattr(self.ledger, "list_runner_health", None)
+            if not callable(list_fn):
+                return None
             try:
-                rows = [h for h in list_fn() if getattr(h, "host_id", "local") == host_id]
+                rows = list_fn(host_id=host_id)
+            except TypeError:
+                try:
+                    rows = [h for h in list_fn() if getattr(h, "host_id", "local") == host_id]
+                except Exception:
+                    return None
             except Exception:
                 return None
-        except Exception:
-            return None
         if not rows:
             return None
         target_id = _runner_id(runner_id)
@@ -2313,12 +2385,23 @@ class ResourceManager:
         ]
         if not active_quota:
             return None
-        target_bucket = self._runner_bucket_for_cooldown(target_id, profile=profile)
+        if bucket_cache is not None and target_id in bucket_cache:
+            target_bucket = bucket_cache[target_id]
+        else:
+            target_bucket = self._runner_bucket_for_cooldown(target_id, profile=profile)
+            if bucket_cache is not None:
+                bucket_cache[target_id] = target_bucket
         if not target_bucket or target_bucket == "mock":
             return None
         active_quota.sort(key=lambda h: float(getattr(h, "retry_after", 0.0) or 0.0), reverse=True)
         for health in active_quota:
-            source_bucket = self._runner_bucket_for_cooldown(str(health.runner_id))
+            src_id = _runner_id(str(health.runner_id))
+            if bucket_cache is not None and src_id in bucket_cache:
+                source_bucket = bucket_cache[src_id]
+            else:
+                source_bucket = self._runner_bucket_for_cooldown(str(health.runner_id))
+                if bucket_cache is not None:
+                    bucket_cache[src_id] = source_bucket
             if source_bucket and source_bucket == target_bucket:
                 return RunnerHealth(
                     runner_id=target_id,
@@ -2776,6 +2859,28 @@ class ResourceManager:
             cand_key = f"{executor[0]}:{profile.model_id}"
             if cand_key != profile.id:
                 scoped_key = cand_key
+        host_health_cache: dict[str, list[RunnerHealth] | None] = {}
+        bucket_cache: dict[str, str] = {}
+        list_health_fn = getattr(self.ledger, "list_runner_health", None)
+
+        def _rows_for_host(hkey: str) -> list[RunnerHealth] | None:
+            if hkey in host_health_cache:
+                return host_health_cache[hkey]
+            if not callable(list_health_fn):
+                host_health_cache[hkey] = None
+                return None
+            try:
+                fetched = list(list_health_fn(host_id=hkey))
+            except TypeError:
+                try:
+                    fetched = [h for h in list_health_fn() if getattr(h, "host_id", "local") == hkey]
+                except Exception:
+                    fetched = None
+            except Exception:
+                fetched = None
+            host_health_cache[hkey] = fetched
+            return fetched
+
         for node in fleet_nodes:
             if not node.online or profile.binary not in node.available_clis:
                 continue
@@ -2792,7 +2897,12 @@ class ResourceManager:
                         node_ok = False
                         break
                 bucket_cooldown = self._active_bucket_quota_cooldown(
-                    profile.id, host_id=host_key, profile=profile, now=now,
+                    profile.id,
+                    host_id=host_key,
+                    profile=profile,
+                    now=now,
+                    health_rows=_rows_for_host(host_key),
+                    bucket_cache=bucket_cache,
                 )
                 if bucket_cooldown is not None and (
                     health is None

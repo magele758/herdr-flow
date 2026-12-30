@@ -1203,6 +1203,21 @@ class HerdrFleetWorkerExecutor:
         return sliced
 
     @staticmethod
+    def _read_tail_text(path: str | Path, *, max_bytes: int = 65536) -> str:
+        """Read up to the last ``max_bytes`` of a log file without loading multi-MiB logs."""
+        try:
+            with open(path, "rb") as fh:
+                fh.seek(0, os.SEEK_END)
+                size = fh.tell()
+                if size > max_bytes:
+                    fh.seek(size - max_bytes)
+                else:
+                    fh.seek(0)
+                return fh.read().decode("utf-8", errors="replace")
+        except OSError:
+            return ""
+
+    @staticmethod
     def _usage_text_excerpt(*streams: str, limit: int = 8000) -> str:
         """Return a bounded raw tail for ``ledger.parse_cli_usage`` token/cost telemetry.
 
@@ -1464,11 +1479,28 @@ class HerdrFleetWorkerExecutor:
         handle.update(remote_namespace=namespace, remote_slug=slug, base_branch=base["branch"], remote_url=endpoint)
         clone_url = _git_output(repo, "remote", "get-url", "origin") if endpoint == "origin" else endpoint
         wsl_distro = str(getattr(task.node, "wsl_distro", "") or "").strip()
+        prepare_kwargs: dict[str, Any] = {
+            "base_sha": base_sha,
+            "wsl_distro": wsl_distro,
+            "local_repo": repo,
+        }
+        try:
+            prepare_params = inspect.signature(self.git_hub.prepare_remote_worktree).parameters
+            if "record_success" in prepare_params or any(
+                p.kind is inspect.Parameter.VAR_KEYWORD for p in prepare_params.values()
+            ):
+                prepare_kwargs["record_success"] = False
+        except (TypeError, ValueError):
+            pass
         remote_work = self.git_hub.prepare_remote_worktree(
-            handle["host"], clone_url, slug, namespace, name, base["branch"], base_sha=base_sha,
-            wsl_distro=wsl_distro, local_repo=repo,
+            handle["host"], clone_url, slug, namespace, name, base["branch"], **prepare_kwargs,
         )
-        _require_ok(remote_work, "Prepare remote worktree")
+        try:
+            _require_ok(remote_work, "Prepare remote worktree")
+        except RuntimeError as exc:
+            if isinstance(remote_work, dict) and remote_work.get("circuit_recorded"):
+                setattr(exc, "_infra_circuit_recorded", True)
+            raise
         remote_transport = str(remote_work.get("transport") or "hub")
         remote_dir = remote_work["work_dir"]
         remote_branch = remote_work["branch"]
@@ -1508,7 +1540,12 @@ class HerdrFleetWorkerExecutor:
             handle["host"], session, remote_dir, command, f"{remote_dir}/ready",
             attempt_id=identity.attempt_id, push_command=push, wsl_distro=wsl_distro,
         )
-        _require_ok(launch, "Launch remote worker")
+        try:
+            _require_ok(launch, "Launch remote worker")
+        except RuntimeError as exc:
+            if isinstance(launch, dict) and launch.get("circuit_recorded"):
+                setattr(exc, "_infra_circuit_recorded", True)
+            raise
         handle["ready_file"] = launch["ready_file"]
         attempt_id = str(getattr(identity, "attempt_id", "") or "")
         update_fn = getattr(self.ledger, "update_attempt", None)
@@ -1765,25 +1802,43 @@ class HerdrFleetWorkerExecutor:
                 else:
                     details = {"ok": status == "READY", "status": status}
                     log_path = self._archive_worker_log(handle)
+                    is_error_exit = (
+                        status in ("ERROR", "FAILED_STARTUP", "EXITED")
+                        or status.startswith("EXITED(")
+                    )
                     archived = ""
                     if log_path:
                         details["log_path"] = log_path
-                        try:
-                            archived = Path(log_path).read_text(encoding="utf-8", errors="replace")
-                        except OSError:
-                            archived = ""
+                        if is_error_exit:
+                            try:
+                                archived = Path(log_path).read_text(encoding="utf-8", errors="replace")
+                            except OSError:
+                                archived = ""
+                        else:
+                            archived = self._read_tail_text(log_path, max_bytes=65536)
                         usage_text = self._usage_text_excerpt(archived)
                         if usage_text:
                             details["usage_text"] = usage_text
-                    if (
-                        status in ("ERROR", "FAILED_STARTUP", "EXITED")
-                        or status.startswith("EXITED(")
-                    ) and archived:
+                    if is_error_exit and archived:
+                        prompt_blob = ""
+                        prompt_path = str(handle.get("prompt_file") or "").strip()
+                        if prompt_path:
+                            try:
+                                prompt_blob = v1_driver.dispatch_prompt_echo_blob(
+                                    Path(prompt_path).read_text(encoding="utf-8", errors="replace")
+                                )
+                            except OSError:
+                                prompt_blob = ""
+                        archived_window = v1_driver.screen_quota_window(
+                            archived,
+                            baseline_lines=handle.get("pre_dispatch_screen"),
+                            prompt_blob=prompt_blob,
+                        )
                         if status in ("ERROR", "FAILED_STARTUP"):
-                            matched = self._detect_screen_quota(archived, tail_lines=None)
+                            matched = self._detect_screen_quota(archived_window, tail_lines=None)
                         else:
                             matched = self._detect_audit_quota(
-                                archived, "", tail_lines=None, allow_top_clipped_fence=True,
+                                archived_window, "", tail_lines=None, allow_top_clipped_fence=True,
                             )
                         if matched:
                             redacted = self._redact_quota_text(matched)
@@ -2300,6 +2355,11 @@ class HerdrFleetWorkerExecutor:
                     f"publish it with hflow verdict submit --file {shlex.quote(str(verdict))}, "
                     f"then run touch {shlex.quote(str(ready))}."
                 )
+            pre_screen = ""
+            try:
+                pre_screen = v1_driver.hc_read(tid, lines=40) or ""
+            except Exception:
+                pre_screen = ""
             try:
                 proc = subprocess.run(
                     [v1_driver.hc_bin(), "send", "--if", "idle", tid, text],
@@ -2307,6 +2367,8 @@ class HerdrFleetWorkerExecutor:
                 )
                 if proc.returncode != 0:
                     return False
+                if pre_screen:
+                    handle["pre_dispatch_screen"] = pre_screen
                 if is_review:
                     handle.update(round=round_idx, ready_file=ready)
                     handle.pop("result", None)
@@ -2324,6 +2386,11 @@ class HerdrFleetWorkerExecutor:
         if tid := handle.get("tid"):
             ready = handle["batch_dir"] / f"ready-{handle['name']}-r{round_idx}"
             ready.unlink(missing_ok=True)
+            pre_screen = ""
+            try:
+                pre_screen = v1_driver.hc_read(tid, lines=40) or ""
+            except Exception:
+                pre_screen = ""
             text = "\n".join([
                 feedback_text, *defects, fix_reminder, f"Finish with: touch {shlex.quote(str(ready))}",
             ])
@@ -2341,6 +2408,8 @@ class HerdrFleetWorkerExecutor:
                 except (OSError, subprocess.TimeoutExpired):
                     sent = False
             if sent:
+                if pre_screen:
+                    handle["pre_dispatch_screen"] = pre_screen
                 handle.update(round=round_idx, ready_file=ready)
                 handle.pop("result", None)
                 return handle
@@ -2613,9 +2682,29 @@ class HerdrFleetWorkerExecutor:
                     "and check the incremental diff for newly introduced P0 regressions.\n"
                 )
                 if prior:
-                    incremental_block += "Prior defects to verify:\n" + "\n".join(
-                        f"- {defect}" for defect in prior[:40]
-                    ) + "\n"
+                    listed = prior[:100]
+                    extra_notice = (
+                        f"\n- ... (+{len(prior) - len(listed)} more prior blocking defect(s); "
+                        "verify every prior blocking finding is resolved)"
+                        if len(prior) > len(listed)
+                        else ""
+                    )
+                    incremental_block += (
+                        "Prior defects to verify:\n"
+                        + "\n".join(f"- {defect}" for defect in listed)
+                        + extra_notice
+                        + "\n"
+                    )
+            if scope:
+                audit_criteria = (
+                    list(criteria)
+                    if criteria is not None
+                    else [str(item) for item in (scope.get("required_checks") or ())]
+                )
+            elif criteria is not None:
+                audit_criteria = list(criteria)
+            else:
+                audit_criteria = list(self.spec.criteria)
             severity_block = (
                 "Severity labels: prefix every defect with [P0] (blocking: correctness, safety, "
                 "severe regression, weakened or deleted tests) or [P1] / [P2] (advisory "
@@ -2628,7 +2717,7 @@ class HerdrFleetWorkerExecutor:
                 f"Audit the frozen repository at {context['subject_sha']} ({depth}).\n"
                 f"{scope_block}"
                 "Inspect the subject commit and compare it with its baseline using Git history.\n"
-                f"Criteria: {json.dumps(criteria or self.spec.criteria, ensure_ascii=False)}\n"
+                f"Criteria: {json.dumps(audit_criteria, ensure_ascii=False)}\n"
                 "Note: Automated test verification already ran and passed outside this read-only audit sandbox; "
                 "do not fail solely because the read-only sandbox blocks temporary-directory writes.\n"
                 f"{incremental_block}"

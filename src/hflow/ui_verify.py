@@ -18,6 +18,7 @@ import socket
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import urllib.error
 import urllib.parse
@@ -827,21 +828,36 @@ def _http_ready(url: str, *, allow_remote: bool, timeout: float = 2.0) -> bool:
         return False
     if not allow_remote and not _loopback_url(url):
         return False
+    budget = max(0.05, float(timeout))
+    deadline = time.monotonic() + budget
     # A workstation proxy must never handle loopback traffic. For remote
     # targets urllib's default handler honors the environment and NO_PROXY.
     proxy = urllib.request.ProxyHandler({}) if _loopback_url(url) else urllib.request.ProxyHandler()
     opener = urllib.request.build_opener(proxy, _LoopbackRedirect(allow_remote=allow_remote))
-    try:
-        with opener.open(url, timeout=timeout) as response:
-            final = response.geturl()
-            if not allow_remote and not _loopback_url(final):
-                return False
-            status = getattr(response, "status", None)
-            if status is None:
-                status = response.getcode()
-            return 200 <= int(status) < 400
-    except Exception:
-        return False
+    result_box: list[bool] = [False]
+
+    def _probe() -> None:
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            return
+        try:
+            with opener.open(url, timeout=remaining) as response:
+                final = response.geturl()
+                if not allow_remote and not _loopback_url(final):
+                    return
+                status = getattr(response, "status", None)
+                if status is None:
+                    status = response.getcode()
+                result_box[0] = 200 <= int(status) < 400
+        except Exception:
+            return
+
+    # Bound total wall-clock latency (including DNS resolution, multi-homed connect
+    # retries, and redirect chains) strictly to `budget` seconds.
+    worker = threading.Thread(target=_probe, daemon=True)
+    worker.start()
+    worker.join(timeout=max(0.01, deadline - time.monotonic()))
+    return result_box[0] if not worker.is_alive() else False
 
 
 def _read_some(stream: Any) -> bytes:
@@ -1596,6 +1612,7 @@ def _postprocess(result: UiCaptureResult, out: Path, policy: UiVerifyPolicy, *, 
 def _wait_for_server(proc: subprocess.Popen[bytes], base_url: str, policy: UiVerifyPolicy) -> tuple[bool, str, bytes]:
     deadline = time.monotonic() + max(1, int(policy.ready_timeout_secs or 30))
     buf = b""
+    announced = ""
     while True:
         if proc.poll() is not None:
             return False, f"dev_server_exited({proc.returncode})", buf + _read_some(proc.stdout)
@@ -1607,19 +1624,24 @@ def _wait_for_server(proc: subprocess.Popen[bytes], base_url: str, policy: UiVer
                 candidate = match.group(1).decode("utf-8", "replace").strip()
                 if _forbidden_url(candidate) or (not policy.allow_remote and not _loopback_url(candidate)):
                     return False, "bad_scenario", buf
+                announced = candidate
                 return True, candidate, buf
-        ready = base_url and _http_ready(base_url, allow_remote=policy.allow_remote)
-        if proc.poll() is not None:
-            return False, f"dev_server_exited({proc.returncode})", buf + _read_some(proc.stdout)
-        if ready:
-            return True, base_url, buf
         remaining = deadline - time.monotonic()
         if remaining <= 0:
             return False, "server_not_ready", buf
-        try:
-            proc.wait(timeout=min(1.0, remaining))
-        except subprocess.TimeoutExpired:
-            pass
+        probe_target = announced or base_url
+        probe_timeout = min(0.5, remaining)
+        ready = bool(probe_target) and _http_ready(
+            probe_target, allow_remote=policy.allow_remote, timeout=probe_timeout,
+        )
+        if proc.poll() is not None:
+            return False, f"dev_server_exited({proc.returncode})", buf + _read_some(proc.stdout)
+        if ready:
+            return True, probe_target, buf
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            return False, "server_not_ready", buf
+        time.sleep(min(0.25, remaining))
 
 
 def _capture_internal_error(exc: Exception, out: Path, *, mode_used: str, runner_used: str) -> UiCaptureResult:

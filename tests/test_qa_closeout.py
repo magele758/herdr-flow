@@ -381,12 +381,29 @@ class QaLoopTests(unittest.TestCase):
                 self.fix.assert_called_once()
 
     def test_classify_audit_defects_structured_and_text_rules(self):
+        # Structured fields merge with flat `defects`; unaccounted flat entries stay fail-closed.
         blocking, advisory = classify_audit_defects(
-            ["unlabeled text ignored"],
+            ["unlabeled flat bug"],
             raw_payload={"blocking_defects": ["crash on None"], "advisory_defects": ["rename var"]},
         )
-        self.assertEqual(blocking, ["crash on None"])
+        self.assertEqual(blocking, ["crash on None", "unlabeled flat bug"])
         self.assertEqual(advisory, ["rename var"])
+
+        # Explicit [P0] in flat `defects` MUST NEVER be swallowed when structured blocking_defects is [].
+        blocking, advisory = classify_audit_defects(
+            ["[P0] data corruption on write", "[P2] add comment"],
+            raw_payload={"blocking_defects": [], "advisory_defects": ["[P2] add comment"]},
+        )
+        self.assertEqual(blocking, ["[P0] data corruption on write"])
+        self.assertEqual(advisory, ["[P2] add comment"])
+
+        # Explicit [P0] misplaced inside advisory_defects is promoted to blocking.
+        blocking, advisory = classify_audit_defects(
+            [],
+            raw_payload={"blocking_defects": [], "advisory_defects": ["[P0] auth bypass", "[P2] nit"]},
+        )
+        self.assertEqual(blocking, ["[P0] auth bypass"])
+        self.assertEqual(advisory, ["[P2] nit"])
 
         blocking, advisory = classify_audit_defects(
             [],
@@ -513,10 +530,13 @@ class QaLoopTests(unittest.TestCase):
         self.assertEqual(audit_event["blocking_defects"], ["[P0] crash on empty input"])
         self.assertEqual(audit_event["advisory_defects"], ["[P2] rename helper"])
 
-        # Mixed P0 + P1 in structured fields and explicit P0 with passed=True must still block.
+        # Mixed P0 + P1 in structured fields, explicit P0 or unlabeled defect with passed=True,
+        # and structured blocking_defects=[] with flat [P0] MUST all fail closed.
         for bad_payload in (
             {"passed": False, "blocking_p0": ["data loss"], "advisory_p1": ["style nit"]},
+            {"passed": False, "defects": ["[P0] data loss", "[P2] nit"], "blocking_defects": [], "advisory_defects": ["[P2] nit"]},
             {"passed": True, "defects": ["[P0] auth bypass"]},
+            {"passed": True, "defects": ["order amount calculation error"]},
             {"passed": True, "blocking_defects": ["auth bypass"]},
             {"passed": False, "defects": []},
             {"decision": "inconclusive", "passed": False, "defects": ["[P2] nit"], "summary": "incomplete"},
@@ -708,10 +728,13 @@ class QaLoopTests(unittest.TestCase):
 class QaPolicyTests(unittest.TestCase):
     def test_plateau_fields_roundtrip_with_both_key_styles(self):
         defaults = QaPolicy.from_dict(None)
-        self.assertEqual(defaults.max_fix_rounds, 10)
+        self.assertEqual(defaults.max_fix_rounds, 2)
         self.assertEqual(defaults.plateau_delta, 0.05)
         self.assertEqual(defaults.plateau_switch_rounds, 2)
         self.assertEqual(defaults.plateau_abort_rounds, 3)
+        self.assertEqual(QaPolicy.from_dict({"maxFixRounds": 99}).max_fix_rounds, 10)
+        self.assertFalse(QaPolicy.from_dict({"severity_gate": "false"}).severity_gate)
+        self.assertIsNone(QaPolicy.from_dict({"non_convergence_abort_rounds": True}).non_convergence_abort_rounds)
 
         policy = QaPolicy.from_dict({
             "maxFixRounds": 8,

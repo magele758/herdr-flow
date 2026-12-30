@@ -21,7 +21,7 @@ import subprocess
 import tempfile
 import threading
 import time
-from typing import Any, Callable, Sequence
+from typing import Any, Callable, Mapping, Sequence
 
 try:
     from .contracts import (
@@ -1060,12 +1060,24 @@ def _valid_wsl_distro(value: str) -> bool:
     return bool(_SAFE_WSL_DISTRO.fullmatch((value or "").strip()))
 
 
-def node_unavailable_reason(node: FleetNode) -> str:
+def node_unavailable_reason(
+    node: FleetNode,
+    *,
+    wsl_distros: Mapping[str, str] | None = None,
+    resolved_distro: str = "",
+) -> str:
     """Non-empty when a node would be sent a POSIX command it cannot run."""
     if getattr(node, "is_local", False):
         return ""
-    if is_windows_os_name(getattr(node, "os", "")) and not _valid_wsl_distro(getattr(node, "wsl_distro", "")):
-        return WINDOWS_MISSING_WSL_DISTRO
+    if is_windows_os_name(getattr(node, "os", "")):
+        distro = resolved_distro or getattr(node, "wsl_distro", "")
+        if not _valid_wsl_distro(distro) and isinstance(wsl_distros, Mapping):
+            for key in (getattr(node, "host_alias", ""), getattr(node, "id", "")):
+                if key and _valid_wsl_distro(wsl_distros.get(key, "")):
+                    distro = wsl_distros[key]
+                    break
+        if not _valid_wsl_distro(distro):
+            return WINDOWS_MISSING_WSL_DISTRO
     return ""
 
 
@@ -1095,6 +1107,7 @@ class RemoteInfraCircuitBreaker:
         self._reasons: dict[str, str] = {}
         self._tripped_at: dict[str, float] = {}
         self._open_until: dict[str, float] = {}
+        self._half_open_until: dict[str, float] = {}
 
     @property
     def threshold(self) -> int:
@@ -1112,30 +1125,63 @@ class RemoteInfraCircuitBreaker:
         threshold: int | None = None,
         cooldown_secs: float | None = None,
         now: float | None = None,
+        aliases: Sequence[str] = (),
     ) -> dict[str, Any]:
-        key = _circuit_key(host)
-        if not key:
+        keys = list(dict.fromkeys(k for k in (_circuit_key(host), *(_circuit_key(a) for a in aliases)) if k))
+        if not keys:
             return self.state(host, now=now)
         limit = self._threshold if threshold is None else max(1, int(threshold))
         cooldown = self._cooldown_secs if cooldown_secs is None else max(0.0, float(cooldown_secs))
         ts = time.time() if now is None else float(now)
         with self._lock:
-            self._hosts[key] = (host or "").strip()
-            count = self._failures.get(key, 0) + 1
-            self._failures[key] = count
-            self._reasons[key] = str(reason or "")
-            if count >= limit:
-                self._tripped_at[key] = ts
-                self._open_until[key] = ts + cooldown
-            return self._state_locked(key, ts)
+            count = max((self._failures.get(k, 0) for k in keys), default=0) + 1
+            for key in keys:
+                self._hosts[key] = (host or "").strip() or key
+                self._failures[key] = count
+                self._reasons[key] = str(reason or "")
+                self._half_open_until.pop(key, None)
+                if count >= limit:
+                    self._tripped_at[key] = ts
+                    self._open_until[key] = ts + cooldown
+            return self._state_locked(keys[0], ts)
 
-    def record_success(self, host: str) -> None:
-        key = _circuit_key(host)
-        if not key:
+    def record_success(self, host: str, *, aliases: Sequence[str] = ()) -> None:
+        keys = [k for k in (_circuit_key(host), *(_circuit_key(a) for a in aliases)) if k]
+        if not keys:
             return
         with self._lock:
-            for store in (self._hosts, self._failures, self._reasons, self._tripped_at, self._open_until):
-                store.pop(key, None)
+            for key in keys:
+                for store in (
+                    self._hosts, self._failures, self._reasons,
+                    self._tripped_at, self._open_until, self._half_open_until,
+                ):
+                    store.pop(key, None)
+
+    def try_claim_half_open(
+        self,
+        host: str,
+        *,
+        lease_secs: float = 120.0,
+        now: float | None = None,
+        aliases: Sequence[str] = (),
+    ) -> bool:
+        """Atomically admit at most one half-open probe after cooldown expiry."""
+        keys = [k for k in (_circuit_key(host), *(_circuit_key(a) for a in aliases)) if k]
+        if not keys:
+            return True
+        ts = time.time() if now is None else float(now)
+        lease = max(1.0, float(lease_secs))
+        with self._lock:
+            if any(self._open_locked(k, ts) for k in keys):
+                return False
+            is_half_open = any(self._failures.get(k, 0) >= self._threshold for k in keys)
+            if not is_half_open:
+                return True
+            if any(self._half_open_until.get(k, 0.0) > ts for k in keys):
+                return False
+            for key in keys:
+                self._half_open_until[key] = ts + lease
+            return True
 
     def is_tripped(self, host: str, *, now: float | None = None) -> bool:
         key = _circuit_key(host)
@@ -1143,7 +1189,11 @@ class RemoteInfraCircuitBreaker:
             return False
         ts = time.time() if now is None else float(now)
         with self._lock:
-            return self._open_locked(key, ts)
+            if self._open_locked(key, ts):
+                return True
+            # While another caller holds the exclusive half-open recovery probe lease,
+            # concurrent callers treat the host as unavailable and fall back locally.
+            return self._half_open_until.get(key, 0.0) > ts
 
     def state(self, host: str, *, now: float | None = None) -> dict[str, Any]:
         ts = time.time() if now is None else float(now)
@@ -1153,7 +1203,10 @@ class RemoteInfraCircuitBreaker:
 
     def reset(self) -> None:
         with self._lock:
-            for store in (self._hosts, self._failures, self._reasons, self._tripped_at, self._open_until):
+            for store in (
+                self._hosts, self._failures, self._reasons,
+                self._tripped_at, self._open_until, self._half_open_until,
+            ):
                 store.clear()
 
     def _open_locked(self, key: str, ts: float) -> bool:
@@ -1164,6 +1217,7 @@ class RemoteInfraCircuitBreaker:
         failures = self._failures.get(key, 0)
         open_until = self._open_until.get(key)
         tripped = open_until is not None and ts < open_until
+        probe_active = self._half_open_until.get(key, 0.0) > ts
         return {
             "host": self._hosts.get(key, (key or "").strip()),
             "failures": failures,
@@ -1171,6 +1225,7 @@ class RemoteInfraCircuitBreaker:
             "cooldown_secs": self._cooldown_secs,
             "tripped": tripped,
             "half_open": failures >= self._threshold and not tripped,
+            "half_open_probe_active": probe_active,
             "reason": self._reasons.get(key, ""),
             "tripped_at": self._tripped_at.get(key),
             "open_until": open_until if tripped else None,
@@ -1193,16 +1248,17 @@ def record_remote_infra_failure(
     threshold: int = 3,
     cooldown_secs: float = 600.0,
     now: float | None = None,
+    aliases: Sequence[str] = (),
 ) -> dict[str, Any]:
     """Record one remote infra failure for ``host``; returns the resulting circuit state."""
     return _REMOTE_INFRA_CIRCUIT.record_failure(
-        host, reason, threshold=threshold, cooldown_secs=cooldown_secs, now=now,
+        host, reason, threshold=threshold, cooldown_secs=cooldown_secs, now=now, aliases=aliases,
     )
 
 
-def record_remote_infra_success(host: str) -> None:
+def record_remote_infra_success(host: str, *, aliases: Sequence[str] = ()) -> None:
     """Clear ``host``'s consecutive failure count and any open circuit."""
-    _REMOTE_INFRA_CIRCUIT.record_success(host)
+    _REMOTE_INFRA_CIRCUIT.record_success(host, aliases=aliases)
 
 
 def is_remote_host_tripped(host: str, *, now: float | None = None) -> bool:
@@ -1265,8 +1321,9 @@ def _eligible(
     machine_limits: dict[str, int] | None = None,
     default_limit: int | None = None,
     planned_jobs: dict[str, int] | None = None,
+    wsl_distros: Mapping[str, str] | None = None,
 ) -> bool:
-    if node_unavailable_reason(node):
+    if node_unavailable_reason(node, wsl_distros=wsl_distros):
         return False
     if not node.online:
         return False
@@ -1300,8 +1357,13 @@ def _node_tripped(breaker: RemoteInfraCircuitBreaker, node: FleetNode) -> bool:
     return breaker.is_tripped(node.host_alias) or breaker.is_tripped(node.id)
 
 
-def _node_block_reason(breaker: RemoteInfraCircuitBreaker, node: FleetNode) -> str:
-    reason = node_unavailable_reason(node)
+def _node_block_reason(
+    breaker: RemoteInfraCircuitBreaker,
+    node: FleetNode,
+    *,
+    wsl_distros: Mapping[str, str] | None = None,
+) -> str:
+    reason = node_unavailable_reason(node, wsl_distros=wsl_distros)
     if reason:
         return reason
     if not node.online:
@@ -1311,8 +1373,13 @@ def _node_block_reason(breaker: RemoteInfraCircuitBreaker, node: FleetNode) -> s
     return ""
 
 
-def _pool_reason(breaker: RemoteInfraCircuitBreaker, candidates: Sequence[FleetNode]) -> str:
-    reasons = [_node_block_reason(breaker, node) for node in candidates]
+def _pool_reason(
+    breaker: RemoteInfraCircuitBreaker,
+    candidates: Sequence[FleetNode],
+    *,
+    wsl_distros: Mapping[str, str] | None = None,
+) -> str:
+    reasons = [_node_block_reason(breaker, node, wsl_distros=wsl_distros) for node in candidates]
     for wanted in (WINDOWS_MISSING_WSL_DISTRO, REMOTE_INFRA_CIRCUIT_OPEN):
         if wanted in reasons:
             return wanted
@@ -1330,12 +1397,15 @@ def select_node_with_reason(
     default_limit: int | None = None,
     planned_jobs: dict[str, int] | None = None,
     circuit_breaker: RemoteInfraCircuitBreaker | None = None,
+    wsl_distros: Mapping[str, str] | None = None,
+    claim_half_open: bool = False,
 ) -> tuple[FleetNode | None, str]:
     """``select_node`` plus a machine-readable reason when no node is usable.
 
-    Circuit-broken remote hosts are skipped: ``auto`` falls back to the local node, and an
-    explicitly pinned remote host is replaced by any other healthy candidate. ``local`` never
-    trips. ``reason`` is ``""`` on success, otherwise one of ``windows_missing_wsl_distro``,
+    Circuit-broken remote hosts are skipped: ``auto`` falls back to healthy candidates, and
+    an explicitly pinned remote host falls back ONLY to the local node (never silently
+    rerouting to another unpinned remote host). ``local`` never trips. ``reason`` is ``""``
+    on success, otherwise one of ``windows_missing_wsl_distro``,
     ``remote_infra_circuit_open`` or ``no_eligible_node``.
     """
     breaker = circuit_breaker if circuit_breaker is not None else default_remote_infra_circuit()
@@ -1346,6 +1416,7 @@ def select_node_with_reason(
         "machine_limits": machine_limits,
         "default_limit": default_limit,
         "planned_jobs": planned_jobs,
+        "wsl_distros": wsl_distros,
     }
 
     def eligible(candidates: Sequence[FleetNode]) -> list[FleetNode]:
@@ -1358,21 +1429,31 @@ def select_node_with_reason(
         candidates = [node for node in nodes if node.is_local]
         pool = healthy(eligible(candidates))
     elif pref_key != "auto":
-        candidates = [
+        pinned = [
             node for node in nodes
             if node.host_alias == pref or node.id == pref or node.host_alias.lower() == pref_key
         ]
-        pool = healthy(eligible(candidates))
-        if not pool and any(_node_tripped(breaker, node) for node in candidates):
-            # A pinned remote host that is circuit-broken must not block a healthy fallback.
-            candidates = list(nodes)
-            pool = healthy(eligible(candidates))
+        candidates = pinned
+        pool = healthy(eligible(pinned))
+        if not pool and any(_node_tripped(breaker, node) for node in pinned):
+            # A pinned remote host that is circuit-broken falls back ONLY to local;
+            # never reroute to an unauthorized sibling remote host.
+            local_fallback = [node for node in nodes if node.is_local]
+            pool = healthy(eligible(local_fallback))
+            if not pool:
+                return None, _pool_reason(breaker, pinned, wsl_distros=wsl_distros)
     else:
         candidates = list(nodes)
         pool = healthy(eligible(candidates))
     if not pool:
-        return None, _pool_reason(breaker, candidates)
-    return min(pool, key=lambda node: _rank_key(node, required_cli, planned_jobs)), ""
+        return None, _pool_reason(breaker, candidates, wsl_distros=wsl_distros)
+    ranked = sorted(pool, key=lambda node: _rank_key(node, required_cli, planned_jobs))
+    if not claim_half_open:
+        return ranked[0], ""
+    for chosen in ranked:
+        if chosen.is_local or breaker.try_claim_half_open(chosen.host_alias, aliases=(chosen.id,)):
+            return chosen, ""
+    return None, REMOTE_INFRA_CIRCUIT_OPEN
 
 
 def select_node(
@@ -1590,6 +1671,7 @@ class GitBranchHub:
         wsl_distro: str = "",
         local_repo: str = "",
         node: FleetNode | None = None,
+        record_success: bool = True,
     ) -> dict[str, Any]:
         """Check out the baseline on a worker, streaming a Git bundle if it cannot reach the hub.
 
@@ -1615,7 +1697,12 @@ class GitBranchHub:
             "base_sha": "",
             "error": "",
         }
-        blocked = node_unavailable_reason(node) if node is not None else ""
+        distro = self._resolve_wsl_distro(host, wsl_distro)
+        blocked = (
+            node_unavailable_reason(node, wsl_distros=self._wsl_distros, resolved_distro=distro)
+            if node is not None
+            else ""
+        )
         if blocked:
             return {**result, "error": f"{blocked}: {host} has no usable wsl_distro", "reason": blocked}
         if base_sha is not None and not _OBJECT_ID.fullmatch(base_sha):
@@ -1651,21 +1738,39 @@ class GitBranchHub:
                 emit_lines,
             ]
         )
-        distro = self._resolve_wsl_distro(host, wsl_distro)
-        # Keep the prepare script inline (`bash <(echo b64 | base64 -d)`): SSH stdin must stay
-        # free, because `git clone/fetch` children would otherwise eat a `bash -s` script.
+        node_aliases = (node.id, node.host_alias) if node is not None else ()
+        prep_argv = _ssh_argv(host, script, wsl_distro=distro)
+        prep_stdin: bytes | None = None
+        # Windows cmd.exe enforces an 8,191-char command line ceiling; normal prepare scripts
+        # stay well below 7,000 chars inline, while oversized scripts stream to a remote temp
+        # file via stdin and run `bash "$ps" </dev/null` so git never consumes script stdin.
+        if len(prep_argv[-1]) > 7000:
+            encoded_prep = base64.b64encode(script.encode("utf-8")).decode("ascii")
+            bootstrap = "\n".join([
+                "set -eu",
+                'ps=$(mktemp "${TMPDIR:-/tmp}/hflow-prep.XXXXXX")',
+                'trap \'rm -f "$ps"\' EXIT',
+                f"printf '%s' {shlex.quote(encoded_prep)} | base64 -d > \"$ps\"",
+                'bash "$ps" </dev/null',
+            ]) + "\n"
+            prep_argv = wsl_stdin_argv(host, distro)
+            prep_stdin = bootstrap.encode("utf-8")
         try:
-            proc = self._run(_ssh_argv(host, script, wsl_distro=distro), timeout=180)
+            proc = (
+                self._run(prep_argv, timeout=180, input=prep_stdin)
+                if prep_stdin is not None
+                else self._run(prep_argv, timeout=180)
+            )
         except Exception as exc:
-            self._circuit_breaker.record_failure(host, "prepare_remote_worktree: ssh failed")
-            return {**result, "error": str(exc) or "ssh failed"}
+            self._circuit_breaker.record_failure(host, "prepare_remote_worktree: ssh failed", aliases=node_aliases)
+            return {**result, "error": str(exc) or "ssh failed", "circuit_recorded": True}
         code, stdout, _ = _proc_fields(proc)
         if code:
             error = _command_error(proc, "remote worktree preparation failed")
             # ssh itself exits 255, meaning the worker is unreachable and a bundle would fail too.
             if self_hub or not local_repo or code == 255 or not self._is_hub_connect_error(error):
-                self._circuit_breaker.record_failure(host, f"prepare_remote_worktree: {error}")
-                return {**result, "error": error}
+                self._circuit_breaker.record_failure(host, f"prepare_remote_worktree: {error}", aliases=node_aliases)
+                return {**result, "error": error, "circuit_recorded": True}
             try:
                 sha = base_sha or self._commit_sha(local_repo, base_branch)
                 bundled = self._prepare_remote_worktree_via_bundle(
@@ -1674,13 +1779,20 @@ class GitBranchHub:
             except Exception as exc:
                 self._circuit_breaker.record_failure(
                     host, f"prepare_remote_worktree bundle fallback: {str(exc) or 'unknown error'}",
+                    aliases=node_aliases,
                 )
-                return {**result, "error": f"{error}; bundle fallback failed: {str(exc) or 'unknown error'}"}
-            self._circuit_breaker.record_success(host)
+                return {
+                    **result,
+                    "error": f"{error}; bundle fallback failed: {str(exc) or 'unknown error'}",
+                    "circuit_recorded": True,
+                }
+            if record_success:
+                self._circuit_breaker.record_success(host, aliases=node_aliases)
             return {**result, **bundled}
-        # ssh/git reached the host and completed: the transport is healthy even if the payload
-        # below is rejected locally, so clear any open circuit for this host.
-        self._circuit_breaker.record_success(host)
+        # ssh/git reached the host and completed: clear open circuit when invoked standalone
+        # (combined launch passes record_success=False so tmux spawn failure cannot be masked).
+        if record_success:
+            self._circuit_breaker.record_success(host, aliases=node_aliases)
         lines = stdout.rstrip("\n").splitlines()
         push_remote_url = remote_url
         if self_hub and len(lines) >= 3 and _OBJECT_ID.fullmatch(lines[-3]) and lines[-2].startswith("/") and lines[-1].startswith("/"):
@@ -2060,11 +2172,11 @@ class RemoteTmuxExecutor:
             proc = self._run(argv, 20, input=stdin_text.encode("utf-8") if stdin_text is not None else None)
         except Exception as exc:
             self._circuit_breaker.record_failure(host, f"tmux spawn: {str(exc) or 'ssh failed'}")
-            return {**result, "error": str(exc) or "ssh failed"}
+            return {**result, "error": str(exc) or "ssh failed", "circuit_recorded": True}
         if _proc_fields(proc)[0]:
             error = _command_error(proc, "tmux spawn failed")
             self._circuit_breaker.record_failure(host, f"tmux spawn: {error}")
-            return {**result, "error": error}
+            return {**result, "error": error, "circuit_recorded": True}
         self._circuit_breaker.record_success(host)
         self._launches[host, session_name, ready_file] = (done_file, attempt_id)
         return {**result, "ok": True}

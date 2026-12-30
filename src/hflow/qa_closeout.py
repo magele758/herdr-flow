@@ -528,17 +528,22 @@ def classify_audit_defects(
     """Classify audit defects into ``(blocking_defects, advisory_defects)``.
 
     Structured fields on ``raw_payload`` (``blocking_defects``/``blocking_p0``
-    and ``advisory_defects``/``advisory_p1``) take priority when present.
-    For text entries, explicit non-blocking tags (e.g. ``[P1]``, ``[P2]``,
-    ``[advisory]``, ``非阻断``, ``建议`` prefix/tag) map to advisory; explicit
-    blocking tags and all unlabeled defects default to blocking (fail-closed).
+    and ``advisory_defects``/``advisory_p1``) are merged with flat ``defects``
+    without silently dropping unaccounted entries. Any explicit blocking/P0 tag
+    wins over structured placement, and unlabeled defects remain blocking
+    (fail-closed).
     """
     normalized = _coerce_defect_items(defects)
-    has_blocking, blocking = _extract_structured_defects(raw_payload, _STRUCTURED_BLOCKING_KEYS)
-    has_advisory, advisory = _extract_structured_defects(raw_payload, _STRUCTURED_ADVISORY_KEYS)
+    _has_blocking, raw_blocking = _extract_structured_defects(raw_payload, _STRUCTURED_BLOCKING_KEYS)
+    _has_advisory, raw_advisory = _extract_structured_defects(raw_payload, _STRUCTURED_ADVISORY_KEYS)
 
-    if has_blocking and has_advisory and (blocking or advisory):
-        return _dedupe_defect_buckets(blocking, advisory)
+    blocking: list[str] = list(raw_blocking)
+    advisory: list[str] = []
+    for item in raw_advisory:
+        if _BLOCKING_DEFECT_RE.search(item):
+            blocking.append(item)
+        else:
+            advisory.append(item)
 
     accounted = set(blocking) | set(advisory)
     for item in normalized:
@@ -725,17 +730,12 @@ def _classify_audit_payload(
     else:
         defect_list = [str(defect) for defect in defects]
         blocking_defects, advisory_defects = classify_audit_defects(defect_list, raw_payload=result)
-        has_structured_blocking, structured_blocking = _extract_structured_defects(
-            result, _STRUCTURED_BLOCKING_KEYS,
-        )
-        explicit_blocking = (has_structured_blocking and bool(structured_blocking)) or any(
-            _BLOCKING_DEFECT_RE.search(item) for item in blocking_defects
-        )
+        has_raw_blocking_tag = any(_BLOCKING_DEFECT_RE.search(item) for item in defect_list)
         default_summary = {"pass": "Audit passed", "fail": "Audit failed",
                            "inconclusive": "Audit was inconclusive"}
         summary = str(result.get("summary") or default_summary[decision])
         promoted = False
-        if severity_gate and decision == "pass" and explicit_blocking:
+        if severity_gate and decision == "pass" and blocking_defects:
             decision = "fail"
             defect_list = list(blocking_defects)
             if summary.strip().lower() == "audit passed":
@@ -746,6 +746,7 @@ def _classify_audit_payload(
             and effective_verify_ok
             and advisory_defects
             and not blocking_defects
+            and not has_raw_blocking_tag
             and not _is_infra_or_timeout_result(result)
         ):
             decision = "pass"
@@ -1049,9 +1050,10 @@ def run_qa_loop(
         if verdict.passed:
             return finish(True)
 
-        round_sha = verdict.subject_sha or pre_round_sha
-        if round_sha:
-            prev_round_sha = round_sha
+        if not verdict.skipped_audit and verdict.decision != "inconclusive":
+            round_sha = verdict.subject_sha or pre_round_sha
+            if round_sha:
+                prev_round_sha = round_sha
         prev_prior_defects = list(blocking_defects if not verdict.skipped_audit else verdict.defects)
 
         defects = verdict.defects
@@ -1144,14 +1146,21 @@ def run_qa_loop(
             else:
                 stagnant_rounds += 1
             if policy.plateau_abort_rounds > 0 and stagnant_rounds >= policy.plateau_abort_rounds:
+                residual_blocking = list(blocking_defects) if blocking_defects else list(verdict.defects)
+                consolidated_defects = list(dict.fromkeys([*residual_blocking, *accumulated_advisory_defects]))
                 breaker = (
                     f"qa_score_plateau: no improvement >= {policy.plateau_delta:.2f} "
                     f"for {stagnant_rounds} rounds (best={best_score:.2f})"
                 )
                 emitter.emit("qa_escalation", action="abort_plateau", round=round_idx,
-                             reason=breaker, circuit_breaker=breaker)
+                             reason=breaker, circuit_breaker=breaker,
+                             blocking_defects=residual_blocking,
+                             advisory_defects=list(accumulated_advisory_defects),
+                             consolidated_defects=list(consolidated_defects))
                 break
         if round_idx == max_rounds:
+            residual_blocking = list(blocking_defects) if blocking_defects else list(verdict.defects)
+            consolidated_defects = list(dict.fromkeys([*residual_blocking, *accumulated_advisory_defects]))
             break
 
         action = None

@@ -1460,6 +1460,29 @@ class CliUsageParsingTests(unittest.TestCase):
         self.assertEqual(cost_only["cost_usd_micros"], 120_000)
         self.assertIsNone(cost_only["input_tokens"])
 
+        # Ordinary prose without currency/USD unit must never be mistaken for CLI cost.
+        prose = parse_cli_usage("Estimated project cost: 300\n")
+        self.assertEqual(prose["usage_source"], "absent")
+        self.assertIsNone(prose["cost_usd_micros"])
+
+        # Multiple cumulative result lines must not double-count; take the latest aggregate.
+        multi_agg = (
+            '{"type":"result","usage":{"input_tokens":100,"output_tokens":20}}\n'
+            '{"type":"result","usage":{"input_tokens":150,"output_tokens":35}}\n'
+        )
+        parsed_multi = parse_cli_usage(multi_agg)
+        self.assertEqual(parsed_multi["input_tokens"], 150)
+        self.assertEqual(parsed_multi["output_tokens"], 35)
+        self.assertEqual(parsed_multi["usage_source"], "cli_json")
+
+        # Mixed JSON + trailing text footer supplements only missing fields.
+        mixed = '{"usage":{"input_tokens":100,"output_tokens":25}}\nTotal cost: $0.25\n'
+        parsed_mixed = parse_cli_usage(mixed)
+        self.assertEqual(parsed_mixed["input_tokens"], 100)
+        self.assertEqual(parsed_mixed["output_tokens"], 25)
+        self.assertEqual(parsed_mixed["cost_usd_micros"], 250_000)
+        self.assertEqual(parsed_mixed["usage_source"], "cli_json")
+
         absent = parse_cli_usage("no usage here\n")
         self.assertEqual(absent["usage_source"], "absent")
         for name in ("input_tokens", "output_tokens", "cache_read_tokens", "cache_write_tokens",
@@ -1546,6 +1569,24 @@ class EventPayloadCompactTests(unittest.TestCase):
         self.assertEqual(stored["allowed_paths"], ["src/a.py"])
         self.assertEqual(stored["error"], "e" * 5_000)
         self.assertTrue(stored["truncated"])
+
+    def test_oversized_short_string_list_is_compacted_while_protected_lists_stay_intact(self) -> None:
+        long_cmd = "python3 -m unittest " + ("a" * 3000)
+        event = self.ledger.append_event(
+            self.run_id, "verify.finished", "coordinator", task_id="task-1",
+            payload={
+                "verify_commands": [long_cmd],
+                "allowed_paths": ["src/hflow/ledger.py"],
+                "items": ["x" * 200 for _ in range(200)],
+            },
+        )
+        stored = self._read(event.event_id)
+        self.assertTrue(stored["truncated"])
+        self.assertEqual(stored["verify_commands"], [long_cmd])
+        self.assertEqual(stored["allowed_paths"], ["src/hflow/ledger.py"])
+        self.assertLessEqual(
+            len(json.dumps(stored, ensure_ascii=False).encode("utf-8")), MAX_EVENT_PAYLOAD_BYTES,
+        )
 
 
 if __name__ == "__main__":

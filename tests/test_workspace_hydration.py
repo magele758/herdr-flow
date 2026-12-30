@@ -548,14 +548,33 @@ class WorkspaceHydrationTests(unittest.TestCase):
         link = self.repo / "node_modules"
         link.symlink_to("../shared", target_is_directory=True)
         (self.repo / "dist").symlink_to(shared, target_is_directory=True)
-        result = hydrate_workspace(self.repo, self.dest, mode="symlink")
+        # External symlink outside trusted roots is rejected by default (trust boundary guard).
+        untrusted = hydrate_workspace(self.repo, self.dest, mode="symlink")
+        self.assertEqual(untrusted.hydrated_paths, [])
+        # Explicitly trusting the external store root allows safe hydration while preserving git gates.
+        trusted_policy = HydrationPolicy(mode="symlink", trusted_dep_roots=(str(shared),))
+        result = hydrate_workspace(self.repo, self.dest, policy=trusted_policy)
         self.assertEqual(result.hydrated_paths, ["node_modules"])
         self.assertEqual((self.dest / "node_modules").readlink(), shared)
         self.write(".gitignore", "node_modules/*\n")
-        self.assertEqual(discover_hydratable_paths(self.repo, self.repo, HydrationPolicy()), [])
+        self.assertEqual(discover_hydratable_paths(self.repo, self.repo, trusted_policy), [])
         self.write(".gitignore", "node_modules/\n")
         self.git(self.repo, "add", "-f", "node_modules")
-        self.assertEqual(discover_hydratable_paths(self.repo, self.repo, HydrationPolicy()), [])
+        self.assertEqual(discover_hydratable_paths(self.repo, self.repo, trusted_policy), [])
+
+    def test_hydrate_preflight_does_not_mutate_preexisting_dest_node_modules(self) -> None:
+        self.init_repo("node_modules/\n", {"package.json": "{}\n", "packages/core/index.js": "export const x = 1;\n"})
+        self.write("node_modules/lib/value.js", "ok")
+        existing_bin = self.dest / "node_modules/.bin"
+        existing_bin.mkdir(parents=True, exist_ok=True)
+        stale_link = existing_bin / "custom-tool"
+        stale_link.symlink_to("../nonexistent-target")
+        result = hydrate_workspace(self.repo, self.dest, repo_root=self.repo, mode="copy")
+        items = {item.rel_path: item for item in result.items}
+        self.assertEqual(items["node_modules"].reason, "dest_exists")
+        self.assertEqual(result.repaired_links, 0)
+        self.assertEqual(os.readlink(stale_link), "../nonexistent-target")
+        self.assertTrue(any("custom-tool" in w for w in result.warnings), result.warnings)
 
     def test_invalid_dependency_links_do_not_mask_repository_fallback(self) -> None:
         self.init_repo("node_modules/\n")

@@ -3031,8 +3031,23 @@ class VerifyCacheCanonicalRepoKeyTests(ResourceTestCase):
             bare_clone = root / "bare-clone"
             subprocess.run(["git", "clone", "-q", str(bare_repo), str(bare_clone)], check=True)
             self.assertEqual(canonical_verify_repo_key(str(file_clone)), remote_main_key)
-            self.assertEqual(canonical_verify_repo_key(str(rel_clone / "pkg")), f"{remote_main_key[:-2]}::pkg")
+            main_repo_id, main_prefix = json.loads(remote_main_key)
+            self.assertEqual(main_prefix, "")
+            self.assertEqual(
+                json.loads(canonical_verify_repo_key(str(rel_clone / "pkg"))),
+                [main_repo_id, "pkg"],
+            )
             self.assertEqual(canonical_verify_repo_key(str(bare_clone)), remote_main_key)
+
+            # Distinct subdirectories differing only by leading space must never collide.
+            leading_dir = main_repo / " leading"
+            plain_dir = main_repo / "leading"
+            leading_dir.mkdir(exist_ok=True)
+            plain_dir.mkdir(exist_ok=True)
+            self.assertNotEqual(
+                canonical_verify_repo_key(str(leading_dir)),
+                canonical_verify_repo_key(str(plain_dir)),
+            )
 
             # Local origin cycle A <-> B without upstream remote still canonicalizes identically.
             cyc_a = root / "cyc-a"
@@ -3141,7 +3156,7 @@ class CliProbeDedupAndCacheTests(ResourceTestCase):
                 return subprocess.CompletedProcess(argv, 0, models_text, "")
             return subprocess.CompletedProcess(argv, 1, "", "unexpected")
 
-        with patch.dict(os.environ, {"HFLOW_HOME": str(link_home)}), \
+        with patch.dict(os.environ, {"HFLOW_HOME": str(link_home), "HOME": str(real_home)}), \
                 patch("hflow.model_stack.subprocess.run", side_effect=fake_run), \
                 patch("hflow.resources.shutil.which", return_value=str(fake_bin)), \
                 patch("hflow.resources.subprocess.run", side_effect=fake_run):
@@ -3156,13 +3171,25 @@ class CliProbeDedupAndCacheTests(ResourceTestCase):
             rm = ResourceManager(
                 FakeLedger(),
                 model_stack_instance=model_stack.ModelStack(
-                    env={"HFLOW_HOME": str(real_home)}, auto_refresh_stale=False,
+                    env={"HOME": str(real_home), "HFLOW_HOME": str(real_home)}, auto_refresh_stale=False,
                 ),
             )
             health = rm.probe_runner_health("cursor-mid")
             self.assertTrue(health.is_usable(), health.reason)
             # Reused both --help and --list-models from discover_cli via canonicalized cache path.
             self.assertEqual(len(calls), 3)
+
+            # Different account HOME isolates --list-models cache entries (prevents cross-account pollution).
+            alt_home = real_home / "alt-account"
+            alt_home.mkdir(exist_ok=True)
+            entry_alt = model_stack.discover_cli(
+                "cursor-agent",
+                which=lambda _: str(fake_bin),
+                env={"HOME": str(alt_home), "HFLOW_HOME": str(link_home)},
+            )
+            self.assertTrue(entry_alt.ok)
+            # --help and --version stay cached (pure binary probes), only --list-models re-runs for alt HOME.
+            self.assertEqual(len(calls), 4)
 
 
 class QuotaFalsePositiveAndCooldownTests(ResourceTestCase):

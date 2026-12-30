@@ -2204,5 +2204,38 @@ class WindowsLongCommandTests(unittest.TestCase):
         self.assertEqual((poll["status"], poll["ok"]), ("completed", True))
 
 
+    def test_pinned_remote_circuit_open_falls_back_only_to_local_never_other_remote(self):
+        breaker = RemoteInfraCircuitBreaker(threshold=1, cooldown_secs=600.0)
+        remote_a = FleetNode(id="remote-a", host_alias="remote-a", online=True, available_clis=["codex"])
+        remote_b = FleetNode(id="remote-b", host_alias="remote-b", online=True, available_clis=["codex"])
+        local = FleetNode(id="local", host_alias="local", is_local=True, online=True, available_clis=["codex"])
+        breaker.record_failure("remote-a", "ssh refused")
+        # With local available, pinned remote-a falls back strictly to local, never remote-b.
+        picked, reason = select_node_with_reason(
+            [remote_a, remote_b, local], preferred_host="remote-a", circuit_breaker=breaker,
+        )
+        self.assertEqual(reason, "")
+        self.assertIsNotNone(picked)
+        self.assertEqual(picked.host_alias, "local")
+        # Without local, pinned remote-a refuses to reroute to unauthorized remote-b.
+        picked_none, reason_none = select_node_with_reason(
+            [remote_a, remote_b], preferred_host="remote-a", circuit_breaker=breaker,
+        )
+        self.assertIsNone(picked_none)
+        self.assertEqual(reason_none, "remote_infra_circuit_open")
+
+    def test_half_open_probe_claims_exclusively_across_concurrent_callers(self):
+        breaker = RemoteInfraCircuitBreaker(threshold=1, cooldown_secs=10.0)
+        breaker.record_failure("worker", "down", now=100.0)
+        self.assertTrue(breaker.is_tripped("worker", now=105.0))
+        self.assertFalse(breaker.is_tripped("worker", now=111.0))
+        # First caller after cooldown claims exclusive half-open recovery probe; siblings see tripped.
+        self.assertTrue(breaker.try_claim_half_open("worker", lease_secs=60.0, now=111.0))
+        self.assertFalse(breaker.try_claim_half_open("worker", lease_secs=60.0, now=112.0))
+        self.assertTrue(breaker.is_tripped("worker", now=112.0))
+        breaker.record_success("worker")
+        self.assertFalse(breaker.is_tripped("worker", now=113.0))
+
+
 if __name__ == "__main__":
     unittest.main()

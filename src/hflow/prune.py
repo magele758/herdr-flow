@@ -2625,14 +2625,23 @@ def _active_backup_ids(home: Path, errors: list[str]) -> set[str] | None:
 
 
 def _evolve_queue_path(home: Path) -> Path | None:
-    """The evolve queue file, or ``None`` when absent or reachable only through a symlink."""
+    """The evolve queue file, or ``None`` when absent or unsafe (symlinked queue/evolve dir)."""
     from . import evolve_loop
 
-    evolve = evolve_loop.evolve_dir(home)
+    # Allow a symlinked $HFLOW_HOME root (e.g. ~/.hflow -> /data/hflow), while still refusing
+    # symlinks for the evolve subdirectory or queue.json itself to prevent symlink escapes.
+    resolved_home = home.resolve()
+    evolve = evolve_loop.evolve_dir(resolved_home)
     path = evolve / evolve_loop.EVOLVE_QUEUE_FILENAME
-    for candidate in (home, evolve, path):
+    for candidate in (evolve, path):
         if candidate.is_symlink():
             return None
+    try:
+        resolved_path = path.resolve()
+        if not resolved_path.is_relative_to(resolved_home):
+            return None
+    except OSError:
+        return None
     return path if path.is_file() else None
 
 
@@ -2765,12 +2774,19 @@ def _apply_evolve_queue_item(
     home: Path, item: PruneItem, *, policy: PrunePolicy, errors: list[str],
 ) -> bool:
     """Re-read, re-plan and atomically rewrite queue.json under the evolve queue lock."""
-    import fcntl
+    try:
+        import fcntl
+    except ImportError:
+        errors.append("evolve_queue compaction skipped: POSIX fcntl unavailable on this platform")
+        return False
 
     path = _evolve_queue_path(home)
     if path is None or Path(item.path) != path:
         raise OSError("refused path outside the evolve queue")
-    with (path.parent / "queue.lock").open("a+", encoding="utf-8") as lock:
+    lock_path = path.parent / "queue.lock"
+    if lock_path.is_symlink():
+        raise OSError(f"unsafe evolve lock path: {lock_path}")
+    with lock_path.open("a+", encoding="utf-8") as lock:
         fcntl.flock(lock.fileno(), fcntl.LOCK_EX)
         try:
             data = _read_evolve_queue(path, errors)

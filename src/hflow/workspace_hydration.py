@@ -56,6 +56,7 @@ class HydrationPolicy:
     max_fallback_copy_files: int = DEFAULT_MAX_FALLBACK_COPY_FILES
     max_depth: int = DEFAULT_MAX_DEPTH
     allow_symlink_fallback: bool = True
+    trusted_dep_roots: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -194,6 +195,7 @@ def resolve_hydration_policy(
         max_fallback_copy_files=_config_limit(config.get("max_copy_files"), DEFAULT_MAX_FALLBACK_COPY_FILES),
         max_depth=_config_limit(config.get("max_depth"), DEFAULT_MAX_DEPTH),
         allow_symlink_fallback=config.get("allow_symlink_fallback") is not False,
+        trusted_dep_roots=_config_patterns(config.get("trusted_dep_roots")),
     )
 
 
@@ -270,19 +272,63 @@ def _matches_include(parts: tuple[str, ...], pattern: tuple[str, ...]) -> bool:
     return len(parts) in positions
 
 
-def _dependency_directory(link: Path) -> Path | None:
+def _trusted_dependency_roots(
+    source: Path,
+    root: Path,
+    policy: HydrationPolicy,
+) -> tuple[Path, ...]:
+    """Return resolved roots allowed to back symlinked dependency directories."""
+    roots: list[Path] = [source.resolve(), root.resolve()]
+    hflow_home_env = os.environ.get("HFLOW_HOME", "").strip()
+    hflow_root = Path(hflow_home_env).expanduser() if hflow_home_env else (Path.home() / ".herdr" / "hflow")
+    for candidate in (
+        hflow_root,
+        Path.home() / ".hflow-worktrees",
+        Path.home() / ".hflow-compute",
+    ):
+        try:
+            roots.append(candidate.resolve())
+        except OSError:
+            continue
+    for raw in policy.trusted_dep_roots:
+        text = str(raw or "").strip()
+        if not text:
+            continue
+        p = Path(text).expanduser()
+        if not p.is_absolute():
+            p = root / p
+        try:
+            roots.append(p.resolve())
+        except OSError:
+            continue
+    return tuple(dict.fromkeys(roots))
+
+
+def _dependency_directory(
+    link: Path,
+    *,
+    trusted_roots: tuple[Path, ...] | None = None,
+) -> Path | None:
     try:
         target = link.resolve(strict=True)
         if not target.is_dir() or os.path.lexists(target / ".git"):
             return None
         if link.is_relative_to(target) or is_forbidden_hydration_path(target.relative_to(target.anchor).as_posix()):
             return None
+        if trusted_roots is not None:
+            if not any(target.is_relative_to(allowed_root) for allowed_root in trusted_roots):
+                return None
         return target
     except (OSError, RuntimeError):  # Broken links and cycles (including Python 3.10).
         return None
 
 
-def _scan_candidates(root: Path, policy: HydrationPolicy) -> dict[str, tuple[Path, str, bool]]:
+def _scan_candidates(
+    root: Path,
+    policy: HydrationPolicy,
+    *,
+    trusted_roots: tuple[Path, ...] | None = None,
+) -> dict[str, tuple[Path, str, bool]]:
     includes = tuple(Path(pattern).parts for pattern in policy.extra_includes if pattern)
     candidates: dict[str, tuple[Path, str, bool]] = {}
     root_has_manifest = False
@@ -315,7 +361,7 @@ def _scan_candidates(root: Path, policy: HydrationPolicy) -> dict[str, tuple[Pat
                 pending.append((path, depth + 1))
             dependency = policy.include_deps and name == "node_modules" and (depth == 0 or has_package)
             if dependency and entry.is_symlink():
-                is_dir = _dependency_directory(path) is not None
+                is_dir = _dependency_directory(path, trusted_roots=trusted_roots) is not None
             if not (is_dir or is_file) or any(
                 fnmatchcase(rel, pattern) or fnmatchcase(name, pattern) for pattern in policy.excludes
             ):
@@ -422,9 +468,10 @@ def discover_hydratable_paths(
     """Discover gitignored, untracked dependencies and build artifacts safe to hydrate."""
     source = Path(source_dir).resolve()
     root = Path(repo_root).resolve()
-    candidates = _scan_candidates(source, policy)
+    trusted_roots = _trusted_dependency_roots(source, root, policy)
+    candidates = _scan_candidates(source, policy, trusted_roots=trusted_roots)
     if source != root:
-        for rel, candidate in _scan_candidates(root, policy).items():
+        for rel, candidate in _scan_candidates(root, policy, trusted_roots=trusted_roots).items():
             candidates.setdefault(rel, candidate)
     ignore_paths = {}
     linked_paths = {}
@@ -577,11 +624,12 @@ def _hydrate_entry(
     dest_root: Path,
     source_repo_root: Path,
     rel: str,
+    trusted_roots: tuple[Path, ...] | None = None,
 ) -> tuple[str, str]:
     mode = policy.mode
     metadata = src.lstat()
     if stat.S_ISLNK(metadata.st_mode):
-        resolved = _dependency_directory(src) if category == "dep" else None
+        resolved = _dependency_directory(src, trusted_roots=trusted_roots) if category == "dep" else None
         if resolved is None or dst.is_relative_to(resolved):
             return "skipped", "symlink_source"
         src = resolved
@@ -693,12 +741,12 @@ def preflight_hydrated_workspace(
     repair: bool = True,
 ) -> dict[str, Any]:
     """Check shallow Node installs; report relative link paths and missing command names."""
-    return _preflight(Path(dest_dir).absolute(), source_dir, repo_root, repair, [])
+    return _preflight(Path(dest_dir).absolute(), source_dir, repo_root, repair, [], repairable_dirs=None)
 
 
 def _preflight(
     destination: Path, source_dir: str | Path | None, repo_root: str | Path | None,
-    repair: bool, hydrated: list[str],
+    repair: bool, hydrated: list[str], *, repairable_dirs: set[Path] | None = None,
 ) -> dict[str, Any]:
     roots = tuple(dict.fromkeys(Path(p).resolve() for p in (source_dir, repo_root) if p is not None))
     broken: list[str] = []
@@ -714,9 +762,10 @@ def _preflight(
     for modules in sorted(directories):
         rel = modules.relative_to(destination)
         expected_bins: set[str] = set()
+        can_repair = repair and (repairable_dirs is None or modules in repairable_dirs)
         try:
             if os.path.isdir(modules):
-                repaired += _check_dependency_links(modules, destination, roots, repair, broken, warnings)
+                repaired += _check_dependency_links(modules, destination, roots, can_repair, broken, warnings)
             elif not os.path.isdir(root_modules) and (modules.parent / "package.json").is_file():
                 warnings.append(f"Missing dependencies: {rel.as_posix()}")
             for root in roots:
@@ -759,6 +808,7 @@ def hydrate_workspace(
     if effective.mode != "off":
         destination = Path(dest_dir).absolute()
         root = root.resolve()
+        trusted_roots = _trusted_dependency_roots(Path(source_dir).resolve(), root, effective)
         for src, rel, category in discover_hydratable_paths(source_dir, root, effective):
             dst = destination / rel
             try:
@@ -767,7 +817,8 @@ def hydrate_workspace(
                 else:
                     _ensure_destination_parent(destination, dst)
                     strategy, reason = _hydrate_entry(
-                        src, dst, category, effective, dest_root=destination, source_repo_root=root, rel=rel,
+                        src, dst, category, effective, dest_root=destination, source_repo_root=root,
+                        rel=rel, trusted_roots=trusted_roots,
                     )
             except FileExistsError:
                 strategy, reason = "skipped", "dest_exists"
@@ -777,7 +828,14 @@ def hydrate_workspace(
             result.items.append(HydratedItem(rel, category, strategy, str(src), reason))
         if effective.include_deps:
             hydrated = [item.rel_path for item in result.items if item.category == "dep" and item.strategy != "skipped"]
-            report = _preflight(destination, source_dir, root, True, hydrated)
+            repairable_dirs = {
+                destination / item.rel_path
+                for item in result.items
+                if item.category == "dep" and item.strategy in ("cow", "copy")
+            }
+            report = _preflight(
+                destination, source_dir, root, True, hydrated, repairable_dirs=repairable_dirs,
+            )
             result.warnings = report["warnings"]
             result.repaired_links = report["repaired"]
     result.elapsed_ms = (perf_counter() - started) * 1000

@@ -479,9 +479,13 @@ def _parse_usage_documents(text: str) -> dict[str, Any] | None:
     totals: dict[str, int] | None = None
     observed: set[str] = set()
     if aggregates:
-        candidate, candidate_observed = collect(aggregates)
-        if candidate_observed:
-            totals, observed = candidate, candidate_observed
+        # Each cumulative aggregate (`type == "result"` or `total_usage`) already reflects the
+        # session total up to that point; summing multiple aggregates would double-count.
+        for candidate_doc in reversed(aggregates):
+            candidate, candidate_observed = collect([candidate_doc])
+            if candidate_observed:
+                totals, observed = candidate, candidate_observed
+                break
     if totals is None:
         totals, observed = collect(documents)
     if not observed:
@@ -489,37 +493,64 @@ def _parse_usage_documents(text: str) -> dict[str, Any] | None:
     return _usage_result(totals, observed, "cli_json")
 
 
+_USAGE_TEXT_TAIL_LINES = 60
 _USAGE_TEXT_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
-    # codex prints a trailing "tokens used: 12,345" (sometimes on its own line).
-    ("total_tokens", re.compile(r"\btokens[\s_-]*used\b\s*[:=]?\s*(?P<value>\d[\d,]*)", re.IGNORECASE)),
-    ("total_tokens", re.compile(r"\btotal[\s_-]*tokens\b\s*[:=]\s*(?P<value>\d[\d,]*)", re.IGNORECASE)),
+    # Anchored trailing CLI summary footers only (e.g. codex "tokens used: 12,345",
+    # "Input tokens: 1,200", "Total cost: $0.25", "cost_usd: 0.25"). Requiring
+    # line-anchored or explicit currency/unit cues prevents ordinary prose such as
+    # "Estimated project cost: 300" from being miscounted.
+    ("total_tokens", re.compile(
+        r"(?:^|[\s|•·,;]+)tokens[\s_-]*used\s*[:=]?\s*(?P<value>\d[\d,]*)(?=\s*(?:$|[|•·,;]|(?:input|output|prompt|completion|cache|total|cost)))",
+        re.IGNORECASE | re.MULTILINE,
+    )),
+    ("total_tokens", re.compile(
+        r"(?:^|[\s|•·,;]+)total[\s_-]*tokens\s*[:=]\s*(?P<value>\d[\d,]*)(?=\s*(?:$|[|•·,;]|(?:input|output|prompt|completion|cache|total|cost)))",
+        re.IGNORECASE | re.MULTILINE,
+    )),
     ("input_tokens", re.compile(
-        r"\b(?:input|prompt)[\s_-]*tokens\b\s*[:=]\s*(?P<value>\d[\d,]*)", re.IGNORECASE)),
+        r"(?:^|[\s|•·,;]+)(?:input|prompt)[\s_-]*tokens\s*[:=]\s*(?P<value>\d[\d,]*)(?=\s*(?:$|[|•·,;]|(?:input|output|prompt|completion|cache|total|cost)))",
+        re.IGNORECASE | re.MULTILINE,
+    )),
     ("output_tokens", re.compile(
-        r"\b(?:output|completion)[\s_-]*tokens\b\s*[:=]\s*(?P<value>\d[\d,]*)", re.IGNORECASE)),
+        r"(?:^|[\s|•·,;]+)(?:output|completion)[\s_-]*tokens\s*[:=]\s*(?P<value>\d[\d,]*)(?=\s*(?:$|[|•·,;]|(?:input|output|prompt|completion|cache|total|cost)))",
+        re.IGNORECASE | re.MULTILINE,
+    )),
     ("cache_read_tokens", re.compile(
-        r"\b(?:cached|cache[\s_-]*read)[\s_-]*tokens\b\s*[:=]\s*(?P<value>\d[\d,]*)", re.IGNORECASE)),
+        r"(?:^|[\s|•·,;]+)(?:cached|cache[\s_-]*read)[\s_-]*tokens\s*[:=]\s*(?P<value>\d[\d,]*)(?=\s*(?:$|[|•·,;]|(?:input|output|prompt|completion|cache|total|cost)))",
+        re.IGNORECASE | re.MULTILINE,
+    )),
     ("cache_write_tokens", re.compile(
-        r"\b(?:cache[\s_-]*write|cache[\s_-]*creation)[\s_-]*tokens\b\s*[:=]\s*(?P<value>\d[\d,]*)",
-        re.IGNORECASE)),
+        r"(?:^|[\s|•·,;]+)(?:cache[\s_-]*write|cache[\s_-]*creation)[\s_-]*tokens\s*[:=]\s*(?P<value>\d[\d,]*)(?=\s*(?:$|[|•·,;]|(?:input|output|prompt|completion|cache|total|cost)))",
+        re.IGNORECASE | re.MULTILINE,
+    )),
     ("cost_usd_micros", re.compile(
-        r"\bcost(?:[\s_-]*usd)?\b\s*[:=]\s*\$?\s*(?P<value>\d+(?:\.\d+)?)", re.IGNORECASE)),
+        r"(?:^|[\s|•·,;]+)(?:(?:total[\s_-]*)?cost(?:[\s_-]*usd)?\s*[:=]\s*\$\s*(?P<value_dollar>\d+(?:\.\d+)?)"
+        r"|(?:total[\s_-]*)?cost[\s_-]*usd\s*[:=]\s*\$?\s*(?P<value_usd>\d+(?:\.\d+)?)"
+        r"|(?:total[\s_-]*)?cost\s*[:=]\s*(?P<value_suffix>\d+(?:\.\d+)?)\s*USD\b)",
+        re.IGNORECASE | re.MULTILINE,
+    )),
 )
 
 
 def _parse_usage_text(text: str) -> dict[str, Any] | None:
     """Parse trailing CLI text statistics. Unreported fields stay ``None``; nothing is estimated."""
-    blob = text or ""
-    if not blob.strip():
+    raw_lines = [ln.strip() for ln in (text or "").splitlines() if ln.strip()]
+    if not raw_lines:
         return None
+    # Restrict plain-text scanning to the trailing footer window and drop JSON lines.
+    tail_lines = [ln for ln in raw_lines[-_USAGE_TEXT_TAIL_LINES:] if not ln.startswith("{")]
+    if not tail_lines:
+        return None
+    blob = "\n".join(tail_lines)
     totals = {name: 0 for name in (*_USAGE_TOKEN_FIELDS, "cost_usd_micros")}
     observed: set[str] = set()
     for name, pattern in _USAGE_TEXT_PATTERNS:
         for match in pattern.finditer(blob):
-            raw = match.group("value")
             if name == "cost_usd_micros":
+                raw = match.group("value_dollar") or match.group("value_usd") or match.group("value_suffix") or ""
                 value = _usd_to_micros(raw)
             else:
+                raw = match.group("value")
                 value = _optional_int(raw.replace(",", ""))
             if value is None:
                 continue
@@ -531,11 +562,18 @@ def _parse_usage_text(text: str) -> dict[str, Any] | None:
 
 
 def parse_cli_usage(text: str) -> dict[str, Any]:
-    """Parse token/cost usage from a CLI log: JSON documents first, then trailing text lines."""
-    parsed = _parse_usage_documents(text)
-    if parsed is None:
-        parsed = _parse_usage_text(text)
-    return _empty_usage() if parsed is None else parsed
+    """Parse token/cost usage from a CLI log: JSON documents first, supplementing missing fields from text."""
+    parsed_json = _parse_usage_documents(text)
+    parsed_text = _parse_usage_text(text)
+    if parsed_json is None:
+        return _empty_usage() if parsed_text is None else parsed_text
+    if parsed_text is None:
+        return parsed_json
+    merged = dict(parsed_json)
+    for key in (*_USAGE_TOKEN_FIELDS, "cost_usd_micros"):
+        if merged.get(key) is None and parsed_text.get(key) is not None:
+            merged[key] = parsed_text[key]
+    return merged
 
 
 def parse_cli_usage_from_jsonl(text: str) -> dict[str, Any]:
@@ -578,7 +616,13 @@ _EVENT_PROTECTED_FIELDS = frozenset({
 })
 
 
-def _shrink_text_tree(node: Any, limit: int, *, truncated: list[bool]) -> Any:
+def _shrink_text_tree(
+    node: Any,
+    limit: int,
+    *,
+    truncated: list[bool],
+    list_limit: int | None = None,
+) -> Any:
     if isinstance(node, str):
         if len(node) <= limit:
             return node
@@ -587,13 +631,21 @@ def _shrink_text_tree(node: Any, limit: int, *, truncated: list[bool]) -> Any:
     if isinstance(node, dict):
         out: dict[str, Any] = {}
         for key, value in node.items():
-            if key in _EVENT_PROTECTED_FIELDS and isinstance(value, str):
+            if key in _EVENT_PROTECTED_FIELDS:
+                # Preserve protected control fields (strings, lists, booleans, etc.) untouched.
                 out[key] = value
             else:
-                out[key] = _shrink_text_tree(value, limit, truncated=truncated)
+                out[key] = _shrink_text_tree(value, limit, truncated=truncated, list_limit=list_limit)
         return out
     if isinstance(node, list):
-        return [_shrink_text_tree(item, limit, truncated=truncated) for item in node]
+        items = node
+        if list_limit is not None and len(items) > list_limit:
+            truncated[0] = True
+            head_n = max(1, list_limit // 2)
+            tail_n = max(1, list_limit - head_n)
+            omitted = len(items) - head_n - tail_n
+            items = [*items[:head_n], f"... (+{omitted} omitted)", *items[-tail_n:]]
+        return [_shrink_text_tree(item, limit, truncated=truncated, list_limit=list_limit) for item in items]
     return node
 
 
@@ -605,11 +657,11 @@ def _encoded_size(data: Any) -> int | None:
 
 
 def shrink_event_payload(payload: dict[str, Any], *, payload_ref: str = "") -> dict[str, Any]:
-    """Bound oversized event text. Returns ``payload`` itself when nothing needs shrinking.
+    """Bound oversized event payloads while keeping protected control fields intact.
 
-    Only triggered when the event already carries an on-disk ``payload_ref`` or when the
-    serialized payload exceeds ``MAX_EVENT_PAYLOAD_BYTES``. Long strings keep their tail;
-    control fields listed in ``_EVENT_PROTECTED_FIELDS`` are never rewritten.
+    Triggered when the event carries an on-disk ``payload_ref`` or when the serialized
+    payload exceeds ``MAX_EVENT_PAYLOAD_BYTES``. Long strings keep head+tail context and
+    oversized non-protected collections are compacted so final bytes stay bounded.
     """
     if not payload:
         return payload
@@ -620,14 +672,21 @@ def shrink_event_payload(payload: dict[str, Any], *, payload_ref: str = "") -> d
         return payload
     truncated = [False]
     limit = EVENT_TEXT_TAIL_CHARS
-    shrunk = _shrink_text_tree(payload, limit, truncated=truncated)
-    if not truncated[0]:
-        return payload
+    list_limit: int | None = None
+    shrunk = _shrink_text_tree(payload, limit, truncated=truncated, list_limit=list_limit)
     size = _encoded_size(shrunk) or 0
     while size > MAX_EVENT_PAYLOAD_BYTES and limit > _EVENT_TEXT_FLOOR_CHARS:
         limit //= 2
-        shrunk = _shrink_text_tree(shrunk, limit, truncated=truncated)
+        shrunk = _shrink_text_tree(payload, limit, truncated=truncated, list_limit=list_limit)
         size = _encoded_size(shrunk) or 0
+    for cap in (32, 12, 4):
+        if size <= MAX_EVENT_PAYLOAD_BYTES:
+            break
+        list_limit = cap
+        shrunk = _shrink_text_tree(payload, min(limit, _EVENT_TEXT_FLOOR_CHARS), truncated=truncated, list_limit=list_limit)
+        size = _encoded_size(shrunk) or 0
+    if not truncated[0]:
+        return payload
     if isinstance(shrunk, dict):
         shrunk = {**shrunk, "truncated": True}
     return shrunk

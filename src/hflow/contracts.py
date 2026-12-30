@@ -769,6 +769,20 @@ def sound_config(
     }
 
 
+def _coerce_bool(value: Any, default: bool) -> bool:
+    if isinstance(value, bool):
+        return value
+    if isinstance(value, (int, float)) and not isinstance(value, bool):
+        return bool(value)
+    if isinstance(value, str):
+        lowered = value.strip().lower()
+        if lowered in ("1", "true", "yes", "on"):
+            return True
+        if lowered in ("0", "false", "no", "off"):
+            return False
+    return default
+
+
 def _clamp_int(value: Any, *, low: int, high: int, fallback: int) -> int:
     if isinstance(value, bool):
         return fallback
@@ -1331,8 +1345,12 @@ class QaPolicy:
             tier = "medium"
         skip_audit = bool(data.get("skipAudit", data.get("skip_audit", tier == "trivial")))
         raw_rounds = data.get("maxFixRounds", data.get("max_fix_rounds"))
-        max_rounds = DEFAULT_MAX_FIX_ROUNDS if raw_rounds is None else int(raw_rounds)
-        max_rounds = max(1, min(20, max_rounds))
+        max_rounds = (
+            DEFAULT_MAX_FIX_ROUNDS
+            if raw_rounds is None or isinstance(raw_rounds, bool)
+            else int(raw_rounds)
+        )
+        max_rounds = max(1, min(10, max_rounds))
         raw_max_failovers = data.get(
             "maxQuotaFailovers",
             data.get("max_quota_failovers", DEFAULT_MAX_QUOTA_FAILOVERS),
@@ -1350,12 +1368,18 @@ class QaPolicy:
         min_passes = max(1, min(20, min_passes))
         safety_command = str(data.get("safetyCommand", data.get("safety_command", "")) or "")
         abort_rounds = data.get("nonConvergenceAbortRounds", data.get("non_convergence_abort_rounds"))
+        if isinstance(abort_rounds, bool):
+            parsed_abort_rounds: int | None = None
+        elif abort_rounds is None:
+            parsed_abort_rounds = None
+        else:
+            parsed_abort_rounds = max(0, int(abort_rounds))
         return cls(
             risk_tier=tier,
             skip_audit=skip_audit,
             max_fix_rounds=max_rounds,
-            severity_gate=bool(data.get("severityGate", data.get("severity_gate", True))),
-            non_convergence_abort_rounds=None if abort_rounds is None else int(abort_rounds),
+            severity_gate=_coerce_bool(data.get("severityGate", data.get("severity_gate", True)), True),
+            non_convergence_abort_rounds=parsed_abort_rounds,
             enable_auto_escalation=bool(data.get("enableAutoEscalation", data.get("enable_auto_escalation", True))),
             enable_quota_failover=bool(data.get("enableQuotaFailover", data.get("enable_quota_failover", True))),
             max_quota_failovers=max_failovers,
@@ -1753,7 +1777,9 @@ class FleetConfig:
             merged_limits.update(normalize_machine_concurrency(raw_machine_limits))
         return cls(
             target_host=str(data.get("targetHost", data.get("target_host", "auto")) or "auto"),
-            allow_remote_spillover=data.get("allowRemoteSpillover", data.get("allow_remote_spillover")) is True,
+            allow_remote_spillover=_coerce_bool(
+                data.get("allowRemoteSpillover", data.get("allow_remote_spillover", False)), False,
+            ),
             preferred_nodes=[str(n) for n in nodes] if isinstance(nodes, list) else [],
             git_hub_host=str(data.get("gitHubHost", data.get("git_hub_host", host_default)) or host_default),
             git_hub_base=str(data.get("gitHubBase", data.get("git_hub_base", base_default)) or base_default),

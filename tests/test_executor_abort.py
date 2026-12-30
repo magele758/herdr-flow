@@ -571,6 +571,29 @@ class ExecutorAbortTests(unittest.TestCase):
             )
         self.assertEqual(directive.call_args.kwargs["complexity"], "simple")
 
+    def test_run_audit_scoped_empty_required_checks_never_falls_back_to_parent_criteria(self) -> None:
+        self.executor.spec.criteria = ["PARENT-CRITERION-A", "PARENT-CRITERION-B"]
+        scope = {
+            "title": "Shard A only",
+            "description": "Implement A",
+            "allowed_paths": ["src/a.py"],
+            "required_checks": [],
+            "diff_base_sha": self.base,
+        }
+        with patch.object(
+            self.executor, "_build_headless_cmd",
+            return_value=(self._audit_command(), {"model_family": "openai"}),
+        ) as build:
+            verdict = self.executor.run_audit(
+                str(self.repo), "codex", depth="strict", subject_sha=self.base,
+                criteria=[], audit_scope=scope,
+            )
+        self.assertTrue(verdict.passed)
+        prompt = build.call_args.args[1]
+        self.assertNotIn("PARENT-CRITERION-A", prompt)
+        self.assertNotIn("PARENT-CRITERION-B", prompt)
+        self.assertIn("Criteria: []", prompt)
+
     def test_wait_worker_exposes_usage_text_for_telemetry(self) -> None:
         from hflow.ledger import parse_cli_usage
 
